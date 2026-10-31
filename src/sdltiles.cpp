@@ -6,6 +6,12 @@
 
 #if defined(TILES)
 
+#if defined(ENABLE_FP3D)
+#include "fp3d_compositor.h"
+#include "fp3d_regression.h"
+#include "fp3d_input.h"
+#endif
+
 #include <algorithm>
 #include <array>
 #include <climits>
@@ -130,6 +136,9 @@ static Font_Ptr font;
 static Font_Ptr gui_font;
 static Font_Ptr map_font;
 static Font_Ptr overmap_font;
+#if defined(ENABLE_FP3D)
+static void draw_fp3d_hud();
+#endif
 
 static SDL_Window_Ptr window;
 static SDL_Renderer_Ptr renderer;
@@ -349,6 +358,13 @@ static void WinCreate()
         renderer_name = get_option<std::string>( "RENDERER" );
     }
 
+#if defined(ENABLE_FP3D)
+    if( fp3d_compositor::requested() ) {
+        renderer_name = "opengl";
+        software_renderer = false;
+    }
+#endif
+
     if( renderer_name == "direct3d" ) {
         direct3d_mode = true;
     }
@@ -439,10 +455,16 @@ static void WinCreate()
     }
 
     imclient = std::make_unique<cataimgui::client>( renderer, window, geometry );
+#if defined(ENABLE_FP3D)
+    fp3d_compositor::attach( renderer.get(), window.get() );
+#endif
 }
 
 static void WinDestroy()
 {
+#if defined(ENABLE_FP3D)
+    fp3d_compositor::release();
+#endif
 #if defined(__ANDROID__)
     touch_joystick.reset();
 #endif
@@ -564,7 +586,14 @@ void refresh_display()
     }
     draw_virtual_joystick();
 #endif
+#if defined(ENABLE_FP3D)
+    fp3d_compositor::compose();
+    draw_fp3d_hud();
+#endif
     SDL_RenderPresent( renderer.get() );
+#if defined(ENABLE_FP3D)
+    fp3d_regression::presented( renderer.get() );
+#endif
     SetRenderTarget( renderer, display_buffer );
 }
 
@@ -756,6 +785,40 @@ static point draw_string( Font &font,
     }
     return p;
 }
+
+#if defined(ENABLE_FP3D)
+static void draw_fp3d_hud()
+{
+    if( !font ) { return; }
+    const auto lines = fp3d_compositor::hud_lines();
+    if( lines.empty() ) { return; }
+    const auto area = fp3d_compositor::viewport_pixels();
+    if( area[2] <= font->width * 4 || area[3] <= font->height * 4 ) { return; }
+    const SDL_bool was_clipped = SDL_RenderIsClipEnabled( renderer.get() );
+    SDL_Rect previous_clip;
+    SDL_RenderGetClipRect( renderer.get(), &previous_clip );
+    const SDL_Rect clip{ area[0], area[1], area[2], area[3] };
+    SDL_RenderSetClipRect( renderer.get(), &clip );
+    const int height = lines.size() * font->height + 12;
+    SDL_BlendMode blend;
+    SDL_GetRenderDrawBlendMode( renderer.get(), &blend );
+    Uint8 r, green, b, a;
+    SDL_GetRenderDrawColor( renderer.get(), &r, &green, &b, &a );
+    SDL_SetRenderDrawBlendMode( renderer.get(), SDL_BLENDMODE_BLEND );
+    SDL_SetRenderDrawColor( renderer.get(), 10, 16, 22, 200 );
+    SDL_Rect backing{ area[0] + 4, area[1] + area[3] - height - 4, area[2] - 8, height };
+    SDL_RenderFillRect( renderer.get(), &backing );
+    int y = backing.y + 6;
+    for( const auto &text : lines ) {
+        draw_string( *font, renderer, geometry, utf8_truncate( text, ( area[2] - 20 ) / font->width ),
+                     point( area[0] + 10, y ), catacurses::white );
+        y += font->height;
+    }
+    SDL_RenderSetClipRect( renderer.get(), was_clipped ? &previous_clip : nullptr );
+    SDL_SetRenderDrawColor( renderer.get(), r, green, b, a );
+    SDL_SetRenderDrawBlendMode( renderer.get(), blend );
+}
+#endif
 
 void cata_tiles::draw_om( const point &dest, const tripoint_abs_omt &center_abs_omt, bool blink )
 {
@@ -1366,6 +1429,13 @@ void cata_cursesport::curses_drawwindow( const catacurses::window &w )
     WINDOW *const win = w.get<WINDOW>();
     bool update = false;
     if( g && w == g->w_terrain && use_tiles ) {
+#if defined(ENABLE_FP3D)
+        fp3d_compositor::set_viewport( win->pos.x * fontwidth * scaling_factor,
+                                      win->pos.y * fontheight * scaling_factor,
+                                      TERRAIN_WINDOW_TERM_WIDTH * font->width * scaling_factor,
+                                      TERRAIN_WINDOW_TERM_HEIGHT * font->height * scaling_factor,
+                                      WindowWidth, WindowHeight );
+#endif
         // color blocks overlay; drawn on top of tiles and on top of overlay strings (if any).
         color_block_overlay_container color_blocks;
 
@@ -1793,7 +1863,7 @@ static int sdl_keysym_to_curses( const SDL_Keysym &keysym )
     }
 }
 
-static input_event sdl_keysym_to_keycode_evt( const SDL_Keysym &keysym )
+input_event sdl_keysym_to_keycode_evt( const SDL_Keysym &keysym )
 {
     switch( keysym.sym ) {
         case SDLK_LCTRL:
@@ -1802,6 +1872,11 @@ static input_event sdl_keysym_to_keycode_evt( const SDL_Keysym &keysym )
         case SDLK_RCTRL:
         case SDLK_RSHIFT:
         case SDLK_RALT:
+#if defined(ENABLE_FP3D)
+            if( fp3d_input::modifier_binding_editor() ) {
+                return input_event( keysym.sym, input_event_t::keyboard_code );
+            }
+#endif
             return input_event();
     }
     input_event evt;
@@ -2658,8 +2733,20 @@ void StopTextInput()
 }
 
 //Check for any window messages (keypress, paint, mousemove, etc)
+#if defined(ENABLE_FP3D)
+static bool fp3d_preferred_text_input = true;
+#endif
 static void CheckMessages()
 {
+#if defined(ENABLE_FP3D)
+    if( fp3d_compositor::requested() ) {
+        if( fp3d_compositor::captures_game_input() || !fp3d_preferred_text_input ) {
+            StopTextInput();
+        } else {
+            StartTextInput();
+        }
+    }
+#endif
     SDL_Event ev;
     bool quit = false;
     bool text_refresh = false;
@@ -2979,6 +3066,12 @@ static void CheckMessages()
     using cata::options::mouse;
 
     while( SDL_PollEvent( &ev ) ) {
+#if defined(ENABLE_FP3D)
+        if( fp3d_compositor::process_event( ev ) ) {
+            needupdate = true;
+            continue;
+        }
+#endif
         imclient->process_input( &ev );
         switch( ev.type ) {
             case SDL_WINDOWEVENT:
@@ -3574,6 +3667,10 @@ static void CheckMessages()
                                 false );
         ui_manager::redraw_invalidated();
     }
+#if defined(ENABLE_FP3D)
+    fp3d_regression::tick();
+    needupdate = fp3d_compositor::tick() || needupdate;
+#endif
     if( needupdate ) {
         try_sdl_update();
     }
@@ -3925,6 +4022,9 @@ void input_manager::pump_events()
 // is simply a wrapper around this.
 input_event input_manager::get_input_event( const keyboard_mode preferred_keyboard_mode )
 {
+#if defined(ENABLE_FP3D)
+    fp3d_preferred_text_input = actual_keyboard_mode( preferred_keyboard_mode ) == keyboard_mode::keychar;
+#endif
     if( test_mode ) {
         // input should be skipped in caller's code
         throw std::runtime_error( "input_manager::get_input_event called in test mode" );

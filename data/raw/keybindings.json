@@ -4926,5 +4926,62 @@
     "category": "STRING_EDITOR",
     "//": "'?' is treated as text input, so a different key is used.",
     "bindings": [ { "input_method": "keyboard_any", "key": "F1" } ]
-  }
+  },
+  {
+    "type": "keybinding",
+    "id": "FP3D_FORWARD",
+    "category": "FP3D",
+    "name": "3D move forward",
+    "bindings": [ { "input_method": "keyboard_code", "key": "w" } ]
+  },
+  {
+    "type": "keybinding",
+    "id": "FP3D_BACKWARD",
+    "category": "FP3D",
+    "name": "3D move backward",
+    "bindings": [ { "input_method": "keyboard_code", "key": "s" } ]
+  },
+  {
+    "type": "keybinding",
+    "id": "FP3D_LEFT",
+    "category": "FP3D",
+    "name": "3D move left",
+    "bindings": [ { "input_method": "keyboard_code", "key": "a" } ]
+  },
+  {
+    "type": "keybinding",
+    "id": "FP3D_RIGHT",
+    "category": "FP3D",
+    "name": "3D move right",
+    "bindings": [ { "input_method": "keyboard_code", "key": "d" } ]
+  },
+  {
+    "type": "keybinding",
+    "id": "FP3D_BINDINGS",
+    "category": "FP3D",
+    "name": "2D / 3D control settings",
+    "bindings": [ { "input_method": "keyboard_code", "key": "F6" } ]
+  },
+  { "type": "keybinding", "id": "FP3D_INTERACT", "category": "FP3D", "name": "3D interact", "bindings": [ { "input_method": "keyboard_code", "key": "e" } ] },
+  { "type": "keybinding", "id": "FP3D_PICKUP", "category": "FP3D", "name": "3D pickup", "bindings": [ { "input_method": "keyboard_code", "key": "f" } ] },
+  { "type": "keybinding", "id": "FP3D_ATTACK", "category": "FP3D", "name": "3D attack", "bindings": [ { "input_method": "mouse", "key": "MOUSE_LEFT_PRESSED" } ] },
+  { "type": "keybinding", "id": "FP3D_AIM", "category": "FP3D", "name": "3D aim", "bindings": [ { "input_method": "mouse", "key": "MOUSE_RIGHT_PRESSED" } ] },
+  { "type": "keybinding", "id": "FP3D_PANEL", "category": "FP3D", "name": "3D panel", "bindings": [ { "input_method": "keyboard_code", "key": "TAB" } ] },
+  { "type": "keybinding", "id": "FP3D_RELOAD", "category": "FP3D", "name": "3D reload", "bindings": [ { "input_method": "keyboard_code", "key": "r" } ] },
+  { "type": "keybinding", "id": "FP3D_RUN", "category": "FP3D", "name": "3D run", "bindings": [ { "input_method": "keyboard_code", "key": "LEFT_SHIFT" } ] },
+  { "type": "keybinding", "id": "FP3D_CROUCH", "category": "FP3D", "name": "3D crouch", "bindings": [ { "input_method": "keyboard_code", "key": "LEFT_CTRL" } ] },
+  { "type": "keybinding", "id": "FP3D_MAP", "category": "FP3D", "name": "3D map", "bindings": [ { "input_method": "keyboard_code", "key": "m" } ] },
+  { "type": "keybinding", "id": "FP3D_WAIT", "category": "FP3D", "name": "3D wait", "bindings": [ { "input_method": "keyboard_code", "key": "SPACE" } ] },
+  { "type": "keybinding", "id": "FP3D_STATUS", "category": "FP3D", "name": "3D status", "bindings": [ { "input_method": "keyboard_code", "key": "LEFT_ALT" } ] },
+  { "type": "keybinding", "id": "FP3D_ACTIONS", "category": "FP3D", "name": "3D actions", "bindings": [ { "input_method": "keyboard_code", "key": "q" } ] },
+  { "type": "keybinding", "id": "FP3D_SLOT_1", "category": "FP3D", "name": "3D hotbar 1", "bindings": [ { "input_method": "keyboard_code", "key": "1" } ] },
+  { "type": "keybinding", "id": "FP3D_SLOT_2", "category": "FP3D", "name": "3D hotbar 2", "bindings": [ { "input_method": "keyboard_code", "key": "2" } ] },
+  { "type": "keybinding", "id": "FP3D_SLOT_3", "category": "FP3D", "name": "3D hotbar 3", "bindings": [ { "input_method": "keyboard_code", "key": "3" } ] },
+  { "type": "keybinding", "id": "FP3D_SLOT_4", "category": "FP3D", "name": "3D hotbar 4", "bindings": [ { "input_method": "keyboard_code", "key": "4" } ] },
+  { "type": "keybinding", "id": "FP3D_SLOT_5", "category": "FP3D", "name": "3D hotbar 5", "bindings": [ { "input_method": "keyboard_code", "key": "5" } ] },
+  { "type": "keybinding", "id": "FP3D_SLOT_6", "category": "FP3D", "name": "3D hotbar 6", "bindings": [ { "input_method": "keyboard_code", "key": "6" } ] },
+  { "type": "keybinding", "id": "FP3D_SLOT_7", "category": "FP3D", "name": "3D hotbar 7", "bindings": [ { "input_method": "keyboard_code", "key": "7" } ] },
+  { "type": "keybinding", "id": "FP3D_SLOT_8", "category": "FP3D", "name": "3D hotbar 8", "bindings": [ { "input_method": "keyboard_code", "key": "8" } ] },
+  { "type": "keybinding", "id": "FP3D_SLOT_NEXT", "category": "FP3D", "name": "3D hotbar next", "bindings": [ { "input_method": "mouse", "key": "SCROLL_UP" } ] },
+  { "type": "keybinding", "id": "FP3D_SLOT_PREV", "category": "FP3D", "name": "3D hotbar prev", "bindings": [ { "input_method": "mouse", "key": "SCROLL_DOWN" } ] }
 ]

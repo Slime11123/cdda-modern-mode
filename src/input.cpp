@@ -591,6 +591,14 @@ void input_manager::init_keycode_mapping()
         add_keyboard_code_keycode_pair( v.first, v.second );
     }
 
+#if defined(TILES) && defined(ENABLE_FP3D)
+    add_keyboard_code_keycode_pair( SDLK_LSHIFT, "LEFT_SHIFT" );
+    add_keyboard_code_keycode_pair( SDLK_LCTRL, "LEFT_CTRL" );
+    add_keyboard_code_keycode_pair( SDLK_LALT, "LEFT_ALT" );
+    add_keyboard_code_keycode_pair( SDLK_RSHIFT, "RIGHT_SHIFT" );
+    add_keyboard_code_keycode_pair( SDLK_RCTRL, "RIGHT_CTRL" );
+    add_keyboard_code_keycode_pair( SDLK_RALT, "RIGHT_ALT" );
+#endif
     add_gamepad_keycode_pair( JOY_LEFT,      translate_marker_context( "key name", "JOY_LEFT" ) );
     add_gamepad_keycode_pair( JOY_RIGHT,     translate_marker_context( "key name", "JOY_RIGHT" ) );
     add_gamepad_keycode_pair( JOY_UP,        translate_marker_context( "key name", "JOY_UP" ) );

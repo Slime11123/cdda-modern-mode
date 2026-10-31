@@ -5274,14 +5274,79 @@ void insert_item_activity_actor::start( player_activity &act, Character &who )
     act.moves_total = total_moves;
 }
 
+// Optional pocket selection is carried in the activity's existing values fields.
+// Without it, all native automatic insertion callers retain their usual behavior.
+static item_pocket *activity_insertion_pocket( item_location &container, int index )
+{
+    if( !container || index < 0 ) {
+        return nullptr;
+    }
+    const auto pockets = container->get_all_contained_pockets();
+    if( static_cast<size_t>( index ) >= pockets.size() ) {
+        return nullptr;
+    }
+    item_pocket *pocket = pockets[index];
+    return pocket->is_type( pocket_type::CONTAINER ) && !pocket->sealed() ? pocket : nullptr;
+}
+
+static ret_val<void> insert_into_activity_pocket( item_location &container, int index,
+        const item &source, int amount, int *charges_added, Character *carrier )
+{
+    item_pocket *pocket = activity_insertion_pocket( container, index );
+    if( pocket == nullptr ) {
+        return ret_val<void>::make_failure( _( "item can't be stored there" ) );
+    }
+    item copy( source );
+    if( charges_added != nullptr ) {
+        copy.charges = 1;
+        const ammotype ammo = source.ammo_type();
+        copy.charges = pocket->ammo_capacity( ammo ) ?
+                       std::min( amount, pocket->remaining_ammo_capacity( ammo ) ) :
+                       std::min( { amount, pocket->charges_per_remaining_volume( copy ),
+                                   pocket->charges_per_remaining_weight( copy ) } );
+        if( copy.charges <= 0 ) {
+            return ret_val<void>::make_failure( _( "item can't be stored there" ) );
+        }
+    }
+    const auto inserted = pocket->insert_item( copy, true );
+    if( !inserted.success() ) {
+        return ret_val<void>::make_failure( inserted.str() );
+    }
+    pocket->unseal();
+    if( carrier != nullptr ) {
+        inserted.value()->on_pickup( *carrier );
+    }
+    container->on_contents_changed();
+    if( charges_added != nullptr ) {
+        *charges_added = copy.charges;
+    }
+    return ret_val<void>::make_success();
+}
+
 static ret_val<void> try_insert( item_location &holster, drop_location &holstered_item,
-                                 int *charges_added, Character *carrier, bool allow_fill_charge_item_nested )
+                                 int *charges_added, Character *carrier, bool allow_fill_charge_item_nested,
+                                 int pocket_index )
 {
     item &it = *holstered_item.first;
     ret_val<void> ret = ret_val<void>::make_failure( _( "item can't be stored there" ) );
 
     if( holster.get_item()->has_flag( json_flag_NO_RELOAD ) ) {
         return ret_val<void>::make_failure( _( "destination can't be reloaded" ) );
+    }
+
+    if( pocket_index >= 0 ) {
+        item_pocket *pocket = activity_insertion_pocket( holster, pocket_index );
+        if( pocket == nullptr ) {
+            return ret;
+        }
+        item candidate( it );
+        if( charges_added != nullptr ) {
+            candidate.charges = 1;
+        }
+        const auto fits = pocket->can_contain( candidate );
+        if( !fits.success() ) {
+            return ret_val<void>::make_failure( fits.str() );
+        }
     }
 
     if( charges_added == nullptr ) {
@@ -5312,6 +5377,9 @@ static ret_val<void> try_insert( item_location &holster, drop_location &holstere
             return ret;
         }
 
+        if( pocket_index >= 0 ) {
+            return insert_into_activity_pocket( holster, pocket_index, it, 1, nullptr, carrier );
+        }
         return holster->put_in( it, pocket_type::CONTAINER, /*unseal_pockets=*/true, carrier );
     }
 
@@ -5338,6 +5406,10 @@ static ret_val<void> try_insert( item_location &holster, drop_location &holstere
         }
     }
     int charges_to_insert = std::min( holstered_item.second, max_parent_charges.value() );
+    if( pocket_index >= 0 ) {
+        return insert_into_activity_pocket( holster, pocket_index, it, charges_to_insert,
+                                           charges_added, carrier );
+    }
     *charges_added = holster->fill_with( it, charges_to_insert, /*unseal_pockets=*/true,
                                          /*allow_sealed=*/true, /*ignore_settings*/true, /*into_bottom*/true, /*allow_nested*/allow_fill_charge_item_nested,
                                          carrier );
@@ -5350,6 +5422,21 @@ static ret_val<void> try_insert( item_location &holster, drop_location &holstere
 
 void insert_item_activity_actor::finish( player_activity &act, Character &who )
 {
+    if( !holster || items.empty() ) {
+        canceled( act, who );
+        act.set_to_null();
+        return;
+    }
+    int pocket_index = -1;
+    if( !act.str_values.empty() && act.str_values.front() == "fp3d_target_pocket" ) {
+        if( act.values.size() != 1 || act.values.front() < 0 || act.str_values.size() != 2 ||
+            act.str_values[1] != holster->typeId().str() ) {
+            canceled( act, who );
+            act.set_to_null();
+            return;
+        }
+        pocket_index = act.values.front();
+    }
     bool success = false;
     bool bulk_load = false;
     Character *carrier = holster.carrier();
@@ -5365,7 +5452,7 @@ void insert_item_activity_actor::finish( player_activity &act, Character &who )
         ret_val<void> ret = ret_val<void>::make_failure( _( "item can't be stored there" ) );
 
         if( !it.count_by_charges() ) {
-            ret = try_insert( holster, holstered_item, nullptr, carrier, false );
+            ret = try_insert( holster, holstered_item, nullptr, carrier, false, pocket_index );
 
             if( ret.success() ) {
                 //~ %1$s: item to put in the container, %2$s: container to put item in
@@ -5378,7 +5465,7 @@ void insert_item_activity_actor::finish( player_activity &act, Character &who )
         } else {
             int charges_added = 0;
             ret = try_insert( holster, holstered_item, &charges_added, carrier,
-                              allow_fill_count_by_charge_item_nested );
+                              allow_fill_count_by_charge_item_nested, pocket_index );
 
             if( ret.success() ) {
                 item copy( it );

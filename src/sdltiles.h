@@ -46,6 +46,8 @@ extern int fontwidth;
 // This function may refresh the screen, so it should not be used where tiles
 // may be displayed. Actually, this is supposed to be called from init.cpp,
 // and only from there.
+struct input_event;
+input_event sdl_keysym_to_keycode_evt( const SDL_Keysym &keysym );
 void load_tileset();
 void rescale_tileset( int size );
 bool save_screenshot( const std::string &file_path );

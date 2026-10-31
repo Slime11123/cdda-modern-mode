@@ -18,6 +18,7 @@
 #include "point.h"
 #include "string_id.h"
 
+class avatar;
 class ui_adaptor;
 
 constexpr int RANDOM_CITY_ENTRY = INT_MIN;
@@ -171,6 +172,9 @@ struct tiles_redraw_info {
 extern tiles_redraw_info redraw_info;
 #endif
 
+// Shared with alternate map views; uses native pathfinding, prompts and travel activities.
+bool try_travel_to_destination( avatar &player_character, tripoint_abs_omt cursor,
+                                tripoint_abs_omt destination, bool driving );
 weather_type_id get_weather_at_point( const tripoint_abs_omt &pos );
 std::tuple<char, nc_color, size_t> get_note_display_info( std::string_view note );
 bool is_generated_omt( const point_abs_omt &omp );

@@ -1135,7 +1135,7 @@ void avatar_action::use_item( avatar &you )
     avatar_action::use_item( you, loc );
 }
 
-void avatar_action::use_item( avatar &you, item_location &loc, std::string const &method )
+void avatar_action::use_item( avatar &you, item_location &loc, std::string const &method, bool activate_relic )
 {
     map &here = get_map();
 
@@ -1220,15 +1220,31 @@ void avatar_action::use_item( avatar &you, item_location &loc, std::string const
         }
     }
 
+    // Preserve Character::use's tool gate and native recent-use history when
+    // the modern chooser has already selected the relic activation.
+    activate_relic = activate_relic && loc->has_relic_activation() &&
+                     ( !loc->is_tool() || loc->type->has_use() );
+    if( activate_relic ) {
+        you.last_item = loc->typeId();
+    }
+
     if( use_in_place ) {
         update_lum( loc, false );
-        you.use( loc, pre_obtain_moves, method );
+        if( activate_relic ) {
+            loc->use_relic( you, loc.pos_bub( here ) );
+        } else {
+            you.use( loc, pre_obtain_moves, method );
+        }
         if( loc ) {
             update_lum( loc, true );
             loc.make_active();
         }
     } else {
-        you.use( loc, pre_obtain_moves, method );
+        if( activate_relic ) {
+            loc->use_relic( you, loc.pos_bub( here ) );
+        } else {
+            you.use( loc, pre_obtain_moves, method );
+        }
 
         if( parent_pocket && on_person && parent_pocket->will_spill() ) {
             parent_pocket->handle_liquid_or_spill( you, loc.parent_item().get_item() );

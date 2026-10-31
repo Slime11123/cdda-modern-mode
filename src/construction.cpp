@@ -1,4 +1,8 @@
 #include "construction.h"
+#if defined(ENABLE_FP3D)
+#include "fp3d_compositor.h"
+#include "fp3d_construction.h"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -1098,6 +1102,31 @@ construction_id construction_menu( const bool blueprint )
     return ret;
 }
 
+#if defined(TILES) && defined(ENABLE_FP3D)
+bool fp3d_construction::begin( const construction_group_str_id &group )
+{
+    if( !group.is_valid() ) { return false; }
+    avatar &you = get_avatar();
+    bool allowed;
+    {
+        restore_on_out_of_scope<cata_default_random_engine> restore_rng( rng_get_engine() );
+        allowed = player_can_build( you, you.crafting_inventory(), group );
+    }
+    if( !allowed ) {
+        add_msg( m_info, _( "You can't build that!" ) );
+        return false;
+    }
+    if( group != construction_group_deconstruct_simple_furniture && !player_can_see_to_build( you, group ) ) {
+        add_msg( m_info, _( "It is too dark to construct right now." ) );
+        return false;
+    }
+    if( !g->warn_player_maybe_anger_local_faction( true ) ) { return false; }
+    place_construction( { group } );
+    uistate.last_construction = group;
+    return true;
+}
+#endif
+
 static std::vector<construction *> player_can_build_valid_constructions( Character &you,
         const read_only_visitable &inv,
         const construction_group_str_id &group )
@@ -1258,7 +1287,11 @@ void place_construction( std::vector<construction_group_str_id> const &groups )
     g->add_draw_callback( draw_preview );
 
     const tripoint_bub_ms &loc = player_character.pos_bub();
-    const std::optional<tripoint_bub_ms> pnt_ = choose_adjacent(
+    const std::optional<tripoint_bub_ms> pnt_ =
+#if defined(ENABLE_FP3D)
+        fp3d_compositor::turn_based() ? fp3d_construction::choose( valid ) :
+#endif
+        choose_adjacent(
                 loc, _( "Construct where?" ),
                 /*allow_vertical=*/false, /*timeout=*/get_option<int>( "BLINK_SPEED" ),
     [&]( const input_context & ctxt, const std::string & action ) {

@@ -3,6 +3,12 @@ cmake_minimum_required(VERSION 3.20)
 if (BUILD_TESTING)
     file(GLOB CATACLYSM_DDA_TEST_SOURCES
             ${CMAKE_SOURCE_DIR}/tests/*.cpp)
+    file(GLOB FP3D_TEST_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/fp3d_*_test.cpp)
+    if (ENABLE_FP3D)
+        set_source_files_properties(${FP3D_TEST_SOURCES} PROPERTIES COMPILE_DEFINITIONS ENABLE_FP3D)
+    else()
+        list(REMOVE_ITEM CATACLYSM_DDA_TEST_SOURCES ${FP3D_TEST_SOURCES})
+    endif()
 
     # Enabling benchmarks
     add_definitions(-DCATCH_CONFIG_ENABLE_BENCHMARKING)

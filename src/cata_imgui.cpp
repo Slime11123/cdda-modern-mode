@@ -451,7 +451,12 @@ void cataimgui::client::load_fonts( UNUSED const Font_Ptr &gui_font,
         ImGui_ImplSDLRenderer2_SetFallbackGlyphDrawCallback( [&]( const ImFontGlyphToDraw & glyph ) {
             std::string uni_string = std::string( glyph.uni_str );
             point p( int( glyph.pos.x ), int( glyph.pos.y - 3 ) );
-            unsigned char col = 0;
+            // Custom ImGui text colours need not exist in the terminal palette.
+            // Never turn a missing-atlas glyph black merely because lookup failed.
+            const SDL_Color gold = curses_color_to_SDL( c_yellow );
+            const ImU32 gold_rgb = gold.b << 16 | gold.g << 8 | gold.r;
+            const auto fallback = sdlColorsToCata.find( gold_rgb );
+            unsigned char col = fallback == sdlColorsToCata.end() ? 15 : fallback->second;
             auto it = sdlColorsToCata.find( glyph.col & 0xFFFFFF );
             if( it != sdlColorsToCata.end() ) {
                 col = it->second;

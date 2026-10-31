@@ -15,6 +15,15 @@ endif ()
 
 file(GLOB CATACLYSM_DDA_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/*.cpp)
 
+file(GLOB FP3D_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/fp3d_*.cpp)
+if (ENABLE_FP3D)
+    # Keep this definition local: unrelated game sources retain their baseline build.
+    set_source_files_properties(sdltiles.cpp input.cpp input_context.cpp construction.cpp do_turn.cpp game.cpp handle_action.cpp cata_tiles.cpp ${FP3D_SOURCES}
+        PROPERTIES COMPILE_DEFINITIONS ENABLE_FP3D)
+else()
+    list(REMOVE_ITEM CATACLYSM_DDA_SOURCES ${FP3D_SOURCES})
+endif()
+
 list(REMOVE_ITEM CATACLYSM_DDA_SOURCES ${MAIN_CPP} ${MESSAGES_CPP})
 
 file(GLOB CATACLYSM_DDA_HEADERS ${CMAKE_CURRENT_SOURCE_DIR}/*.h)
@@ -39,6 +48,10 @@ if (TILES)
     target_include_directories(cataclysm-tiles-common INTERFACE ${CMAKE_CURRENT_SOURCE_DIR})
 
     target_link_libraries(cataclysm-tiles-common PUBLIC third-party)
+    if (ENABLE_FP3D)
+        find_package(OpenGL REQUIRED)
+        target_link_libraries(cataclysm-tiles-common PUBLIC OpenGL::GL)
+    endif()
 
     if (WIN32)
         add_definitions(-DUSE_WINMAIN)

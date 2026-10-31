@@ -1,110 +1,63 @@
-# Cataclysm: Dark Days Ahead
+# CDDA Modern Mode
 
-Cataclysm: Dark Days Ahead is a turn-based survival game set in a post-apocalyptic world. While some have described it as a "zombie game", there is far more to Cataclysm than that. Struggle to survive in a harsh, persistent, procedurally generated world. Scavenge the remnants of a dead civilization for food, equipment, or, if you are lucky, a vehicle with a full tank of gas to get you the hell out of Dodge. Fight to defeat or escape from a wide variety of powerful monstrosities, from zombies to giant insects to killer robots and things far stranger and deadlier, and against the others like yourself, who want what you have...
+[简体中文](README.zh-CN.md) | [Upstream Cataclysm: Dark Days Ahead](https://github.com/CleverRaven/Cataclysm-DDA)
 
-<p align="center">
-    <img src="./data/screenshots/ultica-showcase-sep-2021.png" alt="Tileset: Ultica">
-</p>
+**CDDA Modern Mode** is an unofficial, experimental modernization project built on **Cataclysm: Dark Days Ahead (CDDA) 0.I-1 / Ito-1**. It explores first-person 3D presentation and more accessible mouse-and-keyboard controls while keeping CDDA's underlying turn-based survival simulation.
 
-## Downloads
+> **Development preview, not a finished game or official CDDA release.** The public repository is intended for source review and development. A verified, standalone Windows download has not yet been published.
 
-**Releases** - [Stable](https://cataclysmdda.org/releases/) | [Experimental](https://cataclysmdda.org/experimental/)
+## Goals and implemented foundations
 
-**Source** - The source can be downloaded as a [.zip archive](https://github.com/CleverRaven/Cataclysm-DDA/archive/master.zip), or cloned from our [GitHub repo](https://github.com/CleverRaven/Cataclysm-DDA/).
+- Switch between classic 2D and an experimental first-person 3D view. A separate modernized 2D control mode is under active development.
+- Keep original CDDA world rules, turn processing, saves, combat calculations, movement and collision logic rather than rewriting the game as a real-time survival title.
+- Present terrain, buildings, multiple floors, sky, vegetation and visible entities through an experimental SDL2/OpenGL 3D renderer.
+- Reuse the selected CDDA tileset's visuals where supported, with fallbacks for incomplete mappings.
+- Provide modern mouse/keyboard interaction, a multi-panel inventory, equipment/pocket handling, map, status and other UI entry points.
 
-[![General build matrix](https://github.com/CleverRaven/Cataclysm-DDA/actions/workflows/matrix.yml/badge.svg)](https://github.com/CleverRaven/Cataclysm-DDA/actions/workflows/matrix.yml)
-[![Coverage Status](https://coveralls.io/repos/github/CleverRaven/Cataclysm-DDA/badge.svg?branch=master)](https://coveralls.io/github/CleverRaven/Cataclysm-DDA?branch=master)
-[![Open Source Helpers](https://www.codetriage.com/cleverraven/cataclysm-dda/badges/users.svg)](https://www.codetriage.com/cleverraven/cataclysm-dda)
-[![Commit Activity](https://img.shields.io/github/commit-activity/m/CleverRaven/Cataclysm-DDA)](https://github.com/CleverRaven/Cataclysm-DDA/graphs/contributors)
-[![Lines of Code](https://tokei.rs/b1/github/CleverRaven/Cataclysm-DDA?category=code)](https://github.com/XAMPPRocky/tokei)
-[![TODOs](https://badgen.net/https/api.tickgit.com/badgen/github.com/CleverRaven/Cataclysm-DDA)](https://www.tickgit.com/browse?repo=github.com/CleverRaven/Cataclysm-DDA)
+**Current limitations:** The 3D renderer, controls and modern UI are still under active development. Some actions fall back to original CDDA dialogs. Complete end-to-end combat, mouse/IME interaction, complex buildings, vehicle geometry, compatibility and broad performance testing are **not** claimed as finished. See [development reports](docs/FP3D_PROGRESS.md) and [modern controls status](docs/FP3D_0I1_MODERN_CONTROLS.md) for detailed, dated test evidence and remaining work.
 
-### Packaging status
+## Controls (development builds)
 
-#### Arch Linux
+| Action | Current behavior |
+| --- | --- |
+| Change view/control mode | **F5** switches classic 2D and experimental 3D in the committed baseline; a third modern 2D mode is under development |
+| Controls/help configuration | **F6** opens the mode-specific key configuration |
+| 3D movement | **WASD**, relative to the camera, submits original CDDA movement actions |
+| Look around in 3D | Mouse movement |
+| Modern 3D interface | **Tab** opens the integrated interface; **M** opens the map |
+| Other interactions | Context-sensitive keys and mouse actions; see in-game bindings (may change) |
 
-Ncurses and tiles versions are available in the [community repos](https://www.archlinux.org/packages/?q=cataclysm-dda).
+Not every development runtime contains every in-progress feature. Keys may differ with custom bindings.
 
-```sh
-sudo pacman -S cataclysm-dda
-sudo pacman -S cataclysm-dda-tiles
-```
+## Build and run
 
-#### Fedora
+**Target environment:** Windows, CDDA 0.I-1, SDL2 tiles build and optional experimental OpenGL integration. This repository contains game **source code**, not a self-contained executable installer.
 
-Ncurses and tiles versions are available in the [official repos](https://src.fedoraproject.org/rpms/cataclysm-dda).
+1. Follow the upstream build guidance in [compilation documentation](doc/c++/COMPILING.md) and [CMake documentation](doc/c++/COMPILING-CMAKE.md).
+2. For an experimental Windows graphics build, enable **TILES** and **ENABLE_FP3D** in CMake (the FP3D option requires Windows + Tiles).
+3. Build with the required dependencies, then supply CDDA data files and an appropriate, authorized tileset.
+4. The author's local launcher `tools/run-fp3d.ps1` expects a sibling development `runtime/` directory with a prebuilt executable. That directory is **not part of this source repository**. It is not a standalone installer or a universal quick-start.
 
-```sh
-sudo dnf install cataclysm-dda
-```
+Do not assume that cloning this repository alone produces a ready-to-run game.
 
-#### Debian / Ubuntu
+## Project and upstream
 
-Ncurses and tiles versions are available in the [official repos](https://tracker.debian.org/pkg/cataclysm-dda).
+- **Project:** CDDA Modern Mode (unofficial, experimental).
+- **Upstream:** [CleverRaven/Cataclysm-DDA](https://github.com/CleverRaven/Cataclysm-DDA).
+- **Base:** official `0.I-1` tag, commit `7b2efa5cea38e4d4d97dd0e63b28b9148623da59`.
+- **Implementation:** modern mode additions maintained on the `feature/fp3d-0i` development branch.
+- **Documentation:** [development log](docs/FP3D_PROGRESS.md), [third-party tileset provenance](docs/FP3D_UNDEADPEOPLE.md), [publishing checklist](docs/PUBLISHING.md).
 
-```sh
-sudo apt install cataclysm-dda-curses cataclysm-dda-sdl
-```
+This project is **not affiliated with or endorsed by the official CDDA maintainers**.
 
-#### Flatpak
+## Licenses and third-party assets
 
-Download from [Flathub](https://flathub.org/apps/org.cataclysmdda.CataclysmDDA).
+CDDA's main source/content license is **Creative Commons Attribution-ShareAlike 3.0 Unported (CC BY-SA 3.0)**; some included dependencies, fonts and other files have separate licenses. Preserve applicable upstream notices and the original [LICENSE.txt](LICENSE.txt). Read [Attribution and redistribution notes](docs/ATTRIBUTION.md).
 
-## Compile
+The project's local development environment uses an external **UndeadPeople** tileset, but those downloaded/generated assets are held outside this Git source tree. Their availability in a local build does **not** establish permission to redistribute them in a GitHub Release. Confirm their separate provenance and licenses before packaging. No Minecraft Photon shader pack is included with this repository.
 
-Please read [COMPILING.md](doc/c++/COMPILING.md) - it covers general information and more specific recipes for Linux, OS X, Windows and BSD. See [COMPILER_SUPPORT.md](doc/c++/COMPILER_SUPPORT.md) for details on which compilers we support. And you can always dig for more information in [doc/](https://github.com/CleverRaven/Cataclysm-DDA/tree/master/doc).
+## Contributing and support
 
-We also have the following build guides:
-* Building on Windows with `MSYS2` at [COMPILING-MSYS.md](doc/c++/COMPILING-MSYS.md)
-* Building on Windows with `vcpkg` at [COMPILING-VS-VCPKG.md](doc/c++/COMPILING-VS-VCPKG.md)
-* Building with `cmake` at [COMPILING-CMAKE.md](doc/c++/COMPILING-CMAKE.md)  (*unofficial guide*)
+Please use this project's GitHub issues (once the repository is published) for reports about Modern Mode. For upstream CDDA bugs unrelated to this project, use the [official CDDA issue tracker](https://github.com/CleverRaven/Cataclysm-DDA/issues).
 
-## Contribute
-
-Cataclysm: Dark Days Ahead is the result of contributions from over 1000 volunteers under the Creative Commons Attribution ShareAlike 3.0 license. The code and content of the game is free to use, modify, and redistribute for any purpose whatsoever. See https://creativecommons.org/licenses/by-sa/3.0/ for details.
-Some code distributed with the project is not part of the project and is released under different software licenses; the files covered by different software licenses have their own license notices.
-
-Please see [CONTRIBUTING.md](doc/CONTRIBUTING.md) for details.
-
-Special thanks to the contributors, including but not limited to, people below:
-<a href="https://github.com/cleverraven/cataclysm-dda/graphs/contributors">
-  <img src="https://contrib.rocks/image?repo=cleverraven/cataclysm-dda" />
-</a>
-
-Made with [contrib.rocks](https://contrib.rocks).
-
-## Community
-
-Forums:
-https://discourse.cataclysmdda.org
-
-GitHub repo:
-https://github.com/CleverRaven/Cataclysm-DDA
-
-IRC:
-`#CataclysmDDA` on [Libera Chat](https://libera.chat), https://web.libera.chat/#CataclysmDDA
-
-Official Discord:
-https://discord.gg/jFEc7Yp
-
-## Frequently Asked Questions
-
-#### Is there a tutorial?
-
-Yes, you can find the tutorial in the **Special** menu at the main menu (be aware that due to many code changes the tutorial may not function). You can also access documentation in-game via the `?` key.
-
-#### How can I change the key bindings?
-
-Press the `?` key, followed by the `1` key to see the full list of key commands. Press the `+` key to add a key binding, select which action with the corresponding letter key `a-w`, and then the key you wish to assign to that action.
-
-#### How can I start a new world?
-
-**World** on the main menu will generate a fresh world for you. Select **Create World**.
-
-#### I've found a bug. What should I do?
-
-Please submit an issue on [our GitHub page](https://github.com/CleverRaven/Cataclysm-DDA/issues/) using [bug report template](https://github.com/CleverRaven/Cataclysm-DDA/issues/new?template=bug_report.md). If you're not able to, send an email to `kevin.granade@gmail.com`.
-
-#### I would like to make a suggestion. What should I do?
-
-Please submit an issue on [our GitHub page](https://github.com/CleverRaven/Cataclysm-DDA/issues/) using [feature request template](https://github.com/CleverRaven/Cataclysm-DDA/issues/new?template=feature_request.md).
+The [original upstream README](docs/UPSTREAM_README.md) is retained for reference and attribution.

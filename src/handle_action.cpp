@@ -1,4 +1,13 @@
 #include "game.h" // IWYU pragma: associated
+#if defined(ENABLE_FP3D)
+#include "fp3d_compositor.h"
+#include "fp3d_construction.h"
+#include "fp3d_input.h"
+#include "fp3d_interaction.h"
+#include "fp3d_inventory.h"
+#include "fp3d_modern_ui.h"
+#include "talker.h"
+#endif
 
 #include <chrono>
 #include <cmath>
@@ -243,6 +252,14 @@ class user_turn
 
 input_context game::get_player_input( std::string &action )
 {
+#if defined(ENABLE_FP3D)
+    if( fp3d_compositor::turn_based() && !u.is_dead_state() && !u.activity &&
+        fp3d_modern_ui::take_resume() ) {
+        action = "FP3D_PANEL";
+        return get_default_mode_input_context();
+    }
+#endif
+
     map &here = get_map();
 
     const tripoint_bub_ms pos = u.pos_bub( here );
@@ -582,12 +599,12 @@ static void pldrive( point_rel_ms d )
     pldrive( tripoint_rel_ms( d, 0 ) );
 }
 
-static void open()
+static void open( const std::optional<tripoint_bub_ms> &target = std::nullopt )
 {
     map &here = get_map();
 
     avatar &player_character = get_avatar();
-    const std::optional<tripoint_bub_ms> openp_ = choose_adjacent_highlight( here, _( "Open where?" ),
+    const std::optional<tripoint_bub_ms> openp_ = target ? target : choose_adjacent_highlight( here, _( "Open where?" ),
             pgettext( "no door, gate, curtain, etc.", "There is nothing that can be opened nearby." ),
             ACTION_OPEN, false );
 
@@ -2275,8 +2292,11 @@ static std::map<action_id, std::string> get_actions_disabled_mounted()
 }
 
 bool game::do_regular_action( action_id &act, avatar &player_character,
-                              const std::optional<tripoint_bub_ms> &mouse_target )
+                              const std::optional<tripoint_bub_ms> &mouse_target, bool quick_pickup )
 {
+#if !defined(ENABLE_FP3D)
+    ( void )quick_pickup;
+#endif
     map &here = get_map();
 
     item_location weapon = player_character.get_wielded_item();
@@ -2491,7 +2511,7 @@ bool game::do_regular_action( action_id &act, avatar &player_character,
             break;
 
         case ACTION_OPEN:
-            open();
+            open( mouse_target );
             break;
 
         case ACTION_CLOSE:
@@ -2531,6 +2551,11 @@ bool game::do_regular_action( action_id &act, avatar &player_character,
 
         case ACTION_PICKUP:
         case ACTION_PICKUP_ALL:
+#if defined(ENABLE_FP3D)
+            if( quick_pickup && mouse_target ) {
+                fp3d_interaction::quick_pickup( player_character, here, *mouse_target );
+            } else
+#endif
             if( mouse_target ) {
                 pickup( *mouse_target );
             } else {
@@ -2558,9 +2583,22 @@ bool game::do_regular_action( action_id &act, avatar &player_character,
             butcher();
             break;
 
-        case ACTION_CHAT:
+        case ACTION_CHAT: {
+#if defined(ENABLE_FP3D)
+            const auto selected_npc = fp3d_inventory::take_talking_npc_id();
+            if( mouse_target ) {
+                if( npc *target = get_creature_tracker().creature_at<npc>( *mouse_target );
+                    target && !target->is_dead_state() &&
+                    ( !selected_npc || target->getID().get_value() == *selected_npc ) &&
+                    player_character.sees( here, *target ) &&
+                    square_dist( player_character.pos_bub( here ), *mouse_target ) <= 1 ) {
+                    player_character.talk_to( get_talker_for( *target ) );
+                }
+            } else
+#endif
             chat();
             break;
+        }
 
         case ACTION_PEEK:
             peek();
@@ -2758,7 +2796,11 @@ bool game::do_regular_action( action_id &act, avatar &player_character,
             break;
 
         case ACTION_CRAFT:
+#if defined(ENABLE_FP3D)
+            player_character.craft( std::nullopt, fp3d_inventory::take_craft_recipe() );
+#else
             player_character.craft();
+#endif
             break;
 
         case ACTION_RECRAFT:
@@ -2781,6 +2823,12 @@ bool game::do_regular_action( action_id &act, avatar &player_character,
             if( player_character.in_vehicle ) {
                 add_msg( m_info, _( "You can't construct while in a vehicle." ) );
             } else {
+#if defined(ENABLE_FP3D)
+                const auto group = fp3d_inventory::take_construction_group();
+                if( !group.is_null() ) {
+                    fp3d_construction::begin( group );
+                } else
+#endif
                 construction_menu( false );
             }
             break;
@@ -3072,6 +3120,11 @@ bool game::do_regular_action( action_id &act, avatar &player_character,
             break;
 
         case ACTION_ITEMACTION:
+#if defined(ENABLE_FP3D)
+            if( fp3d_inventory::pending() ) {
+                fp3d_inventory::execute_pending( player_character, here );
+            } else
+#endif
             item_action_menu();
             break;
 
@@ -3088,6 +3141,10 @@ bool game::do_regular_action( action_id &act, avatar &player_character,
 
 bool game::handle_action()
 {
+#if defined(ENABLE_FP3D)
+    fp3d_compositor::begin_action();
+    fp3d_inventory::clear_pending();
+#endif
     map &here = get_map();
 
     std::string action;
@@ -3135,6 +3192,21 @@ bool game::handle_action()
     // If performing an action with right mouse button, co-ordinates
     // of location clicked.
     std::optional<tripoint_bub_ms> mouse_target;
+    bool quick_pickup = false;
+#if defined(ENABLE_FP3D)
+    if( action.compare( 0, 5, "FP3D_" ) == 0 ) {
+        if( !fp3d_compositor::turn_based() ) { return false; }
+        const auto intent = fp3d_interaction::resolve( action, fp3d_compositor::interaction_target(), player_character, here );
+        if( !intent ) {
+            return false;
+        }
+        action = action_ident( intent->action );
+        mouse_target = intent->position;
+        quick_pickup = intent->quick_pickup;
+        player_character.clear_destination();
+        destination_preview.clear();
+    }
+#endif
 
     if( uquit == QUIT_WATCH && action == "QUIT" ) {
         uquit = QUIT_DIED;
@@ -3145,8 +3217,12 @@ bool game::handle_action()
         act = look_up_action( action );
 
         if( act == ACTION_KEYBINDINGS ) {
-            // already handled by input context
-            return false;
+            // Native 2D already handles help inside its input context. The 3D
+            // profile selector is dispatched below, after resolving the key.
+#if defined(ENABLE_FP3D)
+            if( !fp3d_compositor::turn_based() )
+#endif
+            { return false; }
         }
 
         if( act == ACTION_MAIN_MENU ) {
@@ -3183,7 +3259,14 @@ bool game::handle_action()
         if( act == ACTION_KEYBINDINGS ) {
             player_character.clear_destination();
             destination_preview.clear();
-            act = ctxt.display_menu( true );
+#if defined(ENABLE_FP3D)
+            if( fp3d_compositor::captures_game_input() ) {
+                act = fp3d_input::display_bindings( ctxt );
+            } else
+#endif
+            {
+                act = ctxt.display_menu( true );
+            }
             if( act == ACTION_NULL ) {
                 return false;
             }
@@ -3269,6 +3352,9 @@ bool game::handle_action()
     gamemode->pre_action( act );
 
     int before_action_moves = player_character.get_moves();
+#if defined(ENABLE_FP3D)
+    const tripoint_abs_ms fp3d_before = player_character.pos_abs();
+#endif
 
     // These actions are allowed while deathcam is active. Registered in game::get_player_input
     if( uquit == QUIT_WATCH || !player_character.is_dead_state() ) {
@@ -3277,14 +3363,24 @@ bool game::handle_action()
 
     // actions allowed only while alive
     if( !player_character.is_dead_state() ) {
-        if( !do_regular_action( act, player_character, mouse_target ) ) {
+        if( !do_regular_action( act, player_character, mouse_target, quick_pickup ) ) {
             return false;
         }
     }
-    if( act != ACTION_TIMEOUT ) {
+    if( act != ACTION_TIMEOUT
+#if defined(ENABLE_FP3D)
+        && !fp3d_compositor::turn_based()
+#endif
+      ) {
         player_character.mod_moves( -current_turn.moves_elapsed() );
     }
     gamemode->post_action( act );
+#if defined(ENABLE_FP3D)
+    const point_rel_ms fp3d_step = player_character.in_vehicle || player_character.is_mounted() ?
+                                 point_rel_ms::zero : get_delta_from_movement_action( act, iso_rotate::yes );
+    fp3d_compositor::movement_finished( fp3d_before, player_character.pos_abs(),
+                                       tripoint_rel_ms( fp3d_step, 0 ) );
+#endif
 
     player_character.movecounter = ( !player_character.is_dead_state() ? ( before_action_moves -
                                      player_character.get_moves() ) : 0 );

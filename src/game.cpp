@@ -1,5 +1,11 @@
 #include "game.h"
 
+#if defined(ENABLE_FP3D)
+#include "fp3d_compositor.h"
+#include "fp3d_snapshot.h"
+#include "fp3d_input.h"
+#endif
+
 #include <algorithm>
 #include <bitset>
 #include <chrono>
@@ -459,6 +465,7 @@ game::game() :
     next_npc_id( 1 ),
     next_mission_id( 1 ),
     remoteveh_cache_time( calendar::before_time_starts ),
+    gamemode( std::make_unique<special_game>() ),
     tileset_zoom( DEFAULT_TILESET_ZOOM ),
     last_mouse_edge_scroll( std::chrono::steady_clock::now() )
 {
@@ -2678,6 +2685,9 @@ tripoint_rel_omt game::mouse_edge_scrolling_overmap( input_context &ctxt )
 input_context get_default_mode_input_context()
 {
     input_context ctxt( "DEFAULTMODE", keyboard_mode::keycode );
+#if defined(ENABLE_FP3D)
+    fp3d_input::register_world_actions( ctxt );
+#endif
     // Because those keys move the character, they don't pan, as their original name says
     ctxt.set_iso( true );
     ctxt.register_action( "UP", to_translation( "Move north" ) );
@@ -4198,6 +4208,13 @@ void game::draw( ui_adaptor &ui )
     if( blink_active_phase ) {
         draw_blink_curses();
     }
+#if defined(ENABLE_FP3D)
+    // Prepare the 3D view before Tiles draws or memorizes its 2D viewport.
+    if( fp3d_compositor::requested() && ter_view_p.z() == u.posz() ) {
+        fp3d_snapshot::prepare_view( u, here );
+        fp3d_compositor::publish( fp3d_snapshot::capture( u, here ) );
+    }
+#endif
     wnoutrefresh( w_terrain );
 
     draw_panels( true );

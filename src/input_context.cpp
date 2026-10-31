@@ -36,6 +36,11 @@
 #include "translations.h"
 #include "ui_manager.h"
 
+#if defined(ENABLE_FP3D)
+#include "fp3d_compositor.h"
+#include "fp3d_input.h"
+#endif
+
 enum class kb_menu_status {
     remove, reset, add, add_global, execute, show, filter
 };
@@ -150,6 +155,22 @@ const std::string &input_context::input_to_action( const input_event &inp ) cons
             }
         }
     }
+#if defined(ENABLE_FP3D)
+    // Preserve simple custom character shortcuts while gameplay bypasses IMEs.
+    // Explicit key-code bindings above always take precedence.
+    if( category == "DEFAULTMODE" && fp3d_compositor::captures_game_input() &&
+        inp.type == input_event_t::keyboard_code && inp.sequence.size() == 1 &&
+        !inp.modifiers.count( keymod_t::ctrl ) && !inp.modifiers.count( keymod_t::alt ) ) {
+        int key = inp.sequence.front();
+        const bool shift = inp.modifiers.count( keymod_t::shift );
+        if( key >= ' ' && key <= '~' && ( !shift || ( key >= 'a' && key <= 'z' ) ) ) {
+            if( shift ) {
+                key = key - 'a' + 'A';
+            }
+            return input_to_action( input_event( key, input_event_t::keyboard_char ) );
+        }
+    }
+#endif
     return CATA_ERROR;
 }
 
@@ -433,7 +454,14 @@ const std::string &input_context::handle_input()
 
 const std::string &input_context::handle_input( const int timeout )
 {
+#if defined(ENABLE_FP3D)
+    fp3d_compositor::set_input_context( category );
+#endif
     const int old_timeout = inp_mngr.get_timeout();
+#if defined(ENABLE_FP3D)
+    // Native activities and auto-move poll DEFAULTMODE without waiting.
+    const bool nonblocking = ( timeout >= 0 ? timeout : old_timeout ) == 0;
+#endif
     if( timeout >= 0 ) {
         inp_mngr.set_timeout( timeout );
     }
@@ -441,7 +469,36 @@ const std::string &input_context::handle_input( const int timeout )
     const std::string *result = &CATA_ERROR;
     while( true ) {
 
+#if defined(ENABLE_FP3D)
+        const bool fp3d_world = !nonblocking && ( category == "DEFAULTMODE" || category == "FP3D_BUILD" ) && fp3d_compositor::captures_game_input();
+        const bool fp3d_idle = !nonblocking && category == "DEFAULTMODE" && fp3d_compositor::turn_based();
+        inp_mngr.set_timeout( fp3d_idle ? 16 : timeout >= 0 ? timeout : old_timeout );
+        if( fp3d_world ) {
+            const auto intent = fp3d_input::world_gestures().poll( SDL_GetTicks() );
+            if( !intent.empty() && is_registered_action( intent ) ) {
+                next_action.text = intent;
+                result = &next_action.text;
+                break;
+            }
+        }
+#endif
         next_action = inp_mngr.get_input_event( preferred_keyboard_mode );
+#if defined(ENABLE_FP3D)
+        if( !nonblocking && category == "DEFAULTMODE" && fp3d_compositor::turn_based() && next_action.type == input_event_t::timeout ) {
+            continue; // Display/input polling never submits a native wait action.
+        }
+#endif
+#if defined(ENABLE_FP3D)
+        if( ( category == "DEFAULTMODE" || category == "FP3D_BUILD" ) && fp3d_compositor::captures_game_input() ) {
+            const auto mapped = fp3d_input::resolve( fp3d_input::mode::first_person_3d,
+                                next_action, fp3d_compositor::heading(), fp3d_input::vehicle_controls() );
+            if( !mapped.empty() && is_registered_action( mapped ) ) {
+                next_action.text = mapped;
+                result = &next_action.text;
+                break;
+            }
+        }
+#endif
         if( next_action.type == input_event_t::timeout ) {
             result = &TIMEOUT;
             break;
@@ -458,6 +515,13 @@ const std::string &input_context::handle_input( const int timeout )
 
         // Special help action
         if( action == "HELP_KEYBINDINGS" ) {
+#if defined(ENABLE_FP3D)
+            // The main game dispatcher opens the two-profile selector in 3D.
+            if( category == "DEFAULTMODE" && fp3d_compositor::captures_game_input() ) {
+                result = &action;
+                break;
+            }
+#endif
             inp_mngr.reset_timeout();
             display_menu();
             inp_mngr.set_timeout( timeout );

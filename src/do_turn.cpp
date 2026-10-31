@@ -1,4 +1,5 @@
 #include "do_turn.h"
+#include "fp3d_regression.h"
 
 #if defined(EMSCRIPTEN)
 #include <emscripten.h>
@@ -454,6 +455,9 @@ void overmap_npc_move()
 // Returns true if game is over (death, saved, quit, etc)
 bool do_turn()
 {
+#if defined(TILES) && defined(ENABLE_FP3D)
+    fp3d_regression::turn_probe fp3d_probe;
+#endif
     if( g->is_game_over() ) {
         return turn_handler::cleanup_at_end();
     }
@@ -527,6 +531,9 @@ bool do_turn()
 
     g->debug_hour_timer.print_time();
 
+#if defined(TILES) && defined(ENABLE_FP3D)
+    fp3d_probe.stage( "body_weather" );
+#endif
     u.update_body();
 
     // Auto-save if autosave is enabled
@@ -560,6 +567,9 @@ bool do_turn()
         sfx::do_hearing_loss();
     }
 
+#if defined(TILES) && defined(ENABLE_FP3D)
+    fp3d_probe.stage( "player_action" );
+#endif
     if( !u.has_effect( effect_sleep ) || g->uquit == QUIT_WATCH ) {
         if( u.get_moves() > 0 || g->uquit == QUIT_WATCH ) {
             while( u.get_moves() > 0 || g->uquit == QUIT_WATCH ) {
@@ -639,6 +649,9 @@ bool do_turn()
         g->calc_driving_offset( veh );
     }
 
+#if defined(TILES) && defined(ENABLE_FP3D)
+    fp3d_probe.stage( "map_simulation" );
+#endif
     scent_map &scent = get_scent();
     // No-scent debug mutation has to be processed here or else it takes time to start working
     if( !u.has_flag( STATIC( json_character_flag( "NO_SCENT" ) ) ) ) {
@@ -663,10 +676,19 @@ bool do_turn()
     // Update vision caches for monsters. If this turns out to be expensive,
     // consider a stripped down cache just for monsters.
     m.build_map_cache( levz, true );
+#if defined(TILES) && defined(ENABLE_FP3D)
+    fp3d_probe.stage( "monster_movement" );
+#endif
     monmove();
+#if defined(TILES) && defined(ENABLE_FP3D)
+    fp3d_probe.stage( "overmap_npcs" );
+#endif
     if( calendar::once_every( time_between_npc_OM_moves ) ) {
         overmap_npc_move();
     }
+#if defined(TILES) && defined(ENABLE_FP3D)
+    fp3d_probe.stage( "field_emissions" );
+#endif
     if( calendar::once_every( 10_seconds ) ) {
         for( const tripoint_bub_ms &elem : m.get_furn_field_locations() ) {
             const furn_t &furn = *m.furn( elem );
@@ -681,8 +703,14 @@ bool do_turn()
             }
         }
     }
+#if defined(TILES) && defined(ENABLE_FP3D)
+    fp3d_probe.stage( "player_turn" );
+#endif
     g->mon_info_update();
     u.process_turn();
+#if defined(TILES) && defined(ENABLE_FP3D)
+    fp3d_probe.stage( "weather_redraw" );
+#endif
     if( u.get_moves() < 0 && get_option<bool>( "FORCE_REDRAW" ) ) {
         ui_manager::redraw();
         refresh_display();
@@ -692,6 +720,9 @@ bool do_turn()
         handle_weather_effects( weather.weather_id );
     }
 
+#if defined(TILES) && defined(ENABLE_FP3D)
+    fp3d_probe.stage( "wait_redraw" );
+#endif
     const bool player_is_sleeping = u.has_effect( effect_sleep );
     bool wait_redraw = false;
     std::string wait_message;

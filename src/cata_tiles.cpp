@@ -1,5 +1,9 @@
 #if defined(TILES)
 #include "cata_tiles.h"
+#if defined(ENABLE_FP3D)
+#include "fp3d_materials.h"
+#include "fp3d_compositor.h"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -364,7 +368,20 @@ void cata_tiles::load_tileset( const std::string &tileset_id, const bool prechec
     // reset the overlay ordering from the previous loaded tileset
     tileset_mutation_overlay_ordering.clear();
 
+#if defined(ENABLE_FP3D)
+    const bool fp3d_primary = fp3d_compositor::requested() && !precheck &&
+                             tileset_id == get_option<std::string>( "TILES" );
+    if( fp3d_primary ) {
+        // The native loader may pump events while replacing resources.
+        fp3d_materials::release();
+    }
+#endif
     tileset_ptr = cache.load_tileset( tileset_id, renderer, precheck, force, pump_events, terrain );
+#if defined(ENABLE_FP3D)
+    if( fp3d_primary ) {
+        fp3d_materials::set_tileset( tileset_ptr, renderer );
+    }
+#endif
 
     set_draw_scale( 16 );
 
@@ -1357,6 +1374,11 @@ void cata_tiles::draw( const point &dest, const tripoint_bub_ms &center, int wid
 
     init_light();
     map &here = get_map();
+#if defined(ENABLE_FP3D)
+    const bool skip_covered_map = fp3d_compositor::covers_map( here.get_abs( center ) );
+#else
+    constexpr bool skip_covered_map = false;
+#endif
     const visibility_variables &cache = here.get_visibility_variables_cache();
 
     o = is_isometric() ? center.xy().raw() : center.xy().raw() - point( POSX, POSY );
@@ -1754,7 +1776,10 @@ void cata_tiles::draw( const point &dest, const tripoint_bub_ms &center, int wid
     // Multi z-level draw mode
     // Start drawing from the lowest visible z-level (some off-screen tiles
     // are considered visible here to simplify the logic.)
-    int cur_zlevel = std::max( center.z() - fov_3d_z_range, -OVERMAP_DEPTH );
+    // Preserve the native visibility and memory passes, while omitting the
+    // eleven sprite layers hidden behind an opaque first-person scene.
+    int cur_zlevel = skip_covered_map ? center.z() + 1 :
+                     std::max( center.z() - fov_3d_z_range, -OVERMAP_DEPTH );
     while( cur_zlevel <= center.z() ) {
         const half_open_rectangle<point> &cur_any_tile_range = is_isometric()
                 ? z_any_tile_range[center.z() - cur_zlevel] : top_any_tile_range;
@@ -1808,7 +1833,7 @@ void cata_tiles::draw( const point &dest, const tripoint_bub_ms &center, int wid
     }
 
     // display number of monsters to spawn in mapgen preview
-    for( int row = top_any_tile_range.p_min.y; row < top_any_tile_range.p_max.y; row ++ ) {
+    for( int row = top_any_tile_range.p_min.y; !skip_covered_map && row < top_any_tile_range.p_max.y; row ++ ) {
         for( const tile_render_info &p : here.draw_points_cache[center.z()][row] ) {
             const tile_render_info::sprite *const
             var = std::get_if<tile_render_info::sprite>( &p.var );
@@ -1850,7 +1875,7 @@ void cata_tiles::draw( const point &dest, const tripoint_bub_ms &center, int wid
     for( int mem_y = min_visible.y; mem_y <= max_visible.y; mem_y++ ) {
         for( int mem_x = min_visible.x; mem_x <= max_visible.x; mem_x++ ) {
             const point colrow = player_to_tile( { mem_x, mem_y } );
-            if( is_isometric() && top_any_tile_range.contains( colrow ) ) {
+            if( !skip_covered_map && is_isometric() && top_any_tile_range.contains( colrow ) ) {
                 continue;
             }
             const tripoint_bub_ms p( mem_x, mem_y, center.z() );
