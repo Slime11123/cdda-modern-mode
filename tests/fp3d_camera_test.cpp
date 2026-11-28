@@ -12,6 +12,37 @@
 #include "player_helpers.h"
 #include "type_id.h"
 
+TEST_CASE( "fp3d_view_transition_moves_both_ways_and_can_reverse", "[fp3d][camera]" )
+{
+    using namespace fp3d_camera;
+    const pose first{ 170.f, -20.f, { 2.f, 3.f, 1.6f } };
+    const pose above{ -170.f, 60.f, { 8.f, 12.f, 16.f } };
+    view_transition transition;
+    CHECK_FALSE( transition.active( 100 ) );
+    transition.start( first, 100 );
+    CHECK( transition.sample( above, 100 ).eye.height == Approx( first.eye.height ) );
+    const auto middle = transition.sample( above, 400 );
+    CHECK( middle.eye.x == Approx( 5.f ) );
+    CHECK( middle.eye.y == Approx( 7.5f ) );
+    CHECK( middle.eye.height == Approx( 8.8f ) );
+    CHECK( middle.pitch == Approx( 20.f ) );
+    CHECK( middle.yaw == Approx( 180.f ) );
+    CHECK( transition.active( 699 ) );
+    CHECK_FALSE( transition.active( 700 ) );
+    CHECK( transition.sample( above, 700 ).eye.height == above.eye.height );
+    // The source remains in world space when a native step rebases the scene.
+    CHECK( transition.sample( above, 100, -1.f, 2.f ).eye.x == Approx( 1.f ) );
+    CHECK( transition.sample( above, 100, -1.f, 2.f ).eye.y == Approx( 5.f ) );
+    transition.start( middle, 400 );
+    CHECK( transition.sample( first, 400 ).eye.height == middle.eye.height );
+    CHECK( transition.sample( first, 700 ).eye.height < middle.eye.height );
+    CHECK( transition.active( 999 ) );
+    CHECK_FALSE( transition.active( 1000 ) );
+    CHECK( transition.sample( first, 1000 ).eye.height == first.eye.height );
+    transition.reset();
+    CHECK_FALSE( transition.active( 400 ) );
+}
+
 TEST_CASE( "fp3d_overhead_zoom_smoothly_fades_upper_open_structures",
            "[fp3d][camera][open_structure]" )
 {

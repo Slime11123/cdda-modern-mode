@@ -17,6 +17,9 @@
 namespace fp3d_menu
 {
 
+//! Override the tileset search path before initializing the isolated worker's options.
+void set_worker_user_gfx( const std::string &path );
+
 enum class demo_state {
     idle,        //!< No session has been started yet.
     starting,    //!< Session running, no usable frame yet.

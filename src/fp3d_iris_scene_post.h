@@ -4,11 +4,14 @@
 
 #if defined(TILES) && defined(ENABLE_FP3D)
 #include <charconv>
+#include <cctype>
+#include <cstring>
 #include <functional>
 #include <set>
 
 #include "fp3d_iris_gpu_program.h"
 #include "fp3d_iris_materials.h"
+#include "fp3d_iris_storage_buffers.h"
 #include "fp3d_gpu_textured.h"
 #include "fp3d_shaderpacks.h"
 
@@ -23,6 +26,65 @@ class scene_post
         graph_image_spec spec;
     };
     using gpu_texture_set = std::map<std::string, gpu_sampled_texture>;
+    struct loaded_compute_program {
+        shader_layout layout;
+        std::shared_ptr<SDL_GPUComputePipeline> pipeline;
+        std::vector<SDL_GPUSampler *> samplers;
+        std::string shadow_program{};
+        bool setup = false;
+    };
+
+    static bool prepare_indexed_dispatches( compute_stage &stage, const shader_layout &layout,
+                                           const graphics_stage &geometry ) {
+        static_assert( sizeof( fp3d_geometry::vertex ) == 48 && sizeof( fp3d_gpu::mesh_instance ) == 48 );
+        static_assert( offsetof( fp3d_gpu::mesh_instance, uv_rect ) == 16 &&
+                       offsetof( fp3d_gpu::mesh_instance, tint ) == 32 );
+        const auto &compute = *layout.compute;
+        const auto offset = layout.uniforms.at( "cata_iris_replay_draw" ).offset;
+        auto &dispatches = stage.indexed_dispatches.emplace();
+        if( geometry.draw_vertex_constants.size() != geometry.draws.size() ) {
+            return SDL_SetError( "Missing Iris shadow replay draw constants" );
+        }
+        for( size_t i = 0; i < geometry.draws.size(); ++i ) {
+            const auto &draw = geometry.draws[i];
+            const auto &constants = geometry.draw_vertex_constants[i];
+            const auto instance_bytes = ( Uint64( draw.first_instance ) + draw.instance_count ) *
+                                        sizeof( fp3d_gpu::mesh_instance );
+            if( !draw.ready() || instance_bytes > SDL_MAX_UINT32 ||
+                offset > constants.size() || constants.size() - offset < 16 ) {
+                return SDL_SetError( "Unsupported Iris shadow replay draw range" );
+            }
+            const std::array<std::pair<SDL_GPUBuffer *, Uint32>, 3> sources{ {
+                    { draw.mesh->vertex_buffer(), draw.mesh->native_vertex_bytes() },
+                    { draw.mesh->index_buffer(), draw.mesh->index_count() * Uint32( sizeof( Uint32 ) ) },
+                    { draw.instances, static_cast<Uint32>( instance_bytes ) }
+                } };
+            std::vector<std::pair<SDL_GPUBuffer *, Uint32>> buffers;
+            for( const unsigned binding : *compute.shadow_replay_buffers ) {
+                buffers.push_back( sources[binding - 9] );
+            }
+            // Split draws on the SDL dispatch limits. Indices and instances
+            // retain their original offsets even for subranges of one draw.
+            constexpr unsigned group_limit = 65535;
+            for( Uint32 first = 0; first < draw.index_count; ) {
+                const Uint32 threads = compute.threads[0];
+                const Uint32 count = std::min( draw.index_count - first, group_limit * threads );
+                for( Uint32 instance = 0; instance < draw.instance_count; ) {
+                    const Uint32 instances = std::min( draw.instance_count - instance, group_limit );
+                    indexed_compute_dispatch dispatch{ { ( count + threads - 1 ) / threads, instances, 1 },
+                                                       constants, buffers };
+                    const std::array<Uint32, 4> range{ draw.first_index + first, count,
+                        draw.first_instance + instance, instances
+                    };
+                    std::memcpy( dispatch.constants.data() + offset, range.data(), sizeof( range ) );
+                    dispatches.push_back( std::move( dispatch ) );
+                    instance += instances;
+                }
+                first += count;
+            }
+        }
+        return true;
+    }
 
     public:
         struct frame_slot {
@@ -31,10 +93,12 @@ class scene_post
             graph_texture scene_color;
             std::map<std::string, graph_texture> cleared_inputs;
             std::map<std::string, graph_texture> readonly_images;
+            std::map<unsigned, storage_buffer_resource> storage_buffers;
             uniform_smoothing smoothing;
             std::optional<float> uniform_time;
             float wetness = 0.f;
             SDL_GPUTexture *atlas = nullptr;
+            std::array<Uint32, 2> extent{};
             std::shared_ptr<const gpu_texture_set> pack_textures;
         };
         using geometry_binder = std::function<bool( const shader_layout &, const uniform_values &,
@@ -49,6 +113,7 @@ class scene_post
 
         using shadow_binder = std::function<bool( std::string_view, const shader_layout &,
                               const uniform_values &, graphics_stage & )>;
+        using stage_observer = std::function<bool( const graph_pass &, const pack_graph_images & )>;
 
         bool update( SDL_GPUDevice *device, const fp3d_shaderpacks::iris_compile_state &compiled ) {
             if( compiled.running ) {
@@ -59,6 +124,8 @@ class scene_post
             }
             revision_ = compiled.revision;
             programs_.clear();
+            compute_programs_.clear();
+            compute_samplers_.reset();
             pack_textures_.reset();
             held_items_.reset();
             water_fallback_reason_.clear();
@@ -82,11 +149,8 @@ class scene_post
                 water_fallback_reason_ = "pack does not provide gbuffers_water";
             } else {
                 const auto block = compiled.properties.materials.find( "block.properties" );
-                virtual_material water;
-                water.shader_id = "minecraft:water";
-                water.surface = material_surface::water;
                 if( block == compiled.properties.materials.end() ||
-                    !material_id_map( block->second ).resolve( water ) ) {
+                    !material_id_map( block->second ).has_selector( "minecraft:water" ) ) {
                     water_fallback_reason_ = "pack does not map minecraft:water in block.properties";
                 }
             }
@@ -121,9 +185,11 @@ class scene_post
                      const water_background &record_background = {},
                      const opaque_binder &bind_opaque = {},
                      const shadow_binder &bind_shadow = {}, const frame_slot *previous = nullptr,
-                     bool retain_render_history = true ) const {
+                     bool retain_render_history = true, const stage_observer &observe_stage = {} ) const {
             const bool same_history = previous && previous != &slot && previous->revision == revision_ &&
                                       previous->uniform_time && time_seconds >= *previous->uniform_time;
+            const std::array extent{ target.width(), target.height() };
+            const bool run_setup = !same_history || !previous->images || previous->extent != extent;
             const float elapsed = same_history ? time_seconds - *previous->uniform_time : 0.f;
             float rain = 0.f;
             if( const auto value = values.find( "rainStrength" ); value != values.end() ) {
@@ -157,26 +223,43 @@ class scene_post
                     smoothing = previous->smoothing;
                 }
                 std::set<std::string> required;
-                for( const auto &[name, program] : programs_ ) {
-                    for( const auto *layout : { &program.vertex, &program.fragment } ) {
-                        for( const auto &[uniform, member] : layout->uniforms ) {
-                            if( properties_.uniform_expressions.count( uniform ) ) {
-                                required.insert( uniform );
-                            }
+                const auto require_uniforms = [&]( const shader_layout &layout ) {
+                    for( const auto &[uniform, member] : layout.uniforms ) {
+                        if( properties_.uniform_expressions.count( uniform ) ) {
+                            required.insert( uniform );
                         }
                     }
+                };
+                for( const auto &[name, program] : programs_ ) {
+                    require_uniforms( program.vertex );
+                    require_uniforms( program.fragment );
+                }
+                for( const auto &[name, program] : compute_programs_ ) {
+                    require_uniforms( program.layout );
                 }
                 const auto error = apply_custom_uniforms( properties_, required, values, &smoothing, elapsed );
                 if( !error.empty() ) {
                     return SDL_SetError( "%s", error.c_str() );
                 }
             }
+            if( !prepare_storage_buffers( command, target.device(), target.width(), target.height(), properties_,
+                                          storage_requirements_, storage_initializers_,
+                                          same_history ? &previous->storage_buffers : nullptr,
+                                          slot.storage_buffers ) ) {
+                return false;
+            }
             std::map<std::string, graphics_stage> stages;
             for( const auto &[name, program] : programs_ ) {
                 auto stage = program.program->stage();
+                for( const auto &buffer : program.vertex.storage_buffers ) {
+                    stage.vertex_storage.push_back( slot.storage_buffers.at( buffer.index ).buffer.get() );
+                }
+                for( const auto &buffer : program.fragment.storage_buffers ) {
+                    stage.fragment_storage.push_back( slot.storage_buffers.at( buffer.index ).buffer.get() );
+                }
                 packed_uniforms vertex;
                 const bool model = fp3d_shaderpacks::is_iris_model_program( name );
-                if( model || fp3d_shaderpacks::is_iris_terrain_program( name ) ) {
+                if( model || fp3d_shaderpacks::is_iris_terrain_program( name ) || name == "gbuffers_weather" ) {
                     if( !bind_opaque ) {
                         return SDL_SetError( "Missing native Iris draw provider for %s", name.c_str() );
                     }
@@ -216,8 +299,67 @@ class scene_post
                 stage.fragment_constants = std::move( fragment.bytes );
                 stages.emplace( name, std::move( stage ) );
             }
+            std::map<std::string, compute_stage> compute_stages;
+            for( const auto &[name, program] : compute_programs_ ) {
+                packed_uniforms uniforms;
+                graphics_stage replay;
+                const bool skip_dispatch = program.setup && !run_setup;
+                if( program.shadow_program.empty() ) {
+                    if( !skip_dispatch ) {
+                        uniforms = pack_frame_uniforms( program.layout, values );
+                    }
+                } else {
+                    if( !bind_shadow ) {
+                        return SDL_SetError( "Missing native Iris shadow replay draw provider" );
+                    }
+                    auto replay_values = values;
+                    replay_values["cata_iris_replay_draw"] = std::vector<std::uint32_t>( 4 );
+                    if( !bind_shadow( program.shadow_program, program.layout, replay_values, replay ) ) {
+                        return false;
+                    }
+                }
+                if( !uniforms.error.empty() ) {
+                    return SDL_SetError( "%s", uniforms.error.c_str() );
+                }
+                if( !uniforms.missing.empty() ) {
+                    return SDL_SetError( "Unbound Iris %s constant: %s", name.c_str(), uniforms.missing.front().c_str() );
+                }
+                const auto &compute = *program.layout.compute;
+                auto groups = compute.groups;
+                if( compute.render_scale ) {
+                    groups[2] = 1;
+                    for( size_t i = 0; i < extent.size(); ++i ) {
+                        const double count = std::ceil( extent[i] * ( *compute.render_scale )[i] / compute.threads[i] );
+                        if( count < 1 || count > 65535 ) {
+                            return SDL_SetError( "Iris compute render dispatch out of range in %s", name.c_str() );
+                        }
+                        groups[i] = static_cast<unsigned>( count );
+                    }
+                }
+                const auto readonly = std::count_if( program.layout.samplers.begin(), program.layout.samplers.end(),
+                []( const auto &entry ) {
+                    return entry.readonly_texture;
+                } );
+                compute_stage stage{ program.pipeline.get(), program.samplers,
+                                     std::move( uniforms.bytes ), groups, static_cast<size_t>( readonly ) };
+                stage.skip_dispatch = skip_dispatch;
+                if( !program.shadow_program.empty() && !prepare_indexed_dispatches( stage, program.layout, replay ) ) {
+                    return false;
+                }
+                for( const auto &buffer : program.layout.storage_buffers ) {
+                    auto *resource = slot.storage_buffers.at( buffer.index ).buffer.get();
+                    if( buffer.readonly ) {
+                        stage.storage_reads.push_back( resource );
+                    } else {
+                        SDL_GPUStorageBufferReadWriteBinding binding{};
+                        binding.buffer = resource;
+                        stage.storage_writes.push_back( binding );
+                    }
+                }
+                compute_stages.emplace( name, std::move( stage ) );
+            }
 
-            if( slot.revision != revision_ || !slot.images || slot.atlas != atlas.texture ) {
+            if( slot.revision != revision_ || !slot.images || slot.atlas != atlas.texture || slot.extent != extent ) {
                 const auto scene = borrow_scene_images( target );
                 std::map<std::string, graph_image_spec> specs;
                 for( const auto &[name, format] : formats_ ) {
@@ -252,7 +394,7 @@ class scene_post
                     }
                     for( const auto &[name, spec] : import_specs ) {
                         auto image = create_graph_texture( target.device(), spec,
-                                     SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER );
+                                     SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | graph_image_read_usage( spec.format ) );
                         if( !image ) {
                             return false;
                         }
@@ -274,25 +416,32 @@ class scene_post
                 if( !slot.images ) {
                     return false;
                 }
-                // SDL forbids combining sampled and graphics storage usage.
+                // Integer resources already have native storage-read views.
+                std::map<std::string, SDL_GPUTextureUsageFlags> readonly_copies;
                 for( const auto &pass : graph_.passes ) {
-                    const auto count = stages.at( pass.program ).readonly_textures;
+                    const bool compute = pass.kind == pass_kind::compute;
+                    const auto count = compute ? compute_stages.at( pass.program ).readonly_textures :
+                                       stages.at( pass.program ).readonly_textures;
                     for( auto read = pass.reads.end() - count; read != pass.reads.end(); ++read ) {
-                        if( slot.readonly_images.count( *read ) ) {
-                            continue;
+                        const auto &spec = slot.images->specs.at( *read );
+                        if( !integer_graph_format( spec.format ) ) {
+                            readonly_copies[*read] |= compute ? SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_READ :
+                                                      SDL_GPU_TEXTUREUSAGE_GRAPHICS_STORAGE_READ;
                         }
-                        auto copy = create_graph_texture( target.device(), slot.images->specs.at( *read ),
-                                                         SDL_GPU_TEXTUREUSAGE_GRAPHICS_STORAGE_READ );
-                        if( !copy ) {
-                            slot.images.reset();
-                            return false;
-                        }
-                        slot.readonly_images.emplace( *read, std::move( copy ) );
                     }
+                }
+                for( const auto &[name, usage] : readonly_copies ) {
+                    auto copy = create_graph_texture( target.device(), slot.images->specs.at( name ), usage );
+                    if( !copy ) {
+                        slot.images.reset();
+                        return false;
+                    }
+                    slot.readonly_images.emplace( name, std::move( copy ) );
                 }
                 slot.pack_textures = pack_textures_;
                 slot.revision = revision_;
                 slot.atlas = atlas.texture;
+                slot.extent = extent;
             }
             if( slot.scene_color ) {
                 SDL_GPUBlitInfo blit{};
@@ -306,12 +455,13 @@ class scene_post
             }
             const auto &images = *slot.images;
             const auto &textures = images.textures.images();
-            const auto *history = retain_render_history && previous && previous != &slot && previous->images &&
-                                  previous->revision == revision_ ? previous->images.get() : nullptr;
+            const auto *history = same_history && previous->images ? previous->images.get() : nullptr;
             for( const auto &[name, image] : slot.cleared_inputs ) {
                 const auto &spec = images.specs.at( name );
                 const auto prior = graph_.history.find( name );
-                if( history && prior != graph_.history.end() &&
+                const bool custom = std::string_view( name ).substr( 0, custom_image_prefix.size() ) ==
+                                    custom_image_prefix;
+                if( history && ( retain_render_history || custom ) && prior != graph_.history.end() &&
                     history->specs.at( prior->second ) == spec ) {
                     auto *copy = SDL_BeginGPUCopyPass( command );
                     if( !copy ) {
@@ -321,7 +471,7 @@ class scene_post
                     source.texture = history->textures.images().at( prior->second );
                     SDL_GPUTextureLocation destination{};
                     destination.texture = image.get();
-                    SDL_CopyGPUTextureToTexture( copy, &source, &destination, spec.width, spec.height, 1, false );
+                    SDL_CopyGPUTextureToTexture( copy, &source, &destination, spec.width, spec.height, spec.depth, false );
                     SDL_EndGPUCopyPass( copy );
                     continue;
                 }
@@ -331,11 +481,14 @@ class scene_post
                 color.clear_color = { clear[0], clear[1], clear[2], spec.opaque_alpha ? 1.f : clear[3] };
                 color.load_op = SDL_GPU_LOADOP_CLEAR;
                 color.store_op = SDL_GPU_STOREOP_STORE;
-                auto *pass = SDL_BeginGPURenderPass( command, &color, 1, nullptr );
-                if( !pass ) {
-                    return false;
+                for( Uint32 plane = 0; plane < spec.depth; ++plane ) {
+                    color.layer_or_depth_plane = plane;
+                    auto *pass = SDL_BeginGPURenderPass( command, &color, 1, nullptr );
+                    if( !pass ) {
+                        return false;
+                    }
+                    SDL_EndGPURenderPass( pass );
                 }
-                SDL_EndGPURenderPass( pass );
             }
             const auto native_size = [&]( const std::string &name ) {
                 const auto &spec = images.specs.at( name );
@@ -365,12 +518,16 @@ class scene_post
                                           images.specs.at( pass.native_color ).format );
             };
             const std::string_view overlay_pass = uses_water() ? "gbuffers_water" :
+                    uses_weather() ? "gbuffers_weather" :
                     uses_basic() ? "gbuffers_basic" :
                     programs_.count( "gbuffers_entities" ) ? "gbuffers_entities" :
                     programs_.count( "gbuffers_block" ) ? "gbuffers_block" :
                     programs_.count( "gbuffers_terrain" ) ? "gbuffers_terrain" :
                     programs_.count( "gbuffers_terrain_cutout" ) ? "gbuffers_terrain_cutout" : "gbuffers_terrain_solid";
             const auto after_geometry = [&]( const graph_pass &pass ) {
+                if( observe_stage && !observe_stage( pass, images ) ) {
+                    return false;
+                }
                 if( !record_overlays || pass.program != overlay_pass ) {
                     return true;
                 }
@@ -386,7 +543,8 @@ class scene_post
             };
             if( !record_gpu_graph( command, graph_.external, graph_.passes, graph_.output,
                                    textures, stages,
-                                   {}, images.specs, after_geometry, before_water, slot.readonly_images ) ||
+                                   compute_stages, images.specs, after_geometry, before_water, slot.readonly_images,
+                                   target.device() ) ||
                 !record_pack_display( command, graph_, images, target ) ) {
                 return false;
             }
@@ -485,6 +643,10 @@ class scene_post
             return programs_.count( "gbuffers_basic" ) != 0;
         }
 
+        bool uses_weather() const {
+            return programs_.count( "gbuffers_weather" ) != 0;
+        }
+
         bool uses_opaque_geometry() const {
             using kind = fp3d_shaderpacks::iris_shadow_caster;
             return uses_basic() || !terrain_program( true ).empty() || !terrain_program( false ).empty() ||
@@ -498,16 +660,43 @@ class scene_post
     private:
         bool build_graph( SDL_GPUDevice *device, const fp3d_shaderpacks::iris_compile_state &compiled ) {
             using stage = fp3d_shaderpacks::iris_compiled_stage;
-            std::map<unsigned, std::array<const stage *, 2>> pairs;
+            constexpr unsigned graphics_slot = 27;
+            std::map<std::pair<int, unsigned>, std::array<const stage *, 2>> pairs;
+            storage_requirements_.clear();
             for( const auto &shader : compiled.stages ) {
                 if( shader.program == "gbuffers_water" && !water_fallback_reason_.empty() ) {
                     continue;
                 }
-                const auto order = pass_order( shader.program );
-                if( !order || ( shader.stage != "vert" && shader.stage != "frag" ) ) {
+                const bool compute = shader.stage == "comp";
+                const bool replay = compute && shader.layout.compute && shader.layout.compute->shadow_replay_buffers;
+                for( const auto &buffer : shader.layout.storage_buffers ) {
+                    if( !compiled.properties.storage_buffers.count( buffer.index ) ) {
+                        return SDL_SetError( "Iris stage %s has no bufferObject.%u declaration",
+                                             shader.program.c_str(), buffer.index );
+                    }
+                    auto &requirement = storage_requirements_[buffer.index];
+                    requirement.minimum_size = std::max( requirement.minimum_size, buffer.minimum_size );
+                    requirement.usage |= compute ? ( buffer.readonly ? SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ :
+                                                       SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_WRITE ) :
+                                         SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ;
+                }
+                std::string_view name = shader.program;
+                unsigned slot = compute ? 0 : graphics_slot;
+                if( compute && !replay && name.size() > 2 && name[name.size() - 2] == '_' &&
+                    name.back() >= 'a' && name.back() <= 'z' ) {
+                    slot = name.back() - 'a' + 1;
+                    name.remove_suffix( 2 );
+                }
+                const auto order = pass_order( name );
+                const bool setup = order && *order < 0;
+                if( !order || ( replay ? !fp3d_shaderpacks::is_iris_shadow_program( name ) :
+                                compute ? !shader.layout.compute || ( setup ? slot != 0 : *order < 6 ) ||
+                                ( *order >= 205 && *order <= 210 ) ||
+                                ( *order >= 311 && *order <= 312 ) :
+                                setup || ( shader.stage != "vert" && shader.stage != "frag" ) ) ) {
                     return SDL_SetError( "Iris pack requires unsupported stage %s", shader.program.c_str() );
                 }
-                auto *&entry = pairs[*order][shader.stage == "frag"];
+                auto *&entry = pairs[{ *order, slot }][shader.stage == "frag"];
                 if( entry ) {
                     return SDL_SetError( "Duplicate Iris stage for %s", shader.program.c_str() );
                 }
@@ -526,9 +715,28 @@ class scene_post
             }
             std::vector<pack_fullscreen_program> descriptors;
             std::map<std::string, graphics_pass_artifacts> artifacts;
+            std::map<std::string, loaded_compute_program> compute_programs;
+            auto compute_samplers = std::make_unique<program_samplers>( device );
+            std::set<std::string> storage_outputs;
+            std::set<std::string> persistent_storage;
+            std::map<std::string, std::string> custom_samplers;
             std::vector<pack_fullscreen_program> translucent_shadows;
             std::map<std::string, std::string> declarations;
             std::map<std::string, bool> clear_flags;
+            for( const auto &[name, image] : compiled.properties.custom_images ) {
+                const std::string resource = std::string( custom_image_prefix ) + name;
+                auto format = image.format;
+                std::transform( format.begin(), format.end(), format.begin(), []( unsigned char c ) {
+                    return std::toupper( c );
+                } );
+                declarations.emplace( resource, std::move( format ) );
+                if( !image.clear ) {
+                    persistent_storage.insert( resource );
+                }
+                if( !image.sampler.empty() && !custom_samplers.emplace( image.sampler, name ).second ) {
+                    return SDL_SetError( "Duplicate Iris custom image sampler: %s", image.sampler.c_str() );
+                }
+            }
             clear_colors_.clear();
             clear_imports_.clear();
             const auto merge_declarations = []( auto &destination, const auto &source ) {
@@ -541,6 +749,7 @@ class scene_post
                 return true;
             };
             bool depth = false, opaque_depth = false, atlas = false;
+            bool weather_texture = false;
             std::set<std::string> pack_images;
             std::optional<unsigned> shadow_resolution;
             std::optional<float> wetness_half_life;
@@ -573,19 +782,171 @@ class scene_post
             shadow_resolution_ = shadow_resolution.value_or( 1024 );
             wetness_half_life_ = wetness_half_life.value_or( 600.f );
             dryness_half_life_ = dryness_half_life.value_or( 200.f );
+            const auto storage_attachment = [&]( const std::string &name, std::string format,
+                                                 unsigned dimensions, const std::string &program ) -> std::string {
+                const auto custom = compiled.properties.custom_images.find( name );
+                const bool builtin = custom == compiled.properties.custom_images.end();
+                const auto output = builtin ? compute_color_attachment( name ) : std::string( custom_image_prefix ) + name;
+                if( output.empty() ) {
+                    SDL_SetError( "Unsupported Iris compute image %s in %s", name.c_str(), program.c_str() );
+                    return {};
+                }
+                if( ( builtin && dimensions != 2 ) ||
+                    ( !builtin && ( custom->second.dimensions != dimensions || custom->second.format != format ) ) ) {
+                    SDL_SetError( "Iris storage layout disagrees with declaration for %s in %s",
+                                  name.c_str(), program.c_str() );
+                    return {};
+                }
+                std::transform( format.begin(), format.end(), format.begin(), []( unsigned char c ) {
+                    return std::toupper( c );
+                } );
+                const auto [existing, inserted] = declarations.emplace( output, format );
+                if( !inserted && existing->second != format ) {
+                    SDL_SetError( "Conflicting Iris format for %s", output.c_str() );
+                    return {};
+                }
+                storage_outputs.insert( output );
+                return output;
+            };
+            const auto bind_textures = [&]( const std::string &name, const shader_layout &layout,
+            std::map<std::string, std::string> &stage_samplers, std::map<std::string, texture_sampling> &sampling ) {
+                const auto bindings = compiled.texture_bindings.find( name );
+                for( const auto &sampler : layout.samplers ) {
+                    if( !sampler.image_format.empty() ) {
+                        const unsigned dimensions = sampler.type.find( "3D" ) != std::string::npos ? 3 : 2;
+                        auto resource = storage_attachment( sampler.name, sampler.image_format, dimensions, name );
+                        if( resource.empty() ) {
+                            return false;
+                        }
+                        stage_samplers.insert_or_assign( sampler.name, std::move( resource ) );
+                        continue;
+                    }
+                    if( const auto custom = custom_samplers.find( sampler.name ); custom != custom_samplers.end() ) {
+                        const auto &description = compiled.properties.custom_images.at( custom->second );
+                        const bool unsigned_integer = description.format == "r8ui" || description.format == "r32ui";
+                        const bool signed_integer = description.format == "r8i" || description.format == "r32i";
+                        const bool integer = unsigned_integer || signed_integer;
+                        const std::string type = std::string( unsigned_integer ? "u" : signed_integer ? "i" : "" ) +
+                                                 ( description.dimensions == 3 ? "sampler3D" : "sampler2D" );
+                        if( description.dimensions < 2 || sampler.type != type || sampler.readonly_texture != integer ) {
+                            return SDL_SetError( "Unsupported Iris custom image sampler %s (%s) in %s",
+                                                 sampler.name.c_str(), sampler.type.c_str(), name.c_str() );
+                        }
+                        const std::string resource = std::string( custom_image_prefix ) + custom->second;
+                        if( stage_samplers.count( sampler.name ) ||
+                            ( bindings != compiled.texture_bindings.end() && bindings->second.count( sampler.name ) ) ) {
+                            return SDL_SetError( "Conflicting Iris custom image sampler %s in %s",
+                                                 sampler.name.c_str(), name.c_str() );
+                        }
+                        stage_samplers.emplace( sampler.name, resource );
+                        if( !integer ) {
+                            sampling[sampler.name] = { true, false };
+                        }
+                        storage_outputs.insert( resource );
+                        continue;
+                    }
+                    if( bindings != compiled.texture_bindings.end() ) {
+                        const auto binding = bindings->second.find( sampler.name );
+                        if( binding != bindings->second.end() ) {
+                            stage_samplers[sampler.name] = binding->second;
+                        }
+                    }
+                    const auto image = stage_samplers.find( sampler.name );
+                    const auto asset = image == stage_samplers.end() ? compiled.textures.end() :
+                                       compiled.textures.find( image->second );
+                    if( asset != compiled.textures.end() ) {
+                        const bool type_matches = sampler.type == ( asset->second.volume ? "sampler3D" : "sampler2D" );
+                        if( !type_matches ) {
+                            return SDL_SetError( "Iris texture type does not match %s in %s",
+                                                 sampler.name.c_str(), name.c_str() );
+                        }
+                        pack_images.insert( asset->first );
+                        sampling[sampler.name] = asset->second.sampling;
+                    } else if( sampler.type == "sampler3D" || sampler.name == "noisetex" ) {
+                        return SDL_SetError( "Missing Iris texture %s in %s",
+                                             sampler.name.c_str(), name.c_str() );
+                    }
+                }
+                return true;
+            };
             for( const auto &[order, pair] : pairs ) {
+                if( order.first >= 6 && !translucent_shadows.empty() ) {
+                    std::move( translucent_shadows.begin(), translucent_shadows.end(),
+                               std::back_inserter( descriptors ) );
+                    translucent_shadows.clear();
+                }
+                if( order.second != graphics_slot ) {
+                    const auto &shader = *pair[0];
+                    const bool replay = shader.layout.compute->shadow_replay_buffers.has_value();
+                    if( replay && !pairs.count( { order.first, graphics_slot } ) ) {
+                        return SDL_SetError( "Missing Iris shadow graphics pair for %s", shader.program.c_str() );
+                    }
+                    pack_fullscreen_program pass{ shader.program + ( replay ? ".replay" : ".csh" ), {}, {} };
+                    pass.kind = pass_kind::compute;
+                    pass.writes_storage_buffers = std::any_of( shader.layout.storage_buffers.begin(),
+                    shader.layout.storage_buffers.end(), []( const auto &buffer ) { return !buffer.readonly; } );
+                    auto stage_samplers = samplers;
+                    if( replay ) {
+                        stage_samplers.emplace( "tex", "worldAtlas" );
+                        stage_samplers.emplace( "gtexture", "worldAtlas" );
+                    }
+                    std::map<std::string, texture_sampling> sampling;
+                    if( !bind_textures( shader.program, shader.layout, stage_samplers, sampling ) ) {
+                        return false;
+                    }
+                    auto inputs = resolve_sampler_inputs( shader.layout, stage_samplers );
+                    if( !inputs.error.empty() ) {
+                        return SDL_SetError( "Iris compute %s: %s", shader.program.c_str(), inputs.error.c_str() );
+                    }
+                    pass.samplers = std::move( inputs.images );
+                    atlas |= std::find( pass.samplers.begin(), pass.samplers.end(), "worldAtlas" ) != pass.samplers.end();
+                    depth |= std::find( pass.samplers.begin(), pass.samplers.end(), "depthtex0" ) != pass.samplers.end();
+                    opaque_depth |= std::find( pass.samplers.begin(), pass.samplers.end(), "depthtex1" ) != pass.samplers.end();
+                    for( const auto &image : shader.layout.compute->write_images ) {
+                        auto output = storage_attachment( image.name, image.format, image.dimensions, shader.program );
+                        if( output.empty() ) {
+                            return false;
+                        }
+                        pass.storage_outputs.push_back( { std::move( output ), image.read_write } );
+                    }
+                    const auto artifact = load_compiled_shader( shader.bytecode, shader.cache_key );
+                    if( !artifact.error.empty() ) {
+                        return SDL_SetError( "Iris compute %s: %s", shader.program.c_str(), artifact.error.c_str() );
+                    }
+                    auto pipeline = create_compute_pipeline( device, { artifact.layout, artifact.bytecode } );
+                    std::vector<SDL_GPUSampler *> bound;
+                    if( !pipeline || !compute_samplers->bind( artifact.layout, bound, sampling ) ) {
+                        return false;
+                    }
+                    loaded_compute_program program{ artifact.layout, std::move( pipeline ), std::move( bound ),
+                                                    replay ? shader.program : std::string{}, order.first < 0 };
+                    compute_programs.emplace( pass.name, program );
+                    if( replay ) {
+                        const auto late = shadow_translucent_name( shader.program );
+                        if( *late ) {
+                            auto late_pass = pass;
+                            late_pass.name = std::string( late ) + ".replay";
+                            program.shadow_program = late;
+                            compute_programs.emplace( late_pass.name, std::move( program ) );
+                            translucent_shadows.push_back( std::move( late_pass ) );
+                        }
+                    }
+                    descriptors.push_back( std::move( pass ) );
+                    continue;
+                }
                 const auto *vertex = pair[0];
                 const auto *fragment = pair[1];
                 if( !vertex || !fragment || vertex->program != fragment->program ) {
-                    return SDL_SetError( "Incomplete Iris stage pair at pass %u", order );
+                    return SDL_SetError( "Incomplete Iris stage pair at pass %d", order.first );
                 }
                 pack_fullscreen_program pass{ fragment->program, {}, {} };
                 const bool water = pass.name == "gbuffers_water";
+                const bool weather = pass.name == "gbuffers_weather";
                 const bool opaque = fp3d_shaderpacks::is_iris_terrain_program( pass.name ) ||
                                     fp3d_shaderpacks::is_iris_model_program( pass.name );
                 auto stage_samplers = samplers;
                 const bool shadow = fp3d_shaderpacks::is_iris_shadow_program( pass.name );
-                if( water || opaque || shadow ) {
+                if( water || opaque || shadow || weather ) {
                     pass.kind = pass_kind::geometry;
                     pass.depth_buffer = shadow ? ( pass.name == "shadow_water" ? "shadowtex0" : "shadowtex1" ) :
                                         "depthtex0";
@@ -599,36 +960,15 @@ class scene_post
                     if( opaque ) {
                         pass.depth_snapshot = "depthtex1";
                     }
-                    stage_samplers.emplace( "tex", "worldAtlas" );
-                    stage_samplers.emplace( "gtexture", "worldAtlas" );
+                    const char *texture = weather ? "nativeWeather" : "worldAtlas";
+                    stage_samplers.emplace( "tex", texture );
+                    stage_samplers.emplace( "gtexture", texture );
                     depth |= !shadow;
                 }
                 std::map<std::string, texture_sampling> sampling;
-                const auto bindings = compiled.texture_bindings.find( pass.name );
-                for( const auto *layout : { &vertex->layout, &fragment->layout } ) {
-                    for( const auto &sampler : layout->samplers ) {
-                        if( bindings != compiled.texture_bindings.end() ) {
-                            const auto binding = bindings->second.find( sampler.name );
-                            if( binding != bindings->second.end() ) {
-                                stage_samplers[sampler.name] = binding->second;
-                            }
-                        }
-                        const auto image = stage_samplers.find( sampler.name );
-                        const auto asset = image == stage_samplers.end() ? compiled.textures.end() :
-                                           compiled.textures.find( image->second );
-                        if( asset != compiled.textures.end() ) {
-                            const bool type_matches = sampler.type == ( asset->second.volume ? "sampler3D" : "sampler2D" );
-                            if( !type_matches ) {
-                                return SDL_SetError( "Iris texture type does not match %s in %s",
-                                                     sampler.name.c_str(), pass.name.c_str() );
-                            }
-                            pack_images.insert( asset->first );
-                            sampling[sampler.name] = asset->second.sampling;
-                        } else if( sampler.type == "sampler3D" || sampler.name == "noisetex" ) {
-                            return SDL_SetError( "Missing Iris texture %s in %s",
-                                                 sampler.name.c_str(), pass.name.c_str() );
-                        }
-                    }
+                if( !bind_textures( pass.name, vertex->layout, stage_samplers, sampling ) ||
+                    !bind_textures( pass.name, fragment->layout, stage_samplers, sampling ) ) {
+                    return false;
                 }
                 const auto error = bind_compiled_program( pass, vertex->layout, fragment->layout, stage_samplers );
                 if( !error.empty() ) {
@@ -638,6 +978,7 @@ class scene_post
                     depth |= std::find( inputs->begin(), inputs->end(), "depthtex0" ) != inputs->end();
                     opaque_depth |= std::find( inputs->begin(), inputs->end(), "depthtex1" ) != inputs->end();
                     atlas |= std::find( inputs->begin(), inputs->end(), "worldAtlas" ) != inputs->end();
+                    weather_texture |= std::find( inputs->begin(), inputs->end(), "nativeWeather" ) != inputs->end();
                 }
                 if( !merge_declarations( clear_flags, fragment->layout.buffer_clears ) ||
                     !merge_declarations( clear_colors_, fragment->layout.buffer_clear_colors ) ) {
@@ -652,15 +993,22 @@ class scene_post
                 if( pass.name.compare( 0, 10, "shadowcomp" ) == 0 ) {
                     pass.bank = color_buffer_bank::shadow;
                 }
-                const graphics_pass_artifacts pair_artifacts{
+                graphics_pass_artifacts pair_artifacts{
                     { vertex->bytecode, vertex->cache_key }, { fragment->bytecode, fragment->cache_key },
-                    water || opaque || shadow ? fp3d_gpu::native_mesh_vertex_input( opaque ) :
+                    water || opaque || shadow || weather ? fp3d_gpu::native_mesh_vertex_input( opaque ) :
                     SDL_GPUVertexInputState{}, std::move( stage_samplers ), sampling
                 };
-                if( order >= 6 && !translucent_shadows.empty() ) {
-                    std::move( translucent_shadows.begin(), translucent_shadows.end(),
-                               std::back_inserter( descriptors ) );
-                    translucent_shadows.clear();
+                if( weather ) {
+                    pair_artifacts.write_depth = false;
+                    pair_artifacts.blend_modes[""] = { "SRC_ALPHA", "ONE_MINUS_SRC_ALPHA", "ONE", "ONE_MINUS_SRC_ALPHA" };
+                    const auto prefix = pass.name + ".";
+                    for( const auto &[name, mode] : compiled.properties.blend_modes ) {
+                        if( name == pass.name ) {
+                            pair_artifacts.blend_modes[""] = mode;
+                        } else if( name.compare( 0, prefix.size(), prefix ) == 0 ) {
+                            pair_artifacts.blend_modes[name.substr( prefix.size() )] = mode;
+                        }
+                    }
                 }
                 descriptors.push_back( pass );
                 artifacts.emplace( pass.name, pair_artifacts );
@@ -674,6 +1022,7 @@ class scene_post
                 }
             }
             properties_ = compiled.properties;
+            storage_initializers_ = compiled.storage_initializers;
             std::vector<std::string> external{ "colortex0" };
             if( depth ) {
                 external.emplace_back( "depthtex0" );
@@ -683,6 +1032,9 @@ class scene_post
             }
             if( atlas ) {
                 external.emplace_back( "worldAtlas" );
+            }
+            if( weather_texture ) {
+                external.emplace_back( "nativeWeather" );
             }
             // A shadow shader can sample the earlier depth version, including
             // the first opaque shader before any casters have been drawn.
@@ -726,8 +1078,10 @@ class scene_post
             for( const auto &[name, color] : clear_colors_ ) {
                 clearable.insert( name );
             }
+            clearable.insert( storage_outputs.begin(), storage_outputs.end() );
             graph_ = build_pack_fullscreen_graph( external, descriptors, "display",
-                                                  properties_.buffer_flips, {}, properties_.viewports, clearable, persistent );
+                                                  properties_.buffer_flips, {}, properties_.viewports, clearable,
+                                                  persistent, persistent_storage );
             if( !graph_.error.empty() ) {
                 return SDL_SetError( "%s", graph_.error.c_str() );
             }
@@ -741,7 +1095,7 @@ class scene_post
             if( imported != declarations.end() && rgb_emulated( imported->second ) ) {
                 return SDL_SetError( "Emulated Iris RGB format is unsupported for colortex0" );
             }
-            if( scene_format == SDL_GPU_TEXTUREFORMAT_INVALID ||
+            if( scene_format == SDL_GPU_TEXTUREFORMAT_INVALID || integer_graph_format( scene_format ) ||
                 !SDL_GPUTextureSupportsFormat( device, scene_format, SDL_GPU_TEXTURETYPE_2D,
                                                SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER ) ) {
                 return SDL_SetError( "Unsupported Iris colortex0 format" );
@@ -755,7 +1109,9 @@ class scene_post
                 }
                 const auto declaration = declarations.find( name );
                 const auto format = declaration == declarations.end() ? rgba8 : color_format( declaration->second );
-                if( format == SDL_GPU_TEXTUREFORMAT_INVALID ) {
+                if( format == SDL_GPU_TEXTUREFORMAT_INVALID ||
+                    !SDL_GPUTextureSupportsFormat( device, format, image_type( name ),
+                                                   SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | graph_image_read_usage( format ) ) ) {
                     return SDL_SetError( "Unsupported Iris clear input format: %s", name.c_str() );
                 }
                 if( declaration != declarations.end() && rgb_emulated( declaration->second ) ) {
@@ -780,8 +1136,12 @@ class scene_post
                         return SDL_SetError( "Unsupported Iris color format %s for %s",
                                              declaration->second.c_str(), base.c_str() );
                     }
-                    if( !SDL_GPUTextureSupportsFormat( device, format, SDL_GPU_TEXTURETYPE_2D,
-                            SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER ) ) {
+                    const auto usage = graph_texture_usage( pass, name, format );
+                    if( !SDL_GPUTextureSupportsFormat( device, format, image_type( base ), usage ) ) {
+                        if( pass.read_write_images.count( name ) ) {
+                            return SDL_SetError( "GPU does not support simultaneous read/write for Iris image %s in %s",
+                                                 name.c_str(), pass.program.c_str() );
+                        }
                         return SDL_SetError( "GPU does not support Iris color attachment %s in %s",
                                              name.c_str(), pass.program.c_str() );
                     }
@@ -797,8 +1157,21 @@ class scene_post
             if( !load_graphics_programs( device, graph_, artifacts, specs, programs ) ) {
                 return false;
             }
-            if( !pack_images.empty() || seed_shadow ) {
+            if( !pack_images.empty() || seed_shadow || weather_texture ) {
                 auto textures = std::make_shared<gpu_texture_set>();
+                if( weather_texture ) {
+                    // CDDA rain and snow are untextured quads. Supply their
+                    // RGB identity and opaque coverage to the pack sampler.
+                    fp3d_shaderpacks::iris_sampled_texture data;
+                    data.width = 2;
+                    data.height = 1;
+                    data.bytes = { 160, 200, 255, 255, 255, 255, 255, 255 };
+                    auto image = upload_texture( device, data );
+                    if( !image.image ) {
+                        return false;
+                    }
+                    textures->emplace( "nativeWeather", std::move( image ) );
+                }
                 if( seed_shadow ) {
                     auto empty = make_empty_shadow_depth( device, shadow_resolution_ );
                     if( !empty.image ) {
@@ -816,6 +1189,8 @@ class scene_post
                 pack_textures_ = std::move( textures );
             }
             programs_ = std::move( programs );
+            compute_programs_ = std::move( compute_programs );
+            compute_samplers_ = std::move( compute_samplers );
             return true;
         }
 
@@ -915,9 +1290,9 @@ class scene_post
             return "";
         }
 
-        static std::optional<unsigned> pass_order( std::string_view name ) {
+        static std::optional<int> pass_order( std::string_view name ) {
             if( name == "final" ) {
-                return 412;
+                return 413;
             }
             if( name == "shadow_solid" ) {
                 return 0;
@@ -958,8 +1333,11 @@ class scene_post
             if( name == "gbuffers_water" ) {
                 return 311;
             }
-            const std::array<std::pair<std::string_view, unsigned>, 4> families{{
-                { "shadowcomp", 6 }, { "prepare", 105 }, { "deferred", 211 }, { "composite", 312 }
+            if( name == "gbuffers_weather" ) {
+                return 312;
+            }
+            const std::array<std::pair<std::string_view, int>, 5> families{{
+                { "setup", -100 }, { "shadowcomp", 6 }, { "prepare", 105 }, { "deferred", 211 }, { "composite", 313 }
             }};
             for( const auto &[family, first] : families ) {
                 if( name.substr( 0, family.size() ) != family ) {
@@ -974,18 +1352,56 @@ class scene_post
                 const auto parsed = std::from_chars( name.data(), end, number );
                 if( parsed.ptr == end && parsed.ec == std::errc{} && name.front() != '0' &&
                     number < ( family == "shadowcomp" ? 99 : 100 ) ) {
-                    return first + number;
+                    return first + static_cast<int>( number );
                 }
                 break;
             }
             return std::nullopt;
         }
 
+        static std::string compute_color_attachment( std::string_view name ) {
+            for( const auto &[prefix, attachment] : { std::pair<std::string_view, std::string_view>
+            { "colorimg", "colortex" }, { "shadowcolorimg", "shadowcolor" } } ) {
+                if( name.compare( 0, prefix.size(), prefix ) == 0 ) {
+                    name.remove_prefix( prefix.size() );
+                    unsigned index = 0;
+                    const auto end = name.data() + name.size();
+                    const auto parsed = std::from_chars( name.data(), end, index );
+                    if( parsed.ptr == end && parsed.ec == std::errc{} && index < 32 &&
+                        name == std::to_string( index ) ) {
+                        return std::string( attachment ) + std::string( name );
+                    }
+                    break;
+                }
+            }
+            return {};
+        }
+
         static bool rgb_emulated( const std::string &name ) {
             return name == "RGB8" || name == "RGB16F";
         }
 
+        SDL_GPUTextureType image_type( const std::string &name ) const {
+            if( std::string_view( name ).substr( 0, custom_image_prefix.size() ) == custom_image_prefix &&
+                properties_.custom_images.at( name.substr( custom_image_prefix.size() ) ).dimensions == 3 ) {
+                return SDL_GPU_TEXTURETYPE_3D;
+            }
+            return SDL_GPU_TEXTURETYPE_2D;
+        }
+
         static SDL_GPUTextureFormat color_format( const std::string &name ) {
+            if( name == "R8UI" ) {
+                return SDL_GPU_TEXTUREFORMAT_R8_UINT;
+            }
+            if( name == "R32UI" ) {
+                return SDL_GPU_TEXTUREFORMAT_R32_UINT;
+            }
+            if( name == "R8I" ) {
+                return SDL_GPU_TEXTUREFORMAT_R8_INT;
+            }
+            if( name == "R32I" ) {
+                return SDL_GPU_TEXTUREFORMAT_R32_INT;
+            }
             if( name == "RG16F" ) {
                 return SDL_GPU_TEXTUREFORMAT_R16G16_FLOAT;
             }
@@ -1016,6 +1432,8 @@ class scene_post
         float dryness_half_life_ = 200.f;
         pack_fullscreen_graph graph_;
         graphics_program_set programs_;
+        std::unique_ptr<program_samplers> compute_samplers_;
+        std::map<std::string, loaded_compute_program> compute_programs_;
         std::shared_ptr<const gpu_texture_set> pack_textures_;
         pack_properties properties_;
         std::optional<material_id_map> held_items_;
@@ -1024,6 +1442,8 @@ class scene_post
         std::set<std::string> rgb_attachments_;
         std::map<std::string, std::array<float, 4>> clear_colors_;
         std::set<std::string> clear_imports_;
+        std::map<unsigned, storage_buffer_requirement> storage_requirements_;
+        std::map<unsigned, std::string> storage_initializers_;
 };
 } // namespace fp3d_iris
 #endif

@@ -28,6 +28,8 @@ struct blueprint {
     int vertical_hint = 0;
 };
 // Presentation height shared by opaque water and its depth-tested material mask.
+constexpr float water_surface_height = -.18f;
+
 inline float water_surface_offset( const std::string &terrain )
 {
     if( terrain == "t_water_pump" || terrain == "t_water_dispenser" ) { return 0; }
@@ -35,14 +37,14 @@ inline float water_surface_offset( const std::string &terrain )
                        terrain.compare( 0, 9, "t_swater_" ) == 0 ||
                        terrain == "t_sewage" ||
                        terrain == "t_pool" || terrain == "t_tidepool";
-    return water ? -.18f : 0.0f;
+    return water ? water_surface_height : 0.f;
 }
 // Loaded terrain traits also cover modded IDs. Submerged cells represent
 // the volume below the surface and must not create a second surface.
 inline float water_surface_offset( const fp3d_snapshot::cell &tile )
 {
     if( tile.water ) {
-        return tile.water->submerged ? 0.f : -.18f;
+        return tile.water->submerged ? 0.f : water_surface_height;
     }
     return water_surface_offset( tile.terrain );
 }

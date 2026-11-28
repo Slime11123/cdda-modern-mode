@@ -154,6 +154,11 @@ std::optional<int> material_id_map::resolve( const virtual_material &material ) 
     return std::nullopt;
 }
 
+bool material_id_map::has_selector( const std::string &id ) const
+{
+    return selectors_.count( id ) != 0;
+}
+
 size_t material_id_map::unsupported_selectors() const
 {
     return unsupported_;

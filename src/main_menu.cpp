@@ -1082,7 +1082,16 @@ bool main_menu::opening_screen()
                     break;
                 case main_menu_opts::SETTINGS:
                     if( sel2 == 0 ) {        /// Options
+#if defined(TILES) && defined(ENABLE_FP3D)
+                        const std::string previous_tileset = get_option<std::string>( "TILES" );
+#endif
                         get_options().show( false );
+#if defined(TILES) && defined(ENABLE_FP3D)
+                        if( get_option<std::string>( "TILES" ) != previous_tileset ) {
+                            stop_native_menu_demo();
+                            start_native_menu_demo();
+                        }
+#endif
                         // The language may have changed- gracefully handle this.
                         init_strings();
                     } else if( sel2 == 1 ) { /// Keybindings

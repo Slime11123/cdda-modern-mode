@@ -92,6 +92,22 @@ struct pose {
     offset eye;
 };
 
+// Presentation only. Retarget from the currently displayed pose on another F6.
+class view_transition
+{
+    public:
+        static constexpr unsigned duration = 600;
+        void start( const pose &from, unsigned now );
+        bool active( unsigned now ) const;
+        pose sample( const pose &target, unsigned now, float origin_x = 0,
+                     float origin_y = 0 ) const;
+        void reset();
+    private:
+        pose source;
+        unsigned started = 0;
+        bool running = false;
+};
+
 // Eye = pivot - forward * distance with the same forward convention as the
 // first-person camera and fp3d_targeting::ray:
 // ( cos(pitch) * sin(yaw), -sin(pitch), -cos(pitch) * cos(yaw) ).

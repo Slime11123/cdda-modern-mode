@@ -1,6 +1,7 @@
 #include "options.h"
 #if defined(TILES) && defined(ENABLE_FP3D)
 #include "fp3d_hud.h"
+#include "fp3d_menu_startup.h"
 #endif
 
 #include <cfloat>
@@ -54,6 +55,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <memory>
+#include <optional>
 #include <sstream>
 #include <string>
 
@@ -65,7 +67,20 @@ namespace
 
 generic_factory<option_slider> option_slider_factory( "option slider" );
 
+#if defined(_WIN32) && defined(TILES) && defined(ENABLE_FP3D)
+std::optional<cata_path> menu_worker_user_gfx;
+#endif
+
 } // namespace
+
+#if defined(_WIN32) && defined(TILES) && defined(ENABLE_FP3D)
+void fp3d_menu::set_worker_user_gfx( const std::string &path )
+{
+    if( !path.empty() ) {
+        menu_worker_user_gfx.emplace( cata_path::root_path::unknown, path );
+    }
+}
+#endif
 
 /** @relates string_id */
 template<>
@@ -1308,7 +1323,13 @@ std::vector<options_manager::id_and_option> options_manager::build_tilesets_list
 {
     std::vector<id_and_option> result;
 
-    search_resource( TILESETS, result, { PATH_INFO::user_gfx(), PATH_INFO::gfxdir() },
+    cata_path user_gfx = PATH_INFO::user_gfx();
+#if defined(_WIN32) && defined(TILES) && defined(ENABLE_FP3D)
+    if( menu_worker_user_gfx ) {
+        user_gfx = *menu_worker_user_gfx;
+    }
+#endif
+    search_resource( TILESETS, result, { user_gfx, PATH_INFO::gfxdir() },
                      "tileset",
                      PATH_INFO::tileset_conf() );
 

@@ -28,6 +28,25 @@ PACK_SAMPLER = re.compile(
     r"[ \t]+([a-zA-Z_][a-zA-Z_0-9]*)[ \t]*;",
     re.MULTILINE,
 )
+PACK_STORAGE_IMAGE = re.compile(
+    r"^[ \t]*(?:layout\s*\(\s*([^()]*)\)\s*)?"
+    r"((?:(?:coherent|volatile|restrict|readonly|writeonly|uniform)\s+)+)"
+    r"([iu]?image[23]D)\s+(\w+)\s*;",
+    re.MULTILINE,
+)
+FIXED_WORK_GROUPS = re.compile(
+    r"\bconst\s+ivec3\s+workGroups\s*=\s*ivec3\s*\(\s*(\d+)"
+    r"(?:\s*,\s*(\d+)\s*,\s*(\d+))?\s*\)\s*;"
+)
+PACK_STORAGE_BUFFER = re.compile(
+    r"(?m)^[ \t]*layout\s*\(([^()]*)\)\s*"
+    r"((?:(?:coherent|volatile|restrict|readonly|writeonly)\s+)*)buffer\s+(\w+)\s*\{"
+)
+GLSL_NUMBER = r"((?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?[fF]?)"
+RELATIVE_WORK_GROUPS = re.compile(
+    rf"\bconst\s+vec2\s+workGroupsRender\s*=\s*vec2\s*\(\s*{GLSL_NUMBER}"
+    rf"(?:\s*,\s*{GLSL_NUMBER})?\s*\)\s*;"
+)
 PACK_UNIFORM = re.compile(
     r"^[ \t]*uniform[ \t]+((?:bool|float|int|uint|[iu]?vec[234]|mat[234]))"
     r"[ \t]+([a-zA-Z_][a-zA-Z_0-9]*)[ \t]*(?:=[ \t]*([^;\r\n]+))?;",
@@ -59,6 +78,9 @@ NATIVE_WATER_INPUTS = {
     "cata_iris_instance_tint": "vec4", "cata_iris_normal": "vec3",
 }
 NATIVE_TERRAIN_INPUTS = {**NATIVE_WATER_INPUTS, "cata_iris_terrain_light": "uint"}
+SHADOW_REPLAY_BUFFERS = {
+    9: "CataIrisReplayVertices", 10: "CataIrisReplayIndices", 11: "CataIrisReplayInstances",
+}
 NATIVE_WATER_UNIFORMS = {
     "cata_iris_anchor": "vec3", "cata_iris_lightmap": "vec2", "cata_iris_material": "float",
 }
@@ -161,21 +183,119 @@ def disable_unmapped_fragment_outputs(source):
     return output.sub(lower, source)
 
 
+def prepare_shadow_image_stores(source, mode):
+    """Separate direct, write-only image stores from a native shadow vertex stage."""
+    if re.search(r"\bgl_(?:InstanceID|InstanceIndex|BaseInstance|BaseVertex|DrawID)(?:ARB)?\b", source):
+        raise ValueError("Iris shadow image replay cannot reproduce draw or instance built-ins yet.")
+    if any("readonly" not in match[2].split() for match in PACK_STORAGE_BUFFER.finditer(source)):
+        raise ValueError("Iris shadow image replay cannot also write an SSBO.")
+    images = list(PACK_STORAGE_IMAGE.finditer(source))
+    if not images:
+        raise ValueError("Iris shadow image replay needs a write-only image.")
+    body = PACK_STORAGE_IMAGE.sub("", source)
+    for declaration in images:
+        _, qualifiers, kind, name = declaration.groups()
+        access = qualifiers.split()
+        if "writeonly" not in access or "readonly" in access:
+            raise ValueError(f"Iris shadow image replay requires writeonly access to {name}.")
+        symbol = re.escape(name)
+        store = rf"\bimageStore\s*\(\s*{symbol}\s*,"
+        uses = len(re.findall(rf"\b{symbol}\b", body))
+        if len(re.findall(store, body)) != uses:
+            raise ValueError(f"Iris shadow image replay requires direct imageStore calls for {name}.")
+        if mode == "graphics":
+            helper = f"cata_iris_discard_store_{name}"
+            value = {"u": "uvec4", "i": "ivec4"}.get(kind[0], "vec4")
+            source = source.replace(declaration[0], f"void {helper}(ivec{kind[-2]} p, {value} v) {{}}", 1)
+            source = re.sub(store, f"{helper}(", source)
+    return source
+
+
+def compile_shadow_replay(args, prepared, directory):
+    source = directory / "shadow-replay.glsl"
+    source.write_text(prepared, encoding="utf-8")
+    command = [sys.executable, str(Path(__file__).resolve()), str(source), str(args.shadow_replay_output),
+               "--stage", "comp", "--auto-pack-bindings", "--reflect", "--format", args.format,
+               "--native-shadow-vertices", "--shadow-image-stores", "compute", "--allow-empty-shadow-replay",
+               "--glslang", args.glslang, "--spirv-val", args.spirv_val, "--spirv-cross", args.spirv_cross,
+               "--dxc", args.dxc, "--fxc", args.fxc]
+    for image in args.pack_image_format:
+        command.extend(("--pack-image-format", image))
+    if args.cache:
+        command.append("--cache")
+    if args.pack_archive:
+        command.extend(("--pack-archive", str(args.pack_archive)))
+    result = subprocess.run(command, check=True, stdout=subprocess.PIPE, text=True)
+    print(result.stdout, end="")
+    if "Iris shadow replay inactive" in result.stdout.splitlines():
+        return None
+    return file_sha256(args.shadow_replay_output)
+
+
+def lower_shadow_replay_interface(source, prefix, uniforms):
+    """Read a native indexed draw in compute with the same inputs as graphics."""
+    prefix.extend(f"{kind} {name};" for name, kind in NATIVE_WATER_INPUTS.items())
+    prefix.extend((
+        "layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;",
+        "vec4 cata_iris_replayed_position;",
+        "uint cata_iris_replayed_vertex_id;",
+    ))
+    for (slot, block), stream in zip(SHADOW_REPLAY_BUFFERS.items(), ("vertices", "indices", "instances")):
+        prefix.append(f"layout(std430, set = 3, binding = {slot}) readonly buffer {block} "
+                      f"{{ uint cata_iris_replay_{stream}[]; }};")
+    source = re.sub(r"\bgl_Position\b", "cata_iris_replayed_position", source)
+    source = re.sub(r"\bgl_Vertex(?:ID|Index)\b", "int(cata_iris_replayed_vertex_id)", source)
+    source = re.sub(r"(?m)^([ \t]*)(?:layout\s*\([^()]*\)\s*)?"
+                    r"(?:(?:flat|smooth|noperspective|centroid|sample)\s+)*out\s+"
+                    r"(\w+\s+\w+(?:\s*\[[^\]]*\])?\s*;)", r"\1\2", source)
+    uniforms.append("cata_iris_replay_draw")
+    source += "\nuniform uvec4 cata_iris_replay_draw;"
+    initializers = [
+        "    if (any(greaterThanEqual(gl_GlobalInvocationID.xy, cata_iris_replay_draw.yw))) return;",
+        "    cata_iris_replayed_vertex_id = cata_iris_replay_indices[cata_iris_replay_draw.x + gl_GlobalInvocationID.x];",
+        "    uint vertex = 12u * cata_iris_replayed_vertex_id;",
+        "    uint instance = 12u * (cata_iris_replay_draw.z + gl_GlobalInvocationID.y);",
+    ]
+    # Native vertex and mesh_instance records each contain twelve float32 words.
+    for field, stream, index, count, offset in (
+        ("position", "vertices", "vertex", 3, 0), ("normal", "vertices", "vertex", 3, 3),
+        ("local_uv", "vertices", "vertex", 2, 6), ("vertex_color", "vertices", "vertex", 4, 8),
+        ("instance_offset", "instances", "instance", 4, 0), ("atlas_rect", "instances", "instance", 4, 4),
+        ("instance_tint", "instances", "instance", 4, 8),
+    ):
+        words = ", ".join(f"cata_iris_replay_{stream}[{index} + {offset + component}u]"
+                          for component in range(count))
+        initializers.append(f"    cata_iris_{field} = uintBitsToFloat(uvec{count}({words}));")
+    return source, initializers
+
+
 def lower_pack_source(source, stage, samplers, uniforms, attributes, native_water=False, fullscreen=False, native_terrain=False,
-                      native_shadow=False):
+                      native_shadow=False, image_formats=None, water_corner_lights=False,
+                      shadow_image_stores=None):
     """Assign SDL3 registers and convert the supported compatibility vertex inputs."""
     # Legacy packs use 'sampler' as a local name. Vulkan GLSL reserves it.
     if re.search(r"\b[iu]?sampler\w+\s+sampler\b", source):
         source = re.sub(r"\bsampler\b", "cata_iris_legacy_sampler", source)
     prefix = []
-    if stage == "vert":
+    replay = shadow_image_stores == "compute"
+    if stage == "vert" or replay:
         initializers = []
         native_values = NATIVE_WATER_VALUES if native_water or native_terrain or native_shadow else FULLSCREEN_VALUES if fullscreen else None
+        if shadow_image_stores and re.search(r"\bat_midBlock\b", PACK_ATTRIBUTE.sub("", source)):
+            grid_vertex = "(cata_iris_position + cata_iris_instance_offset.xyz + cata_iris_anchor + fract(cameraPosition))"
+            native_values = {**native_values, "at_midBlock": (
+                f"(floor({grid_vertex} - 0.001 * cata_iris_normal) + 0.5 - {grid_vertex}) * 64.0"
+            )}
+            if "cameraPosition" not in uniforms:
+                source += "\nuniform vec3 cameraPosition;"
+                uniforms = [*uniforms, "cameraPosition"]
         if fullscreen:
             prefix.append("vec2 cata_iris_quad;")
             initializers.append("    cata_iris_quad = vec2((gl_VertexIndex << 1) & 2, gl_VertexIndex & 2);")
             source = re.sub(r"\bftransform\s*\(\s*\)",
                             "vec4(cata_iris_quad * 2.0 - 1.0, 0.0, 1.0)", source)
+        if shadow_image_stores == "graphics":
+            source = re.sub(r"\bgl_VertexID\b", "gl_VertexIndex", source)
         # Atlas coordinates are supplied directly by the draw, in texture space.
         source = re.sub(r"\bgl_TextureMatrix\s*\[\s*0\s*\]", "mat4(1.0)", source)
         if native_water or native_terrain or native_shadow:
@@ -237,15 +357,30 @@ def lower_pack_source(source, stage, samplers, uniforms, attributes, native_wate
                 prefix.append(vertex_input(kind, name))
                 source = re.sub(rf"\b{name}\b", f"cata_iris_{name[3:]}", source)
         if native_water or native_terrain or native_shadow:
-            mesh_inputs = NATIVE_TERRAIN_INPUTS if native_terrain else NATIVE_WATER_INPUTS
-            prefix.extend(f"layout(location = {location}) in {kind} {name};"
-                          for location, (name, kind) in enumerate(mesh_inputs.items()))
+            if replay:
+                source, load_vertices = lower_shadow_replay_interface(source, prefix, uniforms)
+                initializers[0:0] = load_vertices
+            else:
+                mesh_inputs = NATIVE_TERRAIN_INPUTS if native_terrain else NATIVE_WATER_INPUTS
+                prefix.extend(f"layout(location = {location}) in {kind} {name};"
+                              for location, (name, kind) in enumerate(mesh_inputs.items()))
             mesh_uniforms = dict(NATIVE_WATER_UNIFORMS)
             if native_terrain:
                 del mesh_uniforms["cata_iris_lightmap"]
                 prefix.append("vec2 cata_iris_lightmap;")
                 initializers.insert(0, "    cata_iris_lightmap = 16.0 * vec2(cata_iris_terrain_light & 15u, "
                                     "(cata_iris_terrain_light >> 4u) & 15u);")
+            elif water_corner_lights:
+                del mesh_uniforms["cata_iris_lightmap"]
+                mesh_uniforms["cata_iris_water_lights"] = "uint"
+                prefix.append("vec2 cata_iris_lightmap;")
+                initializers[0:0] = [
+                    "    uint cata_iris_corner = uint(cata_iris_local_uv.x > .5) | "
+                    "(uint(cata_iris_local_uv.y > .5) << 1u);",
+                    "    uint cata_iris_corner_light = cata_iris_water_lights >> (8u * cata_iris_corner);",
+                    "    cata_iris_lightmap = 16.0 * vec2(cata_iris_corner_light & 15u, "
+                    "(cata_iris_corner_light >> 4u) & 15u);",
+                ]
             uniforms = [*uniforms, *mesh_uniforms]
             source += "\n" + "\n".join(f"uniform {kind} {name};"
                                       for name, kind in mesh_uniforms.items())
@@ -259,9 +394,52 @@ def lower_pack_source(source, stage, samplers, uniforms, attributes, native_wate
         source += "\n    cata_iris_main();\n"
         if fullscreen:
             source += "    gl_Position.y = -gl_Position.y;\n"
-        source += "    gl_Position.z = 0.5 * (gl_Position.z + gl_Position.w);\n}\n"
+        if not replay:
+            source += "    gl_Position.z = 0.5 * (gl_Position.z + gl_Position.w);\n"
+        source += "}\n"
 
-    texture_set = 0 if stage == "vert" else 2
+    texture_set = 2 if stage == "frag" else 0
+    def bind_storage_buffer(match):
+        clauses, qualifiers, name = match.groups()
+        parts = [part.strip() for part in clauses.split(",")]
+        packing = [part for part in parts if part in ("std430", "std140")]
+        bindings = [re.fullmatch(r"binding\s*=\s*(\d+)", part) for part in parts]
+        bindings = [int(binding[1]) for binding in bindings if binding]
+        if len(parts) != 2 or len(packing) != 1 or len(bindings) != 1 or bindings[0] > 8:
+            raise ValueError(f"Invalid Iris SSBO layout or index for {name}.")
+        return f"layout({packing[0]}, set = 3, binding = {bindings[0]}) {qualifiers}buffer {name} {{"
+
+    source = PACK_STORAGE_BUFFER.sub(bind_storage_buffer, source)
+    if stage == "comp":
+        image_slot = 0
+        read_slot = len(samplers)
+
+        def bind_image(match):
+            nonlocal image_slot, read_slot
+            layout, qualifiers, image_type, name = match.groups()
+            clauses = [clause.strip() for clause in layout.split(",")] if layout else []
+            formats = [clause for clause in clauses if not re.fullmatch(r"binding\s*=\s*\d+", clause)]
+            if len(formats) > 1 or any(not re.fullmatch(r"\w+", part) for part in formats) or len(clauses) > 2:
+                raise ValueError(f"Unsupported Iris compute image layout for {name}: {layout}.")
+            declared_format = (image_formats or {}).get(name)
+            if formats and declared_format and formats[0] != declared_format:
+                raise ValueError(f"Iris compute image {name} disagrees with its shaders.properties format.")
+            image_format = formats[0] if formats else declared_format
+            if not image_format:
+                raise ValueError(f"Missing Iris compute image format for {name}.")
+            qualifiers = qualifiers.split()
+            if qualifiers.count("uniform") != 1 or ("readonly" in qualifiers and "writeonly" in qualifiers):
+                raise ValueError(f"Invalid Iris compute image access for {name}.")
+            if "readonly" in qualifiers:
+                group, slot = 0, read_slot
+                read_slot += 1
+            else:
+                group, slot = 1, image_slot
+                image_slot += 1
+            return (f"layout({image_format}, set = {group}, binding = {slot}) "
+                    f"{' '.join(qualifiers)} {image_type} {name};")
+
+        source = PACK_STORAGE_IMAGE.sub(bind_image, source)
     bindings = {name: index for index, name in enumerate(samplers)}
     if len(bindings) != len(samplers):
         raise ValueError("A shader pack sampler appears more than once in the binding list.")
@@ -270,8 +448,7 @@ def lower_pack_source(source, stage, samplers, uniforms, attributes, native_wate
     def bind(match):
         name = match.group(1)
         if name not in bindings:
-            label = "vertex" if stage == "vert" else "fragment"
-            raise ValueError(f"Shader pack sampler {name} has no SDL3 {label} binding.")
+            raise ValueError(f"Shader pack sampler {name} has no SDL3 {stage} binding.")
         declared.add(name)
         return f"layout(set = {texture_set}, binding = {bindings[name]}) " + match.group().lstrip()
 
@@ -295,9 +472,8 @@ def lower_pack_source(source, stage, samplers, uniforms, attributes, native_wate
     version = "#version 450"
     if fields:
         constants = "\n".join(f"    {fields[name]} {name};" for name in uniforms)
-        prefix.append(
-            f"layout(set = {texture_set + 1}, binding = 0, std140) uniform CataIrisFrame {{\n{constants}\n}};"
-        )
+        frame_set = 2 if stage == "comp" else texture_set + 1
+        prefix.append(f"layout(set = {frame_set}, binding = 0, std140) uniform CataIrisFrame {{\n{constants}\n}};")
     if prefix:
         # Keep #version/#extension before the generated declarations.
         insert_at = source.find("\n")
@@ -411,6 +587,44 @@ def compact_spirv_samplers(spirv, textures, sampler_set):
         entry["binding"] = slots[entry["binding"]]
 
 
+def repair_inlined_image_load_types(spirv):
+    """Retain the concrete format when GLSLang inlines an unformatted image argument."""
+    data = spirv.read_bytes()
+    words = list(struct.unpack(f"<{len(data) // 4}I", data))
+    type_image, type_pointer, variable, load = 25, 32, 59, 61
+    uniform_constant = 0
+    image_types = {}
+    pointers = {}
+    uniforms = {}
+    changed = False
+    offset = 5
+    while offset < len(words):
+        count, opcode = words[offset] >> 16, words[offset] & 0xffff
+        if not count or offset + count > len(words):
+            raise ValueError("Invalid SPIR-V instruction size during image type repair.")
+        operands = words[offset + 1:offset + count]
+        if opcode == type_image:
+            image_types[operands[0]] = operands[1:]
+        elif opcode == type_pointer and operands[1] == uniform_constant:
+            pointers[operands[0]] = operands[2]
+        elif opcode == variable and operands[2] == uniform_constant and operands[0] in pointers:
+            uniforms[operands[1]] = pointers[operands[0]]
+        elif opcode == load and operands[2] in uniforms:
+            source_type = operands[0]
+            target_type = uniforms[operands[2]]
+            if source_type != target_type and source_type in image_types and target_type in image_types:
+                source = image_types[source_type]
+                target = image_types[target_type]
+                # OpTypeImage operand 6 is the format. All other properties
+                # must already match the original storage image.
+                if source[5:7] == [2, 0] and target[6] != 0 and source[:6] == target[:6] and source[7:] == target[7:]:
+                    words[offset + 1] = target_type
+                    changed = True
+        offset += count
+    if changed:
+        spirv.write_bytes(struct.pack(f"<{len(words)}I", *words))
+
+
 def link_fragment_varyings(spirv, reflection, prepared, vertex_outputs):
     by_name = {entry["name"]: entry for entry in vertex_outputs}
     by_slot = {entry["location"]: entry for entry in vertex_outputs if entry["explicit"]}
@@ -437,17 +651,30 @@ def link_fragment_varyings(spirv, reflection, prepared, vertex_outputs):
         entry["location"] = moves.get(entry["location"], entry["location"])
 
 
-def reflect_pack_layout(reflection, stage, attributes):
-    sampler_set = 0 if stage == "vert" else 2
+def reflect_pack_layout(reflection, stage, attributes, replay=False):
+    sampler_set = 2 if stage == "frag" else 0
     textures = sorted(reflection.get("textures", []), key=lambda texture: texture["binding"])
     if any(texture["set"] != sampler_set or texture["binding"] != slot or "array" in texture
            for slot, texture in enumerate(textures)):
         raise ValueError("Shader pack reflection requires contiguous, non-array sampler bindings.")
-    for key in ("images", "separate_images", "separate_samplers", "ssbos", "push_constants", "subpass_inputs"):
+    for key in ("separate_images", "separate_samplers", "push_constants", "subpass_inputs"):
         if reflection.get(key):
             raise ValueError(f"Unsupported shader pack reflection resource: {key}.")
+    reflected_images = reflection.get("images", [])
+    if any(stage != "comp" or not re.fullmatch(r"[iu]?image[23]D", image["type"]) or
+           "array" in image or not image.get("format") for image in reflected_images):
+        raise ValueError("Iris requires formatted 2D or 3D compute images.")
+    readonly_images = sorted((image for image in reflected_images if image.get("readonly")),
+                             key=lambda image: image["binding"])
+    images = sorted((image for image in reflected_images if not image.get("readonly")),
+                    key=lambda image: image["binding"])
+    if (any(image["set"] != 1 or image["binding"] != slot for slot, image in enumerate(images)) or
+            any(image["set"] != 0 or image["binding"] != slot
+                for slot, image in enumerate(readonly_images, len(textures)))):
+        raise ValueError("Iris requires contiguous compute image slots in each access group.")
     blocks = reflection.get("ubos", [])
-    if len(blocks) > 1 or any(block["name"] != "CataIrisFrame" or block["set"] != sampler_set + 1 or
+    frame_set = 2 if stage == "comp" else sampler_set + 1
+    if len(blocks) > 1 or any(block["name"] != "CataIrisFrame" or block["set"] != frame_set or
                               block["binding"] != 0 or "array" in block for block in blocks):
         raise ValueError("Shader pack reflection requires the generated frame block at slot zero.")
     frame = None
@@ -460,7 +687,7 @@ def reflect_pack_layout(reflection, stage, attributes):
         if any(not 0 <= entry.get("location", -1) < len(attributes) for entry in inputs):
             raise ValueError("Shader pack reflection found an undeclared vertex input location.")
         inputs = [{**entry, "name": attributes[entry["location"]]} for entry in inputs]
-    return {
+    layout = {
         "version": 1,
         "stage": stage,
         "samplers": [{"name": texture["name"], "type": texture["type"], "slot": texture["binding"]}
@@ -469,22 +696,124 @@ def reflect_pack_layout(reflection, stage, attributes):
         "inputs": sorted(inputs, key=lambda entry: entry["location"]),
         "outputs": sorted(reflection.get("outputs", []), key=lambda entry: entry["location"]),
     }
+    storage = sorted(reflection.get("ssbos", []), key=lambda buffer: buffer["binding"])
+    replay_slots = SHADOW_REPLAY_BUFFERS if replay else {}
+    native = [buffer for buffer in storage if buffer["binding"] in replay_slots]
+    if replay:
+        if any(not buffer.get("readonly") or buffer["name"] != replay_slots[buffer["binding"]]
+               for buffer in native) or not images:
+            raise ValueError("Iris shadow replay requires bounded vertex reads and a writable image.")
+        layout["shadow_replay_buffers"] = [buffer["binding"] for buffer in native]
+    if any(buffer["set"] != 3 or "array" in buffer or
+           not (0 <= buffer["binding"] <= 8 or buffer["binding"] in replay_slots) for buffer in storage):
+        raise ValueError("Invalid Iris SSBO binding. Use a scalar block with an explicit index from zero to eight.")
+    if len({buffer["binding"] for buffer in storage}) != len(storage):
+        raise ValueError("Iris SSBO indices must be unique within a stage.")
+    if stage != "comp" and any(not buffer.get("readonly") for buffer in storage):
+        raise ValueError("SDL3 GPU supports SSBO writes only in compute stages.")
+    pack_buffers = [buffer for buffer in storage if buffer["binding"] not in replay_slots]
+    if pack_buffers:
+        layout["storage_buffers"] = [
+            {"index": buffer["binding"], "readonly": bool(buffer.get("readonly")),
+             "minimum_size": buffer["block_size"]}
+            for buffer in pack_buffers
+        ]
+    if stage == "comp":
+        layout["samplers"].extend(
+            {"name": image["name"], "type": image["type"].replace("image", "sampler", 1),
+             "slot": image["binding"], "readonly_texture": True, "image_format": image["format"]}
+            for image in readonly_images
+        )
+        entry, = reflection["entryPoints"]
+        threads = entry.get("workgroup_size")
+        if (entry["mode"] != "comp" or not threads or any(n <= 0 for n in threads) or
+                any(entry.get("workgroup_size_is_spec_constant_id", []))):
+            raise ValueError("Iris compute requires a fixed local workgroup size.")
+        layout["threads"] = threads
+        layout["write_images"] = [
+            {"name": image["name"], "format": image["format"], "read_write": not image.get("writeonly"),
+             "dimensions": int(image["type"][-2])}
+            for image in images
+        ]
+    return layout
 
 
-def lower_readonly_textures(hlsl, layout, sampler_limit):
-    """Use D3D12 SRV slots for color buffers that never use a sampler state."""
+def read_compute_dispatch(source):
+    fixed = FIXED_WORK_GROUPS.findall(source)
+    relative = RELATIVE_WORK_GROUPS.findall(source)
+    declarations = re.findall(r"\bconst\s+\w+\s+(?:workGroups|workGroupsRender)\b", source)
+    if len(declarations) != len(fixed) + len(relative) or len(declarations) > 1:
+        raise ValueError("Invalid or conflicting Iris compute work group declarations.")
+    if fixed:
+        groups = [int(n) for n in fixed[0] if n]
+        if len(groups) == 1:
+            groups *= 3
+        if any(not 1 <= n <= 65535 for n in groups):
+            raise ValueError("Iris compute workGroups exceed the dispatch limits.")
+        return {"groups": groups}
+    scale = [float(n.rstrip("fF")) for n in relative[0] if n] if relative else [1.0, 1.0]
+    if len(scale) == 1:
+        scale *= 2
+    if any(not math.isfinite(n) or n <= 0 for n in scale):
+        raise ValueError("Invalid Iris workGroupsRender scale.")
+    return {"render_scale": scale}
+
+
+def bind_storage_buffer_registers(hlsl, layout):
+    slots = {}
+    next_read = len(layout["samplers"])
+    next_write = len(layout.get("write_images", []))
+    for buffer in layout.get("storage_buffers", []):
+        key = ("t" if buffer["readonly"] else "u", buffer["index"])
+        if buffer["readonly"]:
+            slots[key] = (next_read, 2 if layout["stage"] == "frag" else 0)
+            next_read += 1
+        else:
+            slots[key] = (next_write, 1)
+            next_write += 1
+    for binding in layout.get("shadow_replay_buffers", []):
+        slots[("t", binding)] = (next_read, 0)
+        next_read += 1
+    bound = set()
+
+    def replace(match):
+        key = (match[1], int(match[2]))
+        if key not in slots:
+            raise ValueError("Unexpected Iris SSBO register in SPIRV-Cross output.")
+        bound.add(key)
+        register, space = slots[key]
+        return f"register({key[0]}{register}, space{space})"
+
+    hlsl = re.sub(r"register\(([tu])(\d+),\s*space3\)", replace, hlsl)
+    if bound != slots.keys():
+        raise ValueError("Could not bind every Iris SSBO register.")
+    return hlsl
+
+
+def lower_readonly_textures(hlsl, layout, sampler_limit, stage):
+    """Bind integer texel reads and eligible color buffers without samplers."""
     entries = layout["samplers"]
-    if len(entries) <= sampler_limit:
+    integer_slots = {entry["slot"] for entry in entries if re.fullmatch(r"[iu]sampler[23]D", entry["type"])}
+    image_slots = {entry["slot"] for entry in entries if "image_format" in entry}
+    required_storage = integer_slots | image_slots
+    unsupported_integer = [entry["name"] for entry in entries
+                           if entry["type"].startswith(("isampler", "usampler")) and entry["slot"] not in integer_slots]
+    if unsupported_integer or (integer_slots and stage == "vert"):
+        raise ValueError(f"Unsupported Iris integer textures in {stage}.")
+    if not required_storage and (stage != "frag" or len(entries) <= sampler_limit):
         return hlsl
+    space = 2 if stage == "frag" else 0
     declarations = {
         (match["kind"], int(match["slot"])): match
         for match in re.finditer(
             r"(?m)^(?:Texture\w+(?:<[^>]+>)?|Sampler(?:Comparison)?State)\s+"
-            r"(?P<name>\w+)\s*:\s*register\((?P<kind>[ts])(?P<slot>\d+),\s*space2\);",
+            rf"(?P<name>\w+)\s*:\s*register\((?P<kind>[ts])(?P<slot>\d+),\s*space{space}\);",
             hlsl)
     }
     identifiers = Counter(re.findall(r"\b[A-Za-z_]\w*\b", hlsl))
     if any(("t", slot) not in declarations for slot in range(len(entries))):
+        if required_storage:
+            raise ValueError("Cannot bind an Iris read-only texture to a D3D12 storage slot.")
         return hlsl
     readonly = []
     unused = set()
@@ -496,16 +825,24 @@ def lower_readonly_textures(hlsl, layout, sampler_limit):
             unused.add(slot)
             continue
         loads = len(re.findall(rf"\b{re.escape(name)}\s*\.\s*(?:Load|GetDimensions)\s*\(", hlsl))
-        if (entry["type"] == "sampler2D" and re.fullmatch(r"colortex\d+", entry["name"])
-                and loads > 0 and identifiers[name] == loads + 1
-                and (state is None or identifiers[state["name"]] == 1)):
+        if slot in integer_slots:
+            loads += len(re.findall(rf"\bspvTextureSize\s*\(\s*{re.escape(name)}\s*,", hlsl))
+        texel_only = (loads > 0 and identifiers[name] == loads + 1
+                      and (state is None or identifiers[state["name"]] == 1))
+        if slot in integer_slots and slot not in image_slots and not texel_only:
+            raise ValueError(f"Iris integer texture {entry['name']} requires exact texel reads.")
+        if (stage == "frag" and entry["type"] == "sampler2D"
+                and re.fullmatch(r"colortex\d+", entry["name"]) and texel_only):
             readonly.append(slot)
-    needed = max(0, len(entries) - len(unused) - sampler_limit)
-    if needed > min(8, len(readonly)):
+    required_storage -= unused
+    needed = max(0, len(entries) - len(unused) - len(required_storage) - sampler_limit)
+    if len(required_storage) + needed > 8 or needed > len(readonly):
+        if required_storage:
+            raise ValueError("Iris stage exceeds the SDL3 storage texture or sampler budget.")
         return hlsl
     # Prefer graph-owned images to the imported native scene color.
     readonly.sort(key=lambda slot: entries[slot]["name"] == "colortex0")
-    readonly = set(readonly[:needed])
+    readonly = set(readonly[:needed]) | required_storage
     order = sorted((slot for slot in range(len(entries)) if slot not in unused),
                    key=lambda slot: slot in readonly)
     replacements = [(*match.span(), "") for (_, slot), match in declarations.items() if slot in unused]
@@ -591,6 +928,8 @@ def main():
                         help="lower a pack vertex stage with these input locations in order")
     parser.add_argument("--auto-pack-bindings", action="store_true",
                         help="reflect supported sampler and uniform declarations after preprocessing")
+    parser.add_argument("--pack-image-format", action="append", default=[], metavar="NAME=FORMAT",
+                        help="supply the storage format declared by shaders.properties")
     vertices = parser.add_mutually_exclusive_group()
     vertices.add_argument("--native-water-vertices", "--native-world-vertices", action="store_true",
                         help="use the native SDL3 water vertex and instance streams")
@@ -600,6 +939,13 @@ def main():
                         help="supply native geometry with shadow-space compatibility matrices")
     vertices.add_argument("--fullscreen-vertices", action="store_true",
                           help="supply compatibility quad inputs from an SDL3 fullscreen triangle")
+    parser.add_argument("--water-corner-lights", action="store_true",
+                        help="supply equal light values at shared water vertices")
+    parser.add_argument("--shadow-image-stores", choices=("graphics", "compute"),
+                        help="split a native shadow shader with write-only image stores")
+    parser.add_argument("--shadow-replay-output", type=Path,
+                        help="write a companion compute stage when native shadow stores are active")
+    parser.add_argument("--allow-empty-shadow-replay", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--glslang", default="glslangValidator")
     parser.add_argument("--spirv-val", default="spirv-val")
     parser.add_argument("--spirv-cross", default="spirv-cross")
@@ -615,18 +961,38 @@ def main():
     parser.add_argument("--pack-archive", type=Path,
                         help="include the selected ZIP contents in the cache identity")
     args = parser.parse_args()
+    replay = args.shadow_image_stores == "compute"
+    if args.shadow_replay_output and (args.stage != "vert" or not args.native_shadow_vertices or
+                                      args.shadow_image_stores or not args.reflect or not args.auto_pack_bindings or
+                                      args.shadow_replay_output.resolve() == args.output.resolve()):
+        parser.error("A shadow replay output requires reflected native shadow vertex compilation")
+    if args.allow_empty_shadow_replay and not replay:
+        parser.error("Empty shadow replay is only valid for companion compute stages")
     native_vertices = (args.native_water_vertices or args.native_terrain_vertices or
                        args.native_shadow_vertices or args.fullscreen_vertices)
     lower_pack = args.pack_sampler or args.pack_uniform or args.pack_attribute or native_vertices or args.auto_pack_bindings
     pack_source = args.preprocess_only or lower_pack
-    if pack_source and (args.stage == "comp" or args.include):
-        parser.error("Pack preprocessing requires a graphics stage and include-expanded source")
+    if pack_source and args.include:
+        parser.error("Pack preprocessing requires include-expanded source")
     if args.pack_attribute and args.stage != "vert":
         parser.error("--pack-attribute requires --stage vert")
     if args.auto_pack_bindings and (args.pack_sampler or args.pack_uniform):
         parser.error("--auto-pack-bindings replaces --pack-sampler and --pack-uniform")
-    if native_vertices and (args.stage != "vert" or args.pack_attribute):
+    image_formats = {}
+    for option in args.pack_image_format:
+        if (args.stage != "comp" and not args.shadow_replay_output) or not re.fullmatch(r"[A-Za-z_]\w*=[a-z][a-z0-9_]*", option):
+            parser.error("--pack-image-format requires a compute image name and format")
+        name, image_format = option.split("=")
+        if name in image_formats:
+            parser.error(f"Duplicate compute image format for {name}")
+        image_formats[name] = image_format
+    if args.shadow_image_stores and (not args.native_shadow_vertices or not args.auto_pack_bindings or
+                                     not args.reflect or args.stage != ("comp" if replay else "vert")):
+        parser.error("Shadow image stores require reflected automatic native shadow bindings for the selected stage")
+    if native_vertices and ((args.stage != "vert" and not replay) or args.pack_attribute):
         parser.error("The native vertex modes require --stage vert and replace --pack-attribute")
+    if args.water_corner_lights and not args.native_water_vertices:
+        parser.error("--water-corner-lights requires --native-water-vertices")
     if args.preprocess_only and lower_pack:
         parser.error("--preprocess-only cannot be combined with pack bindings")
     if args.probe_macro and (not args.preprocess_only or
@@ -658,13 +1024,14 @@ def main():
     profile_prefix = {"vert": "vs", "frag": "ps", "comp": "cs"}
     profile = f"{profile_prefix[args.stage]}_{shader_model[0]}_{shader_model[1]}"
     glslang = [
-        args.glslang, "-S", args.stage,
+        args.glslang, "-S", "vert" if replay else args.stage,
         *(f"-D{definition}" for definition in args.define),
         *(f"-I{directory.resolve()}" for directory in args.include),
     ]
     output = args.output.resolve()
     metadata = output.with_suffix(output.suffix + ".json")
     cache_key = None
+    shadow_replay_digest = None
     with tempfile.TemporaryDirectory(prefix="iris-", dir=output.parent) as folder:
         source = args.source.resolve()
         attachment_comments = ""
@@ -684,11 +1051,28 @@ def main():
             return
         defaults = {}
         if lower_pack:
+            if args.shadow_replay_output and PACK_STORAGE_IMAGE.search(prepared):
+                shadow_replay_digest = compile_shadow_replay(args, prepared, Path(folder))
+                args.shadow_image_stores = "graphics"
+            if args.shadow_image_stores:
+                prepared = prepare_shadow_image_stores(prepared, args.shadow_image_stores)
             if args.stage == "frag" and args.auto_pack_bindings:
                 prepared = disable_unmapped_fragment_outputs(prepared)
             prepared = GROUPED_UNIFORM.sub(
                 lambda match: "\n".join(f"uniform {match[1]} {name.strip()};"
                                         for name in match[2].split(",")), prepared)
+            if args.auto_pack_bindings:
+                # Reflection retains unused members of the generated block.
+                # A declaration-only name cannot affect the preprocessed shader.
+                identifiers = Counter(re.findall(r"\b[A-Za-z_]\w*\b", prepared))
+                prepared = PACK_UNIFORM.sub(
+                    lambda match: "" if identifiers[match[2]] == 1 else match.group(),
+                    prepared,
+                )
+                prepared = PACK_SAMPLER.sub(
+                    lambda match: "" if identifiers[match[1]] == 1 else match.group(),
+                    prepared,
+                )
             defaults = uniform_defaults(prepared)
             if args.auto_pack_bindings:
                 args.pack_sampler = list(dict.fromkeys(PACK_SAMPLER.findall(prepared)))
@@ -697,9 +1081,11 @@ def main():
             lowered = lower_pack_source(prepared, args.stage, args.pack_sampler,
                                         args.pack_uniform, args.pack_attribute,
                                         args.native_water_vertices, args.fullscreen_vertices, args.native_terrain_vertices,
-                                        args.native_shadow_vertices)
+                                        args.native_shadow_vertices, image_formats, args.water_corner_lights,
+                                        args.shadow_image_stores)
             if args.cache:
-                cache_key = pack_cache_key(args, lowered + json.dumps([defaults, vertex_outputs, attachment_comments], sort_keys=True),
+                cache_key = pack_cache_key(args, lowered + json.dumps(
+                    [defaults, vertex_outputs, attachment_comments, shadow_replay_digest], sort_keys=True),
                                           profile)
                 if verified_cache_hit(output, metadata, cache_key, args.stage, args.format):
                     print(f"Iris cache hit: {output.name}")
@@ -720,17 +1106,28 @@ def main():
                 [args.spirv_cross, str(path), "--reflect"], encoding="utf-8",
             ))
 
-        compile_spirv(spirv)
+        inline_images = lower_pack and args.stage == "comp" and re.search(
+            r"[(,]\s*(?:(?:readonly|writeonly|restrict|coherent|volatile)\s+)*[iu]?image[23]D\s+\w+", prepared)
+        optimized_first = replay or inline_images
+        compile_spirv(spirv, ("-Os",) if optimized_first else ())
+        if inline_images:
+            repair_inlined_image_load_types(spirv)
         if args.reflect:
             reflection = reflect_spirv(spirv)
+            if args.allow_empty_shadow_replay and not reflection.get("images"):
+                print("Iris shadow replay inactive")
+                return
+            if optimized_first:
+                compact_spirv_samplers(spirv, reflection.get("textures", []), 0)
             sampler_limit = 16
-            if args.auto_pack_bindings and len(reflection.get("textures", [])) > sampler_limit:
+            if (args.auto_pack_bindings and not optimized_first and len(reflection.get("textures", [])) > sampler_limit
+                    and not any(image.get("readonly") for image in reflection.get("images", []))):
                 optimized = Path(folder) / "optimized.spv"
                 compile_spirv(optimized, ("-Os",))
                 candidate = reflect_spirv(optimized)
                 textures = candidate.get("textures", [])
                 if len(textures) <= sampler_limit:
-                    compact_spirv_samplers(optimized, textures, 0 if args.stage == "vert" else 2)
+                    compact_spirv_samplers(optimized, textures, 2 if args.stage == "frag" else 0)
                     optimized.replace(spirv)
                     reflection = candidate
             if vertex_outputs is not None:
@@ -742,7 +1139,9 @@ def main():
                 attributes = list(NATIVE_TERRAIN_INPUTS)
             elif args.native_water_vertices or args.native_shadow_vertices:
                 attributes = list(NATIVE_WATER_INPUTS)
-            layout = reflect_pack_layout(reflection, args.stage, attributes)
+            layout = reflect_pack_layout(reflection, args.stage, attributes, replay)
+            if args.stage == "comp" and not replay:
+                layout.update(read_compute_dispatch(prepared))
             if args.stage == "vert":
                 layout["varyings"] = varying_interface(reflection, "out", prepared)
             if layout["frame"]:
@@ -795,17 +1194,22 @@ def main():
                         raise ValueError(f"Invalid Iris clear color for {image}.")
                     clear_colors.append({"image": image, "color": color})
                 layout["buffer_clear_colors"] = clear_colors
+        hlsl_storage_options = (
+            ["--hlsl-nonwritable-uav-texture-as-srv"]
+            if args.reflect and any("image_format" in entry for entry in layout["samplers"]) else []
+        )
         subprocess.run([
             args.spirv_cross, str(spirv), "--hlsl", "--shader-model", shader_model,
-            "--output", str(hlsl),
+            *hlsl_storage_options, "--output", str(hlsl),
         ], check=True)
         if lower_pack:
             hlsl_source = hlsl.read_text(encoding="utf-8")
             # SPIRV-Cross represents each GLSL matrix column as an HLSL row.
             # Match the reserved locations for matrices in the stage signature.
             normalized = HLSL_VARYING_MATRIX.sub(r"\1row_major \2", hlsl_source)
-            if args.reflect and args.auto_pack_bindings and args.stage == "frag":
-                normalized = lower_readonly_textures(normalized, layout, sampler_limit)
+            if args.reflect and args.auto_pack_bindings:
+                normalized = lower_readonly_textures(normalized, layout, sampler_limit, args.stage)
+                normalized = bind_storage_buffer_registers(normalized, layout)
             if re.search(r"\bnew\b", normalized):
                 name = "cata_iris_hlsl_new"
                 identifiers = set(re.findall(r"\b[a-zA-Z_]\w*\b", normalized))
@@ -814,13 +1218,25 @@ def main():
                 normalized = re.sub(r"\bnew\b", name, normalized)
             if normalized != hlsl_source:
                 hlsl.write_text(normalized, encoding="utf-8")
-        subprocess.run([
+        hlsl_command = [
             args.dxc if args.format == "dxil" else args.fxc, "/nologo", "/T", profile, "/E", "main",
             "/Fo", str(binary), str(hlsl),
-        ], check=True)
+        ]
+        if inline_images and args.format == "dxil":
+            result = subprocess.run(hlsl_command)
+            if result.returncode & 0xffffffff == 0xc0000005:
+                print("Retrying an Iris image-parameter shader after a DXC optimizer crash.", file=sys.stderr)
+                binary.unlink(missing_ok=True)
+                subprocess.run([*hlsl_command, "/O0"], check=True)
+            else:
+                result.check_returncode()
+        else:
+            subprocess.run(hlsl_command, check=True)
         if args.reflect:
             layout["format"] = args.format
             layout["bytecode_sha256"] = file_sha256(binary)
+            if shadow_replay_digest:
+                layout["shadow_replay_sha256"] = shadow_replay_digest
             if cache_key is not None:
                 layout["cache_key"] = cache_key
             sidecar = Path(folder) / "layout.json"

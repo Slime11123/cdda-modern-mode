@@ -150,7 +150,7 @@ shader_layout parse_shader_layout( std::string json )
             return digest.size() == 64 && digest.find_first_not_of( "0123456789abcdef" ) == digest.npos;
         };
         if( object.get_int( "version" ) != 1 ||
-            ( result.stage != "vert" && result.stage != "frag" ) ||
+            ( result.stage != "vert" && result.stage != "frag" && result.stage != "comp" ) ||
             ( result.format != "dxbc" && result.format != "dxil" ) ||
             !valid_digest( result.bytecode_sha256 ) ) {
             throw std::runtime_error( "Unsupported Iris shader layout header" );
@@ -161,12 +161,26 @@ shader_layout parse_shader_layout( std::string json )
                 throw std::runtime_error( "Invalid Iris shader cache key" );
             }
         }
+        if( object.has_member( "shadow_replay_sha256" ) ) {
+            result.shadow_replay_sha256 = object.get_string( "shadow_replay_sha256" );
+            if( result.stage != "vert" || !valid_digest( *result.shadow_replay_sha256 ) ) {
+                throw std::runtime_error( "Invalid Iris shadow replay companion digest" );
+            }
+        }
         for( const JsonObject slot : object.get_array( "samplers" ) ) {
             sampler_slot sampler{ slot.get_string( "name" ), slot.get_string( "type" ),
-                                 slot.get_bool( "readonly_texture", false ) };
+                                 slot.get_bool( "readonly_texture", false ), slot.get_string( "image_format", "" ) };
+            const bool integer = sampler.type == "usampler2D" || sampler.type == "usampler3D" ||
+                                 sampler.type == "isampler2D" || sampler.type == "isampler3D";
+            const bool storage_image = !sampler.image_format.empty();
+            const bool storage_supported = storage_image ? result.stage == "comp" &&
+                                           ( integer || sampler.type == "sampler2D" || sampler.type == "sampler3D" ) :
+                                           ( result.stage == "frag" && sampler.type == "sampler2D" ) ||
+                                           ( result.stage != "vert" && integer );
             if( slot.get_int( "slot" ) != static_cast<int>( result.samplers.size() ) ||
                 sampler.name.empty() || !supported_sampler( sampler.type ) ||
-                ( sampler.readonly_texture && ( result.stage != "frag" || sampler.type != "sampler2D" ) ) ||
+                ( sampler.readonly_texture && !storage_supported ) ||
+                ( storage_image && !sampler.readonly_texture ) ||
                 ( !sampler.readonly_texture && !result.samplers.empty() && result.samplers.back().readonly_texture ) ||
                 std::any_of( result.samplers.begin(), result.samplers.end(), [&]( const auto &entry ) {
                     return entry.name == sampler.name;
@@ -174,6 +188,21 @@ shader_layout parse_shader_layout( std::string json )
                 throw std::runtime_error( "Invalid Iris sampler layout" );
             }
             result.samplers.push_back( std::move( sampler ) );
+        }
+        if( object.has_member( "storage_buffers" ) ) {
+            int previous = -1;
+            for( const JsonObject slot : object.get_array( "storage_buffers" ) ) {
+                const int index = slot.get_int( "index" );
+                const int minimum_size = slot.get_int( "minimum_size" );
+                const bool readonly = slot.get_bool( "readonly" );
+                if( index <= previous || index > 8 || minimum_size < 0 ||
+                    ( result.stage != "comp" && !readonly ) ) {
+                    throw std::runtime_error( "Invalid Iris SSBO layout" );
+                }
+                result.storage_buffers.push_back( { static_cast<unsigned>( index ), readonly,
+                                                    static_cast<unsigned>( minimum_size ) } );
+                previous = index;
+            }
         }
         const auto locations = [&]( const char *name, std::vector<unsigned> &values ) {
             if( !object.has_member( name ) ) {
@@ -190,6 +219,76 @@ shader_layout parse_shader_layout( std::string json )
         };
         locations( "inputs", result.input_locations );
         locations( "outputs", result.output_locations );
+        const bool replay = object.has_member( "shadow_replay_buffers" );
+        if( replay && result.stage != "comp" ) {
+            throw std::runtime_error( "Iris shadow replay must be a compute stage" );
+        }
+        if( result.stage == "comp" ) {
+            auto &compute = result.compute.emplace();
+            const auto read_axes = [&]( const char *key, std::array<unsigned, 3> limits ) {
+                const auto axes = object.get_array( key );
+                if( axes.size() != limits.size() ) {
+                    throw std::runtime_error( "Invalid Iris compute dimensions" );
+                }
+                for( size_t i = 0; i < limits.size(); ++i ) {
+                    const int count = axes.get_int( i );
+                    if( count <= 0 || static_cast<unsigned>( count ) > limits[i] ) {
+                        throw std::runtime_error( "Iris compute dimensions out of range" );
+                    }
+                    limits[i] = static_cast<unsigned>( count );
+                }
+                return limits;
+            };
+            compute.threads = read_axes( "threads", { 1024, 1024, 64 } );
+            const bool fixed = object.has_member( "groups" );
+            const bool scaled = object.has_member( "render_scale" );
+            if( static_cast<int>( fixed ) + static_cast<int>( scaled ) + static_cast<int>( replay ) != 1 ) {
+                throw std::runtime_error( "Iris compute requires one dispatch mode" );
+            }
+            if( replay ) {
+                auto &bindings = compute.shadow_replay_buffers.emplace();
+                for( const int binding : object.get_array( "shadow_replay_buffers" ) ) {
+                    if( binding < 9 || binding > 11 ||
+                        ( !bindings.empty() && static_cast<unsigned>( binding ) <= bindings.back() ) ) {
+                        throw std::runtime_error( "Invalid Iris shadow replay geometry binding" );
+                    }
+                    bindings.push_back( static_cast<unsigned>( binding ) );
+                }
+                if( compute.threads[1] != 1 || compute.threads[2] != 1 ) {
+                    throw std::runtime_error( "Invalid Iris shadow replay workgroup shape" );
+                }
+            } else if( fixed ) {
+                compute.groups = read_axes( "groups", { 65535, 65535, 65535 } );
+            } else {
+                const auto axes = object.get_array( "render_scale" );
+                auto &scale = compute.render_scale.emplace();
+                if( axes.size() != scale.size() ) {
+                    throw std::runtime_error( "Invalid Iris compute render scale" );
+                }
+                for( size_t i = 0; i < scale.size(); ++i ) {
+                    scale[i] = axes.get_float( i );
+                    if( !std::isfinite( scale[i] ) || scale[i] <= 0 ) {
+                        throw std::runtime_error( "Iris compute render scale out of range" );
+                    }
+                }
+            }
+            if( compute.threads[0] * compute.threads[1] * compute.threads[2] > 1024 ||
+                !result.input_locations.empty() || !result.output_locations.empty() ) {
+                throw std::runtime_error( "Invalid Iris compute thread or graphics interface" );
+            }
+            std::set<std::string> names;
+            for( const JsonObject slot : object.get_array( "write_images" ) ) {
+                const int dimensions = slot.get_int( "dimensions", 2 );
+                compute_layout::write_image entry{ slot.get_string( "name" ), slot.get_string( "format" ),
+                                                  slot.get_bool( "read_write", false ),
+                                                  static_cast<unsigned>( dimensions ) };
+                if( entry.name.empty() || entry.format.empty() || !names.insert( entry.name ).second ||
+                    ( dimensions != 2 && dimensions != 3 ) ) {
+                    throw std::runtime_error( "Invalid Iris compute storage image" );
+                }
+                compute.write_images.push_back( std::move( entry ) );
+            }
+        }
         if( object.has_member( "target_directive" ) ) {
             result.target_directive = object.get_string( "target_directive" );
             if( result.stage != "frag" || result.target_directive->size() > 512 ) {
@@ -259,6 +358,9 @@ shader_layout parse_shader_layout( std::string json )
             }
         }
         if( object.has_null( "frame" ) ) {
+            if( replay ) {
+                throw std::runtime_error( "Missing Iris shadow replay draw constants" );
+            }
             return result;
         }
         const JsonObject frame = object.get_object( "frame" );
@@ -306,6 +408,20 @@ shader_layout parse_shader_layout( std::string json )
                 throw std::runtime_error( "Overlapping Iris frame member: " + name );
             }
             std::fill( first, last, true );
+        }
+        if( replay ) {
+            const auto draw = result.uniforms.find( "cata_iris_replay_draw" );
+            if( draw == result.uniforms.end() || draw->second.scalar != uniform_scalar::unsigned_integer ||
+                draw->second.rows != 4 || draw->second.columns != 1 ) {
+                throw std::runtime_error( "Invalid Iris shadow replay draw constants" );
+            }
+            const auto &images = result.compute->write_images;
+            if( images.empty() || std::any_of( images.begin(), images.end(),
+            []( const auto &entry ) { return entry.read_write; } ) ||
+                std::any_of( result.storage_buffers.begin(), result.storage_buffers.end(),
+            []( const auto &buffer ) { return !buffer.readonly; } ) ) {
+                throw std::runtime_error( "Iris shadow replay requires write-only output images" );
+            }
         }
         return result;
     } catch( const std::exception &error ) {
@@ -415,6 +531,7 @@ uniform_values native_frame_uniform_values( const frame_inputs &frame )
         { "nightVision", std::vector<float>{ frame.night_vision } },
         { "heldBlockLightValue", std::vector<std::int32_t>{ frame.held_light } },
         { "heldBlockLightValue2", std::vector<std::int32_t>{ 0 } },
+        { "relativeEyePosition", std::vector<float>( frame.relative_eye.begin(), frame.relative_eye.end() ) },
         { "frameCounter", std::vector<std::int32_t>{ frame.frame_counter } },
         { "worldTime", std::vector<std::int32_t>{ frame.clock.world_time } },
         { "worldDay", std::vector<std::int32_t>{ frame.clock.world_day } },

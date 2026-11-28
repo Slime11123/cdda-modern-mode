@@ -28,6 +28,11 @@ std::vector<std::string> graph_color_outputs( const render_targets &targets,
         color_buffer_bank bank, unsigned version );
 
 struct pack_fullscreen_program {
+    struct storage_output {
+        std::string image;
+        bool read_write;
+    };
+
     std::string name;
     std::string_view preprocessed_fragment;
     // Attachment names in the same order as the compiled sampler bindings.
@@ -38,6 +43,8 @@ struct pack_fullscreen_program {
     std::vector<std::string> vertex_samplers{};
     bool needs_native_color = false;
     std::string depth_snapshot{};
+    std::vector<storage_output> storage_outputs{};
+    bool writes_storage_buffers = false;
 };
 
 struct pack_fullscreen_graph {
@@ -57,7 +64,7 @@ pack_fullscreen_graph build_pack_fullscreen_graph(
     const pack_buffer_flips &flips = {}, const std::vector<std::string> &initial_alternates = {},
     const std::map<std::string, graph_viewport> &viewports = {},
     const std::set<std::string> &clearable = {},
-    const std::set<std::string> &persistent = {} );
+    const std::set<std::string> &persistent = {}, const std::set<std::string> &persistent_storage = {} );
 } // namespace fp3d_iris
 #endif
 #endif

@@ -210,12 +210,202 @@ TEST_CASE( "fp3d_iris_player_uniforms_preserve_vision_and_held_light", "[iris_cu
     CHECK( std::get<std::vector<float>>( values.at( "nightVision" ) )[0] == Approx( .45f ) );
     CHECK( std::get<std::vector<std::int32_t>>( values.at( "heldBlockLightValue" ) )[0] == 15 );
     CHECK( std::get<std::vector<std::int32_t>>( values.at( "heldBlockLightValue2" ) )[0] == 0 );
+    CHECK( std::get<std::vector<float>>( values.at( "relativeEyePosition" ) ) == std::vector<float>{ 0, 0, 0 } );
+    const auto overhead = frame_history{}.prepare( scene, { 0, 0, { 5, 11, -2 } },
+                          {}, 64, 64, true, {}, 1 );
+    REQUIRE( overhead );
+    const auto overhead_values = native_frame_uniform_values( *overhead );
+    CHECK( std::get<std::vector<float>>( overhead_values.at( "relativeEyePosition" ) ) ==
+           std::vector<float>{ 5, 11.f - fp3d_camera::eye_height, -2 } );
     scene.player_blind = true;
     const auto blind = frame_history{}.prepare( scene, {}, {}, 64, 64, false, {}, 1 );
     REQUIRE( blind );
     const auto blind_values = native_frame_uniform_values( *blind );
     CHECK( std::get<std::vector<float>>( blind_values.at( "blindness" ) )[0] == 1.f );
     CHECK( std::get<std::vector<float>>( blind_values.at( "nightVision" ) )[0] == 0.f );
+}
+
+static void check_photon_lpv_history( SDL_GPUDevice *device, const fp3d_iris::scene_post &graph,
+                                      std::uint64_t revision )
+{
+    using namespace fp3d_gpu_world_qa;
+    REQUIRE( graph.uses_shadow() );
+    std::unique_ptr<SDL_Renderer, decltype( &SDL_DestroyRenderer )> renderer(
+        SDL_CreateGPURenderer( device, nullptr ), SDL_DestroyRenderer );
+    REQUIRE( renderer );
+    fp3d_gpu::scene_target target;
+    REQUIRE( target.initialize( renderer.get(), 256, 256, true ) );
+    auto atlas = fp3d_iris::create_graph_texture( device, { target.color_format(), 1, 1 },
+                 SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER );
+    REQUIRE( atlas );
+    prepared_world world;
+    fp3d_geometry::quad_mesh_sink sink( world.geometry );
+    const fp3d_materials::uv_rect uv{ 0, 0, 1, 1 };
+    fp3d_geometry::floor_face( sink, .5f, .5f, 0.f, uv, .5f );
+    world.instances.resize( 1 );
+    world.batches = { { 0, 6, 0, 1, false, false, false, 10046, true } };
+    world.opaque_batches = world.badge_end = world.blend_end = 1;
+    fp3d_gpu::indexed_mesh mesh;
+    fp3d_gpu::upload_buffer instances;
+    REQUIRE( mesh.initialize( device, world.geometry ) );
+    REQUIRE( stage_instances( device, world.instances, instances, false ) );
+    const world_meshes meshes{ mesh, nullptr, {}, instances.get() };
+
+    constexpr Uint32 edge = 64;
+    constexpr Uint32 voxels = edge * edge * edge;
+    constexpr Uint32 light_bytes = voxels * 4 * sizeof( Uint16 );
+    const SDL_GPUTransferBufferCreateInfo download{ SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD,
+                                                   2 * light_bytes + voxels, 0 };
+    const auto release_transfer = [device]( SDL_GPUTransferBuffer *data ) {
+        SDL_ReleaseGPUTransferBuffer( device, data );
+    };
+    std::unique_ptr<SDL_GPUTransferBuffer, decltype( release_transfer )> readback(
+        SDL_CreateGPUTransferBuffer( device, &download ), release_transfer );
+    REQUIRE( readback );
+
+    fp3d_snapshot::scene_snapshot scene;
+    scene.sky.sun_y = scene.sky.daylight = 1.f;
+    fp3d_gpu_camera_math::camera camera;
+    camera.pitch_degrees = 60.f;
+    camera.eye_height = 2.f;
+    camera.eye_south = 1.5f;
+    camera.near_clip = fp3d_camera::near_clip;
+    camera.far_clip = fp3d_camera::far_clip;
+    const auto clip = fp3d_gpu_camera_math::clip_from_world( camera );
+    REQUIRE( clip );
+    const fp3d_camera::pose pose{ camera.yaw_degrees, camera.pitch_degrees,
+                                { camera.eye_east, camera.eye_height, camera.eye_south } };
+    fp3d_iris::frame_history history;
+    std::array<fp3d_iris::scene_post::frame_slot, 3> slots;
+    std::array<size_t, 2> previous_light{};
+    std::array<std::vector<Uint8>, 2> previous_volumes;
+    for( size_t index = 0; index < slots.size(); ++index ) {
+        CAPTURE( index );
+        const auto frame = history.prepare( scene, pose, *clip, 256, 256, false,
+                                           fp3d_iris::read_world_clock( calendar::turn_zero + 12_hours ),
+                                           revision, {} );
+        REQUIRE( frame );
+        auto values = iris_scene_uniforms( *frame, fp3d_camera::near_clip, fp3d_camera::far_clip );
+        values["frameCounter"] = std::vector<std::int32_t>{ static_cast<std::int32_t>( index ) };
+        values.merge( iris_shadow_uniforms( fp3d_gpu_camera_math::sun_shadow_clip_from_world(
+                         { 0.f, 1.f, 0.f }, {}, 96.f, graph.shadow_resolution() ) ) );
+        auto *command = SDL_AcquireGPUCommandBuffer( device );
+        REQUIRE( command );
+        if( index == 0 ) {
+            auto *upload = SDL_BeginGPUCopyPass( command );
+            REQUIRE( upload );
+            REQUIRE( mesh.record( upload ) );
+            REQUIRE( instances.record( upload ) );
+            SDL_EndGPUCopyPass( upload );
+        }
+        SDL_GPUColorTargetInfo color{};
+        color.clear_color = { .1f, .2f, .3f, 1.f };
+        color.load_op = SDL_GPU_LOADOP_CLEAR;
+        color.store_op = SDL_GPU_STOREOP_STORE;
+        color.texture = atlas.get();
+        auto *clear = SDL_BeginGPURenderPass( command, &color, 1, nullptr );
+        REQUIRE( clear );
+        SDL_EndGPURenderPass( clear );
+        color.texture = target.native_color();
+        SDL_GPUDepthStencilTargetInfo depth{};
+        depth.texture = target.depth();
+        depth.clear_depth = 1.f;
+        depth.load_op = SDL_GPU_LOADOP_CLEAR;
+        depth.store_op = SDL_GPU_STOREOP_STORE;
+        depth.stencil_load_op = SDL_GPU_LOADOP_DONT_CARE;
+        depth.stencil_store_op = SDL_GPU_STOREOP_DONT_CARE;
+        clear = SDL_BeginGPURenderPass( command, &color, 1, &depth );
+        REQUIRE( clear );
+        SDL_EndGPURenderPass( clear );
+        const auto empty = []( auto &&... ) { return true; };
+        const auto shadows = [&]( std::string_view name, const fp3d_iris::shader_layout &layout,
+                                   const fp3d_iris::uniform_values &uniforms, fp3d_iris::graphics_stage &stage ) {
+            if( index != 0 ) {
+                return true;
+            }
+            const auto bound = bind_iris_shadow_draws( world, meshes, layout, uniforms, stage, graph, name, -1 );
+            INFO( bound.error );
+            INFO( ( bound.missing.empty() ? "" : bound.missing.front() ) );
+            REQUIRE( bound.error.empty() );
+            REQUIRE( bound.missing.empty() );
+            return true;
+        };
+        auto &slot = slots[index];
+        const auto *prior = index ? &slots[index - 1] : nullptr;
+        const bool recorded = graph.record( command, target, slot, static_cast<float>( index ), std::move( values ),
+                                            { atlas.get(), { target.color_format(), 1, 1 } },
+                                            empty, {}, {}, empty, shadows, prior, false );
+        if( !recorded ) {
+            const std::string error = SDL_GetError();
+            SDL_CancelGPUCommandBuffer( command );
+            FAIL( "Photon LPV recording: " << error );
+        }
+
+        auto *copy = SDL_BeginGPUCopyPass( command );
+        REQUIRE( copy );
+        const auto &images = *slot.images;
+        const auto light_copy = [&]( const std::string &name, Uint32 offset, SDL_GPUTextureFormat format ) {
+            const auto &spec = images.specs.at( name );
+            CHECK( spec.width == edge );
+            CHECK( spec.height == edge );
+            CHECK( spec.depth == edge );
+            CHECK( spec.format == format );
+            SDL_GPUTextureRegion source{};
+            source.texture = images.textures.images().at( name );
+            source.w = source.h = source.d = edge;
+            const SDL_GPUTextureTransferInfo destination{ readback.get(), offset, edge, edge };
+            SDL_DownloadFromGPUTexture( copy, &source, &destination );
+        };
+        light_copy( "customImage/light_img_a:1", 0, SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT );
+        light_copy( "customImage/light_img_b:1", light_bytes, SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT );
+        auto voxel = images.specs.lower_bound( "customImage/voxel_img:" );
+        std::string voxel_name;
+        while( voxel != images.specs.end() && voxel->first.compare( 0, 22, "customImage/voxel_img:" ) == 0 ) {
+            voxel_name = voxel->first;
+            ++voxel;
+        }
+        REQUIRE_FALSE( voxel_name.empty() );
+        light_copy( voxel_name, 2 * light_bytes, SDL_GPU_TEXTUREFORMAT_R8_UINT );
+        SDL_EndGPUCopyPass( copy );
+        auto *fence = SDL_SubmitGPUCommandBufferAndAcquireFence( command );
+        REQUIRE( fence );
+        const bool finished = SDL_WaitForGPUFences( device, true, &fence, 1 );
+        SDL_ReleaseGPUFence( device, fence );
+        REQUIRE( finished );
+        history.presented( *frame );
+        const auto *pixel = static_cast<const Uint8 *>( SDL_MapGPUTransferBuffer( device, readback.get(), false ) );
+        REQUIRE( pixel );
+        const auto emitters = std::count_if( pixel + 2 * light_bytes, pixel + 2 * light_bytes + voxels,
+        []( Uint8 id ) { return ( id & 127u ) == 46u; } );
+        std::array<size_t, 2> lit{};
+        for( size_t bank = 0; bank < lit.size(); ++bank ) {
+            const auto *start = pixel + bank * light_bytes;
+            if( index && bank != index % 2 ) {
+                CHECK( std::equal( previous_volumes[bank].begin(), previous_volumes[bank].end(), start ) );
+            }
+            previous_volumes[bank].assign( start, start + light_bytes );
+            for( size_t offset = bank * light_bytes; offset < ( bank + 1 ) * light_bytes; offset += 8 ) {
+                std::array<Uint16, 4> rgba;
+                std::memcpy( rgba.data(), pixel + offset, sizeof( rgba ) );
+                lit[bank] += std::any_of( rgba.begin(), rgba.begin() + 3, []( Uint16 channel ) {
+                    return channel > 0 && channel < 0x7c00;
+                } );
+            }
+        }
+        SDL_UnmapGPUTransferBuffer( device, readback.get() );
+        WARN( "Photon LPV frame " << index << ": emitters=" << emitters << " lit A=" << lit[0] << " lit B=" << lit[1] );
+        if( index == 0 ) {
+            CHECK( emitters > 0 );
+            CHECK( lit[0] > 0 );
+            CHECK( lit[1] == 0 );
+        } else {
+            const size_t written = index % 2;
+            CHECK( emitters == 0 );
+            CHECK( lit[1 - written] == previous_light[1 - written] );
+            CHECK( lit[written] > previous_light[1 - written] );
+        }
+        previous_light = lit;
+    }
 }
 
 TEST_CASE( "fp3d_iris_reports_real_pack_compile_coverage", "[.][iris_pack_coverage]" )
@@ -255,6 +445,18 @@ TEST_CASE( "fp3d_iris_reports_real_pack_compile_coverage", "[.][iris_pack_covera
     for( const auto &program : compiled.unused_minecraft_programs ) {
         WARN( "Iris inactive Minecraft-only draw: " << program );
     }
+    for( const auto &program : compiled.inactive_graphics_programs ) {
+        WARN( "Iris shader pair unconditionally discards: " << program );
+    }
+    for( const auto &[program, reason] : compiled.graphics_fallbacks ) {
+        WARN( "Iris graphics fallback: " << program << " " << reason );
+    }
+    if( std::getenv( "CATA_IRIS_TEST_FULL_PACK" ) ) {
+        REQUIRE( compiled.diagnostics.empty() );
+        REQUIRE( compiled.water_diagnostics.empty() );
+        CHECK( compiled.graphics_fallbacks.size() == 10 );
+        CHECK( status().find( "部分兼容" ) != std::string::npos );
+    }
     if( std::getenv( "CATA_IRIS_TEST_GRAPH" ) ) {
         for( const auto &diagnostic : compiled.diagnostics ) {
             REQUIRE( diagnostic.compare( 0, 26, "Unsupported Iris program: " ) == 0 );
@@ -268,17 +470,108 @@ TEST_CASE( "fp3d_iris_reports_real_pack_compile_coverage", "[.][iris_pack_covera
         std::unique_ptr<SDL_GPUDevice, decltype( &SDL_DestroyGPUDevice )> device(
             SDL_CreateGPUDevice( SDL_GPU_SHADERFORMAT_DXIL, true, "direct3d12" ), SDL_DestroyGPUDevice );
         REQUIRE( device );
+        const bool whole_pack = compiled.diagnostics.empty();
         auto subset = compiled;
-        subset.diagnostics.clear();
+        if( !whole_pack ) {
+            subset.diagnostics.clear();
+        }
         fp3d_iris::scene_post graph;
         SDL_ClearError();
-        const bool ready = graph.update( device.get(), subset );
-        WARN( "Iris compiled-stage subset GPU graph: " << ( ready ? "ready" : SDL_GetError() ) );
+        const bool ready = graph.update( device.get(), whole_pack ? compiled : subset );
+        WARN( "Iris " << ( whole_pack ? "whole-pack" : "compiled-stage subset" ) << " GPU graph: "
+              << ( ready ? "ready" : SDL_GetError() ) );
+        if( std::getenv( "CATA_IRIS_TEST_PHOTON_LPV" ) ) {
+            INFO( SDL_GetError() );
+            REQUIRE( ready );
+            REQUIRE( whole_pack );
+            REQUIRE( compiled.water_diagnostics.empty() );
+            check_photon_lpv_history( device.get(), graph, compiled.revision );
+            return;
+        }
+        if( std::getenv( "CATA_IRIS_TEST_MISSING_FALLBACK_INPUT" ) ) {
+            REQUIRE( whole_pack );
+            CHECK( compiled.graphics_fallbacks.count( "gbuffers_hand" ) == 1 );
+            CHECK_FALSE( ready );
+            CHECK( std::string_view( SDL_GetError() ).find( "samples unavailable pack image: colortex31" ) !=
+                   std::string_view::npos );
+        }
+        if( std::getenv( "CATA_IRIS_TEST_SETUP" ) ) {
+            INFO( SDL_GetError() );
+            REQUIRE( ready );
+            REQUIRE( whole_pack );
+            REQUIRE( compiled.stages.size() == 5 );
+            std::unique_ptr<SDL_Renderer, decltype( &SDL_DestroyRenderer )> renderer(
+                SDL_CreateGPURenderer( device.get(), nullptr ), SDL_DestroyRenderer );
+            REQUIRE( renderer );
+            const auto release_transfer = [&]( SDL_GPUTransferBuffer *transfer ) {
+                SDL_ReleaseGPUTransferBuffer( device.get(), transfer );
+            };
+            const SDL_GPUTransferBufferCreateInfo download{ SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD, 4, 0 };
+            std::unique_ptr<SDL_GPUTransferBuffer, decltype( release_transfer )> readback(
+                SDL_CreateGPUTransferBuffer( device.get(), &download ), release_transfer );
+            REQUIRE( readback );
+            std::array<fp3d_iris::scene_post::frame_slot, 2> slots;
+            fp3d_gpu::scene_target target;
+            const std::array<std::array<Uint8, 4>, 5> expected{ {
+                    { 65, 1, 1, 255 }, { 65, 1, 2, 255 }, { 33, 2, 3, 255 },
+                    { 33, 2, 4, 255 }, { 33, 1, 1, 255 }
+                } };
+            for( size_t frame = 0; frame < expected.size(); ++frame ) {
+                CAPTURE( frame );
+                const int width = frame < 2 ? 64 : 32;
+                if( frame == 0 || frame == 2 ) {
+                    target.reset();
+                    REQUIRE( target.initialize( renderer.get(), width, 16 ) );
+                }
+                if( frame == 4 ) {
+                    auto reloaded = compiled;
+                    ++reloaded.revision;
+                    REQUIRE( graph.update( device.get(), reloaded ) );
+                }
+                fp3d_iris::uniform_values values;
+                if( frame == 0 || frame == 2 || frame == 4 ) {
+                    values.emplace( "viewWidth", std::vector<float>{ static_cast<float>( width ) } );
+                }
+                auto *command = SDL_AcquireGPUCommandBuffer( device.get() );
+                REQUIRE( command );
+                auto &slot = slots[frame % 2];
+                const auto *previous = frame ? &slots[( frame - 1 ) % 2] : nullptr;
+                REQUIRE( graph.record( command, target, slot, static_cast<float>( frame ), std::move( values ),
+                                       {}, {}, {}, {}, {}, {}, previous, false ) );
+                auto *copy = SDL_BeginGPUCopyPass( command );
+                REQUIRE( copy );
+                SDL_GPUTextureRegion source{};
+                source.texture = target.native_color();
+                source.w = source.h = source.d = 1;
+                const SDL_GPUTextureTransferInfo destination{ readback.get(), 0, 1, 1 };
+                SDL_DownloadFromGPUTexture( copy, &source, &destination );
+                SDL_EndGPUCopyPass( copy );
+                auto *fence = SDL_SubmitGPUCommandBufferAndAcquireFence( command );
+                REQUIRE( fence );
+                const bool finished = SDL_WaitForGPUFences( device.get(), true, &fence, 1 );
+                SDL_ReleaseGPUFence( device.get(), fence );
+                REQUIRE( finished );
+                const auto *bytes = SDL_MapGPUTransferBuffer( device.get(), readback.get(), false );
+                REQUIRE( bytes );
+                std::array<Uint8, 4> actual;
+                std::memcpy( actual.data(), bytes, actual.size() );
+                SDL_UnmapGPUTransferBuffer( device.get(), readback.get() );
+                CHECK( actual == expected[frame] );
+            }
+            return;
+        }
         if( std::getenv( "CATA_IRIS_TEST_FRAME" ) ) {
             INFO( SDL_GetError() );
             REQUIRE( ready );
             using namespace fp3d_gpu_world_qa;
-            constexpr Uint32 extent = 64;
+            const Uint32 extent = std::getenv( "CATA_IRIS_TEST_LARGE_FRAME" ) ? 256 : 64;
+            const Uint32 image_bytes = extent * extent * 4;
+            const bool test_water = std::getenv( "CATA_IRIS_TEST_WATER" ) != nullptr;
+            const bool test_weather = std::getenv( "CATA_IRIS_TEST_WEATHER" ) != nullptr;
+            const bool test_water_depth = test_water &&
+                                          std::getenv( "CATA_IRIS_TEST_WATER_DEPTH" ) != nullptr;
+            const bool test_custom_images = std::getenv( "CATA_IRIS_TEST_CUSTOM_IMAGES" ) != nullptr;
+            const bool test_storage_buffers = std::getenv( "CATA_IRIS_TEST_STORAGE_BUFFERS" ) != nullptr;
             const auto make_color = [&]( Uint32 size ) {
                 return fp3d_iris::create_graph_texture( device.get(),
                        { fp3d_gpu::scene_target::color_format(), size, size },
@@ -291,8 +584,11 @@ TEST_CASE( "fp3d_iris_reports_real_pack_compile_coverage", "[.][iris_pack_covera
             REQUIRE( target.initialize( renderer.get(), extent, extent, true ) );
             auto atlas = make_color( 1 );
             REQUIRE( atlas );
+            const Uint32 refraction_offset = 4 * image_bytes;
+            const Uint32 translucency_offset = 5 * image_bytes;
             const SDL_GPUTransferBufferCreateInfo download{ SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD,
-                      extent * extent * 4, 0 };
+                      test_water_depth ? 7 * image_bytes : test_weather ? 4 * image_bytes :
+                      test_water ? 2 * image_bytes : image_bytes, 0 };
             std::unique_ptr<SDL_GPUTransferBuffer, std::function<void( SDL_GPUTransferBuffer * )>> readback(
                 SDL_CreateGPUTransferBuffer( device.get(), &download ), [&]( SDL_GPUTransferBuffer *buffer ) {
                     SDL_ReleaseGPUTransferBuffer( device.get(), buffer );
@@ -303,75 +599,443 @@ TEST_CASE( "fp3d_iris_reports_real_pack_compile_coverage", "[.][iris_pack_covera
             scene.sky.daylight = 1.f;
             const auto brightness = fp3d_iris::eye_brightness_at( scene.origin,
                                     { { scene.origin, 8 } }, { { scene.origin, 15 } } );
-            const fp3d_gpu_camera_math::matrix4 clip{ { 1, 0, 0, 0, 0, 1, 0, 0,
-                                                       0, 0, 1, 0, 0, 0, 0, 1 } };
+            fp3d_gpu_camera_math::camera camera;
+            camera.pitch_degrees = 60.f;
+            camera.eye_height = 2.f;
+            camera.eye_south = 1.5f;
+            camera.near_clip = fp3d_camera::near_clip;
+            camera.far_clip = fp3d_camera::far_clip;
+            const auto clip = fp3d_gpu_camera_math::clip_from_world( camera );
+            REQUIRE( clip );
             fp3d_iris::frame_history history;
-            const auto frame = history.prepare( scene, {}, clip, extent, extent, false,
+            const fp3d_camera::pose pose{ camera.yaw_degrees, camera.pitch_degrees,
+                                         { camera.eye_east, camera.eye_height, camera.eye_south } };
+            const auto frame = history.prepare( scene, pose, *clip, extent, extent, false,
                                                fp3d_iris::read_world_clock( calendar::turn_zero + 12_hours ),
                                                compiled.revision, brightness );
             REQUIRE( frame );
             auto uniforms = iris_scene_uniforms( *frame, fp3d_camera::near_clip, fp3d_camera::far_clip );
             if( graph.uses_shadow() ) {
-                uniforms.merge( iris_shadow_uniforms( clip ) );
+                uniforms.merge( iris_shadow_uniforms( fp3d_gpu_camera_math::sun_shadow_clip_from_world(
+                                    { 0.f, 1.f, 0.f }, {}, 96.f, graph.shadow_resolution() ) ) );
             }
+            prepared_world water_world;
+            prepared_world weather_world;
+            fp3d_gpu::indexed_mesh mesh;
+            fp3d_gpu::upload_buffer instances;
+            const auto block = graph.properties().materials.find( "block.properties" );
+            const fp3d_iris::material_id_map materials( block == graph.properties().materials.end() ?
+                    std::vector<fp3d_iris::material_rule>{} : block->second );
+            if( test_water || test_weather ) {
+                fp3d_geometry::quad_mesh_sink sink( water_world.geometry );
+                struct { float left, top, right, bottom; } uv{ 0.f, 0.f, 1.f, 1.f };
+                fp3d_geometry::floor_face( sink, -1.f, -1.f, 0.f, uv, .5f );
+                if( test_weather ) {
+                    std::vector<fp3d_geometry::draw_range> weather_ranges;
+                    fp3d_geometry::primitive_mesh_sink weather_sink( water_world.geometry, weather_ranges );
+                    weather_sink.begin( fp3d_geometry::primitive::quads );
+                    weather_sink.point( -.85f, .45f, -.5f );
+                    weather_sink.point( -.85f, .05f, -.5f );
+                    weather_sink.point( -.55f, .05f, -.5f );
+                    weather_sink.point( -.55f, .45f, -.5f );
+                    weather_sink.end();
+                }
+                REQUIRE( mesh.initialize( device.get(), water_world.geometry ) );
+                water_world.instances.resize( test_water_depth ? 3 : 2 );
+            }
+            if( test_water ) {
+                INFO( graph.water_fallback_reason() );
+                REQUIRE( graph.uses_water() );
+                water_world.reflective_batches = {
+                    { { 0, 6, 0, 1 }, {}, reflective_surface::water_shallow, { 0xd8f8d8f8u } }
+                };
+                if( test_water_depth ) {
+                    water_world.instances[2].offset[0] = 1.f;
+                    water_world.reflective_batches.push_back(
+                        { { 0, 6, 2, 1 }, {}, reflective_surface::water_shallow, { 0xb8d8b8d8u } } );
+                }
+            }
+            if( test_weather ) {
+                REQUIRE( graph.uses_weather() );
+                water_world.instances[1].uv_rect = { .25f, .5f, .25f, .5f };
+                weather_world.batches.push_back( { 6, 6, 1, 1 } );
+                weather_world.batches.back().iris_weather = true;
+                weather_world.blend_end = 1;
+            }
+            if( test_water || test_weather ) {
+                REQUIRE( stage_instances( device.get(), water_world.instances, instances, false ) );
+            }
+            const world_meshes meshes{ mesh, nullptr, {}, instances.get() };
             fp3d_iris::scene_post::frame_slot slot;
-            auto *command = SDL_AcquireGPUCommandBuffer( device.get() );
-            REQUIRE( command );
-            constexpr SDL_FColor seed{ 1.f, 0.f, 1.f, 1.f };
-            SDL_GPUColorTargetInfo color{};
-            color.clear_color = seed;
-            color.load_op = SDL_GPU_LOADOP_CLEAR;
-            color.store_op = SDL_GPU_STOREOP_STORE;
-            color.texture = atlas.get();
-            auto *clear = SDL_BeginGPURenderPass( command, &color, 1, nullptr );
-            REQUIRE( clear );
-            SDL_EndGPURenderPass( clear );
-            color.texture = target.native_color();
-            SDL_GPUDepthStencilTargetInfo depth{};
-            depth.texture = target.depth();
-            depth.clear_depth = 1.f;
-            depth.load_op = SDL_GPU_LOADOP_CLEAR;
-            depth.store_op = SDL_GPU_STOREOP_STORE;
-            depth.stencil_load_op = SDL_GPU_LOADOP_DONT_CARE;
-            depth.stencil_store_op = SDL_GPU_STOREOP_DONT_CARE;
-            clear = SDL_BeginGPURenderPass( command, &color, 1, &depth );
-            REQUIRE( clear );
-            SDL_EndGPURenderPass( clear );
-            // Exercise the original fullscreen stages and their GPU dependencies
-            // with an empty scene. Geometry coverage requires real draw providers.
-            const auto empty_geometry = []( auto &&... ) { return true; };
-            const bool recorded = graph.record( command, target, slot, 1.f, std::move( uniforms ),
-                                                { atlas.get(), { target.color_format(), 1, 1 } },
-                                                empty_geometry, {}, {}, empty_geometry, empty_geometry );
-            if( !recorded ) {
-                const std::string error = SDL_GetError();
-                SDL_CancelGPUCommandBuffer( command );
-                FAIL( "Iris compiled-stage subset frame: " << error );
+            fp3d_iris::scene_post::frame_slot next_slot;
+            bool upload_mesh = test_water || test_weather;
+            const auto draw_frame = [&]( bool draw_water, bool draw_weather = false, float solid_depth = 1.f,
+                                         std::vector<Uint16> *water_opacity = nullptr, bool use_previous = false ) {
+                auto *command = SDL_AcquireGPUCommandBuffer( device.get() );
+                REQUIRE( command );
+                if( upload_mesh ) {
+                    auto *upload = SDL_BeginGPUCopyPass( command );
+                    REQUIRE( upload );
+                    REQUIRE( mesh.record( upload ) );
+                    REQUIRE( instances.record( upload ) );
+                    SDL_EndGPUCopyPass( upload );
+                    upload_mesh = false;
+                }
+                constexpr SDL_FColor seed{ 1.f, 0.f, 1.f, 1.f };
+                SDL_GPUColorTargetInfo color{};
+                color.clear_color = seed;
+                color.load_op = SDL_GPU_LOADOP_CLEAR;
+                color.store_op = SDL_GPU_STOREOP_STORE;
+                color.texture = atlas.get();
+                auto *clear = SDL_BeginGPURenderPass( command, &color, 1, nullptr );
+                REQUIRE( clear );
+                SDL_EndGPURenderPass( clear );
+                color.texture = target.native_color();
+                SDL_GPUDepthStencilTargetInfo depth{};
+                depth.texture = target.depth();
+                depth.clear_depth = solid_depth;
+                depth.load_op = SDL_GPU_LOADOP_CLEAR;
+                depth.store_op = SDL_GPU_STOREOP_STORE;
+                depth.stencil_load_op = SDL_GPU_LOADOP_DONT_CARE;
+                depth.stencil_store_op = SDL_GPU_STOREOP_DONT_CARE;
+                clear = SDL_BeginGPURenderPass( command, &color, 1, &depth );
+                REQUIRE( clear );
+                SDL_EndGPURenderPass( clear );
+                const auto empty_geometry = []( auto &&... ) { return true; };
+                const auto bind_opaque = [&]( std::string_view name, const fp3d_iris::shader_layout &vertex,
+                const fp3d_iris::shader_layout &, const fp3d_iris::uniform_values &frame_values,
+                fp3d_iris::graphics_stage &stage ) {
+                    if( !draw_weather || name != "gbuffers_weather" ) {
+                        return true;
+                    }
+                    const auto bound = bind_iris_weather_draws( weather_world, meshes, vertex, frame_values, stage );
+                    INFO( bound.error );
+                    REQUIRE( bound.error.empty() );
+                    if( !bound.missing.empty() ) {
+                        return SDL_SetError( "Unbound Iris weather constant: %s", bound.missing.front().c_str() );
+                    }
+                    REQUIRE( stage.draws.size() == 1 );
+                    return true;
+                };
+                const auto bind_water = [&]( const fp3d_iris::shader_layout &layout,
+                const fp3d_iris::uniform_values &values, fp3d_iris::graphics_stage &stage ) {
+                    if( !draw_water ) {
+                        return true;
+                    }
+                    const auto result = bind_iris_water_draws( water_world, meshes, layout, materials, values, {}, stage );
+                    INFO( result.error );
+                    INFO( ( result.missing.empty() ? "" : result.missing.front() ) );
+                    REQUIRE( result.error.empty() );
+                    REQUIRE( result.missing.empty() );
+                    REQUIRE( stage.draws.size() == ( test_water_depth ? 2 : 1 ) );
+                    return true;
+                };
+                bool captured_depth = false;
+                bool captured_weather = false;
+                std::string weather_image;
+                std::array<std::string, 2> water_outputs;
+                std::map<std::string, std::string> inherited_outputs;
+                bool water_outputs_consumed = false;
+                const auto after_water = [&]( SDL_GPUTexture *, SDL_GPUTexture *water_depth, SDL_GPUTextureFormat ) {
+                    SDL_GPUTextureRegion region{};
+                    region.texture = water_depth;
+                    region.w = region.h = extent;
+                    region.d = 1;
+                    const SDL_GPUTextureTransferInfo transfer{ readback.get(), image_bytes, extent, extent };
+                    auto *pending = SDL_BeginGPUCopyPass( command );
+                    REQUIRE( pending );
+                    SDL_DownloadFromGPUTexture( pending, &region, &transfer );
+                    SDL_EndGPUCopyPass( pending );
+                    captured_depth = true;
+                    return true;
+                };
+                const auto observe = [&]( const fp3d_iris::graph_pass &pass, const fp3d_iris::pack_graph_images &images ) {
+                    if( water_opacity && pass.program == "gbuffers_water" ) {
+                        const std::array<std::string_view, 2> buffers{ "colortex3:", "colortex13:" };
+                        const std::array<SDL_GPUTextureFormat, 2> formats{
+                            SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT
+                        };
+                        const std::array<Uint32, 2> offsets{ refraction_offset, translucency_offset };
+                        auto *copy = SDL_BeginGPUCopyPass( command );
+                        REQUIRE( copy );
+                        for( size_t i = 0; i < buffers.size(); ++i ) {
+                            const auto image = std::find_if( pass.writes.begin(), pass.writes.end(),
+                            [&]( const std::string &name ) { return name.compare( 0, buffers[i].size(), buffers[i] ) == 0; } );
+                            REQUIRE( image != pass.writes.end() );
+                            const auto &spec = images.specs.at( *image );
+                            REQUIRE( spec.format == formats[i] );
+                            REQUIRE( spec.width == extent );
+                            REQUIRE( spec.height == extent );
+                            water_outputs[i] = *image;
+                            SDL_GPUTextureRegion region{};
+                            region.texture = images.textures.images().at( *image );
+                            region.w = region.h = extent;
+                            region.d = 1;
+                            const SDL_GPUTextureTransferInfo transfer{ readback.get(), offsets[i], extent, extent };
+                            SDL_DownloadFromGPUTexture( copy, &region, &transfer );
+                        }
+                        SDL_EndGPUCopyPass( copy );
+                    }
+                    if( water_opacity ) {
+                        inherited_outputs.insert( pass.color_loads.begin(), pass.color_loads.end() );
+                    }
+                    if( water_opacity && pass.program == "composite1" ) {
+                        for( const auto &image : water_outputs ) {
+                            REQUIRE_FALSE( image.empty() );
+                            INFO( image );
+                            const auto reads_water_output = [&]( std::string input ) {
+                                while( input != image ) {
+                                    const auto predecessor = inherited_outputs.find( input );
+                                    if( predecessor == inherited_outputs.end() ) {
+                                        return false;
+                                    }
+                                    input = predecessor->second;
+                                }
+                                return true;
+                            };
+                            CHECK( std::any_of( pass.reads.begin(), pass.reads.end(), reads_water_output ) );
+                        }
+                        water_outputs_consumed = true;
+                    }
+                    if( draw_weather && pass.program == "composite1" ) {
+                        CHECK( !weather_image.empty() );
+                        CHECK( std::find( pass.reads.begin(), pass.reads.end(), weather_image ) != pass.reads.end() );
+                    }
+                    if( !draw_weather || pass.program != "gbuffers_weather" ) {
+                        return true;
+                    }
+                    REQUIRE( pass.writes.size() == 1 );
+                    weather_image = pass.writes.front();
+                    const auto &spec = images.specs.at( pass.writes.front() );
+                    REQUIRE( spec.format == SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT );
+                    REQUIRE( spec.width == extent );
+                    REQUIRE( spec.height == extent );
+                    SDL_GPUTextureRegion region{};
+                    region.texture = images.textures.images().at( pass.writes.front() );
+                    region.w = region.h = extent;
+                    region.d = 1;
+                    const SDL_GPUTextureTransferInfo transfer{ readback.get(), 2 * image_bytes, extent, extent };
+                    auto *pending = SDL_BeginGPUCopyPass( command );
+                    REQUIRE( pending );
+                    SDL_DownloadFromGPUTexture( pending, &region, &transfer );
+                    SDL_EndGPUCopyPass( pending );
+                    captured_weather = true;
+                    return true;
+                };
+                auto &frame_slot = use_previous ? next_slot : slot;
+                const bool recorded = graph.record( command, target, frame_slot, use_previous ? 2.f : 1.f, uniforms,
+                                                    { atlas.get(), { target.color_format(), 1, 1 } },
+                                                    bind_water,
+                                                    test_water ? fp3d_iris::scene_post::water_overlays( after_water ) :
+                                                    fp3d_iris::scene_post::water_overlays{},
+                                                    {}, bind_opaque, empty_geometry, use_previous ? &slot : nullptr,
+                                                    !use_previous, observe );
+                if( !recorded ) {
+                    const std::string error = SDL_GetError();
+                    SDL_CancelGPUCommandBuffer( command );
+                    FAIL( "Iris compiled-stage subset frame: " << error );
+                }
+                CHECK( captured_depth == test_water );
+                CHECK( captured_weather == draw_weather );
+                SDL_GPUTextureRegion source{};
+                source.texture = target.native_color();
+                source.w = source.h = extent;
+                source.d = 1;
+                const SDL_GPUTextureTransferInfo destination{ readback.get(), 0, extent, extent };
+                auto *copy = SDL_BeginGPUCopyPass( command );
+                REQUIRE( copy );
+                SDL_DownloadFromGPUTexture( copy, &source, &destination );
+                SDL_EndGPUCopyPass( copy );
+                auto *fence = SDL_SubmitGPUCommandBufferAndAcquireFence( command );
+                REQUIRE( fence );
+                const bool finished = SDL_WaitForGPUFences( device.get(), true, &fence, 1 );
+                SDL_ReleaseGPUFence( device.get(), fence );
+                REQUIRE( finished );
+                const auto *pixel = static_cast<const Uint8 *>( SDL_MapGPUTransferBuffer( device.get(),
+                                    readback.get(), false ) );
+                REQUIRE( pixel );
+                size_t changed = 0;
+                for( size_t i = 0; i < extent * extent * 4; i += 4 ) {
+                    changed += pixel[i] != 255 || pixel[i + 1] != 0 || pixel[i + 2] != 255;
+                }
+                std::vector<Uint8> color_pixels( pixel, pixel + image_bytes );
+                if( test_water ) {
+                    size_t covered = 0;
+                    size_t gaps = 0;
+                    Uint32 end_of_span = 0;
+                    for( size_t i = image_bytes; i < 2 * image_bytes; i += sizeof( float ) ) {
+                        float depth_value;
+                        std::memcpy( &depth_value, pixel + i, sizeof( depth_value ) );
+                        const auto x = static_cast<Uint32>( ( i - image_bytes ) / sizeof( float ) % extent );
+                        if( x == 0 ) {
+                            end_of_span = 0;
+                        }
+                        if( std::isfinite( depth_value ) && depth_value >= 0.f && depth_value < solid_depth ) {
+                            ++covered;
+                            if( end_of_span ) {
+                                gaps += x - end_of_span;
+                            }
+                            end_of_span = x + 1;
+                        }
+                    }
+                    WARN( "Iris gbuffers_water depth coverage: " << covered << " pixels, water=" << draw_water );
+                    CHECK( ( draw_water ? covered > 0 : covered == 0 ) );
+                    if( test_water_depth && draw_water ) {
+                        WARN( "Iris adjacent water depth gaps: " << gaps << ", opaque depth=" << solid_depth );
+                        CHECK( gaps == 0 );
+                    }
+                }
+                if( captured_weather ) {
+                    size_t covered = 0;
+                    for( size_t i = 2 * image_bytes; i < 4 * image_bytes; i += 8 ) {
+                        Uint16 alpha;
+                        std::memcpy( &alpha, pixel + i + 6, sizeof( alpha ) );
+                        covered += alpha != 0;
+                    }
+                    WARN( "Iris weather attachment has coverage at " << covered << " pixels" );
+                    CHECK( covered > 0 );
+                }
+                if( water_opacity ) {
+                    CHECK( water_outputs_consumed );
+                    size_t refraction_count = 0;
+                    water_opacity->resize( extent * extent );
+                    for( size_t i = 0; i < water_opacity->size(); ++i ) {
+                        const auto *refraction = pixel + refraction_offset + 4 * i;
+                        refraction_count += refraction[0] || refraction[1] || refraction[2] || refraction[3];
+                        std::memcpy( &(*water_opacity)[i], pixel + translucency_offset + 8 * i + 6,
+                                     sizeof( Uint16 ) );
+                    }
+                    WARN( "Iris water refraction data pixels: " << refraction_count );
+                    CHECK( refraction_count > 0 );
+                }
+                SDL_UnmapGPUTransferBuffer( device.get(), readback.get() );
+                WARN( "Iris compiled-stage subset frame: " << changed << " pixels written by final" );
+                CHECK( changed == extent * extent );
+                return color_pixels;
+            };
+            const auto baseline = draw_frame( false );
+            if( std::getenv( "CATA_IRIS_TEST_DISCARD_PAIR" ) ) {
+                const auto &inactive = compiled.inactive_graphics_programs;
+                CHECK( std::find( inactive.begin(), inactive.end(), "gbuffers_skybasic" ) != inactive.end() );
+                if( std::getenv( "CATA_IRIS_TEST_COMPUTE_COLOR" ) ) {
+                    CHECK( inactive.size() == 1 );
+                } else if( std::getenv( "CATA_IRIS_TEST_LARGE_FRAME" ) ) {
+                    CHECK( std::find( inactive.begin(), inactive.end(), "gbuffers_clouds" ) != inactive.end() );
+                }
             }
-            SDL_GPUTextureRegion source{};
-            source.texture = target.native_color();
-            source.w = source.h = extent;
-            source.d = 1;
-            const SDL_GPUTextureTransferInfo destination{ readback.get(), 0, extent, extent };
-            auto *copy = SDL_BeginGPUCopyPass( command );
-            REQUIRE( copy );
-            SDL_DownloadFromGPUTexture( copy, &source, &destination );
-            SDL_EndGPUCopyPass( copy );
-            auto *fence = SDL_SubmitGPUCommandBufferAndAcquireFence( command );
-            REQUIRE( fence );
-            const bool finished = SDL_WaitForGPUFences( device.get(), true, &fence, 1 );
-            SDL_ReleaseGPUFence( device.get(), fence );
-            REQUIRE( finished );
-            const auto *pixel = static_cast<const Uint8 *>( SDL_MapGPUTransferBuffer( device.get(),
-                                readback.get(), false ) );
-            REQUIRE( pixel );
-            size_t changed = 0;
-            for( size_t i = 0; i < extent * extent * 4; i += 4 ) {
-                changed += pixel[i] != 255 || pixel[i + 1] != 0 || pixel[i + 2] != 255;
+            if( std::getenv( "CATA_IRIS_TEST_COMPUTE_COLOR" ) ) {
+                REQUIRE( whole_pack );
+                if( std::getenv( "CATA_IRIS_TEST_READ_WRITE" ) ) {
+                    const auto stage = std::find_if( compiled.stages.begin(), compiled.stages.end(),
+                    []( const auto &entry ) { return entry.program == "deferred4_a"; } );
+                    REQUIRE( stage != compiled.stages.end() );
+                    REQUIRE( stage->layout.compute );
+                    const auto &images = stage->layout.compute->write_images;
+                    REQUIRE( images.size() == 2 );
+                    CHECK( images[0].name == "colorimg4" );
+                    CHECK( images[0].read_write );
+                    CHECK( images[1].name == "colorimg8" );
+                    CHECK_FALSE( images[1].read_write );
+                }
+                const std::array<Uint8, 4> expected{ 128, 64, 192, 255 };
+                size_t matching = 0;
+                for( size_t i = 0; i < baseline.size(); i += expected.size() ) {
+                    matching += std::equal( expected.begin(), expected.end(), baseline.begin() + i,
+                    []( Uint8 reference, Uint8 actual ) {
+                        return std::abs( static_cast<int>( reference ) - actual ) <= 1;
+                    } );
+                }
+                WARN( "Iris ordered compute and graphics color matched " << matching << " pixels" );
+                CHECK( matching == extent * extent );
             }
-            SDL_UnmapGPUTransferBuffer( device.get(), readback.get() );
-            WARN( "Iris compiled-stage subset frame: " << changed << " pixels written by final" );
-            CHECK( changed == extent * extent );
+            if( test_custom_images ) {
+                REQUIRE( slot.images );
+                const auto &specs = slot.images->specs;
+                const auto &volume = specs.at( "customImage/volume:0" );
+                CHECK( volume.type == SDL_GPU_TEXTURETYPE_3D );
+                CHECK( volume.width == 4 );
+                CHECK( volume.height == 4 );
+                CHECK( volume.depth == 4 );
+                const auto &relative = specs.at( "customImage/relativeImage:0" );
+                CHECK( relative.type == SDL_GPU_TEXTURETYPE_2D );
+                CHECK( relative.width == extent / 2 );
+                CHECK( relative.height == extent / 4 );
+            }
+            if( test_custom_images || test_storage_buffers ) {
+                if( test_storage_buffers ) {
+                    REQUIRE( slot.storage_buffers.size() == 3 );
+                    CHECK( slot.storage_buffers.at( 2 ).size == 16 );
+                    CHECK( slot.storage_buffers.at( 4 ).size == 4 * ( extent / 2 ) * ( extent / 4 ) );
+                    CHECK( slot.storage_buffers.at( 7 ).size == 16 );
+                }
+                const auto history_frame = draw_frame( false, false, 1.f, nullptr, true );
+                if( test_storage_buffers ) {
+                    REQUIRE( next_slot.storage_buffers.size() == slot.storage_buffers.size() );
+                    for( const auto &[index, resource] : slot.storage_buffers ) {
+                        CHECK( next_slot.storage_buffers.at( index ).buffer == resource.buffer );
+                    }
+                }
+                const std::array<Uint8, 4> expected{ 159, 64, 192, 255 };
+                size_t matching = 0;
+                for( size_t i = 0; i < history_frame.size(); i += expected.size() ) {
+                    matching += std::equal( expected.begin(), expected.end(), history_frame.begin() + i,
+                    []( Uint8 reference, Uint8 actual ) {
+                        return std::abs( static_cast<int>( reference ) - actual ) <= 1;
+                    } );
+                }
+                WARN( "Iris persistent resources across frames matched " << matching << " pixels" );
+                CHECK( matching == extent * extent );
+            }
+            if( test_water ) {
+                const auto water = draw_frame( true );
+                size_t changed = 0;
+                for( size_t i = 0; i < image_bytes; i += 4 ) {
+                    changed += std::memcmp( water.data() + i, baseline.data() + i, 4 ) != 0;
+                }
+                WARN( "Iris water changed " << changed << " final pixels" );
+                CHECK( changed > 0 );
+            }
+            if( test_water_depth ) {
+                std::vector<Uint16> near_opacity;
+                std::vector<Uint16> far_opacity;
+                const auto near_background = draw_frame( false, false, .97f );
+                const auto near_water = draw_frame( true, false, .97f, &near_opacity );
+                const auto far_background = draw_frame( false, false, .99f );
+                const auto far_water = draw_frame( true, false, .99f, &far_opacity );
+                REQUIRE( near_opacity.size() == far_opacity.size() );
+                size_t stronger_absorption = 0;
+                for( size_t i = 0; i < near_opacity.size(); ++i ) {
+                    // Nonnegative finite binary16 values retain numeric order.
+                    stronger_absorption += near_opacity[i] > 0 && far_opacity[i] > near_opacity[i] &&
+                                           far_opacity[i] <= 0x3c00;
+                }
+                WARN( "Iris water opacity increased over the deeper background at " << stronger_absorption << " pixels" );
+                CHECK( stronger_absorption > 0 );
+                size_t depth_sensitive = 0;
+                for( size_t i = 0; i < image_bytes; i += 4 ) {
+                    bool differs = false;
+                    for( size_t c = 0; c < 3; ++c ) {
+                        const size_t channel = i + c;
+                        const int near_delta = int( near_water[channel] ) - near_background[channel];
+                        const int far_delta = int( far_water[channel] ) - far_background[channel];
+                        differs |= std::abs( near_delta - far_delta ) > 2;
+                    }
+                    depth_sensitive += differs && std::memcmp( near_water.data() + i, near_background.data() + i, 4 ) &&
+                                       std::memcmp( far_water.data() + i, far_background.data() + i, 4 );
+                }
+                WARN( "Iris water output at both depths changed with opaque background distance: " << depth_sensitive );
+                CHECK( depth_sensitive > 0 );
+            }
+            if( test_weather ) {
+                const auto dry = draw_frame( false, false, .999f );
+                const auto weather = draw_frame( false, true, .999f );
+                size_t changed = 0;
+                for( size_t i = 0; i < image_bytes; i += 4 ) {
+                    changed += std::memcmp( weather.data() + i, dry.data() + i, 4 ) != 0;
+                }
+                WARN( "Iris weather changed " << changed << " final pixels" );
+                CHECK( changed > 0 );
+            }
         }
     }
     REQUIRE( choose( "off" ) );
@@ -408,7 +1072,13 @@ TEST_CASE( "fp3d_iris_compiles_current_selection_in_background", "[.][iris_backg
     INFO( ( compiled.diagnostics.empty() ? "No diagnostics" : compiled.diagnostics.front() ) );
     REQUIRE( compiled.diagnostics.empty() );
     REQUIRE( compiled.water_diagnostics.empty() );
-    REQUIRE( compiled.stages.size() == 38 );
+    const bool shadow_replay = std::getenv( "CATA_IRIS_TEST_SHADOW_REPLAY" ) != nullptr;
+    REQUIRE( compiled.stages.size() == ( shadow_replay ? 41 : 38 ) );
+    if( shadow_replay ) {
+        CHECK( std::count_if( compiled.stages.begin(), compiled.stages.end(), []( const auto &stage ) {
+            return stage.layout.compute && stage.layout.compute->shadow_replay_buffers;
+        } ) == 2 );
+    }
     for( const auto &stage : compiled.stages ) {
         CHECK( ( stage.program == "gbuffers_water" || stage.program == "composite2" || stage.program == "composite10" ||
                  stage.program == "deferred2" || stage.program == "deferred10" || fp3d_shaderpacks::is_iris_terrain_program( stage.program ) ||
@@ -484,8 +1154,11 @@ TEST_CASE( "fp3d_iris_compiles_current_selection_in_background", "[.][iris_backg
     const auto left = origin + tripoint_rel_ms( -1, 0, 0 );
     assign_iris_water_lights( world, origin, { { left, 4 }, { origin, 12 } },
     { { left, 2 }, { origin, 10 } } );
-    CHECK( world.reflective_batches[0].iris_lights == std::vector<std::uint8_t>{ 0x24 } );
-    CHECK( world.reflective_batches[1].iris_lights == std::vector<std::uint8_t>{ 0xac } );
+    CHECK( world.reflective_batches[0].iris_lights == std::vector<std::uint32_t>{ 0x34113411u } );
+    CHECK( world.reflective_batches[1].iris_lights == std::vector<std::uint32_t>{ 0x33343334u } );
+    // Keep the composite's pixel fixture flat after checking the corner sampler.
+    world.reflective_batches[0].iris_lights = { 0x24242424u };
+    world.reflective_batches[1].iris_lights = { 0xacacacacu };
     assign_iris_terrain_lights( world, origin, { { left, 4 }, { origin, 12 } },
     { { left, 2 }, { origin, 10 } } );
     REQUIRE( world.iris_terrain_lights[0].size() == 8 );
@@ -739,6 +1412,14 @@ TEST_CASE( "fp3d_iris_compiles_current_selection_in_background", "[.][iris_backg
     }
     REQUIRE( stage_instances( device.get(), world.instances, instances, false ) );
     REQUIRE( stage_draws( device.get(), world, native_pipelines.draw_commands ) );
+    auto conditional_water = compiled;
+    ++conditional_water.revision;
+    conditional_water.properties.materials["block.properties"] = {
+        { 10002, { "minecraft:water:depth=shallow" } }
+    };
+    REQUIRE( post.update( device.get(), conditional_water ) );
+    CHECK( post.uses_water() );
+
     auto fallback = compiled;
     const auto keep = []( const auto &stage ) {
         return stage.program == "gbuffers_water" || stage.program == "composite2" ||
@@ -950,6 +1631,123 @@ TEST_CASE( "fp3d_selected_iris_pack_tracks_selection_and_refresh", "[.][iris_sel
     CHECK( photon.source->program_directory == "world0" );
 }
 
+TEST_CASE( "fp3d_iris_dispatches_photon_sky_compute", "[.][iris_compute_artifact]" )
+{
+    using namespace fp3d_iris;
+    const char *file = std::getenv( "CATA_IRIS_TEST_COMPUTE_ARTIFACT" );
+    REQUIRE( file );
+    const auto artifact = load_compiled_shader( std::filesystem::u8path( file ) );
+    INFO( artifact.error );
+    REQUIRE( artifact.error.empty() );
+    REQUIRE( artifact.layout.compute );
+    CHECK( artifact.layout.compute->threads == std::array<unsigned, 3>{ 256, 1, 1 } );
+    CHECK( artifact.layout.compute->groups == std::array<unsigned, 3>{ 1, 1, 1 } );
+    REQUIRE( artifact.layout.compute->write_images.size() == 1 );
+    CHECK( artifact.layout.compute->write_images.front().name == "colorimg4" );
+    CHECK( artifact.layout.compute->write_images.front().format == "rgba16f" );
+    REQUIRE( artifact.layout.samplers.size() == 1 );
+    CHECK( artifact.layout.samplers.front().name == "colortex4" );
+    REQUIRE( SDL_InitSubSystem( SDL_INIT_VIDEO ) );
+    struct video_scope {
+        ~video_scope() {
+            SDL_QuitSubSystem( SDL_INIT_VIDEO );
+        }
+    } video;
+    std::unique_ptr<SDL_GPUDevice, decltype( &SDL_DestroyGPUDevice )> device(
+        SDL_CreateGPUDevice( SDL_GPU_SHADERFORMAT_DXIL, true, "direct3d12" ), SDL_DestroyGPUDevice );
+    INFO( SDL_GetError() );
+    REQUIRE( device );
+    const auto compute = create_compute_pipeline( device.get(), { artifact.layout, artifact.bytecode } );
+    INFO( SDL_GetError() );
+    REQUIRE( compute );
+
+    const graph_image_spec spec{ SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, 256, 128 };
+    const auto source = create_graph_texture( device.get(), spec,
+                        SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COLOR_TARGET );
+    const auto destination = create_graph_texture( device.get(), spec, SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE );
+    REQUIRE( source );
+    REQUIRE( destination );
+    SDL_GPUSamplerCreateInfo sampler_info{};
+    const auto release_sampler = [&]( SDL_GPUSampler *sampler ) {
+        SDL_ReleaseGPUSampler( device.get(), sampler );
+    };
+    std::unique_ptr<SDL_GPUSampler, decltype( release_sampler )> sampler(
+        SDL_CreateGPUSampler( device.get(), &sampler_info ), release_sampler );
+    REQUIRE( sampler );
+    const uniform_values values{
+        { "moonPhase", std::vector<std::int32_t>{ 0 } },
+        { "sunAngle", std::vector<float>{ .25f } },
+        { "rainStrength", std::vector<float>{ 0.f } },
+        { "light_dir", std::vector<float>{ 0.f, 1.f, 0.f } },
+        { "sun_dir", std::vector<float>{ 0.f, 1.f, 0.f } },
+        { "time_sunrise", std::vector<float>{ 0.f } },
+        { "time_sunset", std::vector<float>{ 0.f } },
+        { "atmosphere_saturation_boost_amount", std::vector<float>{ 0.f } },
+        { "moon_phase_brightness", std::vector<float>{ 1.f } }
+    };
+    const auto constants = pack_frame_uniforms( artifact.layout, values );
+    REQUIRE( constants.error.empty() );
+    REQUIRE( constants.missing.empty() );
+    auto *command = SDL_AcquireGPUCommandBuffer( device.get() );
+    REQUIRE( command );
+    SDL_GPUColorTargetInfo color{};
+    color.texture = source.get();
+    color.clear_color = { .5f, .5f, .5f, 1.f };
+    color.load_op = SDL_GPU_LOADOP_CLEAR;
+    color.store_op = SDL_GPU_STOREOP_STORE;
+    auto *clear = SDL_BeginGPURenderPass( command, &color, 1, nullptr );
+    REQUIRE( clear );
+    SDL_EndGPURenderPass( clear );
+    const graph_pass pass{ "deferred4_a", { "colortex4:0" }, { "colortex4:1" }, {}, pass_kind::compute,
+        { { "colortex4:1", "colortex4:0" } }
+    };
+    const std::map<std::string, SDL_GPUTexture *> textures{
+        { "colortex4:0", source.get() }, { "colortex4:1", destination.get() }
+    };
+    REQUIRE( record_gpu_graph( command, { "colortex4:0" }, { pass }, "colortex4:1", textures, {},
+    { { pass.program, { compute.get(), { sampler.get() }, constants.bytes, artifact.layout.compute->groups } } },
+    { { "colortex4:0", spec }, { "colortex4:1", spec } } ) );
+    const auto release_transfer = [&]( SDL_GPUTransferBuffer *buffer ) {
+        SDL_ReleaseGPUTransferBuffer( device.get(), buffer );
+    };
+    SDL_GPUTransferBufferCreateInfo readback_info{};
+    readback_info.usage = SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD;
+    readback_info.size = spec.width * spec.height * 8;
+    std::unique_ptr<SDL_GPUTransferBuffer, decltype( release_transfer )> readback(
+        SDL_CreateGPUTransferBuffer( device.get(), &readback_info ), release_transfer );
+    REQUIRE( readback );
+    auto *copy = SDL_BeginGPUCopyPass( command );
+    REQUIRE( copy );
+    SDL_GPUTextureRegion region{};
+    region.texture = destination.get();
+    region.w = spec.width;
+    region.h = spec.height;
+    region.d = 1;
+    const SDL_GPUTextureTransferInfo transfer{ readback.get(), 0, spec.width, spec.height };
+    SDL_DownloadFromGPUTexture( copy, &region, &transfer );
+    SDL_EndGPUCopyPass( copy );
+    auto *fence = SDL_SubmitGPUCommandBufferAndAcquireFence( command );
+    REQUIRE( fence );
+    REQUIRE( SDL_WaitForGPUFences( device.get(), true, &fence, 1 ) );
+    SDL_ReleaseGPUFence( device.get(), fence );
+    const auto *pixels = static_cast<const Uint16 *>( SDL_MapGPUTransferBuffer( device.get(), readback.get(), false ) );
+    REQUIRE( pixels );
+    size_t written = 0;
+    for( Uint32 y = 0; y < spec.height; ++y ) {
+        for( Uint32 x = 0; x < spec.width; ++x ) {
+            const Uint16 alpha = pixels[( y * spec.width + x ) * 4 + 3];
+            written += alpha == 0;
+            if( x == 191 && y >= 2 && y <= 11 ) {
+                CHECK( alpha == 0 );
+            }
+        }
+    }
+    CHECK( written == 10 );
+    CHECK( pixels[0] == 0x3800 );
+    CHECK( pixels[3] == 0x3c00 );
+    SDL_UnmapGPUTransferBuffer( device.get(), readback.get() );
+}
+
 TEST_CASE( "fp3d_iris_loads_verified_d3d12_artifacts", "[.][iris_artifact_gpu]" )
 {
     const char *folder = std::getenv( "CATA_IRIS_TEST_ARTIFACTS" );
@@ -1150,6 +1948,38 @@ TEST_CASE( "fp3d_iris_layout_binds_named_resources_and_std140_uniforms", "[fp3d]
     CHECK( parse_shader_layout( overlapping ).error.find( "Overlapping" ) != std::string::npos );
 }
 
+TEST_CASE( "fp3d_iris_shadow_replay_layout_requires_indexed_draw_inputs", "[fp3d][iris_water]" )
+{
+    using namespace fp3d_iris;
+    const std::string source = R"({
+        "version":1, "stage":"comp", "format":"dxil",
+        "bytecode_sha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "samplers":[], "threads":[64,1,1],
+        "shadow_replay_buffers":[9,10,11],
+        "write_images":[{"name":"volume","format":"r8ui","dimensions":3,"read_write":false}],
+        "frame":{"size":16,"members":[{"name":"cata_iris_replay_draw","type":"uvec4","offset":0}]}
+    })";
+    const auto layout = parse_shader_layout( source );
+    INFO( layout.error );
+    REQUIRE( layout.error.empty() );
+    REQUIRE( layout.compute );
+    CHECK( layout.compute->shadow_replay_buffers == std::vector<unsigned>{ 9, 10, 11 } );
+    const auto uniforms = pack_frame_uniforms( layout, {
+        { "cata_iris_replay_draw", std::vector<std::uint32_t>{ 4, 6, 18, 2 } }
+    } );
+    REQUIRE( uniforms.error.empty() );
+    REQUIRE( uniforms.bytes.size() == 16 );
+    std::array<std::uint32_t, 4> draw;
+    std::memcpy( draw.data(), uniforms.bytes.data(), 16 );
+    CHECK( draw == std::array<std::uint32_t, 4>{ 4, 6, 18, 2 } );
+    auto malformed = source;
+    malformed.replace( malformed.find( "[9,10,11]" ), 9, "[9,9,12]" );
+    CHECK( parse_shader_layout( malformed ).error.find( "geometry binding" ) != std::string::npos );
+    malformed = source;
+    malformed.replace( malformed.find( "uvec4" ), 5, "ivec4" );
+    CHECK( parse_shader_layout( malformed ).error.find( "draw constants" ) != std::string::npos );
+}
+
 TEST_CASE( "fp3d_input_frame_advances_only_with_sdl_presentation",
            "[fp3d][gpu_presentation]" )
 {
@@ -1292,6 +2122,73 @@ TEST_CASE( "fp3d_iris_collects_prepared_water_without_wet_pavement", "[fp3d][iri
     std::memcpy( dynamic_constants.data(), stage.draw_vertex_constants[1].data(), 32 );
     CHECK( resident_constants == std::array<float, 8>{ 4, 2, -3, 0, 16, 240, 10001, 0 } );
     CHECK( dynamic_constants == std::array<float, 8>{ 0, 0, 0, 0, 16, 240, 10001, 0 } );
+
+    const fp3d_iris::material_id_map shallow_only( {
+        { 10002, { "minecraft:water:depth=shallow" } }
+    } );
+    const auto mixed = prepare( scene, pose, false, 512, 512, true, false, false, false, nullptr,
+                                nullptr, &index, false, nullptr, nullptr, 1.f, nullptr, nullptr, nullptr,
+                                &shallow_only );
+    REQUIRE( mixed );
+    CHECK( mixed->has_iris_shore_geometry );
+    const auto bed = std::find_if( mixed->batches.begin(), mixed->batches.end(), []( const batch &entry ) {
+        return entry.shore == model_key::shore_geometry::iris_bed;
+    } );
+    REQUIRE( bed != mixed->batches.end() );
+    REQUIRE( bed->instance_count == 1 );
+    const auto &bed_instances = bed->resident ? mixed->resident_instances : mixed->instances;
+    REQUIRE_FALSE( bed->paged_instances );
+    const auto first_bed = bed->first_instance -
+                           ( bed->resident && mixed->resident_pages ? mixed->resident_pages->size() : 0 );
+    REQUIRE( first_bed < bed_instances.size() );
+    CHECK( bed_instances[first_bed].offset[1] == Approx( fp3d_scene::water_surface_height - .35f ) );
+    CHECK( std::count_if( mixed->batches.begin(), mixed->batches.end(),
+    []( const batch &entry ) { return entry.iris_water; } ) == 1 );
+    const auto conditional = bind_iris_water_draws( *mixed, meshes, vertex, shallow_only, {},
+                             { 16.f, 240.f }, stage );
+    REQUIRE( conditional.error.empty() );
+    REQUIRE( stage.draw_vertex_constants.size() == 1 );
+    std::memcpy( dynamic_constants.data(), stage.draw_vertex_constants[0].data(), 32 );
+    CHECK( dynamic_constants[6] == 10002.f );
+
+    constexpr std::array<int, 2> water_columns{ -1, 0 };
+    for( const int x : water_columns ) {
+        auto &wall = scene.cells.emplace_back();
+        wall.position = scene.origin + tripoint_rel_ms( x, -3, -1 );
+        wall.kind = fp3d_snapshot::terrain_kind::wall;
+        wall.terrain = "t_rock";
+    }
+    const auto submerged_walls = prepare( scene, pose, false, 512, 512, true, false, false, false,
+                                          nullptr, nullptr, &index, false, nullptr, nullptr, 1.f,
+                                          nullptr, nullptr, nullptr, &water_materials );
+    REQUIRE( submerged_walls );
+    using shore = model_key::shore_geometry;
+    std::map<std::pair<int, shore>, float> tops;
+    for( const auto &wall : submerged_walls->batches ) {
+        if( wall.shore != shore::native_wall && wall.shore != shore::iris_wall ) {
+            continue;
+        }
+        REQUIRE_FALSE( wall.resident );
+        float top = 0.f;
+        for( Uint32 i = wall.first_index; i < wall.first_index + wall.index_count; ++i ) {
+            const auto &vertex = submerged_walls->geometry.vertices[submerged_walls->geometry.indices[i]];
+            top = std::max( top, vertex.position[1] );
+        }
+        for( Uint32 i = wall.first_instance; i < wall.first_instance + wall.instance_count; ++i ) {
+            const auto &offset = submerged_walls->instances[i].offset;
+            tops[{ static_cast<int>( offset[0] ), wall.shore }] = top + offset[1];
+        }
+    }
+    REQUIRE( tops.size() == 4 );
+    for( const int x : water_columns ) {
+        CHECK( tops.at( { x, shore::native_wall } ) == Approx( fp3d_scene::water_surface_height ) );
+    }
+    CHECK( tops.at( { -1, shore::iris_wall } ) == Approx( fp3d_scene::water_surface_height - shallow_water_depth ) );
+    CHECK( tops.at( { 0, shore::iris_wall } ) == Approx( fp3d_scene::water_surface_height - deep_water_depth ) );
+    CHECK( shore_geometry_visible( shore::native_wall, false ) );
+    CHECK_FALSE( shore_geometry_visible( shore::native_wall, true ) );
+    CHECK( shore_geometry_visible( shore::iris_wall, true ) );
+    CHECK_FALSE( shore_geometry_visible( shore::iris_wall, false ) );
 }
 
 TEST_CASE( "fp3d_pickup_highlight_is_scoped_to_the_selected_container",
@@ -1613,6 +2510,20 @@ TEST_CASE( "fp3d_cached_terrain_matches_full_scene_gather", "[fp3d][static_floor
         }
     };
     compare();
+    const fp3d_iris::material_id_map iris_materials( {
+        { 101, { "cdda:t_grass" } }, { 102, { "cdda:t_wall" } }
+    } );
+    const auto iris_world = prepare( scene, view, false, 512, 512, true, false, false, false,
+                                     nullptr, nullptr, &resident, false, nullptr, nullptr, 1.f,
+                                     &iris_materials );
+    REQUIRE( iris_world );
+    REQUIRE( iris_world->resident_geometry );
+    CHECK( std::all_of( iris_world->batches.begin(), iris_world->batches.end(),
+    []( const batch &draw ) { return draw.instance_count > 0; } ) );
+    for( int id : { 101, 102 } ) {
+        CHECK( std::any_of( iris_world->batches.begin(), iris_world->batches.end(),
+        [id]( const batch &draw ) { return draw.resident && draw.iris_terrain_material == id; } ) );
+    }
     REQUIRE( cache.plain_cells[0] );
     REQUIRE( cache.plain_cells[9] );
     REQUIRE( cache.plain_cells[11] );

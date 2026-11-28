@@ -9,6 +9,7 @@
 #include <fstream>
 #include <iomanip>
 #include <map>
+#include <memory>
 #include <numeric>
 #include <vector>
 #include <cstring>
@@ -21,18 +22,90 @@
 #include "debug.h"
 #include "fp3d_compositor.h"
 #include "fp3d_materials.h"
+#include "fp3d_snapshot.h"
 #include "game.h"
+#include "map.h"
+#include "mapdata.h"
 #include "monster.h"
 #include "npc.h"
 #include "options.h"
 #include "rng.h"
 #include "sdl_wrappers.h"
 #include "ui_manager.h"
+#include "worldfactory.h"
 
 namespace fp3d_regression
 {
 namespace
 {
+const char *iris_water_qa_directory()
+{
+    static const char *directory = std::getenv( "CDDA_FP3D_IRIS_WATER_QA" );
+    return directory && *directory ? directory : nullptr;
+}
+
+// Only the explicitly named disposable QA world can be modified.
+enum class water_qa_step { setup, air, dive, submerged, surface, surfaced, done };
+water_qa_step water_step = water_qa_step::setup;
+bool water_capture_pending = false;
+Uint64 water_next_action = 0;
+
+void setup_water_qa()
+{
+    if( !iris_water_qa_directory() || water_step != water_qa_step::setup || !world_generator ||
+        !world_generator->active_world || world_generator->active_world->world_name != "Iris_Water_QA" ) {
+        return;
+    }
+    auto &here = get_map();
+    auto &you = get_avatar();
+    const auto center = you.pos_bub( here );
+    constexpr int radius = 8;
+    if( !here.inbounds( center + tripoint_rel_ms( -radius, -radius, -1 ) ) ||
+        !here.inbounds( center + tripoint_rel_ms( radius, radius, 1 ) ) ) {
+        return;
+    }
+    you.cancel_activity();
+    you.clear_destination();
+    you.set_skill_level( skill_id( "swimming" ), 8 );
+    if( fp3d_compositor::saved_view_mode() != "first_person" ) {
+        fp3d_compositor::restore_view_mode( "first_person" );
+    }
+    const std::array<ter_id, radius + 1> terrain{
+        ter_str_id( "t_water_dp" ).id(), ter_str_id( "t_water_dp" ).id(),
+        ter_str_id( "t_water_sh" ).id(), ter_str_id( "t_water_moving_dp" ).id(),
+        ter_str_id( "t_swater_dp" ).id(), ter_str_id( "t_sewage" ).id(),
+        ter_str_id( "t_puddle" ).id(), ter_str_id( "t_water_pool" ).id(),
+        ter_str_id( "t_grass" ).id()
+    };
+    const auto open = ter_str_id( "t_open_air" ).id();
+    const auto volume = ter_str_id( "t_water_cube" ).id();
+    const auto empty = furn_str_id( "f_null" ).id();
+    for( int x = -radius; x <= radius; ++x ) {
+        for( int y = -radius; y <= radius; ++y ) {
+            const auto surface = center + tripoint_rel_ms( x, y, 0 );
+            const int ring = std::max( std::abs( x ), std::abs( y ) );
+            here.furn_set( surface, empty );
+            here.ter_set( surface, terrain[ring] );
+            // Give the fixture clear sight lines and open sky.
+            for( int z = surface.z() + 1; z <= OVERMAP_HEIGHT; ++z ) {
+                const tripoint_bub_ms above( surface.x(), surface.y(), z );
+                here.furn_set( above, empty );
+                here.ter_set( above, open );
+            }
+            if( ring <= 4 ) {
+                const auto below = surface + tripoint_rel_ms::below;
+                here.furn_set( below, empty );
+                here.ter_set( below, volume );
+            }
+        }
+    }
+    here.build_map_cache( center.z() );
+    here.invalidate_visibility_cache();
+    g->invalidate_main_ui_adaptor();
+    water_step = water_qa_step::air;
+    SDL_LogInfo( SDL_LOG_CATEGORY_RENDER, "Iris water QA isolated fixture ready" );
+}
+
 bool frame_sampling_requested()
 {
     static const bool enabled = []() {
@@ -217,6 +290,9 @@ void turn_probe::stage( const char *name )
 
 void action_boundary()
 {
+    if( g && !g->new_game ) {
+        setup_water_qa();
+    }
     if( !world_ready && g && !g->new_game ) {
         world_ready = true;
         if( frame_sampling_requested() ) {
@@ -363,6 +439,89 @@ void scene_geometry( double index_ms, double chunk_pass_ms, int forced_rebuilds,
 bool sampling_gpu_buffers()
 {
     return frame_samples.started && !frame_samples.done;
+}
+
+bool iris_water_qa_sampling()
+{
+    return !water_capture_pending && ( water_step == water_qa_step::air ||
+           water_step == water_qa_step::submerged || water_step == water_qa_step::surfaced );
+}
+
+bool iris_water_qa_depth_requested()
+{
+    return water_step == water_qa_step::air && !water_capture_pending &&
+           std::getenv( "CDDA_FP3D_IRIS_WATER_QA_DEPTH" );
+}
+
+void iris_water_qa_save_depth( SDL_GPUDevice *device, SDL_GPUFence *fence,
+                              SDL_GPUTransferBuffer *buffer, std::uint32_t width, std::uint32_t height )
+{
+    if( !buffer || !SDL_WaitForGPUFences( device, true, &fence, 1 ) ) {
+        SDL_LogWarn( SDL_LOG_CATEGORY_RENDER, "Iris water QA depth readback unavailable: %s", SDL_GetError() );
+        return;
+    }
+    const auto *bytes = static_cast<const char *>( SDL_MapGPUTransferBuffer( device, buffer, false ) );
+    if( !bytes ) {
+        SDL_LogWarn( SDL_LOG_CATEGORY_RENDER, "Iris water QA could not map depth: %s", SDL_GetError() );
+        return;
+    }
+    const auto plane_bytes = static_cast<std::streamsize>( width ) * height * sizeof( float );
+    std::ofstream file( std::string( iris_water_qa_directory() ) + "/surface-depth.raw", std::ios::binary );
+    file.write( bytes, 3 * plane_bytes );
+    file.close();
+    SDL_UnmapGPUTransferBuffer( device, buffer );
+    if( file ) {
+        SDL_LogInfo( SDL_LOG_CATEGORY_RENDER,
+                     "Iris water QA depth readback: %ux%u, float32, water input, opaque sample, water output",
+                     width, height );
+    } else {
+        SDL_LogWarn( SDL_LOG_CATEGORY_RENDER, "Iris water QA could not save depth readback" );
+    }
+}
+
+void iris_water_qa_submitted( const fp3d_snapshot::scene_snapshot &scene, int eye_in_water,
+                             unsigned water_instances, float eye_height )
+{
+    if( !iris_water_qa_sampling() || !water_instances ||
+        ( eye_in_water != ( water_step == water_qa_step::submerged ? 1 : 0 ) ) ) {
+        return;
+    }
+    std::map<std::string, unsigned> found;
+    for( const auto &cell : scene.cells ) {
+        if( cell.water && cell.known == fp3d_snapshot::knowledge::visible && !cell.exterior_only ) {
+            ++found[cell.terrain];
+        }
+    }
+    std::ostringstream types;
+    for( const auto &[id, count] : found ) {
+        types << ' ' << id << '=' << count;
+    }
+    SDL_LogInfo( SDL_LOG_CATEGORY_RENDER, "Iris water QA submitted eye=%d height=%.2f instances=%u at z=%d%s",
+                 eye_in_water, eye_height, water_instances, scene.origin.z(), types.str().c_str() );
+    water_capture_pending = true;
+}
+
+void iris_water_qa_capture( SDL_Renderer *renderer )
+{
+    if( !water_capture_pending ) {
+        return;
+    }
+    const char *name = water_step == water_qa_step::air ? "surface" :
+                       water_step == water_qa_step::submerged ? "underwater" : "surfaced";
+    const std::string path = std::string( iris_water_qa_directory() ) + "/" + name + ".bmp";
+    std::unique_ptr<SDL_Surface, decltype( &SDL_DestroySurface )> pixels(
+        SDL_RenderReadPixels( renderer, nullptr ), SDL_DestroySurface );
+    if( !pixels || !SDL_SaveBMP( pixels.get(), path.c_str() ) ) {
+        SDL_LogWarn( SDL_LOG_CATEGORY_RENDER, "Iris water QA could not save %s: %s", name, SDL_GetError() );
+        water_step = water_qa_step::done;
+    } else if( water_step == water_qa_step::surfaced ) {
+        water_step = water_qa_step::done;
+        SDL_LogInfo( SDL_LOG_CATEGORY_RENDER, "Iris water QA saved surface, underwater and resurfaced frames" );
+    } else {
+        water_step = water_step == water_qa_step::air ? water_qa_step::dive : water_qa_step::surface;
+        water_next_action = SDL_GetTicks() + 500;
+    }
+    water_capture_pending = false;
 }
 
 void sample_gpu_buffers( const gpu_buffer_frame &frame )
@@ -587,6 +746,16 @@ void presented( SDL_Renderer *renderer )
 void tick()
 {
     check_idle_world();
+    if( ( water_step == water_qa_step::dive || water_step == water_qa_step::surface ) &&
+        SDL_GetTicks() >= water_next_action && g && fp3d_compositor::active() ) {
+        const bool dive = water_step == water_qa_step::dive;
+        water_step = dive ? water_qa_step::submerged : water_qa_step::surfaced;
+        g->vertical_move( dive ? -1 : 1, false );
+        SDL_LogInfo( SDL_LOG_CATEGORY_RENDER, "Iris water QA native move dz=%d underwater=%d",
+                     dive ? -1 : 1, get_avatar().is_underwater() );
+        get_map().invalidate_visibility_cache();
+        g->invalidate_main_ui_adaptor();
+    }
     static const bool requested = []() {
         const char *value = std::getenv( "CDDA_FP3D_TILESET_SELFTEST" );
         return value && std::strcmp( value, "1" ) == 0;

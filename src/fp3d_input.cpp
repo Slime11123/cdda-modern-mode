@@ -464,7 +464,7 @@ class mode_settings : public cataimgui::window
                 fp3d_shaderpacks::set_local_shadows_enabled( local_shadows );
             }
             ImGui::TextWrapped( "最多同时为一个手持光束和一盏重要固定灯生成阴影，使用已知墙体、门、楼板及车辆遮挡。其余灯保持原有照明；关闭此项可保留灯光和太阳阴影。" );
-            ImGui::TextWrapped( "Minecraft 光影包需要 SDL3 GPU 适配。Photon 使用本游戏的原生光影实现。" );
+            ImGui::TextWrapped( "Cataclysm Iris 使用 SDL3 GPU 执行光影包程序。部分兼容时显示各项功能回退。" );
             ImGui::Separator();
             if( ImGui::Button( "打开光影包文件夹" ) ) {
                 fp3d_shaderpacks::open_folder();

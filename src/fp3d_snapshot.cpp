@@ -57,6 +57,9 @@ std::optional<water_traits> terrain_water( const ter_t &definition )
 {
     using flag = ter_furn_flag;
     if( !definition.has_flag( flag::TFLAG_SWIMMABLE ) ) {
+        if( definition.id.str() == "t_puddle" || definition.id.str() == "t_puddle_underground" ) {
+            return water_traits{ water_depth::shallow };
+        }
         return std::nullopt;
     }
     water_traits water;
@@ -1588,6 +1591,13 @@ static scene_snapshot capture_impl( avatar &you, const map &here, int above, int
     result.origin = you.pos_abs();
     result.player_crouching = you.is_crouching();
     result.player_underwater = you.is_underwater();
+    if( result.player_underwater ) {
+        const auto water = terrain_water( here.ter( you.pos_bub( here ) ).obj() );
+        if( water && water->depth == water_depth::deep && !water->submerged ) {
+            // The first dive changes immersion without changing the avatar's z-level.
+            result.submerged_eye_height = fp3d_scene::water_surface_height - .25f;
+        }
+    }
     result.player_blind = blind;
     const auto &vision = you.get_vision_modes();
     result.player_darkness = vision[DARKNESS];

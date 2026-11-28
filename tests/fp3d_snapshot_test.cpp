@@ -361,6 +361,16 @@ TEST_CASE( "fp3d_iris_water_uses_native_terrain_definitions", "[fp3d][iris_water
     REQUIRE( flood );
     CHECK( flood->depth == water_depth::shallow );
     CHECK_FALSE( flood->current );
+    for( const char *id : { "t_puddle", "t_puddle_underground" } ) {
+        const auto puddle = traits( id );
+        REQUIRE( puddle );
+        CHECK( puddle->depth == water_depth::shallow );
+        fp3d_snapshot::cell tile;
+        tile.terrain = id;
+        tile.water = puddle;
+        CHECK( fp3d_scene::water_surface_offset( tile ) < 0.f );
+        CHECK( fp3d_iris::terrain_material( tile ).shader_id == "minecraft:water" );
+    }
     const auto volume = traits( "t_water_cube" );
     REQUIRE( volume );
     CHECK( volume->submerged );
@@ -416,6 +426,7 @@ TEST_CASE( "fp3d_iris_uses_native_submersion_only_for_the_player_camera", "[fp3d
     on_out_of_scope restore( [&]() { you.set_underwater( original_underwater ); } );
     you.set_underwater( false );
     const auto surface = fp3d_snapshot::capture_camera( you, here, 0, 0 );
+    CHECK_FALSE( surface.submerged_eye_height );
     const auto above = frame( surface, false );
     REQUIRE( above );
     CHECK( above->current.eye_in_water == 0 );
@@ -424,6 +435,8 @@ TEST_CASE( "fp3d_iris_uses_native_submersion_only_for_the_player_camera", "[fp3d
     you.set_underwater( true );
     const auto submerged = fp3d_snapshot::capture_camera( you, here, 0, 0 );
     CHECK( submerged.player_underwater );
+    REQUIRE( submerged.submerged_eye_height );
+    CHECK( *submerged.submerged_eye_height < fp3d_scene::water_surface_height );
     const auto below = frame( submerged, false );
     REQUIRE( below );
     CHECK( below->current.eye_in_water == 1 );

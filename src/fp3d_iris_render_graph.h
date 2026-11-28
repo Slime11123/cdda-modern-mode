@@ -37,6 +37,10 @@ struct graph_pass {
     std::string native_color{};
     // Logical sampler aliases which borrow a snapshot of a different buffer.
     std::map<std::string, std::string> sampler_aliases{};
+    // These compute outputs are initialized from their color load and then
+    // bound to one storage slot for both imageLoad and imageStore.
+    std::set<std::string> read_write_images{};
+    bool writes_storage_buffers = false;
 };
 
 inline std::vector<std::string> graph_outputs( const graph_pass &pass )
@@ -90,12 +94,16 @@ inline graph_validation validate_graph( const std::vector<std::string> &external
             result.last_use[pass.native_color] = index;
         }
         for( const auto &[destination, source] : pass.color_loads ) {
-            if( pass.kind == pass_kind::compute ||
-                std::find( pass.writes.begin(), pass.writes.end(), destination ) == pass.writes.end() ||
+            if( std::find( pass.writes.begin(), pass.writes.end(), destination ) == pass.writes.end() ||
                 images.count( source ) == 0 ) {
                 return { pass.program + " has invalid color load: " + destination + " from " + source, {} };
             }
             result.last_use[source] = index;
+        }
+        for( const auto &image : pass.read_write_images ) {
+            if( pass.kind != pass_kind::compute || !pass.color_loads.count( image ) ) {
+                return { pass.program + " has uninitialized read/write storage image: " + image, {} };
+            }
         }
         if( !pass.depth_load.empty() ) {
             if( pass.kind == pass_kind::compute || pass.depth_write.empty() ||
