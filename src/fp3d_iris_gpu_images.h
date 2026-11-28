@@ -80,19 +80,29 @@ inline bool resolve_pack_image_specs( const pack_fullscreen_graph &plan,
             return SDL_SetError( "Missing Iris pack image description: %s", base.c_str() );
         }
         auto spec = entry->second;
+        const auto axis = []( buffer_dimension dimension, Uint32 original ) -> Uint32 {
+            const double size = dimension.relative ?
+                                static_cast<float>( dimension.value ) * static_cast<float>( original ) :
+                                dimension.value;
+            return size >= 1 && size <= std::numeric_limits<Uint32>::max() ?
+                   static_cast<Uint32>( size ) : 0;
+        };
         const auto size = properties.buffer_sizes.find( base );
         if( size != properties.buffer_sizes.end() ) {
-            const auto axis = []( buffer_dimension dimension, Uint32 original ) -> Uint32 {
-                const double size = dimension.relative ?
-                                    static_cast<float>( dimension.value ) * static_cast<float>( original ) :
-                                    dimension.value;
-                return size >= 1 && size <= std::numeric_limits<Uint32>::max() ?
-                       static_cast<Uint32>( size ) : 0;
-            };
             spec.width = axis( size->second[0], spec.width );
             spec.height = axis( size->second[1], spec.height );
+        } else if( std::string_view( base ).substr( 0, custom_image_prefix.size() ) == custom_image_prefix ) {
+            const auto found = properties.custom_images.find( base.substr( custom_image_prefix.size() ) );
+            if( found == properties.custom_images.end() ) {
+                return SDL_SetError( "Missing Iris custom image declaration: %s", base.c_str() );
+            }
+            const auto &description = found->second;
+            spec.width = axis( description.extent[0], spec.width );
+            spec.height = axis( description.extent[1], spec.height );
+            spec.depth = axis( description.extent[2], 1 );
+            spec.type = description.dimensions == 3 ? SDL_GPU_TEXTURETYPE_3D : SDL_GPU_TEXTURETYPE_2D;
         }
-        if( !spec.width || !spec.height ) {
+        if( !spec.width || !spec.height || !spec.depth ) {
             return SDL_SetError( "Iris pack image size out of range: %s", base.c_str() );
         }
         result.emplace( name, spec );
@@ -142,6 +152,31 @@ struct release_graph_texture {
     }
 };
 using graph_texture = std::unique_ptr<SDL_GPUTexture, release_graph_texture>;
+
+inline bool integer_graph_format( SDL_GPUTextureFormat format )
+{
+    return format == SDL_GPU_TEXTUREFORMAT_R8_UINT || format == SDL_GPU_TEXTUREFORMAT_R32_UINT ||
+           format == SDL_GPU_TEXTUREFORMAT_R8_INT || format == SDL_GPU_TEXTUREFORMAT_R32_INT;
+}
+
+inline SDL_GPUTextureUsageFlags graph_image_read_usage( SDL_GPUTextureFormat format )
+{
+    return integer_graph_format( format ) ?
+           SDL_GPU_TEXTUREUSAGE_GRAPHICS_STORAGE_READ | SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_READ :
+           SDL_GPU_TEXTUREUSAGE_SAMPLER;
+}
+
+inline SDL_GPUTextureUsageFlags graph_texture_usage( const graph_pass &pass, const std::string &name,
+        SDL_GPUTextureFormat format )
+{
+    if( pass.kind == pass_kind::compute ) {
+        return graph_image_read_usage( format ) | ( pass.read_write_images.count( name ) ?
+               SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_SIMULTANEOUS_READ_WRITE :
+               SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE );
+    }
+    return graph_image_read_usage( format ) | ( name == pass.depth_write ?
+           SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET : SDL_GPU_TEXTUREUSAGE_COLOR_TARGET );
+}
 
 inline graph_texture create_graph_texture( SDL_GPUDevice *device, const graph_image_spec &spec,
         SDL_GPUTextureUsageFlags usage )
@@ -213,10 +248,7 @@ class graph_images
                 const auto &pass = passes[first_write];
                 for( const auto &name : graph_outputs( pass ) ) {
                     const auto &spec = declared.at( name );
-                    const SDL_GPUTextureUsageFlags usage = SDL_GPU_TEXTUREUSAGE_SAMPLER |
-                            ( pass.kind == pass_kind::compute ? SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE :
-                              name == pass.depth_write ? SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET :
-                              SDL_GPU_TEXTUREUSAGE_COLOR_TARGET );
+                    const auto usage = graph_texture_usage( pass, name, spec.format );
                     const auto last_use = retained.count( name ) ? passes.size() : plan.last_use.at( name );
                     const auto available = std::find_if( owned.begin(), owned.end(), [&]( const slot &entry ) {
                         return entry.last_use < first_write && entry.spec == spec && entry.usage == usage;

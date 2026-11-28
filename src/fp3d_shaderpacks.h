@@ -76,11 +76,15 @@ struct iris_compile_state {
     fp3d_iris::pack_properties properties{};
     std::map<std::string, iris_sampled_texture> textures{};
     std::map<std::string, std::map<std::string, std::string>> texture_bindings{};
+    std::map<unsigned, std::string> storage_initializers{};
     std::vector<std::string> water_diagnostics{};
     std::vector<std::string> unused_minecraft_programs{};
+    std::vector<std::string> inactive_graphics_programs{};
+    std::map<std::string, std::string> graphics_fallbacks{};
     bool needs_eye_brightness = false;
 };
 const iris_compile_state &poll_iris_compilation();
+void report_iris_gpu_frame( std::uint64_t revision, bool used_iris, std::string_view error = {} );
 void stop_iris_compilation();
 const fp3d_mcshader::profile *selected_gpu_profile();
 bool choose( const std::string &id );

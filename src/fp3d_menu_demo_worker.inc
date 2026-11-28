@@ -18,9 +18,11 @@ namespace
 // One scene keeps running long enough to read as continuous footage, but
 // switches before the action degenerates into a static pile-up.
 constexpr int menu_demo_scene_turns = 96;
-// Native CDDA turn cadence for the demonstration: one vanilla game turn per
-// step, paced at roughly the original real-time turn duration.
+// Native CDDA turn cadence for the simulated scenes.
 constexpr int menu_demo_turn_ms = 150;
+// The driving shot advances one map square per step.
+constexpr int menu_demo_drive_steps = 64;
+constexpr int menu_demo_drive_step_ms = 180;
 constexpr int menu_demo_stat_every = 12;
 
 std::string menu_demo_vehicle_report( map &here, const tripoint_bub_ms &anchor )
@@ -171,12 +173,15 @@ int run_fp3d_native_menu_worker( const std::string &frame_output, const std::str
                 scene_base.y() + ( ( scene * 89 ) % 121 ) - 60, 0 );
             trace( "scene_" + std::to_string( scene ) + "_at_" +
                    std::to_string( origin.x() ) + "_" + std::to_string( origin.y() ) );
-            // Mi-go territory teleports to the real camp when one is nearby; every
-            // other scene sits on a road.
+            // Locate the native overmap scene before placing its cast.
             bool placed_on_camp = false;
             // Set when the town scene managed to land on a street.
             bool placed_on_town = false;
-            if( kind == 5 ) {
+            if( kind == 2 ) {
+                const tripoint_abs_omt field = overmap_buffer.find_closest(
+                                                 origin, "field", 16, false );
+                g->place_player_overmap( field.is_invalid() ? origin : field );
+            } else if( kind == 5 ) {
                 const tripoint_abs_omt camp = overmap_buffer.find_closest(
                                                  origin, "mi-go_camp2", 60, false );
                 if( !camp.is_invalid() ) {
@@ -215,19 +220,12 @@ int run_fp3d_native_menu_worker( const std::string &frame_output, const std::str
                     }
                 }
             }
-            if( !placed_on_camp ) {
+            if( !placed_on_camp && kind != 2 ) {
                 const tripoint_abs_omt road = overmap_buffer.find_closest(
                                                  origin, "road", 16, false );
                 g->place_player_overmap( road.is_invalid() ? origin : road );
             }
             map &here = get_map();
-            // Paved only: TFLAG_ROAD also marks dirt trails and gravel, and a car
-            // cruising through a forest is not the "steady street drive" this scene
-            // is supposed to show.
-            auto is_paved = [&]( const tripoint_bub_ms &p ) -> bool {
-                const std::string tid = here.ter( p ).id().str();
-                return tid.rfind( "t_pavement", 0 ) == 0 || tid.rfind( "t_sidewalk", 0 ) == 0;
-            };
             // Nothing from the previous scene may leak into this one: whatever
             // monsters and NPC spawns are left inside the bubble are dropped here,
             // before this scene creates its own cast.
@@ -264,130 +262,10 @@ int run_fp3d_native_menu_worker( const std::string &frame_output, const std::str
             // camera has a stable stage to point at.
             const tripoint_bub_ms stage = actor.pos_bub();
             vehicle *focus_vehicle = nullptr;
-            character_id driver_id;
-            // Direction index the driving scene keeps heading in (0=+x 1=-x 2=+y 3=-y).
-            int car_dir_cursor = scene % 4;
-            // The two ends of the verified-clear stretch the car patrols between.
-            tripoint_abs_ms car_wp_a;
-            tripoint_abs_ms car_wp_b;
-            tripoint_abs_ms car_target;
+            const point drive_camera_offset( 0, -2 );
             std::vector<tripoint_bub_ms> fight_hint;
 
-            // Place the demonstration car on a stretch of road that is actually
-            // clear and point it down that stretch. Dropping it wherever the player
-            // happened to stand produced a car boxed in by wrecks that could only
-            // turn around on the spot.
-            // Find the longest clear straight run anywhere in the neighbourhood and
-            // put the car at its start, facing along it. Searching only around the
-            // spectator was unreliable: place_player_overmap sometimes drops them
-            // inside a wreck or a doorway, and the car could never get going.
-            auto place_demo_car = [&]( const tripoint_bub_ms &origin,
-                                       int &dir_cursor_out, tripoint_abs_ms &wp_a,
-                                       tripoint_abs_ms &wp_b,
-                                       bool lane_along_y = false,
-                                       int reach = 12, int min_run = 20 ) -> vehicle * {
-                const std::array<point, 4> dirs = { point( 1, 0 ), point( -1, 0 ),
-                                                    point( 0, 1 ), point( 0, -1 )
-                                                  };
-                int best_run = 0;
-                int best_dir = -1;
-                tripoint_bub_ms best_start;
-                for( int dy = -reach; dy <= reach; dy += 3 ) {
-                    for( int dx = -reach; dx <= reach; dx += 3 ) {
-                        const tripoint_bub_ms base_probe = origin + point( dx, dy );
-                        if( !here.inbounds( base_probe ) || !here.passable( base_probe ) ||
-                            here.veh_at( base_probe ) ||
-                            get_creature_tracker().creature_at( base_probe, true ) ) {
-                            continue;
-                        }
-                        // Wheels need real road: on other terrain vehicle::act_on_map
-                        // sees no traction and stops the car on the spot.
-                        if( !is_paved( base_probe ) ) {
-                            continue;
-                        }
-                        for( int di = 0; di < 4; ++di ) {
-                            // Only drive along the road, never across it: a wide road
-                            // also offers a long paved run sideways, and picking that one
-                            // put the car broadside to the street it should follow.
-                            if( ( di < 2 ) == lane_along_y ) {
-                                continue;
-                            }
-                            const point dir = dirs[di];
-                            int run = 0;
-                            for( int i = 1; i <= 28; ++i ) {
-                                const tripoint_bub_ms probe( base_probe + dir * i );
-                                if( !here.inbounds( probe ) || !here.passable( probe ) ||
-                                    here.veh_at( probe ) ||
-                                    get_creature_tracker().creature_at( probe, true ) ) {
-                                    break;
-                                }
-                                // The whole lane has to be paved, not just its start:
-                                // a run that leaves the road ends up in a field.
-                                if( !is_paved( probe ) ) {
-                                    break;
-                                }
-                                // The car is three tiles wide: a one-tile line is
-                                // not enough, it would scrape the kerb and stall.
-                                const point side( dir.x != 0 ? 0 : 1, dir.x != 0 ? 1 : 0 );
-                                bool blocked_side = false;
-                                for( int w = -1; w <= 1 && !blocked_side; ++w ) {
-                                    if( w == 0 ) {
-                                        continue;
-                                    }
-                                    const tripoint_bub_ms flank( probe + side * w );
-                                    if( !here.inbounds( flank ) || !here.passable( flank ) ||
-                                        here.veh_at( flank ) ) {
-                                        blocked_side = true;
-                                    }
-                                }
-                                if( blocked_side ) {
-                                    break;
-                                }
-                                ++run;
-                            }
-                            if( run > best_run ) {
-                                best_run = run;
-                                best_dir = di;
-                                best_start = base_probe;
-                            }
-                        }
-                    }
-                }
-                if( best_run < min_run || best_dir < 0 ) {
-                    return nullptr;
-                }
-                dir_cursor_out = best_dir;
-                dir_cursor_out = best_dir;
-                // Clear the wreck that gave the corridor its name: a road full of
-                // parked hulks is exactly what makes the autopilot brake forever.
-                {
-                    const point corridor_dir = dirs[best_dir];
-                    // Clear a couple of squares *behind* the start too: the hull extends
-                    // past the pivot, and a parked car tucked in there wedges it so that
-                    // it holds speed but never actually moves.
-                    for( int i = -2; i <= best_run + 2; ++i ) {
-                        const tripoint_bub_ms probe( best_start + corridor_dir * i );
-                        for( int w = -1; w <= 1; ++w ) {
-                            const tripoint_bub_ms flank( probe + point( corridor_dir.x != 0 ? 0 : w,
-                                                        corridor_dir.x != 0 ? w : 0 ) );
-                            const optional_vpart_position other = here.veh_at( flank );
-                            if( other && &other->vehicle() != nullptr ) {
-                                here.destroy_vehicle( &other->vehicle() );
-                            }
-                        }
-                    }
-                }
-                const point dir = dirs[best_dir];
-                const units::angle facing = ( dir.x != 0 ) ? 0_degrees : 90_degrees;
-                trace( "scene_dir_car_run_" + std::to_string( best_run ) );
-                // Aim at both ends of the stretch; the caller alternates them.
-                wp_a = here.get_abs( best_start + dir * 3 );
-                wp_b = here.get_abs( best_start + dir * std::max( 6, best_run - 2 ) );
-                return here.add_vehicle( vproto_id( "car" ), best_start, facing, 80, 0 );
-            };
-
-            // Seat a survivor in a free boardable tile of this vehicle. Returns
-            // the boarded NPC's id, or an invalid id when it could not be done.
+            // Seat a survivor at the car's controls.
             auto seat_demo_driver = [&]( vehicle *veh ) -> character_id {
                 if( veh == nullptr ) {
                     return character_id();
@@ -400,7 +278,8 @@ int run_fp3d_native_menu_worker( const std::string &frame_output, const std::str
                     for( int dy = -2; dy <= 2 && !have_seat; ++dy ) {
                         const tripoint_bub_ms probe = car_pos + point( dx, dy );
                         const optional_vpart_position vp = here.veh_at( probe );
-                        if( vp && vp->part_with_feature( VPFLAG_BOARDABLE, true ) ) {
+                        if( vp && vp->part_with_feature( VPFLAG_BOARDABLE, true ) &&
+                            vp->part_with_feature( VPFLAG_CONTROLS, true ) ) {
                             seat_pos = probe;
                             have_seat = true;
                         }
@@ -437,8 +316,6 @@ int run_fp3d_native_menu_worker( const std::string &frame_output, const std::str
                 }
                 for( npc &guy : g->all_npcs() ) {
                     if( guy.pos_bub() == spawn_at ) {
-                        // Impacts otherwise hurl the driver out of the seat.
-                        guy.set_mutation( trait_id( "DEBUG_NODMG" ) );
                         here.board_vehicle( seat_pos, &guy );
                         return guy.getID();
                     }
@@ -495,60 +372,41 @@ int run_fp3d_native_menu_worker( const std::string &frame_output, const std::str
                     fight_hint.push_back( stage + point( 5, 3 + n ) );
                 }
             } else if( kind == 2 ) {
-                // A survivor drives the car. The NPC is seated through the
-                // original boarding path and the vehicle is steered by the
-                // original patrol autopilot (a driverless car loses its speed:
-                // vehicle::gain_moves only applies thrust under player control,
-                // following, or patrolling).
-                // Which way does this street actually run? Measure the paved extent in
-                // each of the four directions (the local area may be an intersection,
-                // where every direction looks short) and follow the longest one.
-                bool lane_along_y = false;
-                {
-                    int ext[4] = { 0, 0, 0, 0 };  // +x, -x, +y, -y
-                    const point dirs4[4] = { point( 1, 0 ), point( -1, 0 ),
-                                             point( 0, 1 ), point( 0, -1 ) };
-                    for( int d = 0; d < 4; ++d ) {
-                        for( int i = 1; i <= 60; ++i ) {
-                            const tripoint_bub_ms probe = stage + dirs4[d] * i;
-                            if( !here.inbounds( probe ) ||
-                                !is_paved( probe ) ) {
-                                break;
-                            }
-                            ext[d] = i;
+                // Build an east-west road across the entire loaded sandbox.
+                // Keep the shot's endpoints away from the edges of the map.
+                g->clear_zombies();
+                const int road_y = MAPSIZE_Y / 2;
+                const ter_id asphalt = ter_str_id( "t_pavement" );
+                const ter_id marking = ter_str_id( "t_pavement_y" );
+                const ter_id verge = ter_str_id( "t_grass" );
+                for( int x = 0; x < MAPSIZE_X; ++x ) {
+                    for( int dy = -7; dy <= 7; ++dy ) {
+                        const tripoint_bub_ms p( x, road_y + dy, stage.z() );
+                        if( const optional_vpart_position parked = here.veh_at( p ) ) {
+                            here.destroy_vehicle( &parked->vehicle() );
                         }
+                        here.furn_set( p, furn_str_id::NULL_ID() );
+                        here.i_clear( p );
+                        here.clear_fields( p );
+                        here.remove_trap( p );
+                        const bool center_mark = dy == 0 && x % 6 < 3;
+                        here.ter_set( p, std::abs( dy ) > 5 ? verge : center_mark ? marking : asphalt );
                     }
-                    const int best_x = std::max( ext[0], ext[1] );
-                    const int best_y = std::max( ext[2], ext[3] );
-                    lane_along_y = best_y > best_x;
-                    trace( "scene_lane_axis_" + std::string( lane_along_y ? "y" : "x" ) +
-                           "_x" + std::to_string( best_x ) + "_y" + std::to_string( best_y ) );
                 }
-                focus_vehicle = place_demo_car( stage, car_dir_cursor, car_wp_a, car_wp_b,
-                                                lane_along_y, 12, 20 );
-                if( focus_vehicle == nullptr ) {
-                    // Some road tiles have no long straight stretch nearby; widen the
-                    // search and accept a shorter lane rather than showing an empty road.
-                    focus_vehicle = place_demo_car( stage, car_dir_cursor, car_wp_a, car_wp_b,
-                                                    lane_along_y, 26, 14 );
-                    trace( "scene_" + std::to_string( scene ) + "_car_wide_search" );
+                const tripoint_bub_ms start( ( MAPSIZE_X - menu_demo_drive_steps ) / 2,
+                                             road_y - drive_camera_offset.y, stage.z() );
+                focus_vehicle = here.add_vehicle( vproto_id( "car" ), start, 0_degrees, 80, 0 );
+                if( !focus_vehicle ) {
+                    trace( "scene_" + std::to_string( scene ) + "_drive_spawn_failed" );
+                    continue;
                 }
-                if( focus_vehicle ) {
-                    focus_vehicle->engine_on = true;
-                    focus_vehicle->autopilot_on = true;
-                    focus_vehicle->is_patrolling = true;
-                    focus_vehicle->cruise_velocity = 400;
-                    focus_vehicle->velocity = 320;
-                    driver_id = seat_demo_driver( focus_vehicle );
-                    // Head for the far end of the verified stretch on turn one.
-                    car_target = car_wp_b;
-                    focus_vehicle->set_autopilot_waypoint( car_target );
-                    trace( "scene_" + std::to_string( scene ) + "_driver_seated_" +
-                           ( driver_id.is_valid() ? "yes" : "no" ) );
-                }
-                // No zombies are spawned on this scene: the point of it is the
-                // drive itself, and the autopilot brakes for anything standing in
-                // its lane (the surrounding city already supplies background life).
+                focus_vehicle->precalc_mounts( 1, focus_vehicle->face.dir(), point_rel_ms::zero );
+                focus_vehicle->engine_on = true;
+                focus_vehicle->velocity = mps_to_vmiph( 1000.0 / menu_demo_drive_step_ms );
+                actor.setpos( here, start + drive_camera_offset );
+                const character_id driver = seat_demo_driver( focus_vehicle );
+                trace( "scene_" + std::to_string( scene ) + "_driver_seated_" +
+                       ( driver.is_valid() ? "yes" : "no" ) );
             } else if( kind == 3 ) {
                 // NPC shooting at approaching zombies; visible firearms.
                 std::string unique_name;
@@ -624,11 +482,9 @@ int run_fp3d_native_menu_worker( const std::string &frame_output, const std::str
 
 
             trace( "scene_" + std::to_string( scene ) + "_enter_turn_loop" );
-            int car_stuck_turns = 0;
             int step = 0;
-            // The driving scene is short on purpose: get the car rolling, watch it
-            // cruise for a dozen seconds, then move on before it runs out of road.
-            const int scene_turns = ( kind == 2 ) ? 80 : menu_demo_scene_turns;
+            const int scene_turns = focus_vehicle ? menu_demo_drive_steps : menu_demo_scene_turns;
+            const int turn_ms = focus_vehicle ? menu_demo_drive_step_ms : menu_demo_turn_ms;
             bool scene_done = false;
             const tripoint_bub_ms base = actor.pos_bub();
             Uint32 last_turn_tick = SDL_GetTicks();
@@ -676,12 +532,11 @@ int run_fp3d_native_menu_worker( const std::string &frame_output, const std::str
                 const float dt = std::clamp(
                                      static_cast<float>( now - last_cam_hook ) / 1000.0f, 0.0f, 0.25f );
                 last_cam_hook = now;
-                if( kind == 2 && focus_vehicle != nullptr ) {
-                    // The driving scene follows the car, never the player.
+                if( focus_vehicle ) {
                     const tripoint_bub_ms car_pos = focus_vehicle->pos_bub( here );
                     const float follow = std::min( 1.0f, dt * 2.2f );
                     cam_x += ( static_cast<float>( car_pos.x() ) - cam_x ) * follow;
-                    cam_y += ( static_cast<float>( car_pos.y() ) - cam_y ) * follow;
+                    cam_y = static_cast<float>( base.y() );
                 } else {
                     // Bounded glide along the street: a sinusoid on the wall clock, so
                     // the speed is constant no matter how slow a world turn is.
@@ -727,7 +582,7 @@ int run_fp3d_native_menu_worker( const std::string &frame_output, const std::str
                 const auto prof_publish_end = std::chrono::steady_clock::now();
 
                 // ---- world turn on its own cadence ---------------------------------------
-                if( now - last_turn_tick >= static_cast<Uint32>( menu_demo_turn_ms ) ) {
+                if( now - last_turn_tick >= static_cast<Uint32>( turn_ms ) ) {
                     last_turn_tick = now;
                     ++step;
 
@@ -760,130 +615,23 @@ int run_fp3d_native_menu_worker( const std::string &frame_output, const std::str
                         }
                     }
 
-                    if( kind == 2 && focus_vehicle != nullptr ) {
-                        // Vanilla autopilot drives; we only keep the hull on a 90-degree
-                        // axis. CDDA cannot draw a vehicle heading 15/30/45 degrees - it
-                        // renders the parts sheared and half-turned, which is exactly the
-                        // "it turned but still slides the old way" look on screen.
-                        if( !focus_vehicle->is_patrolling ) {
-                            focus_vehicle->is_patrolling = true;
-                        }
-                        // Rolling waypoint: keep aiming a fixed distance ahead of the
-                        // car instead of at one fixed target. A fixed target made the
-                        // autopilot stop as soon as it arrived, which is why the car
-                        // halted a few seconds into the shot.
-                        {
-                            const int lane_dx2 = ( car_wp_b.x() > car_wp_a.x() ) -
-                                                 ( car_wp_b.x() < car_wp_a.x() );
-                            const int lane_dy2 = ( car_wp_b.y() > car_wp_a.y() ) -
-                                                 ( car_wp_b.y() < car_wp_a.y() );
-                            if( ( lane_dx2 != 0 || lane_dy2 != 0 ) &&
-                                rl_dist( focus_vehicle->pos_abs(), car_wp_a ) <= 30 ) {
-                                car_target = here.get_abs( focus_vehicle->pos_bub( here ) +
-                                                           point( lane_dx2 * 12, lane_dy2 * 12 ) );
-                            } else if( car_target == tripoint_abs_ms::zero ) {
-                                car_target = car_wp_b;
-                            }
-                        }
-                        focus_vehicle->set_autopilot_waypoint( car_target );
-                        {
-                            const int deg_now = static_cast<int>(
-                                                  std::lround( to_degrees( focus_vehicle->move.dir() ) ) );
-                            const int deg_snap = ( ( ( deg_now % 360 ) + 45 ) / 90 ) * 90 % 360;
-                            const units::angle snapped = deg_snap * 1_degrees;
-                            if( focus_vehicle->move.dir() != snapped ) {
-                                focus_vehicle->move.init( snapped );
-                                focus_vehicle->face.init( snapped );
-                                trace( "scene_" + std::to_string( scene ) + "_axis_snap_" +
-                                       std::to_string( deg_snap ) );
-                            }
-                        }
-                        focus_vehicle->turn_dir = focus_vehicle->face.dir();
-                        focus_vehicle->last_turn = 0_degrees;
-                        if( focus_vehicle->skidding ) {
-                            focus_vehicle->possibly_recover_from_skid();
-                        }
-                        focus_vehicle->skidding = false;
-                        {
-                            const int spd = ( focus_vehicle->velocity < 0 ) ?
-                                            -focus_vehicle->velocity : focus_vehicle->velocity;
-                            if( spd < 300 ) {
-                                focus_vehicle->velocity = ( focus_vehicle->velocity < 0 ) ? -300 : 300;
-                            }
-                        }
-                        {
-                            const tripoint_bub_ms car_now = focus_vehicle->pos_bub( here );
-                            if( rl_dist( car_now, actor.pos_bub() ) > 8 ) {
-                                actor.setpos( here, car_now + point( 0, 3 ) );
-                            }
-                        }
-                        {
-                            const tripoint_bub_ms lane_pos = focus_vehicle->pos_bub( here );
-                            std::vector<const monster *> roadkill;
-                            for( monster &mon : g->all_monsters() ) {
-                                if( rl_dist( mon.pos_bub(), lane_pos ) <= 6 ) {
-                                    roadkill.push_back( &mon );
-                                }
-                            }
-                            for( const monster *mon : roadkill ) {
-                                get_creature_tracker().remove( *mon );
-                            }
-                        }
-                        // Safety net: if the car cannot move at all (wedged into a
-                        // wall, boxed in by parked wrecks) cut the shot instead of
-                        // showing a parked car for the rest of the scene.
-                        if( focus_vehicle->velocity == 0 ) {
-                            ++car_stuck_turns;
-                        } else {
-                            car_stuck_turns = 0;
-                        }
-                        if( car_stuck_turns >= 8 ) {
-                            trace( "scene_" + std::to_string( scene ) + "_car_wedged" );
-                            scene_done = true;
-                        }
-                    }
-
-                    // ---- driver stays in the seat -----------------------------------------
-                    // Hard impacts hurl a passenger out of the seat (vehicle_move.cpp
-                    // calls unboard_vehicle on throw_from_seat), which used to leave the
-                    // survivor standing in the road being run over.
-                    if( kind == 2 && focus_vehicle != nullptr && step > 1 ) {
-                        npc *driver = nullptr;
-                        if( driver_id.is_valid() ) {
-                            for( npc &guy : g->all_npcs() ) {
-                                if( guy.getID() == driver_id ) {
-                                    driver = &guy;
-                                    break;
-                                }
-                            }
-                        }
-                        if( driver == nullptr ) {
-                        } else if( !driver->in_vehicle ) {
-                            const tripoint_bub_ms car_pos = focus_vehicle->pos_bub( here );
-                            tripoint_bub_ms seat_pos;
-                            bool have_seat = false;
-                            for( int dx = -2; dx <= 2 && !have_seat; ++dx ) {
-                                for( int dy = -2; dy <= 2 && !have_seat; ++dy ) {
-                                    const tripoint_bub_ms probe = car_pos + point( dx, dy );
-                                    const std::optional<vpart_reference> sp =
-                                        here.veh_at( probe ).part_with_feature( VPFLAG_BOARDABLE, true );
-                                    if( sp && sp->part().is_seat() ) {
-                                        seat_pos = probe;
-                                        have_seat = true;
-                                    }
-                                }
-                            }
-                            if( have_seat ) {
-                                here.board_vehicle( seat_pos, driver );
-                                trace( "scene_" + std::to_string( scene ) + "_driver_reseated" );
-                            }
-                        }
-                    }
-
-                    // The spectator never acts; only the world turn advances.
-                    actor.set_moves( 0 );
                     const auto prof_turn_start = std::chrono::steady_clock::now();
-                    const bool quit_now = do_turn();
+                    bool quit_now = false;
+                    if( focus_vehicle ) {
+                        // Move the native vehicle and its passenger together. The title
+                        // shot has a fixed path and needs no AI or traffic simulation.
+                        const tripoint_rel_ms east( 1, 0, 0 );
+                        const tripoint_bub_ms next = focus_vehicle->pos_bub( here ) + east;
+                        if( !here.displace_vehicle( *focus_vehicle, east ) ||
+                            focus_vehicle->pos_bub( here ) != next ) {
+                            trace( "scene_" + std::to_string( scene ) + "_drive_move_failed" );
+                            break;
+                        }
+                        actor.setpos( here, next + drive_camera_offset );
+                    } else {
+                        actor.set_moves( 0 );
+                        quit_now = do_turn();
+                    }
                     const auto prof_turn_end = std::chrono::steady_clock::now();
                     if( ( step % 20 ) == 0 ) {
                         std::ostringstream prof;
@@ -931,11 +679,9 @@ int run_fp3d_native_menu_worker( const std::string &frame_output, const std::str
                            << " npcs=" << npcs << " mind=" << mind
                            << " veh=" << menu_demo_vehicle_report( here, stage );
                         if( focus_vehicle != nullptr ) {
-                            // Facing vs actual travel direction: these must agree, or
-                            // the car looks like it turns while still sliding along.
-                            os << " face=" << std::lround( to_degrees( focus_vehicle->face.dir() ) )
-                               << " move=" << std::lround( to_degrees( focus_vehicle->move.dir() ) )
-                               << " skid=" << ( focus_vehicle->skidding ? 1 : 0 );
+                            const tripoint_bub_ms car_pos = focus_vehicle->pos_bub( here );
+                            os << " drive_pos=" << car_pos.x() << "," << car_pos.y()
+                               << " face=" << std::lround( to_degrees( focus_vehicle->face.dir() ) );
                         }
                         std::cerr << os.str() << std::endl;
                     }
@@ -946,6 +692,9 @@ int run_fp3d_native_menu_worker( const std::string &frame_output, const std::str
                 SDL_Delay( 4 );
             }
             set_native_menu_frame_hook( nullptr );
+            if( focus_vehicle ) {
+                actor.setpos( here, stage );
+            }
             trace( "scene_" + std::to_string( scene ) + "_finished" );
         }
         trace( "all_scenes_finished" );

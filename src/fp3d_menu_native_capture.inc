@@ -394,7 +394,8 @@ bool menu_start_isolated_worker()
     const std::string tile_id = get_option<std::string>( "TILES" );
     if( !tile_id.empty() ) {
         command += L" --menu-demo-tileset " +
-                   quote( std::filesystem::path( tile_id ) );
+                   quote( std::filesystem::u8path( tile_id ) ) +
+                   L" --menu-demo-user-gfx " + quote( PATH_INFO::user_gfx().get_unrelative_path() );
     }
     STARTUPINFOW startup = {};
     startup.cb = sizeof( startup );
@@ -858,8 +859,10 @@ void stop_native_menu_demo()
 #if defined(_WIN32)
     if( menu_worker_process ) {
         DWORD code = 0;
-        if( GetExitCodeProcess( menu_worker_process, &code ) && code == STILL_ACTIVE ) {
-            TerminateProcess( menu_worker_process, 0 );
+        if( GetExitCodeProcess( menu_worker_process, &code ) && code == STILL_ACTIVE &&
+            TerminateProcess( menu_worker_process, 0 ) ) {
+            // The replacement worker reuses the sandbox and frame directory.
+            WaitForSingleObject( menu_worker_process, INFINITE );
         }
         CloseHandle( menu_worker_process );
         menu_worker_process = nullptr;

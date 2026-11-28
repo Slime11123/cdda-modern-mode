@@ -310,6 +310,7 @@ struct scene_snapshot {
     float player_night_vision = 0.f;
     bool player_crouching = false;
     bool player_underwater = false;
+    std::optional<float> submerged_eye_height;
     int min_z = 0;
     int max_z = 0;
     double capture_ms = 0;

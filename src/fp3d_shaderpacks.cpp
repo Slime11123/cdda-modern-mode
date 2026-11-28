@@ -14,6 +14,7 @@
 #include <filesystem>
 #include <fstream>
 #include <future>
+#include <regex>
 #include <set>
 #include <system_error>
 #include <SDL3/SDL_process.h>
@@ -52,6 +53,9 @@ bool native_shadows_enabled = true;
 bool native_local_shadows = true;
 bool experimental_pbr = false;
 int pbr_strength = 100;
+std::uint64_t iris_gpu_revision = 0;
+bool iris_gpu_active = false;
+std::string iris_gpu_error;
 
 bool builtin( const std::string &id )
 {
@@ -441,6 +445,36 @@ void load_iris_custom_textures( const fp3d_iris::pack_source &pack, iris_compile
     }
 }
 
+void load_iris_storage_buffers( const fp3d_iris::pack_source &pack, iris_compile_state &result )
+{
+    std::map<unsigned, unsigned> sizes;
+    for( const auto &stage : result.stages ) {
+        for( const auto &buffer : stage.layout.storage_buffers ) {
+            sizes[buffer.index] = std::max( sizes[buffer.index], buffer.minimum_size );
+        }
+    }
+    for( const auto &[index, minimum] : sizes ) {
+        const auto property = result.properties.storage_buffers.find( index );
+        const auto name = "bufferObject." + std::to_string( index );
+        if( property == result.properties.storage_buffers.end() ) {
+            result.diagnostics.push_back( "Missing Iris SSBO declaration: " + name );
+            continue;
+        }
+        const auto &spec = property->second;
+        if( !spec.scale && spec.bytes < minimum ) {
+            result.diagnostics.push_back( "Iris SSBO is smaller than its shader layout: " + name );
+        }
+        if( !spec.initial_data.empty() ) {
+            std::string data;
+            if( !fp3d_iris::read_pack_asset( pack, spec.initial_data, data ) || data.size() > spec.bytes ) {
+                result.diagnostics.push_back( "Invalid Iris SSBO initialization data for " + name );
+            } else {
+                result.storage_initializers.emplace( index, std::move( data ) );
+            }
+        }
+    }
+}
+
 void load_iris_noise( const fp3d_iris::pack_source &pack, iris_compile_state &result )
 {
     std::optional<unsigned> resolution;
@@ -483,6 +517,182 @@ void load_iris_noise( const fp3d_iris::pack_source &pack, iris_compile_state &re
     result.textures.emplace( "noisetex", std::move( noise ) );
 }
 
+struct iris_process_result {
+    int code;
+    std::string log;
+    bool started;
+};
+
+constexpr std::array<const char *, 5> iris_host_defines{
+    // Virtual material records use the flattened, namespaced block registry.
+    "--define=IS_IRIS=1", "--define=MC_VERSION=11300", "--define=MC_HAND_DEPTH=0.125",
+    "--define=MC_SHADOW_QUALITY=1.0", "--define=MC_RENDER_QUALITY=1.0"
+};
+
+iris_process_result run_iris_compiler( const std::vector<std::string> &args )
+{
+    std::vector<const char *> argv;
+    for( const auto &arg : args ) {
+        argv.push_back( arg.c_str() );
+    }
+    argv.push_back( nullptr );
+    const SDL_PropertiesID props = SDL_CreateProperties();
+    SDL_SetPointerProperty( props, SDL_PROP_PROCESS_CREATE_ARGS_POINTER, argv.data() );
+    SDL_SetNumberProperty( props, SDL_PROP_PROCESS_CREATE_STDOUT_NUMBER, SDL_PROCESS_STDIO_APP );
+    SDL_SetBooleanProperty( props, SDL_PROP_PROCESS_CREATE_STDERR_TO_STDOUT_BOOLEAN, true );
+    std::unique_ptr<SDL_Process, decltype( &SDL_DestroyProcess )> process(
+        SDL_CreateProcessWithProperties( props ), SDL_DestroyProcess );
+    SDL_DestroyProperties( props );
+    if( !process ) {
+        return { -1, SDL_GetError(), false };
+    }
+    int code = -1;
+    size_t size = 0;
+    std::unique_ptr<void, decltype( &SDL_free )> log( SDL_ReadProcess( process.get(), &size, &code ), SDL_free );
+    return { code, log ? std::string( static_cast<const char *>( log.get() ),
+                                    std::min<size_t>( size, 2048 ) ) : SDL_GetError(), true };
+}
+
+fp3d_iris::property_macros probe_iris_property_macros( const fp3d_iris::pack_source &pack,
+        const fs::path &cache, const std::string &python, const std::string &script )
+{
+    using namespace fp3d_iris;
+    const std::regex identifier( "[A-Za-z_][A-Za-z_0-9]*" );
+    std::set<std::string> names;
+    for( const auto &[file, document] : pack.properties.documents ) {
+        if( file != "shaders.properties" && file != "block.properties" &&
+            file != "entity.properties" && file != "item.properties" ) {
+            continue;
+        }
+        for( const auto &record : document ) {
+            const bool condition = record.directive &&
+                                   ( record.key == "if" || record.key == "elif" ||
+                                     record.key == "ifdef" || record.key == "ifndef" );
+            const bool program = !record.directive && record.key.compare( 0, 8, "program." ) == 0;
+            if( !condition && !program ) {
+                continue;
+            }
+            const std::string expression = record.value.substr( 0, record.value.find( "//" ) );
+            for( std::sregex_iterator token( expression.begin(), expression.end(), identifier ), end;
+                 token != end; ++token ) {
+                const auto name = token->str();
+                if( name != "defined" && name != "true" && name != "false" ) {
+                    names.insert( name );
+                }
+            }
+        }
+    }
+    if( names.empty() ) {
+        return {};
+    }
+    // Prefer the display pass as the pack-wide option context.
+    std::string entry;
+    std::string stage;
+    for( const auto &program : pack.programs ) {
+        const auto &files = pack.inventory.programs.at( program );
+        const auto slash = program.rfind( '/' );
+        const bool final = program.substr( slash == program.npos ? 0 : slash + 1 ) == "final";
+        if( ( entry.empty() || final ) && files.count( shader_stage::fragment ) ) {
+            entry = files.at( shader_stage::fragment );
+            stage = "frag";
+            if( final ) {
+                break;
+            }
+        } else if( entry.empty() && files.count( shader_stage::vertex ) ) {
+            entry = files.at( shader_stage::vertex );
+            stage = "vert";
+        }
+    }
+    if( entry.empty() ) {
+        return {};
+    }
+    const auto expanded = expand_includes( pack.text, entry );
+    if( !expanded.error.empty() ) {
+        throw std::runtime_error( expanded.error );
+    }
+    const auto stem = "properties-" + std::to_string( SDL_GetPerformanceCounter() );
+    const auto input = cache / ( stem + ".glsl" );
+    const auto output = cache / ( stem + ".json" );
+    struct probe_files {
+        const fs::path &input;
+        const fs::path &output;
+        ~probe_files() {
+            std::error_code ignored;
+            fs::remove( input, ignored );
+            fs::remove( output, ignored );
+        }
+    } cleanup{ input, output };
+    std::ofstream source( input, std::ios::binary | std::ios::trunc );
+    source << expanded.source;
+    source.close();
+    if( !source ) {
+        throw std::runtime_error( "Cannot write Iris property macro probe" );
+    }
+    std::vector<std::string> args{ python, script, input.u8string(), output.u8string(), "--stage",
+                                  stage, "--preprocess-only" };
+    args.insert( args.end(), iris_host_defines.begin(), iris_host_defines.end() );
+    for( const auto &name : names ) {
+        args.emplace_back( "--probe-macro=" + name );
+    }
+    const auto probe = run_iris_compiler( args );
+    if( probe.code != 0 ) {
+        throw std::runtime_error( "Iris property macro probe failed: " + probe.log );
+    }
+    std::ifstream result( output, std::ios::binary );
+    std::string json( std::istreambuf_iterator<char>{ result }, std::istreambuf_iterator<char>{} );
+    const auto root = json_loader::from_string( std::move( json ) );
+    const auto object = root.get_object();
+    object.allow_omitted_members();
+    property_macros active;
+    for( const auto &name : names ) {
+        if( object.has_member( name ) ) {
+            active.emplace( name, object.get_string( name ) );
+        }
+    }
+    return active;
+}
+
+bool graphics_only_discards( const fp3d_iris::pack_text &pack, const fp3d_iris::program_source_job &job )
+{
+    using fp3d_iris::shader_stage;
+    if( job.stages.size() != 2 || !job.stages.count( shader_stage::vertex ) ||
+        !job.stages.count( shader_stage::fragment ) ) {
+        return false;
+    }
+    const auto vertex = pack.files.find( job.stages.at( shader_stage::vertex ) );
+    const auto fragment = pack.files.find( job.stages.at( shader_stage::fragment ) );
+    // Match only whole, standalone entry points with no inputs or side effects.
+    // A conditional discard or custom target directive still needs a real pass.
+    static const std::string header = R"([ \t]*#version[ \t]+(?:400|410|420|430|440|450|460)(?:[ \t]+(?:core|compatibility))?[ \t]*\r?\n\s*)";
+    static const std::regex fixed_position( header +
+            R"(void\s+main\s*\(\s*\)\s*\{\s*gl_Position\s*=\s*vec4\s*\(\s*-?1\.0\s*\)\s*;\s*\}\s*)" );
+    static const std::regex unconditional_discard( header +
+            R"(void\s+main\s*\(\s*\)\s*\{\s*discard\s*;\s*\}\s*)" );
+    return vertex != pack.files.end() && fragment != pack.files.end() &&
+           std::regex_match( vertex->second, fixed_position ) &&
+           std::regex_match( fragment->second, unconditional_discard );
+}
+
+std::string_view native_graphics_fallback( std::string_view program )
+{
+    // Each entry names the feature available when the pack-specific draw is
+    // unavailable. Other unresolved programs stay blocking.
+    static const std::map<std::string_view, std::string_view> reasons{
+        { "gbuffers_damagedblock", "采用 CDDA 原生破坏表现" },
+        { "gbuffers_hand", "使用原生第一人称手持物品" },
+        { "gbuffers_hand_water", "使用原生第一人称手持物品" },
+        { "gbuffers_lightning", "保留 CDDA 原生闪光和场景闪电参数" },
+        { "gbuffers_line", "使用原生交互轮廓和瞄准线" },
+        { "gbuffers_skytextured", "采用原生天空输入及兼容的天空合成阶段" },
+        { "gbuffers_spidereyes", "保留原生怪物贴图，缺少独立眼睛叠层" },
+        { "gbuffers_textured", "以原生管线绘制通用透明内容" },
+        { "gbuffers_voxels", "使用 CDDA 世界模型，体素扩展未启用" },
+        { "shadow_voxels", "使用已适配的几何阴影，体素阴影扩展未启用" }
+    };
+    const auto found = reasons.find( program );
+    return found == reasons.end() ? std::string_view{} : found->second;
+}
+
 iris_compile_state compile_iris_sources( iris_selection selection, const fs::path &cache,
         const std::string &python, const std::string &script, const std::string &dxc,
         const std::atomic<bool> &stop )
@@ -490,20 +700,26 @@ iris_compile_state compile_iris_sources( iris_selection selection, const fs::pat
     using namespace fp3d_iris;
     iris_compile_state result;
     result.revision = selection.revision;
-    auto plan = prepare_pack_compilation( *selection.source, {} );
-    if( !plan.error.empty() ) {
-        result.diagnostics.push_back( plan.error );
-        return result;
-    }
-    result.properties = std::move( plan.properties );
     std::error_code ec;
     fs::create_directories( cache, ec );
     if( ec ) {
         result.diagnostics.push_back( "Cannot create Iris cache: " + ec.message() );
         return result;
     }
+    const auto macros = probe_iris_property_macros( *selection.source, cache, python, script );
+    auto plan = prepare_pack_compilation( *selection.source, macros );
+    if( !plan.error.empty() ) {
+        result.diagnostics.push_back( plan.error );
+        return result;
+    }
+    result.properties = std::move( plan.properties );
     for( size_t index = 0; index < plan.programs.size() && !stop; ++index ) {
         const auto &job = plan.programs[index];
+        if( job.error.empty() && !result.properties.buffer_flips.count( job.name ) &&
+            graphics_only_discards( selection.source->text, job ) ) {
+            result.inactive_graphics_programs.push_back( job.name );
+            continue;
+        }
         // CDDA has no enchanted armor overlay or Minecraft beacon geometry.
         // Keep the omitted programs visible in compatibility reporting.
         if( job.name == "gbuffers_armor_glint" || job.name == "gbuffers_beaconbeam" ) {
@@ -515,11 +731,22 @@ iris_compile_state compile_iris_sources( iris_selection selection, const fs::pat
         const size_t first_stage = result.stages.size();
         const bool shadow = is_iris_shadow_program( job.name );
         const bool terrain = is_iris_terrain_program( job.name ) || is_iris_model_program( job.name );
-        const bool native_geometry = shadow || terrain || water;
+        const bool native_geometry = shadow || terrain || water || job.name == "gbuffers_weather";
         const bool geometry = job.name.compare( 0, 8, "gbuffers" ) == 0 || job.name == "shadow" ||
                               job.name.compare( 0, 7, "shadow_" ) == 0;
-        if( !job.error.empty() || ( geometry && !native_geometry ) || job.stages.size() != 2 ||
-            !job.stages.count( shader_stage::vertex ) || !job.stages.count( shader_stage::fragment ) ) {
+        const size_t compute = job.stages.count( shader_stage::compute );
+        const size_t graphics = job.stages.count( shader_stage::vertex ) + job.stages.count( shader_stage::fragment );
+        if( geometry && !native_geometry && job.error.empty() && graphics == 2 &&
+            job.stages.size() == graphics && !result.properties.buffer_flips.count( job.name ) &&
+            !result.properties.viewports.count( job.name ) ) {
+            const auto fallback = native_graphics_fallback( job.name );
+            if( !fallback.empty() ) {
+                result.graphics_fallbacks.emplace( job.name, fallback );
+                continue;
+            }
+        }
+        if( !job.error.empty() || ( geometry && !native_geometry ) ||
+            ( compute && geometry ) || job.stages.size() != graphics + compute ) {
             program_diagnostics.push_back( job.error.empty() ? "Unsupported Iris program: " + job.name : job.error );
             continue;
         }
@@ -537,10 +764,12 @@ iris_compile_state compile_iris_sources( iris_selection selection, const fs::pat
                 program_diagnostics.push_back( expanded.error );
                 continue;
             }
-            const std::string stage = kind == shader_stage::vertex ? "vert" : "frag";
+            const std::string stage = kind == shader_stage::vertex ? "vert" :
+                                      kind == shader_stage::fragment ? "frag" : "comp";
             const std::string stem = std::to_string( index ) + "." + stage;
             const auto input = cache / ( stem + "." + std::to_string( SDL_GetPerformanceCounter() ) + ".glsl" );
             const auto output = cache / ( stem + ".dxil" );
+            const auto replay_output = cache / ( stem + ".replay.dxil" );
             std::ofstream source( input, std::ios::binary | std::ios::trunc );
             source << expanded.source;
             source.close();
@@ -549,15 +778,25 @@ iris_compile_state compile_iris_sources( iris_selection selection, const fs::pat
                 continue;
             }
             std::vector<std::string> args{ python, script, input.u8string(), output.u8string(), "--stage",
-                    stage, "--auto-pack-bindings", "--format", "dxil", "--reflect", "--cache",
-                    "--define=MC_HAND_DEPTH=0.125", "--define=MC_SHADOW_QUALITY=1.0",
-                    "--define=MC_RENDER_QUALITY=1.0" };
+                    stage, "--auto-pack-bindings", "--format", "dxil", "--reflect", "--cache" };
+            args.insert( args.end(), iris_host_defines.begin(), iris_host_defines.end() );
             if( stage == "vert" ) {
                 args.push_back( terrain ? "--native-terrain-vertices" :
                                 shadow ? "--native-shadow-vertices" :
                                 native_geometry ? "--native-world-vertices" : "--fullscreen-vertices" );
-            } else {
+                if( water ) {
+                    args.push_back( "--water-corner-lights" );
+                }
+                if( shadow ) {
+                    args.insert( args.end(), { "--shadow-replay-output", replay_output.u8string() } );
+                }
+            } else if( stage == "frag" ) {
                 args.insert( args.end(), { "--link-vertex-layout", vertex_layout.u8string() } );
+            }
+            if( stage == "comp" || ( stage == "vert" && shadow ) ) {
+                for( const auto &[image, description] : result.properties.custom_images ) {
+                    args.insert( args.end(), { "--pack-image-format", image + "=" + description.format } );
+                }
             }
             if( !dxc.empty() ) {
                 args.insert( args.end(), { "--dxc", dxc } );
@@ -565,31 +804,14 @@ iris_compile_state compile_iris_sources( iris_selection selection, const fs::pat
             if( selection.source->path.extension() == ".zip" ) {
                 args.insert( args.end(), { "--pack-archive", selection.source->path.u8string() } );
             }
-            std::vector<const char *> argv;
-            for( const auto &arg : args ) {
-                argv.push_back( arg.c_str() );
-            }
-            argv.push_back( nullptr );
-            const SDL_PropertiesID props = SDL_CreateProperties();
-            SDL_SetPointerProperty( props, SDL_PROP_PROCESS_CREATE_ARGS_POINTER, argv.data() );
-            SDL_SetNumberProperty( props, SDL_PROP_PROCESS_CREATE_STDOUT_NUMBER, SDL_PROCESS_STDIO_APP );
-            SDL_SetBooleanProperty( props, SDL_PROP_PROCESS_CREATE_STDERR_TO_STDOUT_BOOLEAN, true );
-            std::unique_ptr<SDL_Process, decltype( &SDL_DestroyProcess )> process(
-                SDL_CreateProcessWithProperties( props ), SDL_DestroyProcess );
-            SDL_DestroyProperties( props );
-            if( !process ) {
-                result.diagnostics.push_back( name + ": " + SDL_GetError() );
-                fs::remove( input, ec );
+            const auto invocation = run_iris_compiler( args );
+            fs::remove( input, ec );
+            if( !invocation.started ) {
+                result.diagnostics.push_back( name + ": " + invocation.log );
                 return result;
             }
-            int code = -1;
-            size_t size = 0;
-            std::unique_ptr<void, decltype( &SDL_free )> log( SDL_ReadProcess( process.get(), &size, &code ), SDL_free );
-            fs::remove( input, ec );
-            if( code != 0 ) {
-                program_diagnostics.push_back( name + ": " +
-                                              ( log ? std::string( static_cast<const char *>( log.get() ),
-                                                      std::min<size_t>( size, 2048 ) ) : SDL_GetError() ) );
+            if( invocation.code != 0 ) {
+                program_diagnostics.push_back( name + ": " + invocation.log );
                 continue;
             }
             auto artifact = load_compiled_shader( output );
@@ -599,6 +821,17 @@ iris_compile_state compile_iris_sources( iris_selection selection, const fs::pat
                 continue;
             }
             if( kind == shader_stage::vertex ) {
+                if( shadow && artifact.layout.shadow_replay_sha256 ) {
+                    auto replay = load_compiled_shader( replay_output );
+                    if( !replay.error.empty() || replay.layout.cache_key.empty() || !replay.layout.compute ||
+                        !replay.layout.compute->shadow_replay_buffers ||
+                        replay.layout.bytecode_sha256 != *artifact.layout.shadow_replay_sha256 ) {
+                        program_diagnostics.push_back( name + ": invalid Iris shadow replay artifact: " + replay.error );
+                        continue;
+                    }
+                    result.stages.push_back( { job.name, "comp", replay_output, replay.layout.cache_key,
+                                               std::move( replay.layout ) } );
+                }
                 vertex_layout = output;
                 vertex_layout += ".json";
             }
@@ -614,6 +847,7 @@ iris_compile_state compile_iris_sources( iris_selection selection, const fs::pat
     if( !stop ) {
         load_iris_noise( *selection.source, result );
         load_iris_custom_textures( *selection.source, result );
+        load_iris_storage_buffers( *selection.source, result );
         result.needs_eye_brightness = std::any_of( result.stages.begin(), result.stages.end(),
         []( const auto &stage ) {
             return stage.layout.uniforms.count( "eyeBrightness" ) != 0;
@@ -765,6 +999,19 @@ float screen_brightness()
     return get_option<float>( "FP3D_IRIS_BRIGHTNESS" );
 }
 
+void report_iris_gpu_frame( std::uint64_t revision, bool used_iris, std::string_view error )
+{
+    if( iris_gpu_revision == revision && iris_gpu_active == used_iris && iris_gpu_error == error ) {
+        return;
+    }
+    iris_gpu_revision = revision;
+    iris_gpu_active = used_iris;
+    iris_gpu_error = error;
+    if( used_iris ) {
+        SDL_LogInfo( SDL_LOG_CATEGORY_RENDER, "Cataclysm Iris submitted pack frame" );
+    }
+}
+
 std::string status()
 {
     const auto &iris = poll_iris_compilation();
@@ -772,10 +1019,25 @@ std::string status()
         return "Cataclysm Iris 正在后台编译。";
     }
     if( !iris.stages.empty() || !iris.diagnostics.empty() || !iris.water_diagnostics.empty() ||
-        !iris.unused_minecraft_programs.empty() ) {
+        !iris.unused_minecraft_programs.empty() || !iris.inactive_graphics_programs.empty() ||
+        !iris.graphics_fallbacks.empty() ) {
         std::string summary = "Cataclysm Iris 已编译 " + std::to_string( iris.stages.size() ) +
-                              " 个阶段，诊断 " +
-                              std::to_string( iris.diagnostics.size() + iris.water_diagnostics.size() ) + " 条。";
+                              " 个阶段，阻塞诊断 " + std::to_string( iris.diagnostics.size() ) + " 条。";
+        if( !iris.graphics_fallbacks.empty() ) {
+            summary += "\n部分兼容，配置了 " + std::to_string( iris.graphics_fallbacks.size() ) + " 项功能回退。";
+        }
+        if( iris.diagnostics.empty() && !iris.stages.empty() ) {
+            if( iris.revision != iris_gpu_revision ) {
+                summary += "\n等待游戏场景的 GPU 管线验证。";
+            } else if( iris_gpu_active ) {
+                summary += "\nIris 已向 GPU 提交场景帧。";
+            } else {
+                summary += "\nIris GPU 管线已回退。";
+                if( !iris_gpu_error.empty() ) {
+                    summary += "\n" + iris_gpu_error.substr( 0, 260 );
+                }
+            }
+        }
         if( !iris.diagnostics.empty() ) {
             summary += "\n" + iris.diagnostics.front().substr( 0, 260 );
         }
@@ -784,6 +1046,12 @@ std::string status()
         }
         for( const auto &program : iris.unused_minecraft_programs ) {
             summary += "\nCDDA 无对应绘制内容，未执行 " + program;
+        }
+        for( const auto &program : iris.inactive_graphics_programs ) {
+            summary += "\n光影程序始终丢弃片段，未执行 " + program;
+        }
+        for( const auto &[program, reason] : iris.graphics_fallbacks ) {
+            summary += "\n" + program + "： " + reason;
         }
         return summary;
     }

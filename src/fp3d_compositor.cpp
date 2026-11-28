@@ -148,6 +148,15 @@ unsigned prepared_generation = 0;
 fp3d_camera::follower camera;
 fp3d_camera::rider_follower boarded_camera;
 fp3d_camera::swing held_swing;
+fp3d_camera::view_transition camera_transition;
+bool transition_redraw_pending = false;
+tripoint_abs_ms transition_origin = tripoint_abs_ms::zero;
+
+bool visual_overhead()
+{
+    return overhead_view || camera_transition.active( SDL_GetTicks() );
+}
+
 bool swing_pending = false;
 struct recent_hit_record {
     tripoint_abs_ms position;
@@ -191,7 +200,7 @@ fp3d_camera::offset visual_camera( unsigned now )
     fp3d_camera::offset result = latest_scene->rider && boarded_camera.active() ?
                                  boarded_camera.relative_to( latest_scene->origin, now ) :
                                  camera.relative_to( latest_scene->origin, now );
-    result.height += crouch_eye_offset;
+    result.height = latest_scene->submerged_eye_height.value_or( result.height + crouch_eye_offset );
     return result;
 }
 
@@ -199,7 +208,7 @@ fp3d_camera::offset visual_camera( unsigned now )
 // shadow passes, local lights, the reticle/pointer ray and the HUD all read this
 // one pose, so an overhead frame can never be composited with first-person
 // parameters.
-fp3d_camera::pose camera_pose( unsigned now )
+fp3d_camera::pose target_camera_pose( unsigned now )
 {
     if( overhead_view && curtain_peek && latest_scene ) {
         const auto rel = *curtain_peek - latest_scene->origin;
@@ -254,6 +263,12 @@ fp3d_camera::pose camera_pose( unsigned now )
                                   follow.y + ( pan.x * std::sin( angle ) + pan.y * std::cos( angle ) ) * scale );
 }
 
+fp3d_camera::pose camera_pose( unsigned now )
+{
+    const auto delta = latest_scene ? transition_origin - latest_scene->origin : tripoint_rel_ms::zero;
+    return camera_transition.sample( target_camera_pose( now ), now, delta.x(), delta.y() );
+}
+
 float overhead_pointer_reach()
 {
     return std::clamp( orbit_camera.distance * 3.0f + 12.0f, 12.0f, 150.0f );
@@ -268,11 +283,11 @@ std::optional<gpu_view_state> targeting_view()
         const float aspect = texture_height > 0 ? static_cast<float>( texture_width ) / texture_height : 1.f;
         return gpu_view_state{ camera_pose( SDL_GetTicks() ), latest_scene->origin,
                                latest_scene->geometry_generation, latest_scene->render_generation,
-                               fp3d_materials::revision(), overhead_view, aspect, overhead_pointer_reach(),
+                               fp3d_materials::revision(), visual_overhead(), aspect, overhead_pointer_reach(),
                                0, contents_generation };
     }
     const auto &view = gpu_views.target_view();
-    if( !view || view->origin != latest_scene->origin || view->overhead != overhead_view ||
+    if( !view || view->origin != latest_scene->origin || view->overhead != visual_overhead() ||
         view->geometry_generation != latest_scene->geometry_generation ) {
         return std::nullopt;
     }
@@ -728,7 +743,7 @@ bool view_3d()
 
 bool overhead()
 {
-    return requested() && enabled && overhead_view;
+    return requested() && enabled && visual_overhead();
 }
 
 void toggle_camera()
@@ -736,6 +751,11 @@ void toggle_camera()
     if( !requested() || !enabled ) {
         return;
     }
+    const unsigned now = SDL_GetTicks();
+    const auto from = camera_pose( now );
+    transition_origin = latest_scene ? latest_scene->origin : tripoint_abs_ms::zero;
+    camera_transition.start( from, now );
+    transition_redraw_pending = true;
     overhead_view = !overhead_view;
     camera_drag.cancel();
     overhead_pan = {};
@@ -904,6 +924,8 @@ std::optional<tripoint_abs_ms> take_secondary_select_target()
 
 void apply_modes( bool three_d, bool modern )
 {
+    camera_transition.reset();
+    transition_redraw_pending = false;
     camera_drag.cancel();
     overhead_pan = {};
     reset_pointer_room();
@@ -1687,7 +1709,7 @@ void gpu_world_qa_after_present( bool presented )
         const auto &iris = fp3d_shaderpacks::poll_iris_compilation();
         if( ( active() || ( panel_input && turn_based() ) ) && in_world && latest_scene && pending_gpu_view &&
             pending_gpu_view->render_generation == latest_scene->render_generation &&
-            pending_gpu_view->overhead == overhead_view && gpu_live_world->ready() ) {
+            pending_gpu_view->overhead == visual_overhead() && gpu_live_world->ready() ) {
             gpu_live_world->collect_auxiliary();
             if( gpu_world_qa_pending->atmosphere.pbr_eye_strength[3] > 0 ) {
                 gpu_world_qa_pending->auxiliary_slots = fp3d_materials::visible_auxiliary_slots( *latest_scene );
@@ -2167,7 +2189,7 @@ static void draw_gpu_hand_and_reticle( const SDL_FRect &view, const gpu_view_sta
     // The SDL compositor displays the last submitted world frame, which can
     // trail the live avatar snapshot by one movement update. The hand is a
     // screen-space avatar overlay and must not disappear during that handoff.
-    if( frame.overhead || !latest_scene ) {
+    if( frame.overhead || visual_overhead() || !latest_scene ) {
         return;
     }
     const unsigned now = SDL_GetTicks();
@@ -2227,6 +2249,14 @@ static void draw_gpu_hand_and_reticle( const SDL_FRect &view, const gpu_view_sta
 
 void compose()
 {
+    if( transition_redraw_pending && !camera_transition.active( SDL_GetTicks() ) ) {
+        transition_redraw_pending = false;
+        // Returning to the eye also restores the native first-person roof mask.
+        ui_manager::invalidate_all_ui_adaptors();
+        if( g ) {
+            g->mark_main_ui_adaptor_resize();
+        }
+    }
     gpu_views.begin_composition();
     auto preparation = fp3d_gpu::preparation_mode::defer;
     const bool panel_highlight = panel_input && turn_based();
@@ -2238,7 +2268,7 @@ void compose()
         const bool materials_current = submitted && !construction_preview &&
                                        submitted->contents_generation == contents_generation &&
                                        submitted->material_revision == fp3d_materials::revision() &&
-                                       submitted->overhead == overhead_view;
+                                       submitted->overhead == visual_overhead();
         if( !panel_highlight || pickup_changed ) {
             preparation = gpu_live_world->preparation( materials_current && !pickup_changed );
         }
@@ -2250,12 +2280,13 @@ void compose()
             texture_height = area[3];
         }
         const auto pose = camera_pose( SDL_GetTicks() );
-        prepare_gpu_world( *latest_scene, pose, overhead_view,
+        const bool render_overhead = visual_overhead();
+        prepare_gpu_world( *latest_scene, pose, render_overhead,
                            preparation == fp3d_gpu::preparation_mode::reuse_materials );
         if( gpu_world_qa_pending ) {
             pending_gpu_view = gpu_view_state{ pose, latest_scene->origin,
                 latest_scene->geometry_generation, latest_scene->render_generation,
-                gpu_world_qa_pending->material_revision, overhead_view,
+                gpu_world_qa_pending->material_revision, render_overhead,
                 static_cast<float>( gpu_world_qa_pending->width ) / gpu_world_qa_pending->height,
                 overhead_pointer_reach(), desired_pickup_revision, contents_generation
             };
@@ -2291,6 +2322,7 @@ void compose()
             } else if( frame ) {
                 draw_gpu_hand_and_reticle( view, *frame );
             }
+            fp3d_regression::iris_water_qa_capture( renderer );
         }
     }
 }
@@ -2331,6 +2363,8 @@ void release()
     aimed_tile.reset();
     modern_2d = in_world = world_input = overlay_input = false;
     overhead_view = false;
+    camera_transition.reset();
+    transition_redraw_pending = false;
     orbit_dragging = false;
     pointer.inside = false;
     secondary_select_pending = false;

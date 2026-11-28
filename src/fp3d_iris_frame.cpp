@@ -186,6 +186,20 @@ std::optional<frame_inputs> frame_history::prepare( const fp3d_snapshot::scene_s
     };
     const auto fog = fp3d_weather::fog_parameters( weather, daylight, flash,
                      overhead ? std::max( 1.f, camera.eye.height / fp3d_camera::eye_height ) : 1.f );
+    std::array<float, 3> relative_eye{};
+    if( overhead ) {
+        fp3d_camera::offset player;
+        if( scene.rider ) {
+            player.x = static_cast<float>( scene.rider->world_x - scene.origin.x() );
+            player.y = static_cast<float>( scene.rider->world_y - scene.origin.y() );
+            player.height = scene.rider->eye +
+                            ( scene.rider->storey - scene.origin.z() ) * fp3d_camera::floor_height;
+        } else if( scene.player_crouching ) {
+            player.height -= .43f;
+        }
+        player.height = scene.submerged_eye_height.value_or( player.height );
+        relative_eye = { camera.eye.x - player.x, camera.eye.height - player.height, camera.eye.y - player.y };
+    }
     return frame_inputs{
         view, previous, clock, history_epoch, { sky.sun_x, sky.sun_y, sky.sun_z },
         { weather.wind_x, weather.wind_z }, sky.daylight, sky.twilight, sky.moonlight,
@@ -197,7 +211,7 @@ std::optional<frame_inputs> frame_history::prepare( const fp3d_snapshot::scene_s
         fog.end > fog.start ? std::array<float, 3>{ fog.color[0], fog.color[1], fog.color[2] } : sky_sample( 1.f ),
         fog.start, fog.end, scene.player_blind, scene.player_darkness,
         scene.player_blind ? 0.f : std::clamp( scene.player_night_vision, 0.f, 1.f ),
-        std::clamp( scene.held_light, 0, max_block_light )
+        std::clamp( scene.held_light, 0, max_block_light ), relative_eye
     };
 }
 

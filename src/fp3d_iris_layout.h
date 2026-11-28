@@ -20,6 +20,13 @@ struct sampler_slot {
     std::string name;
     std::string type;
     bool readonly_texture = false;
+    std::string image_format{};
+};
+
+struct storage_buffer_slot {
+    unsigned index;
+    bool readonly;
+    unsigned minimum_size;
 };
 
 enum class uniform_scalar { floating, signed_integer, unsigned_integer };
@@ -41,12 +48,29 @@ struct texture_sampling {
     bool repeat = false;
 };
 
+struct compute_layout {
+    struct write_image {
+        std::string name;
+        std::string format;
+        bool read_write = false;
+        unsigned dimensions = 2;
+    };
+    std::array<unsigned, 3> threads{};
+    std::array<unsigned, 3> groups{};
+    std::optional<std::array<double, 2>> render_scale;
+    std::vector<write_image> write_images;
+    // Bindings 9–11 refer to the host vertex, index and instance streams.
+    std::optional<std::vector<unsigned>> shadow_replay_buffers;
+};
+
 struct shader_layout {
     std::string stage;
     std::string format;
     std::string bytecode_sha256;
     std::string cache_key;
+    std::optional<std::string> shadow_replay_sha256{};
     std::vector<sampler_slot> samplers;
+    std::vector<storage_buffer_slot> storage_buffers;
     unsigned frame_size = 0;
     std::map<std::string, uniform_member> uniforms;
     std::vector<unsigned> input_locations;
@@ -59,6 +83,7 @@ struct shader_layout {
     std::optional<unsigned> noise_resolution;
     std::optional<float> wetness_half_life;
     std::optional<float> dryness_half_life;
+    std::optional<compute_layout> compute;
     std::string error;
 };
 

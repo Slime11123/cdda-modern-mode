@@ -83,6 +83,7 @@ struct frame_inputs {
     bool darkness = false;
     float night_vision = 0.f;
     int held_light = 0;
+    std::array<float, 3> relative_eye{};
 };
 
 class frame_history

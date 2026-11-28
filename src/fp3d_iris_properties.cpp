@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <charconv>
+#include <cctype>
 #include <cmath>
 #include <cstdint>
 #include <optional>
@@ -92,6 +93,91 @@ std::optional<buffer_dimension> parse_dimension( const std::string &token )
         }
     }
     return std::nullopt;
+}
+
+bool identifier( std::string_view name )
+{
+    const auto letter = []( unsigned char c ) {
+        return ( c >= 'a' && c <= 'z' ) || ( c >= 'A' && c <= 'Z' ) || c == '_';
+    };
+    return !name.empty() && letter( name.front() ) &&
+    std::all_of( name.begin() + 1, name.end(), [&]( unsigned char c ) {
+        return letter( c ) || ( c >= '0' && c <= '9' );
+    } );
+}
+
+std::optional<custom_image> parse_custom_image( const std::string &value )
+{
+    const auto tokens = words( value );
+    if( tokens.size() < 7 || tokens.size() > 9 ||
+        !identifier( tokens[0] ) || !identifier( tokens[1] ) ||
+        !identifier( tokens[2] ) || !identifier( tokens[3] ) ||
+        ( tokens[4] != "true" && tokens[4] != "false" ) ||
+        ( tokens[5] != "true" && tokens[5] != "false" ) ) {
+        return std::nullopt;
+    }
+    const bool relative = tokens[5] == "true";
+    const auto dimensions = static_cast<unsigned>( tokens.size() - 6 );
+    if( relative && dimensions != 2 ) {
+        return std::nullopt;
+    }
+    custom_image result{ tokens[0] == "none" ? "" : tokens[0], tokens[2],
+                         { buffer_dimension{ 1, false }, { 1, false }, { 1, false } },
+                         dimensions, tokens[4] == "true" };
+    for( unsigned axis = 0; axis < dimensions; ++axis ) {
+        const auto &token = tokens[6 + axis];
+        if( relative ) {
+            double scale = 0;
+            const auto parsed = std::from_chars( token.data(), token.data() + token.size(), scale );
+            if( parsed.ec != std::errc{} || parsed.ptr != token.data() + token.size() ||
+                !std::isfinite( scale ) || scale <= 0 ) {
+                return std::nullopt;
+            }
+            result.extent[axis] = { scale, true };
+        } else {
+            const auto extent = parse_dimension( token );
+            if( !extent || extent->relative ) {
+                return std::nullopt;
+            }
+            result.extent[axis] = *extent;
+        }
+    }
+    std::transform( result.format.begin(), result.format.end(), result.format.begin(), []( unsigned char c ) {
+        return std::tolower( c );
+    } );
+    return result;
+}
+
+std::optional<storage_buffer_property> parse_storage_buffer( const std::string &value )
+{
+    const auto tokens = words( value );
+    if( tokens.size() != 1 && tokens.size() != 2 && tokens.size() != 4 ) {
+        return std::nullopt;
+    }
+    unsigned bytes = 0;
+    const auto &size = tokens.front();
+    const auto parsed = std::from_chars( size.data(), size.data() + size.size(), bytes );
+    if( parsed.ec != std::errc{} || parsed.ptr != size.data() + size.size() || !bytes ) {
+        return std::nullopt;
+    }
+    storage_buffer_property result{ bytes, std::nullopt, {} };
+    if( tokens.size() == 2 ) {
+        result.initial_data = tokens[1];
+    } else if( tokens.size() == 4 ) {
+        if( tokens[1] != "true" ) {
+            return std::nullopt;
+        }
+        auto &axes = result.scale.emplace();
+        for( size_t i = 0; i < axes.size(); ++i ) {
+            const auto &token = tokens[i + 2];
+            const auto scale = std::from_chars( token.data(), token.data() + token.size(), axes[i] );
+            if( scale.ec != std::errc{} || scale.ptr != token.data() + token.size() ||
+                !std::isfinite( axes[i] ) || axes[i] <= 0 ) {
+                return std::nullopt;
+            }
+        }
+    }
+    return result;
 }
 
 std::optional<graph_viewport> parse_viewport( const std::string &value )
@@ -481,6 +567,24 @@ pack_properties inspect_properties( const pack_text &pack, const property_macros
                                                record.value, record.line, variable } );
                 } else if( key == "texture.noise" ) {
                     result.noise_texture = record.value;
+                } else if( key.compare( 0, 13, "bufferObject." ) == 0 ) {
+                    unsigned index = 0;
+                    const auto end = key.data() + key.size();
+                    const auto parsed = std::from_chars( key.data() + 13, end, index );
+                    auto buffer = parse_storage_buffer( record.value );
+                    if( parsed.ec != std::errc{} || parsed.ptr != end || index > 8 || !buffer ) {
+                        result.error = file + ":" + std::to_string( record.line ) + ": invalid SSBO declaration " + key;
+                        return result;
+                    }
+                    result.storage_buffers.insert_or_assign( index, std::move( *buffer ) );
+                } else if( key.compare( 0, 6, "image." ) == 0 ) {
+                    const auto name = key.substr( 6 );
+                    auto image = parse_custom_image( record.value );
+                    if( !identifier( name ) || !image ) {
+                        result.error = file + ":" + std::to_string( record.line ) + ": invalid custom image " + key;
+                        return result;
+                    }
+                    result.custom_images.insert_or_assign( name, std::move( *image ) );
                 } else if( key.compare( 0, 8, "texture." ) == 0 ||
                            key.compare( 0, 14, "customTexture." ) == 0 ) {
                     const bool global = key.compare( 0, 14, "customTexture." ) == 0;
@@ -497,6 +601,8 @@ pack_properties inspect_properties( const pack_text &pack, const property_macros
                         result.custom_textures[{ global ? "" : key.substr( 8, separator - 8 ),
                                                  sampler, type }] = std::move( parts );
                     }
+                } else if( key.compare( 0, 6, "blend." ) == 0 ) {
+                    result.blend_modes[key.substr( 6 )] = words( record.value );
                 } else if( key.compare( 0, 5, "flip." ) == 0 ) {
                     const auto separator = key.rfind( '.' );
                     const auto buffer = color_buffer_name( std::string_view( key ).substr( separator + 1 ) );

@@ -296,6 +296,7 @@ struct cli_opts {
     bool disable_ascii_art = false;
     std::string menu_demo_worker_output;
     std::string menu_demo_tileset;
+    std::string menu_demo_user_gfx;
     int menu_demo_canvas_width = 0;
     int menu_demo_canvas_height = 0;
     bool userdir_explicit = false;
@@ -383,6 +384,16 @@ cli_opts parse_commandline( int argc, const char **argv )
                 1,
                 [&result]( int, const char **params ) -> int {
                     result.menu_demo_tileset = params[0];
+                    return 1;
+                }
+            },
+            {
+                "--menu-demo-user-gfx", "<path>",
+                "Find user-installed tilesets for the isolated title scene",
+                section_default,
+                1,
+                [&result]( int, const char **params ) -> int {
+                    result.menu_demo_user_gfx = params[0];
                     return 1;
                 }
             },
@@ -761,6 +772,7 @@ int main( int argc, const char *argv[] )
 #endif
 #if defined(_WIN32) && defined(TILES) && defined(ENABLE_FP3D)
     if( !cli.menu_demo_worker_output.empty() ) {
+        fp3d_menu::set_worker_user_gfx( cli.menu_demo_user_gfx );
         // No second gameplay window or audio device; software SDL still runs
         // the same original tile renderer in the isolated demo process.
         SDL_SetHintWithPriority( SDL_HINT_VIDEO_DRIVER, "dummy", SDL_HINT_OVERRIDE );

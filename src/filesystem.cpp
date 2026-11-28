@@ -427,10 +427,12 @@ std::vector<cata_path> find_file_if_bfs( const cata_path &root_path,
 
     std::vector<cata_path> cps;
     cps.reserve( results.size() );
+    const cata_path::root_path logical_root = norm_root_path.get_logical_root();
+    const std::filesystem::path logical_root_path = norm_root_path.get_logical_root_path();
     for( const std::filesystem::path &result_path : results ) {
-        // Re-relativize paths against the root.
-        cps.emplace_back( norm_root_path.get_logical_root(),
-                          result_path.lexically_relative( norm_root_path.get_logical_root_path() ) );
+        // Paths with no logical root are already in the form cata_path expects.
+        cps.emplace_back( logical_root, logical_root == cata_path::root_path::unknown ?
+                          result_path : result_path.lexically_relative( logical_root_path ) );
     }
     return cps;
 }

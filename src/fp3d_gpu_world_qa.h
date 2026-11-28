@@ -60,6 +60,8 @@ enum class shape {
     built_terrain, fence, chain_gate, glass_barrier, barrier_pane, climb, stair_stringers, obstacle
 };
 enum class reflective_surface { none, water_shallow, water_deep, asphalt, concrete };
+inline constexpr float shallow_water_depth = .35f;
+inline constexpr float deep_water_depth = .95f;
 
 struct model_key {
     shape type;
@@ -86,19 +88,21 @@ struct model_key {
     std::optional<int> iris_terrain_material{};
     bool iris_terrain_solid = false;
     std::optional<int> iris_water_material{};
+    enum class shore_geometry { shared, native_fill, iris_bed, native_wall, iris_wall };
+    shore_geometry shore = shore_geometry::shared;
 
     bool operator<( const model_key &other ) const {
         return std::tie( type, param_x, param_y, building_height, door_kind, upper_floor, quarter_turns,
                          stair_rows, stair_south, furniture_id, furniture_shape, surface, water_sky, open_structure,
                          terrain_id, fence_links, bed_links, glass_door, door_swing, blueprint, metal_deck,
-                         iris_terrain_material, iris_terrain_solid, iris_water_material ) <
+                         iris_terrain_material, iris_terrain_solid, iris_water_material, shore ) <
                std::tie( other.type, other.param_x, other.param_y, other.building_height,
                          other.door_kind, other.upper_floor,
                          other.quarter_turns, other.stair_rows, other.stair_south, other.furniture_id,
                          other.furniture_shape, other.surface, other.water_sky, other.open_structure,
                          other.terrain_id, other.fence_links, other.bed_links, other.glass_door, other.door_swing,
                          other.blueprint, other.metal_deck, other.iris_terrain_material,
-                         other.iris_terrain_solid, other.iris_water_material );
+                         other.iris_terrain_solid, other.iris_water_material, other.shore );
     }
 };
 
@@ -125,12 +129,23 @@ struct batch {
     std::optional<int> iris_model_id{};
     int iris_item_id = -1;
     bool iris_basic = false;
+    bool iris_weather = false;
+    model_key::shore_geometry shore = model_key::shore_geometry::shared;
 };
+
+inline bool shore_geometry_visible( model_key::shore_geometry shore, bool iris_water )
+{
+    using geometry = model_key::shore_geometry;
+    return shore == geometry::shared || ( iris_water ?
+           shore == geometry::iris_bed || shore == geometry::iris_wall :
+           shore == geometry::native_fill || shore == geometry::native_wall );
+}
+
 struct reflective_batch {
     batch draws;
     std::array<float, 4> material;
     reflective_surface surface;
-    std::vector<std::uint8_t> iris_lights{};
+    std::vector<std::uint32_t> iris_lights{};
     std::optional<int> iris_water_material{};
 };
 
@@ -141,6 +156,7 @@ struct prepared_world {
     std::shared_ptr<const fp3d_geometry::mesh> resident_geometry;
     std::array<float, 3> resident_to_scene{};
     std::vector<fp3d_gpu::mesh_instance> instances;
+    bool has_iris_shore_geometry = false;
     std::vector<fp3d_gpu::mesh_instance> resident_instances;
     std::shared_ptr<const std::vector<fp3d_gpu::mesh_instance>> resident_pages;
     std::shared_ptr<const fp3d_gpu::instance_page_revision> resident_page_revision;
@@ -1131,6 +1147,10 @@ inline std::optional<prepared_world> prepare( const fp3d_snapshot::scene_snapsho
         return entry;
     };
     const auto floor_group = [&]( const model_key &model ) {
+        // Iris assigns the material before selecting the group in add_instance.
+        if( iris_materials ) {
+            return static_cast<instance_group *>( nullptr );
+        }
         const size_t surface = static_cast<size_t>( model.surface );
         return group_for( floor_groups[surface * 2 + ( model.building_height == -.26f )], model );
     };
@@ -1294,6 +1314,33 @@ inline std::optional<prepared_world> prepare( const fp3d_snapshot::scene_snapsho
             }
             ( destination ? *destination : groups[model] ).push_back( instance );
         };
+        const auto add_wall = [&]( model_key wall, const fp3d_snapshot::cell *above,
+                                    const std::optional<fp3d_materials::uv_rect> &uv,
+                                    const std::optional<std::array<float, 4>> &color,
+                                    instance_group *destination = nullptr ) {
+            if( iris_water_materials && !preview && wall.type == shape::open_wall &&
+                wall.param_x < 0.f && above && !above->exterior_only &&
+                above->known == fp3d_snapshot::knowledge::visible &&
+                !( overhead && tile.open_structure_above && open_structure_opacity < 1.f ) ) {
+                const auto water = fp3d_iris::terrain_material( *above );
+                if( water.surface == fp3d_iris::material_surface::water &&
+                    iris_water_materials->resolve( water ) ) {
+                    // A wall reaching the resting water plane blocks animated
+                    // troughs. The shallow bed supplies its cap. A deep tile over
+                    // a solid column needs its own cap below the water surface.
+                    wall.shore = model_key::shore_geometry::native_wall;
+                    add_instance( wall, uv, storey, color );
+                    wall.shore = model_key::shore_geometry::iris_wall;
+                    wall.param_x -= water.deep_water ? deep_water_depth : shallow_water_depth;
+                    if( water.deep_water ) {
+                        wall.type = shape::capped_wall;
+                    }
+                    result.has_iris_shore_geometry = true;
+                    destination = nullptr;
+                }
+            }
+            add_instance( wall, uv, storey, color, false, destination );
+        };
         if( cache && plain_terrain ) {
             const bool floor = tile.kind == kind::floor;
             const bool slab = tile.floor_present && !vehicle_roofs.floors.count( tile.position );
@@ -1342,9 +1389,9 @@ inline std::optional<prepared_world> prepare( const fp3d_snapshot::scene_snapsho
                     wall.param_x = fp3d_scene::cutaway_wall_height - fp3d_camera::floor_height;
                 }
                 // A wall under water can have a distinct top height.
-                auto *destination = wall.param_x == 0.f ?
+                auto *destination = !iris_materials && wall.param_x == 0.f ?
                                     group_for( wall_groups[wall.type == shape::open_wall], wall ) : nullptr;
-                add_instance( wall, cached.uv, storey, fallback, false, destination );
+                add_wall( wall, above, cached.uv, fallback, destination );
                 ++result.wall_count;
             }
             return;
@@ -1809,16 +1856,36 @@ inline std::optional<prepared_world> prepare( const fp3d_snapshot::scene_snapsho
             model.param_y = grade.dy;
             base_height += grade.center;
         }
-        if( model.type == shape::water && uv && tile.ground_connections >= 0 &&
-            tile.ground_connections < 15 ) {
-            // Fill the dry portion of the connected shore sprite beneath the water.
-            // The slight depth separation avoids fighting the water's cutout.
+        const bool native_shore_fill = uv && tile.ground_connections >= 0 &&
+                                       tile.ground_connections < 15;
+        const bool iris_water_bed = model.iris_water_material &&
+                                    model.surface == reflective_surface::water_shallow;
+        if( model.type == shape::water && ( native_shore_fill || iris_water_bed ) ) {
             const auto soil = fp3d_materials::lookup_gpu( "t_dirt" );
-            add_instance( { shape::landscape_ground, 1.f, 1.f }, soil, base_height - .006f,
-                          soil ? std::array<float, 4>{ tint, tint, tint, 1.f } :
-                          std::array<float, 4>{ .48f * tint, .39f * tint, .27f * tint, 1.f } );
+            const auto soil_color = soil ? std::array<float, 4>{ tint, tint, tint, 1.f } :
+                                    std::array<float, 4>{ .48f * tint, .39f * tint, .27f * tint, 1.f };
+            model_key ground{ shape::landscape_ground, 1.f, 1.f };
+            if( native_shore_fill ) {
+                // The native sprite needs fill close beneath its transparent edge.
+                if( model.iris_water_material ) {
+                    ground.shore = model_key::shore_geometry::native_fill;
+                    result.has_iris_shore_geometry = true;
+                }
+                add_instance( ground, soil, base_height - .006f, soil_color );
+            }
+            if( iris_water_bed ) {
+                // Shallow terrain has an implicit bed in CDDA. Give the pack an
+                // opaque depth behind every surface tile, including the interior.
+                ground.shore = model_key::shore_geometry::iris_bed;
+                add_instance( ground, soil, base_height - shallow_water_depth, soil_color );
+                result.has_iris_shore_geometry = true;
+            }
         }
-        add_instance( model, uv, base_height, fallback );
+        if( model.type == shape::open_wall ) {
+            add_wall( model, above, uv, fallback );
+        } else {
+            add_instance( model, uv, base_height, fallback );
+        }
         if( preview ) {
             return;
         }
@@ -1996,6 +2063,7 @@ inline std::optional<prepared_world> prepare( const fp3d_snapshot::scene_snapsho
         geometry_model.iris_terrain_material.reset();
         geometry_model.iris_terrain_solid = false;
         geometry_model.iris_water_material.reset();
+        geometry_model.shore = model_key::shore_geometry::shared;
         const auto build = [&]( fp3d_geometry::mesh &mesh ) { emit_model( geometry_model, mesh ); };
         const bool fade = model.open_structure && open_structure_opacity < 1.f;
         // Static structure meshes remain resident across both passes.
@@ -2061,7 +2129,9 @@ inline std::optional<prepared_world> prepare( const fp3d_snapshot::scene_snapsho
         const auto emit_batch = [&]( const batch &part ) {
             queue.push_back( part );
             queue.back().iris_water = model.type == shape::water &&
-                                      model.surface != reflective_surface::none && !model.blueprint;
+                                      model.surface != reflective_surface::none && !model.blueprint &&
+                                      ( !iris_water_materials || model.iris_water_material );
+            queue.back().shore = model.shore;
             queue.back().iris_terrain_material = model.iris_terrain_material;
             queue.back().iris_terrain_solid = model.iris_terrain_solid;
             if( iris_basic && model.type == shape::furniture && !model.blueprint ) {
@@ -2085,7 +2155,8 @@ inline std::optional<prepared_world> prepare( const fp3d_snapshot::scene_snapsho
                 const bool water = model.type == shape::water;
                 const float roughness = water ? .13f : model.surface == reflective_surface::concrete ? .69f : .48f;
                 const float optical_depth = water ?
-                                            ( model.surface == reflective_surface::water_deep ? .95f : .35f ) : 0.f;
+                                            ( model.surface == reflective_surface::water_deep ?
+                                              deep_water_depth : shallow_water_depth ) : 0.f;
                 result.reflective_batches.push_back( { part,
                     { water ? 1.f : wetness, roughness, model.water_sky ? 1.f : 0.f, optical_depth },
                     model.surface, {}, model.iris_water_material
@@ -2590,7 +2661,10 @@ inline std::optional<prepared_world> prepare( const fp3d_snapshot::scene_snapsho
             material.tint = rain ? std::array<float, 4>{ light * .68f, light * .83f, light, .48f } :
                             anomaly ? std::array<float, 4>{ .65f, .24f, .93f, .65f } :
                             std::array<float, 4>{ light, light, light, .8f };
+            const float weather_u = rain ? .25f : .75f;
+            material.uv_rect = { weather_u, .5f, weather_u, .5f };
             result.batches.push_back( { first, indices, static_cast<Uint32>( result.instances.size() ), 1 } );
+            result.batches.back().iris_weather = !anomaly;
             result.instances.push_back( material );
         }
     }
@@ -3128,7 +3202,7 @@ struct water_geometry_draw {
     fp3d_gpu::indexed_draw draw;
     std::array<float, 3> anchor_to_scene;
     reflective_surface surface;
-    std::optional<std::uint8_t> iris_light;
+    std::optional<std::uint32_t> iris_light;
     std::optional<int> iris_water_material;
 };
 
@@ -3137,17 +3211,47 @@ inline bool is_water( reflective_surface surface )
     return surface == reflective_surface::water_shallow || surface == reflective_surface::water_deep;
 }
 
-inline std::uint8_t iris_light_at( const std::array<float, 4> &point, const std::array<float, 3> &anchor,
-                                   const tripoint_abs_ms &origin,
+inline tripoint_abs_ms iris_light_cell( const std::array<float, 4> &point,
+                                        const std::array<float, 3> &anchor, const tripoint_abs_ms &origin )
+{
+    return origin + tripoint_rel_ms( static_cast<int>( std::floor( point[0] + anchor[0] ) ),
+                                    static_cast<int>( std::floor( point[2] + anchor[2] ) ),
+                                    static_cast<int>( std::lround( ( point[1] + anchor[1] ) / fp3d_camera::floor_height ) ) );
+}
+
+inline std::uint8_t iris_light_at( const tripoint_abs_ms &position,
                                    const fp3d_iris::block_light_levels &block,
                                    const fp3d_iris::block_light_levels &sky )
 {
-    const auto position = origin + tripoint_rel_ms(
-                              static_cast<int>( std::floor( point[0] + anchor[0] ) ),
-                              static_cast<int>( std::floor( point[2] + anchor[2] ) ),
-                              static_cast<int>( std::lround( ( point[1] + anchor[1] ) / fp3d_camera::floor_height ) ) );
     return static_cast<std::uint8_t>( fp3d_iris::light_level_at( block, position ) |
                                      ( fp3d_iris::light_level_at( sky, position ) << 4 ) );
+}
+
+inline std::uint32_t iris_water_corner_lights( const tripoint_abs_ms &center,
+        const fp3d_iris::block_light_levels &block, const fp3d_iris::block_light_levels &sky )
+{
+    std::array<std::array<std::uint8_t, 3>, 3> cells;
+    for( int y = 0; y < 3; ++y ) {
+        for( int x = 0; x < 3; ++x ) {
+            cells[y][x] = iris_light_at( center + tripoint_rel_ms( x - 1, y - 1, 0 ), block, sky );
+        }
+    }
+    // Each physical corner shares the same four samples across adjacent tiles.
+    // The four bytes follow the water quad's local UV corner order.
+    std::uint32_t packed = 0;
+    for( unsigned corner = 0; corner < 4; ++corner ) {
+        const unsigned x = corner % 2;
+        const unsigned y = corner / 2;
+        unsigned block_sum = 0;
+        unsigned sky_sum = 0;
+        for( const auto light : { cells[y][x], cells[y][x + 1], cells[y + 1][x], cells[y + 1][x + 1] } ) {
+            block_sum += light & 15;
+            sky_sum += light >> 4;
+        }
+        const auto light = ( ( block_sum + 2 ) / 4 ) | ( ( ( sky_sum + 2 ) / 4 ) << 4 );
+        packed |= light << ( 8 * corner );
+    }
+    return packed;
 }
 
 inline void assign_iris_water_lights( prepared_world &world, const tripoint_abs_ms &origin,
@@ -3172,7 +3276,8 @@ inline void assign_iris_water_lights( prepared_world &world, const tripoint_abs_
         const auto anchor = draw.resident ? world.resident_to_scene : std::array<float, 3>{};
         entry.iris_lights.reserve( draw.instance_count );
         for( size_t index = begin; index < begin + draw.instance_count; ++index ) {
-            entry.iris_lights.push_back( iris_light_at( stream[index].offset, anchor, origin, block, sky ) );
+            const auto cell = iris_light_cell( stream[index].offset, anchor, origin );
+            entry.iris_lights.push_back( iris_water_corner_lights( cell, block, sky ) );
         }
     }
 }
@@ -3203,7 +3308,8 @@ inline void assign_iris_terrain_lights( prepared_world &world, const tripoint_ab
         lights.resize( std::max( lights.size(), end ) );
         const auto anchor = draw.resident ? world.resident_to_scene : std::array<float, 3>{};
         for( size_t i = first; i < end; ++i ) {
-            lights[i] = iris_light_at( instances[i - prefix].offset, anchor, origin, block, sky );
+            const auto cell = iris_light_cell( instances[i - prefix].offset, anchor, origin );
+            lights[i] = iris_light_at( cell, block, sky );
         }
     }
 }
@@ -3382,12 +3488,17 @@ inline water_draw_binding bind_iris_shadow_draws( const prepared_world &world,
         fp3d_iris::uniform_values frame, fp3d_iris::graphics_stage &stage,
         const fp3d_iris::scene_post &post, std::string_view name, int water_material )
 {
-    const auto append = [&]( const batch &draw ) -> water_draw_binding {
+    const auto append = [&]( const batch &draw, iris_caster caster ) -> water_draw_binding {
         const auto anchor = draw.resident ? meshes.resident_to_scene : std::array<float, 3>{};
         frame["cata_iris_anchor"] = std::vector<float>( anchor.begin(), anchor.end() );
         frame["cata_iris_material"] = std::vector<float>{
             static_cast<float>( draw.iris_terrain_material.value_or( -1 ) )
         };
+        const std::int32_t render_stage = caster == iris_caster::water ? 15 :
+                                          caster == iris_caster::terrain ? ( draw.iris_terrain_solid ? 8 : 10 ) :
+                                          caster == iris_caster::entity ? 11 :
+                                          caster == iris_caster::block ? 12 : 0;
+        frame["renderStage"] = std::vector<std::int32_t>{ render_stage };
         frame["cata_iris_lightmap"] = std::vector<float>{ 0.f, 0.f };
         auto packed = fp3d_iris::pack_frame_uniforms( vertex, frame );
         if( !packed.error.empty() || !packed.missing.empty() ) {
@@ -3403,20 +3514,23 @@ inline water_draw_binding bind_iris_shadow_draws( const prepared_world &world,
     for( size_t i = first; i < end; ++i ) {
         const auto &draw = world.batches[i];
         const auto caster = draw.iris_terrain_material ? iris_caster::terrain : draw.shadow_caster;
-        if( draw.iris_water || post.shadow_program( translucent, caster, draw.iris_terrain_solid ) != name ) {
+        using geometry = model_key::shore_geometry;
+        if( draw.iris_water || draw.shore == geometry::native_fill || draw.shore == geometry::iris_bed ||
+            !shore_geometry_visible( draw.shore, post.uses_water() ) ||
+            post.shadow_program( translucent, caster, draw.iris_terrain_solid ) != name ) {
             continue;
         }
-        auto result = append( draw );
+        auto result = append( draw, caster );
         if( !result.error.empty() || !result.missing.empty() ) {
             return result;
         }
     }
     if( translucent && post.shadow_program( true, iris_caster::water ) == name ) {
         for( const auto &entry : world.reflective_batches ) {
-            if( is_water( entry.surface ) ) {
+            if( is_water( entry.surface ) && ( entry.iris_water_material || water_material != -1 ) ) {
                 auto water = entry.draws;
                 water.iris_terrain_material = entry.iris_water_material.value_or( water_material );
-                auto result = append( water );
+                auto result = append( water, iris_caster::water );
                 if( !result.error.empty() || !result.missing.empty() ) {
                     return result;
                 }
@@ -3438,7 +3552,8 @@ inline water_draw_binding bind_iris_water_draws( const prepared_world &world,
         return {};
     }
     if( !vertex.error.empty() || vertex.stage != "vert" ||
-        !vertex.uniforms.count( "cata_iris_anchor" ) || !vertex.uniforms.count( "cata_iris_lightmap" ) ||
+        !vertex.uniforms.count( "cata_iris_anchor" ) ||
+        ( !vertex.uniforms.count( "cata_iris_water_lights" ) && !vertex.uniforms.count( "cata_iris_lightmap" ) ) ||
         !vertex.uniforms.count( "cata_iris_material" ) ) {
         return { {}, "Missing Iris native water vertex layout" };
     }
@@ -3446,7 +3561,7 @@ inline water_draw_binding bind_iris_water_draws( const prepared_world &world,
     semantic_water.shader_id = "minecraft:water";
     semantic_water.surface = fp3d_iris::material_surface::water;
     const auto material = materials.resolve( semantic_water );
-    if( !material ) {
+    if( !materials.has_selector( semantic_water.shader_id ) ) {
         return { {}, "Iris shader pack does not map minecraft:water" };
     }
     std::vector<fp3d_gpu::indexed_draw> draws;
@@ -3454,14 +3569,22 @@ inline water_draw_binding bind_iris_water_draws( const prepared_world &world,
     draws.reserve( water.size() );
     constants.reserve( water.size() );
     water_draw_binding result;
+    const auto light_level = []( float value ) {
+        return static_cast<std::uint32_t>( std::round( std::clamp( value / 16.f, 0.f, 15.f ) ) );
+    };
+    const auto fallback = light_level( lightmap[0] ) | ( light_level( lightmap[1] ) << 4 );
+    frame["cata_iris_lightmap"] = std::vector<float>( lightmap.begin(), lightmap.end() );
     for( const auto &batch : water ) {
+        const auto material_id = batch.iris_water_material ? batch.iris_water_material : material;
+        if( !material_id ) {
+            continue;
+        }
         frame["cata_iris_material"] = std::vector<float>{
-            static_cast<float>( batch.iris_water_material.value_or( *material ) )
+            static_cast<float>( *material_id )
         };
-        frame["cata_iris_lightmap"] = batch.iris_light ?
-                                     std::vector<float>{ ( *batch.iris_light & 15 ) * 16.f,
-                                         ( *batch.iris_light >> 4 ) * 16.f } :
-                                     std::vector<float>( lightmap.begin(), lightmap.end() );
+        frame["cata_iris_water_lights"] = std::vector<std::uint32_t>{
+            batch.iris_light.value_or( fallback * 0x01010101u )
+        };
         frame["cata_iris_anchor"] = std::vector<float>( batch.anchor_to_scene.begin(), batch.anchor_to_scene.end() );
         auto packed = fp3d_iris::pack_frame_uniforms( vertex, frame );
         if( !packed.error.empty() ) {
@@ -3496,7 +3619,8 @@ inline water_draw_binding bind_iris_opaque_draws( const prepared_world &world,
     const bool model = fp3d_shaderpacks::is_iris_model_program( name );
     for( size_t index = 0; index < world.opaque_batches; ++index ) {
         const auto &draw = world.batches[index];
-        if( iris_opaque_program( draw, post ) != name ) {
+        if( !shore_geometry_visible( draw.shore, post.uses_water() ) ||
+            iris_opaque_program( draw, post ) != name ) {
             continue;
         }
         const auto anchor = draw.resident ? meshes.resident_to_scene : std::array<float, 3>{};
@@ -3536,12 +3660,35 @@ inline water_draw_binding bind_iris_opaque_draws( const prepared_world &world,
     return {};
 }
 
+inline water_draw_binding bind_iris_weather_draws( const prepared_world &world,
+        const world_meshes &meshes, const fp3d_iris::shader_layout &vertex,
+        fp3d_iris::uniform_values values, fp3d_iris::graphics_stage &stage )
+{
+    for( Uint32 index = world.badge_end; index < world.blend_end; ++index ) {
+        const auto &draw = world.batches[index];
+        if( draw.iris_weather ) {
+            stage.draws.push_back( meshes.indexed_draw_for( draw ) );
+        }
+    }
+    if( stage.draws.empty() ) {
+        return {};
+    }
+    values["cata_iris_anchor"] = std::vector<float>{ 0.f, 0.f, 0.f };
+    values["cata_iris_lightmap"] = std::vector<float>{ 240.f, 240.f };
+    values["cata_iris_material"] = std::vector<float>{ -1.f };
+    auto packed = fp3d_iris::pack_frame_uniforms( vertex, values );
+    if( !packed.bytes.empty() ) {
+        stage.draw_vertex_constants.assign( stage.draws.size(), packed.bytes );
+    }
+    return { std::move( packed.missing ), std::move( packed.error ) };
+}
+
 inline bool record_shadow( SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *depth_texture,
                            const fp3d_gpu_camera_math::matrix4 &clip_from_world,
                            const prepared_world &world, SDL_GPUTexture *atlas,
                            const fp3d_gpu::textured_pipeline &pipeline,
                            const world_meshes &meshes, SDL_GPUBuffer *instances,
-                           SDL_GPUBuffer *commands, bool point_atlas = false )
+                           SDL_GPUBuffer *commands, bool point_atlas = false, bool iris_water = false )
 {
     SDL_GPUDepthStencilTargetInfo depth{};
     depth.texture = depth_texture;
@@ -3564,8 +3711,25 @@ inline bool record_shadow( SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *depth_text
             SDL_SetGPUViewport( pass, &area );
         }
         const auto &matrix = point_atlas ? world.point_faces[face] : clip_from_world;
-        drawn = pipeline.bind( cmd, pass, atlas, matrix, instances ) &&
-                meshes.draw_indirect( cmd, pass, commands, world.batches, 0, world.opaque_batches, matrix );
+        drawn = pipeline.bind( cmd, pass, atlas, matrix, instances );
+        const auto draw_range = [&]( size_t first, size_t count ) {
+            return meshes.draw_indirect( cmd, pass, commands, world.batches, first, count, matrix );
+        };
+        if( drawn && world.has_iris_shore_geometry ) {
+            const auto visible = [&]( const batch &entry ) {
+                using geometry = model_key::shore_geometry;
+                return entry.shore == geometry::native_fill || entry.shore == geometry::iris_bed ||
+                       shore_geometry_visible( entry.shore, iris_water );
+            };
+            const auto end = world.batches.begin() + world.opaque_batches;
+            for( auto first = std::find_if( world.batches.begin(), end, visible ); drawn && first != end; ) {
+                const auto next = std::find_if_not( first, end, visible );
+                drawn = draw_range( first - world.batches.begin(), next - first );
+                first = std::find_if( next, end, visible );
+            }
+        } else if( drawn ) {
+            drawn = draw_range( 0, world.opaque_batches );
+        }
         for( const auto &structure : world.open_structure_shadows ) {
             if( !drawn ) {
                 break;
@@ -3583,6 +3747,7 @@ struct world_pass_targets {
     SDL_GPUTexture *depth = nullptr;
     SDL_GPUTexture *water_depth = nullptr;
     const fp3d_gpu::textured_pipeline *behind_water = nullptr;
+    bool replace_weather = false;
 };
 
 inline bool initialize_behind_water( SDL_GPUDevice *device, fp3d_gpu::textured_pipeline &pipeline,
@@ -3672,11 +3837,14 @@ inline bool record_world( SDL_GPUCommandBuffer *cmd, fp3d_gpu::scene_target &tar
             const auto &pipeline = resume.behind_water ? *resume.behind_water : pipelines[i];
             drawn = pipeline.bind( cmd, pass, atlas, world.camera, instances,
                                    world.base_light, atmosphere, maps, pbr_atlas, resume.water_depth );
-            if( drawn && ( iris_scene || iris_terrain ) && opaque ) {
+            if( drawn && ( ( opaque && ( iris_scene || iris_terrain || world.has_iris_shore_geometry ) ) ||
+                          ( i == blend_pass && resume.replace_weather ) ) ) {
                 const auto end = world.batches.begin() + boundaries[i + 1];
                 auto begin = world.batches.begin() + first;
                 const auto replaced = [&]( const batch &entry ) {
-                    return ( iris_scene && entry.iris_water ) ||
+                    return ( resume.replace_weather && entry.iris_weather ) ||
+                           ( iris_scene && entry.iris_water ) ||
+                           !shore_geometry_visible( entry.shore, iris_scene != nullptr ) ||
                            ( iris_terrain && !iris_opaque_program( entry, *iris_terrain ).empty() );
                 };
                 while( drawn && begin != end ) {
@@ -4202,6 +4370,7 @@ class live_world
                 SDL_ClearError();
                 iris_post_ready = iris_post_.update( device_, *compiled );
                 if( !iris_post_ready && *SDL_GetError() ) {
+                    fp3d_shaderpacks::report_iris_gpu_frame( compiled->revision, false, SDL_GetError() );
                     SDL_LogWarn( SDL_LOG_CATEGORY_RENDER, "Iris native fallback: %s", SDL_GetError() );
                 }
             }
@@ -4290,7 +4459,8 @@ class live_world
             const auto record_map = [&]( SDL_GPUTexture *depth,
                                          const fp3d_gpu_camera_math::matrix4 &matrix, bool point = false ) {
                 return !depth || record_shadow( cmd, depth, matrix, world, atlas, shadow_caster_,
-                                                meshes, initial_instances, slot.commands.get(), point );
+                                                meshes, initial_instances, slot.commands.get(), point,
+                                                iris || ( iris_post_ready && iris_post_.uses_water() ) );
             };
             const auto &sun_matrix = maps.far_sun ? world.atmosphere.sun_clip_from_world :
                                      world.single_sun_clip_from_world;
@@ -4388,9 +4558,18 @@ class live_world
                 return iris_camera_uniforms( world.camera, fp3d_camera::near_clip, fp3d_camera::far_clip );
             };
             const bool iris_water = iris_post_ready && iris_post_.uses_water();
+            const bool sample_iris_water = iris_water && fp3d_regression::iris_water_qa_sampling();
+            const bool sample_water_depth = sample_iris_water && fp3d_regression::iris_water_qa_depth_requested();
+            const auto release_depth_readback = [this]( SDL_GPUTransferBuffer *buffer ) {
+                SDL_ReleaseGPUTransferBuffer( device_, buffer );
+            };
+            std::unique_ptr<SDL_GPUTransferBuffer, decltype( release_depth_readback )> water_depth_readback(
+                nullptr, release_depth_readback );
+            unsigned iris_water_instances = 0;
             const bool iris_terrain = iris_post_ready && iris_post_.uses_opaque_geometry();
             const bool iris_shadow = iris_post_ready && iris_post_.uses_shadow();
-            if( iris_water || iris_terrain || iris_shadow ) {
+            const bool iris_weather = iris_post_ready && iris_post_.uses_weather();
+            if( iris_water || iris_terrain || iris_shadow || iris_weather ) {
                 SDL_ClearError();
                 const auto &rules = iris_post_.properties().materials;
                 const auto block = rules.find( "block.properties" );
@@ -4406,13 +4585,20 @@ class live_world
                     if( !bound.missing.empty() ) {
                         return SDL_SetError( "Unbound Iris water constant: %s", bound.missing.front().c_str() );
                     }
+                    if( sample_iris_water ) {
+                        for( const auto &draw : stage.draws ) {
+                            iris_water_instances += draw.instance_count;
+                        }
+                    }
                     return true;
                 };
                 const auto bind_opaque = [&]( std::string_view name, const fp3d_iris::shader_layout &layout,
                 const fp3d_iris::shader_layout &fragment, const fp3d_iris::uniform_values &values,
                 fp3d_iris::graphics_stage &stage ) {
-                    const auto bound = bind_iris_opaque_draws( world, meshes, layout, fragment, values, stage,
-                                       terrain_lights, iris_post_, name );
+                    const auto bound = name == "gbuffers_weather" ?
+                                       bind_iris_weather_draws( world, meshes, layout, values, stage ) :
+                                       bind_iris_opaque_draws( world, meshes, layout, fragment, values, stage,
+                                               terrain_lights, iris_post_, name );
                     if( !bound.error.empty() ) {
                         return SDL_SetError( "%s", bound.error.c_str() );
                     }
@@ -4447,7 +4633,8 @@ class live_world
                         return true;
                     }
                     const auto *pipelines = iris_overlay_pipelines( format );
-                    return pipelines && capture( nullptr, false, { color, depth }, nullptr, pipelines );
+                    return pipelines && capture( nullptr, false, { color, depth, nullptr, nullptr, iris_weather },
+                                                 nullptr, pipelines );
                 };
                 fp3d_iris::scene_post::water_background background;
                 if( world.blend_end > world.badge_end ) {
@@ -4455,7 +4642,7 @@ class live_world
                     SDL_GPUTexture *water_depth, SDL_GPUTextureFormat format ) {
                         auto &pipeline = behind_water_[format];
                         return initialize_behind_water( device_, pipeline, format ) &&
-                               capture( nullptr, false, { color, opaque_depth, water_depth, &pipeline } );
+                               capture( nullptr, false, { color, opaque_depth, water_depth, &pipeline, iris_weather } );
                     };
                 }
                 auto values = scene_uniforms();
@@ -4469,11 +4656,56 @@ class live_world
                     values.merge( iris_shadow_uniforms( fp3d_gpu_camera_math::sun_shadow_clip_from_world(
                                       sun, world.iris_shadow_anchor, 96.f, iris_post_.shadow_resolution() ) ) );
                 }
-                iris_drawn = capture( iris_water ? &scene : nullptr, iris_water || iris_terrain, {},
+                fp3d_iris::scene_post::stage_observer observe_water_depth;
+                if( sample_water_depth ) {
+                    observe_water_depth = [&]( const fp3d_iris::graph_pass &pass,
+                    const fp3d_iris::pack_graph_images &images ) {
+                        if( pass.program != "gbuffers_water" ) {
+                            return true;
+                        }
+                        const auto opaque = std::find_if( pass.reads.begin(), pass.reads.end(), []( const std::string &name ) {
+                            return name.compare( 0, 10, "depthtex1:" ) == 0;
+                        } );
+                        const std::array<std::string, 3> planes{ pass.depth_load,
+                            opaque == pass.reads.end() ? pass.depth_load : *opaque, pass.depth_write
+                        };
+                        for( const auto &name : planes ) {
+                            const auto spec = images.specs.find( name );
+                            if( spec == images.specs.end() || spec->second.format != SDL_GPU_TEXTUREFORMAT_D32_FLOAT ||
+                                spec->second.width != world.width || spec->second.height != world.height ) {
+                                return true;
+                            }
+                        }
+                        const Uint32 bytes = world.width * world.height * sizeof( float );
+                        const SDL_GPUTransferBufferCreateInfo info{ SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD, 3 * bytes, 0 };
+                        water_depth_readback.reset( SDL_CreateGPUTransferBuffer( device_, &info ) );
+                        if( !water_depth_readback ) {
+                            return true;
+                        }
+                        auto *copy = SDL_BeginGPUCopyPass( cmd );
+                        if( !copy ) {
+                            water_depth_readback.reset();
+                            return true;
+                        }
+                        for( Uint32 i = 0; i < planes.size(); ++i ) {
+                            SDL_GPUTextureRegion region{};
+                            region.texture = images.textures.images().at( planes[i] );
+                            region.w = world.width;
+                            region.h = world.height;
+                            region.d = 1;
+                            const SDL_GPUTextureTransferInfo transfer{ water_depth_readback.get(), i * bytes,
+                                                                       region.w, region.h };
+                            SDL_DownloadFromGPUTexture( copy, &region, &transfer );
+                        }
+                        SDL_EndGPUCopyPass( copy );
+                        return true;
+                    };
+                }
+                iris_drawn = capture( iris_water ? &scene : nullptr, iris_water || iris_terrain || iris_weather, {},
                                       iris_terrain ? &iris_post_ : nullptr ) &&
                              iris_post_.record( cmd, slot.target, slot.iris_post, shader_time, std::move( values ),
                                      world_atlas, bind_water, overlays, background, bind_opaque, bind_shadow,
-                                     previous_iris, retain_render_history );
+                                     previous_iris, retain_render_history, observe_water_depth );
                 report_iris_post( iris_drawn );
             }
             if( ( !iris_drawn && !capture( nullptr ) ) ||
@@ -4485,7 +4717,7 @@ class live_world
                 SDL_CancelGPUCommandBuffer( cmd );
                 return result::failed;
             }
-            if( iris_post_ready && !iris_water && !iris_terrain && !iris_shadow ) {
+            if( iris_post_ready && !iris_water && !iris_terrain && !iris_shadow && !iris_weather ) {
                 SDL_ClearError();
                 iris_drawn = iris_post_.record( cmd, slot.target, slot.iris_post, shader_time, scene_uniforms(),
                                                {}, {}, {}, {}, {}, {}, previous_iris, retain_render_history );
@@ -4506,8 +4738,19 @@ class live_world
                 SDL_ReleaseGPUFence( device_, fence_ );
             }
             fence_ = submitted;
+            if( compiled && iris_post_ready ) {
+                fp3d_shaderpacks::report_iris_gpu_frame( compiled->revision, iris_drawn, iris_post_error_ );
+            }
             if( iris_drawn && iris_frame ) {
                 iris_history_.presented( *iris_frame );
+                if( sample_iris_water ) {
+                    if( sample_water_depth && iris_water_instances ) {
+                        fp3d_regression::iris_water_qa_save_depth( device_, submitted, water_depth_readback.get(),
+                                world.width, world.height );
+                    }
+                    fp3d_regression::iris_water_qa_submitted( source->scene, iris_frame->current.eye_in_water,
+                            iris_water_instances, source->camera.eye.height );
+                }
             } else {
                 iris_history_.reset();
                 slot.iris_post.uniform_time.reset();

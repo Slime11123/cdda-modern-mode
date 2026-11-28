@@ -39,6 +39,7 @@ class material_id_map
     public:
         explicit material_id_map( const std::vector<material_rule> &rules );
         std::optional<int> resolve( const virtual_material &material ) const;
+        bool has_selector( const std::string &id ) const;
         size_t unsupported_selectors() const;
 
     private:

@@ -23,6 +23,39 @@ float horizontal_tangent()
     return std::tan( horizontal_fov_degrees * radians / 2 );
 }
 
+void view_transition::start( const pose &from, unsigned now )
+{
+    source = from;
+    started = now;
+    running = true;
+}
+
+bool view_transition::active( unsigned now ) const
+{
+    return running && now - started < duration;
+}
+
+pose view_transition::sample( const pose &target, unsigned now, float origin_x,
+                              float origin_y ) const
+{
+    if( !active( now ) ) { return target; }
+    const float t = ( now - started ) / static_cast<float>( duration );
+    const float blend = t * t * ( 3.f - 2.f * t );
+    const auto mix = [blend]( float from, float to ) {
+        return from + ( to - from ) * blend;
+    };
+    return { source.yaw + std::remainder( target.yaw - source.yaw, 360.f ) * blend,
+             mix( source.pitch, target.pitch ),
+             { mix( source.eye.x + origin_x, target.eye.x ),
+               mix( source.eye.y + origin_y, target.eye.y ),
+               mix( source.eye.height, target.eye.height ) } };
+}
+
+void view_transition::reset()
+{
+    running = false;
+}
+
 std::optional<std::array<float, 2>> pointer_floor( const pose &camera, float aspect,
         float ndc_x, float ndc_y, float height )
 {

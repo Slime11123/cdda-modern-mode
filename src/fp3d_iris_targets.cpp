@@ -151,7 +151,7 @@ pack_fullscreen_graph build_pack_fullscreen_graph(
     const std::vector<pack_fullscreen_program> &programs, const std::string &final_image,
     const pack_buffer_flips &flips, const std::vector<std::string> &initial_alternates,
     const std::map<std::string, graph_viewport> &viewports, const std::set<std::string> &clearable,
-    const std::set<std::string> &persistent )
+    const std::set<std::string> &persistent, const std::set<std::string> &persistent_storage )
 {
     struct buffer_versions {
         std::string current;
@@ -178,21 +178,24 @@ pack_fullscreen_graph build_pack_fullscreen_graph(
         result.external.push_back( buffer->second.alternate );
     }
     const auto ensure_persistent = [&]( const std::string &image ) {
-        if( persistent.count( image ) && versions.count( image ) == 0 ) {
+        const bool storage = persistent_storage.count( image ) != 0;
+        if( ( persistent.count( image ) || storage ) && versions.count( image ) == 0 ) {
             auto &buffer = versions[image];
             buffer.current = versioned( image, 0 );
-            buffer.alternate = image + ":alt";
             result.external.push_back( buffer.current );
-            result.external.push_back( buffer.alternate );
             result.history.emplace( buffer.current, "" );
-            result.history.emplace( buffer.alternate, "" );
+            if( !storage ) {
+                buffer.alternate = image + ":alt";
+                result.external.push_back( buffer.alternate );
+                result.history.emplace( buffer.alternate, "" );
+            }
         }
     };
     for( const auto &program : programs ) {
-        if( program.kind == pass_kind::compute ||
-            ( program.kind == pass_kind::geometry &&
-              ( flips.count( program.name ) || viewports.count( program.name ) ) ) ) {
-            return { {}, {}, {}, program.name + " has unsupported graphics stage options" };
+        const bool compute = program.kind == pass_kind::compute;
+        if( ( compute || program.kind == pass_kind::geometry ) &&
+            ( ( !compute && flips.count( program.name ) ) || viewports.count( program.name ) ) ) {
+            return { {}, {}, {}, program.name + " has unsupported stage options" };
         }
         auto targets = read_render_targets( program.preprocessed_fragment, target_source::preprocessed );
         if( !targets.error.empty() ) {
@@ -201,11 +204,13 @@ pack_fullscreen_graph build_pack_fullscreen_graph(
         const bool display = targets.slots.empty() && program.name == "final" &&
                              program.bank == color_buffer_bank::scene && program.kind == pass_kind::fullscreen;
         if( targets.slots.empty() && !display &&
+            !( compute && ( !program.storage_outputs.empty() || program.writes_storage_buffers ) ) &&
             !( program.kind == pass_kind::geometry && !program.depth_buffer.empty() ) ) {
             return { {}, {}, {}, program.name + " requires an explicit color target layout" };
         }
         graph_pass pass{ program.name, {}, {} };
         pass.kind = program.kind;
+        pass.writes_storage_buffers = program.writes_storage_buffers;
         if( program.needs_native_color ) {
             const auto color = versions.find( "colortex0" );
             if( color == versions.end() || color->second.current.empty() ) {
@@ -237,6 +242,25 @@ pack_fullscreen_graph build_pack_fullscreen_graph(
                 }
                 sampled.second->push_back( version );
             }
+        }
+        if( compute ) {
+            for( const auto &[image, read_write] : program.storage_outputs ) {
+                ensure_persistent( image );
+                auto &buffer = versions[image];
+                if( buffer.current.empty() ) {
+                    buffer.current = versioned( image, 0 );
+                    result.external.push_back( buffer.current );
+                }
+                auto write = versioned( image, ++buffer.writes );
+                pass.color_loads.emplace( write, buffer.current );
+                if( read_write ) {
+                    pass.read_write_images.insert( write );
+                }
+                buffer.current = std::move( write );
+                pass.writes.push_back( buffer.current );
+            }
+            result.passes.push_back( std::move( pass ) );
+            continue;
         }
         const auto overrides = flips.find( program.name );
         const auto &stage_flips = overrides == flips.end() ? no_flips : overrides->second;

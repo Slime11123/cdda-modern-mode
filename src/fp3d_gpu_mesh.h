@@ -65,6 +65,8 @@ class indexed_mesh
                 return false;
             }
             count_ = static_cast<Uint32>( indices.size() );
+            vertex_bytes_ = vb;
+            vertex_stride_ = stride;
             return true;
         }
 
@@ -99,6 +101,16 @@ class indexed_mesh
 
         Uint32 index_count() const {
             return count_;
+        }
+
+        SDL_GPUBuffer *vertex_buffer() const {
+            return vertices_.get();
+        }
+        SDL_GPUBuffer *index_buffer() const {
+            return indices_.get();
+        }
+        Uint32 native_vertex_bytes() const {
+            return vertex_stride_ == sizeof( fp3d_geometry::vertex ) ? vertex_bytes_ : 0;
         }
 
         bool can_draw_range( Uint32 first, Uint32 count, Uint32 instances ) const {
@@ -159,6 +171,8 @@ class indexed_mesh
         upload_buffer vertices_;
         upload_buffer indices_;
         Uint32 count_ = 0;
+        Uint32 vertex_bytes_ = 0;
+        size_t vertex_stride_ = 0;
         bool uploaded_ = false;
         bool retained_ = false;
 };
