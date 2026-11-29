@@ -43,7 +43,7 @@ std::optional<kind> catalog_kind( const std::string &id )
         { "f_ball_mach", kind::udp_ball_machine },
         { "f_bandsaw", kind::udp_vertical_bandsaw },
         { "f_barber_chair", kind::udp_chair },
-        { "f_barricade_road", kind::udp_barricade },
+        { "f_barricade_road", kind::road_barricade },
         { "f_beaded_door", kind::udp_gate },
         { "f_beaded_door_o", kind::udp_gate },
         { "f_bellows", kind::udp_bellows },
@@ -679,6 +679,19 @@ const std::vector<part> *catalog_parts( kind shape )
                 { .224f, 0.f, .78f, .88f, .35f, .41f, false, false, false, false, .60f, -55.f },
                 { 0.f, -.37f, .90f, .045f, .035f, .075f },
                 { 0.f, .37f, .90f, .045f, .035f, .075f },
+            };
+            return &geometry;
+        }
+        case kind::road_barricade: {
+            static const std::vector<part> geometry{
+                // The three reflective planks span the posts with open gaps.
+                { 0.f, .041f, .98f, .074f, .94f, 1.08f },
+                { 0.f, .041f, .98f, .074f, .67f, .81f },
+                { 0.f, .041f, .98f, .074f, .40f, .54f },
+                { -.425f, -.045f, .083f, .104f, .07f, 1.15f },
+                { .425f, -.045f, .083f, .104f, .07f, 1.15f },
+                { -.425f, -.035f, .14f, .60f, 0.f, .07f },
+                { .425f, -.035f, .14f, .60f, 0.f, .07f },
             };
             return &geometry;
         }

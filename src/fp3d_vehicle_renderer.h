@@ -61,18 +61,33 @@ struct vehicle_view {
 
 // Pure data operations are testable without GL and independently of pose.
 std::uint64_t topology_signature( const vehicle_view &vehicle );
+bool is_rolling_trash_can( const vehicle_view &vehicle );
+namespace rolling_bin
+{
+constexpr float body_bottom = .14f;
+constexpr float lid_width = .60f;
+constexpr float lid_top = 1.025f;
+constexpr float wheel_x = -.21f;
+constexpr float wheel_z = .295f;
+constexpr float wheel_scale = .32f;
+} // namespace rolling_bin
 // World-space geometry from the native-visible snapshot for the GPU migration.
 struct gpu_vehicle_counts {
     unsigned wheels = 0;
     unsigned modular_parts = 0;
     unsigned connected_shells = 0;
 };
+struct gpu_vehicle_draw_group {
+    std::size_t first_range;
+    tripoint_abs_ms origin;
+};
 gpu_vehicle_counts append_gpu_vehicle_geometry( const fp3d_snapshot::scene_snapshot &scene,
                             const fp3d_camera::pose &pose,
                             const fp3d_gpu_camera_math::matrix4 &projection, int width, int height,
                             fp3d_geometry::mesh &mesh,
                             std::vector<fp3d_geometry::draw_range> &ranges,
-                            const tripoint_abs_ms *highlighted_cargo = nullptr );
+                            const tripoint_abs_ms *highlighted_cargo = nullptr,
+                            std::vector<gpu_vehicle_draw_group> *groups = nullptr );
 unsigned append_gpu_vehicle_glass( const fp3d_snapshot::scene_snapshot &scene,
                                    const fp3d_camera::frustum &view, fp3d_camera::offset camera,
                                    fp3d_geometry::mesh &mesh,

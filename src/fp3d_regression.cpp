@@ -11,6 +11,7 @@
 #include <map>
 #include <memory>
 #include <numeric>
+#include <optional>
 #include <vector>
 #include <cstring>
 #include <string>
@@ -22,6 +23,7 @@
 #include "debug.h"
 #include "fp3d_compositor.h"
 #include "fp3d_materials.h"
+#include "fp3d_shaderpacks.h"
 #include "fp3d_snapshot.h"
 #include "game.h"
 #include "map.h"
@@ -32,7 +34,9 @@
 #include "rng.h"
 #include "sdl_wrappers.h"
 #include "ui_manager.h"
+#include "weather.h"
 #include "worldfactory.h"
+#include "units.h"
 
 namespace fp3d_regression
 {
@@ -44,11 +48,172 @@ const char *iris_water_qa_directory()
     return directory && *directory ? directory : nullptr;
 }
 
+const char *feature_qa_path()
+{
+    static const char *path = std::getenv( "CDDA_FP3D_IRIS_FEATURE_QA" );
+    return path && *path ? path : nullptr;
+}
+
+bool feature_qa_ready = false;
+bool feature_qa_lights_off = false;
+std::vector<tripoint_abs_ms> feature_qa_lamps;
+bool movement_qa_enabled()
+{
+    static const char *value = std::getenv( "CDDA_FP3D_IRIS_MOVEMENT_QA" );
+    return value && std::strcmp( value, "1" ) == 0;
+}
+
+enum class movement_qa_mode { iris, switch_to_native, native, reload_iris, done };
+movement_qa_mode movement_qa_pass = movement_qa_mode::iris;
+std::optional<tripoint_abs_ms> movement_qa_start;
+std::string movement_qa_pack;
+bool movement_qa_reload_bar_captured = false;
+
+void continue_movement_qa()
+{
+    if( !movement_qa_start || movement_qa_pass == movement_qa_mode::done ||
+        movement_qa_pass == movement_qa_mode::reload_iris || get_avatar().has_destination() ) {
+        return;
+    }
+    auto &you = get_avatar();
+    if( you.pos_abs() != *movement_qa_start ) {
+        movement_qa_pass = movement_qa_mode::done;
+        SDL_LogWarn( SDL_LOG_CATEGORY_RENDER, "Iris movement QA stopped: native walk did not finish its loop" );
+        return;
+    }
+    if( movement_qa_pass == movement_qa_mode::switch_to_native ) {
+        if( !fp3d_shaderpacks::choose( "off" ) ) {
+            movement_qa_pass = movement_qa_mode::done;
+            SDL_LogWarn( SDL_LOG_CATEGORY_RENDER, "Iris movement QA stopped: could not select native GPU" );
+            return;
+        }
+        movement_qa_pass = movement_qa_mode::native;
+        SDL_LogInfo( SDL_LOG_CATEGORY_RENDER, "Iris movement QA switched to native at turn %d",
+                     to_turn<int>( calendar::turn ) );
+    }
+    const auto start = you.pos_bub();
+    const std::array<tripoint_rel_ms, 14> loop{ {
+        { 0, -1, 0 }, { 0, -1, 1 }, { 0, -2, 1 }, { 0, -1, 1 }, { 0, -1, 0 },
+        { 0, 0, 0 }, { 0, 1, 0 }, { 1, 1, 0 }, { 2, 1, 0 }, { 2, 2, 0 },
+        { 1, 2, 0 }, { 0, 2, 0 }, { 0, 1, 0 }, { 0, 0, 0 }
+    } };
+    std::vector<tripoint_bub_ms> route;
+    route.reserve( loop.size() );
+    for( const auto &step : loop ) {
+        route.push_back( start + step );
+    }
+    // Use the same auto-move path as a native destination. Input focus and
+    // synthetic key events cannot affect the identity of each route action.
+    you.set_destination( route );
+}
+
+void setup_feature_qa()
+{
+    if( !feature_qa_path() || feature_qa_ready || !world_generator || !world_generator->active_world ||
+        world_generator->active_world->world_name != "Iris_Feature_QA" ) {
+        return;
+    }
+    auto &you = get_avatar();
+    auto &here = get_map();
+    const auto start = you.pos_bub( here );
+    constexpr int radius = 9;
+    if( !here.inbounds( start + tripoint_rel_ms( -radius, -radius, 0 ) ) ||
+        !here.inbounds( start + tripoint_rel_ms( radius, radius, 1 ) ) ) {
+        SDL_LogWarn( SDL_LOG_CATEGORY_RENDER, "Iris feature QA failed: no room for isolated fixture" );
+        return;
+    }
+    you.cancel_activity();
+    you.clear_destination();
+    g->clear_zombies();
+    fp3d_compositor::restore_view_mode( "first_person" );
+    const auto road = ter_str_id( "t_pavement" ).id();
+    const auto wall = ter_str_id( "t_brick_wall" ).id();
+    const auto roof = ter_str_id( "t_flat_roof" ).id();
+    const auto floor = ter_str_id( "t_floor" ).id();
+    const auto air = ter_str_id( "t_open_air" ).id();
+    const auto empty = furn_str_id( "f_null" ).id();
+    for( int x = -radius; x <= radius; ++x ) {
+        for( int y = -radius; y <= radius; ++y ) {
+            const auto ground = start + tripoint_rel_ms( x, y, 0 );
+            const bool room = x >= -6 && x <= -2 && y >= -6 && y <= -2;
+            const bool exterior_wall = room && ( x == -6 || x == -2 || y == -6 || y == -2 ) &&
+                                       ( x != -3 || y != -2 );
+            here.destroy_vehicle( ground, true );
+            here.i_clear( ground );
+            if( movement_qa_enabled() ) {
+                here.clear_fields( ground );
+                here.remove_trap( ground );
+            }
+            here.furn_set( ground, empty );
+            here.ter_set( ground, exterior_wall ? wall : room ? floor : road );
+            for( int z = 1; ground.z() + z <= OVERMAP_HEIGHT; ++z ) {
+                const auto above = ground + tripoint_rel_ms( 0, 0, z );
+                here.furn_set( above, empty );
+                if( movement_qa_enabled() && z == 1 ) {
+                    here.clear_fields( above );
+                    here.remove_trap( above );
+                }
+                const bool landing = x >= -1 && x <= 1 && y >= -2 && y <= 0;
+                here.ter_set( above, z == 1 && ( room || landing ) ? roof : air );
+            }
+        }
+    }
+    const auto stairs = start + tripoint_rel_ms( 0, -1, 0 );
+    here.ter_set( stairs, ter_str_id( "t_stairs_up" ).id() );
+    here.ter_set( stairs + tripoint_rel_ms::above, ter_str_id( "t_stairs_down" ).id() );
+    here.furn_set( start + tripoint_rel_ms( -1, -3, 0 ), furn_str_id( "f_table" ).id() );
+    here.furn_set( start + tripoint_rel_ms( -2, -1, 0 ), furn_str_id( "f_floor_lamp" ).id() );
+    if( !here.add_vehicle( vproto_id( "car" ), start + tripoint_rel_ms( 4, -4, 0 ),
+                           units::from_degrees( 12 ), 0, 0 ) ) {
+        SDL_LogWarn( SDL_LOG_CATEGORY_RENDER, "Iris feature QA failed: could not place car" );
+        return;
+    }
+    const auto utility = ter_str_id( "t_utility_light" ).id();
+    // Test only the light changes from these marked native definitions.
+    for( int x = 0; x <= 5; ++x ) {
+        for( const int y : { -7, -5, -3 } ) {
+            const auto lamp = start + tripoint_rel_ms( x, y, 0 );
+            here.ter_set( lamp, utility );
+            feature_qa_lamps.push_back( here.get_abs( lamp ) );
+        }
+    }
+    here.build_map_cache( start.z() );
+    here.build_map_cache( start.z() + 1 );
+    here.invalidate_visibility_cache();
+    g->invalidate_main_ui_adaptor();
+    feature_qa_ready = true;
+    if( movement_qa_enabled() ) {
+        movement_qa_start = you.pos_abs();
+        movement_qa_pack = fp3d_shaderpacks::selected();
+    }
+    SDL_LogInfo( SDL_LOG_CATEGORY_RENDER, "Iris feature QA isolated fixture ready, z=%d", start.z() );
+}
+
 // Only the explicitly named disposable QA world can be modified.
-enum class water_qa_step { setup, air, dive, submerged, surface, surfaced, done };
+enum class water_qa_step {
+    setup, air, dive, submerged, surface, surfaced, start_rain, rain, enter_overhead,
+    overhead, switch_pack, disable_pack, native, done
+};
 water_qa_step water_step = water_qa_step::setup;
 bool water_capture_pending = false;
+bool water_second_pack = false;
+std::optional<weather_type_id> water_original_weather;
 Uint64 water_next_action = 0;
+
+const char *iris_water_qa_switch_pack()
+{
+    static const char *pack = std::getenv( "CDDA_FP3D_IRIS_WATER_QA_SWITCH_PACK" );
+    return pack && *pack ? pack : nullptr;
+}
+
+void set_water_qa_weather( const weather_type_id &id )
+{
+    auto &weather = get_weather();
+    weather.weather_override = id;
+    weather.set_nextweather( calendar::turn );
+    get_map().invalidate_visibility_cache();
+    g->invalidate_main_ui_adaptor();
+}
 
 void setup_water_qa()
 {
@@ -100,6 +265,10 @@ void setup_water_qa()
         }
     }
     here.build_map_cache( center.z() );
+    if( iris_water_qa_switch_pack() ) {
+        water_original_weather = get_weather().weather_override;
+        set_water_qa_weather( weather_type_id( "sunny" ) );
+    }
     here.invalidate_visibility_cache();
     g->invalidate_main_ui_adaptor();
     water_step = water_qa_step::air;
@@ -124,6 +293,7 @@ struct frame_sample_state {
     int height = 0;
     bool resized = false;
     size_t unfocused = 0;
+    size_t iris_inactive_presents = 0;
     size_t moving_captures = 0;
     tripoint_abs_ms position;
     time_point turn;
@@ -292,6 +462,8 @@ void action_boundary()
 {
     if( g && !g->new_game ) {
         setup_water_qa();
+        setup_feature_qa();
+        continue_movement_qa();
     }
     if( !world_ready && g && !g->new_game ) {
         world_ready = true;
@@ -302,6 +474,17 @@ void action_boundary()
         }
     }
 }
+
+const char *iris_feature_qa_directory()
+{
+    return feature_qa_ready && !movement_qa_enabled() ? feature_qa_path() : nullptr;
+}
+
+void iris_feature_qa_disable_lights()
+{
+    feature_qa_lights_off = feature_qa_ready;
+}
+
 void action_started()
 {
     if( frame_sampling_requested() && !frame_samples.done ) {
@@ -443,13 +626,22 @@ bool sampling_gpu_buffers()
 
 bool iris_water_qa_sampling()
 {
-    return !water_capture_pending && ( water_step == water_qa_step::air ||
-           water_step == water_qa_step::submerged || water_step == water_qa_step::surfaced );
+    if( water_capture_pending ) {
+        return false;
+    }
+    if( water_step == water_qa_step::air && iris_water_qa_switch_pack() ) {
+        return !water_next_action || SDL_GetTicks() >= water_next_action;
+    }
+    return water_step == water_qa_step::air || water_step == water_qa_step::submerged ||
+           water_step == water_qa_step::surfaced ||
+           ( ( water_step == water_qa_step::overhead || water_step == water_qa_step::rain ) &&
+             SDL_GetTicks() >= water_next_action );
 }
 
 bool iris_water_qa_depth_requested()
 {
-    return water_step == water_qa_step::air && !water_capture_pending &&
+    return water_step == water_qa_step::air && iris_water_qa_sampling() &&
+           ( !iris_water_qa_switch_pack() || water_next_action ) &&
            std::getenv( "CDDA_FP3D_IRIS_WATER_QA_DEPTH" );
 }
 
@@ -466,7 +658,8 @@ void iris_water_qa_save_depth( SDL_GPUDevice *device, SDL_GPUFence *fence,
         return;
     }
     const auto plane_bytes = static_cast<std::streamsize>( width ) * height * sizeof( float );
-    std::ofstream file( std::string( iris_water_qa_directory() ) + "/surface-depth.raw", std::ios::binary );
+    const char *name = water_second_pack ? "switched-surface-depth.raw" : "surface-depth.raw";
+    std::ofstream file( std::string( iris_water_qa_directory() ) + "/" + name, std::ios::binary );
     file.write( bytes, 3 * plane_bytes );
     file.close();
     SDL_UnmapGPUTransferBuffer( device, buffer );
@@ -480,10 +673,24 @@ void iris_water_qa_save_depth( SDL_GPUDevice *device, SDL_GPUFence *fence,
 }
 
 void iris_water_qa_submitted( const fp3d_snapshot::scene_snapshot &scene, int eye_in_water,
-                             unsigned water_instances, float eye_height )
+                             unsigned water_instances, float eye_height, bool overhead,
+                             unsigned weather_quads, bool pack_weather )
 {
-    if( !iris_water_qa_sampling() || !water_instances ||
+    const bool expect_overhead = water_step == water_qa_step::overhead;
+    if( !water_instances || overhead != expect_overhead ||
         ( eye_in_water != ( water_step == water_qa_step::submerged ? 1 : 0 ) ) ) {
+        return;
+    }
+    if( water_step == water_qa_step::rain &&
+        ( !scene.weather.outdoors || scene.weather.particles != fp3d_weather::precipitation::rain ||
+          !weather_quads ) ) {
+        return;
+    }
+    if( !water_next_action && water_step == water_qa_step::air && iris_water_qa_switch_pack() ) {
+        water_next_action = SDL_GetTicks() + 1500;
+        return;
+    }
+    if( !iris_water_qa_sampling() ) {
         return;
     }
     std::map<std::string, unsigned> found;
@@ -496,9 +703,21 @@ void iris_water_qa_submitted( const fp3d_snapshot::scene_snapshot &scene, int ey
     for( const auto &[id, count] : found ) {
         types << ' ' << id << '=' << count;
     }
-    SDL_LogInfo( SDL_LOG_CATEGORY_RENDER, "Iris water QA submitted eye=%d height=%.2f instances=%u at z=%d%s",
-                 eye_in_water, eye_height, water_instances, scene.origin.z(), types.str().c_str() );
+    SDL_LogInfo( SDL_LOG_CATEGORY_RENDER,
+                 "Iris water QA submitted eye=%d height=%.2f instances=%u overhead=%d pack=%s at z=%d turn=%d rain=%d weather_quads=%u pack_weather=%d%s",
+                 eye_in_water, eye_height, water_instances, overhead, fp3d_shaderpacks::selected().c_str(),
+                 scene.origin.z(), to_turn<int>( calendar::turn ),
+                 scene.weather.particles == fp3d_weather::precipitation::rain,
+                 weather_quads, pack_weather && weather_quads > 0, types.str().c_str() );
     water_capture_pending = true;
+}
+
+void iris_water_qa_native_submitted( bool overhead )
+{
+    if( water_step == water_qa_step::native && overhead && !water_capture_pending ) {
+        SDL_LogInfo( SDL_LOG_CATEGORY_RENDER, "Iris water QA submitted native 3D with no shader pack" );
+        water_capture_pending = true;
+    }
 }
 
 void iris_water_qa_capture( SDL_Renderer *renderer )
@@ -506,20 +725,47 @@ void iris_water_qa_capture( SDL_Renderer *renderer )
     if( !water_capture_pending ) {
         return;
     }
-    const char *name = water_step == water_qa_step::air ? "surface" :
-                       water_step == water_qa_step::submerged ? "underwater" : "surfaced";
+    const char *name = water_second_pack ? "switched-surfaced" : "surfaced";
+    switch( water_step ) {
+        case water_qa_step::air:
+            name = water_second_pack ? "switched-surface" : "surface";
+            break;
+        case water_qa_step::submerged:
+            name = water_second_pack ? "switched-underwater" : "underwater";
+            break;
+        case water_qa_step::overhead:
+            name = water_second_pack ? "switched" : "overhead";
+            break;
+        case water_qa_step::rain:
+            name = water_second_pack ? "switched-rain" : "rain";
+            break;
+        case water_qa_step::native:
+            name = "native";
+            break;
+        default:
+            break;
+    }
     const std::string path = std::string( iris_water_qa_directory() ) + "/" + name + ".bmp";
     std::unique_ptr<SDL_Surface, decltype( &SDL_DestroySurface )> pixels(
         SDL_RenderReadPixels( renderer, nullptr ), SDL_DestroySurface );
     if( !pixels || !SDL_SaveBMP( pixels.get(), path.c_str() ) ) {
         SDL_LogWarn( SDL_LOG_CATEGORY_RENDER, "Iris water QA could not save %s: %s", name, SDL_GetError() );
         water_step = water_qa_step::done;
-    } else if( water_step == water_qa_step::surfaced ) {
-        water_step = water_qa_step::done;
-        SDL_LogInfo( SDL_LOG_CATEGORY_RENDER, "Iris water QA saved surface, underwater and resurfaced frames" );
     } else {
-        water_step = water_step == water_qa_step::air ? water_qa_step::dive : water_qa_step::surface;
-        water_next_action = SDL_GetTicks() + 500;
+        if( water_step == water_qa_step::surfaced ) {
+            water_step = iris_water_qa_switch_pack() ? water_qa_step::start_rain : water_qa_step::done;
+            SDL_LogInfo( SDL_LOG_CATEGORY_RENDER, "Iris water QA saved surface, underwater and resurfaced frames" );
+        } else if( water_step == water_qa_step::rain ) {
+            water_step = water_qa_step::enter_overhead;
+        } else if( water_step == water_qa_step::overhead ) {
+            water_step = water_second_pack ? water_qa_step::disable_pack : water_qa_step::switch_pack;
+        } else if( water_step == water_qa_step::native ) {
+            water_step = water_qa_step::done;
+            SDL_LogInfo( SDL_LOG_CATEGORY_RENDER, "Iris water QA saved both pack sequences and native frame" );
+        } else {
+            water_step = water_step == water_qa_step::air ? water_qa_step::dive : water_qa_step::surface;
+            water_next_action = SDL_GetTicks() + 500;
+        }
     }
     water_capture_pending = false;
 }
@@ -541,8 +787,41 @@ void stage_sample( const char *name, double milliseconds )
                                         to_turn<int>( calendar::turn ) } );
     }
 }
+void iris_loading_progress_drawn( SDL_Renderer *renderer, std::size_t completed, std::size_t total )
+{
+    if( movement_qa_pass != movement_qa_mode::reload_iris || movement_qa_reload_bar_captured ||
+        !completed || completed >= total ) {
+        return;
+    }
+    const std::string path = std::string( feature_qa_path() ) + "/iris-hot-load.bmp";
+    SDL_Surface_Ptr pixels( SDL_RenderReadPixels( renderer, nullptr ) );
+    movement_qa_reload_bar_captured = pixels && SDL_SaveBMP( pixels.get(), path.c_str() );
+    if( movement_qa_reload_bar_captured ) {
+        SDL_LogInfo( SDL_LOG_CATEGORY_RENDER, "Iris hot load QA captured progress %zu/%zu", completed, total );
+    }
+}
+
 void presented( SDL_Renderer *renderer )
 {
+    if( movement_qa_pass == movement_qa_mode::reload_iris ) {
+        const auto progress = fp3d_shaderpacks::loading_progress();
+        if( progress.phase == fp3d_shaderpacks::iris_load_phase::failed ) {
+            movement_qa_pass = movement_qa_mode::done;
+            SDL_LogWarn( SDL_LOG_CATEGORY_RENDER, "Iris movement QA stopped: hot load failed: %s",
+                         progress.error.c_str() );
+        } else if( progress.phase == fp3d_shaderpacks::iris_load_phase::ready ) {
+            movement_qa_pass = movement_qa_mode::done;
+            if( movement_qa_reload_bar_captured ) {
+                SDL_LogInfo( SDL_LOG_CATEGORY_RENDER, "Iris movement QA complete" );
+            } else {
+                SDL_LogWarn( SDL_LOG_CATEGORY_RENDER, "Iris movement QA stopped: missing hot load progress frame" );
+            }
+        }
+        return;
+    }
+    if( movement_qa_pass == movement_qa_mode::native && frame_samples.done ) {
+        frame_samples = {};
+    }
     if( !frame_sampling_requested() || frame_samples.done ) {
         return;
     }
@@ -562,17 +841,23 @@ void presented( SDL_Renderer *renderer )
     }
     const Uint64 now = SDL_GetPerformanceCounter();
     const double frequency = SDL_GetPerformanceFrequency();
+    const bool measuring_iris = movement_qa_start && movement_qa_pass == movement_qa_mode::iris;
+    const bool iris_active = measuring_iris && fp3d_shaderpacks::iris_gpu_frame_active();
+    if( measuring_iris && !state.started && !iris_active ) {
+        state.warmup = 0;
+        return;
+    }
     if( !state.warmup ) {
         state.warmup = now;
     }
-    // A fixed native action prefix makes route benchmarks independent of load
-    // time and throughput. Ordinary interactive sampling retains the 2 s warmup.
+    // Wait for both the route prefix and two seconds of active Iris output.
+    // Native runs can start after the fixed action prefix.
     static const unsigned long start_action = []() -> unsigned long {
         const char *value = std::getenv( "CDDA_FP3D_FRAME_START_ACTION" );
         return value ? std::strtoul( value, nullptr, 10 ) : 0;
     }();
-    if( start_action ? state.action < start_action :
-        ( now - state.warmup ) * 1000.0 / frequency < 2000 ) {
+    if( ( start_action && state.action < start_action ) ||
+        ( ( measuring_iris || !start_action ) && ( now - state.warmup ) * 1000.0 / frequency < 2000 ) ) {
         return;
     }
     int width = 0;
@@ -603,6 +888,7 @@ void presented( SDL_Renderer *renderer )
     const double interval = ( now - state.previous ) * 1000.0 / frequency;
     state.intervals.push_back( interval );
     ++state.presents;
+    state.iris_inactive_presents += measuring_iris && !iris_active;
     stage_sample( "present", interval );
     if( interval >= 50 ) {
         DebugLog( D_INFO, D_MAIN ) << "fp3d: FRAME_SELFTEST slow_present, ms=" << interval
@@ -622,6 +908,7 @@ void presented( SDL_Renderer *renderer )
                                << ", average_fps=" << state.intervals.size() * 1000.0 / elapsed
                                << ", width=" << state.width << ", height=" << state.height
                                << ", resized=" << state.resized << ", unfocused_frames=" << state.unfocused
+                               << ", iris_inactive_presents=" << state.iris_inactive_presents
                                << ", moving_captures=" << state.moving_captures
                                << ", first_move_ms=" << state.first_move_ms << ", last_move_ms=" << state.last_move_ms
                                << ", world_elapsed_seconds=" << to_seconds<int>( calendar::turn - state.turn )
@@ -668,7 +955,9 @@ void presented( SDL_Renderer *renderer )
     for( const auto &entry : state.gpu_costs ) {
         log_frame_distribution( ( "gpu_" + entry.first ).c_str(), entry.second );
     }
-    if( const char *path = std::getenv( "CDDA_FP3D_FRAME_REPORT" ) ) {
+    if( const char *report_path = std::getenv( "CDDA_FP3D_FRAME_REPORT" ) ) {
+        const std::string path = std::string( report_path ) +
+                                 ( movement_qa_pass == movement_qa_mode::native ? ".native" : "" );
         std::ofstream report( path );
         report << std::setprecision( 15 ) << "kind,index,milliseconds\n";
         const auto write_samples = [&]( const char *kind, const std::vector<double> &values ) {
@@ -742,19 +1031,91 @@ void presented( SDL_Renderer *renderer )
         DebugLog( D_INFO, D_MAIN ) << "fp3d: FRAME_SELFTEST raw_report=" << path
                                    << ", written=" << !report.fail();
     }
+    if( movement_qa_start && movement_qa_pass == movement_qa_mode::iris ) {
+        movement_qa_pass = movement_qa_mode::switch_to_native;
+    } else if( movement_qa_pass == movement_qa_mode::native ) {
+        get_avatar().clear_destination();
+        if( movement_qa_pack == "off" || !fp3d_shaderpacks::choose( movement_qa_pack ) ) {
+            movement_qa_pass = movement_qa_mode::done;
+            SDL_LogWarn( SDL_LOG_CATEGORY_RENDER, "Iris movement QA stopped: could not hot load shader pack" );
+        } else {
+            movement_qa_pass = movement_qa_mode::reload_iris;
+            SDL_LogInfo( SDL_LOG_CATEGORY_RENDER, "Iris hot load QA requested at turn %d",
+                         to_turn<int>( calendar::turn ) );
+        }
+    }
 }
 void tick()
 {
     check_idle_world();
+    if( feature_qa_lights_off ) {
+        feature_qa_lights_off = false;
+        auto &here = get_map();
+        for( const auto &position : feature_qa_lamps ) {
+            here.ter_set( here.get_bub( position ), ter_str_id( "t_pavement" ).id() );
+        }
+        here.build_map_cache( get_avatar().posz() );
+        here.invalidate_visibility_cache();
+        g->invalidate_main_ui_adaptor();
+        ui_manager::redraw_invalidated();
+    }
+    if( water_step == water_qa_step::start_rain ) {
+        water_step = water_qa_step::rain;
+        water_next_action = SDL_GetTicks() + 1500;
+        set_water_qa_weather( weather_type_id( "rain" ) );
+        ui_manager::redraw_invalidated();
+    } else if( water_step == water_qa_step::enter_overhead ) {
+        water_step = water_qa_step::overhead;
+        water_next_action = SDL_GetTicks() + 750;
+        set_water_qa_weather( weather_type_id( "sunny" ) );
+        fp3d_compositor::toggle_camera();
+        ui_manager::redraw_invalidated();
+    } else if( water_step == water_qa_step::switch_pack || water_step == water_qa_step::disable_pack ) {
+        const bool disable = water_step == water_qa_step::disable_pack;
+        const auto next = disable ? "off" : iris_water_qa_switch_pack();
+        if( !fp3d_shaderpacks::choose( next ) ) {
+            SDL_LogWarn( SDL_LOG_CATEGORY_RENDER, "Iris water QA could not select %s", next );
+            water_step = water_qa_step::done;
+        } else {
+            water_step = disable ? water_qa_step::native : water_qa_step::air;
+            water_next_action = 0;
+            if( !disable ) {
+                water_second_pack = true;
+                fp3d_compositor::toggle_camera();
+                ui_manager::redraw_invalidated();
+            }
+        }
+    }
+    if( water_step == water_qa_step::done && water_original_weather ) {
+        const auto original = *water_original_weather;
+        water_original_weather.reset();
+        set_water_qa_weather( original );
+    }
     if( ( water_step == water_qa_step::dive || water_step == water_qa_step::surface ) &&
         SDL_GetTicks() >= water_next_action && g && fp3d_compositor::active() ) {
         const bool dive = water_step == water_qa_step::dive;
-        water_step = dive ? water_qa_step::submerged : water_qa_step::surfaced;
-        g->vertical_move( dive ? -1 : 1, false );
-        SDL_LogInfo( SDL_LOG_CATEGORY_RENDER, "Iris water QA native move dz=%d underwater=%d",
-                     dive ? -1 : 1, get_avatar().is_underwater() );
-        get_map().invalidate_visibility_cache();
-        g->invalidate_main_ui_adaptor();
+        if( SDL_Window *window = SDL_GetKeyboardFocus() ) {
+            SDL_Event key{};
+            key.type = SDL_EVENT_KEY_DOWN;
+            key.key.windowID = SDL_GetWindowID( window );
+            key.key.key = dive ? SDLK_PAGEDOWN : SDLK_PAGEUP;
+            key.key.scancode = dive ? SDL_SCANCODE_PAGEDOWN : SDL_SCANCODE_PAGEUP;
+            key.key.down = true;
+            if( SDL_PushEvent( &key ) ) {
+                key.type = SDL_EVENT_KEY_UP;
+                key.key.down = false;
+                SDL_PushEvent( &key );
+                water_step = dive ? water_qa_step::submerged : water_qa_step::surfaced;
+                water_next_action = SDL_GetTicks() + 8000;
+                SDL_LogInfo( SDL_LOG_CATEGORY_RENDER, "Iris water QA queued native move dz=%d",
+                             dive ? -1 : 1 );
+            }
+        }
+    }
+    if( ( water_step == water_qa_step::submerged || water_step == water_qa_step::surfaced ) &&
+        SDL_GetTicks() >= water_next_action && !water_capture_pending ) {
+        SDL_LogWarn( SDL_LOG_CATEGORY_RENDER, "Iris water QA could not capture native vertical move" );
+        water_step = water_qa_step::done;
     }
     static const bool requested = []() {
         const char *value = std::getenv( "CDDA_FP3D_TILESET_SELFTEST" );

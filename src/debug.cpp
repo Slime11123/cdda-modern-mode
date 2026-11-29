@@ -642,18 +642,19 @@ static time_info get_time() noexcept
 // Send the DebugLog stream to Windows' debug facility
 struct OutputDebugStreamA : public std::ostream {
 
-        // Use the file buffer from DebugFile
-        OutputDebugStreamA( const std::shared_ptr<std::ostream> &stream )
-            : std::ostream( &buf ), buf( stream->rdbuf() ) {}
+        explicit OutputDebugStreamA( const std::shared_ptr<std::ostream> &stream )
+            : std::ostream( nullptr ), buf( stream ) {
+            rdbuf( &buf );
+        }
 
         // Intercept stream operations
         struct _Buf : public std::streambuf {
-            _Buf( std::streambuf *buf ) : buf( buf ) {
+            explicit _Buf( const std::shared_ptr<std::ostream> &stream ) : stream( stream ) {
                 output_string.reserve( max );
             }
             virtual int overflow( int c ) override {
                 if( EOF != c ) {
-                    buf->sputc( c );
+                    stream->rdbuf()->sputc( c );
                     if( std::iscntrl( c ) ) {
                         send();
                     } else {
@@ -668,7 +669,7 @@ struct OutputDebugStreamA : public std::ostream {
                 return c;
             }
             virtual std::streamsize xsputn( const char *s, std::streamsize n ) override {
-                std::streamsize rc = buf->sputn( s, n ), last = 0, i = 0;
+                std::streamsize rc = stream->rdbuf()->sputn( s, n ), last = 0, i = 0;
                 for( ; i < n; ++i ) {
                     if( std::iscntrl( static_cast<unsigned char>( s[i] ) ) ) {
                         if( i == last + 1 ) { // Skip multiple empty lines
@@ -699,11 +700,11 @@ struct OutputDebugStreamA : public std::ostream {
                 } else {
                     ::OutputDebugStringA( s );
                 }
-                buf->pubsync();
+                stream->rdbuf()->pubsync();
             }
             static constexpr std::streamsize max = 4096;
             std::string output_string{};
-            std::streambuf *buf = nullptr;
+            std::shared_ptr<std::ostream> stream;
         } buf;
 };
 #endif
@@ -775,7 +776,6 @@ void DebugFile::init( DebugOutput output_mode, const cata_path &filename )
             return;
     }
 #ifdef _WIN32
-    static auto keep_shared_ptr = file;
     file = std::make_shared<OutputDebugStreamA>( file );
 #endif
     *file << "\n\n-----------------------------------------\n";

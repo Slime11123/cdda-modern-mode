@@ -75,6 +75,9 @@ int run_fp3d_native_menu_worker( const std::string &frame_output, const std::str
         get_options().get_option( "SAFEMODE" ).setValue( "false" );
         get_options().get_option( "AUTOSAFEMODE" ).setValue( "false" );
         get_options().get_option( "SOUND_ENABLED" ).setValue( "false" );
+        // This sandbox loads only the bundled base game. Keep data finalization,
+        // but leave the separate consistency check to normal world loading.
+        get_options().get_option( "SKIP_VERIFICATION" ).setValue( "true" );
         world_generator->init();
         std::vector<mod_id> mods = { mod_id( "dda" ) };
         WORLD *demo_world = world_generator->make_new_world( "NativeMenuDemo", mods );
@@ -83,12 +86,9 @@ int run_fp3d_native_menu_worker( const std::string &frame_output, const std::str
             return 75;
         }
         world_generator->set_active_world( demo_world );
+        // Setup finalizes the game data and loads the selected tileset.
         g->setup();
         trace( "game_setup_finished" );
-        if( !tileset.empty() ) {
-            get_options().get_option( "TILES" ).setValue( tileset );
-        }
-        load_tileset();
         avatar &actor = get_avatar();
         actor = avatar();
         if( !actor.create( character_type::NOW ) || !main_menu::start_native_demo_game( *g ) ) {

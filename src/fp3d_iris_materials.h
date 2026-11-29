@@ -5,6 +5,7 @@
 #include <map>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace fp3d_snapshot
@@ -31,6 +32,7 @@ struct virtual_material {
 };
 
 virtual_material terrain_material( const fp3d_snapshot::cell &tile );
+virtual_material vegetation_material( std::string_view id, bool tree );
 
 // Build one map per property document, after any conditional rules have been
 // resolved. Unevaluated rules and tags do not match.
@@ -50,6 +52,8 @@ class material_id_map
         std::map<std::string, std::vector<selector>> selectors_;
         size_t unsupported_ = 0;
 };
+
+std::optional<int> glass_material_id( const material_id_map &materials, const std::string &id );
 } // namespace fp3d_iris
 #endif
 #endif

@@ -4,6 +4,7 @@
 
 #include "fp3d_geometry.h"
 #include "fp3d_gpu_buffer.h"
+#include "fp3d_iris_tangents.h"
 #include <type_traits>
 
 namespace fp3d_gpu
@@ -17,8 +18,12 @@ class indexed_mesh
         indexed_mesh( const indexed_mesh & ) = delete;
         indexed_mesh &operator=( const indexed_mesh & ) = delete;
 
-        bool initialize( SDL_GPUDevice *device, const fp3d_geometry::mesh &mesh ) {
-            return initialize( device, mesh.vertices, mesh.indices );
+        bool initialize( SDL_GPUDevice *device, const fp3d_geometry::mesh &mesh,
+                         bool include_tangents = false ) {
+            if( count_ ) {
+                return SDL_SetError( "FP3D indexed mesh already initialized" );
+            }
+            return stage( device, mesh, false, include_tangents );
         }
 
         // The pipeline declares the input layout for this vertex stream.
@@ -33,9 +38,24 @@ class indexed_mesh
         }
 
         // A slot must retire its previous GPU use before staging another mesh.
-        bool stage( SDL_GPUDevice *device, const fp3d_geometry::mesh &mesh, bool retain = false ) {
-            return stage_vertices( device, mesh.vertices.data(), mesh.vertices.size(),
-                                   sizeof( fp3d_geometry::vertex ), mesh.indices, retain );
+        bool stage( SDL_GPUDevice *device, const fp3d_geometry::mesh &mesh, bool retain = false,
+                    bool include_tangents = false ) {
+            if( !stage_vertices( device, mesh.vertices.data(), mesh.vertices.size(),
+                                sizeof( fp3d_geometry::vertex ), mesh.indices, retain ) ) {
+                return false;
+            }
+            if( include_tangents ) {
+                const auto packed = fp3d_iris::packed_mesh_tangents( mesh );
+                const auto bytes = static_cast<Uint32>( packed.size() * sizeof( Uint32 ) );
+                if( !tangents_.reserve( device, bytes, SDL_GPU_BUFFERUSAGE_VERTEX ) ||
+                    !( retain ? tangents_.stage_delta( packed.data(), bytes ) :
+                       tangents_.stage( packed.data(), bytes ) ) ) {
+                    reset();
+                    return false;
+                }
+                has_tangents_ = true;
+            }
+            return true;
         }
 
     private:
@@ -44,6 +64,7 @@ class indexed_mesh
             count_ = 0;
             uploaded_ = false;
             retained_ = retain;
+            has_tangents_ = false;
             if( !vertex_count || indices.empty() || indices.size() % 3 != 0 ||
                 vertex_count > SDL_MAX_UINT32 / stride ||
                 indices.size() > SDL_MAX_UINT32 / sizeof( std::uint32_t ) ) {
@@ -80,6 +101,9 @@ class indexed_mesh
                    vertices_.record( pass ) && indices_.record( pass ) ) ) {
                 return false;
             }
+            if( has_tangents_ && !( retained_ ? tangents_.record_delta( pass ) : tangents_.record( pass ) ) ) {
+                return false;
+            }
             uploaded_ = true;
             return true;
         }
@@ -87,6 +111,9 @@ class indexed_mesh
             if( retained_ ) {
                 vertices_.commit_delta();
                 indices_.commit_delta();
+                if( has_tangents_ ) {
+                    tangents_.commit_delta();
+                }
             }
         }
 
@@ -108,6 +135,9 @@ class indexed_mesh
         }
         SDL_GPUBuffer *index_buffer() const {
             return indices_.get();
+        }
+        SDL_GPUBuffer *tangent_buffer() const {
+            return has_tangents_ ? tangents_.get() : nullptr;
         }
         Uint32 native_vertex_bytes() const {
             return vertex_stride_ == sizeof( fp3d_geometry::vertex ) ? vertex_bytes_ : 0;
@@ -139,23 +169,27 @@ class indexed_mesh
         }
 
         std::uint64_t buffer_capacity() const {
-            return std::uint64_t( vertices_.capacity() ) + indices_.capacity();
+            return std::uint64_t( vertices_.capacity() ) + indices_.capacity() + tangents_.capacity();
         }
 
         std::uint64_t delta_bytes() const {
-            return std::uint64_t( vertices_.delta_bytes() ) + indices_.delta_bytes();
+            return std::uint64_t( vertices_.delta_bytes() ) + indices_.delta_bytes() +
+                   ( has_tangents_ ? tangents_.delta_bytes() : 0 );
         }
 
         size_t delta_copy_count() const {
-            return vertices_.delta_copy_count() + indices_.delta_copy_count();
+            return vertices_.delta_copy_count() + indices_.delta_copy_count() +
+                   ( has_tangents_ ? tangents_.delta_copy_count() : 0 );
         }
 
         // Retire GPU use before reset; destruction is subject to same lifetime.
         void reset() {
             vertices_.reset();
             indices_.reset();
+            tangents_.reset();
             count_ = 0;
             uploaded_ = false;
+            has_tangents_ = false;
         }
 
     private:
@@ -170,11 +204,13 @@ class indexed_mesh
 
         upload_buffer vertices_;
         upload_buffer indices_;
+        upload_buffer tangents_;
         Uint32 count_ = 0;
         Uint32 vertex_bytes_ = 0;
         size_t vertex_stride_ = 0;
         bool uploaded_ = false;
         bool retained_ = false;
+        bool has_tangents_ = false;
 };
 
 // Borrow the uploaded GPU mesh and its optional instance stream for a draw.
@@ -186,6 +222,7 @@ struct indexed_draw {
     Uint32 instance_count;
     SDL_GPUBuffer *instances;
     SDL_GPUBuffer *instance_light = nullptr;
+    bool use_tangents = false;
 
     indexed_draw( const indexed_mesh *mesh, Uint32 first_index, Uint32 index_count,
                   Uint32 first_instance, Uint32 instance_count, SDL_GPUBuffer *instances ) :
@@ -210,6 +247,13 @@ struct indexed_draw {
         if( instance_light ) {
             const SDL_GPUBufferBinding binding{ instance_light, 0 };
             SDL_BindGPUVertexBuffers( pass, 2, &binding, 1 );
+        }
+        if( use_tangents ) {
+            if( !mesh->tangent_buffer() ) {
+                return SDL_SetError( "Missing Iris mesh tangent buffer" );
+            }
+            const SDL_GPUBufferBinding binding{ mesh->tangent_buffer(), 0 };
+            SDL_BindGPUVertexBuffers( pass, instance_light ? 3 : 2, &binding, 1 );
         }
         return mesh->draw_range( pass, first_index, index_count, instance_count, first_instance );
     }

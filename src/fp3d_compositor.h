@@ -82,6 +82,9 @@ void publish_hud( fp3d_hud::data hud );
 // True only while the 3D view is allowed to render, including its first frame.
 bool active();
 void attach( SDL_Renderer *renderer, SDL_Window *window );
+void start_iris_world_loading();
+void finish_iris_world_loading();
+bool iris_load_overlay_visible();
 bool process_event( const SDL_Event &event );
 bool captures_game_input();
 // Text composition belongs only to an active field in the modern panel.

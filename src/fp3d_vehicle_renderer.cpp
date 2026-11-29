@@ -305,15 +305,18 @@ struct point3 {
 };
 using color3 = std::array<float, 3>;
 
+point3 quad_normal( const point3 &a, const point3 &b, const point3 &d )
+{
+    const point3 u{ b.x - a.x, b.y - a.y, b.z - a.z };
+    const point3 v{ d.x - a.x, d.y - a.y, d.z - a.z };
+    return { u.y * v.z - u.z * v.y, u.z * v.x - u.x * v.z, u.x * v.y - u.y * v.x };
+}
+
 template<typename Sink>
 void emit_painted_quad( Sink &sink,  const point3 &a, const point3 &b,
                    const point3 &c, const point3 &d, const color3 &paint )
 {
-    const point3 u{ b.x - a.x, b.y - a.y, b.z - a.z };
-    const point3 v{ d.x - a.x, d.y - a.y, d.z - a.z };
-    const point3 normal{ u.y * v.z - u.z * v.y,
-                         u.z * v.x - u.x * v.z,
-                         u.x * v.y - u.y * v.x };
+    const auto normal = quad_normal( a, b, d );
     sink.textured( false );
     sink.color( paint[0], paint[1], paint[2] );
     sink.begin( fp3d_geometry::primitive::quads );
@@ -1136,6 +1139,11 @@ void emit_glass_quad( Sink &sink, const glass_quad &points, const std::array<flo
     sink.textured( art.has_value() );
     sink.color( tint[0], tint[1], tint[2], tint[3] );
     sink.begin( fp3d_geometry::primitive::quads );
+    const auto normal = quad_normal( points[0], points[1], points[3] );
+    const float length = std::hypot( normal.x, normal.y, normal.z );
+    if( length > 0.f ) {
+        sink.normal( normal.x / length, normal.y / length, normal.z / length );
+    }
     const auto uv = art.value_or( fp3d_materials::uv_rect{ 0, 0, 1, 1 } );
     for( size_t i = 0; i < points.size(); ++i ) {
         if( art ) {
@@ -1182,27 +1190,103 @@ void emit_cabin_seat( const vehicle_view &v, const part_view &part, const Box &b
 }
 
 
-point3 steering_ring_point( float x, float z, int index )
+bool is_steering_wheel( const part_view &part )
 {
-    const float angle = 2.f * pi * ( index % 16 ) / 16.f;
-    return { x + .37f, 1.01f + .18f * std::sin( angle ), z + .18f * std::cos( angle ) };
+    return part.kind == role::other &&
+           ( part.id == "controls" || part.id.find( "steering_controls" ) != std::string::npos );
 }
 
-template<typename Box, typename Line>
-void emit_cabin_controls( const vehicle_view &v, const part_view &part, const Box &box, const Line &line )
+template<typename Sink, typename Quad>
+void emit_steering_wheel( Sink &sink, const Quad &quad, const vehicle_view &v, const part_view &part,
+                          float vertical_scale )
 {
-    const float x = float( part.mount_x - v.pivot_x );
+    const float x = float( part.mount_x - v.pivot_x ) + .32f;
     const float z = float( part.mount_y - v.pivot_y );
-    if( part.id.find( "dashboard" ) != std::string::npos ) {
-        box( x + .33f, z, .37f, .75f, .78f, .91f, { .16f, .16f, .18f } );
-    }
-    if( part.id == "controls" || part.id.find( "steering_controls" ) != std::string::npos ) {
-        const color3 paint{ .15f, .15f, .17f };
-        for( int i = 0; i < 16; ++i ) {
-            line( steering_ring_point( x, z, i ), steering_ring_point( x, z, i + 1 ), paint, 3.f );
+    constexpr float sine = .48f;
+    constexpr float cosine = .877268f;
+    constexpr float radius = .215f;
+    constexpr float grip = .034f;
+    const auto at = [&]( float across, float rise, float depth ) -> point3 {
+        return { x + sine * rise - cosine * depth,
+                 1.03f + ( cosine * rise + sine * depth ) / vertical_scale, z + across };
+    };
+    const float condition = part.broken ? .58f : .72f + .28f * std::clamp( part.health, 0.f, 1.f );
+    const auto paint = [&]( float r, float g, float b ) -> color3 {
+        return { r * condition, g * condition, b * condition };
+    };
+
+    // Smooth normals shade the rubber grip as a tube from either side of the wheel.
+    constexpr int tube_segments = 8;
+    constexpr int ring_segments = 3 * tube_segments;
+    static const auto circle = [] {
+        std::array<std::array<float, 2>, ring_segments> directions{};
+        for( int i = 0; i < ring_segments; ++i ) {
+            const float angle = 2.f * pi * i / ring_segments;
+            directions[i] = { std::cos( angle ), std::sin( angle ) };
         }
-        line( { x + .37f, .85f, z }, { x + .37f, 1.01f, z }, paint, 3.f );
+        return directions;
+    }();
+    sink.textured( false );
+    const color3 rubber = paint( .19f, .20f, .22f );
+    sink.color( rubber[0], rubber[1], rubber[2] );
+    sink.begin( fp3d_geometry::primitive::quads );
+    const auto rim_vertex = [&]( int ring, int tube ) {
+        const auto [across, rise] = circle[ring % ring_segments];
+        const auto [radial, facing] = circle[( tube % tube_segments ) * ( ring_segments / tube_segments )];
+        const point3 p = at( ( radius + grip * radial ) * across, ( radius + grip * radial ) * rise,
+                             grip * facing );
+        sink.normal( sine * rise * radial - cosine * facing,
+                     vertical_scale * ( cosine * rise * radial + sine * facing ), across * radial );
+        sink.point( p.x, p.y, p.z );
+    };
+    for( int ring = 0; ring < ring_segments; ++ring ) {
+        for( int tube = 0; tube < tube_segments; ++tube ) {
+            rim_vertex( ring, tube );
+            rim_vertex( ring + 1, tube );
+            rim_vertex( ring + 1, tube + 1 );
+            rim_vertex( ring, tube + 1 );
+        }
     }
+    sink.end();
+
+    const color3 trim = paint( .42f, .45f, .48f );
+    for( float side : { -1.f, 1.f } ) {
+        cabin_frame_beam( quad, at( side * .055f, 0, -.004f ), at( side * .195f, .060f, 0 ),
+                          .049f, trim );
+    }
+    cabin_frame_beam( quad, at( 0, -.040f, -.004f ), at( 0, -.197f, 0 ), .046f, trim );
+
+    const auto hub = [&]( float width, float height, float front, float back, const color3 &color ) {
+        const auto edge = [&]( int i, float depth, float scale ) {
+            const float angle = ( 2.f * pi / 8 ) * i + pi / 8;
+            return at( width * std::cos( angle ) * scale, height * std::sin( angle ) * scale, depth );
+        };
+        for( int i = 0; i < 8; ++i ) {
+            quad( edge( i + 1, back, 1.f ), edge( i + 1, front, .83f ),
+                  edge( i, front, .83f ), edge( i, back, 1.f ), color );
+        }
+        sink.color( color[0], color[1], color[2] );
+        for( float depth : { back, front } ) {
+            const bool forward = depth == front;
+            const float sign = forward ? 1.f : -1.f;
+            sink.normal( -cosine * sign, vertical_scale * sine * sign, 0.f );
+            sink.begin( fp3d_geometry::primitive::triangle_fan );
+            const point3 center = at( 0, 0, depth );
+            sink.point( center.x, center.y, center.z );
+            for( int i = 0; i <= 8; ++i ) {
+                const point3 p = edge( forward ? i : -i, depth, forward ? .83f : 1.f );
+                sink.point( p.x, p.y, p.z );
+            }
+            sink.end();
+        }
+    };
+    hub( .098f, .075f, .040f, -.036f, paint( .24f, .26f, .29f ) );
+    hub( .032f, .021f, .049f, .040f, trim );
+
+    const color3 column = paint( .18f, .19f, .21f );
+    const point3 mount = at( 0, -.066f, -.225f );
+    cabin_frame_beam( quad, at( 0, 0, -.025f ), mount, .088f, column );
+    cabin_frame_beam( quad, mount, { x + .10f, .25f, z }, .059f, column );
 }
 
 
@@ -1801,17 +1885,31 @@ std::optional<glass_quad> screen_line_quad( point3 a, point3 b, float pixels,
 
 } // namespace
 
+bool is_rolling_trash_can( const vehicle_view &vehicle )
+{
+    const auto bin = std::find_if( vehicle.parts.begin(), vehicle.parts.end(),
+    []( const part_view & part ) {
+        return part.id == "integrated_trashcan";
+    } );
+    return bin != vehicle.parts.end() && std::all_of( vehicle.parts.begin(), vehicle.parts.end(),
+    [&]( const part_view & part ) {
+        return part.mount_x == bin->mount_x && part.mount_y == bin->mount_y;
+    } );
+}
+
 gpu_vehicle_counts append_gpu_vehicle_geometry( const fp3d_snapshot::scene_snapshot &scene,
                             const fp3d_camera::pose &pose,
                             const fp3d_gpu_camera_math::matrix4 &projection, int width, int height,
                             fp3d_geometry::mesh &mesh,
                             std::vector<fp3d_geometry::draw_range> &ranges,
-                            const tripoint_abs_ms *highlighted_cargo )
+                            const tripoint_abs_ms *highlighted_cargo,
+                            std::vector<gpu_vehicle_draw_group> *groups )
 {
-    fp3d_geometry::primitive_mesh_sink sink( mesh, ranges );
     gpu_vehicle_counts counts;
+    std::vector<fp3d_geometry::draw_range> per_vehicle;
     const fp3d_camera::frustum view( pose.yaw, pose.pitch, static_cast<float>( width ) / height );
     for( const auto &v : scene.vehicles ) {
+        fp3d_geometry::primitive_mesh_sink sink( mesh, groups ? per_vehicle : ranges );
         sink.highlight( highlighted_cargo && std::any_of( v.parts.begin(), v.parts.end(),
         [&]( const part_view &part ) {
             return part.native_position == *highlighted_cargo;
@@ -1820,6 +1918,7 @@ gpu_vehicle_counts append_gpu_vehicle_geometry( const fp3d_snapshot::scene_snaps
         const auto profile = build_shell( v );
         const silhouette shape = build_silhouette( v, profile );
         const bool connected_shell = shape.usable;
+        const bool rolling_trash_can = is_rolling_trash_can( v );
         const auto trike = connected_shell ? std::nullopt : reverse_trike_centerline( v );
         const bool motorcycle = !connected_shell && ( trike || is_motorcycle( v ) );
         shell_profile modular = profile;
@@ -1858,9 +1957,11 @@ gpu_vehicle_counts append_gpu_vehicle_geometry( const fp3d_snapshot::scene_snaps
             for( const auto &part : v.parts ) {
                 if( part.kind == role::seat ) {
                     emit_cabin_seat( v, part, emit );
-                } else if( part.kind == role::other &&
-                           ( part.id == "controls" || part.id.find( "dashboard" ) != std::string::npos ) ) {
-                    emit_cabin_controls( v, part, emit, line );
+                } else if( is_steering_wheel( part ) ) {
+                    emit_steering_wheel( sink, quad, v, part, enclosed_cab_vertical_scale );
+                } else if( part.kind == role::other && part.id.find( "dashboard" ) != std::string::npos ) {
+                    emit( part.mount_x - v.pivot_x + .33f, part.mount_y - v.pivot_y,
+                          .37f, .75f, .78f, .91f, { .16f, .16f, .18f } );
                 }
             }
         }
@@ -1871,6 +1972,35 @@ gpu_vehicle_counts append_gpu_vehicle_geometry( const fp3d_snapshot::scene_snaps
                 continue;
             }
             const auto before = mesh.vertices.size();
+            if( rolling_trash_can && part.id == "xlframe" ) {
+                continue;
+            }
+            if( rolling_trash_can && part.id == "integrated_trashcan" ) {
+                const float x = part.mount_x - v.pivot_x;
+                const float z = part.mount_y - v.pivot_y;
+                const auto art = fp3d_materials::rolling_trash_can_uv();
+                const auto box = [&]( float cx, float cz, float w, float d, float bottom, float top,
+                                      const auto &uv, color3 fallback ) {
+                    const fp3d_materials::furniture_uv faces{ uv, uv, uv, uv };
+                    const auto color = uv ? color3{ 1.f, 1.f, 1.f } : fallback;
+                    sink.textured( uv.has_value() );
+                    sink.color( color[0], color[1], color[2] );
+                    sink.begin( fp3d_geometry::primitive::quads );
+                    fp3d_geometry::box_faces( sink, cx, cz, w, d, bottom, top, uv, false, &faces, true );
+                    sink.end();
+                };
+                const color3 green{ .09f, .30f, .05f };
+                const color3 charcoal{ .15f, .15f, .15f };
+                box( x, z, .56f, .56f, rolling_bin::body_bottom, .95f, art.side, green );
+                box( x, z, rolling_bin::lid_width, rolling_bin::lid_width, .95f, rolling_bin::lid_top,
+                     art.top, charcoal );
+                for( const float side : { -.16f, .16f } ) {
+                    box( x - .30f, z + side, .09f, .05f, .88f, .93f, art.top, charcoal );
+                }
+                box( x - .35f, z, .045f, .36f, .88f, .93f, art.top, charcoal );
+                ++counts.modular_parts;
+                continue;
+            }
             if( motorcycle && emit_motorcycle_part( v, part, bike_beam, emit, trike ) ) {
                 counts.modular_parts += mesh.vertices.size() != before;
                 continue;
@@ -1878,6 +2008,11 @@ gpu_vehicle_counts append_gpu_vehicle_geometry( const fp3d_snapshot::scene_snaps
             if( !connected_shell && modular.pedal_cycle &&
                 emit_bicycle_part( v, part, bike_wheel, bike_beam, emit ) ) {
                 counts.modular_parts += mesh.vertices.size() != before;
+                continue;
+            }
+            if( !motorcycle && !modular.pedal_cycle && is_steering_wheel( part ) ) {
+                emit_steering_wheel( sink, quad, v, part, 1.f );
+                ++counts.modular_parts;
                 continue;
             }
             const auto uv = fp3d_materials::lookup_gpu( fp3d_materials::vehicle_key( part ) );
@@ -1931,6 +2066,15 @@ gpu_vehicle_counts append_gpu_vehicle_geometry( const fp3d_snapshot::scene_snaps
             if( part.kind != role::wheel ) {
                 continue;
             }
+            if( rolling_trash_can && part.id == "wheel_caster_large" ) {
+                for( const float side : { -rolling_bin::wheel_z, rolling_bin::wheel_z } ) {
+                    fp3d_geometry::vehicle_wheel( sink, part.mount_x - v.pivot_x + rolling_bin::wheel_x,
+                                                  part.mount_y - v.pivot_y + side, part.broken, true,
+                                                  std::optional<fp3d_materials::uv_rect>{}, rolling_bin::wheel_scale );
+                }
+                counts.wheels += 2;
+                continue;
+            }
             if( profile.pedal_cycle && !profile.enclosed &&
                 emit_bicycle_part( v, part, bike_wheel, bike_beam, emit ) ) {
                 ++counts.wheels;
@@ -1976,6 +2120,11 @@ gpu_vehicle_counts append_gpu_vehicle_geometry( const fp3d_snapshot::scene_snaps
             }
         }
         sink.unlit( false );
+        if( groups && !per_vehicle.empty() ) {
+            groups->push_back( { ranges.size(), v.origin } );
+            ranges.insert( ranges.end(), per_vehicle.begin(), per_vehicle.end() );
+            per_vehicle.clear();
+        }
     }
     return counts;
 }

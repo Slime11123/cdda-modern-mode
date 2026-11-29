@@ -56,6 +56,16 @@ virtual_material terrain_material( const fp3d_snapshot::cell &tile )
     return material;
 }
 
+virtual_material vegetation_material( std::string_view id, bool tree )
+{
+    virtual_material material;
+    material.native_id = "cdda:";
+    material.native_id += id;
+    material.shader_id = tree ? "minecraft:oak_leaves" :
+                         id == "f_lilypad" ? "minecraft:lily_pad" : "minecraft:short_grass";
+    return material;
+}
+
 material_id_map::material_id_map( const std::vector<material_rule> &rules )
 {
     for( const auto &rule : rules ) {
@@ -152,6 +162,27 @@ std::optional<int> material_id_map::resolve( const virtual_material &material ) 
         }
     }
     return std::nullopt;
+}
+
+std::optional<int> glass_material_id( const material_id_map &materials, const std::string &id )
+{
+    virtual_material glass;
+    glass.native_id = "cdda:" + id;
+    glass.surface = material_surface::transparent;
+    if( id.find( "frosted" ) != std::string::npos ) {
+        glass.shader_id = "minecraft:white_stained_glass";
+    } else if( id.find( "vitrified" ) != std::string::npos || id.find( "tinted" ) != std::string::npos ) {
+        glass.shader_id = "minecraft:tinted_glass";
+    }
+    if( const auto material = materials.resolve( glass ) ) {
+        return material;
+    }
+    glass.shader_id = "minecraft:glass";
+    if( const auto material = materials.resolve( glass ) ) {
+        return material;
+    }
+    glass.shader_id = "minecraft:glass_pane";
+    return materials.resolve( glass );
 }
 
 bool material_id_map::has_selector( const std::string &id ) const

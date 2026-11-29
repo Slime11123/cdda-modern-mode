@@ -4,6 +4,7 @@
 
 #include <SDL3/SDL_gpu.h>
 #include <array>
+#include <cmath>
 
 #include "fp3d_materials.h"
 
@@ -89,7 +90,9 @@ class auxiliary_readback
 class pbr_atlas
 {
     public:
-        pbr_atlas() = default;
+        enum class encoding { packed_native, lab_normals, lab_specular };
+
+        explicit pbr_atlas( encoding format = encoding::packed_native ) : encoding_( format ) {}
         pbr_atlas( const pbr_atlas & ) = delete;
         pbr_atlas &operator=( const pbr_atlas & ) = delete;
         ~pbr_atlas() { reset(); }
@@ -112,7 +115,8 @@ class pbr_atlas
                 }
             }
             if( pending_.empty() ) {
-                return initialized_;
+                return initialized_ || ( encoding_ != encoding::packed_native &&
+                                         ( texture_ || allocate( device ) ) );
             }
             if( !texture_ && !allocate( device ) ) {
                 return false;
@@ -124,11 +128,30 @@ class pbr_atlas
             for( size_t i = 0; i < pending_.size(); ++i ) {
                 auto *target = pixels + tile_offset( i );
                 const auto &maps = *pending_[i].data;
+                const auto &normal = maps.normal_rgba;
+                const auto &orm = maps.orm_rgba;
                 for( Uint32 j = 0; j < tile_bytes; j += 4 ) {
-                    target[j] = maps.normal_rgba[j];
-                    target[j + 1] = maps.normal_rgba[j + 1];
-                    target[j + 2] = maps.orm_rgba[j + 1];
-                    target[j + 3] = maps.orm_rgba[j + 2];
+                    switch( encoding_ ) {
+                        case encoding::packed_native:
+                            target[j] = normal[j];
+                            target[j + 1] = normal[j + 1];
+                            target[j + 2] = orm[j + 1];
+                            target[j + 3] = orm[j + 2];
+                            break;
+                        case encoding::lab_normals:
+                            target[j] = normal[j];
+                            target[j + 1] = normal[j + 1];
+                            target[j + 2] = orm[j];
+                            target[j + 3] = 255;
+                            break;
+                        case encoding::lab_specular:
+                            target[j] = smoothness()[orm[j + 1]];
+                            // Approximate metal from the existing surface classification.
+                            // No authored height, porosity, subsurface scattering, or emission.
+                            target[j + 1] = orm[j + 2] >= 128 ? 255 : 10;
+                            target[j + 2] = target[j + 3] = 0;
+                            break;
+                    }
                 }
             }
             SDL_UnmapGPUTransferBuffer( device_, transfer_ );
@@ -142,7 +165,11 @@ class pbr_atlas
             }
             SDL_GPUColorTargetInfo color{};
             color.texture = texture_;
-            color.clear_color = { 128.f / 255.f, 128.f / 255.f, 0.f, 0.f };
+            if( encoding_ == encoding::lab_normals ) {
+                color.clear_color = { 127.f / 255.f, 127.f / 255.f, 1.f, 1.f };
+            } else if( encoding_ == encoding::packed_native ) {
+                color.clear_color = { 128.f / 255.f, 128.f / 255.f, 0.f, 0.f };
+            }
             color.load_op = SDL_GPU_LOADOP_CLEAR;
             color.store_op = SDL_GPU_STOREOP_STORE;
             auto *pass = SDL_BeginGPURenderPass( cmd, &color, 1, nullptr );
@@ -178,6 +205,17 @@ class pbr_atlas
         static constexpr Uint32 slots_per_row = atlas_size / tile_size;
         static constexpr Uint32 tile_bytes = tile_size * tile_size * 4;
         static constexpr Uint32 upload_limit = 8;
+
+        static const std::array<Uint8, 256> &smoothness() {
+            static const auto values = []() {
+                std::array<Uint8, 256> table{};
+                for( size_t i = 0; i < table.size(); ++i ) {
+                    table[i] = static_cast<Uint8>( std::lround( 255.f * ( 1.f - std::sqrt( i / 255.f ) ) ) );
+                }
+                return table;
+            }();
+            return values;
+        }
 
         static Uint32 tile_offset( size_t i ) {
             return static_cast<Uint32>( i ) * tile_bytes;
@@ -226,6 +264,7 @@ class pbr_atlas
         }
 
         SDL_GPUDevice *device_ = nullptr;
+        const encoding encoding_;
         SDL_GPUTexture *texture_ = nullptr;
         SDL_GPUTransferBuffer *transfer_ = nullptr;
         unsigned revision_ = 0;

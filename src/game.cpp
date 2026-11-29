@@ -797,6 +797,9 @@ void game::reenter_fullscreen()
 void game::setup()
 {
     new_game = true;
+#if defined(TILES) && defined(ENABLE_FP3D)
+    fp3d_compositor::start_iris_world_loading();
+#endif
     {
         static_popup popup;
         popup.message( "%s", _( "Please wait while the world data loads…\nLoading core data" ) );

@@ -160,6 +160,7 @@ pack_fullscreen_graph build_pack_fullscreen_graph(
     };
     pack_fullscreen_graph result;
     std::map<std::string, buffer_versions> versions;
+    std::set<std::string> mipmapped_versions;
     const pack_buffer_flips::mapped_type no_flips;
     for( const auto &image : initial_images ) {
         if( image.empty() || image.find( ':' ) != image.npos || versions.count( image ) ) {
@@ -211,12 +212,27 @@ pack_fullscreen_graph build_pack_fullscreen_graph(
         graph_pass pass{ program.name, {}, {} };
         pass.kind = program.kind;
         pass.writes_storage_buffers = program.writes_storage_buffers;
-        if( program.needs_native_color ) {
+        if( !program.depth_snapshot_before.empty() ) {
+            const auto depth = versions.find( program.depth_buffer );
+            if( depth == versions.end() || depth->second.current.empty() ) {
+                return { {}, {}, {}, program.name + " has no depth to snapshot" };
+            }
+            const auto current_depth = depth->second.current;
+            versions[program.depth_snapshot_before].current = current_depth;
+        }
+        if( program.needs_native_color || program.restore_native_opaque ) {
             const auto color = versions.find( "colortex0" );
             if( color == versions.end() || color->second.current.empty() ) {
                 return { {}, {}, {}, program.name + " needs a current colortex0 for native draws" };
             }
             pass.native_color = color->second.current;
+        }
+        if( program.restore_native_opaque ) {
+            const auto depth = versions.find( "depthtex0" );
+            if( depth == versions.end() || depth->second.current.empty() ) {
+                return { {}, {}, {}, program.name + " needs a current scene depth for native opaque draws" };
+            }
+            pass.native_opaque_depth = depth->second.current;
         }
         if( const auto viewport = viewports.find( program.name ); viewport != viewports.end() ) {
             pass.viewport = viewport->second;
@@ -241,6 +257,14 @@ pack_fullscreen_graph build_pack_fullscreen_graph(
                     pass.sampler_aliases.emplace( sampler, version );
                 }
                 sampled.second->push_back( version );
+                if( program.mipmapped_samplers.count( sampler ) ) {
+                    mipmapped_versions.insert( version );
+                }
+                // A later graphics pass sampling the same attachment version
+                // still sees its mip chain. A write creates a separate version.
+                if( !compute && mipmapped_versions.count( version ) ) {
+                    pass.mipmapped_inputs.insert( version );
+                }
             }
         }
         if( compute ) {

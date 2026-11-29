@@ -10,8 +10,8 @@
 #include <vector>
 #include "fp3d_iris_layout.h"
 #include "fp3d_iris_properties.h"
-namespace fp3d_mcshader { struct profile; }
-namespace fp3d_iris { struct pack_source; }
+namespace fp3d_iris { struct pack_source; struct shader_configuration; }
+struct SDL_GPUDevice;
 namespace fp3d_shaderpacks
 {
 struct entry {
@@ -31,6 +31,7 @@ struct iris_selection {
     std::shared_ptr<const fp3d_iris::pack_source> source;
 };
 iris_selection selected_iris_pack();
+bool apply_iris_configuration( const fp3d_iris::shader_configuration &configuration );
 inline bool is_iris_terrain_program( std::string_view name )
 {
     return name == "gbuffers_terrain" || name == "gbuffers_terrain_solid" ||
@@ -41,13 +42,18 @@ inline bool is_iris_model_program( std::string_view name )
     return name == "gbuffers_basic" || name == "gbuffers_block" || name == "gbuffers_entities";
 }
 
+inline bool is_iris_hand_program( std::string_view name )
+{
+    return name == "gbuffers_hand" || name == "gbuffers_hand_water";
+}
+
 inline bool is_iris_shadow_program( std::string_view name )
 {
     return name == "shadow" || name == "shadow_solid" || name == "shadow_cutout" ||
            name == "shadow_water" || name == "shadow_entities" || name == "shadow_block";
 }
 
-enum class iris_shadow_caster { unclassified, terrain, water, entity, block };
+enum class iris_shadow_caster { unclassified, terrain, water, glass, entity, block };
 
 struct iris_compiled_stage {
     std::string program;
@@ -68,6 +74,13 @@ struct iris_sampled_texture {
     fp3d_iris::texture_sampling sampling{ false, true };
 };
 
+struct iris_native_sky {
+    bool background = true;
+    bool clouds = true;
+    bool sun = true;
+    bool moon = true;
+};
+
 struct iris_compile_state {
     std::uint64_t revision = 0;
     bool running = false;
@@ -81,39 +94,29 @@ struct iris_compile_state {
     std::vector<std::string> unused_minecraft_programs{};
     std::vector<std::string> inactive_graphics_programs{};
     std::map<std::string, std::string> graphics_fallbacks{};
+    iris_native_sky native_sky{};
     bool needs_eye_brightness = false;
+    bool missing_required_features = false;
+    std::vector<std::string> unavailable_optional_features{};
 };
+void set_iris_gpu_device( SDL_GPUDevice *device );
 const iris_compile_state &poll_iris_compilation();
+enum class iris_load_phase { off, compiling, gpu_setup, ready, failed };
+struct iris_load_progress {
+    iris_load_phase phase = iris_load_phase::off;
+    size_t completed = 0;
+    size_t total = 0;
+    std::string error;
+};
+iris_load_progress loading_progress();
+std::string loading_label( const iris_load_progress &progress );
+void fail_iris_load( const std::string &error );
+bool iris_gpu_frame_active();
 void report_iris_gpu_frame( std::uint64_t revision, bool used_iris, std::string_view error = {} );
 void stop_iris_compilation();
-const fp3d_mcshader::profile *selected_gpu_profile();
 bool choose( const std::string &id );
 float screen_brightness();
 std::string status();
-bool shadows_enabled();
-void set_shadows_enabled( bool enabled );
-// Real depth/scene-colour raymarching in MC visual bridge only.
-bool wet_ssr_enabled();
-void set_wet_ssr_enabled( bool enabled );
-bool shadow_volume_enabled();
-void set_shadow_volume_enabled( bool enabled );
-// Dynamic native electric/portable lights. On for compatible shader bridges;
-// unsupported direct final.fsh remains unchanged.
-bool local_lights_enabled();
-void set_local_lights_enabled( bool enabled );
-bool local_shadows_enabled();
-void set_local_shadows_enabled( bool enabled );
-// Opt-in, Ultra-only normal/roughness/metalness lighting prototype; default Off.
-bool pbr_enabled();
-void set_pbr_enabled( bool enabled );
-int pbr_strength_percent();
-void set_pbr_strength_percent( int percent );
-int quality();
-void set_quality( int level );
-// Minecraft bridge-only enhancement control, saved next to the shader ZIP.
-// The original Minecraft shader source is unaffected in direct-final mode.
-int mc_intensity_percent();
-void set_mc_intensity_percent( int percent );
 } // namespace fp3d_shaderpacks
 #endif
 #endif

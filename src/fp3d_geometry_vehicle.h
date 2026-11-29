@@ -55,11 +55,11 @@ void vehicle_cuboid( Sink &sink, float x, float z, float w, float d, float botto
 
 template<typename Sink, typename UV>
 void vehicle_wheel( Sink &sink, float x, float z, bool damaged, bool narrow,
-                    const std::optional<UV> &decal )
+                    const std::optional<UV> &decal, float scale = 1.f )
 {
-    const float radius = damaged ? .28f : narrow ? .34f : .45f;
-    const float y = radius + .012f;
-    const float half_thickness = narrow ? .105f : .20f;
+    const float radius = ( damaged ? .28f : narrow ? .34f : .45f ) * scale;
+    const float y = radius + .012f * scale;
+    const float half_thickness = ( narrow ? .105f : .20f ) * scale;
     constexpr float pi = 3.14159265358979323846f;
     constexpr int sides = 16;
     sink.textured( false );

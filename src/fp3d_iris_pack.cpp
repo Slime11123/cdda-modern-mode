@@ -2,12 +2,16 @@
 
 #if defined(TILES) && defined(ENABLE_FP3D)
 #include <algorithm>
+#include <charconv>
+#include <cctype>
 #include <fstream>
 #include <optional>
+#include <regex>
 #include <set>
 #include <sstream>
 #include <string_view>
 
+#include "catacharset.h"
 #include "fp3d_shader_archive.h"
 
 namespace fp3d_iris
@@ -118,7 +122,327 @@ std::string directive_line( std::string line, bool &comment )
     }
     return line;
 }
+
+struct found_shader_option {
+    shader_option option;
+    shader_option_location location;
+};
+
+std::optional<found_shader_option> shader_option_on_line( const std::string &line, size_t offset )
+{
+    static const std::regex define(
+        R"(^[ \t]*(//[ \t]*)?(#[ \t]*define[ \t]+([A-Za-z_][A-Za-z_0-9]*))(?:[ \t]+([^ \t/]+))?[ \t]*(?://[ \t]*(.*))?$)" );
+    static const std::regex constant(
+        R"(^[ \t]*const[ \t]+(?:int|uint|float|bool)[ \t]+([A-Za-z_][A-Za-z_0-9]*)[ \t]*=[ \t]*([^ \t;]+)[ \t]*;[ \t]*//[ \t]*(.*)$)" );
+    static const std::regex token(
+        R"((?:[A-Za-z_][A-Za-z_0-9]*|[+-]?(?:0[xX][A-Fa-f0-9]+|(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?)[uUfF]?))" );
+    std::smatch match;
+    shader_option result;
+    std::string name;
+    size_t from = 0;
+    size_t count = 0;
+    if( line.find( '#' ) != line.npos && std::regex_match( line, match, define ) ) {
+        name = match[3].str();
+        result.toggle = !match[4].matched;
+        result.description = match[5].str();
+        if( result.toggle ) {
+            result.default_value = match[1].matched ? "false" : "true";
+            result.values = { "false", "true" };
+            from = match[1].matched ? match.position( 1 ) : match.position( 2 );
+            count = match.length( 1 );
+        } else if( !match[1].matched ) {
+            result.default_value = match[4].str();
+            from = match.position( 4 );
+            count = match.length( 4 );
+        }
+    } else if( line.find( "const" ) != line.npos && std::regex_match( line, match, constant ) ) {
+        name = match[1].str();
+        result.default_value = match[2].str();
+        result.description = match[3].str();
+        from = match.position( 2 );
+        count = match.length( 2 );
+    }
+    if( name.empty() || result.default_value.empty() ) {
+        return std::nullopt;
+    }
+    if( !result.toggle ) {
+        const size_t end = result.description.find( ']' );
+        if( result.description.empty() || result.description.front() != '[' ||
+            end == result.description.npos || !std::regex_match( result.default_value, token ) ) {
+            return std::nullopt;
+        }
+        std::istringstream values( result.description.substr( 1, end - 1 ) );
+        result.description.erase( 0, end + 1 );
+        for( std::string value; values >> value; ) {
+            if( !std::regex_match( value, token ) ) {
+                return std::nullopt;
+            }
+            if( !result.accepts( value ) ) {
+                result.values.push_back( std::move( value ) );
+            }
+        }
+        if( !result.accepts( result.default_value ) ) {
+            result.values.insert( result.values.begin(), result.default_value );
+        }
+        if( result.values.size() < 2 ) {
+            return std::nullopt;
+        }
+    }
+    const auto description = result.description.find_first_not_of( " \t" );
+    result.description.erase( 0, description );
+    return found_shader_option{ std::move( result ), { std::move( name ), offset + from, count } };
+}
 } // namespace
+
+bool shader_option::accepts( const std::string &value ) const
+{
+    return std::find( values.begin(), values.end(), value ) != values.end();
+}
+
+std::string shader_setting_label( const pack_properties &properties, std::string_view language,
+                                  const std::string &key, const std::string &fallback )
+{
+    std::string normalized( language );
+    std::transform( normalized.begin(), normalized.end(), normalized.begin(), []( unsigned char ch ) {
+        return ch == '-' ? '_' : static_cast<char>( std::tolower( ch ) );
+    } );
+    const auto base = normalized.substr( 0, normalized.find( '_' ) );
+    const auto in_locale = [&]( const std::string &locale ) -> const std::string * {
+        const auto dictionary = properties.translations.find( locale );
+        if( dictionary == properties.translations.end() ) {
+            return nullptr;
+        }
+        const auto value = dictionary->second.find( key );
+        return value == dictionary->second.end() || value->second.empty() ? nullptr : &value->second;
+    };
+    const auto *translated = in_locale( normalized );
+    if( !translated && !base.empty() ) {
+        translated = in_locale( base );
+        if( !translated ) {
+            const auto prefix = base + "_";
+            for( auto it = properties.translations.lower_bound( prefix );
+                 it != properties.translations.end() && it->first.compare( 0, prefix.size(), prefix ) == 0;
+                 ++it ) {
+                if( ( translated = in_locale( it->first ) ) ) {
+                    break;
+                }
+            }
+        }
+    }
+    if( !translated ) {
+        translated = in_locale( "en_us" );
+    }
+    if( !translated ) {
+        return fallback;
+    }
+    const auto read_unit = [&]( size_t index, uint32_t &unit ) {
+        if( translated->size() - index < 6 || translated->compare( index, 2, "\\u" ) != 0 ) {
+            return false;
+        }
+        const auto end = translated->data() + index + 6;
+        const auto parsed = std::from_chars( end - 4, end, unit, 16 );
+        return parsed.ec == std::errc{} && parsed.ptr == end;
+    };
+    std::string result;
+    for( size_t i = 0; i < translated->size(); ) {
+        uint32_t unit = 0;
+        if( !read_unit( i, unit ) ) {
+            result += ( *translated )[i++];
+            continue;
+        }
+        i += 6;
+        if( unit >= 0xd800 && unit <= 0xdbff ) {
+            uint32_t low = 0;
+            if( read_unit( i, low ) && low >= 0xdc00 && low <= 0xdfff ) {
+                unit = 0x10000 + ( ( unit - 0xd800 ) << 10 ) + low - 0xdc00;
+                i += 6;
+            }
+        }
+        result += utf32_to_utf8( !unit || ( unit >= 0xd800 && unit <= 0xdfff ) ? 0xfffd : unit );
+    }
+    return result;
+}
+
+shader_settings inspect_shader_settings( const pack_text &pack, const pack_properties &properties )
+{
+    shader_settings result;
+    std::set<std::string> explicit_options( properties.sliders.begin(), properties.sliders.end() );
+    for( const auto &[name, entries] : properties.screens ) {
+        explicit_options.insert( entries.begin(), entries.end() );
+    }
+    for( const auto &[name, entries] : properties.profiles ) {
+        for( const auto &entry : entries ) {
+            const std::string token = entry.front() == '!' ? entry.substr( 1 ) : entry;
+            explicit_options.insert( token.substr( 0, token.find_first_of( ":=" ) ) );
+        }
+    }
+    std::set<std::string> referenced, conflicting;
+    static const std::regex conditional(
+        R"((?:^[ \t]*#[ \t]*ifn?def[ \t]+|\bdefined[ \t]*\(?[ \t]*)([A-Za-z_][A-Za-z_0-9]*))" );
+    static const std::regex file_guard(
+        R"(^[ \t]*#[ \t]*(?:ifndef[ \t]+|if[ \t]+![ \t]*defined[ \t]*\(?[ \t]*)([A-Za-z_][A-Za-z_0-9]*)[ \t]*\)?[ \t]*$)" );
+    for( const auto &[file, source] : pack.files ) {
+        const auto extension = fs::u8path( file ).extension().u8string();
+        if( extension != ".glsl" && extension != ".inc" && !stage_for( extension ) ) {
+            continue;
+        }
+        bool comment = false;
+        bool first_code = true;
+        std::string guard;
+        size_t offset = 0;
+        std::istringstream lines( source );
+        for( std::string line; std::getline( lines, line ); ) {
+            const size_t line_offset = offset;
+            offset += line.size() + 1;
+            if( !line.empty() && line.back() == '\r' ) {
+                line.pop_back();
+            }
+            const bool in_comment = comment;
+            const auto visible = directive_line( line, comment );
+            if( line.size() > 8192 ) {
+                continue;
+            }
+            const size_t content = visible.find_first_not_of( " \t" );
+            if( content != visible.npos ) {
+                if( first_code && visible.compare( content, 8, "#version" ) != 0 ) {
+                    std::smatch match;
+                    if( std::regex_match( visible, match, file_guard ) ) {
+                        guard = match[1].str();
+                    }
+                    first_code = false;
+                }
+                if( visible[content] == '#' && visible.find( "if", content + 1 ) != visible.npos ) {
+                    for( std::sregex_iterator it( visible.begin(), visible.end(), conditional ), last;
+                         it != last; ++it ) {
+                        referenced.insert( ( *it )[1].str() );
+                    }
+                }
+            }
+            if( in_comment || comment ) {
+                continue;
+            }
+            auto found = shader_option_on_line( line, line_offset );
+            if( !found || found->location.name == guard ) {
+                continue;
+            }
+            const auto &name = found->location.name;
+            const auto [entry, inserted] = result.options.try_emplace( name, found->option );
+            if( !inserted && ( entry->second.default_value != found->option.default_value ||
+                               entry->second.values != found->option.values ||
+                               entry->second.toggle != found->option.toggle ) ) {
+                conflicting.insert( name );
+            }
+            result.locations[file].push_back( std::move( found->location ) );
+        }
+    }
+    for( auto it = result.options.begin(); it != result.options.end(); ) {
+        const auto &name = it->first;
+        const bool explicit_option = explicit_options.count( name );
+        if( conflicting.count( name ) ) {
+            if( explicit_option ) {
+                result.diagnostics.push_back( "Conflicting Iris option declarations: " + name );
+            }
+            it = result.options.erase( it );
+        } else if( it->second.toggle && !explicit_option && !referenced.count( name ) ) {
+            it = result.options.erase( it );
+        } else {
+            ++it;
+        }
+    }
+
+    std::set<std::string> active, invalid;
+    const auto resolve_profile = [&]( const auto &self, const std::string &name ) -> bool {
+        if( result.profiles.count( name ) ) {
+            return true;
+        }
+        const auto entries = properties.profiles.find( name );
+        if( entries == properties.profiles.end() || invalid.count( name ) ||
+            active.size() == 64 || !active.insert( name ).second ) {
+            return false;
+        }
+        shader_profile profile;
+        for( const auto &entry : entries->second ) {
+            if( entry.compare( 0, 8, "profile." ) == 0 ) {
+                const auto inherited = entry.substr( 8 );
+                if( !self( self, inherited ) ) {
+                    active.erase( name );
+                    invalid.insert( name );
+                    return false;
+                }
+                const auto &base = result.profiles.at( inherited );
+                for( const auto &[key, value] : base.values ) {
+                    profile.values.insert_or_assign( key, value );
+                }
+                for( const auto &[key, enabled] : base.programs ) {
+                    profile.programs.insert_or_assign( key, enabled );
+                }
+                continue;
+            }
+            const bool disabled = entry.front() == '!';
+            const std::string token = disabled ? entry.substr( 1 ) : entry;
+            if( token.compare( 0, 8, "program." ) == 0 ) {
+                profile.programs[token.substr( 8 )] = !disabled;
+                continue;
+            }
+            const auto separator = token.find_first_of( ":=" );
+            const auto option = result.options.find( token.substr( 0, separator ) );
+            const std::string value = separator == token.npos ? ( disabled ? "false" : "true" ) :
+                                      token.substr( separator + 1 );
+            if( option == result.options.end() || !option->second.accepts( value ) ) {
+                result.diagnostics.push_back( "Invalid Iris profile option in " + name + ": " + entry );
+                continue;
+            }
+            profile.values[option->first] = value;
+        }
+        active.erase( name );
+        result.profiles.emplace( name, std::move( profile ) );
+        return true;
+    };
+    for( const auto &[name, entries] : properties.profiles ) {
+        if( !resolve_profile( resolve_profile, name ) ) {
+            result.diagnostics.push_back( "Invalid or cyclic Iris profile: " + name );
+        }
+    }
+    return result;
+}
+
+void configure_pack_source( pack_source &pack, shader_configuration configuration )
+{
+    const auto profile = pack.settings.profiles.find( configuration.profile );
+    if( profile == pack.settings.profiles.end() ) {
+        configuration.profile.clear();
+    } else {
+        pack.effective_options = profile->second;
+    }
+    for( auto it = configuration.overrides.begin(); it != configuration.overrides.end(); ) {
+        const auto option = pack.settings.options.find( it->first );
+        if( option == pack.settings.options.end() || !option->second.accepts( it->second ) ) {
+            it = configuration.overrides.erase( it );
+        } else {
+            pack.effective_options.values.insert_or_assign( it->first, it->second );
+            ++it;
+        }
+    }
+    pack.configuration = std::move( configuration );
+    if( pack.effective_options.values.empty() ) {
+        return;
+    }
+    for( const auto &[file, locations] : pack.settings.locations ) {
+        auto &source = pack.text.files.at( file );
+        for( auto it = locations.rbegin(); it != locations.rend(); ++it ) {
+            const auto value = pack.effective_options.values.find( it->name );
+            if( value == pack.effective_options.values.end() ) {
+                continue;
+            }
+            const auto &option = pack.settings.options.at( it->name );
+            if( value->second != option.default_value ) {
+                const std::string replacement = option.toggle ?
+                                                ( value->second == "true" ? "" : "//" ) : value->second;
+                source.replace( it->offset, it->length, replacement );
+            }
+        }
+    }
+}
 
 pack_inventory inspect_pack( const std::filesystem::path &path )
 {

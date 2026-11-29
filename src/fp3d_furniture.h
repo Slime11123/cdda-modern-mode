@@ -16,7 +16,7 @@ enum class kind {
     display_case, file_cabinet, vending_machine, workbench, piano,
     pool_table, anvil, kiln, table_saw, planter, metal_kiln,
     street_light, traffic_light, utility_pole, mailbox, floor_lamp, battery_unit,
-    camp_chair, tourist_table, signpost,
+    camp_chair, tourist_table, signpost, road_barricade,
     udp_alien, udp_analyzer, udp_antenna, udp_arcade, udp_autodoc, udp_bandsaw, udp_barricade,
     udp_cabinet, udp_chair, udp_coffin, udp_compressor, udp_crate, udp_ct, udp_decor,
     udp_dish, udp_drill, udp_dumpster, udp_fire, udp_firebarrel, udp_forge, udp_gate,

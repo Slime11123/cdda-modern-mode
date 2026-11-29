@@ -137,6 +137,15 @@ world_clock read_world_clock( const time_point &time )
              sun_angle, moon };
 }
 
+std::array<double, 3> frame_view::camera_position() const
+{
+    return {
+        map_origin[0] + static_cast<double>( eye_in_scene[0] ),
+        map_origin[2] * static_cast<double>( fp3d_camera::floor_height ) + eye_in_scene[1],
+        map_origin[1] + static_cast<double>( eye_in_scene[2] )
+    };
+}
+
 std::optional<frame_inputs> frame_history::prepare( const fp3d_snapshot::scene_snapshot &scene,
         const fp3d_camera::pose &camera, const fp3d_gpu_camera_math::matrix4 &clip_from_scene,
         int width, int height, bool overhead, world_clock clock, std::uint64_t history_epoch,
@@ -155,9 +164,18 @@ std::optional<frame_inputs> frame_history::prepare( const fp3d_snapshot::scene_s
     };
     std::optional<frame_view> previous;
     if( last_view_ && last_epoch_ == history_epoch && last_view_->width == width &&
-        last_view_->height == height && last_view_->overhead == overhead &&
-        last_view_->eye_in_water == view.eye_in_water && last_view_->map_origin == view.map_origin ) {
-        previous = last_view_;
+        last_view_->height == height && last_view_->overhead == overhead ) {
+        const auto eye = view.camera_position();
+        const auto last_eye = last_view_->camera_position();
+        // The renderer rebases the origin on every ordinary step. Reprojection
+        // uses world positions, so only a jump out of the nearby scene breaks history.
+        // A dive changes the medium uniform and moves the same camera. Keep
+        // pack-managed persistent buffers, including the adapted exposure.
+        constexpr double maximum_history_displacement = 16.0;
+        if( std::hypot( eye[0] - last_eye[0], eye[1] - last_eye[1],
+                       eye[2] - last_eye[2] ) <= maximum_history_displacement ) {
+            previous = last_view_;
+        }
     }
     const auto &weather = scene.weather;
     const auto &sky = scene.sky;

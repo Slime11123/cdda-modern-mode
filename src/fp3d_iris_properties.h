@@ -58,14 +58,20 @@ struct storage_buffer_property {
 };
 
 inline constexpr std::string_view custom_image_prefix = "customImage/";
+inline constexpr std::array<std::string_view, 8> color_buffer_aliases{
+    "gcolor", "gdepth", "gnormal", "composite", "gaux1", "gaux2", "gaux3", "gaux4"
+};
 
 struct pack_properties {
     std::string error;
     // Keep directive and property order for later macro preprocessing.
     std::map<std::string, std::vector<property_record>> documents;
     std::map<std::string, std::vector<std::string>> screens;
+    std::map<std::string, int> screen_columns;
     std::map<std::string, std::vector<std::string>> profiles;
     std::map<std::string, std::vector<std::string>> dimensions;
+    std::vector<std::string> required_features;
+    std::vector<std::string> optional_features;
     // Present when inspected with resolved shader options. An absent program
     // is enabled by default.
     std::map<std::string, bool> program_enabled;

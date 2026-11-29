@@ -3,6 +3,7 @@
 #define CATA_SRC_FP3D_IRIS_GPU_PROGRAM_H
 
 #if defined(TILES) && defined(ENABLE_FP3D)
+#include <limits>
 #include <string_view>
 
 #include "fp3d_iris_gpu_graph.h"
@@ -95,7 +96,8 @@ class program_samplers
                 const auto options = sampling.find( entry.name );
                 const bool linear = comparison || ( options != sampling.end() && options->second.linear );
                 const bool repeat = options != sampling.end() && options->second.repeat;
-                auto *&sampler = samplers_[comparison * 4 + linear * 2 + repeat];
+                const bool mipmapped = options != sampling.end() && options->second.mipmapped;
+                auto *&sampler = samplers_[mipmapped * 8 + comparison * 4 + linear * 2 + repeat];
                 if( !sampler ) {
                     SDL_GPUSamplerCreateInfo info{};
                     info.min_filter = info.mag_filter = linear ? SDL_GPU_FILTER_LINEAR : SDL_GPU_FILTER_NEAREST;
@@ -104,6 +106,10 @@ class program_samplers
                                               SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
                     info.enable_compare = comparison;
                     info.compare_op = SDL_GPU_COMPAREOP_LESS_OR_EQUAL;
+                    if( mipmapped ) {
+                        info.mipmap_mode = SDL_GPU_SAMPLERMIPMAPMODE_LINEAR;
+                        info.max_lod = std::numeric_limits<float>::max();
+                    }
                     sampler = SDL_CreateGPUSampler( device_, &info );
                     if( !sampler ) {
                         return false;
@@ -116,7 +122,7 @@ class program_samplers
 
     private:
         SDL_GPUDevice *device_;
-        std::array<SDL_GPUSampler *, 8> samplers_{};
+        std::array<SDL_GPUSampler *, 16> samplers_{};
 };
 
 // Owns SDL resources shared by every frame that uses this compiled program.
@@ -397,8 +403,20 @@ inline bool load_graphics_programs( SDL_GPUDevice *device, const pack_fullscreen
             ( pair.input.num_vertex_attributes || pair.input.num_vertex_buffers ) ) {
             return SDL_SetError( "Iris fullscreen pass %s cannot require vertex streams", pass.program.c_str() );
         }
+        auto sampling = pair.sampling;
+        for( const auto &[uniform, target] : pair.sampler_images ) {
+            const auto alias = pass.sampler_aliases.find( target );
+            const auto mip = std::find_if( pass.mipmapped_inputs.begin(), pass.mipmapped_inputs.end(),
+            [&]( const std::string &version ) {
+                return alias == pass.sampler_aliases.end() ?
+                       version.compare( 0, version.find( ':' ), target ) == 0 : alias->second == version;
+            } );
+            if( mip != pass.mipmapped_inputs.end() ) {
+                sampling[uniform].mipmapped = true;
+            }
+        }
         auto loaded = load_graphics_program( device, pair.vertex, pair.fragment, pair.input, colors, depth,
-                                             pair.sampling, pair.write_depth );
+                                             sampling, pair.write_depth );
         if( !loaded.program ) {
             const std::string error = SDL_GetError();
             return SDL_SetError( "Iris pass %s: %s", pass.program.c_str(), error.c_str() );

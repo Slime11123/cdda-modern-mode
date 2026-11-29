@@ -46,6 +46,7 @@ struct uniform_member {
 struct texture_sampling {
     bool linear = false;
     bool repeat = false;
+    bool mipmapped = false;
 };
 
 struct compute_layout {
@@ -78,11 +79,13 @@ struct shader_layout {
     std::optional<std::string> target_directive;
     std::map<std::string, std::string> buffer_formats;
     std::map<std::string, bool> buffer_clears;
+    std::set<std::string> buffer_mipmaps;
     std::map<std::string, std::array<float, 4>> buffer_clear_colors;
     std::optional<unsigned> shadow_resolution;
     std::optional<unsigned> noise_resolution;
     std::optional<float> wetness_half_life;
     std::optional<float> dryness_half_life;
+    std::optional<float> eye_brightness_half_life;
     std::optional<compute_layout> compute;
     std::string error;
 };

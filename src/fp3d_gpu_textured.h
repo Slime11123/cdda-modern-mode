@@ -81,18 +81,7 @@ float4 material_color(float2 uv, float4 color, float mode) {
     }
     return c;
 }
-#ifdef FP3D_REFLECTIVITY_MASK
-cbuffer Reflectivity : register(b0, space3) {
-    float4 surface_material;
-};
-float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0, float4 color : COLOR0,
-            nointerpolation float material_mode : TEXCOORD1, float forward_depth : TEXCOORD2,
-            float3 world_position : TEXCOORD3, float3 normal : TEXCOORD4) : SV_Target0 {
-    if (normal.y < 0.5) discard;
-    material_color(uv, color, material_mode);
-    return surface_material;
-}
-#elif defined(FP3D_SHADOW_CASTER)
+#ifdef FP3D_SHADOW_CASTER
 void main(float4 pos : SV_Position, float2 uv : TEXCOORD0, float4 color : COLOR0,
           nointerpolation float material_mode : TEXCOORD1) {
     material_color(uv, color, material_mode);
@@ -371,14 +360,18 @@ struct mesh_instance {
     std::array<float, 4> tint{1,1,1,1};
 };
 
-inline SDL_GPUVertexInputState native_mesh_vertex_input( bool terrain_light = false )
+inline constexpr unsigned iris_tangent_location = 7;
+
+inline SDL_GPUVertexInputState native_mesh_vertex_input( bool terrain_light = false,
+        bool tangent = false )
 {
     static constexpr SDL_GPUVertexBufferDescription buffers[] = {
         { 0, sizeof( fp3d_geometry::vertex ), SDL_GPU_VERTEXINPUTRATE_VERTEX, 0 },
         { 1, sizeof( mesh_instance ), SDL_GPU_VERTEXINPUTRATE_INSTANCE, 0 },
-        { 2, sizeof( Uint32 ), SDL_GPU_VERTEXINPUTRATE_INSTANCE, 0 }
+        { 2, sizeof( Uint32 ), SDL_GPU_VERTEXINPUTRATE_INSTANCE, 0 },
+        { 3, sizeof( Uint32 ), SDL_GPU_VERTEXINPUTRATE_VERTEX, 0 }
     };
-    static constexpr SDL_GPUVertexAttribute attributes[] = {
+    static constexpr std::array<SDL_GPUVertexAttribute, 9> attributes{ {
         { 0, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3, offsetof( fp3d_geometry::vertex, position ) },
         { 1, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2, offsetof( fp3d_geometry::vertex, uv ) },
         { 2, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, offsetof( fp3d_geometry::vertex, color ) },
@@ -386,11 +379,22 @@ inline SDL_GPUVertexInputState native_mesh_vertex_input( bool terrain_light = fa
         { 4, 1, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, offsetof( mesh_instance, uv_rect ) },
         { 5, 1, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, offsetof( mesh_instance, tint ) },
         { 6, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3, offsetof( fp3d_geometry::vertex, normal ) },
-        { 7, 2, SDL_GPU_VERTEXELEMENTFORMAT_UINT, 0 }
-    };
-    const Uint32 extra = terrain_light ? 0 : 1;
-    return { buffers, static_cast<Uint32>( SDL_arraysize( buffers ) ) - extra,
-             attributes, static_cast<Uint32>( SDL_arraysize( attributes ) ) - extra };
+        { 8, 2, SDL_GPU_VERTEXELEMENTFORMAT_UINT, 0 },
+        { iris_tangent_location, 3, SDL_GPU_VERTEXELEMENTFORMAT_UINT, 0 }
+    } };
+    if( tangent && !terrain_light ) {
+        static constexpr SDL_GPUVertexBufferDescription tangent_buffers[] = {
+            buffers[0], buffers[1], { 2, sizeof( Uint32 ), SDL_GPU_VERTEXINPUTRATE_VERTEX, 0 }
+        };
+        static constexpr auto tangent_attributes = []() {
+            auto result = attributes;
+            result[7] = { iris_tangent_location, 2, SDL_GPU_VERTEXELEMENTFORMAT_UINT, 0 };
+            return result;
+        }();
+        return { tangent_buffers, 3, tangent_attributes.data(), 8 };
+    }
+    const Uint32 extra = unsigned( terrain_light ) + unsigned( tangent );
+    return { buffers, 2 + extra, attributes.data(), 7 + extra };
 }
 
 struct directional_light {
@@ -439,7 +443,8 @@ struct shadow_maps {
     SDL_GPUTexture *point = nullptr;
 };
 
-enum class mesh_pass { opaque, badges, blend, overlay, count, shadow_caster, reflectivity_mask, unknown_background };
+enum class mesh_pass { opaque, badges, blend, overlay, count, shadow_caster,
+                       unknown_background, opaque_replay };
 
 class textured_pipeline
 {
@@ -487,9 +492,9 @@ class textured_pipeline
             info.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_NONE;
             info.depth_stencil_state.enable_depth_test = state != mesh_pass::overlay;
             shadow_caster_ = state == mesh_pass::shadow_caster;
-            mask_ = state == mesh_pass::reflectivity_mask;
             info.depth_stencil_state.enable_depth_write = state == mesh_pass::opaque || shadow_caster_;
-            info.depth_stencil_state.compare_op = mask_ || state == mesh_pass::unknown_background ?
+            info.depth_stencil_state.compare_op = state == mesh_pass::unknown_background ||
+                                                 state == mesh_pass::opaque_replay ?
                                                  SDL_GPU_COMPAREOP_EQUAL : SDL_GPU_COMPAREOP_LESS;
             if( !shadow_caster_ ) {
                 info.target_info.color_target_descriptions = &color;
@@ -516,7 +521,7 @@ class textured_pipeline
             SDL_BindGPUGraphicsPipeline( pass, pipeline_ );
             const vertex_uniforms uniforms{ camera, light };
             SDL_PushGPUVertexUniformData( cmd, 0, &uniforms, sizeof( uniforms ) );
-            if( !shadow_caster_ && !mask_ ) {
+            if( !shadow_caster_ ) {
                 SDL_PushGPUFragmentUniformData( cmd, 0, &atmosphere, sizeof( atmosphere ) );
             }
             const SDL_GPUTextureSamplerBinding textures[] = {
@@ -528,7 +533,7 @@ class textured_pipeline
                 { pbr ? pbr : atlas, sampler_ },
                 { water_depth, sampler_ }
             };
-            const Uint32 sampler_count = shadow_caster_ || mask_ ? 1 : ( water_depth ? 7 : 6 );
+            const Uint32 sampler_count = shadow_caster_ ? 1 : ( water_depth ? 7 : 6 );
             SDL_BindGPUFragmentSamplers( pass, 0, textures, sampler_count );
             const SDL_GPUBufferBinding data{ instances, 0 };
             SDL_BindGPUVertexBuffers( pass, 1, &data, 1 );
@@ -549,7 +554,6 @@ class textured_pipeline
         SDL_GPUGraphicsPipeline *pipeline_ = nullptr;
         SDL_GPUSampler *sampler_ = nullptr;
         bool shadow_caster_ = false;
-        bool mask_ = false;
 };
 
 // Borrow only from the same SDL renderer/device, with no GPU readback.

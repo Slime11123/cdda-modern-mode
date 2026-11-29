@@ -74,6 +74,7 @@
 #include "cata_imgui.h"
 
 #if defined(TILES) && defined(ENABLE_FP3D)
+#include "fp3d_compositor.h"
 #include "fp3d_menu_demo_worker.inc"
 #include "fp3d_menu_startup.h"
 #endif
@@ -984,6 +985,9 @@ int main( int argc, const char *argv[] )
         }
 
         shared_ptr_fast<ui_adaptor> ui = g->create_or_get_main_ui_adaptor();
+#if defined(TILES) && defined(ENABLE_FP3D)
+        fp3d_compositor::finish_iris_world_loading();
+#endif
         get_event_bus().send<event_type::game_begin>( getVersionString() );
         while( !do_turn() ) {}
     }

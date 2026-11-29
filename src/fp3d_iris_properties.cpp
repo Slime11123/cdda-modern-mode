@@ -57,12 +57,9 @@ std::vector<std::string> words( const std::string &value )
 
 std::string color_buffer_name( std::string_view name )
 {
-    constexpr std::array<std::string_view, 8> aliases{
-        "gcolor", "gdepth", "gnormal", "composite", "gaux1", "gaux2", "gaux3", "gaux4"
-    };
-    const auto alias = std::find( aliases.begin(), aliases.end(), name );
-    if( alias != aliases.end() ) {
-        return "colortex" + std::to_string( alias - aliases.begin() );
+    const auto alias = std::find( color_buffer_aliases.begin(), color_buffer_aliases.end(), name );
+    if( alias != color_buffer_aliases.end() ) {
+        return "colortex" + std::to_string( alias - color_buffer_aliases.begin() );
     }
     constexpr std::string_view prefix = "colortex";
     if( name.substr( 0, prefix.size() ) != prefix || name.size() <= prefix.size() ) {
@@ -644,12 +641,33 @@ pack_properties inspect_properties( const pack_text &pack, const property_macros
                     const auto name = key.substr( program_prefix.size(),
                                                  key.size() - program_prefix.size() - enabled_suffix.size() );
                     result.program_enabled[name] = *value;
+                } else if( key == "iris.features.required" || key == "iris.features.optional" ) {
+                    auto &features = key == "iris.features.required" ? result.required_features :
+                                     result.optional_features;
+                    features = words( record.value );
+                    for( auto &feature : features ) {
+                        std::transform( feature.begin(), feature.end(), feature.begin(), []( unsigned char ch ) {
+                            return static_cast<char>( std::toupper( ch ) );
+                        } );
+                    }
                 } else if( key == "sliders" ) {
                     result.sliders = words( record.value );
                 } else if( key.compare( 0, 8, "profile." ) == 0 ) {
                     result.profiles[key.substr( 8 )] = words( record.value );
-                } else if( key == "screen" || ( key.compare( 0, 7, "screen." ) == 0 &&
-                            key != "screen.columns" && key.rfind( ".columns" ) != key.size() - 8 ) ) {
+                } else if( key.compare( 0, 7, "screen." ) == 0 && key.size() >= 14 &&
+                            key.compare( key.size() - 8, 8, ".columns" ) == 0 ) {
+                    const auto tokens = words( record.value );
+                    if( tokens.size() == 1 ) {
+                        const auto &number = tokens.front();
+                        const auto end = number.data() + number.size();
+                        int columns = 0;
+                        const auto parsed = std::from_chars( number.data(), end, columns );
+                        if( parsed.ec == std::errc{} && parsed.ptr == end && columns >= 1 && columns <= 8 ) {
+                            result.screen_columns[key == "screen.columns" ? "" : key.substr( 7, key.size() - 15 )] =
+                                columns;
+                        }
+                    }
+                } else if( key == "screen" || key.compare( 0, 7, "screen." ) == 0 ) {
                     result.screens[key == "screen" ? "" : key.substr( 7 )] = words( record.value );
                 }
             }
@@ -719,6 +737,8 @@ pack_source prepare_pack_source( const std::filesystem::path &path )
     }
     if( result.programs.empty() ) {
         result.error = "No Iris programs for the Overworld";
+    } else {
+        result.settings = inspect_shader_settings( result.text, result.properties );
     }
     return result;
 }
@@ -737,6 +757,13 @@ pack_compilation prepare_pack_compilation( const pack_source &pack, const proper
     for( const auto &path : pack.programs ) {
         const auto slash = path.rfind( '/' );
         const auto name = slash == path.npos ? path : path.substr( slash + 1 );
+        auto profile_override = pack.effective_options.programs.find( path );
+        if( profile_override == pack.effective_options.programs.end() ) {
+            profile_override = pack.effective_options.programs.find( name );
+        }
+        if( profile_override != pack.effective_options.programs.end() && !profile_override->second ) {
+            continue;
+        }
         auto condition = result.properties.program_enabled.find( path );
         if( condition == result.properties.program_enabled.end() ) {
             condition = result.properties.program_enabled.find( name );

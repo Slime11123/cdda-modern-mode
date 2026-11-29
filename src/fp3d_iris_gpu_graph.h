@@ -5,13 +5,16 @@
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_gpu.h>
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
 #include <functional>
+#include <iterator>
 #include <map>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "fp3d_iris_gpu_images.h"
@@ -19,6 +22,48 @@
 
 namespace fp3d_iris
 {
+// A slot keeps its value between draws in the same pass. Store complete
+// packets only at the points where those values change.
+class draw_uniforms
+{
+    public:
+        struct change {
+            size_t first_draw;
+            std::vector<std::uint8_t> bytes;
+        };
+
+        void append( std::vector<std::uint8_t> bytes ) {
+            if( changes_.empty() || changes_.back().bytes != bytes ) {
+                changes_.push_back( { count_, std::move( bytes ) } );
+            }
+            ++count_;
+        }
+
+        void repeat_last( size_t draws = 1 ) {
+            SDL_assert( !changes_.empty() );
+            count_ += draws;
+        }
+
+        void clear() {
+            changes_.clear();
+            count_ = 0;
+        }
+
+        size_t size() const { return count_; }
+        bool empty() const { return count_ == 0; }
+        const std::vector<change> &changes() const { return changes_; }
+
+        // The indexed shadow replay needs random access to each draw's bytes.
+        const std::vector<std::uint8_t> &operator[]( size_t draw ) const {
+            return std::prev( std::upper_bound( changes_.begin(), changes_.end(), draw,
+            []( size_t index, const change &entry ) { return index < entry.first_draw; } ) )->bytes;
+        }
+
+    private:
+        size_t count_ = 0;
+        std::vector<change> changes_;
+};
+
 struct graphics_stage {
     SDL_GPUGraphicsPipeline *pipeline = nullptr;
     // Same order as graph_pass::reads, matching the compiled shader slots.
@@ -30,8 +75,8 @@ struct graphics_stage {
     std::vector<SDL_GPUSampler *> vertex_samplers{};
     // Empty uses the stage-wide constants. Otherwise every indexed draw has
     // its own complete vertex constant block, in draw order.
-    std::vector<std::vector<std::uint8_t>> draw_vertex_constants{};
-    std::vector<std::vector<std::uint8_t>> draw_fragment_constants{};
+    draw_uniforms draw_vertex_constants{};
+    draw_uniforms draw_fragment_constants{};
     bool allow_empty_geometry = false;
     size_t readonly_textures = 0;
     std::vector<SDL_GPUBuffer *> vertex_storage{};
@@ -108,7 +153,8 @@ inline bool record_gpu_graph( SDL_GPUCommandBuffer *command,
         const std::map<std::string, graph_image_spec> &image_specs = {},
         const std::function<bool( const graph_pass & )> &after_graphics = {},
         const std::function<bool( const graph_pass & )> &before_graphics = {},
-        const std::map<std::string, graph_texture> &readonly_images = {}, SDL_GPUDevice *device = nullptr )
+        const std::map<std::string, graph_texture> &readonly_images = {}, SDL_GPUDevice *device = nullptr,
+        const std::map<std::string, graph_texture> &mip_images = {} )
 {
     const auto graph = validate_graph( external, passes, frame_output );
     if( !graph.error.empty() ) {
@@ -120,6 +166,10 @@ inline bool record_gpu_graph( SDL_GPUCommandBuffer *command,
     const auto lookup = [&]( const std::string &name ) -> SDL_GPUTexture * {
         const auto image = images.find( name );
         return image == images.end() ? nullptr : image->second;
+    };
+    const auto mip_texture = [&]( const std::string &name ) {
+        const auto found = mip_images.find( name.substr( 0, name.find( ':' ) ) );
+        return found == mip_images.end() ? nullptr : found->second.get();
     };
     const auto compatible_load = [&]( const std::string &source, const std::string &destination ) {
         const auto from = image_specs.find( source );
@@ -150,6 +200,13 @@ inline bool record_gpu_graph( SDL_GPUCommandBuffer *command,
     // Validate all stages and physical aliases before recording any commands.
     for( size_t index = 0; index < passes.size(); ++index ) {
         const auto &pass = passes[index];
+        for( const auto &name : pass.mipmapped_inputs ) {
+            if( !mip_texture( name ) || !image_specs.count( name ) ||
+                ( std::find( pass.reads.begin(), pass.reads.end(), name ) == pass.reads.end() &&
+                  std::find( pass.vertex_reads.begin(), pass.vertex_reads.end(), name ) == pass.vertex_reads.end() ) ) {
+                return SDL_SetError( "Invalid Iris mipmap input %s in %s", name.c_str(), pass.program.c_str() );
+            }
+        }
         const std::vector<SDL_GPUSampler *> *samplers = nullptr;
         if( pass.kind == pass_kind::compute ) {
             const auto stage = compute.find( pass.program );
@@ -187,7 +244,8 @@ inline bool record_gpu_graph( SDL_GPUCommandBuffer *command,
                                                &stage->second.draw_fragment_constants } ) {
                     if( !constants->empty() &&
                         ( pass.kind != pass_kind::geometry || constants->size() != draws.size() ||
-                          std::any_of( constants->begin(), constants->end(), []( const auto &bytes ) {
+                          std::any_of( constants->changes().begin(), constants->changes().end(), []( const auto &entry ) {
+                              const auto &bytes = entry.bytes;
                               return bytes.empty() || bytes.size() % 16 != 0 || bytes.size() > 65536;
                           } ) ) ) {
                         return SDL_SetError( "Invalid Iris per-draw constants in %s", pass.program.c_str() );
@@ -225,11 +283,13 @@ inline bool record_gpu_graph( SDL_GPUCommandBuffer *command,
             const float w = std::trunc( width * viewport.scale );
             const float h = std::trunc( height * viewport.scale );
             const float x = std::trunc( width * viewport.x );
-            const float bottom = std::trunc( height * viewport.y );
-            if( w < 1 || h < 1 || x + w > width || bottom + h > height ) {
+            // Lowered pack UVs and gl_FragCoord both use texture row zero as
+            // their Y origin. The viewport offset uses that same coordinate.
+            const float y = std::trunc( height * viewport.y );
+            if( w < 1 || h < 1 || x + w > width || y + h > height ) {
                 return SDL_SetError( "Iris viewport exceeds its attachment in %s", pass.program.c_str() );
             }
-            viewports.emplace( pass.program, SDL_GPUViewport{ x, height - bottom - h, w, h, 0, 1 } );
+            viewports.emplace( pass.program, SDL_GPUViewport{ x, y, w, h, 0, 1 } );
         }
         const size_t readonly = pass.kind == pass_kind::compute ? compute.at( pass.program ).readonly_textures :
                                 stages.at( pass.program ).readonly_textures;
@@ -295,7 +355,11 @@ inline bool record_gpu_graph( SDL_GPUCommandBuffer *command,
         }
         SDL_EndGPUCopyPass( copy );
     }
+    std::map<SDL_GPUTexture *, std::string_view> mip_contents;
     for( const auto &pass : passes ) {
+        const auto sampled_texture = [&]( const std::string &name ) {
+            return pass.mipmapped_inputs.count( name ) ? mip_texture( name ) : lookup( name );
+        };
         std::vector<SDL_GPUTextureSamplerBinding> bindings;
         std::vector<SDL_GPUTexture *> readonly_bindings;
         const auto &samplers = pass.kind == pass_kind::compute ?
@@ -304,7 +368,7 @@ inline bool record_gpu_graph( SDL_GPUCommandBuffer *command,
                                 stages.at( pass.program ).readonly_textures;
         const size_t sampled = pass.reads.size() - readonly;
         for( size_t index = 0; index < sampled; ++index ) {
-            bindings.push_back( { lookup( pass.reads[index] ), samplers[index] } );
+            bindings.push_back( { sampled_texture( pass.reads[index] ), samplers[index] } );
         }
         for( size_t index = sampled; index < pass.reads.size(); ++index ) {
             const auto &name = pass.reads[index];
@@ -314,10 +378,23 @@ inline bool record_gpu_graph( SDL_GPUCommandBuffer *command,
         if( pass.kind != pass_kind::compute && before_graphics && !before_graphics( pass ) ) {
             return false;
         }
+        if( before_graphics && !pass.native_color.empty() ) {
+            // Native overlays may update the color attachment in place.
+            mip_contents.erase( mip_texture( pass.native_color ) );
+        }
         const bool skip_dispatch = pass.kind == pass_kind::compute && compute.at( pass.program ).skip_dispatch;
         const bool needs_readonly_copy = !skip_dispatch && std::any_of( pass.reads.begin() + sampled, pass.reads.end(),
         [&]( const std::string &name ) { return !integer_graph_format( image_specs.at( name ).format ); } );
-        if( !pass.color_loads.empty() || !pass.depth_load.empty() || needs_readonly_copy ) {
+        std::vector<const std::string *> mip_updates;
+        for( const auto &name : pass.mipmapped_inputs ) {
+            auto &cached = mip_contents[mip_texture( name )];
+            if( cached != name ) {
+                cached = name;
+                mip_updates.push_back( &name );
+            }
+        }
+        if( !pass.color_loads.empty() || !pass.depth_load.empty() || needs_readonly_copy ||
+            !mip_updates.empty() ) {
             auto *copy = SDL_BeginGPUCopyPass( command );
             if( !copy ) {
                 return false;
@@ -336,6 +413,13 @@ inline bool record_gpu_graph( SDL_GPUCommandBuffer *command,
             if( !pass.depth_load.empty() ) {
                 copy_image( pass.depth_load, pass.depth_write );
             }
+            for( const auto *entry : mip_updates ) {
+                const auto &name = *entry;
+                const auto &spec = image_specs.at( name );
+                const SDL_GPUTextureLocation from{ lookup( name ), 0, 0, 0, 0, 0 };
+                const SDL_GPUTextureLocation to{ mip_texture( name ), 0, 0, 0, 0, 0 };
+                SDL_CopyGPUTextureToTexture( copy, &from, &to, spec.width, spec.height, 1, false );
+            }
             for( size_t index = sampled; !skip_dispatch && index < pass.reads.size(); ++index ) {
                 const auto &name = pass.reads[index];
                 const auto &spec = image_specs.at( name );
@@ -349,6 +433,9 @@ inline bool record_gpu_graph( SDL_GPUCommandBuffer *command,
                 SDL_CopyGPUTextureToTexture( copy, &from, &to, spec.width, spec.height, spec.depth, false );
             }
             SDL_EndGPUCopyPass( copy );
+        }
+        for( const auto *name : mip_updates ) {
+            SDL_GenerateMipmapsForGPUTexture( command, mip_texture( *name ) );
         }
         if( skip_dispatch ) {
             continue;
@@ -436,7 +523,7 @@ inline bool record_gpu_graph( SDL_GPUCommandBuffer *command,
         if( !pass.vertex_reads.empty() ) {
             std::vector<SDL_GPUTextureSamplerBinding> vertex_bindings;
             for( size_t index = 0; index < pass.vertex_reads.size(); ++index ) {
-                vertex_bindings.push_back( { lookup( pass.vertex_reads[index] ), stage.vertex_samplers[index] } );
+                vertex_bindings.push_back( { sampled_texture( pass.vertex_reads[index] ), stage.vertex_samplers[index] } );
             }
             SDL_BindGPUVertexSamplers( render, 0, vertex_bindings.data(), vertex_bindings.size() );
         }
@@ -461,14 +548,20 @@ inline bool record_gpu_graph( SDL_GPUCommandBuffer *command,
                                            stage.fragment_constants.size() );
         }
         if( pass.kind == pass_kind::geometry ) {
+            const auto &vertex_changes = stage.draw_vertex_constants.changes();
+            const auto &fragment_changes = stage.draw_fragment_constants.changes();
+            auto vertex_change = vertex_changes.begin();
+            auto fragment_change = fragment_changes.begin();
             for( size_t index = 0; index < stage.draws.size(); ++index ) {
-                if( !stage.draw_vertex_constants.empty() ) {
-                    const auto &bytes = stage.draw_vertex_constants[index];
+                if( vertex_change != vertex_changes.end() && vertex_change->first_draw == index ) {
+                    const auto &bytes = vertex_change->bytes;
                     SDL_PushGPUVertexUniformData( command, 0, bytes.data(), bytes.size() );
+                    ++vertex_change;
                 }
-                if( !stage.draw_fragment_constants.empty() ) {
-                    const auto &bytes = stage.draw_fragment_constants[index];
+                if( fragment_change != fragment_changes.end() && fragment_change->first_draw == index ) {
+                    const auto &bytes = fragment_change->bytes;
                     SDL_PushGPUFragmentUniformData( command, 0, bytes.data(), bytes.size() );
+                    ++fragment_change;
                 }
                 if( !stage.draws[index].record( render ) ) {
                     SDL_EndGPURenderPass( render );
