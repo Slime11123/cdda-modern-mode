@@ -1,6 +1,7 @@
 #pragma once
 #ifndef CATA_SRC_FP3D_REGRESSION_H
 #define CATA_SRC_FP3D_REGRESSION_H
+#include <cstddef>
 #include <cstdint>
 struct SDL_Renderer;
 struct SDL_GPUDevice;
@@ -33,13 +34,18 @@ void action_started();
 void native_turn_finished();
 // Opt-in QA sampling of actual presents and native snapshot costs.
 void presented( SDL_Renderer *renderer );
+void iris_loading_progress_drawn( SDL_Renderer *renderer, std::size_t completed, std::size_t total );
 bool iris_water_qa_sampling();
 bool iris_water_qa_depth_requested();
 void iris_water_qa_save_depth( SDL_GPUDevice *device, SDL_GPUFence *fence,
                               SDL_GPUTransferBuffer *buffer, std::uint32_t width, std::uint32_t height );
 void iris_water_qa_submitted( const fp3d_snapshot::scene_snapshot &scene, int eye_in_water,
-                             unsigned water_instances, float eye_height );
+                              unsigned water_instances, float eye_height, bool overhead,
+                              unsigned weather_quads, bool pack_weather );
+void iris_water_qa_native_submitted( bool overhead );
 void iris_water_qa_capture( SDL_Renderer *renderer );
+const char *iris_feature_qa_directory();
+void iris_feature_qa_disable_lights();
 void snapshot_captured( double milliseconds );
 void snapshot_costs( double detail_ms, double distant_ms, double perception_ms, double cells_ms );
 // Full capture cost including connect_stairs() and the weather column sort, and

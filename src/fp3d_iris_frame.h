@@ -53,6 +53,8 @@ struct frame_view {
     bool overhead;
     // Iris isEyeInWater uses 0 for air and 1 for water.
     int eye_in_water = 0;
+
+    std::array<double, 3> camera_position() const;
 };
 
 struct frame_inputs {

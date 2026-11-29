@@ -576,7 +576,7 @@ terrain_kind classify( const std::string &id )
 // Presentation-only actor scale from the F5 3D settings (50..130 %, default
 // 80 %). Only the world-space billboard height changes, and the quad grows
 // upwards from the actor's own feet, so ground contact, the tile centre, the
-// equipment/status overlay alignment and the native 2D tile size all stay as
+// equipment overlay alignment and the native 2D tile size all stay as
 // they are. Map position, collision volume, speed, reach and game rules are
 // never read or written here.
 float actor_scale( bool character )
@@ -596,7 +596,8 @@ sprite describe_creature( const Creature &critter, const avatar &you, const map 
 {
     sprite image;
     image.position = critter.pos_abs();
-    image.mirrored = critter.facing == FacingDirection::LEFT;
+    image.is_avatar = &critter == &you;
+    image.mirrored = !image.is_avatar && critter.facing == FacingDirection::LEFT;
     // Copy already-present native effect IDs once; never synthesize gameplay
     // statuses from damage or reveal unseen actor metadata.
     std::unordered_set<std::string> active_effects;
@@ -620,6 +621,7 @@ sprite describe_creature( const Creature &critter, const avatar &you, const map 
         default:
             break;
     }
+    std::vector<std::string> character_status_icons;
     if( const monster *mon = critter.as_monster() ) {
         if( mon->has_flag( mon_flag_COPY_AVATAR_LOOK ) || mon->has_flag( mon_flag_COPY_SUMMONER_LOOK ) ) {
             // Do not expose the true species beneath an apparent copied form.
@@ -642,18 +644,29 @@ sprite describe_creature( const Creature &critter, const avatar &you, const map 
             return mutation.override_look.has_value();
         } );
         if( overrides.empty() ) {
-            image.id = image.male ? "npc_male" : "npc_female";
+            image.id = image.is_avatar ? ( image.male ? "player_male" : "player_female" ) :
+                       ( image.male ? "npc_male" : "npc_female" );
             image.overlays = character->get_overlay_ids();
         } else {
             image.id = overrides.front()->override_look->id;
             image.overlays = character->get_overlay_ids_when_override_look();
         }
+        const std::string movement = character->current_movement_mode().str();
+        image.overlays.erase( std::remove_if( image.overlays.begin(), image.overlays.end(),
+        [&]( const auto & overlay ) {
+            if( overlay.first == movement || overlay.first.compare( 0, 7, "effect_" ) == 0 ) {
+                if( overlay.first != "effect_bleed" ) {
+                    character_status_icons.emplace_back( "overlay_" + overlay.first );
+                }
+                return true;
+            }
+            return false;
+        } ), image.overlays.end() );
     }
     // Map every remaining UndeadPeople effect marker to its exact active
     // effect ID. The pack-only temp/morale_wet art stays dormant unless an
     // optional mod actually registers that effect. Urgent effects come first;
-    // four displayed badges per creature avoid long ribbons across the world.
-    if( active_effects.empty() ) { return image; }
+    // the renderer limits the column to four icons that have tileset art.
     // Keep lookup keys owned once, instead of constructing a temporary string
     // for every effect probe on every creature in every snapshot.
     static const std::string extra_effects_by_priority[] = {
@@ -709,14 +722,15 @@ sprite describe_creature( const Creature &critter, const avatar &you, const map 
         "morale_wet",
         "temp"
     };
-    const unsigned reserved = static_cast<unsigned>( image.alerted ) +
-                              static_cast<unsigned>( image.bleeding );
     for( const std::string &id : extra_effects_by_priority ) {
-        if( reserved + image.status_icons.size() >= 4 ) {
-            break;
-        }
         if( active_effects.count( id ) != 0 ) {
             image.status_icons.emplace_back( std::string( "overlay_effect_" ) + id );
+        }
+    }
+    for( const std::string &icon : character_status_icons ) {
+        if( std::find( image.status_icons.begin(), image.status_icons.end(), icon ) ==
+            image.status_icons.end() ) {
+            image.status_icons.push_back( icon );
         }
     }
     // Use the same native-size baseline as the avatar (medium = 1.8m).
@@ -724,7 +738,11 @@ sprite describe_creature( const Creature &critter, const avatar &you, const map 
     // The 3D settings then shrink the drawn billboard only (default 80%):
     // height stays native so picking and reach never change with a display
     // preference.
-    image.display_scale = actor_scale( image.kind == sprite_kind::character );
+    if( image.is_avatar ) {
+        image.height = you.is_crouching() ? 1.2f : 1.8f;
+    } else {
+        image.display_scale = actor_scale( image.kind == sprite_kind::character );
+    }
     return image;
 }
 
@@ -916,29 +934,33 @@ bool is_chain_gate( const std::string &id )
 }
 
 std::vector<fp3d_furniture::part> glass_barrier_parts( bool railing,
-        const std::array<bool, 4> &neighbours )
+        const std::array<bool, 4> &neighbours, bool covered )
 {
-    const float height = railing ? 1.10f : fp3d_camera::floor_height;
+    const float height = railing ? 1.10f : fp3d_camera::floor_height - ( covered ? .08f : 0.f );
     const float sill = railing ? .12f : .055f;
     constexpr float frame = .06f;
+    constexpr float post = .085f;
+    // Start each span at the post face so their caps never overlap.
+    constexpr float span = .5f - post / 2;
+    constexpr float center = .5f - span / 2;
     auto links = neighbours;
     if( std::none_of( links.begin(), links.end(), []( bool connected ) { return connected; } ) ) {
         links[1] = links[3] = true;
     }
-    std::vector<fp3d_furniture::part> parts{ { 0, 0, .085f, .085f, 0, height } };
+    std::vector<fp3d_furniture::part> parts{ { 0, 0, post, post, 0, height } };
     for( unsigned direction = 0; direction < links.size(); ++direction ) {
         if( !links[direction] ) {
             continue;
         }
         const bool along_x = direction % 2 != 0;
-        const float offset = ( direction == 1 || direction == 2 ) ? .25f : -.25f;
+        const float offset = ( direction == 1 || direction == 2 ) ? center : -center;
         const float x = along_x ? offset : 0.f;
         const float z = along_x ? 0.f : offset;
-        parts.push_back( { x, z, along_x ? .5f : frame, along_x ? frame : .5f,
+        parts.push_back( { x, z, along_x ? span : frame, along_x ? frame : span,
                            height - frame, height } );
-        parts.push_back( { x, z, along_x ? .5f : frame, along_x ? frame : .5f,
+        parts.push_back( { x, z, along_x ? span : frame, along_x ? frame : span,
                            sill - .04f, sill } );
-        parts.push_back( { x, z, along_x ? .5f : .012f, along_x ? .012f : .5f,
+        parts.push_back( { x, z, along_x ? span : .012f, along_x ? .012f : span,
                            sill, height - frame, false, true } );
     }
     return parts;
@@ -2808,35 +2830,7 @@ static scene_snapshot capture_impl( avatar &you, const map &here, int above, int
         // body and clothing overlays the 2D renderer uses, on the avatar's real
         // tile and storey. It is never a creature target and the first-person
         // drawer ignores it, so the avatar is never drawn twice.
-        sprite avatar_image;
-        avatar_image.kind = sprite_kind::character;
-        avatar_image.is_avatar = true;
-        avatar_image.position = result.origin;
-        avatar_image.male = you.male;
-        const auto overrides = you.get_functioning_mutations( true, false,
-        []( const mutation_branch & mutation ) {
-            return mutation.override_look.has_value();
-        } );
-        if( overrides.empty() ) {
-            avatar_image.id = you.male ? "player_male" : "player_female";
-            avatar_image.overlays = you.get_overlay_ids();
-        } else {
-            avatar_image.id = overrides.front()->override_look->id;
-            avatar_image.overlays = you.get_overlay_ids_when_override_look();
-        }
-        // Movement signs use oversized transparent canvases in native tilesets.
-        // Keep them off the body atlas so changing gait cannot rescale/blur it.
-        const std::string movement = you.current_movement_mode().str();
-        avatar_image.overlays.erase( std::remove_if( avatar_image.overlays.begin(),
-        avatar_image.overlays.end(), [&]( const auto &overlay ) {
-            if( overlay.first != movement ) {
-                return false;
-            }
-            avatar_image.status_icons.emplace_back( "overlay_" + movement );
-            return true;
-        } ), avatar_image.overlays.end() );
-        avatar_image.height = you.is_crouching() ? 1.2f : 1.8f;
-        result.sprites.push_back( std::move( avatar_image ) );
+        result.sprites.push_back( describe_creature( you, you, here ) );
     }
     if( fresh ) {
         capture_landscape( result );

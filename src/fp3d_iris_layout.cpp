@@ -321,6 +321,7 @@ shader_layout parse_shader_layout( std::string json )
         };
         result.wetness_half_life = read_half_life( "wetness_half_life" );
         result.dryness_half_life = read_half_life( "dryness_half_life" );
+        result.eye_brightness_half_life = read_half_life( "eye_brightness_half_life" );
         if( object.has_member( "buffer_formats" ) ) {
             for( const JsonObject format : object.get_array( "buffer_formats" ) ) {
                 const auto name = format.get_string( "image" );
@@ -335,6 +336,14 @@ shader_layout parse_shader_layout( std::string json )
                 const auto name = entry.get_string( "image" );
                 if( name.empty() || !result.buffer_clears.emplace( name, entry.get_bool( "enabled" ) ).second ) {
                     throw std::runtime_error( "Invalid or duplicate Iris buffer clear declaration" );
+                }
+            }
+        }
+        if( object.has_member( "buffer_mipmaps" ) ) {
+            for( const JsonValue value : object.get_array( "buffer_mipmaps" ) ) {
+                const auto name = value.get_string();
+                if( name.empty() || !result.buffer_mipmaps.insert( name ).second ) {
+                    throw std::runtime_error( "Invalid Iris mipmap declaration" );
                 }
             }
         }
@@ -525,6 +534,11 @@ uniform_values native_frame_uniform_values( const frame_inputs &frame )
     uniform_values values{
         { "isEyeInWater", std::vector<std::int32_t>{ frame.current.eye_in_water } },
         { "rainStrength", std::vector<float>{ frame.rain_strength } },
+        // Geometry draw binders replace these when an entity or block entity is rendered.
+        { "entityId", std::vector<std::int32_t>{ -1 } },
+        { "blockEntityId", std::vector<std::int32_t>{ -1 } },
+        // Native lightning flashes affect sky and fog colors without rendering a bolt entity.
+        { "lightningBoltPosition", std::vector<float>{ 0.f, 0.f, 0.f, 0.f } },
         { "eyeBrightness", std::vector<std::int32_t>{ frame.eye_brightness[0], frame.eye_brightness[1] } },
         { "blindness", std::vector<float>{ frame.blind ? 1.f : 0.f } },
         { "darknessFactor", std::vector<float>{ frame.darkness ? 1.f : 0.f } },
@@ -547,14 +561,8 @@ uniform_values native_frame_uniform_values( const frame_inputs &frame )
         { "fogColor", std::vector<float>( frame.fog_color.begin(), frame.fog_color.end() ) },
         { "fogStart", std::vector<float>{ frame.fog_distance > frame.fog_start ? frame.fog_start : 0.f } }
     };
-    const auto add_camera_position = [&]( const frame_view &view, const char *position_name,
+    const auto add_camera_position = [&]( const std::array<double, 3> &position, const char *position_name,
     const char *integer_name, const char *fraction_name ) {
-        // World geometry is X east, Y up, Z south, in renderer units.
-        const std::array<double, 3> position{
-            view.map_origin[0] + static_cast<double>( view.eye_in_scene[0] ),
-            view.map_origin[2] * static_cast<double>( fp3d_camera::floor_height ) + view.eye_in_scene[1],
-            view.map_origin[1] + static_cast<double>( view.eye_in_scene[2] )
-        };
         values.emplace( position_name, std::vector<float>( position.begin(), position.end() ) );
         std::vector<std::int32_t> whole;
         std::vector<float> fraction;
@@ -570,12 +578,16 @@ uniform_values native_frame_uniform_values( const frame_inputs &frame )
         values.emplace( integer_name, std::move( whole ) );
         values.emplace( fraction_name, std::move( fraction ) );
     };
-    add_camera_position( frame.current, "cameraPosition", "cameraPositionInt", "cameraPositionFract" );
-    add_camera_position( frame.previous ? *frame.previous : frame.current, "previousCameraPosition",
+    const auto camera = frame.current.camera_position();
+    add_camera_position( camera, "cameraPosition", "cameraPositionInt", "cameraPositionFract" );
+    add_camera_position( frame.previous ? frame.previous->camera_position() : camera, "previousCameraPosition",
                          "previousCameraPositionInt", "previousCameraPositionFract" );
-    values.emplace( "eyeAltitude", std::vector<float>{
-        std::get<std::vector<float>>( values.at( "cameraPosition" ) )[1]
+    values.emplace( "eyePosition", std::vector<float>{
+        static_cast<float>( camera[0] - frame.relative_eye[0] ),
+        static_cast<float>( camera[1] - frame.relative_eye[1] ),
+        static_cast<float>( camera[2] - frame.relative_eye[2] )
     } );
+    values.emplace( "eyeAltitude", std::vector<float>{ static_cast<float>( camera[1] ) } );
     if( width > 0 && height > 0 ) {
         values.emplace( "aspectRatio", std::vector<float>{ width / height } );
         values.emplace( "viewWidth", std::vector<float>{ width } );
@@ -591,6 +603,7 @@ namespace
 using expression_value = std::vector<double>;
 using expression_lookup = std::function<expression_value( std::string_view )>;
 using smooth_expression = std::function<double( size_t, double, double, double )>;
+using random_expression = std::function<double( size_t )>;
 
 double scalar( const expression_value &value )
 {
@@ -604,8 +617,8 @@ class uniform_expression
 {
     public:
         uniform_expression( std::string_view text, const expression_lookup &lookup,
-                            const smooth_expression &smooth ) :
-            rest_( text ), lookup_( lookup ), smooth_( smooth ) {}
+                            const smooth_expression &smooth, const random_expression &random ) :
+            rest_( text ), lookup_( lookup ), smooth_( smooth ), random_( random ) {}
 
         expression_value evaluate() {
             auto value = parse( 0, 0 );
@@ -690,6 +703,11 @@ class uniform_expression
                 const auto down = arguments.size() > 2 ? scalar( arguments[first + 2] ) : up;
                 return { smooth_( call_site, target, up, down ) };
             }
+            if( name == "random" && ( arguments.empty() || arguments.size() == 2 ) ) {
+                const double value = random_( call_site );
+                return { arguments.empty() ? value :
+                         scalar( arguments[0] ) + value * ( scalar( arguments[1] ) - scalar( arguments[0] ) ) };
+            }
             return call( name, arguments );
         }
 
@@ -717,16 +735,21 @@ class uniform_expression
                 if( name == "abs" ) { return { std::abs( arg( 0 ) ) }; }
                 if( name == "sqrt" ) { return { std::sqrt( arg( 0 ) ) }; }
                 if( name == "exp" ) { return { std::exp( arg( 0 ) ) }; }
+                if( name == "log" ) { return { std::log( arg( 0 ) ) }; }
                 if( name == "floor" ) { return { std::floor( arg( 0 ) ) }; }
                 if( name == "ceil" ) { return { std::ceil( arg( 0 ) ) }; }
                 if( name == "frac" ) { return { arg( 0 ) - std::floor( arg( 0 ) ) }; }
                 if( name == "sin" ) { return { std::sin( arg( 0 ) ) }; }
                 if( name == "cos" ) { return { std::cos( arg( 0 ) ) }; }
+                if( name == "atan" ) { return { std::atan( arg( 0 ) ) }; }
             }
             if( args.size() == 2 ) {
                 if( name == "min" ) { return { std::min( arg( 0 ), arg( 1 ) ) }; }
                 if( name == "max" ) { return { std::max( arg( 0 ), arg( 1 ) ) }; }
                 if( name == "pow" ) { return { std::pow( arg( 0 ), arg( 1 ) ) }; }
+                if( name == "log" ) { return { std::log( arg( 1 ) ) / std::log( arg( 0 ) ) }; }
+                if( name == "atan" || name == "atan2" ) { return { std::atan2( arg( 0 ), arg( 1 ) ) }; }
+                if( name == "fmod" ) { return { arg( 0 ) - arg( 1 ) * std::floor( arg( 0 ) / arg( 1 ) ) }; }
             }
             if( args.size() == 3 ) {
                 if( name == "clamp" && arg( 1 ) <= arg( 2 ) ) {
@@ -791,6 +814,7 @@ class uniform_expression
         std::string_view rest_;
         const expression_lookup &lookup_;
         const smooth_expression &smooth_;
+        const random_expression &random_;
 };
 } // namespace
 
@@ -811,6 +835,14 @@ std::string apply_custom_uniforms( const pack_properties &properties,
     std::map<std::string, expression_value> evaluated;
     std::set<std::string> active;
     uniform_smoothing updates;
+    const auto frame_counter = values.find( "frameCounter" );
+    const auto frame_time = values.find( "frameTimeCounter" );
+    const auto scalar_hash = [&]( const auto &it ) -> std::uint64_t {
+        return it == values.end() ? 0 : std::visit( []( const auto &input ) -> std::uint64_t {
+            return input.empty() ? 0 : std::hash<double>{}( static_cast<double>( input.front() ) );
+        }, it->second );
+    };
+    const auto frame_seed = scalar_hash( frame_counter ) ^ ( scalar_hash( frame_time ) << 1 );
     const auto resolve = [&]( const std::string &name, const auto &self ) -> expression_value {
         if( name == "pi" ) { return { 3.141592653589793 }; }
         if( name == "true" ) { return { 1 }; }
@@ -851,7 +883,9 @@ std::string apply_custom_uniforms( const pack_properties &properties,
             } else if( selector.size() == 3 && selector[1] == '.' &&
                        selector[0] >= '0' && selector[0] <= '3' &&
                        selector[2] >= '0' && selector[2] <= '3' && value.size() == 16 ) {
-                index = ( selector[2] - '0' ) * 4 + selector[0] - '0';
+                // Iris's first accessor selects a column, then the vector
+                // accessor selects a component of that column.
+                index = ( selector[0] - '0' ) * 4 + selector[2] - '0';
             } else {
                 throw std::runtime_error( "invalid component " + std::string( reference ) );
             }
@@ -875,8 +909,17 @@ std::string apply_custom_uniforms( const pack_properties &properties,
             updates.emplace( key, value );
             return value;
         };
+        const random_expression random = [&]( size_t site ) {
+            // Mix frame and call-site data without consuming the simulation's RNG.
+            std::uint64_t seed = frame_seed ^ std::hash<std::string>{}( name );
+            seed += 0x9e3779b97f4a7c15ULL * ( site + 1 );
+            seed = ( seed ^ ( seed >> 30 ) ) * 0xbf58476d1ce4e5b9ULL;
+            seed = ( seed ^ ( seed >> 27 ) ) * 0x94d049bb133111ebULL;
+            seed ^= seed >> 31;
+            return static_cast<double>( seed >> 40 ) / 16777216.0;
+        };
         try {
-            auto result = uniform_expression( def->second.expression, lookup, smooth ).evaluate();
+            auto result = uniform_expression( def->second.expression, lookup, smooth, random ).evaluate();
             const std::string &type = def->second.type;
             const size_t count = type == "float" || type == "bool" || type == "int" ? 1 :
                                  type == "vec2" || type == "vec3" || type == "vec4" ? type.back() - '0' : 0;

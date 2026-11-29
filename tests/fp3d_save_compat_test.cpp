@@ -1,5 +1,6 @@
 #include "fp3d_inventory.h"
 #if defined(TILES) && defined(ENABLE_FP3D)
+#include <algorithm>
 #include <cstdlib>
 #include <chrono>
 #include <cmath>
@@ -17,6 +18,7 @@
 #include "sdltiles.h"
 #include "fp3d_compositor.h"
 #include "fp3d_camera.h"
+#include "fp3d_iris_pack.h"
 #include "fp3d_snapshot.h"
 #include "fp3d_shaderpacks.h"
 #include "fp3d_interaction.h"
@@ -118,12 +120,39 @@ TEST_CASE( "fp3d_character_save_restores_its_view_mode_after_renderer_restart",
     CHECK_FALSE( fp3d_compositor::overhead() );
 }
 
+TEST_CASE( "fp3d_retired_shader_selection_uses_native_gpu", "[.][iris_selection_upgrade]" )
+{
+    const char *fixture = std::getenv( "CATA_IRIS_TEST_RETIRED_SELECTION" );
+    REQUIRE( fixture );
+    const auto selected_file = std::filesystem::u8path( fp3d_shaderpacks::directory() ) / ".selected";
+    const auto saved_bytes = [&]() {
+        std::ifstream file( selected_file, std::ios::binary );
+        REQUIRE( file );
+        return std::string( std::istreambuf_iterator<char>( file ), std::istreambuf_iterator<char>() );
+    };
+    const auto saved = saved_bytes();
+    REQUIRE( saved == std::string( fixture ) + "\r\n" );
+    CHECK( fp3d_shaderpacks::selected() == "off" );
+    CHECK_FALSE( fp3d_shaderpacks::selected_iris_pack().source );
+    CHECK( fp3d_shaderpacks::poll_iris_compilation().stages.empty() );
+    const auto packs = fp3d_shaderpacks::scan();
+    REQUIRE_FALSE( packs.empty() );
+    CHECK( packs.front().id == "off" );
+    CHECK( std::none_of( packs.begin(), packs.end(), []( const auto &pack ) {
+        return pack.id == "cinematic" || pack.id == "warm";
+    } ) );
+    CHECK_FALSE( fp3d_shaderpacks::choose( fixture ) );
+    CHECK( saved_bytes() == saved );
+}
+
 TEST_CASE( "fp3d_open_structure_live_gpu_continuous_wheel",
            "[.fp3d_open_structure_live_gpu]" )
 {
     const auto pack = fp3d_shaderpacks::selected();
     if( pack != "off" ) {
-        REQUIRE( fp3d_shaderpacks::selected_gpu_profile() );
+        const auto selection = fp3d_shaderpacks::selected_iris_pack();
+        REQUIRE( selection.source );
+        REQUIRE( selection.source->error.empty() );
     }
     CAPTURE( pack );
     REQUIRE( SDL_InitSubSystem( SDL_INIT_VIDEO ) );

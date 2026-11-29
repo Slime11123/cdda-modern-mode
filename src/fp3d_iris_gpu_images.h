@@ -179,7 +179,7 @@ inline SDL_GPUTextureUsageFlags graph_texture_usage( const graph_pass &pass, con
 }
 
 inline graph_texture create_graph_texture( SDL_GPUDevice *device, const graph_image_spec &spec,
-        SDL_GPUTextureUsageFlags usage )
+        SDL_GPUTextureUsageFlags usage, Uint32 levels = 1 )
 {
     graph_texture texture( nullptr, release_graph_texture{ device } );
     if( !device || !spec.width || !spec.height ||
@@ -194,7 +194,7 @@ inline graph_texture create_graph_texture( SDL_GPUDevice *device, const graph_im
     info.width = spec.width;
     info.height = spec.height;
     info.layer_count_or_depth = spec.depth;
-    info.num_levels = 1;
+    info.num_levels = levels;
     texture.reset( SDL_CreateGPUTexture( device, &info ) );
     return texture;
 }

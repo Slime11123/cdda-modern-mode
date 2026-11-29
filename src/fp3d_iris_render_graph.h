@@ -41,6 +41,8 @@ struct graph_pass {
     // bound to one storage slot for both imageLoad and imageStore.
     std::set<std::string> read_write_images{};
     bool writes_storage_buffers = false;
+    std::set<std::string> mipmapped_inputs{};
+    std::string native_opaque_depth{};
 };
 
 inline std::vector<std::string> graph_outputs( const graph_pass &pass )
@@ -92,6 +94,12 @@ inline graph_validation validate_graph( const std::vector<std::string> &external
                 return { pass.program + " needs unavailable native color: " + pass.native_color, {} };
             }
             result.last_use[pass.native_color] = index;
+        }
+        if( !pass.native_opaque_depth.empty() ) {
+            if( pass.native_color.empty() || !images.count( pass.native_opaque_depth ) ) {
+                return { pass.program + " needs unavailable native opaque depth", {} };
+            }
+            result.last_use[pass.native_opaque_depth] = index;
         }
         for( const auto &[destination, source] : pass.color_loads ) {
             if( std::find( pass.writes.begin(), pass.writes.end(), destination ) == pass.writes.end() ||

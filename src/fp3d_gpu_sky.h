@@ -104,6 +104,7 @@ float4 main(float4 pos : SV_Position, float3 ray : TEXCOORD0, float2 disc : TEXC
         return color;
     }
     float3 direction = normalize(ray);
+    uint disabled = (uint)star_cloud_mode.w;
     float horizon = 1.0 - asin(saturate(direction.y)) * 0.6366197724;
     float day = right_daylight.w;
     float glow = up_twilight.w * horizon * horizon;
@@ -112,19 +113,23 @@ float4 main(float4 pos : SV_Position, float3 ray : TEXCOORD0, float2 disc : TEXC
     float3 clear = float3(0.008, 0.012, 0.035) +
                    day * (float3(0.20, 0.43, 0.76) + horizon * float3(0.35, 0.26, 0.10)) +
                    glow * float3(0.35, 0.12, -0.015);
-    float3 background = lerp(clear, grey.xxx, clouds * 0.85) + screen_flash_time.z * 0.5;
+    float alpha = (disabled & 1) == 0 ? 1.0 : 0.0;
+    float3 background = (lerp(clear, grey.xxx, clouds * 0.85) + screen_flash_time.z * 0.5) * alpha;
     float sun_alignment = dot(direction, sun_moonlight.xyz);
     if (sun_moonlight.y > 0.0 && clouds < 0.8) {
-        if (sun_alignment >= 0.999868)
+        if ((disabled & 2) == 0 && sun_alignment >= 0.999868) {
             background = float3(1, 0.85 + 0.13 * day, 0.55 + 0.4 * day);
+            alpha = 1.0;
+        }
     } else {
         float night = saturate(1.0 - day * 4.0) * (1.0 - clouds);
-        if (night > 0.0 && sun_moonlight.w > 0.01 && sun_alignment <= -0.999922) {
+        if ((disabled & 4) == 0 && night > 0.0 && sun_moonlight.w > 0.01 && sun_alignment <= -0.999922) {
             float brightness = night * (0.25 + 0.65 * sun_moonlight.w);
             background = brightness * float3(1.0, 1.0, 0.95);
+            alpha = 1.0;
         }
     }
-    return float4(background, 1.0);
+    return float4(background, alpha);
 }
 )hlsl";
 
@@ -173,7 +178,9 @@ class sky_pipeline
             SDL_BindGPUGraphicsPipeline( pass, pipeline_ );
             SDL_PushGPUVertexUniformData( cmd, 0, &sky, sizeof( sky ) );
             SDL_PushGPUFragmentUniformData( cmd, 0, &sky, sizeof( sky ) );
-            SDL_DrawGPUPrimitives( pass, 3, 1, 0, 0 );
+            if( sky.star_cloud_mode[3] != 7.f ) {
+                SDL_DrawGPUPrimitives( pass, 3, 1, 0, 0 );
+            }
             const auto details = static_cast<Uint32>( sky.star_cloud_mode[0] + sky.star_cloud_mode[1] );
             if( details ) {
                 sky.star_cloud_mode[2] = 1;

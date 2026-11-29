@@ -14,15 +14,25 @@ from collections import Counter
 from pathlib import Path
 
 
+def run_tool(command, **options):
+    return subprocess.run(command, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), **options)
+
+
 GLSL_TEXT = re.compile(
     r'"(?:\\.|[^"\\])*"|//(?:\\\n|[^\n])*|/\*.*?\*/|^[ \t]*#[ \t]*include\b',
     re.DOTALL | re.MULTILINE,
 )
 TARGET_DIRECTIVE = re.compile(r"/\*\s*(?:RENDERTARGETS|DRAWBUFFERS)\s*:")
 TARGET_MARKER = "cata_iris_internal_target_"
-BUFFER_FORMAT = re.compile(r"^\s*const\s+int\s+((?:colortex|shadowcolor)\d+)Format\s*=\s*([^;\r\n]+);", re.MULTILINE)
-BUFFER_CLEAR = re.compile(r"^\s*const\s+bool\s+((?:colortex|shadowcolor)\d+)Clear\s*=\s*(true|false)\s*;", re.MULTILINE)
-BUFFER_CLEAR_COLOR = re.compile(r"^\s*const\s+vec4\s+((?:colortex|shadowcolor)\d+)ClearColor\s*=\s*([^;]+);", re.MULTILINE)
+COLOR_BUFFER_ALIASES = {
+    name: f"colortex{slot}" for slot, name in enumerate(
+        ("gcolor", "gdepth", "gnormal", "composite", "gaux1", "gaux2", "gaux3", "gaux4"))
+}
+BUFFER_NAME = r"((?:colortex|shadowcolor)\d+|" + "|".join(COLOR_BUFFER_ALIASES) + ")"
+BUFFER_FORMAT = re.compile(rf"^\s*const\s+int\s+{BUFFER_NAME}Format\s*=\s*([^;\r\n]+);", re.MULTILINE)
+BUFFER_CLEAR = re.compile(rf"^\s*const\s+bool\s+{BUFFER_NAME}Clear\s*=\s*(true|false)\s*;", re.MULTILINE)
+BUFFER_CLEAR_COLOR = re.compile(rf"^\s*const\s+vec4\s+{BUFFER_NAME}ClearColor\s*=\s*([^;]+);", re.MULTILINE)
+BUFFER_MIPMAP = re.compile(rf"^\s*const\s+bool\s+{BUFFER_NAME}MipmapEnabled\s*=\s*(true|false)\s*;", re.MULTILINE)
 PACK_SAMPLER = re.compile(
     r"^[ \t]*uniform[ \t]+(?:[iu]?sampler(?:2D|2DArray|3D|Cube)|sampler(?:2D|2DArray|Cube)Shadow)"
     r"[ \t]+([a-zA-Z_][a-zA-Z_0-9]*)[ \t]*;",
@@ -63,6 +73,9 @@ EXPLICIT_VARYING_LOCATION = re.compile(
 HLSL_VARYING_MATRIX = re.compile(
     r"(\b)(float[2-4]x[2-4]\s+\w+(?:\[\d+\])*\s*:\s*TEXCOORD\d+\s*;)"
 )
+HLSL_SIGNATURE_FIELD = re.compile(
+    r"(?P<type>(?:\w+\s+)+)(?P<name>\w+)(?P<array>(?:\[\d+\])*)\s*:\s*(?P<semantic>\w+)\s*;"
+)
 PACK_ATTRIBUTE = re.compile(
     r"^[ \t]*(?:attribute|in)[ \t]+((?:float|int|uint|[iu]?vec[234]))"
     r"[ \t]+([a-zA-Z_][a-zA-Z_0-9]*)[ \t]*;",
@@ -75,7 +88,7 @@ LEGACY_VERTEX_ATTRIBUTES = {
 NATIVE_WATER_INPUTS = {
     "cata_iris_position": "vec3", "cata_iris_local_uv": "vec2", "cata_iris_vertex_color": "vec4",
     "cata_iris_instance_offset": "vec4", "cata_iris_atlas_rect": "vec4",
-    "cata_iris_instance_tint": "vec4", "cata_iris_normal": "vec3",
+    "cata_iris_instance_tint": "vec4", "cata_iris_normal": "vec3", "cata_iris_tangent": "uint",
 }
 NATIVE_TERRAIN_INPUTS = {**NATIVE_WATER_INPUTS, "cata_iris_terrain_light": "uint"}
 SHADOW_REPLAY_BUFFERS = {
@@ -92,7 +105,8 @@ NATIVE_WATER_VALUES = {
     "gl_MultiTexCoord0": "vec4(mix(cata_iris_atlas_rect.xy, cata_iris_atlas_rect.zw, cata_iris_local_uv), 0, 1)",
     "gl_MultiTexCoord1": "vec4(cata_iris_lightmap, 0, 1)",
     "gl_MultiTexCoord2": "vec4(cata_iris_lightmap, 0, 1)",
-    "at_tangent": "vec4(1, 0, 0, 1)", "mc_Entity": "vec3(cata_iris_material, 0, 0)",
+    "at_tangent": "cata_iris_surface_tangent(cata_iris_normal, cata_iris_atlas_rect, cata_iris_tangent)",
+    "mc_Entity": "vec4(cata_iris_material, -1, 0, 0)",
     "mc_midTexCoord": "(cata_iris_atlas_rect.xy + cata_iris_atlas_rect.zw) * 0.5",
 }
 # WorldRenderingPhase ordinals used by Iris StandardMacros.
@@ -125,7 +139,7 @@ def preprocess_pack_source(glslang, source, temp_dir, macro_names=()):
         targets = TARGET_DIRECTIVE.match(comment)
         body = comment[2:-2] if comment.startswith("/*") else ""
         if not targets and not any(pattern.search(body)
-                                   for pattern in (BUFFER_FORMAT, BUFFER_CLEAR, BUFFER_CLEAR_COLOR)):
+                                   for pattern in (BUFFER_FORMAT, BUFFER_CLEAR, BUFFER_CLEAR_COLOR, BUFFER_MIPMAP)):
             return comment
         marker = f"{TARGET_MARKER}{len(comments)}_"
         comments[marker] = (comment.replace("\n", " "), None) if targets else ("", body)
@@ -141,7 +155,7 @@ def preprocess_pack_source(glslang, source, temp_dir, macro_names=()):
             for index, name in enumerate(macro_names)
         ) + "\n"
     marked.write_text(GLSL_TEXT.sub(mark, text) + markers, encoding="utf-8")
-    result = subprocess.run(
+    result = run_tool(
         [*glslang, "-E", str(marked)], cwd=source.parent,
         check=True, stdout=subprocess.PIPE, encoding="utf-8",
     ).stdout
@@ -181,6 +195,62 @@ def disable_unmapped_fragment_outputs(source):
         return "\n" * match["qualifier"].count("\n") + match["declaration"]
 
     return output.sub(lower, source)
+
+
+def insert_pack_declarations(source, declarations):
+    if not declarations:
+        return source
+    # Keep #version and preprocessor directives before the generated GLSL.
+    insert_at = source.find("\n")
+    for line in source[insert_at + 1:].splitlines(keepends=True):
+        if line.strip() and not line.lstrip().startswith("#"):
+            break
+        insert_at += len(line)
+    return source[:insert_at + 1] + "\n".join(declarations) + "\n" + source[insert_at + 1:]
+
+
+def lower_legacy_pack_io(source, stage):
+    if stage not in ("vert", "frag"):
+        return source
+    direction = "out" if stage == "vert" else "in"
+    source = re.sub(r"\bvarying\b", direction, source)
+    declarations = []
+    if re.search(r"\bgl_FogFragCoord\b", source):
+        declarations.append(f"{direction} float cata_iris_fog_coord;")
+        source = re.sub(r"\bgl_FogFragCoord\b", "cata_iris_fog_coord", source)
+    if stage == "vert":
+        # The legacy attribute spelling carries one material ID for the draw.
+        source = re.sub(r"(?m)^([ \t]*)attribute[ \t]+int[ \t]+(blockEntityId|entityId)[ \t]*;",
+                        r"\1uniform int \2;", source)
+    else:
+        outputs = set()
+
+        def fragment_output(match):
+            slot = int(match[1]) if match[1] else 0
+            if slot > 31:
+                raise ValueError(f"Invalid legacy Iris fragment output slot {slot}.")
+            outputs.add(slot)
+            return f"cata_iris_frag_data_{slot}"
+
+        source = re.sub(r"\bgl_FragData\s*\[\s*(\d+)\s*\]|\bgl_FragColor\b", fragment_output, source)
+        if re.search(r"\bgl_FragData\b", source):
+            raise ValueError("Legacy Iris gl_FragData requires a constant output index.")
+        declarations.extend(f"layout(location = {slot}) out vec4 cata_iris_frag_data_{slot};"
+                            for slot in sorted(outputs))
+    source = re.sub(r"\btexture(?:1D|2D|3D|Cube)(ProjLod|Proj|Lod)?(?=\s*\()",
+                    lambda match: "texture" + (match[1] or ""), source)
+    for name, texture, coordinates in (("shadow2D", "texture", "vec3"),
+                                       ("shadow2DProj", "textureProj", "vec4")):
+        source, calls = re.subn(rf"\b{name}\b(?=\s*\()", f"cata_iris_{name}", source)
+        if calls:
+            declarations.append(
+                f"vec4 cata_iris_{name}(sampler2DShadow tex, {coordinates} coord) "
+                f"{{ return vec4(vec3({texture}(tex, coord)), 1.0); }}")
+            if stage == "frag":
+                declarations.append(
+                    f"vec4 cata_iris_{name}(sampler2DShadow tex, {coordinates} coord, float bias) "
+                    f"{{ return vec4(vec3({texture}(tex, coord, bias)), 1.0); }}")
+    return insert_pack_declarations(source, declarations)
 
 
 def prepare_shadow_image_stores(source, mode):
@@ -223,9 +293,11 @@ def compile_shadow_replay(args, prepared, directory):
         command.extend(("--pack-image-format", image))
     if args.cache:
         command.append("--cache")
+    if args.camera_relative_vertices:
+        command.append("--camera-relative-vertices")
     if args.pack_archive:
         command.extend(("--pack-archive", str(args.pack_archive)))
-    result = subprocess.run(command, check=True, stdout=subprocess.PIPE, text=True)
+    result = run_tool(command, check=True, stdout=subprocess.PIPE, text=True)
     print(result.stdout, end="")
     if "Iris shadow replay inactive" in result.stdout.splitlines():
         return None
@@ -271,7 +343,7 @@ def lower_shadow_replay_interface(source, prefix, uniforms):
 
 def lower_pack_source(source, stage, samplers, uniforms, attributes, native_water=False, fullscreen=False, native_terrain=False,
                       native_shadow=False, image_formats=None, water_corner_lights=False,
-                      shadow_image_stores=None):
+                      shadow_image_stores=None, camera_relative_vertices=False):
     """Assign SDL3 registers and convert the supported compatibility vertex inputs."""
     # Legacy packs use 'sampler' as a local name. Vulkan GLSL reserves it.
     if re.search(r"\b[iu]?sampler\w+\s+sampler\b", source):
@@ -281,8 +353,19 @@ def lower_pack_source(source, stage, samplers, uniforms, attributes, native_wate
     if stage == "vert" or replay:
         initializers = []
         native_values = NATIVE_WATER_VALUES if native_water or native_terrain or native_shadow else FULLSCREEN_VALUES if fullscreen else None
+        if native_terrain:
+            color = "(cata_iris_vertex_color * cata_iris_instance_tint * vec4(vec3(cata_iris_tint_gain), 1.0))"
+            native_values = {**native_values, "vaColor": color, "gl_Color": color}
+        if camera_relative_vertices:
+            native_values = {**native_values, "gl_Vertex": (
+                "vec4(cata_iris_position + cata_iris_instance_offset.xyz + cata_iris_anchor "
+                "- cata_iris_camera_offset, 1.0)"
+            )}
         if shadow_image_stores and re.search(r"\bat_midBlock\b", PACK_ATTRIBUTE.sub("", source)):
-            grid_vertex = "(cata_iris_position + cata_iris_instance_offset.xyz + cata_iris_anchor + fract(cameraPosition))"
+            local_vertex = "cata_iris_position + cata_iris_instance_offset.xyz + cata_iris_anchor"
+            if camera_relative_vertices:
+                local_vertex += " - cata_iris_camera_offset"
+            grid_vertex = f"({local_vertex} + fract(cameraPosition))"
             native_values = {**native_values, "at_midBlock": (
                 f"(floor({grid_vertex} - 0.001 * cata_iris_normal) + 0.5 - {grid_vertex}) * 64.0"
             )}
@@ -303,18 +386,31 @@ def lower_pack_source(source, stage, samplers, uniforms, attributes, native_wate
                                "vec4(0,0,1.0/256.0,0),vec4(1.0/32.0,1.0/32.0,0,1))")
             source = re.sub(r"\bgl_TextureMatrix\s*\[\s*[12]\s*\]", lightmap_matrix, source)
         matrix_prefix = "shadow" if native_shadow else "gbuffer"
-        if native_shadow:
+        if native_water or native_terrain or native_shadow:
             source = re.sub(r"\bftransform\s*\(\s*\)",
-                            "(shadowProjection * shadowModelView * gl_Vertex)", source)
-        for old, suffix in (("gl_ModelViewMatrix", "ModelView"),
-                            ("gl_ProjectionMatrix", "Projection"),
-                            ("gl_ModelViewMatrixInverse", "ModelViewInverse"),
-                            ("gl_ProjectionMatrixInverse", "ProjectionInverse")):
-            source = re.sub(rf"\b{old}\b", matrix_prefix + suffix, source)
-        source = re.sub(r"\bgl_NormalMatrix\b",
-                        f"transpose(mat3({matrix_prefix}ModelViewInverse))", source)
-        source = re.sub(r"\bgl_ModelViewProjectionMatrix\b",
-                        f"({matrix_prefix}Projection * {matrix_prefix}ModelView)", source)
+                            f"({matrix_prefix}Projection * {matrix_prefix}ModelView * gl_Vertex)", source)
+        if fullscreen:
+            # The compatibility modelview/projection maps the normalized screen
+            # quad to clip space. Explicit gbuffer matrices still describe the
+            # scene camera, including in these fullscreen shaders.
+            projection = "mat4(vec4(2,0,0,0),vec4(0,2,0,0),vec4(0,0,1,0),vec4(-1,-1,0,1))"
+            inverse = "mat4(vec4(.5,0,0,0),vec4(0,.5,0,0),vec4(0,0,1,0),vec4(.5,.5,0,1))"
+            matrices = {
+                "gl_ModelViewMatrix": "mat4(1.0)", "gl_ModelViewMatrixInverse": "mat4(1.0)",
+                "gl_ProjectionMatrix": projection, "gl_ProjectionMatrixInverse": inverse,
+                "gl_ModelViewProjectionMatrix": projection, "gl_NormalMatrix": "mat3(1.0)",
+            }
+        else:
+            matrices = {
+                "gl_ModelViewMatrix": matrix_prefix + "ModelView",
+                "gl_ProjectionMatrix": matrix_prefix + "Projection",
+                "gl_ModelViewMatrixInverse": matrix_prefix + "ModelViewInverse",
+                "gl_ProjectionMatrixInverse": matrix_prefix + "ProjectionInverse",
+                "gl_ModelViewProjectionMatrix": f"({matrix_prefix}Projection * {matrix_prefix}ModelView)",
+                "gl_NormalMatrix": f"transpose(mat3({matrix_prefix}ModelViewInverse))",
+            }
+        for old, replacement in matrices.items():
+            source = re.sub(rf"\b{old}\b", replacement, source)
         for suffix in ("Projection", "ModelView", "ModelViewInverse", "ProjectionInverse"):
             field = matrix_prefix + suffix
             if re.search(rf"\b{field}\b", source) and field not in uniforms:
@@ -331,8 +427,15 @@ def lower_pack_source(source, stage, samplers, uniforms, attributes, native_wate
                 if name not in native_values:
                     raise ValueError(f"Iris vertex mode cannot supply attribute {name}.")
                 value = native_values[name]
-                if name == "mc_Entity" and kind == "vec2":
-                    value = f"({value}).xy"
+                if name == "at_tangent" and replay:
+                    value = "cata_iris_surface_tangent(cata_iris_normal, cata_iris_atlas_rect, 0u)"
+                if name == "mc_Entity":
+                    if native_shadow:
+                        value = "vec4(cata_iris_material, cata_iris_render_type, 0, 0)"
+                    elif water_corner_lights:
+                        value = "vec4(cata_iris_material, 1, 0, 0)"
+                    if kind in ("vec2", "vec3"):
+                        value = f"({value}).{'xy' if kind == 'vec2' else 'xyz'}"
                 initializers.append(f"    {lowered} = {value};")
                 return f"{kind} {lowered};"
             if name not in inputs:
@@ -346,7 +449,7 @@ def lower_pack_source(source, stage, samplers, uniforms, attributes, native_wate
             kind, name = match.groups()
             # Some packs declare optional attributes in every variant. Require a
             # binding only if the preprocessed variant can actually reference it.
-            if (native_values is not None and name not in native_values and
+            if (native_values is not None and (name not in native_values or name == "at_tangent") and
                     not re.search(rf"\b{re.escape(name)}\b", attributes_only)):
                 return ""
             return vertex_input(kind, name)
@@ -357,19 +460,38 @@ def lower_pack_source(source, stage, samplers, uniforms, attributes, native_wate
                 prefix.append(vertex_input(kind, name))
                 source = re.sub(rf"\b{name}\b", f"cata_iris_{name[3:]}", source)
         if native_water or native_terrain or native_shadow:
+            needs_tangent = any("cata_iris_surface_tangent(" in line for line in initializers)
             if replay:
                 source, load_vertices = lower_shadow_replay_interface(source, prefix, uniforms)
                 initializers[0:0] = load_vertices
             else:
                 mesh_inputs = NATIVE_TERRAIN_INPUTS if native_terrain else NATIVE_WATER_INPUTS
                 prefix.extend(f"layout(location = {location}) in {kind} {name};"
-                              for location, (name, kind) in enumerate(mesh_inputs.items()))
+                              for location, (name, kind) in enumerate(mesh_inputs.items())
+                              if name != "cata_iris_tangent" or needs_tangent)
+            if needs_tangent:
+                prefix.append("""vec4 cata_iris_surface_tangent(vec3 normal, vec4 atlas_rect, uint packed) {
+    vec4 basis = unpackSnorm4x8(packed);
+    if (packed == 0u) {
+        // Untextured or degenerate faces have no UV derivative.
+        basis = vec4(abs(normal.x) > 0.9 ? vec3(0, 0, 1) : vec3(1, 0, 0), 1);
+    }
+    vec3 tangent = normalize(basis.xyz - normal * dot(normal, basis.xyz));
+    vec2 orientation = mix(vec2(1), vec2(-1), lessThan(atlas_rect.zw, atlas_rect.xy));
+    return vec4(tangent * orientation.x, basis.w * orientation.x * orientation.y);
+}""")
             mesh_uniforms = dict(NATIVE_WATER_UNIFORMS)
+            if camera_relative_vertices:
+                mesh_uniforms["cata_iris_camera_offset"] = "vec3"
+            if native_shadow and any("cata_iris_render_type" in line for line in initializers):
+                mesh_uniforms["cata_iris_render_type"] = "float"
             if native_terrain:
                 del mesh_uniforms["cata_iris_lightmap"]
                 prefix.append("vec2 cata_iris_lightmap;")
+                prefix.append("float cata_iris_tint_gain;")
                 initializers.insert(0, "    cata_iris_lightmap = 16.0 * vec2(cata_iris_terrain_light & 15u, "
                                     "(cata_iris_terrain_light >> 4u) & 15u);")
+                initializers.insert(1, "    cata_iris_tint_gain = 1.0 + float(cata_iris_terrain_light >> 8u) / 4096.0;")
             elif water_corner_lights:
                 del mesh_uniforms["cata_iris_lightmap"]
                 mesh_uniforms["cata_iris_water_lights"] = "uint"
@@ -392,7 +514,7 @@ def lower_pack_source(source, stage, samplers, uniforms, attributes, native_wate
             raise ValueError("Expected one shader pack vertex entry point.")
         source += "\nvoid main() {\n" + "\n".join(initializers)
         source += "\n    cata_iris_main();\n"
-        if fullscreen:
+        if fullscreen or (camera_relative_vertices and not replay):
             source += "    gl_Position.y = -gl_Position.y;\n"
         if not replay:
             source += "    gl_Position.z = 0.5 * (gl_Position.z + gl_Position.w);\n"
@@ -474,16 +596,7 @@ def lower_pack_source(source, stage, samplers, uniforms, attributes, native_wate
         constants = "\n".join(f"    {fields[name]} {name};" for name in uniforms)
         frame_set = 2 if stage == "comp" else texture_set + 1
         prefix.append(f"layout(set = {frame_set}, binding = 0, std140) uniform CataIrisFrame {{\n{constants}\n}};")
-    if prefix:
-        # Keep #version/#extension before the generated declarations.
-        insert_at = source.find("\n")
-        # A uniform can be referenced by any following pack function.
-        lines = source[insert_at + 1:].splitlines(keepends=True)
-        for line in lines:
-            if line.strip() and not line.lstrip().startswith("#"):
-                break
-            insert_at += len(line)
-        source = source[:insert_at + 1] + "\n".join(prefix) + "\n" + source[insert_at + 1:]
+    source = insert_pack_declarations(source, prefix)
     return re.sub(r"^#version[ \t]+\d+(?:[ \t]+(?:compatibility|core))?[ \t]*$",
                   version, source, count=1, flags=re.MULTILINE)
 
@@ -649,6 +762,41 @@ def link_fragment_varyings(spirv, reflection, prepared, vertex_outputs):
     replace_spirv_input_locations(spirv, moves)
     for entry in reflection.get("inputs", []):
         entry["location"] = moves.get(entry["location"], entry["location"])
+
+
+def hlsl_stage_signature(source, direction):
+    return re.search(rf"\bstruct\s+SPIRV_Cross_{direction}\s*\{{\s*(.*?)\s*\}};",
+                     source, re.DOTALL)
+
+
+def link_hlsl_input_signature(source, vertex_signature):
+    signature = hlsl_stage_signature(source, "Input")
+    if signature is None:
+        return source
+    inputs = {}
+    for line in signature[1].splitlines():
+        declaration = HLSL_SIGNATURE_FIELD.fullmatch(line.strip())
+        if declaration is None:
+            raise ValueError(f"Unsupported Iris HLSL input signature field: {line.strip()}")
+        inputs[declaration["semantic"].upper()] = line.strip()
+    if not any(semantic.startswith("TEXCOORD") for semantic in inputs):
+        return source
+    ordered = []
+    for index, line in enumerate(vertex_signature):
+        declaration = HLSL_SIGNATURE_FIELD.fullmatch(line)
+        if declaration is None:
+            raise ValueError(f"Unsupported Iris HLSL vertex output field: {line}")
+        semantic = declaration["semantic"].upper()
+        if semantic in inputs:
+            ordered.append(inputs.pop(semantic))
+        elif semantic.startswith("TEXCOORD") or semantic == "SV_POSITION":
+            name = f"cata_iris_unused_input_{index}"
+            while re.search(rf"\b{name}\b", signature[1]):
+                name += "_"
+            ordered.append(f"{declaration['type']}{name}{declaration['array']} : {declaration['semantic']};")
+    ordered.extend(inputs.values())
+    body = "\n    ".join(ordered)
+    return source[:signature.start(1)] + body + source[signature.end(1):]
 
 
 def reflect_pack_layout(reflection, stage, attributes, replay=False):
@@ -941,6 +1089,8 @@ def main():
                           help="supply compatibility quad inputs from an SDL3 fullscreen triangle")
     parser.add_argument("--water-corner-lights", action="store_true",
                         help="supply equal light values at shared water vertices")
+    parser.add_argument("--camera-relative-vertices", action="store_true",
+                        help="use camera-relative pack transforms and top-left screen coordinates")
     parser.add_argument("--shadow-image-stores", choices=("graphics", "compute"),
                         help="split a native shadow shader with write-only image stores")
     parser.add_argument("--shadow-replay-output", type=Path,
@@ -970,6 +1120,8 @@ def main():
         parser.error("Empty shadow replay is only valid for companion compute stages")
     native_vertices = (args.native_water_vertices or args.native_terrain_vertices or
                        args.native_shadow_vertices or args.fullscreen_vertices)
+    if args.camera_relative_vertices and (not native_vertices or args.fullscreen_vertices):
+        parser.error("--camera-relative-vertices requires a native geometry mode")
     lower_pack = args.pack_sampler or args.pack_uniform or args.pack_attribute or native_vertices or args.auto_pack_bindings
     pack_source = args.preprocess_only or lower_pack
     if pack_source and args.include:
@@ -1005,12 +1157,14 @@ def main():
     if args.link_vertex_layout and (args.stage != "frag" or not args.reflect):
         parser.error("--link-vertex-layout requires a reflected fragment stage")
     vertex_outputs = None
+    vertex_signature = None
     if args.link_vertex_layout:
         vertex_layout = json.loads(args.link_vertex_layout.read_text(encoding="utf-8"))
         if (vertex_layout.get("version") != 1 or vertex_layout.get("stage") != "vert" or
                 vertex_layout.get("format") != args.format or not isinstance(vertex_layout.get("varyings"), list)):
             raise ValueError("Incompatible Iris vertex interface sidecar.")
         vertex_outputs = vertex_layout["varyings"]
+        vertex_signature = vertex_layout.get("hlsl_output_signature")
     if args.pack_archive and not args.cache:
         parser.error("--pack-archive requires --cache")
     if args.auto_pack_bindings:
@@ -1051,6 +1205,7 @@ def main():
             return
         defaults = {}
         if lower_pack:
+            prepared = lower_legacy_pack_io(prepared, "vert" if replay else args.stage)
             if args.shadow_replay_output and PACK_STORAGE_IMAGE.search(prepared):
                 shadow_replay_digest = compile_shadow_replay(args, prepared, Path(folder))
                 args.shadow_image_stores = "graphics"
@@ -1082,10 +1237,11 @@ def main():
                                         args.pack_uniform, args.pack_attribute,
                                         args.native_water_vertices, args.fullscreen_vertices, args.native_terrain_vertices,
                                         args.native_shadow_vertices, image_formats, args.water_corner_lights,
-                                        args.shadow_image_stores)
+                                        args.shadow_image_stores, args.camera_relative_vertices)
             if args.cache:
                 cache_key = pack_cache_key(args, lowered + json.dumps(
-                    [defaults, vertex_outputs, attachment_comments, shadow_replay_digest], sort_keys=True),
+                    [defaults, vertex_outputs, vertex_signature, attachment_comments, shadow_replay_digest],
+                    sort_keys=True),
                                           profile)
                 if verified_cache_hit(output, metadata, cache_key, args.stage, args.format):
                     print(f"Iris cache hit: {output.name}")
@@ -1096,15 +1252,16 @@ def main():
         hlsl = Path(folder) / "source.hlsl"
         binary = Path(folder) / f"source.{args.format}"
         def compile_spirv(output_path, options=()):
-            subprocess.run([
+            run_tool([
                 *glslang, *options, "-V", "--target-env", "vulkan1.1",
                 "-o", str(output_path), str(source),
             ], check=True)
 
         def reflect_spirv(path):
-            return json.loads(subprocess.check_output(
-                [args.spirv_cross, str(path), "--reflect"], encoding="utf-8",
-            ))
+            return json.loads(run_tool(
+                [args.spirv_cross, str(path), "--reflect"],
+                check=True, stdout=subprocess.PIPE, encoding="utf-8",
+            ).stdout)
 
         inline_images = lower_pack and args.stage == "comp" and re.search(
             r"[(,]\s*(?:(?:readonly|writeonly|restrict|coherent|volatile)\s+)*[iu]?image[23]D\s+\w+", prepared)
@@ -1132,7 +1289,7 @@ def main():
                     reflection = candidate
             if vertex_outputs is not None:
                 link_fragment_varyings(spirv, reflection, prepared, vertex_outputs)
-        subprocess.run([args.spirv_val, "--target-env", "vulkan1.1", str(spirv)], check=True)
+        run_tool([args.spirv_val, "--target-env", "vulkan1.1", str(spirv)], check=True)
         if args.reflect:
             attributes = args.pack_attribute
             if args.native_terrain_vertices:
@@ -1161,7 +1318,8 @@ def main():
             if resolutions:
                 layout["noise_resolution"] = int(resolutions.pop())
             for name, key in (("wetnessHalflife", "wetness_half_life"),
-                              ("drynessHalflife", "dryness_half_life")):
+                              ("drynessHalflife", "dryness_half_life"),
+                              ("eyeBrightnessHalflife", "eye_brightness_half_life")):
                 matches = re.findall(rf"\bconst\s+float\s+{name}\s*=\s*([^;]+);", prepared)
                 amounts = set()
                 for match in matches:
@@ -1178,12 +1336,17 @@ def main():
                            if TARGET_DIRECTIVE.match(match.group())]
                 layout["target_directive"] = targets[-1] if targets else ""
                 attachments = prepared + "\n" + attachment_comments
-                layout["buffer_formats"] = [{"image": image, "format": value.strip()}
+                layout["buffer_formats"] = [{"image": COLOR_BUFFER_ALIASES.get(image, image), "format": value.strip()}
                                             for image, value in BUFFER_FORMAT.findall(attachments)]
-                layout["buffer_clears"] = [{"image": image, "enabled": value == "true"}
+                layout["buffer_clears"] = [{"image": COLOR_BUFFER_ALIASES.get(image, image), "enabled": value == "true"}
                                            for image, value in BUFFER_CLEAR.findall(attachments)]
+                mipmaps = {COLOR_BUFFER_ALIASES.get(image, image): enabled == "true"
+                           for image, enabled in BUFFER_MIPMAP.findall(attachments)}
+                if mipmaps:
+                    layout["buffer_mipmaps"] = sorted(image for image, enabled in mipmaps.items() if enabled)
                 clear_colors = []
                 for image, expr in BUFFER_CLEAR_COLOR.findall(attachments):
+                    image = COLOR_BUFFER_ALIASES.get(image, image)
                     match = re.fullmatch(r"vec4\s*\(([^()]*)\)", expr.strip())
                     if not match:
                         raise ValueError(f"Unsupported Iris clear color expression for {image}.")
@@ -1198,7 +1361,7 @@ def main():
             ["--hlsl-nonwritable-uav-texture-as-srv"]
             if args.reflect and any("image_format" in entry for entry in layout["samplers"]) else []
         )
-        subprocess.run([
+        run_tool([
             args.spirv_cross, str(spirv), "--hlsl", "--shader-model", shader_model,
             *hlsl_storage_options, "--output", str(hlsl),
         ], check=True)
@@ -1207,6 +1370,11 @@ def main():
             # SPIRV-Cross represents each GLSL matrix column as an HLSL row.
             # Match the reserved locations for matrices in the stage signature.
             normalized = HLSL_VARYING_MATRIX.sub(r"\1row_major \2", hlsl_source)
+            if vertex_signature:
+                # DXIL linkage matches register and component masks as well as
+                # semantic indices. Keep the producer's packing when a consumer
+                # reads only a subset of the GLSL varyings.
+                normalized = link_hlsl_input_signature(normalized, vertex_signature)
             if args.reflect and args.auto_pack_bindings:
                 normalized = lower_readonly_textures(normalized, layout, sampler_limit, args.stage)
                 normalized = bind_storage_buffer_registers(normalized, layout)
@@ -1216,6 +1384,10 @@ def main():
                 while name in identifiers:
                     name += "_"
                 normalized = re.sub(r"\bnew\b", name, normalized)
+            if args.reflect and args.stage == "vert":
+                signature = hlsl_stage_signature(normalized, "Output")
+                if signature is not None:
+                    layout["hlsl_output_signature"] = [line.strip() for line in signature[1].splitlines()]
             if normalized != hlsl_source:
                 hlsl.write_text(normalized, encoding="utf-8")
         hlsl_command = [
@@ -1223,15 +1395,15 @@ def main():
             "/Fo", str(binary), str(hlsl),
         ]
         if inline_images and args.format == "dxil":
-            result = subprocess.run(hlsl_command)
+            result = run_tool(hlsl_command)
             if result.returncode & 0xffffffff == 0xc0000005:
                 print("Retrying an Iris image-parameter shader after a DXC optimizer crash.", file=sys.stderr)
                 binary.unlink(missing_ok=True)
-                subprocess.run([*hlsl_command, "/O0"], check=True)
+                run_tool([*hlsl_command, "/O0"], check=True)
             else:
                 result.check_returncode()
         else:
-            subprocess.run(hlsl_command, check=True)
+            run_tool(hlsl_command, check=True)
         if args.reflect:
             layout["format"] = args.format
             layout["bytecode_sha256"] = file_sha256(binary)

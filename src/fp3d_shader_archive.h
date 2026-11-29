@@ -9,10 +9,7 @@
 namespace fp3d_shader_archive
 {
 // ZIP32 only: deflate/stored and CRC-verified, no extraction to disk.
-// Only exact internal paths or one clean outer folder are accepted.
-bool read_post( const std::filesystem::path &file, std::string &source );
-bool read_mc_entry( const std::filesystem::path &file,
-                    const std::string &entry, std::string &source );
+// Entry names are exact paths discovered by the shader-pack inventory.
 bool read_binary_entry( const std::filesystem::path &file, const std::string &entry,
                         std::string &data );
 bool list_entries( const std::filesystem::path &file, std::vector<std::string> &entries );

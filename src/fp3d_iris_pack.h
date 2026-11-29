@@ -4,6 +4,7 @@
 #if defined(TILES) && defined(ENABLE_FP3D)
 #include <filesystem>
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -38,6 +39,42 @@ struct expanded_shader {
     std::vector<std::string> source_paths;
 };
 
+struct shader_option {
+    std::string default_value;
+    std::vector<std::string> values;
+    std::string description;
+    bool toggle = false;
+
+    bool accepts( const std::string &value ) const;
+};
+
+struct shader_profile {
+    std::map<std::string, std::string> values;
+    std::map<std::string, bool> programs;
+};
+
+struct shader_configuration {
+    std::string profile;
+    std::map<std::string, std::string> overrides;
+
+    bool operator==( const shader_configuration &other ) const {
+        return profile == other.profile && overrides == other.overrides;
+    }
+};
+
+struct shader_option_location {
+    std::string name;
+    size_t offset;
+    size_t length;
+};
+
+struct shader_settings {
+    std::map<std::string, shader_option> options;
+    std::map<std::string, shader_profile> profiles;
+    std::map<std::string, std::vector<shader_option_location>> locations;
+    std::vector<std::string> diagnostics;
+};
+
 pack_text load_pack_text( const std::filesystem::path &path, const pack_inventory &inventory );
 expanded_shader expand_includes( const pack_text &pack, const std::string &entry );
 
@@ -49,12 +86,21 @@ struct pack_source {
     std::string program_directory;
     std::vector<std::string> programs;
     std::string error;
+    shader_settings settings;
+    shader_configuration configuration;
+    shader_profile effective_options;
+    std::string configuration_warning;
 };
 
 bool read_pack_asset( const pack_source &pack, const std::string &name, std::string &data );
 
 // CDDA world views resolve against the pack's Overworld programs.
 pack_source prepare_pack_source( const std::filesystem::path &path );
+shader_settings inspect_shader_settings( const pack_text &pack, const pack_properties &properties );
+std::string shader_setting_label( const pack_properties &properties, std::string_view language,
+                                  const std::string &key, const std::string &fallback );
+// Apply to a fresh pack source so declaration offsets refer to the original GLSL.
+void configure_pack_source( pack_source &pack, shader_configuration configuration );
 
 struct program_source_job {
     std::string name;

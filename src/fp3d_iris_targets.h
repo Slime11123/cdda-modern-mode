@@ -45,6 +45,9 @@ struct pack_fullscreen_program {
     std::string depth_snapshot{};
     std::vector<storage_output> storage_outputs{};
     bool writes_storage_buffers = false;
+    std::set<std::string> mipmapped_samplers{};
+    bool restore_native_opaque = false;
+    std::string depth_snapshot_before{};
 };
 
 struct pack_fullscreen_graph {

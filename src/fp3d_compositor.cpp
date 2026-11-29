@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <vector>
 #include <optional>
@@ -20,6 +21,8 @@
 
 
 #include "avatar.h"
+#include "cached_options.h"
+#include "cata_scope_helpers.h"
 #include "creature_tracker.h"
 #include "debug.h"
 #include "game.h"
@@ -31,15 +34,18 @@
 #include "fp3d_inventory.h"
 #include "fp3d_materials.h"
 #include "fp3d_gpu_world_qa.h"
-#include "fp3d_legacy_shader_bridge.h"
+#include "fp3d_iris_pack.h"
 #include "fp3d_shaderpacks.h"
 #include "fp3d_snapshot.h"
 #include "map.h"
+#include "loading_ui.h"
+#include "messages.h"
 #include "sdltiles.h"
 #include "ui_manager.h"
 #include "input.h"
 #include "output.h"
 #include "options.h"
+#include "worldfactory.h"
 
 namespace fp3d_compositor
 {
@@ -53,6 +59,7 @@ SDL_Texture_Ptr menu_background;
 bool enabled = false;
 bool modern_2d = false;
 bool in_world = false;
+bool preloading_iris = false;
 bool world_input = false;
 bool overlay_input = false;
 bool panel_input = false;
@@ -73,6 +80,13 @@ std::unique_ptr<fp3d_gpu::scene_target> gpu_world_qa_preview;
 bool gpu_world_qa_composited = false;
 std::unique_ptr<fp3d_gpu_world_qa::live_world> gpu_live_world;
 struct gpu_view_state {
+    struct feature_metrics {
+        unsigned light_cells = 0;
+        unsigned vehicle_batches = 0;
+        unsigned furniture = 0;
+        unsigned wheels = 0;
+        unsigned auxiliary_tiles = 0;
+    };
     fp3d_camera::pose camera;
     tripoint_abs_ms origin;
     unsigned geometry_generation;
@@ -83,6 +97,8 @@ struct gpu_view_state {
     float pointer_reach;
     unsigned pickup_revision = 0;
     unsigned contents_generation = 0;
+    std::uint64_t submission = 0;
+    feature_metrics iris_feature{};
 };
 std::optional<fp3d_compositor::pickup_highlight> pickup_source_highlight;
 unsigned pickup_revision = 0;
@@ -370,8 +386,8 @@ void sync_mouse()
 {
     // The overhead camera needs a free, visible cursor; only the first-person
     // camera owns relative mouse capture.
-    const bool capture = !curtain_peek && available && enabled && draw_permitted && latest_scene && window &&
-                         !overhead_view && SDL_GetKeyboardFocus() == window;
+    const bool capture = !preloading_iris && !curtain_peek && available && enabled && draw_permitted &&
+                         latest_scene && window && !overhead_view && SDL_GetKeyboardFocus() == window;
     const bool keyboard_world = overhead_view && enabled && draw_permitted && !aiming_input && window &&
                                 SDL_GetKeyboardFocus() == window;
     if( !capture && !keyboard_world ) {
@@ -473,6 +489,7 @@ void attach( SDL_Renderer *new_renderer, SDL_Window *new_window )
                          env_enabled( "CDDA_FP3D_GPU_TERRAIN_COMPUTE" ),
                          env_enabled( "CDDA_FP3D_GPU_OCCLUSION" ) );
     }
+    fp3d_shaderpacks::set_iris_gpu_device( gpu_live_world ? device : nullptr );
     const auto view = get_option<std::string>( "FP3D_VIEW" );
     const auto keys = get_option<std::string>( "FP3D_CONTROLS" );
     available = gpu_live_world != nullptr;
@@ -731,7 +748,8 @@ bool menu_text_input()
 
 bool captures_game_input()
 {
-    return requested() && available && enabled && draw_permitted && !aiming_input && !curtain_peek &&
+    return !preloading_iris && requested() && available && enabled && draw_permitted && !aiming_input &&
+           !curtain_peek &&
            latest_scene && window &&
            SDL_GetKeyboardFocus() == window;
 }
@@ -1043,7 +1061,7 @@ bool covers_map( const tripoint_abs_ms &center )
 
 bool active()
 {
-    return available && enabled && ( draw_permitted || curtain_peek.has_value() );
+    return available && enabled && ( preloading_iris || draw_permitted || curtain_peek.has_value() );
 }
 
 bool turn_based()
@@ -1569,6 +1587,15 @@ static std::optional<fp3d_targeting::edge_outline> pointer_sprite_outline(
     return outline;
 }
 
+static float held_item_strike( unsigned now )
+{
+    if( swing_pending ) {
+        held_swing.start( now );
+        swing_pending = false;
+    }
+    return std::clamp( held_swing.amount( now ), 0.f, 1.f );
+}
+
 static void prepare_gpu_world( const fp3d_snapshot::scene_snapshot &scene,
                                const fp3d_camera::pose &view, bool overhead, bool reuse_material_slots = false )
 {
@@ -1609,63 +1636,66 @@ static void prepare_gpu_world( const fp3d_snapshot::scene_snapshot &scene,
             outline->color = { 1.f, .12f, .12f, 1.f };
         }
     }
-    const auto legacy_shaders = fp3d_legacy_shader_bridge::current( gpu_live_world != nullptr );
-    const bool daylight_shadows = legacy_shaders.active();
-    const bool local_lights = daylight_shadows && fp3d_shaderpacks::local_lights_enabled();
-    std::optional<fp3d_iris::material_id_map> iris_terrain_materials, iris_entities, iris_items, iris_water_materials;
-    bool iris_basic = false;
-    if( gpu_live_world ) {
-        const auto &iris = fp3d_shaderpacks::poll_iris_compilation();
-        if( !iris.running && iris.diagnostics.empty() &&
-            !iris.stages.empty() ) {
-            iris_basic = std::any_of( iris.stages.begin(), iris.stages.end(), []( const auto &stage ) {
-                return stage.program == "gbuffers_basic";
-            } );
-            const auto make_material_map = [&]( auto &map, const char *name ) {
-                const auto found = iris.properties.materials.find( name );
-                map.emplace( found == iris.properties.materials.end() ?
-                             std::vector<fp3d_iris::material_rule>{} : found->second );
-            };
-            if( std::any_of( iris.stages.begin(), iris.stages.end(), []( const auto &stage ) {
-                return fp3d_shaderpacks::is_iris_terrain_program( stage.program ) ||
-                       stage.program == "gbuffers_block" || stage.program == "shadow_solid" ||
-                       stage.program == "shadow_cutout";
-            } ) ) {
-                make_material_map( iris_terrain_materials, "block.properties" );
+    const auto *iris = gpu_live_world ? &fp3d_shaderpacks::poll_iris_compilation() : nullptr;
+    const bool iris_ready = iris && !iris->running && iris->diagnostics.empty() && !iris->stages.empty();
+    // The compiler publishes an immutable set of evaluated properties for each revision.
+    struct material_bindings {
+        std::uint64_t revision = 0;
+        std::optional<fp3d_iris::material_id_map> blocks, entities, items;
+        bool basic = false;
+        bool terrain = false;
+        bool water = false;
+        bool hand = false;
+    };
+    static material_bindings bindings;
+    if( !iris_ready ) {
+        bindings = {};
+    } else if( bindings.revision != iris->revision ) {
+        bindings = {};
+        bindings.revision = iris->revision;
+        bool entities = false;
+        for( const auto &stage : iris->stages ) {
+            const auto &name = stage.program;
+            bindings.basic |= name == "gbuffers_basic";
+            bindings.terrain |= fp3d_shaderpacks::is_iris_terrain_program( name ) ||
+                                name == "gbuffers_block" || name == "shadow_solid" || name == "shadow_cutout";
+            bindings.water |= name == "gbuffers_water" || name == "shadow_water";
+            bindings.hand |= fp3d_shaderpacks::is_iris_hand_program( name );
+            entities |= name == "gbuffers_entities";
+        }
+        const auto make_material_map = [&]( auto &map, const char *name ) {
+            const auto found = iris->properties.materials.find( name );
+            if( found != iris->properties.materials.end() ) {
+                map.emplace( found->second );
+            } else {
+                map.emplace( std::vector<fp3d_iris::material_rule>{} );
             }
-            if( std::any_of( iris.stages.begin(), iris.stages.end(), []( const auto &stage ) {
-                return stage.program == "gbuffers_water" || stage.program == "shadow_water";
-            } ) ) {
-                make_material_map( iris_water_materials, "block.properties" );
-            }
-            if( std::any_of( iris.stages.begin(), iris.stages.end(), []( const auto &stage ) {
-                return stage.program == "gbuffers_entities";
-            } ) ) {
-                make_material_map( iris_entities, "entity.properties" );
-                make_material_map( iris_items, "item.properties" );
-            }
+        };
+        if( bindings.terrain || bindings.water ) {
+            make_material_map( bindings.blocks, "block.properties" );
+        }
+        if( entities ) {
+            make_material_map( bindings.entities, "entity.properties" );
+            make_material_map( bindings.items, "item.properties" );
         }
     }
     gpu_world_qa_pending = fp3d_gpu_world_qa::prepare( scene, view, overhead, width, height,
-                           gpu_live_world != nullptr, local_lights,
-                           gpu_live_world && fp3d_shaderpacks::local_shadows_enabled(),
-                           daylight_shadows &&
-                           fp3d_shaderpacks::shadows_enabled() && fp3d_shaderpacks::quality() >= 3,
+                           gpu_live_world != nullptr, iris_ready, iris_ready, false,
                            gpu_live_world && construction_preview ? &*construction_preview : nullptr,
                            outline ? &*outline : nullptr,
                            gpu_live_world ? &live_terrain_index() : nullptr, reuse_material_slots,
                            panel_input && pickup_source_highlight ? &*pickup_source_highlight : nullptr,
                            curtain_peek ? &*curtain_peek : nullptr,
                            overhead ? fp3d_camera::open_structure_opacity( orbit_camera.distance ) : 1.f,
-                           iris_terrain_materials ? &*iris_terrain_materials : nullptr,
-                           iris_entities ? &*iris_entities : nullptr, iris_items ? &*iris_items : nullptr,
-                           iris_water_materials ? &*iris_water_materials : nullptr, iris_basic );
-    if( gpu_world_qa_pending && legacy_shaders.active() ) {
-        fp3d_legacy_shader_bridge::configure_frame( legacy_shaders, *gpu_world_qa_pending,
-                scene, view, overhead, width, height );
-    }
+                           bindings.terrain ? &*bindings.blocks : nullptr,
+                           bindings.entities ? &*bindings.entities : nullptr,
+                           bindings.items ? &*bindings.items : nullptr,
+                           bindings.water ? &*bindings.blocks : nullptr, bindings.basic );
     if( !gpu_world_qa_pending ) {
         DebugLog( D_WARNING, D_MAIN ) << "fp3d: GPU world has no eligible terrain geometry";
+    } else if( bindings.hand && !overhead && scene.held_item ) {
+        fp3d_gpu_world_qa::prepare_iris_hand( *gpu_world_qa_pending, *scene.held_item, view,
+                                            held_item_strike( SDL_GetTicks() ) );
     }
 }
 
@@ -1707,13 +1737,11 @@ void gpu_world_qa_after_present( bool presented )
     if( !gpu_world_qa_pending ) return;
     if( gpu_live_world ) {
         const auto &iris = fp3d_shaderpacks::poll_iris_compilation();
-        if( ( active() || ( panel_input && turn_based() ) ) && in_world && latest_scene && pending_gpu_view &&
+        if( ( active() || ( panel_input && turn_based() ) ) && ( in_world || preloading_iris ) &&
+            latest_scene && pending_gpu_view &&
             pending_gpu_view->render_generation == latest_scene->render_generation &&
             pending_gpu_view->overhead == visual_overhead() && gpu_live_world->ready() ) {
             gpu_live_world->collect_auxiliary();
-            if( gpu_world_qa_pending->atmosphere.pbr_eye_strength[3] > 0 ) {
-                gpu_world_qa_pending->auxiliary_slots = fp3d_materials::visible_auxiliary_slots( *latest_scene );
-            }
             const bool iris_water = !iris.running && iris.diagnostics.empty() &&
                                     std::any_of( iris.stages.begin(), iris.stages.end(), []( const auto &stage ) {
                 return stage.program == "gbuffers_water";
@@ -1728,7 +1756,7 @@ void gpu_world_qa_after_present( bool presented )
             } );
             const bool iris_eye_light = !iris.running && iris.diagnostics.empty() && iris.needs_eye_brightness;
             std::array<int, 2> eye_brightness{};
-            if( iris_water || iris_terrain || iris_eye_light ) {
+            if( iris_water || gpu_world_qa_pending->has_iris_glass || iris_terrain || iris_eye_light ) {
                 static std::optional<unsigned> light_generation;
                 static fp3d_iris::block_light_levels block, sky;
                 if( light_generation != latest_scene->render_generation ) {
@@ -1740,11 +1768,17 @@ void gpu_world_qa_after_present( bool presented )
                 if( iris_water ) {
                     fp3d_gpu_world_qa::assign_iris_water_lights( *gpu_world_qa_pending, latest_scene->origin, block, sky );
                 }
+                if( gpu_world_qa_pending->has_iris_glass ) {
+                    fp3d_gpu_world_qa::assign_iris_glass_lights( *gpu_world_qa_pending, latest_scene->origin, block, sky );
+                }
                 if( iris_terrain ) {
                     fp3d_gpu_world_qa::assign_iris_terrain_lights( *gpu_world_qa_pending, latest_scene->origin, block, sky );
                 }
                 if( iris_eye_light ) {
                     eye_brightness = fp3d_iris::eye_brightness_at( latest_scene->origin, block, sky );
+                }
+                if( fp3d_regression::iris_feature_qa_directory() ) {
+                    pending_gpu_view->iris_feature.light_cells = static_cast<unsigned>( block.size() );
                 }
             }
             const bool iris_ready = !iris.running && iris.diagnostics.empty() && !iris.stages.empty();
@@ -1755,6 +1789,20 @@ void gpu_world_qa_after_present( bool presented )
             };
             const auto result = gpu_live_world->submit( *gpu_world_qa_pending, nullptr, &iris, &iris_source );
             if( result == fp3d_gpu::submission_result::submitted ) {
+                static std::uint64_t submission = 0;
+                pending_gpu_view->submission = ++submission;
+                if( fp3d_regression::iris_feature_qa_directory() ) {
+                    auto &feature = pending_gpu_view->iris_feature;
+                    const auto &world = *gpu_world_qa_pending;
+                    feature.furniture = world.furniture_count;
+                    feature.wheels = world.vehicle_geometry.wheels;
+                    feature.auxiliary_tiles = static_cast<unsigned>( fp3d_materials::auxiliary_tiles().size() );
+                    feature.vehicle_batches = static_cast<unsigned>( std::count_if( world.batches.begin(),
+                    world.batches.begin() + world.opaque_batches, [&]( const auto &draw ) {
+                        return !draw.resident && draw.iris_model_id &&
+                               world.iris_vehicle_instances.count( draw.first_instance );
+                    } ) );
+                }
                 gpu_views.submit( *pending_gpu_view );
                 if( ( panel_input || curtain_peek ) && g ) {
                     g->invalidate_main_ui_adaptor();
@@ -1766,6 +1814,9 @@ void gpu_world_qa_after_present( bool presented )
                     ++frames;
                 }
             } else if( result == fp3d_gpu::submission_result::failed ) {
+                if( iris_ready ) {
+                    fp3d_shaderpacks::report_iris_gpu_frame( iris.revision, false, SDL_GetError() );
+                }
                 DebugLog( D_WARNING, D_MAIN ) << "fp3d: native GPU world submission failed: " << SDL_GetError();
             }
         }
@@ -1788,6 +1839,63 @@ void publish_camera( avatar &you, const map &here, bool cut_overhead )
     publish( fp3d_snapshot::capture_camera_reusing( you, here,
              latest_scene ? &*latest_scene : nullptr,
              fp3d_snapshot::render_above, fp3d_snapshot::render_below, cut_overhead, reveal, native_peek, pointer_room ) );
+}
+
+void start_iris_world_loading()
+{
+    if( !test_mode && gpu_live_world && view_3d() && fp3d_shaderpacks::selected() != "off" ) {
+        fp3d_shaderpacks::poll_iris_compilation();
+    }
+}
+
+bool iris_load_overlay_visible()
+{
+    return in_world && gpu_live_world && !preloading_iris;
+}
+
+void finish_iris_world_loading()
+{
+    using phase = fp3d_shaderpacks::iris_load_phase;
+    if( test_mode || !gpu_live_world || !view_3d() || fp3d_shaderpacks::selected() == "off" ) {
+        return;
+    }
+    auto progress = fp3d_shaderpacks::loading_progress();
+    restore_on_out_of_scope restore_preloading( preloading_iris );
+    preloading_iris = true;
+    on_out_of_scope close_loading( []() { loading_ui::end_startup(); } );
+    loading_ui::begin_startup( fp3d_shaderpacks::loading_label( progress ) );
+    Uint64 deadline = SDL_GetTicks() + ( progress.phase == phase::compiling ? 120000 : 15000 );
+    while( progress.phase != phase::failed && view_3d() ) {
+        const auto revision = fp3d_shaderpacks::poll_iris_compilation().revision;
+        if( progress.phase == phase::ready && gpu_live_world->iris_slots_ready( revision ) ) {
+            if( gpu_live_world->wait_for_current_frame() ) {
+                SDL_LogInfo( SDL_LOG_CATEGORY_RENDER, "Iris world loading complete (revision %llu)",
+                             static_cast<unsigned long long>( revision ) );
+                return;
+            }
+            fp3d_shaderpacks::fail_iris_load( SDL_GetError() );
+            break;
+        }
+        if( SDL_GetTicks() >= deadline ) {
+            fp3d_shaderpacks::fail_iris_load( "Timed out waiting for Iris world loading to advance" );
+            break;
+        }
+        loading_ui::set_stage( fp3d_shaderpacks::loading_label( progress ) );
+        loading_ui::update();
+        SDL_Delay( 20 );
+        const auto next = fp3d_shaderpacks::loading_progress();
+        if( next.phase != progress.phase || next.completed != progress.completed ||
+            next.total != progress.total ) {
+            deadline = SDL_GetTicks() + ( next.phase == phase::compiling ? 120000 : 15000 );
+        }
+        progress = next;
+    }
+    progress = fp3d_shaderpacks::loading_progress();
+    if( progress.phase == phase::failed ) {
+        SDL_LogWarn( SDL_LOG_CATEGORY_RENDER, "Iris world loading fell back to native: %s",
+                     progress.error.c_str() );
+        add_msg( m_warning, "光影包加载失败，已使用原生 3D。可在 F5 设置中查看诊断。" );
+    }
 }
 
 void begin_action()
@@ -2184,33 +2292,25 @@ static void draw_aiming_markers( const fp3d_camera::pose &camera, const tripoint
     SDL_SetRenderDrawColor( renderer, r, g, b, a );
 }
 
-static void draw_gpu_hand_and_reticle( const SDL_FRect &view, const gpu_view_state &frame )
+static void draw_gpu_hand_and_reticle( const SDL_FRect &view, const gpu_view_state &frame,
+                                       bool hand_in_world )
 {
-    // The SDL compositor displays the last submitted world frame, which can
-    // trail the live avatar snapshot by one movement update. The hand is a
-    // screen-space avatar overlay and must not disappear during that handoff.
     if( frame.overhead || visual_overhead() || !latest_scene ) {
         return;
     }
-    const unsigned now = SDL_GetTicks();
-    if( swing_pending ) {
-        held_swing.start( now );
-        swing_pending = false;
-    }
-    if( latest_scene->held_item ) {
+    const float strike = held_item_strike( SDL_GetTicks() );
+    if( !hand_in_world && latest_scene->held_item ) {
         const auto uv = fp3d_materials::lookup_gpu(
                             fp3d_materials::sprite_key( *latest_scene->held_item ) );
         auto *atlas = fp3d_materials::gpu_colour_atlas( renderer );
         float w = 0;
         float h = 0;
         if( uv && atlas && SDL_GetTextureSize( atlas, &w, &h ) ) {
-            const float strike = std::clamp( held_swing.amount( now ), 0.f, 1.f );
-            const float size = view.h * .525f * ( 1.f - .22f * strike );
             const SDL_FRect source{ uv->left * w, uv->top * h,
                                    ( uv->right - uv->left ) * w, ( uv->bottom - uv->top ) * h };
-            const SDL_FRect dest{ view.x + view.w * ( .81f - .16f * strike ) - size / 2,
-                                  view.y + view.h * ( .86f - .25f * strike ) - size / 2,
-                                  size, size };
+            SDL_FRect dest = fp3d_gpu_world_qa::hand_sprite_rect( view.w, view.h, strike );
+            dest.x += view.x;
+            dest.y += view.y;
             SDL_BlendMode previous = SDL_BLENDMODE_NONE;
             SDL_GetTextureBlendMode( atlas, &previous );
             SDL_SetTextureBlendMode( atlas, SDL_BLENDMODE_BLEND );
@@ -2220,8 +2320,8 @@ static void draw_gpu_hand_and_reticle( const SDL_FRect &view, const gpu_view_sta
             SDL_GetRenderClipRect( renderer, &previous_clip );
             const bool clipped = SDL_RenderClipEnabled( renderer );
             SDL_SetRenderClipRect( renderer, &clip );
-            SDL_RenderTextureRotated( renderer, atlas, &source, &dest, 20 + 65 * strike,
-                                      nullptr, SDL_FLIP_HORIZONTAL );
+            SDL_RenderTextureRotated( renderer, atlas, &source, &dest,
+                                      fp3d_gpu_world_qa::hand_sprite_angle( strike ), nullptr, SDL_FLIP_HORIZONTAL );
             SDL_SetRenderClipRect( renderer, clipped ? &previous_clip : nullptr );
             SDL_SetTextureBlendMode( atlas, previous );
         }
@@ -2247,6 +2347,429 @@ static void draw_gpu_hand_and_reticle( const SDL_FRect &view, const gpu_view_sta
     SDL_SetRenderDrawColor( renderer, r, g, b, a );
 }
 
+static bool iris_city_open_sky( const map &here, const tripoint_bub_ms &site )
+{
+    if( site.z() < 0 || !here.is_outside( site ) ) {
+        return false;
+    }
+    for( const auto &column : closest_points_first( site, 1 ) ) {
+        for( int dz = 1; dz <= fp3d_snapshot::render_above; ++dz ) {
+            const auto roof = column + tripoint_rel_ms( 0, 0, dz );
+            if( here.inbounds( roof ) && here.has_floor_or_support( roof ) ) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+static void queue_iris_city_step( SDL_Keycode key = SDLK_W, SDL_Scancode scan = SDL_SCANCODE_W )
+{
+    SDL_Event step{};
+    step.type = SDL_EVENT_KEY_DOWN;
+    step.key.windowID = SDL_GetWindowID( window );
+    step.key.key = key;
+    step.key.scancode = scan;
+    step.key.down = true;
+    SDL_PushEvent( &step );
+    step.type = SDL_EVENT_KEY_UP;
+    step.key.down = false;
+    SDL_PushEvent( &step );
+}
+
+static void capture_iris_feature_qa( const gpu_view_state &frame )
+{
+    const auto *directory = fp3d_regression::iris_feature_qa_directory();
+    if( !directory || !latest_scene || latest_scene->render_generation != frame.render_generation ) {
+        return;
+    }
+    enum class phase { lit, dark, walk, climb, overhead, native, done };
+    static phase stage = phase::lit;
+    static std::optional<tripoint_abs_ms> origin;
+    static Uint64 started = 0;
+    static Uint64 time_of_frame = 0;
+    static std::uint64_t submission = 0;
+    static std::ofstream timing;
+    const auto fail = []( const char *reason ) {
+        SDL_LogWarn( SDL_LOG_CATEGORY_RENDER, "Iris feature QA failed: %s", reason );
+        stage = phase::done;
+    };
+    if( stage == phase::done ) {
+        return;
+    }
+    const bool iris_frame = gpu_live_world->showing_iris();
+    if( iris_frame == ( stage == phase::native ) ) {
+        return;
+    }
+    const Uint64 now = SDL_GetTicksNS();
+    if( !origin ) {
+        origin = frame.origin;
+        timing.open( std::filesystem::u8path( directory ) / "frames.csv" );
+        timing << "phase,submission,interval_ms,turn,z,yaw,width,height\n";
+        if( !timing ) {
+            fail( "could not write timing results" );
+            return;
+        }
+        SDL_RaiseWindow( window );
+    }
+    if( !started ) {
+        started = now;
+        time_of_frame = 0;
+    }
+    const auto turn = to_turn<int>( calendar::turn );
+    if( frame.submission != submission ) {
+        submission = frame.submission;
+        if( time_of_frame ) {
+            timing << static_cast<int>( stage ) << ',' << frame.submission << ',' <<
+                   ( now - time_of_frame ) / 1e6 << ',' << turn << ',' << frame.origin.z() << ',' <<
+                   frame.camera.yaw << ',' << texture_width << ',' << texture_height << '\n';
+        }
+        time_of_frame = now;
+    }
+    const Uint64 elapsed = now - started;
+    const auto stairs = *origin + tripoint_rel_ms( 0, -1, 0 );
+    if( stage == phase::walk ) {
+        if( frame.origin == stairs ) {
+            SDL_LogInfo( SDL_LOG_CATEGORY_RENDER, "Iris feature QA native walk, turn=%d", turn );
+            queue_iris_city_step( SDLK_PAGEUP, SDL_SCANCODE_PAGEUP );
+            stage = phase::climb;
+            started = 0;
+        } else if( elapsed > 8000000000ULL ) {
+            fail( "native walk to stairs stalled" );
+        }
+        return;
+    }
+    if( stage == phase::climb && frame.origin.z() != origin->z() + 1 ) {
+        if( elapsed > 8000000000ULL ) {
+            fail( "native stair climb stalled" );
+        }
+        return;
+    }
+    if( ( stage == phase::overhead || stage == phase::native ) && !frame.overhead ) {
+        return;
+    }
+    if( !frame.overhead ) {
+        // Keep moving the camera during the timing interval. Settle back to
+        // the same pose for the lit/unlit A/B captures and the native walk.
+        yaw = elapsed < 2200000000ULL ? 16.f * std::sin( elapsed / 4e8 ) : 0.f;
+        pitch = -12.f;
+    }
+    if( elapsed < 3000000000ULL || ( !frame.overhead &&
+                                     ( std::abs( frame.camera.yaw ) > .01f ||
+                                       std::abs( frame.camera.pitch - pitch ) > .01f ) ) ) {
+        return;
+    }
+    const auto lights = std::count_if( latest_scene->lights.begin(), latest_scene->lights.end(),
+    []( const auto &light ) { return light.source == "t_utility_light"; } );
+    const auto &stats = frame.iris_feature;
+    if( stage == phase::lit && ( lights <= 8 || !stats.vehicle_batches || !stats.furniture ||
+                                 !stats.auxiliary_tiles || !stats.wheels ) ) {
+        SDL_LogWarn( SDL_LOG_CATEGORY_RENDER,
+                     "Iris feature QA failed: incomplete fixture (lights=%d, vehicle=%u, furniture=%u, wheels=%u, PBR=%u)",
+                     static_cast<int>( lights ), stats.vehicle_batches, stats.furniture, stats.wheels, stats.auxiliary_tiles );
+        stage = phase::done;
+        return;
+    }
+    if( stage == phase::dark && lights != 0 ) {
+        if( elapsed > 8000000000ULL ) {
+            fail( "extinguished lights remained in the snapshot" );
+        }
+        return;
+    }
+    const char *name = stage == phase::lit ? "lit" : stage == phase::dark ? "dark" :
+                       stage == phase::climb ? "upper" : stage == phase::overhead ? "overhead" : "native";
+    const std::string path = std::string( directory ) + "/" + name + ".bmp";
+    std::unique_ptr<SDL_Surface, decltype( &SDL_DestroySurface )> pixels(
+        SDL_RenderReadPixels( renderer, nullptr ), SDL_DestroySurface );
+    if( !pixels || !SDL_SaveBMP( pixels.get(), path.c_str() ) ) {
+        fail( SDL_GetError() );
+        return;
+    }
+    SDL_LogInfo( SDL_LOG_CATEGORY_RENDER,
+                 "Iris feature QA %s: turn=%d z=%d sources=%d block_cells=%u vehicle_batches=%u wheels=%u furniture=%u aux_tiles=%u revision=%llu",
+                 name, turn, frame.origin.z(), static_cast<int>( lights ), stats.light_cells, stats.vehicle_batches,
+                 stats.wheels, stats.furniture, stats.auxiliary_tiles,
+                 static_cast<unsigned long long>( gpu_live_world->iris_frame_revision() ) );
+    started = 0;
+    switch( stage ) {
+        case phase::lit:
+            stage = phase::dark;
+            fp3d_regression::iris_feature_qa_disable_lights();
+            break;
+        case phase::dark:
+            stage = phase::walk;
+            queue_iris_city_step();
+            break;
+        case phase::climb:
+            stage = phase::overhead;
+            toggle_camera();
+            break;
+        case phase::overhead:
+            stage = phase::native;
+            if( !fp3d_shaderpacks::choose( "off" ) ) {
+                fail( "could not switch to native GPU rendering" );
+            }
+            break;
+        case phase::native:
+            timing.close();
+            stage = phase::done;
+            SDL_LogInfo( SDL_LOG_CATEGORY_RENDER, "Iris feature QA complete" );
+            break;
+        default:
+            break;
+    }
+}
+
+static void benchmark_iris_city_qa( const gpu_view_state &frame, const char *directory )
+{
+    struct benchmark {
+        std::optional<tripoint_abs_ms> site;
+        std::vector<tripoint_abs_ms> route;
+        size_t step = 0;
+        Uint64 step_deadline = 0;
+        unsigned mode = 0;
+        bool finished = false;
+        std::optional<std::uint64_t> revision;
+        Uint64 warmup_end = 0;
+        Uint64 started = 0;
+        Uint64 previous_sample = 0;
+        std::uint64_t previous_submission = 0;
+        bool trace_armed = false;
+        unsigned captures = 0;
+        std::ofstream csv;
+    };
+    static benchmark run;
+    static const bool trace = env_enabled( "CDDA_FP3D_IRIS_CITY_TRACE" );
+    if( run.finished || !g || !latest_scene ) {
+        return;
+    }
+    const auto fail = []( const char *reason ) {
+        SDL_LogWarn( SDL_LOG_CATEGORY_RENDER, "Iris city QA capture failed: %s", reason );
+        run.finished = true;
+    };
+    constexpr std::array<const char *, 3> mode_names{ "authored", "full-sampling", "off" };
+    const auto &here = get_map();
+    auto &you = get_avatar();
+    if( !run.site ) {
+        const auto position = you.pos_bub( here );
+        for( const auto &site : closest_points_first( position, 10 ) ) {
+            if( !here.inbounds( site ) || !here.passable( site ) || !iris_city_open_sky( here, site ) ) {
+                continue;
+            }
+            if( site != position ) {
+                const auto route = g->safe_route_to( you, site, 0, []( const std::string & ) {} );
+                if( !route || route->empty() || route->back() != site ) {
+                    continue;
+                }
+                for( const auto &point : *route ) {
+                    run.route.push_back( here.get_abs( point ) );
+                }
+            }
+            run.site = here.get_abs( site );
+            SDL_RaiseWindow( window );
+            SDL_LogInfo( SDL_LOG_CATEGORY_RENDER, "Iris city QA benchmark route length %u",
+                         static_cast<unsigned>( run.route.size() ) );
+            break;
+        }
+        if( !run.site ) {
+            fail( "no reachable open-sky test point" );
+        }
+        return;
+    }
+    if( run.step < run.route.size() ) {
+        const auto next = run.route[run.step];
+        if( frame.origin == next ) {
+            ++run.step;
+            run.step_deadline = 0;
+            return;
+        }
+        const Uint64 now = SDL_GetTicks();
+        if( run.step_deadline ) {
+            if( now >= run.step_deadline ) {
+                fail( "walk to open-sky test point stalled" );
+            }
+            return;
+        }
+        const tripoint_rel_ms delta = next - frame.origin;
+        const auto step_yaw = 180.f / 3.14159265358979323846f * std::atan2(
+                                  static_cast<float>( delta.x() ), static_cast<float>( -delta.y() ) );
+        yaw = step_yaw;
+        if( std::abs( std::remainder( frame.camera.yaw - yaw, 360.f ) ) < .01f ) {
+            queue_iris_city_step();
+            run.step_deadline = now + 5000;
+        }
+        return;
+    }
+    if( frame.origin != *run.site || you.has_destination() ||
+        latest_scene->origin != *run.site || !latest_scene->sky.visible ) {
+        return;
+    }
+    if( !run.revision ) {
+        bool selected = false;
+        if( run.mode == 2 ) {
+            selected = fp3d_shaderpacks::choose( "off" );
+        } else {
+            const fp3d_iris::shader_configuration settings = run.mode == 0 ?
+                fp3d_iris::shader_configuration{} :
+                fp3d_iris::shader_configuration{ {}, { { "TAA", "false" },
+                                                          { "CLOUDS_TEMPORAL_UPSCALING", "1" } } };
+            selected = fp3d_shaderpacks::apply_iris_configuration( settings );
+        }
+        if( !selected ) {
+            fail( "could not select benchmark shader configuration" );
+            return;
+        }
+        run.revision = run.mode == 2 ? 0 : fp3d_shaderpacks::selected_iris_pack().revision;
+        return;
+    }
+    if( gpu_live_world->iris_frame_revision() != *run.revision ) {
+        return;
+    }
+    const Uint64 now = SDL_GetTicksNS();
+    if( run.warmup_end == 0 ) {
+        yaw = 31.f;
+        pitch = -15.f;
+        run.warmup_end = now + 3000000000ULL;
+        return;
+    }
+    if( now < run.warmup_end ) {
+        return;
+    }
+    if( !trace && !run.started ) {
+        if( !run.csv.is_open() ) {
+            run.csv.open( std::filesystem::u8path( directory ) / "world-frames.csv" );
+            if( !run.csv ) {
+                fail( "could not write benchmark results" );
+                return;
+            }
+            run.csv << "mode,elapsed_ms,interval_ms,focused,width,height\n";
+        }
+        run.started = run.previous_sample = now;
+        run.previous_submission = frame.submission;
+        SDL_LogInfo( SDL_LOG_CATEGORY_RENDER, "Iris city QA benchmark start %s, outside=%d",
+                     mode_names[run.mode], latest_scene->sky.visible );
+    }
+    constexpr Uint64 duration = 60000000000ULL;
+    const Uint64 elapsed = now - run.started;
+    if( !trace && elapsed <= duration ) {
+        if( frame.submission != run.previous_submission ) {
+            run.csv << mode_names[run.mode] << ',' << elapsed / 1e6 << ','
+                    << ( now - run.previous_sample ) / 1e6 << ','
+                    << ( SDL_GetKeyboardFocus() == window ) << ',' << texture_width << ',' << texture_height << '\n';
+            run.previous_submission = frame.submission;
+            run.previous_sample = now;
+        }
+        const double seconds = elapsed / 1e9;
+        yaw = 31.f + 23.f * std::sin( seconds * 1.35 );
+        pitch = -15.f - 10.f * std::sin( seconds * .8 );
+        return;
+    }
+    constexpr std::array<std::array<float, 2>, 3> views{ {
+        { 31.f, -22.f }, { 41.f, -16.f }, { 48.f, -28.f }
+    } };
+    const auto &view = views[run.captures];
+    if( trace && !run.trace_armed ) {
+        gpu_live_world->request_iris_trace(
+            std::string( directory ) + "/trace-" + std::to_string( run.captures ), view[0], view[1] );
+        run.trace_armed = true;
+    }
+    yaw = view[0];
+    pitch = view[1];
+    if( std::abs( frame.camera.yaw - yaw ) > .01f || std::abs( frame.camera.pitch - pitch ) > .01f ) {
+        return;
+    }
+    const std::string file = std::string( directory ) + "/" + mode_names[run.mode] + "-" +
+                             std::to_string( run.captures ) + ".bmp";
+    std::unique_ptr<SDL_Surface, decltype( &SDL_DestroySurface )> pixels(
+        SDL_RenderReadPixels( renderer, nullptr ), SDL_DestroySurface );
+    if( !pixels || !SDL_SaveBMP( pixels.get(), file.c_str() ) ) {
+        fail( SDL_GetError() );
+        return;
+    }
+    run.trace_armed = false;
+    if( ++run.captures == views.size() ) {
+        if( trace ) {
+            run.finished = true;
+            SDL_LogInfo( SDL_LOG_CATEGORY_RENDER, "Iris city QA trace complete" );
+            return;
+        }
+        run.captures = 0;
+        run.warmup_end = run.started = 0;
+        run.revision.reset();
+        if( ++run.mode == mode_names.size() ) {
+            run.csv.close();
+            run.finished = true;
+            SDL_LogInfo( SDL_LOG_CATEGORY_RENDER, "Iris city QA benchmark complete" );
+        }
+    }
+}
+
+static void capture_iris_city_qa( const gpu_view_state &frame )
+{
+    static const char *directory = std::getenv( "CDDA_FP3D_IRIS_CITY_QA" );
+    if( !directory || !*directory || !world_generator || !world_generator->active_world ||
+        world_generator->active_world->world_name != "Iris_City_QA" ||
+        frame.overhead ) {
+        return;
+    }
+    static const bool benchmark = env_enabled( "CDDA_FP3D_IRIS_CITY_BENCHMARK" ) ||
+                                  env_enabled( "CDDA_FP3D_IRIS_CITY_TRACE" );
+    if( benchmark ) {
+        benchmark_iris_city_qa( frame, directory );
+        return;
+    }
+    if( !gpu_live_world->showing_iris() ) {
+        return;
+    }
+    static unsigned capture = 0;
+    static Uint64 settle_at = 0;
+    static std::optional<tripoint_abs_ms> before_step;
+    static Uint64 movement_deadline = 0;
+    constexpr std::array<std::array<float, 2>, 10> angles{ {
+        { 22.f, -6.f }, { 27.f, -9.f }, { 34.f, -12.f }, { 41.f, -15.f },
+        { 48.f, -15.f }, { 41.f, -11.f }, { 36.f, -6.f }, { 31.f, 0.f },
+        { 31.f, 0.f }, { 31.f, 0.f }
+    } };
+    if( capture == angles.size() ) {
+        return;
+    }
+    const auto &angle = angles[capture];
+    if( settle_at == 0 ) {
+        yaw = angle[0];
+        pitch = angle[1];
+        settle_at = SDL_GetTicks() + ( capture == 0 ? 1800 : 0 );
+        return;
+    }
+    if( SDL_GetTicks() < settle_at || std::abs( frame.camera.yaw - angle[0] ) > .01f ||
+        std::abs( frame.camera.pitch - angle[1] ) > .01f ) {
+        return;
+    }
+    if( capture == 8 ) {
+        if( !before_step ) {
+            before_step = frame.origin;
+            movement_deadline = SDL_GetTicks() + 2000;
+            queue_iris_city_step();
+            return;
+        }
+        if( frame.origin == *before_step && SDL_GetTicks() < movement_deadline ) {
+            return;
+        }
+    }
+    const std::string file = std::string( directory ) + "/city-" + std::to_string( capture ) + ".bmp";
+    std::unique_ptr<SDL_Surface, decltype( &SDL_DestroySurface )> pixels(
+        SDL_RenderReadPixels( renderer, nullptr ), SDL_DestroySurface );
+    if( !pixels || !SDL_SaveBMP( pixels.get(), file.c_str() ) ) {
+        SDL_LogWarn( SDL_LOG_CATEGORY_RENDER, "Iris city QA capture failed: %s", SDL_GetError() );
+        capture = angles.size();
+        return;
+    }
+    SDL_LogInfo( SDL_LOG_CATEGORY_RENDER, "Iris city QA captured %u, yaw %.1f, pitch %.1f, moved %d",
+                 capture, frame.camera.yaw, frame.camera.pitch,
+                 before_step && frame.origin != *before_step );
+    ++capture;
+    settle_at = 0;
+}
+
 void compose()
 {
     if( transition_redraw_pending && !camera_transition.active( SDL_GetTicks() ) ) {
@@ -2261,7 +2784,8 @@ void compose()
     auto preparation = fp3d_gpu::preparation_mode::defer;
     const bool panel_highlight = panel_input && turn_based();
     const unsigned desired_pickup_revision = panel_highlight && pickup_source_highlight ? pickup_revision : 0;
-    if( gpu_live_world && ( active() || panel_highlight ) && in_world && latest_scene &&
+    if( gpu_live_world && ( active() || panel_highlight ) && ( in_world || preloading_iris ) &&
+        latest_scene &&
         !gpu_world_qa_pending ) {
         const auto &submitted = gpu_views.submitted_view();
         const bool pickup_changed = ( submitted ? submitted->pickup_revision : 0 ) != desired_pickup_revision;
@@ -2295,7 +2819,8 @@ void compose()
     SDL_Texture *native_view = gpu_live_world ? gpu_live_world->texture() :
                                gpu_world_qa_preview && !gpu_world_qa_composited ?
                                gpu_world_qa_preview->color() : nullptr;
-    if( native_view && ( gpu_live_world ? active() && in_world && !curtain_peek : modern_2d_world() ) ) {
+    if( !preloading_iris && native_view &&
+        ( gpu_live_world ? active() && in_world && !curtain_peek : modern_2d_world() ) ) {
         int width = 0;
         int height = 0;
         GetLogicalRenderSize( renderer, &width, &height );
@@ -2320,7 +2845,11 @@ void compose()
                     draw_aiming_markers( frame->camera, frame->origin, view_clip, frame->aspect );
                 }
             } else if( frame ) {
-                draw_gpu_hand_and_reticle( view, *frame );
+                draw_gpu_hand_and_reticle( view, *frame, gpu_live_world->showing_iris_hand() );
+                capture_iris_city_qa( *frame );
+            }
+            if( frame ) {
+                capture_iris_feature_qa( *frame );
             }
             fp3d_regression::iris_water_qa_capture( renderer );
         }
@@ -2346,6 +2875,7 @@ void release()
     }
     gpu_world_qa_composited = false;
     fp3d_shaderpacks::stop_iris_compilation();
+    fp3d_shaderpacks::set_iris_gpu_device( nullptr );
     gpu_live_world.reset();
     pending_gpu_view.reset();
     gpu_views.clear();

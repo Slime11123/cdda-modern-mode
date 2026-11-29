@@ -11,7 +11,6 @@
 #include "../src/fp3d_gpu_textured.h"
 #include "../src/fp3d_gpu_sky.h"
 #include "../src/fp3d_gpu_halo.h"
-#include "../src/fp3d_gpu_photon.h"
 namespace {
 struct release_blob { void operator()(ID3DBlob *p) const { if(p) p->Release(); } };
 bool emit(FILE *out,const char *name,const char *source,const char *profile,
@@ -51,7 +50,6 @@ int main(int argc,char **argv) {
                "namespace fp3d_gpu_shader_bytes {\n",output.get());
     const D3D_SHADER_MACRO behind_water[] = {{"FP3D_BEHIND_WATER","1"},{nullptr,nullptr}};
     const D3D_SHADER_MACRO shadow_caster[] = {{"FP3D_SHADOW_CASTER","1"},{nullptr,nullptr}};
-    const D3D_SHADER_MACRO reflectivity_mask[] = {{"FP3D_REFLECTIVITY_MASK","1"},{nullptr,nullptr}};
     const D3D_SHADER_MACRO occlusion_reduce[] = {{"FP3D_OCCLUSION_REDUCE","1"},{nullptr,nullptr}};
     if(!emit(output.get(),"base_vertex",fp3d_gpu::textured_vertex_hlsl,"vs_5_1") ||
         !emit(output.get(),"base_fragment",fp3d_gpu::textured_fragment_hlsl,"ps_5_1") ||
@@ -59,14 +57,10 @@ int main(int argc,char **argv) {
               behind_water) ||
         !emit(output.get(),"shadow_caster_fragment",fp3d_gpu::textured_fragment_hlsl,"ps_5_1",
               shadow_caster) ||
-        !emit(output.get(),"reflectivity_mask_fragment",fp3d_gpu::textured_fragment_hlsl,"ps_5_1",
-              reflectivity_mask) ||
         !emit(output.get(),"sky_vertex",fp3d_gpu::sky_vertex_hlsl,"vs_5_1") ||
         !emit(output.get(),"sky_fragment",fp3d_gpu::sky_fragment_hlsl,"ps_5_1") ||
         !emit(output.get(),"halo_vertex",fp3d_gpu::halo_vertex_hlsl,"vs_5_1") ||
         !emit(output.get(),"halo_fragment",fp3d_gpu::halo_fragment_hlsl,"ps_5_1") ||
-        !emit(output.get(),"photon_vertex",fp3d_gpu::photon_vertex_hlsl,"vs_5_1") ||
-        !emit(output.get(),"photon_fragment",fp3d_gpu::photon_fragment_hlsl,"ps_5_1") ||
         !emit(output.get(),"terrain_compute",compute.c_str(),"cs_5_1") ||
         !emit(output.get(),"occlusion_reduce",occlusion.c_str(),"cs_5_1",occlusion_reduce) ||
         !emit(output.get(),"occlusion_filter",occlusion.c_str(),"cs_5_1")) return 1;

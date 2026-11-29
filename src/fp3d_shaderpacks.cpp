@@ -1,7 +1,5 @@
 #include "fp3d_shaderpacks.h"
 #include "fp3d_shaderpacks_internal.h"
-#include "fp3d_shader_archive.h"
-#include "fp3d_mcshader.h"
 #include "fp3d_iris_pack.h"
 #include "fp3d_iris_layout.h"
 #if defined(TILES) && defined(ENABLE_FP3D)
@@ -17,6 +15,7 @@
 #include <regex>
 #include <set>
 #include <system_error>
+#include <SDL3/SDL_gpu.h>
 #include <SDL3/SDL_process.h>
 #if defined(_WIN32)
 #ifndef NOMINMAX
@@ -26,6 +25,8 @@
 #include <shellapi.h>
 #endif
 #include "sdl_wrappers.h"
+#include "cata_utility.h"
+#include "json.h"
 #include "path_info.h"
 #include "json_loader.h"
 #include "options.h"
@@ -38,28 +39,19 @@ namespace detail
 std::string choice;
 std::string report;
 std::uint64_t selection_revision = 1;
-int quality_level = 2;
-int mc_intensity = 145;
-bool wet_ssr = true;
-bool shadow_volume = true;
-bool native_local_lights = true;
 } // namespace detail
 using namespace detail;
 
 namespace
 {
 bool choice_loaded = false;
-bool native_shadows_enabled = true;
-bool native_local_shadows = true;
-bool experimental_pbr = false;
-int pbr_strength = 100;
 std::uint64_t iris_gpu_revision = 0;
 bool iris_gpu_active = false;
 std::string iris_gpu_error;
 
-bool builtin( const std::string &id )
+bool retired_selection( const std::string &id )
 {
-    return id == "off" || id == "cinematic" || id == "warm";
+    return id == "cinematic" || id == "warm";
 }
 
 bool valid_pack_id( const std::string &id )
@@ -68,28 +60,6 @@ bool valid_pack_id( const std::string &id )
            id.find_first_of( "\r\n/\\:" ) == std::string::npos && id.find( '\0' ) == std::string::npos;
 }
 
-struct pack_info {
-    bool native = false;
-    fp3d_mcshader::profile profile;
-
-    bool compatible() const {
-        return !native && profile.recognized && !profile.direct_final;
-    }
-};
-
-pack_info inspect_pack( const fs::path &path )
-{
-    std::error_code error;
-    bool native = false;
-    if( fs::is_directory( path, error ) ) {
-        native = fs::is_regular_file( path / "post.frag", error ) ||
-                 fs::is_regular_file( path / "shaders" / "post.frag", error );
-    } else if( path.extension() == ".zip" && fs::is_regular_file( path, error ) ) {
-        std::string source;
-        native = fp3d_shader_archive::read_post( path, source );
-    }
-    return { native, native ? fp3d_mcshader::profile{} : fp3d_mcshader::inspect( path ) };
-}
 } // namespace
 
 fs::path detail::root_path()
@@ -110,55 +80,6 @@ void detail::restore_choice()
     }
     choice_loaded = true;
     choice = "off";
-    std::ifstream quality_file( root_path() / ".quality", std::ios::binary );
-    int saved_quality = 2;
-    if( quality_file >> saved_quality && saved_quality >= 0 && saved_quality <= 3 ) {
-        quality_level = saved_quality;
-    }
-    int stored_intensity = 145;
-    std::ifstream strength_file( root_path() / ".intensity", std::ios::binary );
-    if( strength_file >> stored_intensity && stored_intensity >= 50 &&
-        stored_intensity <= 200 ) {
-        mc_intensity = stored_intensity;
-    }
-    int stored_wet = 1;
-    std::ifstream wet_file( root_path() / ".wet_ssr", std::ios::binary );
-    if( wet_file >> stored_wet && ( stored_wet == 0 || stored_wet == 1 ) ) {
-        wet_ssr = stored_wet != 0;
-    }
-    int stored_local_lights = 1;
-    std::ifstream local_file( root_path() / ".local_lights", std::ios::binary );
-    if( local_file >> stored_local_lights &&
-        ( stored_local_lights == 0 || stored_local_lights == 1 ) ) {
-        native_local_lights = stored_local_lights != 0;
-    }
-    int stored_local_shadows = 1;
-    std::ifstream local_shadow_file( root_path() / ".local_shadows", std::ios::binary );
-    if( local_shadow_file >> stored_local_shadows &&
-        ( stored_local_shadows == 0 || stored_local_shadows == 1 ) ) {
-        native_local_shadows = stored_local_shadows != 0;
-    }
-    int stored_volume = 1;
-    std::ifstream volume_file( root_path() / ".shadow_volume", std::ios::binary );
-    if( volume_file >> stored_volume && ( stored_volume == 0 || stored_volume == 1 ) ) {
-        shadow_volume = stored_volume != 0;
-    }
-    int stored_pbr = 0;
-    std::ifstream pbr_file( root_path() / ".pbr", std::ios::binary );
-    if( pbr_file >> stored_pbr && ( stored_pbr == 0 || stored_pbr == 1 ) ) {
-        experimental_pbr = stored_pbr != 0;
-    }
-    int stored_pbr_strength = 100;
-    std::ifstream pbr_strength_file( root_path() / ".pbr_strength", std::ios::binary );
-    if( pbr_strength_file >> stored_pbr_strength &&
-        stored_pbr_strength >= 0 && stored_pbr_strength <= 200 ) {
-        pbr_strength = stored_pbr_strength;
-    }
-    int stored_shadow = 1;
-    std::ifstream shadow_file( root_path() / ".shadows", std::ios::binary );
-    if( shadow_file >> stored_shadow && ( stored_shadow == 0 || stored_shadow == 1 ) ) {
-        native_shadows_enabled = stored_shadow != 0;
-    }
     std::ifstream file( root_path() / ".selected", std::ios::binary );
     std::string saved;
     if( file && std::getline( file, saved ) ) {
@@ -169,7 +90,11 @@ void detail::restore_choice()
             saved.pop_back();
         }
         if( valid_pack_id( saved ) ) {
-            choice = saved;
+            if( retired_selection( saved ) ) {
+                report = "原有内置光影选项已停用，当前使用原生 3D 画面。";
+            } else {
+                choice = saved;
+            }
         }
     }
 }
@@ -211,9 +136,7 @@ std::vector<entry> scan( std::string *scan_error )
     }
     restore_choice();
     std::vector<entry> result{
-        { "off", "关闭光影", "使用原版 3D 画面", true },
-        { "cinematic", "内置 · 柔光", "柔和 Bloom 与色调映射", true },
-        { "warm", "内置 · 暖色电影", "Bloom、暖色调与色调映射", true }
+        { "off", "关闭光影", "使用原生 GPU 画面", true }
     };
     std::error_code error;
     fs::create_directories( root_path(), error );
@@ -226,19 +149,16 @@ std::vector<entry> scan( std::string *scan_error )
         const auto &path = it->path();
         std::error_code entry_error;
         const auto id = path.filename().u8string();
-        if( !valid_pack_id( id ) || builtin( id ) || ( !it->is_directory( entry_error ) &&
+        if( !valid_pack_id( id ) || id == "off" || retired_selection( id ) ||
+            ( !it->is_directory( entry_error ) &&
                                ( path.extension() != ".zip" || !it->is_regular_file( entry_error ) ) ) ) {
             continue;
         }
-        const auto pack = inspect_pack( path );
-        const bool compatible = pack.compatible();
         const auto iris = fp3d_iris::inspect_pack( path );
         const bool iris_candidate = iris.error.empty() && !iris.programs.empty();
-        const std::string note = compatible ? pack.profile.label + " · SDL3 GPU 光影适配" :
-                                 iris_candidate ? "可选用于 Cataclysm Iris，等待管线验证" :
-                                 ( pack.native || pack.profile.direct_final ) ? "此包需要移植 GLSL 后处理" :
-                                 "无可识别光影入口";
-        result.push_back( { id, id, note, compatible || iris_candidate } );
+        const std::string note = iris_candidate ? "可选用于 Cataclysm Iris，等待管线验证" :
+                                 iris.error.empty() ? "无可识别的 Iris 光影程序" : iris.error;
+        result.push_back( { id, id, note, iris_candidate } );
     }
     if( error ) {
         ( scan_error ? *scan_error : report ) = "扫描光影文件夹时发生错误：" + error.message();
@@ -246,8 +166,51 @@ std::vector<entry> scan( std::string *scan_error )
     return result;
 }
 
-static std::uint64_t gpu_profile_revision = 0;
-static fp3d_mcshader::profile gpu_profile;
+namespace
+{
+std::shared_ptr<const fp3d_iris::pack_source> iris_original_pack;
+
+fs::path iris_configuration_path()
+{
+    return fs::u8path( PATH_INFO::user_dir() ) / "iris-options" / fs::u8path( choice + ".json" );
+}
+
+void load_iris_configuration( fp3d_iris::pack_source &pack )
+{
+    const auto path = iris_configuration_path();
+    std::error_code ec;
+    const auto size = fs::file_size( path, ec );
+    if( ec == std::errc::no_such_file_or_directory ) {
+        fp3d_iris::configure_pack_source( pack, {} );
+        return;
+    }
+    try {
+        if( ec || size > 1024 * 1024 ) {
+            throw std::runtime_error( "无法读取光影设置文件" );
+        }
+        std::ifstream input( path, std::ios::binary );
+        std::string text( size, '\0' );
+        if( !input.read( text.data(), text.size() ) ) {
+            throw std::runtime_error( "无法读取光影设置文件" );
+        }
+        const auto json = json_loader::from_string( std::move( text ) );
+        const auto object = json.get_object();
+        object.allow_omitted_members();
+        fp3d_iris::shader_configuration configuration;
+        configuration.profile = object.get_string( "profile", "" );
+        if( object.has_member( "overrides" ) && !object.read( "overrides", configuration.overrides ) ) {
+            throw std::runtime_error( "光影选项格式错误" );
+        }
+        fp3d_iris::configure_pack_source( pack, configuration );
+        if( !( pack.configuration == configuration ) ) {
+            pack.configuration_warning = "当前光影包已变更，部分已保存的设置已使用默认值。";
+        }
+    } catch( const std::exception & ) {
+        fp3d_iris::configure_pack_source( pack, {} );
+        pack.configuration_warning = "无法读取已保存的光影设置，已使用兼容默认值。";
+    }
+}
+} // namespace
 
 iris_selection selected_iris_pack()
 {
@@ -256,9 +219,19 @@ iris_selection selected_iris_pack()
     if( current.revision != selection_revision ) {
         current.revision = selection_revision;
         current.source.reset();
-        if( !builtin( choice ) ) {
-            current.source = std::make_shared<const fp3d_iris::pack_source>(
-                                 fp3d_iris::prepare_pack_source( root_path() / fs::u8path( choice ) ) );
+        if( choice == "off" ) {
+            iris_original_pack.reset();
+        } else {
+            const auto path = root_path() / fs::u8path( choice );
+            if( !iris_original_pack || iris_original_pack->path != path ) {
+                iris_original_pack = std::make_shared<const fp3d_iris::pack_source>(
+                                         fp3d_iris::prepare_pack_source( path ) );
+            }
+            auto configured = std::make_shared<fp3d_iris::pack_source>( *iris_original_pack );
+            if( configured->error.empty() ) {
+                load_iris_configuration( *configured );
+            }
+            current.source = std::move( configured );
         }
     }
     return current;
@@ -268,7 +241,15 @@ namespace
 {
 iris_compile_state compile_state;
 std::future<iris_compile_state> compile_future;
-std::shared_ptr<std::atomic<bool>> compile_stop;
+struct iris_compile_job {
+    explicit iris_compile_job( std::uint64_t revision ) : revision( revision ) {}
+    const std::uint64_t revision;
+    std::atomic<bool> stop{ false };
+    std::atomic<size_t> total{ 0 };
+    std::atomic<size_t> completed{ 0 };
+};
+std::shared_ptr<iris_compile_job> compile_job;
+std::set<std::string> iris_device_features;
 
 bool load_iris_texture_metadata( const fp3d_iris::pack_source &pack, const std::string &path,
                                  iris_sampled_texture &texture, iris_compile_state &result )
@@ -528,6 +509,15 @@ constexpr std::array<const char *, 5> iris_host_defines{
     "--define=IS_IRIS=1", "--define=MC_VERSION=11300", "--define=MC_HAND_DEPTH=0.125",
     "--define=MC_SHADOW_QUALITY=1.0", "--define=MC_RENDER_QUALITY=1.0"
 };
+constexpr std::string_view iris_feature_prefix = "IRIS_FEATURE_";
+
+void append_iris_defines( std::vector<std::string> &args, const std::set<std::string> &features )
+{
+    args.insert( args.end(), iris_host_defines.begin(), iris_host_defines.end() );
+    for( const auto &feature : features ) {
+        args.emplace_back( "--define=" + std::string( iris_feature_prefix ) + feature + "=1" );
+    }
+}
 
 iris_process_result run_iris_compiler( const std::vector<std::string> &args )
 {
@@ -554,9 +544,14 @@ iris_process_result run_iris_compiler( const std::vector<std::string> &args )
 }
 
 fp3d_iris::property_macros probe_iris_property_macros( const fp3d_iris::pack_source &pack,
-        const fs::path &cache, const std::string &python, const std::string &script )
+        const fs::path &cache, const std::string &python, const std::string &script,
+        const std::set<std::string> &device_features )
 {
     using namespace fp3d_iris;
+    property_macros active;
+    for( const auto &feature : device_features ) {
+        active.emplace( std::string( iris_feature_prefix ) + feature, "1" );
+    }
     const std::regex identifier( "[A-Za-z_][A-Za-z_0-9]*" );
     std::set<std::string> names;
     for( const auto &[file, document] : pack.properties.documents ) {
@@ -576,14 +571,15 @@ fp3d_iris::property_macros probe_iris_property_macros( const fp3d_iris::pack_sou
             for( std::sregex_iterator token( expression.begin(), expression.end(), identifier ), end;
                  token != end; ++token ) {
                 const auto name = token->str();
-                if( name != "defined" && name != "true" && name != "false" ) {
+                if( name != "defined" && name != "true" && name != "false" &&
+                    name.compare( 0, iris_feature_prefix.size(), iris_feature_prefix ) != 0 ) {
                     names.insert( name );
                 }
             }
         }
     }
     if( names.empty() ) {
-        return {};
+        return active;
     }
     // Prefer the display pass as the pack-wide option context.
     std::string entry;
@@ -604,7 +600,7 @@ fp3d_iris::property_macros probe_iris_property_macros( const fp3d_iris::pack_sou
         }
     }
     if( entry.empty() ) {
-        return {};
+        return active;
     }
     const auto expanded = expand_includes( pack.text, entry );
     if( !expanded.error.empty() ) {
@@ -630,7 +626,7 @@ fp3d_iris::property_macros probe_iris_property_macros( const fp3d_iris::pack_sou
     }
     std::vector<std::string> args{ python, script, input.u8string(), output.u8string(), "--stage",
                                   stage, "--preprocess-only" };
-    args.insert( args.end(), iris_host_defines.begin(), iris_host_defines.end() );
+    append_iris_defines( args, device_features );
     for( const auto &name : names ) {
         args.emplace_back( "--probe-macro=" + name );
     }
@@ -643,7 +639,6 @@ fp3d_iris::property_macros probe_iris_property_macros( const fp3d_iris::pack_sou
     const auto root = json_loader::from_string( std::move( json ) );
     const auto object = root.get_object();
     object.allow_omitted_members();
-    property_macros active;
     for( const auto &name : names ) {
         if( object.has_member( name ) ) {
             active.emplace( name, object.get_string( name ) );
@@ -678,12 +673,13 @@ std::string_view native_graphics_fallback( std::string_view program )
     // Each entry names the feature available when the pack-specific draw is
     // unavailable. Other unresolved programs stay blocking.
     static const std::map<std::string_view, std::string_view> reasons{
+        { "gbuffers_clouds", "采用 CDDA 原生云层和天气输入" },
         { "gbuffers_damagedblock", "采用 CDDA 原生破坏表现" },
-        { "gbuffers_hand", "使用原生第一人称手持物品" },
-        { "gbuffers_hand_water", "使用原生第一人称手持物品" },
+        { "gbuffers_entities_glowing", "保留原生实体绘制，缺少独立发光轮廓" },
         { "gbuffers_lightning", "保留 CDDA 原生闪光和场景闪电参数" },
         { "gbuffers_line", "使用原生交互轮廓和瞄准线" },
-        { "gbuffers_skytextured", "采用原生天空输入及兼容的天空合成阶段" },
+        { "gbuffers_skybasic", "采用 CDDA 原生天空输入" },
+        { "gbuffers_skytextured", "使用光影包允许的原生太阳和月亮输入" },
         { "gbuffers_spidereyes", "保留原生怪物贴图，缺少独立眼睛叠层" },
         { "gbuffers_textured", "以原生管线绘制通用透明内容" },
         { "gbuffers_voxels", "使用 CDDA 世界模型，体素扩展未启用" },
@@ -693,31 +689,78 @@ std::string_view native_graphics_fallback( std::string_view program )
     return found == reasons.end() ? std::string_view{} : found->second;
 }
 
+bool check_required_iris_features( const std::vector<std::string> &required,
+                                   const std::set<std::string> &device_features, iris_compile_state &result )
+{
+    for( const auto &feature : required ) {
+        if( !device_features.count( feature ) ) {
+            result.diagnostics.push_back( "Unsupported required Iris feature: " + feature );
+            result.missing_required_features = true;
+        }
+    }
+    return !result.missing_required_features;
+}
+
 iris_compile_state compile_iris_sources( iris_selection selection, const fs::path &cache,
         const std::string &python, const std::string &script, const std::string &dxc,
-        const std::atomic<bool> &stop )
+        const std::set<std::string> &device_features, iris_compile_job &progress )
 {
     using namespace fp3d_iris;
     iris_compile_state result;
     result.revision = selection.revision;
+    const auto &properties = selection.source->properties;
+    const auto document = properties.documents.find( "shaders.properties" );
+    const bool conditional_requirements = document != properties.documents.end() &&
+                                         std::any_of( document->second.begin(), document->second.end(),
+    []( const auto &record ) {
+        return record.conditional && record.key == "iris.features.required";
+    } );
+    // Reject a known unmet requirement before GLSL preprocessing can fail on
+    // the same capability and hide the reason the pack cannot be loaded.
+    if( !conditional_requirements &&
+        !check_required_iris_features( properties.required_features, device_features, result ) ) {
+        return result;
+    }
     std::error_code ec;
     fs::create_directories( cache, ec );
     if( ec ) {
         result.diagnostics.push_back( "Cannot create Iris cache: " + ec.message() );
         return result;
     }
-    const auto macros = probe_iris_property_macros( *selection.source, cache, python, script );
+    const auto macros = probe_iris_property_macros( *selection.source, cache, python, script,
+                        device_features );
     auto plan = prepare_pack_compilation( *selection.source, macros );
     if( !plan.error.empty() ) {
         result.diagnostics.push_back( plan.error );
         return result;
     }
     result.properties = std::move( plan.properties );
-    for( size_t index = 0; index < plan.programs.size() && !stop; ++index ) {
+    if( conditional_requirements &&
+        !check_required_iris_features( result.properties.required_features, device_features, result ) ) {
+        return result;
+    }
+    std::set<std::string> optional_features;
+    for( const auto &feature : result.properties.optional_features ) {
+        if( device_features.count( feature ) ) {
+            optional_features.insert( feature );
+        } else {
+            result.unavailable_optional_features.push_back( feature );
+        }
+    }
+    progress.total = plan.programs.size();
+    for( size_t index = 0; index < plan.programs.size() && !progress.stop; ++index ) {
+        progress.completed = index;
         const auto &job = plan.programs[index];
         if( job.error.empty() && !result.properties.buffer_flips.count( job.name ) &&
             graphics_only_discards( selection.source->text, job ) ) {
             result.inactive_graphics_programs.push_back( job.name );
+            if( job.name == "gbuffers_skybasic" ) {
+                result.native_sky.background = false;
+            } else if( job.name == "gbuffers_clouds" ) {
+                result.native_sky.clouds = false;
+            } else if( job.name == "gbuffers_skytextured" ) {
+                result.native_sky.sun = result.native_sky.moon = false;
+            }
             continue;
         }
         // CDDA has no enchanted armor overlay or Minecraft beacon geometry.
@@ -727,11 +770,14 @@ iris_compile_state compile_iris_sources( iris_selection selection, const fs::pat
             continue;
         }
         const bool water = job.name == "gbuffers_water";
-        auto &program_diagnostics = water ? result.water_diagnostics : result.diagnostics;
+        const bool hand = is_iris_hand_program( job.name );
+        std::vector<std::string> hand_diagnostics;
+        auto &program_diagnostics = water ? result.water_diagnostics :
+                                    hand ? hand_diagnostics : result.diagnostics;
         const size_t first_stage = result.stages.size();
         const bool shadow = is_iris_shadow_program( job.name );
         const bool terrain = is_iris_terrain_program( job.name ) || is_iris_model_program( job.name );
-        const bool native_geometry = shadow || terrain || water || job.name == "gbuffers_weather";
+        const bool native_geometry = shadow || terrain || water || hand || job.name == "gbuffers_weather";
         const bool geometry = job.name.compare( 0, 8, "gbuffers" ) == 0 || job.name == "shadow" ||
                               job.name.compare( 0, 7, "shadow_" ) == 0;
         const size_t compute = job.stages.count( shader_stage::compute );
@@ -742,17 +788,36 @@ iris_compile_state compile_iris_sources( iris_selection selection, const fs::pat
             const auto fallback = native_graphics_fallback( job.name );
             if( !fallback.empty() ) {
                 result.graphics_fallbacks.emplace( job.name, fallback );
+                if( job.name == "gbuffers_skytextured" ) {
+                    const auto vanilla_disc = [&]( const char *name ) {
+                        const auto &pack = *selection.source;
+                        const auto option = pack.settings.options.find( name );
+                        if( option == pack.settings.options.end() || !option->second.toggle ) {
+                            return true;
+                        }
+                        const auto setting = pack.effective_options.values.find( name );
+                        return ( setting == pack.effective_options.values.end() ?
+                                 option->second.default_value : setting->second ) == "true";
+                    };
+                    result.native_sky.sun = vanilla_disc( "VANILLA_SUN" );
+                    result.native_sky.moon = vanilla_disc( "VANILLA_MOON" );
+                }
                 continue;
             }
         }
         if( !job.error.empty() || ( geometry && !native_geometry ) ||
             ( compute && geometry ) || job.stages.size() != graphics + compute ) {
-            program_diagnostics.push_back( job.error.empty() ? "Unsupported Iris program: " + job.name : job.error );
+            const auto error = job.error.empty() ? "Unsupported Iris program: " + job.name : job.error;
+            if( hand ) {
+                result.graphics_fallbacks.emplace( job.name, error );
+            } else {
+                program_diagnostics.push_back( error );
+            }
             continue;
         }
         fs::path vertex_layout;
         for( const auto &[kind, name] : job.stages ) {
-            if( stop ) {
+            if( progress.stop ) {
                 break;
             }
             if( kind == shader_stage::fragment && vertex_layout.empty() ) {
@@ -779,11 +844,14 @@ iris_compile_state compile_iris_sources( iris_selection selection, const fs::pat
             }
             std::vector<std::string> args{ python, script, input.u8string(), output.u8string(), "--stage",
                     stage, "--auto-pack-bindings", "--format", "dxil", "--reflect", "--cache" };
-            args.insert( args.end(), iris_host_defines.begin(), iris_host_defines.end() );
+            append_iris_defines( args, optional_features );
             if( stage == "vert" ) {
                 args.push_back( terrain ? "--native-terrain-vertices" :
                                 shadow ? "--native-shadow-vertices" :
                                 native_geometry ? "--native-world-vertices" : "--fullscreen-vertices" );
+                if( native_geometry ) {
+                    args.push_back( "--camera-relative-vertices" );
+                }
                 if( water ) {
                     args.push_back( "--water-corner-lights" );
                 }
@@ -838,19 +906,23 @@ iris_compile_state compile_iris_sources( iris_selection selection, const fs::pat
             result.stages.push_back( { job.name, stage, output, artifact.layout.cache_key,
                                        std::move( artifact.layout ) } );
         }
-        if( water && !program_diagnostics.empty() ) {
-            // A missing or failed water stage invalidates the pair. Its
+        if( ( water || hand ) && !program_diagnostics.empty() ) {
+            // A failed optional geometry stage invalidates the pair. Its
             // surviving interface must not be used to prepare pack textures.
             result.stages.resize( first_stage );
+            if( hand ) {
+                result.graphics_fallbacks.emplace( job.name, hand_diagnostics.front() );
+            }
         }
     }
-    if( !stop ) {
+    if( !progress.stop ) {
+        progress.completed = plan.programs.size();
         load_iris_noise( *selection.source, result );
         load_iris_custom_textures( *selection.source, result );
         load_iris_storage_buffers( *selection.source, result );
         result.needs_eye_brightness = std::any_of( result.stages.begin(), result.stages.end(),
         []( const auto &stage ) {
-            return stage.layout.uniforms.count( "eyeBrightness" ) != 0;
+            return is_iris_hand_program( stage.program ) || stage.layout.uniforms.count( "eyeBrightness" ) != 0;
         } ) || std::any_of( result.properties.uniform_expressions.begin(),
         result.properties.uniform_expressions.end(), []( const auto &expression ) {
             return expression.second.expression.find( "eyeBrightness" ) != std::string::npos;
@@ -860,44 +932,81 @@ iris_compile_state compile_iris_sources( iris_selection selection, const fs::pat
 }
 } // namespace
 
+void set_iris_gpu_device( SDL_GPUDevice *device )
+{
+    std::set<std::string> features;
+    if( device && ( SDL_GetGPUShaderFormats( device ) & SDL_GPU_SHADERFORMAT_DXIL ) ) {
+        // DXIL-capable SDL GPU devices provide compute, storage buffers and
+        // independent blending. Validate image type, format and usage on the
+        // device here, then check each pack's exact resources in the graph.
+        features = { "COMPUTE_SHADERS", "PER_BUFFER_BLENDING", "SSBO" };
+        constexpr auto sampled_storage = SDL_GPU_TEXTUREUSAGE_SAMPLER |
+                                         SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE;
+        constexpr auto integer_storage = SDL_GPU_TEXTUREUSAGE_GRAPHICS_STORAGE_READ |
+                                         SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_READ |
+                                         SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE;
+        if( SDL_GPUTextureSupportsFormat( device, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM,
+                                          SDL_GPU_TEXTURETYPE_2D, sampled_storage ) &&
+            SDL_GPUTextureSupportsFormat( device, SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT,
+                                          SDL_GPU_TEXTURETYPE_3D, sampled_storage ) &&
+            SDL_GPUTextureSupportsFormat( device, SDL_GPU_TEXTUREFORMAT_R8_UINT,
+                                          SDL_GPU_TEXTURETYPE_3D, integer_storage ) ) {
+            features.insert( "CUSTOM_IMAGES" );
+        }
+    }
+    if( iris_device_features != features ) {
+        iris_device_features = std::move( features );
+        ++selection_revision;
+    }
+}
+
 const iris_compile_state &poll_iris_compilation()
 {
     const auto selection = selected_iris_pack();
     if( compile_state.revision != selection.revision ) {
-        if( compile_stop ) {
-            *compile_stop = true;
+        if( compile_job ) {
+            compile_job->stop = true;
         }
         compile_state = {};
         compile_state.revision = selection.revision;
         const char *script = SDL_getenv( "CATA_IRIS_COMPILER" );
-        compile_state.running = selection.source && selection.source->error.empty() &&
-                                script && *script;
+        if( selection.source ) {
+            if( !selection.source->error.empty() ) {
+                compile_state.diagnostics.push_back( selection.source->error );
+            } else if( !script || !*script ) {
+                compile_state.diagnostics.emplace_back( "CATA_IRIS_COMPILER is unavailable" );
+            } else {
+                compile_state.running = true;
+            }
+        }
     }
     if( compile_future.valid() && compile_future.wait_for( std::chrono::seconds( 0 ) ) ==
         std::future_status::ready ) {
         auto finished = compile_future.get();
-        if( finished.revision == selection.revision ) {
+        if( finished.revision == selection.revision && compile_state.running ) {
             compile_state = std::move( finished );
         }
-        compile_stop.reset();
+        compile_job.reset();
     }
     if( compile_state.running && !compile_future.valid() ) {
-        compile_stop = std::make_shared<std::atomic<bool>>( false );
+        compile_job = std::make_shared<iris_compile_job>( selection.revision );
         const auto script = std::string( SDL_getenv( "CATA_IRIS_COMPILER" ) );
         const char *python = SDL_getenv( "CATA_IRIS_PYTHON" );
         const char *dxc = SDL_getenv( "CATA_IRIS_DXC" );
         const auto cache = fs::u8path( PATH_INFO::user_dir() ) / "cache" / "iris" /
                            selection.source->path.filename();
         try {
-            compile_future = std::async( std::launch::async, [selection, cache, script, stop = compile_stop,
+            compile_future = std::async( std::launch::async, [selection, cache, script, progress = compile_job,
+        features = iris_device_features,
         python = std::string( python ? python : "python" ), dxc = std::string( dxc ? dxc : "" )] {
             try {
-                return compile_iris_sources( selection, cache, python, script, dxc, *stop );
+                return compile_iris_sources( selection, cache, python, script, dxc, features, *progress );
             } catch( const std::exception &error ) {
                 return iris_compile_state{ selection.revision, false, {}, { error.what() } };
             }
             } );
         } catch( const std::system_error &error ) {
+            compile_job.reset();
             compile_state.running = false;
             compile_state.diagnostics.push_back( error.what() );
         }
@@ -907,14 +1016,14 @@ const iris_compile_state &poll_iris_compilation()
 
 void stop_iris_compilation()
 {
-    if( compile_stop ) {
-        *compile_stop = true;
+    if( compile_job ) {
+        compile_job->stop = true;
     }
     if( compile_future.valid() ) {
         compile_future.wait();
         compile_future = {};
     }
-    compile_stop.reset();
+    compile_job.reset();
     compile_state = {};
 }
 
@@ -922,8 +1031,7 @@ static void refresh_selected_pack()
 {
     const auto iris = selected_iris_pack();
     poll_iris_compilation();
-    const auto *legacy = selected_gpu_profile();
-    if( iris.source && !legacy ) {
+    if( iris.source ) {
         if( !iris.source->error.empty() ) {
             report = "Cataclysm Iris 无法解析当前光影包：" + iris.source->error;
         } else {
@@ -935,6 +1043,7 @@ static void refresh_selected_pack()
 void request_reload()
 {
     restore_choice();
+    iris_original_pack.reset();
     ++selection_revision;
     report = "已刷新光影包；返回 3D 世界后应用。";
     refresh_selected_pack();
@@ -944,30 +1053,6 @@ std::string selected()
 {
     restore_choice();
     return choice;
-}
-
-const fp3d_mcshader::profile *selected_gpu_profile()
-{
-    restore_choice();
-    if( gpu_profile_revision != selection_revision ) {
-        selected_iris_pack();
-        gpu_profile_revision = selection_revision;
-        gpu_profile = {};
-        if( !builtin( choice ) ) {
-            const auto path = root_path() / fs::u8path( choice );
-            const auto pack = inspect_pack( path );
-            if( pack.compatible() ) {
-                gpu_profile = pack.profile;
-            } else {
-                std::error_code error;
-                const bool exists = fs::exists( path, error );
-                report = exists || error ? "当前光影包无法在 SDL3 GPU 加载，已使用关闭光影的画面。" :
-                         "当前光影包文件缺失，已使用关闭光影的画面。";
-            }
-        }
-    }
-    return gpu_profile.recognized && !gpu_profile.direct_final ?
-           &gpu_profile : nullptr;
 }
 
 bool choose( const std::string &id )
@@ -980,6 +1065,7 @@ bool choose( const std::string &id )
         report = "该光影包格式暂不支持。";
         return false;
     }
+    iris_original_pack.reset();
     choice = id;
     ++selection_revision;
     report = id == "off" ? "光影已关闭，返回游戏后恢复原版 3D。" :
@@ -994,9 +1080,109 @@ bool choose( const std::string &id )
     return true;
 }
 
+bool apply_iris_configuration( const fp3d_iris::shader_configuration &configuration )
+{
+    const auto iris = selected_iris_pack();
+    if( !iris.source || !iris.source->error.empty() ) {
+        return false;
+    }
+    const auto &settings = iris.source->settings;
+    if( !configuration.profile.empty() && !settings.profiles.count( configuration.profile ) ) {
+        return false;
+    }
+    for( const auto &[name, value] : configuration.overrides ) {
+        const auto option = settings.options.find( name );
+        if( option == settings.options.end() || !option->second.accepts( value ) ) {
+            return false;
+        }
+    }
+    if( configuration == iris.source->configuration && iris.source->configuration_warning.empty() ) {
+        return true;
+    }
+    const auto path = iris_configuration_path();
+    std::error_code ec;
+    fs::create_directories( path.parent_path(), ec );
+    if( ec || !write_to_file( path.u8string(), [&]( std::ostream &output ) {
+        JsonOut writer( output );
+        writer.start_object();
+        writer.member( "profile", configuration.profile );
+        writer.member( "overrides", configuration.overrides );
+        writer.end_object();
+    }, nullptr ) ) {
+        return false;
+    }
+    ++selection_revision;
+    poll_iris_compilation();
+    return true;
+}
+
 float screen_brightness()
 {
     return get_option<float>( "FP3D_IRIS_BRIGHTNESS" );
+}
+
+iris_load_progress loading_progress()
+{
+    restore_choice();
+    if( choice == "off" ) {
+        return {};
+    }
+    if( iris_gpu_frame_active() ) {
+        return { iris_load_phase::ready, 0, 0, {} };
+    }
+    const auto &compiled = poll_iris_compilation();
+    if( compiled.running ) {
+        iris_load_progress progress;
+        progress.phase = iris_load_phase::compiling;
+        if( compile_job && compile_job->revision == compiled.revision ) {
+            progress.completed = compile_job->completed.load();
+            progress.total = compile_job->total.load();
+        }
+        return progress;
+    }
+    if( !compiled.diagnostics.empty() ) {
+        return { iris_load_phase::failed, 0, 0, compiled.diagnostics.front() };
+    }
+    if( compiled.stages.empty() ) {
+        return { iris_load_phase::failed, 0, 0, "No supported Iris stages" };
+    }
+    if( compiled.revision != iris_gpu_revision ) {
+        return { iris_load_phase::gpu_setup, 0, 0, {} };
+    }
+    if( !iris_gpu_active ) {
+        return { iris_load_phase::failed, 0, 0, iris_gpu_error };
+    }
+    return { iris_load_phase::ready, 0, 0, {} };
+}
+
+std::string loading_label( const iris_load_progress &progress )
+{
+    if( progress.phase == iris_load_phase::compiling ) {
+        if( progress.total == 0 ) {
+            return "正在解析光影包";
+        }
+        if( progress.completed < progress.total ) {
+            return "正在编译光影程序 " + std::to_string( progress.completed ) + " / " +
+                   std::to_string( progress.total );
+        }
+        return "正在读取光影资源";
+    }
+    return "正在准备光影 GPU 资源";
+}
+
+void fail_iris_load( const std::string &error )
+{
+    if( compile_job ) {
+        compile_job->stop = true;
+    }
+    compile_state.running = false;
+    compile_state.diagnostics.push_back( error );
+    report_iris_gpu_frame( compile_state.revision, false, error );
+}
+
+bool iris_gpu_frame_active()
+{
+    return iris_gpu_active && iris_gpu_revision == selection_revision;
 }
 
 void report_iris_gpu_frame( std::uint64_t revision, bool used_iris, std::string_view error )
@@ -1008,7 +1194,8 @@ void report_iris_gpu_frame( std::uint64_t revision, bool used_iris, std::string_
     iris_gpu_active = used_iris;
     iris_gpu_error = error;
     if( used_iris ) {
-        SDL_LogInfo( SDL_LOG_CATEGORY_RENDER, "Cataclysm Iris submitted pack frame" );
+        SDL_LogInfo( SDL_LOG_CATEGORY_RENDER, "Cataclysm Iris submitted pack frame: %s (revision %llu)",
+                     choice.c_str(), static_cast<unsigned long long>( revision ) );
     }
 }
 
@@ -1020,7 +1207,7 @@ std::string status()
     }
     if( !iris.stages.empty() || !iris.diagnostics.empty() || !iris.water_diagnostics.empty() ||
         !iris.unused_minecraft_programs.empty() || !iris.inactive_graphics_programs.empty() ||
-        !iris.graphics_fallbacks.empty() ) {
+        !iris.graphics_fallbacks.empty() || !iris.unavailable_optional_features.empty() ) {
         std::string summary = "Cataclysm Iris 已编译 " + std::to_string( iris.stages.size() ) +
                               " 个阶段，阻塞诊断 " + std::to_string( iris.diagnostics.size() ) + " 条。";
         if( !iris.graphics_fallbacks.empty() ) {
@@ -1038,8 +1225,16 @@ std::string status()
                 }
             }
         }
-        if( !iris.diagnostics.empty() ) {
+        if( iris.missing_required_features ) {
+            summary += "\n当前使用原生 3D 画面。";
+            for( const auto &diagnostic : iris.diagnostics ) {
+                summary += "\n" + diagnostic.substr( 0, 260 );
+            }
+        } else if( !iris.diagnostics.empty() ) {
             summary += "\n" + iris.diagnostics.front().substr( 0, 260 );
+        }
+        for( const auto &feature : iris.unavailable_optional_features ) {
+            summary += "\n未启用可选功能 " + feature;
         }
         if( !iris.water_diagnostics.empty() ) {
             summary += "\n水面程序编译失败，使用原生水面。\n" + iris.water_diagnostics.front().substr( 0, 260 );
@@ -1056,144 +1251,6 @@ std::string status()
         return summary;
     }
     return report;
-}
-
-bool shadows_enabled()
-{
-    restore_choice();
-    return native_shadows_enabled;
-}
-
-void set_shadows_enabled( bool enabled )
-{
-    restore_choice();
-    native_shadows_enabled = enabled;
-    std::ofstream file( root_path() / ".shadows", std::ios::trunc );
-    if( file ) { file << static_cast<int>( enabled ) << '\n'; }
-    else { report = "太阳阴影选项已改变，但无法保存到游戏目录。"; }
-}
-
-bool wet_ssr_enabled()
-{
-    restore_choice();
-    return wet_ssr;
-}
-
-void set_wet_ssr_enabled( bool enabled )
-{
-    restore_choice();
-    wet_ssr = enabled;
-    std::ofstream file( root_path() / ".wet_ssr", std::ios::trunc );
-    if( file ) { file << static_cast<int>( enabled ) << '\n'; }
-    else { report = "湿地反射已更改，但无法保存选项。"; }
-}
-
-bool local_lights_enabled()
-{
-    restore_choice();
-    return native_local_lights;
-}
-
-void set_local_lights_enabled( bool enabled )
-{
-    restore_choice();
-    native_local_lights = enabled;
-    std::ofstream file( root_path() / ".local_lights", std::ios::trunc );
-    if( file ) { file << static_cast<int>( enabled ) << '\n'; }
-    else { report = "动态灯光设置未能写入光影目录。"; }
-}
-
-bool local_shadows_enabled()
-{
-    restore_choice();
-    return native_local_shadows;
-}
-
-void set_local_shadows_enabled( bool enabled )
-{
-    restore_choice();
-    native_local_shadows = enabled;
-    std::ofstream file( root_path() / ".local_shadows", std::ios::trunc );
-    if( file ) { file << static_cast<int>( enabled ) << '\n'; }
-    else { report = "局部光源阴影设置未能写入光影目录。"; }
-}
-
-bool shadow_volume_enabled()
-{
-    restore_choice();
-    return shadow_volume;
-}
-
-void set_shadow_volume_enabled( bool enabled )
-{
-    restore_choice();
-    shadow_volume = enabled;
-    std::ofstream file( root_path() / ".shadow_volume", std::ios::trunc );
-    if( file ) { file << static_cast<int>( enabled ) << '\n'; }
-    else { report = "体积太阳光已更改，但无法保存选项。"; }
-}
-
-bool pbr_enabled()
-{
-    restore_choice();
-    return experimental_pbr;
-}
-
-void set_pbr_enabled( bool enabled )
-{
-    restore_choice();
-    experimental_pbr = enabled;
-    std::ofstream file( root_path() / ".pbr", std::ios::trunc );
-    if( file ) { file << static_cast<int>( enabled ) << '\n'; }
-    else { report = "PBR 法线选项已修改，但无法保存到游戏目录。"; }
-}
-
-int pbr_strength_percent()
-{
-    restore_choice();
-    return pbr_strength;
-}
-
-void set_pbr_strength_percent( int percent )
-{
-    restore_choice();
-    pbr_strength = std::clamp( percent, 0, 200 );
-    std::ofstream file( root_path() / ".pbr_strength", std::ios::trunc );
-    if( file ) { file << pbr_strength << '\n'; }
-    else { report = "PBR 细节强度已更改，但无法保存到游戏目录。"; }
-}
-
-int mc_intensity_percent()
-{
-    restore_choice();
-    return mc_intensity;
-}
-
-void set_mc_intensity_percent( int percent )
-{
-    restore_choice();
-    mc_intensity = std::clamp( percent, 50, 200 );
-    std::ofstream file( root_path() / ".intensity", std::ios::trunc );
-    if( file ) {
-        file << mc_intensity << '\n';
-    } else {
-        report = "光影视觉强度已更新，但无法保存设置。";
-    }
-}
-
-int quality()
-{
-    restore_choice();
-    return quality_level;
-}
-
-void set_quality( int level )
-{
-    restore_choice();
-    quality_level = std::clamp( level, 0, 3 );
-    std::ofstream file( root_path() / ".quality", std::ios::trunc );
-    if( file ) { file << quality_level << '\n'; }
-    else { report = "质量已改变，但无法保存到游戏目录。"; }
 }
 
 } // namespace fp3d_shaderpacks

@@ -78,6 +78,18 @@ bool startup_lifetime_open = false;
 //! waiting for the background scene), so the hint never promises nothing.
 bool skip_hint_enabled = false;
 
+bool can_show_loading_ui()
+{
+#if defined(TILES)
+    // The isolated title demo uses SDL's dummy driver and has no visible window.
+    const char *video_driver = SDL_GetCurrentVideoDriver();
+    if( video_driver && SDL_strcmp( video_driver, "dummy" ) == 0 ) {
+        return false;
+    }
+#endif
+    return !test_mode;
+}
+
 std::vector<std::string> &tip_cache()
 {
     static std::vector<std::string> tips;
@@ -488,7 +500,7 @@ input_event present_capturing_key( bool startup_mode )
 
 void loading_ui::show( const std::string &context, const std::string &step )
 {
-    if( test_mode ) {
+    if( !can_show_loading_ui() ) {
         return;
     }
     // World/mod loading takes over from the startup layer, including its image.
@@ -519,15 +531,15 @@ void loading_ui::done()
     }
 }
 
-void loading_ui::begin_startup()
+void loading_ui::begin_startup( const std::string &step )
 {
-    if( test_mode ) {
+    if( !can_show_loading_ui() ) {
         return;
     }
     startup_lifetime_open = true;
     ensure_state();
     gLUI->context.clear();
-    gLUI->step = _( "Initializing the game" );
+    gLUI->step = step.empty() ? _( "Initializing the game" ) : step;
 #ifdef TILES
     prepare_splash( *gLUI );
 #endif

@@ -40,17 +40,6 @@ bool safe_name( const std::string &name )
            name.find( ':' ) == std::string::npos &&
            name.find( '\0' ) == std::string::npos;
 }
-bool matches( const std::string &actual, const std::string &relative, bool mc )
-{
-    if( !safe_name( actual ) ) { return false; }
-    if( actual == relative ) { return true; }
-    // Source snapshots downloaded from GitHub have one enclosing project root.
-    // Native CDDA post.frag intentionally remains root-relative only.
-    if( !mc ) { return false; }
-    const size_t slash = actual.find( '/' );
-    return slash != std::string::npos && slash > 0 &&
-           actual.substr( slash + 1 ) == relative;
-}
 bool unpack( const std::vector<byte> &zip, size_t offset, uint16_t method,
              uint32_t packed, uint32_t unpacked, uint32_t checksum,
              std::string &source, bool binary )
@@ -160,39 +149,21 @@ bool unpack_entry( const std::vector<byte> &zip, size_t cursor, std::string &sou
     return unpack( zip, data_offset, method, packed, unpacked, checksum, source, binary );
 }
 
-bool read_entry( const std::filesystem::path &file, const std::string &relative,
-                 std::string &source, bool mc, bool binary = false )
-{
-    source.clear();
-    if( !safe_name( relative ) ) { return false; }
-    bool found = false;
-    const bool valid = visit_entries( file, [&]( const auto &zip, size_t cursor,
-    const std::string &name ) -> std::optional<bool> {
-        if( !matches( name, relative, mc ) ) { return std::nullopt; }
-        found = true;
-        return unpack_entry( zip, cursor, source, binary ) && !source.empty();
-    } );
-    return valid && found;
-}
 } // namespace
-
-bool read_post( const std::filesystem::path &file, std::string &source )
-{
-    return read_entry( file, "post.frag", source, false ) ||
-           read_entry( file, "shaders/post.frag", source, false );
-}
-
-bool read_mc_entry( const std::filesystem::path &file,
-                    const std::string &entry, std::string &source )
-{
-    if( entry.find( "shaders/" ) != 0 || !safe_name( entry ) ) { return false; }
-    return read_entry( file, entry, source, true );
-}
 
 bool read_binary_entry( const std::filesystem::path &file, const std::string &entry,
                         std::string &data )
 {
-    return read_entry( file, entry, data, false, true );
+    data.clear();
+    if( !safe_name( entry ) ) { return false; }
+    bool found = false;
+    const bool valid = visit_entries( file, [&]( const auto &zip, size_t cursor,
+    const std::string &name ) -> std::optional<bool> {
+        if( name != entry ) { return std::nullopt; }
+        found = true;
+        return unpack_entry( zip, cursor, data, true ) && !data.empty();
+    } );
+    return valid && found;
 }
 
 bool list_entries( const std::filesystem::path &file, std::vector<std::string> &entries )

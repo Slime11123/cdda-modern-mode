@@ -1,7 +1,9 @@
 #include "fp3d_materials.h"
 
 #if defined(TILES) && defined(ENABLE_FP3D)
+#include <algorithm>
 #include <array>
+#include <chrono>
 #include <utility>
 #include <vector>
 
@@ -282,6 +284,187 @@ TEST_CASE( "fp3d_materials_atlas_preserves_renderer_without_native_gpu_interop",
     const auto remaining = fp3d_materials::visible_auxiliary_slots( replacement );
     REQUIRE( remaining.size() == 1 );
     CHECK( remaining.front() == requested[1] );
+    fp3d_materials::cache_auxiliary_readback( current_revision, remaining.front(), pixels.data() );
+    CHECK( fp3d_materials::iris_auxiliary_slots().empty() );
+
+    // Append real model material requests after the terrain atlas has warmed.
+    replacement.cells.back().furniture = fp3d_furniture::model{ "f_table", fp3d_furniture::kind::table };
+    auto &part = replacement.vehicles.emplace_back().parts.emplace_back();
+    part.id = "wheel";
+    part.kind = fp3d_vehicle::role::wheel;
+    fp3d_materials::prepare( replacement );
+    const auto table_uv = fp3d_materials::lookup_gpu( "$furniture:f_table" );
+    const auto wheel_uv = fp3d_materials::lookup_gpu( "$vehicle:wheel" );
+    REQUIRE( table_uv );
+    REQUIRE( wheel_uv );
+    const auto atlas_slot = []( const fp3d_materials::uv_rect &uv ) {
+        return static_cast<unsigned>( uv.top * 32 ) * 32 + static_cast<unsigned>( uv.left * 32 );
+    };
+    const auto table_slot = atlas_slot( *table_uv );
+    const auto wheel_slot = atlas_slot( *wheel_uv );
+    CHECK( fp3d_materials::iris_auxiliary_slots() == std::vector<unsigned>{ table_slot, wheel_slot } );
+    // A request is retired only once its GPU data is accepted.
+    CHECK( fp3d_materials::iris_auxiliary_slots() == std::vector<unsigned>{ table_slot, wheel_slot } );
+    const auto revision = fp3d_materials::revision();
+    fp3d_materials::cache_auxiliary_readback( revision, table_slot, pixels.data() );
+    CHECK( fp3d_materials::iris_auxiliary_slots() == std::vector<unsigned>{ wheel_slot } );
+    fp3d_materials::cache_auxiliary_readback( revision, wheel_slot, pixels.data() );
+    CHECK( fp3d_materials::iris_auxiliary_slots().empty() );
+}
+
+TEST_CASE( "fp3d_iris_atlas_glass_survives_priority_reclaims", "[fp3d][materials]" )
+{
+    SDL_Surface_Ptr surface( CreateSurfaceWithFormat( 0, 128, 128, 32,
+                             SDL_PIXELFORMAT_RGBA8888 ) );
+    REQUIRE( surface );
+    SDL_Renderer_Ptr renderer( SDL_CreateSoftwareRenderer( surface.get() ) );
+    REQUIRE( renderer );
+    fp3d_materials::set_tileset( std::make_shared<tileset>(), renderer );
+    on_out_of_scope cleanup( [] { fp3d_materials::release(); } );
+
+    fp3d_snapshot::scene_snapshot crowded;
+    for( int i = 0; i < 1024; ++i ) {
+        crowded.cells.emplace_back().terrain = "fp3d_glass_reclaim_" + std::to_string( i );
+    }
+    const auto glass = [] {
+        return fp3d_materials::lookup_gpu( fp3d_materials::iris_glass_texture );
+    };
+
+    fp3d_materials::prepare( crowded );
+    REQUIRE( fp3d_materials::atlas_slot_count() == 1024 );
+    CHECK_FALSE( glass() );
+
+    fp3d_snapshot::scene_snapshot doorway;
+    doorway.held_item.emplace().id = "fp3d_first_priority_item";
+    auto revision = fp3d_materials::revision();
+    fp3d_materials::prepare( doorway, nullptr, nullptr, true );
+    CHECK( fp3d_materials::revision() != revision );
+    auto first_glass = glass();
+    REQUIRE( first_glass );
+    CHECK_FALSE( fp3d_materials::gpu_rect_is_opaque( *first_glass ) );
+
+    fp3d_materials::prepare( crowded, nullptr, nullptr, true );
+    REQUIRE( fp3d_materials::atlas_slot_count() == 1024 );
+    revision = fp3d_materials::revision();
+    doorway.held_item->id = "fp3d_second_priority_item";
+    fp3d_materials::prepare( doorway, nullptr, nullptr, true );
+    CHECK( fp3d_materials::revision() != revision );
+    const auto reclaimed_glass = glass();
+    REQUIRE( reclaimed_glass );
+    CHECK_FALSE( fp3d_materials::gpu_rect_is_opaque( *reclaimed_glass ) );
+    CHECK( fp3d_materials::lookup_gpu( fp3d_materials::sprite_key( *doorway.held_item ) ) );
+}
+
+TEST_CASE( "fp3d_material_request_groups_preserve_distinct_recipes", "[fp3d][materials]" )
+{
+    SDL_Surface_Ptr surface( CreateSurfaceWithFormat( 0, 128, 128, 32,
+                             SDL_PIXELFORMAT_RGBA8888 ) );
+    REQUIRE( surface );
+    SDL_Renderer_Ptr renderer( SDL_CreateSoftwareRenderer( surface.get() ) );
+    REQUIRE( renderer );
+    fp3d_materials::set_tileset( std::make_shared<tileset>(), renderer );
+    on_out_of_scope cleanup( [] { fp3d_materials::release(); } );
+
+    fp3d_snapshot::scene_snapshot scene;
+    scene.geometry_generation = 1;
+    scene.cells.reserve( 8 );
+    scene.cells.emplace_back().terrain = "t_pavement";
+    scene.cells.push_back( scene.cells[0] );
+    scene.cells.back().position = tripoint_abs_ms( -1, 2, 1 );
+    scene.cells.push_back( scene.cells[0] );
+    scene.cells.back().roof_connections = 3;
+    scene.cells.push_back( scene.cells[0] );
+    scene.cells.back().ground_connections = 3;
+    scene.cells.push_back( scene.cells[0] );
+    scene.cells.back().ground_fields.push_back( { "fd_blood", 1, 0 } );
+    scene.cells.push_back( scene.cells[4] );
+    scene.cells.back().ground_fields[0].intensity = 2;
+    scene.cells.push_back( scene.cells[5] );
+    scene.cells.back().ground_fields[0].connections = 3;
+    scene.cells.back().furniture = fp3d_furniture::model{ "f_table", fp3d_furniture::kind::table };
+
+    const std::array<std::string, 3> expected_terrain{
+        fp3d_materials::terrain_key( scene.cells[0] ),
+        fp3d_materials::terrain_key( scene.cells[2] ),
+        fp3d_materials::terrain_key( scene.cells[3] )
+    };
+    fp3d_materials::prepare( scene );
+    CHECK( fp3d_materials::atlas_slot_count() == 7 );
+    for( const auto &key : expected_terrain ) {
+        CHECK( fp3d_materials::lookup_gpu( key ) );
+    }
+    for( int i = 4; i < 7; ++i ) {
+        CHECK( fp3d_materials::lookup_gpu( fp3d_materials::ground_field_key( scene.cells[i].ground_fields[0] ) ) );
+    }
+    CHECK( fp3d_materials::lookup_gpu( "$furniture:f_table" ) );
+    const auto first = fp3d_materials::lookup_gpu( expected_terrain[0] );
+    const auto roof = fp3d_materials::lookup_gpu( expected_terrain[1] );
+    const auto ground = fp3d_materials::lookup_gpu( expected_terrain[2] );
+    REQUIRE( first );
+    REQUIRE( roof );
+    REQUIRE( ground );
+    CHECK( first->left < roof->left );
+    CHECK( roof->left < ground->left );
+
+    // An appended recipe cannot be hidden by an unchanged vector allocation.
+    scene.cells.push_back( scene.cells[0] );
+    scene.cells.back().vegetation = "t_grass";
+    fp3d_materials::prepare( scene );
+    CHECK( fp3d_materials::lookup_gpu( "$plant:t_grass" ) );
+}
+
+TEST_CASE( "fp3d_material_requests_rebuild_profile", "[.][atlas_request_profile]" )
+{
+    SDL_Surface_Ptr surface( CreateSurfaceWithFormat( 0, 128, 128, 32,
+                             SDL_PIXELFORMAT_RGBA8888 ) );
+    REQUIRE( surface );
+    SDL_Renderer_Ptr renderer( SDL_CreateSoftwareRenderer( surface.get() ) );
+    REQUIRE( renderer );
+    fp3d_materials::set_tileset( std::make_shared<tileset>(), renderer );
+    on_out_of_scope cleanup( [] { fp3d_materials::release(); } );
+
+    fp3d_snapshot::scene_snapshot scene;
+    const std::array<const char *, 4> terrain{ "t_floor", "t_wall", "t_pavement", "t_grass" };
+    scene.cells.reserve( 56000 );
+    for( int z = 0; z < 2; ++z ) {
+        for( int y = 0; y < 125; ++y ) {
+            for( int x = 0; x < 224; ++x ) {
+                auto &tile = scene.cells.emplace_back();
+                tile.position = tripoint_abs_ms( x, y, z );
+                tile.terrain = terrain[( x / 12 + y / 5 + z ) % terrain.size()];
+                tile.kind = tile.terrain == "t_wall" ? fp3d_snapshot::terrain_kind::wall :
+                            fp3d_snapshot::terrain_kind::floor;
+                tile.ceiling_present = z == 0 && tile.terrain == "t_floor";
+                if( tile.terrain == "t_grass" ) {
+                    tile.ground_connections = ( x / 4 + y ) & 15;
+                    tile.vegetation = "t_grass";
+                }
+                if( tile.ceiling_present && x % 53 == 0 ) {
+                    tile.furniture = fp3d_furniture::model{ "f_table", fp3d_furniture::kind::table };
+                }
+                if( x % 97 == 0 && y % 7 == 0 ) {
+                    tile.ground_fields.push_back( { "fd_blood", ( y + z ) % 3 + 1, x / 97 } );
+                }
+            }
+        }
+    }
+    fp3d_materials::prepare( scene );
+    REQUIRE( fp3d_materials::atlas_slot_count() > terrain.size() );
+    const auto slots = fp3d_materials::atlas_slot_count();
+    const auto revision = fp3d_materials::revision();
+    std::array<double, 96> times{};
+    for( auto &time : times ) {
+        ++scene.geometry_generation;
+        const auto start = std::chrono::steady_clock::now();
+        fp3d_materials::prepare( scene );
+        time = std::chrono::duration<double, std::milli>( std::chrono::steady_clock::now() - start ).count();
+    }
+    CHECK( fp3d_materials::atlas_slot_count() == slots );
+    CHECK( fp3d_materials::revision() == revision );
+    std::sort( times.begin(), times.end() );
+    WARN( "atlas_request_profile cells=" << scene.cells.size() << ", slots=" << slots
+          << ", samples=" << times.size() << ", p50_ms=" << times[times.size() / 2]
+          << ", p95_ms=" << times[( times.size() * 95 - 1 ) / 100] );
 }
 
 TEST_CASE( "fp3d_sprite_animation_follows_native_frame_weights", "[fp3d][materials][animation]" )

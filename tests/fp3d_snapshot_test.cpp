@@ -117,6 +117,37 @@ TEST_CASE( "fp3d_reverse_trike_connects_the_native_front_wheel_slots", "[fp3d][g
     }
 }
 
+TEST_CASE( "fp3d_rolling_trash_can_renders_two_small_wheels_under_a_box", "[fp3d][geometry]" )
+{
+    prepare_scene();
+    avatar &you = get_avatar();
+    map &here = get_map();
+    const auto mount = you.pos_bub( here ) + tripoint_rel_ms( 2, 3, 0 );
+    REQUIRE( here.add_vehicle( vproto_id( "rolling_trash_can" ), mount, 0_degrees, 100, 0 ) );
+    refresh_vision( here, mount.z() );
+    const auto scene = fp3d_snapshot::capture( you, here );
+    REQUIRE( scene.vehicles.size() == 1 );
+    const auto &vehicle = scene.vehicles.front();
+    REQUIRE( fp3d_vehicle::is_rolling_trash_can( vehicle ) );
+    fp3d_geometry::mesh mesh;
+    std::vector<fp3d_geometry::draw_range> ranges;
+    const auto counts = fp3d_vehicle::append_gpu_vehicle_geometry( scene, {}, {}, 800, 600, mesh, ranges );
+    CHECK( counts.modular_parts == 1 );
+    CHECK( counts.wheels == 2 );
+    CHECK( counts.connected_shells == 0 );
+    const auto rel = vehicle.origin - scene.origin;
+    for( const float side : { -.295f, .295f } ) {
+        CHECK( std::any_of( mesh.vertices.begin(), mesh.vertices.end(), [&]( const auto &vertex ) {
+            const auto [x, y, z] = vertex.position;
+            return std::abs( x - rel.x() + vehicle.pivot_x + .21f ) < .12f &&
+                   y < .14f && std::abs( z - rel.y() + vehicle.pivot_y - side ) < .05f;
+        } ) );
+    }
+    CHECK( std::count_if( mesh.vertices.begin(), mesh.vertices.end(), []( const auto & vertex ) {
+        return vertex.normal[1] > .99f && vertex.position[1] > 1.f;
+    } ) == 4 );
+}
+
 TEST_CASE( "fp3d_satellite_reflector_rim_projects_ahead_of_its_center", "[fp3d][geometry]" )
 {
     const auto dish = fp3d_furniture::describe( "f_small_satellite_dish" );
@@ -215,8 +246,15 @@ TEST_CASE( "fp3d_glass_barriers_fill_connected_edges_and_turn_corners", "[fp3d][
         CHECK( corner.front().top == Approx( railing ? 1.10f : fp3d_camera::floor_height ) );
         CHECK( corner[3].glass );
         CHECK( corner[3].z - corner[3].depth / 2 == Approx( -.5f ) );
+        CHECK( corner[1].z + corner[1].depth / 2 == Approx( -corner.front().depth / 2 ) );
         CHECK( corner[6].glass );
         CHECK( corner[6].x + corner[6].width / 2 == Approx( .5f ) );
+        CHECK( corner[4].x - corner[4].width / 2 == Approx( corner.front().width / 2 ) );
+        const auto covered = glass_barrier_parts( railing, { true, true, false, false }, true );
+        REQUIRE( covered.size() == corner.size() );
+        CHECK( covered.front().top == Approx( railing ? 1.10f : fp3d_camera::floor_height - .08f ) );
+        CHECK( covered[1].top == Approx( covered.front().top ) );
+        CHECK( covered[3].top == Approx( covered[1].bottom ) );
     }
 }
 
@@ -440,7 +478,9 @@ TEST_CASE( "fp3d_iris_uses_native_submersion_only_for_the_player_camera", "[fp3d
     const auto below = frame( submerged, false );
     REQUIRE( below );
     CHECK( below->current.eye_in_water == 1 );
-    CHECK_FALSE( below->previous );
+    REQUIRE( below->previous );
+    CHECK( below->previous->eye_in_water == 0 );
+    CHECK( below->frame_counter == 1 );
     history.presented( *below );
     const auto still_below = frame( submerged, false );
     REQUIRE( still_below );
@@ -453,7 +493,10 @@ TEST_CASE( "fp3d_iris_uses_native_submersion_only_for_the_player_camera", "[fp3d
     CHECK_FALSE( orbit->previous );
     const auto resurfaced = frame( surface, false );
     REQUIRE( resurfaced );
-    CHECK_FALSE( resurfaced->previous );
+    REQUIRE( resurfaced->previous );
+    CHECK( resurfaced->previous->eye_in_water == 1 );
+    CHECK( resurfaced->current.eye_in_water == 0 );
+    CHECK( resurfaced->frame_counter == 2 );
     CHECK( you.is_underwater() );
 }
 
@@ -523,6 +566,13 @@ TEST_CASE( "fp3d_overhead_gait_badges_do_not_resize_the_avatar_body", "[fp3d][ov
             CHECK( image.height == walking.height );
         }
     }
+    you.add_effect( efftype_id( "bleed" ), 10_minutes );
+    you.add_effect( efftype_id( "webbed" ), 10_minutes );
+    const auto affected = player_image();
+    CHECK( fp3d_materials::sprite_key( affected ) == body_key );
+    CHECK( affected.height == walking.height );
+    CHECK( affected.bleeding );
+    CHECK( affected.status_icons == std::vector<std::string>{ "overlay_effect_webbed" } );
 }
 
 TEST_CASE( "fp3d_snapshot_filters_creatures_separately_from_terrain", "[fp3d][vision]" )
@@ -629,6 +679,7 @@ TEST_CASE( "fp3d_zombie_effect_badges_preserve_body_and_native_detection", "[fp3
         zombie.add_effect( efftype_id( effect ), 10_minutes );
         const auto affected = capture();
         CHECK( affected.height == normal.height );
+        CHECK( affected.display_scale == normal.display_scale );
         CHECK( affected.overlays.empty() );
         CHECK( affected.status_icons == std::vector<std::string>{ "overlay_effect_" + effect } );
         zombie.remove_effect( efftype_id( effect ) );
@@ -681,6 +732,21 @@ TEST_CASE( "fp3d_snapshot_copies_visible_npc_appearance_by_value", "[fp3d][visio
     CHECK( changed->male != old_male );
     CHECK( appearance->male == old_male );
     CHECK( appearance->id == ( old_male ? "npc_male" : "npc_female" ) );
+
+    restore_on_out_of_scope restore_icons( show_creature_overlay_icons );
+    show_creature_overlay_icons = true;
+    person.add_effect( efftype_id( "bleed" ), 10_minutes );
+    person.add_effect( efftype_id( "stunned" ), 10_minutes );
+    person.add_effect( efftype_id( "webbed" ), 10_minutes );
+    const auto third = fp3d_snapshot::capture( you, here );
+    const auto affected = find_person( third );
+    REQUIRE( affected != third.sprites.end() );
+    CHECK( affected->bleeding );
+    CHECK( affected->status_icons == std::vector<std::string>{
+        "overlay_effect_stunned", "overlay_effect_webbed"
+    } );
+    CHECK( affected->display_scale == changed->display_scale );
+    CHECK( fp3d_materials::sprite_key( *affected ) == fp3d_materials::sprite_key( *changed ) );
 }
 
 TEST_CASE( "fp3d_snapshot_respects_native_field_item_suppression", "[fp3d][vision]" )
@@ -2022,6 +2088,23 @@ TEST_CASE( "fp3d_iris_capture_sky_from_native_map_caches", "[fp3d][iris_sky_capt
     CHECK( levels.at( here.get_abs( covered ) ) == 14 );
     CHECK( !levels.count( here.get_abs( remembered ) ) );
 
+    const auto roof = covered + tripoint_rel_ms( 0, 0, 2 );
+    auto &roof_cell = scene.cells.emplace_back();
+    roof_cell.position = here.get_abs( roof );
+    roof_cell.known = fp3d_snapshot::knowledge::remembered;
+    scene.camera_geometry = true;
+    const auto camera_exposed = fp3d_iris::capture_sky_exposure( scene, here );
+    CHECK( camera_exposed == std::vector<tripoint_abs_ms>{ here.get_abs( open ),
+            here.get_abs( remembered ), here.get_abs( roof ) } );
+    const auto camera_levels = fp3d_iris::scene_sky_light( scene, here );
+    CHECK( fp3d_iris::light_level_at( camera_levels, here.get_abs( remembered ) ) == 15 );
+    CHECK( fp3d_iris::light_level_at( camera_levels, here.get_abs( roof ) ) == 15 );
+    CHECK( fp3d_iris::light_level_at( camera_levels, here.get_abs( covered ) ) == 14 );
+    CHECK( fp3d_iris::light_level_at( camera_levels, here.get_abs( proxy ) ) == 0 );
+    CHECK( fp3d_iris::light_level_at( camera_levels, here.get_abs( cutaway ) ) == 0 );
+
+    scene.camera_geometry = false;
+    scene.cells.pop_back();
     REQUIRE( here.ter_set( covered + tripoint_rel_ms( 0, 0, 2 ), ter_str_id( "t_open_air" ) ) );
     refresh_vision( here, open.z() );
     const auto opened = fp3d_iris::capture_sky_exposure( scene, here );

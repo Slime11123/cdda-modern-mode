@@ -5,6 +5,7 @@
 #include "fp3d_camera.h"
 #include "fp3d_compositor.h"
 #include "fp3d_hud.h"
+#include "fp3d_iris_pack.h"
 #include "fp3d_shaderpacks.h"
 #include "fp3d_simple_ui.h"
 #include "cata_scope_helpers.h"
@@ -16,6 +17,7 @@
 #include "input_context.h"
 #include "input.h"
 #include "translations.h"
+#include "translation_manager.h"
 #include "cata_imgui.h"
 #include "imgui/imgui.h"
 #include "ui_manager.h"
@@ -339,6 +341,10 @@ class mode_settings : public cataimgui::window
         std::array<bool, 3> use_defaults{};
         std::vector<fp3d_shaderpacks::entry> shader_entries;
         std::string scan_message;
+        std::uint64_t iris_settings_revision = 0;
+        std::vector<std::string> iris_screen_path;
+        fp3d_iris::shader_configuration iris_settings_draft;
+        bool iris_settings_write_failed = false;
 
         cataimgui::bounds get_bounds() override {
             return { -1, -1, .85f, .85f };
@@ -356,6 +362,206 @@ class mode_settings : public cataimgui::window
             }
         }
 
+        void draw_iris_settings( const fp3d_shaderpacks::iris_selection &selection ) {
+            const auto &pack = *selection.source;
+            if( iris_settings_revision != selection.revision ) {
+                iris_settings_revision = selection.revision;
+                iris_settings_draft = pack.configuration;
+                iris_screen_path.clear();
+                iris_settings_write_failed = false;
+            }
+#if defined(LOCALIZE)
+            const auto language = TranslationManager::GetInstance().GetCurrentLanguage();
+#else
+            const std::string language = "en_us";
+#endif
+            const auto label = [&]( const std::string &key, const std::string &fallback ) {
+                return fp3d_iris::shader_setting_label( pack.properties, language, key, fallback );
+            };
+            if( !pack.configuration_warning.empty() ) {
+                ImGui::TextWrapped( "%s", pack.configuration_warning.c_str() );
+            }
+            if( !pack.settings.diagnostics.empty() &&
+                ImGui::TreeNode( "选项诊断" ) ) {
+                for( const auto &diagnostic : pack.settings.diagnostics ) {
+                    ImGui::TextWrapped( "%s", diagnostic.c_str() );
+                }
+                ImGui::TreePop();
+            }
+            if( pack.settings.options.empty() && pack.settings.profiles.empty() &&
+                pack.configuration_warning.empty() ) {
+                return;
+            }
+            ImGui::SeparatorText( "光影包设置" );
+            if( !iris_screen_path.empty() ) {
+                if( ImGui::Button( "返回上一级" ) ) {
+                    iris_screen_path.pop_back();
+                } else {
+                    ImGui::SameLine();
+                    const auto &name = iris_screen_path.back();
+                    ImGui::TextUnformatted( label( "screen." + name, name ).c_str() );
+                }
+            }
+            const std::string screen = iris_screen_path.empty() ? "" : iris_screen_path.back();
+            const auto layout = pack.properties.screens.find( screen );
+            std::vector<std::string> items;
+            if( layout != pack.properties.screens.end() ) {
+                for( const auto &entry : layout->second ) {
+                    if( entry != "*" ) {
+                        items.push_back( entry );
+                        continue;
+                    }
+                    for( const auto &[name, option] : pack.settings.options ) {
+                        const bool assigned = std::any_of( pack.properties.screens.begin(),
+                        pack.properties.screens.end(), [&]( const auto &page ) {
+                            return std::find( page.second.begin(), page.second.end(), name ) != page.second.end();
+                        } );
+                        if( !assigned ) {
+                            items.push_back( name );
+                        }
+                    }
+                }
+            } else {
+                items.emplace_back( "<profile>" );
+                for( const auto &[name, option] : pack.settings.options ) {
+                    items.push_back( name );
+                }
+            }
+            const auto desired = pack.properties.screen_columns.find( screen );
+            const int columns = std::clamp( desired == pack.properties.screen_columns.end() ? 2 : desired->second,
+                                           1, std::max( 1, static_cast<int>( ImGui::GetContentRegionAvail().x / 200 ) ) );
+            ImGui::PushID( screen.c_str() );
+            if( !items.empty() && ImGui::BeginTable( "##iris_settings", columns,
+                    ImGuiTableFlags_SizingStretchSame | ImGuiTableFlags_NoSavedSettings ) ) {
+                for( size_t index = 0; index < items.size(); ++index ) {
+                    const auto &item = items[index];
+                    const auto option = pack.settings.options.find( item );
+                    const bool subpage = item.size() > 2 && item.front() == '[' && item.back() == ']';
+                    if( option == pack.settings.options.end() && !subpage && item != "<empty>" &&
+                        ( item != "<profile>" || pack.settings.profiles.empty() ) ) {
+                        continue;
+                    }
+                    ImGui::TableNextColumn();
+                    ImGui::PushID( static_cast<int>( index ) );
+                    if( item == "<profile>" ) {
+                        const auto profile_name = [&]( const std::string &name ) {
+                            return name.empty() ? std::string( "默认设置" ) : label( "profile." + name, name );
+                        };
+                        const auto current = profile_name( iris_settings_draft.profile );
+                        ImGui::TextUnformatted( "光影预设" );
+                        ImGui::SetNextItemWidth( -1 );
+                        if( ImGui::BeginCombo( "##preset", current.c_str() ) ) {
+                            if( ImGui::Selectable( "默认设置", iris_settings_draft.profile.empty() ) ) {
+                                iris_settings_draft = {};
+                            }
+                            for( const auto &[name, profile] : pack.settings.profiles ) {
+                                ImGui::PushID( name.c_str() );
+                                if( ImGui::Selectable( profile_name( name ).c_str(),
+                                                       iris_settings_draft.profile == name ) ) {
+                                    iris_settings_draft = { name, {} };
+                                }
+                                ImGui::PopID();
+                            }
+                            ImGui::EndCombo();
+                        }
+                    } else if( subpage ) {
+                        const auto name = item.substr( 1, item.size() - 2 );
+                        const bool available = pack.properties.screens.count( name ) &&
+                                               std::find( iris_screen_path.begin(), iris_screen_path.end(), name ) ==
+                                               iris_screen_path.end();
+                        ImGui::BeginDisabled( !available );
+                        if( ImGui::Button( ( label( "screen." + name, name ) + " >###subpage" ).c_str(),
+                                           ImVec2( -1, 0 ) ) ) {
+                            iris_screen_path.push_back( name );
+                        }
+                        ImGui::EndDisabled();
+                    } else if( option != pack.settings.options.end() ) {
+                        draw_iris_option( pack, item, option->second, language );
+                    }
+                    ImGui::PopID();
+                }
+                ImGui::EndTable();
+            }
+            ImGui::PopID();
+
+            ImGui::BeginDisabled( iris_settings_draft == pack.configuration && pack.configuration_warning.empty() );
+            if( ImGui::Button( "应用并保存" ) ) {
+                iris_settings_write_failed = !fp3d_shaderpacks::apply_iris_configuration( iris_settings_draft );
+            }
+            ImGui::EndDisabled();
+            ImGui::SameLine();
+            if( ImGui::Button( "恢复默认值" ) ) {
+                iris_settings_draft = {};
+                iris_settings_write_failed = false;
+            }
+            if( iris_settings_write_failed ) {
+                ImGui::TextUnformatted( "无法保存光影设置。" );
+            }
+        }
+
+        void draw_iris_option( const fp3d_iris::pack_source &pack, const std::string &name,
+                               const fp3d_iris::shader_option &option, const std::string &language ) {
+            const auto label = [&]( const std::string &key, const std::string &fallback ) {
+                return fp3d_iris::shader_setting_label( pack.properties, language, key, fallback );
+            };
+            const std::string option_label = label( "option." + name, name );
+            const std::string tooltip = label( "option." + name + ".comment", option.description );
+            const auto profile = pack.settings.profiles.find( iris_settings_draft.profile );
+            std::string base = option.default_value;
+            if( profile != pack.settings.profiles.end() ) {
+                const auto assigned = profile->second.values.find( name );
+                if( assigned != profile->second.values.end() ) {
+                    base = assigned->second;
+                }
+            }
+            const auto override = iris_settings_draft.overrides.find( name );
+            const std::string value = override == iris_settings_draft.overrides.end() ? base : override->second;
+            std::string changed = value;
+            if( option.toggle ) {
+                bool checked = value == "true";
+                if( ImGui::Checkbox( ( option_label + "###option" ).c_str(), &checked ) ) {
+                    changed = checked ? "true" : "false";
+                }
+                if( !tooltip.empty() ) {
+                    ImGui::SetItemTooltip( "%s", tooltip.c_str() );
+                }
+            } else {
+                const auto value_label = [&]( const std::string &item ) {
+                    return label( "value." + name + "." + item, item );
+                };
+                ImGui::TextUnformatted( option_label.c_str() );
+                if( !tooltip.empty() ) {
+                    ImGui::SetItemTooltip( "%s", tooltip.c_str() );
+                }
+                ImGui::SetNextItemWidth( -1 );
+                if( std::find( pack.properties.sliders.begin(), pack.properties.sliders.end(), name ) !=
+                    pack.properties.sliders.end() ) {
+                    int index = std::find( option.values.begin(), option.values.end(), value ) - option.values.begin();
+                    if( ImGui::SliderInt( "##option", &index, 0, option.values.size() - 1, "",
+                                          ImGuiSliderFlags_NoInput ) ) {
+                        changed = option.values[index];
+                    }
+                    ImGui::TextUnformatted( value_label( changed ).c_str() );
+                } else if( ImGui::BeginCombo( "##option", value_label( value ).c_str() ) ) {
+                    for( const auto &item : option.values ) {
+                        ImGui::PushID( item.c_str() );
+                        if( ImGui::Selectable( value_label( item ).c_str(), value == item ) ) {
+                            changed = item;
+                        }
+                        ImGui::PopID();
+                    }
+                    ImGui::EndCombo();
+                }
+            }
+            if( changed != value ) {
+                if( changed == base ) {
+                    iris_settings_draft.overrides.erase( name );
+                } else {
+                    iris_settings_draft.overrides[name] = std::move( changed );
+                }
+            }
+        }
+
         void draw_shader_page() {
             if( shader_entries.empty() ) {
                 scan_shaders();
@@ -363,7 +569,7 @@ class mode_settings : public cataimgui::window
                     scan_message.clear();
                 }
             }
-            ImGui::TextWrapped( "光影只作用于 3D 世界。更改自动保存。" );
+            ImGui::TextWrapped( "光影只作用于 3D 世界。" );
             ImGui::Spacing();
             ImGui::TextUnformatted( "光影包" );
             const std::string active_id = fp3d_shaderpacks::selected();
@@ -415,56 +621,10 @@ class mode_settings : public cataimgui::window
             if( !scan_message.empty() ) {
                 ImGui::TextWrapped( "%s", scan_message.c_str() );
             }
-            ImGui::Spacing();
-            ImGui::TextUnformatted( "光影质量" );
-            const char *qualities[] = { "低", "中", "高", "极高" };
-            int quality = fp3d_shaderpacks::quality();
-            ImGui::SetNextItemWidth( -1 );
-            if( ImGui::Combo( "##shader_quality", &quality, qualities, 4 ) ) {
-                fp3d_shaderpacks::set_quality( quality );
+            const auto iris = fp3d_shaderpacks::selected_iris_pack();
+            if( iris.source && iris.source->error.empty() ) {
+                draw_iris_settings( iris );
             }
-            ImGui::Spacing();
-            int mc_strength = fp3d_shaderpacks::mc_intensity_percent();
-            if( ImGui::SliderInt( "MC 视觉增强 (%)", &mc_strength, 50, 200 ) ) {
-                fp3d_shaderpacks::set_mc_intensity_percent( mc_strength );
-            }
-            ImGui::TextWrapped( "仅影响 Photon 等 MC 视觉适配包，不影响原版 2D 或直接执行的 final.fsh。" );
-            ImGui::Spacing();
-            bool experimental_shadows = fp3d_shaderpacks::shadows_enabled();
-            if( ImGui::Checkbox( "实验性近场太阳阴影", &experimental_shadows ) ) {
-                fp3d_shaderpacks::set_shadows_enabled( experimental_shadows );
-            }
-            ImGui::TextWrapped( "内置光影及 MC 适配包支持近场太阳阴影；如投影异常可单独关闭。" );
-            bool ssr = fp3d_shaderpacks::wet_ssr_enabled();
-            if( ImGui::Checkbox( "水面与雨天湿地 SSR 反射", &ssr ) ) {
-                fp3d_shaderpacks::set_wet_ssr_enabled( ssr );
-            }
-            ImGui::TextWrapped( "Photon 水面在中档及以上读取本地包内水波与水色参数，替换原版水纹；极高档再启用场景倒影。关闭 SSR 仍保留水波与水色。水面低于岸边约 18 厘米。" );
-            bool volume = fp3d_shaderpacks::shadow_volume_enabled();
-            if( ImGui::Checkbox( "阴影遮挡体积太阳光", &volume ) ) {
-                fp3d_shaderpacks::set_shadow_volume_enabled( volume );
-            }
-            ImGui::TextWrapped( "上述两项为 MC 视觉桥的极高档实验特性。SSR 仅渲染原版已可见的水面与下雨的道路；水面倒影较清晰，粗糙湿路较柔和，屏幕边缘渐隐。屏幕外信息缺失时保留湿润光泽。不影响 2D、原生光影和直接 final.fsh。" );
-            bool experimental_pbr = fp3d_shaderpacks::pbr_enabled();
-            if( ImGui::Checkbox( "实验性 PBR 法线与材质高光（Ultra）", &experimental_pbr ) ) {
-                fp3d_shaderpacks::set_pbr_enabled( experimental_pbr );
-            }
-            int pbr_strength = fp3d_shaderpacks::pbr_strength_percent();
-            if( ImGui::SliderInt( "PBR 细节强度 (%)", &pbr_strength, 0, 200 ) ) {
-                fp3d_shaderpacks::set_pbr_strength_percent( pbr_strength );
-            }
-            ImGui::TextWrapped( "PBR 默认关闭，仅在极高画质及受支持的内置/MC 视觉桥中启用。\n当前只覆盖普通墙面、地面；有额外显存与 GPU 负载。若画面或帧数异常可直接关闭。" );
-            bool local_lights = fp3d_shaderpacks::local_lights_enabled();
-            if( ImGui::Checkbox( "动态灯光（电网 / 手电筒 / 手机）", &local_lights ) ) {
-                fp3d_shaderpacks::set_local_lights_enabled( local_lights );
-            }
-            ImGui::TextWrapped( "灯具必须在原版中确实通电、开启；便携设备必须正在发光。近距离色彩与光晕在 Photon/内置光影生效，最多 8 个邻近光源。" );
-            bool local_shadows = fp3d_shaderpacks::local_shadows_enabled();
-            if( ImGui::Checkbox( "局部光源阴影（手持光束 / 重点灯具）", &local_shadows ) ) {
-                fp3d_shaderpacks::set_local_shadows_enabled( local_shadows );
-            }
-            ImGui::TextWrapped( "最多同时为一个手持光束和一盏重要固定灯生成阴影，使用已知墙体、门、楼板及车辆遮挡。其余灯保持原有照明；关闭此项可保留灯光和太阳阴影。" );
-            ImGui::TextWrapped( "Cataclysm Iris 使用 SDL3 GPU 执行光影包程序。部分兼容时显示各项功能回退。" );
             ImGui::Separator();
             if( ImGui::Button( "打开光影包文件夹" ) ) {
                 fp3d_shaderpacks::open_folder();

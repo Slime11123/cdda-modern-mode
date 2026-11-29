@@ -32,6 +32,7 @@ struct part_view;
 }
 namespace fp3d_materials
 {
+inline constexpr char iris_glass_texture[] = "$iris_glass";
 struct uv_rect {
     float left;
     float top;
@@ -85,7 +86,7 @@ sprite_choice choose_sprites_at( const tile_type &tile, unsigned loc_rand );
 void set_tileset( std::shared_ptr<const tileset> set, const SDL_Renderer_Ptr &renderer );
 void prepare( const fp3d_snapshot::scene_snapshot &scene,
               const fp3d_snapshot::cell *preview = nullptr,
-              const fp3d_snapshot::sprite *pickup_item = nullptr );
+              const fp3d_snapshot::sprite *pickup_item = nullptr, bool iris_glass = false );
 // An independently owned menu icon, not a UV borrowed from the world atlas.
 SDL_Texture_Ptr character_icon( const Character &character );
 SDL_Texture_Ptr item_icon( const fp3d_snapshot::sprite &image );
@@ -118,6 +119,7 @@ unsigned prefetch_auxiliary( unsigned budget );
 // Requests use current atlas slots and prioritize nearby visible surfaces.
 inline constexpr unsigned auxiliary_read_limit = 2;
 std::vector<unsigned> visible_auxiliary_slots( const fp3d_snapshot::scene_snapshot &scene );
+std::vector<unsigned> iris_auxiliary_slots();
 void cache_auxiliary_readback( unsigned source_revision, unsigned slot, const Uint8 *pixels );
 struct auxiliary_tile {
     unsigned slot = 0;
@@ -134,6 +136,7 @@ struct furniture_uv {
 // Some packs combine a top and a front view in one pseudo-3D sprite.
 furniture_uv lookup_furniture( const std::string &id, unsigned part_index = 0 );
 furniture_uv lookup_furniture_gpu( const std::string &id, unsigned part_index );
+furniture_uv rolling_trash_can_uv();
 void release();
 } // namespace fp3d_materials
 #endif

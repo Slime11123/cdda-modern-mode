@@ -122,6 +122,14 @@ inline bool glass_wall( const fp3d_snapshot::cell &tile )
     return tile.kind == fp3d_snapshot::terrain_kind::glass &&
            tile.terrain.find( "door" ) == std::string::npos;
 }
+
+inline bool glass_wall_under_ceiling( const fp3d_snapshot::cell &tile,
+                                      const fp3d_snapshot::cell *above )
+{
+    return glass_wall( tile ) && ( tile.ceiling_present || tile.glass_ceiling ||
+                                   upper_floor_owns_cap( above ) );
+}
+
 template<typename Lookup>
 std::array<bool, 4> glass_barrier_links( const fp3d_snapshot::cell &tile, const Lookup &cell_at )
 {

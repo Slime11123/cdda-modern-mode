@@ -108,7 +108,7 @@ inline const char *guardrail_ground( const std::string &id )
     return nullptr;
 }
 std::vector<fp3d_furniture::part> glass_barrier_parts( bool railing,
-        const std::array<bool, 4> &neighbours );
+        const std::array<bool, 4> &neighbours, bool covered = false );
 // Chain-link fence gates use a dedicated open steel-frame model, including the
 // locked, closed and swung-open native states. Orientation is derived only
 // from already-visible neighbours, not hidden map data.
@@ -211,7 +211,7 @@ struct sprite {
     bool revivable = false;   // Native corpse.can_revive(); visual badge only.
     bool alerted = false;     // Hostile monster currently sees the avatar.
     bool bleeding = false;    // Native effect_bleed; no gameplay simulation.
-    // Extra visible native effect badges, ordered by urgency; at most four total.
+    // Extra native status badges in display order. The renderer shows up to four available icons.
     std::vector<std::string> status_icons;
     float height = 1.8f;
     // Presentation-only scale of the drawn billboard (F5 3D settings, default

@@ -10,6 +10,7 @@
 #include "fp3d_body_figure.h"
 #include "fp3d_compositor.h"
 #include "fp3d_regression.h"
+#include "fp3d_shaderpacks.h"
 #include "fp3d_input.h"
 #include "fp3d_materials.h"
 #include "fp3d_snapshot.h"
@@ -174,6 +175,7 @@ static Font_Ptr map_font;
 static Font_Ptr overmap_font;
 #if defined(ENABLE_FP3D)
 static void draw_fp3d_hud();
+static void draw_iris_load_progress();
 #endif
 
 static SDL_Window_Ptr window;
@@ -744,6 +746,7 @@ void refresh_display()
     if( imclient ) {
         imclient->present_overlay();
     }
+    draw_iris_load_progress();
     fp3d_compositor::gpu_world_qa_capture_composite();
     // Explicit one-shot migration QA: capture the completed 2D world/HUD
     // before presenting. No per-frame readback in normal gameplay.
@@ -1063,6 +1066,60 @@ void draw_fp3d_overlay_text( const std::string &text, const point &position, int
     point start = position - point( utf8_width( text ) * font->width / 2, font->height );
     draw_string( *font, renderer, geometry, text, start + point( 1, 1 ), 0 );
     draw_string( *font, renderer, geometry, text, start, color );
+}
+
+static void draw_iris_load_progress()
+{
+    if( !font || !fp3d_compositor::iris_load_overlay_visible() ) {
+        return;
+    }
+    using phase = fp3d_shaderpacks::iris_load_phase;
+    const auto progress = fp3d_shaderpacks::loading_progress();
+    if( progress.phase != phase::compiling &&
+        ( progress.phase != phase::gpu_setup || !fp3d_compositor::view_3d() ) ) {
+        return;
+    }
+    int width = 0;
+    int height = 0;
+    if( !SDL_GetCurrentRenderOutputSize( renderer.get(), &width, &height ) ||
+        width < 24 * font->width || height < 7 * font->height ) {
+        return;
+    }
+    SDL_BlendMode blend;
+    Uint8 r, g, b, a;
+    SDL_GetRenderDrawBlendMode( renderer.get(), &blend );
+    SDL_GetRenderDrawColor( renderer.get(), &r, &g, &b, &a );
+    const bool clipped = SDL_RenderClipEnabled( renderer.get() );
+    SDL_Rect saved_clip;
+    SDL_GetRenderClipRect( renderer.get(), &saved_clip );
+    SDL_SetRenderClipRect( renderer.get(), nullptr );
+    SDL_SetRenderDrawBlendMode( renderer.get(), SDL_BLENDMODE_BLEND );
+    const int card_width = std::min( width - 16, 40 * font->width );
+    const int card_height = 2 * font->height;
+    const int left = ( width - card_width ) / 2;
+    const int top = height - 6 * font->height;
+    const auto fill = [&]( const SDL_Rect &rect, SDL_Color color ) {
+        SDL_SetRenderDrawColor( renderer.get(), color.r, color.g, color.b, color.a );
+        RenderFillRectPixels( renderer.get(), &rect );
+    };
+    const SDL_Color yellow{ 229, 185, 64, 255 };
+    fill( { left, top, card_width, card_height }, yellow );
+    fill( { left + 1, top + 1, card_width - 2, card_height - 2 }, { 16, 16, 16, 255 } );
+    draw_fp3d_overlay_text( fp3d_shaderpacks::loading_label( progress ),
+                            point( width / 2, top + font->height + 3 ), 15 );
+    const int inset = std::max( 4, font->width );
+    const SDL_Rect track{ left + inset, top + card_height - inset, card_width - 2 * inset,
+                          std::max( 2, font->height / 4 ) };
+    fill( track, { 63, 58, 42, 255 } );
+    const float fraction = progress.phase == phase::gpu_setup ? .95f :
+                           progress.total ? .9f * progress.completed / progress.total : 0.f;
+    if( fraction > 0 ) {
+        fill( { track.x, track.y, static_cast<int>( track.w * fraction ), track.h }, yellow );
+    }
+    SDL_SetRenderDrawColor( renderer.get(), r, g, b, a );
+    SDL_SetRenderDrawBlendMode( renderer.get(), blend );
+    SDL_SetRenderClipRect( renderer.get(), clipped ? &saved_clip : nullptr );
+    fp3d_regression::iris_loading_progress_drawn( renderer.get(), progress.completed, progress.total );
 }
 
 static void draw_fp3d_body_health( const fp3d_hud::data &hud, const SDL_Rect &box, int pad )

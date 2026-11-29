@@ -7,6 +7,24 @@
 #include "fp3d_snapshot.h"
 #include "rng.h"
 
+TEST_CASE( "fp3d_road_barricade_ray_passes_between_the_reflective_planks",
+           "[fp3d][furniture][ray]" )
+{
+    fp3d_snapshot::scene_snapshot scene;
+    scene.origin = tripoint_abs_ms::zero;
+    fp3d_snapshot::cell barrier;
+    barrier.position = tripoint_abs_ms( 0, -2, 0 );
+    barrier.terrain = "t_road";
+    barrier.furniture = fp3d_furniture::describe( "f_barricade_road" );
+    REQUIRE( barrier.furniture );
+    CHECK( barrier.furniture->shape == fp3d_furniture::kind::road_barricade );
+    scene.cells.push_back( barrier );
+    const auto plank = fp3d_targeting::ray( scene, 0, 0, { 0, 0, .74f } );
+    REQUIRE( plank );
+    CHECK( plank->id == "f_barricade_road" );
+    CHECK_FALSE( fp3d_targeting::ray( scene, 0, 0, { 0, 0, .60f } ) );
+}
+
 TEST_CASE( "fp3d_cabinet_front_faces_open_space_using_owned_walls", "[fp3d][furniture]" )
 {
     for( const auto shape : {

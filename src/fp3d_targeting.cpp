@@ -224,7 +224,9 @@ std::optional<target> ray( const fp3d_snapshot::scene_snapshot &scene, float yaw
         if( tile->furniture ) {
             const auto shape = tile->furniture->shape;
             const unsigned links = fp3d_scene::bed_links( *tile, cell_at );
-            const unsigned facing = links ? 0 : shape == fp3d_furniture::kind::chair ||
+            const unsigned facing = shape == fp3d_furniture::kind::road_barricade ?
+                                    fp3d_scene::furniture_facing( *tile, cell_at ) :
+                                    links ? 0 : shape == fp3d_furniture::kind::chair ||
                                     shape == fp3d_furniture::kind::camp_chair ?
                                     fp3d_furniture::facing( shape, {},
             { table_at( tile->position + tripoint_rel_ms::north ),
@@ -367,7 +369,8 @@ std::optional<target> ray( const fp3d_snapshot::scene_snapshot &scene, float yaw
             }
         } else if( fp3d_scene::glass_wall( *tile ) || tile->terrain == "t_glass_railing" ) {
             for( const auto &part : fp3d_snapshot::glass_barrier_parts(
-                     tile->terrain == "t_glass_railing", fp3d_scene::glass_barrier_links( *tile, cell_at ) ) ) {
+                     tile->terrain == "t_glass_railing", fp3d_scene::glass_barrier_links( *tile, cell_at ),
+                     fp3d_scene::glass_wall_under_ceiling( *tile, cell_at( tile->position + tripoint_rel_ms::above ) ) ) ) {
                 if( !part.glass || !fp3d_snapshot::broken_glass_wall( tile->terrain ) ) {
                     box( part.x, part.z, part.width, part.depth, part.bottom, part.top );
                 }
@@ -466,18 +469,31 @@ std::optional<target> ray( const fp3d_snapshot::scene_snapshot &scene, float yaw
         const float vertical_scale = frame_count >= 5 &&
                                      ( roof_count >= 1 || ( door_count >= 2 && window_count >= 1 ) ) ?
                                      1.36f : 1.0f;
+        const bool rolling_trash_can = fp3d_vehicle::is_rolling_trash_can( car );
         for( const fp3d_vehicle::part_view &part : car.parts ) {
             const auto *tile = cell_at( part.native_position );
             if( part.index < 0 || part.hidden || !tile ||
                 tile->known != fp3d_snapshot::knowledge::visible || tile->exterior_only ) {
                 continue; // never reveal a vehicle component behind LOS
             }
+            if( rolling_trash_can && part.id == "xlframe" ) {
+                continue;
+            }
             using role = fp3d_vehicle::role;
             float width = .82f, depth = .78f, bottom = .20f, top = 1.3f;
+            float offset_x = 0.f;
             switch( part.kind ) {
                 case role::wheel:
-                    width = .82f; depth = .82f;
-                    bottom = .015f; top = .93f;
+                    if( rolling_trash_can && part.id == "wheel_caster_large" ) {
+                        width = .22f;
+                        depth = 2.f * fp3d_vehicle::rolling_bin::wheel_z + .08f;
+                        bottom = 0.f;
+                        top = .225f;
+                        offset_x = fp3d_vehicle::rolling_bin::wheel_x;
+                    } else {
+                        width = .82f; depth = .82f;
+                        bottom = .015f; top = .93f;
+                    }
                     break;
                 case role::door:
                     width = .90f; depth = .90f;
@@ -497,8 +513,14 @@ std::optional<target> ray( const fp3d_snapshot::scene_snapshot &scene, float yaw
                     bottom = .31f; top = part.broken ? .75f : 1.09f;
                     break;
                 case role::cargo:
-                    width = .75f; depth = .75f;
-                    bottom = .34f; top = .61f;
+                    if( rolling_trash_can && part.id == "integrated_trashcan" ) {
+                        width = depth = fp3d_vehicle::rolling_bin::lid_width;
+                        bottom = fp3d_vehicle::rolling_bin::body_bottom;
+                        top = fp3d_vehicle::rolling_bin::lid_top;
+                    } else {
+                        width = .75f; depth = .75f;
+                        bottom = .34f; top = .61f;
+                    }
                     break;
                 case role::window:
                     bottom = .80f; top = 1.43f;
@@ -515,7 +537,7 @@ std::optional<target> ray( const fp3d_snapshot::scene_snapshot &scene, float yaw
             }
             bottom *= vertical_scale;
             top *= vertical_scale;
-            const float center_x = part.mount_x - car.pivot_x;
+            const float center_x = part.mount_x - car.pivot_x + offset_x;
             const float center_z = part.mount_y - car.pivot_y;
             const float left = center_x - width * .5f;
             const float right = center_x + width * .5f;

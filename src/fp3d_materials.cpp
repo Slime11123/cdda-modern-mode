@@ -5,6 +5,7 @@
 #include <array>
 #include <bitset>
 #include <cstdint>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -17,6 +18,7 @@
 #include <SDL3/SDL_gpu.h>
 #include "fp3d_snapshot.h"
 #include "fp3d_scene.h"
+#include "hash_utils.h"
 #include "mapdata.h"
 #include "item.h"
 #include "itype.h"
@@ -36,6 +38,7 @@ constexpr int atlas_size = 2048;
 constexpr int slot_size = 64;
 constexpr int slots_per_row = atlas_size / slot_size;
 constexpr int max_slots = slots_per_row * slots_per_row;
+const std::string rolling_trash_can_art = "$prop:f_recycle_bin";
 std::shared_ptr<const tileset> selected;
 const SDL_Renderer_Ptr *renderer_owner = nullptr;
 SDL_Texture_Ptr atlas;
@@ -46,6 +49,7 @@ std::vector<std::string> slot_keys;
 std::bitset<max_slots> opaque_slots;
 std::unordered_map<unsigned, sprite_alpha_mask> sprite_alpha_masks;
 std::size_t auxiliary_cursor = 0;
+std::size_t iris_auxiliary_cursor = 0;
 std::unordered_map<std::string, fp3d_material_aux::maps> auxiliary_cache;
 std::vector<auxiliary_tile> auxiliary_slots;
 std::unordered_map<std::string, std::array<float, 3>> vehicle_colors;
@@ -76,6 +80,7 @@ void clear_slots()
     opaque_slots.reset();
     sprite_alpha_masks.clear();
     auxiliary_cursor = 0;
+    iris_auxiliary_cursor = 0;
     auxiliary_slots.clear();
     auxiliary_cache.clear();
     vehicle_colors.clear();
@@ -154,7 +159,7 @@ bool paint( int index, const SDL_Rect &slot, bool *opaque = nullptr )
 }
 
 bool paint_trimmed( SDL_Renderer *renderer, const SDL_Rect &slot, Uint8 *pixels, int width,
-                    int height )
+                    int height, bool ground_aligned = false )
 {
     int left = width;
     int top = height;
@@ -187,23 +192,29 @@ bool paint_trimmed( SDL_Renderer *renderer, const SDL_Rect &slot, Uint8 *pixels,
     const float scale = ( slot_size - 4.f ) / std::max( source.w, source.h );
     const int w = std::max( 1, static_cast<int>( source.w * scale ) );
     const int h = std::max( 1, static_cast<int>( source.h * scale ) );
-    const SDL_Rect dest{ slot.x + ( slot_size - w ) / 2, slot.y + ( slot_size - h ) / 2, w, h };
+    const int y = ground_aligned ? slot_size - 2 - h : ( slot_size - h ) / 2;
+    const SDL_Rect dest{ slot.x + ( slot_size - w ) / 2, slot.y + y, w, h };
     return RenderTexturePixels( renderer, cropped.get(), &source, &dest ) == 0;
 }
 
-void remove_baked_tree_shadow( SDL_Renderer *renderer, const SDL_Rect &slot )
+void remove_baked_tree_shadow( SDL_Renderer *renderer, const SDL_Rect &slot, bool young )
 {
     std::array<Uint8, slot_size * slot_size * 4> rgba{};
     if( ReadRenderPixels( renderer, &slot, SDL_PIXELFORMAT_RGBA32, rgba.data(), slot_size * 4 ) != 0 ) {
         return;
     }
     bool changed = false;
-    // UndeadPeople draws the contact shadow as translucent black near the roots.
-    // Keep the existing atlas placement and the colored bark around it.
-    for( size_t i = slot_size * ( slot_size * 3 / 4 ) * 4; i < rgba.size(); i += 4 ) {
-        if( rgba[i + 3] > 0 && rgba[i + 3] < 255 &&
-            std::max( { rgba[i], rgba[i + 1], rgba[i + 2] } ) <= 2 ) {
-            rgba[i + 3] = 0;
+    // Some sprites tint their ground shadow grey or brown. Small saplings
+    // can start that shadow higher inside the slot than full-sized trees.
+    const int first_shadow_row = young ? slot_size * 2 / 3 : slot_size * 3 / 4 - 1;
+    for( size_t i = slot_size * first_shadow_row * 4; i < rgba.size(); i += 4 ) {
+        const int alpha = rgba[i + 3];
+        const auto [low, high] = std::minmax( { rgba[i], rgba[i + 1], rgba[i + 2] } );
+        // The sprite was blended onto a transparent slot, so compare RGB in
+        // proportion to alpha. Allow one step for 8-bit blend rounding.
+        if( alpha > 0 && alpha <= 220 && high * 255 <= 52 * alpha + 255 &&
+            ( high - low ) * 255 <= 8 * alpha + 255 ) {
+            std::fill_n( rgba.data() + i, 4, 0 );
             changed = true;
         }
     }
@@ -839,8 +850,44 @@ const sprite_alpha_mask *sprite_alpha( const fp3d_snapshot::sprite &image, std::
     return it == sprite_alpha_masks.end() ? nullptr : &it->second;
 }
 
+namespace
+{
+struct material_cell_hash {
+    std::size_t operator()( const fp3d_snapshot::cell *tile ) const {
+        std::size_t hash = std::hash<std::string>{}( tile->terrain );
+        cata::hash_combine( hash, tile->roof_connections );
+        cata::hash_combine( hash, tile->ground_connections );
+        cata::hash_combine( hash, tile->kind );
+        return hash;
+    }
+};
+
+struct material_cell_equal {
+    bool operator()( const fp3d_snapshot::cell *left, const fp3d_snapshot::cell *right ) const {
+        const auto terrain = []( const fp3d_snapshot::cell &tile ) {
+            return std::tie( tile.terrain, tile.roof_connections, tile.ground_connections, tile.kind,
+                             tile.vegetation, tile.ceiling_surface, tile.ceiling_present );
+        };
+        if( terrain( *left ) != terrain( *right ) ||
+            left->furniture.has_value() != right->furniture.has_value() ) {
+            return false;
+        }
+        if( left->furniture && ( left->furniture->id != right->furniture->id ||
+                                left->furniture->shape != right->furniture->shape ) ) {
+            return false;
+        }
+        return std::equal( left->ground_fields.begin(), left->ground_fields.end(),
+                           right->ground_fields.begin(), right->ground_fields.end(),
+        []( const fp3d_snapshot::ground_field &a, const fp3d_snapshot::ground_field &b ) {
+            return std::tie( a.id, a.intensity, a.connections ) ==
+                   std::tie( b.id, b.intensity, b.connections );
+        } );
+    }
+};
+} // namespace
+
 void prepare( const fp3d_snapshot::scene_snapshot &scene, const fp3d_snapshot::cell *preview,
-              const fp3d_snapshot::sprite *pickup_item )
+              const fp3d_snapshot::sprite *pickup_item, bool iris_glass )
 {
     if( !selected || !renderer_owner || !*renderer_owner || failed ) {
         return;
@@ -855,30 +902,26 @@ void prepare( const fp3d_snapshot::scene_snapshot &scene, const fp3d_snapshot::c
     // tiles. Retained geometry also retains these representative pointers.
     static unsigned request_geometry = 0;
     static const fp3d_snapshot::cell *request_allocation = nullptr;
+    static std::size_t request_cell_count = 0;
     static std::vector<const fp3d_snapshot::cell *> material_cells;
     if( !scene.geometry_generation || request_geometry != scene.geometry_generation ||
-        request_allocation != scene.cells.data() ) {
+        request_allocation != scene.cells.data() || request_cell_count != scene.cells.size() ) {
         material_cells.clear();
-        std::unordered_set<std::string> unique;
-        // Reuse the scratch capacity for equal materials; only new keys
-        // need an owned string in the set.
-        std::string key;
+        std::unordered_set<const fp3d_snapshot::cell *, material_cell_hash, material_cell_equal> unique;
+        const fp3d_snapshot::cell *previous = nullptr;
+        const material_cell_equal same_recipe;
         for( const auto &tile : scene.cells ) {
-            key = tile.terrain;
-            const auto append = [&]( const std::string &value ) { key.push_back( 0 ); key += value; };
-            append( std::to_string( tile.roof_connections ) );
-            append( std::to_string( tile.ground_connections ) );
-            append( std::to_string( static_cast<unsigned>( tile.kind ) ) );
-            append( tile.vegetation );
-            append( tile.ceiling_surface );
-            append( tile.ceiling_present ? "1" : "0" );
-            append( tile.furniture ? tile.furniture->id : "" );
-            if( tile.furniture ) { append( std::to_string( static_cast<unsigned>( tile.furniture->shape ) ) ); }
-            for( const auto &field : tile.ground_fields ) { append( ground_field_key( field ) ); }
-            if( unique.insert( key ).second ) { material_cells.push_back( &tile ); }
+            if( previous && same_recipe( previous, &tile ) ) {
+                continue;
+            }
+            if( unique.insert( &tile ).second ) {
+                material_cells.push_back( &tile );
+            }
+            previous = &tile;
         }
         request_geometry = scene.geometry_generation;
         request_allocation = scene.cells.data();
+        request_cell_count = scene.cells.size();
     }
     struct request {
         std::string key;
@@ -902,6 +945,11 @@ void prepare( const fp3d_snapshot::scene_snapshot &scene, const fp3d_snapshot::c
         bool water_art = false;
     };
     std::vector<request> pending;
+    // Keep the Iris glass texel in the priority set so an atlas reclaim can
+    // restore it in the same frame. Only Iris's translucent path requests it.
+    if( iris_glass ) {
+        pending.push_back( { iris_glass_texture } );
+    }
     std::unordered_set<std::string> model_keys;
     // Reserve the tiny shared status icons before terrain fills the atlas.
     // Missing icons in another tileset stay absent rather than purple squares.
@@ -917,6 +965,14 @@ void prepare( const fp3d_snapshot::scene_snapshot &scene, const fp3d_snapshot::c
         entry.status = true;
         pending.push_back( std::move( entry ) );
     };
+    const auto queue_actor_status = [&]( const fp3d_snapshot::sprite &image,
+                                        const std::string &icon ) {
+        if( image.kind == fp3d_snapshot::sprite_kind::character ) {
+            queue_status( std::string( image.male ? "overlay_male_" : "overlay_female_" ) +
+                          icon.substr( 8 ) );
+        }
+        queue_status( icon );
+    };
     // A badge occupies one shared atlas slot regardless of how many actors
     // carry that effect. All icons come from the currently selected tileset.
     for( const auto &image : scene.sprites ) {
@@ -927,10 +983,10 @@ void prepare( const fp3d_snapshot::scene_snapshot &scene, const fp3d_snapshot::c
             queue_status( "overlay_hostile_sees_player" );
         }
         if( image.bleeding ) {
-            queue_status( "overlay_effect_bleed" );
+            queue_actor_status( image, "overlay_effect_bleed" );
         }
         for( const std::string &icon : image.status_icons ) {
-            queue_status( icon );
+            queue_actor_status( image, icon );
         }
     }
     std::unordered_set<std::string> prepared_fields;
@@ -1027,6 +1083,11 @@ void prepare( const fp3d_snapshot::scene_snapshot &scene, const fp3d_snapshot::c
     // If the atlas is full, the vehicle mesh still renders neutral geometry.
     unsigned excluded_vehicle_art = 0;
     for( const fp3d_vehicle::vehicle_view &vehicle : scene.vehicles ) {
+        if( pending.size() < max_slots && selected->get_tileset_id() == "UNDEAD_PEOPLE_BASE" &&
+            fp3d_vehicle::is_rolling_trash_can( vehicle ) &&
+            model_keys.insert( rolling_trash_can_art ).second ) {
+            pending.push_back( { rolling_trash_can_art, nullptr, false, false, true } );
+        }
         for( const fp3d_vehicle::part_view &part : vehicle.parts ) {
             const std::string key = vehicle_key( part );
             if( model_keys.insert( key ).second ) {
@@ -1238,6 +1299,15 @@ void prepare( const fp3d_snapshot::scene_snapshot &scene, const fp3d_snapshot::c
         const unsigned index = slots.size();
         const SDL_Rect slot{ static_cast<int>( index % slots_per_row ) * slot_size,
                              static_cast<int>( index / slots_per_row ) * slot_size, slot_size, slot_size };
+        if( id == iris_glass_texture ) {
+            // Packs use texture alpha for translucent shadows, including packs
+            // whose shadow shader ignores the pane's per-vertex opacity.
+            SDL_SetRenderDrawColor( renderer, 255, 255, 255, 180 );
+            RenderFillRectPixels( renderer, &slot );
+            slots.emplace( id, index );
+            slot_keys.push_back( id );
+            continue;
+        }
         const bool transparent = entry.image || entry.plant || entry.window || entry.field ||
                                  entry.field_sprite >= 0 ||
                                  entry.fence || entry.vehicle || entry.status || water_art;
@@ -1417,17 +1487,23 @@ void prepare( const fp3d_snapshot::scene_snapshot &scene, const fp3d_snapshot::c
         }
         if( painted && entry.plant && selected->get_tileset_id() == "UNDEAD_PEOPLE_BASE" ) {
             const ter_str_id plant( id.substr( 7 ) );
-            if( plant.is_valid() && ( plant->has_flag( ter_furn_flag::TFLAG_TREE ) ||
-                                      plant->has_flag( ter_furn_flag::TFLAG_YOUNG ) ) ) {
-                remove_baked_tree_shadow( renderer, slot );
+            if( plant.is_valid() ) {
+                const bool young = plant->has_flag( ter_furn_flag::TFLAG_YOUNG );
+                if( young || plant->has_flag( ter_furn_flag::TFLAG_TREE ) ) {
+                    remove_baked_tree_shadow( renderer, slot, young );
+                }
             }
         }
-        if( painted && ( ( entry.status && !trimmed_badge ) || id == "$plant:f_planter_seedling" ) ) {
-            // Fit badges and isolated planter foliage inside their 3D quads.
+        const bool trim_shrub = entry.plant && selected->get_tileset_id() == "UNDEAD_PEOPLE_BASE" &&
+                                ( id == "$plant:t_shrub" || id == "$plant:t_underbrush" ||
+                                  id.compare( 0, 30, "$plant:t_underbrush_harvested_" ) == 0 );
+        if( painted && ( ( entry.status && !trimmed_badge ) || id == "$plant:f_planter_seedling" ||
+                         trim_shrub ) ) {
+            // Preserve the sprite silhouette and anchor the trimmed shrubs at ground level.
             std::array<Uint8, slot_size * slot_size * 4> pixels{};
             if( ReadRenderPixels( renderer, &slot, SDL_PIXELFORMAT_RGBA32,
                                       pixels.data(), slot_size * 4 ) == 0 ) {
-                paint_trimmed( renderer, slot, pixels.data(), slot_size, slot_size );
+                paint_trimmed( renderer, slot, pixels.data(), slot_size, slot_size, trim_shrub );
             }
         }
         if( !painted && entry.field ) {
@@ -1796,6 +1872,30 @@ const std::vector<auxiliary_tile> &auxiliary_tiles()
     return auxiliary_slots;
 }
 
+std::vector<unsigned> iris_auxiliary_slots()
+{
+    if( !atlas || failed || bound ) {
+        return {};
+    }
+    std::vector<unsigned> requested;
+    std::size_t index = iris_auxiliary_cursor;
+    for( ; index < slot_keys.size() && requested.size() < auxiliary_read_limit; ++index ) {
+        const auto &key = slot_keys[index];
+        if( auxiliary_cache.count( key ) ) {
+            continue;
+        }
+        const auto category = fp3d_material_aux::classify( key ).type;
+        if( category != fp3d_material_aux::category::unknown ||
+            key.compare( 0, 11, "$furniture:" ) == 0 || key.compare( 0, 6, "$prop:" ) == 0 ) {
+            requested.push_back( static_cast<unsigned>( index ) );
+        }
+    }
+    // Advance past confirmed or ineligible slots, never past a request
+    // awaiting a successful fenced readback.
+    iris_auxiliary_cursor = requested.empty() ? index : requested.front();
+    return requested;
+}
+
 static furniture_uv furniture_surfaces( const std::string &id, unsigned part_index,
         std::optional<uv_rect> ( *lookup_surface )( const std::string & ) )
 {
@@ -1840,11 +1940,13 @@ static furniture_uv furniture_surfaces( const std::string &id, unsigned part_ind
     const bool display_rack = id == "f_rack" || id == "f_rack_l" || id == "f_rack_wood";
     const bool terminal = id == "f_console";
     const bool rebuilt_appliance = id == "f_air_conditioner" || id == "f_water_purifier" || terminal;
-    if( ( display_rack || rebuilt_appliance ) &&
+    const bool road_barricade = id == "f_barricade_road";
+    if( ( display_rack || rebuilt_appliance || road_barricade ) &&
         ( !selected || selected->get_tileset_id() != "UNDEAD_PEOPLE_BASE" ) ) {
         return {}; // The 3D parts have their own colors in other tilesets.
     }
-    if( rebuilt_appliance && !selected->find_tile_type_by_season( id, season ) ) {
+    if( ( rebuilt_appliance || road_barricade ) &&
+        !selected->find_tile_type_by_season( id, season ) ) {
         return {};
     }
     if( !surface || !selected ) {
@@ -1876,6 +1978,17 @@ static furniture_uv furniture_surfaces( const std::string &id, unsigned part_ind
             result.top = result.front = result.side = crop( 14, 14, 17, 14 );
         } else if( uses( "f_toilet" ) ) {
             result.top = result.front = result.side = crop( 17, 20, 20, 20 );
+        }
+        return result;
+    }
+    if( road_barricade ) {
+        // Preserve only the tape from each plank face. The sprite's black
+        // silhouette and gaps between planks are not wood surfaces.
+        const auto timber = part_index >= 5 ? crop( 3, 25, 3, 26 ) : crop( 4, 12, 4, 12 );
+        result.top = result.front = result.side = result.back = timber;
+        if( part_index < 3 ) {
+            const float row = 12.f + 5.f * part_index;
+            result.front = result.back = crop( 6, row, 25, row + 1.f );
         }
         return result;
     }
@@ -2437,6 +2550,27 @@ static furniture_uv furniture_surfaces( const std::string &id, unsigned part_ind
 furniture_uv lookup_furniture_gpu( const std::string &id, unsigned part_index )
 {
     return furniture_surfaces( id, part_index, lookup_gpu );
+}
+
+furniture_uv rolling_trash_can_uv()
+{
+    if( !selected || selected->get_tileset_id() != "UNDEAD_PEOPLE_BASE" ||
+        !selected->find_tile_type_by_season( "f_recycle_bin", season ) ) {
+        return {};
+    }
+    const auto source = lookup_gpu( rolling_trash_can_art );
+    if( !source ) {
+        return {};
+    }
+    const float u = ( source->right - source->left ) / 31.f;
+    const float v = ( source->bottom - source->top ) / 31.f;
+    const auto crop = [&]( int x0, int y0, int x1, int y1 ) {
+        return uv_rect{ source->left + x0 * u, source->top + y0 * v,
+                        source->left + x1 * u, source->top + y1 * v };
+    };
+    // Sample the opaque plastic and lid separately from the pseudo-3D sprite.
+    const auto green = crop( 4, 16, 8, 25 );
+    return { crop( 13, 3, 15, 5 ), green, green, green };
 }
 
 void release()

@@ -20,7 +20,7 @@ void done();
  * fully opaque layer, so no menu or title button can leak through while the
  * game is still preparing itself.
  */
-void begin_startup();
+void begin_startup( const std::string &step = {} );
 //! True while the startup layer is on screen.
 bool startup_active();
 //! Replaces the stage line ("Preparing the background scene", …).

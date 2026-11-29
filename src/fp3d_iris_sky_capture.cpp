@@ -16,7 +16,11 @@ std::vector<tripoint_abs_ms> capture_sky_exposure( const fp3d_snapshot::scene_sn
     std::unordered_map<point_bub_ms, int> lowest_exposed;
     std::vector<tripoint_abs_ms> exposed;
     for( const auto &tile : scene.cells ) {
-        if( tile.known != fp3d_snapshot::knowledge::visible || tile.exterior_only ||
+        // The overhead camera labels actual rendered terrain as remembered
+        // when its column is occluded from the avatar. Its static topology
+        // is still available and can receive direct sky light.
+        if( ( tile.known != fp3d_snapshot::knowledge::visible && !scene.camera_geometry ) ||
+            tile.exterior_only ||
             tile.cutaway_ceiling || tile.ceiling_present || tile.glass_ceiling ) {
             continue;
         }
@@ -60,7 +64,16 @@ std::vector<tripoint_abs_ms> capture_sky_exposure( const fp3d_snapshot::scene_sn
 
 block_light_levels scene_sky_light( const fp3d_snapshot::scene_snapshot &scene, const map &here )
 {
-    return scene_sky_light( scene, capture_sky_exposure( scene, here ) );
+    const auto exposed = capture_sky_exposure( scene, here );
+    auto levels = scene_sky_light( scene, exposed );
+    if( scene.camera_geometry ) {
+        // Add open surfaces without extending flood propagation or exposing
+        // lighting from unseen indoor contents.
+        for( const auto &position : exposed ) {
+            levels.try_emplace( position, max_block_light );
+        }
+    }
+    return levels;
 }
 } // namespace fp3d_iris
 #endif
