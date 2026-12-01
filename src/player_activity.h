@@ -122,6 +122,9 @@ class player_activity
         std::string get_stop_phrase() const;
 
         const translation &get_verb() const;
+        const activity_actor *get_actor() const {
+            return actor.get();
+        }
 
         int get_value( size_t index, int def = 0 ) const;
         std::string get_str_value( size_t index, std::string_view def = {} ) const;

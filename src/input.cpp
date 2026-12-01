@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdlib>
 #include <exception>
 #include <functional>
 #include <locale>
@@ -168,7 +169,13 @@ void input_manager::init()
     reset_timeout();
 
     try {
-        load( PATH_INFO::keybindings(), false );
+        cata_path default_bindings = PATH_INFO::keybindings();
+#if defined(ENABLE_FP3D)
+        if( const char *path = std::getenv( "CDDA_FP3D_KEYBINDINGS" ); path && *path ) {
+            default_bindings = cata_path( cata_path::root_path::unknown, std::filesystem::u8path( path ) );
+        }
+#endif
+        load( default_bindings, false );
     } catch( const JsonError &err ) {
         throw std::runtime_error( err.what() );
     }

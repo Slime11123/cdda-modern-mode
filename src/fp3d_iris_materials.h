@@ -2,6 +2,7 @@
 #ifndef CATA_SRC_FP3D_IRIS_MATERIALS_H
 #define CATA_SRC_FP3D_IRIS_MATERIALS_H
 #if defined(TILES) && defined(ENABLE_FP3D)
+#include <array>
 #include <map>
 #include <optional>
 #include <string>
@@ -54,6 +55,7 @@ class material_id_map
 };
 
 std::optional<int> glass_material_id( const material_id_map &materials, const std::string &id );
+std::optional<std::array<float, 3>> stained_glass_tint( std::string_view id );
 } // namespace fp3d_iris
 #endif
 #endif

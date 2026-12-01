@@ -1,7 +1,5 @@
 # CDDA Modern Mode
 
-> **源码分支说明（2026-11-21）：** `main` 现为 **SDL3 / SDL GPU** 实验版源码；原 **SDL2** 源码保留在 [`sdl2` 分支](https://github.com/Slime11123/cdda-modern-mode/tree/sdl2)。此前的 GitHub Releases 下载可能仍为 SDL2 构建版本。
-
 **让《大灾变：浩劫余生》（CDDA）拥有第一人称 3D 画面与现代化操作。**
 
 > **AI 生成项目声明：** 本项目由 OpenAI GPT 生成并协助开发，基于 CDDA 官方 **0.I-1（Ito-1）** 源码独立开发。项目为**非官方衍生版本**，不代表 OpenAI 或 CDDA 官方。
@@ -16,7 +14,7 @@
 
 | 3D 世界 | 现代生存操作 | 实验性光影 |
 | :--- | :--- | :--- |
-| 多层建筑、家具、车辆、天气和精灵素材 | WASD、鼠标准星、交互轮盘、背包与生存综合菜单 | OpenGL、HDR、太阳阴影、雨天反射与光影质量设置 |
+| 多层建筑、家具、车辆、天气和精灵素材 | WASD、鼠标准星、交互轮盘、背包与生存综合菜单 | SDL GPU、HDR、太阳阴影、雨天反射与光影质量设置 |
 
 ## 实机画面
 
@@ -33,6 +31,14 @@
 ![CDDA Modern Mode 现代背包、装备与真实口袋的实机画面](docs/images/ingame-inventory-modern-ui-2026-11-08.png)
 
 *以上均为开发者提供的真实游戏截图；画面效果、帧数与所选图块包和电脑硬件有关。*
+
+## 最新源码进展（2026 年 12 月 1 日）
+
+- SDL3 / SDL GPU 渲染及 Cataclysm Iris 光影兼容层持续开发，包括材质与光照改进；尚不保证完整兼容 Minecraft 光影包。
+- 更新 3D 车辆几何、建造、瞄准、输入与 HUD。
+- 新版图文生存指南，提供不同画面模式的示例，并保存首次查看状态。参见[指南素材署名](docs/SURVIVAL_GUIDE_ASSETS.md)。
+
+以上为当前源码进展，不代表已经发布新的游戏下载包。下方 Alpha 0.4.0 内容为既有版本的发行说明。
 
 ## Alpha 0.4.0：上帝视角、界面、光照与性能
 
@@ -74,7 +80,7 @@
 
 ## 推荐第三方资源（本项目均不提供）
 
-**Photon 光影包 — 推荐搭配使用：** [Photon 官方 Modrinth 下载](https://modrinth.com/shader/photon-shader/versions) · [作者 GitHub 仓库](https://github.com/sixthsurge/photon)。玩家可自行把下载的 ZIP 放入 `shaderpacks/`，在 F5 光影设置扫描选择。**本仓库及发行包不提供、不捆绑、不重新分发 Photon。** 当前采用的是 CDDA 自身的 **Photon 风格视觉适配**，不是完整运行 Minecraft Iris/OptiFine 的原版多 Pass 光影。
+**Photon 光影包 — 推荐搭配使用：** [Photon 官方 Modrinth 下载](https://modrinth.com/shader/photon-shader/versions) · [作者 GitHub 仓库](https://github.com/sixthsurge/photon)。玩家可自行把下载的 ZIP 放入 `shaderpacks/`，在 F5 光影设置扫描选择。**本仓库及发行包不提供、不捆绑、不重新分发 Photon。** 当前源码正在开发 Cataclysm Iris 光影适配层，尚不保证完整兼容 Minecraft Iris/OptiFine 多阶段渲染；旧发行版采用 Photon 风格视觉适配。
 
 **UndeadPeople（不死人）图块包 — 推荐搭配使用：** [维护者 GitHub 仓库](https://github.com/Xenikos/UndeadPeopleTileset)。请自行下载安装到 `gfx/` 并在游戏选项中选择。**本项目不提供、不捆绑、不重新分发不死人图块包。** 不同图块版本可能存在兼容问题。
 
@@ -86,7 +92,7 @@
 
 - [Alpha 0.4.0 更新日志](docs/RELEASE_NOTES_alpha0.4.0.md) · [Alpha 0.3.2 更新日志](docs/RELEASE_NOTES_alpha0.3.2.md) · [Alpha 0.3.1 更新日志](docs/RELEASE_NOTES_alpha0.3.1.md) · [光影兼容性说明](docs/MC_SHADERPACK_COMPATIBILITY.md) · [3D 开发进度](docs/FP3D_PROGRESS.md)
 - [开发状态](docs/DEVELOPMENT_STATUS.md) · [现代化操作](docs/FP3D_0I1_MODERN_CONTROLS.md) · [版权署名](docs/ATTRIBUTION.md)
-- 开发构建：Windows / CMake / SDL2 Tiles / OpenGL，配置 `TILES=ON` 与 `ENABLE_FP3D=ON`，参考 [CMake 编译指南](doc/c++/COMPILING-CMAKE.md)。
+- 开发构建：Windows / CMake / SDL3 Tiles (SDL 3.4+) / SDL GPU，配置 `TILES=ON` 与 `ENABLE_FP3D=ON`，参考 [CMake 编译指南](doc/c++/COMPILING-CMAKE.md)。
 
 CDDA 原始项目与贡献者见 [CleverRaven/Cataclysm-DDA](https://github.com/CleverRaven/Cataclysm-DDA)。上游主要源码与内容采用 **CC BY-SA 3.0**，字体、运行库等组件可能有单独许可证。参见 [LICENSE.txt](LICENSE.txt) 和 [版权说明](docs/ATTRIBUTION.md)。
 

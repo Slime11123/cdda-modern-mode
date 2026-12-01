@@ -41,7 +41,7 @@ V main(float3 pos : TEXCOORD0, float2 uv : TEXCOORD1,
     o.ambient_color = o.color.rgb;
     float diffuse = max(0.0, dot(normal, light_direction_ambient.xyz)) * direct_and_padding.x;
     if ((offset.w >= -1.0 && offset.w <= 1.0) || offset.w == -3.0 ||
-        offset.w == -3.5 || offset.w == 1.5) {
+        (offset.w > -4.0 && offset.w < -3.0) || offset.w == 1.5 || offset.w == 5.0 || offset.w == -6.0) {
         o.ambient_color = saturate(o.color.rgb * light_direction_ambient.w);
         o.color.rgb = saturate(o.color.rgb * (light_direction_ambient.w + diffuse));
     }
@@ -68,9 +68,17 @@ float4 material_color(float2 uv, float4 color, float mode) {
     }
     if (mode == 4.0)
         return float4(1, 1, 1, 1);
-    if (mode == -3.5) {
+    if (mode == 5.0 || mode == -6.0) {
+        float4 texel = mode == -6.0 ? atlas.Sample(atlas_sampler, uv) : float4(1, 1, 1, 1);
+        if (texel.a <= 0.35) discard;
+        float3 surface_color = texel.rgb * color.rgb;
+        float value = dot(surface_color, float3(0.2126, 0.7152, 0.0722));
+        float3 amber = float3(1.0, 0.61, 0.19) * (0.47 + 0.53 * value);
+        return float4(lerp(surface_color, amber, 0.64), color.a);
+    }
+    if (mode > -4.0 && mode < -3.0) {
         float4 texel = atlas.Sample(atlas_sampler, uv);
-        if (texel.a <= 0.5) discard;
+        if (texel.a <= -3.0 - mode) discard;
         return texel * color;
     }
     float4 c = (mode > 0.0 ? float4(1, 1, 1, 1) : atlas.Sample(atlas_sampler, uv)) * color;
@@ -313,10 +321,10 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0,
     if (pos.z <= surface)
         discard;
 #endif
-    if (material_mode == 3.0 || abs(material_mode) == 4.0)
+    if (material_mode == 3.0 || abs(material_mode) == 4.0 || material_mode == 5.0 || material_mode == -6.0)
         return c;
     bool lit = (material_mode >= -1.0 && material_mode <= 1.0) || material_mode == -3.0 ||
-               material_mode == -3.5 || material_mode == 1.5;
+               (material_mode > -4.0 && material_mode < -3.0) || material_mode == 1.5;
     float shadow = 0.0;
     float3 ambient = 0.0;
     if (lit && sun_direction_strength.w > 0.0) {
@@ -338,12 +346,19 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0,
 #endif
 )hlsl";
 inline constexpr float lit_texture_without_cutout = -3.f;
-inline constexpr float faded_texture_material = -3.5f;
+// Test the texture's cutout before applying the translucent instance tint.
+inline constexpr float faded_texture_cutout( float threshold )
+{
+    return -3.f - threshold;
+}
+inline constexpr float faded_texture_material = faded_texture_cutout( .5f );
 constexpr float faded_solid_material = 1.5f;
 constexpr float unknown_background_material = 3.f;
 inline constexpr float white_model_material = 4.f;
 inline constexpr float white_sprite_material = -4.f;
 inline constexpr float soft_curtain_material = -5.f;
+inline constexpr float pickup_model_material = 5.f;
+inline constexpr float pickup_texture_material = -6.f;
 
 constexpr float unlit_cutout( float threshold )
 {
@@ -469,7 +484,15 @@ class textured_pipeline
             sampler.address_mode_u = sampler.address_mode_v = sampler.address_mode_w =
                                          SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
             sampler_ = SDL_CreateGPUSampler( device_, &sampler );
-            if( !sampler_ ) {
+            // Preserve near pixel art while reducing texture shimmer in the
+            // native scene, including during shader loading and fallback.
+            const bool shadow_caster = state == mesh_pass::shadow_caster;
+            if( !shadow_caster ) {
+                sampler.min_filter = SDL_GPU_FILTER_LINEAR;
+                sampler.max_lod = 1.f;
+                atlas_sampler_ = SDL_CreateGPUSampler( device_, &sampler );
+            }
+            if( !sampler_ || ( !shadow_caster && !atlas_sampler_ ) ) {
                 reset();
                 return false;
             }
@@ -491,7 +514,7 @@ class textured_pipeline
             info.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
             info.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_NONE;
             info.depth_stencil_state.enable_depth_test = state != mesh_pass::overlay;
-            shadow_caster_ = state == mesh_pass::shadow_caster;
+            shadow_caster_ = shadow_caster;
             info.depth_stencil_state.enable_depth_write = state == mesh_pass::opaque || shadow_caster_;
             info.depth_stencil_state.compare_op = state == mesh_pass::unknown_background ||
                                                  state == mesh_pass::opaque_replay ?
@@ -525,7 +548,7 @@ class textured_pipeline
                 SDL_PushGPUFragmentUniformData( cmd, 0, &atmosphere, sizeof( atmosphere ) );
             }
             const SDL_GPUTextureSamplerBinding textures[] = {
-                { atlas, sampler_ },
+                { atlas, atlas_sampler_ ? atlas_sampler_ : sampler_ },
                 { maps.beam ? maps.beam : atlas, sampler_ },
                 { maps.sun ? maps.sun : atlas, sampler_ },
                 { maps.far_sun ? maps.far_sun : atlas, sampler_ },
@@ -545,14 +568,17 @@ class textured_pipeline
         void reset() {
             if( pipeline_ ) SDL_ReleaseGPUGraphicsPipeline( device_, pipeline_ );
             if( sampler_ ) SDL_ReleaseGPUSampler( device_, sampler_ );
+            if( atlas_sampler_ ) SDL_ReleaseGPUSampler( device_, atlas_sampler_ );
             pipeline_ = nullptr;
             sampler_ = nullptr;
+            atlas_sampler_ = nullptr;
             device_ = nullptr;
         }
     private:
         SDL_GPUDevice *device_ = nullptr;
         SDL_GPUGraphicsPipeline *pipeline_ = nullptr;
         SDL_GPUSampler *sampler_ = nullptr;
+        SDL_GPUSampler *atlas_sampler_ = nullptr;
         bool shadow_caster_ = false;
 };
 

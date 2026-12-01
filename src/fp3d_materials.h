@@ -33,6 +33,9 @@ struct part_view;
 namespace fp3d_materials
 {
 inline constexpr char iris_glass_texture[] = "$iris_glass";
+inline constexpr char iris_water_bed_texture[] = "$iris_bed_silt";
+inline constexpr float clear_glass_opacity = .12f;
+inline constexpr char solid_white_texture[] = "$cutaway_shadow";
 struct uv_rect {
     float left;
     float top;
@@ -53,12 +56,15 @@ std::vector<field_frame> sprite_animation_gpu( const fp3d_snapshot::sprite &imag
 // now_ms follows cata_tiles: one animation tick per 17 ms of wall clock, so the
 // 3D view never runs faster or slower with the frame rate. phase desynchronises
 // equal creatures standing on different tiles. Null when nothing is resident.
-const sprite_alpha_mask *sprite_alpha( const fp3d_snapshot::sprite &image, std::int64_t now_ms );
+float sprite_aspect( const std::optional<uv_rect> &uv );
+const sprite_alpha_mask *sprite_alpha( const fp3d_snapshot::sprite &image, std::int64_t now_ms,
+                                       float *aspect = nullptr );
 std::optional<uv_rect> sprite_frame_uv( const fp3d_snapshot::sprite &image,
                                        std::int64_t now_ms, unsigned phase );
 
 // Resource lookups only; never consult the map or consume gameplay RNG.
-const tile_type *resolve_terrain( const tileset &set, std::string id, season_type season );
+const tile_type *resolve_terrain( const tileset &set, std::string id, season_type season,
+                                  int subtile = -1 );
 const tile_type *resolve_vegetation( const tileset &set, std::string id, season_type season );
 const tile_type *resolve_sprite( const tileset &set, const fp3d_snapshot::sprite &image,
                                  season_type season );
@@ -75,6 +81,9 @@ const tile_type *resolve_ground_field( const tileset &set,
 // Dominant paint tint sampled from the currently selected tileset's
 // real bodywork image, never a hard-coded UndeadPeople-only color.
 std::optional<std::array<float, 3>> vehicle_body_color( const std::string &key );
+std::optional<std::array<float, 3>> sample_vehicle_paint( const std::uint8_t *rgba,
+        int width, int height, int pitch );
+std::optional<std::array<float, 3>> rolling_trash_can_color();
 struct sprite_choice {
     int background = -1;
     int foreground = -1;
@@ -86,7 +95,8 @@ sprite_choice choose_sprites_at( const tile_type &tile, unsigned loc_rand );
 void set_tileset( std::shared_ptr<const tileset> set, const SDL_Renderer_Ptr &renderer );
 void prepare( const fp3d_snapshot::scene_snapshot &scene,
               const fp3d_snapshot::cell *preview = nullptr,
-              const fp3d_snapshot::sprite *pickup_item = nullptr, bool iris_glass = false );
+              const fp3d_snapshot::sprite *pickup_item = nullptr, bool iris_glass = false,
+              bool iris_opaque = false, bool iris_water_bed = false );
 // An independently owned menu icon, not a UV borrowed from the world atlas.
 SDL_Texture_Ptr character_icon( const Character &character );
 SDL_Texture_Ptr item_icon( const fp3d_snapshot::sprite &image );

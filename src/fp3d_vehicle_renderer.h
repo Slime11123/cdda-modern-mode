@@ -3,6 +3,7 @@
 #define CATA_SRC_FP3D_VEHICLE_RENDERER_H
 
 #if defined(TILES) && defined(ENABLE_FP3D)
+#include <array>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -80,6 +81,7 @@ struct gpu_vehicle_counts {
 struct gpu_vehicle_draw_group {
     std::size_t first_range;
     tripoint_abs_ms origin;
+    bool rail_vehicle = false;
 };
 gpu_vehicle_counts append_gpu_vehicle_geometry( const fp3d_snapshot::scene_snapshot &scene,
                             const fp3d_camera::pose &pose,
@@ -91,7 +93,9 @@ gpu_vehicle_counts append_gpu_vehicle_geometry( const fp3d_snapshot::scene_snaps
 unsigned append_gpu_vehicle_glass( const fp3d_snapshot::scene_snapshot &scene,
                                    const fp3d_camera::frustum &view, fp3d_camera::offset camera,
                                    fp3d_geometry::mesh &mesh,
-                                   std::vector<fp3d_geometry::draw_range> &ranges );
+                                   std::vector<fp3d_geometry::draw_range> &ranges,
+                                   const std::array<float, 4> *clear_tint = nullptr,
+                                   std::vector<gpu_vehicle_draw_group> *groups = nullptr );
 void release(); // called before GL context or material atlas is destroyed
 void draw( const fp3d_snapshot::scene_snapshot &scene,
            const fp3d_camera::frustum &view, fp3d_camera::offset camera );

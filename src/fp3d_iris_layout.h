@@ -47,6 +47,7 @@ struct texture_sampling {
     bool linear = false;
     bool repeat = false;
     bool mipmapped = false;
+    bool linear_minification = false;
 };
 
 struct compute_layout {

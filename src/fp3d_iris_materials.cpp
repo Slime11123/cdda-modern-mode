@@ -63,6 +63,9 @@ virtual_material vegetation_material( std::string_view id, bool tree )
     material.native_id += id;
     material.shader_id = tree ? "minecraft:oak_leaves" :
                          id == "f_lilypad" ? "minecraft:lily_pad" : "minecraft:short_grass";
+    if( tree ) {
+        material.states.emplace( "waterlogged", "false" );
+    }
     return material;
 }
 
@@ -164,12 +167,42 @@ std::optional<int> material_id_map::resolve( const virtual_material &material ) 
     return std::nullopt;
 }
 
+namespace
+{
+struct stained_glass_variant {
+    std::string_view terrain_prefix;
+    const char *shader_id;
+    std::array<float, 3> tint;
+};
+
+const stained_glass_variant *find_stained_glass( std::string_view id )
+{
+    static constexpr std::array<stained_glass_variant, 3> variants{{
+        { "t_window_stained_green", "minecraft:green_stained_glass", { .36f, .82f, .45f } },
+        { "t_window_stained_red", "minecraft:red_stained_glass", { .88f, .34f, .32f } },
+        { "t_window_stained_blue", "minecraft:blue_stained_glass", { .37f, .57f, .90f } }
+    }};
+    const auto match = std::find_if( variants.begin(), variants.end(), [id]( const auto &variant ) {
+        return id.substr( 0, variant.terrain_prefix.size() ) == variant.terrain_prefix;
+    } );
+    return match == variants.end() ? nullptr : &*match;
+}
+} // namespace
+
+std::optional<std::array<float, 3>> stained_glass_tint( std::string_view id )
+{
+    const auto *variant = find_stained_glass( id );
+    return variant ? std::optional( variant->tint ) : std::nullopt;
+}
+
 std::optional<int> glass_material_id( const material_id_map &materials, const std::string &id )
 {
     virtual_material glass;
     glass.native_id = "cdda:" + id;
     glass.surface = material_surface::transparent;
-    if( id.find( "frosted" ) != std::string::npos ) {
+    if( const auto *variant = find_stained_glass( id ) ) {
+        glass.shader_id = variant->shader_id;
+    } else if( id.find( "frosted" ) != std::string::npos ) {
         glass.shader_id = "minecraft:white_stained_glass";
     } else if( id.find( "vitrified" ) != std::string::npos || id.find( "tinted" ) != std::string::npos ) {
         glass.shader_id = "minecraft:tinted_glass";
@@ -182,6 +215,16 @@ std::optional<int> glass_material_id( const material_id_map &materials, const st
         return material;
     }
     glass.shader_id = "minecraft:glass_pane";
+    if( const auto material = materials.resolve( glass ) ) {
+        return material;
+    }
+    // Some packs classify only stained glass in their translucent program.
+    // White glass supplies that branch while the pane still provides its own color.
+    glass.shader_id = "minecraft:white_stained_glass";
+    if( const auto material = materials.resolve( glass ) ) {
+        return material;
+    }
+    glass.shader_id = "minecraft:stained_glass";
     return materials.resolve( glass );
 }
 

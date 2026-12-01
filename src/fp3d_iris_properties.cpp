@@ -279,6 +279,15 @@ class property_expression
                 if( text.empty() ) {
                     return 1;
                 }
+                // GLSL preprocessing emits unary signs as separate tokens.
+                std::string normalized;
+                if( text.front() == '-' || text.front() == '+' ) {
+                    if( text.front() == '-' ) {
+                        normalized = '-';
+                    }
+                    normalized += left_trim( text.substr( 1 ) );
+                    text = normalized;
+                }
                 long long result = 0;
                 const auto end = text.data() + text.size();
                 const auto number = std::from_chars( text.data(), end, result );

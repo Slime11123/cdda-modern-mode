@@ -1,4 +1,7 @@
 #include "veh_utils.h"
+#if defined(TILES) && defined(ENABLE_FP3D)
+#include "fp3d_quick_menu.h"
+#endif
 
 #include <algorithm>
 #include <climits>
@@ -423,8 +426,6 @@ class veh_menu_cb : public uilist_callback
 
 bool veh_menu::query()
 {
-    map &here = get_map(); // TODO: Handle getting the correct map.
-
     if( items.empty() ) {
         debugmsg( "veh_menu::query() called with empty items" );
         return false;
@@ -475,12 +476,24 @@ bool veh_menu::query()
     menu.query();
     last_selected = menu.selected;
 
-    const size_t index = static_cast<size_t>( menu.ret );
-    if( index >= items.size() ) {
+    return submit( static_cast<size_t>( menu.ret ) );
+}
+
+#if defined(TILES) && defined(ENABLE_FP3D)
+bool veh_menu::query_radial( int &page )
+{
+    const auto choice = fp3d_quick_menu::show_paged( get_uilist_entries(), title, page );
+    return choice && submit( static_cast<size_t>( *choice ) );
+}
+#endif
+
+bool veh_menu::submit( size_t index )
+{
+    if( index >= items.size() ) { return false; }
+    const veh_menu_item &chosen = items[index];
+    if( !chosen._enabled || ( chosen._check_locked && veh.is_locked ) ) {
         return false;
     }
-
-    const veh_menu_item &chosen = items[index];
     if( chosen._check_theft && !veh.handle_potential_theft( get_player_character() ) ) {
         return false;
     }
@@ -493,6 +506,7 @@ bool veh_menu::query()
     chosen._on_submit();
 
     veh.refresh( );
+    map &here = get_map();
     here.invalidate_visibility_cache();
     here.invalidate_map_cache( here.get_abs_sub().z() );
 

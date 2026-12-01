@@ -217,6 +217,9 @@ class tileset
         std::vector<texture> night_tile_values;
         std::vector<texture> overexposed_tile_values;
         std::vector<texture> memory_tile_values;
+#if defined(ENABLE_FP3D)
+        std::vector<std::optional<std::array<float, 3>>> vehicle_swatches;
+#endif
 
         std::unordered_set<std::string> duplicate_ids;
 
@@ -239,6 +242,10 @@ class tileset
         std::unordered_map<std::string, std::vector<layer_context_sprites>> field_layer_data;
 
         void clear();
+#if defined(ENABLE_FP3D)
+        std::optional<std::array<float, 3>> vehicle_swatch( int index ) const;
+        void cache_vehicle_swatches( SDL_Surface &source, int first, int width, int height );
+#endif
 
         bool is_isometric() const {
             return tile_isometric;
@@ -308,6 +315,8 @@ class tileset
          */
         std::optional<tile_lookup_res> find_tile_type_by_season( const std::string &id,
                 season_type season ) const;
+        std::optional<tile_lookup_res> find_connected_tile( tile_lookup_res base,
+                int subtile, season_type season ) const;
 };
 
 class tileset_cache
@@ -603,7 +612,6 @@ class cata_tiles
                                       const std::array<bool, 5> &invisible,
                                       const std::bitset<NUM_TERCONN> &rotate_group );
 
-        static void get_rotation_and_subtile( char val, char rot_to, int &rota, int &subtile );
         static int get_rotation_unconnected( char rot_to );
         static int get_rotation_edge_ns( char rot_to );
         static int get_rotation_edge_ew( char rot_to );
@@ -665,6 +673,7 @@ class cata_tiles
         bool draw_item_highlight( const tripoint_bub_ms &pos, int &height_3d );
 
     public:
+        static void get_rotation_and_subtile( char val, char rot_to, int &rota, int &subtile );
         // Animation layers
         void init_explosion( const tripoint_bub_ms &p, int radius );
         void draw_explosion_frame();

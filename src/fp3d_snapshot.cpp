@@ -25,6 +25,7 @@
 #include "game_constants.h"
 
 #include "avatar.h"
+#include "cata_tiles.h"
 #include "character.h"
 #include "creature_tracker.h"
 #include "enums.h"
@@ -141,12 +142,14 @@ void reuse_geometry( scene_snapshot &scene, scene_snapshot *previous )
 {
     const auto equal = []( const cell &a, const cell &b ) {
         if( !( a.water == b.water ) ||
-            std::tie( a.position, a.terrain, a.roof_connections, a.ground_connections, a.kind, a.known,
+            std::tie( a.position, a.terrain, a.roof_connections, a.ground_connections, a.wood_wall_tile,
+                     a.kind, a.known,
                      a.vegetation, a.appliance, a.vegetation_height, a.pane, a.exterior_only,
                      a.ceiling_present, a.cutaway_ceiling, a.glass_ceiling, a.ceiling_surface, a.floor_present,
                      a.metal_deck_railing, a.open_structure_above, a.open_air, a.goes_up, a.goes_down, a.is_ramp,
                      a.ramp_delta, a.over_avatar_region ) !=
-            std::tie( b.position, b.terrain, b.roof_connections, b.ground_connections, b.kind, b.known,
+            std::tie( b.position, b.terrain, b.roof_connections, b.ground_connections, b.wood_wall_tile,
+                     b.kind, b.known,
                      b.vegetation, b.appliance, b.vegetation_height, b.pane, b.exterior_only,
                      b.ceiling_present, b.cutaway_ceiling, b.glass_ceiling, b.ceiling_surface, b.floor_present,
                      b.metal_deck_railing, b.open_structure_above, b.open_air, b.goes_up, b.goes_down, b.is_ramp,
@@ -155,7 +158,8 @@ void reuse_geometry( scene_snapshot &scene, scene_snapshot *previous )
             return false;
         }
         if( a.furniture && ( a.furniture->id != b.furniture->id ||
-                             a.furniture->shape != b.furniture->shape ) ) { return false; }
+                             a.furniture->shape != b.furniture->shape ||
+                             a.furniture_turns != b.furniture_turns ) ) { return false; }
         if( a.stairs && std::tie( a.stairs->rows, a.stairs->width, a.stairs->south, a.stairs->east ) !=
             std::tie( b.stairs->rows, b.stairs->width, b.stairs->south, b.stairs->east ) ) { return false; }
         return a.ground_fields.size() == b.ground_fields.size() &&
@@ -521,7 +525,7 @@ terrain_kind classify( const std::string &id )
     }
     if( id.compare( 0, 12, "t_chainfence" ) == 0 ||
         id.compare( 0, 19, "t_chickenwire_fence" ) == 0 ||
-        id == "t_fence" || id == "t_privacy_fence" ||
+        id == "t_fence" || id == "t_privacy_fence" || is_wood_fence_gate( id ) ||
         id == "t_fence_post" || id == "t_screened_porch_wall" ||
         id == "t_concrete_railing" || id == "t_railing" ||
         id == "t_metal_railing" || id == "t_fence_metal" ||
@@ -630,6 +634,9 @@ sprite describe_creature( const Creature &critter, const avatar &you, const map 
             image.height = 1.8f;
         } else {
             image.id = mon->type->id.str();
+            if( const float height = fitted_monster_height( image.id ); height > 0.f ) {
+                image.height = height;
+            }
             // Monster overlays are effect markers, rendered as separate badges.
             // Their oversized transparent canvases must not resize the body.
             // Only mark genuinely aggressive monsters with current native LOS.
@@ -903,6 +910,18 @@ std::vector<fp3d_furniture::part> fence_parts( const std::array<bool, 4> &neighb
     return result;
 }
 
+float fitted_monster_height( std::string_view id )
+{
+    if( id == "mon_zombie_winged" ) {
+        return 1.8f;
+    }
+    if( id == "mon_mi_go" || id == "mon_mi_go_guard" || id == "mon_mi_go_scout" ||
+        id == "mon_mi_go_slaver" || id == "mon_mi_go_surgeon" ) {
+        return 2.02f;
+    }
+    return 0.f;
+}
+
 bool fence_connects( const std::string &a, const std::string &b )
 {
     if( a == b ) {
@@ -912,8 +931,9 @@ bool fence_connects( const std::string &a, const std::string &b )
         return id.compare( 0, prefix.size(), prefix ) == 0;
     };
     const auto chain = [&]( const std::string &id ) {
-        return starts( id, "t_chainfence" ) ||
-               starts( id, "t_chickenwire_fence" ) || is_chain_gate( id );
+        return starts( id, "t_chainfence" ) || starts( id, "t_chickenwire_fence" ) ||
+               id == "t_screened_porch_wall" || id == "t_quietfarm_border_fence" ||
+               id == "t_vitrified_chickenwire_fence" || is_chain_gate( id );
     };
     const auto steel = []( const std::string &id ) {
         return id == "t_fence_metal" || id == "t_metal_railing" || is_metal_gate( id );
@@ -921,16 +941,38 @@ bool fence_connects( const std::string &a, const std::string &b )
     const auto picket = []( const std::string &id ) {
         return id == "t_fence" || is_picket_gate( id );
     };
+    const auto wire = []( const std::string &id ) {
+        return id == "t_fence_wire" || id == "t_fence_barbed" || id == "t_fence_post";
+    };
+    const auto splitrail = [&]( const std::string &id ) {
+        return starts( id, "t_splitrail_fence" ) || id == "t_wattle_fence";
+    };
     return ( chain( a ) && chain( b ) ) ||
            ( picket( a ) && picket( b ) ) ||
            ( steel( a ) && steel( b ) ) ||
+           ( wire( a ) && wire( b ) ) ||
+           ( splitrail( a ) && splitrail( b ) ) ||
+           ( starts( a, "t_privacy_fence" ) && starts( b, "t_privacy_fence" ) ) ||
            ( starts( a, "t_guardrail" ) && starts( b, "t_guardrail" ) );
+}
+
+bool is_connected_fence_prop( const std::string &id )
+{
+    const auto *prop = fp3d_furniture::world_prop( id );
+    if( !prop ) {
+        return false;
+    }
+    using fp3d_furniture::kind;
+    return prop->shape == kind::prop_wire || prop->shape == kind::prop_barbed ||
+           prop->shape == kind::prop_ropefence || prop->shape == kind::prop_railfence ||
+           ( prop->shape == kind::prop_chainmesh && id != "t_retractable_gate_l" );
 }
 
 bool is_chain_gate( const std::string &id )
 {
     return id == "t_chaingate_c" || id == "t_chaingate_o" || id == "t_chaingate_l" ||
-           id == "t_chickenwire_gate_c" || id == "t_chickenwire_gate_o";
+           id == "t_chickenwire_gate_c" || id == "t_chickenwire_gate_o" ||
+           id == "t_quietfarm_border_fence_closed" || id == "t_quietfarm_border_fence_open";
 }
 
 std::vector<fp3d_furniture::part> glass_barrier_parts( bool railing,
@@ -980,7 +1022,7 @@ std::vector<fp3d_furniture::part> chain_gate_parts( const std::string &id, bool 
     }
     using part = fp3d_furniture::part;
     constexpr float top = 2.02f;
-    const bool opened = id == "t_chaingate_o" || id == "t_chickenwire_gate_o";
+    const bool opened = fence_gate_open( id );
     // The two boundary posts remain fixed while the door leaf pivots around
     // its left hinge. No full-cell slab or invisible panel for open doors.
     std::vector<part> frame{
@@ -1029,6 +1071,43 @@ std::vector<fp3d_furniture::part> chain_gate_parts( const std::string &id, bool 
 std::vector<fp3d_furniture::part> terrain_model_parts( const std::string &id,
         const std::array<bool, 4> &neighbours, float inward )
 {
+    if( is_connected_fence_prop( id ) ) {
+        const auto shape = fp3d_furniture::world_prop( id )->shape;
+        const auto &pieces = fp3d_furniture::parts( shape );
+        auto post = pieces.front();
+        post.x = 0;
+        std::vector<fp3d_furniture::part> result{ post };
+        auto links = neighbours;
+        if( std::none_of( links.begin(), links.end(), []( bool linked ) { return linked; } ) ) {
+            links[1] = links[3] = true;
+        }
+        const bool mesh = shape == fp3d_furniture::kind::prop_chainmesh;
+        const size_t last = mesh ? 4 : pieces.size();
+        for( size_t dir = 0; dir < links.size(); ++dir ) {
+            if( !links[dir] ) {
+                continue;
+            }
+            const unsigned turn = ( dir + 3 ) % 4;
+            for( size_t i = 2; i < last; ++i ) {
+                auto piece = pieces[i];
+                // Keep the half of the native kit extending from the shared post.
+                if( piece.x < 0 ) {
+                    continue;
+                }
+                if( piece.width == 1.f ) {
+                    piece.x = .25f;
+                    piece.width = .50f;
+                }
+                result.push_back( fp3d_furniture::rotated( piece, turn ) );
+            }
+            if( mesh ) {
+                // This span is rendered as lattice and also supplies its picking bounds.
+                result.push_back( fp3d_furniture::rotated( { .25f, 0, .50f, .025f, .13f, 1.91f,
+                                  false, true }, turn ) );
+            }
+        }
+        return result;
+    }
     using part = fp3d_furniture::part;
     if( is_prison_barrier( id ) ) {
         constexpr float height = fp3d_camera::floor_height;
@@ -1067,6 +1146,41 @@ std::vector<fp3d_furniture::part> terrain_model_parts( const std::string &id,
             }
         }
         return geometry;
+    }
+    if( is_wood_fence_gate( id ) ) {
+        const bool privacy = id.compare( 0, 9, "t_privacy" ) == 0;
+        const float height = privacy ? 2.16f : 1.03f;
+        const bool open = id.back() == 'o';
+        std::vector<part> parts{
+            { -.45f, 0, .10f, .11f, 0, height },
+            { .45f, 0, .10f, .11f, 0, height }
+        };
+        if( privacy ) {
+            for( int plank = 0; plank < 7; ++plank ) {
+                parts.push_back( { ( plank - 3 ) * .114f, 0, .112f, .077f, .04f, height - .03f } );
+            }
+            for( const float y : { .46f, 1.55f } ) {
+                parts.push_back( { 0, 0, .83f, .095f, y, y + .10f } );
+            }
+        } else {
+            for( const float y : { .31f, .77f } ) {
+                parts.push_back( { 0, 0, .83f, .092f, y, y + .105f } );
+            }
+            for( const float x : { -.35f, .35f } ) {
+                parts.push_back( { x, 0, .07f, .08f, .22f, .98f } );
+            }
+        }
+        if( open ) {
+            for( size_t i = 2; i < parts.size(); ++i ) {
+                parts[i] = swing_door_part( parts[i], inward > 0.f ? 1.f : -1.f );
+            }
+        }
+        if( !chain_gate_along_x( neighbours ) ) {
+            for( auto &piece : parts ) {
+                piece = fp3d_furniture::rotated( piece, 1 );
+            }
+        }
+        return parts;
     }
     if( is_picket_gate( id ) ) {
         const bool open = id == "t_fencegate_o";
@@ -1224,10 +1338,9 @@ std::vector<fp3d_furniture::part> terrain_model_parts( const std::string &id,
         if( privacy ) {
             // Full-height planks and their horizontal backing strips.
             for( int n = 0; n < 4; ++n ) {
-                const float at = sign * ( .075f + n * .115f );
+                const float at = sign * ( n == 3 ? .445f : .075f + n * .115f );
                 out.push_back( { east_west ? at : 0.f, east_west ? 0.f : at,
-                                 east_west ? .110f : .085f,
-                                 east_west ? .085f : .110f,
+                                 east_west ? .110f : .085f, east_west ? .085f : .110f,
                                  .04f, height - .03f } );
             }
             out.push_back( { x, z, along_x, along_z, .46f, .56f } );
@@ -2031,6 +2144,8 @@ static scene_snapshot capture_impl( avatar &you, const map &here, int above, int
                     item.kind = role::wheel;
                 } else if( info.has_flag( VPFLAG_ROOF ) ) {
                     item.kind = role::roof;
+                } else if( info.has_flag( "CURTAIN" ) || item.id == "wing_mirror" ) {
+                    item.kind = role::other;
                 } else if( info.has_flag( "DOOR" ) || info.has_flag( VPFLAG_OPENABLE ) ) {
                     // Opening tailgates and hatches are still movable doors.
                     item.kind = role::door;
@@ -2048,7 +2163,7 @@ static scene_snapshot capture_impl( avatar &you, const map &here, int above, int
                     item.kind = role::seat;
                 } else if( info.has_flag( VPFLAG_ENGINE ) ) {
                     item.kind = role::engine;
-                } else if( info.has_flag( "CONE_LIGHT" ) ||
+                } else if( ( part.is_light() && !name_has( "dashboard" ) ) ||
                            name_has( "headlight" ) || name_has( "taillight" ) ||
                            name_has( "brakelight" ) || name_has( "turn_signal" ) ) {
                     item.kind = role::light;
@@ -2254,6 +2369,7 @@ static scene_snapshot capture_impl( avatar &you, const map &here, int above, int
                             base.vegetation_height = height;
                         }
                         base.furniture = furniture_model( furn );
+                        if( base.furniture ) { base.furniture_turns = here.furniture_turns( p ); }
                     }
                     const cell &base = entry.first->second;
                     const auto *projected_furniture = &base.furniture;
@@ -2326,6 +2442,7 @@ static scene_snapshot capture_impl( avatar &you, const map &here, int above, int
                             old->over_avatar_region == region_column && old->appliance == *appliance &&
                             old->goes_up == base.goes_up && old->goes_down == base.goes_down &&
                             old->is_ramp == base.is_ramp && old->ramp_delta == base.ramp_delta &&
+                            old->furniture_turns == base.furniture_turns &&
                             bool( old->furniture ) == bool( *projected_furniture ) &&
                             ( !*projected_furniture || ( old->furniture->id == ( *projected_furniture )->id &&
                                                         old->furniture->shape == ( *projected_furniture )->shape ) ) &&
@@ -2678,6 +2795,7 @@ static scene_snapshot capture_impl( avatar &you, const map &here, int above, int
                         }
                     }
                     tile.furniture = furniture_model( furniture );
+                    if( tile.furniture && visible ) { tile.furniture_turns = here.furniture_turns( p ); }
                     if( !tile.furniture ) {
                         const auto part = here.veh_at( p ).part_with_feature( VPFLAG_APPLIANCE, false );
                         if( part ) {
@@ -2801,9 +2919,30 @@ static scene_snapshot capture_impl( avatar &you, const map &here, int above, int
         }
     }
     const bool retained_overhead_mask = cut_overhead && result.geometry_generation;
-    // Native 2D gutter connections: south/east/west/north bits.
     for( auto &tile : result.cells ) {
+        if( tile.kind == terrain_kind::wall &&
+            ( tile.terrain == "t_wall_wood" || tile.terrain.compare( 0, 12, "t_wall_wood_" ) == 0 ||
+              tile.terrain == "t_wall_log" || tile.terrain.compare( 0, 11, "t_wall_log_" ) == 0 ||
+              tile.terrain.compare( 0, 12, "t_wood_wall_" ) == 0 ) ) {
+            const auto old_art = tile.wood_wall_tile;
+            if( ( retained_overhead_mask || tile.known == knowledge::visible ) &&
+                here.inbounds( here.get_bub( tile.position ) ) ) {
+                const auto p = here.get_bub( tile.position );
+                const ter_t &definition = ter_str_id( tile.terrain ).obj();
+                cata_tiles::get_rotation_and_subtile(
+                    here.get_known_connections( p, definition.connect_to_groups ),
+                    here.get_known_rotates_to( p, definition.rotate_to_groups, {} ),
+                    tile.wood_wall_tile.second, tile.wood_wall_tile.first );
+            } else {
+                const auto &memory = memorized.at( tile.position );
+                tile.wood_wall_tile = memory.get_ter_id() == tile.terrain ?
+                                      std::make_pair( memory.get_ter_subtile(), memory.get_ter_rotation() ) :
+                                      std::make_pair( -1, 0 );
+            }
+            if( tile.wood_wall_tile != old_art ) { result.geometry_generation = 0; }
+        }
         if( tile.terrain != "t_gutter" && tile.terrain != "t_gutter_drop" ) { continue; }
+        // Native 2D gutter connections: south/east/west/north bits.
         const auto p = here.get_bub( tile.position );
         const std::array<tripoint_rel_ms, 4> dirs{ tripoint_rel_ms::south,
             tripoint_rel_ms::east, tripoint_rel_ms::west, tripoint_rel_ms::north };

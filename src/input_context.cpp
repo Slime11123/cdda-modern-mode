@@ -471,9 +471,12 @@ const std::string &input_context::handle_input( const int timeout )
 
 #if defined(ENABLE_FP3D)
         const bool fp3d_world = !nonblocking && ( category == "DEFAULTMODE" || category == "FP3D_BUILD" ) && fp3d_compositor::captures_game_input();
-        const bool fp3d_idle = !nonblocking && category == "DEFAULTMODE" && fp3d_compositor::turn_based();
+        const bool modern_tiles = !nonblocking && category == "DEFAULTMODE" &&
+                                  fp3d_compositor::modern_2d_input();
+        const bool fp3d_idle = !nonblocking && category == "DEFAULTMODE" &&
+                               ( fp3d_compositor::turn_based() || modern_tiles );
         inp_mngr.set_timeout( fp3d_idle ? 16 : timeout >= 0 ? timeout : old_timeout );
-        if( fp3d_world ) {
+        if( fp3d_world || modern_tiles ) {
             // The overhead camera consumes its own right-click and hands the world
             // dispatcher one plain secondary select, which opens the same dropdown
             // modern 2D uses on the picked tile.
@@ -494,6 +497,13 @@ const std::string &input_context::handle_input( const int timeout )
 #endif
         next_action = inp_mngr.get_input_event( preferred_keyboard_mode );
 #if defined(ENABLE_FP3D)
+        if( !nonblocking && category == "DEFAULTMODE" ) {
+            if( const auto hud = fp3d_compositor::pending_hud_input(); !hud.empty() ) {
+                next_action.text = hud;
+                result = &next_action.text;
+                break;
+            }
+        }
         // SDL consumes the physical right-click while polling. Dispatch it
         // before handling timeouts or another event from the same poll batch.
         if( !nonblocking && category == "DEFAULTMODE" &&
@@ -507,7 +517,7 @@ const std::string &input_context::handle_input( const int timeout )
         }
 #endif
 #if defined(ENABLE_FP3D)
-        if( !nonblocking && category == "DEFAULTMODE" && fp3d_compositor::turn_based() && next_action.type == input_event_t::timeout ) {
+        if( fp3d_idle && next_action.type == input_event_t::timeout ) {
             continue; // Display/input polling never submits a native wait action.
         }
 #endif

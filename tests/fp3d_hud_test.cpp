@@ -20,6 +20,7 @@
 #include "output.h"
 #include "options.h"
 #include "options_helpers.h"
+#include "player_activity.h"
 #include "fp3d_entry.h"
 #include "fp3d_snapshot.h"
 #include "fp3d_targeting.h"
@@ -28,6 +29,30 @@
 #include "player_helpers.h"
 #include "rng.h"
 #include "translations.h"
+
+TEST_CASE( "fp3d_activity_hud_uses_native_moves_and_unknown_wait_duration", "[fp3d][activity_hud]" )
+{
+    avatar &you = get_avatar();
+    map &here = get_map();
+    clear_avatar();
+    on_out_of_scope reset( [&]() { you.activity = player_activity(); } );
+    CHECK_FALSE( fp3d_hud::activity_status( you, here ) );
+
+    you.activity = player_activity( activity_id( "ACT_WAIT" ), to_moves<int>( 5_minutes ) );
+    you.activity.moves_left = to_moves<int>( 3_minutes );
+    const auto timed = fp3d_hud::activity_status( you, here );
+    REQUIRE( timed );
+    REQUIRE( timed->progress );
+    CHECK( *timed->progress == Approx( .4f ) );
+    CHECK( timed->remaining == to_string_clipped( 3_minutes ) );
+    CHECK( timed->can_cancel );
+
+    you.activity = player_activity( activity_id( "ACT_WAIT_WEATHER" ), to_moves<int>( 5_minutes ) );
+    const auto conditional = fp3d_hud::activity_status( you, here );
+    REQUIRE( conditional );
+    CHECK_FALSE( conditional->progress );
+    CHECK( conditional->remaining.empty() );
+}
 
 TEST_CASE( "fp3d_hud_log_uses_available_rows_and_preserves_long_messages", "[fp3d][hud]" )
 {

@@ -5039,6 +5039,11 @@ void submap::store( JsonOut &jsout ) const
             jsout.write( it );
         }
         jsout.end_array();
+        if( elem.second.furniture_turns ) {
+            jsout.start_object();
+            jsout.member( "furniture_turns", elem.second.furniture_turns );
+            jsout.end_object();
+        }
     }
     jsout.end_array();
 
@@ -5346,6 +5351,10 @@ void submap::load( const JsonValue &jv, const std::string &member_name, int vers
                 item tmp;
                 tmp.deserialize( component_json );
                 pc.components.push_back( tmp );
+            }
+            if( partial_constructions_json.has_more() && partial_constructions_json.test_object() ) {
+                const int turns = partial_constructions_json.next_object().get_int( "furniture_turns", 0 );
+                pc.furniture_turns = turns >= 1 && turns <= 3 ? turns : 0;
             }
             partial_constructions[pt] = pc;
         }

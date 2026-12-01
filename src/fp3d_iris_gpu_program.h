@@ -95,12 +95,16 @@ class program_samplers
                 }
                 const auto options = sampling.find( entry.name );
                 const bool linear = comparison || ( options != sampling.end() && options->second.linear );
+                const bool linear_minification = !linear && options != sampling.end() &&
+                                                 options->second.linear_minification;
                 const bool repeat = options != sampling.end() && options->second.repeat;
                 const bool mipmapped = options != sampling.end() && options->second.mipmapped;
-                auto *&sampler = samplers_[mipmapped * 8 + comparison * 4 + linear * 2 + repeat];
+                auto *&sampler = samplers_[linear_minification * 16 + mipmapped * 8 + comparison * 4 +
+                                          linear * 2 + repeat];
                 if( !sampler ) {
                     SDL_GPUSamplerCreateInfo info{};
-                    info.min_filter = info.mag_filter = linear ? SDL_GPU_FILTER_LINEAR : SDL_GPU_FILTER_NEAREST;
+                    info.min_filter = linear || linear_minification ? SDL_GPU_FILTER_LINEAR : SDL_GPU_FILTER_NEAREST;
+                    info.mag_filter = linear ? SDL_GPU_FILTER_LINEAR : SDL_GPU_FILTER_NEAREST;
                     info.address_mode_u = info.address_mode_v = info.address_mode_w =
                                               repeat ? SDL_GPU_SAMPLERADDRESSMODE_REPEAT :
                                               SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
@@ -109,6 +113,10 @@ class program_samplers
                     if( mipmapped ) {
                         info.mipmap_mode = SDL_GPU_SAMPLERMIPMAPMODE_LINEAR;
                         info.max_lod = std::numeric_limits<float>::max();
+                    } else if( linear_minification ) {
+                        // A zero LOD clamp makes D3D12 choose magnification
+                        // even when sampling a footprint larger than one texel.
+                        info.max_lod = 1.f;
                     }
                     sampler = SDL_CreateGPUSampler( device_, &info );
                     if( !sampler ) {
@@ -122,7 +130,7 @@ class program_samplers
 
     private:
         SDL_GPUDevice *device_;
-        std::array<SDL_GPUSampler *, 16> samplers_{};
+        std::array<SDL_GPUSampler *, 32> samplers_{};
 };
 
 // Owns SDL resources shared by every frame that uses this compiled program.

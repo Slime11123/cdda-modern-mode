@@ -29,6 +29,10 @@
 #include "translations.h"
 #include "ui_manager.h"
 
+#if defined(TILES) && defined(ENABLE_FP3D)
+#include "fp3d_survival_guide.h"
+#endif
+
 help &get_help()
 {
     static help single_instance;
@@ -68,7 +72,7 @@ void help::load_object( const JsonObject &jo, const std::string &src )
     translation name;
     jo.read( "name", name );
     const int modified_order = jo.get_int( "order" ) + current_order_start;
-    if( !help_texts.try_emplace( modified_order, std::make_pair( name, messages ) ).second ) {
+    if( !help_texts.try_emplace( modified_order, chapter_data{ src, std::move( name ), std::move( messages ) } ).second ) {
         jo.throw_error_at( "order", "\"order\" must be unique (per src)" );
     }
 }
@@ -126,7 +130,7 @@ std::map<int, inclusive_rectangle<point>> help::draw_menu( const catacurses::win
                                  selected == text.first ? hilite( c_light_blue ) : c_light_blue );
             cat_name += ": ";
         }
-        cat_name += text.second.first.translated();
+        cat_name += text.second.name.translated();
         const int cat_width = utf8_width( remove_color_tags( cat_name ) );
         if( i < half_size ) {
             second_column = std::max( second_column, cat_width + 4 );
@@ -160,7 +164,51 @@ std::string help::get_note_colors()
     return text;
 }
 
-void help::display_help() const
+std::string help::format_message( std::string text )
+{
+    if( text == "<DRAW_NOTE_COLORS>" ) {
+        return get_note_colors();
+    }
+    if( text == "<HELP_DRAW_DIRECTIONS>" ) {
+        return get_dir_grid();
+    }
+
+    size_t position = 0;
+    while( ( position = text.find( "<press_", position ) ) != std::string::npos ) {
+        const size_t end = text.find( '>', position );
+        if( end == std::string::npos ) {
+            break;
+        }
+        const std::string action = text.substr( position + 7, end - position - 7 );
+        const size_t separator = action.find( ':' );
+        const std::string keys = separator == std::string::npos ?
+                                 press_x( look_up_action( action ), "", "", _( "Unbound" ) ) :
+                                 input_context( action.substr( 0, separator ), keyboard_mode::keycode )
+                                 .press_x( action.substr( separator + 1 ), "", "", _( "Unbound" ) );
+        const std::string replacement = colorize( keys, c_light_blue );
+        text.replace( position, end - position + 1, replacement );
+        position += replacement.size();
+    }
+    return text;
+}
+
+#if defined(TILES) && defined(ENABLE_FP3D)
+void help::display_help( bool first_visit ) const
+{
+    std::vector<survival_guide::chapter> chapters;
+    chapters.reserve( help_texts.size() );
+    for( const auto &[order, entry] : help_texts ) {
+        auto &chapter = chapters.emplace_back();
+        chapter.core_order = entry.src == "core" ? order : -1;
+        chapter.title = entry.name.translated();
+        for( const translation &line : entry.messages ) {
+            chapter.body.push_back( format_message( line.translated() ) );
+        }
+    }
+    survival_guide::show( std::move( chapters ), first_visit );
+}
+#else
+void help::display_help( bool ) const
 {
     catacurses::window w_help_border;
     catacurses::window w_help;
@@ -238,33 +286,10 @@ void help::display_help() const
             }
             if( input == hotkey_entry.second ) {
                 std::vector<std::string> i18n_help_texts;
-                i18n_help_texts.reserve( help_text_it->second.second.size() );
-                std::transform( help_text_it->second.second.begin(), help_text_it->second.second.end(),
+                i18n_help_texts.reserve( help_text_it->second.messages.size() );
+                std::transform( help_text_it->second.messages.begin(), help_text_it->second.messages.end(),
                 std::back_inserter( i18n_help_texts ), [&]( const translation & line ) {
-                    std::string line_proc = line.translated();
-                    if( line_proc == "<DRAW_NOTE_COLORS>" ) {
-                        line_proc = get_note_colors();
-                    } else if( line_proc == "<HELP_DRAW_DIRECTIONS>" ) {
-                        line_proc = get_dir_grid();
-                    }
-                    size_t pos = line_proc.find( "<press_", 0, 7 );
-                    while( pos != std::string::npos ) {
-                        size_t pos2 = line_proc.find( ">", pos, 1 );
-
-                        std::string action = line_proc.substr( pos + 7, pos2 - pos - 7 );
-                        std::string replace = "<color_light_blue>" +
-                                              press_x( look_up_action( action ), "", "" ) + "</color>";
-
-                        if( replace.empty() ) {
-                            debugmsg( "Help json: Unknown action: %s", action );
-                        } else {
-                            line_proc = string_replace(
-                                            line_proc, "<press_" + std::move( action ) + ">", replace );
-                        }
-
-                        pos = line_proc.find( "<press_", pos2, 7 );
-                    }
-                    return line_proc;
+                    return format_message( line.translated() );
                 } );
 
                 if( !i18n_help_texts.empty() ) {
@@ -291,6 +316,8 @@ void help::display_help() const
         }
     } while( action != "QUIT" );
 }
+
+#endif
 
 std::string get_hint()
 {

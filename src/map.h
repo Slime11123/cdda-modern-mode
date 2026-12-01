@@ -1410,6 +1410,8 @@ class map
         }
 
         // Partial construction functions
+        unsigned furniture_turns( const tripoint_bub_ms &p ) const;
+        void set_furniture_turns( const tripoint_bub_ms &p, unsigned turns );
         void partial_con_set( const tripoint_bub_ms &p, const partial_con &con );
         void partial_con_remove( const tripoint_bub_ms &p );
         partial_con *partial_con_at( const tripoint_bub_ms &p );

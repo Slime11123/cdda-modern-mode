@@ -12,6 +12,7 @@
 #include "avatar.h"
 #include "calendar.h"
 #include "cata_catch.h"
+#include "cata_imgui.h"
 #include "cata_scope_helpers.h"
 #include "cata_tiles.h"
 #include "sdl_geometry.h"
@@ -23,6 +24,7 @@
 #include "fp3d_shaderpacks.h"
 #include "fp3d_interaction.h"
 #include "fp3d_map.h"
+#include "fp3d_quick_menu.h"
 #include "game.h"
 #include "item.h"
 #include "item_location.h"
@@ -191,6 +193,18 @@ TEST_CASE( "fp3d_open_structure_live_gpu_continuous_wheel",
     fp3d_compositor::set_viewport( 0, 0, 800, 600, 800, 600 );
     auto opaque_scene = fp3d_snapshot::capture_camera( you, here, fp3d_snapshot::render_above,
                         fp3d_snapshot::render_below, true );
+    auto &vehicle = opaque_scene.vehicles.emplace_back();
+    vehicle.origin = opaque_scene.origin + tripoint_rel_ms::above;
+    for( const auto &id : { "controls", "windshield", "wheel" } ) {
+        auto &part = vehicle.parts.emplace_back();
+        part.id = id;
+        part.native_position = vehicle.origin;
+        if( part.id == "windshield" ) {
+            part.kind = fp3d_vehicle::role::window;
+        } else if( part.id == "wheel" ) {
+            part.kind = fp3d_vehicle::role::wheel;
+        }
+    }
     fp3d_compositor::publish( opaque_scene );
     int selected = 0;
     for( auto &cell : opaque_scene.cells ) {
@@ -206,6 +220,17 @@ TEST_CASE( "fp3d_open_structure_live_gpu_continuous_wheel",
         fp3d_compositor::gpu_world_qa_after_present( SDL_RenderPresent( renderer.get() ) );
         REQUIRE( SDL_WaitForGPUIdle( SDL_GetGPURendererDevice( renderer.get() ) ) );
     };
+    if( pack != "off" && std::getenv( "CATA_IRIS_COMPILER" ) ) {
+        for( int attempt = 0; attempt < 500 && !fp3d_shaderpacks::iris_gpu_frame_active(); ++attempt ) {
+            draw();
+            if( fp3d_shaderpacks::loading_progress().phase == fp3d_shaderpacks::iris_load_phase::failed ) {
+                break;
+            }
+            SDL_Delay( 50 );
+        }
+        INFO( fp3d_shaderpacks::loading_progress().error );
+        REQUIRE( fp3d_shaderpacks::iris_gpu_frame_active() );
+    }
     const auto center_pixels = [&]() {
         auto image = fp3d_compositor::copy_view();
         REQUIRE( image );
@@ -305,6 +330,92 @@ TEST_CASE( "fp3d_open_structure_live_gpu_continuous_wheel",
     REQUIRE( SDL_SetRenderTarget( renderer.get(), nullptr ) );
     CHECK( you.get_moves() == moves );
     CHECK( calendar::turn == turn );
+}
+
+TEST_CASE( "fp3d_context_dropdown_preserves_world_brightness", "[.fp3d_context_brightness]" )
+{
+    const bool three_d = GENERATE( false, true );
+    CAPTURE( three_d );
+    REQUIRE( SDL_InitSubSystem( SDL_INIT_VIDEO ) );
+    on_out_of_scope quit_video( []() { SDL_QuitSubSystem( SDL_INIT_VIDEO ); } );
+    SDL_Window_Ptr window( SDL_CreateWindow( "Context brightness regression", 800, 600,
+                           SDL_WINDOW_HIDDEN ) );
+    REQUIRE( window );
+    SDL_SetHintWithPriority( SDL_HINT_GPU_DRIVER, "direct3d12", SDL_HINT_OVERRIDE );
+    SDL_Renderer_Ptr renderer( SDL_CreateRenderer( window.get(), "gpu" ) );
+    REQUIRE( renderer );
+    GeometryRenderer_Ptr geometry = std::make_unique<DefaultGeometryRenderer>();
+    cataimgui::client ui( renderer, window, geometry );
+    tileset_cache cache;
+    restore_on_out_of_scope restore_tiles( tilecontext );
+    tilecontext = std::make_shared<cata_tiles>( renderer, geometry, cache );
+    tilecontext->load_tileset( "UltimateCataclysm", false, false, false );
+    fp3d_compositor::attach( renderer.get(), window.get() );
+    on_out_of_scope cleanup( []() { fp3d_compositor::release(); } );
+    fp3d_compositor::apply_modes( three_d, true );
+    if( three_d ) { fp3d_compositor::restore_view_mode( "overhead" ); }
+    fp3d_compositor::set_input_context( "DEFAULTMODE" );
+    fp3d_compositor::set_viewport( 0, 0, 800, 600, 800, 600 );
+
+    SDL_Texture_Ptr base( SDL_CreateTexture( renderer.get(), SDL_PIXELFORMAT_ARGB8888,
+                          SDL_TEXTUREACCESS_TARGET, 800, 600 ) );
+    REQUIRE( base );
+    REQUIRE( SDL_SetRenderTarget( renderer.get(), base.get() ) );
+    REQUIRE( SDL_SetRenderDrawColor( renderer.get(), 22, 29, 31, 255 ) );
+    REQUIRE( SDL_RenderClear( renderer.get() ) );
+    REQUIRE( SDL_SetRenderTarget( renderer.get(), nullptr ) );
+    if( three_d ) {
+        clear_avatar();
+        clear_map();
+        set_time_to_day();
+        avatar &you = get_avatar();
+        map &here = get_map();
+        you.setpos( here, tripoint_bub_ms( 65, 65, 0 ) );
+        fp3d_snapshot::prepare_view( you, here );
+        fp3d_compositor::publish_camera( you, here, true );
+    }
+    const auto compose = [&]() {
+        REQUIRE( SDL_RenderTexture( renderer.get(), base.get(), nullptr, nullptr ) );
+        fp3d_compositor::compose();
+        ui.present_overlay();
+    };
+    for( int i = 0; i < 5; ++i ) {
+        compose();
+        fp3d_compositor::gpu_world_qa_after_present( SDL_RenderPresent( renderer.get() ) );
+        REQUIRE( SDL_WaitForGPUIdle( SDL_GetGPURendererDevice( renderer.get() ) ) );
+    }
+    const auto pixel_at = [&]( int x, int y ) {
+        const SDL_Rect sample{ x, y, 1, 1 };
+        Uint32 pixel = 0;
+        REQUIRE( ReadRenderPixels( renderer.get(), &sample, SDL_PIXELFORMAT_RGBA8888,
+                                   &pixel, sizeof( pixel ) ) == 0 );
+        return pixel;
+    };
+    compose();
+    const Uint32 before = pixel_at( 400, 340 );
+    const Uint32 under_popup = pixel_at( 170, 137 );
+    if( three_d ) { REQUIRE( before != 0x161d1fff ); }
+    fp3d_compositor::set_input_context( "MODERN_2D_CONTEXT" );
+    CHECK( fp3d_compositor::context_dropdown_open() );
+    CHECK_FALSE( fp3d_compositor::captures_game_input() );
+    auto popup = fp3d_quick_menu::create_dropdown( {
+        { "Test", "Context action", ACTION_EXAMINE, nullptr }
+    }, point( 100, 100 ) );
+    for( int frame = 0; frame < 3; ++frame ) {
+        REQUIRE( SDL_SetRenderTarget( renderer.get(), base.get() ) );
+        ui.new_frame();
+        popup->draw();
+        ui.end_frame();
+        REQUIRE( SDL_SetRenderTarget( renderer.get(), nullptr ) );
+        compose();
+        CHECK( pixel_at( 400, 340 ) == before );
+    }
+    CHECK( pixel_at( 170, 137 ) != under_popup );
+    popup.reset();
+    fp3d_compositor::set_input_context( "DEFAULTMODE" );
+    compose();
+    CHECK( pixel_at( 400, 340 ) == before );
+    CHECK( pixel_at( 170, 137 ) == under_popup );
 }
 
 // Explicit opt-in: briefly opens a dedicated SDL3 window, without a player save.

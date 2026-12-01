@@ -18,6 +18,7 @@
 #include "flag.h"
 #include "magic_enchantment.h"
 #include "gun_mode.h"
+#include "iexamine.h"
 #include "item.h"
 #include "item_location.h"
 #include "json.h"
@@ -39,6 +40,7 @@ namespace
 {
 std::optional<request> arrived_2d_action;
 std::optional<action_id> pending_direction_action;
+bool matches_target( const fp3d_targeting::target &target, const avatar &you, const map &here );
 
 enum class pipe_end { none, bottom, roof };
 
@@ -70,10 +72,14 @@ class approach_activity : public activity_actor
         weak_ptr_fast<monster> creature;
         int saved_monster = -1;
         std::optional<tripoint_abs_ms> vehicle_origin;
+        int vehicle_part = -1;
+        std::string vehicle_part_id;
+        point vehicle_mount;
 
         approach_activity() = default;
         approach_activity( const fp3d_quick_menu::entry &choice, const tripoint_bub_ms &p,
-                           const tripoint_bub_ms &destination, map &here ) :
+                           const tripoint_bub_ms &destination, map &here,
+                           const fp3d_targeting::target *picked ) :
             action( action_ident( choice.action ) ), command( choice.command ? choice.command : "" ),
             target( here.get_abs( p ) ), arrival( here.get_abs( destination ) ),
             terrain( here.ter( p ).id() ), furniture( here.furn( p ).id() ) {
@@ -86,6 +92,11 @@ class approach_activity : public activity_actor
             }
             if( const auto vp = here.veh_at( p ) ) {
                 vehicle_origin = vp->vehicle().pos_abs();
+            }
+            if( picked && picked->type == fp3d_targeting::kind::vehicle ) {
+                vehicle_part = picked->vehicle_part;
+                vehicle_part_id = picked->id;
+                vehicle_mount = point( picked->vehicle_mount_x, picked->vehicle_mount_y );
             }
         }
         const activity_id &get_type() const override {
@@ -128,9 +139,15 @@ class approach_activity : public activity_actor
             if( vehicle_origin ? !vp || vp->vehicle().pos_abs() != *vehicle_origin : !!vp ) {
                 return;
             }
+            std::optional<fp3d_targeting::target> part;
+            if( vehicle_part >= 0 ) {
+                part = fp3d_targeting::target{ you.pos_abs(), target, fp3d_targeting::kind::vehicle,
+                                              vehicle_part_id, std::nullopt, vehicle_part, vehicle_origin,
+                                              vehicle_mount.x, vehicle_mount.y };
+            }
             const fp3d_quick_menu::entry choice{ "", "", look_up_action( action ),
                                                 command.empty() ? nullptr : command.c_str() };
-            arrived_2d_action = resolve_2d_choice( choice, p, you, here );
+            arrived_2d_action = resolve_2d_choice( choice, p, you, here, part ? &*part : nullptr );
         }
         void do_turn( player_activity &act, Character & ) override {
             act.set_to_null();
@@ -153,6 +170,11 @@ class approach_activity : public activity_actor
                                    get_creature_tracker().temporary_id( *mon ) : saved_monster;
             out.member( "monster_id", monster_id );
             out.member( "vehicle_origin", vehicle_origin );
+            if( vehicle_part >= 0 ) {
+                out.member( "vehicle_part", vehicle_part );
+                out.member( "vehicle_part_id", vehicle_part_id );
+                out.member( "vehicle_mount", vehicle_mount );
+            }
             out.end_object();
         }
 };
@@ -177,6 +199,9 @@ std::unique_ptr<activity_actor> deserialize_2d_interaction( JsonValue &data )
     object.read( "monster_type", result->monster_type );
     object.read( "monster_id", result->saved_monster );
     object.read( "vehicle_origin", result->vehicle_origin );
+    object.read( "vehicle_part", result->vehicle_part );
+    object.read( "vehicle_part_id", result->vehicle_part_id );
+    object.read( "vehicle_mount", result->vehicle_mount );
     return result;
 }
 
@@ -319,14 +344,55 @@ std::string direction_selection_hint()
              " — 准星对准相邻物体，按 E 确认" );
 }
 
-bool valid( const fp3d_targeting::target &target, const avatar &you, const map &here )
+bool context_visible( const tripoint_bub_ms &p, const avatar &you, const map &here )
+{
+    return !you.is_dead_state() && !you.is_blind() && here.inbounds( p ) && p.z() == you.posz() &&
+           ( fp3d_compositor::overhead() ? fp3d_compositor::overhead_tile_visible( here.get_abs( p ) ) :
+             you.sees( here, p ) );
+}
+
+std::optional<fp3d_targeting::target> tile_target( const tripoint_bub_ms &p, const avatar &you,
+        const map &here )
+{
+    if( !context_visible( p, you, here ) ) {
+        return std::nullopt;
+    }
+    using fp3d_targeting::kind;
+    fp3d_targeting::target result{ you.pos_abs(), here.get_abs( p ), kind::terrain, here.ter( p ).id().str() };
+    if( const Creature *critter = get_creature_tracker().creature_at( p );
+        critter && !critter->is_avatar() && !critter->is_dead_state() && you.sees( here, *critter ) ) {
+        result.type = kind::creature;
+        if( const auto *mon = critter->as_monster() ) {
+            result.id = mon->type->id.str();
+        } else if( const auto *person = critter->as_character() ) {
+            result.id = person->male ? "npc_male" : "npc_female";
+        }
+    } else if( const auto part = here.veh_at( p ).part_displayed();
+               part && !part->part().removed && !part->part().is_fake && !part->part().hidden ) {
+        result.type = kind::vehicle;
+        result.id = part->info().id.str();
+        result.vehicle_part = part->part_index();
+        result.vehicle_origin = part->vehicle().pos_abs();
+        result.vehicle_mount_x = part->part().mount.x();
+        result.vehicle_mount_y = part->part().mount.y();
+    } else if( here.has_furn( p ) ) {
+        result.type = kind::furniture;
+        result.id = here.furn( p ).id().str();
+    } else if( here.could_see_items( p, you ) ) {
+        const auto tile = here.maptile_at( p );
+        if( tile.get_item_count() > 0 && tile.get_field().displayed_field_type()->display_items ) {
+            result.type = kind::item;
+            result.id = fp3d_snapshot::item_sprite_id( tile.get_uppermost_item() );
+        }
+    }
+    return result;
+}
+
+namespace
+{
+bool matches_target( const fp3d_targeting::target &target, const avatar &you, const map &here )
 {
     const auto p = here.get_bub( target.position );
-    if( you.is_dead_state() || you.is_blind() || target.origin != you.pos_abs() ||
-        p.z() != you.posz() || !here.inbounds( p ) || square_dist( you.pos_bub( here ), p ) > 1 ||
-        !you.sees( here, p ) ) {
-        return false;
-    }
     if( target.type == fp3d_targeting::kind::vehicle ) {
         // Pure snapshot selection is NOT authority to mutate a vehicle.
         // Resolve it to the SAME live vehicle and SAME mounted component
@@ -351,7 +417,7 @@ bool valid( const fp3d_targeting::target &target, const avatar &you, const map &
     }
     if( target.type == fp3d_targeting::kind::creature ) {
         const auto *critter = get_creature_tracker().creature_at( p );
-        return critter && you.sees( here, *critter );
+        return critter && !critter->is_dead_state() && you.sees( here, *critter );
     }
     if( target.type == fp3d_targeting::kind::item ) {
         if( !here.could_see_items( p, you ) ) {
@@ -369,6 +435,14 @@ bool valid( const fp3d_targeting::target &target, const avatar &you, const map &
         return part && part->info().id.str() == target.id;
     }
     return here.ter( p ).id().str() == target.id;
+}
+}
+
+bool valid( const fp3d_targeting::target &target, const avatar &you, const map &here )
+{
+    const auto p = here.get_bub( target.position );
+    return target.origin == you.pos_abs() && context_visible( p, you, here ) &&
+           square_dist( you.pos_bub( here ), p ) <= 1 && matches_target( target, you, here );
 }
 
 static const char *direction_selection_error( const fp3d_targeting::target &target,
@@ -584,29 +658,37 @@ bool quick_pickup( avatar &you, map &here, const tripoint_bub_ms &p, bool target
 }
 
 std::vector<fp3d_quick_menu::entry> context_2d_entries( const tripoint_bub_ms &p,
-        const avatar &you, const map &here )
+        const avatar &you, const map &here, const fp3d_targeting::target *picked )
 {
-    // The overhead renderer deliberately uses geometric 3D perception rather
-    // than the 2D light/preview mask. Rechecking that mask here discarded menus
-    // for tiles already visible and picked in the actual overhead frame.
-    const bool visible = fp3d_compositor::overhead() ?
-                         fp3d_compositor::overhead_tile_visible( here.get_abs( p ) ) :
-                         you.sees( here, p );
-    if( you.is_dead_state() || you.is_blind() || !here.inbounds( p ) ||
-        p.z() != you.posz() || !visible ) {
+    if( !context_visible( p, you, here ) ||
+        ( picked && ( picked->origin != you.pos_abs() || picked->position != here.get_abs( p ) ||
+                      !matches_target( *picked, you, here ) ) ) ) {
         return {};
     }
     const bool self = p == you.pos_bub( here );
     const auto *critter = get_creature_tracker().creature_at( p );
     const bool creature = critter && !critter->is_avatar() && !critter->is_dead_state() && you.sees( here, *critter );
     const auto *person = creature ? critter->as_npc() : nullptr;
-    const bool opens = here.ter( p ).obj().open || here.furn( p ).obj().open;
-    const bool closes = here.ter( p ).obj().close || here.furn( p ).obj().close;
+    const auto &terrain = here.ter( p ).obj();
+    const auto &furniture = here.furn( p ).obj();
+    const auto vp = here.veh_at( p );
+    const auto door = vp.part_with_feature( VPFLAG_OPENABLE, false );
+    const bool opens = terrain.open || furniture.open || ( door && !door->part().open );
+    const bool closes = terrain.close || furniture.close || ( door && door->part().open );
+    const bool inside = !here.is_outside( you.pos_bub( here ) );
+    const bool inside_only = here.has_flag( ter_furn_flag::TFLAG_OPENCLOSE_INSIDE, p );
+    const auto occupied_vehicle = here.veh_at( you.pos_bub( here ) );
+    const bool outside_vehicle = !vp || !occupied_vehicle ||
+                                 &vp->vehicle() != &occupied_vehicle->vehicle();
+    const auto tile = here.maptile_at( p );
     const bool items = here.could_see_items( p, you ) &&
-                       ( here.maptile_at( p ).get_item_count() > 0 || has_pickup_storage( here, p ) );
+                       ( ( tile.get_item_count() > 0 && tile.get_field().displayed_field_type()->display_items ) ||
+                         has_pickup_storage( here, p ) );
+    const bool can_travel = !self && !creature && ( here.passable( p ) || opens );
     std::vector<fp3d_quick_menu::entry> result{
-        { "前往此处", "沿原版安全路线前往此格，危险或障碍仍会中断移动。", ACTION_NULL,
-          "MODERN_2D_TRAVEL", !self && !creature && ( here.passable( p ) || opens ) },
+        { "前往此处", can_travel ? "沿原版安全路线前往此格。" :
+          self ? "你已经在这里。" : creature ? "这个位置被生物占用。" : "这个地块无法通行。",
+          ACTION_NULL, "MODERN_2D_TRAVEL", can_travel },
     };
     const auto weapon = you.get_wielded_item();
     if( !self && weapon && weapon->is_gun() && !weapon->is_gunmod() ) {
@@ -615,13 +697,26 @@ std::vector<fp3d_quick_menu::entry> context_2d_entries( const tripoint_bub_ms &p
             result.push_back( { "瞄准", "朝此处进入瞄准，射击需要在瞄准界面确认。", ACTION_FIRE, nullptr, true } );
         }
     }
-    if( opens ) { result.push_back( { "打开", "走近并打开这个门窗或容器。", ACTION_OPEN, nullptr } ); }
-    if( closes ) { result.push_back( { "关闭", "走近并关闭这个门窗或容器。", ACTION_CLOSE, nullptr } ); }
+    if( opens && !creature ) {
+        const bool can_open = ( !inside_only || inside ) &&
+                              ( !door || vp->vehicle().next_part_to_open( vp->part_index(), outside_vehicle ) >= 0 );
+        result.push_back( { door ? "打开车门" : "打开", can_open ? "走近并打开目标。" :
+                            "此处无法打开。请检查车门状态或从内侧操作。", ACTION_OPEN, nullptr, can_open } );
+    }
+    if( closes && !creature ) {
+        const bool can_close = !self && ( !inside_only || inside ) &&
+                               ( !door || vp->vehicle().next_part_to_close( vp->part_index(), outside_vehicle ) >= 0 );
+        result.push_back( { door ? "关闭车门" : "关闭", can_close ? "走近并关闭目标。" :
+                            "门口被占用，或需要从内侧操作。", ACTION_CLOSE, nullptr, can_close } );
+    }
     if( can_peek_window( you, here, p ) ) {
         result.push_back( { "窥视窗外", "从闭合的窗帘向外窥视。", ACTION_PEEK, nullptr } );
     }
-    if( items ) { result.push_back( { "拾取物品", "查看并拾取这格物品。", ACTION_PICKUP, nullptr,
-                                     here.accessible_items( p ) } ); }
+    if( items ) {
+        const bool accessible = here.accessible_items( p );
+        result.push_back( { "拾取物品", accessible ? "查看并拾取这格物品。" : "当前无法接触这里的物品。",
+                            ACTION_PICKUP, nullptr, accessible } );
+    }
     bool pulpable = false;
     if( !creature && items && !here.has_flag( ter_furn_flag::TFLAG_SEALED, p ) &&
         here.field_at( p ).displayed_field_type()->display_items ) {
@@ -638,6 +733,9 @@ std::vector<fp3d_quick_menu::entry> context_2d_entries( const tripoint_bub_ms &p
     }
     if( person ) {
         result.push_back( { "交谈", "走近并与点中的人物交谈。", ACTION_CHAT, nullptr } );
+        result.push_back( { person->is_player_ally() ? "人物操作：治疗 / 交易" : "人物操作：检查 / 治疗",
+                            you.is_mounted() ? "请先下坐骑。" : "打开这个人物的原版操作菜单。",
+                            ACTION_EXAMINE, nullptr, !you.is_mounted() } );
         if( npc_orders::can_issue( you, *person, npc_orders::kind::guard ) ) {
             result.push_back( { "原地守卫", "让这个队友守卫当前位置。", ACTION_NULL, "FP3D_GUARD" } );
         }
@@ -648,7 +746,52 @@ std::vector<fp3d_quick_menu::entry> context_2d_entries( const tripoint_bub_ms &p
     if( creature ) {
         result.push_back( { "近战攻击", "走近并攻击点中的目标；非敌对目标仍需确认。", ACTION_NULL, "FP3D_ATTACK" } );
     } else {
-        result.push_back( { "查看 / 搜索", "走近并检查这个地块、家具或车辆。", ACTION_EXAMINE_AND_PICKUP, nullptr } );
+        const map_data_common_t &surface = here.has_furn( p ) ?
+                                           static_cast<const map_data_common_t &>( furniture ) : terrain;
+        const bool examines = !surface.has_examine( iexamine::none ) &&
+                              !surface.has_examine( iexamine::invalid ) && surface.can_examine( p );
+        if( vp ) {
+            const bool appliance = vp->vehicle().is_appliance();
+            const bool controls = vp.avail_part_with_feature( "CONTROLS" ) ||
+                                  vp.avail_part_with_feature( "CONTROL_ANIMAL" );
+            if( controls ) {
+                const bool can_board = self ? you.in_vehicle : here.passable( p );
+                result.push_back( { "驾驶", you.is_mounted() ? "请先下坐骑。" :
+                                    can_board ? "走到控制器位置，通过原版流程接管车辆。" :
+                                    "需要能进入并站在控制器位置。", ACTION_CONTROL_VEHICLE, nullptr,
+                                    can_board && !you.is_mounted() } );
+            }
+            result.push_back( { appliance ? "电器操作" : "车辆操作：检查 / 维修 / 拆卸 / 加油",
+                                you.is_mounted() ? "请先下坐骑。" : "打开原版设备或载具菜单，选择可用操作。",
+                                ACTION_EXAMINE, nullptr, !you.is_mounted() } );
+        } else if( examines || here.has_flag( ter_furn_flag::TFLAG_CONSOLE, p ) ) {
+            const bool water = surface.has_examine( iexamine::water_source ) ||
+                               surface.has_examine( iexamine::finite_water_source ) ||
+                               surface.has_examine( iexamine::keg );
+            const bool farming = surface.has_examine( iexamine::dirtmound ) ||
+                                 surface.has_examine( iexamine::aggie_plant ) ||
+                                 surface.has_examine( iexamine::harvest_plant_ex );
+            const bool fuel = surface.has_examine( iexamine::gaspump );
+            result.push_back( { water ? "饮用 / 装水" : farming ? "农业操作" : fuel ? "燃油操作" : "使用",
+                                you.is_mounted() ? "请先下坐骑。" : "由该地块或家具的原版操作决定可用选项。",
+                                ACTION_EXAMINE, nullptr, !you.is_mounted() } );
+        }
+        if( !vp && ( self || ( furniture.comfort > 0 && here.passable( p ) ) ) ) {
+            result.push_back( { "睡眠", "在这格进入原版睡眠确认。", ACTION_SLEEP, nullptr } );
+        }
+        if( !vp && ( surface.has_examine( iexamine::fireplace ) || here.has_nearby_fire( p, 0 ) ) ) {
+            result.push_back( { "烹饪 / 制作", "打开原版制作界面，由配方检查热源、工具和材料。",
+                                ACTION_CRAFT, nullptr } );
+        }
+        if( !self && ( vp || furniture.is_movable() ) ) {
+            const bool can_grab = !you.controlling_vehicle && !you.is_mounted();
+            result.push_back( { "拖拽 / 放开", can_grab ? "执行原版拖拽操作。" : "请先退出驾驶或下坐骑。",
+                                ACTION_GRAB, nullptr, can_grab } );
+        }
+        if( here.has_furn( p ) || vp || items || opens || closes || examines ) {
+            result.push_back( { "查看 / 搜索", "走近并检查这个地块、家具或车辆。",
+                                ACTION_EXAMINE_AND_PICKUP, nullptr } );
+        }
         if( pulpable ) {
             result.push_back( { "砸碎尸体", "走近并按原版规则砸碎可复活的尸体。", ACTION_SMASH, "FP3D_PULP" } );
         } else if( here.is_bashable( p ) ) {
@@ -664,10 +807,24 @@ std::vector<fp3d_quick_menu::entry> context_2d_entries( const tripoint_bub_ms &p
     return result;
 }
 
-std::optional<request> resolve_2d_choice( const fp3d_quick_menu::entry &choice,
-        const tripoint_bub_ms &p, avatar &you, map &here )
+const fp3d_quick_menu::entry *default_context_entry( const std::vector<fp3d_quick_menu::entry> &choices )
 {
-    const auto current = context_2d_entries( p, you, here );
+    for( const action_id action : { ACTION_CHAT, ACTION_OPEN, ACTION_CLOSE, ACTION_EXAMINE,
+                                   ACTION_PICKUP, ACTION_EXAMINE_AND_PICKUP, ACTION_MOVE_UP, ACTION_MOVE_DOWN } ) {
+        const auto found = std::find_if( choices.begin(), choices.end(), [&]( const auto &entry ) {
+            return entry.action == action && entry.enabled;
+        } );
+        if( found != choices.end() ) {
+            return &*found;
+        }
+    }
+    return nullptr;
+}
+
+std::optional<request> resolve_2d_choice( const fp3d_quick_menu::entry &choice,
+        const tripoint_bub_ms &p, avatar &you, map &here, const fp3d_targeting::target *picked )
+{
+    const auto current = context_2d_entries( p, you, here, picked );
     const auto matching = std::find_if( current.begin(), current.end(), [&]( const auto &entry ) {
         return entry.enabled && entry.action == choice.action &&
                std::string( entry.command ? entry.command : "" ) == ( choice.command ? choice.command : "" );
@@ -683,12 +840,14 @@ std::optional<request> resolve_2d_choice( const fp3d_quick_menu::entry &choice,
         if( action == ACTION_NULL ) { you.clear_destination(); return std::nullopt; }
         return request{ action, std::nullopt, false };
     }
-    const int reach = choice.action == ACTION_MOVE_UP || choice.action == ACTION_MOVE_DOWN ? 0 : 1;
+    const int reach = choice.action == ACTION_MOVE_UP || choice.action == ACTION_MOVE_DOWN ||
+                      choice.action == ACTION_CONTROL_VEHICLE || choice.action == ACTION_SLEEP ? 0 : 1;
     if( choice.action != ACTION_FIRE && square_dist( you.pos_bub( here ), p ) > reach ) {
         if( !g || fp3d_input::vehicle_controls() ) { return std::nullopt; }
         const auto route = g->safe_route_to( you, p, reach, []( const std::string &message ) { add_msg( message ); } );
         if( !route || route->empty() ) { return std::nullopt; }
-        you.set_destination( *route, player_activity( approach_activity( choice, p, route->back(), here ) ) );
+        you.set_destination( *route, player_activity( approach_activity( choice, p, route->back(), here,
+                             picked ) ) );
         const auto step = you.get_next_auto_move_direction();
         if( step == ACTION_NULL ) { you.clear_destination(); return std::nullopt; }
         return request{ step, std::nullopt, false };

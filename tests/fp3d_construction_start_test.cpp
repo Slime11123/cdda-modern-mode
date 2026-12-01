@@ -2,12 +2,15 @@
 #include "fp3d_targeting.h"
 #if defined(TILES) && defined(ENABLE_FP3D)
 #include <algorithm>
+#include <sstream>
 #include "avatar.h"
 #include "calendar.h"
 #include "cata_catch.h"
 #include "construction.h"
 #include "game.h"
 #include "item.h"
+#include "json.h"
+#include "json_loader.h"
 #include "map.h"
 #include "map_helpers.h"
 #include "options_helpers.h"
@@ -15,6 +18,7 @@
 #include "player_helpers.h"
 #include "rng.h"
 #include "skill.h"
+#include "submap.h"
 
 namespace
 {
@@ -76,8 +80,23 @@ TEST_CASE( "fp3d_confirmed_table_site_consumes_native_materials_and_finishes_act
     REQUIRE( ghost );
     REQUIRE( ghost->furniture );
     const auto clock = calendar::turn;
-    REQUIRE( fp3d_construction::start( project, target ) );
+    REQUIRE( fp3d_construction::start( project, target, 1 ) );
     REQUIRE( here.partial_con_at( p ) );
+    CHECK( here.partial_con_at( p )->furniture_turns == 1 );
+    const tripoint_sm_ms local( 3, 4, p.z() );
+    submap construction_submap;
+    construction_submap.set_furn( local.xy(), furn_str_id::NULL_ID() );
+    construction_submap.partial_constructions.emplace( local, *here.partial_con_at( p ) );
+    std::ostringstream saved;
+    JsonOut saved_json( saved );
+    saved_json.start_object();
+    construction_submap.store( saved_json );
+    saved_json.end_object();
+    const JsonObject saved_submap = json_loader::from_string( saved.str() ).get_object();
+    saved_submap.allow_omitted_members();
+    submap restored;
+    restored.load( saved_submap.get_member( "partial_constructions" ), "partial_constructions", 0 );
+    CHECK( restored.partial_constructions.at( local ).furniture_turns == 1 );
     const auto &components = here.partial_con_at( p )->components;
     CHECK( here.partial_con_at( p )->id == project.obj().id );
     CHECK( amount( components, "2x4" ) == 4 );
@@ -123,6 +142,10 @@ TEST_CASE( "fp3d_confirmed_table_site_consumes_native_materials_and_finishes_act
     REQUIRE( built->furniture );
     CHECK( built->furniture->id == ghost->furniture->id );
     CHECK( built->furniture->shape == ghost->furniture->shape );
+    CHECK( built->furniture_turns == 1 );
+    CHECK( here.furniture_turns( p ) == 1 );
+    REQUIRE( here.furn_set( p, furn_str_id::NULL_ID() ) );
+    CHECK( here.furniture_turns( p ) == 0 );
 }
 
 TEST_CASE( "fp3d_start_accepts_a_native_furniture_stage_and_consumes_its_mattress",

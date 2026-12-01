@@ -15,6 +15,7 @@
 #include <fstream>
 #include <vector>
 #include <optional>
+#include <set>
 #include <string>
 #include <utility>
 #include <unordered_map>
@@ -22,11 +23,14 @@
 
 #include "avatar.h"
 #include "cached_options.h"
+#include "cata_tiles.h"
 #include "cata_scope_helpers.h"
+#include "catacharset.h"
 #include "creature_tracker.h"
 #include "debug.h"
 #include "game.h"
 #include "fp3d_camera.h"
+#include "fp3d_cell_index.h"
 #include "fp3d_input.h"
 #include "fp3d_interaction.h"
 #include "fp3d_entry.h"
@@ -38,6 +42,10 @@
 #include "fp3d_shaderpacks.h"
 #include "fp3d_snapshot.h"
 #include "map.h"
+#include "mission.h"
+#include "monster.h"
+#include "npc.h"
+#include "submap.h"
 #include "loading_ui.h"
 #include "messages.h"
 #include "sdltiles.h"
@@ -61,7 +69,9 @@ bool modern_2d = false;
 bool in_world = false;
 bool preloading_iris = false;
 bool world_input = false;
+bool construction_input = false;
 bool overlay_input = false;
+bool context_dropdown = false;
 bool panel_input = false;
 bool modern_aiming = false;
 bool aiming_input = false;
@@ -104,6 +114,8 @@ std::optional<fp3d_compositor::pickup_highlight> pickup_source_highlight;
 unsigned pickup_revision = 0;
 std::optional<gpu_view_state> pending_gpu_view;
 fp3d_gpu::frame_presentation<gpu_view_state> gpu_views;
+unsigned vehicle_qa_capture = 0;
+Uint64 vehicle_qa_settle = 0;
 
 
 const char *gpu_world_composite_path()
@@ -146,8 +158,10 @@ bool first_person_curtain_peek()
 // A right-click the overhead view consumed, waiting for the world dispatcher to
 // turn it into an ordinary secondary select.
 bool secondary_select_pending = false;
-std::optional<tripoint_abs_ms> secondary_select_tile;
-std::optional<tripoint_abs_ms> dispatched_secondary_tile;
+std::set<SDL_Keycode> highlight_keys;
+std::optional<fp3d_hud::command> hud_command;
+std::optional<fp3d_targeting::target> secondary_select_tile;
+std::optional<fp3d_targeting::target> dispatched_secondary_tile;
 point secondary_select_mouse;
 // Last pointer position inside the world viewport, in normalised device
 // coordinates. The overhead camera has a free cursor, so picking needs it.
@@ -224,8 +238,97 @@ fp3d_camera::offset visual_camera( unsigned now )
 // shadow passes, local lights, the reticle/pointer ray and the HUD all read this
 // one pose, so an overhead frame can never be composited with first-person
 // parameters.
+std::optional<fp3d_camera::pose> vehicle_qa_camera()
+{
+    if( !fp3d_regression::vehicle_fixture_ready() ) {
+        return std::nullopt;
+    }
+    if( std::getenv( "CDDA_FP3D_VEHICLE_QA_INTERIOR" ) ) {
+        if( std::getenv( "CDDA_FP3D_VEHICLE_QA_CABINS" ) ) {
+            return fp3d_camera::pose{ 90.f, 3.f, visual_camera( SDL_GetTicks() ) };
+        }
+        return fp3d_camera::pose{ 90.f, 13.f, visual_camera( SDL_GetTicks() ) };
+    }
+    using fp3d_camera::pose;
+    if( std::getenv( "CDDA_FP3D_VEHICLE_QA_CABINS" ) ) {
+        const std::array<pose, 12> views{ {
+                { 0.f, 58.f, { 1.f, 13.f, 28.f } },
+                { -54.f, 16.f, { 5.6f, -6.1f, 3.9f } }, // box van from cab side
+                { 82.f, 13.f, { -9.4f, -11.f, 3.1f } }, // closed rear shutter
+                { 0.f, 18.f, { 9.8f, -5.1f, 3.9f } }, // passenger van
+                { 0.f, 19.f, { -11.2f, -5.2f, 3.9f } }, // sliding-door van
+                { -13.f, 13.f, { -.7f, 7.2f, 3.9f } }, // school bus
+                { 4.f, 14.f, { 12.2f, 9.3f, 4.4f } }, // city bus side
+                { 73.f, 11.f, { 1.5f, .15f, 3.f } }, // city bus rear
+                { 0.f, 65.f, { -12.8f, 10.0f, 9.4f } }, // open RV roof
+                { 0.f, 26.f, { 3.2f, 13.f, 4.9f } }, // motorhome van
+                { 78.f, 14.f, { -21.2f, 17.1f, 3.3f } }, // open cargo shutter
+                { 0.f, 52.f, { 9.f, 22.0f, 13.2f } } // touring and prison coaches
+            } };
+        return views[std::min<std::size_t>( vehicle_qa_capture, views.size() - 1 )];
+    }
+    if( std::getenv( "CDDA_FP3D_VEHICLE_QA_CARTS" ) ) {
+        if( vehicle_qa_capture < 5 ) {
+            return pose{ 0.f, 54.f, { 0.f, vehicle_qa_capture * 5.f - .5f, 12.5f } };
+        }
+        if( vehicle_qa_capture < 15 ) {
+            const float row = ( ( vehicle_qa_capture - 5 ) / 2 ) * 5.f - 10.f;
+            const float x = ( vehicle_qa_capture - 5 ) % 2 == 0 ? -7.4f : 5.1f;
+            return pose{ 0.f, 43.f, { x, row + 3.2f, 3.5f } };
+        }
+        const std::array<pose, 7> details{ {
+                { 17.f, 25.f, { -10.5f, -8.05f, 1.63f } }, // shopping cart
+                { -17.f, 27.f, { -9.37f, -2.89f, 1.57f } }, // wheelchair
+                { 15.f, 27.f, { -5.49f, -3.0f, 1.44f } }, // wheelbarrow
+                { -21.f, 31.f, { .52f, -3.62f, 1.07f } }, // skateboard
+                { -20.f, 24.f, { 6.14f, 7.8f, 2.03f } }, // two-seat golf cart
+                { -13.f, 32.f, { 10.5f, 12.2f, 1.87f } }, // stripped grocery cart
+                { 166.f, 27.f, { -5.53f, -12.1f, 1.69f } } // intact grocery cart
+            } };
+        return details[std::min<std::size_t>( vehicle_qa_capture - 15, details.size() - 1 )];
+    }
+    if( std::getenv( "CDDA_FP3D_VEHICLE_QA_BIKES" ) ) {
+        if( vehicle_qa_capture < 5 ) {
+            const float row = static_cast<float>( vehicle_qa_capture );
+            return pose{ 0.f, 51.f, { 0.f, row * 5.f - 1.f, 11.5f } };
+        }
+        const std::array<pose, 7> details{ {
+                { 13.f, 19.f, { 5.5f, -5.5f, 2.1f } }, // electric bicycle and tandem
+                { 2.f, 24.f, { -6.3f, -.5f, 2.4f } }, // unicycle and tricycle
+                { 8.f, 19.f, { 5.8f, .3f, 2.4f } }, // scooters
+                { -22.f, 18.f, { 5.8f, 4.2f, 2.1f } }, // sidecar
+                { 12.f, 17.f, { -6.6f, 10.5f, 2.3f } }, // motocross and enduro
+                { 11.f, 19.f, { -6.7f, 15.7f, 2.7f } }, // reverse trikes
+                { -16.f, 54.f, { 7.4f, 12.8f, 4.6f } } // quad bikes
+            } };
+        return details[std::min<std::size_t>( vehicle_qa_capture - 5, details.size() - 1 )];
+    }
+    if( std::getenv( "CDDA_FP3D_VEHICLE_QA_PICKUP" ) ) {
+        if( vehicle_qa_capture == 1 ) {
+            return pose{ -43.f, 10.f, { 8.7f, 4.2f, 2.55f } };
+        }
+        if( vehicle_qa_capture == 2 ) {
+            return pose{ -135.f, 11.f, { 7.0f, -7.5f, 2.7f } };
+        }
+        if( vehicle_qa_capture == 3 ) {
+            return pose{ 62.f, 10.f, { -4.f, 2.f, 2.8f } };
+        }
+    }
+    const std::array<pose, 5> cameras{ {
+        { 20.f, 53.f, { -3.f, 10.f, 18.f } },
+        { -90.f, 9.f, { 11.f, -2.f, 2.3f } },
+        { 90.f, 9.f, { -6.f, -2.f, 2.3f } },
+        { 0.f, 12.f, { 3.f, 6.f, 2.7f } },
+        { 135.f, 31.f, { -10.f, -1.f, 5.9f } }
+    } };
+    return cameras[std::min<size_t>( vehicle_qa_capture, cameras.size() - 1 )];
+}
+
 fp3d_camera::pose target_camera_pose( unsigned now )
 {
+    if( const auto qa = vehicle_qa_camera() ) {
+        return *qa;
+    }
     if( overhead_view && curtain_peek && latest_scene ) {
         const auto rel = *curtain_peek - latest_scene->origin;
         auto peek = orbit_camera;
@@ -567,6 +670,7 @@ bool process_event( const SDL_Event &event )
         return false;
     }
     if( event.type == SDL_EVENT_WINDOW_FOCUS_LOST ) {
+        highlight_keys.clear();
         reset_pointer_room();
         camera_drag.cancel();
         held_swing.reset();
@@ -588,6 +692,21 @@ bool process_event( const SDL_Event &event )
         return false;
     }
     sync_mouse();
+    if( event.type == SDL_EVENT_KEY_UP && highlight_keys.erase( event.key.key ) ) {
+        return true;
+    }
+    if( world_pointer_input() && modern_overhead_context() && event.type == SDL_EVENT_KEY_DOWN ) {
+        input_context profile( overhead() ? "FP3D" : "MODERN_2D", keyboard_mode::keycode );
+        profile.register_action( "FP3D_HIGHLIGHT" );
+        const bool modifier = event.key.key >= SDLK_LCTRL && event.key.key <= SDLK_RGUI;
+        const auto key = modifier ? input_event( event.key.key, input_event_t::keyboard_code ) :
+                         sdl_keysym_to_keycode_evt( event.key );
+        if( profile.input_to_action( key ) == "FP3D_HIGHLIGHT" ||
+            highlight_keys.count( event.key.key ) ) {
+            highlight_keys.insert( event.key.key );
+            return true;
+        }
+    }
     // F6 inside the 3D world switches between the eye camera and the overhead
     // camera. It is consumed here so the native settings window never opens
     // from the world; only the first press counts, so holding the key cannot
@@ -633,14 +752,42 @@ bool process_event( const SDL_Event &event )
             const bool click = camera_drag.release();
             if( overhead_world ) {
                 reset_pointer_room();
-                if( click && pointer.inside ) {
-                    secondary_select_tile = pointer_tile();
+                input_context world( "DEFAULTMODE", keyboard_mode::keycode );
+                world.register_action( action_ident( ACTION_SEC_SELECT ) );
+                const auto bound = [&]( MouseInput button ) {
+                    return world.input_to_action( input_event( button, input_event_t::mouse ) ) ==
+                           action_ident( ACTION_SEC_SELECT );
+                };
+                if( click && pointer.inside &&
+                    ( bound( MouseInput::RightButtonPressed ) || bound( MouseInput::RightButtonReleased ) ) ) {
+                    secondary_select_tile = overhead_context_target();
                     secondary_select_pending = secondary_select_tile.has_value();
                     secondary_select_mouse = cursor;
                 }
                 return true;
             }
             return !click;
+        }
+    }
+    const bool keyboard_edge = event.type == SDL_EVENT_KEY_DOWN || event.type == SDL_EVENT_KEY_UP;
+    const bool driving = modern_2d && world_pointer_input() && keyboard_edge &&
+                         fp3d_input::vehicle_controls();
+    if( driving && ( event.key.key == SDLK_E || event.key.key == SDLK_Q ||
+                     ( event.key.key == SDLK_H && !( event.key.mod & ( SDL_KMOD_SHIFT |
+                             SDL_KMOD_CTRL | SDL_KMOD_ALT | SDL_KMOD_GUI ) ) ) ) ) {
+        return event.type == SDL_EVENT_KEY_UP || event.key.repeat;
+    }
+    if( modern_2d_input() && keyboard_edge && !driving ) {
+        const auto key = sdl_keysym_to_keycode_evt( event.key );
+        if( fp3d_input::modern_2d_context().input_to_action( key ) == "FP3D_INTERACT" ||
+            event.type == SDL_EVENT_KEY_UP ) {
+            if( event.type == SDL_EVENT_KEY_DOWN && event.key.repeat ) {
+                return true;
+            }
+            if( fp3d_input::world_gestures().event( key, event.type == SDL_EVENT_KEY_DOWN,
+                    SDL_GetTicks(), fp3d_input::mode::modern_2d ) ) {
+                return true;
+            }
         }
     }
     // A lone modifier press never reaches the native dispatcher (the SDL bridge
@@ -681,10 +828,12 @@ bool process_event( const SDL_Event &event )
         // before ordinary keyboard actions fall through to native examine.
         if( event.type == SDL_EVENT_KEY_DOWN || event.type == SDL_EVENT_KEY_UP ) {
             const auto key = sdl_keysym_to_keycode_evt( event.key );
-            if( fp3d_input::context().input_to_action( key ) == "FP3D_INTERACT" ) {
+            if( !driving && ( event.type == SDL_EVENT_KEY_UP ||
+                             fp3d_input::context().input_to_action( key ) == "FP3D_INTERACT" ) ) {
                 if( event.type == SDL_EVENT_KEY_DOWN && event.key.repeat ) { return true; }
-                return fp3d_input::world_gestures().event( key,
-                        event.type == SDL_EVENT_KEY_DOWN, SDL_GetTicks() );
+                if( fp3d_input::world_gestures().event( key, event.type == SDL_EVENT_KEY_DOWN, SDL_GetTicks() ) ) {
+                    return true;
+                }
             }
         }
         if( event.type == SDL_EVENT_MOUSE_BUTTON_DOWN || event.type == SDL_EVENT_MOUSE_BUTTON_UP ) {
@@ -725,10 +874,17 @@ bool process_event( const SDL_Event &event )
                 return true;
             }
         }
-        if( fp3d_input::world_gestures().event( key, event.type == SDL_EVENT_KEY_DOWN, SDL_GetTicks() ) ) {
+        if( ( !driving || fp3d_input::context().input_to_action( key ) != "FP3D_INTERACT" ) &&
+            fp3d_input::world_gestures().event( key, event.type == SDL_EVENT_KEY_DOWN, SDL_GetTicks() ) ) {
             return true;
         }
 
+    }
+    if( construction_input && overhead_view &&
+        ( event.type == SDL_EVENT_MOUSE_BUTTON_DOWN || event.type == SDL_EVENT_MOUSE_BUTTON_UP ) &&
+        event.button.button == SDL_BUTTON_RIGHT ) {
+        update_pointer( event.button.x, event.button.y );
+        return false;
     }
     if( captures_game_input() && ( event.type == SDL_EVENT_MOUSE_BUTTON_DOWN ||
                                    event.type == SDL_EVENT_MOUSE_BUTTON_UP ) ) {
@@ -908,12 +1064,76 @@ bool overhead_tile_visible( const tripoint_abs_ms &position )
         !g || latest_scene->origin != get_avatar().pos_abs() ) {
         return false;
     }
-    // This also works while the menu owns input and draw_permitted is false.
-    return std::any_of( latest_scene->cells.begin(), latest_scene->cells.end(),
-    [&]( const auto &tile ) {
-        return tile.position == position &&
-               tile.known == fp3d_snapshot::knowledge::visible && !tile.exterior_only;
-    } );
+    // The index belongs to the current snapshot and is shared by nearby queries.
+    static fp3d_cell_index cells;
+    static std::optional<unsigned> generation;
+    if( generation != latest_scene->render_generation ) {
+        cells.rebuild( latest_scene->cells );
+        generation = latest_scene->render_generation;
+    }
+    const auto *tile = cells.get( position );
+    return tile && tile->known == fp3d_snapshot::knowledge::visible && !tile->exterior_only;
+}
+
+std::optional<fp3d_targeting::target> overhead_context_target()
+{
+    const auto position = pointer_tile();
+    if( !position ) {
+        return std::nullopt;
+    }
+    auto picked = interaction_target();
+    if( picked && picked->position == *position ) {
+        return picked;
+    }
+    const map &here = get_map();
+    return fp3d_interaction::tile_target( here.get_bub( *position ), get_avatar(), here );
+}
+
+bool modern_overhead_context()
+{
+    return controls() == fp3d_input::mode::modern_2d || ( overhead() && modern_2d );
+}
+
+bool has_time_controls()
+{
+    return uses_hud() && modern_overhead_context();
+}
+
+bool submit_hud_command( fp3d_hud::command command )
+{
+    if( world_pointer_input() && uses_hud() && draw_permitted ) {
+        hud_command = command;
+        return true;
+    }
+    return false;
+}
+
+std::optional<fp3d_hud::command> take_hud_command()
+{
+    return std::exchange( hud_command, std::nullopt );
+}
+
+std::string pending_hud_input()
+{
+    switch( hud_command.value_or( fp3d_hud::command::cancel_activity ) ) {
+        case fp3d_hud::command::vehicle_control: return action_ident( ACTION_CONTROL_VEHICLE );
+        case fp3d_hud::command::vehicle_devices: return "FP3D_VEHICLE_DEVICES";
+        case fp3d_hud::command::wait:
+        case fp3d_hud::command::wait_five: return action_ident( ACTION_WAIT );
+        case fp3d_hud::command::sleep: return action_ident( ACTION_SLEEP );
+        case fp3d_hud::command::stop_waiting:
+        case fp3d_hud::command::cancel_activity: return {};
+    }
+    return {};
+}
+
+std::optional<fp3d_targeting::target> cursor_context_target()
+{
+    if( overhead() ) {
+        return overhead_context_target();
+    }
+    const auto tile = modern_2d_pointer_tile();
+    return tile ? fp3d_interaction::tile_target( *tile, get_avatar(), get_map() ) : std::nullopt;
 }
 
 bool take_secondary_select( point *mouse )
@@ -933,7 +1153,7 @@ bool take_secondary_select( point *mouse )
     return true;
 }
 
-std::optional<tripoint_abs_ms> take_secondary_select_target()
+std::optional<fp3d_targeting::target> take_secondary_select_target()
 {
     const auto target = dispatched_secondary_tile;
     dispatched_secondary_tile.reset();
@@ -1038,6 +1258,11 @@ bool modern_2d_overlay_open()
     return controls() == fp3d_input::mode::modern_2d && overlay_input;
 }
 
+bool context_dropdown_open()
+{
+    return context_dropdown;
+}
+
 bool uses_hud()
 {
     if( !requested() ) {
@@ -1100,13 +1325,13 @@ void set_pickup_highlight( std::optional<pickup_highlight> source )
 
 std::vector<std::string> hud_lines()
 {
-    if( !uses_hud() || !draw_permitted || aiming_input ||
+    if( !uses_hud() || ( !draw_permitted && !context_dropdown ) || aiming_input ||
         ( enabled ? !latest_scene.has_value() : !latest_2d_hud.has_value() ) ) {
         return {};
     }
     if( enabled && construction_preview ) {
         return { construction_preview->name, construction_preview->valid ?
-                 "可建造：E / 左键确认；Esc 取消" : "此格不可建造；转动视角选择相邻格；Esc 取消" };
+                 "可建造：E / 左键确认；Esc 取消" : "此格不可建造；请选择相邻格；Esc 取消" };
     }
     const auto &hud = enabled ? latest_scene->hud : *latest_2d_hud;
     std::vector<std::string> lines{ hud.status };
@@ -1179,40 +1404,85 @@ static bool interaction_available( const std::optional<fp3d_targeting::target> &
     return std::find( latest_scene->interactable.begin(), latest_scene->interactable.end(),
                       target->position ) != latest_scene->interactable.end();
 }
-const std::vector<fp3d_hud::data::message_entry> &target_details()
+const std::vector<fp3d_hud::data::message_entry> &target_details( std::string *icon )
 {
     static const std::vector<fp3d_hud::data::message_entry> empty;
-    if( !g || !turn_based() || !draw_permitted || construction_preview ) {
+    if( icon ) { icon->clear(); }
+    const bool tiled = !enabled && modern_overhead_context();
+    if( !g || ( !turn_based() && !tiled ) || !draw_permitted || construction_preview ) {
         return empty;
     }
     static unsigned generation = 0;
     static std::optional<fp3d_targeting::target> previous;
     static std::vector<fp3d_hud::data::message_entry> lines;
-    static unsigned retain_until = 0;
+    static uint64_t retain_until = 0;
+    static uint64_t refresh_at = 0;
+    static std::string sprite;
+    const auto show = [&]() -> const std::vector<fp3d_hud::data::message_entry> & {
+        if( icon ) { *icon = sprite; }
+        return lines;
+    };
     const auto forget = [&]() {
         previous.reset();
         lines.clear();
         retain_until = 0;
         return &empty;
     };
-    const auto target = interaction_target();
+    const bool context_mode = modern_overhead_context();
+    const auto target = context_mode ? cursor_context_target() : interaction_target();
     if( !target ) {
         // The pointer query can miss for a frame or two while the GPU view and
         // the captured snapshot hand over. Hold the last answer briefly instead
         // of blinking, then drop it so no stale text stays on screen.
         if( previous && !lines.empty() && SDL_GetTicks() < retain_until ) {
-            return lines;
+            return show();
         }
         return *forget();
     }
     if( target->origin != get_avatar().pos_abs() ) {
         return *forget();
     }
-    if( generation != latest_scene->render_generation || !previous ||
+    const unsigned current_generation = tiled ? 0 : latest_scene->render_generation;
+    const uint64_t now = SDL_GetTicks();
+    if( generation != current_generation || !previous || ( tiled && now >= refresh_at ) ||
         target->position != previous->position || target->type != previous->type ||
         target->id != previous->id || target->vehicle_part != previous->vehicle_part ||
         target->vehicle_origin != previous->vehicle_origin ) {
         lines = fp3d_hud::inspect( get_avatar(), get_map(), *target );
+        sprite.clear();
+        if( context_mode && !lines.empty() ) {
+            const avatar &you = get_avatar();
+            const map &here = get_map();
+            const auto tile = here.get_bub( target->position );
+            const auto choices = fp3d_interaction::context_2d_entries( tile, you, here, &*target );
+            std::vector<fp3d_hud::data::message_entry> hints;
+            hints.push_back( { string_format( _( "距离 %d 格" ), square_dist( target->position, you.pos_abs() ) ),
+                               c_light_gray } );
+            const auto key = []( const std::string &command, const std::string &profile ) {
+                const auto &bindings = inp_mngr.get_input_for_action( command, profile );
+                return bindings.empty() ? std::string{} :
+                       remove_color_tags( bindings.front().long_description() );
+            };
+            const std::string interact = key( "FP3D_INTERACT", tiled ? "MODERN_2D" : "FP3D" );
+            if( !choices.empty() && !interact.empty() ) {
+                if( const auto *primary = fp3d_interaction::default_context_entry( choices ) ) {
+                    hints.push_back( { interact + "  " + primary->label, c_yellow } );
+                }
+                hints.push_back( { "长按 " + interact + "  情境菜单", c_light_gray } );
+            }
+            const std::string secondary = key( action_ident( ACTION_SEC_SELECT ), "DEFAULTMODE" );
+            if( !choices.empty() && !secondary.empty() ) {
+                hints.push_back( { secondary + "  情境菜单", c_light_gray } );
+            }
+            const std::string highlight = key( "FP3D_HIGHLIGHT", tiled ? "MODERN_2D" : "FP3D" );
+            if( !highlight.empty() ) {
+                hints.push_back( { "按住 " + highlight + "  高亮附近目标", c_light_gray } );
+            }
+            lines.insert( lines.begin() + std::min<size_t>( 2, lines.size() ), hints.begin(), hints.end() );
+            const auto primary = fp3d_interaction::tile_target( tile, you, here );
+            sprite = primary && primary->type == fp3d_targeting::kind::creature ? primary->id :
+                     ( target->type == fp3d_targeting::kind::vehicle ? "vp_" : "" ) + target->id;
+        }
         // QA only (CDDA_FP3D_HINT_DEBUG=1): show which target won the pick and
         // why a creature line may be missing. Never enabled in normal play.
         if( std::getenv( "CDDA_FP3D_HINT_DEBUG" ) ) {
@@ -1227,14 +1497,24 @@ const std::vector<fp3d_hud::data::message_entry> &target_details()
             lines.insert( lines.begin(), { tag, c_light_cyan } );
         }
         previous = target;
-        generation = latest_scene->render_generation;
+        generation = current_generation;
+        refresh_at = now + 200;
     }
     retain_until = SDL_GetTicks() + 200;
-    return lines;
+    return show();
 }
 
 bool interaction_available()
 {
+    if( ( overhead() || modern_overhead_context() ) && draw_permitted && !construction_preview && g ) {
+        if( const auto target = cursor_context_target() ) {
+            const map &here = get_map();
+            const auto choices = fp3d_interaction::context_2d_entries( here.get_bub( target->position ),
+                                 get_avatar(), here, &*target );
+            return fp3d_interaction::default_context_entry( choices ) != nullptr;
+        }
+        return false;
+    }
     return turn_based() && draw_permitted && !construction_preview &&
            interaction_available( interaction_target() );
 }
@@ -1245,6 +1525,7 @@ std::string interaction_prompt()
         const std::string selection = fp3d_interaction::direction_selection_hint();
         if( !selection.empty() ) { return selection; }
     }
+    if( modern_overhead_context() ) { return {}; }
     if( !interaction_available() ) { return {}; }
     const auto &bindings = inp_mngr.get_input_for_action( "FP3D_INTERACT", "FP3D" );
     // 3D gestures resolve raw SDL key codes even when the original menus use
@@ -1428,7 +1709,10 @@ void set_input_context( const std::string &category )
 {
     panel_input = category == "FP3D_PANEL";
     world_input = category == "DEFAULTMODE";
+    construction_input = category == "FP3D_BUILD";
     if( !world_input ) {
+        highlight_keys.clear();
+        hud_command.reset();
         reset_pointer_room();
         camera_drag.cancel();
     }
@@ -1436,7 +1720,8 @@ void set_input_context( const std::string &category )
     if( world_input || category == "MAIN_MENU" ) {
         in_world = world_input;
     }
-    overlay_input = category == "MODERN_2D_CONTEXT" || category == "FP3D_WHEEL" || aiming_input;
+    context_dropdown = category == "MODERN_2D_CONTEXT" && in_world;
+    overlay_input = context_dropdown || category == "FP3D_WHEEL" || aiming_input;
     if( category == "MAIN_MENU" ) {
         fp3d_modern_ui::clear_resume();
         if( gpu_live_world ) {
@@ -1456,7 +1741,9 @@ void set_input_context( const std::string &category )
                      ( category == "DEFAULTMODE" || category == "FP3D_BUILD" || category == "MAIN_MENU" ||
                        aiming_input );
     if( was_permitted && !draw_permitted ) {
-        menu_background = copy_view();
+        if( !context_dropdown ) {
+            menu_background = copy_view();
+        }
         held_swing.reset();
         swing_pending = false;
         // A native window takes the mouse away: never leave a camera drag open.
@@ -1587,6 +1874,211 @@ static std::optional<fp3d_targeting::edge_outline> pointer_sprite_outline(
     return outline;
 }
 
+void draw_context_highlights()
+{
+    struct marker {
+        tripoint_abs_ms position;
+        std::string name;
+        SDL_Color color;
+        int text_color;
+        std::optional<fp3d_targeting::edge_outline> outline;
+    };
+    static std::vector<marker> markers;
+    static uint64_t next_scan = 0;
+    static tripoint_abs_ms last_origin;
+    static bool last_overhead = false;
+    if( highlight_keys.empty() || !world_pointer_input() || !modern_overhead_context() ||
+        !draw_permitted || !g || construction_preview ) {
+        next_scan = 0;
+        return;
+    }
+    const auto frame = overhead() ? targeting_view() : std::nullopt;
+    if( overhead() ? !frame || !latest_scene : !tilecontext || !use_tiles ) {
+        return;
+    }
+    const avatar &you = get_avatar();
+    const map &here = get_map();
+    const uint64_t now = SDL_GetTicks();
+    const auto origin = you.pos_abs();
+    if( now >= next_scan || last_origin != origin || last_overhead != overhead() ) {
+        markers.clear();
+        next_scan = now + 180;
+        last_origin = origin;
+        last_overhead = overhead();
+        const auto missions = you.get_active_missions();
+        for( const auto &p : closest_points_first( you.pos_bub( here ), 8 ) ) {
+            if( markers.size() == 20 ) { break; }
+            if( !here.inbounds( p ) || !you.sees( here, p ) ) { continue; }
+            const auto target = fp3d_interaction::tile_target( p, you, here );
+            if( !target ) { continue; }
+            using fp3d_targeting::kind;
+            marker result{ target->position, {}, { 239, 178, 59, 245 }, 11, std::nullopt };
+            const Creature *creature = target->type == kind::creature ?
+                                       get_creature_tracker().creature_at( p ) : nullptr;
+            const monster *mon = creature ? creature->as_monster() : nullptr;
+            const auto task = std::find_if( missions.begin(), missions.end(), [&]( const mission *active ) {
+                return active && ( ( mon && mon->mission_ids.count( active->get_id() ) ) ||
+                                   ( active->has_target() &&
+                                     coords::project_to<coords::ms>( active->get_target() ) +
+                                     point_rel_ms( SEEX, SEEY ) == target->position ) );
+            } );
+            if( task != missions.end() ) {
+                result.name = ( *task )->name();
+                result.color = { 190, 112, 255, 245 };
+                result.text_color = 13;
+            } else if( creature ) {
+                const auto attitude = creature->attitude_to( you );
+                if( attitude == Creature::Attitude::HOSTILE ) {
+                    result.color = { 246, 83, 79, 245 };
+                    result.text_color = 12;
+                } else if( creature->as_npc() && attitude == Creature::Attitude::FRIENDLY ) {
+                    result.color = { 95, 177, 255, 245 };
+                    result.text_color = 9;
+                } else {
+                    continue;
+                }
+                result.name = creature->disp_name();
+            } else if( target->type == kind::item && here.accessible_items( p ) ) {
+                result.name = here.maptile_at( p ).get_uppermost_item().tname();
+                result.color = { 112, 216, 125, 245 };
+                result.text_color = 10;
+            } else {
+                const auto choices = fp3d_interaction::context_2d_entries( p, you, here, &*target );
+                if( !fp3d_interaction::default_context_entry( choices ) ) { continue; }
+                if( const auto part = here.veh_at( p ) ) {
+                    result.name = part->vehicle().name;
+                } else {
+                    result.name = here.has_furn( p ) ? here.furn( p )->name() : here.tername( p );
+                }
+            }
+
+            if( frame && ( creature || target->type == kind::item ) ) {
+                auto sprite_target = *target;
+                const auto image = std::find_if( latest_scene->sprites.begin(), latest_scene->sprites.end(),
+                [&]( const auto &value ) {
+                    return value.position == target->position && !value.is_avatar &&
+                           ( creature ? value.kind == fp3d_snapshot::sprite_kind::monster ||
+                             value.kind == fp3d_snapshot::sprite_kind::character :
+                             value.kind == fp3d_snapshot::sprite_kind::item );
+                } );
+                if( image == latest_scene->sprites.end() ) { continue; }
+                sprite_target.id = image->id;
+                result.outline = pointer_sprite_outline( *latest_scene, sprite_target, frame->camera, frame->aspect );
+            } else if( frame && target->type == kind::furniture ) {
+                const auto cell = std::find_if( latest_scene->cells.begin(), latest_scene->cells.end(),
+                [&]( const auto &tile ) { return tile.position == target->position; } );
+                if( cell != latest_scene->cells.end() && cell->furniture ) {
+                    const auto delta = target->position - origin;
+                    float radius = .1f;
+                    float height = .1f;
+                    for( const auto &part : fp3d_furniture::parts( cell->furniture->shape ) ) {
+                        radius = std::max( { radius, std::abs( part.x ) + part.width / 2,
+                                             std::abs( part.z ) + part.depth / 2 } );
+                        height = std::max( height, part.top );
+                    }
+                    const float x = delta.x();
+                    const float z = delta.y();
+                    result.outline = fp3d_targeting::edge_outline{ {{
+                            { x - radius, 0, z - radius }, { x + radius, 0, z - radius },
+                            { x + radius, 0, z + radius }, { x - radius, 0, z + radius }
+                        }}, height };
+                }
+            }
+            markers.push_back( std::move( result ) );
+        }
+    }
+    if( markers.empty() ) { return; }
+
+    int width = 0, height = 0;
+    GetLogicalRenderSize( renderer, &width, &height );
+    if( width <= 0 || height <= 0 ) { SDL_GetCurrentRenderOutputSize( renderer, &width, &height ); }
+    const SDL_Rect clip{ static_cast<int>( viewport_x * width ), static_cast<int>( viewport_y * height ),
+                         static_cast<int>( viewport_width * width ), static_cast<int>( viewport_height * height ) };
+    if( clip.w <= 0 || clip.h <= 0 ) { return; }
+    SDL_Rect previous_clip;
+    const bool clipped = SDL_RenderClipEnabled( renderer );
+    SDL_GetRenderClipRect( renderer, &previous_clip );
+    SDL_SetRenderClipRect( renderer, &clip );
+    SDL_Color previous_color;
+    SDL_GetRenderDrawColor( renderer, &previous_color.r, &previous_color.g, &previous_color.b, &previous_color.a );
+    std::vector<SDL_Rect> labels;
+    labels.reserve( markers.size() );
+    const auto project = [&]( const std::array<float, 3> &v ) -> std::optional<SDL_FPoint> {
+        const auto screen = fp3d_camera::project( frame->camera, frame->aspect, v[0], v[1], v[2] );
+        if( !screen ) { return std::nullopt; }
+        return SDL_FPoint{ clip.x + ( ( *screen )[0] + 1.f ) * .5f * clip.w,
+                           clip.y + ( 1.f - ( *screen )[1] ) * .5f * clip.h };
+    };
+    for( const auto &mark : markers ) {
+        SDL_SetRenderDrawColor( renderer, mark.color.r, mark.color.g, mark.color.b, mark.color.a );
+        point label;
+        if( frame ) {
+            const auto delta = mark.position - frame->origin;
+            const float x = delta.x(), z = delta.y();
+            const auto anchor = project( { x, mark.outline ? std::max( .9f, mark.outline->height ) : .3f, z } );
+            if( !anchor ) { continue; }
+            label = point( anchor->x, anchor->y );
+            const auto edge = [&]( const auto &from, const auto &to ) {
+                const auto a = project( from );
+                const auto b = project( to );
+                if( a && b ) { SDL_RenderLine( renderer, a->x, a->y, b->x, b->y ); }
+            };
+            if( mark.outline && !mark.outline->segments.empty() ) {
+                for( const auto &segment : mark.outline->segments ) { edge( segment[0], segment[1] ); }
+            } else {
+                const std::array<std::array<float, 3>, 4> ground = {{
+                        { x - .43f, .04f, z - .43f }, { x + .43f, .04f, z - .43f },
+                        { x + .43f, .04f, z + .43f }, { x - .43f, .04f, z + .43f }
+                    }};
+                auto corners = mark.outline ? mark.outline->corners : ground;
+                if( mark.outline ) {
+                    for( auto &corner : corners ) { corner[1] += mark.outline->height; }
+                }
+                for( size_t i = 0; i < corners.size(); ++i ) {
+                    edge( corners[i], corners[( i + 1 ) % corners.size()] );
+                    if( mark.outline && mark.outline->height > 0 ) {
+                        edge( corners[i], mark.outline->corners[i] );
+                    }
+                }
+            }
+        } else {
+            const point screen = tilecontext->player_to_screen( here.get_bub( mark.position ).xy() );
+            const int w = tilecontext->get_tile_width();
+            const int h = tilecontext->get_tile_height();
+            if( tilecontext->is_isometric() ) {
+                const float x = screen.x + w / 2.f;
+                const float y = screen.y + h - w / 4.f;
+                const SDL_FPoint diamond[] = { { x, y - w / 4.f }, { x + w / 2.f, y },
+                    { x, y + w / 4.f }, { x - w / 2.f, y }, { x, y - w / 4.f }
+                };
+                SDL_RenderLines( renderer, diamond, 5 );
+            } else {
+                const SDL_Rect tile{ screen.x, screen.y, w, h };
+                RenderRectPixels( renderer, &tile );
+            }
+            label = screen + point( w / 2, 0 );
+        }
+        const std::string name = utf8_truncate( remove_color_tags( mark.name ), 22 );
+        const int w = utf8_width( name ) * fontwidth + 6;
+        for( int shift = 0; shift <= 2; ++shift ) {
+            const int y = label.y - shift * ( fontheight + 3 );
+            const SDL_Rect box{ label.x - w / 2, y - fontheight - 1, w, fontheight + 2 };
+            if( box.x < clip.x || box.y < clip.y ||
+                box.x + box.w > clip.x + clip.w || box.y + box.h > clip.y + clip.h ||
+                std::any_of( labels.begin(), labels.end(), [&]( const auto &other ) {
+                    return SDL_HasRectIntersection( &other, &box );
+                } ) ) { continue; }
+            SDL_SetRenderDrawColor( renderer, 12, 13, 15, 225 );
+            RenderFillRectPixels( renderer, &box );
+            draw_fp3d_overlay_text( name, point( label.x, y ), mark.text_color );
+            labels.push_back( box );
+            break;
+        }
+    }
+    SDL_SetRenderDrawColor( renderer, previous_color.r, previous_color.g, previous_color.b, previous_color.a );
+    SDL_SetRenderClipRect( renderer, clipped ? &previous_clip : nullptr );
+}
+
 static float held_item_strike( unsigned now )
 {
     if( swing_pending ) {
@@ -1615,7 +2107,10 @@ static void prepare_gpu_world( const fp3d_snapshot::scene_snapshot &scene,
         }
     }
     const float aspect = static_cast<float>( width ) / height;
-    const auto aim = gpu_live_world && !aiming_input ?
+    const bool clean_fixture = fp3d_regression::vehicle_fixture_ready() &&
+                               ( std::getenv( "CDDA_FP3D_VEHICLE_QA_CARTS" ) ||
+                                 std::getenv( "CDDA_FP3D_VEHICLE_QA_CABINS" ) );
+    const auto aim = gpu_live_world && !aiming_input && !clean_fixture ?
                      interaction_target( view, aspect, overhead_pointer_reach() ) : std::nullopt;
     const bool selecting_with_pointer = overhead && fp3d_interaction::direction_selection_pending();
     std::optional<fp3d_targeting::edge_outline> outline;
@@ -1638,6 +2133,7 @@ static void prepare_gpu_world( const fp3d_snapshot::scene_snapshot &scene,
     }
     const auto *iris = gpu_live_world ? &fp3d_shaderpacks::poll_iris_compilation() : nullptr;
     const bool iris_ready = iris && !iris->running && iris->diagnostics.empty() && !iris->stages.empty();
+    const bool clear_glass = iris && fp3d_shaderpacks::selected() != "off";
     // The compiler publishes an immutable set of evaluated properties for each revision.
     struct material_bindings {
         std::uint64_t revision = 0;
@@ -1645,6 +2141,7 @@ static void prepare_gpu_world( const fp3d_snapshot::scene_snapshot &scene,
         bool basic = false;
         bool terrain = false;
         bool water = false;
+        bool shadow = false;
         bool hand = false;
     };
     static material_bindings bindings;
@@ -1660,6 +2157,7 @@ static void prepare_gpu_world( const fp3d_snapshot::scene_snapshot &scene,
             bindings.terrain |= fp3d_shaderpacks::is_iris_terrain_program( name ) ||
                                 name == "gbuffers_block" || name == "shadow_solid" || name == "shadow_cutout";
             bindings.water |= name == "gbuffers_water" || name == "shadow_water";
+            bindings.shadow |= fp3d_shaderpacks::is_iris_shadow_program( name );
             bindings.hand |= fp3d_shaderpacks::is_iris_hand_program( name );
             entities |= name == "gbuffers_entities";
         }
@@ -1671,7 +2169,7 @@ static void prepare_gpu_world( const fp3d_snapshot::scene_snapshot &scene,
                 map.emplace( std::vector<fp3d_iris::material_rule>{} );
             }
         };
-        if( bindings.terrain || bindings.water ) {
+        if( bindings.terrain || bindings.water || bindings.shadow ) {
             make_material_map( bindings.blocks, "block.properties" );
         }
         if( entities ) {
@@ -1690,7 +2188,8 @@ static void prepare_gpu_world( const fp3d_snapshot::scene_snapshot &scene,
                            bindings.terrain ? &*bindings.blocks : nullptr,
                            bindings.entities ? &*bindings.entities : nullptr,
                            bindings.items ? &*bindings.items : nullptr,
-                           bindings.water ? &*bindings.blocks : nullptr, bindings.basic );
+                           bindings.water ? &*bindings.blocks : nullptr, bindings.basic, clear_glass,
+                           bindings.shadow ? &*bindings.blocks : nullptr );
     if( !gpu_world_qa_pending ) {
         DebugLog( D_WARNING, D_MAIN ) << "fp3d: GPU world has no eligible terrain geometry";
     } else if( bindings.hand && !overhead && scene.held_item ) {
@@ -2819,8 +3318,11 @@ void compose()
     SDL_Texture *native_view = gpu_live_world ? gpu_live_world->texture() :
                                gpu_world_qa_preview && !gpu_world_qa_composited ?
                                gpu_world_qa_preview->color() : nullptr;
+    // The dropdown uses the same presented world as gameplay. Keep preparing
+    // only during gameplay while the popup draws into a separate UI layer.
     if( !preloading_iris && native_view &&
-        ( gpu_live_world ? active() && in_world && !curtain_peek : modern_2d_world() ) ) {
+        ( gpu_live_world ? ( active() || ( context_dropdown && turn_based() ) ) &&
+          in_world && !curtain_peek : modern_2d_world() ) ) {
         int width = 0;
         int height = 0;
         GetLogicalRenderSize( renderer, &width, &height );
@@ -2845,11 +3347,41 @@ void compose()
                     draw_aiming_markers( frame->camera, frame->origin, view_clip, frame->aspect );
                 }
             } else if( frame ) {
-                draw_gpu_hand_and_reticle( view, *frame, gpu_live_world->showing_iris_hand() );
+                if( !fp3d_regression::vehicle_fixture_ready() ||
+                    ( !std::getenv( "CDDA_FP3D_VEHICLE_QA_CARTS" ) &&
+                      !std::getenv( "CDDA_FP3D_VEHICLE_QA_CABINS" ) ) ) {
+                    draw_gpu_hand_and_reticle( view, *frame, gpu_live_world->showing_iris_hand() );
+                }
                 capture_iris_city_qa( *frame );
             }
             if( frame ) {
                 capture_iris_feature_qa( *frame );
+                const unsigned shots = std::getenv( "CDDA_FP3D_VEHICLE_QA_INTERIOR" ) ? 1 :
+                                       std::getenv( "CDDA_FP3D_VEHICLE_QA_CABINS" ) ? 12 :
+                                       std::getenv( "CDDA_FP3D_VEHICLE_QA_CARTS" ) ? 22 :
+                                       std::getenv( "CDDA_FP3D_VEHICLE_QA_BIKES" ) ? 12 : 5;
+                if( vehicle_qa_capture < shots ) {
+                    if( const auto expected = vehicle_qa_camera(); expected &&
+                        std::abs( frame->camera.yaw - expected->yaw ) < .01f &&
+                        std::abs( frame->camera.pitch - expected->pitch ) < .01f ) {
+                        const Uint64 now = SDL_GetTicks();
+                        if( !vehicle_qa_settle ) {
+                            vehicle_qa_settle = now + 750;
+                        } else if( now >= vehicle_qa_settle ) {
+                            const std::string folder = std::getenv( "CDDA_FP3D_VEHICLE_QA" );
+                            const std::string name = folder + "/vehicle-" +
+                                                     std::to_string( vehicle_qa_capture ) + ".bmp";
+                            const SDL_Surface_Ptr pixels( SDL_RenderReadPixels( renderer, nullptr ) );
+                            if( !pixels || !SDL_SaveBMP( pixels.get(), name.c_str() ) ) {
+                                SDL_LogWarn( SDL_LOG_CATEGORY_RENDER, "Vehicle QA screenshot: %s", SDL_GetError() );
+                                vehicle_qa_capture = shots;
+                            } else {
+                                ++vehicle_qa_capture;
+                                vehicle_qa_settle = 0;
+                            }
+                        }
+                    }
+                }
             }
             fp3d_regression::iris_water_qa_capture( renderer );
         }
@@ -2891,7 +3423,7 @@ void release()
     panel_input = modern_aiming = aiming_input = false;
     aimed_creature.reset();
     aimed_tile.reset();
-    modern_2d = in_world = world_input = overlay_input = false;
+    modern_2d = in_world = world_input = construction_input = overlay_input = context_dropdown = false;
     overhead_view = false;
     camera_transition.reset();
     transition_redraw_pending = false;

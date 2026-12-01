@@ -2,11 +2,15 @@
 #if defined(TILES) && defined(ENABLE_FP3D)
 #include <algorithm>
 #include <cmath>
+#include "activity_actor_definitions.h"
+#include "activity_type.h"
 #include "avatar.h"
 #include "bodypart.h"
 #include "catacharset.h"
+#include "construction.h"
 #include "creature_tracker.h"
 #include "fp3d_inventory.h"
+#include "fp3d_input.h"
 #include "fp3d_map.h"
 #include "fp3d_snapshot.h"
 #include "fp3d_targeting.h"
@@ -33,6 +37,8 @@
 #include "timed_event.h"
 #include "weather.h"
 #include "translations.h"
+#include "units_utility.h"
+#include "vpart_range.h"
 namespace fp3d_hud
 {
 namespace
@@ -40,6 +46,145 @@ namespace
 bool show_navigation = true;
 const json_character_flag flag_pain_immune( "PAIN_IMMUNE" );
 }
+
+bool is_waiting( const avatar &you )
+{
+    const auto &id = you.activity.id().str();
+    return id == "ACT_WAIT" || id == "ACT_WAIT_WEATHER" || id == "ACT_WAIT_STAMINA" ||
+           id == "ACT_WAIT_NPC";
+}
+
+std::optional<activity_view> activity_status( const avatar &you, map &here )
+{
+    static const efftype_id sleeping( "sleep" );
+    if( you.has_effect( sleeping ) ) {
+        return activity_view{ _( "Sleeping" ), "rollmat", std::nullopt, {}, false };
+    }
+    const player_activity &act = you.activity;
+    if( !act || ( act.moves_left <= 0 && act.id()->based_on() != based_on_type::NEITHER ) ) {
+        return std::nullopt;
+    }
+    const auto &id = act.id().str();
+    const auto message = id == "ACT_READ" && act.targets.empty() ?
+                         std::optional<std::string>( act.get_verb().translated() ) :
+                         act.get_progress_message( you );
+    if( !message ) { return std::nullopt; }
+    activity_view result{ *message, "wristwatch", std::nullopt, {},
+                          act.is_interruptible() && act.is_interruptible_with_kb() };
+    const auto counter_progress = [&]( int counter ) {
+        result.progress = std::clamp( counter / 10000000.0f, 0.f, 1.f );
+    };
+    if( id == "ACT_CRAFT" ) {
+        result.icon = "hammer";
+        if( !act.targets.empty() && act.targets.front() ) {
+            counter_progress( act.targets.front()->item_counter );
+        }
+    } else if( id == "ACT_DISASSEMBLE" ) {
+        result.icon = "screwdriver";
+        const auto *actor = dynamic_cast<const disassemble_activity_actor *>( act.get_actor() );
+        if( actor && actor->target ) { counter_progress( actor->target->item_counter ); }
+    } else if( id == "ACT_BUILD" ) {
+        result.icon = "hammer";
+        const auto p = here.get_bub( act.placement );
+        if( here.inbounds( p ) ) {
+            if( const partial_con *partial = here.partial_con_at( p ) ) {
+                counter_progress( partial->counter );
+            }
+        }
+    } else if( id != "ACT_TRY_SLEEP" && id != "ACT_WAIT_WEATHER" && id != "ACT_WAIT_STAMINA" &&
+               id != "ACT_WAIT_NPC" && act.id()->based_on() != based_on_type::NEITHER &&
+               act.moves_total > 0 && act.moves_total < calendar::INDEFINITELY_LONG ) {
+        result.progress = std::clamp( 1.f - act.moves_left / static_cast<float>( act.moves_total ), 0.f, 1.f );
+        const float moves_per_turn = act.id()->based_on() == based_on_type::TIME ? 100.f : you.get_speed();
+        const float rate = moves_per_turn * you.exertion_adjusted_move_multiplier( act.exertion_level() );
+        if( rate >= 1.f ) {
+            const auto turns = static_cast<int>( std::ceil( act.moves_left / rate ) );
+            result.remaining = to_string_clipped( time_duration::from_turns( turns ) );
+        }
+    }
+    if( id == "ACT_READ" ) {
+        result.icon = !act.targets.empty() && act.targets.front() ?
+                      act.targets.front()->typeId().str() : "manual_mechanics";
+    } else if( id == "ACT_TRY_SLEEP" ) {
+        result.icon = "rollmat";
+    } else if( id == "ACT_RELOAD" ) {
+        result.icon = "9mm";
+    } else if( id == "ACT_FIRSTAID" ) {
+        result.icon = "bandages";
+    } else if( id.compare( 0, 11, "ACT_BUTCHER" ) == 0 ) {
+        result.icon = "knife_butcher";
+    }
+    return result;
+}
+
+std::optional<vehicle_view> vehicle_status( const avatar &you, map &here )
+{
+    const vehicle *car = fp3d_input::vehicle_controls_at( you, here );
+    if( !car ) { return std::nullopt; }
+    vehicle_view result;
+    result.name = car->name;
+    result.controlling = you.controlling_vehicle && car->player_in_control( here, you );
+    const auto velocity = []( int speed ) {
+        return string_format( "%d %s", static_cast<int>( convert_velocity( speed, VU_VEHICLE ) ),
+                              velocity_units( VU_VEHICLE ) );
+    };
+    result.speed = velocity( car->velocity );
+    result.cruise = velocity( car->cruise_velocity );
+    const auto max_speed = car->max_velocity( here, false );
+    result.speed_fraction = max_speed > 0 ?
+                            std::clamp( std::abs( car->velocity ) / static_cast<float>( max_speed ), 0.f, 1.f ) : 0.f;
+
+    if( !car->engines.empty() ) {
+        result.status.push_back( car->engine_on ? _( "发动机运行" ) : _( "发动机停止" ) );
+    }
+    static const itype_id battery( "battery" );
+    std::set<itype_id> fuels;
+    for( const int index : car->engines ) {
+        const auto &engine = car->part( index );
+        if( !engine.removed && !car->is_perpetual_type( engine ) ) { fuels.insert( engine.fuel_current() ); }
+    }
+    if( car->has_part( "BATTERY" ) ) { fuels.insert( battery ); }
+    for( const auto &fuel : fuels ) {
+        if( fuel.is_null() || !fuel.is_valid() ) { continue; }
+        const int capacity = car->fuel_capacity( here, fuel );
+        if( capacity <= 0 && fuel != battery ) {
+            result.status.push_back( string_format( "%s %d", item::nname( fuel ), car->fuel_left( here, fuel ) ) );
+        } else if( capacity > 0 ) {
+            result.status.push_back( string_format( "%s %d/%d", item::nname( fuel ),
+                                                    car->fuel_left( here, fuel ), capacity ) );
+        }
+    }
+    int broken = 0;
+    int faulty = 0;
+    for( const vpart_reference &part : car->get_all_parts() ) {
+        if( !part.part().is_fake ) {
+            broken += part.part().is_broken();
+            faulty += !part.part().faults().empty();
+        }
+    }
+    if( broken || faulty ) {
+        result.status.push_back( string_format( _( "损坏部件 %d · 故障 %d" ), broken, faulty ) );
+    }
+    const std::vector<std::string> light_flags{ "CONE_LIGHT", "WIDE_CONE_LIGHT", "HALF_CIRCLE_LIGHT",
+                                                "CIRCLE_LIGHT", "AISLE_LIGHT", "DOME_LIGHT", "ATOMIC_LIGHT" };
+    if( car->has_parts( light_flags ).any() ) {
+        result.status.push_back( car->has_parts( light_flags, true ).any() ? _( "车灯开" ) : _( "车灯关" ) );
+    }
+    if( car->has_part( "LOCKABLE_DOOR" ) || car->is_locked ) {
+        result.status.push_back( car->is_locked ? _( "车辆已锁" ) : _( "车辆未锁" ) );
+    }
+    for( const auto &device : { std::pair{ "STEREO", _( "音响" ) }, std::pair{ "REACTOR", _( "反应堆" ) },
+                                std::pair{ "FRIDGE", _( "冰箱" ) }, std::pair{ "FREEZER", _( "冷冻柜" ) },
+                                std::pair{ "RECHARGE", _( "充电器" ) }, std::pair{ "SPACE_HEATER", _( "加热器" ) },
+                                std::pair{ "COOLER", _( "制冷器" ) } } ) {
+        if( car->has_part( device.first ) ) {
+            result.status.push_back( device.second + std::string( car->has_part( device.first, true ) ?
+                                     _( "开" ) : _( "关" ) ) );
+        }
+    }
+    return result;
+}
+
 bool navigation_enabled()
 {
     return show_navigation;
@@ -218,6 +363,7 @@ std::vector<data::message_entry> message_rows( const std::vector<data::message_e
 data capture( avatar &you )
 {
     data result;
+    result.driving = vehicle_status( you, get_map() );
     result.status = "耐力 " + stamina_text( you ) + " | " +
                     ( you.is_running() ? "奔跑" : you.is_crouching() ? "蹲姿" : "行走" );
     result.day_time = "第 " + std::to_string( to_days<int>( calendar::turn - calendar::turn_zero ) + 1 ) +

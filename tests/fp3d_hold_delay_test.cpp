@@ -1,8 +1,49 @@
 #include "fp3d_input.h"
 #if defined(TILES) && defined(ENABLE_FP3D)
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <limits>
 #include "cata_catch.h"
+#include "cata_scope_helpers.h"
 #include "input.h"
+#include "path_info.h"
+
+TEST_CASE( "fp3d_modern_2d_interact_uses_the_current_binding_for_tap_and_hold", "[fp3d][input]" )
+{
+    const std::string command = "FP3D_INTERACT";
+    restore_on_out_of_scope restore_manager( inp_mngr );
+    const auto preferences = PATH_INFO::user_keybindings().get_unrelative_path();
+    const bool existed = std::filesystem::exists( preferences );
+    std::ifstream previous_file( preferences, std::ios::binary );
+    const std::string previous( ( std::istreambuf_iterator<char>( previous_file ) ), {} );
+    previous_file.close();
+    on_out_of_scope restore( [&]() {
+        if( existed ) {
+            std::ofstream( preferences, std::ios::binary ) << previous;
+        } else {
+            std::filesystem::remove( preferences );
+        }
+    } );
+    const auto profile = fp3d_input::mode::modern_2d;
+    const input_event e( 'e', input_event_t::keyboard_code );
+    const input_event rebound( 'j', input_event_t::keyboard_code );
+    fp3d_input::gestures gesture;
+    REQUIRE( gesture.event( e, true, 100, profile ) );
+    REQUIRE( gesture.event( e, false, 120, profile ) );
+    CHECK( gesture.poll( 120 ) == command );
+    std::filesystem::create_directories( preferences.parent_path() );
+    std::ofstream( preferences ) << R"([{"id":"FP3D_INTERACT","category":"MODERN_2D","version":3,
+        "bindings":[{"input_method":"keyboard_code","key":"j"}]}])";
+    inp_mngr = input_manager();
+    inp_mngr.init();
+    CHECK_FALSE( gesture.event( e, true, 200, profile ) );
+    REQUIRE( gesture.event( rebound, true, 200, profile ) );
+    CHECK( gesture.poll( 449 ).empty() );
+    CHECK( gesture.poll( 450 ) == "FP3D_INTERACT_LONG" );
+    REQUIRE( gesture.event( rebound, false, 470, profile ) );
+    CHECK( gesture.poll( 470 ).empty() );
+}
 
 TEST_CASE( "fp3d_hold_delay_changes_interaction_boundaries_while_preserving_attack_timing",
            "[fp3d][input]" )

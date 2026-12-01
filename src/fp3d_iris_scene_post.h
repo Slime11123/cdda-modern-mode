@@ -101,6 +101,7 @@ class scene_post
             uniform_smoothing smoothing;
             std::optional<float> uniform_time;
             float wetness = 0.f;
+            std::array<float, 2> plant_wind{};
             std::optional<std::array<float, 2>> eye_brightness;
             SDL_GPUTexture *atlas = nullptr;
             std::array<SDL_GPUTexture *, 2> pbr{};
@@ -217,6 +218,19 @@ class scene_post
                                       previous->wetness, rain,
                                       rain > previous->wetness ? wetness_half_life_ : dryness_half_life_, elapsed ) ) : rain;
             values.insert_or_assign( "wetness", std::vector<float>{ wetness } );
+            std::array<float, 2> plant_wind{};
+            if( auto input = values.find( "cata_iris_plant_wind" ); input != values.end() ) {
+                auto *wind = std::get_if<std::vector<float>>( &input->second );
+                if( !wind || wind->size() != plant_wind.size() ||
+                    !std::all_of( wind->begin(), wind->end(), []( float v ) { return std::isfinite( v ); } ) ) {
+                    return SDL_SetError( "Invalid Iris plant wind" );
+                }
+                for( size_t axis = 0; axis < plant_wind.size(); ++axis ) {
+                    plant_wind[axis] = same_history ? smooth_uniform_value(
+                                           previous->plant_wind[axis], ( *wind )[axis], .25, elapsed ) : ( *wind )[axis];
+                    ( *wind )[axis] = plant_wind[axis];
+                }
+            }
             std::optional<std::array<float, 2>> eye_brightness;
             if( const auto value = values.find( "eyeBrightness" ); value != values.end() ) {
                 const auto *current = std::get_if<std::vector<std::int32_t>>( &value->second );
@@ -250,6 +264,12 @@ class scene_post
                                                   static_cast<float>( target.height() ) } },
                 { "view_pixel_size", std::vector<float>{ 1.f / target.width(), 1.f / target.height() } }
             } );
+            if( atlas.texture ) {
+                values.try_emplace( "atlasSize", std::vector<std::int32_t>{
+                    static_cast<std::int32_t>( atlas.spec.width ),
+                    static_cast<std::int32_t>( atlas.spec.height )
+                } );
+            }
             if( !properties_.uniform_expressions.empty() ) {
                 if( same_history ) {
                     smoothing = previous->smoothing;
@@ -272,6 +292,17 @@ class scene_post
                 const auto error = apply_custom_uniforms( properties_, required, values, &smoothing, elapsed );
                 if( !error.empty() ) {
                     return SDL_SetError( "%s", error.c_str() );
+                }
+            }
+            if( const auto jitter = values.find( "taa_offset" ); jitter != values.end() ) {
+                // Pack and native geometry share depth, but native overlays
+                // stay on the pixel grid. Reduce subpixel coverage changes
+                // and give all pack stages the same offset for reprojection.
+                if( auto *offset = std::get_if<std::vector<float>>( &jitter->second );
+                    offset && offset->size() == 2 ) {
+                    for( float &component : *offset ) {
+                        component *= .25f;
+                    }
                 }
             }
             if( !prepare_storage_buffers( command, target.device(), target.width(), target.height(), properties_,
@@ -635,6 +666,7 @@ class scene_post
             slot.smoothing = std::move( smoothing );
             slot.uniform_time = time_seconds;
             slot.wetness = wetness;
+            slot.plant_wind = plant_wind;
             slot.eye_brightness = eye_brightness;
             return true;
         }
@@ -647,6 +679,11 @@ class scene_post
 
         bool uses_water() const {
             return programs_.count( "gbuffers_water" ) != 0;
+        }
+
+        bool uses_world_atlas() const {
+            return std::find( graph_.external.begin(), graph_.external.end(), "worldAtlas:0" ) !=
+                   graph_.external.end();
         }
 
         const std::array<bool, 2> &uses_pbr_atlases() const {
@@ -820,6 +857,8 @@ class scene_post
                 { "depthtex0", "depthtex0" }, { "gdepthtex", "depthtex0" },
                 { "depthtex1", "depthtex1" }, { "depthtex2", "depthtex2" },
                 { "shadowtex0", "shadowtex0" }, { "shadowtex1", "shadowtex1" },
+                { "tex", "worldAtlas" }, { "gtexture", "worldAtlas" },
+                { "cata_iris_legacy_texture", "worldAtlas" },
                 { "noisetex", "noisetex" },
                 { "normals", pbr_atlas_names[0] }, { "specular", pbr_atlas_names[1] }
             };
@@ -951,6 +990,12 @@ class scene_post
             std::map<std::string, std::string> &stage_samplers, std::map<std::string, texture_sampling> &sampling ) {
                 const auto bindings = compiled.texture_bindings.find( name );
                 for( const auto &sampler : layout.samplers ) {
+                    if( sampler.name == "cata_iris_coverage_atlas" ) {
+                        stage_samplers.emplace( sampler.name, name == "gbuffers_weather" ? "nativeWeather" : "worldAtlas" );
+                        // Read the exact source alpha, even when diffuse color uses mipmaps.
+                        sampling[sampler.name] = {};
+                        continue;
+                    }
                     if( !sampler.image_format.empty() ) {
                         const unsigned dimensions = sampler.type.find( "3D" ) != std::string::npos ? 3 : 2;
                         auto resource = storage_attachment( sampler.name, sampler.image_format, dimensions, name );
@@ -1005,10 +1050,15 @@ class scene_post
                         return SDL_SetError( "Missing Iris texture %s in %s",
                                              sampler.name.c_str(), name.c_str() );
                     } else if( sampler.type == "sampler2D" && image != stage_samplers.end() &&
+                               image->second == "worldAtlas" ) {
+                        // Filter small footprints across mip levels and keep pixel-art
+                        // edges sharp when the atlas is magnified.
+                        sampling[sampler.name].linear_minification = true;
+                        sampling[sampler.name].mipmapped = true;
+                    } else if( sampler.type == "sampler2D" && image != stage_samplers.end() &&
                                image->second.compare( 0, 8, "colortex" ) == 0 ) {
                         // Iris samples normalized and floating color targets
-                        // linearly. Integer, depth and atlas samplers keep
-                        // their own binding rules.
+                        // linearly. Integer and depth keep their own binding rules.
                         sampling[sampler.name].linear = true;
                     }
                 }
@@ -1031,10 +1081,6 @@ class scene_post
                     pass.writes_storage_buffers = std::any_of( shader.layout.storage_buffers.begin(),
                     shader.layout.storage_buffers.end(), []( const auto &buffer ) { return !buffer.readonly; } );
                     auto stage_samplers = samplers;
-                    if( replay ) {
-                        stage_samplers.emplace( "tex", "worldAtlas" );
-                        stage_samplers.emplace( "gtexture", "worldAtlas" );
-                    }
                     std::map<std::string, texture_sampling> sampling;
                     if( !bind_textures( shader.program, shader.layout, stage_samplers, sampling ) ) {
                         return false;
@@ -1111,9 +1157,11 @@ class scene_post
                     if( hand && ( solid_hand || !artifacts.count( "gbuffers_hand" ) ) ) {
                         pass.depth_snapshot_before = "depthtex2";
                     }
-                    const char *texture = weather ? "nativeWeather" : "worldAtlas";
-                    stage_samplers.emplace( "tex", texture );
-                    stage_samplers.emplace( "gtexture", texture );
+                    if( weather ) {
+                        for( const auto *alias : { "tex", "gtexture", "cata_iris_legacy_texture" } ) {
+                            stage_samplers.insert_or_assign( alias, "nativeWeather" );
+                        }
+                    }
                     depth |= !shadow;
                 }
                 std::map<std::string, texture_sampling> sampling;
@@ -1152,7 +1200,7 @@ class scene_post
                     fp3d_gpu::native_mesh_vertex_input( opaque, has_mesh_tangent( vertex->layout ) ) :
                     SDL_GPUVertexInputState{}, std::move( stage_samplers ), sampling
                 };
-                if( weather || ( hand && !solid_hand ) ) {
+                if( weather || water || ( hand && !solid_hand ) ) {
                     pair_artifacts.write_depth = !weather;
                     pair_artifacts.blend_modes[""] = { "SRC_ALPHA", "ONE_MINUS_SRC_ALPHA", "ONE", "ONE_MINUS_SRC_ALPHA" };
                 }
@@ -1236,6 +1284,13 @@ class scene_post
             external.insert( external.end(), pack_images.begin(), pack_images.end() );
             std::set<std::string> clearable;
             std::set<std::string> persistent;
+            // A declared color attachment defaults to a cleared buffer, even
+            // when a native fallback replaced the geometry that writes it.
+            for( const auto &[name, format] : declarations ) {
+                if( !clear_flags.count( name ) ) {
+                    clearable.insert( name );
+                }
+            }
             for( const auto &[name, enabled] : clear_flags ) {
                 if( enabled ) {
                     clearable.insert( name );
@@ -1585,7 +1640,7 @@ class scene_post
         }
 
         static bool rgb_emulated( const std::string &name ) {
-            return name == "RGB8" || name == "RGB16F";
+            return name == "RGB8" || name == "RGB8_SNORM" || name == "RGB16" || name == "RGB16F";
         }
 
         SDL_GPUTextureType image_type( const std::string &name ) const {
@@ -1624,7 +1679,13 @@ class scene_post
             if( name == "RGBA8" || name == "RGB8" ) {
                 return SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
             }
-            if( name == "RGBA16" ) {
+            if( name == "RGBA8_SNORM" || name == "RGB8_SNORM" ) {
+                return SDL_GPU_TEXTUREFORMAT_R8G8B8A8_SNORM;
+            }
+            if( name == "RGB10_A2" ) {
+                return SDL_GPU_TEXTUREFORMAT_R10G10B10A2_UNORM;
+            }
+            if( name == "RGBA16" || name == "RGB16" ) {
                 return SDL_GPU_TEXTUREFORMAT_R16G16B16A16_UNORM;
             }
             if( name == "RGBA16F" || name == "RGB16F" ) {

@@ -724,6 +724,7 @@ void refresh_display()
 #if defined(ENABLE_FP3D)
     display_probe.stage( "display_compose" );
     fp3d_compositor::compose();
+    fp3d_compositor::draw_context_highlights();
     display_probe.stage( "display_hud" );
     // QA: attribute the overlay slice to the HUD panels and the entry overlay,
     // so a per-frame cost there is not reported as one unexplained number.
@@ -1177,8 +1178,54 @@ static void draw_fp3d_body_health( const fp3d_hud::data &hud, const SDL_Rect &bo
     }
 }
 
+struct fp3d_hud_hitbox {
+    SDL_Rect bounds;
+    std::optional<fp3d_hud::command> command;
+};
+static std::vector<fp3d_hud_hitbox> fp3d_hud_hitboxes;
+
+static bool handle_fp3d_hud_mouse( const SDL_Event &event )
+{
+    static SDL_MouseButtonFlags captured = 0;
+    static std::optional<fp3d_hud::command> pressed;
+    if( event.type == SDL_EVENT_WINDOW_FOCUS_LOST ) {
+        captured = 0;
+        pressed.reset();
+        return false;
+    }
+    if( ( event.type != SDL_EVENT_MOUSE_BUTTON_DOWN && event.type != SDL_EVENT_MOUSE_BUTTON_UP ) ||
+        ( event.button.button != SDL_BUTTON_LEFT && event.button.button != SDL_BUTTON_RIGHT ) ) {
+        return false;
+    }
+    const SDL_MouseButtonFlags button = SDL_BUTTON_MASK( event.button.button );
+    float x = 0, y = 0;
+    SDL_RenderCoordinatesFromWindow( renderer.get(), event.button.x, event.button.y, &x, &y );
+    const SDL_Point cursor{ static_cast<int>( std::floor( x ) ), static_cast<int>( std::floor( y ) ) };
+    const auto hit = std::find_if( fp3d_hud_hitboxes.rbegin(), fp3d_hud_hitboxes.rend(),
+    [&]( const auto &box ) { return SDL_PointInRect( &cursor, &box.bounds ); } );
+    const bool on_hud = fp3d_compositor::uses_hud() && fp3d_compositor::world_pointer_input() &&
+                        hit != fp3d_hud_hitboxes.rend();
+    if( event.type == SDL_EVENT_MOUSE_BUTTON_DOWN ) {
+        if( !on_hud ) { return false; }
+        captured |= button;
+        if( event.button.button == SDL_BUTTON_LEFT ) { pressed = hit->command; }
+        return true;
+    }
+    if( !( captured & button ) ) { return false; }
+    captured &= ~button;
+    if( event.button.button == SDL_BUTTON_LEFT ) {
+        if( on_hud && pressed && hit->command == pressed &&
+            fp3d_compositor::submit_hud_command( *pressed ) ) {
+            last_input.type = input_event_t::timeout;
+        }
+        pressed.reset();
+    }
+    return true;
+}
+
 static void draw_fp3d_hud()
 {
+    fp3d_hud_hitboxes.clear();
     if( !font ) { return; }
     const auto lines = fp3d_compositor::hud_lines();
     if( lines.empty() ) { return; }
@@ -1301,6 +1348,7 @@ static void draw_fp3d_hud()
     };
     const auto begin_panel = [&]( const SDL_Rect &source, const SDL_Rect &destination ) {
         panel_probe.stage( "hud_target_switch" );
+        fp3d_hud_hitboxes.push_back( { destination, std::nullopt } );
         panel_source = source;
         panel_scaled = source.x != destination.x || source.y != destination.y ||
                        source.w != destination.w || source.h != destination.h;
@@ -1318,6 +1366,35 @@ static void draw_fp3d_hud()
         RenderFillRectPixels( renderer.get(), &source );
         SDL_SetRenderDrawBlendMode( renderer.get(), SDL_BLENDMODE_BLEND );
         panel_probe.stage( panel_names[std::min( panel_index++, 9 )] );
+    };
+    const auto add_hud_button = [&]( const SDL_Rect &source, const SDL_Rect &destination,
+                                    const SDL_Rect &button, fp3d_hud::command command ) {
+        const auto x = [&]( int value ) {
+            return destination.x + ( value - source.x ) * destination.w / source.w;
+        };
+        const auto y = [&]( int value ) {
+            return destination.y + ( value - source.y ) * destination.h / source.h;
+        };
+        fp3d_hud_hitboxes.push_back( { { x( button.x ), y( button.y ),
+                                        x( button.x + button.w ) - x( button.x ),
+                                        y( button.y + button.h ) - y( button.y ) }, command } );
+    };
+    const auto hud_button = [&]( const SDL_Rect &source, const SDL_Rect &destination,
+                                 const SDL_Rect &button, const std::string &label,
+                                 fp3d_hud::command command, bool enabled = true ) {
+        SDL_SetRenderDrawColor( renderer.get(), enabled ? 83 : 40, 59, 34, 255 );
+        RenderFillRectPixels( renderer.get(), &button );
+        const int x = button.x + ( button.w - utf8_width( label ) * font->width ) / 2;
+        const int y = button.y + ( button.h - font->height ) / 2;
+        draw_string( *font, renderer, geometry, label, point( x, y ), enabled ? fp3d_ui_yellow : 8 );
+        if( enabled ) { add_hud_button( source, destination, button, command ); }
+    };
+    const auto fit_panel = []( point size, int width, int height ) {
+        if( width <= 0 || height <= 0 ) { return point::zero; }
+        const float scale = std::min( { 1.f, width / static_cast<float>( size.x ),
+                                       height / static_cast<float>( size.y ) } );
+        return point( std::max( 1, static_cast<int>( size.x * scale ) ),
+                      std::max( 1, static_cast<int>( size.y * scale ) ) );
     };
     const auto end_panel = [&]( const SDL_Rect &destination ) {
         panel_probe.stage( "hud_target_composite" );
@@ -1546,18 +1623,26 @@ static void draw_fp3d_hud()
     }
 
     end_panel( status_dest );
+    const auto activity = g ? fp3d_hud::activity_status( get_avatar(), get_map() ) : std::nullopt;
+    const int stack_top = area[1] + area[3] / 2;
+    const int stack_height = std::max( 0, hotbar_dest.y - pad - stack_top );
     const int log_x = status_dest.x + status_dest.w + pad;
     const int log_available = std::max( 1, area[0] + area[2] - pad - log_x );
     const int default_log_width = std::max( 1, area[2] - left_width - 3 * pad );
     const float requested_log_scale = get_option<int>( "FP3D_HUD_LOG_SCALE" ) / 100.0f;
-    const point log_size( static_cast<int>( std::round( default_log_width * requested_log_scale ) ),
-                          static_cast<int>( std::round( panel_h * requested_log_scale ) ) );
+    const int reserved_rows = ( activity ? 1 : 0 ) + ( hud.driving ? 1 : 0 );
+    const float fitted_log_scale = reserved_rows ?
+                                   std::max( 1.f / panel_h, std::min( requested_log_scale,
+                                   static_cast<float>( stack_height ) * ( 1.f - .25f * reserved_rows ) / panel_h ) ) :
+                                   requested_log_scale;
+    const point log_size( std::max( 1, static_cast<int>( std::round( default_log_width * fitted_log_scale ) ) ),
+                          std::max( 1, static_cast<int>( std::round( panel_h * fitted_log_scale ) ) ) );
     const SDL_Rect log_dest{ log_x, hotbar_dest.y - pad - log_size.y,
                             std::min( log_available, log_size.x ), log_size.y };
     // Wrap at the displayed width when a larger panel reaches the screen edge.
     const float log_scale = static_cast<float>( log_size.y ) / panel_h;
-    SDL_Rect log_box{ requested_log_scale == 1.0f ? log_x : area[0] + pad,
-                     requested_log_scale == 1.0f ? log_dest.y : status_y,
+    SDL_Rect log_box{ log_scale == 1.0f ? log_x : area[0] + pad,
+                     log_scale == 1.0f ? log_dest.y : status_y,
                      std::max( 1, static_cast<int>( log_dest.w / log_scale ) ), panel_h };
     begin_panel( log_box, log_dest );
     SDL_SetRenderDrawColor( renderer.get(), 8, 12, 16, 150 );
@@ -1580,6 +1665,120 @@ static void draw_fp3d_hud()
         y += font->height;
     }
     end_panel( log_dest );
+    int activity_bottom = std::min( log_dest.y, status_dest.y ) - pad;
+    if( hud.driving ) {
+        const auto &car = *hud.driving;
+        const int columns = 48;
+        const int w = columns * font->width + 2 * pad;
+        std::string detail;
+        for( const auto &status : car.status ) {
+            if( !detail.empty() ) { detail += "  ·  "; }
+            detail += status;
+        }
+        auto rows = foldstring( detail, columns );
+        const int h = ( 3 + static_cast<int>( rows.size() ) ) * font->height + 5 * pad;
+        const int x = std::max( { log_dest.x, body_dest.x + body_dest.w + pad,
+                                  effects_dest.x + effects_dest.w + pad } );
+        const int activity_reserve = activity ? std::max( 2 * pad, stack_height / 5 ) : 0;
+        const point size = fit_panel( panel_size( w, h, "FP3D_HUD_VEHICLE_SCALE" ),
+                                      area[0] + area[2] - x - pad,
+                                      log_dest.y - pad - stack_top - activity_reserve );
+        if( size != point::zero ) {
+            const SDL_Rect box{ area[0] + pad, area[1] + pad, w, h };
+            const SDL_Rect destination{ x, log_dest.y - pad - size.y, size.x, size.y };
+            begin_panel( box, destination );
+            SDL_SetRenderDrawColor( renderer.get(), 14, 16, 19, 232 );
+            RenderFillRectPixels( renderer.get(), &box );
+            SDL_SetRenderDrawColor( renderer.get(), 175, 125, 55, 235 );
+            RenderRectPixels( renderer.get(), &box );
+            const int x0 = box.x + pad;
+            int text_y = box.y + pad;
+            const std::string controls = car.controlling ? _( "已接管" ) : _( "未接管" );
+            draw_string( *font, renderer, geometry, utf8_truncate( car.name + " · " + controls, columns ),
+                         point( x0, text_y ), fp3d_ui_yellow );
+            text_y += font->height;
+            const std::string speed = _( "车速 " ) + car.speed + "  ·  " + _( "巡航 " ) + car.cruise;
+            draw_string( *font, renderer, geometry, utf8_truncate( speed, columns ),
+                         point( x0, text_y ), fp3d_ui_white );
+            text_y += font->height + pad / 2;
+            SDL_Rect gauge{ x0, text_y, box.w - 2 * pad, std::max( 2, pad / 2 ) };
+            SDL_SetRenderDrawColor( renderer.get(), 45, 48, 51, 255 );
+            RenderFillRectPixels( renderer.get(), &gauge );
+            gauge.w = static_cast<int>( gauge.w * car.speed_fraction );
+            SDL_SetRenderDrawColor( renderer.get(), 232, 175, 66, 255 );
+            if( gauge.w ) { RenderFillRectPixels( renderer.get(), &gauge ); }
+            text_y += gauge.h + pad / 2;
+            for( const auto &row : rows ) {
+                draw_string( *font, renderer, geometry, row, point( x0, text_y ), fp3d_ui_white );
+                text_y += font->height;
+            }
+            const SDL_Rect control{ x0, box.y + box.h - pad - font->height - pad / 2,
+                                    ( box.w - 3 * pad ) / 2, font->height + pad / 2 };
+            const SDL_Rect devices{ control.x + control.w + pad, control.y, control.w, control.h };
+            hud_button( box, destination, control, car.controlling ? _( "控制" ) : _( "驾驶" ),
+                        fp3d_hud::command::vehicle_control );
+            hud_button( box, destination, devices, _( "设备" ), fp3d_hud::command::vehicle_devices );
+            end_panel( destination );
+            activity_bottom = std::min( activity_bottom, destination.y - pad );
+        }
+    }
+    if( activity ) {
+            const int height = 2 * font->height + 3 * pad;
+            const int width = std::max( 1, std::min( hotbar_width, area[2] - 2 * pad ) );
+            const int lower_edge = activity_bottom;
+            const int free_height = lower_edge - stack_top;
+            point size = panel_size( width, height, "FP3D_HUD_ACTIVITY_SCALE" );
+            if( size.y > free_height && free_height > 0 ) {
+                size = point( std::max( 1, size.x * free_height / size.y ), free_height );
+            }
+            if( free_height > 0 && width > 16 * font->width ) {
+                const SDL_Rect box{ area[0] + pad, area[1] + pad, width, height };
+                const SDL_Rect destination{ area[0] + ( area[2] - size.x ) / 2,
+                                            lower_edge - size.y, size.x, size.y };
+                begin_panel( box, destination );
+                SDL_SetRenderDrawColor( renderer.get(), 14, 16, 19, 232 );
+                RenderFillRectPixels( renderer.get(), &box );
+                SDL_SetRenderDrawColor( renderer.get(), 175, 125, 55, 235 );
+                RenderRectPixels( renderer.get(), &box );
+                auto icon = effect_icons.find( activity->icon );
+                if( icon == effect_icons.end() ) {
+                    icon = effect_icons.emplace( activity->icon, fp3d_materials::tileset_icon( activity->icon ) ).first;
+                }
+                const int icon_size = height - 2 * pad;
+                const SDL_Rect icon_dest{ box.x + pad, box.y + pad, icon_size, icon_size };
+                if( icon->second ) { RenderTexturePixels( renderer.get(), icon->second.get(), nullptr, &icon_dest ); }
+                const std::string cancel = _( "取消" );
+                const int button_width = ( utf8_width( cancel ) + 2 ) * font->width;
+                const SDL_Rect button{ box.x + width - pad - button_width, box.y + pad,
+                                       button_width, height - 2 * pad };
+                hud_button( box, destination, button, cancel, fp3d_hud::command::cancel_activity,
+                            activity->can_cancel );
+                const int content_x = icon_dest.x + icon_dest.w + pad;
+                const int content_width = button.x - pad - content_x;
+                if( content_width > 0 ) {
+                    const std::string remaining = activity->remaining.empty() ? "" : " · " + activity->remaining;
+                    const std::string title = utf8_truncate( remove_color_tags( activity->title ) + remaining,
+                                              content_width / font->width );
+                    draw_string( *font, renderer, geometry, title, point( content_x, box.y + pad ),
+                                 fp3d_ui_white );
+                    const SDL_Rect track{ content_x, box.y + pad + font->height + pad,
+                                          content_width, std::max( 2, font->height / 3 ) };
+                    SDL_SetRenderDrawColor( renderer.get(), 45, 48, 51, 255 );
+                    RenderFillRectPixels( renderer.get(), &track );
+                    SDL_Rect fill = track;
+                    if( activity->progress ) {
+                        fill.w = static_cast<int>( track.w * *activity->progress );
+                    } else {
+                        fill.w = std::max( 1, track.w / 5 );
+                        const float phase = ( SDL_GetTicks() % 1800 ) / 900.f;
+                        fill.x += static_cast<int>( ( track.w - fill.w ) * ( 1.f - std::abs( phase - 1.f ) ) );
+                    }
+                    SDL_SetRenderDrawColor( renderer.get(), 232, 175, 66, 255 );
+                    if( fill.w > 0 ) { RenderFillRectPixels( renderer.get(), &fill ); }
+                }
+                end_panel( destination );
+            }
+    }
     SDL_Rect mission_box{ area[0] + area[2] - right_width - pad, top, right_width, font->height * 2 + 2 * pad };
     const point mission_size = panel_size( mission_box.w, mission_box.h, "FP3D_HUD_MISSION_SCALE" );
     const SDL_Rect mission_dest{ area[0] + area[2] - pad - mission_size.x, top,
@@ -1596,11 +1795,18 @@ static void draw_fp3d_hud()
     }
 
     end_panel( mission_dest );
+    const bool time_controls = g && fp3d_compositor::has_time_controls();
+    const int time_columns = compass_width < 30 * font->width ? 2 : 4;
+    const int time_button_height = font->height + pad;
+    const int time_button_rows = time_controls ? 4 / time_columns : 0;
     SDL_Rect time_box{ compass_x, compass_box.y + compass_box.h + pad, compass_width,
-                       font->height * 2 + 2 * pad };
-    const point time_size = panel_size( time_box.w, time_box.h, "FP3D_HUD_TIME_SCALE" );
+                       font->height * 2 + 2 * pad + time_button_rows * ( time_button_height + pad ) };
+    const int time_top = compass_dest.y + compass_dest.h + pad;
+    const point time_size = fit_panel( panel_size( time_box.w, time_box.h, "FP3D_HUD_TIME_SCALE" ),
+                                      area[2] - 2 * pad,
+                                      std::max( 1, stack_top - time_top ) );
     const SDL_Rect time_dest{ area[0] + ( area[2] - time_size.x ) / 2,
-                             compass_dest.y + compass_dest.h + pad, time_size.x, time_size.y };
+                             time_top, time_size.x, time_size.y };
     begin_panel( time_box, time_dest );
     SDL_SetRenderDrawColor( renderer.get(), 8, 12, 16, 185 );
     RenderFillRectPixels( renderer.get(), &time_box );
@@ -1611,11 +1817,47 @@ static void draw_fp3d_hud()
     draw_string( *font, renderer, geometry, utf8_truncate( "温度 " + hud.temperature,
                  ( time_box.w - 2 * pad ) / font->width ),
                  point( time_box.x + pad, time_box.y + pad + font->height ), fp3d_ui_yellow );
+    if( time_controls ) {
+        const avatar &you = get_avatar();
+        const bool ready = !activity && !you.activity && !you.is_dead_state();
+        const bool stoppable = activity && activity->can_cancel && fp3d_hud::is_waiting( you );
+        const std::array buttons{
+            std::pair{ _( "停止" ), fp3d_hud::command::stop_waiting },
+            std::pair{ _( "等待" ), fp3d_hud::command::wait },
+            std::pair{ _( "5 分钟" ), fp3d_hud::command::wait_five },
+            std::pair{ _( "睡眠" ), fp3d_hud::command::sleep }
+        };
+        const int gap = std::max( 2, pad / 2 );
+        const int w = ( time_box.w - 2 * pad - ( time_columns - 1 ) * gap ) / time_columns;
+        const int y = time_box.y + 2 * ( font->height + pad );
+        if( w > 0 ) {
+            for( size_t i = 0; i < buttons.size(); ++i ) {
+                const SDL_Rect box{ time_box.x + pad + static_cast<int>( i % time_columns ) * ( w + gap ),
+                                    y + static_cast<int>( i / time_columns ) * ( time_button_height + pad ),
+                                    w, time_button_height };
+                const auto &[label, command] = buttons[i];
+                hud_button( time_box, time_dest, box, utf8_truncate( label, w / font->width ),
+                            command, i == 0 ? stoppable : ready );
+            }
+        }
+    }
     end_panel( time_dest );
-    const auto &details = fp3d_compositor::target_details();
+    std::string target_sprite;
+    const auto &details = fp3d_compositor::target_details( &target_sprite );
+    static unsigned target_icon_revision = 0;
+    static std::string target_icon_id;
+    static SDL_Texture_Ptr target_icon;
+    if( target_icon_id != target_sprite || target_icon_revision != icon_revision ) {
+        target_icon_id = target_sprite;
+        target_icon_revision = icon_revision;
+        target_icon = target_sprite.empty() ? SDL_Texture_Ptr{} : fp3d_materials::tileset_icon( target_sprite );
+    }
     const int look_y = time_box.y + time_box.h + pad;
-    const int columns = ( time_box.w - 2 * pad ) / font->width;
-    const int max_rows = std::min( 14, ( area[1] + area[3] / 2 - look_y - 3 * pad ) / font->height );
+    const int portrait_size = target_icon ? 2 * font->height : 0;
+    const int columns = ( time_box.w - 2 * pad - portrait_size ) / font->width;
+    const int look_top = time_dest.y + time_dest.h + pad;
+    const int max_rows = std::min( 14, ( stack_top - look_top - 2 * pad ) /
+                                  std::max( 1, font->height / 2 ) );
     if( !details.empty() && columns > 0 && max_rows > 0 ) {
         std::vector<fp3d_hud::data::message_entry> rows;
         for( const auto &detail : details ) {
@@ -1635,14 +1877,20 @@ static void draw_fp3d_hud()
         }
         SDL_Rect look_box{ time_box.x, look_y, time_box.w,
                            static_cast<int>( rows.size() ) * font->height + 2 * pad };
-        const point look_size = panel_size( look_box.w, look_box.h, "FP3D_HUD_TARGET_SCALE" );
+        const point look_size = fit_panel( panel_size( look_box.w, look_box.h, "FP3D_HUD_TARGET_SCALE" ),
+                                          area[2] - 2 * pad, stack_top - look_top );
         const SDL_Rect look_dest{ area[0] + ( area[2] - look_size.x ) / 2,
-                                 time_dest.y + time_dest.h + pad, look_size.x, look_size.y };
+                                 look_top, look_size.x, look_size.y };
         begin_panel( look_box, look_dest );
         SDL_SetRenderDrawColor( renderer.get(), 8, 12, 16, 195 );
         RenderFillRectPixels( renderer.get(), &look_box );
         SDL_SetRenderDrawColor( renderer.get(), 255, 220, 80, 225 );
         RenderRectPixels( renderer.get(), &look_box );
+        if( target_icon ) {
+            const SDL_Rect portrait{ look_box.x + look_box.w - portrait_size - pad,
+                                     look_box.y + pad, portrait_size, portrait_size };
+            RenderTexturePixels( renderer.get(), target_icon.get(), nullptr, &portrait );
+        }
         int row_y = look_box.y + pad;
         for( const auto &row : rows ) {
             int color = cata_cursesport::colorpairs[row.color.to_color_pair_index()].FG;
@@ -4008,7 +4256,7 @@ static void CheckMessages()
     while( SDL_PollEvent( &ev ) ) {
         bool modern_single_press = false;
 #if defined(ENABLE_FP3D)
-        if( fp3d_compositor::process_event( ev ) ) {
+        if( handle_fp3d_hud_mouse( ev ) || fp3d_compositor::process_event( ev ) ) {
             needupdate = true;
             continue;
         }
@@ -5197,17 +5445,9 @@ window_dimensions get_window_dimensions( const point &pos, const point &size )
     return get_window_dimensions( {}, pos, size );
 }
 
-std::optional<tripoint_bub_ms> input_context::get_coordinates( const catacurses::window
-        &capture_win_, const point &offset, const bool center_cursor ) const
+static std::optional<tripoint_bub_ms> map_coordinates_at( const catacurses::window &capture_win,
+        const point &offset, const point &coordinate )
 {
-    // This information is required by curses, but is not (currently) used in SDL
-    ( void ) center_cursor;
-
-    if( !coordinate_input_received ) {
-        return std::nullopt;
-    }
-
-    const catacurses::window &capture_win = capture_win_ ? capture_win_ : g->w_terrain;
     const window_dimensions dim = get_window_dimensions( capture_win );
 
     const point &win_min = dim.window_pos_pixel;
@@ -5236,6 +5476,26 @@ std::optional<tripoint_bub_ms> input_context::get_coordinates( const catacurses:
 
     return tripoint_bub_ms( p, get_map().get_abs_sub().z() );
 }
+
+std::optional<tripoint_bub_ms> input_context::get_coordinates( const catacurses::window
+        &capture_win, const point &offset, const bool ) const
+{
+    return coordinate_input_received ?
+           map_coordinates_at( capture_win ? capture_win : g->w_terrain, offset, coordinate ) :
+           std::nullopt;
+}
+
+#if defined(ENABLE_FP3D)
+std::optional<tripoint_bub_ms> modern_2d_pointer_tile()
+{
+    if( !g || !g->w_terrain || g->ter_view_p.z() != get_avatar().posz() ) {
+        return std::nullopt;
+    }
+    point cursor;
+    MousePositionPixels( &cursor.x, &cursor.y );
+    return map_coordinates_at( g->w_terrain, g->ter_view_p.raw().xy(), cursor );
+}
+#endif
 
 int get_terminal_width()
 {

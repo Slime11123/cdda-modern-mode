@@ -31,7 +31,7 @@ struct target {
     std::optional<edge_outline> outline = std::nullopt;
     // Vehicle-only identity. No pointers escape the game-thread snapshot.
     int vehicle_part = -1;
-    std::optional<tripoint_abs_ms> vehicle_origin;
+    std::optional<tripoint_abs_ms> vehicle_origin = std::nullopt;
     int vehicle_mount_x = 0;
     int vehicle_mount_y = 0;
 };

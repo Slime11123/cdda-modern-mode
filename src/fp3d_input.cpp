@@ -60,6 +60,8 @@ input_context modern_2d_context()
     result.register_action( "MODERN_2D_EAST", to_translation( "2D现代 向东移动" ) );
     result.register_action( "MODERN_2D_WAIT", to_translation( "2D现代 等待一回合" ) );
     result.register_action( "MODERN_2D_RUN", to_translation( "2D现代 切换奔跑 / 行走" ) );
+    result.register_action( "FP3D_INTERACT", to_translation( "2D 交互 / 长按情境操作" ) );
+    result.register_action( "FP3D_HIGHLIGHT", to_translation( "按住高亮附近目标" ) );
     result.register_action( "FP3D_PANEL", to_translation( "2D现代 综合生存面板" ) );
     result.register_action( "FP3D_ACTIONS", to_translation( "2D现代 快捷行动菜单" ) );
     return result;
@@ -89,6 +91,7 @@ input_context context()
          } ) {
         result.register_action( entry.first, to_translation( entry.second ) );
     }
+    result.register_action( "FP3D_HIGHLIGHT", to_translation( "按住高亮俯视目标" ) );
     for( int slot = 1; slot <= 8; ++slot ) {
         result.register_action( "FP3D_SLOT_" + std::to_string( slot ),
                                 to_translation( "3D 快捷栏切换手持" ) );
@@ -100,6 +103,19 @@ input_context context()
 
 std::string resolve( mode controls, const input_event &event, float yaw, bool driving )
 {
+    if( driving && controls != mode::original_2d && event.type == input_event_t::keyboard_code &&
+        event.modifiers.empty() ) {
+        switch( event.get_first_input() ) {
+            case 'w': return action_ident( ACTION_MOVE_FORTH );
+            case 's': return action_ident( ACTION_MOVE_BACK );
+            case 'a': return action_ident( ACTION_MOVE_LEFT );
+            case 'd': return action_ident( ACTION_MOVE_RIGHT );
+            case 'h': return action_ident( ACTION_SMASH );
+            case 'e': return action_ident( ACTION_CONTROL_VEHICLE );
+            case 'q': return "FP3D_VEHICLE_DEVICES";
+            default: break;
+        }
+    }
     if( controls == mode::modern_2d ) {
         const auto command = modern_2d_context().input_to_action( event );
         if( command == "FP3D_PANEL" || command == "FP3D_ACTIONS" ) {
@@ -173,22 +189,41 @@ std::string resolve( mode controls, const input_event &event, float yaw, bool dr
                              driving ? iso_rotate::no : iso_rotate::yes ) );
 }
 
+vehicle *vehicle_controls_at( const avatar &you, const map &here )
+{
+    if( you.is_dead_state() ) {
+        return nullptr;
+    }
+    const auto vp = here.veh_at( you.pos_bub( here ) );
+    if( !vp || vp->vehicle().is_appliance() ) { return nullptr; }
+    vehicle &car = vp->vehicle();
+    static const itype_id animal( "animal" );
+    if( vp.avail_part_with_feature( "CONTROLS" ) ||
+        ( vp.avail_part_with_feature( "CONTROL_ANIMAL" ) && car.has_engine_type( animal, false ) &&
+          car.get_harnessed_animal( here ) ) ) {
+        return &car;
+    }
+    return nullptr;
+}
+
 bool vehicle_controls()
 {
     avatar &you = get_avatar();
-    if( you.is_dead_state() ) {
-        return false;
-    }
+    if( you.is_dead_state() ) { return false; }
     map &here = get_map();
-    const auto vp = here.veh_at( you.pos_bub( here ) );
-    return ( vp && vp->vehicle().player_in_control( here, you ) ) || ( g && g->remoteveh() );
+    if( const vehicle *local = vehicle_controls_at( you, here );
+        local && you.controlling_vehicle && local->player_in_control( here, you ) ) {
+        return true;
+    }
+    return g && g->remoteveh();
 }
 
 void register_world_actions( input_context &world )
 {
     for( const char *command : {
              "FP3D_INTERACT", "FP3D_INTERACT_LONG", "FP3D_PICKUP",
-             "FP3D_PICKUP_LONG", "FP3D_ATTACK", "FP3D_AIM", "FP3D_PANEL", "FP3D_MAP", "FP3D_ACTIONS"
+             "FP3D_PICKUP_LONG", "FP3D_ATTACK", "FP3D_AIM", "FP3D_PANEL", "FP3D_MAP", "FP3D_ACTIONS",
+             "FP3D_VEHICLE_DEVICES"
          } ) {
         world.register_action( command );
     }
@@ -235,7 +270,7 @@ bool gestures::mouse_button( unsigned button, bool down, unsigned now )
            event( pressed, true, now ) : event( released, true, now );
 }
 
-bool gestures::event( const input_event &input, bool down, unsigned now )
+bool gestures::event( const input_event &input, bool down, unsigned now, mode profile )
 {
     if( input.sequence.empty() ) {
         return false;
@@ -254,7 +289,8 @@ bool gestures::event( const input_event &input, bool down, unsigned now )
         buttons.erase( it );
         return true;
     }
-    const std::string command = context().input_to_action( input );
+    const auto bindings = profile == mode::modern_2d ? modern_2d_context() : context();
+    const std::string command = bindings.input_to_action( input );
     // Keyboard commands continue through the native dispatcher. Mouse buttons
     // are consumed by the compositor, so queue their rebound one-shot actions.
     const bool mouse_action = input.type == input_event_t::mouse &&

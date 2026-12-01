@@ -63,6 +63,7 @@ void rescale_tileset( int size );
 bool save_screenshot( const std::string &file_path );
 #if defined(ENABLE_FP3D)
 SDL_Texture_Ptr copy_2d_display_buffer();
+std::optional<tripoint_bub_ms> modern_2d_pointer_tile();
 // Scoped to the title screen; other dialogs and game modes keep normal rendering.
 void set_main_menu_demo_active( bool active );
 bool is_main_menu_demo_active();

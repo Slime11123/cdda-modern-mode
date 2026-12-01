@@ -33,6 +33,7 @@ struct partial_con {
     int counter = 0;
     std::list<item> components;
     construction_id id = construction_id( -1 );
+    unsigned furniture_turns = 0;
 };
 
 template <>

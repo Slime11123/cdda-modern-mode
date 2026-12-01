@@ -1261,7 +1261,8 @@ std::pair<std::map<tripoint_bub_ms, const construction *>, std::vector<construct
 }
 
 // Shared native commitment step. Selection/UI stays with each caller.
-static bool start_construction_at( const construction &con, const tripoint_bub_ms &pnt )
+static bool start_construction_at( const construction &con, const tripoint_bub_ms &pnt,
+                                   unsigned furniture_turns = 0 )
 {
     avatar &player_character = get_avatar();
     map &here = get_map();
@@ -1295,6 +1296,7 @@ static bool start_construction_at( const construction &con, const tripoint_bub_m
         }
     }
     pc.components = used;
+    pc.furniture_turns = con.post_is_furniture ? furniture_turns : 0;
     here.partial_con_set( pnt, pc );
     for( const auto &it : con.requirements->get_tools() ) {
         player_character.consume_tools( it );
@@ -1320,6 +1322,9 @@ void place_construction( std::vector<construction_group_str_id> const &groups )
 
     bool blink = true;
     std::optional<tripoint_bub_ms> mouse_pos;
+#if defined(ENABLE_FP3D)
+    unsigned furniture_turns = 0;
+#endif
 
 #if defined( TILES )
     on_out_of_scope reenable_occlusion( []() {
@@ -1337,7 +1342,7 @@ void place_construction( std::vector<construction_group_str_id> const &groups )
     const tripoint_bub_ms &loc = player_character.pos_bub();
     const std::optional<tripoint_bub_ms> pnt_ =
 #if defined(ENABLE_FP3D)
-        fp3d_compositor::turn_based() ? fp3d_construction::choose( valid ) :
+        fp3d_compositor::turn_based() ? fp3d_construction::choose( valid, furniture_turns ) :
 #endif
         choose_adjacent(
                 loc, _( "Construct where?" ),
@@ -1376,7 +1381,7 @@ void place_construction( std::vector<construction_group_str_id> const &groups )
     if( fp3d_compositor::turn_based() ) {
         const fp3d_targeting::target target{ player_character.pos_abs(), here.get_abs( pnt ),
                                              fp3d_targeting::kind::terrain, here.ter( pnt ).id().str() };
-        fp3d_construction::start( con.str_id, target );
+        fp3d_construction::start( con.str_id, target, furniture_turns );
         return;
     }
 #endif
@@ -1403,6 +1408,7 @@ void complete_construction( Character *you )
         return;
     }
     const construction &built = pc->id.obj();
+    const unsigned furniture_turns = pc->furniture_turns;
     you->activity.str_values.emplace_back( built.str_id );
     const auto award_xp = [&]( Character & practicer ) {
         for( const auto &pr : built.required_skills ) {
@@ -1458,7 +1464,9 @@ void complete_construction( Character *you )
     // Make the terrain change
     if( !built.post_terrain.empty() ) {
         if( built.post_is_furniture ) {
-            here.furn_set( terp, furn_str_id( built.post_terrain ) );
+            if( here.furn_set( terp, furn_str_id( built.post_terrain ) ) ) {
+                here.set_furniture_turns( terp, furniture_turns );
+            }
         } else {
             here.ter_set( terp, ter_str_id( built.post_terrain ) );
         }
@@ -2823,7 +2831,7 @@ bool construction_str_id::is_valid() const
 
 #if defined(TILES) && defined(ENABLE_FP3D)
 bool fp3d_construction::start( const construction_str_id &project,
-                              const fp3d_targeting::target &target )
+                              const fp3d_targeting::target &target, unsigned furniture_turns )
 {
     if( !project.is_valid() ) {
         return false;
@@ -2845,6 +2853,6 @@ bool fp3d_construction::start( const construction_str_id &project,
             return false;
         }
     }
-    return start_construction_at( con, here.get_bub( target.position ) );
+    return start_construction_at( con, here.get_bub( target.position ), furniture_turns );
 }
 #endif

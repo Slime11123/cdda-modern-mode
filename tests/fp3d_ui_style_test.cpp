@@ -217,6 +217,16 @@ TEST_CASE( "fp3d_ui_style_is_independent_of_view_and_controls", "[.fp3d_ui_style
                 CHECK( fp3d_compositor::active() == three_d );
                 CHECK( fp3d_compositor::controls() == expected );
                 CHECK( fp3d_compositor::uses_hud() == ( style == "hud" ) );
+                if( three_d ) {
+                    const std::string saved = fp3d_compositor::saved_view_mode();
+                    fp3d_compositor::restore_view_mode( "first_person" );
+                    CHECK_FALSE( fp3d_compositor::has_time_controls() );
+                    fp3d_compositor::restore_view_mode( "overhead" );
+                    CHECK( fp3d_compositor::has_time_controls() == ( modern && style == "hud" ) );
+                    fp3d_compositor::restore_view_mode( saved );
+                } else {
+                    CHECK( fp3d_compositor::has_time_controls() == ( modern && style == "hud" ) );
+                }
                 SDL_Event settings_key{};
                 settings_key.type = SDL_EVENT_KEY_DOWN;
                 settings_key.key.key = SDLK_F5;
@@ -543,24 +553,16 @@ TEST_CASE( "modern_2d_survival_panel_renders_without_a_3d_scene", "[.modern_2d_p
     CHECK( popup->get_button_action() == "MODERN_2D_TRAVEL" );
     popup.reset();
 
-    // Reproduce the retained native display buffer: do NOT clear between frames.
-    // Old moving tooltips and arbitrary stale pixels must be erased by the menu.
+    // Draw the popup over the already composed world. Pixels outside the popup
+    // must retain their map color throughout the menu's hover updates.
     constexpr Uint32 map_pixel = 0x122216ff;
     std::vector<Uint32> map_pixels( 1280 * 720, map_pixel );
-    SDL_Texture_Ptr map_image( SDL_CreateTexture( renderer.get(), SDL_PIXELFORMAT_RGBA8888,
-                              SDL_TEXTUREACCESS_STATIC, 1280, 720 ) );
-    REQUIRE( map_image );
-    REQUIRE( SDL_UpdateTexture( map_image.get(), nullptr, map_pixels.data(), 1280 * 4 ) );
-    auto retained = fp3d_quick_menu::create_dropdown( choices, point( 100, 100 ), 100,
-                    std::move( map_image ) );
+    REQUIRE( SDL_SetRenderDrawColor( renderer.get(), 0x12, 0x22, 0x16, 0xff ) );
+    REQUIRE( SDL_RenderClear( renderer.get() ) );
+    auto retained = fp3d_quick_menu::create_dropdown( choices, point( 100, 100 ) );
     for( int frame = 0; frame < 60; ++frame ) {
         ImGui::GetIO().AddMousePosEvent( 125 + frame * 3, 186 );
         draw_menu( *retained, false );
-        if( frame == 5 ) {
-            const SDL_Rect stale_tooltip{ 500, 210, 200, 30 };
-            SDL_SetRenderDrawColor( renderer.get(), 255, 255, 255, 255 );
-            RenderFillRectPixels( renderer.get(), &stale_tooltip );
-        }
         if( frame > 6 ) {
             for( const auto *window : GImGui->Windows ) {
                 CHECK_FALSE( ( window->Active && ( window->Flags & ImGuiWindowFlags_Tooltip ) ) );

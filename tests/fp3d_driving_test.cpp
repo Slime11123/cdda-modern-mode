@@ -1,5 +1,6 @@
 #include "fp3d_input.h"
 #if defined(TILES) && defined(ENABLE_FP3D)
+#include "fp3d_hud.h"
 #include <algorithm>
 #include <cstdlib>
 #include <fstream>
@@ -8,6 +9,7 @@
 #include "avatar.h"
 #include "calendar.h"
 #include "cata_catch.h"
+#include "cata_scope_helpers.h"
 #include "input.h"
 #include "json.h"
 #include "map.h"
@@ -16,6 +18,49 @@
 #include "rng.h"
 #include "vehicle.h"
 #include "vpart_range.h"
+
+TEST_CASE( "fp3d_driver_station_and_control_are_independent", "[fp3d][driver_hud]" )
+{
+    clear_avatar();
+    clear_map();
+    clear_vehicles();
+    map &here = get_map();
+    avatar &you = get_avatar();
+    vehicle *car = here.add_vehicle( vproto_id( "car" ), tripoint_bub_ms( 65, 65, 0 ),
+                                     0_degrees, 100, 0 );
+    REQUIRE( car );
+    on_out_of_scope reset( [&]() {
+        if( you.in_vehicle ) { here.unboard_vehicle( you.pos_bub( here ) ); }
+        you.controlling_vehicle = false;
+        clear_vehicles();
+    } );
+    CHECK_FALSE( fp3d_hud::vehicle_status( you, here ) );
+    const auto controls = car->get_avail_parts( "CONTROLS" );
+    REQUIRE( controls.begin() != controls.end() );
+    const auto driver = *controls.begin();
+    const auto position = driver.pos_bub( here );
+    here.board_vehicle( position, &you );
+    REQUIRE( fp3d_hud::vehicle_status( you, here ) );
+    CHECK_FALSE( fp3d_input::vehicle_controls() );
+    CHECK_FALSE( fp3d_hud::vehicle_status( you, here )->controlling );
+    for( const auto mode : { fp3d_input::mode::modern_2d, fp3d_input::mode::first_person_3d } ) {
+        const auto key = []( char c ) { return input_event( c, input_event_t::keyboard_code ); };
+        CHECK( fp3d_input::resolve( mode, key( 'e' ), 0, false ).empty() );
+        CHECK( look_up_action( fp3d_input::resolve( mode, key( 'e' ), 0, true ) ) == ACTION_CONTROL_VEHICLE );
+        CHECK( look_up_action( fp3d_input::resolve( mode, key( ' ' ), 0, true ) ) == ACTION_PAUSE );
+        CHECK( look_up_action( fp3d_input::resolve( mode, key( 'h' ), 0, true ) ) == ACTION_SMASH );
+        CHECK( fp3d_input::resolve( mode, key( 'h' ), 0, false ).empty() );
+        CHECK( fp3d_input::resolve( mode, key( 'q' ), 0, true ) == "FP3D_VEHICLE_DEVICES" );
+    }
+    you.controlling_vehicle = true;
+    CHECK( fp3d_input::vehicle_controls() );
+    CHECK( fp3d_hud::vehicle_status( you, here )->controlling );
+    you.controlling_vehicle = false;
+    CHECK_FALSE( fp3d_input::vehicle_controls() );
+    CHECK( fp3d_hud::vehicle_status( you, here ) );
+    car->set_hp( car->part( driver.part_index() ), 0, true );
+    CHECK_FALSE( fp3d_hud::vehicle_status( you, here ) );
+}
 
 // Same native physics in both modes; only the driver's command translation differs.
 // This deliberately runs vehmove/idle, not a synthetic velocity calculation.

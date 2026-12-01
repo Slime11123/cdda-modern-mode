@@ -247,7 +247,7 @@ std::optional<target> ray( const fp3d_snapshot::scene_snapshot &scene, float yaw
                 if( !segment ) {
                     continue;
                 }
-                const auto part = fp3d_furniture::rotated( *segment, facing );
+                const auto part = fp3d_furniture::rotated( *segment, ( facing + 4 - tile->furniture_turns ) % 4 );
                 box( part.x, part.z, part.width, part.depth, part.bottom, part.top,
                      tile->appliance.empty() ? kind::furniture : kind::appliance, false, part.round );
             }
@@ -343,18 +343,11 @@ std::optional<target> ray( const fp3d_snapshot::scene_snapshot &scene, float yaw
             if( !special ) {
                 return std::vector<fp3d_furniture::part>{};
             }
-            const auto adjacent = [&]( const tripoint_rel_ms &direction ) {
-                const auto *other = cell_at( tile->position + direction );
-                return other && fp3d_snapshot::fence_connects( tile->terrain, other->terrain );
-            };
             const auto links = fp3d_snapshot::is_prison_barrier( tile->terrain ) ?
                                fp3d_scene::prison_barrier_links( *tile, cell_at ) :
-                               std::array<bool, 4>{ adjacent( tripoint_rel_ms::north ),
-                                   adjacent( tripoint_rel_ms::east ), adjacent( tripoint_rel_ms::south ),
-                                   adjacent( tripoint_rel_ms::west ) };
+                               fp3d_scene::fence_links( *tile, cell_at );
             const bool along_x = fp3d_snapshot::chain_gate_along_x( links );
-            const bool open = tile->terrain.size() >= 2 &&
-                              tile->terrain.compare( tile->terrain.size() - 2, 2, "_o" ) == 0;
+            const bool open = fp3d_snapshot::fence_gate_open( tile->terrain );
             const float inward = open ? fp3d_scene::door_inward( *tile, along_x, false, cell_at ) : 0.f;
             if( fp3d_snapshot::is_chain_gate( tile->terrain ) ) {
                 return fp3d_snapshot::chain_gate_parts( tile->terrain, along_x, inward );
@@ -362,10 +355,18 @@ std::optional<target> ray( const fp3d_snapshot::scene_snapshot &scene, float yaw
             return fp3d_snapshot::terrain_model_parts( tile->terrain, links, inward );
         }();
         if( const auto *prop = fp3d_furniture::world_prop( tile->terrain ) ) {
-            const unsigned turn = fp3d_scene::world_prop_turn( *tile, *prop, cell_at );
-            for( const auto &original : fp3d_furniture::parts( prop->shape ) ) {
-                const auto part = fp3d_furniture::rotated( original, ( 4 - turn ) % 4 );
-                box( part.x, part.z, part.width, part.depth, part.bottom, part.top );
+            if( fp3d_snapshot::is_connected_fence_prop( tile->terrain ) ) {
+                for( const auto &part : fp3d_snapshot::terrain_model_parts( tile->terrain,
+                         fp3d_scene::fence_links( *tile, cell_at ) ) ) {
+                    box( part.x, part.z, part.width, part.depth, part.bottom, part.top );
+                }
+            } else {
+                const unsigned turn = fp3d_scene::world_prop_turn( *tile, *prop, cell_at );
+                for( const auto &original : fp3d_furniture::parts( prop->shape ) ) {
+                    const auto part = fp3d_furniture::rotated( original, ( 4 - turn ) % 4 );
+                    box( part.x, part.z, part.width, part.depth, part.bottom, part.top,
+                         kind::terrain, false, prop->shape == fp3d_furniture::kind::prop_stump && part.round );
+                }
             }
         } else if( fp3d_scene::glass_wall( *tile ) || tile->terrain == "t_glass_railing" ) {
             for( const auto &part : fp3d_snapshot::glass_barrier_parts(
@@ -380,13 +381,8 @@ std::optional<target> ray( const fp3d_snapshot::scene_snapshot &scene, float yaw
                 box( part.x, part.z, part.width, part.depth, part.bottom, part.top );
             }
         } else if( tile->kind == terrain::fence ) {
-            const auto linked = [&]( const tripoint_rel_ms &direction ) {
-                const auto *other = cell_at( tile->position + direction );
-                return other && fp3d_snapshot::fence_connects( tile->terrain, other->terrain );
-            };
             for( const auto &part : fp3d_snapshot::fence_parts(
-                { linked( tripoint_rel_ms::north ), linked( tripoint_rel_ms::east ),
-                  linked( tripoint_rel_ms::south ), linked( tripoint_rel_ms::west ) },
+                fp3d_scene::fence_links( *tile, cell_at ),
                 tile->terrain == "t_chainfence_posts" ||
                 tile->terrain == "t_chickenwire_fence_post" ||
                 tile->terrain == "t_fence_post" ) ) {
@@ -638,9 +634,13 @@ std::optional<target> ray( const fp3d_snapshot::scene_snapshot &scene, float yaw
         const float height = image.height * image.display_scale;
         const float top = height - .04f;
         if( distance < fp3d_camera::near_clip || distance > reach || distance >= nearest_sprite ||
-            height <= .04f || std::abs( side ) > height / 2 || rise < 0 || rise > top ) { continue; }
-        if( const auto *alpha = fp3d_materials::sprite_alpha( image, SDL_GetTicks() ) ) {
-            float u = side / height + .5f;
+            height <= .04f || rise < 0 || rise > top ) { continue; }
+        float aspect = 1.f;
+        const auto *alpha = fp3d_materials::sprite_alpha( image, SDL_GetTicks(), &aspect );
+        const float width = height * aspect;
+        if( std::abs( side ) > width / 2 ) { continue; }
+        if( alpha ) {
+            float u = side / width + .5f;
             if( image.mirrored ) { u = 1.f - u; }
             const float v = 1.f - rise / top;
             if( !alpha->opaque( std::min( alpha->width - 1, static_cast<int>( u * alpha->width ) ),

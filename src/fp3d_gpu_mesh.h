@@ -223,6 +223,7 @@ struct indexed_draw {
     SDL_GPUBuffer *instances;
     SDL_GPUBuffer *instance_light = nullptr;
     bool use_tangents = false;
+    Uint32 indirect_index = SDL_MAX_UINT32;
 
     indexed_draw( const indexed_mesh *mesh, Uint32 first_index, Uint32 index_count,
                   Uint32 first_instance, Uint32 instance_count, SDL_GPUBuffer *instances ) :
@@ -237,26 +238,44 @@ struct indexed_draw {
     }
 
     bool record( SDL_GPURenderPass *pass ) const {
-        if( !pass || !ready() ) {
-            return SDL_SetError( "FP3D indexed draw is not ready" );
-        }
-        if( instances ) {
-            const SDL_GPUBufferBinding binding{ instances, 0 };
-            SDL_BindGPUVertexBuffers( pass, 1, &binding, 1 );
-        }
-        if( instance_light ) {
-            const SDL_GPUBufferBinding binding{ instance_light, 0 };
-            SDL_BindGPUVertexBuffers( pass, 2, &binding, 1 );
-        }
-        if( use_tangents ) {
-            if( !mesh->tangent_buffer() ) {
-                return SDL_SetError( "Missing Iris mesh tangent buffer" );
-            }
-            const SDL_GPUBufferBinding binding{ mesh->tangent_buffer(), 0 };
-            SDL_BindGPUVertexBuffers( pass, instance_light ? 3 : 2, &binding, 1 );
+        if( !bind_instance_streams( pass ) ) {
+            return false;
         }
         return mesh->draw_range( pass, first_index, index_count, instance_count, first_instance );
     }
+
+    bool record_indirect( SDL_GPURenderPass *pass, SDL_GPUBuffer *commands, Uint32 count ) const {
+        return bind_instance_streams( pass ) && mesh->draw_indirect( pass, commands, count,
+                indirect_index * sizeof( SDL_GPUIndexedIndirectDrawCommand ) );
+    }
+
+    bool shares_bindings( const indexed_draw &other ) const {
+        return mesh == other.mesh && instances == other.instances &&
+               instance_light == other.instance_light && use_tangents == other.use_tangents;
+    }
+
+    private:
+        bool bind_instance_streams( SDL_GPURenderPass *pass ) const {
+            if( !pass || !ready() ) {
+            return SDL_SetError( "FP3D indexed draw is not ready" );
+            }
+            if( instances ) {
+                const SDL_GPUBufferBinding binding{ instances, 0 };
+                SDL_BindGPUVertexBuffers( pass, 1, &binding, 1 );
+            }
+            if( instance_light ) {
+                const SDL_GPUBufferBinding binding{ instance_light, 0 };
+                SDL_BindGPUVertexBuffers( pass, 2, &binding, 1 );
+            }
+            if( use_tangents ) {
+                if( !mesh->tangent_buffer() ) {
+                    return SDL_SetError( "Missing Iris mesh tangent buffer" );
+                }
+                const SDL_GPUBufferBinding binding{ mesh->tangent_buffer(), 0 };
+                SDL_BindGPUVertexBuffers( pass, instance_light ? 3 : 2, &binding, 1 );
+            }
+            return true;
+        }
 };
 } // namespace fp3d_gpu
 #endif // CATA_SRC_FP3D_GPU_MESH_H

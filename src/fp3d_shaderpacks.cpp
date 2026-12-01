@@ -673,9 +673,11 @@ std::string_view native_graphics_fallback( std::string_view program )
     // Each entry names the feature available when the pack-specific draw is
     // unavailable. Other unresolved programs stay blocking.
     static const std::map<std::string_view, std::string_view> reasons{
+        { "gbuffers_block_translucent", "透明方块沿用 CDDA 原生混合" },
         { "gbuffers_clouds", "采用 CDDA 原生云层和天气输入" },
         { "gbuffers_damagedblock", "采用 CDDA 原生破坏表现" },
         { "gbuffers_entities_glowing", "保留原生实体绘制，缺少独立发光轮廓" },
+        { "gbuffers_entities_translucent", "透明实体沿用 CDDA 原生混合" },
         { "gbuffers_lightning", "保留 CDDA 原生闪光和场景闪电参数" },
         { "gbuffers_line", "使用原生交互轮廓和瞄准线" },
         { "gbuffers_skybasic", "采用 CDDA 原生天空输入" },
@@ -845,6 +847,9 @@ iris_compile_state compile_iris_sources( iris_selection selection, const fs::pat
             std::vector<std::string> args{ python, script, input.u8string(), output.u8string(), "--stage",
                     stage, "--auto-pack-bindings", "--format", "dxil", "--reflect", "--cache" };
             append_iris_defines( args, optional_features );
+            if( native_geometry ) {
+                args.push_back( "--native-atlas-coverage" );
+            }
             if( stage == "vert" ) {
                 args.push_back( terrain ? "--native-terrain-vertices" :
                                 shadow ? "--native-shadow-vertices" :

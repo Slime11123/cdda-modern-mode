@@ -1772,6 +1772,7 @@ bool map::furn_set( const tripoint_bub_ms &p, const furn_id &new_furniture, cons
         return true;
     }
 
+    set_furniture_turns( p, 0 );
     current_submap->set_furn( l, new_target_furniture );
     current_submap->set_map_damage( point_sm_ms( l ), 0 );
 
@@ -6192,6 +6193,40 @@ partial_con *map::partial_con_at( const tripoint_bub_ms &p )
         return &it->second;
     }
     return nullptr;
+}
+
+static constexpr const char *furniture_turns_cosmetic = "FP3D_FURNITURE_TURNS";
+
+unsigned map::furniture_turns( const tripoint_bub_ms &p ) const
+{
+    point_sm_ms local;
+    const submap *sm = get_submap_at( p, local );
+    if( !sm ) {
+        return 0;
+    }
+    for( const auto &cosmetic : sm->cosmetics ) {
+        if( cosmetic.pos == local && cosmetic.type == furniture_turns_cosmetic &&
+            cosmetic.str.size() == 1 && cosmetic.str[0] >= '1' && cosmetic.str[0] <= '3' ) {
+            return cosmetic.str[0] - '0';
+        }
+    }
+    return 0;
+}
+
+void map::set_furniture_turns( const tripoint_bub_ms &p, unsigned turns )
+{
+    point_sm_ms local;
+    submap *sm = get_submap_at( p, local );
+    if( !sm ) {
+        return;
+    }
+    auto &cosmetics = sm->cosmetics;
+    cosmetics.erase( std::remove_if( cosmetics.begin(), cosmetics.end(), [&]( const auto &cosmetic ) {
+        return cosmetic.pos == local && cosmetic.type == furniture_turns_cosmetic;
+    } ), cosmetics.end() );
+    if( turns % 4 ) {
+        sm->insert_cosmetic( local, furniture_turns_cosmetic, std::to_string( turns % 4 ) );
+    }
 }
 
 void map::partial_con_remove( const tripoint_bub_ms &p )

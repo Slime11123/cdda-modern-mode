@@ -21,7 +21,7 @@ struct panel_setting {
     const char *option;
     const char *label;
 };
-inline constexpr std::array<panel_setting, 10> panel_settings = {{
+inline constexpr std::array<panel_setting, 12> panel_settings = {{
         { "FP3D_HUD_MAP_SCALE", "小地图" },
         { "FP3D_HUD_BODY_SCALE", "身体血量" },
         { "FP3D_HUD_EFFECTS_SCALE", "状态效果" },
@@ -31,8 +31,29 @@ inline constexpr std::array<panel_setting, 10> panel_settings = {{
         { "FP3D_HUD_STATUS_SCALE", "生存状态" },
         { "FP3D_HUD_LOG_SCALE", "消息日志" },
         { "FP3D_HUD_HOTBAR_SCALE", "快捷栏" },
-        { "FP3D_HUD_TARGET_SCALE", "观察信息" }
+        { "FP3D_HUD_TARGET_SCALE", "观察信息" },
+        { "FP3D_HUD_ACTIVITY_SCALE", "行动进度" },
+        { "FP3D_HUD_VEHICLE_SCALE", "驾驶信息" }
     }};
+enum class command { cancel_activity, vehicle_control, vehicle_devices, stop_waiting, wait, wait_five, sleep };
+bool is_waiting( const avatar &you );
+struct activity_view {
+    std::string title;
+    std::string icon;
+    std::optional<float> progress;
+    std::string remaining;
+    bool can_cancel = false;
+};
+std::optional<activity_view> activity_status( const avatar &you, map &here );
+struct vehicle_view {
+    std::string name;
+    std::string speed;
+    std::string cruise;
+    float speed_fraction = 0.f;
+    std::vector<std::string> status;
+    bool controlling = false;
+};
+std::optional<vehicle_view> vehicle_status( const avatar &you, map &here );
 struct data {
     struct message_entry {
         std::string text;
@@ -53,6 +74,7 @@ struct data {
     std::string day_time;
     std::string temperature;
     std::string mission;
+    std::optional<vehicle_view> driving;
     int active_slot = 0;
     std::optional<float> navigation_heading;
     struct map_marker {

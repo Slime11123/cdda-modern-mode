@@ -1,7 +1,5 @@
 # CDDA Modern Mode
 
-> **Source branches (2026-11-21):** `main` now contains the experimental **SDL3 / SDL GPU** source code. The previous **SDL2** source remains available on the [`sdl2` branch](https://github.com/Slime11123/cdda-modern-mode/tree/sdl2). Earlier GitHub Releases may still contain SDL2 builds.
-
 **An experimental first-person 3D and modern controls experience for Cataclysm: Dark Days Ahead.**
 
 > **AI-generated development:** This project was generated and developed with OpenAI GPT. It is an **unofficial** project based on CDDA **0.I-1 (Ito-1)**, not a release from OpenAI or the CDDA maintainers.
@@ -16,7 +14,7 @@ Explore CDDA's world in a first-person 3D perspective, or switch back to classic
 
 | 3D world | Modern survival experience | Experimental graphics |
 | :--- | :--- | :--- |
-| Multistorey buildings, furniture, vehicles, sprites and weather | Mouse-first interaction, context wheels, inventory, crafting and HUD | OpenGL, lighting, dynamic sunlight shadows, reflections and configurable visual quality |
+| Multistorey buildings, furniture, vehicles, sprites and weather | Mouse-first interaction, context wheels, inventory, crafting and HUD | SDL GPU, lighting, dynamic sunlight shadows, reflections and configurable visual quality |
 
 ## In-game showcase
 
@@ -33,6 +31,14 @@ Explore CDDA's world in a first-person 3D perspective, or switch back to classic
 ![CDDA Modern Mode inventory equipment and nested pockets screenshot](docs/images/ingame-inventory-modern-ui-2026-11-08.png)
 
 *Actual development screenshots supplied by the developer. Graphics and performance depend on settings and hardware.*
+
+## Current source development — December 1, 2026
+
+- SDL3 / SDL GPU rendering and ongoing Cataclysm Iris shaderpack compatibility work, including material and lighting improvements. Full Minecraft shaderpack compatibility is not guaranteed.
+- Updated 3D vehicle geometry, construction, aiming, input and HUD behavior.
+- A redesigned illustrated survival guide with mode-specific examples and a saved first-visit setting. See [guide asset attribution](docs/SURVIVAL_GUIDE_ASSETS.md).
+
+These are source-tree changes, not a new downloadable release. The release notes below describe the existing Alpha 0.4.0 package.
 
 ## What's new — Alpha 0.4.0
 
@@ -74,7 +80,7 @@ Game logic and many complex actions still use native CDDA validation and menus. 
 
 ## Optional visuals — downloads not included
 
-**Photon Shaders (recommended for lighting and atmosphere):** [Download from the author's Modrinth page](https://modrinth.com/shader/photon-shader/versions) · [Photon source](https://github.com/sixthsurge/photon). You can put a separately downloaded shader ZIP in `shaderpacks/` and select it using the F5 shaderpack settings. **This project does not provide or redistribute Photon.** The current graphics bridge provides *Photon-style visual adaptation*, **not** complete Minecraft Iris/OptiFine multi-pass rendering; some shaderpack features may not work.
+**Photon Shaders (recommended for lighting and atmosphere):** [Download from the author's Modrinth page](https://modrinth.com/shader/photon-shader/versions) · [Photon source](https://github.com/sixthsurge/photon). You can put a separately downloaded shader ZIP in `shaderpacks/` and select it using the F5 shaderpack settings. **This project does not provide or redistribute Photon.** The current source develops Cataclysm Iris for shaderpack adaptation; full Minecraft Iris/OptiFine multi-pass compatibility is not guaranteed. Older releases use Photon-style visual adaptation.
 
 **UndeadPeople tileset (recommended for detailed sprite artwork):** [Xenikos/UndeadPeopleTileset](https://github.com/Xenikos/UndeadPeopleTileset). Install it separately under `gfx/` and select it in the game's graphics options. **This project does not include or redistribute UndeadPeople.** Compatibility varies with tileset versions.
 
@@ -86,7 +92,7 @@ Third-party authors retain their own rights and license conditions. Neither Phot
 
 - [Alpha 0.4.0 release notes](docs/RELEASE_NOTES_alpha0.4.0.md) · [Alpha 0.3.2 release notes](docs/RELEASE_NOTES_alpha0.3.2.md) · [Alpha 0.3.1 release notes](docs/RELEASE_NOTES_alpha0.3.1.md) · [Shaderpack compatibility](docs/MC_SHADERPACK_COMPATIBILITY.md) · [3D progress](docs/FP3D_PROGRESS.md)
 - [Development status](docs/DEVELOPMENT_STATUS.md) · [Modern controls](docs/FP3D_0I1_MODERN_CONTROLS.md) · [Attribution](docs/ATTRIBUTION.md)
-- Developers: Windows, CMake, SDL2 Tiles, OpenGL; enable `TILES=ON` and `ENABLE_FP3D=ON`. See [CMake compiling guide](doc/c++/COMPILING-CMAKE.md).
+- Developers: Windows, CMake, SDL3 Tiles (SDL 3.4+), SDL GPU; enable `TILES=ON` and `ENABLE_FP3D=ON`. See [CMake compiling guide](doc/c++/COMPILING-CMAKE.md).
 
 CDDA is developed by its original community: [CleverRaven/Cataclysm-DDA](https://github.com/CleverRaven/Cataclysm-DDA). Main upstream material is under **CC BY-SA 3.0**; bundled fonts, runtime libraries and some assets have separate licenses. Respect the notices in [LICENSE.txt](LICENSE.txt) and [ATTRIBUTION.md](docs/ATTRIBUTION.md).
 

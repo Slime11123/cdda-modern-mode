@@ -63,7 +63,7 @@ block_light_levels propagate( const block_light_topology &topology,
                 const bool open_sky_column = sky && level == max_block_light &&
                                              direction.from == light_face::down && !glass && attenuation <= 1;
                 const int remaining = open_sky_column ? level :
-                                      level - std::max( glass ? 2 : 1, attenuation );
+                                      level - std::max( glass ? glass_light_loss : 1, attenuation );
                 if( remaining > 0 ) {
                     raise_light( neighbour, remaining );
                 }
@@ -94,6 +94,8 @@ block_light_topology scene_topology( const fp3d_snapshot::scene_snapshot &scene 
         if( !opaque ) {
             cell.open_faces = horizontal;
             cell.glass_above = tile.glass_ceiling && !tile.cutaway_ceiling;
+            cell.glass_floor = tile.terrain.find( "glass" ) != std::string::npos &&
+                               fp3d_snapshot::is_glass_roof( tile.terrain );
             if( !tile.ceiling_present && !tile.cutaway_ceiling ) {
                 cell.open_faces |= bit( light_face::up );
             }
@@ -101,23 +103,35 @@ block_light_topology scene_topology( const fp3d_snapshot::scene_snapshot &scene 
                 cell.open_faces |= bit( light_face::down );
             }
             // A pane spans a snapshotted tile and attenuates entry into it.
-            cell.attenuation = glass ? 2 : 1;
+            cell.attenuation = glass ? glass_light_loss : 1;
         }
         auto [existing, inserted] = topology.try_emplace( tile.position, cell );
         if( !inserted ) {
             existing->second.open_faces &= cell.open_faces;
             existing->second.attenuation = std::max( existing->second.attenuation, cell.attenuation );
             existing->second.glass_above &= cell.glass_above;
+            existing->second.glass_floor &= cell.glass_floor;
         }
     }
-    for( auto &[position, cell] : topology ) {
-        if( !cell.glass_above ) {
-            continue;
+    const auto connect_through_glass = [&]( block_light_cell &below, block_light_cell &above ) {
+        if( ( below.open_faces & horizontal ) && ( above.open_faces & horizontal ) ) {
+            below.glass_above = true;
+            below.open_faces |= bit( light_face::up );
+            above.open_faces |= bit( light_face::down );
         }
-        const auto above = topology.find( position + tripoint_rel_ms( 0, 0, 1 ) );
-        if( above != topology.end() && ( above->second.open_faces & horizontal ) ) {
-            cell.open_faces |= bit( light_face::up );
-            above->second.open_faces |= bit( light_face::down );
+    };
+    for( auto &[position, cell] : topology ) {
+        if( cell.glass_above ) {
+            const auto above = topology.find( position + tripoint_rel_ms::above );
+            if( above != topology.end() ) {
+                connect_through_glass( cell, above->second );
+            }
+        }
+        if( cell.glass_floor ) {
+            const auto below = topology.find( position + tripoint_rel_ms::below );
+            if( below != topology.end() && !below->second.glass_above ) {
+                connect_through_glass( below->second, cell );
+            }
         }
     }
     return topology;
@@ -166,7 +180,7 @@ block_light_levels scene_block_light( const fp3d_snapshot::scene_snapshot &scene
 }
 
 block_light_levels scene_sky_light( const fp3d_snapshot::scene_snapshot &scene,
-                                    const std::vector<tripoint_abs_ms> &exposed )
+                                    const std::vector<block_light_source> &exposed )
 {
     if( exposed.empty() ) {
         return {};
@@ -174,10 +188,10 @@ block_light_levels scene_sky_light( const fp3d_snapshot::scene_snapshot &scene,
     const auto topology = scene_topology( scene );
     std::vector<block_light_source> sources;
     sources.reserve( exposed.size() );
-    for( const auto &position : exposed ) {
-        const auto cell = topology.find( position );
-        if( cell != topology.end() && cell->second.passes( light_face::up ) && !cell->second.glass_above ) {
-            sources.push_back( { position, max_block_light } );
+    for( const auto &source : exposed ) {
+        const auto cell = topology.find( source.position );
+        if( cell != topology.end() && cell->second.open_faces ) {
+            sources.push_back( source );
         }
     }
     return propagate( topology, sources, true );

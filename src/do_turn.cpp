@@ -1,5 +1,6 @@
 #include "do_turn.h"
 #include "fp3d_regression.h"
+#include "fp3d_compositor.h"
 
 #if defined(EMSCRIPTEN)
 #include <emscripten.h>
@@ -240,7 +241,17 @@ void handle_key_blocking_activity()
         input_context ctxt = get_default_mode_input_context();
         const std::string action = ctxt.handle_input( 0 );
         bool refresh = true;
-        if( action == "pause" ) {
+        bool hud_cancel = false;
+#if defined(TILES) && defined(ENABLE_FP3D)
+        const auto request = fp3d_compositor::take_hud_command();
+        hud_cancel = request == fp3d_hud::command::cancel_activity ||
+                     ( request == fp3d_hud::command::stop_waiting &&
+                       fp3d_compositor::has_time_controls() && fp3d_hud::is_waiting( u ) );
+#endif
+        if( hud_cancel || action == "pause" ) {
+            if( hud_cancel && ( !u.activity || !u.activity.is_interruptible() ) ) {
+                return;
+            }
             if( u.activity.is_interruptible_with_kb() ) {
                 g->cancel_activity_query( _( "Confirm:" ) );
             }
@@ -757,6 +768,19 @@ bool do_turn()
             wait_refresh_rate = 5_minutes;
         }
     }
+#if defined(TILES) && defined(ENABLE_FP3D)
+    if( wait_redraw && fp3d_compositor::uses_hud() && fp3d_compositor::survival_menu_available() ) {
+        static auto last_activity_frame = std::chrono::steady_clock::time_point{};
+        const auto now = std::chrono::steady_clock::now();
+        if( g->first_redraw_since_waiting_started || now - last_activity_frame >= std::chrono::milliseconds( 125 ) ) {
+            g->wait_popup_reset();
+            ui_manager::redraw();
+            refresh_display();
+            last_activity_frame = now;
+            g->first_redraw_since_waiting_started = false;
+        }
+    } else
+#endif
     if( wait_redraw ) {
         if( g->first_redraw_since_waiting_started ||
             calendar::once_every( std::min( 1_minutes, wait_refresh_rate ) ) ) {
