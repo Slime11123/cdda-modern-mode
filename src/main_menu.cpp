@@ -36,6 +36,7 @@
 #include "fp3d_compositor.h"
 #if defined(TILES) && defined(ENABLE_FP3D)
 #include "fp3d_menu_startup.h"
+#include "fp3d_main_menu_buttons.h"
 #include "fp3d_save_preview.h"
 #endif
 #include "game.h"
@@ -107,7 +108,7 @@ static bool vertical_main_menu()
 
 int main_menu::sidebar_width() const
 {
-    int width = 18;
+    int width = 22;
     for( const std::string &item : vMenuItems ) {
         width = std::max( width, utf8_width( remove_color_tags( shortcut_text( c_white, item ) ) ) + 6 );
     }
@@ -329,6 +330,60 @@ void main_menu::display_sub_menu( int sel, const point &bottom_left, int sel_lin
     wnoutrefresh( w_sub );
 }
 
+#if defined(TILES) && defined(ENABLE_FP3D)
+static const std::array<std::string, 5> modern_title_top = {{
+    R"ascii(  ____      _      _____      _       ____   _      __   __  ____    __  __     )ascii",
+    R"ascii( / ___|    / \    |_   _|    / \     / ___| | |     \ \ / / / ___|  |  \/  |  _ )ascii",
+    R"ascii(| |       / _ \     | |     / _ \   | |     | |      \ V /  \___ \  | |\/| | (_))ascii",
+    R"ascii(| |___   / ___ \    | |    / ___ \  | |___  | |___    | |    ___) | | |  | |  _ )ascii",
+    R"ascii( \____| /_/   \_\   |_|   /_/   \_\  \____| |_____|   |_|   |____/  |_|  |_| (_))ascii"
+}};
+static const std::array<std::string, 5> modern_title_bottom = {{
+    R"ascii( __  __    ___    ____    _____   ____    _   _       __  __    ___    ____    _____ )ascii",
+    R"ascii(|  \/  |  / _ \  |  _ \  | ____| |  _ \  | \ | |     |  \/  |  / _ \  |  _ \  | ____|)ascii",
+    R"ascii(| |\/| | | | | | | | | | |  _|   | |_) | |  \| |     | |\/| | | | | | | | | | |  _|  )ascii",
+    R"ascii(| |  | | | |_| | | |_| | | |___  |  _ <  | |\  |     | |  | | | |_| | | |_| | | |___ )ascii",
+    R"ascii(|_|  |_|  \___/  |____/  |_____| |_| \_\ |_| \_|     |_|  |_|  \___/  |____/  |_____|)ascii"
+}};
+
+// Draw both rows on the same terminal grid. Keep the existing user palette and
+// avoid changing shared SDL2 data or the live menu backdrop.
+static void draw_modern_ascii_title( const catacurses::window &w, int content_left,
+                                    int window_width, int window_height )
+{
+    const int available = std::max( 0, window_width - content_left - 1 );
+    const int top_width = static_cast<int>( modern_title_top.front().size() );
+    const int bottom_width = static_cast<int>( modern_title_bottom.front().size() );
+    const int art_width = std::max( top_width, bottom_width );
+    const bool art = get_option<bool>( "ENABLE_ASCII_TITLE" ) &&
+                     available >= art_width && window_height >= 20;
+    int y = std::max( 1, std::min( window_height / 8, window_height - ( art ? 17 : 9 ) ) );
+    const auto draw_line = [&]( const std::string &line, const nc_color &color ) {
+        const int x = content_left + std::max( 0, ( available - utf8_width( line ) ) / 2 );
+        if( y < window_height - 4 && available > 0 ) {
+            trim_and_print( w, point( x, y ), available - ( x - content_left ), color, line );
+        }
+        ++y;
+    };
+    if( art ) {
+        for( const std::string &line : modern_title_top ) {
+            draw_line( line, c_light_cyan );
+        }
+        ++y;
+        for( const std::string &line : modern_title_bottom ) {
+            draw_line( line, c_yellow );
+        }
+    } else {
+        draw_line( "CATACLYSM:", c_light_cyan );
+        draw_line( "MODERN MODE", c_yellow );
+    }
+    ++y;
+    draw_line( "Based on CDDA 0.I-1 (Ito-1)", c_light_blue );
+    draw_line( string_format( "Modern Mode | Build: %s", getVersionString() ), c_light_blue );
+}
+#endif
+
+
 void main_menu::print_menu( const catacurses::window &w_open, int iSel, const point &offset,
                             int sel_line )
 {
@@ -367,6 +422,9 @@ void main_menu::print_menu( const catacurses::window &w_open, int iSel, const po
                   vdaytip ) );
 
     const bool vertical = vertical_main_menu();
+#if defined(TILES) && defined(ENABLE_FP3D)
+    draw_modern_ascii_title( w_open, sidebar_width() + 2, window_width, window_height );
+#else
     int iLine = vertical ? std::min( window_height / 8,
                                     std::max( 0, window_height - static_cast<int>( mmenu_title.size() ) - 5 ) ) : 0;
     const int content_left = vertical ? sidebar_width() + 2 : 0;
@@ -409,22 +467,41 @@ void main_menu::print_menu( const catacurses::window &w_open, int iSel, const po
                   string_format( _( "Version: 0.I-1 (Ito-1) Stable Release" ),
                                  getVersionString() ) );
 
+#endif
+
     if( vertical ) {
         const int width = sidebar_width();
-        const int step = window_height - 6 >= static_cast<int>( vMenuItems.size() ) * 2 ? 2 : 1;
-        const int top = std::max( 1, ( window_height - 4 -
-                                       static_cast<int>( vMenuItems.size() ) * step ) / 2 );
+        const int count = static_cast<int>( vMenuItems.size() );
+        const int available = std::max( 1, window_height - 5 );
+        const int button_height = std::clamp( available / std::max( 1, count ), 1, 3 );
+        const int gap = available >= count * button_height + count - 1 ? 1 : 0;
+        const int step = button_height + gap;
+        const int top = 1 + std::max( 0, ( available - count * step + gap ) / 2 );
+        const int button_x = 2;
+        const int button_width = width - 3;
         const point origin( getbegx( w_open ), getbegy( w_open ) );
+#if defined(TILES) && defined(ENABLE_FP3D)
+        std::vector<fp3d_menu::title_button> buttons;
+#endif
         for( size_t i = 0; i < vMenuItems.size(); ++i ) {
             const int y = top + static_cast<int>( i ) * step;
+            if( y + button_height > window_height - 4 ) {
+                break;
+            }
             const bool selected = static_cast<int>( i ) == iSel;
-            const std::string label = string_format( "[%s]", shortcut_text(
-                                          selected ? hilite( c_yellow ) : c_yellow, vMenuItems[i] ) );
-            trim_and_print( w_open, point( 2, y ), width - 2,
-                            selected ? hilite( c_white ) : c_white, label );
+            const std::string label = shortcut_text( c_yellow, vMenuItems[i] );
+            trim_and_print( w_open, point( button_x + 2, y + button_height / 2 ),
+                            button_width - 4, selected ? c_white : c_light_gray, label );
             main_menu_button_map.emplace_back( inclusive_rectangle<point>(
-                                                   origin + point( 1, y ), origin + point( width - 1, y + step - 1 ) ), i );
+                                                   origin + point( button_x, y ),
+                                                   origin + point( button_x + button_width - 1, y + button_height - 1 ) ), i );
+#if defined(TILES) && defined(ENABLE_FP3D)
+            buttons.push_back( { button_x, y, button_width, button_height, selected } );
+#endif
         }
+#if defined(TILES) && defined(ENABLE_FP3D)
+        fp3d_menu::set_title_buttons( w_open, std::move( buttons ) );
+#endif
         wnoutrefresh( w_open );
         display_sub_menu( iSel, origin + point( width + 2, top + iSel * step ), sel_line );
         return;
@@ -694,16 +771,11 @@ bool main_menu::opening_screen()
     // Only the streamed original 2D tile image is drawn behind the title UI.
     // The worker is started first so building its sandbox world overlaps with
     // the parent's own menu data loading.
-    const bool new_demo_session = start_native_menu_demo();
+    start_native_menu_demo();
     on_out_of_scope restore_menu_demo( []() {
         set_main_menu_demo_active( false );
         stop_native_menu_demo();
     } );
-    // Only the very first title screen of this process waits behind the startup
-    // layer; a rebuild after a played game waits too (otherwise the menu would
-    // pop up over an empty backdrop), but the settings screen and a direct save
-    // load never do.
-    const bool wait_for_backdrop = new_demo_session && queued_world_to_load.empty();
 #endif
 
     loading_ui::set_stage( _( "Reading the menu data" ) );
@@ -716,68 +788,11 @@ bool main_menu::opening_screen()
     load_char_templates();
 
 #if defined(TILES) && defined(ENABLE_FP3D)
-    bool static_backdrop_only = false;
-    bool backdrop_skipped = false;
-    if( wait_for_backdrop ) {
-        if( !loading_ui::startup_active() ) {
-            // The demo process was rebuilt (returned from a played game): bring
-            // the loading layer back for this wait only.
-            loading_ui::begin_startup();
-        }
-        // Hold the menu back until the background is really usable: an existing
-        // process, a mapped section or a texture pointer alone prove nothing.
-        loading_ui::set_stage( _( "Preparing the background scene" ) );
-        loading_ui::set_skip_hint( true );
-        while( true ) {
-            update_native_menu_demo();
-            if( loading_ui::update_and_check_skip() ) {
-                // The player does not want to wait: show the menu right away on the
-                // plain background this build always used, i.e. no picture at all.
-                // The loading artwork must never become the title backdrop.
-                fp3d_menu::timeline_mark( "backdrop_wait_skipped" );
-                backdrop_skipped = true;
-                break;
-            }
-            const native_menu_demo_report status = native_menu_demo_status();
-            if( status.state == fp3d_menu::demo_state::ready ) {
-                fp3d_menu::timeline_mark( "backdrop_ready" );
-                break;
-            }
-            if( status.state == fp3d_menu::demo_state::failed ||
-                status.state == fp3d_menu::demo_state::unsupported ) {
-                fp3d_menu::timeline_mark( "backdrop_unavailable" );
-                // Degrade to the vanilla still image instead of waiting forever.
-                // It travels through the same frame channel the title screen is
-                // already waiting on, so menu and backdrop appear in one go.
-                static_backdrop_only = true;
-                set_main_menu_static_backdrop(
-                    ( PATH_INFO::gfxdir() / "cdda.png" ).get_unrelative_path().u8string() );
-                break;
-            }
-            loading_ui::set_stage( status.frames == 0 ? _( "Preparing the background scene" ) :
-                                   _( "Receiving the background picture" ) );
-        }
-        loading_ui::set_skip_hint( false );
-    }
+    // The backdrop is optional: show the menu as soon as its own data is ready.
+    // The regular presentation path polls for a validated live frame.
     loading_ui::end_startup();
-    if( wait_for_backdrop ) {
-        // Everything typed or clicked while loading is dropped: it must not
-        // activate a title screen entry the player never saw.
-        inp_mngr.pump_events();
-        if( backdrop_skipped ) {
-            // Swallow the rest of the skip press and any keyboard auto-repeat;
-            // otherwise a lingering Esc would be read as "quit" by the menu.
-            std::this_thread::sleep_for( std::chrono::milliseconds( 400 ) );
-            inp_mngr.pump_events();
-        }
-        fp3d_menu::timeline_mark( "menu_shown" );
-    }
     set_main_menu_demo_active( true );
-    if( static_backdrop_only ) {
-        // Only the failure path says something: a deliberate skip is the player's
-        // own choice, and it keeps the plain background they asked for.
-        vdaytip = _( "The animated background scene is unavailable; the menu is fully usable." );
-    }
+    bool first_menu_presentation = true;
 #endif
 
     ctxt.register_cardinal();
@@ -852,7 +867,11 @@ bool main_menu::opening_screen()
 #endif
         ui_manager::redraw();
 #if defined(TILES) && defined(ENABLE_FP3D)
-        // Leave the title idle when no recorded 2D frames are available.
+        if( first_menu_presentation ) {
+            fp3d_menu::timeline_mark( "menu_shown" );
+            first_menu_presentation = false;
+        }
+        // Keep receiving live frames while the menu remains interactive.
         std::string action = is_main_menu_demo_active() ?
                              ctxt.handle_input( 33 ) : ctxt.handle_input();
 #else

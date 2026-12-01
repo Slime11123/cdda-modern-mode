@@ -32,25 +32,14 @@ Explore CDDA's world in a first-person 3D perspective, or switch back to classic
 
 *Actual development screenshots supplied by the developer. Graphics and performance depend on settings and hardware.*
 
-## Current source development — December 1, 2026
+## What's new — Alpha 0.6.2
 
-- SDL3 / SDL GPU rendering and ongoing Cataclysm Iris shaderpack compatibility work, including material and lighting improvements. Full Minecraft shaderpack compatibility is not guaranteed.
-- Updated 3D vehicle geometry, construction, aiming, input and HUD behavior.
-- A redesigned illustrated survival guide with mode-specific examples and a saved first-visit setting. See [guide asset attribution](docs/SURVIVAL_GUIDE_ASSETS.md).
+- **Cataclysm Iris:** private compiler runtime bundled with the game; no separate Python or compiler setup. Use the existing F5 shaderpack settings.
+- **Shader cache:** reuse verified DXIL and reflection data without starting Python; local Photon preparation test 16.431 s → 0.256 s (85/85 hits).
+- **Rendering fixes:** directional surface skylight, distant atlas seams, F6 camera history, actor lighting and vehicle roof occlusion.
+- **Other changes:** live title background loading, menus and 2D vertical movement interactions.
 
-These are source-tree changes, not a new downloadable release. The release notes below describe the existing Alpha 0.4.0 package.
-
-## What's new — Alpha 0.4.0
-
-This release collects changes since Alpha 0.3.2. See [the full Alpha 0.4.0 changelog](docs/RELEASE_NOTES_alpha0.4.0.md).
-
-- **F6 overhead view:** orbit, zoom, camera-relative movement, pointer actions and room roof cuts. F5 opens settings; F6 keeps its settings behavior in 2D.
-- **3D world:** independent loaded-map terrain capture fixes missing walls and ground; expanded furniture models, ground fields, sprite proportions, cabinet contents and native overlays. Items, creatures and actions retain native rules.
-- **Menus:** isolated live title background, staged loading screen, redesigned world creation and a searchable save browser with available previews.
-- **Lighting:** native powered/portable local lights and optional Ultra PBR detail, off by default. Complete Minecraft Photon/Iris execution remains unsupported.
-- **Performance:** reuse terrain and shadow geometry and batch wall/floor drawing. Two development samples on an RTX 4080 SUPER at 1080p with Photon Ultra averaged 58.44 / 58.43 FPS in one city scene; this is not a general FPS guarantee.
-
-*Experimental prerelease. Full GPU, tileset, building, vehicle, gameplay and legacy-save validation is ongoing; known regression failures remain.*
+Alpha 0.6.1 is skipped. Read the [full Alpha 0.6.2 release notes](docs/RELEASE_NOTES_alpha0.6.2.md). Experimental pre-release; complete shaderpack and hardware compatibility is not guaranteed.
 
 ## Download and install (Windows x64)
 

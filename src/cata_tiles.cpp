@@ -497,6 +497,16 @@ static void get_tile_information( const cata_path &config_path, std::string &jso
     }
 }
 
+// Isolated title worker only; no change to player tile atlases or picking.
+static bool native_menu_tile_loader()
+{
+#if defined(ENABLE_FP3D)
+    return std::getenv( "CDDA_NATIVE_MENU_DEMO" ) != nullptr;
+#else
+    return false;
+#endif
+}
+
 template<typename PixelConverter>
 static SDL_Surface_Ptr apply_color_filter( const SDL_Surface_Ptr &original,
         PixelConverter pixel_converter )
@@ -544,7 +554,7 @@ void tileset_cache::loader::copy_surface_to_texture( const SDL_Surface_Ptr &surf
 
     std::shared_ptr<sprite_alpha_mask> alpha;
 #if defined(ENABLE_FP3D)
-    if( &target == &ts.tile_values ) {
+    if( &target == &ts.tile_values && !native_menu_tile_loader() ) {
         alpha = std::make_shared<sprite_alpha_mask>();
         alpha->width = surf->w;
         alpha->height = surf->h;
@@ -597,6 +607,12 @@ void tileset_cache::loader::create_textures_from_tile_atlas( const SDL_Surface_P
     };
     for( tiles_pixel_color_entry &entry : tile_values_data ) {
         std::vector<texture> *tile_values = std::get<0>( entry );
+        // The spectator does not need night-vision or memorized terrain.
+        // Keep the real low-light atlas for the night scene.
+        if( native_menu_tile_loader() && tile_values != &ts.tile_values &&
+            tile_values != &ts.shadow_tile_values ) {
+            continue;
+        }
         color_pixel_function_pointer color_pixel_function = get_color_pixel_function( std::get<1>
                 ( entry ) );
         if( !color_pixel_function ) {
@@ -639,8 +655,11 @@ void tileset_cache::loader::load_tileset( const cata_path &img_path, const bool 
     // renderer only supports one tile
     // per texture. Each tile will go on its own texture object.
     if( std::string_view( SDL_GetRendererName( renderer.get() ) ) == "software" ) {
-        max_texture_width = sprite_width;
-        max_texture_height = sprite_height;
+        // Small shared sheets avoid tens of thousands of software textures
+        // while keeping the source rectangle small for the CPU blitter.
+        const int group = native_menu_tile_loader() ? 8 : 1;
+        max_texture_width = sprite_width * group;
+        max_texture_height = sprite_height * group;
     }
     // for debugging only: force a very small maximal texture size, as to trigger
     // splitting the tile atlas.
@@ -695,9 +714,11 @@ void tileset_cache::loader::load_tileset( const cata_path &img_path, const bool 
 #endif
     extend_vector_by( ts.tile_values, expected_tilecount );
     extend_vector_by( ts.shadow_tile_values, expected_tilecount );
-    extend_vector_by( ts.night_tile_values, expected_tilecount );
-    extend_vector_by( ts.overexposed_tile_values, expected_tilecount );
-    extend_vector_by( ts.memory_tile_values, expected_tilecount );
+    if( !native_menu_tile_loader() ) {
+        extend_vector_by( ts.night_tile_values, expected_tilecount );
+        extend_vector_by( ts.overexposed_tile_values, expected_tilecount );
+        extend_vector_by( ts.memory_tile_values, expected_tilecount );
+    }
 
     for( const SDL_Rect sub_rect : output_range ) {
         cata_assert( sub_rect.x % sprite_width == 0 );

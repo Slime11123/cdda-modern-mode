@@ -92,6 +92,9 @@ struct shader_layout {
 };
 
 shader_layout parse_shader_layout( std::string json );
+// Shared verified cache fingerprints; empty means unavailable.
+std::string cache_sha256( std::string bytes );
+std::string cache_file_sha256( const std::filesystem::path &path );
 
 struct compiled_shader {
     shader_layout layout;

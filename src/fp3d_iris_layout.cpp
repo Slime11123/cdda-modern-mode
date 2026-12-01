@@ -441,6 +441,25 @@ shader_layout parse_shader_layout( std::string json )
     }
 }
 
+std::string cache_sha256( std::string bytes )
+{
+    try {
+        return artifact_sha256( bytes );
+    } catch( const std::exception & ) {
+        return {};
+    }
+}
+
+std::string cache_file_sha256( const std::filesystem::path &path )
+{
+    try {
+        auto bytes = read_artifact( path, 256 * 1024 * 1024 );
+        return artifact_sha256( bytes );
+    } catch( const std::exception & ) {
+        return {};
+    }
+}
+
 compiled_shader load_compiled_shader( const std::filesystem::path &bytecode_path,
                                       std::string_view expected_cache_key )
 {

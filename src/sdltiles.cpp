@@ -8,6 +8,7 @@
 
 #if defined(ENABLE_FP3D)
 #include "fp3d_body_figure.h"
+#include "fp3d_main_menu_buttons.h"
 #include "fp3d_compositor.h"
 #include "fp3d_regression.h"
 #include "fp3d_shaderpacks.h"
@@ -184,6 +185,15 @@ static SDL_PixelFormat format = SDL_PIXELFORMAT_UNKNOWN;
 static SDL_Texture_Ptr display_buffer;
 #if defined(ENABLE_FP3D)
 static bool main_menu_demo_active = false;
+static std::weak_ptr<void> title_button_window;
+static std::vector<fp3d_menu::title_button> title_buttons;
+
+void fp3d_menu::set_title_buttons( const catacurses::window &w,
+                                   std::vector<title_button> buttons )
+{
+    title_button_window = w.weak_ptr();
+    title_buttons = std::move( buttons );
+}
 static bool menu_atlas_preloading = false;
 static bool menu_atlas_needs_game_reload = false;
 #include "fp3d_menu_native_capture.inc"
@@ -2404,6 +2414,29 @@ static bool draw_window( Font_Ptr &font, const catacurses::window &w, const poin
         SDL_SetRenderDrawColor( renderer.get(), 0, 0, 0, 0 );
         SDL_RenderClear( renderer.get() );
         SDL_SetRenderDrawColor( renderer.get(), r, g, b, a );
+        // Draw the button surfaces underneath the existing localized text.
+        if( title_button_window.lock().get() == w.get() ) {
+            for( const fp3d_menu::title_button &button : title_buttons ) {
+                const point pos = offset + point( button.x * font->width,
+                                                  button.y * font->height );
+                const int bw = button.width * font->width;
+                const int bh = button.height * font->height;
+                const int edge = std::max( 1, font->height / 12 );
+                const SDL_Color border = button.selected ? SDL_Color{ 220, 163, 57, 255 } :
+                                         SDL_Color{ 81, 83, 84, 255 };
+                const SDL_Color fill = button.selected ? SDL_Color{ 74, 56, 32, 255 } :
+                                       SDL_Color{ 31, 34, 37, 255 };
+                if( bw > edge * 2 && bh > edge * 2 ) {
+                    geometry->rect( renderer, pos, bw, bh, border );
+                    geometry->rect( renderer, pos + point( edge, edge ),
+                                    bw - 2 * edge, bh - 2 * edge, fill );
+                    if( button.selected ) {
+                        geometry->rect( renderer, pos + point( edge, edge ),
+                                        std::max( 2, font->width / 3 ), bh - 2 * edge, border );
+                    }
+                }
+            }
+        }
     }
 #else
     constexpr bool title_canvas = false;
@@ -5036,6 +5069,14 @@ void catacurses::init_interface()
 
     get_options().init();
     get_options().load();
+#if defined(ENABLE_FP3D)
+    if( std::getenv( "CDDA_NATIVE_MENU_DEMO" ) ) {
+        if( const char *id = std::getenv( "CDDA_NATIVE_MENU_TILESET" ); id && *id ) {
+            get_options().get_option( "TILES" ).setValue( id );
+        }
+        use_far_tiles = false;
+    }
+#endif
     set_language_from_options(); //Prevent translated language strings from causing an error if language not set
 
     font_loader fl;
@@ -5166,6 +5207,11 @@ bool prepare_main_menu_demo_tileset()
 
 void load_tileset()
 {
+#if defined(ENABLE_FP3D)
+    if( std::getenv( "CDDA_NATIVE_MENU_DEMO" ) ) {
+        fp3d_menu::timeline_mark( "demo_tileset_begin" );
+    }
+#endif
     if( !tilecontext || !use_tiles ) {
         return;
     }
@@ -5179,6 +5225,11 @@ void load_tileset()
                                     /*pump_events=*/true, /*terrain=*/false );
 #if defined(ENABLE_FP3D)
     menu_atlas_needs_game_reload = false;
+    if( std::getenv( "CDDA_NATIVE_MENU_DEMO" ) ) {
+        tilecontext = closetilecontext;
+        fp3d_menu::timeline_mark( "demo_tileset_ready" );
+        return;
+    }
 #endif
     if( use_far_tiles ) {
         fartilecontext->load_tileset( get_option<std::string>( "DISTANT_TILES" ),

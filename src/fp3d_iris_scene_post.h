@@ -295,14 +295,15 @@ class scene_post
                 }
             }
             if( const auto jitter = values.find( "taa_offset" ); jitter != values.end() ) {
-                // Pack and native geometry share depth, but native overlays
-                // stay on the pixel grid. Reduce subpixel coverage changes
-                // and give all pack stages the same offset for reprojection.
+                // Native opaque replay, depth, overlays and the pack must use
+                // the very same raster grid. Even quarter-pixel pack jitter
+                // alternates coverage of distant walls/floors and disagrees
+                // with native depth. Keep temporal accumulation/reprojection,
+                // but disable the unsupported projection displacement until
+                // every native pass participates in a common jittered camera.
                 if( auto *offset = std::get_if<std::vector<float>>( &jitter->second );
                     offset && offset->size() == 2 ) {
-                    for( float &component : *offset ) {
-                        component *= .25f;
-                    }
+                    std::fill( offset->begin(), offset->end(), 0.f );
                 }
             }
             if( !prepare_storage_buffers( command, target.device(), target.width(), target.height(), properties_,
@@ -324,7 +325,12 @@ class scene_post
                 packed_uniforms vertex;
                 const bool model = fp3d_shaderpacks::is_iris_model_program( name );
                 const bool hand = fp3d_shaderpacks::is_iris_hand_program( name );
-                if( model || hand || fp3d_shaderpacks::is_iris_terrain_program( name ) || name == "gbuffers_weather" ) {
+                const bool terrain = fp3d_shaderpacks::is_iris_terrain_program( name );
+                // Static terrain G-buffer dithering must not vary at display
+                // frequency when its coverage is fixed. Only the fragment
+                // constants for this pass use a stable seed; animation time,
+                // water, weather, model draws and temporal resolve are unchanged.
+                if( model || hand || terrain || name == "gbuffers_weather" ) {
                     if( !bind_opaque ) {
                         return SDL_SetError( "Missing native Iris draw provider for %s", name.c_str() );
                     }
@@ -356,7 +362,17 @@ class scene_post
                         draw.use_tangents = true;
                     }
                 }
-                auto fragment = model || hand ? packed_uniforms{} : pack_frame_uniforms( program.fragment, values );
+                packed_uniforms fragment;
+                if( !model && !hand ) {
+                    if( terrain && program.fragment.uniforms.count( "frameCounter" ) &&
+                        values.count( "frameCounter" ) ) {
+                        auto terrain_values = values;
+                        terrain_values["frameCounter"] = std::vector<std::int32_t>{ 0 };
+                        fragment = pack_frame_uniforms( program.fragment, terrain_values );
+                    } else {
+                        fragment = pack_frame_uniforms( program.fragment, values );
+                    }
+                }
                 for( const auto *uniforms : { &vertex, &fragment } ) {
                     if( !uniforms->error.empty() ) {
                         return SDL_SetError( "%s", uniforms->error.c_str() );
@@ -1051,10 +1067,13 @@ class scene_post
                                              sampler.name.c_str(), name.c_str() );
                     } else if( sampler.type == "sampler2D" && image != stage_samplers.end() &&
                                image->second == "worldAtlas" ) {
-                        // Filter small footprints across mip levels and keep pixel-art
-                        // edges sharp when the atlas is magnified.
+                        // The native atlas contains unrelated 64px slots. Ground,
+                        // roof and field UVs reach within half a texel of a slot
+                        // edge; a mip-level filter can then sample its neighbour.
+                        // Keep level-zero linear minification and nearest
+                        // magnification, without changing pack-owned mipmaps.
                         sampling[sampler.name].linear_minification = true;
-                        sampling[sampler.name].mipmapped = true;
+                        sampling[sampler.name].mipmapped = false;
                     } else if( sampler.type == "sampler2D" && image != stage_samplers.end() &&
                                image->second.compare( 0, 8, "colortex" ) == 0 ) {
                         // Iris samples normalized and floating color targets

@@ -458,7 +458,7 @@ struct shadow_maps {
     SDL_GPUTexture *point = nullptr;
 };
 
-enum class mesh_pass { opaque, badges, blend, overlay, count, shadow_caster,
+enum class mesh_pass { opaque, badges, blend, overlay, actor_roof_mask, count, shadow_caster,
                        unknown_background, opaque_replay };
 
 class textured_pipeline
@@ -498,6 +498,10 @@ class textured_pipeline
             }
             SDL_GPUColorTargetDescription color{};
             color.format = format;
+            if( state == mesh_pass::actor_roof_mask ) {
+                color.blend_state.enable_color_write_mask = true;
+                color.blend_state.color_write_mask = 0;
+            }
             if( state == mesh_pass::blend ) {
                 color.blend_state.enable_blend = true;
                 color.blend_state.src_color_blendfactor = SDL_GPU_BLENDFACTOR_SRC_ALPHA;
@@ -515,7 +519,8 @@ class textured_pipeline
             info.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_NONE;
             info.depth_stencil_state.enable_depth_test = state != mesh_pass::overlay;
             shadow_caster_ = shadow_caster;
-            info.depth_stencil_state.enable_depth_write = state == mesh_pass::opaque || shadow_caster_;
+            info.depth_stencil_state.enable_depth_write = state == mesh_pass::opaque ||
+                    state == mesh_pass::actor_roof_mask || shadow_caster_;
             info.depth_stencil_state.compare_op = state == mesh_pass::unknown_background ||
                                                  state == mesh_pass::opaque_replay ?
                                                  SDL_GPU_COMPAREOP_EQUAL : SDL_GPU_COMPAREOP_LESS;

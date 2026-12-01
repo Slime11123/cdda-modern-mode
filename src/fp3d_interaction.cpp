@@ -798,11 +798,21 @@ std::vector<fp3d_quick_menu::entry> context_2d_entries( const tripoint_bub_ms &p
             result.push_back( { "砸毁", "走近并按原版规则砸击这个物体。", ACTION_SMASH, nullptr, !self } );
         }
     }
-    if( here.has_flag( ter_furn_flag::TFLAG_GOES_UP, p ) ) {
-        result.push_back( { "上楼", "走到这格楼梯上，再上楼。", ACTION_MOVE_UP, nullptr } );
+    // The dropdown uses the native tile, not the picked mesh kind: a
+    // stair or downspout may be under an item or the avatar's sprite.
+    const pipe_end pipe = downspout_end( here, p );
+    const bool vertical_available = !creature && !you.controlling_vehicle &&
+                                    !you.in_vehicle && !you.is_mounted() &&
+                                    ( self || here.passable( p ) );
+    if( here.has_flag( ter_furn_flag::TFLAG_GOES_UP, p ) || pipe == pipe_end::bottom ) {
+        result.insert( result.begin() + 1,
+        { "爬上", "走到楼梯或管道，再按原版规则向上移动。", ACTION_MOVE_UP,
+          pipe == pipe_end::bottom ? "FP3D_PIPE_UP" : "FP3D_STAIRS_UP", vertical_available } );
     }
-    if( here.has_flag( ter_furn_flag::TFLAG_GOES_DOWN, p ) ) {
-        result.push_back( { "下楼", "走到这格楼梯上，再下楼。", ACTION_MOVE_DOWN, nullptr } );
+    if( here.has_flag( ter_furn_flag::TFLAG_GOES_DOWN, p ) || pipe == pipe_end::roof ) {
+        result.insert( result.begin() + 1,
+        { "爬下", "走到楼梯或管道，再按原版规则向下移动。", ACTION_MOVE_DOWN,
+          pipe == pipe_end::roof ? "FP3D_PIPE_DOWN" : "FP3D_STAIRS_DOWN", vertical_available } );
     }
     return result;
 }
@@ -851,6 +861,12 @@ std::optional<request> resolve_2d_choice( const fp3d_quick_menu::entry &choice,
         const auto step = you.get_next_auto_move_direction();
         if( step == ACTION_NULL ) { you.clear_destination(); return std::nullopt; }
         return request{ step, std::nullopt, false };
+    }
+    if( command == "FP3D_STAIRS_UP" || command == "FP3D_STAIRS_DOWN" ||
+        command == "FP3D_PIPE_UP" || command == "FP3D_PIPE_DOWN" ) {
+        // Arrival is revalidated above, including the current terrain and
+        // direction. Vertical movement itself remains entirely native.
+        return request{ choice.action, std::nullopt, false };
     }
     if( command == "FP3D_ATTACK" ) {
         return resolve( command, fp3d_targeting::target{ you.pos_abs(), here.get_abs( p ),

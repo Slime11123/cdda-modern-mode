@@ -5,7 +5,9 @@
 #if defined(TILES) && defined(ENABLE_FP3D)
 #include "calendar.h"
 #include "creature_tracker.h"
+#include "current_map.h"
 #include "cursesport.h"
+#include "mapbuffer.h"
 
 #include <algorithm>
 #include <array>
@@ -51,10 +53,14 @@ std::string menu_demo_vehicle_report( map &here, const tripoint_bub_ms &anchor )
 int run_fp3d_native_menu_worker( const std::string &frame_output, const std::string &tileset,
                                  int canvas_width, int canvas_height )
 {
-    const std::filesystem::path sandbox( PATH_INFO::user_dir() );
+    std::filesystem::path sandbox( PATH_INFO::user_dir() );
+    sandbox = sandbox.lexically_normal();
+    if( sandbox.filename().empty() ) {
+        sandbox = sandbox.parent_path();
+    }
     // Refuse to start the worker unless explicitly given a private world
     // directory; accidental invocation must NEVER open a user's normal world.
-    if( sandbox.generic_string().find( "menu-demo-sandbox" ) == std::string::npos ) {
+    if( sandbox.filename() != "menu-demo-sandbox" ) {
         std::cerr << "Refusing to start demo outside isolated userdir\n";
         return 74;
     }
@@ -78,23 +84,84 @@ int run_fp3d_native_menu_worker( const std::string &frame_output, const std::str
         // This sandbox loads only the bundled base game. Keep data finalization,
         // but leave the separate consistency check to normal world loading.
         get_options().get_option( "SKIP_VERIFICATION" ).setValue( "true" );
+        static const bool qa_skylight_scene = []() {
+            const char *v = std::getenv( "CDDA_FP3D_QA_SKYLIGHT_SCENE" );
+            return v && std::strcmp( v, "1" ) == 0;
+        }();
+        // This is a private, native save of the first live demonstration scene,
+        // never a player save or recorded frame. Publish the commit marker only
+        // after a complete checkpoint. A killed worker cannot mark a partial save valid.
+        const std::string cache_world = "NativeMenuDemoCacheV1";
+        const auto cache_dir = std::filesystem::path( PATH_INFO::savedir() ) / cache_world;
+        const auto cache_owner = cache_dir / "menu-cache-owner-v1";
+        const auto cache_marker = cache_dir / "menu-cache-ready-v1";
+        const auto cache_tmp = cache_dir / "menu-cache-ready-v1.tmp";
+        std::error_code cache_ec;
+        bool cache_enabled = !qa_skylight_scene;
+        bool restored = false;
+        int base_x = 0, base_y = 0, base_z = 0;
         world_generator->init();
-        std::vector<mod_id> mods = { mod_id( "dda" ) };
-        WORLD *demo_world = world_generator->make_new_world( "NativeMenuDemo", mods );
-        if( !demo_world ) {
-            std::cerr << "Menu-demo world creation failed\n";
-            return 75;
+        if( cache_enabled && std::filesystem::exists( cache_dir, cache_ec ) ) {
+            // Refuse to overwrite any unowned directory or redirected cache path.
+            const auto canonical_cache = std::filesystem::weakly_canonical( cache_dir, cache_ec );
+            const auto expected = std::filesystem::weakly_canonical( sandbox / "save", cache_ec ) / cache_world;
+            cache_enabled = !cache_ec && canonical_cache == expected &&
+                            std::filesystem::is_regular_file( cache_owner, cache_ec );
+            if( cache_enabled && world_generator->has_world( cache_world ) ) {
+                std::ifstream marker( cache_marker );
+                std::string version;
+                std::getline( marker, version );
+                restored = version == getVersionString() &&
+                           static_cast<bool>( marker >> base_x >> base_y >> base_z ) &&
+                           !world_generator->get_world( cache_world )->world_saves.empty();
+                if( !restored ) {
+                    world_generator->delete_world( cache_world, true );
+                }
+            } else if( cache_enabled ) {
+                // An interrupted first creation may leave an unregistered directory.
+                cache_enabled = false;
+            }
         }
-        world_generator->set_active_world( demo_world );
-        // Setup finalizes the game data and loads the selected tileset.
-        g->setup();
-        trace( "game_setup_finished" );
         avatar &actor = get_avatar();
-        actor = avatar();
-        if( !actor.create( character_type::NOW ) || !main_menu::start_native_demo_game( *g ) ) {
-            std::cerr << "Menu-demo character/world generation failed\n";
-            return 76;
+        fp3d_menu::timeline_mark( "demo_setup_begin" );
+        if( restored ) {
+            // load() performs the native setup and reads the saved submaps and actors.
+            if( !g->load( cache_world ) || !actor.getID().is_valid() ) {
+                std::filesystem::remove( cache_marker, cache_ec );
+                trace( "demo_cache_invalid" );
+                return 76;
+            }
+            trace( "demo_cache_hit" );
+            fp3d_menu::timeline_mark( "demo_cache_hit" );
+        } else {
+            std::vector<mod_id> mods = { mod_id( "dda" ) };
+            WORLD *demo_world = world_generator->make_new_world(
+                                    cache_enabled ? cache_world : "NativeMenuDemo", mods );
+            if( !demo_world ) {
+                std::cerr << "Menu-demo world creation failed\n";
+                return 75;
+            }
+            if( cache_enabled ) {
+                std::ofstream owner( cache_owner );
+                owner << "isolated title demo\n";
+                cache_enabled = static_cast<bool>( owner );
+            }
+            world_generator->set_active_world( demo_world );
+            g->setup();
+            fp3d_menu::timeline_mark( "demo_setup_done" );
+            trace( "game_setup_finished" );
+            actor = avatar();
+            if( !actor.create( character_type::NOW ) || !main_menu::start_native_demo_game( *g ) ) {
+                std::cerr << "Menu-demo character/world generation failed\n";
+                return 76;
+            }
+            const auto base = actor.pos_abs_omt();
+            base_x = base.x();
+            base_y = base.y();
+            base_z = base.z();
+            trace( "demo_cache_miss" );
         }
+        fp3d_menu::timeline_mark( "demo_world_started" );
         // The title camera is not a real survivor. Keep it safe so game-over
         // prompts cannot interrupt the isolated automated demonstration.
         actor.set_mutation( trait_id( "DEBUG_NODMG" ) );
@@ -155,75 +222,78 @@ int run_fp3d_native_menu_worker( const std::string &frame_output, const std::str
         // Fixed reference point: every scene is placed relative to this, never to
         // the avatar (whose position is what the scenes keep changing), so the
         // offsets cannot accumulate or drift back onto a previous scene.
-        const tripoint_abs_omt scene_base = actor.pos_abs_omt();
+        const tripoint_abs_omt scene_base( base_x, base_y, base_z );
+        bool checkpoint_pending = cache_enabled && !restored;
+        const auto scene_origin = [&]( int scene ) {
+            return scene == 0 && !qa_skylight_scene ? scene_base : tripoint_abs_omt(
+                scene_base.x() + ( ( scene * 47 ) % 121 ) - 60,
+                scene_base.y() + ( ( scene * 89 ) % 121 ) - 60, 0 );
+        };
+        struct scene_location {
+            tripoint_abs_omt position;
+            bool camp = false;
+            bool town = false;
+        };
+        const auto choose_location = [&]( int scene ) {
+            const auto origin = scene_origin( scene );
+            const int kind = qa_skylight_scene ? 7 : scene % 7;
+            scene_location selected{ origin };
+            if( kind == 2 ) {
+                const auto field = overmap_buffer.find_closest( origin, "field", 16, false );
+                selected.position = field.is_invalid() ? origin : field;
+                return selected;
+            }
+            if( kind == 5 ) {
+                const auto camp = overmap_buffer.find_closest( origin, "mi-go_camp2", 60, false );
+                if( !camp.is_invalid() ) {
+                    selected.position = camp;
+                    selected.camp = true;
+                    return selected;
+                }
+            }
+            if( kind == 6 ) {
+                const auto city = overmap_buffer.closest_city( project_to<coords::sm>( origin ) );
+                if( city ) {
+                    selected.position = project_to<coords::omt>( city.abs_sm_pos );
+                    selected.town = true;
+                    return selected;
+                }
+            }
+            const auto road = overmap_buffer.find_closest( origin, "road", 16, false );
+            if( !road.is_invalid() ) {
+                selected.position = road;
+                selected.town = kind == 6;
+            }
+            return selected;
+        };
+        std::optional<scene_location> next_location;
         for( int scene = 0; ; ++scene ) {
-            // QA-only: a dedicated skylight scene for visual verification.
-            // Never active outside an explicit isolated capture request.
-            static const bool qa_skylight_scene = []() {
-                const char *v = std::getenv( "CDDA_FP3D_QA_SKYLIGHT_SCENE" );
-                return v && std::strcmp( v, "1" ) == 0;
-            }();
             const int kind = qa_skylight_scene ? 7 : scene % 7;
             trace( "scene_" + std::to_string( scene ) + "_begin_kind_" + std::to_string( kind ) );
             // Golden-ratio style walk over a +-60 omt square: every scene lands in
             // a different part of the overmap, so its map chunks are generated fresh
             // instead of showing the previous scene again.
-            const tripoint_abs_omt origin(
-                scene_base.x() + ( ( scene * 47 ) % 121 ) - 60,
-                scene_base.y() + ( ( scene * 89 ) % 121 ) - 60, 0 );
+            // The first shot stays near the world that start_game already loaded.
+            // Later shots retain the original spread; avoid a distant overmap
+            // search and extra map generation on the first-frame critical path.
+            const tripoint_abs_omt origin = scene_origin( scene );
             trace( "scene_" + std::to_string( scene ) + "_at_" +
                    std::to_string( origin.x() ) + "_" + std::to_string( origin.y() ) );
-            // Locate the native overmap scene before placing its cast.
-            bool placed_on_camp = false;
-            // Set when the town scene managed to land on a street.
-            bool placed_on_town = false;
-            if( kind == 2 ) {
-                const tripoint_abs_omt field = overmap_buffer.find_closest(
-                                                 origin, "field", 16, false );
-                g->place_player_overmap( field.is_invalid() ? origin : field );
-            } else if( kind == 5 ) {
-                const tripoint_abs_omt camp = overmap_buffer.find_closest(
-                                                 origin, "mi-go_camp2", 60, false );
-                if( !camp.is_invalid() ) {
-                    g->place_player_overmap( camp );
-                    placed_on_camp = true;
-                    trace( "scene_migo_camp" );
-                }
+            // Consume the already resolved location from the previous shot.
+            // The first cached scene is already at its exact native position.
+            scene_location selected{ actor.pos_abs_omt() };
+            if( !( restored && scene == 0 ) ) {
+                selected = next_location ? *next_location : choose_location( scene );
+                g->place_player_overmap( selected.position );
             }
-            if( !placed_on_camp && kind == 6 ) {
-                // Town showcase: find the nearest town and drop onto one of its streets,
-                // so the scene shows real buildings and pavements instead of open road.
-                const city_reference town = overmap_buffer.closest_city(
-                                                project_to<coords::sm>( origin ) );
-                tripoint_abs_omt search_from = origin;
-                if( town ) {
-                    search_from = project_to<coords::omt>( town.abs_sm_pos );
-                    trace( "scene_town_size_" +
-                           std::to_string( town.city != nullptr ? town.city->size : -1 ) +
-                           "_pop_" +
-                           std::to_string( town.city != nullptr ? town.city->population : 0 ) );
-                }
-                // Land in the middle of town rather than on the nearest road: the closest
-                // road to a town is usually the highway at its edge, which shows nothing
-                // but tarmac and grass. The centre is inside the built-up area.
-                if( town ) {
-                    g->place_player_overmap( search_from );
-                    placed_on_town = true;
-                    trace( "scene_town_center" );
-                } else {
-                    const tripoint_abs_omt street = overmap_buffer.find_closest(
-                                                        origin, "road", 16, false );
-                    if( !street.is_invalid() ) {
-                        g->place_player_overmap( street );
-                        placed_on_town = true;
-                        trace( "scene_town_road" );
-                    }
-                }
+            next_location.reset();
+            const bool placed_on_camp = selected.camp;
+            const bool placed_on_town = selected.town;
+            if( placed_on_camp ) {
+                trace( "scene_migo_camp" );
             }
-            if( !placed_on_camp && kind != 2 ) {
-                const tripoint_abs_omt road = overmap_buffer.find_closest(
-                                                 origin, "road", 16, false );
-                g->place_player_overmap( road.is_invalid() ? origin : road );
+            if( placed_on_town ) {
+                trace( "scene_town_center_or_road" );
             }
             map &here = get_map();
             // Nothing from the previous scene may leak into this one: whatever
@@ -351,6 +421,7 @@ int run_fp3d_native_menu_worker( const std::string &frame_output, const std::str
                 actor.setpos( here, stage + point( 0, 4 ) );
                 trace( "scene_skylight_built" );
             } else if( kind == 0 ) {
+                if( !( restored && scene == 0 ) ) {
                 // Parked, vanilla-template cars along the street.
                 here.add_vehicle( vproto_id( "car" ), stage + point( 7, 2 ),
                                   0_degrees, -1, 1 );
@@ -358,6 +429,7 @@ int run_fp3d_native_menu_worker( const std::string &frame_output, const std::str
                                   90_degrees, -1, 1 );
                 for( int n = 0; n < 5; ++n ) {
                     g->place_critter_around( zombie, stage + point( 6 + n, -6 ), 2 );
+                }
                 }
             } else if( kind == 1 ) {
                 // NPC melee against a zombie group: original AI and combat.
@@ -483,6 +555,8 @@ int run_fp3d_native_menu_worker( const std::string &frame_output, const std::str
 
             trace( "scene_" + std::to_string( scene ) + "_enter_turn_loop" );
             int step = 0;
+            int preload_quad = 0;
+            Uint32 last_preload_tick = 0;
             const int scene_turns = focus_vehicle ? menu_demo_drive_steps : menu_demo_scene_turns;
             const int turn_ms = focus_vehicle ? menu_demo_drive_step_ms : menu_demo_turn_ms;
             bool scene_done = false;
@@ -580,6 +654,27 @@ int run_fp3d_native_menu_worker( const std::string &frame_output, const std::str
                 const auto prof_render_end = std::chrono::steady_clock::now();
                 refresh_display();
                 const auto prof_publish_end = std::chrono::steady_clock::now();
+
+                if( scene == 0 && checkpoint_pending ) {
+                    checkpoint_pending = false;
+                    // First frame has been sent. Save only the initial native scene;
+                    // later combat/vehicle motion is never written back to the checkpoint.
+                    fp3d_menu::timeline_mark( "demo_checkpoint_begin" );
+                    if( g->save() ) {
+                        std::ofstream marker( cache_tmp, std::ios::trunc );
+                        marker << getVersionString() << '\n' << base_x << ' ' << base_y << ' ' << base_z << '\n';
+                        marker.close();
+                        if( marker ) {
+                            std::filesystem::rename( cache_tmp, cache_marker, cache_ec );
+                            if( !cache_ec ) {
+                                trace( "demo_checkpoint_saved" );
+                                fp3d_menu::timeline_mark( "demo_checkpoint_saved" );
+                            }
+                        }
+                    }
+                    last_turn_tick = SDL_GetTicks();
+                    continue;
+                }
 
                 // ---- world turn on its own cadence ---------------------------------------
                 if( now - last_turn_tick >= static_cast<Uint32>( turn_ms ) ) {
@@ -684,6 +779,38 @@ int run_fp3d_native_menu_worker( const std::string &frame_output, const std::str
                                << " face=" << std::lround( to_degrees( focus_vehicle->face.dir() ) );
                         }
                         std::cerr << os.str() << std::endl;
+                    }
+                }
+
+                // Generate a single upcoming map quad at a time, only between
+                // simulation turns and after the first scene has been shown.
+                // Mapgen owns global map state: use the native scoped map swap,
+                // never a racing background thread. Do not touch the active bubble.
+                const Uint32 preload_now = SDL_GetTicks();
+                if( !qa_skylight_scene && step >= 8 && preload_quad < 49 &&
+                    preload_now - last_preload_tick >= 250 &&
+                    preload_now - last_turn_tick + 25 < static_cast<Uint32>( turn_ms ) ) {
+                    last_preload_tick = preload_now;
+                    if( !next_location ) {
+                        next_location = choose_location( scene + 1 );
+                        trace( "scene_" + std::to_string( scene + 1 ) + "_preload_begin" );
+                    } else {
+                        const auto center = next_location->position;
+                        const tripoint_abs_omt candidate( center.x() + preload_quad % 7 - 3,
+                                                          center.y() + preload_quad / 7 - 3, center.z() );
+                        ++preload_quad;
+                        const auto current = actor.pos_abs_omt();
+                        if( ( std::abs( candidate.x() - current.x() ) > 5 ||
+                              std::abs( candidate.y() - current.y() ) > 5 ) &&
+                            !MAPBUFFER.submap_exists( project_to<coords::sm>( candidate ) ) ) {
+                            smallmap upcoming;
+                            swap_map swap( *upcoming.cast_to_map() );
+                            upcoming.main_cleanup_override( false );
+                            upcoming.generate( candidate, calendar::turn, true );
+                        }
+                        if( preload_quad == 49 ) {
+                            trace( "scene_" + std::to_string( scene + 1 ) + "_preload_done" );
+                        }
                     }
                 }
 

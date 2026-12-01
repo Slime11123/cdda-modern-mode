@@ -498,6 +498,42 @@ void load_iris_noise( const fp3d_iris::pack_source &pack, iris_compile_state &re
     result.textures.emplace( "noisetex", std::move( noise ) );
 }
 
+struct iris_compiler_location {
+    std::string python;
+    std::string script;
+    std::string dxc;
+};
+
+iris_compiler_location locate_iris_compiler()
+{
+    // Resolve relative to the game executable, not the current directory or PATH.
+    // Keep explicit development overrides only as a fallback for unbundled builds.
+    if( const char *base = SDL_GetBasePath() ) {
+        const fs::path root = fs::u8path( base ) / "iris";
+        const fs::path python = root / "python" / "python.exe";
+        const fs::path script = root / "compile-iris-d3d12.py";
+        const fs::path bin = root / "bin";
+        const fs::path dxc = bin / "dxc.exe";
+        std::error_code ec;
+        const auto present = [&]( const fs::path & p ) {
+            return fs::is_regular_file( p, ec );
+        };
+        if( present( python ) && present( script ) && present( dxc ) &&
+            present( bin / "dxcompiler.dll" ) && present( bin / "dxil.dll" ) &&
+            present( bin / "glslangValidator.exe" ) && present( bin / "spirv-val.exe" ) &&
+            present( bin / "spirv-cross.exe" ) ) {
+            return { python.u8string(), script.u8string(), dxc.u8string() };
+        }
+    }
+    const char *script = SDL_getenv( "CATA_IRIS_COMPILER" );
+    const char *python = SDL_getenv( "CATA_IRIS_PYTHON" );
+    const char *dxc = SDL_getenv( "CATA_IRIS_DXC" );
+    if( !script || !*script ) {
+        return {};
+    }
+    return { python && *python ? python : "python", script, dxc ? dxc : "" };
+}
+
 struct iris_process_result {
     int code;
     std::string log;
@@ -519,8 +555,128 @@ void append_iris_defines( std::vector<std::string> &args, const std::set<std::st
     }
 }
 
+#if defined(_WIN32)
+// CreateProcess requires Windows argv quoting, including backslashes before quotes.
+std::wstring iris_quote_arg( const std::wstring &arg )
+{
+    std::wstring result = L"\"";
+    size_t slashes = 0;
+    for( wchar_t ch : arg ) {
+        if( ch == L'\\' ) {
+            ++slashes;
+            continue;
+        }
+        result.append( ch == L'"' ? slashes * 2 + 1 : slashes, L'\\' );
+        slashes = 0;
+        result.push_back( ch );
+    }
+    result.append( slashes * 2, L'\\' );
+    return result + L"\"";
+}
+
+struct iris_win_handle {
+    HANDLE value = nullptr;
+    ~iris_win_handle() {
+        reset();
+    }
+    void reset() {
+        if( value && value != INVALID_HANDLE_VALUE ) {
+            CloseHandle( value );
+        }
+        value = nullptr;
+    }
+};
+
+iris_process_result run_hidden_iris_compiler( const std::vector<std::string> &args )
+{
+    if( args.empty() ) {
+        return { -1, "Empty Iris compiler command", false };
+    }
+    std::wstring command;
+    for( const auto &arg : args ) {
+        if( !command.empty() ) {
+            command += L' ';
+        }
+        command += iris_quote_arg( fs::u8path( arg ).wstring() );
+    }
+    auto error = []( const char *operation ) -> iris_process_result {
+        const DWORD code = GetLastError();
+        return { -1, std::string( operation ) + ": Win32 error " + std::to_string( code ), false };
+    };
+    SECURITY_ATTRIBUTES sa{ sizeof( SECURITY_ATTRIBUTES ), nullptr, TRUE };
+    iris_win_handle read_pipe, write_pipe, input, child, thread;
+    if( !CreatePipe( &read_pipe.value, &write_pipe.value, &sa, 0 ) ||
+        !SetHandleInformation( read_pipe.value, HANDLE_FLAG_INHERIT, 0 ) ) {
+        return error( "Iris compiler pipe" );
+    }
+    input.value = CreateFileW( L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                               &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr );
+    if( input.value == INVALID_HANDLE_VALUE ) {
+        return error( "Iris compiler stdin" );
+    }
+    SIZE_T attribute_size = 0;
+    InitializeProcThreadAttributeList( nullptr, 1, 0, &attribute_size );
+    std::vector<unsigned char> storage( attribute_size );
+    auto *attributes = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>( storage.data() );
+    if( !InitializeProcThreadAttributeList( attributes, 1, 0, &attribute_size ) ) {
+        return error( "Iris compiler process attributes" );
+    }
+    HANDLE inherited[] = { write_pipe.value, input.value };
+    if( !UpdateProcThreadAttribute( attributes, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                                    inherited, sizeof( inherited ), nullptr, nullptr ) ) {
+        auto result = error( "Iris compiler handle list" );
+        DeleteProcThreadAttributeList( attributes );
+        return result;
+    }
+    STARTUPINFOEXW startup{};
+    startup.StartupInfo.cb = sizeof( startup );
+    startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+    startup.StartupInfo.wShowWindow = SW_HIDE;
+    startup.StartupInfo.hStdInput = input.value;
+    startup.StartupInfo.hStdOutput = write_pipe.value;
+    startup.StartupInfo.hStdError = write_pipe.value;
+    startup.lpAttributeList = attributes;
+    PROCESS_INFORMATION info{};
+    // CREATE_NO_WINDOW retains the actual exit code and redirected logs, unlike
+    // SDL's detached/background mode. Do not invoke a shell.
+    const BOOL started = CreateProcessW( nullptr, command.data(), nullptr, nullptr, TRUE,
+                                        CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT,
+                                        nullptr, nullptr, &startup.StartupInfo, &info );
+    const DWORD create_error = started ? ERROR_SUCCESS : GetLastError();
+    DeleteProcThreadAttributeList( attributes );
+    if( !started ) {
+        SetLastError( create_error );
+        return error( "Iris compiler launch" );
+    }
+    child.value = info.hProcess;
+    thread.value = info.hThread;
+    write_pipe.reset();
+    input.reset();
+    std::string log;
+    char buffer[4096];
+    DWORD count = 0;
+    // Drain the pipe completely even after reaching the diagnostic limit.
+    while( ReadFile( read_pipe.value, buffer, sizeof( buffer ), &count, nullptr ) && count ) {
+        if( log.size() < 2048 ) {
+            log.append( buffer, std::min<size_t>( count, 2048 - log.size() ) );
+        }
+    }
+    if( WaitForSingleObject( child.value, INFINITE ) != WAIT_OBJECT_0 ) {
+        return { -1, "Iris compiler wait failed: " + log, true };
+    }
+    DWORD exit_code = 0;
+    if( !GetExitCodeProcess( child.value, &exit_code ) ) {
+        return { -1, "Iris compiler exit status unavailable: " + log, true };
+    }
+    return { static_cast<int>( exit_code ), std::move( log ), true };
+}
+#endif
+
 iris_process_result run_iris_compiler( const std::vector<std::string> &args )
 {
+#if defined(_WIN32)
+    return run_hidden_iris_compiler( args );
+#else
     std::vector<const char *> argv;
     for( const auto &arg : args ) {
         argv.push_back( arg.c_str() );
@@ -541,11 +697,136 @@ iris_process_result run_iris_compiler( const std::vector<std::string> &args )
     std::unique_ptr<void, decltype( &SDL_free )> log( SDL_ReadProcess( process.get(), &size, &code ), SDL_free );
     return { code, log ? std::string( static_cast<const char *>( log.get() ),
                                     std::min<size_t>( size, 2048 ) ) : SDL_GetError(), true };
+#endif
+}
+
+// Fast path is deliberately limited to the self-contained toolchain: for
+// developer overrides, PATH resolution can change independently of this game.
+void cache_field( std::string &key, std::string_view value )
+{
+    key += std::to_string( value.size() ) + ':';
+    key.append( value.data(), value.size() );
+}
+
+std::string iris_fast_identity( const fp3d_iris::pack_source &pack,
+                               const std::string &python, const std::string &script,
+                               const std::string &dxc, const std::set<std::string> &features )
+{
+    using namespace fp3d_iris;
+    try {
+        const auto root = fs::u8path( script ).parent_path();
+        if( fs::u8path( python ) != root / "python" / "python.exe" ||
+            fs::u8path( dxc ) != root / "bin" / "dxc.exe" ) {
+            return {};
+        }
+        std::string identity = "cataclysm-iris-fast-cache-v1";
+        for( const auto &path : { fs::u8path( script ), fs::u8path( python ) } ) {
+            const auto hash = cache_file_sha256( path );
+            if( hash.empty() ) { return {}; }
+            cache_field( identity, hash );
+        }
+        std::map<std::string, std::string> tools;
+        for( const auto &directory : { root / "bin", root / "python" } ) {
+            for( const auto &entry : fs::directory_iterator( directory ) ) {
+                if( entry.is_regular_file() && ( entry.path().extension() == ".exe" ||
+                                                 entry.path().extension() == ".dll" ) ) {
+                    const auto hash = cache_file_sha256( entry.path() );
+                    if( hash.empty() ) { return {}; }
+                    tools.emplace( directory.filename().u8string() + "/" +
+                                   entry.path().filename().u8string(), hash );
+                }
+            }
+        }
+        for( const auto &[name, hash] : tools ) {
+            cache_field( identity, name );
+            cache_field( identity, hash );
+        }
+        // Include the effective (option-substituted) source, even for folders.
+        for( const auto &[name, text] : pack.text.files ) {
+            cache_field( identity, name );
+            const auto hash = cache_sha256( text );
+            if( hash.empty() ) { return {}; }
+            cache_field( identity, hash );
+        }
+        if( pack.path.extension() == ".zip" ) {
+            const auto hash = cache_file_sha256( pack.path );
+            if( hash.empty() ) { return {}; }
+            cache_field( identity, hash );
+        }
+        cache_field( identity, pack.program_directory );
+        for( const auto &feature : features ) {
+            cache_field( identity, feature );
+        }
+        for( const auto *define : iris_host_defines ) {
+            cache_field( identity, define );
+        }
+        return cache_sha256( std::move( identity ) );
+    } catch( const std::exception & ) {
+        return {};
+    }
+}
+
+std::string iris_invocation_key( const std::string &identity,
+                                 const std::string &source,
+                                 const std::vector<std::string> &args )
+{
+    using namespace fp3d_iris;
+    if( identity.empty() ) { return {}; }
+    std::string key = identity;
+    cache_field( key, cache_sha256( source ) );
+    // args[2] is a unique temporary source path, args[3] the output path.
+    for( size_t i = 4; i < args.size(); ++i ) {
+        cache_field( key, args[i] );
+        if( args[i] == "--link-vertex-layout" && i + 1 < args.size() ) {
+            const auto hash = cache_file_sha256( fs::u8path( args[i + 1] ) );
+            if( hash.empty() ) { return {}; }
+            cache_field( key, hash );
+        }
+    }
+    return cache_sha256( std::move( key ) );
+}
+
+bool iris_cache_matches( const fs::path &stamp, const std::string &key,
+                         const std::vector<fs::path> &files )
+{
+    if( key.empty() ) { return false; }
+    std::ifstream in( stamp, std::ios::binary );
+    std::string line;
+    if( !std::getline( in, line ) || line != key ) { return false; }
+    for( const auto &file : files ) {
+        const auto hash = fp3d_iris::cache_file_sha256( file );
+        if( hash.empty() || !std::getline( in, line ) || line != hash ) { return false; }
+    }
+    return in.peek() == EOF;
+}
+
+void iris_cache_publish( const fs::path &stamp, const std::string &key,
+                         const std::vector<fs::path> &files )
+{
+    if( key.empty() ) { return; }
+    std::string content = key + '\n';
+    for( const auto &file : files ) {
+        const auto hash = fp3d_iris::cache_file_sha256( file );
+        if( hash.empty() ) { return; }
+        content += hash + '\n';
+    }
+    auto temp = stamp;
+    temp += "." + std::to_string( SDL_GetPerformanceCounter() ) + ".tmp";
+    std::ofstream out( temp, std::ios::binary | std::ios::trunc );
+    out << content;
+    out.close();
+    std::error_code ec;
+    if( out ) {
+        fs::remove( stamp, ec );
+        ec.clear();
+        fs::rename( temp, stamp, ec );
+    }
+    fs::remove( temp, ec );
 }
 
 fp3d_iris::property_macros probe_iris_property_macros( const fp3d_iris::pack_source &pack,
         const fs::path &cache, const std::string &python, const std::string &script,
-        const std::set<std::string> &device_features )
+        const std::set<std::string> &device_features, const std::string &identity )
 {
     using namespace fp3d_iris;
     property_macros active;
@@ -630,11 +911,17 @@ fp3d_iris::property_macros probe_iris_property_macros( const fp3d_iris::pack_sou
     for( const auto &name : names ) {
         args.emplace_back( "--probe-macro=" + name );
     }
-    const auto probe = run_iris_compiler( args );
-    if( probe.code != 0 ) {
-        throw std::runtime_error( "Iris property macro probe failed: " + probe.log );
+    const auto key = iris_invocation_key( identity, expanded.source, args );
+    const auto cached = cache / "property-macros.json";
+    const auto stamp = cache / "property-macros.fast";
+    const bool hit = iris_cache_matches( stamp, key, { cached } );
+    if( !hit ) {
+        const auto probe = run_iris_compiler( args );
+        if( !probe.started || probe.code != 0 ) {
+            throw std::runtime_error( "Iris property macro probe failed: " + probe.log );
+        }
     }
-    std::ifstream result( output, std::ios::binary );
+    std::ifstream result( hit ? cached : output, std::ios::binary );
     std::string json( std::istreambuf_iterator<char>{ result }, std::istreambuf_iterator<char>{} );
     const auto root = json_loader::from_string( std::move( json ) );
     const auto object = root.get_object();
@@ -643,6 +930,11 @@ fp3d_iris::property_macros probe_iris_property_macros( const fp3d_iris::pack_sou
         if( object.has_member( name ) ) {
             active.emplace( name, object.get_string( name ) );
         }
+    }
+    if( !hit && !key.empty() ) {
+        std::error_code ignored;
+        fs::copy_file( output, cached, fs::copy_options::overwrite_existing, ignored );
+        if( !ignored ) { iris_cache_publish( stamp, key, { cached } ); }
     }
     return active;
 }
@@ -729,8 +1021,12 @@ iris_compile_state compile_iris_sources( iris_selection selection, const fs::pat
         result.diagnostics.push_back( "Cannot create Iris cache: " + ec.message() );
         return result;
     }
+    const auto start = std::chrono::steady_clock::now();
+    const auto identity = iris_fast_identity( *selection.source, python, script, dxc, device_features );
+    size_t fast_hits = 0;
+    size_t compiler_calls = 0;
     const auto macros = probe_iris_property_macros( *selection.source, cache, python, script,
-                        device_features );
+                        device_features, identity );
     auto plan = prepare_pack_compilation( *selection.source, macros );
     if( !plan.error.empty() ) {
         result.diagnostics.push_back( plan.error );
@@ -877,7 +1173,40 @@ iris_compile_state compile_iris_sources( iris_selection selection, const fs::pat
             if( selection.source->path.extension() == ".zip" ) {
                 args.insert( args.end(), { "--pack-archive", selection.source->path.u8string() } );
             }
-            const auto invocation = run_iris_compiler( args );
+            const auto fast_key = iris_invocation_key( identity, expanded.source, args );
+            auto stamp = output;
+            stamp += ".fast";
+            auto metadata = output;
+            metadata += ".json";
+            std::vector<fs::path> fast_files{ output, metadata };
+            // Shadow replay is a separate verified companion artifact.
+            if( shadow && kind == shader_stage::vertex ) {
+                const auto candidate = load_compiled_shader( output );
+                if( candidate.layout.shadow_replay_sha256 ) {
+                    auto replay_metadata = replay_output;
+                    replay_metadata += ".json";
+                    fast_files.insert( fast_files.end(), { replay_output, replay_metadata } );
+                }
+            }
+            bool fast_hit = iris_cache_matches( stamp, fast_key, fast_files );
+            if( fast_hit ) {
+                const auto check = load_compiled_shader( output );
+                fast_hit = check.error.empty() && !check.layout.cache_key.empty();
+                if( fast_hit && check.layout.shadow_replay_sha256 ) {
+                    const auto replay = load_compiled_shader( replay_output );
+                    fast_hit = replay.error.empty() && replay.layout.compute &&
+                               replay.layout.compute->shadow_replay_buffers &&
+                               replay.layout.bytecode_sha256 == *check.layout.shadow_replay_sha256;
+                }
+            }
+            iris_process_result invocation{ 0, {}, true };
+            if( fast_hit ) {
+                ++fast_hits;
+            } else {
+                fs::remove( stamp, ec );
+                ++compiler_calls;
+                invocation = run_iris_compiler( args );
+            }
             fs::remove( input, ec );
             if( !invocation.started ) {
                 result.diagnostics.push_back( name + ": " + invocation.log );
@@ -908,6 +1237,15 @@ iris_compile_state compile_iris_sources( iris_selection selection, const fs::pat
                 vertex_layout = output;
                 vertex_layout += ".json";
             }
+            if( !fast_hit ) {
+                fast_files = { output, metadata };
+                if( shadow && kind == shader_stage::vertex && artifact.layout.shadow_replay_sha256 ) {
+                    auto replay_metadata = replay_output;
+                    replay_metadata += ".json";
+                    fast_files.insert( fast_files.end(), { replay_output, replay_metadata } );
+                }
+                iris_cache_publish( stamp, fast_key, fast_files );
+            }
             result.stages.push_back( { job.name, stage, output, artifact.layout.cache_key,
                                        std::move( artifact.layout ) } );
         }
@@ -922,6 +1260,10 @@ iris_compile_state compile_iris_sources( iris_selection selection, const fs::pat
     }
     if( !progress.stop ) {
         progress.completed = plan.programs.size();
+        SDL_Log( "Cataclysm Iris fast cache: %zu hits, %zu shader compiler calls, %lld ms",
+                 fast_hits, compiler_calls, static_cast<long long>(
+                     std::chrono::duration_cast<std::chrono::milliseconds>(
+                         std::chrono::steady_clock::now() - start ).count() ) );
         load_iris_noise( *selection.source, result );
         load_iris_custom_textures( *selection.source, result );
         load_iris_storage_buffers( *selection.source, result );
@@ -974,12 +1316,11 @@ const iris_compile_state &poll_iris_compilation()
         }
         compile_state = {};
         compile_state.revision = selection.revision;
-        const char *script = SDL_getenv( "CATA_IRIS_COMPILER" );
         if( selection.source ) {
             if( !selection.source->error.empty() ) {
                 compile_state.diagnostics.push_back( selection.source->error );
-            } else if( !script || !*script ) {
-                compile_state.diagnostics.emplace_back( "CATA_IRIS_COMPILER is unavailable" );
+            } else if( locate_iris_compiler().script.empty() ) {
+                compile_state.diagnostics.emplace_back( "Cataclysm Iris compiler runtime is missing; reinstall the complete game package." );
             } else {
                 compile_state.running = true;
             }
@@ -995,17 +1336,21 @@ const iris_compile_state &poll_iris_compilation()
     }
     if( compile_state.running && !compile_future.valid() ) {
         compile_job = std::make_shared<iris_compile_job>( selection.revision );
-        const auto script = std::string( SDL_getenv( "CATA_IRIS_COMPILER" ) );
-        const char *python = SDL_getenv( "CATA_IRIS_PYTHON" );
-        const char *dxc = SDL_getenv( "CATA_IRIS_DXC" );
+        const auto compiler = locate_iris_compiler();
+        if( compiler.script.empty() ) {
+            compile_job.reset();
+            compile_state.running = false;
+            compile_state.diagnostics.emplace_back( "Cataclysm Iris compiler runtime is missing." );
+            return compile_state;
+        }
         const auto cache = fs::u8path( PATH_INFO::user_dir() ) / "cache" / "iris" /
                            selection.source->path.filename();
         try {
-            compile_future = std::async( std::launch::async, [selection, cache, script, progress = compile_job,
-        features = iris_device_features,
-        python = std::string( python ? python : "python" ), dxc = std::string( dxc ? dxc : "" )] {
+            compile_future = std::async( std::launch::async, [selection, cache, compiler, progress = compile_job,
+        features = iris_device_features] {
             try {
-                return compile_iris_sources( selection, cache, python, script, dxc, features, *progress );
+                return compile_iris_sources( selection, cache, compiler.python, compiler.script,
+                                             compiler.dxc, features, *progress );
             } catch( const std::exception &error ) {
                 return iris_compile_state{ selection.revision, false, {}, { error.what() } };
             }

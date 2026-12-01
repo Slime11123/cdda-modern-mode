@@ -1,6 +1,8 @@
 #include "json_loader.h"
 
+#include <cstdlib>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <unordered_map>
 
@@ -102,7 +104,23 @@ std::optional<JsonValue> from_path_at_offset_opt_impl( const cata_path &source_f
         buffer = cache.parse_and_cache(
                      lexically_normal_path.get_unrelative_path(), offset );
     } else {
-        buffer = flexbuffer_cache::parse( lexically_normal_path.get_unrelative_path(), offset );
+        // Cache external user tileset JSON inside the isolated worker profile.
+        const char *gfx = std::getenv( "CDDA_NATIVE_MENU_GFX" );
+        if( std::getenv( "CDDA_NATIVE_MENU_DEMO" ) && gfx && *gfx ) {
+            const auto root = std::filesystem::u8path( gfx ).lexically_normal();
+            const auto source = lexically_normal_path.get_unrelative_path().lexically_normal();
+            const auto relative = source.lexically_relative( root );
+            if( !relative.empty() && !relative.is_absolute() && *relative.begin() != ".." ) {
+                static flexbuffer_cache cache{ PATH_INFO::user_dir_path().get_unrelative_path() /
+                    "cache" / ( "menu-gfx-" + std::to_string( std::hash<std::string>{}( root.u8string() ) ) ),
+                    root };
+                buffer = cache.parse_and_cache( source, offset );
+            } else {
+                buffer = flexbuffer_cache::parse( source, offset );
+            }
+        } else {
+            buffer = flexbuffer_cache::parse( lexically_normal_path.get_unrelative_path(), offset );
+        }
     }
     if( !buffer ) {
         return std::nullopt;
