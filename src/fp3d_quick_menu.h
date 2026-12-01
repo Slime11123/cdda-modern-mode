@@ -41,7 +41,7 @@ std::optional<int> show_paged( const std::vector<uilist_entry> &choices,
                              const std::string &heading, int &page );
 // Cursor-anchored list; all actions are returned to the native dispatcher.
 std::unique_ptr<cataimgui::window> create_dropdown( const std::vector<entry> &choices,
-        const point &anchor, int scale_percent = 100, SDL_Texture_Ptr background = {} );
+        const point &anchor, int scale_percent = 100 );
 std::optional<entry> show_dropdown( const std::vector<entry> &choices, const point &anchor );
 }
 #endif

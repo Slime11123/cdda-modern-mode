@@ -706255,3 +706255,168 @@ msgstr "选择最近目标"
 
 msgid "Switch firing mode"
 msgstr "切换射击模式"
+
+msgid "Cataclysm Survival Guide"
+msgstr "大灾变生存指南"
+
+msgid "Chapters"
+msgstr "章节目录"
+
+msgid "Article"
+msgstr "正文"
+
+msgid "Survival tip"
+msgstr "生存提示"
+
+msgid "Current controls"
+msgstr "当前操作键位"
+
+msgid "2D"
+msgstr "2D"
+
+msgid "3D overhead"
+msgstr "3D 俯视"
+
+msgid "3D first person"
+msgstr "3D 第一人称"
+
+msgid "Classic controls"
+msgstr "经典操作"
+
+msgid "Modern controls"
+msgstr "现代操作"
+
+msgid "%1$s / %2$s"
+msgstr "%1$s / %2$s"
+
+msgid "Previous page"
+msgstr "上一页"
+
+msgid "Next page"
+msgstr "下一页"
+
+msgid "Unbound"
+msgstr "未绑定"
+
+msgid "Handbrake while driving: %s"
+msgstr "驾驶时拉手刹：%s"
+
+msgid "Movement follows the overhead camera orientation."
+msgstr "移动方向随俯视镜头朝向变化。"
+
+msgid "Movement follows the direction you are facing."
+msgstr "移动方向随角色面对的方向变化。"
+
+msgid "Reset beginner guidance"
+msgstr "重置新手引导"
+
+msgid "Select this option and save your settings to show the Cataclysm Survival Guide the next time you enter a game."
+msgstr "选择此项并保存设置，下次进入游戏世界时将自动显示大灾变生存指南。"
+
+msgid "Ready to reset"
+msgstr "可重置"
+
+msgid "Pending next game entry"
+msgstr "下次进入时显示"
+
+msgid "Find a place to sleep and a source of clean water before you range far from shelter."
+msgstr "远离避难所前，先找好睡觉的地方和干净的水源。"
+
+msgid "Check your movement mode and keep safe mode enabled while learning the controls."
+msgstr "熟悉操作时先确认移动模式，并开启安全模式。"
+
+msgid "Look around before stepping into an unfamiliar area."
+msgstr "踏入陌生区域前，先观察周围情况。"
+
+msgid "Plan for safe drinking water and somewhere sheltered to sleep."
+msgstr "提前准备安全的饮用水和有遮蔽的休息处。"
+
+msgid "Pain makes it harder to fight and move. Make time to recover."
+msgstr "疼痛会妨碍战斗和移动。留出时间休息恢复。"
+
+msgid "Check wounds by body part and treat bleeding promptly."
+msgstr "按身体部位检查伤口，并尽快处理出血。"
+
+msgid "Check a substance's effects and risks before using it repeatedly."
+msgstr "反复使用某种物质前，先了解它的效果和风险。"
+
+msgid "Take breaks to recover focus before important practice or study."
+msgstr "重要的练习或学习开始前，先休息并恢复专注。"
+
+msgid "Inspect suspicious areas before lingering in them."
+msgstr "在可疑区域久留前，先检查环境。"
+
+msgid "Check power use and available energy before activating bionics."
+msgstr "激活义体前，先确认它的耗电量和可用电量。"
+
+msgid "Check the recipe for tools, components, skills, and light before starting."
+msgstr "开始制作前，检查配方所需的工具、材料、技能和光照。"
+
+msgid "Inspect a suspicious tile before walking onto it."
+msgstr "走到可疑地块前，先检查它。"
+
+msgid "Choose storage that lets you reach important supplies quickly."
+msgstr "选择能快速取到重要物资的收纳方式。"
+
+msgid "Leave yourself an escape route and monitor your stamina."
+msgstr "给自己留一条退路，并留意耐力。"
+
+msgid "Check whether your current weapon matches the selected style."
+msgstr "确认手中的武器是否适合当前武术流派。"
+
+msgid "Take a short supply run while there is still enough daylight to return."
+msgstr "趁天还亮做一次短途补给，给返程留够时间。"
+
+msgid "Start slowly while you learn how the vehicle turns and stops."
+msgstr "先从低速开始，熟悉车辆的转向和停车。"
+
+msgid "Use your character sheet to check skills, practice, and proficiencies."
+msgstr "打开角色信息可以查看技能、练习进度和熟练度。"
+
+msgid "Read the item details to check its actual uses and properties."
+msgstr "查看物品详情，确认实际用途和属性。"
+
+msgid "Use the map legend and your own notes to plan a route."
+msgstr "用地图图例和自定义笔记规划路线。"
+
+msgid "Check ammunition, magazine compatibility, and effective range in the item details."
+msgstr "在物品详情中确认弹药、弹匣兼容性和有效射程。"
+
+msgid "Inspect a book for the skill, prerequisites, or recipes it can teach."
+msgstr "查看书籍详情，确认它能教授的技能、前置要求或配方。"
+
+msgid "Use this reference when you're stuck. This chapter contains spoilers."
+msgstr "遇到难题时可以查阅本章。内容包含剧透。"
+
+msgid "3D First-Person Controls"
+msgstr "3D 第一人称操作"
+
+msgid "3D Overhead Controls"
+msgstr "3D 俯视角操作"
+
+msgid "In Mode Settings, set the display to 3D and choose the camera. The bindings below are for the modern controls profile."
+msgstr "在模式设置中将画面设为 3D，再选择镜头。下方显示的是现代操作方案的键位。"
+
+msgid "Camera and movement"
+msgstr "镜头与移动"
+
+msgid "Use the free cursor to inspect the scene. Scroll over the world to zoom, drag with the middle mouse button to rotate, and drag with the right mouse button to pan."
+msgstr "用自由光标观察场景。在游戏画面上滚动滚轮可以缩放镜头，按住鼠标中键拖动可以旋转，按住右键拖动可以平移。"
+
+msgid "Move the mouse to look around. Center the crosshair on a nearby object to interact with it."
+msgstr "移动鼠标环顾四周。想与附近物件交互时，先把准星对准它。"
+
+msgid "Interaction and menus"
+msgstr "交互与菜单"
+
+msgid "Point at a nearby object and tap Interact for its default action. Hold Interact to see the available actions."
+msgstr "用鼠标指向附近物件，短按交互键执行默认动作，长按查看可用动作。"
+
+msgid "Tap Interact for the default action or hold it for more choices. Tap Pickup to collect items, or hold it to browse nearby items."
+msgstr "短按交互键执行默认动作，长按查看更多选项。短按拾取键收集物品，长按浏览附近物品。"
+
+msgid "Zoom out to plan a route, then zoom in before choosing an interaction target."
+msgstr "先缩小镜头规划路线，选择交互目标时再放大。"
+
+msgid "Check doors, corners, and your retreat route before moving deeper indoors."
+msgstr "深入室内前，先确认门口、拐角和撤退路线。"

@@ -28,6 +28,7 @@ class turn_probe
 void tick();
 // Loading redraws are not a playable action boundary.
 void action_boundary();
+bool vehicle_fixture_ready();
 // Native dispatch ID, independent of calendar::turn (several actions may share it).
 void action_started();
 // After native world/body/weather updates, before the next action redraw.

@@ -202,8 +202,16 @@ pack_fullscreen_graph build_pack_fullscreen_graph(
         if( !targets.error.empty() ) {
             return { {}, {}, {}, program.name + ": " + targets.error };
         }
-        const bool display = targets.slots.empty() && program.name == "final" &&
-                             program.bank == color_buffer_bank::scene && program.kind == pass_kind::fullscreen;
+        const bool display = program.name == "final" && program.bank == color_buffer_bank::scene &&
+                             program.kind == pass_kind::fullscreen;
+        if( display && !targets.slots.empty() ) {
+            if( targets.slots.size() != 1 || targets.slots.front() != 0 ) {
+                return { {}, {}, {}, "Iris final pass requires a single display output" };
+            }
+            // The final shader presents location zero even with a legacy
+            // DRAWBUFFERS:0 comment from a shared source include.
+            targets.slots.clear();
+        }
         if( targets.slots.empty() && !display &&
             !( compute && ( !program.storage_outputs.empty() || program.writes_storage_buffers ) ) &&
             !( program.kind == pass_kind::geometry && !program.depth_buffer.empty() ) ) {

@@ -30,6 +30,9 @@ void vehicle_cuboid( Sink &sink, float x, float z, float w, float d, float botto
     sink.normal( 1, 0, 0 );
     sink.point( r, bottom, s ); sink.point( r, bottom, n );
     sink.point( r, top, n ); sink.point( r, top, s );
+    sink.normal( 0, -1, 0 );
+    sink.point( l, bottom, n ); sink.point( r, bottom, n );
+    sink.point( r, bottom, s ); sink.point( l, bottom, s );
     sink.end();
 
     // A top-down sprite belongs on the part's upper face, in its own

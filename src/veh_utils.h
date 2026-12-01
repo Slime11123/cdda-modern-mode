@@ -79,6 +79,7 @@ class veh_menu
         veh_menu_item &add( const std::string &txt );
         void reset( bool keep_last_selected = true );
         bool query();
+        bool query_radial( int &page );
 
         size_t get_items_size() const;
         std::vector<veh_menu_item> get_items() const;
@@ -99,6 +100,7 @@ class veh_menu
 
         std::vector<uilist_entry> get_uilist_entries() const;
         std::vector<tripoint> get_locations() const;
+        bool submit( size_t index );
 
         std::optional<int> last_selected = std::nullopt;
 };

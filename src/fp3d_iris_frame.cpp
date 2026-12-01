@@ -45,7 +45,12 @@ std::optional<int> biome_constant( std::string_view name )
     if( const auto precip = lookup( "PPT_", precipitation_types ) ) {
         return precip;
     }
-    return lookup( "BIOME_", biomes );
+    if( name.substr( 0, 6 ) == "BIOME_" ) {
+        // An unmapped biome exists only in the pack's world. It cannot
+        // match a biome in CDDA's virtual registry.
+        return lookup( "BIOME_", biomes ).value_or( -1 );
+    }
+    return std::nullopt;
 }
 
 biome_inputs map_scene_biome( const fp3d_snapshot::scene_biome &biome )

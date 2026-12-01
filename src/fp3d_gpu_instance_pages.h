@@ -28,6 +28,10 @@ class instance_pages
         static constexpr std::size_t page_count = 512;
         static constexpr std::size_t max_extent = page_size * page_count;
 
+        // Dense paging leaves packed instances after the page arena. Keep
+        // their GPU offsets fixed when previously unseen blocks allocate slots.
+        explicit instance_pages( bool fixed_extent = false ) : fixed_extent_( fixed_extent ) {}
+
         void begin_frame() {
             ++frame_;
             for( auto it = pages_.begin(); it != pages_.end(); ) {
@@ -58,7 +62,8 @@ class instance_pages
                 }
                 found = pages_.emplace( key, entry{ slot, frame_ } ).first;
                 occupied_[slot] = true;
-                if( const auto end = ( slot + 1 ) * page_size; end > data_->size() ) {
+                const auto end = fixed_extent_ ? max_extent : ( slot + 1 ) * page_size;
+                if( end > data_->size() ) {
                     writable_data().resize( end );
                 }
             }
@@ -114,6 +119,7 @@ class instance_pages
         std::shared_ptr<std::vector<Instance>> data_ = std::make_shared<std::vector<Instance>>();
         std::shared_ptr<const instance_page_revision> revision_;
         std::uint64_t frame_ = 0;
+        const bool fixed_extent_;
 };
 } // namespace fp3d_gpu
 

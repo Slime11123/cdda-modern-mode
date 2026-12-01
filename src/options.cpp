@@ -1830,6 +1830,12 @@ void options_manager::add_options_interface()
                          "for that language." ),
          options_manager::get_lang_options(), "" );
 
+#if defined(TILES) && defined(ENABLE_FP3D)
+    add( "SURVIVAL_GUIDE_SEEN", "interface", to_translation( "Reset beginner guidance" ),
+         to_translation( "Select this option and save your settings to show the Cataclysm Survival Guide "
+                         "the next time you enter a game." ), false );
+#endif
+
     add_empty_line();
 
     add_option_group( "interface", Group( "measurement_unit", to_translation( "Measurement units" ),
@@ -3664,7 +3670,10 @@ std::string options_manager::show( bool ingame, const bool world_options_only, b
                         cLineColor = c_light_green;
                     }
 
-                    string_col value( opt.getValueName(), is_selected ? hilite( cLineColor ) : cLineColor );
+                    const std::string value_name = opt.getName() == "SURVIVAL_GUIDE_SEEN" ?
+                                                   ( opt.value_as<bool>() ? _( "Ready to reset" ) :
+                                                     _( "Pending next game entry" ) ) : opt.getValueName();
+                    string_col value( value_name, is_selected ? hilite( cLineColor ) : cLineColor );
 
                     return std::make_pair( name, value );
                 }
@@ -3846,6 +3855,10 @@ std::string options_manager::show( bool ingame, const bool world_options_only, b
 
         const auto on_select_option = [&]() {
             cOpt &current_opt = cOPTIONS[page_items[iCurrentLine].data];
+            if( current_opt.getName() == "SURVIVAL_GUIDE_SEEN" ) {
+                current_opt.setValue( "false" );
+                return;
+            }
 
 #if defined(LOCALIZE)
             if( current_opt.getName() == "USE_LANG" ) {

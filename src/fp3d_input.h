@@ -14,6 +14,9 @@ namespace cataimgui
 class window;
 }
 class input_context;
+class avatar;
+class map;
+class vehicle;
 struct input_event;
 namespace fp3d_input
 {
@@ -40,7 +43,8 @@ class gestures
         unsigned hold_delay() const { return hold_delay_ms; }
         // Session setting for interact/pickup only. Changing it cancels held input.
         void set_hold_delay( int milliseconds );
-        bool event( const input_event &input, bool down, unsigned now );
+        bool event( const input_event &input, bool down, unsigned now,
+                    mode profile = mode::first_person_3d );
         bool mouse_button( unsigned button, bool down, unsigned now );
         std::string poll( unsigned now );
         void cancel();
@@ -52,6 +56,7 @@ gestures &world_gestures();
 // Translate profile commands into native actions; never change world state.
 std::string resolve( mode controls, const input_event &event, float yaw, bool driving = false );
 bool vehicle_controls();
+vehicle *vehicle_controls_at( const avatar &you, const map &here );
 std::unique_ptr<cataimgui::window> create_mode_settings( int &view, int &keys, int &style );
 action_id display_bindings( input_context &original );
 }

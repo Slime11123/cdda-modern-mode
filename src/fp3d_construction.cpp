@@ -168,7 +168,7 @@ fp3d_scene::blueprint placement_preview( const construction &project,
 }
 
 std::optional<tripoint_bub_ms> choose( const std::map<tripoint_bub_ms, const construction *>
-                                       &valid )
+                                       &valid, unsigned &furniture_turns )
 {
     avatar &you = get_avatar();
     map &here = get_map();
@@ -185,6 +185,7 @@ std::optional<tripoint_bub_ms> choose( const std::map<tripoint_bub_ms, const con
     context.register_action( "QUIT" );
     context.register_action( "FP3D_INTERACT" );
     context.register_action( "FP3D_ATTACK" );
+    context.register_action( "FP3D_BUILD_ROTATE" );
     context.register_action( "ANY_INPUT" );
     while( fp3d_compositor::turn_based() && !you.is_dead_state() && you.pos_abs() == origin ) {
         const auto candidate = fp3d_compositor::interaction_target();
@@ -202,14 +203,24 @@ std::optional<tripoint_bub_ms> choose( const std::map<tripoint_bub_ms, const con
             if( match != valid.end() ) {
                 const construction &con = *match->second;
                 preview = placement_preview( con, candidate->position, allowed );
+                if( preview.terrain && preview.terrain->furniture ) {
+                    preview.terrain->furniture_turns = furniture_turns;
+                    if( fp3d_compositor::overhead() ) {
+                        preview.name += " / 右键旋转";
+                    }
+                }
             }
         }
+        const bool furniture_preview = preview.terrain && preview.terrain->furniture;
         fp3d_compositor::set_blueprint( std::move( preview ) );
         g->invalidate_main_ui_adaptor();
         ui_manager::redraw();
         const auto &action = context.handle_input( 16 );
         if( action == "QUIT" ) {
             return std::nullopt;
+        }
+        if( action == "FP3D_BUILD_ROTATE" && fp3d_compositor::overhead() && furniture_preview ) {
+            furniture_turns = ( furniture_turns + 1 ) % 4;
         }
         if( allowed && ( action == "FP3D_INTERACT" || action == "FP3D_ATTACK" ) ) {
             const auto current = fp3d_compositor::interaction_target();

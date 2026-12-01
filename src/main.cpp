@@ -989,6 +989,11 @@ int main( int argc, const char *argv[] )
         fp3d_compositor::finish_iris_world_loading();
 #endif
         get_event_bus().send<event_type::game_begin>( getVersionString() );
+#if defined(TILES) && defined(ENABLE_FP3D)
+        if( !get_option<bool>( "SURVIVAL_GUIDE_SEEN" ) ) {
+            get_help().display_help( true );
+        }
+#endif
         while( !do_turn() ) {}
     }
 

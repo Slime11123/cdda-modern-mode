@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <climits>
 #include <utility>
 #include <vector>
 
@@ -11,9 +12,145 @@
 #include "cata_scope_helpers.h"
 #include "cata_tiles.h"
 #include "fp3d_snapshot.h"
+#include "fp3d_geometry_curved.h"
+#include "fp3d_gpu_camera_math.h"
 #include "mapdata.h"
 #include "rng.h"
 #include "type_id.h"
+
+TEST_CASE( "fp3d_vehicle_paint_preserves_the_dominant_native_palette", "[fp3d][materials][vehicle]" )
+{
+    using rgba = std::array<std::uint8_t, 4>;
+    const std::array<rgba, 8> paints{ {
+        { 169, 39, 32, 255 }, { 25, 76, 166, 255 },
+        { 38, 121, 48, 255 }, { 202, 178, 42, 255 },
+        { 17, 17, 17, 255 }, { 249, 249, 249, 255 },
+        { 106, 106, 106, 255 }, { 175, 182, 188, 255 }
+    } };
+    std::array<rgba, 16 * 20> pixels{};
+    CHECK_FALSE( fp3d_materials::sample_vehicle_paint( pixels.front().data(), 16, 16, 80 ) );
+    for( const auto &paint : paints ) {
+        CAPTURE( paint[0], paint[1], paint[2] );
+        pixels.fill( {} );
+        for( int y = 2; y < 14; ++y ) {
+            for( int x = 2; x < 14; ++x ) {
+                pixels[y * 20 + x] = x == 2 ? rgba{ 1, 1, 1, 255 } :
+                                       y == 3 ? rgba{ 0, 220, 240, 255 } : paint;
+            }
+        }
+        const auto sampled = fp3d_materials::sample_vehicle_paint( pixels.front().data(), 16, 16, 80 );
+        REQUIRE( sampled );
+        for( int channel = 0; channel < 3; ++channel ) {
+            CHECK( ( *sampled )[channel] == Approx( paint[channel] / 255.f ).margin( .015f ) );
+        }
+    }
+}
+
+TEST_CASE( "fp3d_vehicle_roof_keeps_mixed_native_panel_colors", "[fp3d][materials][vehicle]" )
+{
+    SDL_Surface_Ptr pixels( SDL_CreateSurface( 32, 16, SDL_PIXELFORMAT_RGBA32 ) );
+    REQUIRE( pixels );
+    const SDL_Rect red{ 0, 0, 16, 16 };
+    const SDL_Rect blue{ 16, 0, 16, 16 };
+    REQUIRE( SDL_FillSurfaceRect( pixels.get(), &red,
+                                 SDL_MapSurfaceRGBA( pixels.get(), 168, 30, 22, 255 ) ) );
+    REQUIRE( SDL_FillSurfaceRect( pixels.get(), &blue,
+                                 SDL_MapSurfaceRGBA( pixels.get(), 23, 46, 175, 255 ) ) );
+    SDL_Renderer_Ptr renderer( SDL_CreateSoftwareRenderer( pixels.get() ) );
+    REQUIRE( renderer );
+    auto tiles = std::make_shared<tileset>();
+    tiles->cache_vehicle_swatches( *pixels, 0, 16, 16 );
+    for( int i = 0; i < 2; ++i ) {
+        tile_type tile;
+        tile.fg.add( std::vector<int>{ i }, 1 );
+        tiles->create_tile_type( i == 0 ? "vp_roof_red" : "vp_roof_blue", std::move( tile ) );
+    }
+    tile_type door;
+    door.multitile = true;
+    door.available_subtiles = { "open", "broken" };
+    door.fg.add( std::vector<int>{ 0 }, 1 );
+    tiles->create_tile_type( "vp_door_two_tone", std::move( door ) );
+    for( const auto &id : { "vp_door_two_tone_open", "vp_door_two_tone_broken_season_winter" } ) {
+        tile_type state;
+        state.fg.add( std::vector<int>{ 1 }, 1 );
+        tiles->create_tile_type( id, std::move( state ) );
+    }
+    fp3d_materials::set_tileset( tiles, renderer );
+    on_out_of_scope cleanup( [] { fp3d_materials::release(); } );
+
+    using fp3d_vehicle::role;
+    fp3d_snapshot::scene_snapshot scene;
+    auto &vehicle = scene.vehicles.emplace_back();
+    const auto part = [&]( int x, int z, role kind, const char *id, const char *variant = "" ) {
+        auto &p = vehicle.parts.emplace_back();
+        p.mount_x = x;
+        p.mount_y = z;
+        p.kind = kind;
+        p.id = id;
+        p.variant = variant;
+    };
+    for( int x = 0; x < 3; ++x ) {
+        for( int z = -1; z <= 1; ++z ) {
+            part( x, z, role::frame, "frame" );
+        }
+        part( x, -1, role::door, "door", "two_tone_left" );
+    }
+    part( 1, 0, role::roof, "roof", "blue_right" );
+    part( 0, 0, role::roof, "roof", "red_left" );
+    fp3d_materials::prepare( scene );
+    fp3d_geometry::mesh mesh;
+    std::vector<fp3d_geometry::draw_range> ranges;
+    const auto counts = fp3d_vehicle::append_gpu_vehicle_geometry( scene, {}, {}, 640, 480, mesh, ranges );
+    REQUIRE( counts.connected_shells == 1 );
+    for( int x = 0; x < 2; ++x ) {
+        CAPTURE( x );
+        const auto expected = tiles->vehicle_swatch( x );
+        REQUIRE( expected );
+        const std::array<float, 4> rgb{ ( *expected )[0], ( *expected )[1], ( *expected )[2], 1.f };
+        CHECK( std::any_of( mesh.vertices.begin(), mesh.vertices.end(), [&]( const auto &v ) {
+            return v.normal[1] > .99f && v.position[1] > 1.9f && v.color == rgb &&
+                   std::abs( v.position[0] - x ) <= .51f;
+        } ) );
+    }
+    auto &panel = *std::find_if( vehicle.parts.begin(), vehicle.parts.end(), []( const auto &p ) {
+        return p.kind == role::door;
+    } );
+    const auto swatch = [&] {
+        return fp3d_materials::vehicle_body_color( fp3d_materials::vehicle_key( panel ) );
+    };
+    CHECK( swatch() == tiles->vehicle_swatch( 0 ) );
+    const auto blue_paint = *tiles->vehicle_swatch( 1 );
+    const std::array<float, 4> body_color{ blue_paint[0], blue_paint[1], blue_paint[2], 1.f };
+    CHECK( std::any_of( mesh.vertices.begin(), mesh.vertices.end(), [&]( const auto &vertex ) {
+        const auto [x, y, z] = vertex.position;
+        return std::abs( x ) < .51f && y > 1.10f && y < 1.12f &&
+               z < -1.48f && vertex.color == body_color;
+    } ) );
+    const std::array<float, 4> handle_color{ .31f, .32f, .33f, 1.f };
+    CHECK( std::any_of( mesh.vertices.begin(), mesh.vertices.end(), [&]( const auto &vertex ) {
+        const auto [x, y, z] = vertex.position;
+        return x > .1f && x < .4f && y > .99f && y < 1.05f &&
+               z < -1.51f && vertex.color == handle_color;
+    } ) );
+    panel.open = true;
+    fp3d_materials::prepare( scene );
+    CHECK( swatch() == tiles->vehicle_swatch( 1 ) );
+    mesh = {};
+    ranges.clear();
+    fp3d_vehicle::append_gpu_vehicle_geometry( scene, {}, {}, 640, 480, mesh, ranges );
+    CHECK( std::any_of( mesh.vertices.begin(), mesh.vertices.end(), [&]( const auto &vertex ) {
+        const auto [x, y, z] = vertex.position;
+        return x > -.40f && x < -.13f && y > .99f && y < 1.05f &&
+               z < -1.9f && vertex.color == handle_color;
+    } ) );
+    panel.open = false;
+    panel.broken = true;
+    fp3d_materials::prepare( scene );
+    CHECK( swatch() == tiles->vehicle_swatch( 0 ) );
+    scene.season = WINTER;
+    fp3d_materials::prepare( scene );
+    CHECK( swatch() == tiles->vehicle_swatch( 1 ) );
+}
 
 TEST_CASE( "fp3d_materials_resolve_season_and_native_looks_like", "[fp3d][materials]" )
 {
@@ -43,6 +180,38 @@ TEST_CASE( "fp3d_materials_resolve_season_and_native_looks_like", "[fp3d][materi
            set.find_tile_type( "t_floor" ) );
     CHECK( fp3d_materials::resolve_terrain( set, "t_vitrified_stairs_down", SPRING ) ==
            set.find_tile_type( "t_vitrified_floor" ) );
+}
+
+TEST_CASE( "fp3d_wood_wall_materials_follow_native_connections", "[fp3d][materials]" )
+{
+    tileset set;
+    tile_type base;
+    base.multitile = true;
+    base.available_subtiles = { "edge", "corner", "end_piece" };
+    set.create_tile_type( "t_wall_wood", std::move( base ) );
+    set.create_tile_type( "t_wall_wood_edge", tile_type{} );
+    set.create_tile_type( "t_wall_wood_corner", tile_type{} );
+    set.create_tile_type( "t_wall_wood_end_piece", tile_type{} );
+
+    fp3d_snapshot::cell wall;
+    wall.terrain = "t_wall_wood";
+    wall.kind = fp3d_snapshot::terrain_kind::wall;
+    const auto select = [&]( int mask ) {
+        cata_tiles::get_rotation_and_subtile( mask, CHAR_MAX, wall.wood_wall_tile.second,
+                                             wall.wood_wall_tile.first );
+        return fp3d_materials::resolve_terrain( set, wall.terrain, SPRING, wall.wood_wall_tile.first );
+    };
+    CHECK( select( 6 ) == set.find_tile_type( "t_wall_wood_edge" ) );
+    CHECK( wall.wood_wall_tile.second == 1 );
+    const auto horizontal = fp3d_materials::terrain_key( wall );
+    CHECK( select( 9 ) == set.find_tile_type( "t_wall_wood_edge" ) );
+    CHECK( wall.wood_wall_tile.second == 0 );
+    CHECK( fp3d_materials::terrain_key( wall ) != horizontal );
+    CHECK( select( 3 ) == set.find_tile_type( "t_wall_wood_corner" ) );
+    CHECK( select( 8 ) == set.find_tile_type( "t_wall_wood_end_piece" ) );
+    CHECK( fp3d_materials::resolve_terrain( set, "t_wall_log", SPRING, wall.wood_wall_tile.first ) ==
+           set.find_tile_type( "t_wall_wood_end_piece" ) );
+    CHECK( select( 15 ) == set.find_tile_type( "t_wall_wood" ) );
 }
 
 TEST_CASE( "fp3d_ground_field_materials_follow_native_connections", "[fp3d][materials][ground_fields]" )
@@ -294,7 +463,7 @@ TEST_CASE( "fp3d_materials_atlas_preserves_renderer_without_native_gpu_interop",
     part.kind = fp3d_vehicle::role::wheel;
     fp3d_materials::prepare( replacement );
     const auto table_uv = fp3d_materials::lookup_gpu( "$furniture:f_table" );
-    const auto wheel_uv = fp3d_materials::lookup_gpu( "$vehicle:wheel" );
+    const auto wheel_uv = fp3d_materials::lookup_gpu( fp3d_materials::vehicle_key( part ) );
     REQUIRE( table_uv );
     REQUIRE( wheel_uv );
     const auto atlas_slot = []( const fp3d_materials::uv_rect &uv ) {

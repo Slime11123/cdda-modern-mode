@@ -120,6 +120,8 @@ IRIS_RENDER_STAGES = (
 FULLSCREEN_VALUES = {
     "gl_Vertex": "vec4(cata_iris_quad, 0, 1)",
     "gl_MultiTexCoord0": "vec4(cata_iris_quad, 0, 1)",
+    "gl_MultiTexCoord1": "vec4(0, 0, 0, 1)",
+    "gl_MultiTexCoord2": "vec4(0, 0, 0, 1)",
     "gl_Color": "vec4(1)",
 }
 
@@ -218,6 +220,11 @@ def lower_legacy_pack_io(source, stage):
     if re.search(r"\bgl_FogFragCoord\b", source):
         declarations.append(f"{direction} float cata_iris_fog_coord;")
         source = re.sub(r"\bgl_FogFragCoord\b", "cata_iris_fog_coord", source)
+    for field in ("start", "scale"):
+        name = f"cata_iris_fog_{field}"
+        source, uses = re.subn(rf"\bgl_Fog\s*\.\s*{field}\b", name, source)
+        if uses:
+            declarations.append(f"uniform float {name} = 0.0;")
     if stage == "vert":
         # The legacy attribute spelling carries one material ID for the draw.
         source = re.sub(r"(?m)^([ \t]*)attribute[ \t]+int[ \t]+(blockEntityId|entityId)[ \t]*;",
@@ -237,7 +244,11 @@ def lower_legacy_pack_io(source, stage):
             raise ValueError("Legacy Iris gl_FragData requires a constant output index.")
         declarations.extend(f"layout(location = {slot}) out vec4 cata_iris_frag_data_{slot};"
                             for slot in sorted(outputs))
-    source = re.sub(r"\btexture(?:1D|2D|3D|Cube)(ProjLod|Proj|Lod)?(?=\s*\()",
+    # In compatibility GLSL, a sampler named texture can coexist with
+    # texture2D(). Rename that sampler before lowering calls to texture().
+    if "texture" in PACK_SAMPLER.findall(source):
+        source = re.sub(r"\btexture\b(?!\s*\()", "cata_iris_legacy_texture", source)
+    source = re.sub(r"\btexture(?:1D|2D|3D|Cube)(ProjGrad|Grad|ProjLod|Proj|Lod)?(?:ARB)?(?=\s*\()",
                     lambda match: "texture" + (match[1] or ""), source)
     for name, texture, coordinates in (("shadow2D", "texture", "vec3"),
                                        ("shadow2DProj", "textureProj", "vec4")):
@@ -341,9 +352,102 @@ def lower_shadow_replay_interface(source, prefix, uniforms):
     return source, initializers
 
 
+def lower_plant_wind(source):
+    # Match authored vertex hooks, independent of the archive name. This runs
+    # after preprocessing, so disabled waving options stay disabled.
+    def patch_function(signature, transform):
+        nonlocal source
+        match = re.search(signature + r"\s*\{", source)
+        if not match:
+            return False
+        depth = 1
+        for brace in re.finditer(r"[{}]", source[match.end():]):
+            depth += 1 if brace.group() == "{" else -1
+            if depth == 0:
+                end = match.end() + brace.start()
+                body = source[match.end():end]
+                updated = transform(body)
+                if updated != body:
+                    source = source[:match.end()] + updated + source[end:]
+                    return True
+                return False
+        return False
+
+    def directional_gust(body):
+        body, direction = re.subn(r"const\s+vec2\s+wind_dir\s*=\s*vec2\s*\(\s*cos\s*\(\s*wind_angle\s*\)\s*,\s*sin\s*\(\s*wind_angle\s*\)\s*\)\s*;",
+                                  "vec2 wind_dir = cata_iris_wind_axis();", body)
+        if not direction:
+            return body
+        return re.sub(r"return\s+wind_strength\s*\*", "return cata_iris_wind_strength() * wind_strength *", body)
+
+    def cross_plant_wave(body):
+        def replace(match):
+            # A zero horizontal amplitude denotes a vertical-only effect
+            # (for example a flame), not wind-driven foliage.
+            return match[0] if float(match[2]) == 0 else "cata_iris_wind_wave(" + match[1] + ")"
+        return re.sub(r"(\bCalcMove\s*\([^;]+?\bvec2\s*\(\s*(\d+(?:\.\d*)?)\s*,[^;]+?\)\s*\))", replace, body)
+
+    def foliage_wave(body):
+        return re.sub(r"(\bplayerPos\s*\.\s*xyz\s*\+=\s*)(wave\s*\*[^;]+);",
+                      r"\1cata_iris_wind_wave(\2);", body)
+
+    changed = patch_function(r"\bvec3\s+get_wind_displacement\s*\([^{};]+\)", directional_gust)
+    if changed:
+        # CDDA tests physical shelter per draw. Using the terrain lightmap
+        # here would give the color and shadow passes different wind gains.
+        patch_function(r"\bvec3\s+animate_vertex\s*\([^{};]+\)",
+                       lambda body: re.sub(r"(\bwind_strength\s*=\s*)sqr\s*\(\s*skylight\s*\)\s*\*\s*",
+                                           r"\1", body))
+    changed |= patch_function(r"\bvec3\s+WavingBlocks\s*\(\s*vec3\s+position\s*,\s*int\s+blockID\s*,\s*float\s+istopv\s*\)",
+                              cross_plant_wave)
+    for name in ("DoWave_Foliage", "DoWave_Leaves", "DoWave"):
+        changed |= patch_function(rf"\bvoid\s+{name}\s*\(\s*inout\s+vec3\s+playerPos\s*,[^{{}};]+\)",
+                                  foliage_wave)
+    if not changed:
+        return source
+
+    return insert_pack_declarations(source, ["""
+uniform vec2 cata_iris_plant_wind;
+uniform float cata_iris_plant_exposure = 1.0;
+vec2 cata_iris_wind_axis() {
+    // Keep a defined direction in still air. The gain drops to zero.
+    float speed = length(cata_iris_plant_wind);
+    return speed > 0.0001 ? cata_iris_plant_wind / speed : vec2(1.0, 0.0);
+}
+float cata_iris_wind_strength() {
+    return min(length(cata_iris_plant_wind), 2.0) * cata_iris_plant_exposure
+           * smoothstep(0.0, 0.65, 1.0 - cata_iris_local_uv.y);
+}
+vec3 cata_iris_wind_wave(vec3 wave) {
+    vec2 axis = cata_iris_wind_axis();
+    vec2 crosswind = vec2(-axis.y, axis.x);
+    vec2 bend = axis * (wave.x + 0.35 * length(wave.xz)) + crosswind * (0.35 * wave.z);
+    return cata_iris_wind_strength() * vec3(bend.x, wave.y, bend.y);
+}
+"""])
+
+
+def lower_atlas_coverage(source):
+    # Atlas coverage belongs to the host. Pack samplers and output alpha
+    # may represent other data. Commit depth only after the coverage test.
+    source = re.sub(r"\blayout\s*\(\s*early_fragment_tests\s*\)\s*in\s*;", "", source)
+    source, entries = re.subn(r"\bvoid\s+main\s*\(", "void cata_iris_coverage_main(", source)
+    if entries != 1:
+        raise ValueError("Expected one shader pack fragment entry point for atlas coverage.")
+    return source + """
+uniform sampler2D cata_iris_coverage_atlas;
+in vec2 cata_iris_coverage_uv;
+void main() {
+    if (cata_iris_coverage_uv.x >= 0.0 &&
+        textureLod(cata_iris_coverage_atlas, cata_iris_coverage_uv, 0.0).a == 0.0) discard;
+    cata_iris_coverage_main();
+}
+"""
+
+
 def lower_pack_source(source, stage, samplers, uniforms, attributes, native_water=False, fullscreen=False, native_terrain=False,
                       native_shadow=False, image_formats=None, water_corner_lights=False,
-                      shadow_image_stores=None, camera_relative_vertices=False):
+                      shadow_image_stores=None, camera_relative_vertices=False, native_atlas_coverage=False):
     """Assign SDL3 registers and convert the supported compatibility vertex inputs."""
     # Legacy packs use 'sampler' as a local name. Vulkan GLSL reserves it.
     if re.search(r"\b[iu]?sampler\w+\s+sampler\b", source):
@@ -381,7 +485,9 @@ def lower_pack_source(source, stage, samplers, uniforms, attributes, native_wate
             source = re.sub(r"\bgl_VertexID\b", "gl_VertexIndex", source)
         # Atlas coordinates are supplied directly by the draw, in texture space.
         source = re.sub(r"\bgl_TextureMatrix\s*\[\s*0\s*\]", "mat4(1.0)", source)
-        if native_water or native_terrain or native_shadow:
+        if fullscreen:
+            source = re.sub(r"\bgl_TextureMatrix\s*\[\s*[12]\s*\]", "mat4(1.0)", source)
+        elif native_water or native_terrain or native_shadow:
             lightmap_matrix = ("mat4(vec4(1.0/256.0,0,0,0),vec4(0,1.0/256.0,0,0),"
                                "vec4(0,0,1.0/256.0,0),vec4(1.0/32.0,1.0/32.0,0,1))")
             source = re.sub(r"\bgl_TextureMatrix\s*\[\s*[12]\s*\]", lightmap_matrix, source)
@@ -436,6 +542,8 @@ def lower_pack_source(source, stage, samplers, uniforms, attributes, native_wate
                         value = "vec4(cata_iris_material, 1, 0, 0)"
                     if kind in ("vec2", "vec3"):
                         value = f"({value}).{'xy' if kind == 'vec2' else 'xyz'}"
+                if name == "mc_midTexCoord" and kind in ("vec3", "vec4"):
+                    value = f"{kind}({value}, {'0, 1' if kind == 'vec4' else '0'})"
                 initializers.append(f"    {lowered} = {value};")
                 return f"{kind} {lowered};"
             if name not in inputs:
@@ -460,6 +568,11 @@ def lower_pack_source(source, stage, samplers, uniforms, attributes, native_wate
                 prefix.append(vertex_input(kind, name))
                 source = re.sub(rf"\b{name}\b", f"cata_iris_{name[3:]}", source)
         if native_water or native_terrain or native_shadow:
+            if native_atlas_coverage:
+                prefix.append("out vec2 cata_iris_coverage_uv;")
+                # Positive native material modes use solid vertex colors.
+                initializers.append("    cata_iris_coverage_uv = cata_iris_instance_offset.w > 0.0 ? vec2(-1.0) : "
+                                    f"({NATIVE_WATER_VALUES['gl_MultiTexCoord0']}).xy;")
             needs_tangent = any("cata_iris_surface_tangent(" in line for line in initializers)
             if replay:
                 source, load_vertices = lower_shadow_replay_interface(source, prefix, uniforms)
@@ -1089,6 +1202,8 @@ def main():
                           help="supply compatibility quad inputs from an SDL3 fullscreen triangle")
     parser.add_argument("--water-corner-lights", action="store_true",
                         help="supply equal light values at shared water vertices")
+    parser.add_argument("--native-atlas-coverage", action="store_true",
+                        help="discard empty native diffuse atlas texels in compatibility geometry")
     parser.add_argument("--camera-relative-vertices", action="store_true",
                         help="use camera-relative pack transforms and top-left screen coordinates")
     parser.add_argument("--shadow-image-stores", choices=("graphics", "compute"),
@@ -1145,6 +1260,10 @@ def main():
         parser.error("The native vertex modes require --stage vert and replace --pack-attribute")
     if args.water_corner_lights and not args.native_water_vertices:
         parser.error("--water-corner-lights requires --native-water-vertices")
+    if args.native_atlas_coverage and (not args.auto_pack_bindings or
+                                      not (args.stage == "frag" or args.native_terrain_vertices or
+                                           args.native_water_vertices or args.native_shadow_vertices)):
+        parser.error("--native-atlas-coverage requires automatic bindings and native graphics geometry")
     if args.preprocess_only and lower_pack:
         parser.error("--preprocess-only cannot be combined with pack bindings")
     if args.probe_macro and (not args.preprocess_only or
@@ -1209,10 +1328,14 @@ def main():
             if args.shadow_replay_output and PACK_STORAGE_IMAGE.search(prepared):
                 shadow_replay_digest = compile_shadow_replay(args, prepared, Path(folder))
                 args.shadow_image_stores = "graphics"
+            if (args.stage == "vert" or replay) and (args.native_terrain_vertices or args.native_shadow_vertices):
+                prepared = lower_plant_wind(prepared)
             if args.shadow_image_stores:
                 prepared = prepare_shadow_image_stores(prepared, args.shadow_image_stores)
             if args.stage == "frag" and args.auto_pack_bindings:
                 prepared = disable_unmapped_fragment_outputs(prepared)
+                if args.native_atlas_coverage:
+                    prepared = lower_atlas_coverage(prepared)
             prepared = GROUPED_UNIFORM.sub(
                 lambda match: "\n".join(f"uniform {match[1]} {name.strip()};"
                                         for name in match[2].split(",")), prepared)
@@ -1237,7 +1360,8 @@ def main():
                                         args.pack_uniform, args.pack_attribute,
                                         args.native_water_vertices, args.fullscreen_vertices, args.native_terrain_vertices,
                                         args.native_shadow_vertices, image_formats, args.water_corner_lights,
-                                        args.shadow_image_stores, args.camera_relative_vertices)
+                                        args.shadow_image_stores, args.camera_relative_vertices,
+                                        args.native_atlas_coverage)
             if args.cache:
                 cache_key = pack_cache_key(args, lowered + json.dumps(
                     [defaults, vertex_outputs, vertex_signature, attachment_comments, shadow_replay_digest],
@@ -1255,7 +1379,8 @@ def main():
             run_tool([
                 *glslang, *options, "-V", "--target-env", "vulkan1.1",
                 "-o", str(output_path), str(source),
-            ], check=True)
+            ], check=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                encoding="utf-8", errors="replace")
 
         def reflect_spirv(path):
             return json.loads(run_tool(
@@ -1421,6 +1546,7 @@ if __name__ == "__main__":
     try:
         main()
     except subprocess.CalledProcessError as error:
-        sys.exit(f"{Path(error.cmd[0]).name} failed with exit code {error.returncode}.")
+        diagnostic = (error.stdout or "").strip()
+        sys.exit(f"{Path(error.cmd[0]).name} failed with exit code {error.returncode}.\n{diagnostic}")
     except (OSError, ValueError) as error:
         sys.exit(str(error))

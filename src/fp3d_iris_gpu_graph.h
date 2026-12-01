@@ -81,6 +81,20 @@ struct graphics_stage {
     size_t readonly_textures = 0;
     std::vector<SDL_GPUBuffer *> vertex_storage{};
     std::vector<SDL_GPUBuffer *> fragment_storage{};
+    SDL_GPUBuffer *indexed_commands = nullptr;
+
+    size_t indexed_run_end( size_t first, size_t limit ) const {
+        const auto &draw = draws[first];
+        size_t next = first + 1;
+        if( indexed_commands && draw.indirect_index != SDL_MAX_UINT32 ) {
+            while( next < limit && draws[next].indirect_index != SDL_MAX_UINT32 &&
+                   draws[next].indirect_index == draw.indirect_index + ( next - first ) &&
+                   draw.shares_bindings( draws[next] ) ) {
+                ++next;
+            }
+        }
+        return next;
+    }
 };
 using fullscreen_stage = graphics_stage;
 
@@ -552,7 +566,7 @@ inline bool record_gpu_graph( SDL_GPUCommandBuffer *command,
             const auto &fragment_changes = stage.draw_fragment_constants.changes();
             auto vertex_change = vertex_changes.begin();
             auto fragment_change = fragment_changes.begin();
-            for( size_t index = 0; index < stage.draws.size(); ++index ) {
+            for( size_t index = 0; index < stage.draws.size(); ) {
                 if( vertex_change != vertex_changes.end() && vertex_change->first_draw == index ) {
                     const auto &bytes = vertex_change->bytes;
                     SDL_PushGPUVertexUniformData( command, 0, bytes.data(), bytes.size() );
@@ -563,10 +577,19 @@ inline bool record_gpu_graph( SDL_GPUCommandBuffer *command,
                     SDL_PushGPUFragmentUniformData( command, 0, bytes.data(), bytes.size() );
                     ++fragment_change;
                 }
-                if( !stage.draws[index].record( render ) ) {
+                const size_t next_vertex = vertex_change == vertex_changes.end() ? stage.draws.size() :
+                                           vertex_change->first_draw;
+                const size_t next_fragment = fragment_change == fragment_changes.end() ? stage.draws.size() :
+                                             fragment_change->first_draw;
+                const size_t end = stage.indexed_run_end( index, std::min( next_vertex, next_fragment ) );
+                const auto &draw = stage.draws[index];
+                const bool recorded = end == index + 1 ? draw.record( render ) :
+                                      draw.record_indirect( render, stage.indexed_commands, end - index );
+                if( !recorded ) {
                     SDL_EndGPURenderPass( render );
                     return false;
                 }
+                index = end;
             }
         } else {
             SDL_DrawGPUPrimitives( render, 3, 1, 0, 0 );

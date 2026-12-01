@@ -18,6 +18,7 @@
 #include "fp3d_iris_frame.h"
 #include "fp3d_iris_properties.h"
 #include "fp3d_iris_targets.h"
+#include "map_scale_constants.h"
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -474,7 +475,13 @@ std::string bind_compiled_program( pack_fullscreen_program &program,
     if( !targets.error.empty() ) {
         return program.name + ": " + targets.error;
     }
-    const size_t expected = targets.slots.empty() && program.name == "final" ? 1 : targets.slots.size();
+    // Legacy shadow shaders can write gl_FragData[0] without a target directive.
+    const bool default_shadow_color = program.bank == color_buffer_bank::shadow &&
+                                      fragment.target_directive->empty() &&
+                                      fragment.output_locations.size() == 1 &&
+                                      fragment.output_locations.front() == 0;
+    const size_t expected = ( targets.slots.empty() && program.name == "final" ) ||
+                            default_shadow_color ? 1 : targets.slots.size();
     if( expected != fragment.output_locations.size() ) {
         return "Iris render targets disagree with compiled output locations for " + program.name;
     }
@@ -485,7 +492,9 @@ std::string bind_compiled_program( pack_fullscreen_program &program,
     }
     auto error = bind_program_sampler_inputs( program, vertex, fragment, resources );
     if( error.empty() ) {
-        program.preprocessed_fragment = *fragment.target_directive;
+        program.preprocessed_fragment = default_shadow_color ?
+                                        std::string_view( "/* RENDERTARGETS: 0 */" ) :
+                                        std::string_view( *fragment.target_directive );
     }
     return error;
 }
@@ -531,9 +540,18 @@ uniform_values native_frame_uniform_values( const frame_inputs &frame )
 {
     const auto width = static_cast<float>( frame.current.width );
     const auto height = static_cast<float>( frame.current.height );
+    const float fog_range = frame.fog_distance - frame.fog_start;
+    float camera_displacement = 0.f;
+    if( frame.previous ) {
+        const auto eye = frame.current.camera_position();
+        const auto previous_eye = frame.previous->camera_position();
+        camera_displacement = std::hypot( eye[0] - previous_eye[0], eye[1] - previous_eye[1],
+                                          eye[2] - previous_eye[2] );
+    }
     uniform_values values{
         { "isEyeInWater", std::vector<std::int32_t>{ frame.current.eye_in_water } },
         { "rainStrength", std::vector<float>{ frame.rain_strength } },
+        { "cata_iris_plant_wind", std::vector<float>( frame.wind.begin(), frame.wind.end() ) },
         // Geometry draw binders replace these when an entity or block entity is rendered.
         { "entityId", std::vector<std::int32_t>{ -1 } },
         { "blockEntityId", std::vector<std::int32_t>{ -1 } },
@@ -542,6 +560,13 @@ uniform_values native_frame_uniform_values( const frame_inputs &frame )
         { "eyeBrightness", std::vector<std::int32_t>{ frame.eye_brightness[0], frame.eye_brightness[1] } },
         { "blindness", std::vector<float>{ frame.blind ? 1.f : 0.f } },
         { "darknessFactor", std::vector<float>{ frame.darkness ? 1.f : 0.f } },
+        { "darknessLightFactor", std::vector<float>{ frame.darkness ? 1.f : 0.f } },
+        { "bedrockLevel", std::vector<std::int32_t>{ static_cast<std::int32_t>(
+                    -OVERMAP_DEPTH * fp3d_camera::floor_height ) } },
+        // Native clouds are drawn in the sky. Give world-space pack clouds
+        // a fixed virtual altitude above the highest CDDA storey.
+        { "cloudHeight", std::vector<float>{ 192.f } },
+        { "velocity", std::vector<float>{ camera_displacement } },
         { "nightVision", std::vector<float>{ frame.night_vision } },
         { "heldBlockLightValue", std::vector<std::int32_t>{ frame.held_light } },
         { "heldBlockLightValue2", std::vector<std::int32_t>{ 0 } },
@@ -559,7 +584,9 @@ uniform_values native_frame_uniform_values( const frame_inputs &frame )
         { "temperature", std::vector<float>{ frame.biome.temperature } },
         { "skyColor", std::vector<float>( frame.sky_color.begin(), frame.sky_color.end() ) },
         { "fogColor", std::vector<float>( frame.fog_color.begin(), frame.fog_color.end() ) },
-        { "fogStart", std::vector<float>{ frame.fog_distance > frame.fog_start ? frame.fog_start : 0.f } }
+        { "fogStart", std::vector<float>{ fog_range > 0.f ? frame.fog_start : 0.f } },
+        { "cata_iris_fog_start", std::vector<float>{ fog_range > 0.f ? frame.fog_start : 0.f } },
+        { "cata_iris_fog_scale", std::vector<float>{ fog_range > 0.f ? 1.f / fog_range : 0.f } }
     };
     const auto add_camera_position = [&]( const std::array<double, 3> &position, const char *position_name,
     const char *integer_name, const char *fraction_name ) {

@@ -8,6 +8,7 @@
 #include "fp3d_targeting.h"
 #include "coordinates.h"
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <optional>
 #include <string>
@@ -148,6 +149,17 @@ std::array<bool, 4> glass_barrier_links( const fp3d_snapshot::cell &tile, const 
     return links;
 }
 template<typename Lookup>
+std::array<bool, 4> fence_links( const fp3d_snapshot::cell &tile, const Lookup &cell_at )
+{
+    const auto linked = [&]( const tripoint_rel_ms &direction ) {
+        const auto *other = cell_at( tile.position + direction );
+        return other && fp3d_snapshot::fence_connects( tile.terrain, other->terrain );
+    };
+    return { linked( tripoint_rel_ms::north ), linked( tripoint_rel_ms::east ),
+             linked( tripoint_rel_ms::south ), linked( tripoint_rel_ms::west ) };
+}
+
+template<typename Lookup>
 std::array<bool, 4> prison_barrier_links( const fp3d_snapshot::cell &tile, const Lookup &cell_at )
 {
     std::array<bool, 4> bars{};
@@ -284,16 +296,39 @@ unsigned furniture_facing( const fp3d_snapshot::cell &tile, const Lookup &known_
 }
 
 template<typename Lookup>
-std::string window_surround( const fp3d_snapshot::cell &tile, const Lookup &lookup )
+const fp3d_snapshot::cell *window_surround( const fp3d_snapshot::cell &tile,
+        bool north_south, const Lookup &lookup )
 {
-    for( const auto &direction : { tripoint_rel_ms::east, tripoint_rel_ms::west,
-                                  tripoint_rel_ms::north, tripoint_rel_ms::south } ) {
-        const auto *neighbour = lookup( tile.position + direction );
-        if( neighbour && neighbour->kind == fp3d_snapshot::terrain_kind::wall ) {
-            return neighbour->terrain;
+    using kind = fp3d_snapshot::terrain_kind;
+    const std::array<tripoint_rel_ms, 2> along{
+        north_south ? tripoint_rel_ms::north : tripoint_rel_ms::east,
+        north_south ? tripoint_rel_ms::south : tripoint_rel_ms::west
+    };
+    // Find the nearest wall along the facade, including beyond adjoining windows.
+    std::array<bool, 2> connected{ true, true };
+    for( int distance = 1; connected[0] || connected[1]; ++distance ) {
+        for( size_t i = 0; i < along.size(); ++i ) {
+            if( connected[i] ) {
+                const auto *neighbour = lookup( tile.position + along[i] * distance );
+                if( neighbour && neighbour->kind == kind::wall ) {
+                    return neighbour;
+                }
+                connected[i] = neighbour && neighbour->kind == kind::window;
+            }
         }
     }
-    return "t_wall";
+    for( const auto &direction : { north_south ? tripoint_rel_ms::east : tripoint_rel_ms::north,
+                                  north_south ? tripoint_rel_ms::west : tripoint_rel_ms::south } ) {
+        const auto *neighbour = lookup( tile.position + direction );
+        if( neighbour && neighbour->kind == kind::wall ) {
+            return neighbour;
+        }
+    }
+    return nullptr;
+}
+inline const char *default_window_surround( const fp3d_snapshot::cell &tile )
+{
+    return tile.terrain.compare( 0, 12, "t_vitrified_" ) == 0 ? "t_vitrified_wall" : "t_wall";
 }
 inline bool stair_flight_visible( const fp3d_snapshot::cell &tile, const fp3d_snapshot::cell *above )
 {

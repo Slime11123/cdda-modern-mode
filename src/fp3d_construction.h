@@ -30,7 +30,8 @@ std::string details( const construction_group_str_id &group, avatar *crafter = n
 bool begin( const construction_group_str_id &group );
 // Main-thread handoff after 3D site selection. begin() owns the initial faction
 // confirmation; this rechecks the selected site and uses native consumption.
-bool start( const construction_str_id &project, const fp3d_targeting::target &target );
+bool start( const construction_str_id &project, const fp3d_targeting::target &target,
+            unsigned furniture_turns = 0 );
 // Read-only legality check shared by the preview and its final position confirmation.
 bool preview_allowed( avatar &you, map &here, const construction &project,
                       const fp3d_targeting::target &target );
@@ -42,7 +43,7 @@ fp3d_scene::blueprint placement_preview( const construction &project,
         const tripoint_abs_ms &position, bool valid );
 // Only selects a native validated position; never consumes resources or starts work.
 std::optional<tripoint_bub_ms> choose( const std::map<tripoint_bub_ms, const construction *>
-                                       &valid );
+                                       &valid, unsigned &furniture_turns );
 }
 #endif
 #endif

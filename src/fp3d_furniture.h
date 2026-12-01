@@ -62,7 +62,7 @@ enum class kind {
     prop_mound_mid, prop_mound_tall, prop_vent_grate, prop_glassgate,
     prop_wire, prop_barbed, prop_ropefence, prop_railfence,
     prop_portcullis, prop_shelter, prop_mortar,     prop_detector,
-    prop_lean_to, prop_chainmesh,
+    prop_lean_to, prop_chainmesh, prop_stump,
 };
 struct model {
     std::string id;

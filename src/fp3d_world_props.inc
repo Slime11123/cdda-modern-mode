@@ -175,6 +175,7 @@ const world_prop_definition *world_prop( const std::string &id )
         { "t_slide", { kind::prop_slide, "t_slide", { 13, 3, 15, 5 }, { 13, 3, 15, 5 }, -1, false, false, false } },
         { "t_slot_machine", { kind::prop_kiosk, "t_slot_machine", { 17, 19, 19, 21 }, { 9, 10, 22, 19 }, 1, false, false, false } },
         { "t_splitrail_fence", { kind::prop_railfence, "t_splitrail_fence", { 20, 17, 22, 19 }, { 20, 17, 22, 19 }, -1, true, false, false } },
+        { "t_stump", { kind::prop_stump, "t_stump", { 14, 26, 15, 28 }, { 14, 23, 16, 24 }, 0, false, false, false } },
         { "t_switch_even", { kind::prop_switch, "t_switch_even", { 16, 9, 18, 11 }, { 12, 11, 19, 21 }, 1, false, true, false } },
         { "t_switch_gb", { kind::prop_switch, "t_switch_gb", { 17, 9, 19, 11 }, { 12, 11, 19, 21 }, 1, false, true, false } },
         { "t_switch_rb", { kind::prop_switch, "t_switch_rb", { 16, 9, 18, 11 }, { 12, 11, 19, 21 }, 1, false, true, false } },
@@ -222,6 +223,16 @@ namespace
 const std::vector<part> *world_prop_parts( kind shape )
 {
     switch( shape ) {
+        case kind::prop_stump: {
+            static const std::vector<part> geometry{
+                { 0, 0, .57f, .54f, .004f, .37f, true },
+                { -.25f, .03f, .26f, .16f, .004f, .105f, true },
+                { .19f, -.11f, .23f, .15f, .004f, .115f, true },
+                { .07f, .214f, .17f, .245f, .004f, .095f, true },
+                { -.064f, -.22f, .16f, .23f, .004f, .105f, true }
+            };
+            return &geometry;
+        }
         case kind::prop_card: {
             static const std::vector<part> geometry{
                 { 0, 0, 0.3f, 0.12f, 0.91f, 1.44f },

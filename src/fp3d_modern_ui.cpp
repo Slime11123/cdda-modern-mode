@@ -509,17 +509,10 @@ class panel : public cataimgui::window
             if( ImGui::IsItemClicked( ImGuiMouseButton_Right ) ) {
                 ImGui::OpenPopup( "操作" );
             }
-            const bool was_selected = selected.count( index ) != 0;
             const bool arrow = parent && ImGui::GetMousePos().x <= min.x + 23 * scale;
             if( ImGui::IsItemClicked() ) {
                 double_click_row = ImGui::IsMouseDoubleClicked( ImGuiMouseButton_Left ) && !arrow ?
                                    std::optional<size_t>( index ) : std::nullopt;
-            }
-            if( drawing_inventory_rows && !was_selected && !arrow && ImGui::IsItemClicked() &&
-                !ImGui::GetIO().KeyShift && !ImGui::IsMouseDoubleClicked( ImGuiMouseButton_Left ) ) {
-                marquee_origin = ImGui::GetMousePos();
-                marquee_window = ImGui::GetCurrentWindow()->ID;
-                marquee_base.clear();
             }
             const bool boxed = drawing_inventory_rows && marquee && marquee->Overlaps( ImRect( min, max ) ) &&
                                ImGui::IsItemVisible();
@@ -810,10 +803,12 @@ class panel : public cataimgui::window
                     ImGui::GetWindowDrawList()->AddText( ImVec2( min.x + ( edge - text_size.x ) / 2,
                             min.y + ( edge - text_size.y ) / 2 ), palette::text, label.c_str() );
                 }
-                ImGui::SetItemTooltip( "%s", source.name.c_str() );
                 if( source.group ) {
                     const auto &group = view.groups[*source.group];
                     target( fp3d_inventory::operation_kind::place, {}, group.tile, group.vehicle );
+                    ImGui::SetItemTooltip( "%s\n拖入物品以转移到这里。", source.name.c_str() );
+                } else {
+                    ImGui::SetItemTooltip( "%s", source.name.c_str() );
                 }
                 ImGui::PopID();
             }

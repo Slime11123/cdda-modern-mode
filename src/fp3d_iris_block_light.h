@@ -20,6 +20,7 @@ struct scene_snapshot;
 namespace fp3d_iris
 {
 inline constexpr int max_block_light = 15;
+inline constexpr int glass_light_loss = 2;
 
 enum class light_face : std::uint8_t {
     east = 1, west = 2, south = 4, north = 8, up = 16, down = 32
@@ -30,6 +31,7 @@ struct block_light_cell {
     // Cost to enter through an open face, including the one-level distance loss.
     std::uint8_t attenuation = 1;
     bool glass_above = false;
+    bool glass_floor = false;
 
     bool passes( light_face face ) const {
         return ( open_faces & static_cast<std::uint8_t>( face ) ) != 0;
@@ -60,9 +62,9 @@ block_light_levels scene_block_light( const fp3d_snapshot::scene_snapshot &scene
 // Exposures must come from native visibility/topology. They are not inferred
 // from the absence of a ceiling in a partial snapshot.
 block_light_levels scene_sky_light( const fp3d_snapshot::scene_snapshot &scene,
-                                    const std::vector<tripoint_abs_ms> &exposed );
+                                    const std::vector<block_light_source> &exposed );
 // Call on the game thread after capture and after the native caches are ready.
-std::vector<tripoint_abs_ms> capture_sky_exposure( const fp3d_snapshot::scene_snapshot &scene,
+std::vector<block_light_source> capture_sky_exposure( const fp3d_snapshot::scene_snapshot &scene,
         const map &here );
 block_light_levels scene_sky_light( const fp3d_snapshot::scene_snapshot &scene, const map &here );
 

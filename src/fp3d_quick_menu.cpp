@@ -264,7 +264,6 @@ class wheel : public cataimgui::window
 
 class dropdown : public cataimgui::window
 {
-        SDL_Texture_Ptr background;
         std::vector<entry> options;
         point anchor;
         float scale;
@@ -308,14 +307,9 @@ class dropdown : public cataimgui::window
             }
             if( selected >= 0 && selected < static_cast<int>( options.size() ) ) {
                 const auto &option = options[selected];
-                const char *hint = option.description;
-                if( !option.enabled ) {
-                    hint = option.command && std::string( option.command ) == "MODERN_2D_TRAVEL" ?
-                           "此格当前无法前往。" : "请靠近目标，并确认当前满足操作条件。";
-                }
                 ImGui::Separator();
                 ImGui::PushTextWrapPos( 0 );
-                ImGui::TextDisabled( "%s", hint );
+                ImGui::TextDisabled( "%s", option.description );
                 ImGui::PopTextWrapPos();
             }
             // Ignore the right press that opened this list.
@@ -332,10 +326,9 @@ class dropdown : public cataimgui::window
             first_frame = false;
         }
     public:
-        dropdown( const std::vector<entry> &choices, const point &position, int percent,
-                  SDL_Texture_Ptr image = {} ) :
+        dropdown( const std::vector<entry> &choices, const point &position, int percent ) :
             cataimgui::window( "地块操作", ImGuiWindowFlags_NoTitleBar ),
-            background( image ? std::move( image ) : fp3d_compositor::copy_view() ), anchor( position ),
+            anchor( position ),
             scale( std::clamp( percent, 100, 150 ) / 100.0f ) {
             use_default_theme = false;
             for( const auto &option : choices ) {
@@ -344,22 +337,6 @@ class dropdown : public cataimgui::window
         }
         void draw() override {
             if( !is_open ) { return; }
-            if( background ) {
-                auto *draw = ImGui::GetBackgroundDrawList();
-                const auto size = ImGui::GetIO().DisplaySize;
-                const auto viewport = fp3d_compositor::viewport_pixels();
-                // Modern 2D covers the whole screen; a 3D world only covers its
-                // viewport, so the frozen frame must not be stretched across the
-                // HUD sidebar. Same placement as the action wheel.
-                if( fp3d_compositor::controls() == fp3d_input::mode::modern_2d ) {
-                    draw->AddImage( ( ImTextureID )( intptr_t )background.get(), ImVec2( 0, 0 ), size );
-                } else if( viewport[2] > 0 && viewport[3] > 0 ) {
-                    draw->AddImage( ( ImTextureID )( intptr_t )background.get(),
-                                    ImVec2( viewport[0], viewport[1] ),
-                                    ImVec2( viewport[0] + viewport[2], viewport[1] + viewport[3] ),
-                                    ImVec2( 0, 1 ), ImVec2( 1, 0 ) );
-                }
-            }
             const fp3d_survival_style::scoped_theme theme( 1.f );
             cataimgui::window::draw();
         }
@@ -369,7 +346,6 @@ class dropdown : public cataimgui::window
                 context.register_action( action );
             }
             while( is_open && fp3d_compositor::survival_menu_available() ) {
-                if( !background && g ) { g->invalidate_main_ui_adaptor(); }
                 ui_manager::redraw();
                 if( !is_open ) { break; }
                 const auto &action = context.handle_input( 16 );
@@ -487,9 +463,9 @@ std::optional<int> show_paged( const std::vector<uilist_entry> &choices,
 }
 
 std::unique_ptr<cataimgui::window> create_dropdown( const std::vector<entry> &choices,
-        const point &anchor, int scale_percent, SDL_Texture_Ptr background )
+        const point &anchor, int scale_percent )
 {
-    return std::make_unique<dropdown>( choices, anchor, scale_percent, std::move( background ) );
+    return std::make_unique<dropdown>( choices, anchor, scale_percent );
 }
 
 std::optional<entry> show_dropdown( const std::vector<entry> &choices, const point &anchor )

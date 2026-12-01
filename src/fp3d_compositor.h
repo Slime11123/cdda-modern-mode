@@ -68,12 +68,21 @@ bool overhead_tile_visible( const tripoint_abs_ms &position );
 // click and hands the world dispatcher one plain "SEC_SELECT" request instead,
 // which then opens the ordinary modern 2D dropdown on the picked tile.
 bool take_secondary_select( point *mouse = nullptr );
-std::optional<tripoint_abs_ms> take_secondary_select_target();
+std::optional<fp3d_targeting::target> take_secondary_select_target();
+std::optional<fp3d_targeting::target> overhead_context_target();
+std::optional<fp3d_targeting::target> cursor_context_target();
+bool modern_overhead_context();
+bool has_time_controls();
+void draw_context_highlights();
+bool submit_hud_command( fp3d_hud::command command );
+std::optional<fp3d_hud::command> take_hud_command();
+std::string pending_hud_input();
 bool modern_2d_input();
 bool right_camera_dragging();
 void set_curtain_peek( std::optional<tripoint_abs_ms> window, const point &direction = point::zero );
 bool modern_2d_world();
 bool modern_2d_overlay_open();
+bool context_dropdown_open();
 // Shared modern interfaces, independent of 3D scene capture and movement controls.
 bool survival_menu_available();
 // UI style is independent of the selected control/view mode.
@@ -108,7 +117,7 @@ bool turn_based();
 std::vector<std::string> hud_lines();
 // Borrowed until the next HUD/scene publication or compositor reset.
 const fp3d_hud::data &hud_data();
-const std::vector<fp3d_hud::data::message_entry> &target_details();
+const std::vector<fp3d_hud::data::message_entry> &target_details( std::string *icon = nullptr );
 bool interaction_available();
 std::string interaction_prompt();
 bool draw_menu_background( int x, int y, int width, int height );

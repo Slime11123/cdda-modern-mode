@@ -1,5 +1,6 @@
 #include "game.h" // IWYU pragma: associated
 #if defined(ENABLE_FP3D)
+#include "cata_scope_helpers.h"
 #include "fp3d_compositor.h"
 #include "fp3d_construction.h"
 #include "fp3d_input.h"
@@ -9,6 +10,7 @@
 #include "fp3d_regression.h"
 #include "input.h"
 #include "talker.h"
+#include "veh_utils.h"
 #endif
 
 #include <chrono>
@@ -1197,7 +1199,7 @@ static int try_set_alarm()
     return as_m.ret;
 }
 
-static void wait()
+static void wait( std::optional<time_duration> duration = std::nullopt )
 {
     std::map<int, time_duration> durations;
     uilist as_m;
@@ -1205,8 +1207,12 @@ static void wait()
     bool setting_alarm = false;
     map &here = get_map();
 
-    if( player_character.controlling_vehicle ) {
-        const vehicle &veh = here.veh_at( player_character.pos_bub() )->vehicle();
+    const vehicle *controlled = g->remoteveh();
+    if( !controlled && player_character.controlling_vehicle ) {
+        controlled = veh_pointer_or_null( here.veh_at( player_character.pos_bub() ) );
+    }
+    if( controlled ) {
+        const vehicle &veh = *controlled;
         if( !veh.can_use_rails( here ) && ( // control optional if on rails
                 veh.is_flying_in_air() ||   // control required: fuel is consumed even at hover
                 veh.is_falling ||           // *not* vertical_velocity, which is only used for collisions
@@ -1220,6 +1226,14 @@ static void wait()
             popup( _( "You can't pass time while controlling a moving vehicle." ) );
             return;
         }
+    }
+
+    const auto assign_wait = [&]( const activity_id &type, const time_duration &time ) {
+        player_character.assign_activity( player_activity( type, to_moves<int>( time ), 0 ) );
+    };
+    if( duration ) {
+        assign_wait( ACT_WAIT, *duration );
+        return;
     }
 
     if( player_character.has_alarm_clock() ) {
@@ -1340,8 +1354,7 @@ static void wait()
         if( actType == ACT_WAIT_STAMINA ) {
             player_character.assign_activity( wait_stamina_activity_actor() );
         } else {
-            player_activity new_act( actType, 100 * to_turns<int>( time_to_wait ), 0 );
-            player_character.assign_activity( new_act );
+            assign_wait( actType, time_to_wait );
         }
     }
 }
@@ -2178,6 +2191,11 @@ static bool has_vehicle_control( avatar &player_character )
     if( player_character.is_dead_state() ) {
         return false;
     }
+#if defined(ENABLE_FP3D)
+    if( fp3d_compositor::controls() != fp3d_input::mode::original_2d ) {
+        return fp3d_input::vehicle_controls();
+    }
+#endif
     const optional_vpart_position vp = here.veh_at( player_character.pos_bub() );
     if( vp && vp->vehicle().player_in_control( here, player_character ) ) {
         return true;
@@ -2846,6 +2864,15 @@ bool game::do_regular_action( action_id &act, avatar &player_character,
             break;
 
         case ACTION_WAIT:
+#if defined(ENABLE_FP3D)
+            if( const auto request = fp3d_compositor::take_hud_command(); request ) {
+                if( fp3d_compositor::has_time_controls() && !player_character.activity ) {
+                    wait( request == fp3d_hud::command::wait_five ?
+                          std::optional<time_duration>( 5_minutes ) : std::nullopt );
+                }
+                break;
+            }
+#endif
             wait();
             break;
 
@@ -2888,10 +2915,22 @@ bool game::do_regular_action( action_id &act, avatar &player_character,
             break;
 
         case ACTION_SLEEP:
+#if defined(ENABLE_FP3D)
+            if( fp3d_compositor::take_hud_command() == fp3d_hud::command::sleep &&
+                ( !fp3d_compositor::has_time_controls() || player_character.activity ) ) {
+                break;
+            }
+#endif
             sleep();
             break;
 
         case ACTION_CONTROL_VEHICLE:
+#if defined(ENABLE_FP3D)
+            if( fp3d_compositor::take_hud_command() == fp3d_hud::command::vehicle_control &&
+                !fp3d_input::vehicle_controls_at( player_character, here ) ) {
+                break;
+            }
+#endif
             if( player_character.is_mounted() ) {
                 player_character.dismount();
             } else if( player_character.has_trait( trait_WAYFARER ) ) {
@@ -3243,6 +3282,7 @@ bool game::handle_action()
     }
 
 #if defined(ENABLE_FP3D)
+    on_out_of_scope clear_hud_request( []() { fp3d_compositor::take_hud_command(); } );
     dispatch_probe.stage( "dispatch_resolve" );
 #endif
 #if defined(ENABLE_FP3D)
@@ -3281,7 +3321,64 @@ bool game::handle_action()
     }
     const bool select_overhead_direction = action == "SELECT" && fp3d_compositor::overhead() &&
                                            fp3d_interaction::direction_selection_pending();
-    if( select_overhead_direction || action.compare( 0, 5, "FP3D_" ) == 0 ) {
+    if( action == "FP3D_VEHICLE_DEVICES" ) {
+        const bool from_hud = fp3d_compositor::take_hud_command() == fp3d_hud::command::vehicle_devices;
+        if( ( !veh_ctrl && !from_hud ) || player_character.is_dead_state() ||
+            player_character.is_mounted() || player_character.has_trait( trait_WAYFARER ) ) {
+            return false;
+        }
+        vehicle *car = fp3d_input::vehicle_controls_at( player_character, here );
+        auto controls_pos = player_character.pos_bub( here );
+        if( vehicle *remote = remoteveh(); veh_ctrl && remote ) {
+            car = nullptr;
+            for( const vpart_reference &part : remote->get_avail_parts( "REMOTE_CONTROLS" ) ) {
+                controls_pos = part.pos_bub( here );
+                car = remote;
+                break;
+            }
+        }
+        if( !car ) { return false; }
+        veh_menu menu( *car, _( "载具设备" ) );
+        int page = 0;
+        do {
+            menu.reset();
+            car->build_interact_menu( menu, &here, controls_pos, false );
+            if( veh_ctrl ) {
+                menu.add( _( "提高巡航目标速度" ) ).on_submit( []() { pldrive( tripoint_rel_ms::north ); } );
+                menu.add( _( "降低巡航目标速度" ) ).on_submit( []() { pldrive( tripoint_rel_ms::south ); } );
+            }
+        } while( menu.query_radial( page ) );
+        return true;
+    }
+    if( fp3d_compositor::modern_overhead_context() && !veh_ctrl &&
+        !fp3d_interaction::direction_selection_pending() &&
+        ( action == "FP3D_INTERACT" || action == "FP3D_INTERACT_LONG" ) ) {
+        const auto target = fp3d_compositor::cursor_context_target();
+        if( !target ) { return false; }
+        const auto position = here.get_bub( target->position );
+        const auto choices = fp3d_interaction::context_2d_entries( position, player_character,
+                             here, &*target );
+        if( choices.empty() ) { return false; }
+        std::optional<fp3d_quick_menu::entry> choice;
+        if( action == "FP3D_INTERACT_LONG" ) {
+            point cursor;
+            MousePositionPixels( &cursor.x, &cursor.y );
+            choice = fp3d_quick_menu::show_dropdown( choices, cursor );
+        } else if( const auto *primary = fp3d_interaction::default_context_entry( choices ) ) {
+            choice = *primary;
+        }
+        if( !choice ) { return false; }
+        player_character.clear_destination();
+        destination_preview.clear();
+        const auto intent = fp3d_interaction::resolve_2d_choice( *choice, position, player_character,
+                            here, &*target );
+        if( !intent ) { return false; }
+        act = intent->action;
+        mouse_target = intent->position;
+        quick_pickup = intent->quick_pickup;
+        targeted_pickup = intent->targeted_pickup;
+        targeted_melee = intent->targeted_melee;
+    } else if( select_overhead_direction || action.compare( 0, 5, "FP3D_" ) == 0 ) {
         if( !fp3d_compositor::turn_based() &&
             !( ( action == "FP3D_PANEL" || action == "FP3D_ACTIONS" ) &&
                fp3d_compositor::survival_menu_available() ) ) {
@@ -3381,6 +3478,9 @@ bool game::handle_action()
         }
 
         if( act == ACTION_SELECT || act == ACTION_SEC_SELECT ) {
+#if defined(ENABLE_FP3D)
+            std::optional<fp3d_targeting::target> context_target;
+#endif
             // Mouse button click
             if( veh_ctrl ) {
                 // No mouse use in vehicle
@@ -3407,9 +3507,15 @@ bool game::handle_action()
                 player_character.clear_destination();
                 destination_preview.clear();
             } else if( fp3d_compositor::overhead() ) {
+                if( act == ACTION_SEC_SELECT ) {
+                    context_target = fp3d_compositor::take_secondary_select_target();
+                    if( !context_target ) {
+                        context_target = fp3d_compositor::overhead_context_target();
+                    }
+                }
                 const auto picked = act == ACTION_SEC_SELECT ?
-                                    fp3d_compositor::take_secondary_select_target() :
-                                    fp3d_compositor::pointer_tile();
+                                    ( context_target ? std::optional<tripoint_abs_ms>( context_target->position ) :
+                                      std::nullopt ) : fp3d_compositor::pointer_tile();
                 if( !picked || !here.inbounds( here.get_bub( *picked ) ) ) {
                     DebugLog( D_INFO, D_MAIN ) << "fp3d: overhead_context v4 dropped dispatch target";
                     return false;
@@ -3447,20 +3553,19 @@ bool game::handle_action()
 #if defined(ENABLE_FP3D)
                 if( fp3d_compositor::controls() == fp3d_input::mode::modern_2d ||
                     fp3d_compositor::overhead() ) {
-                    // Same dropdown, same entries and the same native resolution
-                    // as modern 2D; only the target source differs.
-                    const auto choices = fp3d_interaction::context_2d_entries( *mouse_target, player_character, here );
-                    if( fp3d_compositor::overhead() ) {
-                        DebugLog( D_INFO, D_MAIN ) << "fp3d: overhead_context v4 menu target="
-                                                   << *mouse_target << ", entries=" << choices.size();
+                    if( !context_target ) {
+                        context_target = fp3d_interaction::tile_target( *mouse_target, player_character, here );
                     }
-                    // Nothing the native rules allow here: no menu to show.
+                    if( !context_target ) { return false; }
+                    const auto choices = fp3d_interaction::context_2d_entries( *mouse_target, player_character,
+                                         here, &*context_target );
                     if( choices.empty() ) { return false; }
                     const auto choice = fp3d_quick_menu::show_dropdown( choices, ctxt.get_raw_input().mouse_pos );
                     if( !choice ) { return false; }
                     player_character.clear_destination();
                     destination_preview.clear();
-                    const auto intent = fp3d_interaction::resolve_2d_choice( *choice, *mouse_target, player_character, here );
+                    const auto intent = fp3d_interaction::resolve_2d_choice( *choice, *mouse_target,
+                                        player_character, here, &*context_target );
                     if( !intent ) { return false; }
                     act = intent->action;
                     mouse_target = intent->position;

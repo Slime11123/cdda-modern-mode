@@ -19,6 +19,9 @@ struct request {
     bool targeted_melee = false;
 };
 bool valid( const fp3d_targeting::target &target, const avatar &you, const map &here );
+bool context_visible( const tripoint_bub_ms &position, const avatar &you, const map &here );
+std::optional<fp3d_targeting::target> tile_target( const tripoint_bub_ms &position,
+        const avatar &you, const map &here );
 // 3D directional actions are armed first, then confirmed by the active view.
 bool begin_direction_selection( action_id action );
 void cancel_direction_selection();
@@ -44,9 +47,11 @@ bool can_peek_window( const avatar &you, const map &here, const tripoint_bub_ms 
 bool quick_pickup( avatar &you, map &here, const tripoint_bub_ms &position,
                    bool targeted = false );
 std::vector<fp3d_quick_menu::entry> context_2d_entries( const tripoint_bub_ms &position,
-        const avatar &you, const map &here );
+        const avatar &you, const map &here, const fp3d_targeting::target *picked = nullptr );
+const fp3d_quick_menu::entry *default_context_entry( const std::vector<fp3d_quick_menu::entry> &choices );
 std::optional<request> resolve_2d_choice( const fp3d_quick_menu::entry &choice,
-        const tripoint_bub_ms &position, avatar &you, map &here );
+        const tripoint_bub_ms &position, avatar &you, map &here,
+        const fp3d_targeting::target *picked = nullptr );
 // The native destination activity submits its revalidated action at arrival.
 std::optional<request> take_2d_arrival();
 std::unique_ptr<activity_actor> deserialize_2d_interaction( JsonValue &data );

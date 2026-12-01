@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <bitset>
+#include <cmath>
 #include <cstdint>
 #include <tuple>
 #include <unordered_map>
@@ -36,6 +37,7 @@ namespace
 // than silently dropping traffic and parked wreck vehicle art at 256 slots.
 constexpr int atlas_size = 2048;
 constexpr int slot_size = 64;
+constexpr float material_inset = 2.5f;
 constexpr int slots_per_row = atlas_size / slot_size;
 constexpr int max_slots = slots_per_row * slots_per_row;
 const std::string rolling_trash_can_art = "$prop:f_recycle_bin";
@@ -48,11 +50,12 @@ std::unordered_map<std::string, unsigned> slots;
 std::vector<std::string> slot_keys;
 std::bitset<max_slots> opaque_slots;
 std::unordered_map<unsigned, sprite_alpha_mask> sprite_alpha_masks;
+std::unordered_map<unsigned, float> fitted_sprite_aspects;
 std::size_t auxiliary_cursor = 0;
 std::size_t iris_auxiliary_cursor = 0;
 std::unordered_map<std::string, fp3d_material_aux::maps> auxiliary_cache;
 std::vector<auxiliary_tile> auxiliary_slots;
-std::unordered_map<std::string, std::array<float, 3>> vehicle_colors;
+std::unordered_map<std::string, std::optional<std::array<float, 3>>> vehicle_colors;
 // Native animation frames per sprite key. Cleared with the atlas because every
 // frame occupies a real atlas slot; both the atlas build and the per-frame draw
 // read this one table instead of resolving the tileset again.
@@ -73,17 +76,45 @@ float texture_height = 1;
 bool bound = false;
 bool failed = false;
 
+bool paint_iris_water_bed( SDL_Renderer *renderer, const SDL_Rect &slot )
+{
+    // Match the period to lookup_gpu's UV span. Wrap the padding as well
+    // so filtering at the join between water tiles samples the same silt.
+    constexpr int period = slot_size - static_cast<int>( 2 * material_inset );
+    constexpr float step = 6.2831853f / period;
+    std::array<Uint8, slot_size * slot_size * 4> pixels;
+    for( int y = 0; y < slot_size; ++y ) {
+        const float v = ( y % period ) * step;
+        for( int x = 0; x < slot_size; ++x ) {
+            const float u = ( x % period ) * step;
+            const int grain = std::lround( 5.f * std::sin( 3.f * u - 5.f * v ) +
+                                          3.f * std::sin( 8.f * u + 7.f * v ) +
+                                          2.f * std::sin( 19.f * u - 13.f * v ) );
+            const int i = ( y * slot_size + x ) * 4;
+            pixels[i] = 92 + grain;
+            pixels[i + 1] = 80 + grain;
+            pixels[i + 2] = 65 + grain;
+            pixels[i + 3] = 255;
+        }
+    }
+    SDL_Surface_Ptr surface( CreateSurfaceFromPixels( pixels.data(), slot_size, slot_size, 32,
+                             slot_size * 4, SDL_PIXELFORMAT_RGBA32 ) );
+    SDL_Texture_Ptr texture( surface ? SDL_CreateTextureFromSurface( renderer, surface.get() ) : nullptr );
+    return texture && SDL_SetTextureBlendMode( texture.get(), SDL_BLENDMODE_NONE ) &&
+           RenderTexturePixels( renderer, texture.get(), nullptr, &slot ) == 0;
+}
+
 void clear_slots()
 {
     slots.clear();
     slot_keys.clear();
     opaque_slots.reset();
     sprite_alpha_masks.clear();
+    fitted_sprite_aspects.clear();
     auxiliary_cursor = 0;
     iris_auxiliary_cursor = 0;
     auxiliary_slots.clear();
     auxiliary_cache.clear();
-    vehicle_colors.clear();
     sprite_animations.clear();
 }
 
@@ -134,7 +165,7 @@ struct saved_renderer_state {
     }
 };
 
-bool paint( int index, const SDL_Rect &slot, bool *opaque = nullptr )
+bool paint( int index, const SDL_Rect &slot, bool *opaque = nullptr, double angle = 0 )
 {
     if( index < 0 ) {
         return false;
@@ -151,7 +182,8 @@ bool paint( int index, const SDL_Rect &slot, bool *opaque = nullptr )
     const int w = std::max( 1, static_cast<int>( width * scale ) );
     const int h = std::max( 1, static_cast<int>( height * scale ) );
     const SDL_Rect dest{ slot.x + ( slot_size - w ) / 2, slot.y + ( slot_size - h ) / 2, w, h };
-    const bool drawn = sprite->render_copy_ex( *renderer_owner, &dest, 0, nullptr, SDL_FLIP_NONE ) == 0;
+    const bool drawn = sprite->render_copy_ex( *renderer_owner, &dest, angle, nullptr,
+                       SDL_FLIP_NONE ) == 0;
     if( drawn && opaque && *opaque ) {
         *opaque = sprite->preserves_opaque_destination();
     }
@@ -159,7 +191,7 @@ bool paint( int index, const SDL_Rect &slot, bool *opaque = nullptr )
 }
 
 bool paint_trimmed( SDL_Renderer *renderer, const SDL_Rect &slot, Uint8 *pixels, int width,
-                    int height, bool ground_aligned = false )
+                    int height, bool ground_aligned = false, float *aspect = nullptr )
 {
     int left = width;
     int top = height;
@@ -167,7 +199,7 @@ bool paint_trimmed( SDL_Renderer *renderer, const SDL_Rect &slot, Uint8 *pixels,
     int bottom = -1;
     for( int y = 0; y < height; ++y ) {
         for( int x = 0; x < width; ++x ) {
-            if( pixels[( y * width + x ) * 4 + 3] > 0 ) {
+            if( pixels[( y * width + x ) * 4 + 3] >= ( aspect ? 32 : 1 ) ) {
                 left = std::min( left, x );
                 top = std::min( top, y );
                 right = std::max( right, x );
@@ -190,11 +222,16 @@ bool paint_trimmed( SDL_Renderer *renderer, const SDL_Rect &slot, Uint8 *pixels,
     RenderFillRectPixels( renderer, &slot );
     const SDL_Rect source{ left, top, right - left + 1, bottom - top + 1 };
     const float scale = ( slot_size - 4.f ) / std::max( source.w, source.h );
-    const int w = std::max( 1, static_cast<int>( source.w * scale ) );
-    const int h = std::max( 1, static_cast<int>( source.h * scale ) );
+    // Fitted actors use the whole slot. Their billboard restores this aspect.
+    const int w = aspect ? slot_size - 4 : std::max( 1, static_cast<int>( source.w * scale ) );
+    const int h = aspect ? slot_size - 4 : std::max( 1, static_cast<int>( source.h * scale ) );
     const int y = ground_aligned ? slot_size - 2 - h : ( slot_size - h ) / 2;
     const SDL_Rect dest{ slot.x + ( slot_size - w ) / 2, slot.y + y, w, h };
-    return RenderTexturePixels( renderer, cropped.get(), &source, &dest ) == 0;
+    const bool painted = RenderTexturePixels( renderer, cropped.get(), &source, &dest ) == 0;
+    if( painted && aspect ) {
+        *aspect = static_cast<float>( source.w ) / source.h;
+    }
+    return painted;
 }
 
 void remove_baked_tree_shadow( SDL_Renderer *renderer, const SDL_Rect &slot, bool young )
@@ -343,6 +380,10 @@ bool paint_sprite( const fp3d_snapshot::sprite &image, const SDL_Rect &slot,
 
 std::string terrain_key( const fp3d_snapshot::cell &tile )
 {
+    if( tile.wood_wall_tile.first >= 0 ) {
+        return "$wood:" + std::to_string( tile.wood_wall_tile.first ) + ":" +
+               std::to_string( tile.wood_wall_tile.second ) + ":" + tile.terrain;
+    }
     if( tile.ground_connections >= 0 ) {
         return "$ground:" + std::to_string( tile.ground_connections ) + ":" + tile.terrain;
     }
@@ -370,7 +411,8 @@ sprite_choice choose_sprites_at( const tile_type &tile, unsigned loc_rand )
              fg && !fg->empty() ? fg->front() : -1 };
 }
 
-const tile_type *resolve_terrain( const tileset &set, std::string id, season_type current_season )
+const tile_type *resolve_terrain( const tileset &set, std::string id, season_type current_season,
+                                  int subtile )
 {
     // Native transition tiles can be only a top-down up/down marker. The mesh
     // supplies the slope; texture it with the corresponding physical surface.
@@ -391,6 +433,11 @@ const tile_type *resolve_terrain( const tileset &set, std::string id, season_typ
     }
     for( int jumps = 0; jumps < 10 && !id.empty(); ++jumps ) {
         if( auto tile = set.find_tile_type_by_season( id, current_season ) ) {
+            if( subtile >= 0 ) {
+                if( auto connected = set.find_connected_tile( *tile, subtile, current_season ) ) {
+                    return &connected->tile();
+                }
+            }
             return &tile->tile();
         }
         const ter_str_id definition( id );
@@ -527,6 +574,7 @@ void set_tileset( std::shared_ptr<const tileset> set, const SDL_Renderer_Ptr &re
     // Called only after the native loader finishes, including forced reloads.
     atlas.reset();
     clear_slots();
+    vehicle_colors.clear();
     selected = std::move( set );
     renderer_owner = &renderer;
     failed = false;
@@ -637,8 +685,75 @@ SDL_Texture_Ptr tileset_icon( const std::string &id )
 
 std::string vehicle_key( const fp3d_vehicle::part_view &part )
 {
-    return "$vehicle:" + part.id +
-           ( part.variant.empty() ? "" : "#" + part.variant );
+    return "$vehicle:" + part.id + ( part.variant.empty() ? "" : "#" + part.variant ) +
+           ( part.open ? ":open" : part.broken ? ":broken" : "" );
+}
+
+static std::optional<tile_lookup_res> resolve_vehicle_art( const fp3d_vehicle::part_view &part )
+{
+    std::string name = part.id;
+    const auto find = [&]( const std::string &id, const std::string &separator ) {
+        std::string variant = part.variant;
+        while( !variant.empty() ) {
+            if( auto found = selected->find_tile_type_by_season( id + separator + variant, season ) ) {
+                return found;
+            }
+            const auto split = variant.rfind( '_' );
+            // The native furniture fallback tries only the full variant.
+            if( split == std::string::npos || separator == "_var_" ) {
+                break;
+            }
+            variant.resize( split );
+        }
+        return selected->find_tile_type_by_season( id, season );
+    };
+    const auto apply_state = [&]( std::optional<tile_lookup_res> found ) {
+        const std::string state = part.open ? "open" : part.broken ? "broken" : "";
+        if( found && !state.empty() && found->tile().multitile ) {
+            const auto &subtiles = found->tile().available_subtiles;
+            if( std::find( subtiles.begin(), subtiles.end(), state ) != subtiles.end() ) {
+                const auto &resolved = found->id();
+                const auto suffix = resolved.find( "_season_" );
+                if( auto tile = selected->find_tile_type_by_season( resolved + "_" + state, season ) ) {
+                    return tile;
+                }
+                if( auto tile = selected->find_tile_type_by_season(
+                                    resolved.substr( 0, suffix ) + "_" + state, season ) ) {
+                    return tile;
+                }
+            }
+        }
+        return found;
+    };
+    std::unordered_set<std::string> visited;
+    std::vector<std::string> fallbacks;
+    for( int jumps = 0; jumps < 10 && !name.empty() && visited.insert( name ).second; ++jumps ) {
+        if( auto found = find( "vp_" + name, "_" ) ) {
+            return apply_state( found );
+        }
+        const vpart_id definition( name );
+        name = definition.is_valid() ? definition->looks_like : jumps == 0 ? part.looks_like : "";
+        if( !name.empty() ) {
+            fallbacks.push_back( name );
+        }
+    }
+    for( auto it = fallbacks.rbegin(); it != fallbacks.rend(); ++it ) {
+        if( auto found = find( *it, "_" ) ) {
+            return apply_state( found );
+        }
+        if( auto found = find( *it, "_var_" ) ) {
+            return apply_state( found );
+        }
+        name = *it;
+        for( int jumps = 0; jumps < 10 && !name.empty(); ++jumps ) {
+            const furn_str_id furniture( name );
+            name = furniture.is_valid() ? furniture->looks_like : "";
+            if( auto found = selected->find_tile_type_by_season( name, season ) ) {
+                return apply_state( found );
+            }
+        }
+    }
+    return std::nullopt;
 }
 
 std::string ground_field_key( const fp3d_snapshot::ground_field &field )
@@ -839,14 +954,33 @@ std::optional<uv_rect> sprite_frame_uv( const fp3d_snapshot::sprite &image,
     return lookup_gpu( animation.frames.front().key );
 }
 
-const sprite_alpha_mask *sprite_alpha( const fp3d_snapshot::sprite &image, std::int64_t now_ms )
+static unsigned sprite_slot( const uv_rect &uv )
+{
+    return static_cast<int>( uv.top * atlas_size ) / slot_size * slots_per_row +
+           static_cast<int>( uv.left * atlas_size ) / slot_size;
+}
+
+float sprite_aspect( const std::optional<uv_rect> &uv )
+{
+    if( uv && !fitted_sprite_aspects.empty() ) {
+        const auto found = fitted_sprite_aspects.find( sprite_slot( *uv ) );
+        if( found != fitted_sprite_aspects.end() ) {
+            return found->second;
+        }
+    }
+    return 1.f;
+}
+
+const sprite_alpha_mask *sprite_alpha( const fp3d_snapshot::sprite &image, std::int64_t now_ms,
+                                       float *aspect )
 {
     const auto uv = sprite_frame_uv( image, now_ms,
                     static_cast<unsigned>( std::hash<tripoint_abs_ms>{}( image.position ) ) );
+    if( aspect ) {
+        *aspect = sprite_aspect( uv );
+    }
     if( !uv ) { return nullptr; }
-    const unsigned index = static_cast<int>( uv->top * atlas_size ) / slot_size * slots_per_row +
-                           static_cast<int>( uv->left * atlas_size ) / slot_size;
-    const auto it = sprite_alpha_masks.find( index );
+    const auto it = sprite_alpha_masks.find( sprite_slot( *uv ) );
     return it == sprite_alpha_masks.end() ? nullptr : &it->second;
 }
 
@@ -857,6 +991,8 @@ struct material_cell_hash {
         std::size_t hash = std::hash<std::string>{}( tile->terrain );
         cata::hash_combine( hash, tile->roof_connections );
         cata::hash_combine( hash, tile->ground_connections );
+        cata::hash_combine( hash, tile->wood_wall_tile.first );
+        cata::hash_combine( hash, tile->wood_wall_tile.second );
         cata::hash_combine( hash, tile->kind );
         return hash;
     }
@@ -865,7 +1001,8 @@ struct material_cell_hash {
 struct material_cell_equal {
     bool operator()( const fp3d_snapshot::cell *left, const fp3d_snapshot::cell *right ) const {
         const auto terrain = []( const fp3d_snapshot::cell &tile ) {
-            return std::tie( tile.terrain, tile.roof_connections, tile.ground_connections, tile.kind,
+            return std::tie( tile.terrain, tile.roof_connections, tile.ground_connections,
+                             tile.wood_wall_tile, tile.kind,
                              tile.vegetation, tile.ceiling_surface, tile.ceiling_present );
         };
         if( terrain( *left ) != terrain( *right ) ||
@@ -887,7 +1024,8 @@ struct material_cell_equal {
 } // namespace
 
 void prepare( const fp3d_snapshot::scene_snapshot &scene, const fp3d_snapshot::cell *preview,
-              const fp3d_snapshot::sprite *pickup_item, bool iris_glass )
+              const fp3d_snapshot::sprite *pickup_item, bool iris_glass, bool iris_opaque,
+              bool iris_water_bed )
 {
     if( !selected || !renderer_owner || !*renderer_owner || failed ) {
         return;
@@ -897,6 +1035,7 @@ void prepare( const fp3d_snapshot::scene_snapshot &scene, const fp3d_snapshot::c
         season = scene.season;
         atlas.reset();
         clear_slots();
+        vehicle_colors.clear();
     }
     // Material requests depend on types, not on the number of equal wall
     // tiles. Retained geometry also retains these representative pointers.
@@ -932,7 +1071,7 @@ void prepare( const fp3d_snapshot::scene_snapshot &scene, const fp3d_snapshot::c
         bool field = false;
         bool fence = false;
         bool vehicle = false;
-        std::string vehicle_looks_like = {};
+        const fp3d_vehicle::part_view *vehicle_part = nullptr;
         bool status = false; // Camera-facing badge using a native tileset icon.
         std::string field_id = {};
         int field_intensity = 1;
@@ -945,10 +1084,16 @@ void prepare( const fp3d_snapshot::scene_snapshot &scene, const fp3d_snapshot::c
         bool water_art = false;
     };
     std::vector<request> pending;
+    if( scene.camera_cutaway || iris_opaque ) {
+        pending.push_back( { solid_white_texture } );
+    }
     // Keep the Iris glass texel in the priority set so an atlas reclaim can
     // restore it in the same frame. Only Iris's translucent path requests it.
     if( iris_glass ) {
         pending.push_back( { iris_glass_texture } );
+    }
+    if( iris_water_bed ) {
+        pending.push_back( { iris_water_bed_texture } );
     }
     std::unordered_set<std::string> model_keys;
     // Reserve the tiny shared status icons before terrain fills the atlas.
@@ -1005,7 +1150,25 @@ void prepare( const fp3d_snapshot::scene_snapshot &scene, const fp3d_snapshot::c
         }
     }
     const auto prioritize_cell = [&]( const fp3d_snapshot::cell &tile ) {
-        if( const auto *prop = fp3d_furniture::world_prop( tile.terrain ) ) {
+        using kind = fp3d_snapshot::terrain_kind;
+        const auto *prop = fp3d_furniture::world_prop( tile.terrain );
+        if( tile.floor_present && !tile.open_air &&
+            ( prop || ( tile.kind != kind::floor && tile.kind != kind::wall ) ) ) {
+            for( const char *ground : { "t_dirt", "t_floor" } ) {
+                if( pending.size() < max_slots && model_keys.insert( ground ).second &&
+                    resolve_terrain( *selected, ground, season ) ) {
+                    pending.push_back( { ground, nullptr } );
+                }
+            }
+            if( const char *road = fp3d_snapshot::guardrail_ground( tile.terrain ) ) {
+                for( const char *ground : { road, "t_pavement" } ) {
+                    if( pending.size() < max_slots && model_keys.insert( ground ).second ) {
+                        pending.push_back( { ground, nullptr } );
+                    }
+                }
+            }
+        }
+        if( prop ) {
             std::string key = std::string( "$prop:" ) + prop->art;
             if( pending.size() < max_slots && model_keys.insert( key ).second ) {
                 pending.push_back( { std::move( key ), nullptr, false, false, true } );
@@ -1022,10 +1185,14 @@ void prepare( const fp3d_snapshot::scene_snapshot &scene, const fp3d_snapshot::c
                 !fp3d_snapshot::guardrail_ground( tile.terrain ) &&
                 !fp3d_snapshot::is_prison_barrier( tile.terrain ) ) ||
               fp3d_snapshot::is_picket_gate( tile.terrain ) ) && pending.size() < max_slots ) {
-            std::string key = fp3d_snapshot::is_picket_gate( tile.terrain ) ?
-                              "$fence:t_fence" : "$fence:" + tile.terrain;
+            const bool splitrail_gate = fp3d_snapshot::is_wood_fence_gate( tile.terrain ) &&
+                                        tile.terrain.compare( 0, 11, "t_splitrail" ) == 0;
+            std::string key = splitrail_gate ? "$prop:t_splitrail_fence" :
+                              fp3d_snapshot::is_wood_fence_gate( tile.terrain ) ? "$fence:t_privacy_fence" :
+                              fp3d_snapshot::is_picket_gate( tile.terrain ) ? "$fence:t_fence" :
+                              "$fence:" + tile.terrain;
             if( model_keys.insert( key ).second ) {
-                pending.push_back( { std::move( key ), nullptr, false, false, false, false, true } );
+                pending.push_back( { std::move( key ), nullptr, false, false, splitrail_gate, false, !splitrail_gate } );
             }
         }
         if( tile.furniture && pending.size() < max_slots ) {
@@ -1090,10 +1257,25 @@ void prepare( const fp3d_snapshot::scene_snapshot &scene, const fp3d_snapshot::c
         }
         for( const fp3d_vehicle::part_view &part : vehicle.parts ) {
             const std::string key = vehicle_key( part );
+            using fp3d_vehicle::role;
+            if( part.kind == role::roof || part.kind == role::door || part.kind == role::body ||
+                part.kind == role::frame || part.kind == role::cargo || part.id == "tank_small" ||
+                part.id == "tank_medium" || part.id.find( "wheel_mount" ) == 0 ) {
+                auto [color, inserted] = vehicle_colors.try_emplace( key );
+                if( inserted ) {
+                    if( auto tile = resolve_vehicle_art( part ) ) {
+                        const auto sprites = choose_sprites( tile->tile(), tile->id() );
+                        color->second = selected->vehicle_swatch( sprites.foreground );
+                        if( !color->second ) {
+                            color->second = selected->vehicle_swatch( sprites.background );
+                        }
+                    }
+                }
+            }
             if( model_keys.insert( key ).second ) {
                 if( pending.size() < max_slots ) {
                     pending.push_back( { key, nullptr, false, false, false, false, false,
-                                         true, part.looks_like } );
+                                         true, &part } );
                 } else {
                     ++excluded_vehicle_art;
                 }
@@ -1165,6 +1347,7 @@ void prepare( const fp3d_snapshot::scene_snapshot &scene, const fp3d_snapshot::c
         } else if( tile.kind == fp3d_snapshot::terrain_kind::window ) {
             add( "t_floor", nullptr );
             add( "t_wall", nullptr );
+            add( fp3d_scene::default_window_surround( tile ), nullptr );
             const auto before = pending.size();
             add( "$window:" + tile.terrain, nullptr );
             if( pending.size() > before ) {
@@ -1293,19 +1476,31 @@ void prepare( const fp3d_snapshot::scene_snapshot &scene, const fp3d_snapshot::c
     for( const request &entry : pending ) {
         const std::string &id = entry.key;
         const bool ground_art = id.compare( 0, 8, "$ground:" ) == 0;
+        const bool wood_wall_art = id.compare( 0, 6, "$wood:" ) == 0;
         const bool prop_art = id.compare( 0, 6, "$prop:" ) == 0;
         const auto ground_separator = ground_art ? id.find( ':', 8 ) : std::string::npos;
         const bool water_art = entry.water_art && ground_separator != std::string::npos;
         const unsigned index = slots.size();
         const SDL_Rect slot{ static_cast<int>( index % slots_per_row ) * slot_size,
                              static_cast<int>( index / slots_per_row ) * slot_size, slot_size, slot_size };
-        if( id == iris_glass_texture ) {
+        if( id == iris_glass_texture || id == solid_white_texture ) {
+            const bool opaque = id == solid_white_texture;
             // Packs use texture alpha for translucent shadows, including packs
             // whose shadow shader ignores the pane's per-vertex opacity.
-            SDL_SetRenderDrawColor( renderer, 255, 255, 255, 180 );
+            constexpr Uint8 glass_alpha = static_cast<Uint8>( clear_glass_opacity * 255.f + .5f );
+            SDL_SetRenderDrawColor( renderer, 255, 255, 255, opaque ? 255 : glass_alpha );
             RenderFillRectPixels( renderer, &slot );
+            opaque_slots.set( index, opaque );
             slots.emplace( id, index );
             slot_keys.push_back( id );
+            continue;
+        }
+        if( id == iris_water_bed_texture ) {
+            if( paint_iris_water_bed( renderer, slot ) ) {
+                opaque_slots.set( index );
+                slots.emplace( id, index );
+                slot_keys.push_back( id );
+            }
             continue;
         }
         const bool transparent = entry.image || entry.plant || entry.window || entry.field ||
@@ -1316,62 +1511,11 @@ void prepare( const fp3d_snapshot::scene_snapshot &scene, const fp3d_snapshot::c
                                 transparent ? 0 : 180, transparent ? 0 : 255 );
         RenderFillRectPixels( renderer, &slot );
         const tile_type *tile = nullptr;
+        int wood_wall_rotation = 0;
+        auto vehicle_art = entry.vehicle_part ? resolve_vehicle_art( *entry.vehicle_part ) : std::nullopt;
         int field_rotation = 0;
         if( entry.vehicle ) {
-            // Match CDDA's own vehicle sprite convention: vp_<vpart_id>.
-            // Follow only the CURRENT selected tileset and native vpart
-            // looks_like links. Never read fixed UndeadPeople disk files.
-            std::string name = id.substr( 9 );
-            std::string variant;
-            const size_t separator = name.find( '#' );
-            if( separator != std::string::npos ) {
-                variant = name.substr( separator + 1 );
-                name.resize( separator );
-            }
-            std::unordered_set<std::string> visited;
-            for( int jumps = 0; jumps < 10 && !name.empty() &&
-                 visited.insert( name ).second; ++jumps ) {
-                if( name.compare( 0, 3, "vp_" ) == 0 ) {
-                    name.erase( 0, 3 );
-                }
-                // Mirror native cata_tiles.cpp VEHICLE_PART variant fallback:
-                // vp_<id>_<full_variant>, then progressively shorter
-                // underscore-delimited variants, then vp_<id>.
-                std::string variant_chunk = variant;
-                while( !variant_chunk.empty() && !tile ) {
-                    if( auto found = selected->find_tile_type_by_season(
-                                       "vp_" + name + "_" + variant_chunk, season ) ) {
-                        tile = &found->tile();
-                        break;
-                    }
-                    const size_t trim = variant_chunk.rfind( '_' );
-                    if( trim == std::string::npos ) {
-                        break;
-                    }
-                    variant_chunk.resize( trim );
-                }
-                if( !tile ) {
-                    if( auto found = selected->find_tile_type_by_season( "vp_" + name, season ) ) {
-                        tile = &found->tile();
-                    } else if( jumps > 0 ) {
-                        // Native vehicle looks_like also accepts an unprefixed
-                        // same-pack tile, e.g. a furniture-style fallback.
-                        if( auto plain = selected->find_tile_type_by_season( name, season ) ) {
-                            tile = &plain->tile();
-                        }
-                    }
-                }
-                if( tile ) {
-                    break;
-                }
-                const vpart_id definition( name );
-                const std::string next = definition.is_valid() ? definition->looks_like :
-                                         jumps == 0 ? entry.vehicle_looks_like : "";
-                if( next == name ) {
-                    break;
-                }
-                name = next;
-            }
+            tile = vehicle_art ? &vehicle_art->tile() : nullptr;
         } else if( entry.status ) {
             if( auto found = selected->find_tile_type_by_season( id.substr( 8 ), season ) ) {
                 tile = &found->tile();
@@ -1379,6 +1523,13 @@ void prepare( const fp3d_snapshot::scene_snapshot &scene, const fp3d_snapshot::c
         } else if( entry.field ) {
             tile = resolve_ground_field( *selected,
             { entry.field_id, entry.field_intensity, entry.field_connections }, season, field_rotation );
+        } else if( wood_wall_art ) {
+            const auto subtile_end = id.find( ':', 6 );
+            const auto rotation_end = id.find( ':', subtile_end + 1 );
+            const int subtile = std::stoi( id.substr( 6, subtile_end - 6 ) );
+            wood_wall_rotation = std::max( 0, std::stoi( id.substr( subtile_end + 1,
+                                           rotation_end - subtile_end - 1 ) ) );
+            tile = resolve_terrain( *selected, id.substr( rotation_end + 1 ), season, subtile );
         } else {
             tile = entry.fence ? resolve_terrain( *selected, id.substr( 7 ), season ) :
                    entry.image ? nullptr : entry.furniture ?
@@ -1436,8 +1587,19 @@ void prepare( const fp3d_snapshot::scene_snapshot &scene, const fp3d_snapshot::c
         }
         bool painted = false;
         bool trimmed_badge = false;
-        if( tile ) {
-            const auto sprites = choose_sprites( *tile, id );
+        if( tile && wood_wall_art ) {
+            const unsigned seed = stable_seed( id );
+            const int rotation = tile->rotates ? wood_wall_rotation : 0;
+            for( bool foreground : { false, true } ) {
+                const auto *choices = ( foreground ? tile->fg : tile->bg ).pick( seed );
+                if( choices && !choices->empty() ) {
+                    const double angle = foreground && choices->size() == 1 && !selected->is_isometric() ?
+                                         -90.0 * ( rotation % 4 ) : 0;
+                    painted |= paint( ( *choices )[rotation % choices->size()], slot, &opaque, angle );
+                }
+            }
+        } else if( tile ) {
+            const auto sprites = choose_sprites( *tile, vehicle_art ? vehicle_art->id() : id );
             const auto *prop_frames = prop_art ? tile->fg.pick( 0 ) : nullptr;
             if( prop_art && prop_frames && !prop_frames->empty() ) {
                 painted = paint( prop_frames->front(), slot, &opaque );
@@ -1496,14 +1658,21 @@ void prepare( const fp3d_snapshot::scene_snapshot &scene, const fp3d_snapshot::c
         }
         const bool trim_shrub = entry.plant && selected->get_tileset_id() == "UNDEAD_PEOPLE_BASE" &&
                                 ( id == "$plant:t_shrub" || id == "$plant:t_underbrush" ||
+                                  id == "$plant:t_shrub_blueberry" || id == "$plant:t_shrub_blueberry_harvested" ||
                                   id.compare( 0, 30, "$plant:t_underbrush_harvested_" ) == 0 );
+        const bool fit_monster = entry.image && entry.image->kind == fp3d_snapshot::sprite_kind::monster &&
+                                 fp3d_snapshot::fitted_monster_height( entry.image->id ) > 0.f;
         if( painted && ( ( entry.status && !trimmed_badge ) || id == "$plant:f_planter_seedling" ||
-                         trim_shrub ) ) {
+                         trim_shrub || fit_monster ) ) {
             // Preserve the sprite silhouette and anchor the trimmed shrubs at ground level.
             std::array<Uint8, slot_size * slot_size * 4> pixels{};
             if( ReadRenderPixels( renderer, &slot, SDL_PIXELFORMAT_RGBA32,
                                       pixels.data(), slot_size * 4 ) == 0 ) {
-                paint_trimmed( renderer, slot, pixels.data(), slot_size, slot_size, trim_shrub );
+                float aspect = 1.f;
+                if( paint_trimmed( renderer, slot, pixels.data(), slot_size, slot_size, trim_shrub,
+                                   fit_monster ? &aspect : nullptr ) && fit_monster ) {
+                    fitted_sprite_aspects.emplace( index, aspect );
+                }
             }
         }
         if( !painted && entry.field ) {
@@ -1562,47 +1731,6 @@ void prepare( const fp3d_snapshot::scene_snapshot &scene, const fp3d_snapshot::c
                 }
             }
         }
-        // The native red/blue/white paint color is encoded in the 2D
-        // tileset, not the vehicle JSON definition.  Read only body/roof
-        // swatches as the atlas is being populated; never read pixels in
-        // the per-frame GL renderer and never copy a different tileset.
-        if( entry.vehicle && painted &&
-            ( id.find( "roof" ) != std::string::npos ||
-              id.find( "board" ) != std::string::npos ||
-              id.find( "door" ) != std::string::npos ||
-              id.find( "hood" ) != std::string::npos ||
-              id.find( "hatch" ) != std::string::npos ||
-              id.find( "fender" ) != std::string::npos ) ) {
-            constexpr int sample_size = 48;
-            std::array<Uint8, sample_size * sample_size * 4> rgba{};
-            const SDL_Rect sample{ slot.x + 8, slot.y + 8, sample_size, sample_size };
-            if( ReadRenderPixels( renderer, &sample, SDL_PIXELFORMAT_RGBA32,
-                                      rgba.data(), sample_size * 4 ) == 0 ) {
-                std::array<float, 3> sums{};
-                unsigned colored = 0;
-                for( int i = 0; i < sample_size * sample_size; ++i ) {
-                    const unsigned char red = rgba[i * 4];
-                    const unsigned char green = rgba[i * 4 + 1];
-                    const unsigned char blue = rgba[i * 4 + 2];
-                    const unsigned char alpha = rgba[i * 4 + 3];
-                    const auto hi = std::max( { red, green, blue } );
-                    const auto lo = std::min( { red, green, blue } );
-                    if( alpha < 140 || hi < 61 || hi - lo < 26 || hi > 245 ) {
-                        continue; // dark fake shadows, neutral metal and glare
-                    }
-                    sums[0] += red;
-                    sums[1] += green;
-                    sums[2] += blue;
-                    ++colored;
-                }
-                if( colored >= 15 ) {
-                    const float intensity = 1.08f / ( 255.f * colored );
-                    vehicle_colors[id] = { std::clamp( sums[0] * intensity, .0f, 1.0f ),
-                                           std::clamp( sums[1] * intensity, .0f, 1.0f ),
-                                           std::clamp( sums[2] * intensity, .0f, 1.0f ) };
-                }
-            }
-        }
         if( painted && entry.image && ( entry.image->kind == fp3d_snapshot::sprite_kind::monster ||
                                         entry.image->kind == fp3d_snapshot::sprite_kind::item ) ) {
             // Once per newly populated atlas slot, including animation frames.
@@ -1647,6 +1775,88 @@ std::optional<std::array<float, 3>> vehicle_body_color( const std::string &key )
     return it->second;
 }
 
+std::optional<std::array<float, 3>> sample_vehicle_paint( const std::uint8_t *rgba,
+        int width, int height, int pitch )
+{
+    if( !rgba || width <= 0 || height <= 0 || pitch / 4 < width ) {
+        return std::nullopt;
+    }
+    // Work in the unlit palette of the source sprite. Neighbour support
+    // favours a panel's interior over its one-pixel outline and small decals.
+    struct cluster {
+        std::array<unsigned, 3> rgb{};
+        unsigned weight = 0;
+    };
+    std::array<cluster, 64> clusters{};
+    const int columns = std::min( 16, width );
+    const int rows = std::min( 16, height );
+    const auto pixel = [&]( int x, int y ) {
+        return rgba + y * pitch + x * 4;
+    };
+    for( int row = 0; row < rows; ++row ) {
+        for( int column = 0; column < columns; ++column ) {
+            const int x = ( 2 * column + 1 ) * width / ( 2 * columns );
+            const int y = ( 2 * row + 1 ) * height / ( 2 * rows );
+            const auto *p = pixel( x, y );
+            if( p[3] < 160 ) {
+                continue;
+            }
+            unsigned support = 1;
+            for( const auto &[dx, dy] : { std::pair{ -1, 0 }, { 1, 0 }, { 0, -1 }, { 0, 1 } } ) {
+                if( x + dx < 0 || x + dx >= width || y + dy < 0 || y + dy >= height ) {
+                    continue;
+                }
+                const auto *q = pixel( x + dx, y + dy );
+                if( q[3] >= 160 && std::abs( p[0] - q[0] ) <= 40 &&
+                    std::abs( p[1] - q[1] ) <= 40 && std::abs( p[2] - q[2] ) <= 40 ) {
+                    ++support;
+                }
+            }
+            auto &bin = clusters[( p[0] >> 6 ) * 16 + ( p[1] >> 6 ) * 4 + ( p[2] >> 6 )];
+            const unsigned weight = support * support;
+            bin.weight += weight;
+            for( int channel = 0; channel < 3; ++channel ) {
+                bin.rgb[channel] += p[channel] * weight;
+            }
+        }
+    }
+    // Combine nearby shade bins around their original centroids. RGB
+    // distance keeps unrelated hues and high contrast markings apart.
+    cluster dominant;
+    for( const auto &seed : clusters ) {
+        if( !seed.weight ) {
+            continue;
+        }
+        cluster group;
+        for( const auto &bin : clusters ) {
+            if( !bin.weight ) {
+                continue;
+            }
+            unsigned distance = 0;
+            for( int channel = 0; channel < 3; ++channel ) {
+                const int delta = static_cast<int>( seed.rgb[channel] / seed.weight ) -
+                                  static_cast<int>( bin.rgb[channel] / bin.weight );
+                distance += delta * delta;
+            }
+            if( distance <= 48 * 48 ) {
+                group.weight += bin.weight;
+                for( int channel = 0; channel < 3; ++channel ) {
+                    group.rgb[channel] += bin.rgb[channel];
+                }
+            }
+        }
+        if( group.weight > dominant.weight ) {
+            dominant = group;
+        }
+    }
+    if( !dominant.weight ) {
+        return std::nullopt;
+    }
+    const float divisor = 255.f * dominant.weight;
+    return std::array<float, 3>{ dominant.rgb[0] / divisor, dominant.rgb[1] / divisor,
+                                 dominant.rgb[2] / divisor };
+}
+
 SDL_Texture *gpu_colour_atlas( SDL_Renderer *renderer )
 {
     if( !renderer || !renderer_owner || renderer_owner->get() != renderer ||
@@ -1666,13 +1876,12 @@ std::optional<uv_rect> lookup_gpu( const std::string &id )
     const float y = ( it->second / slots_per_row ) * slot_size;
     const float inset = ( id.compare( 0, 6, "$roof:" ) == 0 ||
                           id.compare( 0, 7, "$field:" ) == 0 ||
-                          id.compare( 0, 8, "$ground:" ) == 0 ) ? .5f : 2.5f;
+                          id.compare( 0, 8, "$ground:" ) == 0 ) ? .5f : material_inset;
     // GPU renderer texture coordinates are normalized; no GL binding scale.
     return uv_rect{ ( x + inset ) / atlas_size, ( y + inset ) / atlas_size,
                     ( x + slot_size - inset ) / atlas_size,
                     ( y + slot_size - inset ) / atlas_size };
 }
-
 
 bool gpu_rect_is_opaque( const uv_rect &uv )
 {
@@ -1927,6 +2136,7 @@ static furniture_uv furniture_surfaces( const std::string &id, unsigned part_ind
         furniture_uv result{ shell, shell, shell, shell };
         if( prop->panel_part >= 0 && part_index == static_cast<unsigned>( prop->panel_part ) ) {
             if( prop->shape == fp3d_furniture::kind::prop_pedestal ||
+                prop->shape == fp3d_furniture::kind::prop_stump ||
                 prop->shape == fp3d_furniture::kind::prop_hatch ) {
                 result.top = crop( prop->panel );
             } else {
@@ -2573,11 +2783,24 @@ furniture_uv rolling_trash_can_uv()
     return { crop( 13, 3, 15, 5 ), green, green, green };
 }
 
+std::optional<std::array<float, 3>> rolling_trash_can_color()
+{
+    if( selected ) {
+        if( auto tile = selected->find_tile_type_by_season( "f_recycle_bin", season ) ) {
+            const auto sprites = choose_sprites( tile->tile(), tile->id() );
+            return selected->vehicle_swatch( sprites.foreground >= 0 ?
+                                              sprites.foreground : sprites.background );
+        }
+    }
+    return std::nullopt;
+}
+
 void release()
 {
     ++material_revision;
     atlas.reset();
     clear_slots();
+    vehicle_colors.clear();
     selected.reset();
     renderer_owner = nullptr;
     failed = false;

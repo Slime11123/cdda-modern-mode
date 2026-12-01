@@ -37,6 +37,8 @@
 #include "weather.h"
 #include "worldfactory.h"
 #include "units.h"
+#include "veh_type.h"
+#include "vehicle.h"
 
 namespace fp3d_regression
 {
@@ -55,6 +57,7 @@ const char *feature_qa_path()
 }
 
 bool feature_qa_ready = false;
+bool vehicle_qa_ready = false;
 bool feature_qa_lights_off = false;
 std::vector<tripoint_abs_ms> feature_qa_lamps;
 bool movement_qa_enabled()
@@ -187,6 +190,275 @@ void setup_feature_qa()
         movement_qa_pack = fp3d_shaderpacks::selected();
     }
     SDL_LogInfo( SDL_LOG_CATEGORY_RENDER, "Iris feature QA isolated fixture ready, z=%d", start.z() );
+}
+
+void setup_vehicle_qa()
+{
+    if( !std::getenv( "CDDA_FP3D_VEHICLE_QA" ) || vehicle_qa_ready ||
+        !world_generator || !world_generator->active_world ||
+        world_generator->active_world->world_name != "Vehicle_Render_QA" ) {
+        return;
+    }
+    auto &you = get_avatar();
+    auto &here = get_map();
+    const auto start = you.pos_bub( here );
+    const bool cabins = std::getenv( "CDDA_FP3D_VEHICLE_QA_CABINS" );
+    const int radius = cabins ? 24 : 13;
+    if( !here.inbounds( start + tripoint_rel_ms( -radius, -radius, 0 ) ) ||
+        !here.inbounds( start + tripoint_rel_ms( radius, radius, 0 ) ) ) {
+        return;
+    }
+    g->clear_zombies();
+    you.cancel_activity();
+    you.clear_destination();
+    const auto road = ter_str_id( "t_pavement" ).id();
+    const auto air = ter_str_id( "t_open_air" ).id();
+    const auto empty = furn_str_id( "f_null" ).id();
+    for( int x = -radius; x <= radius; ++x ) {
+        for( int y = -radius; y <= radius; ++y ) {
+            const auto p = start + tripoint_rel_ms( x, y, 0 );
+            here.destroy_vehicle( p, true );
+            here.clear_fields( p );
+            here.i_clear( p );
+            here.remove_trap( p );
+            here.furn_set( p, empty );
+            here.ter_set( p, road );
+            for( int z = 1; p.z() + z <= OVERMAP_HEIGHT; ++z ) {
+                const auto above = p + tripoint_rel_ms( 0, 0, z );
+                here.furn_set( above, empty );
+                here.ter_set( above, air );
+            }
+        }
+    }
+    const auto parked = [&]( const char *id, int x, int y, int angle ) {
+        return here.add_vehicle( vproto_id( id ), start + tripoint_rel_ms( x, y, 0 ),
+                                 units::from_degrees( angle ), 100, 0 );
+    };
+    if( cabins ) {
+        const auto staged = [&]( const char *id, int x, int y ) {
+            vehicle *fixture = parked( id, x, y, 0 );
+            if( fixture ) {
+                for( int i = 0; i < fixture->part_count(); ++i ) {
+                    const auto &part = fixture->part( i );
+                    if( !part.is_fake && part.open ) {
+                        fixture->close( here, i );
+                    }
+                }
+            }
+            return fixture;
+        };
+        if( std::getenv( "CDDA_FP3D_VEHICLE_QA_INTERIOR" ) ) {
+            vehicle *coach = staged( "bus", 3, -2 );
+            if( !coach ) {
+                return;
+            }
+            for( int i = 0; i < coach->part_count(); ++i ) {
+                const auto &part = coach->part( i );
+                if( part.info().id.str() == "aisle" && part.mount.x() == -9 && part.mount.y() == 1 ) {
+                    here.board_vehicle( here.get_bub( coach->mount_to_tripoint_abs( part.mount ) ), &you );
+                    break;
+                }
+            }
+            if( !you.in_vehicle ) {
+                SDL_LogWarn( SDL_LOG_CATEGORY_RENDER, "Vehicle QA: could not board bus seat" );
+                return;
+            }
+            fp3d_compositor::restore_view_mode( "first_person" );
+        } else {
+            if( !staged( "hippie_van", -10, -12 ) || !staged( "cube_van", 0, -12 ) ||
+                !staged( "van_full-size", 12, -12 ) || !staged( "schoolbus", 1, -3 ) ||
+                !staged( "bus", 18, -3 ) || !staged( "van_motorhome", 5, 6 ) ||
+                !staged( "security_van", 22, 6 ) || !staged( "bus_tour", 4, 15 ) ||
+                !staged( "bus_prison", 19, 15 ) ) {
+                SDL_LogWarn( SDL_LOG_CATEGORY_RENDER, "Vehicle QA: could not place a cabin fixture" );
+                return;
+            }
+            vehicle *rv = staged( "rv", -10, 6 );
+            vehicle *cargo = staged( "cube_van_cheap", -12, 15 );
+            if( !rv || !cargo ) {
+                return;
+            }
+            for( int i = 0; i < rv->part_count(); ++i ) {
+                auto &part = rv->part( i );
+                if( !part.is_fake && !part.removed && part.info().id.str() == "roof" &&
+                    part.mount.x() <= -2 && part.mount.x() >= -4 ) {
+                    rv->remove_part( part );
+                }
+            }
+            for( int i = 0; i < cargo->part_count(); ++i ) {
+                const auto &part = cargo->part( i );
+                if( !part.is_fake && !part.open && part.info().id.str() == "door_shutter" ) {
+                    cargo->open( here, i );
+                }
+            }
+            for( int x = -radius; x <= radius; ++x ) {
+                for( int y = -radius; y <= radius; ++y ) {
+                    here.i_clear( start + tripoint_rel_ms( x, y, 0 ) );
+                }
+            }
+        }
+        here.build_map_cache( start.z() );
+        here.invalidate_visibility_cache();
+        g->invalidate_main_ui_adaptor();
+        vehicle_qa_ready = true;
+        return;
+    }
+    if( std::getenv( "CDDA_FP3D_VEHICLE_QA_CARTS" ) ) {
+        constexpr std::array<std::array<const char *, 5>, 5> carts{ {
+                { "shopping_cart", "grocery_cart", "laundry_cart", "luggage_cart", "rolling_trash_can" },
+                { "wheelchair", "wheelbarrow", "skateboard", "swivel_chair", "medical_cart" },
+                { "hospital_bed", "hospital_bed_small", "handjack", "engine_crane", "water_cart" },
+                { "welding_cart", "food_cart", "ice_cream_cart", "golf_cart", "golf_cart_4seat" },
+                { "cart_chassis", "cart_chassis_2", "cart_livestock_stall", "cart_animal_compartment", nullptr }
+            } };
+        for( std::size_t row = 0; row < carts.size(); ++row ) {
+            for( std::size_t column = 0; column < carts[row].size(); ++column ) {
+                const char *id = carts[row][column];
+                const int dx = row == 2 && column == 2 ? 1 : 0;
+                if( id && !parked( id, static_cast<int>( column ) * 5 - 10 + dx,
+                                   static_cast<int>( row ) * 5 - 10,
+                                   column % 2 == 0 ? 20 : 340 ) ) {
+                    SDL_LogWarn( SDL_LOG_CATEGORY_RENDER, "Vehicle QA: could not place %s", id );
+                    return;
+                }
+            }
+        }
+        vehicle *stripped = parked( "grocery_cart", 10, 10, 320 );
+        if( !stripped ) {
+            SDL_LogWarn( SDL_LOG_CATEGORY_RENDER, "Vehicle QA: could not place the stripped grocery cart" );
+            return;
+        }
+        for( int i = 0; i < stripped->part_count(); ++i ) {
+            auto &part = stripped->part( i );
+            if( part.info().id.str() == "cart_handle" ) {
+                stripped->remove_part( part );
+            } else if( part.info().id.str() == "basketlg" ) {
+                stripped->set_hp( part, 0, false );
+            }
+        }
+        // Removing the previous map vehicles can scatter parts onto tiles
+        // already visited by the initial cleanup.
+        for( int x = -radius; x <= radius; ++x ) {
+            for( int y = -radius; y <= radius; ++y ) {
+                here.i_clear( start + tripoint_rel_ms( x, y, 0 ) );
+            }
+        }
+        here.build_map_cache( start.z() );
+        here.invalidate_visibility_cache();
+        g->invalidate_main_ui_adaptor();
+        vehicle_qa_ready = true;
+        return;
+    }
+    if( std::getenv( "CDDA_FP3D_VEHICLE_QA_BIKES" ) ) {
+        constexpr std::array<std::array<const char *, 4>, 5> bikes{ {
+                { "bicycle", "bicycle_dirt", "bicycle_electric", "tandem" },
+                { "unicycle", "tricycle", "scooter", "scooter_electric" },
+                { "motorcycle", "motorcycle_chassis", "motorcycle_sidecart", nullptr },
+                { "motorcycle_cross", "motorcycle_enduro", "superbike", nullptr },
+                { "motorcycle_3wheel", "motorcycle_3wheel_super", "quad_bike", "quad_bike_chassis" }
+            } };
+        for( std::size_t row = 0; row < bikes.size(); ++row ) {
+            for( std::size_t column = 0; column < bikes[row].size(); ++column ) {
+                const char *id = bikes[row][column];
+                if( id && !parked( id, static_cast<int>( column ) * 6 - 9,
+                                   static_cast<int>( row ) * 5 - 10, 0 ) ) {
+                    SDL_LogWarn( SDL_LOG_CATEGORY_RENDER, "Vehicle QA: could not place %s", id );
+                    return;
+                }
+            }
+        }
+        here.build_map_cache( start.z() );
+        here.invalidate_visibility_cache();
+        g->invalidate_main_ui_adaptor();
+        vehicle_qa_ready = true;
+        return;
+    }
+    const bool pickup = std::getenv( "CDDA_FP3D_VEHICLE_QA_PICKUP" ) != nullptr;
+    vehicle *car = parked( pickup ? "pickup" : "car", 3, -2, 0 );
+    vehicle *wreck = parked( "car_mini", -4, 5, 180 );
+    if( !car || !wreck || !parked( "bicycle", 3, 4, 90 ) ||
+        !parked( "motorcycle", 6, 4, 0 ) || !parked( "motorcycle_3wheel", -5, -3, 45 ) ||
+        !parked( "scompact_tandem_electric_2wheel_hboard", -4, -8, 0 ) ||
+        !parked( "rolling_trash_can", 7, 0, 225 ) ) {
+        SDL_LogWarn( SDL_LOG_CATEGORY_RENDER, "Vehicle QA: could not place the native fixture" );
+        return;
+    }
+    for( vehicle *test : { car, wreck } ) {
+        for( int i = 0; i < test->part_count(); ++i ) {
+            if( test->part( i ).open && !test->part( i ).is_fake ) {
+                test->close( here, i );
+            }
+        }
+    }
+    if( pickup ) {
+        for( int i = 0; i < car->part_count(); ++i ) {
+            const auto &part = car->part( i );
+            if( !part.is_fake && part.mount.y() == -1 && part.info().id.str() == "door" ) {
+                car->open( here, i );
+                break;
+            }
+        }
+    }
+    bool opened = false;
+    bool broke_frame = false;
+    bool broke_glass = false;
+    std::optional<point_rel_ms> removed_roof;
+    for( int i = 0; i < wreck->part_count(); ++i ) {
+        auto &part = wreck->part( i );
+        if( part.is_fake || part.removed ) {
+            continue;
+        }
+        const auto id = part.info().id.str();
+        if( id == "door" && !opened ) {
+            wreck->open( here, i );
+            opened = true;
+        } else if( id == "frame" && part.mount.y() == 0 && !broke_frame ) {
+            wreck->set_hp( part, 0, false );
+            broke_frame = true;
+        } else if( id == "windshield" && !broke_glass ) {
+            wreck->set_hp( part, 0, false );
+            broke_glass = true;
+        } else if( id == "roof" && !removed_roof ) {
+            removed_roof = part.mount;
+            wreck->remove_part( part );
+        }
+    }
+    if( std::getenv( "CDDA_FP3D_VEHICLE_QA_REPAIR" ) ) {
+        for( int i = 0; i < wreck->part_count(); ++i ) {
+            auto &part = wreck->part( i );
+            if( part.is_fake || part.removed ) {
+                continue;
+            }
+            if( part.open ) {
+                wreck->close( here, i );
+            }
+            if( part.is_broken() ) {
+                wreck->set_hp( part, part.info().durability, false, 0 );
+            }
+        }
+        // Fit an alternate native panel on the restored mount to exercise
+        // a mixed roof after a real install, repair and close operation.
+        if( !removed_roof || wreck->install_part( here, *removed_roof, vpart_id( "hdroof" ) ) < 0 ) {
+            SDL_LogWarn( SDL_LOG_CATEGORY_RENDER, "Vehicle QA: replacement roof install failed" );
+            return;
+        }
+    }
+    if( std::getenv( "CDDA_FP3D_VEHICLE_QA_INTERIOR" ) ) {
+        for( int i = 0; i < car->part_count(); ++i ) {
+            if( car->part( i ).info().id.str() == "controls" ) {
+                here.board_vehicle( here.get_bub( car->mount_to_tripoint_abs( car->part( i ).mount ) ),
+                                    &you );
+                break;
+            }
+        }
+        fp3d_compositor::restore_view_mode( "first_person" );
+    }
+    here.build_map_cache( start.z() );
+    here.invalidate_visibility_cache();
+    g->invalidate_main_ui_adaptor();
+    vehicle_qa_ready = true;
+    SDL_LogInfo( SDL_LOG_CATEGORY_RENDER, "Vehicle QA ready: open=%d frame=%d glass=%d roof_removed=%d",
+                 opened, broke_frame, broke_glass, removed_roof.has_value() );
 }
 
 // Only the explicitly named disposable QA world can be modified.
@@ -463,6 +735,7 @@ void action_boundary()
     if( g && !g->new_game ) {
         setup_water_qa();
         setup_feature_qa();
+        setup_vehicle_qa();
         continue_movement_qa();
     }
     if( !world_ready && g && !g->new_game ) {
@@ -473,6 +746,11 @@ void action_boundary()
                                        << ", queued_steps=" << get_avatar().get_auto_move_route().size();
         }
     }
+}
+
+bool vehicle_fixture_ready()
+{
+    return vehicle_qa_ready;
 }
 
 const char *iris_feature_qa_directory()

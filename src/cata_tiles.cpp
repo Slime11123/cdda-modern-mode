@@ -289,6 +289,9 @@ void tileset::clear()
     night_tile_values.clear();
     overexposed_tile_values.clear();
     memory_tile_values.clear();
+#if defined(ENABLE_FP3D)
+    vehicle_swatches.clear();
+#endif
     duplicate_ids.clear();
     tile_ids.clear();
     for( std::unordered_map<std::string, season_tile_value> &m : tile_ids_by_season ) {
@@ -303,6 +306,33 @@ const tile_type *tileset::find_tile_type( const std::string &id ) const
     const auto iter = tile_ids.find( id );
     return iter != tile_ids.end() ? &iter->second : nullptr;
 }
+
+#if defined(ENABLE_FP3D)
+std::optional<std::array<float, 3>> tileset::vehicle_swatch( int index ) const
+{
+    return index >= 0 && static_cast<size_t>( index ) < vehicle_swatches.size() ?
+           vehicle_swatches[index] : std::nullopt;
+}
+
+void tileset::cache_vehicle_swatches( SDL_Surface &source, int first, int width, int height )
+{
+    const SDL_Surface_Ptr rgba( SDL_ConvertSurface( &source, SDL_PIXELFORMAT_RGBA32 ) );
+    if( !rgba || !SDL_LockSurface( rgba.get() ) ) {
+        return;
+    }
+    const int columns = rgba->w / width;
+    const int count = columns * ( rgba->h / height );
+    vehicle_swatches.resize( first + count );
+    const auto *pixels = static_cast<const Uint8 *>( rgba->pixels );
+    for( int i = 0; i < count; ++i ) {
+        const int x = i % columns * width;
+        const int y = i / columns * height;
+        vehicle_swatches[first + i] = fp3d_materials::sample_vehicle_paint(
+                                         pixels + y * rgba->pitch + x * 4, width, height, rgba->pitch );
+    }
+    SDL_UnlockSurface( rgba.get() );
+}
+#endif
 
 std::optional<tile_lookup_res>
 tileset::find_tile_type_by_season( const std::string &id, season_type season ) const
@@ -320,6 +350,20 @@ tileset::find_tile_type_by_season( const std::string &id, season_type season ) c
         return tile_lookup_res( iter->first, *res.default_tile );
     }
     debugmsg( "empty record found in `tile_ids_by_season` for key: %s", id );
+    return std::nullopt;
+}
+
+std::optional<tile_lookup_res> tileset::find_connected_tile( tile_lookup_res base,
+        int subtile, season_type season ) const
+{
+    if( base.tile().multitile && subtile >= 0 &&
+        subtile < static_cast<int>( multitile_keys.size() ) ) {
+        const auto &key = multitile_keys[subtile];
+        const auto &available = base.tile().available_subtiles;
+        if( std::find( available.begin(), available.end(), key ) != available.end() ) {
+            return find_tile_type_by_season( base.id() + "_" + key, season );
+        }
+    }
     return std::nullopt;
 }
 
@@ -642,6 +686,13 @@ void tileset_cache::loader::load_tileset( const cata_path &img_path, const bool 
 
     const int expected_tilecount = ( tile_atlas->w / sprite_width ) *
                                    ( tile_atlas->h / sprite_height );
+#if defined(ENABLE_FP3D)
+    // Keep a compact CPU swatch per native sprite, including unprefixed
+    // looks_like art. The source pixels are available here before GPU upload.
+    if( fp3d_compositor::requested() ) {
+        ts.cache_vehicle_swatches( *tile_atlas, offset, sprite_width, sprite_height );
+    }
+#endif
     extend_vector_by( ts.tile_values, expected_tilecount );
     extend_vector_by( ts.shadow_tile_values, expected_tilecount );
     extend_vector_by( ts.night_tile_values, expected_tilecount );

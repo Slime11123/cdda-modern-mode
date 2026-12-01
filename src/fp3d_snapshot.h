@@ -4,6 +4,7 @@
 
 #if defined(TILES) && defined(ENABLE_FP3D)
 #include <string>
+#include <string_view>
 #include <array>
 #include <optional>
 #include <utility>
@@ -93,6 +94,7 @@ std::vector<fp3d_furniture::part> fence_parts( const std::array<bool, 4> &neighb
         bool posts_only = false );
 // True when adjacent segments belong to one continuous real-world railing.
 bool fence_connects( const std::string &left, const std::string &right );
+bool is_connected_fence_prop( const std::string &id );
 // Ground exposed by the terrain definition when a road guardrail is removed.
 inline const char *guardrail_ground( const std::string &id )
 {
@@ -113,9 +115,19 @@ std::vector<fp3d_furniture::part> glass_barrier_parts( bool railing,
 // locked, closed and swung-open native states. Orientation is derived only
 // from already-visible neighbours, not hidden map data.
 bool is_chain_gate( const std::string &id );
+inline bool fence_gate_open( const std::string &id )
+{
+    return ( id.size() >= 2 && id.compare( id.size() - 2, 2, "_o" ) == 0 ) ||
+           id == "t_quietfarm_border_fence_open";
+}
 inline bool is_picket_gate( const std::string &id )
 {
     return id == "t_fencegate_c" || id == "t_fencegate_o";
+}
+inline bool is_wood_fence_gate( const std::string &id )
+{
+    return id == "t_privacy_fencegate_c" || id == "t_privacy_fencegate_o" ||
+           id == "t_splitrail_fencegate_c" || id == "t_splitrail_fencegate_o";
 }
 inline bool is_metal_gate( const std::string &id )
 {
@@ -152,10 +164,12 @@ struct cell {
     std::string terrain;
     int roof_connections = -1;
     int ground_connections = -1; // Natural ground: south/east/west/north bits.
+    std::pair<int, int> wood_wall_tile{ -1, 0 }; // Native subtile and rotation.
     terrain_kind kind = terrain_kind::floor;
     knowledge known = knowledge::visible;
     std::string vegetation;
     std::optional<fp3d_furniture::model> furniture;
+    unsigned furniture_turns = 0;
     std::string appliance;
     std::optional<stair_section> stairs;
     std::vector<ground_field> ground_fields;
@@ -195,6 +209,7 @@ struct cell {
 };
 
 enum class sprite_kind { monster, character, item, held_item, field };
+float fitted_monster_height( std::string_view id );
 
 struct sprite {
     tripoint_abs_ms position;
