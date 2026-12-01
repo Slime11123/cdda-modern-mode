@@ -763,6 +763,42 @@ class panel : public cataimgui::window
             ImGui::SetWindowFontScale( scale / ( parent ? parent->FontWindowScale : 1.f ) );
         }
 
+        ImVec2 inventory_popup_size( const std::vector<std::string> &text,
+                                    const std::vector<std::string> &buttons,
+                                    float min_width, float max_width,
+                                    float body_extra, float max_button_height ) const {
+            const ImGuiStyle &style = ImGui::GetStyle();
+            const ImVec2 screen = ImGui::GetMainViewport()->WorkSize;
+            const float width_limit = std::max( 1.f, std::min( max_width * scale, screen.x * .85f ) );
+            const float height_limit = std::max( 1.f, screen.y * .85f );
+            float natural_width = std::min( min_width * scale, width_limit );
+            const float padding = 2 * style.WindowPadding.x + style.ScrollbarSize + 2;
+            for( const std::string &line : text ) {
+                natural_width = std::max( natural_width, ImGui::CalcTextSize( line.c_str() ).x + padding );
+            }
+            for( const std::string &label : buttons ) {
+                natural_width = std::max( natural_width, ImGui::CalcTextSize( label.c_str() ).x +
+                                          2 * style.FramePadding.x + padding );
+            }
+            const float width = std::min( width_limit, natural_width );
+            const float wrap = std::max( 1.f, width - padding );
+            float height = ImGui::GetFrameHeight() + 2 * style.WindowPadding.y + body_extra;
+            for( const std::string &line : text ) {
+                height += ImGui::CalcTextSize( line.c_str(), nullptr, false, wrap ).y +
+                          style.ItemSpacing.y;
+            }
+            for( size_t i = 0; i < buttons.size(); ++i ) {
+                height += std::max( ImGui::GetFrameHeight(), max_button_height ) + style.ItemSpacing.y;
+            }
+            return ImVec2( std::ceil( width ), std::ceil( std::min( height, height_limit ) ) );
+        }
+
+        void place_inventory_popup( const ImVec2 &dimensions ) const {
+            ImGui::SetNextWindowSize( dimensions, ImGuiCond_Always );
+            ImGui::SetNextWindowPos( ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Appearing,
+                                     ImVec2( .5f, .5f ) );
+        }
+
         void pickup_source_buttons() {
             const float edge = 44.f * scale;
             const float stride = edge + ImGui::GetStyle().ItemSpacing.x;
@@ -2958,9 +2994,30 @@ class panel : public cataimgui::window
                 ImGui::OpenPopup( "使用物品" );
                 open_use = false;
             }
-            ImGui::SetNextWindowSizeConstraints( ImVec2( 0, 0 ), ImVec2( size.x * .85f, size.y * .85f ) );
-            ImGui::SetNextWindowSize( ImVec2( std::min( 620 * scale, size.x * .85f ), 0 ), ImGuiCond_Appearing );
-            if( ImGui::BeginPopupModal( "使用物品", nullptr, ImGuiWindowFlags_AlwaysAutoResize ) ) {
+            if( ImGui::IsPopupOpen( "使用物品" ) ) {
+                std::vector<std::string> text;
+                std::vector<std::string> buttons;
+                if( use_item ) {
+                    text.emplace_back( remove_color_tags( use_item->tname() ) );
+                    if( item_uses.empty() ) {
+                        text.emplace_back( "此物品没有可直接调用的用途。" );
+                    }
+                    for( const auto &option : item_uses ) {
+                        buttons.emplace_back( option.name );
+                        if( !option.description.empty() ) {
+                            text.emplace_back( remove_color_tags( option.description ) );
+                        }
+                    }
+                } else {
+                    text.emplace_back( "物品已失效或已移走。" );
+                }
+                const float extra = ImGui::GetFrameHeight() + 4 * ImGui::GetStyle().ItemSpacing.y + 4;
+                place_inventory_popup( inventory_popup_size( text, buttons, 220, 620, extra,
+                                       38 * scale ) );
+            }
+            if( ImGui::BeginPopupModal( "使用物品", nullptr,
+                                        ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoSavedSettings ) ) {
+                set_inventory_font_scale();
                 if( use_item ) {
                     ImGui::TextWrapped( "%s", remove_color_tags( use_item->tname() ).c_str() );
                     ImGui::Separator();
@@ -2993,10 +3050,16 @@ class panel : public cataimgui::window
                 details_open = true;
                 open_details = false;
             }
-            ImGui::SetNextWindowSize( ImVec2( std::min( 700 * scale, size.x * .85f ), size.y * .75f ),
-                                      ImGuiCond_Appearing );
-            if( ImGui::BeginPopupModal( "物品详情", &details_open ) ) {
-                ImGui::BeginChild( "属性", ImVec2( 0, -40 * scale ) );
+            if( ImGui::IsPopupOpen( "物品详情" ) ) {
+                const float extra = ImGui::GetFrameHeight() + 3 * ImGui::GetStyle().ItemSpacing.y + 4;
+                place_inventory_popup( inventory_popup_size( { details_text }, {}, 300, 700,
+                                       extra, 0 ) );
+            }
+            if( ImGui::BeginPopupModal( "物品详情", &details_open,
+                                        ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoSavedSettings ) ) {
+                set_inventory_font_scale();
+                ImGui::BeginChild( "属性", ImVec2( 0, -ImGui::GetFrameHeight() -
+                                  ImGui::GetStyle().ItemSpacing.y ) );
                 set_inventory_font_scale();
                 ImGui::TextWrapped( "%s", details_text.c_str() );
                 ImGui::EndChild();

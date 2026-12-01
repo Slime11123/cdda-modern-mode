@@ -916,10 +916,10 @@ bool upright_end_part( const silhouette &shape, const part_view &part )
 // panels follow each longitudinal row of real frame mounts, while long,
 // connected surfaces (hood, roof, tailgate) are emitted as a unit. No
 // pseudo-3D top-down sprite is used as an upright exterior wall.
-template<typename Box, typename Quad, typename Seam, typename Lamp>
+template<typename Box, typename Quad, typename Seam, typename Lamp, typename RoofMask>
 void emit_closed_silhouette( const vehicle_view &v, const shell_profile &profile,
                              const silhouette &shape, const Box &box,
-                             const Quad &quad, const Seam &draw_seam, const Lamp &lamp )
+                             const Quad &quad, const Seam &draw_seam, const Lamp &lamp, const RoofMask &roof_mask )
 {
     if( !shape.usable ) {
         return;
@@ -1228,6 +1228,7 @@ void emit_closed_silhouette( const vehicle_view &v, const shell_profile &profile
             roof_native_max_z = std::max( roof_native_max_z, mount.second );
         }
     }
+    roof_mask( true );
     for( const auto &[native_z, xs] : roof_columns ) {
         const auto bounds = [&]( int x ) {
             if( shape.roof_rise > 0.f ) {
@@ -1289,6 +1290,8 @@ void emit_closed_silhouette( const vehicle_view &v, const shell_profile &profile
         }
         roof_run( run_start, run_end, roof_paint );
     }
+
+    roof_mask( false );
 
     // For each cabin row, the upper greenhouse joins the shoulder line to
     // an inward-sloping roof edge. Glazed native sides remain open in the
@@ -2473,13 +2476,17 @@ gpu_vehicle_counts append_gpu_vehicle_geometry( const fp3d_snapshot::scene_snaps
             const auto panel_seam = [&]( const point3 &a, const point3 &b, const color3 &paint ) {
                 cabin_frame_beam( quad, a, b, .018f, paint );
             };
-            emit_closed_silhouette( v, profile, shape, emit, quad, panel_seam, lamp );
+            emit_closed_silhouette( v, profile, shape, emit, quad, panel_seam, lamp,
+            [&]( bool roof ) { sink.actor_roof_occluder( roof ); } );
             ++counts.connected_shells;
         }
         for( const auto &part : v.parts ) {
             if( part.kind == role::wheel || ( connected_shell && shell_covers( v, profile, shape, part ) ) ) {
                 continue;
             }
+            // Tag actual rendered roof surfaces, including surviving rails.
+            // A missing roof tile never produces a solid mask.
+            sink.actor_roof_occluder( part.kind == role::roof );
             const auto before = mesh.vertices.size();
             const float rise = shape.rise_at( part.mount_x );
             if( rise > 0.f && part.mount_x <= shape.roof_x_max &&
@@ -2611,6 +2618,7 @@ gpu_vehicle_counts append_gpu_vehicle_geometry( const fp3d_snapshot::scene_snaps
             }
             counts.modular_parts += mesh.vertices.size() != before;
         }
+        sink.actor_roof_occluder( false );
         const auto first_wheel_vertex = mesh.vertices.size();
         const auto cart_wheel = [&]( float x, float z, bool broken, float scale ) {
             fp3d_geometry::vehicle_wheel( sink, x, z, broken, true,

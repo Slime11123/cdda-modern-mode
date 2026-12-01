@@ -18,6 +18,7 @@ struct draw_range {
     std::optional<float> alpha_cutoff;
     bool unlit = false;
     bool highlighted = false;
+    bool actor_roof_occluder = false;
 };
 
 // Each draw range uses the same atlas but retains whether its original
@@ -33,6 +34,12 @@ class primitive_mesh_sink
         }
         void highlight( bool highlighted ) {
             highlighted_ = highlighted;
+        }
+        void actor_roof_occluder( bool value ) {
+            if( open_ ) {
+                throw std::logic_error( "FP3D roof mask state change inside primitive" );
+            }
+            actor_roof_occluder_ = value;
         }
         void texcoord( float u, float v ) {
             current_.uv = { u, v };
@@ -120,10 +127,12 @@ class primitive_mesh_sink
                 if( !ranges_.empty() && ranges_.back().textured == textured_ &&
                     ranges_.back().alpha_cutoff == alpha_cutoff_ && ranges_.back().unlit == unlit_ &&
                     ranges_.back().highlighted == highlighted_ &&
+                    ranges_.back().actor_roof_occluder == actor_roof_occluder_ &&
                     ranges_.back().first_index + ranges_.back().index_count == first_index ) {
                     ranges_.back().index_count += n;
                 } else {
-                    ranges_.push_back( { first_index, n, textured_, alpha_cutoff_, unlit_, highlighted_ } );
+                    ranges_.push_back( { first_index, n, textured_, alpha_cutoff_, unlit_, highlighted_,
+                                         actor_roof_occluder_ } );
                 }
             }
             open_ = false;
@@ -139,7 +148,8 @@ class primitive_mesh_sink
         std::optional<float> alpha_cutoff_;
         bool open_ = false;
         bool unlit_ = false;
-    bool highlighted_ = false;
+        bool highlighted_ = false;
+        bool actor_roof_occluder_ = false;
 };
 
 inline constexpr std::array<std::array<float, 2>, 3> landscape_tree_positions{ {

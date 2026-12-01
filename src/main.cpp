@@ -774,6 +774,10 @@ int main( int argc, const char *argv[] )
 #if defined(_WIN32) && defined(TILES) && defined(ENABLE_FP3D)
     if( !cli.menu_demo_worker_output.empty() ) {
         fp3d_menu::set_worker_user_gfx( cli.menu_demo_user_gfx );
+        // Only the isolated process uses the lighter native tile loading path.
+        _putenv_s( "CDDA_NATIVE_MENU_DEMO", "1" );
+        _putenv_s( "CDDA_NATIVE_MENU_GFX", cli.menu_demo_user_gfx.c_str() );
+        _putenv_s( "CDDA_NATIVE_MENU_TILESET", cli.menu_demo_tileset.c_str() );
         // No second gameplay window or audio device; software SDL still runs
         // the same original tile renderer in the isolated demo process.
         SDL_SetHintWithPriority( SDL_HINT_VIDEO_DRIVER, "dummy", SDL_HINT_OVERRIDE );

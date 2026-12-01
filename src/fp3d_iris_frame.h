@@ -53,6 +53,7 @@ struct frame_view {
     bool overhead;
     // Iris isEyeInWater uses 0 for air and 1 for water.
     int eye_in_water = 0;
+    bool camera_transition = false;
 
     std::array<double, 3> camera_position() const;
 };
@@ -94,7 +95,8 @@ class frame_history
         std::optional<frame_inputs> prepare( const fp3d_snapshot::scene_snapshot &scene,
                 const fp3d_camera::pose &camera, const fp3d_gpu_camera_math::matrix4 &clip_from_scene,
                 int width, int height, bool overhead, world_clock clock, std::uint64_t history_epoch,
-                std::array<int, 2> eye_brightness = {}, float lightning_flash = 0.f ) const;
+                std::array<int, 2> eye_brightness = {}, float lightning_flash = 0.f,
+                bool camera_transition = false ) const;
         // Commit only after presentation. The caller changes epoch when
         // replacing the pack, reloading the world, or discarding GPU history.
         void presented( const frame_inputs &frame );

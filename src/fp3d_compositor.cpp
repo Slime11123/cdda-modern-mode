@@ -109,6 +109,7 @@ struct gpu_view_state {
     unsigned contents_generation = 0;
     std::uint64_t submission = 0;
     feature_metrics iris_feature{};
+    bool camera_transition = false;
 };
 std::optional<fp3d_compositor::pickup_highlight> pickup_source_highlight;
 unsigned pickup_revision = 0;
@@ -929,6 +930,13 @@ void toggle_camera()
     const auto from = camera_pose( now );
     transition_origin = latest_scene ? latest_scene->origin : tripoint_abs_ms::zero;
     camera_transition.start( from, now );
+    // Discard an unsubmitted pose and invalidate the previous camera history
+    // even when a quick second F6 keeps the same visual overhead flag.
+    pending_gpu_view.reset();
+    gpu_world_qa_pending.reset();
+    if( gpu_live_world ) {
+        gpu_live_world->invalidate_iris_camera_history();
+    }
     transition_redraw_pending = true;
     overhead_view = !overhead_view;
     camera_drag.cancel();
@@ -1454,31 +1462,10 @@ const std::vector<fp3d_hud::data::message_entry> &target_details( std::string *i
             const avatar &you = get_avatar();
             const map &here = get_map();
             const auto tile = here.get_bub( target->position );
-            const auto choices = fp3d_interaction::context_2d_entries( tile, you, here, &*target );
-            std::vector<fp3d_hud::data::message_entry> hints;
-            hints.push_back( { string_format( _( "距离 %d 格" ), square_dist( target->position, you.pos_abs() ) ),
-                               c_light_gray } );
-            const auto key = []( const std::string &command, const std::string &profile ) {
-                const auto &bindings = inp_mngr.get_input_for_action( command, profile );
-                return bindings.empty() ? std::string{} :
-                       remove_color_tags( bindings.front().long_description() );
-            };
-            const std::string interact = key( "FP3D_INTERACT", tiled ? "MODERN_2D" : "FP3D" );
-            if( !choices.empty() && !interact.empty() ) {
-                if( const auto *primary = fp3d_interaction::default_context_entry( choices ) ) {
-                    hints.push_back( { interact + "  " + primary->label, c_yellow } );
-                }
-                hints.push_back( { "长按 " + interact + "  情境菜单", c_light_gray } );
-            }
-            const std::string secondary = key( action_ident( ACTION_SEC_SELECT ), "DEFAULTMODE" );
-            if( !choices.empty() && !secondary.empty() ) {
-                hints.push_back( { secondary + "  情境菜单", c_light_gray } );
-            }
-            const std::string highlight = key( "FP3D_HIGHLIGHT", tiled ? "MODERN_2D" : "FP3D" );
-            if( !highlight.empty() ) {
-                hints.push_back( { "按住 " + highlight + "  高亮附近目标", c_light_gray } );
-            }
-            lines.insert( lines.begin() + std::min<size_t>( 2, lines.size() ), hints.begin(), hints.end() );
+            // Keep target distance, not repeated key-binding instructions.
+            lines.insert( lines.begin() + std::min<size_t>( 2, lines.size() ),
+                          { string_format( _( "距离 %d 格" ), square_dist( target->position, you.pos_abs() ) ),
+                            c_light_gray } );
             const auto primary = fp3d_interaction::tile_target( tile, you, here );
             sprite = primary && primary->type == fp3d_targeting::kind::creature ? primary->id :
                      ( target->type == fp3d_targeting::kind::vehicle ? "vp_" : "" ) + target->id;
@@ -2284,7 +2271,7 @@ void gpu_world_qa_after_present( bool presented )
             const fp3d_gpu_world_qa::live_world::iris_frame_source iris_source{ *latest_scene,
                 pending_gpu_view->camera,
                 iris_ready ? fp3d_iris::read_world_clock( calendar::turn ) : fp3d_iris::world_clock{},
-                eye_brightness
+                eye_brightness, pending_gpu_view->camera_transition
             };
             const auto result = gpu_live_world->submit( *gpu_world_qa_pending, nullptr, &iris, &iris_source );
             if( result == fp3d_gpu::submission_result::submitted ) {
@@ -2630,6 +2617,112 @@ static void draw_map_overlays( const fp3d_camera::pose &overlay_camera,
     SDL_SetRenderClipRect( renderer, clipped ? &old_clip : nullptr );
 }
 
+ // Draw only known vertical transitions on the currently presented storey.
+ // Screen-space arrows remain readable at every orbit angle and shader setting.
+static void draw_vertical_markers( const fp3d_camera::pose &camera,
+                                   const tripoint_abs_ms &origin, const SDL_Rect &clip, float aspect )
+{
+    if( !latest_scene || latest_scene->origin != origin || clip.w <= 0 || clip.h <= 0 ||
+        aiming_input || construction_preview ) {
+        return;
+    }
+    struct vertical_marker {
+        tripoint_abs_ms position;
+        bool up;
+        bool down;
+    };
+    static std::vector<vertical_marker> markers;
+    static std::optional<unsigned> generation;
+    static tripoint_abs_ms marker_origin;
+    const auto &scene = *latest_scene;
+    if( generation != scene.render_generation || marker_origin != origin ) {
+        markers.clear();
+        generation = scene.render_generation;
+        marker_origin = origin;
+        for( const auto &tile : scene.cells ) {
+            if( tile.position.z() != origin.z() || tile.exterior_only ||
+                tile.known != fp3d_snapshot::knowledge::visible ) {
+                continue;
+            }
+            const bool up = tile.goes_up || tile.terrain == "t_gutter_downspout" ||
+                            tile.terrain == "t_vitrified_downspout";
+            const bool down = tile.goes_down || tile.terrain == "t_gutter_drop" ||
+                              tile.terrain == "t_vitrified_gutter_drop";
+            if( !( up || down ) ) {
+                continue;
+            }
+            // Do not put an interior marker over an intact opaque roof.
+            if( tile.ceiling_present && !tile.glass_ceiling && !tile.cutaway_ceiling &&
+                !( scene.camera_cutaway && fp3d_snapshot::cutaway_column( scene, tile ) ) ) {
+                continue;
+            }
+            markers.push_back( { tile.position, up, down } );
+        }
+    }
+    if( markers.empty() ) {
+        return;
+    }
+    SDL_Rect old_clip{};
+    SDL_GetRenderClipRect( renderer, &old_clip );
+    const bool clipped = SDL_RenderClipEnabled( renderer );
+    SDL_BlendMode old_blend = SDL_BLENDMODE_NONE;
+    SDL_GetRenderDrawBlendMode( renderer, &old_blend );
+    Uint8 r = 0, g = 0, b = 0, a = 0;
+    SDL_GetRenderDrawColor( renderer, &r, &g, &b, &a );
+    SDL_SetRenderClipRect( renderer, &clip );
+    SDL_SetRenderDrawBlendMode( renderer, SDL_BLENDMODE_BLEND );
+    const float bob = .12f * std::sin( static_cast<float>( SDL_GetTicks() % 1600 ) *
+                                      ( 6.2831853f / 1600.f ) );
+    for( const auto &marker : markers ) {
+        const auto d = marker.position - origin;
+        const auto projected = fp3d_camera::project( camera, aspect, d.x(), .85f + bob, d.y() );
+        if( !projected ) {
+            continue;
+        }
+        const auto &p = *projected;
+        const float x = clip.x + ( p[0] + 1.f ) * .5f * clip.w;
+        const float y = clip.y + ( 1.f - p[1] ) * .5f * clip.h;
+        if( x < clip.x || x >= clip.x + clip.w || y < clip.y || y >= clip.y + clip.h ) {
+            continue;
+        }
+        const float size = std::clamp( clip.w / ( 2.f * fp3d_camera::horizontal_tangent() *
+                                       std::max( p[2], .05f ) ) * .28f, 6.f, 16.f );
+        const auto arrow = [&]( float cx, bool up ) {
+            const float dir = up ? -1.f : 1.f;
+            const auto pt = []( float x, float y ) {
+                return SDL_Point{ static_cast<int>( std::lround( x ) ),
+                                  static_cast<int>( std::lround( y ) ) };
+            };
+            const std::array<SDL_Point, 3> head{
+                pt( cx - size * .55f, y ), pt( cx, y + dir * size * .65f ),
+                pt( cx + size * .55f, y )
+            };
+            const std::array<SDL_Point, 2> stem{
+                pt( cx, y + dir * size * .55f ), pt( cx, y - dir * size * .7f )
+            };
+            // Dark outline under the amber directional glyph, independent of light.
+            for( int dx = -1; dx <= 1; ++dx ) {
+                for( int dy = -1; dy <= 1; ++dy ) {
+                    auto h = head;
+                    auto t = stem;
+                    for( auto &v : h ) { v.x += dx; v.y += dy; }
+                    for( auto &v : t ) { v.x += dx; v.y += dy; }
+                    SDL_SetRenderDrawColor( renderer, 18, 16, 12, 230 );
+                    RenderLinesPixels( renderer, h.data(), static_cast<int>( h.size() ) );
+                    RenderLinesPixels( renderer, t.data(), static_cast<int>( t.size() ) );
+                }
+            }
+            SDL_SetRenderDrawColor( renderer, 245, 194, 68, 255 );
+            RenderLinesPixels( renderer, head.data(), static_cast<int>( head.size() ) );
+            RenderLinesPixels( renderer, stem.data(), static_cast<int>( stem.size() ) );
+        };
+        if( marker.up ) { arrow( x - ( marker.down ? size * .75f : 0.f ), true ); }
+        if( marker.down ) { arrow( x + ( marker.up ? size * .75f : 0.f ), false ); }
+    }
+    SDL_SetRenderDrawColor( renderer, r, g, b, a );
+    SDL_SetRenderDrawBlendMode( renderer, old_blend );
+    SDL_SetRenderClipRect( renderer, clipped ? &old_clip : nullptr );
+}
 // ---------------------------------------------------------------- aiming HUD
 // World-space aiming markers for the overhead view. Everything here is closed
 // except for one point and one stroke: the current aim tile gets four corner
@@ -3302,8 +3395,10 @@ void compose()
             texture_width = area[2];
             texture_height = area[3];
         }
-        const auto pose = camera_pose( SDL_GetTicks() );
-        const bool render_overhead = visual_overhead();
+        const auto now = SDL_GetTicks();
+        const auto pose = camera_pose( now );
+        const bool in_camera_transition = camera_transition.active( now );
+        const bool render_overhead = overhead_view || in_camera_transition;
         prepare_gpu_world( *latest_scene, pose, render_overhead,
                            preparation == fp3d_gpu::preparation_mode::reuse_materials );
         if( gpu_world_qa_pending ) {
@@ -3313,6 +3408,7 @@ void compose()
                 static_cast<float>( gpu_world_qa_pending->width ) / gpu_world_qa_pending->height,
                 overhead_pointer_reach(), desired_pickup_revision, contents_generation
             };
+            pending_gpu_view->camera_transition = in_camera_transition;
         }
     }
     SDL_Texture *native_view = gpu_live_world ? gpu_live_world->texture() :
@@ -3343,6 +3439,7 @@ void compose()
                 const SDL_Rect view_clip{ static_cast<int>( view.x ), static_cast<int>( view.y ),
                                           static_cast<int>( view.w ), static_cast<int>( view.h ) };
                 draw_map_overlays( frame->camera, frame->origin, view_clip, frame->aspect );
+                draw_vertical_markers( frame->camera, frame->origin, view_clip, frame->aspect );
                 if( aiming_input ) {
                     draw_aiming_markers( frame->camera, frame->origin, view_clip, frame->aspect );
                 }

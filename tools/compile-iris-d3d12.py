@@ -602,9 +602,26 @@ def lower_pack_source(source, stage, samplers, uniforms, attributes, native_wate
                 del mesh_uniforms["cata_iris_lightmap"]
                 prefix.append("vec2 cata_iris_lightmap;")
                 prefix.append("float cata_iris_tint_gain;")
-                initializers.insert(0, "    cata_iris_lightmap = 16.0 * vec2(cata_iris_terrain_light & 15u, "
-                                    "(cata_iris_terrain_light >> 4u) & 15u);")
-                initializers.insert(1, "    cata_iris_tint_gain = 1.0 + float(cata_iris_terrain_light >> 8u) / 4096.0;")
+                # Opaque wall cells have no propagated sky light. Use the
+                # adjacent air cell selected by the world-space face normal.
+                # Keep the ordinary terrain/entity light encoding unchanged.
+                initializers[0:0] = [
+                    "    uint cata_iris_sky = (cata_iris_terrain_light >> 4u) & 15u;",
+                    "    bool cata_iris_wall = (cata_iris_terrain_light & 0x80000000u) != 0u;",
+                    "    uint cata_iris_gain = cata_iris_terrain_light >> 8u;",
+                    "    if (cata_iris_wall) {",
+                    "        cata_iris_gain = (cata_iris_terrain_light & 0x10000000u) != 0u ? 4600u : 0u;",
+                    "        vec3 n = cata_iris_normal;",
+                    "        vec3 a = abs(n);",
+                    "        uint face = 5u;",
+                    "        if (a.y >= max(a.x, a.z)) { if (n.y > 0.0) face = 4u; }",
+                    "        else if (a.x >= a.z) face = n.x > 0.0 ? 0u : 1u;",
+                    "        else face = n.z > 0.0 ? 2u : 3u;",
+                    "        if (face < 5u) cata_iris_sky = max(cata_iris_sky, (cata_iris_terrain_light >> (8u + 4u * face)) & 15u);",
+                    "    }",
+                    "    cata_iris_lightmap = 16.0 * vec2(cata_iris_terrain_light & 15u, cata_iris_sky);",
+                    "    cata_iris_tint_gain = 1.0 + float(cata_iris_gain) / 4096.0;",
+                ]
             elif water_corner_lights:
                 del mesh_uniforms["cata_iris_lightmap"]
                 mesh_uniforms["cata_iris_water_lights"] = "uint"
@@ -1170,6 +1187,14 @@ def verified_cache_hit(output, metadata, key, stage, format_name):
         return False
 
 
+def bundled_tool(name):
+    """Use the private executable next to the packaged compiler, never a PATH search."""
+    runtime = Path(__file__).resolve().parent / "bin"
+    if (runtime / "glslangValidator.exe").is_file():
+        return str(runtime / (name + ".exe"))
+    return name
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path)
@@ -1211,11 +1236,11 @@ def main():
     parser.add_argument("--shadow-replay-output", type=Path,
                         help="write a companion compute stage when native shadow stores are active")
     parser.add_argument("--allow-empty-shadow-replay", action="store_true", help=argparse.SUPPRESS)
-    parser.add_argument("--glslang", default="glslangValidator")
-    parser.add_argument("--spirv-val", default="spirv-val")
-    parser.add_argument("--spirv-cross", default="spirv-cross")
+    parser.add_argument("--glslang", default=bundled_tool("glslangValidator"))
+    parser.add_argument("--spirv-val", default=bundled_tool("spirv-val"))
+    parser.add_argument("--spirv-cross", default=bundled_tool("spirv-cross"))
     parser.add_argument("--fxc", default="fxc")
-    parser.add_argument("--dxc", default="dxc")
+    parser.add_argument("--dxc", default=bundled_tool("dxc"))
     parser.add_argument("--format", choices=("dxbc", "dxil"), default="dxbc")
     parser.add_argument("--reflect", action="store_true",
                         help="write an Iris layout sidecar beside the compiled pack stage")

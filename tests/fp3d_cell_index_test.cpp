@@ -2313,6 +2313,41 @@ TEST_CASE( "fp3d_iris_reports_real_pack_compile_coverage", "[.][iris_pack_covera
     REQUIRE( choose( "off" ) );
 }
 
+TEST_CASE( "fp3d_iris_camera_transition_discards_screen_history", "[fp3d][iris_camera_transition]" )
+{
+    const fp3d_snapshot::scene_snapshot snapshot{};
+    const fp3d_camera::pose camera{};
+    const fp3d_gpu_camera_math::matrix4 clip{};
+    const fp3d_iris::world_clock clock{};
+    constexpr std::uint64_t epoch = 1;
+    // A transition can retain the same visual overhead flag for its entire
+    // duration. The first settled frame must not sample the transition's history.
+    fp3d_iris::frame_history camera_cut_history;
+    const auto stable = camera_cut_history.prepare( snapshot, camera, clip, 64, 1,
+                        true, clock, epoch );
+    REQUIRE( stable );
+    camera_cut_history.presented( *stable );
+    for( int step = 0; step < 3; ++step ) {
+        const auto moving = camera_cut_history.prepare( snapshot, camera, clip, 64, 1,
+                            true, clock, epoch, {}, 0.f, true );
+        REQUIRE( moving );
+        CHECK_FALSE( moving->previous );
+        CHECK( moving->frame_counter == 0 );
+        camera_cut_history.presented( *moving );
+    }
+    const auto settled = camera_cut_history.prepare( snapshot, camera, clip, 64, 1,
+                         true, clock, epoch );
+    REQUIRE( settled );
+    CHECK_FALSE( settled->previous );
+    camera_cut_history.presented( *settled );
+    const auto next = camera_cut_history.prepare( snapshot, camera, clip, 64, 1,
+                      true, clock, epoch );
+    REQUIRE( next );
+    CHECK( next->previous.has_value() );
+    CHECK( next->frame_counter == 1 );
+
+}
+
 TEST_CASE( "fp3d_iris_compiles_current_selection_in_background", "[.][iris_background_compile]" )
 {
     using namespace fp3d_shaderpacks;
@@ -3963,6 +3998,25 @@ TEST_CASE( "fp3d_shader_pack_glass_uses_neutral_native_blending",
     CHECK( vehicle_glass );
 }
 
+TEST_CASE( "fp3d_iris_wall_faces_receive_adjacent_sky_without_lighting_the_room",
+           "[fp3d][iris][iris_wall_face_light][nogame]" )
+{
+    using namespace fp3d_gpu_world_qa;
+    const tripoint_abs_ms wall( 64, 64, 0 );
+    const fp3d_iris::block_light_levels block{ { wall, 3 } };
+    const fp3d_iris::block_light_levels sky{
+        { wall + tripoint_rel_ms( 1, 0, 0 ), 15 },
+        { wall + tripoint_rel_ms( -1, 0, 0 ), 2 },
+        { wall + tripoint_rel_ms( 0, 1, 0 ), 10 },
+        { wall + tripoint_rel_ms::above, 12 }
+    };
+    const auto word = iris_wall_surface_lights( wall, block, sky, false );
+    CHECK( word == 0x8c0a2f03u );
+    CHECK( iris_wall_surface_lights( wall, block, sky, true ) == ( word | 0x10000000u ) );
+    CHECK( iris_light_at( wall, block, sky ) == 3 );
+    CHECK( iris_wall_surface_lights( wall, {}, {}, false ) == 0x80000000u );
+}
+
 TEST_CASE( "fp3d_iris_lights_cross_glass_panels_and_skylights", "[fp3d][iris][nogame]" )
 {
     using namespace fp3d_iris;
@@ -4061,6 +4115,45 @@ TEST_CASE( "fp3d_iris_routes_opaque_furniture_doors_walls_and_other_world_models
             CHECK( draw->shadow_caster == iris_caster::block );
         }
     }
+}
+
+TEST_CASE( "fp3d_vehicle_roof_mask_tracks_actual_roof_geometry", "[fp3d][actor_roof]" )
+{
+    using fp3d_vehicle::role;
+    fp3d_snapshot::scene_snapshot scene;
+    scene.origin = tripoint_abs_ms( 64, 64, 0 );
+    auto &vehicle = scene.vehicles.emplace_back();
+    vehicle.origin = scene.origin;
+    const auto add = [&]( role kind, const char *id, int x, bool broken = false ) {
+        auto &part = vehicle.parts.emplace_back();
+        part.kind = kind;
+        part.id = id;
+        part.mount_x = x;
+        part.native_position = scene.origin + tripoint_rel_ms( x, 0, 0 );
+        part.broken = broken;
+    };
+    add( role::frame, "frame", 0 );
+    add( role::roof, "roof", 0 );
+    add( role::frame, "frame", 2 );
+    add( role::roof, "roof", 2, true );
+    add( role::seat, "seat", 4 );
+    const auto check = [&]( bool has_roof ) {
+        fp3d_geometry::mesh mesh;
+        std::vector<fp3d_geometry::draw_range> ranges;
+        fp3d_vehicle::append_gpu_vehicle_geometry( scene, {}, {}, 640, 480, mesh, ranges );
+        CHECK( std::any_of( ranges.begin(), ranges.end(), []( const auto &range ) {
+            return range.actor_roof_occluder;
+        } ) == has_roof );
+        REQUIRE( std::any_of( ranges.begin(), ranges.end(), []( const auto &range ) {
+            return !range.actor_roof_occluder;
+        } ) );
+    };
+    check( true );
+    vehicle.parts.erase( std::remove_if( vehicle.parts.begin(), vehicle.parts.end(),
+    []( const auto &part ) {
+        return part.kind == role::roof;
+    } ), vehicle.parts.end() );
+    check( false );
 }
 
 TEST_CASE( "fp3d_steering_wheel_uses_lit_vehicle_geometry", "[fp3d][gpu_presentation][vehicle]" )

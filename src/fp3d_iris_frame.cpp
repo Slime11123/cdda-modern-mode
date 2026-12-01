@@ -154,7 +154,7 @@ std::array<double, 3> frame_view::camera_position() const
 std::optional<frame_inputs> frame_history::prepare( const fp3d_snapshot::scene_snapshot &scene,
         const fp3d_camera::pose &camera, const fp3d_gpu_camera_math::matrix4 &clip_from_scene,
         int width, int height, bool overhead, world_clock clock, std::uint64_t history_epoch,
-        std::array<int, 2> eye_brightness, float lightning_flash ) const
+        std::array<int, 2> eye_brightness, float lightning_flash, bool camera_transition ) const
 {
     if( width <= 0 || height <= 0 || !std::isfinite( camera.eye.x ) ||
         !std::isfinite( camera.eye.height ) || !std::isfinite( camera.eye.y ) ||
@@ -165,10 +165,14 @@ std::optional<frame_inputs> frame_history::prepare( const fp3d_snapshot::scene_s
     const frame_view view{
         clip_from_scene, { scene.origin.x(), scene.origin.y(), scene.origin.z() },
         { camera.eye.x, camera.eye.height, camera.eye.y }, width, height, overhead,
-        !overhead && scene.player_underwater ? 1 : 0
+        !overhead && scene.player_underwater ? 1 : 0, camera_transition
     };
     std::optional<frame_view> previous;
-    if( last_view_ && last_epoch_ == history_epoch && last_view_->width == width &&
+    // F6 moves the eye and switches the visible geometry mask over multiple
+    // frames. Do not reproject a transition frame, including into the first
+    // settled frame. Ordinary movement and underwater exposure remain temporal.
+    if( !camera_transition && last_view_ && !last_view_->camera_transition &&
+        last_epoch_ == history_epoch && last_view_->width == width &&
         last_view_->height == height && last_view_->overhead == overhead ) {
         const auto eye = view.camera_position();
         const auto last_eye = last_view_->camera_position();

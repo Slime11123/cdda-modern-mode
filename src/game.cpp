@@ -808,8 +808,18 @@ void game::setup()
 
         load_core_data();
     }
+#if defined(TILES) && defined(ENABLE_FP3D)
+    if( std::getenv( "CDDA_NATIVE_MENU_DEMO" ) ) {
+        fp3d_menu::timeline_mark( "demo_core_data_done" );
+    }
+#endif
     world_generator->get_mod_manager().check_mods_list( world_generator->active_world );
     load_world_modfiles();
+#if defined(TILES) && defined(ENABLE_FP3D)
+    if( std::getenv( "CDDA_NATIVE_MENU_DEMO" ) ) {
+        fp3d_menu::timeline_mark( "demo_mod_finalize_done" );
+    }
+#endif
     // Panel manager needs JSON data to be loaded before init
     panel_manager::get_manager().init();
 
@@ -3248,7 +3258,9 @@ bool game::load( const std::string &world )
     try {
         world_generator->set_active_world( wptr );
         g->setup();
-        g->load( wptr->world_saves.front() );
+        if( !g->load( wptr->world_saves.front() ) ) {
+            return false;
+        }
     } catch( const std::exception &err ) {
         debugmsg( "cannot load world '%s': %s", world, err.what() );
         return false;
@@ -3560,6 +3572,11 @@ void game::load_world_modfiles()
     // of mods in the correct order.
     load_packs( _( "Loading files" ), mods );
 
+#if defined(TILES) && defined(ENABLE_FP3D)
+    if( std::getenv( "CDDA_NATIVE_MENU_DEMO" ) ) {
+        fp3d_menu::timeline_mark( "demo_packs_loaded" );
+    }
+#endif
     // Load additional mods from that world-specific folder
     load_mod_data_from_dir( PATH_INFO::world_base_save_path() / "mods", "custom" );
     load_mod_interaction_data_from_dir( PATH_INFO::world_base_save_path() / "mods" /

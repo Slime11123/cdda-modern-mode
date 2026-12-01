@@ -73,6 +73,42 @@ TEST_CASE( "fp3d_stair_wheel_uses_terrain_flags_and_requires_standing_on_stairs"
                       target.position ) != scene.interactable.end() );
 }
 
+TEST_CASE( "modern_context_vertical_entries_cover_stairs_and_downspouts",
+           "[fp3d][context_2d][stairs]" )
+{
+    clear_avatar();
+    clear_map();
+    clear_npcs();
+    set_time_to_day();
+    avatar &you = get_avatar();
+    map &here = get_map();
+    you.setpos( here, tripoint_bub_ms( 65, 65, 0 ) );
+    const auto p = you.pos_bub( here );
+    for( const auto &id : { "t_stairs_up", "t_stairs_down", "t_gutter_downspout",
+                            "t_gutter_drop", "t_floor" } ) {
+        here.ter_set( p, ter_str_id( id ) );
+        fp3d_snapshot::prepare_view( you, here );
+        const auto choices = fp3d_interaction::context_2d_entries( p, you, here );
+        const std::string terrain = id;
+        const bool up = terrain == "t_stairs_up" || terrain == "t_gutter_downspout";
+        const bool down = terrain == "t_stairs_down" || terrain == "t_gutter_drop";
+        for( const auto action : { ACTION_MOVE_UP, ACTION_MOVE_DOWN } ) {
+            const auto it = std::find_if( choices.begin(), choices.end(), [&]( const auto &entry ) {
+                return entry.action == action;
+            } );
+            const bool expected = action == ACTION_MOVE_UP ? up : down;
+            CHECK( ( it != choices.end() ) == expected );
+            if( expected && it != choices.end() ) {
+                REQUIRE( it->enabled );
+                const auto intent = fp3d_interaction::resolve_2d_choice( *it, p, you, here );
+                REQUIRE( intent );
+                CHECK( intent->action == action );
+                CHECK_FALSE( intent->position );
+                CHECK( you.pos_bub( here ) == p );
+            }
+        }
+    }
+}
 TEST_CASE( "fp3d_stair_requests_use_native_vertical_movement", "[fp3d][interaction][stairs]" )
 {
     clear_avatar();

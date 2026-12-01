@@ -74,7 +74,28 @@ class scene_target
             return true;
         }
 
+        // A separate attachment keeps ordinary world depth, reflections and
+        // the pack's original depthtex intact while drawing overhead actors.
+        SDL_GPUTexture *actor_depth() {
+            if( !actor_depth_ && device_ && width_ && height_ ) {
+                SDL_GPUTextureCreateInfo info{};
+                info.type = SDL_GPU_TEXTURETYPE_2D;
+                info.format = depth_format();
+                info.usage = SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET;
+                info.width = width_;
+                info.height = height_;
+                info.layer_count_or_depth = 1;
+                info.num_levels = 1;
+                actor_depth_ = SDL_CreateGPUTexture( device_, &info );
+            }
+            return actor_depth_;
+        }
+
         void reset() {
+            if( actor_depth_ ) {
+                SDL_ReleaseGPUTexture( device_, actor_depth_ );
+                actor_depth_ = nullptr;
+            }
             if( depth_ ) {
                 SDL_ReleaseGPUTexture( device_, depth_ );
             }
@@ -123,6 +144,7 @@ class scene_target
         SDL_Texture *color_ = nullptr; // owned SDL wrapper
         SDL_GPUTexture *native_ = nullptr; // borrowed from color_
         SDL_GPUTexture *depth_ = nullptr; // owned GPU texture
+        SDL_GPUTexture *actor_depth_ = nullptr; // roof/actor presentation only
         bool sampleable_depth_ = false;
         Uint32 width_ = 0;
         Uint32 height_ = 0;

@@ -597,7 +597,9 @@ bool menu_try_shared_frame()
     menu_shm_last_seq = before;
     report.seq_stable = true;
     report.uploaded = true;
-    menu_readiness.accept_frame( report, fp3d_menu::now_ms() );
+    if( menu_readiness.accept_frame( report, fp3d_menu::now_ms() ) ) {
+        fp3d_menu::timeline_mark( "backdrop_ready" );
+    }
     return true;
 }
 void menu_detach_shared_frame()
@@ -651,7 +653,9 @@ void menu_load_next_frame()
             report.height = image->h;
             report.seq_stable = true;
             report.uploaded = true;
-            menu_readiness.accept_frame( report, fp3d_menu::now_ms() );
+            if( menu_readiness.accept_frame( report, fp3d_menu::now_ms() ) ) {
+                fp3d_menu::timeline_mark( "backdrop_ready" );
+            }
             // Completed frames can be discarded to bound disk use during
             // arbitrarily long sequential vanilla-world demonstrations. The
             // occasional sweep also clears frames a missed read left behind,
