@@ -2,7 +2,7 @@
 
 **让《大灾变：浩劫余生》（CDDA）拥有第一人称 3D 画面与现代化操作。**
 
-> **AI 生成项目声明：** 本项目由 OpenAI GPT 生成并协助开发，基于 CDDA 官方 **0.I-1（Ito-1）** 源码独立开发。项目为**非官方衍生版本**，不代表 OpenAI 或 CDDA 官方。
+> **AI 生成项目声明：** 本项目由 OpenAI GPT 生成并协助开发，基于 CDDA 官方 **0.I-1（Ito-1）** 源码独立开发。项目性质：**社区独立衍生项目**。
 
 [English](README.md) · [**下载 Windows 游戏**](https://github.com/Slime11123/cdda-modern-mode/releases) · [提交问题反馈](https://github.com/Slime11123/cdda-modern-mode/issues) · [开发状态](docs/DEVELOPMENT_STATUS.md)
 
@@ -39,16 +39,16 @@
 - **画面修复：** 墙体、家具与门的表面光照，远景地块接缝、F6 天空历史帧、角色光影及车顶遮挡。
 - **杂项：** 主菜单动态背景、加载流程、菜单及 2D 上下爬交互优化。
 
-跳过 Alpha 0.6.1。详见 [Alpha 0.6.2 完整更新日志](docs/RELEASE_NOTES_alpha0.6.2.md)。实验性预发行版，尚不保证所有光影包和显卡完整兼容。
+跳过 Alpha 0.6.1。详见 [Alpha 0.6.2 完整更新日志](docs/RELEASE_NOTES_alpha0.6.2.md)。当前为 Alpha 实验性版本，光影和显卡兼容性持续优化。
 
 ## Windows x64 下载与安装
 
-1. 前往 [GitHub Releases 下载页面](https://github.com/Slime11123/cdda-modern-mode/releases)，选择最新版带 **Windows-x64** 名称的 ZIP。GitHub 自动生成的 **Source code** 压缩包不是可直接游玩的游戏。
+1. 前往 [GitHub Releases 下载页面](https://github.com/Slime11123/cdda-modern-mode/releases)，选择最新版带 **Windows-x64** 名称的 ZIP。
 2. 将 ZIP **完整解压**到可写入的新文件夹，保留全部 DLL 以及 `data/`、`gfx/`、`lang/`、`config/` 目录。
-3. **直接双击 `cataclysm-tiles.exe`**，无需 CMD、第二个启动器或特殊环境变量。
+3. **直接双击 `cataclysm-tiles.exe`**，即可启动游戏。
 4. 按 **F5**（2D 中也可按 F6）更改 2D/3D、控制方式、HUD 和光影质量。3D 世界中 **F6** 切换第一人称与上帝视角。升级前备份旧版 `user/` 存档与设置。
 
-全新安装会采用更清楚的 Windows 3D 字体大小；已有玩家自行保存的字体、终端尺寸和缩放设置不会被强制清除。
+全新安装会采用更清楚的 Windows 3D 字体大小；已有玩家的字体、终端尺寸和缩放设置将保留。
 
 ## 默认操作
 
@@ -67,11 +67,11 @@
 
 所有重要行动仍遵循原版 CDDA 的行动点、技能和规则；复杂操作可能沿用原版对话框。
 
-## 推荐第三方资源（本项目均不提供）
+## 推荐第三方资源
 
-**Photon 光影包 v1.4 — 本地开发测试版本，推荐搭配使用（`photon_v1.4.zip`）：** [Photon 官方 Modrinth 下载](https://modrinth.com/shader/photon-shader/versions) · [作者 GitHub 仓库](https://github.com/sixthsurge/photon)。玩家可自行把下载的 ZIP 放入 `shaderpacks/`，在 F5 光影设置扫描选择。**本仓库及发行包不提供、不捆绑、不重新分发 Photon。** 当前源码正在开发 Cataclysm Iris 光影适配层，尚不保证完整兼容 Minecraft Iris/OptiFine 多阶段渲染；旧发行版采用 Photon 风格视觉适配。
+**Photon 光影包 v1.4 — 本地开发测试版本，推荐搭配使用（`photon_v1.4.zip`）：** [Photon 官方 Modrinth 下载](https://modrinth.com/shader/photon-shader/versions) · [作者 GitHub 仓库](https://github.com/sixthsurge/photon)。玩家可自行把下载的 ZIP 放入 `shaderpacks/`，在 F5 光影设置扫描选择。Cataclysm Iris 负责光影包适配，多阶段渲染兼容性持续开发。
 
-**UndeadPeople（不死人）图块包 — 推荐搭配使用：** [维护者 GitHub 仓库](https://github.com/Xenikos/UndeadPeopleTileset)。请自行下载安装到 `gfx/` 并在游戏选项中选择。**本项目不提供、不捆绑、不重新分发不死人图块包。** 不同图块版本可能存在兼容问题。
+**UndeadPeople（不死人）图块包 — 推荐搭配使用：** [维护者 GitHub 仓库](https://github.com/Xenikos/UndeadPeopleTileset)。请自行下载安装到 `gfx/` 并在游戏选项中选择。
 
 所有第三方素材均归原作者所有，请遵守其授权与署名要求。
 
@@ -87,4 +87,4 @@ CDDA 原始项目与贡献者见 [CleverRaven/Cataclysm-DDA](https://github.com/
 
 ---
 
-**CDDA Modern Mode 是非官方的玩家／开发者项目，而非 CDDA 或 OpenAI 官方游戏。**
+**CDDA Modern Mode — 社区独立开发项目。**
