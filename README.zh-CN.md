@@ -69,7 +69,7 @@
 
 ## 推荐第三方资源（本项目均不提供）
 
-**Photon 光影包 — 推荐搭配使用：** [Photon 官方 Modrinth 下载](https://modrinth.com/shader/photon-shader/versions) · [作者 GitHub 仓库](https://github.com/sixthsurge/photon)。玩家可自行把下载的 ZIP 放入 `shaderpacks/`，在 F5 光影设置扫描选择。**本仓库及发行包不提供、不捆绑、不重新分发 Photon。** 当前源码正在开发 Cataclysm Iris 光影适配层，尚不保证完整兼容 Minecraft Iris/OptiFine 多阶段渲染；旧发行版采用 Photon 风格视觉适配。
+**Photon 光影包 v1.4 — 本地开发测试版本，推荐搭配使用（`photon_v1.4.zip`）：** [Photon 官方 Modrinth 下载](https://modrinth.com/shader/photon-shader/versions) · [作者 GitHub 仓库](https://github.com/sixthsurge/photon)。玩家可自行把下载的 ZIP 放入 `shaderpacks/`，在 F5 光影设置扫描选择。**本仓库及发行包不提供、不捆绑、不重新分发 Photon。** 当前源码正在开发 Cataclysm Iris 光影适配层，尚不保证完整兼容 Minecraft Iris/OptiFine 多阶段渲染；旧发行版采用 Photon 风格视觉适配。
 
 **UndeadPeople（不死人）图块包 — 推荐搭配使用：** [维护者 GitHub 仓库](https://github.com/Xenikos/UndeadPeopleTileset)。请自行下载安装到 `gfx/` 并在游戏选项中选择。**本项目不提供、不捆绑、不重新分发不死人图块包。** 不同图块版本可能存在兼容问题。
 
