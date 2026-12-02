@@ -2,7 +2,7 @@
 
 **An experimental first-person 3D and modern controls experience for Cataclysm: Dark Days Ahead.**
 
-> **AI-generated development:** This project was generated and developed with OpenAI GPT. It is an **unofficial** project based on CDDA **0.I-1 (Ito-1)**, not a release from OpenAI or the CDDA maintainers.
+> **AI-generated development:** This project was generated and developed with OpenAI GPT. It is an **independent community project** based on CDDA **0.I-1 (Ito-1)**.
 
 [简体中文](README.zh-CN.md) · [**Download for Windows**](https://github.com/Slime11123/cdda-modern-mode/releases) · [Report an issue](https://github.com/Slime11123/cdda-modern-mode/issues) · [Development notes](docs/DEVELOPMENT_STATUS.md)
 
@@ -39,16 +39,16 @@ Explore CDDA's world in a first-person 3D perspective, or switch back to classic
 - **Rendering fixes:** directional surface skylight, distant atlas seams, F6 camera history, actor lighting and vehicle roof occlusion.
 - **Other changes:** live title background loading, menus and 2D vertical movement interactions.
 
-Alpha 0.6.1 is skipped. Read the [full Alpha 0.6.2 release notes](docs/RELEASE_NOTES_alpha0.6.2.md). Experimental pre-release; complete shaderpack and hardware compatibility is not guaranteed.
+Alpha 0.6.1 is skipped. Read the [full Alpha 0.6.2 release notes](docs/RELEASE_NOTES_alpha0.6.2.md). Experimental pre-release; shaderpack and hardware compatibility are under active development.
 
 ## Download and install (Windows x64)
 
-1. Open [GitHub Releases](https://github.com/Slime11123/cdda-modern-mode/releases) and download the newest **Windows-x64 ZIP**. GitHub's automatic **Source code** ZIP is not a playable game package.
+1. Open [GitHub Releases](https://github.com/Slime11123/cdda-modern-mode/releases) and download the newest **Windows-x64 ZIP**.
 2. **Extract the complete ZIP** to a new writable folder. Keep the included DLLs and `data/`, `gfx/`, `lang/` and `config/` directories together.
-3. **Double-click `cataclysm-tiles.exe`**. It is the only game EXE; no CMD, second launcher or special environment variables are needed.
+3. **Double-click `cataclysm-tiles.exe`**.
 4. Press **F5** (or **F6** in 2D) to change 2D/3D, graphics, controls and HUD. In the 3D world **F6** switches between first person and the 3D god view (overhead). Back up your `user/` saves and settings before upgrading.
 
-A fresh install uses a larger, readable Windows 3D UI. Your already-saved font, terminal-size and scaling preferences are not forcibly reset.
+A fresh install uses a larger, readable Windows 3D UI. Existing font, terminal-size and scaling preferences are preserved.
 
 ## Controls
 
@@ -67,13 +67,13 @@ A fresh install uses a larger, readable Windows 3D UI. Your already-saved font, 
 
 Game logic and many complex actions still use native CDDA validation and menus. Key bindings may be customized.
 
-## Optional visuals — downloads not included
+## Recommended visual resources
 
-**Photon Shaders v1.4 (recommended; locally tested version, `photon_v1.4.zip`):** [Download from the author's Modrinth page](https://modrinth.com/shader/photon-shader/versions) · [Photon source](https://github.com/sixthsurge/photon). You can put a separately downloaded shader ZIP in `shaderpacks/` and select it using the F5 shaderpack settings. **This project does not provide or redistribute Photon.** The current source develops Cataclysm Iris for shaderpack adaptation; full Minecraft Iris/OptiFine multi-pass compatibility is not guaranteed. Older releases use Photon-style visual adaptation.
+**Photon Shaders v1.4 (recommended; locally tested version, `photon_v1.4.zip`):** [Download from the author's Modrinth page](https://modrinth.com/shader/photon-shader/versions) · [Photon source](https://github.com/sixthsurge/photon). You can put a separately downloaded shader ZIP in `shaderpacks/` and select it using the F5 shaderpack settings. Cataclysm Iris adapts shaderpacks, with multi-pass rendering compatibility under active development.
 
-**UndeadPeople tileset (recommended for detailed sprite artwork):** [Xenikos/UndeadPeopleTileset](https://github.com/Xenikos/UndeadPeopleTileset). Install it separately under `gfx/` and select it in the game's graphics options. **This project does not include or redistribute UndeadPeople.** Compatibility varies with tileset versions.
+**UndeadPeople tileset (recommended for detailed sprite artwork):** [Xenikos/UndeadPeopleTileset](https://github.com/Xenikos/UndeadPeopleTileset). Install it separately under `gfx/` and select it in the game's graphics options. Compatibility varies with tileset versions.
 
-Third-party authors retain their own rights and license conditions. Neither Photon nor UndeadPeople is in the downloadable game ZIP.
+Third-party authors retain their own rights and license conditions. Download these resources separately from their authors.
 
 ## Status, development and licenses
 
@@ -87,4 +87,4 @@ CDDA is developed by its original community: [CleverRaven/Cataclysm-DDA](https:/
 
 ---
 
-**CDDA Modern Mode is a fan/development project — not an official CDDA or OpenAI game.**
+**CDDA Modern Mode — an independent community development project.**
