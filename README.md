@@ -32,6 +32,15 @@ Explore CDDA's world in a first-person 3D perspective, or switch back to classic
 
 *Actual development screenshots supplied by the developer. Graphics and performance depend on settings and hardware.*
 
+## Latest source development (2026-12-03)
+
+- **Three 3D views:** first-person, overhead and third-person, cycled with F6.
+- **VRM player models:** load models from `playermodels/`, with model selection, skeletal animation, expressions and caching. Bundled animation assets cover idle, walking, running, crouching, crouch walking and death.
+- **Advanced distance rendering:** ongoing development of Horizons and Cataclysm Iris integration.
+- **Controls and graphics:** updates to aiming, shooting, camera controls, vehicle interaction, shader materials and rendering.
+
+These are current main-branch development updates. Windows game downloads are available in Releases.
+
 ## What's new — Alpha 0.6.2
 
 - **Cataclysm Iris:** private compiler runtime bundled with the game; no separate Python or compiler setup. Use the existing F5 shaderpack settings.
@@ -46,7 +55,7 @@ Alpha 0.6.1 is skipped. Read the [full Alpha 0.6.2 release notes](docs/RELEASE_N
 1. Open [GitHub Releases](https://github.com/Slime11123/cdda-modern-mode/releases) and download the newest **Windows-x64 ZIP**.
 2. **Extract the complete ZIP** to a new writable folder. Keep the included DLLs and `data/`, `gfx/`, `lang/` and `config/` directories together.
 3. **Double-click `cataclysm-tiles.exe`**.
-4. Press **F5** (or **F6** in 2D) to change 2D/3D, graphics, controls and HUD. In the 3D world **F6** switches between first person and the 3D god view (overhead). Back up your `user/` saves and settings before upgrading.
+4. Press **F5** (or **F6** in 2D) to change 2D/3D, graphics, controls and HUD. In the 3D world **F6** switches camera views. Back up your `user/` saves and settings before upgrading.
 
 A fresh install uses a larger, readable Windows 3D UI. Existing font, terminal-size and scaling preferences are preserved.
 
@@ -61,7 +70,7 @@ A fresh install uses a larger, readable Windows 3D UI. Existing font, terminal-s
 | **Tab** | Open or close the integrated survival menu |
 | **Z (3D)** | Crouch |
 | **F5** | Unified display and control settings |
-| **F6 (3D world)** | Switch between first person and the god view (overhead); **2D keeps F6 as settings** |
+| **F6 (3D world)** | Switch 3D camera views; **F6 opens settings in 2D** |
 | **Wheel / middle drag (god view)** | Zoom the overhead camera / turn its azimuth around the player |
 | **Right click (god view)** | Open the same dropdown the modern 2D mode uses on the tile under the cursor |
 
