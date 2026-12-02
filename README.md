@@ -69,7 +69,7 @@ Game logic and many complex actions still use native CDDA validation and menus. 
 
 ## Optional visuals — downloads not included
 
-**Photon Shaders (recommended for lighting and atmosphere):** [Download from the author's Modrinth page](https://modrinth.com/shader/photon-shader/versions) · [Photon source](https://github.com/sixthsurge/photon). You can put a separately downloaded shader ZIP in `shaderpacks/` and select it using the F5 shaderpack settings. **This project does not provide or redistribute Photon.** The current source develops Cataclysm Iris for shaderpack adaptation; full Minecraft Iris/OptiFine multi-pass compatibility is not guaranteed. Older releases use Photon-style visual adaptation.
+**Photon Shaders v1.4 (recommended; locally tested version, `photon_v1.4.zip`):** [Download from the author's Modrinth page](https://modrinth.com/shader/photon-shader/versions) · [Photon source](https://github.com/sixthsurge/photon). You can put a separately downloaded shader ZIP in `shaderpacks/` and select it using the F5 shaderpack settings. **This project does not provide or redistribute Photon.** The current source develops Cataclysm Iris for shaderpack adaptation; full Minecraft Iris/OptiFine multi-pass compatibility is not guaranteed. Older releases use Photon-style visual adaptation.
 
 **UndeadPeople tileset (recommended for detailed sprite artwork):** [Xenikos/UndeadPeopleTileset](https://github.com/Xenikos/UndeadPeopleTileset). Install it separately under `gfx/` and select it in the game's graphics options. **This project does not include or redistribute UndeadPeople.** Compatibility varies with tileset versions.
 
