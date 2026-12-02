@@ -114,6 +114,17 @@ struct pack_compilation {
     std::string error;
 };
 
+struct distant_horizons_programs {
+    bool terrain = false;
+    bool water = false;
+    bool shadow = false;
+    bool macro = false;
+    bool invalid = false;
+};
+
+distant_horizons_programs inspect_distant_horizons( const pack_source &pack,
+        property_macros options );
+
 // Options are resolved once per selection. Expand each job's stages on demand
 // so active compiler jobs do not retain all expanded sources at once.
 pack_compilation prepare_pack_compilation( const pack_source &pack, const property_macros &options );

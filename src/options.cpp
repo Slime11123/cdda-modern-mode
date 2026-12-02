@@ -2144,6 +2144,29 @@ void options_manager::add_options_interface()
         { { "auto", to_translation( "跟随模式" ) },
           { "classic", to_translation( "原版侧栏" ) },
           { "hud", to_translation( "3D HUD" ) } }, "auto" );
+        add( "FP3D_LANDSCAPE", page_id, to_translation( "开启远景" ),
+             to_translation( "渲染 3D 近景之外的地表和建筑轮廓。" ), true );
+        add( "FP3D_LANDSCAPE_DETAIL", page_id, to_translation( "远景模式" ),
+             to_translation( "选择原有远景或 Cataclysm Horizons。" ),
+        { { "legacy", to_translation( "旧版远景" ) },
+          { "advanced", to_translation( "高级远景" ) } }, "legacy" );
+        add( "FP3D_HORIZONS_DISTANCE", page_id, to_translation( "高级远景距离" ),
+             to_translation( "Cataclysm Horizons 的覆盖范围，以地图格为单位。" ),
+        { { 256, no_translation( "256" ) }, { 512, no_translation( "512" ) },
+          { 1024, no_translation( "1024" ) }, { 2048, no_translation( "2048" ) },
+          { 4096, no_translation( "4096" ) } }, 1024, 1024 );
+        add( "FP3D_HORIZONS_QUALITY", page_id, to_translation( "高级远景质量" ),
+             to_translation( "调整各级远景保留细节的距离。" ),
+        { { 1, to_translation( "低" ) }, { 2, to_translation( "中" ) },
+          { 3, to_translation( "高" ) } }, 2, 2 );
+        add( "FP3D_HORIZONS_LOAD", page_id, to_translation( "高级远景生成负载" ),
+             to_translation( "控制每帧允许用于提取远景数据的预算。" ),
+        { { 1, to_translation( "低负载" ) }, { 2, to_translation( "平衡" ) },
+          { 3, to_translation( "高性能" ) } }, 2, 2 );
+        add( "FP3D_HORIZONS_CACHE", page_id, to_translation( "持久化远景缓存" ),
+             to_translation( "在用户缓存目录保存高级远景数据。" ), true );
+        add( "FP3D_HORIZONS_DH", page_id, to_translation( "自动联动 Iris 原生 DH 程序" ),
+             to_translation( "高级远景下尝试编译并运行当前光影包提供的 DH 着色器。" ), true );
         std::vector<int_and_option> hud_sizes;
         for( int percent = 25; percent <= 200; percent += 25 ) {
             hud_sizes.emplace_back( percent, no_translation( std::to_string( percent ) + "%" ) );
@@ -2161,6 +2184,19 @@ void options_manager::add_options_interface()
         add( "FP3D_NPC_SCALE", page_id, to_translation( "3D NPC 大小 (%)" ),
              to_translation( "3D 视角中 NPC 及其他人形角色贴图的显示比例，50%～130%，默认 80%。与怪物大小分开调整，以脚底为缩放锚点，不影响实际游戏规则。" ),
              50, 130, 80 );
+        add( "FP3D_PLAYER_VRM", page_id, to_translation( "玩家 VRM 模型" ),
+             to_translation( "选择 playermodels 中的 VRM 文件。使用相对路径，留空时显示原版人物贴图。" ),
+             "", 1024 );
+        add( "FP3D_PLAYER_VRM_SCALE", page_id, to_translation( "玩家模型大小 (%)" ),
+             to_translation( "以脚底为锚点缩放 3D 玩家模型。" ), 50, 150, 100 );
+        add( "FP3D_PLAYER_VRM_BLINK", page_id, to_translation( "玩家模型自动眨眼" ),
+             to_translation( "使用 VRM 自带的眨眼表情。" ), true );
+        add( "FP3D_PLAYER_VRM_GAZE", page_id, to_translation( "玩家模型眼球跟随" ),
+             to_translation( "使用模型自带的 LookAt 跟随观察方向。" ), true );
+        add( "FP3D_PLAYER_VRM_SPRINGS", page_id, to_translation( "玩家模型辅助骨骼物理" ),
+             to_translation( "模拟头发、衣物及饰品的摆动。" ), true );
+        add( "FP3D_PLAYER_VRM_OUTLINE", page_id, to_translation( "玩家模型描边" ),
+             to_translation( "使用 MToon 材质自带的轮廓线。" ), true );
 #endif
         add( "SIDEBAR_POSITION", page_id, to_translation( "Sidebar position" ),
              to_translation( "Switch between sidebar on the left or on the right side.  Requires restart." ),

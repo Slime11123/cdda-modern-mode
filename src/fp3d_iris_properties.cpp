@@ -795,5 +795,31 @@ pack_compilation prepare_pack_compilation( const pack_source &pack, const proper
     }
     return result;
 }
+
+distant_horizons_programs inspect_distant_horizons( const pack_source &pack,
+        property_macros options )
+{
+    distant_horizons_programs result;
+    options.insert_or_assign( "DISTANT_HORIZONS", "1" );
+    const auto plan = prepare_pack_compilation( pack, options );
+    if( !plan.error.empty() ) {
+        result.invalid = true;
+        return result;
+    }
+    for( const auto &job : plan.programs ) {
+        bool *available = job.name == "dh_terrain" ? &result.terrain :
+                          job.name == "dh_water" ? &result.water :
+                          job.name == "dh_shadow" ? &result.shadow : nullptr;
+        if( available ) {
+            *available = job.error.empty() && job.stages.size() == 2 &&
+                         job.stages.count( shader_stage::vertex ) && job.stages.count( shader_stage::fragment );
+            result.invalid |= !*available;
+        }
+    }
+    result.macro = std::any_of( pack.text.files.begin(), pack.text.files.end(), []( const auto &file ) {
+        return file.second.find( "DISTANT_HORIZONS" ) != std::string::npos;
+    } );
+    return result;
+}
 } // namespace fp3d_iris
 #endif

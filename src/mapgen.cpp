@@ -1114,6 +1114,14 @@ class mapgen_basic_container
                 mapgen_function_ptr.obj->finalize_parameters();
             }
         }
+        const mapgen_function_json *unique_json_definition() const {
+            const auto first = weights_.begin();
+            if( !mapgens_to_recalc_.empty() || first == weights_.end() ||
+                std::next( first ) != weights_.end() ) {
+                return nullptr;
+            }
+            return dynamic_cast<const mapgen_function_json *>( first->obj.get() );
+        }
         void check_consistency() const {
             for( const auto &mapgen_function_ptr : weights_ ) {
                 mapgen_function_ptr.obj->check();
@@ -2232,6 +2240,10 @@ class mapgen_value
 
         Id get( const mapgendata &dat ) const {
             return source_->get( dat );
+        }
+        const Id *literal() const {
+            const auto *source = dynamic_cast<const id_source *>( source_.get() );
+            return source ? &source->id : nullptr;
         }
         std::vector<StringId> all_possible_results( const mapgen_parameters &params ) const {
             return source_->all_possible_results( params );
@@ -8880,6 +8892,74 @@ int register_mapgen_function( const std::string &key )
 bool has_mapgen_for( const std::string &key )
 {
     return oter_mapgen.has( key );
+}
+
+bool jmapgen_objects::preview_terrain( std::vector<ter_id> &terrain ) const
+{
+    for( const auto &[place, object] : objects ) {
+        const auto phase = object->phase();
+        if( phase == mapgen_phase::nested_mapgen || phase == mapgen_phase::transform ||
+            phase == mapgen_phase::removal || dynamic_cast<const jmapgen_make_rubble *>( object.get() ) ) {
+            return false;
+        }
+        if( phase != mapgen_phase::terrain ) {
+            continue;
+        }
+        const auto *symbol = dynamic_cast<const jmapgen_terrain *>( object.get() );
+        const auto *literal = symbol ? symbol->id.literal() : nullptr;
+        if( !literal || place.x.val != place.x.valmax || place.y.val != place.y.valmax ||
+            place.z.val != 0 || place.z.valmax != 0 || place.repeat.val != 1 ||
+            place.repeat.valmax != 1 || place.x.val < 0 || place.y.val < 0 ||
+            place.x.val >= mapgensize.x() || place.y.val >= mapgensize.y() ) {
+            return false;
+        }
+        if( *literal != ter_id() ) {
+            terrain[place.y.val * mapgensize.x() + place.x.val] = *literal;
+        }
+    }
+    return true;
+}
+
+std::vector<ter_id> mapgen_function_json::preview_terrain( const oter_t &oter ) const
+{
+    if( !is_ready || predecessor_mapgen != oter_id() || expects_predecessor() ||
+        !setmap_points.empty() || rotation.val != rotation.valmax ||
+        mapgensize.x() != SEEX * 2 || mapgensize.y() != SEEY * 2 ) {
+        return {};
+    }
+    const ter_id *fill = fill_ter ? fill_ter->literal() : nullptr;
+    if( fill_ter && !fill ) {
+        return {};
+    }
+    const auto area = mapgensize.x() * mapgensize.y();
+    std::vector<ter_id> terrain( area, fill ? *fill : ter_id() );
+    if( !objects.preview_terrain( terrain ) ||
+        std::find( terrain.begin(), terrain.end(), ter_id() ) != terrain.end() ) {
+        return {};
+    }
+    const int turns = ( rotation.val + ( oter.is_rotatable() || oter.is_linear() ?
+                                        oter.get_rotation() : 0 ) ) % 4;
+    if( !turns ) {
+        return terrain;
+    }
+    std::vector<ter_id> rotated( area );
+    for( int y = 0; y < mapgensize.y(); ++y ) {
+        for( int x = 0; x < mapgensize.x(); ++x ) {
+            const auto dest = point( x, y ).rotate( ( turns + 4 ) % 4, mapgensize.raw() );
+            rotated[dest.y * mapgensize.x() + dest.x] = terrain[y * mapgensize.x() + x];
+        }
+    }
+    return rotated;
+}
+
+std::vector<ter_id> mapgen_terrain_preview( const oter_t &terrain )
+{
+    if( const auto *container = oter_mapgen.find( terrain.get_mapgen_id() ) ) {
+        if( const auto *definition = container->unique_json_definition() ) {
+            return definition->preview_terrain( terrain );
+        }
+    }
+    return {};
 }
 
 bool has_update_mapgen_for( const update_mapgen_id &key )

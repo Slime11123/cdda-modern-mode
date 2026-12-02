@@ -183,6 +183,8 @@ class overmapbuffer
          * Returns ot_null if the point is not in any existing overmap.
          */
         const oter_id &ter_existing( const tripoint_abs_omt &p );
+        // Rendering-only lookup. It neither loads nor creates an overmap.
+        const overmap *find_loaded( const point_abs_om &p ) const;
         void ter_set( const tripoint_abs_omt &p, const oter_id &id );
         std::optional<mapgen_arguments> *mapgen_args( const tripoint_abs_omt & );
         std::string *join_used_at( const std::pair<tripoint_abs_omt, cube_direction> & );

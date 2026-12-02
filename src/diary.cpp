@@ -604,9 +604,9 @@ std::string diary::get_head_text()
     return "";
 }
 
-void diary::death_entry()
+void diary::death_entry( bool prompt )
 {
-    bool lasttime = query_yn( _( "Open diary for the last time?" ) );
+    bool lasttime = prompt && query_yn( _( "Open diary for the last time?" ) );
     if( lasttime ) {
         show_diary_ui( this );
     }

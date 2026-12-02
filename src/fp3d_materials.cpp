@@ -1,4 +1,5 @@
 #include "fp3d_materials.h"
+#include "fp3d_horizons.h"
 
 #if defined(TILES) && defined(ENABLE_FP3D)
 #include <algorithm>
@@ -49,6 +50,7 @@ std::unordered_map<std::string, unsigned> slots;
 // Colour-atlas insertion order is the authoritative 64x64 slot order.
 std::vector<std::string> slot_keys;
 std::bitset<max_slots> opaque_slots;
+std::bitset<max_slots> painted_slots;
 std::unordered_map<unsigned, sprite_alpha_mask> sprite_alpha_masks;
 std::unordered_map<unsigned, float> fitted_sprite_aspects;
 std::size_t auxiliary_cursor = 0;
@@ -109,6 +111,7 @@ void clear_slots()
     slots.clear();
     slot_keys.clear();
     opaque_slots.reset();
+    painted_slots.reset();
     sprite_alpha_masks.clear();
     fitted_sprite_aspects.clear();
     auxiliary_cursor = 0;
@@ -820,7 +823,7 @@ std::vector<field_frame_source> field_frame_sources( const fp3d_snapshot::sprite
     std::vector<field_frame_source> frames;
     if( tile->animated ) {
         for( const auto &frame : layer ) {
-            if( !frame.obj.empty() && frame.obj.front() >= 0 ) {
+            if( !frame.obj.empty() && frame.obj.front() >= 0 && frame.weight > 0 ) {
                 frames.push_back( { key + ":" + std::to_string( frames.size() ),
                                     frame.obj.front(), frame.weight } );
             }
@@ -1025,7 +1028,8 @@ struct material_cell_equal {
 
 void prepare( const fp3d_snapshot::scene_snapshot &scene, const fp3d_snapshot::cell *preview,
               const fp3d_snapshot::sprite *pickup_item, bool iris_glass, bool iris_opaque,
-              bool iris_water_bed )
+              bool iris_water_bed,
+              const std::vector<std::shared_ptr<const fp3d_horizons::region>> &horizons )
 {
     if( !selected || !renderer_owner || !*renderer_owner || failed ) {
         return;
@@ -1259,7 +1263,21 @@ void prepare( const fp3d_snapshot::scene_snapshot &scene, const fp3d_snapshot::c
             const std::string key = vehicle_key( part );
             using fp3d_vehicle::role;
             if( part.kind == role::roof || part.kind == role::door || part.kind == role::body ||
-                part.kind == role::frame || part.kind == role::cargo || part.id == "tank_small" ||
+                part.kind == role::frame || part.kind == role::cargo || part.kind == role::armor ||
+                part.id.find( "rotor" ) != std::string::npos ||
+                part.id.find( "engine_turbine_" ) == 0 ||
+                part.id.find( "rail_wheel" ) == 0 || part.id == "spring_plate" ||
+                part.id == "boat_board" || part.id == "metal_boat_hull" ||
+                part.id == "plastic_boat_hull" || part.id == "carbonfiber_boat_hull" ||
+                part.id == "inflatable_section" || part.id == "inflatable_airbag" ||
+                part.id == "hand_paddles" || part.id == "folding_seat" ||
+                part.id == "roller_drum" || part.id == "forklift_fork" ||
+                part.id == "counterweight" || part.id == "crane_medium" ||
+                part.id == "rockwheel" || part.id == "vehicle_scoop" ||
+                part.id == "tank_small" || part.id == "wheel_wood" || part.id == "wheel_wood_b" ||
+                part.id == "seat_wood" || part.id == "wooden_aisle" ||
+                part.id == "plow" || part.id.find( "reaper" ) == 0 ||
+                part.id.find( "seed_drill" ) == 0 || part.id == "yoke_harness" ||
                 part.id == "tank_medium" || part.id.find( "wheel_mount" ) == 0 ) {
                 auto [color, inserted] = vehicle_colors.try_emplace( key );
                 if( inserted ) {
@@ -1406,6 +1424,20 @@ void prepare( const fp3d_snapshot::scene_snapshot &scene, const fp3d_snapshot::c
             add( "$plant:t_tree", nullptr );
             if( pending.size() > before ) {
                 pending.back().plant = true;
+            }
+        }
+    }
+    for( const auto &region : horizons ) {
+        for( const auto &patch : region->patches ) {
+            if( !patch.material.empty() ) {
+                const auto before = pending.size();
+                add( patch.material, nullptr );
+                if( pending.size() > before && patch.material == "$plant:t_tree" ) {
+                    pending.back().plant = true;
+                }
+            }
+            if( !patch.roof.empty() ) {
+                add( patch.roof, nullptr );
             }
         }
     }
@@ -1747,6 +1779,7 @@ void prepare( const fp3d_snapshot::scene_snapshot &scene, const fp3d_snapshot::c
             sprite_alpha_masks.erase( index );
         }
         opaque_slots.set( index, opaque );
+        painted_slots.set( index, painted );
         slots.emplace( id, index );
         slot_keys.push_back( id );
     }
@@ -1881,6 +1914,12 @@ std::optional<uv_rect> lookup_gpu( const std::string &id )
     return uv_rect{ ( x + inset ) / atlas_size, ( y + inset ) / atlas_size,
                     ( x + slot_size - inset ) / atlas_size,
                     ( y + slot_size - inset ) / atlas_size };
+}
+
+std::optional<uv_rect> lookup_horizons_gpu( const std::string &id )
+{
+    const auto slot = slots.find( id );
+    return slot != slots.end() && painted_slots[slot->second] ? lookup_gpu( id ) : std::nullopt;
 }
 
 bool gpu_rect_is_opaque( const uv_rect &uv )

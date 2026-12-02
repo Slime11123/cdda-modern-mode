@@ -329,6 +329,10 @@ TEST_CASE( "fp3d_iris_indirect_runs_preserve_draw_boundaries", "[fp3d][iris]" )
     CHECK( stage.indexed_run_end( 4, stage.draws.size() ) == 6 );
     CHECK( stage.indexed_run_end( 6, stage.draws.size() ) == 7 );
     CHECK( stage.indexed_run_end( 7, stage.draws.size() ) == 8 );
+    stage.draw_textures[2].emplace( 0, SDL_GPUTextureSamplerBinding{} );
+    CHECK( stage.indexed_run_end( 0, stage.draws.size() ) == 2 );
+    CHECK( stage.indexed_run_end( 2, stage.draws.size() ) == 3 );
+    stage.draw_textures.clear();
     stage.draws[1].use_tangents = true;
     CHECK( stage.indexed_run_end( 0, 2 ) == 1 );
 }
@@ -773,7 +777,11 @@ static void capture_iris_sky_motion( SDL_GPUDevice *device, const fp3d_iris::sce
         const auto frame = history.prepare( scene, pose, *clip, width, height, false, clock,
                                            compiled.revision, { 0, 240 } );
         REQUIRE( frame );
-        CHECK( frame->frame_counter == static_cast<int>( index ) );
+        if( !frame->previous ) {
+            CHECK( frame->frame_counter == 0 );
+        } else {
+            CHECK( frame->frame_counter > 0 );
+        }
         auto values = iris_scene_uniforms( *frame, camera.near_clip, camera.far_clip );
         values.merge( iris_shadow_uniforms( fp3d_gpu_camera_math::sun_shadow_clip_from_world(
                          { .65f, .35f, .67f }, {}, 96.f, graph.shadow_resolution() ), pose.eye ) );
@@ -851,7 +859,7 @@ static void capture_iris_sky_motion( SDL_GPUDevice *device, const fp3d_iris::sce
         REQUIRE( graph.record( command, *gpu.target, slots[index % 2], ( index + 1 ) / 30.f,
                                std::move( values ), { atlas.get(), { gpu.target->color_format(), 1, 1 } },
                                empty, {}, {}, empty, empty, index ? &slots[( index - 1 ) % 2] : nullptr,
-                               !fresh_motion || index < warmup, observe ) );
+                               frame->previous.has_value() && ( !fresh_motion || index < warmup ), observe ) );
         history.presented( *frame );
         const bool save = index >= warmup;
         if( save ) {
@@ -2348,6 +2356,49 @@ TEST_CASE( "fp3d_iris_camera_transition_discards_screen_history", "[fp3d][iris_c
 
 }
 
+TEST_CASE( "fp3d_iris_fast_camera_rotation_invalidates_screen_history",
+           "[fp3d][iris_camera_transition]" )
+{
+    fp3d_snapshot::scene_snapshot scene;
+    fp3d_iris::frame_history history;
+    fp3d_camera::pose camera{};
+    const auto prepare = [&]() {
+        return history.prepare( scene, camera, {}, 1920, 1080, false, {}, 1 );
+    };
+    camera.yaw = 358.f;
+    const auto first = prepare();
+    REQUIRE( first );
+    history.presented( *first );
+    camera.yaw = 2.f;
+    const auto wrap = prepare();
+    REQUIRE( wrap );
+    CHECK( wrap->previous.has_value() );
+    history.presented( *wrap );
+    camera.yaw = 32.f;
+    const auto rapid = prepare();
+    REQUIRE( rapid );
+    CHECK_FALSE( rapid->previous );
+    CHECK( rapid->frame_counter == 0 );
+    history.presented( *rapid );
+    camera.pitch = -20.f;
+    const auto vertical = prepare();
+    REQUIRE( vertical );
+    CHECK_FALSE( vertical->previous );
+    history.presented( *vertical );
+    camera.yaw = 34.f;
+    camera.pitch = -21.f;
+    const auto recovered = prepare();
+    REQUIRE( recovered );
+    CHECK( recovered->previous.has_value() );
+    CHECK( recovered->frame_counter == 1 );
+    history.presented( *recovered );
+    camera.yaw = 43.f;
+    camera.pitch = -30.f;
+    const auto combined = prepare();
+    REQUIRE( combined );
+    CHECK_FALSE( combined->previous );
+}
+
 TEST_CASE( "fp3d_iris_compiles_current_selection_in_background", "[.][iris_background_compile]" )
 {
     using namespace fp3d_shaderpacks;
@@ -3725,20 +3776,70 @@ TEST_CASE( "fp3d_status_badges_form_a_column_in_both_3d_views",
     REQUIRE( native );
     REQUIRE( iris );
     if( overhead ) {
-        CHECK( native->batches.size() > native->blend_end );
-        CHECK( iris->opaque_batches == native->opaque_batches + 1 );
-        const auto &player = iris->batches[iris->opaque_batches - 1];
-        CHECK( player.shadow_caster == fp3d_gpu_world_qa::iris_caster::entity );
-        CHECK( player.iris_model_id == 123 );
+        const auto iris_opaque_end = iris->batches.begin() + iris->opaque_batches;
+        const auto player = std::find_if( iris->batches.begin(), iris_opaque_end, []( const auto &draw ) {
+            return draw.iris_model_id == 123;
+        } );
+        REQUIRE( player != iris_opaque_end );
+        CHECK( player->shadow_caster == fp3d_gpu_world_qa::iris_caster::entity );
         fp3d_gpu_world_qa::assign_iris_terrain_lights( *iris, scene.origin,
                 { { actor.position, 3 } }, { { actor.position, 7 } } );
-        CHECK( iris->iris_terrain_lights[0].at( player.first_instance ) == 0x73u );
+        CHECK( iris->iris_terrain_lights[0].at( player->first_instance ) == 0x73u );
         // Player status icons stay in the overlay pass.
-        const auto &icons = iris->batches.at( iris->blend_end );
-        CHECK( icons.instance_count == 2 );
-        CHECK_FALSE( icons.iris_model_id );
+        REQUIRE( iris->badge_end == iris->opaque_batches + 1 );
+        CHECK( iris_opaque_end->instance_count == 2 );
+        CHECK_FALSE( iris_opaque_end->iris_model_id );
+
+        const auto vrm = fp3d_gpu_world_qa::prepare( scene, view, overhead, 512, 512, false, false,
+                         false, false, nullptr, nullptr, nullptr, false, nullptr, nullptr, 1.f,
+                         nullptr, nullptr, nullptr, nullptr, false, false, nullptr, true );
+        REQUIRE( vrm );
+        REQUIRE( vrm->vrm_player_position );
+        CHECK( *vrm->vrm_player_position == fp3d_vrm::vec3{ 0.f, 0.f, -4.f } );
+        CHECK( vrm->sprite_count == 0 );
+        CHECK( vrm->priority_actors.empty() );
+        CHECK( vrm->badge_count == native->badge_count );
+        CHECK( vrm->badge_count == 2 );
+
+        // Presentation-only avatar movement: native sprite, Iris caster and badges
+        // follow the same fractional position, without moving the logical tile.
+        const fp3d_camera::offset travel{ -.35f, .2f };
+        const auto shifted = fp3d_gpu_world_qa::prepare( scene, view, true, 512, 512,
+                             false, false, false, false, nullptr, nullptr, nullptr, false,
+                             nullptr, nullptr, 1.f, nullptr, &entities, nullptr, nullptr,
+                             false, false, nullptr, false, false, false, travel );
+        REQUIRE( shifted );
+        const auto shifted_end = shifted->batches.begin() + shifted->opaque_batches;
+        const auto shifted_player = std::find_if( shifted->batches.begin(), shifted_end,
+        []( const auto &draw ) { return draw.iris_model_id == 123; } );
+        REQUIRE( shifted_player != shifted_end );
+        const auto &body = shifted->instances[shifted_player->first_instance].offset;
+        CHECK( body[0] == Approx( travel.x ) );
+        CHECK( body[2] == Approx( -4.f + travel.y ) );
+        REQUIRE( shifted->priority_actors.size() == 1 );
+        const auto &replay = shifted->instances[shifted->priority_actors.front().first_instance].offset;
+        CHECK( replay[0] == Approx( body[0] ) );
+        CHECK( replay[2] == Approx( body[2] ) );
+        REQUIRE( shifted->readable_actors.size() == 1 );
+        const auto &readable = shifted->instances[shifted->readable_actors.front().first_instance];
+        CHECK( readable.offset[0] == Approx( body[0] ) );
+        CHECK( readable.offset[2] == Approx( body[2] ) );
+        CHECK( readable.offset[3] == fp3d_gpu::unlit_cutout( .5f * readable.tint[3] ) );
+        CHECK( readable.tint[3] == Approx( .55f ) );
+        const auto &badge_before = iris->instances[iris_opaque_end->first_instance].offset;
+        const auto &badge_after = shifted->instances[shifted_end->first_instance].offset;
+        CHECK( badge_after[0] - badge_before[0] == Approx( travel.x ) );
+        CHECK( badge_after[2] - badge_before[2] == Approx( travel.y ) );
+        const auto shifted_vrm = fp3d_gpu_world_qa::prepare( scene, view, true, 512, 512,
+                                 false, false, false, false, nullptr, nullptr, nullptr, false,
+                                 nullptr, nullptr, 1.f, nullptr, nullptr, nullptr, nullptr,
+                                 false, false, nullptr, true, false, false, travel );
+        REQUIRE( shifted_vrm );
+        CHECK( shifted_vrm->vrm_player_position == vrm->vrm_player_position );
+        CHECK( actor.position == ground.position );
     } else {
         CHECK( iris->sprite_count == 0 );
+        CHECK( iris->readable_actors.empty() );
         CHECK( iris->batches.size() == iris->blend_end );
     }
 }
@@ -3996,6 +4097,30 @@ TEST_CASE( "fp3d_shader_pack_glass_uses_neutral_native_blending",
     CHECK( glass_cells == std::set<int>{ -4, -3, -2, -1, 0, 1, 2, 3, 4 } );
     CHECK( transmitting_cells == std::set<int>{ -4, -3, -2, -1, 0, 4 } );
     CHECK( vehicle_glass );
+}
+
+TEST_CASE( "fp3d_iris_landscape_skylight_is_independent_of_local_light_volume",
+           "[fp3d][iris][iris_landscape_light][nogame]" )
+{
+    using namespace fp3d_gpu_world_qa;
+    prepared_world world;
+    world.instances.resize( 3 );
+    world.instances[0].offset = { 150.f, 0.f, 120.f, 0.f };
+    world.instances[1].offset = { 150.f, 12.f, 120.f, 0.f };
+    world.instances[2].offset = { 1.f, 0.f, 1.f, 0.f };
+    for( Uint32 i = 0; i < 3; ++i ) {
+        batch draw{ 0, 6, i, 1 };
+        draw.iris_terrain_material = -1;
+        draw.iris_landscape_exterior = i < 2;
+        world.batches.push_back( draw );
+    }
+    world.opaque_batches = 3;
+    assign_iris_terrain_lights( world, tripoint_abs_ms( 64, 64, 0 ), {}, {} );
+    CHECK( world.iris_terrain_lights[0] == std::vector<Uint32>{ 0xf0u, 0xf0u, 0u } );
+    model_key local{ shape::landscape_ground, 1.f, 1.f };
+    auto distant = local;
+    distant.iris_landscape_exterior = true;
+    CHECK( ( local < distant || distant < local ) );
 }
 
 TEST_CASE( "fp3d_iris_wall_faces_receive_adjacent_sky_without_lighting_the_room",
@@ -5287,6 +5412,131 @@ TEST_CASE( "fp3d_overhead_open_structure_fades_vehicle_body_and_glass_together",
     check_vehicles( *near, .1f );
     check_vehicles( *far, 1.f );
     check_vehicles( *first_person, 1.f );
+}
+
+TEST_CASE( "fp3d_overhead_same_storey_vehicle_roof_fades_independently", "[fp3d][actor_roof][vehicle]" )
+{
+    using namespace fp3d_gpu_world_qa;
+    using fp3d_vehicle::role;
+    fp3d_snapshot::scene_snapshot scene;
+    scene.origin = tripoint_abs_ms( 64, 64, 0 );
+    auto &vehicle = scene.vehicles.emplace_back();
+    vehicle.origin = scene.origin;
+    const auto add = [&]( role kind, const char *id, int x ) {
+        auto &part = vehicle.parts.emplace_back();
+        part.kind = kind;
+        part.id = id;
+        part.mount_x = x;
+        part.native_position = scene.origin + tripoint_rel_ms( x, 0, 0 );
+    };
+    add( role::frame, "frame", 0 );
+    add( role::roof, "roof", 0 );
+    add( role::seat, "seat", 0 );
+    add( role::frame, "frame", 2 );
+    const auto view = fp3d_camera::orbit_pose( {}, 0, 0 );
+    const auto frame = [&]( float opacity, bool overhead ) {
+        return prepare( scene, view, overhead, 512, 512, true, false, false, false,
+                        nullptr, nullptr, nullptr, false, nullptr, nullptr, opacity );
+    };
+    const auto far = frame( 1.f, true );
+    const auto near = frame( fp3d_camera::open_structure_opacity( fp3d_camera::orbit_min_distance ), true );
+    const auto middle = frame( .55f, true );
+    const auto first = frame( .1f, false );
+    REQUIRE( far );
+    REQUIRE( near );
+    REQUIRE( middle );
+    REQUIRE( first );
+    unsigned roofs = 0;
+    unsigned body = 0;
+    for( const auto &draw : far->batches ) {
+        if( draw.shadow_caster != iris_caster::entity ) { continue; }
+        const auto same_range = [&]( const batch &entry ) {
+            return entry.first_index == draw.first_index && entry.index_count == draw.index_count;
+        };
+        const auto close = std::find_if( near->batches.begin(), near->batches.end(), same_range );
+        const auto mid = std::find_if( middle->batches.begin(), middle->batches.end(), same_range );
+        REQUIRE( mid != middle->batches.end() );
+        if( draw.actor_roof_occluder ) {
+            ++roofs;
+            CHECK( close == near->batches.end() );
+            CHECK( middle->instances.at( mid->first_instance ).tint[3] == Approx( .5f ) );
+            CHECK_FALSE( mid->actor_roof_occluder );
+            CHECK( std::any_of( near->shadow_only_batches.begin(), near->shadow_only_batches.end(), same_range ) );
+            CHECK( far->instances.at( draw.first_instance ).tint[3] == 1.f );
+        } else {
+            ++body;
+            REQUIRE( close != near->batches.end() );
+            CHECK( near->instances.at( close->first_instance ).tint[3] == 1.f );
+            CHECK( middle->instances.at( mid->first_instance ).tint[3] == 1.f );
+        }
+    }
+    CHECK( roofs > 0 );
+    CHECK( body > 0 );
+    CHECK( std::any_of( first->batches.begin(), first->batches.end(), []( const batch &draw ) {
+        return draw.actor_roof_occluder;
+    } ) );
+}
+
+TEST_CASE( "fp3d_overhead_faded_vehicle_roof_does_not_intercept_picking", "[fp3d][actor_roof][targeting]" )
+{
+    using fp3d_vehicle::role;
+    fp3d_snapshot::scene_snapshot scene;
+    scene.origin = tripoint_abs_ms( 64, 64, 0 );
+    auto &ground = scene.cells.emplace_back();
+    ground.position = scene.origin;
+    ground.terrain = "t_pavement";
+    auto &car = scene.vehicles.emplace_back();
+    car.origin = scene.origin;
+    for( const auto kind : { role::frame, role::seat, role::roof } ) {
+        auto &part = car.parts.emplace_back();
+        part.index = static_cast<int>( car.parts.size() ) - 1;
+        part.kind = kind;
+        part.native_position = scene.origin;
+        part.id = kind == role::roof ? "roof" : kind == role::seat ? "seat" : "frame";
+    }
+    const fp3d_camera::offset eye{ 0, 0, 10 };
+    const auto pick = [&]( float opacity, bool overhead ) {
+        return fp3d_targeting::ray( scene, 0, 90, eye, 20, 0, 0, 1,
+                                    overhead, overhead, opacity );
+    };
+    const auto far = pick( 1.f, true );
+    const auto middle = pick( .55f, true );
+    const auto near = pick( .1f, true );
+    const auto first_person = pick( .1f, false );
+    REQUIRE( far );
+    REQUIRE( middle );
+    REQUIRE( near );
+    REQUIRE( first_person );
+    CHECK( far->id == "roof" );
+    CHECK( first_person->id == "roof" );
+    CHECK( middle->id == "seat" );
+    CHECK( near->id == "seat" );
+    CHECK( near->vehicle_part == 1 );
+    CHECK( near->position == scene.origin );
+    const auto interior = fp3d_targeting::cutaway_tile_target( scene, scene.origin );
+    REQUIRE( interior );
+    CHECK( interior->id == "seat" );
+    CHECK( interior->vehicle_part == 1 );
+    CHECK_FALSE( fp3d_targeting::cutaway_tile_target( scene,
+                 scene.origin + tripoint_rel_ms::above ) );
+    ground.exterior_only = true;
+    CHECK_FALSE( fp3d_targeting::cutaway_tile_target( scene, scene.origin ) );
+    ground.exterior_only = false;
+    car.parts.erase( car.parts.begin() + 1 );
+    const auto frame = pick( .1f, true );
+    REQUIRE( frame );
+    CHECK( frame->id == "frame" );
+    car.parts.erase( car.parts.begin() );
+    const auto roof_only = fp3d_targeting::cutaway_tile_target( scene, scene.origin );
+    REQUIRE( roof_only );
+    CHECK( roof_only->type == fp3d_targeting::kind::terrain );
+    auto &npc = scene.sprites.emplace_back();
+    npc.position = scene.origin;
+    npc.kind = fp3d_snapshot::sprite_kind::character;
+    npc.id = "npc_male";
+    const auto actor = fp3d_targeting::cutaway_tile_target( scene, scene.origin );
+    REQUIRE( actor );
+    CHECK( actor->type == fp3d_targeting::kind::creature );
 }
 
 TEST_CASE( "fp3d_overhead_open_contents_fade_and_pointer_stays_on_avatar_storey",

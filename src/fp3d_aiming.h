@@ -2,6 +2,7 @@
 
 #if defined(TILES) && defined(ENABLE_FP3D)
 #include <optional>
+#include <string>
 
 #include "coordinates.h"
 
@@ -9,6 +10,11 @@ namespace fp3d_compositor::aiming
 {
 void set_active( bool active );
 bool active();
+// Eye and third-person cameras share the reticle controller.
+bool reticle();
+bool menu_open();
+void set_menu_open( bool open );
+std::string take_action();
 // Creature under the aim cursor (the locked target).
 void set_target( std::optional<tripoint_abs_ms> position );
 std::optional<tripoint_abs_ms> target();

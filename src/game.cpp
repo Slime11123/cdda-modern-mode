@@ -3047,13 +3047,31 @@ bool game::is_game_over()
         if( !u.is_dead_state() ) {
             return false;
         }
-        bury_screen();
+        bool modern = false;
+#if defined(TILES) && defined(ENABLE_FP3D)
+        modern = !has_gametype() && ( fp3d_compositor::view_3d() ||
+                  fp3d_compositor::controls() == fp3d_input::mode::modern_2d );
+#endif
+#if defined(TILES) && defined(ENABLE_FP3D)
+        // PREVENT_DEATH has already run. The animation precedes every modal;
+        // preserve the existing last-words event / AVATAR_DEATH EOC order.
+        if( modern ) {
+            fp3d_compositor::notify_player_death();
+        }
+#endif
+        const bool watch = bury_screen( modern );
         effect_on_conditions::avatar_death();
         if( !u.is_dead_state() ) {
+#if defined(TILES) && defined(ENABLE_FP3D)
+            fp3d_compositor::cancel_player_death();
+#endif
             return false;
         }
+        modern_death_summary_shown = modern;
         Messages::deactivate();
-        if( get_option<std::string>( "DEATHCAM" ) == "always" ) {
+        if( modern ) {
+            uquit = watch ? QUIT_WATCH : QUIT_DIED;
+        } else if( get_option<std::string>( "DEATHCAM" ) == "always" ) {
             uquit = QUIT_WATCH;
         } else if( get_option<std::string>( "DEATHCAM" ) == "ask" ) {
             uquit = query_yn( _( "Watch the last moments of your life…?" ) ) ?
@@ -3168,21 +3186,184 @@ void end_screen_ui_impl::draw_controls()
 
 }
 
-void game::bury_screen() const
+
+#if defined(TILES) && defined(ENABLE_FP3D)
+namespace
 {
-    end_screen_data new_instance;
-    new_instance.draw_end_screen_ui();
+enum class death_menu_action { none, finish, watch, diary, scores };
+
+class modern_death_window : public cataimgui::window
+{
+    public:
+        modern_death_window( std::string &words, bool can_watch, bool auto_watch,
+                             const std::vector<std::pair<std::string, std::string>> &endings ) :
+            cataimgui::window( _( "Death summary" ), ImGuiWindowFlags_NoCollapse ),
+            last_words( words ), watch_allowed( can_watch ), watch_default( auto_watch ),
+            epilogues( endings ) {}
+        death_menu_action choice = death_menu_action::none;
+    protected:
+        cataimgui::bounds get_bounds() override {
+            return { -1, -1, .88f, .86f };
+        }
+        void draw_controls() override {
+            avatar &u = get_avatar();
+            ImGui::TextColored( ImVec4( .82f, .36f, .30f, 1.f ), "%s", _( "You died" ) );
+            ImGui::Separator();
+            ImGui::TextWrapped( "%s", u.disp_name().c_str() );
+            ImGui::Text( "%s: %s", _( "Survival time" ),
+                         to_string( calendar::turn - calendar::start_of_game ).c_str() );
+            const kill_tracker &kills = g->get_kill_tracker();
+            ImGui::Text( "%s: %d", _( "Total kills" ), kills.total_kill_count() );
+            ImGui::TextWrapped( "%s: %s", _( "Time of death" ), to_string( calendar::turn ).c_str() );
+            const Creature *killer = u.get_killer();
+            if( killer && g->get_creature_if( [killer]( const Creature &c ) { return &c == killer; } ) ) {
+                ImGui::TextWrapped( "%s: %s", _( "Killed by" ), killer->disp_name().c_str() );
+            }
+            ImGui::Separator();
+            const float bottom = ImGui::GetFrameHeightWithSpacing() * 5.f;
+            if( ImGui::BeginChild( "death_summary_details", ImVec2( 0, -bottom ), true ) ) {
+                if( ImGui::BeginTabBar( "death_summary_tabs" ) ) {
+                    if( ImGui::BeginTabItem( _( "Overview" ) ) ) {
+                        ImGui::TextWrapped( "%s: %s", _( "Location" ),
+                                            u.pos_abs_omt().to_string().c_str() );
+                        ImGui::Text( "%s: %d", _( "Monster kills" ), kills.monster_kill_count() );
+                        ImGui::Text( "%s: %d", _( "NPC kills" ), kills.npc_kill_count() );
+                        ImGui::EndTabItem();
+                    }
+                    if( ImGui::BeginTabItem( _( "Kills" ) ) ) {
+                        for( const auto &entry : kills.kills ) {
+                            ImGui::TextWrapped( "%s: %d", entry.first.obj().nname().c_str(), entry.second );
+                        }
+                        for( const std::string &name : kills.npc_kills ) {
+                            ImGui::TextWrapped( "%s", name.c_str() );
+                        }
+                        ImGui::EndTabItem();
+                    }
+                    if( ImGui::BeginTabItem( _( "Messages" ) ) ) {
+                        for( const auto &message : Messages::recent_messages( Messages::size() ) ) {
+                            ImGui::TextWrapped( "%s  %s", message.first.c_str(), message.second.c_str() );
+                        }
+                        ImGui::EndTabItem();
+                    }
+                    if( ImGui::BeginTabItem( _( "Epilogues" ) ) ) {
+                        if( epilogues.empty() ) {
+                            ImGui::TextWrapped( "%s", _( "No epilogues." ) );
+                        }
+                        for( const auto &ending : epilogues ) {
+                            ImGui::TextColored( ImVec4( .88f, .66f, .32f, 1.f ), "%s", ending.first.c_str() );
+                            ImGui::TextWrapped( "%s", ending.second.c_str() );
+                            ImGui::Separator();
+                        }
+                        ImGui::EndTabItem();
+                    }
+                    ImGui::EndTabBar();
+                }
+            }
+            ImGui::EndChild();
+            ImGui::TextUnformatted( _( "Last Words:" ) );
+            ImGui::SetNextItemWidth( -1 );
+            ImGui::InputText( "##modern_last_words", &last_words );
+            if( ImGui::Button( _( "Your scores" ) ) ) {
+                choice = death_menu_action::scores;
+            }
+            ImGui::SameLine();
+            if( ImGui::Button( _( "Open diary" ) ) ) {
+                choice = death_menu_action::diary;
+            }
+            if( watch_allowed ) {
+                if( ImGui::Button( _( "Watch the last moments of your life" ) ) ) {
+                    choice = death_menu_action::watch;
+                }
+            }
+            if( !watch_default ) {
+                if( ImGui::Button( _( "Return to main menu" ) ) ) {
+                    choice = death_menu_action::finish;
+                }
+            }
+        }
+    private:
+        std::string &last_words;
+        bool watch_allowed;
+        bool watch_default;
+        const std::vector<std::pair<std::string, std::string>> &epilogues;
+};
+} // namespace
+#endif
+
+bool game::bury_screen( bool modern ) const
+{
+    bool watch = false;
+#if defined(TILES) && defined(ENABLE_FP3D)
+    if( modern ) {
+        std::string words;
+        const std::string deathcam = get_option<std::string>( "DEATHCAM" );
+        std::vector<std::pair<std::string, std::string>> endings;
+        for( character_id id : follower_ids ) {
+            if( const shared_ptr_fast<npc> guy = overmap_buffer.find_npc( id ) ) {
+                endings.emplace_back( guy->disp_name(), guy->get_epilogue() );
+            }
+        }
+        for( const auto &entry : faction_manager_ptr->all() ) {
+            if( entry.second.known_by_u ) {
+                const auto epilogue = entry.second.epilogue();
+                if( !epilogue.empty() ) {
+                    endings.emplace_back( entry.second.name, std::accumulate(
+                        epilogue.begin() + 1, epilogue.end(), epilogue.front(),
+                        []( const std::string &a, const std::string &b ) { return a + "\n" + b; } ) );
+                }
+            }
+        }
+        while( true ) {
+            death_menu_action choice = death_menu_action::none;
+            {
+                modern_death_window panel( words, deathcam != "never", deathcam == "always", endings );
+                input_context ctxt;
+                ctxt.register_action( "SELECT" );
+                ctxt.register_action( "MOUSE_MOVE" );
+                ctxt.register_action( "QUIT" );
+                ctxt.set_timeout( 50 );
+                while( panel.choice == death_menu_action::none && panel.get_is_open() ) {
+                    ui_manager::redraw_invalidated();
+                    if( ctxt.handle_input() == "QUIT" && !ImGui::GetIO().WantTextInput ) {
+                        break;
+                    }
+                }
+                choice = panel.choice;
+            }
+            if( choice == death_menu_action::scores ) {
+                show_scores_ui();
+            } else if( choice == death_menu_action::diary ) {
+                diary::show_diary_ui( get_avatar().get_avatar_diary() );
+            } else {
+                watch = choice == death_menu_action::watch || deathcam == "always";
+                break;
+            }
+        }
+        get_event_bus().send<event_type::game_avatar_death>( u.getID(), u.name, u.male, false, words );
+    } else
+#endif
+    {
+        end_screen_data new_instance;
+        new_instance.draw_end_screen_ui();
+    }
 
     sfx::do_player_death_hurt( get_player_character(), true );
     sfx::fade_audio_group( sfx::group::weather, 2000 );
     sfx::fade_audio_group( sfx::group::time_of_day, 2000 );
     sfx::fade_audio_group( sfx::group::context_themes, 2000 );
     sfx::fade_audio_group( sfx::group::low_stamina, 2000 );
+    return watch;
 }
 
 void game::death_screen()
 {
     gamemode->game_over();
+    if( modern_death_summary_shown ) {
+        modern_death_summary_shown = false;
+        u.get_avatar_diary()->death_entry( false );
+        follower_ids.clear();
+        return;
+    }
     Messages::display_messages();
     u.get_avatar_diary()->death_entry();
     show_scores_ui();
@@ -14651,6 +14832,11 @@ void avatar_moves( const tripoint_abs_ms &old_abs_pos, const avatar &u, const ma
 {
     const tripoint_bub_ms new_pos = u.pos_bub();
     const tripoint_abs_ms new_abs_pos = m.get_abs( new_pos );
+#if defined(TILES) && defined(ENABLE_FP3D)
+    if( !u.in_vehicle && !u.is_mounted() ) {
+        fp3d_compositor::notify_player_step( old_abs_pos, new_abs_pos, u.is_running(), u.is_crouching() );
+    }
+#endif
     mtype_id mount_type;
     if( u.is_mounted() ) {
         mount_type = u.mounted_creature->type->id;

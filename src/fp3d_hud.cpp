@@ -426,6 +426,10 @@ data capture( avatar &you )
     }
     result.slots = fp3d_inventory::slot_names( you );
     result.hotbar_icons = fp3d_inventory::slot_icons( you );
+    if( const auto held = you.get_wielded_item() ) {
+        result.held_item_icon = { held->typeId().str(),
+                                 held->has_itype_variant() ? held->itype_variant().id : std::string() };
+    }
     result.active_slot = fp3d_inventory::active_slot();
     for( const auto &message : Messages::recent_messages_with_color( 64 ) ) {
         std::string line = message.timestamp + "  " + remove_color_tags( message.text );

@@ -78,6 +78,13 @@ class zzip
         static std::optional<zzip> load( std::shared_ptr<mmap_file> file,
                                          std::filesystem::path const &dictionary = {} );
 
+        // Read one bounded entry without opening the archive for writing,
+        // repairing it, or using the game's shared compression contexts.
+        static std::vector<std::byte> read_file( const std::filesystem::path &archive,
+                                               const std::filesystem::path &entry,
+                                               const std::filesystem::path &dictionary,
+                                               size_t limit );
+
         /**
          * Writes the given file contents under the given file path into the zzip.
          * Returns true on success, false on any error.

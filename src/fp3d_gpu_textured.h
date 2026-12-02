@@ -9,6 +9,22 @@
 
 namespace fp3d_gpu
 {
+inline SDL_GPUShader *dxbc_shader( SDL_GPUDevice *device, const unsigned char *code,
+                                   std::size_t size, bool vertex, Uint32 uniforms, Uint32 samplers,
+                                   Uint32 storage_buffers = 0 )
+{
+    SDL_GPUShaderCreateInfo info{};
+    info.code = code;
+    info.code_size = size;
+    info.entrypoint = "main";
+    info.format = SDL_GPU_SHADERFORMAT_DXBC;
+    info.stage = vertex ? SDL_GPU_SHADERSTAGE_VERTEX : SDL_GPU_SHADERSTAGE_FRAGMENT;
+    info.num_uniform_buffers = uniforms;
+    info.num_samplers = samplers;
+    info.num_storage_buffers = storage_buffers;
+    return SDL_CreateGPUShader( device, &info );
+}
+
 // SDL3 resource binding convention for D3D12. Shader compiler is supplied
 // by the caller; the render module itself has no Direct3D or GL API calls.
 // Base pass only: lighting and blended surfaces need independent pipelines.
@@ -95,167 +111,15 @@ void main(float4 pos : SV_Position, float2 uv : TEXCOORD0, float4 color : COLOR0
     material_color(uv, color, material_mode);
 }
 #else
-Texture2D<float> beam_depth : register(t1, space2);
-SamplerState beam_sampler : register(s1, space2);
-Texture2D<float> sun_depth : register(t2, space2);
-SamplerState sun_sampler : register(s2, space2);
-Texture2D<float> far_sun_depth : register(t3, space2);
-SamplerState far_sun_sampler : register(s3, space2);
-Texture2D<float> point_depth : register(t4, space2);
-SamplerState point_sampler : register(s4, space2);
 Texture2D<float4> pbr_material : register(t5, space2);
 SamplerState pbr_sampler : register(s5, space2);
 #ifdef FP3D_BEHIND_WATER
 Texture2D<float> water_depth : register(t6, space2);
 SamplerState water_sampler : register(s6, space2);
 #endif
-cbuffer Atmosphere : register(b0, space3) {
-    float4 fog_color_start;
-    float4 fog_inverse_range_and_padding;
-    float4 local_eye_and_count;
-    float4 local_forward_and_daylight;
-    float4 local_position[8];
-    float4 local_energy[8];
-    float4 local_beam_flags[2];
-    row_major float4x4 beam_clip_from_world;
-    float4 beam_index_and_texel;
-    row_major float4x4 sun_clip_from_world;
-    row_major float4x4 far_sun_clip_from_world;
-    float4 sun_direction_strength;
-    float4 sun_texel_sizes;
-    float4 point_index_and_texel;
-    float4 pbr_eye_strength;
-    float4 pbr_sun_daylight;
-};
-
-float depth_visibility(Texture2D<float> map, SamplerState map_sampler, float2 uv,
-                       float depth, float bias, float texel) {
-    float visibility = 0.0;
-    [unroll] for (int y = -1; y <= 1; ++y) {
-        [unroll] for (int x = -1; x <= 1; ++x) {
-            float blocker = map.SampleLevel(map_sampler, uv + float2(x, y) * texel, 0);
-            visibility += step(depth - bias, blocker);
-        }
-    }
-    return visibility / 9.0;
-}
-
-float beam_visibility(float3 world) {
-    float4 clip = mul(beam_clip_from_world, float4(world, 1.0));
-    if (clip.w <= 0.05)
-        return 1.0;
-    float3 ndc = clip.xyz / clip.w;
-    float2 uv = ndc.xy * float2(0.5, -0.5) + 0.5;
-    if (any(uv < 0.0) || any(uv > 1.0))
-        return 0.0;
-    float bias = 0.00008 + 0.0015 / max(1.0, clip.w * clip.w);
-    return depth_visibility(beam_depth, beam_sampler, uv, ndc.z, bias, beam_index_and_texel.y);
-}
-
-float sun_occlusion(float3 world, float3 normal) {
-    float facing = saturate(dot(normal, sun_direction_strength.xyz));
-    if (facing <= 0.03)
-        return 0.0;
-    float3 receiver = world + normal * (abs(normal.y) < 0.5 ? 0.055 : 0.014);
-    float3 ndc = mul(sun_clip_from_world, float4(receiver, 1.0)).xyz;
-    float2 uv = ndc.xy * float2(0.5, -0.5) + 0.5;
-    float edge = min(min(uv.x, uv.y), min(1.0 - uv.x, 1.0 - uv.y));
-    float bias = 0.00070 + 0.00135 * (1.0 - facing);
-    float near_texel = sun_texel_sizes.x;
-    float far_texel = sun_texel_sizes.y;
-    float near_weight = far_texel > 0.0 ? smoothstep(0.075, 0.175, edge) :
-                        smoothstep(2.0 * near_texel, 0.075, edge);
-    if (ndc.z <= 0.0 || ndc.z >= 1.0)
-        near_weight = 0.0;
-    float occlusion = 0.0;
-    if (near_weight > 0.001 && edge > 2.0 * near_texel) {
-        occlusion = (1.0 - depth_visibility(sun_depth, sun_sampler, uv, ndc.z, bias, near_texel)) *
-                    near_weight;
-    }
-    if (far_texel > 0.0 && near_weight < 0.999) {
-        float3 far_ndc = mul(far_sun_clip_from_world, float4(receiver, 1.0)).xyz;
-        float2 far_uv = far_ndc.xy * float2(0.5, -0.5) + 0.5;
-        float far_edge = min(min(far_uv.x, far_uv.y), min(1.0 - far_uv.x, 1.0 - far_uv.y));
-        if (far_edge > 2.0 * far_texel && far_ndc.z > 0.0 && far_ndc.z < 1.0) {
-            float far_occlusion = 1.0 - depth_visibility(
-                far_sun_depth, far_sun_sampler, far_uv, far_ndc.z, bias + 0.00035, far_texel);
-            occlusion += far_occlusion * (1.0 - near_weight) * smoothstep(0.015, 0.045, far_edge);
-        }
-    }
-    return occlusion * smoothstep(0.03, 0.23, facing) * sun_direction_strength.w;
-}
-
-float point_depth_sample(float3 ray) {
-    float3 extent = abs(ray);
-    float2 uv;
-    float face;
-    if (extent.x >= max(extent.y, extent.z)) {
-        face = ray.x >= 0.0 ? 0.0 : 1.0;
-        uv = float2(ray.x >= 0.0 ? -ray.z : ray.z, -ray.y) / extent.x;
-    } else if (extent.y >= extent.z) {
-        face = ray.y >= 0.0 ? 2.0 : 3.0;
-        uv = float2(ray.x, ray.y >= 0.0 ? ray.z : -ray.z) / extent.y;
-    } else {
-        face = ray.z >= 0.0 ? 4.0 : 5.0;
-        uv = float2(ray.z >= 0.0 ? ray.x : -ray.x, -ray.y) / extent.z;
-    }
-    float inset = 0.5 * point_index_and_texel.y;
-    uv = clamp(uv * 0.5 + 0.5, inset, 1.0 - inset);
-    float row = floor(face / 3.0);
-    return point_depth.SampleLevel(point_sampler,
-        (uv + float2(face - row * 3.0, row)) / float2(3.0, 2.0), 0);
-}
-
-float point_visibility(float3 world, float4 light) {
-    float3 ray = world - light.xyz;
-    float3 extent = abs(ray);
-    float distance = max(max(extent.x, extent.y), extent.z);
-    const float near_plane = 0.05;
-    if (distance <= near_plane)
-        return 1.0;
-    float depth = light.w / (light.w - near_plane) * (1.0 - near_plane / distance);
-    float bias = 0.00015 + 0.0015 / max(1.0, distance * distance);
-    float3 direction = normalize(ray);
-    float3 axis = abs(direction.y) < 0.9 ? float3(0, 1, 0) : float3(1, 0, 0);
-    float3 side = normalize(cross(direction, axis));
-    float3 up = cross(direction, side);
-    float spread = 2.0 * distance * point_index_and_texel.y;
-    float visible = step(depth - bias, point_depth_sample(ray));
-    visible += step(depth - bias, point_depth_sample(ray + side * spread));
-    visible += step(depth - bias, point_depth_sample(ray - side * spread));
-    visible += step(depth - bias, point_depth_sample(ray + up * spread));
-    visible += step(depth - bias, point_depth_sample(ray - up * spread));
-    return visible * 0.2;
-}
-
-float3 local_lighting(float3 world, float3 normal) {
-    float normal_length = length(normal);
-    float3 receiver = normal_length > 0.0000001 ? normal / normal_length : float3(0, 0, 0);
-    if (dot(receiver, local_eye_and_count.xyz - world) < 0.0)
-        receiver = -receiver;
-    float3 illumination = float3(0, 0, 0);
-    [loop] for (int i = 0; i < (int)local_eye_and_count.w; ++i) {
-        float4 source = local_position[i];
-        float4 energy = local_energy[i];
-        float3 delta = source.xyz - world;
-        float distance = length(delta);
-        if (distance <= 0.001 || distance >= source.w)
-            continue;
-        float3 to_light = delta / distance;
-        float attenuation = 1.0 - distance / source.w;
-        float cone = local_beam_flags[i / 4][i % 4] > 0.5 ?
-                     0.04 + 0.96 * smoothstep(0.67, 0.93, dot(-to_light, local_forward_and_daylight.xyz)) : 1.0;
-        if (i + 1 == (int)beam_index_and_texel.x) {
-            cone = smoothstep(0.67, 0.93, dot(-to_light, local_forward_and_daylight.xyz)) *
-                   beam_visibility(world + receiver * 0.015);
-        }
-        if (i + 1 == (int)point_index_and_texel.x)
-            cone *= point_visibility(world + receiver * 0.015, source);
-        float front = normal_length > 0.0000001 ? smoothstep(-0.06, 0.23, dot(receiver, to_light)) : 0.48;
-        illumination += energy.rgb * energy.w * attenuation * attenuation * cone * front;
-    }
-    return min(illumination * (1.0 - 0.22 * local_forward_and_daylight.w), 1.20);
-}
+)hlsl"
+#include "fp3d_gpu_lighting.inc"
+R"hlsl(
 float3 microfacet(float3 base_color, float3 world, float3 normal, float2 uv,
                   float3 px, float3 py, float2 tx, float2 ty) {
     float nlen = dot(normal, normal);
@@ -473,7 +337,9 @@ class textured_pipeline
         // Caller owns borrowed atlas and instance buffer until frame retirement.
         bool initialize( SDL_GPUDevice *device, SDL_GPUShader *vs, SDL_GPUShader *fs,
                          mesh_pass state = mesh_pass::opaque,
-                         SDL_GPUTextureFormat format = scene_target::color_format() ) {
+                         SDL_GPUTextureFormat format = scene_target::color_format(),
+                         SDL_GPUCullMode cull = SDL_GPU_CULLMODE_NONE, bool blend_depth_write = false,
+                         const SDL_GPUVertexInputState *vertex_input = nullptr, bool outline = false ) {
             if( !device || !vs || !fs || pipeline_ || sampler_ ) {
                 return SDL_SetError( "Invalid FP3D textured pipeline" );
             }
@@ -514,13 +380,13 @@ class textured_pipeline
             SDL_GPUGraphicsPipelineCreateInfo info{};
             info.vertex_shader = vs;
             info.fragment_shader = fs;
-            info.vertex_input_state = native_mesh_vertex_input();
+            info.vertex_input_state = vertex_input ? *vertex_input : native_mesh_vertex_input();
             info.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
-            info.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_NONE;
+            info.rasterizer_state.cull_mode = cull;
             info.depth_stencil_state.enable_depth_test = state != mesh_pass::overlay;
             shadow_caster_ = shadow_caster;
-            info.depth_stencil_state.enable_depth_write = state == mesh_pass::opaque ||
-                    state == mesh_pass::actor_roof_mask || shadow_caster_;
+            info.depth_stencil_state.enable_depth_write = !outline && ( state == mesh_pass::opaque ||
+                    state == mesh_pass::actor_roof_mask || shadow_caster_ || blend_depth_write );
             info.depth_stencil_state.compare_op = state == mesh_pass::unknown_background ||
                                                  state == mesh_pass::opaque_replay ?
                                                  SDL_GPU_COMPAREOP_EQUAL : SDL_GPU_COMPAREOP_LESS;
@@ -542,7 +408,7 @@ class textured_pipeline
                    SDL_GPUBuffer *instances, const directional_light &light = {},
                    const atmosphere_uniforms &atmosphere = {},
                    const shadow_maps &maps = {}, SDL_GPUTexture *pbr = nullptr,
-                   SDL_GPUTexture *water_depth = nullptr ) const {
+                   SDL_GPUTexture *water_depth = nullptr, SDL_GPUSampler *texture_sampler = nullptr ) const {
             if( !cmd || !pass || !atlas || !instances || !pipeline_ || !sampler_ ) {
                 return SDL_SetError( "FP3D textured pipeline resources missing" );
             }
@@ -553,7 +419,7 @@ class textured_pipeline
                 SDL_PushGPUFragmentUniformData( cmd, 0, &atmosphere, sizeof( atmosphere ) );
             }
             const SDL_GPUTextureSamplerBinding textures[] = {
-                { atlas, atlas_sampler_ ? atlas_sampler_ : sampler_ },
+                { atlas, texture_sampler ? texture_sampler : ( atlas_sampler_ ? atlas_sampler_ : sampler_ ) },
                 { maps.beam ? maps.beam : atlas, sampler_ },
                 { maps.sun ? maps.sun : atlas, sampler_ },
                 { maps.far_sun ? maps.far_sun : atlas, sampler_ },

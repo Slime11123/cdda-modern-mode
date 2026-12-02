@@ -406,6 +406,7 @@ struct jmapgen_objects {
         void add_placement_coords_to( std::unordered_set<point_rel_ms> & ) const;
 
         void apply( const mapgendata &dat, mapgen_phase, const std::string &context ) const;
+        bool preview_terrain( std::vector<ter_id> &terrain ) const;
         void apply( const mapgendata &dat, mapgen_phase, const tripoint_rel_ms &offset,
                     const std::string &context ) const;
 
@@ -484,6 +485,7 @@ class mapgen_function_json : public mapgen_function_json_base, public virtual ma
         bool expects_predecessor() const override;
         void generate( mapgendata & ) override;
         mapgen_parameters get_mapgen_params( mapgen_parameter_scope ) const override;
+        std::vector<ter_id> preview_terrain( const oter_t &oter ) const;
         mapgen_function_json( JsonObject &&jsobj, dbl_or_var w,
                               const std::string &context,
                               const point_rel_omt &grid_offset, const point_rel_omt &grid_total );
@@ -595,6 +597,9 @@ int register_mapgen_function( const std::string &key );
  * Check that @p key is present in @ref oter_mapgen.
  */
 bool has_mapgen_for( const std::string &key );
+// Read literal placements from an unambiguous JSON mapgen without running it.
+// Empty means the definition depends on state or has unsupported terrain operations.
+std::vector<ter_id> mapgen_terrain_preview( const oter_t &terrain );
 /**
  * Verify that the properties of a particular mapgen match the properties of
  * its overmap_terrain */

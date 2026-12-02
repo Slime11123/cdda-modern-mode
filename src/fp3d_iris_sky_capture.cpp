@@ -19,8 +19,9 @@ std::vector<block_light_source> capture_sky_exposure( const fp3d_snapshot::scene
         // The overhead camera labels actual rendered terrain as remembered
         // when its column is occluded from the avatar. Its static topology
         // is still available and can receive direct sky light.
-        if( ( tile.known != fp3d_snapshot::knowledge::visible && !scene.camera_geometry ) ||
-            tile.exterior_only || tile.cutaway_ceiling ||
+        if( ( tile.known != fp3d_snapshot::knowledge::visible && !scene.camera_geometry &&
+              !tile.exterior_only ) ||
+            tile.cutaway_ceiling ||
             ( tile.ceiling_present && !tile.glass_ceiling ) ) {
             continue;
         }
@@ -75,12 +76,11 @@ block_light_levels scene_sky_light( const fp3d_snapshot::scene_snapshot &scene, 
 {
     const auto exposed = capture_sky_exposure( scene, here );
     auto levels = scene_sky_light( scene, exposed );
-    if( scene.camera_geometry ) {
-        // Add open surfaces without extending flood propagation or exposing
-        // lighting from unseen indoor contents.
-        for( const auto &source : exposed ) {
-            levels.try_emplace( source.position, source.level );
-        }
+    // The exposure capture verifies roof and native outside caches. Apply
+    // verified surface samples even to exterior-only geometry excluded from
+    // propagation; do not seed unseen interiors or change block light.
+    for( const auto &source : exposed ) {
+        levels.try_emplace( source.position, source.level );
     }
     return levels;
 }

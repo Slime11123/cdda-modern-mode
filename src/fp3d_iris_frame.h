@@ -54,6 +54,8 @@ struct frame_view {
     // Iris isEyeInWater uses 0 for air and 1 for water.
     int eye_in_water = 0;
     bool camera_transition = false;
+    float yaw = 0.f;
+    float pitch = 0.f;
 
     std::array<double, 3> camera_position() const;
 };

@@ -22,6 +22,10 @@ struct scene_snapshot;
 }
 class avatar;
 class map;
+namespace fp3d_vrm
+{
+enum class player_action : unsigned;
+}
 namespace fp3d_compositor
 {
 // Native transient map feedback, copied before the covered 2D pass clears it.
@@ -44,9 +48,11 @@ void apply_modes( bool three_d, bool modern );
 void cycle_mode();
 fp3d_input::mode controls();
 // The 3D camera type is its own axis, independent of "3D rendering is on".
-// F6 flips it inside the 3D world; nothing here is a 2D mode.
+// F6 cycles first person, overhead, and third person inside the 3D world.
 bool overhead();
 bool preferred_overhead();
+fp3d_camera::view_mode preferred_camera();
+void set_camera_mode( fp3d_camera::view_mode mode );
 void toggle_camera();
 // Per-character save preference, independent of global rendering defaults.
 std::string saved_view_mode();
@@ -115,6 +121,13 @@ struct pickup_highlight {
 void set_pickup_highlight( std::optional<pickup_highlight> source );
 bool turn_based();
 std::vector<std::string> hud_lines();
+struct player_preview_frame {
+    SDL_Texture *image = nullptr;
+    std::string error;
+};
+player_preview_frame player_model_preview( int edge, fp3d_vrm::player_action action,
+        float heading, float zoom );
+void reload_player_model();
 // Borrowed until the next HUD/scene publication or compositor reset.
 const fp3d_hud::data &hud_data();
 const std::vector<fp3d_hud::data::message_entry> &target_details( std::string *icon = nullptr );
@@ -129,6 +142,7 @@ std::optional<tripoint_abs_ms> firing_target( int range );
 void set_viewport( int x, int y, int width, int height, int display_width, int display_height );
 void set_input_context( const std::string &category );
 void publish( fp3d_snapshot::scene_snapshot scene );
+void invalidate_horizons_region( const tripoint_abs_ms &position );
 void publish_camera( avatar &you, const map &here, bool cut_overhead );
 // Explicit native GPU migration QA; never changes the normal render mode.
 bool gpu_world_qa_requested();
@@ -149,6 +163,10 @@ float hit_flash( const tripoint_abs_ms &position );
 std::optional<hit_feedback> latest_hit();
 void movement_finished( const tripoint_abs_ms &before, const tripoint_abs_ms &after,
                         const tripoint_rel_ms &expected );
+void notify_player_step( const tripoint_abs_ms &before, const tripoint_abs_ms &after,
+                         bool running, bool crouching );
+void notify_player_death();
+void cancel_player_death();
 bool tick();
 void compose();
 void release();

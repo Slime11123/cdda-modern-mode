@@ -134,6 +134,12 @@ submap *mapbuffer::lookup_submap( const tripoint_abs_sm &p )
     return iter->second.get();
 }
 
+const submap *mapbuffer::find_loaded( const tripoint_abs_sm &p ) const
+{
+    const auto found = submaps.find( p );
+    return found == submaps.end() ? nullptr : found->second.get();
+}
+
 bool mapbuffer::submap_exists( const tripoint_abs_sm &p )
 {
     // Could so with a second check against a std::unordered_set<tripoint_abs_sm> of already checked existing but not loaded submaps before resorting to unserializing?

@@ -46,7 +46,7 @@ std::string read_artifact( const std::filesystem::path &path, std::streamoff lim
     return data;
 }
 
-std::string artifact_sha256( std::string &bytes )
+std::string artifact_sha256( const std::string_view bytes )
 {
 #ifdef _WIN32
     // Resolve from System32 on demand to keep the base game independent of
@@ -69,8 +69,9 @@ std::string artifact_sha256( std::string &bytes )
     };
     static const hash_provider provider;
     std::array<unsigned char, 32> digest{};
-    if( !provider.hash || provider.hash( BCRYPT_SHA256_ALG_HANDLE, nullptr, 0,
-                                        reinterpret_cast<PUCHAR>( bytes.data() ),
+    if( bytes.size() > std::numeric_limits<ULONG>::max() || !provider.hash ||
+        provider.hash( BCRYPT_SHA256_ALG_HANDLE, nullptr, 0,
+                                        reinterpret_cast<PUCHAR>( const_cast<char *>( bytes.data() ) ),
                                         static_cast<ULONG>( bytes.size() ), digest.data(), digest.size() ) < 0 ) {
         throw std::runtime_error( "Windows SHA-256 provider unavailable" );
     }
@@ -441,7 +442,7 @@ shader_layout parse_shader_layout( std::string json )
     }
 }
 
-std::string cache_sha256( std::string bytes )
+std::string cache_sha256( const std::string_view bytes )
 {
     try {
         return artifact_sha256( bytes );

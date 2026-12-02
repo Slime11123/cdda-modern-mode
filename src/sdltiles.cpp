@@ -16,6 +16,7 @@
 #include "fp3d_materials.h"
 #include "fp3d_snapshot.h"
 #include "fp3d_entry.h"
+#include "fp3d_vrm_catalog.h"
 #include "modern_2d_camera.h"
 #endif
 
@@ -545,6 +546,7 @@ static void WinCreate()
 
     imclient = std::make_unique<cataimgui::client>( renderer, window, geometry );
 #if defined(ENABLE_FP3D)
+    fp3d_vrm::game_catalog().ensure_directory();
     fp3d_compositor::attach( renderer.get(), window.get() );
 #endif
 }
@@ -660,6 +662,7 @@ SDL_Texture_Ptr copy_2d_display_buffer()
     auto *previous_target = SDL_GetRenderTarget( renderer.get() );
     SDL_Rect viewport;
     SDL_Rect clip;
+    const bool viewport_set = SDL_RenderViewportSet( renderer.get() );
     SDL_GetRenderViewport( renderer.get(), &viewport );
     SDL_GetRenderClipRect( renderer.get(), &clip );
     const bool clipped = SDL_RenderClipEnabled( renderer.get() );
@@ -669,7 +672,7 @@ SDL_Texture_Ptr copy_2d_display_buffer()
     on_out_of_scope restore( [&]() {
         SDL_SetRenderTarget( renderer.get(), previous_target );
         SDL_SetRenderScale( renderer.get(), sx, sy );
-        SDL_SetRenderViewport( renderer.get(), &viewport );
+        SDL_SetRenderViewport( renderer.get(), viewport_set ? &viewport : nullptr );
         SDL_SetRenderClipRect( renderer.get(), clipped ? &clip : nullptr );
     } );
     if( !SDL_SetRenderTarget( renderer.get(), image.get() ) ) { return {}; }
@@ -700,6 +703,10 @@ void refresh_display()
     // Select default target (the window), copy rendered buffer
     // there, present it, select the buffer as target again.
     SetRenderTarget( renderer, nullptr );
+    // A full-window viewport must remain automatic across swapchain resizes.
+    // An explicit rectangle saved by an overlay can otherwise clip the new area.
+    SDL_SetRenderViewport( renderer.get(), nullptr );
+    SDL_SetRenderClipRect( renderer.get(), nullptr );
     ClearScreen();
 #if defined(ENABLE_FP3D)
     // Reapply after a display-buffer recreation (for example, resizing the window).
@@ -972,6 +979,7 @@ SDL_Texture_Ptr cata_tiles::overmap_texture( const tripoint_abs_omt &center, int
     auto *target = SDL_GetRenderTarget( renderer.get() );
     SDL_Rect viewport;
     SDL_Rect clip;
+    const bool viewport_set = SDL_RenderViewportSet( renderer.get() );
     SDL_GetRenderViewport( renderer.get(), &viewport );
     SDL_GetRenderClipRect( renderer.get(), &clip );
     const bool clipped = SDL_RenderClipEnabled( renderer.get() );
@@ -993,7 +1001,7 @@ SDL_Texture_Ptr cata_tiles::overmap_texture( const tripoint_abs_omt &center, int
         SetIntegerRenderScale( renderer.get(), integer_scale );
         SetLogicalRenderSize( renderer.get(), logical_width, logical_height );
         SDL_SetRenderScale( renderer.get(), sx, sy );
-        SDL_SetRenderViewport( renderer.get(), &viewport );
+        SDL_SetRenderViewport( renderer.get(), viewport_set ? &viewport : nullptr );
         SDL_SetRenderClipRect( renderer.get(), clipped ? &clip : nullptr );
         SDL_SetRenderDrawColor( renderer.get(), red, green, blue, alpha );
         SDL_SetRenderDrawBlendMode( renderer.get(), blend );
@@ -1299,7 +1307,9 @@ static void draw_fp3d_hud()
     const int slot_size = std::clamp( area[2] / 12, 40, 64 );
     const int slot_gap = std::max( 4, pad / 2 );
     const int hotbar_width = slot_size * 8 + slot_gap * 7;
-    const int hotbar_x = area[0] + ( area[2] - hotbar_width ) / 2;
+    const int held_gap = slot_gap * 2;
+    const int hotbar_total_width = hotbar_width + slot_size + held_gap;
+    const int hotbar_x = area[0] + ( area[2] - hotbar_total_width ) / 2;
     const int hotbar_y = bottom - slot_size;
     const int panel_h = font->height * 6 + 2 * pad;
     const int status_y = hotbar_y - panel_h - pad;
@@ -1338,6 +1348,7 @@ static void draw_fp3d_hud()
     }
     SDL_Texture *const hud_target = SDL_GetRenderTarget( renderer.get() );
     SDL_Rect hud_viewport;
+    const bool hud_viewport_set = SDL_RenderViewportSet( renderer.get() );
     SDL_GetRenderViewport( renderer.get(), &hud_viewport );
     float hud_scale_x = 1.0f;
     float hud_scale_y = 1.0f;
@@ -1413,12 +1424,12 @@ static void draw_fp3d_hud()
             return;
         }
         SDL_SetRenderTarget( renderer.get(), hud_target );
-        SDL_SetRenderViewport( renderer.get(), &hud_viewport );
+        SDL_SetRenderViewport( renderer.get(), hud_viewport_set ? &hud_viewport : nullptr );
         SDL_SetRenderScale( renderer.get(), hud_scale_x, hud_scale_y );
         SDL_SetRenderClipRect( renderer.get(), &clip );
         RenderTexturePixels( renderer.get(), panel_layer.get(), &panel_source, &destination );
     };
-    const point hotbar_size = panel_size( hotbar_width, slot_size, "FP3D_HUD_HOTBAR_SCALE" );
+    const point hotbar_size = panel_size( hotbar_total_width, slot_size, "FP3D_HUD_HOTBAR_SCALE" );
     const SDL_Rect hotbar_dest{ area[0] + ( area[2] - hotbar_size.x ) / 2,
                                bottom - hotbar_size.y, hotbar_size.x, hotbar_size.y };
     const point status_size = panel_size( left_width, panel_h, "FP3D_HUD_STATUS_SCALE" );
@@ -1566,17 +1577,20 @@ static void draw_fp3d_hud()
     }
 
     end_panel( compass_dest );
-    begin_panel( SDL_Rect{ hotbar_x, hotbar_y, hotbar_width, slot_size }, hotbar_dest );
-    for( int i = 0; i < 8; ++i ) {
-        SDL_Rect slot{ hotbar_x + i * ( slot_size + slot_gap ), hotbar_y, slot_size, slot_size };
-        const bool active_slot = i == hud.active_slot;
+    begin_panel( SDL_Rect{ hotbar_x, hotbar_y, hotbar_total_width, slot_size }, hotbar_dest );
+    // Index -1 is display-only. It is not a ninth assignable shortcut.
+    for( int i = -1; i < 8; ++i ) {
+        const bool held = i == -1;
+        SDL_Rect slot{ hotbar_x + ( held ? 0 : slot_size + held_gap + i * ( slot_size + slot_gap ) ),
+                       hotbar_y, slot_size, slot_size };
+        const bool active_slot = !held && i == hud.active_slot;
         SDL_SetRenderDrawColor( renderer.get(), active_slot ? 92 : 18, active_slot ? 82 : 22,
                                 active_slot ? 12 : 26, 220 );
         RenderFillRectPixels( renderer.get(), &slot );
         SDL_SetRenderDrawColor( renderer.get(), 255, 220, 80, 235 );
         RenderRectPixels( renderer.get(), &slot );
-        if( i < static_cast<int>( hud.hotbar_icons.size() ) ) {
-            const auto &item = hud.hotbar_icons[i];
+        if( held || i < static_cast<int>( hud.hotbar_icons.size() ) ) {
+            const auto &item = held ? hud.held_item_icon : hud.hotbar_icons[i];
             if( !item.id.empty() ) {
                 const std::string key = item.id + "\n" + item.variant;
                 auto icon = hotbar_icons.find( key );
@@ -1594,8 +1608,10 @@ static void draw_fp3d_hud()
                     RenderTexturePixels( renderer.get(), icon->second.get(), nullptr, &destination );
                 }
             }
-            draw_string( *font, renderer, geometry, std::to_string( i + 1 ),
-                         point( slot.x + pad / 2, slot.y + pad / 2 ), fp3d_ui_yellow );
+            if( !held ) {
+                draw_string( *font, renderer, geometry, std::to_string( i + 1 ),
+                             point( slot.x + pad / 2, slot.y + pad / 2 ), fp3d_ui_yellow );
+            }
         }
     }
 
@@ -3079,7 +3095,7 @@ input_event sdl_keysym_to_keycode_evt( const SDL_KeyboardEvent &keysym )
 
 bool handle_resize( int w, int h )
 {
-    if( w == WindowWidth && h == WindowHeight ) {
+    if( w <= 0 || h <= 0 || ( w == WindowWidth && h == WindowHeight ) ) {
         return false;
     }
     WindowWidth = w;
@@ -4364,6 +4380,17 @@ static void CheckMessages()
             case SDL_EVENT_WINDOW_RESIZED:
                 resize_dims = point( ev.window.data1, ev.window.data2 );
                 break;
+#if !defined(__ANDROID__)
+            case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED: {
+                int w = 0;
+                int h = 0;
+                if( SDL_GetWindowSize( window.get(), &w, &h ) && w > 0 && h > 0 ) {
+                    resize_dims = point( w, h );
+                }
+                needupdate = true;
+                break;
+            }
+#endif
             case SDL_EVENT_RENDER_TARGETS_RESET:
                 render_target_reset = true;
                 break;
@@ -4886,7 +4913,8 @@ static void CheckMessages()
     bool resized = false;
     if( resize_dims.has_value() ) {
         restore_on_out_of_scope prev_last_input( last_input );
-        needupdate = resized = handle_resize( resize_dims.value().x, resize_dims.value().y );
+        resized = handle_resize( resize_dims.value().x, resize_dims.value().y );
+        needupdate = needupdate || resized;
     }
     // resizing already reinitializes the render target
     if( !resized && render_target_reset ) {

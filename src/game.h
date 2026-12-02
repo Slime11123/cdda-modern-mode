@@ -1055,7 +1055,8 @@ class game
         void item_action_menu( item_location loc = item_location() ); // Displays item action menu
 
         bool is_game_over();     // Returns true if the player quit or died
-        void bury_screen() const;// Bury a dead character (record their last words)
+        bool bury_screen( bool modern = false ) const; // Record last words; return watch choice.
+        bool modern_death_summary_shown = false; // NOLINT(cata-serialize)
         void death_screen();     // Display our stats, "GAME OVER BOO HOO"
     public:
         /**

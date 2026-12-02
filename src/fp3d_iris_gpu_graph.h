@@ -77,6 +77,9 @@ struct graphics_stage {
     // its own complete vertex constant block, in draw order.
     draw_uniforms draw_vertex_constants{};
     draw_uniforms draw_fragment_constants{};
+    // Imported entities can borrow their own material textures for a single
+    // draw. Other draws continue to use the render graph's shared resources.
+    std::map<size_t, std::map<Uint32, SDL_GPUTextureSamplerBinding>> draw_textures{};
     bool allow_empty_geometry = false;
     size_t readonly_textures = 0;
     std::vector<SDL_GPUBuffer *> vertex_storage{};
@@ -86,6 +89,13 @@ struct graphics_stage {
     size_t indexed_run_end( size_t first, size_t limit ) const {
         const auto &draw = draws[first];
         size_t next = first + 1;
+        const auto material_change = draw_textures.lower_bound( first );
+        if( material_change != draw_textures.end() ) {
+            if( material_change->first == first ) {
+                return next;
+            }
+            limit = std::min( limit, material_change->first );
+        }
         if( indexed_commands && draw.indirect_index != SDL_MAX_UINT32 ) {
             while( next < limit && draws[next].indirect_index != SDL_MAX_UINT32 &&
                    draws[next].indirect_index == draw.indirect_index + ( next - first ) &&
@@ -312,6 +322,23 @@ inline bool record_gpu_graph( SDL_GPUCommandBuffer *command,
                 return sampler == nullptr;
             } ) ) {
             return SDL_SetError( "Missing Iris sampler for %s", pass.program.c_str() );
+        }
+        if( pass.kind != pass_kind::compute ) {
+            const auto &stage = stages.at( pass.program );
+            for( const auto &[draw, overrides] : stage.draw_textures ) {
+                if( pass.kind != pass_kind::geometry || draw >= stage.draws.size() ) {
+                    return SDL_SetError( "Invalid Iris material draw in %s", pass.program.c_str() );
+                }
+                for( const auto &[slot, binding] : overrides ) {
+                    if( slot >= samplers->size() - readonly || !binding.texture || !binding.sampler ||
+                        ( !pass.depth_write.empty() && lookup( pass.depth_write ) == binding.texture ) ||
+                        std::any_of( pass.writes.begin(), pass.writes.end(), [&]( const std::string &name ) {
+                        return lookup( name ) == binding.texture;
+                    } ) ) {
+                        return SDL_SetError( "Invalid Iris material texture in %s", pass.program.c_str() );
+                    }
+                }
+            }
         }
         for( auto read = pass.reads.end() - readonly; read != pass.reads.end(); ++read ) {
             const auto spec = image_specs.find( *read );
@@ -583,11 +610,22 @@ inline bool record_gpu_graph( SDL_GPUCommandBuffer *command,
                                              fragment_change->first_draw;
                 const size_t end = stage.indexed_run_end( index, std::min( next_vertex, next_fragment ) );
                 const auto &draw = stage.draws[index];
+                const auto textures = stage.draw_textures.find( index );
+                if( textures != stage.draw_textures.end() ) {
+                    for( const auto &[slot, binding] : textures->second ) {
+                        SDL_BindGPUFragmentSamplers( render, slot, &binding, 1 );
+                    }
+                }
                 const bool recorded = end == index + 1 ? draw.record( render ) :
                                       draw.record_indirect( render, stage.indexed_commands, end - index );
                 if( !recorded ) {
                     SDL_EndGPURenderPass( render );
                     return false;
+                }
+                if( textures != stage.draw_textures.end() ) {
+                    for( const auto &entry : textures->second ) {
+                        SDL_BindGPUFragmentSamplers( render, entry.first, &bindings[entry.first], 1 );
+                    }
                 }
                 index = end;
             }

@@ -12,6 +12,34 @@
 #include "player_helpers.h"
 #include "type_id.h"
 
+TEST_CASE( "fp3d_third_person_boom_and_collision", "[fp3d][camera][third_person]" )
+{
+    using namespace fp3d_camera;
+    CHECK( next_view_mode( view_mode::first_person ) == view_mode::overhead );
+    CHECK( next_view_mode( view_mode::overhead ) == view_mode::third_person );
+    CHECK( next_view_mode( view_mode::third_person ) == view_mode::first_person );
+    CHECK( zoom_third_person_distance( third_default_distance, 100 ) == third_min_distance );
+    CHECK( zoom_third_person_distance( third_default_distance, -100 ) == third_max_distance );
+    const offset anchor{ 0.f, 0.f, eye_height };
+    const auto back = third_person_pose( anchor, 0.f, 0.f, third_default_distance );
+    CHECK( back.eye.x == Approx( .32f ) );
+    CHECK( back.eye.y == Approx( third_default_distance ) );
+    const auto east = third_person_pose( anchor, 90.f, 0.f, third_default_distance );
+    CHECK( east.eye.x == Approx( -third_default_distance ) );
+    const auto aim = third_person_aim_pose( back, anchor );
+    CHECK( aim.eye.y == Approx( 0.f ).margin( .0001f ) );
+    CHECK( aim.eye.x == Approx( .32f ) );
+    const auto clipped = clip_camera_eye( anchor, back.eye, []( const offset &p ) { return p.y >= .8f; } );
+    CHECK( clipped.y < .8f );
+    CHECK( clipped.y > .79f );
+    const auto free = clip_camera_eye( anchor, back.eye, []( const offset & ) { return false; } );
+    CHECK( free.y == Approx( back.eye.y ) );
+    const auto high = third_person_pose( anchor, 0.f, 60.f, third_default_distance );
+    const auto roof = clip_camera_eye( anchor, high.eye, []( const offset &p ) { return p.height >= 2.f; } );
+    CHECK( roof.height < 2.f );
+    CHECK( roof.height > 1.99f );
+}
+
 TEST_CASE( "fp3d_view_transition_moves_both_ways_and_can_reverse", "[fp3d][camera]" )
 {
     using namespace fp3d_camera;
@@ -49,7 +77,7 @@ TEST_CASE( "fp3d_overhead_zoom_smoothly_fades_upper_open_structures",
     using namespace fp3d_camera;
     const auto opacity = []( float zoom ) {
         return open_structure_opacity( orbit_max_distance -
-                                       zoom * ( orbit_max_distance - orbit_min_distance ) );
+                                       zoom * ( orbit_max_distance - orbit_close_distance ) );
     };
     CHECK( opacity( 0 ) == 1.f );
     CHECK( opacity( .35f ) == Approx( 1.f ) );
@@ -60,6 +88,37 @@ TEST_CASE( "fp3d_overhead_zoom_smoothly_fades_upper_open_structures",
     CHECK( opacity( .74f ) - .1f < .002f );
     for( int i = 1; i <= 100; ++i ) {
         CHECK( opacity( i / 100.f ) <= opacity( ( i - 1 ) / 100.f ) );
+    }
+}
+
+TEST_CASE( "fp3d_overhead_close_zoom_keeps_character_in_frame", "[fp3d][camera][overhead]" )
+{
+    using namespace fp3d_camera;
+    CHECK( zoom_orbit_distance( 18.f, 1.f ) == Approx( 16.5f ) );
+    CHECK( zoom_orbit_distance( 6.f, 1.f ) == Approx( 5.5f ) );
+    CHECK( zoom_orbit_distance( 5.5f, -1.f ) == Approx( 6.f ) );
+    CHECK( zoom_orbit_distance( 6.5f, 1.f ) == Approx( 5.6666667f ) );
+    CHECK( zoom_orbit_distance( orbit_max_distance, 40.f ) == orbit_min_distance );
+    CHECK( zoom_orbit_distance( orbit_min_distance, -40.f ) == orbit_max_distance );
+    CHECK( open_structure_opacity( orbit_min_distance ) == Approx( .1f ) );
+    for( const float yaw : { 0.f, 90.f, 180.f, 270.f } ) {
+        const auto close = orbit_pose( { yaw, 60.f, orbit_min_distance }, 0.f, 0.f );
+        const frustum frame( close.yaw, close.pitch, 16.f / 9.f );
+        const auto feet = project( close, 16.f / 9.f, 0.f, 0.f, 0.f );
+        const auto head = project( close, 16.f / 9.f, 0.f, 1.8f, 0.f );
+        const auto sprite_top = project( close, 16.f / 9.f, frame.up_x() * 1.8f,
+                                         frame.up_y() * 1.8f, frame.up_z() * 1.8f );
+        REQUIRE( feet );
+        REQUIRE( head );
+        REQUIRE( sprite_top );
+        CHECK( ( *feet )[1] > -1.f );
+        CHECK( ( *head )[1] < 1.f );
+        CHECK( ( *sprite_top )[1] < 1.f );
+        CHECK( ( *sprite_top )[1] - ( *feet )[1] > .75f );
+        const auto floor = pointer_floor( close, 16.f / 9.f, ( *feet )[0], ( *feet )[1] );
+        REQUIRE( floor );
+        CHECK( ( *floor )[0] == Approx( 0.f ).margin( .0001f ) );
+        CHECK( ( *floor )[1] == Approx( 0.f ).margin( .0001f ) );
     }
 }
 
@@ -263,7 +322,7 @@ TEST_CASE( "fp3d_overhead_camera_orbits_the_pivot_and_looks_down", "[fp3d][camer
              0.f, 45.f, 90.f, 179.f, 270.f, 359.f, 720.f
          } ) {
         for( const float distance : {
-                 6.f, 12.f, 18.f, 48.f, 2.f, 400.f
+                 1.5f, 6.f, 12.f, 18.f, 48.f, 2.f, 400.f
              } ) {
             CAPTURE( azimuth, distance );
             view.azimuth = azimuth;
@@ -273,7 +332,7 @@ TEST_CASE( "fp3d_overhead_camera_orbits_the_pivot_and_looks_down", "[fp3d][camer
                                               fp3d_camera::orbit_max_distance );
             const float dx = pose.eye.x - 3.5f;
             const float dy = pose.eye.y - ( -2.25f );
-            const float dz = pose.eye.height - fp3d_camera::orbit_pivot_height;
+            const float dz = pose.eye.height - fp3d_camera::orbit_focus_height( clamped );
             CHECK( std::sqrt( dx * dx + dy * dy + dz * dz ) == Approx( clamped ).margin( .01 ) );
             // Looking down means a negative height component in the shared
             // forward convention: ( cos(p)*sin(y), -cos(p)*cos(y), -sin(p) ).
@@ -295,6 +354,32 @@ TEST_CASE( "fp3d_overhead_camera_orbits_the_pivot_and_looks_down", "[fp3d][camer
     CHECK( fp3d_camera::orbit_pose( view, 0, 0 ).pitch >= 5 );
     view.elevation = 120;
     CHECK( fp3d_camera::orbit_pose( view, 0, 0 ).pitch <= 89 );
+}
+
+TEST_CASE( "fp3d_overhead_continuous_follow_preserves_position_and_velocity", "[fp3d][camera]" )
+{
+    fp3d_camera::follower camera;
+    const tripoint_abs_ms start( 1000000, -1000000, 0 );
+    camera.confirm( start, 0, false, true );
+    const auto east = start + tripoint_rel_ms::east;
+    camera.confirm( east, 150, true, true );
+    const float before = camera.relative_to( start, 299 ).x;
+    const float at = camera.relative_to( start, 300 ).x;
+    CHECK( at > before );
+    CHECK( at < 1.f );
+    const auto second = east + tripoint_rel_ms::east;
+    camera.confirm( second, 300, true, true );
+    CHECK( camera.relative_to( start, 300 ).x == Approx( at ) );
+    const float next = camera.relative_to( start, 301 ).x;
+    CHECK( next > at );
+    CHECK( next - at == Approx( at - before ).margin( .0005 ) );
+    camera.confirm( second, 350, true, true );
+    CHECK( camera.relative_to( second, 1200 ).x == 0.f );
+    camera.confirm( east, 1250, true, true );
+    CHECK( camera.relative_to( east, 1250 ).x == Approx( 1.f ) );
+    CHECK( camera.relative_to( east, 2000 ).x == 0.f );
+    camera.confirm( start, 2010, false, true );
+    CHECK( camera.relative_to( start, 2010 ).x == 0.f );
 }
 
 TEST_CASE( "fp3d_camera_follows_only_confirmed_positions", "[fp3d][camera]" )

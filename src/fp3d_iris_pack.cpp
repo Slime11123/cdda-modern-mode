@@ -37,7 +37,8 @@ std::optional<shader_stage> stage_for( std::string_view extension )
 
 bool program_name( std::string_view name )
 {
-    if( name == "shadow" || name == "final" || name.substr( 0, 8 ) == "gbuffers" ||
+    if( name == "dh_terrain" || name == "dh_water" || name == "dh_shadow" || name == "dh_generic" ||
+        name == "shadow" || name == "final" || name.substr( 0, 8 ) == "gbuffers" ||
         name.substr( 0, 7 ) == "shadow_" ) {
         return true;
     }

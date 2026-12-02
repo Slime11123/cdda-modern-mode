@@ -314,6 +314,7 @@ class target_ui
 
 #if defined(TILES) && defined(ENABLE_FP3D)
         bool modern_aim = false;
+        bool reticle_aim = false;
         std::string aim_button_action;
         SDL_Texture_Ptr weapon_icon;
         void draw_modern_aim();
@@ -2724,7 +2725,12 @@ target_handler::trajectory target_ui::run()
     ui_adaptor ui;
 #if defined(TILES) && defined(ENABLE_FP3D)
     modern_aim = mode == TargetMode::Fire && fp3d_compositor::survival_menu_available() &&
-                 ( fp3d_compositor::overhead() || fp3d_compositor::modern_2d_world() );
+                 ( fp3d_compositor::view_3d() || fp3d_compositor::modern_2d_world() );
+    reticle_aim = modern_aim && fp3d_compositor::view_3d() &&
+                  fp3d_compositor::preferred_camera() != fp3d_camera::view_mode::overhead;
+    if( reticle_aim ) {
+        snap_to_target = false;
+    }
     on_out_of_scope end_modern_aim( [this]() {
         if( modern_aim ) {
             fp3d_compositor::aiming::set_active( false );
@@ -2799,7 +2805,11 @@ target_handler::trajectory target_ui::run()
         return traj; // nothing to attack.
     }
 
-    if( activity && activity->abort_if_no_targets && targets.empty() ) {
+    if( activity && activity->abort_if_no_targets && targets.empty()
+#if defined(TILES) && defined(ENABLE_FP3D)
+        && !reticle_aim
+#endif
+    ) {
         // this branch is taken when already shot once and re-entered
         // aiming, if no targets are available we want to abort so
         // players don't arrive at aiming ui with nothing to shoot at.
@@ -2818,9 +2828,21 @@ target_handler::trajectory target_ui::run()
     } else {
         initial_dst = choose_initial_target();
     }
+#if defined(TILES) && defined(ENABLE_FP3D)
+    if( reticle_aim ) {
+        snap_to_target = false;
+        shifting_view = false;
+        set_view_offset( tripoint_rel_ms::zero );
+        const auto target = fp3d_compositor::firing_target( range );
+        initial_dst = target ? here.get_bub( *target ) : src;
+    }
+#endif
     const bool cursor_moved = set_cursor_pos( initial_dst );
     // A tile reached via edge panning may be outside the unpanned view.
     if( opening_at_click && !reentered && cursor_moved && dst != src &&
+#if defined(TILES) && defined(ENABLE_FP3D)
+        !reticle_aim &&
+#endif
         !g->is_in_viewport( dst, 1 ) ) {
         set_view_offset( dst - src );
     }
@@ -2882,7 +2904,15 @@ target_handler::trajectory target_ui::run()
                 } else {
                     action = ctxt.handle_input( timeout > 0 ? std::min( timeout, 32 ) : 32 );
                     const input_event raw = ctxt.get_raw_input();
-                    if( raw.type == input_event_t::mouse && ImGui::GetIO().WantCaptureMouse ) {
+                    if( reticle_aim ) {
+                        const std::string mouse_action = fp3d_compositor::aiming::take_action();
+                        if( !mouse_action.empty() ) {
+                            action = mouse_action;
+                        } else if( raw.type == input_event_t::mouse ) {
+                            action = "TIMEOUT";
+                        }
+                    }
+                    if( !reticle_aim && raw.type == input_event_t::mouse && ImGui::GetIO().WantCaptureMouse ) {
                         skip_redraw = true;
                         continue;
                     }
@@ -2900,6 +2930,28 @@ target_handler::trajectory target_ui::run()
         }
 
 #if defined(TILES) && defined(ENABLE_FP3D)
+        if( reticle_aim ) {
+            if( fp3d_compositor::aiming::menu_open() ) {
+                if( action == "QUIT" ) {
+                    fp3d_compositor::aiming::set_menu_open( false );
+                }
+                continue;
+            }
+            const auto target = fp3d_compositor::firing_target( range );
+            set_cursor_pos( target ? here.get_bub( *target ) : src );
+            update_status();
+            // Never use the native grid cursor or snap-to-target in a reticle view.
+            if( action == "MOUSE_MOVE" || action == "TIMEOUT" || action == "SELECT" ||
+                action == "NEXT_TARGET" || action == "PREV_TARGET" || action == "CENTER" ||
+                action == "TOGGLE_SNAP_TO_TARGET" || action == "TOGGLE_MOVE_CURSOR_VIEW" ||
+                action == "LEVEL_UP" || action == "LEVEL_DOWN" ||
+                ctxt.get_direction_rel_ms( action ) ) {
+                continue;
+            }
+            if( ( action == "FIRE" || action == "AIM" ) && !target ) {
+                continue;
+            }
+        }
         if( action == "CLOSEST_TARGET" ) {
             if( !targets.empty() ) {
                 set_cursor_pos( targets.front() );
@@ -2909,7 +2961,11 @@ target_handler::trajectory target_ui::run()
 #endif
 
         // If an aiming mode is selected, use "*_SHOT" instead of "FIRE"
-        if( mode == TargetMode::Fire && action == "FIRE" && aim_mode->has_threshold ) {
+        if( mode == TargetMode::Fire && action == "FIRE" && aim_mode->has_threshold
+#if defined(TILES) && defined(ENABLE_FP3D)
+            && !reticle_aim
+#endif
+        ) {
             action = aim_mode->action;
         }
 
@@ -2955,6 +3011,11 @@ target_handler::trajectory target_ui::run()
             if( !can_skip_confirm && !confirm_non_enemy_target() ) {
                 continue;
             }
+#if defined(TILES) && defined(ENABLE_FP3D)
+            if( reticle_aim ) {
+                apply_aim_turning_penalty();
+            }
+#endif
             set_last_target();
             loop_exit_code = ExitCode::Fire;
             break;
@@ -3887,6 +3948,13 @@ bool target_ui::action_aim()
     const double min_recoil = calculate_aim_cap( *you, dst );
     double hold_recoil = you->recoil;
     for( int i = 0; i < 10; ++i ) {
+#if defined(TILES) && defined(ENABLE_FP3D)
+        if( reticle_aim && ( you->get_moves() <= 0 ||
+            you->recoil <= min_recoil ||
+            ( aim_mode->has_threshold && you->recoil <= aim_mode->threshold ) ) ) {
+            break;
+        }
+#endif
         do_aim( *you, *relevant, min_recoil );
     }
     add_msg_debug( debugmode::debug_filter::DF_BALLISTIC,
@@ -4132,7 +4200,14 @@ void target_ui::draw_modern_aim()
     // Drawn before the weapon panel so its measured height reserves the space
     // it actually needs; a wrapped bar can never be covered by the panel.
     float bar_height = m.button + 2 * pad;
-    {
+    if( reticle_aim ) {
+        ImGui::SetNextWindowPos( ImVec2( view.Pos.x + view.Size.x * .5f,
+                                 view.Pos.y + view.Size.y - pad ), ImGuiCond_Always, ImVec2( .5f, 1.f ) );
+        if( ImGui::Begin( "##reticle_aim_controls", nullptr, autosize | ImGuiWindowFlags_NoInputs ) ) {
+            info( _( "LMB: Fire   RMB: Aim   MMB: Aiming method   R: Reload   Esc: Exit" ) );
+        }
+        ImGui::End();
+    } else {
         struct quick_action {
             std::string label;
             const char *action;
@@ -4293,7 +4368,9 @@ void target_ui::draw_modern_aim()
         // ---- D. aiming method and shot cost -------------------------------
         aim_hud_section( _( "Aiming method" ), m );
         ImGui::SetNextItemWidth( -1 );
-        if( ImGui::BeginCombo( "##aiming_method", aim_name( *aim_mode ).c_str() ) ) {
+        if( reticle_aim ) {
+            info( aim_name( *aim_mode ), c_yellow );
+        } else if( ImGui::BeginCombo( "##aiming_method", aim_name( *aim_mode ).c_str() ) ) {
             for( auto it = aim_types.begin(); it != aim_types.end(); ++it ) {
                 if( ImGui::Selectable( aim_name( *it ).c_str(), it == aim_mode ) ) {
                     aim_mode = it;
@@ -4302,11 +4379,12 @@ void target_ui::draw_modern_aim()
             }
             ImGui::EndCombo();
         }
-        const std::string moves = can_fire ? colorize( std::to_string( predictions.front().moves ),
-                                  c_light_blue ) : "-";
+        const std::string moves = can_fire && !predictions.empty() ?
+                                  colorize( std::to_string( predictions.front().moves ), c_light_blue ) : "-";
         ImGui::Spacing();
         info( string_format( "%s: %s", _( "Moves to fire" ), moves ) );
 
+        if( !reticle_aim ) {
         // ---- E. shot actions ----------------------------------------------
         ImGui::PushStyleColor( ImGuiCol_Separator, fp3d_survival_style::color( fp3d_survival_style::item ) );
         ImGui::Separator();
@@ -4321,9 +4399,45 @@ void target_ui::draw_modern_aim()
         // translated in every language catalog.
         button( _( "Stop Aiming" ), "STOPAIM", ImVec2( -1, m.button * .8f ) );
         ImGui::EndDisabled();
+        }
     }
     ImGui::End();
     ImGui::PopStyleVar( 5 );
+
+    if( reticle_aim && fp3d_compositor::aiming::menu_open() ) {
+        ImGui::SetNextWindowPos( ImVec2( view.Pos.x + view.Size.x * .5f,
+                                 view.Pos.y + view.Size.y * .5f ), ImGuiCond_Always, ImVec2( .5f, .5f ) );
+        const float wheel = std::min( view.Size.x * .85f, std::min( view.Size.y * .8f, m.em * 25.f ) );
+        ImGui::SetNextWindowSize( ImVec2( wheel, wheel ) );
+        if( ImGui::Begin( "##reticle_aim_wheel", nullptr, flags ) ) {
+            const float center = wheel * .5f;
+            const float radius = wheel * .28f;
+            ImGui::GetWindowDrawList()->AddCircle( ImVec2( ImGui::GetWindowPos().x + center,
+                    ImGui::GetWindowPos().y + center ), radius, IM_COL32( 193, 154, 86, 150 ), 48, 2.f );
+            size_t index = 0;
+            for( auto it = aim_types.begin(); it != aim_types.end(); ++it, ++index ) {
+                const float angle = -1.57079633f + 6.28318531f * static_cast<float>( index ) /
+                                    static_cast<float>( aim_types.size() );
+                const float width = wheel * .39f;
+                const float height = m.button;
+                ImGui::SetCursorPos( ImVec2( center + radius * std::cos( angle ) - width * .5f,
+                                             center + radius * std::sin( angle ) - height * .5f ) );
+                ImGui::PushID( static_cast<int>( index ) );
+                if( ImGui::Button( aim_name( *it ).c_str(), ImVec2( width, height ) ) ) {
+                    aim_mode = it;
+                    you->preferred_aiming_mode = aim_mode->action;
+                    fp3d_compositor::aiming::set_menu_open( false );
+                }
+                ImGui::PopID();
+            }
+            ImGui::SetCursorPos( ImVec2( wheel * .34f, center - m.button * .5f ) );
+            if( ImGui::Button( _( "Exit" ), ImVec2( wheel * .32f, m.button ) ) ) {
+                fp3d_compositor::aiming::set_menu_open( false );
+                aim_button_action = "QUIT";
+            }
+        }
+        ImGui::End();
+    }
 }
 #endif
 

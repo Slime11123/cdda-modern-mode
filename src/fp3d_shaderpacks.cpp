@@ -30,6 +30,7 @@
 #include "path_info.h"
 #include "json_loader.h"
 #include "options.h"
+#include "fp3d_horizons.h"
 
 namespace fp3d_shaderpacks
 {
@@ -47,6 +48,8 @@ namespace
 bool choice_loaded = false;
 std::uint64_t iris_gpu_revision = 0;
 bool iris_gpu_active = false;
+std::uint64_t dh_gpu_revision = 0;
+std::array<unsigned, 3> dh_gpu_draws{};
 std::string iris_gpu_error;
 
 bool retired_selection( const std::string &id )
@@ -216,9 +219,21 @@ iris_selection selected_iris_pack()
 {
     restore_choice();
     static iris_selection current{};
+    const bool wants_dh = choice != "off" && get_option<bool>( "FP3D_HORIZONS_DH" ) &&
+                          fp3d_horizons::selected_mode() == fp3d_horizons::mode::advanced;
+    const auto has_dh_files = []( const fp3d_iris::pack_source &source ) {
+        return std::any_of( source.programs.begin(), source.programs.end(), []( const std::string &path ) {
+            return std::string_view( path ).substr( path.find_last_of( '/' ) + 1 ) == "dh_terrain";
+        } );
+    };
+    if( current.revision == selection_revision && current.source &&
+        current.want_dh != ( wants_dh && has_dh_files( *current.source ) ) ) {
+        ++selection_revision;
+    }
     if( current.revision != selection_revision ) {
         current.revision = selection_revision;
         current.source.reset();
+        current.want_dh = false;
         if( choice == "off" ) {
             iris_original_pack.reset();
         } else {
@@ -232,6 +247,7 @@ iris_selection selected_iris_pack()
                 load_iris_configuration( *configured );
             }
             current.source = std::move( configured );
+            current.want_dh = wants_dh && has_dh_files( *current.source );
         }
     }
     return current;
@@ -547,11 +563,23 @@ constexpr std::array<const char *, 5> iris_host_defines{
 };
 constexpr std::string_view iris_feature_prefix = "IRIS_FEATURE_";
 
-void append_iris_defines( std::vector<std::string> &args, const std::set<std::string> &features )
+void append_iris_defines( std::vector<std::string> &args, const std::set<std::string> &features,
+                          bool dh = false )
 {
     args.insert( args.end(), iris_host_defines.begin(), iris_host_defines.end() );
     for( const auto &feature : features ) {
         args.emplace_back( "--define=" + std::string( iris_feature_prefix ) + feature + "=1" );
+    }
+    if( dh ) {
+        args.emplace_back( "--define=DISTANT_HORIZONS=1" );
+        // Iris StandardMacros and the DH API EDhApiBlockMaterial indices.
+        static constexpr std::array<const char *, 16> dh_blocks{
+            "UNKNOWN", "LEAVES", "STONE", "WOOD", "METAL", "DIRT", "LAVA", "DEEPSLATE", "SNOW",
+            "SAND", "TERRACOTTA", "NETHER_STONE", "WATER", "GRASS", "AIR", "ILLUMINATED"
+        };
+        for( size_t i = 0; i < dh_blocks.size(); ++i ) {
+            args.emplace_back( "--define=DH_BLOCK_" + std::string( dh_blocks[i] ) + "=" + std::to_string( i ) );
+        }
     }
 }
 
@@ -826,10 +854,13 @@ void iris_cache_publish( const fs::path &stamp, const std::string &key,
 
 fp3d_iris::property_macros probe_iris_property_macros( const fp3d_iris::pack_source &pack,
         const fs::path &cache, const std::string &python, const std::string &script,
-        const std::set<std::string> &device_features, const std::string &identity )
+        const std::set<std::string> &device_features, const std::string &identity, bool dh = false )
 {
     using namespace fp3d_iris;
     property_macros active;
+    if( dh ) {
+        active.emplace( "DISTANT_HORIZONS", "1" );
+    }
     for( const auto &feature : device_features ) {
         active.emplace( std::string( iris_feature_prefix ) + feature, "1" );
     }
@@ -907,7 +938,7 @@ fp3d_iris::property_macros probe_iris_property_macros( const fp3d_iris::pack_sou
     }
     std::vector<std::string> args{ python, script, input.u8string(), output.u8string(), "--stage",
                                   stage, "--preprocess-only" };
-    append_iris_defines( args, device_features );
+    append_iris_defines( args, device_features, dh );
     for( const auto &name : names ) {
         args.emplace_back( "--probe-macro=" + name );
     }
@@ -937,6 +968,56 @@ fp3d_iris::property_macros probe_iris_property_macros( const fp3d_iris::pack_sou
         if( !ignored ) { iris_cache_publish( stamp, key, { cached } ); }
     }
     return active;
+}
+
+// Photon 1.4 samples one cloud pixel per 4x4 block and normally fills the
+// remaining pixels from history. On a disocclusion, spatially reconstruct
+// the current samples rather than displaying the raw repeated block.
+// Match the actual shader interface and statements, not a pack filename.
+// The original archive remains untouched and the modified source is hashed.
+static void adapt_cloud_disocclusion( std::string &source )
+{
+    const std::string marker = "disocclusion = disocclusion || world_age_changed;";
+    const std::string begin = "if (disocclusion) {";
+    const std::string end = "history.z = ambient_scattering;";
+    const auto at = source.find( marker );
+    if( at == std::string::npos ||
+        source.find( "clouds_checkerboard_offsets" ) == std::string::npos ||
+        source.find( "out vec4 clouds_history" ) == std::string::npos ||
+        source.find( "out vec3 clouds_data" ) == std::string::npos ) {
+        return;
+    }
+    const auto first = source.find( begin, at + marker.size() );
+    const auto last = first == std::string::npos ? first : source.find( end, first );
+    if( last == std::string::npos ) {
+        return;
+    }
+    const auto close = source.find( '}', last + end.size() );
+    if( close == std::string::npos ) {
+        return;
+    }
+    source.replace( first, close - first + 1, R"glsl(if (disocclusion) {
+        // Cataclysm Iris: reconstruct newly exposed sky from the current low
+        // resolution samples, independent of stale temporal data.
+        ivec2 phase = clouds_checkerboard_offsets[frameCounter % checkerboard_area];
+        vec2 grid = (vec2(dst_texel) - vec2(phase)) / float(CLOUDS_TEMPORAL_UPSCALING);
+        ivec2 base = ivec2(floor(grid));
+        vec2 weight = fract(grid);
+        ivec2 hi = max(ivec2(0), ivec2(vec2(textureSize(colortex9, 0)) * taau_render_scale) - 1);
+        ivec2 a = clamp(base, ivec2(0), hi);
+        ivec2 b = clamp(base + ivec2(1, 0), ivec2(0), hi);
+        ivec2 c = clamp(base + ivec2(0, 1), ivec2(0), hi);
+        ivec2 d = clamp(base + ivec2(1, 1), ivec2(0), hi);
+        vec4 lo = mix(texelFetch(colortex9, a, 0), texelFetch(colortex9, b, 0), weight.x);
+        vec4 up = mix(texelFetch(colortex9, c, 0), texelFetch(colortex9, d, 0), weight.x);
+        clouds_history = max0(mix(lo, up, weight.y));
+        float scatter_lo = mix(texelFetch(colortex10, a, 0).y, texelFetch(colortex10, b, 0).y, weight.x);
+        float scatter_up = mix(texelFetch(colortex10, c, 0).y, texelFetch(colortex10, d, 0).y, weight.x);
+        clouds_data = vec3(apparent_distance, 1.0, mix(scatter_lo, scatter_up, weight.y));
+        return;
+    })glsl" );
+    source.replace( at, marker.size(),
+                    "disocclusion = disocclusion || world_age_changed || frameCounter == 0;" );
 }
 
 bool graphics_only_discards( const fp3d_iris::pack_text &pack, const fp3d_iris::program_source_job &job )
@@ -997,7 +1078,8 @@ bool check_required_iris_features( const std::vector<std::string> &required,
 
 iris_compile_state compile_iris_sources( iris_selection selection, const fs::path &cache,
         const std::string &python, const std::string &script, const std::string &dxc,
-        const std::set<std::string> &device_features, iris_compile_job &progress )
+        const std::set<std::string> &device_features, iris_compile_job &progress,
+        bool dh_variant = false )
 {
     using namespace fp3d_iris;
     iris_compile_state result;
@@ -1022,11 +1104,24 @@ iris_compile_state compile_iris_sources( iris_selection selection, const fs::pat
         return result;
     }
     const auto start = std::chrono::steady_clock::now();
-    const auto identity = iris_fast_identity( *selection.source, python, script, dxc, device_features );
+    auto identity = iris_fast_identity( *selection.source, python, script, dxc, device_features );
+    if( dh_variant && !identity.empty() ) {
+        cache_field( identity, "horizons-native-dh-interface-1" );
+    }
     size_t fast_hits = 0;
     size_t compiler_calls = 0;
     const auto macros = probe_iris_property_macros( *selection.source, cache, python, script,
-                        device_features, identity );
+                        device_features, identity, dh_variant );
+    const auto dh = inspect_distant_horizons( *selection.source, macros );
+    result.dh_terrain_detected = dh.terrain;
+    result.dh_water_detected = dh.water;
+    result.dh_shadow_detected = dh.shadow;
+    result.dh_declarations_invalid = dh.invalid;
+    if( dh_variant && ( !dh.terrain || !dh.water || dh.invalid ) ) {
+        result.dh_fallback = "DH terrain and water require active graphics pairs.";
+        return result;
+    }
+    result.dh_variant = dh_variant;
     auto plan = prepare_pack_compilation( *selection.source, macros );
     if( !plan.error.empty() ) {
         result.diagnostics.push_back( plan.error );
@@ -1049,6 +1144,10 @@ iris_compile_state compile_iris_sources( iris_selection selection, const fs::pat
     for( size_t index = 0; index < plan.programs.size() && !progress.stop; ++index ) {
         progress.completed = index;
         const auto &job = plan.programs[index];
+        const bool dh_geometry = job.name == "dh_terrain" || job.name == "dh_water" || job.name == "dh_shadow";
+        if( ( dh_geometry && !dh_variant ) || job.name == "dh_generic" ) {
+            continue;
+        }
         if( job.error.empty() && !result.properties.buffer_flips.count( job.name ) &&
             graphics_only_discards( selection.source->text, job ) ) {
             result.inactive_graphics_programs.push_back( job.name );
@@ -1073,9 +1172,10 @@ iris_compile_state compile_iris_sources( iris_selection selection, const fs::pat
         auto &program_diagnostics = water ? result.water_diagnostics :
                                     hand ? hand_diagnostics : result.diagnostics;
         const size_t first_stage = result.stages.size();
-        const bool shadow = is_iris_shadow_program( job.name );
+        const bool shadow = is_iris_shadow_program( job.name ) || job.name == "dh_shadow";
         const bool terrain = is_iris_terrain_program( job.name ) || is_iris_model_program( job.name );
-        const bool native_geometry = shadow || terrain || water || hand || job.name == "gbuffers_weather";
+        const bool native_geometry = dh_geometry || shadow || terrain || water || hand ||
+                                     job.name == "gbuffers_weather";
         const bool geometry = job.name.compare( 0, 8, "gbuffers" ) == 0 || job.name == "shadow" ||
                               job.name.compare( 0, 7, "shadow_" ) == 0;
         const size_t compute = job.stages.count( shader_stage::compute );
@@ -1122,13 +1222,16 @@ iris_compile_state compile_iris_sources( iris_selection selection, const fs::pat
                 program_diagnostics.push_back( name + ": Iris requires a successfully compiled vertex interface" );
                 continue;
             }
-            const auto expanded = expand_includes( selection.source->text, name );
+            auto expanded = expand_includes( selection.source->text, name );
             if( !expanded.error.empty() ) {
                 program_diagnostics.push_back( expanded.error );
                 continue;
             }
             const std::string stage = kind == shader_stage::vertex ? "vert" :
                                       kind == shader_stage::fragment ? "frag" : "comp";
+            if( kind == shader_stage::fragment ) {
+                adapt_cloud_disocclusion( expanded.source );
+            }
             const std::string stem = std::to_string( index ) + "." + stage;
             const auto input = cache / ( stem + "." + std::to_string( SDL_GetPerformanceCounter() ) + ".glsl" );
             const auto output = cache / ( stem + ".dxil" );
@@ -1142,7 +1245,7 @@ iris_compile_state compile_iris_sources( iris_selection selection, const fs::pat
             }
             std::vector<std::string> args{ python, script, input.u8string(), output.u8string(), "--stage",
                     stage, "--auto-pack-bindings", "--format", "dxil", "--reflect", "--cache" };
-            append_iris_defines( args, optional_features );
+            append_iris_defines( args, optional_features, dh_variant );
             if( native_geometry ) {
                 args.push_back( "--native-atlas-coverage" );
             }
@@ -1153,6 +1256,9 @@ iris_compile_state compile_iris_sources( iris_selection selection, const fs::pat
                 if( native_geometry ) {
                     args.push_back( "--camera-relative-vertices" );
                 }
+                if( dh_geometry ) {
+                    args.push_back( "--native-dh-vertices" );
+                }
                 if( water ) {
                     args.push_back( "--water-corner-lights" );
                 }
@@ -1161,6 +1267,9 @@ iris_compile_state compile_iris_sources( iris_selection selection, const fs::pat
                 }
             } else if( stage == "frag" ) {
                 args.insert( args.end(), { "--link-vertex-layout", vertex_layout.u8string() } );
+                if( job.name == "dh_water" ) {
+                    args.push_back( "--native-dh-water-depth" );
+                }
             }
             if( stage == "comp" || ( stage == "vert" && shadow ) ) {
                 for( const auto &[image, description] : result.properties.custom_images ) {
@@ -1349,8 +1458,22 @@ const iris_compile_state &poll_iris_compilation()
             compile_future = std::async( std::launch::async, [selection, cache, compiler, progress = compile_job,
         features = iris_device_features] {
             try {
-                return compile_iris_sources( selection, cache, compiler.python, compiler.script,
-                                             compiler.dxc, features, *progress );
+                std::string dh_fallback;
+                if( selection.want_dh ) {
+                    auto dh = compile_iris_sources( selection, cache / "dh-v1", compiler.python, compiler.script,
+                                                     compiler.dxc, features, *progress, true );
+                    if( progress->stop || ( dh.dh_variant && !dh.stages.empty() && dh.diagnostics.empty() ) ) {
+                        return dh;
+                    }
+                    dh_fallback = !dh.dh_fallback.empty() ? std::move( dh.dh_fallback ) :
+                                  dh.diagnostics.empty() ? "No runnable DH stages" : dh.diagnostics.front();
+                    SDL_LogWarn( SDL_LOG_CATEGORY_RENDER, "Cataclysm Iris DH compile fallback: %s",
+                                 dh_fallback.c_str() );
+                }
+                auto ordinary = compile_iris_sources( selection, cache, compiler.python, compiler.script,
+                                                       compiler.dxc, features, *progress );
+                ordinary.dh_fallback = std::move( dh_fallback );
+                return ordinary;
             } catch( const std::exception &error ) {
                 return iris_compile_state{ selection.revision, false, {}, { error.what() } };
             }
@@ -1560,6 +1683,24 @@ std::string status()
         !iris.graphics_fallbacks.empty() || !iris.unavailable_optional_features.empty() ) {
         std::string summary = "Cataclysm Iris 已编译 " + std::to_string( iris.stages.size() ) +
                               " 个阶段，阻塞诊断 " + std::to_string( iris.diagnostics.size() ) + " 条。";
+        if( fp3d_horizons::selected_mode() == fp3d_horizons::mode::advanced ) {
+            if( !get_option<bool>( "FP3D_HORIZONS_DH" ) ) {
+                summary += "\nDH 联动未开启。";
+            } else if( !iris.dh_fallback.empty() ) {
+                summary += "\nDH 编译或接口检查失败，使用普通 Iris 回退。\n" + iris.dh_fallback.substr( 0, 230 );
+            } else if( !iris.dh_variant ) {
+                summary += iris.dh_terrain_detected || iris.dh_water_detected ?
+                           "\nDH 程序不完整，使用普通 Iris 回退。" : "\n光影包未提供适用的 DH 程序，使用通用远景。";
+            } else if( iris.revision == dh_gpu_revision && ( dh_gpu_draws[0] || dh_gpu_draws[1] ) ) {
+                summary += dh_gpu_draws[0] && dh_gpu_draws[1] ? "\n原生 DH 地形与水面已执行。" :
+                           dh_gpu_draws[0] ? "\n原生 DH 地形已执行，等待水面验证。" : "\n原生 DH 水面已执行，等待地形验证。";
+                if( dh_gpu_draws[2] ) {
+                    summary += "\n原生 DH 阴影已执行。";
+                }
+            } else {
+                summary += "\nDH 程序等待场景绘制验证。";
+            }
+        }
         if( !iris.graphics_fallbacks.empty() ) {
             summary += "\n部分兼容，配置了 " + std::to_string( iris.graphics_fallbacks.size() ) + " 项功能回退。";
         }
@@ -1601,6 +1742,21 @@ std::string status()
         return summary;
     }
     return report;
+}
+
+void report_dh_frame( std::uint64_t revision, const std::array<unsigned, 3> &draws )
+{
+    if( dh_gpu_revision != revision ) {
+        dh_gpu_revision = revision;
+        dh_gpu_draws.fill( 0 );
+    }
+    static constexpr std::array<const char *, 3> programs{ "dh_terrain", "dh_water", "dh_shadow" };
+    for( size_t i = 0; i < draws.size(); ++i ) {
+        if( draws[i] && !dh_gpu_draws[i] ) {
+            SDL_LogInfo( SDL_LOG_CATEGORY_RENDER, "Cataclysm Iris submitted %s: %u batches", programs[i], draws[i] );
+        }
+        dh_gpu_draws[i] = std::max( dh_gpu_draws[i], draws[i] );
+    }
 }
 
 } // namespace fp3d_shaderpacks

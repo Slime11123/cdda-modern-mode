@@ -1141,3 +1141,48 @@ TEST_CASE( "bresenham_vs_shadowcasting", "[.]" )
 {
     shadowcasting_runoff( 1, true );
 }
+
+// CCO: measure the native ledge pass with a deterministic sparse lower floor.
+TEST_CASE( "cco_ledge_pass_benchmark", "[.][cco][benchmark][shadowcasting]" )
+{
+    map &here = get_map();
+    std::vector<std::unique_ptr<level_cache>> layers;
+    array_of_grids_of<float> seen{};
+    array_of_grids_of<const bool> floors{};
+    for( int z = 0; z < OVERMAP_LAYERS; ++z ) {
+        layers.emplace_back( std::make_unique<level_cache>() );
+        seen[z] = &layers.back()->seen_cache;
+        floors[z] = &layers.back()->floor_cache;
+        for( int x = 0; x < MAPSIZE_X; ++x ) {
+            for( int y = 0; y < MAPSIZE_Y; ++y ) {
+                ( *seen[z] )[x][y] = 0.0f;
+                layers.back()->floor_cache[x][y] = true;
+            }
+        }
+    }
+    const tripoint_bub_ms origin( 65, 65, 0 );
+    BENCHMARK( "ledge pass with no visible lower tiles" ) {
+        here.seen_cache_process_ledges( seen, floors, origin );
+    };
+    // Compare the original traversal against the production pass exactly.
+    for( int x = 60; x < 70; ++x ) {
+        for( int y = 60; y < 70; ++y ) {
+            ( *seen[OVERMAP_DEPTH - 1] )[x][y] = 1.0f;
+        }
+    }
+    auto expected = std::make_unique<level_cache>();
+    expected->seen_cache = *seen[OVERMAP_DEPTH - 1];
+    for( int x = 60; x < 70; ++x ) {
+        for( int y = 60; y < 70; ++y ) {
+            if( here.ledge_coverage( origin, tripoint_bub_ms( x, y, -1 ) ) > 100 ) {
+                expected->seen_cache[x][y] = 0.0f;
+            }
+        }
+    }
+    here.seen_cache_process_ledges( seen, floors, origin );
+    for( int x = 0; x < MAPSIZE_X; ++x ) {
+        for( int y = 0; y < MAPSIZE_Y; ++y ) {
+            REQUIRE( ( *seen[OVERMAP_DEPTH - 1] )[x][y] == expected->seen_cache[x][y] );
+        }
+    }
+}

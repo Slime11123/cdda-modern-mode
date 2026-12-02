@@ -328,3 +328,48 @@ TEST_CASE( "active_monster_drops", "[active_item][map]" )
     }
     CHECK( dropped_bag.empty() );
 }
+
+// CCO P0: measure native map simulation without a renderer or a player save.
+TEST_CASE( "cco_native_map_cache_benchmark", "[.][cco][benchmark][map]" )
+{
+    clear_map( -2, 4 );
+    map &here = get_map();
+    avatar &you = get_avatar();
+    const tripoint_bub_ms original_pos = you.pos_bub( here );
+    const on_out_of_scope restore_position( [&]() {
+        you.setpos( here, original_pos );
+        here.invalidate_map_cache( 0 );
+    } );
+    const tripoint_bub_ms a( 65, 65, 0 );
+    const tripoint_bub_ms b( 66, 65, 0 );
+    const ter_str_id floor( "t_floor" );
+    REQUIRE( floor.is_valid() );
+    REQUIRE( here.inbounds( a ) );
+    REQUIRE( here.inbounds( b ) );
+    here.ter_set( a, floor );
+    here.ter_set( b, floor );
+    you.setpos( here, a );
+    here.build_map_cache( 0, true );
+
+    const std::string flag( "NOITEM" );
+    REQUIRE( here.has_flag( flag, a ) ==
+             here.has_flag( ter_furn_flag::TFLAG_NOITEM, a ) );
+
+    BENCHMARK( "native map flag string lookup" ) {
+        return here.has_flag( flag, a );
+    };
+    BENCHMARK( "native map flag enum lookup" ) {
+        return here.has_flag( ter_furn_flag::TFLAG_NOITEM, a );
+    };
+    BENCHMARK( "native map cache warm unchanged position (no lightmap)" ) {
+        here.build_map_cache( 0, true );
+    };
+    BENCHMARK( "native map cache alternating position (no lightmap)" ) {
+        you.setpos( here, you.pos_bub( here ) == a ? b : a );
+        here.build_map_cache( 0, true );
+    };
+    BENCHMARK( "native map cache dirty z0 (no lightmap)" ) {
+        here.invalidate_map_cache( 0 );
+        here.build_map_cache( 0, true );
+    };
+}
