@@ -96,7 +96,7 @@ class diary
         /*static method to open a diary ui*/
         static void show_diary_ui( diary *c_diary );
         /*last entry in the diary, will be called after character death */
-        void death_entry();
+        void death_entry( bool prompt = true );
 
         /*serialize and deserialize*/
         bool store();

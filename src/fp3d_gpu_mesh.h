@@ -29,12 +29,13 @@ class indexed_mesh
         // The pipeline declares the input layout for this vertex stream.
         template<typename Vertex>
         bool initialize( SDL_GPUDevice *device, const std::vector<Vertex> &vertices,
-                         const std::vector<std::uint32_t> &indices ) {
+                         const std::vector<std::uint32_t> &indices, Uint32 vertex_usage = 0 ) {
             static_assert( std::is_trivially_copyable_v<Vertex> );
             if( count_ ) {
                 return SDL_SetError( "FP3D indexed mesh already initialized" );
             }
-            return stage_vertices( device, vertices.data(), vertices.size(), sizeof( Vertex ), indices, false );
+            return stage_vertices( device, vertices.data(), vertices.size(), sizeof( Vertex ), indices, false,
+                                   vertex_usage );
         }
 
         // A slot must retire its previous GPU use before staging another mesh.
@@ -60,7 +61,8 @@ class indexed_mesh
 
     private:
         bool stage_vertices( SDL_GPUDevice *device, const void *vertices, size_t vertex_count,
-                             size_t stride, const std::vector<std::uint32_t> &indices, bool retain ) {
+                             size_t stride, const std::vector<std::uint32_t> &indices, bool retain,
+                             Uint32 vertex_usage = 0 ) {
             count_ = 0;
             uploaded_ = false;
             retained_ = retain;
@@ -77,7 +79,7 @@ class indexed_mesh
             }
             const Uint32 vb = static_cast<Uint32>( vertex_count * stride );
             const Uint32 ib = static_cast<Uint32>( indices.size() * sizeof( std::uint32_t ) );
-            if( !vertices_.reserve( device, vb, SDL_GPU_BUFFERUSAGE_VERTEX ) ||
+            if( !vertices_.reserve( device, vb, SDL_GPU_BUFFERUSAGE_VERTEX | vertex_usage ) ||
                 !indices_.reserve( device, ib, SDL_GPU_BUFFERUSAGE_INDEX ) ||
                 !( retain ? vertices_.stage_delta( vertices, vb ) : vertices_.stage( vertices, vb ) ) ||
                 !( retain ? indices_.stage_delta( indices.data(), ib ) :
@@ -148,22 +150,24 @@ class indexed_mesh
         }
 
         bool draw_range( SDL_GPURenderPass *pass, Uint32 first_index, Uint32 index_count,
-                         Uint32 instance_count, Uint32 first_instance ) const {
+                         Uint32 instance_count, Uint32 first_instance,
+                         SDL_GPUBuffer *vertex_override = nullptr ) const {
             if( !pass || !can_draw_range( first_index, index_count, instance_count ) ) {
                 return SDL_SetError( "FP3D mesh not ready for indexed draw" );
             }
-            bind_buffers( pass );
+            bind_buffers( pass, vertex_override );
             SDL_DrawGPUIndexedPrimitives( pass, index_count, instance_count, first_index, 0,
                                           first_instance );
             return true;
         }
 
         bool draw_indirect( SDL_GPURenderPass *pass, SDL_GPUBuffer *commands,
-                            Uint32 command_count, Uint32 byte_offset = 0 ) const {
+                            Uint32 command_count, Uint32 byte_offset = 0,
+                            SDL_GPUBuffer *vertex_override = nullptr ) const {
             if( !pass || !uploaded_ || !commands || !command_count ) {
                 return SDL_SetError( "FP3D mesh not ready for indirect draw" );
             }
-            bind_buffers( pass );
+            bind_buffers( pass, vertex_override );
             SDL_DrawGPUIndexedPrimitivesIndirect( pass, commands, byte_offset, command_count );
             return true;
         }
@@ -193,9 +197,9 @@ class indexed_mesh
         }
 
     private:
-        void bind_buffers( SDL_GPURenderPass *pass ) const {
+        void bind_buffers( SDL_GPURenderPass *pass, SDL_GPUBuffer *vertex_override = nullptr ) const {
             SDL_GPUBufferBinding vertex_binding{};
-            vertex_binding.buffer = vertices_.get();
+            vertex_binding.buffer = vertex_override ? vertex_override : vertices_.get();
             SDL_GPUBufferBinding index_binding{};
             index_binding.buffer = indices_.get();
             SDL_BindGPUVertexBuffers( pass, 0, &vertex_binding, 1 );
@@ -222,6 +226,9 @@ struct indexed_draw {
     Uint32 instance_count;
     SDL_GPUBuffer *instances;
     SDL_GPUBuffer *instance_light = nullptr;
+    SDL_GPUBuffer *vertex_override = nullptr;
+    Uint32 vertex_override_bytes = 0;
+    SDL_GPUBuffer *tangent_override = nullptr;
     bool use_tangents = false;
     Uint32 indirect_index = SDL_MAX_UINT32;
 
@@ -237,21 +244,30 @@ struct indexed_draw {
         return mesh && mesh->can_draw_range( first_index, index_count, instance_count );
     }
 
+    SDL_GPUBuffer *vertex_buffer() const {
+        return vertex_override ? vertex_override : mesh->vertex_buffer();
+    }
+
+    Uint32 native_vertex_bytes() const {
+        return vertex_override ? vertex_override_bytes : mesh->native_vertex_bytes();
+    }
+
     bool record( SDL_GPURenderPass *pass ) const {
         if( !bind_instance_streams( pass ) ) {
             return false;
         }
-        return mesh->draw_range( pass, first_index, index_count, instance_count, first_instance );
+        return mesh->draw_range( pass, first_index, index_count, instance_count, first_instance, vertex_override );
     }
 
     bool record_indirect( SDL_GPURenderPass *pass, SDL_GPUBuffer *commands, Uint32 count ) const {
         return bind_instance_streams( pass ) && mesh->draw_indirect( pass, commands, count,
-                indirect_index * sizeof( SDL_GPUIndexedIndirectDrawCommand ) );
+                indirect_index * sizeof( SDL_GPUIndexedIndirectDrawCommand ), vertex_override );
     }
 
     bool shares_bindings( const indexed_draw &other ) const {
         return mesh == other.mesh && instances == other.instances &&
-               instance_light == other.instance_light && use_tangents == other.use_tangents;
+               instance_light == other.instance_light && use_tangents == other.use_tangents &&
+               vertex_override == other.vertex_override && tangent_override == other.tangent_override;
     }
 
     private:
@@ -268,10 +284,11 @@ struct indexed_draw {
                 SDL_BindGPUVertexBuffers( pass, 2, &binding, 1 );
             }
             if( use_tangents ) {
-                if( !mesh->tangent_buffer() ) {
+                auto *tangent = tangent_override ? tangent_override : mesh->tangent_buffer();
+                if( !tangent ) {
                     return SDL_SetError( "Missing Iris mesh tangent buffer" );
                 }
-                const SDL_GPUBufferBinding binding{ mesh->tangent_buffer(), 0 };
+                const SDL_GPUBufferBinding binding{ tangent, 0 };
                 SDL_BindGPUVertexBuffers( pass, instance_light ? 3 : 2, &binding, 1 );
             }
             return true;

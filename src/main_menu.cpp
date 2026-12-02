@@ -82,6 +82,9 @@ enum class main_menu_opts : int {
     WORLD,
     TUTORIAL,
     SETTINGS,
+#if defined(TILES) && defined(ENABLE_FP3D)
+    MODERN_SETTINGS,
+#endif
     HELP,
     CREDITS,
     QUIT,
@@ -620,6 +623,9 @@ void main_menu::init_strings()
     vMenuItems.emplace_back( pgettext( "Main Menu", "<W|w>orld" ) );
     vMenuItems.emplace_back( pgettext( "Main Menu", "T<u|U>torial Game" ) );
     vMenuItems.emplace_back( pgettext( "Main Menu", "Se<t|T>tings" ) );
+#if defined(TILES) && defined(ENABLE_FP3D)
+    vMenuItems.emplace_back( "现代设置" );
+#endif
     vMenuItems.emplace_back( pgettext( "Main Menu", "H<e|E|?>lp" ) );
     vMenuItems.emplace_back( pgettext( "Main Menu", "<C|c>redits" ) );
 #if !defined(EMSCRIPTEN)
@@ -858,6 +864,25 @@ bool main_menu::opening_screen()
     EM_ASM( window.dispatchEvent( new Event( 'menuready' ) ); );
 #endif
 
+#if defined(TILES) && defined(ENABLE_FP3D)
+    // Both title-screen entry points open the actual gameplay F5 dialog.
+    const auto open_modern_settings = [&]() {
+        if( !fp3d_compositor::requested() ) { return; }
+        const bool backdrop = is_main_menu_demo_active();
+        set_main_menu_demo_active( false );
+        on_out_of_scope restore_title( [&]() {
+            fp3d_compositor::set_input_context( "MAIN_MENU" );
+            set_main_menu_demo_active( backdrop );
+            init_strings();
+            init_windows();
+            ui.mark_resize();
+            ui_manager::invalidate_all_ui_adaptors();
+        } );
+        ui_manager::invalidate_all_ui_adaptors();
+        input_context gameplay = get_default_mode_input_context();
+        fp3d_input::display_bindings( gameplay );
+    };
+#endif
     while( !start ) {
 #if defined(TILES) && defined(ENABLE_FP3D)
         // Only redraw continuously when authentic captured frames are playing.
@@ -880,13 +905,7 @@ bool main_menu::opening_screen()
         input_event sInput = ctxt.get_raw_input();
 #if defined(TILES) && defined(ENABLE_FP3D)
         if( fp3d_compositor::requested() && fp3d_input::is_mode_settings_key( sInput ) ) {
-            set_main_menu_demo_active( false );
-            on_out_of_scope restore_backdrop( []() {
-                set_main_menu_demo_active( true );
-            } );
-            fp3d_input::display_bindings( ctxt );
-            init_strings();
-            init_windows();
+            open_modern_settings();
             continue;
         }
 #endif
@@ -933,6 +952,29 @@ bool main_menu::opening_screen()
                 }
             }
         }
+
+#if defined(TILES) && defined(ENABLE_FP3D)
+        // Direct button activation, even if mouse motion already selected it.
+        if( action == "SELECT" ) {
+            const auto coord = ctxt.get_coordinates_text( catacurses::stdscr );
+            const auto hit = std::find_if( main_menu_button_map.begin(), main_menu_button_map.end(),
+            [&]( const auto &button ) {
+                return button.second == getopt( main_menu_opts::MODERN_SETTINGS ) &&
+                       coord && button.first.contains( *coord );
+            } );
+            if( hit != main_menu_button_map.end() ) {
+                sel1 = getopt( main_menu_opts::MODERN_SETTINGS );
+                sel2 = sel_line = 0;
+                on_move();
+                open_modern_settings();
+                continue;
+            }
+        }
+        if( action == "CONFIRM" && sel1 == getopt( main_menu_opts::MODERN_SETTINGS ) ) {
+            open_modern_settings();
+            continue;
+        }
+#endif
 
         // handle mouse click
         if( action == "SELECT" || action == "MOUSE_MOVE" ) {
@@ -1099,6 +1141,11 @@ bool main_menu::opening_screen()
                         }
                     }
                     break;
+#if defined(TILES) && defined(ENABLE_FP3D)
+                case main_menu_opts::MODERN_SETTINGS:
+                    // Handled before the generic native sub-screen dispatcher.
+                    break;
+#endif
                 case main_menu_opts::SETTINGS:
                     if( sel2 == 0 ) {        /// Options
 #if defined(TILES) && defined(ENABLE_FP3D)

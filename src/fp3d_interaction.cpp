@@ -309,7 +309,7 @@ bool begin_direction_selection( action_id action )
         case ACTION_CHAT:
             pending_direction_action = action;
             add_msg( m_info, fp3d_compositor::overhead() ?
-                     "将鼠标指向相邻目标并按 E 确认（切换模式可取消）。" :
+                     "将鼠标指向相邻目标，E/左键确认，Esc/右键取消。" :
                      "将准星对准相邻目标并按 E 确认方向（切换模式可取消）。" );
             return true;
         default:
@@ -327,6 +327,11 @@ bool direction_selection_pending()
     return pending_direction_action.has_value();
 }
 
+std::optional<action_id> direction_selection_action()
+{
+    return pending_direction_action;
+}
+
 std::string direction_selection_hint()
 {
     if( !pending_direction_action ) {
@@ -340,7 +345,7 @@ std::string direction_selection_hint()
                        *pending_direction_action == ACTION_PICKUP ? "拾取" :
                        *pending_direction_action == ACTION_CHAT ? "交谈" : "查看";
     return std::string( "等待目标：" ) + name +
-           ( fp3d_compositor::overhead() ? " — 鼠标指向相邻物体，按 E 确认" :
+           ( fp3d_compositor::overhead() ? " — 鼠标指向相邻物体，E/左键确认，Esc/右键取消" :
              " — 准星对准相邻物体，按 E 确认" );
 }
 
@@ -483,7 +488,7 @@ bool direction_selection_accepts( const fp3d_targeting::target &target, const av
 
 std::optional<request> confirm_direction_selection(
     const std::optional<fp3d_targeting::target> &target, const avatar &you, const map &here,
-    bool by_mouse )
+    bool /*by_mouse*/ )
 {
     if( !pending_direction_action ) {
         return std::nullopt;
@@ -491,9 +496,7 @@ std::optional<request> confirm_direction_selection(
     const char *error = target ? direction_selection_error( *target, you, here ) :
                         "准星未对准可触及的相邻目标，请调整视角再按 E。";
     if( error ) {
-        if( !by_mouse ) {
-            add_msg( m_info, error );
-        }
+        add_msg( m_info, error );
         return std::nullopt;
     }
     const request selected{ *pending_direction_action, here.get_bub( target->position ) };
@@ -1053,6 +1056,18 @@ std::optional<request> resolve( const std::string &command,
         // dispatcher's immediate first-person shot, never the 2D aim UI.
         return request{ ACTION_FIRE, std::nullopt, false };
     }
+    if( ( command == "FP3D_INTERACT" || command == "FP3D_INTERACT_LONG" ) &&
+        !fp3d_compositor::overhead() && !you.is_dead_state() && !you.is_mounted() &&
+        ( !candidate || !valid( *candidate, you, here ) ) ) {
+        // E still works if the steering wheel is below the reticle.
+        const auto standing = you.pos_bub( here );
+        const auto vp = here.veh_at( standing );
+        if( vp && !vp->vehicle().is_appliance() &&
+            ( vp.avail_part_with_feature( "CONTROLS" ) ||
+              vp.avail_part_with_feature( "CTRL_ELECTRONIC" ) ) ) {
+            return request{ ACTION_EXAMINE, standing, false };
+        }
+    }
     if( !candidate || !valid( *candidate, you, here ) ) {
         fp3d_input::world_gestures().cancel();
         add_msg( m_info, "准星目标当前不可见或无法触及，请靠近并保持同层。" );
@@ -1129,6 +1144,13 @@ std::optional<request> resolve( const std::string &command,
                 action = part.open ? ACTION_CLOSE : ACTION_OPEN;
             } else {
                 action = ACTION_EXAMINE;
+                if( !fp3d_compositor::overhead() && !can_chat &&
+                    ( vp.avail_part_with_feature( "CONTROLS" ) ||
+                      vp.avail_part_with_feature( "CTRL_ELECTRONIC" ) ) &&
+                    !vp->vehicle().is_appliance() ) {
+                    // Short and long E use the same paged vehicle wheel.
+                    return request{ ACTION_EXAMINE, p, false };
+                }
             }
         }
         const bool terrain_target = candidate->type == fp3d_targeting::kind::terrain && !can_chat;

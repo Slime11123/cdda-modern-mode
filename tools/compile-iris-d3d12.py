@@ -410,12 +410,16 @@ def lower_plant_wind(source):
 uniform vec2 cata_iris_plant_wind;
 uniform float cata_iris_plant_exposure = 1.0;
 vec2 cata_iris_wind_axis() {
-    // Keep a defined direction in still air. The gain drops to zero.
+    // Keep a defined direction in still air for the gentle idle motion.
     float speed = length(cata_iris_plant_wind);
     return speed > 0.0001 ? cata_iris_plant_wind / speed : vec2(1.0, 0.0);
 }
 float cata_iris_wind_strength() {
-    return min(length(cata_iris_plant_wind), 2.0) * cata_iris_plant_exposure
+    float speed = clamp(length(cata_iris_plant_wind), 0.0, 2.0);
+    // Exposed plants retain 6% of peak amplitude in calm weather.
+    // Shelter blocks the weather-driven part, not the tiny idle motion.
+    float gain = mix(0.04, mix(0.12, 2.0, speed * 0.5), cata_iris_plant_exposure);
+    return gain
            * smoothstep(0.0, 0.65, 1.0 - cata_iris_local_uv.y);
 }
 vec3 cata_iris_wind_wave(vec3 wave) {
@@ -447,7 +451,8 @@ void main() {
 
 def lower_pack_source(source, stage, samplers, uniforms, attributes, native_water=False, fullscreen=False, native_terrain=False,
                       native_shadow=False, image_formats=None, water_corner_lights=False,
-                      shadow_image_stores=None, camera_relative_vertices=False, native_atlas_coverage=False):
+                      shadow_image_stores=None, camera_relative_vertices=False, native_atlas_coverage=False,
+                      native_dh=False):
     """Assign SDL3 registers and convert the supported compatibility vertex inputs."""
     # Legacy packs use 'sampler' as a local name. Vulkan GLSL reserves it.
     if re.search(r"\b[iu]?sampler\w+\s+sampler\b", source):
@@ -456,7 +461,15 @@ def lower_pack_source(source, stage, samplers, uniforms, attributes, native_wate
     replay = shadow_image_stores == "compute"
     if stage == "vert" or replay:
         initializers = []
+        if native_dh:
+            source = PACK_ATTRIBUTE.sub(lambda match: "" if match[2] == "dhMaterialId" else match[0], source)
+            source = re.sub(r"\bdhMaterialId\b", "int(cata_iris_material)", source)
         native_values = NATIVE_WATER_VALUES if native_water or native_terrain or native_shadow else FULLSCREEN_VALUES if fullscreen else None
+        if native_dh and native_values is not None:
+            color = ("(cata_iris_vertex_color * cata_iris_instance_tint * "
+                     "(cata_iris_instance_offset.w == 0.0 ? vec4(textureLod(cata_iris_dh_atlas, "
+                     "(cata_iris_atlas_rect.xy + cata_iris_atlas_rect.zw) * 0.5, 3.0).rgb, 1.0) : vec4(1.0)))")
+            native_values = {**native_values, "vaColor": color, "gl_Color": color}
         if native_terrain:
             color = "(cata_iris_vertex_color * cata_iris_instance_tint * vec4(vec3(cata_iris_tint_gain), 1.0))"
             native_values = {**native_values, "vaColor": color, "gl_Color": color}
@@ -1227,6 +1240,10 @@ def main():
                           help="supply compatibility quad inputs from an SDL3 fullscreen triangle")
     parser.add_argument("--water-corner-lights", action="store_true",
                         help="supply equal light values at shared water vertices")
+    parser.add_argument("--native-dh-vertices", action="store_true",
+                        help="supply the Distant Horizons material identifier from native draw constants")
+    parser.add_argument("--native-dh-water-depth", action="store_true",
+                        help="reject DH water covered by native geometry using both inverse projections")
     parser.add_argument("--native-atlas-coverage", action="store_true",
                         help="discard empty native diffuse atlas texels in compatibility geometry")
     parser.add_argument("--camera-relative-vertices", action="store_true",
@@ -1376,6 +1393,27 @@ def main():
                     lambda match: "" if identifiers[match[1]] == 1 else match.group(),
                     prepared,
                 )
+            if args.native_dh_vertices and args.stage == "vert":
+                prepared += "\nuniform sampler2D cata_iris_dh_atlas;\n"
+            if args.native_dh_water_depth and args.stage == "frag":
+                for matrix in ("gbufferProjectionInverse", "dhProjectionInverse"):
+                    if not re.search(rf"\buniform\s+mat4\s+{matrix}\b", prepared):
+                        prepared += f"\nuniform mat4 {matrix};\n"
+                prepared, count = re.subn(r"\bvoid\s+main\s*\(", "void cata_iris_dh_water_main(", prepared)
+                if count != 1:
+                    raise ValueError("Expected one DH water fragment entry point.")
+                prepared += """
+uniform sampler2D cata_iris_dh_near_depth;
+void main() {
+    float nativeDepth = texelFetch(cata_iris_dh_near_depth, ivec2(gl_FragCoord.xy), 0).r;
+    if (nativeDepth < 1.0) {
+        vec4 farView = dhProjectionInverse * vec4(0.0, 0.0, gl_FragCoord.z * 2.0 - 1.0, 1.0);
+        vec4 nearView = gbufferProjectionInverse * vec4(0.0, 0.0, nativeDepth * 2.0 - 1.0, 1.0);
+        if (abs(nearView.z / nearView.w) < abs(farView.z / farView.w)) discard;
+    }
+    cata_iris_dh_water_main();
+}
+"""
             defaults = uniform_defaults(prepared)
             if args.auto_pack_bindings:
                 args.pack_sampler = list(dict.fromkeys(PACK_SAMPLER.findall(prepared)))
@@ -1386,7 +1424,7 @@ def main():
                                         args.native_water_vertices, args.fullscreen_vertices, args.native_terrain_vertices,
                                         args.native_shadow_vertices, image_formats, args.water_corner_lights,
                                         args.shadow_image_stores, args.camera_relative_vertices,
-                                        args.native_atlas_coverage)
+                                        args.native_atlas_coverage, args.native_dh_vertices)
             if args.cache:
                 cache_key = pack_cache_key(args, lowered + json.dumps(
                     [defaults, vertex_outputs, vertex_signature, attachment_comments, shadow_replay_digest],

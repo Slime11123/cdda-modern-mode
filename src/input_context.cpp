@@ -39,6 +39,7 @@
 #if defined(ENABLE_FP3D)
 #include "fp3d_compositor.h"
 #include "fp3d_input.h"
+#include "fp3d_interaction.h"
 #endif
 
 enum class kb_menu_status {
@@ -522,6 +523,25 @@ const std::string &input_context::handle_input( const int timeout )
         }
 #endif
 #if defined(ENABLE_FP3D)
+        // DEFAULTMODE binds Escape to main_menu, not QUIT. Dispatch cancellation
+        // before the ordinary key map so pending 3D targeting cannot trap input.
+        if( category == "DEFAULTMODE" && fp3d_compositor::overhead() &&
+            fp3d_interaction::direction_selection_pending() &&
+            ( next_action.type == input_event_t::keyboard_code ||
+              next_action.type == input_event_t::keyboard_char ) ) {
+            const int key = next_action.get_first_input();
+            if( key == KEY_ESCAPE || key == static_cast<int>( keycode::escape ) ) {
+                next_action.text = "FP3D_CANCEL_DIRECTION";
+                result = &next_action.text;
+                break;
+            }
+            if( fp3d_input::context().input_to_action( next_action ) == "FP3D_INTERACT" ||
+                ( key == 'e' && next_action.modifiers.empty() ) ) {
+                next_action.text = "FP3D_INTERACT";
+                result = &next_action.text;
+                break;
+            }
+        }
         if( category == "DEFAULTMODE" && fp3d_compositor::requested() &&
             fp3d_input::is_mode_settings_key( next_action ) ) {
             next_action.text = action_ident( ACTION_KEYBINDINGS );

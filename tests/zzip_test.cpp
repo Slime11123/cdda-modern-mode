@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -20,7 +21,9 @@
 #include <zstd/common/mem.h>
 
 #include "cata_catch.h"
+#include "cata_scope_helpers.h"
 #include "mmap_file.h"
+#include "path_info.h"
 #include "std_hash_fs_path.h"
 #include "zzip.h"
 
@@ -43,6 +46,37 @@ std::vector<std::byte> make_bytes( size_t count )
 }
 
 } // namespace
+
+TEST_CASE( "zzip_read_file_preserves_archive", "[.][zzip][horizons]" )
+{
+    const auto file = PATH_INFO::user_dir_path().get_unrelative_path() / "horizons-test.zzip";
+    on_out_of_scope cleanup( [&]() {
+        std::error_code ignored;
+        std::filesystem::remove( file, ignored );
+    } );
+    const std::string terrain = R"([{"coordinates":[-2,3,0],"terrain":[["t_grass",144]]}])";
+    const std::filesystem::path entry = "-1.1.0.map";
+    {
+        auto writer = zzip::load( file );
+        REQUIRE( writer );
+        REQUIRE( writer->add_file( entry, terrain ) );
+    }
+    const auto original_size = std::filesystem::file_size( file );
+    const auto original_time = std::filesystem::last_write_time( file );
+    CHECK( _view( zzip::read_file( file, entry, {}, 4096 ) ) == terrain );
+    CHECK( zzip::read_file( file, entry, {}, 32 ).empty() );
+    CHECK( zzip::read_file( file, "missing", {}, 4096 ).empty() );
+    CHECK( std::filesystem::file_size( file ) == original_size );
+    CHECK( std::filesystem::last_write_time( file ) == original_time );
+    {
+        std::fstream stream( file, std::ios::binary | std::ios::in | std::ios::out );
+        REQUIRE( stream.put( '\0' ) );
+    }
+    const auto corrupt_time = std::filesystem::last_write_time( file );
+    CHECK( zzip::read_file( file, entry, {}, 4096 ).empty() );
+    CHECK( std::filesystem::file_size( file ) == original_size );
+    CHECK( std::filesystem::last_write_time( file ) == corrupt_time );
+}
 
 TEST_CASE( "zzip_basic_functionality", "[.][zzip]" )
 {

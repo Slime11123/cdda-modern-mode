@@ -1,4 +1,5 @@
 #include "map.h"
+#include "fp3d_compositor.h"
 
 #include <algorithm>
 #include <array>
@@ -2221,6 +2222,11 @@ bool map::ter_set( const tripoint_bub_ms &p, const ter_id &new_terrain, bool avo
     }
 
     current_submap->set_ter( l, new_terrain );
+#if defined(TILES) && defined(ENABLE_FP3D)
+    if( g && this == &get_map() ) {
+        fp3d_compositor::invalidate_horizons_region( get_abs( p ) );
+    }
+#endif
     current_submap->set_map_damage( point_sm_ms( l ), 0 );
 
     // Set the dirty flags

@@ -93,6 +93,40 @@ TEST_CASE( "fp3d_hotbar_wields_through_native_cost_and_preserves_slot_handle", "
     CHECK_FALSE( fp3d_inventory::select_slot( 1, you ) );
 }
 
+TEST_CASE( "fp3d_held_item_hud_follows_native_wield_independently_of_hotbar", "[fp3d][inventory]" )
+{
+    clear_avatar();
+    clear_map();
+    set_time_to_day();
+    avatar &you = get_avatar();
+    map &here = get_map();
+    you.setpos( here, tripoint_bub_ms( 65, 65, 0 ) );
+    you.wear_item( item( itype_id( "backpack" ) ), false );
+    fp3d_inventory::clear_slots();
+    CHECK( fp3d_hud::capture( you ).held_item_icon.id.empty() );
+    const auto knife = you.i_add( item( itype_id( "knife_combat" ) ) );
+    fp3d_inventory::assign_slot( 0, knife );
+    const auto first = fp3d_inventory::select_slot( 0, you );
+    REQUIRE( first );
+    REQUIRE( fp3d_inventory::execute( *first, you, here ) );
+    const auto armed = fp3d_hud::capture( you );
+    CHECK( armed.held_item_icon.id == "knife_combat" );
+    REQUIRE( armed.hotbar_icons.size() == 8 );
+    CHECK( armed.hotbar_icons[0].id == "knife_combat" );
+    REQUIRE( you.i_add( you.remove_weapon() ) );
+    CHECK( fp3d_hud::capture( you ).held_item_icon.id.empty() );
+    const auto hammer = you.i_add( item( itype_id( "hammer" ) ) );
+    fp3d_inventory::assign_slot( 1, hammer );
+    const auto second = fp3d_inventory::select_slot( 1, you );
+    REQUIRE( second );
+    REQUIRE( fp3d_inventory::execute( *second, you, here ) );
+    fp3d_inventory::clear_slots();
+    const auto independent = fp3d_hud::capture( you );
+    CHECK( independent.held_item_icon.id == "hammer" );
+    CHECK( independent.hotbar_icons.size() == 8 );
+    CHECK( independent.hotbar_icons[1].id.empty() );
+}
+
 TEST_CASE( "fp3d_hotbar_keeps_previous_item_slot_after_storing_wielded_item", "[fp3d][inventory]" )
 {
     clear_avatar();

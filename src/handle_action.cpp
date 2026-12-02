@@ -2184,6 +2184,47 @@ static void handle_debug_mode()
     } while( dbmenu.ret != UILIST_CANCEL );
 }
 
+#if defined(TILES) && defined(ENABLE_FP3D)
+static bool fp3d_controller_menu_camera()
+{
+    return fp3d_compositor::view_3d() && !fp3d_compositor::overhead() &&
+           fp3d_compositor::controls() == fp3d_input::mode::first_person_3d &&
+           fp3d_compositor::survival_menu_available();
+}
+
+static bool fp3d_controller_tile( const map &here, const tripoint_bub_ms &p )
+{
+    const auto vp = here.veh_at( p );
+    return vp && !vp->vehicle().is_appliance() &&
+           ( vp.avail_part_with_feature( "CONTROLS" ) ||
+             vp.avail_part_with_feature( "CTRL_ELECTRONIC" ) );
+}
+
+// All three entry points use the same native item callbacks and permission checks.
+static void show_fp3d_vehicle_menu( vehicle &car, map &here, const tripoint_bub_ms &pos,
+                                   bool driving, bool with_pickup = false,
+                                   const std::function<void()> &start_driving = {} )
+{
+    veh_menu menu( car, _( "载具设备" ) );
+    int page = 0;
+    do {
+        const auto vp = here.veh_at( pos );
+        if( !vp || &vp->vehicle() != &car ) {
+            break;
+        }
+        menu.reset();
+        if( start_driving ) {
+            menu.add( _( "Drive" ) ).on_submit( start_driving );
+        }
+        car.build_interact_menu( menu, &here, pos, with_pickup );
+        if( driving ) {
+            menu.add( _( "提高巡航目标速度" ) ).on_submit( []() { pldrive( tripoint_rel_ms::north ); } );
+            menu.add( _( "降低巡航目标速度" ) ).on_submit( []() { pldrive( tripoint_rel_ms::south ); } );
+        }
+    } while( menu.query_radial( page ) );
+}
+#endif
+
 static bool has_vehicle_control( avatar &player_character )
 {
     map &here = get_map();
@@ -2581,6 +2622,27 @@ bool game::do_regular_action( action_id &act, avatar &player_character,
 
         case ACTION_EXAMINE:
         case ACTION_EXAMINE_AND_PICKUP:
+#if defined(TILES) && defined(ENABLE_FP3D)
+            if( mouse_target && fp3d_controller_menu_camera() &&
+                !player_character.is_dead_state() && !player_character.is_mounted() &&
+                mouse_target->z() == player_character.posz() &&
+                square_dist( player_character.pos_bub( here ), *mouse_target ) <= 1 &&
+                fp3d_controller_tile( here, *mouse_target ) ) {
+                const auto vp = here.veh_at( *mouse_target );
+                vehicle &car = vp->vehicle();
+                const bool driving = car.player_in_control( here, player_character );
+                std::function<void()> start_driving;
+                if( !driving && player_character.in_vehicle &&
+                    *mouse_target == player_character.pos_bub( here ) &&
+                    vp.avail_part_with_feature( "CONTROLS" ) && !car.is_locked &&
+                    !player_character.has_trait( trait_WAYFARER ) ) {
+                    start_driving = [this]() { control_vehicle(); };
+                }
+                show_fp3d_vehicle_menu( car, here, *mouse_target, driving,
+                                        act == ACTION_EXAMINE_AND_PICKUP, start_driving );
+                break;
+            }
+#endif
             if( mouse_target ) {
                 // Examine including item pickup if ACTION_EXAMINE_AND_PICKUP is used
                 examine( *mouse_target, act == ACTION_EXAMINE_AND_PICKUP );
@@ -2769,7 +2831,13 @@ bool game::do_regular_action( action_id &act, avatar &player_character,
 #if defined(ENABLE_FP3D)
             if( fp3d_compositor::controls() == fp3d_input::mode::first_person_3d &&
                 !fp3d_compositor::overhead() ) {
-                fp3d_interaction::fire( player_character, here );
+                const item_location weapon = player_character.get_wielded_item();
+                if( weapon && weapon->is_gun() && !weapon->is_gunmod() &&
+                    weapon->gun_current_mode() && !weapon->gun_current_mode().melee() ) {
+                    fire( fp3d_compositor::firing_target( weapon->gun_current_mode()->gun_range() ) );
+                } else {
+                    fp3d_interaction::fire( player_character, here );
+                }
                 break;
             }
             if( mouse_target && ( fp3d_compositor::controls() == fp3d_input::mode::modern_2d ||
@@ -2936,6 +3004,17 @@ bool game::do_regular_action( action_id &act, avatar &player_character,
             } else if( player_character.has_trait( trait_WAYFARER ) ) {
                 add_msg( m_info, _( "You refuse to take control of this vehicle." ) );
             } else {
+#if defined(TILES) && defined(ENABLE_FP3D)
+                // E is dispatched as native CONTROL_VEHICLE while actually driving.
+                if( fp3d_controller_menu_camera() && !remoteveh() &&
+                    fp3d_input::vehicle_controls() &&
+                    fp3d_controller_tile( here, player_character.pos_bub( here ) ) ) {
+                    if( vehicle *car = fp3d_input::vehicle_controls_at( player_character, here ) ) {
+                        show_fp3d_vehicle_menu( *car, here, player_character.pos_bub( here ), true );
+                        break;
+                    }
+                }
+#endif
                 control_vehicle();
             }
             break;
@@ -3286,8 +3365,9 @@ bool game::handle_action()
     dispatch_probe.stage( "dispatch_resolve" );
 #endif
 #if defined(ENABLE_FP3D)
-    if( action == "QUIT" && fp3d_compositor::controls() == fp3d_input::mode::first_person_3d &&
-        fp3d_interaction::direction_selection_pending() ) {
+    if( ( action == "QUIT" || action == "FP3D_CANCEL_DIRECTION" ||
+          action == action_ident( ACTION_MAIN_MENU ) ) &&
+        fp3d_compositor::view_3d() && fp3d_interaction::direction_selection_pending() ) {
         fp3d_interaction::cancel_direction_selection();
         add_msg( m_info, "已取消目标选择。" );
         return false;
@@ -3319,8 +3399,19 @@ bool game::handle_action()
         targeted_pickup = arrival->targeted_pickup;
         targeted_melee = arrival->targeted_melee;
     }
-    const bool select_overhead_direction = action == "SELECT" && fp3d_compositor::overhead() &&
-                                           fp3d_interaction::direction_selection_pending();
+    const bool select_overhead_direction = fp3d_compositor::overhead() &&
+                                           fp3d_interaction::direction_selection_pending() &&
+                                           ( action == "SELECT" || action == "FP3D_INTERACT" ||
+                                             action == "FP3D_INTERACT_LONG" );
+    if( fp3d_compositor::overhead() && fp3d_interaction::direction_selection_pending() &&
+        !select_overhead_direction && action != "TIMEOUT" && action != "ANY_INPUT" ) {
+        const bool cancel_only = action == "SEC_SELECT" ||
+                                 fp3d_interaction::direction_selection_action() == look_up_action( action );
+        fp3d_interaction::cancel_direction_selection();
+        if( cancel_only ) {
+            return false;
+        }
+    }
     if( action == "FP3D_VEHICLE_DEVICES" ) {
         const bool from_hud = fp3d_compositor::take_hud_command() == fp3d_hud::command::vehicle_devices;
         if( ( !veh_ctrl && !from_hud ) || player_character.is_dead_state() ||
@@ -3338,16 +3429,7 @@ bool game::handle_action()
             }
         }
         if( !car ) { return false; }
-        veh_menu menu( *car, _( "载具设备" ) );
-        int page = 0;
-        do {
-            menu.reset();
-            car->build_interact_menu( menu, &here, controls_pos, false );
-            if( veh_ctrl ) {
-                menu.add( _( "提高巡航目标速度" ) ).on_submit( []() { pldrive( tripoint_rel_ms::north ); } );
-                menu.add( _( "降低巡航目标速度" ) ).on_submit( []() { pldrive( tripoint_rel_ms::south ); } );
-            }
-        } while( menu.query_radial( page ) );
+        show_fp3d_vehicle_menu( *car, here, controls_pos, veh_ctrl );
         return true;
     }
     if( fp3d_compositor::modern_overhead_context() && !veh_ctrl &&
@@ -3384,7 +3466,8 @@ bool game::handle_action()
                fp3d_compositor::survival_menu_available() ) ) {
             return false;
         }
-        const auto target = fp3d_compositor::turn_based() ?
+        const auto target = select_overhead_direction ? fp3d_compositor::cursor_context_target() :
+                            fp3d_compositor::turn_based() ?
                             fp3d_compositor::interaction_target() : std::nullopt;
         const auto intent = select_overhead_direction ?
                             fp3d_interaction::confirm_direction_selection( target, player_character, here, true ) :

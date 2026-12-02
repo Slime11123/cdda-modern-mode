@@ -22,6 +22,7 @@
 #include "activity_actor_definitions.h"
 #if defined(TILES) && defined(ENABLE_FP3D)
 #include "fp3d_interaction.h"
+#include "fp3d_compositor.h"
 #endif
 #include "activity_handlers.h"
 #include "advanced_inv.h"
@@ -471,8 +472,12 @@ void aim_activity_actor::finish( player_activity &act, Character &who )
     gun_mode gun = weapon->gun_current_mode();
     who.fire_gun( here, fin_trajectory.back(), gun.qty, *gun, reload_loc );
 
-    if( !get_option<bool>( "AIM_AFTER_FIRING" ) ||
-        weapon.get_item()->has_fault_of_type( gun_mechanical_simple ) ) {
+    bool keep_aiming = get_option<bool>( "AIM_AFTER_FIRING" );
+#if defined(TILES) && defined(ENABLE_FP3D)
+    keep_aiming = keep_aiming || ( fp3d_compositor::view_3d() &&
+                   fp3d_compositor::preferred_camera() != fp3d_camera::view_mode::overhead );
+#endif
+    if( !keep_aiming || weapon.get_item()->has_fault_of_type( gun_mechanical_simple ) ) {
         restore_view();
         return;
     }

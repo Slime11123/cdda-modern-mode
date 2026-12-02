@@ -15,6 +15,7 @@
 #include <vector>
 #include <cstring>
 #include <string>
+#include <string_view>
 #include <sstream>
 
 
@@ -35,6 +36,7 @@
 #include "sdl_wrappers.h"
 #include "ui_manager.h"
 #include "weather.h"
+#include "overmapbuffer.h"
 #include "worldfactory.h"
 #include "units.h"
 #include "veh_type.h"
@@ -129,16 +131,33 @@ void setup_feature_qa()
     you.clear_destination();
     g->clear_zombies();
     fp3d_compositor::restore_view_mode( "first_person" );
+    if( std::getenv( "CDDA_FP3D_HORIZONS_WATER_FIXTURE" ) ) {
+        const auto center = project_to<coords::omt>( you.pos_abs() );
+        const oter_id river( "river_center" );
+        for( const int dy : { -6, -5, 5, 6 } ) {
+            for( int dx = -2; dx <= 2; ++dx ) {
+                const auto target = center + tripoint_rel_omt( dx, dy, -center.z() );
+                if( overmap_buffer.find_loaded( project_to<coords::om>( target.xy() ) ) ) {
+                    overmap_buffer.ter_set( target, river );
+                }
+            }
+        }
+    }
     const auto road = ter_str_id( "t_pavement" ).id();
     const auto wall = ter_str_id( "t_brick_wall" ).id();
     const auto roof = ter_str_id( "t_flat_roof" ).id();
     const auto floor = ter_str_id( "t_floor" ).id();
     const auto air = ter_str_id( "t_open_air" ).id();
     const auto empty = furn_str_id( "f_null" ).id();
+    const bool player_water_edge = std::getenv( "CDDA_FP3D_VRM_QA_WATER_EDGE" );
+    const char *depth_fixture = std::getenv( "CDDA_FP3D_VRM_QA_DEPTH" );
+    const std::string_view player_depth = depth_fixture ? depth_fixture : "";
+    const auto shallow_water = player_water_edge ? ter_str_id( "t_water_sh" ).id() : road;
+    const auto deep_water = player_water_edge ? ter_str_id( "t_water_dp" ).id() : road;
     for( int x = -radius; x <= radius; ++x ) {
         for( int y = -radius; y <= radius; ++y ) {
             const auto ground = start + tripoint_rel_ms( x, y, 0 );
-            const bool room = x >= -6 && x <= -2 && y >= -6 && y <= -2;
+            const bool room = player_depth.empty() && x >= -6 && x <= -2 && y >= -6 && y <= -2;
             const bool exterior_wall = room && ( x == -6 || x == -2 || y == -6 || y == -2 ) &&
                                        ( x != -3 || y != -2 );
             here.destroy_vehicle( ground, true );
@@ -148,7 +167,8 @@ void setup_feature_qa()
                 here.remove_trap( ground );
             }
             here.furn_set( ground, empty );
-            here.ter_set( ground, exterior_wall ? wall : room ? floor : road );
+            const auto surface = y <= 0 ? road : y <= 5 ? shallow_water : deep_water;
+            here.ter_set( ground, exterior_wall ? wall : room ? floor : surface );
             for( int z = 1; ground.z() + z <= OVERMAP_HEIGHT; ++z ) {
                 const auto above = ground + tripoint_rel_ms( 0, 0, z );
                 here.furn_set( above, empty );
@@ -156,10 +176,47 @@ void setup_feature_qa()
                     here.clear_fields( above );
                     here.remove_trap( above );
                 }
-                const bool landing = x >= -1 && x <= 1 && y >= -2 && y <= 0;
+                const bool landing = player_depth.empty() && !player_water_edge &&
+                                     x >= -1 && x <= 1 && y >= -2 && y <= 0;
                 here.ter_set( above, z == 1 && ( room || landing ) ? roof : air );
             }
         }
+    }
+    if( !player_depth.empty() ) {
+        if( player_depth == "wall" ) {
+            for( int x = -2; x <= 2; ++x ) {
+                here.ter_set( start + tripoint_rel_ms( x, -1, 0 ), wall );
+            }
+        } else if( player_depth == "furniture" ) {
+            here.furn_set( start + tripoint_rel_ms( 0, -1, 0 ), furn_str_id( "f_dresser" ).id() );
+        } else if( player_depth == "floor" ) {
+            for( int x = -1; x <= 1; ++x ) {
+                for( int y = -1; y <= 1; ++y ) {
+                    here.ter_set( start + tripoint_rel_ms( x, y, 1 ), roof );
+                }
+            }
+        } else if( player_depth == "vehicle" ) {
+            if( auto *car = here.add_vehicle( vproto_id( "car" ), start, units::from_degrees( 0 ), 100, 0 ) ) {
+                for( int i = 0; i < car->part_count(); ++i ) {
+                    if( car->part( i ).info().id.str() == "controls" ) {
+                        here.board_vehicle( here.get_bub( car->mount_to_tripoint_abs( car->part( i ).mount ) ),
+                                            &you );
+                        break;
+                    }
+                }
+            }
+            if( !you.in_vehicle ) {
+                SDL_LogWarn( SDL_LOG_CATEGORY_RENDER, "VRM depth fixture could not board the car" );
+            }
+        }
+        here.build_map_cache( start.z() );
+        here.build_map_cache( start.z() + 1 );
+        here.invalidate_visibility_cache();
+        g->invalidate_main_ui_adaptor();
+        feature_qa_ready = true;
+        SDL_LogInfo( SDL_LOG_CATEGORY_RENDER, "VRM depth fixture=%s z=%d boarded=%d",
+                     depth_fixture, you.pos_abs().z(), you.in_vehicle );
+        return;
     }
     const auto stairs = start + tripoint_rel_ms( 0, -1, 0 );
     here.ter_set( stairs, ter_str_id( "t_stairs_up" ).id() );
@@ -179,6 +236,11 @@ void setup_feature_qa()
             here.ter_set( lamp, utility );
             feature_qa_lamps.push_back( here.get_abs( lamp ) );
         }
+    }
+    if( player_water_edge ) {
+        auto &weather = get_weather();
+        weather.weather_override = weather_type_id( "sunny" );
+        weather.set_nextweather( calendar::turn );
     }
     here.build_map_cache( start.z() );
     here.build_map_cache( start.z() + 1 );
@@ -1359,7 +1421,7 @@ void tick()
             water_next_action = 0;
             if( !disable ) {
                 water_second_pack = true;
-                fp3d_compositor::toggle_camera();
+                fp3d_compositor::set_camera_mode( fp3d_camera::view_mode::first_person );
                 ui_manager::redraw_invalidated();
             }
         }

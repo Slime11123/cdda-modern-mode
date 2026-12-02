@@ -87,11 +87,11 @@ class upload_buffer
 
         // Map/write/unmap before opening the copy pass. Caller owns a frame
         // slot or otherwise ensures that the range is not reused in flight.
-        bool stage( const void *data, Uint32 size ) {
+        bool stage( const void *data, Uint32 size, bool cycle = false ) {
             if( !staging_ || !data || !size || size > capacity_ ) {
                 return SDL_SetError( "Invalid FP3D buffer upload" );
             }
-            void *mapped = SDL_MapGPUTransferBuffer( device_, staging_, false );
+            void *mapped = SDL_MapGPUTransferBuffer( device_, staging_, cycle );
             if( !mapped ) {
                 return false;
             }
@@ -105,7 +105,7 @@ class upload_buffer
             return true;
         }
 
-        bool record( SDL_GPUCopyPass *pass, Uint32 destination_offset = 0 ) {
+        bool record( SDL_GPUCopyPass *pass, Uint32 destination_offset = 0, bool cycle = false ) {
             if( !pass || !staged_ || destination_offset > capacity_ - staged_ ) {
                 return SDL_SetError( "Invalid FP3D copy range" );
             }
@@ -115,7 +115,7 @@ class upload_buffer
             destination.buffer = buffer_;
             destination.offset = destination_offset;
             destination.size = staged_;
-            SDL_UploadToGPUBuffer( pass, &source, &destination, false );
+            SDL_UploadToGPUBuffer( pass, &source, &destination, cycle );
             staged_ = 0;
             return true;
         }

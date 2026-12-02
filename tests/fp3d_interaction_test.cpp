@@ -69,6 +69,35 @@ TEST_CASE( "fp3d_adjacent_target_and_native_revalidation_are_read_only", "[fp3d]
     CHECK( you.get_moves() == before_moves );
 }
 
+TEST_CASE( "fp3d_direction_selection_can_cancel_retry_and_confirm_close", "[fp3d][interaction]" )
+{
+    clear_avatar();
+    clear_map();
+    set_time_to_day();
+    avatar &you = get_avatar();
+    map &here = get_map();
+    you.setpos( here, tripoint_bub_ms( 65, 65, 0 ) );
+    const auto north = you.pos_bub( here ) + tripoint_rel_ms::north;
+    here.ter_set( north, ter_str_id( "t_door_o" ) );
+    fp3d_snapshot::prepare_view( you, here );
+    const auto target = fp3d_interaction::tile_target( north, you, here );
+    REQUIRE( target );
+    on_out_of_scope cleanup( [] { fp3d_interaction::cancel_direction_selection(); } );
+    REQUIRE( fp3d_interaction::begin_direction_selection( ACTION_CLOSE ) );
+    CHECK( fp3d_interaction::direction_selection_action() == ACTION_CLOSE );
+    CHECK_FALSE( fp3d_interaction::confirm_direction_selection( std::nullopt, you, here, true ) );
+    CHECK( fp3d_interaction::direction_selection_pending() );
+    fp3d_interaction::cancel_direction_selection();
+    CHECK_FALSE( fp3d_interaction::direction_selection_pending() );
+    CHECK( fp3d_interaction::direction_selection_hint().empty() );
+    REQUIRE( fp3d_interaction::begin_direction_selection( ACTION_CLOSE ) );
+    const auto selected = fp3d_interaction::confirm_direction_selection( target, you, here, true );
+    REQUIRE( selected );
+    CHECK( selected->action == ACTION_CLOSE );
+    CHECK( selected->position == north );
+    CHECK_FALSE( fp3d_interaction::direction_selection_pending() );
+}
+
 TEST_CASE( "fp3d_quick_pickup_uses_native_activity_and_respects_closed_containers",
            "[fp3d][interaction]" )
 {

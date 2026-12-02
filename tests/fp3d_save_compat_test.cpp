@@ -77,12 +77,12 @@ TEST_CASE( "fp3d_character_save_restores_its_view_mode_after_renderer_restart",
     std::string overhead_save;
     std::string first_person_save;
     std::string two_d_save;
-    for( const std::string mode : { "overhead", "first_person", "2d" } ) {
+    for( const std::string mode : { "overhead", "third_person", "first_person", "2d" } ) {
         CAPTURE( mode );
         fp3d_compositor::apply_modes( true, true );
-        if( fp3d_compositor::overhead() != ( mode == "overhead" ) ) {
-            fp3d_compositor::toggle_camera();
-        }
+        fp3d_compositor::set_camera_mode( mode == "overhead" ? fp3d_camera::view_mode::overhead :
+                                         mode == "third_person" ? fp3d_camera::view_mode::third_person :
+                                         fp3d_camera::view_mode::first_person );
         fp3d_compositor::apply_modes( mode != "2d", true );
         const auto saved = save();
         CHECK( stored_mode( saved ) == mode );
@@ -267,7 +267,7 @@ TEST_CASE( "fp3d_open_structure_live_gpu_continuous_wheel",
     // above feeds every frame, including both opacity thresholds.
     double total_ms = 0;
     double worst_ms = 0;
-    constexpr int frames = 28;
+    constexpr int frames = 40;
     for( const float step : { 1.f, -1.f } ) {
         for( int n = 0; n < frames; ++n ) {
             zoom( step );

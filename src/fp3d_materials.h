@@ -19,6 +19,10 @@
 class Character;
 class tileset;
 struct tile_type;
+namespace fp3d_horizons
+{
+struct region;
+}
 namespace fp3d_snapshot
 {
 struct cell;
@@ -96,7 +100,8 @@ void set_tileset( std::shared_ptr<const tileset> set, const SDL_Renderer_Ptr &re
 void prepare( const fp3d_snapshot::scene_snapshot &scene,
               const fp3d_snapshot::cell *preview = nullptr,
               const fp3d_snapshot::sprite *pickup_item = nullptr, bool iris_glass = false,
-              bool iris_opaque = false, bool iris_water_bed = false );
+              bool iris_opaque = false, bool iris_water_bed = false,
+              const std::vector<std::shared_ptr<const fp3d_horizons::region>> &horizons = {} );
 // An independently owned menu icon, not a UV borrowed from the world atlas.
 SDL_Texture_Ptr character_icon( const Character &character );
 SDL_Texture_Ptr item_icon( const fp3d_snapshot::sprite &image );
@@ -112,6 +117,7 @@ bool bind();
 // until GPU fences retire; never use the handle after a revision/reset.
 SDL_Texture *gpu_colour_atlas( SDL_Renderer *renderer );
 std::optional<uv_rect> lookup_gpu( const std::string &id );
+std::optional<uv_rect> lookup_horizons_gpu( const std::string &id );
 bool gpu_rect_is_opaque( const uv_rect &uv );
 std::optional<uv_rect> picket_wood_gpu();
 void unbind();

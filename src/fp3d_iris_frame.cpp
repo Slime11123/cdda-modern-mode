@@ -156,7 +156,8 @@ std::optional<frame_inputs> frame_history::prepare( const fp3d_snapshot::scene_s
         int width, int height, bool overhead, world_clock clock, std::uint64_t history_epoch,
         std::array<int, 2> eye_brightness, float lightning_flash, bool camera_transition ) const
 {
-    if( width <= 0 || height <= 0 || !std::isfinite( camera.eye.x ) ||
+    if( width <= 0 || height <= 0 || !std::isfinite( camera.yaw ) ||
+        !std::isfinite( camera.pitch ) || !std::isfinite( camera.eye.x ) ||
         !std::isfinite( camera.eye.height ) || !std::isfinite( camera.eye.y ) ||
         !std::all_of( clip_from_scene.elements.begin(), clip_from_scene.elements.end(),
     []( float element ) { return std::isfinite( element ); } ) ) {
@@ -165,7 +166,7 @@ std::optional<frame_inputs> frame_history::prepare( const fp3d_snapshot::scene_s
     const frame_view view{
         clip_from_scene, { scene.origin.x(), scene.origin.y(), scene.origin.z() },
         { camera.eye.x, camera.eye.height, camera.eye.y }, width, height, overhead,
-        !overhead && scene.player_underwater ? 1 : 0, camera_transition
+        !overhead && scene.player_underwater ? 1 : 0, camera_transition, camera.yaw, camera.pitch
     };
     std::optional<frame_view> previous;
     // F6 moves the eye and switches the visible geometry mask over multiple
@@ -181,7 +182,14 @@ std::optional<frame_inputs> frame_history::prepare( const fp3d_snapshot::scene_s
         // A dive changes the medium uniform and moves the same camera. Keep
         // pack-managed persistent buffers, including the adapted exposure.
         constexpr double maximum_history_displacement = 16.0;
-        if( std::hypot( eye[0] - last_eye[0], eye[1] - last_eye[1],
+        // Screen-space history can become invalid even while the eye stays
+        // stationary. Wrap yaw at 360 degrees and include pitch (and overhead
+        // rotation around the viewing axis). Do not reset normal small turns.
+        constexpr float maximum_history_rotation = 12.f;
+        const float yaw_delta = std::remainder( view.yaw - last_view_->yaw, 360.f );
+        const float pitch_delta = view.pitch - last_view_->pitch;
+        if( std::hypot( yaw_delta, pitch_delta ) <= maximum_history_rotation &&
+            std::hypot( eye[0] - last_eye[0], eye[1] - last_eye[1],
                        eye[2] - last_eye[2] ) <= maximum_history_displacement ) {
             previous = last_view_;
         }

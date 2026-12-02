@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstring>
 #include <exception>
+#include <fstream>
 #include <iosfwd>
 #include <memory>
 #include <optional>
@@ -528,6 +529,79 @@ bool zzip::has_file( std::filesystem::path const &zzip_relative_path ) const
     zzip_footer footer{ footer_ };
     std::optional<zzip_file_entry> fparams = footer.get_entry( zzip_relative_path );
     return fparams.has_value();
+}
+
+std::vector<std::byte> zzip::read_file( const std::filesystem::path &archive,
+                                       const std::filesystem::path &entry,
+                                       const std::filesystem::path &dictionary, size_t limit )
+{
+    std::ifstream in( archive, std::ios::binary | std::ios::ate );
+    const auto end = in.tellg();
+    if( end < static_cast<std::streamoff>( kFooterChecksumFrameSize ) ) {
+        return {};
+    }
+    std::array<char, kFooterChecksumFrameSize> header;
+    if( !in.seekg( 0 ).read( header.data(), header.size() ) ) {
+        return {};
+    }
+    const auto [footer_size, checksum] = read_footer_len_and_checksum( header.data(), header.size() );
+    if( footer_size == 0 || footer_size > limit || footer_size > static_cast<uint64_t>( end ) ) {
+        return {};
+    }
+    const auto footer_start = static_cast<std::uintmax_t>( end ) - footer_size;
+    std::vector<std::byte> bytes( footer_size );
+    if( !in.seekg( footer_start ).read( reinterpret_cast<char *>( bytes.data() ), bytes.size() ) ||
+        XXH64( bytes.data(), bytes.size(), kCheckumSeed ) != checksum ) {
+        return {};
+    }
+    auto storage = std::make_shared<zzip_vector_storage>( std::move( bytes ) );
+    const auto root = flexbuffer_root_from_storage( storage );
+    JsonObject object = JsonValue( std::make_shared<zzip_flexbuffer>( std::move( storage ) ), root, nullptr, 0 );
+    object.allow_omitted_members();
+    const auto params = zzip_footer{ object }.get_entry( entry );
+    if( !params || params->offset >= footer_start || params->len > footer_start - params->offset ||
+        params->len > limit ) {
+        return {};
+    }
+    bytes.resize( params->len );
+    if( !in.seekg( params->offset ).read( reinterpret_cast<char *>( bytes.data() ), bytes.size() ) ) {
+        return {};
+    }
+    in.close();
+    std::optional<uint64_t> member_checksum;
+    const auto [source, source_size] = read_and_skip_entry_metadata( bytes.data(), bytes.size(),
+                                       nullptr, &member_checksum );
+    if( !source || !member_checksum || XXH64( source, source_size, kCheckumSeed ) != *member_checksum ) {
+        return {};
+    }
+    const auto capacity = ZSTD_decompressBound( source, source_size );
+    if( capacity == 0 || capacity > limit ) {
+        return {};
+    }
+    std::vector<char> dictionary_bytes;
+    if( !dictionary.empty() ) {
+        std::ifstream dict( dictionary, std::ios::binary | std::ios::ate );
+        const auto size = dict.tellg();
+        if( size <= 0 || static_cast<std::uintmax_t>( size ) > limit ) {
+            return {};
+        }
+        dictionary_bytes.resize( size );
+        if( !dict.seekg( 0 ).read( dictionary_bytes.data(), size ) ) {
+            return {};
+        }
+    }
+    auto ctx = std::unique_ptr<ZSTD_DCtx, decltype( &ZSTD_freeDCtx )>( ZSTD_createDCtx(), &ZSTD_freeDCtx );
+    if( !ctx ) {
+        return {};
+    }
+    std::vector<std::byte> result( capacity );
+    const auto written = ZSTD_decompress_usingDict( ctx.get(), result.data(), result.size(), source,
+                         source_size, dictionary_bytes.data(), dictionary_bytes.size() );
+    if( ZSTD_isError( written ) ) {
+        return {};
+    }
+    result.resize( written );
+    return result;
 }
 
 size_t zzip::get_file_size( std::filesystem::path const &zzip_relative_path ) const

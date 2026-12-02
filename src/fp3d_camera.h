@@ -4,6 +4,7 @@
 
 #include "coordinates.h"
 #include <array>
+#include <functional>
 #include <optional>
 #include "map_scale_constants.h"
 
@@ -22,7 +23,7 @@ float horizontal_tangent();
 class frustum
 {
     public:
-        frustum( float yaw, float pitch, float aspect );
+        frustum( float yaw, float pitch, float aspect, float far_distance = far_clip );
         bool contains( float x, float y, float z, float radius ) const;
         float right_x() const {
             return cos_yaw;
@@ -44,6 +45,7 @@ class frustum
         float sin_yaw;
         float cos_pitch;
         float sin_pitch;
+        float far_distance;
         float tan_horizontal;
         float tan_vertical;
         float horizontal_margin;
@@ -66,17 +68,20 @@ struct offset {
 // The downward angle is fixed in the first version; middle-drag only turns the
 // azimuth and the wheel only changes the distance.
 constexpr float orbit_elevation_degrees = 60;
-constexpr float orbit_min_distance = 6;
+constexpr float orbit_min_distance = 1.5f;
+constexpr float orbit_close_distance = 6.f;
 constexpr float orbit_max_distance = 48;
 constexpr float orbit_default_distance = 18;
 
 // Orbit distance increases when zooming out. Smoothstep keeps the
 // opacity derivative continuous at both ends of the transition.
 float open_structure_opacity( float orbit_distance );
-// Pivot height above the avatar's own floor. The look-at point is the centre of
-// the tile the avatar stands on, so the screen centre is always that tile and
-// rotating/zooming can never slide the player out of frame.
+// Keep normal zoom speed and use finer steps for close character inspection.
+float zoom_orbit_distance( float distance, float wheel_steps );
+// The normal pivot is the avatar's tile. Close zoom raises it gradually to
+// keep the character in frame without changing the camera's azimuth.
 constexpr float orbit_pivot_height = 0;
+float orbit_focus_height( float distance );
 
 struct orbit {
     float azimuth = 0;                          // degrees; 0 looks north
@@ -91,6 +96,27 @@ struct pose {
     float pitch = 0;
     offset eye;
 };
+
+enum class view_mode { first_person, overhead, third_person };
+constexpr view_mode next_view_mode( view_mode mode )
+{
+    switch( mode ) {
+        case view_mode::first_person: return view_mode::overhead;
+        case view_mode::overhead: return view_mode::third_person;
+        case view_mode::third_person: return view_mode::first_person;
+    }
+    return view_mode::first_person;
+}
+constexpr float third_min_distance = .65f;
+constexpr float third_default_distance = 3.2f;
+constexpr float third_max_distance = 6.f;
+float zoom_third_person_distance( float distance, float wheel_steps );
+pose third_person_pose( const offset &anchor, float yaw, float pitch, float distance );
+// Sweep the boom from the avatar to the desired camera eye.
+offset clip_camera_eye( const offset &anchor, const offset &desired,
+                        const std::function<bool( const offset & )> &blocked );
+// Start the crosshair ray near the avatar instead of behind its back.
+pose third_person_aim_pose( const pose &view, const offset &anchor );
 
 // Presentation only. Retarget from the currently displayed pose on another F6.
 class view_transition
@@ -171,7 +197,8 @@ class swing
 class follower
 {
     public:
-        void confirm( const tripoint_abs_ms &position, unsigned now, bool smooth = false );
+        void confirm( const tripoint_abs_ms &position, unsigned now, bool smooth = false,
+                      bool continuous = false );
         offset relative_to( const tripoint_abs_ms &origin, unsigned now ) const;
         void reset();
     private:
@@ -181,6 +208,15 @@ class follower
         double start_y = 0;
         unsigned started = 0;
         unsigned duration = 100;
+        bool continuous_follow = false;
+        double velocity_x = 0;
+        double velocity_y = 0;
+        double response = 24;
+        struct axis_sample {
+            double position;
+            double velocity;
+        };
+        axis_sample sample_axis( double start, double end, double velocity, unsigned now ) const;
 };
 } // namespace fp3d_camera
 #endif

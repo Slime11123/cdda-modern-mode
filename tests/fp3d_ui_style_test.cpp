@@ -797,12 +797,11 @@ TEST_CASE( "modern_2d_survival_panel_renders_without_a_3d_scene", "[.modern_2d_p
             SDL_SetRenderTarget( renderer.get(), previous_target );
         } );
         for( const int percent : { 100, 125, 150 } ) {
-            for( const int camera_mode : { 0, 1, 2 } ) {
+            for( const int camera_mode : { 0, 1, 2, 3 } ) {
                 CAPTURE( resolution, percent, camera_mode );
                 fp3d_compositor::apply_modes( camera_mode != 0, true );
-                if( camera_mode != 0 &&
-                    fp3d_compositor::preferred_overhead() != ( camera_mode == 2 ) ) {
-                    fp3d_compositor::toggle_camera();
+                if( camera_mode != 0 ) {
+                    fp3d_compositor::set_camera_mode( static_cast<fp3d_camera::view_mode>( camera_mode - 1 ) );
                 }
                 fp3d_compositor::set_input_context( "FP3D_PANEL" );
                 auto profile = fp3d_modern_ui::create( you, here, percent, false, 1 );

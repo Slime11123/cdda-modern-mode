@@ -614,6 +614,7 @@ bool cataimgui::client::render_overlay( ImDrawData *draw_data, SDL_Texture *back
     }
     SDL_Rect viewport;
     SDL_Rect clip;
+    const bool viewport_set = SDL_RenderViewportSet( renderer );
     SDL_GetRenderViewport( renderer, &viewport );
     SDL_GetRenderClipRect( renderer, &clip );
     const bool clipped = SDL_RenderClipEnabled( renderer );
@@ -628,7 +629,7 @@ bool cataimgui::client::render_overlay( ImDrawData *draw_data, SDL_Texture *back
     on_out_of_scope restore( [&]() {
         SDL_SetRenderTarget( renderer, background );
         SDL_SetRenderScale( renderer, scale_x, scale_y );
-        SDL_SetRenderViewport( renderer, &viewport );
+        SDL_SetRenderViewport( renderer, viewport_set ? &viewport : nullptr );
         SDL_SetRenderClipRect( renderer, clipped ? &clip : nullptr );
         SDL_SetRenderDrawColor( renderer, r, g, b, a );
     } );

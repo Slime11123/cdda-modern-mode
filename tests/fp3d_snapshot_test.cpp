@@ -24,6 +24,7 @@
 #include "fp3d_camera.h"
 #include "fp3d_geometry_curved.h"
 #include "fp3d_gpu_camera_math.h"
+#include "fp3d_horizons.h"
 #include "fp3d_iris_block_light.h"
 #include "fp3d_iris_frame.h"
 #include "fp3d_iris_materials.h"
@@ -39,6 +40,7 @@
 #include "monster.h"
 #include "npc.h"
 #include "omdata.h"
+#include "options.h"
 #include "overmapbuffer.h"
 #include "cata_scope_helpers.h"
 #include "player_helpers.h"
@@ -229,6 +231,141 @@ TEST_CASE( "fp3d_vehicle_front_and_cab_rear_glass_merge_only_intact_mounts",
     CHECK( ( count_end_panes() == std::array<int, 2>{ 2, 2 } ) );
 }
 
+TEST_CASE( "fp3d_audit_native_vehicle_geometry", "[.][fp3d][vehicle][p12]" )
+{
+    const char *ids_path = std::getenv( "CDDA_FP3D_VEHICLE_AUDIT_IDS" );
+    const char *report_path = std::getenv( "CDDA_FP3D_VEHICLE_AUDIT_REPORT" );
+    REQUIRE( ids_path );
+    REQUIRE( report_path );
+    std::ifstream input( std::filesystem::u8path( ids_path ) );
+    std::ofstream report( std::filesystem::u8path( report_path ) );
+    REQUIRE( input );
+    REQUIRE( report );
+    report << "prototype\tparts\tstate\tangle\tvertices\ttriangles\tranges\tglass_panes\t"
+              "wheels\tshells\tzero_normals\tmesh_ms\tstatus\n";
+    std::map<std::string, int> native;
+    for( const vehicle_prototype &prototype : vehicles::get_all_prototypes() ) {
+        if( prototype.blueprint && prototype.blueprint->part_count_real() > 0 &&
+            !prototype.src.empty() && prototype.src.back().second.str() == "dda" ) {
+            native.emplace( prototype.id.str(), prototype.blueprint->part_count_real() );
+        }
+    }
+    std::unordered_map<std::string, bool> seen;
+    const auto valid_mesh = []( const fp3d_geometry::mesh &mesh,
+    const std::vector<fp3d_geometry::draw_range> &ranges ) {
+        if( mesh.indices.size() % 3 ||
+            !std::all_of( mesh.indices.begin(), mesh.indices.end(), [&]( const auto i ) {
+            return i < mesh.vertices.size();
+        } ) ) {
+            return false;
+        }
+        std::size_t offset = 0;
+        for( const auto &r : ranges ) {
+            if( r.first_index != offset || r.index_count == 0 || r.index_count % 3 ) {
+                return false;
+            }
+            offset += r.index_count;
+        }
+        if( offset != mesh.indices.size() ) {
+            return false;
+        }
+        const auto finite = []( const auto &a ) {
+            return std::all_of( a.begin(), a.end(), []( float f ) {
+                return std::isfinite( f );
+            } );
+        };
+        return std::all_of( mesh.vertices.begin(), mesh.vertices.end(), [&]( const auto &v ) {
+            return finite( v.position ) && finite( v.normal ) && finite( v.uv ) && finite( v.color );
+        } );
+    };
+    std::string id;
+    while( std::getline( input, id ) ) {
+        if( !id.empty() && id.back() == '\r' ) {
+            id.pop_back();
+        }
+        if( id.empty() ) {
+            continue;
+        }
+        CAPTURE( id );
+        CHECK( seen.emplace( id, true ).second );
+        if( native.count( id ) == 0 ) {
+            CHECK( native.count( id ) == 1 );
+            report << id << "\t0\tmissing_prototype\t0\t0\t0\t0\t0\t0\t0\t0\t0\tFAIL\n";
+            continue;
+        }
+        prepare_scene();
+        avatar &you = get_avatar();
+        map &here = get_map();
+        const auto mount = you.pos_bub( here ) + tripoint_rel_ms( 5, 5, 0 );
+        const auto *spawned = here.add_vehicle( vproto_id( id ), mount, 0_degrees, 100, 0 );
+        CHECK( spawned != nullptr );
+        if( !spawned ) {
+            report << id << "\t0\tspawn_failed\t0\t0\t0\t0\t0\t0\t0\t0\t0\tFAIL\n";
+            continue;
+        }
+        refresh_vision( here, mount.z() );
+        auto scene = fp3d_snapshot::capture( you, here );
+        CHECK( scene.vehicles.size() == 1 );
+        if( scene.vehicles.size() != 1 ) {
+            report << id << "\t0\tcapture_failed\t0\t0\t0\t0\t0\t0\t0\t0\t0\tFAIL\n";
+            continue;
+        }
+        auto &vehicle = scene.vehicles.front();
+        const auto original = vehicle.parts;
+        CHECK_FALSE( original.empty() );
+        for( int state = 0; state < 3; ++state ) {
+            vehicle.parts = original;
+            vehicle.angle_degrees = state == 0 ? 0.f : state == 1 ? 37.f : 90.f;
+            if( state == 1 ) {
+                for( auto &part : vehicle.parts ) {
+                    if( part.kind == fp3d_vehicle::role::door ) {
+                        part.open = true;
+                    }
+                }
+            } else if( state == 2 ) {
+                for( std::size_t i = 0; i < vehicle.parts.size(); i += 5 ) {
+                    auto &part = vehicle.parts[i];
+                    part.broken = true;
+                    part.health = 0.f;
+                }
+                for( std::size_t i = 1; i < vehicle.parts.size(); i += 3 ) {
+                    if( !vehicle.parts[i].broken ) {
+                        vehicle.parts[i].health = .35f;
+                    }
+                }
+            }
+            CAPTURE( state );
+            fp3d_geometry::mesh opaque, glass;
+            std::vector<fp3d_geometry::draw_range> ranges, glass_ranges;
+            const auto start = std::chrono::steady_clock::now();
+            const auto counts = fp3d_vehicle::append_gpu_vehicle_geometry(
+                                    scene, {}, {}, 800, 600, opaque, ranges );
+            const fp3d_camera::frustum view( 90.f, 0.f, 800.f / 600.f );
+            const auto panes = fp3d_vehicle::append_gpu_vehicle_glass(
+                                   scene, view, {}, glass, glass_ranges );
+            const double ms = std::chrono::duration<double, std::milli>(
+                                  std::chrono::steady_clock::now() - start ).count();
+            const bool ok = valid_mesh( opaque, ranges ) && valid_mesh( glass, glass_ranges ) &&
+                            ( !opaque.indices.empty() || !glass.indices.empty() );
+            CHECK( ok );
+            const auto zero_normals = std::count_if( opaque.vertices.begin(), opaque.vertices.end(),
+            []( const auto &v ) {
+                return v.normal[0] == 0.f && v.normal[1] == 0.f && v.normal[2] == 0.f;
+            } );
+            CHECK( zero_normals == 0 );
+            report << id << '\t' << vehicle.parts.size() << '\t'
+                   << ( state == 0 ? "native" : state == 1 ? "open" : "damaged" ) << '\t'
+                   << vehicle.angle_degrees << '\t' << opaque.vertices.size() << '\t'
+                   << opaque.indices.size() / 3 << '\t' << ranges.size() << '\t'
+                   << panes << '\t' << counts.wheels << '\t' << counts.connected_shells << '\t'
+                   << zero_normals << '\t' << ms << '\t' << ( ok ? "PASS" : "FAIL" ) << '\n';
+        }
+        report.flush();
+    }
+    CHECK( seen.size() == 246 );
+    REQUIRE( report.good() );
+}
+
 TEST_CASE( "fp3d_vehicle_prototype_manifest", "[.][vehicle_manifest]" )
 {
     const char *path = std::getenv( "CDDA_FP3D_VEHICLE_MANIFEST" );
@@ -249,6 +386,157 @@ TEST_CASE( "fp3d_vehicle_prototype_manifest", "[.][vehicle_manifest]" )
         output << id << '\t' << count << '\n';
     }
     REQUIRE( output.good() );
+}
+
+TEST_CASE( "fp3d_worn_vehicle_panels_and_cracked_glass_follow_damage", "[fp3d][geometry][vehicle][p16]" )
+{
+    prepare_scene();
+    avatar &you = get_avatar();
+    map &here = get_map();
+    const auto mount = you.pos_bub( here ) + tripoint_rel_ms( 5, 5, 0 );
+    REQUIRE( here.add_vehicle( vproto_id( "pickup" ), mount, 0_degrees, 100, 0 ) );
+    refresh_vision( here, mount.z() );
+    auto scene = fp3d_snapshot::capture( you, here );
+    REQUIRE( scene.vehicles.size() == 1 );
+    auto &vehicle = scene.vehicles.front();
+    for( auto &part : vehicle.parts ) {
+        part.health = 1.f;
+        part.broken = false;
+    }
+    const auto count_color = [&]( const std::array<float, 4> &color ) {
+        fp3d_geometry::mesh mesh;
+        std::vector<fp3d_geometry::draw_range> ranges;
+        fp3d_vehicle::append_gpu_vehicle_geometry( scene, {}, {}, 800, 600, mesh, ranges );
+        return std::count_if( mesh.vertices.begin(), mesh.vertices.end(), [&]( const auto &v ) {
+            return v.color == color;
+        } );
+    };
+    const std::array<float, 4> fracture{ .64f, .69f, .72f, 1.f };
+    const std::array<float, 4> chip{ .35f, .20f, .115f, 1.f };
+    CHECK( count_color( fracture ) == 0 );
+    CHECK( count_color( chip ) == 0 );
+    for( auto &part : vehicle.parts ) {
+        if( part.kind == fp3d_vehicle::role::body || part.kind == fp3d_vehicle::role::door ||
+            part.kind == fp3d_vehicle::role::window ) {
+            part.health = .35f;
+        }
+    }
+    CHECK( count_color( fracture ) > 0 );
+    CHECK( count_color( chip ) > 0 );
+    for( auto &part : vehicle.parts ) {
+        if( part.kind == fp3d_vehicle::role::window || part.kind == fp3d_vehicle::role::door ) {
+            part.broken = true;
+            part.health = 0.f;
+        }
+    }
+    CHECK( count_color( fracture ) == 0 );
+}
+
+TEST_CASE( "fp3d_road_wheel_details_follow_wheel_condition", "[fp3d][geometry][vehicle][p15]" )
+{
+    prepare_scene();
+    avatar &you = get_avatar();
+    map &here = get_map();
+    const auto mount = you.pos_bub( here ) + tripoint_rel_ms( 5, 5, 0 );
+    REQUIRE( here.add_vehicle( vproto_id( "pickup" ), mount, 0_degrees, 100, 0 ) );
+    refresh_vision( here, mount.z() );
+    auto scene = fp3d_snapshot::capture( you, here );
+    REQUIRE( scene.vehicles.size() == 1 );
+    auto &vehicle = scene.vehicles.front();
+    const auto count_color = [&]( const std::array<float, 4> &color ) {
+        fp3d_geometry::mesh mesh;
+        std::vector<fp3d_geometry::draw_range> ranges;
+        fp3d_vehicle::append_gpu_vehicle_geometry( scene, {}, {}, 800, 600, mesh, ranges );
+        return std::count_if( mesh.vertices.begin(), mesh.vertices.end(), [&]( const auto &v ) {
+            return v.color == color;
+        } );
+    };
+    const std::array<float, 4> tread{ .115f, .125f, .125f, 1.f };
+    const std::array<float, 4> lug{ .71f, .72f, .73f, 1.f };
+    CHECK( count_color( tread ) > 0 );
+    CHECK( count_color( lug ) > 0 );
+    for( auto &part : vehicle.parts ) {
+        if( part.kind == fp3d_vehicle::role::wheel ) {
+            part.broken = true;
+        }
+    }
+    CHECK( count_color( tread ) == 0 );
+    CHECK( count_color( lug ) == 0 );
+    vehicle.parts.erase( std::remove_if( vehicle.parts.begin(), vehicle.parts.end(),
+    []( const auto &p ) {
+        return p.kind == fp3d_vehicle::role::wheel;
+    } ), vehicle.parts.end() );
+    CHECK( count_color( tread ) == 0 );
+    CHECK( count_color( lug ) == 0 );
+}
+
+TEST_CASE( "fp3d_cabin_details_follow_installed_seats_controls_and_exhaust", "[fp3d][geometry][vehicle][p14]" )
+{
+    prepare_scene();
+    avatar &you = get_avatar();
+    map &here = get_map();
+    const auto mount = you.pos_bub( here ) + tripoint_rel_ms( 5, 5, 0 );
+    REQUIRE( here.add_vehicle( vproto_id( "pickup" ), mount, 0_degrees, 100, 0 ) );
+    refresh_vision( here, mount.z() );
+    auto scene = fp3d_snapshot::capture( you, here );
+    REQUIRE( scene.vehicles.size() == 1 );
+    auto &vehicle = scene.vehicles.front();
+    const auto count_color = [&]( const std::array<float, 4> &color ) {
+        fp3d_geometry::mesh mesh;
+        std::vector<fp3d_geometry::draw_range> ranges;
+        fp3d_vehicle::append_gpu_vehicle_geometry( scene, {}, {}, 800, 600, mesh, ranges );
+        return std::count_if( mesh.vertices.begin(), mesh.vertices.end(), [&]( const auto &v ) {
+            return v.color == color;
+        } );
+    };
+    const std::array<float, 4> belt{ .105f, .115f, .125f, 1.f };
+    const std::array<float, 4> dial{ .36f, .40f, .42f, 1.f };
+    const std::array<float, 4> pedal{ .13f, .145f, .16f, 1.f };
+    const std::array<float, 4> exhaust{ .075f, .08f, .085f, 1.f };
+    CHECK( count_color( belt ) > 0 );
+    CHECK( count_color( dial ) > 0 );
+    CHECK( count_color( pedal ) > 0 );
+    CHECK( count_color( exhaust ) > 0 );
+    vehicle.parts.erase( std::remove_if( vehicle.parts.begin(), vehicle.parts.end(), []( const auto &p ) {
+        return p.id.find( "seatbelt" ) == 0 || p.id == "dashboard" || p.id == "controls" || p.id == "muffler";
+    } ), vehicle.parts.end() );
+    CHECK( count_color( belt ) == 0 );
+    CHECK( count_color( dial ) == 0 );
+    CHECK( count_color( pedal ) == 0 );
+    CHECK( count_color( exhaust ) == 0 );
+}
+
+TEST_CASE( "fp3d_road_body_details_follow_installed_engine_and_glass", "[fp3d][geometry][vehicle][p13]" )
+{
+    prepare_scene();
+    avatar &you = get_avatar();
+    map &here = get_map();
+    const auto mount = you.pos_bub( here ) + tripoint_rel_ms( 5, 5, 0 );
+    REQUIRE( here.add_vehicle( vproto_id( "pickup" ), mount, 0_degrees, 100, 0 ) );
+    refresh_vision( here, mount.z() );
+    auto scene = fp3d_snapshot::capture( you, here );
+    REQUIRE( scene.vehicles.size() == 1 );
+    auto &vehicle = scene.vehicles.front();
+    const auto count_color = [&]( const std::array<float, 4> &color ) {
+        fp3d_geometry::mesh mesh;
+        std::vector<fp3d_geometry::draw_range> ranges;
+        fp3d_vehicle::append_gpu_vehicle_geometry( scene, {}, {}, 800, 600, mesh, ranges );
+        return std::count_if( mesh.vertices.begin(), mesh.vertices.end(), [&]( const auto &v ) {
+            return v.color == color;
+        } );
+    };
+    const std::array<float, 4> grille{ .12f, .13f, .14f, 1.f };
+    const std::array<float, 4> wiper{ .095f, .105f, .115f, 1.f };
+    CHECK( count_color( grille ) > 0 );
+    CHECK( count_color( wiper ) > 0 );
+    for( auto &part : vehicle.parts ) {
+        if( part.kind == fp3d_vehicle::role::engine ||
+            part.kind == fp3d_vehicle::role::window ) {
+            part.broken = true;
+        }
+    }
+    CHECK( count_color( grille ) == 0 );
+    CHECK( count_color( wiper ) == 0 );
 }
 
 TEST_CASE( "fp3d_pickup_dashboard_is_rendered_inside_the_cab", "[fp3d][geometry][vehicle]" )
@@ -428,6 +716,399 @@ TEST_CASE( "fp3d_tall_bus_side_glass_uses_the_installed_window_and_matching_roof
     CHECK( glass_reaches_eave() );
     window->broken = true;
     CHECK_FALSE( glass_reaches_eave() );
+}
+
+TEST_CASE( "fp3d_native_trucks_keep_real_wheels_and_heavy_cab_roofs", "[fp3d][geometry][vehicle][p4]" )
+{
+    const std::map<std::string, bool> fixtures = {
+        { "flatbed_truck", true }, { "pickup", false }, { "extended_pickup", false },
+        { "4seat_pickup", false }, { "semi_truck", true }, { "semi_truck_scenario", true },
+        { "truck_trailer", true }, { "tatra_truck", true }, { "animalctrl", false },
+        { "underlift_tow_truck", true }, { "underlift_tow_truck_lack_wheels", true }
+    };
+    for( const auto &[id, heavy] : fixtures ) {
+        DYNAMIC_SECTION( id ) {
+            prepare_scene();
+            avatar &you = get_avatar();
+            map &here = get_map();
+            const auto mount = you.pos_bub( here ) + tripoint_rel_ms( 5, 5, 0 );
+            REQUIRE( here.add_vehicle( vproto_id( id ), mount, 37_degrees, 100, 0 ) );
+            refresh_vision( here, mount.z() );
+            const auto scene = fp3d_snapshot::capture( you, here );
+            REQUIRE( scene.vehicles.size() == 1 );
+            const auto &vehicle = scene.vehicles.front();
+            const auto wheels = std::count_if( vehicle.parts.begin(), vehicle.parts.end(),
+            []( const fp3d_vehicle::part_view &part ) {
+                return part.kind == fp3d_vehicle::role::wheel;
+            } );
+            fp3d_geometry::mesh mesh;
+            std::vector<fp3d_geometry::draw_range> ranges;
+            const auto counts = fp3d_vehicle::append_gpu_vehicle_geometry( scene, {}, {}, 800, 600,
+                                mesh, ranges );
+            CHECK( counts.wheels == static_cast<unsigned>( wheels ) );
+            CHECK( counts.connected_shells == 1 );
+            REQUIRE_FALSE( mesh.vertices.empty() );
+            if( heavy ) {
+                CHECK( std::any_of( mesh.vertices.begin(), mesh.vertices.end(), []( const auto &vertex ) {
+                    return vertex.position[1] > 2.16f && vertex.normal[1] > .99f;
+                } ) );
+            }
+        }
+    }
+}
+
+TEST_CASE( "fp3d_native_emergency_vehicles_render_installed_warning_lamps", "[fp3d][geometry][vehicle][p5]" )
+{
+    const std::array<const char *, 10> fixtures{ {
+            "ambulance", "car_fbi", "fire_engine", "fire_truck", "policecar",
+            "policecar_k9", "policesuv", "policesuv_k9", "police_k9tpt", "truck_swat"
+        } };
+    for( const char *id : fixtures ) {
+        DYNAMIC_SECTION( id ) {
+            prepare_scene();
+            avatar &you = get_avatar();
+            map &here = get_map();
+            const auto mount = you.pos_bub( here ) + tripoint_rel_ms( 5, 5, 0 );
+            REQUIRE( here.add_vehicle( vproto_id( id ), mount, 37_degrees, 100, 0 ) );
+            refresh_vision( here, mount.z() );
+            auto scene = fp3d_snapshot::capture( you, here );
+            REQUIRE( scene.vehicles.size() == 1 );
+            auto &vehicle = scene.vehicles.front();
+            const auto lamps = std::count_if( vehicle.parts.begin(), vehicle.parts.end(),
+            []( const fp3d_vehicle::part_view &part ) {
+                return part.id == "light_red" || part.id == "light_blue";
+            } );
+            CHECK( lamps > 0 );
+            const auto wheels = std::count_if( vehicle.parts.begin(), vehicle.parts.end(),
+            []( const fp3d_vehicle::part_view &part ) {
+                return part.kind == fp3d_vehicle::role::wheel;
+            } );
+            fp3d_geometry::mesh mesh;
+            std::vector<fp3d_geometry::draw_range> ranges;
+            const auto counts = fp3d_vehicle::append_gpu_vehicle_geometry( scene, {}, {}, 800, 600,
+                                mesh, ranges );
+            CHECK( counts.wheels == static_cast<unsigned>( wheels ) );
+            CHECK( counts.connected_shells == 1 );
+            const auto lens = []( const auto &vertex ) {
+                return ( vertex.color[0] == .73f && vertex.color[1] == .11f ) ||
+                       ( vertex.color[0] == .11f && vertex.color[1] == .31f );
+            };
+            CHECK( std::any_of( mesh.vertices.begin(), mesh.vertices.end(), lens ) );
+            if( std::string( id ) == "ambulance" ) {
+                CHECK( std::any_of( mesh.vertices.begin(), mesh.vertices.end(), []( const auto &vertex ) {
+                    return vertex.position[1] > 2.5f && vertex.normal[1] > .99f;
+                } ) );
+            }
+            for( auto &part : vehicle.parts ) {
+                if( part.id == "light_red" || part.id == "light_blue" ) {
+                    part.broken = true;
+                }
+            }
+            fp3d_geometry::mesh broken;
+            ranges.clear();
+            fp3d_vehicle::append_gpu_vehicle_geometry( scene, {}, {}, 800, 600, broken, ranges );
+            // The blue lens is unique to the blue beacon; tail/brake lights
+            // may legitimately retain the red lens color after this edit.
+            CHECK_FALSE( std::any_of( broken.vertices.begin(), broken.vertices.end(), []( const auto &vertex ) {
+                return vertex.color[0] == .11f && vertex.color[1] == .31f;
+            } ) );
+        }
+    }
+}
+
+TEST_CASE( "fp3d_native_military_chassis_keep_wheels_and_cabin_geometry", "[fp3d][geometry][vehicle][p6]" )
+{
+    const std::map<std::string, bool> fixtures = {
+        { "aapc-gl", true }, { "aapc-mg", true }, { "apc", true }, { "apc-gl", true },
+        { "humvee", true }, { "humvee_gl", true }, { "humvee_tow", true },
+        { "military_cargo_truck", true }, { "military_cargo_truck_b", true },
+        { "cannon_3in", false }, { "cannon_3in_plugged", false }
+    };
+    for( const auto &[id, enclosed] : fixtures ) {
+        DYNAMIC_SECTION( id ) {
+            prepare_scene();
+            avatar &you = get_avatar();
+            map &here = get_map();
+            const auto mount = you.pos_bub( here ) + tripoint_rel_ms( 5, 5, 0 );
+            REQUIRE( here.add_vehicle( vproto_id( id ), mount, 37_degrees, 100, 0 ) );
+            refresh_vision( here, mount.z() );
+            auto scene = fp3d_snapshot::capture( you, here );
+            REQUIRE( scene.vehicles.size() == 1 );
+            auto &vehicle = scene.vehicles.front();
+            const auto wheels = std::count_if( vehicle.parts.begin(), vehicle.parts.end(),
+            []( const fp3d_vehicle::part_view &part ) {
+                return part.kind == fp3d_vehicle::role::wheel;
+            } );
+            fp3d_geometry::mesh mesh;
+            std::vector<fp3d_geometry::draw_range> ranges;
+            const auto counts = fp3d_vehicle::append_gpu_vehicle_geometry( scene, {}, {}, 800, 600,
+                                mesh, ranges );
+            CHECK( counts.wheels == static_cast<unsigned>( wheels ) );
+            CHECK( counts.connected_shells == ( enclosed ? 1u : 0u ) );
+            REQUIRE_FALSE( mesh.vertices.empty() );
+            if( enclosed ) {
+                CHECK( std::any_of( mesh.vertices.begin(), mesh.vertices.end(), []( const auto &vertex ) {
+                    return vertex.position[1] > 2.f && vertex.normal[1] > .99f;
+                } ) );
+                fp3d_geometry::mesh glass;
+                ranges.clear();
+                const fp3d_camera::frustum view( 90.f, 0.f, 800.f / 600.f );
+                const fp3d_camera::offset eye{ 0.f, 16.f, 2.4f };
+                CHECK( fp3d_vehicle::append_gpu_vehicle_glass( scene, view, eye, glass, ranges ) > 0 );
+                vehicle.parts.erase( std::remove_if( vehicle.parts.begin(), vehicle.parts.end(),
+                []( const fp3d_vehicle::part_view &part ) {
+                    return part.id == "plating_military";
+                } ), vehicle.parts.end() );
+                fp3d_geometry::mesh stripped;
+                ranges.clear();
+                const auto stripped_counts = fp3d_vehicle::append_gpu_vehicle_geometry( scene, {}, {},
+                                             800, 600, stripped, ranges );
+                CHECK( stripped_counts.wheels == counts.wheels );
+                CHECK_FALSE( stripped.vertices.empty() );
+            }
+        }
+    }
+}
+
+TEST_CASE( "fp3d_native_farm_vehicles_keep_installed_wheels_and_attachments", "[fp3d][geometry][vehicle][p7]" )
+{
+    const std::array<const char *, 11> fixtures{ {
+            "oldtractor", "autotractor", "tractor_plow", "tractor_reaper", "tractor_seed",
+            "uncovered_wagon", "covered_wagon", "stagecoach", "gig_carriage",
+            "horse_trailer", "disconnected_floodlight"
+        } };
+    for( const char *id : fixtures ) {
+        DYNAMIC_SECTION( id ) {
+            prepare_scene();
+            avatar &you = get_avatar();
+            map &here = get_map();
+            const auto mount = you.pos_bub( here ) + tripoint_rel_ms( 5, 5, 0 );
+            REQUIRE( here.add_vehicle( vproto_id( id ), mount, 37_degrees, 100, 0 ) );
+            refresh_vision( here, mount.z() );
+            auto scene = fp3d_snapshot::capture( you, here );
+            REQUIRE( scene.vehicles.size() == 1 );
+            auto &vehicle = scene.vehicles.front();
+            const auto wheels = std::count_if( vehicle.parts.begin(), vehicle.parts.end(),
+            []( const fp3d_vehicle::part_view &part ) {
+                return part.kind == fp3d_vehicle::role::wheel;
+            } );
+            fp3d_geometry::mesh mesh;
+            std::vector<fp3d_geometry::draw_range> ranges;
+            const auto counts = fp3d_vehicle::append_gpu_vehicle_geometry( scene, {}, {}, 800, 600,
+                                mesh, ranges );
+            CHECK( counts.wheels == static_cast<unsigned>( wheels ) );
+            REQUIRE_FALSE( mesh.vertices.empty() );
+            const auto remove_implement = []( const fp3d_vehicle::part_view &part ) {
+                return part.id == "plow" || part.id.find( "reaper" ) == 0 ||
+                       part.id.find( "seed_drill" ) == 0 || part.id == "yoke_harness";
+            };
+            const auto removed = std::count_if( vehicle.parts.begin(), vehicle.parts.end(), remove_implement );
+            if( removed > 0 ) {
+                vehicle.parts.erase( std::remove_if( vehicle.parts.begin(), vehicle.parts.end(),
+                                     remove_implement ), vehicle.parts.end() );
+                fp3d_geometry::mesh stripped;
+                ranges.clear();
+                const auto stripped_counts = fp3d_vehicle::append_gpu_vehicle_geometry( scene, {}, {},
+                                             800, 600, stripped, ranges );
+                CHECK( stripped_counts.wheels == counts.wheels );
+                CHECK( stripped.vertices.size() != mesh.vertices.size() );
+            }
+        }
+    }
+}
+
+TEST_CASE( "fp3d_native_engineering_vehicles_keep_removable_tools_and_drums", "[fp3d][geometry][vehicle][p8]" )
+{
+    const std::map<std::string, std::string> fixtures = {
+        { "autosweeper", "vehicle_scoop" }, { "excavator", "crane_medium" },
+        { "road_roller", "roller_drum" }, { "forklift", "forklift_fork" },
+        { "forklift_diesel", "forklift_fork" }, { "trencher", "rockwheel" }
+    };
+    for( const auto &fixture : fixtures ) {
+        DYNAMIC_SECTION( fixture.first ) {
+            prepare_scene();
+            avatar &you = get_avatar();
+            map &here = get_map();
+            const auto mount = you.pos_bub( here ) + tripoint_rel_ms( 5, 5, 0 );
+            REQUIRE( here.add_vehicle( vproto_id( fixture.first ), mount, 37_degrees, 100, 0 ) );
+            refresh_vision( here, mount.z() );
+            auto scene = fp3d_snapshot::capture( you, here );
+            REQUIRE( scene.vehicles.size() == 1 );
+            auto &vehicle = scene.vehicles.front();
+            const auto wheels = std::count_if( vehicle.parts.begin(), vehicle.parts.end(),
+            []( const fp3d_vehicle::part_view &part ) {
+                return part.kind == fp3d_vehicle::role::wheel;
+            } );
+            fp3d_geometry::mesh mesh;
+            std::vector<fp3d_geometry::draw_range> ranges;
+            const auto counts = fp3d_vehicle::append_gpu_vehicle_geometry( scene, {}, {}, 800, 600,
+                                mesh, ranges );
+            CHECK( counts.wheels == static_cast<unsigned>( wheels ) );
+            REQUIRE_FALSE( mesh.vertices.empty() );
+            const auto tool = [&]( const fp3d_vehicle::part_view &part ) {
+                return part.id == fixture.second;
+            };
+            REQUIRE( std::any_of( vehicle.parts.begin(), vehicle.parts.end(), tool ) );
+            const auto removed_wheels = std::count_if( vehicle.parts.begin(), vehicle.parts.end(),
+            [&]( const fp3d_vehicle::part_view &part ) {
+                return tool( part ) && part.kind == fp3d_vehicle::role::wheel;
+            } );
+            vehicle.parts.erase( std::remove_if( vehicle.parts.begin(), vehicle.parts.end(), tool ),
+                                 vehicle.parts.end() );
+            fp3d_geometry::mesh stripped;
+            ranges.clear();
+            const auto stripped_counts = fp3d_vehicle::append_gpu_vehicle_geometry( scene, {}, {},
+                                         800, 600, stripped, ranges );
+            CHECK( stripped_counts.wheels == counts.wheels - static_cast<unsigned>( removed_wheels ) );
+            CHECK( stripped.vertices.size() != mesh.vertices.size() );
+        }
+    }
+}
+
+TEST_CASE( "fp3d_native_boats_render_hulls_and_keep_amphibious_wheels", "[fp3d][geometry][vehicle][p9]" )
+{
+    const std::array<const char *, 9> fixtures{ {
+            "canoe", "DUKW", "kayak", "kayak_racing", "raft", "inflatable_boat",
+            "boat_motor_single", "wood_rowboat_double", "cabin_cruiser_wood"
+        } };
+    const auto is_hull = []( const fp3d_vehicle::part_view &part ) {
+        return part.id == "boat_board" || part.id == "metal_boat_hull" ||
+               part.id == "plastic_boat_hull" || part.id == "carbonfiber_boat_hull" ||
+               part.id == "inflatable_section" || part.id == "inflatable_airbag";
+    };
+    for( const char *id : fixtures ) {
+        DYNAMIC_SECTION( id ) {
+            prepare_scene();
+            avatar &you = get_avatar();
+            map &here = get_map();
+            const auto mount = you.pos_bub( here ) + tripoint_rel_ms( 5, 5, 0 );
+            REQUIRE( here.add_vehicle( vproto_id( id ), mount, 37_degrees, 100, 0 ) );
+            refresh_vision( here, mount.z() );
+            auto scene = fp3d_snapshot::capture( you, here );
+            REQUIRE( scene.vehicles.size() == 1 );
+            auto &vehicle = scene.vehicles.front();
+            REQUIRE( std::any_of( vehicle.parts.begin(), vehicle.parts.end(), is_hull ) );
+            const auto wheels = std::count_if( vehicle.parts.begin(), vehicle.parts.end(),
+            []( const fp3d_vehicle::part_view &part ) {
+                return part.kind == fp3d_vehicle::role::wheel;
+            } );
+            fp3d_geometry::mesh mesh;
+            std::vector<fp3d_geometry::draw_range> ranges;
+            const auto counts = fp3d_vehicle::append_gpu_vehicle_geometry( scene, {}, {}, 800, 600,
+                                mesh, ranges );
+            CHECK( counts.wheels == static_cast<unsigned>( wheels ) );
+            REQUIRE_FALSE( mesh.vertices.empty() );
+            CHECK( std::any_of( mesh.vertices.begin(), mesh.vertices.end(), []( const auto &vertex ) {
+                return vertex.position[1] < -.18f;
+            } ) );
+            vehicle.parts.erase( std::remove_if( vehicle.parts.begin(), vehicle.parts.end(), is_hull ),
+                                 vehicle.parts.end() );
+            fp3d_geometry::mesh stripped;
+            ranges.clear();
+            const auto stripped_counts = fp3d_vehicle::append_gpu_vehicle_geometry( scene, {}, {},
+                                         800, 600, stripped, ranges );
+            CHECK( stripped_counts.wheels == counts.wheels );
+            CHECK( stripped.vertices.size() != mesh.vertices.size() );
+        }
+    }
+}
+
+TEST_CASE( "fp3d_native_rail_vehicles_keep_native_wheels_and_shells", "[fp3d][geometry][vehicle][p10]" )
+{
+    const std::array<const char *, 13> fixtures{ {
+            "train_car_passenger", "motorized_draisine_2seats", "motorized_draisine_6seats",
+            "motorcycle_rail", "miniature_train_loco", "train_electrical_loco1300", "trolley",
+            "miniature_train_loco_steerable", "miniature_train_loco_steerable_2",
+            "miniature_train_loco_steerable_3", "train_diesel_locomotive",
+            "train_car_passenger_small", "train_chassis"
+        } };
+    const auto rail_wheel = []( const fp3d_vehicle::part_view &part ) {
+        return part.kind == fp3d_vehicle::role::wheel && part.id.find( "rail_wheel" ) == 0;
+    };
+    for( const char *id : fixtures ) {
+        DYNAMIC_SECTION( id ) {
+            prepare_scene();
+            avatar &you = get_avatar();
+            map &here = get_map();
+            const auto mount = you.pos_bub( here ) + tripoint_rel_ms( 5, 5, 0 );
+            REQUIRE( here.add_vehicle( vproto_id( id ), mount, 0_degrees, 100, 0 ) );
+            refresh_vision( here, mount.z() );
+            auto scene = fp3d_snapshot::capture( you, here );
+            REQUIRE( scene.vehicles.size() == 1 );
+            auto &vehicle = scene.vehicles.front();
+            const auto wheels = std::count_if( vehicle.parts.begin(), vehicle.parts.end(), rail_wheel );
+            REQUIRE( wheels > 0 );
+            fp3d_geometry::mesh mesh;
+            std::vector<fp3d_geometry::draw_range> ranges;
+            std::vector<fp3d_vehicle::gpu_vehicle_draw_group> groups;
+            const auto counts = fp3d_vehicle::append_gpu_vehicle_geometry( scene, {}, {}, 800, 600,
+                                mesh, ranges, nullptr, &groups );
+            CHECK( counts.wheels == static_cast<unsigned>( wheels ) );
+            REQUIRE_FALSE( mesh.vertices.empty() );
+            REQUIRE( groups.size() == 1 );
+            CHECK( groups.front().rail_vehicle );
+            vehicle.parts.erase( std::remove_if( vehicle.parts.begin(), vehicle.parts.end(), rail_wheel ),
+                                 vehicle.parts.end() );
+            fp3d_geometry::mesh stripped;
+            ranges.clear();
+            const auto stripped_counts = fp3d_vehicle::append_gpu_vehicle_geometry( scene, {}, {},
+                                         800, 600, stripped, ranges );
+            CHECK( stripped_counts.wheels == 0 );
+            CHECK( stripped.vertices.size() != mesh.vertices.size() );
+        }
+    }
+}
+
+TEST_CASE( "fp3d_native_aircraft_keep_installed_rotors_and_wrecks", "[fp3d][geometry][vehicle][p11]" )
+{
+    const std::array<const char *, 22> fixtures{ {
+            "2seater2", "2seater2_scenario", "SmallFlier1", "SmallFlier2", "SmallFlier3",
+            "Medevac1", "Medevac2", "2seater2_Wreck", "Smallflier1_Wreck",
+            "SmallFlier2_Wreck", "SmallFlier3_Wreck", "Medevac1_Wreck", "Medevac2_Wreck",
+            "helicopter_apache_1a", "helicopter_apache_1b", "helicopter_apache_1c",
+            "helicopter_osprey_2a", "helicopter_osprey_2b", "helicopter_osprey_2c",
+            "helicopter_blackhawk_3a", "helicopter_blackhawk_3b", "helicopter_blackhawk_3c"
+        } };
+    const auto is_rotor = []( const fp3d_vehicle::part_view &part ) {
+        return part.id.find( "rotor" ) != std::string::npos;
+    };
+    for( const char *id : fixtures ) {
+        DYNAMIC_SECTION( id ) {
+            prepare_scene();
+            avatar &you = get_avatar();
+            map &here = get_map();
+            const auto mount = you.pos_bub( here ) + tripoint_rel_ms( 5, 5, 0 );
+            REQUIRE( here.add_vehicle( vproto_id( id ), mount, 0_degrees, 100, 0 ) );
+            refresh_vision( here, mount.z() );
+            auto scene = fp3d_snapshot::capture( you, here );
+            REQUIRE( scene.vehicles.size() == 1 );
+            auto &vehicle = scene.vehicles.front();
+            fp3d_geometry::mesh mesh;
+            std::vector<fp3d_geometry::draw_range> ranges;
+            const auto counts = fp3d_vehicle::append_gpu_vehicle_geometry( scene, {}, {}, 800, 600,
+                                mesh, ranges );
+            REQUIRE_FALSE( mesh.vertices.empty() );
+            CHECK( counts.wheels == 0 );
+            const auto rotors = std::count_if( vehicle.parts.begin(), vehicle.parts.end(), is_rotor );
+            if( rotors > 0 ) {
+                for( auto &part : vehicle.parts ) {
+                    if( is_rotor( part ) ) {
+                        part.broken = true;
+                    }
+                }
+                fp3d_geometry::mesh damaged;
+                ranges.clear();
+                fp3d_vehicle::append_gpu_vehicle_geometry( scene, {}, {}, 800, 600, damaged, ranges );
+                CHECK( damaged.vertices.size() <= mesh.vertices.size() );
+                vehicle.parts.erase( std::remove_if( vehicle.parts.begin(), vehicle.parts.end(), is_rotor ),
+                                     vehicle.parts.end() );
+                fp3d_geometry::mesh stripped;
+                ranges.clear();
+                fp3d_vehicle::append_gpu_vehicle_geometry( scene, {}, {}, 800, 600, stripped, ranges );
+                CHECK( stripped.vertices.size() != mesh.vertices.size() );
+            }
+        }
+    }
 }
 
 TEST_CASE( "fp3d_native_carts_render_the_installed_wheel_sets", "[fp3d][geometry][vehicle][p2]" )
@@ -1213,6 +1894,38 @@ TEST_CASE( "fp3d_snapshot_copies_visible_npc_appearance_by_value", "[fp3d][visio
     CHECK( fp3d_materials::sprite_key( *affected ) == fp3d_materials::sprite_key( *changed ) );
 }
 
+TEST_CASE( "fp3d_snapshot_captures_native_visible_clouds_and_energy_fields",
+           "[fp3d][vision][field_sprites]" )
+{
+    prepare_scene();
+    avatar &you = get_avatar();
+    map &here = get_map();
+    const auto p = you.pos_bub( here );
+    const auto has_field = [&]( const fp3d_snapshot::scene_snapshot &scene, const std::string &id ) {
+        return std::any_of( scene.sprites.begin(), scene.sprites.end(), [&]( const auto &image ) {
+            return image.kind == fp3d_snapshot::sprite_kind::field &&
+                   image.position == here.get_abs( p ) && image.id == id && image.field_intensity == 1;
+        } );
+    };
+    for( const char *id : { "fd_toxic_gas", "fd_tear_gas", "fd_nuke_gas", "fd_fungal_haze",
+                           "fd_fog", "fd_electricity", "fd_plasma", "fd_fire", "fd_smoke" } ) {
+        const field_type_str_id type( id );
+        REQUIRE( here.add_field( p, type, 1, 10_minutes ) );
+        refresh_vision( here, p.z() );
+        const auto scene = fp3d_snapshot::capture( you, here );
+        CHECK( has_field( scene, id ) );
+        here.delete_field( p, type );
+        refresh_vision( here, p.z() );
+        CHECK_FALSE( has_field( fp3d_snapshot::capture( you, here ), id ) );
+    }
+    for( const char *id : { "fd_hot_air1", "fd_electricity_unlit", "fd_clairvoyant", "fd_blood" } ) {
+        const field_type_str_id type( id );
+        REQUIRE( here.add_field( p, type, 1, 10_minutes ) );
+        refresh_vision( here, p.z() );
+        CHECK_FALSE( has_field( fp3d_snapshot::capture( you, here ), id ) );
+        here.delete_field( p, type );
+    }
+}
 TEST_CASE( "fp3d_snapshot_respects_native_field_item_suppression", "[fp3d][vision]" )
 {
     prepare_scene();
@@ -1520,6 +2233,40 @@ TEST_CASE( "fp3d_landscape_extends_beyond_reality_bubble_without_simulation", "[
     CHECK( fp3d_snapshot::capture( you, here ).landscape.empty() );
 }
 
+TEST_CASE( "fp3d_landscape_modes_keep_native_scene", "[fp3d][landscape][horizons]" )
+{
+    prepare_scene();
+    avatar &you = get_avatar();
+    map &here = get_map();
+    auto &enabled = get_options().get_option( "FP3D_LANDSCAPE" );
+    auto &detail = get_options().get_option( "FP3D_LANDSCAPE_DETAIL" );
+    const auto saved_enabled = enabled.getValue();
+    const auto saved_detail = detail.getValue();
+    on_out_of_scope restore( [&]() {
+        enabled.setValue( saved_enabled );
+        detail.setValue( saved_detail );
+    } );
+    enabled.setValue( "true" );
+    detail.setValue( "legacy" );
+    fp3d_snapshot::prepare_view( you, here );
+    const auto legacy = fp3d_snapshot::capture( you, here );
+    REQUIRE_FALSE( legacy.landscape.empty() );
+    detail.setValue( "advanced" );
+    CHECK( fp3d_horizons::selected_mode() == fp3d_horizons::mode::advanced );
+    const auto advanced = fp3d_snapshot::capture( you, here );
+    CHECK( advanced.landscape.empty() );
+    enabled.setValue( "false" );
+    CHECK( fp3d_horizons::selected_mode() == fp3d_horizons::mode::off );
+    const auto off = fp3d_snapshot::capture( you, here );
+    CHECK( off.landscape.empty() );
+    CHECK( off.cells.size() == legacy.cells.size() );
+    CHECK( advanced.cells.size() == legacy.cells.size() );
+    CHECK( off.sky.visible == legacy.sky.visible );
+    CHECK( off.origin == legacy.origin );
+    enabled.setValue( "true" );
+    CHECK( fp3d_horizons::selected_mode() == fp3d_horizons::mode::advanced );
+}
+
 TEST_CASE( "fp3d_snapshot_includes_native_visible_distance_beyond_old_2d_preview",
            "[fp3d][vision]" )
 {
@@ -1729,6 +2476,9 @@ TEST_CASE( "fp3d_dark_contents_use_los_without_changing_native_perception", "[fp
     CHECK_FALSE( tile->exterior_only );
     CHECK( has( scene, "rock" ) );
     CHECK( has( scene, "mon_zombie" ) );
+    const auto overhead = fp3d_snapshot::capture_camera_reusing( you, here, nullptr, 10, 2, true );
+    CHECK( has( overhead, "mon_zombie" ) );
+    CHECK_FALSE( has( overhead, "rock" ) );
     CHECK_FALSE( you.sees( here, target ) );
     CHECK_FALSE( you.sees( here, zombie ) );
     CHECK( rng_get_engine() == rng );
@@ -1736,6 +2486,8 @@ TEST_CASE( "fp3d_dark_contents_use_los_without_changing_native_perception", "[fp
 
     zombie.add_effect( efftype_id( "invisibility" ), 1_hours );
     CHECK_FALSE( has( fp3d_snapshot::capture( you, here ), "mon_zombie" ) );
+    CHECK_FALSE( has( fp3d_snapshot::capture_camera_reusing( you, here, nullptr, 10, 2, true ),
+                     "mon_zombie" ) );
     zombie.remove_effect( efftype_id( "invisibility" ) );
 
     for( int dy = -20; dy <= 20; ++dy ) {
@@ -1745,6 +2497,8 @@ TEST_CASE( "fp3d_dark_contents_use_los_without_changing_native_perception", "[fp
     const auto blocked = fp3d_snapshot::capture( you, here );
     CHECK_FALSE( has( blocked, "rock" ) );
     CHECK_FALSE( has( blocked, "mon_zombie" ) );
+    CHECK_FALSE( has( fp3d_snapshot::capture_camera_reusing( you, here, nullptr, 10, 2, true ),
+                     "mon_zombie" ) );
     const auto *hidden = find_cell( blocked, position );
     CHECK( ( hidden == nullptr || !hidden->furniture.has_value() ) );
 }

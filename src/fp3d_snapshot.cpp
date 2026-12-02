@@ -44,6 +44,7 @@
 #include "mtype.h"
 #include "mutation.h"
 #include "options.h"
+#include "fp3d_horizons.h"
 #include "submap.h"
 #include "type_id.h"
 #include "veh_type.h"
@@ -808,32 +809,40 @@ void capture_sprites( scene_snapshot &scene, const avatar &you, const map &here,
     if( !critter && tile.get_item_count() == 0 && tile.get_field().field_count() == 0 ) {
         return;
     }
-    if( strict_visibility ) {
-        ++scene.entity_visibility_checks;
-        if( !native_tile_visible( you, here, p ) ) {
-            return;
-        }
-    }
-    // Clear terrain visibility is necessary, but not sufficient for a creature.
-    // Keep native concealment checks, but ignore lighting for 3D presentation.
+    // Creatures use the already-computed geometric visibility and native
+    // concealment checks, not the overhead item/field light threshold.
     if( critter && !critter->is_avatar() && you.Creature::sees( here, *critter, true ) ) {
         sprite image = describe_creature( *critter, you, here );
         if( !image.id.empty() ) {
             scene.sprites.push_back( std::move( image ) );
         }
     }
+    if( strict_visibility ) {
+        ++scene.entity_visibility_checks;
+        if( !native_tile_visible( you, here, p ) ) {
+            return;
+        }
+    }
     for( const auto &entry : tile.get_field() ) {
         const std::string &id = entry.first.id().str();
-        const bool smoke = id == "fd_smoke";
-        if( ( smoke || id == "fd_fire" || id == "fd_flame_burst" || id == "fd_fire_FAKE" ) &&
-            entry.first->display_field && entry.second.is_field_alive() ) {
+        const auto &definition = entry.first.obj();
+        // Airborne and energy fields are billboards, not floor decals.
+        // Use the native field definition so visible mod gases work as well.
+        // Direction is a gameplay/UI marker, not a physical cloud.
+        const bool airborne = definition.phase == phase_id::GAS && id != "fd_direction";
+        const bool energy = definition.phase == phase_id::PLASMA || id == "fd_fatigue";
+        const bool flame = id == "fd_flame_burst" || id == "fd_fire_vent" ||
+                           id == "fd_incendiary";
+        const bool cloud = airborne && !flame;
+        if( ( airborne || energy ) && definition.display_field && entry.second.is_field_alive() ) {
             sprite image;
             image.position = here.get_abs( p );
             image.kind = sprite_kind::field;
             image.id = id;
             image.field_intensity = entry.second.get_field_intensity();
-            image.height = ( smoke ? .95f : .75f ) + .15f * image.field_intensity;
-            image.elevation = smoke ? .45f : 0.f;
+            image.field_emissive = entry.second.get_intensity_level().light_emitted > 0.f;
+            image.height = ( cloud ? .95f : .75f ) + .15f * std::clamp( image.field_intensity, 1, 3 );
+            image.elevation = cloud ? .45f : 0.f;
             scene.sprites.push_back( std::move( image ) );
         }
     }
@@ -2140,7 +2149,11 @@ static scene_snapshot capture_impl( avatar &you, const map &here, int above, int
                 // A CDDA car DOOR also has WINDOW and BOARDABLE. The old
                 // priority built giant glass boxes instead of red car doors.
                 // Likewise, a CARGO/BOARDABLE trunk is *not* a seat!
-                if( info.has_flag( VPFLAG_WHEEL ) ) {
+                // Animal harnesses use the native wheel flag for traction,
+                // but are not physical wheels in the 3D geometry.
+                if( item.id == "yoke_harness" ) {
+                    item.kind = role::other;
+                } else if( info.has_flag( VPFLAG_WHEEL ) ) {
                     item.kind = role::wheel;
                 } else if( info.has_flag( VPFLAG_ROOF ) ) {
                     item.kind = role::roof;
@@ -2971,7 +2984,7 @@ static scene_snapshot capture_impl( avatar &you, const map &here, int above, int
         // drawer ignores it, so the avatar is never drawn twice.
         result.sprites.push_back( describe_creature( you, you, here ) );
     }
-    if( fresh ) {
+    if( fresh && fp3d_horizons::selected_mode() == fp3d_horizons::mode::legacy ) {
         capture_landscape( result );
     }
     const auto finished = std::chrono::steady_clock::now();

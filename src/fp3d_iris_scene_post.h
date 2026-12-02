@@ -58,7 +58,7 @@ class scene_post
                 return SDL_SetError( "Unsupported Iris shadow replay draw range" );
             }
             const std::array<std::pair<SDL_GPUBuffer *, Uint32>, 3> sources{ {
-                    { draw.mesh->vertex_buffer(), draw.mesh->native_vertex_bytes() },
+                    { draw.vertex_buffer(), draw.native_vertex_bytes() },
                     { draw.mesh->index_buffer(), draw.mesh->index_count() * Uint32( sizeof( Uint32 ) ) },
                     { draw.instances, static_cast<Uint32>( instance_bytes ) }
                 } };
@@ -94,6 +94,7 @@ class scene_post
             std::uint64_t revision = 0;
             std::unique_ptr<pack_graph_images> images;
             graph_texture scene_color;
+            graph_texture dh_depth_seed;
             std::map<std::string, graph_texture> cleared_inputs;
             std::map<std::string, graph_texture> readonly_images;
             std::map<std::string, graph_texture> mip_images;
@@ -330,7 +331,8 @@ class scene_post
                 // frequency when its coverage is fixed. Only the fragment
                 // constants for this pass use a stable seed; animation time,
                 // water, weather, model draws and temporal resolve are unchanged.
-                if( model || hand || terrain || name == "gbuffers_weather" ) {
+                if( model || hand || terrain || name == "gbuffers_weather" ||
+                    name == "dh_terrain" || name == "dh_water" ) {
                     if( !bind_opaque ) {
                         return SDL_SetError( "Missing native Iris draw provider for %s", name.c_str() );
                     }
@@ -346,7 +348,8 @@ class scene_post
                         return false;
                     }
                     stage.allow_empty_geometry = true;
-                } else if( fp3d_shaderpacks::is_iris_shadow_program( name ) || shadow_is_translucent( name ) ) {
+                } else if( fp3d_shaderpacks::is_iris_shadow_program( name ) || shadow_is_translucent( name ) ||
+                           name == "dh_shadow" ) {
                     if( !bind_shadow ) {
                         return SDL_SetError( "Missing native Iris shadow draw provider" );
                     }
@@ -473,6 +476,18 @@ class scene_post
                     { "colortex0:0", scene_color }, { "depthtex0:0", scene.depth },
                     { "depthtex1:0", scene.depth }, { "depthtex2:0", scene.depth }, { "worldAtlas:0", atlas }
                 };
+                slot.dh_depth_seed.reset();
+                if( uses_dh() ) {
+                    const auto &spec = specs.at( "dhDepthTex0" );
+                    slot.dh_depth_seed = create_graph_texture( target.device(), spec,
+                                         SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER );
+                    if( !slot.dh_depth_seed ) {
+                        return false;
+                    }
+                    const borrowed_graph_image seed{ slot.dh_depth_seed.get(), spec };
+                    borrowed.emplace( "dhDepthTex0:0", seed );
+                    borrowed.emplace( "dhDepthTex1:0", seed );
+                }
                 for( size_t i = 0; i < pbr.size(); ++i ) {
                     if( pbr[i].texture ) {
                         borrowed.emplace( std::string( pbr_atlas_names[i] ) + ":0", pbr[i] );
@@ -572,6 +587,20 @@ class scene_post
                 SDL_BlitGPUTexture( command, &blit );
             }
             const auto &images = *slot.images;
+            if( slot.dh_depth_seed ) {
+                SDL_GPUDepthStencilTargetInfo seed{};
+                seed.texture = slot.dh_depth_seed.get();
+                seed.clear_depth = 1.f;
+                seed.load_op = SDL_GPU_LOADOP_CLEAR;
+                seed.store_op = SDL_GPU_STOREOP_STORE;
+                seed.stencil_load_op = SDL_GPU_LOADOP_DONT_CARE;
+                seed.stencil_store_op = SDL_GPU_STOREOP_DONT_CARE;
+                auto *pass = SDL_BeginGPURenderPass( command, nullptr, 0, &seed );
+                if( !pass ) {
+                    return false;
+                }
+                SDL_EndGPURenderPass( pass );
+            }
             const auto &textures = images.textures.images();
             const auto *history = same_history && previous->images ? previous->images.get() : nullptr;
             for( const auto &[name, image] : slot.cleared_inputs ) {
@@ -697,6 +726,10 @@ class scene_post
             return programs_.count( "gbuffers_water" ) != 0;
         }
 
+        bool uses_dh() const {
+            return programs_.count( "dh_terrain" ) != 0 && programs_.count( "dh_water" ) != 0;
+        }
+
         bool uses_world_atlas() const {
             return std::find( graph_.external.begin(), graph_.external.end(), "worldAtlas:0" ) !=
                    graph_.external.end();
@@ -780,6 +813,11 @@ class scene_post
             const char *name = caster == kind::block ? "gbuffers_block" :
                                caster == kind::entity ? "gbuffers_entities" : "";
             return programs_.count( name ) ? name : "";
+        }
+
+        const shader_layout *fragment_layout( std::string_view name ) const {
+            const auto program = programs_.find( std::string( name ) );
+            return program == programs_.end() ? nullptr : &program->second.fragment;
         }
 
         bool uses_basic() const {
@@ -878,6 +916,13 @@ class scene_post
                 { "noisetex", "noisetex" },
                 { "normals", pbr_atlas_names[0] }, { "specular", pbr_atlas_names[1] }
             };
+            if( compiled.dh_variant ) {
+                samplers.emplace( "dhDepthTex", "dhDepthTex0" );
+                samplers.emplace( "dhDepthTex0", "dhDepthTex0" );
+                samplers.emplace( "dhDepthTex1", "dhDepthTex1" );
+                samplers.emplace( "cata_iris_dh_atlas", "worldAtlas" );
+                samplers.emplace( "cata_iris_dh_near_depth", "depthtex0" );
+            }
             for( size_t slot = 0; slot < color_buffer_aliases.size(); ++slot ) {
                 samplers.emplace( color_buffer_aliases[slot], "colortex" + std::to_string( slot ) );
             }
@@ -1152,18 +1197,23 @@ class scene_post
                 }
                 pack_fullscreen_program pass{ fragment->program, {}, {} };
                 const bool water = pass.name == "gbuffers_water";
+                const bool dh_water = pass.name == "dh_water";
+                const bool dh_terrain = pass.name == "dh_terrain";
                 const bool weather = pass.name == "gbuffers_weather";
                 const bool hand = fp3d_shaderpacks::is_iris_hand_program( pass.name );
                 const bool solid_hand = pass.name == "gbuffers_hand";
                 const bool opaque = fp3d_shaderpacks::is_iris_terrain_program( pass.name ) ||
                                     fp3d_shaderpacks::is_iris_model_program( pass.name );
                 auto stage_samplers = samplers;
-                const bool shadow = fp3d_shaderpacks::is_iris_shadow_program( pass.name );
-                if( water || opaque || shadow || weather || hand ) {
+                const bool shadow = fp3d_shaderpacks::is_iris_shadow_program( pass.name ) || pass.name == "dh_shadow";
+                if( water || opaque || shadow || weather || hand || dh_terrain || dh_water ) {
                     pass.kind = pass_kind::geometry;
                     pass.depth_buffer = shadow ? ( pass.name == "shadow_water" ? "shadowtex0" : "shadowtex1" ) :
-                                        "depthtex0";
+                                        dh_terrain || dh_water ? "dhDepthTex0" : "depthtex0";
                     pass.needs_native_color = !shadow;
+                    if( dh_terrain ) {
+                        pass.depth_snapshot = "dhDepthTex1";
+                    }
                     if( shadow ) {
                         pass.bank = color_buffer_bank::shadow;
                         if( pass.name != "shadow_water" ) {
@@ -1215,15 +1265,15 @@ class scene_post
                 }
                 graphics_pass_artifacts pair_artifacts{
                     { vertex->bytecode, vertex->cache_key }, { fragment->bytecode, fragment->cache_key },
-                    water || opaque || shadow || weather || hand ?
+                    water || opaque || shadow || weather || hand || dh_terrain || dh_water ?
                     fp3d_gpu::native_mesh_vertex_input( opaque, has_mesh_tangent( vertex->layout ) ) :
                     SDL_GPUVertexInputState{}, std::move( stage_samplers ), sampling
                 };
-                if( weather || water || ( hand && !solid_hand ) ) {
+                if( weather || water || dh_water || ( hand && !solid_hand ) ) {
                     pair_artifacts.write_depth = !weather;
                     pair_artifacts.blend_modes[""] = { "SRC_ALPHA", "ONE_MINUS_SRC_ALPHA", "ONE", "ONE_MINUS_SRC_ALPHA" };
                 }
-                if( weather || hand || water ) {
+                if( weather || hand || water || dh_water ) {
                     const auto prefix = pass.name + ".";
                     for( const auto &[name, mode] : compiled.properties.blend_modes ) {
                         if( name == pass.name ) {
@@ -1247,6 +1297,10 @@ class scene_post
             properties_ = compiled.properties;
             storage_initializers_ = compiled.storage_initializers;
             std::vector<std::string> external{ "colortex0" };
+            if( compiled.dh_variant ) {
+                external.emplace_back( "dhDepthTex0" );
+                external.emplace_back( "dhDepthTex1" );
+            }
             if( depth ) {
                 external.emplace_back( "depthtex0" );
             }
@@ -1567,7 +1621,7 @@ class scene_post
 
         static std::optional<int> pass_order( std::string_view name ) {
             if( name == "final" ) {
-                return 415;
+                return 418;
             }
             if( name == "shadow_solid" ) {
                 return 0;
@@ -1587,38 +1641,47 @@ class scene_post
             if( name == "shadow_water" ) {
                 return 5;
             }
-            if( name == "gbuffers_terrain_solid" ) {
-                return 205;
+            if( name == "dh_shadow" ) {
+                return 6;
             }
-            if( name == "gbuffers_terrain_cutout" ) {
+            if( name == "dh_terrain" ) {
                 return 206;
             }
-            if( name == "gbuffers_terrain" ) {
+            if( name == "gbuffers_terrain_solid" ) {
                 return 207;
             }
-            if( name == "gbuffers_block" ) {
+            if( name == "gbuffers_terrain_cutout" ) {
                 return 208;
             }
-            if( name == "gbuffers_entities" ) {
+            if( name == "gbuffers_terrain" ) {
                 return 209;
             }
-            if( name == "gbuffers_basic" ) {
+            if( name == "gbuffers_block" ) {
                 return 210;
             }
-            if( name == "gbuffers_hand" ) {
+            if( name == "gbuffers_entities" ) {
                 return 211;
             }
-            if( name == "gbuffers_water" ) {
-                return 312;
+            if( name == "gbuffers_basic" ) {
+                return 212;
             }
-            if( name == "gbuffers_weather" ) {
-                return 313;
+            if( name == "gbuffers_hand" ) {
+                return 213;
             }
-            if( name == "gbuffers_hand_water" ) {
+            if( name == "dh_water" ) {
                 return 314;
             }
+            if( name == "gbuffers_water" ) {
+                return 315;
+            }
+            if( name == "gbuffers_weather" ) {
+                return 316;
+            }
+            if( name == "gbuffers_hand_water" ) {
+                return 317;
+            }
             const std::array<std::pair<std::string_view, int>, 5> families{{
-                { "setup", -100 }, { "shadowcomp", 6 }, { "prepare", 105 }, { "deferred", 212 }, { "composite", 315 }
+                { "setup", -100 }, { "shadowcomp", 7 }, { "prepare", 106 }, { "deferred", 214 }, { "composite", 318 }
             }};
             for( const auto &[family, first] : families ) {
                 if( name.substr( 0, family.size() ) != family ) {

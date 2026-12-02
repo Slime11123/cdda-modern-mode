@@ -26,6 +26,7 @@ std::optional<fp3d_targeting::target> tile_target( const tripoint_bub_ms &positi
 bool begin_direction_selection( action_id action );
 void cancel_direction_selection();
 bool direction_selection_pending();
+std::optional<action_id> direction_selection_action();
 bool direction_selection_accepts( const fp3d_targeting::target &target, const avatar &you,
                                   const map &here );
 std::optional<request> confirm_direction_selection(

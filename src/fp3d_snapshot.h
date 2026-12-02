@@ -236,6 +236,7 @@ struct sprite {
     float display_scale = 1.f;
     float elevation = 0;
     int field_intensity = 0;
+    bool field_emissive = false;
 };
 
 // Copied from native *active* emitters while capturing the visible world.

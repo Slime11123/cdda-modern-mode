@@ -8,9 +8,25 @@ namespace fp3d_camera
 float open_structure_opacity( float orbit_distance )
 {
     const float zoom = ( orbit_max_distance - orbit_distance ) /
-                       ( orbit_max_distance - orbit_min_distance );
+                       ( orbit_max_distance - orbit_close_distance );
     const float t = std::clamp( ( zoom - .35f ) / .40f, 0.f, 1.f );
     return 1.f - .9f * t * t * ( 3.f - 2.f * t );
+}
+
+float zoom_orbit_distance( float distance, float wheel_steps )
+{
+    distance = std::clamp( distance, orbit_min_distance, orbit_max_distance );
+    const float steps = ( distance - orbit_close_distance ) /
+                        ( distance < orbit_close_distance ? .5f : 1.5f ) - wheel_steps;
+    return std::clamp( orbit_close_distance + steps * ( steps < 0.f ? .5f : 1.5f ),
+                       orbit_min_distance, orbit_max_distance );
+}
+
+float orbit_focus_height( float distance )
+{
+    const float t = std::clamp( ( orbit_close_distance - distance ) /
+                               ( orbit_close_distance - orbit_min_distance ), 0.f, 1.f );
+    return orbit_pivot_height + .85f * t * t * ( 3.f - 2.f * t );
 }
 
 namespace
@@ -21,6 +37,71 @@ constexpr float radians = 3.14159265358979323846f / 180;
 float horizontal_tangent()
 {
     return std::tan( horizontal_fov_degrees * radians / 2 );
+}
+
+float zoom_third_person_distance( float distance, float wheel_steps )
+{
+    return std::clamp( distance - .45f * wheel_steps, third_min_distance, third_max_distance );
+}
+
+pose third_person_pose( const offset &anchor, float yaw, float pitch, float distance )
+{
+    const float sy = std::sin( yaw * radians );
+    const float cy = std::cos( yaw * radians );
+    const float sp = std::sin( pitch * radians );
+    const float cp = std::cos( pitch * radians );
+    distance = std::clamp( distance, third_min_distance, third_max_distance );
+    const float shoulder = .32f * std::min( distance / 1.5f, 1.f );
+    return { yaw, pitch, { anchor.x - sy * cp * distance + cy * shoulder,
+                           anchor.y + cy * cp * distance + sy * shoulder,
+                           anchor.height + sp * distance } };
+}
+
+offset clip_camera_eye( const offset &anchor, const offset &desired,
+                        const std::function<bool( const offset & )> &blocked )
+{
+    const float dx = desired.x - anchor.x;
+    const float dy = desired.y - anchor.y;
+    const float dz = desired.height - anchor.height;
+    const float length = std::sqrt( dx * dx + dy * dy + dz * dz );
+    const auto at = [&]( float t ) {
+        return offset{ anchor.x + dx * t, anchor.y + dy * t, anchor.height + dz * t };
+    };
+    if( length <= .0001f || blocked( anchor ) ) { return anchor; }
+    const int steps = std::max( 1, static_cast<int>( std::ceil( length / .10f ) ) );
+    for( int i = 1; i <= steps; ++i ) {
+        float high = static_cast<float>( i ) / steps;
+        if( !blocked( at( high ) ) ) { continue; }
+        float low = static_cast<float>( i - 1 ) / steps;
+        for( int j = 0; j < 6; ++j ) {
+            const float mid = ( low + high ) * .5f;
+            if( blocked( at( mid ) ) ) { high = mid; } else { low = mid; }
+        }
+        return at( low );
+    }
+    return desired;
+}
+
+pose third_person_aim_pose( const pose &view, const offset &anchor )
+{
+    const float sy = std::sin( view.yaw * radians );
+    const float cy = std::cos( view.yaw * radians );
+    const float sp = std::sin( view.pitch * radians );
+    const float cp = std::cos( view.pitch * radians );
+    const float forward = ( anchor.x - view.eye.x ) * sy * cp -
+                          ( anchor.y - view.eye.y ) * cy * cp - ( anchor.height - view.eye.height ) * sp;
+    const float advance = std::max( 0.f, forward );
+    offset eye{ view.eye.x + advance * sy * cp, view.eye.y - advance * cy * cp,
+                view.eye.height - advance * sp };
+    const float dx = eye.x - anchor.x;
+    const float dy = eye.y - anchor.y;
+    const float dz = eye.height - anchor.height;
+    const float length = std::sqrt( dx * dx + dy * dy + dz * dz );
+    if( length > .32f ) {
+        eye = { anchor.x + dx * .32f / length, anchor.y + dy * .32f / length,
+                anchor.height + dz * .32f / length };
+    }
+    return { view.yaw, view.pitch, eye };
 }
 
 void view_transition::start( const pose &from, unsigned now )
@@ -76,9 +157,10 @@ std::optional<std::array<float, 2>> pointer_floor( const pose &camera, float asp
     };
 }
 
-frustum::frustum( float yaw, float pitch, float aspect ) :
+frustum::frustum( float yaw, float pitch, float aspect, float far ) :
     cos_yaw( std::cos( yaw * radians ) ), sin_yaw( std::sin( yaw * radians ) ),
     cos_pitch( std::cos( pitch * radians ) ), sin_pitch( std::sin( pitch * radians ) ),
+    far_distance( far ),
     tan_horizontal( horizontal_tangent() ), tan_vertical( tan_horizontal / aspect ),
     horizontal_margin( std::sqrt( 1 + tan_horizontal * tan_horizontal ) ),
     vertical_margin( std::sqrt( 1 + tan_vertical * tan_vertical ) )
@@ -91,7 +173,7 @@ bool frustum::contains( float x, float y, float z, float radius ) const
     const float forward = sin_yaw * x - cos_yaw * z;
     const float up = cos_pitch * y + sin_pitch * forward;
     const float depth = cos_pitch * forward - sin_pitch * y;
-    return depth + radius >= near_clip && depth - radius <= far_clip &&
+    return depth + radius >= near_clip && depth - radius <= far_distance &&
            std::abs( side ) <= depth * tan_horizontal + radius * horizontal_margin &&
            std::abs( up ) <= depth * tan_vertical + radius * vertical_margin;
 }
@@ -149,7 +231,7 @@ pose orbit_pose( const orbit &view, float pivot_x, float pivot_y )
     // one distance behind the pivot along that direction.
     result.eye.x = pivot_x - cp * sy * distance;
     result.eye.y = pivot_y + cp * cy * distance;
-    result.eye.height = orbit_pivot_height + sp * distance;
+    result.eye.height = orbit_focus_height( distance ) + sp * distance;
     return result;
 }
 
@@ -175,32 +257,73 @@ void swing::reset()
     active = false;
 }
 
+follower::axis_sample follower::sample_axis( double start, double end, double velocity,
+        unsigned now ) const
+{
+    // Analytic critically damped spring: independent of rendering frequency.
+    const double t = ( now - started ) * .001;
+    const double error = start - end;
+    const double c = velocity + response * error;
+    const double decay = std::exp( -response * t );
+    const double remaining = ( error + c * t ) * decay;
+    const double speed = ( velocity - response * c * t ) * decay;
+    if( std::abs( remaining ) < .0001 && std::abs( speed ) < .001 ) {
+        return { end, 0 };
+    }
+    return { end + remaining, speed };
+}
+
 offset follower::relative_to( const tripoint_abs_ms &origin, unsigned now ) const
 {
     if( !initialized ) {
         return {};
+    }
+    if( continuous_follow ) {
+        return { static_cast<float>( sample_axis( start_x, target.x(), velocity_x, now ).position - origin.x() ),
+                 static_cast<float>( sample_axis( start_y, target.y(), velocity_y, now ).position - origin.y() ) };
     }
     const double t = std::min( 1.0, static_cast<double>( now - started ) / duration );
     return { static_cast<float>( start_x + ( target.x() - start_x ) * t - origin.x() ),
              static_cast<float>( start_y + ( target.y() - start_y ) * t - origin.y() ) };
 }
 
-void follower::confirm( const tripoint_abs_ms &position, unsigned now, bool smooth )
+void follower::confirm( const tripoint_abs_ms &position, unsigned now, bool smooth,
+                        bool continuous )
 {
     if( initialized && position == target ) {
         return;
     }
     const tripoint_rel_ms delta = position - target;
+    const unsigned interval = now - started;
     if( !initialized || !smooth || delta.z() != 0 || std::abs( delta.x() ) > 1 ||
         std::abs( delta.y() ) > 1 ) {
         start_x = position.x();
         start_y = position.y();
+        velocity_x = velocity_y = 0;
+        response = 24;
+    } else if( continuous && continuous_follow ) {
+        const auto x = sample_axis( start_x, target.x(), velocity_x, now );
+        const auto y = sample_axis( start_y, target.y(), velocity_y, now );
+        start_x = x.position;
+        start_y = y.position;
+        velocity_x = x.velocity;
+        velocity_y = y.velocity;
+        // Adapt to confirmed step cadence, not keyboard intent or frame count.
+        if( interval >= 25 && interval <= 350 ) {
+            const double desired = std::clamp( 3000.0 / interval, 14.0, 38.0 );
+            response += ( desired - response ) * .35;
+        } else if( interval > 350 ) {
+            response = 24;
+        }
     } else {
         const offset current = relative_to( target, now );
         start_x = target.x() + current.x;
         start_y = target.y() + current.y;
+        velocity_x = velocity_y = 0;
+        response = 24;
     }
-    duration = initialized ? std::clamp( now - started, 25u, 100u ) : 100;
+    continuous_follow = continuous;
+    duration = initialized ? std::clamp( interval, 25u, 100u ) : 100;
     target = position;
     started = now;
     initialized = true;

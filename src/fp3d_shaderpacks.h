@@ -2,6 +2,7 @@
 #ifndef CATA_SRC_FP3D_SHADERPACKS_H
 #define CATA_SRC_FP3D_SHADERPACKS_H
 #if defined(TILES) && defined(ENABLE_FP3D)
+#include <array>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
@@ -29,6 +30,7 @@ std::string selected();
 struct iris_selection {
     std::uint64_t revision;
     std::shared_ptr<const fp3d_iris::pack_source> source;
+    bool want_dh = false;
 };
 iris_selection selected_iris_pack();
 bool apply_iris_configuration( const fp3d_iris::shader_configuration &configuration );
@@ -97,6 +99,12 @@ struct iris_compile_state {
     iris_native_sky native_sky{};
     bool needs_eye_brightness = false;
     bool missing_required_features = false;
+    bool dh_terrain_detected = false;
+    bool dh_water_detected = false;
+    bool dh_shadow_detected = false;
+    bool dh_declarations_invalid = false;
+    bool dh_variant = false;
+    std::string dh_fallback;
     std::vector<std::string> unavailable_optional_features{};
 };
 void set_iris_gpu_device( SDL_GPUDevice *device );
@@ -112,6 +120,7 @@ iris_load_progress loading_progress();
 std::string loading_label( const iris_load_progress &progress );
 void fail_iris_load( const std::string &error );
 bool iris_gpu_frame_active();
+void report_dh_frame( std::uint64_t revision, const std::array<unsigned, 3> &draws );
 void report_iris_gpu_frame( std::uint64_t revision, bool used_iris, std::string_view error = {} );
 void stop_iris_compilation();
 bool choose( const std::string &id );

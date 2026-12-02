@@ -73,7 +73,7 @@ std::optional<float> intersect( const vector3 &eye, const vector3 &direction,
 std::optional<target> ray( const fp3d_snapshot::scene_snapshot &scene, float yaw, float pitch,
                            fp3d_camera::offset offset, float max_reach,
                            float screen_x, float screen_y, float aspect, bool camera_facing_sprites,
-                           bool current_storey_only )
+                           bool current_storey_only, float open_structure_opacity )
 {
     if( !std::isfinite( yaw ) || !std::isfinite( pitch ) ||
         !std::isfinite( offset.x ) || !std::isfinite( offset.y ) ||
@@ -476,6 +476,13 @@ std::optional<target> ray( const fp3d_snapshot::scene_snapshot &scene, float yaw
                 continue;
             }
             using role = fp3d_vehicle::role;
+            // Same-storey vehicle roofs are rendered as translucent cutaway
+            // surfaces whenever zoom fading is active. They must neither win
+            // the pick nor enter nearest_opaque and block interior objects.
+            if( camera_facing_sprites && open_structure_opacity < 1.f &&
+                car.origin.z() == scene.origin.z() && part.kind == role::roof ) {
+                continue;
+            }
             float width = .82f, depth = .78f, bottom = .20f, top = 1.3f;
             float offset_x = 0.f;
             switch( part.kind ) {
@@ -668,7 +675,98 @@ std::optional<target> ray( const fp3d_snapshot::scene_snapshot &scene, float yaw
         nearest_sprite = distance;
         result = target{ scene.origin, image.position, item ? kind::item : kind::creature, image.id };
     }
+    // A floor hit under a faded car roof is a useful interior tile even if
+    // the small seat/control/cargo model was missed by the precise ray.
+    if( current_storey_only && camera_facing_sprites && open_structure_opacity < 1.f &&
+        result && result->type == kind::terrain && result->outline &&
+        result->outline->height == 0.f ) {
+        const bool under_roof = std::any_of( scene.vehicles.begin(), scene.vehicles.end(),
+        [&]( const auto &car ) {
+            return car.origin.z() == scene.origin.z() &&
+                   std::any_of( car.parts.begin(), car.parts.end(), [&]( const auto &part ) {
+                return !part.hidden && part.kind == fp3d_vehicle::role::roof &&
+                       part.native_position == result->position;
+            } );
+        } );
+        if( under_roof ) {
+            if( auto interior = cutaway_tile_target( scene, result->position );
+                interior && interior->type != kind::terrain ) {
+                interior->outline = result->outline;
+                return interior;
+            }
+        }
+    }
     return result;
+}
+
+std::optional<target> cutaway_tile_target( const fp3d_snapshot::scene_snapshot &scene,
+        const tripoint_abs_ms &position )
+{
+    if( position.z() != scene.origin.z() ) {
+        return std::nullopt;
+    }
+    const auto tile = std::find_if( scene.cells.begin(), scene.cells.end(), [&]( const auto &cell ) {
+        return cell.position == position && cell.known == fp3d_snapshot::knowledge::visible &&
+               !cell.exterior_only && !fp3d_snapshot::hidden_by_cutaway( scene, cell );
+    } );
+    if( tile == scene.cells.end() ) {
+        return std::nullopt;
+    }
+    std::optional<target> item;
+    for( const auto &image : scene.sprites ) {
+        if( image.position != position || image.is_avatar ) {
+            continue;
+        }
+        if( image.kind == fp3d_snapshot::sprite_kind::monster ||
+            image.kind == fp3d_snapshot::sprite_kind::character ) {
+            return target{ scene.origin, position, kind::creature, image.id };
+        }
+        if( image.kind == fp3d_snapshot::sprite_kind::item && !item ) {
+            item = target{ scene.origin, position, kind::item, image.id };
+        }
+    }
+    if( tile->furniture ) {
+        return target{ scene.origin, position, tile->appliance.empty() ? kind::furniture : kind::appliance,
+                       tile->appliance.empty() ? tile->furniture->id : tile->appliance };
+    }
+    // Interior components outrank the structural chassis. Ignore every roof
+    // part, including when it was the native tile's displayed component.
+    const fp3d_vehicle::vehicle_view *best_car = nullptr;
+    const fp3d_vehicle::part_view *best_part = nullptr;
+    int best_rank = -1;
+    for( const auto &car : scene.vehicles ) {
+        if( car.origin.z() != position.z() ) {
+            continue;
+        }
+        for( const auto &part : car.parts ) {
+            using role = fp3d_vehicle::role;
+            if( part.index < 0 || part.hidden || part.native_position != position ||
+                part.kind == role::roof ) {
+                continue;
+            }
+            const bool control = part.id.find( "controls" ) != std::string::npos ||
+                                 part.id.find( "dashboard" ) != std::string::npos;
+            const int rank = control ? 5 : part.kind == role::seat || part.kind == role::cargo ? 4 :
+                             part.kind == role::frame ? 0 : 2;
+            if( rank > best_rank ) {
+                best_rank = rank;
+                best_car = &car;
+                best_part = &part;
+            }
+        }
+    }
+    if( best_part && best_rank > 0 ) {
+        return target{ scene.origin, position, kind::vehicle, best_part->id, std::nullopt,
+                       best_part->index, best_car->origin, best_part->mount_x, best_part->mount_y };
+    }
+    if( item ) {
+        return item;
+    }
+    if( best_part ) {
+        return target{ scene.origin, position, kind::vehicle, best_part->id, std::nullopt,
+                       best_part->index, best_car->origin, best_part->mount_x, best_part->mount_y };
+    }
+    return target{ scene.origin, position, kind::terrain, tile->terrain };
 }
 
 std::optional<target> adjacent( const fp3d_snapshot::scene_snapshot &scene, float yaw, float pitch )
