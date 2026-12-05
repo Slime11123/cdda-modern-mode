@@ -12,6 +12,7 @@
 #include "bionics.h"
 #include "cata_imgui.h"
 #include "cata_tiles.h"
+#include "cata_scope_helpers.h"
 #include "character_martial_arts.h"
 #include "fp3d_compositor.h"
 #include "fp3d_crafting.h"
@@ -123,6 +124,8 @@ class panel : public cataimgui::window
         fp3d_inventory::model view;
         std::optional<tripoint_abs_ms> pickup_target;
         bool pickup_mode;
+        bool thinking_pose = false;
+        bool showing_panel = false;
         std::optional<tripoint_abs_ms> crafting_position;
         std::map<std::string, SDL_Texture_Ptr> icons;
         unsigned icon_revision = fp3d_materials::revision();
@@ -747,6 +750,7 @@ class panel : public cataimgui::window
         }
 
         void update_pickup_highlight() const {
+            update_player_pose();
             using highlight = fp3d_compositor::pickup_highlight;
             if( pickup_source_index == 0 || !fp3d_compositor::view_3d() ) {
                 fp3d_compositor::set_pickup_highlight( std::nullopt );
@@ -756,6 +760,20 @@ class panel : public cataimgui::window
             fp3d_compositor::set_pickup_highlight( highlight{
                 view.groups[*source.group].vehicle ? highlight::kind::vehicle : highlight::kind::furniture,
                 *source.tile, source.sprite, {} } );
+        }
+
+        void update_player_pose() const {
+            if( !showing_panel ) {
+                return;
+            }
+            if( pickup_mode ) {
+                const auto &source = pickup_sources[pickup_source_index];
+                const bool cargo = source.group && view.groups[*source.group].vehicle;
+                fp3d_compositor::set_player_panel_pose( false,
+                        source.tile.value_or( pickup_target.value_or( you.pos_abs() ) ), cargo );
+            } else {
+                fp3d_compositor::set_player_panel_pose( thinking_pose );
+            }
         }
 
         void set_inventory_font_scale() const {
@@ -3083,7 +3101,7 @@ class panel : public cataimgui::window
             ImGui::GetIO().ConfigFlags &= ~ImGuiConfigFlags_NoMouse;
             const bool live_pickup_background = pickup_mode ||
                                                 ( !crafting_position && remembered_page == 0 && pickup_source_index != 0 );
-            if( background && !live_pickup_background &&
+            if( background && !live_pickup_background && !fp3d_compositor::player_panel_view() &&
                 fp3d_compositor::controls() == fp3d_input::mode::first_person_3d ) {
                 ImGui::GetBackgroundDrawList()->AddImage( ( ImTextureID )( intptr_t )background.get(),
                         ImVec2( 0, 0 ), ImGui::GetIO().DisplaySize, ImVec2( 0, 1 ), ImVec2( 1, 0 ) );
@@ -3193,6 +3211,9 @@ class panel : public cataimgui::window
         void set_crafting_position( std::optional<tripoint_abs_ms> position ) {
             crafting_position = position;
         }
+        void show_thinking() {
+            thinking_pose = true;
+        }
         void resume() {
             activity_pending = false;
             direct_action_completed = false;
@@ -3201,6 +3222,12 @@ class panel : public cataimgui::window
             refresh_items();
         }
         std::optional<fp3d_inventory::operation> run() {
+            showing_panel = true;
+            update_player_pose();
+            on_out_of_scope restore_pose( [&]() {
+                showing_panel = false;
+                fp3d_compositor::set_player_panel_pose( false );
+            } );
             input_context context( "FP3D_PANEL", keyboard_mode::keycode );
             context.register_action( "QUIT" );
             // Close on the same physical Tab used to open the survival panel.
@@ -3349,7 +3376,7 @@ std::unique_ptr<cataimgui::window> create( avatar &you, map &here, int scale_per
 }
 std::optional<fp3d_inventory::operation> show( avatar &you, map &here, bool nearby,
         int initial_page, std::optional<tripoint_abs_ms> pickup_target,
-        std::optional<tripoint_abs_ms> crafting_position )
+        std::optional<tripoint_abs_ms> crafting_position, bool thinking )
 {
     fp3d_input::world_gestures().cancel();
     fp3d_compositor::set_input_context( "FP3D_PANEL" );
@@ -3360,6 +3387,9 @@ std::optional<fp3d_inventory::operation> show( avatar &you, map &here, bool near
                 item_location(), pickup_target );
     if( crafting_position ) {
         menu->set_crafting_position( crafting_position );
+    }
+    if( thinking ) {
+        menu->show_thinking();
     }
     menu->resume();
     auto result = menu->run();

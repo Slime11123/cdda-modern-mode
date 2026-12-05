@@ -842,6 +842,12 @@ int border_helper::border_connection::as_curses_line() const
 
 bool query_yn( const std::string &text )
 {
+    // The isolated native title demo has no keyboard or visible dialog.
+    // Decline optional interactive actions instead of waiting forever.
+    if( std::getenv( "CDDA_NATIVE_MENU_DEMO" ) ) {
+        std::fprintf( stderr, "[menu-demo] declined query: %s\n", text.c_str() );
+        return false;
+    }
 #if defined(__ANDROID__)
     if( get_option<bool>( "ANDROID_NATIVE_UI" ) ) {
         JNIEnv *env = ( JNIEnv * )SDL_GetAndroidJNIEnv();

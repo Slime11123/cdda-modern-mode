@@ -1,11 +1,11 @@
-#include "fp3d_vrm_model.h"
+#include "fp3d_player_model.h"
 
 #include <mutex>
 #include <unordered_map>
 #include <stdexcept>
 #include <utility>
 
-namespace fp3d_vrm
+namespace fp3d_player_model
 {
 namespace
 {
@@ -57,7 +57,7 @@ std::shared_ptr<const model> share_model_resource( model resource )
 instance::instance( std::shared_ptr<const model> resource ) : resource_( std::move( resource ) )
 {
     if( !resource_ ) {
-        throw std::invalid_argument( "A VRM instance requires a model resource" );
+        throw std::invalid_argument( "A player model instance requires a model resource" );
     }
     pose_.resize( resource_->nodes.size() );
     reset_pose();
@@ -98,7 +98,7 @@ bool model_manager::finish_selection( const selection_id selection, load_result 
         return false;
     }
     if( auto *error = std::get_if<std::string>( &result ) ) {
-        use_tiles();
+        pending_.reset();
         load_error_ = std::move( *error );
         return true;
     }
@@ -140,4 +140,4 @@ const std::string &model_manager::load_error() const
     return load_error_;
 }
 
-} // namespace fp3d_vrm
+} // namespace fp3d_player_model

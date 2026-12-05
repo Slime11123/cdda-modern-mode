@@ -3,8 +3,19 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cctype>
 #include <cmath>
 #include <future>
+#include <cstdint>
+#include <system_error>
+#include <utility>
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <shellapi.h>
+#endif
 #include "fp3d_camera.h"
 #include "fp3d_compositor.h"
 #include "fp3d_hud.h"
@@ -13,7 +24,7 @@
 #include "fp3d_simple_ui.h"
 #include "fp3d_vrm_animation.h"
 #include "fp3d_vrm_cache.h"
-#include "fp3d_vrm_catalog.h"
+#include "fp3d_player_model_loader.h"
 #include "cata_scope_helpers.h"
 #include "avatar.h"
 #include "game.h"
@@ -36,8 +47,27 @@ namespace
 {
 bool editing_modifiers = false;
 
+enum class player_model_source : unsigned { tiles, vrm, mmd };
+
+player_model_source model_source( const std::string &file )
+{
+    if( file.empty() ) {
+        return player_model_source::tiles;
+    }
+    constexpr std::string_view extension = ".pmx";
+    const auto suffix = std::string_view( file ).substr( file.size() - std::min( file.size(), extension.size() ) );
+    const bool pmx = std::equal( suffix.begin(), suffix.end(), extension.begin(), extension.end(),
+    []( unsigned char a, char b ) { return std::tolower( a ) == b; } );
+    return pmx ? player_model_source::mmd : player_model_source::vrm;
+}
+
+const char *model_history_option( player_model_source source )
+{
+    return source == player_model_source::vrm ? "FP3D_PLAYER_LAST_VRM" : "FP3D_PLAYER_LAST_PMX";
+}
+
 struct player_model_scan {
-    fp3d_vrm::model_catalog::index entries;
+    fp3d_player_model::model_catalog::index entries;
     std::string error;
 };
 
@@ -52,11 +82,11 @@ struct player_model_list {
         if( worker.valid() ) {
             return;
         }
-        const auto root = fp3d_vrm::game_model_directory();
-        const auto cache = fp3d_vrm::game_cache_directory();
+        const auto root = fp3d_player_model::game_model_directory();
+        const auto cache = fp3d_vrm::enabled_game_cache_directory();
         try {
             worker = std::async( std::launch::async, [root, cache] {
-                fp3d_vrm::model_catalog catalog( root, cache );
+                fp3d_player_model::model_catalog catalog( root, cache );
                 const bool ok = catalog.ensure_directory() && catalog.refresh();
                 return player_model_scan{ catalog.entries(), ok ? "" : catalog.error() };
             } );
@@ -79,11 +109,81 @@ struct player_model_list {
     }
 };
 
+enum class player_cache_action { inspect, trim, clear, rebuild };
+
+struct player_cache_panel {
+    fp3d_vrm::cache_usage usage;
+    std::future<fp3d_vrm::cache_usage> worker;
+    std::chrono::steady_clock::time_point inspected{};
+    player_cache_action action = player_cache_action::inspect;
+    bool trim_requested = false;
+    std::string status;
+
+    void start( player_cache_action next ) {
+        if( worker.valid() ) {
+            trim_requested |= next == player_cache_action::trim;
+            return;
+        }
+        const auto root = fp3d_vrm::game_cache_directory();
+        const auto limit = fp3d_vrm::game_cache_limit();
+        using fp3d_vrm::cache_operation;
+        const auto operation = next == player_cache_action::clear ? cache_operation::clear :
+                               next == player_cache_action::trim ? cache_operation::trim : cache_operation::inspect;
+        try {
+            worker = std::async( std::launch::async, [root, operation, limit] {
+                return fp3d_vrm::manage_disk_cache( root, operation, limit );
+            } );
+            action = next;
+            inspected = std::chrono::steady_clock::now();
+        } catch( const std::exception & ) {
+            status = "无法启动缓存管理。";
+        }
+    }
+
+    void poll() {
+        if( !worker.valid() || worker.wait_for( std::chrono::seconds( 0 ) ) != std::future_status::ready ) {
+            return;
+        }
+        try {
+            usage = worker.get();
+            if( action == player_cache_action::rebuild ) {
+                fp3d_compositor::reload_player_model( true );
+                status = "已请求校验并补建所选人物的缓存。";
+            } else if( action == player_cache_action::clear ) {
+                status = usage.bytes == 0 ? "人物磁盘缓存已清理。" : "部分人物缓存正在使用，已保留。";
+            } else if( action == player_cache_action::trim && usage.bytes > fp3d_vrm::game_cache_limit() ) {
+                status = "部分人物缓存正在使用，暂时超出容量上限。";
+            }
+        } catch( const std::exception & ) {
+            status = "无法处理人物磁盘缓存。";
+        }
+        if( std::exchange( trim_requested, false ) ) {
+            start( player_cache_action::trim );
+        }
+    }
+};
+
+player_cache_panel &cache_panel()
+{
+    static player_cache_panel panel;
+    return panel;
+}
+
 bool open_model_folder( const std::filesystem::path &path )
 {
     if( path.empty() || !path.is_absolute() ) {
         return false;
     }
+    std::error_code error;
+    std::filesystem::create_directories( path, error );
+    if( error || !std::filesystem::is_directory( path, error ) || error ) {
+        return false;
+    }
+#if defined(_WIN32)
+    const std::wstring folder = std::filesystem::path( path ).make_preferred().wstring();
+    return reinterpret_cast<std::intptr_t>( ShellExecuteW( nullptr, L"open", folder.c_str(),
+            nullptr, nullptr, SW_SHOWNORMAL ) ) > 32;
+#else
     const auto source = path.generic_u8string();
     std::string uri = source.compare( 0, 2, "//" ) == 0 ? "file:" :
                       source.front() == '/' ? "file://" : "file:///";
@@ -100,6 +200,7 @@ bool open_model_folder( const std::filesystem::path &path )
         }
     }
     return SDL_OpenURL( uri.c_str() );
+#endif
 }
 }
 bool modifier_binding_editor()
@@ -453,9 +554,9 @@ class mode_settings : public cataimgui::window
         std::vector<std::string> iris_screen_path;
         fp3d_iris::shader_configuration iris_settings_draft;
         bool iris_settings_write_failed = false;
-        std::string last_player_model;
         std::string player_model_message;
         int player_preview_action = 0;
+        int player_preview_activity = 0;
         float player_preview_yaw = 0.f;
         float player_preview_zoom = 1.f;
         float player_preview_drag_yaw = 0.f;
@@ -764,54 +865,72 @@ class mode_settings : public cataimgui::window
                 catalog.refresh();
             }
             auto selection = get_option<std::string>( "FP3D_PLAYER_VRM" );
-            if( !selection.empty() ) {
-                last_player_model = selection;
-            }
+            auto source = model_source( selection );
             const auto store_preferences = [&]() {
                 player_model_message = get_options().save() ? "" : "无法保存人物模型设置。";
             };
             const auto choose = [&]( const std::string &id ) {
                 if( selection != id ) {
+                    if( source != player_model_source::tiles ) {
+                        get_options().get_option( model_history_option( source ) ).setValue( selection );
+                    }
                     player_preview_yaw = 0.f;
                     player_preview_zoom = 1.f;
                 }
                 get_options().get_option( "FP3D_PLAYER_VRM" ).setValue( id );
                 selection = id;
+                source = model_source( selection );
+                if( source != player_model_source::tiles ) {
+                    get_options().get_option( model_history_option( source ) ).setValue( selection );
+                }
                 store_preferences();
             };
             const auto &entries = catalog.result.entries;
-            const auto legacy_width = ( ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x ) * .5f;
-            if( selection_button( "原版人物贴图", selection.empty(), ImVec2( legacy_width, 0 ) ) &&
-                !selection.empty() ) {
+            const float equal_width = ( ImGui::GetContentRegionAvail().x - 2 * ImGui::GetStyle().ItemSpacing.x ) / 3.f;
+            const bool single_row = equal_width >= ImGui::CalcTextSize( "原版人物贴图" ).x +
+                                    2 * ImGui::GetStyle().FramePadding.x;
+            const float mode_width = single_row ? equal_width : -FLT_MIN;
+            if( selection_button( "原版人物贴图", source == player_model_source::tiles, ImVec2( mode_width, 0 ) ) &&
+                source != player_model_source::tiles ) {
                 choose( "" );
             }
-            ImGui::SameLine();
-            ImGui::BeginDisabled( entries.empty() && selection.empty() );
-            if( selection_button( "自定义 VRM", !selection.empty(), ImVec2( -1, 0 ) ) &&
-                selection.empty() && !entries.empty() ) {
-                auto previous = entries.find( last_player_model );
-                if( previous == entries.end() || !previous->second.error.empty() ) {
-                    previous = std::find_if( entries.begin(), entries.end(),
-                    []( const auto &item ) { return item.second.error.empty(); } );
+            for( const auto &[label, kind] : { std::pair{ "VRM", player_model_source::vrm },
+                       std::pair{ "MMD", player_model_source::mmd } } ) {
+                if( single_row ) {
+                    ImGui::SameLine();
                 }
-                if( previous != entries.end() ) {
-                    choose( previous->first );
+                const auto history = entries.find( get_option<std::string>( model_history_option( kind ) ) );
+                const auto matches = [&]( const auto &item ) {
+                    return model_source( item.first ) == kind && item.second.error.empty();
+                };
+                const auto candidate = history != entries.end() && matches( *history ) ? history :
+                                       std::find_if( entries.begin(), entries.end(), matches );
+                ImGui::BeginDisabled( candidate == entries.end() && source != kind );
+                if( selection_button( label, source == kind, ImVec2( mode_width, 0 ) ) &&
+                    source != kind && candidate != entries.end() ) {
+                    choose( candidate->first );
                 }
+                ImGui::EndDisabled();
             }
-            ImGui::EndDisabled();
 
             auto selected = entries.find( selection );
             const std::string shown = selected != entries.end() && !selected->second.name.empty() ?
-                                      selected->second.name : selection.empty() ? "请选择 VRM 模型" : selection;
+                                      selected->second.name : selection.empty() ? "请选择人物模型" : selection;
             ImGui::SetNextItemWidth( -FLT_MIN );
             if( ImGui::BeginCombo( "##vrm_model_list", shown.c_str() ) ) {
                 for( const auto &[id, entry] : entries ) {
+                    if( source != player_model_source::tiles && model_source( id ) != source ) {
+                        continue;
+                    }
                     ImGui::PushID( id.c_str() );
                     const bool current = id == selection;
                     const std::string label = entry.name.empty() || entry.name == id ? id :
                                               entry.name + "  (" + id + ")";
-                    if( ImGui::Selectable( label.c_str(), current ) ) {
+                    if( ImGui::Selectable( label.c_str(), current, entry.error.empty() ? 0 : ImGuiSelectableFlags_Disabled ) ) {
                         choose( id );
+                    }
+                    if( !entry.error.empty() && ImGui::IsItemHovered( ImGuiHoveredFlags_AllowWhenDisabled ) ) {
+                        ImGui::SetTooltip( "%s", entry.error.c_str() );
                     }
                     if( current ) {
                         ImGui::SetItemDefaultFocus();
@@ -829,7 +948,7 @@ class mode_settings : public cataimgui::window
             ImGui::EndDisabled();
             ImGui::SameLine();
             if( ImGui::Button( "打开模型文件夹" ) &&
-                !open_model_folder( fp3d_vrm::game_model_directory() ) ) {
+                !open_model_folder( fp3d_player_model::game_model_directory() ) ) {
                 player_model_message = "无法打开 playermodels 文件夹。";
             }
             if( catalog.worker.valid() ) {
@@ -837,13 +956,16 @@ class mode_settings : public cataimgui::window
             } else if( !catalog.result.error.empty() ) {
                 ImGui::TextWrapped( "%s", catalog.result.error.c_str() );
             } else if( entries.empty() ) {
-                ImGui::TextWrapped( "%s", "将 .vrm 文件放入 playermodels 后刷新列表。" );
+                ImGui::TextWrapped( "%s", "将 .vrm 或 .pmx 模型放入 playermodels 后刷新列表。" );
             }
             selected = entries.find( selection );
             if( selected != entries.end() ) {
                 const auto &entry = selected->second;
                 if( !entry.error.empty() ) {
                     ImGui::TextWrapped( "模型读取失败：%s", entry.error.c_str() );
+                } else if( entry.format == fp3d_vrm::format_version::pmx20 ||
+                           entry.format == fp3d_vrm::format_version::pmx21 ) {
+                    ImGui::TextDisabled( "%s", entry.format == fp3d_vrm::format_version::pmx21 ? "PMX 2.1" : "PMX 2.0" );
                 } else {
                     ImGui::TextDisabled( "%s", entry.format == fp3d_vrm::format_version::vrm1 ? "VRM 1.0" : "VRM 0.x" );
                     if( !entry.humanoid || !entry.expressions || !entry.look_at || !entry.spring_bones ) {
@@ -863,17 +985,38 @@ class mode_settings : public cataimgui::window
                 ImGui::TableNextColumn();
             }
             const float preview_side = std::min( ImGui::GetContentRegionAvail().x, ImGui::GetFontSize() * 16.f );
+            std::optional<fp3d_player_model::model_features> features;
             if( !selection.empty() && preview_side > 0 ) {
                 constexpr const char *actions[] = { "待机", "走路", "跑步", "蹲伏", "蹲着走", "死亡" };
-                static_assert( IM_ARRAYSIZE( actions ) == static_cast<int>( fp3d_vrm::player_action::count ) );
+                static_assert( IM_ARRAYSIZE( actions ) == static_cast<int>( fp3d_player_model::player_action::count ) );
                 ImGui::TextUnformatted( "预览动作" );
                 const int per_row = preview_side >= ImGui::GetFontSize() * 14.f ? 3 : 2;
                 for( int i = 0; i < IM_ARRAYSIZE( actions ); ++i ) {
                     if( i % per_row != 0 ) {
                         ImGui::SameLine();
                     }
-                    ImGui::RadioButton( actions[i], &player_preview_action, i );
+                    if( ImGui::RadioButton( actions[i], &player_preview_action, i ) ) {
+                        player_preview_activity = 0;
+                    }
                 }
+                constexpr const char *activities[] = {
+                    "无扩展动作", "游泳", "踩水", "驾驶", "坐姿", "挥击", "瞄准", "射击", "换弹", "受击",
+                    "跪下", "跪地作业", "从跪姿起身", "交谈", "高处拾取",
+                    "收割", "播种", "浇水", "砍树", "躺下", "起身", "吃东西", "喝水", "思考", "翻找",
+                    "站立作业", "建造", "睡眠", "轻度健身", "中度健身", "高强度健身", "极限健身", "倾听", "地面拾取"
+                };
+                static_assert( IM_ARRAYSIZE( activities ) == fp3d_player_model::activity_clips.size() + 1 );
+                ImGui::SetNextItemWidth( preview_side );
+                if( ImGui::Combo( "##vrm_activity_preview", &player_preview_activity,
+                                  activities, IM_ARRAYSIZE( activities ), 10 ) &&
+                    player_preview_activity > 0 &&
+                    player_preview_action == static_cast<int>( fp3d_player_model::player_action::death ) ) {
+                    player_preview_action = 0;
+                }
+                const auto activity = player_preview_activity > 0 ?
+                                      std::optional<fp3d_player_model::activity_action>(
+                                          static_cast<fp3d_player_model::activity_action>( player_preview_activity - 1 ) ) :
+                                      std::nullopt;
                 const float available_height = ImGui::GetContentRegionAvail().y -
                                                ImGui::GetFrameHeightWithSpacing() * 2.5f;
                 const float image_side = std::min( preview_side,
@@ -895,8 +1038,9 @@ class mode_settings : public cataimgui::window
                 }
                 if( ImGui::IsItemVisible() ) {
                     const auto preview = fp3d_compositor::player_model_preview( static_cast<int>( image_side ),
-                                         static_cast<fp3d_vrm::player_action>( player_preview_action ),
-                                         player_preview_yaw, player_preview_zoom );
+                                         static_cast<fp3d_player_model::player_action>( player_preview_action ),
+                                         player_preview_yaw, player_preview_zoom, activity );
+                    features = preview.features;
                     if( preview.image ) {
                         ImGui::GetWindowDrawList()->AddImage( reinterpret_cast<ImTextureID>( preview.image ),
                                 ImGui::GetItemRectMin(), ImGui::GetItemRectMax() );
@@ -925,7 +1069,8 @@ class mode_settings : public cataimgui::window
                 { "FP3D_PLAYER_VRM_BLINK", "自动眨眼" },
                 { "FP3D_PLAYER_VRM_GAZE", "眼球跟随" },
                 { "FP3D_PLAYER_VRM_SPRINGS", "头发及衣物物理" },
-                { "FP3D_PLAYER_VRM_OUTLINE", "MToon 描边" }
+                { "FP3D_PLAYER_VRM_OUTLINE", "材质描边" },
+                { "FP3D_PLAYER_WIND", "风速联动" }
             };
             for( const auto &[key, label] : preferences ) {
                 bool enabled = get_option<bool>( key );
@@ -934,11 +1079,64 @@ class mode_settings : public cataimgui::window
                     store_preferences();
                 }
             }
+            int physics_quality = get_option<int>( "FP3D_PLAYER_PHYSICS_QUALITY" );
+            const char *quality_labels[] = { "关闭", "低", "中", "高" };
+            ImGui::SetNextItemWidth( std::min( ImGui::GetContentRegionAvail().x, ImGui::GetFontSize() * 10.f ) );
+            if( ImGui::Combo( "物理质量", &physics_quality, quality_labels, IM_ARRAYSIZE( quality_labels ) ) ) {
+                get_options().get_option( "FP3D_PLAYER_PHYSICS_QUALITY" ).setValue( std::to_string( physics_quality ) );
+                store_preferences();
+            }
+            if( features && ( !features->humanoid || !features->blink || !features->look_at ||
+                              !features->secondary_motion ) ) {
+                ImGui::TextWrapped( "此模型缺少%s%s%s%s。", features->humanoid ? "" : " 基础人形骨骼",
+                                    features->blink ? "" : " 眨眼表情", features->look_at ? "" : " 视线控制",
+                                    features->secondary_motion ? "" : " 可用物理结构" );
+            }
             if( split ) {
                 ImGui::EndTable();
             }
             if( ImGui::CollapsingHeader( "缓存管理" ) ) {
+                auto &panel = cache_panel();
+                panel.poll();
                 const auto cache = fp3d_vrm::game_cache_directory();
+                bool enabled = get_option<bool>( "FP3D_PLAYER_DISK_CACHE" );
+                if( ImGui::Checkbox( "启用人物磁盘缓存", &enabled ) ) {
+                    get_options().get_option( "FP3D_PLAYER_DISK_CACHE" ).setValue( enabled ? "true" : "false" );
+                    store_preferences();
+                }
+                int capacity = get_option<int>( "FP3D_PLAYER_CACHE_LIMIT" );
+                ImGui::SetNextItemWidth( std::min( ImGui::GetContentRegionAvail().x, ImGui::GetFontSize() * 9.f ) );
+                if( ImGui::InputInt( "容量上限 (MiB)", &capacity, 256 ) ) {
+                    get_options().get_option( "FP3D_PLAYER_CACHE_LIMIT" ).setValue(
+                        std::to_string( std::clamp( capacity, 256, 8192 ) ) );
+                }
+                if( ImGui::IsItemDeactivatedAfterEdit() ) {
+                    store_preferences();
+                    panel.start( player_cache_action::trim );
+                }
+                constexpr const char *labels[] = {
+                    "目录索引", "模型", "贴图", "基础动作映射", "扩展动作映射", "VMD", "缩略图"
+                };
+                static_assert( std::size( labels ) == fp3d_vrm::cache_categories.size() );
+                ImGui::Text( "占用 %.1f MiB / %d MiB", static_cast<double>( panel.usage.bytes ) /
+                             fp3d_vrm::cache_mib, get_option<int>( "FP3D_PLAYER_CACHE_LIMIT" ) );
+                if( ImGui::TreeNode( "分类占用" ) ) {
+                    for( std::size_t i = 0; i < std::size( labels ); ++i ) {
+                        ImGui::Text( "%s  %.2f MiB", labels[i], static_cast<double>( panel.usage.categories[i] ) /
+                                     fp3d_vrm::cache_mib );
+                    }
+                    ImGui::TreePop();
+                }
+                ImGui::BeginDisabled( panel.worker.valid() );
+                if( ImGui::Button( "清理人物磁盘缓存" ) ) {
+                    panel.start( player_cache_action::clear );
+                }
+                ImGui::EndDisabled();
+                ImGui::BeginDisabled( panel.worker.valid() || !enabled || selection.empty() );
+                if( ImGui::Button( "重建所选人物缓存" ) ) {
+                    panel.start( player_cache_action::rebuild );
+                }
+                ImGui::EndDisabled();
                 std::error_code error;
                 const bool present = std::filesystem::is_directory( cache, error );
                 ImGui::BeginDisabled( !present );
@@ -946,21 +1144,28 @@ class mode_settings : public cataimgui::window
                     player_model_message = "无法打开人物缓存文件夹。";
                 }
                 ImGui::EndDisabled();
-                if( !present ) {
-                    ImGui::TextDisabled( "%s", "模型载入后会创建缓存。" );
+                if( !panel.status.empty() ) {
+                    ImGui::TextWrapped( "%s", panel.status.c_str() );
+                }
+                if( std::chrono::steady_clock::now() - panel.inspected > std::chrono::seconds( 5 ) ) {
+                    panel.start( player_cache_action::inspect );
                 }
             }
             if( ImGui::Button( "恢复人物模型默认设置" ) ) {
                 get_options().get_option( "FP3D_PLAYER_VRM" ).setValue( "" );
+                get_options().get_option( "FP3D_PLAYER_LAST_VRM" ).setValue( "" );
+                get_options().get_option( "FP3D_PLAYER_LAST_PMX" ).setValue( "" );
                 get_options().get_option( "FP3D_PLAYER_VRM_SCALE" ).setValue( "100" );
+                auto &physics = get_options().get_option( "FP3D_PLAYER_PHYSICS_QUALITY" );
+                physics.setValue( physics.getDefaultValue() );
                 for( const auto &[key, label] : preferences ) {
                     auto &option = get_options().get_option( key );
                     option.setValue( option.getDefaultValue() );
                 }
                 player_preview_action = 0;
+                player_preview_activity = 0;
                 player_preview_yaw = 0.f;
                 player_preview_zoom = 1.f;
-                last_player_model.clear();
                 store_preferences();
             }
             if( !player_model_message.empty() ) {
@@ -977,6 +1182,12 @@ class mode_settings : public cataimgui::window
                 int step = get_option<int>( panel.option ) / 25;
                 const std::string format = std::to_string( step * 25 ) + "%%";
                 ImGui::TextUnformatted( panel.label );
+                ImGui::SameLine();
+                bool visible = get_option<bool>( panel.visibility_option );
+                if( ImGui::Checkbox( "显示##hud_visible", &visible ) ) {
+                    get_options().get_option( panel.visibility_option ).setValue( visible ? "true" : "false" );
+                    get_options().save();
+                }
                 ImGui::SetNextItemWidth( -1 );
                 if( ImGui::SliderInt( "##hud_size", &step, 1, 8, format.c_str(),
                                      ImGuiSliderFlags_NoInput | ImGuiSliderFlags_AlwaysClamp ) ) {
@@ -988,6 +1199,14 @@ class mode_settings : public cataimgui::window
             if( ImGui::Button( "恢复默认大小" ) ) {
                 for( const auto &panel : fp3d_hud::panel_settings ) {
                     auto &option = get_options().get_option( panel.option );
+                    option.setValue( option.getDefaultValue() );
+                }
+                get_options().save();
+            }
+            ImGui::SameLine();
+            if( ImGui::Button( "恢复默认显示" ) ) {
+                for( const auto &panel : fp3d_hud::panel_settings ) {
+                    auto &option = get_options().get_option( panel.visibility_option );
                     option.setValue( option.getDefaultValue() );
                 }
                 get_options().save();
@@ -1297,6 +1516,10 @@ class mode_settings : public cataimgui::window
             input_context input( "FP3D_MODE_SETTINGS", keyboard_mode::keycode );
             input.register_action( "QUIT" );
             input.register_action( "CONFIRM" );
+            // Preserve a fast click's press and release across separate frames in settings popups.
+            auto &trickle_events = ImGui::GetIO().ConfigInputTrickleEventQueue;
+            restore_on_out_of_scope restore_trickle( trickle_events );
+            trickle_events = true;
             do {
                 is_open = true;
                 focus_window = true;
@@ -1341,6 +1564,11 @@ class mode_settings : public cataimgui::window
 std::unique_ptr<cataimgui::window> create_mode_settings( int &view, int &keys, int &style )
 {
     return std::make_unique<mode_settings>( view, keys, style );
+}
+
+void poll_player_cache()
+{
+    cache_panel().poll();
 }
 
 action_id display_bindings( input_context &original )

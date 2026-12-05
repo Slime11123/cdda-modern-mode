@@ -17,7 +17,7 @@ file(GLOB CATACLYSM_DDA_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/*.cpp)
 
 file(GLOB FP3D_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/fp3d_*.cpp)
 if (ENABLE_FP3D)
-    set_source_files_properties(main.cpp veh_interact.cpp veh_utils.cpp activity_actor.cpp ranged.cpp PROPERTIES COMPILE_DEFINITIONS ENABLE_FP3D)
+    set_source_files_properties(main.cpp animation.cpp veh_interact.cpp veh_utils.cpp activity_actor.cpp activity_handlers.cpp consumption.cpp handle_liquid.cpp melee.cpp ranged.cpp PROPERTIES COMPILE_DEFINITIONS ENABLE_FP3D)
     # Keep this definition local: unrelated game sources retain their baseline build.
     set_source_files_properties(sdltiles.cpp input.cpp input_context.cpp construction.cpp do_turn.cpp game.cpp handle_action.cpp cata_tiles.cpp main_menu.cpp help.cpp npctalk.cpp trade_ui.cpp savegame_json.cpp iexamine.cpp options.cpp cata_imgui.cpp uilist.cpp popup.cpp input_popup.cpp morale.cpp bionics_ui.cpp mutation_ui.cpp inventory_ui.cpp ui_iteminfo.cpp ${FP3D_SOURCES}
         PROPERTIES COMPILE_DEFINITIONS ENABLE_FP3D)
@@ -50,6 +50,28 @@ if (TILES)
 
     target_link_libraries(cataclysm-tiles-common PUBLIC third-party)
     if (ENABLE_FP3D)
+        # The cache serializes libmmd's character tracks. Its headers require C++20.
+        set_source_files_properties(fp3d_vrm_cache.cpp PROPERTIES
+            INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/third-party/libmmd/include"
+            SKIP_PRECOMPILE_HEADERS ON
+            COMPILE_OPTIONS "$<IF:$<CXX_COMPILER_ID:MSVC>,/std:c++20,-std=c++20>")
+        add_subdirectory(third-party/bullet)
+        add_library(fp3d-mmd STATIC
+            player_mmd/pmx_bridge.cpp
+            player_mmd/pmx_rig.cpp
+            third-party/libmmd/src/animation/animation.cpp
+            third-party/libmmd/src/formats/pmx_reader.cpp
+            third-party/libmmd/src/formats/vmd.cpp
+            third-party/libmmd/src/internal/mapped_file.cpp
+            third-party/libmmd/src/physics/physics.cpp)
+        target_compile_features(fp3d-mmd PRIVATE cxx_std_20)
+        target_compile_definitions(fp3d-mmd PRIVATE LIBMMD_MAX_DECODED_BYTES=134217728 LIBMMD_ENABLE_PHYSICS=1 LIBMMD_HAS_BULLET=1)
+        target_include_directories(fp3d-mmd PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}
+            third-party/libmmd/include
+            third-party/libmmd/src/internal)
+        target_link_libraries(fp3d-mmd PRIVATE BulletSoftBody)
+        target_link_libraries(cataclysm-tiles-common PUBLIC fp3d-mmd)
         if (WIN32)
             target_link_libraries(cataclysm-tiles-common PUBLIC shell32)
         endif()
@@ -151,6 +173,11 @@ if (TILES)
 
     if (RELEASE)
         install(TARGETS cataclysm-tiles RUNTIME)
+        if (ENABLE_FP3D)
+            install(DIRECTORY ${CMAKE_SOURCE_DIR}/data/playeranimations
+                    DESTINATION ${CMAKE_INSTALL_BINDIR}
+                    COMPONENT playeranimations)
+        endif ()
     endif ()
 
     if (TARGET ZLIB::ZLIB)

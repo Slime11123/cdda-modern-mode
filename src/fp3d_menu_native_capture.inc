@@ -17,6 +17,8 @@ namespace {
 // Store full-detail, aspect-preserving map frames as PNG.  The original
 // 720x405 BMP path shrank tiles before enlarging them again.
 constexpr Uint32 menu_frame_interval = 25;
+// Worker-only capture buffers: reuse while the canvas dimensions are stable.
+// Function scope keeps these resources out of the ordinary game renderer.
 // Hard ceiling for one streamed frame. Beyond this the PNG cost outweighs
 // any visible gain on a title screen backdrop.
 constexpr int menu_canvas_max_width = 1920;
@@ -212,11 +214,7 @@ bool menu_publish_shared_frame( SDL_Surface *surface, int width, int height )
 #endif
 void menu_record_worker_frame()
 {
-    // Advancing the camera before cropping keeps the backdrop alive even when the
-    // caller is a vanilla animation loop that only redraws once per step.
-    if( menu_frame_hook ) {
-        menu_frame_hook();
-    }
+    // The camera and crop are sampled together before terrain drawing.
     if( !menu_is_worker || !menu_demo_terrain_updated || !display_buffer ) {
         return;
     }
@@ -272,18 +270,25 @@ void menu_record_worker_frame()
     if( frame_width < 100 || frame_height < 100 ) {
         return;
     }
-    SDL_Texture_Ptr output( SDL_CreateTexture( renderer.get(), SDL_PIXELFORMAT_ARGB8888,
-                           SDL_TEXTUREACCESS_TARGET, frame_width, frame_height ) );
-    SDL_Surface_Ptr surface( CreateSurfaceWithFormat( 0, frame_width,
-                            frame_height, 32, SDL_PIXELFORMAT_ARGB8888 ) );
-    if( !output || !surface ) {
-        return;
+    static SDL_Texture_Ptr output;
+    static SDL_Surface_Ptr surface;
+    static int capture_width = 0;
+    static int capture_height = 0;
+    if( !output || !surface || capture_width != frame_width || capture_height != frame_height ) {
+        output.reset( SDL_CreateTexture( renderer.get(), SDL_PIXELFORMAT_ARGB8888,
+                                        SDL_TEXTUREACCESS_TARGET, frame_width, frame_height ) );
+        surface.reset( CreateSurfaceWithFormat( 0, frame_width, frame_height, 32,
+                                               SDL_PIXELFORMAT_ARGB8888 ) );
+        if( !output || !surface ) {
+            return;
+        }
+        capture_width = frame_width;
+        capture_height = frame_height;
     }
     SDL_SetTextureScaleMode( display_buffer.get(), SDL_SCALEMODE_NEAREST );
     bool success = false;
     menu_on_target( output.get(), [&]() {
-        SDL_SetRenderDrawColor( renderer.get(), 10, 10, 10, 255 );
-        SDL_RenderClear( renderer.get() );
+        // The crop covers the complete target, so clearing it first is redundant.
         SDL_Rect dest = { 0, 0, frame_width, frame_height };
         if( RenderTexturePixels( renderer.get(), display_buffer.get(), &from, &dest ) == 0 ) {
             success = ReadRenderPixels( renderer.get(), nullptr,
@@ -631,6 +636,12 @@ void menu_load_next_frame()
         menu_last_play = now;
         return;
     }
+    // An attached channel is authoritative. If its producer has not published a
+    // new frame, retain the previous texture instead of probing the PNG path.
+    // The watchdog detaches the channel when its worker is restarted.
+    if( menu_shm_read_base != nullptr ) {
+        return;
+    }
 #endif
     if( now - menu_last_play < menu_frame_interval && menu_play_texture ) {
         return;
@@ -783,8 +794,19 @@ void menu_draw_native_background( int width, int height )
     SDL_GetRenderDrawBlendMode( renderer.get(), &blend );
     SDL_SetRenderDrawBlendMode( renderer.get(), SDL_BLENDMODE_BLEND );
     SDL_SetRenderDrawColor( renderer.get(), 4, 8, 11, 140 );
-    SDL_Rect left = { 0, 0, std::min( 250, width / 5 ), height };
-    RenderFillRectPixels( renderer.get(), &left );
+    // Match the actual curses divider, including font/UI scaling and resize.
+    // The vertical border is centered inside its cell in the UI buffer.
+    int buffer_width = 0;
+    if( display_buffer ) {
+        QueryTexturePixels( display_buffer.get(), nullptr, nullptr, &buffer_width, nullptr );
+    }
+    if( !title_button_window.expired() && title_sidebar_cells > 0 && buffer_width > 0 ) {
+        const int divider_x = title_sidebar_cells * fontwidth + fontwidth / 2;
+        const int shaded_width = std::clamp( static_cast<int>(
+            static_cast<int64_t>( divider_x ) * width / buffer_width ), 0, width );
+        SDL_Rect left = { 0, 0, shaded_width, height };
+        RenderFillRectPixels( renderer.get(), &left );
+    }
     SDL_SetRenderDrawBlendMode( renderer.get(), blend );
 }
 } // namespace
@@ -808,8 +830,19 @@ void set_native_menu_night( bool night )
 {
     menu_demo_night_mode = night;
 }
+void clear_native_menu_combat_effects();
+void update_native_menu_camera_for_draw();
+void update_native_menu_camera_for_draw()
+{
+    if( menu_frame_hook ) {
+        menu_frame_hook();
+    }
+}
 void set_native_menu_frame_hook( std::function<void()> hook )
 {
+    if( !hook && menu_demo_worker_mode ) {
+        clear_native_menu_combat_effects();
+    }
     menu_frame_hook = std::move( hook );
 }
 void menu_demo_draw_live_frame( int width, int height, Uint32 )

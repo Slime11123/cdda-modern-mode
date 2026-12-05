@@ -463,6 +463,34 @@ void capture_landscape( scene_snapshot &scene )
 float plant_height( const std::string &id )
 {
     constexpr float hydrangea_height = 1.2f;
+    if( id == "f_alien_tendril" ) { return 1.0f; }
+    if( id == "f_alien_zapper" ) { return 0.85f; }
+    if( id == "f_crystalline_flower" ) { return 0.55f; }
+    if( id == "f_flower_marloss" ) { return 0.55f; }
+    if( id == "f_glowingbulb" ) { return 0.75f; }
+    if( id == "f_vine_up" ) { return 2.3f; }
+    if( id == "f_topiary_abstract" ) { return 1.6f; }
+    if( id == "f_topiary_animal" ) { return 1.5f; }
+    if( id == "f_topiary_dragon" ) { return 1.75f; }
+    if( id == "f_nm_nether_grass" ) { return 0.45f; }
+    if( id == "f_nm_nether_grass_tall" ) { return 1.15f; }
+    if( id == "f_nm_nether_lichen" ) { return 0.16f; }
+    if( id == "f_nm_nether_lily" ) { return 0.65f; }
+    if( id == "f_nm_nether_patchwork" ) { return 0.22f; }
+    if( id == "f_plant_seedling" ) { return 0.3f; }
+    if( id == "f_plant_mature" ) { return 0.7f; }
+    if( id == "f_plant_harvest" ) { return 0.85f; }
+    if( id == "f_plant_unharvested_overgrown" ) { return 1.1f; }
+    if( id == "f_dirtmound_shallow_seedling" ) { return 0.52f; }
+    if( id == "f_dirtmound_shallow_mature" ) { return 0.98f; }
+    if( id == "f_dirtmound_shallow_harvest" ) { return 0.98f; }
+    if( id == "f_dirtmound_pile_seedling" ) { return 0.52f; }
+    if( id == "f_dirtmound_pile_mature" ) { return 1.12f; }
+    if( id == "f_dirtmound_pile_harvest" ) { return 1.12f; }
+    // Solid plant models own their silhouette; do not duplicate them as cards.
+    if( id == "f_hedge_short" || id == "f_hedge_tall" || id == "f_indoor_plant" ||
+        id == "f_indoor_plant_y" || id == "f_fungal_clump" || id == "f_fungal_mass" ||
+        id == "f_fungal_tangle" ) { return 0.f; }
     // These native plants do not all carry the FLOWER or SHRUB flag.
     if( id == "f_brambles" ) {
         return 1.2f;
@@ -1735,11 +1763,19 @@ static scene_snapshot capture_impl( avatar &you, const map &here, int above, int
     result.origin = you.pos_abs();
     result.player_crouching = you.is_crouching();
     result.player_underwater = you.is_underwater();
-    if( result.player_underwater ) {
-        const auto water = terrain_water( here.ter( you.pos_bub( here ) ).obj() );
-        if( water && water->depth == water_depth::deep && !water->submerged ) {
+    const auto avatar_cell = you.pos_bub( here );
+    if( here.inbounds( avatar_cell ) ) {
+        const auto water = terrain_water( here.ter( avatar_cell ).obj() );
+        const bool deep = water && water->depth == water_depth::deep;
+        if( result.player_underwater && deep && !water->submerged ) {
             // The first dive changes immersion without changing the avatar's z-level.
             result.submerged_eye_height = fp3d_scene::water_surface_height - .25f;
+        }
+        static const flag_id waterwalking( "WATERWALKING" );
+        if( deep && !you.in_vehicle && !you.is_mounted() && !you.has_flag( waterwalking ) &&
+            !here.has_flag_furn( "BRIDGE", avatar_cell ) ) {
+            result.swim_head_height = water->submerged ? .9f :
+                                      fp3d_scene::water_surface_height - ( result.player_underwater ? .30f : .06f );
         }
     }
     result.player_blind = blind;
@@ -2078,6 +2114,10 @@ static scene_snapshot capture_impl( avatar &you, const map &here, int above, int
             view.origin = veh->pos_abs();
             view.name = veh->name;
             view.angle_degrees = units::to_degrees( veh->pivot_rotation[0] );
+            view.velocity_vmi = veh->velocity;
+            view.steering_degrees = units::to_degrees( veh->turn_dir ) - view.angle_degrees;
+            view.engine_running = veh->engine_on;
+            view.render_identity = reinterpret_cast<std::uintptr_t>( veh );
             view.pivot_x = veh->pivot_anchor[0].x();
             view.pivot_y = veh->pivot_anchor[0].y();
             // A complete car must be assembled from a complete local
@@ -2140,6 +2180,7 @@ static scene_snapshot capture_impl( avatar &you, const map &here, int above, int
                 item.looks_like = info.looks_like;
                 item.broken = part.is_broken();
                 item.open = part.open;
+                item.enabled = part.enabled && part.is_available();
                 item.glazed_door = info.has_flag( VPFLAG_WINDOW );
                 item.health = static_cast<float>( part.health_percent() );
                 using role = fp3d_vehicle::role;

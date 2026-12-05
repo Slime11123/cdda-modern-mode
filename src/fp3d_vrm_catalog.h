@@ -20,6 +20,10 @@ namespace detail
 {
 template<typename T> struct serialized_fields;
 }
+namespace file_io
+{
+class read_file;
+}
 
 struct thumbnail_range {
     std::size_t offset;
@@ -59,9 +63,13 @@ class model_catalog
         // Read only an indexed version of the file. If the source changes,
         // callers refresh and resolve the ID again before loading its data.
         std::string read_model( std::string_view id ) const;
+        void verify_model( std::string_view id ) const;
         std::optional<std::string> read_thumbnail( std::string_view id ) const;
+        std::string read_companion_file( std::string_view id, std::string_view relative,
+                                         std::size_t encoded_limit ) const;
 
     private:
+        file_io::read_file open_indexed_model( std::string_view id ) const;
         std::filesystem::path directory_;
         std::filesystem::path cache_;
         index entries_;

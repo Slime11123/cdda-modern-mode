@@ -2,66 +2,16 @@
 #ifndef CATA_SRC_FP3D_VRM_FACE_H
 #define CATA_SRC_FP3D_VRM_FACE_H
 
-#include <random>
+#include "fp3d_player_expression.h"
 
 #include "fp3d_vrm_expression.h"
-#include "fp3d_vrm_renderer.h"
+#include "fp3d_vrm_model.h"
 #include "fp3d_vrm_rotation.h"
 
 namespace fp3d_vrm
 {
 
-class blink_clock
-{
-    public:
-        explicit blink_clock( unsigned seed = 1 ) : rng_( seed ) {}
-
-        float sample( std::uint64_t now, bool enabled, bool dead ) {
-            if( dead || !enabled ) {
-                next_.reset();
-                second_ = false;
-                return dead ? 1.f : 0.f;
-            }
-            if( !next_ ) {
-                next_ = now + interval_( rng_ );
-            }
-            if( now < *next_ ) {
-                return 0.f;
-            }
-            constexpr std::uint64_t close = 75;
-            constexpr std::uint64_t hold = 40;
-            constexpr std::uint64_t open = 105;
-            const auto elapsed = now - *next_;
-            if( elapsed < close ) {
-                return ease( static_cast<float>( elapsed ) / close );
-            }
-            if( elapsed < close + hold ) {
-                return 1.f;
-            }
-            if( elapsed < close + hold + open ) {
-                return 1.f - ease( static_cast<float>( elapsed - close - hold ) / open );
-            }
-            if( !second_ && double_blink_( rng_ ) == 0 && elapsed < 350 ) {
-                next_ = now + 115;
-                second_ = true;
-            } else {
-                next_ = now + interval_( rng_ );
-                second_ = false;
-            }
-            return 0.f;
-        }
-
-    private:
-        static float ease( float value ) {
-            return value * value * ( 3.f - 2.f * value );
-        }
-
-        std::minstd_rand rng_;
-        std::uniform_int_distribution<unsigned> interval_{ 2000, 6000 };
-        std::uniform_int_distribution<unsigned> double_blink_{ 0, 8 };
-        std::optional<std::uint64_t> next_;
-        bool second_ = false;
-};
+using fp3d_player_model::blink_clock;
 
 inline float map_look_angle( float angle, const angle_range &range )
 {
@@ -171,7 +121,7 @@ class facial_motion
         void apply( std::uint64_t now, const face_view &view, const vec3 &offset, bool dead,
                     instance &avatar, expression_player &expressions ) {
             if( blink_supported() ) {
-                blink_amount_ = blink_.sample( now, view.auto_blink, dead );
+                blink_amount_ = blink_.sample( now, view.auto_blink, dead || view.sleeping );
                 if( blink_combined_ ) {
                     expressions.weight( "blink", blink_amount_ );
                 } else {
@@ -179,12 +129,15 @@ class facial_motion
                     expressions.weight( "blinkRight", blink_amount_ );
                 }
             }
+            expressions.weight( "hurt", view.hurt );
+            expressions.weight( "sleep", view.sleeping ? 1.f : 0.f );
+            expressions.weight( "death", dead ? 1.f : 0.f );
             if( !gaze_ ) {
                 return;
             }
             const auto elapsed = last_ ? std::min<std::uint64_t>( now - *last_, 100 ) : 100;
             last_ = now;
-            const bool track = view.eye_tracking && !dead;
+            const bool track = view.eye_tracking && !dead && !view.sleeping;
             vec2 desired{};
             if( track && view.target ) {
                 const auto &target = *view.target;

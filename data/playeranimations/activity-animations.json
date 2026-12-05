@@ -1,0 +1,419 @@
+{
+  "activity-ual1.glb": {
+    "source": "Quaternius Universal Animation Library Standard 1.0",
+    "license": "CC0-1.0",
+    "sha256": "bb1b92c08b9cf4e4ec6406d2aa92f9f2f671095dc9822c368ee21108131282ad",
+    "clips": {
+      "Swim": {
+        "sourceClip": "Swim_Fwd_Loop",
+        "loops": true,
+        "sourceRange": [
+          0.0,
+          1.3333333333333333
+        ],
+        "reversed": false,
+        "durationScale": 1.0,
+        "duration": 1.3333333333333333,
+        "sourceFile": "AnimationLibrary_Godot_Standard.glb"
+      },
+      "Tread Water": {
+        "sourceClip": "Swim_Idle_Loop",
+        "loops": true,
+        "sourceRange": [
+          0.0,
+          3.3333333333333335
+        ],
+        "reversed": false,
+        "durationScale": 1.0,
+        "duration": 3.3333333333333335,
+        "sourceFile": "AnimationLibrary_Godot_Standard.glb"
+      },
+      "Driving": {
+        "sourceClip": "Driving_Loop",
+        "loops": true,
+        "sourceRange": [
+          0.0,
+          1.6666666666666667
+        ],
+        "reversed": false,
+        "durationScale": 1.0,
+        "duration": 1.6666666666666667,
+        "sourceFile": "AnimationLibrary_Godot_Standard.glb"
+      },
+      "Seated": {
+        "sourceClip": "Sitting_Idle_Loop",
+        "loops": true,
+        "sourceRange": [
+          0.0,
+          1.6666666666666667
+        ],
+        "reversed": false,
+        "durationScale": 1.0,
+        "duration": 1.6666666666666667,
+        "sourceFile": "AnimationLibrary_Godot_Standard.glb"
+      },
+      "Melee": {
+        "sourceClip": "Sword_Attack",
+        "loops": false,
+        "sourceRange": [
+          0.0,
+          1.5333333333333334
+        ],
+        "reversed": false,
+        "durationScale": 1.0,
+        "duration": 1.5333333333333334,
+        "sourceFile": "AnimationLibrary_Godot_Standard.glb"
+      },
+      "Aim": {
+        "sourceClip": "Pistol_Aim_Neutral",
+        "loops": true,
+        "sourceRange": [
+          0.0,
+          0.16666666666666666
+        ],
+        "reversed": false,
+        "durationScale": 1.0,
+        "duration": 0.16666666666666666,
+        "sourceFile": "AnimationLibrary_Godot_Standard.glb"
+      },
+      "Fire": {
+        "sourceClip": "Pistol_Shoot",
+        "loops": false,
+        "sourceRange": [
+          0.0,
+          0.6333333333333333
+        ],
+        "reversed": false,
+        "durationScale": 1.0,
+        "duration": 0.6333333333333333,
+        "sourceFile": "AnimationLibrary_Godot_Standard.glb"
+      },
+      "Reload": {
+        "sourceClip": "Pistol_Reload",
+        "loops": false,
+        "sourceRange": [
+          0.0,
+          1.6666666666666667
+        ],
+        "reversed": false,
+        "durationScale": 1.0,
+        "duration": 1.6666666666666667,
+        "sourceFile": "AnimationLibrary_Godot_Standard.glb"
+      },
+      "Hit": {
+        "sourceClip": "Hit_Chest",
+        "loops": false,
+        "sourceRange": [
+          0.0,
+          0.3333333333333333
+        ],
+        "reversed": false,
+        "durationScale": 1.0,
+        "duration": 0.3333333333333333,
+        "sourceFile": "AnimationLibrary_Godot_Standard.glb"
+      },
+      "Kneel Down": {
+        "sourceClip": "Fixing_Kneeling",
+        "loops": false,
+        "sourceRange": [
+          0.0,
+          1.3
+        ],
+        "reversed": false,
+        "durationScale": 1.0,
+        "duration": 1.3,
+        "sourceFile": "AnimationLibrary_Godot_Standard.glb"
+      },
+      "Kneeling Work": {
+        "sourceClip": "Fixing_Kneeling",
+        "loops": true,
+        "sourceRange": [
+          1.3,
+          4.1
+        ],
+        "reversed": false,
+        "durationScale": 1.0,
+        "duration": 2.8,
+        "sourceFile": "AnimationLibrary_Godot_Standard.glb"
+      },
+      "Stand From Kneel": {
+        "sourceClip": "Fixing_Kneeling",
+        "loops": false,
+        "sourceRange": [
+          4.1,
+          5.2
+        ],
+        "reversed": false,
+        "durationScale": 1.0,
+        "duration": 1.1000000000000005,
+        "sourceFile": "AnimationLibrary_Godot_Standard.glb"
+      },
+      "Talk": {
+        "sourceClip": "Idle_Talking_Loop",
+        "loops": true,
+        "sourceRange": [
+          0.0,
+          2.933333333333333
+        ],
+        "reversed": false,
+        "durationScale": 1.0,
+        "duration": 2.933333333333333,
+        "sourceFile": "AnimationLibrary_Godot_Standard.glb"
+      },
+      "Pick Up High": {
+        "sourceClip": "PickUp_Table",
+        "loops": false,
+        "sourceRange": [
+          0.0,
+          0.8333333333333334
+        ],
+        "reversed": false,
+        "durationScale": 1.0,
+        "duration": 0.8333333333333334,
+        "sourceFile": "AnimationLibrary_Godot_Standard.glb"
+      }
+    }
+  },
+  "activity-ual2.glb": {
+    "source": "Quaternius Universal Animation Library 2 Standard",
+    "license": "CC0-1.0",
+    "sha256": "b81843bf41196b739f9bb38a150623c942f6075112b0de64f7e6e49da70ceec2",
+    "clips": {
+      "Harvest": {
+        "sourceClip": "Farm_Harvest",
+        "loops": true,
+        "sourceRange": [
+          0.0,
+          2.5
+        ],
+        "reversed": false,
+        "durationScale": 1.0,
+        "duration": 2.5,
+        "sourceFile": "UAL2_Standard.glb"
+      },
+      "Plant": {
+        "sourceClip": "Farm_PlantSeed",
+        "loops": true,
+        "sourceRange": [
+          0.0,
+          2.7666666666666666
+        ],
+        "reversed": false,
+        "durationScale": 1.0,
+        "duration": 2.7666666666666666,
+        "sourceFile": "UAL2_Standard.glb"
+      },
+      "Water": {
+        "sourceClip": "Farm_Watering",
+        "loops": true,
+        "sourceRange": [
+          0.0,
+          3.8
+        ],
+        "reversed": false,
+        "durationScale": 1.0,
+        "duration": 3.8,
+        "sourceFile": "UAL2_Standard.glb"
+      },
+      "Chop Tree": {
+        "sourceClip": "TreeChopping_Loop",
+        "loops": true,
+        "sourceRange": [
+          0.0,
+          0.9666666666666667
+        ],
+        "reversed": false,
+        "durationScale": 1.0,
+        "duration": 0.9666666666666667,
+        "sourceFile": "UAL2_Standard.glb"
+      },
+      "Lie Down": {
+        "sourceClip": "LayToIdle",
+        "loops": false,
+        "sourceRange": [
+          0.0,
+          1.5333333333333334
+        ],
+        "reversed": true,
+        "durationScale": 1.0,
+        "duration": 1.5333333333333334,
+        "sourceFile": "UAL2_Standard.glb"
+      },
+      "Get Up": {
+        "sourceClip": "LayToIdle",
+        "loops": false,
+        "sourceRange": [
+          0.0,
+          1.5333333333333334
+        ],
+        "reversed": false,
+        "durationScale": 1.0,
+        "duration": 1.5333333333333334,
+        "sourceFile": "UAL2_Standard.glb"
+      },
+      "Eat": {
+        "sourceClip": "Consume",
+        "loops": false,
+        "sourceRange": [
+          0.0,
+          1.3333333333333333
+        ],
+        "reversed": false,
+        "durationScale": 1.0,
+        "duration": 1.3333333333333333,
+        "sourceFile": "UAL2_Standard.glb"
+      },
+      "Drink": {
+        "sourceClip": "Consume",
+        "loops": false,
+        "sourceRange": [
+          0.0,
+          1.3333333333333333
+        ],
+        "reversed": false,
+        "durationScale": 1.18,
+        "duration": 1.5733333333333333,
+        "sourceFile": "UAL2_Standard.glb"
+      },
+      "Think": {
+        "sourceClip": "Idle_TalkingPhone_Loop",
+        "loops": true,
+        "sourceRange": [
+          0.0,
+          2.933333333333333
+        ],
+        "reversed": false,
+        "durationScale": 1.0,
+        "duration": 2.933333333333333,
+        "sourceFile": "UAL2_Standard.glb"
+      },
+      "Search": {
+        "sourceClip": "Chest_Open",
+        "loops": true,
+        "sourceRange": [
+          0.27,
+          0.93
+        ],
+        "reversed": false,
+        "durationScale": 1.0,
+        "duration": 0.66,
+        "sourceFile": "UAL2_Standard.glb"
+      }
+    }
+  },
+  "activity-mesh2motion.glb": {
+    "source": "Mesh2Motion 342da14956893dab0d2a4687588c2ce09f423e01",
+    "license": "CC0-1.0",
+    "sha256": "6cbf94992296fb937d532090248d9b9b99c556f69d7435766da6d871e55a308a",
+    "clips": {
+      "Standing Work": {
+        "sourceClip": "Sitting Writing",
+        "loops": true,
+        "sourceRange": [
+          0.0,
+          3.9583332538604736
+        ],
+        "reversed": false,
+        "durationScale": 1.0,
+        "duration": 3.9583332538604736,
+        "sourceFile": "sitting-writing.glb"
+      },
+      "Build": {
+        "sourceClip": "Hammering",
+        "loops": true,
+        "sourceRange": [
+          0.0,
+          0.9583333134651184
+        ],
+        "reversed": false,
+        "durationScale": 1.0,
+        "duration": 0.9583333134651184,
+        "sourceFile": "hammering.glb"
+      },
+      "Sleep": {
+        "sourceClip": "Sleeping",
+        "loops": true,
+        "sourceRange": [
+          0.0,
+          1.5833333730697632
+        ],
+        "reversed": false,
+        "durationScale": 1.0,
+        "duration": 1.5833333730697632,
+        "sourceFile": "sleeping.glb"
+      },
+      "Light Exercise": {
+        "sourceClip": "Jumping Jacks",
+        "loops": true,
+        "sourceRange": [
+          0.0,
+          1.25
+        ],
+        "reversed": false,
+        "durationScale": 1.35,
+        "duration": 1.6875,
+        "sourceFile": "jumping-jacks.glb"
+      },
+      "Moderate Exercise": {
+        "sourceClip": "Jumping Jacks",
+        "loops": true,
+        "sourceRange": [
+          0.0,
+          1.25
+        ],
+        "reversed": false,
+        "durationScale": 1.0,
+        "duration": 1.25,
+        "sourceFile": "jumping-jacks.glb"
+      },
+      "Active Exercise": {
+        "sourceClip": "Pushup",
+        "loops": true,
+        "sourceRange": [
+          0.0,
+          1.5416666269302368
+        ],
+        "reversed": false,
+        "durationScale": 1.0,
+        "duration": 1.5416666269302368,
+        "sourceFile": "pushup.glb"
+      },
+      "Hard Exercise": {
+        "sourceClip": "Burpee",
+        "loops": true,
+        "sourceRange": [
+          0.0,
+          3.2916667461395264
+        ],
+        "reversed": false,
+        "durationScale": 1.0,
+        "duration": 3.2916667461395264,
+        "sourceFile": "burpee.glb"
+      },
+      "Listen": {
+        "sourceClip": "Idle Listening",
+        "loops": true,
+        "sourceRange": [
+          0.0,
+          1.625
+        ],
+        "reversed": false,
+        "durationScale": 1.0,
+        "duration": 1.625,
+        "sourceFile": "idle-listening.glb"
+      },
+      "Pick Up Low": {
+        "sourceClip": "Pick Up",
+        "loops": false,
+        "sourceRange": [
+          0.0,
+          2.3333332538604736
+        ],
+        "reversed": false,
+        "durationScale": 1.0,
+        "duration": 2.3333332538604736,
+        "sourceFile": "pick-up.glb"
+      }
+    }
+  }
+}

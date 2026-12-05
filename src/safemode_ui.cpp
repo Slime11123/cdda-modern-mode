@@ -76,14 +76,19 @@ void safemode::show( const std::string &custom_name_in, bool is_safemode_in )
     ui_adaptor ui;
 
     const auto init_windows = [&]( ui_adaptor & ui ) {
-        content_height = TERMY - 2 - header_height;
+        int dialog_height = TERMY;
+#if defined(TILES) && defined(ENABLE_FP3D)
+        dialog_height = std::min( TERMY, std::max( FULL_SCREEN_HEIGHT, TERMY * 9 / 10 ) );
+#endif
+        content_height = dialog_height - 2 - header_height;
         const int min_screen_width = std::max( FULL_SCREEN_WIDTH, TERMX / 2 );
         const int offset = TERMX > FULL_SCREEN_WIDTH ? ( TERMX - min_screen_width ) / 2 : 0;
+        const int offset_y = ( TERMY - dialog_height ) / 2;
 
-        w_border = catacurses::newwin( TERMY, min_screen_width, point( offset, 0 ) );
-        w_header = catacurses::newwin( 10, min_screen_width - 2, point( 1 + offset, 1 ) );
+        w_border = catacurses::newwin( dialog_height, min_screen_width, point( offset, offset_y ) );
+        w_header = catacurses::newwin( 10, min_screen_width - 2, point( 1 + offset, 1 + offset_y ) );
         w = catacurses::newwin( content_height, min_screen_width - 2,
-                                point( 1 + offset, header_height + 1 ) );
+                                point( 1 + offset, header_height + 1 + offset_y ) );
 
         ui.position_from_window( w_border );
     };

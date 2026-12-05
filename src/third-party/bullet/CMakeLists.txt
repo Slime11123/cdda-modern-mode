@@ -1,0 +1,13 @@
+# Bullet 3.25 collision, dynamics and soft-body modules built into the SDL3 game.
+set(BULLET_PHYSICS_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
+set(BULLET_VERSION 3.25)
+set(BUILD_SHARED_LIBS OFF)
+set(INSTALL_LIBS OFF)
+add_subdirectory(src/LinearMath)
+add_subdirectory(src/BulletCollision)
+add_subdirectory(src/BulletDynamics)
+add_subdirectory(src/BulletSoftBody)
+target_link_libraries(BulletCollision PUBLIC LinearMath)
+target_link_libraries(BulletDynamics PUBLIC BulletCollision)
+target_link_libraries(BulletSoftBody PUBLIC BulletDynamics)
+target_include_directories(BulletSoftBody INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/src")

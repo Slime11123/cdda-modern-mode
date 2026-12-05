@@ -18,14 +18,18 @@ struct skin_vertex {
     std::array<float, joint_weights> weights{};
     std::array<std::uint32_t, 2> morph_range{};
     vec4 tangent{};
+    std::uint32_t pmx_skin_mode = 0;
+    vec3 sdef_center{};
+    vec3 sdef_half_delta{};
 };
 
 // Raw input layout for fp3d_vrm_iris_compute.hlsl.
-static_assert( sizeof( skin_vertex ) == 144 && offsetof( skin_vertex, normal ) == 12 &&
+static_assert( sizeof( skin_vertex ) == 172 && offsetof( skin_vertex, normal ) == 12 &&
                offsetof( skin_vertex, color ) == 24 && offsetof( skin_vertex, uv ) == 40 &&
                offsetof( skin_vertex, joints ) == 72 && offsetof( skin_vertex, weights ) == 88 &&
                offsetof( skin_vertex, morph_range ) == 120 &&
-               offsetof( skin_vertex, tangent ) == 128 );
+               offsetof( skin_vertex, tangent ) == 128 && offsetof( skin_vertex, pmx_skin_mode ) == 144 &&
+               offsetof( skin_vertex, sdef_center ) == 148 && offsetof( skin_vertex, sdef_half_delta ) == 160 );
 
 struct pose_joint {
     std::uint32_t node;

@@ -119,6 +119,8 @@ SDL_Texture *gpu_colour_atlas( SDL_Renderer *renderer );
 std::optional<uv_rect> lookup_gpu( const std::string &id );
 std::optional<uv_rect> lookup_horizons_gpu( const std::string &id );
 bool gpu_rect_is_opaque( const uv_rect &uv );
+// Final cutout silhouette in local atlas UV space, cached once per plant slot.
+const sprite_alpha_mask *plant_alpha( const std::string &key );
 std::optional<uv_rect> picket_wood_gpu();
 void unbind();
 std::optional<uv_rect> lookup( const std::string &id );
@@ -153,6 +155,8 @@ struct furniture_uv {
 furniture_uv lookup_furniture( const std::string &id, unsigned part_index = 0 );
 furniture_uv lookup_furniture_gpu( const std::string &id, unsigned part_index );
 furniture_uv rolling_trash_can_uv();
+// Opaque metal patches from the native vp_box artwork.
+furniture_uv vehicle_wire_box_uv( const fp3d_vehicle::part_view &part );
 void release();
 } // namespace fp3d_materials
 #endif

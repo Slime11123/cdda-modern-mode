@@ -1,6 +1,6 @@
 #pragma once
-#ifndef CATA_SRC_FP3D_VRM_RENDERER_H
-#define CATA_SRC_FP3D_VRM_RENDERER_H
+#ifndef CATA_SRC_FP3D_PLAYER_RENDERER_H
+#define CATA_SRC_FP3D_PLAYER_RENDERER_H
 
 #include <functional>
 #include <memory>
@@ -10,21 +10,11 @@
 
 #include "fp3d_gpu_mesh.h"
 #include "fp3d_gpu_textured.h"
-#include "fp3d_vrm_data.h"
-#include "fp3d_vrm_playback.h"
+#include "fp3d_player_model.h"
+#include "fp3d_player_playback.h"
 
-namespace fp3d_vrm
+namespace fp3d_player_model
 {
-
-struct secondary_view;
-struct placement_frame;
-
-struct face_view {
-    // Target relative to the avatar's feet in game axes (east, up, south).
-    std::optional<vec3> target;
-    bool auto_blink = true;
-    bool eye_tracking = true;
-};
 
 struct player_frame_stamp {
     std::uint64_t instance = 0;
@@ -34,6 +24,17 @@ struct player_frame_stamp {
 struct player_display {
     float scale = 1.f;
     bool outline = true;
+};
+
+enum class avatar_hand { left, right };
+
+// Visual calibration data for a future held model. A support grip can supply
+// the target for two-hand IK. Per-model overrides are relative to these grips.
+struct weapon_attachment_profile {
+    avatar_hand mounting_hand = avatar_hand::right;
+    node_transform primary_grip;
+    std::optional<node_transform> support_grip;
+    std::optional<node_transform> player_model_offset;
 };
 
 struct iris_draw {
@@ -49,16 +50,21 @@ class player_renderer
     public:
         explicit player_renderer( SDL_GPUDevice *device );
         ~player_renderer();
+        void preload( const std::string &selection );
 
         bool update( const std::string &selection, const locomotion_input &motion, const face_view &face,
                      const secondary_view &secondary, const placement_frame &placement,
                      const player_display &display = {},
-                     std::optional<player_action> preview_action = std::nullopt );
-        void reload_selection();
+                     std::optional<player_action> preview_action = std::nullopt,
+                     std::optional<activity_action> preview_activity = std::nullopt );
+        void reload_selection( bool populate_disk = false );
         bool selection_ready() const;
         const std::string &load_error() const;
         float rest_height() const;
         const model *active_resource() const;
+        model_features features() const;
+        // Current hand in renderer axes relative to the avatar's feet, before placement and display scale.
+        std::optional<matrix4> hand_attachment( avatar_hand hand ) const;
         void reset_playback();
         player_frame_stamp frame_stamp() const;
         bool has_transparent_materials() const;
@@ -79,6 +85,6 @@ class player_renderer
         std::unique_ptr<state> state_;
 };
 
-} // namespace fp3d_vrm
+} // namespace fp3d_player_model
 
-#endif // CATA_SRC_FP3D_VRM_RENDERER_H
+#endif // CATA_SRC_FP3D_PLAYER_RENDERER_H

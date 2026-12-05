@@ -130,7 +130,8 @@ void setup_feature_qa()
     you.cancel_activity();
     you.clear_destination();
     g->clear_zombies();
-    fp3d_compositor::restore_view_mode( "first_person" );
+    fp3d_compositor::restore_view_mode( std::getenv( "CDDA_FP3D_QA_OVERHEAD" ) ?
+                                        "overhead" : "first_person" );
     if( std::getenv( "CDDA_FP3D_HORIZONS_WATER_FIXTURE" ) ) {
         const auto center = project_to<coords::omt>( you.pos_abs() );
         const oter_id river( "river_center" );
@@ -775,6 +776,11 @@ turn_probe::~turn_probe()
 }
 void turn_probe::stage( const char *name )
 {
+    if( std::getenv( "CDDA_NATIVE_MENU_DEMO" ) &&
+        std::getenv( "CDDA_FP3D_QA_MENU_TURN_TRACE" ) ) {
+        std::fprintf( stderr, "[menu-turn] %s\n", name );
+        std::fflush( stderr );
+    }
     if( !started ) {
         return;
     }

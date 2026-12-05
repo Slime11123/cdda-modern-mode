@@ -99,6 +99,20 @@ static int getopt( main_menu_opts o )
     return static_cast<int>( o );
 }
 
+#if defined(TILES) && defined(ENABLE_FP3D)
+static const std::string title_github_label = "GitHub: cdda-modern-mode";
+
+static std::optional<point> title_github_position( const catacurses::window &w, int sidebar )
+{
+    const int x = getmaxx( w ) - utf8_width( title_github_label ) - 2;
+    const int y = getmaxy( w ) - 3;
+    if( x <= sidebar || y < 1 ) {
+        return std::nullopt;
+    }
+    return point( x, y );
+}
+#endif
+
 static bool vertical_main_menu()
 {
 #if defined(TILES) && defined(ENABLE_FP3D)
@@ -209,7 +223,9 @@ void main_menu::display_sub_menu( int sel, const point &bottom_left, int sel_lin
 {
     main_menu_sub_button_map.clear();
 #if defined(TILES) && defined(ENABLE_FP3D)
-    if( sel == getopt( main_menu_opts::LOADCHAR ) ) { return; }
+    if( sel != getopt( main_menu_opts::MOTD ) && sel != getopt( main_menu_opts::CREDITS ) ) {
+        return;
+    }
 #endif
     std::vector<std::string> sub_opts;
     int xlen = 0;
@@ -414,7 +430,7 @@ void main_menu::print_menu( const catacurses::window &w_open, int iSel, const po
     // Draw horizontal line
     mvwhline( w_open, point( 1, window_height - 4 ), c_white, LINE_OXOX, window_width - 2 );
 
-    if( iSel == getopt( main_menu_opts::NEWCHAR ) ) {
+    if( !vertical_main_menu() && iSel == getopt( main_menu_opts::NEWCHAR ) ) {
         center_print( w_open, window_height - 2, c_yellow, vNewGameHints[sel2] );
     } else {
         center_print( w_open, window_height - 2, c_red,
@@ -503,7 +519,14 @@ void main_menu::print_menu( const catacurses::window &w_open, int iSel, const po
 #endif
         }
 #if defined(TILES) && defined(ENABLE_FP3D)
-        fp3d_menu::set_title_buttons( w_open, std::move( buttons ) );
+        if( const auto link = title_github_position( w_open, width ) ) {
+            mvwprintz( w_open, *link, c_light_cyan, "%s", title_github_label );
+            fp3d_menu::set_title_link( origin.x + link->x, origin.y + link->y,
+                                       utf8_width( title_github_label ) );
+        } else {
+            fp3d_menu::set_title_link( 0, 0, 0 );
+        }
+        fp3d_menu::set_title_buttons( w_open, std::move( buttons ), width );
 #endif
         wnoutrefresh( w_open );
         display_sub_menu( iSel, origin + point( width + 2, top + iSel * step ), sel_line );
@@ -897,8 +920,10 @@ bool main_menu::opening_screen()
             first_menu_presentation = false;
         }
         // Keep receiving live frames while the menu remains interactive.
+        fp3d_menu::set_title_link_input( true );
         std::string action = is_main_menu_demo_active() ?
                              ctxt.handle_input( 33 ) : ctxt.handle_input();
+        fp3d_menu::set_title_link_input( false );
 #else
         std::string action = ctxt.handle_input();
 #endif
@@ -914,11 +939,15 @@ bool main_menu::opening_screen()
         bool match = false;
         for( int i = 0; static_cast<size_t>( i ) < vMenuHotkeys.size() && !match; ++i ) {
             for( const std::string &hotkey : vMenuHotkeys[i] ) {
-                if( sInput.text == hotkey && sel1 != i ) {
+                if( sInput.text == hotkey && ( vertical_main_menu() || sel1 != i ) ) {
                     sel1 = i;
                     sel2 = i == getopt( main_menu_opts::LOADCHAR ) ? last_world_pos : 0;
                     sel_line = 0;
-                    if( i == getopt( main_menu_opts::HELP ) ) {
+                    if( vertical_main_menu() ) {
+                        if( i != getopt( main_menu_opts::MOTD ) && i != getopt( main_menu_opts::CREDITS ) ) {
+                            action = "CONFIRM";
+                        }
+                    } else if( i == getopt( main_menu_opts::HELP ) ) {
                         action = "CONFIRM";
                     } else if( i == getopt( main_menu_opts::QUIT ) ) {
                         action = "QUIT";
@@ -928,7 +957,7 @@ bool main_menu::opening_screen()
                 }
             }
         }
-        if( sel1 == getopt( main_menu_opts::SETTINGS ) ) {
+        if( !vertical_main_menu() && sel1 == getopt( main_menu_opts::SETTINGS ) ) {
             for( int i = 0; !match && static_cast<size_t>( i ) < vSettingsSubItems.size(); ++i ) {
                 for( const std::string &hotkey : vSettingsHotkeys[i] ) {
                     if( sInput.text == hotkey ) {
@@ -940,7 +969,7 @@ bool main_menu::opening_screen()
                 }
             }
         }
-        if( sel1 == getopt( main_menu_opts::NEWCHAR ) ) {
+        if( !vertical_main_menu() && sel1 == getopt( main_menu_opts::NEWCHAR ) ) {
             for( int i = 0; !match && static_cast<size_t>( i ) < vNewGameSubItems.size(); ++i ) {
                 for( const std::string &hotkey : vNewGameHotkeys[i] ) {
                     if( sInput.text == hotkey ) {
@@ -954,9 +983,9 @@ bool main_menu::opening_screen()
         }
 
 #if defined(TILES) && defined(ENABLE_FP3D)
-        // Direct button activation, even if mouse motion already selected it.
         if( action == "SELECT" ) {
             const auto coord = ctxt.get_coordinates_text( catacurses::stdscr );
+            // Direct button activation, even if mouse motion already selected it.
             const auto hit = std::find_if( main_menu_button_map.begin(), main_menu_button_map.end(),
             [&]( const auto &button ) {
                 return button.second == getopt( main_menu_opts::MODERN_SETTINGS ) &&
@@ -988,7 +1017,7 @@ bool main_menu::opening_screen()
                         on_move();
                     }
                     if( action == "SELECT" &&
-                        ( sel1 == getopt( main_menu_opts::HELP ) || sel1 == getopt( main_menu_opts::QUIT ) ||
+                        ( vertical_main_menu() || sel1 == getopt( main_menu_opts::HELP ) || sel1 == getopt( main_menu_opts::QUIT ) ||
                           ( vertical_main_menu() && sel1 == getopt( main_menu_opts::LOADCHAR ) ) ||
                           ( vertical_main_menu() && sel1 == getopt( main_menu_opts::TUTORIAL ) ) ) ) {
                         action = "CONFIRM";
@@ -1033,6 +1062,17 @@ bool main_menu::opening_screen()
         } else if( action == "UP" || action == "DOWN" ||
                    action == "PAGE_UP" || action == "PAGE_DOWN" ||
                    action == "SCROLL_UP" || action == "SCROLL_DOWN" ) {
+            if( vertical_main_menu() && ( action == "UP" || action == "DOWN" ) ) {
+                sel1 = inc_clamp_wrap( sel1, action == "DOWN", static_cast<int>( main_menu_opts::NUM_MENU_OPTS ) );
+                sel2 = sel1 == getopt( main_menu_opts::LOADCHAR ) ? last_world_pos : 0;
+                sel_line = 0;
+                on_move();
+                continue;
+            }
+            if( vertical_main_menu() && sel1 != getopt( main_menu_opts::MOTD ) &&
+                sel1 != getopt( main_menu_opts::CREDITS ) ) {
+                continue;
+            }
             int max_item_count = 0;
             int min_item_val = 0;
             main_menu_opts opt = static_cast<main_menu_opts>( sel1 );
@@ -1099,13 +1139,52 @@ bool main_menu::opening_screen()
                 set_main_menu_demo_active( true );
             } );
 #endif
-            switch( static_cast<main_menu_opts>( sel1 ) ) {
+            const main_menu_opts selected_page = static_cast<main_menu_opts>( sel1 );
+            const bool modal_page = vertical_main_menu() &&
+                                    ( selected_page == main_menu_opts::NEWCHAR ||
+                                      selected_page == main_menu_opts::WORLD ||
+                                      selected_page == main_menu_opts::SETTINGS );
+            do {
+            if( modal_page ) {
+                uilist menu;
+                menu.title = remove_color_tags( shortcut_text( c_white, vMenuItems[sel1] ) );
+                if( selected_page == main_menu_opts::WORLD ) {
+                    menu.entries.emplace_back( 0, true, MENU_AUTOASSIGN, _( "Create World" ) );
+                    int index = 1;
+                    for( const std::string &name : world_generator->all_worldnames() ) {
+                        menu.entries.emplace_back( index++, true, MENU_AUTOASSIGN,
+                                                   string_format( "%s (%zu)", name,
+                                                           world_generator->get_world( name )->world_saves.size() ) );
+                    }
+                } else {
+                    const auto &items = selected_page == main_menu_opts::NEWCHAR ?
+                                        vNewGameSubItems : vSettingsSubItems;
+                    for( size_t i = 0; i < items.size(); ++i ) {
+                        menu.entries.emplace_back( static_cast<int>( i ), true, MENU_AUTOASSIGN,
+                                                   remove_color_tags( shortcut_text( c_white, items[i] ) ) );
+                    }
+                }
+                const int back = static_cast<int>( menu.entries.size() );
+                menu.entries.emplace_back( back, true, 'q', _( "<- Back to Main Menu" ), c_yellow, c_yellow );
+                menu.query();
+                if( menu.ret < 0 || menu.ret >= back ) {
+                    break;
+                }
+                sel2 = menu.ret;
+            }
+            switch( selected_page ) {
                 case main_menu_opts::HELP:
                     get_help().display_help();
                     break;
                 case main_menu_opts::QUIT:
-                    return false;
+                    if( !vertical_main_menu() || query_yn( _( "Really quit?" ) ) ) {
+                        return false;
+                    }
+                    break;
                 case main_menu_opts::TUTORIAL:
+                    if( vertical_main_menu() && !query_yn( _( "Start tutorial game?" ) ) ) {
+                        break;
+                    }
                     if( MAP_SHARING::isSharing() ) {
                         on_error();
                         popup( _( "Tutorial doesn't work with shared maps." ) );
@@ -1206,6 +1285,7 @@ bool main_menu::opening_screen()
                 default:
                     break;
             }
+            } while( modal_page && !start );
         }
     }
     if( start && !load_game && get_scenario() ) {
@@ -1468,7 +1548,8 @@ void main_menu::world_tab( const std::string &worldname )
     if( sel2 == 0 ) {
         WORLD *world = world_generator->make_new_world();
         // NOLINTNEXTLINE(cata-use-localized-sorting)
-        if( world != nullptr && world->world_name < world_generator->all_worldnames()[last_world_pos] ) {
+        if( world != nullptr && last_world_pos < world_generator->all_worldnames().size() &&
+            world->world_name < world_generator->all_worldnames()[last_world_pos] ) {
             last_world_pos++;
         }
         return;

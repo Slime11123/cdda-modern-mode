@@ -95,6 +95,16 @@ std::vector<vec4> world_rotations( const model &rig, const std::vector<node_tran
     return result;
 }
 
+bool upper_body_role( std::string_view role )
+{
+    constexpr std::array<std::string_view, 8> excluded{
+        "hips", "spine", "leftUpperLeg", "rightUpperLeg", "leftLowerLeg",
+        "rightLowerLeg", "leftFoot", "rightFoot"
+    };
+    return std::find( excluded.begin(), excluded.end(), role ) == excluded.end() &&
+           role != "leftToes" && role != "rightToes";
+}
+
 vec4 align_direction( const vec3 &from, const vec3 &to )
 {
     if( std::hypot( from[0], from[1], from[2] ) < 1e-6f ||
@@ -150,6 +160,7 @@ vec4 sample_track( const animation_track &track, const float time )
 struct bone_mapping {
     std::uint32_t source;
     vec4 corrected_target_rest;
+    bool upper_body;
 };
 
 std::array<vec3, 2> feet( const std::vector<matrix4> &world, const bone_map &bones )
@@ -206,7 +217,71 @@ unsigned retarget_frame_count( const float duration )
     return 1 + std::max( 1u, static_cast<unsigned>( std::ceil( duration * retarget_sample_rate - .0001f ) ) );
 }
 
-retargeted_animations retarget_player_animations( const model &target, const animation_library &source )
+namespace
+{
+
+struct thinking_arm {
+    std::uint32_t shoulder;
+    std::uint32_t elbow;
+    std::uint32_t wrist;
+};
+
+void support_chin( const model &target, const std::vector<matrix4> &world,
+                   const std::vector<vec4> &rotations, std::vector<node_transform> &pose,
+                   const thinking_arm &arm, std::uint32_t neck, std::uint32_t head,
+                   const vec3 &left )
+{
+    const auto shoulder = node_position( world, arm.shoulder );
+    const auto upper = between( node_position( world, arm.elbow ), shoulder );
+    const auto lower = between( node_position( world, arm.wrist ), node_position( world, arm.elbow ) );
+    const float a = std::hypot( upper[0], upper[1], upper[2] );
+    const float b = std::hypot( lower[0], lower[1], lower[2] );
+    if( std::min( a, b ) < .01f ) {
+        return;
+    }
+    const auto throat = node_position( world, neck );
+    const auto skull = node_position( world, head );
+    const auto chin = interpolate( throat, skull, .35f );
+    const vec3 goal{ chin[0] - left[2] * .23f * b, chin[1], chin[2] + left[0] * .23f * b };
+    const auto reach = between( goal, shoulder );
+    const float reach_length = std::hypot( reach[0], reach[1], reach[2] );
+    if( reach_length < 1e-5f ) {
+        return;
+    }
+    const auto axis = unit_vector( reach );
+    const float along = std::inner_product( upper.begin(), upper.end(), axis.begin(), 0.f );
+    const auto elbow_side = between( upper, interpolate( {}, axis, along ) );
+    if( std::hypot( elbow_side[0], elbow_side[1], elbow_side[2] ) < 1e-5f ) {
+        return;
+    }
+    const auto direction = unit_vector( elbow_side );
+    const float d = std::clamp( reach_length, std::abs( a - b ) + .001f, a + b - .001f );
+    const float projection = ( a * a - b * b + d * d ) / ( 2.f * d );
+    const float bend = std::sqrt( std::max( 0.f, a * a - projection * projection ) );
+    const vec3 upper_goal{ projection * axis[0] + bend * direction[0],
+                           projection * axis[1] + bend * direction[1],
+                           projection * axis[2] + bend * direction[2] };
+    const auto upper_turn = align_direction( upper, upper_goal );
+    const auto lower_turn = align_direction( rotate_vector( upper_turn, lower ),
+                            between( interpolate( {}, axis, d ), upper_goal ) );
+    const auto parent_rotation = [&]( std::uint32_t node ) -> const vec4 & {
+        const auto parent = target.nodes[node].parent;
+        return parent ? rotations[*parent] : target.orientation_to_vrm1;
+    };
+    const auto turn = [&]( std::uint32_t node, const vec4 &parent, const vec4 &world_delta ) {
+        const auto local_delta = compose_rotation( compose_rotation( inverse_rotation( parent ),
+                                 world_delta ), parent );
+        pose[node].rotation = normalized_rotation( compose_rotation( local_delta, pose[node].rotation ) );
+    };
+    turn( arm.shoulder, parent_rotation( arm.shoulder ), upper_turn );
+    turn( arm.elbow, compose_rotation( upper_turn, parent_rotation( arm.elbow ) ), lower_turn );
+    turn( head, parent_rotation( head ), { left[0] * .06f, 0.f, left[2] * .06f, .998198f } );
+}
+
+template<typename Result, typename Source>
+void retarget( Result &result, const model &target, const Source &source,
+               std::vector<std::uint8_t> *upper_body, const bool ground_contacts,
+               std::optional<std::size_t> thinking_clip = std::nullopt )
 {
     const auto &rig = source.rig;
     const auto source_map = source_bones( rig );
@@ -237,14 +312,16 @@ retargeted_animations retarget_player_animations( const model &target, const ani
                                     node_position( source_rest, from->second ) );
             rest = compose_rotation( align_direction( a, rotate_vector( source_to_target, b ) ), rest );
         }
-        mapping[to->second] = bone_mapping{ from->second, rest };
+        mapping[to->second] = bone_mapping{ from->second, rest, upper_body_role( rule.human ) };
     }
 
-    retargeted_animations result;
     result.hips = target_map.at( "hips" );
     for( const auto node : target.node_order ) {
         if( mapping[node] ) {
             result.nodes.push_back( node );
+            if( upper_body ) {
+                upper_body->push_back( mapping[node]->upper_body );
+            }
         }
     }
     if( result.nodes.size() < 15 || !mapping[result.hips] ) {
@@ -262,12 +339,31 @@ retargeted_animations retarget_player_animations( const model &target, const ani
     node_transform basis;
     basis.rotation = target.orientation_to_vrm1;
     const auto root = local_matrix( basis );
-    auto source_pose = rest_pose( rig );
     auto target_pose = rest_pose( target );
     std::vector<vec4> target_rotations( target.nodes.size() );
+    // The library gesture already supplies an elbow direction and body sway.
+    // Fit its raised hand to the avatar's chin once while preparing its clip.
+    const auto get_bone = [&]( std::string_view role ) -> std::optional<std::uint32_t> {
+        const auto found = target_map.find( role );
+        return found != target_map.end() && mapping[found->second] ?
+               std::optional<std::uint32_t>( found->second ) : std::nullopt;
+    };
+    const auto get_arm = [&]( std::string_view side ) -> std::optional<thinking_arm> {
+        const auto shoulder = get_bone( std::string( side ) + "UpperArm" );
+        const auto elbow = get_bone( std::string( side ) + "LowerArm" );
+        const auto wrist = get_bone( std::string( side ) + "Hand" );
+        return shoulder && elbow && wrist ?
+               std::optional<thinking_arm>( thinking_arm{ *shoulder, *elbow, *wrist } ) : std::nullopt;
+    };
+    const auto neck = thinking_clip ? get_bone( "neck" ) : std::nullopt;
+    const auto head = thinking_clip ? get_bone( "head" ) : std::nullopt;
+    const auto left = thinking_clip ? get_arm( "left" ) : std::nullopt;
+    const auto right = thinking_clip ? get_arm( "right" ) : std::nullopt;
+    std::optional<thinking_arm> hand_on_chin;
     for( std::size_t action = 0; action < result.clips.size(); ++action ) {
         const auto &input = source.clips[action];
         auto &output = result.clips[action];
+        auto source_pose = rest_pose( rig );
         output.duration = input.duration;
         output.loops = input.loops;
         const auto intervals = retarget_frame_count( input.duration ) - 1;
@@ -297,7 +393,6 @@ retargeted_animations retarget_player_animations( const model &target, const ani
                     const auto corrected = compose_rotation( compose_rotation( source_to_target, delta ), target_to_source );
                     const auto desired = compose_rotation( corrected, mapped->corrected_target_rest );
                     target_pose[node].rotation = normalized_rotation( compose_rotation( inverse_rotation( parent ), desired ) );
-                    solved.rotations.push_back( target_pose[node].rotation );
                 }
                 target_rotations[node] = normalized_rotation( compose_rotation( parent, target_pose[node].rotation ) );
             }
@@ -306,9 +401,28 @@ retargeted_animations retarget_player_animations( const model &target, const ani
             target_pose[result.hips].translation = hips_rest;
             const float height_change = node_position( sampled_source_world, source_hips )[1] - source_ref_height;
             auto sampled_target_world = world_matrices( target, &target_pose );
+            if( thinking_clip == action && neck && head && left && right ) {
+                if( !hand_on_chin ) {
+                    const auto &world = sampled_target_world;
+                    const auto height = [&]( const thinking_arm &arm ) {
+                        return node_position( world, arm.wrist )[1];
+                    };
+                    hand_on_chin = height( *left ) > height( *right ) ? left : right;
+                }
+                auto lateral = between( node_position( sampled_target_world, left->shoulder ),
+                                        node_position( sampled_target_world, right->shoulder ) );
+                lateral[1] = 0.f;
+                if( std::hypot( lateral[0], lateral[2] ) > 1e-5f ) {
+                    support_chin( target, sampled_target_world, target_rotations, target_pose,
+                                  *hand_on_chin, *neck, *head, unit_vector( lateral ) );
+                }
+            }
+            for( const auto node : result.nodes ) {
+                solved.rotations.push_back( target_pose[node].rotation );
+            }
             const auto &parent = target_hips_parent ? sampled_target_world[*target_hips_parent] : root;
             vec3 correction{ 0.f, height_change * leg_ratio, 0.f };
-            if( input.loops ) {
+            if( ground_contacts && input.loops ) {
                 const auto source_feet = feet( sampled_source_world, source_map );
                 const auto target_feet = feet( sampled_target_world, target_map );
                 const float source_lift = std::max( 0.f, lower_foot( source_feet ) - lower_foot( source_ref_feet ) );
@@ -327,6 +441,26 @@ retargeted_animations retarget_player_animations( const model &target, const ani
             output.frames.push_back( std::move( solved ) );
         }
     }
+}
+
+} // namespace
+
+retargeted_animations retarget_player_animations( const model &target, const animation_library &source )
+{
+    retargeted_animations result;
+    retarget( result, target, source, nullptr, true );
+    return result;
+}
+
+retargeted_activity_bank retarget_activity_animations( const model &target,
+        const activity_animation_bank &source, activity_action first )
+{
+    retargeted_activity_bank result;
+    result.clips.resize( source.clips.size() );
+    const int think_index = static_cast<int>( activity_action::think ) - static_cast<int>( first );
+    const auto think = think_index >= 0 && static_cast<std::size_t>( think_index ) < source.clips.size() ?
+                       std::optional<std::size_t>( think_index ) : std::nullopt;
+    retarget( result, target, source, &result.upper_body, false, think );
     return result;
 }
 
@@ -345,5 +479,55 @@ void apply_player_animation( instance &avatar, const retargeted_animations &libr
     const auto a = interpolate( frames.first.hips_translation, frames.second.hips_translation, frames.fraction );
     const auto b = interpolate( other.first.hips_translation, other.second.hips_translation, other.fraction );
     avatar.local_transform( library.hips ).translation = interpolate( a, b, blend );
+}
+
+void visit_activity_pose( const retargeted_activities &library, const activity_layers &layers,
+                          const activity_bone_visitor &visit )
+{
+    for( const auto &layer : layers ) {
+        if( layer.weight <= 0.f ) {
+            continue;
+        }
+        const auto action = static_cast<unsigned>( layer.action );
+        for( std::size_t i = 0; i < activity_banks.size(); ++i ) {
+            const auto &description = activity_banks[i];
+            const auto first = static_cast<unsigned>( description.first );
+            const auto end = static_cast<unsigned>( description.end );
+            if( action < first || action >= end || !library.banks[i] ) {
+                continue;
+            }
+            const auto &bank = *library.banks[i];
+            const auto frame = lookup( bank.clips[action - first], layer.time );
+            const bool upper_body = fp3d_player_model::activity_clips[action].mask ==
+                                    fp3d_player_model::activity_mask::upper_body;
+            for( std::size_t slot = 0; slot < bank.nodes.size(); ++slot ) {
+                if( upper_body && !bank.upper_body[slot] ) {
+                    continue;
+                }
+                const auto node = bank.nodes[slot];
+                std::optional<vec3> translation;
+                if( node == bank.hips ) {
+                    translation = interpolate( frame.first.hips_translation, frame.second.hips_translation,
+                                               frame.fraction );
+                }
+                visit( node, interpolate_rotation( frame.first.rotations[slot], frame.second.rotations[slot],
+                                                   frame.fraction ), translation, layer.weight );
+            }
+            break;
+        }
+    }
+}
+
+void apply_activity_pose( instance &avatar, const retargeted_activities &library,
+                          const activity_layers &layers )
+{
+    visit_activity_pose( library, layers, [&]( const std::uint32_t node, const vec4 &rotation,
+    const std::optional<vec3> &translation, const float weight ) {
+        auto &target = avatar.local_transform( node );
+        target.rotation = interpolate_rotation( target.rotation, rotation, weight );
+        if( translation ) {
+            target.translation = interpolate( target.translation, *translation, weight );
+        }
+    } );
 }
 } // namespace fp3d_vrm

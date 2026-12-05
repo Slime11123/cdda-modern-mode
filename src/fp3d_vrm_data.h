@@ -20,7 +20,7 @@ constexpr unsigned uv_sets = 4;
 constexpr unsigned joint_weights = 8;
 constexpr matrix4 identity_matrix{ 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
 
-enum class format_version : std::uint8_t { unknown, vrm0, vrm1 };
+enum class format_version : std::uint8_t { unknown, vrm0, vrm1, pmx20, pmx21 };
 enum class alpha_mode : std::uint8_t { opaque, mask, blend };
 enum class outline_mode : std::uint8_t { none, world, screen };
 
@@ -32,6 +32,9 @@ struct vertex {
     vec4 color{ 1, 1, 1, 1 };
     std::array<std::uint16_t, joint_weights> joints{};
     std::array<float, joint_weights> weights{};
+    std::uint32_t pmx_skin_mode = 0;
+    vec3 sdef_center{};
+    vec3 sdef_half_delta{};
 };
 
 struct morph_target {
@@ -40,10 +43,19 @@ struct morph_target {
     std::vector<vec3> tangents;
 };
 
+struct sparse_vertex_morph {
+    std::uint32_t vertex;
+    std::uint32_t weight;
+    vec3 position{};
+    vec2 uv{};
+    std::uint32_t uv_channel = 0;
+};
+
 struct primitive {
     std::vector<vertex> vertices;
     std::vector<std::uint32_t> indices;
     std::vector<morph_target> morphs;
+    std::vector<sparse_vertex_morph> sparse_morphs;
     std::optional<std::uint32_t> material;
     bool normals = false;
     bool tangents = false;
@@ -134,6 +146,8 @@ struct material {
     texture_binding metallic_roughness;
     texture_binding occlusion;
     std::optional<toon_material> toon;
+    bool pmx = false;
+    std::uint8_t sphere_mode = 0;
 };
 
 struct morph_bind {

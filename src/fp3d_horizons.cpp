@@ -13,6 +13,7 @@
 #include <map>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <sstream>
 #include <string_view>
 #include <thread>
@@ -54,6 +55,7 @@ int floor_div( int coordinate, int side )
 struct column {
     std::vector<patch> patches;
     unsigned loaded = 0;
+    bool overmap_present = false;
 };
 
 struct terrain_profile {
@@ -311,6 +313,7 @@ column extract( const tripoint_abs_omt &absolute, preview_cache &previews )
     const tripoint_om_omt pos( local, 0 );
     const oter_id id = om ? om->ter( pos ) : oter_id();
     const oter_t *terrain = id == oter_id() ? nullptr : &id.obj();
+    result.overmap_present = terrain != nullptr;
     const auto origin = project_to<coords::ms>( absolute );
     const auto special = om ? om->overmap_special_at( pos ) : std::nullopt;
     const source origin_type = special ? source::special : source::overmap;
@@ -461,6 +464,150 @@ column extract( const tripoint_abs_omt &absolute, preview_cache &previews )
     return result;
 }
 
+std::string read_world_file( const std::filesystem::path &path, std::uintmax_t limit )
+{
+    std::error_code err;
+    const auto size = std::filesystem::file_size( path, err );
+    if( err || size == 0 || size > limit ) {
+        return {};
+    }
+    std::ifstream in( path, std::ios::binary );
+    std::string bytes( size, '\0' );
+    if( !in.read( bytes.data(), bytes.size() ) ) {
+        return {};
+    }
+    return bytes;
+}
+
+// Each saved overmap is opened on the worker. The cache only retains ground
+// IDs for a few neighboring overmaps and never shares parsed game objects.
+struct saved_overmaps {
+    struct entry {
+        std::vector<std::string> tiles;
+        std::filesystem::file_time_type stamp;
+        unsigned used;
+    };
+    std::shared_ptr<const world_data> world;
+    std::map<point_abs_om, entry> maps;
+    unsigned clock = 0;
+
+    std::string_view ground( const std::shared_ptr<const world_data> &context,
+                             const tripoint_abs_omt &omt ) {
+        if( world != context ) {
+            maps.clear();
+            world = context;
+        }
+        point_abs_om position;
+        point_om_omt local;
+        std::tie( position, local ) = project_remain<coords::om>( omt.xy() );
+        const auto filename = overmapbuffer::terrain_filename( position );
+        const auto path = world->compressed ? world->root / "overmaps" / ( filename + ".zzip" ) :
+                          world->root / filename;
+        std::error_code error;
+        const auto stamp = std::filesystem::last_write_time( path, error );
+        if( error ) {
+            return {};
+        }
+        auto existing = maps.find( position );
+        if( existing == maps.end() || existing->second.stamp != stamp ) {
+            constexpr size_t limit = 24 * 1024 * 1024;
+            std::string bytes;
+            if( world->compressed ) {
+                try {
+                    const auto data = zzip::read_file( path, filename, world->root / "overmaps.dict", limit );
+                    if( !data.empty() ) {
+                        bytes.assign( reinterpret_cast<const char *>( data.data() ), data.size() );
+                    }
+                } catch( const std::exception & ) {
+                    // A corrupt or concurrently rewritten archive has no
+                    // usable snapshot this time. Retry on its next revision.
+                }
+            } else {
+                bytes = read_world_file( path, limit );
+            }
+            std::vector<std::string> tiles;
+            try {
+                if( !bytes.empty() ) {
+                    if( bytes.front() == '#' ) {
+                        const auto newline = bytes.find( '\n' );
+                        bytes.erase( 0, newline == std::string::npos ? bytes.size() : newline + 1 );
+                    }
+                    const auto data = json_loader::from_string( std::move( bytes ) ).get_object();
+                    data.allow_omitted_members();
+                    const auto layers = data.get_array( "layers" );
+                    if( layers.size() > OVERMAP_DEPTH ) {
+                        const JsonArray ground = layers.get_array( OVERMAP_DEPTH );
+                        tiles.reserve( OMAPX * OMAPY );
+                        for( const JsonValue part : ground ) {
+                            const JsonArray run = part;
+                            if( run.size() != 2 ) {
+                                break;
+                            }
+                            const int count = run.get_int( 1 );
+                            if( count <= 0 || static_cast<size_t>( count ) > OMAPX * OMAPY - tiles.size() ) {
+                                break;
+                            }
+                            tiles.insert( tiles.end(), count, run.get_string( 0 ) );
+                        }
+                    }
+                }
+            } catch( const std::exception & ) {
+                tiles.clear();
+            }
+            if( tiles.size() != OMAPX * OMAPY ) {
+                tiles.clear();
+            }
+            constexpr size_t max_overmaps = 4;
+            if( existing == maps.end() && maps.size() == max_overmaps ) {
+                const auto oldest = std::min_element( maps.begin(), maps.end(), []( const auto &a, const auto &b ) {
+                    return a.second.used < b.second.used;
+                } );
+                maps.erase( oldest );
+            }
+            existing = maps.insert_or_assign( position, entry{ std::move( tiles ), stamp, 0 } ).first;
+        }
+        existing->second.used = ++clock;
+        const auto &tiles = existing->second.tiles;
+        return tiles.empty() ? std::string_view{} : tiles[local.y() * OMAPX + local.x()];
+    }
+};
+
+void append_saved_overmap( column &result, const tripoint_abs_omt &omt, std::string_view id )
+{
+    if( id.empty() || id == "null" || id == "open_air" ) {
+        return;
+    }
+    const auto contains = [&]( std::string_view part ) {
+        return id.find( part ) != id.npos;
+    };
+    const bool water = contains( "river" ) || contains( "lake_surface" ) || contains( "ocean_surface" );
+    const bool wooded = contains( "forest" );
+    const bool sand = contains( "beach" );
+    const bool road = id.substr( 0, 5 ) == "road_" || id.substr( 0, 8 ) == "highway_";
+    const bool settlement = contains( "house" ) || contains( "office" ) || contains( "apartment" );
+    const auto base = project_to<coords::ms>( omt );
+    for( int y = 0; y < 2; ++y ) {
+        for( int x = 0; x < 2; ++x ) {
+            if( result.loaded & ( 1u << ( x + 2 * y ) ) ) {
+                continue;
+            }
+            const auto position = base + tripoint_rel_ms( x * SEEX, y * SEEY, 0 );
+            result.patches.push_back( { position, SEEX, SEEY, water ? surface::water_deep : surface::ground,
+                                        source::overmap, water ? "t_water_dp" : road ? "t_pavement" :
+                                        sand ? "t_sand" : wooded ? "t_dirt" : "t_grass", {}, 0 } );
+            if( wooded ) {
+                result.patches.push_back( { position, SEEX, SEEY, surface::canopy, source::overmap,
+                                            "$plant:t_tree", {}, 0 } );
+            }
+            if( settlement ) {
+                result.patches.push_back( { position + tripoint_rel_ms( 2, 2, 0 ), SEEX - 2, SEEY - 2,
+                                            surface::building, source::overmap, "t_brick_wall", "t_flat_roof",
+                                            fp3d_camera::floor_height * ( contains( "apartment" ) ? 3 : 1 ) } );
+            }
+        }
+    }
+}
+
 void append_saved( column &result, const tripoint_abs_omt &omt, const world_data &world )
 {
     if( world.root.empty() || result.loaded == 15u ) {
@@ -492,15 +639,7 @@ void append_saved( column &result, const tripoint_abs_omt &omt, const world_data
                     serialized.assign( reinterpret_cast<const char *>( bytes.data() ), bytes.size() );
                 }
             } else {
-                const auto path = directory / file;
-                const auto size = std::filesystem::file_size( path, err );
-                if( !err && size > 0 && size <= read_limit ) {
-                    std::ifstream in( path, std::ios::binary );
-                    serialized.resize( size );
-                    if( !in.read( serialized.data(), size ) ) {
-                        serialized.clear();
-                    }
-                }
+                serialized = read_world_file( directory / file, read_limit );
             }
             if( serialized.empty() ) {
                 continue;
@@ -700,7 +839,7 @@ void hide_interior_faces( region &area )
 }
 
 std::shared_ptr<const region> build( request input, int lod, const std::atomic_uint &generation,
-                                    unsigned ticket )
+                                    unsigned ticket, saved_overmaps &overmaps )
 {
     auto output = std::make_shared<region>();
     output->position = tripoint_abs_ms( input.id.first * region_side, input.id.second * region_side, 0 );
@@ -716,8 +855,12 @@ std::shared_ptr<const region> build( request input, int lod, const std::atomic_u
             return {};
         }
         auto &entry = input.columns[i];
-        append_saved( entry, tripoint_abs_omt( input.id.first * region_width + i % region_width,
-                                              input.id.second * region_width + i / region_width, 0 ), *input.world );
+        const tripoint_abs_omt omt( input.id.first * region_width + i % region_width,
+                                    input.id.second * region_width + i / region_width, 0 );
+        if( !entry.overmap_present && entry.loaded != 15u ) {
+            append_saved_overmap( entry, omt, overmaps.ground( input.world, omt ) );
+        }
+        append_saved( entry, omt, *input.world );
         for( const auto &part : entry.patches ) {
             hash( part.position.x() );
             hash( part.position.y() );
@@ -778,6 +921,7 @@ struct manager::state {
     struct entry {
         std::shared_ptr<const region> data;
         clock::time_point refresh{};
+        size_t bytes = 0;
     };
     std::map<key, entry> regions;
     std::optional<request> capture;
@@ -785,6 +929,11 @@ struct manager::state {
     std::vector<std::shared_ptr<const region>> visible;
     std::shared_ptr<const world_data> world;
     preview_cache previews;
+    size_t bytes = 0;
+    key camera_region{};
+    int previous_distance = 0;
+    std::set<key> deferred;
+    clock::time_point next_search{};
 };
 
 struct manager::scheduler {
@@ -799,19 +948,28 @@ struct manager::scheduler {
     std::optional<std::shared_ptr<const region>> completed;
     std::atomic_uint generation{ 0 };
     bool stopping = false;
+    bool purge_overmaps = false;
     std::thread worker;
 
     scheduler() : worker( [this]() {
+        saved_overmaps overmaps;
         for( ;; ) {
             std::unique_lock<std::mutex> lock( mutex );
-            wake.wait( lock, [&]() { return stopping || queued.has_value(); } );
+            wake.wait( lock, [&]() { return stopping || purge_overmaps || queued.has_value(); } );
             if( stopping ) {
                 return;
+            }
+            if( purge_overmaps ) {
+                overmaps = {};
+                purge_overmaps = false;
+            }
+            if( !queued ) {
+                continue;
             }
             job current = std::move( *queued );
             queued.reset();
             lock.unlock();
-            auto result = build( std::move( current.input ), current.lod, generation, current.ticket );
+            auto result = build( std::move( current.input ), current.lod, generation, current.ticket, overmaps );
             lock.lock();
             if( current.ticket == generation.load( std::memory_order_relaxed ) ) {
                 completed.emplace( std::move( result ) );
@@ -829,11 +987,15 @@ struct manager::scheduler {
         worker.join();
     }
 
-    void cancel() {
-        std::lock_guard<std::mutex> lock( mutex );
-        generation.fetch_add( 1, std::memory_order_relaxed );
-        queued.reset();
-        completed.reset();
+    void cancel( bool drop_world = false ) {
+        {
+            std::lock_guard<std::mutex> lock( mutex );
+            generation.fetch_add( 1, std::memory_order_relaxed );
+            queued.reset();
+            completed.reset();
+            purge_overmaps |= drop_world;
+        }
+        wake.notify_one();
     }
 
     void submit( request input, int lod ) {
@@ -856,7 +1018,7 @@ manager::~manager() = default;
 void manager::clear()
 {
     if( state_ ) {
-        scheduler_->cancel();
+        scheduler_->cancel( true );
     }
     state_.reset();
 }
@@ -871,6 +1033,8 @@ void manager::invalidate( const tripoint_abs_ms &position )
     if( const auto found = s.regions.find( id ); found != s.regions.end() ) {
         found->second.refresh = {};
     }
+    s.deferred.erase( id );
+    s.next_search = {};
     if( s.capture && s.capture->id == id ) {
         s.capture.reset();
     }
@@ -914,6 +1078,14 @@ bool manager::update( const tripoint_abs_ms &origin, float eye_x, float eye_y,
     const auto now = clock::now();
     const float east = origin.x() + eye_x;
     const float south = origin.y() + eye_y;
+    const key camera_region{ floor_div( static_cast<int>( std::floor( east ) ), region_side ),
+                             floor_div( static_cast<int>( std::floor( south ) ), region_side ) };
+    if( camera_region != s.camera_region || distance != s.previous_distance ) {
+        s.camera_region = camera_region;
+        s.previous_distance = distance;
+        s.deferred.clear();
+        s.next_search = {};
+    }
     const auto region_distance = [&]( const key &id ) {
         return std::hypot( std::max( 0.f, std::abs( ( id.first + .5f ) * region_side - east ) -
                                      region_side * .5f ),
@@ -934,10 +1106,42 @@ bool manager::update( const tripoint_abs_ms &origin, float eye_x, float eye_y,
                 auto &entry = s.regions[*s.pending];
                 if( !entry.data || entry.data->lod != ( *result )->lod ||
                     entry.data->version != ( *result )->version ) {
-                    entry.data = std::move( *result );
-                    updated = true;
+                    constexpr size_t memory_limit = 128 * 1024 * 1024;
+                    size_t bytes = sizeof( region ) + ( *result )->patches.capacity() * sizeof( patch );
+                    for( const auto &p : ( *result )->patches ) {
+                        bytes += p.material.capacity() + p.roof.capacity();
+                    }
+                    const float incoming_range = region_distance( *s.pending );
+                    while( s.bytes + bytes - entry.bytes > memory_limit ) {
+                        auto farthest = s.regions.end();
+                        float farthest_distance = incoming_range;
+                        for( auto it = s.regions.begin(); it != s.regions.end(); ++it ) {
+                            if( it->first != *s.pending && region_distance( it->first ) > farthest_distance ) {
+                                farthest = it;
+                                farthest_distance = region_distance( it->first );
+                            }
+                        }
+                        if( farthest == s.regions.end() ) {
+                            break;
+                        }
+                        s.deferred.insert( farthest->first );
+                        s.bytes -= farthest->second.bytes;
+                        s.regions.erase( farthest );
+                    }
+                    if( s.bytes + bytes - entry.bytes <= memory_limit ) {
+                        s.bytes += bytes;
+                        s.bytes -= entry.bytes;
+                        entry.bytes = bytes;
+                        entry.data = std::move( *result );
+                        updated = true;
+                    } else {
+                        s.deferred.insert( *s.pending );
+                    }
                 }
                 entry.refresh = now + std::chrono::seconds( 8 );
+                if( !entry.data ) {
+                    s.regions.erase( *s.pending );
+                }
             }
             s.pending.reset();
         }
@@ -945,7 +1149,7 @@ bool manager::update( const tripoint_abs_ms &origin, float eye_x, float eye_y,
     if( s.capture && region_distance( s.capture->id ) > distance ) {
         s.capture.reset();
     }
-    if( !s.capture && !s.pending ) {
+    if( !s.capture && !s.pending && now >= s.next_search ) {
         const float angle = yaw * 3.14159265358979323846f / 180.f;
         const float forward_x = -std::sin( angle );
         const float forward_y = -std::cos( angle );
@@ -956,7 +1160,7 @@ bool manager::update( const tripoint_abs_ms &origin, float eye_x, float eye_y,
                  x <= floor_div( static_cast<int>( std::ceil( east ) ) + distance, region_side ); ++x ) {
                 const key candidate{ x, y };
                 const float range = region_distance( candidate );
-                if( range > distance ) {
+                if( range > distance || s.deferred.count( candidate ) ) {
                     continue;
                 }
                 const auto existing = s.regions.find( candidate );
@@ -975,6 +1179,9 @@ bool manager::update( const tripoint_abs_ms &origin, float eye_x, float eye_y,
                     s.capture = request{ candidate, 0, {}, s.world, persistent };
                 }
             }
+        }
+        if( !s.capture ) {
+            s.next_search = now + std::chrono::milliseconds( 120 );
         }
     }
     if( s.capture ) {
@@ -1002,6 +1209,7 @@ bool manager::update( const tripoint_abs_ms &origin, float eye_x, float eye_y,
     while( next != s.regions.end() ) {
         const float range = region_distance( next->first );
         if( range > distance + region_side ) {
+            s.bytes -= next->second.bytes;
             next = s.regions.erase( next );
         } else {
             if( range <= distance ) {

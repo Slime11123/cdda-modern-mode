@@ -31,12 +31,13 @@ void main(uint3 thread : SV_DispatchThreadID) {
     if (thread.x >= vertex_count)
         return;
     uint index = first_vertex + thread.x;
-    uint source = index * 144;
+    uint source = index * 172;
     uint destination = index * 48;
     float3 position = asfloat(input_vertices.Load3(source));
     float3 normal = asfloat(input_vertices.Load3(source + 12));
     float4 color = use_vertex_color ? asfloat(input_vertices.Load4(source + 24)) : 1.0;
-    float2 uv = asfloat(input_vertices.Load2(source + 40 + 8 * uv_set));
+    float4 uv01 = asfloat(input_vertices.Load4(source + 40));
+    float4 uv23 = asfloat(input_vertices.Load4(source + 56));
     uint4 joints0 = joint_indices(input_vertices.Load2(source + 72));
     uint4 joints1 = joint_indices(input_vertices.Load2(source + 80));
     float4 weights0 = asfloat(input_vertices.Load4(source + 88));
@@ -44,7 +45,13 @@ void main(uint3 thread : SV_DispatchThreadID) {
     uint2 morph_range = input_vertices.Load2(source + 120);
     float4 tangent_input = asfloat(input_vertices.Load4(source + 128));
     float3 tangent = tangent_input.xyz;
-    deform_vrm_vertex(morph_range, joints0, joints1, weights0, weights1, position, normal, tangent);
+    uint skin_mode = input_vertices.Load(source + 144);
+    float3 sdef_center = asfloat(input_vertices.Load3(source + 148));
+    float3 sdef_delta = asfloat(input_vertices.Load3(source + 160));
+    deform_vrm_vertex(morph_range, joints0, joints1, weights0, weights1, position, normal, tangent,
+                      uv01, uv23, skin_mode, sdef_center, sdef_delta);
+    apply_soft_pose(skin_mode, position, normal);
+    float2 uv = uv_set == 0 ? uv01.xy : uv_set == 1 ? uv01.zw : uv_set == 2 ? uv23.xy : uv23.zw;
     position = rotate_vrm_yaw(position, body_heading.xy) * body_heading.z + origin_and_uv_rotation.xyz;
     normal = rotate_vrm_yaw(normal, body_heading.xy);
     float s, c;

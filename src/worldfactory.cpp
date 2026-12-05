@@ -483,6 +483,23 @@ WORLD *worldfactory::pick_world( bool show_prompt, bool empty_only )
         return get_world( world_names[0] );
     }
 
+#if defined(TILES) && defined(ENABLE_FP3D)
+    uilist dialog;
+    dialog.title = _( "Pick a world to enter game" );
+    for( size_t i = 0; i < world_names.size(); ++i ) {
+        dialog.entries.emplace_back( static_cast<int>( i ), true, MENU_AUTOASSIGN,
+                                     string_format( "%s (%zu)", world_names[i],
+                                             get_world( world_names[i] )->world_saves.size() ) );
+    }
+    dialog.entries.emplace_back( static_cast<int>( world_names.size() ), true, 'q',
+                                 _( "<- Back to Main Menu" ), c_yellow, c_yellow );
+    dialog.query();
+    if( dialog.ret < 0 || static_cast<size_t>( dialog.ret ) >= world_names.size() ) {
+        return nullptr;
+    }
+    return get_world( world_names[dialog.ret] );
+#endif
+
     const int iTooltipHeight = 3;
     int iContentHeight = 0;
     int iMinScreenWidth = 0;

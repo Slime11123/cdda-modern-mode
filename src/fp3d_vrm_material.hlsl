@@ -60,8 +60,13 @@ cbuffer Material : register(MATERIAL_REGISTER) {
     float4 outline_color_mix;
     float4 outline_mode_width_distance_pass;
     float4 uv_scroll_rotation_time;
-    float4 material_flags; // MToon, unlit, player heading cosine and sine.
+    float4 material_flags; // Shading model, unlit, heading cosine and sine.
     float4 display; // Model scale about the feet.
+    float4 base_add;
+    float4 pmx_sphere_multiply;
+    float4 pmx_sphere_add;
+    float4 pmx_toon_multiply;
+    float4 pmx_toon_add;
     TextureTransform texture_transform[9];
 };
 
@@ -106,9 +111,12 @@ float2 texture_uv(VertexOut v, int slot, float animation) {
 VertexOut main(float3 position : TEXCOORD0, float4 uv01 : TEXCOORD1, float4 color : TEXCOORD2,
                float4 offset : TEXCOORD3, float4 uv23 : TEXCOORD4, float3 normal : TEXCOORD5,
                uint4 joints0 : TEXCOORD6, uint4 joints1 : TEXCOORD7,
-               float4 weights0 : TEXCOORD8, float4 weights1 : TEXCOORD9, uint2 morph_range : TEXCOORD10) {
+               float4 weights0 : TEXCOORD8, float4 weights1 : TEXCOORD9, uint2 morph_range : TEXCOORD10,
+               uint skin_mode : TEXCOORD11, float3 sdef_center : TEXCOORD12, float3 sdef_delta : TEXCOORD13) {
     float3 unused_tangent = 0.0;
-    deform_vrm_vertex(morph_range, joints0, joints1, weights0, weights1, position, normal, unused_tangent);
+    deform_vrm_vertex(morph_range, joints0, joints1, weights0, weights1, position, normal, unused_tangent,
+                      uv01, uv23, skin_mode, sdef_center, sdef_delta);
+    apply_soft_pose(skin_mode, position, normal);
     VertexOut v;
     v.world = rotate_vrm_yaw(position, material_flags.zw) * display.x + offset.xyz + direct_and_translation.yzw;
     v.clip = mul(clip_from_world, float4(v.world, 1.0));
@@ -154,7 +162,7 @@ void main(VertexOut v) {
         float animation = uv_scroll_rotation_time.w;
         if (animation != 0.0)
             animation *= animation_mask.Sample(animation_sampler, texture_uv(v, animation_slot, 0.0)).b;
-        float alpha = base_factor.a * base_image.Sample(base_sampler, texture_uv(v, base_slot, animation)).a;
+        float alpha = base_factor.a * base_image.Sample(base_sampler, texture_uv(v, base_slot, animation)).a + base_add.a;
         if (material_flags.x == 0.0)
             alpha *= v.color.a;
         clip(alpha - (alpha_mode == 1.0 ? rim_power_lift_cutoff_alpha.z : 0.5));
@@ -201,7 +209,8 @@ float4 main(VertexOut v, bool front_face : SV_IsFrontFace) : SV_Target0 {
         animation *= animation_mask.Sample(animation_sampler, texture_uv(v, animation_slot, 0.0)).b;
     float4 texel = base_image.Sample(base_sampler, texture_uv(v, base_slot, animation));
     bool toon = material_flags.x != 0.0;
-    float4 base = float4(srgb_to_linear(texel.rgb), texel.a) * base_factor;
+    float4 base = float4(srgb_to_linear(texel.rgb), texel.a) * base_factor + base_add;
+    base.a = saturate(base.a);
     if (!toon)
         base *= v.color;
     float alpha_mode = rim_power_lift_cutoff_alpha.w;
@@ -217,7 +226,23 @@ float4 main(VertexOut v, bool front_face : SV_IsFrontFace) : SV_Target0 {
     float direct_light = v.direct * (1.0 - occlusion);
     float3 local = local_eye_and_count.w > 0.0 ? local_lighting(v.world, normal) : 0.0;
     float3 lit = base.rgb;
-    if (toon) {
+    if (material_flags.x >= 2.0) {
+        float ramp_y = 1.0 - saturate(0.5 + 0.5 * dot(normal, sun));
+        float3 ramp = texture_transform[shade_slot].rotation_coord_strength_enabled.w > 0.0
+                      ? srgb_to_linear(shade_image.Sample(shade_sampler, float2(0.5, ramp_y)).rgb)
+                      : lerp(1.0, shade_factor_shift.rgb, smoothstep(0.45, 0.60, ramp_y));
+        ramp = max(0.0, ramp * pmx_toon_multiply.rgb + pmx_toon_add.rgb);
+        lit = base.rgb * (0.55 * v.light.w + ramp * (0.72 * direct_light + 0.8 * local));
+        if (outline) {
+            lit = outline_color_mix.rgb * lerp(1.0, lit, outline_color_mix.w);
+        } else if (material_flags.x > 2.0) {
+            float2 screen_uv = float2(dot(normal, v.right), -dot(normal, v.up)) * 0.5 + 0.5;
+            float2 sphere_uv = material_flags.x == 5.0 ? texture_uv(v, matcap_slot, animation) : screen_uv;
+            float3 sphere = srgb_to_linear(matcap_image.Sample(matcap_sampler, sphere_uv).rgb);
+            sphere = sphere * pmx_sphere_multiply.rgb + pmx_sphere_add.rgb;
+            lit = material_flags.x == 4.0 ? lit + sphere : lit * sphere;
+        }
+    } else if (toon) {
         float shift_sample = shift_image.Sample(shift_sampler, texture_uv(v, shift_slot, animation)).r;
         float shift = shade_factor_shift.w + shift_sample * texture_transform[shift_slot].rotation_coord_strength_enabled.z;
         float feather = max(1.0 - emission_factor_toony.w, 0.0001);

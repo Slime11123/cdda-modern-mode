@@ -11,6 +11,7 @@
 #include "type_id.h"
 class avatar;
 class map;
+class vehicle;
 namespace fp3d_targeting
 {
 struct target;
@@ -19,21 +20,22 @@ namespace fp3d_hud
 {
 struct panel_setting {
     const char *option;
+    const char *visibility_option;
     const char *label;
 };
 inline constexpr std::array<panel_setting, 12> panel_settings = {{
-        { "FP3D_HUD_MAP_SCALE", "小地图" },
-        { "FP3D_HUD_BODY_SCALE", "身体血量" },
-        { "FP3D_HUD_EFFECTS_SCALE", "状态效果" },
-        { "FP3D_HUD_COMPASS_SCALE", "指南针" },
-        { "FP3D_HUD_TIME_SCALE", "时间与温度" },
-        { "FP3D_HUD_MISSION_SCALE", "任务目标" },
-        { "FP3D_HUD_STATUS_SCALE", "生存状态" },
-        { "FP3D_HUD_LOG_SCALE", "消息日志" },
-        { "FP3D_HUD_HOTBAR_SCALE", "快捷栏" },
-        { "FP3D_HUD_TARGET_SCALE", "观察信息" },
-        { "FP3D_HUD_ACTIVITY_SCALE", "行动进度" },
-        { "FP3D_HUD_VEHICLE_SCALE", "驾驶信息" }
+        { "FP3D_HUD_MAP_SCALE", "FP3D_HUD_MAP_VISIBLE", "小地图" },
+        { "FP3D_HUD_BODY_SCALE", "FP3D_HUD_BODY_VISIBLE", "身体血量" },
+        { "FP3D_HUD_EFFECTS_SCALE", "FP3D_HUD_EFFECTS_VISIBLE", "状态效果" },
+        { "FP3D_HUD_COMPASS_SCALE", "FP3D_HUD_COMPASS_VISIBLE", "指南针" },
+        { "FP3D_HUD_TIME_SCALE", "FP3D_HUD_TIME_VISIBLE", "时间与温度" },
+        { "FP3D_HUD_MISSION_SCALE", "FP3D_HUD_MISSION_VISIBLE", "任务目标" },
+        { "FP3D_HUD_STATUS_SCALE", "FP3D_HUD_STATUS_VISIBLE", "生存状态" },
+        { "FP3D_HUD_LOG_SCALE", "FP3D_HUD_LOG_VISIBLE", "消息日志" },
+        { "FP3D_HUD_HOTBAR_SCALE", "FP3D_HUD_HOTBAR_VISIBLE", "快捷栏" },
+        { "FP3D_HUD_TARGET_SCALE", "FP3D_HUD_TARGET_VISIBLE", "观察信息" },
+        { "FP3D_HUD_ACTIVITY_SCALE", "FP3D_HUD_ACTIVITY_VISIBLE", "行动进度" },
+        { "FP3D_HUD_VEHICLE_SCALE", "FP3D_HUD_VEHICLE_VISIBLE", "驾驶信息" }
     }};
 enum class command { cancel_activity, vehicle_control, vehicle_devices, stop_waiting, wait, wait_five, sleep };
 bool is_waiting( const avatar &you );
@@ -54,6 +56,7 @@ struct vehicle_view {
     bool controlling = false;
 };
 std::optional<vehicle_view> vehicle_status( const avatar &you, map &here );
+vehicle_view vehicle_status( const avatar &you, map &here, const vehicle &car );
 struct data {
     struct message_entry {
         std::string text;

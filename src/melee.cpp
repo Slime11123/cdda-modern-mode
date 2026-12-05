@@ -82,6 +82,11 @@
 #include "weakpoint.h"
 #include "weighted_list.h"
 
+#if defined(TILES) && defined(ENABLE_FP3D)
+#include "cata_scope_helpers.h"
+#include "fp3d_compositor.h"
+#include "fp3d_player_actions.h"
+#endif
 static const anatomy_id anatomy_human_anatomy( "human_anatomy" );
 
 static const bionic_id bio_cqb( "bio_cqb" );
@@ -581,6 +586,14 @@ bool Character::melee_attack_abstract( Creature &t, bool allow_special,
                                        bool allow_unarmed, int forced_movecost )
 {
     map &here = get_map();
+#if defined(TILES) && defined(ENABLE_FP3D)
+    // A wide attack may invoke this function again for secondary targets.
+    static thread_local unsigned avatar_swing_depth = 0;
+    restore_on_out_of_scope restore_swing_depth( avatar_swing_depth );
+    if( is_avatar() ) {
+        ++avatar_swing_depth;
+    }
+#endif
 
     if( !enough_working_legs() ) {
         if( !movement_mode_is( move_mode_prone ) ) {
@@ -656,6 +669,11 @@ bool Character::melee_attack_abstract( Creature &t, bool allow_special,
 
     const bool hits = hit_spread >= 0;
 
+#if defined(TILES) && defined(ENABLE_FP3D)
+    if( is_avatar() && avatar_swing_depth == 1 ) {
+        fp3d_compositor::player_activity_started( fp3d_player_model::activity_action::melee, t.pos_abs() );
+    }
+#endif
     if( monster *m = t.as_monster() ) {
         cata::event e = cata::event::make<event_type::character_melee_attacks_monster>( getID(),
                         cur_weap.typeId(), hits, m->type->id );
@@ -1052,6 +1070,12 @@ void Character::reach_attack( const tripoint_bub_ms &p, int forced_movecost )
             here.bash( path_point, get_arm_str() + weapon.damage_melee( damage_bash ) );
             handle_melee_wear( get_wielded_item() );
             mod_moves( forced_movecost >= 0 ? -forced_movecost : -move_cost );
+#if defined(TILES) && defined(ENABLE_FP3D)
+            if( is_avatar() ) {
+                fp3d_compositor::player_activity_started( fp3d_player_model::activity_action::melee,
+                        here.get_abs( path_point ) );
+            }
+#endif
             return;
         }
     }
@@ -1067,6 +1091,12 @@ void Character::reach_attack( const tripoint_bub_ms &p, int forced_movecost )
         }
 
         mod_moves( forced_movecost >= 0 ? -forced_movecost : -move_cost );
+#if defined(TILES) && defined(ENABLE_FP3D)
+        if( is_avatar() ) {
+            fp3d_compositor::player_activity_started( fp3d_player_model::activity_action::melee,
+                    here.get_abs( p ) );
+        }
+#endif
         return;
     }
 

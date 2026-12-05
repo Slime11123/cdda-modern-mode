@@ -18,6 +18,7 @@
 #include "fp3d_entry.h"
 #include "fp3d_vrm_catalog.h"
 #include "modern_2d_camera.h"
+void draw_native_menu_combat_effects();
 #endif
 
 #include <algorithm>
@@ -188,12 +189,28 @@ static SDL_Texture_Ptr display_buffer;
 static bool main_menu_demo_active = false;
 static std::weak_ptr<void> title_button_window;
 static std::vector<fp3d_menu::title_button> title_buttons;
+static int title_sidebar_cells = 0;
+static SDL_Rect title_link_cells{};
+static SDL_FRect title_link_bounds{};
+static bool title_link_input = false;
+static bool title_link_pressed = false;
+
+void fp3d_menu::set_title_link( int x, int y, int width )
+{
+    title_link_cells = { x, y, width, 1 };
+}
+
+void fp3d_menu::set_title_link_input( bool enabled )
+{
+    title_link_input = enabled;
+}
 
 void fp3d_menu::set_title_buttons( const catacurses::window &w,
-                                   std::vector<title_button> buttons )
+                                   std::vector<title_button> buttons, int sidebar_cells )
 {
     title_button_window = w.weak_ptr();
     title_buttons = std::move( buttons );
+    title_sidebar_cells = sidebar_cells;
 }
 static bool menu_atlas_preloading = false;
 static bool menu_atlas_needs_game_reload = false;
@@ -214,6 +231,10 @@ void set_main_menu_demo_active( bool active )
 {
     // Only controls the UI backdrop. The sandbox worker owns world state.
     main_menu_demo_active = active;
+    if( !active ) {
+        title_link_pressed = false;
+        title_link_bounds = {};
+    }
     menu_demo_terrain_updated = false;
     if( display_buffer ) {
         SDL_SetTextureBlendMode( display_buffer.get(), active ?
@@ -729,6 +750,31 @@ void refresh_display()
     RenderCopy( renderer, display_buffer, NULL, &dstrect );
 #else
     RenderCopy( renderer, display_buffer, nullptr, nullptr );
+#endif
+#if defined(ENABLE_FP3D) && !defined(__ANDROID__)
+    // Convert the text's texture-pixel bounds through the actual presentation
+    // viewport, including SDL logical presentation and window DPI scaling.
+    title_link_bounds = {};
+    if( main_menu_demo_active && !title_button_window.expired() &&
+        title_link_cells.w > 0 && display_buffer ) {
+        SDL_Rect viewport{};
+        int bw = 0;
+        int bh = 0;
+        QueryTexturePixels( display_buffer.get(), nullptr, nullptr, &bw, &bh );
+        if( bw > 0 && bh > 0 && SDL_GetRenderViewport( renderer.get(), &viewport ) ) {
+            const float sx = static_cast<float>( viewport.w ) / bw;
+            const float sy = static_cast<float>( viewport.h ) / bh;
+            float x1, y1, x2, y2;
+            if( SDL_RenderCoordinatesToWindow( renderer.get(),
+                    title_link_cells.x * fontwidth * sx, title_link_cells.y * fontheight * sy,
+                    &x1, &y1 ) &&
+                SDL_RenderCoordinatesToWindow( renderer.get(),
+                    ( title_link_cells.x + title_link_cells.w ) * fontwidth * sx,
+                    ( title_link_cells.y + title_link_cells.h ) * fontheight * sy, &x2, &y2 ) ) {
+                title_link_bounds = { x1, y1, x2 - x1, y2 - y1 };
+            }
+        }
+    }
 #endif
 
 #if defined(__ANDROID__)
@@ -1438,217 +1484,229 @@ static void draw_fp3d_hud()
     const point map_size = panel_size( mini, mini, "FP3D_HUD_MAP_SCALE" );
     const SDL_Rect map_dest{ area[0] + pad, top, map_size.x, map_size.y };
     SDL_Rect map_box{ area[0] + pad, top, mini, mini };
-    begin_panel( map_box, map_dest );
-    SDL_SetRenderDrawColor( renderer.get(), 8, 12, 16, 205 );
-    RenderFillRectPixels( renderer.get(), &map_box );
-    SDL_SetRenderDrawColor( renderer.get(), 255, 220, 80, 235 );
-    RenderRectPixels( renderer.get(), &map_box );
-    if( tilecontext && g ) {
-        // QA: the minimap re-renders native tiles into the display buffer every
-        // frame; keep it separately measurable from the rest of the panels.
-        const Uint64 fp3d_minimap_started = SDL_GetPerformanceCounter();
-        // The minimap may render a smaller clipped texture when scale-to-fit is disabled.
-        // Clear the whole source area first so uncovered pixels do not copy the 3D scene.
-        SDL_SetRenderTarget( renderer.get(), display_buffer.get() );
-        SDL_SetRenderDrawColor( renderer.get(), 0, 0, 0, 255 );
+    if( get_option<bool>( "FP3D_HUD_MAP_VISIBLE" ) ) {
+        begin_panel( map_box, map_dest );
+        SDL_SetRenderDrawColor( renderer.get(), 8, 12, 16, 205 );
         RenderFillRectPixels( renderer.get(), &map_box );
-        // Native minimap drawing selects its own cache targets and then the
-        // display buffer; selecting the HUD target here would submit no drawing.
-        tilecontext->draw_minimap( point( map_box.x, map_box.y ),
-                                   tripoint_bub_ms( get_avatar().pos_bub( get_map() ).xy(), g->ter_view_p.z() ),
-                                   map_box.w, map_box.h );
-        // The vanilla minimap restores the game display buffer as its render target.
-        // HUD drawing runs after the buffer has already been copied to the window.
-        SDL_SetRenderTarget( renderer.get(), panel_scaled ? panel_layer.get() : hud_target );
-        SDL_SetRenderClipRect( renderer.get(), &map_box );
-        if( display_buffer ) {
-            RenderTexturePixels( renderer.get(), display_buffer.get(), &map_box, &map_box );
-        }
         SDL_SetRenderDrawColor( renderer.get(), 255, 220, 80, 235 );
         RenderRectPixels( renderer.get(), &map_box );
-        fp3d_regression::stage_sample( "hud_minimap",
-                                       ( SDL_GetPerformanceCounter() - fp3d_minimap_started ) * 1000.0 /
-                                       SDL_GetPerformanceFrequency() );
-    }
+        if( tilecontext && g ) {
+            // QA: the minimap re-renders native tiles into the display buffer every
+            // frame; keep it separately measurable from the rest of the panels.
+            const Uint64 fp3d_minimap_started = SDL_GetPerformanceCounter();
+            // The minimap may render a smaller clipped texture when scale-to-fit is disabled.
+            // Clear the whole source area first so uncovered pixels do not copy the 3D scene.
+            SDL_SetRenderTarget( renderer.get(), display_buffer.get() );
+            SDL_SetRenderDrawColor( renderer.get(), 0, 0, 0, 255 );
+            RenderFillRectPixels( renderer.get(), &map_box );
+            // Native minimap drawing selects its own cache targets and then the
+            // display buffer; selecting the HUD target here would submit no drawing.
+            tilecontext->draw_minimap( point( map_box.x, map_box.y ),
+                                       tripoint_bub_ms( get_avatar().pos_bub( get_map() ).xy(), g->ter_view_p.z() ),
+                                       map_box.w, map_box.h );
+            // The vanilla minimap restores the game display buffer as its render target.
+            // HUD drawing runs after the buffer has already been copied to the window.
+            SDL_SetRenderTarget( renderer.get(), panel_scaled ? panel_layer.get() : hud_target );
+            SDL_SetRenderClipRect( renderer.get(), &map_box );
+            if( display_buffer ) {
+                RenderTexturePixels( renderer.get(), display_buffer.get(), &map_box, &map_box );
+            }
+            SDL_SetRenderDrawColor( renderer.get(), 255, 220, 80, 235 );
+            RenderRectPixels( renderer.get(), &map_box );
+            fp3d_regression::stage_sample( "hud_minimap",
+                                           ( SDL_GetPerformanceCounter() - fp3d_minimap_started ) * 1000.0 /
+                                           SDL_GetPerformanceFrequency() );
+        }
 
-    end_panel( map_dest );
+        end_panel( map_dest );
+    }
     const int body_y = map_box.y + map_box.h + pad;
     const SDL_Rect body_box{ map_box.x, body_y, mini, health_height };
     const point body_size = panel_size( mini, health_height, "FP3D_HUD_BODY_SCALE" );
     const SDL_Rect body_dest{ map_dest.x, map_dest.y + map_dest.h + pad, body_size.x, body_size.y };
-    begin_panel( body_box, body_dest );
-    draw_fp3d_body_health( hud, body_box, pad );
-    end_panel( body_dest );
+    if( get_option<bool>( "FP3D_HUD_BODY_VISIBLE" ) ) {
+        begin_panel( body_box, body_dest );
+        draw_fp3d_body_health( hud, body_box, pad );
+        end_panel( body_dest );
+    }
     const SDL_Rect effects_box{ map_box.x, body_y + health_height, mini,
                                std::max( effect_row_height, effect_height ) };
     const point effects_size = panel_size( effects_box.w, effects_box.h, "FP3D_HUD_EFFECTS_SCALE" );
     const SDL_Rect effects_dest{ body_dest.x, body_dest.y + body_dest.h, effects_size.x, effects_size.y };
-    begin_panel( effects_box, effects_dest );
-    // Actual player effects, vertical below the body-health silhouette.
-    // Missing artwork from the selected pack is simply skipped.
-    int effect_y = body_y + health_height;
-    for( const auto &effect : hud.effect_icons ) {
-        if( effect_y + effect_row_height > status_y - pad ) {
-            break;
+    if( get_option<bool>( "FP3D_HUD_EFFECTS_VISIBLE" ) ) {
+        begin_panel( effects_box, effects_dest );
+        // Actual player effects, vertical below the body-health silhouette.
+        // Missing artwork from the selected pack is simply skipped.
+        int effect_y = body_y + health_height;
+        for( const auto &effect : hud.effect_icons ) {
+            if( effect_y + effect_row_height > status_y - pad ) {
+                break;
+            }
+            auto icon = effect_icons.find( effect.tile_id );
+            if( icon == effect_icons.end() ) {
+                icon = effect_icons.emplace( effect.tile_id,
+                                            fp3d_materials::tileset_icon( effect.tile_id ) ).first;
+            }
+            if( !icon->second ) {
+                continue;
+            }
+            const int size = std::min( 22, effect_row_height - 2 );
+            const SDL_Rect dest{ map_box.x + pad, effect_y, size, size };
+            RenderTexturePixels( renderer.get(), icon->second.get(), nullptr, &dest );
+            const int available = std::max( 0, mini - size - 3 * pad );
+            if( available >= font->width ) {
+                draw_string( *font, renderer, geometry,
+                             utf8_truncate( effect.label, available / font->width ),
+                             point( dest.x + size + pad, effect_y ), fp3d_ui_white );
+            }
+            effect_y += effect_row_height;
         }
-        auto icon = effect_icons.find( effect.tile_id );
-        if( icon == effect_icons.end() ) {
-            icon = effect_icons.emplace( effect.tile_id,
-                                        fp3d_materials::tileset_icon( effect.tile_id ) ).first;
-        }
-        if( !icon->second ) {
-            continue;
-        }
-        const int size = std::min( 22, effect_row_height - 2 );
-        const SDL_Rect dest{ map_box.x + pad, effect_y, size, size };
-        RenderTexturePixels( renderer.get(), icon->second.get(), nullptr, &dest );
-        const int available = std::max( 0, mini - size - 3 * pad );
-        if( available >= font->width ) {
-            draw_string( *font, renderer, geometry,
-                         utf8_truncate( effect.label, available / font->width ),
-                         point( dest.x + size + pad, effect_y ), fp3d_ui_white );
-        }
-        effect_y += effect_row_height;
-    }
 
-    end_panel( effects_dest );
+        end_panel( effects_dest );
+    }
     const int compass_width = std::min( area[2] - 2 * pad, 34 * font->width );
     const int compass_x = area[0] + ( area[2] - compass_width ) / 2;
     SDL_Rect compass_box{ compass_x, top, compass_width, font->height * 3 + 2 * pad };
     const point compass_size = panel_size( compass_box.w, compass_box.h, "FP3D_HUD_COMPASS_SCALE" );
     const SDL_Rect compass_dest{ area[0] + ( area[2] - compass_size.x ) / 2, top,
                                 compass_size.x, compass_size.y };
-    begin_panel( compass_box, compass_dest );
-    SDL_SetRenderDrawColor( renderer.get(), 8, 12, 16, 175 );
-    RenderFillRectPixels( renderer.get(), &compass_box );
-    SDL_SetRenderDrawColor( renderer.get(), 255, 220, 80, 235 );
-    RenderRectPixels( renderer.get(), &compass_box );
-    const float heading = std::fmod( fp3d_compositor::heading() + 360.0f, 360.0f );
-    const int tick = static_cast<int>( std::round( heading / 45.0f ) ) % 8;
-    const char *directions[] = { "N", "NE", "E", "SE", "S", "SW", "W", "NW" };
-    const std::string compass = std::string( directions[tick] ) + "  " +
-                                std::to_string( static_cast<int>( heading ) ) + " deg";
-    draw_string( *font, renderer, geometry, compass, point( compass_x + pad, top + pad ), fp3d_ui_yellow );
-    for( int bearing = 0; bearing < 360; bearing += 15 ) {
-        const float delta = std::remainder( static_cast<float>( bearing ) - heading, 360.0f );
-        if( std::abs( delta ) > 42.0f ) {
-            continue;
-        }
-        const int x = compass_x + compass_width / 2 + static_cast<int>( delta / 84.0f * compass_width );
-        const int y0 = top + font->height + pad;
-        const int y1 = y0 + ( bearing % 45 == 0 ? pad : std::max( 2, pad / 2 ) );
-        SDL_SetRenderDrawColor( renderer.get(), 255, 235, 120, 235 );
-        SDL_RenderLine( renderer.get(), x, y0, x, y1 );
-        if( bearing % 45 == 0 ) {
-            const std::string direction = directions[( bearing / 45 ) % 8];
-            const int direction_width = utf8_width( direction ) * font->width;
-            const int label_margin = std::max( pad, font->width / 2 );
-            const int direction_x = std::clamp( x - direction_width / 2, compass_x + label_margin,
-                                                compass_x + compass_width - label_margin - direction_width );
-            draw_string( *font, renderer, geometry, direction,
-                         point( direction_x, y1 ), fp3d_ui_white );
-        }
-    }
-    SDL_SetRenderDrawColor( renderer.get(), 255, 220, 80, 255 );
-    SDL_RenderLine( renderer.get(), compass_x + compass_width / 2, top + font->height + pad,
-                        compass_x + compass_width / 2, top + compass_box.h - 2 );
-    // Colored X symbols show the bearings of saved overmap notes. A marker
-    // outside the visible 84-degree compass arc stays pinned at the relevant edge.
-    // The nearest six markers are shown to prevent a crowded compass.
-    for( const auto &marker : hud.map_markers ) {
-        const float delta = std::remainder( marker.heading - heading, 360.0f );
-        const float clipped_delta = std::clamp( delta, -41.0f, 41.0f );
-        const int marker_x = compass_x + compass_width / 2 +
-                             static_cast<int>( clipped_delta / 84.0f * compass_width );
-        const int marker_y = top + compass_box.h - pad - 6;
-        const int arm = std::max( 3, pad / 2 );
-        SDL_SetRenderDrawColor( renderer.get(), 5, 5, 5, 255 );
-        for( int extra = -1; extra <= 1; ++extra ) {
-            SDL_RenderLine( renderer.get(), marker_x - arm, marker_y - arm + extra,
-                                marker_x + arm, marker_y + arm + extra );
-            SDL_RenderLine( renderer.get(), marker_x - arm, marker_y + arm + extra,
-                                marker_x + arm, marker_y - arm + extra );
-        }
-        SDL_SetRenderDrawColor( renderer.get(), marker.red, marker.green, marker.blue, 255 );
-        SDL_RenderLine( renderer.get(), marker_x - arm, marker_y - arm,
-                            marker_x + arm, marker_y + arm );
-        SDL_RenderLine( renderer.get(), marker_x - arm, marker_y + arm,
-                            marker_x + arm, marker_y - arm );
-    }
-
-    end_panel( compass_dest );
-    begin_panel( SDL_Rect{ hotbar_x, hotbar_y, hotbar_total_width, slot_size }, hotbar_dest );
-    // Index -1 is display-only. It is not a ninth assignable shortcut.
-    for( int i = -1; i < 8; ++i ) {
-        const bool held = i == -1;
-        SDL_Rect slot{ hotbar_x + ( held ? 0 : slot_size + held_gap + i * ( slot_size + slot_gap ) ),
-                       hotbar_y, slot_size, slot_size };
-        const bool active_slot = !held && i == hud.active_slot;
-        SDL_SetRenderDrawColor( renderer.get(), active_slot ? 92 : 18, active_slot ? 82 : 22,
-                                active_slot ? 12 : 26, 220 );
-        RenderFillRectPixels( renderer.get(), &slot );
+    if( get_option<bool>( "FP3D_HUD_COMPASS_VISIBLE" ) ) {
+        begin_panel( compass_box, compass_dest );
+        SDL_SetRenderDrawColor( renderer.get(), 8, 12, 16, 175 );
+        RenderFillRectPixels( renderer.get(), &compass_box );
         SDL_SetRenderDrawColor( renderer.get(), 255, 220, 80, 235 );
-        RenderRectPixels( renderer.get(), &slot );
-        if( held || i < static_cast<int>( hud.hotbar_icons.size() ) ) {
-            const auto &item = held ? hud.held_item_icon : hud.hotbar_icons[i];
-            if( !item.id.empty() ) {
-                const std::string key = item.id + "\n" + item.variant;
-                auto icon = hotbar_icons.find( key );
-                if( icon == hotbar_icons.end() ) {
-                    fp3d_snapshot::sprite image;
-                    image.kind = fp3d_snapshot::sprite_kind::held_item;
-                    image.id = item.id;
-                    image.variant = item.variant;
-                    icon = hotbar_icons.emplace( key, fp3d_materials::item_icon( image ) ).first;
-                }
-                if( icon->second ) {
-                    const int icon_size = std::min( slot.w - 2 * pad, slot.h - 2 * pad );
-                    const SDL_Rect destination{ slot.x + ( slot.w - icon_size ) / 2,
-                                                slot.y + ( slot.h - icon_size ) / 2, icon_size, icon_size };
-                    RenderTexturePixels( renderer.get(), icon->second.get(), nullptr, &destination );
-                }
+        RenderRectPixels( renderer.get(), &compass_box );
+        const float heading = std::fmod( fp3d_compositor::heading() + 360.0f, 360.0f );
+        const int tick = static_cast<int>( std::round( heading / 45.0f ) ) % 8;
+        const char *directions[] = { "N", "NE", "E", "SE", "S", "SW", "W", "NW" };
+        const std::string compass = std::string( directions[tick] ) + "  " +
+                                    std::to_string( static_cast<int>( heading ) ) + " deg";
+        draw_string( *font, renderer, geometry, compass, point( compass_x + pad, top + pad ), fp3d_ui_yellow );
+        for( int bearing = 0; bearing < 360; bearing += 15 ) {
+            const float delta = std::remainder( static_cast<float>( bearing ) - heading, 360.0f );
+            if( std::abs( delta ) > 42.0f ) {
+                continue;
             }
-            if( !held ) {
-                draw_string( *font, renderer, geometry, std::to_string( i + 1 ),
-                             point( slot.x + pad / 2, slot.y + pad / 2 ), fp3d_ui_yellow );
+            const int x = compass_x + compass_width / 2 + static_cast<int>( delta / 84.0f * compass_width );
+            const int y0 = top + font->height + pad;
+            const int y1 = y0 + ( bearing % 45 == 0 ? pad : std::max( 2, pad / 2 ) );
+            SDL_SetRenderDrawColor( renderer.get(), 255, 235, 120, 235 );
+            SDL_RenderLine( renderer.get(), x, y0, x, y1 );
+            if( bearing % 45 == 0 ) {
+                const std::string direction = directions[( bearing / 45 ) % 8];
+                const int direction_width = utf8_width( direction ) * font->width;
+                const int label_margin = std::max( pad, font->width / 2 );
+                const int direction_x = std::clamp( x - direction_width / 2, compass_x + label_margin,
+                                                    compass_x + compass_width - label_margin - direction_width );
+                draw_string( *font, renderer, geometry, direction,
+                             point( direction_x, y1 ), fp3d_ui_white );
             }
         }
-    }
+        SDL_SetRenderDrawColor( renderer.get(), 255, 220, 80, 255 );
+        SDL_RenderLine( renderer.get(), compass_x + compass_width / 2, top + font->height + pad,
+                            compass_x + compass_width / 2, top + compass_box.h - 2 );
+        // Colored X symbols show the bearings of saved overmap notes. A marker
+        // outside the visible 84-degree compass arc stays pinned at the relevant edge.
+        // The nearest six markers are shown to prevent a crowded compass.
+        for( const auto &marker : hud.map_markers ) {
+            const float delta = std::remainder( marker.heading - heading, 360.0f );
+            const float clipped_delta = std::clamp( delta, -41.0f, 41.0f );
+            const int marker_x = compass_x + compass_width / 2 +
+                                 static_cast<int>( clipped_delta / 84.0f * compass_width );
+            const int marker_y = top + compass_box.h - pad - 6;
+            const int arm = std::max( 3, pad / 2 );
+            SDL_SetRenderDrawColor( renderer.get(), 5, 5, 5, 255 );
+            for( int extra = -1; extra <= 1; ++extra ) {
+                SDL_RenderLine( renderer.get(), marker_x - arm, marker_y - arm + extra,
+                                    marker_x + arm, marker_y + arm + extra );
+                SDL_RenderLine( renderer.get(), marker_x - arm, marker_y + arm + extra,
+                                    marker_x + arm, marker_y - arm + extra );
+            }
+            SDL_SetRenderDrawColor( renderer.get(), marker.red, marker.green, marker.blue, 255 );
+            SDL_RenderLine( renderer.get(), marker_x - arm, marker_y - arm,
+                                marker_x + arm, marker_y + arm );
+            SDL_RenderLine( renderer.get(), marker_x - arm, marker_y + arm,
+                                marker_x + arm, marker_y - arm );
+        }
 
-    end_panel( hotbar_dest );
+        end_panel( compass_dest );
+    }
+    if( get_option<bool>( "FP3D_HUD_HOTBAR_VISIBLE" ) ) {
+        begin_panel( SDL_Rect{ hotbar_x, hotbar_y, hotbar_total_width, slot_size }, hotbar_dest );
+        // Index -1 is display-only. It is not a ninth assignable shortcut.
+        for( int i = -1; i < 8; ++i ) {
+            const bool held = i == -1;
+            SDL_Rect slot{ hotbar_x + ( held ? 0 : slot_size + held_gap + i * ( slot_size + slot_gap ) ),
+                           hotbar_y, slot_size, slot_size };
+            const bool active_slot = !held && i == hud.active_slot;
+            SDL_SetRenderDrawColor( renderer.get(), active_slot ? 92 : 18, active_slot ? 82 : 22,
+                                    active_slot ? 12 : 26, 220 );
+            RenderFillRectPixels( renderer.get(), &slot );
+            SDL_SetRenderDrawColor( renderer.get(), 255, 220, 80, 235 );
+            RenderRectPixels( renderer.get(), &slot );
+            if( held || i < static_cast<int>( hud.hotbar_icons.size() ) ) {
+                const auto &item = held ? hud.held_item_icon : hud.hotbar_icons[i];
+                if( !item.id.empty() ) {
+                    const std::string key = item.id + "\n" + item.variant;
+                    auto icon = hotbar_icons.find( key );
+                    if( icon == hotbar_icons.end() ) {
+                        fp3d_snapshot::sprite image;
+                        image.kind = fp3d_snapshot::sprite_kind::held_item;
+                        image.id = item.id;
+                        image.variant = item.variant;
+                        icon = hotbar_icons.emplace( key, fp3d_materials::item_icon( image ) ).first;
+                    }
+                    if( icon->second ) {
+                        const int icon_size = std::min( slot.w - 2 * pad, slot.h - 2 * pad );
+                        const SDL_Rect destination{ slot.x + ( slot.w - icon_size ) / 2,
+                                                    slot.y + ( slot.h - icon_size ) / 2, icon_size, icon_size };
+                        RenderTexturePixels( renderer.get(), icon->second.get(), nullptr, &destination );
+                    }
+                }
+                if( !held ) {
+                    draw_string( *font, renderer, geometry, std::to_string( i + 1 ),
+                                 point( slot.x + pad / 2, slot.y + pad / 2 ), fp3d_ui_yellow );
+                }
+            }
+        }
+
+        end_panel( hotbar_dest );
+    }
     SDL_Rect status_box{ area[0] + pad, status_y, left_width, panel_h };
-    begin_panel( status_box, status_dest );
-    SDL_SetRenderDrawColor( renderer.get(), 8, 12, 16, 195 );
-    RenderFillRectPixels( renderer.get(), &status_box );
-    SDL_SetRenderDrawColor( renderer.get(), 255, 220, 80, 225 );
-    RenderRectPixels( renderer.get(), &status_box );
-    draw_string( *font, renderer, geometry, utf8_truncate( hud.status, ( status_box.w - 2 * pad ) / font->width ),
-                 point( status_box.x + pad, status_box.y + pad ), fp3d_ui_white );
-    const int cell_gap = pad;
-    const int cell_width = ( status_box.w - 2 * pad - cell_gap ) / 2;
-    for( size_t i = 0; i < hud.status_entries.size(); ++i ) {
-        const auto &entry = hud.status_entries[i];
-        const int column = static_cast<int>( i % 2 );
-        const int row = static_cast<int>( i / 2 );
-        const int cell_x = status_box.x + pad + column * ( cell_width + cell_gap );
-        const int y = status_box.y + pad + font->height * ( row + 1 );
-        const int label_width = utf8_width( entry.label ) * font->width;
-        const int value_x = cell_x + label_width + font->width / 2;
-        const int value_width = std::max( 0, cell_x + cell_width - value_x );
-        const auto &pair = cata_cursesport::colorpairs[entry.color.to_color_pair_index()];
-        int palette_index = pair.FG;
-        if( entry.color.is_bold() && palette_index < 8 ) {
-            palette_index += 8;
+    if( get_option<bool>( "FP3D_HUD_STATUS_VISIBLE" ) ) {
+        begin_panel( status_box, status_dest );
+        SDL_SetRenderDrawColor( renderer.get(), 8, 12, 16, 195 );
+        RenderFillRectPixels( renderer.get(), &status_box );
+        SDL_SetRenderDrawColor( renderer.get(), 255, 220, 80, 225 );
+        RenderRectPixels( renderer.get(), &status_box );
+        draw_string( *font, renderer, geometry, utf8_truncate( hud.status, ( status_box.w - 2 * pad ) / font->width ),
+                     point( status_box.x + pad, status_box.y + pad ), fp3d_ui_white );
+        const int cell_gap = pad;
+        const int cell_width = ( status_box.w - 2 * pad - cell_gap ) / 2;
+        for( size_t i = 0; i < hud.status_entries.size(); ++i ) {
+            const auto &entry = hud.status_entries[i];
+            const int column = static_cast<int>( i % 2 );
+            const int row = static_cast<int>( i / 2 );
+            const int cell_x = status_box.x + pad + column * ( cell_width + cell_gap );
+            const int y = status_box.y + pad + font->height * ( row + 1 );
+            const int label_width = utf8_width( entry.label ) * font->width;
+            const int value_x = cell_x + label_width + font->width / 2;
+            const int value_width = std::max( 0, cell_x + cell_width - value_x );
+            const auto &pair = cata_cursesport::colorpairs[entry.color.to_color_pair_index()];
+            int palette_index = pair.FG;
+            if( entry.color.is_bold() && palette_index < 8 ) {
+                palette_index += 8;
+            }
+            palette_index = std::clamp( palette_index, 1, 15 );
+            draw_string( *font, renderer, geometry, entry.label,
+                         point( cell_x, y ), fp3d_ui_white );
+            draw_string( *font, renderer, geometry,
+                         utf8_truncate( entry.value, value_width / font->width ),
+                         point( value_x, y ), static_cast<unsigned char>( palette_index ) );
         }
-        palette_index = std::clamp( palette_index, 1, 15 );
-        draw_string( *font, renderer, geometry, entry.label,
-                     point( cell_x, y ), fp3d_ui_white );
-        draw_string( *font, renderer, geometry,
-                     utf8_truncate( entry.value, value_width / font->width ),
-                     point( value_x, y ), static_cast<unsigned char>( palette_index ) );
-    }
 
-    end_panel( status_dest );
+        end_panel( status_dest );
+    }
     const auto activity = g ? fp3d_hud::activity_status( get_avatar(), get_map() ) : std::nullopt;
     const int stack_top = area[1] + area[3] / 2;
     const int stack_height = std::max( 0, hotbar_dest.y - pad - stack_top );
@@ -1656,7 +1714,11 @@ static void draw_fp3d_hud()
     const int log_available = std::max( 1, area[0] + area[2] - pad - log_x );
     const int default_log_width = std::max( 1, area[2] - left_width - 3 * pad );
     const float requested_log_scale = get_option<int>( "FP3D_HUD_LOG_SCALE" ) / 100.0f;
-    const int reserved_rows = ( activity ? 1 : 0 ) + ( hud.driving ? 1 : 0 );
+    const bool show_activity = activity && get_option<bool>( "FP3D_HUD_ACTIVITY_VISIBLE" );
+    const bool show_vehicle = hud.driving && get_option<bool>( "FP3D_HUD_VEHICLE_VISIBLE" ) &&
+                              !fp3d_compositor::vehicle_status_popup_open();
+    const bool vehicle_buttons = !fp3d_compositor::view_3d() || fp3d_compositor::overhead();
+    const int reserved_rows = ( show_activity ? 1 : 0 ) + ( show_vehicle ? 1 : 0 );
     const float fitted_log_scale = reserved_rows ?
                                    std::max( 1.f / panel_h, std::min( requested_log_scale,
                                    static_cast<float>( stack_height ) * ( 1.f - .25f * reserved_rows ) / panel_h ) ) :
@@ -1670,29 +1732,31 @@ static void draw_fp3d_hud()
     SDL_Rect log_box{ log_scale == 1.0f ? log_x : area[0] + pad,
                      log_scale == 1.0f ? log_dest.y : status_y,
                      std::max( 1, static_cast<int>( log_dest.w / log_scale ) ), panel_h };
-    begin_panel( log_box, log_dest );
-    SDL_SetRenderDrawColor( renderer.get(), 8, 12, 16, 150 );
-    RenderFillRectPixels( renderer.get(), &log_box );
-    SDL_SetRenderDrawColor( renderer.get(), 220, 220, 220, 185 );
-    RenderRectPixels( renderer.get(), &log_box );
-    int y = log_box.y + pad;
-    const auto log_rows = fp3d_hud::message_rows( hud.messages,
-                          ( log_box.w - 2 * pad ) / font->width,
-                          ( log_box.h - 2 * pad ) / font->height );
-    for( const auto &message : log_rows ) {
-        const auto &pair = cata_cursesport::colorpairs[message.color.to_color_pair_index()];
-        int palette_index = pair.FG != 0 ? pair.FG : pair.BG;
-        if( message.color.is_bold() ) {
-            palette_index += color_loader<SDL_Color>::COLOR_NAMES_COUNT / 2;
+    if( get_option<bool>( "FP3D_HUD_LOG_VISIBLE" ) ) {
+        begin_panel( log_box, log_dest );
+        SDL_SetRenderDrawColor( renderer.get(), 8, 12, 16, 150 );
+        RenderFillRectPixels( renderer.get(), &log_box );
+        SDL_SetRenderDrawColor( renderer.get(), 220, 220, 220, 185 );
+        RenderRectPixels( renderer.get(), &log_box );
+        int y = log_box.y + pad;
+        const auto log_rows = fp3d_hud::message_rows( hud.messages,
+                              ( log_box.w - 2 * pad ) / font->width,
+                              ( log_box.h - 2 * pad ) / font->height );
+        for( const auto &message : log_rows ) {
+            const auto &pair = cata_cursesport::colorpairs[message.color.to_color_pair_index()];
+            int palette_index = pair.FG != 0 ? pair.FG : pair.BG;
+            if( message.color.is_bold() ) {
+                palette_index += color_loader<SDL_Color>::COLOR_NAMES_COUNT / 2;
+            }
+            draw_string( *font, renderer, geometry,
+                         utf8_truncate( message.text, ( log_box.w - 2 * pad ) / font->width ),
+                         point( log_box.x + pad, y ), static_cast<unsigned char>( palette_index ) );
+            y += font->height;
         }
-        draw_string( *font, renderer, geometry,
-                     utf8_truncate( message.text, ( log_box.w - 2 * pad ) / font->width ),
-                     point( log_box.x + pad, y ), static_cast<unsigned char>( palette_index ) );
-        y += font->height;
+        end_panel( log_dest );
     }
-    end_panel( log_dest );
     int activity_bottom = std::min( log_dest.y, status_dest.y ) - pad;
-    if( hud.driving ) {
+    if( show_vehicle ) {
         const auto &car = *hud.driving;
         const int columns = 48;
         const int w = columns * font->width + 2 * pad;
@@ -1702,10 +1766,11 @@ static void draw_fp3d_hud()
             detail += status;
         }
         auto rows = foldstring( detail, columns );
-        const int h = ( 3 + static_cast<int>( rows.size() ) ) * font->height + 5 * pad;
+        const int h = ( ( vehicle_buttons ? 3 : 2 ) + static_cast<int>( rows.size() ) ) *
+                      font->height + ( vehicle_buttons ? 5 : 3 ) * pad;
         const int x = std::max( { log_dest.x, body_dest.x + body_dest.w + pad,
                                   effects_dest.x + effects_dest.w + pad } );
-        const int activity_reserve = activity ? std::max( 2 * pad, stack_height / 5 ) : 0;
+        const int activity_reserve = show_activity ? std::max( 2 * pad, stack_height / 5 ) : 0;
         const point size = fit_panel( panel_size( w, h, "FP3D_HUD_VEHICLE_SCALE" ),
                                       area[0] + area[2] - x - pad,
                                       log_dest.y - pad - stack_top - activity_reserve );
@@ -1738,17 +1803,19 @@ static void draw_fp3d_hud()
                 draw_string( *font, renderer, geometry, row, point( x0, text_y ), fp3d_ui_white );
                 text_y += font->height;
             }
-            const SDL_Rect control{ x0, box.y + box.h - pad - font->height - pad / 2,
-                                    ( box.w - 3 * pad ) / 2, font->height + pad / 2 };
-            const SDL_Rect devices{ control.x + control.w + pad, control.y, control.w, control.h };
-            hud_button( box, destination, control, car.controlling ? _( "控制" ) : _( "驾驶" ),
-                        fp3d_hud::command::vehicle_control );
-            hud_button( box, destination, devices, _( "设备" ), fp3d_hud::command::vehicle_devices );
+            if( vehicle_buttons ) {
+                const SDL_Rect control{ x0, box.y + box.h - pad - font->height - pad / 2,
+                                        ( box.w - 3 * pad ) / 2, font->height + pad / 2 };
+                const SDL_Rect devices{ control.x + control.w + pad, control.y, control.w, control.h };
+                hud_button( box, destination, control, car.controlling ? _( "控制" ) : _( "驾驶" ),
+                            fp3d_hud::command::vehicle_control );
+                hud_button( box, destination, devices, _( "设备" ), fp3d_hud::command::vehicle_devices );
+            }
             end_panel( destination );
             activity_bottom = std::min( activity_bottom, destination.y - pad );
         }
     }
-    if( activity ) {
+    if( show_activity ) {
             const int height = 2 * font->height + 3 * pad;
             const int width = std::max( 1, std::min( hotbar_width, area[2] - 2 * pad ) );
             const int lower_edge = activity_bottom;
@@ -1809,18 +1876,20 @@ static void draw_fp3d_hud()
     const point mission_size = panel_size( mission_box.w, mission_box.h, "FP3D_HUD_MISSION_SCALE" );
     const SDL_Rect mission_dest{ area[0] + area[2] - pad - mission_size.x, top,
                                 mission_size.x, mission_size.y };
-    begin_panel( mission_box, mission_dest );
-    SDL_SetRenderDrawColor( renderer.get(), 8, 12, 16, 195 );
-    RenderFillRectPixels( renderer.get(), &mission_box );
-    SDL_SetRenderDrawColor( renderer.get(), 255, 220, 80, 235 );
-    RenderRectPixels( renderer.get(), &mission_box );
-    draw_string( *font, renderer, geometry, "任务目标", point( mission_box.x + pad, mission_box.y + pad ), fp3d_ui_yellow );
-    if( !hud.mission.empty() ) {
-        draw_string( *font, renderer, geometry, utf8_truncate( hud.mission, ( mission_box.w - 2 * pad ) / font->width ),
-                     point( mission_box.x + pad, mission_box.y + pad + font->height ), fp3d_ui_white );
-    }
+    if( get_option<bool>( "FP3D_HUD_MISSION_VISIBLE" ) ) {
+        begin_panel( mission_box, mission_dest );
+        SDL_SetRenderDrawColor( renderer.get(), 8, 12, 16, 195 );
+        RenderFillRectPixels( renderer.get(), &mission_box );
+        SDL_SetRenderDrawColor( renderer.get(), 255, 220, 80, 235 );
+        RenderRectPixels( renderer.get(), &mission_box );
+        draw_string( *font, renderer, geometry, "任务目标", point( mission_box.x + pad, mission_box.y + pad ), fp3d_ui_yellow );
+        if( !hud.mission.empty() ) {
+            draw_string( *font, renderer, geometry, utf8_truncate( hud.mission, ( mission_box.w - 2 * pad ) / font->width ),
+                         point( mission_box.x + pad, mission_box.y + pad + font->height ), fp3d_ui_white );
+        }
 
-    end_panel( mission_dest );
+        end_panel( mission_dest );
+    }
     const bool time_controls = g && fp3d_compositor::has_time_controls();
     const int time_columns = compass_width < 30 * font->width ? 2 : 4;
     const int time_button_height = font->height + pad;
@@ -1833,41 +1902,43 @@ static void draw_fp3d_hud()
                                       std::max( 1, stack_top - time_top ) );
     const SDL_Rect time_dest{ area[0] + ( area[2] - time_size.x ) / 2,
                              time_top, time_size.x, time_size.y };
-    begin_panel( time_box, time_dest );
-    SDL_SetRenderDrawColor( renderer.get(), 8, 12, 16, 185 );
-    RenderFillRectPixels( renderer.get(), &time_box );
-    SDL_SetRenderDrawColor( renderer.get(), 255, 220, 80, 225 );
-    RenderRectPixels( renderer.get(), &time_box );
-    draw_string( *font, renderer, geometry, utf8_truncate( hud.day_time, ( time_box.w - 2 * pad ) / font->width ),
-                 point( time_box.x + pad, time_box.y + pad ), fp3d_ui_white );
-    draw_string( *font, renderer, geometry, utf8_truncate( "温度 " + hud.temperature,
-                 ( time_box.w - 2 * pad ) / font->width ),
-                 point( time_box.x + pad, time_box.y + pad + font->height ), fp3d_ui_yellow );
-    if( time_controls ) {
-        const avatar &you = get_avatar();
-        const bool ready = !activity && !you.activity && !you.is_dead_state();
-        const bool stoppable = activity && activity->can_cancel && fp3d_hud::is_waiting( you );
-        const std::array buttons{
-            std::pair{ _( "停止" ), fp3d_hud::command::stop_waiting },
-            std::pair{ _( "等待" ), fp3d_hud::command::wait },
-            std::pair{ _( "5 分钟" ), fp3d_hud::command::wait_five },
-            std::pair{ _( "睡眠" ), fp3d_hud::command::sleep }
-        };
-        const int gap = std::max( 2, pad / 2 );
-        const int w = ( time_box.w - 2 * pad - ( time_columns - 1 ) * gap ) / time_columns;
-        const int y = time_box.y + 2 * ( font->height + pad );
-        if( w > 0 ) {
-            for( size_t i = 0; i < buttons.size(); ++i ) {
-                const SDL_Rect box{ time_box.x + pad + static_cast<int>( i % time_columns ) * ( w + gap ),
-                                    y + static_cast<int>( i / time_columns ) * ( time_button_height + pad ),
-                                    w, time_button_height };
-                const auto &[label, command] = buttons[i];
-                hud_button( time_box, time_dest, box, utf8_truncate( label, w / font->width ),
-                            command, i == 0 ? stoppable : ready );
+    if( get_option<bool>( "FP3D_HUD_TIME_VISIBLE" ) ) {
+        begin_panel( time_box, time_dest );
+        SDL_SetRenderDrawColor( renderer.get(), 8, 12, 16, 185 );
+        RenderFillRectPixels( renderer.get(), &time_box );
+        SDL_SetRenderDrawColor( renderer.get(), 255, 220, 80, 225 );
+        RenderRectPixels( renderer.get(), &time_box );
+        draw_string( *font, renderer, geometry, utf8_truncate( hud.day_time, ( time_box.w - 2 * pad ) / font->width ),
+                     point( time_box.x + pad, time_box.y + pad ), fp3d_ui_white );
+        draw_string( *font, renderer, geometry, utf8_truncate( "温度 " + hud.temperature,
+                     ( time_box.w - 2 * pad ) / font->width ),
+                     point( time_box.x + pad, time_box.y + pad + font->height ), fp3d_ui_yellow );
+        if( time_controls ) {
+            const avatar &you = get_avatar();
+            const bool ready = !activity && !you.activity && !you.is_dead_state();
+            const bool stoppable = activity && activity->can_cancel && fp3d_hud::is_waiting( you );
+            const std::array buttons{
+                std::pair{ _( "停止" ), fp3d_hud::command::stop_waiting },
+                std::pair{ _( "等待" ), fp3d_hud::command::wait },
+                std::pair{ _( "5 分钟" ), fp3d_hud::command::wait_five },
+                std::pair{ _( "睡眠" ), fp3d_hud::command::sleep }
+            };
+            const int gap = std::max( 2, pad / 2 );
+            const int w = ( time_box.w - 2 * pad - ( time_columns - 1 ) * gap ) / time_columns;
+            const int y = time_box.y + 2 * ( font->height + pad );
+            if( w > 0 ) {
+                for( size_t i = 0; i < buttons.size(); ++i ) {
+                    const SDL_Rect box{ time_box.x + pad + static_cast<int>( i % time_columns ) * ( w + gap ),
+                                        y + static_cast<int>( i / time_columns ) * ( time_button_height + pad ),
+                                        w, time_button_height };
+                    const auto &[label, command] = buttons[i];
+                    hud_button( time_box, time_dest, box, utf8_truncate( label, w / font->width ),
+                                command, i == 0 ? stoppable : ready );
+                }
             }
         }
+        end_panel( time_dest );
     }
-    end_panel( time_dest );
     std::string target_sprite;
     const auto &details = fp3d_compositor::target_details( &target_sprite );
     static unsigned target_icon_revision = 0;
@@ -1884,7 +1955,8 @@ static void draw_fp3d_hud()
     const int look_top = time_dest.y + time_dest.h + pad;
     const int max_rows = std::min( 14, ( stack_top - look_top - 2 * pad ) /
                                   std::max( 1, font->height / 2 ) );
-    if( !details.empty() && columns > 0 && max_rows > 0 ) {
+    if( get_option<bool>( "FP3D_HUD_TARGET_VISIBLE" ) && !details.empty() &&
+        columns > 0 && max_rows > 0 ) {
         std::vector<fp3d_hud::data::message_entry> rows;
         for( const auto &detail : details ) {
             for( std::string &line : foldstring( remove_color_tags( detail.text ), columns ) ) {
@@ -2608,6 +2680,9 @@ void cata_cursesport::curses_drawwindow( const catacurses::window &w )
         point pixel_offset = point::zero;
 #if defined(ENABLE_FP3D)
         pixel_offset = modern_2d_pan();
+        if( menu_demo_worker_mode ) {
+            ::draw_native_menu_combat_effects();
+        }
 #endif
         // game::w_terrain can be drawn by the tilecontext.
         // skip the normal drawing code for it.
@@ -4305,6 +4380,39 @@ static void CheckMessages()
     while( SDL_PollEvent( &ev ) ) {
         bool modern_single_press = false;
 #if defined(ENABLE_FP3D)
+        // Handle the physical click before the generic input queue can replace
+        // the release event with a later motion or keyboard event.
+        if( ev.type == SDL_EVENT_WINDOW_FOCUS_LOST ) {
+            title_link_pressed = false;
+        }
+        if( main_menu_demo_active && title_link_input &&
+            ( ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN || ev.type == SDL_EVENT_MOUSE_BUTTON_UP ) &&
+            ev.button.button == SDL_BUTTON_LEFT ) {
+            const bool hit = ev.button.x >= title_link_bounds.x &&
+                             ev.button.x < title_link_bounds.x + title_link_bounds.w &&
+                             ev.button.y >= title_link_bounds.y &&
+                             ev.button.y < title_link_bounds.y + title_link_bounds.h;
+            if( ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN ) {
+                title_link_pressed = hit;
+                if( hit ) {
+                    continue;
+                }
+            } else if( title_link_pressed ) {
+                title_link_pressed = false;
+                if( hit ) {
+                    static constexpr const char *url = "https://github.com/Slime11123/cdda-modern-mode";
+                    if( SDL_OpenURL( url ) ) {
+                        DebugLog( D_INFO, D_MAIN ) << "Title GitHub link: opened " << url;
+                    } else {
+                        const std::string error = SDL_GetError();
+                        DebugLog( D_ERROR, D_MAIN ) << "Title GitHub link: " << error;
+                        SDL_ShowSimpleMessageBox( SDL_MESSAGEBOX_ERROR, "GitHub", error.c_str(),
+                                                  window.get() );
+                    }
+                }
+                continue;
+            }
+        }
         if( handle_fp3d_hud_mouse( ev ) || fp3d_compositor::process_event( ev ) ) {
             needupdate = true;
             continue;

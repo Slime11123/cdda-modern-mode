@@ -58,6 +58,7 @@ std::string resolve( mode controls, const input_event &event, float yaw, bool dr
 bool vehicle_controls();
 vehicle *vehicle_controls_at( const avatar &you, const map &here );
 std::unique_ptr<cataimgui::window> create_mode_settings( int &view, int &keys, int &style );
+void poll_player_cache();
 action_id display_bindings( input_context &original );
 }
 #endif

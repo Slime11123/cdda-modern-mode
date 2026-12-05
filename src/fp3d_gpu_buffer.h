@@ -31,7 +31,8 @@ class upload_buffer
             reset();
         }
 
-        bool initialize( SDL_GPUDevice *device, Uint32 capacity, SDL_GPUBufferUsageFlags usage ) {
+        bool initialize( SDL_GPUDevice *device, Uint32 capacity, SDL_GPUBufferUsageFlags usage,
+                         Uint32 transfer_limit = SDL_MAX_UINT32 ) {
             if( !device || !capacity || buffer_ || staging_ ) {
                 return SDL_SetError( "Invalid or already allocated FP3D buffer" );
             }
@@ -45,7 +46,7 @@ class upload_buffer
                 return false;
             }
             SDL_GPUTransferBufferCreateInfo t{};
-            t.size = capacity;
+            t.size = std::min( capacity, transfer_limit );
             t.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
             staging_ = SDL_CreateGPUTransferBuffer( device_, &t );
             if( !staging_ ) {
@@ -53,6 +54,7 @@ class upload_buffer
                 return false;
             }
             capacity_ = capacity;
+            transfer_capacity_ = t.size;
             usage_ = usage;
             return true;
         }
@@ -80,6 +82,7 @@ class upload_buffer
             buffer_ = replacement.buffer_;
             staging_ = replacement.staging_;
             capacity_ = capacity;
+            transfer_capacity_ = replacement.transfer_capacity_;
             replacement.buffer_ = nullptr;
             replacement.staging_ = nullptr;
             return true;
@@ -88,7 +91,7 @@ class upload_buffer
         // Map/write/unmap before opening the copy pass. Caller owns a frame
         // slot or otherwise ensures that the range is not reused in flight.
         bool stage( const void *data, Uint32 size, bool cycle = false ) {
-            if( !staging_ || !data || !size || size > capacity_ ) {
+            if( !staging_ || !data || !size || size > transfer_capacity_ ) {
                 return SDL_SetError( "Invalid FP3D buffer upload" );
             }
             void *mapped = SDL_MapGPUTransferBuffer( device_, staging_, cycle );
@@ -138,7 +141,8 @@ class upload_buffer
             range_count_ = 0;
             merged_gap_bytes_ = 0;
             staged_ = 0;
-            if( !staging_ || prefix.size > capacity_ || suffix_size > capacity_ - prefix.size ||
+            if( !staging_ || prefix.size > transfer_capacity_ ||
+                suffix_size > transfer_capacity_ - prefix.size ||
                 ( prefix.size == 0 && suffix_size == 0 ) || ( prefix.size && !prefix_data ) ||
                 ( suffix_size && !suffix_data ) || suffix_size % 4 || prefix.block_size == 0 ||
                 prefix.block_size % 4 || prefix.size % prefix.block_size ) {
@@ -202,6 +206,10 @@ class upload_buffer
             return capacity_;
         }
 
+        Uint32 transfer_capacity() const {
+            return transfer_capacity_;
+        }
+
         Uint32 delta_bytes() const {
             Uint32 bytes = 0;
             for( size_t i = 0; base_ && i < range_count_; ++i ) {
@@ -233,19 +241,28 @@ class upload_buffer
         SDL_GPUBuffer *get() const {
             return buffer_;
         }
+
+        // Use after the last immutable upload has been submitted. SDL retires
+        // the transfer allocation when the queued copy no longer needs it.
+        Uint32 release_transfer() {
+            if( staging_ ) {
+                SDL_ReleaseGPUTransferBuffer( device_, std::exchange( staging_, nullptr ) );
+            }
+            staged_ = 0;
+            return std::exchange( transfer_capacity_, 0 );
+        }
+
         // Caller must retire pending use before resetting and must keep the
         // GPU device alive. No wait or global synchronization here.
         void reset() {
-            if( staging_ ) {
-                SDL_ReleaseGPUTransferBuffer( device_, staging_ );
-            }
+            release_transfer();
             if( buffer_ ) {
                 SDL_ReleaseGPUBuffer( device_, buffer_ );
             }
             staging_ = nullptr;
             buffer_ = nullptr;
             device_ = nullptr;
-            capacity_ = staged_ = 0;
+            capacity_ = transfer_capacity_ = staged_ = 0;
             usage_ = 0;
             committed_.clear();
             committed_prefix_revision_.reset();
@@ -334,6 +351,7 @@ class upload_buffer
         SDL_GPUTransferBuffer *staging_ = nullptr;
         SDL_GPUBufferUsageFlags usage_ = 0;
         Uint32 capacity_ = 0;
+        Uint32 transfer_capacity_ = 0;
         Uint32 staged_ = 0;
         std::vector<Uint8> committed_;
         const Uint8 *base_ = nullptr;

@@ -15,13 +15,6 @@ namespace fp3d_vrm
 
 using player_cell = std::array<int, 3>;
 
-struct placement_frame {
-    vec3 offset{};
-    float heading = 0.f;
-    bool relocated = false;
-    std::optional<float> view_pitch;
-};
-
 class player_placement
 {
     public:

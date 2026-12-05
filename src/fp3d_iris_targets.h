@@ -48,6 +48,7 @@ struct pack_fullscreen_program {
     std::set<std::string> mipmapped_samplers{};
     bool restore_native_opaque = false;
     std::string depth_snapshot_before{};
+    std::optional<size_t> written_targets{};
 };
 
 struct pack_fullscreen_graph {

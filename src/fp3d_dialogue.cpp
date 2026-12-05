@@ -22,7 +22,7 @@ const ImVec4 gold = fp3d_survival_style::color( fp3d_survival_style::heading );
 }
 
 window::window( const npc &speaker, const std::string &history, int &selection,
-                bool can_close, int scale_percent ) :
+                bool can_close, int scale_percent, bool face_to_face ) :
     cataimgui::window( "NPC dialogue", ImGuiWindowFlags_NoTitleBar |
                       ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse ),
     name( remove_color_tags( speaker.disp_name() ) ), transcript( remove_color_tags( history ) ),
@@ -36,6 +36,9 @@ window::window( const npc &speaker, const std::string &history, int &selection,
     selected = 0;
     ImGui::GetIO().ConfigFlags &= ~ImGuiConfigFlags_NoMouse;
     fp3d_input::world_gestures().cancel();
+    if( face_to_face ) {
+        fp3d_compositor::set_player_dialogue_target( speaker.pos_abs() );
+    }
     fp3d_compositor::set_input_context( "DIALOGUE_CHOOSE_RESPONSE" );
     fp3d_snapshot::sprite image;
     image.kind = fp3d_snapshot::sprite_kind::character;
@@ -53,6 +56,7 @@ window::window( const npc &speaker, const std::string &history, int &selection,
 
 window::~window()
 {
+    fp3d_compositor::set_player_dialogue_target( std::nullopt );
     if( restore_no_mouse ) {
         ImGui::GetIO().ConfigFlags |= ImGuiConfigFlags_NoMouse;
     }
@@ -133,7 +137,7 @@ void window::draw()
 {
     ImGui::GetIO().ConfigFlags &= ~ImGuiConfigFlags_NoMouse;
     const bool modern_2d = fp3d_compositor::controls() == fp3d_input::mode::modern_2d;
-    if( background ) {
+    if( background && !fp3d_compositor::player_dialogue_view() ) {
         ImGui::GetBackgroundDrawList()->AddImage( ( ImTextureID )( intptr_t )background.get(),
                 ImVec2( 0, 0 ), ImGui::GetIO().DisplaySize,
                 ImVec2( 0, modern_2d ? 0 : 1 ), ImVec2( 1, modern_2d ? 1 : 0 ) );

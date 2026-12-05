@@ -94,6 +94,7 @@
 #include "fp3d_aiming.h"
 #include "fp3d_compositor.h"
 #include "fp3d_materials.h"
+#include "fp3d_player_actions.h"
 #include "fp3d_simple_ui.h"
 #include "fp3d_snapshot.h"
 #include "fp3d_survival_style.h"
@@ -1127,6 +1128,12 @@ int Character::fire_gun( map &here, const tripoint_bub_ms &target, int shots, it
 
         dispersion_sources dispersion = total_gun_dispersion( gun, recoil_total(), proj.shot_spread );
 
+#if defined(TILES) && defined(ENABLE_FP3D)
+        if( is_avatar() && curshot == 0 ) {
+            fp3d_compositor::player_activity_started( fp3d_player_model::activity_action::fire,
+                    here.get_abs( aim ) );
+        }
+#endif
         dealt_projectile_attack shot;
         projectile_attack( shot, proj, &here, pos_bub( here ), aim, dispersion, this, in_veh, wp_attack );
         if( !shot.targets_hit.empty() ) {

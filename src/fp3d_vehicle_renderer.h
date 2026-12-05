@@ -49,6 +49,9 @@ struct part_view {
     bool glazed_door = false; // CDDA DOOR+WINDOW must not become a windshield
     bool hidden = false;
     float health = 1;
+    // Render-only override for a moving door; negative means native state.
+    float visual_open_fraction = -1.f;
+    bool enabled = false; // native enabled and available; render-only work animation
 };
 struct vehicle_view {
     tripoint_abs_ms origin;
@@ -58,6 +61,10 @@ struct vehicle_view {
     int pivot_y = 0;
     int real_parts = 0;
     std::vector<part_view> parts; // only native-visible, non-fake parts
+    int velocity_vmi = 0;
+    float steering_degrees = 0.f;
+    bool engine_running = false;
+    std::uintptr_t render_identity = 0; // opaque runtime key, never dereferenced
 };
 
 // Pure data operations are testable without GL and independently of pose.
@@ -89,13 +96,17 @@ gpu_vehicle_counts append_gpu_vehicle_geometry( const fp3d_snapshot::scene_snaps
                             fp3d_geometry::mesh &mesh,
                             std::vector<fp3d_geometry::draw_range> &ranges,
                             const tripoint_abs_ms *highlighted_cargo = nullptr,
-                            std::vector<gpu_vehicle_draw_group> *groups = nullptr );
+                            std::vector<gpu_vehicle_draw_group> *groups = nullptr,
+                            std::uint64_t animation_ms = 0,
+                            const fp3d_camera::offset *rider_visual = nullptr );
 unsigned append_gpu_vehicle_glass( const fp3d_snapshot::scene_snapshot &scene,
                                    const fp3d_camera::frustum &view, fp3d_camera::offset camera,
                                    fp3d_geometry::mesh &mesh,
                                    std::vector<fp3d_geometry::draw_range> &ranges,
                                    const std::array<float, 4> *clear_tint = nullptr,
-                                   std::vector<gpu_vehicle_draw_group> *groups = nullptr );
+                                   std::vector<gpu_vehicle_draw_group> *groups = nullptr,
+                                   std::uint64_t animation_ms = 0,
+                                   const fp3d_camera::offset *rider_visual = nullptr );
 void release(); // called before GL context or material atlas is destroyed
 void draw( const fp3d_snapshot::scene_snapshot &scene,
            const fp3d_camera::frustum &view, fp3d_camera::offset camera );

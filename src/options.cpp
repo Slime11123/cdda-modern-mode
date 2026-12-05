@@ -2175,6 +2175,9 @@ void options_manager::add_options_interface()
             add( panel.option, page_id, no_translation( std::string( "现代 UI 大小：" ) + panel.label ),
                  to_translation( "相对默认大小缩放，25%～200%，每档 25%。也可在 F5 模式设置的现代 UI 大小中拖动调整或恢复默认。" ),
                  hud_sizes, 100, 100 );
+            add( panel.visibility_option, page_id,
+                 no_translation( std::string( "显示现代 UI：" ) + panel.label ),
+                 to_translation( "Show this modern HUD panel." ), true );
         }
         // 3D 精灵大小只改变镜头前的显示尺寸，以脚底为锚点：地图坐标、碰撞体积、
         // 移动速度、交互范围与 2D 视角比例全部保持原版数值。
@@ -2184,19 +2187,32 @@ void options_manager::add_options_interface()
         add( "FP3D_NPC_SCALE", page_id, to_translation( "3D NPC 大小 (%)" ),
              to_translation( "3D 视角中 NPC 及其他人形角色贴图的显示比例，50%～130%，默认 80%。与怪物大小分开调整，以脚底为缩放锚点，不影响实际游戏规则。" ),
              50, 130, 80 );
-        add( "FP3D_PLAYER_VRM", page_id, to_translation( "玩家 VRM 模型" ),
-             to_translation( "选择 playermodels 中的 VRM 文件。使用相对路径，留空时显示原版人物贴图。" ),
+        add( "FP3D_PLAYER_VRM", page_id, to_translation( "玩家角色模型" ),
+             to_translation( "选择 playermodels 中的 VRM 或 PMX 文件。使用相对路径，留空时显示原版人物贴图。" ),
              "", 1024 );
+        add( "FP3D_PLAYER_LAST_VRM", page_id, to_translation( "最近使用的 VRM" ),
+             to_translation( "从人物设置切回 VRM 时优先恢复此模型。" ), "", 1024 );
+        add( "FP3D_PLAYER_LAST_PMX", page_id, to_translation( "最近使用的 MMD" ),
+             to_translation( "从人物设置切回 MMD 时优先恢复此 PMX 模型。" ), "", 1024 );
         add( "FP3D_PLAYER_VRM_SCALE", page_id, to_translation( "玩家模型大小 (%)" ),
              to_translation( "以脚底为锚点缩放 3D 玩家模型。" ), 50, 150, 100 );
         add( "FP3D_PLAYER_VRM_BLINK", page_id, to_translation( "玩家模型自动眨眼" ),
-             to_translation( "使用 VRM 自带的眨眼表情。" ), true );
+             to_translation( "使用人物模型自带的眨眼表情。" ), true );
         add( "FP3D_PLAYER_VRM_GAZE", page_id, to_translation( "玩家模型眼球跟随" ),
-             to_translation( "使用模型自带的 LookAt 跟随观察方向。" ), true );
+             to_translation( "使用模型的视线骨骼或表情跟随观察方向。" ), true );
         add( "FP3D_PLAYER_VRM_SPRINGS", page_id, to_translation( "玩家模型辅助骨骼物理" ),
              to_translation( "模拟头发、衣物及饰品的摆动。" ), true );
+        add( "FP3D_PLAYER_PHYSICS_QUALITY", page_id, to_translation( "玩家模型物理质量" ),
+             to_translation( "0 为关闭，1 为低，2 为中，3 为高。高质量会增加人物物理的处理开销。" ),
+             0, 3, 2 );
+        add( "FP3D_PLAYER_WIND", page_id, to_translation( "人物风速联动" ),
+             to_translation( "天气和角色移动产生的相对来风会影响头发及衣物。" ), true );
         add( "FP3D_PLAYER_VRM_OUTLINE", page_id, to_translation( "玩家模型描边" ),
-             to_translation( "使用 MToon 材质自带的轮廓线。" ), true );
+             to_translation( "使用人物材质自带的轮廓线。" ), true );
+        add( "FP3D_PLAYER_DISK_CACHE", page_id, to_translation( "人物磁盘缓存" ),
+             to_translation( "保存人物模型、贴图和动作等可重建数据，以便下次启动复用。" ), true );
+        add( "FP3D_PLAYER_CACHE_LIMIT", page_id, to_translation( "人物缓存上限 (MiB)" ),
+             to_translation( "超出容量时优先淘汰最久未使用的缓存。" ), 256, 8192, 2048 );
 #endif
         add( "SIDEBAR_POSITION", page_id, to_translation( "Sidebar position" ),
              to_translation( "Switch between sidebar on the left or on the right side.  Requires restart." ),
@@ -3573,11 +3589,19 @@ std::string options_manager::show( bool ingame, const bool world_options_only, b
         }
 
         iMinScreenWidth = menu_layout ? TERMX : std::max( FULL_SCREEN_WIDTH, TERMX / 2 );
-        const int iOffsetX = TERMX > FULL_SCREEN_WIDTH ? ( TERMX - iMinScreenWidth ) / 2 : 0;
-        iContentHeight = TERMY - 3 - iTooltipHeight - iWorldOffset;
+        int dialog_height = TERMY;
+#if defined(TILES) && defined(ENABLE_FP3D)
+        if( menu_layout ) {
+            iMinScreenWidth = std::min( TERMX, std::max( FULL_SCREEN_WIDTH, TERMX * 9 / 10 ) );
+            dialog_height = std::min( TERMY, std::max( FULL_SCREEN_HEIGHT, TERMY * 9 / 10 ) );
+        }
+#endif
+        const int iOffsetX = ( TERMX - iMinScreenWidth ) / 2;
+        const int iOffsetY = ( TERMY - dialog_height ) / 2;
+        iContentHeight = dialog_height - 3 - iTooltipHeight - iWorldOffset;
 
-        w_options_border  = catacurses::newwin( TERMY, iMinScreenWidth,
-                                                point( iOffsetX, 0 ) );
+        w_options_border  = catacurses::newwin( dialog_height, iMinScreenWidth,
+                                                point( iOffsetX, iOffsetY ) );
         w_options_tooltip = catacurses::newwin( iTooltipHeight, iMinScreenWidth - 2,
                                                 point( 1 + iOffsetX, 1 + iWorldOffset ) );
         w_options_header  = catacurses::newwin( 1, iMinScreenWidth - 2,
@@ -3593,16 +3617,17 @@ std::string options_manager::show( bool ingame, const bool world_options_only, b
             }
             header_height = 2 + ( tab_width + iMinScreenWidth - 5 ) / ( iMinScreenWidth - 4 );
             const int body_y = header_height + 1;
-            const int body_height = TERMY - body_y - 4;
+            const int body_height = dialog_height - body_y - 4;
             row_height = body_height >= 30 ? 2 : 1;
             iContentHeight = body_height / row_height;
             list_width = ( iMinScreenWidth - 5 ) * 2 / 3;
             w_options_header = catacurses::newwin( header_height, iMinScreenWidth - 4,
-                                                 point( 2, 1 ) );
-            w_options = catacurses::newwin( body_height, list_width, point( 2, body_y ) );
+                                                 point( iOffsetX + 2, iOffsetY + 1 ) );
+            w_options = catacurses::newwin( body_height, list_width, point( iOffsetX + 2, iOffsetY + body_y ) );
             w_options_tooltip = catacurses::newwin( body_height, iMinScreenWidth - list_width - 7,
-                                                  point( list_width + 5, body_y ) );
-            w_options_footer = catacurses::newwin( 2, iMinScreenWidth - 4, point( 2, TERMY - 3 ) );
+                                                  point( iOffsetX + list_width + 5, iOffsetY + body_y ) );
+            w_options_footer = catacurses::newwin( 2, iMinScreenWidth - 4,
+                                                  point( iOffsetX + 2, iOffsetY + dialog_height - 3 ) );
         }
 
         ui.position_from_window( w_options_border );
@@ -3632,7 +3657,7 @@ std::string options_manager::show( bool ingame, const bool world_options_only, b
             draw_border( w_options_border, BORDER_COLOR, _( "Options" ) );
             mvwhline( w_options_border, point( 1, header_height ), LINE_OXOX, iMinScreenWidth - 2 );
             mvwvline( w_options_border, point( list_width + 3, header_height + 1 ),
-                      LINE_XOXO, TERMY - header_height - 5 );
+                      LINE_XOXO, getmaxy( w_options_border ) - header_height - 5 );
         } else {
             draw_borders_external( w_options_border, iTooltipHeight + 1 + iWorldOffset, vert_lines,
                                world_options_only );

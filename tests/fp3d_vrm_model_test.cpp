@@ -1,9 +1,11 @@
 #include "catch/catch.hpp"
 
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <numeric>
 
 #include "fp3d_vrm_animation.h"
 #include "fp3d_vrm_loader.h"
@@ -16,9 +18,13 @@
 #include "fp3d_vrm_secondary.h"
 #include "fp3d_vrm_skinning.h"
 #if defined(TILES) && defined(ENABLE_FP3D)
+#include "cata_scope_helpers.h"
 #include "fp3d_vrm_expression.h"
 #include "fp3d_vrm_face.h"
 #include "fp3d_vrm_material_gpu.h"
+#if defined(_WIN32)
+#include "fp3d_vrm_shaders.inc"
+#endif
 #endif
 
 namespace
@@ -35,6 +41,179 @@ fp3d_vrm::model model_with_pose( const char *hash, const float height )
 }
 
 } // namespace
+
+TEST_CASE( "Player model textures retain the high bytes of 16-bit PNG channels",
+           "[fp3d][vrm][mmd]" )
+{
+    // Both pixels use distinct high and low bytes, including unequal alpha.
+    constexpr char rgb[] =
+        "\x89\x50\x4e\x47\x0d\x0a\x1a\x0a\x00\x00\x00\x0d\x49\x48\x44"
+        "\x52\x00\x00\x00\x02\x00\x00\x00\x01\x10\x02\x00\x00\x00\x2b"
+        "\xd0\x34\x9e\x00\x00\x00\x15\x49\x44\x41\x54\x78\x9c\x63\xd8"
+        "\xf3\x62\x8a\xa2\x43\xa3\x61\x7c\x79\x56\xe7\x12\x00\x27\x1e"
+        "\x05\xb9\xe1\x9c\xeb\x82\x00\x00\x00\x00\x49\x45\x4e\x44\xae"
+        "\x42\x60\x82";
+    constexpr char rgba[] =
+        "\x89\x50\x4e\x47\x0d\x0a\x1a\x0a\x00\x00\x00\x0d\x49\x48\x44"
+        "\x52\x00\x00\x00\x02\x00\x00\x00\x01\x10\x06\x00\x00\x00\xa4"
+        "\xb2\xa3\xc9\x00\x00\x00\x19\x49\x44\x41\x54\x78\x9c\x63\xd8"
+        "\xf3\x62\x8a\xa2\x43\xe3\x0c\x21\xc3\xf8\xf2\xac\xce\x25\xba"
+        "\xa7\x00\x40\x7c\x07\x5a\x40\x37\xfc\xa3\x00\x00\x00\x00\x49"
+        "\x45\x4e\x44\xae\x42\x60\x82";
+    const auto pmx = fp3d_vrm::decode_pmx_image( { rgb, sizeof( rgb ) - 1 }, 4096, false );
+    CHECK( pmx.width == 2 );
+    CHECK( pmx.height == 1 );
+    CHECK( pmx.rgba == std::vector<std::uint8_t>{ 0xbc, 0x94, 0x40, 0xff, 0x31, 0x77, 0x89, 0xff } );
+    const auto vrm = fp3d_vrm::decode_model_image( { rgba, sizeof( rgba ) - 1 }, 64 );
+    CHECK( vrm.width == 2 );
+    CHECK( vrm.height == 1 );
+    CHECK( vrm.rgba == std::vector<std::uint8_t>{ 0xbc, 0x94, 0x40, 0x98, 0x31, 0x77, 0x89, 0x2d } );
+
+    const std::vector<std::string_view> images{ { rgb, sizeof( rgb ) - 1 }, { rgba, sizeof( rgba ) - 1 } };
+    const auto full_size = fp3d_vrm::decode_model_images( images, 16 );
+    CHECK( full_size.at( 0 ).rgba == pmx.rgba );
+    CHECK( full_size.at( 1 ).rgba == vrm.rgba );
+    const auto fitted = fp3d_vrm::decode_model_images( images, 8 );
+    CHECK( fitted.at( 0 ).width == 1 );
+    CHECK( fitted.at( 0 ).height == 1 );
+    CHECK( fitted.at( 1 ).width == 1 );
+    CHECK( fitted.at( 1 ).height == 1 );
+    CHECK( fitted.at( 0 ).rgba.size() + fitted.at( 1 ).rgba.size() == 8 );
+    CHECK_THROWS( fp3d_vrm::decode_model_images( images, 7 ) );
+}
+
+#if defined(TILES) && defined(ENABLE_FP3D) && defined(_WIN32)
+TEST_CASE( "Player GPU linear and PMX skinning apply the current pose once", "[fp3d][vrm][mmd]" )
+{
+    using namespace fp3d_vrm;
+    REQUIRE( SDL_InitSubSystem( SDL_INIT_VIDEO ) );
+    on_out_of_scope end_video( [] { SDL_QuitSubSystem( SDL_INIT_VIDEO ); } );
+    const std::unique_ptr<SDL_GPUDevice, decltype( &SDL_DestroyGPUDevice )> device(
+        SDL_CreateGPUDevice( SDL_GPU_SHADERFORMAT_DXBC, false, "direct3d12" ), SDL_DestroyGPUDevice );
+    INFO( SDL_GetError() );
+    REQUIRE( device );
+
+    std::array<skin_vertex, 5> input{};
+    for( auto &vertex : input ) {
+        vertex.position = { 1.f, 2.f, 3.f };
+        vertex.normal = { 0.f, 1.f, 0.f };
+        vertex.tangent = { 1.f, 0.f, 0.f, 1.f };
+        vertex.weights[0] = .25f;
+        vertex.weights[1] = .75f;
+        vertex.joints[1] = 1;
+    }
+    input[0].weights[0] = 1.f;
+    input[0].weights[1] = 0.f;
+    input[2].pmx_skin_mode = 1;
+    input[3].pmx_skin_mode = 2;
+    input[4].pmx_skin_mode = 4; // Soft pose begins at weight slot 1.
+    std::array<skin_matrices, 2> palette{};
+    for( auto &bone : palette ) {
+        for( unsigned axis = 0; axis < 3; ++axis ) {
+            bone.position[axis][axis] = bone.normal[axis][axis] = 1.f;
+        }
+    }
+    palette[0].position[0][3] = .5f;
+    palette[1].position[0][3] = -.3f;
+    const vertex_morph_delta delta{};
+    const std::array<float, 8> weights{ 0.f, 1.f, 4.f, 5.f, 6.f, 0.f, 1.f, 0.f };
+    const auto upload = [&]( fp3d_gpu::upload_buffer &buffer, const auto &data ) {
+        REQUIRE( buffer.initialize( device.get(), sizeof( data ), SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ ) );
+        REQUIRE( buffer.stage( &data, sizeof( data ) ) );
+    };
+    std::array<fp3d_gpu::upload_buffer, 4> uploads;
+    upload( uploads[0], input );
+    upload( uploads[1], palette );
+    upload( uploads[2], delta );
+    upload( uploads[3], weights );
+
+    SDL_GPUComputePipelineCreateInfo info{};
+    info.code = fp3d_gpu_shader_bytes::vrm_iris_compute;
+    info.code_size = sizeof( fp3d_gpu_shader_bytes::vrm_iris_compute );
+    info.entrypoint = "main";
+    info.format = SDL_GPU_SHADERFORMAT_DXBC;
+    info.num_readonly_storage_buffers = 4;
+    info.num_readwrite_storage_buffers = 3;
+    info.num_uniform_buffers = 1;
+    info.threadcount_x = 64;
+    info.threadcount_y = info.threadcount_z = 1;
+    auto *pipeline = SDL_CreateGPUComputePipeline( device.get(), &info );
+    REQUIRE( pipeline );
+    on_out_of_scope release_pipeline( [&] { SDL_ReleaseGPUComputePipeline( device.get(), pipeline ); } );
+
+    std::array<fp3d_geometry::vertex, input.size()> result{};
+    std::array<SDL_GPUStorageBufferReadWriteBinding, 3> output{};
+    on_out_of_scope release_output( [&] {
+        for( const auto &target : output ) {
+            if( target.buffer ) {
+                SDL_ReleaseGPUBuffer( device.get(), target.buffer );
+            }
+        }
+    } );
+    const std::array<Uint32, 3> sizes{ sizeof( result ), input.size() * sizeof( Uint32 ), sizeof( Uint32 ) };
+    for( unsigned i = 0; i < output.size(); ++i ) {
+        SDL_GPUBufferCreateInfo target{};
+        target.usage = SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_WRITE;
+        target.size = sizes[i];
+        output[i].buffer = SDL_CreateGPUBuffer( device.get(), &target );
+        REQUIRE( output[i].buffer );
+    }
+    SDL_GPUTransferBufferCreateInfo transfer{};
+    transfer.usage = SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD;
+    transfer.size = sizeof( result );
+    auto *readback = SDL_CreateGPUTransferBuffer( device.get(), &transfer );
+    REQUIRE( readback );
+    on_out_of_scope release_readback( [&] { SDL_ReleaseGPUTransferBuffer( device.get(), readback ); } );
+
+    auto *commands = SDL_AcquireGPUCommandBuffer( device.get() );
+    REQUIRE( commands );
+    auto *copy = SDL_BeginGPUCopyPass( commands );
+    REQUIRE( copy );
+    for( auto &buffer : uploads ) {
+        REQUIRE( buffer.record( copy ) );
+    }
+    SDL_EndGPUCopyPass( copy );
+    auto *pass = SDL_BeginGPUComputePass( commands, nullptr, 0, output.data(), output.size() );
+    REQUIRE( pass );
+    SDL_BindGPUComputePipeline( pass, pipeline );
+    SDL_GPUBuffer *inputs[] = { uploads[0].get(), uploads[1].get(), uploads[2].get(), uploads[3].get() };
+    SDL_BindGPUComputeStorageBuffers( pass, 0, inputs, std::size( inputs ) );
+    struct {
+        std::array<Uint32, 4> draw{};
+        vec4 origin{};
+        vec4 uv{ 0.f, 0.f, 1.f, 1.f };
+        vec4 color{ 1.f, 1.f, 1.f, 1.f };
+        vec4 heading{ 1.f, 0.f, 1.f, 0.f };
+        std::array<Uint32, 4> light{};
+    } uniforms;
+    uniforms.draw[1] = input.size();
+    SDL_PushGPUComputeUniformData( commands, 0, &uniforms, sizeof( uniforms ) );
+    SDL_DispatchGPUCompute( pass, 1, 1, 1 );
+    SDL_EndGPUComputePass( pass );
+    copy = SDL_BeginGPUCopyPass( commands );
+    REQUIRE( copy );
+    const SDL_GPUBufferRegion region{ output[0].buffer, 0, sizeof( result ) };
+    const SDL_GPUTransferBufferLocation location{ readback, 0 };
+    SDL_DownloadFromGPUBuffer( copy, &region, &location );
+    SDL_EndGPUCopyPass( copy );
+    auto *fence = SDL_SubmitGPUCommandBufferAndAcquireFence( commands );
+    REQUIRE( fence );
+    on_out_of_scope release_fence( [&] { SDL_ReleaseGPUFence( device.get(), fence ); } );
+    REQUIRE( SDL_WaitForGPUFences( device.get(), true, &fence, 1 ) );
+    const auto *mapped = SDL_MapGPUTransferBuffer( device.get(), readback, false );
+    REQUIRE( mapped );
+    std::memcpy( result.data(), mapped, sizeof( result ) );
+    SDL_UnmapGPUTransferBuffer( device.get(), readback );
+    const std::array<vec3, 5> expected{ vec3{ 1.5f, 2.f, 3.f }, vec3{ .9f, 2.f, 3.f }, vec3{ .9f, 2.f, 3.f },
+                                       vec3{ .9f, 2.f, 3.f }, vec3{ 4.f, 5.f, 6.f } };
+    for( unsigned i = 0; i < result.size(); ++i ) {
+        CAPTURE( i );
+        for( unsigned axis = 0; axis < 3; ++axis ) {
+            CHECK( result[i].position[axis] == Approx( expected[i][axis] ) );
+        }
+    }
+}
+#endif
 
 TEST_CASE( "VRM gameplay playback follows only completed steps and holds the death endpoint",
            "[fp3d][vrm]" )
@@ -350,6 +529,134 @@ TEST_CASE( "Public actions retarget and blend on VRM 0.x and 1.0 humanoids", "[.
     }
 }
 
+TEST_CASE( "Shipped activity animation banks validate and loop in place", "[.][fp3d][vrm][asset]" )
+{
+    using namespace fp3d_vrm;
+    const char *filename = std::getenv( "CDDA_VRM_TEST_ANIMATIONS" );
+    REQUIRE( filename );
+    const auto directory = std::filesystem::u8path( filename ).parent_path();
+    std::size_t action = 0;
+    for( std::size_t bank = 0; bank < activity_banks.size(); ++bank ) {
+        const auto &definition = activity_banks[bank];
+        CAPTURE( definition.file );
+        std::ifstream stream( directory / definition.file, std::ios::binary );
+        REQUIRE( stream );
+        std::string bytes( std::istreambuf_iterator<char>( stream ), {} );
+        const auto animations = load_activity_animations( bytes, bank );
+        REQUIRE( action == static_cast<std::size_t>( definition.first ) );
+        CHECK( animations.content_hash == definition.sha256 );
+        CHECK( animations.rig.meshes.empty() );
+        for( const auto &clip : animations.clips ) {
+            const auto &entry = fp3d_player_model::activity_clips.at( action++ );
+            CAPTURE( entry.name );
+            CHECK( clip.loops == entry.loops );
+            CHECK( clip.duration > 0.f );
+            CHECK( clip.tracks.size() >= 18 );
+            for( const auto &track : clip.tracks ) {
+                if( !clip.loops || track.kind != track_kind::rotation ) {
+                    continue;
+                }
+                const auto &start = track.values.front();
+                const auto &end = track.values.back();
+                const float agreement = std::inner_product( start.begin(), start.end(), end.begin(), 0.f );
+                CHECK( std::abs( agreement ) == Approx( 1.f ).margin( .001f ) );
+            }
+        }
+        REQUIRE( action == static_cast<std::size_t>( definition.end ) );
+        bytes.back() ^= 1;
+        CHECK_THROWS_WITH( load_activity_animations( bytes, bank ),
+                           "Bundled player animation checksum does not match" );
+    }
+    CHECK( action == fp3d_player_model::activity_clips.size() );
+}
+
+TEST_CASE( "Persistent avatar activities continue under interrupted one shots", "[fp3d][vrm][mmd]" )
+{
+    using namespace fp3d_player_model;
+    activity_playback controller;
+    activity_durations duration{};
+    duration[static_cast<unsigned>( activity_action::driving )] = .30f;
+    duration[static_cast<unsigned>( activity_action::melee )] = .25f;
+    duration[static_cast<unsigned>( activity_action::hit )] = .20f;
+    activity_input input;
+    input.full_body = activity_action::driving;
+    controller.update( 0, input, duration, false );
+    controller.update( 75, input, duration, false );
+    auto pose = controller.update( 150, input, duration, false );
+    REQUIRE( pose[1].action == activity_action::driving );
+    CHECK( pose[1].weight == 1.f );
+    input.one_shot = activity_event{ activity_action::melee, 1 };
+    controller.update( 175, input, duration, false );
+    pose = controller.update( 250, input, duration, false );
+    CHECK( pose[1].time == Approx( .25f ) );
+    CHECK( pose[5].action == activity_action::melee );
+    CHECK( pose[5].time == Approx( .075f ) );
+    CHECK( pose[5].weight > .5f );
+    input.one_shot = activity_event{ activity_action::hit, 2 };
+    pose = controller.update( 310, input, duration, false );
+    CHECK( pose[1].time == Approx( .01f ) );
+    CHECK( pose[4].action == activity_action::melee );
+    CHECK( pose[5].action == activity_action::hit );
+    CHECK( pose[5].time == 0.f );
+    for( const unsigned tick : { 410u, 510u, 610u, 710u } ) {
+        pose = controller.update( tick, input, duration, false );
+    }
+    CHECK( pose[4].weight == 0.f );
+    CHECK( pose[5].weight == 0.f );
+    CHECK( pose[1].weight == 1.f );
+    CHECK( pose[1].time == Approx( .11f ) );
+    input.full_body.reset();
+    pose = controller.update( 750, input, duration, false );
+    CHECK( pose[0].weight == 1.f );
+    pose = controller.update( 820, input, duration, false );
+    CHECK( pose[0].weight == Approx( .5f ) );
+}
+
+TEST_CASE( "Shared activity poses preserve a crouch under upper-body attacks", "[.][fp3d][vrm][asset]" )
+{
+    using namespace fp3d_vrm;
+    const auto read = []( const std::filesystem::path &path ) {
+        std::ifstream stream( path, std::ios::binary );
+        REQUIRE( stream );
+        return std::string( std::istreambuf_iterator<char>( stream ), {} );
+    };
+    const char *animations_path = std::getenv( "CDDA_VRM_TEST_ANIMATIONS" );
+    REQUIRE( animations_path );
+    const auto base = std::filesystem::u8path( animations_path );
+    const auto shared = load_player_animations( read( base ) );
+    for( const auto *fixture : { "CDDA_VRM_TEST_LEGACY", "CDDA_VRM_TEST_MODEL" } ) {
+        CAPTURE( fixture );
+        const char *path = std::getenv( fixture );
+        REQUIRE( path );
+        const auto model = std::make_shared<const fp3d_vrm::model>(
+                               load_model( read( std::filesystem::u8path( path ) ) ) );
+        retargeted_activities motions;
+        for( std::size_t i = 0; i < activity_banks.size(); ++i ) {
+            const auto input = load_activity_animations( read( base.parent_path() / activity_banks[i].file ), i );
+            motions.banks[i] = retarget_activity_animations( *model, input, activity_banks[i].first );
+            CHECK( motions.banks[i]->clips.size() == input.clips.size() );
+        }
+        instance avatar( model );
+        const auto core = retarget_player_animations( *model, shared );
+        apply_player_animation( avatar, core, { player_action::crouch_idle, .23f } );
+        const auto crouch = avatar.pose();
+        activity_layers layers{};
+        layers[0] = { activity_action::melee, .65f, 1.f };
+        apply_activity_pose( avatar, motions, layers );
+        for( const auto *role : { "hips", "leftUpperLeg", "rightUpperLeg", "leftFoot", "rightFoot" } ) {
+            const auto node = model->humanoid.at( role );
+            CHECK( avatar.pose()[node] == crouch[node] );
+        }
+        const auto arm = model->humanoid.at( "rightUpperArm" );
+        CHECK( avatar.pose()[arm].rotation != crouch[arm].rotation );
+        const auto lying = world_matrices( *model, &avatar.pose() )[core.hips][13];
+        layers[0] = { activity_action::sleep, .5f, 1.f };
+        apply_activity_pose( avatar, motions, layers );
+        const auto sleep_height = world_matrices( *model, &avatar.pose() )[core.hips][13];
+        CHECK( sleep_height < lying - .1f );
+    }
+}
+
 TEST_CASE( "VRM node matrices retain translation, orientation and reflected scale", "[fp3d][vrm]" )
 {
     using namespace fp3d_vrm;
@@ -634,14 +941,15 @@ TEST_CASE( "VRM selection rejects stale results and releases unused models", "[f
     const auto failing = models.begin_selection();
     CHECK_FALSE( previous.expired() );
     REQUIRE( models.finish_selection( failing, std::string( "Invalid VRM" ) ) );
-    CHECK( models.active() == nullptr );
+    REQUIRE( models.active() );
+    CHECK( previous.lock() == models.active()->resource() );
     CHECK( models.load_error() == "Invalid VRM" );
-    CHECK( previous.expired() );
 
     const auto canceled = models.begin_selection();
     models.use_tiles();
     CHECK_FALSE( models.finish_selection( canceled, model_with_pose( "a", 1.f ) ) );
     CHECK( models.active() == nullptr );
+    CHECK( previous.expired() );
     CHECK( models.load_error().empty() );
 }
 

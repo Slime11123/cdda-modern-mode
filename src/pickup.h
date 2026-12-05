@@ -2,6 +2,7 @@
 #ifndef CATA_SRC_PICKUP_H
 #define CATA_SRC_PICKUP_H
 
+#include <optional>
 #include <vector>
 
 #include "coordinates.h"
@@ -16,6 +17,11 @@ class item;
 
 namespace Pickup
 {
+struct pickup_source {
+    tripoint_abs_ms tile;
+    bool cargo;
+};
+
 /** Pick up information reminder for bulk loading */
 struct pick_info {
     pick_info() = default;
@@ -36,7 +42,8 @@ struct pick_info {
  * `true` in other cases.
  */
 bool do_pickup( std::vector<item_location> &targets, std::vector<int> &quantities,
-                bool autopickup, bool &stash_successful, Pickup::pick_info &info );
+                bool autopickup, bool &stash_successful, Pickup::pick_info &info,
+                std::optional<pickup_source> *first_success = nullptr );
 bool query_thief();
 
 enum from_where : int {

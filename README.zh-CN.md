@@ -32,12 +32,16 @@
 
 *以上均为开发者提供的真实游戏截图；画面效果、帧数与所选图块包和电脑硬件有关。*
 
-## 最新源码开发进展（2026-12-03）
+## 最新源码开发进展（2026-12-05）
 
 - **三种 3D 视角：** 第一人称、俯视角、第三人称，使用 F6 循环切换。
 - **VRM 玩家模型：** 从游戏目录的 `playermodels/` 读取模型，支持模型选择、骨骼动画、表情和缓存；内置待机、行走、跑步、蹲伏、蹲走和死亡动作资源。
 - **高级远景：** Horizons 远景渲染模块及 Cataclysm Iris 光影适配持续开发。
 - **操作与画面：** 更新瞄准射击、镜头控制、车辆交互、光影材质和渲染流程。
+
+- **玩家模型与动画：** 从 `playermodels/` 加载 VRM 和 MMD（PMX）模型；两种模型共用移动和其他活动动画。
+- **Cataclysm Iris：** 驻留地形光照与相机视锥剔除由 GPU 计算，已在 Windows D3D12 上使用 Photon v1.4 验证。
+- **场景与主菜单：** 更新车辆交互、家具和植物渲染，以及主菜单的实时 2D 场景。
 
 以上为 main 分支当前开发进展，Windows 游戏下载见 Releases。
 
@@ -78,7 +82,7 @@
 
 ## 推荐第三方资源
 
-**Photon 光影包 v1.4 — 本地开发测试版本，推荐搭配使用（`photon_v1.4.zip`）：** [Photon 官方 Modrinth 下载](https://modrinth.com/shader/photon-shader/versions) · [作者 GitHub 仓库](https://github.com/sixthsurge/photon)。玩家可自行把下载的 ZIP 放入 `shaderpacks/`，在 F5 光影设置扫描选择。Cataclysm Iris 负责光影包适配，多阶段渲染兼容性持续开发。
+**Photon 光影包 v1.4 — 本地开发测试版本，推荐搭配使用（`photon_v1.4.zip`）：** [Photon 官方 Modrinth 下载](https://modrinth.com/shader/photon-shader/version/v1.4) · [作者 GitHub 仓库](https://github.com/sixthsurge/photon)。玩家可自行把下载的 ZIP 放入 `shaderpacks/`，在 F5 光影设置扫描选择。Cataclysm Iris 负责光影包适配，多阶段渲染兼容性持续开发。
 
 **UndeadPeople（不死人）图块包 — 推荐搭配使用：** [维护者 GitHub 仓库](https://github.com/Xenikos/UndeadPeopleTileset)。请自行下载安装到 `gfx/` 并在游戏选项中选择。
 

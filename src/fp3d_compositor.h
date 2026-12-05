@@ -10,6 +10,7 @@
 #include "fp3d_scene.h"
 #include "fp3d_input.h"
 #include "fp3d_hud.h"
+#include "fp3d_player_model.h"
 
 #include "sdl_wrappers.h"
 #include "coordinates.h"
@@ -21,10 +22,12 @@ namespace fp3d_snapshot
 struct scene_snapshot;
 }
 class avatar;
+class item;
 class map;
-namespace fp3d_vrm
+namespace fp3d_player_model
 {
 enum class player_action : unsigned;
+enum class activity_action : unsigned;
 }
 namespace fp3d_compositor
 {
@@ -79,6 +82,8 @@ std::optional<fp3d_targeting::target> overhead_context_target();
 std::optional<fp3d_targeting::target> cursor_context_target();
 bool modern_overhead_context();
 bool has_time_controls();
+bool vehicle_status_popup_open();
+void set_vehicle_status_popup( bool open );
 void draw_context_highlights();
 bool submit_hud_command( fp3d_hud::command command );
 std::optional<fp3d_hud::command> take_hud_command();
@@ -124,10 +129,12 @@ std::vector<std::string> hud_lines();
 struct player_preview_frame {
     SDL_Texture *image = nullptr;
     std::string error;
+    std::optional<fp3d_player_model::model_features> features = std::nullopt;
 };
-player_preview_frame player_model_preview( int edge, fp3d_vrm::player_action action,
-        float heading, float zoom );
-void reload_player_model();
+player_preview_frame player_model_preview( int edge, fp3d_player_model::player_action action,
+        float heading, float zoom,
+        std::optional<fp3d_player_model::activity_action> activity = std::nullopt );
+void reload_player_model( bool populate_disk = false );
 // Borrowed until the next HUD/scene publication or compositor reset.
 const fp3d_hud::data &hud_data();
 const std::vector<fp3d_hud::data::message_entry> &target_details( std::string *icon = nullptr );
@@ -151,6 +158,16 @@ void gpu_world_qa_after_present( bool presented );
 void gpu_world_qa_capture_composite();
 void begin_action();
 void melee_swing();
+void player_activity_started( fp3d_player_model::activity_action action,
+                              std::optional<tripoint_abs_ms> target = std::nullopt );
+void player_water_poured( const item &liquid, const tripoint_bub_ms &point );
+void set_player_dialogue_target( std::optional<tripoint_abs_ms> target );
+void player_dialogue_replied();
+bool player_dialogue_view();
+void set_player_panel_pose( bool thinking, std::optional<tripoint_abs_ms> search_target = std::nullopt,
+                            bool cargo = false );
+bool player_panel_view();
+void player_pickup_finished( const tripoint_abs_ms &target, bool cargo );
 struct hit_feedback {
     int damage = 0;
     int hp = 0;

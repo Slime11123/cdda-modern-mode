@@ -1114,13 +1114,18 @@ class mapgen_basic_container
                 mapgen_function_ptr.obj->finalize_parameters();
             }
         }
-        const mapgen_function_json *unique_json_definition() const {
-            const auto first = weights_.begin();
-            if( !mapgens_to_recalc_.empty() || first == weights_.end() ||
-                std::next( first ) != weights_.end() ) {
-                return nullptr;
+        std::vector<ter_id> preview_terrain( const oter_t &terrain ) const {
+            // A presentation estimate can use an authored fixed-weight
+            // variant. Never evaluate weights from dialogues or world state.
+            for( const auto &entry : weights_ ) {
+                if( const auto *definition = dynamic_cast<const mapgen_function_json *>( entry.obj.get() ) ) {
+                    auto layout = definition->preview_terrain( terrain );
+                    if( !layout.empty() ) {
+                        return layout;
+                    }
+                }
             }
-            return dynamic_cast<const mapgen_function_json *>( first->obj.get() );
+            return {};
         }
         void check_consistency() const {
             for( const auto &mapgen_function_ptr : weights_ ) {
@@ -5225,6 +5230,8 @@ void mapgen_function_json::setup()
     setup_common();
 }
 
+mapgen_function_json::~mapgen_function_json() = default;
+
 void mapgen_function_json_nested::setup()
 {
     setup_common();
@@ -8896,11 +8903,12 @@ bool has_mapgen_for( const std::string &key )
 
 bool jmapgen_objects::preview_terrain( std::vector<ter_id> &terrain ) const
 {
+    bool written = false;
     for( const auto &[place, object] : objects ) {
         const auto phase = object->phase();
         if( phase == mapgen_phase::nested_mapgen || phase == mapgen_phase::transform ||
             phase == mapgen_phase::removal || dynamic_cast<const jmapgen_make_rubble *>( object.get() ) ) {
-            return false;
+            continue;
         }
         if( phase != mapgen_phase::terrain ) {
             continue;
@@ -8911,13 +8919,14 @@ bool jmapgen_objects::preview_terrain( std::vector<ter_id> &terrain ) const
             place.z.val != 0 || place.z.valmax != 0 || place.repeat.val != 1 ||
             place.repeat.valmax != 1 || place.x.val < 0 || place.y.val < 0 ||
             place.x.val >= mapgensize.x() || place.y.val >= mapgensize.y() ) {
-            return false;
+            continue;
         }
         if( *literal != ter_id() ) {
             terrain[place.y.val * mapgensize.x() + place.x.val] = *literal;
+            written = true;
         }
     }
-    return true;
+    return written;
 }
 
 std::vector<ter_id> mapgen_function_json::preview_terrain( const oter_t &oter ) const
@@ -8933,7 +8942,8 @@ std::vector<ter_id> mapgen_function_json::preview_terrain( const oter_t &oter ) 
     }
     const auto area = mapgensize.x() * mapgensize.y();
     std::vector<ter_id> terrain( area, fill ? *fill : ter_id() );
-    if( !objects.preview_terrain( terrain ) ||
+    const bool placed = objects.preview_terrain( terrain );
+    if( ( !placed && !fill ) ||
         std::find( terrain.begin(), terrain.end(), ter_id() ) != terrain.end() ) {
         return {};
     }
@@ -8955,9 +8965,7 @@ std::vector<ter_id> mapgen_function_json::preview_terrain( const oter_t &oter ) 
 std::vector<ter_id> mapgen_terrain_preview( const oter_t &terrain )
 {
     if( const auto *container = oter_mapgen.find( terrain.get_mapgen_id() ) ) {
-        if( const auto *definition = container->unique_json_definition() ) {
-            return definition->preview_terrain( terrain );
-        }
+        return container->preview_terrain( terrain );
     }
     return {};
 }

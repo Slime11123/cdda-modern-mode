@@ -529,7 +529,9 @@ void realDebugmsg( const char *filename, const char *line, const char *funcname,
         }
     }
 
-    if( test_mode ) {
+    // Keep the diagnostic above, but never wait on an invisible modal dialog
+    // in the isolated title demonstration process.
+    if( test_mode || std::getenv( "CDDA_NATIVE_MENU_DEMO" ) ) {
         return;
     }
 

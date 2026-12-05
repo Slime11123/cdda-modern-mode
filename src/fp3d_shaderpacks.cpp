@@ -1368,6 +1368,16 @@ iris_compile_state compile_iris_sources( iris_selection selection, const fs::pat
         }
     }
     if( !progress.stop ) {
+        if( result.dh_variant ) {
+            for( const std::string_view program : { "dh_terrain", "dh_water" } ) {
+                const auto count = std::count_if( result.stages.begin(), result.stages.end(), [&]( const auto &stage ) {
+                    return stage.program == program && ( stage.stage == "vert" || stage.stage == "frag" );
+                } );
+                if( count != 2 ) {
+                    result.diagnostics.push_back( "Incomplete DH graphics pair: " + std::string( program ) );
+                }
+            }
+        }
         progress.completed = plan.programs.size();
         SDL_Log( "Cataclysm Iris fast cache: %zu hits, %zu shader compiler calls, %lld ms",
                  fast_hits, compiler_calls, static_cast<long long>(
