@@ -4,6 +4,63 @@
 const world_prop_definition *world_prop( const std::string &id )
 {
     static const std::unordered_map<std::string, world_prop_definition> definitions{
+        { "f_plane_wreckage", { kind::gap_wreck, "t_metal_floor", { 11, 1, 12, 2 }, { 11, 1, 12, 2 }, -1, false, false, false } },
+        { "f_indoor_plant", { kind::gap_pot, "f_indoor_plant", { 15, 27, 16, 28 }, { 15, 27, 16, 28 }, -1, false, false, false } },
+        { "f_indoor_plant_y", { kind::gap_pot, "f_indoor_plant_y", { 13, 26, 14, 27 }, { 13, 26, 14, 27 }, -1, false, false, false } },
+        { "f_hedge_short", { kind::gap_hedge_low, "f_hedge_short", { 26, 8, 27, 9 }, { 26, 8, 27, 9 }, -1, false, false, false } },
+        { "f_hedge_tall", { kind::gap_hedge_high, "f_hedge_tall", { 22, 7, 23, 8 }, { 22, 7, 23, 8 }, -1, false, false, false } },
+        { "f_fungal_clump", { kind::gap_fungus, "f_fungal_clump", { 11, 16, 12, 17 }, { 11, 16, 12, 17 }, -1, false, false, false } },
+        { "f_fungal_mass", { kind::gap_fungus, "f_fungal_mass", { 26, 14, 27, 15 }, { 26, 14, 27, 15 }, -1, false, false, false } },
+        { "f_fungal_tangle", { kind::gap_fungus, "f_fungal_tangle", { 12, 8, 13, 9 }, { 12, 8, 13, 9 }, -1, false, false, false } },
+        { "t_bollard", { kind::gap_bollard, "t_bollard", { 12, 23, 13, 24 }, { 12, 23, 13, 24 }, -1, false, false, false } },
+        { "t_backboard", { kind::gap_backboard, "t_backboard", { 16, 10, 17, 11 }, { 16, 10, 17, 11 }, -1, false, false, false } },
+        { "t_backboard_in", { kind::gap_backboard_wall, "t_backboard_in", { 16, 10, 17, 11 }, { 16, 10, 17, 11 }, -1, false, true, false } },
+        { "t_sandbox", { kind::gap_sandbox, "t_sandbox", { 11, 8, 12, 9 }, { 11, 8, 12, 9 }, -1, false, false, false } },
+        { "t_brick_oven_base", { kind::gap_oven_base, "t_brick_wall", { 23, 24, 24, 25 }, { 23, 24, 24, 25 }, -1, false, false, false } },
+        { "t_conveyor", { kind::gap_conveyor, "t_conveyor", { 1, 1, 2, 2 }, { 1, 1, 2, 2 }, -1, true, false, false } },
+        { "t_covered_well", { kind::gap_well, "t_covered_well", { 1, 24, 2, 25 }, { 1, 24, 2, 25 }, -1, false, false, false } },
+        { "t_covered_salt_water_well", { kind::gap_well, "t_covered_well", { 1, 24, 2, 25 }, { 1, 24, 2, 25 }, -1, false, false, false } },
+        { "t_wooden_well", { kind::gap_woodwell, "t_covered_well", { 1, 24, 2, 25 }, { 1, 24, 2, 25 }, -1, false, false, false } },
+        { "t_cvdbody", { kind::gap_cvd, "t_cvdbody", { 17, 8, 18, 9 }, { 17, 8, 18, 9 }, -1, false, false, false } },
+        { "t_metal_ventilation_shutter", { kind::gap_shutter, "t_metal_ventilation_shutter", { 2, 2, 3, 3 }, { 2, 2, 3, 3 }, -1, true, false, false } },
+        { "t_milking_machine", { kind::gap_milker, "t_milking_machine", { 20, 13, 21, 14 }, { 20, 13, 21, 14 }, -1, false, false, false } },
+        { "t_apiary", { kind::gap_apiary, "t_floor", { 5, 19, 6, 20 }, { 5, 19, 6, 20 }, -1, false, false, false } },
+        { "t_apiary_empty", { kind::gap_apiary, "t_floor", { 5, 19, 6, 20 }, { 5, 19, 6, 20 }, -1, false, false, false } },
+        { "t_ov_reb_cage", { kind::gap_rebar, "t_metal_floor", { 1, 1, 2, 2 }, { 1, 1, 2, 2 }, -1, false, false, false } },
+        { "t_ov_smreb_cage", { kind::gap_rebar_small, "t_metal_floor", { 1, 1, 2, 2 }, { 1, 1, 2, 2 }, -1, false, false, false } },
+        { "t_nl_obelisk_0", { kind::gap_obelisk, "t_metal_floor", { 27, 18, 28, 19 }, { 27, 18, 28, 19 }, -1, false, false, false } },
+        { "t_nl_obelisk_1", { kind::gap_obelisk, "t_metal_floor", { 27, 18, 28, 19 }, { 27, 18, 28, 19 }, -1, false, false, false } },
+        { "t_nl_obelisk_2", { kind::gap_obelisk, "t_metal_floor", { 27, 18, 28, 19 }, { 27, 18, 28, 19 }, -1, false, false, false } },
+        { "t_nl_obelisk_3", { kind::gap_obelisk, "t_metal_floor", { 27, 18, 28, 19 }, { 27, 18, 28, 19 }, -1, false, false, false } },
+        { "t_sunkenhelicopter_rotor", { kind::gap_rotor, "t_metal_floor", { 6, 28, 7, 29 }, { 6, 28, 7, 29 }, -1, false, false, false } },
+        { "t_bullettrailer_swall_wheels", { kind::gap_trailerwheel, "t_metal_floor", { 6, 28, 7, 29 }, { 6, 28, 7, 29 }, -1, false, false, false } },
+        { "t_railroad_tie", { kind::gap_tie_h, "t_railroad_tie", { 5, 14, 6, 15 }, { 5, 14, 6, 15 }, -1, true, false, false } },
+        { "t_railroad_tie_d", { kind::gap_tie_diag, "t_railroad_tie_d", { 5, 14, 6, 15 }, { 5, 14, 6, 15 }, -1, false, false, false } },
+        { "t_railroad_tie_d1", { kind::gap_tie_diag, "t_railroad_tie_d1", { 9, 14, 10, 15 }, { 9, 14, 10, 15 }, -1, false, false, false } },
+        { "t_railroad_tie_d2", { kind::gap_tie_diag_reverse, "t_railroad_tie_d2", { 9, 14, 10, 15 }, { 9, 14, 10, 15 }, -1, false, false, false } },
+        { "t_railroad_tie_h", { kind::gap_tie_h, "t_railroad_tie_h", { 5, 14, 6, 15 }, { 5, 14, 6, 15 }, -1, false, false, false } },
+        { "t_railroad_tie_v", { kind::gap_tie_v, "t_railroad_tie_v", { 5, 14, 6, 15 }, { 5, 14, 6, 15 }, -1, false, false, false } },
+        { "t_railroad_track", { kind::gap_track_h, "t_railroad_track", { 1, 14, 2, 15 }, { 1, 14, 2, 15 }, -1, true, false, false } },
+        { "t_railroad_track_d", { kind::gap_track_diag, "t_railroad_track_d", { 1, 14, 2, 15 }, { 1, 14, 2, 15 }, -1, false, false, false } },
+        { "t_railroad_track_d1", { kind::gap_track_diag, "t_railroad_track_d1", { 1, 14, 2, 15 }, { 1, 14, 2, 15 }, -1, false, false, false } },
+        { "t_railroad_track_d2", { kind::gap_track_diag_reverse, "t_railroad_track_d2", { 1, 14, 2, 15 }, { 1, 14, 2, 15 }, -1, false, false, false } },
+        { "t_railroad_track_d_on_tie", { kind::gap_track_diag, "t_railroad_track_d_on_tie", { 9, 14, 10, 15 }, { 9, 14, 10, 15 }, -1, false, false, false } },
+        { "t_railroad_track_h", { kind::gap_track_h, "t_railroad_track_h", { 1, 14, 2, 15 }, { 1, 14, 2, 15 }, -1, false, false, false } },
+        { "t_railroad_track_h_on_tie", { kind::gap_track_h, "t_railroad_track_h_on_tie", { 9, 14, 10, 15 }, { 9, 14, 10, 15 }, -1, false, false, false } },
+        { "t_railroad_track_on_tie", { kind::gap_track_h, "t_railroad_track_on_tie", { 9, 14, 10, 15 }, { 9, 14, 10, 15 }, -1, true, false, false } },
+        { "t_railroad_track_recessed", { kind::gap_track_h, "t_railroad_track", { 1, 14, 2, 15 }, { 1, 14, 2, 15 }, -1, true, false, false } },
+        { "t_railroad_track_small", { kind::gap_track_h, "t_railroad_track_small", { 3, 4, 4, 5 }, { 3, 4, 4, 5 }, -1, true, false, false } },
+        { "t_railroad_track_small_d", { kind::gap_track_diag, "t_railroad_track_small_d", { 3, 4, 4, 5 }, { 3, 4, 4, 5 }, -1, false, false, false } },
+        { "t_railroad_track_v", { kind::gap_track_v, "t_railroad_track_v", { 1, 14, 2, 15 }, { 1, 14, 2, 15 }, -1, false, false, false } },
+        { "t_railroad_track_v_on_tie", { kind::gap_track_v, "t_railroad_track_v_on_tie", { 9, 14, 10, 15 }, { 9, 14, 10, 15 }, -1, false, false, false } },
+        { "f_dirtmound_pile_harvest", { kind::prop_mound_mid, "t_dirt", { 11, 5, 12, 6 }, { 11, 5, 12, 6 }, -1, false, false, false } },
+        { "f_dirtmound_pile_mature", { kind::prop_mound_mid, "t_dirt", { 11, 5, 12, 6 }, { 11, 5, 12, 6 }, -1, false, false, false } },
+        { "f_dirtmound_pile_seed", { kind::prop_mound_mid, "t_dirt", { 11, 5, 12, 6 }, { 11, 5, 12, 6 }, -1, false, false, false } },
+        { "f_dirtmound_pile_seedling", { kind::prop_mound_mid, "t_dirt", { 11, 5, 12, 6 }, { 11, 5, 12, 6 }, -1, false, false, false } },
+        { "f_dirtmound_shallow_harvest", { kind::prop_mound_short, "t_dirt", { 11, 5, 12, 6 }, { 11, 5, 12, 6 }, -1, false, false, false } },
+        { "f_dirtmound_shallow_mature", { kind::prop_mound_short, "t_dirt", { 11, 5, 12, 6 }, { 11, 5, 12, 6 }, -1, false, false, false } },
+        { "f_dirtmound_shallow_seed", { kind::prop_mound_short, "t_dirt", { 11, 5, 12, 6 }, { 11, 5, 12, 6 }, -1, false, false, false } },
+        { "f_dirtmound_shallow_seedling", { kind::prop_mound_short, "t_dirt", { 11, 5, 12, 6 }, { 11, 5, 12, 6 }, -1, false, false, false } },
         { "f_LIXA_machinery_electronic", { kind::prop_rack, "t_machinery_electronic", { 15, 16, 17, 18 }, { 8, 9, 23, 21 }, 1, false, false, false } },
         { "f_LIXA_unfold_barrier", { kind::prop_barrier, "t_metal_floor", { 15, 3, 17, 5 }, { 15, 3, 17, 5 }, -1, false, false, false } },
         { "f_alien_anemone", { kind::prop_anemone, "f_alien_anemone", { 16, 24, 18, 26 }, { 16, 24, 18, 26 }, -1, false, false, false } },
@@ -202,6 +259,67 @@ const world_prop_definition *world_prop( const std::string &id )
 
 std::array<int, 4> world_prop_shell( const world_prop_definition &prop, unsigned part )
 {
+    if( prop.shape == kind::gap_backboard_wall ) {
+        if( part == 1 ) { return { 10, 10, 11, 11 }; }
+        if( part == 2 ) { return { 21, 12, 22, 13 }; }
+    }
+    if( prop.shape == kind::gap_backboard ) {
+        if( part == 2 ) { return { 10, 10, 11, 11 }; }
+        if( part == 3 ) { return { 21, 12, 22, 13 }; }
+    }
+    if( prop.shape == kind::gap_conveyor && std::string( prop.art ) == "t_conveyor" && part >= 1 ) {
+        return { 1, 1, 2, 2 };
+    }
+    if( prop.shape == kind::gap_cvd && std::string( prop.art ) == "t_cvdbody" && part >= 2 ) {
+        return { 1, 4, 2, 5 };
+    }
+    if( prop.shape == kind::gap_pot ) {
+        if( part == 0 ) { return { 14, 28, 18, 30 }; } // terracotta wall
+        if( part == 1 ) { return { 14, 27, 15, 28 }; } // raised ceramic rim
+        return { 14, 29, 15, 30 }; // dark earthy interior
+    }
+    if( prop.shape == kind::gap_sandbox && std::string( prop.art ) == "t_sandbox" && part >= 1 ) {
+        return { 11, 24, 12, 25 };
+    }
+    if( ( prop.shape == kind::gap_track_diag || prop.shape == kind::gap_track_diag_reverse ) && std::string( prop.art ) == "t_railroad_track_d" && part >= 22 ) {
+        return { 1, 15, 2, 16 };
+    }
+    if( ( prop.shape == kind::gap_track_diag || prop.shape == kind::gap_track_diag_reverse ) && std::string( prop.art ) == "t_railroad_track_d1" && part >= 22 ) {
+        return { 1, 15, 2, 16 };
+    }
+    if( ( prop.shape == kind::gap_track_diag || prop.shape == kind::gap_track_diag_reverse ) && std::string( prop.art ) == "t_railroad_track_d2" && part >= 22 ) {
+        return { 1, 15, 2, 16 };
+    }
+    if( ( prop.shape == kind::gap_track_diag || prop.shape == kind::gap_track_diag_reverse ) && std::string( prop.art ) == "t_railroad_track_d_on_tie" && part >= 22 ) {
+        return { 1, 15, 2, 16 };
+    }
+    if( ( prop.shape == kind::gap_track_diag || prop.shape == kind::gap_track_diag_reverse ) && std::string( prop.art ) == "t_railroad_track_small_d" && part >= 22 ) {
+        return { 1, 1, 2, 2 };
+    }
+    if( prop.shape == kind::gap_track_h && std::string( prop.art ) == "t_railroad_track" && part >= 2 ) {
+        return { 1, 15, 2, 16 };
+    }
+    if( prop.shape == kind::gap_track_h && std::string( prop.art ) == "t_railroad_track_h" && part >= 2 ) {
+        return { 1, 15, 2, 16 };
+    }
+    if( prop.shape == kind::gap_track_h && std::string( prop.art ) == "t_railroad_track_h_on_tie" && part >= 2 ) {
+        return { 1, 15, 2, 16 };
+    }
+    if( prop.shape == kind::gap_track_h && std::string( prop.art ) == "t_railroad_track_on_tie" && part >= 2 ) {
+        return { 1, 15, 2, 16 };
+    }
+    if( prop.shape == kind::gap_track_h && std::string( prop.art ) == "t_railroad_track_small" && part >= 2 ) {
+        return { 1, 1, 2, 2 };
+    }
+    if( prop.shape == kind::gap_track_v && std::string( prop.art ) == "t_railroad_track_v" && part >= 2 ) {
+        return { 1, 15, 2, 16 };
+    }
+    if( prop.shape == kind::gap_track_v && std::string( prop.art ) == "t_railroad_track_v_on_tie" && part >= 2 ) {
+        return { 1, 15, 2, 16 };
+    }
+    if( prop.shape == kind::gap_trailerwheel && std::string( prop.art ) == "t_metal_floor" && part >= 1 ) {
+        return { 1, 1, 2, 2 };
+    }
     switch( prop.shape ) {
         case kind::prop_fuel:
             return part == 2 ? std::array<int, 4>{ 16, 4, 18, 6 } : prop.shell;
@@ -223,6 +341,419 @@ namespace
 const std::vector<part> *world_prop_parts( kind shape )
 {
     switch( shape ) {
+        case kind::gap_pot: {
+            static const std::vector<part> geometry{
+                { 0, 0, .24f, .24f, 0, .297f, true }, // tapered ceramic body
+                { 0, 0, .37f, .37f, .267f, .34f, true, false, false, true, .78f },
+                { 0, 0, .287f, .287f, .296f, .315f, true } // recessed soil
+            };
+            return &geometry;
+        }
+        case kind::gap_hedge_low: {
+            static const std::vector<part> geometry{
+                { -0.25f, -0.12f, 0.53f, 0.58f, 0, 0.77f, false, false, false, false, 0.6f, 0, true },
+                { -0.25f, 0.12f, 0.53f, 0.58f, 0, 0.77f, false, false, false, false, 0.6f, 0, true },
+                { 0.25f, -0.12f, 0.53f, 0.58f, 0, 0.77f, false, false, false, false, 0.6f, 0, true },
+                { 0.25f, 0.12f, 0.53f, 0.58f, 0, 0.77f, false, false, false, false, 0.6f, 0, true },
+                { 0, 0, 0.94f, 0.58f, 0.15f, 0.57f }
+            };
+            return &geometry;
+        }
+        case kind::gap_hedge_high: {
+            static const std::vector<part> geometry{
+                { -0.24f, -0.12f, 0.58f, 0.68f, 0, 0.8f, false, false, false, false, 0.6f, 0, true },
+                { -0.24f, -0.12f, 0.58f, 0.68f, 0.55f, 1.35f, false, false, false, false, 0.6f, 0, true },
+                { -0.24f, -0.12f, 0.58f, 0.68f, 1.05f, 1.85f, false, false, false, false, 0.6f, 0, true },
+                { -0.24f, 0.12f, 0.58f, 0.68f, 0, 0.8f, false, false, false, false, 0.6f, 0, true },
+                { -0.24f, 0.12f, 0.58f, 0.68f, 0.55f, 1.35f, false, false, false, false, 0.6f, 0, true },
+                { -0.24f, 0.12f, 0.58f, 0.68f, 1.05f, 1.85f, false, false, false, false, 0.6f, 0, true },
+                { 0.24f, -0.12f, 0.58f, 0.68f, 0, 0.8f, false, false, false, false, 0.6f, 0, true },
+                { 0.24f, -0.12f, 0.58f, 0.68f, 0.55f, 1.35f, false, false, false, false, 0.6f, 0, true },
+                { 0.24f, -0.12f, 0.58f, 0.68f, 1.05f, 1.85f, false, false, false, false, 0.6f, 0, true },
+                { 0.24f, 0.12f, 0.58f, 0.68f, 0, 0.8f, false, false, false, false, 0.6f, 0, true },
+                { 0.24f, 0.12f, 0.58f, 0.68f, 0.55f, 1.35f, false, false, false, false, 0.6f, 0, true },
+                { 0.24f, 0.12f, 0.58f, 0.68f, 1.05f, 1.85f, false, false, false, false, 0.6f, 0, true },
+                { 0, 0, 0.9f, 0.56f, 0.2f, 1.55f }
+            };
+            return &geometry;
+        }
+        case kind::gap_fungus: {
+            static const std::vector<part> geometry{
+                { 0, 0, 0.72f, 0.72f, 0, 0.73f, false, false, false, false, 0.6f, 0, true },
+                { -0.28f, -0.18f, 0.45f, 0.45f, 0, 0.48f, false, false, false, false, 0.6f, 0, true },
+                { 0.25f, -0.18f, 0.43f, 0.43f, 0, 0.56f, false, false, false, false, 0.6f, 0, true },
+                { 0.17f, 0.27f, 0.48f, 0.48f, 0, 0.39f, false, false, false, false, 0.6f, 0, true },
+                { -0.25f, 0.24f, 0.43f, 0.43f, 0, 0.45f, false, false, false, false, 0.6f, 0, true }
+            };
+            return &geometry;
+        }
+        case kind::gap_wreck: {
+            static const std::vector<part> geometry{
+                { -0.19f, 0, 0.66f, 0.45f, 0.02f, 0.28f, false, false, false, false, 0.6f, 14.0f },
+                { 0.18f, 0.12f, 0.47f, 0.27f, 0.08f, 0.47f, false, false, false, false, 0.6f, -34.0f },
+                { 0, -0.27f, 0.83f, 0.1f, 0.06f, 0.3f, false, false, false, false, 0.6f, 8.0f },
+                { 0.27f, -0.16f, 0.18f, 0.18f, 0.03f, 0.3f, true },
+                { -0.27f, 0.25f, 0.39f, 0.18f, 0.06f, 0.17f, false, false, false, false, 0.6f, -13.0f }
+            };
+            return &geometry;
+        }
+        case kind::gap_bollard: {
+            static const std::vector<part> geometry{
+                { 0, 0, 0.25f, 0.25f, 0, 0.09f, true },
+                { 0, 0, 0.14f, 0.14f, 0.09f, 0.97f, true },
+                { 0, 0, 0.16f, 0.16f, 0.94f, 1.04f, true }
+            };
+            return &geometry;
+        }
+        case kind::gap_backboard: {
+            static const std::vector<part> geometry{
+                { 0, -0.32f, 0.11f, 0.11f, 0, 2.63f },
+                { 0, -0.16f, 0.09f, 0.46f, 2.43f, 2.53f },
+                { 0, 0.04f, 0.92f, 0.07f, 2.18f, 2.86f },
+                { 0, 0.25f, 0.35f, 0.35f, 2.23f, 2.28f, true, false, false, true, 0.84f }
+            };
+            return &geometry;
+        }
+        case kind::gap_backboard_wall: {
+            static const std::vector<part> geometry{
+                { 0, -0.39f, 0.17f, 0.24f, 2.23f, 2.66f },
+                { 0, -0.21f, 0.9f, 0.07f, 2.13f, 2.81f },
+                { 0, 0.02f, 0.35f, 0.35f, 2.18f, 2.23f, true, false, false, true, 0.84f }
+            };
+            return &geometry;
+        }
+        case kind::gap_sandbox: {
+            static const std::vector<part> geometry{
+                { 0, 0, 0.83f, 0.83f, 0.015f, 0.105f },
+                { -0.45f, 0, 0.1f, 0.98f, 0, 0.22f },
+                { 0.45f, 0, 0.1f, 0.98f, 0, 0.22f },
+                { 0, -0.45f, 0.8f, 0.1f, 0, 0.22f },
+                { 0, 0.45f, 0.8f, 0.1f, 0, 0.22f }
+            };
+            return &geometry;
+        }
+        case kind::gap_oven_base: {
+            static const std::vector<part> geometry{
+                { 0, 0, 0.96f, 0.86f, 0, 0.15f },
+                { -0.37f, 0, 0.22f, 0.86f, 0.15f, 0.68f },
+                { 0.37f, 0, 0.22f, 0.86f, 0.15f, 0.68f },
+                { 0, -0.32f, 0.56f, 0.22f, 0.15f, 0.68f },
+                { 0, 0, 0.96f, 0.86f, 0.68f, 0.79f }
+            };
+            return &geometry;
+        }
+        case kind::gap_conveyor: {
+            static const std::vector<part> geometry{
+                { 0, 0, 1.0f, 0.72f, 0.65f, 0.74f },
+                { 0, -0.39f, 1.0f, 0.06f, 0.61f, 0.8f },
+                { 0, 0.39f, 1.0f, 0.06f, 0.61f, 0.8f },
+                { -0.4f, -0.29f, 0.075f, 0.075f, 0, 0.65f },
+                { -0.4f, 0.29f, 0.075f, 0.075f, 0, 0.65f },
+                { 0.4f, -0.29f, 0.075f, 0.075f, 0, 0.65f },
+                { 0.4f, 0.29f, 0.075f, 0.075f, 0, 0.65f },
+                { -0.42f, 0, 0.08f, 0.7f, 0.7f, 0.78f, true, false, true },
+                { -0.21f, 0, 0.08f, 0.7f, 0.7f, 0.78f, true, false, true },
+                { 0, 0, 0.08f, 0.7f, 0.7f, 0.78f, true, false, true },
+                { 0.21f, 0, 0.08f, 0.7f, 0.7f, 0.78f, true, false, true },
+                { 0.42f, 0, 0.08f, 0.7f, 0.7f, 0.78f, true, false, true }
+            };
+            return &geometry;
+        }
+        case kind::gap_well: {
+            static const std::vector<part> geometry{
+                { 0, 0, 0.83f, 0.83f, 0, 0.54f, true, false, false, true, 0.73f },
+                { 0, 0, 0.89f, 0.89f, 0.54f, 0.62f, true },
+                { 0, 0, 0.61f, 0.06f, 0.62f, 0.67f }
+            };
+            return &geometry;
+        }
+        case kind::gap_woodwell: {
+            static const std::vector<part> geometry{
+                { 0, 0, 0.83f, 0.83f, 0, 0.6f, true, false, false, true, 0.73f },
+                { -0.38f, 0, 0.1f, 0.1f, 0.57f, 1.78f },
+                { 0.38f, 0, 0.1f, 0.1f, 0.57f, 1.78f },
+                { 0, 0, 0.88f, 0.12f, 1.72f, 1.81f },
+                { 0, 0, 0.47f, 0.14f, 1.18f, 1.35f, true, false, true }
+            };
+            return &geometry;
+        }
+        case kind::gap_cvd: {
+            static const std::vector<part> geometry{
+                { 0, 0, 0.92f, 0.84f, 0, 1.78f },
+                { 0, 0, 0.97f, 0.89f, 1.78f, 1.88f },
+                { 0, 0.43f, 0.64f, 0.06f, 0.8f, 1.54f },
+                { 0, 0.47f, 0.47f, 0.04f, 0.94f, 1.38f },
+                { 0.32f, 0.45f, 0.11f, 0.07f, 0.33f, 0.62f }
+            };
+            return &geometry;
+        }
+        case kind::gap_shutter: {
+            static const std::vector<part> geometry{
+                { 0, 0, 0.96f, 0.12f, 0, 0.13f },
+                { 0, 0, 0.96f, 0.12f, 2.12f, 2.25f },
+                { -0.45f, 0, 0.08f, 0.12f, 0.13f, 2.12f },
+                { 0.45f, 0, 0.08f, 0.12f, 0.13f, 2.12f },
+                { 0, 0, 0.86f, 0.16f, 0.15f, 0.24f },
+                { 0, 0, 0.86f, 0.16f, 0.31f, 0.4f },
+                { 0, 0, 0.86f, 0.16f, 0.47f, 0.56f },
+                { 0, 0, 0.86f, 0.16f, 0.63f, 0.72f },
+                { 0, 0, 0.86f, 0.16f, 0.79f, 0.88f },
+                { 0, 0, 0.86f, 0.16f, 0.95f, 1.04f },
+                { 0, 0, 0.86f, 0.16f, 1.11f, 1.2f },
+                { 0, 0, 0.86f, 0.16f, 1.27f, 1.36f },
+                { 0, 0, 0.86f, 0.16f, 1.43f, 1.52f },
+                { 0, 0, 0.86f, 0.16f, 1.59f, 1.68f },
+                { 0, 0, 0.86f, 0.16f, 1.75f, 1.84f },
+                { 0, 0, 0.86f, 0.16f, 1.91f, 2.0f }
+            };
+            return &geometry;
+        }
+        case kind::gap_milker: {
+            static const std::vector<part> geometry{
+                { 0, 0, 0.65f, 0.58f, 0.12f, 0.69f, true },
+                { 0, 0, 0.7f, 0.63f, 0.69f, 0.77f, true },
+                { -0.31f, 0, 0.12f, 0.12f, 0.05f, 0.91f },
+                { 0.3f, 0, 0.12f, 0.12f, 0.05f, 0.91f },
+                { 0, 0, 0.41f, 0.38f, 0.78f, 1.15f },
+                { 0.26f, 0.22f, 0.18f, 0.18f, 0.03f, 0.4f, true }
+            };
+            return &geometry;
+        }
+        case kind::gap_apiary: {
+            static const std::vector<part> geometry{
+                { 0, 0, 0.72f, 0.64f, 0.13f, 0.38f },
+                { 0, 0, 0.72f, 0.64f, 0.4f, 0.66f },
+                { 0, 0, 0.72f, 0.64f, 0.68f, 0.94f },
+                { 0, 0, 0.8f, 0.71f, 0.94f, 1.04f },
+                { 0, 0.33f, 0.43f, 0.06f, 0.13f, 0.19f },
+                { -0.27f, 0, 0.09f, 0.55f, 0, 0.13f },
+                { 0.27f, 0, 0.09f, 0.55f, 0, 0.13f }
+            };
+            return &geometry;
+        }
+        case kind::gap_rebar: {
+            static const std::vector<part> geometry{
+                { -0.42f, -0.42f, 0.035f, 0.035f, 0, 1.25f },
+                { -0.42f, 0.42f, 0.035f, 0.035f, 0, 1.25f },
+                { -0.14f, -0.42f, 0.035f, 0.035f, 0, 1.25f },
+                { -0.14f, 0.42f, 0.035f, 0.035f, 0, 1.25f },
+                { 0.14f, -0.42f, 0.035f, 0.035f, 0, 1.25f },
+                { 0.14f, 0.42f, 0.035f, 0.035f, 0, 1.25f },
+                { 0.42f, -0.42f, 0.035f, 0.035f, 0, 1.25f },
+                { 0.42f, 0.42f, 0.035f, 0.035f, 0, 1.25f },
+                { -0.42f, -0.14f, 0.035f, 0.035f, 0, 1.25f },
+                { -0.42f, 0.14f, 0.035f, 0.035f, 0, 1.25f },
+                { 0.42f, -0.14f, 0.035f, 0.035f, 0, 1.25f },
+                { 0.42f, 0.14f, 0.035f, 0.035f, 0, 1.25f },
+                { 0, -0.42f, 0.89f, 0.035f, 0.15f, 0.185f },
+                { 0, -0.42f, 0.89f, 0.035f, 0.55f, 0.585f },
+                { 0, -0.42f, 0.89f, 0.035f, 0.95f, 0.985f },
+                { 0, -0.42f, 0.89f, 0.035f, 1.2f, 1.235f },
+                { 0, 0.42f, 0.89f, 0.035f, 0.15f, 0.185f },
+                { 0, 0.42f, 0.89f, 0.035f, 0.55f, 0.585f },
+                { 0, 0.42f, 0.89f, 0.035f, 0.95f, 0.985f },
+                { 0, 0.42f, 0.89f, 0.035f, 1.2f, 1.235f },
+                { -0.42f, 0, 0.035f, 0.89f, 0.15f, 0.185f },
+                { -0.42f, 0, 0.035f, 0.89f, 0.55f, 0.585f },
+                { -0.42f, 0, 0.035f, 0.89f, 0.95f, 0.985f },
+                { -0.42f, 0, 0.035f, 0.89f, 1.2f, 1.235f },
+                { 0.42f, 0, 0.035f, 0.89f, 0.15f, 0.185f },
+                { 0.42f, 0, 0.035f, 0.89f, 0.55f, 0.585f },
+                { 0.42f, 0, 0.035f, 0.89f, 0.95f, 0.985f },
+                { 0.42f, 0, 0.035f, 0.89f, 1.2f, 1.235f }
+            };
+            return &geometry;
+        }
+        case kind::gap_obelisk: {
+            static const std::vector<part> geometry{
+                { 0, 0, 0.82f, 0.82f, 0, 0.16f },
+                { 0, 0, 0.62f, 0.62f, 0.16f, 1.55f },
+                { 0, 0, 0.46f, 0.46f, 1.55f, 1.84f },
+                { 0, 0, 0.27f, 0.27f, 1.84f, 2.05f }
+            };
+            return &geometry;
+        }
+        case kind::gap_rotor: {
+            static const std::vector<part> geometry{
+                { 0, 0, 0.26f, 0.26f, 0, 0.36f, true },
+                { 0, 0, 0.37f, 0.37f, 0.35f, 0.45f, true },
+                { 0, 0, 0.13f, 1.6f, 0.36f, 0.42f },
+                { 0, 0, 1.6f, 0.13f, 0.36f, 0.42f }
+            };
+            return &geometry;
+        }
+        case kind::gap_trailerwheel: {
+            static const std::vector<part> geometry{
+                { 0, -0.3f, 0.89f, 0.26f, 0.03f, 0.92f, true, false, true },
+                { 0, -0.46f, 0.45f, 0.07f, 0.25f, 0.7f, true, false, true },
+                { 0, 0, 1.0f, .12f, 0, 1.0f },
+                { 0, 0, 1.0f, .12f, 1.75f, 2.2f },
+                { -.43f, 0, .14f, .12f, 1.0f, 1.75f },
+                { .43f, 0, .14f, .12f, 1.0f, 1.75f }
+            };
+            return &geometry;
+        }
+        case kind::gap_track_h: {
+            static const std::vector<part> geometry{
+                { 0, -0.29f, 1.0f, 0.065f, 0.14f, 0.23f },
+                { 0, 0.29f, 1.0f, 0.065f, 0.14f, 0.23f },
+                { -0.4f, 0, 0.13f, 0.85f, 0.035f, 0.14f },
+                { -0.13f, 0, 0.13f, 0.85f, 0.035f, 0.14f },
+                { 0.13f, 0, 0.13f, 0.85f, 0.035f, 0.14f },
+                { 0.4f, 0, 0.13f, 0.85f, 0.035f, 0.14f }
+            };
+            return &geometry;
+        }
+        case kind::gap_track_v: {
+            static const std::vector<part> geometry{
+                { -0.29f, 0, 0.065f, 1.0f, 0.14f, 0.23f },
+                { 0.29f, 0, 0.065f, 1.0f, 0.14f, 0.23f },
+                { 0, -0.4f, 0.85f, 0.13f, 0.035f, 0.14f },
+                { 0, -0.13f, 0.85f, 0.13f, 0.035f, 0.14f },
+                { 0, 0.13f, 0.85f, 0.13f, 0.035f, 0.14f },
+                { 0, 0.4f, 0.85f, 0.13f, 0.035f, 0.14f }
+            };
+            return &geometry;
+        }
+        case kind::gap_tie_h: {
+            static const std::vector<part> geometry{
+                { -0.4f, 0, 0.13f, 0.85f, 0.035f, 0.14f },
+                { -0.13f, 0, 0.13f, 0.85f, 0.035f, 0.14f },
+                { 0.13f, 0, 0.13f, 0.85f, 0.035f, 0.14f },
+                { 0.4f, 0, 0.13f, 0.85f, 0.035f, 0.14f }
+            };
+            return &geometry;
+        }
+        case kind::gap_tie_v: {
+            static const std::vector<part> geometry{
+                { 0, -0.4f, 0.85f, 0.13f, 0.035f, 0.14f },
+                { 0, -0.13f, 0.85f, 0.13f, 0.035f, 0.14f },
+                { 0, 0.13f, 0.85f, 0.13f, 0.035f, 0.14f },
+                { 0, 0.4f, 0.85f, 0.13f, 0.035f, 0.14f }
+            };
+            return &geometry;
+        }
+        case kind::gap_rebar_small: {
+            static const std::vector<part> geometry{
+                { -0.294f, -0.294f, 0.035f, 0.035f, 0, 0.8125f },
+                { -0.294f, 0.294f, 0.035f, 0.035f, 0, 0.8125f },
+                { -0.098f, -0.294f, 0.035f, 0.035f, 0, 0.8125f },
+                { -0.098f, 0.294f, 0.035f, 0.035f, 0, 0.8125f },
+                { 0.098f, -0.294f, 0.035f, 0.035f, 0, 0.8125f },
+                { 0.098f, 0.294f, 0.035f, 0.035f, 0, 0.8125f },
+                { 0.294f, -0.294f, 0.035f, 0.035f, 0, 0.8125f },
+                { 0.294f, 0.294f, 0.035f, 0.035f, 0, 0.8125f },
+                { -0.294f, -0.098f, 0.035f, 0.035f, 0, 0.8125f },
+                { -0.294f, 0.098f, 0.035f, 0.035f, 0, 0.8125f },
+                { 0.294f, -0.098f, 0.035f, 0.035f, 0, 0.8125f },
+                { 0.294f, 0.098f, 0.035f, 0.035f, 0, 0.8125f },
+                { 0, -0.294f, 0.89f, 0.035f, 0.0975f, 0.12025f },
+                { 0, -0.294f, 0.89f, 0.035f, 0.3575f, 0.38025f },
+                { 0, -0.294f, 0.89f, 0.035f, 0.6175f, 0.64025f },
+                { 0, -0.294f, 0.89f, 0.035f, 0.78f, 0.80275f },
+                { 0, 0.294f, 0.89f, 0.035f, 0.0975f, 0.12025f },
+                { 0, 0.294f, 0.89f, 0.035f, 0.3575f, 0.38025f },
+                { 0, 0.294f, 0.89f, 0.035f, 0.6175f, 0.64025f },
+                { 0, 0.294f, 0.89f, 0.035f, 0.78f, 0.80275f },
+                { -0.294f, 0, 0.035f, 0.89f, 0.0975f, 0.12025f },
+                { -0.294f, 0, 0.035f, 0.89f, 0.3575f, 0.38025f },
+                { -0.294f, 0, 0.035f, 0.89f, 0.6175f, 0.64025f },
+                { -0.294f, 0, 0.035f, 0.89f, 0.78f, 0.80275f },
+                { 0.294f, 0, 0.035f, 0.89f, 0.0975f, 0.12025f },
+                { 0.294f, 0, 0.035f, 0.89f, 0.3575f, 0.38025f },
+                { 0.294f, 0, 0.035f, 0.89f, 0.6175f, 0.64025f },
+                { 0.294f, 0, 0.035f, 0.89f, 0.78f, 0.80275f }
+            };
+            return &geometry;
+        }
+        case kind::gap_track_diag: {
+            static const std::vector<part> geometry{
+                { -0.195f, -0.475f, 0.11f, 0.11f, 0.14f, 0.23f },
+                { -0.13f, -0.41f, 0.11f, 0.11f, 0.14f, 0.23f },
+                { -0.065f, -0.345f, 0.11f, 0.11f, 0.14f, 0.23f },
+                { 0, -0.28f, 0.11f, 0.11f, 0.14f, 0.23f },
+                { 0.065f, -0.215f, 0.11f, 0.11f, 0.14f, 0.23f },
+                { 0.13f, -0.15f, 0.11f, 0.11f, 0.14f, 0.23f },
+                { 0.195f, -0.085f, 0.11f, 0.11f, 0.14f, 0.23f },
+                { 0.26f, -0.02f, 0.11f, 0.11f, 0.14f, 0.23f },
+                { 0.325f, 0.045f, 0.11f, 0.11f, 0.14f, 0.23f },
+                { 0.39f, 0.11f, 0.11f, 0.11f, 0.14f, 0.23f },
+                { 0.455f, 0.175f, 0.11f, 0.11f, 0.14f, 0.23f },
+                { -0.455f, -0.175f, 0.11f, 0.11f, 0.14f, 0.23f },
+                { -0.39f, -0.11f, 0.11f, 0.11f, 0.14f, 0.23f },
+                { -0.325f, -0.045f, 0.11f, 0.11f, 0.14f, 0.23f },
+                { -0.26f, 0.02f, 0.11f, 0.11f, 0.14f, 0.23f },
+                { -0.195f, 0.085f, 0.11f, 0.11f, 0.14f, 0.23f },
+                { -0.13f, 0.15f, 0.11f, 0.11f, 0.14f, 0.23f },
+                { -0.065f, 0.215f, 0.11f, 0.11f, 0.14f, 0.23f },
+                { 0, 0.28f, 0.11f, 0.11f, 0.14f, 0.23f },
+                { 0.065f, 0.345f, 0.11f, 0.11f, 0.14f, 0.23f },
+                { 0.13f, 0.41f, 0.11f, 0.11f, 0.14f, 0.23f },
+                { 0.195f, 0.475f, 0.11f, 0.11f, 0.14f, 0.23f },
+                { -0.35f, 0.35f, 0.14f, 0.14f, 0.035f, 0.14f },
+                { -0.2f, 0.2f, 0.14f, 0.14f, 0.035f, 0.14f },
+                { -0.05f, 0.05f, 0.14f, 0.14f, 0.035f, 0.14f },
+                { 0.1f, -0.1f, 0.14f, 0.14f, 0.035f, 0.14f },
+                { 0.25f, -0.25f, 0.14f, 0.14f, 0.035f, 0.14f },
+                { 0.4f, -0.4f, 0.14f, 0.14f, 0.035f, 0.14f }
+            };
+            return &geometry;
+        }
+        case kind::gap_track_diag_reverse: {
+            static const std::vector<part> geometry{
+                { -0.195f, 0.475f, 0.11f, 0.11f, 0.14f, 0.23f },
+                { -0.13f, 0.41f, 0.11f, 0.11f, 0.14f, 0.23f },
+                { -0.065f, 0.345f, 0.11f, 0.11f, 0.14f, 0.23f },
+                { 0, 0.28f, 0.11f, 0.11f, 0.14f, 0.23f },
+                { 0.065f, 0.215f, 0.11f, 0.11f, 0.14f, 0.23f },
+                { 0.13f, 0.15f, 0.11f, 0.11f, 0.14f, 0.23f },
+                { 0.195f, 0.085f, 0.11f, 0.11f, 0.14f, 0.23f },
+                { 0.26f, 0.02f, 0.11f, 0.11f, 0.14f, 0.23f },
+                { 0.325f, -0.045f, 0.11f, 0.11f, 0.14f, 0.23f },
+                { 0.39f, -0.11f, 0.11f, 0.11f, 0.14f, 0.23f },
+                { 0.455f, -0.175f, 0.11f, 0.11f, 0.14f, 0.23f },
+                { -0.455f, 0.175f, 0.11f, 0.11f, 0.14f, 0.23f },
+                { -0.39f, 0.11f, 0.11f, 0.11f, 0.14f, 0.23f },
+                { -0.325f, 0.045f, 0.11f, 0.11f, 0.14f, 0.23f },
+                { -0.26f, -0.02f, 0.11f, 0.11f, 0.14f, 0.23f },
+                { -0.195f, -0.085f, 0.11f, 0.11f, 0.14f, 0.23f },
+                { -0.13f, -0.15f, 0.11f, 0.11f, 0.14f, 0.23f },
+                { -0.065f, -0.215f, 0.11f, 0.11f, 0.14f, 0.23f },
+                { 0, -0.28f, 0.11f, 0.11f, 0.14f, 0.23f },
+                { 0.065f, -0.345f, 0.11f, 0.11f, 0.14f, 0.23f },
+                { 0.13f, -0.41f, 0.11f, 0.11f, 0.14f, 0.23f },
+                { 0.195f, -0.475f, 0.11f, 0.11f, 0.14f, 0.23f },
+                { -0.35f, -0.35f, 0.14f, 0.14f, 0.035f, 0.14f },
+                { -0.2f, -0.2f, 0.14f, 0.14f, 0.035f, 0.14f },
+                { -0.05f, -0.05f, 0.14f, 0.14f, 0.035f, 0.14f },
+                { 0.1f, 0.1f, 0.14f, 0.14f, 0.035f, 0.14f },
+                { 0.25f, 0.25f, 0.14f, 0.14f, 0.035f, 0.14f },
+                { 0.4f, 0.4f, 0.14f, 0.14f, 0.035f, 0.14f }
+            };
+            return &geometry;
+        }
+        case kind::gap_tie_diag: {
+            static const std::vector<part> geometry{
+                { -0.35f, 0.35f, 0.14f, 0.14f, 0.035f, 0.14f },
+                { -0.2f, 0.2f, 0.14f, 0.14f, 0.035f, 0.14f },
+                { -0.05f, 0.05f, 0.14f, 0.14f, 0.035f, 0.14f },
+                { 0.1f, -0.1f, 0.14f, 0.14f, 0.035f, 0.14f },
+                { 0.25f, -0.25f, 0.14f, 0.14f, 0.035f, 0.14f },
+                { 0.4f, -0.4f, 0.14f, 0.14f, 0.035f, 0.14f }
+            };
+            return &geometry;
+        }
+        case kind::gap_tie_diag_reverse: {
+            static const std::vector<part> geometry{
+                { -0.35f, -0.35f, 0.14f, 0.14f, 0.035f, 0.14f },
+                { -0.2f, -0.2f, 0.14f, 0.14f, 0.035f, 0.14f },
+                { -0.05f, -0.05f, 0.14f, 0.14f, 0.035f, 0.14f },
+                { 0.1f, 0.1f, 0.14f, 0.14f, 0.035f, 0.14f },
+                { 0.25f, 0.25f, 0.14f, 0.14f, 0.035f, 0.14f },
+                { 0.4f, 0.4f, 0.14f, 0.14f, 0.035f, 0.14f }
+            };
+            return &geometry;
+        }
         case kind::prop_stump: {
             static const std::vector<part> geometry{
                 { 0, 0, .57f, .54f, .004f, .37f, true },

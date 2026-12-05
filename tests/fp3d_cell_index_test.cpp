@@ -335,6 +335,14 @@ TEST_CASE( "fp3d_iris_indirect_runs_preserve_draw_boundaries", "[fp3d][iris]" )
     stage.draw_textures.clear();
     stage.draws[1].use_tangents = true;
     CHECK( stage.indexed_run_end( 0, 2 ) == 1 );
+
+    CHECK_FALSE( stage.uses_indirect_run( 0, 1 ) );
+    CHECK( stage.uses_indirect_run( 2, 4 ) );
+    stage.indexed_commands_filtered = true;
+    CHECK( stage.uses_indirect_run( 0, 1 ) );
+    CHECK_FALSE( stage.uses_indirect_run( 7, 8 ) );
+    stage.indexed_commands = nullptr;
+    CHECK_FALSE( stage.uses_indirect_run( 0, 1 ) );
 }
 
 static void check_photon_terrain_tint( SDL_GPUDevice *device, const fp3d_iris::scene_post &graph,
@@ -1443,7 +1451,21 @@ TEST_CASE( "fp3d_iris_reports_real_pack_compile_coverage", "[.][iris_pack_covera
     if( std::getenv( "CATA_IRIS_TEST_FULL_PACK" ) ) {
         REQUIRE( compiled.diagnostics.empty() );
         REQUIRE( compiled.water_diagnostics.empty() );
-        CHECK( compiled.graphics_fallbacks.size() == 10 );
+        if( std::string_view( pick ) == "photon_v1.4.zip" ) {
+            // Check the exact intentional fallbacks, so substitutions also fail.
+            const std::vector<std::string> expected = {
+                "gbuffers_damagedblock", "gbuffers_lightning", "gbuffers_line", "gbuffers_skytextured",
+                "gbuffers_spidereyes", "gbuffers_textured", "gbuffers_voxels", "shadow_voxels"
+            };
+            std::vector<std::string> actual;
+            for( const auto &fallback : compiled.graphics_fallbacks ) {
+                actual.push_back( fallback.first );
+            }
+            std::sort( actual.begin(), actual.end() );
+            CHECK( actual == expected );
+        } else {
+            CHECK( compiled.graphics_fallbacks.size() == 10 );
+        }
         CHECK( status().find( "部分兼容" ) != std::string::npos );
     }
     if( device ) {
@@ -4123,6 +4145,115 @@ TEST_CASE( "fp3d_iris_landscape_skylight_is_independent_of_local_light_volume",
     CHECK( ( local < distant || distant < local ) );
 }
 
+TEST_CASE( "fp3d_iris_resident_compute_matches_cpu_light_encoding",
+           "[.][iris_resident_gpu_light]" )
+{
+    using namespace fp3d_gpu_world_qa;
+    REQUIRE( SDL_InitSubSystem( SDL_INIT_VIDEO ) );
+    struct video_scope {
+        ~video_scope() { SDL_QuitSubSystem( SDL_INIT_VIDEO ); }
+    } video;
+    std::unique_ptr<SDL_GPUDevice, decltype( &SDL_DestroyGPUDevice )> device(
+        SDL_CreateGPUDevice( SDL_GPU_SHADERFORMAT_DXIL, true, "direct3d12" ), SDL_DestroyGPUDevice );
+    INFO( SDL_GetError() );
+    REQUIRE( device );
+    prepared_world world;
+    world.resident_geometry = std::make_shared<const fp3d_geometry::mesh>();
+    world.resident_to_scene = { -.75f, .2f, .5f };
+    std::vector<fp3d_gpu::mesh_instance> pages( 64 );
+    pages[60].offset = { -1.5f, 0.f, -.9f, 0.f };
+    pages[61].offset = { 2.f, -fp3d_camera::floor_height, 1.f, 0.f };
+    pages[62].offset = { 3.f, 0.f, 2.f, 0.f };
+    pages[63].offset = { 100.f, 0.f, 100.f, 0.f };
+    world.resident_pages = std::make_shared<const std::vector<fp3d_gpu::mesh_instance>>( pages );
+    world.resident_page_revision = std::make_shared<const fp3d_gpu::instance_page_revision>();
+    world.resident_instances.resize( 3 );
+    world.resident_instances[0].offset = { 0.f, fp3d_camera::floor_height, -3.f, 0.f };
+    world.resident_instances[1].offset = { 4.f, 0.f, 4.f, 0.f };
+    world.resident_instances[2].offset = { 150.f, 0.f, 150.f, 0.f };
+    world.resident_instance_count = 7;
+    const tripoint_abs_ms origin( 64, -64, -2 );
+    fp3d_iris::block_light_levels block, sky;
+    for( Uint32 i = 60; i < 67; ++i ) {
+        batch draw{ 0, 6, i, 1 };
+        draw.resident = true;
+        draw.paged_instances = i < 64;
+        draw.iris_terrain_material = -1;
+        draw.iris_wall_face_light = i == 61 || i == 64;
+        draw.iris_landscape_exterior = i == 63 || i == 66;
+        draw.iris_overhead_occluded = i % 2 == 0;
+        world.batches.push_back( draw );
+        if( !draw.iris_landscape_exterior ) {
+            const auto &instance = i < 64 ? pages[i] : world.resident_instances[i - 64];
+            const auto cell = iris_light_cell( instance.offset, world.resident_to_scene, origin );
+            block[cell] = static_cast<std::uint8_t>( i % 15 );
+            sky[cell] = 7;
+            sky[cell + tripoint_rel_ms( 1, 0, 0 )] = 15;
+            sky[cell + tripoint_rel_ms( -1, 0, 0 )] = 2;
+            sky[cell + tripoint_rel_ms( 0, 1, 0 )] = 10;
+            sky[cell + tripoint_rel_ms::above] = 12;
+        }
+    }
+    world.opaque_batches = world.batches.size();
+    const auto volume = fp3d_iris::capture_light_volume( origin, block, sky );
+    REQUIRE( volume );
+    fp3d_iris::resident_light_compute compute;
+    fp3d_gpu::upload_buffer instances;
+    SDL_GPUTransferBufferCreateInfo transfer{};
+    transfer.usage = SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD;
+    transfer.size = 67 * sizeof( Uint32 );
+    const auto release = [&]( SDL_GPUTransferBuffer *buffer ) {
+        SDL_ReleaseGPUTransferBuffer( device.get(), buffer );
+    };
+    std::unique_ptr<SDL_GPUTransferBuffer, decltype( release )> readback(
+        SDL_CreateGPUTransferBuffer( device.get(), &transfer ), release );
+    REQUIRE( readback );
+    for( int frame = 0; frame < 2; ++frame ) {
+        world.iris_gpu_resident_lights = false;
+        if( frame == 1 ) {
+            world.resident_to_scene[0] += 1.f;
+        }
+        assign_iris_terrain_lights( world, origin, block, sky );
+        const auto expected = world.iris_terrain_lights[1];
+        REQUIRE( expected.size() == 67 );
+        REQUIRE( stage_resident_instances( device.get(), world, instances ) );
+        REQUIRE( stage_resident_iris_compute( device.get(), compute, world, origin, *volume ) );
+        auto *command = SDL_AcquireGPUCommandBuffer( device.get() );
+        REQUIRE( command );
+        auto *copy = SDL_BeginGPUCopyPass( command );
+        REQUIRE( copy );
+        REQUIRE( instances.record_delta( copy ) );
+        REQUIRE( compute.record_uploads( copy ) );
+        SDL_EndGPUCopyPass( copy );
+        REQUIRE( compute.dispatch( command, instances.get() ) );
+        copy = SDL_BeginGPUCopyPass( command );
+        REQUIRE( copy );
+        const SDL_GPUBufferRegion src{ compute.output(), 0, transfer.size };
+        const SDL_GPUTransferBufferLocation dst{ readback.get(), 0 };
+        SDL_DownloadFromGPUBuffer( copy, &src, &dst );
+        SDL_EndGPUCopyPass( copy );
+        auto *fence = SDL_SubmitGPUCommandBufferAndAcquireFence( command );
+        REQUIRE( fence );
+        REQUIRE( SDL_WaitForGPUFences( device.get(), true, &fence, 1 ) );
+        SDL_ReleaseGPUFence( device.get(), fence );
+        const auto *result = static_cast<const Uint32 *>( SDL_MapGPUTransferBuffer( device.get(), readback.get(), false ) );
+        REQUIRE( result );
+        for( size_t i = 60; i < 67; ++i ) {
+            CAPTURE( frame, i );
+            CHECK( result[i] == expected[i] );
+        }
+        SDL_UnmapGPUTransferBuffer( device.get(), readback.get() );
+        instances.commit_delta();
+        compute.commit();
+        world.iris_gpu_resident_lights = true;
+        assign_iris_terrain_lights( world, origin, block, sky );
+        CHECK( world.iris_terrain_lights[1].empty() );
+    }
+    world.batches.push_back( world.batches.front() );
+    ++world.opaque_batches;
+    CHECK_FALSE( stage_resident_iris_compute( device.get(), compute, world, origin, *volume ) );
+}
+
 TEST_CASE( "fp3d_iris_wall_faces_receive_adjacent_sky_without_lighting_the_room",
            "[fp3d][iris][iris_wall_face_light][nogame]" )
 {
@@ -4359,6 +4490,109 @@ TEST_CASE( "fp3d_curtain_peek_blends_only_the_window_being_used",
     REQUIRE( peeking );
     CHECK( normal->pane_count == 0 );
     CHECK( peeking->pane_count == 1 );
+}
+
+TEST_CASE( "fp3d_iris_gpu_frustum_preserves_instance_and_shadow_commands",
+           "[.][iris_gpu_frustum]" )
+{
+    using namespace fp3d_gpu_world_qa;
+    REQUIRE( SDL_InitSubSystem( SDL_INIT_VIDEO ) );
+    struct video_scope {
+        ~video_scope() { SDL_QuitSubSystem( SDL_INIT_VIDEO ); }
+    } video;
+    std::unique_ptr<SDL_GPUDevice, decltype( &SDL_DestroyGPUDevice )> device(
+        SDL_CreateGPUDevice( SDL_GPU_SHADERFORMAT_DXIL, true, "direct3d12" ), SDL_DestroyGPUDevice );
+    INFO( SDL_GetError() );
+    REQUIRE( device );
+    prepared_world world;
+    world.camera.elements = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
+    auto mesh = std::make_shared<fp3d_geometry::mesh>();
+    mesh->vertices.resize( 3 );
+    mesh->vertices[0].position = { -.25f, -.25f, .25f };
+    mesh->vertices[1].position = { .25f, -.25f, .25f };
+    mesh->vertices[2].position = { 0.f, .25f, .25f };
+    mesh->indices = { 0, 1, 2 };
+    world.resident_geometry = mesh;
+    auto pages = std::make_shared<std::vector<fp3d_gpu::mesh_instance>>( 64 );
+    ( *pages )[60].offset = { 20.f, 0.f, 0.f, 0.f };
+    ( *pages )[61].offset = { 0.f, 0.f, 0.f, 0.f };
+    ( *pages )[62].offset = { 1.7f, 0.f, 0.f, 0.f };
+    ( *pages )[63].offset = { -20.f, 0.f, 0.f, 0.f };
+    world.resident_pages = pages;
+    world.resident_page_revision = std::make_shared<const fp3d_gpu::instance_page_revision>();
+    world.resident_instances.resize( 3 );
+    world.resident_instances[0].offset = { 20.f, 0.f, 0.f, 0.f };
+    world.resident_instances[1].offset = { 20.f, 0.f, 0.f, 0.f };
+    world.resident_instances[2].offset = { 20.f, 0.f, 0.f, 0.f };
+    world.resident_instance_count = 7;
+    world.batches = { { 0, 3, 60, 1, true, true }, { 0, 3, 61, 1, true, true },
+        { 0, 3, 62, 2, true, true }, { 0, 3, 64, 1, true }, { 0, 3, 65, 1, true },
+        { 0, 3, 66, 1, true }, { 0, 3, 0, 1 } };
+    for( auto &draw : world.batches ) {
+        draw.iris_terrain_material = -1;
+        draw.iris_terrain_solid = true;
+    }
+    world.batches[4].iris_plant_exposed = true;
+    world.batches[5].horizons = true;
+    world.opaque_batches = 6;
+    iris_frustum_pass frustum( device.get() );
+    fp3d_gpu::upload_buffer instances, commands;
+    std::vector<SDL_GPUIndexedIndirectDrawCommand> original;
+    SDL_GPUTransferBufferCreateInfo transfer{};
+    transfer.usage = SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD;
+    const Uint32 command_bytes = world.batches.size() * sizeof( SDL_GPUIndexedIndirectDrawCommand );
+    transfer.size = command_bytes * 2;
+    const auto release = [&]( SDL_GPUTransferBuffer *buffer ) {
+        SDL_ReleaseGPUTransferBuffer( device.get(), buffer );
+    };
+    std::unique_ptr<SDL_GPUTransferBuffer, decltype( release )> readback(
+        SDL_CreateGPUTransferBuffer( device.get(), &transfer ), release );
+    REQUIRE( readback );
+    for( int frame = 0; frame < 2; ++frame ) {
+        world.resident_to_scene[0] = frame ? -20.f : 0.f;
+        REQUIRE( stage_resident_instances( device.get(), world, instances ) );
+        REQUIRE( stage_draws( device.get(), world, commands, &original, true ) );
+        REQUIRE( frustum.stage( world ) );
+        auto *cmd = SDL_AcquireGPUCommandBuffer( device.get() );
+        REQUIRE( cmd );
+        auto *copy = SDL_BeginGPUCopyPass( cmd );
+        REQUIRE( copy );
+        REQUIRE( instances.record_delta( copy ) );
+        REQUIRE( commands.record_delta( copy ) );
+        REQUIRE( frustum.record_upload( copy ) );
+        SDL_EndGPUCopyPass( copy );
+        auto *filtered = frustum.record( cmd, commands.get(), instances.get() );
+        REQUIRE( filtered );
+        copy = SDL_BeginGPUCopyPass( cmd );
+        REQUIRE( copy );
+        const SDL_GPUBufferRegion src{ filtered, 0, command_bytes };
+        const SDL_GPUBufferRegion shadow{ commands.get(), 0, command_bytes };
+        const SDL_GPUTransferBufferLocation dst{ readback.get(), 0 };
+        const SDL_GPUTransferBufferLocation shadow_dst{ readback.get(), command_bytes };
+        SDL_DownloadFromGPUBuffer( copy, &src, &dst );
+        SDL_DownloadFromGPUBuffer( copy, &shadow, &shadow_dst );
+        SDL_EndGPUCopyPass( copy );
+        auto *fence = SDL_SubmitGPUCommandBufferAndAcquireFence( cmd );
+        REQUIRE( fence );
+        REQUIRE( SDL_WaitForGPUFences( device.get(), true, &fence, 1 ) );
+        SDL_ReleaseGPUFence( device.get(), fence );
+        const auto *result = static_cast<const SDL_GPUIndexedIndirectDrawCommand *>(
+                                 SDL_MapGPUTransferBuffer( device.get(), readback.get(), false ) );
+        REQUIRE( result );
+        const std::array<Uint32, 7> visible = frame ? std::array<Uint32, 7>{ 1, 0, 0, 1, 1, 1, 1 } :
+                                             std::array<Uint32, 7>{ 0, 1, 2, 0, 1, 1, 1 };
+        for( size_t i = 0; i < original.size(); ++i ) {
+            CAPTURE( frame, i );
+            auto expected = original[i];
+            expected.num_instances = visible[i];
+            CHECK( std::memcmp( &result[i], &expected, sizeof( expected ) ) == 0 );
+            CHECK( std::memcmp( &result[i + original.size()], &original[i], sizeof( expected ) ) == 0 );
+        }
+        SDL_UnmapGPUTransferBuffer( device.get(), readback.get() );
+        instances.commit_delta();
+        commands.commit_delta();
+        frustum.commit();
+    }
 }
 
 TEST_CASE( "fp3d_occlusion_keeps_bounds_touching_clip_planes",

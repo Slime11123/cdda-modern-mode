@@ -284,7 +284,8 @@ void secondary_motion::constrain( instance &avatar, const constraint &binding )
 }
 
 void secondary_motion::simulate( instance &avatar, spring_state &state, const bool advance,
-                                 const vec3 &translation, const float yaw_change, const vec4 &world_to_model )
+                                 const vec3 &translation, const float yaw_change, const vec4 &world_to_model,
+                                 const vec3 &wind )
 {
     const auto &resource = *avatar.resource();
     const auto &joint = state.joint;
@@ -326,7 +327,7 @@ void secondary_motion::simulate( instance &avatar, spring_state &state, const bo
         const auto stiff = scaled( direction, fixed_step * std::min( joint.stiffness, 100.f ) );
         const auto gravity = scaled( rotate_vector( world_to_model, joint.gravity_direction ),
                                      fixed_step * std::min( joint.gravity_power, 100.f ) );
-        next = add( current, add( inertial, add( stiff, gravity ) ) );
+        next = add( current, add( inertial, add( stiff, add( gravity, wind ) ) ) );
     }
     next = place_tail( root, next, length, direction );
     if( advance ) {
@@ -373,8 +374,9 @@ void secondary_motion::apply( instance &avatar, const std::uint64_t now, const s
         return;
     }
     const auto elapsed = previous_tick_ && now >= *previous_tick_ ? now - *previous_tick_ : 0;
+    const bool physics_enabled = view.springs_enabled && view.physics_quality > 0;
     if( elapsed > 250 || ( previous_tick_ && previous_tile_.has_value() != view.tile.has_value() ) ||
-        !view.springs_enabled ) {
+        !physics_enabled || view.relocated ) {
         reset();
     }
     if( previous_tile_ && view.tile ) {
@@ -388,7 +390,7 @@ void secondary_motion::apply( instance &avatar, const std::uint64_t now, const s
             pending_heading_ = std::remainder( pending_heading_ + view.heading - previous_heading_, 360.f );
         }
     }
-    const bool active = previous_tick_.has_value() && view.springs_enabled;
+    const bool active = previous_tick_.has_value() && physics_enabled;
     previous_tick_ = now;
     previous_tile_ = view.tile;
     previous_heading_ = view.heading;
@@ -400,14 +402,16 @@ void secondary_motion::apply( instance &avatar, const std::uint64_t now, const s
     for( const auto &binding : constraints_ ) {
         constrain( avatar, binding );
     }
-    if( !view.springs_enabled || springs_.empty() ) {
+    if( !physics_enabled || springs_.empty() ) {
         return;
     }
-    accumulator_ = std::min( fixed_step * max_steps, accumulator_ + ( active ? elapsed * .001f : 0.f ) );
-    const auto steps = std::min( max_steps, static_cast<unsigned>( accumulator_ / fixed_step ) );
+    const unsigned step_limit = view.physics_quality == 1 ? 2 : view.physics_quality == 3 ? 6 : max_steps;
+    accumulator_ = std::min( fixed_step * step_limit, accumulator_ + ( active ? elapsed * .001f : 0.f ) );
+    const auto steps = std::min( step_limit, static_cast<unsigned>( accumulator_ / fixed_step ) );
     accumulator_ -= steps * fixed_step;
     const float angle = view.heading * radians * .5f;
     const vec4 world_to_model{ 0.f, std::sin( angle ), 0.f, std::cos( angle ) };
+    const auto wind = scaled( rotate_vector( world_to_model, view.wind ), fixed_step * .12f );
     for( auto &state : springs_ ) {
         state.base_rotation = avatar.pose()[state.joint.node].rotation;
     }
@@ -428,7 +432,7 @@ void secondary_motion::apply( instance &avatar, const std::uint64_t now, const s
                 avatar.local_transform( state.joint.node ).rotation = state.base_rotation;
                 invalidate( state.joint.node );
             }
-            simulate( avatar, state, advance, local_shift, spin, world_to_model );
+            simulate( avatar, state, advance, local_shift, spin, world_to_model, wind );
         }
     }
 }

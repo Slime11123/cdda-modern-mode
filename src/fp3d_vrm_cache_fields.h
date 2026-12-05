@@ -4,6 +4,10 @@
 
 #include <tuple>
 
+#include <mmd/pmx.hpp>
+#include <mmd/vmd.hpp>
+
+#include "fp3d_mmd_rig.h"
 #include "fp3d_vrm_catalog.h"
 #include "fp3d_vrm_model.h"
 #include "fp3d_vrm_retarget.h"
@@ -29,6 +33,76 @@ VRM_CACHE_FIELDS( retargeted_pose, &retargeted_pose::rotations, &retargeted_pose
 VRM_CACHE_FIELDS( retargeted_clip, &retargeted_clip::duration, &retargeted_clip::loops, &retargeted_clip::frames );
 VRM_CACHE_FIELDS( retargeted_animations, &retargeted_animations::hips, &retargeted_animations::nodes,
                   &retargeted_animations::clips );
+VRM_CACHE_FIELDS( retargeted_activity_bank, &retargeted_activity_bank::hips,
+                  &retargeted_activity_bank::nodes, &retargeted_activity_bank::upper_body,
+                  &retargeted_activity_bank::clips );
+VRM_CACHE_FIELDS( mmd::VmdBoneKey, &mmd::VmdBoneKey::name, &mmd::VmdBoneKey::frame,
+                  &mmd::VmdBoneKey::translation, &mmd::VmdBoneKey::rotation,
+                  &mmd::VmdBoneKey::interpolation, &mmd::VmdBoneKey::physics );
+VRM_CACHE_FIELDS( mmd::VmdMorphKey, &mmd::VmdMorphKey::name, &mmd::VmdMorphKey::frame,
+                  &mmd::VmdMorphKey::weight );
+VRM_CACHE_FIELDS( mmd::VmdIkState, &mmd::VmdIkState::name, &mmd::VmdIkState::enabled );
+VRM_CACHE_FIELDS( mmd::VmdIkKey, &mmd::VmdIkKey::frame, &mmd::VmdIkKey::visible, &mmd::VmdIkKey::states );
+VRM_CACHE_FIELDS( mmd::VmdMotion, &mmd::VmdMotion::modelName, &mmd::VmdMotion::bones,
+                  &mmd::VmdMotion::morphs, &mmd::VmdMotion::ik );
+VRM_CACHE_FIELDS( fp3d_mmd::bone_description, &fp3d_mmd::bone_description::name,
+                  &fp3d_mmd::bone_description::parent, &fp3d_mmd::bone_description::position,
+                  &fp3d_mmd::bone_description::fixed_axis, &fp3d_mmd::bone_description::local_basis );
+VRM_CACHE_FIELDS( fp3d_mmd::rig_description, &fp3d_mmd::rig_description::bones,
+                  &fp3d_mmd::rig_description::humanoid, &fp3d_mmd::rig_description::leg_ik,
+                  &fp3d_mmd::rig_description::expressions, &fp3d_mmd::rig_description::meters_per_unit,
+                  &fp3d_mmd::rig_description::physics_available, &fp3d_mmd::rig_description::soft_vertices );
+VRM_CACHE_FIELDS( fp3d_mmd::draw_topology, &fp3d_mmd::draw_topology::source_vertices,
+                  &fp3d_mmd::draw_topology::indices );
+VRM_CACHE_FIELDS( mmd::PmxFormat, &mmd::PmxFormat::textEncoding, &mmd::PmxFormat::vertexIndexSize,
+                  &mmd::PmxFormat::textureIndexSize, &mmd::PmxFormat::materialIndexSize,
+                  &mmd::PmxFormat::boneIndexSize, &mmd::PmxFormat::morphIndexSize,
+                  &mmd::PmxFormat::rigidBodyIndexSize );
+VRM_CACHE_FIELDS( mmd::PmxMetadata, &mmd::PmxMetadata::version, &mmd::PmxMetadata::modelName,
+                  &mmd::PmxMetadata::englishName, &mmd::PmxMetadata::comment,
+                  &mmd::PmxMetadata::englishComment, &mmd::PmxMetadata::vertexCount,
+                  &mmd::PmxMetadata::textEncoding, &mmd::PmxMetadata::additionalUvCount );
+VRM_CACHE_FIELDS( mmd::PmxTexture, &mmd::PmxTexture::storedPath );
+VRM_CACHE_FIELDS( mmd::PmxMaterial, &mmd::PmxMaterial::name, &mmd::PmxMaterial::englishName,
+                  &mmd::PmxMaterial::diffuse, &mmd::PmxMaterial::specular, &mmd::PmxMaterial::shininess,
+                  &mmd::PmxMaterial::ambient, &mmd::PmxMaterial::drawFlags, &mmd::PmxMaterial::edgeColor,
+                  &mmd::PmxMaterial::edgeSize, &mmd::PmxMaterial::textureIndex,
+                  &mmd::PmxMaterial::sphereTextureIndex, &mmd::PmxMaterial::sphereMode,
+                  &mmd::PmxMaterial::toonMode, &mmd::PmxMaterial::toonTextureIndex, &mmd::PmxMaterial::memo,
+                  &mmd::PmxMaterial::indexCount );
+VRM_CACHE_FIELDS( mmd::PmxIkLink, &mmd::PmxIkLink::bone, &mmd::PmxIkLink::limited, &mmd::PmxIkLink::minimum,
+                  &mmd::PmxIkLink::maximum );
+VRM_CACHE_FIELDS( mmd::PmxBone, &mmd::PmxBone::name, &mmd::PmxBone::englishName, &mmd::PmxBone::position,
+                  &mmd::PmxBone::parent, &mmd::PmxBone::deformLayer, &mmd::PmxBone::flags,
+                  &mmd::PmxBone::tailOffset, &mmd::PmxBone::tailBone, &mmd::PmxBone::inheritParent,
+                  &mmd::PmxBone::inheritRatio, &mmd::PmxBone::fixedAxis, &mmd::PmxBone::localAxisX,
+                  &mmd::PmxBone::localAxisZ, &mmd::PmxBone::externalParentKey, &mmd::PmxBone::ikTarget,
+                  &mmd::PmxBone::ikLoopCount, &mmd::PmxBone::ikLimitAngle, &mmd::PmxBone::ikLinks );
+VRM_CACHE_FIELDS( mmd::PmxDisplayItem, &mmd::PmxDisplayItem::bone, &mmd::PmxDisplayItem::index );
+VRM_CACHE_FIELDS( mmd::PmxDisplayFrame, &mmd::PmxDisplayFrame::name, &mmd::PmxDisplayFrame::englishName,
+                  &mmd::PmxDisplayFrame::special, &mmd::PmxDisplayFrame::items );
+VRM_CACHE_FIELDS( mmd::PmxRigidBody, &mmd::PmxRigidBody::name, &mmd::PmxRigidBody::englishName,
+                  &mmd::PmxRigidBody::bone, &mmd::PmxRigidBody::group, &mmd::PmxRigidBody::collisionMask,
+                  &mmd::PmxRigidBody::shape, &mmd::PmxRigidBody::size, &mmd::PmxRigidBody::position,
+                  &mmd::PmxRigidBody::rotation, &mmd::PmxRigidBody::mass, &mmd::PmxRigidBody::linearDamping,
+                  &mmd::PmxRigidBody::angularDamping, &mmd::PmxRigidBody::restitution,
+                  &mmd::PmxRigidBody::friction, &mmd::PmxRigidBody::mode, &mmd::PmxRigidBody::physicsEnabled );
+VRM_CACHE_FIELDS( mmd::PmxJoint, &mmd::PmxJoint::name, &mmd::PmxJoint::englishName, &mmd::PmxJoint::type,
+                  &mmd::PmxJoint::bodyA, &mmd::PmxJoint::bodyB, &mmd::PmxJoint::position,
+                  &mmd::PmxJoint::rotation, &mmd::PmxJoint::translationMinimum,
+                  &mmd::PmxJoint::translationMaximum, &mmd::PmxJoint::rotationMinimum,
+                  &mmd::PmxJoint::rotationMaximum, &mmd::PmxJoint::translationSpring,
+                  &mmd::PmxJoint::rotationSpring, &mmd::PmxJoint::physicsEnabled );
+VRM_CACHE_FIELDS( mmd::PmxSoftBodyAnchor, &mmd::PmxSoftBodyAnchor::rigidBody, &mmd::PmxSoftBodyAnchor::vertex,
+                  &mmd::PmxSoftBodyAnchor::nearMode );
+VRM_CACHE_FIELDS( mmd::PmxSoftBody, &mmd::PmxSoftBody::name, &mmd::PmxSoftBody::englishName,
+                  &mmd::PmxSoftBody::shape, &mmd::PmxSoftBody::material, &mmd::PmxSoftBody::group,
+                  &mmd::PmxSoftBody::collisionMask, &mmd::PmxSoftBody::flags,
+                  &mmd::PmxSoftBody::bendingLinkDistance, &mmd::PmxSoftBody::clusterCount,
+                  &mmd::PmxSoftBody::totalMass, &mmd::PmxSoftBody::collisionMargin,
+                  &mmd::PmxSoftBody::aeroModel, &mmd::PmxSoftBody::config, &mmd::PmxSoftBody::cluster,
+                  &mmd::PmxSoftBody::iteration, &mmd::PmxSoftBody::materialConfig, &mmd::PmxSoftBody::anchors,
+                  &mmd::PmxSoftBody::pinnedVertices );
 VRM_CACHE_FIELDS( model_node, &model_node::parent, &model_node::rest_transform, &model_node::name,
                   &model_node::matrix, &model_node::mesh, &model_node::skin, &model_node::morph_weights );
 VRM_CACHE_FIELDS( vertex, &vertex::position, &vertex::normal, &vertex::tangent,

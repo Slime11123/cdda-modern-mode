@@ -1,4 +1,7 @@
 #include "handle_liquid.h"
+#if defined(TILES) && defined(ENABLE_FP3D)
+#include "fp3d_compositor.h"
+#endif
 
 #include <algorithm>
 #include <cstddef>
@@ -470,6 +473,9 @@ static bool handle_keg_or_ground_target( Character &player_character, item &liqu
             iexamine::pour_into_keg( target.pos, liquid, silent );
         } else {
             get_map().add_item_or_charges( target.pos, liquid );
+#if defined(TILES) && defined(ENABLE_FP3D)
+            fp3d_compositor::player_water_poured( liquid, target.pos );
+#endif
             liquid.charges = 0;
         }
         player_character.mod_moves( -100 );

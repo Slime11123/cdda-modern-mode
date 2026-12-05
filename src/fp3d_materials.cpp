@@ -52,6 +52,7 @@ std::vector<std::string> slot_keys;
 std::bitset<max_slots> opaque_slots;
 std::bitset<max_slots> painted_slots;
 std::unordered_map<unsigned, sprite_alpha_mask> sprite_alpha_masks;
+std::unordered_map<unsigned, sprite_alpha_mask> plant_alpha_masks;
 std::unordered_map<unsigned, float> fitted_sprite_aspects;
 std::size_t auxiliary_cursor = 0;
 std::size_t iris_auxiliary_cursor = 0;
@@ -113,6 +114,7 @@ void clear_slots()
     opaque_slots.reset();
     painted_slots.reset();
     sprite_alpha_masks.clear();
+    plant_alpha_masks.clear();
     fitted_sprite_aspects.clear();
     auxiliary_cursor = 0;
     iris_auxiliary_cursor = 0;
@@ -486,6 +488,14 @@ const tile_type *resolve_sprite( const tileset &set, const fp3d_snapshot::sprite
 const tile_type *resolve_vegetation( const tileset &set, std::string id,
                                      season_type current_season )
 {
+    if( id == "f_vine_up" && !set.find_tile_type_by_season( id, current_season ) ) { id = "t_shrub"; }
+    if( id == "f_plant_unharvested_overgrown" && !set.find_tile_type_by_season( id, current_season ) ) { id = "f_plant_harvest"; }
+    if( id == "f_dirtmound_shallow_seedling" && !set.find_tile_type_by_season( id, current_season ) ) { id = "f_plant_seedling"; }
+    if( id == "f_dirtmound_shallow_mature" && !set.find_tile_type_by_season( id, current_season ) ) { id = "f_plant_mature"; }
+    if( id == "f_dirtmound_shallow_harvest" && !set.find_tile_type_by_season( id, current_season ) ) { id = "f_plant_harvest"; }
+    if( id == "f_dirtmound_pile_seedling" && !set.find_tile_type_by_season( id, current_season ) ) { id = "f_plant_seedling"; }
+    if( id == "f_dirtmound_pile_mature" && !set.find_tile_type_by_season( id, current_season ) ) { id = "f_plant_mature"; }
+    if( id == "f_dirtmound_pile_harvest" && !set.find_tile_type_by_season( id, current_season ) ) { id = "f_plant_harvest"; }
     if( id.compare( 0, 2, "f_" ) != 0 ) {
         return resolve_terrain( set, std::move( id ), current_season );
     }
@@ -1172,6 +1182,10 @@ void prepare( const fp3d_snapshot::scene_snapshot &scene, const fp3d_snapshot::c
                 }
             }
         }
+        if( prop && tile.terrain.compare( 0, 11, "t_railroad_" ) == 0 &&
+            pending.size() < max_slots && model_keys.insert( "t_railroad_rubble" ).second ) {
+            pending.push_back( { "t_railroad_rubble", nullptr } );
+        }
         if( prop ) {
             std::string key = std::string( "$prop:" ) + prop->art;
             if( pending.size() < max_slots && model_keys.insert( key ).second ) {
@@ -1200,9 +1214,18 @@ void prepare( const fp3d_snapshot::scene_snapshot &scene, const fp3d_snapshot::c
             }
         }
         if( tile.furniture && pending.size() < max_slots ) {
-            if( tile.furniture->id == "f_planter_seedling" &&
-                model_keys.insert( "$plant:f_planter_seedling" ).second ) {
-                pending.push_back( { "$plant:f_planter_seedling", nullptr, true } );
+            const std::string &furn_id = tile.furniture->id;
+            if( furn_id == "f_planter_seedling" || furn_id == "f_planter_mature" ||
+                furn_id == "f_planter_harvest" || furn_id == "f_planter_unharvested_overgrown" ||
+                tile.furniture->shape == fp3d_furniture::kind::gap_pot ) {
+                std::string key = "$plant:" + furn_id;
+                if( model_keys.insert( key ).second ) {
+                    pending.push_back( { std::move( key ), nullptr, true } );
+                }
+            }
+            if( tile.furniture->shape == fp3d_furniture::kind::gap_pot &&
+                pending.size() < max_slots && model_keys.insert( "t_dirt" ).second ) {
+                pending.push_back( { "t_dirt", nullptr } );
             }
             // The UndeadPeople bed picture is cloth only. Fetch a second
             // opaque, real wood tile for frame rails instead of stretching
@@ -1266,6 +1289,7 @@ void prepare( const fp3d_snapshot::scene_snapshot &scene, const fp3d_snapshot::c
                 part.kind == role::frame || part.kind == role::cargo || part.kind == role::armor ||
                 part.id.find( "rotor" ) != std::string::npos ||
                 part.id.find( "engine_turbine_" ) == 0 ||
+                part.id == "crane_medium_internal" || part.id == "turret_mount" ||
                 part.id.find( "rail_wheel" ) == 0 || part.id == "spring_plate" ||
                 part.id == "boat_board" || part.id == "metal_boat_hull" ||
                 part.id == "plastic_boat_hull" || part.id == "carbonfiber_boat_hull" ||
@@ -1577,9 +1601,33 @@ void prepare( const fp3d_snapshot::scene_snapshot &scene, const fp3d_snapshot::c
                 tile = wood;
             }
         }
-        if( id == "$furniture:f_planter_seedling" ) {
+        const bool planter_crop = entry.plant && id.compare( 0, 17, "$plant:f_planter_" ) == 0;
+        const bool potted_crop = entry.plant && ( id == "$plant:f_indoor_plant" ||
+                                 id == "$plant:f_indoor_plant_y" );
+        const bool native_potted_crop = potted_crop && selected->get_tileset_id() == "UNDEAD_PEOPLE_BASE";
+        if( potted_crop && !native_potted_crop ) {
+            tile = resolve_vegetation( *selected, "t_shrub", season );
+        }
+        if( id == "$furniture:f_planter_seedling" || id == "$furniture:f_planter_mature" ||
+            id == "$furniture:f_planter_harvest" ||
+            id == "$furniture:f_planter_unharvested_overgrown" ) {
+            // The box and soil use the empty planter; foliage is a separate cutout.
             if( const auto *soil = resolve_vegetation( *selected, "f_planter", season ) ) {
                 tile = soil;
+            }
+        }
+        if( planter_crop ) {
+            const std::string stage = id.substr( 17 );
+            // UndeadPeople supplies transparent crop foregrounds, with the planter
+            // in the background layer. Other packs may bake the box into the art.
+            if( selected->get_tileset_id() == "UNDEAD_PEOPLE_BASE" ) {
+                if( auto native = selected->find_tile_type_by_season( id.substr( 7 ), season ) ) {
+                    tile = &native->tile();
+                } else {
+                    tile = resolve_vegetation( *selected, "f_plant_" + stage, season );
+                }
+            } else {
+                tile = resolve_vegetation( *selected, "f_plant_" + stage, season );
             }
         }
         int roof_rotation = 0;
@@ -1694,17 +1742,51 @@ void prepare( const fp3d_snapshot::scene_snapshot &scene, const fp3d_snapshot::c
                                   id.compare( 0, 30, "$plant:t_underbrush_harvested_" ) == 0 );
         const bool fit_monster = entry.image && entry.image->kind == fp3d_snapshot::sprite_kind::monster &&
                                  fp3d_snapshot::fitted_monster_height( entry.image->id ) > 0.f;
-        if( painted && ( ( entry.status && !trimmed_badge ) || id == "$plant:f_planter_seedling" ||
-                         trim_shrub || fit_monster ) ) {
+        if( painted && ( ( entry.status && !trimmed_badge ) || planter_crop ||
+                         potted_crop || trim_shrub || fit_monster ) ) {
             // Preserve the sprite silhouette and anchor the trimmed shrubs at ground level.
             std::array<Uint8, slot_size * slot_size * 4> pixels{};
             if( ReadRenderPixels( renderer, &slot, SDL_PIXELFORMAT_RGBA32,
                                       pixels.data(), slot_size * 4 ) == 0 ) {
+                if( native_potted_crop ) {
+                    // The 32x32 native sprites have terracotta below source row 23,
+                    // with the green stem extending through row 25 (yellow: row 26).
+                    // Strip the vessel and its outline while retaining leaf-edge pixels.
+                    const auto original = pixels;
+                    const bool yellow = id == "$plant:f_indoor_plant_y";
+                    const auto green = [&]( int x, int y ) {
+                        const auto *p = original.data() + ( y * slot_size + x ) * 4;
+                        return p[3] && p[1] > p[0] && p[1] > p[2];
+                    };
+                    for( int y = 0; y < slot_size; ++y ) {
+                        const int row = ( ( y - 2 ) * 2 + 1 ) * 32 / 120;
+                        if( row < 24 ) { continue; }
+                        for( int x = 0; x < slot_size; ++x ) {
+                            auto *p = pixels.data() + ( y * slot_size + x ) * 4;
+                            bool keep = row <= ( yellow ? 26 : 25 ) && green( x, y );
+                            if( !keep && row <= ( yellow ? 26 : 25 ) &&
+                                p[0] <= p[1] && p[0] <= p[2] ) {
+                                for( int dy = -2; dy <= 2 && !keep; ++dy ) {
+                                    for( int dx = -2; dx <= 2 && !keep; ++dx ) {
+                                        const int nx = x + dx, ny = y + dy;
+                                        keep = nx >= 0 && nx < slot_size && ny >= 0 &&
+                                               ny < slot_size && green( nx, ny );
+                                    }
+                                }
+                            }
+                            if( !keep ) { std::fill_n( p, 4, 0 ); }
+                        }
+                    }
+                }
                 float aspect = 1.f;
-                if( paint_trimmed( renderer, slot, pixels.data(), slot_size, slot_size, trim_shrub,
-                                   fit_monster ? &aspect : nullptr ) && fit_monster ) {
+                const bool trimmed = paint_trimmed( renderer, slot, pixels.data(), slot_size,
+                                     slot_size, trim_shrub || potted_crop, fit_monster ? &aspect : nullptr );
+                if( trimmed && fit_monster ) {
                     fitted_sprite_aspects.emplace( index, aspect );
                 }
+                if( native_potted_crop && !trimmed ) { painted = false; }
+            } else if( native_potted_crop ) {
+                painted = false;
             }
         }
         if( !painted && entry.field ) {
@@ -1777,6 +1859,29 @@ void prepare( const fp3d_snapshot::scene_snapshot &scene, const fp3d_snapshot::c
             }
         } else {
             sprite_alpha_masks.erase( index );
+        }
+        if( painted && entry.plant && id != "$plant:f_lilypad" &&
+            id.compare( 0, 13, "$plant:t_tree" ) != 0 &&
+            id.compare( 0, 14, "$plant:t_grass" ) != 0 &&
+            id != "$plant:f_decorative_tree" ) {
+            // The UV span starts and ends at texel centres (2.5 to 61.5).
+            // Keep both half-texel endpoints and every whole texel between.
+            constexpr int start = static_cast<int>( material_inset );
+            constexpr int span = slot_size - 2 * start;
+            std::array<Uint8, slot_size * slot_size * 4> rgba{};
+            if( ReadRenderPixels( renderer, &slot, SDL_PIXELFORMAT_RGBA32,
+                                  rgba.data(), slot_size * 4 ) == 0 ) {
+                sprite_alpha_mask mask;
+                mask.width = mask.height = span;
+                mask.pixels.resize( span * span );
+                for( int y = 0; y < span; ++y ) {
+                    for( int x = 0; x < span; ++x ) {
+                        mask.pixels[y * span + x] =
+                            rgba[( ( y + start ) * slot_size + x + start ) * 4 + 3] >= 128;
+                    }
+                }
+                plant_alpha_masks.insert_or_assign( index, std::move( mask ) );
+            }
         }
         opaque_slots.set( index, opaque );
         painted_slots.set( index, painted );
@@ -1920,6 +2025,14 @@ std::optional<uv_rect> lookup_horizons_gpu( const std::string &id )
 {
     const auto slot = slots.find( id );
     return slot != slots.end() && painted_slots[slot->second] ? lookup_gpu( id ) : std::nullopt;
+}
+
+const sprite_alpha_mask *plant_alpha( const std::string &key )
+{
+    const auto slot = slots.find( key );
+    if( slot == slots.end() ) { return nullptr; }
+    const auto found = plant_alpha_masks.find( slot->second );
+    return found == plant_alpha_masks.end() ? nullptr : &found->second;
 }
 
 bool gpu_rect_is_opaque( const uv_rect &uv )
@@ -2173,6 +2286,11 @@ static furniture_uv furniture_surfaces( const std::string &id, unsigned part_ind
         };
         const auto shell = crop( fp3d_furniture::world_prop_shell( *prop, part_index ) );
         furniture_uv result{ shell, shell, shell, shell };
+        if( prop->shape == fp3d_furniture::kind::gap_pot && part_index == 2 ) {
+            if( const auto soil = lookup_surface( "t_dirt" ) ) {
+                result = { soil, soil, soil, soil };
+            }
+        }
         if( prop->panel_part >= 0 && part_index == static_cast<unsigned>( prop->panel_part ) ) {
             if( prop->shape == fp3d_furniture::kind::prop_pedestal ||
                 prop->shape == fp3d_furniture::kind::prop_stump ||
@@ -2799,6 +2917,27 @@ static furniture_uv furniture_surfaces( const std::string &id, unsigned part_ind
 furniture_uv lookup_furniture_gpu( const std::string &id, unsigned part_index )
 {
     return furniture_surfaces( id, part_index, lookup_gpu );
+}
+
+furniture_uv vehicle_wire_box_uv( const fp3d_vehicle::part_view &part )
+{
+    if( !selected || selected->get_tileset_id() != "UNDEAD_PEOPLE_BASE" ||
+        !selected->find_tile_type_by_season( "vp_box", season ) ) {
+        return {};
+    }
+    const auto source = lookup_gpu( vehicle_key( part ) );
+    if( !source ) { return {}; }
+    const float u = ( source->right - source->left ) / 31.f;
+    const float v = ( source->bottom - source->top ) / 31.f;
+    const auto crop = [&]( int x, int y ) {
+        // Sample only the verified opaque texels, excluding the dark outline.
+        return uv_rect{ source->left + ( x + .2f ) * u, source->top + ( y + .2f ) * v,
+                        source->left + ( x + .8f ) * u, source->top + ( y + .8f ) * v };
+    };
+    const auto bright = part.broken ? crop( 25, 12 ) : crop( 2, 7 );
+    const auto metal = part.broken ? crop( 21, 26 ) : crop( 18, 27 );
+    const auto dark = part.broken ? crop( 27, 26 ) : crop( 2, 27 );
+    return { bright, metal, dark, metal };
 }
 
 furniture_uv rolling_trash_can_uv()

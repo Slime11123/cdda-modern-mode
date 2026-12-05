@@ -7,12 +7,6 @@
 namespace fp3d_vrm
 {
 
-struct secondary_view {
-    std::optional<std::array<int, 3>> tile;
-    float heading = 0.f;
-    bool springs_enabled = true;
-};
-
 class secondary_motion
 {
     public:
@@ -45,7 +39,7 @@ class secondary_motion
         void invalidate( std::uint32_t node );
         void constrain( instance &avatar, const constraint &binding );
         void simulate( instance &avatar, spring_state &state, bool advance, const vec3 &translation,
-                       float yaw_change, const vec4 &world_to_model );
+                       float yaw_change, const vec4 &world_to_model, const vec3 &wind );
 
         matrix4 orientation_{};
         std::vector<std::vector<std::uint32_t>> children_;

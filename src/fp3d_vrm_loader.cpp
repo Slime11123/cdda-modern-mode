@@ -264,7 +264,8 @@ texture_binding texture_info( const cgltf_texture *textures, const cgltf_texture
 
 void read_materials( model &result, const cgltf_data &data )
 {
-    std::size_t remaining_pixels = image_bytes;
+    std::vector<std::string_view> images;
+    images.reserve( data.images_count );
     for( std::size_t i = 0; i < data.images_count; ++i ) {
         const auto &image = data.images[i];
         require( !image.uri && image.buffer_view && image.mime_type &&
@@ -272,11 +273,9 @@ void read_materials( model &result, const cgltf_data &data )
                    std::string_view( image.mime_type ) == "image/jpeg" ),
                  "VRM images must use embedded PNG/JPEG buffer views" );
         const auto bytes = reinterpret_cast<const char *>( cgltf_buffer_view_data( image.buffer_view ) );
-        auto decoded = decode_model_image( std::string_view( bytes, image.buffer_view->size ),
-                                           remaining_pixels );
-        remaining_pixels -= decoded.rgba.size();
-        result.images.push_back( std::move( decoded ) );
+        images.emplace_back( bytes, image.buffer_view->size );
     }
+    result.images = decode_model_images( images, image_bytes );
     for( std::size_t i = 0; i < data.textures_count; ++i ) {
         const auto &source = data.textures[i];
         require( source.image, "VRM texture has no supported embedded image" );
@@ -387,9 +386,12 @@ void read_nodes_and_skins( model &result, const cgltf_data &data )
     require( result.node_order.size() == data.nodes_count, "Cyclic VRM node hierarchy" );
     const auto *scene = data.scene ? data.scene : data.scenes_count ? &data.scenes[0] : nullptr;
     if( scene ) {
+        std::vector<bool> seen_root( result.nodes.size() );
         for( std::size_t i = 0; i < scene->nodes_count; ++i ) {
             const auto root = optional_index( data.nodes, scene->nodes[i] );
-            require( root && !result.nodes[*root].parent, "Invalid VRM scene root" );
+            require( root && !result.nodes[*root].parent && !seen_root[*root],
+                     "Invalid or repeated VRM scene root" );
+            seen_root[*root] = true;
             result.scene_roots.push_back( *root );
         }
     } else {
@@ -436,7 +438,11 @@ void read_vertices( primitive &draw, const cgltf_primitive &input )
                 require( components == 2 && set < uv_sets, "Unsupported VRM texture coordinates" );
                 break;
             case cgltf_attribute_type_color:
-                require( ( components == 3 || components == 4 ) && !set, "Unsupported VRM vertex colors" );
+                // The material uses COLOR_0. Exporters can also preserve additional color layers.
+                if( set != 0 ) {
+                    continue;
+                }
+                require( components == 3 || components == 4, "Unsupported VRM vertex colors" );
                 break;
             case cgltf_attribute_type_tangent:
                 require( components == 4, "Invalid VRM tangents" );
@@ -672,12 +678,17 @@ model load_model( const std::string_view bytes )
     return result;
 }
 
-animation_library load_player_animations( const std::string_view bytes )
+namespace
 {
-    const auto json_size = glb::checked_json_size( bytes, bytes.size() );
+
+activity_animation_bank read_animation_bank( const std::string_view bytes,
+        const std::string_view sha256, const fp3d_player_model::activity_clip_definition *first,
+        const fp3d_player_model::activity_clip_definition *end )
+{
     require( bytes.size() <= animation_bundle_bytes, "Bundled player animations exceed the size limit" );
+    const auto json_size = glb::checked_json_size( bytes, bytes.size() );
     const auto digest = fp3d_iris::cache_sha256( bytes );
-    require( digest == animation_bundle_sha256, "Bundled player animation checksum does not match" );
+    require( digest == sha256, "Bundled player animation checksum does not match" );
     glb::check_json_depth( bytes.substr( glb::json_offset, json_size ) );
 
     std::size_t allocation_budget = 8 * 1024 * 1024;
@@ -689,31 +700,32 @@ animation_library load_player_animations( const std::string_view bytes )
     const std::unique_ptr<cgltf_data, decltype( &cgltf_free )> data( parsed, cgltf_free );
     require( status == cgltf_result_success && data && data->asset.version &&
              std::string_view( data->asset.version ) == "2.0", "Could not parse bundled glTF animations" );
+    const auto clip_count = static_cast<std::size_t>( end - first );
     require( data->nodes_count > 1 && data->nodes_count <= 128 && data->meshes_count == 0 &&
              data->images_count == 0 && data->skins_count == 0 && data->extensions_required_count == 0 &&
-             data->animations_count == player_action_names.size(), "Invalid bundled player animation rig" );
+             data->animations_count == clip_count, "Invalid bundled player animation rig" );
     require( data->buffers_count == 1 && !data->buffers[0].uri && data->bin &&
              data->buffers[0].size <= data->bin_size && data->bin_size - data->buffers[0].size <= 3,
              "Bundled player animations require one embedded buffer" );
     data->buffers[0].data = const_cast<void *>( data->bin );
     require( cgltf_validate( data.get() ) == cgltf_result_success, "Invalid bundled player animation storage" );
 
-    animation_library result;
+    activity_animation_bank result;
     result.content_hash = digest;
     read_nodes_and_skins( result.rig, *data );
-    std::array<bool, player_action_names.size()> seen{};
+    result.clips.resize( clip_count );
     for( std::size_t i = 0; i < data->animations_count; ++i ) {
         const auto &input = data->animations[i];
         require( input.name && input.channels_count > 1 && input.channels_count <= data->nodes_count * 2,
                  "Invalid bundled player animation channels" );
-        const auto name = std::find( player_action_names.begin(), player_action_names.end(),
-                                     std::string_view( input.name ) );
-        require( name != player_action_names.end(), "Unknown bundled player animation" );
-        const auto index = static_cast<std::size_t>( name - player_action_names.begin() );
-        require( !seen[index], "Duplicate bundled player animation" );
-        seen[index] = true;
+        const auto definition = std::find_if( first, end, [&]( const auto &clip ) {
+            return clip.name == input.name;
+        } );
+        require( definition != end, "Unknown bundled player animation" );
+        const auto index = static_cast<std::size_t>( definition - first );
         auto &clip = result.clips[index];
-        clip.loops = index != static_cast<unsigned>( player_action::death );
+        require( clip.tracks.empty(), "Duplicate bundled player animation" );
+        clip.loops = definition->loops;
         std::vector<std::array<bool, 2>> node_tracks( result.rig.nodes.size() );
         for( std::size_t j = 0; j < input.channels_count; ++j ) {
             const auto &channel = input.channels[j];
@@ -744,6 +756,8 @@ animation_library load_player_animations( const std::string_view bytes )
             animation_track track;
             track.node = node;
             track.kind = rotation ? track_kind::rotation : track_kind::translation;
+            track.times.reserve( times.count );
+            track.values.reserve( values.count );
             float previous = -1.f;
             for( std::size_t key = 0; key < times.count; ++key ) {
                 float time = 0.f;
@@ -770,6 +784,32 @@ animation_library load_player_animations( const std::string_view bytes )
         require( clip.duration > 0.f, "Bundled animation has no time span" );
     }
     return result;
+}
+
+} // namespace
+
+animation_library load_player_animations( const std::string_view bytes )
+{
+    std::array<fp3d_player_model::activity_clip_definition, player_action_names.size()> definitions;
+    for( std::size_t i = 0; i < definitions.size(); ++i ) {
+        definitions[i] = { player_action_names[i], i != static_cast<unsigned>( player_action::death ) };
+    }
+    auto bank = read_animation_bank( bytes, animation_bundle_sha256, definitions.data(),
+                                     definitions.data() + definitions.size() );
+    animation_library result;
+    result.rig = std::move( bank.rig );
+    std::move( bank.clips.begin(), bank.clips.end(), result.clips.begin() );
+    result.content_hash = std::move( bank.content_hash );
+    return result;
+}
+
+activity_animation_bank load_activity_animations( const std::string_view bytes, const std::size_t bank )
+{
+    const auto &definition = activity_banks.at( bank );
+    const auto *clips = fp3d_player_model::activity_clips.data();
+    return read_animation_bank( bytes, definition.sha256,
+                                clips + static_cast<unsigned>( definition.first ),
+                                clips + static_cast<unsigned>( definition.end ) );
 }
 
 } // namespace fp3d_vrm

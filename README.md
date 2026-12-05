@@ -32,12 +32,16 @@ Explore CDDA's world in a first-person 3D perspective, or switch back to classic
 
 *Actual development screenshots supplied by the developer. Graphics and performance depend on settings and hardware.*
 
-## Latest source development (2026-12-03)
+## Latest source development (2026-12-05)
 
 - **Three 3D views:** first-person, overhead and third-person, cycled with F6.
 - **VRM player models:** load models from `playermodels/`, with model selection, skeletal animation, expressions and caching. Bundled animation assets cover idle, walking, running, crouching, crouch walking and death.
 - **Advanced distance rendering:** ongoing development of Horizons and Cataclysm Iris integration.
 - **Controls and graphics:** updates to aiming, shooting, camera controls, vehicle interaction, shader materials and rendering.
+
+- **Player models and animation:** VRM and MMD (PMX) models load from `playermodels/`; shared animations cover locomotion and additional activities.
+- **Cataclysm Iris:** resident terrain lighting and camera-frustum filtering run on the GPU; tested with Photon v1.4 on Windows D3D12.
+- **World and title screen:** vehicle interactions, furniture and plant rendering, and the live 2D title-screen scenes have been updated.
 
 These are current main-branch development updates. Windows game downloads are available in Releases.
 
@@ -78,7 +82,7 @@ Game logic and many complex actions still use native CDDA validation and menus. 
 
 ## Recommended visual resources
 
-**Photon Shaders v1.4 (recommended; locally tested version, `photon_v1.4.zip`):** [Download from the author's Modrinth page](https://modrinth.com/shader/photon-shader/versions) · [Photon source](https://github.com/sixthsurge/photon). You can put a separately downloaded shader ZIP in `shaderpacks/` and select it using the F5 shaderpack settings. Cataclysm Iris adapts shaderpacks, with multi-pass rendering compatibility under active development.
+**Photon Shaders v1.4 (recommended; locally tested version, `photon_v1.4.zip`):** [Download from the author's Modrinth page](https://modrinth.com/shader/photon-shader/version/v1.4) · [Photon source](https://github.com/sixthsurge/photon). You can put a separately downloaded shader ZIP in `shaderpacks/` and select it using the F5 shaderpack settings. Cataclysm Iris adapts shaderpacks, with multi-pass rendering compatibility under active development.
 
 **UndeadPeople tileset (recommended for detailed sprite artwork):** [Xenikos/UndeadPeopleTileset](https://github.com/Xenikos/UndeadPeopleTileset). Install it separately under `gfx/` and select it in the game's graphics options. Compatibility varies with tileset versions.
 

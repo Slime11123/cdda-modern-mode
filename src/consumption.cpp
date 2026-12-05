@@ -22,6 +22,10 @@
 #include "calendar.h"
 #include "cata_utility.h"
 #include "character.h"
+#if defined(TILES) && defined(ENABLE_FP3D)
+#include "fp3d_compositor.h"
+#include "fp3d_player_actions.h"
+#endif
 #include "color.h"
 #include "contents_change_handler.h"
 #include "coordinates.h"
@@ -1936,7 +1940,20 @@ trinary Character::consume( item &target, bool force )
         return trinary::NONE;
     }
 
-    if( consume_med( target, *this ) || eat( target, *this, force ) ) {
+#if defined(TILES) && defined(ENABLE_FP3D)
+    const auto &comestible = target.get_comestible();
+    const bool chew = comestible && ( comestible->comesttype == comesttype_FOOD ||
+                                      target.has_flag( flag_USE_EAT_VERB ) );
+    const bool drink = comestible && comestible->comesttype == comesttype_DRINK;
+#endif
+    const bool medication = consume_med( target, *this );
+    if( medication || eat( target, *this, force ) ) {
+#if defined(TILES) && defined(ENABLE_FP3D)
+        if( !medication && is_avatar() && ( chew || drink ) ) {
+            using action = fp3d_player_model::activity_action;
+            fp3d_compositor::player_activity_started( chew ? action::eat : action::drink );
+        }
+#endif
 
         get_event_bus().send<event_type::character_consumes_item>( getID(), target.typeId() );
 

@@ -489,7 +489,7 @@ class mapgen_function_json : public mapgen_function_json_base, public virtual ma
         mapgen_function_json( JsonObject &&jsobj, dbl_or_var w,
                               const std::string &context,
                               const point_rel_omt &grid_offset, const point_rel_omt &grid_total );
-        ~mapgen_function_json() override = default;
+        ~mapgen_function_json() override;
 
         cata::value_ptr<mapgen_value<ter_id>> fill_ter;
         oter_id predecessor_mapgen;
@@ -597,7 +597,7 @@ int register_mapgen_function( const std::string &key );
  * Check that @p key is present in @ref oter_mapgen.
  */
 bool has_mapgen_for( const std::string &key );
-// Read literal placements from an unambiguous JSON mapgen without running it.
+// Read literal placements from a fixed-weight JSON mapgen without running it.
 // Empty means the definition depends on state or has unsupported terrain operations.
 std::vector<ter_id> mapgen_terrain_preview( const oter_t &terrain );
 /**

@@ -2960,6 +2960,7 @@ void iexamine::clear_overgrown( Character &you, const tripoint_bub_ms &examp )
     }
 
     player_activity act( ACT_HARVEST, to_moves<int>( 60_seconds ) );
+    act.placement = here.get_abs( examp );
     you.assign_activity( act );
     here.i_clear( examp );
     here.furn_set( examp, here.furn( examp )->plant->base );
@@ -3040,6 +3041,7 @@ void iexamine::harvest_plant( Character &you, const tripoint_bub_ms &examp, bool
         } else {
             const itype &type = *seed->type;
             player_activity act( ACT_HARVEST, to_moves<int>( 60_seconds ) );
+            act.placement = here.get_abs( examp );
             you.assign_activity( act );
             here.i_clear( examp );
 

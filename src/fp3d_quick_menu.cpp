@@ -102,6 +102,9 @@ class wheel : public cataimgui::window
             const float outer = std::min( std::min( viewport[2], viewport[3] ) * .38f, font * 11.5f );
             const float inner = outer * .36f;
             const auto mouse = ImGui::GetMousePos();
+            if( pages() > 1 && ImGui::GetIO().MouseWheel != 0.0f ) {
+                change_page( ImGui::GetIO().MouseWheel > 0.0f ? -1 : 1 );
+            }
             const int sector = sector_at( mouse.x - center.x, mouse.y - center.y, inner, outer,
                                           page_size() );
             const int hovered = sector < 0 ? -1 : page * 8 + sector;
@@ -147,7 +150,7 @@ class wheel : public cataimgui::window
                 draw->AddText( ImGui::GetFont(), font,
                                ImVec2( center.x + std::cos( angle ) * radius - extent.x / 2,
                                        center.y + std::sin( angle ) * radius - extent.y / 2 ),
-                               !options[index].enabled ? gold : active ? gold : white,
+                               !options[index].enabled ? IM_COL32( 140, 140, 140, 255 ) : active ? gold : white,
                                label.c_str(), nullptr, wrap );
             }
             draw->AddCircleFilled( center, inner - 3, fp3d_survival_style::background, 48 );
@@ -168,7 +171,7 @@ class wheel : public cataimgui::window
                 text( native_options.empty() ? options[selected].description : options[selected].label,
                       center.x, center.y + outer + font, white );
             }
-            text( pages() > 1 ? "点击执行 / PgUp、PgDn 翻页 / Esc 返回" :
+            text( pages() > 1 ? "点击执行 / 滚轮或 PgUp、PgDn 翻页 / Esc 返回" :
                   "点击执行 / 方向键选择 / Enter 确认 / Esc 返回", center.x, center.y + outer + font * 2.3f,
                   white );
             if( ImGui::IsMouseClicked( ImGuiMouseButton_Right ) ) {
@@ -182,7 +185,7 @@ class wheel : public cataimgui::window
             }
         }
     public:
-        wheel( const std::array<entry, 8> &choices, const std::string &caption,
+        wheel( const std::vector<entry> &choices, const std::string &caption,
                int percent ) : cataimgui::window( "快捷行动轮盘",
                            ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoBackground |
                            ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse ),
@@ -196,7 +199,7 @@ class wheel : public cataimgui::window
             }
         }
         wheel( const std::vector<uilist_entry> &choices, const std::string &caption,
-               int percent, int initial_page ) : wheel( std::array<entry, 8>{}, caption, percent ) {
+               int percent, int initial_page ) : wheel( std::vector<entry>{}, caption, percent ) {
             options.clear();
             native_options = choices;
             for( const auto &choice : native_options ) {
@@ -393,7 +396,8 @@ std::unique_ptr<cataimgui::window> create( int scale_percent )
 std::unique_ptr<cataimgui::window> create( const std::array<entry, 8> &choices,
         const std::string &heading, int scale_percent )
 {
-    return std::make_unique<wheel>( choices, heading, scale_percent );
+    return std::make_unique<wheel>( std::vector<entry>( choices.begin(), choices.end() ),
+                                    heading, scale_percent );
 }
 std::optional<entry> show()
 {
@@ -409,6 +413,11 @@ std::optional<entry> show()
     }
 }
 std::optional<entry> show( const std::array<entry, 8> &choices, const std::string &heading )
+{
+    return show_context( std::vector<entry>( choices.begin(), choices.end() ), heading );
+}
+
+std::optional<entry> show_context( const std::vector<entry> &choices, const std::string &heading )
 {
     const bool has_action = std::any_of( choices.begin(), choices.end(), []( const entry &choice ) {
         return choice.visible && choice.enabled && ( choice.action != ACTION_NULL || choice.command );

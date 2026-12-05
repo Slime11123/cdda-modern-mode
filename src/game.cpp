@@ -4520,6 +4520,12 @@ void game::draw( ui_adaptor &ui )
         return;
     }
 
+#if defined(TILES) && defined(ENABLE_FP3D)
+    if( is_native_menu_demo_worker() ) {
+        extern void update_native_menu_camera_for_draw();
+        update_native_menu_camera_for_draw();
+    }
+#endif
     ter_view_p.z() = ( u.pos_bub() + u.view_offset ).z();
 #if defined(ENABLE_FP3D)
     const bool capture_3d = fp3d_compositor::active() && ter_view_p.z() == u.posz();

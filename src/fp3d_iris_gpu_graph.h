@@ -85,6 +85,13 @@ struct graphics_stage {
     std::vector<SDL_GPUBuffer *> vertex_storage{};
     std::vector<SDL_GPUBuffer *> fragment_storage{};
     SDL_GPUBuffer *indexed_commands = nullptr;
+    // GPU-filtered draws must consume their updated command even in a singleton run.
+    bool indexed_commands_filtered = false;
+
+    bool uses_indirect_run( size_t first, size_t end ) const {
+        return indexed_commands && draws[first].indirect_index != SDL_MAX_UINT32 &&
+               ( indexed_commands_filtered || end - first > 1 );
+    }
 
     size_t indexed_run_end( size_t first, size_t limit ) const {
         const auto &draw = draws[first];
@@ -112,6 +119,7 @@ struct indexed_compute_dispatch {
     std::array<Uint32, 3> groups;
     std::vector<std::uint8_t> constants;
     std::vector<std::pair<SDL_GPUBuffer *, Uint32>> geometry;
+    bool direct_geometry = false;
 };
 
 struct compute_stage {
@@ -178,9 +186,11 @@ inline bool record_gpu_graph( SDL_GPUCommandBuffer *command,
         const std::function<bool( const graph_pass & )> &after_graphics = {},
         const std::function<bool( const graph_pass & )> &before_graphics = {},
         const std::map<std::string, graph_texture> &readonly_images = {}, SDL_GPUDevice *device = nullptr,
-        const std::map<std::string, graph_texture> &mip_images = {} )
+        const std::map<std::string, graph_texture> &mip_images = {},
+        const graph_validation *validated_plan = nullptr )
 {
-    const auto graph = validate_graph( external, passes, frame_output );
+    const auto local_validation = validated_plan ? graph_validation{} : validate_graph( external, passes, frame_output );
+    const auto &graph = validated_plan ? *validated_plan : local_validation;
     if( !graph.error.empty() ) {
         return SDL_SetError( "%s", graph.error.c_str() );
     }
@@ -252,8 +262,10 @@ inline bool record_gpu_graph( SDL_GPUCommandBuffer *command,
                             if( !device || !buffer || !size ) {
                                 return SDL_SetError( "Missing Iris indexed compute geometry in %s", pass.program.c_str() );
                             }
-                            auto &copy = geometry_copies[buffer];
-                            copy.size = std::max( copy.size, size );
+                            if( !dispatch.direct_geometry ) {
+                                auto &copy = geometry_copies[buffer];
+                                copy.size = std::max( copy.size, size );
+                            }
                         }
                     }
                 }
@@ -517,7 +529,8 @@ inline bool record_gpu_graph( SDL_GPUCommandBuffer *command,
                 for( const auto &draw : *stage.indexed_dispatches ) {
                     auto buffers = stage.storage_reads;
                     for( const auto &geometry : draw.geometry ) {
-                        buffers.push_back( geometry_copies.at( geometry.first ).buffer.get() );
+                        buffers.push_back( draw.direct_geometry ? geometry.first :
+                                            geometry_copies.at( geometry.first ).buffer.get() );
                     }
                     if( !dispatch( draw.groups, draw.constants, buffers ) ) {
                         return false;
@@ -616,8 +629,9 @@ inline bool record_gpu_graph( SDL_GPUCommandBuffer *command,
                         SDL_BindGPUFragmentSamplers( render, slot, &binding, 1 );
                     }
                 }
-                const bool recorded = end == index + 1 ? draw.record( render ) :
-                                      draw.record_indirect( render, stage.indexed_commands, end - index );
+                const bool recorded = stage.uses_indirect_run( index, end ) ?
+                                      draw.record_indirect( render, stage.indexed_commands, end - index ) :
+                                      draw.record( render );
                 if( !recorded ) {
                     SDL_EndGPURenderPass( render );
                     return false;

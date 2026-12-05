@@ -75,7 +75,7 @@ class scene_post
                 for( Uint32 instance = 0; instance < draw.instance_count; ) {
                     const Uint32 instances = std::min( draw.instance_count - instance, group_limit );
                     indexed_compute_dispatch dispatch{ { ( count + threads - 1 ) / threads, instances, 1 },
-                                                       constants, buffers };
+                                                       constants, buffers, draw.compute_readable_geometry };
                     const std::array<Uint32, 4> range{ draw.first_index + first, count,
                         draw.first_instance + instance, instances
                     };
@@ -133,6 +133,8 @@ class scene_post
             revision_ = compiled.revision;
             programs_.clear();
             compute_programs_.clear();
+            required_custom_uniforms_.clear();
+            graph_validation_ = {};
             compute_samplers_.reset();
             pack_textures_.reset();
             held_items_.reset();
@@ -183,6 +185,24 @@ class scene_post
                     return SDL_SetError( "%s (without gbuffers_water: %s)", primary_error.c_str(),
                                          fallback_error.c_str() );
                 }
+            }
+            graph_validation_ = validate_graph( graph_.external, graph_.passes, graph_.output );
+            if( !graph_validation_.error.empty() ) {
+                return SDL_SetError( "%s", graph_validation_.error.c_str() );
+            }
+            const auto require_uniforms = [&]( const shader_layout &layout ) {
+                for( const auto &[uniform, member] : layout.uniforms ) {
+                    if( properties_.uniform_expressions.count( uniform ) ) {
+                        required_custom_uniforms_.insert( uniform );
+                    }
+                }
+            };
+            for( const auto &[name, program] : programs_ ) {
+                require_uniforms( program.vertex );
+                require_uniforms( program.fragment );
+            }
+            for( const auto &[name, program] : compute_programs_ ) {
+                require_uniforms( program.layout );
             }
             if( !water_fallback_reason_.empty() ) {
                 SDL_LogInfo( SDL_LOG_CATEGORY_RENDER, "Iris native water fallback: %s",
@@ -275,22 +295,7 @@ class scene_post
                 if( same_history ) {
                     smoothing = previous->smoothing;
                 }
-                std::set<std::string> required;
-                const auto require_uniforms = [&]( const shader_layout &layout ) {
-                    for( const auto &[uniform, member] : layout.uniforms ) {
-                        if( properties_.uniform_expressions.count( uniform ) ) {
-                            required.insert( uniform );
-                        }
-                    }
-                };
-                for( const auto &[name, program] : programs_ ) {
-                    require_uniforms( program.vertex );
-                    require_uniforms( program.fragment );
-                }
-                for( const auto &[name, program] : compute_programs_ ) {
-                    require_uniforms( program.layout );
-                }
-                const auto error = apply_custom_uniforms( properties_, required, values, &smoothing, elapsed );
+                const auto error = apply_custom_uniforms( properties_, required_custom_uniforms_, values, &smoothing, elapsed );
                 if( !error.empty() ) {
                     return SDL_SetError( "%s", error.c_str() );
                 }
@@ -603,25 +608,41 @@ class scene_post
             }
             const auto &textures = images.textures.images();
             const auto *history = same_history && previous->images ? previous->images.get() : nullptr;
-            for( const auto &[name, image] : slot.cleared_inputs ) {
-                const auto &spec = images.specs.at( name );
+            const auto history_source = [&]( const std::string &name ) -> SDL_GPUTexture * {
                 const auto prior = graph_.history.find( name );
                 const bool custom = std::string_view( name ).substr( 0, custom_image_prefix.size() ) ==
                                     custom_image_prefix;
                 if( history && ( retain_render_history || custom ) && prior != graph_.history.end() &&
-                    history->specs.at( prior->second ) == spec ) {
-                    auto *copy = SDL_BeginGPUCopyPass( command );
-                    if( !copy ) {
-                        return false;
+                    history->specs.at( prior->second ) == images.specs.at( name ) ) {
+                    return history->textures.images().at( prior->second );
+                }
+                return nullptr;
+            };
+            SDL_GPUCopyPass *history_copy = nullptr;
+            for( const auto &[name, image] : slot.cleared_inputs ) {
+                if( auto *prior = history_source( name ) ) {
+                    const auto &spec = images.specs.at( name );
+                    if( !history_copy ) {
+                        history_copy = SDL_BeginGPUCopyPass( command );
+                        if( !history_copy ) {
+                            return false;
+                        }
                     }
                     SDL_GPUTextureLocation source{};
-                    source.texture = history->textures.images().at( prior->second );
+                    source.texture = prior;
                     SDL_GPUTextureLocation destination{};
                     destination.texture = image.get();
-                    SDL_CopyGPUTextureToTexture( copy, &source, &destination, spec.width, spec.height, spec.depth, false );
-                    SDL_EndGPUCopyPass( copy );
+                    SDL_CopyGPUTextureToTexture( history_copy, &source, &destination, spec.width, spec.height, spec.depth, false );
+                }
+            }
+            if( history_copy ) {
+                SDL_EndGPUCopyPass( history_copy );
+            }
+            for( const auto &[name, image] : slot.cleared_inputs ) {
+                if( history_source( name ) ) {
                     continue;
                 }
+                const auto &spec = images.specs.at( name );
                 const auto &clear = spec.clear_color;
                 SDL_GPUColorTargetInfo color{};
                 color.texture = image.get();
@@ -704,7 +725,7 @@ class scene_post
             if( !record_gpu_graph( command, graph_.external, graph_.passes, graph_.output,
                                    textures, stages,
                                    compute_stages, images.specs, after_geometry, before_stage, slot.readonly_images,
-                                   target.device(), slot.mip_images ) ||
+                                   target.device(), slot.mip_images, &graph_validation_ ) ||
                 !record_pack_display( command, graph_, images, target ) ) {
                 return false;
             }
@@ -1788,6 +1809,8 @@ class scene_post
         float dryness_half_life_ = 200.f;
         float eye_brightness_half_life_ = 10.f;
         pack_fullscreen_graph graph_;
+        graph_validation graph_validation_;
+        std::set<std::string> required_custom_uniforms_;
         graphics_program_set programs_;
         std::unique_ptr<program_samplers> compute_samplers_;
         std::map<std::string, loaded_compute_program> compute_programs_;

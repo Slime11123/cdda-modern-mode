@@ -34,6 +34,7 @@ std::unique_ptr<cataimgui::window> create( const std::array<entry, 8> &choices,
 // Drawing/selection only; the caller dispatches the returned native request.
 std::optional<entry> show();
 std::optional<entry> show( const std::array<entry, 8> &choices, const std::string &heading );
+std::optional<entry> show_context( const std::vector<entry> &choices, const std::string &heading );
 // Preserve native menu return values; cancellation returns to the caller's parent.
 std::unique_ptr<cataimgui::window> create_paged( const std::vector<uilist_entry> &choices,
         const std::string &heading, int scale_percent = 100, int page = 0 );

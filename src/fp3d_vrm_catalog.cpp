@@ -6,11 +6,14 @@
 #include <stdexcept>
 #include <utility>
 
+#include "fp3d_mmd_model.h"
 #include "fp3d_vrm_cache.h"
 #include "fp3d_vrm_file.h"
 #include "fp3d_vrm_glb.h"
 #include "json.h"
 #include "json_loader.h"
+#include "options.h"
+#include "path_info.h"
 
 namespace fp3d_vrm
 {
@@ -137,7 +140,7 @@ void read_metadata( const file_io::read_file &file, catalog_entry &entry )
     }
 }
 
-bool is_vrm_extension( const fs::path &path )
+std::wstring model_extension( const fs::path &path )
 {
     auto extension = path.extension().native();
     for( auto &character : extension ) {
@@ -145,7 +148,7 @@ bool is_vrm_extension( const fs::path &path )
             character += L'a' - L'A';
         }
     }
-    return extension == L".vrm";
+    return extension;
 }
 
 fs::path expected_root( const fs::path &directory, std::error_code &error )
@@ -239,7 +242,9 @@ bool model_catalog::refresh()
             files.disable_recursion_pending();
         }
         std::error_code status_error;
-        if( !is_vrm_extension( path ) || !files->is_regular_file( status_error ) ) {
+        const auto extension = model_extension( path );
+        const bool pmx = extension == L".pmx";
+        if( ( !pmx && extension != L".vrm" ) || !files->is_regular_file( status_error ) ) {
             continue;
         }
         const auto relative = path.lexically_relative( root );
@@ -247,14 +252,24 @@ bool model_catalog::refresh()
         catalog_entry entry;
         entry.name = path.stem().u8string();
         try {
-            const file_io::read_file source( root / relative, glb::json_offset, glb::file_limit );
+            const file_io::read_file source( root / relative, pmx ? 17 : glb::json_offset,
+                                             pmx ? fp3d_mmd::pmx_file_limit : glb::file_limit );
             entry.file_signature = source.signature;
             const auto previous = entries_.find( id );
             if( previous != entries_.end() && previous->second.file_signature == entry.file_signature ) {
                 entry = previous->second;
             } else {
                 changed = true;
-                read_metadata( source, entry );
+                if( pmx ) {
+                    const auto metadata = fp3d_mmd::probe( source.read( 0,
+                                          std::min( source.size(), fp3d_mmd::pmx_metadata_limit ) ) );
+                    entry.format = metadata.pmx21 ? format_version::pmx21 : format_version::pmx20;
+                    if( !metadata.name.empty() ) {
+                        entry.name = metadata.name;
+                    }
+                } else {
+                    read_metadata( source, entry );
+                }
             }
         } catch( const JsonError & ) {
             entry.error = "Invalid VRM metadata JSON";
@@ -287,17 +302,65 @@ const std::string &model_catalog::error() const
     return error_;
 }
 
-std::string model_catalog::read_model( const std::string_view id ) const
+file_io::read_file model_catalog::open_indexed_model( const std::string_view id ) const
 {
     const auto entry = entries_.find( id );
     if( entry == entries_.end() || !entry->second.error.empty() ) {
         throw std::runtime_error( "VRM model is no longer available in the catalog" );
     }
-    const file_io::read_file source( verified_root( directory_ ) / fs::u8path( entry->first ),
-                                     glb::json_offset, glb::file_limit );
+    const bool pmx = entry->second.format == format_version::pmx20 ||
+                     entry->second.format == format_version::pmx21;
+    file_io::read_file source( verified_root( directory_ ) / fs::u8path( entry->first ),
+                              pmx ? 17 : glb::json_offset,
+                              pmx ? fp3d_mmd::pmx_file_limit : glb::file_limit );
     if( source.signature != entry->second.file_signature ) {
-        throw std::runtime_error( "VRM model changed since refresh" );
+        throw std::runtime_error( "Player model changed since refresh" );
     }
+    return source;
+}
+
+std::string model_catalog::read_model( const std::string_view id ) const
+{
+    const auto source = open_indexed_model( id );
+    return source.read( 0, source.size() );
+}
+
+void model_catalog::verify_model( const std::string_view id ) const
+{
+    static_cast<void>( open_indexed_model( id ) );
+}
+
+std::string model_catalog::read_companion_file( const std::string_view id,
+        const std::string_view relative, const std::size_t encoded_limit ) const
+{
+    const auto entry = entries_.find( id );
+    if( entry == entries_.end() || !entry->second.error.empty() ) {
+        throw std::runtime_error( "Player model is no longer available in the catalog" );
+    }
+    if( relative.empty() || relative.size() > 1024 ||
+        relative.find_first_of( ":*?\"<>|" ) != std::string_view::npos ||
+        std::any_of( relative.begin(), relative.end(), []( unsigned char c ) { return c < 0x20; } ) ) {
+        throw std::runtime_error( "Invalid player model companion path" );
+    }
+    const auto texture = fs::u8path( relative );
+    if( texture.has_root_path() || !texture.has_filename() ) {
+        throw std::runtime_error( "Player model companion files must stay in their model folder" );
+    }
+    auto path = ( verified_root( directory_ ) / fs::u8path( entry->first ) ).parent_path();
+    for( const auto &segment : texture ) {
+        if( segment == L"." ) {
+            continue;
+        }
+        const auto &name = segment.native();
+        if( name.empty() || name.back() == L'.' || name.back() == L' ' ) {
+            throw std::runtime_error( "Player model companion files must stay in their model folder" );
+        }
+        path /= segment;
+        if( is_reparse_point( path ) ) {
+            throw std::runtime_error( "Player model companion path cannot pass through a reparse point" );
+        }
+    }
+    const file_io::read_file source( path, 4, encoded_limit );
     return source.read( 0, source.size() );
 }
 
@@ -307,13 +370,8 @@ std::optional<std::string> model_catalog::read_thumbnail( const std::string_view
     if( entry == entries_.end() || !entry->second.thumbnail ) {
         return std::nullopt;
     }
-    const file_io::read_file source( verified_root( directory_ ) / fs::u8path( entry->first ),
-                                     glb::json_offset, glb::file_limit );
-    if( source.signature != entry->second.file_signature ) {
-        throw std::runtime_error( "VRM model changed since refresh" );
-    }
-    const auto thumbnail = *entry->second.thumbnail;
-    return source.read( thumbnail.offset, thumbnail.size );
+    const auto source = open_indexed_model( id );
+    return load_cached_thumbnail( cache_, source, *entry->second.thumbnail );
 }
 
 model_catalog &game_catalog()
@@ -325,6 +383,21 @@ model_catalog &game_catalog()
 std::filesystem::path game_model_directory()
 {
     return model_directory();
+}
+
+std::filesystem::path game_cache_directory()
+{
+    return fs::u8path( PATH_INFO::user_dir() ) / "cache" / "playermodels";
+}
+
+std::filesystem::path enabled_game_cache_directory()
+{
+    return get_option<bool>( "FP3D_PLAYER_DISK_CACHE" ) ? game_cache_directory() : fs::path{};
+}
+
+std::uint64_t game_cache_limit()
+{
+    return static_cast<std::uint64_t>( get_option<int>( "FP3D_PLAYER_CACHE_LIMIT" ) ) * cache_mib;
 }
 
 } // namespace fp3d_vrm

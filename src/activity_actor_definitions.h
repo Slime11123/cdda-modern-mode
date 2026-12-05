@@ -542,6 +542,7 @@ class pickup_activity_actor : public activity_actor
         std::vector<item_location> target_items;
         std::vector<int> quantities;
         Pickup::pick_info info;
+        bool played_pickup_pose = false;
 
         /**
          * Position of the character when the activity is started. This is
@@ -1202,6 +1203,9 @@ class workout_activity_actor : public activity_actor
 
     public:
         explicit workout_activity_actor( const tripoint_bub_ms &loc ) : location( loc ) {}
+        bool catching_breath() const {
+            return rest_mode;
+        }
 
         // can assume different sub-activities
         const activity_id &get_type() const override {
@@ -1349,6 +1353,9 @@ class harvest_activity_actor : public activity_actor
         void start( player_activity &/*act*/, Character &/*who*/ ) override;
         void do_turn( player_activity &/*act*/, Character &/*who*/ ) override {};
         void finish( player_activity &act, Character &who ) override;
+        const tripoint_bub_ms &harvest_target() const {
+            return target;
+        }
 
         std::unique_ptr<activity_actor> clone() const override {
             return std::make_unique<harvest_activity_actor>( *this );
@@ -2520,6 +2527,9 @@ class butchery_activity_actor : public activity_actor
         void do_turn( player_activity &act, Character &you ) override;
         void finish( player_activity &act, Character & /* you */ ) override;
         void canceled( player_activity &act, Character &you ) override;
+        const item_location *current_corpse() const {
+            return bd.empty() ? nullptr : &bd.back().corpse;
+        }
 
         std::unique_ptr<activity_actor> clone() const override {
             return std::make_unique<butchery_activity_actor>( *this );

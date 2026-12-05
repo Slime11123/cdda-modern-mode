@@ -121,6 +121,12 @@ std::optional<vehicle_view> vehicle_status( const avatar &you, map &here )
 {
     const vehicle *car = fp3d_input::vehicle_controls_at( you, here );
     if( !car ) { return std::nullopt; }
+    return vehicle_status( you, here, *car );
+}
+
+vehicle_view vehicle_status( const avatar &you, map &here, const vehicle &vehicle_data )
+{
+    const vehicle *car = &vehicle_data;
     vehicle_view result;
     result.name = car->name;
     result.controlling = you.controlling_vehicle && car->player_in_control( here, you );

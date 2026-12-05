@@ -4,10 +4,15 @@
 
 class JsonObject;
 
+namespace fp3d_player_model
+{
+struct model;
+}
+
 namespace fp3d_vrm
 {
 
-struct model;
+using fp3d_player_model::model;
 void read_vrm1_extensions( model &result, const JsonObject &document );
 void read_vrm0_extensions( model &result, const JsonObject &document );
 void validate_humanoid( const model &result );

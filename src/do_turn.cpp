@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <map>
 #include <memory>
 #include <optional>
@@ -469,6 +470,9 @@ bool do_turn()
 #if defined(TILES) && defined(ENABLE_FP3D)
     fp3d_regression::turn_probe fp3d_probe;
 #endif
+    // The native title demo is a headless spectator. Never enter the
+    // player-input phase, even if a world update grants the avatar moves.
+    const bool menu_spectator = std::getenv( "CDDA_NATIVE_MENU_DEMO" ) != nullptr;
     if( g->is_game_over() ) {
         return turn_handler::cleanup_at_end();
     }
@@ -581,7 +585,9 @@ bool do_turn()
 #if defined(TILES) && defined(ENABLE_FP3D)
     fp3d_probe.stage( "player_action" );
 #endif
-    if( !u.has_effect( effect_sleep ) || g->uquit == QUIT_WATCH ) {
+    if( menu_spectator ) {
+        u.set_moves( 0 );
+    } else if( !u.has_effect( effect_sleep ) || g->uquit == QUIT_WATCH ) {
         if( u.get_moves() > 0 || g->uquit == QUIT_WATCH ) {
             while( u.get_moves() > 0 || g->uquit == QUIT_WATCH ) {
 #if defined(TILES) && defined(ENABLE_FP3D)
@@ -729,8 +735,13 @@ bool do_turn()
 #if defined(TILES) && defined(ENABLE_FP3D)
     fp3d_probe.stage( "player_turn" );
 #endif
-    g->mon_info_update();
-    u.process_turn();
+    // Only the camera anchor is excluded. NPCs, monsters, fields and vehicles
+    // have already advanced through their normal native simulation phases.
+    // The spectator has no needs, activities or player EOC dialogs to process.
+    if( !menu_spectator ) {
+        g->mon_info_update();
+        u.process_turn();
+    }
 #if defined(TILES) && defined(ENABLE_FP3D)
     fp3d_probe.stage( "weather_redraw" );
 #endif

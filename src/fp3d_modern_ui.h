@@ -21,7 +21,7 @@ void clear_resume();
 // Returns an owned request. The drawing callback never executes gameplay.
 std::optional<fp3d_inventory::operation> show( avatar &you, map &here, bool nearby = false,
         int initial_page = -1, std::optional<tripoint_abs_ms> pickup_target = std::nullopt,
-        std::optional<tripoint_abs_ms> crafting_position = std::nullopt );
+        std::optional<tripoint_abs_ms> crafting_position = std::nullopt, bool thinking = false );
 }
 #endif
 #endif

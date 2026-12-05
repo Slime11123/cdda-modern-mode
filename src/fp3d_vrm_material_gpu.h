@@ -31,10 +31,15 @@ struct material_uniforms {
     vec4 uv_scroll_rotation_time;
     vec4 flags;
     vec4 display{ 1.f, 0.f, 0.f, 0.f };
+    vec4 base_add{};
+    vec4 pmx_sphere_multiply{ 1.f, 1.f, 1.f, 1.f };
+    vec4 pmx_sphere_add{};
+    vec4 pmx_toon_multiply{ 1.f, 1.f, 1.f, 1.f };
+    vec4 pmx_toon_add{};
     std::array<texture_transform_uniforms, texture_slot_count> texture_transform;
 };
 
-static_assert( uv_sets == 4 && sizeof( material_uniforms ) == 29 * sizeof( vec4 ) );
+static_assert( uv_sets == 4 && sizeof( material_uniforms ) == 34 * sizeof( vec4 ) );
 
 struct gpu_material {
     material_uniforms uniforms{};
@@ -69,7 +74,7 @@ inline gpu_material make_gpu_material( const material &value )
     set_texture( emission_slot, value.emission );
     if( value.toon ) {
         const auto &toon = *value.toon;
-        uniforms.flags[0] = 1.f;
+        uniforms.flags[0] = value.pmx ? 2.f + value.sphere_mode : 1.f;
         uniforms.shade_shift = pack( toon.shade_color, toon.shading_shift );
         uniforms.emission_toony[3] = toon.shading_toony;
         uniforms.matcap_gi = pack( toon.matcap_factor, toon.gi_equalization );
@@ -107,7 +112,10 @@ inline SDL_GPUVertexInputState vrm_vertex_input()
         { 7, 0, SDL_GPU_VERTEXELEMENTFORMAT_USHORT4, offsetof( skin_vertex, joints ) + 4 * sizeof( std::uint16_t ) },
         { 8, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, offsetof( skin_vertex, weights ) },
         { 9, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, offsetof( skin_vertex, weights ) + sizeof( vec4 ) },
-        { 10, 0, SDL_GPU_VERTEXELEMENTFORMAT_UINT2, offsetof( skin_vertex, morph_range ) }
+        { 10, 0, SDL_GPU_VERTEXELEMENTFORMAT_UINT2, offsetof( skin_vertex, morph_range ) },
+        { 11, 0, SDL_GPU_VERTEXELEMENTFORMAT_UINT, offsetof( skin_vertex, pmx_skin_mode ) },
+        { 12, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3, offsetof( skin_vertex, sdef_center ) },
+        { 13, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3, offsetof( skin_vertex, sdef_half_delta ) }
     };
     return { buffers, std::size( buffers ), attributes, std::size( attributes ) };
 }

@@ -75,6 +75,7 @@ struct pack_properties {
     // Present when inspected with resolved shader options. An absent program
     // is enabled by default.
     std::map<std::string, bool> program_enabled;
+    bool dh_shadows = true;
     std::map<std::string, custom_uniform_expression> uniform_expressions;
     pack_buffer_flips buffer_flips;
     std::map<std::string, std::vector<std::string>> blend_modes;

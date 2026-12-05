@@ -23,6 +23,7 @@
 #if defined(TILES) && defined(ENABLE_FP3D)
 #include "fp3d_interaction.h"
 #include "fp3d_compositor.h"
+#include "fp3d_player_actions.h"
 #endif
 #include "activity_handlers.h"
 #include "advanced_inv.h"
@@ -2388,9 +2389,17 @@ void pickup_activity_actor::do_turn( player_activity &, Character &who )
         return;
     }
 
-    // False indicates that the player canceled pickup when met with some prompt
+    std::optional<Pickup::pickup_source> first_success;
+    // False indicates that the player canceled pickup when met with some prompt.
     const bool keep_going = Pickup::do_pickup( target_items, quantities, autopickup,
-                            stash_successful, info );
+                            stash_successful, info,
+                            !autopickup && !played_pickup_pose && who.is_avatar() ? &first_success : nullptr );
+    if( first_success ) {
+        played_pickup_pose = true;
+#if defined(TILES) && defined(ENABLE_FP3D)
+        fp3d_compositor::player_pickup_finished( first_success->tile, first_success->cargo );
+#endif
+    }
 
     // If there are items left we ran out of moves, so continue the activity
     // Otherwise, we are done.
@@ -2423,6 +2432,7 @@ void pickup_activity_actor::serialize( JsonOut &jsout ) const
     jsout.member( "starting_pos", starting_pos );
     jsout.member( "stash_successful", stash_successful );
     jsout.member( "autopickup", autopickup );
+    jsout.member( "played_pickup_pose", played_pickup_pose );
     jsout.member( "info", info );
 
     jsout.end_object();
@@ -2439,6 +2449,7 @@ std::unique_ptr<activity_actor> pickup_activity_actor::deserialize( JsonValue &j
     data.read( "starting_pos", actor.starting_pos );
     data.read( "stash_successful", actor.stash_successful );
     data.read( "autopickup", actor.autopickup );
+    data.read( "played_pickup_pose", actor.played_pickup_pose );
     data.read( "info", actor.info );
 
     return actor.clone();
@@ -5676,6 +5687,12 @@ void reload_activity_actor::finish( player_activity &act, Character &who )
         add_msg( m_info, _( "Can't reload the %s." ), reloadable_name );
         return;
     }
+
+#if defined(TILES) && defined(ENABLE_FP3D)
+    if( who.is_avatar() && ( reloadable.is_gun() || reloadable.is_magazine() ) ) {
+        fp3d_compositor::player_activity_started( fp3d_player_model::activity_action::reload );
+    }
+#endif
 
     if( ammo_is_filthy ) {
         reloadable.set_flag( flag_FILTHY );

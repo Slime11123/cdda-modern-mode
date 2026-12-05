@@ -1,4 +1,7 @@
 #include "activity_handlers.h"
+#if defined(TILES) && defined(ENABLE_FP3D)
+#include "fp3d_compositor.h"
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -408,15 +411,22 @@ void activity_handlers::fill_liquid_do_turn( player_activity *act, Character *yo
             case liquid_target_type::CONTAINER:
                 you->pour_into( act_ref.targets.at( 0 ), liquid, true, true );
                 break;
-            case liquid_target_type::MAP:
-                if( iexamine::has_keg( here.get_bub( act_ref.coords.at( 1 ) ) ) ) {
-                    iexamine::pour_into_keg( here.get_bub( act_ref.coords.at( 1 ) ), liquid, false );
+            case liquid_target_type::MAP: {
+                const auto target = here.get_bub( act_ref.coords.at( 1 ) );
+                if( iexamine::has_keg( target ) ) {
+                    iexamine::pour_into_keg( target, liquid, false );
                 } else {
-                    here.add_item_or_charges( here.get_bub( act_ref.coords.at( 1 ) ), liquid );
+                    here.add_item_or_charges( target, liquid );
+#if defined(TILES) && defined(ENABLE_FP3D)
+                    if( you->is_avatar() ) {
+                        fp3d_compositor::player_water_poured( liquid, target );
+                    }
+#endif
                     you->add_msg_if_player( _( "You pour %1$s onto the ground." ), liquid.tname() );
                     liquid.charges = 0;
                 }
                 break;
+            }
             case liquid_target_type::MONSTER:
                 liquid.charges = 0;
                 break;

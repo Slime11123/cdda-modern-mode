@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <deque>
 #include <iterator>
 #include <list>
 #include <map>
@@ -501,6 +502,81 @@ void draw_bullet_curses( map &m, const tripoint_bub_ms &t, const char bullet,
 } // namespace
 
 #if defined(TILES)
+#if defined(ENABLE_FP3D)
+namespace
+{
+using menu_effect_clock = std::chrono::steady_clock;
+struct menu_bullet_sample {
+    tripoint_bub_ms pos;
+    std::string tile;
+    menu_effect_clock::time_point start;
+};
+std::deque<menu_bullet_sample> menu_bullets;
+constexpr auto menu_bullet_frame_time = std::chrono::milliseconds( 35 );
+constexpr size_t menu_bullet_limit = 8;
+void queue_menu_bullet( const tripoint_bub_ms &pos, const std::string &tile )
+{
+    const auto now = menu_effect_clock::now();
+    while( !menu_bullets.empty() &&
+           menu_bullets.front().start + menu_bullet_frame_time <= now ) {
+        menu_bullets.pop_front();
+    }
+    // Bound the visual backlog even during automatic fire. The native damage
+    // and projectile simulation completes immediately, regardless of display.
+    if( menu_bullets.size() >= menu_bullet_limit ) {
+        menu_bullets.pop_back();
+    }
+    const auto start = menu_bullets.empty() ? now :
+                       std::max( now, menu_bullets.back().start + menu_bullet_frame_time );
+    menu_bullets.push_back( { pos, tile, start } );
+}
+struct menu_hit_sample {
+    tripoint_bub_ms pos;
+    std::string tile;
+    menu_effect_clock::time_point expires;
+};
+std::optional<menu_hit_sample> menu_hit;
+void queue_menu_hit( const tripoint_bub_ms &pos, const std::string &tile )
+{
+    menu_hit = menu_hit_sample{ pos, tile, menu_effect_clock::now() +
+                               std::chrono::milliseconds( 90 ) };
+}
+} // namespace
+
+void clear_native_menu_combat_effects();
+void clear_native_menu_combat_effects()
+{
+    menu_bullets.clear();
+    menu_hit.reset();
+    if( tilecontext ) {
+        tilecontext->void_bullet();
+        tilecontext->void_hit();
+    }
+}
+
+void draw_native_menu_combat_effects();
+void draw_native_menu_combat_effects()
+{
+    if( !tilecontext ) {
+        return;
+    }
+    const auto now = menu_effect_clock::now();
+    while( !menu_bullets.empty() &&
+           menu_bullets.front().start + menu_bullet_frame_time <= now ) {
+        menu_bullets.pop_front();
+    }
+    tilecontext->void_bullet();
+    if( !menu_bullets.empty() && menu_bullets.front().start <= now ) {
+        const auto &sample = menu_bullets.front();
+        tilecontext->init_draw_bullet( sample.pos, sample.tile );
+    }
+    if( menu_hit && now < menu_hit->expires ) {
+        tilecontext->init_draw_hit( menu_hit->pos, menu_hit->tile );
+    } else {
+        menu_hit.reset();
+    }
+}
+#endif
 /* Bullet Animation -- Maybe change this to animate the ammo itself flying through the air?*/
 // need to have a version where there is no player defined, possibly. That way shrapnel works as intended
 void game::draw_bullet( const tripoint_bub_ms &t, const int /*i*/,
@@ -530,6 +606,12 @@ void game::draw_bullet( const tripoint_bub_ms &t, const int /*i*/,
         : bullet == '`' ? bullet_shrapnel
         : bullet_unknown;
 
+#if defined(ENABLE_FP3D)
+    if( menu_demo_spectator_visibility() ) {
+        queue_menu_bullet( t, bullet_type );
+        return;
+    }
+#endif
     shared_ptr_fast<draw_callback_t> bullet_cb = make_shared_fast<draw_callback_t>( [&]() {
         tilecontext->init_draw_bullet( t, bullet_type );
     } );
@@ -610,6 +692,12 @@ void game::draw_hit_mon( const tripoint_bub_ms &p, const monster &m, const bool 
         return;
     }
 
+#if defined(ENABLE_FP3D)
+    if( menu_demo_spectator_visibility() ) {
+        queue_menu_hit( p, m.type->id.str() );
+        return;
+    }
+#endif
     shared_ptr_fast<draw_callback_t> hit_cb = make_shared_fast<draw_callback_t>( [&]() {
         tilecontext->init_draw_hit( p, m.type->id.str() );
     } );
@@ -656,6 +744,12 @@ void game::draw_hit_player( const Character &p, const int dam )
     const std::string &type = p.is_avatar() ? ( p.male ? player_male : player_female )
                               : p.male ? npc_male : npc_female;
 
+#if defined(ENABLE_FP3D)
+    if( menu_demo_spectator_visibility() ) {
+        queue_menu_hit( p.pos_bub(), type );
+        return;
+    }
+#endif
     shared_ptr_fast<draw_callback_t> hit_cb = make_shared_fast<draw_callback_t>( [&]() {
         tilecontext->init_draw_hit( p.pos_bub(), type );
     } );

@@ -16,9 +16,11 @@ struct vertex_morph_delta {
     vec3 position;
     vec3 normal;
     vec3 tangent;
+    vec2 uv{};
+    std::uint32_t uv_channel = 0;
 };
 
-static_assert( sizeof( vertex_morph_delta ) == 40 );
+static_assert( sizeof( vertex_morph_delta ) == 52 );
 
 enum class procedural_expression : unsigned { blink, look, mouth, none };
 

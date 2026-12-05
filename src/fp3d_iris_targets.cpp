@@ -202,6 +202,9 @@ pack_fullscreen_graph build_pack_fullscreen_graph(
         if( !targets.error.empty() ) {
             return { {}, {}, {}, program.name + ": " + targets.error };
         }
+        if( program.written_targets && *program.written_targets < targets.slots.size() ) {
+            targets.slots.resize( *program.written_targets );
+        }
         const bool display = program.name == "final" && program.bank == color_buffer_bank::scene &&
                              program.kind == pass_kind::fullscreen;
         if( display && !targets.slots.empty() ) {

@@ -1021,7 +1021,8 @@ std::optional<request> resolve( const std::string &command,
     }
     if( command == "FP3D_PANEL" || command == "FP3D_PICKUP_LONG" || command == "FP3D_MAP" ) {
         auto operation = fp3d_modern_ui::show( you, here, command == "FP3D_PICKUP_LONG",
-                                               command == "FP3D_MAP" ? 4 : -1 );
+                                               command == "FP3D_MAP" ? 4 : -1, std::nullopt,
+                                               std::nullopt, command == "FP3D_PANEL" );
         if( !operation ) {
             return std::nullopt;
         }
@@ -1065,7 +1066,12 @@ std::optional<request> resolve( const std::string &command,
         if( vp && !vp->vehicle().is_appliance() &&
             ( vp.avail_part_with_feature( "CONTROLS" ) ||
               vp.avail_part_with_feature( "CTRL_ELECTRONIC" ) ) ) {
-            return request{ ACTION_EXAMINE, standing, false };
+            if( command == "FP3D_INTERACT_LONG" ) {
+                candidate = tile_target( standing, you, here );
+            }
+            if( !candidate || !valid( *candidate, you, here ) || command == "FP3D_INTERACT" ) {
+                return request{ ACTION_EXAMINE, standing, false };
+            }
         }
     }
     if( !candidate || !valid( *candidate, you, here ) ) {
@@ -1135,6 +1141,45 @@ std::optional<request> resolve( const std::string &command,
         const int npc_id = can_chat ? npc->getID().get_value() : -1;
         action_id action = can_chat ? ACTION_CHAT :
                            opens ? ACTION_OPEN : items ? ACTION_PICKUP : closes ? ACTION_CLOSE : ACTION_EXAMINE_AND_PICKUP;
+        // First/third-person long E shares the overhead context catalogue.
+        // Keep the dedicated native stair/downspout wheel and adjacent reach.
+        const bool vertical_target = candidate->type == fp3d_targeting::kind::terrain &&
+                                     !can_chat &&
+                                     ( here.has_flag( ter_furn_flag::TFLAG_GOES_UP, p ) ||
+                                       here.has_flag( ter_furn_flag::TFLAG_GOES_DOWN, p ) ||
+                                       downspout_end( here, p ) != pipe_end::none );
+        if( command == "FP3D_INTERACT_LONG" && !fp3d_compositor::overhead() && !vertical_target ) {
+            auto choices = context_2d_entries( p, you, here, &*candidate );
+            choices.erase( std::remove_if( choices.begin(), choices.end(), []( const auto &entry ) {
+                return entry.action == ACTION_FIRE ||
+                       ( entry.command && std::string( entry.command ) == "MODERN_2D_TRAVEL" ) ||
+                       entry.action == ACTION_MOVE_UP || entry.action == ACTION_MOVE_DOWN;
+            } ), choices.end() );
+            for( auto &entry : choices ) {
+                if( p != you.pos_bub( here ) &&
+                    ( entry.action == ACTION_SLEEP || entry.action == ACTION_CONTROL_VEHICLE ) ) {
+                    entry.enabled = false;
+                    entry.description = "请先走到目标所在位置。";
+                }
+            }
+            const auto choice = fp3d_quick_menu::show_context( choices, "目标操作" );
+            if( !choice || !choice->enabled || !valid( *candidate, you, here ) ||
+                !fp3d_compositor::turn_based() ) {
+                return std::nullopt;
+            }
+            if( choice->action == ACTION_CHAT ) {
+                if( !fp3d_journal::dialogue_target( you, here, npc_id, candidate->position ) ) {
+                    return std::nullopt;
+                }
+                fp3d_inventory::operation operation;
+                operation.kind = fp3d_inventory::operation_kind::native;
+                operation.native_action = ACTION_CHAT;
+                operation.talking_npc_id = npc_id;
+                operation.destination_tile = candidate->position;
+                fp3d_inventory::stage( std::move( operation ) );
+            }
+            return resolve_2d_choice( *choice, p, you, here, &*candidate );
+        }
         if( candidate->type == fp3d_targeting::kind::vehicle ) {
             const auto vp = here.veh_at( p );
             const vehicle_part &part = vp->vehicle().part( candidate->vehicle_part );

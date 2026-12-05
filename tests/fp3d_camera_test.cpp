@@ -382,6 +382,51 @@ TEST_CASE( "fp3d_overhead_continuous_follow_preserves_position_and_velocity", "[
     CHECK( camera.relative_to( start, 2010 ).x == 0.f );
 }
 
+TEST_CASE( "fp3d_all_views_share_continuous_confirmed_motion", "[fp3d][camera]" )
+{
+    using namespace fp3d_camera;
+    follower motion;
+    const tripoint_abs_ms start( 1000000, -1000000, 0 );
+    motion.confirm( start, 100, false, true );
+    const auto step = start + tripoint_rel_ms::east;
+    motion.confirm( step, 220, true, true );
+    const auto second = step + tripoint_rel_ms::east;
+    const auto before = motion.relative_to( step, 340 );
+    motion.confirm( second, 340, true, true );
+    const auto after = motion.relative_to( second, 340 );
+    CHECK( before.x == Approx( after.x + 1.f ) );
+    orbit overhead;
+    float last = after.x;
+    for( unsigned tick = 341; tick <= 460; ++tick ) {
+        const auto anchor = motion.relative_to( second, tick );
+        const pose first{ 37.f, 12.f, anchor };
+        const auto third = third_person_pose( anchor, 37.f, 12.f, third_default_distance );
+        const auto top = orbit_pose( overhead, anchor.x, anchor.y );
+        const auto third_base = third_person_pose( {}, 37.f, 12.f, third_default_distance );
+        const auto top_base = orbit_pose( overhead, 0.f, 0.f );
+        CHECK( first.eye.x >= last );
+        CHECK( third.eye.x - third_base.eye.x == Approx( first.eye.x ).margin( .00001 ) );
+        CHECK( top.eye.x - top_base.eye.x == Approx( first.eye.x ).margin( .00001 ) );
+        last = first.eye.x;
+    }
+    // A repeated snapshot (including a failed step) leaves the trajectory intact.
+    const auto current = motion.relative_to( second, 460 );
+    motion.confirm( second, 460, true, true );
+    CHECK( motion.relative_to( second, 460 ).x == current.x );
+    CHECK( motion.relative_to( second, 1500 ).x == 0.f );
+    // Doorway collision keeps the maximum safe fraction of the anchor offset.
+    const offset centre{ 0.f, 0.f, eye_height };
+    const offset visual{ -.8f, 0.f, eye_height };
+    const auto clipped = clip_camera_eye( centre, visual,
+    []( const offset &p ) { return p.x <= -.25f; } );
+    CHECK( clipped.x > -.25f );
+    CHECK( clipped.x < -.24f );
+    CHECK( clipped.height == centre.height );
+    const auto upstairs = second + tripoint_rel_ms::above;
+    motion.confirm( upstairs, 1510, true, true );
+    CHECK( motion.relative_to( upstairs, 1510 ).x == 0.f );
+}
+
 TEST_CASE( "fp3d_camera_follows_only_confirmed_positions", "[fp3d][camera]" )
 {
     fp3d_camera::follower camera;

@@ -3,6 +3,7 @@
 #define CATA_SRC_FP3D_GEOMETRY_CURVED_H
 
 #include "fp3d_geometry.h"
+#include "sprite_alpha_mask.h"
 #include <utility>
 
 // Source-preserving geometry generators for the existing curved furniture,
@@ -213,6 +214,247 @@ void crossed_plant( Sink &sink, float x, float z, float height, bool grass, cons
             vertex( 0, 1 );
             sink.end();
         }
+    }
+}
+
+
+// Build the union of two thin pixel extrusions, using the same texel grid
+// as the nearest-sampled atlas. Emit only exposed faces, so the crossed
+// centre has no overlapping caps or internal walls. The axis basis is
+// right-handed: A=(1,0,1), B=(-1,0,1), height=(0,1,0).
+template<typename Sink, typename UV>
+void closed_crossed_cutout( Sink &sink, float x, float z, float height, float width,
+                           float half, float surface_y, const UV &uv,
+                           const sprite_alpha_mask &mask )
+{
+    using p3 = std::array<float, 3>;
+    using p2 = std::array<float, 2>;
+    constexpr float inv_sqrt2 = .70710678118f;
+    const float extent = width / inv_sqrt2;
+    const auto edge = []( int i, int n ) {
+        // First/last atlas texels occupy half a texel within the UV inset.
+        return i == 0 ? 0.f : i == n ? 1.f : ( i - .5f ) / ( n - 1 );
+    };
+    const auto center = []( int i, int n ) {
+        return static_cast<float>( i ) / ( n - 1 );
+    };
+    if( mask.width < 2 || mask.height < 2 ) { return; }
+    std::vector<float> bounds;
+    for( int i = 0; i <= mask.width; ++i ) {
+        bounds.push_back( ( edge( i, mask.width ) - .5f ) * extent );
+    }
+    bounds.push_back( -half );
+    bounds.push_back( half );
+    std::sort( bounds.begin(), bounds.end() );
+    bounds.erase( std::unique( bounds.begin(), bounds.end(), []( float a, float b ) {
+        return std::abs( a - b ) < 1e-6f;
+    } ), bounds.end() );
+    const int n = static_cast<int>( bounds.size() ) - 1;
+    const int rows = mask.height;
+    std::vector<int> pixel( n );
+    std::vector<bool> core( n );
+    for( int i = 0; i < n; ++i ) {
+        const float mid = .5f * ( bounds[i] + bounds[i + 1] );
+        core[i] = std::abs( mid ) < half;
+        pixel[i] = std::clamp( static_cast<int>(
+            std::floor( ( mid / extent + .5f ) * ( mask.width - 1 ) + .5f ) ),
+            0, mask.width - 1 );
+    }
+    // Cell ownership: 1=A sheet, 2=B sheet. At intersections A owns the
+    // material, but the interior faces of both sheets are removed.
+    std::vector<unsigned char> cells( n * n * rows, 0 );
+    const auto index = [&]( int a, int b, int y ) { return ( y * n + b ) * n + a; };
+    for( int y = 0; y < rows; ++y ) {
+        for( int b = 0; b < n; ++b ) {
+            for( int a = 0; a < n; ++a ) {
+                if( core[b] && mask.opaque( pixel[a], rows - 1 - y ) ) {
+                    cells[index( a, b, y )] = 1;
+                } else if( core[a] && mask.opaque( mask.width - 1 - pixel[b], rows - 1 - y ) ) {
+                    cells[index( a, b, y )] = 2;
+                }
+            }
+        }
+    }
+    const auto get = [&]( int a, int b, int y ) -> unsigned char {
+        return a < 0 || b < 0 || y < 0 || a >= n || b >= n || y >= rows ?
+               0 : cells[index( a, b, y )];
+    };
+    const auto world = [&]( const p3 &p ) -> p3 {
+        return { x + ( p[0] - p[1] ) * inv_sqrt2,
+                 surface_y + .015f + p[2],
+                 z + ( p[0] + p[1] ) * inv_sqrt2 };
+    };
+    const auto normal = [&]( const p3 &p ) -> p3 {
+        return { ( p[0] - p[1] ) * inv_sqrt2, p[2],
+                 ( p[0] + p[1] ) * inv_sqrt2 };
+    };
+    const auto emit = [&]( const std::array<p3, 4> &pts, p3 out,
+                           const std::array<p2, 4> &tex ) {
+        const auto v = normal( out );
+        std::array<p3, 4> p;
+        for( size_t i = 0; i < p.size(); ++i ) { p[i] = world( pts[i] ); }
+        const p3 d{ p[1][0]-p[0][0], p[1][1]-p[0][1], p[1][2]-p[0][2] };
+        const p3 e{ p[2][0]-p[0][0], p[2][1]-p[0][1], p[2][2]-p[0][2] };
+        const bool reverse = ( d[1]*e[2]-d[2]*e[1] )*v[0] +
+                             ( d[2]*e[0]-d[0]*e[2] )*v[1] +
+                             ( d[0]*e[1]-d[1]*e[0] )*v[2] < 0.f;
+        sink.normal( v[0], v[1], v[2] );
+        for( int i = 0; i < 4; ++i ) {
+            const int j = reverse ? 3-i : i;
+            sink.texcoord( uv.left + ( uv.right - uv.left ) * tex[j][0],
+                           uv.bottom + ( uv.top - uv.bottom ) * tex[j][1] );
+            sink.point( p[j][0], p[j][1], p[j][2] );
+        }
+    };
+    // Greedy runs along the sheet's width on broad faces. A single row is
+    // sufficient to keep alpha boundaries exact and geometry counts bounded.
+    sink.begin( primitive::quads );
+    for( int y = 0; y < rows; ++y ) {
+        const float lo = height * edge( y, rows );
+        const float hi = height * edge( y + 1, rows );
+        for( int b = 0; b < n; ++b ) {
+            for( int a = 0; a < n; ++a ) {
+                const auto owner = get( a, b, y );
+                if( !owner ) { continue; }
+                const float al = bounds[a], ar = bounds[a+1];
+                const float bl = bounds[b], br = bounds[b+1];
+                const int px = owner == 1 ? pixel[a] : mask.width - 1 - pixel[b];
+                // All side UVs lie strictly in a known opaque texel. A
+                // nonzero area prevents a singular PBR tangent basis.
+                const float u = center( px, mask.width );
+                const float v = center( y, rows );
+                const float du = .2f / ( mask.width - 1 );
+                const float dv = .2f / ( rows - 1 );
+                const float ul = std::clamp( u-du, 0.f, 1.f );
+                const float ur = std::clamp( u+du, 0.f, 1.f );
+                const float vl = std::clamp( v-dv, 0.f, 1.f );
+                const float vr = std::clamp( v+dv, 0.f, 1.f );
+                const std::array<p2,4> patch{ {{ul,vl},{ur,vl},{ur,vr},{ul,vr}} };
+                for( int d : {-1,1} ) {
+                    if( !get( a+d,b,y ) ) {
+                        const bool broad = owner == 2;
+                        // Broad B face: merge the contiguous B run once.
+                        if( !broad || b == 0 || get(a,b-1,y)!=owner || get(a+d,b-1,y) ) {
+                            int end = b+1;
+                            if( broad ) {
+                                while( end<n && get(a,end,y)==owner && !get(a+d,end,y) ) { ++end; }
+                            }
+                            const float far = bounds[end];
+                            const float p = d<0 ? al : ar;
+                            const float u0 = .5f-bl/extent, u1 = .5f-far/extent;
+                            const std::array<p2,4> art{ {{u0,edge(y,rows)},{u1,edge(y,rows)},
+                                {u1,edge(y+1,rows)},{u0,edge(y+1,rows)}} };
+                            emit( {{{p,bl,lo},{p,far,lo},{p,far,hi},{p,bl,hi}}},
+                                  {static_cast<float>(d),0,0}, broad?art:patch );
+                        }
+                    }
+                    if( !get(a,b+d,y) ) {
+                        const bool broad = owner == 1;
+                        if( !broad || a == 0 || get(a-1,b,y)!=owner || get(a-1,b+d,y) ) {
+                            int end=a+1;
+                            if( broad ) {
+                                while( end<n && get(end,b,y)==owner && !get(end,b+d,y) ) { ++end; }
+                            }
+                            const float far=bounds[end];
+                            const float p=d<0?bl:br;
+                            const float u0=.5f+al/extent, u1=.5f+far/extent;
+                            const std::array<p2,4> art{ {{u0,edge(y,rows)},{u1,edge(y,rows)},
+                                {u1,edge(y+1,rows)},{u0,edge(y+1,rows)}} };
+                            emit( {{{al,p,lo},{far,p,lo},{far,p,hi},{al,p,hi}}},
+                                  {0,static_cast<float>(d),0}, broad?art:patch );
+                        }
+                    }
+                    if( !get(a,b,y+d) ) {
+                        const float p=d<0?lo:hi;
+                        emit( {{{al,bl,p},{ar,bl,p},{ar,br,p},{al,br,p}}},
+                              {0,0,static_cast<float>(d)},patch );
+                    }
+                }
+            }
+        }
+    }
+    sink.end();
+}
+
+// One source texel of thickness, capped for unusually large vegetation. The
+// faces retain the entire original cutout texture; only exposed alpha edges
+// have a side wall. All UVs remain local to the instance's atlas rectangle.
+template<typename Sink, typename UV>
+void thick_crossed_plant( Sink &sink, float x, float z, float height, bool grass,
+                          const UV &uv, const sprite_alpha_mask *mask,
+                          float surface_y = 0.f, float width_override = 0.f )
+{
+    if( !grass && ( !mask || mask->width <= 0 || mask->height <= 0 ) ) {
+        crossed_plant( sink, x, z, height, grass, uv, surface_y, width_override );
+        return;
+    }
+    const float width = width_override > 0.f ? width_override : plant_width( height );
+    constexpr float inv_sqrt2 = .70710678118f;
+    const float half = .5f * std::min( .045f, width / ( 32.f * inv_sqrt2 ) );
+    if( !grass ) {
+        closed_crossed_cutout( sink, x, z, height, width, half, surface_y, uv, *mask );
+        return;
+    }
+    using point2 = std::array<float, 2>;
+    for( const float diagonal : { -1.f, 1.f } ) {
+        const float nx = -diagonal * inv_sqrt2;
+        const float nz = inv_sqrt2;
+        const auto vertex = [&]( point2 p, float depth, point2 tex ) {
+            sink.texcoord( uv.left + ( uv.right - uv.left ) * tex[0],
+                           uv.bottom + ( uv.top - uv.bottom ) * tex[1] );
+            sink.point( x + ( p[0] - .5f ) * width + nx * depth,
+                        surface_y + .015f + ( diagonal > 0.f ? .002f : 0.f ) + p[1] * height,
+                        z + diagonal * ( p[0] - .5f ) * width + nz * depth );
+        };
+        // Side normals are in the original sheet plane, perpendicular to the
+        // edge. The caller provides the outward direction (including holes).
+        const auto side = [&]( point2 a, point2 b, point2 ta, point2 tb,
+                               float out_u, float out_v ) {
+            const float length = std::hypot( out_u, out_v );
+            if( length <= 0.f ) { return; }
+            sink.normal( inv_sqrt2 * out_u / length, out_v / length,
+                         diagonal * inv_sqrt2 * out_u / length );
+            sink.begin( primitive::quads );
+            vertex( a, -half, ta );
+            vertex( b, -half, tb );
+            vertex( b, half, tb );
+            vertex( a, half, ta );
+            sink.end();
+        };
+        const auto face = [&]( const auto &points, float depth, primitive type ) {
+            const float sign = depth > 0.f ? 1.f : -1.f;
+            sink.normal( sign * nx, 0.f, sign * nz );
+            sink.begin( type );
+            if( sign < 0.f ) {
+                for( auto it = points.rbegin(); it != points.rend(); ++it ) {
+                    vertex( *it, depth, *it );
+                }
+            } else {
+                for( const auto &p : points ) { vertex( p, depth, p ); }
+            }
+            sink.end();
+        };
+        if( grass ) {
+            // Preserve the native seven triangular blade silhouettes.
+            for( int blade = 0; blade < 7; ++blade ) {
+                const float left = blade / 7.f;
+                const float right = ( blade + 1 ) / 7.f;
+                const std::array<point2, 3> triangle{ {
+                        { left, 0.f }, { right, 0.f },
+                        { left + ( right - left ) * .65f, blade % 2 ? .7f : 1.f }
+                    } };
+                face( triangle, -half, primitive::triangles );
+                face( triangle, half, primitive::triangles );
+                for( size_t e = 0; e < triangle.size(); ++e ) {
+                    const auto &a = triangle[e];
+                    const auto &b = triangle[( e + 1 ) % triangle.size()];
+                    side( a, b, a, b, ( b[1] - a[1] ) * height,
+                          -( b[0] - a[0] ) * width / inv_sqrt2 );
+                }
+            }
+            continue;
+        }
+
     }
 }
 

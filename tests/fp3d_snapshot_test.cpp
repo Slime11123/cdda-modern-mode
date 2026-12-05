@@ -28,14 +28,17 @@
 #include "fp3d_iris_block_light.h"
 #include "fp3d_iris_frame.h"
 #include "fp3d_iris_materials.h"
+#include "fp3d_iris_pack.h"
 #include "fp3d_materials.h"
 #include "fp3d_scene.h"
 #include "item.h"
 #include "item_location.h"
+#include "json_loader.h"
 #include "level_cache.h"
 #include "map.h"
 #include "map_helpers.h"
 #include "map_memory.h"
+#include "mapgen.h"
 #include "mapdata.h"
 #include "monster.h"
 #include "npc.h"
@@ -386,6 +389,387 @@ TEST_CASE( "fp3d_vehicle_prototype_manifest", "[.][vehicle_manifest]" )
         output << id << '\t' << count << '\n';
     }
     REQUIRE( output.good() );
+}
+
+TEST_CASE( "fp3d_vehicle_rider_pose_matches_interpolated_seat", "[fp3d][geometry][vehicle][p18]" )
+{
+    prepare_scene();
+    avatar &you = get_avatar();
+    map &here = get_map();
+    const auto mount = you.pos_bub( here ) + tripoint_rel_ms( 5, 5, 0 );
+    REQUIRE( here.add_vehicle( vproto_id( "pickup" ), mount, 0_degrees, 100, 0 ) );
+    refresh_vision( here, mount.z() );
+    auto scene = fp3d_snapshot::capture( you, here );
+    REQUIRE( scene.vehicles.size() == 1 );
+    auto &v = scene.vehicles.front();
+    v.render_identity = 12347;
+    v.velocity_vmi = 0;
+    v.steering_degrees = 0.f;
+    fp3d_camera::rider_pose rider;
+    rider.mount_x = v.pivot_x;
+    rider.mount_y = v.pivot_y;
+    rider.world_x = v.origin.x();
+    rider.world_y = v.origin.y();
+    rider.storey = v.origin.z();
+    scene.rider = rider;
+    const fp3d_camera::offset seat{
+        static_cast<float>( rider.world_x - scene.origin.x() ) - .4f,
+        static_cast<float>( rider.world_y - scene.origin.y() ) + .2f
+    };
+    const auto build = [&]( std::uint64_t tick, const fp3d_camera::offset *offset ) {
+        fp3d_geometry::mesh mesh;
+        std::vector<fp3d_geometry::draw_range> ranges;
+        fp3d_vehicle::append_gpu_vehicle_geometry( scene, {}, {}, 800, 600, mesh, ranges,
+                nullptr, nullptr, tick, offset );
+        return mesh;
+    };
+    const auto native = build( 0, nullptr );
+    const auto moving = build( 3000, &seat );
+    REQUIRE_FALSE( native.vertices.empty() );
+    REQUIRE( native.vertices.size() == moving.vertices.size() );
+    CHECK( moving.vertices.front().position[0] == Approx( native.vertices.front().position[0] - .4f ) );
+    CHECK( moving.vertices.front().position[2] == Approx( native.vertices.front().position[2] + .2f ) );
+}
+
+TEST_CASE( "fp3d_vehicle_open_door_hinge_is_exterior_right_and_glass_moves",
+           "[fp3d][geometry][vehicle][p18]" )
+{
+    using fp3d_vehicle::role;
+    fp3d_snapshot::scene_snapshot scene;
+    auto &v = scene.vehicles.emplace_back();
+    v.origin = scene.origin + tripoint_rel_ms( 8, 0, 0 );
+    const auto part = [&]( int x, int z, role kind, const char *id ) {
+        auto &p = v.parts.emplace_back();
+        p.mount_x = x;
+        p.mount_y = z;
+        p.kind = kind;
+        p.id = id;
+    };
+    for( int x = -1; x <= 1; ++x ) {
+        for( int z = -1; z <= 1; ++z ) {
+            part( x, z, role::frame, "frame" );
+        }
+    }
+    const fp3d_camera::frustum view( 90.f, 0.f, 800.f / 600.f );
+    for( int side : { -1, 1 } ) {
+        CAPTURE( side );
+        part( 0, side, role::door, "door" );
+        auto &door = v.parts.back();
+        door.variant = "vertical";
+        door.glazed_door = true;
+        door.open = true;
+        fp3d_geometry::mesh glass;
+        std::vector<fp3d_geometry::draw_range> ranges;
+        REQUIRE( fp3d_vehicle::append_gpu_vehicle_glass( scene, view, {}, glass, ranges ) == 1 );
+        REQUIRE_FALSE( glass.vertices.empty() );
+        const float hinge = 8.f + .43f * side;
+        const float wall = side * 1.48f;
+        for( const auto &vertex : glass.vertices ) {
+            CHECK( ( vertex.position[2] - wall ) * side > 0.f );
+        }
+        // The near end remains at the exterior-right edge; the other
+        // end swings beyond the original side of the vehicle.
+        CHECK( std::any_of( glass.vertices.begin(), glass.vertices.end(), [&]( const auto &vertex ) {
+            return std::abs( vertex.position[0] - hinge ) < .025f &&
+                   std::abs( vertex.position[2] - wall ) < .06f;
+        } ) );
+        CHECK( std::any_of( glass.vertices.begin(), glass.vertices.end(), [&]( const auto &vertex ) {
+            return ( vertex.position[2] - wall ) * side > .65f;
+        } ) );
+        v.parts.pop_back();
+    }
+}
+
+TEST_CASE( "fp3d_vehicle_open_door_removes_stationary_window_waist",
+           "[fp3d][geometry][vehicle][p18]" )
+{
+    using fp3d_vehicle::role;
+    fp3d_snapshot::scene_snapshot scene;
+    auto &v = scene.vehicles.emplace_back();
+    v.origin = scene.origin + tripoint_rel_ms( 8, 0, 0 );
+    const auto part = [&]( int x, int z, role kind, const char *id ) {
+        auto &p = v.parts.emplace_back();
+        p.mount_x = x;
+        p.mount_y = z;
+        p.kind = kind;
+        p.id = id;
+    };
+    for( int x = -2; x <= 2; ++x ) {
+        for( int z = -1; z <= 1; ++z ) {
+            part( x, z, role::frame, "frame" );
+        }
+        if( x < 2 ) {
+            part( x, 0, role::roof, "roof" );
+        }
+    }
+    part( 2, 0, role::window, "windshield" );
+    part( -1, 1, role::body, "halfboard" );
+    part( 1, 1, role::body, "halfboard" );
+    part( 0, -1, role::door, "door" );
+    part( 0, 1, role::door, "door" );
+    v.parts.back().variant = "vertical";
+    v.parts.back().glazed_door = true;
+    const auto count_waist = [&]() {
+        fp3d_geometry::mesh mesh;
+        std::vector<fp3d_geometry::draw_range> ranges;
+        REQUIRE( fp3d_vehicle::append_gpu_vehicle_geometry( scene, {}, {}, 800, 600, mesh,
+                 ranges ).connected_shells == 1 );
+        unsigned count = 0;
+        for( size_t i = 0; i + 2 < mesh.indices.size(); i += 3 ) {
+            const auto &a = mesh.vertices[mesh.indices[i]].position;
+            const auto &b = mesh.vertices[mesh.indices[i + 1]].position;
+            const auto &c = mesh.vertices[mesh.indices[i + 2]].position;
+            const float x = ( a[0] + b[0] + c[0] ) / 3.f - 8.f;
+            const float y = ( a[1] + b[1] + c[1] ) / 3.f;
+            const float z = ( a[2] + b[2] + c[2] ) / 3.f;
+            if( std::abs( x ) < .30f && std::abs( y - .82f * 1.36f ) < .065f &&
+                std::abs( z - 1.46f ) < .065f ) {
+                ++count;
+            }
+        }
+        return count;
+    };
+    CHECK( count_waist() > 0 );
+    v.parts.back().open = true;
+    CHECK( count_waist() == 0 );
+}
+
+TEST_CASE( "fp3d_vehicle_powered_attachments_use_native_work_state",
+           "[fp3d][geometry][vehicle][p18]" )
+{
+    fp3d_snapshot::scene_snapshot scene;
+    auto &v = scene.vehicles.emplace_back();
+    v.origin = scene.origin + tripoint_rel_ms( 8, 0, 0 );
+    v.render_identity = 12499;
+    auto &part = v.parts.emplace_back();
+    part.index = 0;
+    part.kind = fp3d_vehicle::role::other;
+    const auto build = [&]( std::uint64_t tick ) {
+        fp3d_geometry::mesh mesh;
+        std::vector<fp3d_geometry::draw_range> ranges;
+        fp3d_vehicle::append_gpu_vehicle_geometry( scene, {}, {}, 800, 600, mesh, ranges,
+                nullptr, nullptr, tick );
+        std::vector<std::array<float, 3>> positions;
+        for( const auto &vertex : mesh.vertices ) {
+            positions.push_back( vertex.position );
+        }
+        return positions;
+    };
+    for( const char *id : { "rockwheel", "reaper" } ) {
+        CAPTURE( id );
+        ++v.render_identity;
+        part.id = id;
+        part.enabled = false;
+        part.broken = false;
+        v.engine_running = true;
+        v.velocity_vmi = 1000;
+        const auto idle = build( 6000 );
+        REQUIRE_FALSE( idle.empty() );
+        CHECK( idle == build( 6100 ) );
+        part.enabled = true;
+        CHECK( idle == build( 6100 ) );
+        const auto working = build( 6200 );
+        CHECK( idle != working );
+        part.enabled = false;
+        CHECK( working == build( 6200 ) );
+        CHECK( working == build( 6300 ) );
+        part.enabled = true;
+        v.velocity_vmi = 0;
+        CHECK( working == build( 6400 ) );
+        CHECK( working == build( 6500 ) );
+    }
+}
+
+TEST_CASE( "fp3d_vehicle_door_leaf_animates_both_directions", "[fp3d][geometry][vehicle][p18]" )
+{
+    prepare_scene();
+    avatar &you = get_avatar();
+    map &here = get_map();
+    const auto mount = you.pos_bub( here ) + tripoint_rel_ms( 5, 5, 0 );
+    REQUIRE( here.add_vehicle( vproto_id( "pickup" ), mount, 0_degrees, 100, 0 ) );
+    refresh_vision( here, mount.z() );
+    auto scene = fp3d_snapshot::capture( you, here );
+    REQUIRE( scene.vehicles.size() == 1 );
+    auto &v = scene.vehicles.front();
+    v.render_identity = 12348;
+    v.velocity_vmi = 0;
+    v.steering_degrees = 0.f;
+    auto door = std::find_if( v.parts.begin(), v.parts.end(), []( const auto &p ) {
+        return p.kind == fp3d_vehicle::role::door && !p.broken && p.id != "door_shutter";
+    } );
+    REQUIRE( door != v.parts.end() );
+    door->open = false;
+    door->glazed_door = true;
+    const auto build = [&]( std::uint64_t tick ) {
+        fp3d_geometry::mesh mesh;
+        std::vector<fp3d_geometry::draw_range> ranges;
+        fp3d_vehicle::append_gpu_vehicle_geometry( scene, {}, {}, 800, 600, mesh, ranges,
+                nullptr, nullptr, tick );
+        return mesh;
+    };
+    const auto differs = []( const auto &a, const auto &b ) {
+        return a.vertices.size() != b.vertices.size() ||
+               !std::equal( a.vertices.begin(), a.vertices.end(), b.vertices.begin(),
+        []( const auto &x, const auto &y ) {
+            return x.position == y.position && x.normal == y.normal;
+        } );
+    };
+    const auto closed = build( 4000 );
+    door->open = true;
+    const auto start = build( 4010 );
+    const auto middle = build( 4100 );
+    const auto opened = build( 4190 );
+    CHECK( start.vertices.size() == middle.vertices.size() );
+    CHECK( differs( start, middle ) );
+    CHECK( differs( middle, opened ) );
+    CHECK_FALSE( differs( opened, build( 4200 ) ) );
+    door->open = false;
+    const auto closing = build( 4210 );
+    CHECK_FALSE( differs( opened, closing ) );
+    CHECK( differs( closing, build( 4300 ) ) );
+    CHECK_FALSE( differs( closed, build( 4390 ) ) );
+}
+
+TEST_CASE( "fp3d_vehicle_render_pose_interpolates_confirmed_steps", "[fp3d][geometry][vehicle][p18]" )
+{
+    prepare_scene();
+    avatar &you = get_avatar();
+    map &here = get_map();
+    const auto mount = you.pos_bub( here ) + tripoint_rel_ms( 5, 5, 0 );
+    REQUIRE( here.add_vehicle( vproto_id( "pickup" ), mount, 0_degrees, 100, 0 ) );
+    refresh_vision( here, mount.z() );
+    auto scene = fp3d_snapshot::capture( you, here );
+    REQUIRE( scene.vehicles.size() == 1 );
+    auto &v = scene.vehicles.front();
+    v.render_identity = 12346;
+    v.velocity_vmi = 0;
+    v.steering_degrees = 0.f;
+    const auto build = [&]( std::uint64_t tick ) {
+        fp3d_geometry::mesh mesh;
+        std::vector<fp3d_geometry::draw_range> ranges;
+        fp3d_vehicle::append_gpu_vehicle_geometry( scene, {}, {}, 800, 600, mesh, ranges,
+                nullptr, nullptr, tick );
+        return mesh;
+    };
+    const auto initial = build( 2000 );
+    REQUIRE_FALSE( initial.vertices.empty() );
+    const float first_x = initial.vertices.front().position[0];
+    v.origin = v.origin + tripoint_rel_ms( 1, 0, 0 );
+    CHECK( build( 2010 ).vertices.front().position[0] == Approx( first_x ) );
+    CHECK( build( 2055 ).vertices.front().position[0] == Approx( first_x + .5f ) );
+    CHECK( build( 2100 ).vertices.front().position[0] == Approx( first_x + 1.f ) );
+    const auto before_turn = build( 2110 );
+    v.angle_degrees = 30.f;
+    const auto turn_start = build( 2120 );
+    REQUIRE( turn_start.vertices.size() == before_turn.vertices.size() );
+    CHECK( turn_start.vertices.front().position[0] == Approx( before_turn.vertices.front().position[0] ) );
+    CHECK( turn_start.vertices.front().position[2] == Approx( before_turn.vertices.front().position[2] ) );
+    const auto turn_end = build( 2210 );
+    const auto native = build( 0 );
+    CHECK( turn_end.vertices.front().position[0] == Approx( native.vertices.front().position[0] ) );
+    CHECK( turn_end.vertices.front().position[2] == Approx( native.vertices.front().position[2] ) );
+    v.origin = v.origin + tripoint_rel_ms( 8, 0, 0 );
+    CHECK( build( 2220 ).vertices.front().position[0] == Approx( build( 0 ).vertices.front().position[0] ) );
+}
+
+TEST_CASE( "fp3d_vehicle_wheel_phase_retains_native_speed_history", "[fp3d][geometry][vehicle][p18]" )
+{
+    prepare_scene();
+    avatar &you = get_avatar();
+    map &here = get_map();
+    const auto mount = you.pos_bub( here ) + tripoint_rel_ms( 5, 5, 0 );
+    REQUIRE( here.add_vehicle( vproto_id( "pickup" ), mount, 0_degrees, 100, 0 ) );
+    refresh_vision( here, mount.z() );
+    auto scene = fp3d_snapshot::capture( you, here );
+    REQUIRE( scene.vehicles.size() == 1 );
+    auto &v = scene.vehicles.front();
+    v.render_identity = 12345;
+    // This case measures wheel phase, independently of the now-live speedometer.
+    v.parts.erase( std::remove_if( v.parts.begin(), v.parts.end(), []( const auto &p ) {
+        return p.kind == fp3d_vehicle::role::other && p.id.find( "dashboard" ) != std::string::npos;
+    } ), v.parts.end() );
+    v.velocity_vmi = 0;
+    v.steering_degrees = 0.f;
+    const auto build = [&]( std::uint64_t tick ) {
+        fp3d_geometry::mesh mesh;
+        std::vector<fp3d_geometry::draw_range> ranges;
+        fp3d_vehicle::append_gpu_vehicle_geometry( scene, {}, {}, 800, 600, mesh, ranges,
+                nullptr, nullptr, tick );
+        return mesh;
+    };
+    const auto different = []( const auto &a, const auto &b ) {
+        return a.vertices.size() != b.vertices.size() ||
+               !std::equal( a.vertices.begin(), a.vertices.end(), b.vertices.begin(),
+        []( const auto &x, const auto &y ) {
+            return x.position == y.position && x.normal == y.normal;
+        } );
+    };
+    const auto idle = build( 1000 );
+    CHECK_FALSE( different( idle, build( 1100 ) ) );
+    v.velocity_vmi = 1000;
+    CHECK_FALSE( different( idle, build( 1100 ) ) );
+    const auto moving = build( 1200 );
+    CHECK( moving.vertices.size() == idle.vertices.size() );
+    CHECK( different( idle, moving ) );
+    v.velocity_vmi = 0;
+    const auto stopped = build( 1200 );
+    CHECK_FALSE( different( moving, stopped ) );
+    CHECK_FALSE( different( stopped, build( 1300 ) ) );
+    v.velocity_vmi = -1000;
+    build( 1300 );
+    CHECK( different( stopped, build( 1400 ) ) );
+    v.velocity_vmi = 0;
+    v.steering_degrees = 15.f;
+    build( 1400 );
+    CHECK( different( idle, build( 1500 ) ) );
+    for( auto &part : v.parts ) {
+        if( part.kind == fp3d_vehicle::role::wheel ) {
+            part.broken = true;
+        }
+    }
+    v.velocity_vmi = 1000;
+    CHECK_FALSE( different( build( 1600 ), build( 1700 ) ) );
+}
+
+TEST_CASE( "fp3d_special_vehicle_details_follow_installed_modules", "[fp3d][geometry][vehicle][p17]" )
+{
+    const std::array<std::pair<const char *, const char *>, 5> fixtures{{
+            {"underlift_tow_truck", "crane_medium_internal"},
+            {"forklift", "forklift_fork"},
+            {"boat_motor_single", "engine_1cyl_large"},
+            {"cabin_cruiser_wood", "engine_v8"},
+            {"apc", "turret_mount"}
+        }};
+    for( const auto &[id, module] : fixtures ) {
+        DYNAMIC_SECTION( id ) {
+            prepare_scene();
+            avatar &you = get_avatar();
+            map &here = get_map();
+            const auto mount = you.pos_bub( here ) + tripoint_rel_ms( 5, 5, 0 );
+            REQUIRE( here.add_vehicle( vproto_id( id ), mount, 0_degrees, 100, 0 ) );
+            refresh_vision( here, mount.z() );
+            auto scene = fp3d_snapshot::capture( you, here );
+            REQUIRE( scene.vehicles.size() == 1 );
+            auto &vehicle = scene.vehicles.front();
+            const auto installed = [&]( const auto &p ) {
+                return p.id == module;
+            };
+            REQUIRE( std::any_of( vehicle.parts.begin(), vehicle.parts.end(), installed ) );
+            fp3d_geometry::mesh mesh;
+            std::vector<fp3d_geometry::draw_range> ranges;
+            const auto counts = fp3d_vehicle::append_gpu_vehicle_geometry(
+                                    scene, {}, {}, 800, 600, mesh, ranges );
+            REQUIRE_FALSE( mesh.vertices.empty() );
+            vehicle.parts.erase( std::remove_if( vehicle.parts.begin(), vehicle.parts.end(), installed ),
+                                 vehicle.parts.end() );
+            fp3d_geometry::mesh stripped;
+            ranges.clear();
+            const auto after = fp3d_vehicle::append_gpu_vehicle_geometry(
+                                   scene, {}, {}, 800, 600, stripped, ranges );
+            CHECK( counts.wheels == after.wheels );
+            CHECK( stripped.vertices.size() != mesh.vertices.size() );
+        }
+    }
 }
 
 TEST_CASE( "fp3d_worn_vehicle_panels_and_cracked_glass_follow_damage", "[fp3d][geometry][vehicle][p16]" )
@@ -2265,6 +2649,49 @@ TEST_CASE( "fp3d_landscape_modes_keep_native_scene", "[fp3d][landscape][horizons
     CHECK( off.origin == legacy.origin );
     enabled.setValue( "true" );
     CHECK( fp3d_horizons::selected_mode() == fp3d_horizons::mode::advanced );
+}
+
+TEST_CASE( "fp3d_horizons_mapgen_literal_preview_is_read_only", "[fp3d][horizons]" )
+{
+    const auto &terrain = oter_id( "field" ).obj();
+    mapgen_function_json literal( json_loader::from_string( R"({
+        "fill_ter": "t_grass",
+        "place_terrain": [{"x": 2, "y": 1, "ter": "t_brick_wall"}]
+    })" ).get_object(), dbl_or_var( 1000 ), "Horizons literal terrain fixture", point_rel_omt::zero,
+    point_rel_omt( 1, 1 ) );
+    literal.setup();
+    const auto rng_before = rng_get_engine();
+    const auto turn_before = calendar::turn;
+    const auto layout = literal.preview_terrain( terrain );
+    REQUIRE( layout.size() == SEEX * 2 * SEEY * 2 );
+    CHECK( layout.front() == ter_id( "t_grass" ) );
+    CHECK( layout[SEEX * 2 + 2] == ter_id( "t_brick_wall" ) );
+    CHECK( rng_get_engine() == rng_before );
+    CHECK( calendar::turn == turn_before );
+}
+
+TEST_CASE( "fp3d_iris_dh_inventory_obeys_program_conditions", "[fp3d][iris][horizons]" )
+{
+    fp3d_iris::pack_source pack;
+    pack.program_directory = "world0";
+    pack.programs = { "world0/dh_terrain", "world0/dh_water", "world0/dh_shadow" };
+    using stage = fp3d_iris::shader_stage;
+    for( const auto &path : pack.programs ) {
+        pack.inventory.programs[path] = { { stage::vertex, path + ".vsh" }, { stage::fragment, path + ".fsh" } };
+    }
+    pack.text.files["shaders.properties"] =
+        "#ifdef DISTANT_HORIZONS\nprogram.world0/dh_shadow.enabled=false\n#endif\n";
+    const auto detected = fp3d_iris::inspect_distant_horizons( pack, {} );
+    CHECK( detected.terrain );
+    CHECK( detected.water );
+    CHECK_FALSE( detected.shadow );
+    CHECK( detected.macro );
+    CHECK_FALSE( detected.invalid );
+    pack.inventory.programs["world0/dh_water"].erase( stage::fragment );
+    const auto partial = fp3d_iris::inspect_distant_horizons( pack, {} );
+    CHECK( partial.terrain );
+    CHECK_FALSE( partial.water );
+    CHECK( partial.invalid );
 }
 
 TEST_CASE( "fp3d_snapshot_includes_native_visible_distance_beyond_old_2d_preview",

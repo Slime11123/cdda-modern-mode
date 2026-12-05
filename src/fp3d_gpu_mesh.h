@@ -38,23 +38,77 @@ class indexed_mesh
                                    vertex_usage );
         }
 
+        template<typename Vertex>
+        bool initialize_batched( SDL_GPUDevice *device, const std::vector<Vertex> &vertices,
+                                 const std::vector<std::uint32_t> &indices, Uint32 vertex_usage,
+                                 Uint32 transfer_limit ) {
+            static_assert( std::is_trivially_copyable_v<Vertex> );
+            if( count_ || vertices.empty() || indices.empty() || indices.size() % 3 != 0 ||
+                vertices.size() > SDL_MAX_UINT32 / sizeof( Vertex ) ||
+                indices.size() > SDL_MAX_UINT32 / sizeof( std::uint32_t ) ) {
+                return SDL_SetError( "Invalid FP3D batched mesh" );
+            }
+            vertex_bytes_ = static_cast<Uint32>( vertices.size() * sizeof( Vertex ) );
+            vertex_stride_ = sizeof( Vertex );
+            count_ = static_cast<Uint32>( indices.size() );
+            return vertices_.initialize( device, vertex_bytes_, SDL_GPU_BUFFERUSAGE_VERTEX | vertex_usage,
+                                         transfer_limit ) && indices_.initialize( device,
+                                         count_ * sizeof( std::uint32_t ), SDL_GPU_BUFFERUSAGE_INDEX, transfer_limit );
+        }
+
+        // Map a single slice before beginning the copy pass. The immutable source spans outlive the upload.
+        bool stage_batched( const void *vertices, const std::uint32_t *indices ) {
+            if( uploaded_ || !count_ || batch_size_ ) {
+                return SDL_SetError( "Invalid FP3D mesh upload slice" );
+            }
+            const bool vertex = vertex_uploaded_ < vertex_bytes_;
+            auto &buffer = vertex ? vertices_ : indices_;
+            const auto offset = vertex ? vertex_uploaded_ : indices_uploaded_;
+            const auto *source = static_cast<const Uint8 *>( vertex ? vertices : static_cast<const void *>( indices ) );
+            batch_size_ = std::min( buffer.transfer_capacity(), buffer.capacity() - offset );
+            return buffer.stage( source + offset, batch_size_, true );
+        }
+
+        bool record_batched( SDL_GPUCopyPass *pass ) {
+            const bool vertex = vertex_uploaded_ < vertex_bytes_;
+            auto &offset = vertex ? vertex_uploaded_ : indices_uploaded_;
+            if( !batch_size_ || !( vertex ? vertices_ : indices_ ).record( pass, offset ) ) {
+                return false;
+            }
+            offset += std::exchange( batch_size_, 0 );
+            uploaded_ = indices_uploaded_ == indices_.capacity();
+            return true;
+        }
+
         // A slot must retire its previous GPU use before staging another mesh.
         bool stage( SDL_GPUDevice *device, const fp3d_geometry::mesh &mesh, bool retain = false,
                     bool include_tangents = false ) {
             if( !stage_vertices( device, mesh.vertices.data(), mesh.vertices.size(),
-                                sizeof( fp3d_geometry::vertex ), mesh.indices, retain ) ) {
+                                sizeof( fp3d_geometry::vertex ), mesh.indices, retain,
+                                SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ ) ) {
                 return false;
             }
+            // Retained uploads borrow their CPU source until commit(), not
+            // just until stage() returns. Keep generated tangents owned by
+            // this mesh until the delta has been committed or discarded.
+            pending_tangents_.clear();
             if( include_tangents ) {
-                const auto packed = fp3d_iris::packed_mesh_tangents( mesh );
-                const auto bytes = static_cast<Uint32>( packed.size() * sizeof( Uint32 ) );
+                pending_tangents_ = fp3d_iris::packed_mesh_tangents( mesh );
+                if( pending_tangents_.size() > SDL_MAX_UINT32 / sizeof( Uint32 ) ) {
+                    reset();
+                    return SDL_SetError( "FP3D tangent stream exceeds GPU buffer limit" );
+                }
+                const auto bytes = static_cast<Uint32>( pending_tangents_.size() * sizeof( Uint32 ) );
                 if( !tangents_.reserve( device, bytes, SDL_GPU_BUFFERUSAGE_VERTEX ) ||
-                    !( retain ? tangents_.stage_delta( packed.data(), bytes ) :
-                       tangents_.stage( packed.data(), bytes ) ) ) {
+                    !( retain ? tangents_.stage_delta( pending_tangents_.data(), bytes ) :
+                       tangents_.stage( pending_tangents_.data(), bytes ) ) ) {
                     reset();
                     return false;
                 }
                 has_tangents_ = true;
+                if( !retain ) {
+                    pending_tangents_.clear();
+                }
             }
             return true;
         }
@@ -65,6 +119,7 @@ class indexed_mesh
                              Uint32 vertex_usage = 0 ) {
             count_ = 0;
             uploaded_ = false;
+            vertex_uploaded_ = indices_uploaded_ = batch_size_ = 0;
             retained_ = retain;
             has_tangents_ = false;
             if( !vertex_count || indices.empty() || indices.size() % 3 != 0 ||
@@ -80,7 +135,7 @@ class indexed_mesh
             const Uint32 vb = static_cast<Uint32>( vertex_count * stride );
             const Uint32 ib = static_cast<Uint32>( indices.size() * sizeof( std::uint32_t ) );
             if( !vertices_.reserve( device, vb, SDL_GPU_BUFFERUSAGE_VERTEX | vertex_usage ) ||
-                !indices_.reserve( device, ib, SDL_GPU_BUFFERUSAGE_INDEX ) ||
+                !indices_.reserve( device, ib, SDL_GPU_BUFFERUSAGE_INDEX | SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ ) ||
                 !( retain ? vertices_.stage_delta( vertices, vb ) : vertices_.stage( vertices, vb ) ) ||
                 !( retain ? indices_.stage_delta( indices.data(), ib ) :
                    indices_.stage( indices.data(), ib ) ) ) {
@@ -117,6 +172,7 @@ class indexed_mesh
                     tangents_.commit_delta();
                 }
             }
+            pending_tangents_.clear();
         }
 
         bool draw( SDL_GPURenderPass *pass, Uint32 instance_count = 1,
@@ -176,6 +232,11 @@ class indexed_mesh
             return std::uint64_t( vertices_.capacity() ) + indices_.capacity() + tangents_.capacity();
         }
 
+        std::uint64_t release_immutable_transfers() {
+            return std::uint64_t( vertices_.release_transfer() ) + indices_.release_transfer() +
+                   tangents_.release_transfer();
+        }
+
         std::uint64_t delta_bytes() const {
             return std::uint64_t( vertices_.delta_bytes() ) + indices_.delta_bytes() +
                    ( has_tangents_ ? tangents_.delta_bytes() : 0 );
@@ -191,8 +252,10 @@ class indexed_mesh
             vertices_.reset();
             indices_.reset();
             tangents_.reset();
+            pending_tangents_.clear();
             count_ = 0;
             uploaded_ = false;
+            vertex_uploaded_ = indices_uploaded_ = batch_size_ = 0;
             has_tangents_ = false;
         }
 
@@ -209,8 +272,12 @@ class indexed_mesh
         upload_buffer vertices_;
         upload_buffer indices_;
         upload_buffer tangents_;
+        std::vector<Uint32> pending_tangents_;
         Uint32 count_ = 0;
         Uint32 vertex_bytes_ = 0;
+        Uint32 vertex_uploaded_ = 0;
+        Uint32 indices_uploaded_ = 0;
+        Uint32 batch_size_ = 0;
         size_t vertex_stride_ = 0;
         bool uploaded_ = false;
         bool retained_ = false;
@@ -231,6 +298,7 @@ struct indexed_draw {
     SDL_GPUBuffer *tangent_override = nullptr;
     bool use_tangents = false;
     Uint32 indirect_index = SDL_MAX_UINT32;
+    bool compute_readable_geometry = false;
 
     indexed_draw( const indexed_mesh *mesh, Uint32 first_index, Uint32 index_count,
                   Uint32 first_instance, Uint32 instance_count, SDL_GPUBuffer *instances ) :

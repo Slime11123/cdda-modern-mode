@@ -409,6 +409,7 @@ def lower_plant_wind(source):
     return insert_pack_declarations(source, ["""
 uniform vec2 cata_iris_plant_wind;
 uniform float cata_iris_plant_exposure = 1.0;
+uniform float cata_iris_plant_height = 0.0;
 vec2 cata_iris_wind_axis() {
     // Keep a defined direction in still air for the gentle idle motion.
     float speed = length(cata_iris_plant_wind);
@@ -419,8 +420,12 @@ float cata_iris_wind_strength() {
     // Exposed plants retain 6% of peak amplitude in calm weather.
     // Shelter blocks the weather-driven part, not the tiny idle motion.
     float gain = mix(0.04, mix(0.12, 2.0, speed * 0.5), cata_iris_plant_exposure);
-    return gain
-           * smoothstep(0.0, 0.65, 1.0 - cata_iris_local_uv.y);
+    // Extruded pixel edges share physical vertices but not texture coordinates.
+    // Use model height for closed foliage, keeping the old rule for trees.
+    float rise = cata_iris_plant_height > 0.0
+        ? clamp((cata_iris_position.y - 0.015) / cata_iris_plant_height, 0.0, 1.0)
+        : 1.0 - cata_iris_local_uv.y;
+    return gain * smoothstep(0.0, 0.65, rise);
 }
 vec3 cata_iris_wind_wave(vec3 wave) {
     vec2 axis = cata_iris_wind_axis();
@@ -1396,19 +1401,18 @@ def main():
             if args.native_dh_vertices and args.stage == "vert":
                 prepared += "\nuniform sampler2D cata_iris_dh_atlas;\n"
             if args.native_dh_water_depth and args.stage == "frag":
-                for matrix in ("gbufferProjectionInverse", "dhProjectionInverse"):
-                    if not re.search(rf"\buniform\s+mat4\s+{matrix}\b", prepared):
-                        prepared += f"\nuniform mat4 {matrix};\n"
                 prepared, count = re.subn(r"\bvoid\s+main\s*\(", "void cata_iris_dh_water_main(", prepared)
                 if count != 1:
                     raise ValueError("Expected one DH water fragment entry point.")
                 prepared += """
 uniform sampler2D cata_iris_dh_near_depth;
+uniform mat4 cata_iris_dh_inverse_near;
+uniform mat4 cata_iris_dh_inverse_far;
 void main() {
     float nativeDepth = texelFetch(cata_iris_dh_near_depth, ivec2(gl_FragCoord.xy), 0).r;
     if (nativeDepth < 1.0) {
-        vec4 farView = dhProjectionInverse * vec4(0.0, 0.0, gl_FragCoord.z * 2.0 - 1.0, 1.0);
-        vec4 nearView = gbufferProjectionInverse * vec4(0.0, 0.0, nativeDepth * 2.0 - 1.0, 1.0);
+        vec4 farView = cata_iris_dh_inverse_far * vec4(0.0, 0.0, gl_FragCoord.z * 2.0 - 1.0, 1.0);
+        vec4 nearView = cata_iris_dh_inverse_near * vec4(0.0, 0.0, nativeDepth * 2.0 - 1.0, 1.0);
         if (abs(nearView.z / nearView.w) < abs(farView.z / farView.w)) discard;
     }
     cata_iris_dh_water_main();

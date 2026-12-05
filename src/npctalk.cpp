@@ -3049,7 +3049,7 @@ talk_topic dialogue::opt( dialogue_window &d_win, const talk_topic &topic )
         !d_win.is_not_conversation && actor( true )->get_npc() ) {
         modern = std::make_unique<fp3d_dialogue::window>( *actor( true )->get_npc(),
                  d_win.history_text(), d_win.sel_response, get_best_quit_response() <
-                 static_cast<int>( responses.size() ), fp3d_modern_ui::scale_percent() );
+                 static_cast<int>( responses.size() ), fp3d_modern_ui::scale_percent(), !by_radio );
         update_modern_responses();
     }
 #endif
@@ -3166,6 +3166,9 @@ talk_topic dialogue::opt( dialogue_window &d_win, const talk_topic &topic )
     } while( !okay );
 
 #if defined(TILES) && defined(ENABLE_FP3D)
+    if( modern ) {
+        fp3d_compositor::player_dialogue_replied();
+    }
     modern.reset();
 #endif
     d_win.add_history_separator();

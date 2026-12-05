@@ -180,7 +180,7 @@ static bool is_bulk_load( const Pickup::pick_info &lhs, const Pickup::pick_info 
 // Returns false if pickup caused a prompt and the player selected to cancel pickup
 static bool pick_one_up( item_location &loc, int quantity, bool &got_water, bool &got_gas,
                          PickupMap &mapPickup, bool autopickup, bool &stash_successful, bool &got_frozen_liquid,
-                         Pickup::pick_info &info )
+                         Pickup::pick_info &info, std::optional<Pickup::pickup_source> *first_success )
 {
     Character &player_character = get_player_character();
     bool picked_up = false;
@@ -320,6 +320,10 @@ static bool pick_one_up( item_location &loc, int quantity, bool &got_water, bool
     }
 
     if( picked_up ) {
+        if( first_success && !*first_success ) {
+            first_success->emplace( Pickup::pickup_source{ loc.pos_abs(),
+                                    loc.where_recursive() == item_location::type::vehicle } );
+        }
         info.set_src( loc );
         info.total_bulk_volume += loc->volume( false, false, quantity );
         if( !is_bulk_load( pre_info, info ) ) {
@@ -356,7 +360,8 @@ static bool pick_one_up( item_location &loc, int quantity, bool &got_water, bool
 
 bool Pickup::do_pickup( std::vector<item_location> &targets, std::vector<int> &quantities,
                         bool autopickup,
-                        bool &stash_successful, Pickup::pick_info &info )
+                        bool &stash_successful, Pickup::pick_info &info,
+                        std::optional<Pickup::pickup_source> *first_success )
 {
     bool got_water = false;
     bool got_gas = false;
@@ -382,7 +387,7 @@ bool Pickup::do_pickup( std::vector<item_location> &targets, std::vector<int> &q
             continue;
         }
         problem = !pick_one_up( target, quantity, got_water, got_gas, mapPickup, autopickup,
-                                stash_successful, got_frozen_liquid, info );
+                                stash_successful, got_frozen_liquid, info, first_success );
         if( info.total_bulk_volume > 200_ml ) {
             // Bulk loading is not allowed beyond a certain volume
             info = Pickup::pick_info();

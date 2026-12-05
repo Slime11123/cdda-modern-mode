@@ -17,15 +17,31 @@
 
 namespace
 {
-// One scene keeps running long enough to read as continuous footage, but
-// switches before the action degenerates into a static pile-up.
-constexpr int menu_demo_scene_turns = 96;
+// Display each regular scene for ten real seconds, independently of world turns.
+constexpr Uint32 menu_demo_scene_duration_ms = 10000;
+constexpr int menu_demo_qa_scene_turns = 96;
 // Native CDDA turn cadence for the simulated scenes.
 constexpr int menu_demo_turn_ms = 150;
 // The driving shot advances one map square per step.
 constexpr int menu_demo_drive_steps = 64;
 constexpr int menu_demo_drive_step_ms = 180;
 constexpr int menu_demo_stat_every = 12;
+// Match the native capture channel's 40 FPS ceiling. World turns keep their
+// independent cadence and native animation callbacks can still publish frames.
+constexpr Uint32 menu_demo_draw_interval = 25;
+// Keep the cached street shot first, then alternate old and new scenes so
+// even a short visit to the title screen shows the additional content.
+// Kind 7 remains reserved for the isolated skylight QA fixture.
+constexpr std::array<int, 15> menu_demo_scene_order = {
+    0, 11, 1, 8, 2, 9, 3, 13, 4, 10, 6, 14, 12, 15, 5
+};
+int menu_demo_kind( int scene, bool skylight )
+{
+    if( skylight ) {
+        return 7;
+    }
+    return menu_demo_scene_order[static_cast<size_t>( scene ) % menu_demo_scene_order.size()];
+}
 
 std::string menu_demo_vehicle_report( map &here, const tripoint_bub_ms &anchor )
 {
@@ -236,12 +252,24 @@ int run_fp3d_native_menu_worker( const std::string &frame_output, const std::str
         };
         const auto choose_location = [&]( int scene ) {
             const auto origin = scene_origin( scene );
-            const int kind = qa_skylight_scene ? 7 : scene % 7;
+            const int kind = menu_demo_kind( scene, qa_skylight_scene );
             scene_location selected{ origin };
-            if( kind == 2 ) {
+            if( kind == 2 || kind == 9 || kind == 11 || kind == 13 || kind == 14 ) {
                 const auto field = overmap_buffer.find_closest( origin, "field", 16, false );
                 selected.position = field.is_invalid() ? origin : field;
                 return selected;
+            }
+            if( kind == 8 || kind == 12 || kind == 15 ) {
+                const auto forest = overmap_buffer.find_closest( origin, "forest", 16, false );
+                selected.position = forest.is_invalid() ? origin : forest;
+                return selected;
+            }
+            if( kind == 10 ) {
+                const auto lab = overmap_buffer.find_closest( origin, "lab", 24, false );
+                if( !lab.is_invalid() ) {
+                    selected.position = lab;
+                    return selected;
+                }
             }
             if( kind == 5 ) {
                 const auto camp = overmap_buffer.find_closest( origin, "mi-go_camp2", 60, false );
@@ -268,7 +296,7 @@ int run_fp3d_native_menu_worker( const std::string &frame_output, const std::str
         };
         std::optional<scene_location> next_location;
         for( int scene = 0; ; ++scene ) {
-            const int kind = qa_skylight_scene ? 7 : scene % 7;
+            const int kind = menu_demo_kind( scene, qa_skylight_scene );
             trace( "scene_" + std::to_string( scene ) + "_begin_kind_" + std::to_string( kind ) );
             // Golden-ratio style walk over a +-60 omt square: every scene lands in
             // a different part of the overmap, so its map chunks are generated fresh
@@ -322,7 +350,7 @@ int run_fp3d_native_menu_worker( const std::string &frame_output, const std::str
             // night scene below switches to 22:00 so the street lamps do the work.
             {
                 const time_duration past_midnight = time_past_midnight( calendar::turn );
-                const bool want_night = ( kind == 4 );
+                const bool want_night = kind == 4 || kind == 8;
                 calendar::turn = calendar::turn - past_midnight +
                                  ( want_night ? 22_hours : 12_hours );
                 set_native_menu_night( want_night );
@@ -443,7 +471,7 @@ int run_fp3d_native_menu_worker( const std::string &frame_output, const std::str
                     g->place_critter_around( zombie, stage + point( 5, 3 + n ), 2 );
                     fight_hint.push_back( stage + point( 5, 3 + n ) );
                 }
-            } else if( kind == 2 ) {
+            } else if( kind == 2 || kind == 9 ) {
                 // Build an east-west road across the entire loaded sandbox.
                 // Keep the shot's endpoints away from the edges of the map.
                 g->clear_zombies();
@@ -467,7 +495,8 @@ int run_fp3d_native_menu_worker( const std::string &frame_output, const std::str
                 }
                 const tripoint_bub_ms start( ( MAPSIZE_X - menu_demo_drive_steps ) / 2,
                                              road_y - drive_camera_offset.y, stage.z() );
-                focus_vehicle = here.add_vehicle( vproto_id( "car" ), start, 0_degrees, 80, 0 );
+                focus_vehicle = here.add_vehicle( vproto_id( kind == 9 ? "armored_car" : "car" ),
+                                                  start, 0_degrees, 80, 0 );
                 if( !focus_vehicle ) {
                     trace( "scene_" + std::to_string( scene ) + "_drive_spawn_failed" );
                     continue;
@@ -520,6 +549,127 @@ int run_fp3d_native_menu_worker( const std::string &frame_output, const std::str
                 for( int n = 0; n < 3; ++n ) {
                     g->place_critter_around( zombie, stage + point( -6 + n * 6, 9 ), 3 );
                 }
+            } else if( kind >= 8 ) {
+                // Additional demonstrations: native terrain, furniture and actors,
+                // all confined to the worker's private map and ordinary turn loop.
+                auto spawn_survivor = [&]( const point &offset, const char *role ) {
+                    const tripoint_bub_ms center = stage + offset;
+                    for( int radius = 0; radius <= 3; ++radius ) {
+                        for( int dy = -radius; dy <= radius; ++dy ) {
+                            for( int dx = -radius; dx <= radius; ++dx ) {
+                                const tripoint_bub_ms pos = center + point( dx, dy );
+                                if( !here.inbounds( pos ) || !here.passable( pos ) ||
+                                    here.veh_at( pos ) ||
+                                    get_creature_tracker().creature_at( pos, true ) ) {
+                                    continue;
+                                }
+                                std::string name;
+                                std::vector<trait_id> traits;
+                                g->spawn_npc( pos, npc_template_id( role ), name, traits,
+                                              std::nullopt );
+                                return;
+                            }
+                        }
+                    }
+                };
+                auto spawn_group = [&]( const char *id, const point &offset, int count ) {
+                    const mtype_id type( id );
+                    if( !type.is_valid() ) {
+                        return;
+                    }
+                    for( int n = 0; n < count; ++n ) {
+                        g->place_critter_around( type, stage + offset +
+                                                 point( ( n % 3 ) * 2, ( n / 3 ) * 2 ), 3 );
+                    }
+                };
+                auto surface = [&]( const point &offset, const char *terrain ) {
+                    const tripoint_bub_ms pos = stage + offset;
+                    if( here.inbounds( pos ) && pos != stage && !here.veh_at( pos ) &&
+                        !get_creature_tracker().creature_at( pos, true ) ) {
+                        here.furn_set( pos, furn_str_id::NULL_ID() );
+                        here.ter_set( pos, ter_str_id( terrain ) );
+                    }
+                };
+                auto furniture = [&]( const point &offset, const char *id ) {
+                    const tripoint_bub_ms pos = stage + offset;
+                    const furn_str_id type( id );
+                    if( type.is_valid() && here.inbounds( pos ) && pos != stage &&
+                        here.passable( pos ) && !here.veh_at( pos ) &&
+                        !get_creature_tracker().creature_at( pos, true ) ) {
+                        here.furn_set( pos, type );
+                    }
+                };
+                if( kind == 8 ) {
+                    g->clear_zombies();
+                    for( int y = -4; y <= 4; ++y ) {
+                        for( int x = -5; x <= 5; ++x ) {
+                            surface( point( x, y ), "t_dirt" );
+                        }
+                    }
+                    furniture( point( 0, -1 ), "f_brazier" );
+                    furniture( point( -2, -1 ), "f_bench" );
+                    furniture( point( 2, -1 ), "f_bench" );
+                    const tripoint_bub_ms fire = stage + point( 0, -1 );
+                    if( here.inbounds( fire ) && !here.veh_at( fire ) ) {
+                        here.add_field( fire, field_type_id( "fd_fire" ), 1 );
+                    }
+                    spawn_survivor( point( -3, 1 ), "survivor_camper" );
+                    spawn_survivor( point( 3, 1 ), "survivor_camper" );
+                    spawn_group( "mon_deer", point( 9, -5 ), 2 );
+                    spawn_group( "mon_rabbit", point( -9, 5 ), 3 );
+                    trace( "scene_forest_camp" );
+                } else if( kind == 10 ) {
+                    spawn_survivor( point( -3, -2 ), "NPC_gun_store_survivor" );
+                    spawn_group( "mon_zombie_scientist", point( 4, 2 ), 5 );
+                    spawn_group( "mon_manhack", point( 6, -5 ), 2 );
+                    trace( "scene_science_facility" );
+                } else if( kind == 11 ) {
+                    g->clear_zombies();
+                    for( int y = -10; y <= 10; ++y ) {
+                        for( int x = 3; x <= 15; ++x ) {
+                            const int edge = ( x - 9 ) * ( x - 9 ) + y * y;
+                            if( edge <= 100 ) {
+                                surface( point( x, y ), edge < 48 ? "t_water_dp" : "t_water_sh" );
+                            }
+                        }
+                    }
+                    furniture( point( 1, -2 ), "f_bench" );
+                    spawn_survivor( point( -2, 0 ), "survivor_camper" );
+                    spawn_group( "mon_deer", point( -8, 4 ), 2 );
+                    trace( "scene_lakeside" );
+                } else if( kind == 12 ) {
+                    spawn_group( "mon_fungaloid", point( -4, -3 ), 7 );
+                    spawn_group( "mon_fungaloid", point( 4, 5 ), 5 );
+                    spawn_group( "mon_zombie", point( 8, -6 ), 4 );
+                    trace( "scene_fungal_zone" );
+                } else if( kind == 13 ) {
+                    for( int x = -7; x <= 7; ++x ) {
+                        if( x != 0 ) {
+                            furniture( point( x, -2 ), "f_sandbag_half" );
+                        }
+                    }
+                    spawn_survivor( point( -3, -4 ), "NPC_gun_store_survivor" );
+                    spawn_survivor( point( 3, -4 ), "NPC_gun_store_survivor" );
+                    spawn_group( "mon_zombie_soldier", point( -4, 5 ), 8 );
+                    trace( "scene_military_defense" );
+                } else if( kind == 14 ) {
+                    g->clear_zombies();
+                    for( int y = -5; y <= 5; ++y ) {
+                        for( int x = -8; x <= 8; ++x ) {
+                            surface( point( x, y ), x % 3 == 0 ? "t_dirtmound" : "t_grass" );
+                        }
+                    }
+                    furniture( point( -2, -7 ), "f_table" );
+                    spawn_survivor( point( -4, 2 ), "survivor_camper" );
+                    spawn_survivor( point( 4, 2 ), "survivor_camper" );
+                    spawn_group( "mon_rabbit", point( 9, 4 ), 4 );
+                    trace( "scene_farm" );
+                } else if( kind == 15 ) {
+                    spawn_group( "mon_ant", point( -4, -4 ), 9 );
+                    spawn_group( "mon_ant", point( 3, 5 ), 7 );
+                    spawn_survivor( point( 7, -5 ), "NPC_gun_store_survivor" );
+                    trace( "scene_giant_ants" );
+                }
             } else {
                 // Town: streets, buildings and people. Monsters are cleared so the town
                 // reads as a surviving settlement instead of a battlefield.
@@ -557,18 +707,19 @@ int run_fp3d_native_menu_worker( const std::string &frame_output, const std::str
             int step = 0;
             int preload_quad = 0;
             Uint32 last_preload_tick = 0;
-            const int scene_turns = focus_vehicle ? menu_demo_drive_steps : menu_demo_scene_turns;
+            // Driving retains its map-boundary safety limit. The skylight QA
+            // fixture keeps its original turn budget.
+            const int scene_turns = focus_vehicle ? menu_demo_drive_steps : menu_demo_qa_scene_turns;
+            std::optional<Uint32> scene_shown_at;
             const int turn_ms = focus_vehicle ? menu_demo_drive_step_ms : menu_demo_turn_ms;
             bool scene_done = false;
             const tripoint_bub_ms base = actor.pos_bub();
             Uint32 last_turn_tick = SDL_GetTicks();
+            Uint32 last_draw_tick = last_turn_tick - menu_demo_draw_interval;
 
             // ---- camera -------------------------------------------------------------
-            // The camera is a function of the wall clock, evaluated once per published
-            // frame. It is registered as the frame hook, so it also advances while a
-            // vanilla animation loop (projectiles, hits) redraws the screen on its own
-            // instead of returning to this while. That is what used to freeze the
-            // backdrop for the whole duration of a bullet in flight.
+            // Sample the wall-clock camera and crop before each native terrain draw,
+            // including redraws inside any remaining vanilla animation loops.
             float cam_x = static_cast<float>( base.x() );
             float cam_y = static_cast<float>( base.y() );
             bool cam_along_x = true;
@@ -634,26 +785,37 @@ int run_fp3d_native_menu_worker( const std::string &frame_output, const std::str
                 actor.view_offset = tripoint_rel_ms( cam_tx - pivot.x(), cam_ty - pivot.y(), 0 );
                 cam_pan_x = cam_x - static_cast<float>( cam_tx );
                 cam_pan_y = cam_y - static_cast<float>( cam_ty );
+                set_native_menu_capture_pan( cam_pan_x, cam_pan_y );
             };
             set_native_menu_frame_hook( cam_tick );
 
-            while( step < scene_turns && !scene_done ) {
-                const Uint32 now = SDL_GetTicks();
-                // Advance the camera before drawing so the tiles use this offset;
-                // the frame hook repeats it for frames drawn by animation loops.
-                cam_tick();
-                // Snapshot the sub-tile pan of the frame we are about to draw. The
-                // hook keeps advancing cam_pan_x/y afterwards; if the crop read the
-                // live value it would shift by a square at every boundary crossing.
-                set_native_menu_capture_pan( cam_pan_x, cam_pan_y );
+            while( !scene_done && ( !( focus_vehicle || qa_skylight_scene ) ||
+                                    step < scene_turns ) ) {
+                Uint32 now = SDL_GetTicks();
+                if( !qa_skylight_scene && scene_shown_at &&
+                    now - *scene_shown_at >= menu_demo_scene_duration_ms ) {
+                    break;
+                }
+                // The native draw hook samples the camera and crop together.
 
                 // ---- draw + publish -------------------------------------------------------
                 const auto prof_draw_start = std::chrono::steady_clock::now();
-                ui_manager::invalidate_all_ui_adaptors();
-                ui_manager::redraw();
-                const auto prof_render_end = std::chrono::steady_clock::now();
-                refresh_display();
-                const auto prof_publish_end = std::chrono::steady_clock::now();
+                auto prof_render_end = prof_draw_start;
+                auto prof_publish_end = prof_draw_start;
+                if( now - last_draw_tick >= menu_demo_draw_interval ) {
+                    last_draw_tick = now;
+                    ui_manager::invalidate_all_ui_adaptors();
+                    ui_manager::redraw();
+                    prof_render_end = std::chrono::steady_clock::now();
+                    refresh_display();
+                    prof_publish_end = std::chrono::steady_clock::now();
+                    if( !scene_shown_at ) {
+                        scene_shown_at = SDL_GetTicks();
+                        trace( "scene_" + std::to_string( scene ) + "_display_begin" );
+                    }
+                }
+                // Include the actual rendering time in the independent turn clock.
+                now = SDL_GetTicks();
 
                 if( scene == 0 && checkpoint_pending ) {
                     checkpoint_pending = false;
@@ -677,6 +839,10 @@ int run_fp3d_native_menu_worker( const std::string &frame_output, const std::str
                 }
 
                 // ---- world turn on its own cadence ---------------------------------------
+                if( !qa_skylight_scene && scene_shown_at &&
+                    now - *scene_shown_at >= menu_demo_scene_duration_ms ) {
+                    break;
+                }
                 if( now - last_turn_tick >= static_cast<Uint32>( turn_ms ) ) {
                     last_turn_tick = now;
                     ++step;
@@ -787,9 +953,10 @@ int run_fp3d_native_menu_worker( const std::string &frame_output, const std::str
                 // Mapgen owns global map state: use the native scoped map swap,
                 // never a racing background thread. Do not touch the active bubble.
                 const Uint32 preload_now = SDL_GetTicks();
-                if( !qa_skylight_scene && step >= 8 && preload_quad < 49 &&
-                    preload_now - last_preload_tick >= 250 &&
-                    preload_now - last_turn_tick + 25 < static_cast<Uint32>( turn_ms ) ) {
+                if( !qa_skylight_scene && step >= 2 && preload_quad < 49 &&
+                    preload_now - last_preload_tick >= 180 &&
+                    preload_now - last_turn_tick + 40 < static_cast<Uint32>( turn_ms ) &&
+                    preload_now - last_draw_tick < menu_demo_draw_interval ) {
                     last_preload_tick = preload_now;
                     if( !next_location ) {
                         next_location = choose_location( scene + 1 );
@@ -814,13 +981,25 @@ int run_fp3d_native_menu_worker( const std::string &frame_output, const std::str
                     }
                 }
 
-                // Stay tight: publishing a frame is what makes the camera glide, so
-                // never sleep for a whole turn here.
-                SDL_Delay( 4 );
+                // Sleep only until the nearest render/turn deadline, with a short
+                // cap so the preload scheduler and native event handling stay responsive.
+                const Uint32 idle_now = SDL_GetTicks();
+                const Uint32 draw_elapsed = idle_now - last_draw_tick;
+                const Uint32 turn_elapsed = idle_now - last_turn_tick;
+                const Uint32 draw_wait = draw_elapsed < menu_demo_draw_interval ?
+                                         menu_demo_draw_interval - draw_elapsed : 0;
+                const Uint32 turn_wait = turn_elapsed < static_cast<Uint32>( turn_ms ) ?
+                                         static_cast<Uint32>( turn_ms ) - turn_elapsed : 0;
+                SDL_Delay( std::max<Uint32>( 1, std::min<Uint32>( 8,
+                                           std::min( draw_wait, turn_wait ) ) ) );
             }
             set_native_menu_frame_hook( nullptr );
             if( focus_vehicle ) {
                 actor.setpos( here, stage );
+            }
+            if( scene_shown_at ) {
+                trace( "scene_" + std::to_string( scene ) + "_display_ms_" +
+                       std::to_string( static_cast<Uint32>( SDL_GetTicks() - *scene_shown_at ) ) );
             }
             trace( "scene_" + std::to_string( scene ) + "_finished" );
         }

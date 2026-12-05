@@ -4,14 +4,15 @@
 
 #include <string_view>
 
+#include "fp3d_player_actions.h"
 #include "fp3d_vrm_model.h"
 
 namespace fp3d_vrm
 {
 
-enum class player_action : unsigned { idle, walk, run, crouch_idle, crouch_walk, death, count };
-inline constexpr std::array<std::string_view, static_cast<unsigned>( player_action::count )>
-player_action_names{ "Idle", "Walk", "Run", "Crouch Idle", "Crouch Walk", "Death" };
+using fp3d_player_model::player_action;
+using fp3d_player_model::player_action_names;
+using fp3d_player_model::activity_action;
 inline constexpr std::string_view animation_bundle_file = "player-actions.glb";
 inline constexpr std::string_view animation_bundle_sha256 =
     "ace66eae1046287b9855a1e03def44a82ef4f6307fa61f439089ac7d13173b67";
@@ -38,8 +39,31 @@ struct animation_library {
     std::string content_hash;
 };
 
+struct activity_bank_definition {
+    std::string_view file;
+    std::string_view sha256;
+    activity_action first;
+    activity_action end;
+};
+
+inline constexpr std::array<activity_bank_definition, 3> activity_banks{ {
+    { "activity-ual1.glb", "bb1b92c08b9cf4e4ec6406d2aa92f9f2f671095dc9822c368ee21108131282ad",
+      activity_action::swim, activity_action::harvest },
+    { "activity-ual2.glb", "b81843bf41196b739f9bb38a150623c942f6075112b0de64f7e6e49da70ceec2",
+      activity_action::harvest, activity_action::standing_work },
+    { "activity-mesh2motion.glb", "6cbf94992296fb937d532090248d9b9b99c556f69d7435766da6d871e55a308a",
+      activity_action::standing_work, activity_action::count }
+} };
+
+struct activity_animation_bank {
+    model rig;
+    std::vector<animation_clip> clips;
+    std::string content_hash;
+};
+
 // Only the checksum-verified, self-contained animation bundle shipped with the game.
 animation_library load_player_animations( std::string_view bytes );
+activity_animation_bank load_activity_animations( std::string_view bytes, std::size_t bank );
 
 } // namespace fp3d_vrm
 

@@ -17,7 +17,7 @@ class window : public cataimgui::window
 {
     public:
         window( const npc &speaker, const std::string &history, int &selection,
-                bool can_close, int scale_percent );
+                bool can_close, int scale_percent, bool face_to_face = false );
         ~window() override;
         void set_responses( const std::vector<talk_data> &lines, const std::vector<bool> &enabled );
         void set_history( const std::string &history );

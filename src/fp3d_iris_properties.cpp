@@ -638,6 +638,8 @@ pack_properties inspect_properties( const pack_text &pack, const property_macros
                         return result;
                     }
                     result.buffer_sizes[buffer] = { *width, *height };
+                } else if( key == "dhShadow.enabled" ) {
+                    result.dh_shadows = record.value != "false";
                 } else if( macros && key.size() > program_prefix.size() + enabled_suffix.size() &&
                     key.compare( 0, program_prefix.size(), program_prefix ) == 0 &&
                     key.compare( key.size() - enabled_suffix.size(), enabled_suffix.size(), enabled_suffix ) == 0 ) {
@@ -766,6 +768,9 @@ pack_compilation prepare_pack_compilation( const pack_source &pack, const proper
     for( const auto &path : pack.programs ) {
         const auto slash = path.rfind( '/' );
         const auto name = slash == path.npos ? path : path.substr( slash + 1 );
+        if( name == "dh_shadow" && !result.properties.dh_shadows ) {
+            continue;
+        }
         auto profile_override = pack.effective_options.programs.find( path );
         if( profile_override == pack.effective_options.programs.end() ) {
             profile_override = pack.effective_options.programs.find( name );

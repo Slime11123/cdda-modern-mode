@@ -500,8 +500,15 @@ std::string bind_compiled_program( pack_fullscreen_program &program,
                                       fragment.target_directive->empty() &&
                                       fragment.output_locations.size() == 1 &&
                                       fragment.output_locations.front() == 0;
-    const size_t expected = ( targets.slots.empty() && program.name == "final" ) ||
-                            default_shadow_color ? 1 : targets.slots.size();
+    size_t expected = ( targets.slots.empty() && program.name == "final" ) ||
+                      default_shadow_color ? 1 : targets.slots.size();
+    // OpenGL permits a draw-buffer list to include unwritten trailing
+    // attachments. SDL needs the pipeline's actual fragment output count.
+    if( ( program.name == "dh_terrain" || program.name == "dh_water" || program.name == "dh_shadow" ) &&
+        !fragment.output_locations.empty() && fragment.output_locations.size() < expected ) {
+        expected = fragment.output_locations.size();
+        program.written_targets = expected;
+    }
     if( expected != fragment.output_locations.size() ) {
         return "Iris render targets disagree with compiled output locations for " + program.name;
     }
@@ -572,6 +579,7 @@ uniform_values native_frame_uniform_values( const frame_inputs &frame )
         { "isEyeInWater", std::vector<std::int32_t>{ frame.current.eye_in_water } },
         { "rainStrength", std::vector<float>{ frame.rain_strength } },
         { "cata_iris_plant_wind", std::vector<float>( frame.wind.begin(), frame.wind.end() ) },
+        { "cata_iris_plant_height", std::vector<float>{ 0.f } },
         // Geometry draw binders replace these when an entity or block entity is rendered.
         { "entityId", std::vector<std::int32_t>{ -1 } },
         { "blockEntityId", std::vector<std::int32_t>{ -1 } },

@@ -5,6 +5,12 @@
 #include "fp3d_construction.h"
 #include "fp3d_input.h"
 #include "fp3d_interaction.h"
+#include "fp3d_player_actions.h"
+#if defined(TILES)
+#include "cata_imgui.h"
+#include "fp3d_hud.h"
+#include "fp3d_simple_ui.h"
+#endif
 #include "fp3d_inventory.h"
 #include "fp3d_modern_ui.h"
 #include "fp3d_regression.h"
@@ -993,6 +999,14 @@ avatar::smash_result avatar::smash( tripoint_bub_ms &smashp )
     ret.resistance = -1;
 
     map &here = get_map();
+#if defined(TILES) && defined(ENABLE_FP3D)
+    on_out_of_scope report_model_swing( [&] {
+        if( ret.did_smash ) {
+            fp3d_compositor::player_activity_started( fp3d_player_model::activity_action::melee,
+                    here.get_abs( smashp ) );
+        }
+    } );
+#endif
     if( is_mounted() ) {
         auto *mons = mounted_creature.get();
         if( mons->has_flag( mon_flag_RIDEABLE_MECH ) ) {
@@ -2223,6 +2237,78 @@ static void show_fp3d_vehicle_menu( vehicle &car, map &here, const tripoint_bub_
         }
     } while( menu.query_radial( page ) );
 }
+
+enum class fp3d_vehicle_popup_choice { close, control, stop_driving, devices };
+
+// Draw the same live vehicle information as the persistent HUD. The existing
+// modal input context suspends the reticle and regular HUD until this closes.
+class fp3d_vehicle_status_window : public cataimgui::window
+{
+        fp3d_hud::vehicle_view info;
+        bool can_control;
+        fp3d_vehicle_popup_choice result = fp3d_vehicle_popup_choice::close;
+    public:
+        fp3d_vehicle_status_window( fp3d_hud::vehicle_view data, bool control ) :
+            cataimgui::window( _( "车辆状态" ), ImGuiWindowFlags_NoCollapse |
+                               ImGuiWindowFlags_NoResize | ImGuiWindowFlags_AlwaysAutoResize ),
+            info( std::move( data ) ), can_control( control ) {}
+        cataimgui::bounds get_bounds() override {
+            const auto size = ImGui::GetIO().DisplaySize;
+            return { -1, -1, std::min( 520.f, size.x * .85f ), -1 };
+        }
+        void draw_controls() override {
+            const float width = ImGui::GetContentRegionAvail().x;
+            fp3d_simple_ui::accent_text( info.name + " · " +
+                                        ( info.controlling ? _( "已接管" ) : _( "未接管" ) ) );
+            ImGui::TextWrapped( "%s", ( _( "车速 " ) + info.speed + "  ·  " +
+                                       _( "巡航 " ) + info.cruise ).c_str() );
+            ImGui::ProgressBar( info.speed_fraction, ImVec2( -1, 0 ), "" );
+            for( const auto &status : info.status ) {
+                ImGui::TextWrapped( "%s", status.c_str() );
+            }
+            ImGui::Separator();
+            const float half = ( width - ImGui::GetStyle().ItemSpacing.x ) * .5f;
+            ImGui::BeginDisabled( !can_control );
+            if( ImGui::Button( info.controlling ? _( "停止驾驶" ) : _( "驾驶" ), ImVec2( half, 0 ) ) ) {
+                result = info.controlling ? fp3d_vehicle_popup_choice::stop_driving :
+                         fp3d_vehicle_popup_choice::control;
+                is_open = false;
+            }
+            ImGui::EndDisabled();
+            ImGui::SameLine();
+            if( ImGui::Button( _( "设备" ), ImVec2( half, 0 ) ) ) {
+                result = fp3d_vehicle_popup_choice::devices;
+                is_open = false;
+            }
+            if( ImGui::Button( _( "关闭" ), ImVec2( -1, 0 ) ) ) {
+                is_open = false;
+            }
+        }
+        fp3d_vehicle_popup_choice run() {
+            fp3d_input::world_gestures().cancel();
+            fp3d_compositor::set_vehicle_status_popup( true );
+            fp3d_compositor::set_input_context( "FP3D_WHEEL" );
+            auto &io = ImGui::GetIO();
+            const bool no_mouse = io.ConfigFlags & ImGuiConfigFlags_NoMouse;
+            io.ConfigFlags &= ~ImGuiConfigFlags_NoMouse;
+            on_out_of_scope restore( [&]() {
+                if( no_mouse ) { io.ConfigFlags |= ImGuiConfigFlags_NoMouse; }
+                fp3d_input::world_gestures().cancel();
+                fp3d_compositor::set_vehicle_status_popup( false );
+                fp3d_compositor::set_input_context( "DEFAULTMODE" );
+                if( g ) { g->invalidate_main_ui_adaptor(); }
+            } );
+            input_context ctxt( "FP3D_WHEEL", keyboard_mode::keycode );
+            ctxt.register_action( "QUIT" );
+            ctxt.register_action( "ANY_INPUT" );
+            while( get_is_open() && fp3d_compositor::survival_menu_available() ) {
+                ui_manager::redraw();
+                if( !get_is_open() ) { break; }
+                if( ctxt.handle_input( 16 ) == "QUIT" ) { break; }
+            }
+            return result;
+        }
+};
 #endif
 
 static bool has_vehicle_control( avatar &player_character )
@@ -3409,6 +3495,94 @@ bool game::handle_action()
                                  fp3d_interaction::direction_selection_action() == look_up_action( action );
         fp3d_interaction::cancel_direction_selection();
         if( cancel_only ) {
+            return false;
+        }
+    }
+    if( fp3d_controller_menu_camera() && !fp3d_interaction::direction_selection_pending() &&
+        !player_character.is_dead_state() && !player_character.is_mounted() &&
+        ( action == "FP3D_INTERACT" || action == "FP3D_INTERACT_LONG" ) ) {
+        const auto standing = player_character.pos_bub( here );
+        const auto target = fp3d_compositor::interaction_target();
+        std::optional<tripoint_bub_ms> controller;
+        if( target && fp3d_interaction::valid( *target, player_character, here ) ) {
+            const auto position = here.get_bub( target->position );
+            if( target->type != fp3d_targeting::kind::creature &&
+                fp3d_controller_tile( here, position ) ) {
+                controller = position;
+            }
+        }
+        if( !controller && ( veh_ctrl || !target ||
+                             !fp3d_interaction::valid( *target, player_character, here ) ) &&
+            fp3d_controller_tile( here, standing ) ) {
+            controller = standing;
+        }
+        if( controller ) {
+            const auto vp = here.veh_at( *controller );
+            vehicle &car = vp->vehicle();
+            const bool driving = car.player_in_control( here, player_character );
+            const bool can_drive = *controller == standing && player_character.in_vehicle &&
+                                   vp.avail_part_with_feature( "CONTROLS" ) &&
+                                   !player_character.has_trait( trait_WAYFARER );
+            std::function<void()> start_driving;
+            if( !driving && can_drive && !car.is_locked ) {
+                start_driving = [this]() { control_vehicle(); };
+            }
+            if( action == "FP3D_INTERACT_LONG" ) {
+                show_fp3d_vehicle_menu( car, here, *controller, driving, false, start_driving );
+                return true;
+            }
+            fp3d_vehicle_popup_choice choice;
+            {
+                fp3d_vehicle_status_window popup( fp3d_hud::vehicle_status( player_character, here, car ),
+                                                  can_drive || driving );
+                choice = popup.run();
+            }
+            const auto live = here.veh_at( *controller );
+            if( !live || &live->vehicle() != &car || !fp3d_controller_tile( here, *controller ) ||
+                square_dist( player_character.pos_bub( here ), *controller ) > 1 ) {
+                return false;
+            }
+            if( choice == fp3d_vehicle_popup_choice::stop_driving ) {
+                // Reuse the original Stop driving / Let go of controls callbacks
+                // instead of reopening the native vehicle interaction menu.
+                if( !player_character.controlling_vehicle ||
+                    !car.player_in_control( here, player_character ) ||
+                    fp3d_input::vehicle_controls_at( player_character, here ) != &car ) {
+                    return false;
+                }
+                veh_menu stop_menu( car, _( "停止驾驶" ) );
+                car.build_interact_menu( stop_menu, &here, player_character.pos_bub( here ), false );
+                const auto items = stop_menu.get_items();
+                const veh_menu_item *selected = nullptr;
+                for( const auto &entry : items ) {
+                    if( !entry._enabled || !entry._on_submit ||
+                        ( entry._check_locked && car.is_locked ) || entry._check_theft ) {
+                        continue;
+                    }
+                    if( entry._hotkey_action == "TOGGLE_ENGINE" && entry._text == _( "Stop driving" ) ) {
+                        selected = &entry;
+                        break;
+                    }
+                    if( entry._hotkey_action == "RELEASE_CONTROLS" ) {
+                        selected = &entry;
+                    }
+                }
+                if( !selected ) { return false; }
+                selected->_on_submit();
+                car.refresh();
+                here.invalidate_visibility_cache();
+                here.invalidate_map_cache( here.get_abs_sub().z() );
+                g->invalidate_main_ui_adaptor();
+                return true;
+            }
+            if( choice == fp3d_vehicle_popup_choice::control && can_drive && !driving ) {
+                control_vehicle();
+                return true;
+            }
+            if( choice == fp3d_vehicle_popup_choice::devices ) {
+                show_fp3d_vehicle_menu( car, here, *controller, driving, false, start_driving );
+                return true;
+            }
             return false;
         }
     }

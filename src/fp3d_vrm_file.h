@@ -98,27 +98,40 @@ class read_file
         }
 
         std::string read( const std::size_t offset, const std::size_t length ) const {
-            if( offset > size() || length > size() - offset || length > MAXDWORD ) {
-                throw std::runtime_error( "VRM data is outside the file" );
-            }
-            LARGE_INTEGER position{};
-            position.QuadPart = static_cast<LONGLONG>( offset );
-            if( !SetFilePointerEx( handle_.get(), position, nullptr, FILE_BEGIN ) ) {
-                throw std::runtime_error( "Could not seek inside the VRM file" );
-            }
+            require_range( offset, length );
             std::string bytes( length, '\0' );
-            DWORD count = 0;
-            if( !ReadFile( handle_.get(), bytes.data(), static_cast<DWORD>( length ), &count, nullptr ) ||
-                count != length ) {
-                throw std::runtime_error( "Could not read the indexed VRM bytes" );
-            }
+            read_range( offset, bytes.data(), length );
             return bytes;
+        }
+
+        void read_into( const std::size_t offset, char *destination, const std::size_t length ) const {
+            require_range( offset, length );
+            read_range( offset, destination, length );
         }
 
         std::array<std::uint64_t, 5> signature{};
 
     private:
         file_handle handle_;
+
+        void require_range( const std::size_t offset, const std::size_t length ) const {
+            if( offset > size() || length > size() - offset || length > MAXDWORD ) {
+                throw std::runtime_error( "VRM data is outside the file" );
+            }
+        }
+
+        void read_range( const std::size_t offset, char *destination, const std::size_t length ) const {
+            LARGE_INTEGER position{};
+            position.QuadPart = static_cast<LONGLONG>( offset );
+            if( !SetFilePointerEx( handle_.get(), position, nullptr, FILE_BEGIN ) ) {
+                throw std::runtime_error( "Could not seek inside the VRM file" );
+            }
+            DWORD count = 0;
+            if( !ReadFile( handle_.get(), destination, static_cast<DWORD>( length ), &count, nullptr ) ||
+                count != length ) {
+                throw std::runtime_error( "Could not read the indexed VRM bytes" );
+            }
+        }
 };
 
 } // namespace fp3d_vrm::file_io
