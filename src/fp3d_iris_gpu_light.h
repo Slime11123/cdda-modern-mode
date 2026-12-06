@@ -92,7 +92,7 @@ class resident_light_compute
                     std::vector<light_job> jobs, Uint32 output_count,
                     const light_compute_uniforms &uniforms ) {
             if( disabled_ || !volume.words || volume.words->empty() || jobs.empty() ||
-                jobs.size() > 65535 || !output_count || output_count > 16 * 1024 * 1024 / 4 ) {
+                jobs.size() > 65535 || !output_count || output_count > 32 * 1024 * 1024 / sizeof( Uint64 ) ) {
                 return false;
             }
             // Explicitly reject overlaps: CPU's ordered writes are the fallback
@@ -126,7 +126,7 @@ class resident_light_compute
                     return false;
                 }
             }
-            const Uint32 bytes = output_count * sizeof( Uint32 );
+            const Uint32 bytes = output_count * sizeof( Uint64 );
             if( capacity_ < bytes ) {
                 SDL_GPUBufferCreateInfo info{};
                 info.usage = SDL_GPU_BUFFERUSAGE_VERTEX | SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_WRITE;
@@ -140,6 +140,7 @@ class resident_light_compute
                 }
                 output_ = replacement;
                 capacity_ = info.size;
+                invalidate_output();
             }
             volume_ = volume.words;
             jobs_ = std::move( jobs );
@@ -157,6 +158,13 @@ class resident_light_compute
         }
         bool record_uploads( SDL_GPUCopyPass *copy ) {
             return volume_buffer_.record_delta( copy ) && jobs_buffer_.record_delta( copy );
+        }
+        bool can_reuse_output( bool instances_changed ) const {
+            return output_valid_ && !instances_changed &&
+                   !volume_buffer_.delta_bytes() && !jobs_buffer_.delta_bytes() &&
+                   uniforms_.origin_delta == submitted_uniforms_.origin_delta &&
+                   uniforms_.extent == submitted_uniforms_.extent &&
+                   uniforms_.anchor_floor == submitted_uniforms_.anchor_floor;
         }
         bool dispatch( SDL_GPUCommandBuffer *cmd, SDL_GPUBuffer *instances ) {
             if( !instances || !pipeline_ || !output_ ) {
@@ -180,7 +188,10 @@ class resident_light_compute
         void commit() {
             volume_buffer_.commit_delta();
             jobs_buffer_.commit_delta();
+            submitted_uniforms_ = uniforms_;
+            output_valid_ = true;
         }
+        void invalidate_output() { output_valid_ = false; }
         void disable() { disabled_ = true; }
     private:
         SDL_GPUDevice *device_ = nullptr;
@@ -188,10 +199,12 @@ class resident_light_compute
         SDL_GPUBuffer *output_ = nullptr;
         Uint32 capacity_ = 0;
         bool disabled_ = false;
+        bool output_valid_ = false;
         fp3d_gpu::upload_buffer volume_buffer_, jobs_buffer_;
         std::shared_ptr<const std::vector<Uint32>> volume_;
         std::vector<light_job> jobs_;
         light_compute_uniforms uniforms_{};
+        light_compute_uniforms submitted_uniforms_{};
 };
 
 } // namespace fp3d_iris

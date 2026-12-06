@@ -10,6 +10,8 @@
 #include <utility>
 #include <vector>
 
+#include "fp3d_gpu_page_revision.h"
+
 // Native GPU buffer and upload ownership. Each in-flight frame must retain
 // its buffers until its fence retires. Record uploads before drawing.
 namespace fp3d_gpu
@@ -19,6 +21,8 @@ struct delta_prefix {
     Uint32 block_size = 4096;
     // A shared identity is valid only for the exact immutable byte contents.
     std::shared_ptr<const void> revision{};
+    bool trim_dirty_edges = false;
+    std::shared_ptr<const instance_page_revision> page_revision{};
 };
 
 class upload_buffer
@@ -104,6 +108,8 @@ class upload_buffer
             committed_.clear();
             committed_prefix_revision_.reset();
             pending_prefix_revision_.reset();
+            committed_page_revision_.reset();
+            pending_page_revision_.reset();
             base_ = nullptr;
             return true;
         }
@@ -150,12 +156,33 @@ class upload_buffer
             }
             const auto *head = static_cast<const Uint8 *>( prefix_data );
             const auto *tail = static_cast<const Uint8 *>( suffix_data );
-            const bool reuse_prefix = prefix.revision && prefix.revision == committed_prefix_revision_ &&
-                                      prefix.size == committed_prefix_size_;
-            if( !reuse_prefix ) {
-                find_delta_ranges( head, 0, prefix.size, prefix.block_size );
+            const bool same_layout = prefix.size == committed_prefix_size_ &&
+                                     prefix.block_size == committed_prefix_block_size_;
+            const bool reuse_prefix = same_layout && prefix.revision &&
+                                      prefix.revision == committed_prefix_revision_;
+            skipped_prefix_bytes_ = 0;
+            if( reuse_prefix ) {
+                skipped_prefix_bytes_ = prefix.size;
+            } else if( same_layout && prefix.page_revision && prefix.page_revision == prefix.revision &&
+                       committed_page_revision_ &&
+                       prefix.page_revision->arena &&
+                       prefix.page_revision->arena == committed_page_revision_->arena &&
+                       prefix.page_revision->pages.size() == prefix.size / prefix.block_size &&
+                       committed_page_revision_->pages.size() == prefix.page_revision->pages.size() &&
+                       committed_.size() >= prefix.size ) {
+                for( size_t i = 0; i < prefix.page_revision->pages.size(); ++i ) {
+                    if( prefix.page_revision->pages[i] == committed_page_revision_->pages[i] ) {
+                        skipped_prefix_bytes_ += prefix.block_size;
+                    } else {
+                        const Uint32 offset = static_cast<Uint32>( i ) * prefix.block_size;
+                        find_delta_ranges( head + offset, offset, prefix.block_size, prefix.block_size,
+                                           prefix.trim_dirty_edges );
+                    }
+                }
+            } else {
+                find_delta_ranges( head, 0, prefix.size, prefix.block_size, prefix.trim_dirty_edges );
             }
-            find_delta_ranges( tail, prefix.size, suffix_size, 4096 );
+            find_delta_ranges( tail, prefix.size, suffix_size, 4096, prefix.trim_dirty_edges );
             prefix_data_ = head;
             prefix_size_ = prefix.size;
             suffix_data_ = tail;
@@ -168,7 +195,8 @@ class upload_buffer
                 SDL_UnmapGPUTransferBuffer( device_, staging_ );
             }
             pending_prefix_revision_ = prefix.revision;
-            skipped_prefix_bytes_ = reuse_prefix ? prefix.size : 0;
+            pending_page_revision_ = prefix.page_revision == prefix.revision ? prefix.page_revision : nullptr;
+            pending_prefix_block_size_ = prefix.block_size;
             base_ = prefix.size ? head : tail;
             next_size_ = prefix.size + suffix_size;
             return true;
@@ -199,7 +227,9 @@ class upload_buffer
             committed_.resize( next_size_ );
             copy_delta_ranges( committed_.data() );
             committed_prefix_revision_ = std::move( pending_prefix_revision_ );
+            committed_page_revision_ = std::move( pending_page_revision_ );
             committed_prefix_size_ = prefix_size_;
+            committed_prefix_block_size_ = pending_prefix_block_size_;
             base_ = nullptr;
         }
         Uint32 capacity() const {
@@ -267,6 +297,8 @@ class upload_buffer
             committed_.clear();
             committed_prefix_revision_.reset();
             pending_prefix_revision_.reset();
+            committed_page_revision_.reset();
+            pending_page_revision_.reset();
             committed_prefix_size_ = 0;
             base_ = nullptr;
             next_size_ = 0;
@@ -278,14 +310,51 @@ class upload_buffer
             Uint32 offset;
             Uint32 size;
         };
-        void find_delta_ranges( const Uint8 *source, Uint32 first, Uint32 size, Uint32 block_size ) {
+        // A known-dirty block can contain one edited field and thousands of
+        // unchanged bytes. Narrow its ends without introducing extra ranges.
+        static Uint32 equal_edge( const Uint8 *source, const Uint8 *old, Uint32 size, bool reverse ) {
+            Uint32 unchanged = 0;
+            Uint32 step = 4;
+            while( step <= size / 2 ) {
+                step *= 2;
+            }
+            for( ; step >= 4; step /= 2 ) {
+                if( step >= size - unchanged ) {
+                    continue;
+                }
+                const Uint32 offset = reverse ? size - unchanged - step : unchanged;
+                if( !SDL_memcmp( source + offset, old + offset, step ) ) {
+                    unchanged += step;
+                }
+            }
+            return unchanged;
+        }
+
+        void find_delta_ranges( const Uint8 *source, Uint32 first, Uint32 size, Uint32 block_size,
+                                bool trim_dirty_edges ) {
             const Uint32 end = first + size;
             const Uint32 common = static_cast<Uint32>( std::min<size_t>( end, committed_.size() ) );
             Uint32 offset = first;
             for( ; offset < common; ) {
                 const Uint32 count = std::min( block_size, common - offset );
-                if( SDL_memcmp( source + ( offset - first ), committed_.data() + offset, count ) ) {
-                    add_range( offset, count );
+                const auto *data = source + ( offset - first );
+                const auto *old = committed_.data() + offset;
+                if( SDL_memcmp( data, old, count ) ) {
+                    Uint32 leading = 0;
+                    Uint32 trailing = 0;
+                    if( trim_dirty_edges && count >= 128 ) {
+                        if( !SDL_memcmp( data, old, 4 ) ) {
+                            leading = equal_edge( data, old, count, false );
+                        }
+                        if( !SDL_memcmp( data + count - 4, old + count - 4, 4 ) ) {
+                            trailing = equal_edge( data + leading, old + leading, count - leading, true );
+                        }
+                    }
+                    if( leading + trailing >= 64 ) {
+                        add_range( offset + leading, count - leading - trailing );
+                    } else {
+                        add_range( offset, count );
+                    }
                 }
                 offset += count;
             }
@@ -360,7 +429,11 @@ class upload_buffer
         Uint32 prefix_size_ = 0;
         std::shared_ptr<const void> pending_prefix_revision_;
         std::shared_ptr<const void> committed_prefix_revision_;
+        std::shared_ptr<const instance_page_revision> pending_page_revision_;
+        std::shared_ptr<const instance_page_revision> committed_page_revision_;
         Uint32 committed_prefix_size_ = 0;
+        Uint32 committed_prefix_block_size_ = 0;
+        Uint32 pending_prefix_block_size_ = 0;
         Uint32 skipped_prefix_bytes_ = 0;
         Uint32 next_size_ = 0;
         std::array<copy_range, 16> ranges_{};

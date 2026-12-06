@@ -247,7 +247,7 @@ inline SDL_GPUVertexInputState native_mesh_vertex_input( bool terrain_light = fa
     static constexpr SDL_GPUVertexBufferDescription buffers[] = {
         { 0, sizeof( fp3d_geometry::vertex ), SDL_GPU_VERTEXINPUTRATE_VERTEX, 0 },
         { 1, sizeof( mesh_instance ), SDL_GPU_VERTEXINPUTRATE_INSTANCE, 0 },
-        { 2, sizeof( Uint32 ), SDL_GPU_VERTEXINPUTRATE_INSTANCE, 0 },
+        { 2, sizeof( Uint64 ), SDL_GPU_VERTEXINPUTRATE_INSTANCE, 0 },
         { 3, sizeof( Uint32 ), SDL_GPU_VERTEXINPUTRATE_VERTEX, 0 }
     };
     static constexpr std::array<SDL_GPUVertexAttribute, 9> attributes{ {
@@ -258,7 +258,7 @@ inline SDL_GPUVertexInputState native_mesh_vertex_input( bool terrain_light = fa
         { 4, 1, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, offsetof( mesh_instance, uv_rect ) },
         { 5, 1, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, offsetof( mesh_instance, tint ) },
         { 6, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3, offsetof( fp3d_geometry::vertex, normal ) },
-        { 8, 2, SDL_GPU_VERTEXELEMENTFORMAT_UINT, 0 },
+        { 8, 2, SDL_GPU_VERTEXELEMENTFORMAT_UINT2, 0 },
         { iris_tangent_location, 3, SDL_GPU_VERTEXELEMENTFORMAT_UINT, 0 }
     } };
     if( tangent && !terrain_light ) {
@@ -291,7 +291,7 @@ static_assert( sizeof( vertex_uniforms ) == 24 * sizeof( float ) );
 inline constexpr size_t max_local_lights = 8;
 inline constexpr Uint32 beam_shadow_size = 1024;
 inline constexpr Uint32 sun_shadow_size = 2048;
-inline constexpr Uint32 far_sun_shadow_size = 1536;
+inline constexpr Uint32 far_sun_shadow_size = 768;
 inline constexpr Uint32 point_shadow_face_size = 512;
 
 struct atmosphere_uniforms {

@@ -62,12 +62,29 @@ bool feature_qa_ready = false;
 bool vehicle_qa_ready = false;
 bool feature_qa_lights_off = false;
 std::vector<tripoint_abs_ms> feature_qa_lamps;
-bool movement_qa_enabled()
+enum class movement_qa_route { off, stairs, cross_submaps };
+
+movement_qa_route movement_qa_path()
 {
-    static const char *value = std::getenv( "CDDA_FP3D_IRIS_MOVEMENT_QA" );
-    return value && std::strcmp( value, "1" ) == 0;
+    static const auto route = [] {
+        const char *value = std::getenv( "CDDA_FP3D_IRIS_MOVEMENT_QA" );
+        if( value && std::strcmp( value, "1" ) == 0 ) {
+            return movement_qa_route::stairs;
+        }
+        if( value && std::strcmp( value, "cross-submaps" ) == 0 ) {
+            return movement_qa_route::cross_submaps;
+        }
+        return movement_qa_route::off;
+    }();
+    return route;
 }
 
+bool movement_qa_enabled()
+{
+    return movement_qa_path() != movement_qa_route::off;
+}
+
+constexpr int feature_qa_radius = 9;
 enum class movement_qa_mode { iris, switch_to_native, native, reload_iris, done };
 movement_qa_mode movement_qa_pass = movement_qa_mode::iris;
 std::optional<tripoint_abs_ms> movement_qa_start;
@@ -97,6 +114,21 @@ void continue_movement_qa()
                      to_turn<int>( calendar::turn ) );
     }
     const auto start = you.pos_bub();
+    if( movement_qa_path() == movement_qa_route::cross_submaps ) {
+        std::vector<tripoint_bub_ms> route;
+        route.reserve( 4 * feature_qa_radius );
+        for( int x = 1; x <= feature_qa_radius; ++x ) {
+            route.push_back( start + tripoint_rel_ms( x, 0, 0 ) );
+        }
+        for( int x = feature_qa_radius - 1; x >= -feature_qa_radius; --x ) {
+            route.push_back( start + tripoint_rel_ms( x, 0, 0 ) );
+        }
+        for( int x = -feature_qa_radius + 1; x <= 0; ++x ) {
+            route.push_back( start + tripoint_rel_ms( x, 0, 0 ) );
+        }
+        you.set_destination( route );
+        return;
+    }
     const std::array<tripoint_rel_ms, 14> loop{ {
         { 0, -1, 0 }, { 0, -1, 1 }, { 0, -2, 1 }, { 0, -1, 1 }, { 0, -1, 0 },
         { 0, 0, 0 }, { 0, 1, 0 }, { 1, 1, 0 }, { 2, 1, 0 }, { 2, 2, 0 },
@@ -121,7 +153,7 @@ void setup_feature_qa()
     auto &you = get_avatar();
     auto &here = get_map();
     const auto start = you.pos_bub( here );
-    constexpr int radius = 9;
+    constexpr int radius = feature_qa_radius;
     if( !here.inbounds( start + tripoint_rel_ms( -radius, -radius, 0 ) ) ||
         !here.inbounds( start + tripoint_rel_ms( radius, radius, 1 ) ) ) {
         SDL_LogWarn( SDL_LOG_CATEGORY_RENDER, "Iris feature QA failed: no room for isolated fixture" );
@@ -143,6 +175,90 @@ void setup_feature_qa()
                 }
             }
         }
+    }
+    if( const char *receiver_case = std::getenv( "CDDA_FP3D_IRIS_RECEIVER_QA" ) ) {
+        // This harness only operates on the explicitly named disposable
+        // fixture world checked above, never on the active play save.
+        const std::string_view test = receiver_case;
+        if( test != "tower" && test != "window" && test != "basement" ) {
+            SDL_LogWarn( SDL_LOG_CATEGORY_RENDER, "Unknown Iris receiver fixture: %s", receiver_case );
+            return;
+        }
+        const auto pavement = ter_str_id( "t_pavement" ).id();
+        const auto stone = ter_str_id( "t_brick_wall" ).id();
+        const auto wood = ter_str_id( "t_floor" ).id();
+        const auto metal = ter_str_id( "t_metal_floor_no_roof" ).id();
+        const auto air = ter_str_id( "t_open_air" ).id();
+        const auto opening = ter_str_id( "t_stairs_up" ).id();
+        const auto window = ter_str_id( "t_window" ).id();
+        const auto door = ter_str_id( "t_door_o" ).id();
+        const auto cage = ter_str_id( "t_radio_tower" ).id();
+        const auto none = furn_str_id( "f_null" ).id();
+        const bool basement = test == "basement";
+        if( !here.inbounds( start + tripoint_rel_ms( 0, 0, basement ? -1 : 4 ) ) ) {
+            return;
+        }
+        for( int y = -9; y <= 4; ++y ) {
+            for( int x = -8; x <= 8; ++x ) {
+                const auto at = start + tripoint_rel_ms( x, y, 0 );
+                here.destroy_vehicle( at, true );
+                for( int z = ( basement ? -1 : 0 ); z + start.z() <= OVERMAP_HEIGHT; ++z ) {
+                    const auto site = at + tripoint_rel_ms( 0, 0, z );
+                    here.furn_set( site, none );
+                    here.clear_fields( site );
+                    here.i_clear( site );
+                    auto ter = z < 0 ? stone : z == 0 ? pavement : air;
+                    if( test == "tower" && z >= 0 && z <= 3 && std::abs( x ) <= 3 &&
+                        y <= -4 && y >= -8 ) {
+                        const bool post = std::abs( x ) == 2 && ( y == -4 || y == -8 );
+                        const bool deck = z > 0 && ( std::abs( x ) < 3 || z == 2 );
+                        if( post ) {
+                            ter = cage;
+                        } else if( deck ) {
+                            ter = metal;
+                        }
+                    } else if( test == "window" && y <= -3 && y >= -8 && std::abs( x ) <= 4 ) {
+                        if( z == 1 ) {
+                            ter = wood;
+                        } else if( z == 0 ) {
+                            ter = y == -3 || y == -8 || std::abs( x ) == 4 ? stone : wood;
+                            if( y == -3 && x >= -2 && x <= -1 ) {
+                                ter = window;
+                            } else if( y == -3 && x == 2 ) {
+                                ter = door;
+                            }
+                        }
+                    } else if( basement ) {
+                        if( z == -1 && std::abs( x ) <= 3 && y >= -8 && y <= 1 ) {
+                            const bool outer = std::abs( x ) == 3 || y == -8;
+                            ter = outer ? stone : y == -4 && x == 0 ? opening : wood;
+                        } else if( z == 0 && y <= -4 && y >= -5 && std::abs( x ) <= 1 ) {
+                            ter = air;
+                        }
+                    }
+                    here.ter_set( site, ter );
+                }
+            }
+        }
+        if( test == "window" ) {
+            here.ter_set( start + tripoint_rel_ms( -2, -5, 0 ), ter_str_id( "t_utility_light" ).id() );
+            here.furn_set( start + tripoint_rel_ms( -2, -6, 0 ), furn_str_id( "f_table" ).id() );
+        }
+        if( basement ) {
+            you.setpos( here, start + tripoint_rel_ms::below );
+        }
+        auto &weather = get_weather();
+        weather.weather_override = weather_type_id( "sunny" );
+        weather.set_nextweather( calendar::turn );
+        calendar::turn = calendar::turn_zero + 12_hours;
+        for( int dz = ( basement ? -1 : 0 ); dz <= 4; ++dz ) {
+            here.build_map_cache( start.z() + dz );
+        }
+        here.invalidate_visibility_cache();
+        g->invalidate_main_ui_adaptor();
+        feature_qa_ready = true;
+        SDL_LogInfo( SDL_LOG_CATEGORY_RENDER, "Iris receiver fixture ready: %s", receiver_case );
+        return;
     }
     const auto road = ter_str_id( "t_pavement" ).id();
     const auto wall = ter_str_id( "t_brick_wall" ).id();
@@ -805,6 +921,15 @@ void action_boundary()
         setup_feature_qa();
         setup_vehicle_qa();
         continue_movement_qa();
+        if( movement_qa_start && movement_qa_path() == movement_qa_route::cross_submaps &&
+            movement_qa_pass != movement_qa_mode::done ) {
+            static std::optional<tripoint_abs_sm> last_origin;
+            const auto origin = get_map().get_abs_sub();
+            if( last_origin && *last_origin != origin ) {
+                stage_sample( "iris_movement_map_shift", 0 );
+            }
+            last_origin = origin;
+        }
     }
     if( !world_ready && g && !g->new_game ) {
         world_ready = true;
@@ -1180,8 +1305,14 @@ void presented( SDL_Renderer *renderer )
         state.warmup = 0;
         return;
     }
-    // Do not turn a background launch into an accepted foreground benchmark.
-    if( !state.started && SDL_GetKeyboardFocus() != SDL_GetRenderWindow( renderer ) ) {
+    // Foreground remains the default; isolated background A/B runs are
+    // explicitly labelled and keep recording focus on every presented frame.
+    static const bool qa_background = std::getenv( "CDDA_FP3D_FRAME_QA_BACKGROUND" ) != nullptr;
+    static const unsigned long duration_ms = [] {
+        const char *value = std::getenv( "CDDA_FP3D_FRAME_QA_DURATION_MS" );
+        return value ? std::clamp( std::strtoul( value, nullptr, 10 ), 10000ul, 60000ul ) : 60000ul;
+    }();
+    if( !qa_background && !state.started && SDL_GetKeyboardFocus() != SDL_GetRenderWindow( renderer ) ) {
         state.warmup = 0;
         return;
     }
@@ -1224,7 +1355,8 @@ void presented( SDL_Renderer *renderer )
         state.position = get_avatar().pos_abs();
         state.turn = calendar::turn;
         const auto viewport = fp3d_compositor::viewport_pixels();
-        DebugLog( D_INFO, D_MAIN ) << "fp3d: FRAME_SELFTEST begin, duration_ms=60000, warmup_ms=2000"
+        DebugLog( D_INFO, D_MAIN ) << "fp3d: FRAME_SELFTEST begin, duration_ms=" << duration_ms
+                                   << ", warmup_ms=2000, background_allowed=" << qa_background
                                    << ", width=" << width << ", height=" << height
                                    << ", viewport_width=" << viewport[2] << ", viewport_height=" << viewport[3]
                                    << ", action=" << state.action
@@ -1245,7 +1377,7 @@ void presented( SDL_Renderer *renderer )
     state.resized = state.resized || width != state.width || height != state.height;
     state.unfocused += SDL_GetKeyboardFocus() != SDL_GetRenderWindow( renderer );
     const double elapsed = ( now - state.started ) * 1000.0 / frequency;
-    if( elapsed < 60000 ) {
+    if( elapsed < duration_ms ) {
         return;
     }
     state.done = true;

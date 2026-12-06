@@ -41,7 +41,8 @@ class pixel_minimap
         void set_type( pixel_minimap_type type );
         void set_settings( const pixel_minimap_settings &settings );
 
-        void draw( const SDL_Rect &screen_rect, const tripoint_bub_ms &center );
+        void draw( const SDL_Rect &screen_rect, const tripoint_bub_ms &center,
+                   SDL_Texture *output = nullptr );
 
     private:
         struct submap_cache;
@@ -60,7 +61,7 @@ class pixel_minimap
         void prepare_cache_for_updates( const tripoint_bub_ms &center );
         void clear_unused_cache();
 
-        void render( const tripoint_bub_ms &center );
+        void render( const tripoint_bub_ms &center, SDL_Texture *output );
         void render_cache( const tripoint_bub_ms &center );
         void render_critters( const tripoint_bub_ms &center );
 

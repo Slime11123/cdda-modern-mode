@@ -4370,6 +4370,11 @@ bool overmap::is_oter_id_obsolete( const std::string &oterid )
     return oter_id_migrations.count( oterid ) > 0;
 }
 
+const std::map<std::string, std::string> &overmap::terrain_id_migrations()
+{
+    return oter_id_migrations;
+}
+
 void overmap::migrate_oter_ids( const std::unordered_map<tripoint_om_omt, std::string> &points )
 {
     for( const auto&[pos, old_id] : points ) {

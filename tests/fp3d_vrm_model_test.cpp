@@ -7,11 +7,13 @@
 #include <iterator>
 #include <numeric>
 
+#include "fp3d_daily_activity.h"
 #include "fp3d_vrm_animation.h"
 #include "fp3d_vrm_loader.h"
 #include "fp3d_vrm_model.h"
 #include "fp3d_vrm_placement.h"
 #include "fp3d_vrm_playback.h"
+#include "fp3d_player_fade_visibility.h"
 #include "fp3d_vrm_pose.h"
 #include "fp3d_vrm_retarget.h"
 #include "fp3d_vrm_rotation.h"
@@ -23,6 +25,13 @@
 #include "fp3d_vrm_face.h"
 #include "fp3d_vrm_material_gpu.h"
 #if defined(_WIN32)
+#include "fp3d_player_renderer.h"
+#include "fp3d_mmd_actions.h"
+#include "fp3d_compositor.h"
+#include "options_helpers.h"
+#include "fp3d_vrm_catalog.h"
+#include "sdl_wrappers.h"
+#include "path_info.h"
 #include "fp3d_vrm_shaders.inc"
 #endif
 #endif
@@ -41,6 +50,835 @@ fp3d_vrm::model model_with_pose( const char *hash, const float height )
 }
 
 } // namespace
+
+TEST_CASE( "Small idle avatars publish a shared pose at a limited rate", "[fp3d][vrm]" )
+{
+    fp3d_player_model::idle_pose_publication cadence;
+    CHECK( cadence.ready( 100, 15.f, true ) );
+    cadence.published( 100 );
+    CHECK_FALSE( cadence.ready( 149, 15.f, true ) );
+    CHECK( cadence.ready( 150, 15.f, true ) );
+    cadence.published( 150 );
+    CHECK( cadence.ready( 151, 40.f, true ) );
+    cadence.published( 151 );
+    CHECK( cadence.ready( 152, 15.f, true ) );
+    cadence.published( 152 );
+    CHECK( cadence.ready( 153, 15.f, false ) );
+    cadence.published( 153 );
+    CHECK( cadence.ready( 154, 0.f, true ) );
+    CHECK( cadence.ready( 155, 15.f, true ) );
+    cadence.published( 155 );
+    CHECK( cadence.ready( 25, 15.f, true ) );
+}
+
+#if defined(_WIN32) && defined(TILES) && defined(ENABLE_FP3D)
+TEST_CASE( "Player close fade blends actual model pixels on D3D12", "[.][avatar_fade][vrm_gpu]" )
+{
+    const char *fixture = std::getenv( "CDDA_VRM_TEST_FADE_MODEL" );
+    REQUIRE( fixture );
+    REQUIRE( SDL_InitSubSystem( SDL_INIT_VIDEO ) );
+    on_out_of_scope quit_video( []() { SDL_QuitSubSystem( SDL_INIT_VIDEO ); } );
+    SDL_SetHintWithPriority( SDL_HINT_GPU_DRIVER, "direct3d12", SDL_HINT_OVERRIDE );
+    SDL_Window_Ptr window( SDL_CreateWindow( "Avatar fade QA", 128, 128, SDL_WINDOW_HIDDEN ) );
+    REQUIRE( window );
+    SDL_Renderer_Ptr renderer( SDL_CreateRenderer( window.get(), "gpu" ) );
+    REQUIRE( renderer );
+    auto *device = SDL_GetGPURendererDevice( renderer.get() );
+    REQUIRE( device );
+    const std::string folder = "fade-test-" + std::to_string( SDL_GetPerformanceCounter() );
+    const auto directory = std::filesystem::u8path( SDL_GetBasePath() ) / "playermodels" / folder;
+    REQUIRE( std::filesystem::create_directories( directory ) );
+    const auto model_path = directory / "fixture.vrm";
+    on_out_of_scope remove_fixture( [&]() {
+        std::error_code error;
+        std::filesystem::remove( model_path, error );
+        std::filesystem::remove( directory, error );
+    } );
+    REQUIRE( std::filesystem::copy_file( std::filesystem::u8path( fixture ), model_path ) );
+    fp3d_player_model::player_renderer player( device );
+    const Uint64 deadline = SDL_GetTicks() + 15000;
+    while( SDL_GetTicks() < deadline &&
+           !player.update( folder + "/fixture.vrm", {}, {}, {}, {}, { 1.f, false } ) ) {
+        SDL_Delay( 5 );
+    }
+    INFO( player.load_error() );
+    REQUIRE( player.selection_ready() );
+
+    fp3d_gpu::scene_target target;
+    REQUIRE( target.initialize( renderer.get(), 128, 128 ) );
+    const auto matrix = fp3d_gpu_camera_math::clip_from_world( { 0.f, 0.f, 1.f,
+                        0.f, player.rest_height() * .5f, player.rest_height() * 1.25f, 55.f } );
+    REQUIRE( matrix );
+    const auto render = [&]( float opacity, bool blend ) {
+        auto *cmd = SDL_AcquireGPUCommandBuffer( device );
+        REQUIRE( cmd );
+        SDL_GPUColorTargetInfo color{};
+        color.texture = target.native_color();
+        color.clear_color = { 0.f, 0.f, 0.f, 1.f };
+        color.load_op = SDL_GPU_LOADOP_CLEAR;
+        color.store_op = SDL_GPU_STOREOP_STORE;
+        SDL_GPUDepthStencilTargetInfo depth{};
+        depth.texture = target.depth();
+        depth.clear_depth = 1.f;
+        depth.load_op = SDL_GPU_LOADOP_CLEAR;
+        depth.store_op = SDL_GPU_STOREOP_DONT_CARE;
+        auto *pass = SDL_BeginGPURenderPass( cmd, &color, 1, &depth );
+        REQUIRE( pass );
+        REQUIRE( player.draw( cmd, pass, *matrix, {}, {}, {}, {}, false, {},
+                              fp3d_gpu::scene_target::color_format(), false, opacity ) );
+        if( blend ) {
+            REQUIRE( player.draw( cmd, pass, *matrix, {}, {}, {}, {}, true, {},
+                                  fp3d_gpu::scene_target::color_format(), false, opacity ) );
+        }
+        SDL_EndGPURenderPass( pass );
+        REQUIRE( SDL_SubmitGPUCommandBuffer( cmd ) );
+        REQUIRE( SDL_RenderTexture( renderer.get(), target.color(), nullptr, nullptr ) );
+        SDL_Surface_Ptr pixels( SDL_RenderReadPixels( renderer.get(), nullptr ) );
+        REQUIRE( pixels );
+        SDL_Surface_Ptr rgba( SDL_ConvertSurface( pixels.get(), SDL_PIXELFORMAT_RGBA32 ) );
+        REQUIRE( rgba );
+        std::uint64_t sum = 0;
+        for( int row = 0; row < rgba->h; ++row ) {
+            const auto *bytes = static_cast<const Uint8 *>( rgba->pixels ) + row * rgba->pitch;
+            for( int i = 0; i < rgba->w; ++i ) {
+                sum += bytes[4 * i] + bytes[4 * i + 1] + bytes[4 * i + 2];
+            }
+        }
+        return sum;
+    };
+    const auto normal = render( 1.f, true );
+    const auto only_opaque_pass = render( .16f, false );
+    const auto faded = render( .16f, true );
+    CAPTURE( normal, only_opaque_pass, faded );
+    CHECK( normal > 10000u );
+    CHECK( only_opaque_pass == 0u );
+    CHECK( faded > 1000u );
+    CHECK( faded < normal * .75 );
+}
+
+
+TEST_CASE( "Local PMX models retain smooth movement and separate activity poses", "[.][mmd_motion_stability]" )
+{
+    namespace fs = std::filesystem;
+    const char *models = std::getenv( "CDDA_PMX_TEST_MODELS" );
+    const char *animations = std::getenv( "CDDA_PMX_TEST_ANIMATIONS" );
+    REQUIRE( models );
+    REQUIRE( animations );
+    using namespace fp3d_vrm;
+    using namespace fp3d_player_model;
+    const auto animation_root = fs::u8path( animations );
+    const auto read_clip = [&]( std::string_view name ) {
+        std::ifstream file( animation_root / fs::u8path( name ), std::ios::binary );
+        REQUIRE( file.good() );
+        return std::string( std::istreambuf_iterator<char>( file ), std::istreambuf_iterator<char>() );
+    };
+    const auto source = load_player_animations( read_clip( animation_bundle_file ) );
+    constexpr std::array shots{ activity_action::unarmed_punch, activity_action::pick_up_low,
+                                activity_action::door_interact, activity_action::nod_yes };
+    const auto shot_bank = [&]( activity_action action ) {
+        const auto found = std::find_if( activity_banks.begin(), activity_banks.end(), [&]( const auto &bank ) {
+            return action >= bank.first && action < bank.end;
+        } );
+        REQUIRE( found != activity_banks.end() );
+        return static_cast<std::size_t>( found - activity_banks.begin() );
+    };
+    std::array<std::optional<activity_animation_bank>, activity_banks.size()> sources;
+    for( const auto action : shots ) {
+        const auto bank = shot_bank( action );
+        sources[bank] = load_activity_animations( read_clip( activity_banks[bank].file ), bank );
+    }
+    fp3d_vrm::model_catalog catalog( fs::u8path( models ) );
+    catalog.refresh();
+    unsigned exercised = 0;
+    for( const auto &[id, entry] : catalog.entries() ) {
+        if( entry.format != format_version::pmx20 && entry.format != format_version::pmx21 ) {
+            continue;
+        }
+        CAPTURE( id );
+        const auto resource = load_pmx_model( catalog, id );
+        REQUIRE( resource->pmx );
+        REQUIRE( resource->humanoid.count( "spine" ) );
+        auto before = *resource;
+        before.pmx.reset();
+        const auto baseline = retarget_player_animations( before, source );
+        const auto fixed = std::make_shared<const retargeted_animations>(
+                               retarget_player_animations( *resource, source ) );
+        const auto &bones = resource->humanoid;
+        const auto pitch = [&]( const retargeted_animations &bank, const retargeted_pose &frame ) {
+            auto local = rest_pose( *resource );
+            for( std::size_t i = 0; i < bank.nodes.size(); ++i ) {
+                local[bank.nodes[i]].rotation = frame.rotations[i];
+            }
+            local[bank.hips].translation = frame.hips_translation;
+            const auto world = world_matrices( *resource, &local );
+            const auto &left = world[bones.at( "leftUpperLeg" )];
+            const auto &right = world[bones.at( "rightUpperLeg" )];
+            const auto &spine = world[bones.at( "spine" )];
+            const auto neck = bones.find( "neck" );
+            const auto &tip = world[neck == bones.end() ? bones.at( "head" ) : neck->second];
+            const float x = left[12] - right[12];
+            const float z = left[14] - right[14];
+            return std::atan2( ( z * ( tip[12] - spine[12] ) - x * ( tip[14] - spine[14] ) ) /
+                               std::hypot( x, z ), tip[13] - spine[13] ) * 180.f / 3.14159265f;
+        };
+        for( std::size_t i = 0; i < fixed->clips.size(); ++i ) {
+            CAPTURE( i );
+            const auto &clip = fixed->clips[i];
+            const auto &old = baseline.clips[i];
+            REQUIRE( clip.frames.size() == old.frames.size() );
+            if( clip.loops ) {
+                CHECK( clip.frames.front().hips_translation == clip.frames.back().hips_translation );
+                CHECK( clip.frames.front().rotations == clip.frames.back().rotations );
+            }
+            if( i < 3 ) {
+                const float limit = std::array{ 7.f, 11.f, 23.f }[i];
+                const float raw = pitch( baseline, old.frames.front() );
+                const float corrected = pitch( *fixed, clip.frames.front() );
+                CAPTURE( raw, corrected );
+                CHECK( std::isfinite( corrected ) );
+                if( raw > limit + .1f && raw < limit + 30.f ) {
+                    CHECK( corrected == Approx( limit ).margin( .16f ) );
+                } else {
+                    CHECK( corrected <= raw + .16f );
+                }
+            } else {
+                CHECK( clip.frames.front().rotations == old.frames.front().rotations );
+            }
+        }
+        retargeted_activities activities;
+        for( const auto action : shots ) {
+            const auto index = shot_bank( action );
+            activities.banks[index] = retarget_activity_animations( *resource, *sources[index],
+                                        activity_banks[index].first );
+            const auto slot = static_cast<unsigned>( action ) -
+                              static_cast<unsigned>( activity_banks[index].first );
+            activities.durations[static_cast<unsigned>( action )] = activities.banks[index]->clips[slot].duration;
+        }
+        mmd_action_player player( resource, fixed, {} );
+        activity_playback playback;
+        const auto check_step = [&]( const vec4 &a, const vec4 &b ) {
+            const auto angular_dot = std::abs( std::inner_product( a.begin(), a.end(), b.begin(), 0.f ) );
+            CHECK( std::isfinite( angular_dot ) );
+            CHECK( angular_dot > .88f ); // No near-instant 57+ degree snap of the visible torso.
+        };
+        unsigned tick = 0;
+        const auto spine_node = bones.at( "spine" );
+        auto previous = player.evaluate( animation_sample{ player_action::idle, 0.f } ).bones.at(
+                            spine_node ).rotation;
+        for( const auto action : shots ) {
+            CAPTURE( static_cast<unsigned>( action ) );
+            activity_input input;
+            input.one_shot = activity_event{ action, tick + 1u };
+            const unsigned length = static_cast<unsigned>(
+                                        activities.durations[static_cast<unsigned>( action )] * 1000.f );
+            REQUIRE( length > 0 );
+            for( unsigned j = 0; j < length + 200; j += 16 ) {
+                tick += 16;
+                const auto layers = playback.update( tick, input, activities.durations, false );
+                const auto &pose = player.evaluate( animation_sample{ player_action::idle, tick * .001f }, {},
+                                                   tick, {}, &activities, layers );
+                const auto rotation = pose.bones.at( spine_node ).rotation;
+                check_step( previous, rotation );
+                previous = rotation;
+            }
+        }
+        ++exercised;
+    }
+    CHECK( exercised > 0 );
+}
+
+TEST_CASE( "Local PMX avatars render from head to feet on D3D12", "[.][mmd_upright_pixels]" )
+{
+    REQUIRE( SDL_InitSubSystem( SDL_INIT_VIDEO ) );
+    on_out_of_scope quit_video( []() { SDL_QuitSubSystem( SDL_INIT_VIDEO ); } );
+    SDL_SetHintWithPriority( SDL_HINT_GPU_DRIVER, "direct3d12", SDL_HINT_OVERRIDE );
+    SDL_Window_Ptr window( SDL_CreateWindow( "PMX posture QA", 192, 192, SDL_WINDOW_HIDDEN ) );
+    REQUIRE( window );
+    SDL_Renderer_Ptr renderer( SDL_CreateRenderer( window.get(), "gpu" ) );
+    REQUIRE( renderer );
+    auto *device = SDL_GetGPURendererDevice( renderer.get() );
+    REQUIRE( device );
+    const auto root = std::filesystem::u8path( SDL_GetBasePath() );
+    REQUIRE( std::filesystem::is_regular_file( root / "playeranimations" / "player-actions.glb" ) );
+    fp3d_vrm::model_catalog catalog( root / "playermodels" );
+    catalog.refresh();
+    unsigned exercised = 0;
+    for( const auto &[id, entry] : catalog.entries() ) {
+        if( entry.format != fp3d_vrm::format_version::pmx20 &&
+            entry.format != fp3d_vrm::format_version::pmx21 ) {
+            continue;
+        }
+        CAPTURE( id );
+        fp3d_player_model::player_renderer player( device );
+        const Uint64 deadline = SDL_GetTicks() + 25000;
+        while( SDL_GetTicks() < deadline &&
+               !player.update( id, {}, {}, {}, {}, { 1.f, false } ) ) {
+            SDL_Delay( 8 );
+        }
+        INFO( player.load_error() );
+        REQUIRE( player.selection_ready() );
+        REQUIRE( player.iris_uses_native_materials() );
+        REQUIRE( player.features().humanoid );
+        // Model-specific animation compatibility is covered by the
+        // shipped rig fixtures. Allow a rendering-only run on an arbitrary PMX.
+        if( !std::getenv( "CDDA_PMX_TEST_RENDERING_ONLY" ) ) {
+            CHECK( player.activity_available( fp3d_player_model::activity_action::nod_yes ) );
+        }
+        fp3d_gpu::scene_target target;
+        REQUIRE( target.initialize( renderer.get(), 192, 192 ) );
+        const float height = player.rest_height();
+        const auto matrix = fp3d_gpu_camera_math::clip_from_world( { 0.f, 0.f, 1.f,
+                            0.f, height * .5f, height * 1.20f, 55.f } );
+        REQUIRE( matrix );
+        auto *cmd = SDL_AcquireGPUCommandBuffer( device );
+        REQUIRE( cmd );
+        SDL_GPUColorTargetInfo color{};
+        color.texture = target.native_color();
+        color.clear_color = { 0.f, 0.f, 0.f, 1.f };
+        color.load_op = SDL_GPU_LOADOP_CLEAR;
+        color.store_op = SDL_GPU_STOREOP_STORE;
+        SDL_GPUDepthStencilTargetInfo depth{};
+        depth.texture = target.depth();
+        depth.clear_depth = 1.f;
+        depth.load_op = SDL_GPU_LOADOP_CLEAR;
+        depth.store_op = SDL_GPU_STOREOP_STORE;
+        auto *pass = SDL_BeginGPURenderPass( cmd, &color, 1, &depth );
+        REQUIRE( pass );
+        REQUIRE( player.draw( cmd, pass, *matrix, {}, {}, {}, {}, false ) );
+        SDL_EndGPURenderPass( pass );
+        REQUIRE( SDL_SubmitGPUCommandBuffer( cmd ) );
+        REQUIRE( SDL_RenderTexture( renderer.get(), target.color(), nullptr, nullptr ) );
+        SDL_Surface_Ptr pixels( SDL_RenderReadPixels( renderer.get(), nullptr ) );
+        REQUIRE( pixels );
+        SDL_Surface_Ptr rgba( SDL_ConvertSurface( pixels.get(), SDL_PIXELFORMAT_RGBA32 ) );
+        REQUIRE( rgba );
+        int first = rgba->h;
+        int last = -1;
+        unsigned count = 0;
+        for( int y = 0; y < rgba->h; ++y ) {
+            const auto *row = static_cast<const Uint8 *>( rgba->pixels ) + y * rgba->pitch;
+            for( int x = 0; x < rgba->w; ++x ) {
+                if( row[4 * x] || row[4 * x + 1] || row[4 * x + 2] ) {
+                    first = std::min( first, y );
+                    last = std::max( last, y );
+                    ++count;
+                }
+            }
+        }
+        CAPTURE( first, last, count, height );
+        CHECK( count > 500 );
+        CHECK( first < rgba->h * .25f );
+        CHECK( last > rgba->h * .75f );
+        // Iris retains the exact opaque depth and restores authored color
+        // after deferred, before its water and temporal post-processing.
+        // A nearer depth plane must still occlude the entire native replay.
+        const auto replay = [&]( bool blocked ) {
+            auto *replay_cmd = SDL_AcquireGPUCommandBuffer( device );
+            REQUIRE( replay_cmd );
+            depth.load_op = blocked ? SDL_GPU_LOADOP_CLEAR : SDL_GPU_LOADOP_LOAD;
+            depth.clear_depth = 0.f;
+            auto *replay_pass = SDL_BeginGPURenderPass( replay_cmd, &color, 1, &depth );
+            REQUIRE( replay_pass );
+            REQUIRE( player.draw( replay_cmd, replay_pass, *matrix, {}, {}, {}, {}, false, {},
+                                  target.color_format(), false, 1.f, true ) );
+            SDL_EndGPURenderPass( replay_pass );
+            REQUIRE( SDL_SubmitGPUCommandBuffer( replay_cmd ) );
+            REQUIRE( SDL_RenderTexture( renderer.get(), target.color(), nullptr, nullptr ) );
+            SDL_Surface_Ptr result( SDL_RenderReadPixels( renderer.get(), nullptr ) );
+            REQUIRE( result );
+            return SDL_Surface_Ptr( SDL_ConvertSurface( result.get(), SDL_PIXELFORMAT_RGBA32 ) );
+        };
+        const auto restored = replay( false );
+        REQUIRE( restored );
+        SDL_GPUTextureCreateInfo hdr_info{};
+        hdr_info.type = SDL_GPU_TEXTURETYPE_2D;
+        hdr_info.format = SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT;
+        hdr_info.usage = SDL_GPU_TEXTUREUSAGE_COLOR_TARGET;
+        hdr_info.width = rgba->w;
+        hdr_info.height = rgba->h;
+        hdr_info.layer_count_or_depth = hdr_info.num_levels = 1;
+        auto *hdr = SDL_CreateGPUTexture( device, &hdr_info );
+        REQUIRE( hdr );
+        on_out_of_scope release_hdr( [&]() { SDL_ReleaseGPUTexture( device, hdr ); } );
+        const unsigned hdr_bytes = hdr_info.width * hdr_info.height * 8;
+        const SDL_GPUTransferBufferCreateInfo transfer{ SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD,
+                                                       hdr_bytes, 0 };
+        auto *readback = SDL_CreateGPUTransferBuffer( device, &transfer );
+        REQUIRE( readback );
+        on_out_of_scope release_readback( [&]() { SDL_ReleaseGPUTransferBuffer( device, readback ); } );
+        auto *hdr_cmd = SDL_AcquireGPUCommandBuffer( device );
+        REQUIRE( hdr_cmd );
+        auto hdr_color = color;
+        hdr_color.texture = hdr;
+        auto *hdr_pass = SDL_BeginGPURenderPass( hdr_cmd, &hdr_color, 1, &depth );
+        REQUIRE( hdr_pass );
+        REQUIRE( player.draw( hdr_cmd, hdr_pass, *matrix, {}, {}, {}, {}, false, {},
+                              hdr_info.format, false, 1.f, true, true ) );
+        SDL_EndGPURenderPass( hdr_pass );
+        auto *copy_hdr = SDL_BeginGPUCopyPass( hdr_cmd );
+        REQUIRE( copy_hdr );
+        SDL_GPUTextureRegion hdr_region{};
+        hdr_region.texture = hdr;
+        hdr_region.w = hdr_info.width;
+        hdr_region.h = hdr_info.height;
+        hdr_region.d = 1;
+        const SDL_GPUTextureTransferInfo hdr_destination{ readback, 0, hdr_info.width, hdr_info.height };
+        SDL_DownloadFromGPUTexture( copy_hdr, &hdr_region, &hdr_destination );
+        SDL_EndGPUCopyPass( copy_hdr );
+        auto *hdr_fence = SDL_SubmitGPUCommandBufferAndAcquireFence( hdr_cmd );
+        REQUIRE( hdr_fence );
+        REQUIRE( SDL_WaitForGPUFences( device, true, &hdr_fence, 1 ) );
+        SDL_ReleaseGPUFence( device, hdr_fence );
+        const auto *linear = static_cast<const Uint16 *>( SDL_MapGPUTransferBuffer( device, readback, false ) );
+        REQUIRE( linear );
+        unsigned compared = 0;
+        unsigned matching_linear = 0;
+        const auto half = []( Uint16 value ) {
+            const int exponent = ( value >> 10 ) & 31;
+            const float fraction = ( value & 1023 ) * ( 1.f / 1024.f );
+            return exponent ? std::ldexp( 1.f + fraction, exponent - 15 ) : std::ldexp( fraction, -14 );
+        };
+        for( int y = 0; y < rgba->h; ++y ) {
+            const auto *source = static_cast<const Uint8 *>( restored->pixels ) + y * restored->pitch;
+            for( int x = 0; x < rgba->w; ++x ) {
+                const unsigned j = 4 * ( y * rgba->w + x );
+                for( unsigned channel = 0; channel < 3; ++channel ) {
+                    const auto encoded = source[4 * x + channel];
+                    if( encoded >= 45 && encoded <= 220 ) {
+                        const float srgb = encoded / 255.f;
+                        const float expected = std::pow( ( srgb + .055f ) / 1.055f, 2.4f );
+                        ++compared;
+                        matching_linear += std::abs( half( linear[j + channel] ) - expected ) < .013f;
+                    }
+                }
+            }
+        }
+        SDL_UnmapGPUTransferBuffer( device, readback );
+        CAPTURE( compared, matching_linear );
+        CHECK( compared > 500 );
+        CHECK( matching_linear >= compared * .97f );
+        const auto blocked = replay( true );
+        REQUIRE( blocked );
+        unsigned restored_count = 0;
+        unsigned blocked_count = 0;
+        for( int y = 0; y < rgba->h; ++y ) {
+            const auto *source = static_cast<const Uint8 *>( rgba->pixels ) + y * rgba->pitch;
+            const auto *actual = static_cast<const Uint8 *>( restored->pixels ) + y * restored->pitch;
+            const auto *occluded = static_cast<const Uint8 *>( blocked->pixels ) + y * blocked->pitch;
+            for( int x = 0; x < rgba->w; ++x ) {
+                const int at = x * 4;
+                if( ( source[at] || source[at + 1] || source[at + 2] ) &&
+                    std::memcmp( source + at, actual + at, 3 ) == 0 ) {
+                    ++restored_count;
+                }
+                blocked_count += occluded[at] || occluded[at + 1] || occluded[at + 2];
+            }
+        }
+        CAPTURE( restored_count, blocked_count );
+        CHECK( restored_count >= count * .98f );
+        CHECK( blocked_count == 0 );
+        ++exercised;
+    }
+    CHECK( exercised > 0 );
+}
+
+TEST_CASE( "Real VRM gameplay deforms Iris vertices with the configured animation bundle",
+           "[.][vrm_runtime_walk][vrm_runtime_punch][vrm_runtime_melee_variants]" )
+{
+    using namespace fp3d_player_model;
+    const char *fixture = std::getenv( "CDDA_VRM_TEST_MODEL" );
+    const char *data = std::getenv( "CDDA_VRM_TEST_ANIMATION_DATA" );
+    REQUIRE( fixture );
+    REQUIRE( data );
+    const auto original_data = PATH_INFO::datadir();
+    PATH_INFO::set_datadir( data );
+    on_out_of_scope restore_data( [&]() { PATH_INFO::set_datadir( original_data ); } );
+    REQUIRE( std::filesystem::is_regular_file( std::filesystem::u8path( PATH_INFO::datadir() ) /
+             "playeranimations" / "player-actions.glb" ) );
+    REQUIRE( SDL_InitSubSystem( SDL_INIT_VIDEO ) );
+    on_out_of_scope quit_video( []() { SDL_QuitSubSystem( SDL_INIT_VIDEO ); } );
+    SDL_SetHintWithPriority( SDL_HINT_GPU_DRIVER, "direct3d12", SDL_HINT_OVERRIDE );
+    SDL_Window_Ptr window( SDL_CreateWindow( "VRM walking QA", 64, 64, SDL_WINDOW_HIDDEN ) );
+    REQUIRE( window );
+    SDL_Renderer_Ptr renderer( SDL_CreateRenderer( window.get(), "gpu" ) );
+    REQUIRE( renderer );
+    auto *device = SDL_GetGPURendererDevice( renderer.get() );
+    REQUIRE( device );
+    const auto base = std::filesystem::u8path( SDL_GetBasePath() );
+    REQUIRE_FALSE( std::filesystem::is_regular_file( base / "playeranimations" / "player-actions.glb" ) );
+    const std::string folder = "walk-test-" + std::to_string( SDL_GetPerformanceCounter() );
+    const auto modeldir = base / "playermodels" / folder;
+    REQUIRE( std::filesystem::create_directories( modeldir ) );
+    const auto fixture_path = std::filesystem::u8path( fixture );
+    const std::string fixture_name = fixture_path.extension() == ".pmx" ? "fixture.pmx" : "fixture.vrm";
+    const auto path = modeldir / fixture_name;
+    on_out_of_scope remove_fixture( [&]() {
+        std::error_code err;
+        std::filesystem::remove( path, err );
+        std::filesystem::remove( modeldir, err );
+    } );
+    REQUIRE( std::filesystem::copy_file( fixture_path, path ) );
+    player_renderer player( device );
+    const auto id = folder + "/" + fixture_name;
+    face_view face;
+    face.auto_blink = false;
+    face.eye_tracking = false;
+    constexpr player_display display{ 1.f, false };
+    const auto deadline = SDL_GetTicks() + 25000;
+    while( SDL_GetTicks() < deadline && !player.update( id, {}, face, {}, {}, display ) ) {
+        SDL_Delay( 8 );
+    }
+    INFO( player.load_error() );
+    REQUIRE( player.selection_ready() );
+    REQUIRE( player.activity_available( activity_action::nod_yes ) );
+    for( unsigned index = static_cast<unsigned>( activity_action::throw_item );
+         index < static_cast<unsigned>( activity_action::count ); ++index ) {
+        CAPTURE( activity_clips[index].name );
+        CHECK( player.activity_available( static_cast<activity_action>( index ) ) );
+    }
+    const auto capture_pose = [&]() {
+        auto *cmd = SDL_AcquireGPUCommandBuffer( device );
+        REQUIRE( cmd );
+        REQUIRE( player.prepare_iris_geometry( cmd, {}, 240 ) );
+        const auto draws = player.iris_draws();
+        REQUIRE_FALSE( draws.empty() );
+        const auto &geometry = draws.front().geometry;
+        REQUIRE( geometry.vertex_override );
+        const auto bytes = static_cast<Uint32>( geometry.vertex_override_bytes );
+        REQUIRE( bytes > 0 );
+        SDL_GPUTransferBufferCreateInfo info{ SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD, bytes, 0 };
+        auto *transfer = SDL_CreateGPUTransferBuffer( device, &info );
+        REQUIRE( transfer );
+        on_out_of_scope release( [&]() { SDL_ReleaseGPUTransferBuffer( device, transfer ); } );
+        auto *copy = SDL_BeginGPUCopyPass( cmd );
+        REQUIRE( copy );
+        const SDL_GPUBufferRegion source{ geometry.vertex_override, 0, bytes };
+        const SDL_GPUTransferBufferLocation sink{ transfer, 0 };
+        SDL_DownloadFromGPUBuffer( copy, &source, &sink );
+        SDL_EndGPUCopyPass( copy );
+        auto *fence = SDL_SubmitGPUCommandBufferAndAcquireFence( cmd );
+        REQUIRE( fence );
+        REQUIRE( SDL_WaitForGPUFences( device, true, &fence, 1 ) );
+        SDL_ReleaseGPUFence( device, fence );
+        player.iris_geometry_submitted();
+        const auto *mapped = static_cast<const float *>( SDL_MapGPUTransferBuffer( device, transfer, false ) );
+        REQUIRE( mapped );
+        std::vector<float> result( mapped, mapped + bytes / sizeof( float ) );
+        SDL_UnmapGPUTransferBuffer( device, transfer );
+        return result;
+    };
+    const auto idle = capture_pose();
+    locomotion_input walk;
+    walk.step = successful_step{ SDL_GetTicks(), player_action::walk, { 0.f, 1.f } };
+    for( int i = 0; i < 6; ++i ) {
+        SDL_Delay( 40 );
+        REQUIRE( player.update( id, walk, face, {}, {}, display ) );
+    }
+    const auto walked = capture_pose();
+    REQUIRE( idle.size() == walked.size() );
+    unsigned moving_vertices = 0;
+    // Native Iris vertex records are 48 bytes; compare only position.
+    for( std::size_t i = 0; i + 2 < idle.size(); i += 12 ) {
+        if( std::abs( idle[i] - walked[i] ) + std::abs( idle[i + 1] - walked[i + 1] ) +
+            std::abs( idle[i + 2] - walked[i + 2] ) > .01f ) {
+            ++moving_vertices;
+        }
+    }
+    CHECK( moving_vertices > 100 );
+
+    // The same live avatar must retarget the real one-shot, not only load its file.
+    REQUIRE( player.activity_available( activity_action::unarmed_punch ) );
+    SDL_Delay( 450 );
+    for( int i = 0; i < 4; ++i ) {
+        SDL_Delay( 40 );
+        REQUIRE( player.update( id, {}, face, {}, {}, display ) );
+    }
+    const auto idle_before_punch = capture_pose();
+    locomotion_input punching;
+    punching.activities.one_shot = activity_event{ activity_action::unarmed_punch, 1 };
+    for( int i = 0; i < 6; ++i ) {
+        SDL_Delay( 40 );
+        REQUIRE( player.update( id, punching, face, {}, {}, display ) );
+    }
+    const auto punched = capture_pose();
+    REQUIRE( punched.size() == idle_before_punch.size() );
+    unsigned punching_vertices = 0;
+    for( std::size_t i = 0; i + 2 < punched.size(); i += 12 ) {
+        if( std::abs( punched[i] - idle_before_punch[i] ) +
+            std::abs( punched[i + 1] - idle_before_punch[i + 1] ) +
+            std::abs( punched[i + 2] - idle_before_punch[i + 2] ) > .03f ) {
+            ++punching_vertices;
+        }
+    }
+    CAPTURE( punching_vertices );
+    CHECK( punching_vertices > 100 );
+
+    const auto changed_vertices = []( const std::vector<float> &a, const std::vector<float> &b ) {
+        REQUIRE( a.size() == b.size() );
+        unsigned changed = 0;
+        for( std::size_t i = 0; i + 2 < a.size(); i += 12 ) {
+            changed += std::abs( a[i] - b[i] ) + std::abs( a[i + 1] - b[i + 1] ) +
+                       std::abs( a[i + 2] - b[i + 2] ) > .03f;
+        }
+        return changed;
+    };
+    std::vector<std::vector<float>> weapon_poses;
+    std::uint64_t sequence = 1;
+    for( const auto action : { activity_action::melee_stab, activity_action::melee_blunt,
+                               activity_action::melee_thrust } ) {
+        CAPTURE( activity_clips[static_cast<unsigned>( action )].name );
+        REQUIRE( player.activity_available( action ) );
+        SDL_Delay( 1100 );
+        REQUIRE( player.update( id, {}, face, {}, {}, display ) );
+        const auto before = capture_pose();
+        locomotion_input motion;
+        motion.activities.one_shot = activity_event{ action, ++sequence };
+        for( int i = 0; i < 8; ++i ) {
+            SDL_Delay( 40 );
+            REQUIRE( player.update( id, motion, face, {}, {}, display ) );
+        }
+        auto after = capture_pose();
+        CHECK( changed_vertices( before, after ) > 100 );
+        for( const auto &other : weapon_poses ) {
+            CHECK( changed_vertices( other, after ) > 100 );
+        }
+        weapon_poses.push_back( std::move( after ) );
+    }
+}
+
+TEST_CASE( "Iris geometry requires a successful submission before reuse",
+           "[.][vrm_gpu][vrm_iris_material_route]" )
+{
+    const char *fixture = std::getenv( "CDDA_VRM_TEST_MODEL" );
+    REQUIRE( fixture );
+    REQUIRE( SDL_InitSubSystem( SDL_INIT_VIDEO ) );
+    on_out_of_scope quit_video( []() { SDL_QuitSubSystem( SDL_INIT_VIDEO ); } );
+    SDL_SetHintWithPriority( SDL_HINT_GPU_DRIVER, "direct3d12", SDL_HINT_OVERRIDE );
+    SDL_Window_Ptr window( SDL_CreateWindow( "Iris player geometry QA", 64, 64, SDL_WINDOW_HIDDEN ) );
+    REQUIRE( window );
+    SDL_Renderer_Ptr renderer( SDL_CreateRenderer( window.get(), "gpu" ) );
+    REQUIRE( renderer );
+    auto *device = SDL_GetGPURendererDevice( renderer.get() );
+    REQUIRE( device );
+    const std::string folder = "iris-geometry-test-" + std::to_string( SDL_GetPerformanceCounter() );
+    const auto directory = std::filesystem::u8path( SDL_GetBasePath() ) / "playermodels" / folder;
+    REQUIRE( std::filesystem::create_directories( directory ) );
+    const auto path = directory / "fixture.vrm";
+    on_out_of_scope remove_fixture( [&]() {
+        std::error_code error;
+        std::filesystem::remove( path, error );
+        std::filesystem::remove( directory, error );
+    } );
+    REQUIRE( std::filesystem::copy_file( std::filesystem::u8path( fixture ), path ) );
+    fp3d_player_model::player_renderer player( device );
+    const Uint64 deadline = SDL_GetTicks() + 15000;
+    while( SDL_GetTicks() < deadline && !player.update( folder + "/fixture.vrm", {}, {}, {}, {} ) ) {
+        SDL_Delay( 5 );
+    }
+    INFO( player.load_error() );
+    REQUIRE( player.selection_ready() );
+    if( const auto *native = std::getenv( "CDDA_VRM_TEST_NATIVE_MATERIALS" ) ) {
+        REQUIRE( ( std::string_view( native ) == "0" || std::string_view( native ) == "1" ) );
+        CHECK( player.iris_uses_native_materials() == ( native[0] == '1' ) );
+    }
+    // Native-color avatars must retain their Iris shadow geometry.
+    const auto prepare = [&]( const fp3d_player_model::vec3 &position, Uint32 light ) {
+        auto *cmd = SDL_AcquireGPUCommandBuffer( device );
+        REQUIRE( cmd );
+        REQUIRE( player.prepare_iris_geometry( cmd, position, light ) );
+        return cmd;
+    };
+    const auto submit = [&]( const fp3d_player_model::vec3 &position, Uint32 light ) {
+        REQUIRE( SDL_SubmitGPUCommandBuffer( prepare( position, light ) ) );
+        player.iris_geometry_submitted();
+    };
+
+    REQUIRE( SDL_CancelGPUCommandBuffer( prepare( {}, 240 ) ) );
+    CHECK( player.frame_stamp().iris_geometry_builds == 0 );
+    submit( {}, 240 );
+    CHECK( player.frame_stamp().iris_geometry_builds == 1 );
+    submit( {}, 240 );
+    CHECK( player.frame_stamp().iris_geometry_reuses == 1 );
+    REQUIRE( SDL_CancelGPUCommandBuffer( prepare( { 0.f, 1.f, 0.f }, 240 ) ) );
+    submit( {}, 240 );
+    CHECK( player.frame_stamp().iris_geometry_builds == 2 );
+    CHECK( player.frame_stamp().iris_geometry_reuses == 1 );
+    submit( {}, 241 );
+    CHECK( player.frame_stamp().iris_geometry_builds == 2 );
+    CHECK( player.frame_stamp().iris_geometry_reuses == 2 );
+    REQUIRE( SDL_CancelGPUCommandBuffer( prepare( {}, 242 ) ) );
+    submit( {}, 241 );
+    CHECK( player.frame_stamp().iris_geometry_builds == 3 );
+    submit( { 1.25f, 0.f, -2.5f }, 241 );
+    CHECK( player.frame_stamp().iris_geometry_builds == 3 );
+    CHECK( player.frame_stamp().iris_geometry_reuses == 3 );
+    const auto translated = player.iris_draws();
+    REQUIRE_FALSE( translated.empty() );
+    CHECK( translated.front().anchor == fp3d_player_model::vec3{ 1.25f, 0.f, -2.5f } );
+
+    constexpr Uint32 profile = 0x20e97831u; // feet 0x78, torso 0x31, head 0xe9
+    constexpr float base_y = -3.25f;
+    submit( { 0.f, base_y, 0.f }, 240 );
+    const auto builds = player.frame_stamp().iris_geometry_builds;
+    const auto reuses = player.frame_stamp().iris_geometry_reuses;
+    auto *cmd = prepare( { 0.f, base_y, 0.f }, profile );
+    const auto draws = player.iris_draws();
+    REQUIRE_FALSE( draws.empty() );
+    const auto &instance = draws.front().geometry;
+    REQUIRE( instance.instance_light );
+    SDL_GPUTransferBufferCreateInfo transfer{};
+    transfer.usage = SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD;
+    transfer.size = 2 * sizeof( Uint32 );
+    SDL_GPUTransferBuffer *readback = SDL_CreateGPUTransferBuffer( device, &transfer );
+    REQUIRE( readback );
+    on_out_of_scope release_readback( [&]() { SDL_ReleaseGPUTransferBuffer( device, readback ); } );
+    auto *copy = SDL_BeginGPUCopyPass( cmd );
+    REQUIRE( copy );
+    const SDL_GPUBufferRegion source{ instance.instance_light, instance.first_instance * 8, transfer.size };
+    const SDL_GPUTransferBufferLocation destination{ readback, 0 };
+    SDL_DownloadFromGPUBuffer( copy, &source, &destination );
+    SDL_EndGPUCopyPass( copy );
+    auto *fence = SDL_SubmitGPUCommandBufferAndAcquireFence( cmd );
+    REQUIRE( fence );
+    REQUIRE( SDL_WaitForGPUFences( device, true, &fence, 1 ) );
+    SDL_ReleaseGPUFence( device, fence );
+    player.iris_geometry_submitted();
+    CHECK( player.frame_stamp().iris_geometry_builds == builds );
+    CHECK( player.frame_stamp().iris_geometry_reuses == reuses + 1 );
+    const auto *words = static_cast<const Uint32 *>( SDL_MapGPUTransferBuffer( device, readback, false ) );
+    REQUIRE( words );
+    CHECK( ( words[0] & 0xe0ffffffu ) == profile );
+    CHECK( ( ( words[0] >> 24 ) & 31u ) >= 1 );
+    float decoded_y = 0.f;
+    std::memcpy( &decoded_y, &words[1], sizeof( decoded_y ) );
+    CHECK( decoded_y == base_y );
+    SDL_UnmapGPUTransferBuffer( device, readback );
+    if( std::getenv( "CDDA_VRM_TEST_EXPECT_LOD" ) ) {
+        const auto set_screen_height = [&]( float pixels ) {
+            fp3d_player_model::player_display display;
+            display.pixels_per_meter = pixels / player.rest_height();
+            REQUIRE( player.update( folder + "/fixture.vrm", {}, {}, {}, {}, display ) );
+            std::uint64_t faces = 0;
+            for( const bool blended : { false, true } ) {
+                for( const auto &draw : player.iris_draws( blended ) ) {
+                    faces += ( draw.distant_color && draw.distant_count ? draw.distant_count :
+                               draw.geometry.index_count ) / 3;
+                }
+            }
+            return faces;
+        };
+        const auto close = set_screen_height( 120.f );
+        const auto far = set_screen_height( 60.f );
+        CHECK( set_screen_height( 76.f ) == far );
+        CHECK( set_screen_height( 96.f ) == close );
+        CHECK( set_screen_height( 76.f ) == close );
+        CHECK( far < close );
+        std::uint64_t shadow_triangles = 0;
+        for( const bool blended : { false, true } ) {
+            for( const auto &draw : player.iris_draws( blended ) ) {
+                shadow_triangles += ( draw.distant_count ? draw.distant_count : draw.geometry.index_count ) / 3;
+            }
+        }
+        CHECK( shadow_triangles == far );
+        WARN( "DeepSeek triangles: close=" << close << ", reduced="
+              << far << ", shadow=" << shadow_triangles );
+    }
+    REQUIRE( SDL_WaitForGPUIdle( device ) );
+}
+TEST_CASE( "Player preview presents completed rotating frames on D3D12",
+           "[.][vrm_gpu][vrm_preview_drag]" )
+{
+    const char *fixture = std::getenv( "CDDA_VRM_TEST_MODEL" );
+    REQUIRE( fixture );
+    REQUIRE( SDL_InitSubSystem( SDL_INIT_VIDEO ) );
+    on_out_of_scope quit_video( []() { SDL_QuitSubSystem( SDL_INIT_VIDEO ); } );
+    SDL_SetHintWithPriority( SDL_HINT_GPU_DRIVER, "direct3d12", SDL_HINT_OVERRIDE );
+    SDL_Window_Ptr window( SDL_CreateWindow( "Player preview QA", 192, 192, SDL_WINDOW_HIDDEN ) );
+    REQUIRE( window );
+    SDL_Renderer_Ptr renderer( SDL_CreateRenderer( window.get(), "gpu" ) );
+    REQUIRE( renderer );
+
+    const std::string folder = "preview-drag-test-" + std::to_string( SDL_GetPerformanceCounter() );
+    const auto directory = std::filesystem::u8path( SDL_GetBasePath() ) / "playermodels" / folder;
+    REQUIRE( std::filesystem::create_directories( directory ) );
+    const auto path = directory / "fixture.vrm";
+    on_out_of_scope remove_fixture( [&]() {
+        std::error_code error;
+        std::filesystem::remove( path, error );
+        std::filesystem::remove( directory, error );
+    } );
+    REQUIRE( std::filesystem::copy_file( std::filesystem::u8path( fixture ), path ) );
+    override_option selected( "FP3D_PLAYER_VRM", folder + "/fixture.vrm" );
+    fp3d_compositor::attach( renderer.get(), window.get() );
+    on_out_of_scope detach( []() { fp3d_compositor::release(); } );
+    const auto action = fp3d_player_model::player_action::idle;
+    const Uint64 deadline = SDL_GetTicks() + 20000;
+    fp3d_compositor::player_preview_frame preview;
+    while( SDL_GetTicks() < deadline ) {
+        preview = fp3d_compositor::player_model_preview( 160, action, 0.f, 1.f );
+        if( preview.image ) {
+            break;
+        }
+        SDL_Delay( 4 );
+    }
+    INFO( preview.error );
+    REQUIRE( preview.image );
+    SDL_Texture *initial = preview.image;
+    const auto hash_image = [&]( SDL_Texture *texture ) {
+        REQUIRE( SDL_RenderTexture( renderer.get(), texture, nullptr, nullptr ) );
+        SDL_Surface_Ptr rendered( SDL_RenderReadPixels( renderer.get(), nullptr ) );
+        REQUIRE( rendered );
+        std::uint64_t hash = 1469598103934665603ull;
+        for( int y = 0; y < rendered->h; y += 5 ) {
+            for( int x = 0; x < rendered->w; x += 5 ) {
+                Uint8 r = 0, g = 0, b = 0, a = 0;
+                REQUIRE( SDL_ReadSurfacePixel( rendered.get(), x, y, &r, &g, &b, &a ) );
+                hash = ( hash ^ ( r | ( unsigned( g ) << 8 ) | ( unsigned( b ) << 16 ) ) ) *
+                       1099511628211ull;
+            }
+        }
+        return hash;
+    };
+    const auto initial_pixels = hash_image( initial );
+    bool swapped = false;
+    SDL_Texture *last = initial;
+    for( int i = 0; i < 24; ++i ) {
+        const auto response = fp3d_compositor::player_model_preview( 160, action, i * 5.f, 1.f );
+        REQUIRE( response.image );
+        swapped |= response.image != initial;
+        last = response.image;
+        SDL_Delay( 5 );
+    }
+    CHECK( swapped );
+    CHECK( hash_image( last ) != initial_pixels );
+}
+#endif
+
+TEST_CASE( "Near-camera fade masks facial draws but preserves hair and clothing",
+           "[avatar_fade][vrm][mmd]" )
+{
+    using fp3d_player_model::hide_facial_geometry_during_fade;
+    // VRM nodes with multiple primitives and unnamed/reused materials.
+    CHECK( hide_facial_geometry_during_fade( "Face", "材质.002" ) );
+    CHECK( hide_facial_geometry_during_fade( "Face.009", "eye" ) );
+    CHECK( hide_facial_geometry_during_fade( "eyebrow", "hair.003" ) );
+    CHECK( hide_facial_geometry_during_fade( "Scene", "N00_000_00_Face_00_SKIN" ) );
+    CHECK( hide_facial_geometry_during_fade( "RootMesh", "MouthInner" ) );
+    CHECK_FALSE( hide_facial_geometry_during_fade( "Face.009", "hair.001" ) );
+    CHECK_FALSE( hide_facial_geometry_during_fade( "Face.009", "FaceMask" ) );
+    CHECK_FALSE( hide_facial_geometry_during_fade( "Head", "HairBand" ) );
+    CHECK_FALSE( hide_facial_geometry_during_fade( "head", "dress2" ) );
+    // MMD groups ranges by material even if all primitives share one rigid node.
+    CHECK( hide_facial_geometry_during_fade( "pmx", "顔" ) );
+    CHECK( hide_facial_geometry_during_fade( "pmx", "瞳孔" ) );
+    CHECK( hide_facial_geometry_during_fade( "pmx", "まつ毛" ) );
+    CHECK_FALSE( hide_facial_geometry_during_fade( "pmx", "前髪" ) );
+    CHECK_FALSE( hide_facial_geometry_during_fade( "pmx", "肌" ) );
+    CHECK_FALSE( hide_facial_geometry_during_fade( "pmx", "脸部口罩" ) );
+    CHECK( hide_facial_geometry_during_fade( "Body merged mesh", "Eye.L" ) );
+    CHECK_FALSE( hide_facial_geometry_during_fade( "Body merged mesh", "SharedSkin" ) );
+    CHECK_FALSE( hide_facial_geometry_during_fade( "FaceBodyMerged", "FaceBody" ) );
+}
 
 TEST_CASE( "Player model textures retain the high bytes of 16-bit PNG channels",
            "[fp3d][vrm][mmd]" )
@@ -258,6 +1096,32 @@ TEST_CASE( "VRM gameplay playback follows only completed steps and holds the dea
     CHECK( ended.sample.action == player_action::death );
     CHECK( ended.sample.time == 2.f );
     CHECK( playback.update( 4000, input, library ).sample.time == 2.f );
+}
+
+TEST_CASE( "Overhead attacks face the world target even after a delayed first frame",
+           "[fp3d][vrm][overhead_melee_facing]" )
+{
+    fp3d_vrm::overhead_melee_facing facing;
+    CHECK_FALSE( facing.sample( true, 0 ) );
+    CHECK_FALSE( facing.queue( { 0.f, 1.4f, 0.f }, 0 ) );
+    REQUIRE( facing.queue( { -1.f, 1.4f, 1.f }, 100 ) );
+    CHECK_FALSE( facing.sample( false, 100 ) );
+    const auto southwest = facing.sample( true, 1000 );
+    REQUIRE( southwest );
+    CHECK( southwest->heading == Approx( -135.f ) );
+    CHECK( southwest->target == ( fp3d_vrm::vec3{ -1.f, 1.4f, 1.f } ) );
+    facing.presented( 1000 );
+    CHECK( facing.sample( true, 1750 ) );
+    facing.presented( 1750 );
+    CHECK_FALSE( facing.sample( true, 1800 ) );
+
+    REQUIRE( facing.queue( { 2.f, 1.4f, 0.f }, 1800 ) );
+    REQUIRE( facing.sample( true, 1800 ) );
+    CHECK( facing.sample( true, 1800 )->heading == Approx( 90.f ) );
+    REQUIRE( facing.queue( { 0.f, 1.4f, -1.f }, 1900 ) );
+    REQUIRE( facing.sample( true, 1900 ) );
+    CHECK( facing.sample( true, 1900 )->heading == Approx( 0.f ) );
+    CHECK_FALSE( facing.sample( true, 3100 ) );
 }
 
 TEST_CASE( "VRM placement interpolates only successful steps and faces all eight world directions",
@@ -529,6 +1393,63 @@ TEST_CASE( "Public actions retarget and blend on VRM 0.x and 1.0 humanoids", "[.
     }
 }
 
+TEST_CASE( "Native daily activities select their player motion", "[fp3d][vrm][daily_activity]" )
+{
+    using namespace fp3d_player_model;
+    CHECK( daily_activity( "ACT_FIRSTAID", false ) == activity_action::bandage );
+    CHECK( daily_activity( "ACT_READ", false ) == activity_action::read );
+    CHECK( daily_activity( "ACT_VEHICLE", false ) == activity_action::standing_work );
+    CHECK( daily_activity( "ACT_VEHICLE", true ) == activity_action::kneeling_work );
+    CHECK( daily_activity( "ACT_LOCKPICK", false ) == activity_action::lockpick );
+    CHECK( daily_activity( "ACT_PRYING", false ) == activity_action::pry );
+    CHECK( daily_activity( "ACT_FISH", false ) == activity_action::fish );
+    CHECK( daily_activity( "ACT_START_FIRE", false ) == activity_action::start_fire );
+    CHECK( daily_activity( "ACT_WASH", false ) == activity_action::wash );
+    CHECK_FALSE( daily_activity( "ACT_VEHICLE_REPAIR", false ) );
+    CHECK_FALSE( daily_activity( "ACT_VEHICLE_DECONSTRUCTION", false ) );
+    CHECK_FALSE( daily_activity( "ACT_NULL", false ) );
+}
+
+TEST_CASE( "Player animation transitions connect kneeling and sleep poses", "[fp3d][vrm][daily_activity]" )
+{
+    using namespace fp3d_player_model;
+    using action = activity_action;
+    activity_playback playback;
+    activity_durations duration;
+    duration.fill( .25f );
+    activity_input input;
+    const auto step = [&]( int tick ) {
+        return playback.update( tick, input, duration, false )[1].action;
+    };
+    input.full_body = action::kneeling_work;
+    CHECK( step( 0 ) == action::kneel_down );
+    CHECK( step( 100 ) == action::kneel_down );
+    CHECK( step( 200 ) == action::kneel_down );
+    CHECK( step( 300 ) == action::kneeling_work );
+    input.full_body.reset();
+    CHECK( step( 400 ) == action::stand_from_kneel );
+    CHECK( step( 500 ) == action::stand_from_kneel );
+    CHECK( step( 600 ) == action::stand_from_kneel );
+    CHECK( step( 700 ) != action::stand_from_kneel );
+
+    input.full_body = action::sleep;
+    CHECK( step( 800 ) == action::lie_down );
+    CHECK( step( 900 ) == action::lie_down );
+    CHECK( step( 1000 ) == action::lie_down );
+    CHECK( step( 1100 ) == action::sleep );
+    input.full_body.reset();
+    CHECK( step( 1200 ) == action::get_up );
+    CHECK( step( 1300 ) == action::get_up );
+    CHECK( step( 1400 ) == action::get_up );
+    CHECK( step( 1500 ) != action::get_up );
+
+    input.full_body = action::kneeling_work;
+    CHECK( step( 1600 ) == action::kneel_down );
+    input.full_body.reset();
+    input.stationary = false;
+    CHECK( step( 1700 ) != action::stand_from_kneel );
+}
+
 TEST_CASE( "Shipped activity animation banks validate and loop in place", "[.][fp3d][vrm][asset]" )
 {
     using namespace fp3d_vrm;
@@ -549,6 +1470,35 @@ TEST_CASE( "Shipped activity animation banks validate and loop in place", "[.][f
         for( const auto &clip : animations.clips ) {
             const auto &entry = fp3d_player_model::activity_clips.at( action++ );
             CAPTURE( entry.name );
+            const auto id = static_cast<activity_action>( action - 1 );
+            if( id == activity_action::door_interact ) {
+                CHECK( entry.mask == fp3d_player_model::activity_mask::upper_body );
+                CHECK( clip.duration == Approx( 1.1f ) );
+            } else if( id == activity_action::nod_yes ) {
+                CHECK( entry.mask == fp3d_player_model::activity_mask::upper_body );
+                CHECK( definition.file == "activity-ual2-yes.glb" );
+                CHECK_FALSE( clip.loops );
+                CHECK( clip.duration == Approx( 2.5f ) );
+            } else if( id == activity_action::unarmed_punch ) {
+                CHECK( entry.mask == fp3d_player_model::activity_mask::upper_body );
+                CHECK( definition.file == "activity-unarmed.glb" );
+                CHECK_FALSE( clip.loops );
+                CHECK( clip.duration == Approx( .7466667f ) );
+            } else if( id == activity_action::pick_up_low ) {
+                CHECK( entry.mask == fp3d_player_model::activity_mask::full_body );
+                CHECK( definition.file == "activity-ual1-kneeling.glb" );
+                CHECK( clip.duration == Approx( 1.933333f ) );
+                const auto hips = std::find_if( clip.tracks.begin(), clip.tracks.end(), []( const auto &track ) {
+                    return track.kind == track_kind::translation;
+                } );
+                REQUIRE( hips != clip.tracks.end() );
+                REQUIRE_FALSE( hips->values.empty() );
+                const auto lowest = std::min_element( hips->values.begin(), hips->values.end(),
+                []( const vec4 & a, const vec4 & b ) {
+                    return a[2] < b[2];
+                } );
+                CHECK( hips->values.front()[2] - ( *lowest )[2] > .4f );
+            }
             CHECK( clip.loops == entry.loops );
             CHECK( clip.duration > 0.f );
             CHECK( clip.tracks.size() >= 18 );
@@ -568,6 +1518,32 @@ TEST_CASE( "Shipped activity animation banks validate and loop in place", "[.][f
                            "Bundled player animation checksum does not match" );
     }
     CHECK( action == fp3d_player_model::activity_clips.size() );
+}
+
+TEST_CASE( "A nod plays exactly once per activation", "[fp3d][wheel][character_nod]" )
+{
+    using namespace fp3d_player_model;
+    activity_playback playback;
+    activity_durations durations{};
+    durations[static_cast<unsigned>( activity_action::nod_yes )] = 2.5f;
+    activity_input input;
+    input.one_shot = activity_event{ activity_action::nod_yes, 1 };
+    playback.update( 0, input, durations, false );
+    for( std::uint64_t ms = 50; ms <= 2450; ms += 50 ) {
+        const auto layers = playback.update( ms, input, durations, false );
+        CHECK( layers[5].action == activity_action::nod_yes );
+        CHECK( layers[5].time == Approx( ms * .001f ) );
+    }
+    for( std::uint64_t ms = 2500; ms <= 3000; ms += 50 ) {
+        playback.update( ms, input, durations, false );
+    }
+    auto layers = playback.update( 3050, input, durations, false );
+    CHECK( layers[4].weight == 0.f );
+    CHECK( layers[5].weight == 0.f );
+    input.one_shot->sequence = 2;
+    layers = playback.update( 3100, input, durations, false );
+    CHECK( layers[5].action == activity_action::nod_yes );
+    CHECK( layers[5].time == 0.f );
 }
 
 TEST_CASE( "Persistent avatar activities continue under interrupted one shots", "[fp3d][vrm][mmd]" )
@@ -649,6 +1625,22 @@ TEST_CASE( "Shared activity poses preserve a crouch under upper-body attacks", "
         }
         const auto arm = model->humanoid.at( "rightUpperArm" );
         CHECK( avatar.pose()[arm].rotation != crouch[arm].rotation );
+        apply_player_animation( avatar, core, { player_action::crouch_idle, .23f } );
+        layers[0] = { activity_action::door_interact, .45f, 1.f };
+        apply_activity_pose( avatar, motions, layers );
+        for( const auto *role : { "hips", "leftUpperLeg", "rightUpperLeg", "leftFoot", "rightFoot" } ) {
+            const auto node = model->humanoid.at( role );
+            CHECK( avatar.pose()[node] == crouch[node] );
+        }
+        CHECK( avatar.pose()[arm].rotation != crouch[arm].rotation );
+
+        apply_player_animation( avatar, core, { player_action::idle, 0.f } );
+        const auto upright = world_matrices( *model, &avatar.pose() )[core.hips][13];
+        layers[0] = { activity_action::pick_up_low, .9f, 1.f };
+        apply_activity_pose( avatar, motions, layers );
+        CHECK( world_matrices( *model, &avatar.pose() )[core.hips][13] < upright - .15f );
+
+        apply_player_animation( avatar, core, { player_action::crouch_idle, .23f } );
         const auto lying = world_matrices( *model, &avatar.pose() )[core.hips][13];
         layers[0] = { activity_action::sleep, .5f, 1.f };
         apply_activity_pose( avatar, motions, layers );
@@ -965,4 +1957,297 @@ TEST_CASE( "VRM bind-pose transforms preserve scale, handedness and normals", "[
     const auto normal = fp3d_vrm::transform_normal( world[1], { 1, 1, 0 } );
     CHECK( normal[0] == Approx( -.8320503f ) );
     CHECK( normal[1] == Approx( .5547002f ) );
+}
+
+TEST_CASE( "VRM short strands do not flip on a single player step", "[fp3d][vrm_spring_motion]" )
+{
+    using namespace fp3d_vrm;
+    auto res = std::make_shared<model>();
+    res->nodes.resize( 3 );
+    res->node_order = { 0, 1, 2 };
+    res->nodes[1].parent = 0;
+    res->nodes[2].parent = 1;
+    res->nodes[1].rest_transform.translation[1] = -.03f;
+    res->nodes[2].rest_transform.translation[1] = -.03f;
+    const spring_joint first{ 0, .012f, .9f, .12f, { 0.f, -1.f, 0.f }, .65f };
+    auto second = first;
+    second.node = 1;
+    auto third = first;
+    third.node = 2;
+    res->springs.push_back( { { first, second, third }, {}, std::nullopt, false } );
+    instance avatar( res );
+    secondary_motion effect;
+    effect.initialize( *res );
+    secondary_view view;
+    view.tile = { 0, 0, 0 };
+    view.physics_quality = 1;
+    float max_deflection = 0.f;
+    float max_frame_change = 0.f;
+    auto previous = identity_rotation;
+    for( unsigned i = 0; i < 80; ++i ) {
+        if( i == 5 ) {
+            view.tile = { 1, 0, 0 };
+            view.heading = 8.f;
+        }
+        effect.clear_frame_pose( avatar );
+        effect.apply( avatar, i * 17, view );
+        const auto q = avatar.pose()[0].rotation;
+        const auto degrees = []( float cosine ) {
+            return 2.f * std::acos( std::clamp( std::abs( cosine ), 0.f, 1.f ) ) * 57.2957795f;
+        };
+        max_deflection = std::max( max_deflection, degrees( q[3] ) );
+        max_frame_change = std::max( max_frame_change, degrees(
+                                       std::inner_product( previous.begin(), previous.end(), q.begin(), 0.f ) ) );
+        previous = q;
+    }
+    CAPTURE( max_deflection, max_frame_change );
+    CHECK( max_deflection > 2.f );
+    CHECK( max_deflection < 55.f );
+    CHECK( max_frame_change < 28.f );
+    CHECK( std::abs( previous[3] ) > .995f );
+}
+
+TEST_CASE( "PMX physics wind follows the rendered avatar heading", "[fp3d][mmd][mmd_wind_direction]" )
+{
+    using namespace fp3d_vrm;
+    using fp3d_player_model::pmx_local_airflow;
+    CHECK( pmx_local_airflow( { 1.f, 0.f, 0.f }, 0.f ) == vec3{ -1.f, 0.f, 0.f } );
+    CHECK( pmx_local_airflow( { 0.f, 0.f, 1.f }, 0.f ) == vec3{ 0.f, 0.f, 1.f } );
+    for( const float heading : { 0.f, 45.f, 90.f, 180.f, 270.f, 315.f } ) {
+        CAPTURE( heading );
+        const float c = std::cos( heading * .01745329252f );
+        const float s = std::sin( heading * .01745329252f );
+        const vec3 forward{ s, 0.f, -c };
+        const vec3 relative_air{ -forward[0], 0.f, -forward[2] };
+        const vec3 local = pmx_local_airflow( relative_air, heading );
+        // The rendered PMX model reflects X; rotate it by the displayed heading.
+        const vec3 projected{ -c * local[0] - s * local[2], local[1],
+                              -s * local[0] + c * local[2] };
+        CHECK( projected[0] == Approx( relative_air[0] ).margin( 1e-5f ) );
+        CHECK( projected[2] == Approx( relative_air[2] ).margin( 1e-5f ) );
+        CHECK( projected[0] * forward[0] + projected[2] * forward[2] < -.99f );
+    }
+}
+
+TEST_CASE( "Local VRM springs remain stable while walking and turning", "[.][vrm_spring_asset]" )
+{
+    using namespace fp3d_vrm;
+    const auto read_asset = []( const char *key ) {
+        const char *path = std::getenv( key );
+        REQUIRE( path );
+        std::ifstream stream( std::filesystem::u8path( path ), std::ios::binary );
+        REQUIRE( stream );
+        return std::string( std::istreambuf_iterator<char>( stream ), {} );
+    };
+    const auto resource = std::make_shared<const model>( load_model( read_asset( "CDDA_VRM_TEST_MODEL" ) ) );
+    const auto bank = retarget_player_animations( *resource,
+                      load_player_animations( read_asset( "CDDA_VRM_TEST_ANIMATIONS" ) ) );
+    std::vector<std::uint32_t> joints;
+    for( const auto &chain : resource->springs ) {
+        for( const auto &joint : chain.joints ) {
+            joints.push_back( joint.node );
+        }
+    }
+    REQUIRE( joints.size() > 5 );
+    const auto angular_distance = []( const vec4 &a, const vec4 &b ) {
+        return 114.591559f * std::acos( std::clamp( std::abs(
+                    std::inner_product( a.begin(), a.end(), b.begin(), 0.f ) ), 0.f, 1.f ) );
+    };
+    for( const auto tick_ms : { 7u, 17u, 33u } ) {
+        instance avatar( resource );
+        secondary_motion effect;
+        effect.initialize( *resource );
+        REQUIRE( effect.spring_count() > 5 );
+        secondary_view view;
+        view.physics_quality = 1;
+        std::vector<vec4> previous( joints.size(), identity_rotation );
+        float max_effect = 0.f;
+        unsigned jump_frames = 0;
+        for( unsigned t = 0; t <= 1800; t += tick_ms ) {
+            effect.clear_frame_pose( avatar );
+            const bool walking = t >= 400 && t < 1000;
+            const float walk_progress = std::clamp( ( static_cast<float>( t ) - 400.f ) / 600.f, 0.f, 1.f );
+            view.tile = { 13700 + ( walk_progress >= .5f ? 1 : 0 ), -14500, 2 };
+            view.planar_position = std::array<double, 2>{ 13700.0 + walk_progress, -14500.0 };
+            view.heading = 12.f * walk_progress;
+            view.wind = { walking ? -.13f : .025f, 0.f, .03f };
+            apply_player_animation( avatar, bank, { walking ? player_action::walk : player_action::idle,
+                                                 t * .001f } );
+            const auto base = avatar.pose();
+            effect.apply( avatar, t, view );
+            float jump = 0.f;
+            for( std::size_t i = 0; i < joints.size(); ++i ) {
+                const auto node = joints[i];
+                const auto offset = normalized_rotation( compose_rotation( inverse_rotation( base[node].rotation ),
+                                    avatar.pose()[node].rotation ) );
+                max_effect = std::max( max_effect, angular_distance( identity_rotation, offset ) );
+                if( walking && t > 400 + 2 * tick_ms && t < 1000 - 2 * tick_ms ) {
+                    jump = std::max( jump, angular_distance( previous[i], offset ) );
+                }
+                previous[i] = offset;
+            }
+            jump_frames += jump > 36.f;
+        }
+        CAPTURE( tick_ms, max_effect, jump_frames );
+        CHECK( max_effect > 2.f );
+        CHECK( max_effect < 70.f );
+        CHECK( jump_frames == 0 );
+    }
+}
+
+TEST_CASE( "Local VRM spring tips follow wind in rendered coordinates", "[.][vrm_spring_wind_asset]" )
+{
+    using namespace fp3d_vrm;
+    const char *path = std::getenv( "CDDA_VRM_TEST_MODEL" );
+    REQUIRE( path );
+    std::ifstream stream( std::filesystem::u8path( path ), std::ios::binary );
+    REQUIRE( stream.good() );
+    const auto resource = std::make_shared<const model>( load_model( std::string(
+                              std::istreambuf_iterator<char>( stream ), {} ) ) );
+    std::vector<pose_joint> tips;
+    for( const auto &chain : resource->springs ) {
+        if( chain.joints.size() >= 2 ) {
+            tips.push_back( { chain.joints.back().node, std::nullopt } );
+        }
+    }
+    REQUIRE( tips.size() > 5 );
+    for( const float heading : { 0.f, 90.f, 180.f, 270.f } ) {
+        CAPTURE( heading );
+        const float c = std::cos( heading * .01745329252f );
+        const float s = std::sin( heading * .01745329252f );
+        // Avatar forward in the scene is (s, 0, -c). Compare the same rig
+        // under opposing winds, using actual render skin palettes for the tips.
+        const auto sample = [&]( float sign ) {
+            instance avatar( resource );
+            secondary_motion effect;
+            effect.initialize( *resource );
+            secondary_view view;
+            view.heading = heading;
+            view.wind = { -s * sign, 0.f, c * sign };
+            for( unsigned tick = 0; tick <= 400; tick += 16 ) {
+                effect.clear_frame_pose( avatar );
+                effect.apply( avatar, tick, view );
+            }
+            std::vector<skin_matrices> palette;
+            skin_palette( *resource, tips, world_matrices( *resource, &avatar.pose() ), {}, palette );
+            return palette;
+        };
+        const auto trailing = sample( 1.f );
+        const auto leading = sample( -1.f );
+        float sum = 0.f;
+        for( std::size_t i = 0; i < tips.size(); ++i ) {
+            const float dx = trailing[i].position[0][3] - leading[i].position[0][3];
+            const float dz = trailing[i].position[2][3] - leading[i].position[2][3];
+            const float east = c * dx - s * dz;
+            const float south = s * dx + c * dz;
+            sum += -s * east + c * south;
+        }
+        CHECK( sum / tips.size() > .001f );
+    }
+}
+
+TEST_CASE( "VRM spring inertia trails world movement and recovers after reversing",
+           "[fp3d][vrm_spring_direction]" )
+{
+    using namespace fp3d_vrm;
+    auto resource = std::make_shared<model>();
+    resource->nodes.resize( 2 );
+    resource->node_order = { 0, 1 };
+    resource->nodes[1].parent = 0;
+    resource->nodes[1].rest_transform.translation = { 0.f, -.03f, 0.f };
+    const spring_joint root{ 0, 0.f, .9f, 0.f, { 0.f, -1.f, 0.f }, 1.f };
+    auto leaf = root;
+    leaf.node = 1;
+    resource->springs.push_back( { { root, leaf }, {}, std::nullopt, false } );
+    const auto local_tail = [&]( const instance &avatar ) {
+        return rotate_vector( avatar.pose()[0].rotation, resource->nodes[1].rest_transform.translation );
+    };
+    for( const float heading : { 0.f, 90.f, 180.f, 270.f } ) {
+        for( const auto &direction : { std::array<double, 2>{ 1., 0. },
+                                     std::array<double, 2>{ 0., -1. },
+                                     std::array<double, 2>{ -1., 0. },
+                                     std::array<double, 2>{ 0., 1. } } ) {
+            CAPTURE( heading, direction );
+            instance avatar( resource );
+            secondary_motion effect;
+            effect.initialize( *resource );
+            secondary_view view;
+            view.tile = { 0, 0, 0 };
+            view.heading = heading;
+            view.planar_position = std::array<double, 2>{ 0., 0. };
+            effect.apply( avatar, 0, view );
+            const auto tail_along_travel = [&]() {
+                const auto tail = local_tail( avatar );
+                const float angle = heading * .01745329252f;
+                const float c = std::cos( angle );
+                const float s = std::sin( angle );
+                // The skin palette rotates native VRM1 +Z forward to scene -Z.
+                return ( -c * tail[0] + s * tail[2] ) * direction[0] +
+                       ( -s * tail[0] - c * tail[2] ) * direction[1];
+            };
+            const auto step = [&]( unsigned time, double travel ) {
+                view.planar_position = std::array<double, 2>{ travel * direction[0], travel * direction[1] };
+                effect.clear_frame_pose( avatar );
+                effect.apply( avatar, time, view );
+            };
+            step( 17, 1. );
+            CHECK( tail_along_travel() < -.001 );
+            step( 34, .86 );
+            step( 51, .72 );
+            step( 68, .58 );
+            step( 85, .44 );
+            CHECK( tail_along_travel() > .001 );
+        }
+    }
+}
+
+TEST_CASE( "VRM springs take crosswind and turns in the rendered coordinate system",
+           "[fp3d][vrm_spring_direction]" )
+{
+    using namespace fp3d_vrm;
+    auto resource = std::make_shared<model>();
+    resource->nodes.resize( 2 );
+    resource->node_order = { 0, 1 };
+    resource->nodes[0].rest_transform.translation[2] = .35f;
+    resource->nodes[1].parent = 0;
+    resource->nodes[1].rest_transform.translation[1] = -.08f;
+    const spring_joint base{ 0, 0.f, .9f, 0.f, { 0.f, -1.f, 0.f }, 1.f };
+    auto leaf = base;
+    leaf.node = 1;
+    resource->springs.push_back( { { base, leaf }, {}, std::nullopt, false } );
+    const auto tail = [&]( const instance &avatar ) {
+        return rotate_vector( avatar.pose()[0].rotation, resource->nodes[1].rest_transform.translation );
+    };
+    for( const float heading : { 0.f, 90.f, 180.f, 270.f } ) {
+        instance avatar( resource );
+        secondary_motion simulation;
+        simulation.initialize( *resource );
+        secondary_view view;
+        view.heading = heading;
+        view.wind = { .75f, 0.f, 0.f };
+        simulation.apply( avatar, 0, view );
+        simulation.clear_frame_pose( avatar );
+        simulation.apply( avatar, 17, view );
+        const auto t = tail( avatar );
+        const float angle = heading * .01745329252f;
+        CHECK( -std::cos( angle ) * t[0] + std::sin( angle ) * t[2] > .001f );
+    }
+    for( const float sign : { -1.f, 1.f } ) {
+        instance avatar( resource );
+        secondary_motion simulation;
+        simulation.initialize( *resource );
+        secondary_view view;
+        view.tile = { 0, 0, 0 };
+        simulation.apply( avatar, 0, view );
+        simulation.clear_frame_pose( avatar );
+        view.heading = sign * 30.f;
+        simulation.apply( avatar, 17, view );
+        CHECK( sign * tail( avatar )[0] > .001f );
+        simulation.clear_frame_pose( avatar );
+        view.heading = sign * 18.f;
+        simulation.apply( avatar, 34, view );
+        simulation.clear_frame_pose( avatar );
+        simulation.apply( avatar, 51, view );
+        CHECK( sign * tail( avatar )[0] < -.001f );
+    }
 }

@@ -1,0 +1,12 @@
+The 3D melee motion bank is based on Kay Lousberg's KayKit - Character Animations Free 1.1.
+Original publisher: https://kaylousberg.itch.io/kaykit-character-animations
+License: Creative Commons Zero v1.0 Universal (CC0-1.0)
+https://creativecommons.org/publicdomain/zero/1.0/
+
+Original Rig_Medium_CombatMelee.glb, pinned CC0 redistribution:
+https://github.com/premkumar-babu/ashfall-arena/blob/a6c2d4dcad26deb68df6295683d3c127b3ea6198/assets/anim/Rig_Medium_CombatMelee.glb
+SHA-256: c55e6ec1c79e83ae21d46fe1cd921c1b64be8b9a524a24517e51c6ba99231459
+
+The game includes retimed, rotation-only versions of Melee_1H_Attack_Stab,
+Melee_1H_Attack_Chop, and Melee_2H_Attack_Stab. These contain the rig and
+movement keys only; no textures, meshes, or character props are included.

@@ -1,3 +1,4 @@
+#include "fp3d_ui_language.h"
 #include "fp3d_survival_style.h"
 #include "fp3d_trade.h"
 #if defined(TILES) && defined(ENABLE_FP3D)
@@ -245,10 +246,10 @@ void window::card( size_t side, const row &entry, bool compact )
         ImGui::BeginTooltip();
         set_font_scale( scale );
         ImGui::TextWrapped( "%s", entry.name.c_str() );
-        ImGui::Text( "单价 %s · 已选 %d / %d", price.c_str(), entry.chosen, entry.available );
+        ImGui::Text( fp3d_ui::text( "Unit price %s · Selected %d / %d", "单价 %s · 已选 %d / %d" ), price.c_str(), entry.chosen, entry.available );
         ImGui::Text( "%.2f kg / %.2f L", units::to_gram( entry.location->weight() ) / 1000.0f,
                      units::to_milliliter( entry.location->volume() ) / 1000.0f );
-        ImGui::TextWrapped( "位置：%s", entry.location.describe().c_str() );
+        ImGui::TextWrapped( fp3d_ui::text( "Location: %s", "位置：%s" ), entry.location.describe().c_str() );
         if( !enabled ) { ImGui::TextColored( gold, "%s", entry.denial.c_str() ); }
         ImGui::EndTooltip();
     }
@@ -259,20 +260,20 @@ void window::pane( size_t side, float width, float height )
 {
     const bool compact = height < 530 * scale;
     ImGui::PushID( static_cast<int>( side ) );
-    ImGui::BeginChild( "交易背包", ImVec2( width, height ), true,
+    ImGui::BeginChild( fp3d_ui::text( "Trade Inventory", "交易背包" ), ImVec2( width, height ), true,
                        ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse );
     set_font_scale( scale );
     if( reset_scroll ) { ImGui::SetScrollY( 0 ); }
-    const auto name = side == trade_ui::_you ? "你的物品 / 出售" :
-                      remove_color_tags( trade._parties[side]->get_name() ) + " / 购入";
+    const auto name = side == trade_ui::_you ? fp3d_ui::text( "Your Items / Sell", "你的物品 / 出售" ) :
+                      remove_color_tags( trade._parties[side]->get_name() ) + fp3d_ui::text( " / Buy", " / 购入" );
     ImGui::TextColored( gold, "%s", name.c_str() );
     ImGui::SetNextItemWidth( -1 );
-    if( ImGui::InputTextWithHint( "##search", "搜索物品…", &search[side] ) ) {
+    if( ImGui::InputTextWithHint( "##search", fp3d_ui::text( "Search items…", "搜索物品…" ), &search[side] ) ) {
         filter_dirty[side] = true;
         reset_scroll = true;
     }
     ImGui::SetNextItemWidth( std::max( 100 * scale, ImGui::GetContentRegionAvail().x - 140 * scale ) );
-    const std::array<const char *, 9> categories = { "全部", "武器", "弹药", "食品", "医疗", "衣物", "背包/容器", "工具", "其它" };
+    const std::array<const char *, 9> categories = { fp3d_ui::text( "All", "全部" ), fp3d_ui::text( "Weapons", "武器" ), fp3d_ui::text( "Ammo", "弹药" ), fp3d_ui::text( "Food", "食品" ), fp3d_ui::text( "Medical", "医疗" ), fp3d_ui::text( "Clothing", "衣物" ), fp3d_ui::text( "Bags & Containers", "背包/容器" ), fp3d_ui::text( "Tools", "工具" ), fp3d_ui::text( "Other", "其它" ) };
     if( ImGui::BeginCombo( "##category", categories[category[side]] ) ) {
         set_font_scale( scale );
         for( size_t i = 0; i < categories.size(); ++i ) {
@@ -285,12 +286,12 @@ void window::pane( size_t side, float width, float height )
         ImGui::EndCombo();
     }
     ImGui::SameLine();
-    if( ImGui::Checkbox( "仅看已选", &selected_only[side] ) ) {
+    if( ImGui::Checkbox( fp3d_ui::text( "Selected Only", "仅看已选" ), &selected_only[side] ) ) {
         filter_dirty[side] = true;
         reset_scroll = true;
     }
     // Independent grid scrolling keeps both the filters and quantity controls visible.
-    ImGui::BeginChild( "物品网格", ImVec2( 0, -( compact ? 80 : 130 ) * scale ), true );
+    ImGui::BeginChild( fp3d_ui::text( "Item Grid", "物品网格" ), ImVec2( 0, -( compact ? 80 : 130 ) * scale ), true );
     set_font_scale( scale );
     if( reset_scroll ) { ImGui::SetScrollY( 0 ); }
     filter( side );
@@ -316,9 +317,9 @@ void window::pane( size_t side, float width, float height )
             }
         }
     }
-    if( filtered[side].empty() ) { ImGui::TextDisabled( "没有匹配物品" ); }
+    if( filtered[side].empty() ) { ImGui::TextDisabled( fp3d_ui::text( "No matching items", "没有匹配物品" ) ); }
     ImGui::EndChild();
-    ImGui::BeginChild( "数量操作", ImVec2( 0, 0 ), false,
+    ImGui::BeginChild( fp3d_ui::text( "Quantity Controls", "数量操作" ), ImVec2( 0, 0 ), false,
                        ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse );
     set_font_scale( scale );
     const auto current = std::find_if( rows[side].begin(), rows[side].end(), [&]( const row & entry ) {
@@ -327,14 +328,14 @@ void window::pane( size_t side, float width, float height )
     if( current != rows[side].end() ) {
         const row &entry = *current;
         if( !compact ) {
-            ImGui::BeginChild( "当前物品", ImVec2( 0, 36 * scale ), false );
+            ImGui::BeginChild( fp3d_ui::text( "Current Item", "当前物品" ), ImVec2( 0, 36 * scale ), false );
             set_font_scale( scale );
             ImGui::TextWrapped( "%s", entry.name.c_str() );
             ImGui::EndChild();
         }
         ImGui::BeginDisabled( !entry.denial.empty() );
         int count = entry.chosen;
-        const std::string count_format = "已选 %d / " + std::to_string( entry.available );
+        const std::string count_format = fp3d_ui::text( "Selected %d / ", "已选 %d / " ) + std::to_string( entry.available );
         ImGui::SetNextItemWidth( -1 );
         if( ImGui::SliderInt( "##quantity", &count, 0, entry.available, count_format.c_str(), ImGuiSliderFlags_AlwaysClamp ) ) {
             quantity( side, entry, count );
@@ -344,15 +345,15 @@ void window::pane( size_t side, float width, float height )
         ImGui::SameLine();
         if( ImGui::Button( "+##plus", ImVec2( button_width, 30 * scale ) ) ) { quantity( side, entry, entry.chosen + 1 ); }
         ImGui::SameLine();
-        if( ImGui::Button( "全部", ImVec2( button_width, 30 * scale ) ) ) { quantity( side, entry, entry.available ); }
+        if( ImGui::Button( fp3d_ui::text( "All", "全部" ), ImVec2( button_width, 30 * scale ) ) ) { quantity( side, entry, entry.available ); }
         ImGui::SameLine();
-        if( ImGui::Button( "配平", ImVec2( button_width, 30 * scale ) ) ) {
+        if( ImGui::Button( fp3d_ui::text( "Balance Trade", "配平" ), ImVec2( button_width, 30 * scale ) ) ) {
             pending = action::balance;
             pending_side = side;
             pending_item = entry.location;
         }
         ImGui::SameLine();
-        if( ImGui::Button( "移除", ImVec2( button_width, 30 * scale ) ) ) { quantity( side, entry, 0 ); }
+        if( ImGui::Button( fp3d_ui::text( "Remove", "移除" ), ImVec2( button_width, 30 * scale ) ) ) { quantity( side, entry, 0 ); }
         ImGui::EndDisabled();
         if( !entry.denial.empty() ) {
             ImGui::PushTextWrapPos( 0 );
@@ -360,8 +361,8 @@ void window::pane( size_t side, float width, float height )
             ImGui::PopTextWrapPos();
         }
     } else {
-        ImGui::TextDisabled( "点击物品加入交易" );
-        ImGui::TextDisabled( "在这里增减数量或选择全部" );
+        ImGui::TextDisabled( fp3d_ui::text( "Click an item to add it to the trade.", "点击物品加入交易" ) );
+        ImGui::TextDisabled( fp3d_ui::text( "Adjust the quantity here or select all.", "在这里增减数量或选择全部" ) );
     }
     ImGui::EndChild();
     ImGui::EndChild();
@@ -375,9 +376,9 @@ void window::draw_controls()
     ImGui::BeginDisabled( !message.empty() );
     ImGui::TextColored( gold, "%s", remove_color_tags( trade._title ).c_str() );
     ImGui::SameLine( ImGui::GetWindowWidth() - 116 * scale );
-    if( ImGui::Button( "返回对话", ImVec2( 100 * scale, 30 * scale ) ) ) { pending = action::cancel; }
+    if( ImGui::Button( fp3d_ui::text( "Return to Conversation", "返回对话" ), ImVec2( 100 * scale, 30 * scale ) ) ) { pending = action::cancel; }
     if( ImGui::GetIO().DisplaySize.y >= 750 * scale ) {
-        ImGui::TextDisabled( "单击加入 / 移除 · 下方调整数量 · 滚轮浏览" );
+        ImGui::TextDisabled( fp3d_ui::text( "Click to add or remove · Adjust quantities below · Scroll to browse", "单击加入 / 移除 · 下方调整数量 · 滚轮浏览" ) );
     }
     ImGui::Separator();
     const float height = std::max( 100.0f, ImGui::GetContentRegionAvail().y - 70 * scale );
@@ -386,43 +387,43 @@ void window::draw_controls()
     ImGui::SameLine();
     pane( trade_ui::_trader, 0, height );
     reset_scroll = false;
-    ImGui::Text( "购入 %s    出售 %s", format_money( trade._trade_values[trade_ui::_trader] ).c_str(),
+    ImGui::Text( fp3d_ui::text( "Buy %s    Sell %s", "购入 %s    出售 %s" ), format_money( trade._trade_values[trade_ui::_trader] ).c_str(),
                  format_money( trade._trade_values[trade_ui::_you] ).c_str() );
     const npc &trader = *trade._parties[trade_ui::_trader]->as_npc();
-    const auto balance = trader.will_exchange_items_freely() ? "自由交换" :
-                         std::string( trade._balance >= 0 ? "对方欠你 " : "你需补足 " ) + format_money( std::abs( trade._balance ) );
+    const auto balance = trader.will_exchange_items_freely() ? fp3d_ui::text( "Free Exchange", "自由交换" ) :
+                         std::string( trade._balance >= 0 ? fp3d_ui::text( "They owe you ", "对方欠你 " ) : fp3d_ui::text( "You need to cover ", "你需补足 " ) ) + format_money( std::abs( trade._balance ) );
     ImGui::SameLine();
     ImGui::TextColored( npc_trading::npc_will_accept_trade( trader, trade._balance ) ? gold : fp3d_survival_style::color( fp3d_survival_style::warning ),
                         "%s", balance.c_str() );
-    if( ImGui::Button( "清空选择", ImVec2( 120 * scale, 34 * scale ) ) ) { pending = action::clear; }
+    if( ImGui::Button( fp3d_ui::text( "Clear Selection", "清空选择" ), ImVec2( 120 * scale, 34 * scale ) ) ) { pending = action::clear; }
     if( get_option<bool>( "CAPITALISM" ) ) {
         ImGui::SameLine();
-        if( ImGui::Button( "银行结算", ImVec2( 120 * scale, 34 * scale ) ) ) { pending = action::bank; }
+        if( ImGui::Button( fp3d_ui::text( "Settle Through Bank", "银行结算" ), ImVec2( 120 * scale, 34 * scale ) ) ) { pending = action::bank; }
         ImGui::SameLine();
-        ImGui::Text( "余额 %s", format_money( trade._bank ).c_str() );
+        ImGui::Text( fp3d_ui::text( "Balance %s", "余额 %s" ), format_money( trade._bank ).c_str() );
     }
     ImGui::SameLine( ImGui::GetWindowWidth() - 156 * scale );
-    if( ImGui::Button( "确认交易", ImVec2( 140 * scale, 34 * scale ) ) ) { pending = action::confirm; }
+    if( ImGui::Button( fp3d_ui::text( "Confirm Trade", "确认交易" ), ImVec2( 140 * scale, 34 * scale ) ) ) { pending = action::confirm; }
     ImGui::EndDisabled();
     if( open_confirmation ) {
-        ImGui::OpenPopup( "交易确认" );
+        ImGui::OpenPopup( fp3d_ui::text( "Trade Confirmation", "交易确认" ) );
         open_confirmation = false;
     }
     ImGui::SetNextWindowPos( ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Appearing, ImVec2( .5f, .5f ) );
     ImGui::SetNextWindowSize( ImVec2( std::min( 560 * scale, ImGui::GetIO().DisplaySize.x * .85f ), 0 ), ImGuiCond_Appearing );
-    if( ImGui::BeginPopupModal( "交易确认", nullptr, ImGuiWindowFlags_AlwaysAutoResize ) ) {
+    if( ImGui::BeginPopupModal( fp3d_ui::text( "Trade Confirmation", "交易确认" ), nullptr, ImGuiWindowFlags_AlwaysAutoResize ) ) {
         set_font_scale( scale );
         ImGui::TextWrapped( "%s", message.c_str() );
         ImGui::Separator();
         if( offer_valid ) {
-            if( ImGui::Button( "完成交易", ImVec2( 130 * scale, 36 * scale ) ) ) {
+            if( ImGui::Button( fp3d_ui::text( "Complete Trade", "完成交易" ), ImVec2( 130 * scale, 36 * scale ) ) ) {
                 pending = action::accept;
                 message.clear();
                 ImGui::CloseCurrentPopup();
             }
             ImGui::SameLine();
         }
-        if( ImGui::Button( "返回调整", ImVec2( 130 * scale, 36 * scale ) ) || ImGui::IsKeyPressed( ImGuiKey_Escape ) ) {
+        if( ImGui::Button( fp3d_ui::text( "Back to Edit", "返回调整" ), ImVec2( 130 * scale, 36 * scale ) ) || ImGui::IsKeyPressed( ImGuiKey_Escape ) ) {
             message.clear();
             ImGui::CloseCurrentPopup();
         }

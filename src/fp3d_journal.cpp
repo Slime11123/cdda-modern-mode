@@ -1,3 +1,4 @@
+#include "fp3d_ui_language.h"
 #include "fp3d_journal.h"
 #if defined(TILES) && defined(ENABLE_FP3D)
 #include <algorithm>
@@ -43,16 +44,16 @@ model capture( const avatar &you, map &here )
             row.description = remove_color_tags( entry->get_description() );
             if( entry->has_target() ) {
                 const auto target = entry->get_target();
-                row.destination = "目的地距离 " + std::to_string( square_dist( target.xy(),
+                row.destination = fp3d_ui::text( "Destination: ", "目的地距离 " ) + std::to_string( square_dist( target.xy(),
                                   you.pos_abs_omt().xy() ) ) +
-                                  " 个大地图格 / 楼层差 " + std::to_string( target.z() - you.posz() );
+                                  fp3d_ui::text( " overmap tiles / Level difference: ", " 个大地图格 / 楼层差 " ) + std::to_string( target.z() - you.posz() );
             } else {
-                row.destination = "目的地尚未确定";
+                row.destination = fp3d_ui::text( "No destination set", "目的地尚未确定" );
             }
             if( entry->has_deadline() ) {
                 row.deadline = entry->get_deadline() > calendar::turn ?
-                               "剩余时间：" + to_string_clipped( entry->get_deadline() - calendar::turn ) :
-                               "已到截止时间";
+                               fp3d_ui::text( "Time remaining: ", "剩余时间：" ) + to_string_clipped( entry->get_deadline() - calendar::turn ) :
+                               fp3d_ui::text( "Deadline reached", "已到截止时间" );
             }
             result.missions.push_back( std::move( row ) );
         }
@@ -102,7 +103,7 @@ bool track( avatar &you, int mission_id )
             return true;
         }
     }
-    add_msg( m_info, "此任务已变化或不再进行中，请重新打开任务页。" );
+    add_msg( m_info, fp3d_ui::text( "This mission changed or is no longer active. Reopen the Missions tab.", "此任务已变化或不再进行中，请重新打开任务页。" ) );
     return false;
 }
 }

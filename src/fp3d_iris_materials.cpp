@@ -2,10 +2,12 @@
 
 #if defined(TILES) && defined(ENABLE_FP3D)
 #include <algorithm>
+#include <atomic>
 #include <string_view>
 
 #include "fp3d_iris_properties.h"
 #include "fp3d_scene.h"
+#include "mapdata.h"
 
 namespace fp3d_iris
 {
@@ -56,6 +58,21 @@ virtual_material terrain_material( const fp3d_snapshot::cell &tile )
     return material;
 }
 
+virtual_material distant_water_material( const std::string &terrain, bool deep )
+{
+    const ter_str_id id( terrain );
+    fp3d_snapshot::cell tile;
+    tile.terrain = terrain;
+    if( id.is_valid() ) {
+        tile.water = fp3d_snapshot::terrain_water( id.obj() );
+    }
+    if( !tile.water ) {
+        using depth = fp3d_snapshot::water_depth;
+        tile.water = fp3d_snapshot::water_traits{ deep ? depth::deep : depth::shallow };
+    }
+    return terrain_material( tile );
+}
+
 virtual_material vegetation_material( std::string_view id, bool tree )
 {
     virtual_material material;
@@ -71,6 +88,8 @@ virtual_material vegetation_material( std::string_view id, bool tree )
 
 material_id_map::material_id_map( const std::vector<material_rule> &rules )
 {
+    static std::atomic<std::uint64_t> next_identity{ 1 };
+    identity_ = next_identity.fetch_add( 1, std::memory_order_relaxed );
     for( const auto &rule : rules ) {
         if( rule.conditional ) {
             continue;

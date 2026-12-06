@@ -93,6 +93,8 @@ TEST_CASE( "fp3d_full_world_turn_navigation_comparison", "[.fp3d_world_turn_comp
     const auto player_start = you.pos_abs();
     const int player_initial_hp = you.get_hp();
     g->set_safe_mode( SAFE_MODE_OFF );
+    override_option terrain_thread( "FP3D_EXPERIMENTAL_TERRAIN_THREAD",
+                                    std::getenv( "CDDA_TEST_TERRAIN_THREAD" ) ? "true" : "false" );
     override_option real_time( "TURN_DURATION", "0" );
     override_option autosave( "AUTOSAVE", "false" );
     override_option npc_spawns( "NPC_SPAWNTIME", "0" );

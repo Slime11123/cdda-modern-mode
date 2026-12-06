@@ -575,14 +575,18 @@ uniform_values native_frame_uniform_values( const frame_inputs &frame )
         camera_displacement = std::hypot( eye[0] - previous_eye[0], eye[1] - previous_eye[1],
                                           eye[2] - previous_eye[2] );
     }
+    const auto world_height = static_cast<std::int32_t>(
+                                  std::ceil( OVERMAP_LAYERS * fp3d_camera::floor_height ) );
     uniform_values values{
         { "isEyeInWater", std::vector<std::int32_t>{ frame.current.eye_in_water } },
         { "rainStrength", std::vector<float>{ frame.rain_strength } },
+        { "cata_iris_cloud_cover", std::vector<float>{ frame.cloud_cover } },
         { "cata_iris_plant_wind", std::vector<float>( frame.wind.begin(), frame.wind.end() ) },
         { "cata_iris_plant_height", std::vector<float>{ 0.f } },
         // Geometry draw binders replace these when an entity or block entity is rendered.
         { "entityId", std::vector<std::int32_t>{ -1 } },
         { "blockEntityId", std::vector<std::int32_t>{ -1 } },
+        { "cata_iris_avatar", std::vector<std::int32_t>{ 0 } },
         // Native lightning flashes affect sky and fog colors without rendering a bolt entity.
         { "lightningBoltPosition", std::vector<float>{ 0.f, 0.f, 0.f, 0.f } },
         { "eyeBrightness", std::vector<std::int32_t>{ frame.eye_brightness[0], frame.eye_brightness[1] } },
@@ -591,6 +595,8 @@ uniform_values native_frame_uniform_values( const frame_inputs &frame )
         { "darknessLightFactor", std::vector<float>{ frame.darkness ? 1.f : 0.f } },
         { "bedrockLevel", std::vector<std::int32_t>{ static_cast<std::int32_t>(
                     -OVERMAP_DEPTH * fp3d_camera::floor_height ) } },
+        { "heightLimit", std::vector<std::int32_t>{ world_height } },
+        { "logicalHeightLimit", std::vector<std::int32_t>{ world_height } },
         // Native clouds are drawn in the sky. Give world-space pack clouds
         // a fixed virtual altitude above the highest CDDA storey.
         { "cloudHeight", std::vector<float>{ 192.f } },

@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <fstream>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <tuple>
@@ -33,6 +34,7 @@
 #include "field_type.h"
 #include "effect.h"
 #include "fp3d_camera.h"
+#include "fp3d_cell_index.h"
 #include "fp3d_ramp.h"
 #include "item.h"
 #include "item_location.h"
@@ -40,10 +42,12 @@
 #include "map.h"
 #include "map_memory.h"
 #include "mapdata.h"
+#include "mapgen.h"
 #include "monster.h"
 #include "mtype.h"
 #include "mutation.h"
 #include "options.h"
+#include "planar_visibility.h"
 #include "fp3d_horizons.h"
 #include "submap.h"
 #include "type_id.h"
@@ -78,37 +82,115 @@ std::optional<water_traits> terrain_water( const ter_t &definition )
     return water;
 }
 
+namespace
+{
+const std::array<tripoint_rel_ms, 4> ground_directions{ tripoint_rel_ms::south,
+    tripoint_rel_ms::east, tripoint_rel_ms::west, tripoint_rel_ms::north };
+
+bool has_ground_connections( const cell &tile )
+{
+    if( fp3d_scene::water_surface_offset( tile ) < 0.f && !tile.exterior_only ) {
+        return true;
+    }
+    if( tile.kind != terrain_kind::floor || !tile.floor_present || tile.is_ramp ) {
+        return false;
+    }
+    for( const std::string_view prefix : { "t_grass", "t_dirt", "t_sand", "t_clay", "t_moss", "t_gravel" } ) {
+        if( tile.terrain.compare( 0, prefix.size(), prefix ) == 0 ) {
+            return true;
+        }
+    }
+    return false;
+}
+
+template<typename Lookup>
+void update_ground_connections( cell &tile, const Lookup &lookup )
+{
+    if( tile.ground_connections < 0 ) {
+        return;
+    }
+    tile.ground_connections = 0;
+    const bool water = fp3d_scene::water_surface_offset( tile ) < 0.f;
+    for( unsigned i = 0; i < ground_directions.size(); ++i ) {
+        const auto *neighbour = lookup( tile.position + ground_directions[i] );
+        if( neighbour && neighbour->ground_connections >= 0 &&
+            ( neighbour->terrain == tile.terrain ||
+              ( water && fp3d_scene::water_surface_offset( *neighbour ) < 0.f ) ) ) {
+            tile.ground_connections |= 1 << i;
+        }
+    }
+}
+
+template<typename Lookup>
+void update_field_connections( cell &tile, const Lookup &lookup )
+{
+    for( auto &field : tile.ground_fields ) {
+        field.connections = 0;
+        if( tile.known != knowledge::visible ) {
+            continue;
+        }
+        for( unsigned i = 0; i < ground_directions.size(); ++i ) {
+            const auto *neighbour = lookup( tile.position + ground_directions[i] );
+            if( neighbour && neighbour->known == knowledge::visible &&
+                std::any_of( neighbour->ground_fields.begin(), neighbour->ground_fields.end(),
+            [&]( const ground_field &other ) { return other.id == field.id; } ) ) {
+                field.connections |= 1 << i;
+            }
+        }
+    }
+}
+
+void refresh_changed_ground( scene_snapshot &scene, const std::vector<tripoint_abs_ms> &changed )
+{
+    if( changed.empty() ) {
+        return;
+    }
+    fp3d_cell_index cells;
+    cells.rebuild( scene.cells );
+    const auto lookup = [&]( const tripoint_abs_ms &p ) { return cells.get( p ); };
+    std::vector<bool> marked( scene.cells.size() );
+    std::vector<size_t> dirty;
+    const auto mark = [&]( const tripoint_abs_ms &p ) {
+        if( const auto *tile = lookup( p ) ) {
+            const size_t index = tile - scene.cells.data();
+            if( !marked[index] ) {
+                marked[index] = true;
+                dirty.push_back( index );
+            }
+        }
+    };
+    for( const auto &p : changed ) {
+        mark( p );
+        for( const auto &dir : ground_directions ) {
+            mark( p + dir );
+        }
+    }
+    for( const size_t index : dirty ) {
+        auto &tile = scene.cells[index];
+        tile.ground_connections = has_ground_connections( tile ) ? 0 : -1;
+    }
+    for( const size_t index : dirty ) {
+        update_ground_connections( scene.cells[index], lookup );
+        update_field_connections( scene.cells[index], lookup );
+    }
+}
+} // namespace
+
 void connect_ground_terrain( scene_snapshot &scene )
 {
     std::unordered_map<tripoint_abs_ms, const cell *> ground;
     for( auto &tile : scene.cells ) {
-        tile.ground_connections = -1;
-        if( fp3d_scene::water_surface_offset( tile ) < 0.f && !tile.exterior_only ) {
+        tile.ground_connections = has_ground_connections( tile ) ? 0 : -1;
+        if( tile.ground_connections >= 0 ) {
             ground.emplace( tile.position, &tile );
-            tile.ground_connections = 0;
-            continue;
-        }
-        if( tile.kind != terrain_kind::floor || !tile.floor_present || tile.is_ramp ) { continue; }
-        for( const char *prefix : { "t_grass", "t_dirt", "t_sand", "t_clay", "t_moss", "t_gravel" } ) {
-            if( tile.terrain.compare( 0, std::char_traits<char>::length( prefix ), prefix ) == 0 ) {
-                ground.emplace( tile.position, &tile );
-                tile.ground_connections = 0;
-                break;
-            }
         }
     }
-    const std::array<tripoint_rel_ms, 4> dirs{ tripoint_rel_ms::south,
-        tripoint_rel_ms::east, tripoint_rel_ms::west, tripoint_rel_ms::north };
+    const auto lookup = [&]( const tripoint_abs_ms &p ) -> const cell * {
+        const auto entry = ground.find( p );
+        return entry == ground.end() ? nullptr : entry->second;
+    };
     for( auto &tile : scene.cells ) {
-        if( tile.ground_connections < 0 ) { continue; }
-        const bool water = fp3d_scene::water_surface_offset( tile ) < 0.f;
-        for( unsigned i = 0; i < dirs.size(); ++i ) {
-            const auto neighbour = ground.find( tile.position + dirs[i] );
-            if( neighbour != ground.end() && ( neighbour->second->terrain == tile.terrain ||
-                ( water && fp3d_scene::water_surface_offset( *neighbour->second ) < 0.f ) ) ) {
-                tile.ground_connections |= 1 << i;
-            }
-        }
+        update_ground_connections( tile, lookup );
     }
 }
 
@@ -120,22 +202,12 @@ void connect_ground_fields( scene_snapshot &scene )
             coverings.emplace( tile.position, &tile );
         }
     }
-    const std::array<tripoint_rel_ms, 4> dirs{ tripoint_rel_ms::south,
-        tripoint_rel_ms::east, tripoint_rel_ms::west, tripoint_rel_ms::north };
+    const auto lookup = [&]( const tripoint_abs_ms &p ) -> const cell * {
+        const auto entry = coverings.find( p );
+        return entry == coverings.end() ? nullptr : entry->second;
+    };
     for( auto &tile : scene.cells ) {
-        for( auto &field : tile.ground_fields ) {
-            field.connections = 0;
-            if( tile.known != knowledge::visible ) { continue; }
-            for( unsigned i = 0; i < dirs.size(); ++i ) {
-                const auto neighbour = coverings.find( tile.position + dirs[i] );
-                if( neighbour != coverings.end() &&
-                    std::any_of( neighbour->second->ground_fields.begin(),
-                                 neighbour->second->ground_fields.end(),
-                [&]( const ground_field &other ) { return other.id == field.id; } ) ) {
-                    field.connections |= 1 << i;
-                }
-            }
-        }
+        update_field_connections( tile, lookup );
     }
 }
 
@@ -290,7 +362,7 @@ namespace
 // Distant overmap tiles have no generated map squares to inspect. Select the
 // closest native wall material for each building family; the renderer takes
 // its actual colour/texture from the player's active tileset.
-std::string city_wall_material( const oter_t &terrain )
+std::string overmap_wall_material( const oter_t &terrain )
 {
     const std::string id = terrain.get_type_id().str();
     const std::string land = terrain.get_land_use_code().str();
@@ -331,26 +403,41 @@ std::string city_wall_material( const oter_t &terrain )
     return "t_wall";
 }
 
-float city_building_height( const oter_t &terrain, const tripoint_abs_omt &omt )
+bool overmap_building( const oter_t &terrain )
 {
-    const std::string land = terrain.get_land_use_code().str();
-    const auto &id = terrain.get_type_id().str();
+    const auto &type = terrain.get_type_id().obj();
+    const std::string_view vision = type.vision_levels.str();
     if( terrain.has_flag( oter_flags::road ) || terrain.has_flag( oter_flags::highway ) ||
-        terrain.has_flag( oter_flags::bridge ) || terrain.is_water() || terrain.is_wooded() ) {
-        return 0;
+        terrain.has_flag( oter_flags::bridge ) || terrain.is_water() || terrain.is_wooded() ||
+        vision == "large_pavement" || vision == "roof_or_air" ) {
+        return false;
     }
-    // This is a cheap distant silhouette, not generated map geometry. Only
-    // recognised urban footprints receive boxes; roads/forests stay clear.
-    const bool building = land == "residential_multi" || land == "residential_high" ||
-                          land == "industrial" || land == "urban_public_institutional" ||
-                          land == "commercial" || land.compare( 0, 12, "residential_" ) == 0 ||
-                          terrain.has_flag( oter_flags::has_sidewalk ) ||
-                          id.find( "house" ) != std::string::npos ||
-                          id.find( "apartment" ) != std::string::npos;
-    if( !building ) {
-        return 0;
+    // These categories also control how the overmap represents buildings at a distance.
+    const auto &land = terrain.get_land_use_code().str();
+    if( vision == "isolated_building" || vision == "city_building" || vision == "large_building" ||
+        vision == "large_city_building" || vision == "industrial_building" ||
+        vision == "large_industrial_building" || vision == "warehouse" ||
+        vision == "isolated_tower" || vision == "alien_tower" ||
+        land == "industrial" || land == "urban_public_institutional" || land == "commercial" ||
+        land.compare( 0, 12, "residential_" ) == 0 || terrain.has_flag( oter_flags::has_sidewalk ) ||
+        type.id.str().find( "house" ) != std::string::npos ||
+        type.id.str().find( "apartment" ) != std::string::npos ) {
+        return true;
     }
+    if( type.uniform_terrain ) {
+        return false;
+    }
+    const auto preview = mapgen_terrain_preview( terrain );
+    return std::any_of( preview.begin(), preview.end(), []( const ter_id &id ) {
+        return id->has_flag( ter_furn_flag::TFLAG_INDOORS );
+    } ) && std::any_of( preview.begin(), preview.end(), []( const ter_id &id ) {
+        return id->has_flag( ter_furn_flag::TFLAG_WALL ) &&
+               !id->has_flag( ter_furn_flag::TFLAG_NATURAL_UNDERGROUND );
+    } );
+}
 
+float overmap_building_height( const tripoint_abs_omt &omt )
+{
     // Overmap specials store each real upper storey at z=1,2,... and usually
     // place a separate roof over the last floor. The roof is not a storey.
     // Read existing overmap terrain only: no generation or unseen submaps.
@@ -361,9 +448,11 @@ float city_building_height( const oter_t &terrain, const tripoint_abs_omt &omt )
             break;
         }
         const oter_t &upper_terrain = upper.obj();
-        const std::string upper_id = upper_terrain.get_type_id().str();
+        const auto &upper_type = upper_terrain.get_type_id().obj();
+        const auto &upper_id = upper_type.id.str();
         if( upper_id == "open_air" || upper_id == "field" ||
             upper_id == "empty_rock" || upper_id == "solid_earth" ||
+            upper_type.vision_levels.str() == "roof_or_air" ||
             upper_id.find( "roof" ) != std::string::npos ||
             upper_terrain.has_flag( oter_flags::road ) ||
             upper_terrain.has_flag( oter_flags::highway ) ||
@@ -391,11 +480,28 @@ void capture_landscape( scene_snapshot &scene )
     const int right = scene.origin.x() + radius + 1;
     const int north = scene.origin.y() - radius;
     const int south = scene.origin.y() + radius + 1;
+    const auto align = []( int value ) {
+        return value - ( value % step + step ) % step;
+    };
+    const int near_left = align( first_x );
+    const int near_north = align( first_y );
+    const int near_right = align( scene.origin.x() + landscape_radius - 1 ) + step;
+    const int near_south = align( scene.origin.y() + landscape_radius - 1 ) + step;
+    // Keep the same palette in both rings, including water and wooded ground.
+    const auto ground_for = []( const oter_t &terrain ) -> std::string_view {
+        const auto &id = terrain.get_type_id().str();
+        if( terrain.is_water() || terrain.is_river() || terrain.is_lake() ) {
+            return "t_water_dp";
+        }
+        if( id.find( "road" ) != std::string::npos || id.find( "highway" ) != std::string::npos ||
+            id.find( "bridge" ) != std::string::npos ) {
+            return "t_pavement";
+        }
+        return terrain.is_wooded() ? "t_dirt" : "t_grass";
+    };
     // Absolute alignment keeps textures and tree cards fixed while walking.
-    for( int y = first_y - ( first_y % step + step ) % step;
-         y < scene.origin.y() + landscape_radius; y += step ) {
-        for( int x = first_x - ( first_x % step + step ) % step;
-             x < scene.origin.x() + landscape_radius; x += step ) {
+    for( int y = near_north; y < near_south; y += step ) {
+        for( int x = near_left; x < near_right; x += step ) {
             const tripoint_abs_ms position( x, y, 0 );
             const auto omt = project_to<coords::omt>( position + tripoint_rel_ms( step / 2, step / 2, 0 ) );
             const auto &terrain = overmap_buffer.ter_existing( omt );
@@ -403,22 +509,12 @@ void capture_landscape( scene_snapshot &scene )
                 continue;
             }
             const auto &definition = terrain.obj();
-            const auto &id = definition.get_type_id().str();
             const bool wooded = definition.is_wooded();
-            // Keep legitimate CDDA terrain IDs: this game version has no
-            // generic t_road terrain/atlas icon. Road overmaps are represented
-            // by t_pavement and must be tiled, NOT stretched across 12m.
-            const std::string ground = definition.is_water() || definition.is_river() || definition.is_lake() ?
-                                       "t_water_dp" : id.find( "road" ) != std::string::npos ||
-                                       id.find( "highway" ) != std::string::npos || id.find( "bridge" ) != std::string::npos ?
-                                       "t_pavement" : wooded ? "t_dirt" : "t_grass";
-            // An edge patch may be clipped into four pieces; count floors once.
-            const float height = city_building_height( definition, omt );
-            const std::string wall = height > 0 ? city_wall_material( definition ) : "t_wall";
+            const std::string ground( ground_for( definition ) );
             const auto append = [&]( int x0, int y0, int x1, int y1 ) {
                 if( x1 > x0 && y1 > y0 ) {
                     scene.landscape.push_back( { tripoint_abs_ms( x0, y0, 0 ), ground,
-                                                 wooded, x1 - x0, y1 - y0, height, true, wall } );
+                                                 wooded, x1 - x0, y1 - y0 } );
                 }
             };
             if( x >= right || x + step <= left || y >= south || y + step <= north ) {
@@ -434,29 +530,78 @@ void capture_landscape( scene_snapshot &scene )
             }
         }
     }
-    // Only city silhouettes extend to the horizon; do not multiply the ground
-    // sampling budget or load/generate distant detailed submaps.
+    // Extend ground to the same range as the city silhouettes, using the
+    // same overmap reads. Merge short runs of matching terrain to keep
+    // instance counts and frustum bounds small; no distant trees or submaps.
     const auto city_origin = project_to<coords::omt>( scene.origin );
-    constexpr int city_tiles = city_radius / ( SEEX * 2 );
+    constexpr int omt_side = SEEX * 2;
+    constexpr int city_tiles = city_radius / omt_side;
+    std::unordered_map<oter_id, bool> building_types;
     for( int dy = -city_tiles; dy <= city_tiles; ++dy ) {
+        int run_left = 0;
+        int run_right = 0;
+        int row = 0;
+        std::string_view material;
+        const auto append_ground = [&]( int x0, int y0, int x1, int y1 ) {
+            if( x0 < x1 && y0 < y1 ) {
+                scene.landscape.push_back( { tripoint_abs_ms( x0, y0, 0 ), std::string( material ),
+                                             false, x1 - x0, y1 - y0, 0, true, "t_wall" } );
+            }
+        };
+        const auto flush = [&]() {
+            if( material.empty() ) {
+                return;
+            }
+            if( row >= near_south || row + omt_side <= near_north ||
+                run_left >= near_right || run_right <= near_left ) {
+                append_ground( run_left, row, run_right, row + omt_side );
+            } else {
+                const int x0 = std::max( run_left, near_left );
+                const int x1 = std::min( run_right, near_right );
+                append_ground( run_left, row, x0, row + omt_side );
+                append_ground( x1, row, run_right, row + omt_side );
+                append_ground( x0, row, x1, std::max( row, near_north ) );
+                append_ground( x0, std::min( row + omt_side, near_south ), x1, row + omt_side );
+            }
+            material = {};
+        };
         for( int dx = -city_tiles; dx <= city_tiles; ++dx ) {
             const auto omt = city_origin + tripoint_rel_omt( dx, dy, -city_origin.z() );
             const auto position = project_to<coords::ms>( omt );
-            const auto delta = position - scene.origin;
-            if( std::abs( delta.x() ) < landscape_radius + SEEX * 2 &&
-                std::abs( delta.y() ) < landscape_radius + SEEX * 2 ) {
-                continue;
-            }
+            const int x = position.x();
+            const int y = position.y();
             const auto &terrain = overmap_buffer.ter_existing( omt );
             if( terrain == oter_id() ) {
+                flush();
                 continue;
             }
-            const float height = city_building_height( terrain.obj(), omt );
-            if( height > 0 ) {
-                scene.landscape.push_back( { position, "t_pavement", false, SEEX * 2, SEEX * 2,
-                                             height, false, city_wall_material( terrain.obj() ) } );
+            // Use the same building footprint on both sides of the ground LOD boundary.
+            if( x >= right || x + omt_side <= left || y >= south || y + omt_side <= north ) {
+                const auto [entry, inserted] = building_types.try_emplace( terrain, false );
+                if( inserted ) {
+                    entry->second = overmap_building( terrain.obj() );
+                }
+                if( entry->second ) {
+                    scene.landscape.push_back( { position, {}, false, omt_side, omt_side,
+                                                 overmap_building_height( omt ), false,
+                                                 overmap_wall_material( terrain.obj() ) } );
+                }
             }
+            if( x >= near_left && x + omt_side <= near_right &&
+                y >= near_north && y + omt_side <= near_south ) {
+                flush();
+                continue;
+            }
+            const auto ground = ground_for( terrain.obj() );
+            if( material != ground || x != run_right || run_right - run_left >= 6 * omt_side ) {
+                flush();
+                run_left = x;
+                row = y;
+                material = ground;
+            }
+            run_right = x + omt_side;
         }
+        flush();
     }
 }
 
@@ -905,6 +1050,13 @@ terrain_kind terrain_shape( const std::string &id )
     return classify( id );
 }
 
+static bool is_walkable_transparent_roof( const ter_t &definition )
+{
+    return definition.movecost > 0 &&
+           definition.has_flag( ter_furn_flag::TFLAG_TRANSPARENT_FLOOR ) &&
+           definition.has_flag( ter_furn_flag::TFLAG_TRANSPARENT );
+}
+
 bool is_glass_roof( const std::string &id )
 {
     // The native skylight (t_glass_roof) is walkable roof glass: TRANSPARENT
@@ -917,11 +1069,13 @@ bool is_glass_roof( const std::string &id )
     if( !terrain.is_valid() ) {
         return id == "t_glass_roof";
     }
-    const ter_t &definition = terrain.obj();
-    return definition.movecost > 0 &&
-           definition.has_flag( ter_furn_flag::TFLAG_TRANSPARENT_FLOOR ) &&
-           definition.has_flag( ter_furn_flag::TFLAG_TRANSPARENT ) &&
-           id.find( "glass" ) != std::string::npos;
+    return id.find( "glass" ) != std::string::npos && is_walkable_transparent_roof( terrain.obj() );
+}
+
+bool is_glass_roof( const ter_t &definition )
+{
+    return is_walkable_transparent_roof( definition ) &&
+           definition.id.str().find( "glass" ) != std::string::npos;
 }
 
 std::vector<fp3d_furniture::part> fence_parts( const std::array<bool, 4> &neighbours,
@@ -1485,27 +1639,25 @@ prepare_timing prepare_view( avatar &you, map &here )
         return std::chrono::duration<double, std::milli>( to - from ).count();
     };
     const auto step_started = std::chrono::steady_clock::now();
+    fp3d_regression::turn_probe probe( "snapshot_prepare_map" );
     here.build_map_cache( p.z() );
     const auto player_layer_finished = std::chrono::steady_clock::now();
     timing.player_layer_ms = milliseconds( step_started, player_layer_finished );
+    probe.stage( "snapshot_prepare_lower_lighting" );
     if( here.supports_zlevels() ) {
-        // build_map_cache() already sweeps every loaded z-level's outside /
-        // transparency / floor / vision / vehicle caches and its
-        // build_seen_cache() fills the LOS of all levels at once, so calling it
-        // again for a storey above the player only repeated that sweep, and
-        // those storeys get no lightmap of their own either (they are only
-        // needed for LOS, geometry and light-independent 3D presentation).
-        // Only the storeys below the player still need a call, because
-        // update_visibility_cache() and the native light rules read their
-        // lightmaps.
+        // The player-layer build already updated shared geometry, vehicle
+        // occlusion and sight caches for all z-levels. Keep the original
+        // player-first, then bottom-to-top lightmap order: each call also
+        // propagates sunlight through the other storeys.
         const int lowest = std::max( -OVERMAP_DEPTH, p.z() - below_for_storey( p.z() ) );
         for( int z = lowest; z < p.z(); ++z ) {
-            here.build_map_cache( z );
+            here.generate_lightmap( z );
             ++timing.extra_layer_calls;
         }
     }
     const auto extra_layers_finished = std::chrono::steady_clock::now();
     timing.extra_layers_ms = milliseconds( player_layer_finished, extra_layers_finished );
+    probe.stage( "snapshot_prepare_visibility" );
     // The 3D path skips the native 2D map draw, so nothing under it reads the
     // visibility cache of the storeys below the player - only the player's own
     // level is consumed (HUD/minimap, aiming and the snapshot freshness check).
@@ -1514,6 +1666,7 @@ prepare_timing prepare_view( avatar &you, map &here )
     here.update_visibility_cache( p.z(), false );
     const auto visibility_finished = std::chrono::steady_clock::now();
     timing.visibility_ms = milliseconds( extra_layers_finished, visibility_finished );
+    probe.stage( "snapshot_prepare_memory" );
     you.prepare_map_memory_region(
         here.get_abs( p - tripoint_rel_ms( radius, radius, 0 ) ),
         here.get_abs( p + tripoint_rel_ms( radius, radius, 0 ) ) );
@@ -1849,17 +2002,24 @@ static scene_snapshot capture_impl( avatar &you, const map &here, int above, int
         if( overmap_terrain != oter_id() ) {
             const auto &terrain = overmap_terrain.obj();
             const auto land = terrain.get_land_use_code();
+            static const overmap_land_use_code_id sandy_beach( "saltwater_sandy_beach" );
+            static const overmap_land_use_code_id cranberry_bog( "cranberry_bog" );
+            static const overmap_land_use_code_id brushland( "brushland" );
             if( terrain.is_ocean() ) {
                 result.biome.landscape = landscape_climate::ocean;
-            } else if( terrain.is_ocean_shore() || terrain.is_lake_shore() ) {
+            } else if( terrain.is_ocean_shore() || terrain.is_lake_shore() || land == sandy_beach ) {
                 result.biome.landscape = landscape_climate::beach;
             } else if( terrain.is_river() ) {
                 result.biome.landscape = landscape_climate::river;
             } else if( terrain.is_lake() ) {
                 result.biome.landscape = landscape_climate::lake;
+            } else if( land == land_use_code_wetland_saltwater ) {
+                result.biome.landscape = landscape_climate::coastal_wetland;
             } else if( land == land_use_code_wetland || land == land_use_code_wetland_forest ||
-                       land == land_use_code_wetland_saltwater ) {
+                       land == cranberry_bog ) {
                 result.biome.landscape = landscape_climate::wetland;
+            } else if( land == brushland ) {
+                result.biome.landscape = landscape_climate::brushland;
             } else if( terrain.is_wooded() ) {
                 result.biome.landscape = landscape_climate::forest;
             }
@@ -1913,6 +2073,12 @@ static scene_snapshot capture_impl( avatar &you, const map &here, int above, int
     constexpr unsigned char air_bit = 2;
     const int first_x = camera_geometry ? -1 : player.x() - radius - 1;
     const int first_y = camera_geometry ? -1 : player.y() - radius - 1;
+    if( camera_geometry ) {
+        const int map_width = here.getmapsize() * SEEX;
+        const int map_depth = here.getmapsize() * SEEY;
+        result.camera_terrain_bounds.emplace( here.get_abs( tripoint_bub_ms( 0, 0, player.z() ) ).xy(),
+                                             here.get_abs( tripoint_bub_ms( map_width, map_depth, player.z() ) ).xy() );
+    }
     std::unordered_set<tripoint_bub_ms> tower;
     if( cut_overhead && camera_geometry && result.max_z > player.z() ) {
         // Open towers have no indoor room to use for the cutaway. Follow the
@@ -1964,22 +2130,23 @@ static scene_snapshot capture_impl( avatar &you, const map &here, int above, int
     const bool aiming = you.recoil < MAX_RECOIL;
     if( fresh && !blind ) {
         const int clairvoyance = you.clairvoyance();
+        // Leave the perception halo intact, but only evaluate the intersection
+        // of the map and the camera's native sight square on each storey.
+        const int min_x = std::max( 0, camera_geometry ? player.x() - radius : first_x );
+        const int min_y = std::max( 0, camera_geometry ? player.y() - radius : first_y );
+        const int end_x = std::min( here.getmapsize() * SEEX,
+                                    camera_geometry ? player.x() + radius + 1 : first_x + side );
+        const int end_y = std::min( here.getmapsize() * SEEY,
+                                    camera_geometry ? player.y() + radius + 1 : first_y + side );
         for( int z = result.min_z; z <= result.max_z; ++z ) {
             const auto &cache = here.access_cache( z );
-            for( int y = first_y; y < first_y + side; ++y ) {
-                for( int x = first_x; x < first_x + side; ++x ) {
-                    const tripoint_bub_ms p( x, y, z );
-                    if( !here.inbounds( p ) ) {
-                        continue;
-                    }
-                    if( camera_geometry && ( std::abs( x - player.x() ) > radius ||
-                                             std::abs( y - player.y() ) > radius ) ) {
-                        continue;
-                    }
+            for( int y = min_y; y < end_y; ++y ) {
+                for( int x = min_x; x < end_x; ++x ) {
                     if( !clairvoyance && cache.seen_cache[x][y] <= LIGHT_TRANSPARENCY_SOLID + .1f &&
                         cache.camera_cache[x][y] <= LIGHT_TRANSPARENCY_SOLID + .1f ) {
                         continue;
                     }
+                    const tripoint_bub_ms p( x, y, z );
                     const int distance = rl_dist( player, p );
                     const bool clairvoyant = distance < MAX_CLAIRVOYANCE && distance < clairvoyance;
                     if( !clairvoyant && square_dist( player, p ) > std::min( sight_range, distance ) &&
@@ -2246,6 +2413,17 @@ static scene_snapshot capture_impl( avatar &you, const map &here, int above, int
             }
         }
     }
+    // Only the independent live geometry never emits remembered or synthetic
+    // cells for open air. The native visibility/memory snapshot keeps its old
+    // traversal. Use the existing perception pass; this does not alter LOS.
+    static const bool qa_full_air_scan = std::getenv( "CDDA_FP3D_QA_FULL_AIR_SCAN" ) != nullptr;
+    const bool skip_uniform_air = camera_geometry && !qa_full_air_scan;
+    const int grid_size = camera_geometry ? here.getmapsize() : 0;
+    const auto block_index = [&]( int smx, int smy, int z ) {
+        return ( ( z - result.min_z ) * grid_size + smy ) * grid_size + smx;
+    };
+    std::vector<unsigned char> air_has_creature( skip_uniform_air ?
+            ( result.max_z - result.min_z + 1 ) * grid_size * grid_size : 0 );
     std::unordered_map<tripoint_bub_ms, const Creature *> creatures;
     if( fresh && g ) {
         // Native lookup scans NPCs. Do it at occupied positions, not 100k cells.
@@ -2260,6 +2438,9 @@ static scene_snapshot capture_impl( avatar &you, const map &here, int above, int
             }
             if( tracker.creature_at( p, true ) == &critter ) {
                 creatures.emplace( p, &critter );
+                if( skip_uniform_air ) {
+                    air_has_creature[block_index( p.x() / SEEX, p.y() / SEEY, p.z() )] = 1;
+                }
             }
         }
     }
@@ -2298,9 +2479,20 @@ static scene_snapshot capture_impl( avatar &you, const map &here, int above, int
     // vector through doubling allocations on every step.
     // Vehicles have their own live snapshot. Only their appliance projection
     // affects these cells; resolve that projection before comparing each cell.
-    bool retaining = camera_geometry && previous && previous->camera_geometry &&
-                     previous->geometry_generation;
-    size_t retained_cells = 0;
+    const bool reuse_cells = camera_geometry && previous && previous->camera_geometry &&
+                             previous->geometry_generation;
+    bool retaining = reuse_cells;
+    size_t previous_cell = 0;
+    const size_t change_limit = reuse_cells ? previous->cells.size() / 4 : 0;
+    std::vector<tripoint_abs_ms> changed_cells;
+    const auto record_change = [&]( const tripoint_abs_ms &p ) {
+        if( changed_cells.size() <= change_limit ) {
+            changed_cells.push_back( p );
+        }
+    };
+    const auto capture_order = []( const tripoint_abs_ms &p ) {
+        return std::make_tuple( p.z(), p.y(), p.x() );
+    };
     if( !retaining ) { result.cells.reserve( camera_geometry ? ( side - 2 ) * ( side - 2 ) *
                           std::min( 4, result.max_z - result.min_z + 1 ) :
                           ( radius * 2 + 1 ) * ( radius * 2 + 1 ) ); }
@@ -2323,20 +2515,64 @@ static scene_snapshot capture_impl( avatar &you, const map &here, int above, int
     memorized_reader memorized( you );
     // Definition templates live for one capture only. All map contents and
     // fields are still read this turn; no door/edit invalidation is required.
-    std::unordered_map<std::uint64_t, cell> camera_templates;
+    struct camera_template {
+        cell base;
+        int fixture_light = 0;
+        bool furniture_light = false;
+    };
+    std::unordered_map<std::uint64_t, camera_template> camera_templates;
+    const camera_template *recent_template = nullptr;
+    std::uint64_t recent_template_key = 0;
+    // The live camera bounds already cover the full loaded horizontal grid.
+    // Reuse its coordinate origin and the submap pointers across each block of rows.
+    const point_abs_ms camera_origin = camera_geometry ? result.camera_terrain_bounds->p_min :
+                                       point_abs_ms::zero;
+    const int last_y = camera_geometry ? here.getmapsize() * SEEY : first_y + side - 1;
+    struct camera_block {
+        const submap *tiles = nullptr;
+        bool can_skip = false;
+    };
+    std::vector<camera_block> camera_submaps( grid_size );
     // Unchanged field cells only need comparison, not another allocation.
     // Transfer this scratch buffer only when a new cell must own its fields.
     std::vector<ground_field> ground_fields;
     for( int z = result.min_z; z <= result.max_z; ++z ) {
         const auto &cache = here.access_cache( z );
-        for( int y = first_y + 1; y < first_y + side - 1; ++y ) {
+        for( int y = first_y + 1; y < last_y; ++y ) {
             const int dy = y - player.y();
             const submap *camera_submap = nullptr;
             int camera_submap_end_x = -1;
+            const int submap_y = y % SEEY;
             for( int x = first_x + 1; x < first_x + side - 1; ++x ) {
+                if( camera_geometry && x >= camera_submap_end_x ) {
+                    auto &block = camera_submaps[x / SEEX];
+                    if( submap_y == 0 ) {
+                        block.tiles = here.maptile_at( tripoint_bub_ms( x, y, z ) ).wrapped_submap();
+                        block.can_skip = false;
+                        if( skip_uniform_air && z != player.z() && block.tiles &&
+                            block.tiles->is_uniform() &&
+                            !air_has_creature[block_index( x / SEEX, y / SEEY, z )] ) {
+                            const auto terrain = block.tiles->get_ter( point_sm_ms::zero );
+                            // Same geometry rejection as below. Uniform submaps
+                            // have no tile items or fields; still keep a block
+                            // with a perceivable flying creature or other actor.
+                            block.can_skip = ( terrain == ter_id() ||
+                                               terrain->has_flag( ter_furn_flag::TFLAG_NO_FLOOR ) ) &&
+                                             block.tiles->get_items( point_sm_ms::zero ).empty() &&
+                                             block.tiles->get_field( point_sm_ms::zero ).field_count() == 0;
+                        }
+                    }
+                    camera_submap = block.tiles;
+                    camera_submap_end_x = x + SEEX;
+                    if( block.can_skip ) {
+                        // Preserve the order of every emitted cell and sprite.
+                        x = camera_submap_end_x - 1;
+                        continue;
+                    }
+                }
                 const int dx = x - player.x();
-                const tripoint_bub_ms p = player + tripoint_rel_ms( dx, dy, z - player.z() );
-                if( !here.inbounds( p ) ) {
+                const tripoint_bub_ms p( x, y, z );
+                if( !camera_geometry && !here.inbounds( p ) ) {
                     continue;
                 }
                 const bool region_column = over_avatar_region( p );
@@ -2355,15 +2591,7 @@ static scene_snapshot capture_impl( avatar &you, const map &here, int above, int
                 const bool native_visible = perception[index( p )] & visible_bit;
                 const bool visible = camera_geometry || native_visible;
                 if( camera_geometry ) {
-                    // This synchronous capture only reads the loaded map. A
-                    // row stays in the same submap for SEEX consecutive cells;
-                    // resolve it once, then share it for terrain/furniture/fields.
-                    // The bounds check above makes these local offsets positive.
-                    if( x >= camera_submap_end_x ) {
-                        camera_submap = here.maptile_at( p ).wrapped_submap();
-                        camera_submap_end_x = x + SEEX - x % SEEX;
-                    }
-                    const point_sm_ms local( x % SEEX, y % SEEY );
+                    const point_sm_ms local( x % SEEX, submap_y );
                     const ter_id terrain = camera_submap ? camera_submap->get_ter( local ) : here.ter( p );
                     const ter_t &definition = terrain.obj();
                     if( native_visible ) {
@@ -2386,46 +2614,53 @@ static scene_snapshot capture_impl( avatar &you, const map &here, int above, int
                         continue;
                     }
                     const furn_id furniture = camera_submap ? camera_submap->get_furn( local ) : here.furn( p );
-                    const furn_t &furn_definition = furniture.obj();
                     const std::uint64_t key = static_cast<std::uint64_t>( terrain.to_i() ) << 32 |
                                               static_cast<unsigned>( furniture.to_i() );
-                    auto entry = camera_templates.try_emplace( key );
-                    if( entry.second ) {
-                        cell &base = entry.first->second;
-                        base.terrain = terrain.id().str();
-                        base.water = terrain_water( definition );
-                        base.kind = classify( base.terrain );
-                        base.floor_present = !definition.has_flag( ter_furn_flag::TFLAG_NO_FLOOR_WATER ) &&
-                                             !furn_definition.has_flag( ter_furn_flag::TFLAG_NO_FLOOR ) &&
-                                             !furn_definition.has_flag( ter_furn_flag::TFLAG_NO_FLOOR_WATER );
-                        base.goes_up = definition.has_flag( ter_furn_flag::TFLAG_GOES_UP );
-                        base.goes_down = definition.has_flag( ter_furn_flag::TFLAG_GOES_DOWN );
-                        base.is_ramp = fp3d_ramp::paired( base.terrain ) ||
-                                       definition.has_flag( ter_furn_flag::TFLAG_RAMP ) ||
-                                       definition.has_flag( ter_furn_flag::TFLAG_RAMP_UP ) ||
-                                       definition.has_flag( ter_furn_flag::TFLAG_RAMP_DOWN );
-                        base.ramp_delta = !base.is_ramp ? 0 :
-                                          ( definition.has_flag( ter_furn_flag::TFLAG_RAMP_DOWN ) ||
-                                          fp3d_ramp::downward( base.terrain ) ) ? -1 : 1;
-                        if( base.kind == terrain_kind::window ) {
-                            base.pane = !definition.has_flag( ter_furn_flag::TFLAG_TRANSPARENT ) ?
-                                        window_pane::covered : definition.movecost > 0 ?
-                                        window_pane::opening : window_pane::glazed;
+                    if( !recent_template || key != recent_template_key ) {
+                        const auto [entry, inserted] = camera_templates.try_emplace( key );
+                        recent_template_key = key;
+                        recent_template = &entry->second;
+                        if( inserted ) {
+                            auto &cached = entry->second;
+                            const auto &furn_definition = furniture.obj();
+                            cached.fixture_light = std::max( definition.light_emitted, furn_definition.light_emitted );
+                            cached.furniture_light = furn_definition.light_emitted > 0;
+                            cell &base = cached.base;
+                            base.terrain = terrain.id().str();
+                            base.water = terrain_water( definition );
+                            base.kind = classify( base.terrain );
+                            base.floor_present = !definition.has_flag( ter_furn_flag::TFLAG_NO_FLOOR_WATER ) &&
+                                                 !furn_definition.has_flag( ter_furn_flag::TFLAG_NO_FLOOR ) &&
+                                                 !furn_definition.has_flag( ter_furn_flag::TFLAG_NO_FLOOR_WATER );
+                            base.goes_up = definition.has_flag( ter_furn_flag::TFLAG_GOES_UP );
+                            base.goes_down = definition.has_flag( ter_furn_flag::TFLAG_GOES_DOWN );
+                            base.is_ramp = fp3d_ramp::paired( base.terrain ) ||
+                                           definition.has_flag( ter_furn_flag::TFLAG_RAMP ) ||
+                                           definition.has_flag( ter_furn_flag::TFLAG_RAMP_UP ) ||
+                                           definition.has_flag( ter_furn_flag::TFLAG_RAMP_DOWN );
+                            base.ramp_delta = !base.is_ramp ? 0 :
+                                              ( definition.has_flag( ter_furn_flag::TFLAG_RAMP_DOWN ) ||
+                                                fp3d_ramp::downward( base.terrain ) ) ? -1 : 1;
+                            if( base.kind == terrain_kind::window ) {
+                                base.pane = !definition.has_flag( ter_furn_flag::TFLAG_TRANSPARENT ) ?
+                                            window_pane::covered : definition.movecost > 0 ?
+                                            window_pane::opening : window_pane::glazed;
+                            }
+                            base.vegetation_height = plant_height( base.terrain );
+                            if( base.vegetation_height > 0 ) {
+                                base.vegetation = base.terrain;
+                                base.kind = terrain_kind::floor;
+                            }
+                            const std::string &furn = furniture.id().str();
+                            if( const float height = plant_height( furn ); height > 0 || furn == "f_lilypad" ) {
+                                base.vegetation = furn;
+                                base.vegetation_height = height;
+                            }
+                            base.furniture = furniture_model( furn );
+                            if( base.furniture ) { base.furniture_turns = here.furniture_turns( p ); }
                         }
-                        base.vegetation_height = plant_height( base.terrain );
-                        if( base.vegetation_height > 0 ) {
-                            base.vegetation = base.terrain;
-                            base.kind = terrain_kind::floor;
-                        }
-                        const std::string &furn = furniture.id().str();
-                        if( const float height = plant_height( furn ); height > 0 || furn == "f_lilypad" ) {
-                            base.vegetation = furn;
-                            base.vegetation_height = height;
-                        }
-                        base.furniture = furniture_model( furn );
-                        if( base.furniture ) { base.furniture_turns = here.furniture_turns( p ); }
                     }
-                    const cell &base = entry.first->second;
+                    const cell &base = recent_template->base;
                     const auto *projected_furniture = &base.furniture;
                     const std::string *appliance = &base.appliance;
                     if( !base.furniture && cache.get_veh_exists_at( p ) ) {
@@ -2435,7 +2670,7 @@ static scene_snapshot capture_impl( avatar &you, const map &here, int above, int
                             if( *projected_furniture ) { appliance = &part->info().id.str(); }
                         }
                     }
-                    const auto absolute = here.get_abs( p );
+                    const tripoint_abs_ms absolute( camera_origin.x() + x, camera_origin.y() + y, z );
                     const bool floor = !here.supports_zlevels() || z < -OVERMAP_DEPTH + 1 || base.floor_present;
                     const bool metal_railing = base.terrain == "t_railing" && floor &&
                                                ( upper_tower || metal_rail( p ) );
@@ -2448,11 +2683,11 @@ static scene_snapshot capture_impl( avatar &you, const map &here, int above, int
                         here.has_floor( overhead ) &&
                         here.ter( overhead ).id().str() != "t_radio_tower" &&
                         !is_glass_roof( here.ter( overhead ).id().str() );
-                    const int native_lum = std::max( definition.light_emitted, furn_definition.light_emitted );
-                    if( native_lum > 0 ) {
+                    if( recent_template->fixture_light > 0 ) {
                         result.lights.push_back( { absolute, light_kind::fixture,
-                            static_cast<float>( native_lum ), furn_definition.light_emitted > 0 ? 1.6f : .4f,
-                            furn_definition.light_emitted > 0 ? furniture.id().str() : base.terrain } );
+                            static_cast<float>( recent_template->fixture_light ),
+                            recent_template->furniture_light ? 1.6f : .4f,
+                            recent_template->furniture_light ? furniture.id().str() : base.terrain } );
                     }
                     ground_fields.clear();
                     const auto &fields = camera_submap ? camera_submap->get_field( local ) : here.field_at( p );
@@ -2470,12 +2705,14 @@ static scene_snapshot capture_impl( avatar &you, const map &here, int above, int
                             ground_fields.push_back( { id, field.second.get_field_intensity() } );
                         }
                     }
-                    std::stable_sort( ground_fields.begin(), ground_fields.end(),
-                    []( const ground_field &left, const ground_field &right ) {
-                        const auto &a = field_type_str_id( left.id ).obj();
-                        const auto &b = field_type_str_id( right.id ).obj();
-                        return a.is_dangerous() != b.is_dangerous() ? !a.is_dangerous() : a.priority < b.priority;
-                    } );
+                    if( ground_fields.size() > 1 ) {
+                        std::stable_sort( ground_fields.begin(), ground_fields.end(),
+                        []( const ground_field &left, const ground_field &right ) {
+                            const auto &a = field_type_str_id( left.id ).obj();
+                            const auto &b = field_type_str_id( right.id ).obj();
+                            return a.is_dangerous() != b.is_dangerous() ? !a.is_dangerous() : a.priority < b.priority;
+                        } );
+                    }
                     if( z == player.z() && !result.sky.visible && player.z() >= 0 && here.is_outside( p ) ) {
                         result.sky = fp3d_sky::sample( calendar::turn, true );
                     }
@@ -2484,9 +2721,18 @@ static scene_snapshot capture_impl( avatar &you, const map &here, int above, int
                         result.weather.columns.push_back( absolute );
                     }
                     ++result.visible;
-                    if( retaining ) {
-                        const cell *old = retained_cells < previous->cells.size() ? &previous->cells[retained_cells] : nullptr;
+                    if( reuse_cells ) {
+                        const size_t prefix = previous_cell;
+                        // Both captures visit each storey in row order. Match
+                        // absolute positions even when the loaded origin moves.
+                        while( previous_cell < previous->cells.size() &&
+                               previous->cells[previous_cell].position != absolute &&
+                               capture_order( previous->cells[previous_cell].position ) < capture_order( absolute ) ) {
+                            record_change( previous->cells[previous_cell++].position );
+                        }
+                        cell *old = previous_cell < previous->cells.size() ? &previous->cells[previous_cell] : nullptr;
                         const bool same = old && old->position == absolute && old->terrain == base.terrain &&
+                            old->water == base.water &&
                             old->kind == base.kind && !old->exterior_only &&
                             old->vegetation == base.vegetation && old->vegetation_height == base.vegetation_height &&
                             old->pane == base.pane && old->floor_present == floor && !old->ceiling_present &&
@@ -2503,15 +2749,31 @@ static scene_snapshot capture_impl( avatar &you, const map &here, int above, int
                             old->ground_fields.size() == ground_fields.size() &&
                             std::equal( ground_fields.begin(), ground_fields.end(), old->ground_fields.begin(),
                             []( const ground_field &a, const ground_field &b ) { return a.id == b.id && a.intensity == b.intensity; } );
-                        if( same ) { ++retained_cells; continue; }
-                        // A changed cell rules out retaining this geometry
-                        // revision. Transfer its buffer and unchanged prefix
-                        // instead of copying that prefix into a new allocation.
-                        result.cells = std::move( previous->cells );
-                        previous->geometry_generation = 0;
-                        result.cells.resize( retained_cells );
-                        for( auto &tile : result.cells ) { tile.known = knowledge::visible; }
-                        retaining = false;
+                        if( retaining && same && prefix == previous_cell ) {
+                            ++previous_cell;
+                            continue;
+                        }
+                        if( retaining ) {
+                            // Keep matching the overlapping suffix after the
+                            // first change, moving owned cells into row order.
+                            result.cells.reserve( previous->cells.size() );
+                            for( size_t i = 0; i < prefix; ++i ) {
+                                result.cells.push_back( std::move( previous->cells[i] ) );
+                                result.cells.back().known = knowledge::visible;
+                            }
+                            previous->geometry_generation = 0;
+                            retaining = false;
+                        }
+                        if( same ) {
+                            result.cells.push_back( std::move( *old ) );
+                            result.cells.back().known = knowledge::visible;
+                            ++previous_cell;
+                            continue;
+                        }
+                        record_change( absolute );
+                        if( old && old->position == absolute ) {
+                            ++previous_cell;
+                        }
                     }
                     cell tile = base;
                     tile.position = absolute;
@@ -2898,8 +3160,8 @@ static scene_snapshot capture_impl( avatar &you, const map &here, int above, int
             }
         }
     }
-    if( retaining ) {
-        if( retained_cells == previous->cells.size() ) {
+    if( reuse_cells ) {
+        if( retaining && previous_cell == previous->cells.size() ) {
             result.cells = std::move( previous->cells );
             result.geometry_generation = previous->geometry_generation;
             // Keep the previous overhead mask in place until the fresh LOS
@@ -2912,10 +3174,17 @@ static scene_snapshot capture_impl( avatar &you, const map &here, int above, int
             }
             result.stairs_connected = true;
         } else {
-            result.cells = std::move( previous->cells );
-            previous->geometry_generation = 0;
-            result.cells.resize( retained_cells );
-            for( auto &tile : result.cells ) { tile.known = knowledge::visible; }
+            for( size_t i = previous_cell; i < previous->cells.size() &&
+                 changed_cells.size() <= change_limit; ++i ) {
+                record_change( previous->cells[i].position );
+            }
+            if( retaining ) {
+                result.cells = std::move( previous->cells );
+                previous->geometry_generation = 0;
+                result.cells.resize( previous_cell );
+                for( auto &tile : result.cells ) { tile.known = knowledge::visible; }
+                retaining = false;
+            }
         }
     }
     // An orbit camera needs the exterior roof skin even where ground LOS
@@ -3042,8 +3311,12 @@ static scene_snapshot capture_impl( avatar &you, const map &here, int above, int
             // Connections are computed for the live grid before orbit dimming.
             for( auto &tile : result.cells ) { tile.known = knowledge::visible; }
         }
-        connect_ground_terrain( result );
-        connect_ground_fields( result );
+        if( reuse_cells && !retaining && changed_cells.size() <= change_limit ) {
+            refresh_changed_ground( result, changed_cells );
+        } else {
+            connect_ground_terrain( result );
+            connect_ground_fields( result );
+        }
     }
     if( !result.stairs_connected ) { connect_stairs( result ); }
     std::sort( result.weather.columns.begin(), result.weather.columns.end(), [&]( const auto &a, const auto &b ) {
@@ -3112,6 +3385,7 @@ namespace
 void apply_overhead_occlusion( scene_snapshot &scene, const avatar &you, const map &here,
                                bool native_peek = false )
 {
+    fp3d_regression::turn_probe probe( "snapshot_overhead_occlusion" );
     const auto player = you.pos_bub( here );
     if( !here.inbounds( player ) ) { return; }
     // Keep camera geometry and coarse distant scenery, regardless of map
@@ -3119,19 +3393,41 @@ void apply_overhead_occlusion( scene_snapshot &scene, const avatar &you, const m
     // state and the avatar's sight range must not erase the zoomed-out view.
     const int side = here.getmapsize() * SEEX;
     std::vector<signed char> columns( side * side, -1 );
+    static const bool legacy_overhead_los = std::getenv( "CDDA_FP3D_QA_LEGACY_OVERHEAD_LOS" );
+    static const bool audit_overhead_los = std::getenv( "CDDA_FP3D_QA_AUDIT_OVERHEAD_LOS" );
+    const bool local_los = !native_peek && !legacy_overhead_los;
+    const auto &transparency = here.access_cache( player.z() ).transparency_cache;
+    const point_abs_ms map_origin = here.get_abs( tripoint_bub_ms::zero ).xy();
+    const auto from = player.xy();
+    unsigned audit_checked = 0;
+    unsigned audit_mismatch = 0;
     scene.unknown.clear();
     scene.visible = 0;
     scene.remembered = 0;
     for( auto &tile : scene.cells ) {
-        auto p = here.get_bub( tile.position );
+        const tripoint_bub_ms p( tile.position.x() - map_origin.x(), tile.position.y() - map_origin.y(),
+                                 tile.position.z() );
         if( !here.inbounds( p ) ) { continue; }
-        p = tripoint_bub_ms( p.x(), p.y(), player.z() );
-        auto &clear = columns[p.y() * side + p.x()];
+        auto &clear = columns[p.x() * side + p.y()];
         if( clear < 0 ) {
             // Unlimited range: a far square on an open road is not obstructed
             // merely because it lies outside native 2D perception range.
-            clear = p == player || ( native_peek ? native_tile_visible( you, here, p ) :
-                                     here.sees( player, p, -1 ) );
+            if( local_los ) {
+                // All storeys in a column share this same-storey camera ray.
+                // Render-only bulk queries should not evict the native
+                // character/creature visibility cache on every player step.
+                clear = planar_visibility::clear_interior( from, p.xy(), 0, [&]( int x, int y ) {
+                    return transparency[x][y] > LIGHT_TRANSPARENCY_SOLID;
+                } );
+                if( audit_overhead_los ) {
+                    ++audit_checked;
+                    audit_mismatch += ( clear != here.sees( player, tripoint_bub_ms( p.xy(), player.z() ), -1 ) );
+                }
+            } else {
+                const tripoint_bub_ms target( p.xy(), player.z() );
+                clear = target == player || ( native_peek ? native_tile_visible( you, here, target ) :
+                                              here.sees( player, target, -1 ) );
+            }
         }
         const auto known = clear ? knowledge::visible : knowledge::remembered;
         // Obstruction can change without a terrain edit or camera movement.
@@ -3142,6 +3438,10 @@ void apply_overhead_occlusion( scene_snapshot &scene, const avatar &you, const m
         } else {
             ++scene.remembered;
         }
+    }
+    if( audit_checked ) {
+        DebugLog( D_INFO, D_MAIN ) << "fp3d: OVERHEAD_LOS audit: "
+                                   << audit_mismatch << '/' << audit_checked;
     }
 }
 }

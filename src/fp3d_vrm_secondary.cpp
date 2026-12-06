@@ -34,6 +34,29 @@ float dot( const vec3 &a, const vec3 &b )
     return std::inner_product( a.begin(), a.end(), b.begin(), 0.f );
 }
 
+vec3 limited_vector( const vec3 &v, float maximum )
+{
+    const float length_squared = dot( v, v );
+    if( !std::isfinite( length_squared ) ) {
+        return {};
+    }
+    return length_squared > maximum * maximum ? scaled( v, maximum / std::sqrt( length_squared ) ) : v;
+}
+
+vec3 accumulate_travel( vec3 pending, const vec3 &delta )
+{
+    const float distance = std::hypot( delta[0], delta[2] );
+    if( distance > 1e-5f ) {
+        const auto direction = scaled( delta, 1.f / distance );
+        const float opposing = std::min( dot( pending, direction ), 0.f );
+        // An unconsumed tile step is not physical momentum. Drop only the
+        // component which would pull forward once the avatar reverses.
+        pending = subtract( pending, scaled( direction, opposing ) );
+        pending = limited_vector( add( pending, delta ), .10f );
+    }
+    return pending;
+}
+
 vec3 cross( const vec3 &a, const vec3 &b )
 {
     return { a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0] };
@@ -213,6 +236,7 @@ void secondary_motion::reset()
     }
     previous_tick_.reset();
     previous_tile_.reset();
+    previous_position_.reset();
     pending_translation_ = {};
     pending_heading_ = 0.f;
     accumulator_ = 0.f;
@@ -285,7 +309,7 @@ void secondary_motion::constrain( instance &avatar, const constraint &binding )
 
 void secondary_motion::simulate( instance &avatar, spring_state &state, const bool advance,
                                  const vec3 &translation, const float yaw_change, const vec4 &world_to_model,
-                                 const vec3 &wind )
+                                 const vec3 &wind, bool publish )
 {
     const auto &resource = *avatar.resource();
     const auto &joint = state.joint;
@@ -311,25 +335,48 @@ void secondary_motion::simulate( instance &avatar, spring_state &state, const bo
     if( !state.seeded ) {
         state.current = inverse_center ? transform_point( *inverse_center, rest ) : rest;
         state.previous = state.current;
+        state.presented_delta = identity_rotation;
         state.seeded = true;
     }
     if( advance && !inverse_center ) {
         const float angle = yaw_change * radians * .5f;
         const vec4 spin{ 0.f, std::sin( angle ), 0.f, std::cos( angle ) };
-        state.current = rotate_vector( spin, add( state.current, translation ) );
-        state.previous = rotate_vector( spin, add( state.previous, translation ) );
+        // Shift both samples by the same amount so rebasing the avatar does
+        // not manufacture a Verlet velocity. Short strands must not receive
+        // the same kick as a long hem when a full map tile is traversed.
+        const auto rotated = rotate_vector( spin, state.current );
+        const auto follow = limited_vector( add( subtract( rotated, state.current ),
+                                             scaled( translation, -.22f ) ), length * .20f );
+        state.current = add( state.current, follow );
+        state.previous = add( state.previous, follow );
     }
     const auto current = inverse_center ? transform_point( center, state.current ) : state.current;
     const auto previous = inverse_center ? transform_point( center, state.previous ) : state.previous;
     vec3 next = current;
     if( advance ) {
-        const auto inertial = scaled( subtract( current, previous ), 1.f - joint.drag );
-        const auto stiff = scaled( direction, fixed_step * std::min( joint.stiffness, 100.f ) );
+        const auto inertial = limited_vector( scaled( subtract( current, previous ),
+                                              std::clamp( 1.f - joint.drag, 0.f, .90f ) ), .24f * length );
+        const auto stiff = scaled( direction, std::clamp( fixed_step * joint.stiffness, 0.f, .45f * length ) );
         const auto gravity = scaled( rotate_vector( world_to_model, joint.gravity_direction ),
                                      fixed_step * std::min( joint.gravity_power, 100.f ) );
-        next = add( current, add( inertial, add( stiff, add( gravity, wind ) ) ) );
+        const auto external = limited_vector( add( gravity, wind ), .12f * length );
+        next = add( current, add( inertial, add( stiff, external ) ) );
     }
     next = place_tail( root, next, length, direction );
+    // Recovery from a sudden parent-pose change must not cross the joint
+    // into an antiparallel pose. Collision resolution still takes priority.
+    constexpr float minimum_rest_dot = .5f; // Limit free swing to 60 degrees.
+    const auto next_direction = scaled( subtract( next, root ), 1.f / length );
+    const float projected = dot( next_direction, direction );
+    if( projected < minimum_rest_dot ) {
+        const auto tangent = subtract( next_direction, scaled( direction, projected ) );
+        const float tangent_squared = dot( tangent, tangent );
+        const auto lateral = tangent_squared > 1e-10f ? scaled( tangent, 1.f / std::sqrt( tangent_squared ) ) :
+                             perpendicular( direction );
+        next = add( root, scaled( add( scaled( direction, minimum_rest_dot ),
+                                      scaled( lateral, std::sqrt( 1.f - minimum_rest_dot * minimum_rest_dot ) ) ),
+                                  length ) );
+    }
     if( advance ) {
         const float hit_radius = joint.hit_radius * radius_scale( base );
         for( const auto index : chain.colliders ) {
@@ -353,17 +400,43 @@ void secondary_motion::simulate( instance &avatar, spring_state &state, const bo
                 next = place_tail( root, add( closest, scaled( away, radius ) ), length, direction );
             }
         }
-        state.previous = state.current;
-        state.current = inverse_center ? transform_point( *inverse_center, next ) : next;
     }
-    const auto difference = subtract( next, rest );
-    max_displacement_ = std::max( max_displacement_, std::sqrt( dot( difference, difference ) ) );
     const auto aim = unit_vector( transform_point( *inverse_base, next ) );
     // Solve in the node's scaled local axes. Rotation stays independent of length.
     const vec3 from_scaled{ state.rest_tail[0] * local.scale[0], state.rest_tail[1] * local.scale[1],
                            state.rest_tail[2] * local.scale[2] };
     const vec3 aim_scaled{ aim[0] * local.scale[0], aim[1] * local.scale[1], aim[2] * local.scale[2] };
-    const auto rotation = shortest_arc( unit_vector( from_scaled ), unit_vector( aim_scaled ) );
+    auto rotation = shortest_arc( unit_vector( from_scaled ), unit_vector( aim_scaled ) );
+    const float cosine = std::clamp( std::abs( std::inner_product( state.presented_delta.begin(),
+                                   state.presented_delta.end(), rotation.begin(), 0.f ) ), 0.f, 1.f );
+    // A tail can jump across the joint when moving colliders or the animated
+    // parent push it to the opposite side of the swing cone. Bound only these
+    // exceptional corrections, relative to the last visible pose, even when
+    // multiple fixed steps are needed for this frame.
+    constexpr float max_half_angle = 15.f * radians;
+    constexpr float minimum_cosine = .965925826f;
+    const bool bound = cosine < minimum_cosine && std::all_of( local.scale.begin(),
+                       local.scale.end(), []( float value ) { return std::abs( value ) > 1e-8f; } );
+    if( bound ) {
+        rotation = interpolate_rotation( state.presented_delta, rotation,
+                                         max_half_angle / std::acos( cosine ) );
+        const auto bounded = rotate_vector( rotation, from_scaled );
+        next = transform_point( base, { bounded[0] / local.scale[0],
+                                       bounded[1] / local.scale[1],
+                                       bounded[2] / local.scale[2] } );
+    }
+    // Feed the bounded tail back to Verlet. In a render-only frame carry
+    // both samples together rather than treating a correction as velocity.
+    if( advance || bound ) {
+        const auto sample = inverse_center ? transform_point( *inverse_center, next ) : next;
+        state.previous = advance ? state.current : add( state.previous, subtract( sample, state.current ) );
+        state.current = sample;
+    }
+    if( publish ) {
+        state.presented_delta = rotation;
+    }
+    const auto difference = subtract( next, rest );
+    max_displacement_ = std::max( max_displacement_, std::sqrt( dot( difference, difference ) ) );
     local.rotation = normalized_rotation( compose_rotation( local.rotation, rotation ) );
     invalidate( joint.node );
 }
@@ -375,7 +448,10 @@ void secondary_motion::apply( instance &avatar, const std::uint64_t now, const s
     }
     const auto elapsed = previous_tick_ && now >= *previous_tick_ ? now - *previous_tick_ : 0;
     const bool physics_enabled = view.springs_enabled && view.physics_quality > 0;
-    if( elapsed > 250 || ( previous_tick_ && previous_tile_.has_value() != view.tile.has_value() ) ||
+    const auto position = view.planar_position && std::isfinite( ( *view.planar_position )[0] ) &&
+                          std::isfinite( ( *view.planar_position )[1] ) ? view.planar_position : std::nullopt;
+    if( elapsed > 250 || ( previous_tick_ && ( previous_tile_.has_value() != view.tile.has_value() ||
+                              previous_position_.has_value() != position.has_value() ) ) ||
         !physics_enabled || view.relocated ) {
         reset();
     }
@@ -384,15 +460,32 @@ void secondary_motion::apply( instance &avatar, const std::uint64_t now, const s
         const auto dy = static_cast<std::int64_t>( ( *view.tile )[1] ) - ( *previous_tile_ )[1];
         if( ( *view.tile )[2] != ( *previous_tile_ )[2] || std::abs( dx ) > 1 || std::abs( dy ) > 1 ) {
             reset();
-        } else {
-            pending_translation_[0] = std::clamp( pending_translation_[0] + static_cast<float>( dx ), -1.5f, 1.5f );
-            pending_translation_[2] = std::clamp( pending_translation_[2] + static_cast<float>( dy ), -1.5f, 1.5f );
-            pending_heading_ = std::remainder( pending_heading_ + view.heading - previous_heading_, 360.f );
+        } else if( !position ) {
+            pending_translation_ = accumulate_travel( pending_translation_,
+                                   { static_cast<float>( dx ), 0.f, static_cast<float>( dy ) } );
         }
+    }
+    if( previous_position_ && position ) {
+        const double east = ( *position )[0] - ( *previous_position_ )[0];
+        const double south = ( *position )[1] - ( *previous_position_ )[1];
+        if( std::hypot( east, south ) > 1.5 ) {
+            reset();
+        } else {
+            pending_translation_ = accumulate_travel( pending_translation_,
+                                   { static_cast<float>( east ), 0.f, static_cast<float>( south ) } );
+        }
+    }
+    if( previous_tick_ && view.tile && std::isfinite( view.heading ) && std::isfinite( previous_heading_ ) ) {
+        const float turn = std::remainder( view.heading - previous_heading_, 360.f );
+        if( turn * pending_heading_ < 0.f ) {
+            pending_heading_ = 0.f;
+        }
+        pending_heading_ = std::clamp( pending_heading_ + turn, -25.f, 25.f );
     }
     const bool active = previous_tick_.has_value() && physics_enabled;
     previous_tick_ = now;
     previous_tile_ = view.tile;
+    previous_position_ = position;
     previous_heading_ = view.heading;
     for( auto &entry : rotations_ ) {
         entry.rotation = avatar.pose()[entry.node].rotation;
@@ -411,18 +504,23 @@ void secondary_motion::apply( instance &avatar, const std::uint64_t now, const s
     accumulator_ -= steps * fixed_step;
     const float angle = view.heading * radians * .5f;
     const vec4 world_to_model{ 0.f, std::sin( angle ), 0.f, std::cos( angle ) };
-    const auto wind = scaled( rotate_vector( world_to_model, view.wind ), fixed_step * .12f );
+    const auto scene_direction_to_vrm = [&]( const vec3 &direction ) {
+        const auto local = rotate_vector( world_to_model, direction );
+        // skin_palette turns VRM1 forward (+Z) toward scene north (-Z).
+        // Undo that 180-degree turn as well as the current avatar heading.
+        return vec3{ -local[0], local[1], -local[2] };
+    };
+    const auto wind = scaled( scene_direction_to_vrm( view.wind ), fixed_step * .12f );
     for( auto &state : springs_ ) {
         state.base_rotation = avatar.pose()[state.joint.node].rotation;
     }
     for( unsigned step = 0; step < std::max( 1u, steps ); ++step ) {
         const bool advance = steps > 0;
-        // Single-grid movement is distributed over several fixed steps to keep short strands stable.
-        const float displacement = std::hypot( pending_translation_[0], pending_translation_[2] );
-        const auto shift = advance && displacement > 0.f ? scaled( pending_translation_,
-                           std::min( .15f / displacement, 1.f ) ) : vec3{};
-        const auto local_shift = rotate_vector( world_to_model, shift );
-        const auto spin = advance ? std::clamp( pending_heading_, -15.f, 15.f ) : 0.f;
+        // Ease input out of the movement buffer on the physics clock; a tile
+        // edge or a burst of render frames cannot inject a full step at once.
+        const auto shift = advance ? limited_vector( scaled( pending_translation_, .45f ), .035f ) : vec3{};
+        const auto local_shift = scene_direction_to_vrm( shift );
+        const auto spin = advance ? std::clamp( pending_heading_ * .25f, -5.f, 5.f ) : 0.f;
         pending_translation_ = subtract( pending_translation_, shift );
         pending_heading_ -= spin;
         max_displacement_ = 0.f;
@@ -432,7 +530,8 @@ void secondary_motion::apply( instance &avatar, const std::uint64_t now, const s
                 avatar.local_transform( state.joint.node ).rotation = state.base_rotation;
                 invalidate( state.joint.node );
             }
-            simulate( avatar, state, advance, local_shift, spin, world_to_model, wind );
+            simulate( avatar, state, advance, local_shift, spin, world_to_model, wind,
+                      step + 1 == std::max( 1u, steps ) );
         }
     }
 }

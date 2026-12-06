@@ -27,6 +27,7 @@ class secondary_motion
             vec4 base_rotation{};
             vec3 current{};
             vec3 previous{};
+            vec4 presented_delta{ 0.f, 0.f, 0.f, 1.f };
             bool seeded = false;
         };
 
@@ -39,7 +40,7 @@ class secondary_motion
         void invalidate( std::uint32_t node );
         void constrain( instance &avatar, const constraint &binding );
         void simulate( instance &avatar, spring_state &state, bool advance, const vec3 &translation,
-                       float yaw_change, const vec4 &world_to_model, const vec3 &wind );
+                       float yaw_change, const vec4 &world_to_model, const vec3 &wind, bool publish );
 
         matrix4 orientation_{};
         std::vector<std::vector<std::uint32_t>> children_;
@@ -51,6 +52,7 @@ class secondary_motion
         std::vector<spring_state> springs_;
         std::optional<std::uint64_t> previous_tick_;
         std::optional<std::array<int, 3>> previous_tile_;
+        std::optional<std::array<double, 2>> previous_position_;
         vec3 pending_translation_{};
         float previous_heading_ = 0.f;
         float pending_heading_ = 0.f;

@@ -492,7 +492,8 @@ class cata_tiles
 #endif
 
         /** Minimap functionality */
-        void draw_minimap( const point &dest, const tripoint_bub_ms &center, int width, int height );
+        void draw_minimap( const point &dest, const tripoint_bub_ms &center, int width, int height,
+                           SDL_Texture *output = nullptr );
 
 
         /** Draw a live paper-doll using the currently loaded player sprite and appearance overlays. */

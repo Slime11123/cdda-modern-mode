@@ -170,7 +170,7 @@ std::shared_ptr<const model> load_pmx_model( const model_catalog &catalog, const
                  static_cast<unsigned>( parsed.bones ), static_cast<unsigned>( parsed.morphs ),
                  static_cast<unsigned>( result.textures.size() ), static_cast<unsigned>( substituted ), max_edge );
     SDL_LogInfo( SDL_LOG_CATEGORY_RENDER, "fp3d: PMX texture disk cache %u/%u hit", cache_hits,
-                 static_cast<unsigned>( result.textures.size() ) );
+                 static_cast<unsigned>( companions.size() ) );
     SDL_LogInfo( SDL_LOG_CATEGORY_RENDER, "fp3d: PMX CPU model prepared (ms=%.3f)",
                  std::chrono::duration<double, std::milli>(
                      std::chrono::steady_clock::now() - load_start ).count() );

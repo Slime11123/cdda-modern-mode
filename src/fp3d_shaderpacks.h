@@ -106,6 +106,7 @@ struct iris_compile_state {
     bool dh_variant = false;
     std::string dh_fallback;
     std::vector<std::string> unavailable_optional_features{};
+    bool verified_opaque_camera_coverage = false;
 };
 void set_iris_gpu_device( SDL_GPUDevice *device );
 const iris_compile_state &poll_iris_compilation();
@@ -120,7 +121,9 @@ iris_load_progress loading_progress();
 std::string loading_label( const iris_load_progress &progress );
 void fail_iris_load( const std::string &error );
 bool iris_gpu_frame_active();
-void report_dh_frame( std::uint64_t revision, const std::array<unsigned, 3> &draws );
+void report_dh_frame( std::uint64_t revision, const std::array<unsigned, 3> &draws,
+                      bool depth_recorded, bool depth_sampled );
+void request_ordinary_iris_after_dh_failure( std::uint64_t revision, std::string_view error );
 void report_iris_gpu_frame( std::uint64_t revision, bool used_iris, std::string_view error = {} );
 void stop_iris_compilation();
 bool choose( const std::string &id );

@@ -1,6 +1,8 @@
 #pragma once
 
 #if defined(TILES) && defined(ENABLE_FP3D)
+#include <algorithm>
+
 #include "imgui/imgui.h"
 
 // Modern Mode yellow/black palette, shared by every modern (ImGui) panel.
@@ -22,6 +24,22 @@ inline constexpr ImU32 muted = IM_COL32( 0x9F, 0xA6, 0xAD, 255 ); // 次要文�
 inline constexpr ImU32 normal = IM_COL32( 0x69, 0xB9, 0xAB, 255 ); // 有效状态 #69B9AB
 inline constexpr ImU32 warning = IM_COL32( 0xE0, 0xA2, 0x4A, 255 );
 inline constexpr ImU32 danger = IM_COL32( 0xE9, 0x6A, 0x62, 255 ); // 危险提示 #E96A62
+
+struct carry_progress {
+    float fill;
+    ImU32 tint;
+};
+
+inline constexpr carry_progress carried_weight( double carried_kg, double capacity_kg )
+{
+    if( capacity_kg <= 0 ) {
+        return { carried_kg > 0 ? 1.f : 0.f, carried_kg > 0 ? danger : muted };
+    }
+    return {
+        static_cast<float>( std::clamp( carried_kg / capacity_kg, 0.0, 1.0 ) ),
+        carried_kg > capacity_kg ? danger : carried_kg >= capacity_kg * .8 ? warning : normal
+    };
+}
 
 inline ImVec4 color( ImU32 value )
 {

@@ -1,4 +1,8 @@
 #include <algorithm>
+#include <chrono>
+#include <cstdlib>
+#include <cstdint>
+#include <fstream>
 #include <memory>
 #include <string>
 #include <vector>
@@ -9,6 +13,7 @@
 #include "coordinates.h"
 #include "field_type.h"
 #include "game.h"
+#include "line.h"
 #include "map.h"
 #include "map_helpers.h"
 #include "map_iterator.h"
@@ -646,4 +651,67 @@ TEST_CASE( "map_route_mon_around_danger", "[map][pathfinding]" )
         }
     }
     clear_map();
+}
+
+TEST_CASE( "monster_pathfinding_many_detours_profile", "[.monster_route_profile]" )
+{
+    map &here = setup_map_without_obstacles();
+    const tripoint_bub_ms center( 65, 65, 0 );
+    const auto first = center + tripoint_rel_ms( -12, -4, 0 );
+    const monster &hunter = spawn_test_monster( "mon_mi_go", first );
+    for( int y = -9; y <= 9; ++y ) {
+        here.ter_set( center + tripoint_rel_ms( -4, y, 0 ), ter_str_id( "t_wall_metal" ) );
+    }
+    for( int y = -13; y <= 4; ++y ) {
+        here.ter_set( center + tripoint_rel_ms( 4, y, 0 ), ter_str_id( "t_wall_metal" ) );
+    }
+    clear_map_caches( here );
+    auto settings = hunter.get_pathfinding_settings();
+    settings.max_dist = 100;
+    settings.max_length = 600;
+    const auto avoid = hunter.get_path_avoid();
+    const char *report = std::getenv( "CDDA_ROUTE_REPORT" );
+    REQUIRE( report );
+    std::ofstream output( report );
+    REQUIRE( output.good() );
+    int detours = 0;
+    std::uint64_t queries = 0;
+    for( int x = -14; x <= -7; ++x ) {
+        for( int y = -4; y < 4; ++y ) {
+            const auto source = center + tripoint_rel_ms( x, y, 0 );
+            for( int offset : { -3, -1, 1, 3 } ) {
+                const auto target = center + tripoint_rel_ms( 10, offset, 0 );
+                const auto path = here.route( source, pathfinding_target::point( target ), settings,
+                [&]( const tripoint_bub_ms &p ) {
+                    ++queries;
+                    return avoid( p );
+                } );
+                REQUIRE_FALSE( path.empty() );
+                CHECK( path.back() == target );
+                detours += path.size() > static_cast<std::size_t>( rl_dist( source, target ) );
+                for( const tripoint_bub_ms &point : path ) {
+                    output << point.to_string();
+                }
+                output << '\n';
+            }
+        }
+    }
+    CHECK( detours >= 224 );
+    WARN( "avoid_calls=" << queries << ", detours=" << detours );
+    for( int sample = 0; sample < 9; ++sample ) {
+        std::size_t steps = 0;
+        const auto start = std::chrono::steady_clock::now();
+        for( int x = -14; x <= -7; ++x ) {
+            for( int y = -4; y < 4; ++y ) {
+                const auto source = center + tripoint_rel_ms( x, y, 0 );
+                for( int offset : { -3, -1, 1, 3 } ) {
+                    const auto target = center + tripoint_rel_ms( 10, offset, 0 );
+                    steps += here.route( source, pathfinding_target::point( target ), settings, avoid ).size();
+                }
+            }
+        }
+        const double elapsed = std::chrono::duration<double, std::milli>(
+                                   std::chrono::steady_clock::now() - start ).count();
+        WARN( "route_batch_ms=" << elapsed << ", steps=" << steps );
+    }
 }

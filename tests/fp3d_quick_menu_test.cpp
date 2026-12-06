@@ -2,6 +2,7 @@
 #if defined(TILES) && defined(ENABLE_FP3D)
 #include <cmath>
 #include <limits>
+#include <string_view>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -34,6 +35,25 @@ TEST_CASE( "fp3d_wheel_hit_regions_match_clockwise_screen_directions", "[fp3d][w
     CHECK( fp3d_quick_menu::sector_at( 0, 0, 0, 120 ) == -1 );
     CHECK( fp3d_quick_menu::sector_at( 0, -100, 120, 40 ) == -1 );
     CHECK( fp3d_quick_menu::sector_at( std::numeric_limits<float>::quiet_NaN(), 0, 40, 120 ) == -1 );
+}
+
+TEST_CASE( "The ninth wheel sector is present only for 3D character actions", "[fp3d][wheel]" )
+{
+    const auto basic = fp3d_quick_menu::entries( false );
+    const auto character = fp3d_quick_menu::entries( true );
+    REQUIRE( basic.size() == 8 );
+    REQUIRE( character.size() == 9 );
+    REQUIRE( character.back().command );
+    CHECK( std::string_view( character.back().command ) == "FP3D_CHARACTER_ACTIONS" );
+    for( int i = 0; i < 9; ++i ) {
+        const float angle = ( -90.f + i * 40.f ) * .01745329252f;
+        CHECK( fp3d_quick_menu::sector_at( 100.f * std::cos( angle ), 100.f * std::sin( angle ),
+                                          40.f, 120.f, 9 ) == i );
+        if( i < 8 ) {
+            CHECK( character[i].action == basic[i].action );
+            CHECK( character[i].command == basic[i].command );
+        }
+    }
 }
 
 TEST_CASE( "fp3d_wheel_choices_are_native_dispatchable_and_read_only", "[fp3d][wheel]" )

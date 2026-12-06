@@ -77,6 +77,9 @@ struct shader_settings {
 
 pack_text load_pack_text( const std::filesystem::path &path, const pack_inventory &inventory );
 expanded_shader expand_includes( const pack_text &pack, const std::string &entry );
+bool preserve_native_dh_vertex_positions( std::string &source );
+bool use_native_dh_coverage( std::string &source );
+bool align_native_dh_water_edges( std::string &source );
 
 struct pack_source {
     std::filesystem::path path;
@@ -99,6 +102,8 @@ pack_source prepare_pack_source( const std::filesystem::path &path );
 shader_settings inspect_shader_settings( const pack_text &pack, const pack_properties &properties );
 std::string shader_setting_label( const pack_properties &properties, std::string_view language,
                                   const std::string &key, const std::string &fallback );
+// UI-only: do not modify the pack archive, preset values or compilation inputs.
+bool shader_menu_item_hidden( const pack_source &pack, std::string_view item );
 // Apply to a fresh pack source so declaration offsets refer to the original GLSL.
 void configure_pack_source( pack_source &pack, shader_configuration configuration );
 

@@ -36,6 +36,7 @@
 #include "messages.h"
 #include "monfaction.h"
 #include "mongroup.h"
+#include "monster_ai_profile.h"
 #include "monster_oracle.h"
 #include "mtype.h"
 #include "npc.h"
@@ -309,11 +310,10 @@ bool monster::can_move_to( const tripoint_bub_ms &p ) const
     return can_reach_to( p ) && will_move_to( p );
 }
 
-float monster::rate_target( Creature &c, float best, bool smart ) const
+static float rate_monster_target( const monster &observer, const map &here, Creature &c,
+                                  float best, bool smart, bool known_visible )
 {
-    const map &here = get_map();
-
-    const FastDistanceApproximation d = rl_dist_fast( pos_bub( here ), c.pos_bub( here ) );
+    const FastDistanceApproximation d = rl_dist_fast( observer.pos_bub( here ), c.pos_bub( here ) );
     if( d <= 0 ) {
         return FLT_MAX;
     }
@@ -323,7 +323,7 @@ float monster::rate_target( Creature &c, float best, bool smart ) const
         return FLT_MAX;
     }
 
-    if( !sees( here, c ) ) {
+    if( !known_visible && !observer.sees( here, c ) ) {
         return FLT_MAX;
     }
 
@@ -334,7 +334,7 @@ float monster::rate_target( Creature &c, float best, bool smart ) const
     float power = c.power_rating();
     monster *mon = dynamic_cast< monster * >( &c );
     // Their attitude to us and not ours to them, so that bobcats won't get gunned down
-    if( mon != nullptr && mon->attitude_to( *this ) == Attitude::HOSTILE ) {
+    if( mon != nullptr && mon->attitude_to( observer ) == Creature::Attitude::HOSTILE ) {
         power += 2;
     }
 
@@ -343,6 +343,11 @@ float monster::rate_target( Creature &c, float best, bool smart ) const
     }
 
     return FLT_MAX;
+}
+
+float monster::rate_target( Creature &c, float best, bool smart ) const
+{
+    return rate_monster_target( *this, get_map(), c, best, smart, false );
 }
 
 struct monster_plan {
@@ -476,6 +481,7 @@ bool monster::mating_angry() const
 
 void monster::plan()
 {
+    monster_ai_profile::scope target_scan( &monster_ai_profile::statistics::targets );
     monster_plan mon_plan( *this );
 
     map &here = get_map();
@@ -485,7 +491,9 @@ void monster::plan()
     // If we can see the player, move toward them or flee.
     if( friendly == 0 && seen_levels.test( player_character.posz() + OVERMAP_DEPTH ) &&
         sees( here, player_character ) ) {
-        mon_plan.dist = rate_target( player_character, mon_plan.dist, mon_plan.smart_planning );
+        // The same observer and target just passed the full visibility check.
+        mon_plan.dist = rate_monster_target( *this, here, player_character, mon_plan.dist,
+                                           mon_plan.smart_planning, true );
         mon_plan.fleeing = mon_plan.fleeing || is_fleeing( player_character );
         mon_plan.target = &player_character;
         if( !mon_plan.fleeing && anger <= 20 ) {
@@ -670,6 +678,8 @@ void monster::plan()
             }
         } );
     }
+
+    target_scan.stop();
 
     // Operating monster keep you safe while they operate, how nice....
     if( type->has_special_attack( "OPERATE" ) ) {
@@ -1047,11 +1057,15 @@ void monster::move()
                 ( path.empty() || rl_dist( pos_bub(), path.front() ) >= 2 || path.back() != local_dest ) ) {
                 // We need a new path
                 if( can_pathfind() ) {
-                    path = here.route( *this, pathfinding_target::point( local_dest ) );
+                    {
+                        monster_ai_profile::scope route_time( &monster_ai_profile::statistics::route );
+                        path = here.route( *this, pathfinding_target::point( local_dest ) );
+                    }
                     if( path.empty() ) {
                         increment_pathfinding_cd();
                     }
                 } else {
+                    monster_ai_profile::scope route_time( &monster_ai_profile::statistics::straight_fallback );
                     path = here.straight_route( pos_bub(), local_dest );
                     if( !path.empty() ) {
                         if( std::any_of( path.begin(), path.end(), get_path_avoid() ) ) {

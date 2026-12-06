@@ -261,7 +261,26 @@ std::string shader_setting_label( const pack_properties &properties, std::string
         }
         result += utf32_to_utf8( !unit || ( unit >= 0xd800 && unit <= 0xdfff ) ? 0xfffd : unit );
     }
-    return result;
+    // Minecraft formats labels with section-sign codes; ImGui uses plain UTF-8.
+    // Remove known formatting codes without stripping a literal section sign.
+    const auto plain_text = []( const std::string &input ) {
+        std::string output;
+        output.reserve( input.size() );
+        static constexpr std::string_view codes = "0123456789abcdefklmnorx";
+        for( size_t i = 0; i < input.size(); ) {
+            if( i + 2 < input.size() &&
+                static_cast<unsigned char>( input[i] ) == 0xc2 &&
+                static_cast<unsigned char>( input[i + 1] ) == 0xa7 &&
+                codes.find( static_cast<char>( std::tolower(
+                                static_cast<unsigned char>( input[i + 2] ) ) ) ) != codes.npos ) {
+                i += 3;
+            } else {
+                output += input[i++];
+            }
+        }
+        return output;
+    };
+    return plain_text( result );
 }
 
 shader_settings inspect_shader_settings( const pack_text &pack, const pack_properties &properties )
@@ -445,6 +464,30 @@ void configure_pack_source( pack_source &pack, shader_configuration configuratio
     }
 }
 
+bool shader_menu_item_hidden( const pack_source &pack, std::string_view item )
+{
+    // The exact Photon menu signature also works for a renamed ZIP or extracted pack.
+    const auto photonics_page = pack.properties.screens.find( "photonics" );
+    if( photonics_page == pack.properties.screens.end() ||
+        std::find( photonics_page->second.begin(), photonics_page->second.end(),
+                   "PHOTONICS_ENABLED" ) == photonics_page->second.end() ||
+        !pack.properties.screens.count( "light_nether" ) ||
+        !pack.properties.screens.count( "light_end" ) ) {
+        return false;
+    }
+    // CDDA runs the Overworld-compatible route and has no Photonics mod,
+    // Nether portal surface or Minecraft enchantment overlay.
+    constexpr std::string_view hidden[] = {
+        "[light_nether]", "[nether_color]", "[light_end]", "[end_light_color]", "[end_ambient_color]",
+        "NETHER_FOG_INTENSITY", "LPV_VL_INTENSITY_NETHER", "LPV_VL_INTENSITY_END",
+        "END_GLOW", "END_SUN_EFFECT", "FANCY_NETHER_PORTAL", "ENCHANTMENT_GLINT_BRIGHTNESS",
+        "[photonics]", "[photonics_sharp]", "[photonics_restir]"
+    };
+    return item.substr( 0, 7 ) == "NETHER_" || item.substr( 0, 4 ) == "END_" ||
+           item.substr( 0, 10 ) == "PHOTONICS_" ||
+           std::find( std::begin( hidden ), std::end( hidden ), item ) != std::end( hidden );
+}
+
 pack_inventory inspect_pack( const std::filesystem::path &path )
 {
     std::error_code error;
@@ -583,6 +626,65 @@ bool read_pack_asset( const pack_source &pack, const std::string &name, std::str
     data.resize( size );
     std::ifstream input( file, std::ios::binary );
     return static_cast<bool>( input.read( data.data(), data.size() ) );
+}
+
+bool preserve_native_dh_vertex_positions( std::string &source )
+{
+    // Photon's Minecraft grid snap can flip a CDDA half-tile edge between
+    // two positions. Apply this before selecting or invoking a compiler.
+    static const std::regex grid(
+        R"glsl(\bvec3\s+camera_offset\s*=\s*fract\(\s*cameraPosition\s*\)\s*;\s*)glsl"
+        R"glsl(vec3\s+pos\s*=\s*gl_Vertex\s*\.\s*xyz\s*;\s*)glsl"
+        R"glsl((pos\s*=\s*floor\(\s*pos\s*\+\s*camera_offset\s*\+\s*0?\.50*\s*\)\s*-\s*camera_offset\s*;)\s*)glsl"
+        R"glsl(pos\s*=\s*transform\(\s*gl_ModelViewMatrix\s*,\s*pos\s*\)\s*;\s*)glsl"
+        R"glsl(scene_pos\s*=\s*transform\(\s*gbufferModelViewInverse\s*,\s*pos\s*\)\s*;\s*)glsl"
+        R"glsl(vec4\s+clip_pos\s*=\s*dhProjection\s*\*\s*vec4\(\s*pos\s*,\s*1\.0\s*\)\s*;)glsl" );
+    std::smatch match;
+    if( !std::regex_search( source, match, grid ) ) {
+        return false;
+    }
+    source.erase( match.position( 1 ), match.length( 1 ) );
+    return true;
+}
+
+bool use_native_dh_coverage( std::string &source )
+{
+    // The host clips DH meshes at the loaded map boundary. Photon's additional
+    // radial overdraw fade would discard valid tiles outside that rectangle.
+    static const std::regex fade(
+        R"glsl(\bfloat\s+dh_fade_start_distance\s*=\s*max0\(\s*far\s*-\s*DH_OVERDRAW_DISTANCE\s*-\s*DH_OVERDRAW_FADE_LENGTH\s*\)\s*;\s*)glsl"
+        R"glsl(float\s+dh_fade_end_distance\s*=\s*max0\(\s*far\s*-\s*DH_OVERDRAW_DISTANCE\s*\)\s*;\s*)glsl"
+        R"glsl(float\s+view_distance\s*=\s*length\(\s*scene_pos\s*\)\s*;\s*)glsl"
+        R"glsl(float\s+dither\s*=\s*interleaved_gradient_noise\(\s*gl_FragCoord\.xy\s*,\s*frameCounter\s*\)\s*;\s*)glsl"
+        R"glsl(float\s+fade\s*=\s*smoothstep\(\s*dh_fade_start_distance\s*,\s*dh_fade_end_distance\s*,\s*view_distance\s*\)\s*;\s*)glsl"
+        R"glsl((if\s*\(\s*dither\s*>\s*fade\s*\)\s*\{\s*discard\s*;\s*return\s*;\s*\}))glsl" );
+    std::smatch match;
+    if( !std::regex_search( source, match, fade ) ) {
+        return false;
+    }
+    source.erase( match.position( 1 ), match.length( 1 ) );
+    return true;
+}
+
+bool align_native_dh_water_edges( std::string &source )
+{
+    // Photon considers a camera-centered distance, while CDDA's near water
+    // ends at the edges of the loaded tiles. Match the flat DH plane there.
+    static const std::regex fade(
+        R"glsl(\bfloat\s+get_water_displacement\(\s*vec3\s+world_pos\s*,\s*float\s+skylight\s*\)\s*\{[^}]*)glsl"
+        R"glsl((float\s+fade\s*=\s*cubic_length\(\s*world_pos\.xz\s*-\s*cameraPosition\.xz\s*\)\s*/\s*far\s*;\s*)glsl"
+        R"glsl(wave\s*\*=\s*exp2\(\s*-8\.0\s*\*\s*cube\(\s*fade\s*\)\s*\)\s*;))glsl" );
+    std::smatch match;
+    if( !std::regex_search( source, match, fade ) ) {
+        return false;
+    }
+    const size_t function_start = match.position();
+    source.replace( match.position( 1 ), match.length( 1 ),
+                    R"glsl(vec2 edge_distance = min(world_pos.xz - cata_iris_near_water_bounds.xy,
+                             cata_iris_near_water_bounds.zw - world_pos.xz);
+    wave *= smoothstep(0.0, 8.0, min(edge_distance.x, edge_distance.y));)glsl" );
+    source.insert( function_start, "uniform vec4 cata_iris_near_water_bounds;\n" );
+    return true;
 }
 
 expanded_shader expand_includes( const pack_text &pack, const std::string &entry )

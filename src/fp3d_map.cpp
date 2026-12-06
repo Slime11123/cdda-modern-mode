@@ -1,3 +1,4 @@
+#include "fp3d_ui_language.h"
 #include "fp3d_map.h"
 #if defined(TILES) && defined(ENABLE_FP3D)
 #include <algorithm>
@@ -20,18 +21,18 @@ namespace
 {
 struct marker_palette_entry {
     const char *code;
-    const char *name;
+    const char *( *name )();
     marker_tint tint;
 };
 constexpr std::array<marker_palette_entry, marker_palette_size> colors = {{
-        { "", "金色", { 255, 220, 80 } },
-        { "r", "红色", { 244, 103, 92 } },
-        { "g", "绿色", { 120, 220, 126 } },
-        { "b", "蓝色", { 121, 177, 244 } },
-        { "C", "青色", { 92, 221, 212 } },
-        { "P", "粉色", { 246, 150, 205 } },
-        { "W", "白色", { 245, 242, 223 } },
-        { "br", "棕色", { 200, 145, 90 } }
+        { "", []() { return fp3d_ui::text( "Gold", "金色" ); }, { 255, 220, 80 } },
+        { "r", []() { return fp3d_ui::text( "Red", "红色" ); }, { 244, 103, 92 } },
+        { "g", []() { return fp3d_ui::text( "Green", "绿色" ); }, { 120, 220, 126 } },
+        { "b", []() { return fp3d_ui::text( "Blue", "蓝色" ); }, { 121, 177, 244 } },
+        { "C", []() { return fp3d_ui::text( "Cyan", "青色" ); }, { 92, 221, 212 } },
+        { "P", []() { return fp3d_ui::text( "Pink", "粉色" ); }, { 246, 150, 205 } },
+        { "W", []() { return fp3d_ui::text( "White", "白色" ); }, { 245, 242, 223 } },
+        { "br", []() { return fp3d_ui::text( "Brown", "棕色" ); }, { 200, 145, 90 } }
     }
 };
 struct cached_marker_list {
@@ -50,7 +51,7 @@ cached_marker_list &marker_cache()
 }
 const char *marker_color_name( int index )
 {
-    return colors[std::clamp( index, 0, marker_palette_size - 1 )].name;
+    return colors[std::clamp( index, 0, marker_palette_size - 1 )].name();
 }
 int marker_color_index( std::string_view note )
 {
@@ -175,12 +176,12 @@ bool write_note( const tripoint_abs_omt &position, const std::string &text, std:
 {
     error.clear();
     if( position.z() < -OVERMAP_DEPTH || position.z() > OVERMAP_HEIGHT ) {
-        error = "此楼层不能添加标记。";
+        error = fp3d_ui::text( "Markers can't be added on this level.", "此楼层不能添加标记。" );
         return false;
     }
     const auto existing = overmap_buffer.get_existing_om_global( position );
     if( !existing ) {
-        error = "此区域尚未载入，不能在此添加标记。";
+        error = fp3d_ui::text( "This area hasn't loaded yet. Markers can't be added here.", "此区域尚未载入，不能在此添加标记。" );
         return false;
     }
     if( text.empty() ) {

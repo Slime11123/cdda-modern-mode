@@ -14,8 +14,7 @@ using fp3d_vrm::model_catalog;
 std::shared_ptr<const model> load_pmx_model( const model_catalog &catalog, const std::string &selection,
         const std::filesystem::path &cache = {}, bool populate_disk = false );
 
-inline std::shared_ptr<const model> load_selected_model( model_catalog &catalog,
-        const std::string &selection, const std::filesystem::path &cache, bool populate_disk = false )
+inline format_version selected_model_format( model_catalog &catalog, const std::string &selection )
 {
     catalog.refresh();
     const auto found = catalog.entries().find( selection );
@@ -26,7 +25,13 @@ inline std::shared_ptr<const model> load_selected_model( model_catalog &catalog,
     if( !found->second.error.empty() ) {
         throw std::runtime_error( found->second.error );
     }
-    switch( found->second.format ) {
+    return found->second.format;
+}
+
+inline std::shared_ptr<const model> load_selected_model( model_catalog &catalog,
+        const std::string &selection, const std::filesystem::path &cache, bool populate_disk = false )
+{
+    switch( selected_model_format( catalog, selection ) ) {
         case format_version::vrm0:
         case format_version::vrm1:
             return fp3d_vrm::load_shared_model( cache, catalog.read_model( selection ), populate_disk );

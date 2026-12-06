@@ -21,48 +21,8 @@ vec4 pmx_rotation( const vec4 &rotation )
     return { -rotation[0], -rotation[1], rotation[2], rotation[3] };
 }
 
-std::optional<fp3d_mmd::bone_control> standing_chest_correction( const fp3d_mmd::rig_description &rig )
-{
-    const auto spine = rig.humanoid.find( "spine" );
-    const auto chest = rig.humanoid.find( "chest" );
-    const auto neck = rig.humanoid.find( "neck" );
-    const auto left = rig.humanoid.find( "leftUpperLeg" );
-    const auto right = rig.humanoid.find( "rightUpperLeg" );
-    if( spine == rig.humanoid.end() || chest == rig.humanoid.end() || neck == rig.humanoid.end() ||
-        left == rig.humanoid.end() || right == rig.humanoid.end() ) {
-        return std::nullopt;
-    }
-    const auto &waist = rig.bones[spine->second].position;
-    const auto &sternum = rig.bones[chest->second].position;
-    const auto &throat = rig.bones[neck->second].position;
-    const auto &left_leg = rig.bones[left->second].position;
-    const auto &right_leg = rig.bones[right->second].position;
-    const float lateral_x = left_leg[0] - right_leg[0];
-    const float lateral_z = left_leg[2] - right_leg[2];
-    const float span = std::hypot( lateral_x, lateral_z );
-    const float upper_height = throat[1] - sternum[1];
-    const float torso_height = throat[1] - waist[1];
-    if( span <= 1e-5f || upper_height <= 1e-5f || torso_height <= upper_height ) {
-        return std::nullopt;
-    }
-    const float left_x = lateral_x / span;
-    const float left_z = lateral_z / span;
-    const float rearward = left_x * ( throat[2] - waist[2] ) - left_z * ( throat[0] - waist[0] );
-    constexpr float radians = 3.14159265f / 180.f;
-    const float lean = std::atan2( rearward, torso_height );
-    const float correction = std::clamp( ( lean - 2.f * radians ) * torso_height / upper_height,
-                                         0.f, 18.f * radians );
-    if( correction == 0.f ) {
-        return std::nullopt;
-    }
-    const float axis = -std::sin( correction * .5f );
-    return fp3d_mmd::bone_control{ chest->second, { { left_x * axis, 0.f, left_z * axis,
-                                   std::cos( correction * .5f ) }, {} }, false, true, 1.f, true };
-}
-
 std::vector<fp3d_mmd::bone_control> standing_arm_corrections( instance &avatar,
-        const fp3d_vrm::retargeted_animations &shared,
-        const std::optional<fp3d_mmd::bone_control> &chest )
+        const fp3d_vrm::retargeted_animations &shared )
 {
     const auto &model = *avatar.resource();
     const auto left = model.humanoid.find( "leftUpperArm" );
@@ -75,10 +35,6 @@ std::vector<fp3d_mmd::bone_control> standing_arm_corrections( instance &avatar,
         return {};
     }
     fp3d_vrm::apply_player_animation( avatar, shared, { player_action::idle, idle.duration * .125f } );
-    if( chest ) {
-        auto &rotation = avatar.local_transform( chest->node ).rotation;
-        rotation = fp3d_vrm::compose_rotation( rotation, pmx_rotation( chest->transform.rotation ) );
-    }
     const auto world = fp3d_vrm::world_matrices( model, &avatar.pose() );
     avatar.reset_pose();
     const auto offset = [&]( std::uint32_t from, std::uint32_t to, unsigned axis ) {
@@ -253,8 +209,7 @@ mmd_action_player::mmd_action_player( std::shared_ptr<const model> resource,
 {
     if( shared_ ) {
         controls_.reserve( shared_->nodes.size() + 6 );
-        standing_chest_ = standing_chest_correction( *resource->pmx_rig );
-        standing_arms_ = standing_arm_corrections( common_pose_, *shared_, standing_chest_ );
+        standing_arms_ = standing_arm_corrections( common_pose_, *shared_ );
     }
     const auto hips = resource->humanoid.find( "hips" );
     const auto spine = resource->humanoid.find( "spine" );
@@ -310,11 +265,6 @@ const fp3d_mmd::rig_pose &mmd_action_player::evaluate( animation_sample sample, 
             const auto &pose = common_pose_.pose()[node];
             set_bone( node, pose.rotation, node == shared_->hips ? std::optional<vec3>( pose.translation ) :
                       std::nullopt, 1.f );
-        }
-        if( standing_chest_ && ( sample.action == player_action::idle || sample.action == player_action::walk ) ) {
-            auto posture = *standing_chest_;
-            posture.weight = sample.action == player_action::idle ? 1.f : .45f;
-            controls_.push_back( posture );
         }
         if( sample.action == player_action::idle ) {
             controls_.insert( controls_.end(), standing_arms_.begin(), standing_arms_.end() );
@@ -391,6 +341,18 @@ const fp3d_mmd::rig_pose &mmd_action_player::evaluate( animation_sample sample, 
     return evaluator_.evaluate( time * 30.f, controls_, expressions_, physics, use_leg_fk );
 }
 
+vec3 pmx_local_airflow( const vec3 &world_airflow, float heading )
+{
+    constexpr float radians = 3.14159265f / 180.f;
+    const float c = std::cos( heading * radians );
+    const float s = std::sin( heading * radians );
+    // Undo the render heading, then undo the PMX mesh conversion. This is a
+    // direction, so the model center and placement offset do not enter it.
+    return { fp3d_mmd::render_axis_sign( 0 ) * ( c * world_airflow[0] + s * world_airflow[2] ),
+             0.f,
+             fp3d_mmd::render_axis_sign( 2 ) * ( -s * world_airflow[0] + c * world_airflow[2] ) };
+}
+
 const fp3d_mmd::rig_pose &mmd_action_player::evaluate( const playback_pose &playback, const face_view &face,
         std::uint64_t now, const secondary_view &secondary,
         const fp3d_vrm::retargeted_activities *activities, const activity_layers &layers )
@@ -404,12 +366,7 @@ const fp3d_mmd::rig_pose &mmd_action_player::evaluate( const playback_pose &play
     const auto elapsed = previous_tick_ && now >= *previous_tick_ ? now - *previous_tick_ : 0;
     const bool reset = !previous_tick_ || elapsed > 250 || secondary.relocated;
     previous_tick_ = now;
-    constexpr float radians = 3.14159265f / 180.f;
-    const auto c = std::cos( secondary.heading * radians );
-    const auto s = std::sin( secondary.heading * radians );
-    // Convert the scene's east/up/south vector to the PMX model's local axes.
-    const auto &wind = secondary.wind;
-    const fp3d_mmd::physics_frame physics{ { c * wind[0] + s * wind[2], 0.f, s * wind[0] - c * wind[2] },
+    const fp3d_mmd::physics_frame physics{ pmx_local_airflow( secondary.wind, secondary.heading ),
         reset ? 0.f : elapsed * .001f, secondary.springs_enabled ? secondary.physics_quality : 0u, reset
     };
     presented_ = evaluate( playback.sample, face, now, physics, activities, layers );

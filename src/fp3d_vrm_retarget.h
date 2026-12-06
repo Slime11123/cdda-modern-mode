@@ -10,7 +10,7 @@
 namespace fp3d_vrm
 {
 
-inline constexpr std::uint32_t retarget_algorithm_version = 1;
+inline constexpr std::uint32_t retarget_algorithm_version = 2;
 inline constexpr unsigned retarget_sample_rate = 30;
 inline constexpr float retarget_foot_lock_meters = .04f;
 

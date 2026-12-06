@@ -25,6 +25,9 @@ class frustum
     public:
         frustum( float yaw, float pitch, float aspect, float far_distance = far_clip );
         bool contains( float x, float y, float z, float radius ) const;
+        bool intersects_shadow( float x, float y, float z, float radius,
+                                const std::array<float, 3> &toward_light,
+                                std::optional<float> receiver_floor = std::nullopt ) const;
         float right_x() const {
             return cos_yaw;
         }
@@ -110,12 +113,12 @@ constexpr view_mode next_view_mode( view_mode mode )
 constexpr float third_min_distance = .65f;
 constexpr float third_default_distance = 3.2f;
 constexpr float third_max_distance = 6.f;
+float close_avatar_opacity( float eye_distance );
 float zoom_third_person_distance( float distance, float wheel_steps );
 pose third_person_pose( const offset &anchor, float yaw, float pitch, float distance );
 // Sweep the boom from the avatar to the desired camera eye.
 offset clip_camera_eye( const offset &anchor, const offset &desired,
                         const std::function<bool( const offset & )> &blocked );
-// Start the crosshair ray near the avatar instead of behind its back.
 pose third_person_aim_pose( const pose &view, const offset &anchor );
 
 // Presentation only. Retarget from the currently displayed pose on another F6.

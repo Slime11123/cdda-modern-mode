@@ -18,6 +18,7 @@
 #include "debug.h"
 #include "field_type.h"
 #include <SDL3/SDL_gpu.h>
+#include "fp3d_geometry_curved.h"
 #include "fp3d_snapshot.h"
 #include "fp3d_scene.h"
 #include "hash_utils.h"
@@ -54,6 +55,8 @@ std::bitset<max_slots> painted_slots;
 std::unordered_map<unsigned, sprite_alpha_mask> sprite_alpha_masks;
 std::unordered_map<unsigned, sprite_alpha_mask> plant_alpha_masks;
 std::unordered_map<unsigned, float> fitted_sprite_aspects;
+// The body within the composed NPC texture, measured in atlas UV space.
+std::unordered_map<unsigned, uv_rect> npc_body_bounds;
 std::size_t auxiliary_cursor = 0;
 std::size_t iris_auxiliary_cursor = 0;
 std::unordered_map<std::string, fp3d_material_aux::maps> auxiliary_cache;
@@ -116,6 +119,7 @@ void clear_slots()
     sprite_alpha_masks.clear();
     plant_alpha_masks.clear();
     fitted_sprite_aspects.clear();
+    npc_body_bounds.clear();
     auxiliary_cursor = 0;
     iris_auxiliary_cursor = 0;
     auxiliary_slots.clear();
@@ -308,29 +312,31 @@ bool paint_native_badge( int index, const SDL_Rect &slot )
 }
 
 bool paint_sprite( const fp3d_snapshot::sprite &image, const SDL_Rect &slot,
-                   bool frame_lock = false, unsigned loc_rand = 0 )
+                   bool frame_lock = false, unsigned loc_rand = 0,
+                   std::optional<uv_rect> *body = nullptr )
 {
     struct layer {
         const texture *source;
         float x, y, width, height;
     };
     std::vector<layer> layers;
+    std::optional<size_t> body_layer;
     float min_x = 0;
     float min_y = 0;
     float max_x = std::max( 1, selected->get_tile_width() );
     float max_y = std::max( 1, selected->get_tile_height() );
     const auto add = [&]( const tile_type & tile, const std::string & seed,
-                          bool lock_frame = false ) {
+                          bool lock_frame = false, bool body_base = false ) {
         // A locked frame reads the tileset's own weighted frame list with the
         // native tick offset, so every atlas slot holds one real 2D frame.
         // Only the body tile is frame-locked: equipment overlays are separate
         // tiles and keep their existing stable pick.
         const auto sprites = lock_frame ? choose_sprites_at( tile, loc_rand ) :
                              choose_sprites( tile, seed );
-        for( const int index : {
-                 image.kind == fp3d_snapshot::sprite_kind::held_item && sprites.foreground >= 0 ?
-                 -1 : sprites.background, sprites.foreground
-             } ) {
+        const int background = image.kind == fp3d_snapshot::sprite_kind::held_item &&
+                               sprites.foreground >= 0 ? -1 : sprites.background;
+        for( bool foreground : { false, true } ) {
+            const int index = foreground ? sprites.foreground : background;
             const texture *source = index >= 0 ? selected->get_tile( index ) : nullptr;
             if( !source ) {
                 continue;
@@ -341,6 +347,9 @@ bool paint_sprite( const fp3d_snapshot::sprite &image, const SDL_Rect &slot,
             }
             const float w = width * tile.pixelscale;
             const float h = height * tile.pixelscale;
+            if( body_base && ( foreground || sprites.foreground < 0 ) ) {
+                body_layer = layers.size();
+            }
             layers.push_back( { source, static_cast<float>( tile.offset.x ),
                                 static_cast<float>( tile.offset.y ), w, h } );
             min_x = std::min( min_x, static_cast<float>( tile.offset.x ) );
@@ -353,7 +362,7 @@ bool paint_sprite( const fp3d_snapshot::sprite &image, const SDL_Rect &slot,
     if( !base ) {
         return false;
     }
-    add( *base, image.id, frame_lock );
+    add( *base, image.id, frame_lock, body != nullptr );
     if( image.kind == fp3d_snapshot::sprite_kind::item && image.multiple_items ) {
         if( const tile_type *highlight = selected->find_tile_type( "highlight_item" ) ) {
             add( *highlight, "highlight_item" );
@@ -371,11 +380,35 @@ bool paint_sprite( const fp3d_snapshot::sprite &image, const SDL_Rect &slot,
     const float origin_x = slot.x + ( slot_size - width * scale ) / 2 - min_x * scale;
     const float origin_y = slot.y + ( slot_size - height * scale ) / 2 - min_y * scale;
     bool painted = false;
-    for( const layer &entry : layers ) {
+    for( size_t i = 0; i < layers.size(); ++i ) {
+        const layer &entry = layers[i];
         const SDL_Rect destination{ static_cast<int>( origin_x + entry.x * scale ),
                                     static_cast<int>( origin_y + entry.y * scale ),
                                     std::max( 1, static_cast<int>( entry.width * scale ) ),
                                     std::max( 1, static_cast<int>( entry.height * scale ) ) };
+        if( body && body_layer == i ) {
+            const auto [w, h] = entry.source->dimension();
+            int left = w, top = h, right = 0, bottom = 0;
+            for( int y = 0; y < h; ++y ) {
+                for( int x = 0; x < w; ++x ) {
+                    if( entry.source->opaque( ( x + .5f ) / w, ( y + .5f ) / h ) ) {
+                        left = std::min( left, x );
+                        top = std::min( top, y );
+                        right = std::max( right, x + 1 );
+                        bottom = std::max( bottom, y + 1 );
+                    }
+                }
+            }
+            if( right > left && bottom > top ) {
+                const auto atlas_x = [&]( int x ) {
+                    return ( destination.x + static_cast<float>( x ) * destination.w / w ) / atlas_size;
+                };
+                const auto atlas_y = [&]( int y ) {
+                    return ( destination.y + static_cast<float>( y ) * destination.h / h ) / atlas_size;
+                };
+                *body = uv_rect{ atlas_x( left ), atlas_y( top ), atlas_x( right ), atlas_y( bottom ) };
+            }
+        }
         painted = entry.source->render_copy_ex( *renderer_owner, &destination, 0, nullptr,
                                                 SDL_FLIP_NONE ) == 0 || painted;
     }
@@ -568,6 +601,9 @@ std::string sprite_key( const fp3d_snapshot::sprite &image )
     };
     append( image.id );
     append( image.variant );
+    if( image.kind == fp3d_snapshot::sprite_kind::character && image.is_avatar ) {
+        append( "avatar" );
+    }
     if( image.kind == fp3d_snapshot::sprite_kind::field ) {
         append( std::to_string( image.field_intensity ) );
     }
@@ -984,13 +1020,33 @@ float sprite_aspect( const std::optional<uv_rect> &uv )
     return 1.f;
 }
 
+sprite_quad sprite_billboard( const fp3d_snapshot::sprite &image, const std::optional<uv_rect> &uv )
+{
+    const float height = image.height * image.display_scale;
+    const float top = height - fp3d_geometry::billboard_lift;
+    if( uv && image.kind == fp3d_snapshot::sprite_kind::character && !image.is_avatar ) {
+        const auto found = npc_body_bounds.find( sprite_slot( *uv ) );
+        if( found != npc_body_bounds.end() ) {
+            const auto &body = found->second;
+            const float scale = top / ( body.bottom - body.top );
+            const float center = ( body.left + body.right ) * .5f;
+            const float left = ( uv->left - center ) * scale;
+            const float right = ( uv->right - center ) * scale;
+            return { image.mirrored ? -right : left, image.mirrored ? -left : right,
+                     ( body.bottom - uv->bottom ) * scale, ( body.bottom - uv->top ) * scale };
+        }
+    }
+    const float half = height * sprite_aspect( uv ) * .5f;
+    return { -half, half, 0.f, top };
+}
+
 const sprite_alpha_mask *sprite_alpha( const fp3d_snapshot::sprite &image, std::int64_t now_ms,
-                                       float *aspect )
+                                       sprite_quad *billboard )
 {
     const auto uv = sprite_frame_uv( image, now_ms,
                     static_cast<unsigned>( std::hash<tripoint_abs_ms>{}( image.position ) ) );
-    if( aspect ) {
-        *aspect = sprite_aspect( uv );
+    if( billboard ) {
+        *billboard = sprite_billboard( image, uv );
     }
     if( !uv ) { return nullptr; }
     const auto it = sprite_alpha_masks.find( sprite_slot( *uv ) );
@@ -1039,7 +1095,7 @@ struct material_cell_equal {
 void prepare( const fp3d_snapshot::scene_snapshot &scene, const fp3d_snapshot::cell *preview,
               const fp3d_snapshot::sprite *pickup_item, bool iris_glass, bool iris_opaque,
               bool iris_water_bed,
-              const std::vector<std::shared_ptr<const fp3d_horizons::region>> &horizons )
+              const std::vector<fp3d_horizons::visible_region> &horizons )
 {
     if( !selected || !renderer_owner || !*renderer_owner || failed ) {
         return;
@@ -1215,6 +1271,31 @@ void prepare( const fp3d_snapshot::scene_snapshot &scene, const fp3d_snapshot::c
         }
         if( tile.furniture && pending.size() < max_slots ) {
             const std::string &furn_id = tile.furniture->id;
+            if( selected->get_tileset_id() == "UNDEAD_PEOPLE_BASE" ) {
+                const auto add_art = [&]( const char *art ) {
+                    std::string key = std::string( "$prop:" ) + art;
+                    if( pending.size() < max_slots && model_keys.insert( key ).second ) {
+                        pending.push_back( { std::move( key ), nullptr, false, false, true } );
+                    }
+                };
+                using kind = fp3d_furniture::kind;
+                switch( tile.furniture->shape ) {
+                    case kind::cardboard_fort:
+                        add_art( "blanket" );
+                        break;
+                    case kind::beaded_curtain:
+                    case kind::open_beaded_curtain:
+                        add_art( "wooden_bead" );
+                        break;
+                    case kind::building_rubble:
+                        add_art( "rock" );
+                        add_art( "brick" );
+                        add_art( "scrap" );
+                        break;
+                    default:
+                        break;
+                }
+            }
             if( furn_id == "f_planter_seedling" || furn_id == "f_planter_mature" ||
                 furn_id == "f_planter_harvest" || furn_id == "f_planter_unharvested_overgrown" ||
                 tile.furniture->shape == fp3d_furniture::kind::gap_pot ) {
@@ -1451,8 +1532,8 @@ void prepare( const fp3d_snapshot::scene_snapshot &scene, const fp3d_snapshot::c
             }
         }
     }
-    for( const auto &region : horizons ) {
-        for( const auto &patch : region->patches ) {
+    const auto add_horizons_materials = [&]( const fp3d_horizons::region &region ) {
+        for( const auto &patch : region.patches ) {
             if( !patch.material.empty() ) {
                 const auto before = pending.size();
                 add( patch.material, nullptr );
@@ -1463,6 +1544,12 @@ void prepare( const fp3d_snapshot::scene_snapshot &scene, const fp3d_snapshot::c
             if( !patch.roof.empty() ) {
                 add( patch.roof, nullptr );
             }
+        }
+    };
+    for( const auto &visible : horizons ) {
+        add_horizons_materials( *visible.data );
+        if( const auto *previous = visible.previous() ) {
+            add_horizons_materials( *previous );
         }
     }
     // Every visible actor keeps its native idle animation: one atlas slot per
@@ -1719,10 +1806,15 @@ void prepare( const fp3d_snapshot::scene_snapshot &scene, const fp3d_snapshot::c
                 painted = trimmed_badge || paint( sprites.foreground, slot, &opaque ) || painted;
             }
         }
+        std::optional<uv_rect> npc_body;
         if( entry.image ) {
-            painted = entry.animated_frame ?
-                      paint_sprite( *entry.image, slot, true, entry.sprite_loc_rand ) :
-                      paint_sprite( *entry.image, slot );
+            const bool fit_npc = entry.image->kind == fp3d_snapshot::sprite_kind::character &&
+                                 !entry.image->is_avatar;
+            painted = paint_sprite( *entry.image, slot, entry.animated_frame, entry.sprite_loc_rand,
+                                    fit_npc ? &npc_body : nullptr );
+            if( painted && npc_body ) {
+                npc_body_bounds.emplace( index, *npc_body );
+            }
         }
         if( entry.field_sprite >= 0 ) {
             painted = paint( entry.field_sprite, slot );
@@ -1846,15 +1938,22 @@ void prepare( const fp3d_snapshot::scene_snapshot &scene, const fp3d_snapshot::c
             }
         }
         if( painted && entry.image && ( entry.image->kind == fp3d_snapshot::sprite_kind::monster ||
-                                        entry.image->kind == fp3d_snapshot::sprite_kind::item ) ) {
+                                        entry.image->kind == fp3d_snapshot::sprite_kind::item || npc_body ) ) {
             // Once per newly populated atlas slot, including animation frames.
             // Hover/picking only use this CPU bitmask; no per-frame readback.
             std::array<Uint8, slot_size * slot_size * 4> rgba{};
             if( ReadRenderPixels( renderer, &slot, SDL_PIXELFORMAT_RGBA32, rgba.data(), slot_size * 4 ) == 0 ) {
                 sprite_alpha_mask mask;
-                mask.width = mask.height = slot_size;
-                mask.pixels.resize( slot_size * slot_size );
-                for( int i = 0; i < slot_size * slot_size; ++i ) { mask.pixels[i] = rgba[i * 4 + 3] >= 32; }
+                const int inset = npc_body ? static_cast<int>( material_inset ) : 0;
+                const int span = slot_size - 2 * inset;
+                mask.width = mask.height = span;
+                mask.pixels.resize( span * span );
+                for( int y = 0; y < span; ++y ) {
+                    for( int x = 0; x < span; ++x ) {
+                        mask.pixels[y * span + x] =
+                            rgba[( ( y + inset ) * slot_size + x + inset ) * 4 + 3] >= 32;
+                    }
+                }
                 sprite_alpha_masks.insert_or_assign( index, std::move( mask ) );
             }
         } else {
@@ -2021,10 +2120,15 @@ std::optional<uv_rect> lookup_gpu( const std::string &id )
                     ( y + slot_size - inset ) / atlas_size };
 }
 
-std::optional<uv_rect> lookup_horizons_gpu( const std::string &id )
+static std::optional<uv_rect> lookup_painted_gpu( const std::string &id )
 {
     const auto slot = slots.find( id );
     return slot != slots.end() && painted_slots[slot->second] ? lookup_gpu( id ) : std::nullopt;
+}
+
+std::optional<uv_rect> lookup_horizons_gpu( const std::string &id )
+{
+    return lookup_painted_gpu( id );
 }
 
 const sprite_alpha_mask *plant_alpha( const std::string &key )
@@ -2304,15 +2408,71 @@ static furniture_uv furniture_surfaces( const std::string &id, unsigned part_ind
     }
     const auto surface = lookup_surface( "$furniture:" + id );
     furniture_uv result{ surface, surface, surface };
+    const auto crop_surface = []( const uv_rect &art, float x0, float y0, float x1, float y1 ) {
+        const float width = ( art.right - art.left ) / 31.f;
+        const float height = ( art.bottom - art.top ) / 31.f;
+        return uv_rect{ art.left + x0 * width, art.top + y0 * height,
+                        art.left + x1 * width, art.top + y1 * height };
+    };
+    if( id == "f_cardboard_fort" || id == "f_slab" || id == "f_beaded_door" ||
+        id == "f_beaded_door_o" || id == "f_rubble" ) {
+        if( !selected || selected->get_tileset_id() != "UNDEAD_PEOPLE_BASE" ) {
+            return {};
+        }
+        const auto furniture_art = lookup_painted_gpu( "$furniture:" + id );
+        if( id == "f_slab" && furniture_art ) {
+            const auto top = crop_surface( *furniture_art, 7, 5, 24, 17 );
+            const auto edge = part_index == 0 ? crop_surface( *furniture_art, 9, 24, 22, 27 ) :
+                              crop_surface( *furniture_art, 8, 21, 24, 24 );
+            return { top, edge, edge, edge };
+        }
+        if( id == "f_cardboard_fort" && furniture_art ) {
+            const auto blanket = lookup_painted_gpu( "$prop:blanket" );
+            if( blanket ) {
+                if( part_index < 5 ) {
+                    const auto top = crop_surface( *blanket, 14, 10, 20, 15 );
+                    const auto fold = part_index % 2 == 0 ? crop_surface( *blanket, 8, 14, 14, 18 ) :
+                                      crop_surface( *blanket, 11, 15, 17, 19 );
+                    return { top, fold, fold, fold };
+                }
+                const auto sheet = part_index == 5 ? crop_surface( *furniture_art, 4, 4, 24, 14 ) :
+                                   crop_surface( *furniture_art, 14, 5, 23, 15 );
+                return { sheet, sheet, sheet, sheet };
+            }
+        }
+        if( id == "f_beaded_door" || id == "f_beaded_door_o" ) {
+            if( const auto wood = lookup_painted_gpu( "$prop:wooden_bead" ) ) {
+                const auto bead = crop_surface( *wood, 19, 15, 19, 15 );
+                return { bead, bead, bead, bead };
+            }
+        }
+        if( id == "f_rubble" ) {
+            const auto rock = lookup_painted_gpu( "$prop:rock" );
+            const auto brick = lookup_painted_gpu( "$prop:brick" );
+            const auto scrap = lookup_painted_gpu( "$prop:scrap" );
+            if( rock && brick && scrap ) {
+                const auto face = part_index == 3 || part_index == 4 ?
+                                  crop_surface( *brick, 13, 14, 19, 19 ) :
+                                  part_index == 5 || part_index == 6 ?
+                                  crop_surface( *scrap, 20, 11, 24, 13 ) :
+                                  crop_surface( *rock, 11, 10, 17, 15 );
+                return { face, face, face, face };
+            }
+        }
+        return {};
+    }
     const bool display_rack = id == "f_rack" || id == "f_rack_l" || id == "f_rack_wood";
+    const bool utility_shelf = id == "f_utility_shelf";
+    const bool entertainment_center = id == "f_entertainment_center";
     const bool terminal = id == "f_console";
     const bool rebuilt_appliance = id == "f_air_conditioner" || id == "f_water_purifier" || terminal;
     const bool road_barricade = id == "f_barricade_road";
-    if( ( display_rack || rebuilt_appliance || road_barricade ) &&
+    if( ( display_rack || utility_shelf || entertainment_center || rebuilt_appliance ||
+          road_barricade ) &&
         ( !selected || selected->get_tileset_id() != "UNDEAD_PEOPLE_BASE" ) ) {
         return {}; // The 3D parts have their own colors in other tilesets.
     }
-    if( ( rebuilt_appliance || road_barricade ) &&
+    if( ( utility_shelf || entertainment_center || rebuilt_appliance || road_barricade ) &&
         !selected->find_tile_type_by_season( id, season ) ) {
         return {};
     }
@@ -2439,6 +2599,29 @@ static furniture_uv furniture_surfaces( const std::string &id, unsigned part_ind
         result.top = crop( 3, 2, 28, 6 );
         result.front = crop( 3, 9, 28, 30 );
         result.side = crop( 4, 2, 26, 6 );
+    } else if( utility_shelf ) {
+        // The UDP sprite includes a baked perspective of the entire shelf.
+        // Take a metal upright, plastic shelf top, and edge independently.
+        if( part_index < 4 ) {
+            result.top = result.front = result.side = result.back = crop( 2, 16, 2, 21 );
+        } else {
+            result.top = crop( 4, 4, 27, 10 );
+            result.front = result.side = result.back = crop( 4, 9, 27, 10 );
+        }
+    } else if( entertainment_center ) {
+        // Never sample the transparent television opening or the full baked
+        // silhouette on a single board. Use the matching solid wood pieces.
+        const auto wood = crop( 7, 3, 24, 6 );
+        const auto edge = crop( 2, 12, 5, 14 );
+        result = { wood, edge, edge, wood };
+        if( part_index == 4 ) {
+            result.front = crop( 8, 19, 23, 22 );
+        } else if( part_index == 6 || part_index == 7 ) {
+            result.front = part_index == 6 ? crop( 7, 25, 16, 29 ) :
+                           crop( 17, 25, 24, 29 );
+        } else if( part_index >= 5 ) {
+            result.front = crop( 8, 6, 23, 7 );
+        }
     } else if( display_rack ) {
         // Use opaque upright and board patches from each rack sprite.
         if( part_index < 4 ) {

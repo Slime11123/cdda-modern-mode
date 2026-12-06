@@ -1,3 +1,4 @@
+#include "fp3d_ui_language.h"
 #include "fp3d_shaderpacks.h"
 #include "fp3d_shaderpacks_internal.h"
 #include "fp3d_iris_pack.h"
@@ -50,7 +51,11 @@ std::uint64_t iris_gpu_revision = 0;
 bool iris_gpu_active = false;
 std::uint64_t dh_gpu_revision = 0;
 std::array<unsigned, 3> dh_gpu_draws{};
+bool dh_gpu_depth_recorded = false;
+bool dh_gpu_depth_sampled = false;
 std::string iris_gpu_error;
+std::uint64_t dh_gpu_fallback_revision = 0;
+std::string dh_gpu_fallback_reason;
 
 bool retired_selection( const std::string &id )
 {
@@ -94,7 +99,7 @@ void detail::restore_choice()
         }
         if( valid_pack_id( saved ) ) {
             if( retired_selection( saved ) ) {
-                report = "原有内置光影选项已停用，当前使用原生 3D 画面。";
+                report = fp3d_ui::text( "Legacy built-in shaders are disabled. Using native 3D rendering.", "原有内置光影选项已停用，当前使用原生 3D 画面。" );
             } else {
                 choice = saved;
             }
@@ -112,7 +117,7 @@ bool open_folder()
     std::error_code error;
     fs::create_directories( root_path(), error );
     if( error ) {
-        report = "无法打开光影包文件夹：" + error.message();
+        report = fp3d_ui::text( "Could not open the shader pack folder: ", "无法打开光影包文件夹：" ) + error.message();
         return false;
     }
 #if defined(_WIN32)
@@ -121,13 +126,13 @@ bool open_folder()
                               ShellExecuteW( nullptr, L"open", folder.c_str(),
                                              nullptr, nullptr, SW_SHOWNORMAL ) );
     if( launched <= 32 ) {
-        report = "Windows 无法打开光影包文件夹；请复制文件夹路径手动打开。";
+        report = fp3d_ui::text( "Windows couldn't open the shader pack folder. Copy the path to open it manually.", "Windows 无法打开光影包文件夹；请复制文件夹路径手动打开。" );
         return false;
     }
-    report = "已在 Windows 资源管理器中打开光影包文件夹。";
+    report = fp3d_ui::text( "Opened the shader pack folder in Windows Explorer.", "已在 Windows 资源管理器中打开光影包文件夹。" );
     return true;
 #else
-    report = "当前系统暂不支持直接打开目录；请复制路径。";
+    report = fp3d_ui::text( "This platform can't open the folder directly. Copy its path instead.", "当前系统暂不支持直接打开目录；请复制路径。" );
     return false;
 #endif
 }
@@ -139,12 +144,12 @@ std::vector<entry> scan( std::string *scan_error )
     }
     restore_choice();
     std::vector<entry> result{
-        { "off", "关闭光影", "使用原生 GPU 画面", true }
+        { "off", fp3d_ui::text( "Shaders Off", "关闭光影" ), fp3d_ui::text( "Use Native GPU Rendering", "使用原生 GPU 画面" ), true }
     };
     std::error_code error;
     fs::create_directories( root_path(), error );
     if( error ) {
-        ( scan_error ? *scan_error : report ) = "无法创建 shaderpacks 文件夹：" + error.message();
+        ( scan_error ? *scan_error : report ) = fp3d_ui::text( "Could not create the shaderpacks folder: ", "无法创建 shaderpacks 文件夹：" ) + error.message();
         return result;
     }
     for( fs::directory_iterator it( root_path(), error ),
@@ -159,12 +164,12 @@ std::vector<entry> scan( std::string *scan_error )
         }
         const auto iris = fp3d_iris::inspect_pack( path );
         const bool iris_candidate = iris.error.empty() && !iris.programs.empty();
-        const std::string note = iris_candidate ? "可选用于 Cataclysm Iris，等待管线验证" :
-                                 iris.error.empty() ? "无可识别的 Iris 光影程序" : iris.error;
+        const std::string note = iris_candidate ? fp3d_ui::text( "Available for Cataclysm Iris; pipeline validation pending", "可选用于 Cataclysm Iris，等待管线验证" ) :
+                                 iris.error.empty() ? fp3d_ui::text( "No recognized Iris shader programs", "无可识别的 Iris 光影程序" ) : iris.error;
         result.push_back( { id, id, note, iris_candidate } );
     }
     if( error ) {
-        ( scan_error ? *scan_error : report ) = "扫描光影文件夹时发生错误：" + error.message();
+        ( scan_error ? *scan_error : report ) = fp3d_ui::text( "Error scanning the shader pack folder: ", "扫描光影文件夹时发生错误：" ) + error.message();
     }
     return result;
 }
@@ -189,12 +194,12 @@ void load_iris_configuration( fp3d_iris::pack_source &pack )
     }
     try {
         if( ec || size > 1024 * 1024 ) {
-            throw std::runtime_error( "无法读取光影设置文件" );
+            throw std::runtime_error( fp3d_ui::text( "Could not read the shader settings file", "无法读取光影设置文件" ) );
         }
         std::ifstream input( path, std::ios::binary );
         std::string text( size, '\0' );
         if( !input.read( text.data(), text.size() ) ) {
-            throw std::runtime_error( "无法读取光影设置文件" );
+            throw std::runtime_error( fp3d_ui::text( "Could not read the shader settings file", "无法读取光影设置文件" ) );
         }
         const auto json = json_loader::from_string( std::move( text ) );
         const auto object = json.get_object();
@@ -202,15 +207,15 @@ void load_iris_configuration( fp3d_iris::pack_source &pack )
         fp3d_iris::shader_configuration configuration;
         configuration.profile = object.get_string( "profile", "" );
         if( object.has_member( "overrides" ) && !object.read( "overrides", configuration.overrides ) ) {
-            throw std::runtime_error( "光影选项格式错误" );
+            throw std::runtime_error( fp3d_ui::text( "Invalid shader option format", "光影选项格式错误" ) );
         }
         fp3d_iris::configure_pack_source( pack, configuration );
         if( !( pack.configuration == configuration ) ) {
-            pack.configuration_warning = "当前光影包已变更，部分已保存的设置已使用默认值。";
+            pack.configuration_warning = fp3d_ui::text( "The shader pack changed. Some saved settings were reset to defaults.", "当前光影包已变更，部分已保存的设置已使用默认值。" );
         }
     } catch( const std::exception & ) {
         fp3d_iris::configure_pack_source( pack, {} );
-        pack.configuration_warning = "无法读取已保存的光影设置，已使用兼容默认值。";
+        pack.configuration_warning = fp3d_ui::text( "Could not read saved shader settings. Using compatible defaults.", "无法读取已保存的光影设置，已使用兼容默认值。" );
     }
 }
 } // namespace
@@ -219,8 +224,13 @@ iris_selection selected_iris_pack()
 {
     restore_choice();
     static iris_selection current{};
-    const bool wants_dh = choice != "off" && get_option<bool>( "FP3D_HORIZONS_DH" ) &&
-                          fp3d_horizons::selected_mode() == fp3d_horizons::mode::advanced;
+    const bool dh_enabled = choice != "off" && get_option<bool>( "FP3D_HORIZONS_DH" ) &&
+                            fp3d_horizons::selected_mode() == fp3d_horizons::mode::advanced;
+    if( !dh_enabled ) {
+        dh_gpu_fallback_revision = 0;
+        dh_gpu_fallback_reason.clear();
+    }
+    const bool wants_dh = dh_enabled && selection_revision != dh_gpu_fallback_revision;
     const auto has_dh_files = []( const fp3d_iris::pack_source &source ) {
         return std::any_of( source.programs.begin(), source.programs.end(), []( const std::string &path ) {
             return std::string_view( path ).substr( path.find_last_of( '/' ) + 1 ) == "dh_terrain";
@@ -1046,19 +1056,18 @@ std::string_view native_graphics_fallback( std::string_view program )
     // Each entry names the feature available when the pack-specific draw is
     // unavailable. Other unresolved programs stay blocking.
     static const std::map<std::string_view, std::string_view> reasons{
-        { "gbuffers_block_translucent", "透明方块沿用 CDDA 原生混合" },
-        { "gbuffers_clouds", "采用 CDDA 原生云层和天气输入" },
-        { "gbuffers_damagedblock", "采用 CDDA 原生破坏表现" },
-        { "gbuffers_entities_glowing", "保留原生实体绘制，缺少独立发光轮廓" },
-        { "gbuffers_entities_translucent", "透明实体沿用 CDDA 原生混合" },
-        { "gbuffers_lightning", "保留 CDDA 原生闪光和场景闪电参数" },
-        { "gbuffers_line", "使用原生交互轮廓和瞄准线" },
-        { "gbuffers_skybasic", "采用 CDDA 原生天空输入" },
-        { "gbuffers_skytextured", "使用光影包允许的原生太阳和月亮输入" },
-        { "gbuffers_spidereyes", "保留原生怪物贴图，缺少独立眼睛叠层" },
-        { "gbuffers_textured", "以原生管线绘制通用透明内容" },
-        { "gbuffers_voxels", "使用 CDDA 世界模型，体素扩展未启用" },
-        { "shadow_voxels", "使用已适配的几何阴影，体素阴影扩展未启用" }
+        { "gbuffers_block_translucent", fp3d_ui::text( "Translucent blocks use native CDDA blending", "透明方块沿用 CDDA 原生混合" ) },
+        { "gbuffers_clouds", fp3d_ui::text( "Using native CDDA clouds and weather inputs", "采用 CDDA 原生云层和天气输入" ) },
+        { "gbuffers_damagedblock", fp3d_ui::text( "Using native CDDA damage visuals", "采用 CDDA 原生破坏表现" ) },
+        { "gbuffers_entities_glowing", fp3d_ui::text( "Using native entity rendering without a separate glowing outline", "保留原生实体绘制，缺少独立发光轮廓" ) },
+        { "gbuffers_lightning", fp3d_ui::text( "Retaining native CDDA flashes and scene lightning parameters", "保留 CDDA 原生闪光和场景闪电参数" ) },
+        { "gbuffers_line", fp3d_ui::text( "Using native interaction outlines and aiming guides", "使用原生交互轮廓和瞄准线" ) },
+        { "gbuffers_skybasic", fp3d_ui::text( "Using native CDDA sky inputs", "采用 CDDA 原生天空输入" ) },
+        { "gbuffers_skytextured", fp3d_ui::text( "Using native sun and moon inputs when allowed by the shader pack", "使用光影包允许的原生太阳和月亮输入" ) },
+        { "gbuffers_spidereyes", fp3d_ui::text( "Using native creature sprites without a separate eye overlay", "保留原生怪物贴图，缺少独立眼睛叠层" ) },
+        { "gbuffers_textured", fp3d_ui::text( "Using the native pipeline for general translucency", "以原生管线绘制通用透明内容" ) },
+        { "gbuffers_voxels", fp3d_ui::text( "Using CDDA world models without the voxel extension", "使用 CDDA 世界模型，体素扩展未启用" ) },
+        { "shadow_voxels", fp3d_ui::text( "Using compatible geometry shadows without the voxel shadow extension", "使用已适配的几何阴影，体素阴影扩展未启用" ) }
     };
     const auto found = reasons.find( program );
     return found == reasons.end() ? std::string_view{} : found->second;
@@ -1122,6 +1131,16 @@ iris_compile_state compile_iris_sources( iris_selection selection, const fs::pat
         return result;
     }
     result.dh_variant = dh_variant;
+    // The published Photon 1.4 terrain programs move foliage/water, not its
+    // ordinary opaque cube and slab materials. Do not assume this for modified
+    // ZIPs, directory copies, or a pack with depth-altering parallax enabled.
+    const auto &options = selection.source->effective_options.values;
+    const auto pom = options.find( "POM" );
+    const bool parallax = pom != options.end() && pom->second != "false" && pom->second != "0";
+    result.verified_opaque_camera_coverage = !parallax &&
+            selection.source->path.filename() == "photon_v1.4.zip" &&
+            cache_file_sha256( selection.source->path ) ==
+            "da0929b38f5fd99befaaa8cd141cbf60e1fad05b92d916d0eeeee7c79f86c0fd";
     auto plan = prepare_pack_compilation( *selection.source, macros );
     if( !plan.error.empty() ) {
         result.diagnostics.push_back( plan.error );
@@ -1168,13 +1187,15 @@ iris_compile_state compile_iris_sources( iris_selection selection, const fs::pat
         }
         const bool water = job.name == "gbuffers_water";
         const bool hand = is_iris_hand_program( job.name );
-        std::vector<std::string> hand_diagnostics;
+        const bool translucent_entity = job.name == "gbuffers_entities_translucent";
+        std::vector<std::string> optional_geometry_diagnostics;
         auto &program_diagnostics = water ? result.water_diagnostics :
-                                    hand ? hand_diagnostics : result.diagnostics;
+                                    hand || translucent_entity ? optional_geometry_diagnostics : result.diagnostics;
         const size_t first_stage = result.stages.size();
         const bool shadow = is_iris_shadow_program( job.name ) || job.name == "dh_shadow";
         const bool terrain = is_iris_terrain_program( job.name ) || is_iris_model_program( job.name );
         const bool native_geometry = dh_geometry || shadow || terrain || water || hand ||
+                                     translucent_entity ||
                                      job.name == "gbuffers_weather";
         const bool geometry = job.name.compare( 0, 8, "gbuffers" ) == 0 || job.name == "shadow" ||
                               job.name.compare( 0, 7, "shadow_" ) == 0;
@@ -1229,8 +1250,16 @@ iris_compile_state compile_iris_sources( iris_selection selection, const fs::pat
             }
             const std::string stage = kind == shader_stage::vertex ? "vert" :
                                       kind == shader_stage::fragment ? "frag" : "comp";
+            const bool dh_surface = job.name == "dh_terrain" || job.name == "dh_water";
             if( kind == shader_stage::fragment ) {
                 adapt_cloud_disocclusion( expanded.source );
+                if( dh_surface ) {
+                    use_native_dh_coverage( expanded.source );
+                }
+            } else if( kind == shader_stage::vertex && dh_surface ) {
+                preserve_native_dh_vertex_positions( expanded.source );
+            } else if( kind == shader_stage::vertex && dh_variant && water ) {
+                align_native_dh_water_edges( expanded.source );
             }
             const std::string stem = std::to_string( index ) + "." + stage;
             const auto input = cache / ( stem + "." + std::to_string( SDL_GetPerformanceCounter() ) + ".glsl" );
@@ -1250,7 +1279,7 @@ iris_compile_state compile_iris_sources( iris_selection selection, const fs::pat
                 args.push_back( "--native-atlas-coverage" );
             }
             if( stage == "vert" ) {
-                args.push_back( terrain ? "--native-terrain-vertices" :
+                args.push_back( terrain || translucent_entity ? "--native-terrain-vertices" :
                                 shadow ? "--native-shadow-vertices" :
                                 native_geometry ? "--native-world-vertices" : "--fullscreen-vertices" );
                 if( native_geometry ) {
@@ -1358,12 +1387,12 @@ iris_compile_state compile_iris_sources( iris_selection selection, const fs::pat
             result.stages.push_back( { job.name, stage, output, artifact.layout.cache_key,
                                        std::move( artifact.layout ) } );
         }
-        if( ( water || hand ) && !program_diagnostics.empty() ) {
+        if( ( water || hand || translucent_entity ) && !program_diagnostics.empty() ) {
             // A failed optional geometry stage invalidates the pair. Its
             // surviving interface must not be used to prepare pack textures.
             result.stages.resize( first_stage );
-            if( hand ) {
-                result.graphics_fallbacks.emplace( job.name, hand_diagnostics.front() );
+            if( hand || translucent_entity ) {
+                result.graphics_fallbacks.emplace( job.name, optional_geometry_diagnostics.front() );
             }
         }
     }
@@ -1465,10 +1494,12 @@ const iris_compile_state &poll_iris_compilation()
         const auto cache = fs::u8path( PATH_INFO::user_dir() ) / "cache" / "iris" /
                            selection.source->path.filename();
         try {
+            const auto gpu_fallback = selection.revision == dh_gpu_fallback_revision ?
+                                      dh_gpu_fallback_reason : std::string{};
             compile_future = std::async( std::launch::async, [selection, cache, compiler, progress = compile_job,
-        features = iris_device_features] {
+        features = iris_device_features, gpu_fallback] {
             try {
-                std::string dh_fallback;
+                std::string dh_fallback = gpu_fallback;
                 if( selection.want_dh ) {
                     auto dh = compile_iris_sources( selection, cache / "dh-v1", compiler.python, compiler.script,
                                                      compiler.dxc, features, *progress, true );
@@ -1516,9 +1547,9 @@ static void refresh_selected_pack()
     poll_iris_compilation();
     if( iris.source ) {
         if( !iris.source->error.empty() ) {
-            report = "Cataclysm Iris 无法解析当前光影包：" + iris.source->error;
+            report = fp3d_ui::text( "Cataclysm Iris could not parse the shader pack: ", "Cataclysm Iris 无法解析当前光影包：" ) + iris.source->error;
         } else {
-            report = "Cataclysm Iris 已读取当前光影包，等待管线验证。当前使用原生 3D 画面。";
+            report = fp3d_ui::text( "Cataclysm Iris loaded the shader pack and is awaiting pipeline validation. Using native 3D in the meantime.", "Cataclysm Iris 已读取当前光影包，等待管线验证。当前使用原生 3D 画面。" );
         }
     }
 }
@@ -1528,7 +1559,7 @@ void request_reload()
     restore_choice();
     iris_original_pack.reset();
     ++selection_revision;
-    report = "已刷新光影包；返回 3D 世界后应用。";
+    report = fp3d_ui::text( "Shader packs refreshed. Changes apply when you return to the 3D world.", "已刷新光影包；返回 3D 世界后应用。" );
     refresh_selected_pack();
 }
 
@@ -1545,20 +1576,20 @@ bool choose( const std::string &id )
         return item.id == id && item.compatible;
     } );
     if( found == entries.end() ) {
-        report = "该光影包格式暂不支持。";
+        report = fp3d_ui::text( "This shader pack format is not yet supported.", "该光影包格式暂不支持。" );
         return false;
     }
     iris_original_pack.reset();
     choice = id;
     ++selection_revision;
-    report = id == "off" ? "光影已关闭，返回游戏后恢复原版 3D。" :
-             "已选择光影；返回 3D 世界后应用。";
+    report = id == "off" ? fp3d_ui::text( "Shaders are off. Native 3D resumes when you return to the game.", "光影已关闭，返回游戏后恢复原版 3D。" ) :
+             fp3d_ui::text( "Shader pack selected. It applies when you return to the 3D world.", "已选择光影；返回 3D 世界后应用。" );
     refresh_selected_pack();
     std::ofstream file( root_path() / ".selected", std::ios::binary | std::ios::trunc );
     if( file ) {
         file << id << '\n';
     } else {
-        report = "光影已选择，但偏好无法写入文件。";
+        report = fp3d_ui::text( "Shader pack selected, but the preference could not be saved.", "光影已选择，但偏好无法写入文件。" );
     }
     return true;
 }
@@ -1642,15 +1673,15 @@ std::string loading_label( const iris_load_progress &progress )
 {
     if( progress.phase == iris_load_phase::compiling ) {
         if( progress.total == 0 ) {
-            return "正在解析光影包";
+            return fp3d_ui::text( "Parsing the shader pack", "正在解析光影包" );
         }
         if( progress.completed < progress.total ) {
-            return "正在编译光影程序 " + std::to_string( progress.completed ) + " / " +
+            return fp3d_ui::text( "Compiling shader program ", "正在编译光影程序 " ) + std::to_string( progress.completed ) + " / " +
                    std::to_string( progress.total );
         }
-        return "正在读取光影资源";
+        return fp3d_ui::text( "Reading shader assets", "正在读取光影资源" );
     }
-    return "正在准备光影 GPU 资源";
+    return fp3d_ui::text( "Preparing shader GPU resources", "正在准备光影 GPU 资源" );
 }
 
 void fail_iris_load( const std::string &error )
@@ -1666,6 +1697,18 @@ void fail_iris_load( const std::string &error )
 bool iris_gpu_frame_active()
 {
     return iris_gpu_active && iris_gpu_revision == selection_revision;
+}
+
+void request_ordinary_iris_after_dh_failure( std::uint64_t revision, std::string_view error )
+{
+    if( revision != selection_revision || revision != compile_state.revision ||
+        !compile_state.dh_variant || error.empty() ) {
+        return;
+    }
+    dh_gpu_fallback_reason = error;
+    dh_gpu_fallback_revision = ++selection_revision;
+    SDL_LogWarn( SDL_LOG_CATEGORY_RENDER, "Cataclysm Iris DH GPU fallback for %s: %s",
+                 choice.c_str(), dh_gpu_fallback_reason.c_str() );
 }
 
 void report_iris_gpu_frame( std::uint64_t revision, bool used_iris, std::string_view error )
@@ -1686,48 +1729,68 @@ std::string status()
 {
     const auto &iris = poll_iris_compilation();
     if( iris.running ) {
-        return "Cataclysm Iris 正在后台编译。";
+        if( iris.revision == dh_gpu_fallback_revision ) {
+            return fp3d_ui::text( "Cataclysm Iris is preparing the standard pipeline for the selected shader pack.",
+                                  "Cataclysm Iris 正在为当前光影包准备普通管线。" );
+        }
+        return fp3d_ui::text( "Cataclysm Iris is compiling in the background.", "Cataclysm Iris 正在后台编译。" );
     }
     if( !iris.stages.empty() || !iris.diagnostics.empty() || !iris.water_diagnostics.empty() ||
         !iris.unused_minecraft_programs.empty() || !iris.inactive_graphics_programs.empty() ||
         !iris.graphics_fallbacks.empty() || !iris.unavailable_optional_features.empty() ) {
-        std::string summary = "Cataclysm Iris 已编译 " + std::to_string( iris.stages.size() ) +
-                              " 个阶段，阻塞诊断 " + std::to_string( iris.diagnostics.size() ) + " 条。";
+        std::string summary = fp3d_ui::text( "Cataclysm Iris compiled ", "Cataclysm Iris 已编译 " ) + std::to_string( iris.stages.size() ) +
+                              fp3d_ui::text( " stages. Blocking diagnostics: ", " 个阶段，阻塞诊断 " ) + std::to_string( iris.diagnostics.size() ) + fp3d_ui::text( ".", " 条。" );
         if( fp3d_horizons::selected_mode() == fp3d_horizons::mode::advanced ) {
             if( !get_option<bool>( "FP3D_HORIZONS_DH" ) ) {
-                summary += "\nDH 联动未开启。";
+                summary += fp3d_ui::text( "\nDistant Horizons integration is off.", "\nDH 联动未开启。" );
             } else if( !iris.dh_fallback.empty() ) {
-                summary += "\nDH 编译或接口检查失败，使用普通 Iris 回退。\n" + iris.dh_fallback.substr( 0, 230 );
+                summary += iris.revision == dh_gpu_fallback_revision ?
+                           fp3d_ui::text( "\nThe DH GPU pipeline failed. The selected pack will use its standard pipeline.\n",
+                                          "\nDH GPU 管线失败，当前光影包将使用普通管线。\n" ) :
+                           fp3d_ui::text( "\nDH compilation or interface validation failed. Using the standard Iris fallback.\n",
+                                          "\nDH 编译或接口检查失败，使用普通 Iris 回退。\n" );
+                summary += iris.dh_fallback.substr( 0, 230 );
             } else if( !iris.dh_variant ) {
                 summary += iris.dh_terrain_detected || iris.dh_water_detected ?
-                           "\nDH 程序不完整，使用普通 Iris 回退。" : "\n光影包未提供适用的 DH 程序，使用通用远景。";
+                           fp3d_ui::text( "\nDH programs are incomplete. Using the standard Iris fallback.", "\nDH 程序不完整，使用普通 Iris 回退。" ) : fp3d_ui::text( "\nThe shader pack has no compatible DH programs. Using generic distant terrain.", "\n光影包未提供适用的 DH 程序，使用通用远景。" );
+            } else if( iris.revision == iris_gpu_revision && !iris_gpu_active ) {
+                summary += fp3d_ui::text( "\nThe DH pipeline fell back to native rendering.",
+                                          "\nDH 管线已回退至默认渲染。" );
             } else if( iris.revision == dh_gpu_revision && ( dh_gpu_draws[0] || dh_gpu_draws[1] ) ) {
-                summary += dh_gpu_draws[0] && dh_gpu_draws[1] ? "\n原生 DH 地形与水面已执行。" :
-                           dh_gpu_draws[0] ? "\n原生 DH 地形已执行，等待水面验证。" : "\n原生 DH 水面已执行，等待地形验证。";
-                if( dh_gpu_draws[2] ) {
-                    summary += "\n原生 DH 阴影已执行。";
+                summary += dh_gpu_draws[0] && dh_gpu_draws[1] ? fp3d_ui::text( "\nNative DH terrain and water passes ran.", "\n原生 DH 地形与水面已执行。" ) :
+                           dh_gpu_draws[0] ? fp3d_ui::text( "\nNative DH terrain ran; water is awaiting validation.", "\n原生 DH 地形已执行，等待水面验证。" ) : fp3d_ui::text( "\nNative DH water ran; terrain is awaiting validation.", "\n原生 DH 水面已执行，等待地形验证。" );
+                if( dh_gpu_draws[2] && get_option<bool>( "FP3D_HORIZONS_SHADOWS" ) ) {
+                    summary += fp3d_ui::text( "\nThe native DH shadow pass ran.", "\n原生 DH 阴影已执行。" );
+                }
+                if( dh_gpu_depth_recorded ) {
+                    summary += fp3d_ui::text( "\nSubmitted DH depth writes from terrain or water.",
+                                              "\n已提交远景地形或水面的 DH 深度写入。" );
+                }
+                if( dh_gpu_depth_sampled ) {
+                    summary += fp3d_ui::text( "\nSubmitted a post-processing pass that samples DH depth.",
+                                              "\n已提交采样 DH 深度的后处理程序。" );
                 }
             } else {
-                summary += "\nDH 程序等待场景绘制验证。";
+                summary += fp3d_ui::text( "\nDH programs are awaiting verification in a rendered scene.", "\nDH 程序等待场景绘制验证。" );
             }
         }
         if( !iris.graphics_fallbacks.empty() ) {
-            summary += "\n部分兼容，配置了 " + std::to_string( iris.graphics_fallbacks.size() ) + " 项功能回退。";
+            summary += fp3d_ui::text( "\nPartially compatible. Configured ", "\n部分兼容，配置了 " ) + std::to_string( iris.graphics_fallbacks.size() ) + fp3d_ui::text( " feature fallbacks.", " 项功能回退。" );
         }
         if( iris.diagnostics.empty() && !iris.stages.empty() ) {
             if( iris.revision != iris_gpu_revision ) {
-                summary += "\n等待游戏场景的 GPU 管线验证。";
+                summary += fp3d_ui::text( "\nWaiting for GPU pipeline validation in the game world.", "\n等待游戏场景的 GPU 管线验证。" );
             } else if( iris_gpu_active ) {
-                summary += "\nIris 已向 GPU 提交场景帧。";
+                summary += fp3d_ui::text( "\nIris submitted a scene frame to the GPU.", "\nIris 已向 GPU 提交场景帧。" );
             } else {
-                summary += "\nIris GPU 管线已回退。";
+                summary += fp3d_ui::text( "\nThe Iris GPU pipeline fell back.", "\nIris GPU 管线已回退。" );
                 if( !iris_gpu_error.empty() ) {
                     summary += "\n" + iris_gpu_error.substr( 0, 260 );
                 }
             }
         }
         if( iris.missing_required_features ) {
-            summary += "\n当前使用原生 3D 画面。";
+            summary += fp3d_ui::text( "\nUsing native 3D rendering.", "\n当前使用原生 3D 画面。" );
             for( const auto &diagnostic : iris.diagnostics ) {
                 summary += "\n" + diagnostic.substr( 0, 260 );
             }
@@ -1735,16 +1798,16 @@ std::string status()
             summary += "\n" + iris.diagnostics.front().substr( 0, 260 );
         }
         for( const auto &feature : iris.unavailable_optional_features ) {
-            summary += "\n未启用可选功能 " + feature;
+            summary += fp3d_ui::text( "\nOptional feature not enabled: ", "\n未启用可选功能 " ) + feature;
         }
         if( !iris.water_diagnostics.empty() ) {
-            summary += "\n水面程序编译失败，使用原生水面。\n" + iris.water_diagnostics.front().substr( 0, 260 );
+            summary += fp3d_ui::text( "\nThe water shader failed to compile. Using native water.\n", "\n水面程序编译失败，使用原生水面。\n" ) + iris.water_diagnostics.front().substr( 0, 260 );
         }
         for( const auto &program : iris.unused_minecraft_programs ) {
-            summary += "\nCDDA 无对应绘制内容，未执行 " + program;
+            summary += fp3d_ui::text( "\nNo corresponding CDDA draw data; skipped ", "\nCDDA 无对应绘制内容，未执行 " ) + program;
         }
         for( const auto &program : iris.inactive_graphics_programs ) {
-            summary += "\n光影程序始终丢弃片段，未执行 " + program;
+            summary += fp3d_ui::text( "\nShader always discards fragments; skipped ", "\n光影程序始终丢弃片段，未执行 " ) + program;
         }
         for( const auto &[program, reason] : iris.graphics_fallbacks ) {
             summary += "\n" + program + "： " + reason;
@@ -1754,11 +1817,14 @@ std::string status()
     return report;
 }
 
-void report_dh_frame( std::uint64_t revision, const std::array<unsigned, 3> &draws )
+void report_dh_frame( std::uint64_t revision, const std::array<unsigned, 3> &draws,
+                      bool depth_recorded, bool depth_sampled )
 {
     if( dh_gpu_revision != revision ) {
         dh_gpu_revision = revision;
         dh_gpu_draws.fill( 0 );
+        dh_gpu_depth_recorded = false;
+        dh_gpu_depth_sampled = false;
     }
     static constexpr std::array<const char *, 3> programs{ "dh_terrain", "dh_water", "dh_shadow" };
     for( size_t i = 0; i < draws.size(); ++i ) {
@@ -1767,6 +1833,8 @@ void report_dh_frame( std::uint64_t revision, const std::array<unsigned, 3> &dra
         }
         dh_gpu_draws[i] = std::max( dh_gpu_draws[i], draws[i] );
     }
+    dh_gpu_depth_recorded |= depth_recorded;
+    dh_gpu_depth_sampled |= depth_sampled;
 }
 
 } // namespace fp3d_shaderpacks

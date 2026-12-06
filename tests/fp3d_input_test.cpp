@@ -5,12 +5,88 @@
 #include <iterator>
 #include "cata_catch.h"
 #include "cata_scope_helpers.h"
+#include "fp3d_performance.h"
 #include "game.h"
 #include "input.h"
 #include "input_context.h"
 #include "input_enums.h"
+#include "options.h"
 #include "path_info.h"
 #include "sdl_wrappers.h"
+
+TEST_CASE( "modern_performance_frame_limits_match_saved_options", "[fp3d][performance_settings]" )
+{
+    auto limit = get_options().get_option( "FP3D_FPS_LIMIT" );
+    CHECK( limit.getDefaultValue() == "0" );
+    CHECK( get_options().get_option( "FP3D_VSYNC" ).getDefaultValue() == "true" );
+    CHECK( fp3d_performance::frame_period_ns( 0 ) == 0 );
+    for( int fps : fp3d_performance::frame_limits ) {
+        CAPTURE( fps );
+        limit.setValue( std::to_string( fps ) );
+        CHECK( limit.value_as<int>() == fps );
+        if( fps > 0 ) {
+            const auto period = fp3d_performance::frame_period_ns( fps );
+            CHECK( period * fps >= 1'000'000'000ull );
+            CHECK( ( period - 1 ) * fps < 1'000'000'000ull );
+        }
+    }
+    limit.setValue( 17 );
+    CHECK( limit.value_as<int>() == 0 );
+}
+
+TEST_CASE( "3D world pacing uses one high-resolution deadline and recovers from stalls",
+           "[fp3d][performance_settings][frame_pacing]" )
+{
+    using namespace fp3d_performance;
+    CHECK( world_frame_period_ns( 0, 160'000, false ) == 6'250'000 );
+    CHECK( world_frame_period_ns( 0, 160'000, true ) == 0 );
+    CHECK( world_frame_period_ns( 120, 160'000, true ) == 8'333'334 );
+    CHECK( world_frame_period_ns( 60, 59'940, true ) == 0 );
+    CHECK( world_frame_period_ns( 0, 0, false ) == 16'666'667 );
+    CHECK( world_frame_period_ns( 240, 160'000, false ) == 4'166'667 );
+
+    frame_deadline loop;
+    constexpr std::uint64_t period = 6'250'000;
+    REQUIRE( loop.admit( 0, period ) );
+    CHECK_FALSE( loop.admit( 1, period ) );
+    CHECK_FALSE( loop.admit( period - 1, period ) );
+    CHECK( loop.admit( period + 100'000, period ) );
+    CHECK( loop.admit( 2 * period, period ) );
+    constexpr std::uint64_t stall = 14 * period + 2'000'000;
+    CHECK( loop.admit( stall, period ) );
+    CHECK_FALSE( loop.admit( stall + 1, period ) );
+    CHECK_FALSE( loop.admit( stall + period - 1, period ) );
+    CHECK( loop.admit( stall + period, period ) );
+    CHECK( loop.admit( stall + period + 1, 8'333'334 ) );
+    CHECK( loop.admit( stall + period + 2, 0 ) );
+    CHECK( loop.admit( stall + period + 3, period ) );
+}
+
+TEST_CASE( "Legacy turn redraws wait for the frame budget and merge into one snapshot",
+           "[fp3d][performance_settings][world_turn_redraw]" )
+{
+    using namespace fp3d_performance;
+    constexpr std::uint64_t last = 10'000'000;
+    CHECK( turn_redraw_due( 0, 0, 0, 160'000, true ) );
+    CHECK_FALSE( turn_redraw_due( last + 6'249'999, last, 0, 160'000, true ) );
+    CHECK( turn_redraw_due( last + 6'250'000, last, 0, 160'000, true ) );
+    CHECK_FALSE( turn_redraw_due( last + 6'250'000, last, 60, 160'000, true ) );
+    CHECK( turn_redraw_due( last + 16'666'667, last, 60, 160'000, true ) );
+    CHECK_FALSE( turn_redraw_due( last + 4'166'667, last, 240, 160'000, true ) );
+    CHECK( turn_redraw_due( last + 4'166'667, last, 240, 160'000, false ) );
+    constexpr std::uint64_t slow_frame_finished = last + 25'000'000;
+    CHECK_FALSE( turn_redraw_due( slow_frame_finished + 1, slow_frame_finished, 0, 160'000, true ) );
+
+    world_redraw_request pending;
+    CHECK_FALSE( pending.consume() );
+    pending.request();
+    pending.request();
+    CHECK( pending.consume() );
+    CHECK_FALSE( pending.consume() );
+    pending.request();
+    pending.satisfied(); // A normal scene publication already drew it.
+    CHECK_FALSE( pending.consume() );
+}
 
 TEST_CASE( "mode_settings_shortcuts_accept_classic_and_modern_key_events", "[fp3d][input]" )
 {

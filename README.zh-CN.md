@@ -35,21 +35,16 @@
 ## 默认 3D 玩家模型与动作包
 
 - **DeepSeek 鲸尾女仆：** 原始角色与 Blender 模型由 **xxxxxxur** 制作，来源为 [deepseek-blender-model](https://github.com/xxxxxxur/deepseek-blender-model)。游戏使用本项目自行转换的 VRM 1.0 版本，适配了骨骼绑定、表情、卡通材质与头发和衣物的辅助骨骼。模型单独采用 [CC BY-NC-SA 4.0（署名、非商业性使用、相同方式共享）](https://creativecommons.org/licenses/by-nc-sa/4.0/)，详见[模型署名与许可](data/playermodels/DeepSeek/LICENSE.txt)。
-- **默认选择：** 安装包内带有该 VRM 时，新设置默认选择 DeepSeek。已有设置保留，也可以在 **F5 → 玩家角色模型** 切换成原版人物贴图或其他模型。已发布的 Windows 下载不变。
+- **默认选择：** 安装包内带有该 VRM 时，新设置默认选择 DeepSeek。已有设置保留，也可以在 **F5 → 玩家角色模型** 切换成原版人物贴图或其他模型。Alpha 0.7.0 及以上的 Windows 玩家包已自带该模型。
 - **动作包（CC0 1.0）：** Quaternius [Universal Animation Library Standard](https://quaternius.com/packs/universalanimationlibrary.html)（[下载页](https://quaternius.itch.io/universal-animation-library)）、[Universal Animation Library 2 Standard](https://quaternius.com/packs/universalanimationlibrary2.html)（[下载页](https://quaternius.itch.io/universal-animation-library-2)），以及 [Mesh2Motion](https://github.com/Mesh2Motion/mesh2motion-app#licenses)（[原始素材仓库](https://github.com/Mesh2Motion/mesh2motion-assets)）。详见[动作资源署名](data/playeranimations/README.md)。
 
-## 最新源码开发进展（2026-12-05）
+## Alpha 0.7.0：3D 角色与高级远景
 
-- **三种 3D 视角：** 第一人称、俯视角、第三人称，使用 F6 循环切换。
-- **VRM 玩家模型：** 从游戏目录的 `playermodels/` 读取模型，支持模型选择、骨骼动画、表情和缓存；内置待机、行走、跑步、蹲伏、蹲走和死亡动作资源。
-- **高级远景：** Horizons 远景渲染模块及 Cataclysm Iris 光影适配持续开发。
-- **操作与画面：** 更新瞄准射击、镜头控制、车辆交互、光影材质和渲染流程。
+- **3D 角色：** Windows x64 玩家包内置默认 DeepSeek 鲸尾女仆（自行转换的 VRM 1.0）及完整的随包动作。F5 中可继续选择其他 VRM、MMD/PMX 模型或原版贴图。
+- **高级远景：** 在 F5 画面设置中开启远景并选择「高级」。游戏会逐步绘制已加载地图以外的低细节地形；「旧版」和关闭选项仍保留。
+- **可选素材安装：** 完整解压后双击 **Install-Optional-Assets.cmd**，可从维护者的下载源安装 Photon v1.4 光影包和 UndeadPeople（不死人）贴图包，随后在游戏选项中选择。游戏直接双击 **cataclysm-tiles.exe** 启动。
 
-- **玩家模型与动画：** 从 `playermodels/` 加载 VRM 和 MMD（PMX）模型；两种模型共用移动和其他活动动画。
-- **Cataclysm Iris：** 驻留地形光照与相机视锥剔除由 GPU 计算，已在 Windows D3D12 上使用 Photon v1.4 验证。
-- **场景与主菜单：** 更新车辆交互、家具和植物渲染，以及主菜单的实时 2D 场景。
-
-以上为 main 分支当前开发进展，Windows 游戏下载见 Releases。
+[下载 Alpha 0.7.0](https://github.com/Slime11123/cdda-modern-mode/releases/tag/alpha0.7.0) · [完整更新说明](docs/RELEASE_NOTES_alpha0.7.0.md)
 
 ## Alpha 0.6.2：内置 Cataclysm Iris 与着色器缓存
 

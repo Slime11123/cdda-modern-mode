@@ -8,6 +8,14 @@
 
 ---
 
+## Alpha 0.7.0: 3D characters and Advanced Horizons
+
+- **3D player characters:** The Windows x64 package includes the default DeepSeek avatar, converted to VRM 1.0, and the complete set of bundled movement and activity animations. VRM and MMD/PMX model selection is still available under F5.
+- **Advanced Horizons:** In F5's graphics settings, enable distant terrain and select **Advanced**. This mode builds lower-detail terrain beyond the loaded map and progressively fills it in. The legacy mode and an off switch are still available.
+- **Optional packs:** Double-click **Install-Optional-Assets.cmd** after extraction to download the pinned Photon v1.4 shader pack and UndeadPeople tileset from their maintainers. You can then select them in the game. The game itself launches directly via **cataclysm-tiles.exe**.
+
+[Download Alpha 0.7.0](https://github.com/Slime11123/cdda-modern-mode/releases/tag/alpha0.7.0) · [Release notes](docs/RELEASE_NOTES_alpha0.7.0.md)
+
 ## First-person CDDA, with the original survival simulation
 
 Explore CDDA's world in a first-person 3D perspective, or switch back to classic 2D at any time. Modernized WASD movement, mouse aiming and integrated survival menus sit on top of CDDA's original turn-based rules, combat statistics, world generation and save system.

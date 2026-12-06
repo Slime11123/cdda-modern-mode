@@ -169,6 +169,24 @@ rig_description describe_rig( const mmd::PmxModel &model )
     bind( "upperChest", "", "", { "上半身3", "上半身３", "upperchest" } );
     bind( "neck", "", "", { "首", "頸", "颈", "neck" } );
     bind( "head", "", "", { "頭", "头", "head" } );
+    // The numeric suffix is an authoring convention, not the hierarchy.
+    // Some PMX exporters insert a newer torso bone below the earlier one.
+    const auto is_ancestor = [&]( std::uint32_t ancestor, std::uint32_t child ) {
+        auto parent = result.bones[child].parent;
+        for( std::size_t steps = 0; parent && steps < result.bones.size(); ++steps ) {
+            if( *parent == ancestor ) {
+                return true;
+            }
+            parent = result.bones[*parent].parent;
+        }
+        return false;
+    };
+    const auto chest = result.humanoid.find( "chest" );
+    const auto upper = result.humanoid.find( "upperChest" );
+    if( chest != result.humanoid.end() && upper != result.humanoid.end() &&
+        is_ancestor( upper->second, chest->second ) ) {
+        std::swap( chest->second, upper->second );
+    }
     for( const bool left : { true, false } ) {
         const std::string side = left ? "left" : "right";
         const std::string prefix = left ? "左" : "右";

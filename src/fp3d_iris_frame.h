@@ -98,7 +98,7 @@ class frame_history
                 const fp3d_camera::pose &camera, const fp3d_gpu_camera_math::matrix4 &clip_from_scene,
                 int width, int height, bool overhead, world_clock clock, std::uint64_t history_epoch,
                 std::array<int, 2> eye_brightness = {}, float lightning_flash = 0.f,
-                bool camera_transition = false ) const;
+                bool camera_transition = false, std::optional<bool> camera_underwater = std::nullopt ) const;
         // Commit only after presentation. The caller changes epoch when
         // replacing the pack, reloading the world, or discarding GPU history.
         void presented( const frame_inputs &frame );

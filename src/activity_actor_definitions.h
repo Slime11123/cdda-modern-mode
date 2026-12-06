@@ -646,6 +646,10 @@ class lockpick_activity_actor : public activity_actor
             target( target ) {}
 
     public:
+        const tripoint_abs_ms &work_target() const {
+            return target;
+        }
+
         /** Use regular lockpick. */
         static lockpick_activity_actor use_item(
             int moves_total,
@@ -1774,6 +1778,10 @@ class prying_activity_actor : public activity_actor
             return ACT_PRYING;
         }
 
+        const tripoint_bub_ms &work_target() const {
+            return target;
+        }
+
         static time_duration prying_time( const activity_data_common &data, const item_location &tool,
                                           const Character &who );
 
@@ -2304,6 +2312,10 @@ class firstaid_activity_actor : public activity_actor
         const activity_id &get_type() const override {
             static const activity_id ACT_FIRSTAID( "ACT_FIRSTAID" );
             return ACT_FIRSTAID;
+        }
+
+        character_id patient_id() const {
+            return patientID;
         }
 
         void start( player_activity &act, Character &who ) override;

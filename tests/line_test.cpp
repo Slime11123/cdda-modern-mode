@@ -10,6 +10,7 @@
 #include "cata_generators.h"
 #include "coordinates.h"
 #include "line.h"
+#include "planar_visibility.h"
 #include "point.h"
 #include "rng.h"
 
@@ -461,5 +462,41 @@ TEST_CASE( "coord_point_line_to_consistency", "[point][coords][line]" )
     for( size_t i = 0; i < raw_line.size(); ++i ) {
         CAPTURE( i );
         CHECK( raw_line[i] == coord_line[i].raw() );
+    }
+}
+
+TEST_CASE( "flat_los_inline_matches_native_line_traversal", "[line][flat_los]" )
+{
+    const point_bub_ms from( 24, 31 );
+    for( int offset = -4; offset <= 4; offset += 2 ) {
+        for( int x = -12; x <= 12; ++x ) {
+            for( int y = -12; y <= 12; ++y ) {
+                const auto to = from + point_rel_ms( x, y );
+                for( const int pattern : { 0, 1, 2 } ) {
+                    const auto clear = [pattern]( int a, int b ) {
+                        return pattern == 0 || ( a * 7 + b * 11 + pattern ) % ( 11 + pattern ) != 0;
+                    };
+                    std::vector<point_bub_ms> native_steps;
+                    bool native_visible = true;
+                    bresenham( from, to, offset, [&]( const point_bub_ms &p ) {
+                        if( p == to ) {
+                            return false;
+                        }
+                        native_steps.push_back( p );
+                        native_visible = clear( p.x(), p.y() );
+                        return native_visible;
+                    } );
+                    std::vector<point_bub_ms> inline_steps;
+                    const bool inline_visible = planar_visibility::clear_interior( from, to, offset,
+                    [&]( int a, int b ) {
+                        inline_steps.emplace_back( a, b );
+                        return clear( a, b );
+                    } );
+                    CAPTURE( x, y, offset, pattern );
+                    CHECK( inline_visible == native_visible );
+                    CHECK( inline_steps == native_steps );
+                }
+            }
+        }
     }
 }

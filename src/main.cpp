@@ -98,6 +98,10 @@ class ui_adaptor;
 #   endif
 #endif
 
+#if defined(_WIN32) && defined(TILES) && defined(ENABLE_FP3D)
+#include <SDL3/SDL_filesystem.h>
+#endif
+
 #if defined(__ANDROID__)
 #include <SDL3/SDL_filesystem.h>
 #include <SDL3/SDL_keyboard.h>
@@ -300,6 +304,7 @@ struct cli_opts {
     std::string menu_demo_user_gfx;
     int menu_demo_canvas_width = 0;
     int menu_demo_canvas_height = 0;
+    bool data_path_explicit = false;
     bool userdir_explicit = false;
 };
 
@@ -418,8 +423,9 @@ cli_opts parse_commandline( int argc, const char **argv )
                 "Base path for all game data subdirectories",
                 section_default,
                 1,
-                []( int, const char **params )
+                [&result]( int, const char **params )
                 {
+                    result.data_path_explicit = true;
                     PATH_INFO::init_base_path( params[0] );
                     PATH_INFO::set_standard_filenames();
                     return 1;
@@ -522,7 +528,8 @@ cli_opts parse_commandline( int argc, const char **argv )
                 "Sub directory from which game data is loaded",
                 {},
                 1,
-                []( int, const char **params ) -> int {
+                [&result]( int, const char **params ) -> int {
+                    result.data_path_explicit = true;
                     PATH_INFO::set_datadir( params[0] );
                     return 1;
                 }
@@ -757,14 +764,30 @@ int main( int argc, const char *argv[] )
 
     cli_opts cli = parse_commandline( argc, const_cast<const char **>( argv ) );
 #if !defined(__ANDROID__)
+    std::filesystem::path portable_root = PATH_INFO::base_path().get_unrelative_path();
+#if defined(_WIN32) && defined(TILES) && defined(ENABLE_FP3D)
+    if( !cli.data_path_explicit && !dir_exist( PATH_INFO::datadir() ) ) {
+        if( const char *base = SDL_GetBasePath() ) {
+            const std::filesystem::path executable_dir = std::filesystem::u8path( base ).parent_path();
+            const std::filesystem::path shared = executable_dir.parent_path() / "0i1";
+            // The local SDL3 installation keeps its profile and models beside
+            // the EXE and shares game data with the adjacent runtime.
+            if( executable_dir.filename() == "p6-sdl3" &&
+                dir_exist( ( shared / "data" / "core" ).generic_string() ) ) {
+                PATH_INFO::init_base_path( shared.generic_string() );
+                PATH_INFO::set_standard_filenames();
+                portable_root = executable_dir;
+            }
+        }
+    }
+#endif
     // Portable layout: when no --userdir was supplied, prefer the "user"
     // directory that sits next to the executable. The packaged launcher passes
     // that same directory explicitly, so double-clicking the executable now
     // opens the very same profile (options, saves, tileset) instead of quietly
     // creating a second one under the current working directory.
     if( !cli.userdir_explicit ) {
-        const std::filesystem::path portable =
-            PATH_INFO::base_path().get_unrelative_path() / "user";
+        const std::filesystem::path portable = portable_root / "user";
         if( dir_exist( portable.generic_string() ) ) {
             PATH_INFO::init_user_dir( portable.generic_string() );
             PATH_INFO::set_standard_filenames();

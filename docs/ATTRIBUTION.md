@@ -37,6 +37,8 @@ The Windows development workspace contains **UndeadPeople** material separately,
 
 A proposed Minecraft Photon shader ZIP was considered during local feasibility analysis, but the repository does not include it as a redistribution target. Do not upload copied shaders, proprietary game files, installer archives, test saves, cached binaries or third-party artwork unless licensed for public redistribution.
 
+The player mesh simplifier uses [meshoptimizer 0.25](https://github.com/zeux/meshoptimizer/releases/tag/v0.25) by Arseny Kapoulkine under the MIT license. The source subset and [license](../src/third-party/meshoptimizer/LICENSE.md) are bundled with this project's code.
+
 ### Bundled player model and animation / 内置玩家模型与动作
 
 - [DeepSeek Whale-tail Maid](../data/playermodels/DeepSeek/LICENSE.txt): xxxxxxur's [original Blender model](https://github.com/xxxxxxur/deepseek-blender-model), adapted by this project to VRM 1.0, under [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/) for this asset. External references from the upstream project are not included.

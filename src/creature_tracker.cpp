@@ -1,6 +1,8 @@
 #include "creature_tracker.h"
 
 #include <algorithm>
+#include <array>
+#include <bitset>
 #include <limits>
 #include <ostream>
 #include <string>
@@ -11,8 +13,10 @@
 #include "cata_assert.h"
 #include "debug.h"
 #include "flood_fill.h"
+#include "monster_ai_profile.h"
 #include "game.h"
 #include "map.h"
+#include "map_scale_constants.h"
 #include "mapdata.h"
 #include "maptile_fwd.h"
 #include "mongroup.h"
@@ -363,6 +367,30 @@ void creature_tracker::flood_fill_zone( const Creature &origin )
     }
 
     map &map = get_map();
+    monster_ai_profile::scope zone_time( &monster_ai_profile::statistics::zone_rebuild );
+    // Reachability may visit most of the loaded bubble. Mark occupied cells
+    // first so the visitor can skip native creature lookup on empty cells.
+    // Use the tracker's location keys (not the monsters' positions) so that
+    // any overlaps and lookup precedence are still resolved by creature_at.
+    std::array<std::bitset<MAPSIZE_X * MAPSIZE_Y>, OVERMAP_LAYERS> occupied{};
+    const auto cell_index = []( const tripoint_bub_ms &loc ) {
+        return loc.y() * MAPSIZE_X + loc.x();
+    };
+    const auto mark_occupied = [&]( const tripoint_abs_ms &pos ) {
+        const tripoint_bub_ms loc = map.get_bub( pos );
+        if( loc.z() >= -OVERMAP_DEPTH && loc.z() <= OVERMAP_HEIGHT &&
+            loc.x() >= 0 && loc.x() < MAPSIZE_X && loc.y() >= 0 && loc.y() < MAPSIZE_Y ) {
+            occupied[loc.z() + OVERMAP_DEPTH].set( cell_index( loc ) );
+        }
+    };
+    mark_occupied( get_avatar().pos_abs() );
+    for( const auto &entry : monsters_by_location ) {
+        mark_occupied( entry.first );
+    }
+    for( const auto &entry : active_npc ) {
+        mark_occupied( entry->pos_abs() );
+    }
+
     ff::flood_fill_visit_10_connected( origin.pos_bub(),
     [&map]( const tripoint_bub_ms & loc, int direction ) {
         if( direction == 0 ) {
@@ -402,7 +430,10 @@ void creature_tracker::flood_fill_zone( const Creature &origin )
         }
         return false;
     },
-    [this]( const tripoint_bub_ms & loc ) {
+    [this, &occupied, &cell_index]( const tripoint_bub_ms & loc ) {
+        if( !occupied[loc.z() + OVERMAP_DEPTH][cell_index( loc )] ) {
+            return;
+        }
         if( Creature *creature = this->creature_at<Creature>( loc, true ) ) {
             if( shared_ptr_fast<Creature> ptr = g->shared_from( *creature ) ) {
                 const int n = zone_number_ * zone_tick_;

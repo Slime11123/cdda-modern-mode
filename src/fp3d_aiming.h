@@ -12,6 +12,8 @@ void set_active( bool active );
 bool active();
 // Eye and third-person cameras share the reticle controller.
 bool reticle();
+// Render-only steadiness; empty while the aim target is invalid.
+void set_reticle_steadiness( std::optional<float> value );
 bool menu_open();
 void set_menu_open( bool open );
 std::string take_action();

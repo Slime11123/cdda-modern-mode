@@ -17,7 +17,10 @@ file(GLOB CATACLYSM_DDA_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/*.cpp)
 
 file(GLOB FP3D_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/fp3d_*.cpp)
 if (ENABLE_FP3D)
-    set_source_files_properties(main.cpp animation.cpp veh_interact.cpp veh_utils.cpp activity_actor.cpp activity_handlers.cpp consumption.cpp handle_liquid.cpp melee.cpp ranged.cpp PROPERTIES COMPILE_DEFINITIONS ENABLE_FP3D)
+    set_source_files_properties(main.cpp animation.cpp veh_interact.cpp veh_utils.cpp activity_actor.cpp activity_handlers.cpp consumption.cpp handle_liquid.cpp melee.cpp ranged.cpp avatar_action.cpp gates.cpp map.cpp ballistics.cpp PROPERTIES COMPILE_DEFINITIONS ENABLE_FP3D)
+    # Enable equipment hooks without opting the base character simulation into unrelated 3D logic.
+    set_source_files_properties(character.cpp character_attire.cpp
+        PROPERTIES COMPILE_DEFINITIONS ENABLE_FP3D_ITEM_ANIMATIONS)
     # Keep this definition local: unrelated game sources retain their baseline build.
     set_source_files_properties(sdltiles.cpp input.cpp input_context.cpp construction.cpp do_turn.cpp game.cpp handle_action.cpp cata_tiles.cpp main_menu.cpp help.cpp npctalk.cpp trade_ui.cpp savegame_json.cpp iexamine.cpp options.cpp cata_imgui.cpp uilist.cpp popup.cpp input_popup.cpp morale.cpp bionics_ui.cpp mutation_ui.cpp inventory_ui.cpp ui_iteminfo.cpp ${FP3D_SOURCES}
         PROPERTIES COMPILE_DEFINITIONS ENABLE_FP3D)
@@ -72,6 +75,54 @@ if (TILES)
             third-party/libmmd/src/internal)
         target_link_libraries(fp3d-mmd PRIVATE BulletSoftBody)
         target_link_libraries(cataclysm-tiles-common PUBLIC fp3d-mmd)
+        add_library(fp3d-mesh-simplifier STATIC
+            third-party/meshoptimizer/allocator.cpp
+            third-party/meshoptimizer/simplifier.cpp)
+        target_link_libraries(cataclysm-tiles-common PUBLIC fp3d-mesh-simplifier)
+        # Optional AMD SDK inputs. A plain SDL3 build has no AMD dependency.
+        if (WIN32)
+            set(FP3D_FSR2_SDK "" CACHE PATH "AMD FidelityFX-FSR2 v2.2.1 source root")
+            set(FP3D_FSR2_DXC "" CACHE FILEPATH "DXC for the optional FP3D FSR 2 SDL GPU backend")
+            set(FP3D_FSR3_INCLUDE "" CACHE PATH "AMD FidelityFX SDK 1.1.4 ffx-api/include")
+            if (FP3D_FSR2_SDK)
+                set(fsr2_src "${FP3D_FSR2_SDK}/src/ffx-fsr2-api")
+                if (NOT EXISTS "${fsr2_src}/ffx_fsr2.cpp" OR NOT EXISTS "${FP3D_FSR2_DXC}")
+                    message(FATAL_ERROR "FP3D FSR 2 requires the official v2.2.1 source and DXC executable")
+                endif()
+                find_package(Python3 REQUIRED COMPONENTS Interpreter)
+                set(fsr2_inc "${CMAKE_CURRENT_BINARY_DIR}/fsr2-generated")
+                set(fsr2_bytecode "${fsr2_inc}/fp3d_fsr2_dxil.inc")
+                file(GLOB fsr2_shader_sources CONFIGURE_DEPENDS "${fsr2_src}/shaders/*")
+                add_custom_command(OUTPUT "${fsr2_bytecode}"
+                    COMMAND "${CMAKE_COMMAND}" -E make_directory "${fsr2_inc}"
+                    COMMAND "${Python3_EXECUTABLE}"
+                        "${CMAKE_SOURCE_DIR}/tools/fp3d_fsr2_compile.py"
+                        "${FP3D_FSR2_DXC}" "${FP3D_FSR2_SDK}" "${fsr2_bytecode}"
+                    DEPENDS "${CMAKE_SOURCE_DIR}/tools/fp3d_fsr2_compile.py" ${fsr2_shader_sources}
+                    VERBATIM)
+                add_library(fp3d-fsr2-vendor STATIC "${fsr2_src}/ffx_fsr2.cpp"
+                    "${fsr2_src}/ffx_assert.cpp")
+                target_compile_features(fp3d-fsr2-vendor PRIVATE cxx_std_17)
+                set_property(SOURCE fp3d_fsr2_sdl.cpp fp3d_upscale_backend.cpp
+                    APPEND PROPERTY COMPILE_DEFINITIONS CDDA_FSR2_SDL_ENABLED)
+                set_source_files_properties(fp3d_fsr2_sdl.cpp PROPERTIES
+                    SKIP_PRECOMPILE_HEADERS ON
+                    COMPILE_OPTIONS "$<IF:$<CXX_COMPILER_ID:MSVC>,/std:c++20,-std=c++20>")
+                set_property(SOURCE fp3d_fsr2_sdl.cpp
+                    APPEND PROPERTY INCLUDE_DIRECTORIES "${fsr2_src}" "${fsr2_inc}")
+                set_property(SOURCE fp3d_fsr2_sdl.cpp APPEND PROPERTY OBJECT_DEPENDS "${fsr2_bytecode}")
+                target_link_libraries(cataclysm-tiles-common PUBLIC fp3d-fsr2-vendor)
+            endif()
+            if (FP3D_FSR3_INCLUDE)
+                if (NOT EXISTS "${FP3D_FSR3_INCLUDE}/ffx_api/ffx_upscale.h")
+                    message(FATAL_ERROR "FP3D FSR 3.1 requires AMD FidelityFX SDK 1.1.4 API headers")
+                endif()
+                set_property(SOURCE fp3d_upscale_backend.cpp
+                    APPEND PROPERTY COMPILE_DEFINITIONS CDDA_FSR3_D3D12_ENABLED)
+                set_property(SOURCE fp3d_upscale_backend.cpp
+                    APPEND PROPERTY INCLUDE_DIRECTORIES "${FP3D_FSR3_INCLUDE}")
+            endif()
+        endif()
         if (WIN32)
             target_link_libraries(cataclysm-tiles-common PUBLIC shell32)
         endif()

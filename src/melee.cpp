@@ -85,7 +85,7 @@
 #if defined(TILES) && defined(ENABLE_FP3D)
 #include "cata_scope_helpers.h"
 #include "fp3d_compositor.h"
-#include "fp3d_player_actions.h"
+#include "fp3d_melee_activity.h"
 #endif
 static const anatomy_id anatomy_human_anatomy( "human_anatomy" );
 
@@ -671,7 +671,8 @@ bool Character::melee_attack_abstract( Creature &t, bool allow_special,
 
 #if defined(TILES) && defined(ENABLE_FP3D)
     if( is_avatar() && avatar_swing_depth == 1 ) {
-        fp3d_compositor::player_activity_started( fp3d_player_model::activity_action::melee, t.pos_abs() );
+        const auto action = fp3d_player_model::melee_activity( cur_weap );
+        fp3d_compositor::player_activity_started( action, t.pos_abs() );
     }
 #endif
     if( monster *m = t.as_monster() ) {
@@ -1033,6 +1034,9 @@ void Character::reach_attack( const tripoint_bub_ms &p, int forced_movecost )
     last_target_pos = std::nullopt;
     // Max out recoil
     recoil = MAX_RECOIL;
+#if defined(TILES) && defined(ENABLE_FP3D)
+    const auto model_swing = fp3d_player_model::melee_activity( weapon );
+#endif
 
     // Weariness handling
     // 1 / mult because mult is the percent penalty, in the form 1.0 == 100%
@@ -1072,7 +1076,7 @@ void Character::reach_attack( const tripoint_bub_ms &p, int forced_movecost )
             mod_moves( forced_movecost >= 0 ? -forced_movecost : -move_cost );
 #if defined(TILES) && defined(ENABLE_FP3D)
             if( is_avatar() ) {
-                fp3d_compositor::player_activity_started( fp3d_player_model::activity_action::melee,
+                fp3d_compositor::player_activity_started( model_swing,
                         here.get_abs( path_point ) );
             }
 #endif
@@ -1093,7 +1097,7 @@ void Character::reach_attack( const tripoint_bub_ms &p, int forced_movecost )
         mod_moves( forced_movecost >= 0 ? -forced_movecost : -move_cost );
 #if defined(TILES) && defined(ENABLE_FP3D)
         if( is_avatar() ) {
-            fp3d_compositor::player_activity_started( fp3d_player_model::activity_action::melee,
+            fp3d_compositor::player_activity_started( model_swing,
                     here.get_abs( p ) );
         }
 #endif

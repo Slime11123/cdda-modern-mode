@@ -76,6 +76,9 @@ void main(uint3 thread : SV_DispatchThreadID) {
     const uint3 encoded = asuint((int3)round(tangent * 127)) & 255;
     const uint sign_byte = sx * sy * handedness < 0.0 ? 129u : 127u;
     native_tangents.Store(index * 4, encoded.x | (encoded.y << 8) | (encoded.z << 16) | (sign_byte << 24));
-    if (thread.x == 0)
-        native_lights.Store(light_and_instance.y * 4, light_and_instance.x);
+    if (thread.x == 0) {
+        const bool vertical_profile = (light_and_instance.x & 0x20000000u) != 0u;
+        const uint base_y = vertical_profile ? asuint(origin_and_uv_rotation.y) : 0u;
+        native_lights.Store2(light_and_instance.y * 8, uint2(light_and_instance.x, base_y));
+    }
 }

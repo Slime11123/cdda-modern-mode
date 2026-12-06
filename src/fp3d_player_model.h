@@ -59,6 +59,8 @@ struct secondary_view {
     vec3 wind{};
     unsigned physics_quality = 2;
     bool relocated = false;
+    // The avatar's interpolated position in absolute world tiles.
+    std::optional<std::array<double, 2>> planar_position;
 };
 
 struct placement_frame {
@@ -67,6 +69,7 @@ struct placement_frame {
     bool relocated = false;
     std::optional<float> view_pitch;
     std::optional<float> swim_head_height;
+    std::optional<float> driver_seat_height{};
 };
 
 struct model_features {

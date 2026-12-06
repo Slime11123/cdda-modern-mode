@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "coordinates.h"
+#include "cuboid_rectangle.h"
 #include "calendar.h"
 #include "map_scale_constants.h"
 #include "fp3d_sky.h"
@@ -74,6 +75,7 @@ terrain_kind terrain_shape( const std::string &id );
 // sight pass through it, so it must never be drawn or shadowed as an opaque
 // floor. Matched by terrain definition so modded glass roofs behave the same.
 bool is_glass_roof( const std::string &id );
+bool is_glass_roof( const ter_t &definition );
 // Door/frame parts in their east-west orientation, shared by drawing and picking.
 const std::vector<fp3d_furniture::part> &door_parts( terrain_kind kind );
 inline bool broken_glass_wall( const std::string &id )
@@ -278,7 +280,9 @@ struct cutaway_room {
     bool clipped = false;
 };
 
-enum class landscape_climate { plains, forest, wetland, river, lake, ocean, beach, underground };
+enum class landscape_climate {
+    plains, forest, wetland, river, lake, ocean, beach, underground, coastal_wetland, brushland
+};
 
 struct scene_biome {
     landscape_climate landscape = landscape_climate::plains;
@@ -305,6 +309,8 @@ struct scene_snapshot {
     bool stairs_connected = false;
     // Cells came from the complete live camera grid, before overhead dimming.
     bool camera_geometry = false;
+    // Horizontal footprint of the captured native terrain grid in world coordinates.
+    std::optional<half_open_rectangle<point_abs_ms>> camera_terrain_bounds;
     // Live camera cuts are draw masks. Keep the complete geometry for instant restoration.
     bool camera_cutaway = false;
     std::vector<landscape_patch> landscape;

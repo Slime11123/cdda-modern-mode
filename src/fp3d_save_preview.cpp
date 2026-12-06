@@ -1,3 +1,4 @@
+#include "fp3d_ui_language.h"
 #include "fp3d_save_preview.h"
 #if defined(TILES) && defined(ENABLE_FP3D)
 #include <algorithm>
@@ -38,9 +39,29 @@ namespace fp3d_save_preview
 namespace
 {
 const std::vector<std::pair<std::string, std::string>> difficulty_options = {
-    { "MONSTER_SPEED", "怪物速度" }, { "MONSTER_RESILIENCE", "怪物韧性" },
-    { "SPAWN_DENSITY", "怪物生成密度" }, { "ITEM_SPAWNRATE", "物品生成倍率" }
+    { "MONSTER_SPEED", fp3d_ui::text( "Monster Speed", "怪物速度" ) }, { "MONSTER_RESILIENCE", fp3d_ui::text( "Monster Resilience", "怪物韧性" ) },
+    { "SPAWN_DENSITY", fp3d_ui::text( "Monster Spawn Density", "怪物生成密度" ) }, { "ITEM_SPAWNRATE", fp3d_ui::text( "Item Spawn Rate", "物品生成倍率" ) }
 };
+
+SDL_Surface_Ptr opaque_preview( SDL_Surface *source )
+{
+    // The renderer's scene alpha is not a coverage mask. Older PNGs can
+    // contain a complete screenshot in RGB even when alpha is zero.
+    return SDL_Surface_Ptr( source ? SDL_ConvertSurface( source, SDL_PIXELFORMAT_RGB24 ) :
+                            nullptr );
+}
+
+bool has_visible_pixels( const SDL_Surface &image )
+{
+    const auto *pixels = static_cast<const Uint8 *>( image.pixels );
+    for( int y = 0; y < image.h; ++y ) {
+        const auto *row = pixels + y * image.pitch;
+        if( std::any_of( row, row + image.w * 3, []( Uint8 value ) { return value != 0; } ) ) {
+            return true;
+        }
+    }
+    return false;
+}
 
 bool screenshot( const cata_path &path )
 {
@@ -56,11 +77,10 @@ bool screenshot( const cata_path &path )
     height = std::max( 1, static_cast<int>( height * scale ) );
     SDL_Texture_Ptr target( SDL_CreateTexture( renderer, SDL_PIXELFORMAT_RGBA32,
                            SDL_TEXTUREACCESS_TARGET, width, height ) );
-    SDL_Surface_Ptr surface( CreateSurfaceWithFormat( 0, width, height, 32,
-                             SDL_PIXELFORMAT_RGBA32 ) );
-    if( !target || !surface ) { return false; }
+    if( !target || !SDL_SetTextureBlendMode( image.get(), SDL_BLENDMODE_NONE ) ) { return false; }
     auto *previous = SDL_GetRenderTarget( renderer );
     SDL_Rect viewport, clip;
+    const bool viewport_set = SDL_RenderViewportSet( renderer );
     SDL_GetRenderViewport( renderer, &viewport );
     SDL_GetRenderClipRect( renderer, &clip );
     const bool clipped = SDL_RenderClipEnabled( renderer );
@@ -69,20 +89,31 @@ bool screenshot( const cata_path &path )
     on_out_of_scope restore( [&]() {
         SDL_SetRenderTarget( renderer, previous );
         SDL_SetRenderScale( renderer, sx, sy );
-        SDL_SetRenderViewport( renderer, &viewport );
+        SDL_SetRenderViewport( renderer, viewport_set ? &viewport : nullptr );
         SDL_SetRenderClipRect( renderer, clipped ? &clip : nullptr );
     } );
     if( !SDL_SetRenderTarget( renderer, target.get() ) ) { return false; }
-    SDL_SetRenderScale( renderer, 1, 1 );
-    SDL_SetRenderViewport( renderer, nullptr );
-    SDL_SetRenderClipRect( renderer, nullptr );
-    if( RenderTextureRotatedPixels( renderer, image.get(), nullptr, nullptr, 0, nullptr,
-                         three_d ? SDL_FLIP_VERTICAL : SDL_FLIP_NONE ) != 0 ||
-        ReadRenderPixels( renderer, nullptr, surface->format,
-                              surface->pixels, surface->pitch ) != 0 ) { return false; }
+    if( !SDL_SetRenderScale( renderer, 1, 1 ) ||
+        !SDL_SetRenderViewport( renderer, nullptr ) ||
+        !SDL_SetRenderClipRect( renderer, nullptr ) ||
+        !SDL_RenderTextureRotated( renderer, image.get(), nullptr, nullptr, 0, nullptr,
+                                   three_d ? SDL_FLIP_VERTICAL : SDL_FLIP_NONE ) ) {
+        return false;
+    }
+    const SDL_Surface_Ptr readback( SDL_RenderReadPixels( renderer, nullptr ) );
+    const auto surface = opaque_preview( readback.get() );
+    // Don't overwrite a working thumbnail when the world texture isn't ready.
+    if( !surface || surface->w != width || surface->h != height ||
+        !has_visible_pixels( *surface ) ) {
+        return false;
+    }
     const cata_path temporary = path + ".tmp";
-    return IMG_SavePNG( surface.get(), temporary.generic_u8string().c_str() ) &&
-           rename_file( temporary, path );
+    if( IMG_SavePNG( surface.get(), temporary.generic_u8string().c_str() ) &&
+        rename_file( temporary, path ) ) {
+        return true;
+    }
+    remove_file( temporary );
+    return false;
 }
 
 std::time_t modified( const cata_path &path )
@@ -97,11 +128,11 @@ std::time_t modified( const cata_path &path )
 
 std::string time_text( std::time_t stamp )
 {
-    if( !stamp ) { return "未知"; }
+    if( !stamp ) { return fp3d_ui::text( "Unknown", "未知" ); }
     const auto *local = std::localtime( &stamp );
     char buffer[64] = {};
     if( !local || !std::strftime( buffer, sizeof( buffer ), "%Y-%m-%d %H:%M", local ) ) {
-        return "未知";
+        return fp3d_ui::text( "Unknown", "未知" );
     }
     return buffer;
 }
@@ -120,7 +151,7 @@ class browser : public cataimgui::window
         int selected = -1;
         bool accepted = false;
 
-        explicit browser( const std::string &world ) : cataimgui::window( "读取世界" ) {
+        explicit browser( const std::string &world ) : cataimgui::window( fp3d_ui::text( "Load World", "读取世界" ) ) {
             for( const auto &[name, w] : world_generator->get_all_worlds() ) {
                 if( !world.empty() && world != name ) { continue; }
                 for( const auto &s : w->world_saves ) {
@@ -241,8 +272,9 @@ class browser : public cataimgui::window
             } catch( const std::exception &error ) {
                 DebugLog( D_WARNING, D_MAIN ) << "save preview unavailable: " << error.what();
             }
-            SDL_Surface_Ptr surface( IMG_Load( ( base + ".preview.png" ).generic_u8string().c_str() ) );
-            if( surface && imclient ) {
+            const SDL_Surface_Ptr stored( IMG_Load( ( base + ".preview.png" ).generic_u8string().c_str() ) );
+            const auto surface = opaque_preview( stored.get() );
+            if( surface && imclient && has_visible_pixels( *surface ) ) {
                 preview.reset( SDL_CreateTextureFromSurface( imclient->sdl_renderer.get(), surface.get() ) );
                 preview_width = surface->w;
                 preview_height = surface->h;
@@ -251,7 +283,7 @@ class browser : public cataimgui::window
 
         void draw_controls() override {
             ImGui::SetNextItemWidth( -1 );
-            if( ImGui::InputTextWithHint( "##save-search", "搜索存档名 / 世界名", &search ) ) { refilter(); }
+            if( ImGui::InputTextWithHint( "##save-search", fp3d_ui::text( "Search saves or worlds", "搜索存档名 / 世界名" ), &search ) ) { refilter(); }
             ImGui::Separator();
             const float footer = ImGui::GetFrameHeightWithSpacing() + 8;
             const float height = std::max( 1.f, ImGui::GetContentRegionAvail().y - footer );
@@ -271,7 +303,7 @@ class browser : public cataimgui::window
                 ImGui::PopID();
             }
             follow_selection = false;
-            if( filtered.empty() ) { ImGui::TextWrapped( "%s", entries.empty() ? "暂无可读取的存档" : "没有匹配的存档" ); }
+            if( filtered.empty() ) { ImGui::TextWrapped( "%s", entries.empty() ? fp3d_ui::text( "No saved games available", "暂无可读取的存档" ) : fp3d_ui::text( "No matching saves", "没有匹配的存档" ) ); }
             ImGui::EndChild();
             ImGui::SameLine();
             ImGui::BeginChild( "save-details", ImVec2( 0, height ), ImGuiChildFlags_Borders );
@@ -287,39 +319,39 @@ class browser : public cataimgui::window
                     ImGui::BeginChild( "no-preview",
                                        ImVec2( width, std::min( width * 9.f / 16.f, height * .43f ) ),
                                        ImGuiChildFlags_Borders );
-                    ImGui::TextWrapped( "暂无存档截图\n下次保存时自动生成。" );
+                    ImGui::TextWrapped( fp3d_ui::text( "No preview yet.\nOne will be captured the next time you save.", "暂无存档截图\n下次保存时自动生成。" ) );
                     ImGui::EndChild();
                 }
                 cataimgui::draw_colored_text( e.save.decoded_name(), c_yellow );
                 ImGui::Separator();
-                ImGui::TextWrapped( "世界名称：%s", e.world->world_name.c_str() );
-                ImGui::TextWrapped( "角色名称：%s", e.save.decoded_name().c_str() );
-                ImGui::TextWrapped( "最后游玩：%s", time_text( e.last_played ).c_str() );
-                if( days >= 0 ) { ImGui::Text( "存档天数：第 %d 天", days ); }
-                else { ImGui::TextUnformatted( "存档天数：未知" ); }
+                ImGui::TextWrapped( fp3d_ui::text( "World: %s", "世界名称：%s" ), e.world->world_name.c_str() );
+                ImGui::TextWrapped( fp3d_ui::text( "Character: %s", "角色名称：%s" ), e.save.decoded_name().c_str() );
+                ImGui::TextWrapped( fp3d_ui::text( "Last played: %s", "最后游玩：%s" ), time_text( e.last_played ).c_str() );
+                if( days >= 0 ) { ImGui::Text( fp3d_ui::text( "Save age: day %d", "存档天数：第 %d 天" ), days ); }
+                else { ImGui::TextUnformatted( fp3d_ui::text( "Save age: unknown", "存档天数：未知" ) ); }
                 ImGui::Separator();
-                cataimgui::draw_colored_text( "存档难度（世界设置）", c_light_cyan );
+                cataimgui::draw_colored_text( fp3d_ui::text( "Difficulty (World Settings)", "存档难度（世界设置）" ), c_light_cyan );
                 for( const auto &line : difficulty ) { ImGui::TextWrapped( "%s", line.c_str() ); }
                 ImGui::Separator();
-                cataimgui::draw_colored_text( string_format( "加载的模组（%d）", mods.size() ), c_light_cyan );
+                cataimgui::draw_colored_text( string_format( fp3d_ui::text( "Loaded Mods (%d)", "加载的模组（%d）" ), mods.size() ), c_light_cyan );
                 for( const auto &id : mods ) {
                     const mod_id mod( id );
-                    const auto label = mod.is_valid() ? mod->name() : id + "（缺失）";
+                    const auto label = mod.is_valid() ? mod->name() : id + fp3d_ui::text( " (Missing)", "（缺失）" );
                     cataimgui::draw_colored_text( label, mod.is_valid() ? c_light_gray : c_light_red, width );
                 }
             }
             ImGui::EndChild();
             ImGui::Separator();
-            if( ImGui::Button( "返回 [Esc]" ) ) { is_open = false; }
+            if( ImGui::Button( fp3d_ui::text( "Back [Esc]", "返回 [Esc]" ) ) ) { is_open = false; }
             ImGui::SameLine();
-            ImGui::Text( "%d 个存档", static_cast<int>( filtered.size() ) );
+            ImGui::Text( fp3d_ui::text( "%d saves", "%d 个存档" ), static_cast<int>( filtered.size() ) );
             ImGui::SameLine();
-            const float button_width = ImGui::CalcTextSize( "读取存档 [Enter]" ).x +
+            const float button_width = ImGui::CalcTextSize( fp3d_ui::text( "Load Save [Enter]", "读取存档 [Enter]" ) ).x +
                                        ImGui::GetStyle().FramePadding.x * 2;
             ImGui::SetCursorPosX( std::max( ImGui::GetCursorPosX(),
                                            ImGui::GetWindowContentRegionMax().x - button_width ) );
             ImGui::BeginDisabled( selected < 0 );
-            if( ImGui::Button( "读取存档 [Enter]" ) ) { accepted = true; }
+            if( ImGui::Button( fp3d_ui::text( "Load Save [Enter]", "读取存档 [Enter]" ) ) ) { accepted = true; }
             ImGui::EndDisabled();
         }
 };

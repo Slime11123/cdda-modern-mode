@@ -8903,35 +8903,37 @@ bool has_mapgen_for( const std::string &key )
 
 bool jmapgen_objects::preview_terrain( std::vector<ter_id> &terrain ) const
 {
-    bool written = false;
     for( const auto &[place, object] : objects ) {
         const auto phase = object->phase();
         if( phase == mapgen_phase::nested_mapgen || phase == mapgen_phase::transform ||
             phase == mapgen_phase::removal || dynamic_cast<const jmapgen_make_rubble *>( object.get() ) ) {
-            continue;
+            return false;
         }
         if( phase != mapgen_phase::terrain ) {
             continue;
         }
         const auto *symbol = dynamic_cast<const jmapgen_terrain *>( object.get() );
         const auto *literal = symbol ? symbol->id.literal() : nullptr;
-        if( !literal || place.x.val != place.x.valmax || place.y.val != place.y.valmax ||
+        if( !literal ) {
+            return false;
+        }
+        if( literal->id().is_null() ) {
+            continue;
+        }
+        if( place.x.val != place.x.valmax || place.y.val != place.y.valmax ||
             place.z.val != 0 || place.z.valmax != 0 || place.repeat.val != 1 ||
             place.repeat.valmax != 1 || place.x.val < 0 || place.y.val < 0 ||
             place.x.val >= mapgensize.x() || place.y.val >= mapgensize.y() ) {
-            continue;
+            return false;
         }
-        if( *literal != ter_id() ) {
-            terrain[place.y.val * mapgensize.x() + place.x.val] = *literal;
-            written = true;
-        }
+        terrain[place.y.val * mapgensize.x() + place.x.val] = *literal;
     }
-    return written;
+    return true;
 }
 
 std::vector<ter_id> mapgen_function_json::preview_terrain( const oter_t &oter ) const
 {
-    if( !is_ready || predecessor_mapgen != oter_id() || expects_predecessor() ||
+    if( !is_ready || predecessor_mapgen != oter_str_id::NULL_ID() || expects_predecessor() ||
         !setmap_points.empty() || rotation.val != rotation.valmax ||
         mapgensize.x() != SEEX * 2 || mapgensize.y() != SEEY * 2 ) {
         return {};
@@ -8941,10 +8943,10 @@ std::vector<ter_id> mapgen_function_json::preview_terrain( const oter_t &oter ) 
         return {};
     }
     const auto area = mapgensize.x() * mapgensize.y();
-    std::vector<ter_id> terrain( area, fill ? *fill : ter_id() );
-    const bool placed = objects.preview_terrain( terrain );
-    if( ( !placed && !fill ) ||
-        std::find( terrain.begin(), terrain.end(), ter_id() ) != terrain.end() ) {
+    const ter_id no_terrain = ter_str_id::NULL_ID().id();
+    std::vector<ter_id> terrain( area, fill ? *fill : no_terrain );
+    if( !objects.preview_terrain( terrain ) ||
+        std::find( terrain.begin(), terrain.end(), no_terrain ) != terrain.end() ) {
         return {};
     }
     const int turns = ( rotation.val + ( oter.is_rotatable() || oter.is_linear() ?

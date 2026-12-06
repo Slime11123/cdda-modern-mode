@@ -645,8 +645,7 @@ bool cataimgui::client::render_overlay( ImDrawData *draw_data, SDL_Texture *back
 
 void cataimgui::client::present_overlay()
 {
-    if( overlay_ready && ( fp3d_compositor::turn_based() || fp3d_compositor::aiming::active() ||
-                           fp3d_compositor::context_dropdown_open() ) && ui_adaptor::has_imgui() ) {
+    if( overlay_ready && fp3d_compositor::needs_separate_ui_overlay() && ui_adaptor::has_imgui() ) {
         RenderTexturePixels( sdl_renderer.get(), overlay.get(), nullptr, nullptr );
     }
 }
@@ -659,8 +658,7 @@ void cataimgui::client::end_frame()
 #if defined(TILES) && defined(ENABLE_FP3D)
     overlay_ready = false;
     SDL_Texture *background = SDL_GetRenderTarget( sdl_renderer.get() );
-    if( !background || ( !fp3d_compositor::turn_based() && !fp3d_compositor::aiming::active() &&
-                         !fp3d_compositor::context_dropdown_open() ) ||
+    if( !background || !fp3d_compositor::needs_separate_ui_overlay() ||
         !render_overlay( draw_data, background ) )
 #endif
     {

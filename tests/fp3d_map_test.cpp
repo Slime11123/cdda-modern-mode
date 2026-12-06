@@ -1,3 +1,9 @@
+#include <string_view>
+#include "avatar_action.h"
+#include "fp3d_camera.h"
+#include "fp3d_compositor.h"
+#include "gates.h"
+#include "vehicle.h"
 #include "fp3d_map.h"
 #if defined(TILES) && defined(ENABLE_FP3D)
 #include <algorithm>
@@ -13,6 +19,7 @@
 #include "cata_scope_helpers.h"
 #include "map.h"
 #include "map_helpers.h"
+#include "monster.h"
 #include "map_scale_constants.h"
 #include "omdata.h"
 #include "overmap.h"
@@ -236,3 +243,197 @@ TEST_CASE( "fp3d_map_note_writes_reject_unloaded_regions_and_invalid_layers", "[
     CHECK( get_avatar().get_moves() == moves );
 }
 #endif
+
+#if defined(TILES) && defined(ENABLE_FP3D) && defined(_WIN32)
+TEST_CASE( "Native doors and combat queue their confirmed 3D player activities",
+           "[.][fp3d][vrm][door_activity][unarmed_activity]" )
+{
+    struct video_scope {
+        ~video_scope() {
+            SDL_QuitSubSystem( SDL_INIT_VIDEO );
+        }
+    };
+    REQUIRE( SDL_InitSubSystem( SDL_INIT_VIDEO ) );
+    const video_scope video;
+    const std::unique_ptr<SDL_Window, decltype( &SDL_DestroyWindow )> window(
+        SDL_CreateWindow( "Door activity regression", 192, 128, SDL_WINDOW_HIDDEN ), SDL_DestroyWindow );
+    REQUIRE( window );
+    const std::unique_ptr<SDL_GPUDevice, decltype( &SDL_DestroyGPUDevice )> device(
+        SDL_CreateGPUDevice( SDL_GPU_SHADERFORMAT_DXBC | SDL_GPU_SHADERFORMAT_DXIL,
+                             false, "direct3d12" ), SDL_DestroyGPUDevice );
+    REQUIRE( device );
+    const std::unique_ptr<SDL_Renderer, decltype( &SDL_DestroyRenderer )> renderer(
+        SDL_CreateGPURenderer( device.get(), window.get() ), SDL_DestroyRenderer );
+    REQUIRE( renderer );
+    struct compositor_scope {
+        ~compositor_scope() {
+            fp3d_compositor::release();
+        }
+    } compositor;
+    fp3d_compositor::attach( renderer.get(), window.get() );
+    fp3d_compositor::apply_modes( true, true );
+    fp3d_compositor::set_input_context( "DEFAULTMODE" );
+    REQUIRE( fp3d_compositor::view_3d() );
+    fp3d_compositor::set_camera_mode( fp3d_camera::view_mode::overhead );
+    REQUIRE( fp3d_compositor::overhead() );
+
+    struct log_scope {
+        SDL_LogOutputFunction old = nullptr;
+        void *data = nullptr;
+        SDL_LogPriority priority = SDL_GetLogPriority( SDL_LOG_CATEGORY_RENDER );
+        unsigned door_events = 0;
+        unsigned punch_events = 0;
+        unsigned armed_events = 0;
+        std::string last_punch;
+        log_scope() {
+            SDL_GetLogOutputFunction( &old, &data );
+            SDL_SetLogPriority( SDL_LOG_CATEGORY_RENDER, SDL_LOG_PRIORITY_INFO );
+            SDL_SetLogOutputFunction( callback, this );
+        }
+        ~log_scope() {
+            SDL_SetLogOutputFunction( old, data );
+            SDL_SetLogPriority( SDL_LOG_CATEGORY_RENDER, priority );
+        }
+        static void SDLCALL callback( void *userdata, int category, SDL_LogPriority level,
+                                      const char *message ) {
+            auto &self = *static_cast<log_scope *>( userdata );
+            if( category == SDL_LOG_CATEGORY_RENDER &&
+                std::string_view( message ).find( "queued player activity Door Interact" ) !=
+                std::string_view::npos ) {
+                ++self.door_events;
+            } else if( category == SDL_LOG_CATEGORY_RENDER ) {
+                const std::string_view line( message );
+                if( line.find( "queued player activity Unarmed Punch" ) != std::string_view::npos ) {
+                    ++self.punch_events;
+                    self.last_punch = message;
+                }
+                self.armed_events += line.find( "queued player activity Melee" ) != std::string_view::npos;
+            }
+            if( self.old ) {
+                self.old( self.data, category, level, message );
+            }
+        }
+    } logs;
+
+    clear_map();
+    clear_avatar();
+    map &here = get_map();
+    avatar &you = get_avatar();
+    const tripoint_bub_ms start( 60, 60, 0 );
+    const tripoint_bub_ms door = start + tripoint_rel_ms::east;
+    const auto closed = ter_str_id( "t_door_c" ).id();
+    const auto opened = ter_str_id( "t_door_o" ).id();
+    const auto locked = ter_str_id( "t_door_locked" ).id();
+    you.setpos( here, start );
+    here.ter_set( door, closed );
+
+    REQUIRE( here.open_door( you, door, true, true ) );
+    CHECK( here.ter( door ) == closed );
+    CHECK( logs.door_events == 0 );
+    REQUIRE( here.open_door( you, door, true ) );
+    CHECK( here.ter( door ) == opened );
+    CHECK( logs.door_events == 1 );
+    doors::close_door( here, you, door );
+    CHECK( here.ter( door ) == closed );
+    CHECK( logs.door_events == 2 );
+    doors::close_door( here, you, door );
+    CHECK( logs.door_events == 2 );
+
+    here.ter_set( door, locked );
+    CHECK_FALSE( here.open_door( you, door, false ) );
+    CHECK( logs.door_events == 2 );
+    REQUIRE( here.open_door( you, door, true ) );
+    CHECK( here.ter( door ) == opened );
+    CHECK( logs.door_events == 3 );
+    you.setpos( here, door );
+    doors::close_door( here, you, door );
+    CHECK( here.ter( door ) == opened );
+    CHECK( logs.door_events == 3 );
+    you.setpos( here, start );
+
+    const auto closed_gate = ter_str_id( "t_fencegate_c" ).id();
+    const auto opened_gate = ter_str_id( "t_fencegate_o" ).id();
+    here.ter_set( door, closed_gate );
+    REQUIRE( here.open_door( you, door, true ) );
+    CHECK( here.ter( door ) == opened_gate );
+    CHECK( logs.door_events == 4 );
+    doors::close_door( here, you, door );
+    CHECK( here.ter( door ) == closed_gate );
+    CHECK( logs.door_events == 5 );
+
+    here.ter_set( door, ter_str_id( "t_pavement" ).id() );
+    vehicle *car = here.add_vehicle( vproto_id( "none" ), door, 0_degrees, 0, 0, false );
+    REQUIRE( car );
+    REQUIRE( car->install_part( here, point_rel_ms::zero, vpart_id( "frame" ) ) >= 0 );
+    const int car_door = car->install_part( here, point_rel_ms::zero, vpart_id( "door" ) );
+    REQUIRE( car_door >= 0 );
+    car->set_owner( you );
+    here.add_vehicle_to_cache( car );
+    REQUIRE( here.veh_at( door ) );
+    car->close( here, car_door );
+    REQUIRE_FALSE( car->part( car_door ).open );
+    REQUIRE( avatar_action::move( you, here, tripoint_rel_ms::east ) );
+    CHECK( car->part( car_door ).open );
+    CHECK( you.pos_bub( here ) == start );
+    CHECK( logs.door_events == 6 );
+    doors::close_door( here, you, door );
+    CHECK_FALSE( car->part( car_door ).open );
+    CHECK( logs.door_events == 7 );
+    here.destroy_vehicle( car );
+
+    monster &target = spawn_test_monster( "mon_zombie", door );
+    REQUIRE_FALSE( you.get_wielded_item() );
+    you.set_moves( 100 );
+    you.melee_attack( target, false );
+    CHECK( logs.punch_events == 1 );
+    CHECK( logs.armed_events == 0 );
+
+    you.set_wielded_item( item( itype_id( "bat" ) ) );
+    REQUIRE( you.get_wielded_item() );
+    you.set_moves( 100 );
+    you.melee_attack( target, false );
+    CHECK( logs.punch_events == 1 );
+    CHECK( logs.armed_events == 1 );
+
+    you.set_wielded_item( item( itype_id( "longbow" ) ) );
+    REQUIRE( you.get_wielded_item()->is_gun() );
+    you.set_moves( 100 );
+    you.melee_attack( target, false );
+    CHECK( logs.punch_events == 2 );
+    CHECK( logs.armed_events == 1 );
+
+    tripoint_bub_ms smash = start + tripoint_rel_ms::west;
+    here.ter_set( smash, closed );
+    you.set_moves( 100 );
+    REQUIRE( you.smash( smash ).did_smash );
+    CHECK( logs.punch_events == 3 );
+    CHECK( logs.armed_events == 1 );
+
+    you.set_wielded_item( item( itype_id( "bat" ) ) );
+    here.ter_set( smash, closed );
+    you.set_moves( 100 );
+    REQUIRE( you.smash( smash ).did_smash );
+    CHECK( logs.punch_events == 3 );
+    CHECK( logs.armed_events == 2 );
+
+    // Advance/autoattack must use the confirmed hostile, not the last swing,
+    // the cursor, an adjacent floor tile, or the avatar's previous facing.
+    clear_creatures();
+    you.set_wielded_item( item() );
+    const tripoint_bub_ms southwest = start + tripoint_rel_ms( -1, 1, 0 );
+    here.ter_set( southwest, ter_str_id( "t_pavement" ).id() );
+    here.build_map_cache( southwest.z() );
+    monster &auto_target = spawn_test_monster( "mon_zombie", southwest );
+    REQUIRE( you.sees( here, auto_target ) );
+    you.set_moves( 100 );
+    avatar_action::autoattack( you, here );
+    CHECK( you.pos_bub( here ) == start );
+    REQUIRE( logs.punch_events == 4 );
+    CHECK( logs.last_punch.find( "yaw=-135.0" ) != std::string::npos );
+
+    clear_creatures();
+    you.set_moves( 100 );
+    avatar_action::autoattack( you, here );
+    CHECK( logs.punch_events == 4 );
+}
+#endif // Windows SDL3 3D

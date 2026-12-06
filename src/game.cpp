@@ -3698,7 +3698,7 @@ bool game::load( const save_t &name )
     }
     const char *light_diag = std::getenv( "CDDA_FP3D_LIGHT_DIAGNOSTICS" );
     if( light_diag && std::string( light_diag ) == "1" ) {
-        std::ofstream file( "C:/Users/StickySlime/Documents/Codex/Projects/cdda3dproject/qa/LIGHT_LAB_DIAGNOSTICS.txt" );
+        std::ofstream file( "LIGHT_LAB_DIAGNOSTICS.txt" );
         const std::array<std::pair<const char *, point>, 4> test_points = {{
                 { "powered", point( 3, -2 ) }, { "battery", point( 4, -2 ) },
                 { "off", point( 4, -3 ) }, { "isolated", point( -4, -2 ) }

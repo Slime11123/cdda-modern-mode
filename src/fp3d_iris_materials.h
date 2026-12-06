@@ -3,6 +3,7 @@
 #define CATA_SRC_FP3D_IRIS_MATERIALS_H
 #if defined(TILES) && defined(ENABLE_FP3D)
 #include <array>
+#include <cstdint>
 #include <map>
 #include <optional>
 #include <string>
@@ -33,6 +34,7 @@ struct virtual_material {
 };
 
 virtual_material terrain_material( const fp3d_snapshot::cell &tile );
+virtual_material distant_water_material( const std::string &terrain, bool deep );
 virtual_material vegetation_material( std::string_view id, bool tree );
 
 // Build one map per property document, after any conditional rules have been
@@ -44,6 +46,7 @@ class material_id_map
         std::optional<int> resolve( const virtual_material &material ) const;
         bool has_selector( const std::string &id ) const;
         size_t unsupported_selectors() const;
+        std::uint64_t identity() const { return identity_; }
 
     private:
         struct selector {
@@ -52,6 +55,7 @@ class material_id_map
         };
         std::map<std::string, std::vector<selector>> selectors_;
         size_t unsupported_ = 0;
+        std::uint64_t identity_;
 };
 
 std::optional<int> glass_material_id( const material_id_map &materials, const std::string &id );

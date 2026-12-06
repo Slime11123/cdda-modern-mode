@@ -5,7 +5,9 @@
 #if defined(TILES) && defined(ENABLE_FP3D)
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "coordinates.h"
@@ -30,6 +32,9 @@ namespace fp3d_vehicle
 enum class role : unsigned char {
     frame, wheel, door, window, roof, seat, engine, cargo, armor, body, light, other
 };
+
+// Top of the standard cabin cushion, including its upholstery layer.
+inline constexpr float cabin_seat_surface = .592f;
 
 // Entirely owned game-thread snapshot. No map, vehicle or part pointers
 // survive into the rendering stage.
@@ -84,6 +89,26 @@ struct gpu_vehicle_counts {
     unsigned wheels = 0;
     unsigned modular_parts = 0;
     unsigned connected_shells = 0;
+    unsigned camera_skipped_bodies = 0;
+};
+struct gpu_body_bounds {
+    std::array<float, 3> min;
+    std::array<float, 3> max;
+};
+struct gpu_body_visibility {
+    struct entry {
+        vehicle_view source;
+        tripoint_abs_ms scene_origin;
+        gpu_body_bounds bounds;
+        unsigned atlas_revision;
+        double wheel_distance;
+        float steering;
+        float rotor;
+        std::uint64_t last_frame;
+    };
+    std::unordered_map<std::uintptr_t, entry> entries;
+    std::uint64_t frame = 0;
+    using visibility_test = std::function<bool( const gpu_body_bounds & )>;
 };
 struct gpu_vehicle_draw_group {
     std::size_t first_range;
@@ -98,7 +123,9 @@ gpu_vehicle_counts append_gpu_vehicle_geometry( const fp3d_snapshot::scene_snaps
                             const tripoint_abs_ms *highlighted_cargo = nullptr,
                             std::vector<gpu_vehicle_draw_group> *groups = nullptr,
                             std::uint64_t animation_ms = 0,
-                            const fp3d_camera::offset *rider_visual = nullptr );
+                            const fp3d_camera::offset *rider_visual = nullptr,
+                            gpu_body_visibility *camera_visibility = nullptr,
+                            const gpu_body_visibility::visibility_test &body_hidden = {} );
 unsigned append_gpu_vehicle_glass( const fp3d_snapshot::scene_snapshot &scene,
                                    const fp3d_camera::frustum &view, fp3d_camera::offset camera,
                                    fp3d_geometry::mesh &mesh,

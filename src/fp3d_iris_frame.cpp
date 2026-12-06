@@ -19,14 +19,21 @@ constexpr std::array<std::string_view, 19> categories{
     "NONE", "TAIGA", "EXTREME_HILLS", "JUNGLE", "MESA", "PLAINS", "SAVANNA", "ICY", "THE_END",
     "BEACH", "FOREST", "OCEAN", "DESERT", "RIVER", "SWAMP", "MUSHROOM", "NETHER", "MOUNTAIN", "UNDERGROUND"
 };
-constexpr std::array<std::string_view, 13> biomes{
+constexpr std::array<std::string_view, 22> biomes{
     "PLAINS", "FOREST", "SWAMP", "RIVER", "OCEAN", "BEACH", "DRIPSTONE_CAVES", "DESERT",
-    "SNOWY_PLAINS", "TAIGA", "JUNGLE", "PALE_GARDEN", "BADLANDS"
+    "SNOWY_PLAINS", "TAIGA", "JUNGLE", "PALE_GARDEN", "BADLANDS",
+    "FROZEN_RIVER", "FROZEN_OCEAN", "COLD_OCEAN", "LUKEWARM_OCEAN", "WARM_OCEAN",
+    "SNOWY_BEACH", "SNOWY_TAIGA", "MANGROVE_SWAMP", "SAVANNA"
 };
 constexpr std::array<std::string_view, 3> precipitation_types{ "NONE", "RAIN", "SNOW" };
 
-enum biome_id { plains, forest, swamp, river, ocean, beach, caves, desert, snowy_plains, taiga, jungle };
-enum biome_category { cat_taiga = 1, cat_jungle = 3, cat_plains = 5, cat_icy = 7, cat_beach = 9,
+enum biome_id {
+    plains, forest, swamp, river, ocean, beach, caves, desert, snowy_plains, taiga, jungle,
+    pale_garden, badlands, frozen_river, frozen_ocean, cold_ocean, lukewarm_ocean, warm_ocean,
+    snowy_beach, snowy_taiga, mangrove_swamp, savanna, biome_count
+};
+static_assert( biomes.size() == biome_count );
+enum biome_category { cat_taiga = 1, cat_jungle = 3, cat_plains = 5, cat_savanna, cat_icy = 7, cat_beach = 9,
                       cat_forest, cat_ocean, cat_desert, cat_river, cat_swamp, cat_underground = 18 };
 } // namespace
 
@@ -56,8 +63,10 @@ std::optional<int> biome_constant( std::string_view name )
 biome_inputs map_scene_biome( const fp3d_snapshot::scene_biome &biome )
 {
     using landscape = fp3d_snapshot::landscape_climate;
-    const float humidity = std::clamp( biome.mean_humidity / 100.f, 0.f, 1.f );
-    const float celsius = biome.mean_temperature_c;
+    const float humidity = std::isfinite( biome.mean_humidity ) ?
+                           std::clamp( biome.mean_humidity / 100.f, 0.f, 1.f ) : .5f;
+    const float celsius = std::isfinite( biome.mean_temperature_c ) ?
+                          biome.mean_temperature_c : 12.f;
     // CDDA has regional mean humidity, not annual precipitation totals.
     // Use the mean as a stable climate estimate independent of today's rain.
     biome_inputs mapped{ plains, cat_plains, celsius <= 0.f ? 2 : 1, humidity,
@@ -70,23 +79,31 @@ biome_inputs map_scene_biome( const fp3d_snapshot::scene_biome &biome )
             break;
         case landscape::river:
         case landscape::lake:
-            mapped.id = river;
+            mapped.id = celsius <= 0.f ? frozen_river : river;
             mapped.category = cat_river;
             break;
         case landscape::ocean:
-            mapped.id = ocean;
+            // Distinguish climates using stable regional means; transient
+            // weather should never swap a pack's water palette.
+            mapped.id = celsius <= 0.f ? frozen_ocean : celsius < 8.f ? cold_ocean :
+                        celsius >= 24.f ? warm_ocean : celsius >= 18.f ? lukewarm_ocean : ocean;
             mapped.category = cat_ocean;
             break;
         case landscape::beach:
-            mapped.id = beach;
+            mapped.id = celsius <= 0.f ? snowy_beach : beach;
             mapped.category = cat_beach;
             break;
         case landscape::wetland:
-            mapped.id = swamp;
+        case landscape::coastal_wetland:
+            mapped.id = biome.landscape == landscape::coastal_wetland &&
+                        celsius >= 18.f && humidity >= .65f ? mangrove_swamp : swamp;
             mapped.category = cat_swamp;
             break;
         case landscape::forest:
             if( celsius <= 0.f ) {
+                mapped.id = snowy_taiga;
+                mapped.category = cat_taiga;
+            } else if( celsius < 8.f ) {
                 mapped.id = taiga;
                 mapped.category = cat_taiga;
             } else if( celsius >= 15.f && humidity >= 0.75f ) {
@@ -97,6 +114,15 @@ biome_inputs map_scene_biome( const fp3d_snapshot::scene_biome &biome )
                 mapped.category = cat_forest;
             }
             break;
+        case landscape::brushland:
+            // Warm, relatively dry brushland is a better savanna analogue
+            // than built-up land or unclassified plains with the same climate.
+            if( celsius >= 18.f && humidity > .25f && humidity <= .55f ) {
+                mapped.id = savanna;
+                mapped.category = cat_savanna;
+                break;
+            }
+            [[fallthrough]];
         case landscape::plains:
             if( humidity <= 0.25f && celsius >= 5.f ) {
                 mapped.id = desert;
@@ -154,7 +180,8 @@ std::array<double, 3> frame_view::camera_position() const
 std::optional<frame_inputs> frame_history::prepare( const fp3d_snapshot::scene_snapshot &scene,
         const fp3d_camera::pose &camera, const fp3d_gpu_camera_math::matrix4 &clip_from_scene,
         int width, int height, bool overhead, world_clock clock, std::uint64_t history_epoch,
-        std::array<int, 2> eye_brightness, float lightning_flash, bool camera_transition ) const
+        std::array<int, 2> eye_brightness, float lightning_flash, bool camera_transition,
+        std::optional<bool> camera_underwater ) const
 {
     if( width <= 0 || height <= 0 || !std::isfinite( camera.yaw ) ||
         !std::isfinite( camera.pitch ) || !std::isfinite( camera.eye.x ) ||
@@ -166,7 +193,8 @@ std::optional<frame_inputs> frame_history::prepare( const fp3d_snapshot::scene_s
     const frame_view view{
         clip_from_scene, { scene.origin.x(), scene.origin.y(), scene.origin.z() },
         { camera.eye.x, camera.eye.height, camera.eye.y }, width, height, overhead,
-        !overhead && scene.player_underwater ? 1 : 0, camera_transition, camera.yaw, camera.pitch
+        !overhead && camera_underwater.value_or( scene.player_underwater ) ? 1 : 0,
+        camera_transition, camera.yaw, camera.pitch
     };
     std::optional<frame_view> previous;
     // F6 moves the eye and switches the visible geometry mask over multiple

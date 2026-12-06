@@ -46,13 +46,23 @@ struct activity_bank_definition {
     activity_action end;
 };
 
-inline constexpr std::array<activity_bank_definition, 3> activity_banks{ {
-    { "activity-ual1.glb", "bb1b92c08b9cf4e4ec6406d2aa92f9f2f671095dc9822c368ee21108131282ad",
+inline constexpr std::array<activity_bank_definition, 8> activity_banks{ {
+    { "activity-ual1.glb", "678e89949229decb092897d5b009b54466d84fec7a842b2a2203f4cd3882977d",
       activity_action::swim, activity_action::harvest },
     { "activity-ual2.glb", "b81843bf41196b739f9bb38a150623c942f6075112b0de64f7e6e49da70ceec2",
       activity_action::harvest, activity_action::standing_work },
-    { "activity-mesh2motion.glb", "6cbf94992296fb937d532090248d9b9b99c556f69d7435766da6d871e55a308a",
-      activity_action::standing_work, activity_action::count }
+    { "activity-mesh2motion.glb", "2aa2ba731a2a86d602ed2ef1941e1516b114c4f5291aa63cbc5ed6035f6ee812",
+      activity_action::standing_work, activity_action::pick_up_low },
+    { "activity-ual1-kneeling.glb", "780bb6bbf2edc7ae56821e16cf3489bc7339a65ded7d316b9aeea06ed0facbef",
+      activity_action::pick_up_low, activity_action::nod_yes },
+    { "activity-ual2-yes.glb", "5c9a8ea02deced682c00129190acf7f97685ae775e6b9bc1909dca0b46bfa745",
+      activity_action::nod_yes, activity_action::unarmed_punch },
+    { "activity-unarmed.glb", "1eb5d8e5e6c2a97280d6396527ee33416c67d11b881dfd69e34694fc30f0e497",
+      activity_action::unarmed_punch, activity_action::throw_item },
+    { "activity-everyday.glb", "a944659097e81cd74e0d5b8840caa264f56bdd1c2333d4a2fbfb0d6be6b898aa",
+      activity_action::throw_item, activity_action::melee_stab },
+    { "activity-kaykit-melee.glb", "4d5dfed2b225093156d928936539748fa14c37c1b32533fdcef56f81daf42a6d",
+      activity_action::melee_stab, activity_action::count }
 } };
 
 struct activity_animation_bank {

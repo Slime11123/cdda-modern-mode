@@ -1,0 +1,2 @@
+Unarmed Punch: Punch_cross_right_2 from Quaternius Universal Animation Library.
+Retargeted and released under CC0 1.0 by KinemIQ: https://github.com/Kinemiq/free-game-animations/releases/tag/v1.0

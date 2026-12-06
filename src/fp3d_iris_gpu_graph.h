@@ -9,14 +9,17 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <functional>
 #include <iterator>
 #include <map>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
 
+#include "cata_scope_helpers.h"
 #include "fp3d_iris_gpu_images.h"
 #include "fp3d_gpu_mesh.h"
 
@@ -409,6 +412,11 @@ inline bool record_gpu_graph( SDL_GPUCommandBuffer *command,
         SDL_EndGPUCopyPass( copy );
     }
     std::map<SDL_GPUTexture *, std::string_view> mip_contents;
+    std::set<std::string_view> readonly_contents;
+    static const bool measure_gpu_stages = [] {
+        const char *enabled = std::getenv( "CDDA_QA_D3D12_TIMESTAMPS" );
+        return enabled && std::string_view( enabled ) == "1";
+    }();
     for( const auto &pass : passes ) {
         const auto sampled_texture = [&]( const std::string &name ) {
             return pass.mipmapped_inputs.count( name ) ? mip_texture( name ) : lookup( name );
@@ -428,16 +436,34 @@ inline bool record_gpu_graph( SDL_GPUCommandBuffer *command,
             readonly_bindings.push_back( integer_graph_format( image_specs.at( name ).format ) ?
                                          lookup( name ) : readonly_images.at( name ).get() );
         }
-        if( pass.kind != pass_kind::compute && before_graphics && !before_graphics( pass ) ) {
-            return false;
+        if( pass.kind != pass_kind::compute && before_graphics ) {
+            if( !before_graphics( pass ) ) {
+                return false;
+            }
+            // Native overlays and recursive depth passes can update inputs in place.
+            readonly_contents.clear();
         }
         if( before_graphics && !pass.native_color.empty() ) {
             // Native overlays may update the color attachment in place.
             mip_contents.erase( mip_texture( pass.native_color ) );
         }
+        std::optional<on_out_of_scope> finish_gpu_stage;
+        if( measure_gpu_stages ) {
+            const std::string marker = "CDDA Iris begin: " + pass.program;
+            SDL_InsertGPUDebugLabel( command, marker.c_str() );
+            finish_gpu_stage.emplace( [command] {
+                SDL_InsertGPUDebugLabel( command, "CDDA Iris end" );
+            } );
+        }
         const bool skip_dispatch = pass.kind == pass_kind::compute && compute.at( pass.program ).skip_dispatch;
-        const bool needs_readonly_copy = !skip_dispatch && std::any_of( pass.reads.begin() + sampled, pass.reads.end(),
-        [&]( const std::string &name ) { return !integer_graph_format( image_specs.at( name ).format ); } );
+        std::vector<size_t> readonly_updates;
+        for( size_t index = sampled; !skip_dispatch && index < pass.reads.size(); ++index ) {
+            const auto &name = pass.reads[index];
+            if( !integer_graph_format( image_specs.at( name ).format ) &&
+                readonly_contents.insert( name ).second ) {
+                readonly_updates.push_back( index );
+            }
+        }
         std::vector<const std::string *> mip_updates;
         for( const auto &name : pass.mipmapped_inputs ) {
             auto &cached = mip_contents[mip_texture( name )];
@@ -446,7 +472,7 @@ inline bool record_gpu_graph( SDL_GPUCommandBuffer *command,
                 mip_updates.push_back( &name );
             }
         }
-        if( !pass.color_loads.empty() || !pass.depth_load.empty() || needs_readonly_copy ||
+        if( !pass.color_loads.empty() || !pass.depth_load.empty() || !readonly_updates.empty() ||
             !mip_updates.empty() ) {
             auto *copy = SDL_BeginGPUCopyPass( command );
             if( !copy ) {
@@ -473,12 +499,9 @@ inline bool record_gpu_graph( SDL_GPUCommandBuffer *command,
                 const SDL_GPUTextureLocation to{ mip_texture( name ), 0, 0, 0, 0, 0 };
                 SDL_CopyGPUTextureToTexture( copy, &from, &to, spec.width, spec.height, 1, false );
             }
-            for( size_t index = sampled; !skip_dispatch && index < pass.reads.size(); ++index ) {
+            for( const size_t index : readonly_updates ) {
                 const auto &name = pass.reads[index];
                 const auto &spec = image_specs.at( name );
-                if( integer_graph_format( spec.format ) ) {
-                    continue;
-                }
                 SDL_GPUTextureLocation from{};
                 from.texture = lookup( name );
                 SDL_GPUTextureLocation to{};
@@ -647,8 +670,12 @@ inline bool record_gpu_graph( SDL_GPUCommandBuffer *command,
             SDL_DrawGPUPrimitives( render, 3, 1, 0, 0 );
         }
         SDL_EndGPURenderPass( render );
-        if( after_graphics && !after_graphics( pass ) ) {
-            return false;
+        finish_gpu_stage.reset();
+        if( after_graphics ) {
+            if( !after_graphics( pass ) ) {
+                return false;
+            }
+            readonly_contents.clear();
         }
     }
     return true;
