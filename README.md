@@ -22,15 +22,21 @@ Explore CDDA's world in a first-person 3D perspective, or switch back to classic
 | :---: | :---: |
 | ![Rain and Photon-style lighting](docs/images/photon-rainy-2026-11-08.png) | ![Clear daylight and outdoor shadows](docs/images/photon-clear-2026-11-08.png) |
 
-**Indoor 3D and furniture**
+**Actual gameplay: third-person 3D**
 
-![Kitchen gameplay](docs/images/ingame-demo-kitchen-3d.png)
+![Third-person gameplay with the default DeepSeek avatar](docs/images/ingame-gameplay-third-person-2026-12-06.png)
 
 **Modern inventory and nested pockets**
 
-![CDDA Modern Mode inventory equipment and nested pockets screenshot](docs/images/ingame-inventory-modern-ui-2026-11-08.png)
+![CDDA Modern Mode inventory equipment and nested pockets screenshot](docs/images/ingame-inventory-modern-ui-2026-12-06.png)
 
 *Actual development screenshots supplied by the developer. Graphics and performance depend on settings and hardware.*
+
+## Default 3D player model and animation credits
+
+- **DeepSeek Whale-tail Maid:** Original Blender model and character by **xxxxxxur**, from [deepseek-blender-model](https://github.com/xxxxxxur/deepseek-blender-model). The game uses a VRM 1.0 adaptation converted by this project, with game-ready skeletal binding, facial expressions, toon materials and secondary-motion setup. The model is separate from the game's code license and is distributed under [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/). See the [model credit and license notice](data/playermodels/DeepSeek/LICENSE.txt).
+- **Default selection:** New settings use DeepSeek when the bundled VRM is present. You can still choose the original player sprite or another model in **F5 → Player Model**. Existing selections are preserved. Already published Windows downloads are unchanged.
+- **Animation packs (CC0 1.0):** Quaternius [Universal Animation Library Standard](https://quaternius.com/packs/universalanimationlibrary.html) ([download page](https://quaternius.itch.io/universal-animation-library)), [Universal Animation Library 2 Standard](https://quaternius.com/packs/universalanimationlibrary2.html) ([download page](https://quaternius.itch.io/universal-animation-library-2)), and [Mesh2Motion](https://github.com/Mesh2Motion/mesh2motion-app#licenses) ([source assets](https://github.com/Mesh2Motion/mesh2motion-assets)). See [the animation bundle credits](data/playeranimations/README.md).
 
 ## Latest source development (2026-12-05)
 

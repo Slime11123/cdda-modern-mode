@@ -2,6 +2,7 @@
 #if defined(TILES) && defined(ENABLE_FP3D)
 #include "fp3d_hud.h"
 #include "fp3d_menu_startup.h"
+#include "fp3d_vrm_catalog.h"
 #endif
 
 #include <cfloat>
@@ -2189,7 +2190,7 @@ void options_manager::add_options_interface()
              50, 130, 80 );
         add( "FP3D_PLAYER_VRM", page_id, to_translation( "玩家角色模型" ),
              to_translation( "选择 playermodels 中的 VRM 或 PMX 文件。使用相对路径，留空时显示原版人物贴图。" ),
-             "", 1024 );
+             fp3d_vrm::default_game_model_selection(), 1024 );
         add( "FP3D_PLAYER_LAST_VRM", page_id, to_translation( "最近使用的 VRM" ),
              to_translation( "从人物设置切回 VRM 时优先恢复此模型。" ), "", 1024 );
         add( "FP3D_PLAYER_LAST_PMX", page_id, to_translation( "最近使用的 MMD" ),

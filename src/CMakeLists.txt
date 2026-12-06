@@ -177,6 +177,11 @@ if (TILES)
             install(DIRECTORY ${CMAKE_SOURCE_DIR}/data/playeranimations
                     DESTINATION ${CMAKE_INSTALL_BINDIR}
                     COMPONENT playeranimations)
+            # This third-party asset has its own noncommercial license notice.
+            install(DIRECTORY "${CMAKE_SOURCE_DIR}/data/playermodels/DeepSeek"
+                    DESTINATION "${CMAKE_INSTALL_BINDIR}/playermodels"
+                    COMPONENT playermodels
+                    FILES_MATCHING PATTERN "DeepSeek.vrm" PATTERN "LICENSE.txt")
         endif ()
     endif ()
 

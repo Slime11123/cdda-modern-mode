@@ -385,6 +385,15 @@ std::filesystem::path game_model_directory()
     return model_directory();
 }
 
+std::string default_game_model_selection()
+{
+    constexpr const char *selection = "DeepSeek/DeepSeek.vrm";
+    const auto directory = game_model_directory();
+    std::error_code error;
+    return !directory.empty() && fs::is_regular_file( directory / selection, error ) ?
+           selection : "";
+}
+
 std::filesystem::path game_cache_directory()
 {
     return fs::u8path( PATH_INFO::user_dir() ) / "cache" / "playermodels";
