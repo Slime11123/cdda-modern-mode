@@ -518,6 +518,11 @@ void loading_ui::show( const std::string &context, const std::string &step )
     present( false );
 }
 
+bool loading_ui::active()
+{
+    return gLUI != nullptr;
+}
+
 void loading_ui::done()
 {
     if( gLUI != nullptr ) {

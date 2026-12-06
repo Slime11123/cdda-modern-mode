@@ -10,6 +10,8 @@
 #include <string>
 
 #include "catch/catch.hpp"
+#include "options.h"
+#include "cata_scope_helpers.h"
 
 #include "fp3d_iris_layout.h"
 #include "fp3d_mmd_actions.h"
@@ -18,6 +20,8 @@
 #include "fp3d_vrm_cache.h"
 #include "fp3d_vrm_catalog.h"
 #include "fp3d_vrm_loader.h"
+#include "fp3d_vrm_retarget.h"
+#include "fp3d_vrm_rotation.h"
 #include "path_info.h"
 
 namespace
@@ -951,4 +955,73 @@ TEST_CASE( "VRM retarget disk cache tracks skeleton and animation changes", "[.]
     }
     REQUIRE( fs::remove( entries ) );
     REQUIRE( fs::remove( root ) );
+}
+
+TEST_CASE( "Local PMX model keeps upright actions above its pelvis", "[.][fp3d][mmd_upright_asset]" )
+{
+    using namespace fp3d_vrm;
+    const char *root = std::getenv( "CDDA_PMX_UPRIGHT_ROOT" );
+    const char *animations = std::getenv( "CDDA_VRM_TEST_ANIMATIONS" );
+    REQUIRE( root );
+    REQUIRE( animations );
+    model_catalog catalog( fs::u8path( root ) );
+    catalog.refresh();
+    std::ifstream stream( fs::u8path( animations ), std::ios::binary );
+    REQUIRE( stream );
+    const auto actions = load_player_animations( std::string( std::istreambuf_iterator<char>( stream ), {} ) );
+    unsigned exercised = 0;
+    for( const auto &[id, entry] : catalog.entries() ) {
+        if( entry.format != format_version::pmx20 && entry.format != format_version::pmx21 ) {
+            continue;
+        }
+        CAPTURE( id );
+        REQUIRE( entry.error.empty() );
+        const auto model = fp3d_player_model::load_pmx_model( catalog, id );
+        const auto bank = std::make_shared<const retargeted_animations>(
+                              retarget_player_animations( *model, actions ) );
+        fp3d_player_model::mmd_action_player player( model, bank, {} );
+        const auto y = [&]( const fp3d_mmd::rig_pose &pose, std::string_view role ) {
+            const auto node = model->humanoid.find( role );
+            REQUIRE( node != model->humanoid.end() );
+            const auto &bone = pose.bones.at( node->second );
+            const auto point = rotate_vector( bone.rotation, model->pmx_rig->bones.at( node->second ).position );
+            return ( point[1] + bone.translation[1] ) * model->pmx_rig->meters_per_unit;
+        };
+        fp3d_mmd::pose_evaluator rest( model->pmx, model->pmx_rig );
+        const auto &bind = rest.evaluate( 0.f );
+        const auto reference = y( bind, "head" ) - y( bind, "hips" );
+        REQUIRE( reference > .15f );
+        for( const auto action : { player_action::idle, player_action::walk, player_action::run } ) {
+            for( const float fraction : { 0.f, .25f, .5f, .75f } ) {
+                const auto &pose = player.evaluate( animation_sample{ action, player.duration( action ) * fraction } );
+                CAPTURE( action, fraction );
+                CHECK( y( pose, "head" ) - y( pose, "hips" ) >= reference * .55f );
+                const float foot_ratio = action == player_action::run ? .50f : .65f;
+                for( const auto *foot : { "leftFoot", "rightFoot" } ) {
+                    const float resting_span = y( bind, "head" ) - y( bind, foot );
+                    CHECK( y( pose, "head" ) - y( pose, foot ) > resting_span * foot_ratio );
+                }
+            }
+        }
+        ++exercised;
+    }
+    CHECK( exercised > 0 );
+}
+
+TEST_CASE( "The bundled avatar is the default without overriding explicit sprite selection",
+           "[.][fp3d][default_avatar]" )
+{
+    const char *mode = std::getenv( "CDDA_TEST_DEFAULT_AVATAR" );
+    REQUIRE( mode );
+    REQUIRE( ( std::string_view( mode ) == "installed" || std::string_view( mode ) == "missing" ) );
+    const std::string expected = std::string_view( mode ) == "installed" ? "DeepSeek/DeepSeek.vrm" : "";
+    CHECK( fp3d_vrm::default_game_model_selection() == expected );
+    auto &option = get_options().get_option( "FP3D_PLAYER_VRM" );
+    const auto prior = get_option<std::string>( "FP3D_PLAYER_VRM" );
+    on_out_of_scope restore( [&] { option.setValue( prior ); } );
+    CHECK( option.getDefaultValue() == expected );
+    option.setValue( "" );
+    CHECK( get_option<std::string>( "FP3D_PLAYER_VRM" ).empty() );
+    option.setValue( option.getDefaultValue() );
+    CHECK( get_option<std::string>( "FP3D_PLAYER_VRM" ) == expected );
 }

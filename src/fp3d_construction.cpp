@@ -1,3 +1,4 @@
+#include "fp3d_ui_language.h"
 #include "fp3d_construction.h"
 #if defined(TILES) && defined(ENABLE_FP3D)
 #include <algorithm>
@@ -47,11 +48,11 @@ std::string details( const construction_group_str_id &group, avatar *crafter )
         if( entry.group != group || !entry.on_display ) {
             continue;
         }
-        result += "阶段 " + std::to_string( ++stage ) + "\n";
+        result += fp3d_ui::text( "Stage ", "阶段 " ) + std::to_string( ++stage ) + "\n";
         if( crafter ) {
             result += player_can_build( *crafter, *available, entry, true ) ?
-                      colorize( "材料、工具与知识：已满足该阶段需求。", c_green ) + "\n" :
-                      colorize( "材料、工具与知识：尚未满足该阶段需求。", c_red ) + "\n";
+                      colorize( fp3d_ui::text( "Materials, tools, and knowledge meet this stage's requirements.", "材料、工具与知识：已满足该阶段需求。" ), c_green ) + "\n" :
+                      colorize( fp3d_ui::text( "Materials, tools, or knowledge are missing for this stage.", "材料、工具与知识：尚未满足该阶段需求。" ), c_red ) + "\n";
         }
         for( const auto &line : entry.get_folded_time_string( 60 ) ) {
             result += line + "\n";
@@ -77,7 +78,7 @@ std::string details( const construction_group_str_id &group, avatar *crafter )
         }
     }
     if( crafter && !result.empty() ) {
-        result += "位置与光照在选择施工位置时检查。\n";
+        result += fp3d_ui::text( "Location and lighting are checked when you pick a build tile.\n", "位置与光照在选择施工位置时检查。\n" );
     }
     return result;
 }
@@ -146,7 +147,7 @@ fp3d_scene::blueprint placement_preview( const construction &project,
     fp3d_scene::blueprint result;
     result.position = position;
     result.valid = valid;
-    result.name = "建造预览：" + project.group->name();
+    result.name = fp3d_ui::text( "Construction preview: ", "建造预览：" ) + project.group->name();
     result.terrain = terrain_preview( project, position );
     const ter_str_id terrain( project.post_terrain );
     result.height = project.post_is_furniture ? 1.0f :
@@ -158,10 +159,10 @@ fp3d_scene::blueprint placement_preview( const construction &project,
             project.group == construction_group_str_id( "mine_downstair" ) ||
             ( terrain.is_valid() && terrain->has_flag( ter_furn_flag::TFLAG_GOES_DOWN ) ) ) {
             result.vertical_hint = -1;
-            result.name += "（向下施工范围，完工结果由原版决定）";
+            result.name += fp3d_ui::text( " (Builds downward; the base game determines the outcome)", "（向下施工范围，完工结果由原版决定）" );
         } else if( project.group == construction_group_str_id( "mine_upstair" ) ) {
             result.vertical_hint = 1;
-            result.name += "（向上施工范围，完工结果由原版决定）";
+            result.name += fp3d_ui::text( " (Builds upward; the base game determines the outcome)", "（向上施工范围，完工结果由原版决定）" );
         }
     }
     return result;
@@ -193,7 +194,7 @@ std::optional<tripoint_bub_ms> choose( const std::map<tripoint_bub_ms, const con
         bool allowed = false;
         fp3d_scene::blueprint preview;
         preview.position = origin;
-        preview.name = "建造预览：瞄准相邻目标格";
+        preview.name = fp3d_ui::text( "Construction preview: aim at an adjacent tile", "建造预览：瞄准相邻目标格" );
         if( candidate ) {
             position = here.get_bub( candidate->position );
             const auto match = valid.find( *position );
@@ -206,7 +207,7 @@ std::optional<tripoint_bub_ms> choose( const std::map<tripoint_bub_ms, const con
                 if( preview.terrain && preview.terrain->furniture ) {
                     preview.terrain->furniture_turns = furniture_turns;
                     if( fp3d_compositor::overhead() ) {
-                        preview.name += " / 右键旋转";
+                        preview.name += fp3d_ui::text( " / Right-click to rotate", " / 右键旋转" );
                     }
                 }
             }

@@ -17,6 +17,9 @@ vmd_actions read_vmd_actions( const model_catalog &catalog, const std::string &s
 unsigned apply_vmd_actions( const vmd_actions &motions, const model &target,
                             fp3d_vrm::retargeted_animations &animations );
 
+// Convert east/up/south airflow to the PMX physics solver's axes.
+vec3 pmx_local_airflow( const vec3 &world_airflow, float heading );
+
 class mmd_action_player
 {
     public:
@@ -42,8 +45,7 @@ class mmd_action_player
         vmd_actions custom_;
         fp3d_mmd::pose_evaluator evaluator_;
         std::optional<std::uint32_t> motion_root_;
-        std::optional<fp3d_mmd::bone_control> standing_chest_;
-        std::vector<fp3d_mmd::bone_control> standing_arms_;
+            std::vector<fp3d_mmd::bone_control> standing_arms_;
         std::vector<fp3d_mmd::bone_control> controls_;
         std::vector<fp3d_mmd::morph_control> expressions_;
         blink_clock blink_;

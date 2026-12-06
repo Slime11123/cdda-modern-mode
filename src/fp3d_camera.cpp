@@ -2,9 +2,24 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 namespace fp3d_camera
 {
+float close_avatar_opacity( float eye_distance )
+{
+    // Leave even the closest regular zoom intact; fade when the boom is pushed nearer.
+    constexpr float fully_visible_distance = .58f;
+    constexpr float strongest_fade_distance = .25f;
+    constexpr float minimum_opacity = .16f;
+    if( eye_distance >= fully_visible_distance ) {
+        return 1.f;
+    }
+    const float t = std::clamp( ( eye_distance - strongest_fade_distance ) /
+                               ( fully_visible_distance - strongest_fade_distance ), 0.f, 1.f );
+    return minimum_opacity + ( 1.f - minimum_opacity ) * t * t * ( 3.f - 2.f * t );
+}
+
 float open_structure_opacity( float orbit_distance )
 {
     const float zoom = ( orbit_max_distance - orbit_distance ) /
@@ -176,6 +191,44 @@ bool frustum::contains( float x, float y, float z, float radius ) const
     return depth + radius >= near_clip && depth - radius <= far_distance &&
            std::abs( side ) <= depth * tan_horizontal + radius * horizontal_margin &&
            std::abs( up ) <= depth * tan_vertical + radius * vertical_margin;
+}
+
+bool frustum::intersects_shadow( float x, float y, float z, float radius,
+                                 const std::array<float, 3> &toward_light,
+                                 std::optional<float> receiver_floor ) const
+{
+    const float side = cos_yaw * x + sin_yaw * z;
+    const float forward = sin_yaw * x - cos_yaw * z;
+    const float up = cos_pitch * y + sin_pitch * forward;
+    const float depth = cos_pitch * forward - sin_pitch * y;
+    const float shadow_side = -cos_yaw * toward_light[0] - sin_yaw * toward_light[2];
+    const float shadow_forward = -sin_yaw * toward_light[0] + cos_yaw * toward_light[2];
+    const float shadow_up = -cos_pitch * toward_light[1] + sin_pitch * shadow_forward;
+    const float shadow_depth = cos_pitch * shadow_forward + sin_pitch * toward_light[1];
+    float enter = 0.f;
+    // Beyond this point the entire shadow bound lies below the receivers.
+    float exit = receiver_floor && toward_light[1] > 0.f ?
+                 ( y + radius - *receiver_floor ) / toward_light[1] :
+                 std::numeric_limits<float>::infinity();
+    // Clip the shadow ray against the planes expanded by the caster radius.
+    const auto clip = [&]( float start, float rate ) {
+        if( rate > 0.f ) {
+            enter = std::max( enter, -start / rate );
+        } else if( rate < 0.f ) {
+            exit = std::min( exit, -start / rate );
+        } else if( start < 0.f ) {
+            return false;
+        }
+        return enter <= exit;
+    };
+    const float horizontal = depth * tan_horizontal + radius * horizontal_margin;
+    const float vertical = depth * tan_vertical + radius * vertical_margin;
+    return clip( depth + radius - near_clip, shadow_depth ) &&
+           clip( far_distance - depth + radius, -shadow_depth ) &&
+           clip( horizontal + side, shadow_depth * tan_horizontal + shadow_side ) &&
+           clip( horizontal - side, shadow_depth * tan_horizontal - shadow_side ) &&
+           clip( vertical + up, shadow_depth * tan_vertical + shadow_up ) &&
+           clip( vertical - up, shadow_depth * tan_vertical - shadow_up );
 }
 
 std::optional<std::array<float, 3>> project( const pose &camera, float aspect,

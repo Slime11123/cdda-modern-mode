@@ -1698,6 +1698,10 @@ class map
         void do_vehicle_caching( int z );
         // Note: in 3D mode, will actually build caches on ALL z-levels
         void build_map_cache( int zlev, bool skip_lightmap = false );
+        // Generate lighting for another storey after build_map_cache(). The shared
+        // geometry and sight caches must still be current. Sunlight can touch
+        // other storeys too, so callers must preserve the lightmap build order.
+        void generate_lightmap( int zlev );
         // Unlike the other caches, this populates a supplied cache instead of an internal cache.
         void build_obstacle_cache(
             const tripoint_bub_ms &start, const tripoint_bub_ms &end,
@@ -1921,7 +1925,6 @@ class map
                                         const std::optional<tripoint_bub_ms> &override_p ) const;
 
     protected:
-        void generate_lightmap( int zlev );
         void build_seen_cache( const tripoint_bub_ms &origin, int target_z,
                                int extension_range = MAX_VIEW_DISTANCE,
                                bool cumulative = false,

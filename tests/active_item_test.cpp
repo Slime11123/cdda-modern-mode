@@ -3,6 +3,7 @@
 #include <optional>
 #include <string>
 
+#include "active_item_cache.h"
 #include "avatar.h"
 #include "calendar.h"
 #include "cata_catch.h"
@@ -24,6 +25,29 @@ static const itype_id itype_debug_backpack( "debug_backpack" );
 static const itype_id itype_flashlight_on( "flashlight_on" );
 static const itype_id itype_gasoline_lantern_on( "gasoline_lantern_on" );
 static const itype_id itype_medium_battery_cell( "medium_battery_cell" );
+
+TEST_CASE( "active_item_cache_does_not_duplicate_live_items_after_expiration", "[active_item][cco]" )
+{
+    active_item_cache cache;
+    auto expired = std::make_unique<item>( itype_chainsaw_on );
+    item survivor( itype_chainsaw_on );
+    expired->active = true;
+    survivor.active = true;
+    REQUIRE( cache.add( *expired, point_rel_ms( 0, 0 ) ) );
+    REQUIRE( cache.add( survivor, point_rel_ms( 1, 0 ) ) );
+    REQUIRE( cache.get().size() == 2 );
+    expired.reset();
+    SECTION( "listing all cached items" ) {
+        REQUIRE( cache.get().size() == 1 );
+    }
+    SECTION( "collecting items for a turn" ) {
+        REQUIRE( cache.get_for_processing().size() == 1 );
+    }
+    REQUIRE( cache.add( survivor, point_rel_ms( 1, 0 ) ) );
+    const auto queued = cache.get();
+    REQUIRE( queued.size() == 1 );
+    CHECK( queued.front().item_ref.get() == &survivor );
+}
 
 TEST_CASE( "active_items_processed_regularly", "[active_item]" )
 {

@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cstddef>
 #include <functional>
 #include <memory>
@@ -14,19 +15,23 @@
 #include "cata_scope_helpers.h"
 #include "coordinates.h"
 #include "cuboid_rectangle.h"
+#include "debug.h"
 #include "enums.h"
 #include "game.h"
 #include "item.h"
 #include "item_contents.h"
 #include "item_location.h"
+#include "line.h"
 #include "itype.h"
 #include "map.h"
 #include "map_helpers.h"
 #include "map_scale_constants.h"
 #include "map_selector.h"
 #include "monster.h"
+#include "mtype.h"
 #include "pocket_type.h"
 #include "point.h"
+#include "player_helpers.h"
 #include "ret_val.h"
 #include "submap.h"
 #include "type_id.h"
@@ -193,6 +198,29 @@ TEST_CASE( "place_player_can_safely_move_multiple_submaps" )
     get_map().check_submap_active_item_consistency();
 }
 
+TEST_CASE( "active_items_skip_unloaded_submaps_without_stalling", "[active_item][map][cco]" )
+{
+    map unloaded;
+    const auto missing = unloaded.get_abs_sub();
+    const tripoint_abs_sm outside( missing.x() + unloaded.getmapsize(), missing.y(), missing.z() );
+    REQUIRE( unloaded.inbounds( project_to<coords::ms>( missing ) ) );
+    REQUIRE_FALSE( unloaded.inbounds( project_to<coords::ms>( outside ) ) );
+
+    unloaded.make_active( missing );
+    unloaded.update_submaps_with_active_items();
+    unloaded.make_active( missing ); // Merging a duplicate must not change the active set.
+    unloaded.make_active( outside );
+    unloaded.update_submaps_with_active_items();
+    REQUIRE( unloaded.get_submaps_with_active_items().size() == 2 );
+
+    const std::string message = capture_debugmsg_during( [&]() {
+        unloaded.process_items();
+    } );
+    CHECK( message.find( "the submap is not loaded" ) != std::string::npos );
+    CHECK( unloaded.get_submaps_with_active_items().count( missing ) == 1 );
+    CHECK( unloaded.get_submaps_with_active_items().count( outside ) == 0 );
+}
+
 TEST_CASE( "inactive_container_with_active_contents", "[active_item][map]" )
 {
     map &here = get_map();
@@ -330,6 +358,102 @@ TEST_CASE( "active_monster_drops", "[active_item][map]" )
 }
 
 // CCO P0: measure native map simulation without a renderer or a player save.
+static Character::moncam_cache_t cco_reference_active_moncams( const avatar &you )
+{
+    Character::moncam_cache_t result;
+    for( const monster &mon : g->all_monsters() ) {
+        for( const auto &moncam : you.get_moncams() ) {
+            if( mon.type->id == moncam.first && mon.friendly != 0 &&
+                rl_dist( you.pos_abs(), mon.pos_abs() ) < moncam.second ) {
+                result.insert( { &mon, mon.pos_abs() } );
+            }
+        }
+    }
+    return result;
+}
+
+TEST_CASE( "cco_moncam_discovery_and_invalidation_match_original", "[cco][map][moncam]" )
+{
+    clear_map();
+    clear_avatar();
+    avatar &you = get_avatar();
+    map &here = get_map();
+    on_out_of_scope cleanup( [&]() {
+        you.clear_moncams();
+        you.moncam_cache.clear();
+        clear_creatures();
+    } );
+    const auto start = you.pos_bub( here );
+    auto &nearby_camera = spawn_test_monster( "mon_zombie", start + tripoint_rel_ms( 1, 0, 0 ), true );
+    auto &boundary = spawn_test_monster( "mon_zombie", start + tripoint_rel_ms( 6, 0, 0 ), true );
+    auto &other = spawn_test_monster( "mon_dog", start + tripoint_rel_ms( 0, 1, 0 ), true );
+    nearby_camera.friendly = -1;
+    boundary.friendly = 1;
+    other.friendly = 1;
+    const auto matches_reference = [&]() {
+        const auto reference = cco_reference_active_moncams( you );
+        const auto actual = you.get_active_moncams();
+        CHECK( std::equal( reference.begin(), reference.end(), actual.begin(), actual.end() ) );
+        return actual;
+    };
+    CHECK( matches_reference().empty() );
+    you.add_moncam( { mtype_id( "mon_zombie" ), 6 } );
+    const auto registered = matches_reference();
+    REQUIRE( registered.size() == 1 );
+    CHECK( registered[0].first == &nearby_camera );
+    here.build_map_cache( start.z(), true );
+    REQUIRE( you.moncam_cache.size() == 1 );
+    CHECK( you.moncam_cache[0].first == &nearby_camera );
+    nearby_camera.friendly = 0;
+    CHECK( matches_reference().empty() );
+    here.build_map_cache( start.z(), true );
+    CHECK( you.moncam_cache.empty() );
+    you.add_moncam( { mtype_id( "mon_dog" ), 2 } );
+    REQUIRE( matches_reference().size() == 1 );
+    here.build_map_cache( start.z(), true );
+    REQUIRE( you.moncam_cache.size() == 1 );
+    CHECK( you.moncam_cache[0].first == &other );
+    you.clear_moncams();
+    here.build_map_cache( start.z(), true );
+    CHECK( you.moncam_cache.empty() );
+}
+
+TEST_CASE( "cco_moncam_discovery_benchmark", "[.][cco][benchmark][moncam]" )
+{
+    clear_map();
+    clear_avatar();
+    avatar &you = get_avatar();
+    map &here = get_map();
+    on_out_of_scope cleanup( [&]() {
+        you.clear_moncams();
+        clear_creatures();
+    } );
+    const auto start = you.pos_bub( here );
+    for( int i = 0; i < 48; ++i ) {
+        auto &mon = spawn_test_monster( "mon_zombie",
+                                       start + tripoint_rel_ms( 1 + i % 8, 1 + i / 8, 0 ), true );
+        mon.friendly = i % 8 == 0 ? 1 : 0;
+    }
+    CHECK( you.get_active_moncams().empty() );
+    BENCHMARK( "original scan, no configured cameras" ) {
+        return cco_reference_active_moncams( you );
+    };
+    BENCHMARK( "current scan, no configured cameras" ) {
+        return you.get_active_moncams();
+    };
+    you.add_moncam( { mtype_id( "mon_zombie" ), 10 } );
+    const auto expected = cco_reference_active_moncams( you );
+    const auto actual = you.get_active_moncams();
+    REQUIRE( expected.size() == 6 );
+    REQUIRE( std::equal( expected.begin(), expected.end(), actual.begin(), actual.end() ) );
+    BENCHMARK( "original scan, six configured friendly cameras" ) {
+        return cco_reference_active_moncams( you );
+    };
+    BENCHMARK( "current scan, six configured friendly cameras" ) {
+        return you.get_active_moncams();
+    };
+}
+
 TEST_CASE( "cco_native_map_cache_benchmark", "[.][cco][benchmark][map]" )
 {
     clear_map( -2, 4 );

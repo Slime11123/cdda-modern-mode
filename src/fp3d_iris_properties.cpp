@@ -7,6 +7,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <optional>
 #include <sstream>
 
@@ -640,6 +641,12 @@ pack_properties inspect_properties( const pack_text &pack, const property_macros
                     result.buffer_sizes[buffer] = { *width, *height };
                 } else if( key == "dhShadow.enabled" ) {
                     result.dh_shadows = record.value != "false";
+                } else if( key == "shadowEntities" ) {
+                    result.shadow_draws.entities = record.value != "false";
+                } else if( key == "shadowBlockEntities" ) {
+                    result.shadow_draws.block_entities = record.value != "false";
+                } else if( key == "shadowPlayer" ) {
+                    result.shadow_draws.player = record.value != "false";
                 } else if( macros && key.size() > program_prefix.size() + enabled_suffix.size() &&
                     key.compare( 0, program_prefix.size(), program_prefix ) == 0 &&
                     key.compare( key.size() - enabled_suffix.size(), enabled_suffix.size(), enabled_suffix ) == 0 ) {
@@ -686,6 +693,93 @@ pack_properties inspect_properties( const pack_text &pack, const property_macros
     }
     return result;
 }
+static void adapt_photon_avatar_shadow_receiver( pack_text &pack )
+{
+    // Photon 1.4 packs a material mask into the opaque G-buffer. Mask 255 is
+    // unused here. Restore its normal material before the lighting evaluation.
+    // Apply the adapter only when all of the expected source anchors match.
+    struct source_edit {
+        const char *file;
+        std::string_view anchor;
+        std::string_view replacement;
+    };
+    constexpr const char *solid = "program/gbuffers_all_solid.fsh";
+    constexpr const char *deferred = "program/d4_deferred_shading.fsh";
+    constexpr const char *pcss = "include/lighting/shadows/pcss.glsl";
+    constexpr source_edit edits[] = {
+        { solid, "uniform int entityId;", "uniform int entityId;\nuniform int cata_iris_avatar;" },
+        { solid, "    gbuffer_data_0.z = pack_unorm_2x8(encode_unit_vector(flat_normal));",
+          "#if defined PROGRAM_GBUFFERS_ENTITIES\n"
+          "    if (cata_iris_avatar != 0 && material_mask == 0u) {\n"
+          "        gbuffer_data_0.y = pack_unorm_2x8(base_color.b, 1.0);\n"
+          "    }\n"
+          "#endif\n"
+          "    gbuffer_data_0.z = pack_unorm_2x8(encode_unit_vector(flat_normal));" },
+        { deferred, "uint material_mask = uint(255.0 * data[1].y);",
+          "bool avatar_receiver = data[1].y == 1.0;\n"
+          "        uint material_mask = avatar_receiver ? 0u : uint(255.0 * data[1].y);" },
+        { deferred, "shadow_near = get_filtered_shadows(\n",
+          "shadow_near = get_filtered_shadows(\n                avatar_receiver,\n" },
+        { "program/gbuffers_all_translucent.fsh", "vec3 shadows = get_filtered_shadows(\n",
+          "vec3 shadows = get_filtered_shadows(\n        false,\n" },
+        { pcss, "vec3 get_filtered_shadows(\n", "vec3 get_filtered_shadows(\n    bool avatar_receiver,\n" },
+        { pcss, "edge_factor -= edge_factor * skylight;",
+          "edge_factor -= edge_factor * skylight;\n"
+          "    if (avatar_receiver) {\n"
+          "        edge_factor = vec3(0.0);\n"
+          "        bias *= min(1.0, 0.012 / max(length(bias), 1e-5));\n"
+          "    }" },
+        { pcss, "#ifdef PIXELATED_SHADOWS\n",
+          "#ifdef PIXELATED_SHADOWS\n    if (!avatar_receiver) {\n" },
+        { pcss, "    scene_pos = scene_pos - cameraPosition;\n#endif",
+          "    scene_pos = scene_pos - cameraPosition;\n    }\n#endif" },
+    };
+    for( const auto &edit : edits ) {
+        const auto source = pack.files.find( edit.file );
+        if( source == pack.files.end() ) {
+            return;
+        }
+        const auto offset = source->second.find( edit.anchor );
+        if( offset == std::string::npos ||
+            source->second.find( edit.anchor, offset + edit.anchor.size() ) != std::string::npos ) {
+            return;
+        }
+    }
+    for( const auto &edit : edits ) {
+        auto &source = pack.files.at( edit.file );
+        source.replace( source.find( edit.anchor ), edit.anchor.size(), edit.replacement );
+    }
+}
+
+std::string resolve_pack_dimension( const pack_properties &properties, std::string &error )
+{
+    std::string cdda;
+    std::string overworld;
+    std::string wildcard;
+    for( const auto &[folder, dimensions] : properties.dimensions ) {
+        if( folder.empty() || folder == "." || folder == ".." ||
+            folder.find_first_of( "/\\:" ) != std::string::npos ) {
+            error = "Invalid Iris dimension folder: " + folder;
+            return {};
+        }
+        for( const auto &dimension : dimensions ) {
+            auto *selected = dimension == "cdda:overworld" ? &cdda :
+                             dimension == "overworld" || dimension == "minecraft:overworld" ||
+                             dimension == "the_overworld" || dimension == "minecraft:the_overworld" ?
+                             &overworld : dimension == "*" ? &wildcard : nullptr;
+            if( selected ) {
+                if( !selected->empty() && *selected != folder ) {
+                    error = "Conflicting Iris dimension mapping: " + dimension;
+                    return {};
+                }
+                *selected = folder;
+            }
+        }
+    }
+    // This is a CDDA pack target, not a change of the simulated world.
+    return !cdda.empty() ? cdda : !overworld.empty() ? overworld : wildcard;
+}
+
 pack_source prepare_pack_source( const std::filesystem::path &path )
 {
     pack_source result;
@@ -702,28 +796,9 @@ pack_source prepare_pack_source( const std::filesystem::path &path )
         return result;
     }
     if( result.text.files.count( "dimension.properties" ) ) {
-        std::string wildcard;
-        for( const auto &[folder, dimensions] : result.properties.dimensions ) {
-            if( folder.empty() || folder == "." || folder == ".." ||
-                folder.find_first_of( "/\\:" ) != std::string::npos ) {
-                result.error = "Invalid Iris dimension folder: " + folder;
-                return result;
-            }
-            for( const auto &dimension : dimensions ) {
-                auto *selected = dimension == "overworld" || dimension == "minecraft:overworld" ||
-                                 dimension == "the_overworld" || dimension == "minecraft:the_overworld" ?
-                                 &result.program_directory : dimension == "*" ? &wildcard : nullptr;
-                if( selected ) {
-                    if( !selected->empty() && *selected != folder ) {
-                        result.error = "Conflicting Iris dimension mapping: " + dimension;
-                        return result;
-                    }
-                    *selected = folder;
-                }
-            }
-        }
-        if( result.program_directory.empty() ) {
-            result.program_directory = wildcard;
+        result.program_directory = resolve_pack_dimension( result.properties, result.error );
+        if( !result.error.empty() ) {
+            return result;
         }
     } else {
         for( const auto &file : result.inventory.files ) {
@@ -749,6 +824,9 @@ pack_source prepare_pack_source( const std::filesystem::path &path )
     if( result.programs.empty() ) {
         result.error = "No Iris programs for the Overworld";
     } else {
+        if( !std::getenv( "CDDA_FP3D_PLAYER_QA_STOCK_RECEIVER" ) ) {
+            adapt_photon_avatar_shadow_receiver( result.text );
+        }
         result.settings = inspect_shader_settings( result.text, result.properties );
     }
     return result;
@@ -793,7 +871,12 @@ pack_compilation prepare_pack_compilation( const pack_source &pack, const proper
         program_source_job job{ name, program->second, {} };
         const bool vertex = job.stages.count( shader_stage::vertex );
         const bool fragment = job.stages.count( shader_stage::fragment );
-        if( vertex != fragment ) {
+        if( job.stages.count( shader_stage::geometry ) ) {
+            job.error = "SDL GPU does not expose the Iris geometry shader stage: " + path;
+        } else if( job.stages.count( shader_stage::tess_control ) ||
+                   job.stages.count( shader_stage::tess_evaluation ) ) {
+            job.error = "SDL GPU does not expose the Iris tessellation shader stages: " + path;
+        } else if( vertex != fragment ) {
             job.error = "Missing graphics stage in Iris program: " + path;
         }
         result.programs.push_back( std::move( job ) );

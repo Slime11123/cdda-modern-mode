@@ -53,6 +53,31 @@ inline bool recent_player_step( const std::optional<successful_step> &step, cons
     return now - step->at < hold;
 }
 
+// Simulation keeps its original clock. This only controls when a small idle
+// avatar publishes the evaluated pose shared by its color and shadow passes.
+class idle_pose_publication
+{
+    public:
+        bool ready( std::uint64_t now, float height_pixels, bool idle ) {
+            constexpr float small_avatar_pixels = 40.f;
+            constexpr std::uint64_t small_avatar_interval_ms = 50;
+            const bool limit = idle && height_pixels > 0.f && height_pixels < small_avatar_pixels;
+            if( limit != limited_ ) {
+                limited_ = limit;
+                last_.reset();
+            }
+            return !limited_ || !last_ || now < *last_ || now - *last_ >= small_avatar_interval_ms;
+        }
+
+        void published( std::uint64_t now ) {
+            last_ = now;
+        }
+
+    private:
+        bool limited_ = false;
+        std::optional<std::uint64_t> last_;
+};
+
 struct playback_pose {
     animation_sample sample;
     float fade = 1.f;

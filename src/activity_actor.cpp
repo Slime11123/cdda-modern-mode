@@ -23,6 +23,7 @@
 #if defined(TILES) && defined(ENABLE_FP3D)
 #include "fp3d_interaction.h"
 #include "fp3d_compositor.h"
+#include "fp3d_item_placement.h"
 #include "fp3d_player_actions.h"
 #endif
 #include "activity_handlers.h"
@@ -2226,6 +2227,10 @@ void move_items_activity_actor::do_turn( player_activity &act, Character &who )
     const tripoint_bub_ms dest = relative_destination + who.pos_bub();
     const bool strict_destination = !act.str_values.empty() &&
                                     act.str_values.front() == "fp3d_keep_unmoved_items";
+#if defined(TILES) && defined(ENABLE_FP3D)
+    std::optional<bool> placement;
+    const bool animate_placement = who.is_avatar() && fp3d_compositor::view_3d();
+#endif
 
     while( who.get_moves() > 0 && !target_items.empty() ) {
         item_location target = std::move( target_items.back() );
@@ -2263,6 +2268,11 @@ void move_items_activity_actor::do_turn( player_activity &act, Character &who )
                 who.add_msg_if_player( _( "There is no room for %s." ), moved.tname() );
                 continue;
             }
+#if defined(TILES) && defined(ENABLE_FP3D)
+            if( animate_placement && !placement ) {
+                placement = to_vehicle;
+            }
+#endif
             const auto src = target.pos_bub( here );
             const int distance = src.z() == dest.z() ? std::max( rl_dist( src, dest ), 1 ) : 1;
             const float weary_mult = who.exertion_adjusted_move_multiplier( exertion_level() );
@@ -2304,10 +2314,26 @@ void move_items_activity_actor::do_turn( player_activity &act, Character &who )
         const float weary_mult = who.exertion_adjusted_move_multiplier( exertion_level() );
         who.mod_moves( -Pickup::cost_to_move_item( who, newit ) * distance / weary_mult );
         if( to_vehicle ) {
-            put_into_vehicle_or_drop( who, item_drop_reason::deliberate, { newit }, &here, dest );
+#if defined(TILES) && defined(ENABLE_FP3D)
+            if( animate_placement && !placement ) {
+                placement = put_into_vehicle_or_drop_tracked( who, item_drop_reason::deliberate,
+                            { newit }, &here, dest, false );
+            } else
+#endif
+            {
+                put_into_vehicle_or_drop( who, item_drop_reason::deliberate, { newit }, &here, dest );
+            }
         } else {
             std::vector<item_location> dropped_items = drop_on_map( who, item_drop_reason::deliberate, { newit },
                     &here, dest );
+#if defined(TILES) && defined(ENABLE_FP3D)
+            if( animate_placement && !placement &&
+                std::any_of( dropped_items.begin(), dropped_items.end(), []( const item_location &loc ) {
+            return loc && !loc->is_null();
+            } ) ) {
+                placement = false;
+            }
+#endif
             if( hauling_mode ) {
                 who.haul_list.insert( who.haul_list.end(), dropped_items.begin(), dropped_items.end() );
             }
@@ -2318,6 +2344,11 @@ void move_items_activity_actor::do_turn( player_activity &act, Character &who )
         }
     }
 
+#if defined(TILES) && defined(ENABLE_FP3D)
+    if( placement ) {
+        fp3d_compositor::player_place_finished( here.get_abs( dest ), *placement );
+    }
+#endif
     if( target_items.empty() ) {
         // Nuke the current activity, leaving the backlog alone.
         act.set_to_null();
@@ -4778,9 +4809,19 @@ void drop_activity_actor::do_turn( player_activity &, Character &who )
 {
     map &here = get_map();
     const tripoint_bub_ms pos = placement + who.pos_bub();
-    put_into_vehicle_or_drop( who, item_drop_reason::deliberate,
-                              obtain_activity_items( items, handler, who, current_bulk_unload ),
-                              &here, pos, force_ground );
+    const auto obtained = obtain_activity_items( items, handler, who, current_bulk_unload );
+#if defined(TILES) && defined(ENABLE_FP3D)
+    if( who.is_avatar() && fp3d_compositor::view_3d() ) {
+        const auto placed = put_into_vehicle_or_drop_tracked( who, item_drop_reason::deliberate,
+                            obtained, &here, pos, force_ground );
+        if( placed ) {
+            fp3d_compositor::player_place_finished( here.get_abs( pos ), *placed );
+        }
+    } else
+#endif
+    {
+        put_into_vehicle_or_drop( who, item_drop_reason::deliberate, obtained, &here, pos, force_ground );
+    }
     // Cancel activity if items is empty. Otherwise, we modified in place and we will continue
     // to resolve the drop next turn. This is different from the pickup logic which creates
     // a brand new activity every turn and cancels the old activity

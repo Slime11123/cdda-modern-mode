@@ -78,6 +78,13 @@ struct rig_pose {
     float physics_ms = 0.f;
 };
 
+// The PMX physics solver uses the original file axes; rendered PMX meshes
+// reflect X before applying the same heading as other player models.
+constexpr float render_axis_sign( unsigned axis )
+{
+    return axis == 0 ? -1.f : 1.f;
+}
+
 struct physics_frame {
     std::array<float, 3> wind{};
     float seconds = 0.f;

@@ -5,11 +5,43 @@
 
 #include "cata_catch.h"
 #include "avatar.h"
+#include "fp3d_iris_frame.h"
 #include "fp3d_snapshot.h"
 #include "map.h"
 #include "map_helpers.h"
 #include "player_helpers.h"
 #include "type_id.h"
+
+TEST_CASE( "fp3d_iris_biome_preserves_regional_water_and_precipitation",
+           "[fp3d][iris_biome][nogame]" )
+{
+    using landscape = fp3d_snapshot::landscape_climate;
+    using fp3d_iris::biome_constant;
+    using fp3d_iris::map_scene_biome;
+    const auto check = []( landscape terrain, float temperature, float humidity,
+    std::string_view id, std::string_view category, std::string_view precipitation ) {
+        CAPTURE( id, temperature, humidity );
+        const auto biome = map_scene_biome( { terrain, temperature, humidity } );
+        CHECK( biome_constant( id ) == biome.id );
+        CHECK( biome_constant( category ) == biome.category );
+        CHECK( biome_constant( precipitation ) == biome.precipitation );
+        CHECK( biome.rainfall == Approx( humidity / 100.f ) );
+    };
+    check( landscape::ocean, 26, 80, "BIOME_WARM_OCEAN", "CAT_OCEAN", "PPT_RAIN" );
+    check( landscape::ocean, 20, 70, "BIOME_LUKEWARM_OCEAN", "CAT_OCEAN", "PPT_RAIN" );
+    check( landscape::ocean, 12, 70, "BIOME_OCEAN", "CAT_OCEAN", "PPT_RAIN" );
+    check( landscape::ocean, 4, 70, "BIOME_COLD_OCEAN", "CAT_OCEAN", "PPT_RAIN" );
+    check( landscape::ocean, -2, 70, "BIOME_FROZEN_OCEAN", "CAT_OCEAN", "PPT_SNOW" );
+    check( landscape::lake, -2, 60, "BIOME_FROZEN_RIVER", "CAT_RIVER", "PPT_SNOW" );
+    check( landscape::beach, -2, 40, "BIOME_SNOWY_BEACH", "CAT_BEACH", "PPT_SNOW" );
+    check( landscape::forest, -2, 50, "BIOME_SNOWY_TAIGA", "CAT_TAIGA", "PPT_SNOW" );
+    check( landscape::forest, 4, 50, "BIOME_TAIGA", "CAT_TAIGA", "PPT_RAIN" );
+    check( landscape::coastal_wetland, 24, 80, "BIOME_MANGROVE_SWAMP", "CAT_SWAMP", "PPT_RAIN" );
+    check( landscape::wetland, 24, 80, "BIOME_SWAMP", "CAT_SWAMP", "PPT_RAIN" );
+    check( landscape::coastal_wetland, 12, 80, "BIOME_SWAMP", "CAT_SWAMP", "PPT_RAIN" );
+    check( landscape::underground, 12, 80, "BIOME_DRIPSTONE_CAVES", "CAT_UNDERGROUND", "PPT_NONE" );
+    CHECK( biome_constant( "BIOME_NOT_IN_CDDA" ) == -1 );
+}
 
 TEST_CASE( "fp3d_sky_follows_native_day_twilight_and_night", "[fp3d][sky]" )
 {

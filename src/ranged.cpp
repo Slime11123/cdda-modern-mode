@@ -91,6 +91,7 @@
 
 #if defined(TILES) && defined(ENABLE_FP3D)
 #include "cata_imgui.h"
+#include "fp3d_aim_reticle.h"
 #include "fp3d_aiming.h"
 #include "fp3d_compositor.h"
 #include "fp3d_materials.h"
@@ -1624,6 +1625,12 @@ dealt_projectile_attack Character::throw_item( const tripoint_bub_ms &target, co
     dealt_projectile_attack dealt_attack;
     projectile_attack( dealt_attack, proj, throw_from, target, dispersion,
                        this, nullptr, wp_attack );
+#if defined(TILES) && defined(ENABLE_FP3D)
+    if( is_avatar() ) {
+        fp3d_compositor::player_activity_started( fp3d_player_model::activity_action::throw_item,
+                get_map().get_abs( target ) );
+    }
+#endif
     for( std::pair<Creature *const, std::pair<int, int>> &hit_entry : dealt_attack.targets_hit ) {
         if( hit_entry.second.first == 0 ) {
             continue;
@@ -2888,6 +2895,17 @@ target_handler::trajectory target_ui::run()
 #if defined(TILES) && defined(ENABLE_FP3D)
         if( modern_aim && !fp3d_compositor::aiming::active() ) {
             fp3d_compositor::set_input_context( "TARGET" );
+        }
+        if( reticle_aim ) {
+            // Use current recoil including the cost of looking off the previous
+            // target. A selected aim method alone does not advance the reticle.
+            std::optional<float> steadiness;
+            if( status == Status::Good && dst != src ) {
+                const double floor = std::max( static_cast<double>( sight_dispersion ),
+                                               calculate_aim_cap( *you, dst ) );
+                steadiness = fp3d_aim_reticle::progress( predicted_recoil, floor, MAX_RECOIL );
+            }
+            fp3d_compositor::aiming::set_reticle_steadiness( steadiness );
         }
 #endif
         if( !skip_redraw ) {

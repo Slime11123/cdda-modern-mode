@@ -395,11 +395,7 @@ std::optional<target> ray( const fp3d_snapshot::scene_snapshot &scene, float yaw
         } else if( tile->kind == terrain::closed_door || tile->kind == terrain::open_door ||
                    tile->kind == terrain::damaged_door || tile->kind == terrain::glass ||
                    tile->kind == terrain::window ) {
-            const int ew = wall_at( tile->position + tripoint_rel_ms::east ) +
-                           wall_at( tile->position + tripoint_rel_ms::west );
-            const int ns = wall_at( tile->position + tripoint_rel_ms::north ) +
-                           wall_at( tile->position + tripoint_rel_ms::south );
-            const bool along_x = ew >= ns;
+            const bool along_x = !fp3d_scene::opening_turn( *tile, cell_at );
             if( tile->kind == terrain::window ) {
                 box( 0, 0, along_x ? 1 : .18f, along_x ? .18f : 1, 0, .9f );
                 box( 0, 0, along_x ? 1 : .18f, along_x ? .18f : 1, 2.1f, fp3d_camera::floor_height );
@@ -638,18 +634,15 @@ std::optional<target> ray( const fp3d_snapshot::scene_snapshot &scene, float yaw
                            eye[2] + distance * direction[2] - base[2] };
         const float side = hit[0] * right[0] + hit[1] * right[1];
         const float rise = hit[0] * up[0] + hit[1] * up[1] + hit[2] * up[2];
-        const float height = image.height * image.display_scale;
-        const float top = height - .04f;
-        if( distance < fp3d_camera::near_clip || distance > reach || distance >= nearest_sprite ||
-            height <= .04f || rise < 0 || rise > top ) { continue; }
-        float aspect = 1.f;
-        const auto *alpha = fp3d_materials::sprite_alpha( image, SDL_GetTicks(), &aspect );
-        const float width = height * aspect;
-        if( std::abs( side ) > width / 2 ) { continue; }
+        if( distance < fp3d_camera::near_clip || distance > reach || distance >= nearest_sprite ) { continue; }
+        fp3d_materials::sprite_quad quad;
+        const auto *alpha = fp3d_materials::sprite_alpha( image, SDL_GetTicks(), &quad );
+        if( quad.top <= quad.bottom || quad.right <= quad.left ||
+            rise < quad.bottom || rise > quad.top || side < quad.left || side > quad.right ) { continue; }
         if( alpha ) {
-            float u = side / width + .5f;
+            float u = ( side - quad.left ) / ( quad.right - quad.left );
             if( image.mirrored ) { u = 1.f - u; }
-            const float v = 1.f - rise / top;
+            const float v = ( quad.top - rise ) / ( quad.top - quad.bottom );
             if( !alpha->opaque( std::min( alpha->width - 1, static_cast<int>( u * alpha->width ) ),
                                 std::min( alpha->height - 1, static_cast<int>( v * alpha->height ) ) ) ) { continue; }
         }

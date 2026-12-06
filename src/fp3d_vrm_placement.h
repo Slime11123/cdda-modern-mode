@@ -15,6 +15,47 @@ namespace fp3d_vrm
 
 using player_cell = std::array<int, 3>;
 
+// A confirmed attack briefly takes priority over pointer look and pending step yaw.
+class overhead_melee_facing
+{
+    public:
+        struct pose {
+            vec3 target;
+            float heading;
+        };
+
+        bool queue( const vec3 &target, const std::uint64_t now ) {
+            if( target[0] == 0.f && target[2] == 0.f ) {
+                return false;
+            }
+            constexpr float degrees = 180.f / 3.14159265359f;
+            pose_ = pose{ target, std::atan2( target[0], -target[2] ) * degrees };
+            queued_ = now;
+            presented_.reset();
+            return true;
+        }
+
+        std::optional<pose> sample( const bool overhead, const std::uint64_t now ) const {
+            if( !overhead || !pose_ ) {
+                return std::nullopt;
+            }
+            const auto start = presented_.value_or( queued_ );
+            const auto age = now >= start ? now - start : 0;
+            return age < ( presented_ ? 800u : 1200u ) ? pose_ : std::nullopt;
+        }
+
+        void presented( const std::uint64_t now ) {
+            if( !presented_ && sample( true, now ) ) {
+                presented_ = now;
+            }
+        }
+
+    private:
+        std::optional<pose> pose_;
+        std::uint64_t queued_ = 0;
+        std::optional<std::uint64_t> presented_;
+};
+
 class player_placement
 {
     public:

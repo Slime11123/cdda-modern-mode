@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <set>
 
 #include "fp3d_iris_render_graph.h"
 #if defined(TILES) && defined(ENABLE_FP3D)
@@ -208,7 +209,8 @@ class graph_images
                          const std::map<std::string, SDL_GPUTexture *> &external,
                          const std::vector<graph_pass> &passes, const std::string &output,
                          const std::map<std::string, graph_image_spec> &declared,
-                         const std::map<std::string, std::string> &history = {} ) {
+                         const std::map<std::string, std::string> &history = {},
+                         const std::string &post_output = {} ) {
             if( !device || initialized_ ) {
                 return SDL_SetError( "Invalid or already initialized Iris graph images" );
             }
@@ -239,6 +241,11 @@ class graph_images
                 }
             }
             std::set<std::string> retained;
+            // An external post stage can sample an attachment after the
+            // graph has finished; do not recycle its image within the graph.
+            if( !post_output.empty() ) {
+                retained.insert( post_output );
+            }
             for( const auto &[initial, final] : history ) {
                 retained.insert( final );
             }
@@ -269,7 +276,16 @@ class graph_images
             }
             images_ = std::move( images );
             owned_ = std::move( owned );
+            external_.insert( external_names.begin(), external_names.end() );
             initialized_ = true;
+            return true;
+        }
+
+        bool bind_external( const std::string &name, SDL_GPUTexture *texture ) {
+            if( !texture || !external_.count( name ) ) {
+                return SDL_SetError( "Cannot bind Iris external image: %s", name.c_str() );
+            }
+            images_.at( name ) = texture;
             return true;
         }
 
@@ -286,6 +302,7 @@ class graph_images
         };
         std::map<std::string, SDL_GPUTexture *> images_;
         std::vector<slot> owned_;
+        std::set<std::string> external_;
         bool initialized_ = false;
 };
 
@@ -298,12 +315,14 @@ struct pack_graph_images {
 inline std::unique_ptr<pack_graph_images> prepare_pack_graph_images( SDL_GPUDevice *device,
         const pack_fullscreen_graph &plan, const pack_properties &properties,
         const std::map<std::string, graph_image_spec> &outputs,
-        const std::map<std::string, borrowed_graph_image> &available )
+        const std::map<std::string, borrowed_graph_image> &available,
+        const std::string &post_output = {} )
 {
     auto frame = std::make_unique<pack_graph_images>();
     std::map<std::string, SDL_GPUTexture *> external;
     if( !resolve_pack_resources( plan, properties, outputs, available, external, frame->specs ) ||
-        !frame->textures.initialize( device, external, plan.passes, plan.output, frame->specs, plan.history ) ) {
+        !frame->textures.initialize( device, external, plan.passes, plan.output, frame->specs,
+                                    plan.history, post_output ) ) {
         return nullptr;
     }
     return frame;

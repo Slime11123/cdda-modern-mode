@@ -93,6 +93,9 @@ enum class kind {
     gap_track_diag_reverse,
     gap_tie_diag,
     gap_tie_diag_reverse,
+    prop_telecom_cabinet, prop_telecom_cabinet_damaged,
+    entertainment_center,
+    cardboard_fort, stone_slab, beaded_curtain, open_beaded_curtain, building_rubble,
 };
 struct model {
     std::string id;

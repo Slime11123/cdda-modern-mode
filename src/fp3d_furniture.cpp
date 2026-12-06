@@ -77,6 +77,9 @@ std::optional<model> describe( const std::string &id )
         if( appearance == "f_locker" ) {
             return model{ id, kind::locker };
         }
+        if( appearance == "f_entertainment_center" ) {
+            return model{ id, kind::entertainment_center };
+        }
         if( appearance == "f_bookcase" ) {
             return model{ id, kind::cabinet };
         }
@@ -310,6 +313,23 @@ const std::vector<part> &parts( kind shape )
         { 0, 0, .78f, .76f, .04f, .12f },
         { 0, 0, .78f, .76f, .92f, 1.00f },
         { 0, 0, .94f, .84f, 1.77f, 1.85f }
+    };
+    // Media niche in the middle, open side shelves, and low cupboard doors.
+    // The front faces +Z, matching the other wall-backed cabinets.
+    static const std::vector<part> entertainment_center{
+        { -.44f, 0, .07f, .78f, 0.f, 1.79f },
+        { .44f, 0, .07f, .78f, 0.f, 1.79f },
+        { -.28f, 0, .06f, .72f, .49f, 1.79f },
+        { .28f, 0, .06f, .72f, .49f, 1.79f },
+        { 0, -.36f, .82f, .05f, .06f, 1.79f },
+        { 0, 0, .82f, .72f, .42f, .49f },
+        { -.205f, .332f, .40f, .047f, .07f, .42f },
+        { .205f, .332f, .40f, .047f, .07f, .42f },
+        { 0, 0, .95f, .80f, 1.79f, 1.86f },
+        { -.36f, 0, .11f, .71f, .86f, .92f },
+        { .36f, 0, .11f, .71f, .86f, .92f },
+        { -.36f, 0, .11f, .71f, 1.28f, 1.34f },
+        { .36f, 0, .11f, .71f, 1.28f, 1.34f }
     };
     static const std::vector<part> rack{
         { -.43f, -.38f, .07f, .07f, 0, 1.70f },
@@ -671,6 +691,8 @@ const std::vector<part> &parts( kind shape )
             return cupboard;
         case kind::cabinet:
             return cabinet;
+        case kind::entertainment_center:
+            return entertainment_center;
         case kind::locker:
             return locker;
         case kind::rack:
@@ -851,6 +873,8 @@ float item_surface( kind shape )
             return .10f;
         case kind::cupboard:
             return .15f;
+        case kind::entertainment_center:
+            return .49f;
         case kind::cabinet:
         case kind::locker:
             return 1.00f;
@@ -947,7 +971,8 @@ unsigned facing( kind shape, const std::array<bool, 4> &walls,
         }
         return 2;
     }
-    if( !shows_contents( shape ) && shape != kind::cabinet && shape != kind::counter &&
+    if( !shows_contents( shape ) && shape != kind::cabinet && shape != kind::entertainment_center &&
+        shape != kind::counter &&
         shape != kind::bench && shape != kind::desk && shape != kind::sofa &&
         shape != kind::sink && shape != kind::oven &&
         shape != kind::bathtub && shape != kind::toilet && shape != kind::armchair &&

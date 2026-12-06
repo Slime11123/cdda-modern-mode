@@ -1,3 +1,4 @@
+#include "fp3d_ui_language.h"
 #include "fp3d_abilities.h"
 
 #if defined(TILES) && defined(ENABLE_FP3D)
@@ -73,7 +74,7 @@ static bool operate_bionic( avatar &you, const bionic_request &request, bool &cl
             return false;
         }
         uilist choices;
-        choices.title = "安装仿生武器";
+        choices.title = fp3d_ui::text( "Install Bionic Weapon", "安装仿生武器" );
         for( size_t i = 0; i < weapons.size(); ++i ) {
             choices.addentry( i, true, MENU_AUTOASSIGN, weapons[i]->tname() );
         }

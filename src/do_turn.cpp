@@ -746,8 +746,13 @@ bool do_turn()
     fp3d_probe.stage( "weather_redraw" );
 #endif
     if( u.get_moves() < 0 && get_option<bool>( "FORCE_REDRAW" ) ) {
-        ui_manager::redraw();
-        refresh_display();
+#if defined(TILES) && defined(ENABLE_FP3D)
+        if( !fp3d_compositor::request_world_turn_present() )
+#endif
+        {
+            ui_manager::redraw();
+            refresh_display();
+        }
     }
 
     if( levz >= 0 && !u.is_underwater() ) {

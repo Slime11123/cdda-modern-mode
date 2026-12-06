@@ -1,5 +1,7 @@
 #include "map.h"
 #include "fp3d_compositor.h"
+#include "fp3d_door_activity.h"
+#include "fp3d_player_actions.h"
 
 #include <algorithm>
 #include <array>
@@ -62,6 +64,7 @@
 #include "iuse_actor.h"
 #include "lightmap.h"
 #include "line.h"
+#include "planar_visibility.h"
 #include "magic_ter_furn_transform.h"
 #include "map_iterator.h"
 #include "map_memory.h"
@@ -4667,6 +4670,14 @@ bool map::open_door( Creature const &u, const tripoint_bub_ms &p, const bool ins
     if( u.has_effect( effect_incorporeal ) || impassable_field_at( p ) ) {
         return false;
     }
+#if defined(TILES) && defined(ENABLE_FP3D)
+    const auto animate_door = [&]( bool door ) {
+        if( door && u.is_avatar() ) {
+            fp3d_compositor::player_activity_started( fp3d_player_model::activity_action::door_interact,
+                    get_abs( p ) );
+        }
+    };
+#endif
     const ter_t &ter = this->ter( p ).obj();
     const furn_t &furn = this->furn( p ).obj();
     if( ter.open ) {
@@ -4678,6 +4689,10 @@ bool map::open_door( Creature const &u, const tripoint_bub_ms &p, const bool ins
             sounds::sound( p, 6, sounds::sound_t::movement, _( "swish" ), true,
                            "open_door", ter.id.str() );
             ter_set( p, ter.open );
+#if defined(TILES) && defined(ENABLE_FP3D)
+            animate_door( fp3d_door_activity::map_door( ter ) ||
+                          fp3d_door_activity::map_door( ter.open.obj() ) );
+#endif
 
             if( u.has_trait( trait_SCHIZOPHRENIC ) && u.is_avatar() &&
                 one_in( 50 ) && !ter.has_flag( ter_furn_flag::TFLAG_TRANSPARENT ) ) {
@@ -4696,6 +4711,10 @@ bool map::open_door( Creature const &u, const tripoint_bub_ms &p, const bool ins
             sounds::sound( p, 6, sounds::sound_t::movement, _( "swish" ), true,
                            "open_door", furn.id.str() );
             furn_set( p, furn.open );
+#if defined(TILES) && defined(ENABLE_FP3D)
+            animate_door( fp3d_door_activity::map_door( furn ) ||
+                          fp3d_door_activity::map_door( furn.open.obj() ) );
+#endif
         }
 
         return true;
@@ -4711,7 +4730,14 @@ bool map::open_door( Creature const &u, const tripoint_bub_ms &p, const bool ins
                     !vp->vehicle().handle_potential_theft( *u.as_character() ) ) {
                     return false;
                 }
+#if defined(TILES) && defined(ENABLE_FP3D)
+                const int door = u.is_avatar() ?
+                                 fp3d_door_activity::closed_vehicle_door( vp->vehicle(), openable, true ) : -1;
+#endif
                 vp->vehicle().open_all_at( *this, openable );
+#if defined(TILES) && defined(ENABLE_FP3D)
+                animate_door( door >= 0 && vp->vehicle().part( door ).open );
+#endif
             }
 
             return true;
@@ -5616,6 +5642,8 @@ void map::process_items()
         if( current_submap == nullptr ) {
             debugmsg( "Tried to process items at %s but the submap is not loaded",
                       local_pos.to_string() );
+            // Keep the entry for later, but still visit the remaining submaps this turn.
+            ++iter;
             continue;
         }
         // TODO: fix point types
@@ -6766,8 +6794,7 @@ void map::add_camp( const tripoint_abs_omt &omt_pos, const std::string &name, bo
 
 void map::update_submaps_with_active_items()
 {
-    std::move( submaps_with_active_items_dirty.begin(), submaps_with_active_items_dirty.end(),
-               std::inserter( submaps_with_active_items, submaps_with_active_items.begin() ) );
+    submaps_with_active_items.merge( submaps_with_active_items_dirty );
     submaps_with_active_items_dirty.clear();
 }
 
@@ -7393,17 +7420,34 @@ bool map::sees( const tripoint_bub_ms &F, const tripoint_bub_ms &T, const int ra
 
     // Ugly `if` for now
     if( F.z() == T.z() ) {
+        const auto &level = get_cache_ref( T.z() );
+        static const bool legacy_planar_los = std::getenv( "CDDA_FP3D_QA_LEGACY_PLANAR_LOS" );
+        if( !legacy_planar_los ) {
+            if( with_fields ) {
+                visible = planar_visibility::clear_interior( F.xy(), T.xy(), bresenham_slope,
+                [&level]( int x, int y ) {
+                    return level.transparency_cache[x][y] > LIGHT_TRANSPARENCY_SOLID;
+                } );
+            } else {
+                visible = planar_visibility::clear_interior( F.xy(), T.xy(), bresenham_slope,
+                [&level]( int x, int y ) {
+                    return level.transparent_cache_wo_fields[x][y];
+                } );
+            }
+            skew_cache.insert( 100000, key, visible ? 1 : 0 );
+            return visible;
+        }
         bresenham( F.xy(), T.xy(), bresenham_slope,
-        [this, f_transparent, &visible, &T]( const point_bub_ms & new_point ) {
+        [&level, with_fields, &visible, &T]( const point_bub_ms & new_point ) {
             // Exit before checking the last square, it's still visible even if opaque.
             if( new_point.x() == T.x() && new_point.y() == T.y() ) {
                 return false;
             }
-            if( !( this->*f_transparent )( { new_point.x(), new_point.y(), T.z()} ) ) {
-                visible = false;
-                return false;
-            }
-            return true;
+            // Every intermediate square uses the same storey's transparency cache.
+            visible = with_fields ?
+                      level.transparency_cache[new_point.x()][new_point.y()] > LIGHT_TRANSPARENCY_SOLID :
+                      level.transparent_cache_wo_fields[new_point.x()][new_point.y()];
+            return visible;
         } );
         skew_cache.insert( 100000, key, visible ? 1 : 0 );
         return visible;
@@ -9615,10 +9659,9 @@ void map::build_map_cache( const int zlev, bool skip_lightmap )
     }
     avatar &u = get_avatar();
     Character::moncam_cache_t mcache = u.get_active_moncams();
-    Character::moncam_cache_t diff;
-    std::set_symmetric_difference( u.moncam_cache.begin(), u.moncam_cache.end(), mcache.begin(),
-                                   mcache.end(), std::inserter( diff, diff.end() ) );
-    camera_cache_dirty |= !diff.empty();
+    // Both flat sets use the same ordering. Detect changes without building a third set.
+    camera_cache_dirty = !std::equal( u.moncam_cache.begin(), u.moncam_cache.end(),
+                                     mcache.begin(), mcache.end() );
     // Initial value is illegal player position.
     const tripoint_abs_ms p = get_player_character().pos_abs();
     int const sr = u.unimpaired_range();
@@ -9640,7 +9683,7 @@ void map::build_map_cache( const int zlev, bool skip_lightmap )
 #endif
     }
     if( camera_cache_dirty ) {
-        u.moncam_cache = mcache;
+        u.moncam_cache = std::move( mcache );
         bool cumulative = seen_cache_dirty;
         for( Character::cached_moncam const &mon : u.moncam_cache ) {
             if( inbounds( mon.second ) ) {

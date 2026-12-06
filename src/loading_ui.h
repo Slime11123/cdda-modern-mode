@@ -11,6 +11,8 @@ namespace loading_ui
  */
 void show( const std::string &context, const std::string &step );
 void done();
+//! True while either loading layer is on screen.
+bool active();
 
 /**
  * Startup (title screen) loading screen.

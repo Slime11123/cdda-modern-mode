@@ -3,9 +3,10 @@
 #include "cata_scope_helpers.h"
 #include "fp3d_compositor.h"
 #include "fp3d_construction.h"
+#include "fp3d_door_activity.h"
 #include "fp3d_input.h"
 #include "fp3d_interaction.h"
-#include "fp3d_player_actions.h"
+#include "fp3d_melee_activity.h"
 #if defined(TILES)
 #include "cata_imgui.h"
 #include "fp3d_hud.h"
@@ -313,6 +314,25 @@ input_context game::get_player_input( std::string &action )
 
     user_turn current_turn;
 
+    const auto gpu_world_owns_terrain = [&]() {
+#if defined(TILES) && defined(ENABLE_FP3D)
+        // Match the actual native terrain fallback, not just the selected
+        // camera mode. The GPU independently animates 3D weather particles.
+        return is_draw_tiles_mode() && fp3d_compositor::world_presentation_paced() &&
+               fp3d_compositor::covers_map( here.get_abs( u.pos_bub( here ) + u.view_offset ) );
+#else
+        return false;
+#endif
+    };
+    const auto hud_owns_minimap = [&]( bool gpu_terrain ) {
+#if defined(TILES) && defined(ENABLE_FP3D)
+        return gpu_terrain && fp3d_compositor::uses_hud();
+#else
+        ( void )gpu_terrain;
+        return false;
+#endif
+    };
+
     if( get_option<bool>( "ANIMATIONS" ) ) {
         const int TOTAL_VIEW = MAX_VIEW_DISTANCE * 2 + 1;
         point iStart( ( TERRAIN_WINDOW_WIDTH > TOTAL_VIEW ) ? ( TERRAIN_WINDOW_WIDTH - TOTAL_VIEW ) / 2 : 0,
@@ -362,7 +382,9 @@ input_context game::get_player_input( std::string &action )
 
         shared_ptr_fast<game::draw_callback_t> animation_cb =
         make_shared_fast<game::draw_callback_t>( [&]() {
-            draw_weather( wPrint );
+            if( !gpu_world_owns_terrain() ) {
+                draw_weather( wPrint );
+            }
 
             if( uquit != QUIT_WATCH ) {
                 draw_sct();
@@ -372,7 +394,8 @@ input_context game::get_player_input( std::string &action )
 
         creature_tracker &creatures = get_creature_tracker();
         do {
-            if( bWeatherEffect && get_option<bool>( "ANIMATION_RAIN" ) ) {
+            const bool gpu_terrain = gpu_world_owns_terrain();
+            if( !gpu_terrain && bWeatherEffect && get_option<bool>( "ANIMATION_RAIN" ) ) {
                 /*
                 Location to add rain drop animation bits! Since it refreshes w_terrain it can be added to the animation section easily
                 Get tile information from above's weather information:
@@ -431,8 +454,9 @@ input_context game::get_player_input( std::string &action )
                 }
             }
 
-            if( pixel_minimap_option ) {
-                // TODO: more granular control to only redraw pixel minimap
+            if( pixel_minimap_option && !hud_owns_minimap( gpu_terrain ) ) {
+                // The classic minimap still needs its native redraw. With the
+                // live 3D HUD, the minimap is drawn during presentation.
                 invalidate_main_ui_adaptor();
             }
 
@@ -640,6 +664,9 @@ static void open( const std::optional<tripoint_bub_ms> &target = std::nullopt )
             const vehicle *player_veh = veh_pointer_or_null( here.veh_at( player_character.pos_bub() ) );
             const std::string part_name = veh->part( openable ).name();
             bool outside = !player_veh || player_veh != veh;
+#if defined(TILES) && defined(ENABLE_FP3D)
+            const int door = fp3d_door_activity::closed_vehicle_door( *veh, openable, outside );
+#endif
             if( !outside ) {
                 veh->open( here, openable );
                 //~ %1$s - vehicle name, %2$s - part name
@@ -659,6 +686,12 @@ static void open( const std::optional<tripoint_bub_ms> &target = std::nullopt )
                     player_character.add_msg_if_player( _( "You open the %1$s's %2$s." ), veh->name, part_name );
                 }
             }
+#if defined(TILES) && defined(ENABLE_FP3D)
+            if( door >= 0 && veh->part( door ).open ) {
+                fp3d_compositor::player_activity_started( fp3d_player_model::activity_action::door_interact,
+                        here.get_abs( openp ) );
+            }
+#endif
         } else {
             // If there are any OPENABLE parts here, they must be already open or locked
             if( const std::optional<vpart_reference> openable_part = vp.part_with_feature( "OPENABLE",
@@ -1000,10 +1033,12 @@ avatar::smash_result avatar::smash( tripoint_bub_ms &smashp )
 
     map &here = get_map();
 #if defined(TILES) && defined(ENABLE_FP3D)
+    const item_location model_weapon = get_wielded_item();
+    const auto model_swing = model_weapon ? fp3d_player_model::melee_activity( *model_weapon ) :
+                             fp3d_player_model::activity_action::unarmed_punch;
     on_out_of_scope report_model_swing( [&] {
         if( ret.did_smash ) {
-            fp3d_compositor::player_activity_started( fp3d_player_model::activity_action::melee,
-                    here.get_abs( smashp ) );
+            fp3d_compositor::player_activity_started( model_swing, here.get_abs( smashp ) );
         }
     } );
 #endif

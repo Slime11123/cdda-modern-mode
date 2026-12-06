@@ -440,7 +440,7 @@ void pixel_minimap::reset()
     tex_pool.reset();
 }
 
-void pixel_minimap::render( const tripoint_bub_ms &center )
+void pixel_minimap::render( const tripoint_bub_ms &center, SDL_Texture *output )
 {
     SetRenderTarget( renderer, main_tex );
     SetRenderDrawColor( renderer, pixel_minimap_r, pixel_minimap_g, pixel_minimap_b, pixel_minimap_a );
@@ -449,10 +449,17 @@ void pixel_minimap::render( const tripoint_bub_ms &center )
     render_cache( center );
     render_critters( center );
 
-    //set display buffer to main screen
-    set_displaybuffer_rendertarget();
-    //paint intermediate texture to screen
-    RenderCopy( renderer, main_tex, &main_tex_clip_rect, &screen_clip_rect );
+    if( output ) {
+        if( SDL_SetRenderTarget( renderer.get(), output ) ) {
+            SetRenderDrawColor( renderer, pixel_minimap_r, pixel_minimap_g, pixel_minimap_b,
+                                pixel_minimap_a );
+            RenderClear( renderer );
+            RenderCopy( renderer, main_tex, &main_tex_clip_rect, &screen_clip_rect );
+        }
+    } else {
+        set_displaybuffer_rendertarget();
+        RenderCopy( renderer, main_tex, &main_tex_clip_rect, &screen_clip_rect );
+    }
 }
 
 void pixel_minimap::render_cache( const tripoint_bub_ms &center )
@@ -554,7 +561,8 @@ void pixel_minimap::render_critters( const tripoint_bub_ms &center )
 }
 
 //the main call for drawing the pixel minimap to the screen
-void pixel_minimap::draw( const SDL_Rect &screen_rect, const tripoint_bub_ms &center )
+void pixel_minimap::draw( const SDL_Rect &screen_rect, const tripoint_bub_ms &center,
+                          SDL_Texture *output )
 {
     if( !g ) {
         return;
@@ -564,9 +572,13 @@ void pixel_minimap::draw( const SDL_Rect &screen_rect, const tripoint_bub_ms &ce
         return;
     }
 
+    SDL_Texture *const previous_target = output ? SDL_GetRenderTarget( renderer.get() ) : nullptr;
     set_screen_rect( screen_rect );
     process_cache( center );
-    render( center );
+    render( center, output );
+    if( output ) {
+        SDL_SetRenderTarget( renderer.get(), previous_target );
+    }
 }
 
 void pixel_minimap::draw_beacon( const SDL_Rect &rect, const SDL_Color &color )

@@ -12,6 +12,7 @@
 #include <cmath>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_set>
 namespace fp3d_snapshot
 {
@@ -68,13 +69,43 @@ inline bool upper_floor_owns_cap( const fp3d_snapshot::cell *above )
     return above && ( above->floor_present || above->is_ramp ||
                       water_surface_offset( *above ) < 0 );
 }
-inline constexpr float wall_width = .98f;
+// Ordinary wall cells meet at their tile boundaries. Openings retain their
+// own thickness/geometry, and gameplay passability is unchanged.
+inline constexpr float wall_width = 1.f;
 inline bool wall_neighbour( const fp3d_snapshot::cell *tile )
 {
     using kind = fp3d_snapshot::terrain_kind;
     return tile && ( tile->kind == kind::wall || tile->kind == kind::glass ||
                      tile->kind == kind::window );
 }
+inline bool metal_door( const fp3d_snapshot::cell *tile )
+{
+    using kind = fp3d_snapshot::terrain_kind;
+    return tile && ( tile->kind == kind::open_door || tile->kind == kind::closed_door ||
+                     tile->kind == kind::damaged_door ) &&
+           tile->terrain.compare( 0, 13, "t_door_metal_" ) == 0;
+}
+
+template<typename Lookup>
+bool opening_turn( const fp3d_snapshot::cell &tile, const Lookup &cell_at )
+{
+    const auto *east = cell_at( tile.position + tripoint_rel_ms::east );
+    const auto *west = cell_at( tile.position + tripoint_rel_ms::west );
+    const auto *north = cell_at( tile.position + tripoint_rel_ms::north );
+    const auto *south = cell_at( tile.position + tripoint_rel_ms::south );
+    const auto score = [&]( const fp3d_snapshot::cell *a, const fp3d_snapshot::cell *b ) {
+        const int jambs = int( wall_neighbour( a ) ) + int( wall_neighbour( b ) );
+        if( !metal_door( &tile ) ) {
+            return 2 * jambs;
+        }
+        const int adjacent_leaves = int( metal_door( a ) ) + int( metal_door( b ) );
+        // A same-axis leaf is part of a paired/continuous opening, not empty
+        // floor. The opposite jamb and leaf together outrank a lone side wall.
+        return 2 * jambs + adjacent_leaves;
+    };
+    return score( east, west ) < score( north, south );
+}
+
 template<typename Lookup>
 float door_inward( const fp3d_snapshot::cell &tile, bool along_x, bool positive_faces_east,
                    const Lookup &cell_at )
@@ -118,10 +149,15 @@ unsigned world_prop_turn( const fp3d_snapshot::cell &tile,
     return n + s > e + w ? 1 : 0;
 }
 
+inline bool closed_glass_shutter( std::string_view id )
+{
+    return id == "t_reinforced_glass_shutter";
+}
+
 inline bool glass_wall( const fp3d_snapshot::cell &tile )
 {
-    return tile.kind == fp3d_snapshot::terrain_kind::glass &&
-           tile.terrain.find( "door" ) == std::string::npos;
+    return ( tile.kind == fp3d_snapshot::terrain_kind::glass &&
+             tile.terrain.find( "door" ) == std::string::npos ) || closed_glass_shutter( tile.terrain );
 }
 
 inline bool glass_wall_under_ceiling( const fp3d_snapshot::cell &tile,
@@ -266,6 +302,7 @@ unsigned furniture_facing( const fp3d_snapshot::cell &tile, const Lookup &known_
         return fp3d_furniture::shows_contents( kind ) ||
                kind == fp3d_furniture::kind::counter ||
                kind == fp3d_furniture::kind::cabinet ||
+               kind == fp3d_furniture::kind::entertainment_center ||
                kind == fp3d_furniture::kind::desk ||
                kind == fp3d_furniture::kind::rack;
     };

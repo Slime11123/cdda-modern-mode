@@ -52,8 +52,19 @@ struct path_data_layer {
 };
 
 struct pathfinder {
-    using queue_type =
-        std::priority_queue< std::pair<int, tripoint_bub_ms>, std::vector< std::pair<int, tripoint_bub_ms> >, pair_greater_cmp_first >;
+    using queue_entry = std::pair<int, tripoint_bub_ms>;
+    struct queue_type : std::priority_queue<queue_entry, std::vector<queue_entry>,
+               pair_greater_cmp_first> {
+        void reset() {
+            // Reuse the heap for normal routes, but drop large one-off allocations.
+            constexpr std::size_t max_retained_entries = 8192;
+            if( c.capacity() > max_retained_entries ) {
+                std::vector<queue_entry>().swap( c );
+            } else {
+                c.clear();
+            }
+        }
+    };
     queue_type open;
     std::array< std::unique_ptr< path_data_layer >, OVERMAP_LAYERS > path_data;
 
@@ -73,7 +84,7 @@ struct pathfinder {
                 path_data[i + OVERMAP_DEPTH]->reset();
             }
         }
-        open = queue_type();
+        open.reset();
     }
 
     bool empty() const {
@@ -491,12 +502,13 @@ std::vector<tripoint_bub_ms> map::route( const tripoint_bub_ms &f,
                 continue;
             }
 
-            if( !target.contains( p ) && avoid( p ) ) {
-                layer.closed[index] = true;
+            // Closed tiles cannot be requeued, so skip their avoidance checks.
+            if( layer.closed[index] ) {
                 continue;
             }
 
-            if( layer.closed[index] ) {
+            if( !target.contains( p ) && avoid( p ) ) {
+                layer.closed[index] = true;
                 continue;
             }
 

@@ -25,6 +25,9 @@
 #include "event_bus.h"
 #include "fire.h"
 #include "flag.h"
+#if defined(TILES) && defined(ENABLE_FP3D_ITEM_ANIMATIONS)
+#include "fp3d_equipment_activity.h"
+#endif
 #include "flexbuffer_json.h"
 #include "game_constants.h"
 #include "inventory.h"
@@ -448,7 +451,13 @@ std::optional<std::list<item>::iterator> Character::wear_item( const item &to_we
         return std::nullopt;
     }
 
-    return worn.wear_item( *this, to_wear, interactive, do_calc_encumbrance, do_sort_items, quiet );
+    auto result = worn.wear_item( *this, to_wear, interactive, do_calc_encumbrance, do_sort_items, quiet );
+#if defined(TILES) && defined(ENABLE_FP3D_ITEM_ANIMATIONS)
+    if( result && interactive && is_avatar() ) {
+        fp3d_compositor::player_activity_started( fp3d_player_model::activity_action::equip, std::nullopt );
+    }
+#endif
+    return result;
 }
 
 int Character::amount_worn( const itype_id &id ) const
@@ -530,6 +539,11 @@ bool Character::takeoff( item_location loc, std::list<item> *res )
         worn.recalc_ablative_blocking( this );
         calc_discomfort();
         recoil = MAX_RECOIL;
+#if defined(TILES) && defined(ENABLE_FP3D_ITEM_ANIMATIONS)
+        if( is_avatar() ) {
+            fp3d_compositor::player_activity_started( fp3d_player_model::activity_action::unequip, std::nullopt );
+        }
+#endif
         return true;
     } else {
         return false;

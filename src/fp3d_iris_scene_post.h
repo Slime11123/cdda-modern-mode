@@ -23,6 +23,9 @@ namespace fp3d_iris
 class scene_post
 {
         static constexpr std::array<const char *, 2> pbr_atlas_names{ "worldNormalAtlas", "worldSpecularAtlas" };
+        static constexpr std::array<const char *, 2> depth_history_inputs{
+            "cataPreviousSceneDepth", "cataPreviousDhDepth"
+        };
 
     struct gpu_sampled_texture {
         graph_texture image;
@@ -95,6 +98,11 @@ class scene_post
             std::unique_ptr<pack_graph_images> images;
             graph_texture scene_color;
             graph_texture dh_depth_seed;
+            std::array<SDL_GPUTexture *, 2> depth_history{};
+            // Borrowed from this slot's versioned graph images; valid after
+            // record() succeeds for external upscaling and until slot reuse.
+            SDL_GPUTexture *upscale_depth = nullptr;
+            bool external_upscale = false;
             std::map<std::string, graph_texture> cleared_inputs;
             std::map<std::string, graph_texture> readonly_images;
             std::map<std::string, graph_texture> mip_images;
@@ -135,6 +143,7 @@ class scene_post
             compute_programs_.clear();
             required_custom_uniforms_.clear();
             graph_validation_ = {};
+            external_upscale_depth_.clear();
             compute_samplers_.reset();
             pack_textures_.reset();
             held_items_.reset();
@@ -204,6 +213,22 @@ class scene_post
             for( const auto &[name, program] : compute_programs_ ) {
                 require_uniforms( program.layout );
             }
+            // Require positive recognition from the compiled adapter, not a
+            // filename test. Packs that use a different TAA resolve stay on
+            // their native path until their render grid/resolve is supported.
+            if( std::any_of( programs_.begin(), programs_.end(), []( const auto &entry ) {
+            return entry.second.fragment.uniforms.count( "cata_iris_external_upscale" );
+            } ) ) {
+                if( std::find( graph_.external.begin(), graph_.external.end(), "depthtex0:0" ) !=
+                    graph_.external.end() ) {
+                    external_upscale_depth_ = "depthtex0:0";
+                }
+                for( const auto &pass : graph_.passes ) {
+                    if( pass.depth_write.rfind( "depthtex0:", 0 ) == 0 ) {
+                        external_upscale_depth_ = pass.depth_write;
+                    }
+                }
+            }
             if( !water_fallback_reason_.empty() ) {
                 SDL_LogInfo( SDL_LOG_CATEGORY_RENDER, "Iris native water fallback: %s",
                              water_fallback_reason_.c_str() );
@@ -220,12 +245,34 @@ class scene_post
                      const shadow_binder &bind_shadow = {}, const frame_slot *previous = nullptr,
                      bool retain_render_history = true, const stage_observer &observe_stage = {},
                      const water_overlays &restore_native_opaque = {},
-                     const std::array<borrowed_graph_image, 2> &pbr = {} ) const {
+                     const std::array<borrowed_graph_image, 2> &pbr = {},
+                     bool external_upscale = false, bool require_temporal_depth = false ) const {
             fp3d_regression::turn_probe timing( "iris_frame_uniforms" );
+            slot.upscale_depth = nullptr;
+            slot.depth_history = {};
+            external_upscale = external_upscale && supports_external_upscale();
+            values.insert_or_assign( "cata_iris_external_upscale",
+                                     std::vector<std::int32_t>{ external_upscale ? 1 : 0 } );
             const bool same_history = previous && previous != &slot && previous->revision == revision_ &&
                                       previous->uniform_time && time_seconds >= *previous->uniform_time;
             const std::array extent{ target.width(), target.height() };
             const bool run_setup = !same_history || !previous->images || previous->extent != extent;
+            if( same_history && previous->external_upscale != external_upscale ) {
+                // Never feed unaccumulated FSR color back into Photon TAA or
+                // vice versa. Other shader state (exposure/wind) can survive.
+                retain_render_history = false;
+            }
+            const bool exports_depth_history = !depth_history_outputs_[0].empty();
+            const bool valid_depth_history = exports_depth_history && retain_render_history && !run_setup &&
+                                             previous->depth_history[0] &&
+                                             ( depth_history_outputs_[1].empty() || previous->depth_history[1] );
+            if( exports_depth_history ) {
+                values.insert_or_assign( "cata_iris_depth_history_valid",
+                                         std::vector<std::int32_t>{ valid_depth_history ? 1 : 0 } );
+                values.try_emplace( "cata_iris_avatar_bounds", std::vector<float>{ 1.f, 1.f, 0.f, 0.f } );
+                values.try_emplace( "cata_iris_previous_avatar_bounds",
+                                    std::vector<float>{ 1.f, 1.f, 0.f, 0.f } );
+            }
             const float elapsed = same_history ? time_seconds - *previous->uniform_time : 0.f;
             float rain = 0.f;
             if( const auto value = values.find( "rainStrength" ); value != values.end() ) {
@@ -332,11 +379,12 @@ class scene_post
                 const bool model = fp3d_shaderpacks::is_iris_model_program( name );
                 const bool hand = fp3d_shaderpacks::is_iris_hand_program( name );
                 const bool terrain = fp3d_shaderpacks::is_iris_terrain_program( name );
+                const bool translucent_entity = name == "gbuffers_entities_translucent";
                 // Static terrain G-buffer dithering must not vary at display
                 // frequency when its coverage is fixed. Only the fragment
                 // constants for this pass use a stable seed; animation time,
                 // water, weather, model draws and temporal resolve are unchanged.
-                if( model || hand || terrain || name == "gbuffers_weather" ||
+                if( model || hand || terrain || name == "gbuffers_weather" || translucent_entity ||
                     name == "dh_terrain" || name == "dh_water" ) {
                     if( !bind_opaque ) {
                         return SDL_SetError( "Missing native Iris draw provider for %s", name.c_str() );
@@ -371,7 +419,7 @@ class scene_post
                     }
                 }
                 packed_uniforms fragment;
-                if( !model && !hand ) {
+                if( !model && !hand && !translucent_entity ) {
                     if( terrain && program.fragment.uniforms.count( "frameCounter" ) &&
                         values.count( "frameCounter" ) ) {
                         auto terrain_values = values;
@@ -492,6 +540,12 @@ class scene_post
                     const borrowed_graph_image seed{ slot.dh_depth_seed.get(), spec };
                     borrowed.emplace( "dhDepthTex0:0", seed );
                     borrowed.emplace( "dhDepthTex1:0", seed );
+                    if( !depth_history_outputs_[1].empty() ) {
+                        borrowed.emplace( std::string( depth_history_inputs[1] ) + ":0", seed );
+                    }
+                }
+                if( exports_depth_history ) {
+                    borrowed.emplace( std::string( depth_history_inputs[0] ) + ":0", scene.depth );
                 }
                 for( size_t i = 0; i < pbr.size(); ++i ) {
                     if( pbr[i].texture ) {
@@ -525,7 +579,8 @@ class scene_post
                         }
                     }
                 }
-                slot.images = prepare_pack_graph_images( target.device(), graph_, properties_, specs, borrowed );
+                slot.images = prepare_pack_graph_images( target.device(), graph_, properties_, specs, borrowed,
+                              external_upscale_depth_ );
                 slot.readonly_images.clear();
                 slot.mip_images.clear();
                 if( !slot.images ) {
@@ -591,7 +646,7 @@ class scene_post
                 blit.filter = SDL_GPU_FILTER_NEAREST;
                 SDL_BlitGPUTexture( command, &blit );
             }
-            const auto &images = *slot.images;
+            auto &images = *slot.images;
             if( slot.dh_depth_seed ) {
                 SDL_GPUDepthStencilTargetInfo seed{};
                 seed.texture = slot.dh_depth_seed.get();
@@ -605,6 +660,19 @@ class scene_post
                     return false;
                 }
                 SDL_EndGPURenderPass( pass );
+            }
+            if( exports_depth_history ) {
+                for( size_t i = 0; i < depth_history_inputs.size(); ++i ) {
+                    if( depth_history_outputs_[i].empty() ) {
+                        continue;
+                    }
+                    const auto name = std::string( depth_history_inputs[i] ) + ":0";
+                    auto *depth = valid_depth_history ? previous->depth_history[i] :
+                                  i == 0 ? target.depth() : slot.dh_depth_seed.get();
+                    if( !images.textures.bind_external( name, depth ) ) {
+                        return false;
+                    }
+                }
             }
             const auto &textures = images.textures.images();
             const auto *history = same_history && previous->images ? previous->images.get() : nullptr;
@@ -698,6 +766,7 @@ class scene_post
             };
             const std::string_view overlay_pass = uses_water() ? "gbuffers_water" :
                     uses_weather() ? "gbuffers_weather" :
+                    uses_translucent_entities() ? "gbuffers_entities_translucent" :
                     uses_hand() ? hand_program() :
                     uses_basic() ? "gbuffers_basic" :
                     programs_.count( "gbuffers_entities" ) ? "gbuffers_entities" :
@@ -729,12 +798,30 @@ class scene_post
                 !record_pack_display( command, graph_, images, target ) ) {
                 return false;
             }
+            if( ( external_upscale || require_temporal_depth ) && supports_external_upscale() ) {
+                const auto &spec = images.specs.at( external_upscale_depth_ );
+                if( spec.format == fp3d_gpu::scene_target::depth_format() &&
+                    spec.width == target.width() && spec.height == target.height() ) {
+                    slot.upscale_depth = textures.at( external_upscale_depth_ );
+                }
+            }
+            if( exports_depth_history ) {
+                slot.depth_history[0] = textures.at( depth_history_outputs_[0] );
+                if( !depth_history_outputs_[1].empty() ) {
+                    slot.depth_history[1] = textures.at( depth_history_outputs_[1] );
+                }
+            }
+            slot.external_upscale = external_upscale;
             slot.smoothing = std::move( smoothing );
             slot.uniform_time = time_seconds;
             slot.wetness = wetness;
             slot.plant_wind = plant_wind;
             slot.eye_brightness = eye_brightness;
             return true;
+        }
+
+        bool supports_external_upscale() const {
+            return !external_upscale_depth_.empty();
         }
 
         bool needs_depth() const {
@@ -845,6 +932,10 @@ class scene_post
             return programs_.count( "gbuffers_basic" ) != 0;
         }
 
+        bool uses_translucent_entities() const {
+            return programs_.count( "gbuffers_entities_translucent" ) != 0;
+        }
+
         bool uses_weather() const {
             return programs_.count( "gbuffers_weather" ) != 0;
         }
@@ -889,6 +980,7 @@ class scene_post
             constexpr unsigned graphics_slot = 27;
             std::map<std::pair<int, unsigned>, std::array<const stage *, 2>> pairs;
             storage_requirements_.clear();
+            depth_history_outputs_ = {};
             for( const auto &shader : compiled.stages ) {
                 if( shader.program == "gbuffers_water" && !water_fallback_reason_.empty() ) {
                     continue;
@@ -943,7 +1035,9 @@ class scene_post
                 samplers.emplace( "dhDepthTex1", "dhDepthTex1" );
                 samplers.emplace( "cata_iris_dh_atlas", "worldAtlas" );
                 samplers.emplace( "cata_iris_dh_near_depth", "depthtex0" );
+                samplers.emplace( "cata_iris_previous_dh_depth", depth_history_inputs[1] );
             }
+            samplers.emplace( "cata_iris_previous_scene_depth", depth_history_inputs[0] );
             for( size_t slot = 0; slot < color_buffer_aliases.size(); ++slot ) {
                 samplers.emplace( color_buffer_aliases[slot], "colortex" + std::to_string( slot ) );
             }
@@ -1221,13 +1315,14 @@ class scene_post
                 const bool dh_water = pass.name == "dh_water";
                 const bool dh_terrain = pass.name == "dh_terrain";
                 const bool weather = pass.name == "gbuffers_weather";
+                const bool translucent_entity = pass.name == "gbuffers_entities_translucent";
                 const bool hand = fp3d_shaderpacks::is_iris_hand_program( pass.name );
                 const bool solid_hand = pass.name == "gbuffers_hand";
                 const bool opaque = fp3d_shaderpacks::is_iris_terrain_program( pass.name ) ||
                                     fp3d_shaderpacks::is_iris_model_program( pass.name );
                 auto stage_samplers = samplers;
                 const bool shadow = fp3d_shaderpacks::is_iris_shadow_program( pass.name ) || pass.name == "dh_shadow";
-                if( water || opaque || shadow || weather || hand || dh_terrain || dh_water ) {
+                if( water || opaque || shadow || weather || hand || dh_terrain || dh_water || translucent_entity ) {
                     pass.kind = pass_kind::geometry;
                     pass.depth_buffer = shadow ? ( pass.name == "shadow_water" ? "shadowtex0" : "shadowtex1" ) :
                                         dh_terrain || dh_water ? "dhDepthTex0" : "depthtex0";
@@ -1286,15 +1381,15 @@ class scene_post
                 }
                 graphics_pass_artifacts pair_artifacts{
                     { vertex->bytecode, vertex->cache_key }, { fragment->bytecode, fragment->cache_key },
-                    water || opaque || shadow || weather || hand || dh_terrain || dh_water ?
-                    fp3d_gpu::native_mesh_vertex_input( opaque, has_mesh_tangent( vertex->layout ) ) :
+                    water || opaque || shadow || weather || hand || dh_terrain || dh_water || translucent_entity ?
+                    fp3d_gpu::native_mesh_vertex_input( opaque || translucent_entity, has_mesh_tangent( vertex->layout ) ) :
                     SDL_GPUVertexInputState{}, std::move( stage_samplers ), sampling
                 };
-                if( weather || water || dh_water || ( hand && !solid_hand ) ) {
-                    pair_artifacts.write_depth = !weather;
+                if( weather || water || dh_water || translucent_entity || ( hand && !solid_hand ) ) {
+                    pair_artifacts.write_depth = !weather && !translucent_entity;
                     pair_artifacts.blend_modes[""] = { "SRC_ALPHA", "ONE_MINUS_SRC_ALPHA", "ONE", "ONE_MINUS_SRC_ALPHA" };
                 }
-                if( weather || hand || water || dh_water ) {
+                if( weather || hand || water || dh_water || translucent_entity ) {
                     const auto prefix = pass.name + ".";
                     for( const auto &[name, mode] : compiled.properties.blend_modes ) {
                         if( name == pass.name ) {
@@ -1318,9 +1413,24 @@ class scene_post
             properties_ = compiled.properties;
             storage_initializers_ = compiled.storage_initializers;
             std::vector<std::string> external{ "colortex0" };
+            const auto requests_depth_history = [&]( size_t index ) {
+                return std::any_of( descriptors.begin(), descriptors.end(),
+                [&]( const pack_fullscreen_program &pass ) {
+                    return std::find( pass.samplers.begin(), pass.samplers.end(), depth_history_inputs[index] ) !=
+                           pass.samplers.end();
+                } );
+            };
+            const bool needs_depth_history = requests_depth_history( 0 );
+            const bool needs_dh_history = compiled.dh_variant && requests_depth_history( 1 );
             if( compiled.dh_variant ) {
                 external.emplace_back( "dhDepthTex0" );
                 external.emplace_back( "dhDepthTex1" );
+            }
+            if( needs_depth_history ) {
+                external.emplace_back( depth_history_inputs[0] );
+            }
+            if( needs_dh_history ) {
+                external.emplace_back( depth_history_inputs[1] );
             }
             if( depth ) {
                 external.emplace_back( "depthtex0" );
@@ -1421,6 +1531,27 @@ class scene_post
                                                   persistent, persistent_storage );
             if( !graph_.error.empty() ) {
                 return SDL_SetError( "%s", graph_.error.c_str() );
+            }
+            if( needs_depth_history ) {
+                const std::array<std::string_view, 2> prefixes{ "depthtex0:", "dhDepthTex0:" };
+                for( size_t i = 0; i < ( needs_dh_history ? prefixes.size() : 1 ); ++i ) {
+                    const auto last = std::find_if( graph_.passes.rbegin(), graph_.passes.rend(),
+                    [&]( const graph_pass &pass ) {
+                        return pass.depth_write.compare( 0, prefixes[i].size(), prefixes[i] ) == 0;
+                    } );
+                    if( last == graph_.passes.rend() ) {
+                        const auto seed = std::string( prefixes[i] ) + "0";
+                        if( std::find( graph_.external.begin(), graph_.external.end(), seed ) == graph_.external.end() ) {
+                            return SDL_SetError( "Iris depth history has no %s source", seed.c_str() );
+                        }
+                        depth_history_outputs_[i] = seed;
+                    } else {
+                        depth_history_outputs_[i] = last->depth_write;
+                    }
+                    // Keep sampled depth versions resident until the next Iris frame.
+                    graph_.history.emplace( std::string( depth_history_inputs[i] ) + ":0",
+                                            depth_history_outputs_[i] );
+                }
             }
             formats_.clear();
             rgb_attachments_.clear();
@@ -1689,20 +1820,23 @@ class scene_post
             if( name == "gbuffers_hand" ) {
                 return 213;
             }
-            if( name == "dh_water" ) {
-                return 314;
+            if( name == "gbuffers_entities_translucent" ) {
+                return 314; // After deferred, before translucent terrain.
             }
-            if( name == "gbuffers_water" ) {
+            if( name == "dh_water" ) {
                 return 315;
             }
-            if( name == "gbuffers_weather" ) {
+            if( name == "gbuffers_water" ) {
                 return 316;
             }
-            if( name == "gbuffers_hand_water" ) {
+            if( name == "gbuffers_weather" ) {
                 return 317;
             }
+            if( name == "gbuffers_hand_water" ) {
+                return 318;
+            }
             const std::array<std::pair<std::string_view, int>, 5> families{{
-                { "setup", -100 }, { "shadowcomp", 7 }, { "prepare", 106 }, { "deferred", 214 }, { "composite", 318 }
+                { "setup", -100 }, { "shadowcomp", 7 }, { "prepare", 106 }, { "deferred", 214 }, { "composite", 319 }
             }};
             for( const auto &[family, first] : families ) {
                 if( name.substr( 0, family.size() ) != family ) {
@@ -1810,6 +1944,8 @@ class scene_post
         float eye_brightness_half_life_ = 10.f;
         pack_fullscreen_graph graph_;
         graph_validation graph_validation_;
+        std::string external_upscale_depth_;
+        std::array<std::string, 2> depth_history_outputs_;
         std::set<std::string> required_custom_uniforms_;
         graphics_program_set programs_;
         std::unique_ptr<program_samplers> compute_samplers_;

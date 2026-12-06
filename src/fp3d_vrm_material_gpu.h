@@ -30,7 +30,7 @@ struct material_uniforms {
     vec4 outline_mode_width_distance_pass;
     vec4 uv_scroll_rotation_time;
     vec4 flags;
-    vec4 display{ 1.f, 0.f, 0.f, 0.f };
+    vec4 display{ 1.f, 1.f, 0.f, 0.f };
     vec4 base_add{};
     vec4 pmx_sphere_multiply{ 1.f, 1.f, 1.f, 1.f };
     vec4 pmx_sphere_add{};

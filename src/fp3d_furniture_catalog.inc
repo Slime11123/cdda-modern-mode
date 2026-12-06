@@ -44,8 +44,8 @@ std::optional<kind> catalog_kind( const std::string &id )
         { "f_bandsaw", kind::udp_vertical_bandsaw },
         { "f_barber_chair", kind::udp_chair },
         { "f_barricade_road", kind::road_barricade },
-        { "f_beaded_door", kind::udp_gate },
-        { "f_beaded_door_o", kind::udp_gate },
+        { "f_beaded_door", kind::beaded_curtain },
+        { "f_beaded_door_o", kind::open_beaded_curtain },
         { "f_bellows", kind::udp_bellows },
         { "f_beverly_shear", kind::udp_bandsaw },
         { "f_bigmirror", kind::udp_mirror },
@@ -71,7 +71,7 @@ std::optional<kind> catalog_kind( const std::string &id )
         { "f_cardboard_door", kind::udp_gate },
         { "f_cardboard_door_o", kind::udp_gate },
         { "f_cardboard_floor", kind::udp_mat },
-        { "f_cardboard_fort", kind::udp_wall },
+        { "f_cardboard_fort", kind::cardboard_fort },
         { "f_cardboard_roof", kind::udp_mat },
         { "f_cardboard_wall", kind::udp_wall },
         { "f_cellphone_booster", kind::udp_cell_booster },
@@ -237,7 +237,7 @@ std::optional<kind> catalog_kind( const std::string &id )
         { "f_rotary_clothesline", kind::udp_clothesline },
         { "f_roulette_table", kind::udp_roulette },
         { "f_router", kind::udp_lathe },
-        { "f_rubble", kind::udp_rubble },
+        { "f_rubble", kind::building_rubble },
         { "f_rubble_landfill", kind::udp_rubble },
         { "f_rubble_rock", kind::udp_rubble },
         { "f_safe_c", kind::udp_safe },
@@ -259,7 +259,7 @@ std::optional<kind> catalog_kind( const std::string &id )
         { "f_skin_door_o", kind::udp_gate },
         { "f_skin_groundsheet", kind::udp_mat },
         { "f_skin_wall", kind::udp_wall },
-        { "f_slab", kind::udp_mat },
+        { "f_slab", kind::stone_slab },
         { "f_small_satellite_dish", kind::udp_dish },
         { "f_solar_unit", kind::udp_solar },
         { "f_solar_unit_v2", kind::udp_solar },
@@ -715,6 +715,64 @@ const std::vector<part> *catalog_parts( kind shape )
             };
             return &geometry;
         }
+        case kind::cardboard_fort: {
+            static const std::vector<part> geometry{
+                { -.014f, .013f, .87f, .86f, 0.f, .22f },
+                { .022f, -.012f, .86f, .87f, .22f, .43f },
+                { -.023f, .010f, .87f, .84f, .43f, .64f },
+                { .012f, .024f, .85f, .87f, .64f, .84f },
+                { -.013f, -.016f, .87f, .85f, .84f, 1.03f },
+                // One sheet over the top, tuck at the back and folds down each side.
+                { 0.f, 0.f, .93f, .93f, 1.03f, 1.055f },
+                { 0.f, -.459f, .93f, .016f, .74f, 1.03f },
+                { -.459f, 0.f, .016f, .90f, .83f, 1.03f },
+                { .459f, 0.f, .016f, .90f, .78f, 1.03f },
+                { -.19f, .459f, .55f, .016f, .89f, 1.03f },
+                { .272f, .459f, .374f, .016f, .96f, 1.03f },
+            };
+            return &geometry;
+        }
+        case kind::stone_slab: {
+            static const std::vector<part> geometry{
+                { 0.f, 0.f, .91f, .80f, 0.f, .075f },
+                { 0.f, 0.f, .86f, .75f, .075f, .26f },
+                { 0.f, 0.f, .80f, .69f, .26f, .31f },
+            };
+            return &geometry;
+        }
+        case kind::beaded_curtain:
+        case kind::open_beaded_curtain: {
+            static const auto curtain = []( bool open ) {
+                std::vector<part> geometry{ { 0.f, 0.f, .98f, .10f, 2.05f, 2.13f } };
+                const int strands = open ? 7 : 16;
+                for( int i = 0; i < strands; ++i ) {
+                    const float x = open ? -.441f + i * .037f : -.446f + i * .0595f;
+                    const float z = open ? ( i % 2 ? -.026f : .026f ) : 0.f;
+                    const float bottom = .075f + ( i % 3 ) * .023f;
+                    geometry.push_back( { x, z, .008f, .008f, bottom, 2.05f } );
+                    for( float y = bottom; y < 1.98f; y += .092f ) {
+                        geometry.push_back( { x, z, .045f, .038f, y, y + .066f, true } );
+                    }
+                }
+                return geometry;
+            };
+            static const auto closed = curtain( false );
+            static const auto open = curtain( true );
+            return shape == kind::beaded_curtain ? &closed : &open;
+        }
+        case kind::building_rubble: {
+            static const std::vector<part> geometry{
+                { -.25f, -.14f, .42f, .35f, 0.f, .19f, false, false, false, false, .60f, 0.f, false, part_form::rock },
+                { .19f, .18f, .48f, .29f, 0.f, .18f, false, false, false, false, .60f, 0.f, false, part_form::rock },
+                { .27f, -.31f, .22f, .19f, 0.f, .13f, false, false, false, false, .60f, 0.f, false, part_form::rock },
+                { -.17f, .06f, .39f, .18f, .09f, .20f, false, false, false, false, .60f, 13.f },
+                { -.30f, .21f, .34f, .13f, .061f, .15f, false, false, false, false, .60f, -15.f },
+                { .15f, -.01f, .51f, .078f, .15f, .19f, false, false, false, false, .60f, -19.f },
+                { .15f, -.11f, .09f, .36f, .12f, .155f },
+                { .02f, .32f, .15f, .18f, 0.f, .09f, false, false, false, false, .60f, 0.f, false, part_form::rock },
+            };
+            return &geometry;
+        }
         case kind::udp_wall: {
             static const std::vector<part> geometry{
                 { 0.f, 0.f, 0.98f, 0.19f, 0.f, 2.2f },
@@ -952,19 +1010,27 @@ const std::vector<part> *catalog_parts( kind shape )
         }
         case kind::udp_turbine_vent: {
             static const std::vector<part> geometry{
-                { 0.f, 0.f, 0.45f, 0.45f, 0.f, 0.2f, true },
-                { 0.f, 0.f, 0.48f, 0.48f, 0.2f, 0.37f, true },
-                { 0.f, 0.f, 0.67f, 0.67f, 0.36f, 0.46f, true },
-                { 0.27f, 0.f, 0.13f, 0.1f, 0.43f, 0.75f },
-                { -0.27f, 0.f, 0.13f, 0.1f, 0.43f, 0.75f },
-                { 0.f, 0.27f, 0.13f, 0.1f, 0.43f, 0.75f },
-                { 0.f, -0.27f, 0.13f, 0.1f, 0.43f, 0.75f },
-                { 0.19f, 0.19f, 0.13f, 0.1f, 0.43f, 0.75f },
-                { -0.19f, 0.19f, 0.13f, 0.1f, 0.43f, 0.75f },
-                { 0.19f, -0.19f, 0.13f, 0.1f, 0.43f, 0.75f },
-                { -0.19f, -0.19f, 0.13f, 0.1f, 0.43f, 0.75f },
-                { 0.f, 0.f, 0.68f, 0.68f, 0.74f, 0.81f, true },
-                { 0.f, 0.f, 0.36f, 0.36f, 0.81f, 0.85f, true },
+                { 0.f, 0.f, .48f, .48f, .00f, .065f, true }, // roof flange
+                { 0.f, 0.f, .39f, .39f, .045f, .31f, true }, // duct
+                { 0.f, 0.f, .59f, .59f, .29f, .355f, true }, // lower skirt
+                { 0.f, 0.f, .46f, .46f, .34f, .705f, true }, // inner steel drum
+                { 0.f, 0.f, .65f, .65f, .665f, .815f, false, false, false, false, .6f, 0.f, true },
+                { 0.f, 0.f, .60f, .60f, .675f, .711f, true }, // rolled cap lip
+                // Staggered slanted louvers keep open grooves around the drum.
+                { -.268f, .040f, .047f, .077f, .34f, .715f, false, false, false, false, .6f, -8.f },
+                { -.230f, .136f, .052f, .067f, .34f, .715f, false, false, false, false, .6f, -11.f },
+                { -.140f, .230f, .065f, .052f, .34f, .715f, false, false, false, false, .6f, -13.f },
+                { -.036f, .270f, .076f, .047f, .34f, .715f, false, false, false, false, .6f, -13.f },
+                { .069f, .260f, .075f, .047f, .34f, .715f, false, false, false, false, .6f, -13.f },
+                { .163f, .208f, .065f, .053f, .34f, .715f, false, false, false, false, .6f, -10.f },
+                { .238f, .126f, .054f, .067f, .34f, .715f, false, false, false, false, .6f, -6.f },
+                { .268f, -.040f, .047f, .077f, .34f, .715f, false, false, false, false, .6f, 8.f },
+                { .230f, -.136f, .052f, .067f, .34f, .715f, false, false, false, false, .6f, 11.f },
+                { .140f, -.230f, .065f, .052f, .34f, .715f, false, false, false, false, .6f, 13.f },
+                { .036f, -.270f, .076f, .047f, .34f, .715f, false, false, false, false, .6f, 13.f },
+                { -.069f, -.260f, .075f, .047f, .34f, .715f, false, false, false, false, .6f, 13.f },
+                { -.163f, -.208f, .065f, .053f, .34f, .715f, false, false, false, false, .6f, 10.f },
+                { -.238f, -.126f, .054f, .067f, .34f, .715f, false, false, false, false, .6f, 6.f },
             };
             return &geometry;
         }
@@ -2043,6 +2109,7 @@ float catalog_surface( kind shape )
 }
 bool catalog_has_front( kind shape ) {
     return catalog_parts( shape ) != nullptr && shape != kind::udp_mat && shape != kind::udp_pile &&
+           shape != kind::cardboard_fort && shape != kind::stone_slab && shape != kind::building_rubble &&
            shape != kind::udp_stack_short && shape != kind::udp_stack_mid && shape != kind::udp_stack_tall;
 }
 bool catalog_storage( kind shape ) {

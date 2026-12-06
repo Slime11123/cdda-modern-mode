@@ -21,6 +21,7 @@ struct activity_input {
     std::optional<activity_action> full_body;
     std::optional<activity_action> upper_body;
     std::optional<activity_event> one_shot;
+    bool stationary = true;
 };
 
 struct activity_sample {
@@ -73,7 +74,7 @@ class activity_playback
                                   .001f : 0.f;
             tick_ = now;
             activity_layers result{};
-            update_full_body( input.full_body, durations, seconds, result.data() );
+            update_full_body( input.full_body, input.stationary, durations, seconds, result.data() );
             update_persistent( upper_body_, input.upper_body, durations, seconds, result.data() + 2 );
 
             auto &shot = one_shot_;
@@ -188,7 +189,7 @@ class activity_playback
             state.write( result );
         }
 
-        void update_full_body( std::optional<activity_action> requested,
+        void update_full_body( std::optional<activity_action> requested, bool stationary,
                                const activity_durations &durations, float seconds, activity_sample *result ) {
             full_body_.advance( seconds, durations );
             const auto current = full_body_.current;
@@ -205,6 +206,29 @@ class activity_playback
                        ( current->action != activity_action::get_up || !finished ) ) {
                 const auto get_up = available( activity_action::get_up, durations );
                 next = get_up ? get_up : next;
+            }
+            // The kneel intro and stand-up are from the same source as
+            // kneeling work. Don't play either across a fall, swim, or bed transition.
+            const bool wants_kneel = requested == activity_action::kneeling_work;
+            const bool was_kneeling = current && ( current->action == activity_action::kneel_down ||
+                                                  current->action == activity_action::kneeling_work );
+            const bool rising_from_kneel = current && current->action == activity_action::stand_from_kneel;
+            const bool can_kneel = !current || !rest_pose_action( current->action ) ||
+                                   ( current->action == activity_action::get_up && finished );
+            if( stationary && wants_kneel && can_kneel ) {
+                if( current && ( current->action == activity_action::kneel_down || rising_from_kneel ) &&
+                    !finished ) {
+                    next = current->action;
+                } else if( !was_kneeling ) {
+                    if( const auto kneel = available( activity_action::kneel_down, durations ) ) {
+                        next = kneel;
+                    }
+                }
+            } else if( stationary && !requested && ( was_kneeling ||
+                        ( rising_from_kneel && !finished ) ) ) {
+                if( const auto rise = available( activity_action::stand_from_kneel, durations ) ) {
+                    next = rise;
+                }
             }
             full_body_.select( next );
             if( current && next &&

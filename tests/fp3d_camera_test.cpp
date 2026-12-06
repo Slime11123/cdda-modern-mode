@@ -1,4 +1,6 @@
 #include "fp3d_camera.h"
+#include "fp3d_camera_water.h"
+#include "fp3d_gpu_camera_math.h"
 #include "modern_2d_camera.h"
 
 #if defined(TILES) && defined(ENABLE_FP3D)
@@ -11,6 +13,53 @@
 #include "map_helpers.h"
 #include "player_helpers.h"
 #include "type_id.h"
+
+TEST_CASE( "third_person_avatar_stays_partly_visible_up_close", "[fp3d][camera][avatar_fade]" )
+{
+    using fp3d_camera::close_avatar_opacity;
+    CHECK( close_avatar_opacity( 0.f ) == Approx( .16f ) );
+    CHECK( close_avatar_opacity( .25f ) == Approx( .16f ) );
+    CHECK( close_avatar_opacity( .35f ) > .16f );
+    CHECK( close_avatar_opacity( .35f ) < close_avatar_opacity( .5f ) );
+    CHECK( close_avatar_opacity( .5f ) < 1.f );
+    CHECK( close_avatar_opacity( .58f ) == 1.f );
+    CHECK( close_avatar_opacity( fp3d_camera::third_min_distance ) == 1.f );
+    CHECK( close_avatar_opacity( 1.f ) == 1.f );
+    CHECK( close_avatar_opacity( fp3d_camera::third_default_distance ) == Approx( 1.f ) );
+}
+
+TEST_CASE( "fp3d_player_volume_clip_preserves_camera_edges", "[fp3d][camera]" )
+{
+    using namespace fp3d_gpu_camera_math;
+    const matrix4 orthographic{ { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 } };
+    CHECK( sphere_intersects_clip( orthographic, { 1.2f, 0.f, .5f }, .21f ) );
+    CHECK_FALSE( sphere_intersects_clip( orthographic, { 1.2f, 0.f, .5f }, .1f ) );
+    CHECK( sphere_intersects_clip( orthographic, { 1.2f, 0.f, .5f }, .1f, .11f ) );
+    CHECK_FALSE( sphere_intersects_clip( orthographic, { 0.f, -1.3f, .5f }, .1f ) );
+    CHECK( sphere_intersects_clip( orthographic, { 0.f, -1.3f, .5f }, .1f, 0.f, .21f ) );
+    CHECK( sphere_intersects_clip( orthographic, { 0.f, 0.f, -.2f }, .21f ) );
+    CHECK_FALSE( sphere_intersects_clip( orthographic, { 0.f, 0.f, -.2f }, .1f ) );
+    CHECK_FALSE( sphere_intersects_clip( orthographic, { 0.f, 0.f, 1.2f }, .1f ) );
+}
+
+TEST_CASE( "fp3d_player_history_bounds_follow_visible_pose", "[fp3d][camera]" )
+{
+    using namespace fp3d_gpu_camera_math;
+    // x and y are divided by the forward distance before converting to texture UV.
+    const matrix4 perspective{ { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0 } };
+    const std::array<float, 3> extent{ .1f, .2f, 0.f };
+    const std::array<float, 2> padding{ .01f, .02f };
+    const auto previous = screen_bounds( perspective, { -.5f, .4f, 1.f }, extent, padding );
+    const auto current = screen_bounds( perspective, { .5f, .4f, 1.f }, extent, padding );
+    CHECK( previous[0] == Approx( .19f ) );
+    CHECK( previous[2] == Approx( .31f ) );
+    CHECK( current[0] == Approx( .69f ) );
+    CHECK( current[2] == Approx( .81f ) );
+    CHECK( current[1] == Approx( .18f ) );
+    CHECK( current[3] == Approx( .42f ) );
+    const auto behind = screen_bounds( perspective, { 0.f, 0.f, -1.f }, extent, padding );
+    CHECK( behind[0] > behind[2] );
+}
 
 TEST_CASE( "fp3d_third_person_boom_and_collision", "[fp3d][camera][third_person]" )
 {
@@ -38,6 +87,47 @@ TEST_CASE( "fp3d_third_person_boom_and_collision", "[fp3d][camera][third_person]
     const auto roof = clip_camera_eye( anchor, high.eye, []( const offset &p ) { return p.height >= 2.f; } );
     CHECK( roof.height < 2.f );
     CHECK( roof.height > 1.99f );
+}
+
+TEST_CASE( "fp3d_third_person_water_column_uses_the_rendered_surface_and_bed",
+           "[fp3d][camera][third_person][third_camera_water]" )
+{
+    using namespace fp3d_camera;
+    const auto lake = []( int storey ) { return storey == 0 ? water_cell::deep : water_cell::dry; };
+    const auto puddle = []( int storey ) { return storey == 0 ? water_cell::shallow : water_cell::dry; };
+    const auto ocean = []( int storey ) {
+        return storey == 0 ? water_cell::deep : storey >= -3 && storey < 0 ?
+               water_cell::volume : water_cell::dry;
+    };
+    const auto sample = []( float h, const auto &column ) {
+        return sample_water_column( h, -.18f, .35f, .95f, column );
+    };
+    CHECK_FALSE( sample( .1f, lake ).submerged );
+    CHECK( sample( -.14f, lake ).clear_recess );
+    CHECK_FALSE( sample( -.14f, lake ).submerged );
+    CHECK( sample( -.22f, lake ).submerged );
+    CHECK( sample( -.43f, lake ).submerged );
+    CHECK_FALSE( sample( -1.2f, lake ).clear_recess );
+    CHECK_FALSE( sample( -.68f, puddle ).clear_recess );
+    CHECK_FALSE( sample( -.14f, ocean ).submerged );
+    CHECK( sample( -2.f * floor_height, ocean ).submerged );
+    CHECK( sample( -2.8f * floor_height, ocean ).clear_recess );
+    CHECK_FALSE( sample( -3.2f * floor_height, ocean ).clear_recess );
+
+    // The water surface does not shorten the boom in either direction; its
+    // collision volume still respects the bed and shore structures.
+    const auto blocked = [&]( const offset &p ) {
+        return p.x >= 1.f || ( p.height - .20f < 0.f &&
+                              !sample( p.height - .20f, lake ).clear_recess );
+    };
+    const offset above{ 0.f, 0.f, .50f };
+    const offset below{ 0.f, 2.f, -.60f };
+    CHECK( clip_camera_eye( above, below, blocked ).height == Approx( below.height ) );
+    CHECK( clip_camera_eye( below, above, blocked ).height == Approx( above.height ) );
+    const auto bed = clip_camera_eye( above, { 0.f, 0.f, -2.f }, blocked );
+    CHECK( bed.height == Approx( -.93f ).margin( .004f ) );
+    const auto wall = clip_camera_eye( below, { 2.f, 2.f, -.60f }, blocked );
+    CHECK( wall.x == Approx( 1.f ).margin( .004f ) );
 }
 
 TEST_CASE( "fp3d_view_transition_moves_both_ways_and_can_reverse", "[fp3d][camera]" )
@@ -300,6 +390,21 @@ TEST_CASE( "fp3d_camera_wide_view_culling_follows_pitch_and_yaw", "[fp3d][camera
     const fp3d_camera::frustum wide( 0, 0, 16.0f / 9 );
     CHECK( square.contains( 0, 10, -10, .01f ) );
     CHECK_FALSE( wide.contains( 0, 10, -10, .01f ) );
+}
+
+TEST_CASE( "fp3d_shadow_culling_keeps_offscreen_casters_when_their_shadows_enter_view",
+           "[fp3d][camera]" )
+{
+    const fp3d_camera::frustum north( 0.f, 0.f, 1.6f, 100.f );
+    CHECK_FALSE( north.contains( 25.f, 2.f, -10.f, .5f ) );
+    CHECK( north.intersects_shadow( 25.f, 2.f, -10.f, .5f, { 1.f, .25f, 0.f } ) );
+    CHECK( north.intersects_shadow( 25.f, 2.f, -10.f, .5f, { 1.f, .25f, 0.f }, -1.f ) );
+    CHECK_FALSE( north.intersects_shadow( 25.f, 2.f, -10.f, .5f, { 1.f, .25f, 0.f }, 1.5f ) );
+    CHECK_FALSE( north.intersects_shadow( 25.f, -6.f, -10.f, .5f, { 1.f, 1.f, 0.f } ) );
+    CHECK_FALSE( north.intersects_shadow( 25.f, 2.f, -10.f, .5f, { -1.f, .25f, 0.f } ) );
+    CHECK( north.intersects_shadow( 0.f, 2.f, 5.f, .5f, { 0.f, .25f, 1.f } ) );
+    CHECK_FALSE( north.intersects_shadow( 0.f, 2.f, -101.f, .5f, { 0.f, .25f, 1.f } ) );
+    CHECK_FALSE( north.intersects_shadow( 0.f, 20.f, -10.f, .5f, { 0.f, 0.f, 0.f } ) );
 }
 
 TEST_CASE( "fp3d_overhead_camera_orbits_the_pivot_and_looks_down", "[fp3d][camera][overhead]" )

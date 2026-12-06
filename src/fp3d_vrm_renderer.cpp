@@ -19,6 +19,7 @@
 #include <utility>
 #include <variant>
 
+#include "fp3d_iris_layout.h"
 #include "fp3d_iris_tangents.h"
 #include "fp3d_mmd_actions.h"
 #include "fp3d_player_model_loader.h"
@@ -26,6 +27,7 @@
 #include "fp3d_vrm_cache.h"
 #include "fp3d_vrm_expression.h"
 #include "fp3d_vrm_face.h"
+#include "fp3d_player_fade_visibility.h"
 #include "fp3d_vrm_file.h"
 #include "fp3d_vrm_material_gpu.h"
 #include "fp3d_vrm_placement.h"
@@ -34,6 +36,8 @@
 #include "fp3d_vrm_rotation.h"
 #include "fp3d_vrm_secondary.h"
 #include "fp3d_vrm_shaders.inc"
+#include "path_info.h"
+#include "third-party/meshoptimizer/meshoptimizer.h"
 
 namespace fp3d_player_model
 {
@@ -52,7 +56,26 @@ struct draw_range {
     int render_queue = 0;
     vec3 center{};
     bool mask = false;
+    bool hidden_during_fade = false;
+    Uint32 distant_first_index = 0;
+    Uint32 distant_count = 0;
 };
+
+// The complete compute input that can vary without changing the pose buffers.
+struct iris_geometry_uniforms {
+    std::array<Uint32, 4> vertex_range_uv_and_color;
+    vec4 origin_and_uv_rotation;
+    vec4 uv_offset_scale;
+    vec4 material_color;
+    vec4 body_heading;
+    std::array<Uint32, 4> light_and_instance;
+
+    bool operator==( const iris_geometry_uniforms &other ) const {
+        return std::memcmp( this, &other, sizeof( *this ) ) == 0;
+    }
+};
+static_assert( sizeof( iris_geometry_uniforms ) == 96 &&
+               std::is_trivially_copyable_v<iris_geometry_uniforms> );
 
 struct prepared_mmd_player {
     struct clip_duration {
@@ -75,6 +98,56 @@ struct prepared_mmd_player {
     float physics_time = 0.f;
 };
 
+float radius_of( const vec3 &value )
+{
+    return std::sqrt( value[0] * value[0] + value[1] * value[1] + value[2] * value[2] );
+}
+
+// Bound the same deformation that the vertex and Iris shaders consume.
+struct camera_bounds {
+    struct joint_box {
+        static constexpr float infinity = std::numeric_limits<float>::infinity();
+        vec3 lower{ infinity, infinity, infinity };
+        vec3 upper{ -infinity, -infinity, -infinity };
+    };
+    std::vector<joint_box> joints;
+    float morph_radius = 0.f;
+    float linear_weight_sum = 1.f;
+    float sdef_radius = -1.f;
+    float qdef_radius = -1.f;
+    float qdef_ratio = 1.f;
+
+    void include( const skin_vertex &vertex, float morph_extent ) {
+        const float radius = radius_of( vertex.position );
+        morph_radius = std::max( morph_radius, morph_extent );
+        float sum = 0.f;
+        float first = 0.f;
+        for( unsigned i = 0; i < vertex.joints.size(); ++i ) {
+            if( vertex.weights[i] > 0.f ) {
+                if( sum == 0.f ) {
+                    first = vertex.weights[i];
+                }
+                sum += vertex.weights[i];
+                auto &joint = joints.at( vertex.joints[i] );
+                for( unsigned axis = 0; axis < 3; ++axis ) {
+                    joint.lower[axis] = std::min( joint.lower[axis], vertex.position[axis] );
+                    joint.upper[axis] = std::max( joint.upper[axis], vertex.position[axis] );
+                }
+            }
+        }
+        linear_weight_sum = std::max( linear_weight_sum, sum );
+        if( ( vertex.pmx_skin_mode & 3 ) == 1 ) {
+            sdef_radius = std::max( sdef_radius, radius + 2.f * radius_of( vertex.sdef_center ) +
+                                    radius_of( vertex.sdef_half_delta ) );
+        } else if( ( vertex.pmx_skin_mode & 3 ) == 2 && first > 0.f ) {
+            qdef_radius = std::max( qdef_radius, radius );
+            // Hemisphere correction keeps every rotation's projection on
+            // the first joint nonnegative. Its weight bounds the blend norm.
+            qdef_ratio = std::max( qdef_ratio, sum / first );
+        }
+    }
+};
+
 struct render_model {
     std::shared_ptr<const model> resource;
     std::string cache_key;
@@ -91,6 +164,7 @@ struct render_model {
     std::vector<skin_matrices> palette;
     vec3 model_offset{};
     float height = 0.f;
+    camera_bounds bounds;
     std::vector<gpu_material> materials;
     std::vector<material_uniforms> expression_materials;
     std::vector<vertex_morph_delta> morph_deltas;
@@ -140,8 +214,56 @@ unsigned pipeline_index( const material &value )
     return coverage * 3 + culling;
 }
 
-render_model prepare_model( std::shared_ptr<const model> shared )
+struct distant_mesh_vertex {
+    vec3 position;
+    std::array<float, 5> attributes;
+    int dominant_joint;
+};
+
+void append_distant_indices( render_model &mesh, draw_range &range,
+                             const std::vector<distant_mesh_vertex> &vertices,
+                             std::vector<unsigned char> &locked )
 {
+    std::vector<unsigned int> original( range.count );
+    for( Uint32 i = 0; i < range.count; ++i ) {
+        original[i] = mesh.indices[range.first_index + i] - range.first_vertex;
+    }
+    // Keep hard joint boundaries in addition to the simplifier's topology locks.
+    for( Uint32 i = 0; i < range.count; i += 3 ) {
+        for( unsigned edge = 0; edge < 3; ++edge ) {
+            const auto a = original[i + edge];
+            const auto b = original[i + ( edge + 1 ) % 3];
+            if( vertices[a].dominant_joint >= 0 && vertices[b].dominant_joint >= 0 &&
+                vertices[a].dominant_joint != vertices[b].dominant_joint ) {
+                locked[a] = locked[b] = meshopt_SimplifyVertex_Lock;
+            }
+        }
+    }
+    constexpr std::array<float, 5> weights{ .15f, .15f, .15f, .6f, .6f };
+    const float *positions = vertices.front().position.data();
+    const float scale = meshopt_simplifyScale( positions, vertices.size(), sizeof( distant_mesh_vertex ) );
+    const float max_error = std::min( .012f, .015f * scale );
+    const std::size_t target = ( range.count / 6 ) * 3;
+    std::vector<unsigned int> simplified( range.count );
+    const auto count = meshopt_simplifyWithAttributes( simplified.data(), original.data(), original.size(),
+                       positions, vertices.size(), sizeof( distant_mesh_vertex ),
+                       vertices.front().attributes.data(), sizeof( distant_mesh_vertex ), weights.data(),
+                       weights.size(), locked.data(), target, max_error,
+                       meshopt_SimplifyLockBorder | meshopt_SimplifyErrorAbsolute, nullptr );
+    if( count < 3 || count * 10 >= range.count * 9 ) {
+        return;
+    }
+    range.distant_first_index = static_cast<Uint32>( mesh.indices.size() );
+    range.distant_count = static_cast<Uint32>( count );
+    for( std::size_t i = 0; i < count; ++i ) {
+        mesh.indices.push_back( range.first_vertex + simplified[i] );
+    }
+}
+
+render_model prepare_model( std::shared_ptr<const model> shared,
+                            const std::function<void()> &checkpoint )
+{
+    constexpr std::size_t cancellation_stride = 4096;
     render_model result;
     const auto &resource = *shared;
     const auto nodes = world_matrices( resource );
@@ -203,6 +325,9 @@ render_model prepare_model( std::shared_ptr<const model> shared )
             const auto instance = static_cast<Uint32>( result.instances.size() );
             auto sparse = draw.sparse_morphs.begin();
             for( std::size_t i = 0; i < draw.vertices.size(); ++i ) {
+                if( i % cancellation_stride == 0 ) {
+                    checkpoint();
+                }
                 const auto &input = draw.vertices[i];
                 skin_vertex output;
                 output.position = input.position;
@@ -283,7 +408,8 @@ render_model prepare_model( std::shared_ptr<const model> shared )
                                        first_vertex, static_cast<Uint32>( draw.vertices.size() ), instance,
                                        draw.material.value_or( resource.materials.size() ),
                                        pipeline_index( material ), material.render_queue_offset, {},
-                                       material.alpha == alpha_mode::mask } );
+                                       material.alpha == alpha_mode::mask,
+                                       hide_facial_geometry_during_fade( node.name, material.name ) } );
         }
     }
     // D3D12 requires bound storage resources even when the mesh has no morph targets.
@@ -301,14 +427,34 @@ render_model prepare_model( std::shared_ptr<const model> shared )
     skin_palette( resource, result.bindings, nodes, result.model_offset, result.palette );
     float feet = std::numeric_limits<float>::infinity();
     float top = -feet;
+    result.bounds.joints.resize( result.bindings.size() );
+    const bool build_distant_mesh = result.vertices.size() >= 50000 && result.vertices.size() <= 750000;
+    std::vector<distant_mesh_vertex> distant_vertices;
+    std::vector<unsigned char> distant_locks;
     for( auto &range : result.ranges ) {
+        const bool simplify = build_distant_mesh && range.count >= 3072 && range.count % 3 == 0 &&
+                              range.pipeline < 3 && !range.mask && !range.hidden_during_fade;
+        if( simplify ) {
+            distant_vertices.clear();
+            distant_locks.clear();
+            distant_vertices.reserve( range.vertex_count );
+            distant_locks.reserve( range.vertex_count );
+        }
+        const unsigned uv_set = range.material < resource.materials.size() ?
+                                resource.materials[range.material].base.tex_coord : 0;
         const float weight = 1.f / range.vertex_count;
         for( Uint32 i = range.first_vertex; i < range.first_vertex + range.vertex_count; ++i ) {
+            if( ( i - range.first_vertex ) % cancellation_stride == 0 ) {
+                checkpoint();
+            }
             auto vertex = result.vertices[i];
+            float morph_extent = 0.f;
             for( auto j = vertex.morph_range[0]; j < vertex.morph_range[1]; ++j ) {
                 const auto &delta = result.morph_deltas[j];
+                morph_extent += radius_of( delta.position );
                 add_scaled( vertex.position, delta.position, result.morph_weights[delta.weight_index] );
             }
+            result.bounds.include( result.vertices[i], morph_extent );
             const auto position = skin_position( vertex, result.palette );
             if( std::any_of( position.begin(), position.end(), []( const float value ) {
             return !std::isfinite( value ) || std::abs( value ) > 100.f;
@@ -318,6 +464,20 @@ render_model prepare_model( std::shared_ptr<const model> shared )
             feet = std::min( feet, position[1] );
             top = std::max( top, position[1] );
             add_scaled( range.center, position, weight );
+            if( simplify ) {
+                const auto &normal = vertex.normal;
+                const auto &uv = vertex.uv[uv_set];
+                const auto strongest = std::max_element( vertex.weights.begin(), vertex.weights.end() );
+                const int joint = *strongest >= .65f ?
+                                  vertex.joints[strongest - vertex.weights.begin()] : -1;
+                distant_vertices.push_back( { position, { normal[0], normal[1], normal[2], uv[0], uv[1] }, joint } );
+                distant_locks.push_back( vertex.pmx_skin_mode != 0 || morph_extent > .012f ?
+                                         meshopt_SimplifyVertex_Lock : 0 );
+            }
+        }
+        if( simplify ) {
+            checkpoint();
+            append_distant_indices( result, range, distant_vertices, distant_locks );
         }
     }
     if( result.ranges.empty() || top - feet < .1f || top - feet > 10.f ) {
@@ -449,11 +609,30 @@ const bundled_animations &read_bundled_animations( const std::filesystem::path &
     // All instances share one immutable copy of the bundled actions per process.
     static const bundled_animations result = [&]() {
         bundled_animations actions;
-        const auto directory = base / "playeranimations";
+        const auto installed_bundle = base / "playeranimations";
+        const auto data = PATH_INFO::datadir();
+        const auto data_bundle = data.empty() ? installed_bundle :
+                                 std::filesystem::u8path( data ) / "playeranimations";
+        const auto read_action = [&]( std::string_view name, const auto &load ) {
+            const auto read_from = [&]( const std::filesystem::path &directory ) {
+                const file_io::read_file file( directory / name, 28, animation_bundle_bytes );
+                return load( file.read( 0, file.size() ) );
+            };
+            // A launcher or an isolated executable can place the real data
+            // at a different path. Keep the executable bundle preferred, but
+            // use the configured game-data copy if that bundle is incomplete.
+            try {
+                return read_from( installed_bundle );
+            } catch( const std::exception & ) {
+                if( data_bundle == installed_bundle ) {
+                    throw;
+                }
+                return read_from( data_bundle );
+            }
+        };
         try {
-            const file_io::read_file file( directory / animation_bundle_file, 28, animation_bundle_bytes );
             actions.library = std::make_shared<const animation_library>(
-                                  load_player_animations( file.read( 0, file.size() ) ) );
+                                  read_action( animation_bundle_file, load_player_animations ) );
         } catch( const std::exception &error ) {
             actions.error = error.what();
         }
@@ -461,8 +640,9 @@ const bundled_animations &read_bundled_animations( const std::filesystem::path &
         for( std::size_t bank = 0; bank < activity_banks.size(); ++bank ) {
             const auto name = activity_banks[bank].file;
             try {
-                const file_io::read_file file( directory / name, 28, animation_bundle_bytes );
-                actions.activities[bank] = load_activity_animations( file.read( 0, file.size() ), bank );
+                actions.activities[bank] = read_action( name, [bank]( const auto &bytes ) {
+                    return load_activity_animations( bytes, bank );
+                } );
                 clips += actions.activities[bank]->clips.size();
             } catch( const std::exception &error ) {
                 SDL_LogWarn( SDL_LOG_CATEGORY_RENDER, "fp3d: player activities unavailable from %s: %s",
@@ -516,24 +696,46 @@ model_load_result load_selection( const model_load_job &job, resident_player_ass
     try {
         checkpoint();
         model_catalog catalog( job.root, job.cache );
-        auto resource = load_selected_model( catalog, job.selection, job.cache, job.populate_disk );
+        const auto format = selected_model_format( catalog, job.selection );
         checkpoint();
-        const auto &actions = read_bundled_animations( job.root.parent_path() );
         std::string motion_fingerprint;
         const auto motions = read_vmd_actions( catalog, job.selection, &motion_fingerprint, job.cache,
                              job.populate_disk );
-        const auto key = resource->content_hash.empty() ? std::string{} :
-                         resource->content_hash + motion_fingerprint;
         const auto verify_selection = [&]() {
             checkpoint();
             catalog.verify_model( job.selection );
         };
-        if( auto prepared = resident.find( key ); prepared && !job.populate_disk ) {
-            verify_selection();
-            SDL_LogInfo( SDL_LOG_CATEGORY_RENDER, "fp3d: prepared player model memory cache hit" );
+        const auto find_prepared = [&]( const std::string &hash ) {
+            auto prepared = job.populate_disk || hash.empty() ? nullptr :
+                            resident.find( hash + motion_fingerprint );
+            if( prepared ) {
+                verify_selection();
+                SDL_LogInfo( SDL_LOG_CATEGORY_RENDER, "fp3d: prepared player model memory cache hit" );
+            }
             return prepared;
+        };
+        std::shared_ptr<model> vrm_import;
+        std::shared_ptr<const model> resource;
+        if( format == format_version::vrm0 || format == format_version::vrm1 ) {
+            const auto source = catalog.read_model( job.selection );
+            if( auto prepared = find_prepared( fp3d_iris::cache_sha256( source ) ) ) {
+                return prepared;
+            }
+            checkpoint();
+            vrm_import = std::make_shared<model>( load_cached_model( job.cache, source ).resource );
+            resource = vrm_import;
+        } else if( format == format_version::pmx20 || format == format_version::pmx21 ) {
+            resource = load_pmx_model( catalog, job.selection, job.cache, job.populate_disk );
+            if( auto prepared = find_prepared( resource->content_hash ) ) {
+                return prepared;
+            }
+        } else {
+            throw std::runtime_error( "Unsupported player model format" );
         }
         checkpoint();
+        const auto &actions = read_bundled_animations( job.root.parent_path() );
+        const auto key = resource->content_hash.empty() ? std::string{} :
+                         resource->content_hash + motion_fingerprint;
         if( !job.cache.empty() && !resource->pmx ) {
             try {
                 static_cast<void>( catalog.read_thumbnail( job.selection ) );
@@ -541,7 +743,7 @@ model_load_result load_selection( const model_load_job &job, resident_player_ass
                 // The optional thumbnail can be regenerated on the next refresh.
             }
         }
-        auto prepared = prepare_model( resource );
+        auto prepared = prepare_model( resource, checkpoint );
         prepared.cache_key = key;
         checkpoint();
         prepared.activities = bind_activities( *resource, actions, job.cache );
@@ -583,6 +785,13 @@ model_load_result load_selection( const model_load_job &job, resident_player_ass
             }
         }
         verify_selection();
+        // Runtime draws use the prepared vertices and morphs. Keep mesh metadata
+        // for the instance, and release the import data before publication.
+        if( std::getenv( "CDDA_FP3D_PLAYER_QA_KEEP_IMPORT" ) == nullptr ) {
+            for( auto &mesh : vrm_import->meshes ) {
+                std::vector<primitive>().swap( mesh.primitives );
+            }
+        }
         return resident.publish( std::move( prepared ) );
     } catch( const std::exception &error ) {
         return std::string( error.what() );
@@ -899,6 +1108,9 @@ struct gpu_model {
     explicit gpu_model( SDL_GPUDevice *device, std::shared_ptr<gpu_model_assets> assets ) :
         device( device ), assets( std::move( assets ) ) {}
     ~gpu_model() {
+        if( iris_light_transfer ) {
+            SDL_ReleaseGPUTransferBuffer( device, iris_light_transfer );
+        }
         for( auto *image : iris_neutral_pbr ) {
             if( image ) {
                 SDL_ReleaseGPUTexture( device, image );
@@ -936,6 +1148,11 @@ struct gpu_model {
         return true;
     }
 
+    void update_hips( const vec3 &position ) {
+        hips_position = { model_offset[0] - position[0], model_offset[1] + position[1],
+                          model_offset[2] - position[2] };
+    }
+
     bool update_pose( const instance &avatar ) {
         const auto &pose = avatar.pose();
         const bool pose_changed = applied_pose != pose;
@@ -943,12 +1160,16 @@ struct gpu_model {
         if( !pose_changed && !morph_changed ) {
             return true;
         }
+        iris_geometry_ready = false;
         if( pose_changed ) {
             const auto &resource = *avatar.resource();
             try {
                 const auto world = world_matrices( resource, &pose );
                 if( head_node ) {
                     head_height = world[*head_node][13] + model_offset[1];
+                }
+                if( hips_node ) {
+                    update_hips( transform_point( world[*hips_node], {} ) );
                 }
                 skin_palette( resource, bindings, world, model_offset, pose_palette );
             } catch( const std::exception &error ) {
@@ -992,6 +1213,7 @@ struct gpu_model {
     }
 
     bool update_mmd_pose( const model &resource, const fp3d_mmd::rig_pose &evaluated ) {
+        iris_geometry_ready = false;
         const float scale = resource.pmx_rig->meters_per_unit;
         for( std::size_t i = 0; i < evaluated.materials.size(); ++i ) {
             const auto &source = evaluated.materials[i];
@@ -1024,6 +1246,9 @@ struct gpu_model {
             if( head_node == node ) {
                 head_height = transform_point( matrix, head_bind )[1] + model_offset[1];
             }
+            if( hips_node == node ) {
+                update_hips( transform_point( matrix, hips_bind ) );
+            }
             for( unsigned row = 0; row < 3; ++row ) {
                 const float direction = row == 1 ? 1.f : -1.f;
                 auto &palette = pose_palette[i];
@@ -1044,7 +1269,7 @@ struct gpu_model {
             auto output = morph_weights.begin() + soft_begin + 7 * vertex.slot;
             *output++ = 1.f;
             for( unsigned axis = 0; axis < 3; ++axis ) {
-                const auto direction = axis == 0 ? -1.f : 1.f;
+                const auto direction = fp3d_mmd::render_axis_sign( axis );
                 output[axis] = direction * vertex.position[axis] * scale + model_offset[axis];
                 output[axis + 3] = direction * vertex.normal[axis];
             }
@@ -1100,8 +1325,19 @@ struct gpu_model {
                SDL_GPUTextureSamplerBinding{ assets->white, assets->default_sampler };
     }
 
+    static bool reduced_mesh_allowed() {
+        static const bool disabled = std::getenv( "CDDA_FP3D_PLAYER_QA_FULL_MESH" ) != nullptr;
+        return !disabled;
+    }
+
+    bool use_distant_mesh() const {
+        return reduced_mesh_allowed() && distant_view_mesh;
+    }
+
+    bool distant_view_mesh = false;
+
     bool draw_geometry( SDL_GPUCommandBuffer *commands, SDL_GPURenderPass *pass, const model &resource,
-                        const draw_range &range, const material_uniforms &uniforms ) const {
+                        const draw_range &range, const material_uniforms &uniforms, bool distant = false ) const {
         const SDL_GPUTextureSamplerBinding vertex_textures[] = { texture( resource, range, width_slot ),
             texture( resource, range, animation_slot ) };
         SDL_BindGPUVertexSamplers( pass, 0, vertex_textures, std::size( vertex_textures ) );
@@ -1109,7 +1345,9 @@ struct gpu_model {
         SDL_PushGPUFragmentUniformData( commands, 1, &uniforms, sizeof( uniforms ) );
         SDL_GPUBuffer *deformation[] = { pose_buffer.get(), assets->morph_deltas.get(), morph_buffer.get() };
         SDL_BindGPUVertexStorageBuffers( pass, 0, deformation, std::size( deformation ) );
-        return assets->geometry.draw_range( pass, range.first_index, range.count, 1, range.instance );
+        const bool reduced = distant && range.distant_count > 0;
+        return assets->geometry.draw_range( pass, reduced ? range.distant_first_index : range.first_index,
+                                            reduced ? range.distant_count : range.count, 1, range.instance );
     }
 
     void restore_view_pose( instance &avatar ) {
@@ -1150,6 +1388,7 @@ struct gpu_model {
     fp3d_gpu::upload_buffer morph_buffer;
     std::vector<pose_joint> bindings;
     std::vector<skin_matrices> pose_palette;
+    camera_bounds bounds;
     std::vector<node_transform> applied_pose;
     std::vector<node_transform> transition_pose;
     std::vector<node_transform> activity_base_pose;
@@ -1169,7 +1408,9 @@ struct gpu_model {
     std::unique_ptr<prepared_mmd_player> mmd;
     Uint64 pose_clock = 0;
     std::uint64_t poses = 0;
+    idle_pose_publication pose_publication;
     unsigned sampled_updates = 0;
+    unsigned sampled_publications = 0;
     double sampled_pose_ms = 0;
     double sampled_secondary_ms = 0;
     std::optional<bool> reported_expression;
@@ -1192,14 +1433,28 @@ struct gpu_model {
     std::optional<std::uint32_t> head_node;
     vec3 head_bind{};
     float head_height = 0.f;
+    std::optional<std::uint32_t> hips_node;
+    vec3 hips_bind{};
+    vec3 hips_position{};
+    bool reported_driver_fit = false;
     float immersion_offset = 0.f;
     float appearance_time = 0.f;
     std::vector<draw_range> opaque;
     std::vector<draw_range> transparent;
+    bool authored_toon = false;
     Uint32 vertex_count = 0;
     Uint32 instance_count = 0;
     std::array<SDL_GPUBuffer *, 3> iris_streams{};
+    SDL_GPUTransferBuffer *iris_light_transfer = nullptr;
+    bool iris_light_only_pending = false;
+    vec3 iris_geometry_origin{};
+    vec3 iris_draw_anchor{};
     std::array<SDL_GPUTexture *, 2> iris_neutral_pbr{};
+    std::vector<iris_geometry_uniforms> iris_geometry_inputs;
+    std::vector<iris_geometry_uniforms> iris_frame_inputs;
+    bool iris_geometry_ready = false;
+    std::uint64_t iris_geometry_builds = 0;
+    std::uint64_t iris_geometry_reuses = 0;
     player_display display;
     float height = 0.f;
 };
@@ -1227,16 +1482,18 @@ class player_pipelines
             }
             constexpr SDL_GPUCullMode cull[] = { SDL_GPU_CULLMODE_NONE, SDL_GPU_CULLMODE_BACK,
                                                  SDL_GPU_CULLMODE_FRONT };
-            const bool outline = number >= 9;
-            const bool translucent = outline ? number == 10 : number >= 3;
+            const bool replay = number >= 11;
+            const bool outline = number == 9 || number == 10;
+            const bool translucent = !replay && ( outline ? number == 10 : number >= 3 );
             const auto input = vrm_vertex_input();
             using namespace fp3d_gpu_shader_bytes;
             if( !fragment_ ) {
                 fragment_ = fp3d_gpu::dxbc_shader( device_, vrm_fragment, sizeof( vrm_fragment ), false, 2, 12 );
             }
             if( !vertex_shader() || !fragment_ || !pipeline.initialize( device_, vertex_, fragment_,
+                    replay ? fp3d_gpu::mesh_pass::opaque_replay :
                     translucent ? fp3d_gpu::mesh_pass::blend : fp3d_gpu::mesh_pass::opaque,
-                    format, outline ? SDL_GPU_CULLMODE_FRONT : cull[number % 3],
+                    format, outline ? SDL_GPU_CULLMODE_FRONT : cull[( replay ? number - 11 : number ) % 3],
                     number >= 3 && number < 6, &input, outline ) ) {
                 return nullptr;
             }
@@ -1318,7 +1575,7 @@ class player_pipelines
         SDL_GPUComputePipeline *iris_ = nullptr;
         bool iris_attempted_ = false;
         unsigned graphics_created_ = 0;
-        std::map<SDL_GPUTextureFormat, std::array<fp3d_gpu::textured_pipeline, 11>> graphics_;
+        std::map<SDL_GPUTextureFormat, std::array<fp3d_gpu::textured_pipeline, 14>> graphics_;
         // Live and preview renderers retain their own poses. Only immutable
         // draw inputs are shared, and only while a renderer still needs them.
         std::map<std::string, std::weak_ptr<gpu_model_assets>> models_;
@@ -1477,9 +1734,19 @@ struct player_renderer::state {
         if( !staging->instances.get() ) {
             return staging->upload_initial_streams( mesh );
         }
+        if( std::getenv( "CDDA_FP3D_PLAYER_FACE_FADE_QA" ) ) {
+            const auto hidden = std::count_if( mesh.ranges.begin(), mesh.ranges.end(),
+            []( const draw_range &range ) { return range.hidden_during_fade; } );
+            SDL_LogInfo( SDL_LOG_CATEGORY_RENDER, "fp3d: near-camera fade masks %llu of %llu player draw ranges",
+                         static_cast<unsigned long long>( hidden ),
+                         static_cast<unsigned long long>( mesh.ranges.size() ) );
+        }
         const auto compiled_before = pipelines->graphics_created();
         for( const auto &draw : mesh.ranges ) {
-            const bool has_outline = mesh.materials[draw.material].uniforms.outline_mode_width_distance_pass[1] > 0.f;
+            const auto &material = mesh.materials[draw.material].uniforms;
+            const bool has_outline = material.outline_mode_width_distance_pass[1] > 0.f;
+            // A loaded-but-unused MToon entry must not change the renderer.
+            staging->authored_toon |= material.flags[0] != 0.f;
             if( !pipelines->graphics( draw.pipeline ) ||
                 ( has_outline && !pipelines->graphics( draw.pipeline < 3 ? 9 : 10 ) ) ) {
                 return false;
@@ -1517,14 +1784,24 @@ struct player_renderer::state {
         staging->pose_clock = SDL_GetTicks();
         staging->bindings = mesh.bindings;
         staging->pose_palette = mesh.palette;
+        staging->bounds = mesh.bounds;
         staging->model_offset = mesh.model_offset;
         staging->height = mesh.height;
         staging->head_height = mesh.height * .83f;
-        if( const auto head = resource.humanoid.find( "head" ); head != resource.humanoid.end() ) {
-            staging->head_node = head->second;
+        const auto head = resource.humanoid.find( "head" );
+        const auto hips = resource.humanoid.find( "hips" );
+        if( head != resource.humanoid.end() || hips != resource.humanoid.end() ) {
             const auto world = world_matrices( resource );
-            staging->head_bind = transform_point( world[head->second], {} );
-            staging->head_height = staging->head_bind[1] + staging->model_offset[1];
+            if( head != resource.humanoid.end() ) {
+                staging->head_node = head->second;
+                staging->head_bind = transform_point( world[head->second], {} );
+                staging->head_height = staging->head_bind[1] + staging->model_offset[1];
+            }
+            if( hips != resource.humanoid.end() ) {
+                staging->hips_node = hips->second;
+                staging->hips_bind = transform_point( world[hips->second], {} );
+                staging->update_hips( staging->hips_bind );
+            }
         }
         staging->applied_pose = rest_pose( resource );
         staging->cache_key = mesh.cache_key;
@@ -1579,6 +1856,49 @@ struct player_renderer::state {
                      static_cast<unsigned>( gpu->secondary.spring_count() ),
                      static_cast<unsigned>( gpu->secondary.constraint_count() ) );
         return true;
+    }
+
+    bool advance_upload() {
+        static const bool trace = std::getenv( "CDDA_FP3D_PLAYER_QA_UPLOAD_TRACE" ) != nullptr;
+        if( !trace ) {
+            return upload_next();
+        }
+        const char *phase = "assets";
+        if( staging && staging->assets->ready ) {
+            phase = staging->instances.get() ? "publish" : "instance";
+        }
+        const auto begin = SDL_GetTicksNS();
+        const bool success = upload_next();
+        const auto end = SDL_GetTicksNS();
+        SDL_LogInfo( SDL_LOG_CATEGORY_RENDER,
+                     "fp3d: player GPU upload trace (phase=%s, begin_ms=%.3f, cpu_ms=%.3f, ok=%d)",
+                     phase, begin / 1e6, ( end - begin ) / 1e6, success );
+        return success;
+    }
+
+    bool advance_selection( model_load_priority priority ) {
+        if( loading && !candidate ) {
+            loader->promote( loading, priority );
+            if( loading->result.wait_for( std::chrono::seconds( 0 ) ) == std::future_status::ready ) {
+                const auto result = loading->result.get();
+                if( const auto *error = std::get_if<std::string>( &result ) ) {
+                    fail_load( *error );
+                } else {
+                    candidate = std::get<std::shared_ptr<const render_model>>( result );
+                }
+            }
+        }
+        const auto *previous_gpu = gpu.get();
+        if( candidate ) {
+            try {
+                if( !reuse_gpu_model() && !advance_upload() ) {
+                    fail_load( SDL_GetError() );
+                }
+            } catch( const std::exception &error ) {
+                fail_load( error.what() );
+            }
+        }
+        return gpu.get() != previous_gpu;
     }
 
     void fail_load( const std::string &error ) {
@@ -1640,6 +1960,8 @@ struct player_renderer::state {
     bool populate_disk = false;
     std::optional<model_manager::selection_id> request;
     bool reported_draw = false;
+    std::optional<bool> qa_camera_visible;
+    unsigned qa_shadow_passes = 0;
     std::optional<player_action> reported_probe_action;
     std::optional<player_action> reported_game_action;
     std::optional<activity_action> reported_activity_action;
@@ -1874,32 +2196,11 @@ bool player_renderer::update( const std::string &selection, const locomotion_inp
             SDL_LogInfo( SDL_LOG_CATEGORY_RENDER, "fp3d: player switch QA dormant GPU released after tiles idle" );
         }
     }
-    if( s.loading && !s.candidate ) {
-        s.loader->promote( s.loading, priority );
-        if( s.loading->result.wait_for( std::chrono::seconds( 0 ) ) == std::future_status::ready ) {
-            const auto result = s.loading->result.get();
-            if( const auto *error = std::get_if<std::string>( &result ) ) {
-                s.fail_load( *error );
-            } else {
-                s.candidate = std::get<std::shared_ptr<const render_model>>( result );
-            }
-        }
-    }
-    const auto *previous_gpu = s.gpu.get();
-    if( s.candidate ) {
-        try {
-            if( !s.reuse_gpu_model() && !s.upload_next() ) {
-                s.fail_load( SDL_GetError() );
-            }
-        } catch( const std::exception &error ) {
-            s.fail_load( error.what() );
-        }
+    if( s.advance_selection( priority ) ) {
+        reset_playback();
     }
     if( !s.gpu ) {
         return false;
-    }
-    if( s.gpu.get() != previous_gpu ) {
-        reset_playback();
     }
     const auto now = SDL_GetTicks();
     s.gpu->appearance_time = now * .001f;
@@ -1931,6 +2232,21 @@ bool player_renderer::update( const std::string &selection, const locomotion_inp
     }
     static const bool sample_frames = std::getenv( "CDDA_FP3D_PLAYER_FRAME_QA" ) != nullptr;
     const auto pose_begin = sample_frames ? SDL_GetTicksNS() : 0;
+    const bool idle = !preview_action && !preview_activity && !motion.death && !motion.crouching &&
+                      !placement.relocated && !placement.swim_head_height && !frame_face.sleeping &&
+                      frame_face.hurt == 0.f && !frame_face.target && !motion.activities.full_body &&
+                      !motion.activities.upper_body && !motion.activities.one_shot &&
+                      ( !motion.step || ( now >= motion.step->at && now - motion.step->at >= 550 ) ) &&
+                      std::none_of( layers.begin(), layers.end(), []( const activity_sample &sample ) {
+        return sample.weight > 0.f;
+    } );
+    const float height_pixels = display.pixels_per_meter * s.gpu->height * display.scale;
+    // Preserve the close-up/preview mesh; leave a gap between the thresholds
+    // so zoom or camera smoothing cannot flip the mesh on consecutive frames.
+    s.gpu->distant_view_mesh = height_pixels > 0.f &&
+                               height_pixels < ( s.gpu->distant_view_mesh ? 84.f : 68.f );
+    const bool publish_pose = s.gpu->pose_publication.ready( now, height_pixels, idle );
+    bool published_pose = false;
     if( s.gpu->mmd ) {
         auto &mmd = *s.gpu->mmd;
         const auto stride = !motion.activities.full_body && placement.view_pitch && motion.step ?
@@ -1976,7 +2292,8 @@ bool player_renderer::update( const std::string &selection, const locomotion_inp
                         mmd.physics_time = 0.f;
                     }
                 }
-                if( s.gpu->update_mmd_pose( resource, evaluated ) ) {
+                if( publish_pose && s.gpu->update_mmd_pose( resource, evaluated ) ) {
+                    published_pose = true;
                     ++s.gpu->poses;
                     static const bool trace_blink = std::getenv( "CDDA_FP3D_VRM_QA_FACE" ) != nullptr;
                     if( trace_blink && !mmd.logged_blink ) {
@@ -2011,25 +2328,33 @@ bool player_renderer::update( const std::string &selection, const locomotion_inp
     } else {
         auto &avatar = *s.models.active();
         s.evaluate_vrm_pose( avatar, motion, frame_face, secondary, preview_action, layers, now );
-        if( !s.gpu->update_pose( avatar ) ) {
-            SDL_LogWarn( SDL_LOG_CATEGORY_RENDER, "fp3d: VRM pose update failed: %s", SDL_GetError() );
-            avatar.reset_pose();
-            s.gpu->secondary.reset();
-        } else {
-            ++s.gpu->poses;
+        if( publish_pose ) {
+            if( !s.gpu->update_pose( avatar ) ) {
+                SDL_LogWarn( SDL_LOG_CATEGORY_RENDER, "fp3d: VRM pose update failed: %s", SDL_GetError() );
+                avatar.reset_pose();
+                s.gpu->secondary.reset();
+            } else {
+                ++s.gpu->poses;
+                published_pose = true;
+            }
         }
     }
     if( !s.gpu ) {
         return false;
     }
     auto &gpu = *s.gpu;
+    if( published_pose ) {
+        gpu.pose_publication.published( now );
+    }
     if( sample_frames ) {
+        gpu.sampled_publications += published_pose;
         gpu.sampled_pose_ms += ( SDL_GetTicksNS() - pose_begin ) / 1e6;
         if( ++gpu.sampled_updates == 120 ) {
             SDL_LogInfo( SDL_LOG_CATEGORY_RENDER,
-                         "fp3d: player sample (pose update %.3f ms, secondary motion %.3f ms, n=120)",
-                         gpu.sampled_pose_ms / gpu.sampled_updates, gpu.sampled_secondary_ms / gpu.sampled_updates );
-            gpu.sampled_updates = 0;
+                         "fp3d: player sample (pose update %.3f ms, secondary motion %.3f ms, n=120, pose publications=%u)",
+                         gpu.sampled_pose_ms / gpu.sampled_updates, gpu.sampled_secondary_ms / gpu.sampled_updates,
+                         gpu.sampled_publications );
+            gpu.sampled_updates = gpu.sampled_publications = 0;
             gpu.sampled_pose_ms = gpu.sampled_secondary_ms = 0;
         }
     }
@@ -2044,6 +2369,35 @@ bool player_renderer::update( const std::string &selection, const locomotion_inp
     gpu.last_immersion_tick = now;
     gpu.placement.offset[1] += gpu.immersion_offset;
     static const bool trace_activity = std::getenv( "CDDA_FP3D_VRM_QA_STATE" ) != nullptr;
+    if( placement.driver_seat_height && gpu.hips_node && motion.activities.full_body &&
+        ( *motion.activities.full_body == activity_action::seated ||
+          *motion.activities.full_body == activity_action::driving ) ) {
+        float weight = 0.f;
+        for( const auto &layer : layers ) {
+            if( layer.action == activity_action::seated || layer.action == activity_action::driving ) {
+                weight += layer.weight;
+            }
+        }
+        weight = std::min( weight, 1.f );
+        // Aim the animated pelvis just above the cushion and ahead of the backrest.
+        const float height = *placement.driver_seat_height + .115f * display.scale;
+        const float side = std::clamp( -gpu.hips_position[0] * display.scale, -.24f, .24f );
+        const float forward = std::clamp( -.12f - gpu.hips_position[2] * display.scale, -.35f, .35f );
+        gpu.placement.offset[0] += weight * ( side * gpu.facing_cosine - forward * gpu.facing_sine );
+        gpu.placement.offset[1] += weight * std::clamp( height - gpu.hips_position[1] * display.scale,
+                                  -.45f, .45f );
+        gpu.placement.offset[2] += weight * ( side * gpu.facing_sine + forward * gpu.facing_cosine );
+        if( trace_activity && weight >= .99f && !gpu.reported_driver_fit ) {
+            gpu.reported_driver_fit = true;
+            SDL_LogInfo( SDL_LOG_CATEGORY_RENDER,
+                         "fp3d: driver pelvis height %.3f -> %.3f (cushion %.3f, forward target .120)",
+                         gpu.hips_position[1] * display.scale,
+                         gpu.hips_position[1] * display.scale + gpu.placement.offset[1],
+                         *placement.driver_seat_height );
+        }
+    } else {
+        gpu.reported_driver_fit = false;
+    }
     if( trace_activity && s.reported_activity_action != motion.activities.full_body &&
         !preview_action && !preview_activity ) {
         s.reported_activity_action = motion.activities.full_body;
@@ -2069,10 +2423,28 @@ void player_renderer::preload( const std::string &selection )
     }
 }
 
+void player_renderer::advance_preload( const std::string &selection )
+{
+    auto &s = *state_;
+    if( s.selection != selection || s.reload ) {
+        s.select( selection, model_load_priority::preload, s.reload );
+    }
+    if( s.advance_selection( model_load_priority::preload ) ) {
+        reset_playback();
+    }
+}
+
 bool player_renderer::selection_ready() const
 {
     return state_->gpu && !state_->request && state_->models.load_error().empty() &&
            state_->selection == state_->ready_selection;
+}
+
+bool player_renderer::activity_available( activity_action action ) const
+{
+    const auto index = static_cast<unsigned>( action );
+    return selection_ready() && state_->gpu->activities && index < activity_clips.size() &&
+           state_->gpu->activities->durations[index] > 0.f;
 }
 
 const std::string &player_renderer::load_error() const
@@ -2154,7 +2526,21 @@ std::optional<matrix4> player_renderer::hand_attachment( avatar_hand hand ) cons
 player_frame_stamp player_renderer::frame_stamp() const
 {
     const auto &gpu = state_->gpu;
-    return gpu ? player_frame_stamp{ gpu->pose_clock, gpu->poses } : player_frame_stamp{};
+    if( !gpu ) {
+        return {};
+    }
+    player_frame_stamp stamp{ gpu->pose_clock, gpu->poses, gpu->iris_geometry_builds, gpu->iris_geometry_reuses };
+    static const bool sample_detail = std::getenv( "CDDA_FP3D_PLAYER_QA_POSE_DETAIL" ) != nullptr;
+    if( sample_detail ) {
+        const bool distant = gpu->use_distant_mesh();
+        for( const auto *ranges : { &gpu->opaque, &gpu->transparent } ) {
+            for( const auto &range : *ranges ) {
+                stamp.full_triangles += range.count / 3;
+                stamp.view_triangles += ( distant && range.distant_count > 0 ? range.distant_count : range.count ) / 3;
+            }
+        }
+    }
+    return stamp;
 }
 
 void player_renderer::reset_playback()
@@ -2167,6 +2553,7 @@ void player_renderer::reset_playback()
     s.reported_death_end = false;
     if( s.gpu ) {
         s.gpu->activity_base_pose.clear();
+        s.gpu->pose_publication = idle_pose_publication{};
         s.gpu->last_immersion_tick.reset();
         s.gpu->transition_pose.clear();
         s.gpu->secondary.reset();
@@ -2194,16 +2581,191 @@ bool player_renderer::has_transparent_materials() const
     return state_->gpu && !state_->gpu->transparent.empty();
 }
 
+bool player_renderer::iris_uses_native_materials() const
+{
+    const auto *resource = active_resource();
+    return state_->gpu && resource && ( resource->pmx_rig || state_->gpu->authored_toon );
+}
+
+std::optional<player_renderer::pose_bounds> player_renderer::animated_bounds( const vec3 &position ) const
+{
+    auto &s = *state_;
+    if( !s.gpu ) {
+        return std::nullopt;
+    }
+    const auto &gpu = *s.gpu;
+    const auto &bounds = gpu.bounds;
+    auto center = position;
+    add_scaled( center, gpu.placement.offset, 1.f );
+    const auto &weights = gpu.applied_morph_weights;
+    const auto *model = active_resource();
+    const std::size_t soft = model && model->pmx_rig ? model->pmx_rig->soft_vertices.size() : 0;
+    if( weights.size() < 7 * soft || gpu.pose_palette.size() != bounds.joints.size() ) {
+        return std::nullopt;
+    }
+    const auto morph_end = weights.size() - 7 * soft;
+    float morph_weight = 0.f;
+    for( std::size_t i = 0; i < morph_end; ++i ) {
+        if( !std::isfinite( weights[i] ) ) {
+            return std::nullopt;
+        }
+        morph_weight = std::max( morph_weight, std::abs( weights[i] ) );
+    }
+    const float morph = morph_weight * bounds.morph_radius;
+    vec3 lower{};
+    vec3 upper{};
+    float translation = 0.f;
+    for( std::size_t i = 0; i < bounds.joints.size(); ++i ) {
+        const auto &r = gpu.pose_palette[i].position;
+        if( bounds.sdef_radius >= 0.f || bounds.qdef_radius >= 0.f ) {
+            translation = std::max( translation, radius_of( { r[0][3], r[1][3], r[2][3] } ) );
+        }
+        const auto &joint = bounds.joints[i];
+        if( joint.lower[0] > joint.upper[0] ) {
+            continue;
+        }
+        for( unsigned axis = 0; axis < 3; ++axis ) {
+            const auto &row = r[axis];
+            const float morph_margin = morph * radius_of( { row[0], row[1], row[2] } );
+            float low = row[3] - morph_margin;
+            float high = row[3] + morph_margin;
+            for( unsigned column = 0; column < 3; ++column ) {
+                const float a = row[column] * joint.lower[column];
+                const float b = row[column] * joint.upper[column];
+                low += std::min( a, b );
+                high += std::max( a, b );
+            }
+            if( !std::isfinite( low ) || !std::isfinite( high ) ) {
+                return std::nullopt;
+            }
+            lower[axis] = std::min( lower[axis], low );
+            upper[axis] = std::max( upper[axis], high );
+        }
+    }
+    float nonlinear = 0.f;
+    if( bounds.sdef_radius >= 0.f ) {
+        nonlinear = bounds.sdef_radius + morph + translation;
+    }
+    if( bounds.qdef_radius >= 0.f ) {
+        const float reach = bounds.qdef_radius + morph + bounds.qdef_ratio * translation;
+        if( !std::isfinite( reach ) ) {
+            return std::nullopt;
+        }
+        nonlinear = std::max( nonlinear, reach );
+    }
+    vec3 local_center{};
+    vec3 extent{};
+    for( unsigned axis = 0; axis < 3; ++axis ) {
+        lower[axis] = std::min( lower[axis] * bounds.linear_weight_sum, -nonlinear );
+        upper[axis] = std::max( upper[axis] * bounds.linear_weight_sum, nonlinear );
+    }
+    for( std::size_t i = morph_end; i < weights.size(); i += 7 ) {
+        if( weights[i] != 0.f ) {
+            for( unsigned axis = 0; axis < 3; ++axis ) {
+                const float value = weights[i + 1 + axis];
+                lower[axis] = std::min( lower[axis], value );
+                upper[axis] = std::max( upper[axis], value );
+            }
+        }
+    }
+    for( unsigned axis = 0; axis < 3; ++axis ) {
+        local_center[axis] = ( lower[axis] + upper[axis] ) * .5f;
+        extent[axis] = ( upper[axis] - lower[axis] ) * .5f;
+    }
+    float world_outline = 0.f;
+    float screen_outline = 0.f;
+    if( gpu.display.outline ) {
+        for( const auto &material : gpu.expression_materials ) {
+            const auto &outline = material.outline_mode_width_distance_pass;
+            if( outline[0] == static_cast<float>( outline_mode::world ) ) {
+                world_outline = std::max( world_outline, outline[1] );
+            } else if( outline[0] == static_cast<float>( outline_mode::screen ) ) {
+                screen_outline = std::max( screen_outline, outline[1] );
+            }
+        }
+    }
+    const vec3 rotated{ local_center[0] * gpu.facing_cosine - local_center[2] * gpu.facing_sine,
+                        local_center[1],
+                        local_center[0] * gpu.facing_sine + local_center[2] * gpu.facing_cosine };
+    add_scaled( center, rotated, gpu.display.scale );
+    const float scale = std::abs( gpu.display.scale );
+    for( float &axis : extent ) {
+        axis *= scale;
+    }
+    return pose_bounds{ center, extent, ( world_outline + .01f ) * scale, screen_outline };
+}
+
+bool player_renderer::camera_intersects( const fp3d_gpu_camera_math::matrix4 &camera,
+                                        const vec3 &position ) const
+{
+    auto &s = *state_;
+    if( !s.gpu ) {
+        return false;
+    }
+    auto origin = position;
+    add_scaled( origin, s.gpu->placement.offset, 1.f );
+    static const bool qa = std::getenv( "CDDA_FP3D_PLAYER_FRUSTUM_QA" ) != nullptr;
+    const auto clip = camera.transform( origin[0], origin[1], origin[2] );
+    if( !qa && std::abs( clip[0] ) <= clip[3] && std::abs( clip[1] ) <= clip[3] &&
+        clip[2] >= 0.f && clip[2] <= clip[3] ) {
+        return true;
+    }
+    const auto bounds = animated_bounds( position );
+    if( !bounds ) {
+        return true;
+    }
+    const auto &m = camera.elements;
+    const float inverse_aspect = radius_of( { m[0], m[1], m[2] } ) /
+                                 radius_of( { m[4], m[5], m[6] } );
+    const float screen_x = bounds->screen_outline > 0.f ? 2.f * bounds->screen_outline * inverse_aspect : 0.f;
+    const float world_radius = radius_of( bounds->extent ) * 1.001f + bounds->world_outline;
+    const bool visible = fp3d_gpu_camera_math::sphere_intersects_clip( camera, bounds->center, world_radius,
+                         screen_x, 2.f * bounds->screen_outline );
+    if( qa && s.qa_camera_visible != visible ) {
+        s.qa_camera_visible = visible;
+        SDL_LogInfo( SDL_LOG_CATEGORY_RENDER,
+                     "fp3d: player camera QA visible=%d pose=%llu shadow_passes=%u radius=%.3f",
+                     visible, static_cast<unsigned long long>( s.gpu->poses ), s.qa_shadow_passes, world_radius );
+    }
+    return visible;
+}
+
+std::array<float, 4> player_renderer::history_screen_bounds(
+    const fp3d_gpu_camera_math::matrix4 &camera, const vec3 &position, Uint32 width, Uint32 height ) const
+{
+    const auto bounds = animated_bounds( position );
+    if( !bounds ) {
+        return { 0.f, 0.f, 1.f, 1.f };
+    }
+    const auto &gpu = *state_->gpu;
+    const float cos = gpu.facing_cosine;
+    const float sin = gpu.facing_sine;
+    const auto &e = bounds->extent;
+    const vec3 padding{
+        std::abs( cos ) * e[0] + std::abs( sin ) * e[2] + bounds->world_outline,
+        e[1] + bounds->world_outline,
+        std::abs( sin ) * e[0] + std::abs( cos ) * e[2] + bounds->world_outline
+    };
+    return fp3d_gpu_camera_math::screen_bounds( camera, bounds->center, padding,
+            { 4.f / width + bounds->screen_outline * height / width,
+              4.f / height + bounds->screen_outline } );
+}
+
 bool player_renderer::draw( SDL_GPUCommandBuffer *commands, SDL_GPURenderPass *pass,
                             const fp3d_gpu_camera_math::matrix4 &camera, fp3d_gpu::directional_light light,
                             const fp3d_gpu::atmosphere_uniforms &atmosphere, const fp3d_gpu::shadow_maps &shadows,
                             const vec3 &position, const bool transparent,
                             const std::function<bool( float )> &draw_world_behind,
-                            SDL_GPUTextureFormat color_format, bool outline_only )
+                            SDL_GPUTextureFormat color_format, bool outline_only, float opacity,
+                            bool replay_opaque, bool linear_iris_color )
 {
     auto &s = *state_;
     auto &gpu = *s.gpu;
     const auto &model = *s.models.active()->resource();
+    const bool fading = opacity < 1.f;
+    if( fading && !transparent ) {
+        return true;
+    }
     auto &ranges = transparent ? gpu.transparent : gpu.opaque;
     auto render_origin = position;
     add_scaled( render_origin, gpu.placement.offset, 1.f );
@@ -2229,8 +2791,11 @@ bool player_renderer::draw( SDL_GPUCommandBuffer *commands, SDL_GPURenderPass *p
     }
     std::copy( render_origin.begin(), render_origin.end(), light.direct_and_padding.begin() + 1 );
     const float seconds = gpu.appearance_time;
+    const bool distant = gpu.use_distant_mesh();
     const auto draw = [&]( const draw_range &range, bool outline ) {
-        const auto uniforms = gpu.draw_uniforms( range, seconds, outline );
+        auto uniforms = gpu.draw_uniforms( range, seconds, outline );
+        uniforms.display[1] = opacity;
+        uniforms.display[2] = linear_iris_color ? 1.f : 0.f;
         const auto &outline_info = uniforms.outline_mode_width_distance_pass;
         if( outline && ( !gpu.display.outline || outline_info[0] == 0 || outline_info[1] <= 0 ) ) {
             return true;
@@ -2239,7 +2804,9 @@ bool player_renderer::draw( SDL_GPUCommandBuffer *commands, SDL_GPURenderPass *p
             return gpu.texture( model, range, slot );
         };
         const auto base = texture( base_slot );
-        const unsigned variant = outline ? ( transparent ? 10 : 9 ) : range.pipeline;
+        const unsigned variant = outline ? ( transparent ? 10 : 9 ) :
+                                 fading ? 6 + range.pipeline % 3 :
+                                 replay_opaque && !transparent ? 11 + range.pipeline % 3 : range.pipeline;
         const auto *pipeline = s.pipelines->graphics( variant, color_format );
         if( !pipeline || !pipeline->bind( commands, pass, base.texture, camera, gpu.instances.get(),
                                           light, atmosphere, shadows, nullptr, nullptr, base.sampler ) ) {
@@ -2249,24 +2816,54 @@ bool player_renderer::draw( SDL_GPUCommandBuffer *commands, SDL_GPURenderPass *p
             texture( shift_slot ), texture( emission_slot ), texture( matcap_slot ), texture( rim_slot ),
             texture( animation_slot ) };
         SDL_BindGPUFragmentSamplers( pass, 5, fragment_textures, std::size( fragment_textures ) );
-        return gpu.draw_geometry( commands, pass, model, range, uniforms );
+        return gpu.draw_geometry( commands, pass, model, range, uniforms, distant );
     };
+    if( fading ) {
+        // Route every material through the normal alpha blend pipeline with
+        // depth testing, without writing opaque depth over the background.
+        std::vector<const draw_range *> faded;
+        faded.reserve( gpu.opaque.size() + gpu.transparent.size() );
+        for( const auto *source : { &gpu.opaque, &gpu.transparent } ) {
+            for( const auto &range : *source ) {
+                if( !range.hidden_during_fade ) {
+                    faded.push_back( &range );
+                }
+            }
+        }
+        std::stable_sort( faded.begin(), faded.end(), [&]( const auto *a, const auto *b ) {
+            return depth( *a ) > depth( *b );
+        } );
+        return std::all_of( faded.begin(), faded.end(), [&]( const draw_range *range ) {
+            return ( !draw_world_behind || draw_world_behind( depth( *range ) ) ) &&
+                   draw( *range, true ) && draw( *range, false );
+        } );
+    }
     if( outline_only ) {
         return std::all_of( ranges.begin(), ranges.end(), [&]( const draw_range &range ) {
             return draw( range, true );
         } );
     }
-    for( const auto &range : ranges ) {
-        // World alpha uses queue offset zero. Explicit offsets take precedence over depth.
-        if( transparent && range.pipeline >= 6 && range.render_queue >= 0 && draw_world_behind ) {
-            const float sort_depth = range.render_queue == 0 ? depth( range ) :
-                                     -std::numeric_limits<float>::infinity();
-            if( !draw_world_behind( sort_depth ) ) {
+    if( replay_opaque && !transparent ) {
+        // Native LESS depth testing keeps the first coplanar material. An
+        // EQUAL replay must paint that one last to preserve authored layering.
+        for( auto range = ranges.rbegin(); range != ranges.rend(); ++range ) {
+            if( !draw( *range, false ) ) {
                 return false;
             }
         }
-        if( ( transparent && !draw( range, true ) ) || !draw( range, false ) ) {
-            return false;
+    } else {
+        for( const auto &range : ranges ) {
+            // World alpha uses queue offset zero. Explicit offsets take precedence over depth.
+            if( transparent && range.pipeline >= 6 && range.render_queue >= 0 && draw_world_behind ) {
+                const float sort_depth = range.render_queue == 0 ? depth( range ) :
+                                         -std::numeric_limits<float>::infinity();
+                if( !draw_world_behind( sort_depth ) ) {
+                    return false;
+                }
+            }
+            if( ( transparent && !draw( range, true ) ) || !draw( range, false ) ) {
+                return false;
+            }
         }
     }
     if( !transparent ) {
@@ -2306,7 +2903,8 @@ bool player_renderer::draw_shadow( SDL_GPUCommandBuffer *commands, SDL_GPURender
             }
             const auto mask = gpu.texture( resource, range, animation_slot );
             SDL_BindGPUFragmentSamplers( pass, 1, &mask, 1 );
-            if( !gpu.draw_geometry( commands, pass, resource, range, gpu.draw_uniforms( range, seconds, false ) ) ) {
+            if( !gpu.draw_geometry( commands, pass, resource, range,
+                                    gpu.draw_uniforms( range, seconds, false ), gpu.reduced_mesh_allowed() ) ) {
                 return false;
             }
         }
@@ -2314,6 +2912,9 @@ bool player_renderer::draw_shadow( SDL_GPUCommandBuffer *commands, SDL_GPURender
     if( !gpu.reported_shadow ) {
         gpu.reported_shadow = true;
         SDL_LogInfo( SDL_LOG_CATEGORY_RENDER, "fp3d: VRM animated silhouette drawn into native shadow depth" );
+    }
+    if( std::getenv( "CDDA_FP3D_PLAYER_FRUSTUM_QA" ) ) {
+        ++s.qa_shadow_passes;
     }
     return true;
 }
@@ -2330,6 +2931,103 @@ bool player_renderer::prepare_iris_geometry( SDL_GPUCommandBuffer *commands, con
         return false;
     }
     auto &gpu = *s.gpu;
+    auto origin = position;
+    add_scaled( origin, gpu.placement.offset, 1.f );
+    // The two-word Iris instance stream carries a three-point receiver
+    // profile for the player. Model height accounts for non-default scales.
+    constexpr Uint32 vertical_profile = 0x20000000u;
+    if( packed_light & vertical_profile ) {
+        const auto height = static_cast<Uint32>( std::round( std::clamp(
+                                gpu.height * gpu.display.scale * 8.f, 1.f, 31.f ) ) );
+        packed_light = ( packed_light & 0xe0ffffffu ) | ( height << 24 );
+    }
+    auto &inputs = gpu.iris_frame_inputs;
+    inputs.clear();
+    inputs.reserve( gpu.opaque.size() + gpu.transparent.size() );
+    for( const auto *ranges : { &gpu.opaque, &gpu.transparent } ) {
+        for( const auto &range : *ranges ) {
+            const auto &material = gpu.expression_materials[range.material];
+            const auto &uv = material.texture_transform[base_slot];
+            const auto channel = static_cast<Uint32>( uv.rotation_coord_strength_enabled[1] );
+            inputs.push_back( { { range.first_vertex, range.vertex_count, channel, material.flags[0] == 0.f },
+                { origin[0], origin[1], origin[2], uv.rotation_coord_strength_enabled[0] }, uv.offset_scale,
+                material.base, { gpu.facing_cosine, gpu.facing_sine, gpu.display.scale, 0.f },
+                { packed_light, range.instance, 0, 0 }
+            } );
+        }
+    }
+    static const bool disable_reuse = std::getenv( "CDDA_FP3D_PLAYER_QA_NO_IRIS_GEOMETRY_REUSE" ) != nullptr;
+    // Keep the cached X/Z coordinates and supply their translation as an
+    // Iris vertex uniform. Y stays baked because it also drives the vertical
+    // lightmap receiver. Rotating the rig still requires new vertex data.
+    gpu.iris_draw_anchor = {};
+    if( !disable_reuse && gpu.iris_geometry_ready &&
+        std::abs( origin[0] - gpu.iris_geometry_origin[0] ) <= 32.f &&
+        std::abs( origin[2] - gpu.iris_geometry_origin[2] ) <= 32.f ) {
+        for( auto &entry : inputs ) {
+            entry.origin_and_uv_rotation[0] = gpu.iris_geometry_origin[0];
+            entry.origin_and_uv_rotation[2] = gpu.iris_geometry_origin[2];
+        }
+        gpu.iris_draw_anchor = { origin[0] - gpu.iris_geometry_origin[0], 0.f,
+                                origin[2] - gpu.iris_geometry_origin[2] };
+        if( inputs == gpu.iris_geometry_inputs ) {
+            return true;
+        }
+    }
+    // If only the packed light changed, retain the skinned vertex and tangent
+    // streams. The instance stream holds just two words per material range.
+    const auto same_shape = []( const iris_geometry_uniforms &a, const iris_geometry_uniforms &b ) {
+        auto geometry = a;
+        geometry.light_and_instance[0] = b.light_and_instance[0];
+        return geometry == b;
+    };
+    gpu.iris_light_only_pending = false;
+    if( !disable_reuse && gpu.iris_geometry_ready && gpu.iris_streams[2] && gpu.instance_count &&
+        inputs.size() == gpu.iris_geometry_inputs.size() &&
+        std::equal( inputs.begin(), inputs.end(), gpu.iris_geometry_inputs.begin(), same_shape ) ) {
+        constexpr Uint32 light_stride = 2 * sizeof( Uint32 );
+        const Uint32 bytes = gpu.instance_count * light_stride;
+        if( !gpu.iris_light_transfer ) {
+            SDL_GPUTransferBufferCreateInfo transfer{};
+            transfer.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
+            transfer.size = bytes;
+            gpu.iris_light_transfer = SDL_CreateGPUTransferBuffer( s.device, &transfer );
+        }
+        auto *mapped = gpu.iris_light_transfer ? static_cast<Uint32 *>(
+                           SDL_MapGPUTransferBuffer( s.device, gpu.iris_light_transfer, true ) ) : nullptr;
+        if( mapped ) {
+            std::fill_n( mapped, gpu.instance_count * 2, 0u );
+            for( const auto &entry : inputs ) {
+                const Uint32 instance = entry.light_and_instance[1];
+                if( instance < gpu.instance_count ) {
+                    mapped[instance * 2] = entry.light_and_instance[0];
+                    if( entry.light_and_instance[0] & vertical_profile ) {
+                        std::memcpy( &mapped[instance * 2 + 1], &entry.origin_and_uv_rotation[1], sizeof( Uint32 ) );
+                    }
+                }
+            }
+            SDL_UnmapGPUTransferBuffer( s.device, gpu.iris_light_transfer );
+            if( auto *copy = SDL_BeginGPUCopyPass( commands ) ) {
+                const SDL_GPUTransferBufferLocation source{ gpu.iris_light_transfer, 0 };
+                const SDL_GPUBufferRegion destination{ gpu.iris_streams[2], 0, bytes };
+                SDL_UploadToGPUBuffer( copy, &source, &destination, true );
+                SDL_EndGPUCopyPass( copy );
+                gpu.iris_geometry_inputs.swap( inputs );
+                gpu.iris_light_only_pending = true;
+                gpu.iris_geometry_ready = false;
+                return true;
+            }
+        }
+    }
+    for( auto &entry : inputs ) {
+        entry.origin_and_uv_rotation[0] = origin[0];
+        entry.origin_and_uv_rotation[2] = origin[2];
+    }
+    gpu.iris_draw_anchor = {};
+    gpu.iris_geometry_origin = origin;
+    // Cycling the streams may select fresh backing storage even when the
+    // command is later canceled. Only a successful submission validates it.
+    gpu.iris_geometry_ready = false;
     static const std::array<image_rgba, 2> neutral{ {
             { 1, 1, { 127, 127, 255, 255 } }, { 1, 1, { 0, 0, 0, 0 } }
         } };
@@ -2346,7 +3044,7 @@ bool player_renderer::prepare_iris_geometry( SDL_GPUCommandBuffer *commands, con
     static_assert( sizeof( native_vertex ) == 48 && offsetof( native_vertex, normal ) == 12 &&
                    offsetof( native_vertex, uv ) == 24 && offsetof( native_vertex, color ) == 32 );
     const std::array<Uint32, 3> sizes{ static_cast<Uint32>( gpu.vertex_count * sizeof( native_vertex ) ),
-                                     gpu.vertex_count * 4, gpu.instance_count * 4 };
+                                     gpu.vertex_count * 4, gpu.instance_count * 8 };
     std::array<SDL_GPUStorageBufferReadWriteBinding, 3> writes{};
     for( unsigned i = 0; i < writes.size(); ++i ) {
         auto &buffer = gpu.iris_streams[i];
@@ -2367,38 +3065,32 @@ bool player_renderer::prepare_iris_geometry( SDL_GPUCommandBuffer *commands, con
         return false;
     }
     SDL_BindGPUComputePipeline( pass, pipeline );
-    SDL_GPUBuffer *inputs[] = { gpu.assets->geometry.vertex_buffer(), gpu.pose_buffer.get(), gpu.assets->morph_deltas.get(),
-                                gpu.morph_buffer.get() };
-    SDL_BindGPUComputeStorageBuffers( pass, 0, inputs, std::size( inputs ) );
-    auto origin = position;
-    add_scaled( origin, gpu.placement.offset, 1.f );
-    struct uniforms {
-        std::array<Uint32, 4> vertex_range_uv_and_color;
-        vec4 origin_and_uv_rotation;
-        vec4 uv_offset_scale;
-        vec4 material_color;
-        vec4 body_heading;
-        std::array<Uint32, 4> light_and_instance;
-    };
-    static_assert( sizeof( uniforms ) == 96 );
-    for( const auto *ranges : { &gpu.opaque, &gpu.transparent } ) {
-        for( const auto &range : *ranges ) {
-            const auto &material = gpu.expression_materials[range.material];
-            const auto &uv = material.texture_transform[base_slot];
-            const auto channel = static_cast<Uint32>( uv.rotation_coord_strength_enabled[1] );
-            const uniforms data{ { range.first_vertex, range.vertex_count, channel, material.flags[0] == 0.f },
-                { origin[0], origin[1], origin[2], uv.rotation_coord_strength_enabled[0] }, uv.offset_scale,
-                material.base, { gpu.facing_cosine, gpu.facing_sine, gpu.display.scale, 0.f },
-                { packed_light, range.instance, 0, 0 } };
-            SDL_PushGPUComputeUniformData( commands, 0, &data, sizeof( data ) );
-            SDL_DispatchGPUCompute( pass, ( range.vertex_count + 63 ) / 64, 1, 1 );
-        }
+    SDL_GPUBuffer *buffers[] = { gpu.assets->geometry.vertex_buffer(), gpu.pose_buffer.get(),
+                                 gpu.assets->morph_deltas.get(), gpu.morph_buffer.get() };
+    SDL_BindGPUComputeStorageBuffers( pass, 0, buffers, std::size( buffers ) );
+    for( const auto &data : inputs ) {
+        SDL_PushGPUComputeUniformData( commands, 0, &data, sizeof( data ) );
+        SDL_DispatchGPUCompute( pass, ( data.vertex_range_uv_and_color[1] + 63 ) / 64, 1, 1 );
     }
     SDL_EndGPUComputePass( pass );
+    gpu.iris_geometry_inputs.swap( inputs );
     return true;
 }
 
-std::vector<iris_draw> player_renderer::iris_draws( bool transparent ) const
+void player_renderer::iris_geometry_submitted()
+{
+    auto &gpu = *state_->gpu;
+    if( gpu.iris_geometry_ready || gpu.iris_light_only_pending ) {
+        ++gpu.iris_geometry_reuses;
+    } else {
+        ++gpu.iris_geometry_builds;
+    }
+    gpu.iris_light_only_pending = false;
+    gpu.iris_geometry_ready = true;
+}
+
+std::vector<iris_draw> player_renderer::iris_draws( bool transparent,
+        const fp3d_gpu_camera_math::matrix4 *camera, const vec3 &position ) const
 {
     const auto &s = *state_;
     std::vector<iris_draw> result;
@@ -2408,15 +3100,45 @@ std::vector<iris_draw> player_renderer::iris_draws( bool transparent ) const
     const auto &gpu = *s.gpu;
     const auto &resource = *s.models.active()->resource();
     const auto &ranges = transparent ? gpu.transparent : gpu.opaque;
-    result.reserve( ranges.size() );
+    const bool distant = gpu.use_distant_mesh();
+    auto sorted = std::vector<const draw_range *>{};
+    sorted.reserve( ranges.size() );
     for( const auto &range : ranges ) {
+        if( camera && ( !transparent || range.pipeline / 3 != 2 || range.pipeline % 3 == 2 ||
+                        range.render_queue != 0 ||
+                        gpu.expression_materials[range.material].outline_mode_width_distance_pass[1] > 0.f ) ) {
+            // Keep the entire model's native sort order when the pack cannot
+            // represent its outline, depth-write, culling or render queue.
+            return {};
+        }
+        sorted.push_back( &range );
+    }
+    if( camera ) {
+        auto origin = position;
+        add_scaled( origin, gpu.placement.offset, 1.f );
+        const auto depth = [&]( const draw_range &range ) {
+            const float x = range.center[0] * gpu.facing_cosine - range.center[2] * gpu.facing_sine;
+            const float z = range.center[0] * gpu.facing_sine + range.center[2] * gpu.facing_cosine;
+            const float scale = gpu.display.scale;
+            return camera->transform( x * scale + origin[0], range.center[1] * scale + origin[1],
+                                      z * scale + origin[2] )[3];
+        };
+        std::sort( sorted.begin(), sorted.end(), [&]( const draw_range *a, const draw_range *b ) {
+            const float az = depth( *a );
+            const float bz = depth( *b );
+            return az == bz ? a->instance < b->instance : az > bz;
+        } );
+    }
+    result.reserve( sorted.size() );
+    for( const auto *entry : sorted ) {
+        const auto &range = *entry;
         fp3d_gpu::indexed_draw draw( &gpu.assets->geometry, range.first_index, range.count, range.instance, 1,
                                      gpu.instances.get() );
         draw.vertex_override = gpu.iris_streams[0];
         draw.vertex_override_bytes = gpu.vertex_count * sizeof( fp3d_geometry::vertex );
         draw.tangent_override = gpu.iris_streams[1];
         draw.instance_light = gpu.iris_streams[2];
-        const auto cutoff = transparent ? .5f :
+        const auto cutoff = transparent ? ( camera ? 0.f : .5f ) :
                             range.mask ? gpu.expression_materials[range.material].rim_power_lift_cutoff_alpha[2] : 0.f;
         const auto &uv = gpu.expression_materials[range.material].texture_transform;
         const auto &base = uv[base_slot];
@@ -2429,7 +3151,9 @@ std::vector<iris_draw> player_renderer::iris_draws( bool transparent ) const
         const SDL_GPUTextureSamplerBinding neutral_specular{ gpu.iris_neutral_pbr[1], gpu.assets->default_sampler };
         result.push_back( { draw, gpu.texture( resource, range, base_slot ),
                             matching_normal_uv ? gpu.texture( resource, range, normal_slot ) : neutral_normal,
-                            neutral_specular, cutoff } );
+                            neutral_specular, cutoff, range.distant_first_index,
+                            gpu.reduced_mesh_allowed() ? range.distant_count : 0, distant,
+                            gpu.iris_draw_anchor } );
     }
     return result;
 }

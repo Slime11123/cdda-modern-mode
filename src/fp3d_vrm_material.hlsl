@@ -61,7 +61,7 @@ cbuffer Material : register(MATERIAL_REGISTER) {
     float4 outline_mode_width_distance_pass;
     float4 uv_scroll_rotation_time;
     float4 material_flags; // Shading model, unlit, heading cosine and sine.
-    float4 display; // Model scale about the feet.
+    float4 display; // Model scale about the feet, camera opacity, Iris linear target.
     float4 base_add;
     float4 pmx_sphere_multiply;
     float4 pmx_sphere_add;
@@ -274,7 +274,12 @@ float4 main(VertexOut v, bool front_face : SV_IsFrontFace) : SV_Target0 {
         lit += emission_factor_toony.rgb *
                srgb_to_linear(emission_image.Sample(emission_sampler, texture_uv(v, emission_slot, animation)).rgb);
     }
+    if (display.z != 0.0) {
+        // The pack composites/fogs this HDR scene color. Applying native
+        // display encoding or fog here would apply it twice.
+        return float4(max(lit, 0.0), alpha * display.y);
+    }
     float fog = saturate((v.depth - fog_color_start.w) * fog_inverse_range_and_padding.x);
-    return float4(lerp(linear_to_srgb(lit), fog_color_start.rgb, fog), alpha);
+    return float4(lerp(linear_to_srgb(lit), fog_color_start.rgb, fog), alpha * display.y);
 }
 #endif

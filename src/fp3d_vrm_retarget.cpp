@@ -105,6 +105,35 @@ bool upper_body_role( std::string_view role )
            role != "leftToes" && role != "rightToes";
 }
 
+bool descendant_of( const model &rig, std::uint32_t child, std::uint32_t ancestor )
+{
+    if( child >= rig.nodes.size() || child == ancestor ) {
+        return false;
+    }
+    auto parent = rig.nodes[child].parent;
+    for( std::size_t steps = 0; parent && *parent < rig.nodes.size() &&
+         steps < rig.nodes.size(); ++steps ) {
+        if( *parent == ancestor ) {
+            return true;
+        }
+        parent = rig.nodes[*parent].parent;
+    }
+    return false;
+}
+
+bool plausible_rest_aim( const bone_rule &rule, const vec3 &target, const vec3 &source )
+{
+    if( rule.human != "hips" && rule.human != "spine" && rule.human != "chest" &&
+        rule.human != "upperChest" && rule.human != "neck" ) {
+        return true;
+    }
+    // Root/pelvis helpers can share a height or branch away from the spine.
+    // Applying an axial correction to a sideways or inverted segment can
+    // rotate the entire torso or leg chain. Transfer the animation delta only.
+    return target[1] * source[1] > 0.f &&
+           std::abs( target[1] ) >= .20f * std::hypot( target[0], target[1], target[2] );
+}
+
 vec4 align_direction( const vec3 &from, const vec3 &to )
 {
     if( std::hypot( from[0], from[1], from[2] ) < 1e-6f ||
@@ -278,6 +307,76 @@ void support_chin( const model &target, const std::vector<matrix4> &world,
     turn( head, parent_rotation( head ), { left[0] * .06f, 0.f, left[2] * .06f, .998198f } );
 }
 
+// Only locomotion uses this correction. Keep the intentional poses in
+// crouching, death and the separate activity bank exactly as they were authored.
+void limit_pmx_forward_lean( const model &target, const std::vector<matrix4> &world,
+                             const std::vector<vec4> &rotations, std::vector<node_transform> &pose,
+                             float max_degrees )
+{
+    const auto &bones = target.humanoid;
+    const auto spine = bones.find( "spine" );
+    const auto neck = bones.find( "neck" );
+    const auto tip = neck == bones.end() ? bones.find( "head" ) : neck;
+    if( spine == bones.end() || tip == bones.end() ||
+        !descendant_of( target, tip->second, spine->second ) ||
+        descendant_of( target, bones.at( "leftUpperLeg" ), spine->second ) ||
+        descendant_of( target, bones.at( "rightUpperLeg" ), spine->second ) ) {
+        return;
+    }
+    const auto lateral = between( node_position( world, bones.at( "leftUpperLeg" ) ),
+                                        node_position( world, bones.at( "rightUpperLeg" ) ) );
+    const float span = std::hypot( lateral[0], lateral[2] );
+    const auto torso = between( node_position( world, tip->second ), node_position( world, spine->second ) );
+    if( span <= 1e-5f || torso[1] <= 1e-5f ) {
+        return;
+    }
+    const float x = lateral[0] / span;
+    const float z = lateral[2] / span;
+    constexpr float rad = 3.14159265f / 180.f;
+    const float lean = std::atan2( z * torso[0] - x * torso[2], torso[1] );
+    const float turn = std::clamp( lean - max_degrees * rad, 0.f, 30.f * rad );
+    if( turn <= 0.f ) {
+        return;
+    }
+    const auto parent = target.nodes[spine->second].parent;
+    const auto &orientation = parent ? rotations[*parent] : target.orientation_to_vrm1;
+    const float sin = std::sin( .5f * turn );
+    const vec4 delta{ x * sin, 0.f, z * sin, std::cos( .5f * turn ) };
+    const auto local = compose_rotation( compose_rotation( inverse_rotation( orientation ), delta ),
+                                         orientation );
+    auto &rotation = pose[spine->second].rotation;
+    rotation = normalized_rotation( compose_rotation( local, rotation ) );
+}
+
+void close_pmx_locomotion_seam( retargeted_clip &clip, unsigned intervals )
+{
+    // Leave the majority of the source clip untouched. Only ease the authored
+    // endpoint onto the first pose, including the retargeter's hip offset.
+    const unsigned count = std::min( 3u, std::max( 1u, intervals / 4 ) );
+    const auto &first = clip.frames.front();
+    const auto &last = clip.frames.back();
+    std::vector<vec4> corrections;
+    corrections.reserve( first.rotations.size() );
+    for( std::size_t joint = 0; joint < first.rotations.size(); ++joint ) {
+        corrections.push_back( compose_rotation( first.rotations[joint],
+                               inverse_rotation( last.rotations[joint] ) ) );
+    }
+    const auto hip_correction = between( first.hips_translation, last.hips_translation );
+    for( unsigned i = 1; i < count; ++i ) {
+        auto &frame = clip.frames[intervals - count + i];
+        const float t = static_cast<float>( i ) / count;
+        const float ease = t * t * ( 3.f - 2.f * t );
+        for( std::size_t joint = 0; joint < frame.rotations.size(); ++joint ) {
+            const auto offset = interpolate_rotation( identity_rotation, corrections[joint], ease );
+            frame.rotations[joint] = normalized_rotation( compose_rotation( offset, frame.rotations[joint] ) );
+        }
+        for( unsigned axis = 0; axis < hip_correction.size(); ++axis ) {
+            frame.hips_translation[axis] += ease * hip_correction[axis];
+        }
+    }
+    clip.frames.back() = first;
+}
+
 template<typename Result, typename Source>
 void retarget( Result &result, const model &target, const Source &source,
                std::vector<std::uint8_t> *upper_body, const bool ground_contacts,
@@ -305,12 +404,16 @@ void retarget( Result &result, const model &target, const Source &source,
         auto rest = target_rest_rotations[to->second];
         const auto source_tip = source_map.find( rule.tip );
         const auto target_tip = target_map.find( rule.tip );
-        if( source_tip != source_map.end() && target_tip != target_map.end() ) {
+        if( source_tip != source_map.end() && target_tip != target_map.end() &&
+            descendant_of( target, target_tip->second, to->second ) ) {
             const auto a = between( node_position( target_rest, target_tip->second ),
                                     node_position( target_rest, to->second ) );
-            const auto b = between( node_position( source_rest, source_tip->second ),
-                                    node_position( source_rest, from->second ) );
-            rest = compose_rotation( align_direction( a, rotate_vector( source_to_target, b ) ), rest );
+            const auto b = rotate_vector( source_to_target,
+                                          between( node_position( source_rest, source_tip->second ),
+                                                   node_position( source_rest, from->second ) ) );
+            if( plausible_rest_aim( rule, a, b ) ) {
+                rest = compose_rotation( align_direction( a, b ), rest );
+            }
         }
         mapping[to->second] = bone_mapping{ from->second, rest, upper_body_role( rule.human ) };
     }
@@ -367,6 +470,11 @@ void retarget( Result &result, const model &target, const Source &source,
         output.duration = input.duration;
         output.loops = input.loops;
         const auto intervals = retarget_frame_count( input.duration ) - 1;
+        const bool pmx_locomotion = target.pmx && ground_contacts;
+        const auto locomotion = static_cast<player_action>( action );
+        const float standing_lean = locomotion == player_action::idle ? 7.f :
+                                    locomotion == player_action::walk ? 11.f :
+                                    locomotion == player_action::run ? 23.f : 0.f;
         output.frames.reserve( intervals + 1 );
         for( unsigned frame = 0; frame <= intervals; ++frame ) {
             const float time = input.duration * frame / intervals;
@@ -401,6 +509,9 @@ void retarget( Result &result, const model &target, const Source &source,
             target_pose[result.hips].translation = hips_rest;
             const float height_change = node_position( sampled_source_world, source_hips )[1] - source_ref_height;
             auto sampled_target_world = world_matrices( target, &target_pose );
+            if( pmx_locomotion && standing_lean > 0.f ) {
+                limit_pmx_forward_lean( target, sampled_target_world, target_rotations, target_pose, standing_lean );
+            }
             if( thinking_clip == action && neck && head && left && right ) {
                 if( !hand_on_chin ) {
                     const auto &world = sampled_target_world;
@@ -428,17 +539,31 @@ void retarget( Result &result, const model &target, const Source &source,
                 const float source_lift = std::max( 0.f, lower_foot( source_feet ) - lower_foot( source_ref_feet ) );
                 correction[1] = lower_foot( target_ref_feet ) + source_lift * leg_ratio - lower_foot( target_feet );
                 // Preserve the source's stance trajectory with a small visual hip correction.
-                const unsigned support = source_feet[0][1] <= source_feet[1][1] ? 0 : 1;
-                const auto travel = rotate_vector( source_to_target, between( source_feet[support], source_ref_feet[support] ) );
+                const float height_difference = source_feet[1][1] - source_feet[0][1];
                 const float limit = retarget_foot_lock_meters * leg_ratio;
+                const auto offset = [&]( unsigned support, unsigned axis ) {
+                    const auto travel = rotate_vector( source_to_target,
+                                                       between( source_feet[support], source_ref_feet[support] ) );
+                    return std::clamp( target_ref_feet[support][axis] + leg_ratio * travel[axis] -
+                                       target_feet[support][axis], -limit, limit );
+                };
+                // Switch continuously through double support on PMX; choosing a
+                // single foot here can abruptly jump the entire model sideways.
+                const float left_weight = std::clamp( .5f + height_difference / ( .08f * source_leg_height ),
+                                                      0.f, 1.f );
+                const float left_blend = left_weight * left_weight * ( 3.f - 2.f * left_weight );
                 for( unsigned axis : { 0u, 2u } ) {
-                    correction[axis] = std::clamp( target_ref_feet[support][axis] + leg_ratio * travel[axis] -
-                                                   target_feet[support][axis], -limit, limit );
+                    correction[axis] = pmx_locomotion ?
+                                       offset( 1, axis ) * ( 1.f - left_blend ) + offset( 0, axis ) * left_blend :
+                                       offset( height_difference >= 0.f ? 0 : 1, axis );
                 }
             }
             const auto local = local_vector( parent, correction );
             solved.hips_translation = { hips_rest[0] + local[0], hips_rest[1] + local[1], hips_rest[2] + local[2] };
             output.frames.push_back( std::move( solved ) );
+        }
+        if( pmx_locomotion && output.loops ) {
+            close_pmx_locomotion_seam( output, intervals );
         }
     }
 }

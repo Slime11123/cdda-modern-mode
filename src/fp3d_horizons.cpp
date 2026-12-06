@@ -12,6 +12,7 @@
 #include <iomanip>
 #include <map>
 #include <mutex>
+#include <numeric>
 #include <optional>
 #include <set>
 #include <sstream>
@@ -23,7 +24,11 @@
 
 #include <zstd/zstd.h>
 
+#include "cata_utility.h"
 #include "fp3d_camera.h"
+#include "fp3d_horizons_budget.h"
+#include "fp3d_regression.h"
+#include "fp3d_snapshot.h"
 #include "json_loader.h"
 #include "mapbuffer.h"
 #include "mapdata.h"
@@ -39,6 +44,54 @@
 
 namespace fp3d_horizons
 {
+namespace
+{
+using terrain_bounds = half_open_rectangle<point_abs_ms>;
+
+std::array<terrain_bounds, 4> outside_terrain( const terrain_bounds &area,
+        const terrain_bounds &near )
+{
+    if( !near.overlaps( area ) ) {
+        return { area, {}, {}, {} };
+    }
+    const auto &first = area.p_min;
+    const auto &end = area.p_max;
+    const int left = std::max( first.x(), near.p_min.x() );
+    const int right = std::min( end.x(), near.p_max.x() );
+    const int north = std::max( first.y(), near.p_min.y() );
+    const int south = std::min( end.y(), near.p_max.y() );
+    return {
+        terrain_bounds( first, point_abs_ms( left, end.y() ) ),
+        terrain_bounds( point_abs_ms( right, first.y() ), end ),
+        terrain_bounds( point_abs_ms( left, first.y() ), point_abs_ms( right, north ) ),
+        terrain_bounds( point_abs_ms( left, south ), point_abs_ms( right, end.y() ) )
+    };
+}
+} // namespace
+
+std::array<half_open_rectangle<point_abs_ms>, 4> clip_to_distant_terrain(
+    const patch &part, const half_open_rectangle<point_abs_ms> &near )
+{
+    const point_abs_ms first = part.position.xy();
+    return outside_terrain( { first, first + point( part.width, part.depth ) }, near );
+}
+
+std::array<road_piece, 9> road_partition( int half_width, unsigned connections )
+{
+    const std::array<int, 4> xs{ 0, SEEX - half_width, SEEX + half_width, SEEX * 2 };
+    const std::array<int, 4> ys{ 0, SEEY - half_width, SEEY + half_width, SEEY * 2 };
+    static constexpr std::array<unsigned, 9> arms{ 0, 1, 0, 8, 0, 2, 0, 4, 0 };
+    std::array<road_piece, 9> pieces;
+    for( int row = 0; row < 3; ++row ) {
+        for( int col = 0; col < 3; ++col ) {
+            const int index = row * 3 + col;
+            pieces[index] = { point( xs[col], ys[row] ), point( xs[col + 1], ys[row + 1] ),
+                              index == 4 || ( connections & arms[index] ) != 0 };
+        }
+    }
+    return pieces;
+}
+
 namespace
 {
 constexpr int omt_side = SEEX * 2;
@@ -67,13 +120,32 @@ struct terrain_profile {
     bool roof;
 };
 
+struct overmap_profile {
+    surface ground_type = surface::ground;
+    const char *ground = "t_grass";
+    const char *road = "t_pavement";
+    const char *wall = nullptr;
+    const char *roof = nullptr;
+    unsigned connections = 0;
+    int road_half_width = 0;
+    bool bridge = false;
+    bool wooded = false;
+    bool tower = false;
+    bool building_floor = false;
+    bool open_air = false;
+    bool commercial = false;
+};
+
 terrain_profile describe( const ter_t &terrain )
 {
     using flag = ter_furn_flag;
+    const auto water = fp3d_snapshot::terrain_water( terrain );
+    const bool water_surface = water && !water->submerged;
     return {
-        terrain.is_null() || terrain.has_flag( flag::TFLAG_NO_FLOOR ),
-        terrain.has_flag( flag::TFLAG_SWIMMABLE ),
-        terrain.has_flag( flag::TFLAG_DEEP_WATER ),
+        terrain.is_null() || ( !water_surface && ( terrain.has_flag( flag::TFLAG_NO_FLOOR ) ||
+                               terrain.has_flag( flag::TFLAG_NO_FLOOR_WATER ) ) ),
+        water_surface,
+        water_surface && water->depth == fp3d_snapshot::water_depth::deep,
         terrain.has_flag( flag::TFLAG_TREE ),
         terrain.has_flag( flag::TFLAG_WALL ) || terrain.has_flag( flag::TFLAG_WINDOW ),
         terrain.id.str().find( "roof" ) != std::string::npos
@@ -85,6 +157,7 @@ struct world_data {
     std::filesystem::path cache;
     bool compressed;
     std::unordered_map<std::string, terrain_profile> terrain;
+    std::unordered_map<std::string, overmap_profile> overmap;
 };
 
 struct request {
@@ -93,9 +166,10 @@ struct request {
     std::array<column, region_width * region_width> columns;
     std::shared_ptr<const world_data> world;
     bool persistent = false;
+    bool native_handoff = false;
 };
 
-constexpr unsigned cache_format = 2;
+constexpr unsigned cache_format = 3;
 constexpr size_t region_file_limit = 8 * 1024 * 1024;
 
 std::uint64_t fingerprint( std::string_view bytes, std::uint64_t hash = 14695981039346656037ull )
@@ -246,16 +320,119 @@ void store_cache( const std::filesystem::path &path, const region &data )
     }
 }
 
-std::string ground_material( const oter_t &terrain )
+overmap_profile describe( const oter_t &terrain )
 {
     const auto &id = terrain.get_type_id().str();
+    overmap_profile profile;
+    profile.open_air = terrain.id.is_null() || id == "open_air";
+    profile.building_floor = !profile.open_air && id != "field" &&
+                             id.find( "roof" ) == std::string::npos;
+    profile.wooded = terrain.is_wooded();
+    profile.bridge = terrain.has_flag( oter_flags::bridge );
     if( terrain.is_ocean_shore() || id.find( "beach" ) != std::string::npos ) {
-        return "t_sand";
+        profile.ground = "t_sand";
+    } else if( profile.wooded || id.find( "swamp" ) != std::string::npos ) {
+        profile.ground = "t_dirt";
     }
-    if( terrain.is_wooded() || id.find( "swamp" ) != std::string::npos ) {
-        return "t_dirt";
+    if( terrain.is_lake_shore() || terrain.is_ocean_shore() ) {
+        profile.ground_type = surface::water_shallow;
+        profile.ground = "t_water_sh";
+    } else if( terrain.is_river() || terrain.is_lake() || terrain.is_ocean() ) {
+        profile.ground_type = surface::water_deep;
+        profile.ground = "t_water_dp";
     }
-    return "t_grass";
+    const bool highway = terrain.has_flag( oter_flags::highway );
+    const bool rail = id.find( "railroad" ) != std::string::npos;
+    if( highway || rail || profile.bridge || terrain.has_flag( oter_flags::road ) ) {
+        profile.road_half_width = highway ? 5 : rail ? 1 : 3;
+        profile.road = rail ? "t_railroad_track" : "t_pavement";
+        const bool linear = terrain.has_flag( oter_flags::line_drawing );
+        static constexpr std::array directions{ om_direction::type::north, om_direction::type::east,
+                                                om_direction::type::south, om_direction::type::west };
+        for( int side = 0; side < 4; ++side ) {
+            if( terrain.has_connection( directions[side] ) ||
+                ( !linear && terrain.get_rotation() % 2 == side % 2 ) ) {
+                profile.connections |= 1u << side;
+            }
+        }
+    } else if( profile.ground_type == surface::ground && !profile.wooded ) {
+        profile.tower = id.find( "radio_tower" ) != std::string::npos;
+        const auto &land = terrain.get_land_use_code().str();
+        profile.commercial = land == "commercial";
+        if( !profile.tower && ( land.compare( 0, 12, "residential_" ) == 0 ||
+                                profile.commercial || land == "industrial" ||
+                                land == "urban_public_institutional" ||
+                                terrain.has_flag( oter_flags::has_sidewalk ) ) ) {
+            profile.wall = land == "residential_low" ? "t_wall_wood" :
+                           land == "industrial" ? "t_wall_metal" : "t_brick_wall";
+            profile.roof = land == "residential_low" ? "t_shingle_flat_roof" : "t_flat_roof";
+        }
+    }
+    return profile;
+}
+
+void append_overmap_quadrant( column &result, const tripoint_abs_ms &origin, int x, int y,
+                              const overmap_profile &profile, source provenance,
+                              int floors, unsigned adjacent )
+{
+    const auto add = [&]( int px, int py, int z, int width, int depth, surface type,
+                          const char *material, float height = 0.f, const char *roof = "" ) {
+        result.patches.push_back( { origin + tripoint_rel_ms( px, py, z ), width, depth,
+                                    type, provenance, material, roof, height } );
+    };
+    if( !profile.road_half_width || profile.bridge ) {
+        add( x, y, 0, SEEX, SEEY, profile.ground_type, profile.ground );
+    }
+    if( profile.wooded && profile.ground_type == surface::ground ) {
+        add( x, y, 0, SEEX, SEEY, surface::canopy, "$plant:t_tree" );
+    }
+    if( profile.road_half_width ) {
+        // A surface road shares the ground plane without overlapping it.
+        // Bridge decks retain their own storey above the intact ground or water.
+        for( const auto &piece : road_partition( profile.road_half_width, profile.connections ) ) {
+            if( profile.bridge && !piece.paved ) {
+                continue;
+            }
+            const int x0 = std::max( x, piece.begin.x );
+            const int y0 = std::max( y, piece.begin.y );
+            const int x1 = std::min( x + SEEX, piece.end.x );
+            const int y1 = std::min( y + SEEY, piece.end.y );
+            if( x0 < x1 && y0 < y1 ) {
+                add( x0, y0, profile.bridge ? 1 : 0, x1 - x0, y1 - y0,
+                     piece.paved ? surface::ground : profile.ground_type,
+                     piece.paved ? profile.road : profile.ground );
+            }
+        }
+    } else if( profile.tower ) {
+        if( x == 0 && y == 0 ) {
+            for( int z = 0; z < 8; ++z ) {
+                add( SEEX - 1, SEEY - 1, z, 1, 1, surface::tower, "" );
+            }
+        }
+    } else if( profile.wall ) {
+        const int setback_x = x == 0 && !( adjacent & 8u ) ? ( profile.commercial ? 1 : 3 ) : 0;
+        const int setback_y = y == 0 && !( adjacent & 1u ) ? 3 : 0;
+        const int far_x = x != 0 && !( adjacent & 2u ) ? 3 : 0;
+        const int far_y = y != 0 && !( adjacent & 4u ) ? 2 : 0;
+        add( x + setback_x, y + setback_y, 0, SEEX - setback_x - far_x,
+             SEEY - setback_y - far_y, surface::building, profile.wall,
+             floors * fp3d_camera::floor_height, profile.roof );
+    }
+}
+
+template<typename Continues>
+unsigned adjacent_special_tiles( const point_om_omt &local, Continues continues )
+{
+    static constexpr std::array offsets{ point( 0, -1 ), point( 1, 0 ),
+                                         point( 0, 1 ), point( -1, 0 ) };
+    unsigned adjacent = 0;
+    for( size_t side = 0; side < offsets.size(); ++side ) {
+        const auto next = local + offsets[side];
+        if( next.x() >= 0 && next.y() >= 0 && next.x() < OMAPX && next.y() < OMAPY && continues( next ) ) {
+            adjacent |= 1u << side;
+        }
+    }
+    return adjacent;
 }
 
 void append_terrain( std::vector<patch> &output, const tripoint_abs_ms &pos, int size,
@@ -311,30 +488,35 @@ column extract( const tripoint_abs_omt &absolute, preview_cache &previews )
     std::tie( parent, local ) = project_remain<coords::om>( absolute.xy() );
     const auto *om = overmap_buffer.find_loaded( parent );
     const tripoint_om_omt pos( local, 0 );
-    const oter_id id = om ? om->ter( pos ) : oter_id();
-    const oter_t *terrain = id == oter_id() ? nullptr : &id.obj();
+    const oter_id null_terrain = oter_str_id::NULL_ID().id();
+    const oter_id id = om ? om->ter( pos ) : null_terrain;
+    const oter_t *terrain = id == null_terrain ? nullptr : &id.obj();
     result.overmap_present = terrain != nullptr;
     const auto origin = project_to<coords::ms>( absolute );
     const auto special = om ? om->overmap_special_at( pos ) : std::nullopt;
     const source origin_type = special ? source::special : source::overmap;
-    const bool river = terrain && ( terrain->is_river() || terrain->is_lake() || terrain->is_ocean() );
-    const bool shallow = terrain && ( terrain->is_lake_shore() || terrain->is_ocean_shore() );
-    const bool road = terrain && ( terrain->has_flag( oter_flags::road ) ||
-                                   terrain->has_flag( oter_flags::highway ) ||
-                                   terrain->has_flag( oter_flags::bridge ) );
-    const bool rail = terrain && terrain->get_type_id().str().find( "railroad" ) != std::string::npos;
-    static constexpr std::array directions{ om_direction::type::north, om_direction::type::east,
-                                            om_direction::type::south, om_direction::type::west };
-    const auto add = [&]( int x, int y, int z, int width, int depth, surface type,
-                          const std::string &material, float height = 0, const std::string &roof = {} ) {
-        result.patches.push_back( { origin + tripoint_rel_ms( x, y, z ), width, depth, type,
-                                    origin_type, material, roof, height } );
-    };
+    const auto profile = terrain ? describe( *terrain ) : overmap_profile{};
+    int floors = 1;
+    unsigned adjacent = 0;
+    if( profile.wall ) {
+        for( int z = 1; z <= OVERMAP_HEIGHT; ++z ) {
+            const oter_id upper = om->ter( tripoint_om_omt( local, z ) );
+            if( upper == null_terrain || !describe( upper.obj() ).building_floor ) {
+                break;
+            }
+            ++floors;
+        }
+        if( special ) {
+            adjacent = adjacent_special_tiles( local, [&]( const point_om_omt &next ) {
+                return om->overmap_special_at( tripoint_om_omt( next, 0 ) ) == special;
+            } );
+        }
+    }
     const auto append_mapgen = [&]( int sx, int sy ) {
         bool base_ready = false;
         for( int z = 0; z <= OVERMAP_HEIGHT; ++z ) {
             const oter_id level = z == 0 ? id : om->ter( tripoint_om_omt( local, z ) );
-            if( level == oter_id() || level.obj().get_type_id().str() == "open_air" ) {
+            if( level == null_terrain || level.obj().get_type_id().str() == "open_air" ) {
                 break;
             }
             auto found = previews.find( level );
@@ -362,103 +544,10 @@ column extract( const tripoint_abs_omt &absolute, preview_cache &previews )
                 result.loaded |= 1u << ( x / SEEX + 2 * y / SEEY );
                 continue;
             }
-            if( !terrain ) {
+            if( !terrain || profile.open_air || append_mapgen( x, y ) ) {
                 continue;
             }
-            if( append_mapgen( x, y ) ) {
-                continue;
-            }
-            if( river || shallow ) {
-                add( x, y, 0, SEEX, SEEY, shallow ? surface::water_shallow : surface::water_deep,
-                     shallow ? "t_water_sh" : "t_water_dp" );
-            } else {
-                add( x, y, 0, SEEX, SEEY, surface::ground, ground_material( *terrain ) );
-                if( terrain->is_wooded() ) {
-                    add( x, y, 0, SEEX, SEEY, surface::canopy, "$plant:t_tree" );
-                }
-            }
-            // Split road arms at the four submap boundaries so they agree
-            // with adjacent real data, including partly loaded overmap tiles.
-            if( road || rail ) {
-                const int half_width = terrain->has_flag( oter_flags::highway ) ? 5 : rail ? 1 : 3;
-                const auto intersects = [&]( int x0, int y0, int x1, int y1 ) {
-                    x0 = std::max( x, x0 );
-                    y0 = std::max( y, y0 );
-                    x1 = std::min( x + SEEX, x1 );
-                    y1 = std::min( y + SEEY, y1 );
-                    if( x0 < x1 && y0 < y1 ) {
-                        const bool bridge = terrain->has_flag( oter_flags::bridge );
-                        add( x0, y0, bridge ? 1 : 0, x1 - x0, y1 - y0, surface::ground,
-                             rail ? "t_railroad_track" : "t_pavement", .02f );
-                    }
-                };
-                const int low = SEEX - half_width;
-                const int high = SEEX + half_width;
-                const bool linear = terrain->has_flag( oter_flags::line_drawing );
-                for( int side = 0; side < 4; ++side ) {
-                    const bool toward = terrain->has_connection( directions[side] ) ||
-                                        ( !linear && terrain->get_rotation() % 2 == side % 2 );
-                    if( toward ) {
-                        intersects( side == 3 ? 0 : side == 1 ? high : low,
-                                    side == 0 ? 0 : side == 2 ? high : low,
-                                    side == 1 ? omt_side : side == 3 ? low : high,
-                                    side == 2 ? omt_side : side == 0 ? low : high );
-                    }
-                }
-                intersects( low, low, high, high );
-            }
-            if( road || rail || river || terrain->is_wooded() ) {
-                continue;
-            }
-            const auto &name = terrain->get_type_id().str();
-            const auto land = terrain->get_land_use_code().str();
-            const bool tower = name.find( "radio_tower" ) != std::string::npos;
-            if( tower ) {
-                if( x == 0 && y == 0 ) {
-                    for( int z = 0; z < 8; ++z ) {
-                        add( SEEX - 1, SEEY - 1, z, 1, 1, surface::tower, "" );
-                    }
-                }
-                continue;
-            }
-            if( land.compare( 0, 12, "residential_" ) != 0 && land != "commercial" &&
-                land != "industrial" && land != "urban_public_institutional" &&
-                !terrain->has_flag( oter_flags::has_sidewalk ) ) {
-                continue;
-            }
-            int floors = 1;
-            for( int z = 1; z <= OVERMAP_HEIGHT; ++z ) {
-                const oter_id upper = om->ter( tripoint_om_omt( local, z ) );
-                if( upper == oter_id() ) {
-                    break;
-                }
-                const auto &upper_name = upper.obj().get_type_id().str();
-                if( upper_name == "open_air" || upper_name == "field" ||
-                    upper_name.find( "roof" ) != std::string::npos ) {
-                    break;
-                }
-                ++floors;
-            }
-            const auto wall = land == "residential_low" ? "t_wall_wood" :
-                              land == "industrial" ? "t_wall_metal" : "t_brick_wall";
-            const auto roof = land == "residential_low" ? "t_shingle_flat_roof" : "t_flat_roof";
-            const auto continues = [&]( int dx, int dy ) {
-                if( !special ) {
-                    return false;
-                }
-                const tripoint_om_omt next( local.x() + dx, local.y() + dy, 0 );
-                if( next.x() < 0 || next.y() < 0 || next.x() >= OMAPX || next.y() >= OMAPY ) {
-                    return false;
-                }
-                return om->overmap_special_at( next ) == special;
-            };
-            const int setback_x = x == 0 && !continues( -1, 0 ) ? ( land == "commercial" ? 1 : 3 ) : 0;
-            const int setback_y = y == 0 && !continues( 0, -1 ) ? 3 : 0;
-            const int far_x = x != 0 && !continues( 1, 0 ) ? 3 : 0;
-            const int far_y = y != 0 && !continues( 0, 1 ) ? 2 : 0;
-            add( x + setback_x, y + setback_y, 0, SEEX - setback_x - far_x,
-                 SEEY - setback_y - far_y, surface::building, wall,
-                 floors * fp3d_camera::floor_height, roof );
+            append_overmap_quadrant( result, origin, x, y, profile, origin_type, floors, adjacent );
         }
     }
     return result;
@@ -479,34 +568,46 @@ std::string read_world_file( const std::filesystem::path &path, std::uintmax_t l
     return bytes;
 }
 
-// Each saved overmap is opened on the worker. The cache only retains ground
-// IDs for a few neighboring overmaps and never shares parsed game objects.
+// Keep the surface and upper storeys in RLE form. The profiles belong to the
+// immutable world data captured on the main thread.
 struct saved_overmaps {
+    struct run {
+        int end;
+        const overmap_profile *profile;
+    };
+    using layers = std::array<std::vector<run>, OVERMAP_HEIGHT + 1>;
     struct entry {
-        std::vector<std::string> tiles;
+        layers terrain;
+        std::unordered_map<int, unsigned> specials;
         std::filesystem::file_time_type stamp;
         unsigned used;
+
+        const overmap_profile *at( int z, int index ) const {
+            const auto &layer = terrain[z];
+            const auto found = std::upper_bound( layer.begin(), layer.end(), index,
+            []( int tile, const run &part ) {
+                return tile < part.end;
+            } );
+            return found == layer.end() ? nullptr : found->profile;
+        }
     };
     std::shared_ptr<const world_data> world;
     std::map<point_abs_om, entry> maps;
     unsigned clock = 0;
 
-    std::string_view ground( const std::shared_ptr<const world_data> &context,
-                             const tripoint_abs_omt &omt ) {
+    const entry *find( const std::shared_ptr<const world_data> &context,
+                       const point_abs_om &position ) {
         if( world != context ) {
             maps.clear();
             world = context;
         }
-        point_abs_om position;
-        point_om_omt local;
-        std::tie( position, local ) = project_remain<coords::om>( omt.xy() );
         const auto filename = overmapbuffer::terrain_filename( position );
         const auto path = world->compressed ? world->root / "overmaps" / ( filename + ".zzip" ) :
                           world->root / filename;
         std::error_code error;
         const auto stamp = std::filesystem::last_write_time( path, error );
         if( error ) {
-            return {};
+            return nullptr;
         }
         auto existing = maps.find( position );
         if( existing == maps.end() || existing->second.stamp != stamp ) {
@@ -525,7 +626,7 @@ struct saved_overmaps {
             } else {
                 bytes = read_world_file( path, limit );
             }
-            std::vector<std::string> tiles;
+            entry decoded{ {}, {}, stamp, 0 };
             try {
                 if( !bytes.empty() ) {
                     if( bytes.front() == '#' ) {
@@ -534,28 +635,47 @@ struct saved_overmaps {
                     }
                     const auto data = json_loader::from_string( std::move( bytes ) ).get_object();
                     data.allow_omitted_members();
-                    const auto layers = data.get_array( "layers" );
-                    if( layers.size() > OVERMAP_DEPTH ) {
-                        const JsonArray ground = layers.get_array( OVERMAP_DEPTH );
-                        tiles.reserve( OMAPX * OMAPY );
-                        for( const JsonValue part : ground ) {
-                            const JsonArray run = part;
-                            if( run.size() != 2 ) {
+                    const auto encoded = data.get_array( "layers" );
+                    for( int z = 0; z <= OVERMAP_HEIGHT &&
+                         static_cast<size_t>( OVERMAP_DEPTH + z ) < encoded.size(); ++z ) {
+                        std::vector<run> layer;
+                        int end = 0;
+                        for( const JsonValue part : encoded.get_array( OVERMAP_DEPTH + z ) ) {
+                            const JsonArray packed = part;
+                            const int count = packed.size() == 2 ? packed.get_int( 1 ) : 0;
+                            if( count <= 0 || count > OMAPX * OMAPY - end ) {
+                                end = 0;
                                 break;
                             }
-                            const int count = run.get_int( 1 );
-                            if( count <= 0 || static_cast<size_t>( count ) > OMAPX * OMAPY - tiles.size() ) {
-                                break;
+                            end += count;
+                            const auto profile = world->overmap.find( packed.get_string( 0 ) );
+                            layer.push_back( { end, profile == world->overmap.end() ? nullptr : &profile->second } );
+                        }
+                        if( end == OMAPX * OMAPY ) {
+                            decoded.terrain[z] = std::move( layer );
+                        }
+                    }
+                    if( data.has_array( "overmap_special_placements" ) ) {
+                        unsigned group_id = 0;
+                        for( JsonObject group : data.get_array( "overmap_special_placements" ) ) {
+                            group.allow_omitted_members();
+                            ++group_id;
+                            for( JsonObject placement : group.get_array( "placements" ) ) {
+                                placement.allow_omitted_members();
+                                for( JsonObject tile : placement.get_array( "points" ) ) {
+                                    tile.allow_omitted_members();
+                                    tripoint_om_omt p;
+                                    if( tile.read( "p", p ) && p.z() == 0 && p.x() >= 0 && p.y() >= 0 &&
+                                        p.x() < OMAPX && p.y() < OMAPY ) {
+                                        decoded.specials.insert_or_assign( p.y() * OMAPX + p.x(), group_id );
+                                    }
+                                }
                             }
-                            tiles.insert( tiles.end(), count, run.get_string( 0 ) );
                         }
                     }
                 }
             } catch( const std::exception & ) {
-                tiles.clear();
-            }
-            if( tiles.size() != OMAPX * OMAPY ) {
-                tiles.clear();
+                // Retain complete layers when an upper layer could not be read.
             }
             constexpr size_t max_overmaps = 4;
             if( existing == maps.end() && maps.size() == max_overmaps ) {
@@ -564,45 +684,50 @@ struct saved_overmaps {
                 } );
                 maps.erase( oldest );
             }
-            existing = maps.insert_or_assign( position, entry{ std::move( tiles ), stamp, 0 } ).first;
+            existing = maps.insert_or_assign( position, std::move( decoded ) ).first;
         }
         existing->second.used = ++clock;
-        const auto &tiles = existing->second.tiles;
-        return tiles.empty() ? std::string_view{} : tiles[local.y() * OMAPX + local.x()];
+        return &existing->second;
     }
 };
 
-void append_saved_overmap( column &result, const tripoint_abs_omt &omt, std::string_view id )
+void append_saved_overmap( column &result, const tripoint_abs_omt &omt,
+                           const std::shared_ptr<const world_data> &world, saved_overmaps &overmaps )
 {
-    if( id.empty() || id == "null" || id == "open_air" ) {
+    const auto [position, local] = project_remain<coords::om>( omt.xy() );
+    const auto *map = overmaps.find( world, position );
+    if( !map ) {
         return;
     }
-    const auto contains = [&]( std::string_view part ) {
-        return id.find( part ) != id.npos;
-    };
-    const bool water = contains( "river" ) || contains( "lake_surface" ) || contains( "ocean_surface" );
-    const bool wooded = contains( "forest" );
-    const bool sand = contains( "beach" );
-    const bool road = id.substr( 0, 5 ) == "road_" || id.substr( 0, 8 ) == "highway_";
-    const bool settlement = contains( "house" ) || contains( "office" ) || contains( "apartment" );
+    const int index = local.y() * OMAPX + local.x();
+    const auto *profile = map->at( 0, index );
+    if( !profile || profile->open_air ) {
+        return;
+    }
+    int floors = 1;
+    const auto special = map->specials.find( index );
+    const source provenance = special == map->specials.end() ? source::overmap : source::special;
+    unsigned adjacent = 0;
+    if( profile->wall ) {
+        for( int z = 1; z <= OVERMAP_HEIGHT; ++z ) {
+            const auto *upper = map->at( z, index );
+            if( !upper || !upper->building_floor ) {
+                break;
+            }
+            ++floors;
+        }
+        if( special != map->specials.end() ) {
+            adjacent = adjacent_special_tiles( local, [&]( const point_om_omt &next ) {
+                const auto neighbor = map->specials.find( next.y() * OMAPX + next.x() );
+                return neighbor != map->specials.end() && neighbor->second == special->second;
+            } );
+        }
+    }
     const auto base = project_to<coords::ms>( omt );
-    for( int y = 0; y < 2; ++y ) {
-        for( int x = 0; x < 2; ++x ) {
-            if( result.loaded & ( 1u << ( x + 2 * y ) ) ) {
-                continue;
-            }
-            const auto position = base + tripoint_rel_ms( x * SEEX, y * SEEY, 0 );
-            result.patches.push_back( { position, SEEX, SEEY, water ? surface::water_deep : surface::ground,
-                                        source::overmap, water ? "t_water_dp" : road ? "t_pavement" :
-                                        sand ? "t_sand" : wooded ? "t_dirt" : "t_grass", {}, 0 } );
-            if( wooded ) {
-                result.patches.push_back( { position, SEEX, SEEY, surface::canopy, source::overmap,
-                                            "$plant:t_tree", {}, 0 } );
-            }
-            if( settlement ) {
-                result.patches.push_back( { position + tripoint_rel_ms( 2, 2, 0 ), SEEX - 2, SEEY - 2,
-                                            surface::building, source::overmap, "t_brick_wall", "t_flat_roof",
-                                            fp3d_camera::floor_height * ( contains( "apartment" ) ? 3 : 1 ) } );
+    for( int y = 0; y < omt_side; y += SEEY ) {
+        for( int x = 0; x < omt_side; x += SEEX ) {
+            if( !( result.loaded & ( 1u << ( x / SEEX + 2 * y / SEEY ) ) ) ) {
+                append_overmap_quadrant( result, base, x, y, *profile, provenance, floors, adjacent );
             }
         }
     }
@@ -788,6 +913,40 @@ std::vector<patch> assemble_node( request &input, int x, int y, int side, int lo
     return patches;
 }
 
+// At the farthest LOD, retain the footprint and roof but collapse aligned
+// wall storeys into one facade.
+void merge_wall_storeys( std::vector<patch> &patches )
+{
+    const auto first = std::partition( patches.begin(), patches.end(), []( const patch &p ) {
+        return p.type != surface::building;
+    } );
+    const auto footprint = []( const patch &p ) {
+        return std::tuple( p.position.x(), p.position.y(), p.width, p.depth, p.provenance,
+                           std::string_view( p.material ), std::string_view( p.roof ) );
+    };
+    std::sort( first, patches.end(), [&]( const patch &a, const patch &b ) {
+        return std::tuple( footprint( a ), a.position.z() ) < std::tuple( footprint( b ), b.position.z() );
+    } );
+    auto out = first;
+    for( auto current = first; current != patches.end(); ++current ) {
+        if( out != first ) {
+            auto &previous = *( out - 1 );
+            const int storeys = std::lround( previous.height / fp3d_camera::floor_height );
+            if( previous.roof.empty() && footprint( previous ) == footprint( *current ) &&
+                previous.position.z() + storeys == current->position.z() ) {
+                const int upper_storeys = std::lround( current->height / fp3d_camera::floor_height );
+                previous.height = ( storeys + upper_storeys ) * fp3d_camera::floor_height;
+                continue;
+            }
+        }
+        if( out != current ) {
+            *out = std::move( *current );
+        }
+        ++out;
+    }
+    patches.erase( out, patches.end() );
+}
+
 void hide_interior_faces( region &area )
 {
     if( std::none_of( area.patches.begin(), area.patches.end(), []( const patch &p ) {
@@ -858,7 +1017,7 @@ std::shared_ptr<const region> build( request input, int lod, const std::atomic_u
         const tripoint_abs_omt omt( input.id.first * region_width + i % region_width,
                                     input.id.second * region_width + i / region_width, 0 );
         if( !entry.overmap_present && entry.loaded != 15u ) {
-            append_saved_overmap( entry, omt, overmaps.ground( input.world, omt ) );
+            append_saved_overmap( entry, omt, input.world, overmaps );
         }
         append_saved( entry, omt, *input.world );
         for( const auto &part : entry.patches ) {
@@ -881,6 +1040,9 @@ std::shared_ptr<const region> build( request input, int lod, const std::atomic_u
                       std::to_string( input.id.second ) + "." + std::to_string( lod ) + ".chlod" );
     if( !input.persistent || !restore_cache( file, *output ) ) {
         output->patches = assemble_node( input, 0, 0, region_width, lod );
+        if( lod == 4 ) {
+            merge_wall_storeys( output->patches );
+        }
         hide_interior_faces( *output );
         if( input.persistent && !output->patches.empty() &&
             generation.load( std::memory_order_relaxed ) == ticket ) {
@@ -894,9 +1056,13 @@ std::shared_ptr<const region> build( request input, int lod, const std::atomic_u
     return output;
 }
 
-int choose_lod( float distance, int previous )
+int choose_lod( float distance, int previous, bool hysteresis )
 {
     static constexpr std::array limits{ 120.f, 300.f, 800.f };
+    if( !hysteresis || previous == 0 ) {
+        return 1 + static_cast<int>( std::lower_bound( limits.begin(), limits.end(), distance ) -
+                                     limits.begin() );
+    }
     int lod = std::clamp( previous, 1, 4 );
     while( lod < 4 && distance > limits[lod - 1] * 1.08f ) {
         ++lod;
@@ -917,35 +1083,153 @@ mode selected_mode()
            mode::advanced : mode::legacy;
 }
 
+struct lod_transition {
+    std::shared_ptr<const region> previous;
+    std::array<unsigned char, region_width * region_width> buildings;
+    std::array<unsigned char, region_width * region_width> canopy;
+};
+
+const region *visible_region::previous() const
+{
+    return transition ? transition->previous.get() : nullptr;
+}
+
+bool visible_region::includes( const patch &part, bool previous_mesh ) const
+{
+    if( !transition || ( part.type != surface::building && part.type != surface::canopy ) ) {
+        return !previous_mesh;
+    }
+    const auto local = part.position - data->position;
+    const auto &phase = part.type == surface::building ? transition->buildings : transition->canopy;
+    const unsigned replace_at = phase[( local.y() / omt_side ) * region_width + local.x() / omt_side];
+    return previous_mesh ? step < replace_at : step >= replace_at;
+}
+
+namespace
+{
+constexpr unsigned transition_steps = 4;
+constexpr auto transition_step_time = std::chrono::milliseconds( 45 );
+} // namespace
+
+std::shared_ptr<const lod_transition> plan_lod_transition( std::shared_ptr<const region> previous,
+        const region &next )
+{
+    if( !previous || previous->lod == next.lod || previous->version != next.version ||
+        previous->position != next.position || previous->side != region_side || next.side != region_side ) {
+        return {};
+    }
+    using cells = std::array<unsigned char, region_width * region_width>;
+    const auto phases_for = [&]( surface kind ) -> std::optional<cells> {
+        cells parents;
+        std::iota( parents.begin(), parents.end(), 0 );
+        bool has_surface = false;
+        const auto root = [&]( int index ) {
+            while( index != parents[index] ) {
+                index = parents[index];
+            }
+            return index;
+        };
+        // A patch can cover several cells. Keep its entire footprint on the
+        // same phase in both meshes so a building or canopy is never split.
+        for( const region *area : { previous.get(), &next } ) {
+            for( const auto &part : area->patches ) {
+                if( part.type != kind ) {
+                    continue;
+                }
+                has_surface = true;
+                const auto local = part.position - area->position;
+                const int x0 = local.x() / omt_side;
+                const int y0 = local.y() / omt_side;
+                const int x1 = ( local.x() + part.width - 1 ) / omt_side;
+                const int y1 = ( local.y() + part.depth - 1 ) / omt_side;
+                const int anchor = y0 * region_width + x0;
+                for( int y = y0; y <= y1; ++y ) {
+                    for( int x = x0; x <= x1; ++x ) {
+                        const int first = root( anchor );
+                        const int other = root( y * region_width + x );
+                        parents[std::max( first, other )] = std::min( first, other );
+                    }
+                }
+            }
+        }
+        if( !has_surface ) {
+            return std::nullopt;
+        }
+        static constexpr cells order{ 0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5 };
+        const auto offset = ( static_cast<unsigned>( next.position.x() / region_side ) +
+                              static_cast<unsigned>( next.position.y() / region_side ) * 3u ) % transition_steps;
+        cells phases;
+        for( size_t i = 0; i < phases.size(); ++i ) {
+            phases[i] = 1 + ( order[root( i )] / transition_steps + offset ) % transition_steps;
+        }
+        return phases;
+    };
+    const auto buildings = phases_for( surface::building );
+    const auto canopy = previous->lod <= 2 || next.lod <= 2 ? phases_for( surface::canopy ) : std::nullopt;
+    if( !buildings && !canopy ) {
+        return {};
+    }
+    return std::make_shared<lod_transition>( lod_transition{ std::move( previous ),
+            buildings.value_or( cells{} ), canopy.value_or( cells{} ) } );
+}
+
+namespace
+{
+struct region_result {
+    std::shared_ptr<const region> data;
+    std::shared_ptr<const lod_transition> transition;
+};
+} // namespace
+
 struct manager::state {
     struct entry {
         std::shared_ptr<const region> data;
+        std::shared_ptr<const lod_transition> transition;
+        clock::time_point transition_start{};
         clock::time_point refresh{};
         size_t bytes = 0;
+        size_t transition_bytes = 0;
     };
     std::map<key, entry> regions;
     std::optional<request> capture;
     std::optional<key> pending;
-    std::vector<std::shared_ptr<const region>> visible;
+    bool pending_handoff = false;
+    std::optional<region_result> ready;
+    clock::time_point ready_since{};
+    far_frame_budget frame_budget;
+    std::vector<visible_region> visible;
     std::shared_ptr<const world_data> world;
     preview_cache previews;
     size_t bytes = 0;
+    unsigned active_transitions = 0;
     key camera_region{};
     int previous_distance = 0;
+    std::optional<terrain_bounds> near_terrain;
+    std::set<key> exposed;
     std::set<key> deferred;
     clock::time_point next_search{};
+
+    void finish_transition( entry &area ) {
+        if( area.transition ) {
+            bytes -= area.transition_bytes;
+            --active_transitions;
+            area.transition.reset();
+            area.transition_bytes = 0;
+        }
+    }
 };
 
 struct manager::scheduler {
     struct job {
         request input;
+        std::shared_ptr<const region> previous;
         int lod;
         unsigned ticket;
     };
     std::mutex mutex;
     std::condition_variable wake;
     std::optional<job> queued;
-    std::optional<std::shared_ptr<const region>> completed;
+    std::optional<region_result> completed;
     std::atomic_uint generation{ 0 };
     bool stopping = false;
     bool purge_overmaps = false;
@@ -969,7 +1253,11 @@ struct manager::scheduler {
             job current = std::move( *queued );
             queued.reset();
             lock.unlock();
-            auto result = build( std::move( current.input ), current.lod, generation, current.ticket, overmaps );
+            region_result result;
+            result.data = build( std::move( current.input ), current.lod, generation, current.ticket, overmaps );
+            if( result.data && current.previous && generation.load( std::memory_order_relaxed ) == current.ticket ) {
+                result.transition = plan_lod_transition( std::move( current.previous ), *result.data );
+            }
             lock.lock();
             if( current.ticket == generation.load( std::memory_order_relaxed ) ) {
                 completed.emplace( std::move( result ) );
@@ -998,15 +1286,16 @@ struct manager::scheduler {
         wake.notify_one();
     }
 
-    void submit( request input, int lod ) {
+    void submit( request input, int lod, std::shared_ptr<const region> previous ) {
         {
             std::lock_guard<std::mutex> lock( mutex );
-            queued.emplace( job{ std::move( input ), lod, generation.load( std::memory_order_relaxed ) } );
+            queued.emplace( job{ std::move( input ), std::move( previous ), lod,
+                                 generation.load( std::memory_order_relaxed ) } );
         }
         wake.notify_one();
     }
 
-    std::optional<std::shared_ptr<const region>> poll() {
+    std::optional<region_result> poll() {
         std::lock_guard<std::mutex> lock( mutex );
         return std::exchange( completed, std::nullopt );
     }
@@ -1031,6 +1320,7 @@ void manager::invalidate( const tripoint_abs_ms &position )
     const key id{ floor_div( position.x(), region_side ), floor_div( position.y(), region_side ) };
     auto &s = *state_;
     if( const auto found = s.regions.find( id ); found != s.regions.end() ) {
+        s.finish_transition( found->second );
         found->second.refresh = {};
     }
     s.deferred.erase( id );
@@ -1041,19 +1331,22 @@ void manager::invalidate( const tripoint_abs_ms &position )
     if( s.pending && *s.pending == id ) {
         scheduler_->cancel();
         s.pending.reset();
+        s.ready.reset();
     }
 }
 
-const std::vector<std::shared_ptr<const region>> &manager::visible() const
+const std::vector<visible_region> &manager::visible() const
 {
-    static const std::vector<std::shared_ptr<const region>> empty;
+    static const std::vector<visible_region> empty;
     return state_ ? state_->visible : empty;
 }
 
-bool manager::update( const tripoint_abs_ms &origin, float eye_x, float eye_y,
-                      float yaw, float eye_height, int viewport_height, int distance, int quality,
-                      int budget, bool persistent )
+bool manager::update( const tripoint_abs_ms &origin, const std::optional<terrain_bounds> &near_terrain,
+                      float eye_x, float eye_y, float yaw, float eye_height, int viewport_height,
+                      int distance, int quality, int budget, bool lod_hysteresis, bool animate_lod,
+                      bool persistent, bool foreground_busy )
 {
+    fp3d_regression::turn_probe timing( "horizons_update" );
     if( !state_ ) {
         if( !world_generator || !world_generator->active_world ) {
             return false;
@@ -1068,6 +1361,18 @@ bool manager::update( const tripoint_abs_ms &origin, float eye_x, float eye_y,
             const auto &terrain = ter_id( i ).obj();
             world->terrain.emplace( terrain.id.str(), describe( terrain ) );
         }
+        const auto &all_overmap_terrain = overmap_terrains::get_all();
+        const auto &migrations = overmap::terrain_id_migrations();
+        world->overmap.reserve( all_overmap_terrain.size() + migrations.size() );
+        for( const auto &terrain : all_overmap_terrain ) {
+            world->overmap.emplace( terrain.id.str(), describe( terrain ) );
+        }
+        for( const auto &[obsolete, replacement] : migrations ) {
+            const oter_str_id id( replacement );
+            if( id.is_valid() ) {
+                world->overmap.insert_or_assign( obsolete, describe( id.obj() ) );
+            }
+        }
         state_ = std::make_unique<state>();
         state_->world = std::move( world );
         if( !scheduler_ ) {
@@ -1076,6 +1381,7 @@ bool manager::update( const tripoint_abs_ms &origin, float eye_x, float eye_y,
     }
     auto &s = *state_;
     const auto now = clock::now();
+    s.frame_budget.begin_frame();
     const float east = origin.x() + eye_x;
     const float south = origin.y() + eye_y;
     const key camera_region{ floor_div( static_cast<int>( std::floor( east ) ), region_side ),
@@ -1092,58 +1398,126 @@ bool manager::update( const tripoint_abs_ms &origin, float eye_x, float eye_y,
                            std::max( 0.f, std::abs( ( id.second + .5f ) * region_side - south ) -
                                      region_side * .5f ) );
     };
+    ::erase_if( s.exposed, [&]( const key &id ) {
+        return region_distance( id ) > distance;
+    } );
+    if( near_terrain && s.near_terrain && ( near_terrain->p_min != s.near_terrain->p_min ||
+                                          near_terrain->p_max != s.near_terrain->p_max ) ) {
+        // Refresh the strip handed from the loaded map to the distant mesh.
+        // Keep drawing cached geometry while the budgeted job reads real submaps.
+        // An optional partially sampled LOD must not block this strip.
+        if( s.capture && !s.capture->native_handoff ) {
+            s.capture.reset();
+        }
+        for( const auto &piece : outside_terrain( *s.near_terrain, *near_terrain ) ) {
+            if( piece.p_min.x() >= piece.p_max.x() || piece.p_min.y() >= piece.p_max.y() ) {
+                continue;
+            }
+            const int last_x = floor_div( piece.p_max.x() - 1, region_side );
+            const int last_y = floor_div( piece.p_max.y() - 1, region_side );
+            for( int y = floor_div( piece.p_min.y(), region_side ); y <= last_y; ++y ) {
+                for( int x = floor_div( piece.p_min.x(), region_side ); x <= last_x; ++x ) {
+                    const key id{ x, y };
+                    if( region_distance( id ) <= distance ) {
+                        s.exposed.insert( id );
+                        s.deferred.erase( id );
+                    }
+                }
+            }
+        }
+        s.next_search = {};
+    }
+    s.near_terrain = near_terrain;
     const float error_scale = ( 1.6f - .28f * quality ) * 960.f / std::max( 360, viewport_height );
     const auto desired_lod = [&]( float range, int previous ) {
-        return choose_lod( std::hypot( range, eye_height ) * error_scale, previous );
+        return choose_lod( std::hypot( range, eye_height ) * error_scale, previous, lod_hysteresis );
     };
     bool updated = false;
     if( s.pending ) {
-        if( region_distance( *s.pending ) > distance ) {
+        const float incoming_range = region_distance( *s.pending );
+        if( incoming_range > distance ) {
             scheduler_->cancel();
             s.pending.reset();
-        } else if( auto result = scheduler_->poll() ) {
-            if( *result ) {
-                auto &entry = s.regions[*s.pending];
-                if( !entry.data || entry.data->lod != ( *result )->lod ||
-                    entry.data->version != ( *result )->version ) {
-                    constexpr size_t memory_limit = 128 * 1024 * 1024;
-                    size_t bytes = sizeof( region ) + ( *result )->patches.capacity() * sizeof( patch );
-                    for( const auto &p : ( *result )->patches ) {
-                        bytes += p.material.capacity() + p.roof.capacity();
-                    }
-                    const float incoming_range = region_distance( *s.pending );
-                    while( s.bytes + bytes - entry.bytes > memory_limit ) {
-                        auto farthest = s.regions.end();
-                        float farthest_distance = incoming_range;
-                        for( auto it = s.regions.begin(); it != s.regions.end(); ++it ) {
-                            if( it->first != *s.pending && region_distance( it->first ) > farthest_distance ) {
-                                farthest = it;
-                                farthest_distance = region_distance( it->first );
-                            }
-                        }
-                        if( farthest == s.regions.end() ) {
-                            break;
-                        }
-                        s.deferred.insert( farthest->first );
-                        s.bytes -= farthest->second.bytes;
-                        s.regions.erase( farthest );
-                    }
-                    if( s.bytes + bytes - entry.bytes <= memory_limit ) {
-                        s.bytes += bytes;
-                        s.bytes -= entry.bytes;
-                        entry.bytes = bytes;
-                        entry.data = std::move( *result );
-                        updated = true;
-                    } else {
-                        s.deferred.insert( *s.pending );
-                    }
-                }
-                entry.refresh = now + std::chrono::seconds( 8 );
-                if( !entry.data ) {
-                    s.regions.erase( *s.pending );
+            s.ready.reset();
+        } else {
+            if( !s.ready ) {
+                s.ready = scheduler_->poll();
+                if( s.ready ) {
+                    s.ready_since = now;
                 }
             }
-            s.pending.reset();
+            const bool urgent = s.pending_handoff || incoming_range < region_side ||
+                                !s.exposed.empty();
+            if( s.ready && !s.frame_budget.may_publish( now, s.ready_since, foreground_busy, urgent ) ) {
+                fp3d_regression::stage_sample( "horizons_publish_deferred", 0 );
+            }
+            if( s.ready && s.frame_budget.may_publish( now, s.ready_since, foreground_busy, urgent ) ) {
+                if( !urgent ) {
+                    s.frame_budget.published();
+                }
+                auto result = std::exchange( s.ready, std::nullopt );
+                fp3d_regression::turn_probe publication( "horizons_publish" );
+                const auto existing = s.regions.find( *s.pending );
+                if( result->data && existing != s.regions.end() &&
+                    existing->second.data->version == result->data->version &&
+                    desired_lod( incoming_range, existing->second.data->lod ) != result->data->lod ) {
+                    result->data.reset();
+                    s.next_search = {};
+                }
+                if( result->data ) {
+                    auto &entry = s.regions[*s.pending];
+                    if( !entry.data || entry.data->lod != result->data->lod ||
+                        entry.data->version != result->data->version ) {
+                        constexpr size_t memory_limit = 128 * 1024 * 1024;
+                        size_t bytes = sizeof( region ) + result->data->patches.capacity() * sizeof( patch );
+                        for( const auto &p : result->data->patches ) {
+                            bytes += p.material.capacity() + p.roof.capacity();
+                        }
+                        s.finish_transition( entry );
+                        while( s.bytes + bytes - entry.bytes > memory_limit ) {
+                            auto farthest = s.regions.end();
+                            float farthest_distance = incoming_range;
+                            for( auto it = s.regions.begin(); it != s.regions.end(); ++it ) {
+                                if( it->first != *s.pending && region_distance( it->first ) > farthest_distance ) {
+                                    farthest = it;
+                                    farthest_distance = region_distance( it->first );
+                                }
+                            }
+                            if( farthest == s.regions.end() ) {
+                                break;
+                            }
+                            s.deferred.insert( farthest->first );
+                            s.finish_transition( farthest->second );
+                            s.bytes -= farthest->second.bytes;
+                            s.regions.erase( farthest );
+                        }
+                        if( s.bytes + bytes - entry.bytes <= memory_limit ) {
+                            constexpr unsigned max_transitions = 4;
+                            if( animate_lod && result->transition && result->transition->previous == entry.data &&
+                                s.active_transitions < max_transitions &&
+                                s.bytes + bytes + sizeof( lod_transition ) <= memory_limit ) {
+                                entry.transition = std::move( result->transition );
+                                entry.transition_start = now;
+                                entry.transition_bytes = entry.bytes + sizeof( lod_transition );
+                                s.bytes += entry.transition_bytes;
+                                ++s.active_transitions;
+                            }
+                            s.bytes += bytes;
+                            s.bytes -= entry.bytes;
+                            entry.bytes = bytes;
+                            entry.data = std::move( result->data );
+                            updated = true;
+                        } else {
+                            s.deferred.insert( *s.pending );
+                        }
+                    }
+                    entry.refresh = now + std::chrono::seconds( 8 );
+                    if( !entry.data ) {
+                        s.regions.erase( *s.pending );
+                    }
+                }
+                s.pending.reset();
+            }
         }
     }
     if( s.capture && region_distance( s.capture->id ) > distance ) {
@@ -1153,7 +1527,7 @@ bool manager::update( const tripoint_abs_ms &origin, float eye_x, float eye_y,
         const float angle = yaw * 3.14159265358979323846f / 180.f;
         const float forward_x = -std::sin( angle );
         const float forward_y = -std::cos( angle );
-        float priority = static_cast<float>( distance * 3 );
+        std::pair priority{ true, static_cast<float>( distance * 3 ) };
         for( int y = floor_div( static_cast<int>( std::floor( south ) ) - distance, region_side );
              y <= floor_div( static_cast<int>( std::ceil( south ) ) + distance, region_side ); ++y ) {
             for( int x = floor_div( static_cast<int>( std::floor( east ) ) - distance, region_side );
@@ -1164,7 +1538,12 @@ bool manager::update( const tripoint_abs_ms &origin, float eye_x, float eye_y,
                     continue;
                 }
                 const auto existing = s.regions.find( candidate );
-                if( existing != s.regions.end() &&
+                const bool newly_exposed = s.exposed.count( candidate ) != 0;
+                if( !newly_exposed && existing != s.regions.end() && existing->second.transition &&
+                    animate_lod ) {
+                    continue;
+                }
+                if( !newly_exposed && existing != s.regions.end() &&
                     desired_lod( range, existing->second.data->lod ) == existing->second.data->lod &&
                     existing->second.refresh != clock::time_point{} &&
                     ( range >= region_side || existing->second.refresh > now ) ) {
@@ -1174,20 +1553,35 @@ bool manager::update( const tripoint_abs_ms &origin, float eye_x, float eye_y,
                 const float dy = ( y + .5f ) * region_side - south;
                 const float score = range - .2f * ( dx * forward_x + dy * forward_y ) +
                                     ( existing == s.regions.end() ? 0.f : region_side );
-                if( score < priority ) {
-                    priority = score;
-                    s.capture = request{ candidate, 0, {}, s.world, persistent };
+                const std::pair rank{ !newly_exposed, score };
+                if( rank < priority ) {
+                    priority = rank;
+                    s.capture = request{ candidate, 0, {}, s.world, persistent, newly_exposed };
                 }
             }
         }
-        if( !s.capture ) {
+        if( s.capture ) {
+            s.exposed.erase( s.capture->id );
+        } else {
             s.next_search = now + std::chrono::milliseconds( 120 );
         }
     }
-    if( s.capture ) {
+    const bool urgent_capture = s.capture &&
+                                ( s.capture->native_handoff || region_distance( s.capture->id ) < region_side );
+    if( s.capture && !s.frame_budget.may_capture( now, foreground_busy, urgent_capture ) ) {
+        fp3d_regression::stage_sample( "horizons_capture_deferred", 0 );
+    }
+    if( s.capture && s.frame_budget.may_capture( now, foreground_busy, urgent_capture ) ) {
+        fp3d_regression::turn_probe capture_timing( "horizons_capture" );
+        s.frame_budget.captured( now, urgent_capture );
         auto &pending = *s.capture;
         const auto deadline = now + std::chrono::microseconds( budget * 600 );
-        const int end = std::min( pending.cursor + budget * 2, region_width * region_width );
+        const bool throttle_capture = foreground_busy && !urgent_capture;
+        if( throttle_capture ) {
+            fp3d_regression::stage_sample( "horizons_capture_throttled", 0 );
+        }
+        const int step = throttle_capture ? 1 : budget * 2;
+        const int end = std::min( pending.cursor + step, region_width * region_width );
         do {
             const int i = pending.cursor++;
             pending.columns[i] = extract( tripoint_abs_omt(
@@ -1197,28 +1591,44 @@ bool manager::update( const tripoint_abs_ms &origin, float eye_x, float eye_y,
         if( pending.cursor == region_width * region_width ) {
             const float range = region_distance( pending.id );
             const auto existing = s.regions.find( pending.id );
-            const int lod = desired_lod( range, existing == s.regions.end() ? 1 : existing->second.data->lod );
+            const int lod = desired_lod( range, existing == s.regions.end() ? 0 : existing->second.data->lod );
+            auto previous = animate_lod && existing != s.regions.end() && existing->second.data->lod != lod ?
+                            existing->second.data : nullptr;
+            pending.persistent = persistent;
             s.pending = pending.id;
-            scheduler_->submit( std::move( pending ), lod );
+            s.pending_handoff = pending.native_handoff;
+            scheduler_->submit( std::move( pending ), lod, std::move( previous ) );
             s.capture.reset();
         }
     }
     auto next = s.regions.begin();
-    std::vector<std::shared_ptr<const region>> visible;
+    std::vector<visible_region> visible;
     visible.reserve( s.regions.size() );
     while( next != s.regions.end() ) {
         const float range = region_distance( next->first );
+        auto &entry = next->second;
+        const auto elapsed = now - entry.transition_start;
+        if( entry.transition && ( !animate_lod || range > distance ||
+                                  elapsed >= transition_step_time * transition_steps ) ) {
+            s.finish_transition( entry );
+        }
         if( range > distance + region_side ) {
-            s.bytes -= next->second.bytes;
+            s.bytes -= entry.bytes;
             next = s.regions.erase( next );
         } else {
             if( range <= distance ) {
-                visible.push_back( next->second.data );
+                const auto step = entry.transition ? static_cast<unsigned>( elapsed / transition_step_time ) : 0u;
+                visible.push_back( { entry.data, entry.transition, step } );
             }
             ++next;
         }
     }
-    updated |= visible != s.visible;
+    // The atlas already contains both meshes. A phase change only changes
+    // which geometry is drawn, so it does not invalidate material slots.
+    updated |= !std::equal( visible.begin(), visible.end(), s.visible.begin(), s.visible.end(),
+    []( const visible_region &a, const visible_region &b ) {
+        return a.data == b.data && a.transition == b.transition;
+    } );
     s.visible = std::move( visible );
     return updated;
 }

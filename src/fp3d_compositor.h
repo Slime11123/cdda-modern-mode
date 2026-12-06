@@ -29,6 +29,11 @@ namespace fp3d_player_model
 enum class player_action : unsigned;
 enum class activity_action : unsigned;
 }
+namespace fp3d_projectile_fx
+{
+enum class kind : unsigned;
+}
+
 namespace fp3d_compositor
 {
 // Native transient map feedback, copied before the covered 2D pass clears it.
@@ -44,9 +49,13 @@ void add_map_overlay( map_overlay overlay );
 const std::vector<map_overlay> &map_overlays();
 bool requested();
 bool view_3d();
+bool world_projectile_animations();
+void queue_world_projectile( std::vector<tripoint_abs_ms> path, fp3d_projectile_fx::kind type );
 bool default_view_3d();
 bool default_modern_controls( bool three_d );
 void apply_modes( bool three_d, bool modern );
+// Switch the rendered world without changing control bindings or camera preference.
+bool toggle_render_mode();
 // Exercise the legacy three presets in renderer regression checks.
 void cycle_mode();
 fp3d_input::mode controls();
@@ -125,6 +134,9 @@ struct pickup_highlight {
 };
 void set_pickup_highlight( std::optional<pickup_highlight> source );
 bool turn_based();
+bool needs_separate_ui_overlay();
+bool panel_input_active();
+void panel_pointer_input();
 std::vector<std::string> hud_lines();
 struct player_preview_frame {
     SDL_Texture *image = nullptr;
@@ -155,9 +167,16 @@ void publish_camera( avatar &you, const map &here, bool cut_overhead );
 bool gpu_world_qa_requested();
 void capture_gpu_world_qa( avatar &you, const map &here );
 void gpu_world_qa_after_present( bool presented );
+bool world_presentation_paced();
+bool queue_world_turn_redraw();
+bool consume_world_turn_redraw();
+// SDL presentation adapter: false means the native forced-redraw path owns it.
+bool request_world_turn_present();
+unsigned presentation_interval( unsigned fallback );
 void gpu_world_qa_capture_composite();
 void begin_action();
 void melee_swing();
+bool character_actions_available();
 void player_activity_started( fp3d_player_model::activity_action action,
                               std::optional<tripoint_abs_ms> target = std::nullopt );
 void player_water_poured( const item &liquid, const tripoint_bub_ms &point );
@@ -168,6 +187,7 @@ void set_player_panel_pose( bool thinking, std::optional<tripoint_abs_ms> search
                             bool cargo = false );
 bool player_panel_view();
 void player_pickup_finished( const tripoint_abs_ms &target, bool cargo );
+void player_place_finished( const tripoint_abs_ms &target, bool cargo );
 struct hit_feedback {
     int damage = 0;
     int hp = 0;

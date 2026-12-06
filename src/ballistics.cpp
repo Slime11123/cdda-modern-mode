@@ -33,6 +33,10 @@
 #include "options.h"
 #include "point.h"
 #include "projectile.h"
+#if defined(TILES) && defined(ENABLE_FP3D)
+#include "fp3d_compositor.h"
+#include "fp3d_projectile_fx.h"
+#endif
 #include "ranged.h"
 #include "rng.h"
 #include "sounds.h"
@@ -299,6 +303,26 @@ void projectile_attack( dealt_projectile_attack &attack, const projectile &proj_
     const char bullet = stream ? '#' : '*';
     const bool no_item_damage = proj_effects.count( ammo_effect_NO_ITEM_DAMAGE ) > 0;
     const bool do_draw_line = proj_effects.count( ammo_effect_DRAW_AS_LINE ) > 0;
+#if defined(TILES) && defined(ENABLE_FP3D)
+    const bool use_world_fx = do_animation && origin && origin->is_avatar() &&
+                              here == &reality_bubble() && fp3d_compositor::world_projectile_animations();
+    auto visual_kind = stream ? fp3d_projectile_fx::kind::stream :
+                       proj_arg.speed < 200 ? fp3d_projectile_fx::kind::thrown :
+                       fp3d_projectile_fx::kind::bullet;
+    if( use_world_fx && !stream && proj_arg.speed >= 200 ) {
+        // Use the item that actually produced this native attack (also
+        // covers crossbows that are not kept in the wielded slot).
+        const auto *weapon = wp_attack.weapon;
+        if( weapon && weapon->has_ammo_data() ) {
+            const auto &ammo = weapon->ammo_data()->ammo->type.str();
+            if( ammo == "arrow" || ammo == "bolt" ) {
+                visual_kind = fp3d_projectile_fx::kind::arrow;
+            }
+        }
+    }
+#else
+    constexpr bool use_world_fx = false;
+#endif
     const bool null_source = proj_effects.count( ammo_effect_NULL_SOURCE ) > 0;
     // Determines whether it can penetrate obstacles
     const bool is_bullet = proj_arg.speed >= 200 &&
@@ -439,6 +463,13 @@ void projectile_attack( dealt_projectile_attack &attack, const projectile &proj_
         int projectile_skip_calculation = range * projectile_skip_multiplier;
         int projectile_skip_current_frame = rng( 0, projectile_skip_calculation );
         bool has_momentum = true;
+#if defined(TILES) && defined(ENABLE_FP3D)
+        std::vector<tripoint_abs_ms> rendered_path;
+        if( use_world_fx && first ) {
+            rendered_path.reserve( traj_len );
+            rendered_path.push_back( here->get_abs( source ) );
+        }
+#endif
 
         for( size_t i = 1; i < traj_len && ( has_momentum || stream ); ++i ) {
             tp = t_copy[i];
@@ -474,9 +505,14 @@ void projectile_attack( dealt_projectile_attack &attack, const projectile &proj_
                 }
             }
 
+#if defined(TILES) && defined(ENABLE_FP3D)
+            if( !rendered_path.empty() ) {
+                rendered_path.push_back( here->get_abs( tp ) );
+            }
+#endif
             // Drawing the bullet uses player g->u, and not player p, because it's drawn
             // relative to YOUR position, which may not be the gunman's position.
-            if( first && do_animation && !do_draw_line ) {
+            if( first && do_animation && !do_draw_line && !use_world_fx ) {
                 // TODO: Make this draw thrown item/launched grenade/arrow
                 if( projectile_skip_current_frame >= projectile_skip_calculation ) {
                     // TODO: Refine so overlapping maps are handled.
@@ -613,7 +649,12 @@ void projectile_attack( dealt_projectile_attack &attack, const projectile &proj_
             prev_point = tp;
         }
         // Done with the trajectory!
-        if( first && do_animation && do_draw_line && traj_len > 2 ) {
+#if defined(TILES) && defined(ENABLE_FP3D)
+        if( rendered_path.size() >= 2 ) {
+            fp3d_compositor::queue_world_projectile( std::move( rendered_path ), visual_kind );
+        }
+#endif
+        if( first && do_animation && do_draw_line && traj_len > 2 && !use_world_fx ) {
             t_copy.erase( t_copy.begin() );
             t_copy.resize( traj_len-- );
             g->draw_line( tp, t_copy );

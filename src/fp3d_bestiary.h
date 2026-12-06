@@ -1,3 +1,4 @@
+#include "fp3d_ui_language.h"
 #pragma once
 #ifndef CATA_SRC_FP3D_BESTIARY_H
 #define CATA_SRC_FP3D_BESTIARY_H
@@ -24,10 +25,10 @@ struct record {
 // Species overlap (e.g. zombie humans), so the first applicable group wins.
 inline const char *category_name( int category )
 {
-    static constexpr const char *names[] = {
-        "全部", "丧尸", "动物", "昆虫与蛛类", "真菌", "植物",
-        "异界与恐怖", "机器人与改造体", "变异生物", "黏液与异常体",
-        "人类与狂暴者", "其他"
+    const char *const names[] = {
+        fp3d_ui::text( "All", "全部" ), fp3d_ui::text( "Zombies", "丧尸" ), fp3d_ui::text( "Animals", "动物" ), fp3d_ui::text( "Insects and Arachnids", "昆虫与蛛类" ), fp3d_ui::text( "Fungi", "真菌" ), fp3d_ui::text( "Plants", "植物" ),
+        fp3d_ui::text( "Nether Creatures and Horrors", "异界与恐怖" ), fp3d_ui::text( "Robots and Cyborgs", "机器人与改造体" ), fp3d_ui::text( "Mutants", "变异生物" ), fp3d_ui::text( "Slimes and Anomalies", "黏液与异常体" ),
+        fp3d_ui::text( "Humans and Ferals", "人类与狂暴者" ), fp3d_ui::text( "Other", "其他" )
     };
     return category >= 0 && category < 12 ? names[category] : names[11];
 }

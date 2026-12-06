@@ -1,3 +1,4 @@
+#include "fp3d_ui_language.h"
 #include "fp3d_quick_menu.h"
 #include "fp3d_survival_style.h"
 #if defined(TILES) && defined(ENABLE_FP3D)
@@ -25,33 +26,33 @@ namespace
 {
 constexpr float pi = 3.14159265358979323846f;
 const std::array<entry, 8> default_options = {{
-        { "投掷", "选择物品与目标，按原版规则投掷。", ACTION_THROW, nullptr },
-        { "拖拽", "选择后将准星对准相邻家具或车辆，按 E 确认。", ACTION_GRAB, nullptr },
-        { "变异能力", "打开原版变异能力与特殊行动。", ACTION_MUTATIONS, nullptr },
-        { "仿生装置", "打开原版仿生装置控制。", ACTION_BIONICS, nullptr },
-        { "装填", "装填手持武器，沿用原版弹药与耗时。", ACTION_RELOAD_WIELDED, nullptr },
-        { "附近物品", "查看当前可见且可触及的物品与容器。", ACTION_NULL, "FP3D_PICKUP_LONG" },
-        { "生存面板", "装备、背包、健康、制作与地图。", ACTION_NULL, "FP3D_PANEL" },
-        { "更多行动", "打开分类行动轮盘。", ACTION_ACTIONMENU, nullptr }
+        { fp3d_ui::text( "Throw", "投掷" ), fp3d_ui::text( "Choose an item and target. Throwing uses the base game's rules.", "选择物品与目标，按原版规则投掷。" ), ACTION_THROW, nullptr },
+        { fp3d_ui::text( "Grab and Drag", "拖拽" ), fp3d_ui::text( "Aim at adjacent furniture or a vehicle and press E to confirm.", "选择后将准星对准相邻家具或车辆，按 E 确认。" ), ACTION_GRAB, nullptr },
+        { fp3d_ui::text( "Mutation Abilities", "变异能力" ), fp3d_ui::text( "Open the classic mutation abilities and special actions menu.", "打开原版变异能力与特殊行动。" ), ACTION_MUTATIONS, nullptr },
+        { fp3d_ui::text( "Bionics", "仿生装置" ), fp3d_ui::text( "Open classic bionics controls.", "打开原版仿生装置控制。" ), ACTION_BIONICS, nullptr },
+        { fp3d_ui::text( "Reload", "装填" ), fp3d_ui::text( "Reload the wielded weapon using the base game's ammunition and time costs.", "装填手持武器，沿用原版弹药与耗时。" ), ACTION_RELOAD_WIELDED, nullptr },
+        { fp3d_ui::text( "Nearby Items", "附近物品" ), fp3d_ui::text( "Browse visible items and containers within reach.", "查看当前可见且可触及的物品与容器。" ), ACTION_NULL, "FP3D_PICKUP_LONG" },
+        { fp3d_ui::text( "Survival Menu", "生存面板" ), fp3d_ui::text( "Equipment, inventory, health, crafting, and map.", "装备、背包、健康、制作与地图。" ), ACTION_NULL, "FP3D_PANEL" },
+        { fp3d_ui::text( "More Actions", "更多行动" ), fp3d_ui::text( "Open the action wheel by category.", "打开分类行动轮盘。" ), ACTION_ACTIONMENU, nullptr }
     }
 };
 
 class wheel : public cataimgui::window
 {
-        SDL_Texture_Ptr background;
         float scale;
         std::vector<entry> options;
         std::vector<uilist_entry> native_options;
         int page = 0;
+        int slots_per_page;
         std::string heading;
         int selected = -1;
         std::optional<int> chosen;
 
         int page_size() const {
-            return std::min( 8, static_cast<int>( options.size() ) - page * 8 );
+            return std::min( slots_per_page, static_cast<int>( options.size() ) - page * slots_per_page );
         }
         int pages() const {
-            return std::max( 1, ( static_cast<int>( options.size() ) + 7 ) / 8 );
+            return std::max( 1, ( static_cast<int>( options.size() ) + slots_per_page - 1 ) / slots_per_page );
         }
         void change_page( int direction ) {
             page = ( page + direction + pages() ) % pages();
@@ -77,11 +78,11 @@ class wheel : public cataimgui::window
                 return;
             }
             const int count = page_size();
-            int next = selected < 0 ? ( direction > 0 ? -1 : 0 ) : selected - page * 8;
+            int next = selected < 0 ? ( direction > 0 ? -1 : 0 ) : selected - page * slots_per_page;
             for( int step = 0; step < count; ++step ) {
                 next = ( next + direction + count ) % count;
-                if( options[page * 8 + next].enabled ) {
-                    selected = page * 8 + next;
+                if( options[page * slots_per_page + next].enabled ) {
+                    selected = page * slots_per_page + next;
                     return;
                 }
             }
@@ -107,7 +108,7 @@ class wheel : public cataimgui::window
             }
             const int sector = sector_at( mouse.x - center.x, mouse.y - center.y, inner, outer,
                                           page_size() );
-            const int hovered = sector < 0 ? -1 : page * 8 + sector;
+            const int hovered = sector < 0 ? -1 : page * slots_per_page + sector;
             const auto delta = ImGui::GetIO().MouseDelta;
             if( delta.x != 0 || delta.y != 0 || selected < 0 ) {
                 selected = hovered;
@@ -121,7 +122,7 @@ class wheel : public cataimgui::window
             const ImU32 gold = fp3d_survival_style::accent;
             const float step = page_size() == 0 ? 0 : 2 * pi / page_size();
             for( int local = 0; local < page_size(); ++local ) {
-                const int index = page * 8 + local;
+                const int index = page * slots_per_page + local;
                 const float angle = -pi / 2 + local * step;
                 const float first = angle - step / 2 + .014f;
                 const float last = angle + step / 2 - .014f;
@@ -160,19 +161,19 @@ class wheel : public cataimgui::window
                 text( counter.c_str(), center.x, center.y - font * .8f, white );
                 const float width = inner * .88f;
                 ImGui::SetCursorScreenPos( ImVec2( center.x - width - 2, center.y ) );
-                if( ImGui::Button( "上一页", ImVec2( width, font * 1.3f ) ) ) { change_page( -1 ); }
+                if( ImGui::Button( fp3d_ui::text( "Previous Page", "上一页" ), ImVec2( width, font * 1.3f ) ) ) { change_page( -1 ); }
                 ImGui::SetCursorScreenPos( ImVec2( center.x + 2, center.y ) );
-                if( ImGui::Button( "下一页", ImVec2( width, font * 1.3f ) ) ) { change_page( 1 ); }
+                if( ImGui::Button( fp3d_ui::text( "Next Page", "下一页" ), ImVec2( width, font * 1.3f ) ) ) { change_page( 1 ); }
             }
             ImGui::SetCursorScreenPos( ImVec2( center.x - inner * .65f,
                                               center.y + font * ( pages() > 1 ? 1.5f : .3f ) ) );
-            if( ImGui::Button( "返回", ImVec2( inner * 1.3f, font * 1.4f ) ) ) { is_open = false; }
+            if( ImGui::Button( fp3d_ui::text( "Back", "返回" ), ImVec2( inner * 1.3f, font * 1.4f ) ) ) { is_open = false; }
             if( selected >= 0 ) {
                 text( native_options.empty() ? options[selected].description : options[selected].label,
                       center.x, center.y + outer + font, white );
             }
-            text( pages() > 1 ? "点击执行 / 滚轮或 PgUp、PgDn 翻页 / Esc 返回" :
-                  "点击执行 / 方向键选择 / Enter 确认 / Esc 返回", center.x, center.y + outer + font * 2.3f,
+            text( pages() > 1 ? fp3d_ui::text( "Click to act / Scroll or PgUp and PgDn to change pages / Esc to close", "点击执行 / 滚轮或 PgUp、PgDn 翻页 / Esc 返回" ) :
+                  fp3d_ui::text( "Click to act / Arrow keys to select / Enter to confirm / Esc to close", "点击执行 / 方向键选择 / Enter 确认 / Esc 返回" ), center.x, center.y + outer + font * 2.3f,
                   white );
             if( ImGui::IsMouseClicked( ImGuiMouseButton_Right ) ) {
                 is_open = false;
@@ -186,11 +187,11 @@ class wheel : public cataimgui::window
         }
     public:
         wheel( const std::vector<entry> &choices, const std::string &caption,
-               int percent ) : cataimgui::window( "快捷行动轮盘",
+               int percent, int slots = 8 ) : cataimgui::window( fp3d_ui::text( "Quick Action Wheel", "快捷行动轮盘" ),
                            ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoBackground |
                            ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse ),
-            background( fp3d_compositor::copy_view() ), scale( std::clamp( percent, 100, 150 ) / 100.0f ),
-            heading( caption ) {
+            scale( std::clamp( percent, 100, 150 ) / 100.0f ),
+            slots_per_page( std::clamp( slots, 8, 9 ) ), heading( caption ) {
             use_default_theme = false;
             for( const auto &choice : choices ) {
                 if( choice.visible ) {
@@ -217,18 +218,9 @@ class wheel : public cataimgui::window
             }
             auto *draw = ImGui::GetBackgroundDrawList();
             const auto size = ImGui::GetIO().DisplaySize;
-            const auto viewport = fp3d_compositor::viewport_pixels();
-            if( background && fp3d_compositor::controls() == fp3d_input::mode::modern_2d ) {
-                draw->AddImage( ( ImTextureID )( intptr_t )background.get(), ImVec2( 0, 0 ), size );
-            } else if( background && viewport[2] > 0 && viewport[3] > 0 ) {
-                draw->AddImage( ( ImTextureID )( intptr_t )background.get(),
-                                ImVec2( viewport[0], viewport[1] ),
-                                ImVec2( viewport[0] + viewport[2], viewport[1] + viewport[3] ),
-                                ImVec2( 0, 1 ), ImVec2( 1, 0 ) );
-            }
-            ImVec4 shade = fp3d_survival_style::color( fp3d_survival_style::background );
-            shade.w = .32f;
-            draw->AddRectFilled( ImVec2( 0, 0 ), size, ImGui::ColorConvertFloat4ToU32( shade ) );
+            // The scene is already presented beneath this premultiplied UI layer.
+            // A black scrim dims even pure-black pixels without changing exposure.
+            draw->AddRectFilled( ImVec2( 0, 0 ), size, IM_COL32( 0, 0, 0, 82 ) );
             const fp3d_survival_style::scoped_theme theme( 1.f );
             cataimgui::window::draw();
         }
@@ -330,7 +322,7 @@ class dropdown : public cataimgui::window
         }
     public:
         dropdown( const std::vector<entry> &choices, const point &position, int percent ) :
-            cataimgui::window( "地块操作", ImGuiWindowFlags_NoTitleBar ),
+            cataimgui::window( fp3d_ui::text( "Tile Actions", "地块操作" ), ImGuiWindowFlags_NoTitleBar ),
             anchor( position ),
             scale( std::clamp( percent, 100, 150 ) / 100.0f ) {
             use_default_theme = false;
@@ -372,10 +364,21 @@ const std::array<entry, 8> &entries()
 {
     return default_options;
 }
+std::vector<entry> entries( bool include_character_actions )
+{
+    std::vector<entry> result( default_options.begin(), default_options.end() );
+    if( include_character_actions ) {
+        result.push_back( { fp3d_ui::text( "Character Actions", "角色动作" ),
+                            fp3d_ui::text( "Play a gesture with the 3D player model.", "播放玩家 3D 模型的动作。" ),
+                            ACTION_NULL, "FP3D_CHARACTER_ACTIONS" } );
+    }
+    return result;
+}
+
 int sector_at( float x, float y, float inner_radius, float outer_radius, int count )
 {
     if( !std::isfinite( x ) || !std::isfinite( y ) || inner_radius < 0 ||
-        outer_radius <= inner_radius || count < 1 || count > 8 ) {
+        outer_radius <= inner_radius || count < 1 || count > 9 ) {
         return -1;
     }
     const float radius = std::hypot( x, y );
@@ -391,7 +394,8 @@ int sector_at( float x, float y, float inner_radius, float outer_radius, int cou
 }
 std::unique_ptr<cataimgui::window> create( int scale_percent )
 {
-    return create( entries(), "快捷行动", scale_percent );
+    return std::make_unique<wheel>( entries( fp3d_compositor::character_actions_available() ),
+                                    fp3d_ui::text( "Quick Actions", "快捷行动" ), scale_percent, 9 );
 }
 std::unique_ptr<cataimgui::window> create( const std::array<entry, 8> &choices,
         const std::string &heading, int scale_percent )
@@ -402,13 +406,24 @@ std::unique_ptr<cataimgui::window> create( const std::array<entry, 8> &choices,
 std::optional<entry> show()
 {
     while( true ) {
-        const auto choice = show( entries(), "快捷行动" );
+        const auto choice = show_context( entries( fp3d_compositor::character_actions_available() ),
+                                          fp3d_ui::text( "Quick Actions", "快捷行动" ), 9 );
+        if( choice && choice->command && std::string_view( choice->command ) == "FP3D_CHARACTER_ACTIONS" ) {
+            const auto gesture = show_context( {
+                { fp3d_ui::text( "Nod", "点头" ), fp3d_ui::text( "Play once without advancing the turn.", "播放一次，不推进回合。" ),
+                  ACTION_NULL, "FP3D_EMOTE_NOD" }
+            }, fp3d_ui::text( "Character Actions", "角色动作" ) );
+            if( gesture ) {
+                return gesture;
+            }
+            continue;
+        }
         if( !choice || choice->action != ACTION_ACTIONMENU || !fp3d_compositor::view_3d() ) {
             return choice;
         }
         const auto action = handle_action_menu( get_map() );
         if( action != ACTION_NULL ) {
-            return entry{ "行动", "", action, nullptr };
+            return entry{ fp3d_ui::text( "Action", "行动" ), "", action, nullptr };
         }
     }
 }
@@ -417,7 +432,8 @@ std::optional<entry> show( const std::array<entry, 8> &choices, const std::strin
     return show_context( std::vector<entry>( choices.begin(), choices.end() ), heading );
 }
 
-std::optional<entry> show_context( const std::vector<entry> &choices, const std::string &heading )
+std::optional<entry> show_context( const std::vector<entry> &choices, const std::string &heading,
+                                   int slots_per_page )
 {
     const bool has_action = std::any_of( choices.begin(), choices.end(), []( const entry &choice ) {
         return choice.visible && choice.enabled && ( choice.action != ACTION_NULL || choice.command );
@@ -440,7 +456,7 @@ std::optional<entry> show_context( const std::vector<entry> &choices, const std:
             g->invalidate_main_ui_adaptor();
         }
     } );
-    wheel menu( choices, heading, fp3d_modern_ui::scale_percent() );
+    wheel menu( choices, heading, fp3d_modern_ui::scale_percent(), slots_per_page );
     return menu.run();
 }
 

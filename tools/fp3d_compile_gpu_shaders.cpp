@@ -11,7 +11,6 @@
 #include <string>
 #include "../src/fp3d_gpu_textured.h"
 #include "../src/fp3d_gpu_sky.h"
-#include "../src/fp3d_gpu_halo.h"
 namespace {
 struct release_blob { void operator()(ID3DBlob *p) const { if(p) p->Release(); } };
 bool emit(FILE *out,const char *name,const char *source,const char *profile,
@@ -100,8 +99,6 @@ int main(int argc,char **argv) {
               shadow_caster) ||
         !emit(output.get(),"sky_vertex",fp3d_gpu::sky_vertex_hlsl,"vs_5_1") ||
         !emit(output.get(),"sky_fragment",fp3d_gpu::sky_fragment_hlsl,"ps_5_1") ||
-        !emit(output.get(),"halo_vertex",fp3d_gpu::halo_vertex_hlsl,"vs_5_1") ||
-        !emit(output.get(),"halo_fragment",fp3d_gpu::halo_fragment_hlsl,"ps_5_1") ||
         !emit(output.get(),"terrain_compute",compute.c_str(),"cs_5_1") ||
         !emit(output.get(),"occlusion_reduce",occlusion.c_str(),"cs_5_1",occlusion_reduce) ||
         !emit(output.get(),"occlusion_filter",occlusion.c_str(),"cs_5_1")) return 1;

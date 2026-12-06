@@ -10,6 +10,7 @@
 #include "fp3d_body_figure.h"
 #include "fp3d_main_menu_buttons.h"
 #include "fp3d_compositor.h"
+#include "fp3d_performance.h"
 #include "fp3d_regression.h"
 #include "fp3d_shaderpacks.h"
 #include "fp3d_input.h"
@@ -183,6 +184,49 @@ static void draw_iris_load_progress();
 
 static SDL_Window_Ptr window;
 static SDL_Renderer_Ptr renderer;
+#if defined(ENABLE_FP3D)
+static Uint64 last_display_start_ns = 0;
+static Uint64 last_display_complete_ns = 0;
+static std::optional<bool> requested_vsync;
+static bool actual_vsync = false;
+static fp3d_performance::frame_deadline world_frame_clock;
+static Uint64 refresh_query_ns = 0;
+static Uint64 display_refresh_millihz = 60'000;
+
+static Uint64 active_refresh_millihz( Uint64 now )
+{
+    if( !refresh_query_ns || now - refresh_query_ns >= 1'000'000'000 ) {
+        refresh_query_ns = now;
+        const SDL_DisplayID display = SDL_GetDisplayForWindow( window.get() );
+        const SDL_DisplayMode *mode = display ? SDL_GetCurrentDisplayMode( display ) : nullptr;
+        display_refresh_millihz = mode && std::isfinite( mode->refresh_rate ) &&
+                                   mode->refresh_rate >= 20.f && mode->refresh_rate <= 1000.f ?
+                                   static_cast<Uint64>( std::lround( mode->refresh_rate * 1'000.f ) ) :
+                                   60'000;
+    }
+    return display_refresh_millihz;
+}
+
+static void refresh_renderer_vsync()
+{
+    const bool enabled = get_option<bool>( "FP3D_VSYNC" );
+    if( requested_vsync == enabled ) {
+        return;
+    }
+    requested_vsync = enabled;
+    world_frame_clock = {};
+    actual_vsync = false;
+    const char *driver = renderer ? SDL_GetRendererName( renderer.get() ) : nullptr;
+    if( !driver || SDL_strcmp( driver, "software" ) == 0 ) {
+        return;
+    }
+    if( !SDL_SetRenderVSync( renderer.get(), enabled ? 1 : SDL_RENDERER_VSYNC_DISABLED ) ) {
+        SDL_LogWarn( SDL_LOG_CATEGORY_RENDER, "Could not set VSync: %s", SDL_GetError() );
+    }
+    int interval = 0;
+    actual_vsync = SDL_GetRenderVSync( renderer.get(), &interval ) && interval != 0;
+}
+#endif
 static SDL_PixelFormat format = SDL_PIXELFORMAT_UNKNOWN;
 static SDL_Texture_Ptr display_buffer;
 #if defined(ENABLE_FP3D)
@@ -498,7 +542,16 @@ static void WinCreate()
                           "SDL3 GPU renderer initialization failed" );
         }
         if( renderer ) {
+#if defined(ENABLE_FP3D)
+            requested_vsync.reset();
+            last_display_start_ns = 0;
+            last_display_complete_ns = 0;
+            refresh_query_ns = 0;
+            world_frame_clock = {};
+            refresh_renderer_vsync();
+#else
             SDL_SetRenderVSync( renderer.get(), 1 );
+#endif
             set_default_texture_filter( renderer.get() );
         }
         if( printErrorIf( !renderer,
@@ -707,13 +760,47 @@ SDL_Texture_Ptr copy_2d_display_buffer()
 
 void refresh_display()
 {
-    needupdate = false;
-    lastupdate = SDL_GetTicks();
-
     if( test_mode ) {
+        needupdate = false;
+        lastupdate = SDL_GetTicks();
         return;
     }
 
+#if defined(ENABLE_FP3D)
+    refresh_renderer_vsync();
+    const int fps_limit = get_option<int>( "FP3D_FPS_LIMIT" );
+    const Uint64 now_ns = SDL_GetTicksNS();
+    if( fp3d_compositor::world_presentation_paced() ) {
+        const Uint64 period = fp3d_performance::world_frame_period_ns(
+                                  fps_limit, active_refresh_millihz( now_ns ), actual_vsync );
+        if( !world_frame_clock.admit( now_ns, period ) ) {
+            // Both native redraw and the input pump use this same deadline.
+            // Leave the newest redraw pending; never sleep in a player turn.
+            needupdate = true;
+            return;
+        }
+        if( fp3d_compositor::consume_world_turn_redraw() && g ) {
+            // Materialize once, only on an admitted frame. Any ordinary game
+            // redraw that already published the scene satisfied the request.
+            fp3d_regression::turn_probe capture( "world_turn_redraw_capture" );
+            g->invalidate_main_ui_adaptor();
+            ui_manager::redraw_invalidated();
+        }
+    } else {
+        world_frame_clock = {};
+        if( fps_limit > 0 && last_display_start_ns ) {
+            const Uint64 period = fp3d_performance::frame_period_ns( fps_limit );
+            const Uint64 elapsed = now_ns - last_display_start_ns;
+            if( elapsed < period ) {
+                // A menu may wait for input immediately after this redraw.
+                SDL_DelayPrecise( period - elapsed );
+            }
+        }
+    }
+    last_display_start_ns = SDL_GetTicksNS();
+#endif
+    needupdate = false;
+    lastupdate = SDL_GetTicks();
 #if defined(ENABLE_FP3D)
     fp3d_regression::turn_probe display_probe( "display_prepare" );
 #endif
@@ -825,20 +912,61 @@ void refresh_display()
                                   << ", path=" << gpu_capture;
     }
 #endif
-    const bool presented = SDL_RenderPresent( renderer.get() );
 #if defined(ENABLE_FP3D)
+    const bool presented = [&] {
+        fp3d_regression::turn_probe swapchain( "display_swapchain" );
+        return SDL_RenderPresent( renderer.get() );
+    }();
+    if( presented ) {
+        last_display_complete_ns = SDL_GetTicksNS();
+    }
     fp3d_compositor::gpu_world_qa_after_present( presented );
     display_probe.stage( "display_finish" );
     fp3d_regression::presented( renderer.get() );
+#else
+    SDL_RenderPresent( renderer.get() );
 #endif
     SetRenderTarget( renderer, display_buffer );
 }
+
+#if defined(ENABLE_FP3D)
+bool fp3d_compositor::request_world_turn_present()
+{
+    if( !queue_world_turn_redraw() ) {
+        return false;
+    }
+    needupdate = true;
+    const Uint64 now_ns = SDL_GetTicksNS();
+    // A slow previous frame must not immediately trigger a second
+    // off-cycle capture simply because its start is a long time ago.
+    const Uint64 last_frame = std::max( last_display_complete_ns, last_display_start_ns );
+    if( fp3d_performance::turn_redraw_due( now_ns, last_frame,
+                                         get_option<int>( "FP3D_FPS_LIMIT" ),
+                                         active_refresh_millihz( now_ns ), actual_vsync ) ) {
+        refresh_display();
+    } else {
+        fp3d_regression::stage_sample( "world_turn_redraw_coalesced", 0 );
+    }
+    return true;
+}
+#endif
 
 // only update if the set interval has elapsed
 static void try_sdl_update()
 {
     uint32_t now = SDL_GetTicks();
-    if( now - lastupdate >= interval ) {
+#if defined(ENABLE_FP3D)
+    if( fp3d_compositor::world_presentation_paced() ) {
+        refresh_display();
+        return;
+    }
+    const int fps_limit = get_option<int>( "FP3D_FPS_LIMIT" );
+    const uint32_t base_interval = fps_limit > 0 ? ( 1000 + fps_limit - 1 ) / fps_limit : interval;
+    const uint32_t effective_interval = fp3d_compositor::presentation_interval( base_interval );
+#else
+    const uint32_t effective_interval = interval;
+#endif
+    if( now - lastupdate >= effective_interval ) {
         refresh_display();
     } else {
         needupdate = true;
@@ -4010,7 +4138,7 @@ void StopTextInput()
 #if defined(ENABLE_FP3D)
 static bool fp3d_preferred_text_input = true;
 #endif
-static void CheckMessages()
+static void CheckMessages( bool defer_panel_present = false )
 {
     service_audio();
 #if defined(ENABLE_FP3D)
@@ -4419,6 +4547,19 @@ static void CheckMessages()
         }
 #endif
         imclient->process_input( &ev );
+#if defined(ENABLE_FP3D)
+        if( fp3d_compositor::panel_input_active() ) {
+            const bool button_edge = ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN ||
+                                     ev.type == SDL_EVENT_MOUSE_BUTTON_UP;
+            if( button_edge || ev.type == SDL_EVENT_MOUSE_WHEEL ||
+                ( ev.type == SDL_EVENT_MOUSE_MOTION && ev.motion.state ) ) {
+                fp3d_compositor::panel_pointer_input();
+            }
+            // Give ImGui a frame for each click edge instead of adding more
+            // later motion and clicks to its trickled input queue.
+            modern_single_press = modern_single_press || button_edge;
+        }
+#endif
         switch( ev.type ) {
 #if defined(__ANDROID__)
             // SDL will send a focus lost event whenever the app loses focus (eg. lock screen, switch app focus etc.)
@@ -5042,7 +5183,7 @@ static void CheckMessages()
     fp3d_regression::tick();
     needupdate = fp3d_compositor::tick() || needupdate;
 #endif
-    if( needupdate ) {
+    if( needupdate && !defer_panel_present ) {
         try_sdl_update();
     }
     if( quit ) {
@@ -5483,7 +5624,15 @@ input_event input_manager::get_input_event( const keyboard_mode preferred_keyboa
     // move events.
     wnoutrefresh( catacurses::stdscr );
 
-    if( needupdate ) {
+    const bool panel_frame =
+#if defined(ENABLE_FP3D)
+        fp3d_compositor::panel_input_active() && ui_adaptor::has_imgui();
+#else
+        false;
+#endif
+    // Present the newly drawn panel once, then let the next frame consume
+    // the polled events instead of presenting the old overlay a second time.
+    if( needupdate || panel_frame ) {
         refresh_display();
     } else if( ui_adaptor::has_imgui() ) {
         try_sdl_update();
@@ -5491,7 +5640,7 @@ input_event input_manager::get_input_event( const keyboard_mode preferred_keyboa
 
     if( inputdelay < 0 ) {
         do {
-            CheckMessages();
+            CheckMessages( panel_frame );
             if( last_input.type != input_event_t::error ) {
                 break;
             }
@@ -5502,7 +5651,7 @@ input_event input_manager::get_input_event( const keyboard_mode preferred_keyboa
         uint32_t endtime = 0;
         bool timedout = false;
         do {
-            CheckMessages();
+            CheckMessages( panel_frame );
             endtime = SDL_GetTicks();
             if( last_input.type != input_event_t::error ) {
                 break;
@@ -5514,7 +5663,7 @@ input_event input_manager::get_input_event( const keyboard_mode preferred_keyboa
             }
         } while( !timedout );
     } else {
-        CheckMessages();
+        CheckMessages( panel_frame );
     }
 
     MousePositionPixels( &last_input.mouse_pos.x, &last_input.mouse_pos.y );

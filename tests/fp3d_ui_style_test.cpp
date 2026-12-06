@@ -4,6 +4,7 @@
 #if defined(TILES) && defined(ENABLE_FP3D)
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <vector>
 #include "cata_catch.h"
 #include "cata_scope_helpers.h"
@@ -12,10 +13,15 @@
 #include "overmap.h"
 #include "overmapbuffer.h"
 #include "fp3d_snapshot.h"
+#include "fp3d_iris_pack.h"
 #include "fp3d_shaderpacks.h"
 #include "fp3d_materials.h"
 #include "fp3d_survival_style.h"
+#include "fp3d_ui_language.h"
+#include "fp3d_map.h"
+#include "fp3d_survival_transparency.h"
 #include "options_helpers.h"
+#include "path_info.h"
 #include "sdl_wrappers.h"
 #include "sdl_geometry.h"
 #include "avatar.h"
@@ -30,6 +36,7 @@
 #include "imgui/imgui_impl_sdlrenderer3.h"
 #include "map.h"
 #include "map_helpers.h"
+#include "panels.h"
 #include "player_helpers.h"
 #include "rng.h"
 #include "sdltiles.h"
@@ -40,6 +47,23 @@
 #include "item.h"
 #include "trade_ui.h"
 #include <cmath>
+
+TEST_CASE( "survival_weight_progress_clamps_and_warns", "[fp3d][survival_weight]" )
+{
+    using namespace fp3d_survival_style;
+    CHECK( carried_weight( 0, 57 ).fill == 0.f );
+    CHECK( carried_weight( 14.3, 57 ).fill == Approx( 14.3 / 57 ) );
+    CHECK( carried_weight( 14.3, 57 ).tint == normal );
+    CHECK( carried_weight( 79, 100 ).tint == normal );
+    CHECK( carried_weight( 80, 100 ).tint == warning );
+    CHECK( carried_weight( 100, 100 ).tint == warning );
+    CHECK( carried_weight( 101, 100 ).fill == 1.f );
+    CHECK( carried_weight( 101, 100 ).tint == danger );
+    CHECK( carried_weight( 0, 0 ).fill == 0.f );
+    CHECK( carried_weight( 0, 0 ).tint == muted );
+    CHECK( carried_weight( 1, 0 ).fill == 1.f );
+    CHECK( carried_weight( 1, 0 ).tint == danger );
+}
 
 TEST_CASE( "survival_map_uses_native_overmap_tiles_without_changing_renderer_or_world",
            "[.survival_map_render]" )
@@ -303,6 +327,76 @@ TEST_CASE( "fp3d_shader_list_rescan_finds_added_pack_without_selecting_it",
     CHECK( fp3d_shaderpacks::selected() == selected );
 }
 
+
+TEST_CASE( "The Q wheel never lightens the world behind it", "[.][fp3d][wheel_exposure]" )
+{
+    override_option view_mode( "FP3D_VIEW", "2d" );
+    override_option control_mode( "FP3D_CONTROLS", "classic" );
+    REQUIRE( SDL_InitSubSystem( SDL_INIT_VIDEO ) );
+    on_out_of_scope quit_video( []() { SDL_QuitSubSystem( SDL_INIT_VIDEO ); } );
+    SDL_SetHintWithPriority( SDL_HINT_GPU_DRIVER, "direct3d12", SDL_HINT_OVERRIDE );
+    SDL_Window_Ptr window( SDL_CreateWindow( "Q wheel exposure regression", 1280, 720, SDL_WINDOW_HIDDEN ) );
+    REQUIRE( window );
+    SDL_Renderer_Ptr renderer( SDL_CreateRenderer( window.get(), "gpu" ) );
+    REQUIRE( renderer );
+    fp3d_compositor::attach( renderer.get(), window.get() );
+    on_out_of_scope release_compositor( []() { fp3d_compositor::release(); } );
+    fp3d_compositor::set_input_context( "DEFAULTMODE" );
+    fp3d_compositor::cycle_mode();
+    REQUIRE( fp3d_compositor::controls() == fp3d_input::mode::modern_2d );
+    CHECK_FALSE( fp3d_compositor::needs_separate_ui_overlay() );
+    fp3d_compositor::set_viewport( 0, 0, 1280, 720, 1280, 720 );
+    fp3d_compositor::set_input_context( "FP3D_WHEEL" );
+    CHECK( fp3d_compositor::modern_2d_overlay_open() );
+    CHECK( fp3d_compositor::needs_separate_ui_overlay() );
+
+    ImGui::CreateContext();
+    on_out_of_scope destroy_context( []() { ImGui::DestroyContext(); } );
+    REQUIRE( ImGui_ImplSDL3_InitForSDLRenderer( window.get(), renderer.get() ) );
+    on_out_of_scope shutdown_platform( []() { ImGui_ImplSDL3_Shutdown(); } );
+    REQUIRE( ImGui_ImplSDLRenderer3_Init( renderer.get() ) );
+    on_out_of_scope shutdown_renderer( []() { ImGui_ImplSDLRenderer3_Shutdown(); } );
+    ImGui::GetIO().IniFilename = nullptr;
+    ImFontConfig font;
+    font.SizePixels = 18;
+    REQUIRE( ImGui::GetIO().Fonts->AddFontDefault( &font ) );
+    auto wheel = fp3d_quick_menu::create();
+    const auto draw_menu = [&]( Uint8 gray ) {
+        REQUIRE( SDL_SetRenderDrawColor( renderer.get(), gray, gray, gray, 255 ) );
+        REQUIRE( SDL_RenderClear( renderer.get() ) );
+        ImGui_ImplSDLRenderer3_NewFrame();
+        ImGui_ImplSDL3_NewFrame();
+        ImGui::NewFrame();
+        wheel->draw();
+        ImGui::Render();
+        ImGui_ImplSDLRenderer3_RenderDrawData( ImGui::GetDrawData(), renderer.get() );
+    };
+    const auto check_scrim = [&]( Uint8 gray, int expected ) {
+        draw_menu( gray );
+        const SDL_Rect corner{ 12, 12, 1, 1 };
+        const SDL_Surface_Ptr pixel( SDL_RenderReadPixels( renderer.get(), &corner ) );
+        REQUIRE( pixel );
+        Uint8 r, g, b, a;
+        REQUIRE( SDL_ReadSurfacePixel( pixel.get(), 0, 0, &r, &g, &b, &a ) );
+        CHECK( r == Approx( expected ).margin( 2 ) );
+        CHECK( g == Approx( expected ).margin( 2 ) );
+        CHECK( b == Approx( expected ).margin( 2 ) );
+    };
+    check_scrim( 0, 0 );
+    check_scrim( 220, 149 );
+    check_scrim( 0, 0 );
+    for( int frame = 0; frame < 3; ++frame ) {
+        ImGui::GetIO().AddMousePosEvent( 640, 220 );
+        draw_menu( 0 );
+    }
+    ImGui::GetIO().AddMouseButtonEvent( 0, true );
+    draw_menu( 0 );
+    CHECK_FALSE( wheel->get_is_open() );
+    CHECK( wheel->get_button_action() == action_ident( ACTION_THROW ) );
+    fp3d_compositor::set_input_context( "DEFAULTMODE" );
+    CHECK_FALSE( fp3d_compositor::needs_separate_ui_overlay() );
+}
+
 TEST_CASE( "modern_2d_survival_panel_renders_without_a_3d_scene", "[.modern_2d_panel]" )
 {
     override_option view_mode( "FP3D_VIEW", "2d" );
@@ -341,6 +435,7 @@ TEST_CASE( "modern_2d_survival_panel_renders_without_a_3d_scene", "[.modern_2d_p
     map &here = get_map();
     color_loader<SDL_Color>().load( windowsPalette );
     init_colors();
+    panel_manager::get_manager().init();
     ImGui::CreateContext();
     REQUIRE( ImGui_ImplSDL3_InitForSDLRenderer( window.get(), renderer.get() ) );
     REQUIRE( ImGui_ImplSDLRenderer3_Init( renderer.get() ) );
@@ -352,15 +447,26 @@ TEST_CASE( "modern_2d_survival_panel_renders_without_a_3d_scene", "[.modern_2d_p
     ImGui::GetIO().IniFilename = nullptr;
     REQUIRE( ImGui::GetIO().Fonts->AddFontFromFileTTF( "data/font/unifont.ttf", 18, nullptr,
              ImGui::GetIO().Fonts->GetGlyphRangesChineseFull() ) );
+    CHECK_FALSE( fp3d_compositor::needs_separate_ui_overlay() );
     fp3d_compositor::set_input_context( "FP3D_PANEL" );
+    CHECK( fp3d_compositor::needs_separate_ui_overlay() );
     const auto time = calendar::turn;
     const int moves = you.get_moves();
     const auto position = you.pos_abs();
     const auto random = rng_get_engine();
+    using namespace fp3d_survival_transparency;
+    CHECK( window_opacity( minimum ) == Approx( 1.f ) );
+    CHECK( window_opacity( default_value ) == Approx( .65f ) );
+    CHECK( window_opacity( maximum ) == Approx( .25f ) );
+    CHECK( child_opacity( default_value ) < window_opacity( default_value ) );
+    CHECK( window_opacity( maximum + 1 ) == window_opacity( maximum ) );
     for( int page = 0; page < 9; ++page ) {
         CAPTURE( page );
         auto panel = fp3d_modern_ui::create( you, here, 100, false, page );
         for( int frame = 0; frame < 3; ++frame ) {
+            const int transparency = page == 0 ? ( frame == 0 ? minimum : maximum ) : default_value;
+            override_option panel_background_option( option, std::to_string( transparency ) );
+            CHECK( get_option<int>( option ) == transparency );
             REQUIRE( SDL_SetRenderDrawColor( renderer.get(), 18, 22, 18, 255 ) );
             REQUIRE( SDL_RenderClear( renderer.get() ) );
             ImGui_ImplSDLRenderer3_NewFrame();
@@ -368,7 +474,35 @@ TEST_CASE( "modern_2d_survival_panel_renders_without_a_3d_scene", "[.modern_2d_p
             ImGui::NewFrame();
             panel->draw();
             ImGui::Render();
-            REQUIRE( ImGui::GetDrawData()->TotalVtxCount > 0 );
+            const ImDrawData *draw_data = ImGui::GetDrawData();
+            REQUIRE( draw_data->TotalVtxCount > 0 );
+            const ImU32 expected_alpha = static_cast<ImU32>( window_opacity( transparency ) *
+                                         255.f + .5f ) << IM_COL32_A_SHIFT;
+            const ImU32 expected_background = ( fp3d_survival_style::background & ~IM_COL32_A_MASK ) |
+                                             expected_alpha;
+            const ImU32 expected_outline =
+                ( fp3d_survival_style::accent & ~IM_COL32_A_MASK ) |
+                ( 184u << IM_COL32_A_SHIFT );
+            bool found_background = false;
+            bool found_outline = false;
+            bool found_surface = false;
+            const int surface_alpha = static_cast<int>( child_opacity( transparency ) * 255.f );
+            for( const ImDrawList *list : draw_data->CmdLists ) {
+                for( const ImDrawVert &vertex : list->VtxBuffer ) {
+                    found_background |= vertex.col == expected_background;
+                    found_outline |= vertex.col == expected_outline;
+                    found_surface |=
+                        ( vertex.col & ~IM_COL32_A_MASK ) ==
+                        ( fp3d_survival_style::item & ~IM_COL32_A_MASK ) &&
+                        std::abs( static_cast<int>( vertex.col >> IM_COL32_A_SHIFT ) -
+                                  surface_alpha ) <= 1;
+                }
+            }
+            CHECK( found_background );
+            CHECK( found_outline );
+            if( page == 0 ) {
+                CHECK( found_surface );
+            }
             ImGui_ImplSDLRenderer3_RenderDrawData( ImGui::GetDrawData(), renderer.get() );
             if( frame == 2 ) {
                 if( const char *directory = std::getenv( "CDDA_2D_PANEL_QA_DIR" ) ) {
@@ -391,6 +525,315 @@ TEST_CASE( "modern_2d_survival_panel_renders_without_a_3d_scene", "[.modern_2d_p
         CHECK( you.pos_abs() == position );
         CHECK( rng_get_engine() == random );
     }
+#if defined(LOCALIZE)
+    SECTION( "survival menu follows the current language" ) {
+        const auto previous = TranslationManager::GetInstance().GetCurrentLanguage();
+        on_out_of_scope restore_language( [&]() { set_language( previous ); } );
+        for( const bool chinese : { false, true, false } ) {
+            set_language( chinese ? "zh_CN" : "en" );
+            CHECK( fp3d_ui::uses_chinese() == chinese );
+            CHECK( std::string( fp3d_map::marker_color_name( 0 ) ) == ( chinese ? "金色" : "Gold" ) );
+            for( const int page : { 0, 8 } ) {
+                auto panel = fp3d_modern_ui::create( you, here, 100, false, page );
+                std::string log;
+                for( int frame = 0; frame < 2; ++frame ) {
+                    ImGui_ImplSDLRenderer3_NewFrame();
+                    ImGui_ImplSDL3_NewFrame();
+                    ImGui::NewFrame();
+                    ImGui::LogToBuffer();
+                    panel->draw();
+                    log.assign( GImGui->LogBuffer.c_str() );
+                    ImGui::LogFinish();
+                    ImGui::Render();
+                }
+                if( page == 0 ) {
+                    CHECK( log.find( chinese ? "人物装备" : "Character Equipment" ) != std::string::npos );
+                    CHECK( log.find( chinese ? "Nearby Items" : "附近物品" ) == std::string::npos );
+                } else {
+                    CHECK( log.find( chinese ? "原版右侧栏信息" : "Classic Sidebar Information" ) != std::string::npos );
+                    CHECK( log.find( chinese ? "Hotbar" : "快捷栏" ) == std::string::npos );
+                }
+            }
+        }
+    }
+#endif
+    SECTION( "F7 render toggle preserves controls and camera" ) {
+        override_option original_view( "FP3D_VIEW", "2d" );
+        override_option options_keys( "FP3D_CONTROLS", "classic" );
+        for( const bool modern : { false, true } ) {
+            for( const std::string style : { "classic", "hud", "auto" } ) {
+                override_option option_style( "FP3D_UI_STYLE", style );
+                fp3d_compositor::apply_modes( true, modern );
+                REQUIRE( fp3d_compositor::view_3d() );
+                fp3d_compositor::set_camera_mode( fp3d_camera::view_mode::third_person );
+                REQUIRE( fp3d_compositor::toggle_render_mode() );
+                CHECK_FALSE( fp3d_compositor::view_3d() );
+                CHECK( fp3d_compositor::preferred_camera() == fp3d_camera::view_mode::third_person );
+                CHECK( fp3d_compositor::controls() == ( modern ? fp3d_input::mode::modern_2d :
+                                                       fp3d_input::mode::original_2d ) );
+                CHECK( fp3d_compositor::uses_hud() == ( style == "hud" ) );
+                REQUIRE( fp3d_compositor::toggle_render_mode() );
+                CHECK( fp3d_compositor::view_3d() );
+                CHECK( fp3d_compositor::preferred_camera() == fp3d_camera::view_mode::third_person );
+                CHECK( fp3d_compositor::controls() == ( modern ? fp3d_input::mode::first_person_3d :
+                                                       fp3d_input::mode::original_2d ) );
+                CHECK( fp3d_compositor::uses_hud() == ( style != "classic" ) );
+                CHECK( get_option<std::string>( "FP3D_VIEW" ) == "2d" );
+                CHECK( get_option<std::string>( "FP3D_CONTROLS" ) == "classic" );
+                CHECK( get_option<std::string>( "FP3D_UI_STYLE" ) == style );
+            }
+        }
+        CHECK( calendar::turn == time );
+    }
+    SECTION( "survival menu transparency" ) {
+        CHECK_FALSE( fp3d_compositor::view_3d() );
+        CHECK( fp3d_compositor::needs_separate_ui_overlay() );
+    }
+    SECTION( "quick pickup shares survival menu transparency" ) {
+        const tripoint_bub_ms target = you.pos_bub( here );
+        here.add_item_or_charges( target, item( itype_id( "bottle_plastic" ) ) );
+        for( const bool view_3d : { false, true } ) {
+            fp3d_compositor::apply_modes( view_3d, true );
+            CHECK( fp3d_compositor::view_3d() == view_3d );
+            for( const bool nearby : { false, true } ) {
+                const auto pickup_target = nearby ? std::nullopt :
+                                           std::optional<tripoint_abs_ms>( here.get_abs( target ) );
+                auto pickup = fp3d_modern_ui::create( you, here, 100, nearby, 0, {}, pickup_target );
+                REQUIRE( pickup );
+                for( const int transparency : { minimum, default_value, maximum } ) {
+                    CAPTURE( view_3d, nearby, transparency );
+                    override_option background( option, std::to_string( transparency ) );
+                    ImGui_ImplSDLRenderer3_NewFrame();
+                    ImGui_ImplSDL3_NewFrame();
+                    ImGui::NewFrame();
+                    pickup->draw();
+                    ImGui::Render();
+                    const auto tint = []( ImU32 rgb, float alpha ) {
+                        return ( rgb & ~IM_COL32_A_MASK ) |
+                               ( static_cast<ImU32>( alpha * 255.f + .5f ) << IM_COL32_A_SHIFT );
+                    };
+                    const ImU32 root = tint( fp3d_survival_style::background,
+                                             window_opacity( transparency ) );
+                    const ImU32 child = tint( fp3d_survival_style::panel,
+                                              child_opacity( transparency ) );
+                    const ImU32 surface = tint( fp3d_survival_style::item,
+                                                child_opacity( transparency ) );
+                    bool found_root = false;
+                    bool found_child = false;
+                    bool found_surface = false;
+                    bool found_opaque_heading = false;
+                    for( const ImDrawList *list : ImGui::GetDrawData()->CmdLists ) {
+                        for( const ImDrawVert &vertex : list->VtxBuffer ) {
+                            found_root |= vertex.col == root;
+                            found_child |= vertex.col == child;
+                            found_surface |= vertex.col == surface;
+                            found_opaque_heading |= vertex.col == fp3d_survival_style::heading;
+                        }
+                    }
+                    CHECK( found_root );
+                    CHECK( found_child );
+                    CHECK( found_surface );
+                    CHECK( found_opaque_heading );
+                }
+            }
+        }
+        fp3d_compositor::apply_modes( false, true );
+    }
+    SECTION( "survival click responds on the release frame" ) {
+        auto panel = fp3d_modern_ui::create( you, here, 100, false, 0 );
+        const auto draw = [&]() {
+            ImGui_ImplSDLRenderer3_NewFrame();
+            ImGui_ImplSDL3_NewFrame();
+            ImGui::NewFrame();
+            panel->draw();
+            ImGui::Render();
+        };
+        const auto pointer = [&]( ImVec2 pos, int button = -1 ) {
+            SDL_Event event{};
+            event.type = SDL_EVENT_MOUSE_MOTION;
+            event.motion.windowID = SDL_GetWindowID( window.get() );
+            event.motion.x = pos.x;
+            event.motion.y = pos.y;
+            ImGui_ImplSDL3_ProcessEvent( &event );
+            if( button >= 0 ) {
+                event = {};
+                event.type = button ? SDL_EVENT_MOUSE_BUTTON_DOWN : SDL_EVENT_MOUSE_BUTTON_UP;
+                event.button.windowID = SDL_GetWindowID( window.get() );
+                event.button.button = SDL_BUTTON_LEFT;
+                event.button.x = pos.x;
+                event.button.y = pos.y;
+                ImGui_ImplSDL3_ProcessEvent( &event );
+            }
+            draw();
+        };
+        draw();
+        draw();
+        ImGuiWindow *root = nullptr;
+        ImGuiWindow *gear = nullptr;
+        for( ImGuiWindow *candidate : GImGui->Windows ) {
+            if( candidate->Active && std::string( candidate->Name ).find( fp3d_ui::text( "/Equipment_", "/装备_" ) ) !=
+                std::string::npos ) {
+                gear = candidate;
+                root = candidate->ParentWindow;
+            }
+        }
+        REQUIRE( gear );
+        REQUIRE( root );
+        const float label_width = ImGui::CalcTextSize( fp3d_ui::text( "   Inventory", "   背包" ) ).x + 13.f;
+        const ImVec2 character_tab( root->DC.CursorStartPos.x + label_width + 30.f,
+                                   root->Pos.y + 61.f );
+        pointer( character_tab );
+        pointer( character_tab, 1 );
+        pointer( character_tab, 0 );
+        CHECK( std::any_of( GImGui->Windows.begin(), GImGui->Windows.end(), []( const auto *candidate ) {
+            return candidate->Active && std::string( candidate->Name ).find( fp3d_ui::text( "/Character Profile_", "/人物档案_" ) ) !=
+                   std::string::npos;
+        } ) );
+        const ImVec2 close( root->Pos.x + root->Size.x - 29.f,
+                            root->DC.CursorStartPos.y + 10.f );
+        pointer( close );
+        pointer( close, 1 );
+        CHECK( panel->get_is_open() );
+        pointer( close, 0 );
+        CHECK_FALSE( panel->get_is_open() );
+        CHECK( calendar::turn == time );
+        CHECK( you.get_moves() == moves );
+    }
+    SECTION( "game settings toggles third-person avatar fade" ) {
+        constexpr const char *fade_option = "FP3D_THIRD_PERSON_AVATAR_FADE";
+        override_option initial_fade( fade_option, "true" );
+        CHECK( get_option<bool>( fade_option ) );
+        int view = 1;
+        int keys = 1;
+        int style = 1;
+        auto settings = fp3d_input::create_mode_settings( view, keys, style );
+        const auto draw = [&]() {
+            ImGui_ImplSDLRenderer3_NewFrame();
+            ImGui_ImplSDL3_NewFrame();
+            ImGui::NewFrame();
+            settings->draw();
+            ImGui::Render();
+        };
+        const auto window_with = []( std::string_view name ) -> ImGuiWindow * {
+            for( auto *window : GImGui->Windows ) {
+                if( window->WasActive && std::string_view( window->Name ).find( name ) !=
+                    std::string_view::npos ) {
+                    return window;
+                }
+            }
+            return nullptr;
+        };
+        draw();
+        draw();
+        auto *navigation = window_with( "/##mode_navigation" );
+        REQUIRE( navigation );
+        ImGui::ActivateItemByID( navigation->GetID( fp3d_ui::text( "     Game Settings", "     游戏设置" ) ) );
+        draw();
+        draw();
+        auto *body = window_with( "/##mode_content" );
+        REQUIRE( body );
+        const auto fade = body->GetID( fp3d_ui::text( "Fade Player Near the Third-Person Camera", "第三人称镜头靠近时人物虚化" ) );
+        ImGui::ActivateItemByID( fade );
+        draw();
+        CHECK_FALSE( get_option<bool>( fade_option ) );
+        draw();
+        ImGui::ActivateItemByID( fade );
+        draw();
+        CHECK( get_option<bool>( fade_option ) );
+        CHECK( calendar::turn == time );
+    }
+    SECTION( "settings footer persists pending shader options" ) {
+        namespace fs = std::filesystem;
+        const std::string saved_pack = fp3d_shaderpacks::selected();
+        const std::string id = "shader-footer-test-" + std::to_string( SDL_GetTicksNS() );
+        const auto pack = fs::u8path( fp3d_shaderpacks::directory() ) / id;
+        const auto file = fs::u8path( PATH_INFO::user_dir() ) / "iris-options" / ( id + ".json" );
+        REQUIRE( fs::create_directories( pack / "shaders" ) );
+        on_out_of_scope restore_pack( [&]() {
+            fp3d_shaderpacks::choose( saved_pack );
+            fp3d_shaderpacks::stop_iris_compilation();
+            std::error_code ignored;
+            fs::remove( file, ignored );
+            fs::remove_all( pack, ignored );
+        } );
+        {
+            std::ofstream properties( pack / "shaders" / "shaders.properties" );
+            REQUIRE( properties );
+            properties << "screen = TINT <profile>\nprofile.medium = QUALITY=2\n";
+            std::ofstream fragment( pack / "shaders" / "final.fsh" );
+            REQUIRE( fragment );
+            fragment << "#version 330 compatibility\n//#define TINT\n#define QUALITY 1 // [1 2]\n"
+                     "#ifdef TINT\nconst float rgb = 1.0;\n#else\nconst float rgb = 0.0;\n#endif\n"
+                     "void main(){ gl_FragColor = vec4(rgb * float(QUALITY)); }\n";
+        }
+        REQUIRE( fp3d_shaderpacks::choose( id ) );
+        using fp3d_iris::shader_configuration;
+        const shader_configuration medium{ "medium", {} };
+        const shader_configuration edited{ "medium", { { "TINT", "true" } } };
+        REQUIRE( fp3d_shaderpacks::apply_iris_configuration( medium ) );
+        const auto find_window = []( std::string_view name ) -> ImGuiWindow * {
+            for( auto *window : GImGui->Windows ) {
+                if( window->WasActive && std::string_view( window->Name ).find( name ) !=
+                    std::string_view::npos ) {
+                    return window;
+                }
+            }
+            return nullptr;
+        };
+        for( const bool apply : { false, true } ) {
+            CAPTURE( apply );
+            int view = 1;
+            int keys = 1;
+            int style = 1;
+            auto settings = fp3d_input::create_mode_settings( view, keys, style );
+            const auto draw = [&]() {
+                ImGui_ImplSDLRenderer3_NewFrame();
+                ImGui_ImplSDL3_NewFrame();
+                ImGui::NewFrame();
+                settings->draw();
+                ImGui::Render();
+            };
+            draw();
+            draw();
+            auto *navigation = find_window( "/##mode_navigation" );
+            REQUIRE( navigation );
+            REQUIRE( navigation->ParentWindow );
+            ImGui::ActivateItemByID( navigation->GetID( fp3d_ui::text( "     Shaders", "     光影设置" ) ) );
+            draw();
+            draw();
+            auto *body = find_window( "/##mode_content" );
+            REQUIRE( body );
+            // The first root-table item is the TINT checkbox. Recreate its
+            // screen, table and option ID stack to activate the real widget.
+            const ImGuiID root = body->GetID( "" );
+            const ImGuiID table = ImHashStr( "##iris_settings", 0, root );
+            const int index = 0;
+            const ImGuiID option = ImHashData( &index, sizeof( index ), table );
+            ImGui::ActivateItemByID( ImHashStr( "###option", 0, option ) );
+            draw();
+            CHECK( fp3d_shaderpacks::selected_iris_pack().source->configuration == medium );
+            ImGui::ActivateItemByID( navigation->GetID( fp3d_ui::text( "     Display Mode", "     画面模式" ) ) );
+            draw();
+            draw();
+            const char *action = apply ? fp3d_ui::text( "Apply Settings", "应用设置" ) :
+                                 fp3d_ui::text( "Cancel", "取消" );
+            ImGui::ActivateItemByID( navigation->ParentWindow->GetID( action ) );
+            draw();
+            CHECK_FALSE( settings->get_is_open() );
+            REQUIRE( fs::is_regular_file( file ) );
+            fp3d_shaderpacks::request_reload();
+            CHECK( fp3d_shaderpacks::selected_iris_pack().source->configuration ==
+                   ( apply ? edited : medium ) );
+        }
+    }
+    bool test_other_menus = false;
+    SECTION( "existing menus and settings controls" ) {
+        test_other_menus = true;
+    }
+    if( !test_other_menus ) {
+        return;
+    }
+
     // Exercise the production cursor menu and Q wheel without any 3D snapshot.
     fp3d_compositor::set_viewport( 0, 0, 1280, 720, 1280, 720 );
     fp3d_compositor::set_input_context( "MODERN_2D_CONTEXT" );
@@ -429,7 +872,7 @@ TEST_CASE( "modern_2d_survival_panel_renders_without_a_3d_scene", "[.modern_2d_p
     ImGuiWindow *settings_window = nullptr;
     for( auto *candidate : GImGui->Windows ) {
         if( candidate->WasActive && !( candidate->Flags & ImGuiWindowFlags_ChildWindow ) &&
-            std::string( candidate->Name ).find( "模式设置##" ) == 0 ) {
+            std::string( candidate->Name ).find( fp3d_ui::text( "Mode Settings##", "模式设置##" ) ) == 0 ) {
             settings_window = candidate;
         }
     }
@@ -975,8 +1418,10 @@ TEST_CASE( "modern_2d_survival_panel_renders_without_a_3d_scene", "[.modern_2d_p
     mouse_frame( second_item, true );
     mouse_frame( second_item, false );
     size_t highlights = 0;
+    const ImU32 pickup_selection = ImGui::GetColorU32( fp3d_survival_style::selected,
+                                   child_opacity( get_option<int>( option ) ) );
     for( const auto &vertex : pickup_list->DrawList->VtxBuffer ) {
-        highlights += vertex.col == fp3d_survival_style::selected;
+        highlights += vertex.col == pickup_selection;
     }
     CHECK( highlights >= 24 );
     save_menu( "pickup-box-selection.png" );

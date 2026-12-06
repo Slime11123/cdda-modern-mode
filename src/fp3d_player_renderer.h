@@ -19,11 +19,16 @@ namespace fp3d_player_model
 struct player_frame_stamp {
     std::uint64_t instance = 0;
     std::uint64_t poses = 0;
+    std::uint64_t iris_geometry_builds = 0;
+    std::uint64_t iris_geometry_reuses = 0;
+    std::uint32_t full_triangles = 0;
+    std::uint32_t view_triangles = 0;
 };
 
 struct player_display {
     float scale = 1.f;
     bool outline = true;
+    float pixels_per_meter = 0.f;
 };
 
 enum class avatar_hand { left, right };
@@ -43,6 +48,10 @@ struct iris_draw {
     SDL_GPUTextureSamplerBinding normal;
     SDL_GPUTextureSamplerBinding specular;
     float cutoff;
+    Uint32 distant_first_index;
+    Uint32 distant_count;
+    bool distant_color = false;
+    std::array<float, 3> anchor{};
 };
 
 class player_renderer
@@ -51,6 +60,7 @@ class player_renderer
         explicit player_renderer( SDL_GPUDevice *device );
         ~player_renderer();
         void preload( const std::string &selection );
+        void advance_preload( const std::string &selection );
 
         bool update( const std::string &selection, const locomotion_input &motion, const face_view &face,
                      const secondary_view &secondary, const placement_frame &placement,
@@ -59,6 +69,7 @@ class player_renderer
                      std::optional<activity_action> preview_activity = std::nullopt );
         void reload_selection( bool populate_disk = false );
         bool selection_ready() const;
+        bool activity_available( activity_action action ) const;
         const std::string &load_error() const;
         float rest_height() const;
         const model *active_resource() const;
@@ -68,19 +79,36 @@ class player_renderer
         void reset_playback();
         player_frame_stamp frame_stamp() const;
         bool has_transparent_materials() const;
+        bool iris_uses_native_materials() const;
+        bool camera_intersects( const fp3d_gpu_camera_math::matrix4 &camera, const vec3 &position ) const;
+        std::array<float, 4> history_screen_bounds( const fp3d_gpu_camera_math::matrix4 &camera,
+                const vec3 &position, Uint32 width, Uint32 height ) const;
         bool draw( SDL_GPUCommandBuffer *commands, SDL_GPURenderPass *pass,
                    const fp3d_gpu_camera_math::matrix4 &camera, fp3d_gpu::directional_light light,
                    const fp3d_gpu::atmosphere_uniforms &atmosphere, const fp3d_gpu::shadow_maps &shadows,
                    const vec3 &position, bool transparent,
                    const std::function<bool( float )> &draw_world_behind = {},
                    SDL_GPUTextureFormat color_format = fp3d_gpu::scene_target::color_format(),
-                   bool outline_only = false );
+                   bool outline_only = false, float opacity = 1.f, bool replay_opaque = false,
+                   bool linear_iris_color = false );
         bool draw_shadow( SDL_GPUCommandBuffer *commands, SDL_GPURenderPass *pass,
                           const fp3d_gpu_camera_math::matrix4 &camera, const vec3 &position );
         bool prepare_iris_geometry( SDL_GPUCommandBuffer *commands, const vec3 &position, Uint32 packed_light );
-        std::vector<iris_draw> iris_draws( bool transparent = false ) const;
+        // A successful submission makes the prepared streams available to future commands.
+        void iris_geometry_submitted();
+        // Supplying a camera requests sorted color BLEND draws instead of shadow coverage.
+        std::vector<iris_draw> iris_draws( bool transparent = false,
+                                         const fp3d_gpu_camera_math::matrix4 *camera = nullptr,
+                                         const vec3 &position = {} ) const;
 
     private:
+        struct pose_bounds {
+            vec3 center;
+            vec3 extent;
+            float world_outline;
+            float screen_outline;
+        };
+        std::optional<pose_bounds> animated_bounds( const vec3 &position ) const;
         struct state;
         std::unique_ptr<state> state_;
 };

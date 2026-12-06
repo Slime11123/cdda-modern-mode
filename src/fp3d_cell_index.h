@@ -6,93 +6,164 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
+#include <optional>
 #include <unordered_map>
 #include <vector>
 
 #include "fp3d_snapshot.h"
 
-// Snapshot-owned pointers, rebuilt at the same geometry boundary as the meshes.
-// Compact scenes avoid hashing every neighbor; distant sparse scenes retain the
-// original map semantics without allocating their entire bounding volume.
+// Compact scenes keep a stamped grid of offsets into the current snapshot.
+// Sparse scenes avoid allocating their entire bounding volume.
 class fp3d_cell_index
 {
     private:
-        std::vector<const fp3d_snapshot::cell *> dense;
-        std::unordered_map<tripoint_abs_ms, const fp3d_snapshot::cell *> sparse;
+        std::vector<uint64_t> dense;
+        const fp3d_snapshot::cell *bound_tiles = nullptr;
+        uint32_t generation = 0;
+        std::unordered_map<tripoint_abs_ms, size_t> sparse;
         tripoint_abs_ms origin;
         size_t width = 0;
         size_t height = 0;
         size_t depth = 0;
 
-        size_t offset( size_t x, size_t y, size_t z ) const {
+        size_t dense_slot( const tripoint_abs_ms &p ) const {
+            const int64_t x = int64_t( p.x() ) - origin.x();
+            const int64_t y = int64_t( p.y() ) - origin.y();
+            const int64_t z = int64_t( p.z() ) - origin.z();
+            if( x < 0 || y < 0 || z < 0 || uint64_t( x ) >= width ||
+                uint64_t( y ) >= height || uint64_t( z ) >= depth ) {
+                return dense.size();
+            }
             return ( z * height + y ) * width + x;
+        }
+
+        template<typename Position>
+        bool fill_dense( size_t count, const Position &position ) {
+            if( ++generation == 0 ) {
+                std::fill( dense.begin(), dense.end(), uint64_t{0} );
+                ++generation;
+            }
+            const uint64_t stamp = uint64_t( generation ) << 32;
+            for( size_t i = 0; i < count; ++i ) {
+                const size_t slot = dense_slot( position( i ) );
+                if( slot == dense.size() ) {
+                    return false;
+                }
+                auto &entry = dense[slot];
+                if( entry >> 32 != generation ) {
+                    entry = stamp | i;
+                }
+            }
+            return true;
         }
 
     public:
         void clear() {
             dense.clear();
             sparse.clear();
+            bound_tiles = nullptr;
+            generation = 0;
             width = height = depth = 0;
         }
 
-        void rebuild( const std::vector<fp3d_snapshot::cell> &tiles ) {
-            clear();
-            if( tiles.empty() ) {
+    private:
+        template<typename Position>
+        void rebuild_impl( size_t count, const Position &position ) {
+            bound_tiles = nullptr;
+            if( count == 0 ) {
+                clear();
                 return;
             }
-            int xmin = tiles.front().position.x(), xmax = xmin;
-            int ymin = tiles.front().position.y(), ymax = ymin;
-            int zmin = tiles.front().position.z(), zmax = zmin;
-            for( const auto &tile : tiles ) {
-                xmin = std::min( xmin, tile.position.x() );
-                xmax = std::max( xmax, tile.position.x() );
-                ymin = std::min( ymin, tile.position.y() );
-                ymax = std::max( ymax, tile.position.y() );
-                zmin = std::min( zmin, tile.position.z() );
-                zmax = std::max( zmax, tile.position.z() );
+            constexpr size_t capacity = 2 * 1024 * 1024;
+            const size_t limit = std::min( capacity, std::max( size_t( 1024 ),
+                                          std::min( count, capacity / 8 ) * 8 ) );
+            const bool indexes_fit = count <= std::numeric_limits<uint32_t>::max();
+            if( indexes_fit && !dense.empty() && dense.size() <= limit && fill_dense( count, position ) ) {
+                return;
             }
-            origin = tripoint_abs_ms( xmin, ymin, zmin );
+            clear();
+            int xmin = position( 0 ).x(), xmax = xmin;
+            int ymin = position( 0 ).y(), ymax = ymin;
+            int zmin = position( 0 ).z(), zmax = zmin;
+            for( size_t i = 0; i < count; ++i ) {
+                const auto &p = position( i );
+                xmin = std::min( xmin, p.x() );
+                xmax = std::max( xmax, p.x() );
+                ymin = std::min( ymin, p.y() );
+                ymax = std::max( ymax, p.y() );
+                zmin = std::min( zmin, p.z() );
+                zmax = std::max( zmax, p.z() );
+            }
             const uint64_t w = int64_t( xmax ) - xmin + 1;
             const uint64_t h = int64_t( ymax ) - ymin + 1;
             const uint64_t d = int64_t( zmax ) - zmin + 1;
-            constexpr size_t capacity = 2 * 1024 * 1024;
-            const size_t limit = std::min( capacity, std::max( size_t( 1024 ),
-                                          std::min( tiles.size(), capacity / 8 ) * 8 ) );
             // Divide before multiplying so even extreme coordinates are safe.
-            if( w <= limit && h <= limit / w && d <= limit / ( w * h ) ) {
-                width = w;
-                height = h;
+            const auto fits = [&]( uint64_t padded_w, uint64_t padded_h ) {
+                return padded_w <= limit && padded_h <= limit / padded_w &&
+                       d <= limit / ( padded_w * padded_h );
+            };
+            if( indexes_fit && fits( w, h ) ) {
+                // Keep room for a map-window shift without clearing or refitting the grid.
+                constexpr int padding = 16;
+                const bool use_padding = xmin >= std::numeric_limits<int>::min() + padding &&
+                                         ymin >= std::numeric_limits<int>::min() + padding &&
+                                         xmax <= std::numeric_limits<int>::max() - padding &&
+                                         ymax <= std::numeric_limits<int>::max() - padding &&
+                                         fits( w + 2 * padding, h + 2 * padding );
+                const int margin = use_padding ? padding : 0;
+                origin = tripoint_abs_ms( xmin - margin, ymin - margin, zmin );
+                width = w + 2 * margin;
+                height = h + 2 * margin;
                 depth = d;
-                dense.assign( width * height * depth, nullptr );
-                for( const auto &tile : tiles ) {
-                    auto &entry = dense[offset( int64_t( tile.position.x() ) - xmin,
-                                               int64_t( tile.position.y() ) - ymin,
-                                               int64_t( tile.position.z() ) - zmin )];
-                    if( !entry ) {
-                        entry = &tile;
-                    }
-                }
+                dense.assign( width * height * depth, uint64_t{0} );
+                fill_dense( count, position );
             } else {
-                sparse.reserve( tiles.size() );
-                for( const auto &tile : tiles ) {
-                    sparse.emplace( tile.position, &tile );
+                sparse.reserve( count );
+                for( size_t i = 0; i < count; ++i ) {
+                    sparse.emplace( position( i ), i );
                 }
             }
         }
 
-        const fp3d_snapshot::cell *get( const tripoint_abs_ms &p ) const {
+    public:
+        void rebuild( const std::vector<fp3d_snapshot::cell> &tiles ) {
+            rebuild_impl( tiles.size(), [&]( size_t i ) -> const tripoint_abs_ms & {
+                return tiles[i].position;
+            } );
+            bind( tiles );
+        }
+
+        // This phase uses copied coordinates and never retains live pointers.
+        void rebuild_positions( const std::vector<tripoint_abs_ms> &positions ) {
+            rebuild_impl( positions.size(), [&]( size_t i ) -> const tripoint_abs_ms & {
+                return positions[i];
+            } );
+        }
+
+        void bind( const std::vector<fp3d_snapshot::cell> &tiles ) {
+            bound_tiles = tiles.data();
+        }
+
+        // Worker-side query: no scene allocation needs to be bound here.
+        std::optional<size_t> ordinal( const tripoint_abs_ms &p ) const {
             if( !dense.empty() ) {
-                const int64_t x = int64_t( p.x() ) - origin.x();
-                const int64_t y = int64_t( p.y() ) - origin.y();
-                const int64_t z = int64_t( p.z() ) - origin.z();
-                if( x < 0 || y < 0 || z < 0 || uint64_t( x ) >= width ||
-                    uint64_t( y ) >= height || uint64_t( z ) >= depth ) {
-                    return nullptr;
+                const size_t slot = dense_slot( p );
+                if( slot == dense.size() || dense[slot] >> 32 != generation ) {
+                    return std::nullopt;
                 }
-                return dense[offset( x, y, z )];
+                return static_cast<uint32_t>( dense[slot] );
             }
             const auto it = sparse.find( p );
-            return it == sparse.end() ? nullptr : it->second;
+            return it == sparse.end() ? std::nullopt : std::optional( it->second );
+        }
+
+        const fp3d_snapshot::cell *get( const tripoint_abs_ms &p ) const {
+            if( !bound_tiles ) {
+                return nullptr;
+            }
+            const auto index = ordinal( p );
+            return index ? bound_tiles + *index : nullptr;
         }
 };
 

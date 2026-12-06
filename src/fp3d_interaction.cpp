@@ -11,6 +11,7 @@
 #include "fp3d_journal.h"
 #include "fp3d_modern_ui.h"
 #include "fp3d_compositor.h"
+#include "fp3d_player_actions.h"
 #include "fp3d_quick_menu.h"
 #include "fp3d_snapshot.h"
 #include "game.h"
@@ -988,6 +989,12 @@ std::optional<request> resolve( const std::string &command,
                             fp3d_targeting::kind::terrain, here.ter( standing ).id().str() };
             }
         }
+    }
+    if( command == "FP3D_EMOTE_NOD" ) {
+        if( fp3d_compositor::character_actions_available() ) {
+            fp3d_compositor::player_activity_started( fp3d_player_model::activity_action::nod_yes );
+        }
+        return std::nullopt;
     }
     if( command == "FP3D_ACTIONS" ) {
         const auto choice = fp3d_quick_menu::show();

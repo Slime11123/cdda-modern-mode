@@ -38,6 +38,7 @@ UAL1 = (
     Clip("Stand From Kneel", "Fixing_Kneeling", start=4.1),
     Clip("Talk", "Idle_Talking_Loop", True),
     Clip("Pick Up High", "PickUp_Table"),
+    Clip("Door Interact", "Interact", duration_scale=.55),
 )
 
 UAL2 = (
@@ -62,11 +63,15 @@ MESH2MOTION = (
     Clip("Active Exercise", "pushup", True),
     Clip("Hard Exercise", "burpee", True),
     Clip("Listen", "idle-listening", True),
-    Clip("Pick Up Low", "pick-up"),
 )
+
+UAL1_KNEELING = (Clip("Pick Up Low", "PickUp_Kneeling"),)
 
 UAL1_HASH = "1b7bf67866360665426bb99e4c71bd619f19b408453c24e30f0c3071601eee5c"
 UAL2_HASH = "8cee20ab1bc55130092447e810e26df22dd2803eccc54f52137a7d54d7ab88a8"
+# CC0 redistribution credited by tosijs-3d, pinned before extracting just PickUp_Kneeling.
+# https://cdn.tosijs.net/quaternius/UAL1_core.glb?v=5
+UAL1_KNEELING_HASH = "7d86329f521f445b245b8ebf18db9fd5e5ed2344684ab402f7d42bf23eb75ba0"
 MESH2MOTION_REVISION = "342da14956893dab0d2a4687588c2ce09f423e01"
 
 
@@ -156,9 +161,10 @@ def sample(times, values, t, rotation, step):
 
 
 class Bank:
-    def __init__(self, first_source):
+    def __init__(self, first_source, read_skeleton=skeleton):
         first, _ = read_glb(first_source)
-        self.rig, self.roots, _ = skeleton(first)
+        self.read_skeleton = read_skeleton
+        self.rig, self.roots, _ = self.read_skeleton(first)
         self.data = bytearray()
         self.views = []
         self.accessors = []
@@ -181,9 +187,9 @@ class Bank:
         self.data.extend(binary)
         return index
 
-    def add(self, source, spec, separate=False):
+    def add(self, source, spec, separate=False, keep_hips_height=True):
         document, binary = read_glb(source)
-        rig, roots, indices = skeleton(document)
+        rig, roots, indices = self.read_skeleton(document)
         if rig != self.rig or roots != self.roots:
             raise ValueError(f"Skeleton differs from the first source in this bank: {source}")
         original = document["animations"][0] if separate else next(
@@ -203,7 +209,7 @@ class Bank:
                 continue
             name = rig[node]["name"]
             rotation = target["path"] == "rotation"
-            hips_translation = name == "DEF-hips" and target["path"] == "translation"
+            hips_translation = keep_hips_height and name == "DEF-hips" and target["path"] == "translation"
             if not name.startswith("DEF-") or not (rotation or hips_translation):
                 continue
             sampler = original["samplers"][channel["sampler"]]
@@ -251,8 +257,15 @@ def main():
     parser.add_argument("ual2", type=Path)
     parser.add_argument("mesh2motion_decoded", type=Path)
     parser.add_argument("output", type=Path)
+    parser.add_argument("--ual1-kneeling", type=Path, required=True, help="pinned tosijs UAL1_core.glb")
+    parser.add_argument("--unarmed-cross", type=Path,
+                        help="Punch_cross_right_2.glb from KinemIQ's CC0 GLB release v1.0")
     args = parser.parse_args()
-    for file, digest in ((args.ual1, UAL1_HASH), (args.ual2, UAL2_HASH)):
+    if args.unarmed_cross and hashlib.sha256(args.unarmed_cross.read_bytes()).hexdigest() != (
+            "e7547ecf36f778480349a69c3808283d2938662606184db834c14290d12dc4e4"):
+        raise ValueError(f"Unexpected KinemIQ source file: {args.unarmed_cross}")
+    for file, digest in ((args.ual1, UAL1_HASH), (args.ual2, UAL2_HASH),
+                         (args.ual1_kneeling, UAL1_KNEELING_HASH)):
         if hashlib.sha256(file.read_bytes()).hexdigest() != digest:
             raise ValueError(f"Unexpected Quaternius source file: {file}")
     args.output.mkdir(parents=True, exist_ok=True)
@@ -260,7 +273,16 @@ def main():
         ("activity-ual1.glb", "Quaternius Universal Animation Library Standard 1.0", UAL1, args.ual1),
         ("activity-ual2.glb", "Quaternius Universal Animation Library 2 Standard", UAL2, args.ual2),
         ("activity-mesh2motion.glb", f"Mesh2Motion {MESH2MOTION_REVISION}", MESH2MOTION, None),
+        ("activity-ual1-kneeling.glb", "Quaternius Universal Animation Library 1 (tosijs-3d CC0 redistribution)",
+         UAL1_KNEELING, args.ual1_kneeling),
+        ("activity-ual2-yes.glb", "Quaternius Universal Animation Library 2 Standard",
+         (Clip("Yes", "Yes"),), args.ual2),
     )
+    if args.unarmed_cross:
+        banks += (
+            ("activity-unarmed.glb", "Quaternius Universal Animation Library, retargeted by KinemIQ",
+             (Clip("Unarmed Punch", "Punch_cross_right_2", duration_scale=.8),), args.unarmed_cross),
+        )
     metadata = {}
     for name, author, clips, common in banks:
         separate = common is None

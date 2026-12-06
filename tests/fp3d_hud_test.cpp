@@ -21,6 +21,7 @@
 #include "options.h"
 #include "options_helpers.h"
 #include "player_activity.h"
+#include "fp3d_aim_reticle_sdl.h"
 #include "fp3d_entry.h"
 #include "fp3d_snapshot.h"
 #include "fp3d_targeting.h"
@@ -356,5 +357,89 @@ TEST_CASE( "fp3d_displays_follow_native_character_information", "[fp3d][hud]" )
     CHECK( fp3d_hud::health_text( you, body_part_arm_l ) == "37/100" );
     you.toggle_trait( trait_id( "NOPAIN" ) );
     CHECK( fp3d_hud::health_text( you, body_part_arm_l ).find( "37" ) == std::string::npos );
+}
+
+TEST_CASE( "fp3d_reticle_reflects_current_aim_stability", "[fp3d][aim_reticle]" )
+{
+    using namespace fp3d_aim_reticle;
+    CHECK( progress( 600, 200, 600 ) == 0.f );
+    CHECK( progress( 400, 200, 600 ) == .5f );
+    CHECK( progress( 200, 200, 600 ) == 1.f );
+    CHECK( progress( 50, 200, 600 ) == 1.f );
+    CHECK( progress( 700, 200, 600 ) == 0.f );
+    CHECK( progress( 600, 650, 600 ) == 0.f );
+    CHECK( radius( 900, 0 ) > radius( 900, .5f ) );
+    CHECK( radius( 900, .5f ) > radius( 900, 1 ) );
+    CHECK( radius( 900, 1 ) > 0.f );
+    CHECK( color( 0, true )[0] > color( 0, true )[1] );
+    CHECK( color( .5f, true )[1] > color( 0, true )[1] );
+    CHECK( color( 1, true )[1] > color( 1, true )[0] );
+    CHECK( color( 1, false ) == color( 0, false ) );
+    const auto shape = corners( 20 );
+    CHECK( shape[0][2].y == -20.f );
+    CHECK( shape[1][2].x == 20.f );
+    CHECK( shape[2][2].y == 20.f );
+    CHECK( shape[3][2].x == -20.f );
+    CHECK( shape[0].back().x < shape[1].front().x );
+}
+
+TEST_CASE( "fp3d_reticle_renders_four_inward_moving_colored_corners", "[fp3d][aim_reticle]" )
+{
+    SDL_Surface *surface = SDL_CreateSurface( 400, 360, SDL_PIXELFORMAT_RGBA32 );
+    REQUIRE( surface );
+    on_out_of_scope release_surface( [=]() { SDL_DestroySurface( surface ); } );
+    SDL_Renderer *renderer = SDL_CreateSoftwareRenderer( surface );
+    REQUIRE( renderer );
+    on_out_of_scope release_renderer( [=]() { SDL_DestroyRenderer( renderer ); } );
+    // Nonzero offset ensures the reticle follows the game viewport, not the window.
+    constexpr SDL_FRect view{ 20, 12, 320, 280 };
+    constexpr int x = 180;
+    constexpr int y = 152;
+    int previous = 100;
+    for( const auto aim : { std::optional<float>( 0.f ), std::optional<float>( .5f ),
+                            std::optional<float>( 1.f ), std::optional<float>() } ) {
+        CAPTURE( aim.has_value(), aim.value_or( -1.f ) );
+        REQUIRE( SDL_SetRenderDrawColor( renderer, 31, 46, 60, 255 ) );
+        REQUIRE( SDL_RenderClear( renderer ) );
+        REQUIRE( fp3d_aim_reticle::draw( renderer, view, aim ) );
+        REQUIRE( SDL_RenderPresent( renderer ) );
+        const auto tint = fp3d_aim_reticle::color( aim.value_or( 0.f ), aim.has_value() );
+        const auto pixel_matches = [&]( int px, int py, const fp3d_aim_reticle::rgb &expected ) {
+            Uint8 r, g, b;
+            return SDL_ReadSurfacePixel( surface, px, py, &r, &g, &b, nullptr ) &&
+                   expected == fp3d_aim_reticle::rgb{ r, g, b };
+        };
+        int top = 0;
+        int right = 0;
+        int bottom = 0;
+        int left = 0;
+        for( int step = 5; step < 40; ++step ) {
+            if( pixel_matches( x, y - step, tint ) ) {
+                top = step;
+            }
+            if( pixel_matches( x + step, y, tint ) ) {
+                right = step;
+            }
+            if( pixel_matches( x, y + step, tint ) ) {
+                bottom = step;
+            }
+            if( pixel_matches( x - step, y, tint ) ) {
+                left = step;
+            }
+        }
+        CAPTURE( top, right, bottom, left );
+        CHECK( top > 5 );
+        CHECK( std::abs( top - bottom ) <= 2 );
+        CHECK( std::abs( top - right ) <= 2 );
+        CHECK( std::abs( top - left ) <= 2 );
+        CHECK( pixel_matches( x, y, { 242, 242, 242 } ) );
+        CHECK( pixel_matches( x + top / 2, y + top / 2, { 31, 46, 60 } ) );
+        if( aim ) {
+            CHECK( top < previous );
+            previous = top;
+        } else {
+            CHECK( top > previous );
+        }
+    }
 }
 #endif

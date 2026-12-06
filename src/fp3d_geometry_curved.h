@@ -495,11 +495,10 @@ Faces horizontal_furniture_surfaces( const Faces &surfaces )
     return { surfaces.front, surfaces.front, surfaces.side, surfaces.front };
 }
 
-template<typename Sink, typename Part, typename Faces>
+template<int sides = 16, typename Sink, typename Part, typename Faces>
 void round_furniture_part( Sink &sink, const Part &part, const Faces &surfaces, float top_radius_scale )
 {
     using UV = typename decltype(surfaces.top)::value_type;
-    constexpr int sides = 16;
     for( const bool top : { true, false } ) {
         const auto material = top ? surfaces.top : surfaces.side;
         const auto uv = material.value_or( UV{ 0, 0, 1, 1 } );

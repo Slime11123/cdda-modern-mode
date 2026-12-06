@@ -62,6 +62,12 @@ inline constexpr std::array<std::string_view, 8> color_buffer_aliases{
     "gcolor", "gdepth", "gnormal", "composite", "gaux1", "gaux2", "gaux3", "gaux4"
 };
 
+struct shadow_participants {
+    bool entities = true;
+    bool block_entities = true;
+    bool player = true;
+};
+
 struct pack_properties {
     std::string error;
     // Keep directive and property order for later macro preprocessing.
@@ -76,6 +82,7 @@ struct pack_properties {
     // is enabled by default.
     std::map<std::string, bool> program_enabled;
     bool dh_shadows = true;
+    shadow_participants shadow_draws;
     std::map<std::string, custom_uniform_expression> uniform_expressions;
     pack_buffer_flips buffer_flips;
     std::map<std::string, std::vector<std::string>> blend_modes;
@@ -95,6 +102,8 @@ using property_macros = std::map<std::string, std::string>;
 
 std::vector<property_record> parse_properties( std::string_view source );
 pack_properties inspect_properties( const pack_text &pack, const property_macros *macros = nullptr );
+// An empty directory means the shader root unless error is set.
+std::string resolve_pack_dimension( const pack_properties &properties, std::string &error );
 } // namespace fp3d_iris
 #endif
 #endif

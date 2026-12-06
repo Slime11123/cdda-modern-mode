@@ -1,3 +1,4 @@
+#include "fp3d_ui_language.h"
 #include "fp3d_hud.h"
 #if defined(TILES) && defined(ENABLE_FP3D)
 #include <algorithm>
@@ -141,7 +142,7 @@ vehicle_view vehicle_status( const avatar &you, map &here, const vehicle &vehicl
                             std::clamp( std::abs( car->velocity ) / static_cast<float>( max_speed ), 0.f, 1.f ) : 0.f;
 
     if( !car->engines.empty() ) {
-        result.status.push_back( car->engine_on ? _( "发动机运行" ) : _( "发动机停止" ) );
+        result.status.push_back( car->engine_on ? _( fp3d_ui::text( "Engine running", "发动机运行" ) ) : _( fp3d_ui::text( "Engine stopped", "发动机停止" ) ) );
     }
     static const itype_id battery( "battery" );
     std::set<itype_id> fuels;
@@ -169,23 +170,23 @@ vehicle_view vehicle_status( const avatar &you, map &here, const vehicle &vehicl
         }
     }
     if( broken || faulty ) {
-        result.status.push_back( string_format( _( "损坏部件 %d · 故障 %d" ), broken, faulty ) );
+        result.status.push_back( string_format( _( fp3d_ui::text( "Damaged parts %d · Faults %d", "损坏部件 %d · 故障 %d" ) ), broken, faulty ) );
     }
     const std::vector<std::string> light_flags{ "CONE_LIGHT", "WIDE_CONE_LIGHT", "HALF_CIRCLE_LIGHT",
                                                 "CIRCLE_LIGHT", "AISLE_LIGHT", "DOME_LIGHT", "ATOMIC_LIGHT" };
     if( car->has_parts( light_flags ).any() ) {
-        result.status.push_back( car->has_parts( light_flags, true ).any() ? _( "车灯开" ) : _( "车灯关" ) );
+        result.status.push_back( car->has_parts( light_flags, true ).any() ? _( fp3d_ui::text( "Headlights on", "车灯开" ) ) : _( fp3d_ui::text( "Headlights off", "车灯关" ) ) );
     }
     if( car->has_part( "LOCKABLE_DOOR" ) || car->is_locked ) {
-        result.status.push_back( car->is_locked ? _( "车辆已锁" ) : _( "车辆未锁" ) );
+        result.status.push_back( car->is_locked ? _( fp3d_ui::text( "Vehicle locked", "车辆已锁" ) ) : _( fp3d_ui::text( "Vehicle unlocked", "车辆未锁" ) ) );
     }
-    for( const auto &device : { std::pair{ "STEREO", _( "音响" ) }, std::pair{ "REACTOR", _( "反应堆" ) },
-                                std::pair{ "FRIDGE", _( "冰箱" ) }, std::pair{ "FREEZER", _( "冷冻柜" ) },
-                                std::pair{ "RECHARGE", _( "充电器" ) }, std::pair{ "SPACE_HEATER", _( "加热器" ) },
-                                std::pair{ "COOLER", _( "制冷器" ) } } ) {
+    for( const auto &device : { std::pair{ "STEREO", _( fp3d_ui::text( "Stereo", "音响" ) ) }, std::pair{ "REACTOR", _( fp3d_ui::text( "Reactor", "反应堆" ) ) },
+                                std::pair{ "FRIDGE", _( fp3d_ui::text( "Fridge", "冰箱" ) ) }, std::pair{ "FREEZER", _( fp3d_ui::text( "Freezer", "冷冻柜" ) ) },
+                                std::pair{ "RECHARGE", _( fp3d_ui::text( "Charger", "充电器" ) ) }, std::pair{ "SPACE_HEATER", _( fp3d_ui::text( "Heater", "加热器" ) ) },
+                                std::pair{ "COOLER", _( fp3d_ui::text( "Cooler", "制冷器" ) ) } } ) {
         if( car->has_part( device.first ) ) {
             result.status.push_back( device.second + std::string( car->has_part( device.first, true ) ?
-                                     _( "开" ) : _( "关" ) ) );
+                                     _( fp3d_ui::text( "On", "开" ) ) : _( fp3d_ui::text( "Off", "关" ) ) ) );
         }
     }
     return result;
@@ -370,43 +371,43 @@ data capture( avatar &you )
 {
     data result;
     result.driving = vehicle_status( you, get_map() );
-    result.status = "耐力 " + stamina_text( you ) + " | " +
-                    ( you.is_running() ? "奔跑" : you.is_crouching() ? "蹲姿" : "行走" );
-    result.day_time = "第 " + std::to_string( to_days<int>( calendar::turn - calendar::turn_zero ) + 1 ) +
-                      " 天  " + display::time_string( you );
+    result.status = fp3d_ui::text( "Stamina ", "耐力 " ) + stamina_text( you ) + " | " +
+                    ( you.is_running() ? fp3d_ui::text( "Running", "奔跑" ) : you.is_crouching() ? fp3d_ui::text( "Crouching", "蹲姿" ) : fp3d_ui::text( "Walking", "行走" ) );
+    result.day_time = fp3d_ui::text( "Day ", "第 " ) + std::to_string( to_days<int>( calendar::turn - calendar::turn_zero ) + 1 ) +
+                      fp3d_ui::text( "  ", " 天  " ) + display::time_string( you );
     result.temperature = display::get_temp( you );
     if( const mission *active = you.get_active_mission() ) {
         result.mission = active->name();
     } else {
-        result.mission = "暂无活动任务";
+        result.mission = fp3d_ui::text( "No active mission", "暂无活动任务" );
     }
     if( const auto weapon = you.get_wielded_item(); weapon && weapon->is_gun() ) {
-        result.status += " | 弹药 " + std::to_string( weapon->ammo_remaining() );
+        result.status += fp3d_ui::text( " | Ammo ", " | 弹药 " ) + std::to_string( weapon->ammo_remaining() );
     }
     const auto &weariness = display::weariness_text_color( you );
-    result.status_entries.push_back( { "疲惫", weariness.first, weariness.second } );
+    result.status_entries.push_back( { fp3d_ui::text( "Weariness", "疲惫" ), weariness.first, weariness.second } );
     const auto activity = display::activity_text_color( you );
-    result.status_entries.push_back( { "活动", activity.first, activity.second } );
+    result.status_entries.push_back( { fp3d_ui::text( "Activity", "活动" ), activity.first, activity.second } );
     const auto weariness_progress = you.weariness_transition_progress();
     const int weariness_percent = weariness_progress.second > 0 ? std::clamp( 100 -
                                   weariness_progress.first * 100 / weariness_progress.second, 0, 100 ) : 0;
-    result.status_entries.push_back( { "疲惫进程", debug_mode ? std::to_string( weariness_percent ) + "%" :
+    result.status_entries.push_back( { fp3d_ui::text( "Weariness Progress", "疲惫进程" ), debug_mode ? std::to_string( weariness_percent ) + "%" :
                                       get_bar( weariness_percent, 100, 5, false ).first, c_yellow } );
     const auto fatigue_penalty = display::weary_malus_text_color( you );
-    result.status_entries.push_back( { "疲惫惩罚", fatigue_penalty.first, fatigue_penalty.second } );
+    result.status_entries.push_back( { fp3d_ui::text( "Weariness Penalty", "疲惫惩罚" ), fatigue_penalty.first, fatigue_penalty.second } );
     const auto pain = display::pain_text_color( you );
-    result.status_entries.push_back( { "疼痛", pain.first.empty() ? "无" : pain.first, pain.second } );
+    result.status_entries.push_back( { fp3d_ui::text( "Pain", "疼痛" ), pain.first.empty() ? fp3d_ui::text( "None", "无" ) : pain.first, pain.second } );
     const auto thirst = display::thirst_text_color( you );
-    result.status_entries.push_back( { "口渴", thirst.first, thirst.second } );
+    result.status_entries.push_back( { fp3d_ui::text( "Thirst", "口渴" ), thirst.first, thirst.second } );
     const auto sleepiness = display::sleepiness_text_color( you );
-    result.status_entries.push_back( { "睡意", sleepiness.first.empty() ? "清醒" : sleepiness.first,
+    result.status_entries.push_back( { fp3d_ui::text( "Sleepiness", "睡意" ), sleepiness.first.empty() ? fp3d_ui::text( "Alert", "清醒" ) : sleepiness.first,
                                        sleepiness.second } );
     const auto hunger = display::hunger_text_color( you );
-    result.status_entries.push_back( { "饥饿", hunger.first, hunger.second } );
+    result.status_entries.push_back( { fp3d_ui::text( "Hunger", "饥饿" ), hunger.first, hunger.second } );
     const auto warmth = display::temp_text_color( you );
-    result.status_entries.push_back( { "保暖", warmth.first, warmth.second } );
+    result.status_entries.push_back( { fp3d_ui::text( "Warmth", "保暖" ), warmth.first, warmth.second } );
     const auto weight = display::weight_text_color( you );
-    result.status_entries.push_back( { "重量", weight.first, weight.second } );
+    result.status_entries.push_back( { fp3d_ui::text( "Weight", "重量" ), weight.first, weight.second } );
     // Keep opposite limbs independent so damage to one side is never averaged away.
     for( const bodypart_str_id &id : { body_part_head, body_part_torso, body_part_arm_l,
                                      body_part_arm_r, body_part_leg_l, body_part_leg_r } ) {
@@ -443,10 +444,10 @@ data capture( avatar &you )
         std::replace( line.begin(), line.end(), '\r', ' ' );
         result.messages.push_back( { std::move( line ), message.color } );
     }
-    result.expanded.push_back( "力量 " + std::to_string( you.get_str() ) + " 敏捷 " +
+    result.expanded.push_back( fp3d_ui::text( "Str ", "力量 " ) + std::to_string( you.get_str() ) + fp3d_ui::text( " Dex ", " 敏捷 " ) +
                                std::to_string( you.get_dex() ) +
-                               " 智力 " + std::to_string( you.get_int() ) + " 感知 " + std::to_string( you.get_per() ) );
-    result.expanded.push_back( "饥饿 " + hunger.first + " 口渴 " + thirst.first );
+                               fp3d_ui::text( " Int ", " 智力 " ) + std::to_string( you.get_int() ) + fp3d_ui::text( " Per ", " 感知 " ) + std::to_string( you.get_per() ) );
+    result.expanded.push_back( fp3d_ui::text( "Hunger ", "饥饿 " ) + hunger.first + fp3d_ui::text( " Thirst ", " 口渴 " ) + thirst.first );
     for( const auto &part : you.get_all_body_parts() ) {
         const int maximum = you.get_part_hp_max( part );
         if( maximum > 0 ) {

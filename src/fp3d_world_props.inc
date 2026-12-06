@@ -4,6 +4,9 @@
 const world_prop_definition *world_prop( const std::string &id )
 {
     static const std::unordered_map<std::string, world_prop_definition> definitions{
+        { "f_roof_turbine_vent", { kind::udp_turbine_vent, "f_roof_turbine_vent", { 12, 19, 12, 20 }, { 12, 19, 12, 20 }, -1, false, false, false } },
+        { "t_sai_box", { kind::prop_telecom_cabinet, "t_sai_box", { 6, 4, 25, 8 }, { 3, 11, 28, 29 }, 1, false, true, false } },
+        { "t_sai_box_damaged", { kind::prop_telecom_cabinet_damaged, "t_sai_box_damaged", { 6, 4, 25, 8 }, { 3, 11, 28, 29 }, 1, false, true, false } },
         { "f_plane_wreckage", { kind::gap_wreck, "t_metal_floor", { 11, 1, 12, 2 }, { 11, 1, 12, 2 }, -1, false, false, false } },
         { "f_indoor_plant", { kind::gap_pot, "f_indoor_plant", { 15, 27, 16, 28 }, { 15, 27, 16, 28 }, -1, false, false, false } },
         { "f_indoor_plant_y", { kind::gap_pot, "f_indoor_plant_y", { 13, 26, 14, 27 }, { 13, 26, 14, 27 }, -1, false, false, false } },
@@ -321,6 +324,14 @@ std::array<int, 4> world_prop_shell( const world_prop_definition &prop, unsigned
         return { 1, 1, 2, 2 };
     }
     switch( prop.shape ) {
+        case kind::udp_turbine_vent:
+            if( part == 3 ) { return { 18, 20, 18, 21 }; } // recessed drum
+            if( part == 4 || part == 5 ) { return { 13, 17, 15, 17 }; } // curved crown
+            if( part >= 6 ) { return { 12, 20, 13, 21 }; } // bright louver face
+            return { 13, 28, 15, 29 }; // galvanized duct
+        case kind::prop_telecom_cabinet:
+        case kind::prop_telecom_cabinet_damaged:
+            return part >= 5 ? std::array<int, 4>{ 3, 30, 5, 30 } : prop.shell;
         case kind::prop_fuel:
             return part == 2 ? std::array<int, 4>{ 16, 4, 18, 6 } : prop.shell;
         case kind::prop_fuel_broken:
@@ -1024,6 +1035,30 @@ const std::vector<part> *world_prop_parts( kind shape )
                 { 0, -0.18f, 0.41f, 0.35f, 1.18f, 1.42f },
             };
             return &geometry;
+        }
+        case kind::prop_telecom_cabinet:
+        case kind::prop_telecom_cabinet_damaged: {
+            static const std::vector<part> intact{
+                { 0.f, -.05f, .79f, .54f, .085f, 1.57f },           // weatherproof body
+                { 0.f, .229f, .685f, .035f, .175f, 1.455f },        // textured access doors
+                { 0.f, -.046f, .83f, .575f, 1.54f, 1.608f },        // drip cap
+                { -.377f, .246f, .058f, .051f, .115f, 1.55f },     // face frame, left
+                { .377f, .246f, .058f, .051f, .115f, 1.55f },       // face frame, right
+                { 0.f, -.06f, .82f, .59f, .00f, .11f },            // anchor base
+                { 0.f, .248f, .66f, .025f, 1.455f, 1.493f },       // upper vent
+                { 0.f, .256f, .66f, .025f, .145f, .18f },          // lower vent
+            };
+            static const std::vector<part> damage = [] {
+                auto geometry = intact;
+                geometry[1].z = .226f; // front skin bent inwards
+                geometry[4].z = .278f; // right jamb pushed out of frame
+                geometry[4].roll = -4.f;
+                geometry[6].z = .234f;
+                geometry.push_back( { .27f, .276f, .073f, .038f, .38f, .81f,
+                                      false, false, false, false, .6f, -14.f } );
+                return geometry;
+            }();
+            return shape == kind::prop_telecom_cabinet ? &intact : &damage;
         }
         case kind::prop_rack: {
             static const std::vector<part> geometry{

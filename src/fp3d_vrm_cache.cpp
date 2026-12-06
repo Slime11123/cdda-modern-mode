@@ -531,6 +531,10 @@ std::string animation_fingerprint( const model &target, const std::string &sourc
     writer( retarget_algorithm_version, retarget_sample_rate, retarget_foot_lock_meters,
             source_hash, target.format, target.orientation_to_vrm1,
             target.humanoid, target.node_order );
+    if( target.pmx && !activity_first ) {
+        constexpr unsigned pmx_locomotion_solver_version = 1;
+        writer( pmx_locomotion_solver_version );
+    }
     if( activity_first ) {
         constexpr unsigned activity_solver_version = 1;
         writer( activity_solver_version, *activity_first );
@@ -810,7 +814,7 @@ fp3d_mmd::rig_description load_cached_pmx_rig( const fs::path &cache,
         return fp3d_mmd::describe_rig( source );
     }
     // External materials do not affect the skeletal, morph or physics mapping.
-    const auto key = fp3d_iris::cache_sha256( "pmx-rig-v1:" + std::string( digest ) );
+    const auto key = fp3d_iris::cache_sha256( "pmx-rig-v2:" + std::string( digest ) );
     const auto path = cache / "models" / ( key + ".bin" );
     constexpr std::size_t rig_limit = 8 * 1024 * 1024;
     try {

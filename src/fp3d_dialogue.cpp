@@ -1,3 +1,4 @@
+#include "fp3d_ui_language.h"
 #include "fp3d_survival_style.h"
 #include "fp3d_dialogue.h"
 #if defined(TILES) && defined(ENABLE_FP3D)
@@ -172,16 +173,16 @@ void window::draw_controls()
     }
     ImGui::SameLine();
     ImGui::BeginGroup();
-    ImGui::TextColored( gold, "正在交谈" );
+    ImGui::TextColored( gold, fp3d_ui::text( "Conversation", "正在交谈" ) );
     const float close_width = 100 * scale;
     ImGui::PushTextWrapPos( ImGui::GetWindowWidth() - close_width - 40 * scale );
     ImGui::TextWrapped( "%s", name.c_str() );
     ImGui::PopTextWrapPos();
-    ImGui::TextDisabled( "点击回复 · 滚轮浏览" );
+    ImGui::TextDisabled( fp3d_ui::text( "Click a reply · Scroll to browse", "点击回复 · 滚轮浏览" ) );
     ImGui::EndGroup();
     ImGui::SameLine( ImGui::GetWindowWidth() - close_width - 18 * scale );
     ImGui::BeginDisabled( !can_close );
-    if( ImGui::Button( "结束对话", ImVec2( close_width, 36 * scale ) ) ) {
+    if( ImGui::Button( fp3d_ui::text( "End Conversation", "结束对话" ), ImVec2( close_width, 36 * scale ) ) ) {
         pending_action = "QUIT";
     }
     ImGui::EndDisabled();
@@ -192,7 +193,7 @@ void window::draw_controls()
     const float footer_height = ( narrow ? 84 : 46 ) * scale;
     const float history_height = std::max( 60 * scale, std::min( content_height * .38f,
                                  content_height - footer_height - 180 * scale ) );
-    ImGui::BeginChild( "交谈记录", ImVec2( 0, history_height ), true );
+    ImGui::BeginChild( fp3d_ui::text( "Conversation History", "交谈记录" ), ImVec2( 0, history_height ), true );
     ImGui::TextWrapped( "%s", transcript.c_str() );
     if( reset_scroll || scroll_to_history || ImGui::IsWindowAppearing() ) {
         ImGui::SetScrollHereY( 1 );
@@ -200,8 +201,8 @@ void window::draw_controls()
     scroll_to_history = false;
     ImGui::EndChild();
 
-    ImGui::TextColored( gold, "你的回复" );
-    ImGui::BeginChild( "回复选项", ImVec2( 0, -footer_height ), true );
+    ImGui::TextColored( gold, fp3d_ui::text( "Your Reply", "你的回复" ) );
+    ImGui::BeginChild( fp3d_ui::text( "Reply Options", "回复选项" ), ImVec2( 0, -footer_height ), true );
     if( reset_scroll ) {
         ImGui::SetScrollY( 0 );
     }
@@ -234,8 +235,8 @@ void window::draw_controls()
     ImGui::EndChild();
 
     const std::array<std::pair<const char *, const char *>, 5> actions = {{
-            { "审视对方", "LOOK_AT" }, { "估测状态", "SIZE_UP_STATS" },
-            { "评估性格", "ASSESS_PERSONALITY" }, { "叫喊", "YELL" }, { "观察态度", "CHECK_OPINION" }
+            { fp3d_ui::text( "Look at Them", "审视对方" ), "LOOK_AT" }, { fp3d_ui::text( "Size Them Up", "估测状态" ), "SIZE_UP_STATS" },
+            { fp3d_ui::text( "Assess Their Personality", "评估性格" ), "ASSESS_PERSONALITY" }, { fp3d_ui::text( "Shout", "叫喊" ), "YELL" }, { fp3d_ui::text( "Check Their Attitude", "观察态度" ), "CHECK_OPINION" }
         }
     };
     const float button_width = ( ImGui::GetContentRegionAvail().x - ( narrow ? 2 : 4 ) *
@@ -251,21 +252,21 @@ void window::draw_controls()
     ImGui::EndDisabled();
 
     if( open_warning ) {
-        ImGui::OpenPopup( "确认选择" );
+        ImGui::OpenPopup( fp3d_ui::text( "Confirm Selection", "确认选择" ) );
         open_warning = false;
     }
     ImGui::SetNextWindowPos( ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Appearing,
                              ImVec2( .5f, .5f ) );
     ImGui::SetNextWindowSize( ImVec2( std::min( 500 * scale, ImGui::GetIO().DisplaySize.x * .85f ), 0 ),
                               ImGuiCond_Appearing );
-    if( ImGui::BeginPopupModal( "确认选择", nullptr, ImGuiWindowFlags_AlwaysAutoResize ) ) {
+    if( ImGui::BeginPopupModal( fp3d_ui::text( "Confirm Selection", "确认选择" ), nullptr, ImGuiWindowFlags_AlwaysAutoResize ) ) {
         ImGui::TextWrapped( "%s", warning.c_str() );
         ImGui::Separator();
-        if( ImGui::Button( "继续", ImVec2( 120 * scale, 36 * scale ) ) ) {
+        if( ImGui::Button( fp3d_ui::text( "Continue", "继续" ), ImVec2( 120 * scale, 36 * scale ) ) ) {
             confirmation = true;
         }
         ImGui::SameLine();
-        if( ImGui::Button( "返回对话", ImVec2( 120 * scale, 36 * scale ) ) ||
+        if( ImGui::Button( fp3d_ui::text( "Return to Conversation", "返回对话" ), ImVec2( 120 * scale, 36 * scale ) ) ||
             ImGui::IsKeyPressed( ImGuiKey_Escape ) ) {
             confirmation = false;
         }

@@ -32,6 +32,7 @@
 #include "field_type.h"
 #include "fire.h"
 #include "flag.h"
+#include "fp3d_item_placement.h"
 #include "game.h"
 #include "game_constants.h"
 #include "iexamine.h"
@@ -215,7 +216,7 @@ static bool handle_spillable_contents( Character &c, item &it, map &m )
 //try to put items into_vehicle .If fail,first try to add to character bag, then character try wield  it, last drop.
 static std::vector<item_location> try_to_put_into_vehicle( Character &c, item_drop_reason reason,
         const std::list<item> &items,
-        const vpart_reference &vpr )
+        const vpart_reference &vpr, std::optional<bool> *placed_in_cargo = nullptr )
 {
     map &here = get_map();
     std::vector<item_location> result;
@@ -262,6 +263,9 @@ static std::vector<item_location> try_to_put_into_vehicle( Character &c, item_dr
                 const std::string ter_name = here.name( where );
                 add_msg( _( "The %s falls to the %s." ), it.tname(), ter_name );
                 result.push_back( here.add_item_or_charges_ret_loc( where, it ) );
+                if( placed_in_cargo && result.back() && !result.back()->is_null() ) {
+                    *placed_in_cargo = false;
+                }
             }
         }
         it.handle_pickup_ownership( c );
@@ -335,6 +339,9 @@ static std::vector<item_location> try_to_put_into_vehicle( Character &c, item_dr
                 );
                 break;
         }
+    }
+    if( placed_in_cargo && into_vehicle_count > 0 ) {
+        *placed_in_cargo = true;
     }
     return result;
 }
@@ -465,6 +472,24 @@ void put_into_vehicle_or_drop( Character &you, item_drop_reason reason,
         return;
     }
     drop_on_map( you, reason, items, here, where );
+}
+
+std::optional<bool> put_into_vehicle_or_drop_tracked( Character &you, item_drop_reason reason,
+        const std::list<item> &items, map *here, const tripoint_bub_ms &where, bool force_ground )
+{
+    const std::optional<vpart_reference> vp = here->veh_at( where ).cargo();
+    if( vp && !force_ground ) {
+        std::optional<bool> placed;
+        try_to_put_into_vehicle( you, reason, items, *vp, &placed );
+        return placed;
+    }
+    const auto dropped = drop_on_map( you, reason, items, here, where );
+    if( std::any_of( dropped.begin(), dropped.end(), []( const item_location &loc ) {
+    return loc && !loc->is_null();
+    } ) ) {
+        return false;
+    }
+    return std::nullopt;
 }
 
 std::vector<item_location> put_into_vehicle_or_drop_ret_locs( Character &you,

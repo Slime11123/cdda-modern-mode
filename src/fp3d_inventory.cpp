@@ -1,3 +1,4 @@
+#include "fp3d_ui_language.h"
 #include "fp3d_inventory.h"
 #include "fp3d_crafting.h"
 #if defined(TILES) && defined(ENABLE_FP3D)
@@ -129,18 +130,18 @@ std::vector<use_option> use_options( const item_location &location, const avatar
                                 ( object.is_medication() || object.is_book() || object.has_flag( flag_id( "SPLINT" ) ) ||
                                   ( object.is_food() && !object.type->has_use() ) );
     if( default_action ) {
-        result.push_back( { {}, object.is_book() ? "阅读" : object.is_medication() ? "使用药品" : "食用 / 饮用", {}, true, false } );
+        result.push_back( { {}, object.is_book() ? fp3d_ui::text( "Read", "阅读" ) : object.is_medication() ? fp3d_ui::text( "Use Medication", "使用药品" ) : fp3d_ui::text( "Eat / Drink", "食用 / 饮用" ), {}, true, false } );
     } else {
         for( const auto &method : object.type->use_methods ) {
             const auto status = method.second.can_call( you, object, location.pos_bub( here ) );
             const bool powered = object.ammo_sufficient( &you, method.first );
             result.push_back( { method.first, method.second.get_name(), status.success() ?
-                                powered ? method.second.get_description() : "所需能量或弹药不足" : status.str(),
+                                powered ? method.second.get_description() : fp3d_ui::text( "Not enough power or ammunition", "所需能量或弹药不足" ) : status.str(),
                                 status.success() && powered && !object.is_broken(), false } );
         }
         if( object.has_relic_activation() ) {
             const bool invokable = !object.is_tool() || object.type->has_use();
-            result.push_back( { {}, "激活遗物", invokable ? "" : "此工具没有可用的主动用途", invokable, true } );
+            result.push_back( { {}, fp3d_ui::text( "Activate Relic", "激活遗物" ), invokable ? "" : fp3d_ui::text( "This tool has no usable active function.", "此工具没有可用的主动用途" ), invokable, true } );
         }
     }
     return result;
@@ -172,7 +173,7 @@ model capture( avatar &you, map &here, std::optional<tripoint_abs_ms> nearby_tar
                 continue;
             }
             const size_t child_group = result.groups.size();
-            result.groups.push_back( { remove_color_tags( object.tname() ) + " / 口袋 " + std::to_string( ++number ), loc,
+            result.groups.push_back( { remove_color_tags( object.tname() ) + fp3d_ui::text( " / Pocket ", " / 口袋 " ) + std::to_string( ++number ), loc,
                                        units::to_milliliter( pocket->volume_capacity() ) / 1000.0f, 0, near, {} } );
             auto &record = result.groups[child_group];
             const auto pocket_name = pocket->get_name().translated();
@@ -191,7 +192,7 @@ model capture( avatar &you, map &here, std::optional<tripoint_abs_ms> nearby_tar
             }
         }
     };
-    result.groups.push_back( { "手持与穿戴", {}, 0, 0, false, {} } );
+    result.groups.push_back( { fp3d_ui::text( "Wielded and Worn", "手持与穿戴" ), {}, 0, 0, false, {} } );
     if( auto weapon = you.get_wielded_item() ) {
         append( weapon, 0, true );
     }
@@ -208,7 +209,7 @@ model capture( avatar &you, map &here, std::optional<tripoint_abs_ms> nearby_tar
             auto objects = here.i_at( p );
             const auto offset = p - you.pos_bub( here );
             const size_t index = result.groups.size();
-            const std::string source = here.has_furn( p ) ? here.furn( p ).obj().name() : "地面";
+            const std::string source = here.has_furn( p ) ? here.furn( p ).obj().name() : fp3d_ui::text( "Ground", "地面" );
             result.groups.push_back( { source + " (" + std::to_string( offset.x() ) + "," + std::to_string( offset.y() ) + ") / z=" + std::to_string( p.z() ), {}, 0, 0, true, {}, here.get_abs( p ), false } );
             result.groups[index].capacity_l = units::to_milliliter( here.max_volume( p ) ) / 1000.0f;
             result.groups[index].used_l = units::to_milliliter( objects.stored_volume() ) / 1000.0f;
@@ -227,7 +228,7 @@ model capture( avatar &you, map &here, std::optional<tripoint_abs_ms> nearby_tar
             if( const auto cargo = here.veh_at( p ).cargo(); cargo && !cargo->part().is_cleaner_on() ) {
                 auto storage = cargo->items();
                 const size_t cargo_group = result.groups.size();
-                result.groups.push_back( { "车辆 / " + cargo->vehicle().name + " / " + cargo->info().name(), {},
+                result.groups.push_back( { fp3d_ui::text( "Vehicle / ", "车辆 / " ) + cargo->vehicle().name + " / " + cargo->info().name(), {},
                                            units::to_milliliter( storage.max_volume() ) / 1000.0f,
                                            units::to_milliliter( storage.stored_volume() ) / 1000.0f, true, {}, here.get_abs( p ), true } );
                 result.groups[cargo_group].source_sprite = "vp_" + cargo->info().id.str();
@@ -312,7 +313,7 @@ std::vector<std::string> slot_names( avatar &you )
     refresh_slots( you );
     std::vector<std::string> names;
     for( const auto &slot : slots ) {
-        names.push_back( slot ? remove_color_tags( slot->tname() ) : "空" );
+        names.push_back( slot ? remove_color_tags( slot->tname() ) : fp3d_ui::text( "Empty", "空" ) );
     }
     return names;
 }
@@ -363,23 +364,23 @@ bool can_insert( const operation &action, avatar &you, const map &here, std::str
         return true;
     }
     if( !accessible( action.destination, you, here ) ) {
-        error = "目标容器无法触及。";
+        error = fp3d_ui::text( "The destination container is out of reach.", "目标容器无法触及。" );
         return false;
     }
     const auto loc = action.items.front().first;
     if( action.destination == loc ) {
-        error = "不能把物品放入自身。";
+        error = fp3d_ui::text( "You can't put an item inside itself.", "不能把物品放入自身。" );
         return false;
     }
     for( const auto &part : action.items ) {
         if( !accessible( part.first, you, here ) || part.second <= 0 || part.second > part.first->count() ) {
-            error = "物品已变化或无法触及，请重新打开面板。";
+            error = fp3d_ui::text( "This item changed or is out of reach. Reopen the panel.", "物品已变化或无法触及，请重新打开面板。" );
             return false;
         }
         auto ancestor = action.destination;
         while( ancestor ) {
             if( ancestor == part.first ) {
-                error = "不能把容器放入自身或其内部。";
+                error = fp3d_ui::text( "You can't put a container inside itself or into one of its contents.", "不能把容器放入自身或其内部。" );
                 return false;
             }
             if( !ancestor.has_parent() ) {
@@ -391,18 +392,18 @@ bool can_insert( const operation &action, avatar &you, const map &here, std::str
     if( action.destination_pocket >= 0 ) {
         const auto pockets = action.destination->get_all_contained_pockets();
         if( static_cast<size_t>( action.destination_pocket ) >= pockets.size() ) {
-            error = "指定口袋不存在。";
+            error = fp3d_ui::text( "The selected pocket doesn't exist.", "指定口袋不存在。" );
             return false;
         }
         const item_pocket *pocket = pockets[action.destination_pocket];
         if( !pocket->is_type( pocket_type::CONTAINER ) || pocket->sealed() ) {
-            error = "指定口袋已封闭或不可用。";
+            error = fp3d_ui::text( "The selected pocket is sealed or unavailable.", "指定口袋已封闭或不可用。" );
             return false;
         }
         for( const auto &part : action.items ) {
             if( part.first.has_parent() && part.first.parent_item() == action.destination &&
                 pocket->has_item( *part.first ) ) {
-                error = "物品已经在这个口袋中。";
+                error = fp3d_ui::text( "This item is already in that pocket.", "物品已经在这个口袋中。" );
                 return false;
             }
             item candidate( *part.first );
@@ -410,14 +411,14 @@ bool can_insert( const operation &action, avatar &you, const map &here, std::str
                 candidate.charges = 1;
             }
             if( !pocket->can_contain( candidate ).success() ) {
-                error = "指定口袋无法容纳这件物品。";
+                error = fp3d_ui::text( "The item doesn't fit in the selected pocket.", "指定口袋无法容纳这件物品。" );
                 return false;
             }
         }
     } else {
         for( const auto &part : action.items ) {
             if( part.first.has_parent() && part.first.parent_item() == action.destination ) {
-                error = "物品已经在此容器内。";
+                error = fp3d_ui::text( "This item is already in that container.", "物品已经在此容器内。" );
                 return false;
             }
             item candidate( *part.first );
@@ -425,7 +426,7 @@ bool can_insert( const operation &action, avatar &you, const map &here, std::str
                 candidate.charges = action.best_effort ? 1 : part.second;
             }
             if( !action.destination->can_contain_directly( candidate ).success() ) {
-                error = "目标容器无法容纳这件物品。";
+                error = fp3d_ui::text( "The item doesn't fit in the destination container.", "目标容器无法容纳这件物品。" );
                 return false;
             }
         }
@@ -453,7 +454,7 @@ bool execute( const operation &action, avatar &you, map &here, std::string *erro
             position = here.get_bub( *action.crafting_position );
             if( position->z() != you.pos_bub( here ).z() ||
                 rl_dist( *position, you.pos_bub( here ) ) > 1 ) {
-                return fail( "制作位置已无法触及，请重新打开工作台。" );
+                return fail( fp3d_ui::text( "The crafting location is out of reach. Reopen the workbench.", "制作位置已无法触及，请重新打开工作台。" ) );
             }
         }
         if( !fp3d_crafting::start( you, action.crafting_recipe, action.crafting_batch, crafting_error,
@@ -466,7 +467,7 @@ bool execute( const operation &action, avatar &you, map &here, std::string *erro
         if( !action.talking_npc_id || !action.destination_tile || !action.follower_command ||
             !fp3d_journal::issue_order( you, here, *action.talking_npc_id, *action.destination_tile,
                                         *action.follower_command ) ) {
-            return fail( "此人物已变化、不可见或无法听从该命令，请刷新队友页。" );
+            return fail( fp3d_ui::text( "This character is no longer available for that command. Refresh the Companions tab.", "此人物已变化、不可见或无法听从该命令，请刷新队友页。" ) );
         }
         return true;
     }
@@ -482,7 +483,7 @@ bool execute( const operation &action, avatar &you, map &here, std::string *erro
             }
         }
         if( batch.items.empty() ) {
-            return fail( "选中的物品都无法放入目标容器。" );
+            return fail( fp3d_ui::text( "None of the selected items fit in the destination container.", "选中的物品都无法放入目标容器。" ) );
         }
         const drop_locations eligible = batch.items;
         batch.items.remove_if( [&]( const drop_location &part ) {
@@ -500,7 +501,7 @@ bool execute( const operation &action, avatar &you, map &here, std::string *erro
         if( batch.items.size() < action.items.size() ) {
             const auto count = action.items.size() - batch.items.size();
             if( error ) {
-                *error = string_format( "%zu 项未单独转移。", count );
+                *error = string_format( fp3d_ui::text( "%zu items were not transferred individually.", "%zu 项未单独转移。" ), count );
             }
         }
         // Each item has already been checked. The activity rechecks fit against
@@ -508,7 +509,7 @@ bool execute( const operation &action, avatar &you, map &here, std::string *erro
         for( const auto &part : batch.items ) {
             auto source = part.first;
             if( !avatar_action::check_stealing( you, *source ) ) {
-                return fail( "没有权限移动该物品。" );
+                return fail( fp3d_ui::text( "You're not allowed to move this item.", "没有权限移动该物品。" ) );
             }
         }
         you.assign_activity( insert_item_activity_actor( batch.destination, batch.items ) );
@@ -521,12 +522,12 @@ bool execute( const operation &action, avatar &you, map &here, std::string *erro
         return fail( insert_error );
     }
     if( action.items.empty() ) {
-        return fail( "没有选择物品。" );
+        return fail( fp3d_ui::text( "No items selected.", "没有选择物品。" ) );
     }
     for( const auto &part : action.items ) {
         if( !accessible( part.first, you, here ) || part.second <= 0 ||
             part.second > part.first->count() ) {
-            return fail( "物品已变化或无法触及，请重新打开面板。" );
+            return fail( fp3d_ui::text( "This item changed or is out of reach. Reopen the panel.", "物品已变化或无法触及，请重新打开面板。" ) );
         }
     }
     // Reject overlapping selection before scheduling an activity: moving a bag
@@ -536,7 +537,7 @@ bool execute( const operation &action, avatar &you, map &here, std::string *erro
             auto ancestor = it->first;
             while( ancestor ) {
                 if( ancestor == other->first ) {
-                    return fail( "不能同时移动相互包含的物品。" );
+                    return fail( fp3d_ui::text( "You can't move a container and its contents as separate items at the same time.", "不能同时移动相互包含的物品。" ) );
                 }
                 if( !ancestor.has_parent() ) {
                     break;
@@ -547,7 +548,7 @@ bool execute( const operation &action, avatar &you, map &here, std::string *erro
             while( ancestor.has_parent() ) {
                 ancestor = ancestor.parent_item();
                 if( ancestor == it->first ) {
-                    return fail( "不能同时移动相互包含的物品。" );
+                    return fail( fp3d_ui::text( "You can't move a container and its contents as separate items at the same time.", "不能同时移动相互包含的物品。" ) );
                 }
             }
         }
@@ -560,7 +561,7 @@ bool execute( const operation &action, avatar &you, map &here, std::string *erro
         case operation_kind::drop:
             for( const auto &part : action.items ) {
                 if( !part.first.held_by( you ) ) {
-                    return fail( "物品已不再由角色持有。" );
+                    return fail( fp3d_ui::text( "You're no longer carrying this item.", "物品已不再由角色持有。" ) );
                 }
             }
             you.drop( action.items, you.pos_bub( here ) );
@@ -571,7 +572,7 @@ bool execute( const operation &action, avatar &you, map &here, std::string *erro
                 auto ancestor = action.destination;
                 while( ancestor ) {
                     if( ancestor == part.first ) {
-                        return fail( "不能把容器放入自身或其内部。" );
+                        return fail( fp3d_ui::text( "You can't put a container inside itself or into one of its contents.", "不能把容器放入自身或其内部。" ) );
                     }
                     if( !ancestor.has_parent() ) {
                         break;
@@ -582,7 +583,7 @@ bool execute( const operation &action, avatar &you, map &here, std::string *erro
             for( const auto &part : action.items ) {
                 auto source = part.first;
                 if( !avatar_action::check_stealing( you, *source ) ) {
-                    return fail( "没有权限移动该物品。" );
+                    return fail( fp3d_ui::text( "You're not allowed to move this item.", "没有权限移动该物品。" ) );
                 }
             }
             you.assign_activity( insert_item_activity_actor( action.destination, action.items ) );
@@ -593,23 +594,23 @@ bool execute( const operation &action, avatar &you, map &here, std::string *erro
             return true;
         case operation_kind::place: {
             if( !action.destination_tile ) {
-                return fail( "目的地无法触及，请重新选择。" );
+                return fail( fp3d_ui::text( "That destination is out of reach. Choose another one.", "目的地无法触及，请重新选择。" ) );
             }
             const auto target = here.get_bub( *action.destination_tile );
             if( target.z() != you.posz() || !here.inbounds( target ) ||
                 square_dist( target, you.pos_bub( here ) ) > 1 || !you.sees( here, target ) ||
                 !here.accessible_items( target ) || !here.could_see_items( target, you ) ) {
-                return fail( "目的地无法触及，请重新选择。" );
+                return fail( fp3d_ui::text( "That destination is out of reach. Choose another one.", "目的地无法触及，请重新选择。" ) );
             }
             const auto cargo = here.veh_at( target ).cargo();
             if( ( action.to_vehicle && !cargo ) ||
                 ( cargo && cargo->part().is_cleaner_on() ) || !here.can_put_items( target ) ) {
-                return fail( "此处不能放置物品。" );
+                return fail( fp3d_ui::text( "You can't put items here.", "此处不能放置物品。" ) );
             }
             const bool own = loc.held_by( you );
             for( const auto &part : action.items ) {
                 if( part.first.held_by( you ) != own ) {
-                    return fail( "请分别移动随身物品和附近物品。" );
+                    return fail( fp3d_ui::text( "Move carried and nearby items separately.", "请分别移动随身物品和附近物品。" ) );
                 }
             }
             if( own && !action.best_effort ) {
@@ -624,7 +625,7 @@ bool execute( const operation &action, avatar &you, map &here, std::string *erro
                         if( action.best_effort ) {
                             continue;
                         }
-                        return fail( "此搬运方式只能移动有权使用的固体物品。" );
+                        return fail( fp3d_ui::text( "This method only moves solid items you're allowed to use.", "此搬运方式只能移动有权使用的固体物品。" ) );
                     }
                     if( own && ( you.is_worn( *part.first ) || part.first == you.get_wielded_item() ) ) {
                         continue;
@@ -637,7 +638,7 @@ bool execute( const operation &action, avatar &you, map &here, std::string *erro
                     quantities.push_back( part.second );
                 }
                 if( items.empty() ) {
-                    return fail( "没有可移动的物品。" );
+                    return fail( fp3d_ui::text( "No items to move.", "没有可移动的物品。" ) );
                 }
                 if( action.best_effort ) {
                     // The actor consumes from the back. Preserve the caller's
@@ -655,7 +656,7 @@ bool execute( const operation &action, avatar &you, map &here, std::string *erro
         }
         case operation_kind::wield: {
             if( !avatar_action::check_stealing( you, *loc ) ) {
-                return fail( "没有权限持握该物品。" );
+                return fail( fp3d_ui::text( "You're not allowed to wield this item.", "没有权限持握该物品。" ) );
             }
             if( loc == you.get_wielded_item() ) {
                 return true;
@@ -671,7 +672,7 @@ bool execute( const operation &action, avatar &you, map &here, std::string *erro
         }
         case operation_kind::wear:
             if( !you.wear( loc, true ) ) {
-                return fail( "无法穿戴该物品。" );
+                return fail( fp3d_ui::text( "You can't wear this item.", "无法穿戴该物品。" ) );
             }
             return true;
         case operation_kind::takeoff:
@@ -681,7 +682,7 @@ bool execute( const operation &action, avatar &you, map &here, std::string *erro
             const auto choice = std::find_if( options.begin(), options.end(), [&]( const auto &option ) {
                 return option.method == action.use_method && option.relic == action.activate_relic && option.enabled;
             } );
-            if( choice == options.end() ) { return fail( "该用途目前无法使用。" ); }
+            if( choice == options.end() ) { return fail( fp3d_ui::text( "This action is currently unavailable.", "该用途目前无法使用。" ) ); }
             avatar_action::use_item( you, loc, action.use_method, action.activate_relic );
             return true;
         }

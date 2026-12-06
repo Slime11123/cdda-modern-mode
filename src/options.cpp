@@ -2,7 +2,9 @@
 #if defined(TILES) && defined(ENABLE_FP3D)
 #include "fp3d_hud.h"
 #include "fp3d_menu_startup.h"
+#include "fp3d_performance.h"
 #include "fp3d_vrm_catalog.h"
+#include "fp3d_survival_transparency.h"
 #endif
 
 #include <cfloat>
@@ -1087,6 +1089,10 @@ void options_manager::cOpt::setValue( float fSetIn )
 //set value
 void options_manager::cOpt::setValue( int iSetIn )
 {
+    if( sType == "int_map" ) {
+        iSet = getIntPos( iSetIn ) >= 0 ? iSetIn : iDefault;
+        return;
+    }
     if( sType != "int" ) {
         debugmsg( "tried to set an int value to a %s option", sType );
         return;
@@ -1134,12 +1140,7 @@ void options_manager::cOpt::setValue( const std::string &sSetIn )
         ret_val<int> val = try_parse_integer<int>( sSetIn, false );
 
         if( val.success() ) {
-            iSet = val.value();
-
-            auto item = findInt( iSet );
-            if( !item ) {
-                iSet = iDefault;
-            }
+            setValue( val.value() );
         } else {
             debugmsg( "Error parsing option as integer: %s", val.str() );
             iSet = iDefault;
@@ -2132,10 +2133,33 @@ void options_manager::add_options_interface()
                                           to_translation( "Options regarding sidebar interface." ) ),
     [&]( const std::string & page_id ) {
 #if defined(TILES) && defined(ENABLE_FP3D)
+        std::vector<int_and_option> frame_limits;
+        for( int fps : fp3d_performance::frame_limits ) {
+            frame_limits.emplace_back( fps, fps == 0 ? to_translation( "使用游戏默认" ) :
+                                       no_translation( std::to_string( fps ) + " FPS" ) );
+        }
+        add( "FP3D_FPS_LIMIT", page_id, to_translation( "帧率上限" ),
+             to_translation( "限制窗口画面的最高帧率。使用游戏默认时不额外限帧。" ),
+             frame_limits, 0, 0 );
+        add( "FP3D_EXPERIMENTAL_TERRAIN_THREAD", page_id,
+             to_translation( "实验性多线程（3D 地形准备）" ),
+             to_translation( "Prepare the 3D terrain index on a background thread when possible. Does not change turn processing." ),
+             false );
+        add( "FP3D_VSYNC", page_id, to_translation( "垂直同步" ),
+             to_translation( "让硬件渲染器的画面呈现与显示器刷新同步，减少画面撕裂。" ), true );
         add( "FP3D_VIEW", page_id, to_translation( "画面模式" ),
              to_translation( "选择 2D 或 3D 画面，独立于键位和 UI。" ),
         { { "auto", to_translation( "启动器默认" ) }, { "2d", to_translation( "2D" ) },
           { "3d", to_translation( "3D" ) } }, "auto" );
+        add( "FP3D_UPSCALE", page_id, to_translation( "3D 超分（实验）" ),
+             to_translation( "支持原生 3D 和已适配的光影包。不兼容时自动回到原生分辨率。" ),
+        { { "off", to_translation( "关闭" ) }, { "fsr2", to_translation( "FSR 2 质量" ) },
+          { "fsr3", to_translation( "FSR 3.1 质量（仅超分）" ) } }, "off" );
+        add( "FP3D_THIRD_PERSON_AVATAR_FADE", page_id, to_translation( "第三人称镜头靠近时人物虚化" ),
+             to_translation( "开启时，第三人称镜头贴近人物会渐进虚化。关闭时，近距离保持模型原有透明度。" ),
+             true );
+        add( "FP3D_FRAMEGEN", page_id, to_translation( "FSR 3.1 插帧（实验）" ),
+             to_translation( "仅 3D 世界。兼容设备和足够的原始帧率才会插帧，菜单与 HUD 单独绘制。" ), false );
         add( "FP3D_CONTROLS", page_id, to_translation( "操作键位" ),
              to_translation( "经典使用原版键位，现代使用独立 WASD 键位。" ),
         { { "auto", to_translation( "启动器默认" ) }, { "classic", to_translation( "经典" ) },
@@ -2164,10 +2188,21 @@ void options_manager::add_options_interface()
              to_translation( "控制每帧允许用于提取远景数据的预算。" ),
         { { 1, to_translation( "低负载" ) }, { 2, to_translation( "平衡" ) },
           { 3, to_translation( "高性能" ) } }, 2, 2 );
+        add( "FP3D_HORIZONS_LOD_HYSTERESIS", page_id, to_translation( "稳定远景细节切换" ),
+             to_translation( "在细节级别的距离边界留出缓冲，避免镜头移动时反复切换。" ), true );
+        add( "FP3D_HORIZONS_LOD_TRANSITIONS", page_id, to_translation( "分批切换远景细节" ),
+             to_translation( "远景细节级别变化时，将建筑和树冠分几批切换到新网格。" ), true );
         add( "FP3D_HORIZONS_CACHE", page_id, to_translation( "持久化远景缓存" ),
              to_translation( "在用户缓存目录保存高级远景数据。" ), true );
         add( "FP3D_HORIZONS_DH", page_id, to_translation( "自动联动 Iris 原生 DH 程序" ),
              to_translation( "高级远景下尝试编译并运行当前光影包提供的 DH 着色器。" ), true );
+        add( "FP3D_HORIZONS_SHADOWS", page_id, to_translation( "高级远景自动投射阴影" ),
+             to_translation( "允许高级远景在当前渲染器的有效阴影距离内投射阴影。" ), true );
+        add( fp3d_survival_transparency::option, page_id,
+             to_translation( "生存菜单背景透明度 (%)" ),
+             to_translation( "调整 Tab 生存菜单的背景透明度；0% 为不透明。文字和图标保持清晰。" ),
+             fp3d_survival_transparency::minimum, fp3d_survival_transparency::maximum,
+             fp3d_survival_transparency::default_value );
         std::vector<int_and_option> hud_sizes;
         for( int percent = 25; percent <= 200; percent += 25 ) {
             hud_sizes.emplace_back( percent, no_translation( std::to_string( percent ) + "%" ) );
@@ -2191,10 +2226,12 @@ void options_manager::add_options_interface()
         add( "FP3D_PLAYER_VRM", page_id, to_translation( "玩家角色模型" ),
              to_translation( "选择 playermodels 中的 VRM 或 PMX 文件。使用相对路径，留空时显示原版人物贴图。" ),
              fp3d_vrm::default_game_model_selection(), 1024 );
+        add( "FP3D_PLAYER_LAST_3D", page_id, to_translation( "最近使用的 3D 玩家模型" ),
+             to_translation( "从原版人物贴图切回 3D 玩家模型时优先恢复此模型。" ), "", 1024 );
         add( "FP3D_PLAYER_LAST_VRM", page_id, to_translation( "最近使用的 VRM" ),
-             to_translation( "从人物设置切回 VRM 时优先恢复此模型。" ), "", 1024 );
+             to_translation( "旧版 VRM 模型选择记录。" ), "", 1024 );
         add( "FP3D_PLAYER_LAST_PMX", page_id, to_translation( "最近使用的 MMD" ),
-             to_translation( "从人物设置切回 MMD 时优先恢复此 PMX 模型。" ), "", 1024 );
+             to_translation( "旧版 PMX 模型选择记录。" ), "", 1024 );
         add( "FP3D_PLAYER_VRM_SCALE", page_id, to_translation( "玩家模型大小 (%)" ),
              to_translation( "以脚底为锚点缩放 3D 玩家模型。" ), 50, 150, 100 );
         add( "FP3D_PLAYER_VRM_BLINK", page_id, to_translation( "玩家模型自动眨眼" ),

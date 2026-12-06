@@ -5,6 +5,7 @@
 #include <array>
 #include <chrono>
 #include <climits>
+#include <fstream>
 #include <utility>
 #include <vector>
 
@@ -15,7 +16,10 @@
 #include "fp3d_geometry_curved.h"
 #include "fp3d_gpu_camera_math.h"
 #include "mapdata.h"
+#include "options.h"
+#include "path_info.h"
 #include "rng.h"
+#include "sdltiles.h"
 #include "type_id.h"
 
 TEST_CASE( "fp3d_vehicle_paint_preserves_the_dominant_native_palette", "[fp3d][materials][vehicle]" )
@@ -666,6 +670,93 @@ TEST_CASE( "fp3d_sprite_animation_follows_native_frame_weights", "[fp3d][materia
     CHECK( fp3d_materials::choose_sprites_at( plain, 0 ).foreground ==
            fp3d_materials::choose_sprites_at( plain, 2 ).foreground );
 }
+TEST_CASE( "fp3d_npc_body_size_ignores_wide_equipment_canvas", "[fp3d][materials][nogame]" )
+{
+    using namespace fp3d_materials;
+    const std::string id = "fp3d_npc_size_fixture";
+    const cata_path root( cata_path::root_path::user, id );
+    const auto path = root.get_unrelative_path();
+    REQUIRE( std::filesystem::create_directory( path ) );
+    on_out_of_scope remove_fixture( [&] {
+        TILESETS.erase( id );
+        for( const char *file : { "tileset.txt", "tile_config.json", "body.bmp", "gear.bmp" } ) {
+            std::filesystem::remove( path / file );
+        }
+        std::filesystem::remove( path );
+    } );
+    std::ofstream( path / "tileset.txt" ) << "JSON: tile_config.json\nTILESET: body.bmp\n";
+    std::ofstream( path / "tile_config.json" ) << R"json({
+      "tile_info": [{"width": 32, "height": 32, "iso": false, "pixelscale": 1}],
+      "tiles-new": [
+        {"file": "body.bmp", "tiles": [{"id": ["npc_male", "unknown_terrain"], "fg": 0}]},
+        {"file": "gear.bmp", "sprite_width": 64, "sprite_height": 64,
+         "sprite_offset_x": -12, "sprite_offset_y": -32,
+         "tiles": [{"id": "overlay_wielded_fp3d_test", "fg": 1}]}
+      ]
+    })json";
+    const auto write_sprite = [&]( int size, const SDL_Rect &rect, const char *file ) {
+        SDL_Surface_Ptr pixels( SDL_CreateSurface( size, size, SDL_PIXELFORMAT_RGBA32 ) );
+        REQUIRE( pixels );
+        REQUIRE( SDL_FillSurfaceRect( pixels.get(), nullptr, 0 ) );
+        REQUIRE( SDL_FillSurfaceRect( pixels.get(), &rect, SDL_MapSurfaceRGBA( pixels.get(), 255, 255, 255, 255 ) ) );
+        REQUIRE( SDL_SaveBMP( pixels.get(), ( path / file ).string().c_str() ) );
+    };
+    write_sprite( 32, { 9, 4, 14, 26 }, "body.bmp" );
+    write_sprite( 64, { 49, 2, 4, 45 }, "gear.bmp" );
+    SDL_Surface_Ptr screen( SDL_CreateSurface( 128, 128, SDL_PIXELFORMAT_RGBA32 ) );
+    REQUIRE( screen );
+    SDL_Renderer_Ptr renderer( SDL_CreateSoftwareRenderer( screen.get() ) );
+    REQUIRE( renderer );
+    TILESETS.emplace( id, root );
+    tileset_cache cache;
+    GeometryRenderer_Ptr geometry = std::make_unique<DefaultGeometryRenderer>();
+    restore_on_out_of_scope restore_tiles( tilecontext );
+    tilecontext = std::make_shared<cata_tiles>( renderer, geometry, cache );
+    const auto set = cache.load_tileset( id, renderer, false, false, false, true );
+    REQUIRE( set );
+    set_tileset( set, renderer );
+    on_out_of_scope release_atlas( [] { release(); } );
+
+    fp3d_snapshot::sprite plain;
+    plain.id = "npc_male";
+    plain.kind = fp3d_snapshot::sprite_kind::character;
+    auto equipped = plain;
+    equipped.overlays.emplace_back( "wielded_fp3d_test", "" );
+    fp3d_snapshot::scene_snapshot scene;
+    scene.sprites = { plain, equipped };
+    prepare( scene );
+
+    const auto projected_body = []( const fp3d_snapshot::sprite &image ) {
+        sprite_quad quad;
+        const auto *alpha = sprite_alpha( image, 0, &quad );
+        REQUIRE( alpha );
+        const int x = static_cast<int>( -quad.left / ( quad.right - quad.left ) * alpha->width );
+        int head = -1, feet = -1;
+        for( int y = 0; y < alpha->height; ++y ) {
+            if( alpha->opaque( x, y ) ) {
+                if( head < 0 ) {
+                    head = y;
+                }
+                feet = y + 1;
+            }
+        }
+        REQUIRE( feet > head );
+        const float step = ( quad.top - quad.bottom ) / alpha->height;
+        return std::pair{ quad.top - head * step, quad.top - feet * step };
+    };
+    const auto body = projected_body( plain );
+    const auto armed = projected_body( equipped );
+    CHECK( armed.first == Approx( body.first ).margin( .06f ) );
+    CHECK( armed.second == Approx( body.second ).margin( .06f ) );
+    CHECK( armed.second == Approx( 0.f ).margin( .06f ) );
+    const auto uv = sprite_frame_uv( equipped, 0, 0 );
+    const auto facing = sprite_billboard( equipped, uv );
+    equipped.mirrored = true;
+    const auto mirrored = sprite_billboard( equipped, uv );
+    CHECK( mirrored.left == -facing.right );
+    CHECK( mirrored.right == -facing.left );
+}
+
 TEST_CASE( "fp3d_sprite_animation_keeps_every_native_frame_in_the_atlas",
            "[fp3d][materials][animation]" )
 {

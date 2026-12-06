@@ -54,6 +54,9 @@ bool menu_demo_spectator_visibility();
 #include "event.h"
 #include "event_bus.h"
 #include "faction.h"
+#if defined(TILES) && defined(ENABLE_FP3D_ITEM_ANIMATIONS)
+#include "fp3d_equipment_activity.h"
+#endif
 #include "fault.h"
 #include "field.h"
 #include "field_type.h"
@@ -9998,11 +10001,20 @@ std::map<mtype_id, int> const &Character::get_moncams() const
 Character::moncam_cache_t Character::get_active_moncams() const
 {
     moncam_cache_t ret;
-    for( monster const &mon : g->all_monsters() ) {
-        for( const std::pair<const mtype_id, int> &moncam : get_moncams() ) {
-            if( mon.type->id == moncam.first && mon.friendly != 0 &&
-                rl_dist( get_avatar().pos_abs(), mon.pos_abs() ) < moncam.second ) {
-                ret.insert( { &mon, mon.pos_abs() } );
+    const auto &ranges = get_moncams();
+    if( ranges.empty() ) {
+        return ret;
+    }
+    const tripoint_abs_ms observer = get_avatar().pos_abs();
+    for( const monster &mon : g->all_monsters() ) {
+        if( mon.friendly == 0 ) {
+            continue;
+        }
+        const auto range = ranges.find( mon.type->id );
+        if( range != ranges.end() ) {
+            const tripoint_abs_ms position = mon.pos_abs();
+            if( rl_dist( observer, position ) < range->second ) {
+                ret.insert( { &mon, position } );
             }
         }
     }
@@ -13258,6 +13270,11 @@ bool Character::wield( item &it, std::optional<int> obtain_cost )
         inv->update_cache_with_item( *wielded );
         cata::event e = cata::event::make<event_type::character_wields_item>( getID(), last_item );
         get_event_bus().send_with_talker( this, &wielded, e );
+#if defined(TILES) && defined(ENABLE_FP3D_ITEM_ANIMATIONS)
+        if( is_avatar() && !combine_stacks ) {
+            fp3d_compositor::player_activity_started( fp3d_player_model::activity_action::wield, std::nullopt );
+        }
+#endif
     } else {
         last_item = to_wield.typeId();
         get_event_bus().send<event_type::character_wields_item>( getID(), item().typeId() );
@@ -13323,7 +13340,8 @@ bool Character::wield_contents( item &container, item *internal_item, bool penal
     mv -= il.obtain_cost( *this );
     mv += item_retrieve_cost( *internal_item, container, penalties, base_cost );
 
-    if( internal_item->stacks_with( weapon, true ) ) {
+    const bool combine_stacks = internal_item->stacks_with( weapon, true );
+    if( combine_stacks ) {
         weapon.combine( *internal_item );
     } else {
         weapon = std::move( *internal_item );
@@ -13342,6 +13360,11 @@ bool Character::wield_contents( item &container, item *internal_item, bool penal
     item_location loc( *this, &weapon );
     cata::event e = cata::event::make<event_type::character_wields_item>( getID(), weapon.typeId() );
     get_event_bus().send_with_talker( this, &loc, e );
+#if defined(TILES) && defined(ENABLE_FP3D_ITEM_ANIMATIONS)
+    if( is_avatar() && !combine_stacks ) {
+        fp3d_compositor::player_activity_started( fp3d_player_model::activity_action::wield, std::nullopt );
+    }
+#endif
 
     return true;
 }

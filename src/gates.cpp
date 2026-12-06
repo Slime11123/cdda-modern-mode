@@ -20,6 +20,9 @@
 #include "debug.h"
 #include "enums.h"
 #include "flexbuffer_json.h"
+#include "fp3d_compositor.h"
+#include "fp3d_door_activity.h"
+#include "fp3d_player_actions.h"
 #include "game.h" // TODO: This is a circular dependency
 #include "generic_factory.h"
 #include "iexamine.h"
@@ -275,6 +278,11 @@ void gates::open_gate( const tripoint_bub_ms &pos, Character &p )
 void doors::close_door( map &m, Creature &who, const tripoint_bub_ms &closep )
 {
     bool didit = false;
+#if defined(TILES) && defined(ENABLE_FP3D)
+    const ter_id previous_terrain = m.ter( closep );
+    const furn_id previous_furniture = m.furn( closep );
+    bool vehicle_door_closed = false;
+#endif
     const bool inside = !m.is_outside( who.pos_bub() );
 
     const Creature *const mon = get_creature_tracker().creature_at( closep );
@@ -304,7 +312,14 @@ void doors::close_door( map &m, Creature &who, const tripoint_bub_ms &closep )
             }
             Character *ch = who.as_character();
             if( ch && veh->can_close( closable, *ch ) ) {
+#if defined(TILES) && defined(ENABLE_FP3D)
+                const vehicle_part &part = veh->part( closable );
+                const bool open_door = part.open && fp3d_door_activity::is_vehicle_door( part );
+#endif
                 veh->close( m, closable );
+#if defined(TILES) && defined(ENABLE_FP3D)
+                vehicle_door_closed = open_door && !veh->part( closable ).open;
+#endif
                 //~ %1$s - vehicle name, %2$s - part name
                 who.add_msg_if_player( _( "You close the %1$s's %2$s." ), veh->name, veh->part( closable ).name() );
                 didit = true;
@@ -370,6 +385,21 @@ void doors::close_door( map &m, Creature &who, const tripoint_bub_ms &closep )
     if( didit ) {
         // TODO: Vary this? Based on strength, broken legs, and so on.
         who.mod_moves( -90 );
+#if defined(TILES) && defined(ENABLE_FP3D)
+        const ter_id terrain = m.ter( closep );
+        const furn_id furniture = m.furn( closep );
+        const bool closed_door = vehicle_door_closed ||
+                                 ( previous_terrain != terrain &&
+                                   ( fp3d_door_activity::map_door( previous_terrain.obj() ) ||
+                                     fp3d_door_activity::map_door( terrain.obj() ) ) ) ||
+                                 ( previous_furniture != furniture &&
+                                   ( fp3d_door_activity::map_door( previous_furniture.obj() ) ||
+                                     fp3d_door_activity::map_door( furniture.obj() ) ) );
+        if( who.is_avatar() && closed_door ) {
+            fp3d_compositor::player_activity_started( fp3d_player_model::activity_action::door_interact,
+                    m.get_abs( closep ) );
+        }
+#endif
     }
 }
 

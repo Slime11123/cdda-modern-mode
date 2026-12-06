@@ -13,16 +13,13 @@
 
 #include "fp3d_material_aux.h"
 #include "calendar.h"
+#include "fp3d_horizons.h"
 #include "sdl_wrappers.h"
 #include "sprite_alpha_mask.h"
 
 class Character;
 class tileset;
 struct tile_type;
-namespace fp3d_horizons
-{
-struct region;
-}
 namespace fp3d_snapshot
 {
 struct cell;
@@ -46,6 +43,9 @@ struct uv_rect {
     float right;
     float bottom;
 };
+struct sprite_quad {
+    float left, right, bottom, top;
+};
 struct field_frame {
     int ticks;
     std::optional<uv_rect> uv;
@@ -61,8 +61,9 @@ std::vector<field_frame> sprite_animation_gpu( const fp3d_snapshot::sprite &imag
 // 3D view never runs faster or slower with the frame rate. phase desynchronises
 // equal creatures standing on different tiles. Null when nothing is resident.
 float sprite_aspect( const std::optional<uv_rect> &uv );
+sprite_quad sprite_billboard( const fp3d_snapshot::sprite &image, const std::optional<uv_rect> &uv );
 const sprite_alpha_mask *sprite_alpha( const fp3d_snapshot::sprite &image, std::int64_t now_ms,
-                                       float *aspect = nullptr );
+                                       sprite_quad *billboard = nullptr );
 std::optional<uv_rect> sprite_frame_uv( const fp3d_snapshot::sprite &image,
                                        std::int64_t now_ms, unsigned phase );
 
@@ -101,7 +102,7 @@ void prepare( const fp3d_snapshot::scene_snapshot &scene,
               const fp3d_snapshot::cell *preview = nullptr,
               const fp3d_snapshot::sprite *pickup_item = nullptr, bool iris_glass = false,
               bool iris_opaque = false, bool iris_water_bed = false,
-              const std::vector<std::shared_ptr<const fp3d_horizons::region>> &horizons = {} );
+              const std::vector<fp3d_horizons::visible_region> &horizons = {} );
 // An independently owned menu icon, not a UV borrowed from the world atlas.
 SDL_Texture_Ptr character_icon( const Character &character );
 SDL_Texture_Ptr item_icon( const fp3d_snapshot::sprite &image );

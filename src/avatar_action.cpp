@@ -24,6 +24,9 @@
 #include "debug.h"
 #include "enums.h"
 #include "flag.h"
+#include "fp3d_compositor.h"
+#include "fp3d_door_activity.h"
+#include "fp3d_player_actions.h"
 #include "game.h"
 #include "game_constants.h"
 #include "game_inventory.h"
@@ -549,11 +552,20 @@ bool avatar_action::move( avatar &you, map &m, const tripoint_rel_ms &d )
             return true;
         } else {
             door_name = veh1->part( dpart ).name();
+#if defined(TILES) && defined(ENABLE_FP3D)
+            const int door = fp3d_door_activity::closed_vehicle_door( *veh1, dpart, outside_vehicle );
+#endif
             if( outside_vehicle ) {
                 veh1->open_all_at( m, dpart );
             } else {
                 veh1->open( m, dpart );
             }
+#if defined(TILES) && defined(ENABLE_FP3D)
+            if( door >= 0 && veh1->part( door ).open ) {
+                fp3d_compositor::player_activity_started( fp3d_player_model::activity_action::door_interact,
+                        m.get_abs( dest_loc ) );
+            }
+#endif
             //~ %1$s - vehicle name, %2$s - part name
             you.add_msg_if_player( _( "You open the %1$s's %2$s." ), veh1->name, door_name );
         }

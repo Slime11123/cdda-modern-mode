@@ -1,3 +1,4 @@
+#include "fp3d_ui_language.h"
 #pragma once
 #ifndef CATA_SRC_FP3D_MAP_H
 #define CATA_SRC_FP3D_MAP_H
@@ -15,7 +16,7 @@ namespace fp3d_map
 {
 struct cell {
     tripoint_abs_omt position;
-    std::string name = "未探索";
+    std::string name = fp3d_ui::text( "Unexplored", "未探索" );
     std::string symbol;
     // Native overmap tileset ID at this exact vision level.
     std::string tileset_id;

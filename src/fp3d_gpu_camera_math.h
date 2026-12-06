@@ -1,6 +1,7 @@
 #pragma once
 #ifndef CATA_SRC_FP3D_GPU_CAMERA_MATH_H
 #define CATA_SRC_FP3D_GPU_CAMERA_MATH_H
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <optional>
@@ -23,6 +24,58 @@ struct matrix4 {
         return result;
     }
 };
+
+// Top-to-bottom texture UV, as used by SDL attachments and Iris.
+inline std::array<float, 4> screen_bounds( const matrix4 &camera, const std::array<float, 3> &center,
+        const std::array<float, 3> &extent, const std::array<float, 2> &padding )
+{
+    std::array<float, 4> rect{ 1.f, 1.f, 0.f, 0.f };
+    const float center_w = camera.transform( center[0], center[1], center[2] )[3];
+    const float extent_w = std::abs( camera.elements[12] ) * extent[0] +
+                           std::abs( camera.elements[13] ) * extent[1] +
+                           std::abs( camera.elements[14] ) * extent[2];
+    if( center_w + extent_w <= 0.f ) {
+        return rect;
+    }
+    for( float x : { -extent[0], extent[0] } ) {
+        for( float y : { -extent[1], extent[1] } ) {
+            for( float z : { -extent[2], extent[2] } ) {
+                const auto clip = camera.transform( center[0] + x, center[1] + y, center[2] + z );
+                if( clip[3] <= 0.f ) {
+                    // The volume straddles the eye and its projection is unbounded.
+                    return { 0.f, 0.f, 1.f, 1.f };
+                }
+                const float u = .5f + .5f * clip[0] / clip[3];
+                const float v = .5f - .5f * clip[1] / clip[3];
+                rect[0] = std::min( rect[0], u - padding[0] );
+                rect[1] = std::min( rect[1], v - padding[1] );
+                rect[2] = std::max( rect[2], u + padding[0] );
+                rect[3] = std::max( rect[3], v + padding[1] );
+            }
+        }
+    }
+    return rect;
+}
+
+inline bool sphere_intersects_clip( const matrix4 &camera, const std::array<float, 3> &center,
+                                    float radius, float horizontal_padding = 0.f, float vertical_padding = 0.f )
+{
+    const auto clip = camera.transform( center[0], center[1], center[2] );
+    const auto outside = [&]( unsigned axis, float sign, float depth_factor ) {
+        const auto normal = [&]( unsigned col ) {
+            return sign * camera.elements[4 * axis + col] + depth_factor * camera.elements[12 + col];
+        };
+        const float distance = sign * clip[axis] + depth_factor * clip[3];
+        const float reach = radius * std::hypot( normal( 0 ), normal( 1 ), normal( 2 ) );
+        const float margin = 1e-4f + 1e-5f * std::abs( clip[3] );
+        return std::isfinite( distance ) && std::isfinite( reach ) && distance < -reach - margin;
+    };
+    return !( outside( 0, 1.f, 1.f + horizontal_padding ) ||
+              outside( 0, -1.f, 1.f + horizontal_padding ) ||
+              outside( 1, 1.f, 1.f + vertical_padding ) ||
+              outside( 1, -1.f, 1.f + vertical_padding ) ||
+              outside( 2, 1.f, 0.f ) || outside( 2, -1.f, 1.f ) );
+}
 struct camera {
     float yaw_degrees = 0;
     float pitch_degrees = 0;

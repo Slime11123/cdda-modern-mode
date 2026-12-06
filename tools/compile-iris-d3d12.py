@@ -90,7 +90,7 @@ NATIVE_WATER_INPUTS = {
     "cata_iris_instance_offset": "vec4", "cata_iris_atlas_rect": "vec4",
     "cata_iris_instance_tint": "vec4", "cata_iris_normal": "vec3", "cata_iris_tangent": "uint",
 }
-NATIVE_TERRAIN_INPUTS = {**NATIVE_WATER_INPUTS, "cata_iris_terrain_light": "uint"}
+NATIVE_TERRAIN_INPUTS = {**NATIVE_WATER_INPUTS, "cata_iris_terrain_light": "uvec2"}
 SHADOW_REPLAY_BUFFERS = {
     9: "CataIrisReplayVertices", 10: "CataIrisReplayIndices", 11: "CataIrisReplayInstances",
 }
@@ -436,6 +436,416 @@ vec3 cata_iris_wind_wave(vec3 wave) {
 """])
 
 
+def shader_function(source, name):
+    """Return the complete preprocessed definition, never a call or prototype."""
+    match = re.search(rf"\b\w+\s+{name}\s*\([^{{}};]*\)\s*\{{", source)
+    if not match:
+        return None
+    depth = 1
+    for token in re.finditer(r"[{}]", source[match.end():]):
+        depth += 1 if token[0] == "{" else -1
+        if not depth:
+            return source[match.start():match.end() + token.end()]
+    return None
+
+
+def lower_photon_cloud_weather(source):
+    """Bind Photon's volumetric clouds to CDDA weather and sea-level height."""
+    parameters = shader_function(source, "get_clouds_parameters")
+    if parameters and "cata_iris_cloud_cover" not in source:
+        begin = re.search(r"\bCloudsParameters\s+params\s*;", parameters)
+        low = re.search(r"\bparams\.l0_coverage\s*=\s*clouds_l0_coverage\s*\(", parameters)
+        high = re.search(r"\bparams\.cirrus_amount\s*=\s*clouds_cirrus_amount\s*\(\s*weather\s*\)\s*;",
+                         parameters)
+        top = re.search(r"\bparams\.cirrocumulus_amount\s*=\s*clouds_cirrocumulus_amount\s*\(\s*weather\s*\)\s*;",
+                        parameters)
+        if begin and low and high and top and begin.end() < low.start() < high.start() < top.start():
+            weather = """
+    // CDDA's cloud cover follows the current weather, while Photon adds
+    // local and time-of-day variation. Use the same blend in all consumers,
+    // including the low cloud coverage map and cloud shadow rendering.
+    float cata_cover = smoothstep(0.0, 0.85, cata_iris_cloud_cover);
+    if (cata_iris_cloud_cover >= 0.0) {
+        weather.humidity = mix(weather.humidity, mix(0.38, 0.99, cata_cover), 0.86);
+    }
+"""
+            veil = """
+    if (cata_iris_cloud_cover >= 0.0) {
+        // Keep wispy upper clouds as accents instead of a white veil over
+        // the three-dimensional low cumulus. Preserve pack coverage sliders.
+        params.cirrus_amount *= mix(0.44, 0.20, cata_cover);
+        params.cirrocumulus_amount *= mix(0.87, 0.58, cata_cover);
+    }
+"""
+            lowered = (parameters[:begin.end()] + weather + parameters[begin.end():top.end()]
+                       + veil + parameters[top.end():])
+            source = source.replace(parameters,
+                                    "uniform float cata_iris_cloud_cover = -1.0;\n" + lowered, 1)
+    # Iris's native eyeAltitude is already relative to sea level (CDDA z=0).
+    # Match only Photon's cloud positions that subtract Minecraft's sea level.
+    # Use one origin for render, history reprojection, and shadows.
+    sea = r"(?:SEA_LEVEL|[0-9]+(?:\.[0-9]*)?)"
+    if (("draw_clouds" in source or "reproject_clouds" in source)
+            and "clouds_cumulus_radius" in source and "clouds_cirrus_radius" in source):
+        origins = (r"(?P<scale>\b(?:CLOUDS_SCALE|[0-9]+(?:\.[0-9]*)?))\s*\*\s*\(\s*"
+                   r"eyeAltitude\s*-\s*" + sea + r"\s*\)(?=\s*\+\s*planet_radius\b)")
+        source = re.sub(origins, r"\g<scale> * eyeAltitude", source)
+    if "clouds_cumulus_top_radius" in source and "unproject_cloud_shadow_map" in source:
+        origin = (r"(?P<sum>\b(?:scene_pos|ray_origin)\.y\s*\+\s*eyeAltitude)\s*-\s*"
+                  + sea + r"(?=\s*\))")
+        source = re.sub(origin, r"\g<sum>", source)
+    return source
+
+
+def lower_photon_motion_history(source):
+    """Reject unreliable Photon TAA history at fast-moving silhouettes.
+
+    The nearest-depth dilation is useful on continuous surfaces, but a sky
+    pixel beside a thin post inherits the post's motion. With no previous
+    depth test it can then sample the post's old silhouette. Sky-only samples
+    should reproject by rotation, not follow translation of the camera.
+    Only lower the known native-resolution resolve, not TAAU or other packs.
+    """
+    if not re.search(r"\bconst\s+float\s+taau_render_scale\s*=\s*1(?:\.0+)?\s*;", source):
+        return source
+    main = shader_function(source, "main")
+    if not main or "cata_motion_rejection" in main:
+        return source
+    # A TAAU resolve ages reconstructed samples differently even at 1x.
+    if re.search(r"\bcatmull_rom_filter\s*\(\s*colortex0\b", main):
+        return source
+    projection = re.search(
+        r"\bvec2\s+velocity\s*=\s*closest\.xy\s*-\s*"
+        r"reproject_scene_space\(\s*closest_scene\s*,\s*hand\s*,\s*is_lod\s*\)\.xy\s*;\s*"
+        r"vec2\s+previous_uv\s*=\s*uv\s*-\s*velocity\s*;",
+        main,
+    )
+    finish = re.search(
+        r"\bresult\s*=\s*vec4\(\s*current_color\s*,\s*pixel_age\s*\*\s*offcenter_rejection\s*\)\s*;",
+        main,
+    )
+    blend = re.search(
+        r"\bcurrent_color\s*=\s*mix\(\s*history_color\s*,\s*current_color\s*,\s*alpha\s*\)\s*;",
+        main,
+    )
+    if not (projection and finish and blend and projection.end() < blend.start() < finish.start()):
+        return source
+    dh_depth = re.search(
+        r"\bclosest_lod\s*=\s*get_closest_fragment\(\s*(dhDepthTex(?:0)?)\s*,\s*texel\s*\)", main
+    )
+    # Compare depths from the same projection and reject history at a
+    # near/DH boundary when depth dilation picked the other surface.
+    center = """
+    float cata_center_depth = texelFetch(depthtex0, texel, 0).r;
+    bool cata_center_is_sky = cata_center_depth >= 1.0 && !is_lod;
+    bool cata_matching_projection = !is_lod;
+    bool cata_depth_boundary = false;
+    bool cata_hand = hand;
+"""
+    if dh_depth:
+        center = f"""
+    float cata_center_near = texelFetch(depthtex0, texel, 0).r;
+    float cata_center_lod = texelFetch({dh_depth[1]}, texel, 0).r;
+    float cata_center_depth = cata_center_near >= 1.0 && cata_center_lod < 1.0 ? cata_center_lod : cata_center_near;
+    bool cata_center_uses_lod = cata_center_near >= 1.0 && cata_center_lod < 1.0;
+    bool cata_center_is_sky = cata_center_near >= 1.0 && cata_center_lod >= 1.0;
+    bool cata_matching_projection = cata_center_uses_lod == is_lod;
+    bool cata_depth_boundary = !cata_matching_projection;
+    // At the seam, dilation may have picked a neighboring near-geometry pixel.
+    // Use the center DH point for both the history lookup and its depth check.
+    if (cata_center_uses_lod) {{
+        is_lod = true;
+        closest = vec3(uv, cata_center_lod);
+        closest_view = screen_to_view_space(closest, false, true);
+        closest_scene = view_to_scene_space(closest_view);
+    }}
+    bool cata_hand = hand && !is_lod;
+"""
+    intro = "\n    float cata_reference_depth = closest.z;\n" + center + """
+    bool cata_sky = cata_center_is_sky && closest.z >= 1.0 && !is_lod;
+    vec3 cata_previous = reproject_scene_space(closest_scene, cata_hand || cata_sky, is_lod);
+    vec2 velocity = closest.xy - cata_previous.xy;
+    vec2 previous_uv = cata_previous.xy + (uv - closest.xy);
+    float cata_motion_pixels = length(velocity * view_res);
+    float cata_relative_depth_gap = (cata_center_depth - cata_reference_depth)
+        / max(1.0 - cata_reference_depth, 1e-5);
+    bool cata_edge = cata_depth_boundary || (cata_matching_projection && cata_relative_depth_gap > 0.12);
+    float cata_motion_rejection = cata_edge
+        ? smoothstep(0.75, 3.0, cata_motion_pixels)
+        : smoothstep(1.5, 9.0, cata_motion_pixels);
+    // A revealed sky pixel may be farther than the dilation radius from
+    // the new silhouette. Its own rotational velocity can still be zero.
+    if (cata_center_is_sky) {
+        float cata_camera_step = length(cameraPosition - previousCameraPosition);
+        cata_motion_rejection = max(cata_motion_rejection,
+                                    smoothstep(0.025, 0.12, cata_camera_step));
+    }
+    vec2 cata_half_texel = 0.5 / view_res;
+    bool cata_in_frame = all(greaterThanEqual(previous_uv, cata_half_texel))
+        && all(lessThanEqual(previous_uv, 1.0 - cata_half_texel));
+"""
+    uniforms = """
+uniform sampler2D cata_iris_previous_scene_depth;
+uniform int cata_iris_depth_history_valid;
+uniform vec4 cata_iris_avatar_bounds;
+uniform vec4 cata_iris_previous_avatar_bounds;
+"""
+    if dh_depth:
+        uniforms += """
+uniform sampler2D cata_iris_previous_dh_depth;
+"""
+    else:
+        intro += """
+    const bool cata_center_uses_lod = false;
+"""
+    intro += """
+    // Camera motion alone cannot identify a moving character at a fixed
+    // camera. Reproject the center surface as well as the dilated lookup,
+    // then compare against the actual previously visible depth.
+    if (cata_iris_depth_history_valid == 0) {
+        cata_motion_rejection = 1.0;
+    } else if (cata_in_frame && !cata_hand) {
+        float cata_center_projection_depth = cata_center_is_sky ? 1.0 : cata_center_depth;
+        vec3 cata_center_scene = view_to_scene_space(screen_to_view_space(
+            vec3(uv, cata_center_projection_depth), false, cata_center_uses_lod));
+        vec3 cata_previous_center = reproject_scene_space(
+            cata_center_scene, cata_center_is_sky, cata_center_uses_lod);
+        bool cata_center_in_frame = all(greaterThanEqual(cata_previous_center.xy, cata_half_texel))
+            && all(lessThanEqual(cata_previous_center.xy, 1.0 - cata_half_texel));
+        if (!cata_center_in_frame) {
+            cata_motion_rejection = 1.0;
+        } else {
+            // Validate the depth of the center and control the actual history
+            // sample on revealed silhouettes where dilation chose the foreground.
+            ivec2 cata_previous_texel = ivec2(cata_previous_center.xy * view_res);
+            float cata_previous_near =
+                texelFetch(cata_iris_previous_scene_depth, cata_previous_texel, 0).r;
+            float cata_measured_depth = cata_previous_near;
+            bool cata_previous_uses_lod = false;
+"""
+    if dh_depth:
+        intro += """
+            if (cata_previous_near >= 1.0) {
+                cata_measured_depth = texelFetch(cata_iris_previous_dh_depth, cata_previous_texel, 0).r;
+                cata_previous_uses_lod = cata_measured_depth < 1.0;
+            }
+"""
+    intro += """
+            float cata_depth_tolerance = max(2e-5, (1.0 - cata_previous_center.z) * 0.075);
+            bool cata_previous_is_sky = cata_measured_depth >= 1.0;
+            if (cata_previous_uses_lod != cata_center_uses_lod ||
+                cata_previous_is_sky != cata_center_is_sky ||
+                (!cata_center_is_sky && (cata_previous_center.z < 0.0 || cata_previous_center.z >= 1.0 ||
+                 abs(cata_measured_depth - cata_previous_center.z) > cata_depth_tolerance))) {
+                cata_motion_rejection = 1.0;
+            }
+        }
+    }
+"""
+    intro += """
+    // Depth cannot reject stale colors from alpha blending or motion parallel to
+    // the camera plane. Reject history where this frame or its sample covers
+    // the animated avatar, including the silhouette it has just moved out of.
+    bool cata_avatar_now = all(greaterThan(uv, cata_iris_avatar_bounds.xy))
+        && all(lessThan(uv, cata_iris_avatar_bounds.zw));
+    bool cata_avatar_before = all(greaterThan(previous_uv, cata_iris_previous_avatar_bounds.xy))
+        && all(lessThan(previous_uv, cata_iris_previous_avatar_bounds.zw));
+    if (cata_avatar_now || cata_avatar_before || !cata_in_frame || cata_motion_rejection >= 1.0) {
+        result = vec4(texelFetch(colortex0, texel, 0).rgb, 1.0);
+    } else {
+"""
+    modified = (
+        main[:projection.start()] + intro
+        + main[projection.end():blend.start()]
+        + "alpha = mix(alpha, 1.0, cata_motion_rejection);\n    "
+        + main[blend.start():finish.end()]
+        + "\n    result.a = mix(result.a, 1.0, cata_motion_rejection);\n    }"
+        + main[finish.end():]
+    )
+    return source.replace(main, uniforms + modified, 1)
+
+
+def lower_photon_external_upscale(source):
+    """Export sharp current-frame color for an optional external temporal pass.
+
+    Photon composite4 stores exposure in its history attachment and feeds bloom
+    in the same draw that blends TAA. Keep those outputs and skip only blending.
+    Require the native-scale Photon shape: TAAU grids and other packs need their
+    own integration and must not silently use this path.
+    """
+    if not re.search(r"\bconst\s+float\s+taau_render_scale\s*=\s*1(?:\.0+)?\s*;", source):
+        return source
+    definition = shader_function(source, "main")
+    if not definition or "cata_iris_external_upscale" in source:
+        return source
+    start = re.search(
+        r"\bivec2\s+texel\s*=\s*ivec2\s*\(\s*gl_FragCoord\s*\.\s*xy\s*\*\s*taau_render_scale\s*\)\s*;",
+        definition,
+    )
+    end = re.search(
+        r"\bif\s*\(\s*texel\s*==\s*ivec2\s*\(\s*0\s*\)\s*\)\s*\{\s*result\s*\.\s*a\s*=\s*exposure\s*;",
+        definition,
+    )
+    if not start or not end or end.start() <= start.end() or not re.search(
+        r"\bbloom_input\s*=\s*result\s*\.\s*rgb\s*;", definition[end.end():]
+    ):
+        return source
+    taa = definition[start.end():end.start()]
+    if not re.search(r"\bresult\s*=\s*(?:vec4\s*\(\s*current_color|texelFetch\s*\(\s*colortex0)", taa):
+        return source
+    body = (
+        definition[:start.end()]
+        + "\n    if (cata_iris_external_upscale != 0) {\n"
+          "        result = vec4(texelFetch(colortex0, texel, 0).rgb, 1.0);\n"
+          "    } else {\n"
+        + taa
+        + "    }\n    "
+        + definition[end.start():]
+    )
+    return insert_pack_declarations(
+        source.replace(definition, body, 1), ["uniform int cata_iris_external_upscale;"]
+    )
+
+
+def lower_photon_surface_ao(source):
+    """Keep Photon's half-res surface occlusion stable without color history."""
+    main = shader_function(source, "main")
+    if not main or not re.search(r"\bconst\s+float\s+ao_render_scale\s*=\s*0?\.50*\s*;", source):
+        return source
+    if not re.search(r"\bcompute_(?:gtao|ssao)\s*\(", main):
+        return source
+    seed = (r"\bvec2\s+dither\s*=\s*vec2\(\s*"
+            r"texelFetch\(\s*noisetex\s*,\s*texel\s*&\s*511\s*,\s*0\s*\)\s*\.b\s*,\s*"
+            r"texelFetch\(\s*noisetex\s*,\s*\(\s*texel\s*\+\s*249\s*\)\s*&\s*511\s*,\s*0\s*\)\s*\.b\s*\)\s*;")
+    phase = r"\bdither\s*=\s*r2\(\s*frameCounter\s*,\s*dither\s*\)\s*;"
+    changed, nc = re.subn(seed, "vec2 dither = vec2(0.5, 0.5);", main)
+    changed, np = re.subn(phase, "", changed)
+    # Do not fetch history on a disocclusion outside the half-resolution
+    # surface attachment. Read metadata without interpolating validity/depth.
+    history = (r"vec4\s+history\s*=\s*max(?:0)?\(\s*catmull_rom_filter_fast\(\s*colortex6\s*,\s*"
+               r"previous_screen_pos\.xy\s*,\s*0\.65\s*\)(?:\s*,\s*0\.0)?\s*\)\s*;\s*"
+               r"vec2\s+history_data\s*=\s*max(?:0)?\(\s*texture\(\s*colortex14\s*,\s*"
+               r"previous_screen_pos\.xy\s*\)\s*\.xy(?:\s*,\s*0\.0)?\s*\)\s*;\s*"
+               r"if\s*\(\s*clamp(?:01)?\(\s*previous_screen_pos\.xy(?:\s*,\s*0\.0\s*,\s*1\.0)?\s*\)"
+               r"\s*==\s*previous_screen_pos\.xy\s*\)\s*\{")
+    stable_history = """vec2 cata_ao_extent = vec2(textureSize(colortex14, 0));
+    vec2 cata_ao_half_texel = 0.5 / cata_ao_extent;
+    if (all(greaterThanEqual(previous_screen_pos.xy, cata_ao_half_texel)) &&
+        all(lessThanEqual(previous_screen_pos.xy, 1.0 - cata_ao_half_texel))) {
+        vec4 history = max(catmull_rom_filter_fast(colortex6, previous_screen_pos.xy, 0.65), 0.0);
+        ivec2 cata_ao_texel = ivec2(previous_screen_pos.xy * cata_ao_extent);
+        vec2 history_data = max(texelFetch(colortex14, cata_ao_texel, 0).xy, 0.0);"""
+    changed, nh = re.subn(history, stable_history, changed)
+    if (nc, np, nh) != (1, 1, 1):
+        return source
+    lowered = source.replace(main, changed, 1)
+    # Two rotated directions rely on temporal convergence. Evaluate at least
+    # four directions at the default native preset; honor higher qualities.
+    gtao = shader_function(lowered, "compute_gtao")
+    if gtao:
+        slices = set(re.findall(r"\bfloat\(\s*(\d+)\s*\)", gtao))
+        loop = re.search(r"\bfor\s*\(\s*int i\s*=\s*0\s*;\s*i\s*<\s*([12])\s*;", gtao)
+        if loop and loop[1] in slices:
+            old = loop[1]
+            fixed = gtao[:loop.start(1)] + "4" + gtao[loop.end(1):]
+            fixed = re.sub(r"\bfloat\(\s*" + old + r"\s*\)", "float(4)", fixed)
+            lowered = lowered.replace(gtao, fixed, 1)
+    return lowered
+
+
+def lower_photon_surface_shadows(source):
+    """Keep Photon shadow sampling stable on native scene receivers.
+
+    Match the known filter, blocker search and compare shape rather than a pack
+    name. Anything with an unrecognised filter or compare stays unchanged.
+    """
+    filtered = shader_function(source, "get_filtered_shadows")
+    if not filtered or "get_shadow_bias" not in filtered or "shadow_screen_pos" not in filtered:
+        return source
+
+    seed = (r"float\s+dither\s*=\s*texelFetch\s*\(\s*noisetex\s*,\s*"
+            r"ivec2\s*\(\s*gl_FragCoord\s*\.\s*xy\s*\)\s*&\s*511\s*,\s*0\s*\)"
+            r"\s*\.\s*b\s*;\s*dither\s*=\s*r1\s*\(\s*frameCounter\s*,\s*dither\s*\)\s*;")
+    changed_filter, phase_count = re.subn(seed, "float dither = 0.375;", filtered)
+    if phase_count != 1:
+        return source
+
+    # Each soft-shadow tap compares against the same receiver plane, not the
+    # centre pixel's Z. For oblique panels that difference is large enough for
+    # the surface to incorrectly shadow itself. Express the slope in the same
+    # undistorted shadow clip XY space as the original tap offsets.
+    receiver = """
+    vec3 cata_iris_shadow_normal = mat3(shadowModelView) * flat_normal;
+    vec2 cata_iris_receiver_plane = vec2(0.0);
+    if (abs(cata_iris_shadow_normal.z) > 0.125) {
+        float cata_iris_depth_scale = distort_shadow_space(vec3(0.0, 0.0, 1.0)).z * 0.5;
+        cata_iris_receiver_plane =
+            -cata_iris_shadow_normal.xy / cata_iris_shadow_normal.z
+            * (shadowProjection[2].z * cata_iris_depth_scale)
+            / vec2(shadowProjection[0].x, shadowProjection[1].y);
+    }
+    float cata_iris_receiver_bias = min(0.00025, 0.000004
+        + dot(abs(cata_iris_receiver_plane), vec2(shadow_map_pixel_size)));
+    """
+    pcf = shader_function(source, "shadow_pcf")
+    blocker = shader_function(source, "blocker_search")
+    replacements = []
+    if pcf:
+        with_params, args_count = re.subn(
+            r"(float\s+penumbra_size\s*,\s*float\s+dither)(\s*\)\s*\{)",
+            r"\1, vec2 cata_iris_receiver_plane, float cata_iris_receiver_bias\2", pcf)
+        adjusted, sample_count = re.subn(
+            r"texture\s*\(\s*shadowtex1\s*,\s*vec3\s*\(\s*uv\s*,\s*shadow_screen_pos\s*\.\s*z\s*\)\s*\)",
+            """texture(shadowtex1, vec3(uv, shadow_screen_pos.z
+                + clamp(dot(cata_iris_receiver_plane, offset), -0.002, 0.002)
+                - cata_iris_receiver_bias))""", with_params)
+        with_call, call_count = re.subn(
+            r"(penumbra_size\s*,\s*dither)(\s*\)\s*;)",
+            r"\1, cata_iris_receiver_plane, cata_iris_receiver_bias\2", changed_filter)
+        if (args_count, sample_count, call_count) == (1, 2, 1):
+            changed_filter = with_call
+            replacements.append((pcf, adjusted))
+        else:
+            return source
+    if blocker and re.search(r"\bblocker_search\s*\(", filtered):
+        with_params, args_count = re.subn(
+            r"(vec3\s+scene_pos\s*,\s*float\s+dither\s*,\s*bool\s+has_sss)(\s*\)\s*\{)",
+            r"\1, vec2 cata_iris_receiver_plane, float cata_iris_receiver_bias\2", blocker)
+        adjusted, sample_count = re.subn(
+            r"(float\s+depth\s*=\s*texelFetch\s*\(\s*shadowtex0\s*,\s*"
+            r"ivec2\s*\(\s*uv\s*\*\s*shadow_map_res\s*\)\s*,\s*0\s*\)\s*\.\s*x)(\s*;)",
+            r"\1 - clamp(dot(cata_iris_receiver_plane, offset), -0.002, 0.002)\2", with_params)
+        adjusted, weight_count = re.subn(r"step\s*\(\s*depth\s*,\s*ref_z\s*\)",
+                                        "step(depth, ref_z - cata_iris_receiver_bias)", adjusted)
+        with_call, call_count = re.subn(
+            r"(blocker_search\s*\(\s*scene_pos\s*,\s*dither\s*,\s*sss_amount\s*>\s*eps)(\s*\))",
+            r"\1, cata_iris_receiver_plane, cata_iris_receiver_bias\2", changed_filter)
+        if (args_count, sample_count, weight_count, call_count) != (1, 1, 1, 1):
+            return source
+        changed_filter = with_call
+        replacements.append((blocker, adjusted))
+
+    if replacements:
+        changed_filter = changed_filter.replace("float dither = 0.375;", receiver + "\n    float dither = 0.375;", 1)
+    for before, after in replacements:
+        source = source.replace(before, after, 1)
+    source = source.replace(filtered, changed_filter, 1)
+
+    # Keep contact shadow rays deterministic too. The normal render-distance
+    # path already uses the solar direction; do the same in the DH path.
+    contact = shader_function(source, "get_screen_space_shadows")
+    if contact:
+        changed_contact, count = re.subn(seed, "float dither = 0.5;", contact)
+        if count == 1:
+            changed_contact = re.sub(
+                r"vec2\s+hash\s*=\s*hash2\s*\(\s*gl_FragCoord\s*\.\s*xy\s*\)\s*;"
+                r"\s*vec3\s+ray_dir\s*=\s*normalize\s*\(\s*view_light_dir\s*\+\s*"
+                r"0\.03\s*\*\s*uniform_sphere_sample\s*\(\s*hash\s*\)\s*\)\s*;",
+                "vec3 ray_dir = view_light_dir;", changed_contact, count=1)
+            source = source.replace(contact, changed_contact, 1)
+    return source
+
+
 def lower_atlas_coverage(source):
     # Atlas coverage belongs to the host. Pack samplers and output alpha
     # may represent other data. Commit depth only after the coverage test.
@@ -618,26 +1028,63 @@ def lower_pack_source(source, stage, samplers, uniforms, attributes, native_wate
                 mesh_uniforms["cata_iris_render_type"] = "float"
             if native_terrain:
                 del mesh_uniforms["cata_iris_lightmap"]
+                mesh_uniforms["cata_iris_surface_mode"] = "uint"
                 prefix.append("vec2 cata_iris_lightmap;")
                 prefix.append("float cata_iris_tint_gain;")
                 # Opaque wall cells have no propagated sky light. Use the
                 # adjacent air cell selected by the world-space face normal.
                 # Keep the ordinary terrain/entity light encoding unchanged.
                 initializers[0:0] = [
-                    "    uint cata_iris_sky = (cata_iris_terrain_light >> 4u) & 15u;",
-                    "    bool cata_iris_wall = (cata_iris_terrain_light & 0x80000000u) != 0u;",
-                    "    uint cata_iris_gain = cata_iris_terrain_light >> 8u;",
-                    "    if (cata_iris_wall) {",
-                    "        cata_iris_gain = (cata_iris_terrain_light & 0x10000000u) != 0u ? 4600u : 0u;",
-                    "        vec3 n = cata_iris_normal;",
-                    "        vec3 a = abs(n);",
-                    "        uint face = 5u;",
-                    "        if (a.y >= max(a.x, a.z)) { if (n.y > 0.0) face = 4u; }",
-                    "        else if (a.x >= a.z) face = n.x > 0.0 ? 0u : 1u;",
-                    "        else face = n.z > 0.0 ? 2u : 3u;",
-                    "        if (face < 5u) cata_iris_sky = max(cata_iris_sky, (cata_iris_terrain_light >> (8u + 4u * face)) & 15u);",
+                    "    uint pending_light = cata_iris_terrain_light.x & 255u;",
+                    "    uint surface_kind = cata_iris_surface_mode & 3u;",
+                    "    uint cata_iris_gain = surface_kind == 0u ? cata_iris_terrain_light.x >> 8u : ((cata_iris_surface_mode & 4u) != 0u ? 4600u : 0u);",
+                    "    vec2 cata_iris_surface_light = vec2(pending_light & 15u, pending_light >> 4u);",
+                    "    vec3 n = cata_iris_normal;",
+                    "    vec3 a = abs(n);",
+                    "    if (surface_kind == 1u) {",
+                    "        bool down = a.y >= max(a.x, a.z) && n.y < 0.0;",
+                    "        uint samples = down ? cata_iris_terrain_light.y : cata_iris_terrain_light.x;",
+                    # Use physical X/Z rather than atlas UVs: the underside reverses UV winding.
+                    "        vec2 local = clamp(cata_iris_position.xz + vec2(0.5), vec2(0.0), vec2(1.0));",
+                    "        vec4 weights = vec4((1.0 - local.x) * (1.0 - local.y), local.x * (1.0 - local.y),",
+                    "                            (1.0 - local.x) * local.y, local.x * local.y);",
+                    "        cata_iris_surface_light = vec2(0.0);",
+                    "        for (int corner = 0; corner < 4; ++corner) {",
+                    "            uint pair_light = (samples >> (8u * uint(corner))) & 255u;",
+                    "            cata_iris_surface_light += weights[corner] * vec2(pair_light & 15u, pair_light >> 4u);",
+                    "        }",
+                    "    } else if (surface_kind == 2u) {",
+                    "        vec3 weight = a * a;",
+                    "        float total = max(dot(weight, vec3(1.0)), 0.0001);",
+                    "        uvec3 faces = uvec3(n.x > 0.0 ? 0u : 1u, n.y > 0.0 ? 4u : 5u, n.z > 0.0 ? 2u : 3u);",
+                    "        cata_iris_surface_light = vec2(0.0);",
+                    "        for (int axis = 0; axis < 3; ++axis) {",
+                    "            uint face = faces[axis];",
+                    "            uint pair_light = face < 4u ? (cata_iris_terrain_light.x >> (8u * face)) & 255u",
+                    "                                        : (cata_iris_terrain_light.y >> (8u * (face - 4u))) & 255u;",
+                    "            vec2 value = vec2(pair_light & 15u, pair_light >> 4u);",
+                    "            if (face < 4u) {",
+                    "                uint natural_slope = (cata_iris_terrain_light.y >> (16u + 2u * face)) & 3u;",
+                    "                uint lamp_slope = (cata_iris_terrain_light.y >> (24u + 2u * face)) & 3u;",
+                    "                float tangent = clamp(face < 2u ? cata_iris_position.z : cata_iris_position.x, -0.5, 0.5);",
+                    "                vec2 slope = vec2(lamp_slope == 1u ? 4.0 : lamp_slope == 2u ? -4.0 : 0.0,",
+                    "                                  natural_slope == 1u ? 4.0 : natural_slope == 2u ? -4.0 : 0.0);",
+                    "                value = clamp(value + tangent * slope, vec2(0.0), vec2(15.0));",
+                    "            }",
+                    "            cata_iris_surface_light += (weight[axis] / total) * value;",
+                    "        }",
                     "    }",
-                    "    cata_iris_lightmap = 16.0 * vec2(cata_iris_terrain_light & 15u, cata_iris_sky);",
+                    "    cata_iris_lightmap = 16.0 * cata_iris_surface_light;",
+                    "    if (surface_kind == 0u && (cata_iris_terrain_light.x & 0x20000000u) != 0u) {",
+                    "        uint feet = (cata_iris_terrain_light.x >> 8u) & 255u;",
+                    "        uint head = (cata_iris_terrain_light.x >> 16u) & 255u;",
+                    "        float height = max(float((cata_iris_terrain_light.x >> 24u) & 31u) * 0.125, 0.125);",
+                    "        float y = clamp((cata_iris_position.y - uintBitsToFloat(cata_iris_terrain_light.y)) / height, 0.0, 1.0);",
+                    "        vec2 low = 16.0 * vec2(feet & 15u, feet >> 4u);",
+                    "        vec2 high = 16.0 * vec2(head & 15u, head >> 4u);",
+                    "        cata_iris_lightmap = y < 0.5 ? mix(low, cata_iris_lightmap, y * 2.0) : mix(cata_iris_lightmap, high, y * 2.0 - 1.0);",
+                    "        cata_iris_gain = 0u;",
+                    "    }",
                     "    cata_iris_tint_gain = 1.0 + float(cata_iris_gain) / 4096.0;",
                 ]
             elif water_corner_lights:
@@ -1372,6 +1819,8 @@ def main():
         defaults = {}
         if lower_pack:
             prepared = lower_legacy_pack_io(prepared, "vert" if replay else args.stage)
+            if args.auto_pack_bindings:
+                prepared = lower_photon_cloud_weather(prepared)
             if args.shadow_replay_output and PACK_STORAGE_IMAGE.search(prepared):
                 shadow_replay_digest = compile_shadow_replay(args, prepared, Path(folder))
                 args.shadow_image_stores = "graphics"
@@ -1381,6 +1830,22 @@ def main():
                 prepared = prepare_shadow_image_stores(prepared, args.shadow_image_stores)
             if args.stage == "frag" and args.auto_pack_bindings:
                 prepared = disable_unmapped_fragment_outputs(prepared)
+                motion_history = lower_photon_motion_history(prepared)
+                if motion_history != prepared:
+                    print("Iris: Photon fast-motion history rejection")
+                    prepared = motion_history
+                temporal_bypass = lower_photon_external_upscale(prepared)
+                if temporal_bypass != prepared:
+                    print("Iris: optional Photon external temporal upscale")
+                    prepared = temporal_bypass
+                stable_ao = lower_photon_surface_ao(prepared)
+                if stable_ao != prepared:
+                    print("Iris: stable Photon surface occlusion")
+                    prepared = stable_ao
+                stable_shadows = lower_photon_surface_shadows(prepared)
+                if stable_shadows != prepared:
+                    print("Iris: stable Photon surface shadows")
+                    prepared = stable_shadows
                 if args.native_atlas_coverage:
                     prepared = lower_atlas_coverage(prepared)
             prepared = GROUPED_UNIFORM.sub(
@@ -1493,6 +1958,8 @@ void main() {
                 layout.update(read_compute_dispatch(prepared))
             if args.stage == "vert":
                 layout["varyings"] = varying_interface(reflection, "out", prepared)
+            if args.native_terrain_vertices:
+                defaults.setdefault("cata_iris_surface_mode", 0)
             if layout["frame"]:
                 for member in layout["frame"]["members"]:
                     if member["name"] in defaults:

@@ -1112,8 +1112,13 @@ void map::build_seen_cache( const tripoint_bub_ms &origin, const int target_z, i
     }
     vehicle *const veh = &vp->vehicle();
 
-    // We're inside a vehicle. Do mirror calculations.
-    std::vector<int> mirrors;
+    // Save each accepted mirror's geometry for the cast after all visibility checks.
+    struct mirror_sample {
+        int part_index;
+        tripoint_bub_ms position;
+        int distance;
+    };
+    std::vector<mirror_sample> mirrors;
     // Do all the sight checks first to prevent fake multiple reflection
     // from happening due to mirrors becoming visible due to processing order.
     // Cameras are also handled here, so that we only need to get through all vehicle parts once
@@ -1123,7 +1128,8 @@ void map::build_seen_cache( const tripoint_bub_ms &origin, const int target_z, i
             continue;
         }
         const tripoint_bub_ms mirror_pos = vp.pos_bub( *this );
-        if( rl_dist( origin, vp.pos_bub( *this ) ) > extension_range ) {
+        const int mirror_distance = rl_dist( origin, mirror_pos );
+        if( mirror_distance > extension_range ) {
             continue;
         }
         // We can utilize the current state of the seen cache to determine
@@ -1132,7 +1138,7 @@ void map::build_seen_cache( const tripoint_bub_ms &origin, const int target_z, i
             out_cache[mirror_pos.x()][mirror_pos.y()] < LIGHT_TRANSPARENCY_SOLID + 0.1 ) {
             continue;
         } else if( !vp.info().has_flag( "CAMERA_CONTROL" ) ) {
-            mirrors.emplace_back( static_cast<int>( vp.part_index() ) );
+            mirrors.push_back( { static_cast<int>( vp.part_index() ), mirror_pos, mirror_distance } );
         } else {
             if( square_dist( origin, mirror_pos ) <= 1 && veh->camera_on ) {
                 cam_control = static_cast<int>( vp.part_index() );
@@ -1140,22 +1146,22 @@ void map::build_seen_cache( const tripoint_bub_ms &origin, const int target_z, i
         }
     }
 
-    for( const int mirror : mirrors ) {
-        const vehicle_part &vp_mirror = veh->part( mirror );
+    for( const mirror_sample &mirror : mirrors ) {
+        const vehicle_part &vp_mirror = veh->part( mirror.part_index );
         const vpart_info &vpi_mirror = vp_mirror.info();
         const bool is_camera = vpi_mirror.has_flag( "CAMERA" );
         if( is_camera && cam_control < 0 ) {
             continue; // Player not at camera control, so cameras don't work
         }
 
-        const tripoint_bub_ms mirror_pos = veh->bub_part_pos( *this, vp_mirror );
+        const tripoint_bub_ms &mirror_pos = mirror.position;
 
         // Determine how far the light has already traveled so mirrors
         // don't cheat the light distance falloff.
         int offsetDistance;
         mdarray *mocache = &out_cache;
         if( !is_camera ) {
-            offsetDistance = penalty + rl_dist( origin, mirror_pos );
+            offsetDistance = penalty + mirror.distance;
         } else {
             offsetDistance = MAX_VIEW_DISTANCE - vpi_mirror.bonus * vp_mirror.hp() / vpi_mirror.durability;
             mocache = &camera_cache;
