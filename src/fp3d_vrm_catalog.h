@@ -79,6 +79,7 @@ class model_catalog
 
 model_catalog &game_catalog();
 std::filesystem::path game_model_directory();
+std::string default_game_model_selection();
 
 } // namespace fp3d_vrm
 

@@ -22,15 +22,21 @@
 | :---: | :---: |
 | ![CDDA Modern Mode 雨天 Photon 风格光影](docs/images/photon-rainy-2026-11-08.png) | ![CDDA Modern Mode 晴天 Photon 风格光影](docs/images/photon-clear-2026-11-08.png) |
 
-**3D 室内与家具场景**
+**第三人称 3D 实机画面**
 
-![CDDA Modern Mode 第一人称厨房实机截图](docs/images/ingame-demo-kitchen-3d.png)
+![使用默认 DeepSeek 模型的第三人称实机画面](docs/images/ingame-gameplay-third-person-2026-12-06.png)
 
 **现代背包与真实口袋界面**
 
-![CDDA Modern Mode 现代背包、装备与真实口袋的实机画面](docs/images/ingame-inventory-modern-ui-2026-11-08.png)
+![CDDA Modern Mode 现代背包、装备与真实口袋的实机画面](docs/images/ingame-inventory-modern-ui-2026-12-06.png)
 
 *以上均为开发者提供的真实游戏截图；画面效果、帧数与所选图块包和电脑硬件有关。*
+
+## 默认 3D 玩家模型与动作包
+
+- **DeepSeek 鲸尾女仆：** 原始角色与 Blender 模型由 **xxxxxxur** 制作，来源为 [deepseek-blender-model](https://github.com/xxxxxxur/deepseek-blender-model)。游戏使用本项目自行转换的 VRM 1.0 版本，适配了骨骼绑定、表情、卡通材质与头发和衣物的辅助骨骼。模型单独采用 [CC BY-NC-SA 4.0（署名、非商业性使用、相同方式共享）](https://creativecommons.org/licenses/by-nc-sa/4.0/)，详见[模型署名与许可](data/playermodels/DeepSeek/LICENSE.txt)。
+- **默认选择：** 安装包内带有该 VRM 时，新设置默认选择 DeepSeek。已有设置保留，也可以在 **F5 → 玩家角色模型** 切换成原版人物贴图或其他模型。已发布的 Windows 下载不变。
+- **动作包（CC0 1.0）：** Quaternius [Universal Animation Library Standard](https://quaternius.com/packs/universalanimationlibrary.html)（[下载页](https://quaternius.itch.io/universal-animation-library)）、[Universal Animation Library 2 Standard](https://quaternius.com/packs/universalanimationlibrary2.html)（[下载页](https://quaternius.itch.io/universal-animation-library-2)），以及 [Mesh2Motion](https://github.com/Mesh2Motion/mesh2motion-app#licenses)（[原始素材仓库](https://github.com/Mesh2Motion/mesh2motion-assets)）。详见[动作资源署名](data/playeranimations/README.md)。
 
 ## 最新源码开发进展（2026-12-05）
 

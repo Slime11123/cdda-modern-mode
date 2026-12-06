@@ -1152,7 +1152,8 @@ class mode_settings : public cataimgui::window
                 }
             }
             if( ImGui::Button( "恢复人物模型默认设置" ) ) {
-                get_options().get_option( "FP3D_PLAYER_VRM" ).setValue( "" );
+                auto &player_model = get_options().get_option( "FP3D_PLAYER_VRM" );
+                player_model.setValue( player_model.getDefaultValue() );
                 get_options().get_option( "FP3D_PLAYER_LAST_VRM" ).setValue( "" );
                 get_options().get_option( "FP3D_PLAYER_LAST_PMX" ).setValue( "" );
                 get_options().get_option( "FP3D_PLAYER_VRM_SCALE" ).setValue( "100" );
