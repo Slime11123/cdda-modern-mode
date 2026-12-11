@@ -99,6 +99,14 @@
 
 CDDA 原始项目与贡献者见 [CleverRaven/Cataclysm-DDA](https://github.com/CleverRaven/Cataclysm-DDA)。上游主要源码与内容采用 **CC BY-SA 3.0**，字体、运行库等组件可能有单独许可证。参见 [LICENSE.txt](LICENSE.txt) 和 [版权说明](docs/ATTRIBUTION.md)。
 
+### 源码引用与署名
+
+如果你引用、复用或改编 CDDA Modern Mode 的新增或修改代码，请在你的 README、鸣谢页或随附文档中注明来源，并附上本仓库链接。方便的话，也请链接到你使用的具体文件或提交，便于读者追溯。
+
+推荐署名：**源码来源：[CDDA Modern Mode（Slime11123 及项目贡献者）](https://github.com/Slime11123/cdda-modern-mode)。**
+
+请保留适用的版权、许可证及上游 CDDA 署名声明。发布修改后的代码时，请注明改动，并遵循相关文件适用的许可证，包括适用时的相同方式共享条款。本说明不增加许可证以外的限制。
+
 ---
 
 **CDDA Modern Mode — 社区独立开发项目。**
