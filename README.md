@@ -112,6 +112,14 @@ Third-party authors retain their own rights and license conditions. Download the
 
 CDDA is developed by its original community: [CleverRaven/Cataclysm-DDA](https://github.com/CleverRaven/Cataclysm-DDA). Main upstream material is under **CC BY-SA 3.0**; bundled fonts, runtime libraries and some assets have separate licenses. Respect the notices in [LICENSE.txt](LICENSE.txt) and [ATTRIBUTION.md](docs/ATTRIBUTION.md).
 
+### Source code attribution
+
+If you quote, reuse, or adapt code developed for CDDA Modern Mode, please credit the project and include a link to this repository in your README, credits, or accompanying documentation. When practical, link to the specific file or commit you used so others can find the source.
+
+Suggested credit: **Source: [CDDA Modern Mode (Slime11123 and contributors)](https://github.com/Slime11123/cdda-modern-mode).**
+
+Keep applicable copyright, license, and upstream CDDA attribution notices. If you distribute modified code, describe your changes and follow the license that applies to the files you used, including ShareAlike where applicable. This attribution guidance does not add restrictions beyond the applicable licenses.
+
 ---
 
 **CDDA Modern Mode — an independent community development project.**
