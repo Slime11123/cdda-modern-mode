@@ -37,6 +37,7 @@
 - **DeepSeek 鲸尾女仆：** 原始角色与 Blender 模型由 **xxxxxxur** 制作，来源为 [deepseek-blender-model](https://github.com/xxxxxxur/deepseek-blender-model)。游戏使用本项目自行转换的 VRM 1.0 版本，适配了骨骼绑定、表情、卡通材质与头发和衣物的辅助骨骼。模型单独采用 [CC BY-NC-SA 4.0（署名、非商业性使用、相同方式共享）](https://creativecommons.org/licenses/by-nc-sa/4.0/)，详见[模型署名与许可](data/playermodels/DeepSeek/LICENSE.txt)。
 - **默认选择：** 安装包内带有该 VRM 时，新设置默认选择 DeepSeek。已有设置保留，也可以在 **F5 → 玩家角色模型** 切换成原版人物贴图或其他模型。Alpha 0.7.0 及以上的 Windows 玩家包已自带该模型。
 - **动作包（CC0 1.0）：** Quaternius [Universal Animation Library Standard](https://quaternius.com/packs/universalanimationlibrary.html)（[下载页](https://quaternius.itch.io/universal-animation-library)）、[Universal Animation Library 2 Standard](https://quaternius.com/packs/universalanimationlibrary2.html)（[下载页](https://quaternius.itch.io/universal-animation-library-2)），以及 [Mesh2Motion](https://github.com/Mesh2Motion/mesh2motion-app#licenses)（[原始素材仓库](https://github.com/Mesh2Motion/mesh2motion-assets)）。详见[动作资源署名](data/playeranimations/README.md)。
+- **弩装填动画**由 [Wildfire Games](https://wildfiregames.com/) 为《0 A.D.》制作。本项目从[步兵弩手动画](https://svn.wildfiregames.com/public/ps/trunk/binaries/data/mods/public/art/animation/biped/infantry/crossbowman/) `attack_ranged.dae` 中截取装填片段，转换为 glTF，并适配 VRM 和 PMX 角色的上半身动作。[原作](https://svn.wildfiregames.com/public/ps/trunk/binaries/data/mods/public/art/LICENSE.txt)及改编片段均采用 [CC BY-SA 3.0（署名、相同方式共享）](https://creativecommons.org/licenses/by-sa/3.0/) 许可。
 
 ## Alpha 0.7.0：3D 角色与高级远景
 
