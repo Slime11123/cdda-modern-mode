@@ -1,4 +1,5 @@
 #include "veh_interact.h"
+#include "fp3d_menu.h"
 
 #include <algorithm>
 #include <array>
@@ -28,6 +29,9 @@
 #include "contents_change_handler.h"
 #include "crafting.h"
 #include "creature_tracker.h"
+#include "realtime_vehicle.h"
+#include "realtime_modal_input.h"
+#include "veh_appliance.h"
 #include "debug.h"
 #include "enums.h"
 #include "faction.h"
@@ -133,6 +137,7 @@ static auto can_refill = []( const map &, const vehicle_part &pt )
 };
 
 static void act_vehicle_unload_fuel( map &here, vehicle *veh );
+static bool choose_part_variant( const vpart_info &vpi, std::string &variant );
 
 player_activity veh_interact::serialize_activity( map &here )
 {
@@ -195,6 +200,21 @@ player_activity veh_interact::serialize_activity( map &here )
     res.str_values.emplace_back( vp->id.str() );
     res.str_values.emplace_back( "" ); // previously stored the part variant, now obsolete
     res.targets.emplace_back( std::move( refill_target ) );
+    if( sel_cmd == 'i' && get_creature_tracker().continuous_projection() ) {
+        // Gather choices while the vehicle menu can still pump the world.
+        // Never enter a selector from the simulation completion callback.
+        res.str_values[1] = vp->variant_default;
+        if( vp->variants.size() > 1 && !choose_part_variant( *vp, res.str_values[1] ) ) {
+            return player_activity();
+        }
+        std::optional<int> heading;
+        if( realtime::modal_input_interrupted() ||
+            ( ( vp->has_flag( VPFLAG_CONE_LIGHT ) || vp->has_flag( VPFLAG_WIDE_CONE_LIGHT ) ||
+                vp->has_flag( VPFLAG_HALF_CIRCLE_LIGHT ) ) && !select_live_light_facing( heading ) ) ) {
+            return player_activity();
+        }
+        res.values.push_back( heading.value_or( -1 ) );
+    }
 
     return res;
 }
@@ -238,8 +258,12 @@ void orient_part( map &here, vehicle *veh, const vpart_info &vpinfo, int partnum
 
 player_activity veh_interact::run( map &here, vehicle &veh, const point_rel_ms &p )
 {
+    const auto target = veh.get_safe_reference();
     veh_interact vehint( here, veh, p );
     vehint.do_main_loop( here );
+    if( get_creature_tracker().continuous_projection() && ( !target || realtime::modal_input_interrupted() ) ) {
+        return player_activity();
+    }
     return vehint.serialize_activity( here );
 }
 
@@ -537,7 +561,15 @@ std::string veh_interact::read_vehicle_action()
         }
     }
 #endif
+#if defined(TILES) && defined(ENABLE_FP3D)
+    if( simple_legacy ) {
+        return fp3d_menu::read( main_context, {} );
+    }
+#endif
     const std::string action = main_context.handle_input();
+    if( realtime::modal_input_interrupted() ) {
+        return "QUIT";
+    }
 #if defined(TILES) && defined(ENABLE_FP3D)
     if( !simple_window.expired() && !simple_legacy && simple_part_selection ) {
         if( action == "DESC_LIST_DOWN" || action == "DESC_LIST_UP" ) {
@@ -561,7 +593,7 @@ void veh_interact::draw_simple_vehicle( map &here, cataimgui::window &panel )
     ImGui::Text( "安装位置 (%d, %d)", -dd.x(), -dd.y() );
     ImGui::Separator();
 
-    const float footer = ImGui::GetFrameHeightWithSpacing() * ( choosing_part ? 2.f : 4.f );
+    const float footer = ImGui::GetFrameHeightWithSpacing() * 2.f;
     const float height = std::max( 80.f, ImGui::GetContentRegionAvail().y - footer );
     const float left_width = ImGui::GetContentRegionAvail().x * .43f;
     ImGui::BeginChild( "车辆选取", ImVec2( left_width, height ), true );
@@ -704,23 +736,29 @@ void veh_interact::draw_simple_vehicle( map &here, cataimgui::window &panel )
         panel.action_button( "QUIT", "返回" );
         return;
     }
-    static constexpr std::pair<const char *, const char *> buttons[] = {
-        { "INSTALL", "安装" }, { "REPAIR", "修理" }, { "MEND", "排除故障" },
-        { "REMOVE", "拆除" }, { "REFILL", "补充" }, { "SIPHON", "抽取液体" },
-        { "UNLOAD", "卸载" }, { "ASSIGN_CREW", "分配乘员" }, { "CHANGE_SHAPE", "更换形状" },
-        { "RENAME", "重命名" }, { "RELABEL", "格子标签" }, { "FP3D_FULL_VEHICLE", "完整面板" },
-        { "QUIT", "返回" }
-    };
-    const float right = ImGui::GetWindowPos().x + ImGui::GetWindowContentRegionMax().x;
-    bool first = true;
-    for( const auto &[action, label] : buttons ) {
-        const float button_width = ImGui::CalcTextSize( label ).x + 2 * ImGui::GetStyle().FramePadding.x;
-        if( !first && ImGui::GetItemRectMax().x + ImGui::GetStyle().ItemSpacing.x + button_width <= right ) {
-            ImGui::SameLine();
-        }
-        panel.action_button( action, label );
-        first = false;
+    panel.action_button( "INSTALL", "安装" );
+    ImGui::SameLine();
+    panel.action_button( "REPAIR", "修理" );
+    ImGui::SameLine();
+    if( ImGui::Button( "更多…" ) ) {
+        ImGui::OpenPopup( "vehicle_actions" );
     }
+    if( ImGui::BeginPopup( "vehicle_actions" ) ) {
+        static constexpr std::pair<const char *, const char *> extra[] = {
+            { "MEND", "排除故障" }, { "REMOVE", "拆除" }, { "REFILL", "补充" },
+            { "SIPHON", "抽取液体" }, { "UNLOAD", "卸载" }, { "ASSIGN_CREW", "分配乘员" },
+            { "CHANGE_SHAPE", "更换形状" }, { "RENAME", "重命名" }, { "RELABEL", "格子标签" },
+            { "FP3D_FULL_VEHICLE", "完整面板" }
+        };
+        for( const auto &[action, label] : extra ) {
+            if( panel.action_button( action, label ) ) {
+                ImGui::CloseCurrentPopup();
+            }
+        }
+        ImGui::EndPopup();
+    }
+    ImGui::SameLine();
+    panel.action_button( "QUIT", "返回" );
 }
 #endif
 
@@ -738,11 +776,14 @@ void veh_interact::do_main_loop( map &here )
 
     shared_ptr_fast<ui_adaptor> current_ui = create_or_get_ui_adaptor( here );
 
-    while( !finish ) {
+    while( !finish && !realtime::modal_input_interrupted() ) {
         calc_overview( here );
         ui_manager::redraw();
         const int description_scroll_lines = catacurses::getmaxy( w_parts ) - 4;
         const std::string action = read_vehicle_action();
+        if( realtime::modal_input_interrupted() ) {
+            return;
+        }
         msg.reset();
         if( action == "FP3D_MOUNT_SELECTION" && simple_requested_move ) {
             const point_rel_ms direction = *simple_requested_move;
@@ -990,7 +1031,9 @@ task_reason veh_interact::cant_do( const map &here,  char mode )
             return task_reason::UNKNOWN_TASK;
     }
 
-    if( std::abs( veh->velocity ) > 100 || player_character.controlling_vehicle ) {
+    const bool moving = get_creature_tracker().continuous_projection() ?
+                        !realtime::vehicle_stationary_for_work( *veh ) : std::abs( veh->velocity ) > 100;
+    if( moving || player_character.controlling_vehicle ) {
         return task_reason::MOVING_VEHICLE;
     }
     if( !valid_target ) {
@@ -1577,16 +1620,30 @@ void veh_interact::do_refill( map &here )
     title = _( "Select part to refill:" );
 
     auto act = [&]( const map &, const vehicle_part & pt ) {
+        // The inventory selector may run several simulation ticks. Never
+        // dereference the old part reference after returning from it.
+        const int index = veh->index_of_part( &pt );
+        veh_menu selection( *veh, "" );
+        selection.watch_reservoir( index );
+        const auto valid = [&selection] { return selection.live_targets_valid(); };
+        if( !valid() ) {
+            return;
+        }
+        realtime::scoped_menu_target guard( valid );
         auto validate = [&]( const item & obj ) {
-            if( pt.is_tank() ) {
+            if( !valid() ) {
+                return false;
+            }
+            const auto &candidate = veh->part( index );
+            if( candidate.is_tank() ) {
                 if( obj.is_watertight_container() && obj.num_item_stacks() == 1 ) {
                     // we are assuming only one pocket here, and it's a liquid so only one item
-                    return pt.can_reload( obj.only_item() );
+                    return candidate.can_reload( obj.only_item() );
                 }
-            } else if( pt.is_fuel_store() ) {
-                bool can_reload = pt.can_reload( obj );
+            } else if( candidate.is_fuel_store() ) {
+                bool can_reload = candidate.can_reload( obj );
                 //check base item for fuel_stores that can take multiple types of ammunition (like the fuel_bunker)
-                if( pt.get_base().can_reload_with( obj, true ) ) {
+                if( candidate.get_base().can_reload_with( obj, true ) ) {
                     return true;
                 }
                 return can_reload;
@@ -1595,9 +1652,9 @@ void veh_interact::do_refill( map &here )
         };
 
         refill_target = g->inv_map_splice( validate, string_format( _( "Refill %s" ), pt.name() ), 1 );
-        if( refill_target ) {
-            sel_vehicle_part = &pt;
-            sel_vpart_info = &pt.info();
+        if( valid() && refill_target && ( !realtime::live_menu_active() || validate( *refill_target ) ) ) {
+            sel_vehicle_part = &veh->part( index );
+            sel_vpart_info = &sel_vehicle_part->info();
             sel_cmd = 'f';
         }
     };
@@ -1942,6 +1999,9 @@ void veh_interact::overview( map &here,
         const int full_list = overview_opts.size();
         choices.addentry( full_list, true, 0, "完整车辆列表" );
         choices.query();
+        if( realtime::modal_input_interrupted() ) {
+            return;
+        }
         if( choices.ret != full_list ) {
             msg.reset();
             if( choices.ret >= 0 && choices.ret < full_list ) {
@@ -1993,7 +2053,10 @@ void veh_interact::overview( map &here,
 
         ui_manager::redraw();
 
-        const std::string input = main_context.handle_input();
+        const std::string input = fp3d_menu::read( main_context, {} );
+        if( realtime::modal_input_interrupted() ) {
+            return;
+        }
         msg.reset();
         if( input == "CONFIRM" && overview_opts[overview_pos].selectable && overview_action ) {
             overview_action( here, *overview_opts[overview_pos].part );
@@ -2283,16 +2346,15 @@ bool veh_interact::do_unload( map &here )
     return true;
 }
 
-static void do_change_shape_menu( vehicle_part &vp )
+static bool choose_part_variant( const vpart_info &vpi, std::string &variant )
 {
-    const vpart_info &vpi = vp.info();
     uilist smenu;
     smenu.text = _( "Choose cosmetic variant:" );
     int ret_code = 0;
     int default_selection = 0;
     std::vector<std::string> variants;
     for( const auto& [variant_id, vv] : vpi.variants ) {
-        if( variant_id == vp.variant ) {
+        if( variant_id == variant ) {
             default_selection = ret_code;
         }
         uilist_entry entry( vv.get_label() );
@@ -2316,9 +2378,11 @@ static void do_change_shape_menu( vehicle_part &vp )
 
     smenu.selected = default_selection;
     smenu.query();
-    if( smenu.ret >= 0 ) {
-        vp.variant = variants[smenu.ret];
+    if( smenu.ret < 0 || static_cast<size_t>( smenu.ret ) >= variants.size() ) {
+        return false;
     }
+    variant = variants[smenu.ret];
+    return true;
 }
 
 void veh_interact::do_assign_crew( map &here )
@@ -2549,14 +2613,20 @@ void veh_interact::move_cursor( map &here, const point_rel_ms &d, int dstart_at 
     // Update the current active component index to the new position.
     cpart = part_at( point_rel_ms::zero );
     const point_rel_ms vd = -dd;
-    const point_rel_ms q = veh->coord_translate( vd );
-    const tripoint_bub_ms vehp = veh->pos_bub( here ) + q;
-    const bool has_critter = get_creature_tracker().creature_at( vehp );
+    const bool live = get_creature_tracker().continuous_projection();
+    const tripoint_bub_ms vehp = live ? realtime::vehicle_work_site( here, *veh, vd ) :
+                                 veh->pos_bub( here ) + veh->coord_translate( vd );
     terrain_here = here.ter( vehp ).obj();
-    bool obstruct = here.impassable_ter_furn( vehp );
-    const optional_vpart_position ovp = here.veh_at( vehp );
-    if( ovp && &ovp->vehicle() != veh ) {
-        obstruct = true;
+    bool has_critter;
+    bool obstruct;
+    if( live ) {
+        const auto space = realtime::inspect_installation_space( here, *veh, vd, vehp );
+        has_critter = space.occupied;
+        obstruct = space.blocked;
+    } else {
+        has_critter = get_creature_tracker().creature_at( vehp );
+        const optional_vpart_position ovp = here.veh_at( vehp );
+        obstruct = here.impassable_ter_furn( vehp ) || ( ovp && &ovp->vehicle() != veh );
     }
 
     can_mount.clear();
@@ -2700,7 +2770,9 @@ void veh_interact::display_veh( map &here )
     }
 
     const point pt_disp( getmaxx( w_disp ) / 2, getmaxy( w_disp ) / 2 );
-    const tripoint_bub_ms pos_at_cursor = veh->pos_bub( here ) + veh->coord_translate( -dd );
+    const tripoint_bub_ms pos_at_cursor = get_creature_tracker().continuous_projection() ?
+                                         realtime::vehicle_work_site( here, *veh, -dd ) :
+                                         veh->pos_bub( here ) + veh->coord_translate( -dd );
     const optional_vpart_position ovp = here.veh_at( pos_at_cursor );
     col_at_cursor = hilite( col_at_cursor );
     if( here.impassable_ter_furn( pos_at_cursor ) || ( ovp && &ovp->vehicle() != veh ) ) {
@@ -3384,17 +3456,24 @@ void act_vehicle_unload_fuel( map &here, vehicle *veh )
  * Called when the activity timer for installing parts, repairing, etc times
  * out and the action is complete.
  */
-void veh_interact::complete_vehicle( map &here, Character &you )
+bool veh_interact::complete_vehicle( map &here, Character &you )
 {
+    if( you.is_avatar() && get_creature_tracker().continuous_projection() &&
+        !realtime::validate_vehicle_work( *you.as_avatar(), here, you.activity ) ) {
+        add_msg( m_info, _( "You can't do that right now." ) );
+        return false;
+    }
     if( you.activity.values.size() < 7 ) {
         debugmsg( "ACT_VEHICLE values.size() is %d", you.activity.values.size() );
-        return;
+        return false;
     }
     if( you.activity.str_values.empty() ) {
         debugmsg( "ACT_VEHICLE str_values is empty" );
-        return;
+        return false;
     }
-    const tripoint_abs_ms act_pos( you.activity.values[0], you.activity.values[1], you.posz() );
+    const tripoint_abs_ms act_pos = you.is_avatar() && get_creature_tracker().continuous_projection() ?
+                                   you.activity.placement :
+                                   tripoint_abs_ms( you.activity.values[0], you.activity.values[1], you.posz() );
     optional_vpart_position ovp = here.veh_at( act_pos );
     if( !ovp ) {
         // so the vehicle could have lost some of its parts from other NPCS works
@@ -3409,7 +3488,7 @@ void veh_interact::complete_vehicle( map &here, Character &you )
         // check again, to see if it really is a case of vehicle gone missing.
         if( !ovp ) {
             debugmsg( "Activity ACT_VEHICLE: vehicle not found" );
-            return;
+            return false;
         }
     }
 
@@ -3419,6 +3498,7 @@ void veh_interact::complete_vehicle( map &here, Character &you )
     const vpart_info &vpinfo = part_id.obj();
 
     // cmd = Install Repair reFill remOve Siphon Unload reName relAbel
+    bool completed = false;
     switch( static_cast<char>( you.activity.index ) ) {
         case 'i': {
             const inventory &inv = you.crafting_inventory();
@@ -3434,14 +3514,30 @@ void veh_interact::complete_vehicle( map &here, Character &you )
             // consume items extracting a match for the parts base item
             item base;
             std::vector<item> installed_with;
-            for( const std::vector<item_comp> &e : reqs.get_components() ) {
-                for( item &obj : you.consume_items( e, 1, is_crafting_component, [&vpinfo]( const itype_id & itm ) {
-                return itm == vpinfo.base_item;
-            } ) ) {
-                    if( obj.typeId() == vpinfo.base_item ) {
-                        base = obj;
+            const bool live = you.is_avatar() && get_creature_tracker().continuous_projection();
+            if( live ) {
+                std::vector<item> used;
+                if( !realtime::consume_vehicle_requirements( *you.as_avatar(), reqs, used, vpinfo.base_item ) ) {
+                    add_msg( m_info, _( "You don't meet the requirements to install the %s." ), vpinfo.name() );
+                    break;
+                }
+                for( item &obj : used ) {
+                    if( base.is_null() && obj.typeId() == vpinfo.base_item ) {
+                        base = std::move( obj );
                     } else {
-                        installed_with.push_back( obj );
+                        installed_with.push_back( std::move( obj ) );
+                    }
+                }
+            } else {
+                for( const std::vector<item_comp> &e : reqs.get_components() ) {
+                    for( item &obj : you.consume_items( e, 1, is_crafting_component, [&vpinfo]( const itype_id & itm ) {
+                        return itm == vpinfo.base_item;
+                    } ) ) {
+                        if( obj.typeId() == vpinfo.base_item ) {
+                            base = obj;
+                        } else {
+                            installed_with.push_back( obj );
+                        }
                     }
                 }
             }
@@ -3454,8 +3550,10 @@ void veh_interact::complete_vehicle( map &here, Character &you )
                 }
             }
 
-            for( const auto &e : reqs.get_tools() ) {
-                you.consume_tools( e );
+            if( !live ) {
+                for( const auto &e : reqs.get_tools() ) {
+                    you.consume_tools( e );
+                }
             }
 
             you.invalidate_crafting_inventory();
@@ -3466,8 +3564,10 @@ void veh_interact::complete_vehicle( map &here, Character &you )
                 break;
             }
             ::vehicle_part &vp_new = veh.part( partnum );
-            if( vp_new.info().variants.size() > 1 ) {
-                do_change_shape_menu( vp_new );
+            if( live ) {
+                vp_new.variant = you.activity.str_values[1];
+            } else if( vp_new.info().variants.size() > 1 ) {
+                choose_part_variant( vp_new.info(), vp_new.variant );
             }
 
             // Need map-relative coordinates to compare to output of look_around.
@@ -3477,13 +3577,22 @@ void veh_interact::complete_vehicle( map &here, Character &you )
             if( vpinfo.has_flag( VPFLAG_CONE_LIGHT ) ||
                 vpinfo.has_flag( VPFLAG_WIDE_CONE_LIGHT ) ||
                 vpinfo.has_flag( VPFLAG_HALF_CIRCLE_LIGHT ) ) {
-                orient_part( here, &veh, vpinfo, partnum, q );
+                if( live ) {
+                    vp_new.direction = normalize( units::from_degrees( you.activity.values[7] ) - veh.face.dir() );
+                } else {
+                    orient_part( here, &veh, vpinfo, partnum, q );
+                }
             }
 
-            const tripoint_bub_ms vehp = veh.pos_bub( here ) + tripoint_rel_ms( q, 0 );
+            const tripoint_bub_ms vehp = live ? here.get_bub( you.activity.coords.front() ) :
+                                         veh.pos_bub( here ) + tripoint_rel_ms( q, 0 );
+            if( live ) {
+                // Boarding looks up the new part through the map cache.
+                here.add_vehicle_to_cache( &veh );
+            }
             // TODO: allow boarding for non-players as well.
             Character *const pl = get_creature_tracker().creature_at<Character>( vehp );
-            if( vpinfo.has_flag( VPFLAG_BOARDABLE ) && pl ) {
+            if( vpinfo.has_flag( VPFLAG_BOARDABLE ) && pl && ( !live || !pl->in_vehicle ) ) {
                 here.board_vehicle( vehp, pl );
             }
 
@@ -3492,13 +3601,16 @@ void veh_interact::complete_vehicle( map &here, Character &you )
             for( const auto &sk : vpinfo.install_skills ) {
                 you.practice( sk.first, veh_utils::calc_xp_gain( vpinfo, sk.first, you ) );
             }
-            here.add_vehicle_to_cache( &veh );
+            if( !live ) {
+                here.add_vehicle_to_cache( &veh );
+            }
+            completed = true;
             break;
         }
 
         case 'r': {
             vehicle_part &vp = veh.part( you.activity.values[6] );
-            veh_utils::repair_part( here, veh, vp, you );
+            completed = veh_utils::repair_part( here, veh, vp, you );
             break;
         }
 
@@ -3512,14 +3624,31 @@ void veh_interact::complete_vehicle( map &here, Character &you )
             vehicle_part &vp = veh.part( you.activity.values[6] );
             if( vp.is_tank() && src->is_container() && !src->empty() ) {
                 item_location contained( src, &src->only_item() );
-                contained->charges -= vp.base.fill_with( *contained, contained->charges );
+                const bool live = you.is_avatar() && get_creature_tracker().continuous_projection();
+                int transferred;
+                if( live ) {
+                    item portion = *contained;
+                    portion.realtime_item_id = 0;
+                    if( you.activity.position > 0 ) {
+                        portion.charges = you.activity.position;
+                    }
+                    transferred = vp.base.fill_with( portion, portion.charges );
+                } else {
+                    transferred = vp.base.fill_with( *contained, contained->charges );
+                }
+                if( transferred <= 0 && live ) {
+                    add_msg( m_info, _( "You can't do that right now." ) );
+                    return false;
+                }
+                contained->charges -= transferred;
 
                 contents_change_handler handler;
                 handler.unseal_pocket_containing( contained );
 
                 // if code goes here, we can assume "vp" has already refilled with "contained" something.
-                int remaining_ammo_capacity = vp.ammo_capacity( contained->ammo_type() ) - vp.ammo_remaining(
-                                              );
+                const int capacity = live ? vp.item_capacity( contained->typeId() ) :
+                                     vp.ammo_capacity( contained->ammo_type() );
+                const int remaining_ammo_capacity = capacity - vp.ammo_remaining();
 
                 if( remaining_ammo_capacity ) {
                     //~ 1$s vehicle name, 2$s tank name
@@ -3541,7 +3670,12 @@ void veh_interact::complete_vehicle( map &here, Character &you )
                 handler.unseal_pocket_containing( src );
 
                 int qty = src->charges;
-                vp.base.reload( you, std::move( src ), qty );
+                if( !vp.base.reload( you, std::move( src ), qty ) && you.is_avatar() &&
+                    get_creature_tracker().continuous_projection() ) {
+                    handler.handle_by( you );
+                    add_msg( m_info, _( "You can't do that right now." ) );
+                    return false;
+                }
 
                 //~ 1$s vehicle name, 2$s reactor name
                 you.add_msg_if_player( m_good, _( "You refuel the %1$s's %2$s." ), veh.name, vp.name() );
@@ -3553,6 +3687,7 @@ void veh_interact::complete_vehicle( map &here, Character &you )
             }
 
             veh.invalidate_mass();
+            completed = true;
             break;
         }
 
@@ -3566,7 +3701,7 @@ void veh_interact::complete_vehicle( map &here, Character &you )
                                            //~ 1$s is the vehicle part name
                                            _( "The %1$s has already been removed by someone else." ),
                                            vpinfo.name() );
-                    return;
+                    return false;
                 }
             }
             vehicle_part *vp = &veh.part( vp_index );
@@ -3582,11 +3717,20 @@ void veh_interact::complete_vehicle( map &here, Character &you )
                 add_msg( m_info, _( "You don't meet the requirements to remove the %1$s." ), vpi.name() );
                 break;
             }
-            for( const auto &e : reqs.get_components() ) {
-                you.consume_items( e, 1, is_crafting_component );
-            }
-            for( const auto &e : reqs.get_tools() ) {
-                you.consume_tools( e );
+            if( you.is_avatar() && get_creature_tracker().continuous_projection() ) {
+                std::vector<item> used;
+                if( !realtime::consume_vehicle_requirements( *you.as_avatar(), reqs, used,
+                        itype_id::NULL_ID() ) ) {
+                    add_msg( m_info, _( "You don't meet the requirements to remove the %1$s." ), vpi.name() );
+                    break;
+                }
+            } else {
+                for( const auto &e : reqs.get_components() ) {
+                    you.consume_items( e, 1, is_crafting_component );
+                }
+                for( const auto &e : reqs.get_tools() ) {
+                    you.consume_tools( e );
+                }
             }
 
             you.invalidate_crafting_inventory();
@@ -3675,7 +3819,8 @@ void veh_interact::complete_vehicle( map &here, Character &you )
                     vp = &newpart->part();
                 } else {
                     debugmsg( "No appliance part left to remove after splitting vehicle!" );
-                    vp = nullptr;
+                    you.activity.set_to_null();
+                    return false;
                 }
                 //always stop after removing an appliance
                 you.activity.set_to_null();
@@ -3721,6 +3866,7 @@ void veh_interact::complete_vehicle( map &here, Character &you )
                     you.may_activity_occupancy_after_end_items_loc.push_back( itl );
                 }
             }
+            completed = true;
             break;
         }
         case 'u': {
@@ -3728,9 +3874,11 @@ void veh_interact::complete_vehicle( map &here, Character &you )
             // assuming vehicle::shed_loose_parts was already called so that
             // the removed parts have had time to be processed
             you.add_msg_if_player( _( "You disconnect the %s's power connection." ), veh.name );
+            completed = true;
             break;
         }
     }
     you.invalidate_crafting_inventory();
     you.invalidate_weight_carried_cache();
+    return completed;
 }

@@ -2,6 +2,7 @@
 #ifndef CATA_SRC_STOMACH_H
 #define CATA_SRC_STOMACH_H
 
+#include <optional>
 #include <cstdint>
 #include <map>
 #include <string>
@@ -206,6 +207,10 @@ class stomach_contents
         // how long has it been since i ate?
         // only really relevant for player::stomach
         time_duration time_since_ate() const;
+        void set_status_time( std::optional<time_point> now );
+        const std::optional<time_point> &status_time() const {
+            return status_now;
+        }
         // update last_ate to calendar::turn
         void ate();
 
@@ -231,6 +236,8 @@ class stomach_contents
         units::volume contents = 0_ml;
         // when did this stomach_contents call stomach_contents::ingest()
         time_point last_ate = calendar::turn_zero;
+        time_point status_last_ate = calendar::before_time_starts;
+        std::optional<time_point> status_now;
 
         // Gets the rates at which this stomach will digest things.
         stomach_digest_rates get_digest_rates( const needs_rates &metabolic_rates,

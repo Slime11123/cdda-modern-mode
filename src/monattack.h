@@ -2,11 +2,18 @@
 #ifndef CATA_SRC_MONATTACK_H
 #define CATA_SRC_MONATTACK_H
 
+class Character;
 class monster;
 class Creature;
 
 namespace mattack
 {
+enum class encounter { none, tower, arrest, arrest_with_trick };
+enum class response { cancel, accept, decline, trick };
+bool encounter_valid( encounter kind, monster &source, Character &actor );
+bool resolve_encounter( encounter kind, response answer, monster &source, Character &actor );
+response ask_encounter( encounter kind, bool live );
+
 bool none( monster *z );
 bool absorb_items( monster *z );
 bool browse( monster *z );

@@ -10,7 +10,12 @@ cmake -S C:/path/to/SDL3-3.4.18 -B C:/tmp/cdda-fsr3-sdl -G Ninja -DCMAKE_BUILD_T
 cmake --build C:/tmp/cdda-fsr3-sdl --target SDL3-shared
 ```
 
-Use this SDL DLL for the FSR 3.1 build only after running QA. The patch leaves SDL in charge of resource lifetimes, transitions, frame submission, fences, presentation, and window management. It records one synchronous FSR callback inline on SDL's open D3D12 command list, between SDL GPU passes. There is no frame generation, swapchain change, extra graphics device or CPU readback. A build launched against stock SDL reports FSR 3.1 unavailable and can render normally.
+Use this SDL DLL for the FSR 3.1 build only after running QA. The patch leaves SDL in charge of resource lifetimes, transitions, frame submission, fences, presentation, and window management. It records one synchronous FSR callback inline on SDL's open D3D12 command list, between SDL GPU passes. The upscale path requires no swapchain change, extra graphics device or image readback. A build launched against stock SDL reports FSR 3.1 unavailable and can render normally.
+
+The patch also registers an independent optional D3D12 timestamp API. It can upgrade an SDL tree already patched with both FSR callbacks. To record timestamps during frame QA, set `CDDA_FP3D_FRAME_SELFTEST=1`, `CDDA_FP3D_FRAME_REPORT=<report path>` and `CDDA_QA_D3D12_TIMESTAMPS=1`. The renderer reads query values only after an existing fence or idle wait completes. No extra wait is added.
+
+- `<report path>.frames.csv` groups work between successful presents. The world GPU column sums completed 3D world command lists submitted during that interval. The world copy column counts only their main SDL copy passes. It includes atlas copies and optional auxiliary readbacks and excludes later mipmap generation. A blank value means no submission or incomplete coverage. A later present can display that work.
+- `<report path>.gpu-times.csv` identifies individual submissions, the main copy pass and up to 256 Iris stages per list. Copy and stage times are included in the world duration. Read `status` before comparing samples. Unsupported bridges report `unavailable` and outstanding queries may still be `pending` at report time. These measurements exclude SDL UI and the 2D renderer.
 
 Frame input textures all belong to the same SDL GPU device, are sampler-capable, and contain only one 2D subresource:
 - Render-resolution RGBA8 UNORM SDR scene color, D32Float depth, and RG16Float motion in render pixels (previous minus current).

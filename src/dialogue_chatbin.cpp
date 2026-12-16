@@ -17,8 +17,9 @@ void dialogue_chatbin::check_missions()
 {
     // TODO: or simply fail them? Some missions might only need to be reported.
     auto &ma = missions_assigned;
-    const auto last = std::remove_if( ma.begin(), ma.end(), []( class mission const * m ) {
-        return !m->is_assigned();
+    // Keep the released missions intact. remove_if leaves a moved-from tail.
+    const auto last = std::stable_partition( ma.begin(), ma.end(), []( class mission const * m ) {
+        return m->is_assigned();
     } );
     std::copy( last, ma.end(), std::back_inserter( missions ) );
     ma.erase( last, ma.end() );

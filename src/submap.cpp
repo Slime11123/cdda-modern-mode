@@ -34,6 +34,31 @@ submap::~submap() = default;
 
 submap &submap::operator=( submap && ) noexcept = default;
 
+std::uint64_t submap::watch_storage( const point_sm_ms &p ) const
+{
+    if( !storage_revisions ) {
+        storage_revisions = std::make_unique<storage_revision_map>();
+    }
+    return ( *storage_revisions )[p];
+}
+
+void submap::invalidate_storage( const point_sm_ms &p )
+{
+    const auto it = storage_revisions->find( p );
+    if( it != storage_revisions->end() ) {
+        ++it->second;
+    }
+}
+
+void submap::invalidate_all_storage()
+{
+    if( storage_revisions ) {
+        for( auto &entry : *storage_revisions ) {
+            ++entry.second;
+        }
+    }
+}
+
 void submap::clear_fields( const point_sm_ms &p )
 {
     field &f = get_field( p );
@@ -209,6 +234,8 @@ void submap::rotate( int turns )
         return;
     }
 
+    // A replacement with the same furniture type is still a different target.
+    invalidate_all_storage();
     const auto rotate_point = [turns]( const point_sm_ms & p ) {
         return p.rotate( turns, { SEEX, SEEY } );
     };
@@ -280,6 +307,7 @@ void submap::mirror( bool horizontally )
     if( is_uniform() ) {
         return;
     }
+    invalidate_all_storage();
     std::map<point_sm_ms, computer> mirror_comp;
 
     if( horizontally ) {
@@ -322,9 +350,10 @@ void submap::mirror( bool horizontally )
 void submap::revert_submap( submap &sr )
 {
     reverted = true;
+    invalidate_all_storage();
     if( sr.is_uniform() ) {
         m.reset();
-        set_all_ter( sr.get_ter( point_sm_ms::zero ), true );
+        set_all_ter( sr.get_ter( point_sm_ms::zero ), !storage_revisions );
         return;
     }
 
@@ -393,13 +422,13 @@ void submap::merge_submaps( submap *copy_from, bool copy_from_is_overlay )
         for( int y = 0; y < SEEY; y++ ) {
             if( copy_from->m->ter[x][y] != t_null && ( copy_from_is_overlay ||
                     this->m->ter[x][y] == t_null ) ) {
-                this->m->ter[x][y] = copy_from->m->ter[x][y];
+                this->set_ter( { x, y }, copy_from->m->ter[x][y] );
                 this->set_map_damage( { x, y }, copy_from->get_map_damage( { x, y } ) );
             }
 
             if( copy_from->m->frn[x][y] != f_null && ( copy_from_is_overlay ||
                     this->m->frn[x][y] == f_null ) ) {
-                this->m->frn[x][y] = copy_from->m->frn[x][y];
+                this->set_furn( { x, y }, copy_from->m->frn[x][y] );
             }
 
             this->m->lum[x][y] += copy_from->m->lum[x][y];

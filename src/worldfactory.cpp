@@ -1,4 +1,7 @@
 #include "worldfactory.h"
+#include "fp3d_ui_language.h"
+#include "world_panel_style.h"
+#include "title_menu_outline.h"
 
 #include <algorithm>
 #include <array>
@@ -19,7 +22,9 @@
 #include "debug.h"
 #include "enums.h"
 #include "filesystem.h"
+#include "get_version.h"
 #include "input.h"
+#include "fp3d_menu.h"
 #include "input_context.h"
 #include "input_popup.h"
 #include "json.h"
@@ -29,6 +34,8 @@
 #include "path_info.h"
 #include "point.h"
 #include "popup.h"
+#include "realtime_game_save.h"
+#include "realtime_session.h"
 #include "sounds.h"
 #include "string_formatter.h"
 #include "string_input_popup.h"
@@ -47,6 +54,9 @@ std::unique_ptr<worldfactory> world_generator;
   * 0 index is inclusive.
   */
 static const int max_worldname_len = 32;
+static constexpr std::string_view world_mode_key = "WORLD_SIMULATION_MODE";
+static constexpr std::string_view day_minutes_key = "REALTIME_DAY_MINUTES";
+static constexpr std::string_view keep_inventory_key = "MULTIPLAYER_KEEP_INVENTORY";
 
 save_t::save_t( const std::string &name ): name( name ) {}
 
@@ -115,6 +125,61 @@ void WORLD::add_save( const save_t &name )
     if( !save_exists( name ) ) {
         world_saves.push_back( name );
     }
+}
+
+void WORLD::refresh_character_saves()
+{
+    const bool live = simulation.mode == world_simulation_mode::modern_realtime;
+    // Use exactly the suffix that game::load will open. In particular, never
+    // offer an interrupted .sav.zzip.tmp compaction as a second character.
+    std::string suffix = SAVE_EXTENSION;
+    if( live && has_compression_enabled() ) {
+        suffix += zzip_suffix;
+    }
+    world_saves.clear();
+    for( const cata_path &file : get_files_from_path( suffix, folder_path(), false, live ) ) {
+        const std::string name = file.get_unrelative_path().filename().u8string();
+        if( !live ) {
+            world_saves.push_back( save_t::from_base_path( name.substr( 0, name.find( SAVE_EXTENSION ) ) ) );
+            continue;
+        }
+        if( name.size() <= suffix.size() ||
+            !realtime::save_record_present( file.get_unrelative_path() ) ) {
+            continue;
+        }
+        const std::string stem = name.substr( 0, name.size() - suffix.size() );
+        if( stem.front() != '#' || stem.size() == 1 ) {
+            continue;
+        }
+        const save_t candidate = save_t::from_base_path( stem );
+        if( !candidate.decoded_name().empty() && candidate.base_path() == stem ) {
+            add_save( candidate );
+        }
+    }
+}
+
+const world_simulation_settings &WORLD::simulation_settings() const
+{
+    return simulation;
+}
+
+bool WORLD::configure_realtime_room( realtime::room_config &room ) const
+{
+    if( simulation.mode != world_simulation_mode::modern_realtime || world_name.empty() ) {
+        return false;
+    }
+    realtime::data_manifest manifest;
+    manifest.game_version = getVersionString();
+    for( const mod_id &id : active_mod_order ) {
+        if( !id.is_valid() ) {
+            return false;
+        }
+        manifest.mods.emplace_back( id.str(), id->version );
+    }
+    room.world_save_id = world_name;
+    room.day_minutes = simulation.day_minutes;
+    room.data = std::move( manifest );
+    return true;
 }
 
 worldfactory::worldfactory()
@@ -336,6 +401,21 @@ bool WORLD::save() const
 
         jout.start_array();
 
+        if( simulation.mode == world_simulation_mode::modern_realtime ) {
+            jout.start_object();
+            jout.member( "name", world_mode_key );
+            jout.member( "value", "modern_realtime" );
+            jout.end_object();
+            jout.start_object();
+            jout.member( "name", day_minutes_key );
+            jout.member( "value", std::to_string( simulation.day_minutes ) );
+            jout.end_object();
+            jout.start_object();
+            jout.member( "name", keep_inventory_key );
+            jout.member( "value", simulation.keep_inventory_on_death ? "true" : "false" );
+            jout.end_object();
+        }
+
         for( const auto &elem : WORLD_OPTIONS ) {
             // Skip hidden option because it is set by mod and should not be saved
             if( !elem.second.getDefaultText().empty() ) {
@@ -374,16 +454,6 @@ void worldfactory::init()
     };
 
     const auto add_existing_world = [&]( const std::string & world_dir ) {
-        // get the save files
-        auto world_sav_files = get_files_from_path( SAVE_EXTENSION, world_dir, false );
-        // split the save file names between the directory and the extension
-        for( auto &world_sav_file : world_sav_files ) {
-            const size_t start_of_file = world_dir.size() + 1;
-            size_t save_index = world_sav_file.find( SAVE_EXTENSION, start_of_file );
-            world_sav_file = world_sav_file.substr( start_of_file,
-                                                    save_index - start_of_file );
-        }
-
         // the directory name is the name of the world
         std::string worldname;
         size_t name_index = world_dir.find_last_of( "/\\" );
@@ -393,6 +463,13 @@ void worldfactory::init()
         all_worlds[worldname] = std::make_unique<WORLD>();
         // give the world a name
         all_worlds[worldname]->world_name = worldname;
+        const auto path = all_worlds[worldname]->folder_path().get_unrelative_path();
+        if( !realtime::recover_multiplayer_save( path ) ) {
+            DebugLog( D_WARNING, DC_ALL ) << "Skipping world with busy or incomplete multiplayer save: "
+                                          << path.u8string();
+            all_worlds.erase( worldname );
+            return;
+        }
 
         bool save = false;
 
@@ -402,10 +479,6 @@ void worldfactory::init()
             save = true;
         }
 
-        // add sav files
-        for( auto &world_sav_file : world_sav_files ) {
-            all_worlds[worldname]->world_saves.push_back( save_t::from_base_path( world_sav_file ) );
-        }
         mman->load_mods_list( all_worlds[worldname].get() );
 
         // load options into the world
@@ -415,6 +488,7 @@ void worldfactory::init()
             save = true;
         }
 
+        all_worlds[worldname]->refresh_character_saves();
         if( save ) {
             all_worlds[worldname]->save();
         }
@@ -457,8 +531,10 @@ WORLD *worldfactory::pick_world( bool show_prompt, bool empty_only )
 
     // Filter out special worlds (TUTORIAL | DEFENSE) from world_names.
     for( std::vector<std::string>::iterator it = world_names.begin(); it != world_names.end(); ) {
+        const WORLD &world = *get_world( *it );
         if( *it == "TUTORIAL" || *it == "DEFENSE" ||
-            ( empty_only && !get_world( *it )->world_saves.empty() ) ) {
+            ( empty_only && !world.world_saves.empty() ) ||
+            ( !show_prompt && world.simulation_settings().mode == world_simulation_mode::modern_realtime ) ) {
             it = world_names.erase( it );
         } else {
             ++it;
@@ -483,7 +559,8 @@ WORLD *worldfactory::pick_world( bool show_prompt, bool empty_only )
         return get_world( world_names[0] );
     }
 
-#if defined(TILES) && defined(ENABLE_FP3D)
+#if defined(TILES)
+    const title_menu_outline::screen_scope use_world_picker_style;
     uilist dialog;
     dialog.title = _( "Pick a world to enter game" );
     for( size_t i = 0; i < world_names.size(); ++i ) {
@@ -498,7 +575,7 @@ WORLD *worldfactory::pick_world( bool show_prompt, bool empty_only )
         return nullptr;
     }
     return get_world( world_names[dialog.ret] );
-#endif
+#else
 
     const int iTooltipHeight = 3;
     int iContentHeight = 0;
@@ -705,6 +782,7 @@ WORLD *worldfactory::pick_world( bool show_prompt, bool empty_only )
     }
 
     return nullptr;
+#endif
 }
 
 void worldfactory::remove_world( const std::string &worldname )
@@ -969,7 +1047,14 @@ void worldfactory::show_active_world_mods( const std::vector<mod_id> &world_mods
     while( true ) {
         ui_manager::redraw();
 
-        const std::string action = ctxt.handle_input();
+        const std::string action = fp3d_menu::read( ctxt, { {
+            _( "Active world mods" ), w_mods, [&]( int row ) {
+                run_for_point_in<int, point>( ent_map, point( 1, row ),
+                [&cursor]( const std::pair<int, inclusive_rectangle<point>> &p ) {
+                    cursor = p.first;
+                } );
+            }, {}
+        } } );
         const int recmax = static_cast<int>( num_mods );
         const int scroll_rate = recmax > 20 ? 10 : 3;
 
@@ -1498,6 +1583,9 @@ enum class wg_focus_kind {
     random_name,
     slider,
     world_option,
+    simulation_mode,
+    day_minutes,
+    keep_inventory,
     button
 };
 
@@ -1515,6 +1603,8 @@ struct wg_row {
     std::vector<std::string> desc;
     int top = 0;
     int height = 1;
+    wg_focus_kind kind = wg_focus_kind::slider;
+    int index = 0;
 };
 
 struct wg_row_hit {
@@ -1595,10 +1685,10 @@ int worldfactory::show_worldgen_basic( WORLD *world )
     ctxt.register_action( "MOUSE_MOVE" );
 
     const auto init_windows = [&]( ui_adaptor & ui ) {
-        const int iMinScreenWidth = std::min( TERMX, std::max( FULL_SCREEN_WIDTH, TERMX * 4 / 5 ) );
+        const int iMinScreenWidth = std::min( TERMX, std::clamp( TERMX * 4 / 5, FULL_SCREEN_WIDTH, 132 ) );
         const int iOffsetX = TERMX > FULL_SCREEN_WIDTH ? ( TERMX - iMinScreenWidth ) / 2 : 0;
 
-        const int dialog_height = std::min( TERMY, std::max( 22, TERMY * 9 / 10 ) );
+        const int dialog_height = std::min( TERMY, std::clamp( TERMY * 9 / 10, 22, 42 ) );
         const int dialog_y = ( TERMY - dialog_height ) / 2;
         w_confirmation = catacurses::newwin( dialog_height, iMinScreenWidth, point( iOffsetX, dialog_y ) );
         ui.position_from_window( w_confirmation );
@@ -1646,11 +1736,9 @@ int worldfactory::show_worldgen_basic( WORLD *world )
 
     // Text of one bottom button, including its key binding like the previous panel did.
     const auto button_text = [&]( const char *action, const std::string &label, bool focused ) {
-        const nc_color bracket = focused ? hilite( c_yellow ) : c_yellow;
-        const nc_color key = focused ? hilite( c_light_green ) : c_light_green;
-        return string_format( "%s%s%s %s %s", colorize( "[", bracket ),
-                              colorize( ctxt.get_desc( action, 1U ), key ), colorize( "][", bracket ),
-                              label, colorize( "]", bracket ) );
+        const nc_color key = focused ? c_yellow : c_light_gray;
+        return string_format( " %s %s ", label,
+                              colorize( "[" + ctxt.get_desc( action, 1U ) + "]", key ) );
     };
 
     const auto button_action = []( int id ) -> const char * {
@@ -1677,8 +1765,8 @@ int worldfactory::show_worldgen_basic( WORLD *world )
                           advanced_view ? _( "Basic settings" ) : _( "Advanced settings" ) );
         ret.emplace_back( wg_btn_reset, _( "Reset" ) );
         ret.emplace_back( wg_btn_randomize, _( "Randomize" ) );
-        ret.emplace_back( wg_btn_finish, _( "Finish" ) );
         ret.emplace_back( wg_btn_back, _( "Back" ) );
+        ret.emplace_back( wg_btn_finish, _( "Finish" ) );
         return ret;
     };
 
@@ -1722,10 +1810,42 @@ int worldfactory::show_worldgen_basic( WORLD *world )
 
         // Settings rows of the active view.
         L.rows.clear();
+        const auto add_simulation_rows = [&] {
+            const bool modern = world->simulation.mode == world_simulation_mode::modern_realtime;
+            wg_row mode_row;
+            mode_row.label = fp3d_ui::text( "Modern realtime mode", "现代实时模式" );
+            mode_row.value = modern ? _( "On" ) : _( "Off" );
+            mode_row.desc = foldstring( fp3d_ui::text( "Experimental. Playing requires the modern simulation.", "实验功能，使用现代实时模拟。" ),
+                                        left_text_w );
+            mode_row.height = static_cast<int>( mode_row.desc.size() ) + 2;
+            mode_row.kind = wg_focus_kind::simulation_mode;
+            L.rows.emplace_back( std::move( mode_row ) );
+            if( modern ) {
+                wg_row day_row;
+                day_row.label = fp3d_ui::text( "Real minutes per game day", "游戏一天对应的现实分钟数" );
+                day_row.value = std::to_string( world->simulation.day_minutes );
+                day_row.height = 2;
+                day_row.kind = wg_focus_kind::day_minutes;
+                L.rows.emplace_back( std::move( day_row ) );
+                wg_row keep_row;
+                keep_row.label = fp3d_ui::text( "Keep inventory on death", "死亡不掉落" );
+                keep_row.value = world->simulation.keep_inventory_on_death ? _( "On" ) : _( "Off" );
+                keep_row.desc = foldstring( fp3d_ui::text(
+                    "In solo or multiplayer, keep carried items and equipment on respawn. "
+                    "When off, they stay with the corpse.",
+                    "单人和联机均生效。开启后复活保留随身物品和装备，关闭时物品留在遗体中。" ), left_text_w );
+                keep_row.height = static_cast<int>( keep_row.desc.size() ) + 2;
+                keep_row.kind = wg_focus_kind::keep_inventory;
+                L.rows.emplace_back( std::move( keep_row ) );
+            }
+        };
         if( advanced_view ) {
-            for( const std::string &option_id : adv_options ) {
-                const options_manager::cOpt &opt = world->WORLD_OPTIONS.at( option_id );
+            add_simulation_rows();
+            for( size_t i = 0; i < adv_options.size(); ++i ) {
+                const options_manager::cOpt &opt = world->WORLD_OPTIONS.at( adv_options[i] );
                 wg_row row;
+                row.kind = wg_focus_kind::world_option;
+                row.index = static_cast<int>( i );
                 row.label = opt.getMenuText();
                 row.value = opt.getValueName();
                 row.height = 2; // heading plus one gap line
@@ -1734,6 +1854,7 @@ int worldfactory::show_worldgen_basic( WORLD *world )
         } else {
             for( size_t i = 0; i < wg_sliders.size(); ++i ) {
                 wg_row row;
+                row.index = static_cast<int>( i );
                 row.label = wg_sliders[i]->name().translated();
                 if( custom_opts ) {
                     row.value = _( "Custom" );
@@ -1748,6 +1869,7 @@ int worldfactory::show_worldgen_basic( WORLD *world )
                 row.height = 1 + static_cast<int>( row.desc.size() ) + 1;
                 L.rows.emplace_back( row );
             }
+            add_simulation_rows();
         }
 
         const int row_count = static_cast<int>( L.rows.size() );
@@ -1758,10 +1880,11 @@ int worldfactory::show_worldgen_basic( WORLD *world )
 
         // Keep the focused row inside the visible area.
         int focus_row = -1;
-        if( sel_kind == wg_focus_kind::slider && !advanced_view ) {
-            focus_row = sel_index;
-        } else if( sel_kind == wg_focus_kind::world_option && advanced_view ) {
-            focus_row = sel_index;
+        for( int i = 0; i < row_count; ++i ) {
+            if( L.rows[i].kind == sel_kind && L.rows[i].index == sel_index ) {
+                focus_row = i;
+                break;
+            }
         }
         if( follow_focus && focus_row >= 0 && focus_row < row_count ) {
             if( top_row > focus_row ) {
@@ -1814,34 +1937,30 @@ int worldfactory::show_worldgen_basic( WORLD *world )
                                 inclusive_rectangle<point>( point( L.random_btn_x, L.name_y ),
                                         point( L.random_btn_x + random_w - 1, L.name_y ) ) } );
 
-        const wg_focus_kind row_kind = advanced_view ? wg_focus_kind::world_option :
-                                       wg_focus_kind::slider;
         for( int i = 0; i < row_count; ++i ) {
             const wg_row &row = L.rows[i];
             if( i < top_row || row.top > L.content_bottom ) {
                 // Off screen rows keep their place in the keyboard order but cannot be clicked.
-                focus_entries.push_back( wg_focus_entry{ row_kind, i,
+                focus_entries.push_back( wg_focus_entry{ row.kind, row.index,
                                         inclusive_rectangle<point>( point( -1, -1 ), point( -1, -1 ) ) } );
                 continue;
             }
             const int first_y = row.top;
             const int last_y = std::min( row.top + std::max( 0, row.height - 2 ), L.content_bottom );
-            focus_entries.push_back( wg_focus_entry{ row_kind, i,
+            focus_entries.push_back( wg_focus_entry{ row.kind, row.index,
                                     inclusive_rectangle<point>( point( L.content_x0, first_y ),
                                             point( L.content_x1, last_y ) ) } );
             wg_row_hit hit;
-            hit.kind = row_kind;
-            hit.index = i;
-            // The arrows are single cells on screen, so the clickable area around each of them
-            // is widened by one cell on both sides.
+            hit.kind = row.kind;
+            hit.index = row.index;
             const int arrow_y = first_y;
             const int right_arrow_x = L.right_x + L.right_w - 1;
-            hit.left_arrow = inclusive_rectangle<point>( point( L.right_x - 1, arrow_y ),
-                             point( L.right_x + 1, arrow_y ) );
-            hit.center = inclusive_rectangle<point>( point( L.right_x + 2, arrow_y ),
-                         point( right_arrow_x - 2, arrow_y ) );
-            hit.right_arrow = inclusive_rectangle<point>( point( right_arrow_x - 1, arrow_y ),
-                              point( right_arrow_x + 1, arrow_y ) );
+            hit.left_arrow = inclusive_rectangle<point>( point( L.right_x, arrow_y ),
+                             point( L.right_x + 2, arrow_y ) );
+            hit.center = inclusive_rectangle<point>( point( L.right_x + 3, arrow_y ),
+                         point( right_arrow_x - 3, arrow_y ) );
+            hit.right_arrow = inclusive_rectangle<point>( point( right_arrow_x - 2, arrow_y ),
+                              point( right_arrow_x, arrow_y ) );
             row_hits.push_back( hit );
         }
 
@@ -1887,10 +2006,10 @@ int worldfactory::show_worldgen_basic( WORLD *world )
         page_step = std::max( 1, L.viewport_h / 3 );
 
         werase( w_confirmation );
-        draw_border( w_confirmation, BORDER_COLOR );
+        draw_border( w_confirmation, c_dark_gray );
 
         // Title stays left aligned, as in the reference layout.
-        mvwprintz( w_confirmation, point( 2, 0 ), c_white, _( "< Create World >" ) );
+        mvwprintz( w_confirmation, point( 2, 0 ), c_yellow, _( "Create World" ) );
         if( advanced_view ) {
             const std::string view_txt = string_format( "[ %s ]", _( "Advanced settings" ) );
             mvwprintz( w_confirmation, point( L.win_w - utf8_width( view_txt ) - 2, 0 ), c_light_gray,
@@ -1904,19 +2023,24 @@ int worldfactory::show_worldgen_basic( WORLD *world )
             mvwaddch( w_confirmation, point( L.win_w - 1, rule_y ), LINE_XOXX );
             wattroff( w_confirmation, BORDER_COLOR );
         };
-        horizontal_rule( L.separator_y );
         horizontal_rule( L.bottom_separator_y );
+#if defined(TILES)
+        std::vector<world_panel_style::button> surface_buttons;
+        surface_buttons.push_back( { L.random_btn_x, L.name_y,
+                                     utf8_width( L.random_text, true ), false,
+                                     sel_kind == wg_focus_kind::random_name } );
+#endif
 
         // World name row.
         const bool name_focus = sel_kind == wg_focus_kind::name;
         mvwprintz( w_confirmation, point( L.content_x0, L.name_y ),
-                   name_focus ? hilite( c_yellow ) : c_white, _( "World name:" ) );
-        const nc_color field_border = name_focus ? hilite( c_yellow ) : BORDER_COLOR;
+                   name_focus ? c_yellow : c_white, _( "World name:" ) );
+        const nc_color field_border = name_focus ? c_yellow : BORDER_COLOR;
         mvwputch( w_confirmation, point( L.field_x - 1, L.name_y ), field_border, '[' );
         mvwputch( w_confirmation, point( L.field_x + L.field_w, L.name_y ), field_border, ']' );
         nc_color name_color = c_white;
         if( noname ) {
-            name_color = hilite( c_yellow );
+            name_color = c_yellow;
         } else if( worldname.empty() ) {
             name_color = c_light_gray;
         }
@@ -1933,16 +2057,14 @@ int worldfactory::show_worldgen_basic( WORLD *world )
         mvwvline( w_confirmation, point( L.divider_x, L.content_top ), LINE_XOXO, L.viewport_h );
         wattroff( w_confirmation, BORDER_COLOR );
 
-        const wg_focus_kind row_kind = advanced_view ? wg_focus_kind::world_option :
-                                       wg_focus_kind::slider;
         for( int i = L.top_row; i < static_cast<int>( L.rows.size() ); ++i ) {
             const wg_row &row = L.rows[i];
             if( row.top > L.content_bottom ) {
                 break;
             }
-            const bool row_sel = sel_kind == row_kind && sel_index == i;
+            const bool row_sel = sel_kind == row.kind && sel_index == row.index;
             trim_and_print( w_confirmation, point( L.content_x0, row.top ), L.left_w - 1,
-                            row_sel ? hilite( c_yellow ) : c_white, row.label );
+                            row_sel ? c_yellow : c_white, row.label );
             for( size_t k = 0; k < row.desc.size(); ++k ) {
                 const int desc_y = row.top + 1 + static_cast<int>( k );
                 if( desc_y > L.content_bottom ) {
@@ -1953,20 +2075,17 @@ int worldfactory::show_worldgen_basic( WORLD *world )
             }
 
             const int right_arrow_x = L.right_x + L.right_w - 1;
-            const nc_color arrow_color = row_sel ? hilite( c_yellow ) : c_yellow;
-            mvwputch( w_confirmation, point( L.right_x, row.top ), arrow_color, '<' );
-            mvwputch( w_confirmation, point( right_arrow_x, row.top ), arrow_color, '>' );
-            const int box_left = L.right_x + 2;
-            const int box_right = right_arrow_x - 2;
+            const nc_color arrow_color = row_sel ? c_yellow : c_light_gray;
+            mvwprintz( w_confirmation, point( L.right_x, row.top ), arrow_color, "[<]" );
+            mvwprintz( w_confirmation, point( right_arrow_x - 2, row.top ), arrow_color, "[>]" );
+            const int box_left = L.right_x + 3;
+            const int box_right = right_arrow_x - 3;
             if( box_right > box_left ) {
-                const nc_color box_color = row_sel ? hilite( c_yellow ) : BORDER_COLOR;
-                mvwputch( w_confirmation, point( box_left - 1, row.top ), box_color, '[' );
-                mvwputch( w_confirmation, point( box_right + 1, row.top ), box_color, ']' );
                 const int inner_w = box_right - box_left + 1;
                 const int value_w = utf8_width( row.value );
                 const int value_x = box_left + std::max( 0, ( inner_w - value_w ) / 2 );
                 trim_and_print( w_confirmation, point( value_x, row.top ), inner_w,
-                                row_sel ? hilite( c_white ) : c_white, row.value );
+                                row_sel ? c_yellow : c_white, row.value );
             }
         }
 
@@ -1980,11 +2099,23 @@ int worldfactory::show_worldgen_basic( WORLD *world )
         .apply( w_confirmation, true );
 
         for( const wg_button &btn : button_hits ) {
-            nc_color btn_color = c_white;
-            print_colored_text( w_confirmation, btn.text_pos, btn_color, c_white, btn.text );
+            const bool selected = sel_kind == wg_focus_kind::button && sel_index == btn.id;
+            const bool primary = btn.id == wg_btn_finish;
+            const nc_color btn_color = primary || selected ? c_yellow : c_white;
+            const std::string text = remove_color_tags( btn.text );
+            const int cell_width = btn.rect.p_max.x - btn.text_pos.x + 1;
+            trim_and_print( w_confirmation, btn.text_pos, cell_width, btn_color, text );
+#if defined(TILES)
+            surface_buttons.push_back( { btn.rect.p_min.x, btn.text_pos.y,
+                                         btn.rect.p_max.x - btn.rect.p_min.x + 1, primary, selected } );
+#endif
         }
 
+#if defined(TILES)
+        world_panel_style::refresh_native( w_confirmation, surface_buttons );
+#else
         wnoutrefresh( w_confirmation );
+#endif
     } );
 
     const auto focus_pos = [&]() -> int {
@@ -2050,6 +2181,31 @@ int worldfactory::show_worldgen_basic( WORLD *world )
         custom_opts = true;
     };
 
+    const auto change_setting = [&]( wg_focus_kind kind, int index, int delta ) {
+        switch( kind ) {
+            case wg_focus_kind::slider:
+                change_slider_level( index, delta );
+                break;
+            case wg_focus_kind::world_option:
+                change_world_option( index, delta );
+                break;
+            case wg_focus_kind::simulation_mode:
+                world->simulation.mode = world->simulation.mode == world_simulation_mode::classic ?
+                                         world_simulation_mode::modern_realtime : world_simulation_mode::classic;
+                break;
+            case wg_focus_kind::keep_inventory:
+                world->simulation.keep_inventory_on_death = !world->simulation.keep_inventory_on_death;
+                break;
+            case wg_focus_kind::day_minutes:
+                world->simulation.day_minutes = std::clamp( world->simulation.day_minutes + delta,
+                                                world_simulation_settings::min_day_minutes,
+                                                world_simulation_settings::max_day_minutes );
+                break;
+            default:
+                break;
+        }
+    };
+
     do {
         ui_manager::redraw();
 
@@ -2073,17 +2229,17 @@ int worldfactory::show_worldgen_basic( WORLD *world )
                     set_focus( hit.kind, hit.index );
                     if( clicking ) {
                         const int delta = hit.left_arrow.contains( coord ) ? -1 : 1;
-                        if( hit.kind == wg_focus_kind::slider ) {
-                            change_slider_level( hit.index, delta );
-                        } else {
-                            change_world_option( hit.index, delta );
-                        }
+                        change_setting( hit.kind, hit.index, delta );
                     }
                     handled = true;
                     break;
                 }
                 if( hit.center.contains( coord ) ) {
                     set_focus( hit.kind, hit.index );
+                    if( clicking && ( hit.kind == wg_focus_kind::simulation_mode ||
+                                      hit.kind == wg_focus_kind::keep_inventory ) ) {
+                        change_setting( hit.kind, hit.index, 1 );
+                    }
                     handled = true;
                     break;
                 }
@@ -2168,13 +2324,11 @@ int worldfactory::show_worldgen_basic( WORLD *world )
             follow_focus = false;
         } else if( action == "LEFT" || action == "RIGHT" ) {
             const int delta = action == "LEFT" ? -1 : 1;
-            if( sel_kind == wg_focus_kind::slider && !advanced_view ) {
-                change_slider_level( sel_index, delta );
-            } else if( sel_kind == wg_focus_kind::world_option && advanced_view ) {
-                change_world_option( sel_index, delta );
-            } else if( sel_kind == wg_focus_kind::button ) {
+            if( sel_kind == wg_focus_kind::button ) {
                 set_focus( wg_focus_kind::button,
                            clamp<int>( sel_index + delta, wg_btn_mods, wg_btn_count - 1 ) );
+            } else {
+                change_setting( sel_kind, sel_index, delta );
             }
         } else if( action == "CONFIRM" ) {
             switch( sel_kind ) {
@@ -2187,7 +2341,10 @@ int worldfactory::show_worldgen_basic( WORLD *world )
                 case wg_focus_kind::slider:
                     break;
                 case wg_focus_kind::world_option:
-                    change_world_option( sel_index, 1 );
+                case wg_focus_kind::simulation_mode:
+                case wg_focus_kind::day_minutes:
+                case wg_focus_kind::keep_inventory:
+                    change_setting( sel_kind, sel_index, 1 );
                     break;
                 case wg_focus_kind::button:
                     activated = sel_index;
@@ -2222,6 +2379,7 @@ int worldfactory::show_worldgen_basic( WORLD *world )
                 case wg_btn_reset:
                     if( query_yn( _( "Are you sure you want to reset this world?" ) ) ) {
                         world->WORLD_OPTIONS = get_options().get_world_defaults();
+                        world->simulation = {};
                         world->world_saves.clear();
                         world->active_mod_order = world_generator->get_mod_manager().get_default_mods();
                         wg_slevels = wg_slvl_default;
@@ -2453,17 +2611,42 @@ bool WORLD::load_timestamp()
 void WORLD::load_options( const JsonArray &options_json )
 {
     options_manager &opts = get_options();
+    world_simulation_settings settings;
 
     for( JsonObject jo : options_json ) {
         jo.allow_omitted_members();
-        const std::string name = opts.migrateOptionName( jo.get_string( "name" ) );
-        const std::string value = opts.migrateOptionValue( jo.get_string( "name" ),
-                                  jo.get_string( "value" ) );
+        const std::string key = jo.get_string( "name" );
+        const std::string stored = jo.get_string( "value" );
+        if( key == world_mode_key ) {
+            if( stored == "modern_realtime" ) {
+                settings.mode = world_simulation_mode::modern_realtime;
+            }
+            continue;
+        }
+        if( key == keep_inventory_key ) {
+            settings.keep_inventory_on_death = stored == "true";
+            continue;
+        }
+        if( key == day_minutes_key ) {
+            int minutes = 0;
+            const char *end = stored.data() + stored.size();
+            const auto parsed = std::from_chars( stored.data(), end, minutes );
+            if( parsed.ec == std::errc{} && parsed.ptr == end &&
+                minutes >= world_simulation_settings::min_day_minutes &&
+                minutes <= world_simulation_settings::max_day_minutes ) {
+                settings.day_minutes = minutes;
+            }
+            continue;
+        }
+        const std::string name = opts.migrateOptionName( key );
+        const std::string value = opts.migrateOptionValue( key, stored );
 
         if( opts.has_option( name ) && opts.get_option( name ).getPage() == "world_default" ) {
             WORLD_OPTIONS[ name ].setValue( value );
         }
     }
+    simulation = settings.mode == world_simulation_mode::classic ? world_simulation_settings{} :
+                 settings;
     // for legacy saves, try to simulate old city_size based density
     if( WORLD_OPTIONS.count( "CITY_SPACING" ) == 0 ) {
         WORLD_OPTIONS["CITY_SPACING"].setValue( 5 - get_option<int>( "CITY_SIZE" ) / 3 );
@@ -2473,6 +2656,7 @@ void WORLD::load_options( const JsonArray &options_json )
 bool WORLD::load_options()
 {
     WORLD_OPTIONS = get_options().get_world_defaults();
+    simulation = {};
 
     const cata_path path = folder_path() / PATH_INFO::worldoptions();
     return read_from_file_optional_json( path, [this]( const JsonValue & jsin ) {

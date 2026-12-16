@@ -47,7 +47,8 @@ double butcher_get_progress( const item &corpse_item, butcher_type action );
 
 butcher_type get_butcher_type( player_activity *act );
 
-bool set_up_butchery( player_activity &act, Character &you, butchery_data bd );
+bool set_up_butchery( player_activity &act, Character &you, butchery_data bd,
+                      int peer_consent = 0 );
 
 int roll_butchery_dissect( int skill_level, int dex, int tool_quality );
 

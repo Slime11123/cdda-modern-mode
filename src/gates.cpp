@@ -46,6 +46,14 @@
 static const furn_str_id furn_f_crate_o( "f_crate_o" );
 static const furn_str_id furn_f_safe_o( "f_safe_o" );
 
+static constexpr int close_move_cost = 90;
+static constexpr units::volume max_door_nudge_volume = 25_liter;
+
+static int door_nudge_moves( units::volume volume )
+{
+    return std::min( volume / ( max_door_nudge_volume / 50 ), 100 );
+}
+
 static const material_id material_glass( "glass" );
 
 // Gates namespace
@@ -182,6 +190,46 @@ void gates::reset()
 //  !|   |!        !   |
 //
 
+std::string gates::gate_state( const tripoint_bub_ms &pos )
+{
+    const map &here = get_map();
+    const gate_id gid = get_gate_id( pos );
+    if( !gates_data.is_valid( gid ) ) {
+        return {};
+    }
+
+    // Match open_gate's wall and direction order. Record both floor and door
+    // tiles since the handle itself stays unchanged when another player uses it.
+    const gate_data &gate = gates_data.obj( gid );
+    std::string state;
+    for( const point &wall_offset : four_adjacent_offsets ) {
+        const tripoint_bub_ms wall = pos + wall_offset;
+        state += '|';
+        if( !here.inbounds( wall ) || !gate.is_suitable_wall( wall ) ) {
+            continue;
+        }
+        for( const point &offset : four_adjacent_offsets ) {
+            tripoint_bub_ms p = wall + offset;
+            if( p == pos ) {
+                continue;
+            }
+            state += ':';
+            while( here.inbounds( p ) ) {
+                const ter_id terrain = here.ter( p );
+                if( terrain == gate.door.id() ) {
+                    state += '#';
+                } else if( terrain == gate.floor.id() ) {
+                    state += '.';
+                } else {
+                    break;
+                }
+                p += offset;
+            }
+        }
+    }
+    return state;
+}
+
 void gates::open_gate( const tripoint_bub_ms &pos )
 {
     const gate_id gid = get_gate_id( pos );
@@ -275,6 +323,26 @@ void gates::open_gate( const tripoint_bub_ms &pos, Character &p )
 // Doors namespace
 // TODO: move door functions from maps namespace here, or vice versa.
 
+std::optional<int> doors::map_door_close_moves( map &m, const Creature &who, const tripoint_bub_ms &p )
+{
+    if( m.veh_at( p ) || m.furn( p ) == furn_f_crate_o ||
+        !m.close_door( p, !m.is_outside( who.pos_bub( m ) ), true ) ) {
+        return std::nullopt;
+    }
+    const map_stack items = m.i_at( p );
+    if( m.furn( p ) == furn_f_safe_o || items.empty() ) {
+        return close_move_cost;
+    }
+    const units::volume volume = items.stored_volume();
+    if( volume > max_door_nudge_volume ||
+        std::any_of( items.begin(), items.end(), []( const item & it ) {
+        return it.volume() > max_door_nudge_volume;
+    } ) ) {
+        return std::nullopt;
+    }
+    return close_move_cost + door_nudge_moves( volume );
+}
+
 void doors::close_door( map &m, Creature &who, const tripoint_bub_ms &closep )
 {
     bool didit = false;
@@ -347,23 +415,21 @@ void doors::close_door( map &m, Creature &who, const tripoint_bub_ms &closep )
         map_stack items_in_way = m.i_at( closep );
         // Scoot up to 25 liters of items out of the way
         if( m.furn( closep ) != furn_f_safe_o && !items_in_way.empty() ) {
-            const units::volume max_nudge = 25_liter;
-
             const auto toobig = std::find_if( items_in_way.begin(), items_in_way.end(),
-            [&max_nudge]( const item & it ) {
-                return it.volume() > max_nudge;
+            []( const item & it ) {
+                return it.volume() > max_door_nudge_volume;
             } );
             if( toobig != items_in_way.end() ) {
                 who.add_msg_if_player( m_info, _( "The %s is too big to just nudge out of the way." ),
                                        toobig->tname() );
-            } else if( items_in_way.stored_volume() > max_nudge ) {
+            } else if( items_in_way.stored_volume() > max_door_nudge_volume ) {
                 who.add_msg_if_player( m_info, _( "There is too much stuff in the way." ) );
             } else {
                 m.close_door( closep, inside, false );
                 didit = true;
                 who.add_msg_if_player( m_info, _( "You push the %s out of the way." ),
                                        items_in_way.size() == 1 ? items_in_way.only_item().tname() : _( "stuff" ) );
-                who.mod_moves( -std::min( items_in_way.stored_volume() / ( max_nudge / 50 ), 100 ) );
+                who.mod_moves( -door_nudge_moves( items_in_way.stored_volume() ) );
 
                 if( m.has_flag( ter_furn_flag::TFLAG_NOITEM, closep ) ) {
                     // Just plopping items back on their origin square will displace them to adjacent squares
@@ -384,7 +450,7 @@ void doors::close_door( map &m, Creature &who, const tripoint_bub_ms &closep )
 
     if( didit ) {
         // TODO: Vary this? Based on strength, broken legs, and so on.
-        who.mod_moves( -90 );
+        who.mod_moves( -close_move_cost );
 #if defined(TILES) && defined(ENABLE_FP3D)
         const ter_id terrain = m.ter( closep );
         const furn_id furniture = m.furn( closep );

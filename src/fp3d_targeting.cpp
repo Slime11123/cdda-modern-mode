@@ -6,8 +6,10 @@
 #include <vector>
 #include <unordered_map>
 #include "fp3d_camera.h"
+#include "fp3d_model_profile.h"
 #include "fp3d_materials.h"
 #include "fp3d_snapshot.h"
+#include "fp3d_pit.h"
 #include "fp3d_ramp.h"
 #include "fp3d_scene.h"
 namespace fp3d_targeting
@@ -67,6 +69,27 @@ std::optional<float> intersect( const vector3 &eye, const vector3 &direction,
         }
     }
     return enter >= fp3d_camera::near_clip ? std::optional<float>( enter ) : std::nullopt;
+}
+
+std::optional<float> intersect_pit_face( const vector3 &eye, const vector3 &ray,
+                                        const vector3 &a, const vector3 &b, const vector3 &c )
+{
+    const vector3 u{ b[0] - a[0], b[1] - a[1], b[2] - a[2] };
+    const vector3 v{ c[0] - a[0], c[1] - a[1], c[2] - a[2] };
+    const float area = u[0] * v[2] - v[0] * u[2];
+    const float dx = ( u[1] * v[2] - v[1] * u[2] ) / area;
+    const float dz = ( u[0] * v[1] - v[0] * u[1] ) / area;
+    const float denominator = ray[1] - dx * ray[0] - dz * ray[2];
+    if( std::abs( denominator ) < .000001f ) {
+        return std::nullopt;
+    }
+    const float distance = ( a[1] - eye[1] + dx * ( eye[0] - a[0] ) +
+                             dz * ( eye[2] - a[2] ) ) / denominator;
+    const float x = eye[0] + distance * ray[0] - a[0];
+    const float z = eye[2] + distance * ray[2] - a[2];
+    const float s = ( x * v[2] - z * v[0] ) / area;
+    const float t = ( u[0] * z - u[2] * x ) / area;
+    return s >= 0.f && t >= 0.f && s + t <= 1.f ? std::optional<float>( distance ) : std::nullopt;
 }
 }
 
@@ -240,7 +263,7 @@ std::optional<target> ray( const fp3d_snapshot::scene_snapshot &scene, float yaw
                 wall_at( tile->position + tripoint_rel_ms::west )
             } );
             unsigned index = 0;
-            for( const auto &original : fp3d_furniture::parts( shape ) ) {
+            for( const auto &original : fp3d_models::object_parts( shape, tile->furniture->id ) ) {
                 const auto segment = links ? fp3d_furniture::bed_segment_part( shape, index, links ) :
                                      std::optional<fp3d_furniture::part>( original );
                 ++index;
@@ -290,8 +313,11 @@ std::optional<target> ray( const fp3d_snapshot::scene_snapshot &scene, float yaw
         }
         const auto *above = tile->ceiling_present || tile->goes_up || tile->is_ramp ?
                             cell_at( tile->position + tripoint_rel_ms::above ) : nullptr;
-        if( tile->is_ramp && !fp3d_ramp::covered( *tile, above ) ) {
-            const auto ramp = fp3d_ramp::plane( *tile, cell_at );
+        const auto *terrain_prop = fp3d_furniture::world_prop( tile->terrain );
+        const bool slope = terrain_prop && terrain_prop->shape == fp3d_furniture::kind::prop_earth_slope;
+        if( slope || ( tile->is_ramp && !fp3d_ramp::covered( *tile, above ) ) ) {
+            constexpr float h = fp3d_camera::floor_height;
+            const auto ramp = slope ? fp3d_ramp::surface{ h / 2, 0, -h } : fp3d_ramp::plane( *tile, cell_at );
             const float denominator = direction[2] - ramp.dx * direction[0] - ramp.dy * direction[1];
             if( std::abs( denominator ) > .000001f ) {
                 const float distance = ( z + ramp.height( eye[0] - x, eye[1] - y ) - eye[2] ) /
@@ -305,7 +331,22 @@ std::optional<target> ray( const fp3d_snapshot::scene_snapshot &scene, float yaw
                 }
             }
         }
-        if( tile->floor_present && !tile->is_ramp ) {
+        const float bowl = fp3d_pit::bowl_bottom( tile->terrain );
+        if( fp3d_pit::has_model( tile ) || ( bowl && tile->floor_present && !tile->exterior_only ) ) {
+            const unsigned links = bowl ? 0 : fp3d_pit::mesh_links( tile->position, cell_at );
+            const vector3 pit_eye{ eye[0] - x, eye[2] - z, eye[1] - y };
+            const vector3 pit_ray{ direction[0], direction[2], direction[1] };
+            const auto corner_height = [&]( unsigned corner ) {
+                return z + ( links & corner ? fp3d_pit::bottom : 0.f );
+            };
+            const edge_outline outline{ {{ { x - .5f, corner_height( fp3d_pit::northwest ), y - .5f },
+                    { x + .5f, corner_height( fp3d_pit::northeast ), y - .5f },
+                    { x + .5f, corner_height( fp3d_pit::southeast ), y + .5f },
+                    { x - .5f, corner_height( fp3d_pit::southwest ), y + .5f } }} };
+            fp3d_pit::triangles( links, [&]( const auto &a, const auto &b, const auto &c ) {
+                accept( intersect_pit_face( pit_eye, pit_ray, a, b, c ), outline );
+            }, bowl ? bowl : fp3d_pit::bottom );
+        } else if( tile->floor_present && !tile->is_ramp ) {
             const auto *below = tile->goes_down || tile->terrain == "t_radio_tower" ?
                                 cell_at( tile->position + tripoint_rel_ms::below ) : nullptr;
             const bool opening = tile->goes_down && ( tile->kind == fp3d_snapshot::terrain_kind::ladder ||
@@ -321,9 +362,7 @@ std::optional<target> ray( const fp3d_snapshot::scene_snapshot &scene, float yaw
             !( tile->terrain == "t_radio_tower" && above && above->terrain == "t_radio_tower" ) ) {
             box( 0, 0, 1, 1, fp3d_camera::floor_height - .08f, fp3d_camera::floor_height - .08f );
         }
-        if( tile->kind != fp3d_snapshot::terrain_kind::ladder && tile->goes_up && ( ( above && ( above->goes_down || !above->floor_present ) ) ||
-                               ( !above && !tile->ceiling_present && !tile->exterior_only &&
-                                 tile->known == fp3d_snapshot::knowledge::visible ) ) ) {
+        if( fp3d_scene::stair_flight_visible( *tile, above ) ) {
             for( const auto &part : fp3d_snapshot::stair_parts( *tile ) ) {
                 box( part.x, part.z, part.width, part.depth, part.bottom, part.top );
             }
@@ -354,25 +393,38 @@ std::optional<target> ray( const fp3d_snapshot::scene_snapshot &scene, float yaw
             }
             return fp3d_snapshot::terrain_model_parts( tile->terrain, links, inward );
         }();
-        if( const auto *prop = fp3d_furniture::world_prop( tile->terrain ) ) {
+        if( const auto *prop = terrain_prop ) {
             if( fp3d_snapshot::is_connected_fence_prop( tile->terrain ) ) {
                 for( const auto &part : fp3d_snapshot::terrain_model_parts( tile->terrain,
                          fp3d_scene::fence_links( *tile, cell_at ) ) ) {
                     box( part.x, part.z, part.width, part.depth, part.bottom, part.top );
                 }
-            } else {
+            } else if( !slope ) {
                 const unsigned turn = fp3d_scene::world_prop_turn( *tile, *prop, cell_at );
                 for( const auto &original : fp3d_furniture::parts( prop->shape ) ) {
+                    if( original.hollow && original.horizontal ) {
+                        // Leave the center of a drain or access shaft open to picking.
+                        const float radius = original.width * ( 1.f + original.inner ) / 4;
+                        const float edge = original.width * ( 1.f - original.inner ) / 2;
+                        for( int i = 0; i < 16; ++i ) {
+                            const float a = i * .39269908f;
+                            box( original.x + radius * std::cos( a ), original.z + radius * std::sin( a ),
+                                 edge, edge, original.bottom, original.top );
+                        }
+                        continue;
+                    }
                     const auto part = fp3d_furniture::rotated( original, ( 4 - turn ) % 4 );
                     box( part.x, part.z, part.width, part.depth, part.bottom, part.top,
                          kind::terrain, false, prop->shape == fp3d_furniture::kind::prop_stump && part.round );
                 }
             }
         } else if( fp3d_scene::glass_wall( *tile ) || tile->terrain == "t_glass_railing" ) {
+            const bool broken = fp3d_snapshot::broken_glass_wall( tile->terrain );
             for( const auto &part : fp3d_snapshot::glass_barrier_parts(
                      tile->terrain == "t_glass_railing", fp3d_scene::glass_barrier_links( *tile, cell_at ),
-                     fp3d_scene::glass_wall_under_ceiling( *tile, cell_at( tile->position + tripoint_rel_ms::above ) ) ) ) {
-                if( !part.glass || !fp3d_snapshot::broken_glass_wall( tile->terrain ) ) {
+                     fp3d_scene::glass_wall_under_ceiling( *tile, cell_at( tile->position + tripoint_rel_ms::above ) ),
+                     broken ) ) {
+                if( !part.glass || !broken ) {
                     box( part.x, part.z, part.width, part.depth, part.bottom, part.top );
                 }
             }
@@ -408,15 +460,20 @@ std::optional<target> ray( const fp3d_snapshot::scene_snapshot &scene, float yaw
                     box( 0, 0, along_x ? .84f : 0, along_x ? 0 : .84f, .9f, 2.1f );
                 }
             } else {
+                const bool swinging = tile->kind == terrain::open_door &&
+                                      !fp3d_snapshot::closed_door_id( tile->terrain ).empty();
+                const int partner_side = swinging ? fp3d_scene::wooden_door_partner( *tile, along_x, cell_at ) : 0;
                 for( const auto &original : fp3d_snapshot::door_parts( tile->kind ) ) {
+                    if( original.x * partner_side > 0.f ) {
+                        continue;
+                    }
                     const auto part = fp3d_furniture::rotated( original, along_x ? 0 : 3 );
                     box( part.x, part.z, part.width, part.depth, part.bottom, part.top );
                 }
-                if( tile->kind == terrain::open_door &&
-                    !fp3d_snapshot::closed_door_id( tile->terrain ).empty() ) {
+                if( swinging ) {
                     const float inward = fp3d_scene::door_inward( *tile, along_x, true, cell_at );
                     const auto leaf = fp3d_furniture::rotated( fp3d_snapshot::swing_door_part(
-                        { 0, 0, .88f, .075f, .035f, 2.09f }, inward ), along_x ? 0 : 3 );
+                        { 0, 0, .88f, .075f, .035f, 2.09f }, inward, partner_side < 0 ), along_x ? 0 : 3 );
                     box( leaf.x, leaf.z, leaf.width, leaf.depth, leaf.bottom, leaf.top );
                 }
                 if( tile->kind == terrain::glass ) {
@@ -432,22 +489,22 @@ std::optional<target> ray( const fp3d_snapshot::scene_snapshot &scene, float yaw
     // The target carries the exact native occupancy tile plus part index:
     // the game thread MUST revalidate that identity before any action.
     for( const fp3d_vehicle::vehicle_view &car : scene.vehicles ) {
-        if( current_storey_only && car.origin.z() != scene.origin.z() ) { continue; }
+        if( current_storey_only && !car.continuous && car.origin.z() != scene.origin.z() ) {
+            continue;
+        }
         const tripoint_rel_ms rel = car.origin - scene.origin;
-        const float cx = static_cast<float>( rel.x() );
-        const float cz = static_cast<float>( rel.y() );
-        const float base = rel.z() * fp3d_camera::floor_height;
+        const float cx = rel.x() + car.root_offset[0];
+        const float cz = rel.y() + car.root_offset[1];
+        const float base = rel.z() * fp3d_camera::floor_height + car.grade.lift;
         const float angle = car.angle_degrees * radians;
         const float cosine = std::cos( angle );
         const float sine = std::sin( angle );
-        const auto local_point = [&]( const vector3 &point ) {
-            const float wx = point[0] - cx;
-            const float wz = point[1] - cz;
-            return vector3{ cosine * wx + sine * wz, -sine * wx + cosine * wz, point[2] - base };
+        const auto local_vector = [&]( float x, float z, float y ) {
+            const auto q = car.grade.rotate( x, y, z, true );
+            return vector3{ cosine * q[0] + sine * q[2], -sine * q[0] + cosine * q[2], q[1] };
         };
-        const vector3 eye_local = local_point( eye );
-        const vector3 ray_local{ cosine * direction[0] + sine * direction[1],
-                                 -sine * direction[0] + cosine * direction[1], direction[2] };
+        const vector3 eye_local = local_vector( eye[0] - cx, eye[1] - cz, eye[2] - base );
+        const vector3 ray_local = local_vector( direction[0], direction[1], direction[2] );
         // Matching the enclosed-cabin geometry scale used for the opaque
         // vehicle pass. A detached or open frame remains natural height.
         const int frame_count = std::count_if( car.parts.begin(), car.parts.end(),
@@ -463,6 +520,10 @@ std::optional<target> ray( const fp3d_snapshot::scene_snapshot &scene, float yaw
                                      1.36f : 1.0f;
         const bool rolling_trash_can = fp3d_vehicle::is_rolling_trash_can( car );
         for( const fp3d_vehicle::part_view &part : car.parts ) {
+            const int storey = car.continuous ? part.native_position.z() : car.origin.z();
+            if( current_storey_only && storey != scene.origin.z() ) {
+                continue;
+            }
             const auto *tile = cell_at( part.native_position );
             if( part.index < 0 || part.hidden || !tile ||
                 tile->known != fp3d_snapshot::knowledge::visible || tile->exterior_only ) {
@@ -476,7 +537,7 @@ std::optional<target> ray( const fp3d_snapshot::scene_snapshot &scene, float yaw
             // surfaces whenever zoom fading is active. They must neither win
             // the pick nor enter nearest_opaque and block interior objects.
             if( camera_facing_sprites && open_structure_opacity < 1.f &&
-                car.origin.z() == scene.origin.z() && part.kind == role::roof ) {
+                storey == scene.origin.z() && part.kind == role::roof ) {
                 continue;
             }
             float width = .82f, depth = .78f, bottom = .20f, top = 1.3f;
@@ -554,11 +615,21 @@ std::optional<target> ray( const fp3d_snapshot::scene_snapshot &scene, float yaw
             for( int corner = 0; corner != 4; ++corner ) {
                 const float lx = ( corner == 0 || corner == 3 ) ? left : right;
                 const float lz = corner <= 1 ? north : south;
-                outline.corners[corner] = {
-                    cx + cosine * lx - sine * lz,
-                    base + bottom,
-                    cz + sine * lx + cosine * lz
+                const auto q = car.grade.rotate( cosine * lx - sine * lz, bottom, sine * lx + cosine * lz );
+                outline.corners[corner] = { cx + q[0], base + q[1], cz + q[2] };
+            }
+            if( car.grade.tilted() ) {
+                const auto up = car.grade.rotate( 0.f, outline.height, 0.f );
+                const auto raised = [&]( const std::array<float, 3> &p ) {
+                    return std::array<float, 3>{ p[0] + up[0], p[1] + up[1], p[2] + up[2] };
                 };
+                for( size_t i = 0; i < 4; ++i ) {
+                    const auto &a = outline.corners[i];
+                    const auto &b = outline.corners[( i + 1 ) % 4];
+                    outline.segments.push_back( { a, b } );
+                    outline.segments.push_back( { raised( a ), raised( b ) } );
+                    outline.segments.push_back( { a, raised( a ) } );
+                }
             }
             nearest = *hit;
             // The same selected car panel also occludes item/sprite picking;
@@ -625,7 +696,8 @@ std::optional<target> ray( const fp3d_snapshot::scene_snapshot &scene, float yaw
         const vector3 normal{ right[1] * up[2], -right[0] * up[2], right[0] * up[1] - right[1] * up[0] };
         const float denominator = direction[0] * normal[0] + direction[1] * normal[1] + direction[2] * normal[2];
         if( std::abs( denominator ) < .000001f ) { continue; }
-        const vector3 base{ static_cast<float>( p.x() ), static_cast<float>( p.y() ),
+        const auto motion = image.realtime_offset.value_or( std::array<float, 2>{} );
+        const vector3 base{ p.x() + motion[0], p.y() + motion[1],
                             p.z() * fp3d_camera::floor_height + image.elevation + .04f };
         const float distance = ( ( base[0] - eye[0] ) * normal[0] +
                                  ( base[1] - eye[1] ) * normal[1] + ( base[2] - eye[2] ) * normal[2] ) / denominator;
@@ -641,7 +713,7 @@ std::optional<target> ray( const fp3d_snapshot::scene_snapshot &scene, float yaw
             rise < quad.bottom || rise > quad.top || side < quad.left || side > quad.right ) { continue; }
         if( alpha ) {
             float u = ( side - quad.left ) / ( quad.right - quad.left );
-            if( image.mirrored ) { u = 1.f - u; }
+            if( image.mirrored && !quad.symbol ) { u = 1.f - u; }
             const float v = ( quad.top - rise ) / ( quad.top - quad.bottom );
             if( !alpha->opaque( std::min( alpha->width - 1, static_cast<int>( u * alpha->width ) ),
                                 std::min( alpha->height - 1, static_cast<int>( v * alpha->height ) ) ) ) { continue; }
@@ -667,6 +739,8 @@ std::optional<target> ray( const fp3d_snapshot::scene_snapshot &scene, float yaw
         }
         nearest_sprite = distance;
         result = target{ scene.origin, image.position, item ? kind::item : kind::creature, image.id };
+        result->creature_offset = image.realtime_offset;
+        result->creature_entity_id = image.creature_entity_id;
     }
     // A floor hit under a faded car roof is a useful interior tile even if
     // the small seat/control/cargo model was missed by the precise ray.
@@ -675,7 +749,7 @@ std::optional<target> ray( const fp3d_snapshot::scene_snapshot &scene, float yaw
         result->outline->height == 0.f ) {
         const bool under_roof = std::any_of( scene.vehicles.begin(), scene.vehicles.end(),
         [&]( const auto &car ) {
-            return car.origin.z() == scene.origin.z() &&
+            return ( car.continuous || car.origin.z() == scene.origin.z() ) &&
                    std::any_of( car.parts.begin(), car.parts.end(), [&]( const auto &part ) {
                 return !part.hidden && part.kind == fp3d_vehicle::role::roof &&
                        part.native_position == result->position;
@@ -687,6 +761,17 @@ std::optional<target> ray( const fp3d_snapshot::scene_snapshot &scene, float yaw
                 interior->outline = result->outline;
                 return interior;
             }
+        }
+    }
+    // The visible treads belong to the lower cell. From the landing,
+    // keep the exact outline but interact with this storey's paired opening.
+    if( result && result->type == kind::terrain && result->position.z() == scene.origin.z() - 1 ) {
+        const auto *lower = cell_at( result->position );
+        const auto *entry = cell_at( result->position + tripoint_rel_ms::above );
+        if( lower && lower->goes_up && entry && entry->goes_down &&
+            entry->known == fp3d_snapshot::knowledge::visible && !entry->exterior_only ) {
+            result->position = entry->position;
+            result->id = entry->terrain;
         }
     }
     return result;
@@ -712,7 +797,10 @@ std::optional<target> cutaway_tile_target( const fp3d_snapshot::scene_snapshot &
         }
         if( image.kind == fp3d_snapshot::sprite_kind::monster ||
             image.kind == fp3d_snapshot::sprite_kind::character ) {
-            return target{ scene.origin, position, kind::creature, image.id };
+            target result{ scene.origin, position, kind::creature, image.id };
+            result.creature_offset = image.realtime_offset;
+            result.creature_entity_id = image.creature_entity_id;
+            return result;
         }
         if( image.kind == fp3d_snapshot::sprite_kind::item && !item ) {
             item = target{ scene.origin, position, kind::item, image.id };
@@ -728,7 +816,7 @@ std::optional<target> cutaway_tile_target( const fp3d_snapshot::scene_snapshot &
     const fp3d_vehicle::part_view *best_part = nullptr;
     int best_rank = -1;
     for( const auto &car : scene.vehicles ) {
-        if( car.origin.z() != position.z() ) {
+        if( !car.continuous && car.origin.z() != position.z() ) {
             continue;
         }
         for( const auto &part : car.parts ) {
@@ -778,12 +866,15 @@ std::optional<target> adjacent( const fp3d_snapshot::scene_snapshot &scene, floa
     }
     target result{ scene.origin, position, kind::terrain, cell->terrain };
     for( const auto &image : scene.sprites ) {
-        if( image.position != position ) {
+        if( image.position != position || ( image.is_avatar && image.realtime_offset ) ) {
             continue;
         }
         if( image.kind == fp3d_snapshot::sprite_kind::monster ||
             image.kind == fp3d_snapshot::sprite_kind::character ) {
-            return target{ scene.origin, position, kind::creature, image.id };
+            target actor{ scene.origin, position, kind::creature, image.id };
+            actor.creature_offset = image.realtime_offset;
+            actor.creature_entity_id = image.creature_entity_id;
+            return actor;
         }
         if( image.kind == fp3d_snapshot::sprite_kind::item ) {
             result.type = kind::item;

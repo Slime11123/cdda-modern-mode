@@ -1,6 +1,7 @@
 #include <list>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 
 #include "active_item_cache.h"
@@ -47,6 +48,51 @@ TEST_CASE( "active_item_cache_does_not_duplicate_live_items_after_expiration", "
     const auto queued = cache.get();
     REQUIRE( queued.size() == 1 );
     CHECK( queued.front().item_ref.get() == &survivor );
+}
+
+TEST_CASE( "realtime_active_cache_scales_food_without_replaying_tools", "[active_item][realtime_native]" )
+{
+    active_item_cache cache;
+    std::list<item> food;
+    for( int i = 0; i < 100; ++i ) {
+        food.emplace_back( itype_id( "apple" ), calendar::turn );
+        REQUIRE( cache.add( food.back(), point_rel_ms::zero ) );
+    }
+    item tool( itype_flashlight_on );
+    tool.active = true;
+    REQUIRE( cache.add( tool, point_rel_ms::zero ) );
+    SECTION( "classic processing keeps its single food sample" ) {
+        CHECK( cache.get_for_processing().size() == 2 );
+    }
+    SECTION( "an action second without calendar progress still ticks devices" ) {
+        const auto batch = cache.get_for_processing( 0 );
+        REQUIRE( batch.size() == 1 );
+        CHECK( batch.front().item_ref.get() == &tool );
+    }
+    SECTION( "default calendar covers the whole queue within ten game minutes" ) {
+        std::set<const item *> visited;
+        for( int i = 0; i < 12; ++i ) {
+            int tools = 0;
+            for( const auto &entry : cache.get_for_processing( 48 ) ) {
+                if( entry.item_ref.get() == &tool ) {
+                    ++tools;
+                } else {
+                    visited.insert( entry.item_ref.get() );
+                }
+            }
+            CHECK( tools == 1 );
+        }
+        CHECK( visited.size() == food.size() );
+    }
+    SECTION( "long absences visit each surviving item at most once" ) {
+        food.pop_front();
+        std::set<const item *> visited;
+        for( const auto &entry : cache.get_for_processing( to_turns<int>( 1_days ) ) ) {
+            REQUIRE( entry.item_ref );
+            CHECK( visited.insert( entry.item_ref.get() ).second );
+        }
+        CHECK( visited.size() == food.size() + 1 );
+    }
 }
 
 TEST_CASE( "active_items_processed_regularly", "[active_item]" )

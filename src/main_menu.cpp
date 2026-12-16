@@ -15,6 +15,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <ostream>
 #include <string>
 #include <thread>
 
@@ -33,11 +34,25 @@
 #include "debug.h"
 #include "enums.h"
 #include "filesystem.h"
+#include "fp3d_ui_language.h"
 #include "fp3d_compositor.h"
 #if defined(TILES) && defined(ENABLE_FP3D)
 #include "fp3d_menu_startup.h"
 #include "fp3d_main_menu_buttons.h"
 #include "fp3d_save_preview.h"
+#include "fp3d_multiplayer.h"
+#include "fp3d_admission.h"
+#include "fp3d_peer_scene.h"
+#include "fp3d_room_chat.h"
+#include "fp3d_guest.h"
+#include <ctime>
+#include "fp3d_identity.h"
+#include "json.h"
+#include <sstream>
+#include <SDL3_image/SDL_image.h>
+#include "cata_imgui.h"
+#include "imgui/imgui.h"
+#include "world_panel_style.h"
 #endif
 #include "game.h"
 #include "gamemode.h"
@@ -56,6 +71,7 @@
 #include "overmapbuffer.h"
 #include "path_info.h"
 #include "popup.h"
+#include "realtime_game_save.h"
 #include "safemode_ui.h"
 #include "scenario.h"
 #include "sdlsound.h"
@@ -67,6 +83,7 @@
 #include "translations.h"
 #include "type_id.h"
 #include "uilist.h"
+#include "title_menu_outline.h"
 #include "ui_manager.h"
 #include "ui_style_picker.h"
 #include "wcwidth.h"
@@ -78,6 +95,9 @@ static const mod_id MOD_INFORMATION_dda_tutorial( "dda_tutorial" );
 enum class main_menu_opts : int {
     MOTD = 0,
     NEWCHAR,
+#if defined(TILES) && defined(ENABLE_FP3D)
+    MULTIPLAYER,
+#endif
     LOADCHAR,
     WORLD,
     TUTORIAL,
@@ -93,6 +113,7 @@ enum class main_menu_opts : int {
 
 std::string main_menu::queued_world_to_load;
 std::string main_menu::queued_save_id_to_load;
+std::string main_menu::queued_world_for_new_character;
 
 static int getopt( main_menu_opts o )
 {
@@ -100,7 +121,887 @@ static int getopt( main_menu_opts o )
 }
 
 #if defined(TILES) && defined(ENABLE_FP3D)
+extern std::unique_ptr<cataimgui::client> imclient;
+
+static cata_path multiplayer_name_path()
+{
+    return PATH_INFO::config_dir_path() / "multiplayer_player_name.txt";
+}
+
+struct host_selection {
+    std::string world;
+    std::optional<save_t> character;
+};
+
+class multiplayer_preview : public cataimgui::window
+{
+    public:
+        multiplayer_preview( const std::string &name, const std::optional<host_selection> &previous ) :
+            cataimgui::window( fp3d_ui::text( "Multiplayer", "多人模式" ),
+                              ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoResize ) {
+            saved_name = fp3d_multiplayer::normalize_name( name );
+            std::copy( saved_name.begin(), saved_name.end(), player_name.begin() );
+            for( const auto &[name, world] : world_generator->get_all_worlds() ) {
+                if( world->simulation_settings().mode != world_simulation_mode::modern_realtime ) {
+                    continue;
+                }
+                if( world->world_saves.empty() ) {
+                    saves.push_back( { name, name + fp3d_ui::text( " / New character", " / 新建角色" ),
+                                       {}, std::nullopt } );
+                }
+                for( const save_t &save : world->world_saves ) {
+                    if( MAP_SHARING::isSharing() && save.decoded_name() != MAP_SHARING::getUsername() ) {
+                        continue;
+                    }
+                    saves.push_back( { name, name + " / " + save.decoded_name(),
+                                       world->folder_path() / ( save.base_path() + ".preview.png" ), save } );
+                }
+            }
+            // A cancelled creation/load recreates the panel. Restore by identity, never by list row.
+            if( previous && fp3d_multiplayer::view().host ) {
+                for( std::size_t i = 0; i < saves.size(); ++i ) {
+                    if( saves[i].world == previous->world && saves[i].character == previous->character ) {
+                        select_save( i );
+                        return;
+                    }
+                }
+                fp3d_multiplayer::choose_save( {} );
+            }
+        }
+
+        bool back() {
+            if( tunnel_help_open ) {
+                tunnel_help_open = false;
+                return false;
+            }
+            if( join_flow.reconnecting() ) {
+                join_flow.cancel_reconnect();
+                return false;
+            }
+            if( join_flow.world_view.death_tick ) {
+                return false;
+            }
+            if( join_flow.world_view.menu ) {
+                join_flow.world_view.menu.reset();
+                join_flow.world_view.target.reset();
+                return false;
+            }
+            // In the world Esc first dismisses a menu, then stops work or assistance.
+            if( join_flow.cancel_work() ) {
+                return false;
+            }
+            if( join_flow.choosing ) {
+                if( join_flow.waiting ) {
+                    return false;
+                }
+                join_flow.error.clear();
+                join_flow.failed = false;
+                if( !join_flow.draft.empty() ) {
+                    join_flow.draft.clear();
+                    return false;
+                }
+                if( !join_flow.admitted.id.empty() ) {
+                    fp3d_multiplayer::leave();
+                }
+                join_flow.choosing = false;
+                return false;
+            }
+            if( save_picker_open ) {
+                save_picker_open = false;
+                return false;
+            }
+            if( fp3d_multiplayer::view().pending ) {
+                if( fp3d_multiplayer::is_direct() ) {
+                    fp3d_multiplayer::leave();
+                }
+                return false;
+            }
+            if( fp3d_multiplayer::view().code.empty() ) {
+                return true;
+            }
+            fp3d_multiplayer::leave();
+            return false;
+        }
+
+        fp3d_multiplayer::admission_client join_flow;
+        bool create_guest = false;
+        std::string resume_guest;
+        bool cancelled = false;
+        std::optional<host_selection> launch;
+
+        cataimgui::bounds get_bounds() override {
+            const ImGuiViewport *viewport = ImGui::GetMainViewport();
+            const float width = std::min( 1240.f, viewport->Size.x * .92f );
+            return { -1.f, -1.f, width, std::min( 650.f, viewport->Size.y * .86f ) };
+        }
+
+        void draw() override {
+            if( create_guest || !resume_guest.empty() ) {
+                return;
+            }
+            if( !join_flow.admitted.id.empty() ) {
+                join_flow.draw_world();
+                return;
+            }
+            ImGui::PushStyleVar( ImGuiStyleVar_WindowPadding, ImVec2( 16.f, 12.f ) );
+            ImGui::PushStyleVar( ImGuiStyleVar_FramePadding, ImVec2( 8.f, 6.f ) );
+            ImGui::PushStyleVar( ImGuiStyleVar_ItemSpacing, ImVec2( 8.f, 8.f ) );
+            ImGui::PushStyleVar( ImGuiStyleVar_WindowBorderSize, 1.f );
+            cataimgui::window::draw();
+            ImGui::PopStyleVar( 4 );
+        }
+
+        void draw_controls() override {
+            using namespace world_panel_style;
+            if( join_flow.reconnecting() ) {
+                ImGui::TextWrapped( "%s", fp3d_ui::text(
+                    "Connection lost. Reconnecting to the same room and character for up to 30 seconds.",
+                    "连接中断，正在尝试恢复原房间和角色，最多等待 30 秒。" ) );
+                if( ImGui::Button( fp3d_ui::text( "Cancel [Esc]", "取消 [Esc]" ) ) ) {
+                    join_flow.cancel_reconnect();
+                }
+                return;
+            }
+            const bool profile_ready = fp3d_multiplayer::has_saved_name( saved_name, player_name.data() );
+            if( fp3d_multiplayer::view().code.empty() ) {
+                ImGui::BeginDisabled( !profile_ready || fp3d_multiplayer::view().pending );
+                using fp3d_multiplayer::method;
+                const auto selection = fp3d_multiplayer::selected_method();
+                if( ImGui::RadioButton( fp3d_ui::text( "EOS Room Code", "EOS 房间码" ),
+                                       selection == method::eos ) ) {
+                    fp3d_multiplayer::select_method( method::eos );
+                }
+                ImGui::SameLine();
+                if( ImGui::RadioButton( fp3d_ui::text( "LAN", "局域网" ), selection == method::lan ) ) {
+                    fp3d_multiplayer::select_method( method::lan );
+                }
+                ImGui::SameLine();
+                if( ImGui::RadioButton( fp3d_ui::text( "Direct IP", "IP 直连" ), selection == method::ip ) ) {
+                    fp3d_multiplayer::select_method( method::ip );
+                }
+                ImGui::EndDisabled();
+                if( fp3d_multiplayer::selected_method() == method::ip ) {
+                    draw_tunnel_help();
+                }
+                ImGui::Separator();
+            }
+            const bool direct = fp3d_multiplayer::is_direct();
+            const auto &lobby = fp3d_multiplayer::view();
+            const bool in_room = !lobby.code.empty();
+            const bool lan = fp3d_multiplayer::selected_method() == fp3d_multiplayer::method::lan;
+            if( !direct || lan ) {
+                invalid_ip = false;
+            }
+            fp3d_lan::set_scanning( lan && profile_ready && !in_room && !lobby.pending &&
+                                    lobby.status != fp3d_multiplayer::connection::unavailable );
+            const auto rooms = lan ? fp3d_lan::rooms() : std::vector<fp3d_lan::discovered_room>();
+            if( std::none_of( rooms.begin(), rooms.end(), [&]( const auto &room ) {
+                return room.address == selected_lan_room;
+            } ) ) {
+                selected_lan_room.clear();
+            }
+            if( !in_room ) {
+                save_picker_open = false;
+                chosen_save = -1;
+                thumbnail.reset();
+            }
+            const bool ready = !lobby.pending &&
+                               ( lobby.status == fp3d_multiplayer::connection::connected ||
+                                 lobby.status == fp3d_multiplayer::connection::authenticated ) &&
+                               profile_ready;
+            const std::array<const char *, 3> top = {
+                fp3d_ui::text( "Join Room", "加入房间" ),
+                lan ? fp3d_ui::text( "Refresh Rooms", "刷新房间" ) :
+                direct ? fp3d_ui::text( "Reset", "重置连接" ) :
+                fp3d_ui::text( "Retry connection", "重试连接" ),
+                fp3d_ui::text( "Create Room", "创建房间" )
+            };
+            const std::array<const char *, 4> bottom = {
+                fp3d_ui::text( "Edit", "编辑" ), fp3d_ui::text( "Delete", "删除" ),
+                fp3d_ui::text( "Refresh", "刷新" ), fp3d_ui::text( "Cancel [Esc]", "取消 [Esc]" )
+            };
+            const ImGuiStyle &style = ImGui::GetStyle();
+            const ImVec2 content = ImGui::GetContentRegionAvail();
+            const bool side_by_side = content.x >= ImGui::GetFontSize() * 34.f;
+            const float sidebar = side_by_side ?
+                                  std::min( content.x * .32f, ImGui::GetFontSize() * 13.f ) : 0.f;
+            const float width = side_by_side ? content.x - sidebar - style.ItemSpacing.x : content.x;
+            if( !side_by_side ) {
+                if( !in_room ) {
+                    draw_player_name( false );
+                    ImGui::Spacing();
+                }
+            } else {
+                ImGui::BeginGroup();
+            }
+            const auto columns_for = [&]( const auto &labels ) {
+                float min_width = 1.f;
+                for( const char *label : labels ) {
+                    min_width = std::max( min_width, ImGui::CalcTextSize( label ).x +
+                                          2.f * style.FramePadding.x );
+                }
+                const int fit = static_cast<int>( ( width + style.ItemSpacing.x ) /
+                                                 ( min_width + style.ItemSpacing.x ) );
+                return std::clamp( fit, 1, static_cast<int>( labels.size() ) );
+            };
+            const int top_columns = columns_for( top );
+            const int bottom_columns = columns_for( bottom );
+            const int rows = ( 3 + top_columns - 1 ) / top_columns +
+                             ( 4 + bottom_columns - 1 ) / bottom_columns;
+
+            ImGui::TextColored( color( accent ), "%s", in_room ?
+                                fp3d_ui::text( "Room", "房间" ) : fp3d_ui::text( "Rooms", "房间列表" ) );
+            const float footer = rows * ImGui::GetFrameHeightWithSpacing() + style.ItemSpacing.y;
+            const float list_height = std::max( ImGui::GetTextLineHeightWithSpacing() * 4.f,
+                                               ImGui::GetContentRegionAvail().y - footer );
+            ImGui::PushStyleColor( ImGuiCol_ChildBg, color( inset ) );
+            if( ImGui::BeginChild( "multiplayer-room-list", ImVec2( width, list_height ), true ) ) {
+                ImGui::Spacing();
+                if( in_room ) {
+                    draw_room();
+                    if( !side_by_side ) {
+                        ImGui::Separator();
+                        draw_members();
+                    }
+                } else if( lan ) {
+                    if( profile_ready && !lobby.pending ) {
+                        if( rooms.empty() ) {
+                            ImGui::TextDisabled( "%s", fp3d_ui::text( "Scanning for local rooms…",
+                                                 "正在查找局域网房间…" ) );
+                        }
+                        for( const auto &room : rooms ) {
+                            ImGui::PushID( room.address.c_str() );
+                            // Keep the row identity stable when the advertised head count changes.
+                            const auto label = room.host + "###room";
+                            if( ImGui::Selectable( label.c_str(), selected_lan_room == room.address ) ) {
+                                selected_lan_room = room.address;
+                            }
+                            ImGui::PopID();
+                        }
+                    }
+                } else if( direct ) {
+                    ImGui::BeginDisabled( !profile_ready || lobby.pending );
+                    ImGui::Checkbox( fp3d_ui::text( "Enable UDP with automatic TCP fallback",
+                                     "启用 UDP 实时同步，失败时自动回退 TCP" ), &udp_enabled );
+                    ImGui::Separator();
+                    ImGui::TextColored( color( accent ), "%s", fp3d_ui::text( "Join", "加入房间" ) );
+                    ImGui::SetNextItemWidth( -1.f );
+                    if( ImGui::InputTextWithHint( "##direct-ip", fp3d_ui::text(
+                            "IPv4 or domain, optional :port", "服务器 IPv4 或域名，可附带端口" ),
+                            ip_address.data(), ip_address.size() ) ) {
+                        invalid_ip = false;
+                    }
+                    const auto port = [&]( const char *label, int &value ) {
+                        ImGui::SetNextItemWidth( ImGui::GetFontSize() * 6 );
+                        if( ImGui::InputInt( label, &value, 0, 0 ) ) {
+                            invalid_ip = false;
+                        }
+                    };
+                    port( fp3d_ui::text( "Public TCP port", "TCP 公网端口" ), join_port );
+                    if( udp_enabled ) {
+                        port( fp3d_ui::text( "Public UDP port", "UDP 公网端口" ), join_udp );
+                        ImGui::SetNextItemWidth( -1.f );
+                        if( ImGui::InputTextWithHint( "##udp-ip", fp3d_ui::text(
+                                "UDP address (blank uses TCP host)", "独立 UDP 地址，留空沿用 TCP 地址" ),
+                                udp_address.data(), udp_address.size() ) ) {
+                            invalid_ip = false;
+                        }
+                    }
+                    if( invalid_ip ) {
+                        ImGui::TextWrapped( "%s", fp3d_ui::text(
+                            "Check the address and port (1–65535). A port in the address overrides the field.",
+                            "请检查地址和端口（1–65535）。地址中附带的端口优先。" ) );
+                    }
+                    ImGui::Separator();
+                    ImGui::TextColored( color( accent ), "%s", fp3d_ui::text( "Host", "创建房间" ) );
+                    port( fp3d_ui::text( "Local TCP port", "TCP 本地端口" ), host_port );
+                    if( udp_enabled ) {
+                        port( fp3d_ui::text( "Local UDP port", "UDP 本地端口" ), host_udp );
+                        if( host_udp == 27581 ) {
+                            ImGui::TextWrapped( "%s", fp3d_ui::text(
+                                "UDP 27581 is reserved for LAN discovery.", "UDP 27581 已保留给局域网发现。" ) );
+                        }
+                    }
+                    ImGui::EndDisabled();
+                    ImGui::TextWrapped( "%s", fp3d_ui::text(
+                        "A TCP tunnel alone works. Map UDP separately for real-time motion.",
+                        "仅映射 TCP 也能联机。另行映射 UDP 可启用实时同步。" ) );
+                } else {
+                    ImGui::TextWrapped( "%s", fp3d_ui::text( "Create a room or join by room code.",
+                                                           "创建房间，或通过房间码加入。" ) );
+                    ImGui::BeginDisabled( !profile_ready || lobby.pending );
+                    ImGui::SetNextItemWidth( -1.f );
+                    ImGui::InputTextWithHint( "##room-code",
+                                              fp3d_ui::text( "Enter room code", "输入房间码" ),
+                                              room_code.data(), room_code.size() );
+                    ImGui::EndDisabled();
+                }
+                if( !in_room && !profile_ready ) {
+                    ImGui::TextDisabled( "%s", fp3d_ui::text( "Save your player name to enable multiplayer.",
+                                         "请先填写并保存玩家名称，再使用联机功能。" ) );
+                }
+                if( lobby.pending ) {
+                    ImGui::TextDisabled( "%s", fp3d_ui::text( "Working…", "处理中…" ) );
+                }
+                if( join_flow.recovery_failed && !in_room && !lobby.pending &&
+                    lobby.error == fp3d_multiplayer::issue::none ) {
+                    ImGui::TextWrapped( "%s", fp3d_ui::text(
+                        "Could not restore the session. Check that the host is online and rejoin the room.",
+                        "未能恢复原会话，请确认房主在线后重新加入房间。" ) );
+                }
+                if( lobby.error != fp3d_multiplayer::issue::none ) {
+                    ImGui::TextWrapped( "%s", lobby_error( lobby.error ) );
+                }
+            }
+            ImGui::EndChild();
+            ImGui::PopStyleColor();
+
+            const auto buttons = [&]( const auto &labels, int columns, bool has_cancel ) {
+                const float button_width = std::max( 1.f,
+                                           ( width - ( columns - 1 ) * style.ItemSpacing.x ) / columns );
+                for( size_t i = 0; i < labels.size(); ++i ) {
+                    if( i % columns != 0 ) {
+                        ImGui::SameLine();
+                    }
+                    const bool cancel = has_cancel && i + 1 == labels.size();
+                    bool enabled = cancel && ( direct || !lobby.pending );
+                    if( !has_cancel && profile_ready && !lobby.pending ) {
+                        if( i == 0 ) {
+                            enabled = ready && ( lan ? !selected_lan_room.empty() :
+                                      direct || !fp3d_multiplayer::normalize_code( room_code.data() ).empty() );
+                        } else if( i == 1 ) {
+                            enabled = lan || lobby.status == fp3d_multiplayer::connection::unavailable ||
+                                      lobby.error != fp3d_multiplayer::issue::none;
+                        } else if( i == 2 ) {
+                            enabled = ready && ( !direct || lan || ( host_port > 0 && host_port <= 65535 &&
+                                      ( !udp_enabled || ( host_udp > 0 && host_udp <= 65535 && host_udp != 27581 ) ) ) );
+                        }
+                    }
+                    ImGui::BeginDisabled( !enabled );
+                    ImGui::PushStyleColor( ImGuiCol_Button, color( cancel ? primary : selected ) );
+                    ImGui::PushStyleColor( ImGuiCol_ButtonHovered, color( cancel ? primary_hover : selected ) );
+                    ImGui::PushStyleColor( ImGuiCol_ButtonActive, color( cancel ? primary : selected ) );
+                    ImGui::PushStyleColor( ImGuiCol_Border, color( cancel ? accent : divider ) );
+                    if( ImGui::Button( labels[i], ImVec2( button_width, 0.f ) ) ) {
+                        if( cancel ) {
+                            cancelled = back();
+                        } else if( !has_cancel && i == 0 ) {
+                            if( direct && !lan ) {
+                                const auto tcp = fp3d_lan::parse_server( ip_address.data(), join_port );
+                                const auto udp = fp3d_lan::parse_server( udp_address[0] ? udp_address.data() :
+                                                 "localhost", join_udp );
+                                invalid_ip = !tcp || ( udp_enabled && !udp );
+                                if( !invalid_ip ) {
+                                    fp3d_lan::configure( { udp_enabled, udp ? udp->port : fp3d_lan::default_port,
+                                                           udp_enabled && udp_address[0] ? udp->ip : "" } );
+                                    fp3d_multiplayer::join( tcp->ip + ":" + std::to_string( tcp->port ), saved_name );
+                                }
+                            } else {
+                                fp3d_multiplayer::join( lan ? selected_lan_room : room_code.data(), saved_name );
+                            }
+                        } else if( !has_cancel && i == 1 ) {
+                            if( lan ) {
+                                fp3d_lan::refresh_scan();
+                            } else {
+                                fp3d_multiplayer::start();
+                            }
+                        } else if( !has_cancel && i == 2 ) {
+                            if( direct && !lan ) {
+                                fp3d_lan::configure( { udp_enabled, static_cast<std::uint16_t>( host_udp ), {} } );
+                            }
+                            fp3d_multiplayer::create( saved_name, lan ? fp3d_lan::default_port :
+                                                      static_cast<std::uint16_t>( host_port ) );
+                        }
+                    }
+                    ImGui::PopStyleColor( 4 );
+                    ImGui::EndDisabled();
+                }
+            };
+            if( in_room ) {
+                ImGui::BeginDisabled( lobby.pending );
+                if( ImGui::Button( fp3d_ui::text( "Leave room [Esc]", "离开房间 [Esc]" ) ) ) {
+                    save_picker_open = false;
+                    back();
+                }
+                ImGui::EndDisabled();
+            } else {
+                buttons( top, top_columns, false );
+                buttons( bottom, bottom_columns, true );
+            }
+            if( side_by_side ) {
+                ImGui::EndGroup();
+                ImGui::SameLine();
+                ImGui::PushStyleColor( ImGuiCol_ChildBg, color( inset ) );
+                ImGui::PushStyleVar( ImGuiStyleVar_WindowPadding, ImVec2( 12.f, 12.f ) );
+                if( ImGui::BeginChild( "multiplayer-player-profile", ImVec2( sidebar, content.y ), true ) ) {
+                    if( in_room ) {
+                        draw_members();
+                    } else {
+                        draw_player_name( true );
+                    }
+                }
+                ImGui::EndChild();
+                ImGui::PopStyleVar();
+                ImGui::PopStyleColor();
+            }
+        }
+
+    private:
+        struct save_entry {
+            std::string world;
+            std::string label;
+            cata_path image;
+            std::optional<save_t> character;
+        };
+        std::vector<save_entry> saves;
+        std::array<char, 97> player_name{};
+        std::array<char, 32> room_code{};
+        std::array<char, 264> ip_address{};
+        std::array<char, 264> udp_address{};
+        int join_port = fp3d_lan::default_port;
+        int join_udp = fp3d_lan::default_port;
+        int host_udp = fp3d_lan::default_port;
+        bool udp_enabled = true;
+        bool tunnel_help_open = false;
+        bool invalid_ip = false;
+        std::string selected_lan_room;
+        int host_port = fp3d_lan::default_port;
+        std::string saved_name;
+        int chosen_save = -1;
+        bool show_characters = false;
+        bool save_picker_open = false;
+        SDL_Texture_Ptr thumbnail;
+
+        static const char *lobby_error( fp3d_multiplayer::issue error ) {
+            using fp3d_multiplayer::issue;
+            switch( error ) {
+                case issue::setup: return fp3d_multiplayer::is_direct() ?
+                    fp3d_ui::text( "Direct IP is unavailable on this build.", "此版本暂不支持 IP 直连。" ) :
+                    fp3d_ui::text( "EOS is not configured.", "尚未配置 EOS 联机。" );
+                case issue::not_found: return fp3d_multiplayer::is_direct() ?
+                    fp3d_ui::text( "Room not found. Check the IP, port and host firewall.",
+                                   "连不上房间，请检查 IP、端口及房主防火墙。" ) :
+                    fp3d_ui::text( "Room not found. Check the code.", "找不到房间，请核对房间码。" );
+                case issue::full: return fp3d_ui::text( "This room is full.", "房间已满。" );
+                case issue::closed: return fp3d_ui::text( "The room has closed.", "房间已关闭。" );
+                case issue::service: return fp3d_multiplayer::is_direct() ?
+                    fp3d_ui::text( "Direct connection failed. Check whether the requested port is available.",
+                                   "直连失败，请检查建房端口是否已被占用。" ) :
+                    fp3d_ui::text( "Lobby request failed. Try again.", "大厅请求失败，请重试。" );
+                case issue::room_timeout: return fp3d_ui::text(
+                            "Room connection timed out. Check your network and retry.",
+                            "房间连接超时，请检查网络后重试。" );
+                case issue::identity_in_use: return fp3d_ui::text(
+                            "This player is already connected. Leave the room on the other client first.",
+                            "此玩家已在房间中，请先在另一端离开房间。" );
+                case issue::none: return "";
+            }
+            return "";
+        }
+
+        void select_save( std::size_t index ) {
+            chosen_save = static_cast<int>( index );
+            save_picker_open = false;
+            thumbnail.reset();
+            if( saves[index].character && imclient ) {
+                SDL_Surface_Ptr image( IMG_Load( saves[index].image.generic_u8string().c_str() ) );
+                SDL_Surface_Ptr rgb( image ? SDL_ConvertSurface( image.get(),
+                                     SDL_PIXELFORMAT_RGB24 ) : nullptr );
+                if( rgb ) {
+                    thumbnail.reset( SDL_CreateTextureFromSurface( imclient->sdl_renderer.get(), rgb.get() ) );
+                }
+            }
+        }
+
+        void draw_room() {
+            const auto &lobby = fp3d_multiplayer::view();
+            if( !lobby.host && join_flow.choosing ) {
+                if( join_flow.waiting ) {
+                    ImGui::TextUnformatted( fp3d_ui::text( "Waiting for host...", "等待房主确认…" ) );
+                    return;
+                }
+                const auto &error = join_flow.error;
+                if( join_flow.failed || !error.empty() ) {
+                    const char *reason = error == "origin" ?
+                        fp3d_ui::text( "No original spawn recorded. Choose another location.",
+                                       "该世界未记录原始出生点，请重新选择。" ) :
+                        error == "space" ?
+                        fp3d_ui::text( "No safe loaded tile within 3 tiles. Choose another location.",
+                                       "3 格内没有已加载的安全位置，请重新选择。" ) :
+                        error == "incompatible" ?
+                        fp3d_ui::text( "Different protocol, save format or game data.",
+                                       "联机协议、存档版本或游戏数据不一致。" ) :
+                        error == "occupied" ?
+                        fp3d_ui::text( "Saved location unavailable. Ask the host to check it.",
+                                       "原位置不可用，请房主检查该位置。" ) :
+                        error == "save" ?
+                        fp3d_ui::text( "The host could not save the character.", "房主保存角色失败。" ) :
+                        error == "invalid" ?
+                        fp3d_ui::text( "Character rejected by host rules.", "角色未通过房主规则校验。" ) :
+                        fp3d_ui::text( "Could not load character. Try again.", "角色载入失败，请重试。" );
+                    ImGui::TextWrapped( "%s", reason );
+                }
+                if( !join_flow.draft.empty() ) {
+                    ImGui::TextUnformatted( fp3d_ui::text( "Choose spawn location", "选择出生位置" ) );
+                    ImGui::Separator();
+                    if( ImGui::Button( fp3d_ui::text( "World spawn", "在世界出生点出生" ), ImVec2( -1.f, 0.f ) ) ) {
+                        join_flow.enter( "origin" );
+                    }
+                    if( ImGui::Button( fp3d_ui::text( "Near host (within 3 tiles)", "在房主角色附近出生（3 格内）" ),
+                                       ImVec2( -1.f, 0.f ) ) ) {
+                        join_flow.enter( "host" );
+                    }
+                    return;
+                }
+                ImGui::TextUnformatted( fp3d_ui::text( "Choose character", "选择角色" ) );
+                ImGui::Separator();
+                if( ImGui::Button( fp3d_ui::text( "Create new character", "创建新角色" ), ImVec2( -1.f, 0.f ) ) ) {
+                    join_flow.error.clear();
+                    join_flow.failed = false;
+                    create_guest = true;
+                }
+                ImGui::BeginDisabled( join_flow.characters.empty() );
+                if( ImGui::Button( fp3d_ui::text( "Continue existing character", "继续已有角色" ),
+                                   ImVec2( -1.f, 0.f ) ) ) {
+                    show_characters = !show_characters;
+                }
+                ImGui::EndDisabled();
+                if( show_characters ) {
+                    for( const auto &row : join_flow.characters ) {
+                        ImGui::PushID( row.id.c_str() );
+                        ImGui::Separator();
+                        const std::time_t stamp = static_cast<std::time_t>( row.last_played );
+                        char date[32] = {};
+                        if( const auto *when = std::localtime( &stamp ) ) {
+                            std::strftime( date, sizeof( date ), "%Y-%m-%d %H:%M", when );
+                        }
+                        ImGui::TextUnformatted( date );
+                        ImGui::TextWrapped( "%s / %s  (%.1f, %.1f, %d)  %s", row.name.c_str(),
+                                            row.profession.c_str(), row.x, row.y, row.z,
+                                            row.awaiting_respawn ? fp3d_ui::text( "Awaiting respawn", "等待重生" ) :
+                                            fp3d_ui::text( "Alive", "存活" ) );
+                        if( ImGui::Button( fp3d_ui::text( "Continue", "继续" ), ImVec2( -1.f, 0.f ) ) ) {
+                            resume_guest = row.id;
+                        }
+                        ImGui::PopID();
+                    }
+                }
+                return;
+            }
+            if( lobby.host && thumbnail ) {
+                float w = 0.f;
+                float h = 0.f;
+                if( SDL_GetTextureSize( thumbnail.get(), &w, &h ) && w > 0.f && h > 0.f ) {
+                    const float scale = std::min( ImGui::GetContentRegionAvail().x / w, 220.f / h );
+                    ImGui::Image( reinterpret_cast<ImTextureID>( thumbnail.get() ), ImVec2( w * scale, h * scale ) );
+                }
+            } else {
+                ImGui::TextDisabled( "%s", lobby.host ? fp3d_ui::text( "No save screenshot.", "暂无存档截图。" ) :
+                                     fp3d_ui::text( "Save screenshot is local to the host.", "存档截图只在房主端显示。" ) );
+            }
+            if( lobby.host ) {
+                const char *label = chosen_save >= 0 ? saves[chosen_save].label.c_str() :
+                                    fp3d_ui::text( "Select a Modern Real-Time save", "选择现代实时存档" );
+                const auto toggle = std::string( save_picker_open ? "▲ " : "▼ " ) +
+                                    label + "###realtime-room-save";
+                ImGui::BeginDisabled( lobby.pending || saves.empty() );
+                if( ImGui::Button( toggle.c_str(), ImVec2( -1.f, 0.f ) ) ) {
+                    save_picker_open = !save_picker_open;
+                }
+                if( save_picker_open && !saves.empty() ) {
+                    const float row_height = ImGui::GetTextLineHeightWithSpacing();
+                    const float height = row_height * static_cast<float>(
+                                             std::min<size_t>( saves.size(), 6 ) ) +
+                                         2.f * ImGui::GetStyle().WindowPadding.y;
+                    if( ImGui::BeginChild( "##realtime-room-save-list", ImVec2( 0.f, height ), true ) ) {
+                        for( std::size_t index = 0; index < saves.size(); ++index ) {
+                            ImGui::PushID( static_cast<int>( index ) );
+                            if( ImGui::Selectable( saves[index].label.c_str(),
+                                                   chosen_save == static_cast<int>( index ) ) ) {
+                                select_save( index );
+                                fp3d_multiplayer::choose_save( saves[index].world );
+                            }
+                            ImGui::PopID();
+                        }
+                    }
+                    ImGui::EndChild();
+                }
+                ImGui::EndDisabled();
+                if( saves.empty() ) {
+                    ImGui::TextDisabled( "%s", fp3d_ui::text( "No Modern Real-Time saves.", "没有现代实时存档。" ) );
+                }
+            } else {
+                ImGui::TextWrapped( "%s", lobby.save_label.empty() ?
+                                    fp3d_ui::text( "Waiting for the host to select a save.", "等待房主选择存档。" ) :
+                                    lobby.save_label.c_str() );
+                ImGui::BeginDisabled( !join_flow.ready() || lobby.save_label.empty() ||
+                                      lobby.pending || join_flow.waiting );
+                if( ImGui::Button( fp3d_ui::text( "Join game", "加入游戏" ), ImVec2( -1.f, 0.f ) ) ) {
+                    show_characters = false;
+                    join_flow.request();
+                }
+                ImGui::EndDisabled();
+                if( join_flow.failed ) {
+                    ImGui::TextWrapped( "%s", fp3d_ui::text( "Could not load characters. Retry joining.",
+                                        "无法加载角色，请重新加入。" ) );
+                } else if( join_flow.waiting ) {
+                    ImGui::TextDisabled( "%s", fp3d_ui::text( "Loading characters…", "正在获取角色…" ) );
+                }
+            }
+            if( lobby.host ) {
+                ImGui::BeginDisabled( lobby.pending || chosen_save < 0 || save_picker_open );
+                if( ImGui::Button( fp3d_ui::text( "Start game", "开始游戏" ), ImVec2( -1.f, 0.f ) ) ) {
+                    const auto &entry = saves[chosen_save];
+                    launch = host_selection{ entry.world, entry.character };
+                }
+                ImGui::EndDisabled();
+            }
+            if( fp3d_multiplayer::selected_method() == fp3d_multiplayer::method::lan ) {
+                ImGui::TextDisabled( "%s", fp3d_ui::text( "LAN Room", "局域网房间" ) );
+                return;
+            }
+            if( fp3d_multiplayer::is_direct() ) {
+                ImGui::Text( "%s: %s", lobby.host ? fp3d_ui::text( "TCP port", "TCP 端口" ) :
+                             fp3d_ui::text( "Host address", "房主地址" ), lobby.code.c_str() );
+                if( lobby.host ) {
+                    const std::string local = fp3d_lan::addresses();
+                    if( !local.empty() ) {
+                        ImGui::TextWrapped( "%s", fp3d_ui::text( "Local addresses (share the one on your LAN):",
+                                            "本机地址（分享和朋友在同一局域网的那条）：" ) );
+                        ImGui::TextUnformatted( local.c_str() );
+                        if( ImGui::Button( fp3d_ui::text( "Copy local addresses", "复制本机地址" ) ) ) {
+                            ImGui::SetClipboardText( local.c_str() );
+                        }
+                    }
+                }
+                return;
+            }
+            ImGui::Text( "%s: %s", fp3d_ui::text( "Room code", "房间码" ), lobby.code.c_str() );
+            if( ImGui::Button( fp3d_ui::text( "Copy code", "复制房间码" ) ) ) {
+                ImGui::SetClipboardText( lobby.code.c_str() );
+            }
+        }
+
+        static void draw_members() {
+            using namespace world_panel_style;
+            const auto &members = fp3d_multiplayer::view().members;
+            ImGui::TextColored( color( accent ), "%s  %u/%u", fp3d_ui::text( "Players", "玩家列表" ),
+                                static_cast<unsigned>( members.size() ), fp3d_net::max_members );
+            for( const auto &member : members ) {
+                ImGui::TextWrapped( "%s%s%s", member.name.empty() ? fp3d_ui::text( "Connecting…", "正在加入…" ) :
+                                    member.name.c_str(),
+                                    member.host ? fp3d_ui::text( " (Host)", "（房主）" ) : "",
+                                    member.self ? fp3d_ui::text( " (You)", "（我）" ) : "" );
+            }
+        }
+
+        void draw_tunnel_help() {
+            using namespace world_panel_style;
+            const char *title = fp3d_ui::text( "Tunnel setup", "内网穿透教程" );
+            const auto &style = ImGui::GetStyle();
+            const float width = ImGui::CalcTextSize( title ).x + 2.f * style.FramePadding.x;
+            const float right = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x;
+            if( ImGui::GetItemRectMax().x + style.ItemSpacing.x + width <= right ) {
+                ImGui::SameLine();
+            }
+            ImGui::BeginDisabled( fp3d_multiplayer::view().pending );
+            if( ImGui::Button( title ) ) {
+                tunnel_help_open = true;
+                ImGui::OpenPopup( title );
+            }
+            ImGui::EndDisabled();
+            if( !ImGui::IsPopupOpen( title ) ) {
+                return;
+            }
+            const auto *viewport = ImGui::GetMainViewport();
+            ImGui::SetNextWindowPos( viewport->GetCenter(), ImGuiCond_Appearing, ImVec2( .5f, .5f ) );
+            ImGui::SetNextWindowSize( ImVec2( std::min( ImGui::GetFontSize() * 29.f,
+                                              viewport->Size.x * .92f ), 0.f ) );
+            ImGui::SetNextWindowSizeConstraints( ImVec2( 0.f, 0.f ),
+                                                 ImVec2( viewport->Size.x * .92f, viewport->Size.y * .9f ) );
+            if( ImGui::BeginPopupModal( title, &tunnel_help_open, ImGuiWindowFlags_NoResize |
+                                        ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_AlwaysAutoResize ) ) {
+                ImGui::TextColored( color( accent ), "%s", fp3d_ui::text(
+                                      "Host only: 1 tunnel works, 2 recommended", "房主建 1 条就能玩，推荐建 2 条" ) );
+                ImGui::TextWrapped( "%s", fp3d_ui::text(
+                    "If the tunnel app runs on the host PC, use these local settings:",
+                    "穿透软件和游戏在同一台电脑上，就照下面填。" ) );
+                ImGui::TextWrapped( "%s", fp3d_ui::text(
+                    "1. TCP   127.0.0.1:27580   (required)", "第 1 条   TCP   127.0.0.1:27580   必开" ) );
+                ImGui::TextWrapped( "%s", fp3d_ui::text(
+                    "2. UDP   127.0.0.1:27580   (optional)", "第 2 条   UDP   127.0.0.1:27580   可选" ) );
+                ImGui::TextWrapped( "%s", fp3d_ui::text(
+                    "Match the local ports in the game. Skip UDP 27581. Send friends the public address and port for each tunnel.",
+                    "游戏里的本地端口也填 27580，27581 不用开。\n"
+                    "把每条隧道的公网地址和端口发给朋友。" ) );
+                ImGui::Separator();
+                ImGui::TextColored( color( accent ), "%s", fp3d_ui::text(
+                                      "Joining? No tunnels needed", "朋友不用建隧道" ) );
+                ImGui::TextWrapped( "%s", fp3d_ui::text(
+                    "Enter the host's public TCP address and TCP port. For a second tunnel, both players enable UDP. Enter its public UDP port and only fill in the UDP address if it differs.",
+                    "照房主发的填服务器地址和 TCP 公网端口。\n"
+                    "开了第 2 条，双方勾选 UDP，朋友填 UDP 公网端口。\n"
+                    "两个地址一样，独立 UDP 地址就留空。" ) );
+                if( ImGui::Button( fp3d_ui::text( "Got it [Esc]", "知道了 [Esc]" ), ImVec2( -1.f, 0.f ) ) ) {
+                    tunnel_help_open = false;
+                    ImGui::CloseCurrentPopup();
+                }
+                ImGui::EndPopup();
+            }
+        }
+
+        void draw_player_name( bool description ) {
+            using namespace world_panel_style;
+            ImGui::TextColored( color( accent ), "%s", fp3d_ui::text( "Player Name", "玩家名称" ) );
+            ImGui::PushStyleColor( ImGuiCol_FrameBg, color( description ? selected : inset ) );
+            ImGui::PushStyleColor( ImGuiCol_Border, color( divider ) );
+            ImGui::SetNextItemWidth( -1.f );
+            ImGui::InputTextWithHint( "##multiplayer-name",
+                                      fp3d_ui::text( "Enter your name", "填写玩家名称" ),
+                                      player_name.data(), player_name.size() );
+            ImGui::PopStyleColor( 2 );
+            const auto name = fp3d_multiplayer::normalize_name( player_name.data() );
+            ImGui::BeginDisabled( name.empty() || name == saved_name || fp3d_multiplayer::view().pending );
+            if( ImGui::Button( fp3d_ui::text( "Save name", "保存名称" ) ) &&
+                write_to_file( multiplayer_name_path(), [&]( std::ostream & stream ) {
+                    stream << name << '\n';
+                }, fp3d_ui::text( "Failed to save player name.", "无法保存玩家名称。" ) ) ) {
+                saved_name = name;
+            }
+            ImGui::EndDisabled();
+            if( description && !name.empty() && name == saved_name ) {
+                ImGui::TextDisabled( "%s", fp3d_ui::text( "Saved on this device.", "名称已保存在本机。" ) );
+            }
+        }
+
+        static ImVec4 color( world_panel_style::rgb rgb ) {
+            return { rgb.r / 255.f, rgb.g / 255.f, rgb.b / 255.f, 1.f };
+        }
+};
+
+static std::optional<host_selection> show_multiplayer_preview(
+    const std::optional<host_selection> &previous )
+{
+    std::string saved_name;
+    read_from_file_optional( multiplayer_name_path(), [&]( std::istream & stream ) {
+        std::getline( stream, saved_name );
+    } );
+    multiplayer_preview panel( saved_name, previous );
+    const on_out_of_scope clear_chat( [] {
+        fp3d_compositor::set_peer_session( false, false );
+        fp3d_multiplayer::chat::clear();
+    } );
+    input_context input( "SAVE_BROWSER", keyboard_mode::keychar );
+    input.register_action( "QUIT" );
+    input.register_action( "SELECT" );
+    input.register_action( "MOUSE_MOVE" );
+    input.register_action( "SCROLL_UP" );
+    input.register_action( "SCROLL_DOWN" );
+    input.register_action( "ANY_INPUT" );
+    while( panel.get_is_open() && !panel.cancelled ) {
+        fp3d_multiplayer::tick();
+        const bool was_playing = !panel.join_flow.admitted.id.empty();
+        panel.join_flow.service();
+        const auto &view = panel.join_flow.world_view;
+        if( view.requested_program && view.game_job && view.requested_program == view.program ) {
+            fp3d_compositor::set_peer_session( true, true );
+            if( panel.join_flow.play_program() ) {
+                ui_manager::invalidate_all_ui_adaptors();
+            }
+        }
+        fp3d_compositor::set_peer_session( !panel.join_flow.admitted.id.empty(),
+                                          view.death_tick || view.menu || view.inventory ||
+                                          fp3d_multiplayer::chat::typing() );
+        if( was_playing && panel.join_flow.admitted.id.empty() ) {
+            ui_manager::invalidate_all_ui_adaptors();
+        }
+        {
+            // A lobby click may begin and end within a single 33 ms input poll.
+            // Preserve both edges without changing gameplay or character creation.
+            auto &trickle = ImGui::GetIO().ConfigInputTrickleEventQueue;
+            restore_on_out_of_scope restore_trickle( trickle );
+            if( panel.join_flow.admitted.id.empty() ) {
+                trickle = true;
+            }
+            ui_manager::redraw();
+        }
+        if( panel.create_guest || !panel.resume_guest.empty() ) {
+            const on_out_of_scope show_panel( [&] {
+                panel.create_guest = false;
+                panel.resume_guest.clear();
+            } );
+            const std::string scratch = fp3d_identity::uuid();
+            WORLD guest_world( "mp-" + scratch );
+            if( scratch.empty() || !panel.join_flow.configure( guest_world ) ) {
+                popup( fp3d_ui::text( "Cannot join. Check game version, world rules, data and mod contents.",
+                                      "无法加入，请检查游戏版本、世界规则、游戏数据和模组内容。" ) );
+                continue;
+            }
+            panel.join_flow.report_preparation( "loading" );
+            const on_out_of_scope reset_status( [&] {
+                panel.join_flow.report_preparation( "waiting" );
+            } );
+            fp3d_multiplayer::guest_creation( true );
+            world_generator->set_active_world( &guest_world );
+            const on_out_of_scope restore( [] {
+                get_avatar() = avatar();
+                MAPBUFFER.clear();
+                overmap_buffer.clear();
+                world_generator->set_active_world( nullptr );
+                fp3d_multiplayer::guest_creation( false );
+            } );
+            try {
+                {
+                    // This path never calls game::load(), which normally closes
+                    // the mod loading overlay. Also close it on setup failure.
+                    const on_out_of_scope close_loading( [] { loading_ui::done(); } );
+                    g->setup();
+                }
+                // Resume also needs world data and an initialized local tileset, before
+                // requesting the first map so no network frames queue during setup.
+                if( fp3d_multiplayer::view().code.empty() ) {
+                    continue;
+                }
+                if( !panel.resume_guest.empty() ) {
+                    panel.join_flow.enter( panel.resume_guest );
+                } else {
+                    panel.join_flow.report_preparation( "creating" );
+                    if( get_avatar().create( character_type::CUSTOM ) ) {
+                        panel.join_flow.draft = fp3d_multiplayer::guest_choices( get_avatar() );
+                    }
+                }
+            } catch( const std::exception &err ) {
+                popup( "%s", err.what() );
+            }
+            continue;
+        }
+        if( panel.launch ) {
+            const WORLD *world = world_generator->get_world( panel.launch->world );
+            if( world && fp3d_multiplayer::begin_loading( world->folder_path().get_unrelative_path() ) ) {
+                return panel.launch;
+            }
+            panel.launch.reset();
+            popup( fp3d_ui::text( "Cannot open the multiplayer world identity. Check the world folder.",
+                                  "无法读取或创建联机世界标识，请检查世界目录。" ) );
+        }
+        if( panel.cancelled || !panel.get_is_open() ) {
+            break;
+        }
+        const bool playing = !panel.join_flow.admitted.id.empty();
+        const auto action = input.handle_input( playing ? 12 : 33 );
+        // The save browser also binds Q and Space to QUIT. Once in the
+        // world those keys belong to gameplay and chat, including braking.
+        if( action == "QUIT" && ( !playing || input.get_raw_input().get_first_input() == KEY_ESCAPE ) &&
+            panel.back() ) {
+            break;
+        }
+    }
+    fp3d_multiplayer::leave();
+    return std::nullopt;
+}
+
 static const std::string title_github_label = "GitHub: cdda-modern-mode";
+static std::chrono::steady_clock::time_point title_slide_start;
 
 static std::optional<point> title_github_position( const catacurses::window &w, int sidebar )
 {
@@ -483,14 +1384,31 @@ void main_menu::print_menu( const catacurses::window &w_open, int iSel, const po
 
     iLine++;
     center_print( w_open, iLine, c_light_blue,
-                  string_format( _( "Version: 0.I-1 (Ito-1) Stable Release" ),
-                                 getVersionString() ) );
+                  fp3d_ui::text( "Version: 0.I-1 (Ito-1) Stable Release", "版本：0.I-1（Ito-1）稳定版" ) );
 
 #endif
 
     if( vertical ) {
         const int width = sidebar_width();
-        const int count = static_cast<int>( vMenuItems.size() );
+#if defined(TILES) && defined(ENABLE_FP3D)
+        const auto lobby = fp3d_multiplayer::eos_view().status;
+        using fp3d_multiplayer::connection;
+        const char *lobby_status = lobby == connection::connected ?
+                                   fp3d_ui::text( "Lobby connected ✔", "已连接大厅 ✔" ) :
+                                   lobby == connection::connecting ?
+                                   fp3d_ui::text( "Connecting to lobby…", "正在连接大厅…" ) :
+                                   lobby == connection::authenticated ?
+                                   fp3d_ui::text( "Signed in; room not yet verified", "已登录 EOS，待验证房间连接" ) :
+                                   fp3d_ui::text( "Multiplayer unavailable ×", "联机不可用 ×" );
+        const int status_x = getmaxx( w_open ) - utf8_width( lobby_status ) - 2;
+        if( status_x > width && ( lobby != connection::unavailable ||
+                                  fp3d_multiplayer::eos_view().error != fp3d_multiplayer::issue::none ) ) {
+            mvwprintz( w_open, point( status_x, 1 ), lobby == connection::connected ? c_light_green :
+                       lobby != connection::unavailable ? c_yellow : c_light_red, "%s", lobby_status );
+        }
+#endif
+        const int world_button = getopt( main_menu_opts::WORLD );
+        const int count = static_cast<int>( vMenuItems.size() ) - 1;
         const int available = std::max( 1, window_height - 5 );
         const int button_height = std::clamp( available / std::max( 1, count ), 1, 3 );
         const int gap = available >= count * button_height + count - 1 ? 1 : 0;
@@ -501,9 +1419,16 @@ void main_menu::print_menu( const catacurses::window &w_open, int iSel, const po
         const point origin( getbegx( w_open ), getbegy( w_open ) );
 #if defined(TILES) && defined(ENABLE_FP3D)
         std::vector<fp3d_menu::title_button> buttons;
+        const auto slide_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                  std::chrono::steady_clock::now() - title_slide_start ).count();
 #endif
         for( size_t i = 0; i < vMenuItems.size(); ++i ) {
-            const int y = top + static_cast<int>( i ) * step;
+            const int index = static_cast<int>( i );
+            if( index == world_button ) {
+                continue;
+            }
+            const int row = index - ( index > world_button ? 1 : 0 );
+            const int y = top + row * step;
             if( y + button_height > window_height - 4 ) {
                 break;
             }
@@ -511,12 +1436,18 @@ void main_menu::print_menu( const catacurses::window &w_open, int iSel, const po
             const std::string label = shortcut_text( c_yellow, vMenuItems[i] );
             trim_and_print( w_open, point( button_x + 2, y + button_height / 2 ),
                             button_width - 4, selected ? c_white : c_light_gray, label );
+#if defined(TILES) && defined(ENABLE_FP3D)
+            const int slide_remaining = fp3d_menu::title_slide_remaining( slide_ms, row );
+            buttons.push_back( { button_x, y, button_width, button_height, selected,
+                                 slide_remaining } );
+            // Keyboard shortcuts remain immediate. Avoid clicking an invisible final slot.
+            if( slide_remaining != 0 ) {
+                continue;
+            }
+#endif
             main_menu_button_map.emplace_back( inclusive_rectangle<point>(
                                                    origin + point( button_x, y ),
                                                    origin + point( button_x + button_width - 1, y + button_height - 1 ) ), i );
-#if defined(TILES) && defined(ENABLE_FP3D)
-            buttons.push_back( { button_x, y, button_width, button_height, selected } );
-#endif
         }
 #if defined(TILES) && defined(ENABLE_FP3D)
         if( const auto link = title_github_position( w_open, width ) ) {
@@ -529,7 +1460,8 @@ void main_menu::print_menu( const catacurses::window &w_open, int iSel, const po
         fp3d_menu::set_title_buttons( w_open, std::move( buttons ), width );
 #endif
         wnoutrefresh( w_open );
-        display_sub_menu( iSel, origin + point( width + 2, top + iSel * step ), sel_line );
+        const int selected_row = iSel - ( iSel > world_button ? 1 : 0 );
+        display_sub_menu( iSel, origin + point( width + 2, top + selected_row * step ), sel_line );
         return;
     }
 
@@ -642,12 +1574,17 @@ void main_menu::init_strings()
     vMenuItems.clear();
     vMenuItems.emplace_back( pgettext( "Main Menu", "<M|m>OTD" ) );
     vMenuItems.emplace_back( pgettext( "Main Menu", "<N|n>ew Game" ) );
+#if defined(TILES) && defined(ENABLE_FP3D)
+    vMenuItems.emplace_back( fp3d_ui::text( "Multiplaye<r|R>", "<R|r>多人模式" ) );
+    vMenuItems.emplace_back( fp3d_ui::text( "<A|a> Load World", "<A|a>读取世界" ) );
+#else
     vMenuItems.emplace_back( pgettext( "Main Menu", "Lo<a|A>d" ) );
+#endif
     vMenuItems.emplace_back( pgettext( "Main Menu", "<W|w>orld" ) );
     vMenuItems.emplace_back( pgettext( "Main Menu", "T<u|U>torial Game" ) );
     vMenuItems.emplace_back( pgettext( "Main Menu", "Se<t|T>tings" ) );
 #if defined(TILES) && defined(ENABLE_FP3D)
-    vMenuItems.emplace_back( "现代设置" );
+    vMenuItems.emplace_back( fp3d_ui::text( "Modern Settings", "现代设置" ) );
 #endif
     vMenuItems.emplace_back( pgettext( "Main Menu", "H<e|E|?>lp" ) );
     vMenuItems.emplace_back( pgettext( "Main Menu", "<C|c>redits" ) );
@@ -784,6 +1721,14 @@ bool main_menu::start_native_demo_game( game &session )
 
 bool main_menu::opening_screen()
 {
+#if defined(TILES) && defined(ENABLE_FP3D)
+    const title_menu_outline::screen_scope use_outlined_title_controls;
+    const on_out_of_scope stop_lobby( [] {
+        if( fp3d_multiplayer::session_phase() != fp3d_multiplayer::phase::hosting ) {
+            fp3d_multiplayer::stop();
+        }
+    } );
+#endif
     // set holiday based on local system time
     current_holiday = get_holiday_from_time();
 
@@ -796,10 +1741,8 @@ bool main_menu::opening_screen()
     world_generator->set_active_world( nullptr );
 #if defined(TILES) && defined(ENABLE_FP3D)
     fp3d_compositor::set_input_context( "MAIN_MENU" );
-    // Separate native CDDA world, controlled by its own sandbox process.
-    // Only the streamed original 2D tile image is drawn behind the title UI.
-    // The worker is started first so building its sandbox world overlaps with
-    // the parent's own menu data loading.
+    // Reuse the sandbox prewarmed during window creation, or start a new
+    // session when returning from gameplay.
     start_native_menu_demo();
     on_out_of_scope restore_menu_demo( []() {
         set_main_menu_demo_active( false );
@@ -842,6 +1785,9 @@ bool main_menu::opening_screen()
     ctxt.register_action( "ANY_INPUT" );
     bool start = false;
     bool load_game = false;
+#if defined(TILES) && defined(ENABLE_FP3D)
+    std::string preferred_load_world;
+#endif
 
     avatar &player_character = get_avatar();
     player_character = avatar();
@@ -872,10 +1818,20 @@ bool main_menu::opening_screen()
     } );
     ui.mark_resize();
 
-    if( !queued_world_to_load.empty() ) {
-        save_t const &save_to_load = queued_save_id_to_load.empty() ? world_generator->get_world(
-                                         queued_world_to_load )->world_saves.front() : save_t::from_save_id( queued_save_id_to_load );
-        start = main_menu::load_game( queued_world_to_load, save_to_load );
+    if( !queued_world_for_new_character.empty() ) {
+        // Only enter creation after the previous simulation and its map have been released.
+        sel2 = 0;
+        start = new_character_tab( queued_world_for_new_character );
+        queued_world_for_new_character.clear();
+    } else if( !queued_world_to_load.empty() ) {
+        const auto selected = realtime::startup_character_id( *world_generator,
+                              queued_world_to_load, queued_save_id_to_load );
+        if( selected ) {
+            start = main_menu::load_game( queued_world_to_load, save_t::from_save_id( *selected ) );
+        } else {
+            popup( fp3d_ui::text( "The requested world or character save is unavailable.",
+                                  "找不到指定的世界或角色存档。" ) );
+        }
         queued_world_to_load.clear();
         queued_save_id_to_load.clear();
         if( start ) {
@@ -908,7 +1864,11 @@ bool main_menu::opening_screen()
 #endif
     while( !start ) {
 #if defined(TILES) && defined(ENABLE_FP3D)
-        // Only redraw continuously when authentic captured frames are playing.
+        fp3d_multiplayer::tick();
+        if( first_menu_presentation ) {
+            title_slide_start = std::chrono::steady_clock::now();
+        }
+        // Present the title animation even while the sandbox backdrop is preparing.
         if( is_main_menu_demo_active() ) {
             ui.invalidate_ui();
         }
@@ -921,7 +1881,16 @@ bool main_menu::opening_screen()
         }
         // Keep receiving live frames while the menu remains interactive.
         fp3d_menu::set_title_link_input( true );
-        std::string action = is_main_menu_demo_active() ?
+        const int last_button = std::max( 0, static_cast<int>( vMenuItems.size() ) - 2 );
+        const auto slide_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                  std::chrono::steady_clock::now() - title_slide_start ).count();
+        const bool sliding = fp3d_menu::title_slide_remaining( slide_ms, last_button ) != 0;
+        const bool return_to_lobby = fp3d_multiplayer::take_lobby_return();
+        if( return_to_lobby ) {
+            sel1 = getopt( main_menu_opts::MULTIPLAYER );
+        }
+        std::string action = return_to_lobby ? "CONFIRM" : sliding ? ctxt.handle_input( 16 ) :
+                             ( is_main_menu_demo_active() || fp3d_multiplayer::view().status != fp3d_multiplayer::connection::unavailable ) ?
                              ctxt.handle_input( 33 ) : ctxt.handle_input();
         fp3d_menu::set_title_link_input( false );
 #else
@@ -929,6 +1898,9 @@ bool main_menu::opening_screen()
 #endif
         input_event sInput = ctxt.get_raw_input();
 #if defined(TILES) && defined(ENABLE_FP3D)
+        if( return_to_lobby ) {
+            sInput = input_event();
+        }
         if( fp3d_compositor::requested() && fp3d_input::is_mode_settings_key( sInput ) ) {
             open_modern_settings();
             continue;
@@ -940,8 +1912,9 @@ bool main_menu::opening_screen()
         for( int i = 0; static_cast<size_t>( i ) < vMenuHotkeys.size() && !match; ++i ) {
             for( const std::string &hotkey : vMenuHotkeys[i] ) {
                 if( sInput.text == hotkey && ( vertical_main_menu() || sel1 != i ) ) {
-                    sel1 = i;
-                    sel2 = i == getopt( main_menu_opts::LOADCHAR ) ? last_world_pos : 0;
+                    sel1 = vertical_main_menu() && i == getopt( main_menu_opts::WORLD ) ?
+                           getopt( main_menu_opts::LOADCHAR ) : i;
+                    sel2 = sel1 == getopt( main_menu_opts::LOADCHAR ) ? last_world_pos : 0;
                     sel_line = 0;
                     if( vertical_main_menu() ) {
                         if( i != getopt( main_menu_opts::MOTD ) && i != getopt( main_menu_opts::CREDITS ) ) {
@@ -1055,15 +2028,23 @@ bool main_menu::opening_screen()
 #endif
         } else if( action == "LEFT" || action == "PREV_TAB" || action == "RIGHT" || action == "NEXT_TAB" ) {
             sel_line = 0;
-            sel1 = inc_clamp_wrap( sel1, action == "RIGHT" || action == "NEXT_TAB",
-                                   static_cast<int>( main_menu_opts::NUM_MENU_OPTS ) );
+            const bool next = action == "RIGHT" || action == "NEXT_TAB";
+            const int count = getopt( main_menu_opts::NUM_MENU_OPTS );
+            sel1 = inc_clamp_wrap( sel1, next, count );
+            if( vertical_main_menu() && sel1 == getopt( main_menu_opts::WORLD ) ) {
+                sel1 = inc_clamp_wrap( sel1, next, count );
+            }
             sel2 = sel1 == getopt( main_menu_opts::LOADCHAR ) ? last_world_pos : 0;
             on_move();
         } else if( action == "UP" || action == "DOWN" ||
                    action == "PAGE_UP" || action == "PAGE_DOWN" ||
                    action == "SCROLL_UP" || action == "SCROLL_DOWN" ) {
             if( vertical_main_menu() && ( action == "UP" || action == "DOWN" ) ) {
-                sel1 = inc_clamp_wrap( sel1, action == "DOWN", static_cast<int>( main_menu_opts::NUM_MENU_OPTS ) );
+                const int count = getopt( main_menu_opts::NUM_MENU_OPTS );
+                sel1 = inc_clamp_wrap( sel1, action == "DOWN", count );
+                if( sel1 == getopt( main_menu_opts::WORLD ) ) {
+                    sel1 = inc_clamp_wrap( sel1, action == "DOWN", count );
+                }
                 sel2 = sel1 == getopt( main_menu_opts::LOADCHAR ) ? last_world_pos : 0;
                 sel_line = 0;
                 on_move();
@@ -1148,6 +2129,7 @@ bool main_menu::opening_screen()
             if( modal_page ) {
                 uilist menu;
                 menu.title = remove_color_tags( shortcut_text( c_white, vMenuItems[sel1] ) );
+                const int create_world_entry = static_cast<int>( vNewGameSubItems.size() );
                 if( selected_page == main_menu_opts::WORLD ) {
                     menu.entries.emplace_back( 0, true, MENU_AUTOASSIGN, _( "Create World" ) );
                     int index = 1;
@@ -1159,6 +2141,10 @@ bool main_menu::opening_screen()
                 } else {
                     const auto &items = selected_page == main_menu_opts::NEWCHAR ?
                                         vNewGameSubItems : vSettingsSubItems;
+                    if( selected_page == main_menu_opts::NEWCHAR ) {
+                        menu.entries.emplace_back( create_world_entry, true, 'w',
+                                                   fp3d_ui::text( "Create World", "新建世界" ) );
+                    }
                     for( size_t i = 0; i < items.size(); ++i ) {
                         menu.entries.emplace_back( static_cast<int>( i ), true, MENU_AUTOASSIGN,
                                                    remove_color_tags( shortcut_text( c_white, items[i] ) ) );
@@ -1170,9 +2156,39 @@ bool main_menu::opening_screen()
                 if( menu.ret < 0 || menu.ret >= back ) {
                     break;
                 }
+                if( selected_page == main_menu_opts::NEWCHAR && menu.ret == create_world_entry ) {
+#if defined(TILES) && defined(ENABLE_FP3D)
+                    if( WORLD *world = world_generator->make_new_world() ) {
+                        preferred_load_world = world->world_name;
+                    }
+#endif
+                    continue;
+                }
                 sel2 = menu.ret;
             }
             switch( selected_page ) {
+#if defined(TILES) && defined(ENABLE_FP3D)
+                case main_menu_opts::MULTIPLAYER: {
+                    g->gamemode = nullptr;
+                    fp3d_lan::set_identity_directory( PATH_INFO::config_dir_path().get_unrelative_path() );
+                    fp3d_multiplayer::start();
+                    std::optional<host_selection> previous;
+                    while( auto choice = show_multiplayer_preview( previous ) ) {
+                        const int old_selection = sel2;
+                        sel2 = 0;
+                        start = choice->character ? main_menu::load_game( choice->world, *choice->character ) :
+                                new_character_tab( choice->world );
+                        load_game = start && choice->character.has_value();
+                        sel2 = old_selection;
+                        fp3d_multiplayer::finish_loading( start );
+                        if( start ) {
+                            break;
+                        }
+                        previous = std::move( choice );
+                    }
+                    break;
+                }
+#endif
                 case main_menu_opts::HELP:
                     get_help().display_help();
                     break;
@@ -1182,7 +2198,7 @@ bool main_menu::opening_screen()
                     }
                     break;
                 case main_menu_opts::TUTORIAL:
-                    if( vertical_main_menu() && !query_yn( _( "Start tutorial game?" ) ) ) {
+                    if( vertical_main_menu() && !query_yn( fp3d_ui::text( "Start tutorial game?", "开始教程游戏？" ) ) ) {
                         break;
                     }
                     if( MAP_SHARING::isSharing() ) {
@@ -1262,9 +2278,35 @@ bool main_menu::opening_screen()
                     break;
                 case main_menu_opts::LOADCHAR:
 #if defined(TILES) && defined(ENABLE_FP3D)
-                    if( auto chosen = fp3d_save_preview::browse() ) {
-                        start = main_menu::load_game( chosen->first, chosen->second );
-                        load_game = start;
+                    {
+                        using fp3d_save_preview::world_action;
+                        std::string preferred_world = std::move( preferred_load_world );
+                        preferred_load_world.clear();
+                        while( auto chosen = fp3d_save_preview::browse_worlds( preferred_world ) ) {
+                            if( !chosen->world.empty() ) {
+                                preferred_world = chosen->world;
+                            }
+                            switch( chosen->action ) {
+                                case world_action::load:
+                                    start = chosen->save &&
+                                            main_menu::load_game( chosen->world, *chosen->save );
+                                    load_game = start;
+                                    break;
+                                case world_action::manage_world:
+                                    world_tab( chosen->world );
+                                    if( !world_generator->get_world( preferred_world ) ) {
+                                        preferred_world.clear();
+                                    }
+                                    break;
+                                case world_action::create_character:
+                                    sel2 = 0;
+                                    start = new_character_tab( chosen->world );
+                                    break;
+                            }
+                            if( start ) {
+                                break;
+                            }
+                        }
                     }
 #else
                     if( static_cast<std::size_t>( sel2 ) < world_generator->get_all_worlds().size() ) {
@@ -1301,7 +2343,20 @@ bool main_menu::opening_screen()
     return true;
 }
 
-bool main_menu::new_character_tab()
+static bool can_enter_world( const WORLD *world )
+{
+    if( !world ) {
+        return false;
+    }
+    if( world->simulation_settings().mode == world_simulation_mode::modern_realtime &&
+        !modern_realtime_preview_available() ) {
+        popup( _( "This build cannot play modern realtime worlds yet." ) );
+        return false;
+    }
+    return true;
+}
+
+bool main_menu::new_character_tab( const std::string &worldname )
 {
     avatar &pc = get_avatar();
     // Preset character templates
@@ -1345,7 +2400,7 @@ bool main_menu::new_character_tab()
                 } );
                 g->gamemode = nullptr;
                 WORLD *world = world_generator->pick_world();
-                if( world == nullptr ) {
+                if( !can_enter_world( world ) ) {
                     continue;
                 }
                 if( !world->world_saves.empty() ) {
@@ -1389,11 +2444,17 @@ bool main_menu::new_character_tab()
         // loading the world.
         // Pick a world, suppressing prompts if it's "play now" mode.
         const bool is_play_now = sel2 == 3 || sel2 == 4;
-        WORLD *world = world_generator->pick_world( !is_play_now, is_play_now );
-        if( world == nullptr ) {
+        WORLD *world = worldname.empty() ? world_generator->pick_world( !is_play_now, is_play_now ) :
+                       world_generator->get_world( worldname );
+        if( !can_enter_world( world ) ) {
             return false;
         }
-        if( !world->world_saves.empty() ) {
+        // The solo death picker already offered a separate save in this world.
+        // Keep the normal warning for creation from the title screen.
+        const bool from_death = !queued_world_for_new_character.empty() &&
+                                queued_world_for_new_character == world->world_name &&
+                                world->simulation_settings().mode == world_simulation_mode::modern_realtime;
+        if( !from_death && !world->world_saves.empty() ) {
             if( !query_yn(
                     _( "Many game features will not work correctly with multiple characters in the same world.  Create a new character anyway?" ) ) ) {
                 return false;
@@ -1447,9 +2508,18 @@ bool main_menu::load_game( std::string const &worldname, save_t const &savegame 
 
     g->gamemode = nullptr;
     WORLD *world = world_generator->get_world( worldname );
-    world_generator->last_world_name = world->world_name;
-    world_generator->last_character_name = savegame.decoded_name();
-    world_generator->save_last_world_info();
+    if( !can_enter_world( world ) ) {
+        return false;
+    }
+    const auto remember_selection = [&] {
+        world_generator->last_world_name = world->world_name;
+        world_generator->last_character_name = savegame.decoded_name();
+        world_generator->save_last_world_info();
+    };
+    const bool live = world->simulation_settings().mode == world_simulation_mode::modern_realtime;
+    if( !live ) {
+        remember_selection();
+    }
     world_generator->set_active_world( world );
 
     try {
@@ -1460,6 +2530,9 @@ bool main_menu::load_game( std::string const &worldname, save_t const &savegame 
     }
 
     if( g->load( savegame ) ) {
+        if( live ) {
+            remember_selection();
+        }
         cleanup.cancel();
         return true;
     }
@@ -1544,8 +2617,8 @@ bool main_menu::load_character_tab( const std::string &worldname )
 
 void main_menu::world_tab( const std::string &worldname )
 {
-    // Create world
-    if( sel2 == 0 ) {
+    // The legacy world tab passes an empty name for its Create World row.
+    if( worldname.empty() ) {
         WORLD *world = world_generator->make_new_world();
         // NOLINTNEXTLINE(cata-use-localized-sorting)
         if( world != nullptr && last_world_pos < world_generator->all_worldnames().size() &&
@@ -1555,6 +2628,9 @@ void main_menu::world_tab( const std::string &worldname )
         return;
     }
 
+    if( !world_generator->get_world( worldname ) ) {
+        return;
+    }
     uilist mmenu( string_format( _( "Manage world \"%s\"" ), worldname ), {} );
     mmenu.border_color = c_white;
     int opt_val = 0;
@@ -1564,7 +2640,9 @@ void main_menu::world_tab( const std::string &worldname )
                                     remove_color_tags( shortcut_text( c_white, it ) ) );
         ++opt_val;
     }
-    mmenu.entries.emplace_back( opt_val, true, 'q', _( "<- Back to Main Menu" ), c_yellow, c_yellow );
+    mmenu.entries.emplace_back( opt_val, true, 'q',
+                                vertical_main_menu() ? _( "Back" ) : _( "<- Back to Main Menu" ),
+                                c_yellow, c_yellow );
     mmenu.query();
     opt_val = mmenu.ret;
     if( opt_val < 0 || static_cast<size_t>( opt_val ) >= vWorldSubItems.size() ) {
@@ -1572,11 +2650,8 @@ void main_menu::world_tab( const std::string &worldname )
     }
 
     auto clear_world = [this, &worldname]( bool do_delete ) {
-        // NOLINTNEXTLINE(cata-use-localized-sorting)
-        if( last_world_pos > 0 && worldname <= world_generator->all_worldnames()[last_world_pos] ) {
-            last_world_pos--;
-        }
         world_generator->delete_world( worldname, do_delete );
+        last_world_pos = world_generator->get_world_index( world_generator->last_world_name );
         savegames.clear();
         MAPBUFFER.clear();
         overmap_buffer.clear();
@@ -1600,6 +2675,7 @@ void main_menu::world_tab( const std::string &worldname )
                 pc.reset_all_missions();
                 pc.character_to_template( pc.name );
                 pc = avatar();
+                world_generator->set_active_world( nullptr );
                 MAPBUFFER.clear();
                 overmap_buffer.clear();
                 load_char_templates();
@@ -1617,12 +2693,16 @@ void main_menu::world_tab( const std::string &worldname )
             }
             break;
         case 4: // Delete World
-            if( query_yn( _( "Delete the world and all saves within?" ) ) ) {
+            if( query_yn( fp3d_ui::text(
+                              "Delete world \"%s\" and all its character saves?",
+                              "删除世界「%s」及其中的所有角色存档？" ), worldname ) ) {
                 clear_world( true );
             }
             break;
         case 5: // Reset World
-            if( query_yn( _( "Remove all saves and regenerate world?" ) ) ) {
+            if( query_yn( fp3d_ui::text(
+                              "Reset world \"%s\"? All character saves and map progress will be removed.",
+                              "重置世界「%s」？所有角色存档和地图进度都会清除。" ), worldname ) ) {
                 clear_world( false );
             }
             break;

@@ -20,6 +20,10 @@
 #include "creature_tracker.h"
 #include "debug.h"
 #include "enums.h"
+#include "fp3d_ui_language.h"
+#if defined(TILES) && defined(ENABLE_FP3D)
+#include "fp3d_compositor.h"
+#endif
 #include "game.h"
 #include "game_inventory.h"
 #include "gates.h"
@@ -54,6 +58,11 @@
 #include "veh_interact.h"
 #include "veh_type.h"
 #include "veh_utils.h"
+#include "realtime_modal_input.h"
+#include "realtime_collision.h"
+#include "realtime_session.h"
+#include "realtime_vehicle.h"
+#include "line.h"
 #include "vehicle_selector.h"
 #include "vpart_position.h"
 #include "vpart_range.h"
@@ -99,7 +108,6 @@ static const itype_id itype_welder( "welder" );
 static const itype_id itype_welder_crude( "welder_crude" );
 static const itype_id itype_welding_kit( "welding_kit" );
 
-static const quality_id qual_SCREW( "SCREW" );
 
 static const skill_id skill_mechanics( "mechanics" );
 
@@ -113,11 +121,19 @@ static const zone_type_id zone_type_VEHICLE_PATROL( "VEHICLE_PATROL" );
 void handbrake( map &here )
 {
     Character &player_character = get_player_character();
-    const optional_vpart_position vp = here.veh_at( player_character.pos_bub() );
-    if( !vp ) {
+    const bool continuous = get_creature_tracker().continuous_projection();
+    vehicle *veh = nullptr;
+    if( continuous ) {
+        veh = realtime::driven_vehicle( here, get_avatar() );
+    } else if( const auto vp = here.veh_at( player_character.pos_bub() ) ) {
+        veh = &vp->vehicle();
+    }
+    if( !veh ) {
         return;
     }
-    vehicle *const veh = &vp->vehicle();
+    if( continuous ) {
+        realtime::cancel_cruise( *veh );
+    }
     add_msg( _( "You pull a handbrake." ) );
     veh->cruise_velocity = 0;
     if( veh->last_turn != 0_degrees && rng( 15, 60 ) * 100 < std::abs( veh->velocity ) ) {
@@ -132,6 +148,9 @@ void handbrake( map &here )
             int sgn = veh->velocity > 0 ? 1 : -1;
             veh->velocity = sgn * ( std::abs( veh->velocity ) - braking_power );
         }
+    }
+    if( continuous && veh->realtime_pose ) {
+        veh->realtime_pose->speed = veh->velocity;
     }
     player_character.set_moves( 0 );
 }
@@ -180,10 +199,11 @@ void vehicle::control_doors( map &here )
         const bool open = !vp.open;
         menu.add( string_format( "%s %s", actname, vp.name() ) )
         .hotkey_auto()
-        .location( bub_part_pos( here, vp ).raw() )
+        .location( bub_part_pos( here, vp ).raw(), vp_idx )
         .keep_menu_open()
         .on_submit( [this, vp_idx, open, &here] {
-            if( can_close( vp_idx, get_player_character() ) )
+            if( ( open && get_creature_tracker().continuous_projection() ) ||
+                can_close( vp_idx, get_player_character() ) )
             {
                 open_or_close( here, vp_idx, open );
             }
@@ -199,7 +219,7 @@ void vehicle::control_doors( map &here )
         const bool lock = !vp.locked;
         menu.add( string_format( "%s %s", actname, vp.name() ) )
         .hotkey_auto()
-        .location( bub_part_pos( here, vp ).raw() )
+        .location( bub_part_pos( here, vp ).raw(), vp_idx )
         .keep_menu_open()
         .on_submit( [this, vp_idx, lock] {
             lock_or_unlock( vp_idx, lock );
@@ -211,26 +231,36 @@ void vehicle::control_doors( map &here )
     do {
         menu.reset( /* keep_last_selected = */ true );
 
+        if( realtime::live_menu_active() ) {
+            for( const vpart_reference &ref : get_all_parts() ) {
+                const vehicle_part &vp = ref.part();
+                if( !vp.is_fake && !vp.removed && ( vp.info().has_flag( VPFLAG_OPENABLE ) ||
+                                                    vp.info().has_flag( "DOOR_MOTOR" ) ||
+                                                    vp.info().has_flag( "DOOR_LOCKING" ) ) ) {
+                    menu.watch_part( ref.part_index() );
+                }
+            }
+        }
         menu.add( _( "Open all curtains" ) )
         .hotkey_auto()
-        .location( get_player_character().pos_bub().raw() )
+        .location( get_player_character().pos_bub().raw(), -1 )
         .on_submit( [&open_or_close_all] { open_or_close_all( true, "CURTAIN" ); } );
 
         menu.add( _( "Open all curtains and doors" ) )
         .hotkey_auto()
-        .location( get_player_character().pos_bub().raw() )
+        .location( get_player_character().pos_bub().raw(), -1 )
         .on_submit( [&open_or_close_all, &lock_or_unlock_all] {
             lock_or_unlock_all( false, "LOCKABLE_DOOR" );
             open_or_close_all( true, "" );
         } );
         menu.add( _( "Close all doors" ) )
         .hotkey_auto()
-        .location( get_player_character().pos_bub().raw() )
+        .location( get_player_character().pos_bub().raw(), -1 )
         .on_submit( [&open_or_close_all] { open_or_close_all( false, "DOOR" ); } );
 
         menu.add( _( "Close all curtains and doors" ) )
         .hotkey_auto()
-        .location( get_player_character().pos_bub().raw() )
+        .location( get_player_character().pos_bub().raw(), -1 )
         .on_submit( [&open_or_close_all] { open_or_close_all( false, "" ); } );
 
         for( const vpart_reference &vp_motor : get_avail_parts( "DOOR_MOTOR" ) ) {
@@ -241,7 +271,9 @@ void vehicle::control_doors( map &here )
         }
 
         if( menu.get_items_size() == 4 ) {
-            debugmsg( "vehicle::control_doors called but no door motors found" );
+            if( !realtime::live_menu_active() ) {
+                debugmsg( "vehicle::control_doors called but no door motors found" );
+            }
             return;
         }
     } while( menu.query() );
@@ -273,11 +305,16 @@ static void add_electronic_toggle( map &here, vehicle &veh, veh_menu &menu, cons
     menu.add( string_format( msg, name ) )
     .enable( allow )
     .hotkey( action )
+    .watch_devices( veh, flag )
     .keep_menu_open()
-    .on_submit( [found, state] {
+    .on_submit( [found, state, &here, live = realtime::live_menu_active()] {
         for( const vpart_reference &vp : found )
         {
             vehicle_part &e = vp.part();
+            // Power or planting conditions may have changed during the wait.
+            if( live && state && !e.enabled && !vp.vehicle().can_enable( here, e, true ) ) {
+                continue;
+            }
             if( e.enabled != state ) {
                 add_msg( state ? _( "Turned on %s." ) : _( "Turned off %s." ), e.name() );
                 e.enabled = state;
@@ -298,10 +335,18 @@ void vehicle::build_electronics_menu( map &here, veh_menu &menu )
         menu.add( camera_on
                   ? colorize( _( "Turn off camera system" ), c_pink )
                   : _( "Turn on camera system" ) )
-        .enable( fuel_left( here, fuel_type_battery ) )
+        .enable( ( realtime::live_menu_active() && camera_on ) || fuel_left( here, fuel_type_battery ) )
         .hotkey( "TOGGLE_CAMERA" )
+        .watch_devices( *this, "CAMERA", true )
+        .watch_devices( *this, "CAMERA_CONTROL", true )
         .keep_menu_open()
-        .on_submit( [&] {
+        .on_submit( [this, &here, expected = camera_on, live = realtime::live_menu_active()] {
+            if( live && ( camera_on != expected || ( !camera_on &&
+                          ( !fuel_left( here, fuel_type_battery ) ||
+                            !has_parts( {"CAMERA", "CAMERA_CONTROL"} ).all() ) ) ) )
+            {
+                return;
+            }
             if( camera_on )
             {
                 add_msg( _( "Camera system disabled" ) );
@@ -368,6 +413,10 @@ void vehicle::build_electronics_menu( map &here, veh_menu &menu )
     add_toggle( pgettext( "electronics menu option", "smart controller" ),
                 "TOGGLE_SMART_ENGINE_CONTROLLER", "SMART_ENGINE_CONTROLLER" );
 
+    if( realtime::live_menu_active() && get_creature_tracker().continuous_projection() ) {
+        // Installed games are local to the selected mount in build_interact_menu.
+        return;
+    }
     for( const vpart_reference &arc_vp : get_any_parts( "ARCADE" ) ) {
         if( arc_vp.part().enabled ) {
             item *arc_itm = &arc_vp.part().base;
@@ -381,6 +430,67 @@ void vehicle::build_electronics_menu( map &here, veh_menu &menu )
     }
 }
 
+static bool query_vehicle_submenu( veh_menu &menu, [[maybe_unused]] int &page )
+{
+#if defined(TILES) && defined(ENABLE_FP3D)
+    if( realtime::live_menu_active() && get_creature_tracker().continuous_projection() &&
+        fp3d_compositor::survival_menu_available() ) {
+        return menu.query_radial( page );
+    }
+#endif
+    return menu.query();
+}
+
+static void live_engine_menu( map &here, vehicle &veh, int station )
+{
+    veh_menu menu( veh, _( "Control individual engines" ) );
+    std::vector<realtime::engine_setting> choices;
+    for( int index : veh.engines ) {
+        if( !realtime::ensure_part_identity( veh, index ) ) {
+            return;
+        }
+        const auto &engine = veh.part( index );
+        choices.push_back( { engine.realtime_part_id, engine.fuel_current(), engine.enabled } );
+    }
+    const bool running = veh.engine_on;
+    int page = 0;
+    do {
+        if( choices.size() != veh.engines.size() || running != veh.engine_on ) {
+            return;
+        }
+        menu.reset();
+        menu.watch_part( station );
+        for( size_t i = 0; i < choices.size(); ++i ) {
+            const int index = veh.engines[i];
+            if( veh.part( index ).realtime_part_id != choices[i].part ) {
+                return;
+            }
+            menu.watch_part( index );
+            const auto &engine = veh.part( index );
+            for( const auto &fuel : engine.info().engine_info->fuel_opts ) {
+                const bool selected = choices[i].enabled && choices[i].fuel == fuel;
+                menu.add( string_format( "[%s] %s %s", selected ? "x" : " ", engine.name(),
+                                         fuel->nname( 1 ) ) )
+                .enable( engine.is_available() &&
+                         ( selected || veh.is_perpetual_type( engine ) || veh.fuel_left( here, fuel ) ) )
+                .keep_menu_open()
+                .on_submit( [&choices, i, fuel, selected] {
+                    choices[i].fuel = fuel;
+                    choices[i].enabled = !selected;
+                } );
+            }
+        }
+        menu.add( fp3d_ui::text( "Apply engine settings", "应用引擎配置" ) )
+        .on_submit( [&] {
+            if( running != veh.engine_on ||
+                !realtime::apply_engine_settings( get_avatar(), here, veh, station, choices ) ) {
+                add_msg( m_info, fp3d_ui::text( "Cannot apply engine settings. Check the vehicle and fuel.",
+                                                "无法应用引擎配置，请检查车辆和燃料。" ) );
+            }
+        } );
+    } while( query_vehicle_submenu( menu, page ) );
+}
+
 void vehicle::control_engines( map &here )
 {
     bool dirty = false;
@@ -389,6 +499,7 @@ void vehicle::control_engines( map &here )
     do {
         menu.reset();
         for( const int engine_idx : engines ) {
+            menu.watch_part( engine_idx );
             const vehicle_part &vp = parts[engine_idx];
             for( const itype_id &fuel_type : vp.info().engine_info->fuel_opts ) {
                 const bool is_active = vp.enabled && vp.fuel_current() == fuel_type;
@@ -396,8 +507,13 @@ void vehicle::control_engines( map &here )
                 menu.add( string_format( "[%s] %s %s", is_active ? "x" : " ", vp.name(), fuel_type->nname( 1 ) ) )
                 .enable( vp.is_available() && has_fuel )
                 .keep_menu_open()
-                .on_submit( [this, engine_idx, fuel_type, &dirty] {
+                .on_submit( [this, engine_idx, fuel_type, &dirty, &here] {
                     vehicle_part &vp = parts[engine_idx];
+                    if( realtime::live_menu_active() && ( !vp.is_available() ||
+                            ( !is_perpetual_type( vp ) && !fuel_left( here, fuel_type ) ) ) )
+                    {
+                        return;
+                    }
                     if( vp.fuel_current() == fuel_type )
                     {
                         vp.enabled = !vp.enabled;
@@ -411,20 +527,25 @@ void vehicle::control_engines( map &here )
         }
     } while( menu.query() );
 
-    if( !dirty ) {
+    if( !dirty || !menu.live_targets_valid() ) {
         return;
     }
 
-    bool engines_were_on = engine_on;
+    const bool engines_were_on = engine_on;
+    const bool live = realtime::live_menu_active();
+    if( live ) {
+        engine_on = false;
+    }
     for( const int p : engines ) {
         const vehicle_part &vp = parts[p];
-        engine_on |= vp.enabled;
+        engine_on |= vp.enabled && ( !live || vp.is_available() );
     }
 
     // if current velocity greater than new configuration safe speed
     // drop down cruise velocity.
     int safe_vel = safe_velocity( here );
-    if( velocity > safe_vel ) {
+    if( velocity > safe_vel && ( !get_creature_tracker().continuous_projection() ||
+                                  ( realtime_cruise_controls && cruise_velocity > safe_vel ) ) ) {
         cruise_velocity = safe_vel;
     }
 
@@ -485,11 +606,32 @@ void vehicle::smash_security_system( map &here )
     add_msg( is_alarm_on ? _( "The alarm keeps going." ) : _( "The alarm stops." ) );
 }
 
+static void program_live_vehicle( vehicle &car, map &here, bool patrol )
+{
+    if( !realtime::program_autopilot( get_avatar(), here, car, patrol ) ) {
+        add_msg( m_info, fp3d_ui::text( "Cannot engage autopilot. Stop and check the vehicle first.",
+                                        "无法启用自动驾驶，请先停车并检查车辆。" ) );
+    }
+}
+
+static void watch_autopilot( vehicle &car, veh_menu &menu )
+{
+    if( realtime::live_menu_active() ) {
+        for( const vpart_reference &pilot : car.get_avail_parts( "AUTOPILOT" ) ) {
+            menu.watch_part( pilot.part_index() );
+        }
+    }
+}
+
 void vehicle::autopilot_patrol_check( map &here )
 {
     zone_manager &mgr = zone_manager::get_manager();
     if( mgr.has_near( zone_type_VEHICLE_PATROL, pos_abs(), MAX_VIEW_DISTANCE ) ) {
-        enable_patrol( here );
+        if( get_creature_tracker().continuous_projection() ) {
+            program_live_vehicle( *this, here, true );
+        } else {
+            enable_patrol( here );
+        }
     } else {
         g->zones_manager();
     }
@@ -498,6 +640,7 @@ void vehicle::autopilot_patrol_check( map &here )
 void vehicle::toggle_autopilot( map &here )
 {
     veh_menu menu( this, _( "Choose action for the autopilot" ) );
+    watch_autopilot( *this, menu );
 
     menu.add( _( "Patrol…" ) )
     .hotkey( "CONTROL_AUTOPILOT_PATROL" )
@@ -510,6 +653,10 @@ void vehicle::toggle_autopilot( map &here )
     .hotkey( "CONTROL_AUTOPILOT_FOLLOW" )
     .desc( _( "Program the autopilot to follow you.  It might be a good idea to have a remote control available to tell it to stop, too." ) )
     .on_submit( [this, &here] {
+        if( get_creature_tracker().continuous_projection() ) {
+            program_live_vehicle( *this, here, false );
+            return;
+        }
         autopilot_on = true;
         is_following = true;
         is_patrolling = false;
@@ -523,10 +670,14 @@ void vehicle::toggle_autopilot( map &here )
     .hotkey( "CONTROL_AUTOPILOT_STOP" )
     .desc( _( "Stop all autopilot related activities." ) )
     .on_submit( [this, &here] {
-        autopilot_on = false;
-        is_patrolling = false;
-        is_following = false;
-        autodrive_local_target = tripoint_abs_ms::zero;
+        if( get_creature_tracker().continuous_projection() ) {
+            stop_autodriving();
+        } else {
+            autopilot_on = false;
+            is_patrolling = false;
+            is_following = false;
+            autodrive_local_target = tripoint_abs_ms::zero;
+        }
         add_msg( _( "You turn the engine off." ) );
         stop_engines( here );
     } );
@@ -540,7 +691,8 @@ void vehicle::toggle_autopilot( map &here )
         add_msg( precollision_on ? _( "You turn on pre-collision system." ) : _( "You turn off pre-collision system." ) );
     } );
 
-    menu.query();
+    int page = 0;
+    query_vehicle_submenu( menu, page );
 }
 
 void vehicle::toggle_tracking()
@@ -761,6 +913,12 @@ bool vehicle::start_engine( map &here, vehicle_part &vp )
 
 void vehicle::stop_engines( map &here )
 {
+    if( get_creature_tracker().continuous_projection() ) {
+        realtime::cancel_cruise( *this );
+        if( autopilot_on ) {
+            stop_autodriving();
+        }
+    }
     vehicle_noise = 0;
     engine_on = false;
     for( const int p : engines ) {
@@ -839,6 +997,9 @@ void vehicle::start_engines( map &here, Character *driver, const bool take_contr
         driver->assign_activity( ACT_START_ENGINES, to_moves<int>( start_time ) );
         driver->activity.relative_placement = starting_engine_position - driver->pos_bub();
         driver->activity.values.push_back( take_control );
+        if( take_control && driver->is_avatar() && get_creature_tracker().continuous_projection() ) {
+            realtime::bind_engine_start( *driver, here, *this, realtime::ignition_source::driver );
+        }
     }
     refresh( );
 }
@@ -888,6 +1049,45 @@ void vehicle::honk_horn( map &here ) const
 
     if( !honked ) {
         add_msg( _( "You honk the horn, but nothing happens." ) );
+    }
+}
+
+void veh_menu::reload_planter( Character &who, map &here, int index )
+{
+    if( !watch_work_site( who, index ) || !veh.part( index ).info().has_flag( "PLANTER" ) ) {
+        return;
+    }
+    const auto seeds = veh_utils::planter_seeds( who );
+    if( seeds.empty() ) {
+        add_msg( m_info, fp3d_ui::text( "You have no accessible seeds.", "身上没有可以取用的种子。" ) );
+        return;
+    }
+    auto entries = [&seeds] {
+        std::vector<item *> inventory;
+        for( const auto &source : seeds ) {
+            inventory.push_back( source.seed.get() );
+        }
+        return iexamine::get_seed_entries( inventory );
+    }();
+    entries.emplace( entries.begin(), itype_id::NULL_ID(), _( "No seed" ), 0 );
+    realtime::scoped_menu_target guard( [this] { return live_targets_valid(); } );
+    const int choice = iexamine::query_seed( entries );
+    if( choice <= 0 || static_cast<size_t>( choice ) >= entries.size() || !live_targets_valid() ) {
+        return;
+    }
+    const auto &[type, name, count] = entries[choice];
+    int amount = 0;
+    if( !query_int( amount, false, _( "Move how many?  [Have %d] (0 to cancel)" ), count ) ||
+        amount <= 0 || !live_targets_valid() ) {
+        return;
+    }
+    const int moved = veh_utils::load_planter( who, here, veh, index, seeds, type, std::min( amount, count ) );
+    if( moved ) {
+        add_msg( m_info, fp3d_ui::text( "Loaded %1$d × %2$s into the seed drill.", "已向播种机装入 %1$d 份%2$s。" ),
+                 moved, name );
+    } else {
+        add_msg( m_info, fp3d_ui::text( "The seeds are unavailable or the drill is full.",
+                                       "种子已不可用或播种机已满。" ) );
     }
 }
 
@@ -1003,10 +1203,27 @@ void vehicle::crash_terrain_around( map &here )
     }
 }
 
-void vehicle::transform_terrain( map &here )
+static std::optional<tripoint_bub_ms> implement_position( const map &here, const vpart_reference &vp,
+        const vehicle::implement_step *entered )
+{
+    if( !entered ) {
+        return vp.pos_bub( here );
+    }
+    const auto it = entered->find( vp.part().mount );
+    if( it == entered->end() || !here.inbounds( it->second ) ) {
+        return std::nullopt;
+    }
+    return here.get_bub( it->second );
+}
+
+void vehicle::transform_terrain( map &here, const implement_step *entered )
 {
     for( const vpart_reference &vp : get_enabled_parts( "TRANSFORM_TERRAIN" ) ) {
-        const tripoint_bub_ms start_pos = vp.pos_bub( here );
+        const auto location = implement_position( here, vp, entered );
+        if( !location ) {
+            continue;
+        }
+        const tripoint_bub_ms start_pos = *location;
         const vpslot_terrain_transform &ttd = *vp.info().transform_terrain_info;
         bool prereq_fulfilled = false;
         for( const std::string &flag : ttd.pre_flags ) {
@@ -1037,10 +1254,14 @@ void vehicle::transform_terrain( map &here )
     }
 }
 
-void vehicle::operate_reaper( map &here )
+void vehicle::operate_reaper( map &here, const implement_step *entered )
 {
     for( const vpart_reference &vp : get_enabled_parts( "REAPER" ) ) {
-        const tripoint_bub_ms reaper_pos = vp.pos_bub( here );
+        const auto location = implement_position( here, vp, entered );
+        if( !location ) {
+            continue;
+        }
+        const tripoint_bub_ms reaper_pos = *location;
         const int plant_produced = rng( 1, vp.info().bonus );
         const int seed_produced = rng( 1, 3 );
         const units::volume max_pickup_volume = vp.info().size / 20;
@@ -1082,11 +1303,15 @@ void vehicle::operate_reaper( map &here )
     }
 }
 
-void vehicle::operate_planter( map &here )
+void vehicle::operate_planter( map &here, const implement_step *entered )
 {
     for( const vpart_reference &vp : get_enabled_parts( "PLANTER" ) ) {
+        const auto location = implement_position( here, vp, entered );
+        if( !location ) {
+            continue;
+        }
         const size_t planter_id = vp.part_index();
-        const tripoint_bub_ms loc = vp.pos_bub( here );
+        const tripoint_bub_ms loc = *location;
         vehicle_stack v = get_items( vp.part() );
         for( auto i = v.begin(); i != v.end(); i++ ) {
             if( i->is_seed() ) {
@@ -1112,6 +1337,10 @@ void vehicle::operate_planter( map &here )
                 } else {
                     item tmp = *i;
                     tmp.charges = 1;
+                    if( get_creature_tracker().continuous_projection() ) {
+                        tmp.realtime_item_id = 0;
+                        invalidate_mass();
+                    }
                     tmp.set_age( 0_turns );
                     here.add_item( loc, tmp );
                     i->charges--;
@@ -1122,10 +1351,14 @@ void vehicle::operate_planter( map &here )
     }
 }
 
-void vehicle::operate_scoop( map &here )
+void vehicle::operate_scoop( map &here, const implement_step *entered )
 {
     for( const vpart_reference &vp : get_enabled_parts( "SCOOP" ) ) {
-        const size_t scoop = vp.part_index();
+        const auto location = implement_position( here, vp, entered );
+        if( !location ) {
+            continue;
+        }
+        const tripoint_bub_ms scoop_pos = *location;
         const int chance_to_damage_item = 9;
         const units::volume max_pickup_volume = vp.info().size / 10;
         const std::array<std::string, 4> sound_msgs = {{
@@ -1133,13 +1366,13 @@ void vehicle::operate_scoop( map &here )
             }
         };
         if( &here == &reality_bubble() ) { // TODO: Make sound handling map aware.
-            sounds::sound( bub_part_pos( here, scoop ), rng( 20, 35 ), sounds::sound_t::combat,
+            sounds::sound( scoop_pos, rng( 20, 35 ), sounds::sound_t::combat,
                            random_entry_ref( sound_msgs ), false, "vehicle", "scoop" );
         }
         std::vector<tripoint_bub_ms> parts_points;
         parts_points.reserve( 8 );
         for( const tripoint_bub_ms &current :
-             here.points_in_radius( bub_part_pos( here, scoop ), 1 ) ) {
+             here.points_in_radius( scoop_pos, 1 ) ) {
             parts_points.push_back( current );
         }
         for( const tripoint_bub_ms &position : parts_points ) {
@@ -1283,7 +1516,9 @@ bool vehicle::can_close( int part_index, Character &who )
         for( int partID : vec ) {
             // Check the part for collisions, then if there's a fake part present check that too.
             while( partID >= 0 ) {
-                const Creature *const mon = creatures.creature_at( abs_part_pos( parts[partID] ) );
+                const Creature *const mon = creatures.continuous_projection() ?
+                                            realtime::mount_blocker( *this, partID ) :
+                                            creatures.creature_at( abs_part_pos( parts[partID] ) );
                 if( mon ) {
                     if( mon->is_avatar() ) {
                         who.add_msg_if_player( m_info, _( "There's some buffoon in the way!" ) );
@@ -1294,6 +1529,11 @@ bool vehicle::can_close( int part_index, Character &who )
                         who.add_msg_if_player( m_info, _( "%s is in the way!" ), mon->disp_name() );
                     }
                     return false;
+                }
+                // A continuous mount already covers the whole rotated door.
+                if( creatures.continuous_projection() && realtime_pose &&
+                    realtime::supports_continuous_ground_motion( *this ) ) {
+                    break;
                 }
                 if( parts[partID].has_fake && parts[parts[partID].fake_part_at].is_active_fake ) {
                     partID = parts[partID].fake_part_at;
@@ -1386,6 +1626,66 @@ void vehicle::lock_or_unlock( const int part_index, const bool locking )
     }
 }
 
+// Run after the final live selection. No input wait is allowed between the
+// resource checks and starting the cycle. Classic worlds keep their original
+// material selector and payment order.
+static bool start_live_cleaner( map &here, vehicle &car, int index, int water_needed,
+                                const itype_id &detergent = itype_id::NULL_ID() )
+{
+    vehicle_part &machine = car.part( index );
+    if( machine.enabled || !machine.is_available() || car.is_locked ||
+        !car.can_enable( here, machine, true ) ) {
+        return false;
+    }
+    const auto usable_tank = []( const vehicle_part &tank ) {
+        return !tank.removed && !tank.is_fake && tank.is_available() && tank.is_tank() &&
+               !tank.get_base().empty() && !tank.get_base().legacy_front().made_of( phase_id::SOLID );
+    };
+    const itype_id &water = car.fuel_left( here, itype_water, usable_tank ) >= water_needed ?
+                            itype_water : itype_water_clean;
+    if( car.fuel_left( here, water, usable_tank ) < water_needed ) {
+        if( machine.info().has_flag( VPFLAG_AUTOCLAVE ) ) {
+            add_msg( m_bad, _( "You need 8 charges of water in the tanks of the %s for the autoclave to run." ),
+                     car.name );
+        } else {
+            add_msg( m_bad, machine.info().has_flag( VPFLAG_WASHING_MACHINE ) ?
+                     _( "You need 24 charges of water in the tanks of the %s to fill the washing machine." ) :
+                     _( "You need 24 charges of water in the tanks of the %s to fill the dishwasher." ), car.name );
+        }
+        return false;
+    }
+    std::vector<item> used;
+    avatar &you = get_avatar();
+    if( !detergent.is_null() ) {
+        const auto load = car.get_items( machine );
+        if( load.empty() || std::any_of( load.begin(), load.end(), [&]( const item &object ) {
+            return !object.has_flag( json_flag_FILTHY ) ||
+                   ( machine.info().has_flag( VPFLAG_WASHING_MACHINE ) ? object.is_bionic() : object.is_soft() );
+        } ) ) {
+            return false;
+        }
+        const requirement_data cost( {}, {}, { { item_comp( detergent, 5 ) } } );
+        if( !realtime::consume_work_requirements( you, cost, used, itype_id::NULL_ID() ) ) {
+            add_msg( m_bad, machine.info().has_flag( VPFLAG_WASHING_MACHINE ) ?
+                     _( "You need 5 charges of a detergent for the washing machine." ) :
+                     _( "You need 5 charges of a detergent for the dishwasher." ) );
+            return false;
+        }
+    }
+    if( car.drain( here, water, water_needed, usable_tank ) != water_needed ) {
+        for( item &component : used ) {
+            you.i_add_or_drop( component );
+        }
+        you.invalidate_crafting_inventory();
+        return false;
+    }
+    for( item &object : car.get_items( machine ) ) {
+        object.set_age( 0_turns );
+    }
+    machine.enabled = true;
+    return true;
+}
+
 void vehicle::use_autoclave( map &here, int p )
 {
     vehicle_part &vp = parts[p];
@@ -1418,6 +1718,10 @@ void vehicle::use_autoclave( map &here, int p )
         add_msg( m_bad, _( "Only CBMs can be sterilized in an autoclave." ) );
     } else if( unpacked_items ) {
         add_msg( m_bad, _( "You should put your CBMs in autoclave pouches to keep them sterile." ) );
+    } else if( get_creature_tracker().continuous_projection() ) {
+        if( start_live_cleaner( here, *this, p, 8 ) ) {
+            add_msg( m_good, _( "You turn the autoclave on and it starts its cycle." ) );
+        }
     } else {
         vp.enabled = true;
         for( item &n : items ) {
@@ -1439,9 +1743,13 @@ void vehicle::use_washing_machine( map &here, int p )
 {
     vehicle_part &vp = parts[p];
     avatar &player_character = get_avatar();
+    const bool live = get_creature_tracker().continuous_projection();
+    if( live ) {
+        player_character.invalidate_crafting_inventory();
+    }
     // Get all the items that can be used as detergent
     const inventory &inv = player_character.crafting_inventory();
-    std::vector<const item *> detergents = inv.items_with( [inv]( const item & it ) {
+    std::vector<const item *> detergents = inv.items_with( [&inv]( const item & it ) {
         return it.has_flag( STATIC( flag_id( "DETERGENT" ) ) ) && inv.has_charges( it.typeId(), 5 );
     } );
 
@@ -1490,12 +1798,27 @@ void vehicle::use_washing_machine( map &here, int p )
                 detergent_selector.addentry( i, true, 0, item::nname( det_types[i] ) );
             }
             detergent_selector.addentry( UILIST_CANCEL, true, 0, _( "Cancel" ) );
+            veh_menu target( *this, detergent_selector.text );
+            target.watch_part( p );
+            realtime::scoped_menu_target guard( [&target] { return target.live_targets_valid(); } );
             detergent_selector.query();
+            if( !target.live_targets_valid() ) {
+                return;
+            }
             chosen_detergent = detergent_selector.ret;
         }
 
         // If the player exits the menu, don't do anything else
-        if( chosen_detergent == UILIST_CANCEL ) {
+        if( static_cast<size_t>( chosen_detergent ) >= det_types.size() ) {
+            return;
+        }
+        if( live ) {
+            // Reacquire by validated index. The old part and stack may have
+            // moved while the detergent selector was open.
+            if( start_live_cleaner( here, *this, p, 24, det_types[chosen_detergent] ) ) {
+                add_msg( m_good,
+                         _( "You pour some detergent into the washing machine, close its lid, and turn it on.  The washing machine is being filled from the water tanks." ) );
+            }
             return;
         }
 
@@ -1524,6 +1847,10 @@ void vehicle::use_dishwasher( map &here, int p )
 {
     vehicle_part &vp = parts[p];
     avatar &player_character = get_avatar();
+    const bool live = get_creature_tracker().continuous_projection();
+    if( live ) {
+        player_character.invalidate_crafting_inventory();
+    }
     bool detergent_is_enough = player_character.crafting_inventory().has_charges( itype_detergent, 5 );
     vehicle_stack items = get_items( vp );
     bool filthy_items = std::all_of( items.begin(), items.end(), []( const item & i ) {
@@ -1556,6 +1883,11 @@ void vehicle::use_dishwasher( map &here, int p )
                  _( "You need to remove all non-filthy items from the dishwasher to start the washing program." ) );
     } else if( soft_items ) {
         add_msg( m_bad, buffer );
+    } else if( live ) {
+        if( start_live_cleaner( here, *this, p, 24, itype_detergent ) ) {
+            add_msg( m_good,
+                     _( "You pour some detergent into the dishwasher, close its lid, and turn it on.  The dishwasher is being filled from the water tanks." ) );
+        }
     } else {
         vp.enabled = true;
         for( item &n : items ) {
@@ -1577,8 +1909,127 @@ void vehicle::use_dishwasher( map &here, int p )
     }
 }
 
-void vehicle::use_monster_capture( int part, map */*here*/, const tripoint_bub_ms &pos )
+static bool release_from_carrier( vehicle &car, int index, Character &who, map &here,
+                                  const tripoint_bub_ms &tile )
 {
+    if( !realtime::animal_destination_clear( here, tile ) ) {
+        return false;
+    }
+    auto &part = car.part( index );
+    item carrier = part.get_base();
+    const auto name = carrier.get_var( "contained_name" );
+    if( name.empty() || !carrier.release_monster( tile ) ) {
+        return false;
+    }
+    part.set_base( std::move( carrier ) );
+    part.remove_flag( vp_flag::animal_flag );
+    car.invalidate_mass();
+    who.invalidate_weight_carried_cache();
+    who.add_msg_if_player( _( "You release the %s." ), name );
+    return true;
+}
+
+static bool can_select_for_carrier( const Character &who, const monster &animal, const map &here )
+{
+    return !animal.is_hallucination() && !animal.mounted_player &&
+           !animal.has_effect( efftype_id( "ridden" ) ) && !animal.has_effect( effect_harnessed ) &&
+           realtime::within_interaction_reach( who, animal, here );
+}
+
+void veh_menu::add_carrier_targets( Character &who, map &here, int index )
+{
+    if( !watch_work_site( who, index ) || !veh.part( index ).info().has_flag( "CAPTURE_MONSTER_VEH" ) ) {
+        return;
+    }
+    const auto &carrier = veh.part( index ).get_base();
+    const auto origin = who.pos_bub( here );
+    const bool unloading = carrier.has_var( "contained_name" );
+    auto &tracker = get_creature_tracker();
+    std::vector<Creature *> occupants;
+    for( const auto &tile : here.points_in_radius( origin, 1, 0 ) ) {
+        const auto site = here.get_abs( tile );
+        const auto direction = direction_name( direction_from( origin, tile ) );
+        if( unloading ) {
+            if( realtime::animal_destination_clear( here, tile ) ) {
+                add( direction + " - " + here.name( tile ) ).skip_theft_check()
+                .on_submit( [this, index, &here, &who, site] {
+                    if( live_targets_valid() &&
+                        !release_from_carrier( veh, index, who, here, here.get_bub( site ) ) ) {
+                        who.add_msg_if_player( m_info, _( "You can't place the %s there!" ),
+                                               veh.part( index ).get_base().get_var( "contained_name" ) );
+                    }
+                } );
+            }
+            continue;
+        }
+        tracker.projected_occupants( site, occupants );
+        for( Creature *candidate : occupants ) {
+            monster *animal = candidate->as_monster();
+            if( !animal || !can_select_for_carrier( who, *animal, here ) ) {
+                continue;
+            }
+            const auto selected = tracker.shared_monster( *animal );
+            if( !selected ) {
+                continue;
+            }
+            add( direction + " - " + selected->get_name() ).skip_theft_check()
+            .on_submit( [this, index, &who, &here, site, selected, type = selected->type->id] {
+                if( !live_targets_valid() || !get_creature_tracker().shared_monster( *selected ) ||
+                    selected->pos_abs() != site || selected->type->id != type ||
+                    !can_select_for_carrier( who, *selected, here ) ) {
+                    who.add_msg_if_player( m_info, _( "No creature there." ) );
+                    return;
+                }
+                auto &part = veh.part( index );
+                item base = part.get_base();
+                iuse::capture_selected_monster( who, base, *selected );
+                if( base.has_var( "contained_name" ) ) {
+                    part.set_base( std::move( base ) );
+                    part.set_flag( vp_flag::animal_flag );
+                    veh.invalidate_mass();
+                }
+            } );
+        }
+    }
+}
+
+void vehicle::use_monster_capture( int part, map *here, const tripoint_bub_ms &pos )
+{
+    if( realtime::live_menu_active() ) {
+        Character &who = get_player_character();
+        if( !here || here != &reality_bubble() || part < 0 || part >= part_count() ||
+            parts[part].removed || parts[part].is_fake || !parts[part].is_available() ||
+            !parts[part].info().has_flag( "CAPTURE_MONSTER_VEH" ) || who.is_mounted() ) {
+            return;
+        }
+        if( !realtime::vehicle_stationary_for_work( *this ) ) {
+            add_msg( m_info, fp3d_ui::text( "Stop the vehicle first.", "请先停稳车辆。" ) );
+            return;
+        }
+        const item &base = parts[part].get_base();
+        const bool unloading = base.has_var( "contained_name" );
+        const auto name = base.get_var( "contained_name" );
+        veh_menu targets( *this, unloading ? string_format( _( "Place the %s where?" ), name ) :
+                          string_format( _( "Grab which creature to place in the %s?" ), base.tname() ) );
+        targets.add_carrier_targets( who, *here, part );
+        if( !targets.live_targets_valid() ) {
+            return;
+        }
+        // Like the native action, try the stall itself before asking for a tile.
+        if( unloading && release_from_carrier( *this, part, who, *here, bub_part_pos( *here, part ) ) ) {
+            return;
+        }
+        if( !targets.get_items_size() ) {
+            if( unloading ) {
+                who.add_msg_if_player( _( "There is no place to put the %s." ), name );
+            } else {
+                who.add_msg_if_player( _( "There is no creature nearby you can capture." ) );
+            }
+            return;
+        }
+        targets.query_adjacent( !unloading );
+        return;
+    }
     if( parts[part].is_broken() || parts[part].removed ) {
         return;
     }
@@ -1632,6 +2083,26 @@ static void place_carried_furniture( map &here, vehicle_part &part )
     }
 }
 
+static bool can_lift_furniture( const Character &you, const furn_str_id &picked_up_furn )
+{
+    const int lifting_str_available = you.get_lift_str() + you.get_lift_assist();
+
+    if( picked_up_furn->move_str_req < 0 ) {
+        add_msg( _( "That furniture can't be moved." ) );
+        return false;
+    } else if( picked_up_furn->move_str_req > lifting_str_available ) {
+        if( you.get_lift_assist() > 0 ) {
+            add_msg( string_format( _( "Even working together, you are unable to lift the %s." ),
+                                    picked_up_furn->name() ) );
+        } else {
+            add_msg( string_format( _( "You aren't able to lift the %s on your own." ),
+                                    picked_up_furn->name() ) );
+        }
+        return false;
+    }
+    return true;
+}
+
 static void pickup_furniture_for_carry( map &here, vehicle_part &part )
 {
     const std::function<bool( const tripoint_bub_ms & )> tile_with_furniture =
@@ -1650,24 +2121,58 @@ static void pickup_furniture_for_carry( map &here, vehicle_part &part )
 
     const furn_str_id picked_up_furn = here.furn( *selected_tile )->id;
 
-    const Character &you = get_player_character();
-    const int lifting_str_available = you.get_lift_str() + you.get_lift_assist();
-
-    if( picked_up_furn->move_str_req < 0 ) {
-        add_msg( _( "That furniture can't be moved." ) );
-        return;
-    } else if( picked_up_furn->move_str_req > lifting_str_available ) {
-        if( you.get_lift_assist() > 0 ) {
-            add_msg( string_format( _( "Even working together, you are unable to lift the %s." ),
-                                    picked_up_furn->name() ) );
-        } else {
-            add_msg( string_format( _( "You aren't able to lift the %s on your own." ),
-                                    picked_up_furn->name() ) );
-        }
+    if( !can_lift_furniture( get_player_character(), picked_up_furn ) ) {
         return;
     }
-
     part.load_furniture( here, *selected_tile );
+}
+
+void veh_menu::add_furniture_targets( Character &who, map &here, int index, bool unloading )
+{
+    if( !watch_work_site( who, index ) || !veh.part( index ).info().has_flag( "FURNITURE_TIEDOWN" ) ||
+        veh.part( index ).get_base().has_var( "tied_down_furniture" ) != unloading ) {
+        return;
+    }
+    if( !unloading ) {
+        part_checks.emplace_back( [&car = veh, index] {
+            return car.get_items( car.part( index ) ).empty() && !realtime::mount_blocker( car, index );
+        } );
+        if( !live_targets_valid() ) {
+            return;
+        }
+    }
+    const auto origin = who.pos_bub( here );
+    for( const auto &tile : here.points_in_radius( origin, 1, 0 ) ) {
+        if( unloading ? !realtime::furniture_destination_clear( here, tile ) :
+            !here.has_furn( tile ) || here.veh_at( tile ) ) {
+            continue;
+        }
+        const auto furniture = here.furn( tile )->id;
+        const auto terrain = here.ter( tile );
+        const auto label = unloading ? here.tername( tile ) : furniture->name();
+        add( direction_name( direction_from( origin, tile ) ) + " - " + label )
+        .skip_theft_check()
+        .on_submit( [this, &who, &here, index, unloading, furniture, terrain, site = here.get_abs( tile )] {
+            if( !live_targets_valid() ) {
+                return;
+            }
+            const auto at = here.get_bub( site );
+            if( !here.inbounds( at ) || here.ter( at ) != terrain || here.furn( at )->id != furniture ||
+                here.veh_at( at ) || ( unloading && !realtime::furniture_destination_clear( here, at ) ) ) {
+                add_msg( m_info, fp3d_ui::text( "The selected site has changed.", "所选位置已发生变化。" ) );
+                return;
+            }
+            if( unloading ) {
+                veh.part( index ).unload_furniture( here, at );
+            } else if( can_lift_furniture( who, furniture ) ) {
+                veh.part( index ).load_furniture( here, at );
+            } else {
+                return;
+            }
+            veh.invalidate_mass();
+            who.invalidate_crafting_inventory();
+        } );
+    }
 }
 
 void vehicle::use_tiedown_furniture( int part, map *here, const tripoint_bub_ms & )
@@ -1691,6 +2196,34 @@ void vehicle::use_tiedown_furniture( int part, map *here, const tripoint_bub_ms 
         return;
     }
 
+    if( realtime::live_menu_active() ) {
+        if( !realtime::vehicle_stationary_for_work( *this ) ) {
+            add_msg( m_info, fp3d_ui::text( "Stop the vehicle first.", "请先停稳车辆。" ) );
+            return;
+        }
+        if( !will_unload_furniture && realtime::mount_blocker( *this, part ) ) {
+            add_msg( m_info, fp3d_ui::text( "The cargo space is occupied.", "货舱已被占用。" ) );
+            return;
+        }
+        const furn_str_id stored( parts[part].get_base().get_var( "tied_down_furniture" ) );
+        if( will_unload_furniture && !stored.is_valid() ) {
+            add_msg( m_warning, fp3d_ui::text( "Unknown stored furniture %s.", "无法识别已装载的家具 %s。" ),
+                     stored.str() );
+            return;
+        }
+        veh_menu targets( *this, will_unload_furniture ?
+                          string_format( _( "Select where to place the %s." ), stored->name() ) :
+                          _( "Select a furniture to load into the vehicle." ) );
+        targets.add_furniture_targets( get_player_character(), *here, part, will_unload_furniture );
+        if( !targets.get_items_size() ) {
+            add_msg( will_unload_furniture ?
+                     _( "Can't put furniture there.  There is a vehicle or another furniture in the way." ) :
+                     _( "No adjacent furniture." ) );
+            return;
+        }
+        targets.query_adjacent( !will_unload_furniture );
+        return;
+    }
     if( will_unload_furniture ) {
         place_carried_furniture( *here, parts[part] );
     } else {
@@ -1698,6 +2231,95 @@ void vehicle::use_tiedown_furniture( int part, map *here, const tripoint_bub_ms 
     }
 
     invalidate_mass();
+}
+
+static void harness_animal( vehicle &car, map &here, int index, const tripoint_bub_ms &pos,
+                            monster &m, Character &who )
+{
+    const vpart_info &vpi = car.part( index ).info();
+    const std::string body = "HARNESS_" + m.type->bodytype;
+    if( m.friendly == 0 ) {
+        add_msg( m_info, _( "This creature is not friendly!" ) );
+        return;
+    } else if( !m.has_flag( mon_flag_PET_MOUNTABLE ) && !m.has_flag( mon_flag_PET_HARNESSABLE ) ) {
+        add_msg( m_info, _( "This creature cannot be harnessed." ) );
+        return;
+    } else if( !vpi.has_flag( body ) && !vpi.has_flag( "HARNESS_any" ) ) {
+        add_msg( m_info, _( "The harness is not adapted for this creature morphology." ) );
+        return;
+    }
+
+    m.add_effect( effect_harnessed, 1_turns, true );
+    m.setpos( here.get_abs( pos ) );
+    if( car.realtime_pose && realtime::live_menu_active() ) {
+        const auto center = realtime::mount_position( car, index );
+        const auto site = m.pos_abs();
+        if( std::floor( center.x ) == site.x() && std::floor( center.y ) == site.y() ) {
+            m.set_realtime_tile_position( center.x - site.x(), center.y - site.y() );
+        }
+    }
+    //~ %1$s: monster name, %2$s: vehicle name
+    add_msg( m_info, _( "You harness your %1$s to %2$s." ), m.get_name(), car.disp_name() );
+    if( m.has_effect( effect_tied ) ) {
+        add_msg( m_info, _( "You untie your %s." ), m.get_name() );
+        m.remove_effect( effect_tied );
+        if( m.tied_item ) {
+            who.i_add( *m.tied_item );
+            m.tied_item.reset();
+        }
+    }
+}
+
+static bool can_select_animal( const Character &who, const monster &animal, const map &here )
+{
+    return animal.friendly != 0 && !animal.mounted_player && !animal.has_effect( effect_harnessed ) &&
+           ( animal.has_flag( mon_flag_PET_MOUNTABLE ) || animal.has_flag( mon_flag_PET_HARNESSABLE ) ) &&
+           realtime::within_interaction_reach( who, animal, here );
+}
+
+void veh_menu::add_harness_targets( Character &who, map &here, int index )
+{
+    if( !watch_work_site( who, index ) || !veh.part( index ).info().has_flag( "ANIMAL_CTRL" ) ) {
+        return;
+    }
+    const auto site = veh.abs_part_pos( index );
+    part_checks.emplace_back( [&here, site] { return g->is_empty( &here, site ); } );
+    if( !live_targets_valid() ) {
+        return;
+    }
+    auto &tracker = get_creature_tracker();
+    std::vector<Creature *> occupants;
+    const auto origin = who.pos_bub( here );
+    for( const auto &tile : here.points_in_radius( origin, 1, 0 ) ) {
+        const auto source = here.get_abs( tile );
+        tracker.projected_occupants( source, occupants );
+        for( Creature *candidate : occupants ) {
+            monster *animal = candidate->as_monster();
+            if( !animal || !can_select_animal( who, *animal, here ) ) {
+                continue;
+            }
+            // Hold the identity, not the first occupant of the selected tile.
+            const auto selected = tracker.shared_monster( *animal );
+            if( !selected ) {
+                continue;
+            }
+            add( direction_name( direction_from( origin, tile ) ) + " - " + animal->get_name() )
+            .skip_theft_check()
+            .on_submit( [this, &who, &here, index, selected, source, site] {
+                if( !live_targets_valid() || selected->pos_abs() != source ||
+                    !get_creature_tracker().shared_monster( *selected ) ||
+                    !can_select_animal( who, *selected, here ) ) {
+                    add_msg( m_info, _( "No creature there." ) );
+                    return;
+                }
+                if( !realtime::harness_space_clear( veh, index, *selected ) ) {
+                    add_msg( m_info, _( "The harness is blocked." ) );
+                    return;
+                }
+                harness_animal( veh, here, index, here.get_bub( site ), *selected, who );
+            } );
+        }
+    }
 }
 
 void vehicle::use_harness( int part, map *here, const tripoint_bub_ms &pos )
@@ -1709,8 +2331,6 @@ void vehicle::use_harness( int part, map *here, const tripoint_bub_ms &pos )
     }
 
     const vehicle_part &vp = parts[part];
-    const vpart_info &vpi = vp.info();
-
     if( vp.is_unavailable() || vp.removed ) {
         debugmsg( "use_harness called on invalid part" );
         return;
@@ -1718,6 +2338,20 @@ void vehicle::use_harness( int part, map *here, const tripoint_bub_ms &pos )
     // TODO: Make 'is_empty' map aware.
     if( !g->is_empty( pos ) ) {
         add_msg( m_info, _( "The harness is blocked." ) );
+        return;
+    }
+    if( realtime::live_menu_active() ) {
+        if( !realtime::vehicle_stationary_for_work( *this ) ) {
+            add_msg( m_info, fp3d_ui::text( "Stop the vehicle first.", "请先停稳车辆。" ) );
+            return;
+        }
+        veh_menu targets( *this, _( "Where is the creature to harness?" ) );
+        targets.add_harness_targets( get_player_character(), *here, part );
+        if( !targets.get_items_size() ) {
+            add_msg( m_info, _( "There is no creature to harness nearby." ) );
+            return;
+        }
+        targets.query_adjacent( true );
         return;
     }
     // TODO: Make 'choose_adjacent_highlight' map aware so 'f' can be too.
@@ -1749,30 +2383,7 @@ void vehicle::use_harness( int part, map *here, const tripoint_bub_ms &pos )
         return;
     }
     monster &m = *mon_ptr;
-    std::string Harness_Bodytype = "HARNESS_" + m.type->bodytype;
-    if( m.friendly == 0 ) {
-        add_msg( m_info, _( "This creature is not friendly!" ) );
-        return;
-    } else if( !m.has_flag( mon_flag_PET_MOUNTABLE ) && !m.has_flag( mon_flag_PET_HARNESSABLE ) ) {
-        add_msg( m_info, _( "This creature cannot be harnessed." ) );
-        return;
-    } else if( !vpi.has_flag( Harness_Bodytype ) && !vpi.has_flag( "HARNESS_any" ) ) {
-        add_msg( m_info, _( "The harness is not adapted for this creature morphology." ) );
-        return;
-    }
-
-    m.add_effect( effect_harnessed, 1_turns, true );
-    m.setpos( here->get_abs( pos ) );
-    //~ %1$s: monster name, %2$s: vehicle name
-    add_msg( m_info, _( "You harness your %1$s to %2$s." ), m.get_name(), disp_name() );
-    if( m.has_effect( effect_tied ) ) {
-        add_msg( m_info, _( "You untie your %s." ), m.get_name() );
-        m.remove_effect( effect_tied );
-        if( m.tied_item ) {
-            get_player_character().i_add( *m.tied_item );
-            m.tied_item.reset();
-        }
-    }
+    harness_animal( *this, *here, part, pos, m, get_player_character() );
 }
 
 void vehicle::build_bike_rack_menu( map &here, veh_menu &menu, int part )
@@ -1804,8 +2415,7 @@ void vehicle::build_bike_rack_menu( map &here, veh_menu &menu, int part )
         .enable( !has_this_name_racked )
         .hotkey_auto()
         .skip_locked_check()
-        .on_submit( [this, rackable] {
-            bikerack_racking_activity_actor rack( *this, *rackable.veh, rackable.racks );
+        .on_submit( [rack = bikerack_racking_activity_actor( *this, *rackable.veh, rackable.racks )] {
             get_player_character().assign_activity( rack );
         } );
 
@@ -1817,8 +2427,8 @@ void vehicle::build_bike_rack_menu( map &here, veh_menu &menu, int part )
         menu.add( string_format( _( "Remove the %s from the rack" ), unrackable.name ) )
         .hotkey_auto()
         .skip_locked_check()
-        .on_submit( [this, unrackable] {
-            bikerack_unracking_activity_actor unrack( *this, unrackable.parts, unrackable.racks );
+        .on_submit( [unrack = bikerack_unracking_activity_actor( *this, unrackable.parts,
+                       unrackable.racks )] {
             get_player_character().assign_activity( unrack );
         } );
 
@@ -1930,11 +2540,16 @@ bool vehicle::use_vehicle_tool( vehicle &veh, map *here, const tripoint_bub_ms &
     if( tool.ammo_required() > avail_ammo_amount ) {
         return false;
     }
+    const bool realtime = get_creature_tracker().continuous_projection();
+    const auto original = realtime ? veh.get_safe_reference() : safe_reference<vehicle>();
     if( !no_invoke ) {
         // TODO: pass map or go abs
         get_player_character().invoke_item( &tool, vp_pos );
     }
 
+    if( realtime && !original ) {
+        return false;
+    }
     // HACK: Evil hack incoming
     player_activity &act = get_player_character().activity;
     if( act.id() == ACT_REPAIR_ITEM &&
@@ -1951,7 +2566,7 @@ bool vehicle::use_vehicle_tool( vehicle &veh, map *here, const tripoint_bub_ms &
     }
 
     //Hack for heat_activity_actor.
-    if( act.id() == ACT_HEATING ) {
+    if( act.id() == ACT_HEATING && !( realtime && act.get_str_value( 0 ) == "realtime_batch_heat" ) ) {
         act.coords.push_back( here->get_abs( vp_pos ) );
     }
 
@@ -1967,6 +2582,58 @@ bool vehicle::use_vehicle_tool( vehicle &veh, map *here, const tripoint_bub_ms &
     return true;
 }
 
+void veh_menu::purify_tank( Character &who, map &here, int station )
+{
+    if( !watch_work_site( who, station ) ) {
+        add_msg( m_info, _( "You can't do that right now." ) );
+        return;
+    }
+
+    // Keep indices behind part and contents guards. The world keeps running
+    // while the player chooses a tank and may rebuild the parts vector.
+    std::vector<int> tanks;
+    uilist selector;
+    selector.title = title;
+    for( int i = 0; i < veh.part_count(); ++i ) {
+        const vehicle_part &tank = veh.part( i );
+        if( !veh_utils::water_tank_available( tank, false ) ) {
+            continue;
+        }
+        watch_reservoir( i );
+        const int64_t cost = static_cast<int64_t>( tank.ammo_remaining() ) *
+                             itype_water_purifier->charges_to_use();
+        selector.addentry( static_cast<int>( tanks.size() ), true, MENU_AUTOASSIGN,
+                           string_format( fp3d_ui::text( "%s (%d, %d) / %d units / %lld kJ",
+                                          "%s（%d, %d） / %d 份 / %lld 千焦" ),
+                                          tank.name(), tank.mount.x(), tank.mount.y(), tank.ammo_remaining(), cost ) );
+        tanks.push_back( i );
+    }
+    if( tanks.empty() || !live_targets_valid() ) {
+        add_msg( m_info, _( "You can't do that right now." ) );
+        return;
+    }
+    int choice = 0;
+    if( tanks.size() > 1 ) {
+        realtime::scoped_menu_target guard( [this] { return live_targets_valid(); } );
+        selector.query();
+        choice = selector.ret;
+    }
+    if( choice < 0 || static_cast<size_t>( choice ) >= tanks.size() || !live_targets_valid() ) {
+        return;
+    }
+    const int index = tanks[choice];
+    const auto result = veh_utils::process_tank_water( here, veh, station, index );
+    if( result == veh_utils::water_result::purified ) {
+        add_msg( m_good, _( "You purify the contents of the %1$s's %2$s" ), veh.name,
+                 veh.part( index ).name() );
+    } else if( result == veh_utils::water_result::insufficient_power ) {
+        add_msg( m_bad, _( "Insufficient power to purify the contents of the %1$s's %2$s" ),
+                 veh.name, veh.part( index ).name() );
+    } else {
+        add_msg( m_info, _( "You can't do that right now." ) );
+    }
+}
+
 void vehicle::build_interact_menu( veh_menu &menu, map *here, const tripoint_bub_ms &p,
                                    bool with_pickup )
 {
@@ -1977,6 +2644,13 @@ void vehicle::build_interact_menu( veh_menu &menu, map *here, const tripoint_bub
     }
     const vpart_position vp = *ovp;
     const tripoint_bub_ms vppos = vp.pos_bub( *here );
+    if( realtime::live_menu_active() ) {
+        for( const int index : parts_at_relative( vp.mount_pos(), true, true ) ) {
+            if( !part( index ).is_fake && !part( index ).removed ) {
+                menu.watch_part( index );
+            }
+        }
+    }
 
     std::vector<vehicle_part *> vp_parts = get_parts_at( here, vppos, "", part_status_flag::working );
 
@@ -1992,10 +2666,13 @@ void vehicle::build_interact_menu( veh_menu &menu, map *here, const tripoint_bub
                                          ? has_parts( {"CTRL_ELECTRONIC", "REMOTE_CONTROL"} ).any()
                                          : has_part_here( "CTRL_ELECTRONIC" );
     const bool controls_here = has_part_here( "CONTROLS" );
-    const bool player_is_driving = get_player_character().controlling_vehicle;
-    const bool player_inside = here->veh_at( get_player_character().pos_abs() ) ?
-                               &here->veh_at( get_player_character().pos_abs() )->vehicle() == this :
-                               false;
+    const bool continuous = get_creature_tracker().continuous_projection();
+    const auto standing = here->veh_at( get_player_character().pos_abs() );
+    const bool player_inside = continuous && get_avatar().in_vehicle ?
+                               realtime::passenger_vehicle( *here, get_avatar() ) == this :
+                               standing && &standing->vehicle() == this;
+    const bool player_is_driving = get_player_character().controlling_vehicle &&
+                                   ( !continuous || ( get_avatar().in_vehicle && player_inside ) );
     bool power_linked = false;
     bool item_linked = false;
     bool tow_linked = false;
@@ -2033,15 +2710,27 @@ void vehicle::build_interact_menu( veh_menu &menu, map *here, const tripoint_bub
 
     if( is_locked && controls_here ) {
         if( player_inside ) {
+            const auto work_cost = []() {
+                return hotwire_car_activity_actor::work_cost( get_player_character() );
+            };
+            std::optional<hotwire_car_activity_actor> live_job;
+            if( get_creature_tracker().continuous_projection() ) {
+                const auto control = std::find_if( vp_parts.begin(), vp_parts.end(), []( const vehicle_part *p ) {
+                    return p->info().has_flag( "CONTROLS" );
+                } );
+                live_job.emplace( work_cost(), *this, index_of_part( *control ) );
+            }
             menu.add( _( "Hotwire" ) )
-            .enable( get_player_character().crafting_inventory().has_quality( qual_SCREW ) )
+            .enable( hotwire_car_activity_actor::has_tools( get_player_character() ) )
             .desc( _( "Attempt to hotwire the car using a screwdriver." ) )
             .skip_locked_check()
             .hotkey( "HOTWIRE" )
-            .on_submit( [this] {
-                ///\EFFECT_MECHANICS speeds up vehicle hotwiring
-                const float skill = std::max( 1.0f, get_player_character().get_skill_level( skill_mechanics ) );
-                const int moves = to_moves<int>( 6000_seconds / skill );
+            .on_submit( [this, live_job, work_cost] {
+                if( live_job ) {
+                    get_player_character().assign_activity( *live_job );
+                    return;
+                }
+                const int moves = work_cost();
                 const tripoint_abs_ms target = pos_abs() + coord_translate( parts[0].mount );
                 const hotwire_car_activity_actor hotwire_act( moves, target );
                 get_player_character().assign_activity( hotwire_act );
@@ -2078,7 +2767,9 @@ void vehicle::build_interact_menu( veh_menu &menu, map *here, const tripoint_bub
         } );
     } else {
         if( has_part( "ENGINE" ) ) {
-            if( ( controls_here && player_is_driving ) || ( remote && engine_on ) ) {
+            // A stalled live driver can retry ignition without leaving the seat.
+            if( ( controls_here && player_is_driving && ( !continuous || engine_on ) ) ||
+                ( remote && engine_on ) ) {
                 menu.add( _( "Stop driving" ) )
                 .hotkey( "TOGGLE_ENGINE" )
                 .skip_theft_check()
@@ -2095,11 +2786,16 @@ void vehicle::build_interact_menu( veh_menu &menu, map *here, const tripoint_bub
                     get_player_character().controlling_vehicle = false;
                     g->setremoteveh( nullptr );
                 } );
-            } else if( controls_here && has_engine_type_not( fuel_type_muscle, true ) ) {
+            } else if( controls_here && has_engine_type_not( fuel_type_muscle, !continuous || engine_on ) ) {
                 menu.add( engine_on ? _( "Turn off the engine" ) : _( "Turn on the engine" ) )
                 .hotkey( "TOGGLE_ENGINE" )
                 .skip_theft_check()
-                .on_submit( [this, here] {
+                .enable( !continuous || engine_on || !get_player_character().activity )
+                .on_submit( [this, here, mount = vp.mount_pos(), continuous, expected = engine_on] {
+                    if( continuous && ( expected != engine_on ||
+                                        ( !engine_on && get_player_character().activity ) ) ) {
+                        return;
+                    }
                     if( engine_on )
                     {
                         disable_smart_controller_if_needed();
@@ -2108,6 +2804,10 @@ void vehicle::build_interact_menu( veh_menu &menu, map *here, const tripoint_bub
                     } else
                     {
                         start_engines( *here, &get_player_character() );
+                        if( continuous ) {
+                            realtime::bind_engine_start( get_avatar(), *here, *this, realtime::ignition_source::panel,
+                                                         avail_part_with_feature( mount, "CONTROLS" ) );
+                        }
                     }
                 } );
             }
@@ -2118,7 +2818,10 @@ void vehicle::build_interact_menu( veh_menu &menu, map *here, const tripoint_bub
             .hotkey( "RELEASE_CONTROLS" )
             .skip_locked_check() // in case player somehow controls locked vehicle
             .skip_theft_check()
-            .on_submit( [] {
+            .on_submit( [this] {
+                if( get_creature_tracker().continuous_projection() ) {
+                    realtime::cancel_cruise( *this );
+                }
                 get_player_character().controlling_vehicle = false;
                 add_msg( _( "You let go of the controls." ) );
             } );
@@ -2136,11 +2839,18 @@ void vehicle::build_interact_menu( veh_menu &menu, map *here, const tripoint_bub
         if( controls_here && has_engine_or_fuel_controls ) {
             menu.add( _( "Control individual engines" ) )
             .hotkey( "CONTROL_ENGINES" )
-            .on_submit( [this, here] { control_engines( *here ); } );
+            .on_submit( [this, here, mount = vp.mount_pos(), continuous] {
+                if( continuous ) {
+                    live_engine_menu( *here, *this, avail_part_with_feature( mount, "CONTROLS" ) );
+                } else {
+                    control_engines( *here );
+                }
+            } );
         }
     }
 
     if( controls_here && has_part( "AUTOPILOT" ) && has_electronic_controls ) {
+        watch_autopilot( *this, menu );
         menu.add( _( "Control autopilot" ) )
         .hotkey( "CONTROL_AUTOPILOT" )
         .on_submit( [this, here] { toggle_autopilot( *here ); } );
@@ -2148,6 +2858,20 @@ void vehicle::build_interact_menu( veh_menu &menu, map *here, const tripoint_bub
 
     if( is_appliance() || vp.avail_part_with_feature( "CTRL_ELECTRONIC" ) ) {
         build_electronics_menu( *here, menu );
+        if( continuous && realtime::live_menu_active() ) {
+            // Each appliance grid can have several cabinets. Only offer the
+            // machine at this mount, even if another enabled one is nearer.
+            const auto arcade = vp.avail_part_with_feature( "ARCADE" );
+            if( arcade && arcade->part().enabled ) {
+                const auto cabinet = part_base( arcade->part_index() );
+                if( !veh_utils::arcade_site( get_player_character(), *here, cabinet ).empty() ) {
+                    menu.add( _( "Play arcade machine" ) )
+                    .enable( can_enable( *here, arcade->part() ) )
+                    .hotkey( "ARCADE" )
+                    .on_submit( [cabinet] { veh_utils::play_arcade( get_player_character(), cabinet ); } );
+                }
+            }
+        }
     }
 
     if( has_electronic_controls && has_part( "SMART_ENGINE_CONTROLLER" ) ) {
@@ -2373,13 +3097,16 @@ void vehicle::build_interact_menu( veh_menu &menu, map *here, const tripoint_bub
         } );
     }
 
-    if( vp.part_with_tool( *here, itype_water_faucet ) ) {
+    if( const auto faucet = vp.part_with_tool( *here, itype_water_faucet ) ) {
+        const bool live = continuous && realtime::live_menu_active();
+        const int station = static_cast<int>( faucet->part_index() );
         int vp_tank_idx = -1;
         item *water_item = nullptr;
         for( const int i : fuel_containers ) {
             vehicle_part &part = parts[i];
             if( part.ammo_current() == itype_water_clean &&
-                part.base.only_item().made_of( phase_id::LIQUID ) ) {
+                ( !live || ( part.is_available() && liquid_handler::realtime_source_tank( part, nullptr ) &&
+                             part.ammo_remaining() > 0 ) ) && part.base.only_item().made_of( phase_id::LIQUID ) ) {
                 vp_tank_idx = i;
                 water_item = &part.base.only_item();
                 break;
@@ -2387,10 +3114,18 @@ void vehicle::build_interact_menu( veh_menu &menu, map *here, const tripoint_bub
         }
 
         if( vp_tank_idx != -1 && water_item != nullptr ) {
+            menu.watch_reservoir( vp_tank_idx );
+            const bool accessible = !live || realtime::vehicle_stationary_for_work( *this );
             menu.add( _( "Fill a container with water" ) )
+            .enable( accessible )
             .hotkey( "FAUCET_FILL" )
             .skip_locked_check()
-            .on_submit( [this, vp_tank_idx] {
+            .on_submit( [this, vp_tank_idx, live, station] {
+                if( live )
+                {
+                    liquid_handler::fill_from_faucet( *this, vp_tank_idx, station );
+                    return;
+                }
                 item &vp_tank_item = parts[vp_tank_idx].base;
                 item &water = vp_tank_item.only_item();
                 liquid_dest_opt liquid_target;
@@ -2398,10 +3133,18 @@ void vehicle::build_interact_menu( veh_menu &menu, map *here, const tripoint_bub
             } );
 
             menu.add( _( "Have a drink" ) )
-            .enable( get_player_character().will_eat( *water_item ).success() )
+            .enable( accessible && get_player_character().will_eat( *water_item ).success() )
             .hotkey( "FAUCET_DRINK" )
             .skip_locked_check()
-            .on_submit( [this, vp_tank_idx] {
+            .on_submit( [this, here, vp_tank_idx, live, station] {
+                if( live )
+                {
+                    if( !liquid_handler::start_tank_drink( get_player_character(), *here, *this, vp_tank_idx, station ) )
+                    {
+                        add_msg( m_info, _( "You can't do that right now." ) );
+                    }
+                    return;
+                }
                 vehicle_part &vp_tank = parts[vp_tank_idx];
                 // this is not "proper" use of vehicle_cursor, but should be good enough for reducing
                 // charges and deleting the liquid on last charge drained, for more details see #61164
@@ -2413,12 +3156,27 @@ void vehicle::build_interact_menu( veh_menu &menu, map *here, const tripoint_bub
         }
     }
 
-    if( vp.part_with_tool( *here, itype_water_purifier ) ) {
+    if( const auto purifier = vp.part_with_tool( *here, itype_water_purifier ) ) {
+        const bool live = continuous && realtime::live_menu_active();
+        const int station = static_cast<int>( purifier->part_index() );
+        const auto has_water = []( const vehicle_part &tank ) {
+            return veh_utils::water_tank_available( tank, false );
+        };
+        const bool available = live ?
+                               realtime::vehicle_stationary_for_work( *this ) &&
+                               std::any_of( parts.begin(), parts.end(), has_water ) :
+                               fuel_left( *here, itype_water ) &&
+                               fuel_left( *here, itype_battery ) >= itype_water_purifier->charges_to_use();
         menu.add( _( "Purify water in vehicle tank" ) )
-        .enable( fuel_left( *here, itype_water ) &&
-                 fuel_left( *here, itype_battery ) >= itype_water_purifier->charges_to_use() )
+        .enable( available )
         .hotkey( "PURIFY_WATER" )
-        .on_submit( [this, here] {
+        .on_submit( [this, here, live, station] {
+            if( live )
+            {
+                veh_menu target( *this, _( "Purify water in vehicle tank" ) );
+                target.purify_tank( get_player_character(), *here, station );
+                return;
+            }
             const auto sel = []( const map &, const vehicle_part & pt )
             {
                 return pt.is_tank() && pt.ammo_current() == itype_water;
@@ -2478,10 +3236,18 @@ void vehicle::build_interact_menu( veh_menu &menu, map *here, const tripoint_bub
         .on_submit( [this, hn_idx, here, vppos] { use_harness( hn_idx, here, vppos ); } );
     }
 
-    if( vp.avail_part_with_feature( "PLANTER" ) ) {
+    if( const auto drill = vp.avail_part_with_feature( "PLANTER" ) ) {
         menu.add( _( "Reload seed drill with seeds" ) )
         .hotkey( "USE_PLANTER" )
-        .on_submit( [this, vppos, here] { reload_seeds( here, vppos ); } );
+        .enable( !realtime::live_menu_active() || realtime::vehicle_stationary_for_work( *this ) )
+        .on_submit( [this, vppos, here, index = drill->part_index()] {
+            if( realtime::live_menu_active() ) {
+                veh_menu target( *this, _( "Use which seed?" ) );
+                target.reload_planter( get_player_character(), *here, index );
+            } else {
+                reload_seeds( here, vppos );
+            }
+        } );
     }
 
     const std::optional<vpart_reference> vp_workbench = vp.avail_part_with_feature( "WORKBENCH" );
@@ -2497,7 +3263,7 @@ void vehicle::build_interact_menu( veh_menu &menu, map *here, const tripoint_bub
     }
 
     if( vp_toolstation && vp_toolstation->info().toolkit_info ) {
-        const size_t vp_idx = vp_toolstation->part_index();
+        const int vp_idx = vp_toolstation->part_index();
         const std::string vp_name = vp_toolstation->part().name( /* with_prefix = */ false );
 
         menu.add( string_format( _( "Attach a tool to %s" ), vp_name ) )
@@ -2511,14 +3277,28 @@ void vehicle::build_interact_menu( veh_menu &menu, map *here, const tripoint_bub
                 allowed_types.erase( pair.first.typeId() ); // one tool of each kind max
             }
 
-            item_location loc = game_menus::inv::veh_tool_attach( you, vp_name, allowed_types );
-
+            veh_menu station( *this, vp_name );
+            station.watch_part( vp_idx );
+            item_location loc;
+            {
+                realtime::scoped_menu_target guard( [&station] { return station.live_targets_valid(); } );
+                loc = game_menus::inv::veh_tool_attach( you, vp_name, allowed_types );
+            }
+            if( !station.live_targets_valid() ) {
+                return;
+            }
             if( !loc )
             {
                 you.add_msg_if_player( _( "Never mind." ) );
                 return;
             }
 
+            if( realtime::live_menu_active() ) {
+                if( !veh_utils::attach_tool( you, *this, vp_idx, loc ) ) {
+                    you.add_msg_if_player( m_info, _( "You can't do that right now." ) );
+                }
+                return;
+            }
             item &obj = *loc.get_item();
             you.add_msg_if_player( _( "You attach %s to %s." ), obj.tname(), vp_name );
 
@@ -2536,21 +3316,29 @@ void vehicle::build_interact_menu( veh_menu &menu, map *here, const tripoint_bub
         .on_submit( [this, vp_idx, vp_name] {
             veh_menu detach_menu( this, string_format( _( "Detach a tool from %s" ), vp_name ) );
 
-            vehicle_part &vp_tools = part( vp_idx );
-            for( item &i : get_tools( vp_tools ) )
+            detach_menu.watch_part( vp_idx );
+            for( item &i : get_tools( part( vp_idx ) ) )
             {
                 detach_menu.add( i.display_name() )
                 .skip_locked_check( true )
                 .skip_theft_check( true )
-                .on_submit( [this, &i, &vp_tools, vp_name]() {
+                .on_submit( [this, vp_idx, selected = i.get_safe_reference(), vp_name]() {
                     Character &you = get_player_character();
-                    std::vector<item> &tools = get_tools( vp_tools );
+                    if( realtime::live_menu_active() ) {
+                        if( !veh_utils::detach_tool( you, *this, vp_idx, selected ) ) {
+                            you.add_msg_if_player( m_info, _( "You can't do that right now." ) );
+                        }
+                        return;
+                    }
+                    std::vector<item> &tools = get_tools( part( vp_idx ) );
                     const auto it_to_remove = std::find_if( tools.begin(), tools.end(),
-                    [&i]( const item & it ) {
-                        return &it == &i;
+                    [&selected]( const item & it ) {
+                        return &it == selected.get();
                     } );
-                    get_player_character().add_msg_if_player( _( "You detach %s from %s." ),
-                            i.tname(), vp_name );
+                    if( it_to_remove == tools.end() ) {
+                        return;
+                    }
+                    you.add_msg_if_player( _( "You detach %s from %s." ), it_to_remove->tname(), vp_name );
                     you.add_or_drop_with_msg( *it_to_remove );
                     tools.erase( it_to_remove );
                     invalidate_mass();
@@ -2565,8 +3353,11 @@ void vehicle::build_interact_menu( veh_menu &menu, map *here, const tripoint_bub
     if( is_foldable() && !remote ) {
         menu.add( string_format( _( "Fold %s" ), name ) )
         .hotkey( "FOLD_VEHICLE" )
-        .on_submit( [this] {
-            vehicle_folding_activity_actor folding_act( *this );
+        .on_submit( [target = get_safe_reference()] {
+            if( !target ) {
+                return;
+            }
+            vehicle_folding_activity_actor folding_act( *target );
             get_avatar().assign_activity( folding_act );
         } );
     }

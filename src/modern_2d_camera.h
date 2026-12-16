@@ -3,9 +3,26 @@
 #define CATA_SRC_MODERN_2D_CAMERA_H
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include "point.h"
+
+// Fine, reversible wheel steps. The native renderer lays out and picks tiles
+// using the same integral scale, so the HUD is not resampled with the world.
+inline int modern_2d_zoom_step( int current, bool zoom_in )
+{
+    static constexpr std::array levels{
+        4, 5, 6, 7, 8, 9, 10, 11, 12, 14, 16, 18, 20, 22, 25, 28, 32, 36,
+        40, 45, 50, 56, 63, 71, 80, 90, 101, 113, 127, 143, 160, 180, 192
+    };
+    if( zoom_in ) {
+        const auto next = std::upper_bound( levels.begin(), levels.end(), current );
+        return next == levels.end() ? levels.back() : *next;
+    }
+    const auto next = std::lower_bound( levels.begin(), levels.end(), current );
+    return next == levels.begin() ? levels.front() : *( next - 1 );
+}
 
 class right_camera_drag
 {

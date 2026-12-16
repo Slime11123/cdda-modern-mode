@@ -1,4 +1,5 @@
 #include "computer_session.h"
+#include "fp3d_menu.h"
 
 #include <algorithm>
 #include <cmath>
@@ -1837,7 +1838,15 @@ bool computer_session::query_any( const std::string &text, Args &&... args )
 bool computer_session::query_any()
 {
     ui_manager::redraw();
-    inp_mngr.wait_for_any_key();
+    if( fp3d_menu::enabled() ) {
+        input_context next( "TERMINAL_CONTINUE" );
+        next.register_action( "ANY_INPUT" );
+        next.register_action( "CONFIRM" );
+        next.register_action( "QUIT" );
+        fp3d_menu::read( next, { { {}, win, {}, {} } } );
+    } else {
+        inp_mngr.wait_for_any_key();
+    }
     return true;
 }
 
@@ -1865,8 +1874,9 @@ computer_session::ynq computer_session::query_ynq( const std::string &text, Args
 
     do {
         ui_manager::redraw();
-        const std::string action = ctxt.handle_input();
-        if( allow_key( ctxt.get_raw_input() ) ) {
+        const std::string action = fp3d_menu::read( ctxt, { { {}, win, {}, {} } } );
+        const auto &event = ctxt.get_raw_input();
+        if( ( event.type == input_event_t::error && !event.text.empty() ) || allow_key( event ) ) {
             if( action == "YES" ) {
                 return ynq::yes;
             } else if( action == "NO" ) {

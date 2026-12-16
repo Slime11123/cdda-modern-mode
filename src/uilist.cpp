@@ -1,4 +1,5 @@
 #include "uilist.h"
+#include "realtime_modal_input.h"
 
 #include <cctype>
 #include <algorithm>
@@ -22,10 +23,12 @@
 #include "translations.h"
 #include "ui_manager.h"
 #include "cata_imgui.h"
+#include "title_menu_outline.h"
 #include "imgui/imgui.h"
 #include "imgui/imgui_internal.h"
 #if defined(TILES) && defined(ENABLE_FP3D)
 #include "fp3d_simple_ui.h"
+#include "fp3d_ui_language.h"
 #endif
 
 #if defined(__ANDROID__)
@@ -38,6 +41,13 @@
 #if defined(TILES) && !defined(__ANDROID__)
 #include "sdl_wrappers.h"
 #endif
+
+// Match cataimgui::window's convention: both dimensions are viewport fractions.
+static bool relative_size( const std::optional<cataimgui::bounds> &bounds )
+{
+    return bounds && bounds->w > 0.f && bounds->w <= 1.f &&
+           bounds->h > 0.f && bounds->h <= 1.f;
+}
 
 class uilist_impl : cataimgui::window
 {
@@ -80,6 +90,7 @@ class uilist_impl : cataimgui::window
             return fp3d_simple_ui::active() && !parent.callback && !parent.desired_bounds;
         }
         void draw_simple_list();
+        void draw_actions();
 #endif
 };
 
@@ -142,6 +153,9 @@ void uilist_impl::draw_controls()
         draw_simple_list();
         return;
     }
+    if( fp3d_simple_ui::active() ) {
+        draw_actions();
+    }
 #endif
 
     // An invisible table with three columns. Used to create a sidebar effect.
@@ -155,7 +169,12 @@ void uilist_impl::draw_controls()
                            ImGuiTableFlags_Hideable ) ) {
         ImGui::TableSetupColumn( "left", ImGuiTableColumnFlags_WidthFixed, parent.extra_space_left );
         ImGui::TableSetupColumn( "menu", ImGuiTableColumnFlags_WidthFixed, parent.calculated_menu_size.x );
-        ImGui::TableSetupColumn( "right", ImGuiTableColumnFlags_WidthFixed, parent.extra_space_right );
+        const bool relative = relative_size( parent.desired_bounds );
+        if( relative && parent.extra_space_right > 0.f ) {
+            ImGui::TableSetupColumn( "right", ImGuiTableColumnFlags_WidthStretch );
+        } else {
+            ImGui::TableSetupColumn( "right", ImGuiTableColumnFlags_WidthFixed, parent.extra_space_right );
+        }
 
         ImGui::TableSetColumnEnabled( 0, parent.extra_space_left < 1.0f ? false : true );
         ImGui::TableSetColumnEnabled( 2, parent.extra_space_right < 1.0f ? false : true );
@@ -163,9 +182,20 @@ void uilist_impl::draw_controls()
         ImGui::TableNextRow();
         ImGui::TableSetColumnIndex( 1 );
 
-        float entry_height = ImGui::GetTextLineHeightWithSpacing();
+        const bool title_popup = title_menu_outline::active() && !parent.callback;
+        const float entry_height = ImGui::GetTextLineHeightWithSpacing() + ( title_popup ? 8.f : 0.f );
         ImGuiStyle &style = ImGui::GetStyle();
-        if( ImGui::BeginChild( "scroll", parent.calculated_menu_size ) ) {
+        ImVec2 list_size = parent.calculated_menu_size;
+        if( relative && !parent.desc_enabled ) {
+            // Fill the remaining cell after the toolbar, including when the viewport changes.
+            list_size.y = 0.f;
+        }
+#if defined(TILES) && defined(ENABLE_FP3D)
+        else if( fp3d_simple_ui::active() ) {
+            list_size.y = std::max( entry_height, list_size.y - ImGui::GetFrameHeightWithSpacing() );
+        }
+#endif
+        if( ImGui::BeginChild( "scroll", list_size ) ) {
             if( ImGui::BeginTable( "menu items", 3, ImGuiTableFlags_SizingFixedFit ) ) {
                 ImGui::TableSetupColumn( "hotkey", ImGuiTableColumnFlags_WidthFixed,
                                          parent.calculated_hotkey_width );
@@ -198,7 +228,10 @@ void uilist_impl::draw_controls()
                         if( !entry.enabled ) {
                             flags |= ImGuiSelectableFlags_Disabled;
                         }
-                        if( ImGui::Selectable( "##s", is_selected, flags ) ) {
+                        const float hit_height = title_popup ?
+                                                 entry_height - 2.f * style.CellPadding.y : 0.f;
+                        if( title_menu_outline::selectable( "##s", is_selected, flags,
+                                                            ImVec2( 0, hit_height ) ) ) {
                             parent.fselected = i;
                             parent.selected = parent.previewing = parent.fentries[ parent.fselected ];
                             // We are going to return now that the user clicked on something, so scrolling seems
@@ -206,7 +239,11 @@ void uilist_impl::draw_controls()
                             // user spawn multiple items and it’s weird if the correct item isn’t scrolled into view
                             // the next time around.
                             parent.need_to_scroll = true;
-                            is_selected = parent.clicked = true;
+                            is_selected = true;
+                            parent.clicked = parent.allow_confirm;
+                            if( parent.callback ) {
+                                parent.callback->select( &parent );
+                            }
                         }
                         bool is_hovered = ImGui::IsItemHovered( ImGuiHoveredFlags_NoNavOverride );
                         bool mouse_moved = ImGui::GetCurrentContext()->HoveredId !=
@@ -226,7 +263,11 @@ void uilist_impl::draw_controls()
                         std::string &str1 = entry.txt;
                         std::string &str2 = entry.ctxt;
                         nc_color color = entry.enabled || entry.force_color ? entry.text_color : parent.disabled_color;
-                        if( is_selected || is_hovered ) {
+                        bool keep_colors = false;
+#if defined(TILES) && defined(ENABLE_FP3D)
+                        keep_colors = fp3d_simple_ui::active();
+#endif
+                        if( !keep_colors && ( is_selected || is_hovered ) ) {
                             str1 = entry._txt_nocolor();
                             str2 = entry._ctxt_nocolor();
                             color = parent.hilight_color;
@@ -261,7 +302,7 @@ void uilist_impl::draw_controls()
         std::string description;
         if( !parent.footer_text.empty() ) {
             description = parent.footer_text;
-        } else {
+        } else if( parent.previewing >= 0 && parent.previewing < static_cast<int>( parent.entries.size() ) ) {
             description = parent.entries[parent.previewing].desc;
         }
         cataimgui::draw_colored_text( description );
@@ -299,7 +340,7 @@ void uilist_impl::draw_simple_list()
                     const float width = ImGui::GetContentRegionAvail().x;
                     const auto flags = entry.enabled || parent.allow_disabled ?
                                        ImGuiSelectableFlags_None : ImGuiSelectableFlags_Disabled;
-                    if( ImGui::Selectable( "##choice", selected, flags, ImVec2( 0, row_height ) ) ) {
+                    if( title_menu_outline::selectable( "##choice", selected, flags, ImVec2( 0, row_height ) ) ) {
                         parent.fselected = i;
                         parent.selected = parent.previewing = parent.fentries[i];
                         parent.clicked = parent.allow_confirm;
@@ -309,9 +350,20 @@ void uilist_impl::draw_simple_list()
                         ImGui::SetScrollHereY();
                         parent.need_to_scroll = false;
                     }
-                    if( ImGui::IsItemHovered( ImGuiHoveredFlags_AllowWhenDisabled ) ) {
+                    constexpr auto hover_flags = ImGuiHoveredFlags_AllowWhenDisabled;
+                    if( ImGui::IsItemHovered( hover_flags ) ) {
                         parent.previewing = parent.fentries[i];
-                        ImGui::SetTooltip( "%s", remove_color_tags( entry.txt + " " + entry.ctxt ).c_str() );
+                        const std::string label = remove_color_tags( entry.txt );
+                        const std::string context = remove_color_tags( entry.ctxt );
+                        const float hotkey_width = entry.hotkey && *entry.hotkey != input_event() ?
+                                                   ImGui::CalcTextSize( entry.hotkey->short_description().c_str() ).x +
+                                                   ImGui::GetStyle().ItemSpacing.x : 0.f;
+                        const bool clipped = ImGui::CalcTextSize( label.c_str() ).x + hotkey_width >
+                                             width - 6.f || ImGui::CalcTextSize( context.c_str() ).x > width - 6.f;
+                        if( clipped && ImGui::IsItemHovered( hover_flags | ImGuiHoveredFlags_Stationary |
+                                ImGuiHoveredFlags_DelayNormal | ImGuiHoveredFlags_NoSharedDelay ) ) {
+                            ImGui::SetTooltip( "%s", ( label + " " + context ).c_str() );
+                        }
                     }
                     const ImVec2 next = ImGui::GetCursorScreenPos();
                     ImGui::PushClipRect( start, ImVec2( start.x + width, start.y + row_height ), true );
@@ -355,12 +407,40 @@ void uilist_impl::draw_simple_list()
         }
         ImGui::EndTable();
     }
-    if( parent.filtering ) {
-        action_button( "UILIST.FILTER", _( "Search" ) );
-        ImGui::SameLine();
-    }
+    draw_actions();
+}
+
+void uilist_impl::draw_actions()
+{
     if( parent.allow_cancel ) {
         action_button( "UILIST.QUIT", _( "Back" ) );
+    }
+    if( parent.filtering ) {
+        if( parent.allow_cancel ) {
+            ImGui::SameLine();
+        }
+        action_button( "UILIST.FILTER", _( "Search" ) );
+    }
+    if( parent.additional_actions.empty() ) {
+        return;
+    }
+    if( parent.allow_cancel || parent.filtering ) {
+        ImGui::SameLine();
+    }
+    if( ImGui::Button( fp3d_ui::text( "Actions", "操作" ) ) ) {
+        ImGui::OpenPopup( "list_actions" );
+    }
+    ImGui::SetNextWindowSizeConstraints( ImVec2( 0, 0 ), ImGui::GetMainViewport()->Size );
+    if( ImGui::BeginPopup( "list_actions" ) ) {
+        const input_context ctxt = parent.create_main_input_context();
+        for( const auto &entry : parent.additional_actions ) {
+            ImGui::PushID( entry.first.c_str() );
+            if( action_button( entry.first, ctxt.get_action_name( entry.first ) ) ) {
+                ImGui::CloseCurrentPopup();
+            }
+            ImGui::PopID();
+        }
+        ImGui::EndPopup();
     }
 }
 #endif
@@ -759,6 +839,8 @@ static ImVec2 calc_size( std::string_view line )
 void uilist::calc_data()
 {
     ImGuiStyle s = ImGui::GetStyle();
+    const bool title_popup = title_menu_outline::active() && !callback;
+    const float row_height = ImGui::GetTextLineHeightWithSpacing() + ( title_popup ? 8.f : 0.f );
 
     std::vector<int> autoassign;
     for( size_t i = 0; i < entries.size(); i++ ) {
@@ -831,11 +913,17 @@ void uilist::calc_data()
     float additional_height = title_size.y + text_size.y + desc_size.y + tabs_size.y +
                               2.0 * ( s.FramePadding.y + s.WindowBorderSize );
 
-    if( vmax * ImGui::GetTextLineHeightWithSpacing() + additional_height >
-        0.9 * ImGui::GetMainViewport()->Size.y ) {
-        vmax = floorf( ( 0.9 * ImGui::GetMainViewport()->Size.y - additional_height +
+    const float viewport_height = ImGui::GetMainViewport()->Size.y;
+    float max_avail_height = 0.9f * viewport_height;
+    if( relative_size( desired_bounds ) ) {
+        max_avail_height = desired_bounds->h * viewport_height;
+    } else if( desired_bounds && desired_bounds->h > 0.f ) {
+        max_avail_height = std::min( max_avail_height, desired_bounds->h );
+    }
+    if( vmax * row_height + additional_height > max_avail_height ) {
+        vmax = floorf( ( max_avail_height - additional_height +
                          ( s.FramePadding.y * 2.0 ) ) /
-                       ImGui::GetTextLineHeightWithSpacing() );
+                       row_height );
     }
 
     float padding = 2.0f * s.CellPadding.x;
@@ -851,16 +939,9 @@ void uilist::calc_data()
     calculated_menu_size.x += calculated_hotkey_width + padding;
     calculated_menu_size.x += calculated_label_width + padding;
     calculated_menu_size.x += calculated_secondary_width + padding;
-    float max_avail_height = 0.9 * ImGui::GetMainViewport()->Size.y;
-    if( desired_bounds.has_value() ) {
-        float desired_height = desired_bounds.value().h;
-        if( desired_height != -1 ) {
-            max_avail_height = std::min( max_avail_height, desired_height );
-        }
-    }
     calculated_menu_size.y = std::min(
                                  max_avail_height - additional_height + ( s.FramePadding.y * 2.0 ),
-                                 vmax * ImGui::GetTextLineHeightWithSpacing() + ( s.FramePadding.y * 2.0 ) );
+                                 vmax * row_height + ( s.FramePadding.y * 2.0 ) );
 
     extra_space_left = 0.0;
     extra_space_right = 0.0;
@@ -870,7 +951,8 @@ void uilist::calc_data()
     }
 
     float longest_line_width = std::max( { title_size.x, text_size.x,
-                                           calculated_menu_size.x, desc_size.x } );
+                                           calculated_menu_size.x, desc_size.x,
+                                           title_popup ? std::min( 390.f, ImGui::GetMainViewport()->Size.x * .8f ) : 0.f } );
     calculated_bounds.w = extra_space_left + extra_space_right + longest_line_width
                           + 2 * ( s.WindowPadding.x + s.WindowBorderSize );
     calculated_bounds.h = calculated_menu_size.y + additional_height;
@@ -1100,18 +1182,26 @@ shared_ptr_fast<uilist_impl> uilist::query( bool loop, int timeout,
     do {
         ui_manager::redraw();
 
-        ret_act = ctxt.handle_input( timeout );
-        if( ui->has_button_action() ) {
-            ret_act = ui->get_button_action();
+        const bool button = ui->has_button_action();
+        ret_act = button ? ui->get_button_action() : ctxt.handle_input( timeout );
+        if( allow_cancel && realtime::modal_input_interrupted() ) {
+            clicked = false;
+            ret_evt = input_event();
+            ret_act = "UILIST.QUIT";
+            ret = UILIST_CANCEL;
+            break;
         }
 #if defined(TILES) && defined(ENABLE_FP3D)
         if( fp3d_simple_ui::active() && allow_cancel && !ui->get_is_open() ) {
             ret_act = "UILIST.QUIT";
         }
 #endif
-        const input_event event = ctxt.get_raw_input();
+        input_event event = button ? input_event() : ctxt.get_raw_input();
+        if( button ) {
+            event.text = ret_act;
+        }
         ret_evt = event;
-        const auto iter = keymap.find( ret_evt );
+        const auto iter = button ? keymap.end() : keymap.find( ret_evt );
         recalc_start = false;
 
         if( scrollby( scroll_amount_from_action( ret_act ) ) ) {

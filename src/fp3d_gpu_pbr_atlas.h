@@ -6,7 +6,9 @@
 #include <array>
 #include <cmath>
 
+#include "cata_scope_helpers.h"
 #include "fp3d_materials.h"
+#include "fp3d_material_worker.h"
 
 namespace fp3d_gpu
 {
@@ -25,7 +27,7 @@ class auxiliary_readback
 
         bool prepare( const std::vector<unsigned> &slots ) {
             if( slots.empty() || slots.size() > fp3d_materials::auxiliary_read_limit ||
-                !pending_.empty() ) {
+                busy() ) {
                 return false;
             }
             if( !transfer_ ) {
@@ -59,26 +61,32 @@ class auxiliary_readback
             pending_ = slots;
         }
 
-        template<typename Consume>
-        void collect( SDL_GPUFence *fence, unsigned current_revision, const Consume &consume ) {
-            if( pending_.empty() || !fence || !SDL_QueryGPUFence( device_, fence ) ) {
+        // Called after live_world has retired the corresponding submission.
+        void collect_completed( bool background ) {
+            if( auto batch = worker_.take() ) {
+                fp3d_materials::publish_auxiliary( std::move( *batch ) );
+            }
+            if( pending_.empty() ) {
                 return;
             }
-            if( revision_ == current_revision ) {
+            if( revision_ == fp3d_materials::revision() ) {
                 const auto *pixels = static_cast<const Uint8 *>(
                                          SDL_MapGPUTransferBuffer( device_, transfer_, false ) );
                 if( pixels ) {
-                    for( size_t i = 0; i < pending_.size(); ++i ) {
-                        consume( revision_, pending_[i], pixels + i * tile_bytes );
-                    }
-                    SDL_UnmapGPUTransferBuffer( device_, transfer_ );
+                    const on_out_of_scope unmap( [&] { SDL_UnmapGPUTransferBuffer( device_, transfer_ ); } );
+                    fp3d_materials::process_auxiliary( revision_, pending_, pixels, background ? &worker_ : nullptr );
                 }
             }
             pending_.clear();
         }
 
+        bool busy() const {
+            return worker_.busy() || !pending_.empty();
+        }
+
     private:
-        static constexpr Uint32 tile_size = 64;
+        fp3d_materials::auxiliary_worker worker_;
+        static constexpr Uint32 tile_size = fp3d_materials::auxiliary_worker::edge;
         static constexpr Uint32 tile_bytes = tile_size * tile_size * 4;
         SDL_GPUDevice *device_;
         SDL_GPUTransferBuffer *transfer_ = nullptr;

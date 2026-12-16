@@ -79,14 +79,15 @@ class active_item_cache
         std::vector<item_reference> get();
 
         /**
-         * Returns the first size() / processing_speed() elements of each list, rounded up.
+         * The default retains the native batch size. Longer calendar intervals
+         * expand slow queues, never ticking an individual entry more than once.
          * Items returned are rotated to the back of their respective lists, otherwise only the
          * first n items will ever be processed.
          * Broken references encountered when collecting the items to be processed are removed from
          * the cache.
          * Relies on the fact that item::processing_speed() is a constant.
          */
-        std::vector<item_reference> get_for_processing();
+        std::vector<item_reference> get_for_processing( int calendar_seconds = 1 );
 
         /**
          * Returns the currently tracked list of special active items.

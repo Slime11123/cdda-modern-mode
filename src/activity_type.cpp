@@ -13,6 +13,7 @@
 #include "enums.h"
 #include "flexbuffer_json.h"
 #include "generic_factory.h"
+#include "realtime_cooperation.h"
 #include "sounds.h"
 #include "string_formatter.h"
 #include "translations.h"
@@ -20,6 +21,13 @@
 
 // activity_type functions
 static std::map< activity_id, activity_type > activity_type_all;
+static std::map<std::string, bool> assistance_rules;
+
+std::optional<bool> realtime::assistance_override( const std::string &id )
+{
+    const auto it = assistance_rules.find( id );
+    return it == assistance_rules.end() ? std::nullopt : std::optional<bool>( it->second );
+}
 
 /** @relates string_id */
 template<>
@@ -116,6 +124,9 @@ void activity_type::load( const JsonObject &jo )
     if( activity_type_all.count( result.id_ ) ) {
         debugmsg( "Redefinition of %s", result.id_.c_str() );
     } else {
+        if( jo.has_member( "multiplayer_assist" ) ) {
+            assistance_rules.emplace( result.id_.str(), jo.get_bool( "multiplayer_assist" ) );
+        }
         activity_type_all.emplace( result.id_, result );
     }
 }
@@ -176,6 +187,7 @@ bool activity_type::call_finish( player_activity *act, Character *you ) const
 void activity_type::reset()
 {
     activity_type_all.clear();
+    assistance_rules.clear();
 }
 
 std::string activity_type::stop_phrase() const

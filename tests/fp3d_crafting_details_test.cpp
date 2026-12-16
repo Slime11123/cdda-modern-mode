@@ -1,4 +1,5 @@
 #include "fp3d_crafting.h"
+#include <set>
 #if defined(TILES) && defined(ENABLE_FP3D)
 #include "avatar.h"
 #include "calendar.h"
@@ -57,6 +58,44 @@ TEST_CASE( "fp3d_recipe_details_match_native_time_skills_and_proficiencies_witho
     CHECK( get_map().ter( you.pos_bub() ) == terrain );
     CHECK( you.get_moves() == moves );
     CHECK( calendar::turn == time );
+    CHECK( rng_get_engine() == engine );
+}
+
+TEST_CASE( "modern crafting requirements preserve each alternative's exact item type",
+           "[fp3d][crafting][requirement_icons]" )
+{
+    clear_avatar();
+    clear_map();
+    clear_npcs();
+    set_time_to_day();
+    avatar &you = get_avatar();
+    const auto engine = rng_get_engine();
+    const auto turn = calendar::turn;
+    const recipe_id recipe( "drink_bloody_mary_blood" );
+    REQUIRE( recipe.is_valid() );
+    const auto details = fp3d_crafting::details_with_icons( recipe, you, 2 );
+    REQUIRE_FALSE( details.empty() );
+    size_t salt_rows = 0;
+    bool colored_salt_row = false;
+    for( const auto &row : details ) {
+        std::set<itype_id> types;
+        for( const auto &part : row.alternatives ) {
+            CHECK_FALSE( part.text.empty() );
+            if( !part.icon.is_null() ) {
+                CHECK( part.icon.is_valid() );
+                types.insert( part.icon );
+            }
+        }
+        if( types == std::set<itype_id>{ itype_id( "salt" ), itype_id( "seasoning_salt" ) } ) {
+            CHECK( row.alternatives.size() == 2 );
+            ++salt_rows;
+            colored_salt_row |= row.alternatives.front().text.find( "<color_" ) != std::string::npos;
+        }
+    }
+    CHECK( salt_rows == 2 ); // Both missing ingredients and all ingredients.
+    CHECK( colored_salt_row );
+    CHECK( fp3d_crafting::details_with_icons( recipe, you, 0 ).empty() );
+    CHECK( calendar::turn == turn );
     CHECK( rng_get_engine() == engine );
 }
 #endif

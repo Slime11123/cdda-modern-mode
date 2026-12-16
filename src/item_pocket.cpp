@@ -2171,6 +2171,10 @@ int item_pocket::fill_with( const item &contained, Character &guy, int amount,
         return 0;
     }
 
+    if( contained_item.realtime_item_id && contained_item.charges < contained.charges ) {
+        // As in item::split, only an intact stack can keep the original ID.
+        contained_item.realtime_item_id = 0;
+    }
     contained_item.handle_pickup_ownership( guy );
     ret_val<item *> result = insert_item( contained_item );
     if( !result.success() ) {

@@ -11,6 +11,7 @@
 #include "cata_catch.h"
 #include "catacharset.h"
 #include "cata_scope_helpers.h"
+#include "creature_tracker.h"
 #include "debug.h"
 #include "display.h"
 #include "item.h"
@@ -54,6 +55,158 @@ TEST_CASE( "fp3d_activity_hud_uses_native_moves_and_unknown_wait_duration", "[fp
     CHECK_FALSE( conditional->progress );
     CHECK( conditional->remaining.empty() );
 }
+
+TEST_CASE( "fp3d_realtime_hud_preserves_concurrent_warnings", "[fp3d][status_meters]" )
+{
+    clear_map();
+    clear_avatar();
+    avatar &you = get_avatar();
+    auto &tracker = get_creature_tracker();
+    const bool previous = tracker.continuous_projection();
+    const efftype_id bleed( "bleed" );
+    restore_on_out_of_scope restore_oxygen( you.oxygen );
+    on_out_of_scope cleanup( [&] {
+        you.remove_effect( bleed );
+        you.set_underwater( false );
+        tracker.set_continuous_projection( previous );
+    } );
+    tracker.set_continuous_projection( true );
+    you.set_underwater( true );
+    you.oxygen = 0;
+    you.add_effect( bleed, 5_minutes, body_part_arm_l.id() );
+    const auto hud = fp3d_hud::capture( you );
+    REQUIRE( hud.warnings.size() == 2 );
+    CHECK( hud.warnings.front().find( "0%" ) != std::string::npos );
+    CHECK( fp3d_hud::warning_rows( hud, 80 ).size() == 1 );
+    const auto narrow = fp3d_hud::warning_rows( hud, 8 );
+    REQUIRE( narrow.size() == 2 );
+    CHECK( utf8_width( narrow.front() ) <= 8 );
+    CHECK( utf8_width( narrow.back() ) <= 8 );
+    you.set_underwater( false );
+    CHECK( fp3d_hud::capture( you ).warnings.size() == 1 );
+    tracker.set_continuous_projection( false );
+    CHECK( fp3d_hud::capture( you ).warnings.empty() );
+}
+
+TEST_CASE( "fp3d_sleep_hud_respects_the_authority_and_narcosis", "[fp3d][activity_hud]" )
+{
+    clear_avatar();
+    avatar &you = get_avatar();
+    auto &tracker = get_creature_tracker();
+    const bool previous = tracker.continuous_projection();
+    const efftype_id narcosis( "narcosis" );
+    on_out_of_scope cleanup( [&] {
+        you.remove_effect( narcosis );
+        you.remove_effect( efftype_id( "sleep" ) );
+        tracker.set_continuous_projection( previous );
+        fp3d_hud::set_realtime_activity_time( std::nullopt );
+    } );
+    tracker.set_continuous_projection( true );
+    you.fall_asleep( 1_hours );
+    fp3d_hud::set_realtime_activity_time( std::nullopt, 1 );
+    const auto normal = fp3d_hud::activity_status( you, get_map() );
+    REQUIRE( normal );
+    CHECK( normal->can_cancel );
+    fp3d_hud::set_realtime_activity_time( std::nullopt, 8 );
+    const auto fast = fp3d_hud::activity_status( you, get_map() );
+    REQUIRE( fast );
+    CHECK( fast->title == normal->title + " ×8" );
+    you.add_effect( narcosis, 1_hours );
+    const auto forced = fp3d_hud::activity_status( you, get_map() );
+    REQUIRE( forced );
+    CHECK_FALSE( forced->can_cancel );
+    tracker.set_continuous_projection( false );
+    const auto classic = fp3d_hud::activity_status( you, get_map() );
+    REQUIRE( classic );
+    CHECK( classic->title == normal->title );
+    CHECK_FALSE( classic->can_cancel );
+}
+
+TEST_CASE( "fp3d_realtime_hud_tracks_staged_activity_progress", "[fp3d][activity_hud]" )
+{
+    clear_avatar();
+    avatar &you = get_avatar();
+    auto &tracker = get_creature_tracker();
+    const bool previous = tracker.continuous_projection();
+    on_out_of_scope cleanup( [&] {
+        you.activity = player_activity();
+        you.remove_effect( efftype_id( "sleep" ) );
+        tracker.set_continuous_projection( previous );
+    } );
+    tracker.set_continuous_projection( true );
+    const std::string id = GENERATE( "ACT_ATM", "ACT_BASH", "ACT_CBM_SURGERY", "ACT_GENERIC_EOC",
+                                     "ACT_OPERATION" );
+    const bool operation = id == "ACT_CBM_SURGERY" || id == "ACT_OPERATION";
+    on_out_of_scope reset_timer( [] { fp3d_hud::set_realtime_activity_time( std::nullopt ); } );
+    if( operation ) {
+        you.add_effect( efftype_id( "sleep" ), 1_minutes );
+        fp3d_hud::set_realtime_activity_time( std::chrono::milliseconds( 1500 ), 8 );
+    }
+    const bool manual = id == "ACT_ATM" || id == "ACT_BASH";
+    you.activity = player_activity( activity_id( id ), 1000 );
+    if( manual ) {
+        you.activity.str_values.push_back( id == "ACT_ATM" ? "realtime_atm" : "realtime_bash" );
+    }
+    you.activity.moves_left = 750;
+    const auto view = fp3d_hud::activity_status( you, get_map() );
+    REQUIRE( view );
+    REQUIRE( view->progress );
+    CHECK( *view->progress == Approx( .25f ) );
+    CHECK( view->can_cancel == manual );
+    if( operation ) {
+        CHECK( view->sleeping );
+        CHECK( view->remaining.find( "1.5" ) != std::string::npos );
+    }
+}
+
+TEST_CASE( "fp3d_nearby_volume_is_realtime_only", "[fp3d][status_meters]" )
+{
+    clear_avatar();
+    avatar &you = get_avatar();
+    auto &tracker = get_creature_tracker();
+    const bool previous = tracker.continuous_projection();
+    restore_on_out_of_scope restore_volume( you.volume );
+    on_out_of_scope restore_mode( [&] {
+        tracker.set_continuous_projection( previous );
+    } );
+    tracker.set_continuous_projection( true );
+    you.volume = 37;
+    const auto live = fp3d_hud::capture( you );
+    CHECK( live.nearby_sound.find( "37" ) != std::string::npos );
+    CHECK( live.status_entries.size() == 5 );
+    tracker.set_continuous_projection( false );
+    CHECK( fp3d_hud::capture( you ).nearby_sound.empty() );
+}
+
+TEST_CASE( "fp3d_status_hud_shows_five_live_meters", "[fp3d][status_meters]" )
+{
+    clear_avatar();
+    avatar &you = get_avatar();
+    you.set_stamina( you.get_stamina_max() );
+    you.set_pain( 0 );
+    you.set_hunger( 0 );
+    you.set_thirst( 0 );
+    const auto full = fp3d_hud::capture( you );
+    REQUIRE( full.status_entries.size() == 5 );
+    CHECK_FALSE( full.movement_mode.empty() );
+    CHECK( full.status_entries[0].fill == Approx( 1.f ) );
+    CHECK( full.status_entries[1].fill == Approx( 0.f ) );
+    CHECK( full.status_entries[2].fill == Approx( 1.f ) );
+    CHECK( full.status_entries[3].fill == Approx( 1.f ) );
+    CHECK( full.status_entries[4].fill > 0.f );
+
+    you.set_stamina( you.get_stamina_max() / 2 );
+    you.set_pain( 50 );
+    you.set_hunger( 150 );
+    you.set_thirst( 260 );
+    const auto changed = fp3d_hud::capture( you );
+    REQUIRE( changed.status_entries.size() == 5 );
+    CHECK( changed.status_entries[0].fill < full.status_entries[0].fill );
+    CHECK( changed.status_entries[1].fill > full.status_entries[1].fill );
+    CHECK( changed.status_entries[2].fill == Approx( .5f ) );
+    CHECK( changed.status_entries[3].fill < full.status_entries[3].fill );
+}
+
 
 TEST_CASE( "fp3d_hud_log_uses_available_rows_and_preserves_long_messages", "[fp3d][hud]" )
 {
@@ -209,6 +362,9 @@ TEST_CASE( "fp3d_hud_describes_the_visible_creature_under_the_pointer", "[fp3d][
 
 TEST_CASE( "fp3d_reticle_on_a_monster_describes_that_monster", "[fp3d][hud][integration]" )
 {
+    // At 80% the horizontal ray passes above the sprite. Sweep the
+    // full-height target with the native-size presentation setting.
+    override_option full_height( "FP3D_MONSTER_SCALE", "100" );
     clear_avatar();
     clear_map();
     set_time_to_day();
@@ -237,6 +393,13 @@ TEST_CASE( "fp3d_reticle_on_a_monster_describes_that_monster", "[fp3d][hud][inte
         } );
         CHECK( named );
     }
+    override_option compact( "FP3D_MONSTER_SCALE", "80" );
+    const auto smaller = fp3d_snapshot::capture( you, here );
+    const auto above = fp3d_targeting::ray( smaller, 0, 0 );
+    CHECK_FALSE( ( above && above->id == "mon_zombie" ) );
+    const auto center = fp3d_targeting::ray( smaller, 0, 30 );
+    REQUIRE( center );
+    CHECK( center->id == "mon_zombie" );
 }
 
 TEST_CASE( "fp3d_hud_names_the_monster_even_when_the_pick_landed_on_its_tile",
@@ -349,7 +512,7 @@ TEST_CASE( "fp3d_displays_follow_native_character_information", "[fp3d][hud]" )
     you.add_effect( efftype_id( "got_checked" ), 1_hours );
     const auto checked = fp3d_hud::capture( you );
     const auto pain = std::find_if( checked.status_entries.begin(), checked.status_entries.end(),
-    []( const auto &entry ) { return entry.label == "疼痛"; } );
+    []( const auto &entry ) { return entry.label == fp3d_ui::text( "Pain", "疼痛" ); } );
     REQUIRE( pain != checked.status_entries.end() );
     CHECK( pain->value == display::pain_text_color( you ).first );
     CHECK( pain->value.find( "35" ) != std::string::npos );

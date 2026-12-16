@@ -7,6 +7,7 @@
 #include <unordered_map>
 #include <utility>
 
+#include "avatar.h"
 #include "bodypart.h"
 #include "calendar.h"
 #include "character.h"
@@ -1338,7 +1339,7 @@ bool trapfunc::temple_flood( const tripoint_bub_ms &p, Creature *c, item * )
     }
     // Monsters and npcs are completely ignored here, should they?
     if( c->is_avatar() ) {
-        add_msg( m_warning, _( "You step on a loose tile, and water starts to flood the room!" ) );
+        c->add_msg_if_player( m_warning, _( "You step on a loose tile, and water starts to flood the room!" ) );
         tripoint_bub_ms tmp = p;
         int &i = tmp.x();
         int &j = tmp.y();
@@ -1350,7 +1351,8 @@ bool trapfunc::temple_flood( const tripoint_bub_ms &p, Creature *c, item * )
                 }
             }
         }
-        get_timed_events().add( timed_event_type::TEMPLE_FLOOD, calendar::turn + 3_turns );
+        get_timed_events().add( timed_event_type::TEMPLE_FLOOD, calendar::turn + 3_turns, -1,
+                                here.get_abs( p ) );
         return true;
     }
     return false;

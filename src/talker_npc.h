@@ -10,6 +10,8 @@
 #include "talker_character.h"
 #include "type_id.h"
 
+class avatar;
+
 /*
  */
 class talker_npc_const : public const_talker_cloner<talker_npc_const, talker_character_const>
@@ -121,6 +123,7 @@ class talker_npc : virtual public talker_npc_const,
         void set_npc_value( int value ) override;
         void set_npc_anger( int anger ) override;
         std::vector<std::string> get_topics( bool radio_contact ) const override;
+        std::vector<std::string> get_topics_for( avatar &player_character, bool radio_contact ) const;
         bool will_talk_to_u( const Character &you, bool force ) const override;
 
     private:

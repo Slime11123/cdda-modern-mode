@@ -6,6 +6,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -17,6 +18,7 @@
 #include "city.h"
 #include "coordinates.h"
 #include "creature.h"
+#include "creature_tracker.h"
 #include "debug.h"
 #include "effect_on_condition.h"
 #include "enums.h"
@@ -40,6 +42,9 @@
 #include "regional_settings.h"
 #include "ret_val.h"
 #include "rng.h"
+#include "realtime_regions.h"
+#include "realtime_weather.h"
+#include "cata_scope_helpers.h"
 #include "sounds.h"
 #include "string_formatter.h"
 #include "translations.h"
@@ -98,9 +103,8 @@ weather_type_id get_bad_weather()
  * Causes glare effect to player's eyes if they are not wearing applicable eye protection.
  * @param intensity Level of sun brightness
  */
-void glare( const weather_type_id &w )
+static void apply_glare( const weather_type_id &w, Character &player_character )
 {
-    Character &player_character = get_player_character();//todo npcs, also
     //General prerequisites for glare
     if( g->is_sheltered( player_character.pos_bub() ) ||
         player_character.in_sleep_state() ||
@@ -319,15 +323,22 @@ double trap::funnel_turns_per_charge( double rain_depth_mm_per_hour ) const
 /**
  * Main routine for filling funnels from weather effects.
  */
-static void fill_funnels( int rain_depth_mm_per_hour, const trap &tr )
+static void fill_funnels( map &here, int rain_depth_mm_per_hour, const trap &tr, int turns )
 {
     const double turns_per_charge = tr.funnel_turns_per_charge( rain_depth_mm_per_hour );
-    map &here = get_map();
     // Give each funnel on the map a chance to collect the rain.
     const std::vector<tripoint_bub_ms> &funnel_locs = here.trap_locations( tr.loadid );
     for( const tripoint_bub_ms &loc : funnel_locs ) {
+        if( realtime::is_guest_region( here ) &&
+            !realtime::owns_submap( here, project_to<coords::sm>( here.get_abs( loc ) ) ) ) {
+            continue;
+        }
         units::volume maxcontains = 0_ml;
-        if( one_in( turns_per_charge ) ) {
+        // Batch independent rain rolls without scanning the map for every calendar second.
+        const int chance = std::max( 1, static_cast<int>( turns_per_charge ) );
+        const int charges = turns == 1 ? static_cast<int>( one_in( chance ) ) :
+                            std::binomial_distribution<int>( turns, 1.0 / chance )( rng_get_engine() );
+        if( charges > 0 ) {
             // FIXME:
             //add_msg("%d mm/h %d tps %.4f: fill",int(calendar::turn),rain_depth_mm_per_hour,turns_per_charge);
             // This funnel has collected some rain! Put the rain in the largest
@@ -342,7 +353,7 @@ static void fill_funnels( int rain_depth_mm_per_hour, const trap &tr )
             }
 
             if( container != items.end() ) {
-                container->add_rain_to_container( 1 );
+                container->add_rain_to_container( charges );
                 container->set_age( 0_turns );
             }
         }
@@ -353,10 +364,10 @@ static void fill_funnels( int rain_depth_mm_per_hour, const trap &tr )
  * Fill funnels and makeshift funnels from weather effects.
  * @see fill_funnels
  */
-static void fill_water_collectors( int mmPerHour )
+static void fill_water_collectors( map &here, int mmPerHour, int turns )
 {
     for( const trap * const &e : trap::get_funnels() ) {
-        fill_funnels( mmPerHour, *e );
+        fill_funnels( here, mmPerHour, *e, turns );
     }
 }
 
@@ -372,7 +383,7 @@ static void fill_water_collectors( int mmPerHour )
  * @see map::decay_fields_and_scent
  * @see player::drench
  */
-void wet_character( Character &target, int amount )
+static void wet_character_tick( Character &target, int amount, bool due )
 {
     item_location weapon = target.get_wielded_item();
     if( amount <= 0 || target.has_trait( trait_FEATHERS ) ||
@@ -381,7 +392,7 @@ void wet_character( Character &target, int amount )
         return;
     }
     // Coarse correction to get us back to previously intended soaking rate.
-    if( !calendar::once_every( 6_seconds ) ) {
+    if( !due ) {
         return;
     }
     std::map<bodypart_id, std::vector<const item *>> clothing_map;
@@ -404,6 +415,11 @@ void wet_character( Character &target, int amount )
     }
 
     target.drench( amount, drenched_parts, false );
+}
+
+void wet_character( Character &target, int amount )
+{
+    wet_character_tick( target, amount, calendar::once_every( 6_seconds ) );
 }
 
 void weather_sound( const translation &sound_message, const std::string &sound_effect )
@@ -440,13 +456,18 @@ double precip_mm_per_hour( precip_class const p )
         0;
 }
 
-void handle_weather_effects( const weather_type_id &w )
+void glare( const weather_type_id &w )
 {
-    //Possible TODO, make npc/monsters affected
-    map &here = get_map();
-    Character &target = get_player_character();
+    apply_glare( w, get_player_character() );
+}
+
+static void apply_weather_effects( const weather_type_id &w, map &here, Character *target,
+                                   int turns, int wet_ticks )
+{
     if( w->rains && w->precip != precip_class::none ) {
-        fill_water_collectors( precip_mm_per_hour( w->precip ) );
+        if( turns > 0 ) {
+            fill_water_collectors( here, precip_mm_per_hour( w->precip ), turns );
+        }
         int wetness = 0;
         time_duration decay_time = 60_turns;
         if( w->precip == precip_class::very_light ) {
@@ -459,14 +480,56 @@ void handle_weather_effects( const weather_type_id &w )
             decay_time = 45_turns;
             wetness = 60;
         }
-        here.decay_fields_and_scent( decay_time );
+        if( turns > 0 ) {
+            here.decay_fields_and_scent( decay_time );
+        }
         // Coarse correction to get us back to previously intended soaking rate.
-        if( calendar::once_every( 6_seconds ) && is_creature_outside( target ) ) {
-            wet_character( target, wetness );
+        if( target && wet_ticks > 0 && is_creature_outside( *target ) ) {
+            for( int i = 0; i < wet_ticks; ++i ) {
+                wet_character_tick( *target, wetness, true );
+            }
         }
     }
-    glare( w );
+    if( target ) {
+        apply_glare( w, *target );
+    }
+}
+
+void realtime::region_rain( map &area, int turns )
+{
+    if( turns > 0 && area.get_abs_sub().z() >= 0 ) {
+        apply_weather_effects( get_weather().weather_id, area, nullptr, turns, 0 );
+    }
+}
+
+void realtime::player_exposure( Character &body, const time_point &previous )
+{
+    if( body.posz() >= 0 && !body.is_underwater() && previous < calendar::turn ) {
+        apply_weather_effects( get_weather().weather_id, get_map(), &body, 0,
+                               calendar::periods_crossed( previous, calendar::turn, 6_seconds ) );
+    }
+}
+
+void handle_weather_effects( const weather_type_id &w )
+{
+    apply_weather_effects( w, get_map(), &get_player_character(), 1,
+                           calendar::once_every( 6_seconds ) ? 1 : 0 );
     get_weather().lightning_active = false;
+}
+
+void handle_realtime_weather( weather_manager &weather, map &here, Character &target,
+                              const time_point &previous )
+{
+    Character *exposed = target.is_dead_state() ? nullptr : &target;
+    if( here.get_abs_sub().z() < 0 || ( exposed && exposed->is_underwater() ) ||
+        previous >= calendar::turn ) {
+        return;
+    }
+    // Fields and scent advance once per action second. Rain uses elapsed calendar time.
+    apply_weather_effects( weather.weather_id, here, exposed,
+                           to_turns<int>( calendar::turn - previous ),
+                           calendar::periods_crossed( previous, calendar::turn, 6_seconds ) );
+    weather.lightning_active = false;
 }
 
 static std::string to_string( const weekdays &d )
@@ -898,6 +961,40 @@ const weather_generator &weather_manager::get_cur_weather_gen() const
     return settings.weather;
 }
 
+void realtime::sample_weather( map &area, weather_manager &local, const weather_manager &primary )
+{
+    const auto center = area.get_abs_sub() + point( area.getmapsize() / 2, area.getmapsize() / 2 );
+    const auto position = project_to<coords::ms>( center );
+    local.clear_temp_cache();
+    local.nextweather = primary.nextweather;
+    local.forced_temperature = primary.forced_temperature;
+    local.weather_override = primary.weather_override;
+    local.wind_direction_override = primary.wind_direction_override;
+    local.windspeed_override = primary.windspeed_override;
+    local.lightning_active = false;
+    if( reality_bubble().inbounds( position ) ) {
+        *local.weather_precise = *primary.weather_precise;
+        local.weather_id = primary.weather_id;
+        local.temperature = primary.temperature;
+        local.winddirection = primary.winddirection;
+        local.windspeed = primary.windspeed;
+        return;
+    }
+    // Generating another view must not change the host's wind or random stream.
+    restore_on_out_of_scope restore_wind( weather_generator::current_winddir );
+    restore_on_out_of_scope restore_engine( rng_get_engine() );
+    const auto &gen = overmap_buffer.get( project_to<coords::om>( center.xy() ) ).get_settings().weather;
+    w_point &point_weather = *local.weather_precise;
+    point_weather = gen.get_weather( position, calendar::turn, g->get_seed() );
+    local.temperature = point_weather.temperature;
+    local.winddirection = primary.wind_direction_override.value_or( point_weather.winddirection );
+    local.windspeed = primary.windspeed_override.value_or( point_weather.windpower );
+    const auto eternal = get_option<std::string>( "ETERNAL_WEATHER" );
+    local.weather_id = eternal != "normal" ? weather_type_id( eternal ) :
+                       primary.weather_override != WEATHER_NULL ? primary.weather_override :
+                       gen.get_weather_conditions( point_weather );
+}
+
 void weather_manager::update_weather()
 {
     Character &player_character = get_player_character();
@@ -918,6 +1015,11 @@ void weather_manager::update_weather()
 
         sfx::do_ambient();
         temperature = w.temperature;
+        // Weather can change several simulation ticks before the next body
+        // update. Local readings must already use this new sample.
+        if( get_creature_tracker().continuous_projection() ) {
+            clear_temp_cache();
+        }
         winddirection = wind_direction_override ? *wind_direction_override : w.winddirection;
         windspeed = windspeed_override ? *windspeed_override : w.windpower;
         lightning_active = false;
@@ -931,7 +1033,10 @@ void weather_manager::update_weather()
                                                 string_format( _( "The weather changed to %s!" ), weather_id->name ) );
         }
 
-        if( weather_id != old_weather && player_character.has_activity( ACT_WAIT_WEATHER ) ) {
+        // The live authority compares the selected weather with the current
+        // one, including on load. Reassigning here would backlog the wait.
+        if( weather_id != old_weather && player_character.has_activity( ACT_WAIT_WEATHER ) &&
+            !get_creature_tracker().continuous_projection() ) {
             player_character.assign_activity( ACT_WAIT_WEATHER, 0, 0 );
         }
 

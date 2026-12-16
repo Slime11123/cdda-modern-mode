@@ -716,7 +716,10 @@ class known_magic
 
         void learn_spell( const std::string &sp, Character &guy, bool force = false );
         void learn_spell( const spell_id &sp, Character &guy, bool force = false );
-        void learn_spell( const spell_type *sp, Character &guy, bool force = false );
+        // Live lessons ask before payment. An empty result means the player declined.
+        std::optional<std::string> confirm_spell_class( const spell_type &sp, Character &guy ) const;
+        void learn_spell( const spell_type *sp, Character &guy, bool force = false,
+                          const std::string *confirmed_class = nullptr );
         void forget_spell( const std::string &sp );
         void forget_spell( const spell_id &sp );
         void set_spell_level( const spell_id &, int, const Character * );

@@ -6,12 +6,14 @@
 #include <string>
 #include <string_view>
 #include <array>
+#include <cstdint>
 #include <optional>
 #include <utility>
 #include <unordered_set>
 #include <vector>
 
 #include "coordinates.h"
+#include "type_id.h"
 #include "cuboid_rectangle.h"
 #include "calendar.h"
 #include "map_scale_constants.h"
@@ -91,7 +93,7 @@ inline bool broken_window_glass( const std::string &id )
     return id == "t_window_frame" || id == "t_vitrified_window_frame";
 }
 std::string closed_door_id( const std::string &id );
-fp3d_furniture::part swing_door_part( fp3d_furniture::part part, float inward );
+fp3d_furniture::part swing_door_part( fp3d_furniture::part part, float inward, bool right_hinge = false );
 std::vector<fp3d_furniture::part> fence_parts( const std::array<bool, 4> &neighbours,
         bool posts_only = false );
 // True when adjacent segments belong to one continuous real-world railing.
@@ -112,7 +114,7 @@ inline const char *guardrail_ground( const std::string &id )
     return nullptr;
 }
 std::vector<fp3d_furniture::part> glass_barrier_parts( bool railing,
-        const std::array<bool, 4> &neighbours, bool covered = false );
+        const std::array<bool, 4> &neighbours, bool covered = false, bool broken = false );
 // Chain-link fence gates use a dedicated open steel-frame model, including the
 // locked, closed and swung-open native states. Orientation is derived only
 // from already-visible neighbours, not hidden map data.
@@ -239,6 +241,14 @@ struct sprite {
     float elevation = 0;
     int field_intensity = 0;
     bool field_emissive = false;
+    int walk_actor = -1;     // Stable character ID for optional presentation animation.
+    bool walk_eligible = false;
+    // Confirmed horizontal offset relative to the native tile centre.
+    std::optional<std::array<float, 2>> realtime_offset = std::nullopt;
+    float zombie_playback_rate = 1.f;
+    std::optional<unsigned> monster_sprite_roll = std::nullopt;
+    std::uint64_t creature_entity_id = 0;
+    std::uint64_t passenger_vehicle_id = 0;
 };
 
 // Copied from native *active* emitters while capturing the visible world.
@@ -250,6 +260,8 @@ struct emitted_light {
     float intensity = 0.0f; // CDDA's native emission magnitude
     float elevation = 1.2f; // metres above owning tile
     std::string source;       // QA provenance; no gameplay changes
+    std::optional<std::array<float, 2>> realtime_offset = std::nullopt;
+    std::uint64_t vehicle_id = 0;
 };
 
 struct landscape_patch {
@@ -295,6 +307,9 @@ struct scene_snapshot {
     std::optional<cutaway_room> pointer_room;
     unsigned render_generation = 0; // Assigned when publishing owned render data.
     unsigned geometry_generation = 0; // Retained only while owned cells are identical.
+    // Ordered coordinates and spatial hints (water, exterior and vegetation).
+    // Overhead visibility alone may change without invalidating this layout.
+    unsigned terrain_layout_generation = 0;
     season_type season = SPRING;
     fp3d_sky::state sky;
     fp3d_weather::state weather;
@@ -314,6 +329,9 @@ struct scene_snapshot {
     // Live camera cuts are draw masks. Keep the complete geometry for instant restoration.
     bool camera_cutaway = false;
     std::vector<landscape_patch> landscape;
+    // Row-major source IDs shared by both legacy distance rings. Upper
+    // storeys are sampled separately so edits cannot leave stale heights.
+    std::vector<oter_id> landscape_sources;
     std::vector<sprite> sprites;
     // Only native-visible, active/powered sources; never remembered lamp IDs.
     std::vector<emitted_light> lights;
@@ -322,6 +340,7 @@ struct scene_snapshot {
     // Native BOARDABLE mount position of the current avatar, if actually
     // onboard. The compositor must never derive this from rounded precalc.
     std::optional<fp3d_camera::rider_pose> rider;
+    std::uint64_t rider_vehicle_id = 0;
     unsigned enumerated_vehicles = 0;
     unsigned visible_vehicle_parts = 0;
     std::optional<sprite> held_item;
@@ -331,8 +350,21 @@ struct scene_snapshot {
     bool player_darkness = false;
     float player_night_vision = 0.f;
     bool player_crouching = false;
+    std::array<float, 2> player_offset{};
     bool player_underwater = false;
     std::optional<float> submerged_eye_height;
+    fp3d_camera::offset player_eye() const {
+        fp3d_camera::offset player{ player_offset[0], player_offset[1] };
+        if( rider ) {
+            player.x = static_cast<float>( rider->world_x - origin.x() );
+            player.y = static_cast<float>( rider->world_y - origin.y() );
+            player.height = rider->eye + ( rider->storey - origin.z() ) * fp3d_camera::floor_height;
+        } else if( player_crouching ) {
+            player.height -= .43f;
+        }
+        player.height = submerged_eye_height.value_or( player.height );
+        return player;
+    }
     std::optional<float> swim_head_height;
     int min_z = 0;
     int max_z = 0;
@@ -404,7 +436,10 @@ scene_snapshot capture( avatar &you, const map &here,
 scene_snapshot capture_camera( avatar &you, const map &here,
                                int above = render_above, int below = render_below,
                                bool cut_overhead = false );
-// Same live queries; an unchanged geometry allocation may be moved from previous.
+// On the game thread, fill a retained local camera frame when legacy terrain
+// is re-enabled. Returns true if new patches need material preparation.
+bool ensure_legacy_landscape( scene_snapshot &scene );
+// Consumes reusable geometry, vehicle part, landscape and matching room storage from previous.
 // pointer_room selects the bounded room on the current viewed storey. The legacy
 // reveal flag is reserved for native curtain peeks; it is never a drag-wide cut.
 scene_snapshot capture_camera_reusing( avatar &you, const map &here, scene_snapshot *previous,

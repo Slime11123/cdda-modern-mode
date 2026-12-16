@@ -553,7 +553,7 @@ int melee_actor::do_grab( monster &z, Creature *target, bodypart_id bp_id ) cons
 
             if( foe != nullptr ) {
                 if( foe->in_vehicle ) {
-                    here.unboard_vehicle( target_pos );
+                    here.unboard_passenger( *foe, target_pos );
                 }
 
                 if( foe->is_avatar() && ( pt.x() < HALF_MAPSIZE_X || pt.y() < HALF_MAPSIZE_Y ||
@@ -659,7 +659,7 @@ int melee_actor::do_grab( monster &z, Creature *target, bodypart_id bp_id ) cons
                 }
                 if( foe != nullptr ) {
                     if( foe->in_vehicle ) {
-                        here.unboard_vehicle( target_pos );
+                        here.unboard_passenger( *foe, target_pos );
                     }
                     foe->setpos( here, zpt );
                     target_pos = zpt;

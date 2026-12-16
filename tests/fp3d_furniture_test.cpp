@@ -5,10 +5,14 @@
 #include "avatar.h"
 #include "calendar.h"
 #include "cata_catch.h"
+#include "cata_scope_helpers.h"
+#include "fp3d_model_profile.h"
 #include "construction.h"
 #include "fp3d_construction.h"
+#include "fp3d_camera.h"
 #include "fp3d_interaction.h"
 #include "fp3d_snapshot.h"
+#include "fp3d_peer_scene.h"
 #include "game.h"
 #include "item.h"
 #include "map.h"
@@ -116,7 +120,10 @@ TEST_CASE( "fp3d_furniture_capture_items_and_revalidation_follow_native_visibili
         REQUIRE( image != with_item.sprites.end() );
         CHECK( image->elevation ==
                Approx( fp3d_furniture::item_surface( tile->furniture->shape ) ) );
-        const auto object = fp3d_targeting::ray( with_item, 0, 30 );
+        // Bed items lie flat. Aim at the center of the surface one tile north.
+        const float pitch = tile->furniture->shape == fp3d_furniture::kind::bed ?
+                            std::atan( fp3d_camera::eye_height - image->elevation ) * 180.f / 3.14159265f : 30.f;
+        const auto object = fp3d_targeting::ray( with_item, 0, pitch );
         REQUIRE( object );
         CHECK( object->type == fp3d_targeting::kind::item );
         CHECK( object->id == "rock" );
@@ -168,14 +175,129 @@ TEST_CASE( "fp3d_furniture_parts_fit_their_tiles_and_display_surfaces", "[fp3d][
                      elevation > part.bottom && elevation < part.top : elevation == part.top );
         } ) );
     }
-    CHECK_FALSE( fp3d_furniture::describe( "f_counter_gate_c" ) );
-    CHECK_FALSE( fp3d_furniture::describe( "f_counter_gate_o" ) );
+    // Both states have their own panel. Only the closed state spans the opening.
+    for( const std::string id : { "f_counter_gate_c", "f_counter_gate_o" } ) {
+        const auto gate = fp3d_furniture::describe( id );
+        REQUIRE( gate );
+        CHECK( gate->shape == fp3d_furniture::kind::udp_gate );
+        const auto &panel = fp3d_models::object_parts( gate->shape, gate->id );
+        REQUIRE_FALSE( panel.empty() );
+        const bool crosses = std::any_of( panel.begin(), panel.end(), []( const auto &p ) {
+            return std::abs( p.x ) < p.width * .5f;
+        } );
+        CHECK( crosses == ( id == "f_counter_gate_c" ) );
+    }
     CHECK( fp3d_furniture::parts( fp3d_furniture::kind::mini_fridge ).front().top <
            fp3d_furniture::parts( fp3d_furniture::kind::fridge ).front().top );
     const auto freezer = fp3d_furniture::describe( "f_glass_fridge" );
     REQUIRE( freezer );
     CHECK( freezer->shape == fp3d_furniture::kind::chest_freezer );
     CHECK( fp3d_furniture::parts( freezer->shape ).back().top == Approx( 1 ) );
+}
+
+TEST_CASE( "fp3d_model_profiles_isolate_native_geometry", "[fp3d][furniture][model_profile]" )
+{
+    using namespace fp3d_models;
+    using fp3d_furniture::kind;
+    const auto save = current();
+    on_out_of_scope restore( [save] { active.store( save ); } );
+    active.store( identify( "UNDEAD_PEOPLE_BASE" ) );
+    const auto *original = &parts( kind::table );
+    const auto *pot = &parts( kind::gap_pot );
+    const auto *castle = &parts( kind::udp_sand_castle );
+    CHECK( undead() );
+    active.store( identify( "UltimateCataclysm" ) );
+    const auto *common = &parts( kind::table );
+    const auto *sand = &parts( kind::udp_sand_castle );
+    CHECK( common != original );
+    CHECK( sand != castle );
+    for( const auto *id : { "UltimateCataclysm", "Alternative Ultica", "Chibi_Ultica" } ) {
+        active.store( identify( id ) );
+        CAPTURE( id );
+        CHECK( family() );
+        CHECK_FALSE( undead() );
+        CHECK( &parts( kind::table ) == common );
+        CHECK( &parts( kind::gap_pot ) != pot );
+        CHECK( ( &parts( kind::udp_sand_castle ) == sand ) == ( current() != pack::chibi ) );
+        REQUIRE( parts( kind::gap_pot ).size() >= 3 );
+        REQUIRE( parts( kind::planter ).size() >= 2 );
+        CHECK( parts( kind::gap_pot )[2].top > parts( kind::gap_pot )[0].bottom );
+        CHECK( parts( kind::planter )[1].top == fp3d_furniture::item_surface( kind::planter ) );
+        CHECK_FALSE( fp3d_furniture::describe( "f_fungal_clump" ) );
+        CHECK( fp3d_snapshot::vegetation_height( "f_fungal_clump" ) > 0.f );
+        for( int index = 0; index <= static_cast<int>( kind::prop_fresnel ); ++index ) {
+            CAPTURE( index );
+            const auto &geometry = parts( static_cast<kind>( index ) );
+            REQUIRE_FALSE( geometry.empty() );
+            for( const auto &p : geometry ) {
+                CHECK( p.width > 0.f );
+                CHECK( p.depth > 0.f );
+                CHECK( p.top > p.bottom );
+            }
+        }
+    }
+    active.store( identify( "retrodays" ) );
+    CHECK_FALSE( family() );
+    CHECK( &parts( kind::table ) != original );
+    active.store( identify( "UNDEAD_PEOPLE_BASE" ) );
+    CHECK( &parts( kind::table ) == original );
+}
+
+TEST_CASE( "fp3d_native_furniture_supports_items_and_panel_art", "[fp3d][furniture][model_profile]" )
+{
+    using namespace fp3d_furniture;
+    using namespace fp3d_models;
+    const auto save = current();
+    on_out_of_scope restore( [save] { active.store( save ); } );
+    for( const auto profile : { pack::ultica, pack::altica, pack::chibi } ) {
+        active.store( profile );
+        for( const auto k : { kind::udp_mattress, kind::locker, kind::dresser, kind::udp_shower,
+                              kind::chair, kind::armchair, kind::sofa, kind::prop_cushion,
+                              kind::washer, kind::dishwasher, kind::oven, kind::vending_machine,
+                              kind::piano, kind::udp_arcade, kind::planter } ) {
+            CAPTURE( static_cast<int>( k ) );
+            const auto &model = parts( k );
+            const float y = item_surface( k );
+            CHECK( std::any_of( model.begin(), model.end(), [y, k]( const part &p ) {
+                return p.width >= .35f && p.depth >= .2f &&
+                       ( shows_contents( k ) ? p.bottom < y && p.top > y && p.top - y <= .011f :
+                         std::abs( p.top - y ) < .001f );
+            } ) );
+        }
+        const auto &shower = parts( kind::udp_shower );
+        REQUIRE( shower.size() > 5 );
+        CHECK( shower[5].top > 2.f );
+        CHECK( std::count_if( shower.begin(), shower.end(), []( const part &p ) { return p.glass; } ) == 2 );
+        CHECK( parts( kind::udp_mattress ).front().bottom == 0.f );
+        CHECK_FALSE( bed_segment_part( kind::udp_mattress, 1, 1 ) );
+        CHECK_FALSE( bed_segment_part( kind::udp_mattress, 2, 4 ) );
+        for( const auto k : { kind::washer, kind::dishwasher, kind::oven } ) {
+            const auto &body = parts( k );
+            REQUIRE( body.size() >= 4 );
+            CHECK( body[2].z > body[0].z );
+            CHECK( body[3].bottom >= body[2].top );
+        }
+        const auto &arcade = parts( kind::udp_arcade );
+        REQUIRE( arcade.size() >= 5 );
+        CHECK( arcade[1].bottom > arcade[3].top );
+        CHECK( arcade[2].bottom > arcade[1].top );
+        CHECK( parts( kind::piano )[1].top < .85f );
+        CHECK( parts( kind::vending_machine )[1].bottom > parts( kind::vending_machine )[3].top );
+        for( const auto *id : { "f_bunkbed", "f_bunkbed_down", "f_triple_bunkbed",
+                                "f_sink_gravity", "f_gas_oven_microwave_combo" } ) {
+            CAPTURE( id );
+            const auto model = describe( id );
+            REQUIRE( model );
+            const auto &assembly = object_parts( model->shape, id );
+            CHECK( assembly.size() > parts( model->shape ).size() );
+            CHECK_FALSE( connects_as_bed( *model ) );
+            CHECK( std::any_of( assembly.begin(), assembly.end(), []( const part &p ) {
+                return p.top > 1.6f;
+            } ) );
+        }
+        CHECK( &object_parts( kind::bed, "f_bunkbed" ) == &object_parts( kind::bed, "f_bunkbed_down" ) );
+        CHECK( object_parts( kind::bed, "f_triple_bunkbed" ).size() > object_parts( kind::bed, "f_bunkbed" ).size() );
+    }
 }
 
 TEST_CASE( "fp3d_purifier_glass_covers_three_filter_housings", "[fp3d][furniture]" )

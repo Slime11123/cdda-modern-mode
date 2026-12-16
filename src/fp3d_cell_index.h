@@ -38,14 +38,17 @@ class fp3d_cell_index
             return ( z * height + y ) * width + x;
         }
 
-        template<typename Position>
-        bool fill_dense( size_t count, const Position &position ) {
+        template<typename Position, typename Stop>
+        bool fill_dense( size_t count, const Position &position, const Stop &stop ) {
             if( ++generation == 0 ) {
                 std::fill( dense.begin(), dense.end(), uint64_t{0} );
                 ++generation;
             }
             const uint64_t stamp = uint64_t( generation ) << 32;
             for( size_t i = 0; i < count; ++i ) {
+                if( i % 512 == 0 && stop() ) {
+                    return false;
+                }
                 const size_t slot = dense_slot( position( i ) );
                 if( slot == dense.size() ) {
                     return false;
@@ -68,25 +71,28 @@ class fp3d_cell_index
         }
 
     private:
-        template<typename Position>
-        void rebuild_impl( size_t count, const Position &position ) {
+        template<typename Position, typename Stop>
+        bool rebuild_impl( size_t count, const Position &position, const Stop &stop ) {
             bound_tiles = nullptr;
             if( count == 0 ) {
                 clear();
-                return;
+                return true;
             }
             constexpr size_t capacity = 2 * 1024 * 1024;
             const size_t limit = std::min( capacity, std::max( size_t( 1024 ),
                                           std::min( count, capacity / 8 ) * 8 ) );
             const bool indexes_fit = count <= std::numeric_limits<uint32_t>::max();
-            if( indexes_fit && !dense.empty() && dense.size() <= limit && fill_dense( count, position ) ) {
-                return;
+            if( indexes_fit && !dense.empty() && dense.size() <= limit && fill_dense( count, position, stop ) ) {
+                return true;
             }
             clear();
             int xmin = position( 0 ).x(), xmax = xmin;
             int ymin = position( 0 ).y(), ymax = ymin;
             int zmin = position( 0 ).z(), zmax = zmin;
             for( size_t i = 0; i < count; ++i ) {
+                if( i % 512 == 0 && stop() ) {
+                    return false;
+                }
                 const auto &p = position( i );
                 xmin = std::min( xmin, p.x() );
                 xmax = std::max( xmax, p.x() );
@@ -103,6 +109,9 @@ class fp3d_cell_index
                 return padded_w <= limit && padded_h <= limit / padded_w &&
                        d <= limit / ( padded_w * padded_h );
             };
+            if( stop() ) {
+                return false;
+            }
             if( indexes_fit && fits( w, h ) ) {
                 // Keep room for a map-window shift without clearing or refitting the grid.
                 constexpr int padding = 16;
@@ -117,28 +126,41 @@ class fp3d_cell_index
                 height = h + 2 * margin;
                 depth = d;
                 dense.assign( width * height * depth, uint64_t{0} );
-                fill_dense( count, position );
+                return fill_dense( count, position, stop );
             } else {
                 sparse.reserve( count );
                 for( size_t i = 0; i < count; ++i ) {
+                    if( i % 512 == 0 && stop() ) {
+                        return false;
+                    }
                     sparse.emplace( position( i ), i );
                 }
             }
+            return true;
         }
 
     public:
         void rebuild( const std::vector<fp3d_snapshot::cell> &tiles ) {
             rebuild_impl( tiles.size(), [&]( size_t i ) -> const tripoint_abs_ms & {
                 return tiles[i].position;
-            } );
+            }, [] { return false; } );
             bind( tiles );
         }
 
         // This phase uses copied coordinates and never retains live pointers.
-        void rebuild_positions( const std::vector<tripoint_abs_ms> &positions ) {
-            rebuild_impl( positions.size(), [&]( size_t i ) -> const tripoint_abs_ms & {
+        template<typename Stop>
+        bool rebuild_positions( const std::vector<tripoint_abs_ms> &positions, const Stop &stop ) {
+            if( rebuild_impl( positions.size(), [&]( size_t i ) -> const tripoint_abs_ms & {
                 return positions[i];
-            } );
+            }, stop ) ) {
+                return true;
+            }
+            clear();
+            return false;
+        }
+
+        void rebuild_positions( const std::vector<tripoint_abs_ms> &positions ) {
+            rebuild_positions( positions, [] { return false; } );
         }
 
         void bind( const std::vector<fp3d_snapshot::cell> &tiles ) {

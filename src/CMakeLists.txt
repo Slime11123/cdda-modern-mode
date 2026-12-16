@@ -13,17 +13,61 @@ if (WIN32)
             OBJECT_DEPENDS "${RSRC_RC_DEP}")
 endif ()
 
-file(GLOB CATACLYSM_DDA_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/*.cpp)
+file(GLOB CATACLYSM_DDA_SOURCES CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/*.cpp)
 
 file(GLOB FP3D_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/fp3d_*.cpp)
 if (ENABLE_FP3D)
     set_source_files_properties(main.cpp animation.cpp veh_interact.cpp veh_utils.cpp activity_actor.cpp activity_handlers.cpp consumption.cpp handle_liquid.cpp melee.cpp ranged.cpp avatar_action.cpp gates.cpp map.cpp ballistics.cpp PROPERTIES COMPILE_DEFINITIONS ENABLE_FP3D)
+    # Updated JSON may invalidate a cached parse during lobby or world loading.
+    set_source_files_properties(flexbuffer_cache.cpp PROPERTIES COMPILE_DEFINITIONS ENABLE_FP3D)
+    # Vehicle submenus, the action wheel and map driving restrictions use
+    # the same camera and live menu services as handle_action.cpp.
+    set_source_files_properties(vehicle_use.cpp action.cpp overmap_ui.cpp
+        PROPERTIES COMPILE_DEFINITIONS ENABLE_FP3D)
+    # Route remote action messages and spatial events through the hosting session.
+    set_source_files_properties(realtime_player_simulation.cpp timed_event.cpp mission.cpp
+        PROPERTIES COMPILE_DEFINITIONS ENABLE_FP3D)
     # Enable equipment hooks without opting the base character simulation into unrelated 3D logic.
     set_source_files_properties(character.cpp character_attire.cpp
         PROPERTIES COMPILE_DEFINITIONS ENABLE_FP3D_ITEM_ANIMATIONS)
+    set_property(SOURCE character.cpp monster.cpp npc.cpp melee.cpp creature.cpp APPEND PROPERTY
+        COMPILE_DEFINITIONS ENABLE_FP3D_PEER_IMPACTS)
     # Keep this definition local: unrelated game sources retain their baseline build.
-    set_source_files_properties(sdltiles.cpp input.cpp input_context.cpp construction.cpp do_turn.cpp game.cpp handle_action.cpp cata_tiles.cpp main_menu.cpp help.cpp npctalk.cpp trade_ui.cpp savegame_json.cpp iexamine.cpp options.cpp cata_imgui.cpp uilist.cpp popup.cpp input_popup.cpp morale.cpp bionics_ui.cpp mutation_ui.cpp inventory_ui.cpp ui_iteminfo.cpp ${FP3D_SOURCES}
+    set_source_files_properties(sdltiles.cpp input.cpp input_context.cpp construction.cpp do_turn.cpp game.cpp handle_action.cpp cata_tiles.cpp main_menu.cpp newcharacter.cpp realtime_door_activity.cpp help.cpp npctalk.cpp npcmove.cpp trade_ui.cpp savegame_json.cpp iexamine.cpp options.cpp cata_imgui.cpp uilist.cpp popup.cpp input_popup.cpp morale.cpp bionics_ui.cpp mutation_ui.cpp inventory_ui.cpp ui_iteminfo.cpp ${FP3D_SOURCES}
         PROPERTIES COMPILE_DEFINITIONS ENABLE_FP3D)
+    # The native screens only need the optional menu adapter, not the 3D simulation.
+    set_property(SOURCE advanced_inv.cpp armor_layers.cpp auto_note.cpp auto_pickup.cpp
+        bodygraph.cpp character.cpp color.cpp computer_session.cpp diary_ui.cpp
+        distraction_manager.cpp faction.cpp faction_camp.cpp mission_companion.cpp
+        panels.cpp proficiency_ui.cpp safemode_ui.cpp smart_controller_ui.cpp
+        game_inventory.cpp output.cpp worldfactory.cpp APPEND PROPERTY COMPILE_DEFINITIONS CDDA_MODERN_MENUS)
+    set(FP3D_EOS_INCLUDE "" CACHE PATH "Official Epic Online Services SDK Include folder")
+    set(FP3D_EOS_RUNTIME "" CACHE FILEPATH "Official signed Windows x64 EOS runtime library")
+    set(FP3D_EOS_CLIENT_SETTINGS "" CACHE FILEPATH "Local JSON for a restricted EOS player client")
+    if (WIN32 AND FP3D_EOS_INCLUDE)
+        if (NOT EXISTS "${FP3D_EOS_INCLUDE}/eos_sdk.h")
+            message(FATAL_ERROR "FP3D_EOS_INCLUDE must point to the official EOS SDK Include folder")
+        endif()
+        set_property(SOURCE fp3d_eos_lobby.cpp APPEND PROPERTY COMPILE_DEFINITIONS FP3D_EOS_SDK)
+        set_property(SOURCE fp3d_eos_lobby.cpp APPEND PROPERTY INCLUDE_DIRECTORIES "${FP3D_EOS_INCLUDE}")
+        if (FP3D_EOS_CLIENT_SETTINGS)
+            if (NOT EXISTS "${FP3D_EOS_RUNTIME}" OR NOT EXISTS "${FP3D_EOS_CLIENT_SETTINGS}")
+                message(FATAL_ERROR "A packaged EOS build requires the signed runtime and private player-client JSON")
+            endif()
+            file(READ "${FP3D_EOS_CLIENT_SETTINGS}" eos_settings_json)
+            foreach(field IN ITEMS product_id sandbox_id deployment_id client_id client_secret)
+                string(JSON eos_${field} ERROR_VARIABLE json_error GET "${eos_settings_json}" "${field}")
+                if (json_error OR NOT eos_${field} MATCHES "^[A-Za-z0-9_.=+/-]+$")
+                    message(FATAL_ERROR "Missing or invalid EOS player-client setting: ${field}")
+                endif()
+            endforeach()
+            configure_file(fp3d_eos_settings.h.in "${CMAKE_CURRENT_BINARY_DIR}/eos/fp3d_eos_settings.h" @ONLY)
+            set_property(SOURCE fp3d_eos_lobby.cpp APPEND PROPERTY
+                INCLUDE_DIRECTORIES "${CMAKE_CURRENT_BINARY_DIR}/eos")
+            set_property(SOURCE fp3d_eos_lobby.cpp APPEND PROPERTY
+                COMPILE_DEFINITIONS FP3D_EOS_BUNDLED_SETTINGS)
+        endif()
+    endif()
 else()
     list(REMOVE_ITEM CATACLYSM_DDA_SOURCES ${FP3D_SOURCES})
 endif()
@@ -124,7 +168,7 @@ if (TILES)
             endif()
         endif()
         if (WIN32)
-            target_link_libraries(cataclysm-tiles-common PUBLIC shell32)
+            target_link_libraries(cataclysm-tiles-common PUBLIC shell32 winhttp crypt32 bcrypt ws2_32 iphlpapi)
         endif()
     endif()
 
@@ -224,6 +268,10 @@ if (TILES)
 
     if (RELEASE)
         install(TARGETS cataclysm-tiles RUNTIME)
+        if (WIN32 AND ENABLE_FP3D AND FP3D_EOS_INCLUDE AND FP3D_EOS_RUNTIME)
+            install(FILES "${FP3D_EOS_RUNTIME}" DESTINATION "${CMAKE_INSTALL_BINDIR}"
+                    RENAME EOSSDK-Win64-Shipping.dll)
+        endif()
         if (ENABLE_FP3D)
             install(DIRECTORY ${CMAKE_SOURCE_DIR}/data/playeranimations
                     DESTINATION ${CMAKE_INSTALL_BINDIR}

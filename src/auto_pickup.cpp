@@ -1,3 +1,4 @@
+#include "fp3d_menu.h"
 #include "auto_pickup.h"
 
 #include <algorithm>
@@ -57,17 +58,77 @@ auto_pickup::player_settings &get_auto_pickup()
     return single_instance;
 }
 
+guest_rules::guest_rules( const Character &who ) : owner( who )
+{
+    if( const auto *value = owner.maybe_get_value( "mp_pickup_flags" ) ) {
+        flags = static_cast<int>( value->dbl() ) & 15;
+    }
+    if( const auto *value = owner.maybe_get_value( "mp_pickup_weight" ) ) {
+        weight = std::clamp( static_cast<int>( value->dbl() ), 0, 100 );
+    }
+    if( const auto *value = owner.maybe_get_value( "mp_pickup_volume" ) ) {
+        volume = std::clamp( static_cast<int>( value->dbl() ), 0, 100 );
+    }
+    if( const auto *value = owner.maybe_get_value( "mp_pickup_patterns" ) ) {
+        for( const auto &entry : string_split( value->str(), '\n' ) ) {
+            append( entry );
+        }
+    }
+}
+
+bool guest_rules::append( const std::string &pattern )
+{
+    if( patterns.size() >= 32 || pattern.size() < 2 || pattern.size() > 121 ||
+        ( pattern.front() != '+' && pattern.front() != '-' ) ||
+        std::any_of( pattern.begin(), pattern.end(), []( unsigned char ch ) { return ch < 32; } ) ||
+        std::find( patterns.begin(), patterns.end(), pattern ) != patterns.end() ) {
+        return false;
+    }
+    patterns.push_back( pattern );
+    return true;
+}
+
+bool guest_rules::includes( const item &it ) const
+{
+    return owner.maybe_get_value( "mp_pickup_type_" + it.typeId().str() ) != nullptr;
+}
+
+void guest_rules::set_item( Character &who, const item &it, bool include )
+{
+    const std::string key = "mp_pickup_type_" + it.typeId().str();
+    if( include ) {
+        who.set_value( key, 1.0 );
+    } else {
+        who.remove_value( key );
+    }
+}
+
+void guest_rules::save( Character &who ) const
+{
+    who.set_value( "mp_pickup_flags", static_cast<double>( flags ) );
+    who.set_value( "mp_pickup_weight", static_cast<double>( weight ) );
+    who.set_value( "mp_pickup_volume", static_cast<double>( volume ) );
+    std::string saved;
+    for( const auto &entry : patterns ) {
+        if( !saved.empty() ) {
+            saved += '\n';
+        }
+        saved += entry;
+    }
+    who.set_value( "mp_pickup_patterns", saved );
+}
+
 /**
  * The function will return `true` if the user has set all limits to a value of 0.
  * @param pickup_item item to check.
  * @return `true` if given item's weight and volume is within auto pickup user configured limits.
  */
-static bool within_autopickup_limits( const item *pickup_item )
+static bool within_autopickup_limits( const item *pickup_item, const guest_rules *personal )
 {
     bool valid_item = !pickup_item->has_any_flag( cata::flat_set<flag_id> { flag_ZERO_WEIGHT, flag_NO_DROP } );
 
-    int weight_limit = get_option<int>( "AUTO_PICKUP_WEIGHT_LIMIT" );
-    int volume_limit = get_option<int>( "AUTO_PICKUP_VOLUME_LIMIT" );
+    int weight_limit = personal ? personal->weight : get_option<int>( "AUTO_PICKUP_WEIGHT_LIMIT" );
+    int volume_limit = personal ? personal->volume : get_option<int>( "AUTO_PICKUP_VOLUME_LIMIT" );
 
     bool valid_volume = pickup_item->volume() <= volume_limit * 50_ml;
     bool valid_weight = pickup_item->weight() <= weight_limit * 50_gram;
@@ -79,8 +140,11 @@ static bool within_autopickup_limits( const item *pickup_item )
  * @param pickup_item item to get the auto pickup rule for.
  * @return `rule_state` associated with the given item.
  */
-static rule_state get_autopickup_rule( const item *pickup_item )
+static rule_state get_autopickup_rule( const item *pickup_item, const guest_rules *personal = nullptr )
 {
+    if( personal ) {
+        return personal->match( *pickup_item );
+    }
     std::string item_name = pickup_item->tname( 1, false );
     rule_state pickup_state = get_auto_pickup().check_item( item_name );
 
@@ -149,7 +213,8 @@ static void empty_autopickup_target( item *what, tripoint_bub_ms where )
  * @param from item to search for items to auto pickup from.
  * @return sequence of items to auto pickup from given container.
  */
-static std::vector<item_location> get_autopickup_items( item_location &from )
+static std::vector<item_location> get_autopickup_items( item_location &from,
+        const guest_rules *personal )
 {
     map &here = get_map();
 
@@ -160,8 +225,8 @@ static std::vector<item_location> get_autopickup_items( item_location &from )
 
     std::vector<item_location> result;
     // do not auto pickup owned containers or items
-    if( !get_option<bool>( "AUTO_PICKUP_OWNED" ) &&
-        container_item->is_owned_by( get_player_character() ) ) {
+    if( !( personal ? ( personal->flags & guest_rules::owned ) != 0 : get_option<bool>( "AUTO_PICKUP_OWNED" ) ) &&
+        container_item->is_owned_by( personal ? personal->owner : get_player_character() ) ) {
         return result;
     }
     std::list<item *> contents = container_item->all_items_top();
@@ -171,15 +236,15 @@ static std::vector<item_location> get_autopickup_items( item_location &from )
     std::list<item *>::iterator it;
     for( it = contents.begin(); it != contents.end(); ++it ) {
         item *item_entry = *it;
-        if( !within_autopickup_limits( item_entry ) ) {
+        if( !within_autopickup_limits( item_entry, personal ) ) {
             pick_all_items = false;
             continue;
         }
-        const rule_state pickup_state = get_autopickup_rule( item_entry );
+        const rule_state pickup_state = get_autopickup_rule( item_entry, personal );
         if( pickup_state == rule_state::WHITELISTED ) {
             any_whitelisted = true;
             if( !force_pick_container ) {
-                if( item_entry->is_container() ) {
+                if( !personal && item_entry->is_container() ) {
                     // whitelisted containers should exclude contained blacklisted items
                     empty_autopickup_target( item_entry, from.pos_bub( here ) );
                 } else if( item_entry->made_of_from_type( phase_id::LIQUID ) ) {
@@ -194,7 +259,7 @@ static std::vector<item_location> get_autopickup_items( item_location &from )
                    !item_entry->is_container_empty() ) {
             // get pickup list from nested item container
             item_location location = item_location( from, item_entry );
-            std::vector<item_location> result_nested = get_autopickup_items( location );
+            std::vector<item_location> result_nested = get_autopickup_items( location, personal );
 
             // container with content was NOT marked for pickup
             if( result_nested.size() != 1 || result_nested[0] != location ) {
@@ -212,7 +277,7 @@ static std::vector<item_location> get_autopickup_items( item_location &from )
         // only auto pickup corpses if they are whitelisted
         // blacklisted containers should still have their contents picked up but themselves should be excluded.
         // If all items inside blacklisted container match then just pickup the items without the container
-        rule_state pickup_state = get_autopickup_rule( container_item );
+        rule_state pickup_state = get_autopickup_rule( container_item, personal );
         if( pickup_state == rule_state::BLACKLISTED || !any_whitelisted ||
             ( container_item->is_corpse() && pickup_state != rule_state::WHITELISTED ) ) {
             return result;
@@ -230,7 +295,7 @@ static std::vector<item_location> get_autopickup_items( item_location &from )
         bool batteries_from_tool = powered_container && all_batteries;
         // make sure container is allowed to be picked up
         // when picking up batteries from powered containers don't pick container
-        if( within_autopickup_limits( container_item ) && !batteries_from_tool ) {
+        if( within_autopickup_limits( container_item, personal ) && !batteries_from_tool ) {
             result.clear();
             result.push_back( from );
         } else if( force_pick_container ) {
@@ -250,7 +315,8 @@ static std::vector<item_location> get_autopickup_items( item_location &from )
  * @return sequence of selected items on the map.
  */
 drop_locations auto_pickup::select_items(
-    const std::vector<item_stack::iterator> &from, const tripoint_bub_ms &location )
+    const std::vector<item_stack::iterator> &from, const tripoint_bub_ms &location,
+    const guest_rules *personal )
 {
     drop_locations result;
     const map_cursor map_location = map_cursor( location );
@@ -259,24 +325,24 @@ drop_locations auto_pickup::select_items(
     for( const item_stack::iterator &stack : from ) {
         item *item_entry = &*stack;
         // do not auto pickup owned containers or items
-        if( !get_option<bool>( "AUTO_PICKUP_OWNED" ) &&
-            item_entry->is_owned_by( get_player_character() ) ) {
+        if( !( personal ? ( personal->flags & guest_rules::owned ) != 0 : get_option<bool>( "AUTO_PICKUP_OWNED" ) ) &&
+            item_entry->is_owned_by( personal ? personal->owner : get_player_character() ) ) {
             continue;
         }
         // do not auto pickup spilt liquids
         if( item_entry->made_of( phase_id::LIQUID ) ) {
             continue;
         }
-        rule_state pickup_state = get_autopickup_rule( item_entry );
+        rule_state pickup_state = get_autopickup_rule( item_entry, personal );
         bool is_container = item_entry->is_container() && !item_entry->empty_container();
 
         // before checking contents check if item is on pickup list
         if( pickup_state == rule_state::WHITELISTED ) {
-            if( item_entry->is_container() ) {
+            if( !personal && item_entry->is_container() ) {
                 empty_autopickup_target( item_entry, location );
             }
             // skip if the container is still above the limit after emptying it
-            if( !within_autopickup_limits( item_entry ) ) {
+            if( !within_autopickup_limits( item_entry, personal ) ) {
                 continue;
             }
             int it_count = 0; // TODO: factor in auto pickup max_quantity here
@@ -284,7 +350,7 @@ drop_locations auto_pickup::select_items(
             result.emplace_back( std::make_pair( it_location, it_count ) );
         } else if( is_container || item_entry->ammo_capacity( ammo_battery ) ) {
             item_location container_location = item_location( map_location, item_entry );
-            for( const item_location &add_item : get_autopickup_items( container_location ) ) {
+            for( const item_location &add_item : get_autopickup_items( container_location, personal ) ) {
                 int it_count = 0; // TODO: factor in auto pickup max_quantity here
                 result.emplace_back( std::make_pair( add_item, it_count ) );
             }
@@ -456,7 +522,14 @@ void user_interface::show()
 
         const int recmax = static_cast<int>( cur_rules.size() );
         const int scroll_rate = recmax > 20 ? 10 : 3;
-        const std::string action = ctxt.handle_input();
+        const std::string action = fp3d_menu::read( ctxt, { { tabs[iTab].title + "   ·   " +
+                _( "Auto pickup enabled:" ) + " " + ( get_option<bool>( "AUTO_PICKUP" ) ?
+                colorize( _( "True" ), c_light_green ) : colorize( _( "False" ), c_light_red ) ),
+            w, [&]( int y ) {
+                if( y + iStartPos < static_cast<int>( cur_rules.size() ) ) {
+                    iLine = y + iStartPos;
+                }
+            }, {} } } );
 
         if( action == "NEXT_TAB" || action == "PREV_TAB" ) {
             iTab = inc_clamp_wrap( iTab, action == "NEXT_TAB", tabs.size() );
@@ -685,7 +758,12 @@ void rule::test_pattern() const
 
         const int recmax = static_cast<int>( vMatchingItems.size() );
         const int scroll_rate = recmax > 20 ? 10 : 3;
-        const std::string action = ctxt.handle_input();
+        const std::string action = fp3d_menu::read( ctxt, {
+            { {}, w_test_rule_content, [&]( int y ) {
+                if( y + iStartPos < static_cast<int>( vMatchingItems.size() ) ) {
+                    iLine = y + iStartPos;
+                }
+            }, {} } } );
         if( navigate_ui_list( action, iLine, scroll_rate, recmax, true ) ) {
         } else if( action == "QUIT" ) {
             break;
@@ -739,7 +817,7 @@ bool check_special_rule( const std::map<material_id, int> &materials, std::strin
 {
     char type = ' ';
     std::vector<std::string> filter;
-    if( rule[1] == ':' ) {
+    if( rule.size() >= 2 && rule[1] == ':' ) {
         type = rule[0];
         filter = string_split( rule.substr( 2 ), ',' );
     }
@@ -766,6 +844,29 @@ bool check_special_rule( const std::map<material_id, int> &materials, std::strin
     }
 
     return false;
+}
+
+static bool pickup_matches( const item &it, const std::string &name, const std::string &pattern )
+{
+    return check_special_rule( it.made_of(), pattern ) || wildcard_match( name, pattern );
+}
+
+rule_state guest_rules::match( const item &it ) const
+{
+    if( includes( it ) ) {
+        return rule_state::WHITELISTED;
+    }
+    if( !patterns.empty() ) {
+        const auto name = it.tname( 1, false );
+        // As in rule_list, the last matching rule takes precedence.
+        for( auto i = patterns.rbegin(); i != patterns.rend(); ++i ) {
+            const std::string pattern = i->substr( 1 );
+            if( pickup_matches( it, name, pattern ) || wildcard_match( it.typeId().str(), pattern ) ) {
+                return i->front() == '+' ? rule_state::WHITELISTED : rule_state::BLACKLISTED;
+            }
+        }
+    }
+    return rule_state::NONE;
 }
 
 //Special case. Required for NPC harvest auto pickup. Ignores material rules.
@@ -800,8 +901,7 @@ void rule_list::create_rule( cache &map_items, const item &it )
         if( !elem.bActive ) {
             continue;
         }
-        if( !check_special_rule( it.made_of(), elem.sRule ) &&
-            !wildcard_match( to_match, elem.sRule ) ) {
+        if( !pickup_matches( it, to_match, elem.sRule ) ) {
             continue;
         }
 
@@ -872,9 +972,9 @@ void player_settings::clear_character_rules()
     invalidate();
 }
 
-bool player_settings::save_character()
+bool player_settings::save_character( bool pending_character )
 {
-    return save( true );
+    return save( true, pending_character );
 }
 
 bool player_settings::save_global()
@@ -882,7 +982,7 @@ bool player_settings::save_global()
     return save( false );
 }
 
-bool player_settings::save( const bool bCharacter )
+bool player_settings::save( const bool bCharacter, bool pending_character )
 {
     cata_path savefile = PATH_INFO::autopickup();
 
@@ -891,9 +991,16 @@ bool player_settings::save( const bool bCharacter )
 
         const cata_path player_save = PATH_INFO::player_base_save_path() + ".sav";
         const cata_path player_save_zzip = player_save + zzip_suffix;
-        //Character not saved yet.
-        if( !file_exist( player_save ) || !file_exist( player_save_zzip ) ) {
-            return true;
+        // The first live save publishes the character only after its settings.
+        if( !pending_character ) {
+            const WORLD *world = world_generator ? world_generator->active_world : nullptr;
+            if( world && world->simulation_settings().mode == world_simulation_mode::modern_realtime ) {
+                if( !file_exist( world->has_compression_enabled() ? player_save_zzip : player_save ) ) {
+                    return true;
+                }
+            } else if( !file_exist( player_save ) || !file_exist( player_save_zzip ) ) {
+                return true;
+            }
         }
     }
 

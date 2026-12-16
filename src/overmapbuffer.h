@@ -665,6 +665,8 @@ class overmapbuffer
          * groups to the correct overmap (if it exists), also removes empty groups.
          */
         void fix_mongroups( overmap &new_overmap );
+        // Existing overmaps near any player, in first-encounter order.
+        std::vector<overmap *> active_monster_overmaps();
         /**
          * Go thorough the monster groups of the overmap to find the nemesis
          * horde from the "hunted" trait and move it across overmaps.

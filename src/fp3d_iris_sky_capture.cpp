@@ -16,6 +16,10 @@ namespace
 {
 constexpr size_t page_cells = SEEX * SEEY;
 constexpr size_t native_levels = OVERMAP_DEPTH + OVERMAP_HEIGHT + 1;
+constexpr size_t sky_level_index( int z )
+{
+    return static_cast<size_t>( z + OVERMAP_DEPTH );
+}
 size_t page_index( const tripoint_bub_ms &p )
 {
     return ( p.x() % SEEX ) * SEEY + p.y() % SEEY;
@@ -49,8 +53,9 @@ struct sample_layer {
 
 struct sampled_page {
     std::array<std::unique_ptr<sample_layer>, native_levels> layers;
-    std::array<std::array<std::uint8_t, page_cells>, OVERMAP_HEIGHT + 1> sky{};
-    std::array<std::uint64_t, OVERMAP_HEIGHT + 1> roof_revisions{};
+    std::array<std::array<std::uint8_t, page_cells>, native_levels> sky{};
+    std::array<std::uint64_t, native_levels> roof_revisions{};
+    int roof_min_z = 0;
     std::uint64_t used = 0;
     std::uint64_t roof_frame = 0;
     int x = 0;
@@ -191,14 +196,17 @@ const sky_sampling_stats &sky_sampling_cache::stats() const
 int sky_sampling_cache::sky_at( const tripoint_bub_ms &p )
 {
     auto &page = data_->page_at( p );
-    if( page.roof_frame != data_->frame ) {
+    if( page.roof_frame != data_->frame || p.z() < page.roof_min_z ) {
         page.roof_frame = data_->frame;
-        std::array<sample_layer *, OVERMAP_HEIGHT + 1> roofs{};
+        page.roof_min_z = std::min( page.roof_min_z, p.z() );
+        std::array<sample_layer *, native_levels> roofs{};
         bool changed = false;
-        for( int z = 0; z <= OVERMAP_HEIGHT; ++z ) {
-            roofs[z] = &data_->layer_at( page, z );
-            changed |= page.roof_revisions[z] != roofs[z]->revision;
-            page.roof_revisions[z] = roofs[z]->revision;
+        // Only fetch underground cache layers where a sample actually needs them.
+        for( int z = page.roof_min_z; z <= OVERMAP_HEIGHT; ++z ) {
+            const auto index = sky_level_index( z );
+            roofs[index] = &data_->layer_at( page, z );
+            changed |= page.roof_revisions[index] != roofs[index]->revision;
+            page.roof_revisions[index] = roofs[index]->revision;
         }
         if( !changed ) {
             ++data_->stats.reused_roof_pages;
@@ -210,14 +218,15 @@ int sky_sampling_cache::sky_at( const tripoint_bub_ms &p )
             const auto open_air = ter_str_id( "t_open_air" ).id();
             for( size_t cell = 0; cell < page_cells; ++cell ) {
                 int incoming = max_block_light;
-                for( int z = OVERMAP_HEIGHT; z >= 0 && incoming > 0; --z ) {
-                    const auto &roof = *roofs[z];
+                for( int z = OVERMAP_HEIGHT; z >= page.roof_min_z && incoming > 0; --z ) {
+                    const auto index = sky_level_index( z );
+                    const auto &roof = *roofs[index];
                     if( roof.dirty || roof.dirty_floor ||
                         roof.transparency[cell] <= LIGHT_TRANSPARENCY_SOLID ) {
                         break;
                     }
-                    page.sky[z][cell] = static_cast<std::uint8_t>( incoming );
-                    if( z == 0 || roof.floors[cell] ) {
+                    page.sky[index][cell] = static_cast<std::uint8_t>( incoming );
+                    if( z == page.roof_min_z || roof.floors[cell] ) {
                         break;
                     }
                     const auto terrain = roof.terrain_at( cell );
@@ -228,7 +237,7 @@ int sky_sampling_cache::sky_at( const tripoint_bub_ms &p )
             }
         }
     }
-    return page.sky[p.z()][page_index( p )];
+    return page.sky[sky_level_index( p.z() )][page_index( p )];
 }
 
 std::optional<block_light_cell> sky_sampling_cache::receiver_at( const tripoint_bub_ms &p )
@@ -371,20 +380,20 @@ std::vector<block_light_source> capture_sky_exposure( const fp3d_snapshot::scene
     const int width = here.getmapsize() * SEEX;
     const int height = here.getmapsize() * SEEY;
     struct sky_column {
-        std::array<std::uint8_t, OVERMAP_HEIGHT + 1> levels{};
-        bool sampled = false;
+        std::array<std::uint8_t, native_levels> levels{};
+        int lowest_sample = OVERMAP_HEIGHT + 1;
     };
     std::vector<sky_column> columns( zlevels && !use_cache ? static_cast<std::size_t>( width ) * height : 0 );
     const int submaps_per_side = here.getmapsize();
-    std::vector<std::array<const submap *, OVERMAP_HEIGHT + 1>> roof_submaps(
+    std::vector<std::array<const submap *, native_levels>> roof_submaps(
                 zlevels && !use_cache ? submaps_per_side * submaps_per_side : 0 );
     struct sky_layer {
         const level_cache *cache = nullptr;
         bool transparency_dirty = false;
     };
-    std::array<sky_layer, OVERMAP_HEIGHT + 1> levels{};
+    std::array<sky_layer, native_levels> levels{};
     const auto level_at = [&]( int z ) -> const sky_layer & {
-        auto &layer = levels[z];
+        auto &layer = levels[sky_level_index( z )];
         if( !layer.cache ) {
             layer.cache = &here.get_cache_ref( z );
             layer.transparency_dirty = layer.cache->transparency_cache_dirty.any();
@@ -395,13 +404,15 @@ std::vector<block_light_source> capture_sky_exposure( const fp3d_snapshot::scene
     std::vector<block_light_source> exposed;
     const auto exposure_at = [&]( const tripoint_abs_ms &position, bool glass_ceiling ) {
         const auto at = here.get_bub( position );
-        if( at.z() < 0 || !here.inbounds( at ) ) {
+        if( !here.inbounds( at ) || ( at.z() < 0 && !zlevels ) ) {
             return;
         }
         const auto &layer = level_at( at.z() );
         const auto &level = *layer.cache;
         const auto point = at.xy();
-        if( level.outside_cache_dirty || layer.transparency_dirty ||
+        // Native outside_cache deliberately marks every negative Z as indoors.
+        // Below ground use the vertical roof proof, never that flag.
+        if( ( at.z() >= 0 && level.outside_cache_dirty ) || layer.transparency_dirty ||
             level.transparency_cache[point] <= LIGHT_TRANSPARENCY_SOLID ) {
             return;
         }
@@ -411,35 +422,39 @@ std::vector<block_light_source> capture_sky_exposure( const fp3d_snapshot::scene
             }
             return;
         }
+        const auto reaches_receiver = [&]( int light ) {
+            return light > 0 && ( at.z() < 0 || light < max_block_light ||
+                                  ( level.outside_cache[point] && !glass_ceiling ) );
+        };
         if( use_cache ) {
             const int light = cache->sky_at( at );
-            if( light > 0 && ( light < max_block_light ||
-                              ( level.outside_cache[point] && !glass_ceiling ) ) ) {
+            if( reaches_receiver( light ) ) {
                 exposed.push_back( { position, light } );
             }
             return;
         }
         auto &column = columns[static_cast<std::size_t>( point.y() ) * width + point.x()];
-        if( !column.sampled ) {
-            column.sampled = true;
+        if( column.lowest_sample > at.z() ) {
+            column.lowest_sample = std::min( 0, at.z() );
             // A floor receives sky light on its top side. Glass transmits
             // that light to the next storey, even when the roof is out of view.
             const auto [submap_pos, local] = project_remain<coords::sm>( point );
             auto &roof_stack = roof_submaps[submap_pos.y() * submaps_per_side + submap_pos.x()];
             int incoming = max_block_light;
-            for( int z = OVERMAP_HEIGHT; z >= 0 && incoming > 0; --z ) {
+            for( int z = OVERMAP_HEIGHT; z >= column.lowest_sample && incoming > 0; --z ) {
+                const auto index = sky_level_index( z );
                 const auto &roof_layer = level_at( z );
                 const auto &above = *roof_layer.cache;
                 if( above.floor_cache_dirty || roof_layer.transparency_dirty ||
                     above.transparency_cache[point] <= LIGHT_TRANSPARENCY_SOLID ) {
                     break;
                 }
-                column.levels[z] = static_cast<std::uint8_t>( incoming );
-                if( z == 0 || above.floor_cache[point] ) {
+                column.levels[index] = static_cast<std::uint8_t>( incoming );
+                if( z == column.lowest_sample || above.floor_cache[point] ) {
                     break;
                 }
                 // The native floor cache already treats TRANSPARENT_FLOOR as open.
-                auto &roof_submap = roof_stack[z];
+                auto &roof_submap = roof_stack[index];
                 if( !roof_submap ) {
                     roof_submap = here.maptile_at( tripoint_bub_ms( point, z ) ).wrapped_submap();
                 }
@@ -451,9 +466,8 @@ std::vector<block_light_source> capture_sky_exposure( const fp3d_snapshot::scene
                 }
             }
         }
-        const int light = column.levels[at.z()];
-        if( light > 0 && ( light < max_block_light ||
-                          ( level.outside_cache[point] && !glass_ceiling ) ) ) {
+        const int light = column.levels[sky_level_index( at.z() )];
+        if( reaches_receiver( light ) ) {
             exposed.push_back( { position, light } );
         }
     };

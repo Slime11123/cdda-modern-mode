@@ -2,15 +2,33 @@
 
 **让《大灾变：浩劫余生》（CDDA）拥有第一人称 3D 画面与现代化操作。**
 
-> **AI 生成项目声明：** 本项目由 OpenAI GPT 生成并协助开发，基于 CDDA 官方 **0.I-1（Ito-1）** 源码独立开发。项目性质：**社区独立衍生项目**。
+> **AI 生成项目声明：** 本项目由 OpenAI GPT 生成并协助开发，基于 CDDA 官方 **0.I-1（Ito-1）** 源码独立开发。项目性质：**非官方社区独立衍生项目**。
 
-[English](README.md) · [**下载 Windows 游戏**](https://github.com/Slime11123/cdda-modern-mode/releases) · [提交问题反馈](https://github.com/Slime11123/cdda-modern-mode/issues) · [开发状态](docs/DEVELOPMENT_STATUS.md)
+[English](README.md) · [**下载 Windows 游戏**](https://github.com/Slime11123/cdda-modern-mode/releases/tag/a0.8.0) · [提交问题反馈](https://github.com/Slime11123/cdda-modern-mode/issues) · [开发状态](docs/DEVELOPMENT_STATUS.md)
 
 ---
 
+## a0.8.0 · 现代实时世界、多人联机与 NPC 对话
+
+全新安装默认使用 **2D 画面和现代键位**。按 **F5**，将画面模式改为 **3D** 并应用。已有设置会保留。
+
+与上一公开版 [alpha0.7.0](https://github.com/Slime11123/cdda-modern-mode/releases/tag/alpha0.7.0) 相比，以下三项是本次主要更新。
+
+- **现代实时世界**　创建世界时开启「现代实时模式」，设置游戏一天对应的现实分钟数和「死亡不掉落」。移动、制作、休息和驾驶期间，世界持续运转。默认仍为经典回合制。
+- **多人联机**　在「多人模式」保存昵称，选择局域网或 IP 直连。房主选择现代实时存档，其他玩家可创建或恢复角色，一起探索、分工制作、驾驶或搭乘车辆。房主保存世界和角色。
+- **可选的 NPC AI 对话**　在 F5 的「API 设置」中配置自己的服务，可分别开启玩家自由对话、附近 NPC 自主聊天和对话对态度的影响。启用后，对话和所选游戏信息会发送给该服务。
+
+**杂项更新**包括第三人称手持道具（315 个模型，覆盖 339 个物品 ID）和配套动作、怪物受击反馈、多人连接统计、制作液体分装到多个车载储罐，以及按用户保存光影包选择。
+
+> Windows x64 实验版。房间上限含房主共 10 人，已有同机四人测试记录。跨设备和十人满房尚未验证。此包未启用 EOS 房间码。直连数据未加密，请只和可信玩家联机。
+
+[下载 Windows x64 玩家包](https://github.com/Slime11123/cdda-modern-mode/releases/download/a0.8.0/CDDA-Modern-Mode-a0.8.0-Windows-x64.zip) · [详细更新日志](docs/RELEASE_NOTES_a0.8.0.md) · [联机指南](doc/MULTIPLAYER_PROVIDERS.md)
+
 ## 在第一人称世界中体验 CDDA
 
-探索第一人称 3D 建筑、车辆、家具、天气与怪物，同时保留 CDDA 原本的回合制行动、枪械技能、战斗结算、世界生成与存档逻辑。玩家可以随时切换经典 2D 与现代 3D，无需重新启动游戏。
+探索第一人称 3D 建筑、车辆、家具、天气与怪物，在经典回合制或现代实时世界中使用现代操作。玩家可以随时切换经典 2D 与现代 3D，无需重新启动游戏。
+
+回合制和实时模式下，所有 3D 视角都会在怪物受到伤害时短暂显示当前贴图包提供的受击贴图（`animation_hit`）。该效果需要贴图包包含这张贴图。
 
 | 3D 世界 | 现代生存操作 | 实验性光影 |
 | :--- | :--- | :--- |
@@ -39,7 +57,7 @@
 - **动作包（CC0 1.0）：** Quaternius [Universal Animation Library Standard](https://quaternius.com/packs/universalanimationlibrary.html)（[下载页](https://quaternius.itch.io/universal-animation-library)）、[Universal Animation Library 2 Standard](https://quaternius.com/packs/universalanimationlibrary2.html)（[下载页](https://quaternius.itch.io/universal-animation-library-2)），以及 [Mesh2Motion](https://github.com/Mesh2Motion/mesh2motion-app#licenses)（[原始素材仓库](https://github.com/Mesh2Motion/mesh2motion-assets)）。详见[动作资源署名](data/playeranimations/README.md)。
 - **弩装填动画**由 [Wildfire Games](https://wildfiregames.com/) 为《0 A.D.》制作。本项目从[步兵弩手动画](https://svn.wildfiregames.com/public/ps/trunk/binaries/data/mods/public/art/animation/biped/infantry/crossbowman/) `attack_ranged.dae` 中截取装填片段，转换为 glTF，并适配 VRM 和 PMX 角色的上半身动作。[原作](https://svn.wildfiregames.com/public/ps/trunk/binaries/data/mods/public/art/LICENSE.txt)及改编片段均采用 [CC BY-SA 3.0（署名、相同方式共享）](https://creativecommons.org/licenses/by-sa/3.0/) 许可。
 
-## Alpha 0.7.0：3D 角色与高级远景
+## 往期版本 · Alpha 0.7.0 3D 角色与高级远景
 
 - **3D 角色：** Windows x64 玩家包内置默认 DeepSeek 鲸尾女仆（自行转换的 VRM 1.0）及完整的随包动作。F5 中可继续选择其他 VRM、MMD/PMX 模型或原版贴图。
 - **高级远景：** 在 F5 画面设置中开启远景并选择「高级」。游戏会逐步绘制已加载地图以外的低细节地形；「旧版」和关闭选项仍保留。
@@ -59,11 +77,11 @@
 ## Windows x64 下载与安装
 
 1. 前往 [GitHub Releases 下载页面](https://github.com/Slime11123/cdda-modern-mode/releases)，选择最新版带 **Windows-x64** 名称的 ZIP。
-2. 将 ZIP **完整解压**到可写入的新文件夹，保留全部 DLL 以及 `data/`、`gfx/`、`lang/`、`config/` 目录。
+2. 将 ZIP **完整解压**到可写入的新文件夹，保留全部 DLL 以及 `data/`、`gfx/`、`lang/`、`playeranimations/`、`playermodels/`、`iris/` 目录。
 3. **直接双击 `cataclysm-tiles.exe`**，即可启动游戏。
 4. 按 **F5**（2D 中也可按 F6）更改 2D/3D、控制方式、HUD 和光影质量。3D 世界中 **F6** 切换视角。升级前备份旧版 `user/` 存档与设置。
 
-全新安装会采用更清楚的 Windows 3D 字体大小；已有玩家的字体、终端尺寸和缩放设置将保留。
+已有玩家的字体、终端尺寸和缩放设置将保留。
 
 ## 默认操作
 
@@ -73,14 +91,15 @@
 | **鼠标** | 观察、准星瞄准和物体选择 |
 | **E** | 交互、方向选择、爬梯及攀爬水管 |
 | **Q** | 快捷行动轮盘 |
+| **R（现代键位）** | 手持远程武器时短按自动换弹，长按打开随身弹药轮盘。点击弹种确认，Esc 取消 |
 | **Tab** | 打开／关闭综合生存菜单 |
 | **Z（3D 模式）** | 蹲伏 |
 | **F5** | 统一画面、操作与 HUD 设置 |
-| **F6（3D 世界）** | 切换 3D 视角；2D 中打开设置 |
+| **F6（3D 世界）** | 循环切换第一人称、俯视和第三人称。2D 中打开设置 |
 | **滚轮 / 中键拖动（上帝视角）** | 缩放 / 绕玩家旋转镜头 |
 | **右键（上帝视角）** | 在鼠标所指地块打开现代下拉菜单 |
 
-所有重要行动仍遵循原版 CDDA 的行动点、技能和规则；复杂操作可能沿用原版对话框。
+经典回合制保留原版行动点和技能规则。现代实时模式仍在开发，部分复杂操作会打开原版对话框。
 
 ## 推荐第三方资源
 

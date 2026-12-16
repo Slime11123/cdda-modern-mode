@@ -27,6 +27,8 @@
 #include "character_martial_arts.h"
 #include "color.h"
 #include "creature.h"
+#include "creature_tracker.h"
+#include "realtime_spell_study.h"
 #include "cursesdef.h"
 #include "debug.h"
 #include "diary.h"
@@ -419,13 +421,35 @@ diary *avatar::get_avatar_diary()
     return a_diary.get();
 }
 
-bool avatar::read( item_location &book, item_location ereader )
+bool avatar::can_study_until_level( const item &book ) const
+{
+    if( !book.is_book() || !has_identified( book.typeId() ) ||
+        book.get_use( "learn_spell" ) || book.type->can_use( "MA_MANUAL" ) ) {
+        return false;
+    }
+    const auto &data = book.type->book;
+    return data->skill && get_knowledge_level( data->skill ) >= data->req &&
+           get_knowledge_level( data->skill ) < data->level &&
+           get_skill_level_object( data->skill ).can_train();
+}
+
+bool avatar::read( item_location &book, item_location ereader, bool until_level )
 {
     if( !book ) {
         add_msg( m_info, _( "Never mind." ) );
         return false;
     }
 
+    const bool realtime = get_creature_tracker().continuous_projection();
+    if( until_level && ( !realtime || !can_study_until_level( *book ) ) ) {
+        return false;
+    }
+    if( realtime && book->type->can_use( "learn_spell" ) ) {
+        return realtime::choose_spell_study( *this, book, ereader );
+    }
+    if( realtime && ( activity || !read_activity_actor::valid_realtime_source( *this, book, ereader ) ) ) {
+        return false;
+    }
     std::vector<std::string> fail_messages;
     const Character *reader = get_book_reader( *book, fail_messages );
     if( reader == nullptr ) {
@@ -443,8 +467,16 @@ bool avatar::read( item_location &book, item_location ereader )
         return true;
     }
 
-    bool continuous = false;
+    bool continuous = until_level;
     const time_duration time_taken = time_to_read( *book, *reader );
+    const auto start_reading = [&]( bool repeat, int learner ) {
+        player_activity reading{ read_activity_actor( time_taken, book, ereader, repeat, learner ) };
+        if( realtime ) {
+            reading.str_values = { "realtime_read", book->typeId().str() };
+            reading.values = { reader->getID().get_value() };
+        }
+        assign_activity( reading );
+    };
     add_msg_debug( debugmode::DF_ACT_READ, "avatar::read time_taken = %s",
                    to_string_writable( time_taken ) );
 
@@ -455,7 +487,7 @@ bool avatar::read( item_location &book, item_location ereader )
             add_msg( m_info, _( "%s reads aloud…" ), reader->disp_name() );
         }
 
-        assign_activity( read_activity_actor( time_taken, book, ereader, false ) );
+        start_reading( false, -1 );
         return true;
     }
 
@@ -468,7 +500,9 @@ bool avatar::read( item_location &book, item_location ereader )
             add_msg( m_info, get_hint() );
         }
         get_event_bus().send<event_type::reads_book>( getID(), book->typeId() );
-        mod_moves( -100 );
+        if( !realtime ) {
+            mod_moves( -100 );
+        }
         return false;
     }
 
@@ -514,11 +548,11 @@ bool avatar::read( item_location &book, item_location ereader )
         }
     }
 
-    int learner_id = -1;
+    int learner_id = until_level ? getID().get_value() : -1;
     const bool is_martialarts = book->type->use_methods.count( "MA_MANUAL" );
 
     //only show the menu if there's useful information or multiple options
-    if( ( skill || !nonlearners.empty() || !fun_learners.empty() ) && !is_martialarts ) {
+    if( !realtime && ( skill || !nonlearners.empty() || !fun_learners.empty() ) && !is_martialarts ) {
         uilist menu;
 
         // Some helpers to reduce repetition:
@@ -599,13 +633,11 @@ bool avatar::read( item_location &book, item_location ereader )
         }
     }
 
-    if( is_martialarts ) {
-
-        if( martial_arts_data->has_martialart( martial_art_learned_from( *book->type ) ) ) {
-            add_msg_if_player( m_info, _( "You already know all this book has to teach." ) );
-            return false;
-        }
-
+    if( is_martialarts && martial_arts_data->has_martialart( martial_art_learned_from( *book->type ) ) ) {
+        add_msg_if_player( m_info, _( "You already know all this book has to teach." ) );
+        return false;
+    }
+    if( is_martialarts && !realtime ) {
         uilist menu;
         menu.title = string_format( _( "Train %s from manual:" ),
                                     martial_art_learned_from( *book->type )->name );
@@ -622,8 +654,10 @@ bool avatar::read( item_location &book, item_location ereader )
         }
     }
 
-    add_msg( m_info, _( "Now reading %s, %s to stop early." ),
-             book->type_name(), press_x( ACTION_PAUSE ) );
+    if( !realtime ) {
+        add_msg( m_info, _( "Now reading %s, %s to stop early." ),
+                 book->type_name(), press_x( ACTION_PAUSE ) );
+    }
 
     // Print some informational messages
     if( reader != this ) {
@@ -681,7 +715,7 @@ bool avatar::read( item_location &book, item_location ereader )
         return false;
     }
 
-    assign_activity( read_activity_actor( time_taken, book, ereader, continuous, learner_id ) );
+    start_reading( continuous, learner_id );
 
     return true;
 }
@@ -1200,8 +1234,8 @@ bool avatar::is_ally( const Character &p ) const
     if( p.getID() == getID() ) {
         return true;
     }
-    const npc &guy = dynamic_cast<const npc &>( p );
-    return guy.is_ally( *this );
+    const auto *guy = p.as_npc();
+    return guy && guy->is_ally( *this );
 }
 
 bool avatar::is_obeying( const Character &p ) const
@@ -1209,8 +1243,8 @@ bool avatar::is_obeying( const Character &p ) const
     if( p.getID() == getID() ) {
         return true;
     }
-    const npc &guy = dynamic_cast<const npc &>( p );
-    return guy.is_obeying( *this );
+    const auto *guy = p.as_npc();
+    return guy && guy->is_obeying( *this );
 }
 
 bool avatar::cant_see( const tripoint_bub_ms &p ) const
@@ -1226,6 +1260,42 @@ bool avatar::cant_see( const tripoint_bub_ms &p ) const
     }
 
     return aim_cache[p.x()][p.y()];
+}
+
+bool avatar::set_realtime_view_heading( std::optional<int> degrees )
+{
+    if( realtime_view_heading == degrees ) {
+        return false;
+    }
+    realtime_view_heading = degrees;
+    if( degrees ) {
+        const double radians = to_radians( units::from_degrees( *degrees ) );
+        realtime_view_forward = { std::sin( radians ), -std::cos( radians ) };
+    }
+    return true;
+}
+
+bool avatar::outside_realtime_view( double dx, double dy ) const
+{
+    if( !realtime_view_heading ) {
+        return false;
+    }
+    constexpr double near_radius = 1.5;
+    const double distance_squared = dx * dx + dy * dy;
+    const double forward = dx * realtime_view_forward[0] + dy * realtime_view_forward[1];
+    // cos(60 degrees) = 0.5 for a full 120-degree cone.
+    return distance_squared > near_radius * near_radius &&
+           ( forward < 0.0 || 4.0 * forward * forward < distance_squared );
+}
+
+bool avatar::outside_realtime_view( const tripoint_abs_ms &target ) const
+{
+    if( !realtime_view_heading ) {
+        return false;
+    }
+    const auto &fraction = realtime_tile_position();
+    const auto delta = target - pos_abs();
+    return outside_realtime_view( delta.x() + 0.5 - fraction[0], delta.y() + 0.5 - fraction[1] );
 }
 
 void avatar::rebuild_aim_cache() const
@@ -1300,7 +1370,7 @@ void avatar::set_movement_mode( const move_mode_id &new_mode )
         if( is_hauling() && new_mode->stop_hauling() ) {
             stop_hauling();
         }
-        add_msg( new_mode->change_message( true, get_steed_type() ) );
+        add_msg_if_player( new_mode->change_message( true, get_steed_type() ) );
         move_mode = new_mode;
         // Enchantments based on move modes can stack inappropriately without a recalc here
         recalculate_enchantment_cache();
@@ -1310,7 +1380,7 @@ void avatar::set_movement_mode( const move_mode_id &new_mode )
         here.set_seen_cache_dirty( posz() );
         recoil = MAX_RECOIL;
     } else {
-        add_msg( new_mode->change_message( false, get_steed_type() ) );
+        add_msg_if_player( new_mode->change_message( false, get_steed_type() ) );
     }
 }
 

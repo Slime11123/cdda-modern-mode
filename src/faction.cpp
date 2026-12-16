@@ -1,3 +1,4 @@
+#include "fp3d_menu.h"
 #include "faction.h"
 
 #include <algorithm>
@@ -689,7 +690,7 @@ int npc::faction_display( const catacurses::window &fac_w, const int width ) con
 
         // Determine remaining time in mission, and display it
         std::string mission_eta;
-        if( companion_mission_time_ret < calendar::turn ) {
+        if( companion_return_due() ) {
             mission_eta = _( "JOB COMPLETED" );
         } else {
             mission_eta = _( "ETA: " ) + to_string( companion_mission_time_ret - calendar::turn );
@@ -1160,7 +1161,13 @@ void faction_manager::display() const
         }
 
         ui_manager::redraw();
-        const std::string action = ctxt.handle_input();
+        const std::string action = fp3d_menu::read( ctxt, {
+            { {}, w_missions, [&]( int y ) {
+                if( y >= 3 && entries_per_page > 0 ) {
+                    const size_t i = selection / entries_per_page * entries_per_page + y - 3;
+                    if( i < active_vec_size ) { selection = i; }
+                }
+            }, {} } } );
         if( action == "LEFT" || action == "PREV_TAB" || action == "RIGHT" || action == "NEXT_TAB" ) {
             // necessary to use inc_clamp_wrap
             static_assert( static_cast<int>( tab_mode::FIRST_TAB ) == 0 );

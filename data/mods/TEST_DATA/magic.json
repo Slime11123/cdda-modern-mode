@@ -113,6 +113,65 @@
     "energy_source": "MANA"
   },
   {
+    "id": "test_peer_restore",
+    "type": "SPELL",
+    "copy-from": "test_spell_kiss",
+    "name": "Test ally recovery",
+    "valid_targets": [ "ally" ],
+    "flags": [ "NO_FAIL", "NO_PROJECTILE" ],
+    "min_range": 6,
+    "max_range": 6
+  },
+  {
+    "type": "requirement",
+    "id": "test_peer_cast_materials",
+    "components": [ [ [ "rock", 1 ], [ "apple", 1 ] ] ],
+    "tools": [ [ [ "scissors", -1 ], [ "screwdriver", -1 ] ] ]
+  },
+  {
+    "id": "test_peer_cost",
+    "type": "SPELL",
+    "copy-from": "test_spell_kiss",
+    "name": "Test spell payment",
+    "components": "test_peer_cast_materials",
+    "flags": [ "NO_FAIL" ],
+    "base_energy_cost": 5,
+    "energy_source": "HP"
+  },
+  {
+    "id": "test_peer_area",
+    "type": "SPELL",
+    "copy-from": "test_spell_pew",
+    "name": "Test selected area",
+    "valid_targets": [ "ground", "hostile", "ally" ],
+    "flags": [ "NO_FAIL", "NO_EXPLOSION_SFX" ],
+    "min_aoe": 2,
+    "max_aoe": 2
+  },
+  {
+    "id": "test_peer_line",
+    "type": "SPELL",
+    "copy-from": "test_peer_area",
+    "name": "Test selected line",
+    "shape": "line"
+  },
+  {
+    "id": "test_peer_cone",
+    "type": "SPELL",
+    "copy-from": "test_peer_area",
+    "name": "Test selected cone",
+    "shape": "cone",
+    "min_aoe": 60,
+    "max_aoe": 60
+  },
+  {
+    "id": "test_peer_area_cost",
+    "type": "SPELL",
+    "copy-from": "test_peer_area",
+    "name": "Test selected area payment",
+    "components": "test_peer_cast_materials"
+  },
+  {
     "id": "test_spell_box",
     "type": "SPELL",
     "name": "TEST Build-a-Box",

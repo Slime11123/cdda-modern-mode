@@ -4,6 +4,7 @@
 
 #include <array>
 #include <cstddef>
+#include <functional>
 #include <memory>
 #include <queue>
 #include <string>
@@ -41,7 +42,7 @@ class trade_selector : public inventory_drop_selector
                                  point const &size = { -1, -1 }, point const &origin = { -1, -1 } );
         using entry_t = std::pair<item_location, int>;
         using select_t = std::vector<entry_t>;
-        void execute();
+        bool execute( const std::function<bool()> &interrupted );
         void on_toggle() override;
         select_t to_trade() const;
         // Includes contents hidden by the text inventory's collapsed containers.
@@ -69,6 +70,7 @@ class trade_preset : public inventory_selector_preset
         explicit trade_preset( Character const &you, Character const &trader );
 
         bool is_shown( item_location const &loc ) const override;
+        bool realtime_offer_matches( const trade_selector::select_t &offer, int quoted_value ) const;
         std::string get_denial( const item_location &loc ) const override;
         bool cat_sort_compare( const inventory_entry &lhs, const inventory_entry &rhs ) const override;
 

@@ -46,7 +46,7 @@ struct activity_bank_definition {
     activity_action end;
 };
 
-inline constexpr std::array<activity_bank_definition, 8> activity_banks{ {
+inline constexpr std::array<activity_bank_definition, 12> activity_banks{ {
     { "activity-ual1.glb", "678e89949229decb092897d5b009b54466d84fec7a842b2a2203f4cd3882977d",
       activity_action::swim, activity_action::harvest },
     { "activity-ual2.glb", "b81843bf41196b739f9bb38a150623c942f6075112b0de64f7e6e49da70ceec2",
@@ -62,7 +62,15 @@ inline constexpr std::array<activity_bank_definition, 8> activity_banks{ {
     { "activity-everyday.glb", "a944659097e81cd74e0d5b8840caa264f56bdd1c2333d4a2fbfb0d6be6b898aa",
       activity_action::throw_item, activity_action::melee_stab },
     { "activity-kaykit-melee.glb", "4d5dfed2b225093156d928936539748fa14c37c1b32533fdcef56f81daf42a6d",
-      activity_action::melee_stab, activity_action::count }
+      activity_action::melee_stab, activity_action::sidearm_idle },
+    { "activity-sidearm.glb", "2147f54e04615ff9a748fb87c3ac8023075a8085894a2cf132a9c23d5b9ca9a3",
+      activity_action::sidearm_idle, activity_action::long_idle },
+    { "activity-long.glb", "aa33c2fcbe231ef00e266f2b89f19bf7500deeb3bbfb75183ac433ba368182ba",
+      activity_action::long_idle, activity_action::bow_aim },
+    { "activity-archery.glb", "c6b84a360699aa89bed57b042989c92fb03447d08d4d927a476dfb4d481c3d68",
+      activity_action::bow_aim, activity_action::crossbow_reload },
+    { "activity-crossbow.glb", "cfa6fa6fa4b1ec83629293e1d62aa305582913beaa16b200f5ce38df591f047b",
+      activity_action::crossbow_reload, activity_action::count }
 } };
 
 struct activity_animation_bank {

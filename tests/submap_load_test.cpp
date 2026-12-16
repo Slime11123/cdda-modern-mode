@@ -5,6 +5,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <sstream>
 #include <string>
 #include <utility>
 #include <vector>
@@ -18,6 +19,7 @@
 #include "field.h"
 #include "flexbuffer_json.h"
 #include "item.h"
+#include "json.h"
 #include "json_loader.h"
 #include "make_static.h"
 #include "map_scale_constants.h"
@@ -866,6 +868,67 @@ static void load_from_jsin( submap &sm, const JsonValue &jsin )
         if( name != "version" ) {
             sm.load( member, name, version );
         }
+    }
+}
+
+TEST_CASE( "storage_revisions_follow_the_square_across_save_and_load", "[submap][realtime_native]" )
+{
+    const auto save = []( const submap &square ) {
+        std::ostringstream buffer;
+        JsonOut out( buffer );
+        out.start_object();
+        out.member( "version", savegame_version );
+        square.store( out );
+        out.end_object();
+        return buffer.str();
+    };
+    const point_sm_ms watched( 2, 4 );
+    const point_sm_ms other( 3, 4 );
+    submap sm;
+    sm.set_all_ter( ter_t_floor.id() );
+    sm.set_furn( watched, furn_f_dresser.id() );
+    CHECK( save( sm ).find( "realtime_storage" ) == std::string::npos );
+    CHECK( sm.watch_storage( watched ) == 0 );
+    sm.set_furn( watched, furn_f_dresser.id() );
+    sm.set_map_damage( watched, 1 );
+    sm.set_furn( other, furn_f_bookcase.id() );
+    CHECK( sm.watch_storage( watched ) == 0 );
+    sm.set_furn( watched, furn_str_id::NULL_ID() );
+    sm.set_furn( watched, furn_f_dresser.id() );
+    const auto revision = sm.watch_storage( watched );
+    REQUIRE( revision > 0 );
+    CHECK( sm.watch_storage( other ) == 0 );
+
+    submap restored;
+    load_from_jsin( restored, json_loader::from_string( save( sm ) ) );
+    REQUIRE( restored.watch_storage( watched ) == revision );
+    restored.set_ter( other, ter_t_dirt.id() );
+    CHECK( restored.watch_storage( other ) > 0 );
+    CHECK( restored.watch_storage( watched ) == revision );
+    SECTION( "bulk changes only invalidate changed sites" ) {
+        restored.set_all_ter( ter_t_floor.id() );
+        CHECK( restored.watch_storage( watched ) == revision );
+        restored.set_all_furn( furn_f_bookcase.id() );
+    }
+    SECTION( "reverting a submap releases old bindings" ) {
+        auto original = restored.get_revert_submap();
+        restored.revert_submap( original );
+    }
+    SECTION( "rotating a submap invalidates the original target" ) {
+        restored.rotate( 1 );
+    }
+    SECTION( "mirroring a submap invalidates the original target" ) {
+        restored.mirror( true );
+    }
+    CHECK( restored.watch_storage( watched ) > revision );
+}
+
+TEST_CASE( "storage_revisions_reject_invalid_entries", "[submap][realtime_native]" )
+{
+    submap sm;
+    for( const char *data : { "[[1,2]]", "[[1,1,-1]]", "[[1,1,2],[1,1,4]]", "[[-1,1,2]]" } ) {
+        CHECK_THROWS_AS( sm.load( json_loader::from_string( data ), "realtime_storage",
+                                  savegame_version ), JsonError );
     }
 }
 

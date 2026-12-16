@@ -82,6 +82,9 @@ namespace calendar
  * Predicate to handle rate-limiting. Returns `true` after every @p event_frequency duration.
  */
 bool once_every( const time_duration &event_frequency );
+// Number of periodic calendar boundaries in the interval (from, to].
+int periods_crossed( const time_point &from, const time_point &to,
+                     const time_duration &period );
 
 /**
  * A number that represents the longest possible action.
@@ -560,6 +563,23 @@ constexpr time_point turn_zero = time_point::from_turn( 0 );
  * Largest possible time point. About 69 years after turn_zero
  */
 constexpr time_point turn_max = time_point::from_turn( INT_MAX );
+
+// Visit each boundary in (from, to] without modifying the global calendar.
+template<typename Callback>
+void for_each_boundary( const time_point &from, const time_point &to,
+                        const time_duration &period, Callback visit )
+{
+    if( to <= from || period <= 0_turns ) {
+        return;
+    }
+    const auto step = to_turns<long long>( period );
+    const auto start = to_turn<long long>( from );
+    const auto end = to_turn<long long>( to );
+    const auto offset = ( start % step + step ) % step;
+    for( auto tick = start - offset + step; tick <= end; tick += step ) {
+        visit( time_point::from_turn( static_cast<int>( tick ) ) );
+    }
+}
 
 } // namespace calendar
 

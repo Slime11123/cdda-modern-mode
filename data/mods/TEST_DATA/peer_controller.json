@@ -1,0 +1,12 @@
+[
+  {
+    "id": "test_peer_controller",
+    "type": "ITEM",
+    "subtypes": [ "TOOL" ],
+    "copy-from": "portable_game",
+    "name": { "str": "test robot controller" },
+    "description": "A test controller for selecting a single robot.",
+    "charges_per_use": 2,
+    "use_action": [ "ROBOTCONTROL" ]
+  }
+]

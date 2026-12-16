@@ -179,8 +179,9 @@ TEST_CASE( "fp3d_hold_interact_lists_only_actions_for_the_aimed_target",
         const fp3d_targeting::target crate{ you.pos_abs(), here.get_abs( p ),
                                           fp3d_targeting::kind::furniture, "f_crate_c" };
         fp3d_snapshot::prepare_view( you, here );
+        // The closed crate itself is movable. Its contents remain inaccessible.
         CHECK( actions_of( fp3d_interaction::context_entries( crate, you, here ) ) ==
-               std::vector<action_id>{ ACTION_EXAMINE_AND_PICKUP } );
+               std::vector<action_id>{ ACTION_EXAMINE_AND_PICKUP, ACTION_GRAB } );
     }
     SECTION( "only the appropriate open or close action is shown" ) {
         here.ter_set( p, ter_str_id( "t_door_c" ) );
@@ -196,10 +197,11 @@ TEST_CASE( "fp3d_hold_interact_lists_only_actions_for_the_aimed_target",
     SECTION( "a neutral NPC offers conversation, a monster offers melee" ) {
         npc &person = spawn_npc( p.xy(), "test_talker" );
         person.set_attitude( NPCATT_NULL );
-        CHECK( actions_of( choices_for( 0 ) ) == std::vector<action_id>{ ACTION_CHAT } );
+        // Aim at the torso. An eye-level ray passes above an 80% billboard.
+        CHECK( actions_of( choices_for( 30 ) ) == std::vector<action_id>{ ACTION_CHAT } );
         clear_npcs();
         spawn_test_monster( "mon_zombie", p );
-        const auto choices = choices_for( 0 );
+        const auto choices = choices_for( 30 );
         CHECK( actions_of( choices ).empty() );
         CHECK( std::any_of( choices.begin(), choices.end(), []( const auto &choice ) {
             return choice.visible && choice.enabled && choice.command &&
@@ -395,6 +397,22 @@ TEST_CASE( "fp3d_camera_ray_selects_surfaces_and_respects_occlusion", "[fp3d][in
         REQUIRE( surface );
         CHECK( surface->position == scene.origin + tripoint_rel_ms( 0, -1, 1 ) );
     }
+    SECTION( "a tread below the landing selects the paired entrance on this floor" ) {
+        auto &entry = add( 0, -1, 0 );
+        entry.goes_down = true;
+        entry.terrain = "t_stairs_down";
+        auto &lower = add( 0, -1, -1 );
+        lower.goes_up = true;
+        lower.terrain = "t_stairs_up";
+        const auto stair = fp3d_targeting::ray( scene, 0, 57 );
+        REQUIRE( stair );
+        REQUIRE( stair->outline );
+        CHECK( stair->position == scene.origin + tripoint_rel_ms::north );
+        CHECK( stair->id == "t_stairs_down" );
+        scene.cells.front().known = knowledge::remembered;
+        const auto hidden = fp3d_targeting::ray( scene, 0, 57 );
+        CHECK_FALSE( ( hidden && hidden->position.z() == scene.origin.z() ) );
+    }
     SECTION( "stair treads span the full tile width" ) {
         add( 0, -1, 0 ).goes_up = true;
         add( 0, -1, 1 ).goes_down = true;
@@ -572,7 +590,8 @@ TEST_CASE( "fp3d_reticle_attack_selects_native_melee_or_targeted_smash",
     here.ter_set( p, ter_str_id( "t_floor" ) );
     monster &zed = spawn_test_monster( "mon_zombie", p );
     fp3d_snapshot::prepare_view( you, here );
-    const auto creature = fp3d_targeting::ray( fp3d_snapshot::capture( you, here ), 0, 0 );
+    // The adjacent sprite's torso sits below the default eye-level ray.
+    const auto creature = fp3d_targeting::ray( fp3d_snapshot::capture( you, here ), 0, 22 );
     REQUIRE( creature );
     REQUIRE( creature->type == fp3d_targeting::kind::creature );
     const auto attack = fp3d_interaction::resolve( "FP3D_ATTACK", creature, you, here );

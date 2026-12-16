@@ -1,3 +1,4 @@
+#include "fp3d_menu.h"
 #include "color.h"
 
 #include <algorithm>
@@ -960,7 +961,12 @@ void color_manager::show_gui()
     while( true ) {
         ui_manager::redraw();
 
-        const std::string action = ctxt.handle_input();
+        const std::string action = fp3d_menu::read( ctxt, {
+            { {}, w_colors, [&]( int y ) {
+                if( y + iStartPos < static_cast<int>( iMaxColors ) ) {
+                    iCurrentLine = y + iStartPos;
+                }
+            }, {} } } );
         const int recmax = iMaxColors;
         const int scroll_rate = recmax > 20 ? 10 : 3;
         if( action == "QUIT" ) {

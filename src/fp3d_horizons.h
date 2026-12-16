@@ -60,6 +60,9 @@ struct region {
     std::uint64_t version;
     bool cached = false;
     std::vector<patch> patches;
+    // First occurrences, in atlas request order. Built for disk hits too.
+    std::vector<size_t> material_patches;
+    size_t bytes = 0;
 };
 
 struct lod_transition;

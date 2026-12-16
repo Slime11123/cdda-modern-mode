@@ -251,16 +251,7 @@ std::optional<frame_inputs> frame_history::prepare( const fp3d_snapshot::scene_s
                      overhead ? std::max( 1.f, camera.eye.height / fp3d_camera::eye_height ) : 1.f );
     std::array<float, 3> relative_eye{};
     if( overhead ) {
-        fp3d_camera::offset player;
-        if( scene.rider ) {
-            player.x = static_cast<float>( scene.rider->world_x - scene.origin.x() );
-            player.y = static_cast<float>( scene.rider->world_y - scene.origin.y() );
-            player.height = scene.rider->eye +
-                            ( scene.rider->storey - scene.origin.z() ) * fp3d_camera::floor_height;
-        } else if( scene.player_crouching ) {
-            player.height -= .43f;
-        }
-        player.height = scene.submerged_eye_height.value_or( player.height );
+        const auto player = scene.player_eye();
         relative_eye = { camera.eye.x - player.x, camera.eye.height - player.height, camera.eye.y - player.y };
     }
     return frame_inputs{

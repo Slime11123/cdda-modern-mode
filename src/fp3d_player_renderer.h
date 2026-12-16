@@ -2,12 +2,14 @@
 #ifndef CATA_SRC_FP3D_PLAYER_RENDERER_H
 #define CATA_SRC_FP3D_PLAYER_RENDERER_H
 
+#include <array>
 #include <functional>
 #include <memory>
 #include <optional>
 #include <string>
 #include <vector>
 
+#include "fp3d_geometry.h"
 #include "fp3d_gpu_mesh.h"
 #include "fp3d_gpu_textured.h"
 #include "fp3d_player_model.h"
@@ -42,6 +44,13 @@ struct weapon_attachment_profile {
     std::optional<node_transform> player_model_offset;
 };
 
+struct iris_toon {
+    std::array<float, 4> shade_shift{};
+    std::array<float, 4> rim_power{};
+    // Enabled, highlight transition width, rim lift, textured shade.
+    std::array<float, 4> params{};
+};
+
 struct iris_draw {
     fp3d_gpu::indexed_draw geometry;
     SDL_GPUTextureSamplerBinding albedo;
@@ -52,6 +61,7 @@ struct iris_draw {
     Uint32 distant_count;
     bool distant_color = false;
     std::array<float, 3> anchor{};
+    iris_toon toon{};
 };
 
 class player_renderer
@@ -76,6 +86,8 @@ class player_renderer
         model_features features() const;
         // Current hand in renderer axes relative to the avatar's feet, before placement and display scale.
         std::optional<matrix4> hand_attachment( avatar_hand hand ) const;
+        void select_held_item( const std::string &id );
+        void append_held_mesh( fp3d_geometry::mesh &out ) const;
         void reset_playback();
         player_frame_stamp frame_stamp() const;
         bool has_transparent_materials() const;

@@ -83,6 +83,9 @@ struct shader_layout {
     std::set<std::string> buffer_mipmaps;
     std::map<std::string, std::array<float, 4>> buffer_clear_colors;
     std::optional<unsigned> shadow_resolution;
+    std::optional<float> shadow_distance;
+    std::optional<float> shadow_render_mul;
+    std::optional<float> voxel_distance;
     std::optional<unsigned> noise_resolution;
     std::optional<float> wetness_half_life;
     std::optional<float> dryness_half_life;

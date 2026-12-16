@@ -1,3 +1,4 @@
+#include "fp3d_ui_language.h"
 #include "fp3d_entry.h"
 #if defined(TILES) && defined(ENABLE_FP3D)
 #include <algorithm>
@@ -83,23 +84,23 @@ bool timeline::active() const
 summary capture( const avatar &you )
 {
     summary result;
-    result.day = "第 " + std::to_string( std::max( 0,
-                                          to_days<int>( calendar::turn - calendar::start_of_game ) ) + 1 ) + " 天";
+    result.day = fp3d_ui::text( "Day ", "第 " ) + std::to_string( std::max( 0,
+                                          to_days<int>( calendar::turn - calendar::start_of_game ) ) + 1 ) + fp3d_ui::text( "", " 天" );
     result.date = display::date_string() + " " + display::time_string( you );
     const std::string profession = !you.custom_profession.empty() ? you.custom_profession :
-                                   you.prof ? you.prof->gender_appropriate_name( you.male ) : "幸存者";
+                                   you.prof ? you.prof->gender_appropriate_name( you.male ) : fp3d_ui::text( "Survivor", "幸存者" );
     auto &weather = get_weather();
     std::string location = remove_color_tags( overmap_buffer.get_description_at( you.pos_abs_sm() ) );
     location = location.substr( 0, location.find( '\n' ) );
     result.rows = {{
-            { "姓名", you.name },
-            { "职业", profession },
-            { "位置", location },
+            { fp3d_ui::text( "Name", "姓名" ), you.name },
+            { fp3d_ui::text( "Profession", "职业" ), profession },
+            { fp3d_ui::text( "Location", "位置" ), location },
             {
-                "天气", weather.weather_id->name.translated() + "，" +
+                fp3d_ui::text( "Weather", "天气" ), weather.weather_id->name.translated() + fp3d_ui::text( ", ", "，" ) +
                                                   display::get_temp( you )
             },
-            { "击杀数", std::to_string( g->get_kill_tracker().total_kill_count() ) }
+            { fp3d_ui::text( "Kills", "击杀数" ), std::to_string( g->get_kill_tracker().total_kill_count() ) }
         }
     };
     return result;

@@ -3,6 +3,7 @@
 #define CATA_SRC_FP3D_ABILITIES_H
 
 #if defined(TILES) && defined(ENABLE_FP3D)
+#include <array>
 #include <variant>
 #include <vector>
 
@@ -13,9 +14,11 @@ class avatar;
 namespace fp3d_abilities
 {
 enum class bionic_control { power, weapon, fuel };
+inline constexpr std::array<int, 7> fuel_limits = { 100, 90, 70, 50, 30, 10, -1 };
 struct bionic_request {
     unsigned int uid;
     bionic_control control;
+    int fuel_percent = 0; // Zero opens the classic chooser. Negative one disables the limit.
 };
 using ability_request = std::variant<trait_id, bionic_request, matype_id, bool>;
 

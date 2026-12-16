@@ -1,3 +1,4 @@
+#include "fp3d_menu.h"
 #include "panels.h"
 
 #include <algorithm>
@@ -805,7 +806,20 @@ void panel_manager::show_adm()
 
         ui_manager::redraw();
 
-        const std::string action = ctxt.handle_input();
+        const std::string action = fp3d_menu::read( ctxt, {
+            { {}, w_left, [&]( int y ) {
+                if( !swapping && row_indices.count( start + y ) ) {
+                    current_col = 0;
+                    current_row = start + y;
+                }
+            }, {} },
+            { {}, w_center, {}, {} },
+            { {}, w_right, [&]( int y ) {
+                if( !swapping && static_cast<size_t>( y ) < layouts.size() ) {
+                    current_col = 2;
+                    current_row = y;
+                }
+            }, {} } } );
         if( action == "UP" ) {
             if( current_row > 0 ) {
                 current_row -= 1;

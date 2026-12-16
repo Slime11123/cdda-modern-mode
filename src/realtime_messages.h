@@ -1,0 +1,28 @@
+#pragma once
+
+#include <string>
+
+class Character;
+
+namespace realtime
+{
+// Native actions can call add_msg() deep inside callbacks. Bind those calls
+// to the acting player without changing the local avatar or the game map.
+class scoped_player_messages
+{
+    public:
+        // A null recipient discards messages during remote character loading.
+        explicit scoped_player_messages( const Character *recipient );
+        ~scoped_player_messages();
+        scoped_player_messages( const scoped_player_messages & ) = delete;
+        scoped_player_messages &operator=( const scoped_player_messages & ) = delete;
+
+        // True means the text must not enter the local player's log.
+        static bool redirect( const std::string &text );
+
+    private:
+        const Character *recipient;
+        const scoped_player_messages *previous;
+        static thread_local const scoped_player_messages *current;
+};
+}

@@ -1,3 +1,4 @@
+#include "fp3d_menu.h"
 #include "game.h" // IWYU pragma: associated
 
 #include <algorithm>
@@ -331,7 +332,31 @@ void diary::show_diary_ui( diary *c_diary )
         ui_desc.invalidate_ui();
         ui_info.invalidate_ui();
         ui_manager::redraw_invalidated();
-        const std::string action = ctxt.handle_input();
+        const std::string action = fp3d_menu::read( ctxt, {
+            { {}, w_pages, [&]( int y ) {
+                const int n = std::max( 1, getmaxy( w_pages ) - 2 );
+                int &page = selected[window_mode::PAGE_WIN];
+                const int i = page / n * n + y - 1;
+                if( y > 0 && y <= n && i < static_cast<int>( c_diary->pages.size() ) ) {
+                    currwin = window_mode::PAGE_WIN;
+                    page = i;
+                } }, {} },
+            { c_diary->get_head_text(), w_text, [&]( int y ) {
+                currwin = window_mode::TEXT_WIN;
+                const int n = std::max( 1, getmaxy( w_text ) );
+                const int i = selected[currwin] / n * n + y;
+                if( i < static_cast<int>( text_to_list_scrollable( w_text, c_diary->get_page_text(), false ).size() ) ) {
+                    selected[currwin] = i;
+                }
+            }, {} },
+            { {}, w_changes, [&]( int y ) {
+                currwin = window_mode::CHANGE_WIN;
+                const int n = std::max( 1, getmaxy( w_changes ) );
+                const int i = selected[currwin] / n * n + y;
+                if( i < static_cast<int>( c_diary->change_list.size() ) ) {
+                    selected[currwin] = i;
+                }
+            }, {} } } );
         if( action == "LEFT" || action == "PREV_TAB" || action == "RIGHT" || action == "NEXT_TAB" ) {
             // necessary to use inc_clamp_wrap()
             static_assert( static_cast<int>( window_mode::FIRST_WIN ) == 0 );

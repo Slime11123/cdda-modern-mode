@@ -11,6 +11,7 @@
 #include <string>
 #include <tuple>
 
+#include "avatar.h"
 #include "basecamp.h"
 #include "calendar.h"
 #include "cata_assert.h"
@@ -38,6 +39,7 @@
 #include "overmap_types.h"
 #include "path_info.h"
 #include "point.h"
+#include "realtime_regions.h"
 #include "rng.h"
 #include "simple_pathfinding.h"
 #include "string_formatter.h"
@@ -628,23 +630,42 @@ void overmapbuffer::add_nemesis( const tripoint_abs_omt &p )
 
 }
 
+std::vector<overmap *> overmapbuffer::active_monster_overmaps()
+{
+    constexpr int radius = MAPSIZE * 2;
+    auto result = get_overmaps_near( get_player_character().pos_abs_sm(), radius );
+    for( const auto &entry : realtime::online_guests() ) {
+        if( entry.second->is_dead_state() ) {
+            continue;
+        }
+        for( overmap *om : get_overmaps_near( entry.second->pos_abs_sm(), radius ) ) {
+            if( std::find( result.begin(), result.end(), om ) == result.end() ) {
+                result.push_back( om );
+            }
+        }
+    }
+    return result;
+}
+
 void overmapbuffer::process_mongroups()
 {
-    // arbitrary radius to include nearby overmaps (aside from the current one)
-    const int radius = MAPSIZE * 2;
-    const tripoint_abs_sm center = get_player_character().pos_abs_sm();
-    for( overmap *&om : get_overmaps_near( center, radius ) ) {
+    for( overmap *om : active_monster_overmaps() ) {
         om->process_mongroups();
     }
 }
 
 void overmapbuffer::move_hordes()
 {
-    // arbitrary radius to include nearby overmaps (aside from the current one)
-    const int radius = MAPSIZE * 2;
-    const tripoint_abs_sm center = get_player_character().pos_abs_sm();
-    for( overmap *&om : get_overmaps_near( center, radius ) ) {
+    const auto active = active_monster_overmaps();
+    for( overmap *om : active ) {
         om->move_hordes();
+    }
+    // Transfer across loaded borders only after every overmap has stepped.
+    // Otherwise a group entering a second player's area can move twice.
+    if( !realtime::online_guests().empty() ) {
+        for( overmap *om : active ) {
+            fix_mongroups( *om );
+        }
     }
 }
 
@@ -692,7 +713,8 @@ std::vector<mongroup *> overmapbuffer::groups_at( const tripoint_abs_sm &p )
     auto groups_range = om.zg.equal_range( tripoint_om_sm( sm_within_om, p.z() ) );
     for( auto it = groups_range.first; it != groups_range.second; ++it ) {
         mongroup &mg = it->second;
-        if( mg.empty() ) {
+        // A group awaiting an unloaded neighbour has a wrapped local key.
+        if( mg.empty() || mg.abs_pos != p ) {
             continue;
         }
         result.push_back( &mg );

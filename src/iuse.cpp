@@ -23,6 +23,7 @@
 
 #include "action.h"
 #include "activity_actor_definitions.h"
+#include "activity_handlers.h"
 #include "avatar.h"
 #include "avatar_action.h"
 #include "bionics.h"
@@ -90,6 +91,11 @@
 #include "mtype.h"
 #include "music.h"
 #include "mutation.h"
+#include "realtime_modal_input.h"
+#include "realtime_robot.h"
+#include "realtime_field_work.h"
+#include "realtime_item_work.h"
+#include "realtime_toolmod.h"
 #include "npc.h"
 #include "omdata.h"
 #include "options.h"
@@ -126,7 +132,9 @@
 #include "units_utility.h"
 #include "value_ptr.h"
 #include "veh_interact.h"
+#include "veh_utils.h"
 #include "vehicle.h"
+#include "realtime_vehicle.h"
 #include "viewer.h"
 #include "vitamin.h"
 #include "vpart_position.h"
@@ -1764,7 +1772,8 @@ std::optional<int> iuse::remove_all_mods( Character *p, item *, const tripoint_b
     return 0;
 }
 
-static bool good_fishing_spot( const tripoint_bub_ms &pos, Character *p )
+static bool good_fishing_spot( const tripoint_bub_ms &pos, Character *p,
+                               std::unordered_set<tripoint_abs_ms> *water = nullptr )
 {
     std::unordered_set<tripoint_bub_ms> fishable_locations = g->get_fishable_locations_bub( 60, pos );
     std::vector<monster *> fishables = g->get_fishable_monsters( fishable_locations );
@@ -1782,6 +1791,35 @@ static bool good_fishing_spot( const tripoint_bub_ms &pos, Character *p )
         p->add_msg_if_player( m_info, _( "You doubt you will have much luck catching fish here." ) );
         return false;
     }
+    if( water ) {
+        water->reserve( fishable_locations.size() );
+        for( const auto &tile : fishable_locations ) {
+            water->insert( here.get_abs( tile ) );
+        }
+    }
+    return true;
+}
+
+bool realtime::fish_at( Character &who, const item_location &rod, const tripoint_bub_ms &tile )
+{
+    map &here = get_map();
+    std::unordered_set<tripoint_abs_ms> water;
+    if( !rod || !realtime_transfer_reachable( rod, who ) || rod->is_broken() ||
+        who.is_mounted() || who.is_underwater() || !here.inbounds( tile ) ||
+        tile.z() != who.posz() || square_dist( who.pos_bub( here ), tile ) > 1 ||
+        !here.has_flag( ter_furn_flag::TFLAG_FISHABLE, tile ) ||
+        !good_fishing_spot( tile, &who, &water ) ) {
+        return false;
+    }
+    who.add_msg_if_player( _( "You cast your line and wait to hook something…" ) );
+    player_activity work( ACT_FISH, to_moves<int>( 5_hours ), 0, 0, rod->tname() );
+    work.targets.push_back( rod );
+    work.placement = here.get_abs( tile );
+    work.coord_set = std::move( water );
+    work.str_values = { "realtime_tool", here.ter( tile ).id().str(),
+                        here.furn( tile ).id().str(), rod->typeId().str() };
+    work.values = { 0 };
+    who.assign_activity( work );
     return true;
 }
 
@@ -1795,9 +1833,30 @@ std::optional<int> iuse::fishing_rod( Character *p, item *it, const tripoint_bub
         return std::nullopt;
     }
     map &here = get_map();
+    const bool live = p->is_avatar() && get_creature_tracker().continuous_projection();
+    item_location rod;
+    if( live ) {
+        if( p->has_item( *it ) ) {
+            rod = item_location( *p, it );
+        } else {
+            const auto nearby = p->nearby( [it]( const item *candidate, const item * ) {
+                return candidate == it;
+            } );
+            if( !nearby.empty() ) {
+                rod = nearby.front();
+            }
+        }
+        if( !realtime_transfer_reachable( rod, *p ) || rod->is_broken() || p->is_underwater() ) {
+            return std::nullopt;
+        }
+    }
     std::optional<tripoint_bub_ms> found;
     for( const tripoint_bub_ms &pnt : here.points_in_radius( p->pos_bub(), 1 ) ) {
-        if( here.has_flag( ter_furn_flag::TFLAG_FISHABLE, pnt ) && good_fishing_spot( pnt, p ) ) {
+        if( live ) {
+            if( realtime::fish_at( *p, rod, pnt ) ) {
+                return 0;
+            }
+        } else if( here.has_flag( ter_furn_flag::TFLAG_FISHABLE, pnt ) && good_fishing_spot( pnt, p ) ) {
             found = pnt;
             break;
         }
@@ -2899,6 +2958,19 @@ std::optional<int> iuse::crowbar( Character *p, item *it, const tripoint_bub_ms 
     return std::nullopt;
 }
 
+void realtime::till_at( Character &who, item &tool, const tripoint_bub_ms &tile )
+{
+    map &here = get_map();
+    who.add_msg_if_player( _( "You start churning up the earth here." ) );
+    who.assign_activity( churn_activity_actor( 18000, item_location( who, &tool ) ) );
+    who.activity.placement = here.get_abs( tile );
+    if( who.is_avatar() && get_creature_tracker().continuous_projection() ) {
+        who.activity.targets = { item_location( who, &tool ) };
+        who.activity.str_values = { "realtime_till", here.ter( tile ).id().str(),
+                                    here.furn( tile ).id().str(), tool.typeId().str() };
+    }
+}
+
 std::optional<int> iuse::makemound( Character *p, item *it, const tripoint_bub_ms & )
 {
     if( !p ) {
@@ -2924,9 +2996,7 @@ std::optional<int> iuse::makemound( Character *p, item *it, const tripoint_bub_m
     map &here = get_map();
     if( here.has_flag( ter_furn_flag::TFLAG_PLOWABLE, pnt ) &&
         !here.has_flag( ter_furn_flag::TFLAG_PLANT, pnt ) ) {
-        p->add_msg_if_player( _( "You start churning up the earth here." ) );
-        p->assign_activity( churn_activity_actor( 18000, item_location( *p, it ) ) );
-        p->activity.placement = here.get_abs( pnt );
+        realtime::till_at( *p, *it, pnt );
         return 1;
     } else {
         p->add_msg_if_player( _( "You can't churn up this ground." ) );
@@ -3147,6 +3217,8 @@ static std::optional<int> dig_tool( Character *p, item *it, const tripoint_bub_m
     p->assign_activity( activity, moves );
     p->activity.targets.emplace_back( *p, it );
     p->activity.placement = here.get_abs( pnt );
+    const item_location tool = p->activity.targets.front();
+    realtime::remember_tool_site( p->activity, *p, here, pnt, tool );
 
     // You can mine either furniture or terrain, and furniture goes first,
     // according to @ref map::bash_ter_furn()
@@ -4165,9 +4237,26 @@ std::optional<int> iuse::gasmask( Character *p, item *it, const tripoint_bub_ms 
     return 0;
 }
 
-std::optional<int> iuse::portable_game( Character *p, item *it, const tripoint_bub_ms & )
+static item_location leisure_target( Character &who, item *target )
 {
-    const map &here = get_map();
+    if( who.is_avatar() && get_creature_tracker().continuous_projection() &&
+        !who.has_item( *target ) ) {
+        const auto nearby = who.nearby( [target]( const item *candidate, const item * ) {
+            return candidate == target;
+        } );
+        return nearby.empty() ? item_location() : nearby.front();
+    }
+    return item_location( who, target );
+}
+
+static std::optional<int> play_game_on_device( Character *p, item *it, const item_location &cabinet )
+{
+    map &here = get_map();
+    const bool installed = static_cast<bool>( cabinet );
+    const auto site = installed ? veh_utils::arcade_site( *p, here, cabinet ) : std::string();
+    if( installed && ( site.empty() || p->activity ) ) {
+        return std::nullopt;
+    }
 
     if( p->is_npc() ) {
         // Long action
@@ -4187,23 +4276,46 @@ std::optional<int> iuse::portable_game( Character *p, item *it, const tripoint_b
         return std::nullopt;
     } else {
         std::string loaded_software = "robot_finds_kitten";
-        // number of nearby friends with gaming devices
-        std::vector<npc *> friends_w_game = g->get_npcs_if( [&it, p, &here]( const npc & n ) {
-            return n.is_player_ally() && p->sees( here,  n ) &&
+        const bool live = realtime::live_menu_active();
+        const auto device = it->get_safe_reference();
+        const auto device_type = it->typeId();
+        const auto origin = p->pos_abs();
+        const bool carried = live && p->has_item( *it );
+        const auto available = [&]() {
+            return device.get() == it && it->typeId() == device_type && !p->is_dead_state() &&
+                   !p->in_sleep_state() && !p->is_underwater() && p->pos_abs() == origin &&
+                   ( !carried || p->has_item( *it ) ) &&
+                   ( installed ? veh_utils::arcade_site( *p, here, cabinet ) == site :
+                     device_type == itype_arcade_machine || it->ammo_sufficient( p ) );
+        };
+        realtime::scoped_menu_target keep_device( available );
+        const auto can_join = [&]( const npc &n ) {
+            return ( !live || ( !n.is_dead_state() && !n.activity && !n.in_sleep_state() ) ) &&
+                   n.is_player_ally() && p->sees( here, n ) &&
                    n.can_hear( p->pos_bub(), p->get_shout_volume() ) &&
-            n.has_item_with( [&it]( const item & i ) {
-                return i.typeId() == it->typeId() && i.ammo_sufficient( nullptr );
+            n.has_item_with( [&]( const item &i ) {
+                return i.typeId() == device_type && i.ammo_sufficient( nullptr );
             } );
-        } );
+        };
+        std::vector<npc *> friends_w_game;
+        if( !installed ) {
+            friends_w_game = g->get_npcs_if( can_join );
+        }
+        std::vector<character_id> invited;
+        if( live ) {
+            for( const npc *person : friends_w_game ) {
+                invited.push_back( person->getID() );
+            }
+            friends_w_game.clear();
+        }
+        const bool offered_group = live ? !invited.empty() : !friends_w_game.empty();
 
         uilist as_m;
         as_m.text = _( "What do you want to play?" );
-        as_m.entries.emplace_back( 1, true, '1', _( "robotfindskitten" ) );
-        as_m.entries.emplace_back( 2, true, '2', _( "S N A K E" ) );
-        as_m.entries.emplace_back( 3, true, '3', _( "Sokoban" ) );
-        as_m.entries.emplace_back( 4, true, '4', _( "Minesweeper" ) );
-        as_m.entries.emplace_back( 5, true, '5', _( "Lights on!" ) );
-        if( friends_w_game.empty() ) {
+        for( int program = 1; program <= portable_program_count; ++program ) {
+            as_m.entries.emplace_back( program, true, '0' + program, portable_program_name( program ) );
+        }
+        if( !offered_group ) {
             as_m.entries.emplace_back( 6, true, '6', _( "Play anything for a while" ) );
         } else {
             as_m.entries.emplace_back( 6, true, '6', _( "Play something with friends" ) );
@@ -4211,29 +4323,35 @@ std::optional<int> iuse::portable_game( Character *p, item *it, const tripoint_b
         }
         as_m.query();
 
+        if( live ) {
+            if( realtime::modal_input_interrupted() || !available() || p->activity ) {
+                return std::nullopt;
+            }
+            if( offered_group && as_m.ret == 6 ) {
+                friends_w_game = g->get_npcs_if( [&]( const npc &person ) {
+                    return std::find( invited.begin(), invited.end(), person.getID() ) != invited.end() &&
+                           can_join( person );
+                } );
+                if( friends_w_game.empty() ) {
+                    return std::nullopt;
+                }
+            }
+        }
         bool w_friends = false;
         switch( as_m.ret ) {
             case 1:
-                loaded_software = "robot_finds_kitten";
-                break;
             case 2:
-                loaded_software = "snake_game";
-                break;
             case 3:
-                loaded_software = "sokoban_game";
-                break;
             case 4:
-                loaded_software = "minesweeper_game";
-                break;
             case 5:
-                loaded_software = "lightson_game";
+                loaded_software = portable_program( as_m.ret );
                 break;
             case 6:
                 loaded_software = "null";
                 w_friends = !friends_w_game.empty();
                 break;
             case 7: {
-                if( friends_w_game.empty() ) {
+                if( !offered_group ) {
                     return std::nullopt;
                 }
                 loaded_software = "null";
@@ -4244,6 +4362,19 @@ std::optional<int> iuse::portable_game( Character *p, item *it, const tripoint_b
                 return std::nullopt;
         }
 
+        // Resolve every device before assigning the first participant.
+        std::vector<item *> devices;
+        if( w_friends ) {
+            for( npc *person : friends_w_game ) {
+                const auto candidates = person->cache_get_items_with( device_type, []( const item &i ) {
+                    return i.ammo_sufficient( nullptr );
+                } );
+                if( candidates.empty() ) {
+                    return std::nullopt;
+                }
+                devices.push_back( candidates.front() );
+            }
+        }
         //Play in 15-minute chunks
         const int moves = to_moves<int>( 15_minutes );
         size_t num_friends = w_friends ? friends_w_game.size() : 0;
@@ -4254,9 +4385,19 @@ std::optional<int> iuse::portable_game( Character *p, item *it, const tripoint_b
             winner = friends_w_game[winner - 1]->getID().get_value();
         }
         player_activity game_act( ACT_GENERIC_GAME, to_moves<int>( 1_hours ), num_friends,
-                                  p->get_item_position( it ), w_friends ? "gaming with friends" : "gaming" );
+                                  installed ? 0 : p->get_item_position( it ), w_friends ? "gaming with friends" : "gaming" );
         game_act.values.emplace_back( winner );
 
+        // Commit the selected cabinet before reporting that play has started.
+        if( installed ) {
+            if( loaded_software != "null" ) {
+                game_act = player_activity( ACT_GAME, moves, -1, 0, "gaming" );
+            }
+            if( !veh_utils::bind_arcade( game_act, *p, here, cabinet, loaded_software ) ) {
+                p->add_msg_if_player( m_info, _( "You can't do that right now." ) );
+                return std::nullopt;
+            }
+        }
         if( w_friends ) {
             std::string it_name = it->type_name( num_friends + 1 );
             if( num_friends > 1 ) {
@@ -4265,29 +4406,51 @@ std::optional<int> iuse::portable_game( Character *p, item *it, const tripoint_b
             } else {
                 p->add_msg_if_player( _( "You and your friend play on your %s for a while." ), it_name );
             }
-            for( npc *n : friends_w_game ) {
-                std::vector<item *> nit = n->cache_get_items_with( it->typeId(), []( const item & i ) {
-                    return i.ammo_sufficient( nullptr );
-                } );
+            for( size_t index = 0; index < num_friends; ++index ) {
+                npc *n = friends_w_game[index];
                 n->assign_activity( game_act );
-                n->activity.targets.emplace_back( *n, nit.front() );
-                n->activity.position = n->get_item_position( nit.front() );
+                n->activity.targets.emplace_back( *n, devices[index] );
+                n->activity.position = n->get_item_position( devices[index] );
             }
         } else {
             p->add_msg_if_player( _( "You play on your %s for a while." ), it->tname() );
         }
-        if( loaded_software == "null" ) {
+        if( installed ) {
             p->assign_activity( game_act );
-            p->activity.targets.emplace_back( *p, it );
+            if( loaded_software == "null" ) {
+                return 0;
+            }
+        } else if( loaded_software == "null" ) {
+            if( get_creature_tracker().continuous_projection() ) {
+                game_act.targets.push_back( leisure_target( *p, it ) );
+                p->assign_activity( game_act );
+            } else {
+                p->assign_activity( game_act );
+                p->activity.targets.emplace_back( *p, it );
+            }
             return 0;
+        } else if( get_creature_tracker().continuous_projection() ) {
+            player_activity play( ACT_GAME, moves, -1, 0, "gaming" );
+            play.targets.push_back( leisure_target( *p, it ) );
+            play.str_values.push_back( loaded_software );
+            p->assign_activity( play );
+        } else {
+            p->assign_activity( ACT_GAME, moves, -1, 0, "gaming" );
+            p->activity.targets.emplace_back( *p, it );
         }
-        p->assign_activity( ACT_GAME, moves, -1, 0, "gaming" );
-        p->activity.targets.emplace_back( *p, it );
         std::map<std::string, std::string> game_data;
         game_data.clear();
         int game_score = 0;
 
         play_videogame( loaded_software, game_data, game_score );
+        if( live && ( realtime::modal_input_interrupted() || !available() ||
+                      ( loaded_software == "minesweeper_game" && game_score == 0 ) ) ) {
+            if( p->activity.id() == ACT_GAME && !p->activity.targets.empty() &&
+                p->activity.targets.front().get_item() == device.get() ) {
+                p->cancel_activity();
+            }
+            return std::nullopt;
+        }
 
         if( game_data.find( "end_message" ) != game_data.end() ) {
             p->add_msg_if_player( game_data["end_message"] );
@@ -4306,6 +4469,18 @@ std::optional<int> iuse::portable_game( Character *p, item *it, const tripoint_b
 
     }
     return 0;
+}
+
+std::optional<int> iuse::portable_game( Character *p, item *it, const tripoint_bub_ms & )
+{
+    return play_game_on_device( p, it, item_location() );
+}
+
+void veh_utils::play_arcade( Character &who, item_location cabinet )
+{
+    if( realtime::live_menu_active() && cabinet && !realtime::modal_input_interrupted() ) {
+        play_game_on_device( &who, cabinet.get_item(), cabinet );
+    }
 }
 
 std::optional<int> iuse::fitness_check( Character *p, item *it, const tripoint_bub_ms & )
@@ -4383,6 +4558,12 @@ std::optional<int> iuse::hand_crank( Character *p, item *it, const tripoint_bub_
                                   it->magazine_current()->tname() );
             p->assign_activity( ACT_HAND_CRANK, moves, -1, 0, "hand-cranking" );
             p->activity.targets.emplace_back( *p, it );
+            if( p->is_avatar() && get_creature_tracker().continuous_projection() ) {
+                const item_location charger = p->activity.targets.front();
+                p->activity.targets.emplace_back( charger, magazine );
+                p->activity.values = { 0, 0 };
+                activity_handlers::update_realtime_charger( p->activity, *p, false );
+            }
         } else {
             p->add_msg_if_player( _( "You could use the %s to charge its %s, but it's already charged." ),
                                   it->tname(), magazine->tname() );
@@ -4427,8 +4608,14 @@ std::optional<int> iuse::vibe( Character *p, item *it, const tripoint_bub_ms & )
             p->add_msg_if_player( _( "You whip out your %s and start getting the tension out." ),
                                   it->tname() );
         }
-        p->assign_activity( ACT_VIBE, moves, -1, 0, "de-stressing" );
-        p->activity.targets.emplace_back( *p, it );
+        if( p->is_avatar() && get_creature_tracker().continuous_projection() ) {
+            player_activity relax( ACT_VIBE, moves, -1, 0, "de-stressing" );
+            relax.targets.push_back( leisure_target( *p, it ) );
+            p->assign_activity( relax );
+        } else {
+            p->assign_activity( ACT_VIBE, moves, -1, 0, "de-stressing" );
+            p->activity.targets.emplace_back( *p, it );
+        }
     }
     return 1;
 }
@@ -4642,6 +4829,36 @@ void iuse::cut_log_into_planks( Character &p )
     p.activity.placement = get_map().get_abs( p.pos_bub() );
 }
 
+bool realtime::cut_planks_at( Character &who, item &tool, const item_location &log,
+                              const tripoint_bub_ms &tile )
+{
+    const item_location saw( who, &tool );
+    map &here = get_map();
+    if( !saw || !log || log->typeId() != itype_log || who.activity ||
+        !here.inbounds( tile ) || tile.z() != who.posz() || square_dist( who.pos_bub( here ), tile ) > 1 ||
+        !( ( log.held_by( who ) && tile == who.pos_bub( here ) ) ||
+           ( log.where() == item_location::type::map && log.pos_abs() == here.get_abs( tile ) ) ) ) {
+        return false;
+    }
+    player_activity job( chop_planks_activity_actor( to_moves<int>( 20_minutes ) ) );
+    remember_tool_site( job, who, here, tile, saw );
+    if( job.targets.empty() ) {
+        return false;
+    }
+    job.targets.push_back( log );
+    who.assign_activity( job );
+    return true;
+}
+
+static std::optional<int> start_realtime_planks( Character &who, item &tool,
+        const item_location &log, const map &here )
+{
+    if( !realtime::cut_planks_at( who, tool, log, who.pos_bub( here ) ) ) {
+        return std::nullopt;
+    }
+    return 1;
+}
+
 std::optional<int> iuse::lumber( Character *p, item *it, const tripoint_bub_ms & )
 {
     if( !p ) {
@@ -4656,6 +4873,9 @@ std::optional<int> iuse::lumber( Character *p, item *it, const tripoint_bub_ms &
     // Check if player is standing on any lumber
     for( item &i : here.i_at( p->pos_bub() ) ) {
         if( i.typeId() == itype_log ) {
+            if( p->is_avatar() && get_creature_tracker().continuous_projection() ) {
+                return start_realtime_planks( *p, *it, item_location( map_cursor( p->pos_bub() ), &i ), here );
+            }
             here.i_rem( p->pos_bub(), &i );
             cut_log_into_planks( *p );
             return 1;
@@ -4676,12 +4896,15 @@ std::optional<int> iuse::lumber( Character *p, item *it, const tripoint_bub_ms &
         p->add_msg_if_player( m_info, _( "You don't have that item!" ) );
         return std::nullopt;
     }
+    if( p->is_avatar() && get_creature_tracker().continuous_projection() ) {
+        return start_realtime_planks( *p, *it, loc, here );
+    }
     p->i_rem( &*loc );
     cut_log_into_planks( *p );
     return 1;
 }
 
-static int chop_moves( Character *p, item *it )
+int realtime::chop_moves( Character *p, item *it )
 {
     // quality of tool
     const int quality = it->get_quality( qual_AXE );
@@ -4730,10 +4953,27 @@ std::optional<int> iuse::chop_tree( Character *p, item *it, const tripoint_bub_m
     if( p->is_avatar() && !g->warn_player_maybe_anger_local_faction( true ) ) {
         return std::nullopt; // player declined to anger locals
     }
-    int moves = chop_moves( p, it );
+    int moves = realtime::chop_moves( p, it );
     const std::vector<Character *> helpers = p->get_crafting_helpers();
     for( std::size_t i = 0; i < helpers.size() && i < 3; i++ ) {
         add_msg( m_info, _( "%s helps with this task…" ), helpers[i]->get_name() );
+    }
+    if( p->is_avatar() && get_creature_tracker().continuous_projection() ) {
+        const auto site = here.get_abs( pnt );
+        const item_location tool( *p, it );
+        const auto tree = here.ter( pnt );
+        const auto dir = choose_direction( _( "Select a direction for the tree to fall in." ) );
+        const auto tile = here.get_bub( site );
+        if( !dir || ( !dir->x() && !dir->y() ) || !tool || p->activity ||
+            !here.inbounds( tile ) || here.ter( tile ) != tree || !f( tile ) ||
+            tile.z() != p->posz() || square_dist( tile, p->pos_bub( here ) ) > 1 ) {
+            return std::nullopt;
+        }
+        player_activity job( chop_tree_activity_actor( moves, tool ) );
+        realtime::remember_tool_site( job, *p, here, tile, tool );
+        job.values = { 0, dir->x(), dir->y() };
+        p->assign_activity( job );
+        return 1;
     }
     p->assign_activity( chop_tree_activity_actor( moves, item_location( *p, it ) ) );
     p->activity.placement = here.get_abs( pnt );
@@ -4775,15 +5015,34 @@ std::optional<int> iuse::chop_logs( Character *p, item *it, const tripoint_bub_m
         return std::nullopt;
     }
 
-    int moves = chop_moves( p, it );
-    const std::vector<Character *> helpers = p->get_crafting_helpers();
+    if( !realtime::chop_logs_at( *p, *it, pnt ) ) {
+        return std::nullopt;
+    }
+    return 1;
+}
+
+bool realtime::chop_logs_at( Character &who, item &axe, const tripoint_bub_ms &pnt )
+{
+    map &here = get_map();
+    int moves = chop_moves( &who, &axe );
+    const std::vector<Character *> helpers = who.get_crafting_helpers();
     for( std::size_t i = 0; i < helpers.size() && i < 3; i++ ) {
         add_msg( m_info, _( "%s helps with this task…" ), helpers[i]->get_name() );
     }
-    p->assign_activity( chop_logs_activity_actor( moves, item_location( *p, it ) ) );
-    p->activity.placement = here.get_abs( pnt );
+    if( who.is_avatar() && get_creature_tracker().continuous_projection() ) {
+        const item_location tool( who, &axe );
+        if( !tool || who.activity ) {
+            return false;
+        }
+        player_activity job( chop_logs_activity_actor( moves, tool ) );
+        realtime::remember_tool_site( job, who, here, pnt, tool );
+        who.assign_activity( job );
+        return true;
+    }
+    who.assign_activity( chop_logs_activity_actor( moves, item_location( who, &axe ) ) );
+    who.activity.placement = here.get_abs( pnt );
 
-    return 1;
+    return true;
 }
 
 std::optional<int> iuse::oxytorch( Character *p, item *it, const tripoint_bub_ms & )
@@ -5015,11 +5274,37 @@ std::optional<int> iuse::handle_ground_graffiti( Character &p, item *it, const s
     }
 }
 
+static int heat_duration( const item &heat )
+{
+    // simulates heat capacity of food, more weight = longer heating time
+    // this is x2 to simulate larger delta temperature of frozen food in relation to
+    // heating non-frozen food (x1); no real life physics here, only approximations
+    int duration = to_turns<int>( time_duration::from_seconds( to_gram( heat.weight() ) ) ) * 10;
+    if( heat.has_own_flag( flag_FROZEN ) && !heat.has_flag( flag_EATEN_COLD ) ) {
+        duration *= 2;
+    }
+    return duration;
+}
+
+bool realtime::heat_with_pack( Character &who, const item_location &food, item_location pack )
+{
+    if( !pack || !food || !food.held_by( who ) || !pack.held_by( who ) || &*food == &*pack ||
+        !pack->type->get_use( "HEATPACK" ) || pack->is_broken() || !pack->is_owned_by( who, true ) ||
+        !food->is_owned_by( who, true ) || !food->is_food() ||
+        ( food->made_of_from_type( phase_id::LIQUID ) && food.where() != item_location::type::container ) ||
+        !heat_activity_actor::start_realtime_single( who, food, heat_duration( *food ), false ) ) {
+        return false;
+    }
+    pack->convert( itype_heatpack_used, &who );
+    pack.on_contents_changed();
+    return true;
+}
+
 /**
  * Heats up a food item.
  * @return 1 if an item was heated, false if nothing was heated.
  */
-static bool heat_item( Character &p )
+static bool heat_item( Character &p, bool needs_fire = false )
 {
     map &here = get_map();
 
@@ -5035,12 +5320,13 @@ static bool heat_item( Character &p )
         add_msg( m_info, _( "Never mind." ) );
         return false;
     }
-    // simulates heat capacity of food, more weight = longer heating time
-    // this is x2 to simulate larger delta temperature of frozen food in relation to
-    // heating non-frozen food (x1); no real life physics here, only approximations
-    int duration = to_turns<int>( time_duration::from_seconds( to_gram( heat->weight() ) ) ) * 10;
-    if( heat->has_own_flag( flag_FROZEN ) && !heat->has_flag( flag_EATEN_COLD ) ) {
-        duration *= 2;
+    const int duration = heat_duration( *heat );
+    if( p.is_avatar() && get_creature_tracker().continuous_projection() ) {
+        if( !heat_activity_actor::start_realtime_single( p, loc, duration, needs_fire ) ) {
+            return false;
+        }
+        p.add_msg_if_player( m_info, _( "You start heating up the food." ) );
+        return true;
     }
     p.add_msg_if_player( m_info, _( "You start heating up the food." ) );
     p.assign_activity( ACT_HEATING, duration );
@@ -5059,7 +5345,7 @@ std::optional<int> iuse::heatpack( Character *p, item *it, const tripoint_bub_ms
 std::optional<int> iuse::heat_food( Character *p, item *it, const tripoint_bub_ms & )
 {
     if( get_map().has_nearby_fire( p->pos_bub() ) ) {
-        heat_item( *p );
+        heat_item( *p, true );
         return 0;
     } else if( p->has_active_bionic( bio_tools ) && p->get_power_level() > 10_kJ &&
                query_yn( _( "There is no fire around; use your integrated toolset instead?" ) ) ) {
@@ -5180,6 +5466,15 @@ int iuse::towel_common( Character *p, item *it, bool )
 
 std::optional<int> iuse::unfold_generic( Character *p, item *it, const tripoint_bub_ms & )
 {
+    if( p->is_avatar() && get_creature_tracker().continuous_projection() ) {
+        const auto matches = p->nearby( [it]( const item *candidate, const item * ) {
+            return candidate == it;
+        } );
+        if( matches.empty() || !vehicle_unfolding_activity_actor::start_realtime( *p, matches.front() ) ) {
+            return std::nullopt;
+        }
+        return 0;
+    }
     p->assign_activity( vehicle_unfolding_activity_actor( *it ) );
     p->i_rem( it );
     return 0;
@@ -5388,6 +5683,56 @@ std::optional<int> iuse::gunmod_attach( Character *p, item *it, const tripoint_b
     } while( true );
 }
 
+static bool toolmod_compatible( const item &tool, const item &mod )
+{
+    if( !mod.is_toolmod() ) {
+        return false;
+    }
+    // don't allow ups or bionic battery mods on a UPS or UPS-powered/bionic-powered tools
+    if( ( mod.has_flag( flag_USE_UPS ) || mod.has_flag( flag_USES_BIONIC_POWER ) ) &&
+        ( tool.has_flag( flag_IS_UPS ) || tool.has_flag( flag_USE_UPS ) ||
+          tool.has_flag( flag_USES_BIONIC_POWER ) ) ) {
+        return false;
+    }
+
+    // can't mod non-tool, or a tool with existing mods, or a battery currently installed
+    if( !tool.is_tool() || !tool.toolmods().empty() || tool.magazine_current() ) {
+        return false;
+    }
+
+    // can't mod integrated tools
+    if( tool.has_flag( flag_INTEGRATED ) ) {
+        return false;
+    }
+
+    // can only attach to unmodified tools that use compatible ammo
+    return std::any_of( mod.type->mod->acceptable_ammo.begin(),
+    mod.type->mod->acceptable_ammo.end(), [&]( const ammotype & at ) {
+        return tool.type->tool->ammo_id.count( at );
+    } );
+}
+
+bool realtime::toolmod_available( const Character &who, const item_location &tool,
+                                  const item_location &mod )
+{
+    return who.is_avatar() && !who.is_dead_state() && !who.in_sleep_state() &&
+           mod && mod.held_by( who ) && realtime_transfer_reachable( mod, who ) &&
+           realtime_transfer_reachable( tool, who ) && tool != mod && !tool->is_gun() &&
+           !tool->is_broken() && !mod->is_broken() && !tool->has_item( *mod ) &&
+           !mod->has_item( *tool ) && toolmod_compatible( *tool, *mod ) &&
+           tool->has_pocket_type( pocket_type::MOD ) && !tool->ammo_remaining();
+}
+
+bool realtime::valid_toolmod( const Character &who, const player_activity &job )
+{
+    return job.id().str() == "ACT_TOOLMOD_ADD" && !job.get_actor() &&
+           job.placement == who.pos_abs() && job.targets.size() == 2 &&
+           job.str_values.size() == 3 && job.str_values[0] == "realtime_toolmod" &&
+           toolmod_available( who, job.targets[0], job.targets[1] ) &&
+           job.targets[0]->typeId().str() == job.str_values[1] &&
+           job.targets[1]->typeId().str() == job.str_values[2];
+}
+
 std::optional<int> iuse::toolmod_attach( Character *p, item *it, const tripoint_bub_ms & )
 {
     if( !it || !it->is_toolmod() ) {
@@ -5399,29 +5744,25 @@ std::optional<int> iuse::toolmod_attach( Character *p, item *it, const tripoint_
         return std::nullopt;
     }
 
-    auto filter = [&it]( const item & e ) {
-        // don't allow ups or bionic battery mods on a UPS or UPS-powered/bionic-powered tools
-        if( ( it->has_flag( flag_USE_UPS ) || it->has_flag( flag_USES_BIONIC_POWER ) ) &&
-            ( e.has_flag( flag_IS_UPS ) || e.has_flag( flag_USE_UPS ) ||
-              e.has_flag( flag_USES_BIONIC_POWER ) ) ) {
-            return false;
-        }
-
-        // can't mod non-tool, or a tool with existing mods, or a battery currently installed
-        if( !e.is_tool() || !e.toolmods().empty() || e.magazine_current() ) {
-            return false;
-        }
-
-        // can't mod integrated tools
-        if( e.has_flag( flag_INTEGRATED ) ) {
-            return false;
-        }
-
-        // can only attach to unmodified tools that use compatible ammo
-        return std::any_of( it->type->mod->acceptable_ammo.begin(),
-        it->type->mod->acceptable_ammo.end(), [&]( const ammotype & at ) {
-            return e.type->tool->ammo_id.count( at );
-        } );
+    const bool live = p->is_avatar() && get_creature_tracker().continuous_projection();
+    const auto origin = p->pos_abs();
+    const item_location attachment = live ? item_location( *p, it ) : item_location();
+    const auto available = [&]() {
+        return !live || ( !p->activity && p->pos_abs() == origin && !p->is_dead_state() &&
+                          !p->in_sleep_state() && attachment && attachment.held_by( *p ) &&
+                          realtime_transfer_reachable( attachment, *p ) && attachment->is_toolmod() &&
+                          !attachment->is_broken() && !realtime::modal_input_interrupted() );
+    };
+    if( live && ( !realtime::live_menu_active() || !available() ) ) {
+        return std::nullopt;
+    }
+    std::optional<realtime::scoped_menu_target> guard;
+    if( live ) {
+        guard.emplace( available );
+    }
+    auto filter = [&]( const item &tool ) {
+        return live ? available() && !tool.is_gun() && !tool.is_broken() &&
+               toolmod_compatible( tool, *attachment ) : toolmod_compatible( tool, *it );
     };
 
     item_location loc = g->inv_map_splice( filter, _( "Select tool to modify:" ), 1,
@@ -5432,14 +5773,20 @@ std::optional<int> iuse::toolmod_attach( Character *p, item *it, const tripoint_
         return std::nullopt;
     }
 
-    if( loc->ammo_remaining( ) ) {
+    if( live && ( !available() || !realtime_transfer_reachable( loc, *p ) || !filter( *loc ) ) ) {
+        return std::nullopt;
+    }
+    if( loc->ammo_remaining() ) {
         if( !p->unload( loc ) ) {
             p->add_msg_if_player( m_info, _( "You cancel unloading the tool." ) );
             return std::nullopt;
         }
     }
 
-    p->toolmod_add( std::move( loc ), item_location( *p, it ) );
+    if( !available() ) {
+        return std::nullopt;
+    }
+    p->toolmod_add( std::move( loc ), live ? attachment : item_location( *p, it ) );
     return 0;
 }
 
@@ -5475,15 +5822,101 @@ std::optional<int> iuse::seed( Character *p, item *it, const tripoint_bub_ms & )
 
 bool iuse::robotcontrol_can_target( Character *p, const monster &m )
 {
-    return !m.is_dead()
-           && m.type->in_species( species_ROBOT )
-           && m.friendly == 0
-           && rl_dist( p->pos_bub(), m.pos_bub() ) <= 10;
+    if( m.is_dead() || !m.type->in_species( species_ROBOT ) || m.friendly != 0 ) {
+        return false;
+    }
+    const creature_tracker &tracker = get_creature_tracker();
+    if( !p->is_avatar() || !tracker.continuous_projection() ) {
+        return rl_dist( p->pos_bub(), m.pos_bub() ) <= 10;
+    }
+    if( !m.realtime_entity_id() || m.is_hallucination() || p->is_dead_state() || p->in_sleep_state() ||
+        !tracker.is_projected_monster_at( m.pos_abs(), &m ) ) {
+        return false;
+    }
+    // Like the classic selector, this device works even when the robot is out of sight.
+    const auto delta = p->pos_abs() - m.pos_abs();
+    const auto &from = p->realtime_tile_position();
+    const auto &to = m.realtime_tile_position();
+    const double dx = delta.x() + from[0] - to[0];
+    const double dy = delta.y() + from[1] - to[1];
+    const double dz = delta.z();
+    return ( trigdist ? std::hypot( dx, dy, dz ) :
+             std::max( { std::abs( dx ), std::abs( dy ), std::abs( dz ) } ) ) <= 10.0;
+}
+
+static int robot_control_moves( const Character &who )
+{
+    return std::max( 100, 1000 - static_cast<int>( who.int_cur * 10 -
+                     who.get_skill_level( skill_computer ) * 10 ) );
+}
+
+bool realtime::can_read_robot_controller( const Character &who, const item &device )
+{
+    return device.has_flag( flag_MAGICAL ) ||
+           ( !who.has_trait( trait_ILLITERATE ) &&
+             ( !who.has_flag( json_flag_HYPEROPIC ) || who.worn_with_flag( flag_FIX_FARSIGHT ) ||
+               who.has_effect( effect_contacts ) || who.has_effect( effect_transition_contacts ) ||
+               who.has_flag( json_flag_ENHANCED_VISION ) ) );
+}
+
+bool realtime::start_robot_control( Character &who, monster &robot, const map &here,
+                                    const creature_tracker &creatures )
+{
+    if( !who.is_avatar() || who.activity || !creatures.continuous_projection() ||
+        !iuse::robotcontrol_can_target( &who, robot ) ) {
+        return false;
+    }
+    player_activity job( ACT_ROBOT_CONTROL, robot_control_moves( who ) );
+    if( !bind_animal_work( job, who, robot, here, creatures ) ) {
+        return false;
+    }
+    who.assign_activity( job );
+    return who.activity.id() == ACT_ROBOT_CONTROL;
+}
+
+bool realtime::robot_mode_target( const monster &bot, const map &here, bool passive )
+{
+    if( !bot.friendly || ( passive ? !bot.type->in_species( species_ROBOT ) :
+                           !bot.has_flag( mon_flag_ELECTRONIC ) ) ) {
+        return false;
+    }
+    const auto &tracker = get_creature_tracker();
+    return !tracker.continuous_projection() || ( !bot.is_dead() && !bot.is_hallucination() &&
+            bot.realtime_entity_id() && here.inbounds( bot.pos_abs() ) &&
+            tracker.is_projected_monster_at( bot.pos_abs(), &bot ) );
+}
+
+void realtime::set_robot_mode( Character &who, monster &bot, bool passive )
+{
+    if( passive ) {
+        who.add_msg_if_player( _( "A following %s goes into passive mode." ), bot.name() );
+        bot.add_effect( effect_docile, 1_turns, true );
+    } else {
+        who.add_msg_if_player( _( "A following %s goes into combat mode." ), bot.name() );
+        bot.remove_effect( effect_docile );
+    }
 }
 
 std::optional<int> iuse::robotcontrol( Character *p, item *it, const tripoint_bub_ms & )
 {
     const map &here = get_map();
+    const bool live = p->is_avatar() && get_creature_tracker().continuous_projection();
+    const auto device = it->get_safe_reference();
+    const auto device_type = it->typeId();
+    const auto origin = p->pos_abs();
+    const bool carried = live && p->has_item( *it );
+    const auto available = [&]() {
+        return !realtime::modal_input_interrupted() && device.get() == it && it->typeId() == device_type &&
+               !p->activity && !p->is_dead_state() && !p->in_sleep_state() && p->pos_abs() == origin &&
+               ( !carried || p->has_item( *it ) ) && it->ammo_sufficient( p );
+    };
+    std::optional<realtime::scoped_menu_target> guard;
+    if( live ) {
+        if( !realtime::live_menu_active() || p->activity ) {
+            return std::nullopt;
+        }
+        guard.emplace( available );
+    }
 
     bool isComputer = !it->has_flag( flag_MAGICAL );
     int choice = 0;
@@ -5499,9 +5932,7 @@ std::optional<int> iuse::robotcontrol( Character *p, item *it, const tripoint_bu
             return std::nullopt;
         }
 
-        if( p->has_flag( json_flag_HYPEROPIC ) && !p->worn_with_flag( flag_FIX_FARSIGHT ) &&
-            !p->has_effect( effect_contacts ) && !p->has_effect( effect_transition_contacts ) &&
-            !p->has_flag( json_flag_ENHANCED_VISION ) ) {
+        if( !realtime::can_read_robot_controller( *p, *it ) ) {
             p->add_msg_if_player( m_info,
                                   _( "You'll need to put on reading glasses before you can see the screen." ) );
             return std::nullopt;
@@ -5523,6 +5954,9 @@ std::optional<int> iuse::robotcontrol( Character *p, item *it, const tripoint_bu
             _( "Set friendly robots to combat mode" )
         } );
     }
+    if( live && !available() ) {
+        return std::nullopt;
+    }
     switch( choice ) {
         case 0: { // attempt to make a robot friendly
             uilist pick_robot;
@@ -5531,10 +5965,14 @@ std::optional<int> iuse::robotcontrol( Character *p, item *it, const tripoint_bu
             // TODO: change into vector<Creature*>
             std::vector< shared_ptr_fast< monster> > mons;
             std::vector< tripoint_bub_ms > locations;
+            std::vector<std::pair<std::uint64_t, mtype_id>> identities;
             int entry_num = 0;
             for( const monster &candidate : g->all_monsters() ) {
                 if( robotcontrol_can_target( p, candidate ) ) {
                     mons.push_back( g->shared_from( candidate ) );
+                    if( live ) {
+                        identities.emplace_back( candidate.realtime_entity_id(), candidate.type->id );
+                    }
                     pick_robot.addentry( entry_num++, true, MENU_AUTOASSIGN, candidate.name() );
                     tripoint_bub_ms seen_loc;
                     // Show locations of seen robots, center on player if robot is not seen
@@ -5548,55 +5986,48 @@ std::optional<int> iuse::robotcontrol( Character *p, item *it, const tripoint_bu
             }
             if( mons.empty() ) {
                 p->add_msg_if_player( m_info, _( "No enemy robots in range." ) );
+                if( live ) {
+                    return std::nullopt;
+                }
                 return 1;
             }
             pointmenu_cb callback( locations );
             pick_robot.callback = &callback;
             pick_robot.query();
+            if( live && !available() ) {
+                return std::nullopt;
+            }
             if( pick_robot.ret < 0 || static_cast<size_t>( pick_robot.ret ) >= mons.size() ) {
                 p->add_msg_if_player( m_info, _( "Never mind" ) );
+                if( live ) {
+                    return std::nullopt;
+                }
                 return 1;
             }
             const size_t mondex = pick_robot.ret;
             shared_ptr_fast< monster > z = mons[mondex];
-            p->add_msg_if_player( _( "You start reprogramming the %s into an ally." ), z->name() );
-
-            /** @EFFECT_INT speeds up hacking preparation */
-            /** @EFFECT_COMPUTER speeds up hacking preparation */
-            int move_cost = std::max( 100,
-                                      1000 - static_cast<int>( p->int_cur * 10 - p->get_skill_level( skill_computer ) * 10 ) );
-            player_activity act( ACT_ROBOT_CONTROL, move_cost );
-            act.monsters.emplace_back( z );
-
-            p->assign_activity( act );
-
-            return 1;
-        }
-        case 1: { //make all friendly robots stop their purposeless extermination of (un)life.
-            p->mod_moves( -to_moves<int>( 1_seconds ) );
-            int f = 0; //flag to check if you have robotic allies
-            for( monster &critter : g->all_monsters() ) {
-                if( critter.friendly != 0 && critter.type->in_species( species_ROBOT ) ) {
-                    p->add_msg_if_player( _( "A following %s goes into passive mode." ),
-                                          critter.name() );
-                    critter.add_effect( effect_docile, 1_turns, true );
-                    f = 1;
+            if( live ) {
+                if( !z || z->realtime_entity_id() != identities[mondex].first ||
+                    z->type->id != identities[mondex].second ||
+                    !realtime::start_robot_control( *p, *z, here, get_creature_tracker() ) ) {
+                    p->add_msg_if_player( _( "Target lost.  IFF override failed." ) );
+                    return std::nullopt;
                 }
+            } else {
+                player_activity act( ACT_ROBOT_CONTROL, robot_control_moves( *p ) );
+                act.monsters.emplace_back( z );
+                p->assign_activity( act );
             }
-            if( f == 0 ) {
-                p->add_msg_if_player( _( "You aren't commanding any robots." ) );
-                return std::nullopt;
-            }
+            p->add_msg_if_player( _( "You start reprogramming the %s into an ally." ), z->name() );
             return 1;
         }
-        case 2: { //make all friendly robots terminate (un)life with extreme prejudice
+        case 1:
+        case 2: {
             p->mod_moves( -to_moves<int>( 1_seconds ) );
-            int f = 0; //flag to check if you have robotic allies
+            int f = 0;
             for( monster &critter : g->all_monsters() ) {
-                if( critter.friendly != 0 && critter.has_flag( mon_flag_ELECTRONIC ) ) {
-                    p->add_msg_if_player( _( "A following %s goes into combat mode." ),
-                                          critter.name() );
-                    critter.remove_effect( effect_docile );
+                if( realtime::robot_mode_target( critter, here, choice == 1 ) ) {
+                    realtime::set_robot_mode( *p, critter, choice == 1 );
                     f = 1;
                 }
             }
@@ -5660,27 +6091,28 @@ std::optional<int> iuse::epic_music( Character *p, item *it, const tripoint_bub_
     return std::nullopt;
 }
 
-std::optional<int> iuse::efiledevice( Character *p, item *it, const tripoint_bub_ms & )
+bool iuse::can_use_efile_device( Character *p )
 {
-    //restrictions
-    if( p->is_npc() ) {
-        return std::nullopt;
-    }
-    if( p->cant_do_mounted() ) {
-        return std::nullopt;
-    }
-    if( p->cant_do_underwater() ) {
-        return std::nullopt;
+    if( p->is_npc() || p->cant_do_mounted() || p->cant_do_underwater() ) {
+        return false;
     }
     if( p->has_trait( trait_ILLITERATE ) ) {
         p->add_msg_if_player( m_info, _( "You can't read a computer screen." ) );
-        return std::nullopt;
+        return false;
     }
     if( p->has_flag( json_flag_HYPEROPIC ) && !p->worn_with_flag( flag_FIX_FARSIGHT ) &&
         !p->has_effect( effect_contacts ) && !p->has_effect( effect_transition_contacts ) &&
         !p->has_flag( json_flag_ENHANCED_VISION ) ) {
         p->add_msg_if_player( m_info,
                               _( "You'll need to put on reading glasses before you can see the screen." ) );
+        return false;
+    }
+    return true;
+}
+
+std::optional<int> iuse::efiledevice( Character *p, item *it, const tripoint_bub_ms & )
+{
+    if( !can_use_efile_device( p ) ) {
         return std::nullopt;
     }
 
@@ -7452,6 +7884,9 @@ std::optional<int> iuse::remoteveh( Character *p, item *it, const tripoint_bub_m
             p->add_msg_if_player( m_good, _( "You take control of the vehicle." ) );
             if( !veh->engine_on ) {
                 veh->start_engines( here, p );
+                if( get_creature_tracker().continuous_projection() && p->is_avatar() ) {
+                    realtime::bind_engine_start( *p, here, *veh, realtime::ignition_source::remote );
+                }
             }
         }
     } else if( choice == 1 ) {
@@ -8066,6 +8501,10 @@ bool item::release_monster( const tripoint_bub_ms &target, const int radius )
         debugmsg( _( "Error restoring monster: %s" ), e.what() );
         return false;
     }
+    if( get_creature_tracker().continuous_projection() && has_flag( flag_VEHICLE ) ) {
+        // Even a release back into the capture tile uses its newly checked centre.
+        new_monster->set_realtime_tile_position( 0.5, 0.5 );
+    }
     if( !g->place_critter_around( new_monster, target, radius ) ) {
         return false;
     }
@@ -8076,23 +8515,49 @@ bool item::release_monster( const tripoint_bub_ms &target, const int radius )
     return true;
 }
 
-// didn't want to drag the monster:: definition into item.h, so just reacquire the monster
-// at target
+static int contain_selected_monster( item &carrier, const monster &animal )
+{
+    carrier.set_var( "contained_json", ::serialize( animal ) );
+    carrier.set_var( "contained_name", animal.type->nname() );
+    carrier.set_var( "name", string_format( _( "%s holding %s" ), carrier.type->nname( 1 ),
+                                           animal.type->nname() ) );
+    // The weight override includes the empty carrier.
+    carrier.set_var( "weight", static_cast<double>(
+                         to_milligram( carrier.type->weight + animal.get_weight() ) ) );
+    g->remove_zombie( animal );
+    return 0;
+}
+
 int item::contain_monster( const tripoint_bub_ms &target )
 {
-    const monster *const mon_ptr = get_creature_tracker().creature_at<monster>( target );
-    if( !mon_ptr ) {
-        return 0;
-    }
-    const monster &f = *mon_ptr;
+    const monster *animal = get_creature_tracker().creature_at<monster>( target );
+    return animal ? contain_selected_monster( *this, *animal ) : 0;
+}
 
-    set_var( "contained_json", ::serialize( f ) );
-    set_var( "contained_name", f.type->nname() );
-    set_var( "name", string_format( _( "%s holding %s" ), type->nname( 1 ),
-                                    f.type->nname() ) );
-    // Need to add the weight of the empty container because item::weight uses the "weight" variable directly.
-    set_var( "weight", static_cast<double>( to_milligram( type->weight + f.get_weight() ) ) );
-    g->remove_zombie( f );
+std::optional<int> iuse::capture_selected_monster( Character &who, item &carrier,
+        const monster &animal )
+{
+    if( carrier.has_var( "contained_name" ) || !carrier.has_property( "creature_size_capacity" ) ) {
+        return std::nullopt;
+    }
+    const auto capacity = Creature::size_map.find( carrier.get_property_string( "creature_size_capacity" ) );
+    if( capacity == Creature::size_map.end() ) {
+        return std::nullopt;
+    }
+    if( animal.get_size() > capacity->second ) {
+        who.add_msg_if_player( m_info, _( "The %1$s is too big to put in your %2$s." ),
+                               animal.type->nname(), carrier.tname() );
+        return std::nullopt;
+    }
+    if( animal.friendly != 0 || one_in( animal.hp_percentage() / 10 ) ) {
+        who.add_msg_if_player( _( "You capture the %1$s in your %2$s." ),
+                               animal.type->nname(), carrier.tname() );
+        who.invalidate_weight_carried_cache();
+        return contain_selected_monster( carrier, animal );
+    }
+    who.add_msg_if_player( m_bad, _( "The %1$s avoids your attempts to put it in the %2$s." ),
+                           animal.type->nname(), carrier.type->nname( 1 ) );
+    who.mod_moves( -to_moves<int>( 1_seconds ) );
     return 0;
 }
 
@@ -8161,28 +8626,7 @@ std::optional<int> iuse::capture_monster_act( Character *p, item *it, const trip
 
         // Capture the thing, if it's on the target square.
         if( const monster *const mon_ptr = get_creature_tracker().creature_at<monster>( target ) ) {
-            const monster &f = *mon_ptr;
-
-            if( f.get_size() > Creature::size_map.find( capacity )->second ) {
-                p->add_msg_if_player( m_info, _( "The %1$s is too big to put in your %2$s." ),
-                                      f.type->nname(), it->tname() );
-                return std::nullopt;
-            }
-            // TODO: replace this with some kind of melee check.
-            int chance = f.hp_percentage() / 10;
-            // A weaker monster is easier to capture.
-            // If the monster is friendly, then put it in the item
-            // without checking if it rolled a success.
-            if( f.friendly != 0 || one_in( chance ) ) {
-                p->add_msg_if_player( _( "You capture the %1$s in your %2$s." ),
-                                      f.type->nname(), it->tname() );
-                p->invalidate_weight_carried_cache();
-                return it->contain_monster( target );
-            } else {
-                p->add_msg_if_player( m_bad, _( "The %1$s avoids your attempts to put it in the %2$s." ),
-                                      f.type->nname(), it->type->nname( 1 ) );
-            }
-            p->mod_moves( -to_moves<int>( 1_seconds ) );
+            return capture_selected_monster( *p, *it, *mon_ptr );
         } else {
             add_msg( _( "The %s can't capture nothing" ), it->tname() );
             return std::nullopt;
@@ -8255,7 +8699,7 @@ static std::optional<std::pair<tripoint_bub_ms, itype_id>> appliance_heater_sele
 
 }
 
-heater find_heater( Character *p, item *it )
+static heater find_heater( Character *p, item *it, const item_location &vessel )
 {
     map &here = get_map();
 
@@ -8263,8 +8707,8 @@ heater find_heater( Character *p, item *it )
     bool pseudo_flag = false;
     int available_heater = 1;
     int heating_effect = 0;
-    item_location loc = item_location( *p, it );
-    tripoint_abs_ms vpt;
+    item_location loc = vessel ? vessel : item_location( *p, it );
+    tripoint_abs_ms vpt{};
     if( it->has_flag( flag_PSEUDO ) && it->has_quality( qual_HOTPLATE ) ) {
         pseudo_flag = true;
     }
@@ -8289,7 +8733,7 @@ heater find_heater( Character *p, item *it )
                 return true;
             }
             if( e.has_quality( qual_HOTPLATE, 2 ) && ( !e.has_no_links() ) ) {
-                if( e.link().t_veh->connected_battery_power_level( here ).first >= e.type->charges_to_use() ) {
+                if( e.link().t_veh && e.link().t_veh->connected_battery_power_level( here ).first >= e.type->charges_to_use() ) {
                     return true;
                 }
             }
@@ -8310,16 +8754,22 @@ heater find_heater( Character *p, item *it )
             } else {
                 pseudo_flag = true;
                 optional_vpart_position vp = here.veh_at( app.value().first );
+                if( !vp ) {
+                    return {loc, true, -1, 0, vpt, pseudo_flag};
+                }
                 available_heater = vp->vehicle().connected_battery_power_level( here ).first;
                 heating_effect = app.value().second->charges_to_use();
                 vpt = here.get_abs( app.value().first );
                 if( available_heater >= heating_effect ) {
-                    return {loc, consume_flag, available_heater, heating_effect, vpt, pseudo_flag};
+                    return {loc, consume_flag, available_heater, heating_effect, vpt, pseudo_flag, app->second.str()};
                 } else {
                     p->add_msg_if_player( m_info, _( "The appliance doesn't have enough power." ) );
                     return {loc, true, -1, 0, vpt, pseudo_flag};
                 }
             }
+        }
+        if( p->is_avatar() && get_creature_tracker().continuous_projection() && !vessel ) {
+            return {loc, true, -1, 0, vpt, pseudo_flag};
         }
         p->add_msg_if_player( m_info, _( "You put %1$s on %2$s to start heating." ), it->tname(),
                               loc->tname() );
@@ -8327,7 +8777,8 @@ heater find_heater( Character *p, item *it )
 
     heating_effect = loc->type->charges_to_use();
     if( !loc->has_no_links() ) {
-        available_heater = loc->link().t_veh->connected_battery_power_level( here ).first;
+        available_heater = loc->link().t_veh ?
+                           loc->link().t_veh->connected_battery_power_level( here ).first : -1;
     } else if( !loc->has_flag( flag_USE_UPS ) ) {
         available_heater = loc->ammo_remaining( );
     } else if( loc->has_flag( flag_USE_UPS ) ) {
@@ -8338,13 +8789,33 @@ heater find_heater( Character *p, item *it )
 }
 
 
-static bool heat_items( Character *p, item *it, bool liquid_items, bool solid_items )
+static bool heat_items( Character *p, item *it, bool liquid_items, bool solid_items,
+                        const tripoint_bub_ms &pos )
 {
     map &here = get_map();
 
     p->inv->restack( *p );
-    heater h = find_heater( p, it );
-    if( h.available_heater == -1 ) {
+    const bool live = p->is_avatar() && get_creature_tracker().continuous_projection();
+    const bool vehicle_tool = live && it->has_flag( flag_PSEUDO );
+    const auto origin = here.get_abs( pos );
+    item_location vessel;
+    if( live && !vehicle_tool ) {
+        const auto matches = p->nearby( [it]( const item *candidate, const item * ) {
+            return candidate == it;
+        }, PICKUP_RANGE );
+        if( matches.empty() ) {
+            return false;
+        }
+        vessel = matches.front();
+    }
+    heater h = find_heater( p, it, vessel );
+    if( vehicle_tool ) {
+        h.vpt = origin;
+        h.appliance_type = it->typeId().str();
+        h.loc = item_location();
+    }
+    if( h.available_heater == -1 || ( live && !vehicle_tool && !vessel ) ||
+        ( live && h.pseudo_flag && !heat_activity_actor::bind_realtime_heater( h ) ) ) {
         add_msg( m_info, _( "Never mind." ) );
         return false;
     }
@@ -8374,14 +8845,17 @@ static bool heat_items( Character *p, item *it, bool liquid_items, bool solid_it
                    ( ( liquid_items && location->made_of_from_type( phase_id::LIQUID ) && location.has_parent() ) ||
                      ( solid_items && !location->made_of_from_type( phase_id::LIQUID ) ) );
         } );
-        auto make_raw_stats = [available_volume,
-                               h]( const std::vector<std::pair<item_location, int>> &locs
+        const int helper_count = live ? p->get_num_crafting_helpers( 3 ) : 0;
+        auto make_raw_stats = [available_volume, p, helper_count, h]( const std::vector<std::pair<item_location, int>> &locs
         ) {
             units::volume used_volume = 0_ml;
             units::mass frozen_weight = 0_gram;
             units::mass not_frozen_weight = 0_gram;
             for( const auto &pair : locs ) {
-                used_volume +=  pair.first->volume( false, true, pair.second );
+                if( !pair.first ) {
+                    continue;
+                }
+                used_volume += pair.first->volume( false, true, pair.second );
                 units::mass item_weight = 0_gram;
                 if( pair.first->count_by_charges() ) {
                     const int charges_in_item = pair.first->charges;
@@ -8399,8 +8873,11 @@ static bool heat_items( Character *p, item *it, bool liquid_items, bool solid_it
             }
             heating_requirements required = heating_requirements_for_weight( frozen_weight, not_frozen_weight,
                                             used_volume );
-            const std::string time = colorize( to_string( time_duration::from_moves( required.time ), true ),
-                                               c_light_gray );
+            if( helper_count > 0 ) {
+                required.time *= 1.0f - helper_count / 10.0f;
+            }
+            const std::string time = colorize( to_string( game_menus::inv::work_duration(
+                                                   *p, ACT_HEATING, required.time ), true ), c_light_gray );
             auto to_string = []( int val ) -> std::string {
                 if( val == INT_MAX )
                 {
@@ -8436,7 +8913,32 @@ static bool heat_items( Character *p, item *it, bool liquid_items, bool solid_it
             return false;
         }
     }
+    std::vector<item_location> outputs( live ? to_heat.size() : 0 );
+    if( live ) {
+        size_t i = 0;
+        for( const auto &[food, amount] : to_heat ) {
+            item_location &output = outputs[i++];
+            if( !food || amount <= 0 || amount > food->count() ) {
+                return false;
+            }
+            if( food->made_of_from_type( phase_id::LIQUID ) &&
+                ( amount != food->count() || !food.has_parent() ||
+                  !food.parent_item()->is_watertight_container() ) ) {
+                item portion( *food );
+                portion.charges = amount;
+                portion.heat_up();
+                output = game_menus::inv::container_for( *p, portion, PICKUP_RANGE,
+                             food.has_parent() ? food.parent_item().get_item() : nullptr );
+                if( !output ) {
+                    return false;
+                }
+            }
+        }
+    }
     for( const auto &pair : to_heat ) {
+        if( !pair.first ) {
+            return false;
+        }
         used_volume +=  pair.first->volume( false, true, pair.second );
         units::mass item_weight = 0_gram;
         if( pair.first->count_by_charges() ) {
@@ -8463,16 +8965,24 @@ static bool heat_items( Character *p, item *it, bool liquid_items, bool solid_it
         return false;
     }
     const std::vector<Character *> helpers = p->get_crafting_helpers();
-    const std::size_t helpersize = p->get_num_crafting_helpers( 3 );
+    const std::size_t helpersize = std::min<size_t>( 3, helpers.size() );
     required.time *= ( 1.0f - ( helpersize / 10.0f ) );
     for( std::size_t i = 0; i < helpersize; i++ ) {
         add_msg( m_info, _( "%s helps with this task…" ), helpers[i]->get_name() );
+    }
+    if( live ) {
+        if( ( vehicle_tool || vessel ) &&
+            heat_activity_actor::start_realtime_batch( *p, to_heat, required, h, vessel, outputs ) ) {
+            return true;
+        }
+        p->add_msg_if_player( m_info, _( "You can't do that right now." ) );
+        return false;
     }
     p->assign_activity( heat_activity_actor( to_heat, required, h ) );
     return true;
 }
 
-std::optional<int> iuse::heat_solid_items( Character *p, item *it, const tripoint_bub_ms & )
+std::optional<int> iuse::heat_solid_items( Character *p, item *it, const tripoint_bub_ms &pos )
 {
     if( p->fine_detail_vision_mod() > 4 ) {
         p->add_msg_if_player( _( "You can't see to do that!" ) );
@@ -8486,13 +8996,13 @@ std::optional<int> iuse::heat_solid_items( Character *p, item *it, const tripoin
         return std::nullopt;
     }
     //If *it don't have container,such like COOK level 1 tools(tongs,spear), you can only heat one solid item a time(and can't be liquid), but no volume limit on each batch.
-    if( heat_items( p, it, false, true ) ) {
+    if( heat_items( p, it, false, true, pos ) ) {
         return 0;
     }
     return std::nullopt;
 }
 
-std::optional<int> iuse::heat_liquid_items( Character *p, item *it, const tripoint_bub_ms & )
+std::optional<int> iuse::heat_liquid_items( Character *p, item *it, const tripoint_bub_ms &pos )
 {
     if( p->fine_detail_vision_mod() > 4 ) {
         p->add_msg_if_player( _( "You can't see to do that!" ) );
@@ -8506,13 +9016,13 @@ std::optional<int> iuse::heat_liquid_items( Character *p, item *it, const tripoi
         return std::nullopt;
     }
     //If *it don't have container,such like COOK level 1 tools(tongs,spear), you can only heat one solid item a time(and can't be liquid), but no volume limit on each batch.
-    if( heat_items( p, it, true, false ) ) {
+    if( heat_items( p, it, true, false, pos ) ) {
         return 0;
     }
     return std::nullopt;
 }
 
-std::optional<int> iuse::heat_all_items( Character *p, item *it, const tripoint_bub_ms & )
+std::optional<int> iuse::heat_all_items( Character *p, item *it, const tripoint_bub_ms &pos )
 {
     if( p->fine_detail_vision_mod() > 4 ) {
         p->add_msg_if_player( _( "You can't see to do that!" ) );
@@ -8526,7 +9036,7 @@ std::optional<int> iuse::heat_all_items( Character *p, item *it, const tripoint_
         return std::nullopt;
     }
     //If *it don't have container,such like COOK level 1 tools(tongs,spear), you can only heat one solid item a time(and can't be liquid), but no volume limit on each batch.
-    if( heat_items( p, it, true, true ) ) {
+    if( heat_items( p, it, true, true, pos ) ) {
         return 0;
     }
     return std::nullopt;
@@ -8598,6 +9108,36 @@ std::optional<int> iuse::wash_all_items( Character *p, item *, const tripoint_bu
     return 0;
 }
 
+static std::optional<itype_id> choose_wash_supply( Character &who, int required,
+        const std::vector<itype_id> &types )
+{
+    who.invalidate_crafting_inventory();
+    const inventory &inv = who.crafting_inventory();
+    std::vector<itype_id> choices;
+    for( const auto &type : types ) {
+        if( inv.has_charges( type, required, wash_activity_actor::usable_supply ) ) {
+            choices.push_back( type );
+        }
+    }
+    if( choices.empty() ) {
+        who.add_msg_if_player( m_info, _( "You can't do that right now." ) );
+        return std::nullopt;
+    }
+    if( choices.size() == 1 ) {
+        return choices.front();
+    }
+    uilist menu;
+    menu.title = _( "Use which component?" );
+    for( const auto &type : choices ) {
+        menu.addentry( item::nname( type, required ) );
+    }
+    menu.query();
+    if( menu.ret < 0 ) {
+        return std::nullopt;
+    }
+    return choices[menu.ret];
+}
+
 std::optional<int> iuse::wash_items( Character *p, bool soft_items, bool hard_items )
 {
     if( p->cant_do_mounted() ) {
@@ -8618,19 +9158,25 @@ std::optional<int> iuse::wash_items( Character *p, bool soft_items, bool hard_it
                                                crafting_inv.charges_of( itype_liquid_soap, INT_MAX, is_liquid ) ) );
 
     const inventory_filter_preset preset( [soft_items, hard_items]( const item_location & location ) {
-        return location->has_flag( flag_FILTHY ) && !location->has_flag( flag_NO_CLEAN ) &&
+        return location && location->has_flag( flag_FILTHY ) && !location->has_flag( flag_NO_CLEAN ) &&
                ( ( soft_items && location->is_soft() ) || ( hard_items && !location->is_soft() ) );
     } );
-    auto make_raw_stats = [available_water,
+    const bool live = p->is_avatar() && get_creature_tracker().continuous_projection();
+    const int preview_helpers = live ? p->get_num_crafting_helpers( 3 ) : 0;
+    auto make_raw_stats = [p, preview_helpers, available_water,
                            available_cleanser]( const std::vector<std::pair<item_location, int>> &locs
     ) {
         units::volume total_volume = 0_ml;
         for( const auto &pair : locs ) {
-            total_volume += pair.first->volume( false, true, pair.second );
+            if( pair.first ) {
+                total_volume += pair.first->volume( false, true, pair.second );
+            }
         }
         washing_requirements required = washing_requirements_for_volume( total_volume );
-        const std::string time = colorize( to_string( time_duration::from_moves( required.time ), true ),
-                                           c_light_gray );
+        static const activity_id wash( "ACT_WASH" );
+        const int moves = required.time * ( 1.0f - preview_helpers / 10.0f );
+        const std::string time = colorize( to_string( game_menus::inv::work_duration( *p, wash, moves ),
+                                           true ), c_light_gray );
         auto to_string = []( int val ) -> std::string {
             if( val == INT_MAX )
             {
@@ -8675,7 +9221,18 @@ std::optional<int> iuse::wash_items( Character *p, bool soft_items, bool hard_it
 
     washing_requirements required = washing_requirements_for_volume( total_volume );
 
-    if( !crafting_inv.has_charges( itype_water, required.water, is_liquid ) &&
+    std::optional<itype_id> water;
+    std::optional<itype_id> cleanser;
+    if( live ) {
+        water = choose_wash_supply( *p, required.water, { itype_water, itype_water_clean } );
+        if( !water ) {
+            return std::nullopt;
+        }
+        cleanser = choose_wash_supply( *p, required.cleanser, { itype_soap, itype_detergent, itype_liquid_soap } );
+        if( !cleanser ) {
+            return std::nullopt;
+        }
+    } else if( !crafting_inv.has_charges( itype_water, required.water, is_liquid ) &&
         !crafting_inv.has_charges( itype_water_clean, required.water, is_liquid ) ) {
         p->add_msg_if_player( _( "You need %1$i charges of water or clean water to wash these items." ),
                               required.water );
@@ -8688,13 +9245,17 @@ std::optional<int> iuse::wash_items( Character *p, bool soft_items, bool hard_it
         return std::nullopt;
     }
     const std::vector<Character *> helpers = p->get_crafting_helpers();
-    const std::size_t helpersize = p->get_num_crafting_helpers( 3 );
+    const std::size_t helpersize = std::min<size_t>( 3, helpers.size() );
     required.time *= ( 1.0f - ( helpersize / 10.0f ) );
     for( std::size_t i = 0; i < helpersize; i++ ) {
         add_msg( m_info, _( "%s helps with this task…" ), helpers[i]->get_name() );
     }
     // Assign the activity values.
-    p->assign_activity( wash_activity_actor( to_clean, required ) );
+    player_activity job( wash_activity_actor( to_clean, required ) );
+    if( live ) {
+        job.str_values = { water->str(), cleanser->str() };
+    }
+    p->assign_activity( job );
 
     return 0;
 }
@@ -8877,11 +9438,40 @@ std::optional<int> iuse::play_game( Character *p, item *it, const tripoint_bub_m
 {
     const map &here = get_map();
 
+    const bool live = p->is_avatar() && get_creature_tracker().continuous_projection();
+    const item_location board = live ? leisure_target( *p, it ) : item_location();
+    const auto available = [&]() {
+        return !live || ( realtime_transfer_reachable( board, *p ) && !board->is_broken() &&
+                          !p->is_dead_state() && !p->in_sleep_state() );
+    };
+    if( !available() ) {
+        return std::nullopt;
+    }
+    realtime::scoped_menu_target guard( available );
+    const auto start_game = [&]( int friends ) {
+        player_activity game( ACT_GENERIC_GAME, to_moves<int>( 1_hours ), friends,
+                              p->get_item_position( it ), friends > 0 ? "gaming with friends" : "gaming" );
+        if( live ) {
+            game.targets.push_back( board );
+            game.str_values.emplace_back( "realtime_board_game" );
+        }
+        p->assign_activity( game );
+    };
+
     if( p->is_avatar() ) {
-        std::vector<npc *> followers = g->get_npcs_if( [p, &here]( const npc & n ) {
-            return n.is_ally( *p ) && p->sees( here, n ) && n.can_hear( p->pos_bub(), p->get_shout_volume() );
-        } );
+        const auto can_join = [p, &here, live]( const npc & n ) {
+            return ( !live || ( !n.is_dead_state() && !n.activity && !n.in_sleep_state() ) ) &&
+                   n.is_ally( *p ) && p->sees( here, n ) && n.can_hear( p->pos_bub(), p->get_shout_volume() );
+        };
+        std::vector<npc *> followers = g->get_npcs_if( can_join );
         int fcount = followers.size();
+        std::vector<character_id> invited;
+        if( live ) {
+            for( const npc *person : followers ) {
+                invited.push_back( person->getID() );
+            }
+            followers.clear();
+        }
         if( fcount > 0 ) {
             const char *qstr = fcount > 1 ? _( "Play the %s with your friends?" ) :
                                _( "Play the %s with your friend?" );
@@ -8890,33 +9480,44 @@ std::optional<int> iuse::play_game( Character *p, item *it, const tripoint_bub_m
                               .message( qstr, it->tname() )
                               .option( "FRIENDS" ).option( "ME" ).option( "CANCEL" )
                               .query().action;
+            if( !available() || ( live && realtime::modal_input_interrupted() ) ) {
+                return std::nullopt;
+            }
             if( res == "FRIENDS" ) {
+                if( live ) {
+                    followers = g->get_npcs_if( [&]( const npc &person ) {
+                        return std::find( invited.begin(), invited.end(), person.getID() ) != invited.end() &&
+                               can_join( person );
+                    } );
+                    if( followers.empty() ) {
+                        return std::nullopt;
+                    }
+                    fcount = followers.size();
+                }
                 if( fcount > 1 ) {
                     add_msg( n_gettext( "You and your %d friend start playing.",
                                         "You and your %d friends start playing.", fcount ), fcount );
                 } else {
                     add_msg( _( "You and your friend start playing." ) );
                 }
-                p->assign_activity( ACT_GENERIC_GAME, to_moves<int>( 1_hours ), fcount,
-                                    p->get_item_position( it ), "gaming with friends" );
+                start_game( fcount );
                 for( npc *n : followers ) {
                     n->assign_activity( ACT_GENERIC_GAME, to_moves<int>( 1_hours ), fcount,
                                         n->get_item_position( it ), "gaming with friends" );
                 }
             } else if( res == "ME" ) {
                 p->add_msg_if_player( _( "You start playing." ) );
-                p->assign_activity( ACT_GENERIC_GAME, to_moves<int>( 1_hours ), -1,
-                                    p->get_item_position( it ), "gaming" );
+                start_game( -1 );
             } else {
                 return std::nullopt;
             }
             return 0;
         } // else, fall through to playing alone
     }
-    if( query_yn( _( "Play a game with the %s?" ), it->tname() ) ) {
+    if( query_yn( _( "Play a game with the %s?" ), it->tname() ) && available() &&
+        ( !live || !realtime::modal_input_interrupted() ) ) {
         p->add_msg_if_player( _( "You start playing." ) );
-        p->assign_activity( ACT_GENERIC_GAME, to_moves<int>( 1_hours ), -1,
-                            p->get_item_position( it ), "gaming" );
+        start_game( -1 );
     } else {
         return std::nullopt;
     }
@@ -9017,6 +9618,26 @@ std::optional<int> iuse::change_outfit( Character *p, item *it, const tripoint_b
         return std::nullopt;
     }
 
+    if( get_creature_tracker().continuous_projection() ) {
+        if( !it || !p->has_item( *it ) || !it->is_owned_by( *p, true ) ||
+            p->activity || p->is_dead_state() || p->in_sleep_state() ) {
+            return std::nullopt;
+        }
+        const itype_id type = it->typeId();
+        // Wield before assigning the actor. Unwielding can open a live picker
+        // and replace the source location, or be interrupted altogether.
+        if( !p->is_wielding( *it ) && !p->wield( *it ) ) {
+            p->add_msg_if_player( m_warning,
+                                  _( "You'll need the outfit in your hands before you can change outfits." ) );
+            return std::nullopt;
+        }
+        const auto held = p->get_wielded_item();
+        if( held && held->typeId() == type && !p->activity && !realtime::modal_input_interrupted() ) {
+            p->assign_activity( outfit_swap_actor( held ) );
+        }
+        return std::nullopt;
+    }
+
     p->assign_activity( outfit_swap_actor( item_location{*p, it} ) );
 
     // Deleting the item we activated is handled in outfit_swap_actor::finish
@@ -9059,7 +9680,7 @@ std::optional<int> iuse::ebooksave( Character *p, item *it, const tripoint_bub_m
     }
     item_location ereader = item_location( *p, it );
     const drop_locations to_scan = game_menus::inv::ebooksave( *p, ereader );
-    if( to_scan.empty() ) {
+    if( to_scan.empty() || !ereader ) {
         return std::nullopt;
     }
     std::vector<item_location> books;
@@ -9098,6 +9719,8 @@ std::optional<int> iuse::binder_add_recipe( Character *p, item *binder, const tr
     }
 
     const recipe_subset res = p->get_recipes_from_books( crafting_inv );
+    const bool live = p->is_avatar() && get_creature_tracker().continuous_projection();
+    const item_location original = live ? item_location( *p, binder ) : item_location();
     const std::vector<const recipe *> recipes( res.begin(), res.end() );
     const auto enough_writing_tool_charges = [&writing_tools]( int pages ) {
         for( const item *it : writing_tools ) {
@@ -9141,7 +9764,39 @@ std::optional<int> iuse::binder_add_recipe( Character *p, item *binder, const tr
         return std::nullopt;
     }
 
-    bookbinder_copy_activity_actor act( item_location( *p, binder ), recipes[menu.ret]->ident() );
+    std::map<itype_id, int> plan;
+    if( live ) {
+        int needed = bookbinder_copy_activity_actor::pages_for_recipe( *recipes[menu.ret] );
+        auto options = bookbinder_copy_activity_actor::writing_capacity( writing_tools, needed );
+        // Select before entering the simulation. A partially used pen may
+        // cover only some pages, so retain the number assigned to each type.
+        while( needed > 0 && !options.empty() ) {
+            auto choice = options.begin();
+            if( options.size() > 1 ) {
+                uilist tools;
+                tools.title = _( "Use which tool?" );
+                for( const auto &[type, count] : options ) {
+                    tools.addentry( item::nname( type ) + " (" + std::to_string( std::min( count, needed ) ) +
+                                    "/" + std::to_string( needed ) + ")" );
+                }
+                tools.query();
+                if( tools.ret < 0 ) {
+                    return std::nullopt;
+                }
+                std::advance( choice, tools.ret );
+            }
+            const int count = std::min( needed, choice->second );
+            plan.emplace( choice->first, count );
+            options.erase( choice );
+            needed -= count;
+        }
+        if( needed || !original || !original.held_by( *p ) ) {
+            p->add_msg_if_player( m_info, _( "You can't do that right now." ) );
+            return std::nullopt;
+        }
+    }
+    bookbinder_copy_activity_actor act( live ? original : item_location( *p, binder ),
+                                       recipes[menu.ret]->ident(), std::move( plan ) );
     p->assign_activity( act );
 
     return std::nullopt;

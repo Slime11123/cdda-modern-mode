@@ -48,6 +48,12 @@ float4 main(V i) : SV_Target0 {
     }
     const float x = i.coordinate.x;
     const float y = abs(i.coordinate.y);
+    if (i.shape.w > 0.5f) {
+        const float core = 1.0f - smoothstep(0.16f, 0.30f, y);
+        const float glow = 1.0f - smoothstep(0.44f, 0.64f, y);
+        const float alpha = (0.14f + 0.39f * glow + 0.46f * core) * (1.0f - smoothstep(0.85f, 1.0f, y));
+        return float4(lerp(i.color.rgb, float3(1, 0.961f, 0.769f), core), x * i.shape.z * alpha);
+    }
     float width = 0.72f;
     if (i.shape.y == 1.0f) {
         // Arrow: narrow shaft, a pointed tip, and short fletching.

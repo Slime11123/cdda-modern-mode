@@ -1,4 +1,6 @@
 #include "advanced_inv.h"
+#include "fp3d_menu.h"
+#include "scoped_rng.h"
 
 #include <algorithm>
 #include <climits>
@@ -2107,7 +2109,65 @@ void advanced_inventory::display()
             break;
         }
 
-        process_action( ctxt.handle_input() );
+        if( !fp3d_menu::enabled() || is_processing() ) {
+            process_action( ctxt.handle_input() );
+            continue;
+        }
+        std::vector<fp3d_menu::pane> columns;
+        for( const side which : { left, right } ) {
+            const scoped_rng_restore preserve_preview_rng;
+            const auto &list = panes[which];
+            const auto &area = squares[list.get_area()];
+            std::string title = ( which == src ? "▶  " : "   " ) +
+                                ( list.container ? list.container->tname() : area.name );
+            if( list.in_vehicle() && area.veh ) {
+                title += " · " + area.veh->name;
+            }
+            title += "   " + std::to_string( list.items.size() ) + "   " + list.get_filter();
+            fp3d_menu::pane column{ title, {}, [&, which]( int index ) {
+                src = which;
+                dest = which == left ? right : left;
+                if( index >= 0 && index < static_cast<int>( panes[src].items.size() ) ) {
+                    panes[src].index = index;
+                }
+            }, {} };
+            if( list.get_area() == AIM_INVENTORY || list.get_area() == AIM_WORN || list.container ) {
+                const auto weight = list.container ? list.container->get_total_contained_weight() :
+                                    player_character.weight_carried();
+                const auto limit = list.container ? list.container->get_total_weight_capacity() :
+                                   player_character.weight_capacity();
+                const auto volume = list.container ? list.container->get_total_contained_volume() :
+                                    player_character.volume_carried();
+                const auto capacity = list.container ? list.container->get_total_capacity() :
+                                      player_character.volume_capacity();
+                column.subtitle = colorize( string_format( "%.1f/%.1f%s", convert_weight( weight ),
+                                            convert_weight( limit ), weight_units() ), weight > limit ? c_light_red : c_light_green ) +
+                                  "   " + colorize( string_format( "%s/%s%s", format_volume( volume ),
+                                          format_volume( capacity ), volume_units_abbr() ),
+                                          volume > capacity ? c_light_red : c_light_green );
+            } else {
+                column.subtitle = string_format( "%.1f%s   %s%s",
+                                  convert_weight( list.in_vehicle() ? area.weight_veh : area.weight ), weight_units(),
+                                  format_volume( list.in_vehicle() ? area.volume_veh : area.volume ), volume_units_abbr() );
+            }
+            for( const auto &stack : list.items ) {
+                const int i = static_cast<int>( &stack - list.items.data() );
+                if( stack.items.empty() || !stack.items.front() ) {
+                    continue;
+                }
+                const item &it = *stack.items.front();
+                const std::string detail = string_format( "%s ×%d  %.2f%s  %s%s",
+                                           squares[stack.area].shortname, stack.stacks, convert_weight( stack.weight ),
+                                           weight_units(), format_volume( stack.volume ), volume_units_abbr() );
+                column.rows.push_back( { colorize( it.display_name(), it.color_in_inventory() ),
+                                         detail, it.typeId().str(), i, i == list.index && which == src } );
+            }
+            columns.push_back( std::move( column ) );
+        }
+        const std::string action = fp3d_menu::read( ctxt, std::move( columns ) );
+        if( action != "FP3D_MENU_ROW" ) {
+            process_action( action );
+        }
     }
 }
 

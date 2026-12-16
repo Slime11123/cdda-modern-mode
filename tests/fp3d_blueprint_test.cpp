@@ -72,7 +72,11 @@ TEST_CASE( "fp3d_construction_ghost_uses_completed_terrain_without_building_it",
         CHECK( ghost->position == position );
     }
     furniture.post_terrain = "f_counter_gate_c";
-    CHECK_FALSE( fp3d_construction::terrain_preview( furniture, position ) );
+    const auto gate = fp3d_construction::terrain_preview( furniture, position );
+    REQUIRE( gate );
+    REQUIRE( gate->furniture );
+    CHECK( gate->furniture->shape == fp3d_furniture::kind::udp_gate );
+    CHECK( gate->position == position );
     bool frame = false;
     bool completed = false;
     for( const construction &project : get_constructions() ) {

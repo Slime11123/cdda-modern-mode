@@ -21,6 +21,7 @@
 #include "debug.h"
 #include "effect_on_condition.h"
 #include "enum_traits.h"
+#include "enums.h"
 #include "flag.h"
 #include "flexbuffer_json.h"
 #include "game_constants.h"
@@ -906,6 +907,13 @@ std::map<itype_id, int> recipe::get_byproducts() const
 bool recipe::has_byproducts() const
 {
     return !byproducts.empty() || !!byproduct_group;
+}
+
+bool recipe::supports_realtime_crafting() const
+{
+    return std::all_of( result_eocs.begin(), result_eocs.end(), []( const effect_on_condition_id &id ) {
+        return id.is_valid() && id->realtime_craft_compatible;
+    } );
 }
 
 bool recipe::in_byproducts( const itype_id &it ) const

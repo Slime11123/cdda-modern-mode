@@ -18,6 +18,7 @@
 #include "type_id.h"
 
 class Character;
+class player_activity;
 class read_only_visitable;
 struct construction;
 struct point;
@@ -34,6 +35,13 @@ struct partial_con {
     std::list<item> components;
     construction_id id = construction_id( -1 );
     unsigned furniture_turns = 0;
+    // Only live projects record the substrate that was confirmed and paid for.
+    std::string site_terrain;
+    std::string site_furniture;
+    // Clockwise from east, in world coordinates. Zero is a valid heading.
+    std::optional<int> appliance_degrees;
+    bool reveal_nearby_wiring = false;
+    std::string vehicle_name;
 };
 
 template <>
@@ -127,6 +135,14 @@ construction_id construction_menu( bool blueprint );
 void complete_construction( Character *you );
 bool can_construct_furn_ter( const construction &con, furn_id const &furn, ter_id const &ter );
 bool can_construct( const construction &con, const tripoint_bub_ms &p );
+bool realtime_construction_supported( const construction &project );
+bool realtime_blueprint_supported( const construction &project, const partial_con *site );
+bool start_realtime_blueprint( Character &who, const construction &project,
+                               const tripoint_bub_ms &site );
+bool realtime_build_valid( Character &who, const player_activity &activity );
+void examine_realtime_construction( Character &who, const tripoint_bub_ms &p );
+bool realtime_construction_site_valid( Character &who, const construction &project,
+                                       const tripoint_bub_ms &p );
 bool player_can_build( Character &you, const read_only_visitable &inv, const construction &con,
                        bool can_construct_skip = false );
 std::vector<construction *> constructions_by_group( const construction_group_str_id &group );

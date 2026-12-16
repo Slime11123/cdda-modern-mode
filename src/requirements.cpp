@@ -1,4 +1,6 @@
 #include "requirements.h"
+#include "realtime_craft_choices.h"
+#include "scoped_crafter.h"
 
 #include <algorithm>
 #include <climits>
@@ -866,7 +868,7 @@ bool requirement_data::can_make_with_inventory( const read_only_visitable &craft
         const std::function<bool( const item & )> &filter, int batch, craft_flags flags,
         bool restrict_volume ) const
 {
-    if( get_player_character().has_trait( trait_DEBUG_HS ) ) {
+    if( scoped_crafter::get().has_trait( trait_DEBUG_HS ) ) {
         return true;
     }
 
@@ -933,7 +935,7 @@ bool quality_requirement::has(
     const read_only_visitable &crafting_inv, const std::function<bool( const item & )> &, int,
     craft_flags, const std::function<void( int )> & ) const
 {
-    if( get_player_character().has_trait( trait_DEBUG_HS ) ) {
+    if( scoped_crafter::get().has_trait( trait_DEBUG_HS ) ) {
         return true;
     }
     return crafting_inv.has_quality( type, level, count );
@@ -942,7 +944,7 @@ bool quality_requirement::has(
 nc_color quality_requirement::get_color( bool has_one, const read_only_visitable &,
         const std::function<bool( const item & )> &, int ) const
 {
-    if( get_player_character().has_trait( trait_DEBUG_HS ) ||
+    if( scoped_crafter::get().has_trait( trait_DEBUG_HS ) ||
         available == available_status::a_true ) {
         return c_green;
     }
@@ -954,7 +956,7 @@ bool tool_comp::has(
     int batch,
     craft_flags flags, const std::function<void( int )> &visitor ) const
 {
-    if( get_player_character().has_trait( trait_DEBUG_HS ) ) {
+    if( scoped_crafter::get().has_trait( trait_DEBUG_HS ) ) {
         return true;
     }
     if( !by_charges() ) {
@@ -995,7 +997,7 @@ bool item_comp::has(
     int batch,
     craft_flags, const std::function<void( int )> & ) const
 {
-    if( get_player_character().has_trait( trait_DEBUG_HS ) ) {
+    if( scoped_crafter::get().has_trait( trait_DEBUG_HS ) ) {
         return true;
     }
     const int cnt = std::abs( count ) * batch;
@@ -1747,5 +1749,6 @@ const requirement_data *deduped_requirement_data::select_alternative(
 {
     const std::vector<const requirement_data *> all_reqs =
         feasible_alternatives( inv, filter, batch, flags );
-    return crafter.select_requirements( all_reqs, 1, inv, filter );
+    const int display_batch = realtime::craft_choices::current( crafter ) ? batch : 1;
+    return crafter.select_requirements( all_reqs, display_batch, inv, filter );
 }

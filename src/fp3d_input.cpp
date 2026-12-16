@@ -17,6 +17,8 @@
 #endif
 #include <windows.h>
 #include <shellapi.h>
+#include "fp3d_ai_api.h"
+#include "fp3d_npc_dialogue.h"
 #endif
 #include "fp3d_camera.h"
 #include "fp3d_compositor.h"
@@ -34,6 +36,8 @@
 #include "game.h"
 #include "map.h"
 #include "vehicle.h"
+#include "creature_tracker.h"
+#include "realtime_vehicle.h"
 #include "veh_type.h"
 #include "input_context.h"
 #include "input.h"
@@ -41,8 +45,12 @@
 #include "translation_manager.h"
 #include "cata_imgui.h"
 #include "imgui/imgui.h"
+#if defined(_WIN32)
+#include "imgui/imgui_stdlib.h"
+#endif
 #include "ui_manager.h"
 #include "options.h"
+#include "realtime_session.h"
 #include "sdl_wrappers.h"
 #include "sdltiles.h"
 
@@ -51,6 +59,171 @@ namespace fp3d_input
 namespace
 {
 bool editing_modifiers = false;
+
+#if defined(_WIN32)
+std::shared_future<fp3d_ai_api::test_result> api_connection_test;
+
+bool api_test_running()
+{
+    return api_connection_test.valid() && api_connection_test.wait_for( std::chrono::seconds( 0 ) ) !=
+           std::future_status::ready;
+}
+
+const char *api_test_message( fp3d_ai_api::test_result outcome )
+{
+    using fp3d_ai_api::test_status;
+    switch( outcome.status ) {
+        case test_status::success:
+            return fp3d_ui::text( "Connection succeeded. The model responded.", "连接成功，模型已响应。" );
+        case test_status::missing_fields:
+            return fp3d_ui::text( "Enter the API key, URL and model name.", "请填写 API 密钥、调用网址和模型名称。" );
+        case test_status::invalid_key:
+            return fp3d_ui::text( "Check the API key for spaces or invalid characters.", "请检查 API 密钥中的空格或无效字符。" );
+        case test_status::invalid_url:
+            return fp3d_ui::text( "Enter a valid HTTPS API URL without a query or fragment.",
+                                  "请输入有效的 HTTPS 调用网址，网址中请省略查询参数和片段。" );
+        case test_status::https_required:
+            return fp3d_ui::text( "Use HTTPS for remote services. HTTP is available for localhost.",
+                                  "远程服务需使用 HTTPS。本机服务可使用 HTTP。" );
+        case test_status::timed_out:
+            return fp3d_ui::text( "The connection test timed out.", "连接测试超时。" );
+        case test_status::network_error:
+            return fp3d_ui::text( "Could not reach the API. Check the URL and network connection.",
+                                  "无法连接 API，请检查调用网址和网络连接。" );
+        case test_status::invalid_response:
+            return fp3d_ui::text( "The API did not return a Chat Completions response.",
+                                  "服务返回的内容不符合 Chat Completions 格式。" );
+        case test_status::disabled_in_menu_demo:
+            return fp3d_ui::text( "API requests are disabled in the title-screen demo.",
+                                  "主界面演示已停用 API 请求。" );
+        case test_status::http_error:
+            switch( outcome.http_status ) {
+                case 401:
+                case 403:
+                    return fp3d_ui::text( "Authentication failed. Check the key and its permissions.",
+                                          "鉴权失败，请检查 API 密钥及其权限。" );
+                case 404:
+                    return fp3d_ui::text( "Endpoint or model not found. Check the URL and model name.",
+                                          "找不到接口或模型，请检查调用网址和模型名称。" );
+                case 429:
+                    return fp3d_ui::text( "Rate limit or quota reached.", "已达到服务限流或额度上限。" );
+                default:
+                    return fp3d_ui::text( "The API rejected the test request.", "服务拒绝了测试请求。" );
+            }
+    }
+    return "";
+}
+
+const char *request_source( fp3d_ai_api::request_kind kind )
+{
+    switch( kind ) {
+        case fp3d_ai_api::request_kind::connection_test:
+            return fp3d_ui::text( "Connection test", "连接测试" );
+        case fp3d_ai_api::request_kind::player_dialogue:
+            return fp3d_ui::text( "Player dialogue", "玩家对话" );
+        case fp3d_ai_api::request_kind::npc_chatter:
+            return fp3d_ui::text( "NPC chatter", "NPC 闲聊" );
+    }
+    return "";
+}
+
+std::string request_status( const fp3d_ai_api::request_log_entry &entry )
+{
+    using fp3d_ai_api::test_status;
+    if( !entry.status ) {
+        return fp3d_ui::text( "Waiting", "等待中" );
+    }
+    switch( *entry.status ) {
+        case test_status::success:
+            return fp3d_ui::text( "Success", "成功" );
+        case test_status::timed_out:
+            return fp3d_ui::text( "Timed out", "超时" );
+        case test_status::network_error:
+            return fp3d_ui::text( "Network error", "网络错误" );
+        case test_status::http_error:
+            return "HTTP " + std::to_string( entry.http_status );
+        case test_status::invalid_response:
+            return fp3d_ui::text( "Invalid response", "响应无效" );
+        case test_status::disabled_in_menu_demo:
+            return fp3d_ui::text( "Disabled in demo", "演示中停用" );
+        case test_status::missing_fields:
+        case test_status::invalid_key:
+        case test_status::invalid_url:
+        case test_status::https_required:
+            return fp3d_ui::text( "Settings error", "设置错误" );
+    }
+    return "";
+}
+
+std::string token_text( std::optional<std::uint64_t> count )
+{
+    return count ? std::to_string( *count ) : "—";
+}
+
+void draw_api_request_log()
+{
+    if( !ImGui::CollapsingHeader( fp3d_ui::text( "Request Log and Usage", "请求日志与用量" ) ) ) {
+        return;
+    }
+    const fp3d_ai_api::request_log log = fp3d_ai_api::request_log_snapshot();
+    if( log.requests == 0 ) {
+        ImGui::TextDisabled( "%s", fp3d_ui::text( "No API requests this session.", "本次运行还没有 API 请求。" ) );
+        return;
+    }
+    const auto completed = log.succeeded + log.failed;
+    ImGui::TextWrapped( fp3d_ui::text(
+                            "This session  %llu requests · %llu waiting · %llu succeeded · %llu failed",
+                            "本次运行  %llu 次请求 · %llu 等待中 · %llu 成功 · %llu 失败" ),
+                        static_cast<unsigned long long>( log.requests ),
+                        static_cast<unsigned long long>( log.requests - completed ),
+                        static_cast<unsigned long long>( log.succeeded ),
+                        static_cast<unsigned long long>( log.failed ) );
+    ImGui::TextWrapped( fp3d_ui::text( "HTTP attempts  %llu", "HTTP 尝试  %llu 次" ),
+                        static_cast<unsigned long long>( log.http_attempts ) );
+    if( completed > 0 ) {
+        ImGui::TextWrapped( fp3d_ui::text( "Completed  %.2f s average · %.2f s longest",
+                                         "已完成请求  平均 %.2f 秒 · 最长 %.2f 秒" ),
+                            log.completed_wait_ms / ( 1000.0 * completed ), log.longest_wait_ms / 1000.0 );
+    }
+    ImGui::TextWrapped( fp3d_ui::text( "Tokens  %s in · %s out · %s total (%llu replies with usage)",
+                                     "Token 用量  输入 %s · 输出 %s · 合计 %s（%llu 条响应含用量）" ),
+                        token_text( log.tokens.input ).c_str(), token_text( log.tokens.output ).c_str(),
+                        token_text( log.tokens.total ).c_str(), static_cast<unsigned long long>( log.tokens.reports ) );
+    ImGui::TextDisabled( "%s", fp3d_ui::text( "Latest 100 requests · — means no usage reported",
+                         "最近 100 次请求 · — 表示服务商未返回用量" ) );
+    if( ImGui::BeginTable( "##api_request_log", 7, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH |
+                          ImGuiTableFlags_ScrollY | ImGuiTableFlags_SizingStretchProp,
+                          ImVec2( 0, ImGui::GetTextLineHeightWithSpacing() * 10 ) ) ) {
+        ImGui::TableSetupScrollFreeze( 0, 1 );
+        ImGui::TableSetupColumn( "#" );
+        ImGui::TableSetupColumn( fp3d_ui::text( "Source", "来源" ) );
+        ImGui::TableSetupColumn( fp3d_ui::text( "Status", "状态" ) );
+        ImGui::TableSetupColumn( fp3d_ui::text( "Wait (s)", "等待（秒）" ) );
+        ImGui::TableSetupColumn( fp3d_ui::text( "Input", "输入" ) );
+        ImGui::TableSetupColumn( fp3d_ui::text( "Output", "输出" ) );
+        ImGui::TableSetupColumn( fp3d_ui::text( "Total", "合计" ) );
+        ImGui::TableHeadersRow();
+        for( const fp3d_ai_api::request_log_entry &entry : log.entries ) {
+            ImGui::TableNextRow();
+            ImGui::TableNextColumn();
+            ImGui::Text( "%llu", static_cast<unsigned long long>( entry.number ) );
+            ImGui::TableNextColumn();
+            ImGui::TextUnformatted( request_source( entry.kind ) );
+            ImGui::TableNextColumn();
+            ImGui::TextUnformatted( request_status( entry ).c_str() );
+            ImGui::TableNextColumn();
+            ImGui::Text( "%.2f", entry.wait_ms / 1000.0 );
+            ImGui::TableNextColumn();
+            ImGui::TextUnformatted( token_text( entry.tokens.input ).c_str() );
+            ImGui::TableNextColumn();
+            ImGui::TextUnformatted( token_text( entry.tokens.output ).c_str() );
+            ImGui::TableNextColumn();
+            ImGui::TextUnformatted( token_text( entry.tokens.total ).c_str() );
+        }
+        ImGui::EndTable();
+    }
+}
+#endif
 
 enum class player_model_source : unsigned { tiles, vrm, mmd };
 
@@ -231,7 +404,15 @@ input_context modern_2d_context()
     result.register_action( "MODERN_2D_SOUTH", to_translation( fp3d_ui::text( "Modern 2D: Move South", "2D现代 向南移动" ) ) );
     result.register_action( "MODERN_2D_WEST", to_translation( fp3d_ui::text( "Modern 2D: Move West", "2D现代 向西移动" ) ) );
     result.register_action( "MODERN_2D_EAST", to_translation( fp3d_ui::text( "Modern 2D: Move East", "2D现代 向东移动" ) ) );
+    result.register_action( "MODERN_2D_ZOOM_IN",
+                            to_translation( fp3d_ui::text( "Modern 2D: Zoom In", "2D现代 放大画面" ) ) );
+    result.register_action( "MODERN_2D_ZOOM_OUT",
+                            to_translation( fp3d_ui::text( "Modern 2D: Zoom Out", "2D现代 缩小画面" ) ) );
     result.register_action( "MODERN_2D_WAIT", to_translation( fp3d_ui::text( "Modern 2D: Wait One Turn", "2D现代 等待一回合" ) ) );
+    result.register_action( "FP3D_CROUCH", to_translation( fp3d_ui::text( "Toggle Crouch", "切换蹲伏" ) ) );
+    result.register_action( "FP3D_PRONE", to_translation( fp3d_ui::text( "Toggle Prone", "切换卧伏" ) ) );
+    result.register_action( "FP3D_RELOAD", to_translation( fp3d_ui::text( "Reload / Hold to Select Ammo", "换弹 / 长按选择弹药" ) ) );
+    result.register_action( "FP3D_FIRE_MODE", to_translation( fp3d_ui::text( "Switch Firing Mode", "切换射击模式" ) ) );
     result.register_action( "MODERN_2D_RUN", to_translation( fp3d_ui::text( "Modern 2D: Toggle Run / Walk", "2D现代 切换奔跑 / 行走" ) ) );
     result.register_action( "FP3D_INTERACT", to_translation( fp3d_ui::text( "2D: Interact / Hold for Context Actions", "2D 交互 / 长按情境操作" ) ) );
     result.register_action( "FP3D_HIGHLIGHT", to_translation( fp3d_ui::text( "Hold to Highlight Nearby Targets", "按住高亮附近目标" ) ) );
@@ -254,8 +435,10 @@ input_context context()
              std::pair{ "FP3D_ATTACK", fp3d_ui::text( "3D: Melee / Smash at Crosshair (Hold to Repeat)", "3D 准星近战 / 砸击（可按住）" ) },
              std::pair{ "FP3D_AIM", fp3d_ui::text( "3D: Quick Fire at Crosshair", "3D 右键准星即时射击" ) },
              std::pair{ "FP3D_PANEL", fp3d_ui::text( "3D: Survival Menu", "3D 综合生存面板" ) },
-             std::pair{ "FP3D_RELOAD", fp3d_ui::text( "3D: Reload Wielded Weapon", "3D 装填手持武器" ) },
+             std::pair{ "FP3D_FIRE_MODE", fp3d_ui::text( "Switch Firing Mode", "切换射击模式" ) },
+             std::pair{ "FP3D_RELOAD", fp3d_ui::text( "3D: Reload / Hold to Select Ammo", "3D 换弹 / 长按选择弹药" ) },
              std::pair{ "FP3D_RUN", fp3d_ui::text( "3D: Toggle Run", "3D 切换奔跑" ) },
+             std::pair{ "FP3D_PRONE", fp3d_ui::text( "3D: Toggle Prone", "3D 切换卧伏" ) },
              std::pair{ "FP3D_CROUCH", fp3d_ui::text( "3D: Toggle Crouch", "3D 切换蹲姿" ) },
              std::pair{ "FP3D_MAP", fp3d_ui::text( "3D: World Map", "3D 大地图" ) },
              std::pair{ "FP3D_WAIT", fp3d_ui::text( "3D: Wait One Turn", "3D 等待一回合" ) },
@@ -272,6 +455,50 @@ input_context context()
     result.register_action( "FP3D_SLOT_NEXT", to_translation( fp3d_ui::text( "3D: Next Hotbar Slot", "3D 下一个快捷栏" ) ) );
     result.register_action( "FP3D_SLOT_PREV", to_translation( fp3d_ui::text( "3D: Previous Hotbar Slot", "3D 上一个快捷栏" ) ) );
     return result;
+}
+
+realtime::movement_intent resolve_realtime_movement( mode controls, float heading,
+        const std::function<bool( int )> &key_held, bool run, bool crouch )
+{
+    const bool camera_relative = controls == mode::first_person_3d;
+    const std::string binding_context = camera_relative ? "FP3D" : "MODERN_2D";
+    const auto held = [&]( const char *action ) {
+        // Continuous controls use physical keys independently of text input mode.
+        const auto &bound = inp_mngr.get_input_for_action( action, binding_context );
+        return std::any_of( bound.begin(), bound.end(), [&]( const input_event & key ) {
+            return key.type == input_event_t::keyboard_code && key.sequence.size() == 1 &&
+                   key.modifiers.empty() && key_held( key.get_first_input() );
+        } );
+    };
+    const bool forward = held( camera_relative ? "FP3D_FORWARD" : "MODERN_2D_NORTH" );
+    const bool back = held( camera_relative ? "FP3D_BACKWARD" : "MODERN_2D_SOUTH" );
+    const bool left = held( camera_relative ? "FP3D_LEFT" : "MODERN_2D_WEST" );
+    const bool right = held( camera_relative ? "FP3D_RIGHT" : "MODERN_2D_EAST" );
+    realtime::movement_stance stance = realtime::movement_stance::walk;
+    if( crouch ) {
+        stance = realtime::movement_stance::crouch;
+    } else if( run ) {
+        stance = realtime::movement_stance::run;
+    }
+    return { right - left, back - forward, stance, camera_relative ? heading : 0.0, key_held( SDLK_SPACE ) };
+}
+
+realtime::movement_intent sample_realtime_movement( mode controls, float heading,
+        bool run )
+{
+    const SDL_Keymod modifiers = SDL_GetModState();
+    if( SDL_GetKeyboardFocus() == nullptr ||
+        ( modifiers & ( SDL_KMOD_ALT | SDL_KMOD_GUI ) ) != 0 ) {
+        return {};
+    }
+    int key_count = 0;
+    const bool *keys = SDL_GetKeyboardState( &key_count );
+    const auto key_held = [&]( int key ) {
+        const SDL_Scancode code = SDL_GetScancodeFromKey( static_cast<SDL_Keycode>( key ), nullptr );
+        return code != SDL_SCANCODE_UNKNOWN && code < key_count && keys[code];
+    };
+    return resolve_realtime_movement( controls, heading, key_held, run,
+                                      ( modifiers & SDL_KMOD_CTRL ) != 0 );
 }
 
 std::string resolve( mode controls, const input_event &event, float yaw, bool driving )
@@ -294,11 +521,26 @@ std::string resolve( mode controls, const input_event &event, float yaw, bool dr
         if( command == "FP3D_PANEL" || command == "FP3D_ACTIONS" ) {
             return command;
         }
+        if( command == "MODERN_2D_ZOOM_IN" ) {
+            return action_ident( ACTION_ZOOM_IN );
+        }
+        if( command == "MODERN_2D_ZOOM_OUT" ) {
+            return action_ident( ACTION_ZOOM_OUT );
+        }
+        if( command == "FP3D_RELOAD" ) {
+            return action_ident( ACTION_RELOAD_WIELDED );
+        }
         if( command == "MODERN_2D_WAIT" ) {
             return action_ident( ACTION_PAUSE );
         }
+        if( command == "FP3D_FIRE_MODE" ) {
+            return action_ident( ACTION_SELECT_FIRE_MODE );
+        }
         if( command == "MODERN_2D_RUN" ) {
             return action_ident( ACTION_TOGGLE_RUN );
+        }
+        if( command == "FP3D_CROUCH" || command == "FP3D_PRONE" ) {
+            return action_ident( command == "FP3D_CROUCH" ? ACTION_TOGGLE_CROUCH : ACTION_TOGGLE_PRONE );
         }
         for( const auto &entry : {
                  std::pair{ "MODERN_2D_NORTH", tripoint_rel_ms::north },
@@ -343,8 +585,10 @@ std::string resolve( mode controls, const input_event &event, float yaw, bool dr
     } else {
         for( const auto &entry : {
                  std::pair{ "FP3D_RELOAD", ACTION_RELOAD_WIELDED },
+                 std::pair{ "FP3D_FIRE_MODE", ACTION_SELECT_FIRE_MODE },
                  std::pair{ "FP3D_RUN", ACTION_TOGGLE_RUN },
                  std::pair{ "FP3D_CROUCH", ACTION_TOGGLE_CROUCH },
+                 std::pair{ "FP3D_PRONE", ACTION_TOGGLE_PRONE },
                  std::pair{ "FP3D_WAIT", ACTION_PAUSE }
              } ) {
             if( command == entry.first ) {
@@ -365,6 +609,23 @@ std::string resolve( mode controls, const input_event &event, float yaw, bool dr
 vehicle *vehicle_controls_at( const avatar &you, const map &here )
 {
     if( you.is_dead_state() ) {
+        return nullptr;
+    }
+    if( you.in_vehicle && get_creature_tracker().continuous_projection() ) {
+        vehicle *car = realtime::passenger_vehicle( here, you );
+        if( !car || car->is_appliance() ) {
+            return nullptr;
+        }
+        const int seat = realtime::passenger_seat( *car, you );
+        if( seat < 0 ) {
+            return nullptr;
+        }
+        const auto mount = car->part( seat ).mount;
+        if( car->avail_part_with_feature( mount, "CONTROLS" ) >= 0 ||
+            ( car->avail_part_with_feature( mount, "CONTROL_ANIMAL" ) >= 0 &&
+              car->has_engine_type( itype_id( "animal" ), false ) && car->get_harnessed_animal( here ) ) ) {
+            return car;
+        }
         return nullptr;
     }
     const auto vp = here.veh_at( you.pos_bub( here ) );
@@ -395,7 +656,7 @@ void register_world_actions( input_context &world )
 {
     for( const char *command : {
              "FP3D_INTERACT", "FP3D_INTERACT_LONG", "FP3D_PICKUP",
-             "FP3D_PICKUP_LONG", "FP3D_ATTACK", "FP3D_AIM", "FP3D_PANEL", "FP3D_MAP", "FP3D_ACTIONS",
+             "FP3D_PICKUP_LONG", "FP3D_RELOAD_LONG", "FP3D_ATTACK", "FP3D_AIM", "FP3D_PANEL", "FP3D_MAP", "FP3D_ACTIONS",
              "FP3D_VEHICLE_DEVICES"
          } ) {
         world.register_action( command );
@@ -445,7 +706,7 @@ bool gestures::mouse_button( unsigned button, bool down, unsigned now )
 
 bool gestures::event( const input_event &input, bool down, unsigned now, mode profile )
 {
-    if( input.sequence.empty() ) {
+    if( profile == mode::original_2d || input.sequence.empty() ) {
         return false;
     }
     const auto key = std::make_pair( input.type, input.get_first_input() );
@@ -457,7 +718,13 @@ bool gestures::event( const input_event &input, bool down, unsigned now, mode pr
         if( it->second.command == "FP3D_STATUS" ) {
             expanded = false;
         } else if( !it->second.fired && pending.size() < 4 ) {
-            pending.push_back( it->second.command );
+            if( it->second.command == "FP3D_RELOAD" ) {
+                // Both edges may arrive before the next frame.
+                pending.push_back( now - it->second.started >= hold_delay_ms ?
+                                   "FP3D_RELOAD_LONG" : action_ident( ACTION_RELOAD_WIELDED ) );
+            } else {
+                pending.push_back( it->second.command );
+            }
         }
         buttons.erase( it );
         return true;
@@ -470,22 +737,23 @@ bool gestures::event( const input_event &input, bool down, unsigned now, mode pr
                               ( command == "FP3D_PANEL" || command == "FP3D_MAP" || command == "FP3D_ACTIONS" ||
                                 command == "FP3D_RELOAD" || command == "FP3D_WAIT" || command == "FP3D_BINDINGS" ||
                                 command.compare( 0, 10, "FP3D_SLOT_" ) == 0 );
-    if( !mouse_action && command != "FP3D_INTERACT" && command != "FP3D_PICKUP" && command != "FP3D_ATTACK" &&
-        command != "FP3D_AIM" && command != "FP3D_STATUS" && command != "FP3D_RUN" &&
-        command != "FP3D_CROUCH" ) {
+    if( !mouse_action && command != "FP3D_RELOAD" && command != "FP3D_INTERACT" && command != "FP3D_PICKUP" &&
+        command != "FP3D_ATTACK" && command != "FP3D_AIM" && command != "FP3D_STATUS" && command != "FP3D_RUN" &&
+        command != "FP3D_CROUCH" && command != "FP3D_PRONE" ) {
         return false;
     }
     if( buttons.count( key ) ) {
         return true;
     }
     const bool immediate = mouse_action || command == "FP3D_ATTACK" || command == "FP3D_AIM" ||
-                           command == "FP3D_STATUS" || command == "FP3D_RUN" || command == "FP3D_CROUCH";
+                           command == "FP3D_STATUS" || command == "FP3D_RUN" || command == "FP3D_CROUCH" ||
+                           command == "FP3D_PRONE";
     buttons.emplace( key, held{ command, now, immediate } );
     if( command == "FP3D_STATUS" ) {
         expanded = true;
     } else if( immediate && pending.size() < 4 ) {
-        pending.push_back( mouse_action || command == "FP3D_RUN" || command == "FP3D_CROUCH" ?
-                           resolve( mode::first_person_3d, input, 0 ) : command );
+        pending.push_back( mouse_action || command == "FP3D_RUN" || command == "FP3D_CROUCH" ||
+                           command == "FP3D_PRONE" ? resolve( profile, input, 0 ) : command );
     }
     return true;
 }
@@ -507,7 +775,8 @@ std::string gestures::poll( unsigned now )
             button.started = now;
             return button.command; // At most once per native action request.
         }
-        if( !button.fired && ( button.command == "FP3D_INTERACT" || button.command == "FP3D_PICKUP" ) ) {
+        if( !button.fired && ( button.command == "FP3D_INTERACT" || button.command == "FP3D_PICKUP" ||
+                               button.command == "FP3D_RELOAD" ) ) {
             button.fired = true;
             return button.command + "_LONG";
         }
@@ -544,6 +813,17 @@ class mode_settings : public cataimgui::window
             "FP3D_VIEW", "FP3D_CONTROLS", "FP3D_UI_STYLE"
         };
         int page = 0;
+
+#if defined(_WIN32)
+        static constexpr int api_page = 8;
+        fp3d_ai_api::settings api_saved;
+        fp3d_ai_api::settings api_draft;
+        bool api_loaded = false;
+        bool api_load_failed = false;
+        bool api_save_failed = false;
+        std::shared_future<fp3d_ai_api::test_result> api_test;
+        std::optional<fp3d_ai_api::test_result> api_test_outcome;
+#endif
         int result = cancel;
         int camera_mode = static_cast<int>( fp3d_compositor::preferred_camera() );
         bool focus_window = true;
@@ -611,10 +891,168 @@ class mode_settings : public cataimgui::window
         }
 
         void apply_mode_settings() {
-            if( save_iris_settings() ) {
-                finish( apply );
+            if( !save_iris_settings() ) {
+                return;
+            }
+#if defined(_WIN32)
+            if( !( api_draft == api_saved ) ) {
+                api_save_failed = !fp3d_ai_api::save( api_draft );
+                if( api_save_failed ) {
+                    page = api_page;
+                    return;
+                }
+                api_saved = api_draft;
+            }
+#endif
+            finish( apply );
+        }
+
+#if defined(_WIN32)
+        void draw_api_page() {
+            if( !api_loaded ) {
+                const auto config = fp3d_ai_api::load();
+                api_load_failed = !config;
+                if( config ) {
+                    api_saved = api_draft = *config;
+                }
+                api_loaded = true;
+            }
+
+            if( api_test.valid() && api_test.wait_for( std::chrono::seconds( 0 ) ) ==
+                std::future_status::ready ) {
+                try {
+                    api_test_outcome = api_test.get();
+                } catch( const std::exception & ) {
+                    api_test_outcome = fp3d_ai_api::test_result{ fp3d_ai_api::test_status::network_error };
+                }
+                api_test = {};
+            }
+
+            bool changed = false;
+            ImGui::TextUnformatted( fp3d_ui::text( "API Key", "API 密钥" ) );
+            ImGui::SetNextItemWidth( -1 );
+            changed |= ImGui::InputText( "##api_key", &api_draft.api_key, ImGuiInputTextFlags_Password );
+            ImGui::TextUnformatted( fp3d_ui::text( "API URL", "调用网址" ) );
+            ImGui::SetNextItemWidth( -1 );
+            changed |= ImGui::InputTextWithHint( "##api_url", "https://api.example.com/v1", &api_draft.base_url );
+            ImGui::TextUnformatted( fp3d_ui::text( "Model Name", "模型名称" ) );
+            ImGui::SetNextItemWidth( -1 );
+            changed |= ImGui::InputText( "##api_model", &api_draft.model );
+            if( changed ) {
+                api_test = {};
+                api_test_outcome.reset();
+                api_save_failed = false;
+            }
+
+            ImGui::Spacing();
+            ImGui::TextWrapped( "%s", fp3d_ui::text( "Enter an OpenAI-compatible base URL or a full Chat Completions URL. The test sends a short request to the selected model and may use API credits.",
+                                "填写兼容 OpenAI 的基础网址或完整的 Chat Completions 地址。测试会向所选模型发送一条短请求，可能消耗 API 额度。" ) );
+            const bool running = api_test_running();
+            ImGui::BeginDisabled( running );
+            if( ImGui::Button( fp3d_ui::text( "Test Connection", "连接测试" ) ) ) {
+                api_test_outcome.reset();
+                try {
+                    api_connection_test = std::async( std::launch::async, fp3d_ai_api::test_connection,
+                                                      api_draft ).share();
+                    api_test = api_connection_test;
+                } catch( const std::exception & ) {
+                    api_test_outcome = fp3d_ai_api::test_result{ fp3d_ai_api::test_status::network_error };
+                }
+            }
+            ImGui::EndDisabled();
+
+            if( running || api_test.valid() ) {
+                ImGui::TextWrapped( "%s", fp3d_ui::text( "Testing connection…", "正在测试连接…" ) );
+            } else if( api_test_outcome ) {
+                ImGui::TextWrapped( "%s", api_test_message( *api_test_outcome ) );
+                if( api_test_outcome->http_status > 0 &&
+                    api_test_outcome->status != fp3d_ai_api::test_status::success ) {
+                    ImGui::TextDisabled( "HTTP %u", api_test_outcome->http_status );
+                }
+            }
+            ImGui::Spacing();
+            draw_api_request_log();
+            ImGui::Separator();
+            ImGui::TextUnformatted( fp3d_ui::text( "NPC AI Dialogue", "NPC AI 对话" ) );
+            changed |= ImGui::Checkbox( fp3d_ui::text( "Enable NPC AI dialogue", "启用 NPC AI 对话" ),
+                                        &api_draft.dialogue_enabled );
+            changed |= ImGui::Checkbox( fp3d_ui::text( "Nearby NPC conversations", "附近 NPC 自主聊天" ),
+                                        &api_draft.ambient_chat );
+            changed |= ImGui::Checkbox( fp3d_ui::text( "Player free dialogue", "玩家自由对话" ),
+                                        &api_draft.player_chat );
+            changed |= ImGui::Checkbox( fp3d_ui::text( "Allow social and gameplay effects", "允许对话影响态度和行为" ),
+                                        &api_draft.social_effects );
+            changed |= ImGui::Checkbox( fp3d_ui::text( "Keep original NPC chatter", "保留原版 NPC 闲聊" ),
+                                        &api_draft.vanilla_chatter );
+            changed |= ImGui::Checkbox( fp3d_ui::text( "Pause chatter during player activities", "玩家执行活动时暂停闲聊" ),
+                                        &api_draft.pause_during_activities );
+            if( ImGui::TreeNode( fp3d_ui::text( "Chatter frequency", "闲聊频率" ) ) ) {
+                changed |= ImGui::SliderInt( fp3d_ui::text( "Maximum NPCs", "同时参与的 NPC 上限" ),
+                                            &api_draft.max_npcs, 2, 5 );
+                changed |= ImGui::SliderInt( fp3d_ui::text( "Range in tiles", "交谈范围（格）" ),
+                                            &api_draft.radius, 2, 20 );
+                changed |= ImGui::SliderInt( fp3d_ui::text( "Cooldown in turns", "冷却（回合）" ),
+                                            &api_draft.cooldown_turns, 5, 300 );
+                changed |= ImGui::SliderInt( fp3d_ui::text( "Background requests per minute", "每分钟后台请求上限" ),
+                                            &api_draft.ambient_per_minute, 1, 10 );
+                ImGui::TreePop();
+            }
+            if( ImGui::TreeNode( fp3d_ui::text( "Context shared with the provider", "发送给 API 的游戏信息" ) ) ) {
+                using fp3d_ai_api::context_field;
+                const std::array<std::pair<context_field, const char *>,
+                      fp3d_ai_api::context_count> contexts = {{
+                    { context_field::surroundings, fp3d_ui::text( "Surroundings", "周围环境" ) },
+                    { context_field::visible_nearby_creatures,
+                      fp3d_ui::text( "Visible Nearby Creatures", "可见的周围生物状态" ) },
+                    { context_field::temperature, fp3d_ui::text( "Temperature", "温度" ) },
+                    { context_field::weather, fp3d_ui::text( "Weather", "天气" ) },
+                    { context_field::game_time, fp3d_ui::text( "Game time", "游戏时间" ) },
+                    { context_field::personality, fp3d_ui::text( "Personality", "性格" ) },
+                    { context_field::condition, fp3d_ui::text( "Physical state", "身体状态" ) },
+                    { context_field::activity, fp3d_ui::text( "Current activity", "当前行动" ) },
+                    { context_field::equipment, fp3d_ui::text( "Equipment", "装备" ) },
+                    { context_field::visible_player_equipment,
+                      fp3d_ui::text( "Visible Player Equipment", "可见的玩家装备" ) },
+                    { context_field::inventory, fp3d_ui::text( "Inventory", "随身物品" ) },
+                    { context_field::relations, fp3d_ui::text( "Relationships", "关系和态度" ) },
+                    { context_field::history, fp3d_ui::text( "Recent conversations", "近期对话" ) },
+                    { context_field::long_term_memory, fp3d_ui::text( "NPC long-term memory", "NPC 长期记忆" ) }
+                }};
+                for( const auto &[field, label] : contexts ) {
+                    bool enabled = api_draft.includes( field );
+                    if( ImGui::Checkbox( label, &enabled ) ) {
+                        api_draft.context ^= 1 << field;
+                        changed = true;
+                    }
+                }
+                ImGui::TreePop();
+            }
+            if( ImGui::TreeNode( fp3d_ui::text( "System prompt", "系统提示词" ) ) ) {
+                std::string prompt = api_draft.system_prompt.empty() ?
+                                     fp3d_npc_dialogue::default_prompt() : api_draft.system_prompt;
+                if( ImGui::InputTextMultiline( "##npc_system_prompt", &prompt, ImVec2( -1, 125 ),
+                                              ImGuiInputTextFlags_CddaSoftWrap ) ) {
+                    api_draft.system_prompt = utf8_truncate( prompt, fp3d_npc_dialogue::max_prompt_bytes );
+                    changed = true;
+                }
+                if( ImGui::Button( fp3d_ui::text( "Restore default prompt", "恢复默认提示词" ) ) ) {
+                    api_draft.system_prompt.clear();
+                    changed = true;
+                }
+                ImGui::TreePop();
+            }
+            if( changed ) {
+                api_save_failed = false;
+            }
+            if( api_load_failed ) {
+                ImGui::TextWrapped( "%s", fp3d_ui::text( "Could not load saved API settings. Enter them again and apply.",
+                                    "无法读取已保存的 API 设置，请重新填写并应用。" ) );
+            }
+            if( api_save_failed ) {
+                ImGui::TextWrapped( "%s", fp3d_ui::text( "Could not save API settings.", "无法保存 API 设置。" ) );
             }
         }
+#endif
 
         void draw_iris_settings( const fp3d_iris::pack_source &pack ) {
 #if defined(LOCALIZE)
@@ -869,11 +1307,7 @@ class mode_settings : public cataimgui::window
             }
             ImGui::TextWrapped( fp3d_ui::text( "Shaders apply to the 3D world only.", "光影只作用于 3D 世界。" ) );
             ImGui::Spacing();
-            if( draw_render_scaling_options() ) {
-                get_options().save();
-            }
             const std::string active_id = fp3d_shaderpacks::selected();
-            ImGui::Spacing();
             ImGui::TextUnformatted( fp3d_ui::text( "Shader Pack", "光影包" ) );
             const auto active_pack = std::find_if( shader_entries.begin(), shader_entries.end(),
             [&]( const fp3d_shaderpacks::entry &pack ) {
@@ -1140,7 +1574,17 @@ class mode_settings : public cataimgui::window
                     fp3d_ui::text( "Pry", "撞撬" ),
                     fp3d_ui::text( "Melee Stab", "刀剑刺击" ),
                     fp3d_ui::text( "Melee Blunt", "钝器砸击" ),
-                    fp3d_ui::text( "Melee Thrust", "长柄前捅" )
+                    fp3d_ui::text( "Melee Thrust", "长柄前捅" ),
+                    fp3d_ui::text( "Sidearm Idle", "手枪待机" ),
+                    fp3d_ui::text( "Long Idle", "长枪待机" ),
+                    fp3d_ui::text( "Long Fire", "长枪射击" ),
+                    fp3d_ui::text( "Long Reload", "长枪换弹" ),
+                    fp3d_ui::text( "Long Aim", "长枪瞄准" ),
+                    fp3d_ui::text( "Bow Aim", "弓箭瞄准" ),
+                    fp3d_ui::text( "Bow Release", "弓箭释放" ),
+                    fp3d_ui::text( "Bow Ready", "弓箭准备" ),
+                    fp3d_ui::text( "Bow Low", "弓箭低位" ),
+                    fp3d_ui::text( "Crossbow Reload", "弩装填" )
                 };
                 static_assert( IM_ARRAYSIZE( activities ) == fp3d_player_model::activity_clips.size() + 1 );
                 ImGui::SetNextItemWidth( preview_side );
@@ -1413,6 +1857,54 @@ class mode_settings : public cataimgui::window
         }
 
         void draw_game_page() {
+            fp3d_simple_ui::accent_text( fp3d_ui::text( "2D Pixel Effects", "2D 像素效果" ) );
+            bool changed = false;
+            for( const char *id : { "FP3D_2D_WEATHER", "FP3D_2D_LIGHTNING",
+                                    "FP3D_2D_WATER", "FP3D_2D_LIGHTING", "FP3D_2D_TIME_TINT" } ) {
+                const auto &opt = get_options().get_option( id );
+                changed |= draw_option_checkbox( opt.getMenuText().c_str(), id );
+                ImGui::TextWrapped( "%s", opt.getTooltip().c_str() );
+            }
+            if( changed ) {
+                get_options().save();
+            }
+            ImGui::Separator();
+            fp3d_simple_ui::accent_text( fp3d_ui::text( "Other Game Settings", "其他游戏设置" ) );
+            constexpr const char *vision_option = "REALTIME_DIRECTIONAL_VISION";
+            bool directional_vision = get_option<bool>( vision_option );
+            if( ImGui::Checkbox( fp3d_ui::text( "Realtime Directional Vision", "实时模式方向性视野" ),
+                                 &directional_vision ) ) {
+                get_options().get_option( vision_option ).setValue(
+                    std::string( directional_vision ? "true" : "false" ) );
+                get_options().save();
+            }
+            ImGui::TextWrapped( fp3d_ui::text(
+                                    "Face the direction you move or aim in 2D and overhead. First and third person follow the camera.",
+                                    "在 2D 和俯视角中，视野朝向跟随移动或瞄准方向。第一、第三人称跟随镜头。" ) );
+            ImGui::Separator();
+
+            constexpr const char *walk_option = "FP3D_SPRITE_WALK_ANIMATION";
+            bool sprite_walk = get_option<bool>( walk_option );
+            if( ImGui::Checkbox( fp3d_ui::text( "Player and NPC Walking Animation", "玩家与 NPC 行走动画" ),
+                                 &sprite_walk ) ) {
+                get_options().get_option( walk_option ).setValue( std::string( sprite_walk ? "true" : "false" ) );
+                get_options().save();
+            }
+            ImGui::TextWrapped( fp3d_ui::text( "Smooth steps and a slight sway for player and NPC sprites. Does not change turns or 3D character model animations.",
+                                              "贴图玩家和 NPC 移动时会平滑迈步、轻微摆动；回合和 3D 骨骼模型动画保持原样。" ) );
+            ImGui::Separator();
+
+            constexpr const char *creature_option = "FP3D_CREATURE_ANIMATION";
+            bool animate_creatures = get_option<bool>( creature_option );
+            if( ImGui::Checkbox( fp3d_ui::text( "Creature Animation", "生物动画" ), &animate_creatures ) ) {
+                get_options().get_option( creature_option ).setValue(
+                    std::string( animate_creatures ? "true" : "false" ) );
+                get_options().save();
+            }
+            ImGui::TextWrapped( fp3d_ui::text( "Animate moving creatures in 2D and 3D with UndeadPeople, UltiCa, AltiCa or Chibi_Ultica. Skips NPCs, fallback sprites and unsupported artwork.",
+                                              "在 2D 和 3D 中为移动的生物播放动画。支持不死人（UndeadPeople）、UltiCa、AltiCa 和 Chibi_Ultica。跳过 NPC、缺图替代和未适配的外观。" ) );
+            ImGui::Separator();
+
             constexpr const char *option = "FP3D_THIRD_PERSON_AVATAR_FADE";
             bool avatar_fade = get_option<bool>( option );
             if( ImGui::Checkbox( fp3d_ui::text( "Fade Player Near the Third-Person Camera", "第三人称镜头靠近时人物虚化" ), &avatar_fade ) ) {
@@ -1566,6 +2058,12 @@ class mode_settings : public cataimgui::window
 
         void draw_performance_page() {
             bool changed = false;
+            int sound_marker_seconds = get_option<int>( "REALTIME_SOUND_MARKER_SECONDS" );
+            if( ImGui::SliderInt( fp3d_ui::text( "Realtime Sound Marker Duration",
+                                  "实时声音标记时长" ), &sound_marker_seconds, 1, 15, "%d s" ) ) {
+                get_options().get_option( "REALTIME_SOUND_MARKER_SECONDS" ).setValue( sound_marker_seconds );
+                changed = true;
+            }
             ImGui::SeparatorText( fp3d_ui::text( "Frame Presentation", "帧率与显示" ) );
             auto &limit = get_options().get_option( "FP3D_FPS_LIMIT" );
             const int current_limit = get_option<int>( "FP3D_FPS_LIMIT" );
@@ -1610,12 +2108,12 @@ class mode_settings : public cataimgui::window
 
             ImGui::SeparatorText( fp3d_ui::text( "3D Rendering", "3D 渲染" ) );
             changed |= draw_render_scaling_options();
-            changed |= draw_option_checkbox( fp3d_ui::text( "Experimental Multithreading (3D Terrain)",
-                                             "实验性多线程（3D 地形准备）" ),
+            changed |= draw_option_checkbox( fp3d_ui::text( "Experimental Multithreading (3D Terrain and Materials)",
+                                             "实验性多线程（3D 地形和材质）" ),
                                              "FP3D_EXPERIMENTAL_TERRAIN_THREAD" );
             ImGui::SetItemTooltip( "%s", fp3d_ui::text(
-                                       "Prepares the terrain index in the background. Turn rules are unchanged.",
-                                       "后台准备地形索引，回合规则不变。" ) );
+                                       "Prepares terrain pages and Iris material maps in the background. Turn rules are unchanged.",
+                                       "后台准备地形分页和 Iris 材质贴图，回合规则不变。" ) );
 
             ImGui::SeparatorText( fp3d_ui::text( "Player Model", "玩家角色模型" ) );
             changed |= draw_option_checkbox( fp3d_ui::text( "Secondary Bone Physics", "辅助骨骼物理" ),
@@ -1650,7 +2148,10 @@ class mode_settings : public cataimgui::window
 
         void draw_controls() override {
             const char *const pages[] = {
-                fp3d_ui::text( "Display Mode", "画面模式" ), fp3d_ui::text( "Controls", "操作键位" ), fp3d_ui::text( "Interface", "界面风格" ), fp3d_ui::text( "Shaders", "光影设置" ), fp3d_ui::text( "Performance", "性能设置" ), fp3d_ui::text( "Player Model", "玩家角色模型" ), fp3d_ui::text( "Distant Terrain", "远景" ), fp3d_ui::text( "Game Settings", "游戏设置" )
+                fp3d_ui::text( "Display Mode", "画面模式" ), fp3d_ui::text( "Controls", "操作键位" ), fp3d_ui::text( "Interface", "界面风格" ), fp3d_ui::text( "Shaders", "光影设置" ), fp3d_ui::text( "Performance", "性能设置" ), fp3d_ui::text( "Player Model", "玩家角色模型" ), fp3d_ui::text( "Distant Terrain", "远景" ), fp3d_ui::text( "Game Settings", "游戏设置" ),
+#if defined(_WIN32)
+                fp3d_ui::text( "API Settings", "API 设置" ),
+#endif
             };
             const ImVec4 gold = ImGui::GetStyleColorVec4( ImGuiCol_CheckMark );
             ImGui::PushStyleVar( ImGuiStyleVar_FrameBorderSize, 1.f );
@@ -1661,8 +2162,7 @@ class mode_settings : public cataimgui::window
             const float nav_width = ImGui::GetContentRegionAvail().x * .24f;
             const float icon_size = ImGui::GetFontSize() * .65f;
             if( ImGui::BeginChild( "##mode_navigation", ImVec2( nav_width, -footer ),
-                                   ImGuiChildFlags_AlwaysUseWindowPadding | ImGuiChildFlags_NavFlattened,
-                                   ImGuiWindowFlags_NoScrollbar ) ) {
+                                   ImGuiChildFlags_AlwaysUseWindowPadding | ImGuiChildFlags_NavFlattened ) ) {
                 ImGui::PushStyleVar( ImGuiStyleVar_ButtonTextAlign, ImVec2( 0, .5f ) );
                 for( int i = 0; i < IM_ARRAYSIZE( pages ); ++i ) {
                     const bool selected = page == i;
@@ -1731,6 +2231,11 @@ class mode_settings : public cataimgui::window
                     case 4:
                         draw_performance_page();
                         break;
+#if defined(_WIN32)
+                    case api_page:
+                        draw_api_page();
+                        break;
+#endif
                 }
             }
             ImGui::EndChild();
@@ -1739,7 +2244,11 @@ class mode_settings : public cataimgui::window
             ImGui::Separator();
             ImGui::TextWrapped( "%s", iris_settings_write_failed ?
                                 fp3d_ui::text( "Could not save shader settings.", "无法保存光影设置。" ) :
+#if defined(_WIN32)
+                                fp3d_ui::text( "Apply base modes, camera view, shader pack and API settings. Other settings save automatically.", "基础模式、视角、光影包与 API 设置需应用，其余设置自动保存。" ) );
+#else
                                 fp3d_ui::text( "Apply base modes, camera view and shader pack settings. Other settings save automatically.", "基础模式、视角与光影包设置需应用，其余设置自动保存。" ) );
+#endif
             if( ImGui::Button( fp3d_ui::text( "Reset Base Mode Defaults", "恢复基础模式默认" ) ) ) {
                 use_defaults.fill( true );
                 const auto value = []( int index ) {
@@ -1824,11 +2333,12 @@ class mode_settings : public cataimgui::window
                     if( !is_open ) {
                         break;
                     }
-                    const bool combo_open = ImGui::IsPopupOpen( nullptr, ImGuiPopupFlags_AnyPopupId );
+                    const bool editing = ImGui::IsPopupOpen( nullptr, ImGuiPopupFlags_AnyPopupId ) ||
+                                         ImGui::GetIO().WantTextInput;
                     const auto action = input.handle_input( 16 );
-                    if( action == "QUIT" && !combo_open ) {
+                    if( action == "QUIT" && !editing ) {
                         finish( cancel );
-                    } else if( action == "CONFIRM" && !combo_open && !ImGui::GetIO().NavActive ) {
+                    } else if( action == "CONFIRM" && !editing && !ImGui::GetIO().NavActive ) {
                         apply_mode_settings();
                     }
                 }

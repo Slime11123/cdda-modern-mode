@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
@@ -463,6 +464,27 @@ TEST_CASE( "coord_point_line_to_consistency", "[point][coords][line]" )
         CAPTURE( i );
         CHECK( raw_line[i] == coord_line[i].raw() );
     }
+}
+
+TEST_CASE( "realtime_optical_depth_tracks_fractional_paths", "[line][realtime][nogame]" )
+{
+    using planar_visibility::optical_depth;
+    constexpr double air = 0.04;
+    const auto haze = []( int x, int ) { return x == 1 ? 0.4 : 0.04; };
+    // The two endpoint half tiles are clear air, the middle tile is smoke.
+    CHECK( optical_depth( 0.5, 1.5, 2.5, 1.5, 2.0, air, haze ) == Approx( 0.44 ) );
+    CHECK( optical_depth( 2.5, 1.5, 0.5, 1.5, 2.0, air, haze ) == Approx( 0.44 ) );
+    CHECK( optical_depth( 0.5, 0.5, 2.5, 2.5, std::sqrt( 8.0 ), air, haze ) ==
+           Approx( 0.44 * std::sqrt( 2.0 ) ) );
+    CHECK( optical_depth( 1.5, 0.5, 1.5, 0.5, 0.0, air, haze ) == 0.0 );
+    const auto corner = []( int x, int y ) { return ( x == 1 && y == 0 ) ? 0.0 : 0.04; };
+    const auto sealed = []( int x, int y ) { return x != y ? 0.0 : 0.04; };
+    const auto diagonal = std::sqrt( 2.0 );
+    CHECK( optical_depth( 0.5, 0.5, 1.5, 1.5, diagonal, air, corner ) == Approx( air * diagonal ) );
+    CHECK( std::isinf( optical_depth( 0.5, 0.5, 1.5, 1.5, diagonal, air, sealed ) ) );
+    CHECK( std::isinf( optical_depth( 1.5, 1.5, 0.5, 0.5, diagonal, air, sealed ) ) );
+    // On a grid line a negative step enters the previous tile immediately.
+    CHECK( optical_depth( 2.0, 0.5, 0.5, 0.5, 1.5, air, haze ) == Approx( 0.42 ) );
 }
 
 TEST_CASE( "flat_los_inline_matches_native_line_traversal", "[line][flat_los]" )

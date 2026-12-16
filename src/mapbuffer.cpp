@@ -1,4 +1,5 @@
 #include "mapbuffer.h"
+#include "realtime_regions.h"
 
 #include <chrono>
 #include <cstddef>
@@ -230,7 +231,7 @@ void mapbuffer::save( bool delete_after_save )
         const cata_path dirname = find_dirname( om_addr );
         const cata_path quad_path = dirname / quad_file_name( om_addr );
 
-        bool inside_reality_bubble = here.inbounds( om_addr );
+        bool inside_reality_bubble = here.inbounds( om_addr ) || realtime::region_in_use( om_addr );
         // delete_on_save deletes everything, otherwise delete submaps
         // outside the current map.
         save_quad( dirname, quad_path, om_addr, submaps_to_delete,

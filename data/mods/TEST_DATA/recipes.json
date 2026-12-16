@@ -214,6 +214,22 @@
     "components": [ [ [ "fat", 2 ] ] ]
   },
   {
+    "//": "Liquid storage retries must preserve the entire randomized batch.",
+    "type": "recipe",
+    "activity_level": "LIGHT_EXERCISE",
+    "result": "water_clean",
+    "id_suffix": "realtime_group_test",
+    "byproduct_group": [ { "item": "test_cracklins", "charges": [ 2, 5 ] } ],
+    "category": "CC_FOOD",
+    "subcategory": "CSC_FOOD_DRINKS",
+    "skill_used": "cooking",
+    "difficulty": 1,
+    "time": "5 m",
+    "charges": 1,
+    "autolearn": false,
+    "components": [ [ [ "water", 1 ] ] ]
+  },
+  {
     "//": "Simplified on purpose. For testing byproducts.",
     "type": "recipe",
     "activity_level": "LIGHT_EXERCISE",

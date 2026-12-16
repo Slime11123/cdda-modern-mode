@@ -78,6 +78,7 @@ class wish_mutate_callback: public uilist_callback
         std::string msg;
         bool started = false;
         bool only_active = false;
+        int last_preview = -1;
         std::vector<trait_id> vTraits;
         std::map<trait_id, bool> pTraits;
         Character *you;
@@ -190,6 +191,14 @@ class wish_mutate_callback: public uilist_callback
             }
 
             ImGui::TableSetColumnIndex( 2 );
+            if( menu->previewing != last_preview ) {
+                ImGui::SetNextWindowScroll( ImVec2( 0.f, 0.f ) );
+                last_preview = menu->previewing;
+            }
+            if( !ImGui::BeginChild( "mutation info", ImVec2(), ImGuiChildFlags_AlwaysUseWindowPadding ) ) {
+                ImGui::EndChild();
+                return;
+            }
 
             if( menu->previewing >= 0 && static_cast<size_t>( menu->previewing ) < vTraits.size() ) {
                 const mutation_branch &mdata = vTraits[menu->previewing].obj();
@@ -198,8 +207,8 @@ class wish_mutate_callback: public uilist_callback
                 ImGui::NewLine();
 
                 if( ImGui::BeginTable( "props", 2 ) ) {
-                    ImGui::TableSetupColumn( "key" );
-                    ImGui::TableSetupColumn( "value" );
+                    ImGui::TableSetupColumn( "key", ImGuiTableColumnFlags_WidthFixed );
+                    ImGui::TableSetupColumn( "value", ImGuiTableColumnFlags_WidthStretch );
                     ValueRow( _( "Id:" ), mdata.id.c_str() );
                     ValueRow( _( "Prereqs:" ), mdata.prereqs );
                     if( !mdata.prereqs2.empty() ) {
@@ -243,14 +252,15 @@ class wish_mutate_callback: public uilist_callback
             ImGui::TextColored( c_green, "%s", msg.c_str() );
             msg.clear();
             input_context ctxt( menu->input_category, keyboard_mode::keycode );
-            ImGui::Text( _( "[%s] find, [%s] quit, [t] toggle base trait" ),
-                         ctxt.get_desc( "FILTER" ).c_str(), ctxt.get_desc( "QUIT" ).c_str() );
+            ImGui::TextWrapped( _( "[%s] find, [%s] quit, [t] toggle base trait" ),
+                                ctxt.get_desc( "FILTER" ).c_str(), ctxt.get_desc( "QUIT" ).c_str() );
 
             if( only_active ) {
                 ImGui::TextColored( c_green, "%s", _( "[a] show active traits (active)" ) );
             } else {
                 ImGui::TextColored( c_white, "%s", _( "[a] show active traits" ) );
             }
+            ImGui::EndChild();
         }
 
         ~wish_mutate_callback() override = default;

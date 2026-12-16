@@ -10,6 +10,7 @@
 #include "avatar.h"
 #include "calendar.h"
 #include "cata_catch.h"
+#include "cata_scope_helpers.h"
 #include "character.h"
 #include "character_attire.h"
 #include "character_id.h"
@@ -242,6 +243,43 @@ void check_ter_in_line( tripoint_abs_ms const &first, tripoint_abs_ms const &sec
 }
 
 } // namespace
+
+TEST_CASE( "realtime_recurring_eocs_keep_calendar_phase", "[eoc][realtime_native]" )
+{
+    avatar &you = get_avatar();
+    auto &global = g->queued_global_effect_on_conditions;
+    auto &local = you.queued_effect_on_conditions;
+    restore_on_out_of_scope restore_global( global );
+    restore_on_out_of_scope restore_local( local );
+    restore_on_out_of_scope restore_vars( get_globals().get_global_values() );
+    restore_on_out_of_scope restore_time( calendar::turn );
+    global = queued_eocs{};
+    local = queued_eocs{};
+    get_globals().set_global_value( "math_test_result", 60.0 );
+    calendar::turn = calendar::turn_zero + 96_seconds;
+    global.push( queued_eoc{ effect_on_condition_EOC_math_duration,
+                              calendar::turn_zero + 60_seconds, {} } );
+    SECTION( "late dispatch keeps the original deadline" ) {
+        effect_on_conditions::process_effect_on_conditions( you, true );
+        REQUIRE( global.list.size() == 1 );
+        CHECK( global.top().time == calendar::turn_zero + 120_seconds );
+        calendar::turn += 384_seconds;
+        effect_on_conditions::process_effect_on_conditions( you, true );
+        REQUIRE( global.list.size() == 1 );
+        CHECK( global.top().time == calendar::turn_zero + 540_seconds );
+    }
+    SECTION( "zero period schedules the next second" ) {
+        get_globals().set_global_value( "math_test_result", 0.0 );
+        effect_on_conditions::process_effect_on_conditions( you, true );
+        REQUIRE( global.list.size() == 1 );
+        CHECK( global.top().time == calendar::turn + 1_seconds );
+    }
+    SECTION( "classic scheduling counts from execution time" ) {
+        effect_on_conditions::process_effect_on_conditions( you );
+        REQUIRE( global.list.size() == 1 );
+        CHECK( global.top().time == calendar::turn + 60_seconds );
+    }
+}
 
 TEST_CASE( "EOC_teleport", "[eoc]" )
 {

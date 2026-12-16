@@ -3,10 +3,13 @@
 #define CATA_SRC_MONEXAMINE_H
 
 class monster;
+class Character;
 
 namespace monexamine
 {
 
+void play_with( Character &who, monster &z );
+void shear_animal( Character &who, monster &z );
 bool pet_menu( monster &z );
 bool mech_hack( monster &z );
 bool pay_bot( monster &z );

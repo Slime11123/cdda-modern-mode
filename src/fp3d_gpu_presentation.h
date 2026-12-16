@@ -10,6 +10,28 @@ enum class submission_result { submitted, skipped, failed };
 
 enum class preparation_mode { defer, refresh_materials, reuse_materials };
 
+// A fence can only transition from pending to complete. Keep polling negative
+// results, but retire timestamps once per submission, even if SDL reuses a handle.
+class submission_completion
+{
+    public:
+        void submitted() {
+            complete_ = false;
+        }
+
+        template<typename Query, typename Retire>
+        bool check( const Query &query, const Retire &retire ) {
+            if( !complete_ && query() ) {
+                complete_ = true;
+                retire();
+            }
+            return complete_;
+        }
+
+    private:
+        bool complete_ = false;
+};
+
 // One speculative CPU preparation per native submission. When the GPU is
 // busy, only a snapshot whose material slots are already valid may be built.
 class frame_preparation

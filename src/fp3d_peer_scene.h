@@ -1,0 +1,42 @@
+#pragma once
+
+#include <optional>
+#include <utility>
+#include <string>
+#include <vector>
+
+namespace fp3d_iris
+{
+struct block_light_source;
+}
+
+namespace fp3d_snapshot
+{
+struct scene_snapshot;
+float vegetation_height( const std::string &id );
+float peer_actor_scale( bool character );
+}
+
+namespace fp3d_multiplayer
+{
+struct peer_pose;
+struct peer_view;
+std::vector<fp3d_iris::block_light_source> peer_sky_exposure(
+    const fp3d_snapshot::scene_snapshot &scene );
+float player_sprite_height( int posture );
+bool update_peer_offsets( fp3d_snapshot::scene_snapshot &scene, const peer_view &view,
+                          const std::vector<peer_pose> &display );
+
+// The client has no simulation map. All mutable contents must come from this viewer.
+fp3d_snapshot::scene_snapshot capture_peer_scene( const peer_view &view,
+        const std::vector<peer_pose> &display, bool overhead );
+}
+
+namespace fp3d_compositor
+{
+void set_peer_session( bool joined, bool blocked );
+bool peer_world();
+bool present_peer_scene( const fp3d_multiplayer::peer_view &view,
+                         const std::vector<fp3d_multiplayer::peer_pose> &display );
+std::optional<std::pair<int, int>> project_peer( double x, double y, int z, float height );
+}

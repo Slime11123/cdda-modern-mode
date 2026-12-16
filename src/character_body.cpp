@@ -233,36 +233,66 @@ static int ticks_between( const time_point &from, const time_point &to,
             ( from ) / to_turns<int>( tick_length ) );
 }
 
-void Character::update_body( const time_point &from, const time_point &to )
+void Character::update_body( const time_point &from, const time_point &to,
+                             std::optional<int> action_seconds, std::optional<time_point> status_from )
 {
     // Early return if we already did update previously on the same turn (e.g. when loading savegame).
     if( to <= last_updated ) {
         last_updated = to;
         return;
     }
-    if( !is_npc() ) {
-        update_stamina( to_turns<int>( to - from ) );
+    const int recovery_turns = action_seconds.value_or( to_turns<int>( to - from ) );
+    if( !is_npc() && ( !action_seconds || recovery_turns > 0 ) ) {
+        update_stamina( recovery_turns );
     }
-    if( can_recover_oxygen() && oxygen < get_oxygen_max() ) {
-        oxygen += std::max( static_cast<int>( to_turns<int>( to - from ) * get_stamina() * 5 * get_modifier(
+    if( ( !action_seconds || recovery_turns > 0 ) && can_recover_oxygen() && oxygen < get_oxygen_max() ) {
+        oxygen += std::max( static_cast<int>( recovery_turns * get_stamina() * 5 * get_modifier(
                 character_modifier_stamina_recovery_breathing_mod )  / get_stamina_max() ), 1 );
         oxygen = std::min( oxygen, get_oxygen_max() );
     }
-    update_stomach( from, to );
+    const auto calendar_boundary = [&]( const time_duration &interval ) {
+        return action_seconds ? calendar::periods_crossed( from, to, interval ) > 0 :
+               calendar::once_every( interval );
+    };
+    if( status_from && stomach.status_time() ) {
+        const time_point status_to = *stomach.status_time();
+        update_stomach( *status_from, status_to );
+        calendar::for_each_boundary( *status_from, status_to, 5_minutes, [&]( const time_point &boundary ) {
+            if( !is_dead_state() ) {
+                check_nutrition_extremes_at( boundary );
+                decay_painkiller( 1 );
+                recover_pain( 1 );
+            }
+        } );
+    } else {
+        update_stomach( from, to );
+    }
     recalculate_enchantment_cache();
-    if( ticks_between( from, to, 3_minutes ) > 0 ) {
+    const int mana_ticks = action_seconds ? calendar::periods_crossed( from, to, 3_minutes ) :
+                           static_cast<int>( ticks_between( from, to, 3_minutes ) > 0 );
+    for( int i = 0; i < mana_ticks; ++i ) {
         magic->update_mana( *this, to_turns<float>( 3_minutes ) );
     }
-    const int five_mins = ticks_between( from, to, 5_minutes );
+    const int five_mins = action_seconds ? calendar::periods_crossed( from, to, 5_minutes ) :
+                          ticks_between( from, to, 5_minutes );
     if( five_mins > 0 ) {
         float sleepiness_mod = enchantment_cache->modify_value( enchant_vals::mod::SLEEPINESS, 1 );
         float sleepiness_regen_mod = enchantment_cache->modify_value( enchant_vals::mod::SLEEPINESS_REGEN,
                                      1 );
         activity_history.try_reduce_weariness( base_bmr(), sleepiness_mod, sleepiness_regen_mod );
 
-        check_needs_extremes();
-        update_needs( five_mins );
-        regen( five_mins );
+        if( action_seconds ) {
+            calendar::for_each_boundary( from, to, 5_minutes, [&]( const time_point &boundary ) {
+                if( !is_dead_state() ) {
+                    check_needs_extremes_at( boundary, !status_from );
+                    update_needs_at( 1, boundary, !status_from );
+                }
+            } );
+        } else {
+            check_needs_extremes();
+            update_needs( five_mins );
+        }
+        regen( five_mins, !status_from );
         // Note: mend ticks once per 5 minutes, but wants rate in TURNS, not 5 minute intervals
         // TODO: change @ref mend to take time_duration
         mend( five_mins * to_turns<int>( 5_minutes ) );
@@ -283,12 +313,12 @@ void Character::update_body( const time_point &from, const time_point &to )
         }
         reset_continuous_sleep();
     }
-    if( calendar::once_every( 12_hours ) ) {
+    if( calendar_boundary( 12_hours ) ) {
         const int sleep_health_mult = get_value( "sleep_health_mult" ).dbl();
         mod_daily_health( sleep_health_mult * to_hours<int>( get_daily_sleep() ), 10 );
         set_value( "sleep_health_mult", 1 );
     }
-    if( calendar::once_every( 1_days ) ) {
+    if( calendar_boundary( 1_days ) ) {
         reset_daily_sleep();
     }
     set_value( "was_sleeping", in_sleep_state() ? "true" : "false" );
@@ -296,7 +326,7 @@ void Character::update_body( const time_point &from, const time_point &to )
     activity_history.new_turn( in_sleep_state() );
 
     // Cardio related health stuff
-    if( calendar::once_every( 1_days ) ) {
+    if( calendar_boundary( 1_days ) ) {
         // not getting below half stamina even once in a whole day is not healthy
         if( get_value( "got_to_half_stam" ).is_empty() ) {
             mod_daily_health( -4, -200 );
@@ -345,7 +375,7 @@ void Character::update_body( const time_point &from, const time_point &to )
                 vitamin_mod( v.first, qty );
             }
         }
-        if( calendar::once_every( 24_hours ) && v.first->type() == vitamin_type::VITAMIN ) {
+        if( calendar_boundary( 24_hours ) && v.first->type() == vitamin_type::VITAMIN ) {
             const int &vit_quantity = get_daily_vitamin( v.first, true );
             const int RDA = vitamin_RDA( v.first, vit_quantity );
             if( RDA >= 50 ) {
@@ -361,11 +391,13 @@ void Character::update_body( const time_point &from, const time_point &to )
     }
 
     const int thirty_mins = ticks_between( from, to, 30_minutes );
-    if( thirty_mins > 0 ) {
+    if( action_seconds && calendar_boundary( 30_minutes ) ) {
+        update_health_impl( calendar_boundary( 1_days ) );
+    } else if( !action_seconds && thirty_mins > 0 ) {
         update_health();
     }
 
-    if( calendar::once_every( 1_minutes ) ) {
+    if( calendar_boundary( 1_minutes ) ) {
         update_bloodvol_index();
         update_heartrate_index();
         update_circulation();
@@ -376,8 +408,11 @@ void Character::update_body( const time_point &from, const time_point &to )
         as_avatar()->advance_daily_calories();
     }
 
-    if( calendar::once_every( 24_hours ) ) {
+    if( calendar_boundary( 24_hours ) ) {
         do_skill_rust();
+    }
+    if( action_seconds ) {
+        last_updated = to;
     }
 }
 
@@ -415,8 +450,14 @@ Hurricane : 100 mph (920 hPa)
 HURRICANE : 185 mph (880 hPa) [Ref: Hurricane Wilma]
 */
 
-void Character::update_bodytemp()
+void Character::update_bodytemp( std::optional<time_point> status_from )
 {
+    const auto temperature_tick = [&]( time_duration period ) {
+        if( status_from && stomach.status_time() ) {
+            return calendar::periods_crossed( *status_from, *stomach.status_time(), period ) > 0;
+        }
+        return calendar::once_every( period );
+    };
     if( has_trait( trait_DEBUG_NOTEMP ) ) {
         set_all_parts_temp_conv( BODYTEMP_NORM );
         set_all_parts_temp_cur( BODYTEMP_NORM );
@@ -686,7 +727,7 @@ void Character::update_bodytemp()
             // Morale bonus for comfiness - only if actually comfy (not too warm/cold)
             // Spread the morale bonus in time.
             if( comfortable_warmth > 0_C_delta &&
-                calendar::once_every( 1_minutes ) && get_effect_int( effect_cold ) == 0 &&
+                temperature_tick( 1_minutes ) && get_effect_int( effect_cold ) == 0 &&
                 get_effect_int( effect_hot ) == 0 &&
                 get_part_temp_conv( bp ) > BODYTEMP_COLD && get_part_temp_conv( bp ) <= BODYTEMP_NORM ) {
                 add_morale( morale_comfy, 1, 10, 2_minutes, 1_minutes, true );
@@ -785,7 +826,7 @@ void Character::update_bodytemp()
         // Otherwise, if any other body part is BODYTEMP_VERY_COLD, or 31C
         // AND you have frostbite, then that also prevents you from sleeping
         if( in_sleep_state() && !has_effect( effect_narcosis ) ) {
-            if( bp == body_part_torso && temp_after <= BODYTEMP_COLD && calendar::once_every( 1_hours ) ) {
+            if( bp == body_part_torso && temp_after <= BODYTEMP_COLD && temperature_tick( 1_hours ) ) {
                 add_msg( m_warning, _( "You feel cold and shiver." ) );
             }
             if( temp_after <= BODYTEMP_VERY_COLD &&

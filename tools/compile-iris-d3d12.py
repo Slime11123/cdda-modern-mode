@@ -454,7 +454,8 @@ def lower_photon_cloud_weather(source):
     parameters = shader_function(source, "get_clouds_parameters")
     if parameters and "cata_iris_cloud_cover" not in source:
         begin = re.search(r"\bCloudsParameters\s+params\s*;", parameters)
-        low = re.search(r"\bparams\.l0_coverage\s*=\s*clouds_l0_coverage\s*\(", parameters)
+        low = re.search(r"\bparams\.l0_coverage\s*=\s*clouds_l0_coverage\s*\([^;]+;", parameters)
+        middle = re.search(r"\bparams\.l1_coverage\s*=\s*clouds_l1_coverage\s*\([^;]+;", parameters)
         high = re.search(r"\bparams\.cirrus_amount\s*=\s*clouds_cirrus_amount\s*\(\s*weather\s*\)\s*;",
                          parameters)
         top = re.search(r"\bparams\.cirrocumulus_amount\s*=\s*clouds_cirrocumulus_amount\s*\(\s*weather\s*\)\s*;",
@@ -465,6 +466,9 @@ def lower_photon_cloud_weather(source):
     // local and time-of-day variation. Use the same blend in all consumers,
     // including the low cloud coverage map and cloud shadow rendering.
     float cata_cover = smoothstep(0.0, 0.85, cata_iris_cloud_cover);
+    // CDDA's cloudy weather starts at 0.7. Leave it and denser skies intact.
+    float cata_clear = cata_iris_cloud_cover < 0.0 ? 0.0
+                     : 1.0 - smoothstep(0.0, 0.7, cata_iris_cloud_cover);
     if (cata_iris_cloud_cover >= 0.0) {
         weather.humidity = mix(weather.humidity, mix(0.38, 0.99, cata_cover), 0.86);
     }
@@ -477,8 +481,15 @@ def lower_photon_cloud_weather(source):
         params.cirrocumulus_amount *= mix(0.87, 0.58, cata_cover);
     }
 """
-            lowered = (parameters[:begin.end()] + weather + parameters[begin.end():top.end()]
-                       + veil + parameters[top.end():])
+            # Photon's wind and stratus terms can create an opaque deck even
+            # at zero native cloud cover. Scale both layers before computing
+            # thickness and extinction so the sky and cloud shadows agree.
+            layers = parameters[begin.end():top.end()]
+            for match, layer, reduction in ((low, "l0", "0.10"), (middle, "l1", "0.40")):
+                if match and low.start() <= match.start() < high.start():
+                    layers = layers.replace(match.group(), match.group() +
+                                            f"\n    params.{layer}_coverage *= 1.0 - {reduction} * cata_clear;", 1)
+            lowered = parameters[:begin.end()] + weather + layers + veil + parameters[top.end():]
             source = source.replace(parameters,
                                     "uniform float cata_iris_cloud_cover = -1.0;\n" + lowered, 1)
     # Iris's native eyeAltitude is already relative to sea level (CDDA z=0).
@@ -495,6 +506,27 @@ def lower_photon_cloud_weather(source):
                   + sea + r"(?=\s*\))")
         source = re.sub(origin, r"\g<sum>", source)
     return source
+
+
+def lower_photon_cloud_history(source):
+    """Reject covered samples before Photon reuses a checkerboard cloud pixel."""
+    main = shader_function(source, "main")
+    if not main or "cata_cloud_age" in main or "reproject_clouds(" not in main:
+        return source
+    covered = re.search(r"\bclouds_data\.y\s*=\s*0\.0+\s*;", main)
+    history = re.search(r"\bvec3\s+history_data\s*=\s*texture\(\s*colortex12\s*,"
+                        r"\s*(\w+\s*\*\s*taau_render_scale)\s*\)\.xyz\s*;", main)
+    reject = re.search(r"\bif\s*\(\s*disocclusion\s*\)\s*\{", main)
+    reuse = re.search(r"\bif\s*\(\s*offset_0\s*!=\s*offset_1\s*&&\s*!\s*disocclusion\s*\)", main)
+    if not (covered and history and reject and reuse and
+            covered.end() < history.start() < reject.start() < reuse.start()):
+        return source
+    # Terrain stores age zero. A filtered history_data.y can hide that
+    # sentinel at a silhouette, so check all four taps before interpolation.
+    check = f"""vec4 cata_cloud_age = textureGather(colortex12, {history[1]}, 1);
+    disocclusion = disocclusion || any(lessThan(cata_cloud_age, vec4(0.5)));
+    """
+    return source.replace(main, main[:reject.start()] + check + main[reject.start():], 1)
 
 
 def lower_photon_motion_history(source):
@@ -570,15 +602,17 @@ def lower_photon_motion_history(source):
     float cata_relative_depth_gap = (cata_center_depth - cata_reference_depth)
         / max(1.0 - cata_reference_depth, 1e-5);
     bool cata_edge = cata_depth_boundary || (cata_matching_projection && cata_relative_depth_gap > 0.12);
+    // At display rate, ordinary pans and steps often move only a few
+    // pixels. Reject stale detail before it can trail across a thin edge.
     float cata_motion_rejection = cata_edge
-        ? smoothstep(0.75, 3.0, cata_motion_pixels)
-        : smoothstep(1.5, 9.0, cata_motion_pixels);
-    // A revealed sky pixel may be farther than the dilation radius from
-    // the new silhouette. Its own rotational velocity can still be zero.
-    if (cata_center_is_sky) {
-        float cata_camera_step = length(cameraPosition - previousCameraPosition);
+        ? smoothstep(0.35, 1.25, cata_motion_pixels)
+        : smoothstep(0.75, 3.0, cata_motion_pixels);
+    // A newly revealed pixel near the focus of expansion can have nearly
+    // zero velocity. Include distant terrain silhouettes as well as sky.
+    float cata_camera_step = length(cameraPosition - previousCameraPosition);
+    if (cata_center_is_sky || cata_edge) {
         cata_motion_rejection = max(cata_motion_rejection,
-                                    smoothstep(0.025, 0.12, cata_camera_step));
+                                    smoothstep(0.005, 0.035, cata_camera_step));
     }
     vec2 cata_half_texel = 0.5 / view_res;
     bool cata_in_frame = all(greaterThanEqual(previous_uv, cata_half_texel))
@@ -589,7 +623,14 @@ uniform sampler2D cata_iris_previous_scene_depth;
 uniform int cata_iris_depth_history_valid;
 uniform vec4 cata_iris_avatar_bounds;
 uniform vec4 cata_iris_previous_avatar_bounds;
+uniform ivec4 cata_iris_actor_counts;
 """
+    # Standalone named vec4s are supported by the SDL3 uniform packer.
+    # Match iris_actor_history_limit in the native renderer.
+    actor_limit = 8
+    for i in range(actor_limit):
+        uniforms += f"uniform vec4 cata_iris_actor_bounds_{i};\n"
+        uniforms += f"uniform vec4 cata_iris_previous_actor_bounds_{i};\n"
     if dh_depth:
         uniforms += """
 uniform sampler2D cata_iris_previous_dh_depth;
@@ -650,7 +691,22 @@ uniform sampler2D cata_iris_previous_dh_depth;
         && all(lessThan(uv, cata_iris_avatar_bounds.zw));
     bool cata_avatar_before = all(greaterThan(previous_uv, cata_iris_previous_avatar_bounds.xy))
         && all(lessThan(previous_uv, cata_iris_previous_avatar_bounds.zw));
-    if (cata_avatar_now || cata_avatar_before || !cata_in_frame || cata_motion_rejection >= 1.0) {
+    bool cata_actor_reject = false;
+"""
+    for i in range(actor_limit):
+        intro += f"""
+    if (!cata_actor_reject) {{
+        cata_actor_reject =
+            (cata_iris_actor_counts.x > {i}
+                && all(greaterThan(uv, cata_iris_actor_bounds_{i}.xy))
+                && all(lessThan(uv, cata_iris_actor_bounds_{i}.zw)))
+            || (cata_iris_actor_counts.y > {i}
+                && all(greaterThan(previous_uv, cata_iris_previous_actor_bounds_{i}.xy))
+                && all(lessThan(previous_uv, cata_iris_previous_actor_bounds_{i}.zw)));
+    }}
+"""
+    intro += """
+    if (cata_avatar_now || cata_avatar_before || !cata_in_frame || cata_actor_reject || cata_motion_rejection >= 1.0) {
         result = vec4(texelFetch(colortex0, texel, 0).rgb, 1.0);
     } else {
 """
@@ -707,6 +763,78 @@ def lower_photon_external_upscale(source):
     )
 
 
+def lower_photon_reflection_history(source):
+    """Reject SSR history when the hit is on a newly revealed surface."""
+    trace = shader_function(source, "trace_specular_ray")
+    if not trace or "cata_reflection_hit_previous" in trace:
+        return source
+    hit = re.search(
+        r"\bvec2\s+hit_uv_prev\s*=\s*reproject_scene_space\(\s*hit_pos_scene"
+        r"\s*,\s*false\s*,\s*false\s*\)\.xy\s*;", trace)
+    read = re.search(r"\bvec3\s+reflection\s*=\s*textureLod\(\s*colortex5"
+                     r"\s*,\s*hit_uv_prev\s*,", trace)
+    if not (hit and read and hit.end() < read.start() and "return sky_reflection;" in trace):
+        return source
+    gate = """
+        vec3 cata_reflection_hit_previous = reproject_scene_space(hit_pos_scene, false, false);
+        vec2 hit_uv_prev = cata_reflection_hit_previous.xy;
+        ivec2 cata_reflection_extent = textureSize(cata_iris_previous_scene_depth, 0);
+        vec2 cata_reflection_margin = 0.5 / vec2(cata_reflection_extent);
+        if (cata_iris_depth_history_valid == 0
+            || any(lessThan(hit_uv_prev, cata_reflection_margin))
+            || any(greaterThan(hit_uv_prev, 1.0 - cata_reflection_margin))
+            || !(cata_reflection_hit_previous.z > 0.0 && cata_reflection_hit_previous.z < 1.0)) {
+            return sky_reflection;
+        }
+        float cata_reflection_depth = texelFetch(cata_iris_previous_scene_depth,
+            ivec2(hit_uv_prev * vec2(cata_reflection_extent)), 0).r;
+        float cata_reflection_tolerance = max(2e-5, (1.0 - cata_reflection_hit_previous.z) * 0.06);
+        if (cata_reflection_depth >= 1.0 ||
+            abs(cata_reflection_depth - cata_reflection_hit_previous.z) > cata_reflection_tolerance) {
+            return sky_reflection;
+        }
+"""
+    updated = trace[:hit.start()] + gate + trace[hit.end():]
+    declarations = ""
+    if not re.search(r"\buniform\s+sampler2D\s+cata_iris_previous_scene_depth\b", source):
+        declarations += "uniform sampler2D cata_iris_previous_scene_depth;\n"
+    if not re.search(r"\buniform\s+int\s+cata_iris_depth_history_valid\b", source):
+        declarations += "uniform int cata_iris_depth_history_valid;\n"
+    return source.replace(trace, declarations + updated, 1)
+
+
+def lower_photon_surface_daylight(source):
+    """Bounce daylight onto walls, furniture sides and ceiling undersides."""
+    main = shader_function(source, "main")
+    if not main or "cata_surface_bounce" in main or not shader_function(source, "get_sky_lighting"):
+        return source
+    diffuse = re.search(r"\bfragment_color\s*=\s*get_diffuse_lighting\s*\(\s*material\s*,"
+                        r"\s*position_scene\s*,\s*normal\s*,\s*flat_normal\s*,\s*bent_normal\s*,"
+                        r"\s*shadows\s*,\s*light_levels\s*,\s*ao\s*,[^;]+\)\s*;", main)
+    if not diffuse or not all(re.search(rf"\b{name}\b", main) for name in
+                              ("is_hand", "sun_dir", "light_color", "cloud_shadows", "NoL")):
+        return source
+    if not all(name in source for name in ("rcp_pi", "material.sss_amount", "material.albedo")):
+        return source
+    # Use the receiving side's propagated sky level, including partial sky
+    # under awnings. Never use roof-top light or lamp intensity for this.
+    bounce = """
+        if (!is_hand && light_levels.y > 0.35 && flat_normal.y < 0.35 && NoL < 0.50) {
+            float cata_facing = (1.0 - smoothstep(0.05, 0.35, flat_normal.y))
+                * (1.0 - 0.35 * max(0.0, -flat_normal.y));
+            float cata_surface_bounce = cata_facing
+                * smoothstep(0.35, 1.0, light_levels.y) * smoothstep(0.0, 0.35, sun_dir.y)
+                * (1.0 - smoothstep(0.0, 0.50, NoL)) * (1.0 - material.sss_amount);
+            // Preserve contrast on pale materials while lifting dark wood and brick.
+            float cata_reflectance = dot(material.albedo, vec3(0.25, 0.65, 0.10));
+            float cata_fill = mix(0.45, 0.16, smoothstep(0.02, 0.18, cata_reflectance));
+            fragment_color += material.albedo * light_color * (cata_fill * rcp_pi * cata_surface_bounce
+                * cloud_shadows * ao * ao);
+        }
+"""
+    return source.replace(main, main[:diffuse.end()] + bounce + main[diffuse.end():], 1)
+
+
 def lower_photon_surface_ao(source):
     """Keep Photon's half-res surface occlusion stable without color history."""
     main = shader_function(source, "main")
@@ -730,7 +858,11 @@ def lower_photon_surface_ao(source):
                r"\s*==\s*previous_screen_pos\.xy\s*\)\s*\{")
     stable_history = """vec2 cata_ao_extent = vec2(textureSize(colortex14, 0));
     vec2 cata_ao_half_texel = 0.5 / cata_ao_extent;
-    if (all(greaterThanEqual(previous_screen_pos.xy, cata_ao_half_texel)) &&
+    // Half-resolution AO has its own history, independent of TAA. Once
+    // reprojection moves outside a texel use the current stable samples.
+    vec2 cata_ao_motion = (previous_screen_pos.xy - screen_pos.xy) * cata_ao_extent;
+    if (dot(cata_ao_motion, cata_ao_motion) <= 1.0 &&
+        all(greaterThanEqual(previous_screen_pos.xy, cata_ao_half_texel)) &&
         all(lessThanEqual(previous_screen_pos.xy, 1.0 - cata_ao_half_texel))) {
         vec4 history = max(catmull_rom_filter_fast(colortex6, previous_screen_pos.xy, 0.65), 0.0);
         ivec2 cata_ao_texel = ivec2(previous_screen_pos.xy * cata_ao_extent);
@@ -1830,6 +1962,7 @@ def main():
                 prepared = prepare_shadow_image_stores(prepared, args.shadow_image_stores)
             if args.stage == "frag" and args.auto_pack_bindings:
                 prepared = disable_unmapped_fragment_outputs(prepared)
+                prepared = lower_photon_cloud_history(prepared)
                 motion_history = lower_photon_motion_history(prepared)
                 if motion_history != prepared:
                     print("Iris: Photon fast-motion history rejection")
@@ -1838,6 +1971,12 @@ def main():
                 if temporal_bypass != prepared:
                     print("Iris: optional Photon external temporal upscale")
                     prepared = temporal_bypass
+                if not args.native_atlas_coverage:
+                    reflection_history = lower_photon_reflection_history(prepared)
+                    if reflection_history != prepared:
+                        print("Iris: Photon screen-space reflection history validation")
+                        prepared = reflection_history
+                prepared = lower_photon_surface_daylight(prepared)
                 stable_ao = lower_photon_surface_ao(prepared)
                 if stable_ao != prepared:
                     print("Iris: stable Photon surface occlusion")
@@ -1976,6 +2115,27 @@ void main() {
                 raise ValueError("Conflicting noiseTextureResolution constants.")
             if resolutions:
                 layout["noise_resolution"] = int(resolutions.pop())
+            # Only use resolved literals for spatial pruning. Arbitrary
+            # GLSL expressions remain valid shaders and cannot narrow a bound.
+            for name, key in (("shadowDistance", "shadow_distance"),
+                              ("shadowDistanceRenderMul", "shadow_render_mul"),
+                              ("voxelDistance", "voxel_distance")):
+                matches = re.findall(rf"\bconst\s+float\s+{name}\s*=\s*([^;]+);", prepared)
+                if not matches:
+                    continue
+                try:
+                    values = {float(re.sub(r"^([-+])\s+", r"\1", m.strip()).rstrip("fF"))
+                              for m in matches}
+                except ValueError:
+                    values = set()
+                if len(values) == 1:
+                    value = values.pop()
+                    if math.isfinite(value) and 0 <= value <= 3.402823466e38:
+                        layout[key] = value
+                        continue
+                # Nonpositive multipliers disable the distance cutoff.
+                if key == "shadow_render_mul":
+                    layout[key] = 0.0
             for name, key in (("wetnessHalflife", "wetness_half_life"),
                               ("drynessHalflife", "dryness_half_life"),
                               ("eyeBrightnessHalflife", "eye_brightness_half_life")):

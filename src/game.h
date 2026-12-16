@@ -31,6 +31,8 @@
 #include "memory_fast.h"
 #include "overmap_ui.h"
 #include "pimpl.h"
+#include "realtime_checkpoint.h"
+#include "realtime_saved_seat.h"
 #include "type_id.h"
 #include "units_fwd.h"
 #include "weather.h"
@@ -39,6 +41,10 @@ constexpr int DEFAULT_TILESET_ZOOM = 16;
 
 // The reference to the one and only game instance.
 class game;
+namespace realtime
+{
+class native_player_simulation;
+}
 
 extern std::unique_ptr<game> g;
 
@@ -65,6 +71,7 @@ enum safe_mode_type {
 };
 
 class JsonObject;
+class JsonOut;
 class JsonValue;
 class achievements_tracker;
 class avatar;
@@ -236,6 +243,15 @@ class game
         void load_mod_interaction_data_from_dir( const cata_path &path, const std::string &src );
     public:
         void setup();
+        class realtime_world_session;
+        bool run_realtime_world( int day_minutes );
+        void advance_realtime_calendar( const time_point &previous );
+
+    private:
+        void roll_random_npc_spawn( bool ignore_spawn_timers_and_rates );
+        void initialize_turn_weather();
+
+    public:
         /** Saving and loading functions. */
         void serialize_json( std::ostream &fout ); // for save
         void unserialize( std::istream &fin, const cata_path &path ); // for load
@@ -244,6 +260,8 @@ class game
         void unserialize_master( const JsonValue &jv ); // for load
     private:
         void unserialize_impl( const JsonObject &data );
+        void serialize_world_scripts( JsonOut &out ) const;
+        void unserialize_world_scripts( const JsonObject &data );
     public:
 
         /** Returns false if saving failed. */
@@ -820,6 +838,9 @@ class game
         // Animation related functions
         void draw_bullet( const tripoint_bub_ms &t, int i, const std::vector<tripoint_bub_ms> &trajectory,
                           char bullet );
+        void queue_realtime_projectile( std::vector<tripoint_abs_ms> path, char bullet );
+        void draw_realtime_combat_effects( const map &here );
+        void clear_realtime_combat_effects();
         void draw_hit_mon( const tripoint_bub_ms &p, const monster &m, bool dead = false );
         void draw_hit_player( const Character &p, int dam );
         void draw_line( const tripoint_bub_ms &p, const tripoint_bub_ms &center_point,
@@ -886,7 +907,8 @@ class game
         bool phasing_move( const tripoint_bub_ms &dest, bool via_ramp = false );
         // Handle shifting through terrain and walls, with distance defined by enchantment.
         bool phasing_move_enchant( const tripoint_bub_ms &dest, int phase_distance = 0 );
-        bool can_move_furniture( tripoint_bub_ms fdest, const tripoint_rel_ms &dp );
+        bool can_move_furniture( tripoint_bub_ms fdest, const tripoint_rel_ms &dp,
+                                 bool already_pulled = false );
         // Regular movement. Returns false if it failed for any reason
         bool walk_move( const tripoint_bub_ms &dest, bool via_ramp = false, bool furniture_move = false );
         void on_move_effects();
@@ -964,7 +986,7 @@ class game
         bool warn_player_maybe_anger_local_faction( bool really_bad_offense = false,
                 bool asking_for_public_goods = false );
         int grabbed_furn_move_time( const tripoint_rel_ms &dp );
-        bool grabbed_furn_move( const tripoint_rel_ms &dp );
+        bool grabbed_furn_move( const tripoint_rel_ms &dp, bool already_pulled = false );
 
         void reload_item(); // Reload an item
         void reload_wielded( bool prompt = false );
@@ -1074,7 +1096,7 @@ class game
         //  int autosave_timeout();  // If autosave enabled, how long we should wait for user inaction before saving.
         void autosave();         // automatic quicksaves - Performs some checks before calling quicksave()
     public:
-        void quicksave();        // Saves the game without quitting
+        bool quicksave();        // True only if this call actually saved the game
         void quickload();        // Loads the previously saved game if it exists
         void disp_NPCs();        // Currently for debug use.  Lists global NPCs.
 
@@ -1253,6 +1275,15 @@ class game
         bool npcs_dirty = false; // NOLINT(cata-serialize)
         /** Has anything died in this turn and needs to be cleaned up? */
         bool critter_died = false; // NOLINT(cata-serialize)
+        bool realtime_interaction_interrupted = false; // NOLINT(cata-serialize)
+        // Older masters can have a clock but still keep scripts in the character file.
+        bool realtime_world_scripts_loaded = false; // NOLINT(cata-serialize)
+        // Monster deserialization needs the incoming character's map.
+        std::unique_ptr<JsonObject> pending_realtime_population; // NOLINT(cata-serialize)
+        // Wait for both NPCs and vehicles before resolving a personal seat.
+        std::optional<realtime::saved_seat> pending_realtime_seat; // NOLINT(cata-serialize)
+        std::optional<realtime::save_checkpoint> realtime_checkpoint;
+        realtime::native_player_simulation *realtime_authority = nullptr; // NOLINT(cata-serialize)
         /** Is this the first redraw since waiting (sleeping or activity) started */
         bool first_redraw_since_waiting_started = true; // NOLINT(cata-serialize)
         /** Is Zone manager open or not - changes graphics of some zone tiles */

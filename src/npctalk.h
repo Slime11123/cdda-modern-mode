@@ -33,6 +33,7 @@ void mission_reward( npc & );
 void mission_favor( npc & );
 void give_equipment( npc & );
 void give_equipment_allowance( npc &p, int allowance );
+std::vector<npc *> aid_companions( const Character &customer, const npc &provider );
 void lesser_give_aid( npc & );
 void lesser_give_all_aid( npc & );
 void give_aid( npc & );
@@ -107,7 +108,9 @@ void lead_to_safety( npc & );
 void start_training( npc & );
 void start_training_npc( npc & );
 void start_training_seminar( npc &p );
-void start_training_gen( Character &teacher, std::vector<Character *> &students, teach_domain &d );
+void start_training_gen( Character &teacher, std::vector<Character *> &students, teach_domain &d,
+                         bool seminar = false, int guest_quote = 0,
+                         const std::string &guest_class = {} );
 
 // used for NPC camps
 void distribute_food_auto( npc &p );

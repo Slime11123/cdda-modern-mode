@@ -505,7 +505,7 @@ class firestarter_actor : public iuse_actor
 
         static start_type prep_firestarter_use( Character &p, map *here, tripoint_bub_ms &pos );
         /** Player here isn't const because pyromaniacs gain a mood boost from it */
-        static void resolve_firestarter_use( Character *p, map *here, const tripoint_bub_ms &pos,
+        static bool resolve_firestarter_use( Character *p, map *here, const tripoint_bub_ms &pos,
                                              start_type st );
 
         static bool resolve_start( Character *p, map *here, const tripoint_bub_ms &pos, start_type type );
@@ -515,6 +515,8 @@ class firestarter_actor : public iuse_actor
         /** Checks quality of fuel on the tile and interpolates move cost based on that. */
         int moves_cost_by_fuel( const tripoint_bub_ms &pos ) const;
 
+        std::optional<int> use_with_tinder( Character *p, item &it, map *here,
+                                            const tripoint_bub_ms &pos, const item_location &tinder ) const;
         explicit firestarter_actor( const std::string &type = "firestarter" ) : iuse_actor( type ) {}
 
         ~firestarter_actor() override = default;
@@ -973,6 +975,8 @@ class heal_actor : public iuse_actor
         int get_disinfected_level( const Character &healer ) const;
         /** How many intensity levels of bleeding will be reduced using this actor by `healer`. */
         int get_stopbleed_level( const Character &healer ) const;
+        int treatment_cost( const Character &healer ) const;
+        bool can_treat_self( const Character &who, bodypart_id part ) const;
         /** Does the actual healing. Returns charges used. */
         int finish_using( Character &healer, Character &patient, item &it, bodypart_id healed ) const;
 

@@ -2,6 +2,8 @@
 #ifndef CATA_SRC_FP3D_IRIS_GPU_GRAPH_H
 #define CATA_SRC_FP3D_IRIS_GPU_GRAPH_H
 
+#include "fp3d_draw_probe.h"
+#include "fp3d_gpu_timestamps.h"
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_gpu.h>
 
@@ -13,6 +15,7 @@
 #include <functional>
 #include <iterator>
 #include <map>
+#include <memory>
 #include <optional>
 #include <set>
 #include <string>
@@ -67,6 +70,25 @@ class draw_uniforms
         std::vector<change> changes_;
 };
 
+using material_bindings = std::map<Uint32, SDL_GPUTextureSamplerBinding>;
+
+template<typename Bind>
+void transition_material( const material_bindings &before, const material_bindings &after,
+                          const std::vector<SDL_GPUTextureSamplerBinding> &defaults, Bind bind )
+{
+    auto old = before.begin();
+    auto next = after.begin();
+    while( old != before.end() || next != after.end() ) {
+        const Uint32 slot = next == after.end() ? old->first :
+                            old == before.end() ? next->first : std::min( old->first, next->first );
+        const auto &from = old != before.end() && old->first == slot ? ( old++ )->second : defaults[slot];
+        const auto &to = next != after.end() && next->first == slot ? ( next++ )->second : defaults[slot];
+        if( from.texture != to.texture || from.sampler != to.sampler ) {
+            bind( slot, to );
+        }
+    }
+}
+
 struct graphics_stage {
     SDL_GPUGraphicsPipeline *pipeline = nullptr;
     // Same order as graph_pass::reads, matching the compiled shader slots.
@@ -82,7 +104,7 @@ struct graphics_stage {
     draw_uniforms draw_fragment_constants{};
     // Imported entities can borrow their own material textures for a single
     // draw. Other draws continue to use the render graph's shared resources.
-    std::map<size_t, std::map<Uint32, SDL_GPUTextureSamplerBinding>> draw_textures{};
+    std::map<size_t, material_bindings> draw_textures{};
     bool allow_empty_geometry = false;
     size_t readonly_textures = 0;
     std::vector<SDL_GPUBuffer *> vertex_storage{};
@@ -99,17 +121,30 @@ struct graphics_stage {
     size_t indexed_run_end( size_t first, size_t limit ) const {
         const auto &draw = draws[first];
         size_t next = first + 1;
-        const auto material_change = draw_textures.lower_bound( first );
-        if( material_change != draw_textures.end() ) {
-            if( material_change->first == first ) {
-                return next;
-            }
-            limit = std::min( limit, material_change->first );
-        }
         if( indexed_commands && draw.indirect_index != SDL_MAX_UINT32 ) {
+            auto material = draw_textures.lower_bound( first );
+            const bool overridden = material != draw_textures.end() && material->first == first;
+            if( !overridden && material != draw_textures.end() ) {
+                limit = std::min( limit, material->first );
+            }
             while( next < limit && draws[next].indirect_index != SDL_MAX_UINT32 &&
                    draws[next].indirect_index == draw.indirect_index + ( next - first ) &&
                    draw.shares_bindings( draws[next] ) ) {
+                // Preserve draw order, including translucent surfaces. A missing
+                // override switches back to the graph's default material.
+                if( overridden ) {
+                    const auto &previous = material->second;
+                    ++material;
+                    if( material == draw_textures.end() || material->first != next ||
+                        !std::equal( previous.begin(), previous.end(),
+                                     material->second.begin(), material->second.end(),
+                    []( const auto &a, const auto &b ) {
+                        return a.first == b.first && a.second.texture == b.second.texture &&
+                               a.second.sampler == b.second.sampler;
+                    } ) ) {
+                        break;
+                    }
+                }
                 ++next;
             }
         }
@@ -178,6 +213,56 @@ inline bool record_pack_display( SDL_GPUCommandBuffer *command, const pack_fulls
 }
 #endif
 
+// Scratch destinations only. Source handles and contents are never retained.
+// Each frame slot owns its own pool, separate from persistent shader storage.
+struct replay_scratch {
+    struct allocation {
+        Uint32 capacity = 0;
+        std::shared_ptr<SDL_GPUBuffer> buffer;
+    };
+    SDL_GPUDevice *device = nullptr;
+    std::vector<allocation> buffers;
+
+    void begin( SDL_GPUDevice *owner, size_t count ) {
+        if( owner != device ) {
+            buffers.clear();
+            device = owner;
+        }
+        buffers.resize( count );
+    }
+
+    std::uint64_t capacity() const {
+        std::uint64_t total = 0;
+        for( const auto &entry : buffers ) {
+            total += entry.capacity;
+        }
+        return total;
+    }
+
+    SDL_GPUBuffer *reserve( size_t index, Uint32 bytes ) {
+        auto &entry = buffers[index];
+        if( bytes > entry.capacity ) {
+            SDL_GPUBufferCreateInfo info{};
+            info.usage = SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ;
+            info.size = bytes;
+            auto *buffer = SDL_CreateGPUBuffer( device, &info );
+            if( !buffer ) {
+                return nullptr;
+            }
+            entry.buffer.reset( buffer, [owner = device]( SDL_GPUBuffer *resource ) {
+                SDL_ReleaseGPUBuffer( owner, resource );
+            } );
+            entry.capacity = bytes;
+        }
+        return entry.buffer.get();
+    }
+};
+
+// Only a hook that did not touch any graph or scratch textures can
+// preserve the read-only and mip copies of immutable logical versions.
+enum class graph_hook_result { failed, unchanged, modified };
+using graph_hook = std::function<graph_hook_result( const graph_pass & )>;
+
 // The caller owns pipelines, textures and command submission. On failure,
 // discard the command buffer. This recorder never waits or reads back.
 inline bool record_gpu_graph( SDL_GPUCommandBuffer *command,
@@ -186,11 +271,10 @@ inline bool record_gpu_graph( SDL_GPUCommandBuffer *command,
         const std::map<std::string, graphics_stage> &stages,
         const std::map<std::string, compute_stage> &compute = {},
         const std::map<std::string, graph_image_spec> &image_specs = {},
-        const std::function<bool( const graph_pass & )> &after_graphics = {},
-        const std::function<bool( const graph_pass & )> &before_graphics = {},
+        const graph_hook &after_graphics = {}, const graph_hook &before_graphics = {},
         const std::map<std::string, graph_texture> &readonly_images = {}, SDL_GPUDevice *device = nullptr,
         const std::map<std::string, graph_texture> &mip_images = {},
-        const graph_validation *validated_plan = nullptr )
+        const graph_validation *validated_plan = nullptr, replay_scratch *scratch = nullptr )
 {
     const auto local_validation = validated_plan ? graph_validation{} : validate_graph( external, passes, frame_output );
     const auto &graph = validated_plan ? *validated_plan : local_validation;
@@ -231,7 +315,7 @@ inline bool record_gpu_graph( SDL_GPUCommandBuffer *command,
     std::map<std::string, SDL_GPUViewport> viewports;
     struct geometry_copy {
         Uint32 size = 0;
-        std::shared_ptr<SDL_GPUBuffer> buffer;
+        SDL_GPUBuffer *buffer = nullptr;
     };
     std::map<SDL_GPUBuffer *, geometry_copy> geometry_copies;
     // Validate all stages and physical aliases before recording any commands.
@@ -380,25 +464,36 @@ inline bool record_gpu_graph( SDL_GPUCommandBuffer *command,
         for( const auto &name : graph_outputs( pass ) ) {
             auto *texture = lookup( name );
             const auto prior = live_until.find( texture );
-            if( prior != live_until.end() && prior->second >= index ) {
+            const auto *load = attachment_load_only( pass, name );
+            const bool consume_attachment = load && prior != live_until.end() && prior->second == index &&
+                                            texture == lookup( *load ) && graph.last_use.at( *load ) == index &&
+                                            std::find( external.begin(), external.end(), *load ) == external.end();
+            if( prior != live_until.end() && prior->second >= index && !consume_attachment ) {
                 return SDL_SetError( "Iris stage %s writes a live texture: %s", pass.program.c_str(), name.c_str() );
             }
             live_until[texture] = graph.last_use.at( name );
         }
     }
 
+    replay_scratch local_scratch;
+    auto &pool = scratch ? *scratch : local_scratch;
+    pool.begin( device, geometry_copies.size() );
     if( !geometry_copies.empty() ) {
-        for( auto &[source, copy] : geometry_copies ) {
-            SDL_GPUBufferCreateInfo info{};
-            info.usage = SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ;
-            info.size = copy.size;
-            auto *buffer = SDL_CreateGPUBuffer( device, &info );
-            if( !buffer ) {
+        // Order by required size, independent of transient source addresses.
+        // This keeps one large mesh from growing every slot in the pool.
+        std::vector<geometry_copy *> ordered;
+        ordered.reserve( geometry_copies.size() );
+        for( auto &entry : geometry_copies ) {
+            ordered.push_back( &entry.second );
+        }
+        std::sort( ordered.begin(), ordered.end(), []( const auto *a, const auto *b ) {
+            return a->size > b->size;
+        } );
+        for( size_t i = 0; i < ordered.size(); ++i ) {
+            ordered[i]->buffer = pool.reserve( i, ordered[i]->size );
+            if( !ordered[i]->buffer ) {
                 return false;
             }
-            copy.buffer = std::shared_ptr<SDL_GPUBuffer>( buffer, [device]( SDL_GPUBuffer *buffer ) {
-                SDL_ReleaseGPUBuffer( device, buffer );
-            } );
         }
         auto *copy = SDL_BeginGPUCopyPass( command );
         if( !copy ) {
@@ -406,17 +501,25 @@ inline bool record_gpu_graph( SDL_GPUCommandBuffer *command,
         }
         for( const auto &[source, geometry] : geometry_copies ) {
             const SDL_GPUBufferLocation from{ source, 0 };
-            const SDL_GPUBufferLocation to{ geometry.buffer.get(), 0 };
-            SDL_CopyGPUBufferToBuffer( copy, &from, &to, geometry.size, false );
+            const SDL_GPUBufferLocation to{ geometry.buffer, 0 };
+            // Refill the entire active prefix. SDL may cycle an in-flight destination.
+            SDL_CopyGPUBufferToBuffer( copy, &from, &to, geometry.size, true );
         }
         SDL_EndGPUCopyPass( copy );
     }
     std::map<SDL_GPUTexture *, std::string_view> mip_contents;
     std::set<std::string_view> readonly_contents;
-    static const bool measure_gpu_stages = [] {
-        const char *enabled = std::getenv( "CDDA_QA_D3D12_TIMESTAMPS" );
-        return enabled && std::string_view( enabled ) == "1";
-    }();
+    const auto run_hook = [&]( const graph_hook &hook, const graph_pass &pass ) {
+        const auto result = hook( pass );
+        if( result == graph_hook_result::modified ) {
+            // Native overlays or a nested graph can overwrite scratch images.
+            readonly_contents.clear();
+            mip_contents.clear();
+        }
+        return result != graph_hook_result::failed;
+    };
+    const bool measure_gpu_stages = fp3d_regression::gpu_timestamps_requested();
+    auto *probe = fp3d_regression::draw_probe::active();
     for( const auto &pass : passes ) {
         const auto sampled_texture = [&]( const std::string &name ) {
             return pass.mipmapped_inputs.count( name ) ? mip_texture( name ) : lookup( name );
@@ -436,19 +539,34 @@ inline bool record_gpu_graph( SDL_GPUCommandBuffer *command,
             readonly_bindings.push_back( integer_graph_format( image_specs.at( name ).format ) ?
                                          lookup( name ) : readonly_images.at( name ).get() );
         }
-        if( pass.kind != pass_kind::compute && before_graphics ) {
-            if( !before_graphics( pass ) ) {
-                return false;
+        if( pass.kind != pass_kind::compute && before_graphics && !run_hook( before_graphics, pass ) ) {
+            return false;
+        }
+        // Start after native callbacks, which may record their own graph.
+        // No readback or GPU wait is introduced by these CPU measurements.
+        const size_t gpu_pair = probe && probe->timestamps ?
+                                probe->timestamps->begin_stage( command, pass.program ) : 0;
+        const auto started = probe ? SDL_GetPerformanceCounter() : 0;
+        const unsigned direct = probe ? probe->direct_calls : 0;
+        const unsigned indirect = probe ? probe->indirect_calls : 0;
+        const auto commands = probe ? probe->indirect_commands : 0;
+        unsigned dispatches = 0;
+        std::uint64_t copied_texels = 0;
+        const auto finish_recording = [&]( bool skipped ) {
+            if( probe ) {
+                const double ms = ( SDL_GetPerformanceCounter() - started ) * 1000.0 /
+                                  SDL_GetPerformanceFrequency();
+                if( gpu_pair ) {
+                    probe->timestamps->end_stage( skipped );
+                }
+                probe->iris_passes.push_back( { pass.program,
+                    fp3d_regression::iris_stage_group( pass.program, pass.kind == pass_kind::geometry ),
+                    ms, probe->direct_calls - direct, probe->indirect_calls - indirect,
+                    probe->indirect_commands - commands, dispatches, copied_texels, skipped, gpu_pair } );
             }
-            // Native overlays and recursive depth passes can update inputs in place.
-            readonly_contents.clear();
-        }
-        if( before_graphics && !pass.native_color.empty() ) {
-            // Native overlays may update the color attachment in place.
-            mip_contents.erase( mip_texture( pass.native_color ) );
-        }
+        };
         std::optional<on_out_of_scope> finish_gpu_stage;
-        if( measure_gpu_stages ) {
+        if( measure_gpu_stages && !( probe && probe->timestamps ) ) {
             const std::string marker = "CDDA Iris begin: " + pass.program;
             SDL_InsertGPUDebugLabel( command, marker.c_str() );
             finish_gpu_stage.emplace( [command] {
@@ -472,8 +590,11 @@ inline bool record_gpu_graph( SDL_GPUCommandBuffer *command,
                 mip_updates.push_back( &name );
             }
         }
-        if( !pass.color_loads.empty() || !pass.depth_load.empty() || !readonly_updates.empty() ||
-            !mip_updates.empty() ) {
+        const bool copy_depth = !pass.depth_load.empty() &&
+                                lookup( pass.depth_load ) != lookup( pass.depth_write );
+        const bool copy_colors = std::any_of( pass.color_loads.begin(), pass.color_loads.end(),
+        [&]( const auto &entry ) { return lookup( entry.first ) != lookup( entry.second ); } );
+        if( copy_colors || copy_depth || !readonly_updates.empty() || !mip_updates.empty() ) {
             auto *copy = SDL_BeginGPUCopyPass( command );
             if( !copy ) {
                 return false;
@@ -484,12 +605,15 @@ inline bool record_gpu_graph( SDL_GPUCommandBuffer *command,
                 from.texture = lookup( source );
                 SDL_GPUTextureLocation to{};
                 to.texture = lookup( destination );
+                copied_texels += std::uint64_t( spec.width ) * spec.height * spec.depth;
                 SDL_CopyGPUTextureToTexture( copy, &from, &to, spec.width, spec.height, spec.depth, false );
             };
             for( const auto &[destination, source] : pass.color_loads ) {
-                copy_image( source, destination );
+                if( lookup( destination ) != lookup( source ) ) {
+                    copy_image( source, destination );
+                }
             }
-            if( !pass.depth_load.empty() ) {
+            if( copy_depth ) {
                 copy_image( pass.depth_load, pass.depth_write );
             }
             for( const auto *entry : mip_updates ) {
@@ -497,6 +621,7 @@ inline bool record_gpu_graph( SDL_GPUCommandBuffer *command,
                 const auto &spec = image_specs.at( name );
                 const SDL_GPUTextureLocation from{ lookup( name ), 0, 0, 0, 0, 0 };
                 const SDL_GPUTextureLocation to{ mip_texture( name ), 0, 0, 0, 0, 0 };
+                copied_texels += std::uint64_t( spec.width ) * spec.height;
                 SDL_CopyGPUTextureToTexture( copy, &from, &to, spec.width, spec.height, 1, false );
             }
             for( const size_t index : readonly_updates ) {
@@ -506,6 +631,7 @@ inline bool record_gpu_graph( SDL_GPUCommandBuffer *command,
                 from.texture = lookup( name );
                 SDL_GPUTextureLocation to{};
                 to.texture = readonly_bindings[index - sampled];
+                copied_texels += std::uint64_t( spec.width ) * spec.height * spec.depth;
                 SDL_CopyGPUTextureToTexture( copy, &from, &to, spec.width, spec.height, spec.depth, false );
             }
             SDL_EndGPUCopyPass( copy );
@@ -514,6 +640,7 @@ inline bool record_gpu_graph( SDL_GPUCommandBuffer *command,
             SDL_GenerateMipmapsForGPUTexture( command, mip_texture( *name ) );
         }
         if( skip_dispatch ) {
+            finish_recording( true );
             continue;
         }
         if( pass.kind == pass_kind::compute ) {
@@ -545,6 +672,7 @@ inline bool record_gpu_graph( SDL_GPUCommandBuffer *command,
                     SDL_PushGPUComputeUniformData( command, 0, constants.data(), constants.size() );
                 }
                 SDL_DispatchGPUCompute( work, groups[0], groups[1], groups[2] );
+                ++dispatches;
                 SDL_EndGPUComputePass( work );
                 return true;
             };
@@ -553,7 +681,7 @@ inline bool record_gpu_graph( SDL_GPUCommandBuffer *command,
                     auto buffers = stage.storage_reads;
                     for( const auto &geometry : draw.geometry ) {
                         buffers.push_back( draw.direct_geometry ? geometry.first :
-                                            geometry_copies.at( geometry.first ).buffer.get() );
+                                            geometry_copies.at( geometry.first ).buffer );
                     }
                     if( !dispatch( draw.groups, draw.constants, buffers ) ) {
                         return false;
@@ -562,6 +690,7 @@ inline bool record_gpu_graph( SDL_GPUCommandBuffer *command,
             } else if( !dispatch( stage.groups, stage.constants, stage.storage_reads ) ) {
                 return false;
             }
+            finish_recording( false );
             continue;
         }
         const auto &stage = stages.at( pass.program );
@@ -629,6 +758,9 @@ inline bool record_gpu_graph( SDL_GPUCommandBuffer *command,
             const auto &fragment_changes = stage.draw_fragment_constants.changes();
             auto vertex_change = vertex_changes.begin();
             auto fragment_change = fragment_changes.begin();
+            const material_bindings shared;
+            const material_bindings *active = &shared;
+            auto override_it = stage.draw_textures.begin();
             for( size_t index = 0; index < stage.draws.size(); ) {
                 if( vertex_change != vertex_changes.end() && vertex_change->first_draw == index ) {
                     const auto &bytes = vertex_change->bytes;
@@ -646,11 +778,17 @@ inline bool record_gpu_graph( SDL_GPUCommandBuffer *command,
                                              fragment_change->first_draw;
                 const size_t end = stage.indexed_run_end( index, std::min( next_vertex, next_fragment ) );
                 const auto &draw = stage.draws[index];
-                const auto textures = stage.draw_textures.find( index );
-                if( textures != stage.draw_textures.end() ) {
-                    for( const auto &[slot, binding] : textures->second ) {
+                const material_bindings *wanted = &shared;
+                if( override_it != stage.draw_textures.end() && override_it->first == index ) {
+                    wanted = &override_it->second;
+                    override_it = stage.draw_textures.lower_bound( end );
+                }
+                if( wanted != active ) {
+                    transition_material( *active, *wanted, bindings,
+                    [render]( Uint32 slot, const SDL_GPUTextureSamplerBinding &binding ) {
                         SDL_BindGPUFragmentSamplers( render, slot, &binding, 1 );
-                    }
+                    } );
+                    active = wanted;
                 }
                 const bool recorded = stage.uses_indirect_run( index, end ) ?
                                       draw.record_indirect( render, stage.indexed_commands, end - index ) :
@@ -659,23 +797,17 @@ inline bool record_gpu_graph( SDL_GPUCommandBuffer *command,
                     SDL_EndGPURenderPass( render );
                     return false;
                 }
-                if( textures != stage.draw_textures.end() ) {
-                    for( const auto &entry : textures->second ) {
-                        SDL_BindGPUFragmentSamplers( render, entry.first, &bindings[entry.first], 1 );
-                    }
-                }
                 index = end;
             }
         } else {
+            fp3d_regression::draw_probe::direct();
             SDL_DrawGPUPrimitives( render, 3, 1, 0, 0 );
         }
         SDL_EndGPURenderPass( render );
         finish_gpu_stage.reset();
-        if( after_graphics ) {
-            if( !after_graphics( pass ) ) {
-                return false;
-            }
-            readonly_contents.clear();
+        finish_recording( false );
+        if( after_graphics && !run_hook( after_graphics, pass ) ) {
+            return false;
         }
     }
     return true;

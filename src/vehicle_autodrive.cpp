@@ -38,6 +38,7 @@
 #include "type_id.h"
 #include "veh_type.h"
 #include "vpart_position.h"
+#include "vpart_range.h"
 
 /*
  * This file contains code that allows a vehicle to be driven by an in-game character (most
@@ -1526,6 +1527,13 @@ void vehicle::stop_autodriving( bool apply_brakes )
     }
     if( apply_brakes ) {
         cruise_velocity = 0;
+    }
+    if( autopilot_on && get_creature_tracker().continuous_projection() ) {
+        for( const vpart_reference &part : get_all_parts() ) {
+            if( part.part().info().has_flag( "AUTOPILOT" ) ) {
+                part.part().enabled = false;
+            }
+        }
     }
     is_autodriving = false;
     is_patrolling = false;

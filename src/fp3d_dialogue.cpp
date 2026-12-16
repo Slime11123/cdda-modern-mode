@@ -10,8 +10,10 @@
 #include "fp3d_compositor.h"
 #include "fp3d_input.h"
 #include "fp3d_materials.h"
+#include "fp3d_npc_dialogue.h"
 #include "fp3d_snapshot.h"
 #include "imgui/imgui.h"
+#include "imgui/imgui_stdlib.h"
 #include "mutation.h"
 #include "npc.h"
 
@@ -22,25 +24,8 @@ namespace
 const ImVec4 gold = fp3d_survival_style::color( fp3d_survival_style::heading );
 }
 
-window::window( const npc &speaker, const std::string &history, int &selection,
-                bool can_close, int scale_percent, bool face_to_face ) :
-    cataimgui::window( "NPC dialogue", ImGuiWindowFlags_NoTitleBar |
-                      ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse ),
-    name( remove_color_tags( speaker.disp_name() ) ), transcript( remove_color_tags( history ) ),
-    selected( selection ), can_close( can_close ), scale( scale_percent / 100.0f ),
-    restore_no_mouse( ImGui::GetIO().ConfigFlags & ImGuiConfigFlags_NoMouse ),
-    background( fp3d_compositor::copy_view() )
+static fp3d_snapshot::sprite speaker_image( const npc &speaker )
 {
-    force_to_back = true;
-    use_default_theme = false;
-    window_flags &= ~ImGuiWindowFlags_NoBringToFrontOnFocus;
-    selected = 0;
-    ImGui::GetIO().ConfigFlags &= ~ImGuiConfigFlags_NoMouse;
-    fp3d_input::world_gestures().cancel();
-    if( face_to_face ) {
-        fp3d_compositor::set_player_dialogue_target( speaker.pos_abs() );
-    }
-    fp3d_compositor::set_input_context( "DIALOGUE_CHOOSE_RESPONSE" );
     fp3d_snapshot::sprite image;
     image.kind = fp3d_snapshot::sprite_kind::character;
     image.male = speaker.male;
@@ -52,6 +37,35 @@ window::window( const npc &speaker, const std::string &history, int &selection,
                overrides.front()->override_look->id;
     image.overlays = overrides.empty() ? speaker.get_overlay_ids() :
                      speaker.get_overlay_ids_when_override_look();
+    return image;
+}
+
+window::window( const npc &speaker, const std::string &history, int &selection,
+                bool can_close, int scale_percent, bool face_to_face ) :
+    window( speaker.disp_name(), speaker_image( speaker ), history, selection, can_close, scale_percent )
+{
+    if( face_to_face ) {
+        fp3d_compositor::set_player_dialogue_target( speaker.pos_abs() );
+    }
+}
+
+window::window( const std::string &speaker, const fp3d_snapshot::sprite &image,
+                const std::string &history, int &selection, bool can_close, int scale_percent ) :
+    cataimgui::window( "NPC dialogue", ImGuiWindowFlags_NoTitleBar |
+                      ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse ),
+    name( remove_color_tags( speaker ) ), transcript( remove_color_tags( history ) ),
+    selected( selection ), can_close( can_close ), font_percent( scale_percent ),
+    scale( scale_percent / 100.0f ),
+    restore_no_mouse( ImGui::GetIO().ConfigFlags & ImGuiConfigFlags_NoMouse ),
+    background( fp3d_compositor::copy_view() )
+{
+    force_to_back = true;
+    use_default_theme = false;
+    window_flags &= ~ImGuiWindowFlags_NoBringToFrontOnFocus;
+    selected = 0;
+    ImGui::GetIO().ConfigFlags &= ~ImGuiConfigFlags_NoMouse;
+    fp3d_input::world_gestures().cancel();
+    fp3d_compositor::set_input_context( "DIALOGUE_CHOOSE_RESPONSE" );
     portrait = fp3d_materials::item_icon( image );
 }
 
@@ -83,6 +97,12 @@ void window::handle_action( std::string &action )
         action = std::exchange( pending_action, {} );
         return;
     }
+#if defined(_WIN32)
+    if( editing_free_text ) {
+        action = "NONE";
+        return;
+    }
+#endif
     const int count = responses.size();
     const int previous = selected;
     if( count > 0 ) {
@@ -112,6 +132,32 @@ void window::handle_action( std::string &action )
         action = "NONE";
     }
 }
+
+#if defined(_WIN32)
+void window::enable_free_dialogue()
+{
+    free_dialogue = true;
+}
+
+const std::string &window::free_input() const
+{
+    return draft;
+}
+
+void window::free_dialogue_pending()
+{
+    free_state = free_status::waiting;
+    free_sent_at = ImGui::GetTime();
+}
+
+void window::free_dialogue_result( bool success )
+{
+    free_state = success ? free_status::idle : free_status::failed;
+    if( success ) {
+        draft.clear();
+    }
+}
+#endif
 
 void window::request_confirmation( const std::string &text )
 {
@@ -147,13 +193,21 @@ void window::draw()
     ImGui::PushStyleVar( ImGuiStyleVar_WindowPadding, ImVec2( 18 * scale, 16 * scale ) );
     ImGui::PushStyleVar( ImGuiStyleVar_ItemSpacing, ImVec2( 10 * scale, 8 * scale ) );
     ImGui::PushStyleVar( ImGuiStyleVar_FrameRounding, 4 * scale );
+    // Begin the window with the dialogue atlas so the portrait restores that texture.
+    ImFont *zoom_font = cataimgui::survival_font( font_percent );
+    if( zoom_font ) {
+        ImGui::PushFont( zoom_font );
+    }
     cataimgui::window::draw();
+    if( zoom_font ) {
+        ImGui::PopFont();
+    }
     ImGui::PopStyleVar( 3 );
 }
 
 void window::draw_controls()
 {
-    ImGui::SetWindowFontScale( scale );
+    ImGui::SetWindowFontScale( cataimgui::survival_font( font_percent ) ? 1.f : scale );
     if( reset_scroll ) {
         ImGui::SetScrollY( 0 );
     }
@@ -190,7 +244,12 @@ void window::draw_controls()
 
     const float content_height = ImGui::GetContentRegionAvail().y;
     const bool narrow = ImGui::GetContentRegionAvail().x < 850 * scale;
-    const float footer_height = ( narrow ? 84 : 46 ) * scale;
+    float footer_height = ( narrow ? 84 : 46 ) * scale;
+#if defined(_WIN32)
+    if( free_dialogue ) {
+        footer_height += 2 * ImGui::GetFrameHeightWithSpacing() + 10 * scale;
+    }
+#endif
     const float history_height = std::max( 60 * scale, std::min( content_height * .38f,
                                  content_height - footer_height - 180 * scale ) );
     ImGui::BeginChild( fp3d_ui::text( "Conversation History", "交谈记录" ), ImVec2( 0, history_height ), true );
@@ -233,6 +292,40 @@ void window::draw_controls()
     scroll_to_selection = false;
     reset_scroll = false;
     ImGui::EndChild();
+
+#if defined(_WIN32)
+    if( free_dialogue ) {
+        const bool waiting = free_state == free_status::waiting;
+        const float button_width = ImGui::CalcTextSize( fp3d_ui::text( "Send", "发送" ) ).x + 28 * scale;
+        ImGui::BeginDisabled( waiting );
+        ImGui::SetNextItemWidth( -button_width - ImGui::GetStyle().ItemSpacing.x );
+        const bool submitted = ImGui::InputTextWithHint( "##free_dialogue",
+                               fp3d_ui::text( "Say something…", "输入想对 NPC 说的话…" ), &draft,
+                               ImGuiInputTextFlags_EnterReturnsTrue );
+        editing_free_text = ImGui::IsItemActive();
+        ImGui::SameLine();
+        const bool valid = draft.find_first_not_of( " \t" ) != std::string::npos &&
+                           draft.size() <= fp3d_npc_dialogue::max_input_bytes;
+        ImGui::BeginDisabled( !valid );
+        const bool clicked = ImGui::Button( fp3d_ui::text( "Send", "发送" ), ImVec2( button_width, 0 ) );
+        ImGui::EndDisabled();
+        ImGui::EndDisabled();
+        if( valid && !waiting && ( submitted || clicked ) ) {
+            pending_action = "AI_FREE_DIALOGUE";
+        }
+        if( waiting ) {
+            ImGui::TextDisabled( fp3d_ui::text( "Waiting for a reply… %.1f s", "等待对方回复… %.1f 秒" ),
+                                 ImGui::GetTime() - free_sent_at );
+        } else if( draft.size() > fp3d_npc_dialogue::max_input_bytes ) {
+            ImGui::TextDisabled( "%s", fp3d_ui::text( "Shorten your message.", "请缩短这句话。" ) );
+        } else if( free_state == free_status::failed ) {
+            ImGui::TextDisabled( "%s", fp3d_ui::text( "No reply. Check the API settings or try again.",
+                                 "未收到回复。请检查 API 设置或重试。" ) );
+        } else {
+            ImGui::TextDisabled( "%s", fp3d_ui::text( "Free dialogue", "自由对话" ) );
+        }
+    }
+#endif
 
     const std::array<std::pair<const char *, const char *>, 5> actions = {{
             { fp3d_ui::text( "Look at Them", "审视对方" ), "LOOK_AT" }, { fp3d_ui::text( "Size Them Up", "估测状态" ), "SIZE_UP_STATS" },

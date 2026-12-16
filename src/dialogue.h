@@ -35,6 +35,7 @@ class JsonObject;
 class martialart;
 class mission;
 class npc;
+class time_duration;
 struct dialogue;
 struct input_event;
 
@@ -157,7 +158,59 @@ struct talk_effect_t {
          * Functions that are called when the response is chosen.
          */
         std::vector<talk_effect_fun_t> effects;
+        // Distinguish a single native action from a scripted chain without
+        // executing a callback that might open a local modal.
+        bool is_single_action( talkfunction_ptr action ) const {
+            return effects.size() == 1 && native_action == action;
+        }
+
+        bool is_recruitment() const {
+            return recruitment_chain && effects.size() == 4;
+        }
+        bool is_social_chat() const {
+            return social_chat && effects.size() == 2;
+        }
+        enum class artisan_step : unsigned char { none, greeting, size, grade, measure, deliver };
+        artisan_step artisan_service() const {
+            return effects.size() == artisan_count ? artisan : artisan_step::none;
+        }
+        enum class music_step : unsigned char { none, visit, meet, play };
+        music_step music_service() const {
+            return effects.size() == music_count ? music : music_step::none;
+        }
+        enum class exodii_step : unsigned char {
+            none, visit, first_meeting, sold, lore, request, deliver, install, shop,
+            warehouse, report, locator, directions, purifier, analysis, scrubber, credit, goodwill
+        };
+        exodii_step exodii_service() const {
+            return effects.size() == exodii_count ? exodii : exodii_step::none;
+        }
+        struct service_fee {
+            itype_id currency;
+            int count;
+        };
+        time_duration service_duration() const;
+        bool group_aid() const;
+        enum class barber_kind : unsigned char { none, ranch_hair, ranch_beard, hair, beard, reward_hair };
+        barber_kind barber_service() const {
+            return effects.size() == barber_count ? barber : barber_kind::none;
+        }
+        const service_fee *aid_payment() const {
+            return effects.size() == 2 ? aid_fee.get() : nullptr;
+        }
     private:
+        talkfunction_ptr native_action = nullptr;
+        bool recruitment_chain = false;
+        bool social_chat = false;
+        barber_kind barber = barber_kind::none;
+        unsigned char barber_count = 0;
+        artisan_step artisan = artisan_step::none;
+        unsigned char artisan_count = 0;
+        music_step music = music_step::none;
+        unsigned char music_count = 0;
+        exodii_step exodii = exodii_step::none;
+        unsigned char exodii_count = 0;
+        std::shared_ptr<const service_fee> aid_fee;
         dialogue_consequence guaranteed_consequence = dialogue_consequence::none;
 };
 
@@ -492,6 +545,26 @@ class json_dynamic_line_effect
         json_dynamic_line_effect( const JsonObject &jo, const std::string &id, std::string_view src );
         bool test_condition( dialogue &d ) const;
         void apply( dialogue &d ) const;
+        bool peer_greeting( const std::string &topic ) const {
+            using step = talk_effect_t::exodii_step;
+            switch( effect.exodii_service() ) {
+                case step::visit:
+                case step::first_meeting:
+                    return topic == "TALK_EXODII_MERCHANT";
+                case step::sold:
+                    return topic == "TALK_EXODII_MERCHANT" || topic == "TALK_EXODII_MERCHANT_DoneTrade";
+                case step::lore:
+                    return topic.find( "TALK_EXODII_MERCHANT_" ) == 0;
+                case step::shop:
+                    return topic == "TALK_EXODII_MERCHANT_Exodized";
+                default:
+                    break;
+            }
+            return ( topic == "TALK_BLACKSMITH_SERVICES" &&
+                     effect.artisan_service() == talk_effect_t::artisan_step::greeting ) ||
+                   ( topic == "TALK_GODCO_Sonia" &&
+                     effect.music_service() == talk_effect_t::music_step::visit );
+        }
         // debug: conditional / effect
         std::map<std::string, std::string> debug_info;
 

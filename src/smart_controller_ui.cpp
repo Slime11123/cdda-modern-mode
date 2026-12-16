@@ -1,4 +1,9 @@
 #include "smart_controller_ui.h"
+#include "fp3d_menu.h"
+#if defined(TILES) && (defined(ENABLE_FP3D) || defined(CDDA_MODERN_MENUS))
+#include "fp3d_ui_language.h"
+#include "imgui/imgui.h"
+#endif
 
 #include <algorithm>
 #include <functional>
@@ -149,7 +154,68 @@ void smart_controller_ui::control()
 
     do {
         ui_manager::redraw();
-        action = ctxt.handle_input();
+#if defined(TILES) && (defined(ENABLE_FP3D) || defined(CDDA_MODERN_MENUS))
+        if( fp3d_menu::enabled() ) {
+            using fp3d_ui::text;
+            int low = settings.battery_lo;
+            int high = settings.battery_hi;
+            bool running = settings.enabled;
+            bool open_manual = false;
+            fp3d_menu::pane panel{ _( "Smart Engine Controller ® Interface" ), {}, {}, {} };
+            panel.edit = [&]() {
+                ImGui::Spacing();
+                if( ImGui::Checkbox( _( "Enabled" ), &running ) ) {
+                    selection = smart_controller_ui_selection::enabled;
+                    return true;
+                }
+                ImGui::Spacing();
+                ImGui::Separator();
+                ImGui::Spacing();
+                ImGui::TextUnformatted( text( "Electric motor · battery charge", "电动机使用范围 · 电池电量" ) );
+                for( int i = 0; i < 2; ++i ) {
+                    const bool active = selection == smart_controller_ui_selection::lo_and_hi_slider && i == slider;
+                    const auto color = i ? ImVec4( .45f, .91f, .52f, 1 ) : ImVec4( 1, .47f, .4f, 1 );
+                    ImGui::Spacing();
+                    ImGui::TextColored( color, "%s%s", active ? "> " : "",
+                                        i ? text( "Upper limit", "电量上限" ) : text( "Lower limit", "电量下限" ) );
+                    ImGui::SetNextItemWidth( -1 );
+                    int &value = i ? high : low;
+                    if( ImGui::SliderInt( i ? "##high" : "##low", &value, i ? 10 : 5, i ? 95 : 90,
+                                          "%d%%", ImGuiSliderFlags_NoInput ) ) {
+                        value = ( value + 2 ) / 5 * 5;
+                        selection = smart_controller_ui_selection::lo_and_hi_slider;
+                        slider = i;
+                        if( i ) {
+                            low = std::min( low, high - 5 );
+                        } else {
+                            high = std::max( low + 5, high );
+                        }
+                    }
+                    if( ImGui::IsItemDeactivatedAfterEdit() ) {
+                        return true;
+                    }
+                }
+                ImGui::Spacing();
+                ImGui::Separator();
+                ImGui::Spacing();
+                open_manual = ImGui::Button( _( "Smart Engine Controller ® User Manual" ) );
+                return open_manual;
+            };
+            action = fp3d_menu::read( ctxt, { std::move( panel ) } );
+            if( action == "FP3D_MENU_EDIT" ) {
+                settings.enabled = running;
+                settings.battery_lo = low;
+                settings.battery_hi = high;
+                if( open_manual ) {
+                    selection = smart_controller_ui_selection::manual;
+                    action = "CONFIRM";
+                }
+            }
+        } else
+#endif
+        {
+            action = ctxt.handle_input();
+        }
 
         if( action == "CONFIRM" || ( action == "NEXT_TAB" &&
                                      selection == smart_controller_ui_selection::lo_and_hi_slider ) ) {

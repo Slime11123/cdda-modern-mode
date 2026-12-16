@@ -2,6 +2,7 @@
 #ifndef CATA_SRC_FP3D_GPU_MESH_H
 #define CATA_SRC_FP3D_GPU_MESH_H
 
+#include "fp3d_draw_probe.h"
 #include "fp3d_geometry.h"
 #include "fp3d_gpu_buffer.h"
 #include "fp3d_iris_tangents.h"
@@ -57,7 +58,8 @@ class indexed_mesh
         }
 
         // Map a single slice before beginning the copy pass. The immutable source spans outlive the upload.
-        bool stage_batched( const void *vertices, const std::uint32_t *indices ) {
+        bool stage_batched( const void *vertices, const std::uint32_t *indices,
+                            Uint32 budget = SDL_MAX_UINT32 ) {
             if( uploaded_ || !count_ || batch_size_ ) {
                 return SDL_SetError( "Invalid FP3D mesh upload slice" );
             }
@@ -65,8 +67,12 @@ class indexed_mesh
             auto &buffer = vertex ? vertices_ : indices_;
             const auto offset = vertex ? vertex_uploaded_ : indices_uploaded_;
             const auto *source = static_cast<const Uint8 *>( vertex ? vertices : static_cast<const void *>( indices ) );
-            batch_size_ = std::min( buffer.transfer_capacity(), buffer.capacity() - offset );
+            batch_size_ = std::min( { buffer.transfer_capacity(), buffer.capacity() - offset, budget & ~3u } );
             return buffer.stage( source + offset, batch_size_, true );
+        }
+
+        Uint32 staged_batch_bytes() const {
+            return batch_size_;
         }
 
         bool record_batched( SDL_GPUCopyPass *pass ) {
@@ -100,7 +106,7 @@ class indexed_mesh
                 }
                 const auto bytes = static_cast<Uint32>( pending_tangents_.size() * sizeof( Uint32 ) );
                 if( !tangents_.reserve( device, bytes, SDL_GPU_BUFFERUSAGE_VERTEX ) ||
-                    !( retain ? tangents_.stage_delta( pending_tangents_.data(), bytes ) :
+                    !( retain ? tangents_.stage_trimmed( pending_tangents_.data(), bytes ) :
                        tangents_.stage( pending_tangents_.data(), bytes ) ) ) {
                     reset();
                     return false;
@@ -136,8 +142,8 @@ class indexed_mesh
             const Uint32 ib = static_cast<Uint32>( indices.size() * sizeof( std::uint32_t ) );
             if( !vertices_.reserve( device, vb, SDL_GPU_BUFFERUSAGE_VERTEX | vertex_usage ) ||
                 !indices_.reserve( device, ib, SDL_GPU_BUFFERUSAGE_INDEX | SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ ) ||
-                !( retain ? vertices_.stage_delta( vertices, vb ) : vertices_.stage( vertices, vb ) ) ||
-                !( retain ? indices_.stage_delta( indices.data(), ib ) :
+                !( retain ? vertices_.stage_trimmed( vertices, vb ) : vertices_.stage( vertices, vb ) ) ||
+                !( retain ? indices_.stage_trimmed( indices.data(), ib ) :
                    indices_.stage( indices.data(), ib ) ) ) {
                 reset();
                 return false;
@@ -212,6 +218,7 @@ class indexed_mesh
                 return SDL_SetError( "FP3D mesh not ready for indexed draw" );
             }
             bind_buffers( pass, vertex_override );
+            fp3d_regression::draw_probe::direct();
             SDL_DrawGPUIndexedPrimitives( pass, index_count, instance_count, first_index, 0,
                                           first_instance );
             return true;
@@ -224,6 +231,7 @@ class indexed_mesh
                 return SDL_SetError( "FP3D mesh not ready for indirect draw" );
             }
             bind_buffers( pass, vertex_override );
+            fp3d_regression::draw_probe::indirect( command_count );
             SDL_DrawGPUIndexedPrimitivesIndirect( pass, commands, byte_offset, command_count );
             return true;
         }

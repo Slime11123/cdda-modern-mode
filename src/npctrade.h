@@ -13,6 +13,7 @@
 
 constexpr char const *VAR_TRADE_IGNORE = "trade_ignore";
 
+class avatar;
 class Character;
 class item;
 class npc;
@@ -61,6 +62,10 @@ std::list<item> transfer_items( trade_selector::select_t &stuff, Character &give
                                 Character &receiver, std::list<item_location *> &from_map,
                                 bool use_escrow );
 double net_price_adjustment( const Character &buyer, const Character &seller );
+std::pair<bool, std::string> check_terms( const npc &np, int balance,
+        const trade_selector::select_t &items_you );
+// Both callers validate the offer synchronously immediately before settlement.
+void settle( avatar &player_character, npc &np, trade_ui::trade_result_t &trade_result );
 bool trade( npc &p, int cost, const std::string &deal );
 std::vector<item_pricing> init_selling( npc &p );
 } // namespace npc_trading

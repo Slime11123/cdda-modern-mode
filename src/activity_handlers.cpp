@@ -1,4 +1,20 @@
 #include "activity_handlers.h"
+#include "realtime_item_work.h"
+#include "realtime_vat.h"
+#include "realtime_maple.h"
+#include "realtime_processor.h"
+#include "realtime_regions.h"
+#include "realtime_survey.h"
+#include "realtime_spell_study.h"
+#include "realtime_spell_cast.h"
+#include "scoped_crafter.h"
+#include "realtime_sight.h"
+#include "magic_spell_effect_helpers.h"
+#include "realtime_modal_input.h"
+#include "realtime_robot.h"
+#include "realtime_toolmod.h"
+#include "craft_command.h"
+#include "realtime_vehicle.h"
 #if defined(TILES) && defined(ENABLE_FP3D)
 #include "fp3d_compositor.h"
 #endif
@@ -7,6 +23,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <iterator>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <ostream>
@@ -20,6 +37,7 @@
 #include <utility>
 
 #include "activity_actor.h"
+#include "activity_actor_definitions.h"
 #include "avatar.h"
 #include "avatar_action.h"
 #include "bionics.h"
@@ -44,13 +62,16 @@
 #include "event_bus.h"
 #include "fault.h"
 #include "flag.h"
+#include "field_type.h"
 #include "game.h"
+#include "handle_liquid.h"
 #include "game_constants.h"
 #include "game_inventory.h"
 #include "iexamine.h"
 #include "inventory.h"
 #include "inventory_ui.h"
 #include "item.h"
+#include "item_pocket.h"
 #include "item_factory.h"
 #include "item_location.h"
 #include "itype.h"
@@ -70,6 +91,7 @@
 #include "monster.h"
 #include "mtype.h"
 #include "npc.h"
+#include "realtime_collision.h"
 #include "omdata.h"
 #include "overmap.h"
 #include "overmap_ui.h"
@@ -95,7 +117,10 @@
 #include "units.h"
 #include "value_ptr.h"
 #include "veh_interact.h"
+#include "veh_type.h"
+#include "veh_utils.h"
 #include "vehicle.h"
+#include "vehicle_selector.h"
 #include "vpart_position.h"
 #include "weather.h"
 
@@ -221,6 +246,9 @@ using namespace activity_handlers;
 
 const std::map< activity_id, std::function<void( player_activity *, Character * )> >
 activity_handlers::do_turn_functions = {
+    { activity_id( "ACT_REALTIME_PROCESSOR" ), realtime::processor_do_turn },
+    { activity_id( "ACT_REALTIME_MAPLE" ), realtime::maple_do_turn },
+    { activity_id( "ACT_REALTIME_VAT" ), realtime::vat_do_turn },
     { ACT_FILL_LIQUID, fill_liquid_do_turn },
     { ACT_PICKAXE, pickaxe_do_turn },
     { ACT_GAME, game_do_turn },
@@ -267,6 +295,9 @@ activity_handlers::do_turn_functions = {
 
 const std::map< activity_id, std::function<void( player_activity *, Character * )> >
 activity_handlers::finish_functions = {
+    { activity_id( "ACT_REALTIME_PROCESSOR" ), realtime::processor_finish },
+    { activity_id( "ACT_REALTIME_MAPLE" ), realtime::maple_finish },
+    { activity_id( "ACT_REALTIME_VAT" ), realtime::vat_finish },
     { ACT_FISH, fish_finish },
     { ACT_PICKAXE, pickaxe_finish },
     { ACT_START_FIRE, start_fire_finish },
@@ -274,6 +305,20 @@ activity_handlers::finish_functions = {
     { ACT_TRAIN, train_finish },
     { ACT_TRAIN_TEACHER, teach_finish },
     { ACT_PLANT_SEED, plant_seed_finish },
+    { activity_id( "ACT_HARVEST" ), []( player_activity *act, Character *you ) {
+            const bool live = you->is_avatar() && get_creature_tracker().continuous_projection();
+            const bool farm = live && act->get_str_value( 3 ) == ACT_MULTIPLE_FARM.str();
+            if( live && act->get_str_value( 0 ) == "realtime_single_crop" ) {
+                iexamine::harvest_plant( *you, get_map().get_bub( act->placement ), farm );
+            } else if( live && act->get_str_value( 0 ) == "realtime_clear_crop" ) {
+                iexamine::clear_overgrown( *you, get_map().get_bub( act->placement ) );
+            }
+            act->set_to_null();
+            if( farm ) {
+                resume_for_multi_activities( *you );
+            }
+        }
+    },
     { ACT_VEHICLE, vehicle_finish },
     { ACT_START_ENGINES, start_engines_finish },
     { ACT_REPAIR_ITEM, repair_item_finish },
@@ -324,9 +369,561 @@ bool activity_handlers::resume_for_multi_activities( Character &you )
     return false;
 }
 
+// The native transfer is NEITHER-based and normally ends on an empty source
+// or a full destination. Derive its HUD duration using the same transfer rate.
+static int liquid_rate( const item &liquid )
+{
+    static const units::volume volume_per_second = units::from_liter( 4.0F / 6.0F );
+    return std::max( 1, liquid.charges_per_volume( volume_per_second ) );
+}
+
+static void prepare_liquid_temperature( item &liquid, const Character &who )
+{
+    if( liquid.has_temperature() && units::to_joule_per_gram( liquid.specific_energy ) < 0 ) {
+        liquid.set_item_temperature( std::max( get_weather().get_temperature( who.pos_bub() ),
+                                               temperatures::cold ) );
+    }
+}
+
+static int liquid_capacity( const item_location &container, const item &liquid, const Character &who )
+{
+    const int space = container->get_remaining_capacity_for_liquid( liquid, who );
+    return container->all_pockets_rigid() ? space :
+           std::min( space, container.max_charges_by_parent_recursive( liquid ).value() );
+}
+
+static int liquid_work_moves( const item &liquid, int amount )
+{
+    if( amount <= 0 ) {
+        return 0;
+    }
+    return std::min( 1 + ( amount - 1 ) / liquid_rate( liquid ),
+                     std::numeric_limits<int>::max() / 100 ) * 100;
+}
+
+int realtime::liquid_transfer_limit( const player_activity &act, Character &who, map &here,
+                                     const item &liquid )
+{
+    int amount = liquid.charges;
+    switch( static_cast<liquid_target_type>( act.values[2] ) ) {
+        case liquid_target_type::CONTAINER: {
+            const auto &container = act.targets.front();
+            amount = std::min( amount, liquid_capacity( container, liquid, who ) );
+            break;
+        }
+        case liquid_target_type::MAP: {
+            const auto tile = here.get_bub( act.coords[1] );
+            if( iexamine::has_keg( tile ) ) {
+                const auto stack = here.i_at( tile );
+                auto space = here.furn( tile )->keg_capacity;
+                if( !stack.empty() ) {
+                    space -= stack.begin()->volume();
+                }
+                amount = space > 0_ml ? std::min( amount, liquid.charges_per_volume( space ) ) : 0;
+            }
+            break;
+        }
+        case liquid_target_type::VEHICLE: {
+            const auto vp = here.veh_at( act.coords[1] );
+            const auto &tank = vp->vehicle().part( act.values[4] );
+            amount = std::min( amount, tank.item_capacity( liquid.typeId() ) - tank.ammo_remaining() );
+            break;
+        }
+        case liquid_target_type::MONSTER:
+            return 0;
+    }
+    return std::max( 0, amount );
+}
+
+int realtime::liquid_moves( const player_activity &act, Character &who, map &here,
+                            const item &liquid )
+{
+    return liquid_work_moves( liquid, liquid_transfer_limit( act, who, here, liquid ) );
+}
+
+item_location realtime::pour_source( item_location selected )
+{
+    if( selected && selected->is_container() ) {
+        // A closed sibling is not a second source. If several stacks are
+        // accessible, the player must choose a specific liquid row instead.
+        item *only = nullptr;
+        for( item_pocket *pocket : selected->get_all_contained_pockets() ) {
+            if( !pocket->is_type( pocket_type::CONTAINER ) || pocket->sealed() ||
+                pocket->is_forbidden() || !pocket->settings.is_unloadable() || pocket->empty() ) {
+                continue;
+            }
+            if( !pocket->contains_phase( phase_id::LIQUID ) ) {
+                continue;
+            }
+            if( only || pocket->size() != 1 ) {
+                return item_location();
+            }
+            only = &pocket->front();
+        }
+        if( only ) {
+            selected = item_location( selected, only );
+        }
+    }
+    return selected && selected->made_of( phase_id::LIQUID ) ? selected : item_location();
+}
+
+// A mounted tank and a bottle in cargo both use vehicle cursors. Only the
+// part's own base item may bypass cargo access and take the tank refill path.
+static std::string pour_destination_site( const Character &who, const item_location &dest,
+        const item &liquid, bool &fixed_tank )
+{
+    const auto *cursor = dest.veh_cursor();
+    if( !cursor || cursor->part < 0 || cursor->part >= cursor->veh.part_count() ||
+        &cursor->veh.part( cursor->part ).get_base() != dest.get_item() ) {
+        return realtime::container_work_site( who, dest );
+    }
+    const vehicle &veh = cursor->veh;
+    const auto &part = veh.part( cursor->part );
+    const map &here = get_map();
+    const auto tile = dest.pos_bub( here );
+    if( !get_creature_tracker().continuous_projection() || !veh.realtime_entity_id ||
+        !part.realtime_part_id || part.removed || part.is_fake || !part.is_available() ||
+        !part.is_tank() || !part.can_reload( liquid ) || veh.is_locked || !veh.is_owned_by( who, true ) ||
+        !realtime::vehicle_stationary_for_work( veh ) || who.controlling_vehicle ||
+        who.is_mounted() || who.is_dead_state() || who.in_sleep_state() || who.is_blind() ||
+        !here.inbounds( tile ) || tile.z() != who.posz() || square_dist( tile, who.pos_bub( here ) ) > 1 ||
+        veh_pointer_or_null( here.veh_at( tile ) ) != &veh || !who.sees( here, tile ) ) {
+        return {};
+    }
+    fixed_tank = true;
+    return "tank/" + std::to_string( veh.realtime_entity_id ) + "/" +
+           std::to_string( part.realtime_part_id ) + "/" + part.info().id.str() + "/" +
+           dest.pos_abs().to_string() + "/" + realtime::tank_site( veh );
+}
+
+std::vector<realtime::liquid_pour> realtime::nearby_tank_pours( const Character &who, map &here,
+        const item_location &source )
+{
+    std::vector<liquid_pour> result;
+    if( !source || !get_creature_tracker().continuous_projection() || !who.is_avatar() ) {
+        return result;
+    }
+    // A long vehicle can cover several adjacent tiles. Scan its parts once,
+    // only when the context menu opens, and only bind tanks within reach.
+    std::set<vehicle *> visited;
+    for( const auto &tile : here.points_in_radius( who.pos_bub( here ), 1, 0 ) ) {
+        vehicle *veh = veh_pointer_or_null( here.veh_at( tile ) );
+        if( !veh || !visited.insert( veh ).second || !veh->realtime_entity_id ||
+            !vehicle_stationary_for_work( *veh ) || veh->is_locked || !veh->is_owned_by( who, true ) ) {
+            continue;
+        }
+        for( int i = 0; i < veh->part_count(); ++i ) {
+            const auto &part = veh->part( i );
+            if( part.removed || part.is_fake || !part.is_tank() || !part.is_available() ||
+                square_dist( who.pos_abs(), veh->abs_part_pos( i ) ) > 1 ||
+                !ensure_part_identity( *veh, i ) ) {
+                continue;
+            }
+            auto plan = plan_liquid_pour( who, source, veh->part_base( i ) );
+            if( plan && plan->fixed_tank ) {
+                result.push_back( std::move( *plan ) );
+            }
+        }
+    }
+    return result;
+}
+
+std::optional<realtime::liquid_pour> realtime::prepare_pour_source( const Character &who,
+        item_location source )
+{
+    if( !source || !source->made_of( phase_id::LIQUID ) ||
+        !source->made_of_from_type( phase_id::LIQUID ) || !source->count_by_charges() ||
+        source->charges <= 0 ) {
+        return std::nullopt;
+    }
+    realtime::liquid_pour plan;
+    plan.source_site = realtime::container_work_site( who, source );
+    if( plan.source_site.empty() ) {
+        return std::nullopt;
+    }
+    if( source.has_parent() ) {
+        const auto parent = source.parent_item();
+        const auto *from = source.parent_pocket();
+        if( !parent || !parent->can_unload() || !realtime_transfer_reachable( parent, who ) ||
+            !from || !from->is_type( pocket_type::CONTAINER ) || from->is_forbidden() ||
+            !from->settings.is_unloadable() ) {
+            return std::nullopt;
+        }
+        plan.origin_type = parent->typeId().str();
+    } else if( source.where() != item_location::type::map ) {
+        return std::nullopt;
+    }
+    plan.source = source;
+    plan.liquid_type = source->typeId().str();
+    plan.available = source->charges;
+    return plan;
+}
+
+std::optional<realtime::liquid_pour> realtime::plan_map_pour( const Character &who, map &here,
+        item_location source, const tripoint_abs_ms &target )
+{
+    if( !get_creature_tracker().continuous_projection() || !who.is_avatar() || who.is_dead_state() ||
+        who.in_sleep_state() || who.is_blind() || who.is_underwater() || who.is_mounted() ||
+        who.controlling_vehicle || target.z() != who.posz() || !here.inbounds( target ) ||
+        square_dist( target, who.pos_abs() ) > 1 || !source || !source.has_parent() ) {
+        return std::nullopt;
+    }
+    if( who.in_vehicle ) {
+        const vehicle *ride = passenger_vehicle( here, who );
+        if( !ride || !vehicle_stationary_for_work( *ride ) ) {
+            return std::nullopt;
+        }
+    }
+    const auto tile = here.get_bub( target );
+    if( here.veh_at( tile ) || ( who.pos_abs() != target && !who.sees( here, tile ) ) ||
+        here.has_flag( ter_furn_flag::TFLAG_DESTROY_ITEM, tile ) ||
+        here.has_flag( ter_furn_flag::TFLAG_SWIMMABLE, tile ) ||
+        source->has_infinite_charges() || source->has_flag( flag_NO_DROP ) ||
+        item_is_blacklisted( source->typeId() ) ) {
+        return std::nullopt;
+    }
+    auto plan = prepare_pour_source( who, source );
+    if( !plan ) {
+        return std::nullopt;
+    }
+    auto space = here.furn( tile )->keg_capacity;
+    if( space > 0_ml ) {
+        auto stack = here.i_at( tile );
+        if( !stack.empty() ) {
+            item &contents = *stack.begin();
+            if( stack.size() != 1 || contents.typeId() != source->typeId() ||
+                !contents.made_of( phase_id::LIQUID ) || !contents.is_owned_by( who, true ) ||
+                contents.charges <= 0 || contents.has_infinite_charges() ) {
+                return std::nullopt;
+            }
+            plan->existing = item_location( map_cursor( tile ), &contents );
+            plan->stored = contents.charges;
+            space -= contents.volume();
+        }
+        plan->destination_type = "keg";
+    } else {
+        // A custom drop action may consume the liquid without placing a stack.
+        // Do not retry such an effect on every work second.
+        if( !here.can_put_items_ter_furn( tile ) || here.impassable( tile ) ||
+            here.has_flag( ter_furn_flag::TFLAG_LIQUIDCONT, tile ) ||
+            here.has_flag( ter_furn_flag::TFLAG_NO_FLOOR, tile ) || source->type->drop_action ) {
+            return std::nullopt;
+        }
+        space = here.free_volume( tile );
+        plan->destination_type = "ground";
+    }
+    plan->amount = space > 0_ml ? std::min( plan->available, source->charges_per_volume( space, true ) ) : 0;
+    if( plan->amount <= 0 ) {
+        return std::nullopt;
+    }
+    plan->map_target = target;
+    plan->destination_site = here.ter( tile ).id().str() + "/" + storage_fixture_key( here, tile );
+    return plan;
+}
+
+std::optional<realtime::liquid_pour> realtime::plan_liquid_pour( const Character &who,
+        item_location source, item_location destination, int pocket )
+{
+    if( pocket < -1 || !destination || !destination->is_watertight_container() ) {
+        return std::nullopt;
+    }
+    auto prepared = prepare_pour_source( who, source );
+    if( !prepared || destination.eventually_contains( source ) ||
+        ( source.has_parent() && source.parent_item().eventually_contains( destination ) ) ) {
+        return std::nullopt;
+    }
+    liquid_pour &plan = *prepared;
+    plan.destination_site = pour_destination_site( who, destination, *source, plan.fixed_tank );
+    if( plan.destination_site.empty() ) {
+        return std::nullopt;
+    }
+    const bool upright = plan.fixed_tank || destination.where() == item_location::type::map ||
+                         who.is_wielding( *destination );
+    const auto pockets = destination->get_all_contained_pockets();
+    for( size_t i = 0; i < pockets.size(); ++i ) {
+        item_pocket &to = *pockets[i];
+        if( ( pocket >= 0 && static_cast<int>( i ) != pocket ) || to.is_forbidden() ||
+            to.sealed() || !to.can_contain_liquid( upright ) ||
+            ( !to.empty() && ( to.size() != 1 || !to.front().made_of( phase_id::LIQUID ) ||
+                               to.front().typeId() != source->typeId() || !to.front().is_owned_by( who, true ) ) ) ) {
+            continue;
+        }
+        int amount = to.remaining_capacity_for_item( *source );
+        if( destination.has_parent() ) {
+            amount = std::min( amount, destination.max_charges_by_parent_recursive( *source ).value() );
+        } else if( !plan.fixed_tank && !to.rigid() && !destination.held_by( who ) ) {
+            amount = std::min( amount, source->charges_per_volume( destination.volume_capacity(), true ) );
+        }
+        if( amount <= 0 ) {
+            continue;
+        }
+        if( plan.pocket >= 0 ) {
+            // A drag onto the whole container must not guess between two pockets.
+            return std::nullopt;
+        }
+        plan.pocket = static_cast<int>( i );
+        plan.amount = amount;
+        if( !to.empty() ) {
+            plan.existing = item_location( destination, &to.front() );
+            plan.stored = to.front().charges;
+        }
+    }
+    if( plan.pocket < 0 ) {
+        return std::nullopt;
+    }
+    plan.destination = destination;
+    plan.destination_type = destination->typeId().str();
+    return prepared;
+}
+
+void realtime::finish_drained_liquid_source( map &here, const tripoint_bub_ms &source_pos,
+        const item &liquid )
+{
+    if( here.ter( source_pos )->has_examine( iexamine::gaspump ) ) {
+        add_msg( _( "With a clang and a shudder, the %s pump goes silent." ),
+                 liquid.type_name( 1 ) );
+    } else if( get_creature_tracker().continuous_projection() && !here.i_at( source_pos ).empty() ) {
+        return;
+    } else if( const furn_id &f = here.furn( source_pos ); f->has_examine( iexamine::fvat_full ) ) {
+        add_msg( _( "You squeeze the last drops of %s from the vat." ),
+                 liquid.type_name( 1 ) );
+        map_stack items_here = here.i_at( source_pos );
+        if( items_here.empty() ) {
+            if( f == furn_f_fvat_wood_full ) {
+                here.furn_set( source_pos, furn_f_fvat_wood_empty );
+            } else {
+                here.furn_set( source_pos, furn_f_fvat_empty );
+            }
+        }
+    } else if( f->has_examine( iexamine::compost_full ) ) {
+        add_msg( _( "You squeeze the last drops of %s from the tank." ),
+                 liquid.type_name( 1 ) );
+        map_stack items_here = here.i_at( source_pos );
+        if( items_here.empty() ) {
+            if( f == furn_f_compost_full ) {
+                here.furn_set( source_pos, furn_f_compost_empty );
+            }
+        }
+    }
+}
+
+// A tagged job keeps both endpoints and the exact remaining amount across saves.
+static constexpr const char *container_pour_tag = "realtime_container_pour";
+static constexpr const char *map_pour_tag = "realtime_map_pour";
+
+bool realtime::is_map_pour( const player_activity &job )
+{
+    return job.id() == ACT_FILL_LIQUID && !job.str_values.empty() && job.str_values.front() == map_pour_tag;
+}
+
+bool realtime::is_container_pour( const player_activity &job )
+{
+    return job.id() == ACT_FILL_LIQUID && !job.str_values.empty() && job.str_values.front() == container_pour_tag;
+}
+
+bool realtime::start_liquid_pour( Character &who, const liquid_pour &request )
+{
+    if( who.activity || !who.is_avatar() || !get_creature_tracker().continuous_projection() ||
+        request.requested < 0 || request.requested > request.amount ) {
+        return false;
+    }
+    auto plan = request.map_target ?
+                plan_map_pour( who, get_map(), request.source, *request.map_target ) :
+                plan_liquid_pour( who, request.source, request.destination, request.pocket );
+    if( !plan ) {
+        return false;
+    }
+    plan->requested = request.requested;
+    if( !( *plan == request ) ) {
+        return false;
+    }
+    const int amount = request.requested ? request.requested : plan->amount;
+    player_activity job( ACT_FILL_LIQUID );
+    if( plan->map_target ) {
+        job.coords.push_back( *plan->map_target );
+    } else {
+        job.targets.push_back( plan->destination );
+    }
+    job.targets.push_back( plan->source );
+    if( plan->existing ) {
+        job.targets.push_back( plan->existing );
+    }
+    job.str_values = { plan->map_target ? map_pour_tag : container_pour_tag, plan->liquid_type,
+                       plan->origin_type, plan->destination_type, plan->source_site, plan->destination_site };
+    job.values = { plan->available, plan->stored, amount, plan->pocket };
+    job.moves_left = job.moves_total = liquid_work_moves( *plan->source, amount );
+    who.assign_activity( job );
+    return who.activity.id() == ACT_FILL_LIQUID;
+}
+
+void realtime::debit_poured_liquid( Character &who, item_location &source, const item &portion )
+{
+    source->charges -= portion.charges;
+    if( source.has_parent() ) {
+        auto parent = source.parent_item();
+        if( source->charges == 0 ) {
+            source.remove_item();
+        }
+        parent.on_contents_changed();
+    } else if( source->charges == 0 ) {
+        map &here = get_map();
+        const auto tile = source.pos_bub( here );
+        source.remove_item();
+        finish_drained_liquid_source( here, tile, portion );
+    }
+    who.inv->unsort();
+    who.invalidate_weight_carried_cache();
+}
+
+static void advance_map_pour( player_activity &job, Character &who )
+{
+    if( job.coords.size() != 1 || job.str_values.size() != 6 || job.values.size() != 4 ||
+        job.values[3] != -1 || job.values[1] < 0 || job.values[2] <= 0 ||
+        job.targets.size() != ( job.values[1] ? 2u : 1u ) || job.moves_left <= 0 ) {
+        job.set_to_null();
+        return;
+    }
+    map &here = get_map();
+    auto &source = job.targets.front();
+    const auto plan = realtime::plan_map_pour( who, here, source, job.coords.front() );
+    if( !plan || plan->liquid_type != job.str_values[1] || plan->origin_type != job.str_values[2] ||
+        plan->destination_type != job.str_values[3] || plan->source_site != job.str_values[4] ||
+        plan->destination_site != job.str_values[5] || plan->available != job.values[0] ||
+        plan->stored != job.values[1] || plan->amount < job.values[2] ||
+        ( plan->stored && plan->existing != job.targets[1] ) ) {
+        who.add_msg_if_player( m_info, _( "You can't do that right now." ) );
+        job.set_to_null();
+        return;
+    }
+    const auto tile = here.get_bub( job.coords.front() );
+    item portion = *source;
+    portion.realtime_item_id = 0;
+    portion.charges = std::min( liquid_rate( *source ), job.values[2] );
+    prepare_liquid_temperature( portion, who );
+    const bool first = job.moves_left == job.moves_total;
+    const bool keg = plan->destination_type == "keg";
+    if( keg ) {
+        const int before = portion.charges;
+        if( !iexamine::pour_into_keg( tile, portion, !first || &who != &get_avatar() ) ||
+            portion.charges >= before ) {
+            job.set_to_null();
+            return;
+        }
+        portion.charges = before - portion.charges;
+    } else {
+        // Never overflow into a neighbour, especially the source tile.
+        if( here.add_item_or_charges( tile, portion, false ).is_null() ) {
+            who.add_msg_if_player( m_info, _( "You can't pour there!" ) );
+            job.set_to_null();
+            return;
+        }
+#if defined(TILES) && defined(ENABLE_FP3D)
+        fp3d_compositor::player_water_poured( portion, tile );
+#endif
+        if( first ) {
+            who.add_msg_if_player( _( "You pour %1$s onto the ground." ), portion.tname() );
+        }
+    }
+    realtime::debit_poured_liquid( who, source, portion );
+    job.values[0] -= portion.charges;
+    job.values[2] -= portion.charges;
+    job.moves_left -= 100;
+    if( job.values[2] == 0 || job.moves_left <= 0 ) {
+        job.set_to_null();
+    } else if( keg ) {
+        auto stack = here.i_at( tile );
+        if( stack.size() != 1 ) {
+            job.set_to_null();
+            return;
+        }
+        job.values[1] += portion.charges;
+        job.targets.resize( 1 );
+        job.targets.emplace_back( map_cursor( tile ), &*stack.begin() );
+    }
+}
+
+static void advance_container_pour( player_activity &job, Character &who )
+{
+    const bool legacy = job.values.size() == 3 && job.str_values.size() == 4;
+    if( ( !legacy && ( job.values.size() != 4 || job.str_values.size() != 6 || job.values[3] < 0 ) ) ||
+        job.moves_left <= 0 || job.values[1] < 0 || job.values[2] <= 0 ||
+        job.targets.size() != ( job.values[1] > 0 ? 3u : 2u ) ) {
+        job.set_to_null();
+        return;
+    }
+    auto &dest = job.targets[0];
+    auto &source = job.targets[1];
+    const auto plan = realtime::plan_liquid_pour( who, source, dest, legacy ? -1 : job.values[3] );
+    if( !plan || plan->liquid_type != job.str_values[1] ||
+        plan->origin_type != job.str_values[2] || plan->destination_type != job.str_values[3] ||
+        plan->available != job.values[0] || plan->stored != job.values[1] ||
+        ( plan->stored && plan->existing != job.targets[2] ) || plan->amount < job.values[2] ||
+        ( legacy ? !source.has_parent() || !dest.held_by( who ) :
+          plan->source_site != job.str_values[4] || plan->destination_site != job.str_values[5] ) ) {
+        who.add_msg_if_player( m_info, _( "You can't do that right now." ) );
+        job.set_to_null();
+        return;
+    }
+
+    const int amount = std::min( liquid_rate( *source ), job.values[2] );
+    item portion = *source;
+    portion.realtime_item_id = 0;
+    portion.charges = amount;
+    prepare_liquid_temperature( portion, who );
+    // Use the native pocket insertion rules without allowing best_pocket
+    // to redirect a partial transfer to the next pocket.
+    // Append so restacking preserves the destination stack's identity.
+    if( !dest->get_all_contained_pockets()[plan->pocket]->insert_item( portion, true ).success() ) {
+        job.set_to_null();
+        return;
+    }
+    realtime::debit_poured_liquid( who, source, portion );
+    // Vehicle cursors invalidate mass here. Mounted tanks process their own
+    // contents and must never be registered as active cargo at this mount.
+    dest.on_contents_changed();
+    if( !plan->fixed_tank ) {
+        dest.make_active();
+    }
+    job.values[0] -= amount;
+    job.values[1] += amount;
+    job.values[2] -= amount;
+    job.moves_left -= 100;
+    if( job.values[2] == 0 || job.moves_left <= 0 ) {
+        job.set_to_null();
+        return;
+    }
+    // Reacquire the pocket after native contents callbacks and restacking.
+    if( !dest ) {
+        job.set_to_null();
+        return;
+    }
+    const auto pockets = dest->get_all_contained_pockets();
+    if( static_cast<size_t>( plan->pocket ) >= pockets.size() || pockets[plan->pocket]->size() != 1 ) {
+        job.set_to_null();
+        return;
+    }
+    item_location filled( dest, &pockets[plan->pocket]->front() );
+    job.targets.resize( 2 );
+    job.targets.push_back( filled );
+}
+
 void activity_handlers::fill_liquid_do_turn( player_activity *act, Character *you )
 {
     player_activity &act_ref = *act;
+    const bool live = you->is_avatar() && get_creature_tracker().continuous_projection();
+    if( live && realtime::is_map_pour( act_ref ) ) {
+        advance_map_pour( act_ref, *you );
+        return;
+    }
+    if( live && realtime::is_container_pour( act_ref ) ) {
+        advance_container_pour( act_ref, *you );
+        return;
+    }
+    if( live && !liquid_handler::validate_realtime_transfer( act_ref, *you, get_map() ) ) {
+        you->add_msg_if_player( m_info, _( "You can't do that right now." ) );
+        act_ref.set_to_null();
+        return;
+    }
     try {
         // 1. Gather the source item.
         vehicle *source_veh = nullptr;
@@ -345,12 +942,20 @@ void activity_handlers::fill_liquid_do_turn( player_activity *act, Character *yo
                 if( source_veh == nullptr ) {
                     throw std::runtime_error( "could not find source vehicle for liquid transfer" );
                 }
-                deserialize_from_string( liquid, act_ref.str_values.at( 0 ) );
                 part_num = static_cast<int>( act_ref.values.at( 1 ) );
+                if( live && part_num >= 0 ) {
+                    liquid = source_veh->part( part_num ).get_base().only_item();
+                } else {
+                    deserialize_from_string( liquid, act_ref.str_values.at( 0 ) );
+                }
                 veh_charges = liquid.charges;
                 break;
             case liquid_source_type::INFINITE_MAP:
-                deserialize_from_string( liquid, act_ref.str_values.at( 0 ) );
+                if( live && act_ref.str_values[1] == realtime::measured_map_tag ) {
+                    liquid = here.liquid_from( source_pos );
+                } else {
+                    deserialize_from_string( liquid, act_ref.str_values.at( 0 ) );
+                }
                 liquid.charges = item::INFINITE_CHARGES;
                 break;
             case liquid_source_type::MAP_ITEM:
@@ -373,14 +978,35 @@ void activity_handlers::fill_liquid_do_turn( player_activity *act, Character *yo
                 break;
         }
 
-        static const units::volume volume_per_second = units::from_liter( 4.0F / 6.0F );
-        const int charges_per_second = std::max( 1, liquid.charges_per_volume( volume_per_second ) );
+        const int charges_per_second = liquid_rate( liquid );
+        if( live ) {
+            if( liquid.typeId().str() != act_ref.str_values[2] || !liquid.made_of( phase_id::LIQUID ) ) {
+                act_ref.set_to_null();
+                return;
+            }
+            liquid.charges = act_ref.values[3];
+            veh_charges = liquid.charges;
+            if( act_ref.moves_total <= 0 ) {
+                act_ref.moves_total = realtime::liquid_moves( act_ref, *you, here, liquid );
+                act_ref.moves_left = act_ref.moves_total;
+                if( act_ref.moves_left <= 0 ) {
+                    act_ref.set_to_null();
+                    return;
+                }
+            }
+        }
+        // A transferred portion must not share the source stack's room identity.
+        if( live ) {
+            liquid.realtime_item_id = 0;
+        }
+        const bool measured = live && ( act_ref.str_values[1] == realtime::measured_tank_tag ||
+                                        act_ref.str_values[1] == realtime::measured_map_tag );
+        if( measured ) {
+            liquid.charges = std::min( liquid.charges, act_ref.index );
+        }
         liquid.charges = std::min( charges_per_second, liquid.charges );
         const int original_charges = liquid.charges;
-        if( liquid.has_temperature() && units::to_joule_per_gram( liquid.specific_energy ) < 0 ) {
-            liquid.set_item_temperature( std::max( get_weather().get_temperature( you->pos_bub() ),
-                                                   temperatures::cold ) );
-        }
+        prepare_liquid_temperature( liquid, *you );
 
         // 2. Transfer charges.
         const vehicle *veh = nullptr;
@@ -392,7 +1018,7 @@ void activity_handlers::fill_liquid_do_turn( player_activity *act, Character *yo
                     const vpart_reference vpr( vp->vehicle(), act_ref.values[4] );
                     veh = &vp->vehicle();
                     part = act_ref.values[4];
-                    if( source_veh &&
+                    if( !live && source_veh &&
                         source_veh->fuel_left( here, liquid.typeId(), ( veh ? std::function<bool( const vehicle_part & )> { [&]( const vehicle_part & pa )
                 {
                     return &veh->part( part ) != &pa;
@@ -410,13 +1036,21 @@ void activity_handlers::fill_liquid_do_turn( player_activity *act, Character *yo
             }
             case liquid_target_type::CONTAINER:
                 you->pour_into( act_ref.targets.at( 0 ), liquid, true, true );
+                if( live && original_charges > liquid.charges ) {
+                    act_ref.targets.front().make_active();
+                }
                 break;
             case liquid_target_type::MAP: {
                 const auto target = here.get_bub( act_ref.coords.at( 1 ) );
                 if( iexamine::has_keg( target ) ) {
                     iexamine::pour_into_keg( target, liquid, false );
                 } else {
-                    here.add_item_or_charges( target, liquid );
+                    // Overflow could merge back into the source stack.
+                    item &placed = here.add_item_or_charges( target, liquid, !live );
+                    if( live && placed.is_null() ) {
+                        act_ref.set_to_null();
+                        return;
+                    }
 #if defined(TILES) && defined(ENABLE_FP3D)
                     if( you->is_avatar() ) {
                         fp3d_compositor::player_water_poured( liquid, target );
@@ -437,6 +1071,10 @@ void activity_handlers::fill_liquid_do_turn( player_activity *act, Character *yo
             // Nothing has been transferred, target must be full.
             act_ref.set_to_null();
             return;
+        }
+
+        if( measured ) {
+            act_ref.index -= removed_charges;
         }
 
         // 3. Remove charges from source.
@@ -462,6 +1100,11 @@ void activity_handlers::fill_liquid_do_turn( player_activity *act, Character *yo
                         }
                         act_ref.str_values[0] = serialize( liquid );
                     }
+                } else if( live ) {
+                    const vehicle_part *excluded = veh == source_veh ? &veh->part( part ) : nullptr;
+                    source_veh->drain( here, liquid.typeId(), removed_charges, [excluded]( vehicle_part &tank ) {
+                        return liquid_handler::realtime_source_tank( tank, excluded );
+                    } );
                 } else {
                     source_veh->drain( here, liquid.typeId(), removed_charges,
                                        ( veh ? std::function<bool( vehicle_part & )> { [&]( vehicle_part & pa )
@@ -475,30 +1118,7 @@ void activity_handlers::fill_liquid_do_turn( player_activity *act, Character *yo
                 on_ground->charges -= removed_charges;
                 if( on_ground->charges <= 0 ) {
                     source_stack.erase( on_ground );
-                    if( here.ter( source_pos )->has_examine( iexamine::gaspump ) ) {
-                        add_msg( _( "With a clang and a shudder, the %s pump goes silent." ),
-                                 liquid.type_name( 1 ) );
-                    } else if( const furn_id &f = here.furn( source_pos ); f->has_examine( iexamine::fvat_full ) ) {
-                        add_msg( _( "You squeeze the last drops of %s from the vat." ),
-                                 liquid.type_name( 1 ) );
-                        map_stack items_here = here.i_at( source_pos );
-                        if( items_here.empty() ) {
-                            if( f == furn_f_fvat_wood_full ) {
-                                here.furn_set( source_pos, furn_f_fvat_wood_empty );
-                            } else {
-                                here.furn_set( source_pos, furn_f_fvat_empty );
-                            }
-                        }
-                    } else if( f->has_examine( iexamine::compost_full ) ) {
-                        add_msg( _( "You squeeze the last drops of %s from the tank." ),
-                                 liquid.type_name( 1 ) );
-                        map_stack items_here = here.i_at( source_pos );
-                        if( items_here.empty() ) {
-                            if( f == furn_f_compost_full ) {
-                                here.furn_set( source_pos, furn_f_compost_empty );
-                            }
-                        }
-                    }
+                    realtime::finish_drained_liquid_source( here, source_pos, liquid );
                     act_ref.set_to_null();
                 }
                 break;
@@ -513,6 +1133,13 @@ void activity_handlers::fill_liquid_do_turn( player_activity *act, Character *yo
                 break;
         }
 
+        if( live ) {
+            act_ref.moves_left = std::max( 0, act_ref.moves_left - 100 );
+            if( act_ref.moves_left == 0 || removed_charges >= act_ref.values[3] ||
+                ( measured && act_ref.index == 0 ) ) {
+                act_ref.set_to_null();
+            }
+        }
         if( removed_charges < original_charges ) {
             // Transferred less than the available charges -> target must be full
             act_ref.set_to_null();
@@ -526,12 +1153,41 @@ void activity_handlers::fill_liquid_do_turn( player_activity *act, Character *yo
 }
 
 // Repurposing the activity's index to convey the number of friends participating
-void activity_handlers::generic_game_turn_handler( player_activity *act, Character *you,
-        int morale_bonus, int morale_max_bonus )
+bool activity_handlers::shared_game( const player_activity &act )
 {
-    // Consume battery charges for every minute spent playing
-    if( calendar::once_every( 1_minutes ) ) {
-        if( !act->targets.empty() ) {
+    return act.id() == ACT_GENERIC_GAME && act.get_str_value( 1 ) == "realtime_party";
+}
+
+void activity_handlers::release_game_friends( const player_activity &act )
+{
+    for( npc &person : g->all_npcs() ) {
+        if( shared_game( person.activity ) && person.activity.values == act.values ) {
+            if( person.has_player_activity() ) {
+                person.revert_after_activity();
+            } else {
+                person.cancel_activity();
+            }
+        }
+    }
+}
+
+void activity_handlers::generic_game_turn_handler( player_activity *act, Character *you,
+        int morale_bonus, int morale_max_bonus, int minutes )
+{
+    const bool live = get_creature_tracker().continuous_projection();
+    const bool arcade = live && act->get_str_value( 1 ) == "realtime_arcade";
+    if( ( arcade && !veh_utils::valid_arcade( *act, *you, get_map() ) ) ||
+        ( live && !act->targets.empty() && ( !act->targets.front() || act->targets.front()->is_broken() ) ) ) {
+        act->set_to_null();
+        return;
+    }
+    // Apply the multiplayer bonus independently for each crossed minute.
+    const int base_bonus = morale_bonus;
+    const int base_max = morale_max_bonus;
+    for( int ticks = minutes < 0 ? act->minute_ticks() : minutes; ticks > 0; --ticks ) {
+        morale_bonus = base_bonus;
+        morale_max_bonus = base_max;
+        if( !arcade && !act->targets.empty() && act->get_str_value( 0 ) != "realtime_board_game" ) {
             item &game_item = *act->targets.front();
             int req = game_item.ammo_required();
             bool fail = req > 0 && game_item.ammo_consume( req, tripoint_bub_ms::zero, you ) == 0;
@@ -559,6 +1215,17 @@ void activity_handlers::generic_game_turn_handler( player_activity *act, Charact
 // Repurposing the activity's index to convey the number of friends participating
 void activity_handlers::generic_game_finish( player_activity *act, Character *you )
 {
+    if( shared_game( *act ) && you->is_avatar() ) {
+        for( npc &person : g->all_npcs() ) {
+            if( shared_game( person.activity ) && person.activity.values == act->values ) {
+                const bool restore = person.has_player_activity();
+                generic_game_finish( &person.activity, &person );
+                if( restore ) {
+                    person.revert_after_activity();
+                }
+            }
+        }
+    }
     // Apply small bonus with diminishing returns for playing with friends
     if( act->index > 0 && act->name.find( "with friends" ) != std::string::npos ) {
         float mod = 1.f;
@@ -580,7 +1247,64 @@ void activity_handlers::generic_game_finish( player_activity *act, Character *yo
 
 void activity_handlers::generic_game_do_turn( player_activity *act, Character *you )
 {
-    generic_game_turn_handler( act, you, 4, 60 );
+    if( !shared_game( *act ) ) {
+        generic_game_turn_handler( act, you, 4, 60 );
+        return;
+    }
+    // Only the organizer advances a shared game. Resolve everyone before
+    // consuming any batteries or crediting the current minute.
+    if( !you->is_avatar() ) {
+        return;
+    }
+    const bool board = act->get_str_value( 0 ) == "realtime_board_game";
+    const int minutes = act->minute_ticks();
+    const auto available = [&]( Character &who ) {
+        const auto &job = who.activity;
+        if( who.pos_abs() != job.placement || who.is_dead_state() || who.in_sleep_state() ||
+            !shared_game( job ) || job.values != act->values || job.str_values != act->str_values ||
+            job.index != act->index ) {
+            return false;
+        }
+        if( board && who.is_npc() ) {
+            return job.targets.empty();
+        }
+        if( job.targets.size() != 1 || !job.targets.front() ||
+            !job.targets.front().held_by( who ) || job.targets.front()->is_broken() ) {
+            return false;
+        }
+        const auto &device = *job.targets.front();
+        return board ? device.type->get_use( "PLAY_GAME" ) != nullptr :
+               ( !who.is_underwater() && device.type->get_use( "PORTABLE_GAME" ) &&
+                 device.typeId() == act->targets.front()->typeId() &&
+                 device.ammo_sufficient( &who, std::max( 1, minutes ) ) );
+    };
+    const auto stop = [&]() {
+        release_game_friends( *act );
+        act->set_to_null();
+    };
+    if( act->index < 1 || act->values.size() != static_cast<size_t>( act->index ) + 2 ||
+        act->values[1] != you->getID().get_value() || !available( *you ) ) {
+        stop();
+        return;
+    }
+    std::vector<npc *> friends;
+    for( size_t i = 2; i < act->values.size(); ++i ) {
+        npc *person = g->find_npc( character_id( act->values[i] ) );
+        if( !person || !available( *person ) || !person->is_ally( *you ) ||
+            !realtime::npc_available_for_dialogue( *person ) ||
+            !get_map().inbounds( person->pos_abs() ) || !you->sees( get_map(), *person ) ||
+            !person->can_hear( you->pos_bub(), you->get_shout_volume() ) ||
+            std::find( friends.begin(), friends.end(), person ) != friends.end() ) {
+            stop();
+            return;
+        }
+        friends.push_back( person );
+    }
+    generic_game_turn_handler( act, you, 4, 60, minutes );
+    for( npc *person : friends ) {
+        person->activity.moves_left = act->moves_left;
+        generic_game_turn_handler( &person->activity, person, 4, 60, minutes );
+    }
 }
 
 void activity_handlers::game_do_turn( player_activity *act, Character *you )
@@ -593,7 +1317,7 @@ void activity_handlers::pickaxe_do_turn( player_activity *act, Character * )
     const tripoint_bub_ms &pos = get_map().get_bub( act->placement );
     sfx::play_activity_sound( "tool", "pickaxe", sfx::get_heard_volume( pos ) );
     // each turn is too much
-    if( calendar::once_every( 1_minutes ) ) {
+    if( realtime::tool_sound_due( *act, 1_minutes ) ) {
         //~ Sound of a Pickaxe at work!
         sounds::sound( pos, 30, sounds::sound_t::destructive_activity, _( "CHNK!  CHNK!  CHNK!" ) );
     }
@@ -606,7 +1330,7 @@ void activity_handlers::pickaxe_finish( player_activity *act, Character *you )
     // Invalidate the activity early to prevent a query from mod_pain()
     act->set_to_null();
     if( you->is_avatar() ) {
-        const int helpersize = get_player_character().get_num_crafting_helpers( 3 );
+        const int helpersize = you->get_num_crafting_helpers( 3 );
         if( here.is_bashable( pos ) && here.has_flag( ter_furn_flag::TFLAG_SUPPORTS_ROOF, pos ) &&
             here.ter( pos ) != ter_t_tree ) {
             // Tunneling through solid rock is sweaty, backbreaking work
@@ -639,12 +1363,156 @@ void activity_handlers::pickaxe_finish( player_activity *act, Character *you )
     }
 }
 
+static item_location select_fire_tinder( Character &who )
+{
+    inventory_filter_preset preset( []( const item_location &loc ) {
+        return loc->has_flag( flag_TINDER );
+    } );
+    inventory_pick_selector inv_s( who, preset );
+    inv_s.add_nearby_items( PICKUP_RANGE );
+    inv_s.add_character_items( who );
+    inv_s.set_title( _( "Select tinder to use for lighting a fire" ) );
+    return inv_s.empty() ? item_location() : inv_s.execute();
+}
+
+bool activity_handlers::prepare_realtime_fire( player_activity &act, Character &who )
+{
+    map &here = get_map();
+    const auto tile = here.get_bub( act.placement );
+    const bool remote = &who != &get_player_character();
+    if( !who.is_avatar() || !get_creature_tracker().continuous_projection() ||
+        act.id() != ACT_START_FIRE || act.targets.empty() || !act.targets.front() ||
+        ( act.targets.size() != 1 && ( !remote || act.targets.size() != 2 ) ) ||
+        !here.inbounds( tile ) ) {
+        return false;
+    }
+    const auto furn = here.furn( tile );
+    act.str_values = { "realtime_tool", here.ter( tile ).id().str(), furn.id().str(),
+                       act.targets.front()->typeId().str() };
+    const bool kiln = furn == furn_f_kiln_empty || furn == furn_f_kiln_metal_empty ||
+                      furn == furn_f_kiln_portable_empty;
+    const bool smoker = furn == furn_f_smoking_rack || furn == furn_f_metal_smoking_rack;
+    if( remote && ( kiln || smoker ) ) {
+        // Keep the external tinder after the fixture contents, as in the local picker.
+        const bool external = act.targets.size() == 2;
+        if( external && ( !kiln || !act.targets.front()->has_flag( flag_REQUIRES_TINDER ) ) ) {
+            return false;
+        }
+        const item_location tinder = external ? act.targets.back() : item_location();
+        act.targets.resize( 1 );
+        realtime::bind_processor( act, here, tile );
+        if( external ) {
+            act.targets.push_back( tinder );
+            act.str_values.emplace_back( "kiln_tinder" );
+        }
+        return realtime_fire_progress( act, who ) > 0;
+    }
+    if( remote ) {
+        if( !here.is_flammable( tile ) ) {
+            return false;
+        }
+        if( act.targets.front()->has_flag( flag_REQUIRES_TINDER ) ) {
+            if( act.targets.size() == 1 ) {
+                auto stack = here.i_at( tile );
+                const auto ground = std::find_if( stack.begin(), stack.end(), [&]( const item &obj ) {
+                    return obj.has_flag( flag_TINDER ) && obj.is_owned_by( who, true ) && obj.count() > 0;
+                } );
+                if( ground == stack.end() ) {
+                    return false;
+                }
+                act.targets.emplace_back( map_cursor( tile ), &*ground );
+                act.str_values.emplace_back( "peer_ground" );
+            } else {
+                act.str_values.emplace_back( "peer_tinder" );
+            }
+        } else if( act.targets.size() != 1 ) {
+            return false;
+        }
+        return realtime_fire_progress( act, who ) > 0;
+    }
+    if( kiln || smoker ) {
+        realtime::bind_processor( act, here, tile );
+    }
+    if( act.targets.front()->has_flag( flag_REQUIRES_TINDER ) && !smoker && !here.tinder_at( tile ) ) {
+        item_location tinder = select_fire_tinder( who );
+        if( !tinder ) {
+            who.add_msg_if_player( m_info, _( "This item requires tinder to light." ) );
+            return false;
+        }
+        act.targets.push_back( tinder );
+        if( kiln ) {
+            act.str_values.emplace_back( "kiln_tinder" );
+        }
+    }
+    return realtime_fire_progress( act, who ) > 0;
+}
+
+int activity_handlers::realtime_fire_progress( const player_activity &act, const Character &who )
+{
+    map &here = get_map();
+    const auto tile = here.get_bub( act.placement );
+    const bool batch = act.get_str_value( 4 ) == "processor";
+    if( act.targets.empty() || ( batch ? !realtime::processor_unchanged( act, who, here ) :
+                                 act.targets.size() > 2 ) || !here.inbounds( tile ) ||
+        tile.z() != who.posz() || square_dist( tile, who.pos_bub( here ) ) != 1 ||
+        here.ter( tile ).id().str() != act.get_str_value( 1 ) ||
+        here.furn( tile ).id().str() != act.get_str_value( 2 ) || here.get_field( tile, fd_fire ) ) {
+        return 0;
+    }
+    const auto &tool = act.targets.front();
+    if( !realtime_transfer_reachable( tool, who, PICKUP_RANGE ) || tool->is_broken() ||
+        tool->typeId().str() != act.get_str_value( 3 ) || who.is_underwater() ||
+        !tool->ammo_sufficient( &who ) ) {
+        return 0;
+    }
+    if( who.is_avatar() && &who != &get_player_character() ) {
+        if( !tool.held_by( who ) || ( !batch && !here.is_flammable( tile ) ) ) {
+            return 0;
+        }
+        if( batch ) {
+            if( act.str_values.back() == "kiln_tinder" ) {
+                const auto &fuel = act.targets.back();
+                if( !fuel || !fuel.held_by( who ) || fuel->active || !fuel->empty() ) {
+                    return 0;
+                }
+            }
+        } else if( tool->has_flag( flag_REQUIRES_TINDER ) ) {
+            const bool carried = act.get_str_value( 4 ) == "peer_tinder";
+            const auto &tinder = act.targets.back();
+            if( act.targets.size() != 2 || !realtime_transfer_reachable( tinder, who, 1 ) ||
+                !tinder->has_flag( flag_TINDER ) || tinder->count() <= 0 || tinder == tool ||
+                tinder.eventually_contains( tool ) || tool.eventually_contains( tinder ) ||
+                ( carried ? !tinder.held_by( who ) || !tinder->empty() || tinder->active :
+                  act.get_str_value( 4 ) != "peer_ground" ||
+                  tinder.where() != item_location::type::map || tinder.pos_abs() != act.placement ) ) {
+                return 0;
+            }
+        } else if( act.targets.size() != 1 ) {
+            return 0;
+        }
+    }
+    const auto *use = tool->type->get_use( "firestarter" );
+    const auto *starter = use ? dynamic_cast<const firestarter_actor *>( use->get_actor_ptr() ) : nullptr;
+    if( !starter ) {
+        return 0;
+    }
+    const float light = starter->light_mod( &here, who.pos_bub( here ) );
+    return light < 0.1f ? 0 : static_cast<int>( std::ceil( light * 100 ) );
+}
+
 void activity_handlers::start_fire_finish( player_activity *act, Character *you )
 {
     map &here = get_map();
 
     static const std::string iuse_name_string( "firestarter" );
 
+    const bool remote = you->is_avatar() && get_creature_tracker().continuous_projection() &&
+                        you != &get_player_character();
+    if( you->is_avatar() && get_creature_tracker().continuous_projection() &&
+        ( remote || act->get_str_value( 4 ) == "processor" ) && realtime_fire_progress( *act, *you ) <= 0 ) {
+        act->set_to_null();
+        return;
+    }
     item &it = *act->targets.front();
     item *used_tool = it.get_usable_item( iuse_name_string );
     if( used_tool == nullptr ) {
@@ -662,14 +1530,25 @@ void activity_handlers::start_fire_finish( player_activity *act, Character *you 
         return;
     }
 
-    you->practice( skill_survival, act->index, 5 );
-
     const furn_id &f_id = here.furn( here.get_bub( act->placement ) );
     const bool is_smoking_rack = f_id == furn_f_metal_smoking_rack ||
                                  f_id == furn_f_smoking_rack;
     const bool is_kiln = f_id == furn_f_kiln_empty ||
                          f_id == furn_f_kiln_metal_empty || f_id == furn_f_kiln_portable_empty;
 
+    if( you->is_avatar() && get_creature_tracker().continuous_projection() ) {
+        const auto site = here.get_bub( act->placement );
+        if( ( is_smoking_rack && !iexamine::smoker_prep( *you, site ) ) ||
+            ( is_kiln && !iexamine::kiln_prep( *you, site ) ) ) {
+            act->set_to_null();
+            return;
+        }
+    }
+    const bool batch = you->is_avatar() && get_creature_tracker().continuous_projection() &&
+                       act->get_str_value( 4 ) == "processor";
+    if( !batch && !remote ) {
+        you->practice( skill_survival, act->index, 5 );
+    }
     firestarter_actor::start_type st = firestarter_actor::start_type::FIRE;
 
     if( is_smoking_rack ) {
@@ -678,10 +1557,28 @@ void activity_handlers::start_fire_finish( player_activity *act, Character *you 
         st = firestarter_actor::start_type::KILN;
     }
 
-    it.activation_consume( 1, you->pos_bub(), you );
-
-    firestarter_actor::resolve_firestarter_use( you, &here, here.get_bub( act->placement ),
-            st );
+    const auto tool_pos = you->is_avatar() && get_creature_tracker().continuous_projection() ?
+                          act->targets.front().pos_bub( here ) : you->pos_bub();
+    if( !batch && !remote ) {
+        it.activation_consume( 1, tool_pos, you );
+    }
+    const bool success = firestarter_actor::resolve_firestarter_use( you, &here,
+                         here.get_bub( act->placement ), st );
+    if( success && ( batch || remote ) ) {
+        if( act->str_values.back() == "kiln_tinder" || act->get_str_value( 4 ) == "peer_tinder" ) {
+            auto &tinder = act->targets.back();
+            if( tinder->count() > 1 ) {
+                --tinder->charges;
+                tinder.on_contents_changed();
+            } else {
+                tinder.remove_item();
+            }
+        }
+        it.activation_consume( 1, tool_pos, you );
+        you->practice( skill_survival, act->index, 5 );
+        you->invalidate_crafting_inventory();
+        you->invalidate_weight_carried_cache();
+    }
 
     act->set_to_null();
 }
@@ -690,7 +1587,13 @@ void activity_handlers::start_fire_do_turn( player_activity *act, Character *you
 {
     map &here = get_map();
     tripoint_bub_ms where = here.get_bub( act->placement );
-    if( !here.is_flammable( where ) ) {
+    const bool live = you->is_avatar() && get_creature_tracker().continuous_projection();
+    if( live && ( act->get_str_value( 0 ) != "realtime_tool" ||
+                  realtime_fire_progress( *act, *you ) <= 0 ) ) {
+        you->cancel_activity();
+        return;
+    }
+    if( !( live && act->get_str_value( 4 ) == "processor" ) && !here.is_flammable( where ) ) {
         try_fuel_fire( *act, *you, true );
         if( !here.is_flammable( where ) ) {
             if( here.has_flag_ter( ter_furn_flag::TFLAG_DEEP_WATER, where ) ||
@@ -722,19 +1625,16 @@ void activity_handlers::start_fire_do_turn( player_activity *act, Character *you
     const bool is_smoker = f_id == furn_f_smoking_rack ||
                            f_id == furn_f_metal_smoking_rack;
 
-    if( firestarter.has_flag( flag_REQUIRES_TINDER ) && !is_smoker ) {
+    // Commit a guest's selected tinder only once, after successful ignition.
+    if( firestarter.has_flag( flag_REQUIRES_TINDER ) && !is_smoker &&
+        !( live && ( act->get_str_value( 4 ) == "processor" || you != &get_player_character() ) ) ) {
         if( !here.tinder_at( where ) ) {
-            inventory_filter_preset preset( []( const item_location & loc ) {
-                return loc->has_flag( flag_TINDER );
-            } );
-            inventory_pick_selector inv_s( *you, preset );
-            inv_s.add_nearby_items( PICKUP_RANGE );
-            inv_s.add_character_items( *you );
-
-            inv_s.set_title( _( "Select tinder to use for lighting a fire" ) );
-
-            item_location tinder;
-            if( inv_s.empty() || !( tinder = inv_s.execute() ) ) {
+            item_location tinder = live ? ( act->targets.size() == 2 ? act->targets.back() :
+                                           item_location() ) : select_fire_tinder( *you );
+            if( !tinder || ( live && ( !realtime_transfer_reachable( tinder, *you, PICKUP_RANGE ) ||
+                                       !tinder->has_flag( flag_TINDER ) || tinder->count() <= 0 ||
+                                       tinder == act->targets.front() ||
+                                       tinder.eventually_contains( act->targets.front() ) ) ) ) {
                 you->add_msg_if_player( m_info, _( "This item requires tinder to light." ) );
                 you->cancel_activity();
                 return;
@@ -745,10 +1645,19 @@ void activity_handlers::start_fire_do_turn( player_activity *act, Character *you
             if( count_by_charges ) {
                 tinder->charges--;
                 copy.charges = 1;
+                if( live && tinder->charges > 0 ) {
+                    copy.realtime_item_id = 0;
+                }
             }
             here.add_item_or_charges( where, copy );
             if( !count_by_charges || tinder->charges <= 0 ) {
                 tinder.remove_item();
+            } else if( live ) {
+                tinder.on_contents_changed();
+            }
+            if( live ) {
+                act->targets.resize( 1 );
+                you->invalidate_crafting_inventory();
             }
         }
     }
@@ -786,7 +1695,12 @@ static bool magic_train( player_activity *act, Character *you )
             you->add_msg_player_or_npc( m_good, _( "You learn a little about the spell: %s" ),
                                         _( "<npcname> learns a little about the spell: %s" ), sp_id->name );
         } else {
-            you->magic->learn_spell( act->name, *you );
+            if( act->realtime_lesson() ) {
+                const std::string confirmed = act->get_str_value( 2 );
+                you->magic->learn_spell( &sp_id.obj(), *you, false, &confirmed );
+            } else {
+                you->magic->learn_spell( act->name, *you );
+            }
             // you can decline to learn this spell , as it may lock you out of other magic.
             if( you->magic->knows_spell( sp_id ) ) {
                 you->add_msg_player_or_npc( m_good, _( "You learn %s." ),
@@ -854,6 +1768,11 @@ void activity_handlers::train_finish( player_activity *act, Character *you )
         }
     }
 
+    finish_training_subject( act, you );
+}
+
+void activity_handlers::finish_training_subject( player_activity *act, Character *you )
+{
     const skill_id sk( act->name );
     if( sk.is_valid() ) {
         const Skill &skill = sk.obj();
@@ -900,6 +1819,21 @@ void activity_handlers::train_finish( player_activity *act, Character *you )
 void activity_handlers::vehicle_finish( player_activity *act, Character *you )
 {
     map &here = get_map();
+    if( you->is_avatar() && get_creature_tracker().continuous_projection() ) {
+        // Recheck after the last simulation step. A removal may destroy the
+        // vehicle, and returning to the native workbench would reenter input.
+        you->invalidate_crafting_inventory();
+        const activity_id parent( act->name );
+        const bool completed = veh_interact::complete_vehicle( here, *you );
+        here.invalidate_map_cache( you->posz() );
+        act->set_to_null();
+        // Only a successful operation can schedule another part. A missing
+        // tool or failed removal must not restart the same job forever.
+        if( completed && realtime::vehicle_zone_job( parent ) ) {
+            you->assign_activity( parent );
+        }
+        return;
+    }
     //Grab this now, in case the vehicle gets shifted
     const optional_vpart_position vp = here.veh_at( here.get_bub( tripoint_abs_ms( act->values[0],
                                        act->values[1],
@@ -944,8 +1878,61 @@ void activity_handlers::vehicle_finish( player_activity *act, Character *you )
     }
 }
 
+void activity_handlers::update_realtime_charger( player_activity &act, Character &who, bool advance )
+{
+    const int limit = to_seconds<int>( 1600_minutes );
+    // Both counters are serialized. Only complete work seconds count toward
+    // the next kJ, regardless of calendar phase or the configured day length.
+    if( act.targets.size() != 2 || act.values.size() != 2 ||
+        act.values[0] < 0 || act.values[1] < act.values[0] || act.values[1] >= limit ||
+        !act.targets.front() || !act.targets.front().held_by( who ) ||
+        act.targets.front()->is_broken() || !act.targets.back() ||
+        act.targets.front()->magazine_current() != act.targets.back().get_item() ||
+        !act.targets.back()->has_flag( flag_RECHARGE ) || who.is_underwater() ) {
+        act.set_to_null();
+        who.add_msg_if_player( m_info, _( "You can't do that right now." ) );
+        return;
+    }
+    if( who.get_sleepiness() >= sleepiness_levels::DEAD_TIRED ) {
+        act.moves_left = 0;
+        who.add_msg_if_player( m_info, _( "You're too exhausted to keep cranking." ) );
+        return;
+    }
+    item &charger = *act.targets.front();
+    const int capacity = charger.ammo_capacity( ammo_battery );
+    const float mult = who.exertion_adjusted_move_multiplier( act.exertion_level() );
+    if( mult <= 0.0f ) {
+        act.set_to_null();
+        return;
+    }
+    const int interval = std::max( 1, static_cast<int>( to_seconds<int>( 144_seconds ) / mult ) );
+    int &partial = act.values[0];
+    int &elapsed = act.values[1];
+    if( advance && charger.ammo_remaining() < capacity ) {
+        ++elapsed;
+        if( ++partial >= interval ) {
+            charger.ammo_set( itype_battery, charger.ammo_remaining() + 1 );
+            partial = 0;
+        }
+    }
+    const int missing = capacity - charger.ammo_remaining();
+    if( missing <= 0 ) {
+        who.add_msg_if_player( m_info, _( "You've charged the battery completely." ) );
+        act.moves_left = 0;
+        return;
+    }
+    const int remaining = std::min<int64_t>( limit - elapsed,
+                          static_cast<int64_t>( missing ) * interval - partial );
+    act.moves_left = to_moves<int>( time_duration::from_seconds( remaining ) );
+    act.moves_total = to_moves<int>( time_duration::from_seconds( elapsed + remaining ) );
+}
+
 void activity_handlers::hand_crank_do_turn( player_activity *act, Character *you )
 {
+    if( you->is_avatar() && get_creature_tracker().continuous_projection() ) {
+        update_realtime_charger( *act, *you, true );
+        return;
+    }
     // Hand-crank chargers seem to range from 2 watt (very common easily verified)
     // to 10 watt (suspicious claims from some manufacturers) sustained output.
     // It takes 2.4 minutes to produce 1kj at just slightly under 7 watts (25 kj per hour)
@@ -982,7 +1969,7 @@ void activity_handlers::vibe_do_turn( player_activity *act, Character *you )
         add_msg( m_bad, _( "You have trouble breathing, and stop." ) );
     }
 
-    if( calendar::once_every( 1_minutes ) ) {
+    for( int ticks = act->minute_ticks(); ticks > 0; --ticks ) {
         if( vibrator_item.ammo_remaining( you ) > 0 ) {
             vibrator_item.ammo_consume( 1, you->pos_bub(), you );
             you->add_morale( morale_feeling_good, 3, 40 );
@@ -1006,11 +1993,17 @@ void activity_handlers::vibe_do_turn( player_activity *act, Character *you )
 
 void activity_handlers::start_engines_finish( player_activity *act, Character *you )
 {
-    act->set_to_null();
-    // Find the vehicle by looking for a remote vehicle first, then at
-    // act->relative_placement away from avatar
-    vehicle *veh = g->remoteveh();
     map &here = get_map();
+    const bool live = get_creature_tracker().continuous_projection() && you->is_avatar();
+    const bool program = live && act->get_str_value( 0 ) == "realtime_autopilot";
+    // In a live world a new vehicle may now occupy the engine's old tile.
+    // Never fall through to the legacy lookup for stale or unbound jobs.
+    vehicle *veh = live ? realtime::pending_engine_start( *you, here, *act ) : g->remoteveh();
+    act->set_to_null();
+    if( live && !veh ) {
+        you->add_msg_if_player( m_info, _( "You can't take control of this vehicle right now." ) );
+        return;
+    }
     if( !veh ) {
         const tripoint_bub_ms pos = get_player_character().pos_bub() + act->relative_placement;
         veh = veh_pointer_or_null( here.veh_at( pos ) );
@@ -1024,6 +2017,7 @@ void activity_handlers::start_engines_finish( player_activity *act, Character *y
     int started = 0;
     int non_muscle_started = 0;
     int non_combustion_started = 0;
+    std::vector<int> failed;
     const bool take_control = act->values[0];
 
     for( const int p : veh->engines ) {
@@ -1042,12 +2036,25 @@ void activity_handlers::start_engines_finish( player_activity *act, Character *y
                 } else {
                     non_combustion_started++;
                 }
+            } else if( live ) {
+                failed.push_back( p );
             }
         }
     }
 
+    // Only running engines contribute power and consume fuel. Keep the
+    // selection for a retry if every starter failed.
+    if( started ) {
+        for( int p : failed ) {
+            veh->part( p ).enabled = false;
+        }
+    }
     //Did any engines start?
     veh->engine_on = started;
+    if( program && started && !realtime::program_autopilot( *you->as_avatar(), here, *veh,
+            act->str_values[3] == "patrol" ) ) {
+        you->add_msg_if_player( m_info, _( "You can't take control of this vehicle right now." ) );
+    }
     //init working engine noise
     sfx::do_vehicle_engine_sfx();
 
@@ -1152,7 +2159,8 @@ struct weldrig_hack {
 
     bool init( const player_activity &act ) {
         map &here = get_map();
-        if( act.coords.empty() || act.str_values.size() < 2 ) {
+        if( act.coords.empty() || act.str_values.size() < 2 ||
+            act.get_str_value( 1 ) == "realtime_single_repair" ) {
             return false;
         }
 
@@ -1218,7 +2226,17 @@ struct weldrig_hack {
 
 void activity_handlers::repair_item_finish( player_activity *act, Character *you )
 {
-    ::repair_item_finish( act, you, false );
+    const bool realtime = you->is_avatar() && get_creature_tracker().continuous_projection() &&
+                          act->get_str_value( 1 ) == "realtime_single_repair";
+    if( realtime ) {
+        if( act->targets.size() != 2 || !act->targets[0] || !act->targets[1] ) {
+            act->set_to_null();
+            return;
+        }
+        const bool mend = act->get_str_value( 2 ) == "repeat_mending";
+        act->values = { static_cast<int>( mend ? repeat_type::FULL : repeat_type::ONCE ) };
+    }
+    ::repair_item_finish( act, you, realtime );
 }
 
 void repair_item_finish( player_activity *act, Character *you, bool no_menu )
@@ -1254,6 +2272,12 @@ void repair_item_finish( player_activity *act, Character *you, bool no_menu )
                                      ( use_fun->get_actor_ptr() );
     if( actor == nullptr ) {
         debugmsg( "iuse_actor type descriptor and actual type mismatch" );
+        act->set_to_null();
+        return;
+    }
+
+    if( no_menu && act->get_str_value( 1 ) == "realtime_single_repair" &&
+        !actor->can_use_tool( *you, *used_tool, true ) ) {
         act->set_to_null();
         return;
     }
@@ -1309,6 +2333,12 @@ void repair_item_finish( player_activity *act, Character *you, bool no_menu )
         const bool cannot_continue_repair = attempt == repair_item_actor::AS_CANT || destroyed ||
                                             !fix_location ||
                                             !actor->can_repair_target( *you, *fix_location, !destroyed, true );
+        if( no_menu && act->get_str_value( 2 ) == "repeat_mending" &&
+            ( cannot_continue_repair || attempt == repair_item_actor::AS_FAILURE ||
+              fix_location->damage() <= fix_location->degradation() ) ) {
+            act->set_to_null();
+            return;
+        }
         if( cannot_continue_repair ) {
             // Cannot continue to repair target, select another target.
             // **Warning**: as soon as the item is popped back, it is destroyed and can't be used anymore!
@@ -1495,8 +2525,38 @@ void activity_handlers::heat_item_finish( player_activity *act, Character *you )
     }
 }
 
+bool realtime::valid_mending( Character &who, const player_activity &job )
+{
+    if( job.id() != ACT_MEND_ITEM || job.targets.size() != 1 || job.str_values.size() != 3 ||
+        job.str_values[1] != "realtime_mend" || who.in_sleep_state() || who.is_dead_state() ||
+        who.fine_detail_vision_mod() > 4 || job.moves_total < 0 || job.moves_left > job.moves_total ) {
+        return false;
+    }
+    const item_location &loc = job.targets.front();
+    const fault_id fault( job.name );
+    const fault_fix_id fix( job.str_values.front() );
+    if( !loc || loc->typeId().str() != job.str_values[2] || !fault.is_valid() ||
+        !fix.is_valid() || !fault->get_fixes().count( fix ) || !loc->has_fault( fault ) ||
+        !realtime_transfer_reachable( loc, who ) ||
+        ( !loc.held_by( who ) && loc.pos_abs() != job.placement ) ) {
+        return false;
+    }
+    for( const auto &[skill, level] : fix->skills ) {
+        if( who.get_greater_skill_or_knowledge_level( skill ) < level ) {
+            return false;
+        }
+    }
+    return true;
+}
+
 void activity_handlers::mend_item_finish( player_activity *act, Character *you )
 {
+    const bool live = you->is_avatar() && get_creature_tracker().continuous_projection();
+    if( live && !realtime::valid_mending( *you, *act ) ) {
+        act->set_to_null();
+        you->add_msg_if_player( m_info, _( "You can't do that right now." ) );
+        return;
+    }
     act->set_to_null();
     if( act->targets.size() != 1 ) {
         debugmsg( "invalid arguments to ACT_MEND_ITEM" );
@@ -1523,16 +2583,30 @@ void activity_handlers::mend_item_finish( player_activity *act, Character *you )
     }
     const fault_fix &fix = *fix_id;
     const requirement_data &reqs = fix.get_requirements();
-    const inventory &inv = you->crafting_inventory();
-    if( !reqs.can_make_with_inventory( inv, is_crafting_component ) ) {
-        add_msg( m_info, _( "You are currently unable to mend the %s." ), target.tname() );
-        return;
-    }
-    for( const auto &e : reqs.get_components() ) {
-        you->consume_items( e );
-    }
-    for( const auto &e : reqs.get_tools() ) {
-        you->consume_tools( e );
+    if( live ) {
+        std::vector<item> used;
+        const bool paid = realtime::consume_work_requirements( *you->as_avatar(), reqs, used,
+                          itype_id::NULL_ID(), &target );
+        if( !act->targets.front() || act->targets.front().get_item() != &target ) {
+            you->add_msg_if_player( m_info, _( "You can't do that right now." ) );
+            return;
+        }
+        if( !paid ) {
+            add_msg( m_info, _( "You are currently unable to mend the %s." ), target.tname() );
+            return;
+        }
+    } else {
+        const inventory &inv = you->crafting_inventory();
+        if( !reqs.can_make_with_inventory( inv, is_crafting_component ) ) {
+            add_msg( m_info, _( "You are currently unable to mend the %s." ), target.tname() );
+            return;
+        }
+        for( const auto &e : reqs.get_components() ) {
+            you->consume_items( e );
+        }
+        for( const auto &e : reqs.get_tools() ) {
+            you->consume_tools( e );
+        }
     }
     you->invalidate_crafting_inventory();
 
@@ -1574,6 +2648,27 @@ void activity_handlers::mend_item_finish( player_activity *act, Character *you )
 
 void activity_handlers::toolmod_add_finish( player_activity *act, Character *you )
 {
+    if( you->is_avatar() && get_creature_tracker().continuous_projection() ) {
+        const bool ready = act->moves_left <= 0 && realtime::valid_toolmod( *you, *act );
+        act->set_to_null();
+        if( !ready ) {
+            return;
+        }
+        item &tool = *act->targets[0];
+        item &mod = *act->targets[1];
+        if( !you->has_trait( trait_DEBUG_HS ) && !you->can_use( mod, tool ) ) {
+            return;
+        }
+        const auto result = tool.put_in( mod, pocket_type::MOD );
+        if( !result.success() ) {
+            you->add_msg_if_player( m_info, "%s", result.str() );
+            return;
+        }
+        you->add_msg_if_player( m_good, _( "You successfully attached the %1$s to your %2$s." ),
+                                mod.tname(), tool.tname() );
+        act->targets[1].remove_item();
+        return;
+    }
     act->set_to_null();
     if( act->targets.size() != 2 || !act->targets[0] || !act->targets[1] ) {
         debugmsg( "Incompatible arguments to ACT_TOOLMOD_ADD" );
@@ -1668,7 +2763,9 @@ void activity_handlers::travel_do_turn( player_activity *act, Character *you )
 
 void activity_handlers::armor_layers_do_turn( player_activity *, Character *you )
 {
-    you->cancel_activity();
+    if( !you->is_avatar() || !get_creature_tracker().continuous_projection() ) {
+        you->cancel_activity();
+    }
     you->worn.sort_armor( *you );
 }
 
@@ -1746,7 +2843,14 @@ void activity_handlers::fish_do_turn( player_activity *act, Character *you )
         you->add_msg_if_player( m_good, _( "You feel a tug on your line!" ) );
         rod_fish( you, fishables );
     }
-    if( calendar::once_every( 60_minutes ) ) {
+    // The realtime scheduler calls this once per native work second. A calendar
+    // boundary can be skipped or visited repeatedly while processing a batch.
+    const bool live = get_creature_tracker().continuous_projection() && !act->values.empty() &&
+                      act->get_str_value( 0 ) == "realtime_tool";
+    if( live ? ++act->values[0] >= to_seconds<int>( 1_hours ) : calendar::once_every( 60_minutes ) ) {
+        if( live ) {
+            act->values[0] = 0;
+        }
         you->practice( skill_survival, rng( 1, 3 ) );
     }
 
@@ -1757,6 +2861,12 @@ void activity_handlers::fish_finish( player_activity *act, Character *you )
     act->set_to_null();
     you->add_msg_if_player( m_info, _( "You finish fishing" ) );
     if( !you->backlog.empty() && you->backlog.front().id() == ACT_MULTIPLE_FISH ) {
+        if( you->is_avatar() && get_creature_tracker().continuous_projection() ) {
+            // Fetched rods are normal inventory, not NPC work items. Leave
+            // unrelated pending tasks and their marked items alone.
+            you->backlog.pop_front();
+            return;
+        }
         you->backlog.clear();
         you->assign_activity( ACT_TIDY_UP );
     }
@@ -1872,6 +2982,7 @@ void activity_handlers::operation_do_turn( player_activity *act, Character *you 
     };
     const bionic_id bid( act->str_values[cbm_id] );
     const bool autodoc = act->str_values[is_autodoc] == "true";
+    const bool live = get_creature_tracker().continuous_projection();
     Character &player_character = get_player_character();
     const bool u_see = player_character.sees( here, you->pos_bub( here ) ) &&
                        ( !player_character.has_effect( effect_narcosis ) ||
@@ -1891,8 +3002,14 @@ void activity_handlers::operation_do_turn( player_activity *act, Character *you 
                     you->pos_bub(), 1,
                     ter_furn_flag::TFLAG_AUTODOC );
 
+        // Older activities only identified a nearby machine. New realtime
+        // operations also bind the selected couch and the individual Autodoc.
+        const bool lost_site = live && !act->coords.empty() &&
+                               ( act->coords.size() != 2 || act->coords.front() != you->pos_abs() ||
+                                 std::find( autodocs.begin(), autodocs.end(),
+                                            here.get_bub( act->coords.back() ) ) == autodocs.end() );
         if( !here.has_flag_furn( ter_furn_flag::TFLAG_AUTODOC_COUCH, you->pos_bub() ) ||
-            autodocs.empty() ) {
+            autodocs.empty() || lost_site ) {
             you->remove_effect( effect_under_operation );
             act->set_to_null();
 
@@ -1920,6 +3037,10 @@ void activity_handlers::operation_do_turn( player_activity *act, Character *you 
             } else {
                 you->add_effect( effect_bleed,  1_minutes * difficulty, bodypart_str_id::NULL_ID(), true, 1 );
                 you->apply_damage( nullptr, bodypart_id( "torso" ), 20 * difficulty );
+            }
+            // Do not also apply the midpoint result when the machine failed.
+            if( live ) {
+                return;
             }
         }
     }
@@ -1962,10 +3083,12 @@ void activity_handlers::operation_do_turn( player_activity *act, Character *you 
 
             if( bid.is_valid() ) {
                 const bionic_id upbid = bid->upgraded_bionic;
-                // TODO: Let the user pick bionic to upgrade if multiple candidates exist
-                bionic_uid upbio_uid = 0;
-                if( std::optional<bionic *> bio = you->find_bionic_by_type( upbid ) ) {
-                    upbio_uid = ( *bio )->get_uid();
+                // The realtime scheduler verified the original UID before this step.
+                bionic_uid upbio_uid = live ? act->values[2] : 0;
+                if( !live ) {
+                    if( std::optional<bionic *> bio = you->find_bionic_by_type( upbid ) ) {
+                        upbio_uid = ( *bio )->get_uid();
+                    }
                 }
 
                 you->perform_install( bid, upbio_uid, act->values[0], act->values[1], act->values[3],
@@ -2001,6 +3124,11 @@ void activity_handlers::operation_do_turn( player_activity *act, Character *you 
         }
     }
 
+    // The realtime calendar settles both effects once for the whole tick,
+    // even when the tick is split at the midpoint.
+    if( live ) {
+        return;
+    }
     // Makes sure NPC is still under anesthesia
     if( you->has_effect( effect_narcosis ) ) {
         const time_duration remaining_time = you->get_effect_dur( effect_narcosis );
@@ -2019,26 +3147,27 @@ void activity_handlers::operation_finish( player_activity *act, Character *you )
 {
     map &here = get_map();
     if( act->str_values[3] == "true" ) {
-        if( act->values[1] > 0 ) {
-            add_msg( m_good,
-                     _( "The Autodoc returns to its resting position after successfully performing the operation." ) );
-            const std::list<tripoint_bub_ms> autodocs = here.find_furnitures_with_flag_in_radius(
-                        you->pos_bub(), 1,
-                        ter_furn_flag::TFLAG_AUTODOC );
-            sounds::sound( autodocs.front(), 10, sounds::sound_t::music,
-                           _( "a short upbeat jingle: \"Operation successful\"" ), true,
-                           "Autodoc",
-                           "success" );
-        } else {
-            add_msg( m_bad,
-                     _( "The Autodoc jerks back to its resting position after failing the operation." ) );
-            const std::list<tripoint_bub_ms> autodocs = here.find_furnitures_with_flag_in_radius(
-                        you->pos_bub(), 1,
-                        ter_furn_flag::TFLAG_AUTODOC );
-            sounds::sound( autodocs.front(), 10, sounds::sound_t::music,
-                           _( "a sad beeping noise: \"Operation failed\"" ), true,
-                           "Autodoc",
-                           "failure" );
+        const auto autodocs = here.find_furnitures_with_flag_in_radius(
+                                  you->pos_bub(), 1, ter_furn_flag::TFLAG_AUTODOC );
+        auto source = autodocs.begin();
+        if( get_creature_tracker().continuous_projection() && act->coords.size() == 2 ) {
+            source = std::find( autodocs.begin(), autodocs.end(), here.get_bub( act->coords.back() ) );
+        }
+        // Completion events may have removed the device since the last check.
+        if( source != autodocs.end() ) {
+            if( act->values[1] > 0 ) {
+                add_msg( m_good,
+                         _( "The Autodoc returns to its resting position after successfully performing the operation." ) );
+                sounds::sound( *source, 10, sounds::sound_t::music,
+                               _( "a short upbeat jingle: \"Operation successful\"" ), true,
+                               "Autodoc", "success" );
+            } else {
+                add_msg( m_bad,
+                         _( "The Autodoc jerks back to its resting position after failing the operation." ) );
+                sounds::sound( *source, 10, sounds::sound_t::music,
+                               _( "a sad beeping noise: \"Operation failed\"" ), true,
+                               "Autodoc", "failure" );
+            }
         }
     } else {
         if( act->values[1] > 0 ) {
@@ -2090,7 +3219,18 @@ void activity_handlers::plant_seed_finish( player_activity *act, Character *you 
 void activity_handlers::build_do_turn( player_activity *act, Character *you )
 {
     map &here = get_map();
-    partial_con *pc = here.partial_con_at( here.get_bub( act->placement ) );
+    const auto site = here.get_bub( act->placement );
+    const bool live = you->is_avatar() && get_creature_tracker().continuous_projection();
+    partial_con *pc = here.inbounds( site ) ? here.partial_con_at( site ) : nullptr;
+    if( live && !realtime_build_valid( *you, *act ) ) {
+        add_msg( m_info, _( "You can't build that!" ) );
+        you->cancel_activity();
+        return;
+    }
+    if( live && you->get_moves() <= 0 ) {
+        // Refueling a nearby fire may have spent this interval's entire budget.
+        return;
+    }
     // Maybe the player and the NPC are working on the same construction at the same time
     if( !pc ) {
         if( you->is_npc() ) {
@@ -2131,7 +3271,10 @@ void activity_handlers::build_do_turn( player_activity *act, Character *you )
     const double current_progress = old_counter * base_total_moves / 10000000.0 +
                                     delta_progress;
     you->set_moves( 0 );
-    pc->id->do_turn_special( here.get_bub( act->placement ), *you );
+    pc->id->do_turn_special( site, *you );
+    if( live && ( act->id() != ACT_BUILD || here.partial_con_at( site ) != pc ) ) {
+        return;
+    }
     // Current progress as a percent of base_total_moves to 2 decimal places
     pc->counter = std::round( current_progress / base_total_moves * 10000000.0 );
     pc->counter = std::min( pc->counter, 10000000 );
@@ -2242,7 +3385,7 @@ void activity_handlers::jackhammer_do_turn( player_activity *act, Character * )
     map &here = get_map();
     sfx::play_activity_sound( "tool", "jackhammer",
                               sfx::get_heard_volume( here.get_bub( act->placement ) ) );
-    if( calendar::once_every( 1_minutes ) ) {
+    if( realtime::tool_sound_due( *act, 1_minutes ) ) {
         sounds::sound( here.get_bub( act->placement ), 15, sounds::sound_t::destructive_activity,
                        //~ Sound of a jackhammer at work!
                        _( "TATATATATATATAT!" ) );
@@ -2386,8 +3529,22 @@ void activity_handlers::fertilize_plot_do_turn( player_activity *act, Character 
                                 _( "You fertilized every plot you could." ) );
 }
 
+static bool lost_realtime_robot( player_activity &act, Character &who )
+{
+    if( !who.is_avatar() || !get_creature_tracker().continuous_projection() ||
+        realtime::valid_robot_control( act, who, get_creature_tracker() ) ) {
+        return false;
+    }
+    act.set_to_null();
+    who.add_msg_if_player( _( "Target lost.  IFF override failed." ) );
+    return true;
+}
+
 void activity_handlers::robot_control_do_turn( player_activity *act, Character *you )
 {
+    if( lost_realtime_robot( *act, *you ) ) {
+        return;
+    }
     if( act->monsters.empty() ) {
         debugmsg( "No monster assigned in ACT_ROBOT_CONTROL" );
         act->set_to_null();
@@ -2406,6 +3563,9 @@ void activity_handlers::robot_control_do_turn( player_activity *act, Character *
 
 void activity_handlers::robot_control_finish( player_activity *act, Character *you )
 {
+    if( lost_realtime_robot( *act, *you ) ) {
+        return;
+    }
     act->set_to_null();
 
     if( act->monsters.empty() ) {
@@ -2476,24 +3636,8 @@ void activity_handlers::pull_creature_finish( player_activity *act, Character *y
     act->set_to_null();
 }
 
-void activity_handlers::tree_communion_do_turn( player_activity *act, Character *you )
+static void reveal_tree_communion( player_activity *act, Character *you )
 {
-    // There's an initial rooting process.
-    if( act->values.front() > 0 ) {
-        act->values.front() -= 1;
-        if( act->values.front() == 0 ) {
-            if( you->has_trait( trait_id( trait_SPIRITUAL ) ) ) {
-                you->add_msg_if_player( m_good, _( "The ancient tree spirits answer your call." ) );
-            } else {
-                you->add_msg_if_player( m_good, _( "Your communion with the trees has begun." ) );
-            }
-        }
-        return;
-    }
-    // Information is received every minute.
-    if( !calendar::once_every( 1_minutes ) ) {
-        return;
-    }
     // Breadth-first search forest tiles until one reveals new overmap tiles.
     std::queue<tripoint_abs_omt> q;
     std::unordered_set<tripoint_abs_omt> seen;
@@ -2504,9 +3648,33 @@ void activity_handlers::tree_communion_do_turn( player_activity *act, Character 
         // FIXME: this is terrible and should be a property instead of a name check...
         return ter.obj().is_wooded() || ter.obj().get_name( om_vision_level::full ) == _( "field" );
     };
+    const bool remote = you->is_avatar() && you != &get_avatar();
+    const auto memory = realtime::scoped_survey::for_actor( *you );
+    if( remote && ( !memory.known || !memory.dirty ) ) {
+        act->set_to_null();
+        return;
+    }
+    const auto reveal = [&]( const tripoint_abs_omt &center ) {
+        if( !remote ) {
+            return overmap_buffer.reveal( center, 3, filter );
+        }
+        bool changed = false;
+        for( const auto &p : points_in_radius( center, 3 ) ) {
+            if( ( trigdist && trig_dist( center.raw(), p.raw() ) > 3 ) || memory.known->count( p ) ||
+                !filter( overmap_buffer.ter( p ) ) ) {
+                continue;
+            }
+            memory.known->insert( p );
+            changed = true;
+        }
+        if( changed ) {
+            *memory.dirty = true;
+        }
+        return changed;
+    };
     while( !q.empty() ) {
         tripoint_abs_omt tpt = q.front();
-        if( overmap_buffer.reveal( tpt, 3, filter ) ) {
+        if( reveal( tpt ) ) {
             if( you->has_trait( trait_SPIRITUAL ) ) {
                 you->add_morale( morale_tree_communion, 2, 30, 8_hours, 6_hours );
             } else {
@@ -2547,24 +3715,723 @@ void activity_handlers::tree_communion_do_turn( player_activity *act, Character 
     act->set_to_null();
 }
 
+void activity_handlers::tree_communion_do_turn( player_activity *act, Character *you )
+{
+    const bool live = you->is_avatar() && get_creature_tracker().continuous_projection();
+    if( act->values.empty() || ( live && act->values.size() != 2 ) ) {
+        act->set_to_null();
+        return;
+    }
+    if( act->values.front() > 0 ) {
+        if( live ) {
+            const int elapsed = ( act->moves_total - act->moves_left ) / to_moves<int>( 1_turns );
+            act->values.front() = std::max( 0, act->values[1] - elapsed );
+        } else {
+            act->values.front() -= 1;
+        }
+        if( act->values.front() == 0 ) {
+            if( you->has_trait( trait_id( trait_SPIRITUAL ) ) ) {
+                you->add_msg_if_player( m_good, _( "The ancient tree spirits answer your call." ) );
+            } else {
+                you->add_msg_if_player( m_good, _( "Your communion with the trees has begun." ) );
+            }
+        }
+        if( !live || act->values.front() > 0 ) {
+            return;
+        }
+    }
+    // The classic fallback uses the global calendar minute. Live updates can
+    // span several calendar seconds, including the end of the startup delay.
+    const int reports = act->minute_ticks();
+    for( int n = 0; n < reports && !act->is_null(); ++n ) {
+        reveal_tree_communion( act, you );
+    }
+}
+
+static bool needs_spell_payment( const spell &sp )
+{
+    return sp.energy_source() == magic_energy_type::hp ||
+           ( sp.has_components() && ( !sp.components().get_components().empty() ||
+                                      !sp.components().get_tools().empty() ) );
+}
+
+static bool supported_peer_spell( const spell &sp )
+{
+    return !sp.has_flag( spell_flag::RANDOM_TARGET ) && sp.id()->additional_spells.empty() &&
+           sp.get_failure_eoc_ids().empty();
+}
+
+bool realtime::peer_support_spell( const spell &sp )
+{
+    const auto &effect = sp.id()->effect_name;
+    return effect == "recover_energy" || effect == "morale" || effect == "remove_effect";
+}
+
+static bool deterministic_spell_area( const spell &sp )
+{
+    return supported_peer_spell( sp ) && !sp.has_flag( spell_flag::RANDOM_AOE ) &&
+           !sp.has_flag( spell_flag::SWAP_POS );
+}
+
+bool realtime::peer_ground_spell( const spell &sp )
+{
+    if( !sp.is_valid_target( spell_target::ground ) || !deterministic_spell_area( sp ) ) {
+        return false;
+    }
+    const auto &effect = sp.id()->effect_name;
+    return effect == "attack" || effect == "morale" || effect == "remove_effect" ||
+           ( effect == "summon" && sp.shape() == spell_shape::blast &&
+             !sp.has_flag( spell_flag::SPAWN_GROUP ) && mtype_id( sp.effect_data() ).is_valid() );
+}
+
+bool realtime::peer_aimed_spell( const spell &sp )
+{
+    return peer_ground_spell( sp ) ||
+           ( ( sp.is_valid_target( spell_target::hostile ) || sp.is_valid_target( spell_target::ally ) ) &&
+             ( peer_support_spell( sp ) || sp.id()->effect_name == "attack" ) &&
+             deterministic_spell_area( sp ) );
+}
+
+static std::string spell_ground_key( const map &here, const tripoint_bub_ms &tile )
+{
+    return "ground:" + here.ter( tile ).id().str() + "/" + here.furn( tile ).id().str();
+}
+
+// Only enumerate the native footprint when accepting or committing a cast.
+// During the countdown the centre and the original occupant are still checked each step.
+static bool peer_spell_area_valid( Character &who, const spell &sp, const tripoint_bub_ms &tile )
+{
+    if( sp.id()->effect_name == "recover_energy" ) {
+        return true; // Native recovery affects the selected character only.
+    }
+    map &here = get_map();
+    const bool summon = sp.id()->effect_name == "summon";
+    const auto area = calculate_spell_effect_area( sp, tile, who );
+    if( area.empty() || !area.count( tile ) ) {
+        return false;
+    }
+    if( summon ) {
+        // Match the native placement check without spawning an entity before payment.
+        if( area.size() != 1 || here.veh_at( tile ) ) {
+            return false;
+        }
+        const monster candidate{ mtype_id( sp.effect_data() ) };
+        return candidate.will_move_to( tile ) && candidate.know_danger_at( tile );
+    }
+    for( const auto &p : area ) {
+        if( !here.inbounds( p ) || p.z() != tile.z() ) {
+            return false;
+        }
+        const auto *body = get_creature_tracker().creature_at<Character>( p );
+        if( body && body != &who && body->is_avatar() &&
+            ( !realtime::peer_support_spell( sp ) || !sp.is_valid_target( spell_target::ally ) ) ) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// The third field is assigned by the simulation, never read from a client activity.
+// A newcomer on the original tile must not inherit the cast.
+static bool aimed_target_valid( Character &who, const player_activity &job, const spell &sp )
+{
+    if( job.coords.size() != 1 || job.coords.front().z() != who.posz() || who.is_blind() ||
+        ( realtime::guest_at( who.pos_abs() ) != &who &&
+          ( &get_avatar() != &who || !realtime::guest_at( job.coords.front() ) ) ) ||
+        !realtime::peer_aimed_spell( sp ) ) {
+        return false;
+    }
+    auto &here = get_map();
+    const auto tile = here.get_bub( job.coords.front() );
+    if( !here.inbounds( tile ) || !sp.is_target_in_range( who, tile ) ||
+        !realtime::sees_tile( who, here, tile ) ) {
+        return false;
+    }
+    const auto *other = get_creature_tracker().creature_at( tile );
+    const bool check_area = job.moves_left == job.moves_total || job.moves_left == 0;
+    if( !other ) {
+        return realtime::peer_ground_spell( sp ) && !here.veh_at( tile ) &&
+               job.str_values[2] == spell_ground_key( here, tile ) &&
+               sp.is_valid_target( who, tile ) && ( !check_area || peer_spell_area_valid( who, sp, tile ) );
+    }
+    if( other == &who || other->is_dead_state() || other->is_hallucination() ||
+        !other->realtime_entity_id() || job.str_values[2] != std::to_string( other->realtime_entity_id() ) ||
+        !who.sees( here, *other ) || !sp.is_valid_target( who, tile ) ) {
+        return false;
+    }
+    if( other->is_avatar() && ( !sp.is_valid_target( spell_target::ally ) ||
+                                !realtime::peer_support_spell( sp ) ) ) {
+        return false;
+    }
+    if( ( sp.id()->effect_name == "recover_energy" || sp.id()->effect_name == "morale" ) &&
+        !other->is_avatar() && !other->is_npc() ) {
+        return false;
+    }
+    return !check_area || peer_spell_area_valid( who, sp, tile );
+}
+
+bool realtime::valid_spell_cast( Character &who, const player_activity &job )
+{
+    if( !who.is_avatar() || who.is_dead_state() || who.in_sleep_state() ||
+        job.id() != ACT_SPELLCASTING || job.placement != who.pos_abs() ||
+        job.moves_left < 0 || job.moves_left > job.moves_total || job.coords.size() > 1 ||
+        job.values.size() != 3 || job.values[0] < -1 || job.values[1] < 0 || job.values[1] > 1 ||
+        job.values[2] < 0 || job.values[2] > 1 ||
+        ( job.str_values.size() != 2 && job.str_values.size() != 3 ) ||
+        job.str_values.front() != "realtime_cast" || job.targets.size() > 1 ) {
+        return false;
+    }
+    const spell_id id( job.name );
+    if( id.is_null() || !id.is_valid() ) {
+        return false;
+    }
+    if( job.str_values.size() == 3 ) {
+        return job.targets.empty() && job.str_values[1].empty() && job.values[0] == -1 &&
+               job.values[1] == 0 && job.values[2] == 1 && who.magic->knows_spell( id ) &&
+               aimed_target_valid( who, job, who.magic->get_spell( id ) );
+    }
+    if( job.targets.empty() ) {
+        return job.str_values[1].empty() && job.values[1] == 0 && job.values[2] == 1 &&
+               ( job.values[0] >= 0 || who.magic->knows_spell( id ) );
+    }
+    const auto &source = job.targets.front();
+    if( job.values[0] < 0 || !source || !source.held_by( who ) || source->is_broken() ||
+        source->typeId().str() != job.str_values[1] || !source->is_owned_by( who, true ) ) {
+        return false;
+    }
+    const auto *use = source->type->get_use( "cast_spell" );
+    const auto *method = use ? dynamic_cast<const cast_spell_actor *>( use->get_actor_ptr() ) : nullptr;
+    return method && method->item_spell == id && method->spell_level == job.values[0] &&
+           method->no_fail == job.values[1] && source->has_flag( flag_USE_PLAYER_ENERGY ) == job.values[2] &&
+           ( !method->need_worn || who.is_worn( *source ) ) &&
+           ( !method->need_wielding || who.is_wielding( *source ) ) &&
+           ( job.values[2] || source->ammo_sufficient( &who, "cast_spell" ) );
+}
+
+bool realtime::start_spell_cast( Character &who, player_activity job )
+{
+    if( who.activity || !get_creature_tracker().continuous_projection() || modal_input_interrupted() ) {
+        return false;
+    }
+    job.placement = who.pos_abs();
+    job.str_values = { "realtime_cast", job.targets.empty() || !job.targets.front() ?
+                       std::string() : job.targets.front()->typeId().str() };
+    if( job.coords.size() == 1 && job.coords.front() != job.placement &&
+        ( guest_at( job.placement ) == &who || guest_at( job.coords.front() ) ) ) {
+        const auto *target = get_creature_tracker().creature_at( job.coords.front() );
+        if( target ) {
+            job.str_values.push_back( std::to_string( target->realtime_entity_id() ) );
+        } else {
+            const auto &here = get_map();
+            if( !here.inbounds( job.coords.front() ) ) {
+                return false;
+            }
+            job.str_values.push_back( spell_ground_key( here, here.get_bub( job.coords.front() ) ) );
+        }
+    }
+    if( !valid_spell_cast( who, job ) ) {
+        who.add_msg_if_player( m_info, _( "You cannot cast spells at this moment." ) );
+        return false;
+    }
+    who.assign_activity( job );
+    return true;
+}
+
+bool realtime::peer_self_spell( const spell &sp )
+{
+    return sp.is_valid_target( spell_target::self ) && supported_peer_spell( sp ) &&
+           ( peer_support_spell( sp ) || sp.id()->effect_name == "pain_split" );
+}
+
+bool realtime::valid_peer_cast( Character &who, const player_activity &job )
+{
+    if( !valid_spell_cast( who, job ) || !job.targets.empty() || job.values.front() != -1 ||
+        job.coords.size() != 1 || who.in_vehicle ||
+        who.is_mounted() || who.is_underwater() || who.is_hauling() ) {
+        return false;
+    }
+    const spell &sp = who.magic->get_spell( spell_id( job.name ) );
+    return sp.can_cast( who ) && who.magic->has_enough_energy( who, sp ) &&
+           ( job.str_values.size() == 3 ||
+             ( job.coords.front() == who.pos_abs() && peer_self_spell( sp ) &&
+               sp.is_valid_target( who, who.pos_bub() ) ) );
+}
+
+bool realtime::spell_cast_ready( const player_activity &job )
+{
+    return job.id() == ACT_SPELLCASTING && job.moves_left == 0;
+}
+
+namespace
+{
+struct peer_payment {
+    std::optional<bodypart_id> part;
+    int cost = 0;
+    int failure_cost = 0;
+    std::vector<size_t> items;
+    std::vector<size_t> tools;
+};
+} // namespace
+
+static void resolve_spell_cast( player_activity *act, Character *you, const peer_payment *paid );
+
+static void finish_live_cast( Character &who, const peer_payment *paid )
+{
+    using namespace realtime;
+    if( !spell_cast_ready( who.activity ) || !get_creature_tracker().continuous_projection() ) {
+        return;
+    }
+    if( !valid_spell_cast( who, who.activity ) || modal_input_interrupted() ) {
+        who.cancel_activity();
+        return;
+    }
+    // Even while the host has a live menu open, a remote cast must wait
+    // for the owning peer to reply. A reply is never saved on the activity.
+    if( !paid && guest_at( who.pos_abs() ) == &who &&
+        ( who.activity.values.front() != -1 ||
+          needs_spell_payment( who.magic->get_spell( spell_id( who.activity.name ) ) ) ) ) {
+        return;
+    }
+    if( !paid && !live_menu_active() ) {
+        // A headless caller may resolve an automatic or preselected target.
+        // Never launch a target, component or body-part picker on that path.
+        const player_activity &pending = who.activity;
+        const spell_id id( pending.name );
+        spell preview = pending.values[0] == -1 ? who.magic->get_spell( id ) : spell( id );
+        if( pending.values[0] != -1 ) {
+            preview.set_level( who, pending.values[0] );
+        }
+        if( ( preview.has_components() && guest_at( who.pos_abs() ) != &who ) ||
+            ( pending.values[2] && preview.energy_source() == magic_energy_type::hp ) ||
+            ( pending.coords.empty() && preview.range( who ) > 0 &&
+              !preview.is_valid_target( spell_target::none ) && !preview.has_flag( spell_flag::RANDOM_TARGET ) ) ) {
+            return;
+        }
+    }
+    // Claim exactly once, before a nested input loop can advance another tick.
+    player_activity job = std::exchange( who.activity, player_activity() );
+    {
+        scoped_menu_target guard( [&] {
+            // Scripted effects can start their own activity after the commitment.
+            return job.is_null() || ( !who.activity && valid_spell_cast( who, job ) );
+        } );
+        resolve_spell_cast( &job, &who, paid );
+    }
+    // This detached activity bypasses player_activity::do_turn. A failed roll
+    // is a completed attempt, while backing out of a picker is a cancellation.
+    if( job.is_null() ) {
+        get_event_bus().send<event_type::character_finished_activity>( who.getID(), ACT_SPELLCASTING, false );
+    } else {
+        job.canceled( who );
+    }
+}
+
+void realtime::finish_spell_cast( Character &who )
+{
+    finish_live_cast( who, nullptr );
+}
+
+namespace
+{
+// The regular live crafting selectors reject ambiguous choices inside a tick.
+// Here the player can choose alternatives before any materials are spent.
+template<typename Comp, typename Select>
+std::optional<Comp> choose_spell_material( const std::vector<Comp> &alternatives, Select select )
+{
+    std::vector<Comp> options;
+    uilist menu;
+    for( const auto &entry : alternatives ) {
+        const auto choice = select( entry );
+        if( choice.use_from != usage_from::cancel ) {
+            menu.addentry( static_cast<int>( options.size() ), true, MENU_AUTOASSIGN, choice.nname() );
+            options.push_back( entry );
+        }
+    }
+    if( options.empty() ) {
+        return std::nullopt;
+    }
+    if( options.size() == 1 ) {
+        return options.front();
+    }
+    menu.query();
+    if( realtime::modal_input_interrupted() || menu.ret < 0 ||
+        static_cast<size_t>( menu.ret ) >= options.size() ) {
+        return std::nullopt;
+    }
+    return options[menu.ret];
+}
+
+static comp_selection<item_comp> spell_material( Character &who, const item_comp &entry )
+{
+    inventory nearby;
+    nearby.form_from_map( who.pos_bub(), 0, &who, true, false );
+    return who.select_item_component( { entry }, 1, nearby, true );
+}
+
+static comp_selection<tool_comp> spell_material( Character &who, const tool_comp &entry )
+{
+    inventory nearby;
+    nearby.form_from_map( who.pos_bub(), 0, &who, true, false );
+    auto choice = who.select_tool_component( { entry }, 1, nearby, true );
+    if( choice.use_from == usage_from::cancel ) {
+        // A second copy on the floor may make the same tool ambiguous.
+        inventory empty;
+        choice = who.select_tool_component( { entry }, 1, empty, true );
+    }
+    return choice;
+}
+
+struct cast_payment {
+    std::vector<comp_selection<item_comp>> items;
+    std::vector<comp_selection<tool_comp>> tools;
+    std::optional<bodypart_id> part;
+    int energy = 0;
+    int failure_cost = 0;
+
+    bool prepare( Character &who, const spell &casting, bool pay_energy, const peer_payment *paid ) {
+        if( pay_energy && casting.energy_source() == magic_energy_type::hp ) {
+            energy = casting.energy_cost( who );
+            part = paid ? paid->part : realtime::choose_blood_source( who, energy );
+            if( !part ) {
+                return false;
+            }
+        }
+        if( !casting.has_components() ) {
+            return true;
+        }
+        const auto &needs = casting.components();
+        requirement_data::alter_item_comp_vector chosen_items;
+        requirement_data::alter_tool_comp_vector chosen_tools;
+        const auto choose_item = [&]( const item_comp &entry ) {
+            return spell_material( who, entry );
+        };
+        const auto choose_tool = [&]( const tool_comp &entry ) {
+            return spell_material( who, entry );
+        };
+        if( paid && ( paid->items.size() != needs.get_components().size() ||
+                      paid->tools.size() != needs.get_tools().size() ) ) {
+            return false;
+        }
+        for( const auto &group : needs.get_components() ) {
+            if( paid ) {
+                const auto selected = paid->items[chosen_items.size()];
+                if( selected >= group.size() ) {
+                    return false;
+                }
+                chosen_items.push_back( { group[selected] } );
+            } else {
+                const auto choice = choose_spell_material( group, choose_item );
+                if( !choice ) {
+                    return false;
+                }
+                chosen_items.push_back( { *choice } );
+            }
+        }
+        for( const auto &group : needs.get_tools() ) {
+            if( paid ) {
+                const auto selected = paid->tools[chosen_tools.size()];
+                if( selected >= group.size() ) {
+                    return false;
+                }
+                chosen_tools.push_back( { group[selected] } );
+            } else {
+                const auto choice = choose_spell_material( group, choose_tool );
+                if( !choice ) {
+                    return false;
+                }
+                chosen_tools.push_back( { *choice } );
+            }
+        }
+        // Rebuild the selected recipe after the last live prompt. Items may
+        // have disappeared while another component was being selected.
+        who.invalidate_crafting_inventory();
+        const requirement_data chosen( chosen_tools, needs.get_qualities(), chosen_items );
+        if( !chosen.can_make_with_inventory( who.crafting_inventory( who.pos_bub(), 0, false ),
+                                            return_true<item> ) ) {
+            return false;
+        }
+        for( const auto &group : chosen_items ) {
+            items.push_back( choose_item( group.front() ) );
+            if( items.back().use_from == usage_from::cancel ) {
+                return false;
+            }
+        }
+        for( const auto &group : chosen_tools ) {
+            tools.push_back( choose_tool( group.front() ) );
+            if( tools.back().use_from == usage_from::cancel ) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    void pay( Character &who, const spell &casting, bool success ) const {
+        if( !part ) {
+            casting.consume_spell_cost( who, success );
+            return;
+        }
+        const int cost = success ? energy : failure_cost;
+        who.mod_part_hp_cur( *part, -cost );
+        who.mod_pain( std::max( 1, cost / 3 ) );
+    }
+};
+} // namespace
+
+// Only the owner can see the choices. Retain the actual sources on the
+// server so an identical replacement cannot pay for a stale menu.
+std::shared_ptr<const realtime::spell_offer> realtime::offer_spell_payment( Character &who )
+{
+    const scoped_crafter crafter( who );
+    const auto &job = who.activity;
+    if( !spell_cast_ready( job ) || !job.realtime_work_id || guest_at( who.pos_abs() ) != &who ||
+        !valid_peer_cast( who, job ) ) {
+        return {};
+    }
+    const auto &sp = who.magic->get_spell( spell_id( job.name ) );
+    if( !needs_spell_payment( sp ) ) {
+        return {};
+    }
+    auto offer = std::make_shared<spell_offer>();
+    offer->assignment = job.realtime_work_id;
+    offer->owner = who.realtime_entity_id();
+    offer->name = job.name;
+    if( sp.energy_source() == magic_energy_type::hp ) {
+        const int cost = sp.energy_cost( who );
+        const int failure = static_cast<int>( cost * sp.get_failure_cost_percent( who ) );
+        spell_group parts{ "hp", {} };
+        for( const auto &bp : who.get_all_body_parts( get_body_part_flags::only_main ) ) {
+            const int current = who.get_part_hp_cur( bp );
+            if( cost >= 0 && failure >= 0 && current > std::max( cost, failure ) ) {
+                parts.options.push_back( { bp.id().str(), cost, failure, current, 0, {} } );
+            }
+        }
+        offer->groups.push_back( std::move( parts ) );
+    }
+    if( sp.has_components() ) {
+        const auto &needs = sp.components();
+        auto locations = who.all_items_loc();
+        for( item &obj : get_map().i_at( who.pos_bub() ) ) {
+            locations.emplace_back( map_cursor( who.pos_bub() ), &obj );
+        }
+        const auto append = [&]( const auto &groups, bool tool ) {
+            for( const auto &group : groups ) {
+                spell_group alternatives{ tool ? "tool" : "item", {} };
+                for( size_t i = 0; i < group.size(); ++i ) {
+                    const auto &entry = group[i];
+                    const auto use = spell_material( who, entry ).use_from;
+                    if( use == usage_from::cancel || entry.type.str().size() > 128 ) {
+                        continue;
+                    }
+                    spell_option row{ entry.type.str(), entry.count, static_cast<int>( use ), 0, i, {} };
+                    std::int64_t available = 0;
+                    for( item_location loc : locations ) {
+                        if( !loc || loc->typeId() != entry.type ||
+                            ( use == usage_from::player && !loc.held_by( who ) ) ||
+                            ( use == usage_from::map && loc.held_by( who ) ) ) {
+                            continue;
+                        }
+                        if( !realtime_transfer_reachable( loc, who, 0 ) ||
+                            ( tool && ( loc->is_broken() || loc->has_link_data() ||
+                                        loc->has_flag( flag_USE_UPS ) || loc->has_flag( flag_USES_BIONIC_POWER ) ) ) ) {
+                            row.sources.clear();
+                            break;
+                        }
+                        row.sources.push_back( loc );
+                        if( tool && entry.count > 0 ) {
+                            available += loc->ammo_remaining( &who );
+                            if( item *battery = loc->magazine_current() ) {
+                                row.sources.emplace_back( loc, battery );
+                            }
+                        } else {
+                            available += tool ? 1 : loc->count();
+                        }
+                    }
+                    const auto amount = static_cast<std::int64_t>( entry.count );
+                    const auto required = tool ? ( amount > 0 ? amount *
+                                                  item::find_type( entry.type )->charge_factor() : 1 ) : std::abs( amount );
+                    if( !row.sources.empty() && available >= required ) {
+                        alternatives.options.push_back( std::move( row ) );
+                    }
+                }
+                offer->groups.push_back( std::move( alternatives ) );
+            }
+        };
+        append( needs.get_components(), false );
+        append( needs.get_tools(), true );
+    }
+    size_t total = 0;
+    for( const auto &group : offer->groups ) {
+        total += group.options.size();
+        if( group.options.empty() || group.options.size() > 64 || total > 96 ||
+            offer->groups.size() > 16 ) {
+            // Publish an empty selection so the client can dismiss the job.
+            offer->groups.clear();
+            break;
+        }
+    }
+    return offer;
+}
+
+bool realtime::answer_spell_payment( Character &who, const spell_offer &offer,
+                                     const std::vector<int> &answers )
+{
+    if( !offer.assignment || offer.assignment != who.activity.realtime_work_id ||
+        offer.owner != who.realtime_entity_id() || offer.name != who.activity.name ||
+        !spell_cast_ready( who.activity ) || guest_at( who.pos_abs() ) != &who ) {
+        return false;
+    }
+    if( answers.empty() ) {
+        who.cancel_activity();
+        return true;
+    }
+    if( answers.size() != offer.groups.size() ) {
+        return false;
+    }
+    const scoped_crafter crafter( who );
+    who.invalidate_crafting_inventory();
+    const auto now = offer_spell_payment( who );
+    if( !now || now->groups.size() != answers.size() ) {
+        who.cancel_activity();
+        return false;
+    }
+    peer_payment paid;
+    for( size_t i = 0; i < answers.size(); ++i ) {
+        const auto &group = offer.groups[i];
+        if( answers[i] < 1 || static_cast<size_t>( answers[i] ) > group.options.size() ) {
+            return false;
+        }
+        const auto &row = group.options[answers[i] - 1];
+        const auto &current = now->groups[i];
+        if( current.kind != group.kind ||
+            std::none_of( current.options.begin(), current.options.end(), [&]( const spell_option &fresh ) {
+            return fresh.id == row.id && fresh.count == row.count && fresh.detail == row.detail &&
+                   fresh.alternative == row.alternative && fresh.sources == row.sources;
+        } ) ) {
+            who.cancel_activity();
+            return false;
+        }
+        if( group.kind == "hp" ) {
+            paid.part = bodypart_str_id( row.id ).id();
+            paid.cost = row.count;
+            paid.failure_cost = row.detail;
+        } else if( group.kind == "item" ) {
+            paid.items.push_back( row.alternative );
+        } else {
+            paid.tools.push_back( row.alternative );
+        }
+    }
+    finish_live_cast( who, &paid );
+    return !spell_cast_ready( who.activity );
+}
+
 void activity_handlers::spellcasting_finish( player_activity *act, Character *you )
 {
-    act->set_to_null();
+    resolve_spell_cast( act, you, nullptr );
+}
+
+static void resolve_spell_cast( player_activity *act, Character *you, const peer_payment *paid )
+{
+    const bool live = you->is_avatar() && get_creature_tracker().continuous_projection();
+    if( live ) {
+        if( !realtime::spell_cast_ready( *act ) || !realtime::valid_spell_cast( *you, *act ) ) {
+            return;
+        }
+    } else {
+        act->set_to_null();
+    }
     const int level_override = act->get_value( 0 );
     spell_id sp( act->name );
 
     // if level is -1 then we know it's a player spell, otherwise we build it from the ground up
     spell temp_spell( sp );
-    spell &spell_being_cast = ( level_override == -1 ) ? you->magic->get_spell( sp ) : temp_spell;
+    // Never keep a reference into the spellbook over live input or scripted effects.
+    if( live && level_override == -1 ) {
+        temp_spell = you->magic->get_spell( sp );
+    }
+    spell &spell_being_cast = ( !live && level_override == -1 ) ? you->magic->get_spell( sp ) : temp_spell;
 
     // if level != 1 then we need to set the spell's level
     if( level_override != -1 ) {
         spell_being_cast.set_level( *you, level_override );
     }
 
+    cast_payment payment;
+    const auto can_finish = [&] {
+        if( realtime::modal_input_interrupted() || you->activity ||
+            !realtime::valid_spell_cast( *you, *act ) ) {
+            return false;
+        }
+        if( act->values[2] && !you->magic->has_enough_energy( *you, spell_being_cast ) ) {
+            return false;
+        }
+        if( act->targets.empty() ) {
+            if( !spell_being_cast.can_cast( *you ) ||
+                ( !spell_being_cast.no_hands() && !you->has_flag( json_character_flag( "SUBTLE_SPELL" ) ) &&
+                  ( you->has_effect( efftype_id( "stunned" ) ) ||
+                    ( you->is_armed() && !you->get_wielded_item()->has_flag( flag_MAGIC_FOCUS ) &&
+                      !spell_being_cast.check_if_component_in_hand( *you ) ) ) ) ||
+                ( spell_being_cast.energy_source() == magic_energy_type::hp &&
+                  !you->has_quality( quality_id( "CUT" ) ) ) ) {
+                return false;
+            }
+        }
+        return true;
+    };
+    if( live && !can_finish() ) {
+        you->add_msg_if_player( m_info, _( "You cannot cast spells at this moment." ) );
+        return;
+    }
     // choose target for spell before continuing
     const std::optional<tripoint_bub_ms> target = act->coords.empty() ? spell_being_cast.select_target(
                 you ) : get_map().get_bub( act->coords.front() );
+    if( live ) {
+        if( !target || !can_finish() || !get_map().inbounds( *target ) ) {
+            return;
+        }
+        const auto position = get_map().get_abs( *target );
+        const auto *occupant = get_creature_tracker().creature_at( *target );
+        // A self target lives through this call with its caster. Remote avatars
+        // are owned by admission, outside game::shared_from.
+        const auto keep_target = occupant && occupant != you ? g->shared_from( *occupant ) : nullptr;
+        // The host can select a guest at the end of the cast. Bind the result
+        // only after the targeting UI has returned, before any payment.
+        const bool remote_target = occupant && occupant != you && realtime::guest_at( position ) == occupant;
+        if( remote_target && act->coords.empty() && act->str_values.size() == 2 &&
+            you == &get_avatar() && realtime::peer_aimed_spell( spell_being_cast ) ) {
+            act->coords.push_back( position );
+            act->str_values.push_back( std::to_string( occupant->realtime_entity_id() ) );
+        }
+        // Admission owns remote avatars for this non-interactive step. Never
+        // carry the exception over a component or payment picker.
+        const bool bound_guest = remote_target && act->str_values.size() == 3 &&
+                                 ( paid || !needs_spell_payment( spell_being_cast ) ) &&
+                                 realtime::valid_peer_cast( *you, *act );
+        if( ( occupant && occupant != you && !keep_target && !bound_guest ) ||
+            !payment.prepare( *you, spell_being_cast, act->values[2] != 0, paid ) || !can_finish() ||
+            get_map().get_abs( *target ) != position ||
+            get_creature_tracker().creature_at( *target ) != occupant ||
+            ( keep_target && keep_target->is_dead_state() ) ) {
+            return;
+        }
+        const bool targeted = !act->coords.empty() || spell_being_cast.has_flag( spell_flag::RANDOM_TARGET ) ||
+                              ( spell_being_cast.range( *you ) > 0 && !spell_being_cast.is_valid_target( spell_target::none ) );
+        if( targeted && ( !spell_being_cast.is_target_in_range( *you, *target ) ||
+                          !spell_being_cast.is_valid_target( *you, *target ) ||
+                          ( !spell_being_cast.is_valid_target( spell_target::ground ) &&
+                            !you->sees( get_map(), *target ) ) ) ) {
+            return;
+        }
+        if( payment.part ) {
+            payment.failure_cost = static_cast<int>( payment.energy *
+                                   spell_being_cast.get_failure_cost_percent( *you ) );
+            if( ( paid && ( payment.energy != paid->cost || payment.failure_cost != paid->failure_cost ) ) ||
+                !you->has_part( *payment.part ) || payment.energy != spell_being_cast.energy_cost( *you ) ||
+                you->get_part_hp_cur( *payment.part ) <= std::max( payment.energy, payment.failure_cost ) ) {
+                return;
+            }
+        }
+        act->set_to_null();
+    }
     if( target ) {
         // npcs check for target viability
         if( !you->is_npc() || spell_being_cast.is_valid_target( *you, *target ) ) {
@@ -2578,10 +4445,11 @@ void activity_handlers::spellcasting_finish( player_activity *act, Character *yo
                 if( !spell_being_cast.is_max_level( *you ) && level_override == -1 ) {
                     // still get some experience for trying
                     exp_gained *= spell_being_cast.get_failure_exp_percent( *you );
-                    spell_being_cast.gain_exp( *you, exp_gained );
+                    spell &learned = live ? you->magic->get_spell( sp ) : spell_being_cast;
+                    learned.gain_exp( *you, exp_gained );
                 }
                 if( act->get_value( 2 ) != 0 ) {
-                    spell_being_cast.consume_spell_cost( *you, false );
+                    payment.pay( *you, spell_being_cast, false );
                 }
                 dialogue d( get_talker_for( you ), nullptr );
                 std::vector<effect_on_condition_id> failure_eocs = spell_being_cast.get_failure_eoc_ids();
@@ -2605,10 +4473,29 @@ void activity_handlers::spellcasting_finish( player_activity *act, Character *yo
 
             // this is here now so that the spell first consume its components then casts its effects, necessary to cast
             // spells with the components in hand.
-            spell_being_cast.use_components( *you );
+            if( live ) {
+                // Remote spell requirements come from the caster and their tile.
+                // Never reach farther for a replacement during consumption.
+                for( const auto &component : payment.items ) {
+                    if( paid ) {
+                        you->consume_items( get_map(), component, 1, return_true<item>, { you->pos_bub() }, false );
+                    } else {
+                        you->consume_items( component, 1 );
+                    }
+                }
+                for( const auto &tool : payment.tools ) {
+                    if( paid ) {
+                        you->consume_tools( get_map(), tool, 1, you->pos_bub(), 0 );
+                    } else {
+                        you->consume_tools( tool, 1 );
+                    }
+                }
+            } else {
+                spell_being_cast.use_components( *you );
+            }
 
             if( act->get_value( 2 ) != 0 ) {
-                spell_being_cast.consume_spell_cost( *you, true );
+                payment.pay( *you, spell_being_cast, true );
             }
 
             if( !act->targets.empty() ) {
@@ -2620,18 +4507,19 @@ void activity_handlers::spellcasting_finish( player_activity *act, Character *yo
 
             spell_being_cast.cast_all_effects( *you, *target );
 
-            if( level_override == -1 ) {
-                if( !spell_being_cast.is_max_level( *you ) ) {
+            if( level_override == -1 && ( !live || you->magic->knows_spell( sp ) ) ) {
+                spell &learned = live ? you->magic->get_spell( sp ) : spell_being_cast;
+                if( !learned.is_max_level( *you ) ) {
                     // reap the reward
-                    int old_level = spell_being_cast.get_level();
+                    int old_level = learned.get_level();
                     if( old_level == 0 ) {
-                        spell_being_cast.gain_level( *you );
+                        learned.gain_level( *you );
                         you->add_msg_if_player( m_good,
                                                 _( "Something about how this spell works just clicked!  You gained a level!" ) );
                     } else {
-                        spell_being_cast.gain_exp( *you, exp_gained );
+                        learned.gain_exp( *you, exp_gained );
                     }
-                    if( spell_being_cast.get_level() != old_level ) {
+                    if( learned.get_level() != old_level ) {
                         // Level 0-1 message is printed above - notify player when leveling up further
                         if( old_level > 0 ) {
                             you->add_msg_if_player( m_good, _( "You gained a level in %s!" ), spell_being_cast.name() );
@@ -2647,13 +4535,107 @@ void activity_handlers::spellcasting_finish( player_activity *act, Character *yo
     }
 }
 
+bool realtime::spell_source_available( const Character &who, const item_location &source,
+                                       const item_location &device )
+{
+    if( !source || !source->type->can_use( "learn_spell" ) || source->is_broken() ||
+        who.is_dead_state() || who.in_sleep_state() || who.controlling_vehicle ) {
+        return false;
+    }
+    return source->is_book() ? read_activity_actor::valid_realtime_source( who, source, device ) :
+           !device && realtime_transfer_reachable( source, who );
+}
+
+static bool spell_study_limit( const spell &studying, const Character &who )
+{
+    const auto limit = studying.max_book_level();
+    return studying.is_max_level( who ) || ( limit && studying.get_level() >= *limit );
+}
+
+bool realtime::valid_spell_study( const Character &who, const player_activity &job )
+{
+    if( job.id() != ACT_STUDY_SPELL || job.str_values.size() != 5 ||
+        job.str_values[2] != "realtime_spell" || job.values.size() != 4 ||
+        job.values[0] < 0 || job.values[2] != 0 || job.values[3] < 0 ||
+        job.values[3] >= to_turns<int>( 5_minutes ) || job.moves_left <= 0 ||
+        job.moves_total <= 0 || job.placement != who.pos_abs() ||
+        ( job.targets.size() != 1 && job.targets.size() != 2 ) ||
+        who.has_trait( STATIC( trait_id( "ILLITERATE" ) ) ) || !who.has_morale_to_read() ) {
+        return false;
+    }
+    const item_location &book = job.targets.front();
+    const auto device = job.targets.size() == 2 ? job.targets.back() : item_location();
+    if( ( job.targets.size() == 2 && !device ) || !spell_source_available( who, book, device ) ||
+        book->typeId().str() != job.str_values[3] ) {
+        return false;
+    }
+    const auto *method = book->type->get_use( "learn_spell" );
+    const auto *teacher = method ? dynamic_cast<const learn_spell_actor *>( method->get_actor_ptr() ) : nullptr;
+    const spell_id id( job.name );
+    if( !teacher || !id.is_valid() ||
+        std::find( teacher->spells.begin(), teacher->spells.end(), job.name ) == teacher->spells.end() ) {
+        return false;
+    }
+    const bool known = who.magic->knows_spell( id );
+    if( job.str_values[1] == "learn" ) {
+        const trait_id &required = id->spell_class;
+        return !known && job.str_values[0].empty() && who.magic->can_learn_spell( who, id ) &&
+               ( required.str() == "NONE" || who.has_trait( required ) || job.str_values[4] == required.str() );
+    }
+    if( !known || job.str_values[1] != "study" ) {
+        return false;
+    }
+    const spell &studying = who.magic->get_spell( id );
+    return !spell_study_limit( studying, who ) &&
+           ( job.str_values[0].empty() || ( job.str_values[0] == "gain_level" &&
+                                           job.values[1] == studying.get_level() + 1 ) );
+}
+
+bool realtime::start_spell_study( Character &who, player_activity job, const item_location &source,
+                                  const item_location &device, const std::string &confirmed_class )
+{
+    const spell_id id( job.name );
+    if( who.activity || !source || !id.is_valid() || job.str_values.size() != 2 ||
+        job.values.size() != 3 || !job.targets.empty() || who.fine_detail_vision_mod() > 4 ) {
+        return false;
+    }
+    if( job.str_values[1] == "learn" ) {
+        job.moves_total = who.magic->time_to_learn_spell( who, id );
+    }
+    job.moves_left = job.moves_total;
+    // Preserve native mode, XP and level slots. The extra fields survive save/load.
+    job.placement = who.pos_abs();
+    job.str_values.insert( job.str_values.end(), { "realtime_spell", source->typeId().str(), confirmed_class } );
+    job.targets.push_back( source );
+    job.values.push_back( 0 ); // active reading seconds since the last power charge
+    if( device ) {
+        job.targets.push_back( device );
+    }
+    if( !valid_spell_study( who, job ) ) {
+        return false;
+    }
+    who.assign_activity( job );
+    if( device ) {
+        item_location &reader = who.activity.targets.back();
+        reader->ammo_consume( reader->ammo_required(), who.pos_bub(), &who );
+    }
+    return true;
+}
+
 void activity_handlers::study_spell_do_turn( player_activity *act, Character *you )
 {
+    const bool live = you->is_avatar() && get_creature_tracker().continuous_projection() &&
+                      act->get_str_value( 2 ) == "realtime_spell";
     // Stop if there is not enough light to study
     if( you->fine_detail_vision_mod() > 4 ) {
         act->values[2] = -1;
         act->moves_left = 0;
         return;
+    }
+    if( live && act->targets.size() == 2 && ++act->values[3] == to_turns<int>( 5_minutes ) ) {
+        act->values[3] = 0;
+        item_location &device = act->targets.back();
+        device->ammo_consume( device->ammo_required(), you->pos_bub(), you );
     }
     // str_value 1 is "study" if we already know the spell, and want to study it more
     if( act->get_str_value( 1 ) == "study" ) {
@@ -2677,6 +4659,10 @@ void activity_handlers::study_spell_do_turn( player_activity *act, Character *yo
             you->handle_skill_warning( studying.skill(),
                                        true ); // show the skill warning on level up, since we suppress it in practice() above
         }
+        if( live && act->id() == ACT_STUDY_SPELL && ( spell_study_limit( studying, *you ) ||
+                ( act->get_str_value( 0 ) == "gain_level" && studying.get_level() >= act->get_value( 1 ) ) ) ) {
+            act->moves_left = 0;
+        }
         // Notify player if the spell leveled up
         if( studying.get_level() > old_level ) {
             you->add_msg_if_player( m_good, _( "You gained a level in %s!" ), studying.name() );
@@ -2688,14 +4674,22 @@ void activity_handlers::study_spell_finish( player_activity *act, Character *you
 {
     act->set_to_null();
     const int total_exp_gained = act->get_value( 0 );
+    const bool too_dark = act->get_value( 2 ) == -1;
 
     if( act->get_str_value( 1 ) == "study" ) {
         you->add_msg_if_player( m_good, _( "You gained %i experience from your study session." ),
                                 total_exp_gained );
     } else if( act->get_str_value( 1 ) == "learn" && act->values[2] == 0 ) {
-        you->magic->learn_spell( act->name, *you );
+        if( you->is_avatar() && get_creature_tracker().continuous_projection() ) {
+            if( act->get_str_value( 2 ) == "realtime_spell" && act->str_values.size() == 5 ) {
+                const std::string confirmed = act->str_values[4];
+                you->magic->learn_spell( &spell_id( act->name ).obj(), *you, false, &confirmed );
+            }
+        } else {
+            you->magic->learn_spell( act->name, *you );
+        }
     }
-    if( act->values[2] == -1 ) {
+    if( too_dark ) {
         you->add_msg_if_player( m_bad, _( "It's too dark to read." ) );
     }
 }

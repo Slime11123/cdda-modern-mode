@@ -198,10 +198,10 @@ static void while_awake( Character &you, int current_stim );
 static void from_chemimbalance( Character &you );
 static void from_asthma( Character &you, int current_stim );
 static void from_item_dropping( Character &you );
-static void from_other_mutations( Character &you );
-static void from_radiation( Character &you );
+static void from_other_mutations( Character &you, const time_point &previous );
+static void from_radiation( Character &you, const time_point &previous );
 static void from_bad_bionics( Character &you );
-static void from_stimulants( Character &you, int current_stim );
+static void from_stimulants( Character &you, int current_stim, const time_point &previous );
 static void from_exertion( Character &you );
 static void without_sleep( Character &you, int sleep_deprivation );
 static void from_tourniquet( Character &you );
@@ -1026,7 +1026,7 @@ void suffer::from_item_dropping( Character &you )
     }
 }
 
-void suffer::from_other_mutations( Character &you )
+void suffer::from_other_mutations( Character &you, const time_point &previous )
 {
     map &here = get_map();
     const tripoint_bub_ms position = you.pos_bub();
@@ -1102,18 +1102,19 @@ void suffer::from_other_mutations( Character &you )
 
     const bool needs_fire = !you.has_morale( morale_pyromania_nearfire ) &&
                             !you.has_morale( morale_pyromania_startfire );
-    if( you.has_trait( trait_PYROMANIA ) && needs_fire && !you.in_sleep_state() &&
-        calendar::once_every( 2_hours ) ) {
-        you.add_morale( morale_pyromania_nofire, -1, -30, 24_hours, 24_hours, true );
-        if( calendar::once_every( 4_hours ) ) {
-            const translation smokin_hot_fiyah =
-                SNIPPET.random_from_category( "pyromania_withdrawal" ).value_or( translation() );
-            you.add_msg_if_player( m_bad, "%s", smokin_hot_fiyah );
-        }
+    if( you.has_trait( trait_PYROMANIA ) && needs_fire && !you.in_sleep_state() ) {
+        calendar::for_each_boundary( previous, calendar::turn, 2_hours, [&]( const time_point &boundary ) {
+            you.add_morale( morale_pyromania_nofire, -1, -30, 24_hours, 24_hours, true );
+            if( ( boundary - calendar::turn_zero ) % 4_hours == 0_turns ) {
+                const translation smokin_hot_fiyah =
+                    SNIPPET.random_from_category( "pyromania_withdrawal" ).value_or( translation() );
+                you.add_msg_if_player( m_bad, "%s", smokin_hot_fiyah );
+            }
+        } );
     }
 }
 
-void suffer::from_radiation( Character &you )
+void suffer::from_radiation( Character &you, const time_point &previous )
 {
     map &here = get_map();
     // get radioactive leak level of your inventory
@@ -1162,7 +1163,7 @@ void suffer::from_radiation( Character &you )
     // Used to control vomiting from radiation to make it not-annoying
     bool radiation_increasing = you.irradiate( rads );
 
-    if( radiation_increasing && calendar::once_every( 3_minutes ) ) {
+    if( radiation_increasing && calendar::periods_crossed( previous, calendar::turn, 3_minutes ) > 0 ) {
         if( you.has_bionic( bio_geiger ) ) {
             you.add_msg_if_player( m_warning,
                                    _( "You feel an anomalous sensation coming from "
@@ -1174,52 +1175,55 @@ void suffer::from_radiation( Character &you )
         }
     }
 
-    if( calendar::once_every( 15_minutes ) ) {
-        if( you.get_rad() < 0 ) {
-            you.set_rad( 0 );
-        } else if( you.get_rad() > 2000 ) {
-            you.set_rad( 2000 );
-        }
-        // Linear increase in chance to mutate with irriadation level.
-        // 100 rads = 1 / 10000
-        // 110 rads = 10 / 10000 = 1 / 1000
-        // 200 rads = 100 / 10000 = 1 / 100
-        // 1000 rads = 900 / 10000 = 9 / 100 = 10% !!!
-        // 2000 rads = 2000 / 10000 = 1 / 5 = 20% !!!
-        if( get_option<bool>( "RAD_MUTATION" ) && rng( 100, 10000 ) < you.get_rad() ) {
-            get_event_bus().send<event_type::character_radioactively_mutates>( you.getID() );
-        }
-        if( you.get_rad() > 50 && rng( 1, 3000 ) < you.get_rad() &&
-            ( you.stomach.contains() > 0_ml || radiation_increasing || !you.in_sleep_state() ) ) {
-            you.vomit();
-            you.mod_rad( -1 );
-        }
-    }
-
-    const bool radiogenic = you.has_trait( trait_RADIOGENIC );
-    if( radiogenic && calendar::once_every( 30_minutes ) && you.get_rad() > 0 ) {
-        // At 200 irradiation, twice as fast as REGEN
-        if( x_in_y( you.get_rad(), 200 ) ) {
-            you.healall( 1 );
-            if( rad_mut == 0 ) {
-                // Don't heal radiation if we're generating it naturally
-                // That would counter the main downside of radioactivity
-                you.mod_rad( -5 );
+    calendar::for_each_boundary( previous, calendar::turn, 5_minutes, [&]( const time_point &boundary ) {
+        const time_duration at = boundary - calendar::turn_zero;
+        if( at % 15_minutes == 0_turns ) {
+            if( you.get_rad() < 0 ) {
+                you.set_rad( 0 );
+            } else if( you.get_rad() > 2000 ) {
+                you.set_rad( 2000 );
+            }
+            // Linear increase in chance to mutate with irriadation level.
+            // 100 rads = 1 / 10000
+            // 110 rads = 10 / 10000 = 1 / 1000
+            // 200 rads = 100 / 10000 = 1 / 100
+            // 1000 rads = 900 / 10000 = 9 / 100 = 10% !!!
+            // 2000 rads = 2000 / 10000 = 1 / 5 = 20% !!!
+            if( get_option<bool>( "RAD_MUTATION" ) && rng( 100, 10000 ) < you.get_rad() ) {
+                get_event_bus().send<event_type::character_radioactively_mutates>( you.getID() );
+            }
+            if( you.get_rad() > 50 && rng( 1, 3000 ) < you.get_rad() &&
+                ( you.stomach.contains() > 0_ml || radiation_increasing || !you.in_sleep_state() ) ) {
+                you.vomit();
+                you.mod_rad( -1 );
             }
         }
-    }
 
-    if( calendar::once_every( 1_days ) ) {
-        if( !radiogenic && you.get_rad() > 0 ) {
-            you.mod_daily_health( -you.get_rad(), -200 );
+        const bool radiogenic = you.has_trait( trait_RADIOGENIC );
+        if( radiogenic && at % 30_minutes == 0_turns && you.get_rad() > 0 ) {
+            // At 200 irradiation, twice as fast as REGEN
+            if( x_in_y( you.get_rad(), 200 ) ) {
+                you.healall( 1 );
+                if( rad_mut == 0 ) {
+                    // Don't heal radiation if we're generating it naturally
+                    // That would counter the main downside of radioactivity
+                    you.mod_rad( -5 );
+                }
+            }
         }
-    }
 
-    if( you.get_rad() > 200 && calendar::once_every( 10_minutes ) && x_in_y( you.get_rad(), 1000 ) ) {
-        you.hurtall( 1, nullptr );
-        you.mod_rad( -5 );
-    }
+        if( at % 1_days == 0_turns ) {
+            if( !radiogenic && you.get_rad() > 0 ) {
+                you.mod_daily_health( -you.get_rad(), -200 );
+            }
+        }
 
+        if( you.get_rad() > 200 && at % 10_minutes == 0_turns && x_in_y( you.get_rad(), 1000 ) ) {
+            you.hurtall( 1, nullptr );
+            you.mod_rad( -5 );
+        }
+
+    } );
     while( you.slow_rad >= 1000 ) {
         you.mod_rad( 1 );
         you.slow_rad -= 1000;
@@ -1287,8 +1291,9 @@ void suffer::from_bad_bionics( Character &you )
     }
 }
 
-void suffer::from_stimulants( Character &you, const int current_stim )
+void suffer::from_stimulants( Character &you, const int current_stim, const time_point &previous )
 {
+    const int intervals = calendar::periods_crossed( previous, calendar::turn, 10_minutes );
     // Stim +250 kills
     if( current_stim > 210 ) {
         if( one_turn_in( 2_minutes ) && !you.is_on_ground() ) {
@@ -1300,13 +1305,13 @@ void suffer::from_stimulants( Character &you, const int current_stim )
         }
     }
     if( current_stim > 170 ) {
-        if( !you.has_effect( effect_winded ) && calendar::once_every( 10_minutes ) ) {
+        if( !you.has_effect( effect_winded ) && intervals > 0 ) {
             you.add_msg_if_player( m_bad, _( "You feel short of breath." ) );
             you.add_effect( effect_winded, 10_minutes + 1_turns );
         }
     }
     if( current_stim > 110 ) {
-        if( !you.has_effect( effect_shakes ) && calendar::once_every( 10_minutes ) ) {
+        if( !you.has_effect( effect_shakes ) && intervals > 0 ) {
             you.add_msg_if_player( _( "You shake uncontrollably." ) );
             you.add_effect( effect_shakes, 15_minutes + 1_turns );
         }
@@ -1331,7 +1336,7 @@ void suffer::from_stimulants( Character &you, const int current_stim )
         }
     }
     if( current_stim < -120 || you.get_painkiller() > 160 ) {
-        if( !you.has_effect( effect_winded ) && calendar::once_every( 10_minutes ) ) {
+        if( !you.has_effect( effect_winded ) && intervals > 0 ) {
             you.add_msg_if_player( m_bad, _( "Your breathing slows down." ) );
             you.add_effect( effect_winded, 10_minutes + 1_turns );
         }
@@ -1347,9 +1352,11 @@ void suffer::from_stimulants( Character &you, const int current_stim )
         }
     }
     if( current_stim < -60 || you.get_painkiller() > 130 ) {
-        if( calendar::once_every( 10_minutes ) ) {
+        if( intervals > 0 ) {
             you.add_msg_if_player( m_warning, _( "You feel tired…" ) );
-            you.mod_sleepiness( rng( 1, 2 ) );
+            for( int i = 0; i < intervals; ++i ) {
+                you.mod_sleepiness( rng( 1, 2 ) );
+            }
         }
     }
 }
@@ -1659,6 +1666,11 @@ void suffer::from_artifact_resonance( Character &you, int amt )
 
 void Character::suffer()
 {
+    suffer_since( calendar::turn - 1_turns );
+}
+
+void Character::suffer_since( const time_point &previous )
+{
     const int current_stim = get_stim();
 
     for( const bodypart_id &bp : get_all_body_parts( get_body_part_flags::only_main ) ) {
@@ -1668,7 +1680,7 @@ void Character::suffer()
     }
 
     for( bionic &bio : *my_bionics ) {
-        process_bionic( bio );
+        process_bionic( bio, previous );
     }
 
     for( const trait_id &mut_id : get_functioning_mutations() ) {
@@ -1703,10 +1715,10 @@ void Character::suffer()
     suffer::in_sunlight( *this );
     suffer::from_exertion( *this );
     suffer::from_item_dropping( *this );
-    suffer::from_other_mutations( *this );
-    suffer::from_radiation( *this );
+    suffer::from_other_mutations( *this, previous );
+    suffer::from_radiation( *this, previous );
     suffer::from_bad_bionics( *this );
-    suffer::from_stimulants( *this, current_stim );
+    suffer::from_stimulants( *this, current_stim, previous );
     int sleep_deprivation = in_sleep_state() ? 0 : get_sleep_deprivation();
     // Stimulants can lessen the PERCEIVED effects of sleep deprivation, but
     // they do nothing to cure it. As such, abuse is even more dangerous now.
@@ -1721,7 +1733,8 @@ void Character::suffer()
     suffer::from_tourniquet( *this );
     //Suffer from enchantments
     enchantment_cache->activate_passive( *this );
-    if( calendar::once_every( 30_minutes ) ) {
+    const int health_ticks = calendar::periods_crossed( previous, calendar::turn, 30_minutes );
+    for( int i = 0; i < health_ticks; ++i ) {
         int healthy_mod = enchantment_cache->modify_value( enchant_vals::mod::MOD_HEALTH, 0 );
         int healthy_mod_cap = enchantment_cache->modify_value( enchant_vals::mod::MOD_HEALTH_CAP, 0 );
         mod_daily_health( healthy_mod, healthy_mod_cap );

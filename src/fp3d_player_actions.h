@@ -19,7 +19,9 @@ enum class activity_action : unsigned {
     hard_exercise, listen, pick_up_low, nod_yes, unarmed_punch,
     throw_item, put_down_low, put_down_high, equip, unequip, wield,
     read, bandage, lockpick, fish, start_fire, wash, pry,
-    melee_stab, melee_blunt, melee_thrust, count
+    melee_stab, melee_blunt, melee_thrust,
+    sidearm_idle, long_idle, long_fire, long_reload, long_aim, bow_aim, bow_release, bow_ready, bow_low,
+    crossbow_reload, count
 };
 
 enum class activity_mask { full_body, upper_body };
@@ -62,7 +64,17 @@ activity_clips{ {
     { "Pry", true, activity_mask::upper_body },
     { "Melee Stab", false, activity_mask::upper_body },
     { "Melee Blunt", false, activity_mask::upper_body },
-    { "Melee Thrust", false, activity_mask::upper_body }
+    { "Melee Thrust", false, activity_mask::upper_body },
+    { "Sidearm Idle", true, activity_mask::upper_body },
+    { "Long Idle", true, activity_mask::upper_body },
+    { "Long Fire", false, activity_mask::upper_body },
+    { "Long Reload", false, activity_mask::upper_body },
+    { "Long Aim", true, activity_mask::upper_body },
+    { "Bow Aim", true, activity_mask::upper_body },
+    { "Bow Release", false, activity_mask::upper_body },
+    { "Bow Ready", false, activity_mask::upper_body },
+    { "Bow Low", true, activity_mask::upper_body },
+    { "Crossbow Reload", false, activity_mask::upper_body }
 } };
 
 struct animation_sample {

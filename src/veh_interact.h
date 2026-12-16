@@ -68,7 +68,7 @@ class veh_interact
                 const part_selector &sel,
                 const std::string &title = std::string() );
 
-        static void complete_vehicle( map &here, Character &you );
+        static bool complete_vehicle( map &here, Character &you );
 
     private:
         explicit veh_interact( map &here, vehicle &veh, const point_rel_ms &p = point_rel_ms::zero );

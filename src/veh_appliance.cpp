@@ -13,8 +13,10 @@
 #include "cata_utility.h"
 #include "character.h"
 #include "color.h"
+#include "creature_tracker.h"
 #include "debug.h"
 #include "enums.h"
+#include "fp3d_ui_language.h"
 #include "game.h"
 #include "handle_liquid.h"
 #include "input_enums.h"
@@ -22,12 +24,14 @@
 #include "item_location.h"
 #include "itype.h"
 #include "iuse.h"
+#include "line.h"
 #include "map.h"
 #include "map_iterator.h"
 #include "messages.h"
 #include "output.h"
 #include "overmapbuffer.h"
 #include "player_activity.h"
+#include "realtime_modal_input.h"
 #include "requirements.h"
 #include "ret_val.h"
 #include "string_formatter.h"
@@ -36,6 +40,7 @@
 #include "ui_manager.h"
 #include "uilist.h"
 #include "units.h"
+#include "units_utility.h"
 #include "veh_appliance.h"
 #include "veh_interact.h"
 #include "veh_type.h"
@@ -80,10 +85,49 @@ vpart_id vpart_appliance_from_item( const itype_id &item_id )
     return vpart_ap_standing_lamp;
 }
 
-bool place_appliance( map &here, const tripoint_bub_ms &p, const vpart_id &vpart,
-                      const Character &owner, const std::optional<item> &base )
+bool select_live_appliance_facing( const vpart_id &part, std::optional<int> &degrees )
 {
+    if( !part->has_flag( flag_HALF_CIRCLE_LIGHT ) ) {
+        degrees.reset();
+        return true;
+    }
+    return select_live_light_facing( degrees );
+}
 
+bool select_live_light_facing( std::optional<int> &degrees )
+{
+    if( !degrees ) {
+        uilist menu;
+        menu.title = fp3d_ui::text( "Choose light direction", "选择照明方向" );
+        int heading = 0;
+        for( const auto dir : { direction::EAST, direction::SOUTHEAST, direction::SOUTH,
+                                direction::SOUTHWEST, direction::WEST, direction::NORTHWEST,
+                                direction::NORTH, direction::NORTHEAST } ) {
+            menu.addentry( heading, true, -1, direction_name( dir ) );
+            heading += 45;
+        }
+        menu.addentry( 360, true, -1, fp3d_ui::text( "Custom angle", "自定义角度" ) );
+        menu.query();
+        if( realtime::modal_input_interrupted() || menu.ret < 0 ) {
+            return false;
+        }
+        int angle = menu.ret;
+        if( angle == 360 && !query_int( angle, false, fp3d_ui::text(
+                "Degrees clockwise from east (0–359)", "从正东顺时针旋转的角度（0–359）" ) ) ) {
+            return false;
+        }
+        degrees = angle;
+    }
+    return !realtime::modal_input_interrupted() && *degrees >= 0 && *degrees < 360;
+}
+
+bool place_appliance( map &here, const tripoint_bub_ms &p, const vpart_id &vpart,
+                      const Character &owner, const std::optional<item> &base,
+                      std::optional<int> world_degrees )
+{
+    if( world_degrees && ( *world_degrees < 0 || *world_degrees >= 360 ) ) {
+        return false;
+    }
     const vpart_info &vpinfo = vpart.obj();
     vehicle *veh = here.add_vehicle( vehicle_prototype_none, p, 0_degrees, 0, 0 );
 
@@ -109,6 +153,11 @@ bool place_appliance( map &here, const tripoint_bub_ms &p, const vpart_id &vpart
         // unrecoverable, failed to be installed somehow
         here.destroy_vehicle( veh );
         return false;
+    }
+    // Apply a preselected heading while the original part index is still valid,
+    // before adjacent power grids can merge and reorder parts.
+    if( world_degrees && vpinfo.has_flag( flag_HALF_CIRCLE_LIGHT ) ) {
+        veh->part( partnum ).direction = normalize( units::from_degrees( *world_degrees ) - veh->face.dir() );
     }
     veh->name = vpart->name();
 
@@ -145,7 +194,7 @@ bool place_appliance( map &here, const tripoint_bub_ms &p, const vpart_id &vpart
     veh->part_removal_cleanup( here );
 
     // Make some lighting appliances directed
-    if( vpinfo.has_flag( flag_HALF_CIRCLE_LIGHT ) && partnum != -1 ) {
+    if( !world_degrees && vpinfo.has_flag( flag_HALF_CIRCLE_LIGHT ) && partnum != -1 ) {
         orient_part( here, veh, vpinfo, partnum );
     }
     veh->set_owner( owner );
@@ -155,7 +204,11 @@ bool place_appliance( map &here, const tripoint_bub_ms &p, const vpart_id &vpart
 player_activity veh_app_interact::run( map &here, vehicle &veh, const point_rel_ms &p )
 {
     veh_app_interact ap( veh, p );
+    const auto target = veh.get_safe_reference();
     ap.app_loop( here );
+    if( get_creature_tracker().continuous_projection() && ( !target || realtime::modal_input_interrupted() ) ) {
+        return player_activity();
+    }
     return ap.act;
 }
 
@@ -181,7 +234,8 @@ static bool has_battery_in_grid( map &here, vehicle *veh )
 void veh_app_interact::init_ui_windows( map &here )
 {
     imenu.reset();
-    populate_app_actions( here );
+    veh_menu menu( veh, "" );
+    populate_app_actions( here, menu );
 
     int height_info = veh->get_printable_fuel_types( here ).size() + 2;
 
@@ -210,7 +264,7 @@ void veh_app_interact::init_ui_windows( map &here )
         height_info++;
     }
     const int width_info = win_width - 2;
-    const int height_input = app_actions.size();
+    const int height_input = imenu.entries.size();
     const int win_height = height_info + 2;
     const int full_height = win_height + height_input;
 
@@ -334,7 +388,8 @@ void veh_app_interact::draw_info( map &here )
 bool veh_app_interact::can_refill( )
 {
     for( const vpart_reference &vpr : veh->get_all_parts() ) {
-        if( vpr.part().can_reload( ) ) {
+        if( ( !realtime::live_menu_active() || ( !vpr.part().removed && vpr.part().is_available() ) ) &&
+            vpr.part().can_reload() ) {
             return true;
         }
     }
@@ -344,6 +399,9 @@ bool veh_app_interact::can_refill( )
 bool veh_app_interact::can_siphon()
 {
     for( const vpart_reference &vpr : veh->get_any_parts( VPFLAG_FLUIDTANK ) ) {
+        if( realtime::live_menu_active() && ( vpr.part().removed || !vpr.part().is_available() ) ) {
+            continue;
+        }
         if( vpr.part().get_base().has_item_with( []( const item & it ) {
         return it.made_of( phase_id::LIQUID );
         } ) ) {
@@ -355,16 +413,17 @@ bool veh_app_interact::can_siphon()
 
 // Helper function for selecting a part in the parts list.
 // If only one part is available, don't prompt the player.
-static vehicle_part *pick_part( const std::vector<vehicle_part *> &parts,
-                                const std::string &query_msg )
+static int pick_part( vehicle &car, const std::vector<int> &parts, const std::string &query_msg )
 {
     if( parts.empty() ) {
-        return nullptr;
+        return -1;
     }
-    vehicle_part *pt = parts.front();
     if( parts.size() > 1 ) {
+        veh_menu targets( car, query_msg );
         uilist pt_sel( query_msg, {} );
-        for( const vehicle_part *vpr : parts ) {
+        for( const int index : parts ) {
+            targets.watch_reservoir( index );
+            const vehicle_part *vpr = &car.part( index );
             std::string enttxt;
             std::string vname = vpr->name();
             if( !vpr->ammo_current().is_null() && vpr->ammo_current() != fuel_type_battery &&
@@ -381,30 +440,45 @@ static vehicle_part *pick_part( const std::vector<vehicle_part *> &parts,
             }
             pt_sel.addentry( enttxt );
         }
-        pt_sel.query();
-        int sel = pt_sel.ret;
-        if( sel < 0 || static_cast<size_t>( sel ) >= parts.size() ) {
-            return nullptr;
+        realtime::scoped_menu_target guard( [&targets] { return targets.live_targets_valid(); } );
+        if( !targets.live_targets_valid() ) {
+            return -1;
         }
-        pt = parts[sel];
+        pt_sel.query();
+        const int sel = pt_sel.ret;
+        if( !targets.live_targets_valid() || static_cast<size_t>( sel ) >= parts.size() ) {
+            return -1;
+        }
+        return parts[sel];
     }
-    return pt;
+    return parts.front();
 }
 
 void veh_app_interact::refill( )
 {
-    std::vector<vehicle_part *> ptlist;
+    std::vector<int> ptlist;
     for( const vpart_reference &vpr : veh->get_all_parts() ) {
-        if( vpr.part().can_reload( ) ) {
-            ptlist.emplace_back( &vpr.part() );
+        if( ( !realtime::live_menu_active() || ( !vpr.part().removed && vpr.part().is_available() ) ) &&
+            vpr.part().can_reload() ) {
+            ptlist.emplace_back( vpr.part_index() );
         }
     }
-    vehicle_part *pt = pick_part( ptlist, _( "Which part to refill?" ) );
-    if( pt == nullptr ) {
+    const int index = pick_part( *veh, ptlist, _( "Which part to refill?" ) );
+    if( index < 0 || !veh->part( index ).can_reload() ) {
         return;
     }
-
-    auto validate = [&pt]( const item & obj ) {
+    veh_menu target_part( *veh, "" );
+    target_part.watch_reservoir( index );
+    const auto valid = [&target_part] { return target_part.live_targets_valid(); };
+    if( !valid() ) {
+        return;
+    }
+    realtime::scoped_menu_target guard( valid );
+    auto validate = [&]( const item & obj ) {
+        if( !valid() ) {
+            return false;
+        }
+        const vehicle_part *pt = &veh->part( index );
         if( pt->is_tank() ) {
             if( obj.is_watertight_container() && obj.num_item_stacks() == 1 ) {
                 // we are assuming only one pocket here, and it's a liquid so only one item
@@ -422,9 +496,10 @@ void veh_app_interact::refill( )
     };
 
     // Setup the refill activity
-    item_location target = g->inv_map_splice( validate, string_format( _( "Refill %s" ), pt->name() ),
-                           1 );
-    if( target ) {
+    item_location target = g->inv_map_splice( validate, string_format( _( "Refill %s" ),
+                           veh->part( index ).name() ), 1 );
+    if( valid() && target && ( !realtime::live_menu_active() || validate( *target ) ) ) {
+        const vehicle_part *pt = &veh->part( index );
         act = player_activity( ACT_VEHICLE, 1000, static_cast<int>( 'f' ) );
         act.targets.push_back( target );
         act.str_values.push_back( pt->info().id.str() );
@@ -438,44 +513,51 @@ void veh_app_interact::refill( )
         act.values.push_back( a_point.y() );
         act.values.push_back( -a_point.x() );
         act.values.push_back( -a_point.y() );
-        act.values.push_back( veh->index_of_part( pt ) );
+        act.values.push_back( index );
     }
 }
 
 void veh_app_interact::siphon( map &here )
 {
-    std::vector<vehicle_part *> ptlist;
+    std::vector<int> ptlist;
     for( const vpart_reference &vpr : veh->get_any_parts( VPFLAG_FLUIDTANK ) ) {
+        if( realtime::live_menu_active() && ( vpr.part().removed || !vpr.part().is_available() ) ) {
+            continue;
+        }
         if( vpr.part().get_base().has_item_with( []( const item & it ) {
         return it.made_of( phase_id::LIQUID );
         } ) ) {
-            ptlist.emplace_back( &vpr.part() );
+            ptlist.emplace_back( vpr.part_index() );
         }
     }
-    vehicle_part *pt = pick_part( ptlist, _( "Which part to siphon from?" ) );
-    if( pt == nullptr ) {
+    const int idx = pick_part( *veh, ptlist, _( "Which part to siphon from?" ) );
+    if( idx < 0 || veh->part( idx ).get_base().empty() ) {
         return;
     }
 
     // Setup liquid handling activity
-    const item &base = pt->get_base();
-    const int idx = veh->index_of_part( pt );
-    item liquid( base.legacy_front() );
+    veh_menu target_part( *veh, "" );
+    target_part.watch_reservoir( idx );
+    item liquid( veh->part( idx ).get_base().legacy_front() );
     const int liq_charges = liquid.charges;
     liquid_dest_opt liquid_target;
 
-    if( liquid_handler::handle_liquid( liquid, liquid_target, nullptr, 1, nullptr, veh, idx ) ) {
+    const auto valid = [&target_part] { return target_part.live_targets_valid(); };
+    realtime::scoped_menu_target guard( valid );
+    if( valid() && liquid_handler::handle_liquid( liquid, liquid_target, nullptr, 1, nullptr, veh, idx ) &&
+        valid() ) {
         veh->drain( here, idx, liq_charges - liquid.charges );
     }
 }
 
 void veh_app_interact::rename()
 {
+    const auto original = veh->get_safe_reference();
     std::string name = string_input_popup()
                        .title( _( "Enter new appliance name:" ) )
                        .width( 20 )
                        .query_string();
-    if( !name.empty() ) {
+    if( original && !name.empty() && !realtime::modal_input_interrupted() ) {
         veh->name = name;
         if( veh->tracking_on ) {
             overmap_buffer.remove_vehicle( veh );
@@ -496,6 +578,12 @@ void veh_app_interact::remove( map &here )
         int const part = veh->part_at( veh->coord_translate( a_point ) );
         vp = &veh->part( part >= 0 ? part : 0 );
     }
+    const int index = veh->index_of_part( vp );
+    if( index < 0 ) {
+        return;
+    }
+    veh_menu target( *veh, "" );
+    target.watch_part( index );
     const vpart_info &vpinfo = vp->info();
     const requirement_data reqs = vpinfo.removal_requirements();
     Character &you = get_player_character();
@@ -516,7 +604,8 @@ void veh_app_interact::remove( map &here )
     if( !can_remove ) {
         popup( msg );
         //~ Prompt the player if they want to remove the appliance. %s = appliance name.
-    } else if( query_yn( _( "Are you sure you want to take down the %s?" ), veh->name ) ) {
+    } else if( query_yn( _( "Are you sure you want to take down the %s?" ), veh->name ) &&
+               target.live_targets_valid() && !realtime::modal_input_interrupted() ) {
         act = player_activity( ACT_VEHICLE, to_moves<int>( time ), static_cast<int>( 'O' ) );
         act.str_values.push_back( vpinfo.id.str() );
         for( const tripoint_abs_ms &p : veh->get_points( true ) ) {
@@ -528,7 +617,7 @@ void veh_app_interact::remove( map &here )
         act.values.push_back( a_point.y() );
         act.values.push_back( -a_point.x() );
         act.values.push_back( -a_point.y() );
-        act.values.push_back( veh->index_of_part( vp ) );
+        act.values.push_back( index );
     }
 }
 
@@ -567,7 +656,7 @@ void veh_app_interact::hide()
     vp.hidden = !vp.hidden;
 }
 
-void veh_app_interact::populate_app_actions( map &here )
+size_t veh_app_interact::populate_app_actions( map &here, veh_menu &menu )
 {
     vehicle_part *vp;
     const tripoint_abs_ms a_point_abs( veh->mount_to_tripoint_abs( a_point ) );
@@ -637,15 +726,16 @@ void veh_app_interact::populate_app_actions( map &here )
     }
 
     /*************** Get part-specific actions ***************/
-    veh_menu menu( veh, "IF YOU SEE THIS IT IS A BUG" );
+    const size_t first_part = app_actions.size();
     veh->build_interact_menu( menu, &here, veh->mount_to_tripoint( &here, a_point ), false );
-    const std::vector<veh_menu_item> items = menu.get_items();
-    for( size_t i = 0; i < items.size(); i++ ) {
-        const veh_menu_item &it = items[i];
+    part_actions = menu.get_items();
+    for( size_t i = 0; i < part_actions.size(); i++ ) {
+        const veh_menu_item &it = part_actions[i];
         const char hotkey = i < ctxt_letters.size() ? ctxt_letters[i] : 0;
-        imenu.addentry( -1, it._enabled, hotkey, it._text );
-        app_actions.emplace_back( it._on_submit );
+        const bool locked = realtime::live_menu_active() && it._check_locked && veh->is_locked;
+        imenu.addentry( -1, it._enabled && !locked, hotkey, it._text );
     }
+    return first_part;
 }
 
 shared_ptr_fast<ui_adaptor> veh_app_interact::create_or_get_ui_adaptor( map &here )
@@ -653,12 +743,25 @@ shared_ptr_fast<ui_adaptor> veh_app_interact::create_or_get_ui_adaptor( map &her
     shared_ptr_fast<ui_adaptor> current_ui = ui.lock();
     if( !current_ui ) {
         ui = current_ui = make_shared_fast<ui_adaptor>();
-        current_ui->on_screen_resize( [&here, this]( ui_adaptor & cui ) {
+        // A world update may invalidate the appliance before the next input
+        // poll gets a chance to unwind the UI.
+        const auto original = veh->get_safe_reference();
+        const auto drawable = [original, mount = a_point, live = realtime::live_menu_active()] {
+            return !live || ( original && !realtime::modal_input_interrupted() &&
+                              !original->parts_at_relative( mount, true ).empty() );
+        };
+        current_ui->on_screen_resize( [&here, this, drawable]( ui_adaptor & cui ) {
+            if( !drawable() ) {
+                return;
+            }
             init_ui_windows( here );
             cui.position_from_window( catacurses::stdscr );
         } );
         current_ui->mark_resize();
-        current_ui->on_redraw( [&here, this]( const ui_adaptor & ) {
+        current_ui->on_redraw( [&here, this, drawable]( const ui_adaptor & ) {
+            if( !drawable() ) {
+                return;
+            }
             draw_border( w_border, c_white, veh->name, c_white );
             wnoutrefresh( w_border );
             draw_info( here );
@@ -669,8 +772,36 @@ shared_ptr_fast<ui_adaptor> veh_app_interact::create_or_get_ui_adaptor( map &her
 
 void veh_app_interact::app_loop( map &here )
 {
+    const bool live = realtime::live_menu_active();
+    const auto original = veh->get_safe_reference();
     bool done = false;
     while( !done ) {
+        veh_menu target( *veh, "" );
+        const int count = veh->part_count();
+        if( live ) {
+            const auto mounted = veh->parts_at_relative( a_point, true );
+            if( mounted.empty() ) {
+                return;
+            }
+            for( const int index : mounted ) {
+                target.watch_part( index );
+            }
+        }
+        const auto site = veh->mount_to_tripoint_abs( a_point );
+        const auto valid = [&] {
+            if( !live ) {
+                return true;
+            }
+            const Character &who = get_player_character();
+            return original && original->part_count() == count && target.live_targets_valid() &&
+                   !who.is_dead_state() && !who.in_sleep_state() && site.z() == who.posz() &&
+                   square_dist( who.pos_abs(), site ) <= 1 && original->mount_to_tripoint_abs( a_point ) == site &&
+                   here.inbounds( site ) && veh_pointer_or_null( here.veh_at( site ) ) == original.get();
+        };
+        if( !valid() ) {
+            return;
+        }
+        realtime::scoped_menu_target guard( valid );
         // scope this tighter so that this ui is hidden when app_actions[ret]() triggers
         {
             ui.reset();
@@ -679,12 +810,53 @@ void veh_app_interact::app_loop( map &here )
             shared_ptr_fast<uilist_impl> input_ui = imenu.create_or_get_ui();
             imenu.query();
         }
+        if( !valid() || realtime::modal_input_interrupted() ) {
+            return;
+        }
 
-        int ret = imenu.ret;
-        if( ret < 0 || static_cast<size_t>( ret ) >= imenu.entries.size() ) {
+        const int ret = imenu.ret;
+        if( ret < 0 || static_cast<size_t>( ret ) >= imenu.entries.size() ||
+            static_cast<size_t>( ret ) >= app_actions.size() + part_actions.size() ) {
             done = true;
         } else if( imenu.entries[ret].enabled ) {
-            app_actions[ret]();
+            if( live ) {
+                // Rebuild after the wait and keep this menu alive through any
+                // nested ownership prompt. A copied callback alone bypasses
+                // both the part checks and the lock/theft rules in submit().
+                const size_t index = static_cast<size_t>( ret );
+                const size_t displayed_first = app_actions.size();
+                std::optional<std::string> action;
+                if( index >= displayed_first ) {
+                    const auto &row = part_actions[index - displayed_first];
+                    if( !row.devices_valid( true ) ) {
+                        continue;
+                    }
+                    action = row._hotkey_action;
+                }
+                const std::string label = imenu.entries[index].txt;
+                veh_menu current( veh, "" );
+                const size_t first_part = populate_app_actions( here, current );
+                if( !valid() ) {
+                    return;
+                }
+                if( first_part != displayed_first || index >= imenu.entries.size() ||
+                    !imenu.entries[index].enabled || imenu.entries[index].txt != label ||
+                    ( index >= first_part && part_actions[index - first_part]._hotkey_action != action ) ) {
+                    continue;
+                }
+                if( index >= first_part ) {
+                    current.submit( index - first_part );
+                } else {
+                    app_actions[index]();
+                }
+            } else if( static_cast<size_t>( ret ) < app_actions.size() ) {
+                app_actions[ret]();
+            } else {
+                part_actions[ret - app_actions.size()]._on_submit();
+            }
+            if( live && ( !original || realtime::modal_input_interrupted() ) ) {
+                return;
+            }
         }
         // Player activity queued up, close interaction menu
         if( veh == nullptr || !act.is_null() || !get_player_character().activity.is_null() ) {

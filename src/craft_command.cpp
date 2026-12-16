@@ -1,5 +1,11 @@
 #include "craft_command.h"
 
+#include "cata_scope_helpers.h"
+#include "realtime_craft_choices.h"
+#include "uilist.h"
+
+#include "creature_tracker.h"
+
 #include <algorithm>
 #include <climits>
 #include <cstdlib>
@@ -29,6 +35,7 @@
 #include "line.h"
 #include "map.h"
 #include "map_iterator.h"
+#include "messages.h"
 #include "output.h"
 #include "pocket_type.h"
 #include "recipe.h"
@@ -112,6 +119,77 @@ template void comp_selection<item_comp>::serialize( JsonOut &jsout ) const;
 template void comp_selection<tool_comp>::deserialize( const JsonObject &data );
 template void comp_selection<item_comp>::deserialize( const JsonObject &data );
 
+namespace realtime
+{
+thread_local craft_choices *craft_choices::active = nullptr;
+
+craft_choices::craft_choices( const Character &actor ) : actor( actor ) {}
+
+craft_choices *craft_choices::current( const Character &who )
+{
+    return active && &active->actor == &who ? active : nullptr;
+}
+
+bool craft_choices::run( const Character &actor, const std::function<bool()> &attempt,
+                         const std::function<int( uilist & )> &ask )
+{
+    craft_choices plan( actor );
+    for( ;; ) {
+        plan.cursor = 0;
+        {
+            restore_on_out_of_scope restore( active );
+            active = &plan;
+            if( attempt() ) {
+                return plan.complete();
+            }
+        }
+        if( !plan.pending ) {
+            return false;
+        }
+        const int answer = ask( *plan.pending );
+        plan.pending.reset();
+        if( answer < 0 || static_cast<size_t>( answer ) >= plan.history.back().rows.size() ) {
+            return false;
+        }
+        plan.history.back().answer = answer;
+    }
+}
+
+int craft_choices::choose( uilist &menu, options rows )
+{
+    if( rows.size() < 2 || rows.size() != menu.entries.size() ) {
+        return -1;
+    }
+    if( cursor < history.size() ) {
+        const decision &old = history[cursor++];
+        return old.rows == rows ? old.answer : -1;
+    }
+    pending = std::make_unique<uilist>();
+    pending->title = menu.title;
+    pending->entries = std::move( menu.entries );
+    pending->desc_enabled = menu.desc_enabled;
+    pending->allow_cancel = true;
+    history.push_back( { std::move( rows ), -1 } );
+    return -1;
+}
+
+bool craft_choices::confirm( const key &selected )
+{
+    // Include automatic, single-option selections. A vanished manual choice
+    // must not silently turn into permission to use the remaining ingredient.
+    if( cursor == history.size() ) {
+        history.push_back( { { selected }, 0 } );
+    }
+    const auto &rows = history[cursor++].rows;
+    return rows.size() == 1 && rows.front() == selected;
+}
+
+bool craft_choices::complete() const
+{
+    return !pending && cursor == history.size();
+}
+} // namespace realtime
+
 void craft_command::execute( const std::optional<tripoint_bub_ms> &new_loc )
 {
     loc = new_loc;
@@ -124,6 +202,10 @@ void craft_command::execute( bool only_cache_comps )
         return;
     }
 
+    const bool realtime = get_creature_tracker().continuous_projection();
+    if( realtime && !rec->supports_realtime_crafting() ) {
+        return;
+    }
     bool need_selections = true;
     inventory map_inv;
     map_inv.form_from_map( crafter->pos_bub(), PICKUP_RANGE, crafter );
@@ -135,6 +217,9 @@ void craft_command::execute( bool only_cache_comps )
         if( missing_items.empty() && missing_tools.empty() ) {
             // All items we used previously are still there, so we don't need to do selection.
             need_selections = false;
+        } else if( realtime ) {
+            item_selections.clear();
+            tool_selections.clear();
         } else if( !only_cache_comps && !query_continue( missing_items, missing_tools ) ) {
             return;
         }
@@ -142,6 +227,10 @@ void craft_command::execute( bool only_cache_comps )
 
     if( need_selections ) {
         if( !crafter->can_make( rec, batch_size ) ) {
+            if( realtime ) {
+                crafter->add_msg_if_player( m_info, _( "You need enough materials and tool charges to finish this craft." ) );
+                return;
+            }
             if( crafter->can_start_craft( rec, recipe_filter_flags::none, batch_size ) ) {
                 if( !query_yn( _( "You don't have enough charges to complete the %s.\n"
                                   "Start crafting anyway?" ), rec->result_name() ) ) {
@@ -158,7 +247,7 @@ void craft_command::execute( bool only_cache_comps )
 
         flags = recipe_filter_flags::no_rotten;
 
-        if( !crafter->can_start_craft( rec, flags, batch_size ) ) {
+        if( !realtime && !crafter->can_start_craft( rec, flags, batch_size ) ) {
             if( !query_yn( _( "This craft will use rotten components.\n"
                               "Start crafting anyway?" ) ) ) {
                 return;
@@ -167,7 +256,7 @@ void craft_command::execute( bool only_cache_comps )
         }
 
         flags |= recipe_filter_flags::no_favorite;
-        if( !crafter->can_start_craft( rec, flags, batch_size ) ) {
+        if( !realtime && !crafter->can_start_craft( rec, flags, batch_size ) ) {
             if( !query_yn( _( "This craft will use favorited components.\n"
                               "Start crafting anyway?" ) ) ) {
                 return;
@@ -177,17 +266,31 @@ void craft_command::execute( bool only_cache_comps )
         }
 
         item_selections.clear();
-        const auto filter = rec->get_component_filter( flags );
+        const auto filter = component_filter();
+        const craft_flags selection_flags = realtime ? craft_flags::none : craft_flags::start_only;
+        if( realtime && ( rec->deduped_requirements().is_too_complex() ||
+                          !rec->deduped_requirements().can_make_with_inventory(
+                              crafter->crafting_inventory(), filter, batch_size, selection_flags ) ) ) {
+            crafter->add_msg_if_player( m_info, _( "This craft needs available materials that can be used without a prompt." ) );
+            return;
+        }
         const requirement_data *needs = rec->deduped_requirements().select_alternative(
-                                            *crafter, filter, batch_size, craft_flags::start_only );
-        if( !needs ) {
+                                            *crafter, filter, batch_size, selection_flags );
+        auto *plan = realtime::craft_choices::current( *crafter );
+        if( !needs || ( plan && !plan->confirm( { needs, usage_from::none, {}, 0 } ) ) ) {
             return;
         }
 
         for( const auto &it : needs->get_components() ) {
             comp_selection<item_comp> is =
                 crafter->select_item_component( it, batch_size, map_inv, true, filter, true, true, rec );
-            if( is.use_from == usage_from::cancel ) {
+            if( is.use_from == usage_from::cancel ||
+                ( realtime && item( is.comp.type ).is_software() ) ||
+                ( plan && !plan->confirm( { nullptr, is.use_from, is.comp.type.str(), is.comp.count } ) ) ) {
+                if( realtime ) {
+                    item_selections.clear();
+                    tool_selections.clear();
+                }
                 return;
             }
             item_selections.push_back( is );
@@ -196,10 +299,15 @@ void craft_command::execute( bool only_cache_comps )
         tool_selections.clear();
         for( const auto &it : needs->get_tools() ) {
             comp_selection<tool_comp> ts = crafter->select_tool_component(
-            it, batch_size, map_inv, true, true, true, []( int charges ) {
-                return charges / 20 + charges % 20;
+            it, batch_size, map_inv, true, true, true, [realtime]( int charges ) {
+                return realtime ? charges : charges / 20 + charges % 20;
             } );
-            if( ts.use_from == usage_from::cancel ) {
+            if( ts.use_from == usage_from::cancel || ( realtime && ts.comp.type.is_null() ) ||
+                ( plan && !plan->confirm( { nullptr, ts.use_from, ts.comp.type.str(), ts.comp.count } ) ) ) {
+                if( realtime ) {
+                    item_selections.clear();
+                    tool_selections.clear();
+                }
                 return;
             }
             tool_selections.push_back( ts );
@@ -210,6 +318,11 @@ void craft_command::execute( bool only_cache_comps )
         return;
     }
 
+    if( auto *plan = realtime::craft_choices::current( *crafter ); plan && !plan->complete() ) {
+        item_selections.clear();
+        tool_selections.clear();
+        return;
+    }
     crafter->start_craft( *this, loc );
     crafter->last_batch = batch_size;
     crafter->lastrecipe = rec->ident();
@@ -423,6 +536,19 @@ bool craft_command::safe_to_unload_comp( const item &it )
     return true;
 }
 
+std::function<bool( const item & )> craft_command::component_filter() const
+{
+    const auto filter = rec->get_component_filter( flags );
+    if( !get_creature_tracker().continuous_projection() ) {
+        return filter;
+    }
+    return [filter, owner = crafter]( const item &candidate ) {
+        return filter( candidate ) && candidate.is_owned_by( *owner, true ) &&
+               !candidate.is_software() && !safe_to_unload_comp( candidate ) &&
+               ( !candidate.is_watertight_container() || candidate.empty_container() );
+    };
+}
+
 item craft_command::create_in_progress_craft()
 {
     // Use up the components and tools
@@ -445,9 +571,9 @@ item craft_command::create_in_progress_craft()
         return item();
     }
 
-    const auto filter = rec->get_component_filter( flags );
+    const auto filter = component_filter();
 
-    if( crafter->is_avatar() &&
+    if( crafter->is_avatar() && !get_creature_tracker().continuous_projection() &&
         !continue_prompt_liquids( filter ) ) {
         // player cancelled when prompted to unload liquid
         return item();
@@ -505,7 +631,7 @@ std::vector<comp_selection<item_comp>> craft_command::check_item_components_miss
 {
     std::vector<comp_selection<item_comp>> missing;
 
-    const auto filter = rec->get_component_filter( flags );
+    const auto filter = component_filter();
 
     for( const auto &item_sel : item_selections ) {
         itype_id type = item_sel.comp.type;

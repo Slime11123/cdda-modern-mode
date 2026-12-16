@@ -3,6 +3,7 @@
 #define CATA_SRC_ACTIVITY_HANDLERS_H
 
 #include <algorithm>
+#include <cstdint>
 #include <functional>
 #include <list>
 #include <map>
@@ -15,9 +16,11 @@
 #include "type_id.h"
 #include "units_fwd.h"
 
+class avatar;
 class Character;
 class item;
 class item_location;
+class game;
 class map;
 class player_activity;
 
@@ -154,7 +157,30 @@ struct activity_reason_info {
 // activity_item_handling.cpp
 void activity_on_turn_drop();
 void activity_on_turn_move_loot( player_activity &act, Character &you );
-//return true if there is an activity that can be done potentially, return false if no work can be found.
+namespace realtime
+{
+void advance_lessons( const std::vector<Character *> &participants, map &here, std::int64_t work_ms );
+std::optional<std::int64_t> lesson_remaining_ms( game &owner, map &here, Character &actor );
+bool consume_work_requirements( avatar &who, const requirement_data &requirements,
+                                std::vector<item> &used, const itype_id &required_base,
+                                const item *protected_item = nullptr );
+bool valid_mending( Character &who, const player_activity &job );
+bool vehicle_zone_job( const activity_id &job );
+bool supports_zone_job( const activity_id &job );
+bool is_loot_job( const activity_id &job );
+bool valid_loot_walk( const player_activity &job, Character &who, map &here );
+std::optional<tripoint_abs_ms> advance_loot_job( game &owner, Character &who, map &here, int moves );
+std::optional<construction_id> blueprint_at( Character &who, const tripoint_abs_ms &site );
+void fetch_zone_tool( Character &who, map &here );
+bool valid_zone_walk( const activity_id &job, Character &who, map &here, const tripoint_abs_ms &site,
+                      const std::string &fertilizer, const std::string &blueprint,
+                      std::uint64_t vehicle_id, std::uint64_t part_id );
+void plan_fertilizing( Character &who, map &here );
+bool valid_fertilizing( Character &who, map &here, const player_activity &job );
+bool valid_zone_site( const activity_id &job, Character &who, map &here, const tripoint_abs_ms &site );
+} // namespace realtime
+
+// Return true if there is potential work.
 bool generic_multi_activity_handler( player_activity &act, Character &you,
                                      bool check_only = false );
 void activity_on_turn_fetch( player_activity &, Character *you );
@@ -187,7 +213,9 @@ namespace activity_handlers
 
 bool resume_for_multi_activities( Character &you );
 void generic_game_turn_handler( player_activity *act, Character *you, int morale_bonus,
-                                int morale_max_bonus );
+                                int morale_max_bonus, int minutes = -1 );
+bool shared_game( const player_activity &act );
+void release_game_friends( const player_activity &act );
 
 /** activity_do_turn functions: */
 void adv_inventory_do_turn( player_activity *act, Character *you );
@@ -207,6 +235,7 @@ void find_mount_do_turn( player_activity *act, Character *you );
 void fish_do_turn( player_activity *act, Character *you );
 void game_do_turn( player_activity *act, Character *you );
 void generic_game_do_turn( player_activity *act, Character *you );
+void update_realtime_charger( player_activity &act, Character &who, bool advance );
 void hand_crank_do_turn( player_activity *act, Character *you );
 void jackhammer_do_turn( player_activity *act, Character *you );
 void move_loot_do_turn( player_activity *act, Character *you );
@@ -224,6 +253,8 @@ void operation_do_turn( player_activity *act, Character *you );
 void pickaxe_do_turn( player_activity *act, Character *you );
 void repair_item_do_turn( player_activity *act, Character *you );
 void robot_control_do_turn( player_activity *act, Character *you );
+bool prepare_realtime_fire( player_activity &act, Character &who );
+int realtime_fire_progress( const player_activity &act, const Character &who );
 void start_fire_do_turn( player_activity *act, Character *you );
 void study_spell_do_turn( player_activity *act, Character *you );
 void tidy_up_do_turn( player_activity *act, Character *you );
@@ -260,6 +291,7 @@ void study_spell_finish( player_activity *act, Character *you );
 void teach_finish( player_activity *act, Character *you );
 void toolmod_add_finish( player_activity *act, Character *you );
 void train_finish( player_activity *act, Character *you );
+void finish_training_subject( player_activity *act, Character *you );
 void vehicle_finish( player_activity *act, Character *you );
 void vibe_finish( player_activity *act, Character *you );
 void wait_finish( player_activity *act, Character *you );

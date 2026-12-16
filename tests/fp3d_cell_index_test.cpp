@@ -7,15 +7,18 @@
 #include <cstring>
 #include <fstream>
 #include <limits>
+#include <map>
 
 #include "calendar.h"
 #include "cata_catch.h"
 #include "cata_scope_helpers.h"
 #include "cata_tiles.h"
 #include "fp3d_gpu_occlusion.h"
+#include "fp3d_scene_changes.h"
 #include "fp3d_gpu_presentation.h"
 #include "fp3d_gpu_terrain_compute.h"
 #include "fp3d_gpu_world_qa.h"
+#include "fp3d_geometry_vehicle.h"
 #include "fp3d_horizons_budget.h"
 #include "fp3d_iris_layout.h"
 #include "fp3d_iris_gpu_program.h"
@@ -24,12 +27,178 @@
 #include "fp3d_iris_pack.h"
 #include "path_info.h"
 #include "fp3d_shaderpacks.h"
+#include "fp3d_shaderpacks_internal.h"
 #include "fp3d_targeting.h"
 #include "map_scale_constants.h"
+#include "mapdata.h"
+#include "options.h"
 #include "options_helpers.h"
+#include "sdltiles.h"
 #include "weather_type.h"
 
+TEST_CASE( "shaderpack_selection_follows_the_local_profile", "[fp3d][mp_shader_profile]" )
+{
+    namespace fs = std::filesystem;
+    using namespace fp3d_shaderpacks::detail;
+    const auto root = fs::u8path( PATH_INFO::user_dir() ) / "test-shaderpack-profiles";
+    REQUIRE( fs::create_directory( root ) );
+    on_out_of_scope cleanup( [&] {
+        std::error_code ec;
+        fs::remove_all( root, ec );
+    } );
+    const auto host = root / "host";
+    const auto guest = root / "guest";
+    CHECK( read_choice( guest, root ) == "off" );
+    std::ofstream( root / ".selected", std::ios::binary ) << "legacy.zip\r\n";
+    CHECK( read_choice( guest, root ) == "legacy.zip" );
+    REQUIRE( write_choice( host, "off" ) );
+    CHECK( read_choice( host, root ) == "off" );
+    CHECK( read_choice( guest, root ) == "legacy.zip" );
+    REQUIRE( write_choice( guest, "photon.zip" ) );
+    CHECK( read_choice( guest, root ) == "photon.zip" );
+    CHECK( read_choice( host, root ) == "off" );
+    CHECK_FALSE( write_choice( guest, "../other.zip" ) );
+    CHECK( read_choice( guest, root ) == "photon.zip" );
+    CHECK( read_choice( root / "new", root ) == "legacy.zip" );
+    std::ofstream( guest / "fp3d_shaderpack.txt" ) << "bad/choice\n";
+    CHECK( read_choice( guest, root ) == "off" );
+}
+
 #ifdef _WIN32
+TEST_CASE( "iris_replay_scratch_releases_unused_and_foreign_slots", "[fp3d][iris_replay]" )
+{
+    fp3d_iris::replay_scratch scratch;
+    int first = 0;
+    int second = 0;
+    auto *device = reinterpret_cast<SDL_GPUDevice *>( &first );
+    scratch.begin( device, 2 );
+    scratch.buffers[0].capacity = 4096;
+    scratch.buffers[1].capacity = 1024;
+    CHECK( scratch.capacity() == 5120 );
+    scratch.begin( device, 1 );
+    CHECK( scratch.capacity() == 4096 );
+    scratch.begin( reinterpret_cast<SDL_GPUDevice *>( &second ), 1 );
+    CHECK( scratch.capacity() == 0 );
+    scratch.begin( device, 0 );
+    CHECK( scratch.buffers.empty() );
+}
+
+TEST_CASE( "iris_clear_batches_keep_independent_colors_and_volume_planes", "[fp3d][iris_graph]" )
+{
+    using namespace fp3d_iris;
+    std::vector<borrowed_graph_image> pending( 9 );
+    for( auto &input : pending ) {
+        input.spec = { SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, 64, 32 };
+    }
+    pending[1].spec.clear_color = { .5f, 0.f, 1.f, .25f };
+    pending[2].spec.opaque_alpha = true;
+    pending[5].spec.width = 32;
+    pending[6].spec.type = SDL_GPU_TEXTURETYPE_3D;
+    pending[6].spec.depth = 2;
+    pending[8].spec.format = SDL_GPU_TEXTUREFORMAT_R16_FLOAT;
+    std::vector<Uint32> sizes, planes;
+    const auto collect = [&]( const SDL_GPUColorTargetInfo *colors, Uint32 count ) {
+        if( sizes.empty() ) {
+            REQUIRE( count == 4 );
+            CHECK( colors[1].clear_color.r == .5f );
+            CHECK( colors[1].clear_color.a == .25f );
+            CHECK( colors[2].clear_color.a == 1.f );
+        }
+        sizes.push_back( count );
+        planes.push_back( colors[0].layer_or_depth_plane );
+        return true;
+    };
+    REQUIRE( submit_clear_batches( pending, collect ) );
+    CHECK( sizes == std::vector<Uint32>{ 4, 1, 1, 1, 1, 1, 1 } );
+    CHECK( planes == std::vector<Uint32>{ 0, 0, 0, 0, 1, 0, 0 } );
+    int calls = 0;
+    CHECK_FALSE( submit_clear_batches( pending, [&]( const SDL_GPUColorTargetInfo *, Uint32 ) {
+        return ++calls < 2;
+    } ) );
+    CHECK( calls == 2 );
+}
+
+TEST_CASE( "iris_horizons_keep_offscreen_voxels_only_inside_the_protected_area",
+           "[fp3d][iris_shadow_bounds][horizons]" )
+{
+    using namespace fp3d_gpu_world_qa;
+    fp3d_snapshot::scene_snapshot scene;
+    scene.origin = tripoint_abs_ms( 48, 0, 0 );
+    scene.sky.visible = true;
+    scene.sky.daylight = .85f;
+    scene.sky.sun_y = 1.f;
+    auto &floor = scene.cells.emplace_back();
+    floor.position = scene.origin;
+    floor.terrain = "t_floor";
+    floor.kind = kind::floor;
+    auto region = std::make_shared<fp3d_horizons::region>();
+    region->position = tripoint_abs_ms( 0, 96, 0 );
+    region->side = 96;
+    region->lod = 2;
+    region->height = 6.f;
+    for( int y : { 100, 182 } ) {
+        region->patches.push_back( { tripoint_abs_ms( 48, y, 0 ), 4, 4,
+                    fp3d_horizons::surface::building, fp3d_horizons::source::overmap, "t_wall", {}, 6.f } );
+    }
+    const std::vector<fp3d_horizons::visible_region> regions{ { region, {}, 0 } };
+    fp3d_iris::shadow_limits limits;
+    limits.mode = fp3d_iris::shadow_culling::reversed;
+    limits.protected_radius = 110.f;
+    limits.render_distance = 30.f;
+    const auto buildings = [&]( float yaw, bool shadows ) {
+        const fp3d_camera::pose camera{ yaw, 0.f, { 0.f, 0.f, 1.6f } };
+        const auto world = prepare( scene, camera, false, 512, 512, true, false, false, false,
+                                    nullptr, nullptr, nullptr, false, nullptr, nullptr, 1.f,
+                                    nullptr, nullptr, nullptr, nullptr, false, false, nullptr, false, false,
+                                    false, {}, false, false, regions, 256, false, nullptr, 1.f, false,
+                                    nullptr, 0, nullptr, &limits, shadows );
+        REQUIRE( world );
+        CHECK( world->horizons_shadows == shadows );
+        std::vector<float> centers;
+        for( const auto &draw : world->batches ) {
+            if( draw.horizons ) {
+                for( Uint32 n = 0; n < draw.instance_count; ++n ) {
+                    centers.push_back( world->instances.at( draw.first_instance + n ).offset[2] );
+                }
+            }
+        }
+        return centers;
+    };
+    CHECK( buildings( 0.f, false ).empty() );
+    CHECK( buildings( 0.f, true ) == std::vector<float>{ 101.5f } );
+    limits.mode = fp3d_iris::shadow_culling::enabled;
+    CHECK( buildings( 0.f, true ).empty() );
+    CHECK( buildings( 180.f, false ).size() == 2 );
+    limits.mode = fp3d_iris::shadow_culling::disabled;
+    limits.render_distance = 0.f;
+    CHECK( buildings( 0.f, true ).size() == 2 );
+}
+
+TEST_CASE( "iris_shadow_bounds_keep_voxel_and_edge_casters", "[fp3d][iris_shadow_bounds]" )
+{
+    using namespace fp3d_iris;
+    pack_text pack;
+    pack.files["shaders.properties"] = "#ifdef COLORED_LIGHTS\nshadow.culling = reversed\n"
+                                       "#else\nshadow.culling = true\n#endif\n";
+    property_macros options;
+    CHECK( inspect_properties( pack, &options ).shadow_bounds.mode == shadow_culling::enabled );
+    options["COLORED_LIGHTS"] = "1";
+    auto limits = inspect_properties( pack, &options ).shadow_bounds;
+    REQUIRE( limits.mode == shadow_culling::reversed );
+    CHECK( limits.protects( 164.f * 164.f, 4.f ) );
+    CHECK_FALSE( limits.protects( 165.f * 165.f, 4.f ) );
+    CHECK_FALSE( limits.beyond( 500.f * 500.f, 0.f ) );
+    limits.render_distance = 128.f;
+    CHECK_FALSE( limits.beyond( 132.f * 132.f, 4.f ) );
+    CHECK( limits.beyond( 133.f * 133.f, 4.f ) );
+    pack.files["shaders.properties"] = "shadow.culling = false\n";
+    CHECK( inspect_properties( pack ).shadow_bounds.mode == shadow_culling::disabled );
+    const auto night = fp3d_gpu_world_qa::iris_shadow_direction( { 3.f, -4.f, 0.f } );
+    CHECK( night[0] == Approx( -.6f ) );
+    CHECK( night[1] == Approx( .8f ) );
+    CHECK( fp3d_gpu_world_qa::iris_shadow_direction( {} )[1] == 1.f );
+}
+
 TEST_CASE( "fp3d_iris_resolves_pack_custom_uniform_dependencies", "[iris_custom_uniforms][nogame]" )
 {
     using namespace fp3d_iris;
@@ -344,6 +513,34 @@ TEST_CASE( "fp3d_iris_draw_uniforms_preserve_changes_in_draw_order", "[fp3d][iri
     CHECK( uniforms.changes().empty() );
 }
 
+TEST_CASE( "fp3d_iris_material_transitions", "[fp3d][iris]" )
+{
+    fp3d_gpu::upload_buffer identity;
+    const SDL_GPUTextureSamplerBinding tex{ reinterpret_cast<SDL_GPUTexture *>( &identity ), nullptr };
+    const SDL_GPUTextureSamplerBinding alt{ tex.texture, reinterpret_cast<SDL_GPUSampler *>( &identity ) };
+    const std::vector<SDL_GPUTextureSamplerBinding> defaults( 4 );
+    auto bound = defaults;
+    int calls = 0;
+    const auto bind = [&]( Uint32 slot, SDL_GPUTextureSamplerBinding binding ) {
+        bound.at( slot ) = binding;
+        ++calls;
+    };
+    const fp3d_iris::material_bindings first{ { 0, tex }, { 2, tex }, { 3, tex } };
+    const fp3d_iris::material_bindings second{ { 1, tex }, { 2, tex }, { 3, alt } };
+    fp3d_iris::transition_material( {}, first, defaults, bind );
+    CHECK( calls == 3 );
+    fp3d_iris::transition_material( first, first, defaults, bind );
+    CHECK( calls == 3 );
+    fp3d_iris::transition_material( first, second, defaults, bind );
+    CHECK( calls == 6 );
+    CHECK( bound[0].texture == nullptr );
+    CHECK( bound[1].texture == tex.texture );
+    CHECK( bound[3].sampler == alt.sampler );
+    fp3d_iris::transition_material( second, {}, defaults, bind );
+    CHECK( calls == 9 );
+    CHECK( bound[3].sampler == nullptr );
+}
+
 TEST_CASE( "fp3d_iris_indirect_runs_preserve_draw_boundaries", "[fp3d][iris]" )
 {
     fp3d_gpu::indexed_mesh mesh, other_mesh;
@@ -368,6 +565,18 @@ TEST_CASE( "fp3d_iris_indirect_runs_preserve_draw_boundaries", "[fp3d][iris]" )
     stage.draw_textures[2].emplace( 0, SDL_GPUTextureSamplerBinding{} );
     CHECK( stage.indexed_run_end( 0, stage.draws.size() ) == 2 );
     CHECK( stage.indexed_run_end( 2, stage.draws.size() ) == 3 );
+    stage.draw_textures[3] = stage.draw_textures.at( 2 );
+    CHECK( stage.indexed_run_end( 2, stage.draws.size() ) == 4 );
+    CHECK( stage.indexed_run_end( 2, 3 ) == 3 );
+    stage.draw_textures[3][0].sampler = reinterpret_cast<SDL_GPUSampler *>( &mesh );
+    CHECK( stage.indexed_run_end( 2, 4 ) == 3 );
+    stage.draw_textures[3][0] = { reinterpret_cast<SDL_GPUTexture *>( &mesh ), nullptr };
+    CHECK( stage.indexed_run_end( 2, 4 ) == 3 );
+    stage.draw_textures[3].clear();
+    stage.draw_textures[3][1] = {};
+    CHECK( stage.indexed_run_end( 2, 4 ) == 3 );
+    stage.draw_textures[3][0] = {};
+    CHECK( stage.indexed_run_end( 2, 4 ) == 3 );
     stage.draw_textures.clear();
     stage.draws[1].use_tangents = true;
     CHECK( stage.indexed_run_end( 0, 2 ) == 1 );
@@ -446,11 +655,11 @@ static void check_photon_terrain_tint( SDL_GPUDevice *device, const fp3d_iris::s
         SDL_CreateGPUTransferBuffer( device, &size ), release );
     REQUIRE( readback );
     fp3d_iris::scene_post::frame_slot slot;
-    std::array<int, 10> final_totals{};
-    std::array<Uint16, 10> packed_colors{};
+    std::array<int, 11> final_totals{};
+    std::array<Uint16, 11> packed_colors{};
     const std::array tints{ occluded_terrain_tint, occluded_terrain_tint, visible_terrain_tint,
                             visible_terrain_tint, visible_terrain_tint, visible_terrain_tint, visible_terrain_tint,
-                            visible_terrain_tint, visible_terrain_tint, visible_terrain_tint };
+                            visible_terrain_tint, visible_terrain_tint, visible_terrain_tint, visible_terrain_tint };
     fp3d_gpu::pbr_atlas normals( fp3d_gpu::pbr_atlas::encoding::lab_normals );
     fp3d_gpu::pbr_atlas specular( fp3d_gpu::pbr_atlas::encoding::lab_specular );
     std::uint16_t neutral_normal = 0;
@@ -509,6 +718,18 @@ static void check_photon_terrain_tint( SDL_GPUDevice *device, const fp3d_iris::s
                     prepared_world::iris_vehicle_instance{ vehicle_origin, vehicle_cutout ? .9f : .5f } );
             block.emplace( vehicle_origin, 8 );
             sky.emplace( vehicle_origin, 15 );
+        }
+        if( index == 10 ) {
+            // Submit a solid vertex-colour prop through the real pack and
+            // verify its body light in the G-buffer readback below.
+            world.iris_vehicle_instances.clear();
+            world.vrm_player_position = fp3d_vrm::vec3{};
+            block.emplace( scene.origin, 8 );
+            world.instances[0].offset[3] = 1.f;
+            const fp3d_iris::material_id_map entities( {} );
+            bind_held_prop_material( world.batches[0], "fixture", &entities, nullptr, graph.uses_basic() );
+            REQUIRE( iris_opaque_program( world.batches[0], graph ) == "gbuffers_entities" );
+            CHECK_FALSE( graph.shadow_program( false, world.batches[0].shadow_caster ).empty() );
         }
         REQUIRE( stage_instances( device, world.instances, instances, false ) );
         assign_iris_terrain_lights( world, scene.origin, block, sky );
@@ -1445,6 +1666,12 @@ TEST_CASE( "fp3d_iris_reports_real_pack_compile_coverage", "[.][iris_pack_covera
             set_iris_gpu_device( nullptr );
         }
     } compiler;
+    set_iris_gpu_device( device.get() );
+    const auto device_revision = selected_iris_pack().revision;
+    set_iris_gpu_device( device.get() );
+    CHECK( selected_iris_pack().revision == device_revision );
+    set_iris_gpu_device( nullptr );
+    CHECK( selected_iris_pack().revision != device_revision );
     set_iris_gpu_device( device.get() );
     REQUIRE( choose( pick ) );
     const char *qa_profile = std::getenv( "CATA_IRIS_TEST_PROFILE" );
@@ -3061,6 +3288,46 @@ TEST_CASE( "fp3d_iris_compiles_current_selection_in_background", "[.][iris_backg
         SDL_UnmapGPUTransferBuffer( device.get(), readback );
         SDL_ReleaseGPUTransferBuffer( device.get(), readback );
         SDL_ReleaseGPUFence( device.get(), fence );
+        if( variant == 0 ) {
+            fp3d_gpu::scene_target replacement;
+            REQUIRE( replacement.initialize( renderer.get(), 64, 1, true ) );
+            const auto original = slot.inputs;
+            auto changed = original;
+            changed.scene = fp3d_iris::borrow_scene_images( replacement );
+            CHECK( original.compatible( changed ) );
+            CHECK_FALSE( original.same_textures( changed ) );
+            ++changed.scene.depth.spec.height;
+            CHECK_FALSE( original.compatible( changed ) );
+            changed = original;
+            changed.pbr[0] = { atlas.get(), { target.color_format(), 1, 1 } };
+            CHECK_FALSE( original.compatible( changed ) );
+
+            const auto &before = slot.images->textures.images();
+            const auto output = std::find_if( before.begin(), before.end(), []( const auto &entry ) {
+                return entry.first.find( "display:" ) == 0;
+            } );
+            REQUIRE( output != before.end() );
+            const auto owned = *output;
+            const auto *converted = slot.scene_color.get();
+            command = SDL_AcquireGPUCommandBuffer( device.get() );
+            REQUIRE( command );
+            REQUIRE( record_world( command, replacement, world, atlas.get(), native_pipelines.pipelines,
+                                   meshes, instances.get(), native_pipelines.draw_commands.get() ) );
+            REQUIRE( post.record( command, replacement, slot, 0.f ) );
+            const auto &rebound = slot.images->textures.images();
+            CHECK( owned.second == rebound.at( owned.first ) );
+            CHECK( converted == slot.scene_color.get() );
+            CHECK( rebound.at( "colortex0:0" ) == ( converted ? converted : replacement.native_color() ) );
+            for( const auto *name : { "depthtex0:0", "depthtex1:0", "depthtex2:0" } ) {
+                if( rebound.count( name ) ) {
+                    CHECK( rebound.at( name ) == replacement.depth() );
+                }
+            }
+            fence = SDL_SubmitGPUCommandBufferAndAcquireFence( command );
+            REQUIRE( fence );
+            REQUIRE( SDL_WaitForGPUFences( device.get(), true, &fence, 1 ) );
+            SDL_ReleaseGPUFence( device.get(), fence );
+        }
     }
     // Make the unavailable resource a non-water requirement as well. The
     // successful water-only fallback must not hide a shared dependency error.
@@ -3719,6 +3986,27 @@ TEST_CASE( "fp3d_input_frame_advances_only_with_sdl_presentation",
     CHECK_FALSE( view.target_view() );
 }
 
+TEST_CASE( "fp3d_world_shares_completion_between_fence_poll_and_load_wait",
+           "[fp3d][gpu_presentation][nogame]" )
+{
+    fp3d_gpu::submission_completion fence;
+    int polls = 0;
+    int retired = 0;
+    const auto query = [&] { return ++polls >= 2; };
+    const auto retire = [&] { ++retired; };
+    for( int submission = 1; submission <= 2; ++submission ) {
+        fence.submitted();
+        polls = 0;
+        CHECK_FALSE( fence.check( query, retire ) );
+        CHECK( retired == submission - 1 );
+        CHECK( fence.check( query, retire ) );
+        CHECK( fence.check( query, retire ) );
+        CHECK( fence.check( [] { return false; }, retire ) );
+        CHECK( polls == 2 );
+        CHECK( retired == submission );
+    }
+}
+
 TEST_CASE( "fp3d_world_prepares_at_most_once_while_a_submission_is_busy",
            "[fp3d][gpu_presentation]" )
 {
@@ -3866,6 +4154,40 @@ TEST_CASE( "fp3d_iris_collects_prepared_water_without_wet_pavement", "[fp3d][iri
     CHECK( resident_constants == std::array<float, 8>{ 4, 2, -3, 0, 16, 240, 10001, 0 } );
     CHECK( dynamic_constants == std::array<float, 8>{ 0, 0, 0, 0, 16, 240, 10001, 0 } );
 
+    resident_water.reflective_batches.push_back( { { 0, 6, 1, 1 }, {},
+                                                 reflective_surface::water_shallow } );
+    fp3d_iris::graphics_stage repeated;
+    const auto water = bind_iris_water_draws( resident_water, meshes, vertex, materials, {},
+                       { 16.f, 240.f }, repeated );
+    REQUIRE( water.error.empty() );
+    CHECK( water.water_instances == 4 );
+    REQUIRE( repeated.draws.size() == 3 );
+    CHECK( repeated.draws.back().first_instance == 1 );
+    REQUIRE( repeated.draw_vertex_constants.size() == 3 );
+    CHECK( repeated.draw_vertex_constants.changes().size() == 2 );
+    CHECK( repeated.draw_vertex_constants[2] == stage.draw_vertex_constants[1] );
+
+    prepared_world far_scene;
+    for( unsigned id : { 3u, 3u, 15u, 15u } ) {
+        batch entry{ 0, 6, static_cast<Uint32>( far_scene.batches.size() ), 1 };
+        entry.horizons = true;
+        entry.dh_material = id;
+        far_scene.batches.push_back( entry );
+    }
+    far_scene.batches.back().resident = true;
+    fp3d_iris::graphics_stage distant;
+    const auto far_result = bind_iris_dh_draws( far_scene, meshes, vertex, &vertex, {}, distant, false );
+    REQUIRE( far_result.error.empty() );
+    REQUIRE( far_result.missing.empty() );
+    REQUIRE( distant.draws.size() == 4 );
+    for( const auto *constants : { &distant.draw_vertex_constants, &distant.draw_fragment_constants } ) {
+        REQUIRE( constants->size() == 4 );
+        CHECK( constants->changes().size() == 3 );
+        CHECK( ( *constants )[0] == ( *constants )[1] );
+        CHECK( ( *constants )[1] != ( *constants )[2] );
+        CHECK( ( *constants )[2] != ( *constants )[3] );
+    }
+
     prepared_world glazing;
     glazing.has_iris_glass = true;
     glazing.batches.push_back( { 0, 6, 0, 1 } );
@@ -4000,6 +4322,71 @@ TEST_CASE( "fp3d_pickup_highlight_is_scoped_to_the_selected_container",
     } ) );
 }
 
+static constexpr const char *udp_terrain_kits[] = {
+    "t_trunk", "t_wall_wattle_half", "t_rock_wall_half",
+    "t_wall_half", "t_brick_wall_halfway", "t_adobe_brick_wall_halfway",
+    "t_wall_log_half", "t_sconc_wall_halfway", "t_strconc_wall_halfway",
+    "t_scrap_wall_halfway", "t_rad_platform", "t_utility_light",
+    "t_LIXA_laser", "t_m_frame", "t_palisade_gate_o",
+    "t_rope_up", "t_sunkenhelicopter_windshield_n", "t_rockyobstacle",
+    "t_scaffolding_pipe_down", "t_scaffolding_pipe_up", "t_scaffolding_pipe_updown",
+    "t_skylight_frame", "t_vitrified_fence_post", "t_wattle_fence_posts",
+    "t_vitrified_fence_barbed", "t_gutter", "t_gutter_drop",
+    "t_vitrified_gutter_drop", "t_pit_shallow", "t_pit_straw",
+    "t_pit_BEM_human_sample", "t_pit_spiked", "t_pit_corpsed",
+    "t_pit_covered", "t_pit_glass_covered", "t_pit_spiked_covered",
+    "t_slope_down", "t_slope_up", "t_triffid_slope_down",
+    "t_triffid_slope_up", "t_dirtmoundfloor", "t_sandmound",
+    "t_claymound", "t_claymound_underground", "t_vitrified_soil_talker",
+    "t_fungus_colony", "t_fungus_mound", "t_manhole",
+    "t_den_large", "t_den_small", "t_dock_deep_frame",
+    "t_metal_dock_deep_frame", "t_resin_hole", "t_support_l",
+    "t_support_s", "t_nm_brain", "t_orifice",
+    "t_vitrified_column", "t_wall_lighthouse_lens"
+};
+
+TEST_CASE( "fp3d_udp_terrain_kits_have_geometry_and_valid_crops", "[fp3d][gpu_presentation]" )
+{
+    using namespace fp3d_gpu_world_qa;
+    for( const char *id : udp_terrain_kits ) {
+        CAPTURE( id );
+        const auto *prop = fp3d_furniture::world_prop( id );
+        REQUIRE( prop );
+        const auto &parts = fp3d_furniture::parts( prop->shape );
+        REQUIRE_FALSE( parts.empty() );
+        for( size_t i = 0; i < parts.size(); ++i ) {
+            const auto r = fp3d_furniture::world_prop_shell( *prop, i );
+            CHECK( r[0] >= 0 );
+            CHECK( r[1] >= 0 );
+            CHECK( r[2] >= r[0] );
+            CHECK( r[3] >= r[1] );
+            CHECK( r[2] <= 31 );
+            CHECK( r[3] <= 31 );
+            CHECK( parts[i].top > parts[i].bottom );
+        }
+        model_key model{ shape::built_terrain };
+        model.terrain_id = id;
+        fp3d_geometry::mesh mesh;
+        emit_model( model, mesh );
+        REQUIRE_FALSE( mesh.indices.empty() );
+        for( const auto &v : mesh.vertices ) {
+            REQUIRE( std::isfinite( v.position[1] ) );
+        }
+    }
+    for( const char *id : { "f_decorative_tree", "f_mutant_tree_sprout", "f_plant_seed",
+                           "t_bamboo", "t_bamboo_tall", "t_bamboo_dead", "t_bamboo_long",
+                           "t_bamboo_harvested", "t_tree_apple_vitrified" } ) {
+        CHECK_FALSE( fp3d_furniture::world_prop( id ) );
+    }
+    using terrain = fp3d_snapshot::terrain_kind;
+    CHECK( fp3d_snapshot::terrain_shape( "t_nl_door_c" ) == terrain::closed_door );
+    CHECK( fp3d_snapshot::terrain_shape( "t_nl_door_l" ) == terrain::closed_door );
+    CHECK( fp3d_snapshot::terrain_shape( "t_tree_apple_vitrified" ) == terrain::floor );
+    CHECK( fp3d_pit::surface_height( "t_pit_covered" ) == 0.f );
+    CHECK( fp3d_pit::surface_height( "t_pit_shallow" ) < 0.f );
+    CHECK( fp3d_pit::surface_height( "t_pit_shallow" ) > fp3d_pit::bottom );
+}
+
 TEST_CASE( "fp3d_models_the_cut_stump_at_ground_level",
            "[fp3d][gpu_presentation]" )
 {
@@ -4009,7 +4396,8 @@ TEST_CASE( "fp3d_models_the_cut_stump_at_ground_level",
     CHECK( std::string_view( model->art ) == "t_stump" );
     CHECK_FALSE( fp3d_furniture::world_prop( "t_tree" ) );
     CHECK_FALSE( fp3d_furniture::world_prop( "t_tree_young" ) );
-    CHECK_FALSE( fp3d_furniture::world_prop( "t_trunk" ) );
+    REQUIRE( fp3d_furniture::world_prop( "t_trunk" ) );
+    CHECK( fp3d_furniture::world_prop( "t_trunk" )->shape != model->shape );
     model_key stump{ shape::built_terrain };
     stump.terrain_id = "t_stump";
     fp3d_geometry::mesh mesh;
@@ -4022,6 +4410,508 @@ TEST_CASE( "fp3d_models_the_cut_stump_at_ground_level",
         return vertex.position[1] < .12f && std::abs( vertex.position[0] ) > .30f;
     } ) );
 }
+
+TEST_CASE( "fp3d_pits_share_lowered_mesh_edges_and_native_tile_connections", "[fp3d][ground_terrain]" )
+{
+    using namespace fp3d_gpu_world_qa;
+    fp3d_snapshot::scene_snapshot scene;
+    scene.origin = tripoint_abs_ms( 64, 64, 0 );
+    for( int y = 0; y < 2; ++y ) {
+        for( int x = 0; x < 2; ++x ) {
+            auto &tile = scene.cells.emplace_back();
+            tile.position = scene.origin + tripoint_rel_ms( x, y, 0 );
+            tile.terrain = x ? "t_pit_glass" : "t_pit";
+        }
+    }
+    auto &covered = scene.cells.emplace_back();
+    covered.position = scene.origin + tripoint_rel_ms::north;
+    covered.terrain = "t_pit_covered";
+    fp3d_snapshot::connect_ground_terrain( scene );
+    CHECK( fp3d_materials::terrain_key( scene.cells.front() ) == "$ground:11:t_pit" );
+    CHECK( fp3d_materials::terrain_key( scene.cells[1] ) == "$ground:5:t_pit_glass" );
+    const auto lookup = [&]( const tripoint_abs_ms &p ) -> const fp3d_snapshot::cell * {
+        const auto found = std::find_if( scene.cells.begin(), scene.cells.end(),
+        [&]( const auto &tile ) { return tile.position == p; } );
+        return found == scene.cells.end() ? nullptr : &*found;
+    };
+    model_key pit{ shape::pit };
+    pit.fence_links = fp3d_pit::mesh_links( scene.origin, lookup );
+    CHECK( pit.fence_links == ( fp3d_pit::east | fp3d_pit::south | fp3d_pit::southeast ) );
+    fp3d_geometry::mesh mesh;
+    emit_model( pit, mesh );
+    REQUIRE_FALSE( mesh.indices.empty() );
+    for( const auto &vertex : mesh.vertices ) {
+        const auto [x, y, z] = vertex.position;
+        CHECK( vertex.normal[1] > 0.f );
+        CHECK( vertex.uv == std::array<float, 2>{ x + .5f, z + .5f } );
+        if( z == -.5f ) {
+            CHECK( y == 0.f );
+        } else if( x == .5f ) {
+            CHECK( y == fp3d_pit::bottom );
+        }
+    }
+    const auto hit = fp3d_targeting::ray( scene, 0.f, 90.f, { 0.f, 0.f, 4.f }, 8.f );
+    REQUIRE( hit );
+    CHECK( hit->position == scene.origin );
+    REQUIRE( hit->outline );
+    CHECK( hit->outline->corners[2][1] == fp3d_pit::bottom );
+}
+
+TEST_CASE( "fp3d_small_switchgear_has_its_own_panel_and_cabinet_mesh", "[fp3d][roof_props]" )
+{
+    using namespace fp3d_gpu_world_qa;
+    const auto *prop = fp3d_furniture::world_prop( "t_switchgear_s" );
+    REQUIRE( prop );
+    CHECK( std::string_view( prop->art ) == "t_switchgear_s" );
+    const auto &parts = fp3d_furniture::parts( prop->shape );
+    REQUIRE( prop->panel_part == 1 );
+    REQUIRE( parts.size() == 4 );
+    CHECK( parts[1].z > parts[0].z + parts[0].depth * .5f );
+    model_key cabinet{ shape::built_terrain };
+    cabinet.terrain_id = "t_switchgear_s";
+    fp3d_geometry::mesh mesh;
+    emit_model( cabinet, mesh );
+    REQUIRE( mesh.indices.size() > 36 );
+    CHECK( std::any_of( mesh.vertices.begin(), mesh.vertices.end(), []( const auto &vertex ) {
+        return vertex.position[1] == 1.275f;
+    } ) );
+}
+
+TEST_CASE( "fp3d_paired_wooden_doors_open_at_the_outer_jambs", "[fp3d][shop_geometry]" )
+{
+    using namespace fp3d_gpu_world_qa;
+    for( const bool along_x : { false, true } ) {
+        const auto axis = along_x ? tripoint_rel_ms::east : tripoint_rel_ms::north;
+        std::array<fp3d_snapshot::cell, 4> cells;
+        for( int i = 0; i < 4; ++i ) {
+            cells[i].position = tripoint_abs_ms::zero + axis * i;
+            const bool door = i == 1 || i == 2;
+            cells[i].terrain = door ? "t_door_o" : "t_wall";
+            cells[i].kind = door ? kind::open_door : kind::wall;
+        }
+        const auto known = [&]( const tripoint_abs_ms &p ) -> const fp3d_snapshot::cell * {
+            const auto found = std::find_if( cells.begin(), cells.end(),
+            [&]( const auto &tile ) { return tile.position == p; } );
+            return found == cells.end() ? nullptr : &*found;
+        };
+        for( int i : { 1, 2 } ) {
+            model_key model{ shape::door };
+            model.door_kind = kind::open_door;
+            model.quarter_turns = fp3d_scene::opening_turn( cells[i], known );
+            CHECK( model.quarter_turns == !along_x );
+            model.door_partner_side = fp3d_scene::wooden_door_partner( cells[i], along_x, known );
+            CHECK( model.door_partner_side == ( i == 1 ? 1 : -1 ) );
+            for( float swing : { -1.f, 1.f } ) {
+                model.door_swing = swing;
+                fp3d_geometry::mesh door;
+                emit_model( model, door );
+                REQUIRE_FALSE( door.vertices.empty() );
+                for( const auto &vertex : door.vertices ) {
+                    if( vertex.position[1] < 2.1f ) {
+                        const float local_x = along_x ? vertex.position[0] : -vertex.position[2];
+                        CHECK( local_x * model.door_partner_side < -.35f );
+                    }
+                }
+            }
+        }
+        cells[1].kind = kind::closed_door;
+        cells[1].terrain = "t_door_c";
+        CHECK( fp3d_scene::wooden_door_partner( cells[2], along_x, known ) == -1 );
+    }
+}
+
+TEST_CASE( "fp3d_broken_glass_walls_keep_only_the_sill_and_shards", "[fp3d][shop_geometry]" )
+{
+    using namespace fp3d_gpu_world_qa;
+    model_key model{ shape::glass_barrier };
+    model.terrain_id = "t_broken_glass_wall_floor";
+    model.fence_links = 0b1010;
+    for( const bool covered : { false, true } ) {
+        model.upper_floor = covered;
+        fp3d_geometry::mesh broken;
+        emit_model( model, broken );
+        REQUIRE_FALSE( broken.vertices.empty() );
+        CHECK( std::all_of( broken.vertices.begin(), broken.vertices.end(), []( const auto &v ) {
+            return v.position[1] <= .42f;
+        } ) );
+        CHECK( std::any_of( broken.vertices.begin(), broken.vertices.end(), []( const auto &v ) {
+            return v.position[1] > .25f;
+        } ) );
+    }
+}
+
+TEST_CASE( "fp3d_clothing_rail_is_open_and_both_consoles_share_the_same_cube", "[fp3d][shop_geometry]" )
+{
+    using namespace fp3d_gpu_world_qa;
+    const auto rail = fp3d_furniture::describe( "f_clothing_rail" );
+    REQUIRE( rail );
+    const auto &parts = fp3d_furniture::parts( rail->shape );
+    CHECK( std::count_if( parts.begin(), parts.end(), []( const auto &p ) { return p.bottom == 0.f; } ) == 4 );
+    CHECK( std::none_of( parts.begin(), parts.end(), []( const auto &p ) {
+        return p.width > .5f && p.depth > .07f;
+    } ) );
+    const auto model = []( const char *id ) {
+        const auto console = fp3d_furniture::describe( id );
+        REQUIRE( console );
+        model_key key{ shape::furniture };
+        key.furniture_id = id;
+        key.furniture_shape = console->shape;
+        fp3d_geometry::mesh mesh;
+        emit_model( key, mesh );
+        return mesh;
+    };
+    const auto intact = model( "f_console" );
+    const auto broken = model( "f_console_broken" );
+    REQUIRE_FALSE( intact.indices.empty() );
+    CHECK( intact.indices == broken.indices );
+    REQUIRE( intact.vertices.size() == broken.vertices.size() );
+    for( size_t i = 0; i < intact.vertices.size(); ++i ) {
+        CHECK( intact.vertices[i].position == broken.vertices[i].position );
+    }
+}
+
+static const std::vector<std::string> stone_ids{
+    "f_boulder_large", "f_boulder_medium", "f_boulder_small", "f_slab",
+    "f_rubble_rock", "f_firering", "f_vitrified_firering", "t_drystone_wall_half",
+    "f_rock_large_mound_tall", "f_rock_mound_tall", "f_pebble_mound_tall", "f_gravel_mound_tall",
+    "f_rock_large_mound_mid", "f_rock_mound_mid", "f_pebble_mound_mid", "f_gravel_mound_mid",
+    "f_rock_large_mound_short", "f_rock_mound_short", "f_pebble_mound_short", "f_gravel_mound_short",
+    "t_rock", "t_rock_red", "t_rock_green", "t_rock_blue",
+    "t_rock_smooth", "t_rock_wall", "t_drystone_wall", "t_nether_basalt",
+    "rock", "rock_large", "field_stone", "sharp_rock",
+    "rock_flaking", "flint", "pebble", "material_gravel",
+    "feral_human_thrown_rock", "boulder_anvil", "material_limestone", "material_shrd_limestone",
+    "material_rocksalt", "spiral_stone", "vortex_stone", "f_rubble",
+    "t_coast_rock_surf", "t_railroad_rubble"
+};
+
+TEST_CASE( "fp3d_stone_mesh_bounds_and_connections", "[fp3d][stone]" )
+{
+    using namespace fp3d_gpu_world_qa;
+    CHECK_FALSE( fp3d_stone::furniture_art( "f_clay_mound_mid" ).source );
+    CHECK_FALSE( fp3d_stone::furniture_art( "t_rockyobstacle" ).source );
+    CHECK_FALSE( fp3d_stone::wall( "t_rock_wall_half" ) );
+    for( const auto &id : stone_ids ) {
+        CAPTURE( id );
+        fp3d_geometry::mesh mesh;
+        if( fp3d_stone::wall( id ) ) {
+            model_key model{ shape::open_wall };
+            model.terrain_id = id;
+            model.wall_hidden_sides = 14;
+            emit_model( model, mesh );
+            REQUIRE_FALSE( mesh.vertices.empty() );
+            CHECK( std::all_of( mesh.vertices.begin(), mesh.vertices.end(), []( const auto &v ) {
+                return v.normal[2] < 0.f;
+            } ) );
+            mesh = {};
+            model.type = shape::capped_wall;
+            model.wall_hidden_sides = 15;
+            emit_model( model, mesh );
+            CHECK( mesh.indices.size() == 6 );
+            continue;
+        }
+        if( fp3d_stone::ground( id ) ) {
+            model_key floor{ shape::floor };
+            floor.terrain_id = id;
+            emit_model( floor, mesh );
+            CHECK( mesh.indices.size() > 72 );
+            continue;
+        }
+        if( id.compare( 0, 2, "f_" ) == 0 || id == "t_drystone_wall_half" ) {
+            if( id != "f_rubble" ) {
+                REQUIRE( fp3d_stone::furniture_art( id ).source );
+            }
+            model_key model{ shape::furniture };
+            model.furniture_id = id;
+            if( id != "t_drystone_wall_half" ) {
+                const auto prop = fp3d_furniture::describe( id );
+                REQUIRE( prop );
+                model.furniture_shape = prop->shape;
+            }
+            emit_model( model, mesh );
+        } else {
+            const auto loose = fp3d_stone::item( id );
+            REQUIRE( loose.art.source );
+            fp3d_stone::loose_mesh( mesh, id, loose );
+        }
+        REQUIRE( mesh.indices.size() > 36 );
+        CHECK( std::all_of( mesh.vertices.begin(), mesh.vertices.end(), []( const auto &v ) {
+            return std::abs( v.position[0] ) <= .5001f && std::abs( v.position[2] ) <= .5001f &&
+                   v.position[1] >= 0 && v.position[1] < 2 && v.uv[0] >= 0 && v.uv[0] <= 1 &&
+                   v.uv[1] >= 0 && v.uv[1] <= 1 &&
+                   std::abs( std::hypot( v.normal[0], v.normal[1], v.normal[2] ) - 1.f ) < .001f;
+        } ) );
+    }
+}
+
+#ifdef _WIN32
+template<typename Capture>
+static void with_undead_d3d12( const Capture &capture )
+{
+    const char *tiles = std::getenv( "CATA_UNDEAD_TILESET_DIR" );
+    REQUIRE( tiles );
+    REQUIRE( SDL_InitSubSystem( SDL_INIT_VIDEO ) );
+    on_out_of_scope quit_video( [] { SDL_QuitSubSystem( SDL_INIT_VIDEO ); } );
+    std::unique_ptr<SDL_GPUDevice, decltype( &SDL_DestroyGPUDevice )> device(
+        SDL_CreateGPUDevice( SDL_GPU_SHADERFORMAT_DXBC | SDL_GPU_SHADERFORMAT_DXIL, false,
+                             "direct3d12" ), SDL_DestroyGPUDevice );
+    REQUIRE( device );
+    SDL_Renderer_Ptr renderer( SDL_CreateGPURenderer( device.get(), nullptr ) );
+    REQUIRE( renderer );
+    const auto old_tilesets = TILESETS;
+    on_out_of_scope restore_tilesets( [&] { TILESETS = old_tilesets; } );
+    TILESETS["UNDEAD_PEOPLE_BASE"] = cata_path( cata_path::root_path::unknown,
+                                    std::filesystem::u8path( tiles ) );
+    tileset_cache cache;
+    const GeometryRenderer_Ptr geometry;
+    const auto old_context = tilecontext;
+    on_out_of_scope restore_context( [&] { tilecontext = old_context; } );
+    tilecontext = std::make_shared<cata_tiles>( renderer, geometry, cache );
+    const auto set = cache.load_tileset( "UNDEAD_PEOPLE_BASE", renderer, false, false, false, true );
+    REQUIRE( set->get_tileset_id() == "UNDEAD_PEOPLE_BASE" );
+    fp3d_materials::set_tileset( set, renderer );
+    on_out_of_scope release_material( [] { fp3d_materials::release(); } );
+    capture( renderer.get() );
+}
+
+TEST_CASE( "fp3d_undead_stone_capture", "[.][undead_stone_capture]" )
+{
+    using namespace fp3d_gpu_world_qa;
+    const char *output = std::getenv( "CATA_UNDEAD_KIT_CAPTURE" );
+    REQUIRE( output );
+    with_undead_d3d12( [&]( SDL_Renderer *renderer ) {
+        // Keep the loose items close to the camera at their real pickup scale.
+        const std::array<size_t, 8> pages{ 0, 8, 20, 24, 28, 38, 43, stone_ids.size() };
+        for( size_t page = 0; page + 1 < pages.size(); ++page ) {
+            fp3d_snapshot::scene_snapshot scene;
+            scene.origin = tripoint_abs_ms( 64, 64, 0 );
+            scene.sky.daylight = 1.f;
+            const bool loose = page == 4 || page == 5;
+            const bool wall = page == 2 || page == 3;
+            for( int y = -7; y <= 3; ++y ) {
+                for( int x = -6; x <= 6; ++x ) {
+                    auto &tile = scene.cells.emplace_back();
+                    tile.position = scene.origin + tripoint_rel_ms( x, y, 0 );
+                    tile.terrain = "t_dirt";
+                    const int row = loose ? y + 1 : y / 2 + ( wall || page == 6 ? 0 : page == 1 ? 2 : 1 );
+                    const int column = loose ? x + 2 : ( x + 3 ) / 2;
+                    if( row < 0 || column < 0 || column >= ( loose ? 5 : 4 ) ||
+                        ( !loose && ( y % 2 || x % 2 == 0 || x < -3 ) ) ) {
+                        continue;
+                    }
+                    const size_t i = pages[page] + row * ( loose ? 5 : 4 ) + column;
+                    if( i >= pages[page + 1] ) { continue; }
+                    const auto &id = stone_ids[i];
+                    if( loose ) {
+                        auto &item = scene.sprites.emplace_back();
+                        item.kind = fp3d_snapshot::sprite_kind::item;
+                        item.position = tile.position;
+                        item.id = id;
+                        item.height = .45f;
+                    } else if( id[0] == 't' ) {
+                        tile.terrain = id;
+                        tile.kind = fp3d_snapshot::terrain_shape( id );
+                    } else {
+                        tile.furniture = fp3d_furniture::describe( id );
+                    }
+                }
+            }
+            const fp3d_camera::pose view{ 0.f, wall ? 16.f : 36.f,
+                { 0.f, loose ? 1.2f : wall ? 3.1f : 2.05f, loose ? 1.2f : wall ? 2.f : 2.3f } };
+            const auto world = prepare( scene, view, true, 1280, 800, true );
+            REQUIRE( world );
+            if( loose ) {
+                CHECK( world->sprite_count == pages[page + 1] - pages[page] );
+            }
+            for( size_t i = pages[page]; i < pages[page + 1]; ++i ) {
+                const auto &id = stone_ids[i];
+                CAPTURE( id );
+                if( fp3d_stone::ground( id ) ) {
+                    CHECK( fp3d_materials::lookup_gpu( id ) );
+                } else if( wall ) {
+                    CHECK( fp3d_materials::lookup_gpu( id ) );
+                    CHECK( fp3d_snapshot::terrain_shape( id ) == fp3d_snapshot::terrain_kind::wall );
+                } else {
+                    CHECK( fp3d_materials::lookup_furniture_gpu( id, 0 ).side );
+                }
+            }
+            REQUIRE( SDL_RenderPresent( renderer ) );
+            const auto path = std::string( output ) + std::to_string( page ) + ".bmp";
+            REQUIRE( render_after_present( renderer, *world, path.c_str() ) );
+            if( page == 4 ) {
+                // Selecting one stone must leave the other stack's badge intact.
+                scene.sprites[1].multiple_items = true;
+                const auto &stone = scene.sprites.front();
+                const fp3d_compositor::pickup_highlight pickup{
+                    fp3d_compositor::pickup_highlight::kind::item, stone.position, stone.id, {}
+                };
+                const auto highlighted = prepare( scene, view, false, 1280, 800, true, false, false, false,
+                                                  nullptr, nullptr, nullptr, false, &pickup );
+                REQUIRE( highlighted );
+                CHECK( fp3d_materials::lookup_gpu( "$status:highlight_item" ) );
+                CHECK( std::count_if( highlighted->instances.begin(), highlighted->instances.end(),
+                []( const auto &entry ) {
+                    return entry.offset[3] == fp3d_gpu::white_model_material;
+                } ) == 1 );
+            }
+        }
+    } );
+}
+
+TEST_CASE( "fp3d_undead_terrain_kit_capture", "[.][undead_kit_capture]" )
+{
+    using namespace fp3d_gpu_world_qa;
+    const char *output = std::getenv( "CATA_UNDEAD_KIT_CAPTURE" );
+    REQUIRE( output );
+    with_undead_d3d12( [&]( SDL_Renderer *renderer ) {
+        std::vector<std::string> ids( std::begin( udp_terrain_kits ), std::end( udp_terrain_kits ) );
+        ids.insert( ids.end(), { "t_nl_door_c", "t_nl_door_l" } );
+        const std::map<std::string, float> plants{
+            { "t_bamboo", .24f }, { "t_bamboo_harvested", .14f }, { "t_bamboo_long", .72f },
+            { "t_bamboo_tall", 1.95f }, { "t_bamboo_dead", 1.48f }, { "f_plant_seed", .02f },
+            { "f_decorative_tree", 1.95f }, { "f_mutant_tree_sprout", .19f },
+            { "t_tree_apple_vitrified", 4.6f }
+        };
+        for( const auto &plant : plants ) {
+            ids.push_back( plant.first );
+        }
+        for( size_t base = 0; base < ids.size(); base += 8 ) {
+            fp3d_snapshot::scene_snapshot scene;
+            scene.origin = tripoint_abs_ms( 64, 64, 0 );
+            scene.sky.daylight = 1.f;
+            for( int y = -6; y <= 2; ++y ) {
+                for( int x = -5; x <= 5; ++x ) {
+                    auto &tile = scene.cells.emplace_back();
+                    tile.position = scene.origin + tripoint_rel_ms( x, y, 0 );
+                    tile.terrain = "t_dirt";
+                    if( ( y == -3 || y == 0 ) && x % 2 && std::abs( x ) <= 3 ) {
+                        const size_t i = base + ( y == 0 ? 4 : 0 ) + ( x + 3 ) / 2;
+                        if( i >= ids.size() ) { continue; }
+                        const auto &id = ids[i];
+                        if( id[0] == 't' ) {
+                            tile.terrain = id;
+                            tile.kind = fp3d_snapshot::terrain_shape( id );
+                            const auto &ter = ter_str_id( id ).obj();
+                            tile.goes_up = ter.has_flag( ter_furn_flag::TFLAG_GOES_UP );
+                            tile.goes_down = ter.has_flag( ter_furn_flag::TFLAG_GOES_DOWN );
+                        }
+                        if( plants.count( id ) ) {
+                            tile.vegetation = id;
+                            tile.vegetation_height = plants.at( id );
+                        }
+                    }
+                }
+            }
+            const fp3d_camera::pose view{ 0.f, 36.f, { 0.f, 4.6f, 5.f } };
+            const auto world = prepare( scene, view, true, 1280, 800, true );
+            REQUIRE( world );
+            for( size_t i = base; i < std::min( base + 8, ids.size() ); ++i ) {
+                const auto &id = ids[i];
+                CAPTURE( id );
+                if( plants.count( id ) ) {
+                    CHECK( fp3d_materials::lookup_gpu( "$plant:" + id ) );
+                } else if( i < std::size( udp_terrain_kits ) ) {
+                    CHECK( fp3d_materials::lookup_furniture_gpu( id, 0 ).side );
+                } else {
+                    CHECK( fp3d_materials::lookup_gpu( id ) );
+                }
+            }
+            REQUIRE( SDL_RenderPresent( renderer ) );
+            const std::string path = std::string( output ) + std::to_string( base / 8 ) + ".bmp";
+            REQUIRE( render_after_present( renderer, *world, path.c_str() ) );
+        }
+    } );
+}
+
+TEST_CASE( "fp3d_undead_pits_and_switchgear_d3d12_capture", "[.][undead_pit_capture]" )
+{
+    using namespace fp3d_gpu_world_qa;
+    const char *output = std::getenv( "CATA_UNDEAD_PIT_CAPTURE" );
+    REQUIRE( output );
+    with_undead_d3d12( [&]( SDL_Renderer *renderer ) {
+        fp3d_snapshot::scene_snapshot scene;
+        scene.origin = tripoint_abs_ms( 64, 64, 0 );
+        scene.sky.daylight = 1.f;
+        for( int y = -9; y <= 3; ++y ) {
+            for( int x = -7; x <= 7; ++x ) {
+                auto &tile = scene.cells.emplace_back();
+                tile.position = scene.origin + tripoint_rel_ms( x, y, 0 );
+                tile.terrain = "t_dirt";
+                if( ( x >= -4 && x <= -2 && y >= -4 && y <= -2 ) || ( x == -3 && y == -1 ) ) {
+                    tile.terrain = "t_pit";
+                } else if( ( x >= 0 && x <= 2 && y == -4 ) || ( x == 1 && y == -3 ) ||
+                           ( x == 2 && y == -1 ) ) {
+                    tile.terrain = "t_pit_glass";
+                } else if( x == 4 && y == -3 ) {
+                    tile.terrain = "t_switchgear_s";
+                    tile.kind = kind::wall;
+                }
+            }
+        }
+        fp3d_snapshot::connect_ground_terrain( scene );
+        const fp3d_camera::pose view{ 0.f, 65.f, { 0.f, .7f, 6.3f } };
+        const auto world = prepare( scene, view, true, 960, 720, true );
+        REQUIRE( world );
+        REQUIRE( fp3d_materials::lookup_gpu( "$ground:0:t_pit_glass" ) );
+        REQUIRE( fp3d_materials::lookup_gpu( "$ground:15:t_pit" ) );
+        const auto breaker_panel = fp3d_materials::lookup_furniture_gpu( "t_switchgear_s", 1 );
+        REQUIRE( breaker_panel.front );
+        REQUIRE( breaker_panel.side );
+        CHECK( breaker_panel.front->bottom > breaker_panel.side->bottom );
+        REQUIRE( SDL_RenderPresent( renderer ) );
+        REQUIRE( render_after_present( renderer, *world, output ) );
+    } );
+}
+
+TEST_CASE( "fp3d_undead_shop_models_d3d12_capture", "[.][undead_shop_capture]" )
+{
+    using namespace fp3d_gpu_world_qa;
+    const char *output = std::getenv( "CATA_UNDEAD_SHOP_CAPTURE" );
+    REQUIRE( output );
+    with_undead_d3d12( [&]( SDL_Renderer *renderer ) {
+        fp3d_snapshot::scene_snapshot scene;
+        scene.origin = tripoint_abs_ms( 64, 64, 0 );
+        scene.sky.daylight = 1.f;
+        for( int y = -7; y <= 3; ++y ) {
+            for( int x = -7; x <= 7; ++x ) {
+                auto &tile = scene.cells.emplace_back();
+                tile.position = scene.origin + tripoint_rel_ms( x, y, 0 );
+                tile.terrain = "t_floor";
+                if( y == -4 && x >= -5 && x <= 4 ) {
+                    if( x == -4 || x == -3 ) {
+                        tile.terrain = "t_door_o";
+                        tile.kind = kind::open_door;
+                    } else if( x == 0 || x == 1 ) {
+                        tile.terrain = "t_broken_glass_wall_floor";
+                        tile.kind = kind::glass;
+                    } else {
+                        tile.terrain = "t_concrete_wall";
+                        tile.kind = kind::wall;
+                    }
+                }
+                if( y == -1 && x >= -3 && x <= 3 && x % 2 != 0 ) {
+                    tile.furniture = fp3d_furniture::describe( x == -3 ? "f_clothing_rail" :
+                                     x == -1 ? "f_mannequin" : x == 1 ? "f_console" : "f_console_broken" );
+                    REQUIRE( tile.furniture );
+                }
+            }
+        }
+        const fp3d_camera::pose view{ 0.f, 39.f, { 0.f, 5.4f, 4.5f } };
+        const auto world = prepare( scene, view, true, 960, 640, true );
+        REQUIRE( world );
+        CHECK( world->door_count == 2 );
+        CHECK( world->furniture_count == 4 );
+        for( const char *id : { "f_clothing_rail", "f_mannequin", "f_console", "f_console_broken" } ) {
+            CAPTURE( id );
+            const auto art = fp3d_materials::lookup_furniture_gpu( id, 0 );
+            CHECK( art.front );
+            CHECK( art.top );
+        }
+        REQUIRE( SDL_RenderPresent( renderer ) );
+        REQUIRE( render_after_present( renderer, *world, output ) );
+    } );
+}
+#endif
 
 TEST_CASE( "fp3d_rooftop_vent_and_telecom_cabinets_use_distinct_opaque_meshes",
            "[fp3d][gpu_presentation][roof_props]" )
@@ -4128,6 +5018,118 @@ TEST_CASE( "fp3d_third_person_player_routes_close_body_to_translucent_presentati
     REQUIRE( near_sprite->blend_end > near_sprite->badge_end );
     const auto &sprite = near_sprite->batches[near_sprite->badge_end];
     CHECK( near_sprite->instances.at( sprite.first_instance ).tint[3] == Approx( .2f ) );
+}
+
+TEST_CASE( "fp3d_creature_shadow_receiver_tracks_the_billboard_plane",
+           "[fp3d][gpu_presentation][creature_shadow]" )
+{
+    using namespace fp3d_snapshot;
+    scene_snapshot scene;
+    scene.origin = tripoint_abs_ms( 64, 64, 0 );
+    auto &actor = scene.sprites.emplace_back();
+    actor.position = scene.origin;
+    actor.kind = GENERATE( sprite_kind::monster, sprite_kind::character );
+    actor.id = actor.kind == sprite_kind::monster ? "mon_zombie" : "npc_male";
+    const bool overhead = GENERATE( false, true );
+    for( float yaw : { 0.f, 37.f, 90.f, 173.f, 270.f } ) {
+        CAPTURE( yaw, overhead );
+        const auto view = fp3d_camera::orbit_pose( { yaw, overhead ? 55.f : 10.f, 5.f }, 0, 0 );
+        auto world = fp3d_gpu_world_qa::prepare( scene, view, overhead );
+        REQUIRE( world );
+        REQUIRE( world->sprite_count == 1 );
+        const auto draw = std::find_if( world->batches.begin(), world->batches.end(), []( const auto &b ) {
+            return b.shadow_caster == fp3d_gpu_world_qa::iris_caster::entity;
+        } );
+        REQUIRE( draw != world->batches.end() );
+        REQUIRE( draw->index_count == 6 );
+        const auto vertex = [&]( unsigned i ) -> const auto & {
+            return world->geometry.vertices.at( world->geometry.indices.at( draw->first_index + i ) );
+        };
+        const auto &p = vertex( 0 ).position;
+        const auto &n = vertex( 0 ).normal;
+        CHECK( std::hypot( n[0], n[1], n[2] ) == Approx( 1.f ) );
+        CHECK( n[0] * view.eye.x + n[1] * view.eye.height + n[2] * view.eye.y > 0.f );
+        for( unsigned i = 1; i < draw->index_count; ++i ) {
+            const auto &v = vertex( i );
+            CHECK( v.normal == n );
+            CHECK( std::abs( ( v.position[0] - p[0] ) * n[0] + ( v.position[1] - p[1] ) * n[1] +
+                             ( v.position[2] - p[2] ) * n[2] ) < .00001f );
+        }
+    }
+}
+
+TEST_CASE( "fp3d_monster_hit_uses_tileset_and_follows_only_the_struck_actor",
+           "[fp3d][gpu_presentation][monster_hit_flash]" )
+{
+    using namespace fp3d_monster_hit;
+    SDL_Surface_Ptr surface( CreateSurfaceWithFormat( 0, 128, 128, 32, SDL_PIXELFORMAT_RGBA8888 ) );
+    REQUIRE( surface );
+    SDL_Renderer_Ptr renderer( SDL_CreateSoftwareRenderer( surface.get() ) );
+    REQUIRE( renderer );
+    auto set = std::make_shared<tileset>();
+    set->create_tile_type( "animation_hit", tile_type{} );
+    fp3d_materials::set_tileset( set, renderer );
+    on_out_of_scope cleanup( [] {
+        active.clear();
+        fp3d_materials::release();
+    } );
+    fp3d_snapshot::scene_snapshot scene;
+    scene.origin = tripoint_abs_ms( 64, 64, 0 );
+    auto &ground = scene.cells.emplace_back();
+    ground.position = scene.origin + tripoint_rel_ms( 0, -4, 0 );
+    ground.known = fp3d_snapshot::knowledge::visible;
+    ground.kind = fp3d_snapshot::terrain_kind::floor;
+    ground.terrain = "t_floor";
+    const bool realtime = GENERATE( false, true );
+    const bool overhead = GENERATE( false, true );
+    for( unsigned i : { 1u, 2u } ) {
+        auto &actor = scene.sprites.emplace_back();
+        actor.id = "mon_zombie";
+        actor.position = ground.position;
+        actor.monster_sprite_roll = i;
+        if( realtime ) {
+            actor.creature_entity_id = 100 + i;
+            actor.realtime_offset = std::array<float, 2>{ i == 1 ? -.3f : .3f, 0.f };
+        }
+    }
+    const auto view = overhead ? fp3d_camera::orbit_pose( {}, 0, -4 ) :
+                      fp3d_camera::pose{ 0.f, 15.f, { 0.f, 0.f, 1.6f } };
+    const auto draw = [&] { return fp3d_gpu_world_qa::prepare( scene, view, overhead ); };
+    const auto before = draw();
+    REQUIRE( before );
+    REQUIRE( before->badge_count == 0 );
+    const identity target{ realtime ? 102u : 0u, realtime ? std::nullopt : std::optional<unsigned>( 2 ) };
+    const auto now = fp3d_monster_hit::clock::now();
+    start( target, scene, false, now );
+    begin_frame( now + duration * 2 );
+    REQUIRE( active.size() == 1 );
+    start( target, scene, false, now + duration * 2 + duration / 2 );
+    begin_frame( now + duration * 2 + duration / 2 );
+    expire( now + duration * 3 );
+    REQUIRE( active.size() == 1 );
+    const auto world = draw();
+    REQUIRE( world );
+    REQUIRE( world->badge_count == 1 );
+    CHECK( world->priority_actor_badges.size() == ( overhead ? 1 : 0 ) );
+    const auto &impact = world->instances.at( world->batches.at( world->badge_end - 1 ).first_instance );
+    CHECK( impact.offset[0] == Approx( realtime ? .3f : 0.f ).margin( .001f ) );
+    const auto icon = fp3d_materials::lookup_gpu( "$status:animation_hit" );
+    REQUIRE( icon );
+    CHECK( impact.uv_rect[0] == icon->left );
+    CHECK( impact.uv_rect[1] == icon->top );
+    start( target, scene, true, now + duration * 3 );
+    begin_frame( now + duration * 3 );
+    scene.sprites.clear();
+    const auto lethal = draw();
+    REQUIRE( lethal );
+    CHECK( lethal->sprite_count == 0 );
+    CHECK( lethal->badge_count == 1 );
+    expire( now + duration * 4 );
+    const auto after = draw();
+    REQUIRE( after );
+    CHECK( after->badge_count == 0 );
+    start( target, scene, true, now + duration * 4 );
+    CHECK( active.empty() );
 }
 
 TEST_CASE( "fp3d_status_badges_form_a_column_in_both_3d_views",
@@ -4810,6 +5812,87 @@ TEST_CASE( "fp3d_full_width_wall_stops_at_the_roof_slab", "[fp3d][wall_slab_over
     CHECK( bounds( *fading, 0, 0.f )[3] == Approx( top ) );
 }
 
+TEST_CASE( "iris_shadow_routes_keep_unchanged_prefix_across_skipped_frames", "[fp3d][iris_draw_lists]" )
+{
+    using namespace fp3d_gpu_world_qa;
+    prepared_world world;
+    world.batches.resize( 6 );
+    world.opaque_batches = 6;
+    iris_draw_route_cache routes;
+    std::vector<size_t> visits;
+    const auto select = [&]() -> const std::vector<Uint32> & {
+        visits.clear();
+        return routes.select( iris_route_lane::shadow, "shadow", [&]( size_t i ) {
+            visits.push_back( i );
+            return !world.batches[i].iris_player_shadow;
+        } );
+    };
+    routes.begin( world, 1 );
+    REQUIRE( select().size() == 6 );
+    world.batches[4].iris_player_shadow = true;
+    routes.begin( world, 1 );
+    world.opaque_batches = 5;
+    routes.begin( world, 1 );
+    CHECK( select().size() == 4 );
+    REQUIRE( visits.size() == 1 );
+    CHECK( visits.front() == 4 );
+    world.opaque_batches = 2;
+    routes.begin( world, 1 );
+    CHECK( select().size() == 2 );
+    CHECK( visits.empty() );
+    world.opaque_batches = 6;
+    routes.begin( world, 1 );
+    CHECK( select().size() == 5 );
+    REQUIRE( visits.size() == 4 );
+    CHECK( visits.front() == 2 );
+    routes.begin( world, 2 );
+    CHECK( select().size() == 5 );
+    CHECK( visits.size() == 6 );
+}
+
+TEST_CASE( "iris_translucent_routes_follow_opaque_count_changes", "[fp3d][iris_draw_lists]" )
+{
+    using namespace fp3d_gpu_world_qa;
+    prepared_world world;
+    iris_draw_route_cache routes;
+    const auto arrange = [&]( Uint32 base, std::initializer_list<bool> water ) {
+        world.batches.assign( base + water.size(), batch{} );
+        world.opaque_batches = world.badge_end = base;
+        world.blend_end = static_cast<Uint32>( world.batches.size() );
+        for( bool value : water ) {
+            world.batches[base++].iris_water = value;
+        }
+        routes.begin( world, 1 );
+    };
+    std::vector<size_t> visits;
+    const auto select = [&]( bool water ) {
+        visits.clear();
+        return routes.select( iris_route_lane::translucent_shadow, water ? "water" : "glass",
+        [&]( size_t index ) {
+            visits.push_back( index );
+            return world.batches.at( index ).iris_water == water;
+        } );
+    };
+    arrange( 3, { false, true, false, true } );
+    CHECK( select( false ) == std::vector<Uint32>{ 3, 5 } );
+    CHECK( select( true ) == std::vector<Uint32>{ 4, 6 } );
+    arrange( 23, { false, true, false, true } );
+    CHECK( select( true ) == std::vector<Uint32>{ 24, 26 } );
+    CHECK( visits.empty() );
+    arrange( 1, { false, true, true, true } );
+    CHECK( select( false ) == std::vector<Uint32>{ 1 } );
+    CHECK( visits == std::vector<size_t>{ 3, 4 } );
+    arrange( 9, { false, true } );
+    arrange( 0, { false, true, false } );
+    CHECK( select( true ) == std::vector<Uint32>{ 1 } );
+    CHECK( visits == std::vector<size_t>{ 2 } );
+    CHECK( select( false ) == std::vector<Uint32>{ 0, 2 } );
+    CHECK( visits == std::vector<size_t>{ 2 } );
+    arrange( 8, {} );
+    CHECK( select( false ).empty() );
+    CHECK( visits.empty() );
+}
+
 TEST_CASE( "iris_draw_lists_invalidate_only_affected_passes", "[fp3d][iris_draw_lists]" )
 {
     using namespace fp3d_gpu_world_qa;
@@ -5332,6 +6415,61 @@ TEST_CASE( "fp3d_static_panes_preserve_native_and_iris_order", "[fp3d][pane_orde
     ++scene.geometry_generation;
     CHECK_FALSE( compare( true ).first );
     CHECK( compare( true ).first );
+
+    // Make the roof one continuous mesh type. The windshield still has to
+    // break the run in the middle and must not absorb any roof instances.
+    scene.cells.pop_back();
+    for( auto &tile : scene.cells ) {
+        tile.kind = kind::floor;
+        tile.terrain = "t_glass_roof";
+    }
+    ++scene.geometry_generation;
+    view.yaw = 0.f;
+    view.eye.x = 0.f;
+    fp3d_materials::prepare( scene );
+    const auto roof_order = [&]( terrain_index &index ) {
+        const auto world = prepare( scene, view, false, 640, 480, true, false, false, true,
+                                    nullptr, nullptr, &index, false, nullptr, nullptr, 1.f,
+                                    &material_ids, nullptr, nullptr, &material_ids, false, true, &material_ids );
+        REQUIRE( world );
+        REQUIRE( world->pane_count >= 32 );
+        REQUIRE( world->vehicle_pane_count == 1 );
+        std::vector<std::pair<float, float>> order;
+        bool windshield_seen = false;
+        bool after_windshield = false;
+        size_t runs = 0;
+        for( size_t i = world->sorted_blend_begin; i < world->blend_end; ++i ) {
+            const batch &draw = world->batches[i];
+            if( !draw.clear_glass ) {
+                continue;
+            }
+            if( draw.shadow_caster == iris_caster::entity ) {
+                CHECK_FALSE( order.empty() );
+                CHECK( draw.instance_count == 1 );
+                windshield_seen = true;
+                continue;
+            }
+            CHECK( draw.actor_roof_occluder );
+            after_windshield |= windshield_seen;
+            ++runs;
+            for( Uint32 n = 0; n < draw.instance_count; ++n ) {
+                const auto &pos = world->instances.at( draw.first_instance + n ).offset;
+                order.emplace_back( pos[2], pos[0] );
+            }
+        }
+        CHECK( after_windshield );
+        CHECK( runs < world->pane_count );
+        CHECK( order.size() == world->pane_count );
+        CHECK( std::is_sorted( order.begin(), order.end(), []( const auto &a, const auto &b ) {
+            return a.first < b.first;
+        } ) );
+        const std::set<std::pair<float, float>> unique( order.begin(), order.end() );
+        CHECK( unique.size() == order.size() );
+        return order;
+    };
+    const auto expected = roof_order( old );
+    CHECK( roof_order( cached ) == expected );
+    CHECK( roof_order( cached ) == expected );
 }
 
 TEST_CASE( "fp3d_stationary_glass_sort_profile", "[.][pane_order_profile]" )
@@ -5446,24 +6584,27 @@ TEST_CASE( "fp3d_shader_pack_glass_uses_neutral_native_blending",
         CHECK( i >= world->badge_end );
         CHECK( i < world->blend_end );
         CHECK_FALSE( draw.resident );
-        const auto &instance = world->instances.at( draw.first_instance );
-        const auto channel = instance.tint[0];
-        CHECK( instance.tint == std::array<float, 4>{ channel, channel, channel,
-               draw.shadow_caster == iris_caster::entity ? 1.f : clear_glass_opacity } );
-        CHECK( instance.offset[3] == 2.f );
         const bool vehicle_pane = draw.shadow_caster == iris_caster::entity;
         vehicle_glass |= vehicle_pane;
-        if( !vehicle_pane ) {
-            glass_cells.insert( static_cast<int>( instance.offset[0] ) );
-            if( draw.iris_glass_material ) {
-                transmitting_cells.insert( static_cast<int>( instance.offset[0] ) );
+        REQUIRE( draw.instance_count > 0 );
+        for( Uint32 n = 0; n < draw.instance_count; ++n ) {
+            const auto &instance = world->instances.at( draw.first_instance + n );
+            const auto channel = instance.tint[0];
+            CHECK( instance.tint == std::array<float, 4>{ channel, channel, channel,
+                   draw.shadow_caster == iris_caster::entity ? 1.f : clear_glass_opacity } );
+            CHECK( instance.offset[3] == 2.f );
+            if( !vehicle_pane ) {
+                glass_cells.insert( static_cast<int>( instance.offset[0] ) );
+                if( draw.iris_glass_material ) {
+                    transmitting_cells.insert( static_cast<int>( instance.offset[0] ) );
+                }
+            } else {
+                CHECK( draw.iris_glass_material == 150 );
             }
-        } else {
-            CHECK( draw.iris_glass_material == 150 );
-        }
-        if( draw.iris_glass_material ) {
-            CHECK( draw.iris_glass_material == 150 );
-            CHECK( instance.uv_rect == std::array<float, 4>{ u, v, u, v } );
+            if( draw.iris_glass_material ) {
+                CHECK( draw.iris_glass_material == 150 );
+                CHECK( instance.uv_rect == std::array<float, 4>{ u, v, u, v } );
+            }
         }
         for( size_t j = 0; j < draw.index_count; ++j ) {
             const auto &vertex = world->geometry.vertices.at( world->geometry.indices.at( draw.first_index + j ) );
@@ -5475,6 +6616,35 @@ TEST_CASE( "fp3d_shader_pack_glass_uses_neutral_native_blending",
     CHECK( transmitting_cells == std::set<int>{ -4, -3, -2, -1, 0, 4 } );
     CHECK( vehicle_glass );
 }
+
+TEST_CASE( "Iris far shadow simplification preserves elevated silhouettes and near terrain",
+           "[fp3d][iris_far_shadow_quality]" )
+{
+    using namespace fp3d_gpu_world_qa;
+    fp3d_snapshot::scene_snapshot scene;
+    auto &near_ground = scene.cells.emplace_back();
+    near_ground.position = scene.origin + tripoint_rel_ms( 0, -4, 0 );
+    near_ground.terrain = "t_floor";
+    auto &distant = scene.landscape.emplace_back();
+    distant.position = scene.origin + tripoint_rel_ms( -4, -40, 0 );
+    distant.terrain = "t_dirt";
+    distant.width = 8;
+    distant.depth = 8;
+    distant.building_height = 4.f;
+    const auto world = prepare( scene, fp3d_camera::pose{ 0.f, 0.f, { 0.f, 0.f, 1.6f } },
+                                false, 512, 512, true );
+    REQUIRE( world );
+    CHECK( std::count_if( world->batches.begin(), world->batches.end(), []( const batch &draw ) {
+        return draw.iris_landscape_exterior && draw.iris_distant_flat_surface;
+    } ) == 1 );
+    CHECK( std::count_if( world->batches.begin(), world->batches.end(), []( const batch &draw ) {
+        return draw.iris_landscape_exterior && !draw.iris_distant_flat_surface;
+    } ) == 2 );
+    CHECK( std::any_of( world->batches.begin(), world->batches.end(), []( const batch &draw ) {
+        return !draw.iris_landscape_exterior && !draw.iris_distant_flat_surface;
+    } ) );
+}
+
 
 TEST_CASE( "fp3d_iris_landscape_skylight_is_independent_of_local_light_volume",
            "[fp3d][iris][iris_landscape_light][nogame]" )
@@ -5498,6 +6668,46 @@ TEST_CASE( "fp3d_iris_landscape_skylight_is_independent_of_local_light_volume",
     auto distant = local;
     distant.iris_landscape_exterior = true;
     CHECK( ( local < distant || distant < local ) );
+}
+
+TEST_CASE( "iris_light_groups_preserve_receiver_rules_and_gaps", "[fp3d][iris][nogame]" )
+{
+    using namespace fp3d_iris;
+    std::vector<light_job> jobs{
+        { 77, 2, 2, 0 }, { 70, 3, 8, 0 }, { 0, 54, 2, 0 }, { 54, 16, 2, 0 },
+        { 73, 2, 8, 1 }, { 79, 10, 2, 0 }, { 89, 2, 2, 0 }
+    };
+    const auto expand = []( const std::vector<light_job> &ranges ) {
+        std::map<Uint32, std::pair<Uint32, Uint32>> values;
+        for( const auto &job : ranges ) {
+            for( Uint32 n = 0; n < job.count; ++n ) {
+                REQUIRE( values.emplace( job.first + n, std::make_pair( job.mode, job.tint ) ).second );
+            }
+        }
+        return values;
+    };
+    const auto expected = expand( jobs );
+    REQUIRE( compact_light_jobs( jobs, 91 ) );
+    REQUIRE( jobs.size() == 5 );
+    CHECK( jobs.front().count == 64 );
+    CHECK( jobs[1].count == 6 );
+    CHECK( jobs.back().count == 14 );
+    CHECK( expand( jobs ) == expected );
+
+    jobs = { { 0, 16, 0, 0 }, { 16, 8, 0, 0 }, { 23, 2, 0, 0 } };
+    CHECK_FALSE( compact_light_jobs( jobs, 25 ) );
+    jobs = { { 1, 64, 0, 0 } };
+    CHECK_FALSE( compact_light_jobs( jobs, 64 ) );
+    jobs = { { 0, 0, 0, 0 } };
+    CHECK_FALSE( compact_light_jobs( jobs, 1 ) );
+    jobs = { { 0, 65, 0, 0 } };
+    CHECK_FALSE( compact_light_jobs( jobs, 65 ) );
+    jobs.clear();
+    for( Uint32 i = 0; i < 65536; ++i ) {
+        jobs.push_back( { i, 1, 0, 0 } );
+    }
+    REQUIRE( compact_light_jobs( jobs, 65536 ) );
+    CHECK( jobs.size() == 1024 );
 }
 
 TEST_CASE( "fp3d_iris_resident_compute_matches_cpu_light_encoding",
@@ -5598,6 +6808,15 @@ TEST_CASE( "fp3d_iris_resident_compute_matches_cpu_light_encoding",
         REQUIRE( instances.record_delta( copy ) );
         REQUIRE( compute.record_uploads( copy ) );
         SDL_EndGPUCopyPass( copy );
+        CHECK( compute.group_count() > 0 );
+        if( frame == 0 ) {
+            CHECK( compute.upload_bytes() == volume->words->size() * sizeof( Uint32 ) +
+                   compute.group_count() * sizeof( fp3d_iris::light_job ) );
+            CHECK( compute.upload_copies() >= 2 );
+        } else {
+            CHECK( compute.upload_bytes() == 0 );
+            CHECK( compute.upload_copies() == 0 );
+        }
         const bool reused = compute.can_reuse_output( instances.delta_bytes() != 0 );
         CHECK( reused == ( frame == 2 ) );
         CHECK_FALSE( compute.can_reuse_output( true ) );
@@ -5633,6 +6852,38 @@ TEST_CASE( "fp3d_iris_resident_compute_matches_cpu_light_encoding",
     CHECK_FALSE( stage_resident_iris_compute( device.get(), compute, world, origin, *volume ) );
 }
 
+TEST_CASE( "fp3d_iris_toon_materials_keep_distinct_colors_at_equal_alpha_cutoffs",
+           "[fp3d][iris][player][nogame]" )
+{
+    using namespace fp3d_iris;
+    shader_layout vertex, fragment;
+    fragment.frame_size = 48;
+    fragment.uniforms["cata_iris_toon"] = { uniform_scalar::floating, 0, 4, 1, 0 };
+    fragment.uniforms["cata_iris_toon_shade"] = { uniform_scalar::floating, 16, 4, 1, 0 };
+    fragment.uniforms["cata_iris_toon_rim"] = { uniform_scalar::floating, 32, 4, 1, 0 };
+    fp3d_player_model::iris_draw draw{ { nullptr }, {}, {}, {}, 0.f, 0, 0 };
+    draw.toon.params = { 1.f, .1f, .05f, 1.f };
+    draw.toon.shade_shift = { .65f, .68f, .82f, .15f };
+    draw.toon.rim_power = { .035f, .075f, .14f, 5.f };
+    auto skin = draw;
+    skin.toon.shade_shift = { .88f, .66f, .7f, .15f };
+    graphics_stage stage;
+    const auto result = fp3d_gpu_world_qa::append_iris_player( { draw, skin, skin }, vertex,
+                        &fragment, {}, stage, -1, false );
+    REQUIRE( result.error.empty() );
+    REQUIRE( result.missing.empty() );
+    REQUIRE( stage.draw_fragment_constants.size() == 3 );
+    CHECK( stage.draw_fragment_constants.changes().size() == 2 );
+    CHECK( stage.draw_vertex_constants.changes().size() == 1 );
+    const auto &first = stage.draw_fragment_constants[0];
+    const auto &second = stage.draw_fragment_constants[1];
+    REQUIRE( first.size() == 48 );
+    REQUIRE( second.size() == 48 );
+    CHECK( std::memcmp( first.data() + 16, draw.toon.shade_shift.data(), 16 ) == 0 );
+    CHECK( std::memcmp( second.data() + 16, skin.toon.shade_shift.data(), 16 ) == 0 );
+    CHECK( std::memcmp( second.data() + 32, skin.toon.rim_power.data(), 16 ) == 0 );
+}
+
 TEST_CASE( "fp3d_iris_avatar_receivers_keep_a_closed_roof_dark",
            "[fp3d][iris][iris_wall_face_light][nogame]" )
 {
@@ -5647,6 +6898,50 @@ TEST_CASE( "fp3d_iris_avatar_receivers_keep_a_closed_roof_dark",
     player.vrm_receivers[0].open_above = false;
     player.vrm_local_light_height = 1.65f;
     CHECK( iris_player_receiver_lights( player, body, block, sky ) == 0x20292629u );
+
+    const fp3d_iris::material_id_map entities( { { 123, { "minecraft:player" } } } );
+    const fp3d_iris::material_id_map items( { { 321, { "cdda:fixture" } } } );
+    player.vrm_player_position = fp3d_vrm::vec3{};
+    player.instances.resize( 1 );
+    player.opaque_batches = 1;
+    player.batches.push_back( { 0, 6, 0, 1 } );
+    auto &draw = player.batches.back();
+    bind_held_prop_material( draw, "fixture", &entities, &items, true );
+    CHECK( draw.iris_model_id == 123 );
+    CHECK( draw.iris_item_id == 321 );
+    CHECK( draw.iris_player_shadow );
+    CHECK( draw.shadow_caster == iris_caster::entity );
+    assign_iris_terrain_lights( player, body, block, sky );
+    REQUIRE( player.iris_terrain_lights[0].size() == 1 );
+    CHECK( player.iris_terrain_lights[0][0] == 0x29u );
+}
+
+TEST_CASE( "fp3d_iris_avatar_overlay_tracks_body_light_during_camera_fades",
+           "[fp3d][iris][avatar_fade][nogame]" )
+{
+    using namespace fp3d_gpu_world_qa;
+    prepared_world world;
+    world.vrm_has_receiver_columns = true;
+    world.overhead = true;
+    world.base_light.direction_ambient[3] = .5f;
+    world.base_light.direct_and_padding[0] = .75f;
+    world.atmosphere.forward_and_daylight[3] = .5f;
+    world.atmosphere.sun_direction_strength[3] = .3f;
+    world_pass_targets pass;
+    world.vrm_player_light = 0x20ffff00u;
+    CHECK( avatar_pass_light( world, pass ).direct_and_padding[0] == .75f );
+    pass.iris_geometry_overlay = true;
+    const auto dark = avatar_pass_light( world, pass );
+    CHECK( dark.direction_ambient[3] == 0.f );
+    CHECK( dark.direct_and_padding[0] == 0.f );
+    world.vrm_player_light = 0x0fu;
+    const auto lamp = avatar_pass_light( world, pass );
+    CHECK( lamp.direction_ambient[3] == .5f );
+    CHECK( lamp.direct_and_padding[0] == 0.f );
+    world.vrm_player_light = 0xf0u;
+    const auto sun = avatar_pass_light( world, pass );
+    CHECK( sun.direction_ambient[3] == .25f );
+    CHECK( sun.direct_and_padding[0] == .3f );
 }
 
 TEST_CASE( "fp3d_iris_slab_underside_uses_separate_sky_and_lamp_receivers",
@@ -5810,6 +7105,36 @@ TEST_CASE( "fp3d_iris_shutter_surfaces_receive_light_from_the_viewed_side",
     // Removing the shutter restores the ordinary light receiver path.
     scene.cells[0].terrain = "t_reinforced_glass_shutter_open";
     CHECK_FALSE( shutter_surface_lights( scene, lights, north ) );
+
+    scene.cells[0].kind = terrain_kind::window;
+    scene.cells[0].terrain = "t_curtains";
+    scene.cells[0].pane = window_pane::covered;
+    const auto fabric = shutter_surface_lights( scene, lights, north );
+    REQUIRE( fabric );
+    CHECK( light_level_at( fabric->block, shutter ) == max_block_light );
+    CHECK( light_level_at( fabric->sky, shutter ) == 0 );
+    const auto exterior = shutter_surface_lights( scene, lights, south );
+    REQUIRE( exterior );
+    CHECK( light_level_at( exterior->sky, shutter ) == max_block_light );
+    shutter_light_cache cache;
+    cache.rebuild( scene );
+    REQUIRE( cache.update( lights, north, false ) );
+    CHECK_FALSE( cache.update( lights, north + tripoint_rel_ms::east, false ) );
+    REQUIRE( cache.update( lights, south, false ) );
+    REQUIRE( cache.levels() );
+    CHECK( cache.levels()->block == exterior->block );
+    CHECK( cache.levels()->sky == exterior->sky );
+    REQUIRE( cache.update( lights, north, false ) );
+    CHECK( cache.levels()->sky == fabric->sky );
+    CHECK( cache.levels()->block == fabric->block );
+    REQUIRE( cache.update( {}, north, true ) );
+    CHECK_FALSE( cache.levels() );
+    REQUIRE( cache.update( lights, south, true ) );
+    scene.cells[0].pane = window_pane::glazed;
+    cache.rebuild( scene );
+    REQUIRE( cache.update( lights, south, false ) );
+    CHECK_FALSE( cache.levels() );
+    CHECK_FALSE( shutter_surface_lights( scene, lights, north ) );
 }
 
 TEST_CASE( "fp3d_iris_lights_cross_glass_panels_and_skylights", "[fp3d][iris][nogame]" )
@@ -5883,13 +7208,56 @@ TEST_CASE( "Iris moving light cache matches the full solve", "[fp3d][iris][iris_
         REQUIRE( incremental.sky == full.sky );
     };
     make_window( 0 );
+    scene.geometry_generation = 1;
     scene.lights.push_back( { torch, light_kind::portable, 15.f, 1.2f, {} } );
     compare( "cold start" );
     CHECK( cached.last_update().rebuilt );
     scene.origin += tripoint_rel_ms::east;
     compare( "pure camera motion" );
+    CHECK( cached.last_update().topology_reused );
+    CHECK( cached.last_update().block_inputs_reused );
+    CHECK( cached.last_update().sky_inputs_reused );
     CHECK_FALSE( cached.last_update().rebuilt );
     CHECK( cached.last_update().visited == 0 );
+    CHECK_FALSE( cached.last_update().block_changed );
+    CHECK_FALSE( cached.last_update().sky_changed );
+    air[torch].open_faces = 0;
+    compare( "receiver changed without new geometry" );
+    CHECK_FALSE( cached.last_update().topology_reused );
+    CHECK_FALSE( cached.last_update().block_inputs_reused );
+    CHECK_FALSE( cached.last_update().sky_inputs_reused );
+    air[torch].open_faces = 63;
+    compare( "receiver restored" );
+    ++scene.geometry_generation;
+    scene.cells[0].kind = terrain_kind::open_door;
+    compare( "geometry changed without new light sources" );
+    CHECK_FALSE( cached.last_update().topology_reused );
+    scene.lights.front().position += tripoint_rel_ms::west;
+    compare( "moving torch leaves sky intact" );
+    CHECK( cached.last_update().topology_reused );
+    CHECK_FALSE( cached.last_update().block_inputs_reused );
+    CHECK( cached.last_update().sky_inputs_reused );
+    CHECK( cached.last_update().block_changed );
+    CHECK_FALSE( cached.last_update().sky_changed );
+    sky.pop_back();
+    compare( "sky edit leaves torch intact" );
+    CHECK( cached.last_update().topology_reused );
+    CHECK( cached.last_update().block_inputs_reused );
+    CHECK_FALSE( cached.last_update().sky_inputs_reused );
+    CHECK_FALSE( cached.last_update().block_changed );
+    CHECK( cached.last_update().sky_changed );
+    std::reverse( sky.begin(), sky.end() );
+    compare( "sky order changed without changing its levels" );
+    CHECK( cached.last_update().visited == 0 );
+    CHECK( cached.last_update().block_inputs_reused );
+    compare( "the reordered input now matches" );
+    CHECK( cached.last_update().sky_inputs_reused );
+    scene.geometry_generation = 0;
+    compare( "no geometry version" );
+    CHECK_FALSE( cached.last_update().topology_reused );
+    scene.geometry_generation = 2;
+    compare( "version restored after uncached input" );
+    CHECK_FALSE( cached.last_update().topology_reused );
     make_window( 1 );
     compare( "one new strip enters at negative world coordinates" );
     CHECK_FALSE( cached.last_update().rebuilt );
@@ -5897,6 +7265,7 @@ TEST_CASE( "Iris moving light cache matches the full solve", "[fp3d][iris][iris_
 
     for( int n = 0; n < 12; ++n ) {
         CAPTURE( n );
+        ++scene.geometry_generation;
         scene.cells[0].kind = n % 2 ? terrain_kind::closed_door : terrain_kind::open_door;
         scene.lights[0].position = torch + tripoint_rel_ms( n % 4, n % 3, n % 2 );
         scene.lights[0].intensity = n % 4 ? 9.f : 15.f;
@@ -6020,7 +7389,7 @@ TEST_CASE( "fp3d_iris_routes_opaque_furniture_doors_walls_and_other_world_models
     const auto old = prepare( scene, view, false, 512, 512, true );
     REQUIRE( old );
     CHECK_FALSE( fp3d_materials::lookup_gpu( fp3d_materials::solid_white_texture ) );
-    const auto world = prepare( scene, view, false, 512, 512, true, false, false, false,
+    auto world = prepare( scene, view, false, 512, 512, true, false, false, false,
                                 nullptr, nullptr, nullptr, true, nullptr, nullptr, 1.f, &materials );
     REQUIRE( world );
     CHECK( world->door_count == old->door_count );
@@ -6043,6 +7412,15 @@ TEST_CASE( "fp3d_iris_routes_opaque_furniture_doors_walls_and_other_world_models
         if( material == 101 ) {
             CHECK( draw->iris_model_id == material );
             CHECK( draw->shadow_caster == iris_caster::block );
+            CHECK( iris_surface_draw_mode( *draw ) == 0u );
+            const auto cell = scene.cells.front().position;
+            const fp3d_iris::block_light_levels sun{ { cell + tripoint_rel_ms::above, 15 } };
+            assign_iris_terrain_lights( *world, scene.origin, {}, sun );
+            CHECK( world->iris_terrain_lights[draw->resident].at( draw->first_instance ) == 0u );
+            assign_iris_terrain_lights( *world, scene.origin, { { cell, 9 } }, sun );
+            CHECK( world->iris_terrain_lights[draw->resident].at( draw->first_instance ) == 9u );
+        } else if( material == 104 ) {
+            CHECK( iris_surface_draw_mode( *draw ) == 2u );
         }
     }
 }
@@ -6084,6 +7462,37 @@ TEST_CASE( "fp3d_vehicle_roof_mask_tracks_actual_roof_geometry", "[fp3d][actor_r
         return part.kind == role::roof;
     } ), vehicle.parts.end() );
     check( false );
+}
+
+TEST_CASE( "Road tire tread is flush with the rubber carcass",
+           "[fp3d][road_tire_material]" )
+{
+    using namespace fp3d_geometry;
+    mesh wheel;
+    std::vector<draw_range> ranges;
+    primitive_mesh_sink sink( wheel, ranges );
+    vehicle_wheel( sink, 0.f, 0.f, false, false,
+                   std::optional<fp3d_materials::uv_rect>{}, 1.f, true );
+    REQUIRE_FALSE( wheel.indices.empty() );
+    size_t rubber = 0;
+    bool center_tread = false;
+    bool silver_hub = false;
+    for( const auto &vertex : wheel.vertices ) {
+        CAPTURE( vertex.position[0], vertex.position[1], vertex.position[2] );
+        const float radius = std::hypot( vertex.position[0], vertex.position[1] - .462f );
+        CHECK( radius <= .45001f );
+        if( std::abs( vertex.normal[2] ) < .5f ) {
+            CHECK( radius == Approx( .45f ) );
+            CHECK( vertex.color[0] < .11f );
+            center_tread |= vertex.color[0] == Approx( .093f );
+            ++rubber;
+        } else {
+            silver_hub |= vertex.color[0] > .45f;
+        }
+    }
+    CHECK( rubber >= 16 * 2 );
+    CHECK( center_tread );
+    CHECK( silver_hub );
 }
 
 TEST_CASE( "fp3d_steering_wheel_uses_lit_vehicle_geometry", "[fp3d][gpu_presentation][vehicle]" )
@@ -6366,6 +7775,80 @@ TEST_CASE( "fp3d_compute_frustum_preserves_terrain_crossing_clip_planes",
     CHECK_FALSE( make_block( cells, 1, 2, *bound, 0, 12 ) );
 }
 
+TEST_CASE( "fp3d_terrain_index_reuses_spans_but_rebinds_visibility_and_geometry",
+           "[fp3d][cell_index][terrain_layout_reuse]" )
+{
+    using namespace fp3d_gpu_world_qa;
+    fp3d_snapshot::scene_snapshot first;
+    first.terrain_layout_generation = 1;
+    first.geometry_generation = 1;
+    for( int x : { -9, -8, -7, 0, 1, 2 } ) {
+        fp3d_snapshot::cell tile;
+        tile.position = tripoint_abs_ms( x, 0, 0 );
+        tile.terrain = x == -8 ? "t_water_sh" : "t_floor";
+        tile.kind = fp3d_snapshot::terrain_kind::floor;
+        tile.floor_present = true;
+        tile.known = fp3d_snapshot::knowledge::visible;
+        first.cells.push_back( std::move( tile ) );
+    }
+    terrain_index reused;
+    reused.ensure( first, true );
+    REQUIRE( !reused.chunk_spans.empty() );
+    const auto &position = first.cells[2].position;
+    REQUIRE( reused.cells.get( position ) == &first.cells[2] );
+    const auto spans = reused.chunk_spans;
+    const auto old_page = reused.draw_page( reused.chunks[1] );
+    REQUIRE( old_page );
+    auto next = first;
+    next.geometry_generation = 2;
+    next.cells[2].known = fp3d_snapshot::knowledge::remembered;
+    reused.ensure( next, true );
+    CHECK( reused.cells.get( position ) == &next.cells[2] );
+    CHECK( reused.cells.get( position )->known == fp3d_snapshot::knowledge::remembered );
+    const auto page = reused.draw_page( reused.chunks[1] );
+    REQUIRE( page );
+    CHECK( std::any_of( page->inputs.begin(), page->inputs.end(), [&]( const auto &layer ) {
+        return layer && std::any_of( layer->begin(), layer->end(), [&]( const auto &tile ) {
+            return tile && tile->position == position &&
+                   tile->known == fp3d_snapshot::knowledge::remembered;
+        } );
+    } ) );
+    terrain_index rebuilt;
+    rebuilt.ensure( next, true );
+    REQUIRE( reused.chunk_spans.size() == spans.size() );
+    REQUIRE( reused.chunk_spans.size() == rebuilt.chunk_spans.size() );
+    CHECK( reused.plain_cells == rebuilt.plain_cells );
+    for( size_t i = 0; i < spans.size(); ++i ) {
+        CHECK( reused.chunk_spans[i].first == spans[i].first );
+        CHECK( reused.chunk_spans[i].end == spans[i].end );
+        CHECK( reused.chunk_spans[i].chunk_index == spans[i].chunk_index );
+    }
+    REQUIRE( reused.chunks.size() == rebuilt.chunks.size() );
+    for( size_t i = 0; i < reused.chunks.size(); ++i ) {
+        const auto &a = reused.chunks[i];
+        const auto &b = rebuilt.chunks[i];
+        CHECK( a.anchor == b.anchor );
+        CHECK( a.shore == b.shore );
+        CHECK( a.radius == b.radius );
+        CHECK( a.occlusion_bounded == b.occlusion_bounded );
+        CHECK( a.photon_occlusion_bounded == b.photon_occlusion_bounded );
+    }
+    // A real cutaway affects plain terrain. It must carry a new layout token.
+    next.terrain_layout_generation = 3;
+    next.geometry_generation = 3;
+    next.cells[5].cutaway_ceiling = true;
+    reused.ensure( next, true );
+    REQUIRE( reused.plain_cells.size() == next.cells.size() );
+    CHECK_FALSE( reused.plain_cells[5] );
+    next.terrain_layout_generation = 4;
+    next.geometry_generation = 4;
+    const tripoint_abs_ms moved( 12, 0, 0 );
+    next.cells[2].position = moved;
+    reused.ensure( next, true );
+    CHECK( reused.cells.get( position ) == nullptr );
+    CHECK( reused.cells.get( moved ) == &next.cells[2] );
+}
+
 TEST_CASE( "fp3d_cell_index_matches_snapshot_positions", "[fp3d][cell_index]" )
 {
     fp3d_cell_index index;
@@ -6482,6 +7965,105 @@ TEST_CASE( "fp3d_spatial_rebuild_retains_shore_and_chunk_order", "[fp3d][static_
     CHECK( mask( across_boundary ) == 0 );
 }
 
+TEST_CASE( "fp3d_region_trace_separates_static_and_moving_inputs", "[fp3d][regions]" )
+{
+    using changes = fp3d_regression::scene_changes;
+    changes probe;
+    fp3d_snapshot::scene_snapshot scene;
+    scene.geometry_generation = 1;
+    const tripoint_abs_ms left( -1, 0, 0 );
+    const tripoint_abs_ms right( 0, 0, 0 );
+    scene.cells.emplace_back().position = left;
+    auto &sprite = scene.sprites.emplace_back();
+    sprite.position = left;
+    sprite.kind = fp3d_snapshot::sprite_kind::item;
+    CHECK( probe.observe( scene, 1, 1 ).baseline );
+    sprite.position = right;
+    const auto moved = probe.observe( scene, 1, 1 );
+    REQUIRE( moved.blocks.size() == 2 );
+    CHECK( moved.blocks.at( left ) == changes::items );
+    CHECK( moved.blocks.at( right ) == changes::items );
+    scene.cells.front().furniture = fp3d_furniture::model{ "f_locker", fp3d_furniture::kind::cabinet };
+    ++scene.geometry_generation;
+    const auto furniture = probe.observe( scene, 1, 1 );
+    REQUIRE( furniture.blocks.size() == 1 );
+    CHECK( furniture.blocks.at( left ) == ( changes::furniture | changes::shadow ) );
+    scene.cells.front().known = fp3d_snapshot::knowledge::remembered;
+    ++scene.geometry_generation;
+    const auto memory = probe.observe( scene, 1, 1 );
+    CHECK( memory.blocks.at( left ) == changes::occlusion );
+    scene.lights.emplace_back().position = right;
+    const auto lighting = probe.observe( scene, 1, 2 );
+    CHECK( lighting.blocks.at( right ) == changes::light );
+    CHECK( lighting.global == ( changes::material | changes::shadow ) );
+    scene.sprites.front().kind = fp3d_snapshot::sprite_kind::monster;
+    probe.observe( scene, 1, 2 );
+    scene.sprites.front().realtime_offset = std::array<float, 2>{ .1f, .2f };
+    const auto movement = probe.observe( scene, 1, 2 );
+    CHECK( movement.blocks.at( right ) == ( changes::actors | changes::shadow ) );
+    CHECK( probe.observe( scene, 1, 2 ).blocks.empty() );
+}
+
+TEST_CASE( "fp3d_region_trace_tracks_first_person_and_vehicle_mounts", "[fp3d][regions]" )
+{
+    using changes = fp3d_regression::scene_changes;
+    constexpr unsigned body = changes::actors | changes::shadow;
+    changes probe;
+    fp3d_snapshot::scene_snapshot scene;
+    scene.origin = tripoint_abs_ms( -1, 5, 0 );
+    const tripoint_abs_ms west( -1, 0, 0 );
+    const tripoint_abs_ms east( 0, 0, 0 );
+    const tripoint_abs_ms ramp( 0, 0, 1 );
+    auto &vehicle = scene.vehicles.emplace_back();
+    vehicle.origin = tripoint_abs_ms( -1, 1, 0 );
+    vehicle.continuous = true;
+    for( int i = 0; i < 3; ++i ) {
+        auto &part = vehicle.parts.emplace_back();
+        part.native_position = tripoint_abs_ms( i - 1, 1, 0 );
+        part.mount_x = i;
+        part.index = i;
+        part.kind = i == 2 ? fp3d_vehicle::role::door : fp3d_vehicle::role::frame;
+    }
+    REQUIRE( probe.observe( scene, 1, 1 ).baseline );
+    scene.player_offset[1] = .25f;
+    const auto walking = probe.observe( scene, 1, 1 );
+    REQUIRE( walking.blocks.size() == 1 );
+    CHECK( walking.blocks.at( west ) == body );
+    scene.held_item_type = "rock";
+    scene.held_item.emplace();
+    scene.held_item->position = scene.origin;
+    scene.held_item->kind = fp3d_snapshot::sprite_kind::held_item;
+    const auto held = probe.observe( scene, 1, 1 );
+    REQUIRE( held.blocks.size() == 1 );
+    CHECK( held.blocks.at( west ) == changes::items );
+
+    vehicle.parts.back().open = true;
+    const auto door = probe.observe( scene, 1, 1 );
+    REQUIRE( door.blocks.size() == 1 );
+    CHECK( door.blocks.at( east ) == body );
+    std::swap( vehicle.parts[1], vehicle.parts[2] );
+    CHECK( probe.observe( scene, 1, 1 ).blocks.empty() );
+    vehicle.parts[1].native_position = tripoint_abs_ms( 1, 1, 1 );
+    const auto climbing = probe.observe( scene, 1, 1 );
+    REQUIRE( climbing.blocks.size() == 2 );
+    CHECK( climbing.blocks.at( ramp ) == body );
+    CHECK( climbing.blocks.at( east ) == body );
+    vehicle.root_offset[0] = .1f;
+    const auto moving = probe.observe( scene, 1, 1 );
+    REQUIRE( moving.blocks.size() == 3 );
+    for( const auto &block : { west, east, ramp } ) {
+        CHECK( moving.blocks.at( block ) == body );
+    }
+    vehicle.parts[1].enabled = true;
+    const auto toggle = probe.observe( scene, 1, 1 );
+    REQUIRE( toggle.blocks.size() == 1 );
+    CHECK( toggle.blocks.at( ramp ) == body );
+    scene.vehicles.clear();
+    const auto removed = probe.observe( scene, 1, 1 );
+    CHECK( removed.blocks == moving.blocks );
+    CHECK( probe.observe( scene, 1, 1 ).blocks.empty() );
+}
+
 TEST_CASE( "fp3d_static_draw_lists_replay_exact_instances", "[fp3d][static_draw_list]" )
 {
     using namespace fp3d_gpu_world_qa;
@@ -6540,6 +8122,17 @@ TEST_CASE( "fp3d_static_draw_lists_replay_exact_instances", "[fp3d][static_draw_
         CHECK( a->furniture_count == b->furniture_count );
         CHECK( a->pane_count == b->pane_count );
         CHECK( a->sorted_blend_depths == b->sorted_blend_depths );
+        REQUIRE( a->reflective_batches.size() == b->reflective_batches.size() );
+        for( size_t i = 0; i < a->reflective_batches.size(); ++i ) {
+            const auto &actual = a->reflective_batches[i];
+            const auto &expected = b->reflective_batches[i];
+            CHECK( actual.material == expected.material );
+            CHECK( actual.surface == expected.surface );
+            CHECK( std::tie( actual.draws.first_index, actual.draws.index_count,
+                             actual.draws.first_instance, actual.draws.instance_count ) ==
+                   std::tie( expected.draws.first_index, expected.draws.index_count,
+                             expected.draws.first_instance, expected.draws.instance_count ) );
+        }
         CHECK( a->geometry.indices == b->geometry.indices );
         REQUIRE( a->batches.size() == b->batches.size() );
         for( size_t i = 0; i < a->batches.size(); ++i ) {
@@ -6570,6 +8163,18 @@ TEST_CASE( "fp3d_static_draw_lists_replay_exact_instances", "[fp3d][static_draw_
     []( const auto &chunk ) { return chunk.anchor == tripoint_abs_ms( -8, -16, 0 ); } );
     REQUIRE( near.static_draws );
     CHECK( near.static_draws->slots[6 * 8 + 1].furniture == 1 );
+    // Upper-storey inputs include the cap just outside this page at x=-9.
+    REQUIRE( near.static_draws->inputs[1] );
+    const auto page_model_count = optimized.static_draw_models.size();
+    scene.weather.particles = fp3d_weather::precipitation::rain;
+    for( float intensity : { .01f, .4f, 1.f, 0.f } ) {
+        scene.weather.intensity = intensity;
+        const auto replay = compare( true, &materials );
+        CHECK( replay.first >= 40 );
+        CHECK( replay.second == 0 );
+        CHECK( optimized.static_draw_models.size() == page_model_count );
+    }
+    scene.weather.particles = fp3d_weather::precipitation::none;
     scene.origin = tripoint_abs_ms( -1, 1, 0 );
     view.yaw = 10.f;
     CHECK( compare( true, &materials ).first >= 40 );
@@ -6585,8 +8190,31 @@ TEST_CASE( "fp3d_static_draw_lists_replay_exact_instances", "[fp3d][static_draw_
     const auto edited = compare( true, &materials );
     CHECK( edited.first >= 24 );
     CHECK( edited.second > 0 );
-    CHECK( edited.second < 40 );
+    // A corner edit affects at most two rows of three cells across all pages.
+    CHECK( edited.second <= 6 );
     CHECK( compare( true, &materials ).first >= 40 );
+
+    // Repeated edits append in a different order from the original capture.
+    // No retired record should survive compaction or alias a neighbouring cell.
+    for( int pass = 0; pass < 6; ++pass ) {
+        ++scene.geometry_generation;
+        scene.cells[2].terrain = pass % 2 == 0 ? "t_pavement" : "t_dirt";
+        const auto update = compare( true, &materials );
+        CHECK( update.second > 0 );
+        CHECK( update.second <= 6 );
+        for( const auto &bucket : optimized.chunks ) {
+            if( const auto *page = bucket.static_draws ) {
+                size_t occupied = 0;
+                for( const auto &slot : page->slots ) {
+                    occupied += slot.count;
+                    if( slot.count ) {
+                        CHECK( slot.first + slot.count <= page->records.size() );
+                    }
+                }
+                CHECK( occupied == page->records.size() );
+            }
+        }
+    }
 
     // Change a wall cap on the storey above, crossing the page's vertical edge.
     ++scene.geometry_generation;
@@ -6596,6 +8224,7 @@ TEST_CASE( "fp3d_static_draw_lists_replay_exact_instances", "[fp3d][static_draw_
     // dependency halo. The neighbouring wall page may rebuild its seam.
     CHECK( changed_roof.first >= 3 * 6 );
     CHECK( changed_roof.second > 0 );
+    CHECK( changed_roof.second <= 9 );
 
     // This door is in the next page over from the outer wall. Also move its
     // snapshot ordinal without changing the visible order within a model.
@@ -6616,6 +8245,33 @@ TEST_CASE( "fp3d_static_draw_lists_replay_exact_instances", "[fp3d][static_draw_
     const auto changed_shore = compare( true, &materials );
     CHECK( changed_shore.first > 0 );
     CHECK( changed_shore.second > 0 );
+    CHECK( changed_shore.second <= 9 );
+    ++scene.geometry_generation;
+    scene.cells[3 * 12 + 9].terrain = "t_pavement";
+    const auto drained = compare( true, &materials );
+    CHECK( drained.second > 0 );
+    CHECK( drained.second <= 9 );
+
+    // Removing the last upper tile must invalidate lower wall caps before
+    // retiring the layer. Reinsert it with no pre-existing upper allocation.
+    auto roof = scene.cells.back();
+    scene.cells.pop_back();
+    ++scene.geometry_generation;
+    const auto removed = compare( true, &materials );
+    CHECK( removed.second > 0 );
+    CHECK( removed.second <= 9 );
+    for( const auto &chunk : optimized.chunks ) {
+        if( chunk.static_draws ) {
+            REQUIRE( chunk.static_draws->inputs[0] );
+            CHECK_FALSE( chunk.static_draws->inputs[1] );
+        }
+    }
+    roof.floor_present = true;
+    scene.cells.push_back( roof );
+    ++scene.geometry_generation;
+    const auto restored = compare( true, &materials );
+    CHECK( restored.second > 0 );
+    CHECK( restored.second <= 10 );
 
     auto relocated = scene.cells;
     std::swap( relocated[4], relocated[5] );
@@ -6628,8 +8284,14 @@ TEST_CASE( "fp3d_static_draw_lists_replay_exact_instances", "[fp3d][static_draw_
     materials = fp3d_iris::material_id_map( { { 19, { "cdda:t_pavement" } } } );
     CHECK( compare( true, &materials ).first == 0 );
     CHECK( compare( true, &materials ).first >= 40 );
+    scene.weather.particles = fp3d_weather::precipitation::rain;
+    scene.weather.intensity = 1.f;
     CHECK( compare( false, nullptr ).first == 0 );
     CHECK( compare( false, nullptr ).first >= 40 );
+    scene.weather.particles = fp3d_weather::precipitation::none;
+    CHECK( compare( false, nullptr ).second == 0 );
+    scene.weather.particles = fp3d_weather::precipitation::rain;
+    CHECK( compare( false, nullptr ).second == 0 );
 }
 
 TEST_CASE( "fp3d_static_draw_lists_profile", "[.][static_draw_list_profile]" )
@@ -7559,9 +9221,33 @@ TEST_CASE( "fp3d_resident_mesh_palette_keeps_offsets_and_caps_storage", "[fp3d][
         mesh.vertices.resize( ( 4 * 1024 * 1024 ) / sizeof( fp3d_geometry::vertex ) + 1 );
         mesh.indices = { 0, 1, 2 };
     };
-    CHECK_FALSE( palette.retain( 0, too_big ) );
+    std::optional<fp3d_geometry::mesh> overflow;
+    CHECK_FALSE( palette.retain( 0, too_big, &overflow ) );
+    REQUIRE( overflow );
+    fp3d_geometry::model_mesh_cache<int> fallback;
+    fp3d_geometry::mesh output;
+    int builds = 0;
+    const auto transfer = [&]( fp3d_geometry::mesh &mesh ) {
+        ++builds;
+        mesh = std::move( *overflow );
+    };
+    fallback.append( 0, output, transfer );
+    const auto vertices = output.vertices.size();
+    REQUIRE( vertices > 3 );
+    fallback.append( 0, output, transfer );
+    CHECK( builds == 1 );
+    CHECK( output.vertices.size() == vertices * 2 );
+    REQUIRE( output.indices.size() == 6 );
+    CHECK( output.indices[3] == vertices );
     CHECK_FALSE( palette.geometry() );
-    CHECK( palette.retain( 0, triangle )->first == 0 );
+    // Rejections last until the atlas changes. Never reuse a previous
+    // overflow payload when no geometry was generated on this lookup.
+    CHECK_FALSE( palette.retain( 0, triangle, &overflow ) );
+    CHECK_FALSE( overflow );
+    palette.set_atlas_layout( 2, 4 );
+    const auto restored = palette.retain( 0, triangle );
+    REQUIRE( restored );
+    CHECK( restored->first == 0 );
 }
 TEST_CASE( "fp3d_resident_terrain_stream_uses_absolute_storey_height",
            "[fp3d][resident_instance_pages]" )
@@ -8068,6 +9754,35 @@ TEST_CASE( "fp3d_overhead_faded_vehicle_roof_does_not_intercept_picking", "[fp3d
     REQUIRE( interior );
     CHECK( interior->id == "seat" );
     CHECK( interior->vehicle_part == 1 );
+    car.continuous = true;
+    car.root_offset = { .375f, -.25f };
+    car.angle_degrees = 37.f;
+    const auto shifted = pick( 1.f, true );
+    REQUIRE( shifted );
+    REQUIRE( shifted->outline );
+    CHECK( shifted->id == "roof" );
+    const auto &corners = shifted->outline->corners;
+    CHECK( ( corners[0][0] + corners[2][0] ) * .5f == Approx( .375f ) );
+    CHECK( ( corners[0][2] + corners[2][2] ) * .5f == Approx( -.25f ) );
+    car.grade = fp3d_vehicle::fit_body_grade( { { -1, 0.f, 0 }, { 1, .5f, 0 } } );
+    const auto uphill = pick( 1.f, true );
+    REQUIRE( uphill );
+    REQUIRE( uphill->outline );
+    REQUIRE( uphill->id == "roof" );
+    const auto &edges = uphill->outline->segments;
+    REQUIRE( edges.size() == 12 );
+    const auto up = car.grade.rotate( 0.f, uphill->outline->height, 0.f );
+    CHECK( edges[2][1][0] - edges[2][0][0] == Approx( up[0] ) );
+    CHECK( edges[2][1][1] - edges[2][0][1] == Approx( up[1] ) );
+    car.grade = {};
+    car.origin = scene.origin + tripoint_rel_ms::below;
+    const auto ramp = fp3d_targeting::cutaway_tile_target( scene, scene.origin );
+    REQUIRE( ramp );
+    CHECK( ramp->id == "seat" );
+    car.origin = scene.origin;
+    car.continuous = false;
+    car.root_offset = {};
+    car.angle_degrees = 0.f;
     CHECK_FALSE( fp3d_targeting::cutaway_tile_target( scene,
                  scene.origin + tripoint_rel_ms::above ) );
     ground.exterior_only = true;
@@ -8085,9 +9800,11 @@ TEST_CASE( "fp3d_overhead_faded_vehicle_roof_does_not_intercept_picking", "[fp3d
     npc.position = scene.origin;
     npc.kind = fp3d_snapshot::sprite_kind::character;
     npc.id = "npc_male";
+    npc.creature_entity_id = 123;
     const auto actor = fp3d_targeting::cutaway_tile_target( scene, scene.origin );
     REQUIRE( actor );
     CHECK( actor->type == fp3d_targeting::kind::creature );
+    CHECK( actor->creature_entity_id == npc.creature_entity_id );
 }
 
 TEST_CASE( "fp3d_overhead_open_contents_fade_and_pointer_stays_on_avatar_storey",
@@ -8096,6 +9813,8 @@ TEST_CASE( "fp3d_overhead_open_contents_fade_and_pointer_stays_on_avatar_storey"
     using namespace fp3d_gpu_world_qa;
     fp3d_snapshot::scene_snapshot scene;
     scene.origin = tripoint_abs_ms( 0, 0, 4 );
+    // Loose rocks now use a mesh. Exercise both that path and a six-index billboard.
+    const bool stone = GENERATE( false, true );
     for( int z = 4; z <= 5; ++z ) {
         auto &tile = scene.cells.emplace_back();
         tile.position = tripoint_abs_ms( 0, 0, z );
@@ -8106,7 +9825,7 @@ TEST_CASE( "fp3d_overhead_open_contents_fade_and_pointer_stays_on_avatar_storey"
         auto &item = scene.sprites.emplace_back();
         item.position = tile.position;
         item.kind = fp3d_snapshot::sprite_kind::item;
-        item.id = "rock";
+        item.id = stone ? "rock" : "apple";
         item.height = .5f;
         item.elevation = 1.25f;
     }
@@ -8126,13 +9845,13 @@ TEST_CASE( "fp3d_overhead_open_contents_fade_and_pointer_stays_on_avatar_storey"
     REQUIRE( near );
     REQUIRE( far );
     const auto has_draw = []( const prepared_world &world, Uint32 begin, Uint32 end,
-    float height, float opacity, bool furniture ) {
+    float height, float opacity, bool mesh ) {
         for( Uint32 i = begin; i < end; ++i ) {
             const auto &draw = world.batches[i];
             for( Uint32 n = 0; n < draw.instance_count; ++n ) {
                 const auto &instance = world.instances.at( draw.first_instance + n );
                 if( instance.offset[1] == Approx( height ) && instance.tint[3] == Approx( opacity ) &&
-                    ( draw.index_count > 6 ) == furniture ) {
+                    ( draw.index_count > 6 ) == mesh ) {
                     return true;
                 }
             }
@@ -8141,11 +9860,11 @@ TEST_CASE( "fp3d_overhead_open_contents_fade_and_pointer_stays_on_avatar_storey"
     };
     const float upper = fp3d_camera::floor_height;
     CHECK( has_draw( *near, near->badge_end, near->blend_end, upper, .1f, true ) );
-    CHECK( has_draw( *near, near->badge_end, near->blend_end, upper + 1.25f, .1f, false ) );
+    CHECK( has_draw( *near, near->badge_end, near->blend_end, upper + 1.25f, .1f, stone ) );
     CHECK( has_draw( *near, 0, near->opaque_batches, 0.f, 1.f, true ) );
-    CHECK( has_draw( *near, 0, near->opaque_batches, 1.25f, 1.f, false ) );
+    CHECK( has_draw( *near, 0, near->opaque_batches, 1.25f, 1.f, stone ) );
     CHECK( has_draw( *far, 0, far->opaque_batches, upper, 1.f, true ) );
-    CHECK( has_draw( *far, 0, far->opaque_batches, upper + 1.25f, 1.f, false ) );
+    CHECK( has_draw( *far, 0, far->opaque_batches, upper + 1.25f, 1.f, stone ) );
 }
 
 TEST_CASE( "fp3d_pointer_cutaway_lowers_only_near_walls_in_cached_and_direct_geometry",
@@ -8298,6 +10017,35 @@ TEST_CASE( "fp3d_live_cutaway_masks_restore_cached_roofs_and_keep_high_storeys",
 #endif
 
 #if defined(_WIN32) && defined(TILES) && defined(ENABLE_FP3D)
+TEST_CASE( "Top-down tracers fade, rotate and split at visibility gaps", "[fp3d][projectile_fx]" )
+{
+    using namespace fp3d_projectile_fx;
+    const auto mid = tracer_at( tracer_ms / 2 );
+    CHECK( mid.head == Approx( .69f ) );
+    CHECK( mid.tail == Approx( .11f ) );
+    CHECK( tracer_at( tracer_ms - 34 ).opacity == Approx( .5f ) );
+    CHECK( tracer_at( tracer_ms ).opacity == 0.f );
+    int bands = 0;
+    const auto count = [&]( const auto &a, const auto &b, const auto &c, const auto &, int, int, int ) {
+        CHECK( a[0] == b[0] );
+        CHECK( b[0] != c[0] );
+        CHECK( b[1] > a[1] );
+        ++bands;
+    };
+    tracer_strips( 0, 0, 0, 100, 96, mid, count );
+    tracer_strips( 0, 0, 0, 100, 96, tracer_at( tracer_ms ), count );
+    tracer_strips( 0, 0, 0, 0, 96, mid, count );
+    CHECK( bands == 5 );
+    std::vector<size_t> endpoints;
+    visible_runs( std::vector<int>{ 1, 1, 0, 1, 0, 1, 1, 1 }, []( int p ) {
+        return p != 0;
+    }, [&]( size_t first, size_t last ) {
+        endpoints.push_back( first );
+        endpoints.push_back( last );
+    } );
+    CHECK( endpoints == std::vector<size_t>( { 0, 1, 5, 7 } ) );
+}
+
 TEST_CASE( "World projectile visuals advance along the native path and respect depth",
            "[fp3d][projectile_fx]" )
 {
@@ -8310,6 +10058,14 @@ TEST_CASE( "World projectile visuals advance along the native path and respect d
     const auto arrow = sample( path, camera, fp3d_projectile_fx::kind::arrow, 90 );
     REQUIRE( bullet );
     REQUIRE( arrow );
+    const auto overhead = sample( path, camera, fp3d_projectile_fx::kind::bullet, 136, true );
+    REQUIRE( overhead );
+    CHECK( overhead->shape[3] == 1.f );
+    CHECK( overhead->head[0] == Approx( .266f ) );
+    CHECK( overhead->head[1] == Approx( .038f ) );
+    CHECK_FALSE( sample( path, camera, fp3d_projectile_fx::kind::bullet, tracer_ms, true ) );
+    CHECK( duration( fp3d_projectile_fx::kind::arrow, 2, true ) ==
+           duration( fp3d_projectile_fx::kind::arrow, 2 ) );
     CHECK( bullet->head[0] < arrow->head[0] );
     CHECK( arrow->head[0] <= path.back()[0] );
     CHECK( arrow->shape[1] == 1.f );
@@ -8389,6 +10145,8 @@ TEST_CASE( "World projectile visuals advance along the native path and respect d
         SDL_UnmapGPUTransferBuffer( device.get(), readback );
         return result;
     };
+    CHECK( color_sum( *overhead, 1.f ) > 1000u );
+    CHECK( color_sum( *overhead, .2f ) == 0u );
     CHECK( color_sum( *bullet, 1.f ) > 1000u );
     CHECK( color_sum( *arrow, 1.f ) > 1000u );
     CHECK( color_sum( *bullet, .2f ) == 0u );

@@ -1,0 +1,117 @@
+#include "fp3d_spawn.h"
+
+#include <algorithm>
+#include <limits>
+#include <ostream>
+
+#include "cata_path.h"
+#include "cata_utility.h"
+#include "current_map.h"
+#include "creature_tracker.h"
+#include "realtime_collision.h"
+#include "realtime_regions.h"
+#include "filesystem.h"
+#include "flexbuffer_json.h"
+#include "game.h"
+#include "json.h"
+#include "map.h"
+#include "mapdata.h"
+#include "trap.h"
+#include "vpart_position.h"
+
+namespace fp3d_multiplayer
+{
+std::optional<tripoint_abs_ms> world_origin( const cata_path &dir )
+{
+    const auto path = dir / "multiplayer.origin.json";
+    std::optional<tripoint_abs_ms> result;
+    if( file_exist( path ) && read_from_file_json( path, [&]( const JsonValue &value ) {
+        const auto obj = value.get_object();
+        obj.allow_omitted_members();
+        if( obj.get_int( "version" ) == 1 ) {
+            result.emplace( obj.get_int( "x" ), obj.get_int( "y" ), obj.get_int( "z" ) );
+        }
+    } ) ) {
+        return result;
+    }
+    return std::nullopt;
+}
+
+bool remember_origin( const cata_path &dir, const tripoint_abs_ms &pos )
+{
+    const auto path = dir / "multiplayer.origin.json";
+    if( file_exist( path ) ) {
+        return world_origin( dir ).has_value();
+    }
+    return write_to_file( path, [&]( std::ostream &stream ) {
+        JsonOut out( stream );
+        out.start_object();
+        out.member( "version", 1 );
+        out.member( "x", pos.x() );
+        out.member( "y", pos.y() );
+        out.member( "z", pos.z() );
+        out.end_object();
+    }, nullptr );
+}
+
+std::optional<tripoint_abs_ms> nearest_spawn( const tripoint_abs_ms &center,
+        const std::function<bool( const tripoint_abs_ms & )> &allowed )
+{
+    for( int axis : { center.x(), center.y() } ) {
+        if( axis < std::numeric_limits<int>::min() + 3 || axis > std::numeric_limits<int>::max() - 3 ) {
+            return std::nullopt;
+        }
+    }
+    for( int squared : { 0, 1, 2, 4, 5, 8, 9 } ) {
+        for( int dy = -3; dy <= 3; ++dy ) {
+            for( int dx = -3; dx <= 3; ++dx ) {
+                if( dx * dx + dy * dy == squared ) {
+                    const tripoint_abs_ms candidate( center.x() + dx, center.y() + dy, center.z() );
+                    if( allowed( candidate ) ) {
+                        return candidate;
+                    }
+                }
+            }
+        }
+    }
+    return std::nullopt;
+}
+
+std::optional<tripoint_abs_ms> find_respawn( map &primary, const tripoint_abs_ms &center,
+        const std::vector<tripoint_abs_ms> &occupied )
+{
+    auto lease = realtime::region_for( primary, center );
+    const swap_map context( lease ? *lease : primary );
+    return nearest_spawn( center, [&]( const tripoint_abs_ms &candidate ) {
+        return safe_spawn( candidate, occupied );
+    } );
+}
+
+bool safe_spawn( const tripoint_abs_ms &pos, const std::vector<tripoint_abs_ms> &reserved )
+{
+    map &here = get_map();
+    if( !here.inbounds( pos ) || std::find( reserved.begin(), reserved.end(), pos ) != reserved.end() ) {
+        return false;
+    }
+    const auto p = here.get_bub( pos );
+    if( here.has_furn( p ) || here.veh_at( p ) || !here.passable( p ) || !here.has_floor( p ) ||
+        here.is_open_air( p ) || here.dangerous_field_at( p ) ||
+        here.get_radiation( p ) > 0 || !( here.tr_at( p ).is_null() || here.tr_at( p ).is_benign() ) ) {
+        return false;
+    }
+    using flag = ter_furn_flag;
+    for( const auto f : { flag::TFLAG_WALL, flag::TFLAG_LIQUID, flag::TFLAG_SWIMMABLE,
+                          flag::TFLAG_SHARP, flag::TFLAG_UNSTABLE, flag::TFLAG_SMALL_PASSAGE,
+                          flag::TFLAG_NO_FLOOR, flag::TFLAG_PIT_FILLABLE } ) {
+        if( here.has_flag( f, p ) ) {
+            return false;
+        }
+    }
+    auto &creatures = get_creature_tracker();
+    if( !creatures.continuous_projection() ) {
+        return g->is_empty( p );
+    }
+    // The dead avatar still has a map coordinate but no live collision body.
+    return realtime::native_collision_map( here ).can_place_actor( creatures, pos, 0.5, 0.5 );
+}
+}

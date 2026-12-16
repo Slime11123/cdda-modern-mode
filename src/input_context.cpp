@@ -13,16 +13,21 @@
 #include <type_traits>
 #include <utility>
 
+#include "realtime_modal_input.h"
+
 #include "action.h"
 #include "cata_imgui.h"
+#include "cata_scope_helpers.h"
 #include "cata_utility.h"
 #include "catacharset.h"
 #include "color.h"
 #include "coordinates.h"
 #include "cuboid_rectangle.h"
 #include "cursesdef.h"
+#include "do_turn.h"
 #include "game.h"
 #include "help.h"
+#include "fp3d_ui_language.h"
 #include "imgui/imgui.h"
 #include "input.h"
 #include "map.h"
@@ -38,8 +43,10 @@
 
 #if defined(ENABLE_FP3D)
 #include "fp3d_compositor.h"
+#include "fp3d_menu.h"
 #include "fp3d_input.h"
 #include "fp3d_interaction.h"
+#include "fp3d_npc_dialogue.h"
 #endif
 
 enum class kb_menu_status {
@@ -67,6 +74,7 @@ class keybindings_ui : public cataimgui::window
         std::vector<std::string> filtered_registered_actions;
         std::string hotkeys;
         int highlight_row_index = -1;
+        int clicked_row_index = -1;
         size_t scroll_offset = 0;
         //std::string filter_text;
         keybindings_ui( bool permit_execute_action, input_context *parent );
@@ -142,9 +150,64 @@ static const std::string ANY_INPUT = "ANY_INPUT";
 static const std::string HELP_KEYBINDINGS = "HELP_KEYBINDINGS";
 static const std::string COORDINATE = "COORDINATE";
 static const std::string TIMEOUT = "TIMEOUT";
+static const std::string QUIT_MODAL = "QUIT";
+static const std::string QUIT_TEXT = "TEXT.QUIT";
+static const std::string QUIT_UILIST = "UILIST.QUIT";
+static realtime::modal_input_state modal_input;
+
+realtime::modal_input_state realtime::exchange_modal_input( modal_input_state state )
+{
+    return std::exchange( modal_input, std::move( state ) );
+}
+
+realtime::scoped_settings_pause::scoped_settings_pause() :
+    paused( exchange_modal_input( {} ) )
+{
+}
+
+realtime::scoped_settings_pause::~scoped_settings_pause()
+{
+    exchange_modal_input( std::move( paused ) );
+    if( modal_input.resume ) {
+        modal_input.resume();
+    }
+}
+
+realtime::scoped_menu_target::scoped_menu_target( std::function<bool()> valid )
+{
+    if( modal_input.idle ) {
+        previous = std::move( modal_input.idle );
+        modal_input.idle = [this, valid = std::move( valid )] {
+            return valid() && previous() && valid();
+        };
+    }
+}
+
+realtime::scoped_menu_target::~scoped_menu_target()
+{
+    if( previous ) {
+        modal_input.idle = std::move( previous );
+    }
+}
+
+bool realtime::live_menu_active()
+{
+    return static_cast<bool>( modal_input.idle );
+}
+
+bool realtime::modal_input_interrupted()
+{
+    return modal_input.interrupted;
+}
 
 const std::string &input_context::input_to_action( const input_event &inp ) const
 {
+#if defined(TILES) && defined(ENABLE_FP3D)
+    // Buttons can invoke registered callback actions even without a key binding.
+    if( inp.type == input_event_t::error && !inp.text.empty() && is_registered_action( inp.text ) ) {
+        return inp.text;
+    }
+#endif
     for( const std::string &elem : registered_actions ) {
         const std::string &action = elem;
         const std::vector<input_event> &check_inp = inp_mngr.get_input_for_action( action, category );
@@ -456,12 +519,15 @@ const std::string &input_context::handle_input()
 const std::string &input_context::handle_input( const int timeout )
 {
 #if defined(ENABLE_FP3D)
-    fp3d_compositor::set_input_context( category );
+    const bool direction_menu = category == "DEFAULTMODE" && fp3d_menu::bound_to( *this );
+    fp3d_compositor::set_input_context( direction_menu ? "MODERN_DIRECTION" : category );
 #endif
     const int old_timeout = inp_mngr.get_timeout();
 #if defined(ENABLE_FP3D)
     // Native activities and auto-move poll DEFAULTMODE without waiting.
-    const bool nonblocking = ( timeout >= 0 ? timeout : old_timeout ) == 0;
+    const bool nonblocking = direction_menu || ( timeout >= 0 ? timeout : old_timeout ) == 0;
+    fp3d_menu::controls menu( *this, category, registered_actions );
+    const auto started = menu.visible() ? SDL_GetTicks() : 0;
 #endif
     if( timeout >= 0 ) {
         inp_mngr.set_timeout( timeout );
@@ -496,7 +562,69 @@ const std::string &input_context::handle_input( const int timeout )
             }
         }
 #endif
+        // Wake periodically while a realtime world is behind this menu.
+        const int wait = inp_mngr.get_timeout();
+        if( modal_input.idle && wait != 0 ) {
+            static bool updating_modal_world = false;
+            if( !updating_modal_world && !modal_input.interrupted ) {
+                restore_on_out_of_scope restore_updating( updating_modal_world );
+                updating_modal_world = true;
+                modal_input.interrupted = !modal_input.idle();
+            }
+            if( modal_input.interrupted ) {
+                // Discard the previous raw key as well as the action. Some menus
+                // check hotkeys before handling the cancellation action.
+                for( const auto *quit : { &QUIT_UILIST, &QUIT_TEXT, &QUIT_MODAL } ) {
+                    if( is_registered_action( *quit ) ) {
+                        next_action = input_event();
+                        result = quit;
+                        break;
+                    }
+                }
+                if( result != &CATA_ERROR ) {
+                    break;
+                }
+            } else {
+                inp_mngr.set_timeout( wait < 0 ? 20 : std::min( wait, 20 ) );
+            }
+        }
+#if defined(TILES) && defined(ENABLE_FP3D)
+        // Give ImGui the mouse release even for loops that normally block until
+        // a mapped key arrives. Keep the native blink and realtime deadlines.
+        if( menu.visible() ) {
+            ui_manager::redraw_invalidated();
+            const std::string command = menu.take();
+            if( !command.empty() ) {
+                next_action = input_event();
+                coordinate_input_received = false;
+                next_action.text = command;
+                result = &next_action.text;
+                break;
+            }
+            const int delay = inp_mngr.get_timeout();
+            inp_mngr.set_timeout( delay < 0 ? 24 : std::min( delay, 24 ) );
+        }
+#endif
         next_action = inp_mngr.get_input_event( preferred_keyboard_mode );
+#if defined(TILES) && defined(ENABLE_FP3D)
+        if( menu.visible() ) {
+            if( menu.intercept( next_action ) ) {
+                continue;
+            }
+            if( next_action.type == input_event_t::timeout && wait != 0 &&
+                ( menu.pointer_busy() || ( !modal_input.idle &&
+                  ( wait < 0 || SDL_GetTicks() - started < static_cast<Uint64>( wait ) ) ) ) ) {
+                continue;
+            }
+        }
+#endif
+#if defined(_WIN32) && defined(TILES) && defined(ENABLE_FP3D)
+        if( !nonblocking && category == "DEFAULTMODE" && next_action.type == input_event_t::timeout &&
+            g && fp3d_npc_dialogue::on_idle() ) {
+            g->invalidate_main_ui_adaptor();
+            ui_manager::redraw_invalidated();
+        }
+#endif
 #if defined(ENABLE_FP3D)
         if( !nonblocking && category == "DEFAULTMODE" ) {
             if( const auto hud = fp3d_compositor::pending_hud_input(); !hud.empty() ) {
@@ -519,7 +647,10 @@ const std::string &input_context::handle_input( const int timeout )
 #endif
 #if defined(ENABLE_FP3D)
         if( fp3d_idle && next_action.type == input_event_t::timeout ) {
-            continue; // Display/input polling never submits a native wait action.
+            // The classic input loop decides when the configured turn has elapsed.
+            if( timeout <= 0 || get_option<float>( "TURN_DURATION" ) <= classic_turn_duration_zero ) {
+                continue;
+            }
         }
 #endif
 #if defined(ENABLE_FP3D)
@@ -591,6 +722,7 @@ const std::string &input_context::handle_input( const int timeout )
                 break;
             }
 #endif
+            realtime::scoped_settings_pause pause;
             inp_mngr.reset_timeout();
             display_menu();
             inp_mngr.set_timeout( timeout );
@@ -884,14 +1016,20 @@ void keybindings_ui::draw_controls()
                 key_text += " ";
             }
             key_text += string_format( "%s:", ctxt->get_action_name( action_id ) );
-            bool is_selected = false;
-            bool is_hovered = false;
-            cataimgui::draw_colored_text( key_text, col, 0.0f,
-                                          status == kb_menu_status::show ? nullptr : &is_selected,
-                                          nullptr, &is_hovered );
-            if( ( is_selected || is_hovered ) && invlet != ' ' ) {
-                highlight_row_index = i;
+            // Use the entire row, including the assigned-key column, as the hit target.
+            const ImVec2 text_pos = ImGui::GetCursorScreenPos();
+            ImGui::PushID( static_cast<int>( i ) );
+            if( ImGui::Selectable( "##binding_row", false, ImGuiSelectableFlags_SpanAllColumns |
+                                   ( status == kb_menu_status::filter ? ImGuiSelectableFlags_Disabled : 0 ),
+                                   ImVec2( 0, ImGui::GetTextLineHeight() ) ) ) {
+                clicked_row_index = static_cast<int>( i );
             }
+            if( ImGui::IsItemHovered() ) {
+                highlight_row_index = static_cast<int>( i );
+            }
+            ImGui::PopID();
+            ImGui::SetCursorScreenPos( text_pos );
+            cataimgui::draw_colored_text( key_text, col );
             //ImGui::SameLine();
             //ImGui::SetCursorPosX(str_width_to_pixels(TERMX >= 100 ? 62 : 52));
             ImGui::TableNextColumn();
@@ -1127,7 +1265,14 @@ action_id input_context::display_menu( bool permit_execute_action )
     while( true ) {
         kb_menu.highlight_row_index = -1;
         ui_manager::redraw();
-        if( kb_menu.has_button_action() ) {
+        if( kb_menu.clicked_row_index >= 0 ) {
+            kb_menu.highlight_row_index = std::exchange( kb_menu.clicked_row_index, -1 );
+            if( kb_menu.status == kb_menu_status::show ) {
+                kb_menu.status = kb_menu_status::add;
+            }
+            action = "SELECT";
+            raw_input_char = 0;
+        } else if( kb_menu.has_button_action() ) {
             action = kb_menu.get_button_action();
             raw_input_char = 0;
         } else {
@@ -1344,7 +1489,7 @@ std::string input_context::get_action_name( const std::string &action_id ) const
     // 2) Check if the hotkey has a name
     const action_attributes &attributes = inp_mngr.get_action_attributes( action_id, category, nullptr,
                                           true );
-    if( !attributes.name.empty() ) {
+    if( !attributes.name.empty() && attributes.name.translated() != action_id ) {
         return attributes.name.translated();
     }
 
@@ -1353,11 +1498,51 @@ std::string input_context::get_action_name( const std::string &action_id ) const
     // hotkey's name.
     const action_attributes &default_attributes = inp_mngr.get_action_attributes( action_id,
             default_context_id, nullptr, true );
-    if( !default_attributes.name.empty() ) {
+    if( !default_attributes.name.empty() && default_attributes.name.translated() != action_id ) {
         return default_attributes.name.translated();
     }
 
-    // 4) Unable to find suitable name. Keybindings configuration likely borked
+    // Modern actions may be registered before they have any bindings in the default context.
+    if( action_id == "FP3D_INTERACT" ) {
+        return fp3d_ui::text( "Interact", "交互" );
+    }
+    if( action_id == "FP3D_INTERACT_LONG" ) {
+        return fp3d_ui::text( "Hold to Open Interaction Menu", "长按打开交互菜单" );
+    }
+    if( action_id == "FP3D_PICKUP" ) {
+        return fp3d_ui::text( "Pick Up", "拾取" );
+    }
+    if( action_id == "FP3D_PICKUP_LONG" ) {
+        return fp3d_ui::text( "Hold to Open Nearby Items", "长按打开附近物品" );
+    }
+    if( action_id == "FP3D_ATTACK" ) {
+        return fp3d_ui::text( "Attack", "攻击" );
+    }
+    if( action_id == "FP3D_AIM" ) {
+        return fp3d_ui::text( "Aim", "瞄准" );
+    }
+    if( action_id == "FP3D_PANEL" ) {
+        return fp3d_ui::text( "Survival Menu", "生存菜单" );
+    }
+    if( action_id == "FP3D_MAP" ) {
+        return fp3d_ui::text( "Map", "地图" );
+    }
+    if( action_id == "FP3D_ACTIONS" ) {
+        return fp3d_ui::text( "Quick Actions", "快捷行动" );
+    }
+    if( action_id == "FP3D_VEHICLE_DEVICES" ) {
+        return fp3d_ui::text( "Vehicle Devices", "载具设备" );
+    }
+    if( action_id == "FP3D_SLOT_NEXT" ) {
+        return fp3d_ui::text( "Next Hotbar Slot", "下一个快捷栏" );
+    }
+    if( action_id == "FP3D_SLOT_PREV" ) {
+        return fp3d_ui::text( "Previous Hotbar Slot", "上一个快捷栏" );
+    }
+    if( action_id.size() == 11 && action_id.rfind( "FP3D_SLOT_", 0 ) == 0 &&
+        action_id.back() >= '1' && action_id.back() <= '8' ) {
+        return string_format( fp3d_ui::text( "Hotbar Slot %c", "快捷栏 %c" ), action_id.back() );
+    }
     return action_id;
 }
 

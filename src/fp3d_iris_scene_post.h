@@ -18,6 +18,7 @@
 
 namespace fp3d_iris
 {
+inline constexpr size_t actor_history_limit = 8;
 // Executes the composite and final stages of a pack using the native scene.
 // The same graph recorder is used for staged world geometry and MRT.
 class scene_post
@@ -93,6 +94,43 @@ class scene_post
     }
 
     public:
+        // Track native inputs separately from the graph's converted HDR color,
+        // fallback PBR textures and previous-frame depth bindings.
+        struct frame_inputs {
+            borrowed_scene_images scene;
+            borrowed_graph_image atlas;
+            std::array<borrowed_graph_image, 2> pbr;
+
+            bool compatible( const frame_inputs &other ) const {
+                const auto matches = []( const borrowed_graph_image &a, const borrowed_graph_image &b ) {
+                    return bool( a.texture ) == bool( b.texture ) && a.spec == b.spec;
+                };
+                return matches( scene.color, other.scene.color ) && matches( scene.depth, other.scene.depth ) &&
+                       matches( atlas, other.atlas ) && matches( pbr[0], other.pbr[0] ) &&
+                       matches( pbr[1], other.pbr[1] );
+            }
+
+            bool same_textures( const frame_inputs &other ) const {
+                return scene.color.texture == other.scene.color.texture &&
+                       scene.depth.texture == other.scene.depth.texture && atlas.texture == other.atlas.texture &&
+                       pbr[0].texture == other.pbr[0].texture && pbr[1].texture == other.pbr[1].texture;
+            }
+
+            template<typename Visitor>
+            void visit( Visitor visit_image ) const {
+                visit_image( "colortex0:0", scene.color );
+                visit_image( "depthtex0:0", scene.depth );
+                visit_image( "depthtex1:0", scene.depth );
+                visit_image( "depthtex2:0", scene.depth );
+                visit_image( "worldAtlas:0", atlas );
+                for( size_t i = 0; i < pbr.size(); ++i ) {
+                    if( pbr[i].texture ) {
+                        visit_image( std::string( pbr_atlas_names[i] ) + ":0", pbr[i] );
+                    }
+                }
+            }
+        };
+
         struct frame_slot {
             std::uint64_t revision = 0;
             std::unique_ptr<pack_graph_images> images;
@@ -104,16 +142,18 @@ class scene_post
             SDL_GPUTexture *upscale_depth = nullptr;
             bool external_upscale = false;
             std::map<std::string, graph_texture> cleared_inputs;
+            std::vector<borrowed_graph_image> pending_clears;
             std::map<std::string, graph_texture> readonly_images;
             std::map<std::string, graph_texture> mip_images;
             std::map<unsigned, storage_buffer_resource> storage_buffers;
+            replay_scratch replay_buffers;
             uniform_smoothing smoothing;
             std::optional<float> uniform_time;
             float wetness = 0.f;
             std::array<float, 2> plant_wind{};
             std::optional<std::array<float, 2>> eye_brightness;
-            SDL_GPUTexture *atlas = nullptr;
-            std::array<SDL_GPUTexture *, 2> pbr{};
+            SDL_GPUDevice *device = nullptr;
+            frame_inputs inputs{};
             std::array<Uint32, 2> extent{};
             std::shared_ptr<const gpu_texture_set> pack_textures;
         };
@@ -135,9 +175,10 @@ class scene_post
             if( compiled.running ) {
                 return false;
             }
-            if( revision_ == compiled.revision ) {
+            if( device_ == device && revision_ == compiled.revision ) {
                 return !programs_.empty();
             }
+            device_ = device;
             revision_ = compiled.revision;
             programs_.clear();
             compute_programs_.clear();
@@ -248,12 +289,16 @@ class scene_post
                      const std::array<borrowed_graph_image, 2> &pbr = {},
                      bool external_upscale = false, bool require_temporal_depth = false ) const {
             fp3d_regression::turn_probe timing( "iris_frame_uniforms" );
+            if( !device_ || target.device() != device_ ) {
+                return SDL_SetError( "Iris scene target belongs to a different GPU device" );
+            }
             slot.upscale_depth = nullptr;
             slot.depth_history = {};
             external_upscale = external_upscale && supports_external_upscale();
             values.insert_or_assign( "cata_iris_external_upscale",
                                      std::vector<std::int32_t>{ external_upscale ? 1 : 0 } );
-            const bool same_history = previous && previous != &slot && previous->revision == revision_ &&
+            const bool same_history = previous && previous != &slot && previous->device == device_ &&
+                                      previous->revision == revision_ &&
                                       previous->uniform_time && time_seconds >= *previous->uniform_time;
             const std::array extent{ target.width(), target.height() };
             const bool run_setup = !same_history || !previous->images || previous->extent != extent;
@@ -272,6 +317,21 @@ class scene_post
                 values.try_emplace( "cata_iris_avatar_bounds", std::vector<float>{ 1.f, 1.f, 0.f, 0.f } );
                 values.try_emplace( "cata_iris_previous_avatar_bounds",
                                     std::vector<float>{ 1.f, 1.f, 0.f, 0.f } );
+                const auto actor_counts = values.try_emplace( "cata_iris_actor_counts",
+                                                std::vector<std::int32_t>{ 0, 0, 0, 0 } ).first;
+                if( !valid_depth_history ) {
+                    if( auto *counts = std::get_if<std::vector<std::int32_t>>( &actor_counts->second );
+                        counts && counts->size() == 4 ) {
+                        ( *counts )[1] = 0;
+                    }
+                }
+                for( size_t actor = 0; actor < actor_history_limit; ++actor ) {
+                    const auto key = std::to_string( actor );
+                    values.try_emplace( "cata_iris_actor_bounds_" + key,
+                                        std::vector<float>{ 1.f, 1.f, 0.f, 0.f } );
+                    values.try_emplace( "cata_iris_previous_actor_bounds_" + key,
+                                        std::vector<float>{ 1.f, 1.f, 0.f, 0.f } );
+                }
             }
             const float elapsed = same_history ? time_seconds - *previous->uniform_time : 0.f;
             float rain = 0.f;
@@ -502,10 +562,12 @@ class scene_post
             }
 
             timing.stage( "iris_graph_images" );
-            const std::array pbr_textures{ pbr[0].texture, pbr[1].texture };
-            if( slot.revision != revision_ || !slot.images || slot.atlas != atlas.texture ||
-                slot.pbr != pbr_textures || slot.extent != extent ) {
-                const auto scene = borrow_scene_images( target );
+            const frame_inputs inputs{ borrow_scene_images( target ), atlas, pbr };
+            if( slot.revision != revision_ || slot.device != device_ || !slot.images ||
+                slot.extent != extent || !slot.inputs.compatible( inputs ) ) {
+                // Invalidate before releasing any seeds, including on a failed rebuild.
+                slot.images.reset();
+                const auto &scene = inputs.scene;
                 std::map<std::string, graph_image_spec> specs;
                 for( const auto &[name, format] : formats_ ) {
                     const bool shadow = name.compare( 0, 6, "shadow" ) == 0;
@@ -514,21 +576,21 @@ class scene_post
                                    rgb_attachments_.count( name ) != 0,
                                    clear_colors_.count( name ) ? clear_colors_.at( name ) : std::array<float, 4>{} } );
                 }
-                auto scene_color = scene.color;
+                auto imports = inputs;
                 slot.scene_color.reset();
                 const auto &scene_spec = specs.at( "colortex0" );
-                if( scene_spec.format != scene_color.spec.format ) {
+                if( scene_spec.format != scene.color.spec.format ) {
                     slot.scene_color = create_graph_texture( target.device(), scene_spec,
                                        SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER );
                     if( !slot.scene_color ) {
                         return false;
                     }
-                    scene_color = { slot.scene_color.get(), scene_spec };
+                    imports.scene.color = { slot.scene_color.get(), scene_spec };
                 }
-                std::map<std::string, borrowed_graph_image> borrowed{
-                    { "colortex0:0", scene_color }, { "depthtex0:0", scene.depth },
-                    { "depthtex1:0", scene.depth }, { "depthtex2:0", scene.depth }, { "worldAtlas:0", atlas }
-                };
+                std::map<std::string, borrowed_graph_image> borrowed;
+                imports.visit( [&]( const std::string &name, const borrowed_graph_image &image ) {
+                    borrowed.emplace( name, image );
+                } );
                 slot.dh_depth_seed.reset();
                 if( uses_dh() ) {
                     const auto &spec = specs.at( "dhDepthTex0" );
@@ -546,11 +608,6 @@ class scene_post
                 }
                 if( exports_depth_history ) {
                     borrowed.emplace( std::string( depth_history_inputs[0] ) + ":0", scene.depth );
-                }
-                for( size_t i = 0; i < pbr.size(); ++i ) {
-                    if( pbr[i].texture ) {
-                        borrowed.emplace( std::string( pbr_atlas_names[i] ) + ":0", pbr[i] );
-                    }
                 }
                 slot.cleared_inputs.clear();
                 if( !clear_imports_.empty() ) {
@@ -581,6 +638,7 @@ class scene_post
                 }
                 slot.images = prepare_pack_graph_images( target.device(), graph_, properties_, specs, borrowed,
                               external_upscale_depth_ );
+                slot.replay_buffers = {};
                 slot.readonly_images.clear();
                 slot.mip_images.clear();
                 if( !slot.images ) {
@@ -632,9 +690,24 @@ class scene_post
                 }
                 slot.pack_textures = pack_textures_;
                 slot.revision = revision_;
-                slot.atlas = atlas.texture;
-                slot.pbr = pbr_textures;
+                slot.device = device_;
+                slot.inputs = inputs;
                 slot.extent = extent;
+            } else if( !slot.inputs.same_textures( inputs ) ) {
+                // Only import names used by this pack. Converted color still
+                // receives the current native texture via the blit below.
+                bool bound = true;
+                inputs.visit( [&]( const std::string &name, const borrowed_graph_image &image ) {
+                    if( bound && !( slot.scene_color && name == "colortex0:0" ) &&
+                        slot.images->specs.count( name ) ) {
+                        bound = slot.images->textures.bind_external( name, image.texture );
+                    }
+                } );
+                if( !bound ) {
+                    slot.images.reset();
+                    return false;
+                }
+                slot.inputs = inputs;
             }
             if( slot.scene_color ) {
                 SDL_GPUBlitInfo blit{};
@@ -687,9 +760,10 @@ class scene_post
                 return nullptr;
             };
             SDL_GPUCopyPass *history_copy = nullptr;
+            slot.pending_clears.clear();
             for( const auto &[name, image] : slot.cleared_inputs ) {
+                const auto &spec = images.specs.at( name );
                 if( auto *prior = history_source( name ) ) {
-                    const auto &spec = images.specs.at( name );
                     if( !history_copy ) {
                         history_copy = SDL_BeginGPUCopyPass( command );
                         if( !history_copy ) {
@@ -701,30 +775,23 @@ class scene_post
                     SDL_GPUTextureLocation destination{};
                     destination.texture = image.get();
                     SDL_CopyGPUTextureToTexture( history_copy, &source, &destination, spec.width, spec.height, spec.depth, false );
+                } else {
+                    slot.pending_clears.push_back( { image.get(), spec } );
                 }
             }
             if( history_copy ) {
                 SDL_EndGPUCopyPass( history_copy );
             }
-            for( const auto &[name, image] : slot.cleared_inputs ) {
-                if( history_source( name ) ) {
-                    continue;
+            const auto submit_clear = [&]( const SDL_GPUColorTargetInfo *colors, Uint32 count ) {
+                auto *pass = SDL_BeginGPURenderPass( command, colors, count, nullptr );
+                if( !pass ) {
+                    return false;
                 }
-                const auto &spec = images.specs.at( name );
-                const auto &clear = spec.clear_color;
-                SDL_GPUColorTargetInfo color{};
-                color.texture = image.get();
-                color.clear_color = { clear[0], clear[1], clear[2], spec.opaque_alpha ? 1.f : clear[3] };
-                color.load_op = SDL_GPU_LOADOP_CLEAR;
-                color.store_op = SDL_GPU_STOREOP_STORE;
-                for( Uint32 plane = 0; plane < spec.depth; ++plane ) {
-                    color.layer_or_depth_plane = plane;
-                    auto *pass = SDL_BeginGPURenderPass( command, &color, 1, nullptr );
-                    if( !pass ) {
-                        return false;
-                    }
-                    SDL_EndGPURenderPass( pass );
-                }
+                SDL_EndGPURenderPass( pass );
+                return true;
+            };
+            if( !submit_clear_batches( slot.pending_clears, submit_clear ) ) {
+                return false;
             }
             const auto native_size = [&]( const std::string &name ) {
                 const auto &spec = images.specs.at( name );
@@ -732,22 +799,25 @@ class scene_post
                        spec.height == target.height();
             };
             const auto before_stage = [&]( const graph_pass &pass ) {
-                if( restore_native_opaque && !pass.native_opaque_depth.empty() ) {
+                const bool restore = restore_native_opaque && !pass.native_opaque_depth.empty();
+                if( restore ) {
                     if( !native_size( pass.native_color ) ) {
-                        return SDL_SetError( "Iris deferred color cannot accept native opaque geometry" );
+                        SDL_SetError( "Iris deferred color cannot accept native opaque geometry" );
+                        return graph_hook_result::failed;
                     }
                     if( !restore_native_opaque( textures.at( pass.native_color ),
                                                 textures.at( pass.native_opaque_depth ),
                                                 images.specs.at( pass.native_color ).format ) ) {
-                        return false;
+                        return graph_hook_result::failed;
                     }
                 }
                 if( !record_background || pass.program != "gbuffers_water" ||
                     stages.at( pass.program ).draws.empty() ) {
-                    return true;
+                    return restore ? graph_hook_result::modified : graph_hook_result::unchanged;
                 }
                 if( !native_size( pass.native_color ) ) {
-                    return SDL_SetError( "Iris water input cannot accept native translucency" );
+                    SDL_SetError( "Iris water input cannot accept native translucency" );
+                    return graph_hook_result::failed;
                 }
                 // The depth prepass reads the same inputs as water, after deferred
                 // has produced them. Water then samples the scene with the glass added.
@@ -757,12 +827,13 @@ class scene_post
                 for( const auto &load : pass.color_loads ) {
                     inputs.insert( load.second );
                 }
-                return record_gpu_graph( command, { inputs.begin(), inputs.end() }, { pass },
+                const bool recorded = record_gpu_graph( command, { inputs.begin(), inputs.end() }, { pass },
                                          pass.depth_write, textures, stages, {}, images.specs, {}, {},
                                          slot.readonly_images, target.device(), slot.mip_images ) &&
                        record_background( textures.at( pass.native_color ), textures.at( pass.depth_load ),
                                           textures.at( pass.depth_write ),
                                           images.specs.at( pass.native_color ).format );
+                return recorded ? graph_hook_result::modified : graph_hook_result::failed;
             };
             const std::string_view overlay_pass = uses_water() ? "gbuffers_water" :
                     uses_weather() ? "gbuffers_weather" :
@@ -775,26 +846,28 @@ class scene_post
                     programs_.count( "gbuffers_terrain_cutout" ) ? "gbuffers_terrain_cutout" : "gbuffers_terrain_solid";
             const auto after_geometry = [&]( const graph_pass &pass ) {
                 if( observe_stage && !observe_stage( pass, images ) ) {
-                    return false;
+                    return graph_hook_result::failed;
                 }
                 if( !record_overlays || pass.program != overlay_pass ) {
-                    return true;
+                    return observe_stage ? graph_hook_result::modified : graph_hook_result::unchanged;
                 }
                 const auto color = std::find_if( pass.writes.begin(), pass.writes.end(), []( const std::string &name ) {
                     return name.compare( 0, 10, "colortex0:" ) == 0;
                 } );
                 const std::string &color_name = color == pass.writes.end() ? pass.native_color : *color;
                 if( !native_size( color_name ) ) {
-                    return SDL_SetError( "Iris water color cannot accept native overlays" );
+                    SDL_SetError( "Iris water color cannot accept native overlays" );
+                    return graph_hook_result::failed;
                 }
-                return record_overlays( textures.at( color_name ), textures.at( pass.depth_write ),
+                const bool recorded = record_overlays( textures.at( color_name ), textures.at( pass.depth_write ),
                                         images.specs.at( color_name ).format );
+                return recorded ? graph_hook_result::modified : graph_hook_result::failed;
             };
             timing.stage( "iris_graph_commands" );
             if( !record_gpu_graph( command, graph_.external, graph_.passes, graph_.output,
                                    textures, stages,
                                    compute_stages, images.specs, after_geometry, before_stage, slot.readonly_images,
-                                   target.device(), slot.mip_images, &graph_validation_ ) ||
+                                   target.device(), slot.mip_images, &graph_validation_, &slot.replay_buffers ) ||
                 !record_pack_display( command, graph_, images, target ) ) {
                 return false;
             }
@@ -1170,6 +1243,12 @@ class scene_post
                         stage_samplers.emplace( sampler.name, name == "gbuffers_weather" ? "nativeWeather" : "worldAtlas" );
                         // Read the exact source alpha, even when diffuse color uses mipmaps.
                         sampling[sampler.name] = {};
+                        continue;
+                    }
+                    if( sampler.name == "cata_iris_filtered_atlas" ) {
+                        stage_samplers.emplace( sampler.name, "worldAtlas" );
+                        sampling[sampler.name].linear = true;
+                        sampling[sampler.name].mipmapped = true;
                         continue;
                     }
                     if( !sampler.image_format.empty() ) {
@@ -1937,6 +2016,7 @@ class scene_post
             return SDL_GPU_TEXTUREFORMAT_INVALID;
         }
 
+        SDL_GPUDevice *device_ = nullptr;
         std::uint64_t revision_ = 0;
         unsigned shadow_resolution_ = 1024;
         float wetness_half_life_ = 600.f;

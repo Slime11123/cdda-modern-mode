@@ -1,4 +1,8 @@
 #include "map.h"
+
+#if defined(TILES) && defined(ENABLE_FP3D)
+#include "fp3d_regression.h"
+#endif
 #include "fp3d_compositor.h"
 #include "fp3d_door_activity.h"
 #include "fp3d_player_actions.h"
@@ -70,6 +74,11 @@
 #include "map_memory.h"
 #include "map_selector.h"
 #include "mapbuffer.h"
+#include "realtime_map_shift.h"
+#include "realtime_maple.h"
+#include "realtime_processor.h"
+#include "realtime_climbing.h"
+#include "realtime_regions.h"
 #include "mapdata.h"
 #include "mapgen.h"
 #include "material.h"
@@ -87,6 +96,7 @@
 #include "pocket_type.h"
 #include "projectile.h"
 #include "ranged.h"
+#include "realtime_vehicle.h"
 #include "relic.h"
 #include "ret_val.h"
 #include "rng.h"
@@ -445,6 +455,31 @@ maptile map::maptile_at_internal( const tripoint_bub_ms &p )
 
 // Vehicle functions
 
+vehicle *map::realtime_vehicle_by_id( std::uint64_t id ) const
+{
+    if( !id ) {
+        return nullptr;
+    }
+    vehicle *result = nullptr;
+    const int low = zlevels ? -OVERMAP_DEPTH : abs_sub.z();
+    const int high = zlevels ? OVERMAP_HEIGHT : low;
+    for( int z = low; z <= high; ++z ) {
+        const level_cache *level = get_cache_lazy( z );
+        if( !level ) {
+            continue;
+        }
+        for( vehicle *candidate : level->vehicle_list ) {
+            if( candidate->realtime_entity_id == id ) {
+                if( result && result != candidate ) {
+                    return nullptr;
+                }
+                result = candidate;
+            }
+        }
+    }
+    return result;
+}
+
 VehicleList map::get_vehicles()
 {
     if( !zlevels ) {
@@ -657,7 +692,22 @@ void map::on_vehicle_moved( const int smz )
 
 void map::vehmove()
 {
-    // give vehicles movement points
+    process_vehicle_turn( true, 1_turns );
+}
+
+void map::process_realtime_vehicles( time_duration elapsed )
+{
+    process_vehicle_turn( false, std::max( 0_turns, elapsed ) );
+}
+
+void map::process_vehicle_turn( bool grid_movement, time_duration elapsed )
+{
+    // Shared chassis can be visible in several windows. Only the owner of
+    // the origin submap advances vehicle time, including linked appliances.
+    const bool remote = !grid_movement && realtime::is_guest_region( *this );
+    const auto owns = [&]( const vehicle &veh ) {
+        return grid_movement || realtime::owns_submap( *this, project_to<coords::sm>( veh.pos_abs() ) );
+    };
     VehicleList vehicle_list;
     int minz = zlevels ? -OVERMAP_DEPTH : abs_sub.z();
     int maxz = zlevels ? OVERMAP_HEIGHT : abs_sub.z();
@@ -669,12 +719,17 @@ void map::vehmove()
         }
         level_cache &cache = *cache_lazy;
         for( vehicle *veh : cache.vehicle_list ) {
-            if( veh->is_following ) {
-                veh->drive_to_local_target( this, player_pos, true );
-            } else if( veh->is_patrolling ) {
-                veh->autopilot_patrol( this );
+            if( !owns( *veh ) ) {
+                continue;
             }
-            veh->gain_moves( *this );
+            if( grid_movement ) {
+                if( veh->is_following ) {
+                    veh->drive_to_local_target( this, player_pos, true );
+                } else if( veh->is_patrolling ) {
+                    veh->autopilot_patrol( this );
+                }
+                veh->gain_moves( *this );
+            }
             veh->slow_leak( *this );
             wrapped_vehicle w;
             w.v = veh;
@@ -684,7 +739,7 @@ void map::vehmove()
 
     // 15 equals 3 >50mph vehicles, or up to 15 slow (1 square move) ones
     // But 15 is too low for V12 death-bikes, let's put 100 here
-    for( int count = 0; count < 100; count++ ) {
+    for( int count = 0; grid_movement && count < 100; count++ ) {
         if( !vehproceed( vehicle_list ) ) {
             break;
         }
@@ -710,21 +765,28 @@ void map::vehmove()
             continue;
         }
         for( vehicle *veh : cache->vehicle_list ) {
+            if( !owns( *veh ) ) {
+                continue;
+            }
             vehs[veh] = true; // force on map vehicles to true
             veh->get_connected_vehicles( *this, connected_vehs );
         }
     }
     for( vehicle *connected_veh : connected_vehs ) {
-        vehs.emplace( connected_veh, false ); // add with 'false' if does not exist (off map)
+        if( owns( *connected_veh ) && ( !remote || inbounds( connected_veh->pos_abs() ) ) ) {
+            vehs.emplace( connected_veh, false );
+        }
     }
     for( const std::pair<vehicle *const, bool> &veh_pair : vehs ) {
         veh_pair.first->process_effects();
         veh_pair.first->recalculate_enchantment_cache();
-        veh_pair.first->idle( *this, /* on_map = */ veh_pair.second );
+        veh_pair.first->idle( *this, veh_pair.second, !grid_movement, elapsed );
     }
 
-    // refresh vehicle zones for moved vehicles
-    zone_manager::get_manager().cache_vzones( this );
+    // Guest views must not replace the primary map's zone index.
+    if( !remote ) {
+        zone_manager::get_manager().cache_vzones( this );
+    }
 }
 
 bool map::vehproceed( VehicleList &vehicle_list )
@@ -1019,7 +1081,7 @@ vehicle *map::move_vehicle( vehicle &veh, const tripoint_rel_ms &dp, const tiler
 }
 
 float map::vehicle_vehicle_collision( vehicle &veh, vehicle &veh2,
-                                      const std::vector<veh_collision> &collisions )
+                                      const std::vector<veh_collision> &collisions, bool same_contact_level )
 {
     if( &veh == &veh2 ) {
         debugmsg( "Vehicle %s collided with itself", veh.name );
@@ -1031,7 +1093,7 @@ float map::vehicle_vehicle_collision( vehicle &veh, vehicle &veh2,
     //  parts are damaged/broken on both sides,
     //  remaining times are normalized
     const veh_collision &c = collisions[0];
-    const bool vertical = veh.sm_pos.z() != veh2.sm_pos.z();
+    const bool vertical = !same_contact_level && veh.sm_pos.z() != veh2.sm_pos.z();
 
     if( c.part < 0 || c.part >= static_cast<int>( veh.part_count() ) ) {
         debugmsg( "invalid c.part %d", c.part );
@@ -1404,6 +1466,14 @@ void map::board_vehicle( const tripoint_bub_ms &pos, Character *p )
         return;
     }
     if( vp->part().has_flag( vp_flag::passenger_flag ) ) {
+        if( get_creature_tracker().continuous_projection() ) {
+            // Two riders may project onto the same tile. A boarding attempt
+            // must never free a seat occupied by somebody else.
+            if( vp->part().passenger_id == p->getID() ) {
+                p->in_vehicle = true;
+            }
+            return;
+        }
         Character *psg = vp->vehicle().get_passenger( vp->part_index() );
         debugmsg( "map::board_vehicle: %s failed to board passenger (%s) is already there",
                   p ? p->get_name() : "<null_boarder>",
@@ -1416,7 +1486,7 @@ void map::board_vehicle( const tripoint_bub_ms &pos, Character *p )
 
     p->setpos( *this, pos );
     p->in_vehicle = true;
-    if( p->is_avatar() ) {
+    if( p == &get_avatar() ) {
         g->update_map( *p->as_avatar() );
     }
 }
@@ -1443,6 +1513,23 @@ void map::unboard_vehicle( const vpart_reference &vp, Character *passenger, bool
     passenger->controlling_vehicle = false;
 }
 
+void map::unboard_passenger( Character &rider, const tripoint_bub_ms &original_tile,
+                             bool dead_passenger )
+{
+    if( !get_creature_tracker().continuous_projection() ) {
+        unboard_vehicle( original_tile, dead_passenger );
+        return;
+    }
+    if( vehicle *cabin = realtime::passenger_vehicle( *this, rider ) ) {
+        const int seat = realtime::passenger_seat( *cabin, rider );
+        unboard_vehicle( vpart_reference( *cabin, seat ), &rider, dead_passenger );
+        return;
+    }
+    // The vehicle may already be gone. Never evict a different rider at this tile.
+    rider.in_vehicle = false;
+    rider.controlling_vehicle = false;
+}
+
 void map::unboard_vehicle( const tripoint_bub_ms &p, bool dead_passenger )
 {
     const std::optional<vpart_reference> vp = veh_at( p ).part_with_feature( VPFLAG_BOARDABLE, false );
@@ -1462,12 +1549,13 @@ void map::unboard_vehicle( const tripoint_bub_ms &p, bool dead_passenger )
 }
 
 bool map::displace_vehicle( vehicle &veh, const tripoint_rel_ms &dp, const bool adjust_pos,
-                            const std::set<int> &parts_to_move )
+                            const std::set<int> &parts_to_move, bool continuous_vehicle,
+                            const std::map<int, tripoint_abs_ms> &rider_targets )
 {
     const tripoint_bub_ms src = veh.pos_bub( *this );
     // handle vehicle ramps
     int ramp_offset = 0;
-    if( adjust_pos ) {
+    if( adjust_pos && !continuous_vehicle ) {
         if( has_flag( ter_furn_flag::TFLAG_RAMP_UP, src + dp ) ) {
             ramp_offset += 1;
             veh.is_on_ramp = true;
@@ -1486,6 +1574,9 @@ bool map::displace_vehicle( vehicle &veh, const tripoint_rel_ms &dp, const bool 
                        src.x(), src.y(), src.z(), dst.x(), dst.y(), dst.z() );
         return false;
     }
+    if( continuous_vehicle && !inbounds( dst ) ) {
+        return false;
+    }
 
     point_sm_ms src_offset;
     point_sm_ms dst_offset;
@@ -1494,7 +1585,7 @@ bool map::displace_vehicle( vehicle &veh, const tripoint_rel_ms &dp, const bool 
     if( src_submap == nullptr || dst_submap == nullptr ) {
         debugmsg( "Tried to displace vehicle at (%d,%d) but the submap is not loaded", src_offset.x(),
                   src_offset.y() );
-        return true;
+        return !continuous_vehicle;
     }
     std::set<int> smzs;
 
@@ -1537,7 +1628,7 @@ bool map::displace_vehicle( vehicle &veh, const tripoint_rel_ms &dp, const bool 
     const bool remote = veh.remote_controlled( player_character );
 
     // record every passenger and pet inside
-    std::vector<rider_data> riders = veh.get_riders();
+    std::vector<rider_data> riders = veh.get_riders( continuous_vehicle );
 
     bool need_update = false;
     int z_change = 0;
@@ -1567,7 +1658,7 @@ bool map::displace_vehicle( vehicle &veh, const tripoint_rel_ms &dp, const bool 
                 continue;
             }
 
-            if( psg->pos_bub() != part_pos ) {
+            if( !continuous_vehicle && psg->pos_bub() != part_pos ) {
                 add_msg_debug( debugmode::DF_MAP, "Part/passenger position mismatch: part #%d at %s "
                                "passenger at %s", prt, part_pos.to_string_writable(),
                                psg->pos_bub( *this ).to_string_writable() );
@@ -1580,33 +1671,63 @@ bool map::displace_vehicle( vehicle &veh, const tripoint_rel_ms &dp, const bool 
             if( parts_to_move.empty() ) {
                 next_pos = veh_part.precalc[1];
             }
-            if( has_flag( ter_furn_flag::TFLAG_RAMP_UP, src + dp + next_pos ) ) {
-                psg_offset_z += 1;
-            } else if( has_flag( ter_furn_flag::TFLAG_RAMP_DOWN, src + dp + next_pos ) ) {
-                psg_offset_z -= 1;
+            if( !continuous_vehicle ) {
+                if( has_flag( ter_furn_flag::TFLAG_RAMP_UP, src + dp + next_pos ) ) {
+                    psg_offset_z += 1;
+                } else if( has_flag( ter_furn_flag::TFLAG_RAMP_DOWN, src + dp + next_pos ) ) {
+                    psg_offset_z -= 1;
+                }
             }
 
             // Place passenger on the new part location
             tripoint_bub_ms psgp( dst + next_pos + tripoint( 0, 0, psg_offset_z ) );
+            if( continuous_vehicle ) {
+                const auto target = rider_targets.find( prt );
+                if( target != rider_targets.end() ) {
+                    psgp = get_bub( target->second );
+                }
+            }
             // someone is in the way so try again
-            if( creatures.creature_at( psgp ) ) {
+            if( !continuous_vehicle && creatures.creature_at( psgp ) ) {
                 complete = false;
                 continue;
             }
-            if( psg->is_avatar() ) {
-                // If passenger is you, we need to update the map
+            if( psg == &player_character ) {
+                // Only the host moves the primary map.
                 need_update = true;
                 z_change = psgp.z() - part_pos.z();
             }
 
-            psg->setpos( *this, psgp );
+            if( !continuous_vehicle || psg->pos_bub( *this ) != psgp ) {
+                psg->setpos( *this, psgp, !continuous_vehicle );
+            }
             r.moved = true;
         }
     }
 
     veh.shed_loose_parts( trinary::SOME, this, &dst );
+    // Guest windows refresh from MAPBUFFER each step. The main bubble
+    // instead maintains its own persistent vehicle and part indexes.
+    map *primary = continuous_vehicle && realtime::is_guest_region( *this ) ?
+                   &reality_bubble() : nullptr;
+    const bool was_local = primary && primary->inbounds( veh.pos_abs() );
+    if( was_local ) {
+        for( const vpart_reference &part : veh.get_all_parts_with_fakes() ) {
+            if( part.part().removed ) {
+                continue;
+            }
+            const auto old = veh.bub_part_pos( *primary, part.part() );
+            primary->clear_vehicle_point_from_cache( &veh, old );
+            if( primary->inbounds( old ) ) {
+                primary->set_transparency_cache_dirty( old );
+            }
+        }
+    }
     smzs = veh.advance_precalc_mounts( dst_offset, this, src, dp, ramp_offset,
-                                       adjust_pos, parts_to_move );
+                                       adjust_pos, parts_to_move, continuous_vehicle );
+    if( !continuous_vehicle ) {
+        veh.realtime_pose.reset();
+    }
     veh.update_active_fakes();
 
     if( src_submap != dst_submap ) {
@@ -1618,12 +1739,27 @@ bool map::displace_vehicle( vehicle &veh, const tripoint_rel_ms &dp, const bool 
         invalidate_max_populated_zlev( dst.z() );
     }
     if( need_update ) {
-        g->update_map( player_character );
+        if( continuous_vehicle && z_change ) {
+            const int previous_z = get_abs_sub().z();
+            g->vertical_shift( player_character.posz() );
+            g->vertical_notes( previous_z, player_character.posz() );
+        }
+        g->update_map( player_character, continuous_vehicle && z_change );
     }
     add_vehicle_to_cache( &veh );
+    if( primary ) {
+        if( primary->inbounds( veh.pos_abs() ) ) {
+            if( !was_local ) {
+                primary->update_vehicle_list( dst_submap, dst.z() );
+            }
+            primary->add_vehicle_to_cache( &veh );
+        } else if( was_local ) {
+            primary->remove_vehicle_from_cache( &veh );
+        }
+    }
 
     if( z_change || src.z() != dst.z() ) {
-        if( z_change ) {
+        if( z_change && !continuous_vehicle ) {
             g->vertical_move( z_change, true );
             // vertical moves can flush the caches, so make sure we're still in the cache
             add_vehicle_to_cache( &veh );
@@ -1653,6 +1789,10 @@ bool map::displace_vehicle( vehicle &veh, const tripoint_rel_ms &dp, const bool 
 
     for( int vsmz : smzs ) {
         on_vehicle_moved( dst.z() + vsmz );
+    }
+    if( continuous_vehicle && need_update && z_change ) {
+        build_map_cache( player_character.posz(), true );
+        invalidate_visibility_cache();
     }
     return true;
 }
@@ -1749,6 +1889,31 @@ furn_id map::furn( const tripoint_bub_ms p ) const
     return current_submap->get_furn( l );
 }
 
+// Submap contents are shared, but emitter indexes are local to a map view.
+// Keep every live view up to date even if the writer leaves before the next pulse.
+static void register_emitter( map &writer, const tripoint_bub_ms &p,
+                              std::vector<tripoint_bub_ms> map::*index )
+{
+    ( writer.*index ).push_back( p );
+    if( realtime::active_regions().empty() && !realtime::is_guest_region( writer ) ) {
+        return;
+    }
+    map &primary = reality_bubble();
+    if( &writer != &primary && !realtime::is_guest_region( writer ) ) {
+        return;
+    }
+    const auto absolute = writer.get_abs( p );
+    const auto mirror = [&]( map &area ) {
+        if( &area != &writer && area.inbounds( absolute ) ) {
+            ( area.*index ).push_back( area.get_bub( absolute ) );
+        }
+    };
+    mirror( primary );
+    for( const auto &area : realtime::active_regions() ) {
+        mirror( *area );
+    }
+}
+
 bool map::furn_set( const tripoint_bub_ms &p, const furn_id &new_furniture, const bool furn_reset,
                     bool avoid_creatures, bool allow_on_open_air )
 {
@@ -1818,8 +1983,23 @@ bool map::furn_set( const tripoint_bub_ms &p, const furn_id &new_furniture, cons
             c->remove_effect( effect_crushed );
         }
     }
+    if( g && get_creature_tracker().continuous_projection() &&
+        ( ( new_f.has_flag( ter_furn_flag::TFLAG_PLANT ) &&
+            !new_f.has_flag( ter_furn_flag::TFLAG_GROWTH_HARVEST ) ) ||
+          realtime::firing( new_target_furniture ) ) ) {
+        realtime_crops.insert( get_abs( p ) );
+        if( !zlevels && realtime::is_guest_region( *this ) && reality_bubble().inbounds( get_abs( p ) ) ) {
+            reality_bubble().realtime_crops.insert( get_abs( p ) );
+        }
+    } else if( old_f.has_flag( ter_furn_flag::TFLAG_PLANT ) ||
+               ( g && get_creature_tracker().continuous_projection() && realtime::firing( old_id ) ) ) {
+        realtime_crops.erase( get_abs( p ) );
+        if( !zlevels && realtime::is_guest_region( *this ) && reality_bubble().inbounds( get_abs( p ) ) ) {
+            reality_bubble().realtime_crops.erase( get_abs( p ) );
+        }
+    }
     if( !new_f.emissions.empty() ) {
-        field_furn_locs.push_back( p );
+        register_emitter( *this, p, &map::field_furn_locs );
     }
     if( old_f.transparent != new_f.transparent ||
         old_f.has_flag( ter_furn_flag::TFLAG_TRANSLUCENT ) != new_f.has_flag(
@@ -2249,8 +2429,21 @@ bool map::ter_set( const tripoint_bub_ms &p, const ter_id &new_terrain, bool avo
     if( new_t.trap != tr_null ) {
         traplocs[new_t.trap.to_i()].push_back( p );
     }
+    // Index both kinds of seasonal terrain. Do not scan the whole map for taps.
+    if( ( new_t.has_flag( ter_furn_flag::TFLAG_HARVESTED ) || new_terrain == ter_t_tree_maple_tapped ) &&
+        g && get_creature_tracker().continuous_projection() ) {
+        realtime_harvested.insert( get_abs( p ) );
+        if( !zlevels && realtime::is_guest_region( *this ) && reality_bubble().inbounds( get_abs( p ) ) ) {
+            reality_bubble().realtime_harvested.insert( get_abs( p ) );
+        }
+    } else if( old_t.has_flag( ter_furn_flag::TFLAG_HARVESTED ) || old_id == ter_t_tree_maple_tapped ) {
+        realtime_harvested.erase( get_abs( p ) );
+        if( !zlevels && realtime::is_guest_region( *this ) && reality_bubble().inbounds( get_abs( p ) ) ) {
+            reality_bubble().realtime_harvested.erase( get_abs( p ) );
+        }
+    }
     if( !new_t.emissions.empty() ) {
-        field_ter_locs.push_back( p );
+        register_emitter( *this, p, &map::field_ter_locs );
     }
     if( old_t.transparent != new_t.transparent ||
         old_t.has_flag( ter_furn_flag::TFLAG_TRANSLUCENT ) != new_t.has_flag(
@@ -3427,7 +3620,10 @@ void map::decay_fields_and_scent( const time_duration &amount )
     // TODO: Make this happen on all z-levels
 
     // Decay scent separately, so that later we can use field count to skip empty submaps
-    get_scent().decay();
+    const bool remote = realtime::is_guest_region( *this );
+    if( !remote ) {
+        get_scent().decay();
+    }
 
     // Coordinate code copied from lightmap calculations
     // TODO: Z
@@ -3435,6 +3631,9 @@ void map::decay_fields_and_scent( const time_duration &amount )
     const auto &outside_cache = get_cache_ref( smz ).outside_cache;
     for( int smx = 0; smx < my_MAPSIZE; ++smx ) {
         for( int smy = 0; smy < my_MAPSIZE; ++smy ) {
+            if( remote && !realtime::owns_submap( *this, abs_sub + point( smx, smy ) ) ) {
+                continue;
+            }
             submap *cur_submap = get_submap_at_grid( tripoint_rel_sm{ smx, smy, smz } );
             if( cur_submap == nullptr ) {
                 debugmsg( "Tried to process field at (%d,%d,%d) but the submap is not loaded", smx, smy, smz );
@@ -3583,7 +3782,8 @@ bool map::terrain_moppable( const tripoint_bub_ms &p )
 
     // Moppable fields ( blood )
     for( const std::pair<const field_type_id, field_entry> &pr : field_at( p ) ) {
-        if( pr.first->phase == phase_id::LIQUID || pr.first->moppable ) {
+        // Removed fields stay in the container until the next field tick.
+        if( pr.second.is_field_alive() && ( pr.first->phase == phase_id::LIQUID || pr.first->moppable ) ) {
             return true;
         }
     }
@@ -3628,7 +3828,7 @@ bool map::mop_spills( const tripoint_bub_ms &p )
 
     field &fld = field_at( p );
     for( const auto &it : fld ) {
-        if( it.first->phase == phase_id::LIQUID || it.first->moppable ) {
+        if( it.second.is_field_alive() && ( it.first->phase == phase_id::LIQUID || it.first->moppable ) ) {
             remove_field( p, it.first );
             retval = true;
         }
@@ -4970,6 +5170,10 @@ void map::set_temperature_mod( const tripoint_bub_ms &p,
     }
 
     current_submap->set_temperature_mod( new_temperature_mod );
+    if( g && this == &get_map() && get_creature_tracker().continuous_projection() ) {
+        // The modifier belongs to a whole submap, including neighboring tiles.
+        get_weather().clear_temp_cache();
+    }
 }
 // Items: 3D
 
@@ -5463,13 +5667,40 @@ static bool process_map_items( map &here, item_stack &items, safe_reference<item
     return false;
 }
 
-static void process_vehicle_items( vehicle &cur_veh, int part )
+static int recharge_realtime_item( map &here, vehicle &veh, vehicle_part &charger,
+                                   int chargeable, std::int64_t &available_kj )
 {
-    map &here = get_map();
+    // At the native 6/7 efficiency, only draw enough whole kJ to finish this
+    // item. Carry the paid fraction to the next item, never the undelivered power.
+    const std::int64_t required = ( 7LL * chargeable - charger.realtime_recharge_sevenths + 5 ) / 6;
+    const int request = static_cast<int>( std::min<std::int64_t>( INT_MAX,
+                                          std::min( available_kj, required ) ) );
+    const int delivered = request - veh.discharge_battery( here, request );
+    available_kj = delivered == request ? available_kj - delivered : 0;
+    const std::int64_t output = 6LL * delivered + charger.realtime_recharge_sevenths;
+    charger.realtime_recharge_sevenths = static_cast<int>( output % 7 );
+    return static_cast<int>( output / 7 );
+}
 
+static void process_vehicle_items( map &here, vehicle &cur_veh, int part,
+                                   std::optional<int> realtime_seconds )
+{
     vehicle_part &vp = cur_veh.part( part );
     const vpart_info &vpi = vp.info();
 
+    // A realtime sample may cross one or more reminder boundaries. Keep
+    // the classic quarter-hour check and emit at most one live reminder.
+    const auto remind = [&]( time_duration age ) {
+        if( !realtime_seconds ) {
+            return calendar::once_every( 15_minutes );
+        }
+        const time_duration span = std::min( age, time_duration::from_seconds( *realtime_seconds ) );
+        return calendar::periods_crossed( calendar::turn - span, calendar::turn, 15_minutes ) > 0;
+    };
+    const auto minutes_left = [&]( time_duration remaining ) {
+        return realtime_seconds ? ( to_seconds<int>( remaining ) + 59 ) / 60 :
+               to_minutes<int>( remaining ) + 1;
+    };
     const bool washer_here = vp.enabled &&
                              ( vpi.has_flag( VPFLAG_WASHING_MACHINE ) ||
                                vpi.has_flag( VPFLAG_DISHWASHER ) );
@@ -5477,16 +5708,15 @@ static void process_vehicle_items( vehicle &cur_veh, int part )
     if( washer_here ) {
         bool washing_machine_finished = false;
         for( item &n : cur_veh.get_items( vp ) ) {
-            const time_duration washing_time = 90_minutes;
-            const time_duration time_left = washing_time - n.age();
+            const time_duration time_left = vehicle_part::cleaning_cycle - n.age();
             if( time_left <= 0_turns ) {
                 n.unset_flag( flag_FILTHY );
                 washing_machine_finished = true;
                 vp.enabled = false;
-            } else if( calendar::once_every( 15_minutes ) ) {
+            } else if( remind( n.age() ) ) {
                 //~ %1$d: Number of minutes remaining, %2$s: Name of the vehicle
                 add_msg( _( "It should take %1$d minutes to finish washing items in the %2$s." ),
-                         to_minutes<int>( time_left ) + 1, cur_veh.name );
+                         minutes_left( time_left ), cur_veh.name );
                 break;
             }
         }
@@ -5502,16 +5732,15 @@ static void process_vehicle_items( vehicle &cur_veh, int part )
     if( autoclave_here ) {
         bool autoclave_finished = false;
         for( item &n : cur_veh.get_items( vp ) ) {
-            const time_duration cycle_time = 90_minutes;
-            const time_duration time_left = cycle_time - n.age();
+            const time_duration time_left = vehicle_part::cleaning_cycle - n.age();
             if( time_left <= 0_turns ) {
                 if( !n.has_flag( flag_NO_PACKED ) ) {
                     n.unset_flag( flag_NO_STERILE );
                 }
                 autoclave_finished = true;
                 vp.enabled = false;
-            } else if( calendar::once_every( 15_minutes ) ) {
-                const int minutes = to_minutes<int>( time_left ) + 1;
+            } else if( remind( n.age() ) ) {
+                const int minutes = minutes_left( time_left );
                 //~ %1$d: Number of minutes remaining, %2$s: Name of the vehicle
                 add_msg( n_gettext( "It should take %1$d minute to finish sterilizing items in the %2$s.",
                                     "It should take %1$d minutes to finish sterilizing items in the %2$s.", minutes ),
@@ -5531,15 +5760,35 @@ static void process_vehicle_items( vehicle &cur_veh, int part )
 
         vehicle_part &recharge_part = cur_veh.part( recharge_part_idx );
 
+        const bool live = realtime_seconds.has_value();
         int turns_elapsed = to_turns<int>( calendar::turn - recharge_part.last_charged );
+        if( live ) {
+            // Broken chargers or cargo bays skip this pass. Never bill their
+            // downtime on repair. Submap load supplies its own catch-up span.
+            if( turns_elapsed > *realtime_seconds || turns_elapsed < 0 ) {
+                recharge_part.realtime_recharge_j = 0;
+            }
+            turns_elapsed = std::min( turns_elapsed, *realtime_seconds );
+        }
         recharge_part.last_charged = calendar::turn;
 
-        if( !recharge_part.removed && recharge_part.enabled  && ( turns_elapsed > 0 ) &&
+        if( !recharge_part.removed && recharge_part.enabled && turns_elapsed > 0 &&
             cur_veh.is_battery_available( here ) ) {
-
-            int dischargeable = turns_elapsed * recharge_part.info().bonus;
-            // Convert to kilojoule
-            dischargeable = ( dischargeable / 1000 ) + x_in_y( dischargeable % 1000, 1000 );
+            int dischargeable = 0;
+            std::int64_t available_kj = 0;
+            int partial_j = 0;
+            if( live ) {
+                // A submap may have been unloaded for months. Do not loop over
+                // missed seconds or multiply the elapsed time in a 32-bit int.
+                const std::int64_t joules = static_cast<std::int64_t>( turns_elapsed ) *
+                                            std::max( 0, recharge_part.info().bonus ) + recharge_part.realtime_recharge_j;
+                available_kj = joules / 1000;
+                partial_j = static_cast<int>( joules % 1000 );
+                recharge_part.realtime_recharge_j = 0;
+            } else {
+                dischargeable = turns_elapsed * recharge_part.info().bonus;
+                dischargeable = ( dischargeable / 1000 ) + x_in_y( dischargeable % 1000, 1000 );
+            }
 
             bool is_running = false;
 
@@ -5549,7 +5798,7 @@ static void process_vehicle_items( vehicle &cur_veh, int part )
                 // because of the rounding when the power is below a kilojoule. Before breaking,
                 // I need to know if there is at least a non-full battery, for the purpose of
                 // displaying the correct power draw.
-                if( is_running && dischargeable <= 0 ) {
+                if( !live && is_running && dischargeable <= 0 ) {
                     break;
                 }
 
@@ -5566,50 +5815,77 @@ static void process_vehicle_items( vehicle &cur_veh, int part )
                     chargeable = n.ammo_capacity( ammo_battery ) - n.ammo_remaining( );
                 }
 
-                if( !is_running && chargeable > 0 ) {
-                    is_running = true;
+                if( chargeable <= 0 ) {
+                    continue;
+                }
+                is_running = true;
+                int charged = 0;
+                if( live ) {
+                    if( available_kj > 0 ) {
+                        charged = recharge_realtime_item( here, cur_veh, recharge_part, chargeable, available_kj );
+                    }
+                } else {
                     if( dischargeable <= 0 ) {
                         break;
                     }
-                }
-
-                if( chargeable > 0 ) {
-
                     // Around 85% efficient; a few of the discharges don't actually recharge
                     const int needed_for_full_charge = ( chargeable * 7 / 6 ) + x_in_y( chargeable * 7 % 6, 6 );
                     const int to_discharge = std::min( needed_for_full_charge, dischargeable );
                     const int discharged = to_discharge - cur_veh.discharge_battery( here, to_discharge );
-
-                    int charged = {};
-                    if( discharged < to_discharge  || needed_for_full_charge >= dischargeable ) {
+                    if( discharged < to_discharge || needed_for_full_charge >= dischargeable ) {
                         charged = ( discharged * 6 / 7 ) + x_in_y( discharged * 6 % 7, 7 );
                         dischargeable = 0;
                     } else {
                         charged = chargeable;
                         dischargeable -= needed_for_full_charge;
                     }
-
-                    if( n.is_vehicle_battery() ) {
-                        n.mod_energy( units::from_kilojoule( static_cast<std::int64_t>( charged ) ) );
-                    } else {
-                        n.ammo_set( itype_battery, n.ammo_remaining( ) + charged );
-                    }
-
                 }
 
+                if( n.is_vehicle_battery() ) {
+                    n.mod_energy( units::from_kilojoule( static_cast<std::int64_t>( charged ) ) );
+                } else if( !live || charged > 0 ) {
+                    n.ammo_set( itype_battery, n.ammo_remaining( ) + charged );
+                }
+                if( live && charged < chargeable ) {
+                    // Do not accumulate standby time with empty slots or no supply.
+                    if( partial_j && cur_veh.is_battery_available( here ) ) {
+                        recharge_part.realtime_recharge_j = partial_j;
+                    }
+                    break;
+                }
             }
 
             if( is_running ) {
                 cur_veh.recharge_epower_this_turn -= units::from_watt( static_cast<std::int64_t>
                                                      ( recharge_part.info().bonus ) );
             }
-
+        } else if( live && ( turns_elapsed != 0 || !recharge_part.enabled ) ) {
+            recharge_part.realtime_recharge_j = 0;
         }
     }
 }
 
-void map::process_items()
+void map::process_items( int calendar_seconds )
 {
+    // Guest views share active item lists but not each other's dirty caches.
+    if( !zlevels && realtime::is_guest_region( *this ) ) {
+        for( int x = 0; x < my_MAPSIZE; ++x ) {
+            for( int y = 0; y < my_MAPSIZE; ++y ) {
+                if( !realtime::owns_submap( *this, abs_sub + point( x, y ) ) ) {
+                    continue;
+                }
+                const tripoint_rel_sm grid_pos( x, y, abs_sub.z() );
+                submap *sm = get_submap_at_grid( grid_pos );
+                if( sm && !sm->vehicles.empty() ) {
+                    process_items_in_vehicles( *sm, calendar_seconds );
+                }
+                if( sm && !sm->active_items.empty() ) {
+                    process_items_in_submap( *sm, grid_pos, calendar_seconds );
+                }
+            }
+        }
+        return;
+    }
     const int minz = zlevels ? -OVERMAP_DEPTH : abs_sub.z();
     const int maxz = zlevels ? OVERMAP_HEIGHT : abs_sub.z();
     for( int gz = minz; gz <= maxz; ++gz ) {
@@ -5627,7 +5903,7 @@ void map::process_items()
                 continue;
             }
             // Vehicles first in case they get blown up and drop active items on the map.
-            process_items_in_vehicles( *current_submap );
+            process_items_in_vehicles( *current_submap, calendar_seconds );
         }
     }
     update_submaps_with_active_items();
@@ -5647,7 +5923,7 @@ void map::process_items()
             continue;
         }
         // TODO: fix point types
-        process_items_in_submap( *current_submap, local_pos );
+        process_items_in_submap( *current_submap, local_pos, calendar_seconds );
         if( current_submap->active_items.empty() ) {
             iter = submaps_with_active_items.erase( iter );
         } else {
@@ -5656,12 +5932,12 @@ void map::process_items()
     }
 }
 
-void map::process_items_in_submap( submap &current_submap, const tripoint_rel_sm &gridp )
+void map::process_items_in_submap( submap &current_submap, const tripoint_rel_sm &gridp, int calendar_seconds )
 {
     // Get a COPY of the active item list for this submap.
     // If more are added as a side effect of processing, they are ignored this turn.
     // If they are destroyed before processing, they don't get processed.
-    std::vector<item_reference> active_items = current_submap.active_items.get_for_processing();
+    std::vector<item_reference> active_items = current_submap.active_items.get_for_processing( calendar_seconds );
     const point_bub_ms grid_offset( gridp.x() * SEEX, gridp.y() * SEEY );
     for( item_reference &active_item_ref : active_items ) {
         if( !active_item_ref.item_ref ) {
@@ -5708,7 +5984,9 @@ std::vector<item_reference> map::item_network_connections( vehicle *power_grid )
         tripoint_abs_sm const abs_pos = iter;
         const tripoint_rel_sm local_pos = abs_pos - abs_sub.xy();
         submap *const current_submap = get_submap_at_grid( local_pos );
-        std::vector<item_reference> active_items = current_submap->active_items.get_for_processing();
+        // Inspecting the grid must not rotate the realtime food and corpse queues.
+        std::vector<item_reference> active_items = get_creature_tracker().continuous_projection() ?
+                current_submap->active_items.get() : current_submap->active_items.get_for_processing();
         for( item_reference &active_item_ref : active_items ) {
             if( !active_item_ref.item_ref ) {
                 continue;
@@ -5725,7 +6003,7 @@ std::vector<item_reference> map::item_network_connections( vehicle *power_grid )
     return result;
 }
 
-void map::process_items_in_vehicles( submap &current_submap )
+void map::process_items_in_vehicles( submap &current_submap, int calendar_seconds )
 {
     // a copy, important if the vehicle list changes because a
     // vehicle got destroyed by a bomb (an active item!), this list
@@ -5743,11 +6021,11 @@ void map::process_items_in_vehicles( submap &current_submap )
             continue;
         }
 
-        process_items_in_vehicle( *cur_veh, current_submap );
+        process_items_in_vehicle( *cur_veh, current_submap, calendar_seconds );
     }
 }
 
-void map::process_items_in_vehicle( vehicle &cur_veh, submap &current_submap )
+void map::process_items_in_vehicle( vehicle &cur_veh, submap &current_submap, int calendar_seconds )
 {
     const bool engine_heater_is_on = cur_veh.has_part( "E_HEATER", true ) && cur_veh.engine_on;
     for( const vpart_reference &vp : cur_veh.get_any_parts( VPFLAG_FLUIDTANK ) ) {
@@ -5755,11 +6033,13 @@ void map::process_items_in_vehicle( vehicle &cur_veh, submap &current_submap )
     }
 
     auto cargo_parts = cur_veh.get_parts_including_carried( VPFLAG_CARGO );
+    const bool live = g && get_creature_tracker().continuous_projection();
+    const auto elapsed = live ? std::make_optional( std::max( 0, calendar_seconds ) ) : std::nullopt;
     for( const vpart_reference &vp : cargo_parts ) {
-        process_vehicle_items( cur_veh, vp.part_index() );
+        process_vehicle_items( live ? *this : get_map(), cur_veh, vp.part_index(), elapsed );
     }
 
-    for( item_reference &active_item_ref : cur_veh.active_items.get_for_processing() ) {
+    for( item_reference &active_item_ref : cur_veh.active_items.get_for_processing( calendar_seconds ) ) {
         if( empty( cargo_parts ) ) {
             return;
         } else if( !active_item_ref.item_ref ) {
@@ -6659,6 +6939,12 @@ void map::clear_fields( const tripoint_bub_ms &p )
 
 void map::on_field_modified( const tripoint_bub_ms &p, const field_type &fd_type )
 {
+    // The host skips submaps without a field-cache bit. A guest can create the
+    // first field on a shared tile, so notify the owner in its own coordinates.
+    if( !zlevels && realtime::is_guest_region( *this ) && reality_bubble().inbounds( get_abs( p ) ) ) {
+        map &owner = reality_bubble();
+        owner.on_field_modified( owner.get_bub( get_abs( p ) ), fd_type );
+    }
     invalidate_max_populated_zlev( p.z() );
 
     get_cache( p.z() ).field_cache.set(
@@ -7486,21 +7772,25 @@ bool map::sees( const tripoint_bub_ms &F, const tripoint_bub_ms &T, const int ra
     return visible;
 }
 
-int map::obstacle_coverage( const tripoint_bub_ms &loc1, const tripoint_bub_ms &loc2 ) const
+int map::obstacle_coverage( const tripoint_bub_ms &loc1, const tripoint_bub_ms &loc2,
+                            std::optional<tripoint_bub_ms> adjacent_cover ) const
 {
     // Can't hide if you are standing on furniture, or non-flat slowing-down terrain tile.
     if( furn( loc2 ).obj().id || ( move_cost( loc2 ) > 2 &&
                                    !has_flag_ter( ter_furn_flag::TFLAG_FLAT, loc2 ) ) ) {
         return 0;
     }
-    const point a( std::abs( loc1.x() - loc2.x() ) * 2, std::abs( loc1.y() - loc2.y() ) * 2 );
-    int offset = std::min( a.x, a.y ) - ( std::max( a.x, a.y ) / 2 );
     tripoint_bub_ms obstaclepos;
-    bresenham( loc2, loc1, offset, 0, [&obstaclepos]( const tripoint_bub_ms & new_point ) {
-        // Only adjacent tile between you and enemy is checked for cover.
-        obstaclepos = new_point;
-        return false;
-    } );
+    if( adjacent_cover ) {
+        obstaclepos = *adjacent_cover;
+    } else {
+        const point a( std::abs( loc1.x() - loc2.x() ) * 2, std::abs( loc1.y() - loc2.y() ) * 2 );
+        int offset = std::min( a.x, a.y ) - ( std::max( a.x, a.y ) / 2 );
+        bresenham( loc2, loc1, offset, 0, [&obstaclepos]( const tripoint_bub_ms & new_point ) {
+            obstaclepos = new_point;
+            return false;
+        } );
+    }
     if( const furn_id &obstacle_f = furn( tripoint_bub_ms( obstaclepos ) ) ) {
         return obstacle_f->coverage;
     }
@@ -7919,6 +8209,10 @@ void map::load( const tripoint_abs_sm &w, const bool update_vehicle,
                 const bool pump_events )
 {
     map &main_map = get_map();
+    if( this == &main_map && get_creature_tracker().continuous_projection() ) {
+        // Invalidate before actualizing items on the newly loaded map.
+        get_weather().clear_temp_cache();
+    }
     // It used to be unsafe to load a map that overlaps with the primary map;
     // Show an info line in tests to help track new errors
     if( test_mode && this != &main_map && main_map.inbounds( project_to<coords::ms>( w ) ) ) {
@@ -7929,6 +8223,8 @@ void map::load( const tripoint_abs_sm &w, const bool update_vehicle,
     for( auto &traps : traplocs ) {
         traps.clear();
     }
+    realtime_crops.clear();
+    realtime_harvested.clear();
     field_furn_locs.clear();
     field_ter_locs.clear();
     submaps_with_active_items.clear();
@@ -7965,8 +8261,29 @@ void map::load( const tripoint_abs_sm &w, const bool update_vehicle,
 
 void map::shift_traps( const point_rel_sm &shift )
 {
+    // The new map origin is already installed. Retained plots keep their absolute positions.
+    for( auto *plots : { &realtime_crops, &realtime_harvested } ) {
+        for( auto it = plots->begin(); it != plots->end(); ) {
+            if( !inbounds( *it ) ) {
+                it = plots->erase( it );
+            } else {
+                ++it;
+            }
+        }
+    }
     // Offset needs to have sign opposite to shift direction
     const tripoint_rel_ms offset( -shift.x() * SEEX, -shift.y() * SEEY, 0 );
+    if( g && get_creature_tracker().continuous_projection() ) {
+        const auto retained = [this]( const tripoint_bub_ms &p ) {
+            return inbounds( p );
+        };
+        realtime::shift_locations( field_furn_locs, offset, retained );
+        realtime::shift_locations( field_ter_locs, offset, retained );
+        for( auto &traps : traplocs ) {
+            realtime::shift_locations( traps, offset, retained );
+        }
+        return;
+    }
     for( auto iter = field_furn_locs.begin(); iter != field_furn_locs.end(); ) {
         tripoint_bub_ms &pos = *iter;
         pos += offset;
@@ -8031,6 +8348,16 @@ shift_bitset_cache<MAPSIZE_X, SEEX>( std::bitset<MAPSIZE_X *MAPSIZE_X> &cache,
 template void
 shift_bitset_cache<MAPSIZE, 1>( std::bitset<MAPSIZE *MAPSIZE> &cache, const point_rel_sm &s );
 
+namespace
+{
+bool use_legacy_map_shift_scan()
+{
+    // QA uses one executable for comparisons on the same saved route.
+    static const bool legacy = std::getenv( "CDDA_FP3D_QA_LEGACY_MAP_SHIFT_SCAN" ) != nullptr;
+    return legacy;
+}
+} // namespace
+
 void map::shift( const point_rel_sm &sp )
 {
     if( !zlevels ) {
@@ -8048,11 +8375,22 @@ void map::shift( const point_rel_sm &sp )
         return;
     }
 
+#if defined(TILES) && defined(ENABLE_FP3D)
+    fp3d_regression::turn_probe shift_probe( "map_shift_prepare" );
+#endif
     const tripoint_abs_sm abs = get_abs_sub();
     std::vector<tripoint_rel_sm> loaded_grids;
+    const int edge_columns = my_MAPSIZE * ( std::abs( sp.x() ) + std::abs( sp.y() ) ) -
+                             std::abs( sp.x() * sp.y() );
+    loaded_grids.reserve( edge_columns * ( OVERMAP_HEIGHT + OVERMAP_DEPTH + 1 ) );
 
     set_abs_sub( abs + sp );
 
+    // Temperature keys are bubble-relative and now name different tiles.
+    const bool live = g && get_creature_tracker().continuous_projection();
+    if( live && this == &get_map() ) {
+        get_weather().clear_temp_cache();
+    }
     g->shift_destination_preview( { -sp.x() * SEEX, -sp.y() * SEEY } );
 
     shift_traps( sp );
@@ -8090,13 +8428,20 @@ void map::shift( const point_rel_sm &sp )
         // we doing this?
         clear_vehicle_list( gridz );
         level_cache *cache = get_cache_lazy( gridz );
-        if( cache ) {
+        if( cache && live ) {
+            realtime::shift_cached_bits<MAPSIZE_X, SEEX>( cache->map_memory_cache_dec, sp );
+            realtime::shift_cached_bits<MAPSIZE_X, SEEX>( cache->map_memory_cache_ter, sp );
+            realtime::shift_cached_bits<MAPSIZE, 1>( cache->field_cache, sp );
+        } else if( cache ) {
             shift_bitset_cache<MAPSIZE_X, SEEX>( cache->map_memory_cache_dec, sp );
             shift_bitset_cache<MAPSIZE_X, SEEX>( cache->map_memory_cache_ter, sp );
             shift_bitset_cache<MAPSIZE, 1>( cache->field_cache, sp );
         }
     }
 
+#if defined(TILES) && defined(ENABLE_FP3D)
+    shift_probe.stage( "map_shift_edge_load" );
+#endif
     for( int gridx = x_start; gridx != x_stop; gridx += x_step ) {
         for( int gridy = y_start; gridy != y_stop; gridy += y_step ) {
             if( gridx + sp.x() != x_stop && gridy + sp.y() != y_stop ) {
@@ -8109,7 +8454,9 @@ void map::shift( const point_rel_sm &sp )
                         debugmsg( "Tried to update vehicle list at %s but the submap is not loaded", grid.to_string() );
                         continue;
                     }
-                    update_vehicle_list( cur_submap, gridz );
+                    if( !live || !cur_submap->vehicles.empty() ) {
+                        update_vehicle_list( cur_submap, gridz );
+                    }
                 }
             } else {
                 loadn( { gridx, gridy }, true );
@@ -8128,12 +8475,26 @@ void map::shift( const point_rel_sm &sp )
     if( !support_cache_dirty.empty() ) {
         std::set<tripoint_bub_ms> old_cache = std::move( support_cache_dirty );
         support_cache_dirty.clear();
-        for( const tripoint_bub_ms &pt : old_cache ) {
-            support_cache_dirty.insert( pt + point( -sp.x() * SEEX, -sp.y() * SEEY ) );
+        const point offset( -sp.x() * SEEX, -sp.y() * SEEY );
+        if( live ) {
+            // Translation preserves order. Transfer the nodes without allocating
+            // another tree or dropping off-edge entries awaiting a support check.
+            while( !old_cache.empty() ) {
+                auto node = old_cache.extract( old_cache.begin() );
+                node.value() += offset;
+                support_cache_dirty.insert( support_cache_dirty.end(), std::move( node ) );
+            }
+        } else {
+            for( const tripoint_bub_ms &pt : old_cache ) {
+                support_cache_dirty.insert( pt + offset );
+            }
         }
     }
     // actualize after loading all submaps to prevent errors
     // with entities at the edges
+#if defined(TILES) && defined(ENABLE_FP3D)
+    shift_probe.stage( "map_shift_actualize" );
+#endif
     for( tripoint_rel_sm loaded_grid : loaded_grids ) {
         actualize( loaded_grid );
     }
@@ -8302,6 +8663,9 @@ void map::loadn( const point_bub_sm &grid, bool update_vehicles )
             if( veh->part_count() > 0 ) {
                 // Always fix submap coordinates for easier Z-level-related operations
                 veh->sm_pos = abs_sub.xy() + tripoint_rel_sm{ rebase_rel( grid ), z};
+                if( veh->realtime_pose && get_creature_tracker().continuous_projection() ) {
+                    realtime::reconcile_loaded_pose( *veh );
+                }
                 iter++;
                 if( main_inbounds ) {
                     _main_requires_cleanup = true;
@@ -8443,6 +8807,81 @@ void map::fill_funnels( const tripoint_bub_ms &p, const time_point &since )
     }
 }
 
+void map::process_realtime_crops( const time_point &previous )
+{
+    if( previous >= calendar::turn ) {
+        return;
+    }
+    const time_duration elapsed = calendar::turn - previous;
+    const bool growth = calendar::periods_crossed( previous, calendar::turn, 10_minutes );
+    const bool restock = elapsed >= calendar::season_length() ||
+                         season_of_year( previous ) != season_of_year( calendar::turn );
+    if( !growth && !restock ) {
+        return;
+    }
+    // Guest views can inherit a shared submap without loading it again. Discover
+    // plots from the current owner at calendar boundaries, including edits made
+    // through another view after this one was loaded.
+    if( !zlevels && realtime::is_guest_region( *this ) ) {
+        for( int x = 0; x < my_MAPSIZE; ++x ) {
+            for( int y = 0; y < my_MAPSIZE; ++y ) {
+                if( !realtime::owns_submap( *this, abs_sub + point( x, y ) ) ) {
+                    continue;
+                }
+                for( int i = 0; i < SEEX; ++i ) {
+                    for( int j = 0; j < SEEY; ++j ) {
+                        const tripoint_bub_ms pos( x * SEEX + i, y * SEEY + j, abs_sub.z() );
+                        if( growth && furn( pos )->has_flag( ter_furn_flag::TFLAG_PLANT ) &&
+                            !furn( pos )->has_flag( ter_furn_flag::TFLAG_GROWTH_HARVEST ) ) {
+                            grow_plant( pos );
+                        } else if( growth && has_furn( pos ) && realtime::firing( furn( pos ) ) ) {
+                            realtime::finish_firing( *this, pos );
+                        }
+                        if( growth && ter( pos ) == ter_t_tree_maple_tapped ) {
+                            produce_sap( pos, elapsed );
+                        }
+                        if( restock && ter( pos )->has_flag( ter_furn_flag::TFLAG_HARVESTED ) ) {
+                            restock_fruits( pos, elapsed );
+                        }
+                    }
+                }
+            }
+        }
+        return;
+    }
+    // Growth uses absolute seed age. One pass covers even a long sleep interval.
+    // Snapshot the positions because furniture and terrain setters can erase entries.
+    if( growth && !realtime_crops.empty() ) {
+        const std::vector<tripoint_abs_ms> plots( realtime_crops.begin(), realtime_crops.end() );
+        for( const auto &pos : plots ) {
+            if( inbounds( pos ) ) {
+                const auto tile = get_bub( pos );
+                if( realtime::firing( furn( tile ) ) ) {
+                    realtime::finish_firing( *this, tile );
+                } else {
+                    grow_plant( tile );
+                }
+            }
+        }
+    }
+    if( growth ) {
+        // Sap collection only changes items. Restocking below can erase terrain entries.
+        for( const auto &pos : realtime_harvested ) {
+            if( inbounds( pos ) && ter( get_bub( pos ) ) == ter_t_tree_maple_tapped ) {
+                produce_sap( get_bub( pos ), elapsed );
+            }
+        }
+    }
+    if( restock && !realtime_harvested.empty() ) {
+        const std::vector<tripoint_abs_ms> trees( realtime_harvested.begin(), realtime_harvested.end() );
+        for( const auto &pos : trees ) {
+            if( inbounds( pos ) && ter( get_bub( pos ) )->has_flag( ter_furn_flag::TFLAG_HARVESTED ) ) {
+                restock_fruits( get_bub( pos ), elapsed );
+            }
+        }
+    }
+}
+
 void map::grow_plant( const tripoint_bub_ms &p )
 {
     const furn_t &furn = this->furn( p ).obj();
@@ -8482,7 +8921,7 @@ void map::grow_plant( const tripoint_bub_ms &p )
 
     const time_duration base_epoch_duration = seed->get_plant_epoch( plant_epochs.size() );
     const time_duration epoch_duration = base_epoch_duration * furn.plant->growth_multiplier;
-    if( seed->age() >= epoch_duration ) {
+    if( epoch_duration > 0_turns && seed->age() >= epoch_duration ) {
         const int epoch_age = seed->age() / epoch_duration;
         int current_epoch = 0;
         for( std::pair<const ter_furn_flag, int> pair : plant_epochs ) {
@@ -8491,7 +8930,9 @@ void map::grow_plant( const tripoint_bub_ms &p )
                 break;
             }
         }
-        const int epochs_to_advance = epoch_age - current_epoch;
+        // A long absence must not replay the harvest stage every epoch.
+        const int epochs_to_advance = ( g && get_creature_tracker().continuous_projection() ?
+                                        std::min( epoch_age, 3 ) : epoch_age ) - current_epoch;
 
         for( int i = 0; i < epochs_to_advance; i++ ) {
             // Remove fertilizer if any
@@ -8525,13 +8966,60 @@ void map::restock_fruits( const tripoint_bub_ms &p, const time_duration &time_si
     }
 }
 
-void map::produce_sap( const tripoint_bub_ms &p, const time_duration &time_since_last_actualize )
+static void fill_sap_container( map &here, const tripoint_bub_ms &p, int new_charges, bool live )
 {
-    if( time_since_last_actualize <= 0_turns ) {
+    // Not enough time to produce 1 charge of sap
+    if( new_charges <= 0 ) {
         return;
     }
 
-    if( !( ter( p ) == ter_t_tree_maple_tapped ) ) {
+    item sap( itype_maple_sap, calendar::turn );
+
+    sap.set_item_temperature( get_weather().get_temperature( p ) );
+    sap.charges = new_charges;
+
+    // Is there a proper container?
+    map_stack items = here.i_at( p );
+    for( item &it : items ) {
+        if( it.will_spill() || it.is_watertight_container() ) {
+            const int capacity = it.get_remaining_capacity_for_liquid( sap, true );
+            if( capacity > 0 ) {
+                sap.charges = std::min( sap.charges, capacity );
+
+                // The environment might have poisoned the sap with animals passing by, insects, leaves or contaminants in the ground
+                sap.poison = one_in( 10 ) ? 1 : 0;
+
+                if( it.put_in( sap, pocket_type::CONTAINER ).success() && live ) {
+                    item_location loc( map_cursor( here.get_abs( p ) ), &it );
+                    here.make_active( loc );
+                }
+            }
+            // Only fill up the first container.
+            break;
+        }
+    }
+}
+
+void realtime::update_maple_sap( map &here, const tripoint_bub_ms &tile, time_duration fallback )
+{
+    if( here.inbounds( tile ) && here.ter( tile ) == ter_t_tree_maple_tapped &&
+        g && get_creature_tracker().continuous_projection() ) {
+        if( item *tap = maple_tap_at( here, tile ) ) {
+            fill_sap_container( here, tile, maple_servings( *tap, fallback ), true );
+        }
+    }
+}
+
+void map::produce_sap( const tripoint_bub_ms &p, const time_duration &time_since_last_actualize )
+{
+    if( ter( p ) != ter_t_tree_maple_tapped ) {
+        return;
+    }
+    if( g && get_creature_tracker().continuous_projection() ) {
+        realtime::update_maple_sap( *this, p, time_since_last_actualize );
+        return;
+    }
+    if( time_since_last_actualize <= 0_turns ) {
         return;
     }
 
@@ -8590,34 +9078,7 @@ void map::produce_sap( const tripoint_bub_ms &p, const time_duration &time_since
         }
     }
 
-    int new_charges = roll_remainder( time_producing / turns_to_produce );
-    // Not enough time to produce 1 charge of sap
-    if( new_charges <= 0 ) {
-        return;
-    }
-
-    item sap( itype_maple_sap, calendar::turn );
-
-    sap.set_item_temperature( get_weather().get_temperature( p ) );
-    sap.charges = new_charges;
-
-    // Is there a proper container?
-    map_stack items = i_at( p );
-    for( item &it : items ) {
-        if( it.will_spill() || it.is_watertight_container() ) {
-            const int capacity = it.get_remaining_capacity_for_liquid( sap, true );
-            if( capacity > 0 ) {
-                sap.charges = std::min( sap.charges, capacity );
-
-                // The environment might have poisoned the sap with animals passing by, insects, leaves or contaminants in the ground
-                sap.poison = one_in( 10 ) ? 1 : 0;
-
-                it.put_in( sap, pocket_type::CONTAINER );
-            }
-            // Only fill up the first container.
-            break;
-        }
-    }
+    fill_sap_container( *this, p, roll_remainder( time_producing / turns_to_produce ), false );
 }
 
 void map::cut_down_tree( tripoint_bub_ms p, point_rel_ms dir )
@@ -8712,6 +9173,23 @@ void map::decay_cosmetic_fields( const tripoint_bub_ms &p,
 void map::actualize( const tripoint_rel_sm &grid )
 {
     submap *const tmpsub = get_submap_at_grid( grid );
+    if( tmpsub && !zlevels && realtime::is_guest_region( *this ) &&
+        !realtime::owns_submap( *this, abs_sub.xy() + grid ) ) {
+        // The owner already advanced this submap. Only populate local indexes.
+        const auto base = rebase_bub( coords::project_to<coords::ms>( grid ) );
+        for( int x = 0; x < SEEX; ++x ) {
+            for( int y = 0; y < SEEY; ++y ) {
+                const point_sm_ms tile( x, y );
+                if( !tmpsub->get_furn( tile )->emissions.empty() ) {
+                    field_furn_locs.push_back( base + point( x, y ) );
+                }
+                if( !tmpsub->get_ter( tile )->emissions.empty() ) {
+                    field_ter_locs.push_back( base + point( x, y ) );
+                }
+            }
+        }
+        return;
+    }
     if( tmpsub == nullptr ) {
         debugmsg( "Actualize called on null submap (%d,%d,%d)", grid.x(), grid.y(), grid.z() );
         return;
@@ -8730,9 +9208,28 @@ void map::actualize( const tripoint_rel_sm &grid )
     const bool do_funnels = grid.z() >= 0;
 
     // check spoiled stuff, and fill up funnels while we're at it
-    process_items_in_vehicles( *tmpsub );
-    process_items_in_submap( *tmpsub, grid );
+    const bool live = g && get_creature_tracker().continuous_projection();
+    const int item_seconds = live ? std::max( 1, to_turns<int>( time_since_last_actualize ) ) : 1;
+    process_items_in_vehicles( *tmpsub, item_seconds );
+    process_items_in_submap( *tmpsub, grid, item_seconds );
     explosion_handler::process_explosions();
+
+    // Uniform storage guarantees no per-tile furniture, traps, radiation or
+    // fields. Still honor terrain-defined effects, including modded terrain,
+    // and test after item processing/explosions can change the submap.
+    if( !use_legacy_map_shift_scan() && tmpsub->is_uniform() && tmpsub->field_count == 0 ) {
+        const ter_id id = tmpsub->get_ter( point_sm_ms::zero );
+        const ter_t &terrain = id.obj();
+        const furn_t &furniture = tmpsub->get_furn( point_sm_ms::zero ).obj();
+        if( terrain.emissions.empty() && terrain.trap == tr_null &&
+            !terrain.has_flag( ter_furn_flag::TFLAG_HARVESTED ) &&
+            id != ter_t_tree_maple_tapped && furniture.emissions.empty() &&
+            !furniture.has_flag( ter_furn_flag::TFLAG_PLANT ) &&
+            !( live && !furniture.id.is_null() && realtime::firing( tmpsub->get_furn( point_sm_ms::zero ) ) ) ) {
+            tmpsub->last_touched = calendar::turn;
+            return;
+        }
+    }
     for( int x = 0; x < SEEX; x++ ) {
         for( int y = 0; y < SEEY; y++ ) {
             const tripoint_bub_ms pnt =  rebase_bub( coords::project_to<coords::ms>( grid ) + point( x, y ) );
@@ -8759,8 +9256,23 @@ void map::actualize( const tripoint_rel_sm &grid )
                 fill_funnels( pnt, tmpsub->last_touched );
             }
 
-            grow_plant( pnt );
+            // These calls can change the tile. Their setters maintain the index on transition.
+            if( live && !furn.id.is_null() && realtime::firing( this->furn( pnt ) ) ) {
+                if( !realtime::finish_firing( *this, pnt ) ) {
+                    realtime_crops.insert( get_abs( pnt ) );
+                }
+            } else {
+                if( live && furn.has_flag( ter_furn_flag::TFLAG_PLANT ) &&
+                    !furn.has_flag( ter_furn_flag::TFLAG_GROWTH_HARVEST ) ) {
+                    realtime_crops.insert( get_abs( pnt ) );
+                }
+                grow_plant( pnt );
+            }
 
+            if( ( terr.has_flag( ter_furn_flag::TFLAG_HARVESTED ) || this->ter( pnt ) == ter_t_tree_maple_tapped ) &&
+                g && get_creature_tracker().continuous_projection() ) {
+                realtime_harvested.insert( get_abs( pnt ) );
+            }
             restock_fruits( pnt, time_since_last_actualize );
 
             produce_sap( pnt, time_since_last_actualize );
@@ -8798,6 +9310,20 @@ void map::add_tree_tops( const tripoint_rel_sm &grid )
         debugmsg( "Tried to add tree tops to sm at %d,%d,%d, but sm below doesn't exist",
                   grid.x(), grid.y(), grid.z() );
         return;
+    }
+
+    if( !use_legacy_map_shift_scan() && sub_here->is_uniform() ) {
+        const ter_id here_id = sub_here->get_ter( point_sm_ms::zero );
+        if( !here_id.obj().has_flag( "EMPTY_SPACE" ) ) {
+            return;
+        }
+        if( sub_below && sub_below->is_uniform() ) {
+            const ter_t &below = sub_below->get_ter( point_sm_ms::zero ).obj();
+            if( !( below.has_flag( "TREE" ) && below.roof ) &&
+                !( here_id.id() == ter_t_open_air && below.has_flag( "NATURAL_UNDERGROUND" ) ) ) {
+                return;
+            }
+        }
     }
 
     for( int x = 0; x < SEEX; x++ ) {
@@ -8847,8 +9373,10 @@ void map::spawn_monsters_submap_group( const tripoint_rel_sm &gp, mongroup &grou
                                        bool ignore_sight )
 {
     Character &player_character = get_player_character();
-    const int s_range = std::min( HALF_MAPSIZE_X,
-                                  player_character.sight_range( g->light_level( player_character.posz() ) ) );
+    const bool watch_guests = !ignore_sight && !realtime::online_guests().empty();
+    const bool remote = realtime::is_guest_region( *this );
+    const int s_range = remote ? 0 : std::min( HALF_MAPSIZE_X,
+                        player_character.sight_range( g->light_level( player_character.posz() ) ) );
     int pop = group.population;
     std::vector<tripoint_bub_ms> locations;
     if( !ignore_sight ) {
@@ -8908,7 +9436,8 @@ void map::spawn_monsters_submap_group( const tripoint_rel_sm &gp, mongroup &grou
                 continue; // solid area, impassable
             }
 
-            if( !ignore_sight && sees( player_character.pos_bub(), fp, s_range ) ) {
+            if( ( !ignore_sight && !remote && sees( player_character.pos_bub(), fp, s_range ) ) ||
+                ( watch_guests && realtime::guest_watches_spawn( get_abs( fp ) ) ) ) {
                 continue; // monster must spawn outside the viewing range of the player
             }
 
@@ -9075,7 +9604,10 @@ void map::spawn_monsters( bool ignore_sight, bool spawn_nonlocal )
     for( gz = zmin; gz <= zmax; gz++ ) {
         for( gx = 0; gx < my_MAPSIZE; gx++ ) {
             for( gy = 0; gy < my_MAPSIZE; gy++ ) {
-                spawn_monsters_submap( gp, ignore_sight, spawn_nonlocal );
+                if( !realtime::is_guest_region( *this ) ||
+                    realtime::spawn_in_region( *this, abs_sub.xy() + gp, ignore_sight ) ) {
+                    spawn_monsters_submap( gp, ignore_sight, spawn_nonlocal );
+                }
             }
         }
     }
@@ -9127,6 +9659,10 @@ bool map::inbounds( const tripoint_abs_ms &p ) const
 
 bool map::inbounds( const tripoint_bub_ms &p ) const
 {
+    // Guest windows own one storey. Ordinary tinymaps retain their legacy rules.
+    if( !zlevels && p.z() != abs_sub.z() && realtime::is_guest_region( *this ) ) {
+        return false;
+    }
     return p.x() >= 0 && p.x() < my_MAPSIZE * SEEX &&
            p.y() >= 0 && p.y() < my_MAPSIZE * SEEY &&
            p.z() >= -OVERMAP_DEPTH && p.z() <= OVERMAP_HEIGHT;
@@ -9342,6 +9878,14 @@ int map::determine_wall_corner( const tripoint_bub_ms &p ) const
     }
 }
 
+const submap *map::light_submap( const tripoint_rel_sm &gridp ) const
+{
+    if( !zlevels && gridp.z() != abs_sub.z() && realtime::is_guest_region( *this ) ) {
+        return MAPBUFFER.find_loaded( abs_sub.xy() + gridp );
+    }
+    return get_submap_at_grid( gridp );
+}
+
 void map::build_outside_cache( const int zlev )
 {
     auto *ch_lazy = get_cache_lazy( zlev );
@@ -9367,7 +9911,7 @@ void map::build_outside_cache( const int zlev )
 
     for( int smx = 0; smx < my_MAPSIZE; ++smx ) {
         for( int smy = 0; smy < my_MAPSIZE; ++smy ) {
-            const submap *cur_submap = get_submap_at_grid( tripoint_rel_sm{ smx, smy, zlev } );
+            const submap *cur_submap = light_submap( tripoint_rel_sm{ smx, smy, zlev } );
             if( cur_submap == nullptr ) {
                 debugmsg( "Tried to build outside cache at (%d,%d,%d) but the submap is not loaded", smx, smy,
                           zlev );
@@ -9517,8 +10061,8 @@ bool map::build_floor_cache( const int zlev )
 
     for( int smx = 0; smx < my_MAPSIZE; ++smx ) {
         for( int smy = 0; smy < my_MAPSIZE; ++smy ) {
-            const submap *cur_submap = get_submap_at_grid( tripoint_rel_sm{ smx, smy, zlev } );
-            const submap *below_submap = !lowest_z_lev ? get_submap_at_grid( tripoint_rel_sm{ smx, smy, zlev - 1 } ) :
+            const submap *cur_submap = light_submap( tripoint_rel_sm{ smx, smy, zlev } );
+            const submap *below_submap = !lowest_z_lev ? light_submap( tripoint_rel_sm{ smx, smy, zlev - 1 } ) :
                                          nullptr;
 
             if( cur_submap == nullptr ) {
@@ -9565,18 +10109,14 @@ void map::build_floor_caches()
     }
 }
 
-static void vehicle_caching_internal( level_cache &zch, const vpart_reference &vp, vehicle *v )
+static void vehicle_caching_internal( level_cache &zch, const vpart_reference &vp, vehicle *v,
+                                      const tripoint_bub_ms &part_pos )
 {
-    // TODO: Check if this is actually reasonable. Probably need to feed the map in.
-    // The guess is that the reality bubble should be affected, but that needs to be checked as well.
-    map &here =
-        reality_bubble();
     auto &outside_cache = zch.outside_cache;
     auto &transparency_cache = zch.transparency_cache;
     auto &floor_cache = zch.floor_cache;
 
     const size_t part = vp.part_index();
-    const tripoint_bub_ms part_pos =  v->bub_part_pos( here, vp.part() );
 
     bool vehicle_is_opaque = vp.has_feature( VPFLAG_OPAQUE ) && !vp.part().is_broken();
 
@@ -9599,14 +10139,9 @@ static void vehicle_caching_internal( level_cache &zch, const vpart_reference &v
 }
 
 static void vehicle_caching_internal_above( level_cache &zch_above, const vpart_reference &vp,
-        vehicle *v )
+        const tripoint_bub_ms &part_pos )
 {
-    // TODO: Check if this is actually reasonable. Probably need to feed the map in.
-    // The guess is that the reality bubble should be affected, but that needs to be checked as well.
-    map &here =
-        reality_bubble();
     if( vp.has_feature( VPFLAG_ROOF ) || vp.has_feature( VPFLAG_OPAQUE ) ) {
-        const tripoint_bub_ms part_pos = v->bub_part_pos( here, vp.part() );
         zch_above.floor_cache[part_pos.x()][part_pos.y()] = true;
     }
 }
@@ -9623,9 +10158,10 @@ void map::do_vehicle_caching( int z )
             if( !inbounds( part_pos.xy() ) ) {
                 continue;
             }
-            vehicle_caching_internal( get_cache( part_pos.z() ), vp, v );
+            // Cache indices belong to this view, including for shared vehicles.
+            vehicle_caching_internal( get_cache( part_pos.z() ), vp, v, part_pos );
             if( part_pos.z() < OVERMAP_HEIGHT ) {
-                vehicle_caching_internal_above( get_cache( part_pos.z() + 1 ), vp, v );
+                vehicle_caching_internal_above( get_cache( part_pos.z() + 1 ), vp, part_pos );
             }
         }
     }
@@ -9634,7 +10170,17 @@ void map::do_vehicle_caching( int z )
 void map::build_map_cache( const int zlev, bool skip_lightmap )
 {
     const int minz = zlevels ? -OVERMAP_DEPTH : zlev;
-    const int maxz = zlevels ? OVERMAP_HEIGHT : zlev;
+    int maxz = zlevels ? OVERMAP_HEIGHT : zlev;
+    const bool remote = !zlevels && realtime::is_guest_region( *this );
+    if( remote && !skip_lightmap ) {
+        // Another window may have built or removed the roof since we last
+        // sampled it. Rebuild geometry only, without actualizing these floors.
+        max_populated_zlev.reset();
+        maxz = std::min( OVERMAP_HEIGHT, std::max( zlev, calc_max_populated_zlev() ) + 1 );
+        for( int z = zlev + 1; z <= maxz; ++z ) {
+            invalidate_map_cache( z );
+        }
+    }
     bool seen_cache_dirty = false;
     bool camera_cache_dirty = false;
     for( int z = minz; z <= maxz; z++ ) {
@@ -9648,6 +10194,16 @@ void map::build_map_cache( const int zlev, bool skip_lightmap )
     // otherwise such changes might be overwritten by main cache-building logic
     for( int z = minz; z <= maxz; z++ ) {
         do_vehicle_caching( z );
+    }
+    if( remote ) {
+        // Other windows can change shared submaps without touching this
+        // window's sight flags. Recheck rays without moving the host's eye.
+        skew_vision_cache.clear();
+        skew_vision_wo_fields_cache.clear();
+        if( !skip_lightmap ) {
+            generate_lightmap( zlev );
+        }
+        return;
     }
     for( int z = minz; z <= maxz; z++ ) {
         seen_cache_dirty |= build_vision_transparency_cache( z );
@@ -9668,6 +10224,25 @@ void map::build_map_cache( const int zlev, bool skip_lightmap )
     static tripoint_abs_ms player_prev_pos;
     static int player_prev_range( 0 );
     seen_cache_dirty |= player_prev_pos != p || sr != player_prev_range || camera_cache_dirty;
+    if( !seen_cache_dirty && g && this == &get_map() && inbounds( p ) ) {
+        const auto &eye = get_cache_ref( p.z() ).realtime_eye;
+        const bool live = get_creature_tracker().continuous_projection();
+        if( live != eye.has_value() ) {
+            seen_cache_dirty = true;
+        } else if( live && *eye != u.realtime_tile_position() ) {
+            if( veh_at( p ) ) {
+                // Vehicle mirrors extend seen_cache after the direct rays.
+                seen_cache_dirty = true;
+            } else {
+                refresh_realtime_sight( get_bub( p ), u );
+#if defined(TILES)
+                if( !test_mode ) {
+                    tilecontext->set_draw_cache_dirty();
+                }
+#endif
+            }
+        }
+    }
     if( seen_cache_dirty ) {
         if( inbounds( p ) ) {
             build_seen_cache( get_bub( p ), zlev, sr );
@@ -9989,7 +10564,14 @@ void map::creature_on_trap( Creature &c, const bool may_avoid ) const
     }
     // first trigger proximity traps
     for( tripoint_bub_ms &loc : tr_proximity ) {
+        const tripoint_abs_ms original = c.pos_abs();
         maybe_trigger_prox_trap( loc, c, may_avoid );
+        // A proximity effect can relocate the entrant or shift the reality bubble.
+        // Never apply the old tile's trap to a displaced creature.
+        if( get_creature_tracker().continuous_projection() &&
+            ( c.is_dead_state() || c.pos_abs() != original || c.pos_bub( *this ) != pos ) ) {
+            return;
+        }
     }
     // then traps we stepped on
     maybe_trigger_trap( pos, c, may_avoid );
@@ -10045,6 +10627,14 @@ bool map::try_fall( const tripoint_bub_ms &p, Creature *c )
     tripoint_bub_ms below( where + tripoint_rel_ms::below );
     creature_tracker &creatures = get_creature_tracker();
     while( valid_move( where, below, false, true ) ) {
+        // valid_move deliberately tolerates malformed ledge drops into solid
+        // terrain. Never embed a continuous avatar inside the support below.
+        if( c->is_avatar() && creatures.continuous_projection() && supports_above( below ) ) {
+            if( height == 0 ) {
+                return false;
+            }
+            break;
+        }
         where.z()--;
         if( get_creature_tracker().creature_at( where ) != nullptr ) {
             where.z()++;
@@ -10113,47 +10703,7 @@ bool map::try_fall( const tripoint_bub_ms &p, Creature *c )
         you->setpos( *this, where );
     }
 
-    if( you->get_size() == creature_size::tiny ) {
-        height = std::max( 0, height - 1 );
-    }
-
-    if( you->has_flag( json_flag_ONE_STORY_FALL ) ) {
-        height = std::max( 0, height - 1 );
-    }
-
-    if( you->has_effect( effect_weakened_gravity ) ) {
-        height = std::max( 0, height - 1 );
-    }
-
-    if( you->has_effect( effect_strengthened_gravity ) ) {
-        height += 1;
-    }
-
-    if( you->can_fly() ) {
-        you->add_msg_player_or_npc( _( "You spread your wings to slow your fall." ),
-                                    _( "<npcname> spreads their wings to slow their fall." ) );
-        height = std::max( 0, height - 2 );
-    }
-
-    item jetpack = you->item_worn_with_flag( json_flag_JETPACK );
-
-    if( you->has_active_bionic( bio_shock_absorber ) ) {
-        you->add_msg_if_player( m_info,
-                                _( "You hit the ground hard, but your grav chute handles the impact admirably!" ) );
-    } else if( !jetpack.is_null() ) {
-        if( jetpack.ammo_sufficient( you ) ) {
-            you->add_msg_player_or_npc( _( "You ignite your %s and use it to break the fall." ),
-                                        _( "<npcname> uses their %s to break the fall." ), jetpack.tname() );
-            jetpack.activation_consume( 1, you->pos_bub(), you );
-        } else {
-            you->add_msg_if_player( m_bad,
-                                    _( "You attempt to break the fall with your %s but it is out of fuel!" ), jetpack.tname() );
-            you->impact( height * 30, where );
-
-        }
-    } else {
-        you->impact( height * 30, where );
-    }
+    realtime::apply_fall_impact( *this, *you, where, height );
 
     if( has_flag( ter_furn_flag::TFLAG_DEEP_WATER, where ) ) {
         you->set_underwater( true );
@@ -10162,6 +10712,51 @@ bool map::try_fall( const tripoint_bub_ms &p, Creature *c )
     }
 
     return true;
+}
+
+void realtime::apply_fall_impact( map &area, Character &who, const tripoint_bub_ms &where, int height )
+{
+    if( who.get_size() == creature_size::tiny ) {
+        height = std::max( 0, height - 1 );
+    }
+
+    if( who.has_flag( json_flag_ONE_STORY_FALL ) ) {
+        height = std::max( 0, height - 1 );
+    }
+
+    if( who.has_effect( effect_weakened_gravity ) ) {
+        height = std::max( 0, height - 1 );
+    }
+
+    if( who.has_effect( effect_strengthened_gravity ) ) {
+        height += 1;
+    }
+
+    if( who.can_fly() ) {
+        who.add_msg_player_or_npc( _( "You spread your wings to slow your fall." ),
+                                    _( "<npcname> spreads their wings to slow their fall." ) );
+        height = std::max( 0, height - 2 );
+    }
+
+    item jetpack = who.item_worn_with_flag( json_flag_JETPACK );
+
+    if( who.has_active_bionic( bio_shock_absorber ) ) {
+        who.add_msg_if_player( m_info,
+                                _( "You hit the ground hard, but your grav chute handles the impact admirably!" ) );
+    } else if( !jetpack.is_null() ) {
+        if( jetpack.ammo_sufficient( &who ) ) {
+            who.add_msg_player_or_npc( _( "You ignite your %s and use it to break the fall." ),
+                                        _( "<npcname> uses their %s to break the fall." ), jetpack.tname() );
+            jetpack.activation_consume( 1, who.pos_bub( area ), &who );
+        } else {
+            who.add_msg_if_player( m_bad,
+                                    _( "You attempt to break the fall with your %s but it is out of fuel!" ), jetpack.tname() );
+            who.impact( height * 30, where );
+
+        }
+    } else {
+        who.impact( height * 30, where );
+    }
 }
 
 void map::maybe_trigger_trap( const tripoint_bub_ms &pos, Creature &c, const bool may_avoid ) const
@@ -10688,17 +11283,18 @@ int map::calc_max_populated_zlev()
     // We'll assume ground level is populated
     int max_z = 0;
 
-    for( int sz = 1; sz <= OVERMAP_HEIGHT; sz++ ) {
+    const bool remote = !zlevels && realtime::is_guest_region( *this );
+    for( int sz = remote ? std::max( 1, abs_sub.z() ) : 1; sz <= OVERMAP_HEIGHT; sz++ ) {
         bool level_done = false;
         for( int sx = 0; sx < my_MAPSIZE; sx++ ) {
             for( int sy = 0; sy < my_MAPSIZE; sy++ ) {
-                const submap *sm = get_submap_at_grid( tripoint_rel_sm{ sx, sy, sz } );
+                const submap *sm = light_submap( tripoint_rel_sm{ sx, sy, sz } );
                 if( sm == nullptr ) {
                     debugmsg( "Tried to calc max populated zlev at (%d,%d,%d) but the submap is not loaded", sx, sy,
                               sz );
                     continue;
                 }
-                if( !sm->is_uniform() ) {
+                if( !sm->is_uniform() || ( remote && sm->get_ter( point_sm_ms::zero ).id() != ter_t_open_air ) ) {
                     max_z = sz;
                     level_done = true;
                     break;

@@ -15,6 +15,7 @@
 #include "calendar.h"
 #include "cata_utility.h"
 #include "character.h"
+#include "creature_tracker.h"
 #include "color.h"
 #include "coordinates.h"
 #include "creature.h"
@@ -35,10 +36,12 @@
 #include "mtype.h"
 #include "npc.h"
 #include "npc_opinion.h"
+#include "npc_orders.h"
 #include "output.h"
 #include "player_activity.h"
 #include "pocket_type.h"
 #include "proficiency.h"
+#include "realtime_corpse_work.h"
 #include "requirements.h"
 #include "rng.h"
 #include "string_formatter.h"
@@ -173,26 +176,57 @@ butcher_type get_butcher_type( player_activity *act )
     return action;
 }
 
-static bool check_anger_empathetic_npcs_with_cannibalism( const Character &you,
-        const mtype_id &monster )
+static int butchery_warning( const Character &you, const mtype_id &monster )
 {
     const map &here = get_map();
-
-    if( !you.is_avatar() ) {
-        return true; // NPCs dont accidentally cause player hate
-    }
-
-    bool you_empathize = you.empathizes_with_monster( monster );
-    bool nearby_empathetic_npc = false;
-
+    int result = you.empathizes_with_monster( monster ) ? 1 : 0;
     for( npc &guy : g->all_npcs() ) {
         if( guy.is_active() && guy.sees( here, you ) && guy.empathizes_with_monster( monster ) ) {
-            nearby_empathetic_npc = true;
+            result |= 2;
             break;
         }
     }
+    return result;
+}
 
-    if( you_empathize && nearby_empathetic_npc ) {
+int realtime::butchery_warnings( const Character &who, const item &corpse )
+{
+    if( !who.is_avatar() || !corpse.is_corpse() || !corpse.get_mtype() ) {
+        return 0;
+    }
+    const int reason = butchery_warning( who, corpse.get_mtype()->id );
+    int result = 0;
+    for( int i = 0; i < static_cast<int>( butcher_type::NUM_TYPES ); ++i ) {
+        const auto type = static_cast<butcher_type>( i );
+        if( type != butcher_type::DISMEMBER &&
+            !( type == butcher_type::DISSECT && who.has_proficiency( proficiency_prof_dissect_humans ) ) ) {
+            result |= reason << ( 2 * i );
+        }
+    }
+    return result;
+}
+
+static bool check_anger_empathetic_npcs_with_cannibalism( const Character &you,
+        const mtype_id &monster, int peer_consent )
+{
+    if( !you.is_avatar() ) {
+        return true;
+    }
+    const map &here = get_map();
+    const int warning = butchery_warning( you, monster );
+    const bool you_empathize = warning & 1;
+    const bool nearby_empathetic_npc = warning & 2;
+    const bool live = get_creature_tracker().continuous_projection();
+    const bool remote = live && &you != &get_avatar();
+    if( live && warning && you.activity.get_str_value( 0 ) == "ACT_MULTIPLE_BUTCHER" ) {
+        return false;
+    }
+    if( remote ) {
+        // A zone has no consent. Never ask the host or reuse a previous answer.
+        if( warning != peer_consent ) {
+            return false;
+        }
+    } else if( you_empathize && nearby_empathetic_npc ) {
         if( !query_yn(
                 _( "Really desecrate the mortal remains of this being by butchering them for meat?  You feel others may take issue with your action." ) ) ) {
             return false; // player cancels
@@ -213,11 +247,15 @@ static bool check_anger_empathetic_npcs_with_cannibalism( const Character &you,
     for( npc &guy : g->all_npcs() ) {
         if( guy.is_active() && guy.sees( here, you ) && guy.empathizes_with_monster( monster ) ) {
             guy.say( _( "<swear!>?  Are you butchering them?  That's not okay, <name_b>." ) );
-            // massive opinion penalty
-            guy.op_of_u.trust -= 5;
-            guy.op_of_u.value -= 5;
-            guy.op_of_u.anger += 5;
-            if( guy.turned_hostile() ) {
+            // A witness remembers the acting player. Never redirect hostility
+            // against a host who did not perform the action.
+            const avatar &player = *you.as_avatar();
+            npc_opinion opinion = npc_orders::opinion_for( guy, player );
+            opinion.trust -= 5;
+            opinion.value -= 5;
+            opinion.anger += 5;
+            npc_orders::remember_opinion( guy, player, opinion );
+            if( !remote && guy.turned_hostile() ) {
                 guy.make_angry();
             }
         }
@@ -226,7 +264,7 @@ static bool check_anger_empathetic_npcs_with_cannibalism( const Character &you,
     return true;
 }
 
-bool set_up_butchery( player_activity &act, Character &you, butchery_data bd )
+bool set_up_butchery( player_activity &act, Character &you, butchery_data bd, int peer_consent )
 {
     const int factor = you.max_quality( bd.b_type == butcher_type::DISSECT ? qual_CUT_FINE :
                                         qual_BUTCHER, PICKUP_RANGE );
@@ -274,6 +312,10 @@ bool set_up_butchery( player_activity &act, Character &you, butchery_data bd )
 
     if( !butchery_requirement->can_make_with_inventory(
             you.crafting_inventory( you.pos_bub(), PICKUP_RANGE ), is_crafting_component ) ) {
+        if( you.is_avatar() && get_creature_tracker().continuous_projection() ) {
+            you.add_msg_if_player( m_info, _( "You can't butcher this; you are missing some tools.\n" ) );
+            return false;
+        }
         std::string popup_output = _( "You can't butcher this; you are missing some tools.\n" );
 
         for( const std::string &str : butchery_requirement->get_folded_components_list(
@@ -342,7 +384,7 @@ bool set_up_butchery( player_activity &act, Character &you, butchery_data bd )
                                            "msg_human_dissection_with_prof" ).value_or( translation() ).translated() );
             }
         } else {
-            if( check_anger_empathetic_npcs_with_cannibalism( you, corpse.id ) ) {
+            if( check_anger_empathetic_npcs_with_cannibalism( you, corpse.id, peer_consent ) ) {
                 if( you.empathizes_with_monster( corpse.id ) ) {
                     // give us a message indicating we are dissecting without the stomach for it, but not actually butchering. lower morale penalty.
                     you.add_msg_if_player( m_good, SNIPPET.random_from_category(
@@ -356,7 +398,7 @@ bool set_up_butchery( player_activity &act, Character &you, butchery_data bd )
             }
         }
     } else if( action != butcher_type::DISMEMBER ) {
-        if( check_anger_empathetic_npcs_with_cannibalism( you, corpse.id ) ) {
+        if( check_anger_empathetic_npcs_with_cannibalism( you, corpse.id, peer_consent ) ) {
             if( you.empathizes_with_monster( corpse.id ) ) {
                 // give the player a random message showing their disgust and cause morale penalty.
                 you.add_msg_if_player( m_good, SNIPPET.random_from_category(
@@ -382,8 +424,11 @@ bool set_up_butchery( player_activity &act, Character &you, butchery_data bd )
 int butcher_time_to_cut( Character &you, const item &corpse_item, const butcher_type action )
 {
     const mtype &corpse = *corpse_item.get_mtype();
-    const int factor = you.max_quality( action == butcher_type::DISSECT ? qual_CUT_FINE : qual_BUTCHER,
-                                        PICKUP_RANGE );
+    const int quality = you.max_quality( action == butcher_type::DISSECT ? qual_CUT_FINE : qual_BUTCHER,
+                                         PICKUP_RANGE );
+    // Menu estimates also visit methods without a usable tool. INT_MIN is
+    // the absent-quality sentinel, not a multiplier for the time calculation.
+    const int factor = quality == INT_MIN ? 0 : quality;
     // in moves
     int time_to_cut;
     switch( corpse.size ) {
@@ -484,7 +529,8 @@ int butcher_time_to_cut( Character &you, const item &corpse_item, const butcher_
         time_to_cut *= 1 + prof_skin_penalty;
     }
 
-    time_to_cut *= ( 1.0f - ( get_player_character().get_num_crafting_helpers( 3 ) / 10.0f ) );
+    const Character &worker = you.is_avatar() ? you : get_player_character();
+    time_to_cut *= 1.0f - worker.get_num_crafting_helpers( 3 ) / 10.0f;
     return time_to_cut;
 }
 
@@ -862,7 +908,9 @@ bool butchery_drops_harvest( butchery_data bt, Character &you )
                 }
 
                 // If we're not bleeding the animal we don't care about the blood being wasted
-                if( action != butcher_type::BLEED ) {
+                // A guest chooses the destination through the existing ground-liquid menu.
+                if( action != butcher_type::BLEED || ( you.is_avatar() && &you != &get_avatar() &&
+                                                       get_creature_tracker().continuous_projection() ) ) {
                     drop_on_map( you, item_drop_reason::deliberate, { obj }, &here, corpse_loc );
                 } else if( you.is_avatar() ) {
                     liquid_handler::handle_all_liquid( obj, 1 );
@@ -1045,9 +1093,11 @@ void butchery_quarter( item *corpse_item, const Character &you )
     map &here = get_map();
     tripoint_bub_ms pos = you.pos_bub();
 
-    // 4 quarters (one exists, add 3, flag does the rest)
+    // Only the original quarter keeps the identity used by pending peer requests.
+    item quarter = *corpse_item;
+    quarter.realtime_item_id = 0;
     for( int i = 1; i <= 3; i++ ) {
-        here.add_item_or_charges( pos, *corpse_item, true );
+        here.add_item_or_charges( pos, quarter, true );
     }
 }
 
@@ -1166,8 +1216,58 @@ void destroy_the_carcass( const butchery_data &bd, Character &you )
     you.recoil = MAX_RECOIL;
 
     get_event_bus().send<event_type::character_butchered_corpse>( you.getID(),
-            corpse_item.get_mtype()->id, "ACT_" + io::enum_to_string<butcher_type>( bd.b_type ) );
+            corpse->id, "ACT_" + io::enum_to_string<butcher_type>( bd.b_type ) );
 
+}
+
+int realtime::butchery_options( Character &who, const item &corpse )
+{
+    if( !corpse.is_corpse() || !corpse.get_mtype() ) {
+        return 0;
+    }
+    const mtype &type = *corpse.get_mtype();
+    const auto &harvest = *type.harvest;
+    const bool whole = !corpse.has_flag( flag_QUARTERED );
+    const bool dressed = corpse.has_flag( flag_FIELD_DRESS ) ||
+                         corpse.has_flag( flag_FIELD_DRESS_FAILED );
+    const bool organs = harvest.has_entry_type( harvest_drop_offal );
+    const bool light = who.fine_detail_vision_mod() <= 4;
+    const bool coarse = who.max_quality( qual_BUTCHER, PICKUP_RANGE ) != INT_MIN;
+    const bool fine = who.max_quality( qual_CUT_FINE, PICKUP_RANGE ) >= 1;
+    constexpr int count = static_cast<int>( butcher_type::NUM_TYPES );
+    std::array<time_duration, count> costs;
+    time_duration limit = calendar::INDEFINITELY_LONG * 1_seconds;
+    int options = 0;
+    const auto &inv = who.crafting_inventory();
+    for( int i = 0; i < count; ++i ) {
+        const auto method = static_cast<butcher_type>( i );
+        const auto req = harvest.get_butchery_requirements().get_fastest_requirements(
+                             inv, type.size, method );
+        costs[i] = time_duration::from_moves( butcher_time_to_cut( who, corpse, method ) * req.first );
+        if( butcher_get_progress( corpse, method ) > 0 ) {
+            limit = std::min( limit, costs[i] );
+        }
+        if( !( method == butcher_type::DISSECT ? fine : coarse ) ||
+            ( !light && method != butcher_type::DISMEMBER ) ||
+            ( method == butcher_type::FIELD_DRESS && ( !organs || dressed || !whole ) ) ||
+            ( method == butcher_type::BLEED && ( !whole || dressed || corpse.has_flag( flag_BLED ) ||
+                type.bleed_rate <= 0 || !harvest.has_entry_type( harvest_drop_blood ) ) ) ||
+            ( method == butcher_type::SKIN && ( corpse.has_flag( flag_SKINNED ) ||
+                !harvest.has_entry_type( harvest_drop_skin ) ) ) ||
+            ( method == butcher_type::QUARTER && ( !whole || type.size == creature_size::tiny ||
+                ( organs && !dressed ) ) ) ||
+            ( method == butcher_type::DISSECT && ( !whole || corpse.has_flag( flag_FIELD_DRESS_FAILED ) ) ) ||
+            !req.second.is_valid() || !req.second->can_make_with_inventory( inv, is_crafting_component ) ) {
+            continue;
+        }
+        options |= 1 << i;
+    }
+    for( int i = 0; i < count; ++i ) {
+        if( costs[i] > limit && i != static_cast<int>( butcher_type::DISMEMBER ) ) {
+            options &= ~( 1 << i );
+        }
+    }
+    return options;
 }
 
 // Butchery sub-menu and time calculation

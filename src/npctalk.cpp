@@ -11,6 +11,7 @@
 #include <memory>
 #include <numeric>
 #include <optional>
+#include <limits>
 #include <ostream>
 #include <set>
 #include <string>
@@ -50,8 +51,13 @@
 #include "dialogue_win.h"
 #if defined(TILES) && defined(ENABLE_FP3D)
 #include "fp3d_compositor.h"
+#include "fp3d_admission.h"
 #include "fp3d_dialogue.h"
+#include "fp3d_npc_dialogue.h"
 #include "fp3d_modern_ui.h"
+#include "fp3d_multiplayer.h"
+#include "fp3d_ui_language.h"
+#include "realtime_cooperation.h"
 #endif
 #include "effect_on_condition.h"
 #include "enum_conversions.h"
@@ -98,17 +104,24 @@
 #include "memory_fast.h"
 #include "messages.h"
 #include "mission.h"
+#include "mission_player.h"
 #include "mongroup.h"
 #include "monster.h"
 #include "mtype.h"
 #include "mutation.h"
 #include "npc.h"
+#include "npc_speech.h"
 #include "npc_orders.h"
+#if defined(TILES) && defined(ENABLE_FP3D)
+#include "fp3d_peer_dialogue.h"
+#endif
+#include "realtime_regions.h"
 #include "npc_class.h"
 #include "npc_opinion.h"
 #include "npctalk.h"
 #include "npctalk_rules.h"
 #include "npctrade.h"
+#include "realtime_modal_input.h"
 #include "output.h"
 #include "overmap_ui.h"
 #include "overmapbuffer.h"
@@ -468,7 +481,7 @@ struct item_search_data {
 
 static int topic_category( const talk_topic &the_topic );
 
-static const talk_topic &special_talk( const std::string &action );
+const talk_topic &special_talk( const std::string &action );
 
 static bool friendly_teacher( const Character &student, const Character &teacher )
 {
@@ -788,11 +801,17 @@ std::vector<int> npcs_select_menu( const std::vector<Character *> &npc_list,
         nmenu.addentry( npc_count + 1, true, 'f', _( "Finish selection" ) );
         nmenu.selected = nmenu.fselected = last_index;
         nmenu.query();
-        if( nmenu.ret < 0 ) {
+        const bool live = get_creature_tracker().continuous_projection();
+        if( nmenu.ret < 0 || ( live && realtime::modal_input_interrupted() ) ) {
             return std::vector<int>();
         } else if( nmenu.ret == npc_count ) {
             picked.resize( npc_count );
             std::iota( picked.begin(), picked.end(), 0 );
+            if( live && exclude_func ) {
+                picked.erase( std::remove_if( picked.begin(), picked.end(), [&]( int i ) {
+                    return exclude_func( npc_list[i] );
+                } ), picked.end() );
+            }
             last_index = nmenu.fselected;
             continue;
         } else if( nmenu.ret > npc_count ) {
@@ -1031,12 +1050,151 @@ static void tell_magic_veh_stop_following()
     }
 }
 
+// Owned by the game thread. Nested topics for the same player keep the outer claim.
+static std::map<const npc *, const avatar *> conversations;
+
+static bool ongoing_service( const npc &speaker )
+{
+    if( !get_creature_tracker().continuous_projection() ) {
+        return false;
+    }
+    const auto customer = [&]( const avatar &person ) {
+        const auto &job = person.activity;
+        return ( job.id() == ACT_SOCIALIZE || job.id() == ACT_WAIT_NPC ||
+                 job.id().str() == "ACT_MEASURE" || job.id().str() == "ACT_GENERIC_EOC" ) &&
+               job.index == speaker.getID().get_value() && !person.is_dead_state();
+    };
+    if( customer( get_avatar() ) ) {
+        return true;
+    }
+    for( const auto &entry : realtime::online_guests() ) {
+        if( customer( *entry.second ) ) {
+            return true;
+        }
+    }
+    return false;
+}
+
+npc_orders::conversation::conversation( const npc *speaker, const avatar &player )
+{
+    if( speaker && get_creature_tracker().continuous_projection() ) {
+        if( ongoing_service( *speaker ) ) {
+            allowed = false;
+            return;
+        }
+        const auto claim = conversations.emplace( speaker, &player );
+        if( claim.second ) {
+            held = speaker;
+        } else {
+            allowed = claim.first->second == &player;
+        }
+    }
+}
+
+npc_orders::conversation::~conversation()
+{
+    if( held ) {
+        conversations.erase( held );
+    }
+}
+
+bool npc_orders::speaking( const npc &person )
+{
+    return conversations.count( &person ) != 0 || ongoing_service( person );
+}
+
+static std::string opinion_key( const avatar &you )
+{
+    return "mp_opinion_" + std::to_string( you.getID().get_value() );
+}
+
+std::string npc_orders::warehouse_receipt( int speaker )
+{
+    return "mp_exodii_warehouse_" + std::to_string( speaker );
+}
+
+void npc_orders::finish_warehouse_directions( avatar &customer, int speaker )
+{
+    const auto key = warehouse_receipt( speaker );
+    if( customer.is_dead_state() || customer.get_value( key ).str() != "reported" ) {
+        return;
+    }
+    if( const npc *person = g->find_npc( character_id( speaker ) ) ) {
+        if( auto *group = person->get_faction() ) {
+            group->trusts_u += 4;
+            customer.set_value( key, "pay" );
+        }
+    }
+}
+
+npc_opinion npc_orders::opinion_for( const npc &person, const avatar &you )
+{
+    if( &you == &get_avatar() ) {
+        return person.op_of_u;
+    }
+    const auto *saved = person.maybe_get_value( opinion_key( you ) );
+    if( !saved || !saved->is_array() || saved->array().size() != 6 ) {
+        return first_impression( person, you );
+    }
+    npc_opinion result;
+    size_t index = 0;
+    for( int *field : { &result.trust, &result.fear, &result.value, &result.anger,
+                        &result.owed, &result.sold } ) {
+        const diag_value &value = saved->array()[index++];
+        if( !value.is_dbl() || !( value.dbl() >= std::numeric_limits<int>::min() &&
+                                  value.dbl() <= std::numeric_limits<int>::max() ) ) {
+            return first_impression( person, you );
+        }
+        *field = static_cast<int>( value.dbl() );
+    }
+    return result;
+}
+
+void npc_orders::remember_opinion( npc &person, const avatar &you, const npc_opinion &opinion )
+{
+    if( &you == &get_avatar() ) {
+        person.op_of_u = opinion;
+    } else if( you.getID().is_valid() ) {
+        // Character variables follow the NPC across map unloads and saves.
+        diag_array values;
+        for( int field : { opinion.trust, opinion.fear, opinion.value, opinion.anger,
+                           opinion.owed, opinion.sold } ) {
+            values.emplace_back( field );
+        }
+        person.set_value( opinion_key( you ), diag_value( std::move( values ) ) );
+    }
+}
+
+avatar *npc_orders::leader( const npc &person )
+{
+    if( person.is_following() ) {
+        if( const auto *saved = person.maybe_get_value( "mp_follow_player" ) ) {
+            const double id = saved->dbl();
+            for( const auto &entry : realtime::online_guests() ) {
+                if( entry.first == id && !entry.second->is_dead_state() ) {
+                    return entry.second;
+                }
+            }
+            return nullptr;
+        }
+    }
+    return &get_avatar();
+}
+
 static bool follower_order_candidate( const npc &person, const Character &you, int volume,
                                       npc_orders::kind order )
 {
+    if( npc_orders::speaking( person ) || ( !realtime::online_guests().empty() &&
+            ( person.assigned_camp || person.has_companion_mission() ) ) ) {
+        return false;
+    }
     switch( order ) {
-        case npc_orders::kind::guard:
-            return person.is_player_ally() && person.is_following() && person.can_hear( you.pos_bub(), volume );
+        case npc_orders::kind::guard: {
+            const avatar *leader = npc_orders::leader( person );
+            return person.is_player_ally() && person.is_following() &&
+                   ( leader ? leader == &you : &you == &get_avatar() ) &&
+                   person.can_hear( you.pos_bub(), volume );
+        }
         case npc_orders::kind::follow:
             return person.mission == NPC_MISSION_GUARD_ALLY &&
                    person.companion_mission_role_id != "FACTION_CAMP" && person.can_hear( you.pos_bub(), volume );
@@ -1072,21 +1230,48 @@ bool npc_orders::can_issue( const avatar &you, const npc &person, kind order )
            follower_order_candidate( person, you, you.get_shout_volume(), order );
 }
 
+static void apply_follower_order( avatar &you, npc &person, npc_orders::kind order )
+{
+    if( &you != &get_avatar() && !person.maybe_get_value( opinion_key( you ) ) ) {
+        npc_orders::remember_opinion( person, you, npc_orders::first_impression( person, you ) );
+    }
+    if( order == npc_orders::kind::guard ) {
+        talk_function::assign_guard( person );
+    } else {
+        talk_function::stop_guard( person );
+        if( person.is_following() && realtime::remote_passenger( you.getID() ) == &you ) {
+            person.set_value( "mp_follow_player", static_cast<double>( you.getID().get_value() ) );
+        }
+    }
+}
+
 bool npc_orders::issue( avatar &you, npc &person, kind order )
 {
     if( !can_issue( you, person, order ) ) {
         return false;
     }
-    std::string yell;
-    if( order == kind::guard ) {
-        talk_function::assign_guard( person );
-        yell = string_format( _( "Guard here, %s!" ), person.get_name() );
-    } else {
-        talk_function::stop_guard( person );
-        yell = string_format( _( "Follow me, %s!" ), person.get_name() );
-    }
+    apply_follower_order( you, person, order );
+    const std::string yell = string_format( order == kind::guard ? _( "Guard here, %s!" ) :
+                                           _( "Follow me, %s!" ), person.get_name() );
     finish_chat( you, yell, {}, {}, true );
     return true;
+}
+
+int npc_orders::issue_squad( avatar &you, const std::vector<npc *> &companions, kind order )
+{
+    int count = 0;
+    for( npc *person : companions ) {
+        if( !person || !can_issue( you, *person, order ) ) {
+            continue;
+        }
+        apply_follower_order( you, *person, order );
+        ++count;
+    }
+    if( count > 0 ) {
+        finish_chat( you, order == kind::guard ? _( "Everyone guard here!" ) :
+                     _( "Everyone follow me!" ), {}, {}, true );
+    }
+    return count;
 }
 
 void game::chat()
@@ -1108,6 +1293,13 @@ void game::chat()
     const std::vector<npc *> followers = get_npcs_if( [&]( const npc & guy ) {
         return follower_order_candidate( guy, u, volume, npc_orders::kind::guard );
     } );
+    // The world keeps running throughout the seminar topic and roster menus.
+    std::vector<shared_ptr_fast<npc>> keep_followers;
+    if( get_creature_tracker().continuous_projection() ) {
+        for( npc *person : followers ) {
+            keep_followers.push_back( shared_from( *person ) );
+        }
+    }
     const int follower_count = followers.size();
     const std::vector<npc *> guards = get_npcs_if( [&]( const npc & guy ) {
         return follower_order_candidate( guy, u, volume, npc_orders::kind::follow );
@@ -1331,7 +1523,7 @@ void game::chat()
             d.style = id_type == 1 ? ma : matype_id();
             d.prof = id_type == 2 ? pr : proficiency_id();
             d.spell = id_type == 3 ? sp : spell_id();
-            talk_function::start_training_gen( player_character, to_train, d );
+            talk_function::start_training_gen( player_character, to_train, d, true );
             break;
         }
         case NPC_CHAT_GUARD: {
@@ -1643,7 +1835,8 @@ void avatar::talk_to( std::unique_ptr<talker> talk_with, bool radio_contact,
 {
     const bool has_mind_control = has_trait( trait_DEBUG_MIND_CONTROL );
     const bool force_topic = !debug_topic.empty();
-    if( !talk_with->will_talk_to_u( *this, has_mind_control || force_topic ) ) {
+    const npc_orders::conversation claim( talk_with->get_npc(), *this );
+    if( !claim.accepted() || !talk_with->will_talk_to_u( *this, has_mind_control || force_topic ) ) {
         return;
     }
     dialogue d( get_talker_for( *this ), std::move( talk_with ), {} );
@@ -1672,6 +1865,10 @@ void avatar::talk_to( std::unique_ptr<talker> talk_with, bool radio_contact,
     do {
         d.actor( true )->update_missions( d.missions_assigned );
         const talk_topic next = d.opt( d_win, d.topic_stack.back() );
+        if( realtime::modal_input_interrupted() ) {
+            // A departed or incapacitated speaker cannot deliver a farewell.
+            return;
+        }
         if( next.id == "TALK_NONE" ) {
             int cat = topic_category( d.topic_stack.back() );
             do {
@@ -1682,7 +1879,12 @@ void avatar::talk_to( std::unique_ptr<talker> talk_with, bool radio_contact,
             npc *npc_actor = d.actor( true )->get_npc();
             if( npc_actor ) {
                 if( npc_actor->myclass->bye_message_override.empty() ) {
-                    d.actor( true )->say( npc_actor->chat_snippets().snip_bye.translated() );
+#if defined(_WIN32) && defined(TILES) && defined(ENABLE_FP3D)
+                    if( fp3d_npc_dialogue::keep_vanilla_chatter() )
+#endif
+                    {
+                        d.actor( true )->say( npc_actor->chat_snippets().snip_bye.translated() );
+                    }
                 } else {
                     d.actor( true )->say( npc_actor->myclass->bye_message_override.translated() );
                 }
@@ -1696,7 +1898,8 @@ void avatar::talk_to( std::unique_ptr<talker> talk_with, bool radio_contact,
     if( activity.id() == ACT_AIM && !has_weapon() ) {
         cancel_activity();
         // don't query certain activities that are started from dialogue
-    } else if( activity.id() == ACT_TRAIN || activity.id() == ACT_WAIT_NPC ||
+    } else if( activity.id() == ACT_TRAIN || activity.realtime_lesson() ||
+               activity.id() == ACT_WAIT_NPC ||
                activity.id() == ACT_SOCIALIZE || activity.index == d.actor( true )->getID().get_value() ) {
         return;
     }
@@ -1759,7 +1962,8 @@ std::string dialogue::dynamic_line( const talk_topic &the_topic )
                    _( "&Thou art but a lowley churl wyth litel understonding of this newe langage, yet %s can understand you and seems willing to trade!" ),
                    actor( true )->disp_name() );
     }
-    avatar &player_character = get_avatar();
+    Character *alpha = actor( false )->get_character();
+    Character &player_character = alpha ? *alpha : get_player_character();
     if( topic == "TALK_SEDATED" ) {
         return string_format( _( "%1$s is sedated and can't be moved or woken up until the "
                                  "medication or sedation wears off.\nYou estimate it will wear "
@@ -2002,7 +2206,8 @@ void dialogue::gen_responses( const talk_topic &the_topic )
         }
     }
 
-    Character &player_character = get_player_character();
+    Character *alpha = actor( false )->get_character();
+    Character &player_character = alpha ? *alpha : get_player_character();
     if( the_topic.id == "TALK_MISSION_LIST" ) {
         if( actor( true )->available_missions().size() == 1 ) {
             add_response( _( "Tell me about it." ), "TALK_MISSION_OFFER",
@@ -2664,11 +2869,13 @@ void dialogue::add_gen_response( const talk_response &resp, bool insert_front,
 {
     if( insert_front ) {
         responses.insert( responses.begin(), resp );
+        response_condition_exists.insert( response_condition_exists.begin(), condition_exists );
+        response_condition_eval.insert( response_condition_eval.begin(), condition_result );
     } else {
         responses.push_back( resp );
+        response_condition_exists.emplace_back( condition_exists );
+        response_condition_eval.emplace_back( condition_result );
     }
-    response_condition_exists.emplace_back( condition_exists );
-    response_condition_eval.emplace_back( condition_result );
 }
 
 void dialogue::add_topic( const std::string &topic_id )
@@ -2891,6 +3098,22 @@ talk_data talk_response::create_option_line( dialogue &d, const input_event &hot
     talk_data results;
     results.color = color;
     results.hotkey_desc = right_justify( hotkey.short_description(), 2 );
+#if defined(TILES) && defined(ENABLE_FP3D)
+    // Room services run on the same clock as the HUD. Keep the original
+    // translated reply and its control prefix intact for the dialogue history.
+    if( trial.type == TALK_TRIAL_NONE && !ignore_conditionals &&
+        ( fp3d_multiplayer::session_phase() == fp3d_multiplayer::phase::hosting ||
+          &scoped_mission_player::get() != &get_avatar() ) ) {
+        const time_duration duration = success.service_duration();
+        if( duration > 0_seconds ) {
+            const auto nominal = std::chrono::seconds( to_seconds<int>( duration ) );
+            const auto real = realtime::work_pace{}.remaining( 0, nominal, 1 );
+            const int seconds = std::chrono::ceil<std::chrono::seconds>( real ).count();
+            ftext = string_format( fp3d_ui::text( "[%d real seconds] %s", "[现实 %d 秒] %s" ),
+                                   seconds, ftext );
+        }
+    }
+#endif
     results.text = ftext;
     return results;
 }
@@ -2940,6 +3163,31 @@ const talk_topic &special_talk( const std::string &action )
     static const talk_topic no_topic = talk_topic( "TALK_NONE" );
     return no_topic;
 }
+
+#if defined(TILES) && defined(ENABLE_FP3D)
+bool fp3d_multiplayer::peer_topic_supported( const std::string &id )
+{
+    const auto found = json_talk_topics.find( id );
+    // Native speaker effects can launch a host-only modal. Never run these
+    // while pumping a guest request.
+    if( found == json_talk_topics.end() ) {
+        return true;
+    }
+    const auto effects = found->second.get_speaker_effects();
+    return std::all_of( effects.begin(), effects.end(), [&]( const json_dynamic_line_effect &entry ) {
+        return entry.peer_greeting( id );
+    } );
+}
+
+void fp3d_multiplayer::pop_peer_topic( dialogue &d )
+{
+    const int category = topic_category( d.topic_stack.back() );
+    do {
+        d.topic_stack.pop_back();
+    } while( !d.topic_stack.empty() && category != -1 &&
+             topic_category( d.topic_stack.back() ) == category );
+}
+#endif
 
 talk_topic dialogue::opt( dialogue_window &d_win, const talk_topic &topic )
 {
@@ -3010,6 +3258,9 @@ talk_topic dialogue::opt( dialogue_window &d_win, const talk_topic &topic )
     std::vector<input_event> response_hotkeys;
 #if defined(TILES) && defined(ENABLE_FP3D)
     std::unique_ptr<fp3d_dialogue::window> modern;
+#if defined(_WIN32)
+    std::optional<fp3d_npc_dialogue::exchange> free_exchange;
+#endif
     const auto update_modern_responses = [&]() {
         if( modern ) {
             std::vector<bool> enabled;
@@ -3050,6 +3301,11 @@ talk_topic dialogue::opt( dialogue_window &d_win, const talk_topic &topic )
         modern = std::make_unique<fp3d_dialogue::window>( *actor( true )->get_npc(),
                  d_win.history_text(), d_win.sel_response, get_best_quit_response() <
                  static_cast<int>( responses.size() ), fp3d_modern_ui::scale_percent(), !by_radio );
+#if defined(_WIN32)
+        if( !by_radio && fp3d_npc_dialogue::player_enabled() ) {
+            modern->enable_free_dialogue();
+        }
+#endif
         update_modern_responses();
     }
 #endif
@@ -3076,10 +3332,45 @@ talk_topic dialogue::opt( dialogue_window &d_win, const talk_topic &topic )
 #else
             action = ctxt.handle_input();
 #endif
+            if( realtime::modal_input_interrupted() ) {
+                return talk_topic( "TALK_DONE" );
+            }
             evt = ctxt.get_raw_input();
 #if defined(TILES) && defined(ENABLE_FP3D)
             if( modern ) {
                 modern->handle_action( action );
+#if defined(_WIN32)
+                npc *speaker = actor( true )->get_npc();
+                if( action == "AI_FREE_DIALOGUE" && speaker ) {
+                    free_exchange = fp3d_npc_dialogue::ask( *speaker, modern->free_input() );
+                    if( free_exchange ) {
+                        modern->free_dialogue_pending();
+                    } else {
+                        modern->free_dialogue_result( false );
+                    }
+                    action = "NONE";
+                }
+                if( free_exchange && speaker && action == "NONE" ) {
+                    const auto reply = fp3d_npc_dialogue::poll( *free_exchange, *this, *speaker );
+                    if( reply ) {
+                        modern->free_dialogue_result( !reply->text.empty() );
+                        if( !reply->text.empty() ) {
+                            d_win.add_history_separator();
+                            d_win.add_to_history( free_exchange->input, _( "You" ), c_light_blue );
+                            d_win.add_to_history( reply->text, speaker->disp_name(), speaker->basic_symbol_color() );
+                            modern->set_history( d_win.history_text() );
+                            fp3d_compositor::player_dialogue_replied();
+                            if( reply->hostile ) {
+                                return talk_topic( "TALK_DONE" );
+                            }
+                            gen_responses( topic );
+                            generate_response_lines();
+                            response_ind = response_hotkeys.size();
+                        }
+                        free_exchange.reset();
+                    }
+                }
+#endif
             } else
 #endif
             d_win.handle_scrolling( action, ctxt );
@@ -3155,12 +3446,18 @@ talk_topic dialogue::opt( dialogue_window &d_win, const talk_topic &topic )
                 while( !( answer = modern->take_confirmation() ) ) {
                     ui_manager::redraw();
                     ctxt.handle_input( 20 );
+                    if( realtime::modal_input_interrupted() ) {
+                        return talk_topic( "TALK_DONE" );
+                    }
                 }
                 okay = *answer;
             } else
 #endif
             {
                 okay = query_yn( warning );
+                if( realtime::modal_input_interrupted() ) {
+                    return talk_topic( "TALK_DONE" );
+                }
             }
         }
     } while( !okay );
@@ -3186,6 +3483,9 @@ talk_topic dialogue::opt( dialogue_window &d_win, const talk_topic &topic )
     const bool success = chosen.trial.roll( *this );
     talk_effect_t const &effects = success ? chosen.success : chosen.failure;
     talk_topic ret_topic =  effects.apply( *this );
+    if( realtime::modal_input_interrupted() ) {
+        return talk_topic( "TALK_DONE" );
+    }
     talk_effect_t::update_missions( *this );
     return ret_topic;
 }
@@ -3825,7 +4125,8 @@ void receive_item( const itype_id &item_id, int count, const itype_id &container
                 }
             }
         }
-        if( add_talker && !suppress_message && d.has_beta && !d.actor( true )->disp_name().empty() ) {
+        if( add_talker && !suppress_message && d.has_beta && !d.actor( true )->disp_name().empty() &&
+            &scoped_mission_player::get() == &get_avatar() ) {
             if( count == 1 ) {
                 //~ %1%s is the NPC name, %2$s is an item
                 popup( _( "%1$s gives you a %2$s." ), d.actor( true )->disp_name(), new_item.tname() );
@@ -4031,7 +4332,11 @@ talk_effect_fun_t::func f_u_sell_item( const JsonObject &jo, std::string_view me
             run_eoc_vector( false_eocs, d );
             return;
         }
-        if( current_count == 1 ) {
+        if( &scoped_mission_player::get() != &get_avatar() ) {
+            // A remote customer has no local modal input on the host.
+            d.actor( false )->get_character()->add_msg_if_player( m_info, _( "You give %1$s %2$d %3$s." ),
+                    d.actor( true )->disp_name(), current_count, item::nname( current_item_name, current_count ) );
+        } else if( current_count == 1 ) {
             //~ %1%s is the NPC name, %2$s is an item
             popup( _( "You give %1$s a %2$s." ), d.actor( true )->disp_name(),
                    item::nname( current_item_name ) );
@@ -4075,6 +4380,19 @@ talk_effect_fun_t::func f_consume_item( const JsonObject &jo, std::string_view m
             } else if( p.has_amount( item_name, current_count ) ) {
                 if( current_charges > 0 && p.has_charges( item_name, current_charges, true ) ) {
                     p.use_charges( item_name, current_charges, true );
+                }
+                // This inventory EOC already chose the exact device. Consuming
+                // another by type can invalidate a later iteration of the batch.
+                if( !is_npc && current_count == 1 && !current_charges && d.has_actor( true ) &&
+                    item_name.str() == "smart_phone_locked" ) {
+                    auto *owner = p.get_character();
+                    auto *target = d.actor( true )->get_item();
+                    if( owner && owner->activity.id().str() == "ACT_PHONE_RECOVERY_BASIC" &&
+                        owner->activity.get_str_value( 0 ) == "peer_recovery" && target && *target &&
+                        ( **target ).typeId() == item_name && target->held_by( *owner ) ) {
+                        target->remove_item();
+                        return;
+                    }
                 }
                 p.use_amount( item_name, current_count );
             } else {
@@ -5541,6 +5859,18 @@ talk_effect_fun_t::func f_message( const JsonObject &jo, std::string_view member
                 return;
             }
         }
+#if defined(_WIN32) && defined(TILES) && defined(ENABLE_FP3D)
+        // Informational EOCs must not stop a running multiplayer world.
+        // Keep actual interrupt choices on the original path.
+        if( !popup_w_interrupt_query_msg &&
+            fp3d_multiplayer::admission_server::notify_event(
+                global ? nullptr : target->as_avatar(), translated_message ) ) {
+            if( global || target == &get_player_character() ) {
+                target->add_msg_if_player( type, translated_message );
+            }
+            return;
+        }
+#endif
         if( popup_msg ) {
             popup( translated_message, popup_flag );
             g->cancel_activity_or_ignore_query( distraction_type::eoc, "" );
@@ -6028,7 +6358,7 @@ talk_effect_fun_t::func f_assign_mission( const JsonObject &jo, std::string_view
     str_or_var mission_name = get_str_or_var( jo.get_member( member ), member, true );
     dbl_or_var deadline = get_dbl_or_var( jo, "deadline", false );
     return [mission_name, deadline]( dialogue & d ) {
-        avatar &player_character = get_avatar();
+        avatar &player_character = scoped_mission_player::get();
 
         const mission_type_id &mission_type = mission_type_id( mission_name.evaluate( d ) );
         mission *new_mission = mission::reserve_new( mission_type, character_id() );
@@ -6054,7 +6384,7 @@ talk_effect_fun_t::func f_finish_mission( const JsonObject &jo, std::string_view
         success = jo.get_bool( "success" );
     }
     return [mission_name, success, step]( dialogue const & d ) {
-        avatar &player_character = get_avatar();
+        avatar &player_character = scoped_mission_player::get();
         const mission_type_id &mission_type = mission_type_id( mission_name.evaluate( d ) );
         std::vector<mission *> missions = player_character.get_active_missions();
 
@@ -6078,7 +6408,7 @@ talk_effect_fun_t::func f_remove_active_mission( const JsonObject &jo,
 {
     str_or_var mission_name = get_str_or_var( jo.get_member( member ), member, true );
     return [mission_name]( dialogue const & d ) {
-        avatar &player_character = get_avatar();
+        avatar &player_character = scoped_mission_player::get();
         const mission_type_id &mission_type = mission_type_id( mission_name.evaluate( d ) );
         std::vector<mission *> missions = player_character.get_active_missions();
         for( mission *mission : missions ) {
@@ -6318,9 +6648,15 @@ talk_effect_fun_t::func f_make_sound( const JsonObject &jo, std::string_view mem
         } else {
             translated_message = message.evaluate( d );
         }
-        sounds::sound( reality_bubble().get_bub( target_pos ), volume.evaluate( d ), type,
-                       translated_message,
-                       ambient );
+        const npc *speaker = !target_var && is_npc ? d.actor( true )->get_npc() : nullptr;
+        if( speaker && ( type == sounds::sound_t::speech || type == sounds::sound_t::alert ||
+                          type == sounds::sound_t::order ) ) {
+            npc_speech::emit( *speaker, volume.evaluate( d ), type, translated_message,
+                              translated_message, nullptr, ambient );
+        } else {
+            sounds::sound( reality_bubble().get_bub( target_pos ), volume.evaluate( d ), type,
+                           translated_message, ambient );
+        }
     };
 }
 
@@ -8054,6 +8390,7 @@ void talk_effect_t::set_effect( const talk_effect_fun_t &fun )
 
 void talk_effect_t::set_effect( talkfunction_ptr ptr )
 {
+    native_action = ptr;
     talk_effect_fun_t npctalk_setter( ptr );
     dialogue_consequence response;
     if( ptr == &talk_function::hostile ) {
@@ -8068,14 +8405,59 @@ void talk_effect_t::set_effect( talkfunction_ptr ptr )
     set_effect_consequence( npctalk_setter, response );
 }
 
+#if defined(TILES) && defined(ENABLE_FP3D)
+static bool room_haircut_reward( const talk_effect_t &effect )
+{
+    return effect.barber_service() == talk_effect_t::barber_kind::reward_hair &&
+           ( fp3d_multiplayer::session_phase() == fp3d_multiplayer::phase::hosting ||
+             &scoped_mission_player::get() != &get_avatar() );
+}
+
+// Vanessa stores the debt on the NPC. Match it to the actual customer both
+// when listing responses and when committing a possibly delayed selection.
+static bool owns_haircut_reward( dialogue &d )
+{
+    avatar &customer = scoped_mission_player::get();
+    if( !d.has_beta || !d.has_alpha || d.actor( false )->get_character() != &customer ||
+        customer.activity || customer.get_value( "mission_flag_Vanessa_Mission1" ).str() != "yes" ) {
+        return false;
+    }
+    const npc *barber = d.actor( true )->get_npc();
+    if( !barber || barber->activity || barber->has_effect( efftype_id( "currently_busy" ) ) ||
+        barber->get_value( "mission_services_owed_haircut_1" ).str() != "yes" ) {
+        return false;
+    }
+    const mission_type_id job( "MISSION_REFUGEE_Vanessa_1" );
+    for( const mission *m : customer.get_completed_missions() ) {
+        if( m && m->mission_id() == job && m->get_assigned_player_id() == customer.getID() &&
+            m->get_npc_id() == barber->getID() ) {
+            return true;
+        }
+    }
+    return false;
+}
+#endif
+
 talk_topic talk_effect_t::apply( dialogue &d ) const
 {
+#if defined(TILES) && defined(ENABLE_FP3D)
+    const bool reward = room_haircut_reward( *this );
+    if( reward && !owns_haircut_reward( d ) ) {
+        return talk_topic( "TALK_DONE" );
+    }
+#endif
     if( d.has_beta ) {
         // Need to get a reference to the mission before effects are applied, because effects can remove the mission
         const mission *miss = d.actor( true )->selected_mission();
         for( const talk_effect_fun_t &effect : effects ) {
             effect( d );
         }
+#if defined(TILES) && defined(ENABLE_FP3D)
+        if( reward ) {
+            // The free JSON branch consumes the debt but omits the timed service.
+            talk_function::buy_haircut( *d.actor( true )->get_npc() );
+        }
+#endif
         d.actor( true )->add_opinion( opinion );
         if( miss && ( mission_opinion.trust || mission_opinion.fear ||
                       mission_opinion.value || mission_opinion.anger ) ) {
@@ -8462,6 +8844,370 @@ void talk_effect_t::parse_string_effect( const std::string &effect_id, const Jso
     jo.throw_error_at( effect_id, "unknown effect string" );
 }
 
+namespace
+{
+// Inspect the complete action list at load time. Recognizing a topic name
+// alone would also authorize unrelated effects supplied by a mod.
+using artisan_step = talk_effect_t::artisan_step;
+
+bool exact_text( const JsonObject &obj, const char *key, const char *value )
+{
+    return obj.has_string( key ) && obj.get_string( key ) == value;
+}
+
+bool artisan_delivery( const JsonObject &table, int tier )
+{
+    const bool grade = tier < 0;
+    static constexpr const char *suits[][4] = {
+        { "hc_chainmail_suit", "armor_hc_lightplate", "armor_hc_plate", "armor_hc_heavyplate" },
+        { "qt_chainmail_suit", "armor_qt_lightplate", "armor_qt_plate", "armor_qt_heavyplate" },
+        { "armor_nomad_chainmail", "armor_nomad_lightplate", "armor_nomad_plate", "armor_nomad_heavyplate" }
+    };
+    if( table.size() != 2 || !table.has_object( "switch" ) || !table.has_array( "cases" ) ) {
+        return false;
+    }
+    const auto which = table.get_object( "switch" );
+    const auto rows = table.get_array( "cases" );
+    if( which.size() != 1 || !exact_text( which, "u_val", grade ? "number_artisans_blacksmith_wait" :
+                                        "number_artisans_blacksmith_thickness" ) ||
+        rows.size() != ( grade ? 3 : 4 ) ) {
+        return false;
+    }
+    static constexpr double thickness[] = { 1.2, 2, 4, 6 };
+    for( size_t i = 0; i < rows.size(); ++i ) {
+        if( !rows[i].test_object() ) {
+            return false;
+        }
+        const auto row = rows.get_object( i );
+        if( row.size() != 2 || !( row.has_int( "case" ) || row.has_float( "case" ) ) || !row.has_object( "effect" ) ||
+            std::abs( row.get_float( "case" ) - ( grade ? 3.0 + i : thickness[i] ) ) > 0.00001 ) {
+            return false;
+        }
+        const auto action = row.get_object( "effect" );
+        action.allow_omitted_members();
+        if( grade ? !artisan_delivery( action, static_cast<int>( i ) ) :
+            action.size() != 1 || !exact_text( action, "u_spawn_item", suits[tier][i] ) ) {
+            return false;
+        }
+    }
+    return true;
+}
+
+using exodii_step = talk_effect_t::exodii_step;
+
+bool exact_math( const JsonObject &obj, std::initializer_list<const char *> args )
+{
+    if( obj.size() != 1 || !obj.has_array( "math" ) ) {
+        return false;
+    }
+    const auto parts = obj.get_array( "math" );
+    size_t i = 0;
+    if( parts.size() != args.size() ) {
+        return false;
+    }
+    for( const char *arg : args ) {
+        if( !parts[i].test_string() || parts.get_string( i ) != arg ) {
+            return false;
+        }
+        ++i;
+    }
+    return true;
+}
+
+exodii_step exodii_action( const JsonObject &action )
+{
+    if( action.size() == 1 && exact_text( action, "assign_mission", "EXODII_MISSION_WAREHOUSE" ) ) {
+        return exodii_step::warehouse;
+    }
+    if( action.size() == 1 && exact_text( action, "assign_mission", "RUBIK_ANUS_FETICK" ) ) {
+        return exodii_step::request;
+    }
+    if( exact_math( action, { "u_timer_first_meeting_u_met_Rubik = time('now')" } ) ) {
+        return exodii_step::first_meeting;
+    }
+    if( action.size() == 2 && exact_text( action, "mapgen_update", "tier1_CBM_shop_update" ) &&
+        exact_text( action, "om_terrain", "exodii_base_x0y2z1" ) ) {
+        return exodii_step::shop;
+    }
+    if( action.size() == 2 && exact_text( action, "value", "yes" ) ) {
+        for( const char *flag : { "general_meeting_u_met_Rubik", "dialogue_started_rubik_intro",
+                                 "dialogue_midpoint_rubik_intro", "dialogue_completed_rubik_intro",
+                                 "knowledge_exodii_transdimensional_u_knows_exodiilore",
+                                 "knowledge_exodization_u_knows_exodiilore",
+                                 "knowledge_rubik_is_cyborg_u_knows_exodiilore" } ) {
+            if( exact_text( action, "u_add_var", flag ) ) {
+                return exodii_step::lore;
+            }
+        }
+    }
+    return exodii_step::none;
+}
+
+exodii_step exodii_chain( const JsonArray &entries )
+{
+    if( entries.size() > 0 && entries[0].test_object() ) {
+        const auto first = entries.get_object( 0 );
+        first.allow_omitted_members();
+        if( entries.size() == 1 && first.size() == 1 && first.has_int( "u_add_faction_trust" ) ) {
+            switch( first.get_int( "u_add_faction_trust" ) ) {
+                case 5:
+                    return exodii_step::locator;
+                case 4:
+                    return exodii_step::goodwill;
+            }
+        }
+        if( entries.size() == 2 && first.size() == 1 && first.has_int( "u_spend_cash" ) &&
+            first.get_int( "u_spend_cash" ) == -150000 && entries[1].test_string() &&
+            entries.get_string( 1 ) == "start_trade" ) {
+            return exodii_step::credit;
+        }
+        if( entries.size() == 4 && first.size() == 2 && exact_text( first, "u_add_effect", "narcosis" ) &&
+            exact_text( first, "duration", "30 minutes" ) && entries[1].test_object() &&
+            entries[2].test_object() && entries[3].test_object() ) {
+            const auto sleep = entries.get_object( 1 );
+            const auto surgery = entries.get_object( 2 );
+            const auto module = entries.get_object( 3 );
+            sleep.allow_omitted_members();
+            surgery.allow_omitted_members();
+            module.allow_omitted_members();
+            if( sleep.size() == 2 && exact_text( sleep, "u_add_effect", "sleep" ) &&
+                exact_text( sleep, "duration", "30 minutes" ) && surgery.size() == 2 &&
+                exact_text( surgery, "u_assign_activity", "ACT_CBM_SURGERY" ) &&
+                exact_text( surgery, "duration", "30 minutes" ) && module.size() == 1 ) {
+                if( exact_text( module, "u_add_bionic", "bio_purifier" ) ) {
+                    return exodii_step::purifier;
+                }
+                if( exact_text( module, "u_add_bionic", "bio_blood_anal" ) ) {
+                    return exodii_step::analysis;
+                }
+                if( exact_text( module, "u_add_bionic", "bio_radscrubber" ) ) {
+                    return exodii_step::scrubber;
+                }
+            }
+        }
+    }
+    if( ( entries.size() != 2 && entries.size() != 6 ) ||
+        !entries[0].test_object() || !entries[1].test_object() ) {
+        return exodii_step::none;
+    }
+    const auto a = entries.get_object( 0 );
+    const auto b = entries.get_object( 1 );
+    a.allow_omitted_members();
+    b.allow_omitted_members();
+    if( entries.size() == 2 ) {
+        if( a.size() == 1 && exact_text( a, "u_lose_var", "mission_completed_u_found_warehouse" ) &&
+            exact_math( b, { "warehouse_was_found = 1" } ) ) {
+            return exodii_step::report;
+        }
+        if( a.size() == 2 && exact_text( a, "u_assign_activity", "ACT_GENERIC_EOC" ) &&
+            exact_text( a, "duration", "10 minutes" ) && b.size() == 1 &&
+            b.has_int( "u_add_faction_trust" ) && b.get_int( "u_add_faction_trust" ) == 4 ) {
+            return exodii_step::directions;
+        }
+        if( b.size() == 1 && b.has_int( "u_add_faction_trust" ) && b.get_int( "u_add_faction_trust" ) == 1 ) {
+            if( exact_math( a, { "n_val('sold')", "-=", "20" } ) ) {
+                return exodii_step::sold;
+            }
+            if( a.size() == 2 && ( ( exact_text( a, "u_add_effect", "u_exodii_interaction_timer_short" ) &&
+                                     exact_text( a, "duration", "30 hours" ) ) ||
+                                   ( exact_text( a, "u_add_effect", "u_exodii_interaction_timer_long" ) &&
+                                     exact_text( a, "duration", "7 days" ) ) ) ) {
+                return exodii_step::visit;
+            }
+        }
+        if( a.size() == 2 && exact_text( a, "u_sell_item", "anesthetic" ) &&
+            a.has_int( "count" ) && a.get_int( "count" ) == 1000 && b.size() == 2 &&
+            exact_text( b, "finish_mission", "RUBIK_ANUS_FETICK" ) && b.has_bool( "success" ) &&
+            b.get_bool( "success" ) ) {
+            return exodii_step::deliver;
+        }
+        return exodii_step::none;
+    }
+    const auto matches = [&]( size_t index, const char *key, const char *value ) {
+        if( !entries[index].test_object() ) {
+            return false;
+        }
+        const auto obj = entries.get_object( index );
+        obj.allow_omitted_members();
+        return obj.size() == ( index < 3 ? 2 : 1 ) && exact_text( obj, key, value ) &&
+               ( index >= 3 || exact_text( obj, "duration", "2 hours" ) );
+    };
+    return matches( 0, "u_add_effect", "narcosis" ) && matches( 1, "u_add_effect", "sleep" ) &&
+           matches( 2, "u_assign_activity", "ACT_CBM_SURGERY" ) &&
+           matches( 3, "u_add_bionic", "bio_power_storage" ) && matches( 4, "u_add_bionic", "bio_cable" ) &&
+           matches( 5, "u_add_trait", "CBM_Interface" ) ? exodii_step::install : exodii_step::none;
+}
+
+talk_effect_t::barber_kind barber_chain( const JsonArray &entries )
+{
+    using kind = talk_effect_t::barber_kind;
+    if( entries.size() == 2 && entries[0].test_object() && entries[1].test_object() ) {
+        const auto credit = entries.get_object( 0 );
+        const auto status = entries.get_object( 1 );
+        credit.allow_omitted_members();
+        status.allow_omitted_members();
+        if( credit.size() == 2 && exact_text( credit, "npc_add_var", "mission_services_owed_haircut_1" ) &&
+            exact_text( credit, "value", "no" ) && status.size() == 2 &&
+            exact_text( status, "npc_add_effect", "vanessa_haircut_in_progress" ) &&
+            status.has_int( "duration" ) && status.get_int( "duration" ) == 100 ) {
+            return kind::reward_hair;
+        }
+        return kind::none;
+    }
+    if( ( entries.size() != 1 && entries.size() != 3 ) || !entries[0].test_object() ) {
+        return kind::none;
+    }
+    const auto sale = entries.get_object( 0 );
+    sale.allow_omitted_members();
+    if( !exact_text( sale, "u_sell_item", "FMCNote" ) || !sale.has_int( "count" ) ) {
+        return kind::none;
+    }
+    const int price = sale.get_int( "count" );
+    if( price != 3 && price != 6 ) {
+        return kind::none;
+    }
+    const bool shave = price == 3;
+    const char *action = shave ? "buy_shave" : "buy_haircut";
+    if( entries.size() == 1 && sale.size() == 3 && sale.has_object( "true_eocs" ) ) {
+        const auto eoc = sale.get_object( "true_eocs" );
+        eoc.allow_omitted_members();
+        if( eoc.size() == 2 && exact_text( eoc, "id", shave ? "eoc_barber_shave" : "eoc_barber_hair" ) &&
+            eoc.has_array( "effect" ) ) {
+            const auto steps = eoc.get_array( "effect" );
+            if( steps.size() == 2 && steps[0].test_string() && steps[1].test_string() &&
+                steps.get_string( 0 ) == action &&
+                steps.get_string( 1 ) == ( shave ? "barber_beard" : "barber_hair" ) ) {
+                return shave ? kind::ranch_beard : kind::ranch_hair;
+            }
+        }
+    }
+    if( entries.size() == 3 && sale.size() == 2 && entries[1].test_string() &&
+        entries.get_string( 1 ) == action && entries[2].test_object() ) {
+        const auto status = entries.get_object( 2 );
+        status.allow_omitted_members();
+        if( status.size() == 2 && exact_text( status, "npc_add_effect", shave ?
+                                             "vanessa_shave_in_progress" : "vanessa_haircut_in_progress" ) &&
+            status.has_int( "duration" ) && status.get_int( "duration" ) == 100 ) {
+            return shave ? kind::beard : kind::hair;
+        }
+    }
+    return kind::none;
+}
+
+talk_effect_t::music_step music_chain( const JsonArray &entries )
+{
+    using step = talk_effect_t::music_step;
+    if( ( entries.size() != 2 && entries.size() != 3 ) ||
+        !entries[0].test_object() || !entries[1].test_object() ) {
+        return step::none;
+    }
+    const auto first = entries.get_object( 0 );
+    const auto second = entries.get_object( 1 );
+    first.allow_omitted_members();
+    second.allow_omitted_members();
+    if( entries.size() == 2 && first.size() == 2 &&
+        exact_text( first, "npc_add_effect", "npc_value_interaction_timer_short" ) &&
+        exact_text( first, "duration", "30 hours" ) && second.size() == 1 && second.has_array( "math" ) ) {
+        const auto args = second.get_array( "math" );
+        if( args.size() == 1 && args[0].test_string() && args.get_string( 0 ) == "n_npc_value()++" ) {
+            return step::visit;
+        }
+    }
+    if( entries.size() == 3 && first.size() == 2 && exact_text( first, "u_sell_item", "icon" ) &&
+        first.has_int( "count" ) && first.get_int( "count" ) == 1 && second.size() == 2 &&
+        exact_text( second, "u_assign_activity", "ACT_GENERIC_EOC" ) &&
+        exact_text( second, "duration", "4 minutes" ) && entries[2].test_object() ) {
+        const auto mood = entries.get_object( 2 );
+        mood.allow_omitted_members();
+        if( mood.size() == 5 && exact_text( mood, "u_add_morale", "morale_feeling_good" ) &&
+            mood.has_int( "bonus" ) && mood.get_int( "bonus" ) == 20 &&
+            mood.has_int( "max_bonus" ) && mood.get_int( "max_bonus" ) == 20 &&
+            exact_text( mood, "duration", "10 minutes" ) && exact_text( mood, "decay_start", "10 minutes" ) ) {
+            return step::play;
+        }
+    }
+    return step::none;
+}
+
+artisan_step artisan_chain( const JsonArray &entries )
+{
+    if( entries.empty() || entries.size() > 7 || !entries[0].test_object() ) {
+        return artisan_step::none;
+    }
+    const auto first = entries.get_object( 0 );
+    first.allow_omitted_members();
+    if( !first.has_array( "math" ) && !first.has_string( "u_sell_item" ) &&
+        !first.has_string( "u_add_var" ) ) {
+        return artisan_step::none;
+    }
+    std::vector<JsonObject> rows;
+    for( const auto entry : entries ) {
+        if( !entry.test_object() ) {
+            return artisan_step::none;
+        }
+        rows.push_back( entry.get_object() );
+        rows.back().allow_omitted_members();
+    }
+    const auto value = [&]( int i, const char *key, const char *text ) {
+        return rows[i].size() == 2 && exact_text( rows[i], "u_add_var", key ) &&
+               exact_text( rows[i], "value", text );
+    };
+    const auto math = [&]( int i, const char *expression ) {
+        if( rows[i].size() != 1 || !rows[i].has_array( "math" ) ) {
+            return false;
+        }
+        const auto args = rows[i].get_array( "math" );
+        return args.size() == 1 && args[0].test_string() && args.get_string( 0 ) == expression;
+    };
+    if( rows.size() == 3 && value( 0, "u_met_isolated_road_artisans", "yes" ) &&
+        value( 1, "u_met_isolated_road_cody", "yes" ) && rows[2].size() == 2 &&
+        exact_text( rows[2], "npc_add_effect", "npc_said" ) && rows[2].has_int( "duration" ) &&
+        rows[2].get_int( "duration" ) == 600 ) {
+        return artisan_step::greeting;
+    }
+    if( rows.size() == 2 &&
+        ( ( math( 0, "u_number_artisans_blacksmith_thickness = 1.2" ) &&
+            math( 1, "u_number_artisans_blacksmith_armor_cost = 350" ) ) ||
+          ( math( 0, "u_number_artisans_blacksmith_thickness = 2" ) &&
+            math( 1, "u_number_artisans_blacksmith_armor_cost = 400" ) ) ||
+          ( math( 0, "u_number_artisans_blacksmith_thickness = 4" ) &&
+            math( 1, "u_number_artisans_blacksmith_armor_cost = 500" ) ) ||
+          ( math( 0, "u_number_artisans_blacksmith_thickness = 6" ) &&
+            math( 1, "u_number_artisans_blacksmith_armor_cost = 600" ) ) ) ) {
+        return artisan_step::size;
+    }
+    if( rows.size() == 1 && ( math( 0, "u_number_artisans_blacksmith_wait = 3" ) ||
+                              math( 0, "u_number_artisans_blacksmith_wait = 4" ) ||
+                              math( 0, "u_number_artisans_blacksmith_wait = 5" ) ) ) {
+        return artisan_step::grade;
+    }
+    if( rows.size() == 5 && first.size() == 2 && exact_text( first, "u_sell_item", "FMCNote" ) &&
+        first.has_object( "count" ) &&
+        value( 1, "dialogue_artisans_u_current_project", "armor" ) &&
+        value( 2, "dialogue_artisans_blacksmith_crafting", "yes" ) &&
+        math( 3, "u_timer_artisans_u_waiting_on_armor = time('now')" ) &&
+        rows[4].size() == 2 && exact_text( rows[4], "u_assign_activity", "ACT_MEASURE" ) &&
+        exact_text( rows[4], "duration", "10 minutes" ) ) {
+        const auto price = first.get_object( "count" );
+        price.allow_omitted_members();
+        if( price.size() == 1 && exact_text( price, "u_val", "number_artisans_blacksmith_armor_cost" ) ) {
+            return artisan_step::measure;
+        }
+    }
+    const auto lose = [&]( int i, const char *key ) {
+        return rows[i].size() == 1 && exact_text( rows[i], "u_lose_var", key );
+    };
+    if( rows.size() == 7 && value( 0, "dialogue_artisans_blacksmith_crafting", "no" ) &&
+        value( 1, "dialogue_artisans_u_current_project", "none" ) &&
+        lose( 3, "number_artisans_blacksmith_wait" ) && lose( 4, "number_artisans_blacksmith_thickness" ) &&
+        lose( 5, "number_artisans_blacksmith_armor_cost" ) && lose( 6, "timer_artisans_u_waiting_on_armor" ) &&
+        artisan_delivery( rows[2], -1 ) ) {
+        return artisan_step::deliver;
+    }
+    return artisan_step::none;
+}
+} // namespace
+
 void talk_effect_t::load_effect( const JsonObject &jo, const std::string &member_name,
                                  std::string_view src )
 {
@@ -8482,18 +9228,72 @@ void talk_effect_t::load_effect( const JsonObject &jo, const std::string &member
         parse_string_effect( type, jo, src );
     } else if( jo.has_object( member_name ) ) {
         JsonObject sub_effect = jo.get_object( member_name );
+        if( effects.empty() ) {
+            exodii = exodii_action( sub_effect );
+            // The native sentinel adds one extra personal flag at construction.
+            exodii_count = exodii == exodii_step::first_meeting && jo.has_string( "sentinel" ) ? 2 : 1;
+        }
+        if( effects.empty() && sub_effect.size() == 2 &&
+            exact_text( sub_effect, "npc_add_var", "general_meeting_u_met_godco_sonia" ) &&
+            exact_text( sub_effect, "value", "yes" ) ) {
+            music = music_step::meet;
+            music_count = 1;
+        }
         parse_sub_effect( sub_effect, src );
     } else if( jo.has_array( member_name ) ) {
-        for( const JsonValue entry : jo.get_array( member_name ) ) {
+        const auto entries = jo.get_array( member_name );
+        exodii = effects.empty() ? exodii_chain( entries ) : exodii_step::none;
+        exodii_count = exodii == exodii_step::none ? 0 : entries.size();
+        artisan = effects.empty() ? artisan_chain( entries ) : artisan_step::none;
+        artisan_count = artisan == artisan_step::none ? 0 : entries.size();
+        barber = effects.empty() ? barber_chain( entries ) : barber_kind::none;
+        barber_count = barber == barber_kind::none ? 0 : entries.size();
+        music = effects.empty() ? music_chain( entries ) : music_step::none;
+        music_count = music == music_step::none ? 0 : entries.size();
+        // Recognize exact native effect chains. A mod can attach
+        // additional effects to the same topic, including host-only prompts.
+        bool recruit = effects.empty() && entries.size() == 4;
+        bool chat = effects.empty() && entries.size() == 2;
+        // Only a fixed, non-modal payment followed by a known care action.
+        // Scripted prices and extra effects need their own review.
+        const bool pair = effects.empty() && entries.size() == 2;
+        for( const JsonValue entry : entries ) {
             if( entry.test_string() ) {
+                recruit = recruit && effects.empty() && entry.get_string() == "follow";
+                chat = chat && effects.empty() && entry.get_string() == "morale_chat_activity";
                 const std::string type = entry.get_string();
                 parse_string_effect( type, jo, src );
             } else if( entry.test_object() ) {
                 JsonObject sub_effect = entry.get_object();
+                if( pair && effects.empty() && sub_effect.size() == 2 &&
+                    sub_effect.has_string( "u_consume_item" ) && sub_effect.has_int( "count" ) ) {
+                    const auto id = sub_effect.get_string( "u_consume_item" );
+                    const int count = sub_effect.get_int( "count" );
+                    if( ( id == "FMCNote" || id == "RobofacCoin" ) && count > 0 && count <= 10000 ) {
+                        aid_fee = std::make_shared<const service_fee>( service_fee{ itype_id( id ), count } );
+                    }
+                }
+                chat = chat && effects.size() == 1 && sub_effect.size() == 2 &&
+                       sub_effect.has_string( "npc_add_effect" ) &&
+                       sub_effect.get_string( "npc_add_effect" ) == "asked_to_socialize" &&
+                       sub_effect.has_int( "duration" ) && sub_effect.get_int( "duration" ) == 7000;
+                if( recruit ) {
+                    static constexpr const char *traits[] = { "RETURN_TO_START_POS", "NO_BASH", "IGNORE_SOUND" };
+                    const size_t index = effects.size();
+                    recruit = index >= 1 && index <= 3 && sub_effect.size() == 1 &&
+                              sub_effect.has_string( "npc_lose_trait" ) &&
+                              sub_effect.get_string( "npc_lose_trait" ) == traits[index - 1];
+                }
                 parse_sub_effect( sub_effect, src );
             } else {
                 jo.throw_error_at( member_name, "invalid effect array syntax" );
             }
+        }
+        recruitment_chain = recruit && native_action == &talk_function::follow;
+        social_chat = chat && native_action == &talk_function::morale_chat_activity;
+        if( !pair || ( native_action != &talk_function::lesser_give_aid &&
+                       native_action != &talk_function::give_aid && !group_aid() ) ) {
+            aid_fee.reset();
         }
     } else {
         jo.throw_error_at( member_name, "invalid effect syntax" );
@@ -8637,6 +9437,11 @@ const talk_response &json_talk_response::get_actual_response() const
 
 bool json_talk_response::gen_responses( dialogue &d, bool switch_done )
 {
+#if defined(TILES) && defined(ENABLE_FP3D)
+    if( room_haircut_reward( actual_response.success ) && !owns_haircut_reward( d ) ) {
+        return false;
+    }
+#endif
     bool condition_result = test_condition( d );
 
     if( !is_switch || !switch_done || d.debug_ignore_conditionals ) {

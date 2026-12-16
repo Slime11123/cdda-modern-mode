@@ -81,7 +81,10 @@ std::optional<int> c4( Character *, item *, const tripoint_bub_ms & );
 std::optional<int> call_of_tindalos( Character *, item *, const tripoint_bub_ms & );
 std::optional<int> camera( Character *, item *, const tripoint_bub_ms & );
 std::optional<int> can_goo( Character *, item *, const tripoint_bub_ms & );
+// The caller has already selected and revalidated this particular occupant.
+std::optional<int> capture_selected_monster( Character &who, item &carrier, const monster &animal );
 std::optional<int> capture_monster_act( Character *, item *, const tripoint_bub_ms & );
+bool can_use_efile_device( Character *p );
 std::optional<int> efiledevice( Character *, item *, const tripoint_bub_ms & );
 std::optional<int> heat_solid_items( Character *p, item *it, const tripoint_bub_ms & );
 std::optional<int> heat_liquid_items( Character *p, item *it, const tripoint_bub_ms & );
@@ -268,8 +271,10 @@ struct heater {
     int heating_effect;
     tripoint_abs_ms vpt;
     bool pseudo_flag;
+    std::string appliance_type{};
+    std::string vehicle_id{};
+    std::string part_id{};
 };
-heater find_heater( Character *, item * );
 heating_requirements heating_requirements_for_weight( const units::mass &,
         const units::mass &, const units::volume & );
 

@@ -1,6 +1,17 @@
 #include "scent_map.h"
 
+#include <map>
+#include "avatar.h"
+#include "current_map.h"
+#include "game.h"
+#include "monster.h"
+#include "mtype.h"
+#include "overmapbuffer.h"
+#include "realtime_regions.h"
+#include "realtime_scent.h"
+
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
 
 #include "assign.h"
@@ -12,10 +23,159 @@
 #include "debug.h"
 #include "generic_factory.h"
 #include "map.h"
+#include "mapdata.h"
 #include "output.h"
 #include "point.h"
 
 static constexpr int SCENT_RADIUS = 40;
+
+namespace realtime
+{
+namespace
+{
+const json_character_flag no_scent( "NO_SCENT" );
+
+struct guest_trail {
+    const avatar *owner;
+    tripoint_abs_ms origin;
+    scent_map grid;
+
+    guest_trail( const avatar &who, const tripoint_abs_ms &start ) :
+        owner( &who ), origin( start ), grid( *g ) {
+        grid.reset();
+    }
+};
+
+std::map<int, guest_trail> trails;
+
+tripoint_abs_ms origin_of( const map &area )
+{
+    return area.get_abs( tripoint_bub_ms( 0, 0, area.get_abs_sub().z() ) );
+}
+
+template<typename F>
+void visit_fields( const map &area, F inspect )
+{
+    const auto origin = origin_of( area );
+    const auto host = origin_of( reality_bubble() );
+    if( origin.z() == host.z() ) {
+        inspect( get_scent(), get_avatar(), origin.xy() - host.xy() );
+    }
+    const auto &players = online_guests();
+    for( auto &[id, trail] : trails ) {
+        const auto found = players.find( id );
+        if( found != players.end() && found->second == trail.owner && trail.origin.z() == origin.z() ) {
+            inspect( trail.grid, *found->second, origin.xy() - trail.origin.xy() );
+        }
+    }
+}
+
+bool tracks( const monster &who, const scenttype_id &type )
+{
+    if( who.type->scents_ignored.count( type ) ) {
+        return false;
+    }
+    if( who.type->scents_tracked.count( type ) ) {
+        return true;
+    }
+    if( !type.is_empty() ) {
+        for( const auto &species : who.type->species ) {
+            if( type->receptive_species.count( species ) ) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+} // namespace
+
+void forget_guest_scent( const Character &guest )
+{
+    const auto it = trails.find( guest.getID().get_value() );
+    if( it != trails.end() && it->second.owner == &guest ) {
+        trails.erase( it );
+    }
+}
+
+void mark_guest_scent( avatar &guest, map &area, bool diffuse )
+{
+    const auto p = guest.pos_bub( area );
+    if( !area.inbounds( p ) || p.z() != area.get_abs_sub().z() ) {
+        return;
+    }
+    const int id = guest.getID().get_value();
+    const auto origin = origin_of( area );
+    auto it = trails.find( id );
+    if( it != trails.end() && ( it->second.owner != &guest || it->second.origin.z() != p.z() ||
+                                it->second.grid.get_type() != guest.get_type_of_scent() ) ) {
+        trails.erase( it );
+    }
+    auto &trail = trails.try_emplace( id, guest, origin ).first->second;
+    if( origin != trail.origin ) {
+        trail.grid.shift( origin.xy() - trail.origin.xy() );
+        trail.origin = origin;
+    }
+    if( !guest.is_dead_state() && !guest.has_flag( no_scent ) ) {
+        trail.grid.set( p, guest.scent, guest.get_type_of_scent() );
+        if( diffuse ) {
+            overmap_buffer.set_scent( guest.pos_abs_omt(), guest.scent );
+        }
+    }
+    // Diffusion reads a one-cell border around the native radius.
+    const point border( SCENT_RADIUS + 1, SCENT_RADIUS + 1 );
+    if( diffuse && area.inbounds( p - border ) && area.inbounds( p + border ) ) {
+        trail.grid.update( p, area );
+    }
+}
+
+static void diffuse_guests( map &primary )
+{
+    const auto &players = online_guests();
+    for( auto it = trails.begin(); it != trails.end(); ) {
+        if( !players.count( it->first ) ) {
+            it = trails.erase( it );
+        } else {
+            ++it;
+        }
+    }
+    for( const auto &entry : players ) {
+        avatar &body = *entry.second;
+        const auto lease = region_for( primary, body.pos_abs() );
+        map &area = lease ? *lease : primary;
+        const swap_map context( area );
+        mark_guest_scent( body, area, true );
+    }
+}
+
+int scent_trace::get( const tripoint_bub_ms &p ) const
+{
+    if( !field || !field->inbounds( ( p + offset ).xy() ) ) {
+        return 0;
+    }
+    // Vertical passability must be tested in the observer's map. Only the
+    // concentration array uses the translated coordinates.
+    if( offset == point_rel_ms::zero ) {
+        return field->get( p );
+    }
+    return field->inbounds( p ) ? std::max( 0, field->get_unsafe( p + offset ) ) : 0;
+}
+
+void apply_scent_field( scent_map &local, const tripoint_bub_ms &p, int value, bool maximum )
+{
+    const auto apply = [&]( scent_map &grid, const tripoint_bub_ms &target ) {
+        if( grid.inbounds( target.xy() ) && grid.inbounds( p ) ) {
+            grid.set_unsafe( target, maximum ? std::max( value, grid.get_unsafe( target ) ) : value );
+        }
+    };
+    if( online_guests().empty() || &local != &get_scent() ) {
+        apply( local, p );
+        return;
+    }
+    visit_fields( get_map(), [&]( scent_map &grid, const avatar &, const point_rel_ms &offset ) {
+        apply( grid, p + offset );
+    } );
+}
+} // namespace realtime
 
 static nc_color sev( const size_t level )
 {
@@ -120,6 +280,70 @@ void scent_map::set_unsafe( const tripoint_bub_ms &p, int value, const scenttype
         typescent = type;
     }
 }
+static int sample_field( const realtime::scent_trace &trace, const map &here,
+                         const tripoint_bub_ms &p, const std::array<double, 2> &offset )
+{
+    const int center = trace.get( p );
+    const double dx = offset[0] - 0.5;
+    const double dy = offset[1] - 0.5;
+    if( ( dx == 0 && dy == 0 ) || p.z() != here.get_abs_sub().z() ||
+        !trace.field->inbounds( ( p + trace.offset ).xy() ) ) {
+        return center;
+    }
+    // The diffusion grid stores concentrations at tile centers. Sample it
+    // without depositing new scent or diffusing it a second time.
+    const tripoint_bub_ms x = p + point( dx < 0 ? -1 : 1, 0 );
+    const tripoint_bub_ms y = p + point( 0, dy < 0 ? -1 : 1 );
+    const tripoint_bub_ms diagonal( x.x(), y.y(), p.z() );
+    const int sx = dx == 0 ? center : trace.get( x );
+    const int sy = dy == 0 ? center : trace.get( y );
+    const int sd = dx == 0 || dy == 0 ? center : trace.get( diagonal );
+    if( sx == center && sy == center && sd == center ) {
+        return center;
+    }
+    // Leave restricted cells to the native terrain and vehicle diffusion rules.
+    const auto open = [&]( const tripoint_bub_ms &q ) {
+        return here.inbounds( q ) && !here.has_flag( ter_furn_flag::TFLAG_NO_SCENT, q ) &&
+               !here.has_flag( ter_furn_flag::TFLAG_REDUCE_SCENT, q ) && !here.veh_at( q );
+    };
+    if( !open( p ) ) {
+        return center;
+    }
+    const double wx = dx != 0 && open( x ) ? std::abs( dx ) : 0.0;
+    const double wy = dy != 0 && open( y ) ? std::abs( dy ) : 0.0;
+    const int corner = wx > 0 && wy > 0 && open( diagonal ) ? sd : center;
+    return static_cast<int>( std::lround( ( 1 - wy ) * ( center + wx * ( sx - center ) ) +
+                                          wy * ( sy + wx * ( corner - sy ) ) ) );
+}
+
+int scent_map::sample_realtime( const map &here, const tripoint_bub_ms &p,
+                                const std::array<double, 2> &offset ) const
+{
+    if( realtime::online_guests().empty() || this != &get_scent() ) {
+        return sample_field( { this, nullptr, {}, 0 }, here, p, offset );
+    }
+    // Keep the real-time idle fast path awake for a nearby guest trail.
+    int best = 0;
+    realtime::visit_fields( here, [&]( const scent_map &field, avatar &owner,
+    const point_rel_ms &delta ) {
+        best = std::max( best, sample_field( { &field, &owner, delta, 0 }, here, p, offset ) );
+    } );
+    return best;
+}
+
+realtime::scent_trace realtime::strongest_scent( const monster &who, const map &area )
+{
+    scent_trace best;
+    visit_fields( area, [&]( const scent_map &field, avatar &owner, const point_rel_ms &delta ) {
+        scent_trace candidate{ &field, &owner, delta, 0 };
+        candidate.strength = sample_field( candidate, area, who.pos_bub( area ), who.realtime_tile_position() );
+        if( candidate.strength > best.strength && tracks( who, field.get_type() ) ) {
+            best = candidate;
+        }
+    } );
+    return best;
+}
+
 int scent_map::get_unsafe( const tripoint_bub_ms &p ) const
 {
     return grscent[p.x()][p.y()] - std::abs( get_map().get_abs_sub().z() - p.z() );
@@ -169,6 +393,10 @@ bool scent_map::inbounds( const point_bub_ms &p ) const
 
 void scent_map::update( const tripoint_bub_ms &center, map &m )
 {
+    if( ( !realtime::online_guests().empty() || !realtime::trails.empty() ) &&
+        this == &get_scent() && &m == &reality_bubble() ) {
+        realtime::diffuse_guests( m );
+    }
     // Stop updating scent after X turns of the player not moving.
     // Once wind is added, need to reset this on wind shifts as well.
     if( !player_last_position || center != *player_last_position ) {

@@ -1,10 +1,12 @@
 #include "options.h"
+#include "fp3d_ui_language.h"
 #if defined(TILES) && defined(ENABLE_FP3D)
 #include "fp3d_hud.h"
 #include "fp3d_menu_startup.h"
 #include "fp3d_performance.h"
 #include "fp3d_vrm_catalog.h"
 #include "fp3d_survival_transparency.h"
+#include "fp3d_survival_zoom.h"
 #endif
 
 #include <cfloat>
@@ -20,6 +22,7 @@
 #include "catacharset.h"
 #include "color.h"
 #include "cursesdef.h"
+#include "world_panel_style.h"
 #include "cursesport.h" // IWYU pragma: keep
 #include "debug.h"
 #include "filesystem.h"
@@ -726,14 +729,36 @@ std::string options_manager::cOpt::getPage() const
     return sPage;
 }
 
+namespace
+{
+// Keep both options labels until display so changing locale never freezes the menu text.
+translation modern_option_text( std::string english, std::string chinese )
+{
+    return no_translation( "\x1f" + english + '\x1f' + chinese );
+}
+
+std::string option_display_text( const translation &label )
+{
+    std::string value = label.translated();
+    if( !value.empty() && value.front() == '\x1f' ) {
+        const size_t split = value.find( '\x1f', 1 );
+        if( split != std::string::npos ) {
+            return fp3d_ui::uses_chinese() ? value.substr( split + 1 ) :
+                   value.substr( 1, split - 1 );
+        }
+    }
+    return value;
+}
+} // namespace
+
 std::string options_manager::cOpt::getMenuText() const
 {
-    return sMenuText.translated();
+    return option_display_text( sMenuText );
 }
 
 std::string options_manager::cOpt::getTooltip() const
 {
-    return sTooltip.translated();
+    return option_display_text( sTooltip );
 }
 
 std::string options_manager::cOpt::getType() const
@@ -857,7 +882,7 @@ std::string options_manager::cOpt::getValueName() const
             return e.first == sSet;
         } );
         if( iter != vItems.end() ) {
-            return iter->second.translated();
+            return option_display_text( iter->second );
         }
 
     } else if( sType == "bool" ) {
@@ -867,9 +892,9 @@ std::string options_manager::cOpt::getValueName() const
         const std::optional<int_and_option> opt = findInt( iSet );
         if( opt ) {
             if( verbose ) {
-                return string_format( _( "%d: %s" ), iSet, opt->second );
+                return string_format( _( "%d: %s" ), iSet, option_display_text( opt->second ) );
             } else {
-                return opt->second.translated();
+                return option_display_text( opt->second );
             }
         }
     }
@@ -899,10 +924,10 @@ std::string options_manager::cOpt::getDefaultText( const bool bTranslated ) cons
             return elem.first == sDefault;
         } );
         const std::string defaultName = iter == vItems.end() ? std::string() :
-                                        bTranslated ? iter->second.translated() : iter->first;
+                                        bTranslated ? option_display_text( iter->second ) : iter->first;
         const std::string &sItems = enumerate_as_string( vItems.begin(), vItems.end(),
         [bTranslated]( const id_and_option & elem ) {
-            return bTranslated ? elem.second.translated() : elem.first;
+            return bTranslated ? option_display_text( elem.second ) : elem.first;
         }, enumeration_conjunction::none );
         return string_format( _( "Default: %s - Values: %s" ), defaultName, sItems );
 
@@ -919,9 +944,9 @@ std::string options_manager::cOpt::getDefaultText( const bool bTranslated ) cons
         const std::optional<int_and_option> opt = findInt( iDefault );
         if( opt ) {
             if( verbose ) {
-                return string_format( _( "Default: %d: %s" ), iDefault, opt->second );
+                return string_format( _( "Default: %d: %s" ), iDefault, option_display_text( opt->second ) );
             } else {
-                return string_format( _( "Default: %s" ), opt->second );
+                return string_format( _( "Default: %s" ), option_display_text( opt->second ) );
             }
         }
 
@@ -1004,10 +1029,10 @@ void options_manager::cOpt::setNext()
         sSet = vItems[iNext].first;
 
     } else if( sType == "string_input" ) {
-        int iMenuTextLength = utf8_width( sMenuText.translated() );
+        int iMenuTextLength = utf8_width( option_display_text( sMenuText ) );
         string_input_popup()
         .width( iMaxLength > 80 ? 80 : iMaxLength < iMenuTextLength ? iMenuTextLength : iMaxLength + 1 )
-        .title( sMenuText.translated() )
+        .title( option_display_text( sMenuText ) )
         .max_length( iMaxLength )
         .edit( sSet );
 
@@ -1821,6 +1846,15 @@ void options_manager::add_options_general()
 
 void options_manager::add_options_interface()
 {
+    add( "REALTIME_SOUND_MARKER_SECONDS", "interface", modern_option_text( "Realtime sound marker duration", "实时模式声音标记时长" ),
+         modern_option_text( "How long heard sounds remain marked in modern realtime worlds, in real seconds.", "现代实时模式下声音标记保留的现实秒数。" ),
+         1, 15, 3 );
+    add( "REALTIME_DIRECTIONAL_VISION", "interface",
+         modern_option_text( "Realtime directional vision", "实时模式方向性视野" ),
+         modern_option_text( "Limit ordinary sight in modern realtime worlds to a 120-degree forward arc and nearby surroundings.",
+                             "现代实时世界的普通视觉覆盖前方 120 度和身边近处。" ),
+         false );
+
     const auto add_empty_line = [&]() {
         this->add_empty_line( "interface" );
     };
@@ -2135,122 +2169,153 @@ void options_manager::add_options_interface()
 #if defined(TILES) && defined(ENABLE_FP3D)
         std::vector<int_and_option> frame_limits;
         for( int fps : fp3d_performance::frame_limits ) {
-            frame_limits.emplace_back( fps, fps == 0 ? to_translation( "使用游戏默认" ) :
+            frame_limits.emplace_back( fps, fps == 0 ? modern_option_text( "Game default", "使用游戏默认" ) :
                                        no_translation( std::to_string( fps ) + " FPS" ) );
         }
-        add( "FP3D_FPS_LIMIT", page_id, to_translation( "帧率上限" ),
-             to_translation( "限制窗口画面的最高帧率。使用游戏默认时不额外限帧。" ),
+        add( "FP3D_FPS_LIMIT", page_id, modern_option_text( "Frame Rate Limit", "帧率上限" ),
+             modern_option_text( "Limit the frame rate. Game Default adds no extra cap.", "限制窗口画面的最高帧率。使用游戏默认时不额外限帧。" ),
              frame_limits, 0, 0 );
         add( "FP3D_EXPERIMENTAL_TERRAIN_THREAD", page_id,
-             to_translation( "实验性多线程（3D 地形准备）" ),
-             to_translation( "Prepare the 3D terrain index on a background thread when possible. Does not change turn processing." ),
+             modern_option_text( "Experimental Multithreading (3D Terrain and Materials)", "实验性多线程（3D 地形和材质）" ),
+             modern_option_text( "Prepares terrain pages and Iris material maps in the background. Turn rules are unchanged.", "后台准备地形分页和 Iris 材质贴图，回合规则不变。" ),
              false );
-        add( "FP3D_VSYNC", page_id, to_translation( "垂直同步" ),
-             to_translation( "让硬件渲染器的画面呈现与显示器刷新同步，减少画面撕裂。" ), true );
-        add( "FP3D_VIEW", page_id, to_translation( "画面模式" ),
-             to_translation( "选择 2D 或 3D 画面，独立于键位和 UI。" ),
-        { { "auto", to_translation( "启动器默认" ) }, { "2d", to_translation( "2D" ) },
-          { "3d", to_translation( "3D" ) } }, "auto" );
-        add( "FP3D_UPSCALE", page_id, to_translation( "3D 超分（实验）" ),
-             to_translation( "支持原生 3D 和已适配的光影包。不兼容时自动回到原生分辨率。" ),
-        { { "off", to_translation( "关闭" ) }, { "fsr2", to_translation( "FSR 2 质量" ) },
-          { "fsr3", to_translation( "FSR 3.1 质量（仅超分）" ) } }, "off" );
-        add( "FP3D_THIRD_PERSON_AVATAR_FADE", page_id, to_translation( "第三人称镜头靠近时人物虚化" ),
-             to_translation( "开启时，第三人称镜头贴近人物会渐进虚化。关闭时，近距离保持模型原有透明度。" ),
+        add( "FP3D_VSYNC", page_id, modern_option_text( "Vertical Sync", "垂直同步" ),
+             modern_option_text( "Synchronize rendering with the display refresh to reduce tearing.", "让硬件渲染器的画面呈现与显示器刷新同步，减少画面撕裂。" ), true );
+        add( "FP3D_VIEW", page_id, modern_option_text( "Render Mode", "画面模式" ),
+             modern_option_text( "Choose a 2D or 3D view independently of controls and interface style.", "选择 2D 或 3D 画面，独立于键位和 UI。" ),
+        { { "auto", modern_option_text( "Launcher Default", "启动器默认" ) }, { "2d", to_translation( "2D" ) },
+          { "3d", to_translation( "3D" ) } }, "2d" );
+        add( "FP3D_UPSCALE", page_id, modern_option_text( "3D Upscaling (Experimental)", "3D 超分（实验）" ),
+             modern_option_text( "Supported in native 3D and compatible shader packs. Falls back to native resolution when unavailable.", "支持原生 3D 和已适配的光影包。不兼容时自动回到原生分辨率。" ),
+        { { "off", modern_option_text( "Off", "关闭" ) }, { "fsr2", modern_option_text( "FSR 2 Quality", "FSR 2 质量" ) },
+          { "fsr3", modern_option_text( "FSR 3.1 Quality (Upscaling Only)", "FSR 3.1 质量（仅超分）" ) } }, "off" );
+        add( "FP3D_2D_WEATHER", page_id, modern_option_text( "Pixel Weather", "像素天气" ),
+             modern_option_text( "Show sunshine, clouds, rain splashes, drifting snow, fog and storm effects.",
+                                 "晴光、云影、雨滴与水花、飘雪、雾气和各类风暴。" ), false );
+        add( "FP3D_2D_LIGHTNING", page_id, modern_option_text( "Lightning Flashes", "雷暴闪光" ),
+             modern_option_text( "Briefly light up outdoor tiles during thunderstorms.",
+                                 "雷暴时，偶尔用短暂的冷光照亮室外。" ), false );
+        add( "FP3D_2D_WATER", page_id, modern_option_text( "Flowing Water", "水面流动与微透明" ),
+             modern_option_text( "Animate pixel ripples and show a hint of the bed through shallow water.",
+                                 "水面泛起流动的像素波纹，浅水隐约透出水底纹理，深水和浑水透得更少。" ), false );
+        add( "FP3D_2D_LIGHTING", page_id, modern_option_text( "Pixel Lighting", "像素光影" ),
+             modern_option_text( "Show pixel shadows and pools of light from active lamps, fires, creatures and other emitters.",
+                                 "显示像素投影，以及灯具、火焰、发光生物等光源照亮周围的效果。" ), false );
+        add( "FP3D_2D_TIME_TINT", page_id, modern_option_text( "Time of Day Tint", "时段滤镜" ),
+             modern_option_text( "Add subtle dawn, sunset and nighttime colors.",
+                                 "根据日出、日落和夜晚轻微调整地图色调。" ), false );
+        add( "FP3D_SPRITE_WALK_ANIMATION", page_id,
+             modern_option_text( "Player and NPC Walking Animation", "玩家与 NPC 行走动画" ),
+             modern_option_text( "Animate movement of player and NPC tile sprites.", "为玩家和 NPC 的贴图角色播放行走动画。" ),
+             false );
+        add( "FP3D_CREATURE_ANIMATION", page_id,
+             modern_option_text( "Creature Animation", "生物动画" ),
+             modern_option_text( "Animate moving creatures in 2D and 3D with UndeadPeople, UltiCa, AltiCa or Chibi_Ultica. Skips NPCs, fallback sprites and unsupported artwork.", "在 2D 和 3D 中为移动的生物播放动画。支持不死人（UndeadPeople）、UltiCa、AltiCa 和 Chibi_Ultica。跳过 NPC、缺图替代和未适配的外观。" ),
+             false );
+        add( "FP3D_THIRD_PERSON_AVATAR_FADE", page_id, modern_option_text( "Fade Avatar Near Third-Person Camera", "第三人称镜头靠近时人物虚化" ),
+             modern_option_text( "Fade the avatar when the third-person camera is very close. When off, preserve original opacity.", "开启时，第三人称镜头贴近人物会渐进虚化。关闭时，近距离保持模型原有透明度。" ),
              true );
-        add( "FP3D_FRAMEGEN", page_id, to_translation( "FSR 3.1 插帧（实验）" ),
-             to_translation( "仅 3D 世界。兼容设备和足够的原始帧率才会插帧，菜单与 HUD 单独绘制。" ), false );
-        add( "FP3D_CONTROLS", page_id, to_translation( "操作键位" ),
-             to_translation( "经典使用原版键位，现代使用独立 WASD 键位。" ),
-        { { "auto", to_translation( "启动器默认" ) }, { "classic", to_translation( "经典" ) },
-          { "modern", to_translation( "现代" ) } }, "auto" );
-        add( "FP3D_UI_STYLE", page_id, to_translation( "UI 栏样式" ),
-             to_translation( "独立于操作模式选择信息栏。跟随模式：2D 使用原版侧栏，3D 使用 HUD。只改变界面显示，不改变操作键位。" ),
-        { { "auto", to_translation( "跟随模式" ) },
-          { "classic", to_translation( "原版侧栏" ) },
-          { "hud", to_translation( "3D HUD" ) } }, "auto" );
-        add( "FP3D_LANDSCAPE", page_id, to_translation( "开启远景" ),
-             to_translation( "渲染 3D 近景之外的地表和建筑轮廓。" ), true );
-        add( "FP3D_LANDSCAPE_DETAIL", page_id, to_translation( "远景模式" ),
-             to_translation( "选择原有远景或 Cataclysm Horizons。" ),
-        { { "legacy", to_translation( "旧版远景" ) },
-          { "advanced", to_translation( "高级远景" ) } }, "legacy" );
-        add( "FP3D_HORIZONS_DISTANCE", page_id, to_translation( "高级远景距离" ),
-             to_translation( "Cataclysm Horizons 的覆盖范围，以地图格为单位。" ),
+        add( "FP3D_FRAMEGEN", page_id, modern_option_text( "FSR 3.1 Frame Generation (Experimental)", "FSR 3.1 插帧（实验）" ),
+             modern_option_text( "3D world only. Requires a compatible device and sufficient base frame rate. Menus and HUD render separately.", "仅 3D 世界。兼容设备和足够的原始帧率才会插帧，菜单与 HUD 单独绘制。" ), false );
+        add( "FP3D_CONTROLS", page_id, modern_option_text( "Control Scheme", "操作键位" ),
+             modern_option_text( "Classic uses original bindings. Modern uses separate WASD bindings.", "经典使用原版键位，现代使用独立 WASD 键位。" ),
+        { { "auto", modern_option_text( "Launcher Default", "启动器默认" ) }, { "classic", modern_option_text( "Classic", "经典" ) },
+          { "modern", modern_option_text( "Modern", "现代" ) } }, "modern" );
+        add( "FP3D_UI_STYLE", page_id, modern_option_text( "HUD Style", "UI 栏样式" ),
+             modern_option_text( "Choose the interface independently of controls. Auto uses the classic sidebar in 2D and the modern HUD in 3D.", "独立于操作模式选择信息栏。跟随模式：2D 使用原版侧栏，3D 使用 HUD。只改变界面显示，不改变操作键位。" ),
+        { { "auto", modern_option_text( "Auto", "跟随模式" ) },
+          { "classic", modern_option_text( "Classic Sidebar", "原版侧栏" ) },
+          { "hud", modern_option_text( "Modern HUD", "现代信息栏" ) } }, "hud" );
+        add( "FP3D_LANDSCAPE", page_id, modern_option_text( "Enable Distant Scenery", "开启远景" ),
+             modern_option_text( "Render terrain and building silhouettes beyond the nearby 3D scene.", "渲染 3D 近景之外的地表和建筑轮廓。" ), true );
+        add( "FP3D_LANDSCAPE_DETAIL", page_id, modern_option_text( "Distant Scenery Mode", "远景模式" ),
+             modern_option_text( "Choose the original distant scenery or Cataclysm Horizons.", "选择原有远景或 Cataclysm Horizons。" ),
+        { { "legacy", modern_option_text( "Legacy Distance", "旧版远景" ) },
+          { "advanced", modern_option_text( "Advanced Horizons", "高级远景" ) } }, "legacy" );
+        add( "FP3D_HORIZONS_DISTANCE", page_id, modern_option_text( "Advanced Horizons Distance", "高级远景距离" ),
+             modern_option_text( "Cataclysm Horizons coverage in map tiles.", "Cataclysm Horizons 的覆盖范围，以地图格为单位。" ),
         { { 256, no_translation( "256" ) }, { 512, no_translation( "512" ) },
           { 1024, no_translation( "1024" ) }, { 2048, no_translation( "2048" ) },
           { 4096, no_translation( "4096" ) } }, 1024, 1024 );
-        add( "FP3D_HORIZONS_QUALITY", page_id, to_translation( "高级远景质量" ),
-             to_translation( "调整各级远景保留细节的距离。" ),
-        { { 1, to_translation( "低" ) }, { 2, to_translation( "中" ) },
-          { 3, to_translation( "高" ) } }, 2, 2 );
-        add( "FP3D_HORIZONS_LOAD", page_id, to_translation( "高级远景生成负载" ),
-             to_translation( "控制每帧允许用于提取远景数据的预算。" ),
-        { { 1, to_translation( "低负载" ) }, { 2, to_translation( "平衡" ) },
-          { 3, to_translation( "高性能" ) } }, 2, 2 );
-        add( "FP3D_HORIZONS_LOD_HYSTERESIS", page_id, to_translation( "稳定远景细节切换" ),
-             to_translation( "在细节级别的距离边界留出缓冲，避免镜头移动时反复切换。" ), true );
-        add( "FP3D_HORIZONS_LOD_TRANSITIONS", page_id, to_translation( "分批切换远景细节" ),
-             to_translation( "远景细节级别变化时，将建筑和树冠分几批切换到新网格。" ), true );
-        add( "FP3D_HORIZONS_CACHE", page_id, to_translation( "持久化远景缓存" ),
-             to_translation( "在用户缓存目录保存高级远景数据。" ), true );
-        add( "FP3D_HORIZONS_DH", page_id, to_translation( "自动联动 Iris 原生 DH 程序" ),
-             to_translation( "高级远景下尝试编译并运行当前光影包提供的 DH 着色器。" ), true );
-        add( "FP3D_HORIZONS_SHADOWS", page_id, to_translation( "高级远景自动投射阴影" ),
-             to_translation( "允许高级远景在当前渲染器的有效阴影距离内投射阴影。" ), true );
+        add( "FP3D_HORIZONS_QUALITY", page_id, modern_option_text( "Advanced Horizons Quality", "高级远景质量" ),
+             modern_option_text( "Adjust how far each level of detail is retained.", "调整各级远景保留细节的距离。" ),
+        { { 1, modern_option_text( "Low", "低" ) }, { 2, modern_option_text( "Medium", "中" ) },
+          { 3, modern_option_text( "High", "高" ) } }, 2, 2 );
+        add( "FP3D_HORIZONS_LOAD", page_id, modern_option_text( "Advanced Horizons Workload", "高级远景生成负载" ),
+             modern_option_text( "Set the per-frame budget for extracting distant scenery.", "控制每帧允许用于提取远景数据的预算。" ),
+        { { 1, modern_option_text( "Low Workload", "低负载" ) }, { 2, modern_option_text( "Balanced", "平衡" ) },
+          { 3, modern_option_text( "High Performance", "高性能" ) } }, 2, 2 );
+        add( "FP3D_HORIZONS_LOD_HYSTERESIS", page_id, modern_option_text( "Stabilize Distant Detail Switching", "稳定远景细节切换" ),
+             modern_option_text( "Buffer detail boundaries to avoid repeated switching as the camera moves.", "在细节级别的距离边界留出缓冲，避免镜头移动时反复切换。" ), true );
+        add( "FP3D_HORIZONS_LOD_TRANSITIONS", page_id, modern_option_text( "Stagger Distant Detail Updates", "分批切换远景细节" ),
+             modern_option_text( "Update building and canopy meshes in batches when the detail level changes.", "远景细节级别变化时，将建筑和树冠分几批切换到新网格。" ), true );
+        add( "FP3D_HORIZONS_CACHE", page_id, modern_option_text( "Persistent Distant Scenery Cache", "持久化远景缓存" ),
+             modern_option_text( "Store Advanced Horizons data in the user cache.", "在用户缓存目录保存高级远景数据。" ), true );
+        add( "FP3D_HORIZONS_DH", page_id, modern_option_text( "Use Native Iris DH Shaders", "自动联动 Iris 原生 DH 程序" ),
+             modern_option_text( "Try the current shader pack's DH shaders with Advanced Horizons.", "高级远景下尝试编译并运行当前光影包提供的 DH 着色器。" ), true );
+        add( "FP3D_HORIZONS_SHADOWS", page_id, modern_option_text( "Advanced Horizons Shadows", "高级远景自动投射阴影" ),
+             modern_option_text( "Let distant scenery cast shadows within the renderer's shadow range.", "允许高级远景在当前渲染器的有效阴影距离内投射阴影。" ), true );
         add( fp3d_survival_transparency::option, page_id,
-             to_translation( "生存菜单背景透明度 (%)" ),
-             to_translation( "调整 Tab 生存菜单的背景透明度；0% 为不透明。文字和图标保持清晰。" ),
+             modern_option_text( "Survival Menu Background Transparency (%)", "生存菜单背景透明度 (%)" ),
+             modern_option_text( "Set Tab survival menu background transparency. At 0% it is opaque. Text and icons stay clear.", "调整 Tab 生存菜单的背景透明度；0% 为不透明。文字和图标保持清晰。" ),
              fp3d_survival_transparency::minimum, fp3d_survival_transparency::maximum,
              fp3d_survival_transparency::default_value );
+        add( fp3d_survival_zoom::option, page_id,
+             modern_option_text( "Survival Menu UI Scale", "生存菜单界面缩放" ),
+             modern_option_text( "Saved zoom for the survival menu. You can also change it from the menu.", "保存生存菜单的缩放比例，也可直接在菜单内调整。" ),
+             std::vector<int_and_option>{ { 100, no_translation( "100%" ) },
+             { 125, no_translation( "125%" ) }, { 150, no_translation( "150%" ) } },
+             100, 100 );
         std::vector<int_and_option> hud_sizes;
         for( int percent = 25; percent <= 200; percent += 25 ) {
             hud_sizes.emplace_back( percent, no_translation( std::to_string( percent ) + "%" ) );
         }
         for( const auto &panel : fp3d_hud::panel_settings ) {
-            add( panel.option, page_id, no_translation( std::string( "现代 UI 大小：" ) + panel.label ),
-                 to_translation( "相对默认大小缩放，25%～200%，每档 25%。也可在 F5 模式设置的现代 UI 大小中拖动调整或恢复默认。" ),
+            add( panel.option, page_id, modern_option_text( std::string( "Modern UI Size: " ) + panel.english,
+                                     std::string( "现代 UI 大小：" ) + panel.label ),
+                 modern_option_text( "Scale from 25% to 200% in 25% steps. You can also adjust or reset this in the F5 modern interface settings.", "相对默认大小缩放，25%～200%，每档 25%。也可在 F5 模式设置的现代 UI 大小中拖动调整或恢复默认。" ),
                  hud_sizes, 100, 100 );
             add( panel.visibility_option, page_id,
-                 no_translation( std::string( "显示现代 UI：" ) + panel.label ),
-                 to_translation( "Show this modern HUD panel." ), true );
+                 modern_option_text( std::string( "Show Modern HUD: " ) + panel.english,
+                                     std::string( "显示现代 UI：" ) + panel.label ),
+                 modern_option_text( "Show this modern HUD panel.", "显示此现代 HUD 面板。" ), true );
         }
         // 3D 精灵大小只改变镜头前的显示尺寸，以脚底为锚点：地图坐标、碰撞体积、
         // 移动速度、交互范围与 2D 视角比例全部保持原版数值。
-        add( "FP3D_MONSTER_SCALE", page_id, to_translation( "3D 怪物大小 (%)" ),
-             to_translation( "3D 视角中怪物贴图的显示比例，50%～130%，默认 80%。以脚底为缩放锚点，不影响怪物在地图上的实际位置与碰撞。也可在 F5 模式设置中拖动调整。" ),
+        add( "FP3D_MONSTER_SCALE", page_id, modern_option_text( "3D Monster Size (%)", "3D 怪物大小 (%)" ),
+             modern_option_text( "Scale monster sprites from 50% to 130% (default 80%), anchored at their feet. Does not change position or collision. Also adjustable in F5.", "3D 视角中怪物贴图的显示比例，50%～130%，默认 80%。以脚底为缩放锚点，不影响怪物在地图上的实际位置与碰撞。也可在 F5 模式设置中拖动调整。" ),
              50, 130, 80 );
-        add( "FP3D_NPC_SCALE", page_id, to_translation( "3D NPC 大小 (%)" ),
-             to_translation( "3D 视角中 NPC 及其他人形角色贴图的显示比例，50%～130%，默认 80%。与怪物大小分开调整，以脚底为缩放锚点，不影响实际游戏规则。" ),
+        add( "FP3D_NPC_SCALE", page_id, modern_option_text( "3D NPC Size (%)", "3D NPC 大小 (%)" ),
+             modern_option_text( "Scale NPC and humanoid sprites from 50% to 130% (default 80%), separately from monsters. Does not change gameplay.", "3D 视角中 NPC 及其他人形角色贴图的显示比例，50%～130%，默认 80%。与怪物大小分开调整，以脚底为缩放锚点，不影响实际游戏规则。" ),
              50, 130, 80 );
-        add( "FP3D_PLAYER_VRM", page_id, to_translation( "玩家角色模型" ),
-             to_translation( "选择 playermodels 中的 VRM 或 PMX 文件。使用相对路径，留空时显示原版人物贴图。" ),
+        add( "FP3D_PLAYER_VRM", page_id, modern_option_text( "Player Character Model", "玩家角色模型" ),
+             modern_option_text( "Select a VRM or PMX from playermodels using a relative path. Leave blank to use the original sprite.", "选择 playermodels 中的 VRM 或 PMX 文件。使用相对路径，留空时显示原版人物贴图。" ),
              fp3d_vrm::default_game_model_selection(), 1024 );
-        add( "FP3D_PLAYER_LAST_3D", page_id, to_translation( "最近使用的 3D 玩家模型" ),
-             to_translation( "从原版人物贴图切回 3D 玩家模型时优先恢复此模型。" ), "", 1024 );
-        add( "FP3D_PLAYER_LAST_VRM", page_id, to_translation( "最近使用的 VRM" ),
-             to_translation( "旧版 VRM 模型选择记录。" ), "", 1024 );
-        add( "FP3D_PLAYER_LAST_PMX", page_id, to_translation( "最近使用的 MMD" ),
-             to_translation( "旧版 PMX 模型选择记录。" ), "", 1024 );
-        add( "FP3D_PLAYER_VRM_SCALE", page_id, to_translation( "玩家模型大小 (%)" ),
-             to_translation( "以脚底为锚点缩放 3D 玩家模型。" ), 50, 150, 100 );
-        add( "FP3D_PLAYER_VRM_BLINK", page_id, to_translation( "玩家模型自动眨眼" ),
-             to_translation( "使用人物模型自带的眨眼表情。" ), true );
-        add( "FP3D_PLAYER_VRM_GAZE", page_id, to_translation( "玩家模型眼球跟随" ),
-             to_translation( "使用模型的视线骨骼或表情跟随观察方向。" ), true );
-        add( "FP3D_PLAYER_VRM_SPRINGS", page_id, to_translation( "玩家模型辅助骨骼物理" ),
-             to_translation( "模拟头发、衣物及饰品的摆动。" ), true );
-        add( "FP3D_PLAYER_PHYSICS_QUALITY", page_id, to_translation( "玩家模型物理质量" ),
-             to_translation( "0 为关闭，1 为低，2 为中，3 为高。高质量会增加人物物理的处理开销。" ),
+        add( "FP3D_PLAYER_LAST_3D", page_id, modern_option_text( "Last Used 3D Player Model", "最近使用的 3D 玩家模型" ),
+             modern_option_text( "Restore this model when switching from the original sprite to 3D.", "从原版人物贴图切回 3D 玩家模型时优先恢复此模型。" ), "", 1024 );
+        add( "FP3D_PLAYER_LAST_VRM", page_id, modern_option_text( "Last Used VRM", "最近使用的 VRM" ),
+             modern_option_text( "Previous VRM selection.", "旧版 VRM 模型选择记录。" ), "", 1024 );
+        add( "FP3D_PLAYER_LAST_PMX", page_id, modern_option_text( "Last Used MMD", "最近使用的 MMD" ),
+             modern_option_text( "Previous PMX selection.", "旧版 PMX 模型选择记录。" ), "", 1024 );
+        add( "FP3D_PLAYER_VRM_SCALE", page_id, modern_option_text( "Player Model Size (%)", "玩家模型大小 (%)" ),
+             modern_option_text( "Scale the 3D avatar around its feet.", "以脚底为锚点缩放 3D 玩家模型。" ), 50, 150, 100 );
+        add( "FP3D_PLAYER_VRM_BLINK", page_id, modern_option_text( "Automatic Model Blinking", "玩家模型自动眨眼" ),
+             modern_option_text( "Use the model's built-in blink expression.", "使用人物模型自带的眨眼表情。" ), true );
+        add( "FP3D_PLAYER_VRM_GAZE", page_id, modern_option_text( "Model Eye Tracking", "玩家模型眼球跟随" ),
+             modern_option_text( "Use the model's bones or expressions to follow the viewing direction.", "使用模型的视线骨骼或表情跟随观察方向。" ), true );
+        add( "FP3D_PLAYER_VRM_SPRINGS", page_id, modern_option_text( "Player Model Secondary Physics", "玩家模型辅助骨骼物理" ),
+             modern_option_text( "Simulate movement of hair, clothing and accessories.", "模拟头发、衣物及饰品的摆动。" ), true );
+        add( "FP3D_PLAYER_PHYSICS_QUALITY", page_id, modern_option_text( "Player Model Physics Quality", "玩家模型物理质量" ),
+             modern_option_text( "0 is off, 1 low, 2 medium, 3 high. Higher quality uses more processing time.", "0 为关闭，1 为低，2 为中，3 为高。高质量会增加人物物理的处理开销。" ),
              0, 3, 2 );
-        add( "FP3D_PLAYER_WIND", page_id, to_translation( "人物风速联动" ),
-             to_translation( "天气和角色移动产生的相对来风会影响头发及衣物。" ), true );
-        add( "FP3D_PLAYER_VRM_OUTLINE", page_id, to_translation( "玩家模型描边" ),
-             to_translation( "使用人物材质自带的轮廓线。" ), true );
-        add( "FP3D_PLAYER_DISK_CACHE", page_id, to_translation( "人物磁盘缓存" ),
-             to_translation( "保存人物模型、贴图和动作等可重建数据，以便下次启动复用。" ), true );
-        add( "FP3D_PLAYER_CACHE_LIMIT", page_id, to_translation( "人物缓存上限 (MiB)" ),
-             to_translation( "超出容量时优先淘汰最久未使用的缓存。" ), 256, 8192, 2048 );
+        add( "FP3D_PLAYER_WIND", page_id, modern_option_text( "Player Model Wind", "人物风速联动" ),
+             modern_option_text( "Weather and player movement affect the wind on hair and clothing.", "天气和角色移动产生的相对来风会影响头发及衣物。" ), true );
+        add( "FP3D_PLAYER_VRM_OUTLINE", page_id, modern_option_text( "Player Model Outline", "玩家模型描边" ),
+             modern_option_text( "Use the outline built into the model's materials.", "使用人物材质自带的轮廓线。" ), true );
+        add( "FP3D_PLAYER_DISK_CACHE", page_id, modern_option_text( "Player Model Disk Cache", "人物磁盘缓存" ),
+             modern_option_text( "Save rebuildable model, texture and animation data for later launches.", "保存人物模型、贴图和动作等可重建数据，以便下次启动复用。" ), true );
+        add( "FP3D_PLAYER_CACHE_LIMIT", page_id, modern_option_text( "Player Model Cache Limit (MiB)", "人物缓存上限 (MiB)" ),
+             modern_option_text( "Evict the least recently used data when the cache is full.", "超出容量时优先淘汰最久未使用的缓存。" ), 256, 8192, 2048 );
 #endif
         add( "SIDEBAR_POSITION", page_id, to_translation( "Sidebar position" ),
              to_translation( "Switch between sidebar on the left or on the right side.  Requires restart." ),
@@ -2841,8 +2906,8 @@ void options_manager::add_options_graphics()
              display_list,
              display_list.front().first, COPT_CURSES_HIDE );
 #if defined(ENABLE_FP3D)
-        add( "FP3D_IRIS_BRIGHTNESS", page_id, to_translation( "Iris 光影亮度" ),
-             to_translation( "传给当前光影包的亮度参数。使用该参数的光影包会按自身算法调节亮度。" ),
+        add( "FP3D_IRIS_BRIGHTNESS", page_id, modern_option_text( "Iris Shader Brightness", "Iris 光影亮度" ),
+             modern_option_text( "Pass a brightness value to shader packs that support it.", "传给当前光影包的亮度参数。使用该参数的光影包会按自身算法调节亮度。" ),
              0.0f, 1.0f, 0.5f, 0.05f, COPT_CURSES_HIDE );
 #endif
 #endif
@@ -3747,7 +3812,7 @@ std::string options_manager::show( bool ingame, const bool world_options_only, b
                 }
                 case ItemType::GroupHeader: {
                     bool expanded = groups_state[it.group];
-                    std::string name = expanded ? "- " : "+ ";
+                    std::string name = menu_layout ? ( expanded ? "[-] " : "[+] " ) : ( expanded ? "- " : "+ " );
                     name += find_group( it.group ).name_.translated();
                     return std::make_pair( string_col( name, c_white ), string_col() );
                 }
@@ -3772,7 +3837,10 @@ std::string options_manager::show( bool ingame, const bool world_options_only, b
                     const std::string value_name = opt.getName() == "SURVIVAL_GUIDE_SEEN" ?
                                                    ( opt.value_as<bool>() ? _( "Ready to reset" ) :
                                                      _( "Pending next game entry" ) ) : opt.getValueName();
-                    string_col value( value_name, is_selected ? hilite( cLineColor ) : cLineColor );
+                    const nc_color displayed = menu_layout && hasPrerequisiteFulfilled &&
+                                               cLineColor == c_light_green ? c_white : cLineColor;
+                    string_col value( value_name, is_selected && !menu_layout ?
+                                      hilite( displayed ) : displayed );
 
                     return std::make_pair( name, value );
                 }
@@ -3801,6 +3869,19 @@ std::string options_manager::show( bool ingame, const bool world_options_only, b
         // 2 for the space between name and value column, 3 for the ">> "
         const size_t name_width = value_col - name_col - 2 - 3;
         const size_t value_width = getmaxx( w_options ) - value_col - ( menu_layout ? 3 : 0 );
+        std::vector<world_panel_style::button> row_chrome, header_chrome, footer_chrome;
+        const auto refresh = [&]( const catacurses::window &window,
+                                  const std::vector<world_panel_style::button> &chrome = {} ) {
+#if defined(TILES)
+            if( menu_layout ) {
+                world_panel_style::refresh_native( window, chrome );
+                return;
+            }
+#else
+            ( void )chrome;
+#endif
+            wnoutrefresh( window );
+        };
         //Draw options
         for( int i = iStartPos;
              i < std::min( iStartPos + iContentHeight, static_cast<int>( visible_items.size() ) ); i++ ) {
@@ -3819,30 +3900,28 @@ std::string options_manager::show( bool ingame, const bool world_options_only, b
             const PageItem &curr_item = page_items[visible_items[i]];
             auto name_value = fmt_name_value( curr_item, is_selected );
             if( menu_layout && is_selected ) {
-                mvwprintz( w_options, point( 0, line_pos ), hilite( c_white ),
-                           std::string( list_width, ' ' ) );
-                name_value.first.col = hilite( name_value.first.col );
-                mvwprintz( w_options, point( name_col, line_pos ), c_yellow, ">>" );
+                row_chrome.push_back( { 0, line_pos, list_width, false, true, true } );
+                name_value.first.col = c_yellow;
             }
 
             const std::string name = utf8_truncate( name_value.first.s, name_width );
             mvwprintz( w_options, point( name_col + 3, line_pos ), name_value.first.col, name );
 
             if( menu_layout && curr_item.type == ItemType::Option ) {
-                mvwprintz( w_options, point( value_col - 2, line_pos ), c_light_green, "<" );
-                mvwprintz( w_options, point( list_width - 2, line_pos ), c_light_green, ">" );
+                const nc_color button = is_selected ? c_yellow : c_light_gray;
+                row_chrome.push_back( { static_cast<int>( value_col ) - 4, line_pos, 3, false, is_selected } );
+                row_chrome.push_back( { list_width - 4, line_pos, 3, false, is_selected } );
+                mvwprintz( w_options, point( value_col - 4, line_pos ), button, "[<]" );
+                mvwprintz( w_options, point( list_width - 4, line_pos ), button, "[>]" );
                 const int value_offset = std::max( 0, ( static_cast<int>( value_width ) -
                                                   utf8_width( name_value.second.s ) ) / 2 );
-                trim_and_print( w_options, point( value_col + value_offset, line_pos ), value_width - value_offset,
+                trim_and_print( w_options, point( value_col + value_offset, line_pos ),
+                                std::max<int>( 0, static_cast<int>( value_width ) - value_offset - 3 ),
                                 name_value.second.col, name_value.second.s );
             } else {
                 trim_and_print( w_options, point( value_col, line_pos ), value_width,
                                 name_value.second.col, name_value.second.s );
             }
-            if( menu_layout && row_height > 1 && curr_item.type != ItemType::BlankLine ) {
-                mvwhline( w_options, point( 0, line_pos + 1 ), LINE_OXOX, list_width );
-            }
-
             opt_line_map.emplace( visible_items[i], inclusive_rectangle<point>( point( name_col, line_pos ),
                                   point( getmaxx( w_options ) - 1, line_pos + row_height - 1 ) ) );
         }
@@ -3855,7 +3934,7 @@ std::string options_manager::show( bool ingame, const bool world_options_only, b
         .viewport_size( iContentHeight )
         .apply( w_options_border );
 
-        wnoutrefresh( w_options_border );
+        refresh( w_options_border );
 
         //Draw Tabs
         int tab_x = 0;
@@ -3870,7 +3949,8 @@ std::string options_manager::show( bool ingame, const bool world_options_only, b
                     ++y;
                 }
                 mvwprintz( w_options_header, point( x, y ),
-                           iCurrentPage == i ? hilite( c_light_green ) : c_light_green, label );
+                           iCurrentPage == i ? c_yellow : c_light_gray, label );
+                header_chrome.push_back( { x, y, width, false, iCurrentPage == i } );
                 opt_tab_map.emplace( i, inclusive_rectangle<point>( point( x, y ),
                                      point( x + width - 1, y ) ) );
                 x += width;
@@ -3898,14 +3978,14 @@ std::string options_manager::show( bool ingame, const bool world_options_only, b
             }
         }
 
-        wnoutrefresh( w_options_header );
+        refresh( w_options_header, header_chrome );
 
         const PageItem &curr_item = page_items[iCurrentLine];
         std::string tooltip = curr_item.fmt_tooltip( curr_item.group, cOPTIONS );
         if( menu_layout ) {
             const auto name_value = fmt_name_value( curr_item, false );
             fold_and_print( w_options_tooltip, point::zero, getmaxx( w_options_tooltip ),
-                            c_light_green, name_value.first.s );
+                            c_yellow, name_value.first.s );
         }
         fold_and_print( w_options_tooltip, point( 0, menu_layout ? 3 : 0 ),
                         getmaxx( w_options_tooltip ), c_white, tooltip );
@@ -3914,15 +3994,17 @@ std::string options_manager::show( bool ingame, const bool world_options_only, b
             werase( w_options_footer );
             footer_map.clear();
             const std::string back = std::string( "[ " ) + _( "Back" ) + " ]";
-            const std::string apply = std::string( "[ " ) + _( "Apply" ) + " ]";
+            const std::string apply = std::string( "[ " ) + fp3d_ui::text( "Apply", "应用" ) + " ]";
             const int apply_x = list_width / 2;
             mvwprintz( w_options_footer, point::zero, c_white, back );
-            mvwprintz( w_options_footer, point( apply_x, 0 ), c_light_green, apply );
+            mvwprintz( w_options_footer, point( apply_x, 0 ), c_yellow, apply );
+            footer_chrome.push_back( { 0, 0, utf8_width( back ) } );
+            footer_chrome.push_back( { apply_x, 0, utf8_width( apply ), true } );
             footer_map.emplace( 0, inclusive_rectangle<point>( point::zero,
                                 point( utf8_width( back ) - 1, 0 ) ) );
             footer_map.emplace( 1, inclusive_rectangle<point>( point( apply_x, 0 ),
                                 point( apply_x + utf8_width( apply ) - 1, 0 ) ) );
-            wnoutrefresh( w_options_footer );
+            refresh( w_options_footer, footer_chrome );
         }
 
         if( ingame && iCurrentPage == iWorldOptPage ) {
@@ -3930,9 +4012,9 @@ std::string options_manager::show( bool ingame, const bool world_options_only, b
             wprintz( w_options_tooltip, c_white, "%s",
                      _( "Some of these options may produce unexpected results if changed." ) );
         }
-        wnoutrefresh( w_options_tooltip );
+        refresh( w_options_tooltip );
 
-        wnoutrefresh( w_options );
+        refresh( w_options, row_chrome );
     } );
 
     while( true ) {
@@ -4044,7 +4126,7 @@ std::string options_manager::show( bool ingame, const bool world_options_only, b
                 }
             }
             coord = ctxt.get_coordinates_text( w_options_header );
-            if( !found_opt && coord.has_value() ) {
+            if( !found_opt && coord.has_value() && ( !menu_layout || action == "SELECT" ) ) {
                 // option category tabs
                 bool new_val = false;
                 const int psize = pages_.size();
@@ -4071,8 +4153,10 @@ std::string options_manager::show( bool ingame, const bool world_options_only, b
                     iCurrentLine = clamp<int>( p.first, 0, psize - 1 );
                 } ) > 0;
                 if( found_opt && action == "SELECT" ) {
-                    action = menu_layout && coord->x == list_width / 2 - 2 ? "LEFT" :
-                             menu_layout && coord->x == list_width - 2 ? "RIGHT" : "CONFIRM";
+                    const int previous = list_width / 2 - 4;
+                    const int next = list_width - 4;
+                    action = menu_layout && coord->x >= previous && coord->x < previous + 3 ? "LEFT" :
+                             menu_layout && coord->x >= next && coord->x < next + 3 ? "RIGHT" : "CONFIRM";
                 }
             }
         }

@@ -6,6 +6,7 @@
 #include <list>
 #include <map>
 #include <memory>
+#include <optional>
 #include <set>
 #include <string>
 #include <string_view>
@@ -221,7 +222,8 @@ class avatar : public Character
         void try_to_sleep( const time_duration &dur );
         void set_pos_abs_only( const tripoint_abs_ms &loc );
         /** Handles reading effects and returns true if activity started */
-        bool read( item_location &book, item_location ereader = {} );
+        bool read( item_location &book, item_location ereader = {}, bool until_level = false );
+        bool can_study_until_level( const item &book ) const;
         /** Note that we've read a book at least once. **/
         bool has_identified( const itype_id &item_id ) const override;
         void identify( const item &item ) override;
@@ -240,7 +242,7 @@ class avatar : public Character
             bool did_smash;
             bool success;
         };
-        smash_result smash( tripoint_bub_ms &smashp );
+        smash_result smash( tripoint_bub_ms &smashp, bool pulp_corpses = true );
 
         /**
          * Opens the targeting menu to pull a nearby creature towards the character.
@@ -288,6 +290,9 @@ class avatar : public Character
 
         // checks if the point is blocked based on characters current aiming state
         bool cant_see( const tripoint_bub_ms &p ) const;
+        bool set_realtime_view_heading( std::optional<int> degrees );
+        bool outside_realtime_view( double dx, double dy ) const;
+        bool outside_realtime_view( const tripoint_abs_ms &target ) const;
 
         // rebuilds the full aim cache for the character if it is dirty
         void rebuild_aim_cache() const;
@@ -440,6 +445,8 @@ class avatar : public Character
 
         // true when the space is still visible when aiming
         mutable cata::mdarray<bool, point_bub_ms> aim_cache;
+        std::optional<int> realtime_view_heading;
+        std::array<double, 2> realtime_view_forward = { 0.0, -1.0 };
 };
 
 avatar &get_avatar();

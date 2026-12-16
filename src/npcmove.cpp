@@ -30,6 +30,7 @@
 #include "bodypart.h"
 #include "calendar.h"
 #include "cata_algo.h"
+#include "cata_scope_helpers.h"
 #include "character.h"
 #include "character_attire.h"
 #include "character_id.h"
@@ -75,7 +76,9 @@
 #include "monster.h"
 #include "mtype.h"
 #include "npc.h"
+#include "npc_orders.h"
 #include "npc_attack.h"
+#include "fp3d_npc_dialogue.h"
 #include "npc_opinion.h"
 #include "npctalk.h"
 #include "omdata.h"
@@ -102,6 +105,11 @@
 #include "units.h"
 #include "value_ptr.h"
 #include "veh_type.h"
+#include "realtime_collision.h"
+#include "realtime_mount.h"
+#include "realtime_npc_work.h"
+#include "realtime_vehicle.h"
+#include "realtime_regions.h"
 #include "vehicle.h"
 #include "vehicle_selector.h"
 #include "viewer.h"
@@ -928,14 +936,22 @@ void npc::assess_danger()
                 is_too_close |= too_close( critter.pos_bub(), guy.lock()->pos_bub(), def_radius );
             }
         }
-        // ignore distant monsters that our rules prevent us from attacking
-        if( !is_too_close && is_player_ally() && !ok_by_rules( critter, dist, scaled_distance ) ) {
+        // Visible monsters can be recognized before they enter immediate striking
+        // distance. Explicit no-move, hold-fire and conditional orders still win.
+        constexpr int realtime_response_range = 12;
+        const bool realtime_response = get_creature_tracker().continuous_projection() &&
+                                       dist <= realtime_response_range && critter_threat > 0.f &&
+                                       ( !is_player_ally() || rules.engagement == combat_engagement::CLOSE ||
+                                         rules.engagement == combat_engagement::ALL );
+        if( !is_too_close && !realtime_response && is_player_ally() &&
+            !ok_by_rules( critter, dist, scaled_distance ) ) {
             continue;
         }
-        // prioritize the biggest, nearest threats, or the biggest threats that are threatening
-        // us or an ally
-        float priority = std::max( critter_threat - 2.0f * ( scaled_distance - 1.0f ),
-                                   is_too_close ? critter_threat : 0.0f );
+        // A small floor keeps distant ordinary monsters from being discarded
+        // while leaving nearby and high-threat targets above them.
+        const float baseline = is_too_close ? critter_threat : 0.0f;
+        const float priority = std::max( critter_threat - 2.0f * ( scaled_distance - 1.0f ),
+                                         realtime_response ? std::max( baseline, 2.0f ) : baseline );
         cur_threat_map[direction_from( pos_bub(), critter.pos_bub() )] += priority;
         if( priority > highest_priority ) {
             highest_priority = priority;
@@ -1250,7 +1266,12 @@ void npc::regen_ai_cache()
     auto i = std::begin( ai_cache.sound_alerts );
     creature_tracker &creatures = get_creature_tracker();
     if( has_trait( trait_RETURN_TO_START_POS ) ) {
-        if( !ai_cache.guard_pos ) {
+        // Static guards otherwise spend every turn returning to their own tile.
+        // Retain the native idle rule when the multiplayer assignment ends.
+        if( is_following() && is_player_ally() &&
+            ( !realtime::online_guests().empty() || maybe_get_value( "mp_follow_player" ) ) ) {
+            ai_cache.guard_pos.reset();
+        } else if( !ai_cache.guard_pos ) {
             ai_cache.guard_pos = pos_abs();
         }
     }
@@ -1482,16 +1503,21 @@ void npc::move()
         action = npc_goto_to_this_pos;
     }
 
+    avatar *leader = npc_orders::leader( *this );
+    if( leader && !here.inbounds( leader->pos_abs() ) ) {
+        leader = nullptr;
+    }
     // check if in vehicle before doing any other follow activities
-    if( action == npc_undecided && is_walking_with() && player_character.in_vehicle &&
+    if( action == npc_undecided && is_walking_with() && leader && leader->in_vehicle &&
         !in_vehicle ) {
         action = npc_follow_embarked;
         path.clear();
     }
 
-    if( action == npc_undecided && is_walking_with() && rules.has_flag( ally_rule::follow_close ) &&
-        rl_dist( pos_bub(), player_character.pos_bub() ) > follow_distance() &&
-        !( player_character.in_vehicle &&
+    if( action == npc_undecided && is_walking_with() && leader &&
+        rules.has_flag( ally_rule::follow_close ) &&
+        rl_dist( pos_bub(), leader->pos_bub( here ) ) > follow_distance() &&
+        !( leader->in_vehicle &&
            in_vehicle ) && !has_flag( json_flag_CANNOT_MOVE ) ) {
         action = npc_follow_player;
     }
@@ -1565,15 +1591,15 @@ void npc::move()
         }
 
         // check if in vehicle before rushing off to fetch things
-        if( is_walking_with() && player_character.in_vehicle && !has_flag( json_flag_CANNOT_MOVE ) ) {
+        if( is_walking_with() && leader && leader->in_vehicle && !has_flag( json_flag_CANNOT_MOVE ) ) {
             action = npc_follow_embarked;
             path.clear();
         } else if( fetching_item ) {
             // Set to true if find_item() found something
             action = npc_pickup;
         } else if( is_following() && !has_flag( json_flag_CANNOT_MOVE ) ) {
-            // No items, so follow the player?
-            action = npc_follow_player;
+            // Keep the assignment through disconnects without walking toward the host.
+            action = leader ? npc_follow_player : npc_pause;
         }
         // Friendly NPCs who are followers/ doing tasks for the player should never get here.
         // This will revert them to a dynamic NPC state.
@@ -1594,9 +1620,9 @@ void npc::move()
     if( ai_cache.danger > 0 && target != nullptr &&
         (
             ( action == npc_follow_embarked && in_vehicle ) ||
-            ( action == npc_follow_player &&
-              ( rl_dist( pos_bub(), player_character.pos_bub() ) <= follow_distance() ||
-                posz() != player_character.posz() ) )
+            ( action == npc_follow_player && leader &&
+              ( rl_dist( pos_bub(), leader->pos_bub( here ) ) <= follow_distance() ||
+                posz() != leader->posz() ) )
         ) && !has_flag( json_flag_CANNOT_ATTACK ) ) {
         action = method_of_attack();
     }
@@ -1620,8 +1646,16 @@ void npc::execute_action( npc_action action )
                name, target, npc_action_name(action));
     */
 
-    Character &player_character = get_player_character();
     map &here = get_map();
+    avatar *target_player = action == npc_follow_player || action == npc_follow_embarked ?
+                            npc_orders::leader( *this ) : &get_avatar();
+    if( !target_player || ( ( action == npc_follow_player || action == npc_follow_embarked ) &&
+                            !here.inbounds( target_player->pos_abs() ) ) ) {
+        path.clear();
+        move_pause();
+        return;
+    }
+    Character &player_character = *target_player;
     switch( action ) {
         case npc_do_attack:
             if( has_flag( json_flag_CANNOT_ATTACK ) ) {
@@ -1829,19 +1863,24 @@ void npc::execute_action( npc_action action )
 
         case npc_follow_embarked: {
             const optional_vpart_position vp = here.veh_at( player_character.pos_bub() );
-            if( !vp ) {
-                debugmsg( "Following an embarked player with no vehicle at their location?" );
+            vehicle *const veh = realtime_action_out ? realtime::passenger_vehicle( here, player_character ) :
+                                 veh_pointer_or_null( vp );
+            if( !veh ) {
+                if( !realtime_action_out ) {
+                    debugmsg( "Following an embarked player with no vehicle at their location?" );
+                }
                 // TODO: change to wait? - for now pause
                 move_pause();
                 break;
             }
-            vehicle *const veh = &vp->vehicle();
-
             // Try to find the last destination
             // This is mount point, not actual position
             point_rel_ms last_dest( INT_MIN, INT_MIN );
-            if( !path.empty() && veh_pointer_or_null( here.veh_at( path[path.size() - 1] ) ) == veh ) {
-                last_dest = vp->mount_pos();
+            if( !path.empty() ) {
+                const auto last = here.veh_at( path.back() );
+                if( veh_pointer_or_null( last ) == veh ) {
+                    last_dest = realtime_action_out ? last->mount_pos() : vp->mount_pos();
+                }
             }
 
             // Prioritize last found path, then seats
@@ -1868,6 +1907,12 @@ void npc::execute_action( npc_action action )
 
                 const vehicle_part &pt = vp.part();
 
+                if( realtime_action_out && passenger != this ) {
+                    const npc *const assigned = pt.crew();
+                    if( ( assigned && assigned != this ) || vp.obstacle_at_part() ) {
+                        continue;
+                    }
+                }
                 int priority = 0;
 
                 if( vp.mount_pos() == last_dest ) {
@@ -1890,6 +1935,21 @@ void npc::execute_action( npc_action action )
                 }
 
                 seats.emplace_back( priority, static_cast<int>( vp.part_index() ) );
+            }
+
+            if( realtime_action_out && my_spot >= 0 ) {
+                // Native map paths cannot distinguish overlapping projected mounts.
+                // Keep the normal seat preferences but route inside the chassis.
+                if( !controlling_vehicle && my_spot < 3 && !has_flag( json_flag_CANNOT_MOVE ) ) {
+                    const int next = realtime::next_cabin_seat( here, *veh, *this, seats, my_spot );
+                    if( next >= 0 && move_effects( false ) ) {
+                        const vehicle_part &part = veh->part( next );
+                        realtime_action_out->walk = realtime_walk_target{ veh->abs_part_pos( part ), part.mount };
+                        break;
+                    }
+                }
+                move_pause();
+                break;
             }
 
             if( my_spot >= 3 ) {
@@ -1935,7 +1995,9 @@ void npc::execute_action( npc_action action )
 
         break;
         case npc_talk_to_player:
-            get_avatar().talk_to( get_talker_for( this ) );
+            if( !get_creature_tracker().continuous_projection() ) {
+                get_avatar().talk_to( get_talker_for( this ) );
+            }
             set_moves( 0 );
             break;
 
@@ -2522,7 +2584,7 @@ npc_action npc::address_needs( float danger )
 
     if( one_in( 3 ) ) {
         if( get_perceived_pain() >= 15 ) {
-            if( !activate_bionic_by_id( bio_painkiller ) && has_painkiller() && !took_painkiller() ) {
+            if( !activate_bionic_by_id( bio_painkiller ) && !took_painkiller() && has_painkiller() ) {
                 return npc_use_painkiller;
             }
         } else {
@@ -2890,7 +2952,10 @@ bool npc::update_path( const tripoint_bub_ms &p, const bool no_bashing, bool for
 
     if( !path.empty() ) {
         const tripoint_bub_ms &last = path[path.size() - 1];
-        if( last == p && ( path[0].z() != posz() || rl_dist( path[0], pos_bub() ) <= 1 ) ) {
+        const tripoint_bub_ms &next = path.front();
+        if( last == p && ( next.z() != posz() ||
+                          ( rl_dist( next, pos_bub() ) <= 1 &&
+                            ( !realtime_action_out || can_move_to( next, no_bashing ) ) ) ) ) {
             // Our path already leads to that point, no need to recalculate
             return true;
         }
@@ -2936,6 +3001,10 @@ bool npc::can_move_to( const tripoint_bub_ms &p, bool no_bashing ) const
 {
     map &here = get_map();
 
+    if( realtime_action_out && is_mounted() &&
+        ( realtime::mount_blocked( *this, here, p ) || !here.passable_through( p ) ) ) {
+        return false;
+    }
     // Allow moving into any bashable spots, but penalize them during pathing
     // Doors are not passable for hallucinations
     return( rl_dist( pos_bub(), p ) <= 1 && here.has_floor_or_water( p ) &&
@@ -2944,6 +3013,15 @@ bool npc::can_move_to( const tripoint_bub_ms &p, bool no_bashing ) const
                     !is_hallucination() ) ||
               ( !no_bashing && here.bash_rating( smash_ability(), p ) > 0 ) )
           );
+}
+
+npc::realtime_action npc::choose_realtime_action()
+{
+    realtime_action result;
+    restore_on_out_of_scope restore_action( realtime_action_out );
+    realtime_action_out = &result;
+    move();
+    return result;
 }
 
 void npc::move_to( const tripoint_bub_ms &pt, bool no_bashing, std::set<tripoint_bub_ms> *nomove )
@@ -2991,6 +3069,9 @@ void npc::move_to( const tripoint_bub_ms &pt, bool no_bashing, std::set<tripoint
         // On the same level? Not so much. Something weird happened
         path.clear();
         move_pause();
+        if( realtime_action_out ) {
+            return;
+        }
     }
     creature_tracker &creatures = get_creature_tracker();
     bool attacking = false;
@@ -3031,7 +3112,7 @@ void npc::move_to( const tripoint_bub_ms &pt, bool no_bashing, std::set<tripoint
         // Let NPCs push each other when non-hostile
         // TODO: Have them attack each other when hostile
         npc *np = dynamic_cast<npc *>( critter );
-        if( np != nullptr && !np->in_sleep_state() ) {
+        if( !realtime_action_out && np != nullptr && !np->in_sleep_state() ) {
             std::unique_ptr<std::set<tripoint_bub_ms>> newnomove;
             std::set<tripoint_bub_ms> *realnomove;
             if( nomove != nullptr ) {
@@ -3079,6 +3160,11 @@ void npc::move_to( const tripoint_bub_ms &pt, bool no_bashing, std::set<tripoint
         }
     }
 
+    if( realtime_action_out && is_mounted() &&
+        ( p.z() != pos.z() || !here.passable_through( p ) || realtime::mount_blocked( *this, here, p ) ) ) {
+        set_moves( 0 );
+        return;
+    }
     Character &player_character = get_player_character();
     if( p.z() != pos.z() ) {
         // Z-level move
@@ -3096,6 +3182,27 @@ void npc::move_to( const tripoint_bub_ms &pt, bool no_bashing, std::set<tripoint
         attack_air( p );
         move_pause();
     } else if( here.passable_through( p ) && !here.has_flag( ter_furn_flag::TFLAG_DOOR, p ) ) {
+        if( realtime_action_out && square_dist( pos, p ) == 1 ) {
+            const optional_vpart_position destination_part = here.veh_at( p );
+            if( is_mounted() && ( in_vehicle || !mounted_creature->move_effects( false ) ) ) {
+                set_moves( 0 );
+                return;
+            }
+            const auto seat = destination_part.part_with_feature( VPFLAG_BOARDABLE, true );
+            vehicle *const cabin = realtime::passenger_vehicle( here, *this );
+            const bool same_cabin = cabin && seat && &seat->vehicle() == cabin;
+            const bool crosses_moving_vehicle = !same_cabin &&
+                    ( ( cabin && realtime::vehicle_in_motion( *cabin ) ) ||
+                      ( destination_part && realtime::vehicle_in_motion( destination_part->vehicle() ) ) );
+            if( ( in_vehicle && !cabin ) || controlling_vehicle || crosses_moving_vehicle ||
+                ( seat && seat->part().has_flag( vp_flag::passenger_flag ) &&
+                  seat->part().passenger_id != getID() ) ) {
+                move_pause();
+                return;
+            }
+            realtime_action_out->walk = realtime_walk_target{ here.get_abs( p ), std::nullopt };
+            return;
+        }
         bool diag = trigdist && pos.x() != p.x() && pos.y() != p.y();
         if( is_mounted() ) {
             const double base_moves = run_cost( here.combined_movecost( pos, p ),
@@ -3151,65 +3258,79 @@ void npc::move_to( const tripoint_bub_ms &pt, bool no_bashing, std::set<tripoint
     }
 
     if( moved ) {
-        make_footstep_noise();
-        const tripoint_bub_ms old_pos = pos;
-        setpos( here, p );
-        if( old_pos.x() - p.x() < 0 ) {
-            facing = FacingDirection::RIGHT;
-        } else {
-            facing = FacingDirection::LEFT;
-        }
-        if( is_mounted() ) {
-            if( mounted_creature->pos_abs() != pos_abs() ) {
-                mounted_creature->setpos( pos_abs() );
-                mounted_creature->facing = facing;
-                mounted_creature->process_triggers();
-                here.creature_in_field( *mounted_creature );
-                here.creature_on_trap( *mounted_creature );
-            }
-        }
-        if( here.has_flag( ter_furn_flag::TFLAG_UNSTABLE, pos ) &&
-            !here.has_vehicle_floor( pos ) ) {
-            add_effect( effect_bouldering, 1_turns, true );
-        } else if( has_effect( effect_bouldering ) ) {
-            remove_effect( effect_bouldering );
-        }
-
-        if( here.has_flag_ter_or_furn( ter_furn_flag::TFLAG_NO_SIGHT, pos ) ) {
-            add_effect( effect_no_sight, 1_turns, true );
-        } else if( has_effect( effect_no_sight ) ) {
-            remove_effect( effect_no_sight );
-        }
-
-        if( in_vehicle ) {
-            here.unboard_vehicle( old_pos );
-        }
-
-        // Close doors behind self (if you can)
-        if( ( rules.has_flag( ally_rule::close_doors ) && is_player_ally() ) && !is_hallucination() ) {
-            doors::close_door( here, *this, old_pos );
-        }
-        // Lock doors as well
-        if( ( rules.has_flag( ally_rule::lock_doors ) && is_player_ally() ) && !is_hallucination() ) {
-            doors::lock_door( here, *this, old_pos );
-        }
-
-        if( here.veh_at( p ).part_with_feature( VPFLAG_BOARDABLE, true ) ) {
-            here.board_vehicle( p, this );
-        }
-        here.creature_on_trap( *this );
-        here.creature_in_field( *this );
-
-        if( will_be_cramped_in_vehicle_tile( here, here.get_abs( p ) ) ) {
-            if( !has_effect( effect_cramped_space ) ) {
-                add_msg_if_player_sees( *this, m_warning,
-                                        string_format( _( "%s has to really cram their huge body to fit." ), disp_name() ) );
-            }
-            add_effect( effect_cramped_space, 2_turns, true );
-        }
+        finish_move_to( here, p );
     }
 }
 
+void npc::finish_move_to( map &here, const tripoint_bub_ms &p,
+                          std::optional<std::array<double, 2>> offset )
+{
+    if( !offset ) {
+        make_footstep_noise();
+    }
+    const tripoint_bub_ms old_pos = pos_bub( here );
+    if( in_vehicle && get_creature_tracker().continuous_projection() ) {
+        here.unboard_passenger( *this, old_pos );
+    }
+    setpos( here, p );
+    if( offset ) {
+        set_realtime_tile_position( ( *offset )[0], ( *offset )[1] );
+        make_footstep_noise();
+    }
+    if( old_pos.x() - p.x() < 0 ) {
+        facing = FacingDirection::RIGHT;
+    } else {
+        facing = FacingDirection::LEFT;
+    }
+    if( is_mounted() ) {
+        if( mounted_creature->pos_abs() != pos_abs() ) {
+            mounted_creature->setpos( pos_abs() );
+            mounted_creature->facing = facing;
+            mounted_creature->process_triggers();
+            here.creature_in_field( *mounted_creature );
+            here.creature_on_trap( *mounted_creature );
+        }
+    }
+    if( here.has_flag( ter_furn_flag::TFLAG_UNSTABLE, old_pos ) &&
+        !here.has_vehicle_floor( old_pos ) ) {
+        add_effect( effect_bouldering, 1_turns, true );
+    } else if( has_effect( effect_bouldering ) ) {
+        remove_effect( effect_bouldering );
+    }
+
+    if( here.has_flag_ter_or_furn( ter_furn_flag::TFLAG_NO_SIGHT, old_pos ) ) {
+        add_effect( effect_no_sight, 1_turns, true );
+    } else if( has_effect( effect_no_sight ) ) {
+        remove_effect( effect_no_sight );
+    }
+
+    if( in_vehicle ) {
+        here.unboard_vehicle( old_pos );
+    }
+
+    // Close doors behind self (if you can)
+    if( ( rules.has_flag( ally_rule::close_doors ) && is_player_ally() ) && !is_hallucination() ) {
+        doors::close_door( here, *this, old_pos );
+    }
+    // Lock doors as well
+    if( ( rules.has_flag( ally_rule::lock_doors ) && is_player_ally() ) && !is_hallucination() ) {
+        doors::lock_door( here, *this, old_pos );
+    }
+
+    if( here.veh_at( p ).part_with_feature( VPFLAG_BOARDABLE, true ) ) {
+        here.board_vehicle( p, this );
+    }
+    here.creature_on_trap( *this );
+    here.creature_in_field( *this );
+
+    if( will_be_cramped_in_vehicle_tile( here, here.get_abs( p ) ) ) {
+        if( !has_effect( effect_cramped_space ) ) {
+            add_msg_if_player_sees( *this, m_warning,
+                                    string_format( _( "%s has to really cram their huge body to fit." ), disp_name() ) );
+        }
+        add_effect( effect_cramped_space, 2_turns, true );
+    }
+}
 
 void npc::move_to_next()
 {
@@ -3777,9 +3898,38 @@ void npc::pick_up_item()
 
     // We're adjacent to the item; grab it!
 
-    auto picked_up = pick_up_item_map( wanted_item_pos );
-    if( picked_up.empty() && has_cargo ) {
-        picked_up = pick_up_item_vehicle( vp->vehicle(), vp->part_index() );
+    const bool live = get_creature_tracker().continuous_projection();
+    std::list<item> picked_up;
+    if( live ) {
+        // Each successful transfer changes both carrying capacity and pocket
+        // space. Never let overflow replace the held item or fall at our feet.
+        const auto take = [&]( auto stack ) {
+            for( auto it = stack.begin(); it != stack.end(); ) {
+                if( !::good_for_pickup( *it, *this, wanted_item_pos ) ||
+                    !try_add( *it, nullptr, nullptr, false ) ) {
+                    ++it;
+                    continue;
+                }
+                invalidate_weight_carried_cache();
+                worst_item_value = std::min( worst_item_value, static_cast<int>( value( *it ) ) );
+                // Three entries suffice for the plural message. Avoid
+                // retaining a second copy of every container in a large pile.
+                if( picked_up.size() < 3 ) {
+                    picked_up.push_back( *it );
+                }
+                it = stack.erase( it );
+            }
+        };
+        take( here.i_at( wanted_item_pos ) );
+        if( picked_up.empty() && has_cargo && !vp->vehicle().is_moving() &&
+            !here.veh_at( wanted_item_pos ).part_with_feature( "CARGO_LOCKING", true ) ) {
+            take( vp->items() );
+        }
+    } else {
+        picked_up = pick_up_item_map( wanted_item_pos );
+        if( picked_up.empty() && has_cargo ) {
+            picked_up = pick_up_item_vehicle( vp->vehicle(), vp->part_index() );
+        }
     }
 
     if( picked_up.empty() ) {
@@ -3809,13 +3959,16 @@ void npc::pick_up_item()
         }
     }
 
-    for( item &it : picked_up ) {
-        int itval = value( it );
-        if( itval < worst_item_value ) {
-            worst_item_value = itval;
+    if( live ) {
+        // The pickup was completed from an adjacent tile. Its last local
+        // step must not redirect the next travel decision to the empty pile.
+        path.clear();
+    } else {
+        for( item &it : picked_up ) {
+            worst_item_value = std::min( worst_item_value, static_cast<int>( value( it ) ) );
+            i_add( it );
+            mod_moves( -get_speed() );
         }
-        i_add( it );
-        mod_moves( -get_speed() );
     }
 
     fetching_item = false;
@@ -4067,15 +4220,87 @@ bool npc::do_player_activity()
     const bool multi_type = activity ? activity.is_multi_type() : false;
     const int moves_before = moves;
     while( moves > 0 && activity ) {
+        // Keep the animal binding while walking. A classic destination would
+        // replace the activity and store only the tile the animal was on.
+        if( realtime_action_out && activity.id().str() == "ACT_FIND_MOUNT" ) {
+            map &here = get_map();
+            creature_tracker &tracker = get_creature_tracker();
+            monster *target = realtime::mount_search_target( activity, tracker );
+            const auto mount = target ? tracker.shared_monster( *target ) : nullptr;
+            if( mount && !in_vehicle && !is_mounted() && here.inbounds( mount->pos_abs() ) &&
+                posz() == mount->posz() && can_mount( *mount ) ) {
+                chosen_mount = mount;
+                if( realtime::within_interaction_reach( *this, *mount, here ) ) {
+                    chosen_mount.reset();
+                    revert_after_activity();
+                    mount_creature( *mount );
+                    return true;
+                }
+                const auto route = route_adjacent( *this, mount->pos_bub( here ) );
+                if( !route.empty() && route.front().z() == posz() &&
+                    square_dist( pos_bub( here ), route.front() ) == 1 &&
+                    route.front() != mount->pos_bub( here ) && !here.veh_at( route.front() ) ) {
+                    move_to( route.front(), true );
+                    set_moves( 0 );
+                    return true;
+                }
+            }
+            chosen_mount.reset();
+            revert_after_activity();
+            set_moves( 0 );
+            return true;
+        }
+        // Older modern saves may have a chapter in progress without the
+        // reader binding. Don't restart the actor or charge the device again.
+        if( realtime_action_out && activity.id().str() == "ACT_READ" &&
+            activity.str_values.empty() && activity.values.empty() ) {
+            if( activity.targets.size() != 1 || !activity.targets.front() ||
+                !activity.targets.front()->is_book() ) {
+                revert_after_activity();
+                set_moves( 0 );
+                return true;
+            }
+            const item_location &book = activity.targets.front();
+            activity.str_values = { "realtime_read", book->typeId().str() };
+            activity.values = { getID().get_value() };
+            activity.position = 0;
+            const auto device = book.parent_item();
+            if( device && device->is_estorage() ) {
+                activity.values.push_back( 0 );
+            }
+        }
+        // The AI may choose a different action next time. Never spend native
+        // moves on work also advanced by the fixed-step simulation.
+        if( realtime_action_out &&
+            ( ( activity.id().str() == "ACT_FISH" && activity.get_str_value( 0 ) == "realtime_tool" ) ||
+              read_activity_actor::is_realtime( activity ) || activity.id() == ACT_CRAFT ) ) {
+            realtime_action_out->work = activity.id();
+            set_moves( 0 );
+            return true;
+        }
         activity.do_turn( *this );
         if( !is_active() ) {
+            return true;
+        }
+        // Choosing a chapter may spend all AI moves. Register the child
+        // immediately so it does not wait for another AI decision.
+        if( realtime_action_out && multi_type && read_activity_actor::is_realtime( activity ) ) {
+            realtime_action_out->work = activity.id();
+            set_moves( 0 );
             return true;
         }
     }
     if( multi_type && moves == moves_before ) {
         mod_moves( -1 );
     }
-    /* if the activity is finished, grab any backlog or change the mission */
+    finish_player_activity();
+    return moves != old_moves;
+}
+
+void npc::finish_player_activity()
+{
+    // A deferred actor can finish outside the AI loop, including a child
+    // that auto-resumes its parent inside player_activity::do_turn.
     if( !has_destination() && !activity ) {
         // workaround: auto resuming craft activity may cause infinite loop
         while( !backlog.empty() && backlog.front().id() == ACT_CRAFT ) {
@@ -4096,7 +4321,6 @@ bool npc::do_player_activity()
             set_moves( 0 );
         }
     }
-    return moves != old_moves;
 }
 
 double npc::evaluate_weapon( item &maybe_weapon, bool can_use_gun, bool use_silent ) const
@@ -4499,6 +4723,24 @@ void npc::heal_self()
 
 void npc::use_painkiller()
 {
+    if( get_creature_tracker().continuous_projection() ) {
+        if( took_painkiller() ) {
+            return;
+        }
+        const item_location dose = realtime::npc_painkiller( *this );
+        if( !dose ) {
+            return;
+        }
+        const time_duration duration = get_consume_time( *dose );
+        const std::string label = dose->tname();
+        if( consume( dose ) != trinary::NONE ) {
+            add_msg_if_player_sees( *this, _( "%1$s takes some %2$s." ), disp_name(), label );
+            if( realtime_action_out ) {
+                realtime_action_out->consumption = duration;
+            }
+        }
+        return;
+    }
     // First, find the best painkiller for our pain level
     item *it = inv->most_appropriate_painkiller( get_pain() );
 
@@ -4508,7 +4750,7 @@ void npc::use_painkiller()
     } else {
         add_msg_if_player_sees( *this, _( "%1$s takes some %2$s." ), disp_name(), it->tname() );
         item_location loc = item_location( *this, it );
-        const time_duration &consume_time = get_consume_time( *loc );
+        const time_duration consume_time = get_consume_time( *loc );
         mod_moves( -to_moves<int>( consume_time ) );
         consume( loc );
     }
@@ -4652,6 +4894,9 @@ bool npc::consume_food_from_camp()
         int kcals_to_eat = std::min( desired_kcals, bcp->get_owner()->food_supply().kcal() );
 
         if( kcals_to_eat > 0 ) {
+            if( get_creature_tracker().continuous_projection() ) {
+                return bcp->serve_realtime_meal( *this, kcals_to_eat ) > 0;
+            }
             bcp->feed_workers( *this, bcp->camp_food_supply( -kcals_to_eat ) );
 
             return true;
@@ -4669,43 +4914,58 @@ bool npc::consume_food_from_camp()
 bool npc::consume_food()
 {
     float best_weight = 0.0f;
-    item *best_food = nullptr;
+    item_location best_food;
     bool consumed = false;
     int want_hunger = std::max( 0, get_hunger() );
     int want_quench = std::max( 0, get_thirst() );
 
-    const std::vector<item *> inv_food = cache_get_items_with( "is_food", &item::is_food );
-
-    if( inv_food.empty() ) {
+    const bool live = get_creature_tracker().continuous_projection();
+    bool has_food = false;
+    const auto consider = [&]( item *food, item *parent ) {
+        has_food = true;
+        const float weight = rate_food( *food, want_hunger, want_quench );
+        if( weight <= best_weight || !will_eat( *food ).success() ) {
+            return;
+        }
+        // Only resolve enclosing pockets for a candidate that can win.
+        const item_location location = form_loc_recursive( this, food, parent );
+        if( !live || realtime::npc_consumable( *this, location ) ) {
+            best_weight = weight;
+            best_food = location;
+        }
+    };
+    if( live ) {
+        // Preserve the real parent chain for ownership checks, unsealing
+        // and restacking. An item_on_person pointer loses its wrapper.
+        visit_items( [&]( item *food, item *parent ) {
+            if( food->is_food() ) {
+                consider( food, parent );
+            }
+            return VisitResponse::NEXT;
+        } );
+    } else {
+        for( item *food : cache_get_items_with( "is_food", &item::is_food ) ) {
+            consider( food, nullptr );
+        }
+    }
+    if( !has_food ) {
         if( !needs_food() ) {
             // TODO: Remove this and let player "exploit" hungry NPCs
             set_hunger( 0 );
             set_thirst( 0 );
         }
-    } else {
-        for( item * const &food_item : inv_food ) {
-            float cur_weight = rate_food( *food_item, want_hunger, want_quench );
-            // Note: will_eat is expensive, avoid calling it if possible
-            if( cur_weight > best_weight && will_eat( *food_item ).success() ) {
-                best_weight = cur_weight;
-                best_food = food_item;
-            }
-        }
-
-        // consume doesn't return a meaningful answer, we need to compare moves
-        if( best_food != nullptr ) {
-            const time_duration &consume_time = get_consume_time( *best_food );
-            consumed = consume( item_location( *this, best_food ) ) != trinary::NONE;
-            if( consumed ) {
-                // TODO: Message that "X begins eating Y?" Right now it appears to the player
-                //       that "Urist eats a carp roast" and then stands still doing nothing
-                //       for a while.
-                mod_moves( -to_moves<int>( consume_time ) );
-            } else {
+    } else if( best_food ) {
+        const time_duration consume_time = get_consume_time( *best_food );
+        consumed = consume( best_food ) != trinary::NONE;
+        if( !consumed ) {
+            if( !live ) {
                 debugmsg( "%s failed to consume %s", get_name(), best_food->tname() );
             }
+        } else if( realtime_action_out ) {
+            realtime_action_out->consumption = consume_time;
+        } else {
+            mod_moves( -to_moves<int>( consume_time ) );
         }
-
     }
 
     return consumed;
@@ -5001,6 +5261,50 @@ void npc::set_omt_destination()
                                "] in " << goal.to_string() << ".";
 }
 
+bool npc::prepare_realtime_travel()
+{
+    const tripoint_abs_omt from = pos_abs_omt();
+    auto &failure = ai_cache.travel_failure;
+    if( !has_omt_destination() || from == goal ) {
+        failure.reset();
+        path.clear();
+        omt_path.clear();
+        if( from == goal ) {
+            reach_omt_destination();
+        }
+        return false;
+    }
+
+    // Routes are stored in reverse. A saved route can end with the current
+    // tile, or a handover can strand the NPC away from its former route.
+    const auto next_ready = [&]() {
+        while( !omt_path.empty() && omt_path.back() == from ) {
+            omt_path.pop_back();
+        }
+        return !omt_path.empty() && omt_path.front() == goal && !omt_path.back().is_invalid() &&
+               square_dist( from, omt_path.back() ) == 1;
+    };
+    if( next_ready() ) {
+        failure.reset();
+        return true;
+    }
+    path.clear();
+    omt_path.clear();
+    if( failure && failure->from == from && failure->destination == goal &&
+        calendar::turn >= failure->attempted &&
+        calendar::turn - failure->attempted < time_between_npc_OM_moves ) {
+        return false;
+    }
+    omt_path = overmap_buffer.get_travel_path( from, goal, overmap_path_params::for_npc() ).points;
+    if( !next_ready() ) {
+        omt_path.clear();
+        failure = npc_short_term_cache::failed_route{ from, goal, calendar::turn };
+        return false;
+    }
+    failure.reset();
+    return true;
+}
+
 void npc::go_to_omt_destination()
 {
     map &here = get_map();
@@ -5011,6 +5315,11 @@ void npc::go_to_omt_destination()
             move_pause();
             return;
         }
+    }
+    if( get_creature_tracker().continuous_projection() && is_travelling() &&
+        !prepare_realtime_travel() ) {
+        move_pause();
+        return;
     }
     if( goal == no_goal_point || omt_path.empty() ) {
         add_msg_debug( debugmode::DF_NPC, "npc::go_to_destination with no goal" );
@@ -5035,21 +5344,26 @@ void npc::go_to_omt_destination()
         // this should be the square we are at.
         omt_path.pop_back();
     }
-    if( !omt_path.empty() ) {
-        point_rel_omt omt_diff = omt_path.back().xy() - omt_pos.xy();
-        if( omt_diff.x() > 3 || omt_diff.x() < -3 || omt_diff.y() > 3 || omt_diff.y() < -3 ) {
-            // we've gone wandering somehow, reset destination.
-            if( !is_player_ally() ) {
-                set_omt_destination();
-            } else {
-                talk_function::assign_guard( *this );
-            }
-            return;
+    if( omt_path.empty() ) {
+        move_pause();
+        return;
+    }
+    const point_rel_omt omt_diff = omt_path.back().xy() - omt_pos.xy();
+    if( omt_diff.x() > 3 || omt_diff.x() < -3 || omt_diff.y() > 3 || omt_diff.y() < -3 ) {
+        // we've gone wandering somehow, reset destination.
+        if( !is_player_ally() ) {
+            set_omt_destination();
+        } else {
+            talk_function::assign_guard( *this );
         }
+        return;
     }
     tripoint_bub_ms sm_tri = here.get_bub( project_to<coords::ms>( omt_path.back() ) );
     tripoint_bub_ms centre_sub = sm_tri + point( SEEX, SEEY );
-    path = here.route( *this, pathfinding_target::radius( centre_sub, 2 ) );
+    // Travel out of a live region must reach the actual edge before the
+    // overmap can take over. A radius of two can leave us short of it.
+    const bool exiting = get_creature_tracker().continuous_projection() && !here.inbounds( centre_sub );
+    path = here.route( *this, pathfinding_target::radius( centre_sub, exiting ? 0 : 2 ) );
     add_msg_debug( debugmode::DF_NPC, "%s going %s->%s", get_name(), omt_pos.to_string_writable(),
                    goal.to_string_writable() );
 
@@ -5331,11 +5645,17 @@ bool npc::complain()
         }
     }
 
+#if defined(_WIN32) && defined(TILES) && defined(ENABLE_FP3D)
+    const bool chatter = fp3d_npc_dialogue::keep_vanilla_chatter();
+#else
+    constexpr bool chatter = true;
+#endif
+    const bool very_sleepy = get_sleepiness() > sleepiness_levels::MASSIVE_SLEEPINESS - 100;
     // When tired, complain every 30 minutes
     // If massively tired, ignore restrictions
-    if( get_sleepiness() > sleepiness_levels::TIRED &&
+    if( ( chatter || very_sleepy ) && get_sleepiness() > sleepiness_levels::TIRED &&
         complain_about( sleepiness_string, 30_minutes, chat_snippets().snip_yawn.translated(),
-                        get_sleepiness() > sleepiness_levels::MASSIVE_SLEEPINESS - 100 ) )  {
+                        very_sleepy ) ) {
         return true;
     }
 
@@ -5352,7 +5672,7 @@ bool npc::complain()
 
     // Hunger every 3-6 hours
     // Since NPCs can't starve to death, respect the rules
-    if( get_hunger() > NPC_HUNGER_COMPLAIN &&
+    if( chatter && get_hunger() > NPC_HUNGER_COMPLAIN &&
         complain_about( hunger_string,
                         std::max( 3_hours, time_duration::from_minutes( 60 * 8 - get_hunger() ) ),
                         chat_snippets().snip_hungry.translated() ) ) {
@@ -5361,7 +5681,7 @@ bool npc::complain()
 
     // Thirst every 2 hours
     // Since NPCs can't dry to death, respect the rules
-    if( get_thirst() > NPC_THIRST_COMPLAIN &&
+    if( chatter && get_thirst() > NPC_THIRST_COMPLAIN &&
         complain_about( thirst_string, 2_hours, chat_snippets().snip_thirsty.translated() ) ) {
         return true;
     }

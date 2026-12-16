@@ -281,11 +281,51 @@ void draw_custom_explosion_curses( game &g,
 }
 } // namespace
 
+namespace
+{
+
+struct realtime_explosion {
+    std::vector<std::pair<tripoint_abs_ms, explosion_tile>> area;
+    std::chrono::steady_clock::time_point expires;
+};
+
+std::vector<realtime_explosion> realtime_explosions;
+
+void queue_realtime_explosion( const std::map<tripoint_bub_ms, explosion_tile> &area )
+{
+    if( area.empty() ) {
+        return;
+    }
+    constexpr std::size_t limit = 8;
+    if( realtime_explosions.size() >= limit ) {
+        realtime_explosions.erase( realtime_explosions.begin() );
+    }
+    const map &here = get_map();
+    realtime_explosion effect;
+    effect.area.reserve( area.size() );
+    for( const auto &entry : area ) {
+        effect.area.emplace_back( here.get_abs( entry.first ), entry.second );
+    }
+    effect.expires = std::chrono::steady_clock::now() + std::chrono::milliseconds( 180 );
+    realtime_explosions.push_back( std::move( effect ) );
+}
+
+} // namespace
+
 #if defined(TILES)
 void explosion_handler::draw_explosion( const tripoint_bub_ms &p, const int r, const nc_color &col )
 {
     if( test_mode ) {
         // avoid segfault from null tilecontext in tests
+        return;
+    }
+
+    if( get_creature_tracker().continuous_projection() ) {
+        std::map<tripoint_bub_ms, explosion_tile> area;
+        for( const tripoint_bub_ms &tile : get_map().points_in_radius( p, r, 0 ) ) {
+            area.emplace( tile, explosion_tile{ N_NO_NEIGHBORS, col, std::nullopt } );
+        }
+        queue_realtime_explosion( area );
         return;
     }
 
@@ -410,6 +450,11 @@ void explosion_handler::draw_custom_explosion(
         set_neighbors( pt + point::east, ngh, N_EAST, N_WEST );
         set_neighbors( pt + point::north, ngh, N_NORTH, N_SOUTH );
         set_neighbors( pt + point::south, ngh, N_SOUTH, N_NORTH );
+    }
+
+    if( get_creature_tracker().continuous_projection() ) {
+        queue_realtime_explosion( neighbors );
+        return;
     }
 
     // We need to save the layers because we will draw them in reverse order
@@ -577,6 +622,129 @@ void draw_native_menu_combat_effects()
     }
 }
 #endif
+namespace
+{
+struct realtime_effect {
+    std::vector<tripoint_abs_ms> path;
+    std::string hit_tile;
+    char glyph;
+    std::chrono::steady_clock::time_point start;
+    std::chrono::milliseconds frame_time;
+};
+
+std::vector<realtime_effect> realtime_effects;
+
+void append_realtime_effect( realtime_effect effect )
+{
+    constexpr size_t limit = 64;
+    if( realtime_effects.size() >= limit ) {
+        realtime_effects.erase( realtime_effects.begin() );
+    }
+    realtime_effects.emplace_back( std::move( effect ) );
+}
+
+void queue_realtime_hit( const tripoint_abs_ms &position, const std::string &tile )
+{
+    append_realtime_effect( { { position }, tile, '*', std::chrono::steady_clock::now(),
+                              std::chrono::milliseconds( 90 ) } );
+}
+} // namespace
+
+void game::queue_realtime_projectile( std::vector<tripoint_abs_ms> path, char bullet )
+{
+    if( !path.empty() ) {
+        append_realtime_effect( { std::move( path ), {}, bullet, std::chrono::steady_clock::now(),
+                                  std::chrono::milliseconds( 18 ) } );
+    }
+}
+
+void game::clear_realtime_combat_effects()
+{
+    realtime_effects.clear();
+    realtime_explosions.clear();
+#if defined(TILES)
+    if( tilecontext ) {
+        tilecontext->void_bullet();
+        tilecontext->void_hit();
+        tilecontext->void_custom_explosion();
+    }
+#endif
+}
+
+void game::draw_realtime_combat_effects( const map &here )
+{
+    if( uquit != QUIT_WATCH && get_option<bool>( "ANIMATIONS" ) &&
+        get_option<bool>( "ANIMATION_SCT" ) && !SCT.vSCT.empty() ) {
+        draw_sct();
+    }
+    if( realtime_effects.empty() && realtime_explosions.empty() ) {
+        return;
+    }
+#if defined(TILES)
+    if( tilecontext ) {
+        tilecontext->void_bullet();
+        tilecontext->void_hit();
+        tilecontext->void_custom_explosion();
+    }
+#endif
+    const auto now = std::chrono::steady_clock::now();
+    std::map<tripoint_bub_ms, explosion_tile> blast;
+    for( auto effect = realtime_explosions.begin(); effect != realtime_explosions.end(); ) {
+        if( now >= effect->expires ) {
+            effect = realtime_explosions.erase( effect );
+            continue;
+        }
+        for( const auto &entry : effect->area ) {
+            const tripoint_bub_ms local = here.get_bub( entry.first );
+            if( local.z() == ter_view_p.z() && here.inbounds( local ) && u.sees( here, local ) ) {
+                blast.insert_or_assign( local, entry.second );
+            }
+        }
+        ++effect;
+    }
+#if defined(TILES)
+    if( use_tiles && tilecontext ) {
+        if( !blast.empty() ) {
+            tilecontext->init_custom_explosion_layer( blast );
+        }
+    } else
+#endif
+    {
+        for( const auto &entry : blast ) {
+            const point screen( entry.first.x() - ter_view_p.x() + POSX,
+                                entry.first.y() - ter_view_p.y() + POSY );
+            mvwputch( w_terrain, screen, entry.second.color, '*' );
+        }
+    }
+    for( auto effect = realtime_effects.begin(); effect != realtime_effects.end(); ) {
+        const size_t frame = static_cast<size_t>( ( now - effect->start ) / effect->frame_time );
+        if( frame >= effect->path.size() ) {
+            effect = realtime_effects.erase( effect );
+            continue;
+        }
+        const tripoint_bub_ms pos = here.get_bub( effect->path[frame] );
+        if( here.inbounds( pos ) && u.sees( here, pos ) ) {
+#if defined(TILES)
+            if( use_tiles && tilecontext ) {
+                if( !effect->hit_tile.empty() ) {
+                    tilecontext->init_draw_hit( pos, effect->hit_tile );
+                } else {
+                    tilecontext->init_draw_bullet( pos, effect->glyph == '#' ?
+                                                   "animation_bullet_flame" : "animation_bullet_normal" );
+                }
+            } else
+#endif
+            if( pos.z() == ter_view_p.z() ) {
+                const point screen( pos.x() - ter_view_p.x() + POSX,
+                                    pos.y() - ter_view_p.y() + POSY );
+                mvwputch( w_terrain, screen, effect->hit_tile.empty() ? c_light_gray : c_light_red,
+                          effect->glyph );
+            }
+        }
+        ++effect;
+    }
+}
+
 /* Bullet Animation -- Maybe change this to animate the ammo itself flying through the air?*/
 // need to have a version where there is no player defined, possibly. That way shrapnel works as intended
 void game::draw_bullet( const tripoint_bub_ms &t, const int /*i*/,
@@ -687,6 +855,10 @@ void game::draw_hit_mon( const tripoint_bub_ms &p, const monster &m, const bool 
         return;
     }
 
+    if( get_creature_tracker().continuous_projection() ) {
+        queue_realtime_hit( get_map().get_abs( p ), m.type->id.str() );
+        return;
+    }
     if( !use_tiles ) {
         draw_hit_mon_curses( p, m, u, dead );
         return;
@@ -709,6 +881,10 @@ void game::draw_hit_mon( const tripoint_bub_ms &p, const monster &m, const bool 
 #else
 void game::draw_hit_mon( const tripoint_bub_ms &p, const monster &m, const bool dead )
 {
+    if( get_creature_tracker().continuous_projection() ) {
+        queue_realtime_hit( get_map().get_abs( p ), m.type->id.str() );
+        return;
+    }
     draw_hit_mon_curses( p, m, u, dead );
 }
 #endif
@@ -731,7 +907,7 @@ void game::draw_hit_player( const Character &p, const int dam )
         return;
     }
 
-    if( !use_tiles ) {
+    if( !use_tiles && !get_creature_tracker().continuous_projection() ) {
         draw_hit_player_curses( *this, p, dam );
         return;
     }
@@ -743,6 +919,11 @@ void game::draw_hit_player( const Character &p, const int dam )
 
     const std::string &type = p.is_avatar() ? ( p.male ? player_male : player_female )
                               : p.male ? npc_male : npc_female;
+
+    if( get_creature_tracker().continuous_projection() ) {
+        queue_realtime_hit( p.pos_abs(), type );
+        return;
+    }
 
 #if defined(ENABLE_FP3D)
     if( menu_demo_spectator_visibility() ) {
@@ -760,6 +941,10 @@ void game::draw_hit_player( const Character &p, const int dam )
 #else
 void game::draw_hit_player( const Character &p, const int dam )
 {
+    if( get_creature_tracker().continuous_projection() ) {
+        queue_realtime_hit( p.pos_abs(), "hit_player" );
+        return;
+    }
     draw_hit_player_curses( *this, p, dam );
 }
 #endif

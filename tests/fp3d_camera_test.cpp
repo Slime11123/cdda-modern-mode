@@ -14,6 +14,31 @@
 #include "player_helpers.h"
 #include "type_id.h"
 
+TEST_CASE( "continuous_rider_tracks_each_sample_without_a_second_interpolation",
+           "[fp3d][camera][realtime_native]" )
+{
+    fp3d_camera::rider_follower camera;
+    fp3d_camera::rider_pose rider;
+    const tripoint_abs_ms origin( 100000, -100000, 0 );
+    rider.world_x = origin.x() + .45;
+    rider.world_y = origin.y() - .25;
+    rider.continuous = true;
+    rider.vehicle_angle = 359.f;
+    camera.confirm( rider, 100 );
+    rider.world_x += .25;
+    rider.vehicle_angle = 2.f;
+    CHECK( camera.confirm( rider, 150 ) == Approx( 3.f ) );
+    const auto next = origin + tripoint_rel_ms::east;
+    CHECK( camera.relative_to( next, 150 ).x == Approx( -.30f ) );
+    CHECK( camera.relative_to( next, 150 ).y == Approx( -.25f ) );
+    rider.continuous = false;
+    camera.confirm( rider, 200 );
+    rider.world_x += 1;
+    camera.confirm( rider, 250 );
+    CHECK( camera.relative_to( next, 250 ).x == Approx( -.30f ) );
+    CHECK( camera.relative_to( next, 340 ).x == Approx( .70f ) );
+}
+
 TEST_CASE( "third_person_avatar_stays_partly_visible_up_close", "[fp3d][camera][avatar_fade]" )
 {
     using fp3d_camera::close_avatar_opacity;
@@ -87,6 +112,42 @@ TEST_CASE( "fp3d_third_person_boom_and_collision", "[fp3d][camera][third_person]
     const auto roof = clip_camera_eye( anchor, high.eye, []( const offset &p ) { return p.height >= 2.f; } );
     CHECK( roof.height < 2.f );
     CHECK( roof.height > 1.99f );
+}
+
+TEST_CASE( "third_person_pulls_the_camera_behind_the_shoulder", "[third_shoulder_aim]" )
+{
+    using namespace fp3d_camera;
+    const offset anchor{ 4.f, 6.f, 1.6f };
+    const auto normal = third_person_pose( anchor, 0.f, 0.f, third_default_distance );
+    const auto relaxed = third_person_shoulder_pose( anchor, 0.f, 0.f, third_default_distance, 0.f );
+    const auto aiming = third_person_shoulder_pose( anchor, 0.f, 0.f, third_default_distance, 1.f );
+    const auto halfway = third_person_shoulder_pose( anchor, 0.f, 0.f, third_default_distance, .5f );
+    CHECK( relaxed.eye.x == normal.eye.x );
+    CHECK( relaxed.eye.y == normal.eye.y );
+    CHECK( relaxed.eye.height == normal.eye.height );
+    CHECK( aiming.eye.x - anchor.x == Approx( .46f ) );
+    CHECK( halfway.eye.x == Approx( ( relaxed.eye.x + aiming.eye.x ) * .5f ) );
+    const auto reticle = third_person_aim_pose( aiming, anchor );
+    CHECK( reticle.eye.x == Approx( aiming.eye.x ) );
+    CHECK( reticle.eye.height == Approx( aiming.eye.height ) );
+    const auto side_wall = clip_camera_eye( anchor, aiming.eye, [&]( const offset &eye ) {
+        return eye.x > anchor.x + .35f;
+    } );
+    CHECK( side_wall.x <= anchor.x + .35f );
+    CHECK( side_wall.x > anchor.x + .34f );
+    CHECK( aiming.eye.y - anchor.y == Approx( .64f ) );
+    CHECK( aiming.eye.height == Approx( anchor.height - .10f ) );
+    CHECK( aiming.eye.y < halfway.eye.y );
+    CHECK( halfway.eye.y < relaxed.eye.y );
+    const auto rotated = third_person_shoulder_pose( anchor, 90.f, 0.f, third_default_distance, 1.f );
+    CHECK( rotated.eye.x - anchor.x == Approx( -.64f ) );
+    CHECK( rotated.eye.y - anchor.y == Approx( .46f ) );
+    CHECK( rotated.yaw == 90.f );
+    const auto clipped = clip_camera_eye( anchor, aiming.eye, [&]( const offset &eye ) {
+        return eye.y > anchor.y + .4f;
+    } );
+    CHECK( clipped.y <= anchor.y + .4f );
+    CHECK( clipped.y > anchor.y );
 }
 
 TEST_CASE( "fp3d_third_person_water_column_uses_the_rendered_surface_and_bed",
@@ -392,6 +453,64 @@ TEST_CASE( "fp3d_camera_wide_view_culling_follows_pitch_and_yaw", "[fp3d][camera
     CHECK_FALSE( wide.contains( 0, 10, -10, .01f ) );
 }
 
+TEST_CASE( "fp3d_page_culling_matches_each_cell_after_fast_camera_turns", "[fp3d][page_frustum]" )
+{
+    using group = fp3d_camera::frustum::cell_group;
+    int fast_inside = 0;
+    int outside = 0;
+    int partial = 0;
+    for( float yaw : { 0.f, 180.f, 45.f, 270.f, 359.9f, .1f } ) {
+        for( float pitch : { -45.f, 0.f, 60.f, 89.f } ) {
+            for( float aspect : { 1.f, 16.f / 9.f, 2.4f } ) {
+                const fp3d_camera::frustum view( yaw, pitch, aspect, 64.f );
+                const auto bounds = view.project_level( 3.5f );
+                for( float y : { -18.f, -3.f, 0.f, 6.f, 20.f } ) {
+                    for( int x = -72; x <= 72; x += 8 ) {
+                        for( int z = -72; z <= 72; z += 8 ) {
+                            const auto result = view.classify_cells( x, y, z, bounds, 3.5f, 8.f );
+                            if( result == group::partial ) {
+                                ++partial;
+                                continue;
+                            }
+                            fast_inside += result == group::all_candidates;
+                            outside += result == group::outside;
+                            for( int i = 0; i < 64; ++i ) {
+                                const float radius = i == 63 ? 8.f : 3.5f;
+                                const bool accepted = view.contains( x + i % 8 - 3.5f, y,
+                                                      z + i / 8 - 3.5f, radius );
+                                if( accepted != ( result == group::all_candidates ) ) {
+                                    CAPTURE( yaw, pitch, aspect, x, y, z, i );
+                                    FAIL( "Page classification disagrees with the cell sphere" );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    CHECK( outside > 0 );
+    CHECK( partial > 0 );
+    CHECK( fast_inside > 0 );
+}
+
+TEST_CASE( "fp3d_level_bounds_separate_storeys_and_keep_tall_cells", "[fp3d][page_frustum]" )
+{
+    using group = fp3d_camera::frustum::cell_group;
+    const fp3d_camera::frustum view( 0.f, 0.f, 2.f, 64.f );
+    const auto bounds = view.project_level( 3.5f );
+    // The old enclosing sphere reaches the view but all ordinary cells miss.
+    for( float height : { -18.f, 18.f } ) {
+        CHECK( view.contains( 0.f, height, -10.f, 8.5f ) );
+        CHECK( view.classify_cells( 0.f, height, -10.f, bounds, 3.5f, 3.5f ) == group::outside );
+        CHECK( view.contains( 0.f, height, -13.5f, 8.f ) );
+        CHECK( view.classify_cells( 0.f, height, -10.f, bounds, 3.5f, 8.f ) == group::partial );
+    }
+    // At the far plane the last row just touches the clip boundary.
+    CHECK( view.classify_cells( 0.f, 0.f, -64.f, bounds, 3.5f, 3.5f ) == group::partial );
+    CHECK( view.classify_cells( 0.f, 0.f, -63.9f, bounds, 3.5f, 3.5f ) == group::all_candidates );
+}
+
 TEST_CASE( "fp3d_shadow_culling_keeps_offscreen_casters_when_their_shadows_enter_view",
            "[fp3d][camera]" )
 {
@@ -638,6 +757,28 @@ TEST_CASE( "fp3d_held_swing_uses_only_presentation_time", "[fp3d][combat][camera
     CHECK( swing.amount( 42 ) == Approx( 1 ) );
     CHECK( swing.amount( 252 ) == 0 );
 }
+TEST_CASE( "first-person eye keeps its near-plane corners clear of adjacent walls",
+           "[fp3d][wall_camera_clearance]" )
+{
+    const fp3d_camera::offset anchor{ 0.f, 0.f, 1.6f };
+    const fp3d_camera::offset desired{ .28f, .10f, 1.6f };
+    const auto east = []( int x, int ) { return x == 1; };
+    const auto free = []( int, int ) { return false; };
+    const auto clear = fp3d_camera::keep_first_person_wall_clearance( anchor, desired, east );
+    CHECK( clear.x <= .041f );
+    CHECK( clear.x >= .037f );
+    CHECK( clear.height == Approx( desired.height ) );
+    CHECK( fp3d_camera::keep_first_person_wall_clearance( anchor, desired, free ).x == desired.x );
+    const auto parallel = fp3d_camera::keep_first_person_wall_clearance( anchor, { 0.f, .4f, 1.6f },
+                          east );
+    CHECK( parallel.y == Approx( .4f ) );
+    const auto diagonal_wall = []( int x, int y ) { return x == 1 && y == 1; };
+    const auto corner = fp3d_camera::keep_first_person_wall_clearance( anchor, { .32f, .32f, 1.6f },
+                        diagonal_wall );
+    CHECK( corner.x == Approx( corner.y ) );
+    CHECK( corner.x < .18f );
+}
+
 #endif
 
 TEST_CASE( "fp3d_pointer_floor_tracks_orbit_projection_and_storey_planes", "[fp3d][camera][cutaway]" )

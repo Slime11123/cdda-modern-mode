@@ -2,6 +2,8 @@
 #if defined(ENABLE_FP3D)
 #include "cata_scope_helpers.h"
 #include "fp3d_compositor.h"
+#include "modern_2d_camera.h"
+#include "fp3d_walk_redraw.h"
 #include "fp3d_construction.h"
 #include "fp3d_door_activity.h"
 #include "fp3d_input.h"
@@ -10,11 +12,15 @@
 #if defined(TILES)
 #include "cata_imgui.h"
 #include "fp3d_hud.h"
+#include "fp3d_vehicle_panel.h"
+#include "realtime_vehicle.h"
 #include "fp3d_simple_ui.h"
 #endif
 #include "fp3d_inventory.h"
+#include "fp3d_reload_wheel.h"
 #include "fp3d_modern_ui.h"
 #include "fp3d_regression.h"
+#include "iexamine.h"
 #include "input.h"
 #include "talker.h"
 #include "veh_utils.h"
@@ -50,6 +56,11 @@
 #include "color.h"
 #include "construction.h"
 #include "creature_tracker.h"
+#include "fp3d_ui_language.h"
+#include "realtime_bash.h"
+#include "realtime_spell_cast.h"
+#include "realtime_modal_input.h"
+#include "realtime_wait.h"
 #include "cursesdef.h"
 #include "damage.h"
 #include "debug.h"
@@ -74,6 +85,7 @@
 #include "inventory_ui.h"
 #include "item.h"
 #include "item_group.h"
+#include "line.h"
 #include "itype.h"
 #include "iuse.h"
 #include "level_cache.h"
@@ -226,18 +238,9 @@ class user_turn
 
         int moves_elapsed() {
             const float turn_duration = get_option<float>( "TURN_DURATION" );
-            // Magic number 0.005 chosen due to option menu's 2 digit precision and
-            // the option menu UI rounding <= 0.005 down to "0.00" in the display.
-            // This conditional will catch values (e.g. 0.003) that the options menu
-            // would round down to "0.00" in the options menu display. This prevents
-            // the user from being surprised by floating point rounding near zero.
-            if( turn_duration <= 0.005 ) {
-                return 0;
-            }
-            std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
-            std::chrono::milliseconds elapsed_ms =
-                std::chrono::duration_cast<std::chrono::milliseconds>( now - user_turn_start );
-            return elapsed_ms.count() / ( 10.0 * turn_duration );
+            const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                     std::chrono::steady_clock::now() - user_turn_start );
+            return classic_turn_moves_elapsed( elapsed, turn_duration );
         }
 
         bool async_anim_timeout() {
@@ -318,8 +321,9 @@ input_context game::get_player_input( std::string &action )
 #if defined(TILES) && defined(ENABLE_FP3D)
         // Match the actual native terrain fallback, not just the selected
         // camera mode. The GPU independently animates 3D weather particles.
+        const auto center = here.get_abs( u.pos_bub( here ) + u.view_offset );
         return is_draw_tiles_mode() && fp3d_compositor::world_presentation_paced() &&
-               fp3d_compositor::covers_map( here.get_abs( u.pos_bub( here ) + u.view_offset ) );
+               ( fp3d_compositor::covers_map( center ) || fp3d_compositor::holds_walk_texture( center ) );
 #else
         return false;
 #endif
@@ -780,12 +784,21 @@ static void grab( const std::optional<tripoint_bub_ms> &target = std::nullopt )
         return;
     }
 
+    const bool live = get_creature_tracker().continuous_projection();
+    const auto origin = you.pos_abs();
     const std::optional<tripoint_bub_ms> grabp_ = target ? target : choose_adjacent( _( "Grab where?" ) );
     if( !grabp_ ) {
         add_msg( _( "Never mind." ) );
         return;
     }
     tripoint_bub_ms grabp = *grabp_;
+    if( live && ( realtime::modal_input_interrupted() || origin != you.pos_abs() ||
+                  you.is_hauling() || you.in_vehicle || you.activity || here.veh_at( grabp ) ||
+                  grabp.z() != you.posz() || square_dist( you.pos_bub(), grabp ) > 1 ||
+                  !here.has_furn( grabp ) ) ) {
+        add_msg( m_info, _( "You can't do that right now." ) );
+        return;
+    }
 
     if( grabp == you.pos_bub() ) {
         add_msg( _( "You get a hold of yourself." ) );
@@ -855,8 +868,11 @@ static void grab( const std::optional<tripoint_bub_ms> &target = std::nullopt )
             add_msg( _( "You can not grab the %s." ), here.furnname( grabp ) );
             return;
         }
-        if( !g->warn_player_maybe_anger_local_faction( true ) ) {
-            return; // player declined to mess with faction's stuff
+        const auto furniture = here.furn( grabp );
+        if( !g->warn_player_maybe_anger_local_faction( true ) ||
+            ( live && ( realtime::modal_input_interrupted() || origin != you.pos_abs() ||
+                        you.activity || here.furn( grabp ) != furniture || here.veh_at( grabp ) ) ) ) {
+            return;
         }
         you.grab( object_type::FURNITURE, grabp - you.pos_bub() );
         if( !here.can_move_furniture( grabp, &you ) ) {
@@ -875,6 +891,13 @@ static void haul()
 
     uilist menu;
 
+    const bool live = get_creature_tracker().continuous_projection();
+    const auto origin = player_character.pos_abs();
+    const auto interrupted = [&]() {
+        return live && ( realtime::modal_input_interrupted() || player_character.pos_abs() != origin ||
+                         player_character.is_dead_state() || player_character.in_sleep_state() ||
+                         player_character.activity );
+    };
     bool hauling = player_character.is_hauling();
     bool autohaul = player_character.is_autohauling();
     std::vector<item_location> &haul_list = player_character.haul_list;
@@ -936,6 +959,9 @@ static void haul()
     menu.entries.emplace_back( 9, true, 'c', _( "Cancel" ) );
 
     menu.query();
+    if( interrupted() ) {
+        return;
+    }
 
     switch( menu.ret ) {
         case 0:
@@ -951,6 +977,9 @@ static void haul()
             selector.set_title( _( "Select items to haul" ) );
             selector.set_hint( _( "To select x items, type a number before selecting." ) );
             drop_locations result = selector.execute( true );
+            if( interrupted() || ( live && result.empty() ) ) {
+                return;
+            }
             haulable_items.clear();
             for( const drop_location &dl : result ) {
                 haulable_items.push_back( dl.first );
@@ -985,7 +1014,7 @@ static void haul_toggle()
     get_avatar().toggle_hauling();
 }
 
-static void smash( const std::optional<tripoint_bub_ms> &target = std::nullopt )
+static void smash( const std::optional<tripoint_bub_ms> &target = std::nullopt, bool pulp_corpses = true )
 {
     const bool allow_floor_bash = debug_mode; // Should later become "true"
     const std::optional<tripoint_bub_ms> smashp_ = target ? target :
@@ -1005,25 +1034,145 @@ static void smash( const std::optional<tripoint_bub_ms> &target = std::nullopt )
         }
     }
 
-    if( !smashable_corpse_at_target && !g->warn_player_maybe_anger_local_faction( true ) ) {
+    if( ( !pulp_corpses || !smashable_corpse_at_target ) &&
+        !g->warn_player_maybe_anger_local_faction( true ) ) {
         return; // player declined to smash faction's stuff
     }
 
     avatar &player_character = get_avatar();
-    avatar::smash_result res = player_character.smash( smashp );
+    avatar::smash_result res = player_character.smash( smashp, pulp_corpses );
 #if defined(ENABLE_FP3D)
     if( target && res.did_smash ) {
         fp3d_compositor::melee_swing();
     }
 #endif
-    if( !target && res.did_smash && !res.success &&
+    // Realtime players choose repeated work explicitly from the target menu.
+    if( !target && !get_creature_tracker().continuous_projection() && res.did_smash && !res.success &&
         res.resistance > 0 && res.skill >= res.resistance &&
         query_yn( _( "Keep smashing until destroyed?" ) ) ) {
         player_character.assign_activity( bash_activity_actor( smashp ) );
     }
 }
 
-avatar::smash_result avatar::smash( tripoint_bub_ms &smashp )
+#if defined(TILES) && defined(ENABLE_FP3D)
+void fp3d_interaction::smash_context_object( const tripoint_bub_ms &p )
+{
+    smash( p, false );
+}
+#endif
+
+namespace
+{
+int smash_base_cost( avatar &who )
+{
+    return !who.is_armed() ? 80 : who.get_wielded_item()->attack_time( who ) * 0.8;
+}
+
+int live_smash_cost( avatar &who )
+{
+    const float multiplier = 1.0f / who.exertion_adjusted_move_multiplier( MODERATE_EXERCISE );
+    return std::max( 1, static_cast<int>( smash_base_cost( who ) * multiplier ) );
+}
+
+bool object_bash_site( const avatar &who, const map &here, creature_tracker &creatures,
+                       const tripoint_bub_ms &p )
+{
+    if( !creatures.continuous_projection() || who.is_dead_state() || who.in_sleep_state() ||
+        who.is_mounted() || who.in_vehicle || who.controlling_vehicle ||
+        who.has_flag( json_character_flag( "CANNOT_ATTACK" ) ) ||
+        !here.inbounds( p ) || p.z() != who.posz() || square_dist( who.pos_bub( here ), p ) != 1 ||
+        here.veh_at( p ) || !here.is_bashable_ter_furn( p ) || creatures.creature_at( p ) ||
+        !who.sees( here, p ) ) {
+        return false;
+    }
+    // A field takes priority in avatar::smash. Do not redirect a selected
+    // piece of furniture to a field that appeared during the swing.
+    for( const auto &entry : here.field_at( p ) ) {
+        if( entry.first->bash_info ) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool same_bash_target( avatar &who, const map &here, creature_tracker &creatures )
+{
+    const auto &job = who.activity;
+    if( job.id().str() != "ACT_BASH" || job.str_values.size() != 3 ||
+        job.str_values.front() != "realtime_bash" || job.coords.size() != 1 ||
+        job.coords.front() != who.pos_abs() || !here.inbounds( job.placement ) ||
+        !dynamic_cast<const bash_activity_actor *>( job.get_actor() ) ) {
+        return false;
+    }
+    const auto p = here.get_bub( job.placement );
+    const auto held = who.get_wielded_item();
+    return ( job.targets.empty() ? !held : job.targets.size() == 1 && held &&
+             job.targets.front() && job.targets.front().get_item() == held.get_item() ) &&
+           job.str_values[1] == here.ter( p ).id().str() &&
+           job.str_values[2] == here.furn( p ).id().str() &&
+           object_bash_site( who, here, creatures, p );
+}
+} // namespace
+
+bool realtime::start_object_bash( avatar &who, map &here, creature_tracker &creatures,
+                                  const tripoint_bub_ms &tile, bool repeat )
+{
+    if( who.activity || !object_bash_site( who, here, creatures, tile ) ) {
+        return false;
+    }
+    player_activity job{ bash_activity_actor( tile ) };
+    job.placement = here.get_abs( tile );
+    job.coords.push_back( who.pos_abs() );
+    job.str_values = { "realtime_bash", here.ter( tile ).id().str(), here.furn( tile ).id().str() };
+    if( const auto held = who.get_wielded_item() ) {
+        job.targets.push_back( held );
+    }
+    if( !repeat ) {
+        job.values.push_back( 1 );
+    }
+    job.moves_total = job.moves_left = live_smash_cost( who );
+    who.assign_activity( job );
+    return true;
+}
+
+void realtime::advance_object_bash( avatar &who, map &here, creature_tracker &creatures, int moves )
+{
+    auto &job = who.activity;
+    if( job.id().str() != "ACT_BASH" ) {
+        return;
+    }
+    if( job.moves_left <= 0 || job.moves_left > job.moves_total ||
+        !same_bash_target( who, here, creatures ) ) {
+        who.cancel_activity();
+        return;
+    }
+    who.set_activity_level( MODERATE_EXERCISE );
+    job.moves_left -= std::min( std::max( 0, moves ), job.moves_left );
+    if( job.moves_left > 0 ) {
+        return;
+    }
+
+    // The fixed step has already paid for this swing. Keep all other native
+    // effects, including noise, wear, stamina and terrain destruction.
+    const int before = who.get_moves();
+    auto p = here.get_bub( job.placement );
+    const auto result = who.smash( p, false );
+    who.set_moves( before );
+    if( job.id().str() != "ACT_BASH" ) {
+        return; // Damage or another callback already interrupted the activity.
+    }
+    if( result.success || job.get_value( 0, 0 ) == 1 ) {
+        job = player_activity();
+    } else if( !result.did_smash || result.resistance < 0 || result.skill < result.resistance ||
+               !same_bash_target( who, here, creatures ) ) {
+        add_msg( m_info, _( "You're no longer able to make progress smashing here." ) );
+        who.cancel_activity();
+    } else {
+        job.moves_total = job.moves_left = live_smash_cost( who );
+    }
+}
+
+avatar::smash_result avatar::smash( tripoint_bub_ms &smashp, bool pulp_corpses )
 {
     avatar::smash_result ret;
     ret.did_smash = false;
@@ -1037,7 +1186,7 @@ avatar::smash_result avatar::smash( tripoint_bub_ms &smashp )
     const auto model_swing = model_weapon ? fp3d_player_model::melee_activity( *model_weapon ) :
                              fp3d_player_model::activity_action::unarmed_punch;
     on_out_of_scope report_model_swing( [&] {
-        if( ret.did_smash ) {
+        if( ret.did_smash && this == &get_avatar() ) {
             fp3d_compositor::player_activity_started( model_swing, here.get_abs( smashp ) );
         }
     } );
@@ -1052,8 +1201,7 @@ avatar::smash_result avatar::smash( tripoint_bub_ms &smashp )
             }
         }
     }
-    const int move_cost = !is_armed() ? 80 :
-                          get_wielded_item()->attack_time( *this ) * 0.8;
+    const int move_cost = smash_base_cost( *this );
     bool mech_smash = false;
     int smashskill = smash_ability();
     ret.skill = smashskill;
@@ -1124,7 +1272,7 @@ avatar::smash_result avatar::smash( tripoint_bub_ms &smashp )
         }
     }
 
-    if( should_pulp ) {
+    if( pulp_corpses && should_pulp ) {
         assign_activity( pulp_activity_actor( here.get_abs( smashp ) ) );
         return ret; // don't smash terrain if we've smashed a corpse
     }
@@ -1228,10 +1376,10 @@ avatar::smash_result avatar::smash( tripoint_bub_ms &smashp )
     return ret;
 }
 
-static int try_set_alarm()
+static int try_set_alarm( const Character &who )
 {
     uilist as_m;
-    const bool already_set = get_player_character().has_effect( effect_alarm_clock );
+    const bool already_set = who.has_effect( effect_alarm_clock );
 
     as_m.text = already_set ?
                 _( "You already have an alarm set.  What do you want to do?" ) :
@@ -1248,51 +1396,66 @@ static int try_set_alarm()
     return as_m.ret;
 }
 
-static void wait( std::optional<time_duration> duration = std::nullopt )
+static void wait( avatar &player_character, std::optional<time_duration> duration = std::nullopt )
 {
     std::map<int, time_duration> durations;
     uilist as_m;
-    Character &player_character = get_player_character();
     bool setting_alarm = false;
     map &here = get_map();
-
-    const vehicle *controlled = g->remoteveh();
-    if( !controlled && player_character.controlling_vehicle ) {
-        controlled = veh_pointer_or_null( here.veh_at( player_character.pos_bub() ) );
-    }
-    if( controlled ) {
-        const vehicle &veh = *controlled;
-        if( !veh.can_use_rails( here ) && ( // control optional if on rails
-                veh.is_flying_in_air() ||   // control required: fuel is consumed even at hover
-                veh.is_falling ||           // *not* vertical_velocity, which is only used for collisions
-                veh.velocity ||             // is moving
-                ( veh.cruise_velocity && (  // would move if it could
-                      ( veh.is_watercraft() && veh.can_float( here ) ) || // is viable watercraft floating on water
-                      veh.sufficient_wheel_config() // is viable land vehicle on ground or fording shallow water
-                  ) ) ||
-                ( veh.is_in_water( true ) && !veh.can_float( here ) ) // is sinking in deep water
-            ) ) {
-            popup( _( "You can't pass time while controlling a moving vehicle." ) );
-            return;
+    const bool live = get_creature_tracker().continuous_projection();
+    const auto origin = player_character.pos_abs();
+    const auto needs_control = [&]() {
+        const vehicle *controlled = g->remoteveh();
+        if( !controlled && player_character.controlling_vehicle ) {
+            controlled = veh_pointer_or_null( here.veh_at( player_character.pos_bub() ) );
         }
+        if( !controlled || controlled->can_use_rails( here ) ) {
+            return false;
+        }
+        const vehicle &veh = *controlled;
+        return veh.is_flying_in_air() || veh.is_falling || veh.velocity ||
+               ( veh.cruise_velocity && ( ( veh.is_watercraft() && veh.can_float( here ) ) ||
+                                          veh.sufficient_wheel_config() ) ) ||
+               ( veh.is_in_water( true ) && !veh.can_float( here ) );
+    };
+    const auto interrupted = [&]() {
+        return live && ( realtime::modal_input_interrupted() || player_character.is_dead_state() ||
+                         player_character.in_sleep_state() || player_character.activity ||
+                         player_character.pos_abs() != origin || needs_control() );
+    };
+    if( needs_control() ) {
+        if( live ) {
+            add_msg( m_info, _( "You can't pass time while controlling a moving vehicle." ) );
+        } else {
+            popup( _( "You can't pass time while controlling a moving vehicle." ) );
+        }
+        return;
     }
 
     const auto assign_wait = [&]( const activity_id &type, const time_duration &time ) {
-        player_character.assign_activity( player_activity( type, to_moves<int>( time ), 0 ) );
+        player_activity job( type, to_moves<int>( time ), 0 );
+        if( live && type == ACT_WAIT_WEATHER ) {
+            job.str_values = { get_weather().weather_id.str() };
+        }
+        player_character.assign_activity( job );
     };
     if( duration ) {
         assign_wait( ACT_WAIT, *duration );
         return;
     }
 
+    realtime::scoped_menu_target guard( [&] {
+        return !interrupted() && ( !live || !setting_alarm || player_character.has_alarm_clock() );
+    } );
     if( player_character.has_alarm_clock() ) {
-        int alarm_query = try_set_alarm();
-        if( alarm_query == UILIST_CANCEL ) {
+        const int alarm_query = try_set_alarm( player_character );
+        if( interrupted() || alarm_query == UILIST_CANCEL ) {
             return;
         }
         setting_alarm = alarm_query == 1;
     }
 
+    const time_point opened = calendar::turn;
     const bool has_watch = player_character.has_watch() || setting_alarm;
 
     const auto add_menu_item = [ &as_m, &durations, has_watch ]
@@ -1314,7 +1477,8 @@ static void wait( std::optional<time_duration> duration = std::nullopt )
         add_menu_item( 0, '0', "", 30_minutes );
 
         for( int i = 1; i <= 9; ++i ) {
-            add_menu_item( i, '0' + i, "", i * 1_hours );
+            // Dawn already uses result 9. Keep the numeric hotkey for nine hours.
+            add_menu_item( live && i == 9 ? 15 : i, '0' + i, "", i * 1_hours );
         }
 
     } else {
@@ -1374,10 +1538,20 @@ static void wait( std::optional<time_duration> duration = std::nullopt )
     as_m.query(); /* calculate key and window variables, generate window, and loop until we get a valid answer */
 
     const auto dur_iter = durations.find( as_m.ret );
-    if( dur_iter == durations.end() ) {
+    if( dur_iter == durations.end() || interrupted() ||
+        ( live && setting_alarm && !player_character.has_alarm_clock() ) ) {
         return;
     }
-    const time_duration time_to_wait = dur_iter->second;
+    time_duration time_to_wait = dur_iter->second;
+    if( live ) {
+        const auto selected = realtime::wait_duration( time_to_wait, as_m.ret >= 9 && as_m.ret <= 12,
+                              opened, calendar::turn );
+        if( !selected ) {
+            add_msg( m_info, fp3d_ui::text( "That time has already passed.", "所选时间已过。" ) );
+            return;
+        }
+        time_to_wait = *selected;
+    }
 
     if( setting_alarm ) {
         // Setting alarm
@@ -1385,7 +1559,9 @@ static void wait( std::optional<time_duration> duration = std::nullopt )
         if( as_m.ret == 13 ) {
             add_msg( _( "You cancel your alarm." ) );
         } else {
-            player_character.add_effect( effect_alarm_clock, time_to_wait );
+            // Live alarms can be just one calendar second away. Defer
+            // their first callback to the clock so they cannot ring twice.
+            player_character.add_effect( effect_alarm_clock, time_to_wait, false, 0, false, live );
             add_msg( _( "You set your alarm." ) );
         }
 
@@ -1411,6 +1587,14 @@ static void wait( std::optional<time_duration> duration = std::nullopt )
 static void sleep()
 {
     avatar &player_character = get_avatar();
+    const bool live = get_creature_tracker().continuous_projection();
+    const tripoint_abs_ms resting_place = player_character.pos_abs();
+    const auto interrupted = [&]() {
+        return live && ( realtime::modal_input_interrupted() || player_character.is_dead_state() ||
+                         player_character.activity || player_character.in_sleep_state() ||
+                         player_character.pos_abs() != resting_place || player_character.is_mounted() ||
+                         has_vehicle_control( player_character ) );
+    };
     if( has_vehicle_control( player_character ) ) {
         add_msg( m_info, _( "You can't sleep while controlling a vehicle." ) );
         return;
@@ -1505,13 +1689,16 @@ static void sleep()
        and loop until we get a valid answer. */
     as_m.query();
 
+    if( interrupted() ) {
+        return;
+    }
     if( as_m.ret == 1 ) {
         g->quicksave();
     } else if( as_m.ret == 2 || as_m.ret < 0 ) {
         return;
     }
 
-    if( !g->warn_player_maybe_anger_local_faction( false, true ) ) {
+    if( !g->warn_player_maybe_anger_local_faction( false, true ) || interrupted() ) {
         return; // player declined to annoy locals by illegally sleeping in their territory
     }
 
@@ -1542,6 +1729,9 @@ static void sleep()
         }
 
         as_m.query();
+        if( interrupted() || ( live && as_m.ret >= 3 && !player_character.has_alarm_clock() ) ) {
+            return;
+        }
         if( as_m.ret >= 3 && as_m.ret <= 9 ) {
             player_character.add_effect( effect_alarm_clock, 1_hours * as_m.ret );
             try_sleep_dur = 1_hours * as_m.ret + 1_turns;
@@ -1550,7 +1740,9 @@ static void sleep()
         }
     }
 
-    player_character.set_moves( 0 );
+    if( !live ) {
+        player_character.set_moves( 0 );
+    }
     player_character.try_to_sleep( try_sleep_dur );
 }
 
@@ -1572,7 +1764,9 @@ static void loot()
         MultiMining = 8192,
         MultiDis = 16384,
         MultiMopping = 32768,
-        UnloadLoot = 65536
+        UnloadLoot = 65536,
+        TidyUp = 131072,
+        MultiFishing = 262144
     };
 
     Character &player_character = get_player_character();
@@ -1580,8 +1774,11 @@ static void loot()
     zone_manager &mgr = zone_manager::get_manager();
     const bool has_fertilizer = player_character.cache_has_item_with( flag_FERTILIZER );
 
-    // reset any potentially disabled zones from a past activity
-    mgr.reset_disabled();
+    const bool live = get_creature_tracker().continuous_projection();
+    if( !live ) {
+        // Classic sorting temporarily disables zones outside its scope.
+        mgr.reset_disabled();
+    }
 
     // cache should only happen if we have personal zones defined
     if( mgr.has_personal_zones() ) {
@@ -1618,6 +1815,9 @@ static void loot()
     flags |= g->check_near_zone( zone_type_DISASSEMBLE,
                                  player_character.pos_bub() ) ? MultiDis : 0;
     flags |= g->check_near_zone( zone_type_MOPPING, player_character.pos_bub() ) ? MultiMopping : 0;
+    if( live && g->check_near_zone( zone_type_id( "FISHING_SPOT" ), player_character.pos_bub() ) ) {
+        flags |= MultiFishing;
+    }
     if( flags == 0 ) {
         add_msg( m_info, _( "There is no compatible zone nearby." ) );
         add_msg( m_info, _( "Compatible zones are %s and %s" ),
@@ -1643,6 +1843,11 @@ static void loot()
                             wrap60( _( "Sorts out the loot from Loot: Unsorted zone to nearby appropriate Loot zones.  Uses empty space in your inventory or utilizes a cart, if you are holding one." ) ) );
     }
 
+    if( live && ( flags & SortLoot ) ) {
+        menu.addentry_desc( TidyUp, true, 't', fp3d_ui::text( "Return work items", "归还作业物品" ),
+                            wrap60( fp3d_ui::text( "Return your marked work items to an unsorted loot zone.",
+                                                  "将标记为你作业所用的物品送回未分类战利品区域。" ) ) );
+    }
     if( flags & UnloadLoot ) {
         menu.addentry_desc( UnloadLoot, true, 'U', _( "Unload nearby containers" ),
                             wrap60( _( "Unloads any corpses or containers that are in their respective zones." ) ) );
@@ -1695,8 +1900,44 @@ static void loot()
         menu.addentry_desc( MultiMopping, true, 'p', _( "Mop area" ), _( "Mop clean the area." ) );
     }
 
+    if( flags & MultiFishing ) {
+        menu.addentry_desc( MultiFishing, true, 'F', fp3d_ui::text( "Fish in zone", "区域钓鱼" ),
+                            wrap60( fp3d_ui::text(
+                                        "Walk to a nearby deep-water fishing zone and fish for one five-hour session.",
+                                        "走到附近的深水钓鱼区，进行一轮五小时的钓鱼作业。" ) ) );
+    }
+
+    constexpr int supported = MultiFishing | MultiMopping | MultiMining | Multichoptrees | Multichopplanks |
+                              MultiFarmPlots | FertilizePlots | MultiButchery | MultiDis | ConstructPlots |
+                              Multideconvehicle | Multirepairvehicle | SortLoot | SortLootStatic |
+                              SortLootPersonal | UnloadLoot | TidyUp;
+    if( live ) {
+        // Keep native labels and shortcuts, but never queue a job without a live executor.
+        if( !( flags & supported ) ) {
+            add_msg( m_info, _( "There is no compatible zone nearby." ) );
+            return;
+        }
+        for( auto &entry : menu.entries ) {
+            entry.enabled = entry.enabled && ( entry.retval & supported );
+            if( entry.retval & ( SortLootStatic | SortLootPersonal | SortLoot ) ) {
+                entry.desc = wrap60( fp3d_ui::text(
+                                         "Carry items from unsorted zones to matching zones using free inventory space. Canceling leaves any load in your inventory.",
+                                         "使用随身剩余空间，将未分类区域的物品搬到对应区域。中途取消时，已取走的物品留在身上。" ) );
+            } else if( entry.retval == UnloadLoot ) {
+                entry.desc = wrap60( fp3d_ui::text(
+                                         "Move loose solid items from unsealed containers and corpses into the same storage tile.",
+                                         "将未封口容器和尸体中的普通固体物品取出，放在原地或原货舱。" ) );
+            }
+        }
+    }
     menu.query();
-    flags = ( menu.ret >= 0 ) ? menu.ret : None;
+    flags = menu.ret >= 0 && ( !live || ( menu.ret & supported ) ) ? menu.ret : None;
+    if( live && ( flags == SortLootStatic || flags == SortLootPersonal ) ) {
+        player_activity sort( ACT_MOVE_LOOT );
+        sort.str_values = { flags == SortLootStatic ? "static" : "personal" };
+        player_character.assign_activity( sort );
+        return;
+    }
     bool recache = false;
 
     switch( flags ) {
@@ -1736,11 +1977,23 @@ static void loot()
             }
             player_character.assign_activity( ACT_MOVE_LOOT );
             break;
+        case TidyUp:
+            player_character.assign_activity( activity_id( "ACT_TIDY_UP" ) );
+            break;
         case UnloadLoot:
             player_character.assign_activity( unload_loot_activity_actor() );
             break;
         case FertilizePlots:
-            player_character.assign_activity( ACT_FERTILIZE_PLOT );
+            if( live ) {
+                const auto fertilizer = iexamine::choose_fertilizer( player_character, _( "plant" ), false );
+                if( !fertilizer.is_empty() && !player_character.activity ) {
+                    player_activity job( ACT_FERTILIZE_PLOT );
+                    job.str_values = { fertilizer.str() };
+                    player_character.assign_activity( job );
+                }
+            } else {
+                player_character.assign_activity( ACT_FERTILIZE_PLOT );
+            }
             break;
         case ConstructPlots:
             player_character.assign_activity( ACT_MULTIPLE_CONSTRUCTION );
@@ -1771,6 +2024,11 @@ static void loot()
             break;
         case MultiMopping:
             player_character.assign_activity( ACT_MULTIPLE_MOP );
+            break;
+        case MultiFishing:
+            if( live ) {
+                player_character.assign_activity( activity_id( "ACT_MULTIPLE_FISH" ) );
+            }
             break;
         default:
             debugmsg( "Unsupported flag" );
@@ -1807,6 +2065,14 @@ static void read()
     avatar &player_character = get_avatar();
     // Can read items from inventory or within one tile (including in vehicles)
     item_location loc = game_menus::inv::read( player_character );
+    if( get_creature_tracker().continuous_projection() ) {
+        // Keep the selected source and its reader. A copy of the book cannot
+        // be checked for removal or loss of power once the menu closes.
+        if( loc && !realtime::modal_input_interrupted() && !player_character.activity ) {
+            player_character.read( loc, loc.is_efile() ? loc.parent_item() : item_location() );
+        }
+        return;
+    }
 
     if( loc ) {
         item the_book = *loc.get_item();
@@ -1984,6 +2250,11 @@ static void cast_spell( bool recast_spell = false )
         }
     }
 
+    const bool live = get_creature_tracker().continuous_projection();
+    if( live && recast_spell && !player_character.magic->knows_spell( player_character.magic->last_spell ) ) {
+        add_msg( m_info, _( "Cast a spell first" ) );
+        return;
+    }
     if( recast_spell && player_character.magic->last_spell.is_null() ) {
         popup( _( "Cast a spell first" ) );
         return;
@@ -1994,6 +2265,10 @@ static void cast_spell( bool recast_spell = false )
                 : player_character.magic->select_spell( player_character );
     // if no spell was selected
     if( sp.id().is_null() ) {
+        return;
+    }
+    if( live && ( realtime::modal_input_interrupted() || player_character.activity ||
+                   !sp.can_cast( player_character ) ) ) {
         return;
     }
     player_character.magic->last_spell = sp.id();
@@ -2062,6 +2337,9 @@ bool Character::cast_spell( spell &sp, bool fake_spell,
     }
     if( target ) {
         spell_act.coords.emplace_back( get_map().get_abs( *target ) );
+    }
+    if( is_avatar() && get_creature_tracker().continuous_projection() ) {
+        return realtime::start_spell_cast( *this, std::move( spell_act ) );
     }
     assign_activity( spell_act );
     return true;
@@ -2273,6 +2551,213 @@ static void show_fp3d_vehicle_menu( vehicle &car, map &here, const tripoint_bub_
     } while( menu.query_radial( page ) );
 }
 
+static bool stop_from_vehicle_status( avatar &player_character, map &here, vehicle &car,
+                                      const tripoint_bub_ms &station )
+{
+    // Reuse the original Stop driving / Let go of controls callbacks
+    // instead of reopening the native vehicle interaction menu.
+    if( !player_character.controlling_vehicle ||
+        !car.player_in_control( here, player_character ) ||
+        fp3d_input::vehicle_controls_at( player_character, here ) != &car ) {
+        return false;
+    }
+    veh_menu stop_menu( car, _( "停止驾驶" ) );
+    car.build_interact_menu( stop_menu, &here, station, false );
+    const auto items = stop_menu.get_items();
+    const veh_menu_item *selected = nullptr;
+    for( const auto &entry : items ) {
+        if( !entry._enabled || !entry._on_submit ||
+            ( entry._check_locked && car.is_locked ) || entry._check_theft ) {
+            continue;
+        }
+        if( entry._hotkey_action == "TOGGLE_ENGINE" && entry._text == _( "Stop driving" ) ) {
+            selected = &entry;
+            break;
+        }
+        if( entry._hotkey_action == "RELEASE_CONTROLS" ) {
+            selected = &entry;
+        }
+    }
+    if( !selected ) { return false; }
+    selected->_on_submit();
+    car.refresh();
+    here.invalidate_visibility_cache();
+    here.invalidate_map_cache( here.get_abs_sub().z() );
+    g->invalidate_main_ui_adaptor();
+    return true;
+}
+
+fp3d_interaction::vehicle_panel_target::vehicle_panel_target( const avatar &you, map &here,
+        const tripoint_bub_ms &tile, bool follow ) :
+    origin( here.get_abs( tile ) ), follow_seat( follow )
+{
+    const auto vp = here.veh_at( tile );
+    // The rider's continuous offset can project to a neighbouring map tile.
+    vehicle *selected = follow_seat ? fp3d_input::vehicle_controls_at( you, here ) :
+                        vp ? &vp->vehicle() : nullptr;
+    if( !selected || selected->is_appliance() ) {
+        return;
+    }
+    vehicle &car = *selected;
+    parts = car.part_count();
+    if( follow_seat && you.in_vehicle ) {
+        seat = realtime::passenger_seat( car, you );
+        if( !realtime::ensure_part_identity( car, seat ) ) {
+            return;
+        }
+        mount = car.part( seat ).mount;
+        seat_id = car.part( seat ).realtime_part_id;
+    } else if( vp && &vp->vehicle() == selected ) {
+        mount = vp->mount_pos();
+    } else {
+        return;
+    }
+    control = car.avail_part_with_feature( mount, "CONTROLS" );
+    if( control < 0 ) {
+        control = car.avail_part_with_feature( mount, follow ? "CONTROL_ANIMAL" : "CTRL_ELECTRONIC" );
+    }
+    if( realtime::ensure_part_identity( car, control ) ) {
+        control_id = car.part( control ).realtime_part_id;
+        chassis = car.get_safe_reference();
+    }
+}
+
+tripoint_bub_ms fp3d_interaction::vehicle_panel_target::position( const avatar &you,
+        const map &here ) const
+{
+    if( follow_seat && seat >= 0 && chassis && chassis->part_count() == parts ) {
+        return chassis->bub_part_pos( here, control );
+    }
+    return follow_seat ? you.pos_bub( here ) : here.get_bub( origin );
+}
+
+vehicle *fp3d_interaction::vehicle_panel_target::resolve( const avatar &you, map &here ) const
+{
+    if( !chassis || chassis->part_count() != parts || you.is_dead_state() || you.is_mounted() ||
+        realtime::modal_input_interrupted() ) {
+        return nullptr;
+    }
+    const auto tile = position( you, here );
+    if( !here.inbounds( tile ) || tile.z() != you.posz() ||
+        square_dist( tile, you.pos_bub( here ) ) > 1 ) {
+        return nullptr;
+    }
+    const auto vp = here.veh_at( tile );
+    if( !vp || &vp->vehicle() != chassis.get() || vp->mount_pos() != mount ) {
+        return nullptr;
+    }
+    vehicle &car = vp->vehicle();
+    const auto &panel = car.part( control );
+    if( panel.removed || panel.mount != mount || panel.realtime_part_id != control_id ||
+        !panel.is_available() ) {
+        return nullptr;
+    }
+    if( follow_seat ) {
+        if( fp3d_input::vehicle_controls_at( you, here ) != &car || you.in_vehicle != ( seat >= 0 ) ||
+            ( seat >= 0 && ( realtime::passenger_seat( car, you ) != seat ||
+                             car.part( seat ).mount != mount || car.part( seat ).realtime_part_id != seat_id ) ) ) {
+            return nullptr;
+        }
+    } else if( !fp3d_controller_tile( here, tile ) || realtime::vehicle_in_motion( car ) ||
+               car.vertical_velocity != 0 || ( tile != you.pos_bub( here ) && !you.sees( here, tile ) ) ) {
+        return nullptr;
+    }
+    return &car;
+}
+
+std::vector<fp3d_interaction::vehicle_panel_target> fp3d_interaction::vehicle_panels(
+    const avatar &you, map &here )
+{
+    std::vector<vehicle_panel_target> targets;
+    if( you.is_dead_state() || you.in_sleep_state() || you.is_mounted() ) {
+        return targets;
+    }
+    const auto origin = you.pos_bub( here );
+    if( you.in_vehicle ) {
+        vehicle_panel_target station( you, here, origin, true );
+        if( station.resolve( you, here ) ) {
+            targets.push_back( station );
+            return targets;
+        }
+    }
+    // Do not bind a projected passenger to another car or to an unrelated
+    // dashboard while the occupied vehicle is moving.
+    vehicle *aboard = you.in_vehicle ? realtime::passenger_vehicle( here, you ) : nullptr;
+    if( you.in_vehicle && ( !aboard || realtime::vehicle_in_motion( *aboard ) ) ) {
+        return targets;
+    }
+    for( const auto &tile : here.points_in_radius( origin, 1, 0 ) ) {
+        if( !here.inbounds( tile ) || !fp3d_controller_tile( here, tile ) ||
+            ( tile != origin && !you.sees( here, tile ) ) ) {
+            continue;
+        }
+        vehicle_panel_target panel( you, here, tile, false );
+        vehicle *car = panel.resolve( you, here );
+        if( car && ( !aboard || car == aboard ) ) {
+            targets.push_back( panel );
+        }
+    }
+    return targets;
+}
+
+std::optional<fp3d_interaction::vehicle_panel_target> fp3d_interaction::choose_vehicle_panel(
+    const avatar &you, map &here, const std::vector<vehicle_panel_target> &targets )
+{
+    const auto origin = you.pos_bub( here );
+    const auto valid = [&] {
+        return !you.activity && !you.in_sleep_state() &&
+               std::all_of( targets.begin(), targets.end(), [&]( const auto &panel ) {
+            return panel.resolve( you, here ) != nullptr;
+        } );
+    };
+    if( targets.empty() || !valid() ) {
+        add_msg( m_info, _( "No vehicle controls found." ) );
+        return std::nullopt;
+    }
+    if( targets.size() == 1 ) {
+        return targets.front();
+    }
+    realtime::scoped_menu_target guard( valid );
+    uilist stations;
+    stations.title = _( "Control vehicle where?" );
+    for( size_t i = 0; i < targets.size(); ++i ) {
+        const auto tile = targets[i].position( you, here );
+        const auto direction = tile == origin ? _( "Here" ) : direction_name( direction_from( origin, tile ) );
+        const vehicle *car = targets[i].resolve( you, here );
+        if( !car ) {
+            return std::nullopt;
+        }
+        stations.addentry( static_cast<int>( i ), true, MENU_AUTOASSIGN,
+                           string_format( "%s (%s)", car->name, direction ) );
+    }
+    stations.query();
+    if( stations.ret < 0 || static_cast<size_t>( stations.ret ) >= targets.size() || !valid() ) {
+        return std::nullopt;
+    }
+    return targets[stations.ret];
+}
+
+bool fp3d_interaction::vehicle_panel_target::can_start_driving( const avatar &you, map &here ) const
+{
+    if( !follow_seat || seat < 0 || you.controlling_vehicle || you.activity ) {
+        return false;
+    }
+    vehicle *car = resolve( you, here );
+    return car && car->avail_part_with_feature( mount, "CONTROLS" ) == control &&
+           realtime::can_take_vehicle_controls( you, here, *car );
+}
+
+bool fp3d_interaction::vehicle_panel_target::stop_driving( avatar &you, map &here ) const
+{
+    vehicle *car = resolve( you, here );
+    if( !car || !follow_seat || seat < 0 || &you != &get_avatar() ||
+        realtime::driven_vehicle( here, you ) != car ) {
+        return false;
+    }
+    // Stopping from the status window must never run the E-key exit action.
+    return stop_from_vehicle_status( you, here, *car, position( you, here ) );
+}
+
 enum class fp3d_vehicle_popup_choice { close, control, stop_driving, devices };
 
 // Draw the same live vehicle information as the persistent HUD. The existing
@@ -2284,7 +2769,7 @@ class fp3d_vehicle_status_window : public cataimgui::window
         fp3d_vehicle_popup_choice result = fp3d_vehicle_popup_choice::close;
     public:
         fp3d_vehicle_status_window( fp3d_hud::vehicle_view data, bool control ) :
-            cataimgui::window( _( "车辆状态" ), ImGuiWindowFlags_NoCollapse |
+            cataimgui::window( fp3d_ui::text( "Vehicle Status", "车辆状态" ), ImGuiWindowFlags_NoCollapse |
                                ImGuiWindowFlags_NoResize | ImGuiWindowFlags_AlwaysAutoResize ),
             info( std::move( data ) ), can_control( control ) {}
         cataimgui::bounds get_bounds() override {
@@ -2294,9 +2779,10 @@ class fp3d_vehicle_status_window : public cataimgui::window
         void draw_controls() override {
             const float width = ImGui::GetContentRegionAvail().x;
             fp3d_simple_ui::accent_text( info.name + " · " +
-                                        ( info.controlling ? _( "已接管" ) : _( "未接管" ) ) );
-            ImGui::TextWrapped( "%s", ( _( "车速 " ) + info.speed + "  ·  " +
-                                       _( "巡航 " ) + info.cruise ).c_str() );
+                                        ( info.controlling ? fp3d_ui::text( "Driving", "已接管" ) :
+                                          fp3d_ui::text( "Not driving", "未接管" ) ) );
+            ImGui::TextWrapped( "%s", ( fp3d_ui::text( "Speed ", "车速 " ) + info.speed + "  ·  " +
+                                       fp3d_ui::text( "Cruise ", "巡航 " ) + info.cruise ).c_str() );
             ImGui::ProgressBar( info.speed_fraction, ImVec2( -1, 0 ), "" );
             for( const auto &status : info.status ) {
                 ImGui::TextWrapped( "%s", status.c_str() );
@@ -2304,22 +2790,24 @@ class fp3d_vehicle_status_window : public cataimgui::window
             ImGui::Separator();
             const float half = ( width - ImGui::GetStyle().ItemSpacing.x ) * .5f;
             ImGui::BeginDisabled( !can_control );
-            if( ImGui::Button( info.controlling ? _( "停止驾驶" ) : _( "驾驶" ), ImVec2( half, 0 ) ) ) {
+            if( ImGui::Button( info.controlling ? fp3d_ui::text( "Stop driving", "停止驾驶" ) :
+                               fp3d_ui::text( "Drive", "驾驶" ), ImVec2( half, 0 ) ) ) {
                 result = info.controlling ? fp3d_vehicle_popup_choice::stop_driving :
                          fp3d_vehicle_popup_choice::control;
                 is_open = false;
             }
             ImGui::EndDisabled();
             ImGui::SameLine();
-            if( ImGui::Button( _( "设备" ), ImVec2( half, 0 ) ) ) {
+            if( ImGui::Button( fp3d_ui::text( "Devices", "设备" ), ImVec2( half, 0 ) ) ) {
                 result = fp3d_vehicle_popup_choice::devices;
                 is_open = false;
             }
-            if( ImGui::Button( _( "关闭" ), ImVec2( -1, 0 ) ) ) {
+            if( ImGui::Button( fp3d_ui::text( "Close", "关闭" ), ImVec2( -1, 0 ) ) ) {
                 is_open = false;
             }
         }
-        fp3d_vehicle_popup_choice run() {
+        fp3d_vehicle_popup_choice run( const std::function<bool( fp3d_hud::vehicle_view &,
+                                        bool & )> &refresh = {} ) {
             fp3d_input::world_gestures().cancel();
             fp3d_compositor::set_vehicle_status_popup( true );
             fp3d_compositor::set_input_context( "FP3D_WHEEL" );
@@ -2337,6 +2825,9 @@ class fp3d_vehicle_status_window : public cataimgui::window
             ctxt.register_action( "QUIT" );
             ctxt.register_action( "ANY_INPUT" );
             while( get_is_open() && fp3d_compositor::survival_menu_available() ) {
+                if( refresh && !refresh( info, can_control ) ) {
+                    return fp3d_vehicle_popup_choice::close;
+                }
                 ui_manager::redraw();
                 if( !get_is_open() ) { break; }
                 if( ctxt.handle_input( 16 ) == "QUIT" ) { break; }
@@ -2344,6 +2835,114 @@ class fp3d_vehicle_status_window : public cataimgui::window
             return result;
         }
 };
+
+bool fp3d_interaction::show_live_vehicle_menu( avatar &you, map &here,
+        const tripoint_bub_ms &position, bool show_status, bool follow_seat )
+{
+    if( !follow_seat && !fp3d_controller_tile( here, position ) ) {
+        return false;
+    }
+    vehicle_panel_target( you, here, position, follow_seat ).show( you, here, show_status );
+    return true;
+}
+
+bool fp3d_interaction::vehicle_panel_target::apply_driving_action( avatar &you, map &here,
+        driving_action action ) const
+{
+    if( action == driving_action::take_control ) {
+        return can_start_driving( you, here ) &&
+               realtime::interact_with_vehicle_controls( you, here, you.pos_abs() );
+    }
+    vehicle *car = resolve( you, here );
+    if( !car || !follow_seat || seat < 0 || car->avail_part_with_feature( mount, "CONTROLS" ) != control ) {
+        return false;
+    }
+    switch( action ) {
+        case driving_action::cruise_up:
+            return realtime::change_cruise( you, here, *car, realtime::cruise_change::increase );
+        case driving_action::cruise_down:
+            return realtime::change_cruise( you, here, *car, realtime::cruise_change::decrease );
+        case driving_action::cancel_cruise:
+            return realtime::change_cruise( you, here, *car, realtime::cruise_change::cancel );
+        default:
+            return false;
+    }
+}
+
+fp3d_interaction::driving_action fp3d_interaction::vehicle_panel_target::show(
+    avatar &you, map &here, bool show_status, bool allow_driving ) const
+{
+    const auto reachable = [&] {
+        return resolve( you, here ) != nullptr;
+    };
+    realtime::scoped_menu_target guard( reachable );
+    if( show_status ) {
+        using clock = std::chrono::steady_clock;
+        auto next_refresh = clock::time_point::min();
+        fp3d_vehicle_status_window popup( {}, false );
+        const auto choice = popup.run( [&]( fp3d_hud::vehicle_view &info, bool &can_control ) {
+            vehicle *car = resolve( you, here );
+            if( !car ) {
+                return false;
+            }
+            const auto now = clock::now();
+            const bool driving = follow_seat && you.in_vehicle && you.controlling_vehicle &&
+                                 car->player_in_control( here, you );
+            // Fuel and damage summaries walk the parts list. Refresh at 10 Hz
+            // while keeping permission changes and invalidation immediate.
+            const bool enabled = driving || ( allow_driving && can_start_driving( you, here ) );
+            if( now >= next_refresh || can_control != enabled || info.controlling != driving ) {
+                info = fp3d_hud::vehicle_status( you, here, *car );
+                next_refresh = now + std::chrono::milliseconds( 100 );
+            }
+            can_control = enabled;
+            return true;
+        } );
+        if( choice == fp3d_vehicle_popup_choice::control ) {
+            return allow_driving && can_start_driving( you, here ) ?
+                   driving_action::take_control : driving_action::none;
+        }
+        if( choice == fp3d_vehicle_popup_choice::stop_driving ) {
+            stop_driving( you, here );
+            return driving_action::none;
+        }
+        if( choice != fp3d_vehicle_popup_choice::devices ) {
+            return driving_action::none;
+        }
+    }
+    driving_action result = driving_action::none;
+    if( vehicle *car = resolve( you, here ) ) {
+        veh_menu menu( *car, fp3d_ui::text( "Vehicle Devices", "载具设备" ) );
+        const auto rebuild = [&] {
+            if( !reachable() ) {
+                return false;
+            }
+            menu.reset();
+            const auto request = [&]( const char *label, driving_action action ) {
+                menu.add( label ).skip_theft_check().on_submit( [&, action] { result = action; } );
+            };
+            if( allow_driving && can_start_driving( you, here ) ) {
+                request( fp3d_ui::text( "Drive", "驾驶" ), driving_action::take_control );
+            }
+            car->build_interact_menu( menu, &here, position( you, here ), false );
+            if( allow_driving && follow_seat && seat >= 0 && realtime::driven_vehicle( here, you ) == car &&
+                car->avail_part_with_feature( mount, "CONTROLS" ) == control ) {
+                if( car->engine_on && !car->skidding && !car->is_towed() ) {
+                    request( fp3d_ui::text( "Increase cruise speed", "提高巡航目标速度" ), driving_action::cruise_up );
+                    request( fp3d_ui::text( "Decrease cruise speed", "降低巡航目标速度" ), driving_action::cruise_down );
+                }
+                if( car->realtime_cruise_controls ) {
+                    request( fp3d_ui::text( "Cancel cruise", "取消巡航" ), driving_action::cancel_cruise );
+                }
+            }
+            return true;
+        };
+        int page = 0;
+        while( rebuild() && menu.query_radial( page, rebuild ) ) {
+        }
+    }
+    return result;
+}
 #endif
 
 static bool has_vehicle_control( avatar &player_character )
@@ -2652,7 +3251,7 @@ bool game::do_regular_action( action_id &act, avatar &player_character,
 
             if( has_vehicle_control( player_character ) ) {
                 const optional_vpart_position vp = here.veh_at( player_character.pos_bub() );
-                if( vp->vehicle().is_rotorcraft( here ) ) {
+                if( vp && vp->vehicle().is_rotorcraft( here ) ) {
                     pldrive( tripoint_rel_ms::below );
                     break;
                 }
@@ -2681,7 +3280,8 @@ bool game::do_regular_action( action_id &act, avatar &player_character,
                     // If we found tiles with open air, prompt player with query on direction they want to climb
                     if( !pts.empty() ) {
                         const std::optional<tripoint_bub_ms> pnt = point_selection_menu( pts, false );
-                        if( !pnt ) {
+                        if( !pnt || ( get_creature_tracker().continuous_projection() &&
+                                      realtime::modal_input_interrupted() ) ) {
                             break;
                         }
 
@@ -2710,7 +3310,7 @@ bool game::do_regular_action( action_id &act, avatar &player_character,
                 vertical_move( 1, false );
             } else if( has_vehicle_control( player_character ) ) {
                 const optional_vpart_position vp = here.veh_at( player_character.pos_bub() );
-                if( vp->vehicle().is_rotorcraft( here ) ) {
+                if( vp && vp->vehicle().is_rotorcraft( here ) ) {
                     pldrive( tripoint_rel_ms::above );
                 }
             }
@@ -2926,6 +3526,15 @@ bool game::do_regular_action( action_id &act, avatar &player_character,
             break;
 
         case ACTION_RELOAD_WIELDED:
+#if defined(ENABLE_FP3D)
+            // Native selection prompts when several stacks match. Keep the
+            // modern tap automatic, with native fallback for tools and nearby items.
+            if( fp3d_compositor::controls() != fp3d_input::mode::original_2d &&
+                !get_creature_tracker().continuous_projection() &&
+                fp3d_reload_wheel::quick_reload( player_character, here, false ) ) {
+                break;
+            }
+#endif
             reload_wielded();
             break;
 
@@ -3056,13 +3665,13 @@ bool game::do_regular_action( action_id &act, avatar &player_character,
 #if defined(ENABLE_FP3D)
             if( const auto request = fp3d_compositor::take_hud_command(); request ) {
                 if( fp3d_compositor::has_time_controls() && !player_character.activity ) {
-                    wait( request == fp3d_hud::command::wait_five ?
+                    wait( player_character, request == fp3d_hud::command::wait_five ?
                           std::optional<time_duration>( 5_minutes ) : std::nullopt );
                 }
                 break;
             }
 #endif
-            wait();
+            wait( player_character );
             break;
 
         case ACTION_CRAFT:
@@ -3207,7 +3816,11 @@ bool game::do_regular_action( action_id &act, avatar &player_character,
             if( query_yn( _( "Abandon this character?" ) ) ) {
                 if( query_yn( _( "This will kill your character.  Continue?" ) ) ) {
                     player_character.set_moves( 0 );
-                    player_character.place_corpse( &here );
+                    // The realtime death handler settles inventory exactly once, including
+                    // an explicit abandonment. Classic games still place the corpse here.
+                    if( !realtime_authority ) {
+                        player_character.place_corpse( &here );
+                    }
                     uquit = QUIT_SUICIDE;
                 }
             }
@@ -3403,12 +4016,18 @@ bool game::do_regular_action( action_id &act, avatar &player_character,
             break;
 
         case ACTION_ZOOM_IN:
-            zoom_in();
-            mark_main_ui_adaptor_resize();
-            break;
-
         case ACTION_ZOOM_OUT:
-            zoom_out();
+#if defined(ENABLE_FP3D)
+            if( fp3d_compositor::modern_2d_input() ) {
+                set_zoom( modern_2d_zoom_step( get_zoom(), act == ACTION_ZOOM_IN ) );
+                break;
+            }
+#endif
+            if( act == ACTION_ZOOM_IN ) {
+                zoom_in();
+            } else {
+                zoom_out();
+            }
             mark_main_ui_adaptor_resize();
             break;
 
@@ -3450,8 +4069,12 @@ bool game::handle_action()
 #if defined(ENABLE_FP3D)
     dispatch_probe.stage( "dispatch_input" );
 #endif
-    // Check if we have an auto-move destination
-    if( player_character.has_destination() ) {
+    // Check if we have an auto-move destination.
+    const bool follows_destination = player_character.has_destination();
+#if defined(ENABLE_FP3D)
+    fp3d::walk_redraw::previous_action_followed_destination = follows_destination;
+#endif
+    if( follows_destination ) {
         act = player_character.get_next_auto_move_direction();
         if( act == ACTION_NULL ) {
             add_msg( m_info, _( "Auto-move canceled" ) );
@@ -3578,37 +4201,7 @@ bool game::handle_action()
                 return false;
             }
             if( choice == fp3d_vehicle_popup_choice::stop_driving ) {
-                // Reuse the original Stop driving / Let go of controls callbacks
-                // instead of reopening the native vehicle interaction menu.
-                if( !player_character.controlling_vehicle ||
-                    !car.player_in_control( here, player_character ) ||
-                    fp3d_input::vehicle_controls_at( player_character, here ) != &car ) {
-                    return false;
-                }
-                veh_menu stop_menu( car, _( "停止驾驶" ) );
-                car.build_interact_menu( stop_menu, &here, player_character.pos_bub( here ), false );
-                const auto items = stop_menu.get_items();
-                const veh_menu_item *selected = nullptr;
-                for( const auto &entry : items ) {
-                    if( !entry._enabled || !entry._on_submit ||
-                        ( entry._check_locked && car.is_locked ) || entry._check_theft ) {
-                        continue;
-                    }
-                    if( entry._hotkey_action == "TOGGLE_ENGINE" && entry._text == _( "Stop driving" ) ) {
-                        selected = &entry;
-                        break;
-                    }
-                    if( entry._hotkey_action == "RELEASE_CONTROLS" ) {
-                        selected = &entry;
-                    }
-                }
-                if( !selected ) { return false; }
-                selected->_on_submit();
-                car.refresh();
-                here.invalidate_visibility_cache();
-                here.invalidate_map_cache( here.get_abs_sub().z() );
-                g->invalidate_main_ui_adaptor();
-                return true;
+                return stop_from_vehicle_status( player_character, here, car, standing );
             }
             if( choice == fp3d_vehicle_popup_choice::control && can_drive && !driving ) {
                 control_vehicle();
@@ -3640,6 +4233,11 @@ bool game::handle_action()
         if( !car ) { return false; }
         show_fp3d_vehicle_menu( *car, here, controls_pos, veh_ctrl );
         return true;
+    }
+    if( action == "FP3D_RELOAD_LONG" && fp3d_compositor::controls() != fp3d_input::mode::original_2d ) {
+        const auto options = fp3d_reload_wheel::collect( player_character, here );
+        const auto selected = fp3d_reload_wheel::choose( options );
+        return selected && options.start( player_character, here, *selected, false );
     }
     if( fp3d_compositor::modern_overhead_context() && !veh_ctrl &&
         !fp3d_interaction::direction_selection_pending() &&

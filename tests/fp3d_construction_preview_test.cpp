@@ -7,9 +7,11 @@
 #include "construction.h"
 #include "fp3d_snapshot.h"
 #include "fp3d_targeting.h"
+#include "fp3d_ui_language.h"
 #include "item.h"
 #include "map.h"
 #include "map_helpers.h"
+#include "output.h"
 #include "player_helpers.h"
 #include "rng.h"
 #include "skill.h"
@@ -108,13 +110,30 @@ TEST_CASE( "fp3d_construction_preview_rechecks_native_requirements_without_side_
     }
     REQUIRE( stage > 0 );
     const std::string expected_status = native_stage_allowed ?
-                                        "材料、工具与知识：已满足该阶段需求。" :
-                                        "材料、工具与知识：尚未满足该阶段需求。";
-    const auto description = fp3d_construction::details( project->group, &you );
-    CHECK( description.find( "阶段 " + std::to_string( stage ) + "\n" + expected_status ) !=
+                                        fp3d_ui::text( "Materials, tools, and knowledge meet this stage's requirements.",
+                                                "材料、工具与知识：已满足该阶段需求。" ) :
+                                        fp3d_ui::text( "Materials, tools, or knowledge are missing for this stage.",
+                                                "材料、工具与知识：尚未满足该阶段需求。" );
+    const auto description = remove_color_tags( fp3d_construction::details( project->group, &you ) );
+    CHECK( description.find( fp3d_ui::text( "Stage ", "阶段 " ) + std::to_string( stage ) +
+                             "\n" + expected_status ) !=
            std::string::npos );
-    CHECK( description.find( "位置与光照在选择施工位置时检查。" ) !=
+    CHECK( description.find( fp3d_ui::text( "Location and lighting are checked when you pick a build tile.",
+                                            "位置与光照在选择施工位置时检查。" ) ) !=
            std::string::npos );
+    const auto catalogue = fp3d_construction::catalogue();
+    const auto visible = std::find_if( catalogue.begin(), catalogue.end(), [&]( const auto & row ) {
+        return row.id == project->group;
+    } );
+    REQUIRE( visible != catalogue.end() );
+    CHECK_FALSE( visible->tile.empty() );
+    const auto icon_rows = fp3d_construction::details_with_icons( project->group, you );
+    const bool has_log_icon = std::any_of( icon_rows.begin(), icon_rows.end(), []( const auto & row ) {
+        return std::any_of( row.alternatives.begin(), row.alternatives.end(), []( const auto & piece ) {
+            return piece.icon == itype_id( "log" );
+        } );
+    } );
+    CHECK( has_log_icon );
     if( items == 0 ) {
         CHECK_FALSE( fp3d_construction::begin( project->group ) );
     }

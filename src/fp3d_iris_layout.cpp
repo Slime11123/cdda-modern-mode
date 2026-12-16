@@ -311,19 +311,22 @@ shader_layout parse_shader_layout( std::string json )
             }
             result.noise_resolution = static_cast<unsigned>( resolution );
         }
-        const auto read_half_life = [&]( const char *key ) -> std::optional<float> {
+        const auto read_nonnegative_constant = [&]( const char *key ) -> std::optional<float> {
             if( !object.has_member( key ) ) {
                 return std::nullopt;
             }
             const double value = object.get_float( key );
             if( !std::isfinite( value ) || value < 0 || value > std::numeric_limits<float>::max() ) {
-                throw std::runtime_error( std::string( "Invalid Iris half-life: " ) + key );
+                throw std::runtime_error( std::string( "Invalid Iris nonnegative constant: " ) + key );
             }
             return static_cast<float>( value );
         };
-        result.wetness_half_life = read_half_life( "wetness_half_life" );
-        result.dryness_half_life = read_half_life( "dryness_half_life" );
-        result.eye_brightness_half_life = read_half_life( "eye_brightness_half_life" );
+        result.shadow_distance = read_nonnegative_constant( "shadow_distance" );
+        result.shadow_render_mul = read_nonnegative_constant( "shadow_render_mul" );
+        result.voxel_distance = read_nonnegative_constant( "voxel_distance" );
+        result.wetness_half_life = read_nonnegative_constant( "wetness_half_life" );
+        result.dryness_half_life = read_nonnegative_constant( "dryness_half_life" );
+        result.eye_brightness_half_life = read_nonnegative_constant( "eye_brightness_half_life" );
         if( object.has_member( "buffer_formats" ) ) {
             for( const JsonObject format : object.get_array( "buffer_formats" ) ) {
                 const auto name = format.get_string( "image" );
@@ -587,6 +590,9 @@ uniform_values native_frame_uniform_values( const frame_inputs &frame )
         { "entityId", std::vector<std::int32_t>{ -1 } },
         { "blockEntityId", std::vector<std::int32_t>{ -1 } },
         { "cata_iris_avatar", std::vector<std::int32_t>{ 0 } },
+        { "cata_iris_toon", std::vector<float>( 4 ) },
+        { "cata_iris_toon_shade", std::vector<float>( 4 ) },
+        { "cata_iris_toon_rim", std::vector<float>( 4 ) },
         // Native lightning flashes affect sky and fog colors without rendering a bolt entity.
         { "lightningBoltPosition", std::vector<float>{ 0.f, 0.f, 0.f, 0.f } },
         { "eyeBrightness", std::vector<std::int32_t>{ frame.eye_brightness[0], frame.eye_brightness[1] } },

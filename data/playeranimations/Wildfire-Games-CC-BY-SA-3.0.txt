@@ -1,0 +1,15 @@
+0 A.D. infantry crossbowman — Crossbow Reload
+Original artwork copyright (C) 2009 Wildfire Games
+https://wildfiregames.com/
+https://svn.wildfiregames.com/public/ps/trunk/binaries/data/mods/public/art/animation/biped/infantry/crossbowman/attack_ranged.dae
+Original license notice: https://svn.wildfiregames.com/public/ps/trunk/binaries/data/mods/public/art/LICENSE.txt
+
+CDDA Modern Mode extracted samples 0–65, removed meshes and unrelated bones,
+converted the rest pose and animation to glTF, renamed joints and adapted the
+torso motion for upper-body playback on VRM and PMX avatars.
+
+Both the original animation and this adaptation (activity-crossbow.glb)
+are licensed under Creative Commons Attribution-ShareAlike 3.0 Unported.
+https://creativecommons.org/licenses/by-sa/3.0/
+Retain the attribution and license link, identify any changes and distribute
+adaptations under the same license.

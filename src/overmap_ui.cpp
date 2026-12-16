@@ -1,4 +1,12 @@
 #include "overmap_ui.h"
+#include "realtime_modal_input.h"
+#include "realtime_vehicle.h"
+#if defined(TILES) && defined(ENABLE_FP3D)
+#include "cata_tiles.h"
+#include "fp3d_compositor.h"
+#include "sdltiles.h"
+#endif
+#include "player_activity.h"
 
 #include <algorithm>
 #include <array>
@@ -1226,7 +1234,9 @@ static void draw_om_sidebar( ui_adaptor &ui,
     print_hint( "TOGGLE_EXPLORED", is_explored ? c_pink : c_magenta );
     print_hint( "TOGGLE_FAST_SCROLL", uistate.overmap_fast_scroll ? c_pink : c_magenta );
     print_hint( "TOGGLE_FOREST_TRAILS", uistate.overmap_show_forest_trails ? c_pink : c_magenta );
-    print_hint( "TOGGLE_FAST_TRAVEL", uistate.overmap_fast_travel ? c_pink : c_magenta );
+    if( !realtime::live_menu_active() ) {
+        print_hint( "TOGGLE_FAST_TRAVEL", uistate.overmap_fast_travel ? c_pink : c_magenta );
+    }
     print_hint( "TOGGLE_OVERMAP_WEATHER",
                 !get_map().is_outside( get_player_character().pos_bub() ) ? c_dark_gray :
                 uistate.overmap_visible_weather ? c_pink : c_magenta );
@@ -1814,6 +1824,22 @@ static std::vector<tripoint_abs_omt> get_overmap_path_to( const tripoint_abs_omt
     const Character &player_character = get_player_character();
     map &here = get_map();
     const tripoint_abs_omt player_omt_pos = player_character.pos_abs_omt();
+    if( realtime::live_menu_active() ) {
+        if( driving ) {
+#if defined(TILES) && defined(ENABLE_FP3D)
+            if( fp3d_compositor::view_3d() || !tilecontext || tilecontext->is_isometric() ) {
+                return {};
+            }
+#endif
+            return realtime::driving_path( here, get_avatar(), dest );
+        }
+        if( player_character.in_vehicle || dest.z() != player_omt_pos.z() ||
+            dest == player_omt_pos ) {
+            return {};
+        }
+        return overmap_buffer.get_travel_path( player_omt_pos, dest,
+                                               overmap_path_params::for_player() ).points;
+    }
     overmap_path_params params;
     vehicle *player_veh = nullptr;
     if( driving ) {
@@ -1863,9 +1889,15 @@ static int overmap_zoom_level = DEFAULT_TILESET_ZOOM;
 bool try_travel_to_destination( avatar &player_character, const tripoint_abs_omt curs,
                                 const tripoint_abs_omt dest, const bool driving )
 {
+    const bool live = realtime::live_menu_active();
+    const auto origin = player_character.pos_abs();
     std::vector<tripoint_abs_omt> path = get_overmap_path_to( dest, driving );
 
     if( path.empty() ) {
+        if( live ) {
+            add_msg( m_info, _( "You cannot reach that destination." ) );
+            return false;
+        }
         std::string popupmsg;
         if( dest.z() == player_character.posz() ) {
             popupmsg = _( "Unable to find a path from the current location:" );
@@ -1910,11 +1942,36 @@ bool try_travel_to_destination( avatar &player_character, const tripoint_abs_omt
             confirm_msg = _( "Travel to your destination?" );
         }
     }
-    if( query_yn( confirm_msg ) ) {
+    const vehicle *const chassis = live && driving ? realtime::driven_vehicle( get_map(), player_character ) :
+                                   nullptr;
+    const auto chassis_id = chassis ? chassis->realtime_entity_id : 0;
+    if( query_yn( confirm_msg ) && ( !live || ( !realtime::modal_input_interrupted() &&
+            player_character.pos_abs() == origin && !player_character.activity &&
+            !player_character.is_dead_state() && !player_character.in_sleep_state() &&
+            ( driving || !player_character.in_vehicle ) ) ) ) {
+        if( live && driving ) {
+            const auto *current = realtime::driven_vehicle( get_map(), player_character );
+            if( current && current->realtime_entity_id == chassis_id &&
+                realtime::begin_autodrive( get_map(), player_character,
+                                           path_changed ? player_character.omt_path : path ) ) {
+                return true;
+            }
+            if( path_changed ) {
+                player_character.omt_path.swap( path );
+            }
+            add_msg( m_info, _( "You cannot reach that destination." ) );
+            return false;
+        }
         if( !path_changed ) {
             player_character.omt_path.swap( path );
         }
-        if( driving ) {
+        if( live ) {
+            // Do not run the classic travel handler or reset the realtime stance.
+            player_activity travel( ACT_TRAVELLING );
+            travel.placement = origin;
+            travel.str_values = { "realtime_overmap" };
+            player_character.assign_activity( travel );
+        } else if( driving ) {
             player_character.assign_activity( autodrive_activity_actor() );
         } else {
             player_character.reset_move_mode();
@@ -2014,7 +2071,9 @@ static tripoint_abs_omt display()
     ictxt.register_action( "TOGGLE_FAST_SCROLL" );
     ictxt.register_action( "TOGGLE_OVERMAP_WEATHER" );
     ictxt.register_action( "TOGGLE_FOREST_TRAILS" );
-    ictxt.register_action( "TOGGLE_FAST_TRAVEL" );
+    if( !realtime::live_menu_active() ) {
+        ictxt.register_action( "TOGGLE_FAST_TRAVEL" );
+    }
     ictxt.register_action( "MISSIONS" );
 
     if( data.debug_editor ) {
@@ -2226,7 +2285,10 @@ static tripoint_abs_omt display()
             const bool driving = player_character.in_vehicle && player_character.controlling_vehicle;
             std::vector<tripoint_abs_omt> path = get_overmap_path_to( curs, driving );
             bool same_path_selected = false;
-            if( path == player_character.omt_path ) {
+            if( realtime::live_menu_active() && path.empty() ) {
+                // A failed preview must not erase an earlier destination.
+                add_msg( m_info, _( "You cannot reach that destination." ) );
+            } else if( path == player_character.omt_path ) {
                 same_path_selected = true;
             } else {
                 player_character.omt_path.swap( path );
@@ -2307,7 +2369,7 @@ static tripoint_abs_omt display()
             last_blink = now;
         }
     } while( action != "QUIT" && action != "CONFIRM" );
-    if( !keep_overmap_ui ) {
+    if( !keep_overmap_ui || realtime::live_menu_active() ) {
         ui::omap::force_quit();
     } else {
         data.fast_traveling = true;

@@ -18,8 +18,10 @@
 #include "sdl_geometry.h"
 #include "sdltiles.h"
 #include "fp3d_compositor.h"
+#include "fp3d_save_preview.h"
 #include "fp3d_camera.h"
 #include "fp3d_iris_pack.h"
+#include "fp3d_input.h"
 #include "fp3d_snapshot.h"
 #include "fp3d_shaderpacks.h"
 #include "fp3d_interaction.h"
@@ -31,21 +33,148 @@
 #include "item_pocket.h"
 #include "json.h"
 #include "json_loader.h"
+#include "main_menu.h"
 #include "map.h"
 #include "map_helpers.h"
 #include "monster.h"
 #include "output.h"
+#include "options_helpers.h"
 #include "fp3d_materials.h"
 #include "fp3d_geometry_curved.h"
 #include "overmapbuffer.h"
 #include "player_activity.h"
 #include "player_helpers.h"
+#include "realtime_game_save.h"
 #include "worldfactory.h"
+#include "zzip.h"
 #include "rng.h"
+
+TEST_CASE( "load_world_filters_saves_by_simulation_mode", "[save_mode_filter]" )
+{
+    using fp3d_save_preview::matches_save_mode;
+    constexpr auto classic = world_simulation_mode::classic;
+    constexpr auto realtime = world_simulation_mode::modern_realtime;
+    CHECK( matches_save_mode( std::nullopt, classic, true ) );
+    CHECK( matches_save_mode( std::nullopt, realtime, true ) );
+    CHECK( matches_save_mode( std::nullopt, classic, false ) );
+    CHECK( matches_save_mode( std::nullopt, realtime, false ) );
+    CHECK( matches_save_mode( classic, classic, true ) );
+    CHECK_FALSE( matches_save_mode( classic, realtime, true ) );
+    CHECK( matches_save_mode( realtime, realtime, true ) );
+    CHECK_FALSE( matches_save_mode( realtime, classic, true ) );
+    CHECK_FALSE( matches_save_mode( classic, classic, false ) );
+    CHECK_FALSE( matches_save_mode( realtime, realtime, false ) );
+}
+
+TEST_CASE( "modern_realtime_quicksave_writes_and_registers_character_without_legacy_moves",
+           "[realtime_quicksave]" )
+{
+    const bool compressed = GENERATE( false, true );
+    override_option compression( "WORLD_COMPRESSION2", compressed ? "true" : "false" );
+    WORLD *const previous = world_generator->active_world;
+    WORLD *const world = world_generator->make_new_world( std::vector<mod_id>{} );
+    REQUIRE( world );
+    const std::string world_name = world->world_name;
+    on_out_of_scope restore_world( [previous, world_name] {
+        world_generator->set_active_world( previous );
+        world_generator->delete_world( world_name, true );
+    } );
+    world_generator->set_active_world( world );
+    clear_avatar();
+    clear_map();
+    avatar &you = get_avatar();
+    you.setpos( get_map(), tripoint_bub_ms( 65, 65, 0 ) );
+    // A previous do_turn test can leave legacy moves on the shared game.
+    // Flush them to a different slot in this disposable world.
+    if( g->get_moves_since_last_save() != 0 ) {
+        you.set_save_id( "QuickSaveSetup" );
+        REQUIRE( g->quicksave() );
+    }
+    const size_t initial_saves = world->world_saves.size();
+    you.name = "RealtimeQuickSaveFirstName";
+    you.set_save_id( "RealtimeQuickSaveFixture" );
+    const save_t entry = save_t::from_save_id( you.get_save_id() );
+    const auto path = ( world->folder_path() / ( entry.base_path() + ".sav" ) ).get_unrelative_path();
+    REQUIRE( g->get_moves_since_last_save() == 0 );
+
+    g->quicksave();
+    CHECK_FALSE( std::filesystem::exists( path ) );
+    CHECK_FALSE( world->save_exists( entry ) );
+
+    world->load_options( json_loader::from_string( R"([
+        {"name":"WORLD_SIMULATION_MODE","value":"modern_realtime"}
+    ])" ).get_array() );
+    REQUIRE( world->save() );
+    REQUIRE( world->has_compression_enabled() == compressed );
+    REQUIRE( g->quicksave() );
+    REQUIRE( world->save_exists( entry ) );
+    CHECK( realtime::can_quickload( path, compressed ) );
+    for( const auto &suffix : { ".apu.json", ".ano.json" } ) {
+        CHECK( realtime::save_record_present( path.parent_path() / ( entry.base_path() + suffix ) ) );
+    }
+    std::filesystem::path disk_path = path;
+    if( compressed ) {
+        disk_path += ".zzip";
+    }
+    REQUIRE( std::filesystem::is_regular_file( disk_path ) );
+    const auto read_disk = [&]() -> std::string {
+        if( compressed ) {
+            auto archive = zzip::load( disk_path );
+            REQUIRE( archive );
+            const auto bytes = archive->get_file( path.filename() );
+            REQUIRE_FALSE( bytes.empty() );
+            return std::string( reinterpret_cast<const char *>( bytes.data() ), bytes.size() );
+        }
+        std::ifstream saved( disk_path, std::ios::binary );
+        REQUIRE( saved.good() );
+        std::ostringstream text;
+        text << saved.rdbuf();
+        return text.str();
+    };
+    CHECK( read_disk().find( "RealtimeQuickSaveFirstName" ) != std::string::npos );
+
+    you.name = "RealtimeQuickSaveSecondName";
+    REQUIRE( g->get_moves_since_last_save() == 0 );
+    REQUIRE( g->quicksave() );
+    CHECK( world_generator->last_character_name == you.get_save_id() );
+    CHECK( realtime::can_quickload( path, compressed ) );
+    CHECK( read_disk().find( "RealtimeQuickSaveSecondName" ) != std::string::npos );
+    CHECK( world->world_saves.size() == initial_saves + 1 );
+
+    restore_on_out_of_scope restore_world_queue( main_menu::queued_world_to_load );
+    restore_on_out_of_scope restore_character_queue( main_menu::queued_save_id_to_load );
+    restore_on_out_of_scope restore_quit( g->uquit );
+    main_menu::queued_world_to_load.clear();
+    main_menu::queued_save_id_to_load.clear();
+    g->uquit = QUIT_NO;
+    const int previous_moves = you.get_moves();
+    on_out_of_scope restore_moves( [&you, previous_moves] {
+        you.set_moves( previous_moves );
+    } );
+    you.set_moves( 37 );
+    SECTION( "broken record leaves the current session alone" ) {
+        std::ofstream( disk_path, std::ios::binary | std::ios::trunc ) << "{}";
+        REQUIRE_FALSE( realtime::can_quickload( path, compressed ) );
+        g->quickload();
+        CHECK( g->uquit == QUIT_NO );
+        CHECK( you.get_moves() == 37 );
+        CHECK( main_menu::queued_world_to_load.empty() );
+        CHECK( main_menu::queued_save_id_to_load.empty() );
+    }
+    SECTION( "reload uses the stable identifier after a rename" ) {
+        g->quickload();
+        CHECK( g->uquit == QUIT_NOSAVED );
+        CHECK( main_menu::queued_world_to_load == world_name );
+        CHECK( main_menu::queued_save_id_to_load == you.get_save_id() );
+    }
+}
 
 TEST_CASE( "fp3d_character_save_restores_its_view_mode_after_renderer_restart",
            "[.fp3d_saved_view_gl]" )
 {
+    override_option follow_saved_view( "FP3D_VIEW", "auto" );
+    override_option modern_controls( "FP3D_CONTROLS", "modern" );
+    override_option modern_hud( "FP3D_UI_STYLE", "hud" );
     REQUIRE( SDL_InitSubSystem( SDL_INIT_VIDEO ) );
     on_out_of_scope quit_video( []() { SDL_QuitSubSystem( SDL_INIT_VIDEO ); } );
     SDL_Window_Ptr window( SDL_CreateWindow( "Hidden saved camera regression", 128, 128,
@@ -120,6 +249,16 @@ TEST_CASE( "fp3d_character_save_restores_its_view_mode_after_renderer_restart",
     load( legacy );
     CHECK( fp3d_compositor::view_3d() );
     CHECK_FALSE( fp3d_compositor::overhead() );
+
+    // Deliberately selecting 2D overrides a saved 3D renderer but retains its
+    // preferred camera for F7. Control and HUD selections are independent.
+    override_option start_2d( "FP3D_VIEW", "2d" );
+    load( overhead_save );
+    fp3d_compositor::apply_world_entry_preferences();
+    CHECK_FALSE( fp3d_compositor::view_3d() );
+    CHECK( fp3d_compositor::preferred_overhead() );
+    CHECK( fp3d_compositor::controls() == fp3d_input::mode::modern_2d );
+    CHECK( fp3d_compositor::uses_hud() );
 }
 
 TEST_CASE( "fp3d_retired_shader_selection_uses_native_gpu", "[.][iris_selection_upgrade]" )

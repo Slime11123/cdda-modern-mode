@@ -507,6 +507,38 @@
     "can_resume": false
   },
   {
+    "id": "ACT_REALTIME_PROCESSOR",
+    "type": "activity_type",
+    "activity_level": "LIGHT_EXERCISE",
+    "verb": "loading or unloading processing equipment",
+    "based_on": "time",
+    "can_resume": false
+  },
+  {
+    "id": "ACT_REALTIME_MAPLE",
+    "type": "activity_type",
+    "activity_level": "LIGHT_EXERCISE",
+    "verb": "working on a maple tap",
+    "based_on": "time",
+    "can_resume": false
+  },
+  {
+    "id": "ACT_REALTIME_VAT",
+    "type": "activity_type",
+    "activity_level": "LIGHT_EXERCISE",
+    "verb": "working at a vat",
+    "based_on": "time",
+    "can_resume": false
+  },
+  {
+    "id": "ACT_REALTIME_DOOR",
+    "type": "activity_type",
+    "activity_level": "NO_EXERCISE",
+    "verb": "operating a door",
+    "based_on": "speed",
+    "can_resume": false
+  },
+  {
     "id": "ACT_MODERN_2D_INTERACT",
     "type": "activity_type",
     "activity_level": "NO_EXERCISE",

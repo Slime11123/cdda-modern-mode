@@ -113,6 +113,13 @@ void main(float4 pos : SV_Position, float2 uv : TEXCOORD0, float4 color : COLOR0
 #else
 Texture2D<float4> pbr_material : register(t5, space2);
 SamplerState pbr_sampler : register(s5, space2);
+// The material sampler has access to all six reductions. Keep alpha testing
+// on the original atlas sampler, including when a tile is mostly transparent.
+float4 ground_level(float2 p, float2 tile, float level) {
+    float inset = 0.5 * exp2(level);
+    float2 coord = clamp(p, tile + inset, tile + (64.0 - inset));
+    return atlas.SampleLevel(pbr_sampler, coord / 2048.0, level);
+}
 #ifdef FP3D_BEHIND_WATER
 Texture2D<float> water_depth : register(t6, space2);
 SamplerState water_sampler : register(s6, space2);
@@ -177,7 +184,18 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0,
             float4 color : COLOR0, nointerpolation float material_mode : TEXCOORD1,
             float forward_depth : TEXCOORD2, float3 world_position : TEXCOORD3,
             float3 world_normal : TEXCOORD4, float3 ambient_color : TEXCOORD5) : SV_Target0 {
+    float2 p = uv * 2048.0;
+    float2 dx = ddx(p), dy = ddy(p);
+    float footprint = max(dot(dx, dx), dot(dy, dy));
     float4 c = material_color(uv, color, material_mode);
+    if (abs(world_normal.y) > 0.9 && material_mode <= 0.0 && material_mode >= -3.0 && footprint > 1.0) {
+        float lod = min(6.0, 0.5 * log2(footprint));
+        float2 tile = floor(p / 64.0) * 64.0;
+        float4 a = lod < 1.0 ? float4(c.rgb, 1.0) : ground_level(p, tile, floor(lod)) * color;
+        float4 b = ground_level(p, tile, ceil(lod)) * color;
+        float4 filtered = lerp(a, b, frac(lod));
+        c.rgb = lerp(c.rgb, filtered.rgb, smoothstep(0.9, 1.0, filtered.a));
+    }
 #ifdef FP3D_BEHIND_WATER
     uint width, height;
     water_depth.GetDimensions(width, height);
@@ -355,10 +373,12 @@ class textured_pipeline
             const bool shadow_caster = state == mesh_pass::shadow_caster;
             if( !shadow_caster ) {
                 sampler.min_filter = SDL_GPU_FILTER_LINEAR;
-                sampler.max_lod = 1.f;
+                sampler.max_lod = .25f;
                 atlas_sampler_ = SDL_CreateGPUSampler( device_, &sampler );
+                sampler.max_lod = 6.f;
+                material_sampler_ = SDL_CreateGPUSampler( device_, &sampler );
             }
-            if( !sampler_ || ( !shadow_caster && !atlas_sampler_ ) ) {
+            if( !sampler_ || ( !shadow_caster && ( !atlas_sampler_ || !material_sampler_ ) ) ) {
                 reset();
                 return false;
             }
@@ -424,7 +444,7 @@ class textured_pipeline
                 { maps.sun ? maps.sun : atlas, sampler_ },
                 { maps.far_sun ? maps.far_sun : atlas, sampler_ },
                 { maps.point ? maps.point : atlas, sampler_ },
-                { pbr ? pbr : atlas, sampler_ },
+                { pbr ? pbr : atlas, material_sampler_ },
                 { water_depth, sampler_ }
             };
             const Uint32 sampler_count = shadow_caster_ ? 1 : ( water_depth ? 7 : 6 );
@@ -440,9 +460,11 @@ class textured_pipeline
             if( pipeline_ ) SDL_ReleaseGPUGraphicsPipeline( device_, pipeline_ );
             if( sampler_ ) SDL_ReleaseGPUSampler( device_, sampler_ );
             if( atlas_sampler_ ) SDL_ReleaseGPUSampler( device_, atlas_sampler_ );
+            if( material_sampler_ ) SDL_ReleaseGPUSampler( device_, material_sampler_ );
             pipeline_ = nullptr;
             sampler_ = nullptr;
             atlas_sampler_ = nullptr;
+            material_sampler_ = nullptr;
             device_ = nullptr;
         }
     private:
@@ -450,6 +472,7 @@ class textured_pipeline
         SDL_GPUGraphicsPipeline *pipeline_ = nullptr;
         SDL_GPUSampler *sampler_ = nullptr;
         SDL_GPUSampler *atlas_sampler_ = nullptr;
+        SDL_GPUSampler *material_sampler_ = nullptr;
         bool shadow_caster_ = false;
 };
 

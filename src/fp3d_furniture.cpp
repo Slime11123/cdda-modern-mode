@@ -1,6 +1,8 @@
 #include "fp3d_furniture.h"
 #if defined(TILES) && defined(ENABLE_FP3D)
 #include <algorithm>
+#include <array>
+#include "fp3d_model_profile.h"
 #include <unordered_map>
 #include <utility>
 #include "mapdata.h"
@@ -8,9 +10,24 @@ namespace fp3d_furniture
 {
 #include "fp3d_furniture_catalog.inc"
 #include "fp3d_world_props.inc"
+#include "fp3d_native_models.inc"
 
 std::optional<model> describe( const std::string &id )
 {
+    // These are a crafting stat holder and a fog emitter. Their transparent
+    // sprites have no physical chair or cabinet to receive a surface.
+    if( id == "f_fake_bench_hands" || id == "f_fog_breather" ) {
+        return std::nullopt;
+    }
+    if( id == "f_fungal_clump" || id == "f_fungal_mass" || id == "f_fungal_tangle" ||
+        id == "f_sojourners_palm" || id == "f_wildpumpkin" || id == "f_wildsbeet" ) {
+        return std::nullopt;
+    }
+    if( !fp3d_models::undead() ) {
+        if( const auto special = native_extra( id ) ) {
+            return model{ id, *special };
+        }
+    }
     // These IDs have native UnDeadPeople art.  f_battery and the powered
     // lamp can be supplied by appliance/mod content without an 0.I furniture
     // definition, so resolve their physical shape before the looks_like loop.
@@ -68,7 +85,7 @@ std::optional<model> describe( const std::string &id )
         if( appearance == "f_crate_c" ) {
             return model{ id, kind::crate };
         }
-        if( appearance == "f_crate_o" ) {
+        if( appearance == "f_crate_o" || appearance == "f_metal_crate_o" ) {
             return model{ id, kind::open_crate };
         }
         if( appearance == "f_cupboard" ) {
@@ -195,7 +212,7 @@ std::optional<model> describe( const std::string &id )
         }
         if( appearance == "f_planter" || appearance == "f_planter_harvest" ||
             appearance == "f_planter_mature" || appearance == "f_planter_seed" ||
-            appearance == "f_planter_seedling" ) {
+            appearance == "f_planter_seedling" || appearance == "f_planter_unharvested_overgrown" ) {
             return model{ id, kind::planter };
         }
         if( const auto extra = catalog_kind( appearance ) ) {
@@ -208,6 +225,9 @@ std::optional<model> describe( const std::string &id )
 
 const std::vector<part> &parts( kind shape )
 {
+    if( !fp3d_models::undead() ) {
+        return native_parts( shape );
+    }
     static const std::vector<part> coffee_table{
         { 0, 0, .94f, .68f, .38f, .45f },
         { -.39f, -.25f, .08f, .08f, 0, .38f },
@@ -846,6 +866,12 @@ std::optional<part> bed_segment_part( kind shape, unsigned index, unsigned links
 
 float item_surface( kind shape )
 {
+    if( !fp3d_models::undead() ) {
+        if( shape == kind::udp_mattress ) { return .16f; }
+        if( shape == kind::udp_shower ) { return .07f; }
+        if( shape == kind::udp_arcade ) { return 1.01f; }
+        if( shape == kind::prop_cushion ) { return .46f; }
+    }
     switch( shape ) {
         case kind::udp_glass_cabinet:
             return .96f; // Interior shelf, not the opaque cabinet roof.
@@ -879,6 +905,7 @@ float item_surface( kind shape )
         case kind::locker:
             return 1.00f;
         case kind::rack:
+        case kind::udp_clothing_rail:
             return .84f;
         case kind::counter:
             return .89f;
@@ -943,6 +970,15 @@ float item_surface( kind shape )
         default:
             break;
     }
+    if( !fp3d_models::undead() ) {
+        float surface = 0.f;
+        for( const auto &p : parts( shape ) ) {
+            if( p.top < 2.f && p.width > .25f && p.depth > .2f ) {
+                surface = std::max( surface, p.top );
+            }
+        }
+        return surface;
+    }
     return catalog_surface( shape );
 }
 
@@ -983,7 +1019,7 @@ unsigned facing( kind shape, const std::array<bool, 4> &walls,
         shape != kind::piano && shape != kind::table_saw &&
         shape != kind::kiln && shape != kind::metal_kiln &&
         shape != kind::street_light && shape != kind::mailbox &&
-        shape != kind::traffic_light && !catalog_has_front( shape ) ) {
+        shape != kind::traffic_light && !( fp3d_models::undead() ? catalog_has_front( shape ) : native_has_front( shape ) ) ) {
         return 0;
     }
     // Preserve the established orientation in free space. Prefer a wall behind
@@ -1024,5 +1060,79 @@ part rotated( part value, unsigned quarter_turns )
     return value;
 }
 
+}
+
+const std::vector<fp3d_furniture::part> &fp3d_models::native_object_parts(
+    fp3d_furniture::kind k, std::string_view id )
+{
+    using namespace fp3d_furniture;
+    if( k == kind::bed && bunk_levels( id ) > 1 ) {
+        // Copy the mattress, pillow and fold for each upper berth. Tall corner
+        // posts carry the decks, with an open space for the ladder on the right.
+        const auto bunks = []( int levels, const std::vector<part> &base ) {
+            auto model = base;
+            const float post_x = -base[8].x;
+            const float post_z = -base[8].z;
+            const float step = levels == 3 ? .84f : 1.18f;
+            const float top = .68f + ( levels - 1 ) * step;
+            for( int i = 8; i < 12; ++i ) {
+                const auto &leg = base[i];
+                model.push_back( { leg.x, leg.z, .07f, .07f, leg.top, top } );
+            }
+            for( int level = 1; level < levels; ++level ) {
+                for( int i = 0; i < 4; ++i ) {
+                    auto layer = model[i];
+                    layer.bottom += level * step;
+                    layer.top += level * step;
+                    model.push_back( layer );
+                }
+                const float y = .63f + level * step;
+                model.push_back( { -post_x, 0, .05f, 2 * post_z, y, y + .05f } );
+                model.push_back( { post_x, ( .14f - post_z ) / 2, .05f, post_z + .14f, y, y + .05f } );
+            }
+            model.push_back( { post_x, .14f, .055f, .055f, 0, top } );
+            for( float y = .2f; y < top - .17f; y += .24f ) {
+                model.push_back( { post_x, ( post_z + .14f ) / 2, .055f, post_z - .14f, y, y + .04f } );
+            }
+            return model;
+        };
+        // Cache the two different bed frames separately across profile switches.
+        if( undead() ) {
+            static const auto udp_two = bunks( 2, parts( kind::bed ) );
+            static const auto udp_three = bunks( 3, parts( kind::bed ) );
+            return bunk_levels( id ) == 3 ? udp_three : udp_two;
+        }
+        static const auto two = bunks( 2, native_parts( kind::bed ) );
+        static const auto three = bunks( 3, native_parts( kind::bed ) );
+        return bunk_levels( id ) == 3 ? three : two;
+    }
+    if( k == kind::sink && id == "f_sink_gravity" ) {
+        static const auto tank = [] {
+            auto model = native_parts( kind::sink );
+            for( float x : { -.34f, .34f } ) {
+                model.push_back( { x, -.32f, .06f, .06f, .87f, 1.48f } );
+            }
+            model.push_back( { 0, -.22f, .80f, .38f, 1.46f, 1.88f } );
+            model.push_back( { 0, -.22f, .84f, .42f, 1.88f, 1.92f } );
+            model.push_back( { 0, -.35f, .056f, .056f, 1.18f, 1.46f, true } );
+            return model;
+        }();
+        return tank;
+    }
+    if( k == kind::oven && id == "f_gas_oven_microwave_combo" ) {
+        static const auto combo = [] {
+            auto model = native_parts( kind::oven );
+            for( float x : { -.40f, .40f } ) {
+                model.push_back( { x, -.26f, .05f, .07f, .89f, 1.47f } );
+            }
+            model.push_back( { 0, -.15f, .89f, .51f, 1.47f, 1.51f } );
+            model.push_back( { 0, -.15f, .78f, .46f, 1.51f, 1.88f } );
+            model.push_back( { -.065f, .09f, .58f, .035f, 1.55f, 1.84f } );
+            model.push_back( { .26f, .125f, .045f, .05f, 1.56f, 1.81f } );
+            return model;
+        }();
+        return combo;
+    }
+    return native_parts( k );
 }
 #endif

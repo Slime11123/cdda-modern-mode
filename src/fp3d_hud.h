@@ -3,16 +3,22 @@
 #define CATA_SRC_FP3D_HUD_H
 #if defined(TILES) && defined(ENABLE_FP3D)
 #include <array>
+#include <chrono>
 #include <optional>
 #include <string>
 #include <vector>
 #include "color.h"
 #include "fp3d_inventory.h"
+#include "realtime_cooperation.h"
 #include "fp3d_ui_language.h"
 #include "type_id.h"
 class avatar;
 class map;
 class vehicle;
+namespace realtime
+{
+class native_player_simulation;
+}
 namespace fp3d_targeting
 {
 struct target;
@@ -50,8 +56,16 @@ struct activity_view {
     std::optional<float> progress;
     std::string remaining;
     bool can_cancel = false;
+    bool sleeping = false;
+    realtime::assist_target assisting{};
 };
+std::string format_remaining( std::chrono::milliseconds duration );
+const char *personal_activity_title( const std::string &id, bool listening = false );
 std::optional<activity_view> activity_status( const avatar &you, map &here );
+std::optional<activity_view> room_activity_status( realtime::native_player_simulation &authority,
+        const avatar &viewer, map &here );
+void set_realtime_activity_time( std::optional<std::chrono::milliseconds> remaining,
+                                 int sleep_rate = 1 );
 struct vehicle_view {
     std::string name;
     std::string speed;
@@ -70,8 +84,11 @@ struct data {
     struct status_entry {
         std::string label;
         std::string value;
-        nc_color color;
+        float fill;
+        unsigned int rgb;
     };
+    std::string movement_mode;
+    std::string nearby_sound;
     struct body_region {
         std::string label;
         int current = 0;
@@ -79,6 +96,9 @@ struct data {
         nc_color color;
     };
     std::string status;
+    std::string weapon_status;
+    bool weapon_empty = false;
+    std::vector<std::string> warnings;
     std::string day_time;
     std::string temperature;
     std::string mission;
@@ -91,6 +111,8 @@ struct data {
         unsigned char red = 255;
         unsigned char green = 220;
         unsigned char blue = 80;
+        char mission_icon = '\0';
+        bool tracked = false;
     };
     std::vector<map_marker> map_markers;
     int navigation_distance = 0;
@@ -111,8 +133,12 @@ struct data {
     std::vector<std::string> expanded;
 };
 data capture( avatar &you );
+data capture_peer( avatar &you );
+std::vector<std::string> warning_rows( const data &hud, int columns );
 std::vector<data::message_entry> message_rows( const std::vector<data::message_entry> &messages,
         int columns, int rows );
+void describe_tile( std::vector<data::message_entry> &lines, const ter_t &terrain,
+                    const furn_t *furniture );
 std::vector<data::message_entry> inspect( const avatar &you, const map &here,
         const fp3d_targeting::target &target );
 std::string health_text( const avatar &you, const bodypart_id &part );

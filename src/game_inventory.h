@@ -20,6 +20,7 @@
 #include "units_fwd.h"
 
 class Character;
+class time_duration;
 class repair_item_actor;
 class salvage_actor;
 enum efile_action : int;
@@ -130,6 +131,7 @@ item_location consume_food();
 item_location consume_drink();
 /** Consuming a medication item via a custom menu. */
 item_location consume_meds();
+bool apply_live_medicine( Character &who, const item_location &selected );
 /** Choosing a container for liquid. */
 item_location container_for( Character &you, const item &liquid, int radius = 0,
                              const item *avoid = nullptr );
@@ -146,6 +148,7 @@ item_location ereader_to_use( Character &you );
 /** eBook reading menu. */
 item_location ebookread( Character &you, item_location &ereader );
 /** Select books to save to E-Book reader menu. */
+time_duration work_duration( const Character &who, const activity_id &activity, int moves );
 drop_locations ebooksave( Character &who, item_location &ereader );
 /** Select e-devices to use for e-file storage
 * @param browse_equals - e-device is_browsed() = `browse_equals`

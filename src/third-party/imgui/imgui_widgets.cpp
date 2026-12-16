@@ -3798,13 +3798,13 @@ bool ImGui::InputScalar(const char* label, ImGuiDataType data_type, void* p_data
             BeginDisabled();
         PushItemFlag(ImGuiItemFlags_ButtonRepeat, true);
         SameLine(0, style.ItemInnerSpacing.x);
-        if (ButtonEx("-", ImVec2(button_size, button_size)))
+        if (ButtonEx("<", ImVec2(button_size, button_size)))
         {
             DataTypeApplyOp(data_type, '-', p_data, p_data, g.IO.KeyCtrl && p_step_fast ? p_step_fast : p_step);
             value_changed = true;
         }
         SameLine(0, style.ItemInnerSpacing.x);
-        if (ButtonEx("+", ImVec2(button_size, button_size)))
+        if (ButtonEx(">", ImVec2(button_size, button_size)))
         {
             DataTypeApplyOp(data_type, '+', p_data, p_data, g.IO.KeyCtrl && p_step_fast ? p_step_fast : p_step);
             value_changed = true;
@@ -4026,6 +4026,67 @@ static ImVec2 InputTextCalcTextSize(ImGuiContext* ctx, const char* text_begin, c
 // - STB_TEXTEDIT_GETCHAR is nothing more than a a "GETBYTE". It's only used to compare to ascii or to copy blocks of text so we are fine.
 // - One exception is the STB_TEXTEDIT_IS_SPACE feature which would expect a full char in order to handle full-width space such as 0x3000 (see ImCharIsBlankW).
 // - ...but we don't use that feature.
+// CDDA opt-in multiline soft wrap. Rendering, cursor hit testing and vertical
+// navigation use the same UTF-8 row endings; we never insert bytes into the buffer.
+static const char* InputTextSoftLineEnd(ImGuiContext& g, const char* start, const char* end, float width)
+{
+    const char* hard_end = (const char*)memchr(start, '\n', (size_t)(end - start));
+    const char* limit = hard_end ? hard_end : end;
+    if (start == limit)
+        return hard_end ? hard_end + 1 : limit;
+    const char* next = g.Font->CalcWordWrapPositionA(g.FontSize / g.Font->FontSize, start, limit, width);
+    if (next > start && (next == limit || ((unsigned char)*next & 0xc0) != 0x80))
+    {
+        // The font's word-wrap measurement omits trailing blanks. An editor
+        // must include their width because they still have cursor positions.
+        const char* fitting_end = start;
+        g.Font->CalcTextSizeA(g.FontSize, width + 0.01f, 0.0f, start, next, &fitting_end);
+        next = fitting_end;
+    }
+    else
+        next = start;
+    if (next == start)
+    {
+        unsigned int codepoint = 0;
+        next = start + ImMax(1, ImTextCharFromUtf8(&codepoint, start, limit));
+    }
+    return next == limit && hard_end ? hard_end + 1 : next;
+}
+
+static void InputTextSoftLineStarts(ImGuiContext& g, const char* start, const char* end, float width,
+                                    ImVector<const char*>& rows)
+{
+    rows.push_back(start);
+    for (const char* p = start; p < end; )
+    {
+        p = InputTextSoftLineEnd(g, p, end, width);
+        if (p < end || p[-1] == '\n')
+            rows.push_back(p);
+    }
+}
+
+static int InputTextSoftRow(const ImVector<const char*>& rows, const char* point)
+{
+    int row = 0;
+    while (row + 1 < rows.Size && point >= rows[row + 1])
+        ++row;
+    return row;
+}
+
+static void InputTextDrawSoftRows(ImGuiContext& g, ImDrawList* draw, const ImVector<const char*>& rows,
+                                  const char* end, ImVec2 pos, ImU32 color, const ImVec4& clip)
+{
+    for (int row = 0; row < rows.Size && pos.y < clip.w; ++row, pos.y += g.FontSize)
+    {
+        if (pos.y + g.FontSize <= clip.y)
+            continue;
+        const char* row_end = row + 1 < rows.Size ? rows[row + 1] : end;
+        if (row_end > rows[row] && row_end[-1] == '\n')
+            --row_end;
+        draw->AddText(g.Font, g.FontSize, pos, color, rows[row], row_end, 0.0f, &clip);
+    }
+}
+
 namespace ImStb
 {
 static int     STB_TEXTEDIT_STRINGLEN(const ImGuiInputTextState* obj)                             { return obj->TextLen; }
@@ -4036,7 +4097,11 @@ static void    STB_TEXTEDIT_LAYOUTROW(StbTexteditRow* r, ImGuiInputTextState* ob
 {
     const char* text = obj->TextA.Data;
     const char* text_remaining = NULL;
-    const ImVec2 size = InputTextCalcTextSize(obj->Ctx, text + line_start_idx, text + obj->TextLen, &text_remaining, NULL, true);
+    if (obj->SoftWrapWidth > 0.0f)
+        text_remaining = InputTextSoftLineEnd(*obj->Ctx, text + line_start_idx, text + obj->TextLen, obj->SoftWrapWidth);
+    const ImVec2 size = obj->SoftWrapWidth > 0.0f
+        ? ImVec2(InputTextCalcTextSize(obj->Ctx, text + line_start_idx, text_remaining).x, obj->Ctx->FontSize)
+        : InputTextCalcTextSize(obj->Ctx, text + line_start_idx, text + obj->TextLen, &text_remaining, NULL, true);
     r->x0 = 0.0f;
     r->x1 = size.x;
     r->baseline_y_delta = size.y;
@@ -4509,6 +4574,9 @@ bool ImGui::InputTextEx(const char* label, const char* hint, char* buf, int buf_
 
     const bool RENDER_SELECTION_WHEN_INACTIVE = false;
     const bool is_multiline = (flags & ImGuiInputTextFlags_Multiline) != 0;
+    const bool soft_wrap = is_multiline && (flags & ImGuiInputTextFlags_CddaSoftWrap) != 0;
+    if (soft_wrap)
+        flags |= ImGuiInputTextFlags_NoHorizontalScroll;
 
     if (is_multiline) // Open group before calling GetID() because groups tracks id created within their scope (including the scrollbar)
         BeginGroup();
@@ -4572,6 +4640,9 @@ bool ImGui::InputTextEx(const char* label, const char* hint, char* buf, int buf_
             if (!ItemAdd(total_bb, id, &frame_bb, ImGuiItemFlags_Inputable))
                 return false;
     }
+
+    // Reserve scrollbar space even before it becomes visible to avoid layout oscillation.
+    const float soft_wrap_width = soft_wrap ? ImMax(1.0f, frame_size.x - 2.0f * style.FramePadding.x - style.ScrollbarSize) : 0.0f;
 
     // Ensure mouse cursor is set even after switching to keyboard/gamepad mode. May generalize further? (#6417)
     bool hovered = ItemHoverable(frame_bb, id, g.LastItemData.ItemFlags | ImGuiItemFlags_NoNavDisableMouseHover);
@@ -4710,6 +4781,13 @@ bool ImGui::InputTextEx(const char* label, const char* hint, char* buf, int buf_
     // We have an edge case if ActiveId was set through another widget (e.g. widget being swapped), clear id immediately (don't wait until the end of the function)
     if (g.ActiveId == id && state == NULL)
         ClearActiveID();
+
+    if (state)
+    {
+        state->SoftWrapWidth = soft_wrap_width;
+        if (soft_wrap)
+            state->Scroll.x = 0.0f;
+    }
 
     // Release focus when we click outside
     if (g.ActiveId == id && io.MouseClicked[0] && !init_state && !init_make_active) //-V560
@@ -5222,6 +5300,13 @@ bool ImGui::InputTextEx(const char* label, const char* hint, char* buf, int buf_
         buf_display_end = hint + strlen(hint);
     }
 
+    ImVector<const char*> soft_display_rows;
+    if (soft_wrap)
+    {
+        buf_display_end = buf_display + strlen(buf_display);
+        InputTextSoftLineStarts(g, buf_display, buf_display_end, soft_wrap_width, soft_display_rows);
+    }
+
     // Render text. We currently only render selection when the widget is active or while scrolling.
     // FIXME: We could remove the '&& render_cursor' to keep rendering selection when inactive.
     if (render_cursor || render_selection)
@@ -5240,7 +5325,18 @@ bool ImGui::InputTextEx(const char* label, const char* hint, char* buf, int buf_
         const char* text_begin = state->TextA.Data;
         const char* text_end = text_begin + state->TextLen;
         ImVec2 cursor_offset, select_start_offset;
+        ImVector<const char*> soft_edit_rows;
 
+        if (soft_wrap)
+        {
+            InputTextSoftLineStarts(g, text_begin, text_end, soft_wrap_width, soft_edit_rows);
+            const char* cursor = text_begin + state->Stb->cursor;
+            const int row = InputTextSoftRow(soft_edit_rows, cursor);
+            cursor_offset = ImVec2(InputTextCalcTextSize(&g, soft_edit_rows[row], cursor).x,
+                                   (row + 1) * g.FontSize);
+            text_size = ImVec2(inner_size.x, soft_display_rows.Size * g.FontSize);
+        }
+        else
         {
             // Find lines numbers straddling cursor and selection min position
             int cursor_line_no = render_cursor ? -1 : -1000;
@@ -5319,34 +5415,56 @@ bool ImGui::InputTextEx(const char* label, const char* hint, char* buf, int buf_
         {
             const char* text_selected_begin = text_begin + ImMin(state->Stb->select_start, state->Stb->select_end);
             const char* text_selected_end = text_begin + ImMax(state->Stb->select_start, state->Stb->select_end);
-
-            ImU32 bg_color = GetColorU32(ImGuiCol_TextSelectedBg, render_cursor ? 1.0f : 0.6f); // FIXME: current code flow mandate that render_cursor is always true here, we are leaving the transparent one for tests.
-            float bg_offy_up = is_multiline ? 0.0f : -1.0f;    // FIXME: those offsets should be part of the style? they don't play so well with multi-line selection.
-            float bg_offy_dn = is_multiline ? 0.0f : 2.0f;
-            ImVec2 rect_pos = draw_pos + select_start_offset - draw_scroll;
-            for (const char* p = text_selected_begin; p < text_selected_end; )
+            if (soft_wrap)
             {
-                if (rect_pos.y > clip_rect.w + g.FontSize)
-                    break;
-                if (rect_pos.y < clip_rect.y)
+                const ImU32 color = GetColorU32(ImGuiCol_TextSelectedBg);
+                for (int row = InputTextSoftRow(soft_edit_rows, text_selected_begin);
+                     row < soft_edit_rows.Size && soft_edit_rows[row] < text_selected_end; ++row)
                 {
-                    p = (const char*)memchr((void*)p, '\n', text_selected_end - p);
-                    p = p ? p + 1 : text_selected_end;
-                }
-                else
-                {
-                    ImVec2 rect_size = InputTextCalcTextSize(&g, p, text_selected_end, &p, NULL, true);
-                    if (rect_size.x <= 0.0f) rect_size.x = IM_TRUNC(g.Font->GetCharAdvance((ImWchar)' ') * 0.50f); // So we can see selected empty lines
-                    ImRect rect(rect_pos + ImVec2(0.0f, bg_offy_up - g.FontSize), rect_pos + ImVec2(rect_size.x, bg_offy_dn));
+                    const char* first = soft_edit_rows[row];
+                    const char* end = row + 1 < soft_edit_rows.Size ? soft_edit_rows[row + 1] : text_end;
+                    const char* start = ImMax(first, text_selected_begin);
+                    const char* stop = ImMin(end, text_selected_end);
+                    const float x0 = InputTextCalcTextSize(&g, first, start).x;
+                    const float x1 = x0 + ImMax(1.0f, InputTextCalcTextSize(&g, start, stop).x);
+                    const float y = draw_pos.y + row * g.FontSize;
+                    ImRect rect(draw_pos.x + x0, y, draw_pos.x + x1, y + g.FontSize);
                     rect.ClipWith(clip_rect);
-#ifdef IMTUI
-                    rect.Max.y = rect.Min.y + 0.1;
-#endif
-                    if (rect.Overlaps(clip_rect))
-                        draw_window->DrawList->AddRectFilled(rect.Min, rect.Max, bg_color);
-                    rect_pos.x = draw_pos.x - draw_scroll.x;
+                    if (!rect.IsInverted() && rect.Overlaps(clip_rect))
+                        draw_window->DrawList->AddRectFilled(rect.Min, rect.Max, color);
                 }
-                rect_pos.y += g.FontSize;
+            }
+            else
+            {
+
+                ImU32 bg_color = GetColorU32(ImGuiCol_TextSelectedBg, render_cursor ? 1.0f : 0.6f); // FIXME: current code flow mandate that render_cursor is always true here, we are leaving the transparent one for tests.
+                float bg_offy_up = is_multiline ? 0.0f : -1.0f;    // FIXME: those offsets should be part of the style? they don't play so well with multi-line selection.
+                float bg_offy_dn = is_multiline ? 0.0f : 2.0f;
+                ImVec2 rect_pos = draw_pos + select_start_offset - draw_scroll;
+                for (const char* p = text_selected_begin; p < text_selected_end; )
+                {
+                    if (rect_pos.y > clip_rect.w + g.FontSize)
+                        break;
+                    if (rect_pos.y < clip_rect.y)
+                    {
+                        p = (const char*)memchr((void*)p, '\n', text_selected_end - p);
+                        p = p ? p + 1 : text_selected_end;
+                    }
+                    else
+                    {
+                        ImVec2 rect_size = InputTextCalcTextSize(&g, p, text_selected_end, &p, NULL, true);
+                        if (rect_size.x <= 0.0f) rect_size.x = IM_TRUNC(g.Font->GetCharAdvance((ImWchar)' ') * 0.50f); // So we can see selected empty lines
+                        ImRect rect(rect_pos + ImVec2(0.0f, bg_offy_up - g.FontSize), rect_pos + ImVec2(rect_size.x, bg_offy_dn));
+                        rect.ClipWith(clip_rect);
+    #ifdef IMTUI
+                        rect.Max.y = rect.Min.y + 0.1;
+    #endif
+                        if (rect.Overlaps(clip_rect))
+                            draw_window->DrawList->AddRectFilled(rect.Min, rect.Max, bg_color);
+                        rect_pos.x = draw_pos.x - draw_scroll.x;
+                    }
+                    rect_pos.y += g.FontSize;
+                }
             }
         }
 
@@ -5356,7 +5474,9 @@ bool ImGui::InputTextEx(const char* label, const char* hint, char* buf, int buf_
         {
             ImU32 col = GetColorU32(is_displaying_hint ? ImGuiCol_TextDisabled : ImGuiCol_Text);
 
-            if (GImGui->IO.PreEditText[0] != '\0' && !is_multiline)
+            if (soft_wrap)
+                InputTextDrawSoftRows(g, draw_window->DrawList, soft_display_rows, buf_display_end, draw_pos, col, clip_rect);
+            else if (GImGui->IO.PreEditText[0] != '\0' && !is_multiline)
             {
                 const char *preEditTextEnd = GImGui->IO.PreEditText + strlen(GImGui->IO.PreEditText);
                 char wcharBuf[255] = { 0 };
@@ -5410,7 +5530,9 @@ bool ImGui::InputTextEx(const char* label, const char* hint, char* buf, int buf_
     else
     {
         // Render text only (no selection, no cursor)
-        if (is_multiline)
+        if (soft_wrap)
+            text_size = ImVec2(inner_size.x, soft_display_rows.Size * g.FontSize);
+        else if (is_multiline)
             text_size = ImVec2(inner_size.x, InputTextCalcTextLenAndLineCount(buf_display, &buf_display_end) * g.FontSize); // We don't need width
         else if (!is_displaying_hint && g.ActiveId == id)
             buf_display_end = buf_display + state->TextLen;
@@ -5420,7 +5542,10 @@ bool ImGui::InputTextEx(const char* label, const char* hint, char* buf, int buf_
         if (is_multiline || (buf_display_end - buf_display) < buf_display_max_length)
         {
             ImU32 col = GetColorU32(is_displaying_hint ? ImGuiCol_TextDisabled : ImGuiCol_Text);
-            draw_window->DrawList->AddText(g.Font, g.FontSize, draw_pos, col, buf_display, buf_display_end, 0.0f, is_multiline ? NULL : &clip_rect);
+            if (soft_wrap)
+                InputTextDrawSoftRows(g, draw_window->DrawList, soft_display_rows, buf_display_end, draw_pos, col, clip_rect);
+            else
+                draw_window->DrawList->AddText(g.Font, g.FontSize, draw_pos, col, buf_display, buf_display_end, 0.0f, is_multiline ? NULL : &clip_rect);
         }
     }
 

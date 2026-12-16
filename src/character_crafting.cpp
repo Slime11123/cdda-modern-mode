@@ -197,7 +197,14 @@ recipe_subset &Character::get_group_available_recipes( inventory *inventory_over
         return *cached_recipe_subset;
     }
 
+    // Remote avatars are not part of the local character iterator.
+    if( is_avatar() ) {
+        cached_recipe_subset->include( get_available_recipes( crafting_inventory() ) );
+    }
     for( const Character *guy : get_crafting_group() ) {
+        if( is_avatar() && guy->is_avatar() ) {
+            continue;
+        }
         cached_recipe_subset->include( guy->get_available_recipes( crafting_inventory() ) );
     }
 

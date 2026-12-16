@@ -5,7 +5,7 @@
 ## 已完成（开发源码）
 
 1. **F5/F6 → 光影包**：在统一模式设置中进入光影选择界面；支持刷新、复制目录路径、单击选择、错误状态和质量档位（低/中/高/极高）。
-2. **游戏 EXE 相邻目录读取**：通过 `SDL_GetBasePath()` 在游戏目录下创建或扫描 `shaderpacks/`；无需环境变量、命令行或额外启动器。选择写入 `shaderpacks/.selected`，质量写入 `shaderpacks/.quality`。
+2. **游戏 EXE 相邻目录读取**：通过 `SDL_GetBasePath()` 在游戏目录下创建或扫描 `shaderpacks/`；无需环境变量、命令行或额外启动器。光影包选择按用户保存在配置目录的 `fp3d_shaderpack.txt`。无个人设置时仍读取 `shaderpacks/.selected`，新选择不再覆盖共享文件。
 3. **支持两种原生包形式**：文件夹 `shaderpacks/包名/post.frag`（也接受 `shaders/post.frag`）；ZIP 包内根目录 `post.frag` 或 `shaders/post.frag`。ZIP 解析只读取单个允许文件，不解压到磁盘，限制 ZIP32、32 MiB 最大包、128 KiB GLSL 源码、1 MiB 压缩文件、512 个目录条目，并校验 CRC32。支持 Stored 与 Deflate。
 4. **内置功能**：关闭光影、柔光、暖色电影；使用 GPU GLSL 1.20 可编程后处理，包含 Bloom、色调映射、基于深度的近景局部遮蔽及与天气关联的轻量雾化，质量档动态调节采样数。
 5. **场景色彩与深度**：3D 场景的浮点 HDR RGBA16F 颜色缓冲、可采样 DEPTH_COMPONENT24 深度纹理，HDR 不可用时退回 RGBA8（仍要求 FBO 完整）。
@@ -18,7 +18,7 @@
 游戏目录/
   cataclysm-tiles.exe
   shaderpacks/
-    .selected               # 自动生成，保存光影选择
+    .selected               # 旧版共享选择，仅用于无个人设置时的回退
     .quality                # 自动生成，保存质量档位
     自定义光影.zip
     自定义文件夹/

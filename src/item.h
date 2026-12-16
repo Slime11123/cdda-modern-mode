@@ -227,6 +227,11 @@ class item : public visitable
          * item is destroyed or assigned-to */
         safe_reference<item> get_safe_reference();
 
+        // A saved claim, resolved by the local authority when the item becomes
+        // active. Native transfers often copy an item before erasing its source.
+        // Keep this separate from item_vars so it cannot change stacking rules.
+        std::uint64_t realtime_item_id = 0;
+
         /**
          * Filter converting this instance to another type preserving all other aspects
          * @param new_type the type id to convert to
@@ -1521,6 +1526,11 @@ class item : public visitable
             tripoint_abs_ms t_abs_pos = tripoint_abs_ms::invalid;
             /// The linked part's mount offset on the target vehicle.
             point_rel_ms t_mount = point_rel_ms::zero;
+            // A partly connected multiplayer cable must not silently migrate
+            // to a replacement socket at the same position.
+            std::uint64_t realtime_chassis = 0;
+            std::uint64_t realtime_socket = 0;
+            std::uint64_t realtime_supply = 0;
             /// Reality bubble position of the link's source cable item.
             tripoint_bub_ms s_bub_pos = tripoint_bub_ms::invalid; // NOLINT(cata-serialize)
             /// The last turn process_link was called on this cable. Used to find how much time the cable spends outside the reality bubble.

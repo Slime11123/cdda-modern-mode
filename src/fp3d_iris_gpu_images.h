@@ -11,6 +11,7 @@
 #include <limits>
 #include <memory>
 #include <set>
+#include <vector>
 
 #include "fp3d_iris_render_graph.h"
 #if defined(TILES) && defined(ENABLE_FP3D)
@@ -41,6 +42,41 @@ struct borrowed_graph_image {
     SDL_GPUTexture *texture = nullptr;
     graph_image_spec spec{};
 };
+
+// Only independent, newly allocated clear inputs enter this list. A
+// volume needs one render pass per plane, never two bindings of one image.
+template<typename Submit>
+bool submit_clear_batches( const std::vector<borrowed_graph_image> &pending, Submit submit )
+{
+    std::array<SDL_GPUColorTargetInfo, 4> colors{};
+    for( size_t first = 0; first < pending.size(); ) {
+        const auto &spec = pending[first].spec;
+        Uint32 count = 0;
+        while( count < colors.size() && first + count < pending.size() ) {
+            const auto &image = pending[first + count];
+            const auto &other = image.spec;
+            if( count && ( spec.type != SDL_GPU_TEXTURETYPE_2D || spec.depth != 1 ||
+                           other.type != spec.type || other.depth != spec.depth || other.format != spec.format ||
+                           other.width != spec.width || other.height != spec.height ) ) {
+                break;
+            }
+            auto &color = colors[count++];
+            const auto &clear = other.clear_color;
+            color.texture = image.texture;
+            color.clear_color = { clear[0], clear[1], clear[2], other.opaque_alpha ? 1.f : clear[3] };
+            color.load_op = SDL_GPU_LOADOP_CLEAR;
+            color.store_op = SDL_GPU_STOREOP_STORE;
+        }
+        for( Uint32 plane = 0; plane < spec.depth; ++plane ) {
+            colors[0].layer_or_depth_plane = plane;
+            if( !submit( colors.data(), count ) ) {
+                return false;
+            }
+        }
+        first += count;
+    }
+    return true;
+}
 
 struct borrowed_scene_images {
     borrowed_graph_image color;
@@ -257,6 +293,20 @@ class graph_images
                     const auto &spec = declared.at( name );
                     const auto usage = graph_texture_usage( pass, name, spec.format );
                     const auto last_use = retained.count( name ) ? passes.size() : plan.last_use.at( name );
+                    const auto *load = attachment_load_only( pass, name );
+                    if( load && plan.last_use.at( *load ) == first_write &&
+                        !retained.count( *load ) && !external.count( *load ) ) {
+                        const auto source = images.at( *load );
+                        const auto shared = std::find_if( owned.begin(), owned.end(), [&]( const slot &entry ) {
+                            return entry.texture.get() == source && entry.last_use == first_write &&
+                                   entry.spec == spec && entry.usage == usage;
+                        } );
+                        if( shared != owned.end() ) {
+                            images.emplace( name, source );
+                            shared->last_use = last_use;
+                            continue;
+                        }
+                    }
                     const auto available = std::find_if( owned.begin(), owned.end(), [&]( const slot &entry ) {
                         return entry.last_use < first_write && entry.spec == spec && entry.usage == usage;
                     } );

@@ -64,6 +64,8 @@ struct effect_on_condition {
         bool has_deactivate_condition = false;
         bool has_condition = false;
         bool has_false_effect = false;
+        // Both branches were checked at load time for synchronous crafting.
+        bool realtime_craft_compatible = false;
         event_type required_event;
         duration_or_var recurrence;
         bool activate( dialogue &d, bool require_callstack_check = true ) const;
@@ -97,7 +99,7 @@ effect_on_condition_id load_inline_eoc( const JsonValue &jv, std::string_view sr
 void queue_effect_on_condition( time_duration duration, effect_on_condition_id eoc,
                                 Character &you, global_variables::impl_t const &context );
 /** called every turn to process the queued eocs */
-void process_effect_on_conditions( Character &you );
+void process_effect_on_conditions( Character &you, bool realtime = false );
 /** called after certain events to test whether to reactivate eocs */
 void process_reactivate( Character &you );
 void process_reactivate();

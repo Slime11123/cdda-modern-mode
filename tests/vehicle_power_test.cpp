@@ -1,21 +1,29 @@
 #include <cstdlib>
 #include <optional>
+#include <sstream>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "calendar.h"
 #include "cata_catch.h"
+#include "cata_scope_helpers.h"
 #include "character.h"
 #include "coordinates.h"
+#include "creature_tracker.h"
 #include "debug.h"
+#include "flag.h"
 #include "item.h"
+#include "json.h"
+#include "json_loader.h"
 #include "map.h"
 #include "map_helpers.h"
+#include "messages.h"
 #include "options_helpers.h"
 #include "point.h"
 #include "type_id.h"
 #include "units.h"
+#include "veh_type.h"
 #include "vehicle.h"
 #include "vpart_position.h"
 #include "weather_type.h"
@@ -44,6 +52,333 @@ static void reset_player()
     player_character.setpos( here, tripoint_bub_ms::zero );
     // Blind the player to avoid needless drawing-related overhead
     player_character.add_effect( effect_blind, 1_turns, true );
+}
+
+TEST_CASE( "realtime_vehicle_accessories_use_calendar_energy", "[vehicle][power][realtime_native]" )
+{
+    clear_vehicles();
+    reset_player();
+    build_test_map( ter_id( "t_pavement" ) );
+    map &here = get_map();
+    vehicle *veh = here.add_vehicle( vehicle_prototype_none, tripoint_bub_ms( 12, 12, 0 ),
+                                     0_degrees, 0, 0 );
+    REQUIRE( veh );
+    const point_rel_ms mount = point_rel_ms::zero;
+    REQUIRE( veh->install_part( here, mount, vpart_frame ) >= 0 );
+    const int battery = veh->install_part( here, mount, vpart_small_storage_battery );
+    REQUIRE( battery >= 0 );
+    const point_rel_ms rear( -1, 0 );
+    REQUIRE( veh->install_part( here, rear, vpart_frame ) >= 0 );
+    const int fridge = veh->install_part( here, rear, vpart_id( "minifridge" ) );
+    REQUIRE( fridge >= 0 );
+    veh->refresh();
+    here.add_vehicle_to_cache( veh );
+    veh->part( fridge ).enabled = true;
+    REQUIRE( veh->part( battery ).ammo_set( fuel_type_battery, 100 ) == 100 );
+    REQUIRE( veh->total_accessory_epower() == -45_W );
+    SECTION( "one thousand calendar seconds cost exactly 45 kJ" ) {
+        here.process_realtime_vehicles( 1000_seconds );
+        CHECK( veh->part( battery ).ammo_remaining() == 55 );
+        here.process_realtime_vehicles( 0_seconds );
+        CHECK( veh->part( battery ).ammo_remaining() == 55 );
+    }
+    SECTION( "default day clock and irregular intervals bill the same 45 kJ" ) {
+        // A 50 minute day advances 144 calendar seconds every five action seconds.
+        for( int i = 0; i < 6; ++i ) {
+            for( int j = 0; j < 4; ++j ) {
+                here.process_realtime_vehicles( 29_seconds );
+            }
+            here.process_realtime_vehicles( 28_seconds );
+        }
+        here.process_realtime_vehicles( 136_seconds );
+        CHECK( veh->part( battery ).ammo_remaining() == 55 );
+        CHECK( veh->realtime_power_credit_mj == 0 );
+    }
+    SECTION( "credit survives switching off, zero time and a save in mid-charge" ) {
+        auto &tracker = get_creature_tracker();
+        const bool previous = tracker.continuous_projection();
+        on_out_of_scope cleanup( [&] {
+            tracker.set_continuous_projection( previous );
+        } );
+        tracker.set_continuous_projection( true );
+        here.process_realtime_vehicles( 1_seconds );
+        REQUIRE( veh->part( battery ).ammo_remaining() == 99 );
+        REQUIRE( veh->realtime_power_credit_mj == 955000 );
+        veh->part( fridge ).enabled = false;
+        here.process_realtime_vehicles( 20_seconds );
+        veh->part( fridge ).enabled = true;
+        here.process_realtime_vehicles( 0_seconds );
+        CHECK( veh->realtime_power_credit_mj == 955000 );
+
+        const auto save = [&]() {
+            std::ostringstream buffer;
+            JsonOut out( buffer );
+            veh->serialize( out );
+            return buffer.str();
+        };
+        const std::string data = save();
+        vehicle loaded( vproto_id( "" ) );
+        loaded.deserialize( json_loader::from_string( data ).get_object() );
+        REQUIRE( loaded.realtime_power_credit_mj == 955000 );
+        loaded.power_parts( here, 199_seconds );
+        CHECK( loaded.battery_power_level().first == 91 );
+        CHECK( loaded.realtime_power_credit_mj == 0 );
+
+        tracker.set_continuous_projection( false );
+        CHECK( save().find( "realtime_power_credit_mj" ) == std::string::npos );
+        loaded.deserialize( json_loader::from_string( data ).get_object() );
+        CHECK( loaded.realtime_power_credit_mj == 0 );
+        CHECK( loaded.part_count_real_cached() == veh->part_count_real() );
+        CHECK( loaded.part_count() == veh->part_count() );
+    }
+    SECTION( "last charge pays for 22 seconds, then power fails without leaving credit" ) {
+        REQUIRE( veh->discharge_battery( here, 99 ) == 0 );
+        here.process_realtime_vehicles( 1_seconds );
+        REQUIRE( veh->part( battery ).ammo_remaining() == 0 );
+        here.process_realtime_vehicles( 21_seconds );
+        CHECK( veh->part( fridge ).enabled );
+        CHECK( veh->realtime_power_credit_mj == 10000 );
+        here.process_realtime_vehicles( 1_seconds );
+        CHECK_FALSE( veh->part( fridge ).enabled );
+        CHECK( veh->realtime_power_credit_mj == 0 );
+        veh->part( fridge ).enabled = true;
+        here.process_realtime_vehicles( 1_seconds );
+        CHECK_FALSE( veh->part( fridge ).enabled );
+        CHECK( veh->realtime_power_credit_mj == 0 );
+    }
+    SECTION( "disabled loads stay off" ) {
+        veh->part( fridge ).enabled = false;
+        here.process_realtime_vehicles( 1000_seconds );
+        CHECK( veh->part( battery ).ammo_remaining() == 100 );
+    }
+    SECTION( "insufficient energy disables the fridge" ) {
+        here.process_realtime_vehicles( 1_hours );
+        CHECK( veh->part( battery ).ammo_remaining() == 0 );
+        CHECK_FALSE( veh->part( fridge ).enabled );
+    }
+    SECTION( "classic idle consumes at most one rounded charge" ) {
+        veh->realtime_power_credit_mj = 950000;
+        veh->idle( here, true );
+        CHECK( veh->part( battery ).ammo_remaining() >= 99 );
+        CHECK( veh->realtime_power_credit_mj == 950000 );
+    }
+}
+
+TEST_CASE( "realtime_cleaner_bills_only_the_active_cycle", "[vehicle][power][realtime_native]" )
+{
+    clear_vehicles();
+    reset_player();
+    build_test_map( ter_id( "t_pavement" ) );
+    map &here = get_map();
+    auto &tracker = get_creature_tracker();
+    const bool previous = tracker.continuous_projection();
+    const time_point start = calendar::turn;
+    on_out_of_scope cleanup( [&] {
+        clear_vehicles();
+        tracker.set_continuous_projection( previous );
+        calendar::turn = start;
+    } );
+    tracker.set_continuous_projection( true );
+    calendar::turn = calendar::turn_zero + 2_days + 14_minutes + 55_seconds;
+    vehicle *veh = here.add_vehicle( vehicle_prototype_none, tripoint_bub_ms( 12, 12, 0 ),
+                                     0_degrees, 0, 0 );
+    REQUIRE( veh );
+    REQUIRE( veh->install_part( here, point_rel_ms::zero, vpart_frame ) >= 0 );
+    const int battery = veh->install_part( here, point_rel_ms::zero, vpart_small_storage_battery );
+    REQUIRE( battery >= 0 );
+    const point_rel_ms rear( -1, 0 );
+    REQUIRE( veh->install_part( here, rear, vpart_frame ) >= 0 );
+    const int washer = veh->install_part( here, rear, vpart_id( "washing_machine" ) );
+    REQUIRE( washer >= 0 );
+    veh->refresh();
+    here.add_vehicle_to_cache( veh );
+    REQUIRE( veh->part( battery ).ammo_set( fuel_type_battery, 100 ) == 100 );
+    auto &machine = veh->part( washer );
+    machine.enabled = false;
+    item shirt( itype_id( "tshirt" ), calendar::turn );
+    shirt.set_flag( flag_FILTHY );
+    REQUIRE( veh->add_item( here, machine, shirt ) );
+    machine.enabled = true;
+    REQUIRE( veh->total_accessory_epower() == -400_W );
+    auto load = veh->get_items( machine );
+    SECTION( "a ten second sample straddles the start and a reminder boundary" ) {
+        calendar::turn += 5_seconds;
+        veh->power_parts( here, 10_seconds );
+        CHECK( veh->part( battery ).ammo_remaining() == 98 );
+        const size_t count = Messages::size();
+        here.process_items( 10 );
+        CHECK( Messages::size() == count + 1 );
+        here.process_items( 0 );
+        CHECK( Messages::size() == count + 1 );
+        CHECK( machine.enabled );
+        CHECK( load.begin()->has_flag( flag_FILTHY ) );
+    }
+    SECTION( "an irregular sample crosses a quarter hour without landing on it" ) {
+        calendar::turn += 13_seconds;
+        const size_t count = Messages::size();
+        here.process_items( 13 );
+        CHECK( Messages::size() == count + 1 );
+        CHECK( machine.enabled );
+    }
+    SECTION( "only five seconds remain in a longer final sample" ) {
+        load.begin()->set_age( 90_minutes - 5_seconds );
+        calendar::turn += 33_seconds;
+        veh->power_parts( here, 33_seconds );
+        CHECK( veh->part( battery ).ammo_remaining() == 98 );
+        here.process_items( 33 );
+        CHECK_FALSE( machine.enabled );
+        CHECK_FALSE( load.begin()->has_flag( flag_FILTHY ) );
+        calendar::turn += 20_seconds;
+        veh->power_parts( here, 20_seconds );
+        CHECK( veh->part( battery ).ammo_remaining() == 98 );
+    }
+    SECTION( "empty machine stops without drawing a charge" ) {
+        load.erase( load.begin() );
+        veh->power_parts( here, 10_seconds );
+        CHECK_FALSE( machine.enabled );
+        CHECK( veh->part( battery ).ammo_remaining() == 100 );
+    }
+}
+
+TEST_CASE( "realtime_vehicle_charger_tracks_elapsed_energy", "[vehicle][power][realtime_native]" )
+{
+    clear_vehicles();
+    reset_player();
+    build_test_map( ter_id( "t_pavement" ) );
+    map &here = get_map();
+    auto &tracker = get_creature_tracker();
+    const bool previous = tracker.continuous_projection();
+    const time_point start = calendar::turn;
+    on_out_of_scope cleanup( [&] {
+        clear_vehicles();
+        tracker.set_continuous_projection( previous );
+        calendar::turn = start;
+    } );
+    tracker.set_continuous_projection( true );
+    vehicle *veh = here.add_vehicle( vehicle_prototype_none, tripoint_bub_ms( 12, 12, 0 ),
+                                     0_degrees, 0, 0 );
+    REQUIRE( veh );
+    const point_rel_ms mount = point_rel_ms::zero;
+    REQUIRE( veh->install_part( here, mount, vpart_frame ) >= 0 );
+    const int battery = veh->install_part( here, mount, vpart_small_storage_battery );
+    REQUIRE( battery >= 0 );
+    const point_rel_ms rear( -1, 0 );
+    REQUIRE( veh->install_part( here, rear, vpart_frame ) >= 0 );
+    const int cargo = veh->install_part( here, rear, vpart_id( "cargo_space" ) );
+    REQUIRE( cargo >= 0 );
+    const int charger = veh->install_part( here, rear, vpart_id( "recharge_station" ) );
+    REQUIRE( charger >= 0 );
+    veh->refresh();
+    here.add_vehicle_to_cache( veh );
+    vehicle_part &station = veh->part( charger );
+    station.enabled = true;
+    station.last_charged = start;
+    REQUIRE( station.info().bonus == 600 );
+    REQUIRE( veh->part( battery ).ammo_set( fuel_type_battery, 100 ) == 100 );
+    const auto advance = [&]( time_duration elapsed ) {
+        calendar::turn += elapsed;
+        here.process_items( to_turns<int>( elapsed ) );
+    };
+    advance( 1_seconds );
+    CHECK( station.realtime_recharge_j == 0 );
+    item cell( itype_id( "light_cell_rechargeable" ) );
+    cell.ammo_unset();
+    const auto stored = veh->add_item( here, veh->part( cargo ), cell );
+    REQUIRE( stored );
+    item &target = **stored;
+    REQUIRE( target.ammo_remaining() == 0 );
+
+    SECTION( "a single interval and several small steps transfer the same amount" ) {
+        advance( 12_seconds );
+        CHECK( target.ammo_remaining() == 6 );
+        CHECK( veh->battery_power_level().first == 93 );
+        CHECK( station.realtime_recharge_j == 200 );
+        CHECK( station.realtime_recharge_sevenths == 0 );
+    }
+    SECTION( "same timestamp never repeats a draw and both fractions survive saving" ) {
+        advance( 1_seconds );
+        REQUIRE( station.realtime_recharge_j == 600 );
+        advance( 1_seconds );
+        advance( 0_seconds );
+        REQUIRE( veh->battery_power_level().first == 99 );
+        REQUIRE( station.realtime_recharge_j == 200 );
+        REQUIRE( station.realtime_recharge_sevenths == 6 );
+        std::ostringstream buffer;
+        JsonOut out( buffer );
+        veh->serialize( out );
+        vehicle loaded( vproto_id( "" ) );
+        loaded.deserialize( json_loader::from_string( buffer.str() ).get_object() );
+        CHECK( loaded.part( charger ).last_charged == calendar::turn );
+        CHECK( loaded.part( charger ).realtime_recharge_j == 200 );
+        CHECK( loaded.part( charger ).realtime_recharge_sevenths == 6 );
+
+        for( int i = 0; i < 10; ++i ) {
+            advance( 1_seconds );
+        }
+        CHECK( target.ammo_remaining() == 6 );
+        CHECK( veh->battery_power_level().first == 93 );
+        CHECK( station.realtime_recharge_j == 200 );
+        CHECK( station.realtime_recharge_sevenths == 0 );
+    }
+    SECTION( "one station shares a single budget between two cells" ) {
+        target.ammo_set( fuel_type_battery, 9 );
+        REQUIRE( target.ammo_remaining() == 9 );
+        const auto second = veh->add_item( here, veh->part( cargo ), cell );
+        REQUIRE( second );
+        advance( 12_seconds );
+        CHECK( target.ammo_remaining() == 10 );
+        CHECK( ( **second ).ammo_remaining() == 5 );
+        CHECK( veh->battery_power_level().first == 93 );
+        CHECK( station.realtime_recharge_j == 200 );
+        CHECK( station.realtime_recharge_sevenths == 0 );
+    }
+    SECTION( "classic charging does not consume or serialize realtime progress" ) {
+        tracker.set_continuous_projection( false );
+        station.realtime_recharge_j = 600;
+        station.realtime_recharge_sevenths = 4;
+        advance( 5_seconds );
+        CHECK( veh->battery_power_level().first == 97 );
+        CHECK( target.ammo_remaining() >= 2 );
+        CHECK( target.ammo_remaining() <= 3 );
+        CHECK( station.realtime_recharge_j == 600 );
+        CHECK( station.realtime_recharge_sevenths == 4 );
+        std::ostringstream buffer;
+        JsonOut out( buffer );
+        veh->serialize( out );
+        CHECK( buffer.str().find( "realtime_recharge_" ) == std::string::npos );
+    }
+    SECTION( "unpowered time earns no charging progress" ) {
+        REQUIRE( veh->discharge_battery( here, 100 ) == 0 );
+        advance( 10_minutes );
+        CHECK( target.ammo_remaining() == 0 );
+        CHECK( station.realtime_recharge_j == 0 );
+        REQUIRE( veh->charge_battery( here, 10 ) == 0 );
+        advance( 1_seconds );
+        CHECK( veh->battery_power_level().first == 10 );
+        CHECK( station.realtime_recharge_j == 600 );
+    }
+    SECTION( "repairing a charger never bills the broken interval" ) {
+        advance( 1_seconds );
+        REQUIRE( station.realtime_recharge_j == 600 );
+        veh->set_hp( station, 0, false );
+        REQUIRE( station.is_broken() );
+        advance( 1_hours );
+        veh->set_hp( station, station.info().durability, false );
+        REQUIRE_FALSE( station.is_broken() );
+        station.enabled = true;
+        advance( 1_seconds );
+        CHECK( veh->battery_power_level().first == 100 );
+        CHECK( target.ammo_remaining() == 0 );
+        CHECK( station.realtime_recharge_j == 600 );
+    }
+    SECTION( "long unload stops at capacity even when elapsed watts exceed INT_MAX" ) {
+        advance( 60_days );
+        CHECK( target.ammo_remaining() == 10 );
+        CHECK( veh->battery_power_level().first == 88 );
+        CHECK( station.realtime_recharge_j == 0 );
+        advance( 2_minutes );
+        CHECK( veh->battery_power_level().first == 88 );
+    }
 }
 
 TEST_CASE( "power_loss_to_cables", "[vehicle][power]" )

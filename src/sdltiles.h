@@ -11,8 +11,11 @@ class window;
 
 #if defined(TILES)
 
+#include <array>
+#include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -20,6 +23,8 @@ class window;
 #include "color_loader.h"
 #include "coords_fwd.h"
 #include "fp3d_menu_startup.h"
+#include "fp3d_input.h"
+#include "fp3d_targeting.h"
 #include "sdl_wrappers.h"
 #include "string_id.h"
 
@@ -61,9 +66,57 @@ input_event sdl_keysym_to_keycode_evt( const SDL_KeyboardEvent &keysym );
 void load_tileset();
 void rescale_tileset( int size );
 bool save_screenshot( const std::string &file_path );
+void draw_realtime_sound_marker( const point &anchor, const SDL_Rect &clip, int floor_delta,
+                                 float opacity );
 #if defined(ENABLE_FP3D)
+struct realtime_frame_input {
+    bool focused = false;
+    bool primary_held = false;
+    bool primary_pressed = false;
+    bool aim_held = false;
+    std::optional<std::uint64_t> aim_pressed_at;
+    std::optional<point> tile_menu_click;
+    fp3d_input::gestures reload_gesture;
+    bool reload_pressed = false;
+    bool reload_long = false;
+    bool cancel_pressed = false;
+    bool cycle_fire_mode = false;
+    bool settings_pressed = false;
+    bool quicksave_pressed = false;
+    bool quickload_pressed = false;
+    bool panel_pressed = false;
+    bool inventory_pressed = false;
+    bool pickup_pressed = false;
+    bool actions_pressed = false;
+    bool sleep_pressed = false;
+    bool zones_pressed = false;
+    bool loot_pressed = false;
+    bool map_pressed = false;
+    bool wait_pressed = false;
+    bool run_pressed = false;
+    bool crouch_pressed = false;
+    bool prone_pressed = false;
+    std::optional<int> hotbar_slot;
+    // The realtime pump owns both edges. Do not enqueue a second classic action.
+    fp3d_input::gestures interact_gesture;
+    // Snapshot hit before subsequent pointer events can rotate the camera.
+    std::optional<fp3d_targeting::target> interact_hit;
+    bool interact_pressed = false;
+    bool interact_long = false;
+    bool vehicle_control_pressed = false;
+    bool vehicle_devices_pressed = false;
+    bool system_menu_pressed = false;
+    bool window_close = false;
+};
+
+void poll_realtime_frame_input( realtime_frame_input &input, bool panel_open, bool right_button_aims );
+void refresh_realtime_display();
+void set_realtime_pointer_reticle( std::optional<float> steadiness );
 SDL_Texture_Ptr copy_2d_display_buffer();
+std::optional<tripoint_bub_ms> modern_2d_pointer_hit( std::array<double, 2> &fraction,
+        const point *click = nullptr );
 std::optional<tripoint_bub_ms> modern_2d_pointer_tile();
+std::optional<tripoint_bub_ms> modern_2d_pointer_tile( const point &cursor );
 // Scoped to the title screen; other dialogs and game modes keep normal rendering.
 void set_main_menu_demo_active( bool active );
 bool is_main_menu_demo_active();

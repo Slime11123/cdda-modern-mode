@@ -1,4 +1,5 @@
 // Monster movement code; essentially, the AI
+#include "monattack.h"
 #include "monster.h" // IWYU pragma: associated
 
 #include <algorithm>
@@ -17,6 +18,8 @@
 #include "cata_assert.h"
 #include "cata_utility.h"
 #include "character.h"
+#include "avatar.h"
+#include "realtime_regions.h"
 #include "creature_tracker.h"
 #include "damage.h"
 #include "debug.h"
@@ -46,6 +49,7 @@
 #include "point.h"
 #include "rng.h"
 #include "scent_map.h"
+#include "realtime_scent.h"
 #include "sounds.h"
 #include "string_formatter.h"
 #include "tileray.h"
@@ -314,12 +318,20 @@ static float rate_monster_target( const monster &observer, const map &here, Crea
                                   float best, bool smart, bool known_visible )
 {
     const FastDistanceApproximation d = rl_dist_fast( observer.pos_bub( here ), c.pos_bub( here ) );
-    if( d <= 0 ) {
+    const bool continuous = observer.posz() == c.posz() && get_creature_tracker().continuous_projection();
+    if( &observer == &c || ( !continuous && d <= 0 ) ) {
         return FLT_MAX;
     }
+    float distance = 0.0f;
+    if( continuous ) {
+        const auto delta = c.pos_abs() - observer.pos_abs();
+        const auto &from = observer.realtime_tile_position();
+        const auto &to = c.realtime_tile_position();
+        distance = std::hypot( delta.x() + to[0] - from[0], delta.y() + to[1] - from[1] );
+    }
 
-    // Check a very common and cheap case first
-    if( !smart && d >= best ) {
+    // Keep the original fast distance comparison for grid worlds.
+    if( !smart && ( continuous ? distance >= best : d >= best ) ) {
         return FLT_MAX;
     }
 
@@ -327,8 +339,11 @@ static float rate_monster_target( const monster &observer, const map &here, Crea
         return FLT_MAX;
     }
 
+    if( !continuous ) {
+        distance = static_cast<int>( d );
+    }
     if( !smart ) {
-        return static_cast<int>( d );
+        return distance;
     }
 
     float power = c.power_rating();
@@ -339,7 +354,7 @@ static float rate_monster_target( const monster &observer, const map &here, Crea
     }
 
     if( power > 0 ) {
-        return static_cast<int>( d ) / power;
+        return distance / power;
     }
 
     return FLT_MAX;
@@ -481,6 +496,7 @@ bool monster::mating_angry() const
 
 void monster::plan()
 {
+    realtime_target_id = 0;
     monster_ai_profile::scope target_scan( &monster_ai_profile::statistics::targets );
     monster_plan mon_plan( *this );
 
@@ -488,14 +504,33 @@ void monster::plan()
     std::bitset<OVERMAP_LAYERS> seen_levels = here.get_inter_level_visibility( posz() );
     monster_attitude mood = attitude();
     Character &player_character = get_player_character();
-    // If we can see the player, move toward them or flee.
-    if( friendly == 0 && seen_levels.test( player_character.posz() + OVERMAP_DEPTH ) &&
-        sees( here, player_character ) ) {
-        // The same observer and target just passed the full visibility check.
-        mon_plan.dist = rate_monster_target( *this, here, player_character, mon_plan.dist,
-                                           mon_plan.smart_planning, true );
-        mon_plan.fleeing = mon_plan.fleeing || is_fleeing( player_character );
-        mon_plan.target = &player_character;
+    Character *visible_player = nullptr;
+    // Resolve player candidates before applying sight triggers so a group
+    // of visible players does not multiply anger changes in one decision.
+    if( friendly == 0 ) {
+        const auto consider = [&]( Character &candidate ) {
+            if( !seen_levels.test( candidate.posz() + OVERMAP_DEPTH ) || !sees( here, candidate ) ) {
+                return;
+            }
+            const float rating = rate_monster_target( *this, here, candidate, mon_plan.dist,
+                                 mon_plan.smart_planning, true );
+            if( !visible_player || rating < mon_plan.dist ) {
+                visible_player = &candidate;
+                mon_plan.dist = rating;
+            }
+        };
+        consider( player_character );
+        if( get_creature_tracker().continuous_projection() ) {
+            for( const auto &entry : realtime::online_guests() ) {
+                if( !entry.second->is_dead_state() && here.inbounds( entry.second->pos_abs() ) ) {
+                    consider( *entry.second );
+                }
+            }
+        }
+    }
+    if( visible_player ) {
+        mon_plan.target = visible_player;
+        mon_plan.fleeing = mon_plan.fleeing || is_fleeing( *visible_player );
         if( !mon_plan.fleeing && anger <= 20 ) {
             anger += mon_plan.angers_hostile_seen;
         }
@@ -728,6 +763,9 @@ void monster::plan()
         Creature::Attitude att_to_target = attitude_to( *mon_plan.target );
         if( att_to_target == Attitude::HOSTILE && !mon_plan.fleeing ) {
             set_dest( dest );
+            if( get_creature_tracker().continuous_projection() ) {
+                realtime_target_id = mon_plan.target->realtime_entity_id();
+            }
         } else if( mon_plan.fleeing ) {
             tripoint_abs_ms away = pos_abs() - dest + pos_abs();
             away.z() = posz();
@@ -836,6 +874,12 @@ bool monster::die_if_drowning( const tripoint_bub_ms &at_pos, const int chance )
 // 4) Sound-based tracking
 void monster::move()
 {
+    move_with_destination( {} );
+}
+
+void monster::move_with_destination(
+    const std::function<bool( const tripoint_bub_ms &, float )> &walk, bool idle_wander )
+{
     map &here = get_map();
 
     add_msg_debug( debugmode::DF_MONMOVE, "Monster %s starting monmove::move, remaining moves %d",
@@ -863,7 +907,10 @@ void monster::move()
     // TODO: Create a special attacks whitelist unordered map instead of an if chain.
     std::map<std::string, mtype_special_attack>::const_iterator attack =
         type->special_attacks.find( action );
-    if( attack != type->special_attacks.end() && attack->second->call( *this ) ) {
+    const int initial_moves = moves;
+    const bool used_goal = attack != type->special_attacks.end() &&
+                           ( !walk || special_available( action ) ) && attack->second->call( *this );
+    if( used_goal ) {
         if( special_attacks.count( action ) != 0 ) {
             reset_special( action );
         }
@@ -880,7 +927,15 @@ void monster::move()
     // (properties of monster types should never change).
     if( !has_flag( json_flag_CANNOT_ATTACK ) ) {
         for( const auto &sp_type : type->special_attacks ) {
+            // A paid special occupies this realtime decision. Don't spend
+            // the same time again on a second special or a walking stride.
+            if( walk && ( moves < initial_moves || realtime_encounter != mattack::encounter::none ) ) {
+                break;
+            }
             const std::string &special_name = sp_type.first;
+            if( walk && used_goal && special_name == action ) {
+                continue;
+            }
             const auto local_iter = special_attacks.find( special_name );
             if( local_iter == special_attacks.end() ) {
                 continue;
@@ -928,7 +983,8 @@ void monster::move()
         return;
     }
 
-    if( moves < 0 ) {
+    if( moves < 0 || ( walk && ( moves < initial_moves ||
+                                  realtime_encounter != mattack::encounter::none ) ) ) {
         return;
     }
 
@@ -948,7 +1004,7 @@ void monster::move()
         return;
     }
     if( has_effect( effect_stunned ) || has_effect( effect_psi_stunned ) ) {
-        stumble();
+        stumble( walk );
         moves = 0;
         return;
     }
@@ -975,11 +1031,16 @@ void monster::move()
     // Set attitude to attitude to our current target
     monster_attitude current_attitude = attitude( nullptr );
     if( !is_wandering() ) {
-        if( get_dest() == player_character.pos_abs() ) {
+        if( get_dest() == player_character.pos_abs() &&
+            ( !realtime_target_id || player_character.realtime_entity_id() == realtime_target_id ) ) {
             current_attitude = attitude( &player_character );
+        } else if( const auto *guest = realtime::guest_at( get_dest() );
+                   guest && realtime_target_id && guest->realtime_entity_id() == realtime_target_id ) {
+            current_attitude = attitude( guest );
         } else {
             for( const npc &guy : g->all_npcs() ) {
-                if( get_dest() == guy.pos_abs() ) {
+                if( get_dest() == guy.pos_abs() &&
+                    ( !realtime_target_id || guy.realtime_entity_id() == realtime_target_id ) ) {
                     current_attitude = attitude( &guy );
                 }
             }
@@ -993,7 +1054,7 @@ void monster::move()
             ( get_dest() == player_character.pos_abs() &&
               pos_abs().z() == player_character.pos_abs().z() ) ) {
             moves = 0;
-            stumble();
+            stumble( walk );
             return;
         }
     } else if( ( current_attitude == MATT_IGNORE && patrol_route.empty() ) ||
@@ -1001,7 +1062,13 @@ void monster::move()
                    ( has_flag( mon_flag_KEEP_DISTANCE ) && !( current_attitude == MATT_FLEE ) ) )
                  && rl_dist( pos_abs(), get_dest() ) <= type->tracking_distance ) ) {
         moves = 0;
-        stumble();
+        stumble( walk );
+        return;
+    }
+
+    const bool checked_target = walk && realtime_target_id && !pacified && has_dest() &&
+                                get_dest().z() == posz() && square_dist( get_dest(), pos_abs() ) <= 2;
+    if( checked_target && ( attack_at( here.get_bub( get_dest() ) ) || moves < initial_moves ) ) {
         return;
     }
 
@@ -1013,8 +1080,7 @@ void monster::move()
 
     for( const tripoint_bub_ms &dest : here.points_in_radius( pos_bub(), 1 ) ) {
         if( dest != pos_bub() ) {
-            if( can_move_to( dest ) &&
-                creatures.creature_at( dest, true ) == nullptr ) {
+            if( can_move_to( dest ) && ( walk || creatures.creature_at( dest, true ) == nullptr ) ) {
                 try_to_move = true;
                 break;
             }
@@ -1277,14 +1343,18 @@ void monster::move()
     //  move to (moved = true).
     if( moved ) { // Actual effects of moving to the square we've chosen
         const tripoint_bub_ms local_next_step = here.get_bub( next_step );
+        const auto take_step = [&]() {
+            const float stagger = get_stagger_adjust( pos_bub(), destination, local_next_step );
+            return walk ? walk( local_next_step, stagger ) : move_to( local_next_step, false, false, stagger );
+        };
         const bool did_something =
-            ( !pacified && attack_at( local_next_step ) ) ||
+            ( !pacified && !( checked_target && next_step == get_dest() ) &&
+              attack_at( local_next_step ) ) ||
             ( !pacified && can_open_doors &&
               here.open_door( *this, local_next_step, !here.is_outside( pos_bub() ) ) ) ||
             ( !pacified && bash_at( local_next_step ) ) ||
-            ( !pacified && push_to( local_next_step, 0, 0 ) ) ||
-            move_to( local_next_step, false, false, get_stagger_adjust( pos_bub(), destination,
-                     local_next_step ) );
+            // Continuous actors resolve crowd contact while taking the step.
+            ( !pacified && !walk && push_to( local_next_step, 0, 0 ) ) || take_step();
 
         if( !did_something ) {
             mod_moves( -get_speed() ); // If we don't do this, we'll get infinite loops.
@@ -1299,8 +1369,12 @@ void monster::move()
             }
         }
     } else {
-        moves = 0;
-        stumble();
+        if( idle_wander && walk ) {
+            stumble( walk, true );
+        } else {
+            moves = 0;
+            stumble( walk );
+        }
         path.clear();
     }
     if( has_effect( effect_led_by_leash ) ) {
@@ -1479,9 +1553,14 @@ tripoint_bub_ms monster::scent_move()
         smell_threshold = 400;
     }
 
-    Character &player_character = get_player_character();
+    const bool multiplayer = get_creature_tracker().continuous_projection() &&
+                             !realtime::online_guests().empty();
+    const auto trace = multiplayer ? realtime::strongest_scent( *this, here ) : realtime::scent_trace{};
+    Character &player_character = trace.source ? *trace.source : get_player_character();
     const bool fleeing = is_fleeing( player_character );
-    int scent_here = scents.get_unsafe( pos_bub() );
+    const int scent_here = multiplayer ? trace.strength : get_creature_tracker().continuous_projection() ?
+                           scents.sample_realtime( here, pos_bub( here ), realtime_tile_position() ) :
+                           scents.get_unsafe( pos_bub() );
     if( fleeing ) {
         bestsmell = scent_here;
     }
@@ -1492,7 +1571,7 @@ tripoint_bub_ms monster::scent_move()
         return next;
     }
     // Check for the scent type being compatible.
-    const scenttype_id &type_scent = scents.get_type();
+    const scenttype_id &type_scent = trace.field ? trace.field->get_type() : scents.get_type();
     bool right_scent = false;
     // is the monster tracking this scent
     if( !tracked_scents.empty() ) {
@@ -1524,7 +1603,7 @@ tripoint_bub_ms monster::scent_move()
     } else {
         // Get direction of scent
         for( const tripoint_bub_ms &dest : here.points_in_radius( pos_bub(), 1, SCENT_MAP_Z_REACH ) ) {
-            int smell = scents.get( dest );
+            int smell = trace.field ? trace.get( dest ) : scents.get( dest );
 
             if( ( !fleeing && smell < bestsmell ) || ( fleeing && smell > bestsmell ) ) {
                 continue;
@@ -1612,16 +1691,19 @@ int monster::calc_movecost( const map &here, const tripoint_bub_ms &from,
         if( veh != nullptr && !has_flag( json_flag_AQUATIC ) ) {
             // TODO: maybe make monsters with climbing be faster in vehicles?
             const vpart_position vp( const_cast<vehicle &>( *veh ), part );
-            int veh_movecost = vp.get_movecost();
-            int fieldcost = get_filtered_fieldcost( field );
-            if( ( veh_movecost <= 0 || fieldcost < 0 ) && where == from ) {
-                debugmsg( "%s cannot move to %s. monster::calc_movecost expects to be called with valid destination.",
-                          get_name(), veh_movecost ? veh->disp_name() :  field.displayed_field_type().id().str() );
-                return 0;
-            } else {
+            const int veh_movecost = vp.get_movecost();
+            // A moving vehicle can put a solid part over a monster's starting
+            // tile. Let it leave at terrain cost without allowing entry.
+            if( veh_movecost > 0 ) {
+                const int fieldcost = get_filtered_fieldcost( field );
+                if( fieldcost < 0 && !force ) {
+                    return 0;
+                }
                 cost += veh_movecost + fieldcost;
-                // vehicle movement ignores the rest
                 continue;
+            }
+            if( where == to && !force ) {
+                return 0;
             }
         }
 
@@ -1861,9 +1943,26 @@ bool monster::attack_at( const tripoint_bub_ms &p )
     }
 
     Character &player_character = get_player_character();
+    if( realtime_target_id && has_dest() && p.z() == posz() && get_dest() == here.get_abs( p ) &&
+        get_creature_tracker().continuous_projection() ) {
+        // An out-of-range target needs a shorter stride, never a swing at
+        // a different occupant of the same map tile.
+        Creature *target = attack_target();
+        if( !target || attitude_to( *target ) != Attitude::HOSTILE || !in_melee_range( *target ) ) {
+            return false;
+        }
+        if( npc *person = target->as_npc(); person && type->melee_dice > 0 ) {
+            person->on_attacked( *this );
+        }
+        return melee_attack( *target );
+    }
     const bool sees_player = sees( here, player_character );
     // Targeting player location
     if( p == player_character.pos_bub() ) {
+        if( get_creature_tracker().continuous_projection() && p.z() == posz() &&
+            !in_melee_range( player_character ) ) {
+            return false;
+        }
         if( sees_player ) {
             return melee_attack( player_character );
         } else {
@@ -1890,6 +1989,9 @@ bool monster::attack_at( const tripoint_bub_ms &p )
         Creature::Attitude attitude = attitude_to( mon );
         // mon_flag_ATTACKMON == hulk behavior, whack everything in your way
         if( attitude == Attitude::HOSTILE || has_flag( mon_flag_ATTACKMON ) ) {
+            if( creatures.continuous_projection() && p.z() == posz() && !in_melee_range( mon ) ) {
+                return false;
+            }
             return melee_attack( mon );
         }
 
@@ -1898,6 +2000,10 @@ bool monster::attack_at( const tripoint_bub_ms &p )
 
     npc *const guy = creatures.creature_at<npc>( p, is_hallucination() );
     if( guy && type->melee_dice > 0 ) {
+        if( creatures.continuous_projection() && !guy->is_hallucination() &&
+            ( !in_melee_range( *guy ) || !sees( here, *guy ) ) ) {
+            return false;
+        }
         // For now we're always attacking NPCs that are getting into our
         // way. This is consistent with how it worked previously, but
         // later on not hitting allied NPCs would be cool.
@@ -1933,7 +2039,8 @@ static tripoint_bub_ms find_closest_stair( const tripoint_bub_ms &near_this,
 }
 
 bool monster::move_to( const tripoint_bub_ms &p, bool force, bool step_on_critter,
-                       const float stagger_adjustment )
+                       const float stagger_adjustment, bool charge_moves,
+                       std::optional<std::array<double, 2>> offset )
 {
     map &here = get_map();
     const tripoint_bub_ms pos = pos_bub( here );
@@ -1979,7 +2086,9 @@ bool monster::move_to( const tripoint_bub_ms &p, bool force, bool step_on_critte
     const float cost = stagger_adjustment *
                        static_cast<float>( calc_movecost( here, pos, destination, force ) );
     if( cost > 0.0f ) {
-        mod_moves( -static_cast<int>( std::ceil( cost ) ) );
+        if( charge_moves ) {
+            mod_moves( -static_cast<int>( std::ceil( cost ) ) );
+        }
     } else {
         return false;
     }
@@ -2024,6 +2133,9 @@ bool monster::move_to( const tripoint_bub_ms &p, bool force, bool step_on_critte
     }
 
     setpos( here, destination );
+    if( offset && destination == p ) {
+        set_realtime_tile_position( ( *offset )[0], ( *offset )[1] );
+    }
     footsteps( destination );
     underwater = will_be_water;
     optional_vpart_position vp_dest = here.veh_at( destination );
@@ -2272,7 +2384,9 @@ bool monster::push_to( const tripoint_bub_ms &p, const int boost, const size_t d
         return false;
     }
 
-    g->swap_critters( *critter, *this );
+    if( !g->swap_critters( *critter, *this ) && creatures.continuous_projection() ) {
+        return false;
+    }
     critter->add_effect( effect_stunned, rng( 0_turns, 2_turns ) );
     Character &player_character = get_player_character();
     // Only print the message when near player or it can get spammy
@@ -2294,14 +2408,15 @@ bool monster::push_to( const tripoint_bub_ms &p, const int boost, const size_t d
 /**
  * Stumble in a random direction, but with some caveats.
  */
-void monster::stumble()
+void monster::stumble( const std::function<bool( const tripoint_bub_ms &, float )> &walk,
+                       bool forced )
 {
-    add_msg_debug( debugmode::DF_MONMOVE, "%s starting monmove::stumble", name() );
-    // Only move every 10 turns.
-    if( !one_in( 10 ) ) {
-        return;
+    if( !forced ) {
+        add_msg_debug( debugmode::DF_MONMOVE, "%s starting monmove::stumble", name() );
+        if( !one_in( 10 ) ) {
+            return;
+        }
     }
-
     map &here = get_map();
     std::vector<tripoint_bub_ms> valid_stumbles;
     valid_stumbles.reserve( 11 );
@@ -2334,7 +2449,7 @@ void monster::stumble()
                here.has_flag( ter_furn_flag::TFLAG_SWIMMABLE, dest ) &&
                !here.has_flag( ter_furn_flag::TFLAG_SWIMMABLE, pos_bub() ) ) &&
             ( creatures.creature_at( dest, is_hallucination() ) == nullptr ) ) {
-            if( move_to( dest, true, false ) ) {
+            if( walk ? walk( dest, 1.0f ) : move_to( dest, true, false ) ) {
                 break;
             }
         }
@@ -2448,9 +2563,16 @@ bool monster::will_reach( const point_bub_ms &p )
         return false;
     }
 
-    if( has_flag( mon_flag_SMELLS ) && get_scent().get( pos_bub() ) > 0 &&
-        get_scent().get( { p, posz() } ) > get_scent().get( pos_bub() ) ) {
-        return true;
+    if( has_flag( mon_flag_SMELLS ) ) {
+        if( get_creature_tracker().continuous_projection() && !realtime::online_guests().empty() ) {
+            const auto trace = realtime::strongest_scent( *this, here );
+            if( trace.strength > 0 && trace.get( { p, posz() } ) > trace.strength ) {
+                return true;
+            }
+        } else if( get_scent().get( pos_bub() ) > 0 &&
+                   get_scent().get( { p, posz() } ) > get_scent().get( pos_bub() ) ) {
+            return true;
+        }
     }
 
     if( can_hear() && wandf > 0 && rl_dist( here.get_bub( wander_pos ).xy(), p ) <= 2 &&

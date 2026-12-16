@@ -130,6 +130,12 @@ class upload_buffer
         }
         // Copy only dirty runs in the aligned stream. A canceled command
         // buffer never changes the last committed CPU copy.
+        bool stage_trimmed( const void *data, Uint32 size ) {
+            delta_prefix prefix;
+            prefix.trim_dirty_edges = true;
+            return stage_delta( data, size, prefix );
+        }
+
         bool stage_delta( const void *data, Uint32 size, const delta_prefix &prefix = {} ) {
             if( prefix.size > size ) {
                 base_ = nullptr;

@@ -75,7 +75,9 @@
 
 #if defined(TILES) && defined(ENABLE_FP3D)
 #include "fp3d_compositor.h"
+#include "fp3d_multiplayer.h"
 #include "fp3d_menu_demo_worker.inc"
+#include "fp3d_menu_prewarm.h"
 #include "fp3d_menu_startup.h"
 #endif
 
@@ -871,6 +873,20 @@ int main( int argc, const char *argv[] )
     get_options().load();
 #endif
 
+#if defined(TILES) && defined(ENABLE_FP3D)
+    if( !test_mode ) {
+        const auto timeline = std::filesystem::path( PATH_INFO::config_dir() ) /
+                              "native_menu_live" / "startup_timeline.txt";
+        std::error_code ec;
+        std::filesystem::create_directories( timeline.parent_path(), ec );
+        fp3d_menu::timeline_set_path( timeline.string() );
+        fp3d_menu::timeline_mark( "interface_begin" );
+#if defined(_WIN32)
+        fp3d_menu::prewarm_requested = cli.menu_demo_worker_output.empty() && cli.world.empty() &&
+                                       !cli.verifyexit && !cli.check_mods;
+#endif
+    }
+#endif
     // in test mode don't initialize curses to avoid escape sequences being inserted into output stream
     if( !test_mode ) {
         try {
@@ -892,17 +908,7 @@ int main( int argc, const char *argv[] )
     set_language_from_options();
 
 #if defined(TILES) && defined(ENABLE_FP3D)
-    // Startup timeline for cold/warm start measurements. It lives next to the
-    // demonstration frame cache, never in the player's save directory.
-    {
-        const std::filesystem::path timeline =
-            std::filesystem::path( PATH_INFO::config_dir() ) / "native_menu_live" /
-            "startup_timeline.txt";
-        std::error_code timeline_ec;
-        std::filesystem::create_directories( timeline.parent_path(), timeline_ec );
-        fp3d_menu::timeline_set_path( timeline.string() );
-        fp3d_menu::timeline_mark( "interface_ready" );
-    }
+    fp3d_menu::timeline_mark( "interface_ready" );
 #endif
 
     // The window can draw from here on (SDL, fonts and ImGui are up), so the
@@ -1011,12 +1017,32 @@ int main( int argc, const char *argv[] )
             break;
         }
 
+#if defined(TILES) && defined(ENABLE_FP3D)
+        const on_out_of_scope close_room( [] {
+            if( fp3d_multiplayer::session_phase() != fp3d_multiplayer::phase::lobby ) {
+                fp3d_multiplayer::stop();
+            }
+        } );
+        fp3d_compositor::apply_world_entry_preferences();
+#endif
         shared_ptr_fast<ui_adaptor> ui = g->create_or_get_main_ui_adaptor();
 #if defined(TILES) && defined(ENABLE_FP3D)
         fp3d_compositor::finish_iris_world_loading();
 #endif
         get_event_bus().send<event_type::game_begin>( getVersionString() );
 #if defined(TILES) && defined(ENABLE_FP3D)
+        const WORLD *world = world_generator->active_world;
+        if( world && world->simulation_settings().mode == world_simulation_mode::modern_realtime ) {
+            const bool close_application = g->run_realtime_world( world->simulation_settings().day_minutes );
+            // The room and simulation own live references to passengers and vehicles.
+            // Detach before freeing MAPBUFFER. Never run the classic graveyard or
+            // WORLD_END policy here, even if a nested action left a death quit code.
+            turn_handler::cleanup_realtime_session();
+            if( close_application ) {
+                break;
+            }
+            continue;
+        }
         if( !get_option<bool>( "SURVIVAL_GUIDE_SEEN" ) ) {
             get_help().display_help( true );
         }

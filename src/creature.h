@@ -4,6 +4,7 @@
 
 #include <array>
 #include <climits>
+#include <cstdint>
 #include <functional>
 #include <list>
 #include <map>
@@ -325,6 +326,16 @@ class Creature : public viewer
         virtual void gravity_check( map *here );
         void setpos( map &here, const tripoint_bub_ms &p, bool check_gravity = true );
         void setpos( const tripoint_abs_ms &p, bool check_gravity = true );
+        const std::array<double, 2> &realtime_tile_position() const {
+            return realtime_tile_position_;
+        }
+        void set_realtime_tile_position( double x, double y );
+        std::uint64_t realtime_entity_id() const {
+            return realtime_entity_id_;
+        }
+        void set_realtime_entity_id( std::uint64_t id ) {
+            realtime_entity_id_ = id;
+        }
 
         /** Checks if the creature fits confortably into a given tile. */
         bool will_be_cramped_in_vehicle_tile( map &here, const tripoint_abs_ms &loc ) const;
@@ -676,6 +687,8 @@ class Creature : public viewer
         /** Check if creature has any effect with the given flag. */
         bool has_effect_with_flag( const flag_id &flag, const bodypart_id &bp ) const;
         bool has_effect_with_flag( const flag_id &flag ) const;
+        // Inspect active effects without rolling an escape attempt or spending moves.
+        bool has_movement_impairing_effect() const;
         std::vector<std::reference_wrapper<const effect>> get_effects_with_flag(
                     const flag_id &flag ) const;
         std::vector<std::reference_wrapper<const effect>> get_effects_from_bp(
@@ -803,6 +816,8 @@ class Creature : public viewer
 
         /** The creature's position in absolute coordinates */
         tripoint_abs_ms location;
+        std::array<double, 2> realtime_tile_position_{ 0.5, 0.5 };
+        std::uint64_t realtime_entity_id_ = 0;
     protected:
         // Sets the creature's position without any side-effects.
         void set_pos_bub_only( const map &here, const tripoint_bub_ms &p );

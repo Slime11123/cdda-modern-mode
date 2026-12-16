@@ -1,5 +1,7 @@
 #include "monster.h"
 
+#include <limits>
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -21,6 +23,7 @@
 #include "character.h"
 #include "coordinates.h"
 #include "creature_tracker.h"
+#include "realtime_collision.h"
 #include "cursesdef.h"
 #include "damage.h"
 #include "debug.h"
@@ -37,6 +40,9 @@
 #include "field_type.h"
 #include "flat_set.h"
 #include "game.h"
+#if defined(TILES) && defined(ENABLE_FP3D_PEER_IMPACTS)
+#include "fp3d_peer_impacts.h"
+#endif
 #include "harvest.h"
 #include "imgui/imgui.h"
 #include "item.h"
@@ -622,35 +628,38 @@ void monster::try_reproduce()
     }
 }
 
-void monster::refill_udders()
+void monster::refill_udders( std::optional<time_point> realtime_boundary )
 {
     if( type->starting_ammo.empty() ) {
         debugmsg( "monster %s has no starting ammo to refill udders", get_name() );
         return;
     }
-    if( ammo.empty() ) {
-        // legacy animals got empty ammo map, fill them up now if needed.
-        ammo[type->starting_ammo.begin()->first] = type->starting_ammo.begin()->second;
+    auto supply = type->starting_ammo.find( itype_milk_raw );
+    if( supply == type->starting_ammo.end() ) {
+        supply = type->starting_ammo.find( itype_milk );
     }
-    auto current_milk = ammo.find( itype_milk_raw );
-    if( current_milk == ammo.end() ) {
-        current_milk = ammo.find( itype_milk );
-        if( current_milk != ammo.end() ) {
-            // take this opportunity to update milk udders to raw_milk
-            ammo[itype_milk_raw] = current_milk->second;
-            // Erase old key-value from map
-            ammo.erase( current_milk );
+    if( supply == type->starting_ammo.end() ) {
+        supply = type->starting_ammo.begin();
+    }
+    const itype_id &milk = supply->first == itype_milk ? itype_milk_raw : supply->first;
+    if( milk == itype_milk_raw ) {
+        const auto legacy = ammo.find( itype_milk );
+        if( legacy != ammo.end() ) {
+            // Copy before erasing. A pre-existing raw milk count takes precedence.
+            const int quantity = legacy->second;
+            ammo.erase( legacy );
+            ammo.try_emplace( milk, quantity );
         }
     }
-    // if we got here, we got milk.
-    if( current_milk->second == type->starting_ammo.begin()->second ) {
-        // already full up
+    int &quantity = ammo.try_emplace( milk, supply->second ).first->second;
+    if( quantity >= supply->second ) {
         return;
     }
-    if( calendar::turn - udder_timer > 1_days ) {
-        // You milk once a day.
-        ammo.begin()->second = type->starting_ammo.begin()->second;
-        udder_timer = calendar::turn;
+    const time_point now = realtime_boundary.value_or( calendar::turn );
+    const time_duration elapsed = now - udder_timer;
+    if( realtime_boundary ? elapsed >= 1_days : elapsed > 1_days ) {
+        quantity = supply->second;
+        udder_timer = now;
     }
 }
 
@@ -1550,10 +1559,12 @@ void monster::set_dest( const tripoint_abs_ms &p )
         reset_pathfinding_cd();
     }
     goal = p;
+    realtime_target_id = 0;
 }
 
 void monster::unset_dest()
 {
+    realtime_target_id = 0;
     goal = std::nullopt;
     path.clear();
 }
@@ -1577,8 +1588,19 @@ Creature *monster::attack_target()
         return nullptr;
     }
 
-    Creature *target = get_creature_tracker().creature_at( get_dest() );
+    auto &tracker = get_creature_tracker();
+    Creature *target = tracker.creature_at( get_dest() );
+    if( tracker.continuous_projection() && realtime_target_id &&
+        ( !target || target->realtime_entity_id() != realtime_target_id ) ) {
+        std::vector<Creature *> occupants;
+        tracker.projected_occupants( get_dest(), occupants );
+        const auto match = std::find_if( occupants.begin(), occupants.end(), [&]( const Creature *who ) {
+            return who->realtime_entity_id() == realtime_target_id;
+        } );
+        target = match == occupants.end() ? nullptr : *match;
+    }
     if( target == nullptr || target == this ||
+        ( tracker.continuous_projection() && target->is_dead_state() ) ||
         attitude_to( *target ) == Attitude::FRIENDLY || !sees( here,  *target ) ||
         target->is_hallucination() ) {
         return nullptr;
@@ -2104,17 +2126,32 @@ bool monster::melee_attack( Creature &target )
     return melee_attack( target, get_hit() );
 }
 
+bool monster::in_melee_range( const Creature &target ) const
+{
+    if( posz() != target.posz() || !get_creature_tracker().continuous_projection() ) {
+        return is_adjacent( &target, true );
+    }
+    if( underwater != target.underwater && get_map().veh_at( pos_bub() ) &&
+        get_map().veh_at( target.pos_bub() ) ) {
+        return false;
+    }
+    return realtime::within_creature_reach( *this, target, get_map() );
+}
+
 bool monster::melee_attack( Creature &target, float accuracy )
 {
     map &here = get_map();
     // Note: currently this method must consume move even if attack hasn't actually happen
     // otherwise infinite loop will happen
     mod_moves( -type->attack_cost );
-    if( /*This happens sometimes*/ this == &target || !is_adjacent( &target, true ) ) {
+    if( /*This happens sometimes*/ this == &target || !in_melee_range( target ) ) {
         return false;
     }
     if( !sees( here, target ) && !target.is_hallucination() ) {
-        debugmsg( "Z-Level view violation: %s tried to attack %s.", disp_name(), target.disp_name() );
+        // Neighboring tiles can still have blocked sight between continuous positions.
+        if( !get_creature_tracker().continuous_projection() ) {
+            debugmsg( "Z-Level view violation: %s tried to attack %s.", disp_name(), target.disp_name() );
+        }
         return false;
     }
 
@@ -2381,6 +2418,14 @@ void monster::apply_damage( Creature *source, bodypart_id /*bp*/, int dam,
     // Ensure we can try to get at what hit us.
     reset_pathfinding_cd();
     hp -= dam;
+#if defined(TILES) && defined(ENABLE_FP3D_PEER_IMPACTS)
+    if( dam > 0 ) {
+        fp3d_multiplayer::record_creature_impact( *this, dam );
+    }
+#endif
+    if( dam > 0 && hp > 0 && source && source->is_avatar() ) {
+        last_player_hit_bar_until = std::chrono::steady_clock::now() + std::chrono::seconds( 3 );
+    }
 
     cata::event e = cata::event::make<event_type::monster_takes_damage>( dam, hp < 1 );
     if( source ) {
@@ -2855,12 +2900,74 @@ void monster::explode()
     hp = INT_MIN + 1;
 }
 
+void monster::resume_realtime_actions( std::chrono::milliseconds now )
+{
+    using namespace std::chrono_literals;
+    // A new arrival, legacy save, or a checkpoint from a different timeline.
+    if( realtime_next_status <= 0ms || realtime_next_status - now > 1s ) {
+        realtime_next_status = now + 1s;
+        realtime_next_decision = 0ms;
+        return;
+    }
+    if( realtime_next_decision < now ||
+        realtime_next_decision - now > std::chrono::milliseconds( std::numeric_limits<int>::max() ) ) {
+        realtime_next_decision = 0ms;
+    }
+    if( realtime_next_status <= now ) {
+        const auto overdue = now - realtime_next_status;
+        const auto missed = 1 + overdue.count() / 1000;
+        update_special_attack_cooldowns( static_cast<int>( std::min<std::int64_t>(
+                                             missed, std::numeric_limits<int>::max() ) ) );
+        realtime_next_status = now + 1s - overdue % 1s;
+    }
+}
+
+void monster::update_special_attack_cooldowns( int turns )
+{
+    for( const auto &sp_type : type->special_attacks ) {
+        const std::string &special_name = sp_type.first;
+        const auto local_iter = special_attacks.find( special_name );
+        if( local_iter == special_attacks.end() ) {
+            continue;
+        }
+        mon_special_attack &local_attack_data = local_iter->second;
+        if( !local_attack_data.enabled ) {
+            continue;
+        }
+
+        if( local_attack_data.cooldown > 0 ) {
+            local_attack_data.cooldown = std::max( 0, local_attack_data.cooldown - turns );
+        }
+    }
+}
+
 void monster::process_turn()
 {
+    process_turn_impl( std::nullopt );
+}
+
+void monster::process_realtime_second()
+{
+    const auto boundary = realtime_next_status;
+    realtime_next_status += std::chrono::seconds( 1 );
+    process_turn_impl( boundary );
+}
+
+void monster::process_turn_impl( std::optional<std::chrono::milliseconds> action_time )
+{
+    // The world calendar can skip every multiple of a period or land on
+    // one at every step. Active creature emissions follow action seconds.
+    const auto due = [&]( const time_duration &period ) {
+        if( !action_time ) {
+            return calendar::once_every( period );
+        }
+        const auto interval = to_turns<std::int64_t>( period );
+        return interval > 0 && ( action_time->count() / 1000 ) % interval == 0;
+    };
     map &here = get_map();
     if( !is_hallucination() ) {
         for( const std::pair<const emit_id, time_duration> &e : type->emit_fields ) {
-            if( !calendar::once_every( e.second ) ) {
+            if( !due( e.second ) ) {
                 continue;
             }
             const emit_id emid = e.first;
@@ -2876,23 +2983,7 @@ void monster::process_turn()
         }
     }
 
-    // Special attack cooldowns are updated here.
-    // Loop through the monster's special attacks, same as monster::move.
-    for( const auto &sp_type : type->special_attacks ) {
-        const std::string &special_name = sp_type.first;
-        const auto local_iter = special_attacks.find( special_name );
-        if( local_iter == special_attacks.end() ) {
-            continue;
-        }
-        mon_special_attack &local_attack_data = local_iter->second;
-        if( !local_attack_data.enabled ) {
-            continue;
-        }
-
-        if( local_attack_data.cooldown > 0 ) {
-            local_attack_data.cooldown--;
-        }
-    }
+    update_special_attack_cooldowns();
     creature_tracker &creatures = get_creature_tracker();
     // Persist grabs as long as there's an adjacent target.
     if( has_effect_with_flag( json_flag_GRAB_FILTER ) ) {
@@ -2916,7 +3007,7 @@ void monster::process_turn()
     // We update electrical fields here since they act every turn.
     if( has_flag( mon_flag_ELECTRIC_FIELD ) && !is_hallucination() ) {
         if( has_effect( effect_emp ) ) {
-            if( calendar::once_every( 10_turns ) ) {
+            if( due( 10_turns ) ) {
                 sounds::sound( pos_bub(), 5, sounds::sound_t::combat, _( "hummmmm." ), false, "humming",
                                "electric" );
             }
@@ -2962,7 +3053,7 @@ void monster::process_turn()
                     player_character.add_effect( effect_blind, rng( 1_minutes, 2_minutes ) );
                 }
                 add_effect( effect_supercharged, 12_hours );
-            } else if( has_effect( effect_supercharged ) && calendar::once_every( 5_turns ) ) {
+            } else if( has_effect( effect_supercharged ) && due( 5_turns ) ) {
                 sounds::sound( pos_bub(), 20, sounds::sound_t::combat, _( "VMMMMMMMMM!" ), false, "humming",
                                "electric" );
             }
@@ -2984,6 +3075,9 @@ void monster::die( map *here, Creature *nkiller )
         mounted_player->forced_dismount();
     }
     g->set_critter_died();
+#if defined(TILES) && defined(ENABLE_FP3D_PEER_IMPACTS)
+    fp3d_multiplayer::record_creature_impact( *this, 0, true );
+#endif
     dead = true;
     set_killer( nkiller );
     if( get_killer() != nullptr ) {
@@ -4030,7 +4124,11 @@ void monster::on_load()
     try_biosignature();
 
     if( has_flag( mon_flag_MILKABLE ) ) {
-        refill_udders();
+        if( g && get_creature_tracker().continuous_projection() ) {
+            refill_udders( calendar::turn );
+        } else {
+            refill_udders();
+        }
     }
 
     const time_duration dt = calendar::turn - last_updated;
@@ -4115,21 +4213,10 @@ void monster::on_load()
         healed_speed = get_speed_base() - old_speed;
     }
 
-    // Update special attacks' cooldown
-    for( const auto &sp_type : type->special_attacks ) {
-        const std::string &special_name = sp_type.first;
-        const auto local_iter = special_attacks.find( special_name );
-        if( local_iter == special_attacks.end() ) {
-            continue;
-        }
-        mon_special_attack &local_attack_data = local_iter->second;
-        if( !local_attack_data.enabled ) {
-            continue;
-        }
-
-        if( local_attack_data.cooldown > 0 ) {
-            local_attack_data.cooldown = std::max( 0, local_attack_data.cooldown - to_turns<int>( dt ) );
-        }
+    // The realtime authority resumes these on registration, after the
+    // action clock checkpoint is available. Calendar time covers ecology above.
+    if( !get_creature_tracker().continuous_projection() ) {
+        update_special_attack_cooldowns( to_turns<int>( dt ) );
     }
 
     add_msg_debug( debugmode::DF_MONSTER, "on_load() by %s, %d turns, healed %d hp, %d speed",

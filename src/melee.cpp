@@ -40,6 +40,9 @@
 #include "event_bus.h"
 #include "flag.h"
 #include "game.h"
+#if defined(TILES) && defined(ENABLE_FP3D_PEER_IMPACTS)
+#include "fp3d_peer_impacts.h"
+#endif
 #include "game_constants.h"
 #include "game_inventory.h"
 #include "item.h"
@@ -548,20 +551,25 @@ damage_instance Creature::modify_damage_dealt_with_enchantments( const damage_in
     return modified;
 }
 
+static bool can_begin_melee( Character &who )
+{
+    if( who.has_flag( json_flag_CANNOT_ATTACK ) ) {
+        who.add_msg_if_player( m_info, _( "You are incapable of attacking!" ) );
+        return false;
+    }
+    if( who.has_effect( effect_incorporeal ) ) {
+        who.add_msg_if_player( m_info, _( "You lack the substance to affect anything." ) );
+        return false;
+    }
+    return true;
+}
+
 // Melee calculation is in parts. This sets up the attack, then in deal_melee_attack,
 // we calculate if we would hit. In Creature::deal_melee_hit, we calculate if the target dodges.
 bool Character::melee_attack( Creature &t, bool allow_special, const matec_id &force_technique,
                               bool allow_unarmed, int forced_movecost )
 {
-    if( has_flag( json_flag_CANNOT_ATTACK ) ) {
-        add_msg_if_player( m_info, _( "You are incapable of attacking!" ) );
-        return false;
-    }
-    if( has_effect( effect_incorporeal ) ) {
-        add_msg_if_player( m_info, _( "You lack the substance to affect anything." ) );
-        return false;
-    }
-    if( !is_adjacent( &t, true ) ) {
+    if( !can_begin_melee( *this ) || !is_adjacent( &t, true ) ) {
         return false;
     }
 
@@ -570,6 +578,22 @@ bool Character::melee_attack( Creature &t, bool allow_special, const matec_id &f
     last_target_pos = std::nullopt;
 
     return melee_attack_abstract( t, allow_special, force_technique, allow_unarmed, forced_movecost );
+}
+
+bool Character::melee_attack_continuous( Creature &target, bool extended_reach )
+{
+    if( !can_begin_melee( *this ) ) {
+        return false;
+    }
+    recoil = MAX_RECOIL;
+    last_target_pos.reset();
+    static const matec_id no_technique( "" );
+    const bool disarm = extended_reach && weapon.has_flag( flag_WHIP ) &&
+                        get_skill_level( skill_melee ) > 5 && one_in( 3 );
+    restore_on_out_of_scope restore_reach( reach_attacking );
+    reach_attacking = extended_reach;
+    return melee_attack_abstract( target, true, disarm ? WHIP_DISARM : no_technique,
+                                  !extended_reach );
 }
 
 static const std::set<weapon_category_id> &wielded_weapon_categories( const Character &c )
@@ -670,7 +694,7 @@ bool Character::melee_attack_abstract( Creature &t, bool allow_special,
     const bool hits = hit_spread >= 0;
 
 #if defined(TILES) && defined(ENABLE_FP3D)
-    if( is_avatar() && avatar_swing_depth == 1 ) {
+    if( this == &get_avatar() && avatar_swing_depth == 1 ) {
         const auto action = fp3d_player_model::melee_activity( cur_weap );
         fp3d_compositor::player_activity_started( action, t.pos_abs() );
     }
@@ -922,6 +946,12 @@ bool Character::melee_attack_abstract( Creature &t, bool allow_special,
                 player_hit_message( this, message, t, dam, critical_hit, technique.id != tec_none,
                                     dealt_dam.wp_hit );
             } else {
+#if defined(TILES) && defined(ENABLE_FP3D_PEER_IMPACTS)
+                if( is_avatar() && dam > 0 && !t.is_avatar() ) {
+                    fp3d_multiplayer::share_combat_text( *this, t, dam,
+                            critical_hit ? m_critical : m_neutral, {}, false );
+                }
+#endif
                 add_msg_player_or_npc( m_good, _( "You hit something." ),
                                        _( "<npcname> hits something." ) );
             }
@@ -1879,7 +1909,7 @@ void Character::perform_technique( const ma_technique &technique, Creature &t,
 
         Character *passenger = t.as_character();
         if( passenger && passenger->in_vehicle ) {
-            here.unboard_vehicle( prev_pos );
+            here.unboard_passenger( *passenger, prev_pos );
         }
 
         // This technique makes the player follow into the tile the target was knocked from
@@ -2675,8 +2705,13 @@ void player_hit_message( Character *attacker, const std::string &message,
         }
     }
 
-    if( dam > 0 && attacker->is_avatar() ) {
-        //player hits monster melee
+#if defined(TILES) && defined(ENABLE_FP3D_PEER_IMPACTS)
+    if( dam > 0 && attacker->is_avatar() && !t.is_avatar() ) {
+        fp3d_multiplayer::share_combat_text( *attacker, t, dam, crit ? m_critical : m_neutral,
+                                            {}, attacker == &get_avatar() );
+    }
+#endif
+    if( dam > 0 && attacker == &get_avatar() ) {
         SCT.add( t_pos.xy().raw(),
                  direction_from( point::zero, point( t_pos.x() - pos.x(), t_pos.y() - pos.y() ) ),
                  get_hp_bar( dam, t.get_hp_max(), true ).first, m_good,

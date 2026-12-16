@@ -10,6 +10,7 @@
 #include "bionics.h"
 #include "calendar.h"
 #include "cata_catch.h"
+#include "cata_scope_helpers.h"
 #include "character.h"
 #include "character_attire.h"
 #include "coordinates.h"
@@ -52,6 +53,43 @@ static const itype_id itype_pants_cargo( "pants_cargo" );
 static const itype_id itype_solarpack_on( "solarpack_on" );
 static const itype_id itype_splinter( "splinter" );
 static const itype_id itype_test_backpack( "test_backpack" );
+
+TEST_CASE( "realtime_evaporator_bills_only_powered_calendar_seconds", "[bionics][realtime_native]" )
+{
+    restore_on_out_of_scope restore_calendar( calendar::turn );
+    clear_avatar();
+    avatar &dummy = get_avatar();
+    const bionic_id evaporator( "bio_evap" );
+    dummy.add_bionic( bio_power_storage );
+    dummy.add_bionic( evaporator );
+    const auto installed = dummy.find_bionic_by_type( evaporator );
+    REQUIRE( installed );
+    bionic &bio = **installed;
+    bio.powered = true;
+    bio.charge_timer = 1_turns;
+    dummy.set_thirst( 50 );
+    calendar::turn = calendar::turn_zero + 12_hours + 1_minutes;
+    const auto cost = bio.info().power_over_time;
+    REQUIRE( cost > 0_J );
+    dummy.set_power_level( cost * 60 );
+    SECTION( "48 seconds and an empty interval" ) {
+        dummy.process_bionic( bio, calendar::turn - 48_seconds );
+        CHECK( dummy.get_power_level() == cost * 12 );
+        dummy.process_bionic( bio, calendar::turn );
+        CHECK( dummy.get_power_level() == cost * 12 );
+    }
+    SECTION( "depletion before a water cycle" ) {
+        dummy.set_power_level( cost * 2 );
+        dummy.process_bionic( bio, calendar::turn - 70_seconds );
+        CHECK_FALSE( bio.powered );
+        CHECK( dummy.get_power_level() == 0_J );
+        CHECK( dummy.get_thirst() == 50 );
+    }
+    SECTION( "classic processing still costs one second" ) {
+        dummy.process_bionic( bio );
+        CHECK( dummy.get_power_level() == cost * 59 );
+    }
+}
 
 TEST_CASE( "Bionic_power_capacity", "[bionics] [power]" )
 {

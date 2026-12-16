@@ -317,6 +317,9 @@ void stomach_contents::serialize( JsonOut &json ) const
     json.member( "max_volume", ml_to_string( max_volume ) );
     json.member( "contents", ml_to_string( contents ) );
     json.member( "last_ate", last_ate );
+    if( status_last_ate != calendar::before_time_starts ) {
+        json.member( "realtime_last_ate", status_last_ate );
+    }
     json.end_object();
 }
 
@@ -341,6 +344,8 @@ void stomach_contents::deserialize( const JsonObject &jo )
     jo.read( "contents", str );
     contents = string_to_ml( str );
     jo.read( "last_ate", last_ate );
+    status_last_ate = calendar::before_time_starts;
+    jo.read( "realtime_last_ate", status_last_ate );
 
     // the next chunk deletes obsoleted vitamins
     const auto predicate = []( const std::pair<vitamin_id, int> &pair ) {
@@ -523,11 +528,21 @@ units::volume stomach_contents::get_water() const
 void stomach_contents::ate()
 {
     last_ate = calendar::turn;
+    status_last_ate = status_now.value_or( calendar::before_time_starts );
 }
 
 time_duration stomach_contents::time_since_ate() const
 {
+    if( status_now ) {
+        return status_last_ate == calendar::before_time_starts ? 3_hours :
+               std::max( 0_turns, *status_now - status_last_ate );
+    }
     return calendar::turn - last_ate;
+}
+
+void stomach_contents::set_status_time( std::optional<time_point> now )
+{
+    status_now = now;
 }
 
 // sets default stomach contents when starting the game

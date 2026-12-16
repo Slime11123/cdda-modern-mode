@@ -59,6 +59,7 @@ class window;
 } // namespace catacurses
 class Character;
 class Creature;
+class avatar;
 class basecamp;
 class character_id;
 class computer;
@@ -662,7 +663,8 @@ class map
         * First tile from the target is an obstacle, which has the coverage value.
         * If there's no obstacle adjacent to the target - no coverage.
         */
-        int obstacle_coverage( const tripoint_bub_ms &loc1, const tripoint_bub_ms &loc2 ) const;
+        int obstacle_coverage( const tripoint_bub_ms &loc1, const tripoint_bub_ms &loc2,
+                               std::optional<tripoint_bub_ms> adjacent_cover = std::nullopt ) const;
         int ledge_coverage( const Creature &viewer, const tripoint_bub_ms &target_p ) const;
         int ledge_coverage( const tripoint_bub_ms &viewer_p, const tripoint_bub_ms &target_p,
                             const float &eye_level = 1.0f ) const;
@@ -761,6 +763,8 @@ class map
 
         // Vehicles: Common to 2D and 3D
         VehicleList get_vehicles();
+        // Resolve only an unambiguous chassis already loaded in this map.
+        vehicle *realtime_vehicle_by_id( std::uint64_t id ) const;
         void add_vehicle_to_cache( vehicle * );
         void clear_vehicle_point_from_cache( vehicle *veh, const tripoint_bub_ms &pt );
         // clears all vehicle level caches
@@ -787,6 +791,11 @@ class map
         void destroy_vehicle( vehicle *veh );
         // Vehicle movement
         void vehmove();
+        void process_realtime_vehicles( time_duration elapsed );
+        void process_realtime_crops( const time_point &previous );
+    private:
+        void process_vehicle_turn( bool grid_movement, time_duration elapsed );
+    public:
         // Selects a vehicle to move, returns false if no moving vehicles
         bool vehproceed( VehicleList &vehicle_list );
 
@@ -807,13 +816,17 @@ class map
         // If dead_passenger, then null passenger is acceptable.
         void unboard_vehicle( const vpart_reference &, Character *passenger,
                               bool dead_passenger = false );
+        // A continuous rider can occupy a different tile from the seat center.
+        void unboard_passenger( Character &rider, const tripoint_bub_ms &original_tile,
+                                bool dead_passenger = false );
         // Remove passenger from vehicle at p.
         void unboard_vehicle( const tripoint_bub_ms &p, bool dead_passenger = false );
         // Change vehicle coordinates and move vehicle's driver along.
         // WARNING: not checking collisions!
         // optionally: include a list of parts to displace instead of the entire vehicle
         bool displace_vehicle( vehicle &veh, const tripoint_rel_ms &dp, bool adjust_pos = true,
-                               const std::set<int> &parts_to_move = {} );
+                               const std::set<int> &parts_to_move = {}, bool continuous_vehicle = false,
+                               const std::map<int, tripoint_abs_ms> &rider_targets = {} );
 
         // make sure a vehicle that is split across z-levels is properly supported
         // calls displace_vehicle() and shouldn't be called from displace_vehicle
@@ -830,10 +843,12 @@ class map
         // Returns impulse of the executed collision
         // If vector contains collisions with vehicles other than veh2, they will be ignored
         float vehicle_vehicle_collision( vehicle &veh, vehicle &veh2,
-                                         const std::vector<veh_collision> &collisions );
+                                         const std::vector<veh_collision> &collisions,
+                                         bool same_contact_level = false );
         // Throws vehicle passengers about the vehicle, possibly out of it
         // Returns change in vehicle orientation due to lost control
-        units::angle shake_vehicle( vehicle &veh, int velocity_before, const units::angle &direction );
+        units::angle shake_vehicle( vehicle &veh, int velocity_before, const units::angle &direction,
+                                    bool continuous = false );
 
         // Actually moves the vehicle
         // Unlike displace_vehicle, this one handles collisions
@@ -1774,7 +1789,7 @@ class map
         }
         bool inbounds( const tripoint_abs_omt &p ) const;
         bool inbounds( const point_bub_ms &p ) const {
-            return inbounds( tripoint_bub_ms( p, 0 ) );
+            return inbounds( tripoint_bub_ms( p, abs_sub.z() ) );
         }
 
         bool inbounds_z( const int z ) const {
@@ -1925,6 +1940,7 @@ class map
                                         const std::optional<tripoint_bub_ms> &override_p ) const;
 
     protected:
+        void refresh_realtime_sight( const tripoint_bub_ms &origin, const avatar &viewer );
         void build_seen_cache( const tripoint_bub_ms &origin, int target_z,
                                int extension_range = MAX_VIEW_DISTANCE,
                                bool cumulative = false,
@@ -2025,6 +2041,8 @@ class map
          * @return max_populated_zlev value
          */
         int calc_max_populated_zlev();
+        // Read geometry for sunlight without activating a second simulation layer.
+        const submap *light_submap( const tripoint_rel_sm &gridp ) const;
         /**
          * Conditionally invalidates max_pupulated_zlev cache if the submap uniformity change occurs above current
          *  max_pupulated_zlev value
@@ -2084,14 +2102,14 @@ class map
         ter_str_id get_roof( const tripoint_bub_ms &p, bool allow_air ) const;
 
     public:
-        void process_items();
+        void process_items( int calendar_seconds = 1 );
         // All active items connected to the power_grid with their connection points.
         std::vector<item_reference> item_network_connections( vehicle *power_grid );
     private:
         // Iterates over every item on the map, passing each item to the provided function.
-        void process_items_in_submap( submap &current_submap, const tripoint_rel_sm &gridp );
-        void process_items_in_vehicles( submap &current_submap );
-        void process_items_in_vehicle( vehicle &cur_veh, submap &current_submap );
+        void process_items_in_submap( submap &current_submap, const tripoint_rel_sm &gridp, int calendar_seconds = 1 );
+        void process_items_in_vehicles( submap &current_submap, int calendar_seconds = 1 );
+        void process_items_in_vehicle( vehicle &cur_veh, submap &current_submap, int calendar_seconds = 1 );
 
         /** Enum used by functors in `function_over` to control execution. */
         enum iteration_state {
@@ -2131,6 +2149,8 @@ class map
          * Vector of tripoints containing active field-emitting furniture
          */
         std::vector<tripoint_bub_ms> field_furn_locs;
+        std::set<tripoint_abs_ms> realtime_crops;
+        std::set<tripoint_abs_ms> realtime_harvested;
         /**
          * Vector of tripoints containing active field-emitting terrain
          */

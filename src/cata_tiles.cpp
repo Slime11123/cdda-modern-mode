@@ -1,9 +1,22 @@
 #if defined(TILES)
 #include "cata_tiles.h"
+#include "tile_variation.h"
 #if defined(ENABLE_FP3D)
 #include "fp3d_materials.h"
+#include "fp3d_pixel_effects.h"
+#include "fp3d_creature_motion.h"
+#include "fp3d_zombie_speed.h"
 #include "fp3d_interaction.h"
 #include "cata_scope_helpers.h"
+#include "fp3d_input.h"
+#include "fp3d_attack_bar.h"
+#include "fp3d_reload_ring.h"
+#include "fp3d_realtime_range.h"
+#include "fp3d_realtime_2d_pose.h"
+#include "fp3d_admission.h"
+#include "fp3d_peer_inventory.h"
+#include "fp3d_multiplayer.h"
+#include "imgui/imgui.h"
 #include "fp3d_compositor.h"
 #endif
 
@@ -51,6 +64,7 @@
 #include "field_type.h"
 #include "flexbuffer_json.h"
 #include "game.h"
+#include "graffiti_tile.h"
 #include "input.h"
 #include "item.h"
 #include "item_factory.h"
@@ -82,6 +96,7 @@
 #include "path_info.h"
 #include "pixel_minimap.h"
 #include "profession.h"
+#include "realtime_vehicle.h"
 #include "rect_range.h"
 #include "scent_map.h"
 #include "sdl_utils.h"
@@ -186,7 +201,7 @@ auto simple_point_hash = []( const point &p )
 
 } // namespace
 
-static int msgtype_to_tilecolor( const game_message_type type, const bool bOldMsg )
+int msgtype_to_tilecolor( const game_message_type type, const bool bOldMsg )
 {
     const int iBold = bOldMsg ? 0 : 8;
 
@@ -416,8 +431,8 @@ void cata_tiles::load_tileset( const std::string &tileset_id, const bool prechec
     tileset_mutation_overlay_ordering.clear();
 
 #if defined(ENABLE_FP3D)
-    const bool fp3d_primary = fp3d_compositor::requested() && !precheck &&
-                             tileset_id == get_option<std::string>( "TILES" );
+    const bool fp3d_primary = fp3d_compositor::requested() && !precheck && !terrain &&
+                             this == closetilecontext.get();
     if( fp3d_primary ) {
         // The native loader may pump events while replacing resources.
         fp3d_materials::release();
@@ -425,7 +440,7 @@ void cata_tiles::load_tileset( const std::string &tileset_id, const bool prechec
 #endif
 #if defined(ENABLE_FP3D)
     monster_sprites.clear();
-    last_monster_hover.reset();
+    last_monster_hover = nullptr;
 #endif
     tileset_ptr = cache.load_tileset( tileset_id, renderer, precheck, force, pump_events, terrain );
 #if defined(ENABLE_FP3D)
@@ -1457,6 +1472,151 @@ static std::map<tripoint_bub_ms, int> display_npc_attack_potential()
     return effectiveness_map;
 }
 
+#if defined(ENABLE_FP3D)
+static uint64_t next_weather_frame = 0;
+static uint64_t next_water_frame = 0;
+static const texture *lit_sprite( const tileset &tiles, int index, lit_level light, bool night_vision );
+
+namespace
+{
+// Keep the original water tile (including its shoreline). Blending a small
+// fraction of a decorative bed over it is equivalent to reducing the opacity
+// of the surface over that bed, without looking into a hidden lower storey.
+class pixel_water
+{
+    public:
+        pixel_water( const tileset &tiles, int w, int h, bool iso ) :
+            tiles( tiles ), width( w ), height( h ), iso( iso ), tick( SDL_GetTicks() / 80 ) {}
+
+        void add( const SDL_Renderer_Ptr &renderer, const ter_t &terrain, const point_abs_ms &pos,
+                  point origin, lit_level light, bool night_vision ) {
+            const std::string &id = terrain.id.str();
+            const std::string &liquid = terrain.liquid_source_item_id.str();
+            if( terrain.has_flag( ter_furn_flag::TFLAG_WATER_CUBE ) ||
+                ( liquid != "water" && liquid != "salt_water" && liquid != "water_murky" ) ||
+                id.find( "_bed" ) != std::string::npos || id == "t_bulkhead_roof" ) {
+                return;
+            }
+            const bool deep = terrain.has_flag( ter_furn_flag::TFLAG_DEEP_WATER );
+            const bool fast = terrain.has_flag( ter_furn_flag::TFLAG_CURRENT ) || id == "t_swater_surf";
+            const bool pool = id.find( "t_water_pool" ) == 0;
+            const bool murky = liquid == "water_murky";
+            const uint32_t seed = fp3d_pixel_effects::mix( uint32_t( pos.x() ) * 73856093u ^
+                                  uint32_t( pos.y() ) * 19349663u );
+            const float fade = light == lit_level::LOW ? .36f : 1.f;
+            const float bed_alpha = ( murky ? .055f : deep ? .075f : .17f ) * fade;
+            const int h = iso ? width / 2 : height;
+            origin.y += height - h;
+            if( !iso ) {
+                const tile_type *bed = pool ? floor : deep ? rock : sand;
+                if( !bed ) {
+                    bed = dirt;
+                }
+                const auto *indices = bed ? bed->fg.pick( seed & 0x7fffffff ) : nullptr;
+                if( indices && !indices->empty() ) {
+                    const texture *image = lit_sprite( tiles, indices->front(), light, night_vision );
+                    if( image ) {
+                        const float x = origin.x;
+                        const float y = origin.y;
+                        image->render_quad( renderer, {{ { x, y }, { x + width, y },
+                                { x + width, y + h }, { x, y + h } }}, bed_alpha );
+                    }
+                }
+            }
+            // Integer steps in a 32-unit tile. Clip each strip at the bank.
+            const auto strip = [&]( int x, int y, int length, SDL_FColor color ) {
+                const int inset = iso ? std::abs( y - 16 ) + 1 : 0;
+                const int x0 = std::max( inset, x );
+                const int x1 = std::min( 32 - inset, x + length );
+                if( x0 >= x1 ) {
+                    return;
+                }
+                const float left = origin.x + x0 * width / 32;
+                const float right = origin.x + std::max( x0 * width / 32 + 1, x1 * width / 32 );
+                const float top = origin.y + y * h / 32;
+                const float bottom = top + std::max( 1, h / 32 );
+                const int i = vertices.size();
+                vertices.push_back( { { left, top }, color, {} } );
+                vertices.push_back( { { right, top }, color, {} } );
+                vertices.push_back( { { right, bottom }, color, {} } );
+                vertices.push_back( { { left, bottom }, color, {} } );
+                elements.insert( elements.end(), { i, i + 1, i + 2, i, i + 2, i + 3 } );
+            };
+            if( !deep && !pool && width >= 16 ) {
+                // Stationary pebbles give the passing glints a reference point.
+                const int x = 5 + seed % 21;
+                const int y = 7 + ( seed >> 8 ) % 18;
+                strip( x, y, 4, { .08f, .14f, .14f, bed_alpha } );
+                strip( x + 1, y - 1, 2, { .87f, .82f, .58f, bed_alpha } );
+            }
+            const int bands = width < 16 ? 1 : 2;
+            for( int lane = 0; lane < bands; ++lane ) {
+                // Adjacent tiles sample the same travelling wave front. The
+                // absolute coordinates keep it anchored while the camera pans.
+                const uint32_t row = fp3d_pixel_effects::mix( uint32_t( pos.y() ) * 2 + lane );
+                const uint32_t shift = row + ( fast ? tick * ( 5 + row % 4 ) / 4 : tick / ( 2 + row % 2 ) );
+                const uint32_t cell = uint32_t( pos.x() ) - ( shift >> 5 );
+                for( int prev = 0; prev <= 1; ++prev ) {
+                    const uint32_t wave = fp3d_pixel_effects::mix( ( cell - prev ) * 2654435761u ^ row );
+                    const int x = int( shift & 31 ) - 32 * prev + int( ( wave >> 12 ) % 11 );
+                    const int y = 5 + lane * 15 + ( wave & 7 );
+                    const int len = 3 + ( wave >> 8 ) % 8;
+                    const float pulse = std::abs( int( ( tick + wave ) % 48 ) - 24 ) / 24.f;
+                    const float alpha = fade * ( fast ? .48f : .34f ) * ( .2f + .8f * pulse );
+                    const SDL_FColor shine = night_vision ? SDL_FColor{ .6f, 1.f, .6f, alpha } :
+                                             SDL_FColor{ .76f, .96f, 1.f, alpha };
+                    strip( x, y + 1, len + 3, { .025f, .13f, .22f, alpha * .52f } );
+                    strip( x + 1, y, len, shine );
+                    strip( x + len + 1, y + ( ( wave & 32 ) ? -1 : 1 ), 2 + ( wave >> 16 ) % 4, shine );
+                    if( fast && ( wave & 64 ) ) {
+                        strip( x + len + 7, y - 1, 2, shine );
+                    }
+                }
+            }
+            active = true;
+        }
+
+        void flush( SDL_Renderer *renderer ) {
+            if( elements.empty() ) {
+                return;
+            }
+            SDL_BlendMode old = SDL_BLENDMODE_NONE;
+            SDL_GetRenderDrawBlendMode( renderer, &old );
+            SDL_SetRenderDrawBlendMode( renderer, SDL_BLENDMODE_BLEND );
+            SDL_RenderGeometry( renderer, nullptr, vertices.data(), vertices.size(),
+                                elements.data(), elements.size() );
+            SDL_SetRenderDrawBlendMode( renderer, old );
+            vertices.clear();
+            elements.clear();
+        }
+
+        uint64_t next_frame() const {
+            return active ? ( tick + 1 ) * 80 : 0;
+        }
+
+    private:
+        const tileset &tiles;
+        int width, height;
+        bool iso;
+        uint64_t tick;
+        bool active = false;
+        const tile_type *sand = tiles.find_tile_type( "t_sand_center" );
+        const tile_type *rock = tiles.find_tile_type( "t_rock_floor_center" );
+        const tile_type *floor = tiles.find_tile_type( "t_floor_center" );
+        const tile_type *dirt = tiles.find_tile_type( "t_dirt" );
+        std::vector<SDL_Vertex> vertices;
+        std::vector<int> elements;
+};
+} // namespace
+
+bool cata_tiles::sprite_walk_redraw_due( uint64_t now ) const
+{
+    return ( next_water_frame && now >= next_water_frame ) ||
+           ( next_weather_frame && now >= next_weather_frame ) ||
+           ( sprite_walk_frame_active && now >= sprite_walk_frame && now - sprite_walk_frame >= 16 );
+}
+#endif
+
 void cata_tiles::draw( const point &dest, const tripoint_bub_ms &center, int width, int height,
                        std::multimap<point, formatted_text> &overlay_strings,
                        color_block_overlay_container &color_blocks, const point &pixel_offset )
@@ -1476,11 +1636,32 @@ void cata_tiles::draw( const point &dest, const tripoint_bub_ms &center, int wid
     map &here = get_map();
 #if defined(ENABLE_FP3D)
     const bool skip_covered_map = fp3d_compositor::covers_map( here.get_abs( center ) );
+    const bool drawing_realtime_creatures = !skip_covered_map && !fp3d_compositor::view_3d() &&
+                                            get_creature_tracker().continuous_projection();
+    drawing_realtime_vehicles = drawing_realtime_creatures && !is_isometric();
 #else
     constexpr bool skip_covered_map = false;
+    constexpr bool drawing_realtime_creatures = false;
 #endif
 #if defined(ENABLE_FP3D)
+    animate_sprite_steps = !skip_covered_map && !fp3d_compositor::view_3d() &&
+                           !is_native_menu_demo_worker() && get_option<bool>( fp3d_sprite_walk::option );
+    if( animate_sprite_steps ) {
+        sprite_steps.begin_frame();
+    } else {
+        sprite_steps.reset();
+    }
+    animate_creature_steps = !skip_covered_map && !fp3d_compositor::view_3d() &&
+                             !is_native_menu_demo_worker() && get_option<bool>( "FP3D_CREATURE_ANIMATION" ) &&
+                             tileset_ptr && ( tileset_ptr->get_tileset_id() == "UNDEAD_PEOPLE_BASE" ||
+                                              fp3d_creature_walk::is_ultica( tileset_ptr->get_tileset_id() ) );
+    if( !animate_creature_steps ) {
+        creature_steps.reset();
+    }
+    sprite_walk_frame = animate_sprite_steps || animate_creature_steps ? SDL_GetTicks() : 0;
+    sprite_walk_frame_active = false;
     monster_sprites.clear();
+    drawing_occupant = nullptr;
     drawing_monster = nullptr;
     monster_viewport = { dest.x, dest.y, width, height };
 #endif
@@ -1625,6 +1806,32 @@ void cata_tiles::draw( const point &dest, const tripoint_bub_ms &center, int wid
     }
     const point half_tile( tile_width / 2, 0 );
     const point quarter_tile( tile_width / 4, tile_height / 4 );
+    std::unordered_map<tripoint_bub_ms, std::vector<const Creature *>> realtime_creatures;
+    if( drawing_realtime_creatures ) {
+        for( const Creature &critter : g->all_creatures() ) {
+            const auto pos = critter.pos_bub( here );
+            const Character *ch = critter.as_character();
+            if( pos.z() >= draw_min_z && pos.z() <= center.z() && !( ch && ch->is_mounted() ) ) {
+                realtime_creatures[pos].push_back( &critter );
+            }
+        }
+#if defined(ENABLE_FP3D)
+        for( const auto &remote : fp3d_multiplayer::admission_server::visible_guests() ) {
+            const auto p = remote.first->pos_bub( here );
+            if( p.z() == center.z() && here.inbounds( p ) ) {
+                realtime_creatures[p].push_back( remote.first );
+            }
+        }
+#endif
+        for( auto &entry : realtime_creatures ) {
+            if( entry.second.size() > 1 ) {
+                std::stable_sort( entry.second.begin(), entry.second.end(),
+                []( const Creature *a, const Creature *b ) {
+                    return a->realtime_tile_position()[1] < b->realtime_tile_position()[1];
+                } );
+            }
+        }
+    }
     const auto apply_visible = [&]( const tripoint_bub_ms & np, const level_cache & ch, map & here ) {
         return np.y() < min_visible.y || np.y() > max_visible.y ||
                np.x() < min_visible.x || np.x() > max_visible.x ||
@@ -1643,7 +1850,14 @@ void cata_tiles::draw( const point &dest, const tripoint_bub_ms &center, int wid
     if( !skip_covered_map && here.draw_points_cache_dirty ) {
         here.draw_points_cache_dirty = false;
         // overlay_strings and color_blocks are generated with draw_points and thus are cleared together
-        here.draw_points_cache.clear();
+        auto &points = here.draw_points_cache;
+        points.erase( points.begin(), points.lower_bound( draw_min_z ) );
+        points.erase( points.upper_bound( center.z() ), points.end() );
+        for( auto &layer : points ) {
+            auto &rows = layer.second;
+            rows.erase( rows.begin(), rows.lower_bound( min_row ) );
+            rows.erase( rows.lower_bound( max_row ), rows.end() );
+        }
         here.overlay_strings_cache.clear();
         here.color_blocks_cache = {};
 
@@ -1662,12 +1876,30 @@ void cata_tiles::draw( const point &dest, const tripoint_bub_ms &center, int wid
             }
         }
 
-        // Generate new draw points
+        // Reuse row allocations and resolve map/cache lookups outside the tile loops.
+        std::array<const level_cache *, OVERMAP_LAYERS> level_caches{};
+        std::array<std::map<int, std::vector<tile_render_info>> *, OVERMAP_LAYERS> layer_rows{};
+        for( int z = center.z(); z >= draw_min_z; --z ) {
+            level_caches[z + OVERMAP_DEPTH] = &here.access_cache( z );
+            layer_rows[z + OVERMAP_DEPTH] = &points[z];
+        }
+        const bool debug_scent = g->display_overlay_state( ACTION_DISPLAY_SCENT );
+        const bool debug_scent_type = g->display_overlay_state( ACTION_DISPLAY_SCENT_TYPE );
+        const bool debug_radiation = g->display_overlay_state( ACTION_DISPLAY_RADIATION );
+        const bool debug_attack = g->display_overlay_state( ACTION_DISPLAY_NPC_ATTACK_POTENTIAL );
+        const bool debug_temperature = g->display_overlay_state( ACTION_DISPLAY_TEMPERATURE );
+        const bool debug_visibility = g->display_overlay_state( ACTION_DISPLAY_VISIBILITY );
+        const bool debug_lighting = g->display_overlay_state( ACTION_DISPLAY_LIGHTING );
+        const bool debug_transparency = g->display_overlay_state( ACTION_DISPLAY_TRANSPARENCY );
+
         creature_tracker &creatures = get_creature_tracker();
         for( int row = min_row; row < max_row; row ++ ) {
-            // Reserve columns on each row
-            for( int zlevel = center.z(); zlevel >= draw_min_z; zlevel -- ) {
-                here.draw_points_cache[zlevel][row].reserve( std::max( 0, max_col - min_col ) );
+            std::array<std::vector<tile_render_info> *, OVERMAP_LAYERS> columns{};
+            for( int z = center.z(); z >= draw_min_z; --z ) {
+                auto &entries = ( *layer_rows[z + OVERMAP_DEPTH] )[row];
+                entries.clear();
+                entries.reserve( std::max( 0, max_col - min_col ) );
+                columns[z + OVERMAP_DEPTH] = &entries;
             }
             for( int col = min_col; col < max_col; col ++ ) {
                 const std::optional<point> temp = tile_to_player( { col, row } );
@@ -1681,7 +1913,8 @@ void cata_tiles::draw( const point &dest, const tripoint_bub_ms &center, int wid
                     const int &x = pos.x();
                     const int &y = pos.y();
                     const bool is_center_z = zlevel == center.z();
-                    const level_cache &ch2 = here.access_cache( zlevel );
+                    const level_cache &ch2 = *level_caches[zlevel + OVERMAP_DEPTH];
+                    auto &entries = *columns[zlevel + OVERMAP_DEPTH];
 
                     // light level is used for choosing between grayscale filter and normal lit tiles.
                     lit_level ll;
@@ -1698,7 +1931,7 @@ void cata_tiles::draw( const point &dest, const tripoint_bub_ms &center, int wid
                             invisible[0] = true;
                         } else {
                             if( would_apply_vision_effects( offscreen_type ) ) {
-                                here.draw_points_cache[zlevel][row].emplace_back( tile_render_info::common{ pos, 0},
+                                entries.emplace_back( tile_render_info::common{ pos, 0},
                                         tile_render_info::vision_effect{ offscreen_type } );
                             }
                             break;
@@ -1710,7 +1943,7 @@ void cata_tiles::draw( const point &dest, const tripoint_bub_ms &center, int wid
                     if( is_center_z ) {
                         // Add scent value to the overlay_strings list for every visible tile when
                         // displaying scent
-                        if( g->display_overlay_state( ACTION_DISPLAY_SCENT ) && !invisible[0] ) {
+                        if( debug_scent && !invisible[0] ) {
                             const int scent_value = get_scent().get( pos );
                             if( scent_value > 0 ) {
                                 here.overlay_strings_cache.emplace( player_to_screen( point_bub_ms( x, y ) ) + half_tile,
@@ -1721,7 +1954,7 @@ void cata_tiles::draw( const point &dest, const tripoint_bub_ms &center, int wid
 
                         // Add scent type to the overlay_strings list for every visible tile when
                         // displaying scent
-                        if( g->display_overlay_state( ACTION_DISPLAY_SCENT_TYPE ) && !invisible[0] ) {
+                        if( debug_scent_type && !invisible[0] ) {
                             const scenttype_id scent_type = get_scent().get_type( pos );
                             if( !scent_type.is_empty() ) {
                                 here.overlay_strings_cache.emplace( player_to_screen( point_bub_ms( x, y ) ) + half_tile,
@@ -1730,7 +1963,7 @@ void cata_tiles::draw( const point &dest, const tripoint_bub_ms &center, int wid
                             }
                         }
 
-                        if( g->display_overlay_state( ACTION_DISPLAY_RADIATION ) ) {
+                        if( debug_radiation ) {
                             const auto rad_override = radiation_override.find( pos );
                             const bool rad_overridden = rad_override != radiation_override.end();
                             if( rad_overridden || !invisible[0] ) {
@@ -1748,7 +1981,7 @@ void cata_tiles::draw( const point &dest, const tripoint_bub_ms &center, int wid
                             }
                         }
 
-                        if( g->display_overlay_state( ACTION_DISPLAY_NPC_ATTACK_POTENTIAL ) ) {
+                        if( debug_attack ) {
                             if( npc_attack_rating_map.count( pos ) ) {
                                 const int val = npc_attack_rating_map.at( pos );
                                 short color;
@@ -1767,7 +2000,7 @@ void cata_tiles::draw( const point &dest, const tripoint_bub_ms &center, int wid
 
                         // Add temperature value to the overlay_strings list for every visible tile when
                         // displaying temperature
-                        if( g->display_overlay_state( ACTION_DISPLAY_TEMPERATURE ) && !invisible[0] ) {
+                        if( debug_temperature && !invisible[0] ) {
                             const units::temperature temp_value = get_weather().get_temperature( pos );
                             const float celsius_temp_value = units::to_celsius( temp_value );
                             short color;
@@ -1799,7 +2032,7 @@ void cata_tiles::draw( const point &dest, const tripoint_bub_ms &center, int wid
                                                                         text_alignment::left ) );
                         }
 
-                        if( g->display_overlay_state( ACTION_DISPLAY_VISIBILITY ) &&
+                        if( debug_visibility &&
                             g->displaying_visibility_creature && !invisible[0] ) {
                             const bool visibility = g->displaying_visibility_creature->sees( here, pos );
 
@@ -1839,7 +2072,7 @@ void cata_tiles::draw( const point &dest, const tripoint_bub_ms &center, int wid
                                 formatted_text( text, catacurses::black, direction::NORTH ) );
                         };
 
-                        if( g->display_overlay_state( ACTION_DISPLAY_LIGHTING ) ) {
+                        if( debug_lighting ) {
                             if( g->displaying_lighting_condition == 0 ) {
                                 const float light = here.ambient_light_at( {x, y, center.z()} );
                                 // note: lighting will be constrained in the [1.0, 11.0] range.
@@ -1849,7 +2082,7 @@ void cata_tiles::draw( const point &dest, const tripoint_bub_ms &center, int wid
                             }
                         }
 
-                        if( g->display_overlay_state( ACTION_DISPLAY_TRANSPARENCY ) ) {
+                        if( debug_transparency ) {
                             const float tr = here.light_transparency( tripoint_bub_ms{x, y, center.z()} );
                             int intensity =  tr <= LIGHT_TRANSPARENCY_SOLID ? 10 :  static_cast<int>
                                              ( ( tr - LIGHT_TRANSPARENCY_OPEN_AIR ) * 8 );
@@ -1860,14 +2093,22 @@ void cata_tiles::draw( const point &dest, const tripoint_bub_ms &center, int wid
                     if( !invisible[0] ) {
                         const visibility_type vis_type = here.get_visibility( ll, cache );
                         if( would_apply_vision_effects( vis_type ) ) {
-                            const Creature *critter = creatures.creature_at( pos, true );
-                            if( has_draw_override( pos ) || has_memory_at( pos_global ) ||
-                                ( critter &&
-                                  ( critter->has_flag( mon_flag_ALWAYS_VISIBLE )
-                                    || you.sees_with_specials( *critter ) ) ) ) {
+                            const auto show_in_darkness = [&]( const Creature *critter ) {
+                                return critter && ( critter->has_flag( mon_flag_ALWAYS_VISIBLE ) ||
+                                                    you.sees_with_specials( *critter ) );
+                            };
+                            const auto has_visible_actor = [&] {
+                                if( !drawing_realtime_creatures ) {
+                                    return show_in_darkness( creatures.creature_at( pos, true ) );
+                                }
+                                const auto occupants = realtime_creatures.find( pos );
+                                return occupants != realtime_creatures.end() &&
+                                       std::any_of( occupants->second.begin(), occupants->second.end(), show_in_darkness );
+                            };
+                            if( has_draw_override( pos ) || has_memory_at( pos_global ) || has_visible_actor() ) {
                                 invisible[0] = true;
                             } else {
-                                here.draw_points_cache[zlevel][row].emplace_back( tile_render_info::common{ pos, 0},
+                                entries.emplace_back( tile_render_info::common{ pos, 0},
                                         tile_render_info::vision_effect{ vis_type } );
                                 break;
                             }
@@ -1878,7 +2119,7 @@ void cata_tiles::draw( const point &dest, const tripoint_bub_ms &center, int wid
                         invisible[1 + i] = apply_visible( np, ch2, here );
                     }
 
-                    here.draw_points_cache[zlevel][row].emplace_back( tile_render_info::common{ pos, 0},
+                    entries.emplace_back( tile_render_info::common{ pos, 0},
                             tile_render_info::sprite{ ll, invisible } );
                     // Stop building draw points below when floor reached
                     if( here.dont_draw_lower_floor( pos ) ) {
@@ -1895,7 +2136,7 @@ void cata_tiles::draw( const point &dest, const tripoint_bub_ms &center, int wid
         overlay_strings.clear();
         color_blocks.second.clear();
     }
-
+    // Multiplayer names and speech bubbles share the HUD layout on both peers.
     // List all layers for a single z-level
     const std::array<decltype( &cata_tiles::draw_furniture ), 11> drawing_layers = {{
             &cata_tiles::draw_terrain, &cata_tiles::draw_furniture, &cata_tiles::draw_graffiti, &cata_tiles::draw_trap, &cata_tiles::draw_part_con,
@@ -1911,7 +2152,33 @@ void cata_tiles::draw( const point &dest, const tripoint_bub_ms &center, int wid
     if( !skip_covered_map && find_tile_looks_like( "shadow", TILE_CATEGORY::NONE, "" ) ) {
         do_draw_shadow = true;
     }
+    const auto draw_creatures = [&]( tile_render_info &p, lit_level ll,
+    const std::array<bool, 5> &invisible ) {
+        bool drawn = false;
+        if( !drawing_realtime_creatures || monster_override.count( p.com.pos ) != 0 ) {
+            drawn = draw_critter_at( p.com.pos, ll, p.com.height_3d, invisible, false );
+        } else if( const auto it = realtime_creatures.find( p.com.pos ); it != realtime_creatures.end() ) {
+            const int ground_height = p.com.height_3d;
+            for( const Creature *critter : it->second ) {
+                int sprite_height = ground_height;
+                if( draw_critter_sprite( p.com.pos, ll, sprite_height, invisible, critter, true ) ) {
+                    p.com.height_3d = std::max( p.com.height_3d, sprite_height );
+                    drawn = true;
+                }
+            }
+        }
+        if( !drawn && do_draw_shadow && here.dont_draw_lower_floor( p.com.pos ) ) {
+            draw_critter_above( p.com.pos, ll, p.com.height_3d, invisible );
+        }
+    };
 
+#if defined(ENABLE_FP3D)
+    std::optional<pixel_water> water;
+    if( !skip_covered_map && !fp3d_compositor::view_3d() && !is_native_menu_demo_worker() &&
+        get_option<bool>( "FP3D_2D_WATER" ) && !you.is_underwater() && tileset_ptr ) {
+        water.emplace( *tileset_ptr, tile_width, tile_height, is_isometric() );
+    }
+#endif
     // Multi z-level draw mode
     // Start drawing from the lowest visible z-level (some off-screen tiles
     // are considered visible here to simplify the logic.)
@@ -1924,14 +2191,18 @@ void cata_tiles::draw( const point &dest, const tripoint_bub_ms &center, int wid
                 ? z_any_tile_range[center.z() - cur_zlevel] : top_any_tile_range;
         // For each row
         for( int row = cur_any_tile_range.p_min.y; row < cur_any_tile_range.p_max.y; row ++ ) {
+            auto &entries = here.draw_points_cache[cur_zlevel][row];
             // Set base height for each tile
-            for( tile_render_info &p : here.draw_points_cache[cur_zlevel][row] ) {
+            for( tile_render_info &p : entries ) {
                 p.com.height_3d = ( cur_zlevel - center.z() ) * zlevel_height;
             }
             // For each layer
             for( auto f : drawing_layers ) {
+                if( drawing_realtime_vehicles && f == &cata_tiles::draw_critter_at ) {
+                    continue;
+                }
                 // For each tile
-                for( tile_render_info &p : here.draw_points_cache[cur_zlevel][row] ) {
+                for( tile_render_info &p : entries ) {
                     if( const tile_render_info::vision_effect * const
                         var = std::get_if<tile_render_info::vision_effect>( &p.var ) ) {
                         if( f == &cata_tiles::draw_terrain ) {
@@ -1954,22 +2225,82 @@ void cata_tiles::draw( const point &dest, const tripoint_bub_ms &center, int wid
                                 p.com.height_3d = temp_height_3d;
                             }
                         } else if( f == &cata_tiles::draw_critter_at ) {
-                            // Draw
-                            if( !( this->*f )( p.com.pos, ll, p.com.height_3d, invisible, false ) && do_draw_shadow &&
-                                here.dont_draw_lower_floor( p.com.pos ) ) {
-                                // Draw shadow of flying critters on bottom-most tile if no other critter drawn
-                                draw_critter_above( p.com.pos, ll, p.com.height_3d, invisible );
-                            }
+                            draw_creatures( p, ll, invisible );
                         } else {
                             // Draw
                             ( this->*f )( p.com.pos, ll, p.com.height_3d, invisible, false );
                         }
                     }
                 }
+#if defined(ENABLE_FP3D)
+                // Between terrain and furniture so boats, items and actors stay dry.
+                if( water && f == &cata_tiles::draw_terrain && cur_zlevel == center.z() ) {
+                    for( const tile_render_info &p : entries ) {
+                        const auto *sprite = std::get_if<tile_render_info::sprite>( &p.var );
+                        const auto &pos = p.com.pos;
+                        if( sprite && !sprite->invisible[0] && here.inbounds( pos ) &&
+                            terrain_override.count( pos ) == 0 ) {
+                            const ter_t &terrain = here.ter( pos ).obj();
+                            if( terrain.has_flag( ter_furn_flag::TFLAG_SWIMMABLE ) ) {
+                                water->add( renderer, terrain, here.get_abs( pos ).xy(),
+                                            player_to_screen( pos.xy() ), sprite->ll, nv_goggles_activated );
+                            }
+                        }
+                    }
+                    water->flush( renderer.get() );
+                }
+#endif
+            }
+        }
+        if( drawing_realtime_vehicles ) {
+            draw_realtime_vehicles( here, cur_zlevel, center.z() );
+            for( int row = cur_any_tile_range.p_min.y; row < cur_any_tile_range.p_max.y; ++row ) {
+                for( tile_render_info &p : here.draw_points_cache[cur_zlevel][row] ) {
+                    const auto *sprite = std::get_if<tile_render_info::sprite>( &p.var );
+                    if( sprite ) {
+                        draw_creatures( p, sprite->ll, sprite->invisible );
+                    }
+                }
             }
         }
         cur_zlevel += 1;
     }
+    drawing_realtime_vehicles = false;
+
+#if defined(ENABLE_FP3D)
+    next_water_frame = water ? water->next_frame() : 0;
+    next_weather_frame = 0;
+    if( !skip_covered_map && !fp3d_compositor::view_3d() && !is_native_menu_demo_worker() ) {
+        static fp3d_pixel_effects::storm_clock storm;
+        fp3d_pixel_effects::frame effects( tile_width, tile_height, is_isometric(), center.z(), storm );
+        if( effects.replaces_animation() && do_draw_weather ) {
+            void_weather();
+        }
+        const auto visit_visible_tiles = [&]( const auto &visit ) {
+            for( int row = top_any_tile_range.p_min.y; row < top_any_tile_range.p_max.y; ++row ) {
+                for( const tile_render_info &p : here.draw_points_cache[center.z()][row] ) {
+                    const auto *sprite = std::get_if<tile_render_info::sprite>( &p.var );
+                    if( sprite && !sprite->invisible[0] && here.inbounds( p.com.pos ) ) {
+                        visit( p.com.pos );
+                    }
+                }
+            }
+        };
+        if( effects.lighting_enabled() ) {
+            visit_visible_tiles( [&]( const tripoint_bub_ms &p ) {
+                if( ch.sm[p.x()][p.y()] > 0.f ) {
+                    effects.add_source( here, ch, p );
+                }
+            } );
+        }
+        if( effects.enabled() ) {
+            visit_visible_tiles( [&]( const tripoint_bub_ms &p ) {
+                effects.add( here, ch, p, player_to_screen( p.xy() ) );
+            } );
+            next_weather_frame = effects.draw( renderer.get() );
+        }
+    }
+#endif
 
     // display number of monsters to spawn in mapgen preview
     for( int row = top_any_tile_range.p_min.y; !skip_covered_map && row < top_any_tile_range.p_max.y; row ++ ) {
@@ -2089,6 +2420,10 @@ void cata_tiles::draw( const point &dest, const tripoint_bub_ms &center, int wid
                 }
             }
             collecting_3d_overlays = false;
+        } else if( do_draw_sct && get_creature_tracker().continuous_projection() ) {
+            collecting_3d_overlays = true;
+            draw_sct_frame( overlay_strings );
+            collecting_3d_overlays = false;
         }
 #endif
         // Consume transient native overlays without submitting hidden 2D draws.
@@ -2177,63 +2512,203 @@ void cata_tiles::draw( const point &dest, const tripoint_bub_ms &center, int wid
 
 #if defined(ENABLE_FP3D)
     draw_monster_hover();
+    draw_monster_health_bars();
+    if( ( fp3d_attack_bar::progress || fp3d_reload_ring::progress ||
+          fp3d_realtime_range::radius > 0 ) &&
+        !fp3d_compositor::view_3d() && !you.is_dead_state() &&
+        you.pos_bub( here ).z() == center.z() ) {
+        const auto position = you.pos_bub( here ).xy();
+        const point anchor = player_to_screen( position );
+        const point step_x = player_to_screen( position + point_rel_ms( 1, 0 ) ) - anchor;
+        const point step_y = player_to_screen( position + point_rel_ms( 0, 1 ) ) - anchor;
+        const auto offset = fp3d_realtime_2d_pose::offset( you );
+        const float dx = static_cast<float>( offset[0] - .5 );
+        const float dy = static_cast<float>( offset[1] - .5 );
+        const float shift_x = std::round( dx * step_x.x + dy * step_y.x );
+        const float shift_y = std::round( dx * step_x.y + dy * step_y.y );
+        const SDL_FRect view{ static_cast<float>( monster_viewport.x ),
+                              static_cast<float>( monster_viewport.y ),
+                              static_cast<float>( monster_viewport.w ),
+                              static_cast<float>( monster_viewport.h ) };
+        const float x = anchor.x + tile_width * .5f + shift_x;
+        const float y = anchor.y + shift_y;
+        const float floor_y = y + ( is_isometric() ? tile_height - tile_width * .25f :
+                                    tile_height * .5f );
+        fp3d_realtime_range::draw( renderer.get(), monster_viewport, [&]( SDL_FPoint d ) {
+            return std::optional<SDL_FPoint>( SDL_FPoint{
+                x + d.x * step_x.x + d.y * step_y.x,
+                floor_y + d.x * step_x.y + d.y * step_y.y
+            } );
+        } );
+        fp3d_attack_bar::draw( renderer.get(), view, x, y + tile_height, tile_width );
+        fp3d_reload_ring::draw( renderer.get(), view, x,
+                                y - std::clamp( tile_height * .26f, 12.f, 28.f ), tile_width );
+    }
 #endif
     printErrorIf( !SDL_SetRenderClipRect( renderer.get(), nullptr ),
                   "SDL_SetRenderClipRect failed" );
 }
 
 #if defined(ENABLE_FP3D)
-std::pair<float, float> cata_tiles::monster_sprite_hit::source_point( const point &pixel ) const
+bool cata_tiles::monster_sprite_hit::opaque_at( const point &pixel ) const
 {
+    // Reject distant sprites before inverse rotation and alpha lookup.
+    if( rect.w <= 0 || rect.h <= 0 ||
+        ( angle == 0 && ( pixel.y + .5f < rect.y || pixel.y + .5f > rect.y + rect.h ||
+                          pixel.x + .5f < rect.x + std::min( 0.f, shear ) ||
+                          pixel.x + .5f > rect.x + rect.w + std::max( 0.f, shear ) ) ) ) {
+        return false;
+    }
     const float radians = -angle * 3.14159265358979323846f / 180.f;
-    const float x = pixel.x + .5f - rect.x - rect.w * .5f;
     const float y = pixel.y + .5f - rect.y - rect.h * .5f;
+    const float x = pixel.x + .5f - rect.x - rect.w * .5f - shear * ( y / rect.h + .5f );
     float u = ( x * std::cos( radians ) - y * std::sin( radians ) ) / rect.w + .5f;
     float v = ( x * std::sin( radians ) + y * std::cos( radians ) ) / rect.h + .5f;
     if( flip & SDL_FLIP_HORIZONTAL ) { u = 1.f - u; }
     if( flip & SDL_FLIP_VERTICAL ) { v = 1.f - v; }
-    return { u, v };
+    return art.opaque( u, v );
+}
+
+static point realtime_sprite_pixel( const point &cursor )
+{
+    // Camera pan is already baked into the drawn rectangles. Only undo display scaling.
+    const int scale = std::max( 1, get_scaling_factor() );
+    return point( divide_round_down( cursor.x, scale ), divide_round_down( cursor.y, scale ) );
+}
+
+std::vector<std::pair<tripoint_abs_ms, uint64_t>> cata_tiles::realtime_sprite_hits(
+    const point &cursor ) const
+{
+    const point pixel = realtime_sprite_pixel( cursor );
+    if( pixel.x < monster_viewport.x || pixel.y < monster_viewport.y ||
+        pixel.x >= monster_viewport.x + monster_viewport.w ||
+        pixel.y >= monster_viewport.y + monster_viewport.h ) {
+        return {};
+    }
+    return collect_sprite_hits( monster_sprites, pixel );
+}
+
+std::vector<std::pair<tripoint_abs_ms, uint64_t>> cata_tiles::collect_sprite_hits(
+    const std::vector<monster_sprite_hit> &sprites, const point &pixel )
+{
+    std::vector<std::pair<tripoint_abs_ms, uint64_t>> result;
+    for( auto it = sprites.rbegin(); it != sprites.rend(); ++it ) {
+        if( !it->entity_id || !it->opaque_at( pixel ) ) {
+            continue;
+        }
+        const auto same_actor = [&]( const auto &hit ) {
+            return hit.second == it->entity_id;
+        };
+        if( std::none_of( result.begin(), result.end(), same_actor ) ) {
+            result.emplace_back( it->position, it->entity_id );
+        }
+    }
+    return result;
+}
+
+const cata_tiles::monster_sprite_hit *cata_tiles::monster_sprite_at_pixel( const point &cursor ) const
+{
+    const point pixel = get_creature_tracker().continuous_projection() ?
+                        realtime_sprite_pixel( cursor ) : cursor;
+    if( fp3d_compositor::view_3d() || !fp3d_compositor::world_pointer_input() ||
+        pixel.x < monster_viewport.x || pixel.y < monster_viewport.y ||
+        pixel.x >= monster_viewport.x + monster_viewport.w ||
+        pixel.y >= monster_viewport.y + monster_viewport.h ) {
+        return nullptr;
+    }
+    map &here = get_map();
+    const auto &creatures = get_creature_tracker();
+    for( auto it = monster_sprites.rbegin(); it != monster_sprites.rend(); ++it ) {
+        if( !it->opaque_at( pixel ) ) { continue; }
+        if( !it->identity ) {
+            return nullptr; // NPC layer in front of a monster.
+        }
+        const bool present = creatures.continuous_projection() ?
+                             creatures.is_projected_monster_at( it->position, it->identity ) :
+                             creatures.creature_at( it->position, true ) == it->identity;
+        if( present && ( !creatures.continuous_projection() ||
+                         it->identity->realtime_entity_id() == it->entity_id ) &&
+            !it->identity->is_dead_state() && get_avatar().sees( here, *it->identity ) ) {
+            return &*it;
+        }
+    }
+    return nullptr;
 }
 
 std::optional<tripoint_abs_ms> cata_tiles::monster_at_pixel( const point &pixel ) const
 {
-    if( fp3d_compositor::view_3d() || !fp3d_compositor::world_pointer_input() ||
-        pixel.x < monster_viewport.x || pixel.y < monster_viewport.y ||
-        pixel.x >= monster_viewport.x + monster_viewport.w ||
-        pixel.y >= monster_viewport.y + monster_viewport.h ) { return std::nullopt; }
-    map &here = get_map();
-    for( auto it = monster_sprites.rbegin(); it != monster_sprites.rend(); ++it ) {
-        const auto [u, v] = it->source_point( pixel );
-        if( !it->art.opaque( u, v ) ) { continue; }
-        const auto p = here.get_bub( it->position );
-        const Creature *critter = get_creature_tracker().creature_at( p, true );
-        if( critter == it->identity && !critter->is_dead_state() &&
-            get_avatar().sees( here, *critter ) ) { return it->position; }
-    }
-    return std::nullopt;
+    const auto *hit = monster_sprite_at_pixel( pixel );
+    return hit ? std::optional<tripoint_abs_ms>( hit->position ) : std::nullopt;
 }
 
 bool cata_tiles::update_monster_hover( const point &pixel )
 {
-    const auto hovered = monster_at_pixel( pixel );
+    const auto *hit = monster_sprite_at_pixel( pixel );
+    const auto *hovered = hit ? hit->identity : nullptr;
     const bool changed = hovered != last_monster_hover;
     last_monster_hover = hovered;
     return changed;
+}
+
+bool cata_tiles::monster_health_redraw_due() const
+{
+    return monster_health_redraw_at &&
+           std::chrono::steady_clock::now() >= *monster_health_redraw_at;
+}
+
+void cata_tiles::draw_monster_health_bars()
+{
+    monster_health_redraw_at.reset();
+    if( monster_sprites.empty() || fp3d_compositor::view_3d() ||
+        fp3d_compositor::controls() != fp3d_input::mode::modern_2d || is_native_menu_demo_worker() ) {
+        return;
+    }
+
+    const auto now = std::chrono::steady_clock::now();
+    std::unordered_set<const monster *> drawn;
+    const int width = std::clamp( tile_width * 3 / 4, 5, 120 );
+    const int height = std::clamp( tile_height / 8, 3, 12 );
+    for( const monster_sprite_hit &hit : monster_sprites ) {
+        if( !hit.identity ) {
+            continue;
+        }
+        // This list was populated during this very redraw, only for monsters in vision.
+        const monster &target = *hit.identity;
+        const auto expires = target.player_hit_bar_until();
+        if( expires <= now || target.is_dead_state() || target.get_hp_max() <= 0 ||
+            !drawn.insert( &target ).second ) {
+            continue;
+        }
+        const point top_left( static_cast<int>( std::lround( hit.rect.x + hit.rect.w * .5f ) ) -
+                              width / 2, static_cast<int>( std::floor( hit.rect.y ) ) - height - 2 );
+        const float hp = std::clamp( static_cast<float>( target.get_hp() ) / target.get_hp_max(),
+                                     0.f, 1.f );
+        const int fill = std::clamp( static_cast<int>( std::ceil( hp * ( width - 2 ) ) ), 1, width - 2 );
+        const SDL_Color color = hp <= .25f ? SDL_Color{ 219, 70, 61, 255 } :
+                                hp <= .55f ? SDL_Color{ 237, 163, 62, 255 } :
+                                SDL_Color{ 105, 207, 123, 255 };
+        geometry->rect( renderer, top_left, width, height, SDL_Color{ 22, 22, 23, 240 } );
+        geometry->rect( renderer, top_left + point( 1, 1 ), fill, height - 2, color );
+        if( !monster_health_redraw_at || expires < *monster_health_redraw_at ) {
+            monster_health_redraw_at = expires;
+        }
+    }
 }
 
 void cata_tiles::draw_monster_hover()
 {
     point mouse;
     MousePositionPixels( &mouse.x, &mouse.y );
-    last_monster_hover = monster_at_pixel( mouse );
-    if( !last_monster_hover ) { return; }
+    const auto *hovered = monster_sprite_at_pixel( mouse );
+    last_monster_hover = hovered ? hovered->identity : nullptr;
+    if( !hovered ) { return; }
     const SDL_FColor color = fp3d_interaction::can_quick_melee( get_avatar(), get_map(),
-                             get_map().get_bub( *last_monster_hover ) ) ?
+                             get_map().get_bub( hovered->position ) ) ?
                              SDL_FColor{ 1.f, .12f, .12f, 1.f } : SDL_FColor{ 1.f, 1.f, 1.f, 1.f };
     std::vector<SDL_Vertex> vertices;
     std::vector<int> indices;
     for( const auto &hit : monster_sprites ) {
-        if( hit.position != *last_monster_hover ) { continue; }
+        if( hit.identity != hovered->identity ) { continue; }
         const auto [w, h] = hit.art.dimension();
         const float radians = hit.angle * 3.14159265358979323846f / 180.f;
         const auto screen = [&]( float x, float y ) {
@@ -2243,7 +2718,8 @@ void cata_tiles::draw_monster_hover()
             if( hit.flip & SDL_FLIP_VERTICAL ) { v = 1.f - v; }
             x = ( u - .5f ) * hit.rect.w;
             y = ( v - .5f ) * hit.rect.h;
-            return SDL_FPoint{ hit.rect.x + hit.rect.w * .5f + x * std::cos( radians ) - y * std::sin( radians ),
+            return SDL_FPoint{ hit.rect.x + hit.rect.w * .5f + v * hit.shear +
+                               x * std::cos( radians ) - y * std::sin( radians ),
                                hit.rect.y + hit.rect.h * .5f + x * std::sin( radians ) + y * std::cos( radians ) };
         };
         hit.art.alpha_edges( [&]( int x1, int y1, int x2, int y2 ) {
@@ -2471,6 +2947,24 @@ point cata_tiles::player_to_screen( const point_bub_ms &pos ) const
     }
 }
 
+std::array<double, 2> cata_tiles::screen_tile_fraction( const point &pixel, const point &tile_size,
+        const point &window_size, const point_rel_ms &relative_tile, bool iso )
+{
+    // Sample the pixel centre in the same panned viewport as screen_to_player.
+    if( !iso ) {
+        return { ( pixel.x + 0.5 ) / tile_size.x - window_size.x / tile_size.x / 2 - relative_tile.x(),
+                 ( pixel.y + 0.5 ) / tile_size.y - window_size.y / tile_size.y / 2 - relative_tile.y() };
+    }
+    // Invert player_to_tile at the diamond's centre. Sprite height does not
+    // affect the floor plane, even when the art extends above the diamond.
+    const point base = get_window_base_tile_counts( window_size, tile_size, true );
+    const double col = ( pixel.x + 0.5 ) * 2.0 / tile_size.x - base.x / 2;
+    const double row = ( pixel.y + 0.5 ) * 4.0 / tile_size.x - base.y / 2;
+    // Integer edge ties belong to the tile chosen by screen_to_player.
+    return { std::clamp( 0.5 + ( col - row ) / 2 - relative_tile.x(), 0.0, 1.0 ),
+             std::clamp( 0.5 + ( col + row ) / 2 - relative_tile.y(), 0.0, 1.0 ) };
+}
+
 point_bub_ms cata_tiles::screen_to_player(
     const point &scr_pos, const point &tile_size,
     const point &win_size, const point_bub_ms &center,
@@ -2607,6 +3101,12 @@ bool cata_tiles::draw_from_id_string_internal( const std::string &id, const trip
 std::optional<tile_lookup_res>
 cata_tiles::find_tile_with_season( const std::string &id ) const
 {
+#if defined(_WIN32) && defined(ENABLE_FP3D)
+    if( fp3d_multiplayer::rendering_season >= 0 ) {
+        return tileset_ptr->find_tile_type_by_season( id,
+                static_cast<season_type>( fp3d_multiplayer::rendering_season ) );
+    }
+#endif
     const season_type season = season_of_year( calendar::turn );
     return tileset_ptr->find_tile_type_by_season( id, season );
 }
@@ -3247,29 +3747,7 @@ bool cata_tiles::draw_from_id_string_internal( const std::string &id, TILE_CATEG
     // only bother mixing up a hash/random value if the tile has some sprites to randomly pick
     // between
     if( display_tile.fg.size() > 1 || display_tile.bg.size() > 1 ) {
-        static const auto rot32 = []( const unsigned int x, const int k ) {
-            return ( x << k ) | ( x >> ( 32 - k ) );
-        };
-        // use a fair mix function to turn the "random" seed into a random int
-        // taken from public domain code at http://burtleburtle.net/bob/c/lookup3.c 2015/12/11
-        unsigned int a = seed;
-        unsigned int b = -seed;
-        unsigned int c = seed * seed;
-        c ^= b;
-        c -= rot32( b, 14 );
-        a ^= c;
-        a -= rot32( c, 11 );
-        b ^= a;
-        b -= rot32( a, 25 );
-        c ^= b;
-        c -= rot32( b, 16 );
-        a ^= c;
-        a -= rot32( c, 4 );
-        b ^= a;
-        b -= rot32( a, 14 );
-        c ^= b;
-        c -= rot32( b, 24 );
-        loc_rand = c;
+        loc_rand = tile_variation::mix_seed( seed );
 
         // idle tile animations:
         if( display_tile.animated ) {
@@ -3296,17 +3774,68 @@ bool cata_tiles::draw_from_id_string_internal( const std::string &id, TILE_CATEG
         retract = 0;
     }
 
-    //draw it!
+    // Sprite direction arrays in orthographic tilesets use the north frame as
+    // the canonical overhead view. In realtime, rotate that art with the vehicle
+    // instead of selecting east/west side-view alternatives by part type.
+    const bool prefer_vehicle_top = drawing_realtime_vehicles &&
+                                    category == TILE_CATEGORY::VEHICLE_PART &&
+                                    ll != lit_level::MEMORIZED;
     draw_tile_at( display_tile, screen_pos, loc_rand, rota, ll,
-                  nv_color_active, retract, height_3d, offset );
+                  nv_color_active, retract, height_3d, offset, prefer_vehicle_top );
 
     return true;
+}
+
+#if defined(ENABLE_FP3D)
+bool texture::render_zombie_walk( const SDL_Renderer_Ptr &renderer, const SDL_FRect &rect,
+                                  int variant, int frame, bool mirror ) const
+{
+    const auto *profile = variant >= fp3d_creature_walk::first_gait ?
+                          &fp3d_creature_walk::movement_body( variant ) : nullptr;
+    if( !sdl_texture_ptr || srcrect.w != ( profile ? profile->width : 32 ) ||
+        srcrect.h != ( profile ? profile->height : 32 ) ) {
+        return false;
+    }
+    SDL_Vertex vertices[fp3d_creature_walk::max_pose_pieces * 4];
+    int indices[fp3d_creature_walk::max_pose_pieces * 6];
+    int count = 0;
+    int used = 0;
+    fp3d_creature_walk::movement_mesh( variant, frame, mirror, false, [&]( float u, float v, float x, float y ) {
+        if( mirror ) {
+            u = 1.f - u;
+        }
+        vertices[count++] = { { rect.x + x * rect.w, rect.y + y * rect.h }, { 1.f, 1.f, 1.f, 1.f },
+            { ( srcrect.x + u * srcrect.w ) / sdl_texture_ptr->w,
+              ( srcrect.y + v * srcrect.h ) / sdl_texture_ptr->h } };
+        if( count % 4 == 0 ) {
+            for( int i : { 0, 1, 2, 0, 2, 3 } ) {
+                indices[used++] = count - 4 + i;
+            }
+        }
+    } );
+    return SDL_RenderGeometry( renderer.get(), sdl_texture_ptr.get(), vertices, count, indices, used );
+}
+#endif
+
+static const texture *lit_sprite( const tileset &tiles, int index, lit_level light, bool night_vision )
+{
+    const texture *variant = nullptr;
+    if( light == lit_level::MEMORIZED ) {
+        variant = tiles.get_memory_tile( index );
+    } else if( night_vision ) {
+        variant = light == lit_level::LOW ? tiles.get_night_tile( index ) :
+                  tiles.get_overexposed_tile( index );
+    } else if( light == lit_level::LOW ) {
+        variant = tiles.get_shadow_tile( index );
+    }
+    return variant ? variant : tiles.get_tile( index );
 }
 
 bool cata_tiles::draw_sprite_at(
     const tile_type &tile, const weighted_int_list<std::vector<int>> &svlist,
     const point &p, unsigned int loc_rand, bool rota_fg, int rota, lit_level ll,
-    bool apply_night_vision_goggles, int retract, int &height_3d, const point &offset )
+    bool apply_night_vision_goggles, int retract, int &height_3d, const point &offset,
+    bool prefer_vehicle_top )
 {
     const std::vector<int> *picked = svlist.pick( loc_rand );
     if( !picked ) {
@@ -3338,30 +3867,14 @@ bool cata_tiles::draw_sprite_at(
         sprite_num = rota % spritelist.size();
     }
 
-    const int sprite_index = spritelist[sprite_num];
-    const texture *sprite_tex = tileset_ptr->get_tile( sprite_index );
-
-    //use night vision colors when in use
-    //then use low light tile if available
-    if( ll == lit_level::MEMORIZED ) {
-        if( const texture *ptr = tileset_ptr->get_memory_tile( sprite_index ) ) {
-            sprite_tex = ptr;
-        }
-    } else if( apply_night_vision_goggles ) {
-        if( ll != lit_level::LOW ) {
-            if( const texture *ptr = tileset_ptr->get_overexposed_tile( sprite_index ) ) {
-                sprite_tex = ptr;
-            }
-        } else {
-            if( const texture *ptr = tileset_ptr->get_night_tile( sprite_index ) ) {
-                sprite_tex = ptr;
-            }
-        }
-    } else if( ll == lit_level::LOW ) {
-        if( const texture *ptr = tileset_ptr->get_shadow_tile( sprite_index ) ) {
-            sprite_tex = ptr;
-        }
+    const bool vehicle_top_frame = prefer_vehicle_top && spritelist.size() > 1;
+    if( vehicle_top_frame ) {
+        sprite_num = 0;
+        // Also turn the overhead sprite for vehicles on the ordinary grid path.
+        rotate_sprite = true;
     }
+    const int sprite_index = spritelist[sprite_num];
+    const texture *sprite_tex = lit_sprite( *tileset_ptr, sprite_index, ll, apply_night_vision_goggles );
 
     int width = 0;
     int height = 0;
@@ -3382,6 +3895,116 @@ bool cata_tiles::draw_sprite_at(
                     tileset_ptr->get_tile_width() );
     destination.w = width * tile_width * tile.pixelscale / tileset_ptr->get_tile_width();
     destination.h = height * tile_height * tile.pixelscale / tileset_ptr->get_tile_height();
+
+    if( vehicle_tile ) {
+        const auto &transform = *vehicle_tile;
+        const std::array<SDL_FPoint, 4> uv = {{{ 0, 0 }, { 1, 0 }, { 1, 1 }, { 0, 1 }}};
+        std::array<SDL_FPoint, 4> corners;
+        for( std::size_t i = 0; i < corners.size(); ++i ) {
+            // Keep the tileset's east-facing sprite orientation before rotating the chassis.
+            const double x = ( uv[i].x - 0.5 ) * destination.w;
+            const double y = ( uv[i].y - 0.5 ) * destination.h;
+            double sprite_x = x;
+            double sprite_y = y;
+            if( vehicle_top_frame ) {
+                // Turn the north-facing drawing east into the vehicle's local +X axis.
+                sprite_x = -y;
+                sprite_y = x;
+            } else if( rotate_sprite ) {
+                switch( rota % 4 ) {
+                    case -1:
+                        sprite_x = -x;
+                        break;
+                    case 1:
+                        sprite_x = y;
+                        sprite_y = -x;
+                        break;
+                    case 2:
+                        sprite_x = -x;
+                        sprite_y = -y;
+                        break;
+                    case 3:
+                        sprite_x = -y;
+                        sprite_y = x;
+                        break;
+                }
+            }
+            const double local_x = transform.mount_x +
+                                   ( destination.x - p.x + destination.w * 0.5 + sprite_x ) / tile_width - 0.5;
+            const double local_y = transform.mount_y +
+                                   ( destination.y - p.y + destination.h * 0.5 + sprite_y ) / tile_height - 0.5;
+            corners[i] = {
+                static_cast<float>( transform.pivot.x +
+                                    ( local_x * transform.c - local_y * transform.s ) * tile_width ),
+                static_cast<float>( transform.pivot.y +
+                                    ( local_x * transform.s + local_y * transform.c ) * tile_height )
+            };
+        }
+        printErrorIf( !sprite_tex->render_quad( renderer, corners ), "SDL_RenderGeometry failed" );
+        height_3d += tile.height_3d;
+        return true;
+    }
+
+#if defined(ENABLE_FP3D)
+    const bool walking_zombie = zombie_step >= 0 && rota_fg &&
+                                ( zombie_profile >= fp3d_creature_walk::first_profile || svlist.size() == 35 );
+    if( ( drawing_character_step.active || walking_zombie ) && !collecting_3d_overlays &&
+        ( !rotate_sprite || rota == 0 || rota == -1 ) ) {
+        // Body, clothes and held overlays share the same subpixel placement.
+        const auto &step = drawing_character_step;
+        const float anchor = p.y + tile_height;
+        const point_bub_ms tile_zero{};
+        const point origin = player_to_screen( tile_zero );
+        const point dx = player_to_screen( point_bub_ms( 1, 0 ) ) - origin;
+        const point dy = player_to_screen( point_bub_ms( 0, 1 ) ) - origin;
+        const float ox = step.x * dx.x + step.y * dy.x;
+        const float oy = step.x * dx.y + step.y * dy.y;
+        const auto corner = [&]( float x, float y ) -> SDL_FPoint {
+            const float rise = anchor - y;
+            return { x + ox + rise * step.sway, y + oy - rise * step.stretch };
+        };
+        const float x0 = destination.x;
+        const float x1 = destination.x + destination.w;
+        const float y0 = destination.y;
+        const float y1 = destination.y + destination.h;
+        const bool flip = rotate_sprite && rota == -1;
+        const std::array<SDL_FPoint, 4> corners = {{
+                corner( flip ? x1 : x0, y0 ), corner( flip ? x0 : x1, y0 ),
+                corner( flip ? x0 : x1, y1 ), corner( flip ? x1 : x0, y1 )
+            }};
+        if( drawing_occupant ) {
+            const auto top = corner( x0, y0 );
+            const auto bottom = corner( x0, y1 );
+            const SDL_FRect rect{ top.x, top.y, x1 - x0, bottom.y - top.y };
+            monster_sprites.push_back( { drawing_occupant->pos_abs(), drawing_monster,
+                                        *tileset_ptr->get_tile( sprite_index ), rect, 0.0,
+                                        flip ? SDL_FLIP_HORIZONTAL : SDL_FLIP_NONE,
+                                        drawing_occupant->realtime_entity_id(), bottom.x - top.x } );
+        }
+        bool animated = false;
+        if( walking_zombie && zombie_profile >= fp3d_creature_walk::first_ultica ) {
+            const int pose = tile.animated ? 0 :
+                             fp3d_creature_walk::ultica_art( tileset_ptr, zombie_profile, sprite_index );
+            animated = pose && sprite_tex->render_zombie_walk( renderer,
+                       { x0 + ox, y0 + oy, x1 - x0, y1 - y0 }, pose, zombie_step, flip );
+        } else if( walking_zombie ) {
+            int variant = 0;
+            for( const auto &entry : svlist ) {
+                ++variant;
+                if( &entry.obj == picked ) {
+                    animated = sprite_tex->render_zombie_walk( renderer, { x0 + ox, y0 + oy, x1 - x0, y1 - y0 },
+                               zombie_profile == 1 ? variant : zombie_profile, zombie_step, flip );
+                    break;
+                }
+            }
+        }
+        if( !animated ) {
+            printErrorIf( !sprite_tex->render_quad( renderer, corners ), "SDL_RenderGeometry failed" );
+        }
+        height_3d += tile.height_3d;
+        return true;
+    }
+#endif
 
     if( rotate_sprite ) {
         if( rota == -1 ) {
@@ -3453,7 +4076,7 @@ bool cata_tiles::draw_sprite_at(
     }
 
 #if defined(ENABLE_FP3D)
-    if( drawing_monster && !collecting_3d_overlays ) {
+    if( drawing_occupant && !collecting_3d_overlays ) {
         double angle = 0;
         SDL_FlipMode flip = SDL_FLIP_NONE;
         if( rotate_sprite ) {
@@ -3464,8 +4087,11 @@ bool cata_tiles::draw_sprite_at(
                 if( rota % 4 == 2 ) { flip = static_cast<SDL_FlipMode>( SDL_FLIP_HORIZONTAL | SDL_FLIP_VERTICAL ); }
             }
         }
-        monster_sprites.push_back( { drawing_monster->pos_abs(), drawing_monster,
-                                    *tileset_ptr->get_tile( sprite_index ), destination, angle, flip } );
+        const SDL_FRect rect{ static_cast<float>( destination.x ), static_cast<float>( destination.y ),
+                             static_cast<float>( destination.w ), static_cast<float>( destination.h ) };
+        monster_sprites.push_back( { drawing_occupant->pos_abs(), drawing_monster,
+                                    *tileset_ptr->get_tile( sprite_index ), rect, angle, flip,
+                                    drawing_occupant->realtime_entity_id() } );
     }
 #endif
     printErrorIf( ret != 0, "RenderTextureRotatedPixels() failed" );
@@ -3479,13 +4105,13 @@ bool cata_tiles::draw_sprite_at(
 bool cata_tiles::draw_tile_at(
     const tile_type &tile, const point &p, unsigned int loc_rand, int rota,
     lit_level ll, bool apply_night_vision_goggles, int retract, int &height_3d,
-    const point &offset )
+    const point &offset, bool prefer_vehicle_top )
 {
     int fake_int = height_3d;
     draw_sprite_at( tile, tile.bg, p, loc_rand, /*fg:*/ false, rota, ll,
-                    apply_night_vision_goggles, retract, fake_int, offset );
+                    apply_night_vision_goggles, retract, fake_int, offset, prefer_vehicle_top );
     draw_sprite_at( tile, tile.fg, p, loc_rand, /*fg:*/ true, rota, ll,
-                    apply_night_vision_goggles, retract, height_3d, offset );
+                    apply_night_vision_goggles, retract, height_3d, offset, prefer_vehicle_top );
     return true;
 }
 
@@ -3964,9 +4590,7 @@ bool cata_tiles::draw_graffiti( const tripoint_bub_ms &p, const lit_level ll, in
     }
     const lit_level lit = overridden ? lit_level::LIT : ll;
     const int rotation = here.passable( p ) ? 1 : 0;
-    const std::string tile = "graffiti_" +
-                             to_upper_case( string_replace( remove_punctuations( here.graffiti_at( p ) ), " ",
-                                            "_" ) ).substr( 0, 32 );
+    const std::string tile = graffiti_tile_id( here.graffiti_at( p ) );
     return draw_from_id_string( tileset_ptr->find_tile_type( tile ) ? tile : "graffiti",
                                 TILE_CATEGORY::NONE, empty_string, p, 0, rotation, lit, false, height_3d );
 }
@@ -4263,6 +4887,90 @@ bool cata_tiles::draw_vpart_roof( const tripoint_bub_ms &p, lit_level ll, int &h
     return draw_vpart( p, ll, height_3d, invisible, true, memorize_only );
 }
 
+void cata_tiles::draw_realtime_vehicles( map &here, int z, int view_z )
+{
+    constexpr double radians_per_degree = 3.14159265358979323846 / 180.0;
+    const auto level = here.draw_points_cache.find( z );
+    if( level == here.draw_points_cache.end() ) {
+        return;
+    }
+    const auto &rows = level->second;
+    std::set<vehicle *> vehicles = here.get_cache_ref( z ).vehicle_list;
+    for( const int adjacent : { z - 1, z + 1 } ) {
+        if( here.inbounds_z( adjacent ) ) {
+            for( vehicle *veh : here.get_cache_ref( adjacent ).vehicle_list ) {
+                if( veh->is_on_ramp ) {
+                    vehicles.insert( veh );
+                }
+            }
+        }
+    }
+    for( const vehicle *veh : vehicles ) {
+        if( !realtime::supports_continuous_ground_motion( *veh ) ) {
+            continue;
+        }
+        const realtime::vehicle_pose pose = fp3d_realtime_2d_pose::rendered_vehicle( *veh );
+        const double c = std::cos( pose.heading * radians_per_degree );
+        const double s = std::sin( pose.heading * radians_per_degree );
+        const tripoint_abs_ms origin = veh->pos_abs();
+        const point pixels = player_to_screen( here.get_bub( origin ).xy() );
+        const SDL_FPoint pivot = {
+            static_cast<float>( pixels.x + ( pose.x - origin.x() ) * tile_width ),
+            static_cast<float>( pixels.y + ( pose.y - origin.y() ) * tile_height )
+        };
+        std::set<point_rel_ms> drawn_mounts;
+        for( int i = 0; i < veh->part_count(); ++i ) {
+            const vehicle_part &part = veh->part( i );
+            const int part_z = origin.z() + part.precalc[0].z();
+            const bool above_view = veh->is_on_ramp && z == view_z && part_z == z + 1;
+            if( part.removed || part.is_fake || ( part_z != z && !above_view ) ||
+                !drawn_mounts.insert( part.mount ).second ) {
+                continue;
+            }
+            const point_rel_ms local = part.mount - veh->pivot_anchor[0];
+            const tripoint_bub_ms p = here.get_bub( tripoint_abs_ms(
+                                            static_cast<int>( std::floor( pose.x + local.x() * c - local.y() * s ) ),
+                                            static_cast<int>( std::floor( pose.y + local.x() * s + local.y() * c ) ), z ) );
+            const auto row = rows.find( player_to_tile( p.xy() ).y );
+            if( row == rows.end() || vpart_override.count( p ) != 0 ) {
+                continue;
+            }
+            const auto entry = std::find_if( row->second.begin(), row->second.end(),
+            [&]( const tile_render_info & candidate ) {
+                return candidate.com.pos == p;
+            } );
+            if( entry == row->second.end() ) {
+                continue;
+            }
+            const auto *sprite = std::get_if<tile_render_info::sprite>( &entry->var );
+            if( !sprite || sprite->invisible[0] ||
+                ( above_view && !get_avatar().sees( here, tripoint_bub_ms( p.xy(), part_z ) ) ) ||
+                veh->part_displayed_at( part.mount, false, true, true ) < 0 ) {
+                continue;
+            }
+            const vpart_display vd = veh->get_display_of_tile( part.mount, false, false );
+            if( vd.id.is_null() ) {
+                continue;
+            }
+            vehicle_tile = rigid_vehicle_tile{ pivot, static_cast<double>( local.x() ),
+                                               static_cast<double>( local.y() ), c, s };
+            int sprite_height = veh->is_on_ramp ? 0 : ( z - view_z ) * zlevel_height;
+            const int subtile = vd.is_open ? open_ : vd.is_broken ? broken : 0;
+            const bool drawn = draw_from_id_string( "vp_" + vd.id.str(), TILE_CATEGORY::VEHICLE_PART,
+                                                   empty_string, p, subtile, angle_to_dir4( 270_degrees ),
+                                                   sprite->ll, nv_goggles_activated, sprite_height, 0, vd.variant.id );
+            if( drawn && vd.has_cargo ) {
+                draw_item_highlight( p, sprite_height );
+            }
+            if( drawn && !vd.carried_furn.empty() ) {
+                draw_from_id_string( vd.carried_furn, TILE_CATEGORY::FURNITURE, empty_string, p, 0,
+                                     angle_to_dir4( 0_degrees ), sprite->ll, nv_goggles_activated, sprite_height );
+            }
+            vehicle_tile.reset();
+        }
+    }
+}
+
 bool cata_tiles::draw_vpart( const tripoint_bub_ms &p, lit_level ll, int &height_3d,
                              const std::array<bool, 5> &invisible, bool roof, const bool memorize_only )
 {
@@ -4285,6 +4993,9 @@ bool cata_tiles::draw_vpart( const tripoint_bub_ms &p, lit_level ll, int &height
                 you.memorize_decoration( here.get_abs( p ), vd.get_tileset_id(), subtile, rotation );
             }
             if( !overridden ) {
+                if( drawing_realtime_vehicles && realtime::supports_continuous_ground_motion( veh ) ) {
+                    return false;
+                }
                 int height_3d_temp = height_3d;
                 const bool ret = memorize_only
                                  ? false
@@ -4396,18 +5107,41 @@ bool cata_tiles::draw_critter_at_below( const tripoint_bub_ms &p, const lit_leve
 bool cata_tiles::draw_critter_at( const tripoint_bub_ms &p, lit_level ll, int &height_3d,
                                   const std::array<bool, 5> &invisible, const bool memorize_only )
 {
-    const map &here = get_map();
-
     if( memorize_only ) {
         return false;
     }
+    return draw_critter_sprite( p, ll, height_3d, invisible,
+                                get_creature_tracker().creature_at( p, true ), false );
+}
 
+bool cata_tiles::draw_critter_sprite( const tripoint_bub_ms &p, lit_level ll, int &height_3d,
+                                     const std::array<bool, 5> &invisible, const Creature *pcritter,
+                                     [[maybe_unused]] bool realtime )
+{
+    const map &here = get_map();
     bool result;
     bool is_player;
     bool sees_player;
     Creature::Attitude attitude;
     Character &you = get_player_character();
-    const Creature *pcritter = get_creature_tracker().creature_at( p, true );
+#if defined(ENABLE_FP3D)
+    if( realtime && pcritter ) {
+        const auto offset = fp3d_realtime_2d_pose::offset( *pcritter );
+        float x = static_cast<float>( offset[0] - 0.5 );
+        float y = static_cast<float>( offset[1] - 0.5 );
+        if( pcritter->is_avatar() && !is_isometric() && tile_width > 0 && tile_height > 0 ) {
+            // Cancel the same integer camera shift applied to the terrain.
+            x = std::round( ( offset[0] - 0.5 ) * tile_width ) / tile_width;
+            y = std::round( ( offset[1] - 0.5 ) * tile_height ) / tile_height;
+        }
+        drawing_character_step = { x, y, 0.f, 0.f, x != 0.f || y != 0.f };
+    }
+    on_out_of_scope reset_realtime_pose( [&]() {
+        if( realtime ) {
+            drawing_character_step = {};
+        }
+    } );
+#endif
     const bool always_visible = pcritter && pcritter->has_flag( mon_flag_ALWAYS_VISIBLE );
     const auto override = monster_override.find( p );
     if( override != monster_override.end() ) {
@@ -4444,6 +5178,18 @@ bool cata_tiles::draw_critter_at( const tripoint_bub_ms &p, lit_level ll, int &h
         sees_player = false;
         is_player = false;
         attitude = Creature::Attitude::ANY;
+#if defined(ENABLE_FP3D)
+        const auto draw_contact_shadow = [&]() {
+            if( !collecting_3d_overlays && !fp3d_compositor::view_3d() && !is_isometric() &&
+                !invisible[0] && !is_native_menu_demo_worker() && tile_width >= 16 &&
+                get_option<bool>( "FP3D_2D_LIGHTING" ) ) {
+                const point offset( std::lround( drawing_character_step.x * tile_width ),
+                                    std::lround( drawing_character_step.y * tile_height ) );
+                fp3d_pixel_effects::contact_shadow( renderer.get(), player_to_screen( p.xy() ) + offset,
+                                                   tile_width, tile_height );
+            }
+        };
+#endif
         const monster *m = dynamic_cast<const monster *>( &critter );
         if( m != nullptr ) {
             const TILE_CATEGORY ent_category = TILE_CATEGORY::MONSTER;
@@ -4460,8 +5206,13 @@ bool cata_tiles::draw_critter_at( const tripoint_bub_ms &p, lit_level ll, int &h
                 rot_facing = -1;
             }
 #if defined(ENABLE_FP3D)
-            drawing_monster = !collecting_3d_overlays && !fp3d_compositor::active() ? m : nullptr;
-            on_out_of_scope reset_drawing_monster( [&]() { drawing_monster = nullptr; } );
+            drawing_monster = !collecting_3d_overlays && ( realtime || !fp3d_compositor::active() ) ? m : nullptr;
+            drawing_occupant = drawing_monster;
+            draw_contact_shadow();
+            on_out_of_scope reset_drawing_monster( [&]() {
+                drawing_monster = nullptr;
+                drawing_occupant = nullptr;
+            } );
 #endif
             if( rot_facing >= -1 ) {
                 std::string chosen_id = m->type->id.str();
@@ -4495,8 +5246,31 @@ bool cata_tiles::draw_critter_at( const tripoint_bub_ms &p, lit_level ll, int &h
                 } else if( m->has_flag( mon_flag_COPY_AVATAR_LOOK ) ) {
                     draw_entity_with_overlays( *get_avatar().as_character(), p, ll, height_3d, m->facing );
                 } else {
+#if defined(ENABLE_FP3D)
+                    zombie_profile = 0;
+                    if( animate_creature_steps && !collecting_3d_overlays ) {
+                        const tile_type *direct = tileset_ptr->find_tile_type( chosen_id );
+                        if( direct && !direct->fg.empty() ) {
+                            zombie_profile = fp3d_creature_walk::is_ultica( tileset_ptr->get_tileset_id() ) ?
+                                             fp3d_creature_walk::ultica_species( chosen_id ) :
+                                             fp3d_creature_walk::movement_profile( chosen_id );
+                        }
+                    }
+                    if( zombie_profile ) {
+                        const auto pos = m->pos_abs();
+                        const uint64_t actor = realtime ? m->realtime_entity_id() : 0;
+                        zombie_step = creature_steps.update( actor ? actor : reinterpret_cast<uintptr_t>( m ),
+                                      pos.x() + double( drawing_character_step.x ),
+                                      pos.y() + double( drawing_character_step.y ), pos.z(), sprite_walk_frame,
+                                      fp3d_creature_walk::playback_rate( *m ) );
+                        sprite_walk_frame_active |= zombie_step >= 0;
+                    }
+#endif
                     result = draw_from_id_string( chosen_id, ent_category, ent_subcategory, p,
                                                   subtile, rot_facing, ll, false, height_3d );
+#if defined(ENABLE_FP3D)
+                    zombie_step = -1;
+#endif
                 }
 
                 draw_entity_with_overlays( *m, p, ll, height_3d );
@@ -4512,6 +5286,34 @@ bool cata_tiles::draw_critter_at( const tripoint_bub_ms &p, lit_level ll, int &h
                 // Neither it nor its equipment belongs in the menu scene.
                 return false;
             }
+#endif
+#if defined(ENABLE_FP3D)
+            if( animate_sprite_steps ) {
+                const auto step = sprite_steps.update( pl->getID().get_value(), pl->pos_abs(),
+                                         sprite_walk_frame, !pl->in_vehicle && !pl->is_mounted() &&
+                                         !pl->in_sleep_state() && !pl->is_dead_state() );
+                if( realtime ) {
+                    drawing_character_step.sway = step.sway;
+                    drawing_character_step.stretch = step.stretch;
+                    drawing_character_step.active |= step.active;
+                } else {
+                    // The 2D camera follows the avatar's confirmed tile immediately.
+                    // Only animate its gait here; translating it again makes it lag
+                    // behind the camera. Independent NPCs keep their full step.
+                    drawing_character_step = pl->is_avatar() ? step.at_camera_anchor() : step;
+                }
+                sprite_walk_frame_active |= step.active;
+            }
+            drawing_occupant = realtime && !collecting_3d_overlays && pl->is_npc() ? pl : nullptr;
+            if( !pl->in_vehicle && !pl->is_mounted() ) {
+                draw_contact_shadow();
+            }
+            on_out_of_scope reset_walk_pose( [&]() {
+                drawing_occupant = nullptr;
+                if( !realtime ) {
+                    drawing_character_step = {};
+                }
+            } );
 #endif
             draw_entity_with_overlays( *pl, p, ll, height_3d );
             result = true;
@@ -4531,8 +5333,10 @@ bool cata_tiles::draw_critter_at( const tripoint_bub_ms &p, lit_level ll, int &h
         const enchant_cache::special_vision sees_with_special = you.enchantment_cache->get_vision( d );
         if( !sees_with_special.is_empty() ) {
 
-            const bool scope_is_blocking = you.is_avatar() && ( you.as_avatar()->cant_see( p ) ||
-                                           sees_with_special.ignores_aiming_cone );
+            const bool scope_is_blocking = you.is_avatar() &&
+                                           ( get_creature_tracker().continuous_projection() ?
+                                             you.as_avatar()->cant_see( p ) && !sees_with_special.ignores_aiming_cone :
+                                             you.as_avatar()->cant_see( p ) || sees_with_special.ignores_aiming_cone );
             if( !scope_is_blocking ) {
                 const enchant_cache::special_vision_descriptions special_vis_desc =
                     you.enchantment_cache->get_vision_description_struct( sees_with_special, d );
@@ -4727,6 +5531,89 @@ void cata_tiles::draw_zlevel_overlay( const tripoint_bub_ms &p, const lit_level 
     SetRenderDrawBlendMode( renderer, SDL_BLENDMODE_NONE );
 }
 
+#if defined(ENABLE_FP3D)
+std::vector<std::string> cata_tiles::peer_layers( const Character &who )
+{
+    const auto overrides = who.get_functioning_mutations( true, false,
+    []( const mutation_branch &mut ) {
+        return mut.override_look.has_value();
+    } );
+    const auto base = who.is_avatar() ? ( who.male ? "player_male" : "player_female" ) :
+                      ( who.male ? "npc_male" : "npc_female" );
+    std::vector<std::string> result{ overrides.empty() ? base : overrides.front()->override_look->id };
+    for( const auto &overlay : overrides.empty() ? who.get_overlay_ids() :
+         who.get_overlay_ids_when_override_look() ) {
+        std::string id;
+        if( result.size() < 64 && find_overlay_looks_like( who.male, overlay.first, overlay.second, id ) ) {
+            result.push_back( id );
+        }
+    }
+    return result;
+}
+
+// The preview renderer fits all resolved layers to one shared bounding box.
+static thread_local const std::vector<std::string> *peer_preview_layers = nullptr;
+
+SDL_Texture_Ptr fp3d_multiplayer::inventory_snapshot::portrait_texture( const avatar &context ) const
+{
+    restore_on_out_of_scope reset( peer_preview_layers );
+    peer_preview_layers = &portrait_layers;
+    return fp3d_materials::character_icon( context );
+}
+
+void cata_tiles::draw_peer_tile( ImDrawList &list, const std::string &id, float x, float y,
+                                 float size, bool left, lit_level light, bool night_vision ) const
+{
+    if( !tileset_ptr ) {
+        return;
+    }
+    // Use the same variant chain and looks_like fallback as native map tiles.
+    auto found = [&] {
+        if( string_starts_with( id, "vp_" ) ) {
+            const auto split = id.find( vehicles::variant_separator );
+            return find_tile_looks_like( id.substr( 0, split ), TILE_CATEGORY::VEHICLE_PART,
+                                         split == std::string::npos ? "" : id.substr( split + 1 ) );
+        }
+        if( string_starts_with( id, "t_" ) ) {
+            return find_tile_looks_like( id, TILE_CATEGORY::TERRAIN, "" );
+        }
+        if( string_starts_with( id, "f_" ) ) {
+            return find_tile_looks_like( id, TILE_CATEGORY::FURNITURE, "" );
+        }
+        if( string_starts_with( id, "mon_" ) ) {
+            return find_tile_looks_like( id, TILE_CATEGORY::MONSTER, "" );
+        }
+        return find_tile_with_season( id );
+    }();
+    if( !found ) {
+        return;
+    }
+    const auto &tile = found->tile();
+    const float scale = size / std::max( 1, tileset_ptr->get_tile_width() );
+    const auto layer = [&]( const weighted_int_list<std::vector<int>> &images ) {
+        const auto *indices = images.pick( 0 );
+        const auto *sprite = indices && !indices->empty() ?
+                             lit_sprite( *tileset_ptr, indices->front(), light, night_vision ) : nullptr;
+        if( !sprite || !sprite->sdl_texture_ptr ) {
+            return;
+        }
+        auto *tex = sprite->sdl_texture_ptr.get();
+        const auto &r = sprite->srcrect;
+        const float u = static_cast<float>( r.x ) / tex->w;
+        const float v = static_cast<float>( r.y ) / tex->h;
+        const float u2 = static_cast<float>( r.x + r.w ) / tex->w;
+        const float v2 = static_cast<float>( r.y + r.h ) / tex->h;
+        const ImVec2 start( x + tile.offset.x * scale, y + tile.offset.y * scale );
+        const ImVec2 end( start.x + r.w * tile.pixelscale * scale,
+                          start.y + r.h * tile.pixelscale * scale );
+        list.AddImage( reinterpret_cast<ImTextureID>( tex ), start, end,
+                       ImVec2( left ? u2 : u, v ), ImVec2( left ? u : u2, v2 ) );
+    };
+    layer( tile.bg );
+    layer( tile.fg );
+}
+#endif
+
 bool cata_tiles::draw_character_preview( const Character &ch, const SDL_Rect &bounds,
         const std::vector<std::pair<std::string, std::string>> &gear )
 {
@@ -4773,39 +5660,51 @@ bool cata_tiles::draw_character_preview( const Character &ch, const SDL_Rect &bo
         return sprites.size() != previous;
     };
 
-    const std::vector<trait_id> appearance_overrides = ch.get_functioning_mutations(
-                true, false, []( const mutation_branch & mut ) {
-        return mut.override_look.has_value();
-    } );
-    if( appearance_overrides.empty() ) {
-        const std::string base_id = ch.male ? "player_male" : "player_female";
-        if( !add_tile( base_id ) ) {
-            add_tile( ch.male ? "npc_male" : "npc_female" );
+#if defined(ENABLE_FP3D)
+    if( peer_preview_layers ) {
+        for( const auto &layer : *peer_preview_layers ) {
+            add_tile( layer );
         }
-    } else {
-        add_tile( appearance_overrides.front().obj().override_look->id );
-    }
-
-    if( sprites.empty() ) {
-        return false;
-    }
-
-    const auto overlays = appearance_overrides.empty() ?
-                          ch.get_overlay_ids() : ch.get_overlay_ids_when_override_look();
-    for( const auto &overlay : overlays ) {
-        std::string draw_id;
-        if( find_overlay_looks_like( ch.male, overlay.first, overlay.second, draw_id ) ) {
-            add_tile( draw_id );
+        if( sprites.empty() ) {
+            return false;
         }
-    }
+    } else
+#endif
+    {
+        const std::vector<trait_id> appearance_overrides = ch.get_functioning_mutations(
+                    true, false, []( const mutation_branch & mut ) {
+            return mut.override_look.has_value();
+        } );
+        if( appearance_overrides.empty() ) {
+            const std::string base_id = ch.male ? "player_male" : "player_female";
+            if( !add_tile( base_id ) ) {
+                add_tile( ch.male ? "npc_male" : "npc_female" );
+            }
+        } else {
+            add_tile( appearance_overrides.front().obj().override_look->id );
+        }
 
-    // Preview clothing planned for creation; it is cached by the summary UI
-    // rather than rerolling the profession item groups on every paint.
-    if( appearance_overrides.empty() ) {
-        for( const auto &layer : gear ) {
+        if( sprites.empty() ) {
+            return false;
+        }
+
+        const auto overlays = appearance_overrides.empty() ?
+                              ch.get_overlay_ids() : ch.get_overlay_ids_when_override_look();
+        for( const auto &overlay : overlays ) {
             std::string draw_id;
-            if( find_overlay_looks_like( ch.male, layer.first, layer.second, draw_id ) ) {
+            if( find_overlay_looks_like( ch.male, overlay.first, overlay.second, draw_id ) ) {
                 add_tile( draw_id );
+            }
+        }
+
+        // Preview clothing planned for creation; it is cached by the summary UI
+        // rather than rerolling the profession item groups on every paint.
+        if( appearance_overrides.empty() ) {
+            for( const auto &layer : gear ) {
+                std::string draw_id;
+                if( find_overlay_looks_like( ch.male, layer.first, layer.second, draw_id ) ) {
+                    add_tile( draw_id );
+                }
             }
         }
     }
@@ -4949,25 +5848,24 @@ std::shared_ptr<const tileset> tileset_cache::load_tileset( const std::string &t
         const SDL_Renderer_Ptr &renderer, const bool precheck, const bool force, const bool pump_events,
         const bool terrain )
 {
-    const auto get_or_create_tileset = [&]() {
+    if( !force ) {
         const auto it = tilesets_.find( tileset_id );
-        if( it == tilesets_.end() || it->second.expired() ) {
-            std::shared_ptr<tileset> new_ts = std::make_shared<tileset>();
-            loader loader( *new_ts, renderer );
-            loader.load( tileset_id, precheck, pump_events, terrain );
-            tilesets_.emplace( tileset_id, new_ts );
-            return new_ts;
+        if( it != tilesets_.end() ) {
+            if( std::shared_ptr<tileset> cached = it->second.lock() ) {
+                if( precheck || !cached->get_tileset_id().empty() ) {
+                    return cached;
+                }
+            }
         }
-        return it->second.lock();
-    };
-
-    std::shared_ptr<tileset> ts = get_or_create_tileset();
-
-    if( force || ( ts->get_tileset_id().empty() && !precheck ) ) {
-        loader loader( *ts, renderer );
-        loader.load( tileset_id, precheck, pump_events, terrain );
     }
-    return ts;
+
+    // A far or overmap context can share the same pack ID. Keep the previous
+    // tileset immutable while the main context and 3D atlas change versions.
+    auto replacement = std::make_shared<tileset>();
+    loader loader( *replacement, renderer );
+    loader.load( tileset_id, precheck, pump_events, terrain );
+    tilesets_.insert_or_assign( tileset_id, replacement );
+    return replacement;
 }
 
 void tileset_cache::loader::ensure_default_item_highlight()
@@ -5407,10 +6305,20 @@ void cata_tiles::draw_sct_frame( std::multimap<point, formatted_text> &overlay_s
 
 #if defined(ENABLE_FP3D)
         if( collecting_3d_overlays ) {
-            const tripoint_bub_ms pos( point_bub_ms( iD ), player_pos.z() );
+            const bool perspective = !fp3d_compositor::overhead();
+            const auto primary = sct.getMsgType( "first" );
+            const bool player_hit = perspective &&
+                                    sct.getInitPosX() == player_pos.x() && sct.getInitPosY() == player_pos.y() &&
+                                    ( primary == m_bad || sct.getMsgType( "second" ) == m_bad );
+            const point anchor = perspective ? point( sct.getInitPosX(), sct.getInitPosY() ) : iD;
+            const tripoint_bub_ms pos( point_bub_ms( anchor ), player_pos.z() );
+            const int rise = perspective ? 3 * sct.getStep() +
+                             4 * std::min( 6, sct.getStepOffset() ) +
+                             ( sct.getType() == "hp" ? 20 : 0 ) : 0;
             fp3d_compositor::add_map_overlay( { get_map().get_abs( pos ), {}, 0, sct.getText(),
-                msgtype_to_tilecolor( sct.getMsgType( "first" ),
-                                     sct.getStep() >= scrollingcombattext::iMaxSteps / 2 ) } );
+                msgtype_to_tilecolor( player_hit ? m_bad : primary,
+                                     sct.getStep() >= scrollingcombattext::iMaxSteps / 2 ),
+                rise, player_hit } );
             continue;
         }
 #endif
@@ -5479,23 +6387,57 @@ void cata_tiles::draw_async_anim()
     }
 }
 
-void cata_tiles::draw_footsteps_frame( const tripoint_bub_ms &center )
+static const std::string &footstep_tile_id( const tileset &tiles, int floor_delta )
 {
     static const std::string id_footstep = "footstep";
     static const std::string id_footstep_above = "footstep_above";
     static const std::string id_footstep_below = "footstep_below";
+    if( floor_delta > 0 && tiles.find_tile_type( id_footstep_above ) ) {
+        return id_footstep_above;
+    }
+    if( floor_delta < 0 && tiles.find_tile_type( id_footstep_below ) ) {
+        return id_footstep_below;
+    }
+    return id_footstep;
+}
 
-    const tile_type *tl_above = tileset_ptr->find_tile_type( id_footstep_above );
-    const tile_type *tl_below = tileset_ptr->find_tile_type( id_footstep_below );
-
-    for( const tripoint_bub_ms &pos : sounds::get_footstep_markers() ) {
-        if( pos.z() > center.z() && tl_above ) {
-            draw_from_id_string( id_footstep_above, pos, 0, 0, lit_level::LIT, false );
-        } else if( pos.z() < center.z() && tl_below ) {
-            draw_from_id_string( id_footstep_below, pos, 0, 0, lit_level::LIT, false );
-        } else {
-            draw_from_id_string( id_footstep, pos, 0, 0, lit_level::LIT, false );
+void cata_tiles::draw_sound_marker( const point &anchor, int floor_delta, float opacity )
+{
+    if( !tileset_ptr || opacity <= 0.f ) {
+        return;
+    }
+    const tile_type *tile = tileset_ptr->find_tile_type( footstep_tile_id( *tileset_ptr, floor_delta ) );
+    if( !tile ) {
+        return;
+    }
+    const float sx = static_cast<float>( tile_width ) / tileset_ptr->get_tile_width();
+    const float sy = static_cast<float>( tile_height ) / tileset_ptr->get_tile_height();
+    const float x = anchor.x - tile_width / 2.f + tile->offset.x * sx;
+    const float y = anchor.y - tile_height / 2.f + tile->offset.y * sy;
+    const auto draw_layer = [&]( const weighted_int_list<std::vector<int>> &layer ) {
+        const auto *indices = layer.pick( 0 );
+        if( !indices || indices->empty() ) {
+            return;
         }
+        const texture *image = tileset_ptr->get_tile( indices->front() );
+        if( !image ) {
+            return;
+        }
+        const auto [width, height] = image->dimension();
+        const float right = x + width * sx * tile->pixelscale;
+        const float bottom = y + height * sy * tile->pixelscale;
+        image->render_quad( renderer, {{ { x, y }, { right, y }, { right, bottom }, { x, bottom } }},
+                            opacity );
+    };
+    draw_layer( tile->bg );
+    draw_layer( tile->fg );
+}
+
+void cata_tiles::draw_footsteps_frame( const tripoint_bub_ms &center )
+{
+    for( const tripoint_bub_ms &pos : sounds::get_footstep_markers() ) {
+        draw_from_id_string( footstep_tile_id( *tileset_ptr, pos.z() - center.z() ), pos, 0, 0,
+                             lit_level::LIT, false );
     }
 }
 /* END OF ANIMATION FUNCTIONS */

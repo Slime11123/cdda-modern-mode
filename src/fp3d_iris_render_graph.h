@@ -45,6 +45,39 @@ struct graph_pass {
     std::string native_opaque_depth{};
 };
 
+// Returns a previous version used only to load an attachment, never sampled
+// or observed by a native callback in the same pass.
+inline const std::string *attachment_load_only( const graph_pass &pass, const std::string &output ) {
+    if( pass.kind == pass_kind::compute || pass.program == "gbuffers_water" ) {
+        return nullptr;
+    }
+    const std::string *source = nullptr;
+    if( output == pass.depth_write && !pass.depth_load.empty() ) {
+        source = &pass.depth_load;
+    } else if( const auto it = pass.color_loads.find( output ); it != pass.color_loads.end() ) {
+        source = &it->second;
+    }
+    if( !source || pass.native_color == *source || pass.native_opaque_depth == *source ) {
+        return nullptr;
+    }
+    const auto contains = [&]( const auto &names ) {
+        return std::find( names.begin(), names.end(), *source ) != names.end();
+    };
+    if( contains( pass.reads ) || contains( pass.vertex_reads ) ||
+        pass.mipmapped_inputs.count( *source ) ||
+        std::any_of( pass.sampler_aliases.begin(), pass.sampler_aliases.end(),
+    [&]( const auto &entry ) { return entry.first == *source || entry.second == *source; } ) ) {
+        return nullptr;
+    }
+    // A source cannot back two outputs of the same draw.
+    const auto copies = std::count_if( pass.color_loads.begin(), pass.color_loads.end(),
+    [&]( const auto &entry ) { return entry.second == *source; } );
+    if( copies + ( pass.depth_load == *source ) != 1 ) {
+        return nullptr;
+    }
+    return source;
+}
+
 inline std::vector<std::string> graph_outputs( const graph_pass &pass )
 {
     auto result = pass.writes;

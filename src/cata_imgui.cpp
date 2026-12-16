@@ -1,4 +1,6 @@
 #include "cata_imgui.h"
+#include "title_menu_outline.h"
+#include "world_panel_style.h"
 
 #define IMGUI_DEFINE_MATH_OPERATORS
 #include <imgui/imgui.h>
@@ -21,6 +23,8 @@
 #include "fp3d_compositor.h"
 #include "fp3d_aiming.h"
 #include "fp3d_simple_ui.h"
+#include "fp3d_menu.h"
+#include "fp3d_survival_zoom.h"
 #endif
 
 static ImGuiKey cata_key_to_imgui( int cata_key );
@@ -376,13 +380,18 @@ static void AddGlyphRangesMisc( UNUSED ImFontGlyphRangesBuilder *b )
 
 // Load all fonts that exist in typefaces list
 // - typefaces is a list of paths.
-static void load_font( ImGuiIO &io, const std::vector<font_config> &typefaces,
-                       const ImWchar *ranges )
+static void load_font( ImFontAtlas &atlas, const std::vector<font_config> &typefaces,
+                       const ImWchar *ranges, float height, bool compact = false )
 {
     std::vector<font_config> io_typefaces{ typefaces };
     ensure_unifont_loaded( io_typefaces );
 
     ImFontConfig config = ImFontConfig();
+    if( compact ) {
+        config.OversampleH = 1;
+        config.OversampleV = 1;
+        config.PixelSnapH = true;
+    }
 
     bool first = true;
     auto it = std::begin( io_typefaces );
@@ -392,7 +401,7 @@ static void load_font( ImGuiIO &io, const std::vector<font_config> &typefaces,
         } else {
             config.MergeMode = !first;
             config.FontBuilderFlags = it->imgui_config();
-            io.Fonts->AddFontFromFileTTF( it->path.c_str(), fontheight, &config, ranges );
+            atlas.AddFontFromFileTTF( it->path.c_str(), height, &config, ranges );
             first = false;
         }
     }
@@ -415,6 +424,90 @@ static void check_font( const ImFont *font )
     }
 }
 
+#if defined(TILES) && defined(ENABLE_FP3D)
+namespace
+{
+struct survival_zoom_font_cache {
+    ImFontAtlas *owner = nullptr;
+    std::vector<font_config> typefaces;
+    std::vector<ImWchar> ranges;
+    std::unique_ptr<ImFontAtlas> atlas;
+    SDL_Texture_Ptr texture;
+    int loaded_percent = 100;
+};
+
+survival_zoom_font_cache survival_zoom_fonts;
+
+void prepare_survival_font( SDL_Renderer *renderer )
+{
+    auto &cache = survival_zoom_fonts;
+    if( cache.owner != ImGui::GetIO().Fonts || !renderer ) {
+        return;
+    }
+    const int percent = fp3d_survival_zoom::percents[fp3d_survival_zoom::index(
+                            get_option<int>( fp3d_survival_zoom::option ) )];
+    if( cache.loaded_percent == percent ) {
+        return;
+    }
+
+    // Retain only the selected zoom font. Keep the game's regular atlas
+    // unchanged and avoid carrying two new full CJK textures at startup.
+    cache.loaded_percent = percent;
+    cache.texture.reset();
+    cache.atlas.reset();
+    if( percent == 100 ) {
+        return;
+    }
+
+    const int max_texture = static_cast<int>( SDL_GetNumberProperty(
+                                SDL_GetRendererProperties( renderer ),
+                                SDL_PROP_RENDERER_MAX_TEXTURE_SIZE_NUMBER, 8192 ) );
+    auto atlas = std::make_unique<ImFontAtlas>();
+    atlas->Flags |= ImFontAtlasFlags_NoPowerOfTwoHeight;
+    if( max_texture >= 4096 ) {
+        atlas->TexDesiredWidth = 4096;
+    }
+    const float height = std::round( fontheight * percent / 100.f );
+    load_font( *atlas, cache.typefaces, cache.ranges.data(), height, true );
+    if( atlas->Fonts.empty() || !atlas->Build() ||
+        atlas->TexWidth > max_texture || atlas->TexHeight > max_texture ) {
+        return;
+    }
+    unsigned char *pixels = nullptr;
+    int width = 0;
+    int height_px = 0;
+    atlas->GetTexDataAsRGBA32( &pixels, &width, &height_px );
+    SDL_Texture_Ptr texture( SDL_CreateTexture( renderer, SDL_PIXELFORMAT_RGBA32,
+                             SDL_TEXTUREACCESS_STATIC, width, height_px ) );
+    if( !texture || !SDL_UpdateTexture( texture.get(), nullptr, pixels, width * 4 ) ) {
+        return;
+    }
+    SDL_SetTextureBlendMode( texture.get(), SDL_BLENDMODE_BLEND );
+    SDL_SetTextureScaleMode( texture.get(), SDL_SCALEMODE_LINEAR );
+    atlas->SetTexID( reinterpret_cast<ImTextureID>( texture.get() ) );
+    atlas->ClearTexData();
+    ImFont *font = atlas->Fonts[0];
+    font->SetFallbackStrSizeCallback( GetFallbackStrWidth );
+    font->SetFallbackCharSizeCallback( GetFallbackCharWidth );
+    font->SetRenderFallbackCharCallback( CanRenderFallbackChar );
+    cache.atlas = std::move( atlas );
+    cache.texture = std::move( texture );
+}
+}
+
+ImFont *cataimgui::survival_font( int percent )
+{
+    const auto &cache = survival_zoom_fonts;
+    if( cache.owner != ImGui::GetIO().Fonts ) {
+        return nullptr;
+    }
+    if( percent == 100 ) {
+        return ImGui::GetDefaultFont();
+    }
+    return cache.loaded_percent == percent && cache.atlas ? cache.atlas->Fonts[0] : nullptr;
+}
+#endif
+
 void cataimgui::client::load_fonts( UNUSED const Font_Ptr &gui_font,
                                     const Font_Ptr &mono_font,
                                     const std::array<SDL_Color, color_loader<SDL_Color>::COLOR_NAMES_COUNT> &windowsPalette,
@@ -436,21 +529,32 @@ void cataimgui::client::load_fonts( UNUSED const Font_Ptr &gui_font,
         b.AddRanges( io.Fonts->GetGlyphRangesDefault() );
         AddGlyphRangesFromCLDR( &b, lang );
         AddGlyphRangesMisc( &b );
-        if( get_option<bool>( "IMGUI_LOAD_CHINESE" ) ) {
+        // The SDL fallback cannot position scaled glyphs in clipped ImGui rows.
+        // Keep Chinese item names and action labels in the same font atlas.
+        bool chinese = get_option<bool>( "IMGUI_LOAD_CHINESE" );
+#if defined(TILES) && defined(ENABLE_FP3D)
+        chinese |= lang.rfind( "zh", 0 ) == 0 && fp3d_compositor::requested();
+#endif
+        if( chinese ) {
             b.AddRanges( io.Fonts->GetGlyphRangesChineseFull() );
         }
         ImVector<ImWchar> ranges;
         b.BuildRanges( &ranges );
 
-        load_font( io, gui_typefaces, ranges.begin() );
-        load_font( io, mono_typefaces, ranges.begin() );
-        io.Fonts->Fonts[0]->SetFallbackStrSizeCallback( GetFallbackStrWidth );
-        io.Fonts->Fonts[0]->SetFallbackCharSizeCallback( GetFallbackCharWidth );
-        io.Fonts->Fonts[0]->SetRenderFallbackCharCallback( CanRenderFallbackChar );
-        io.Fonts->Fonts[1]->SetFallbackStrSizeCallback( GetFallbackStrWidth );
-        io.Fonts->Fonts[1]->SetFallbackCharSizeCallback( GetFallbackCharWidth );
-        io.Fonts->Fonts[1]->SetRenderFallbackCharCallback( CanRenderFallbackChar );
+        load_font( *io.Fonts, gui_typefaces, ranges.begin(), fontheight );
+        load_font( *io.Fonts, mono_typefaces, ranges.begin(), fontheight );
         io.Fonts->Build();
+#if defined(TILES) && defined(ENABLE_FP3D)
+        survival_zoom_fonts = {};
+        survival_zoom_fonts.owner = io.Fonts;
+        survival_zoom_fonts.typefaces = gui_typefaces;
+        survival_zoom_fonts.ranges.assign( ranges.begin(), ranges.end() );
+#endif
+        for( ImFont *font : io.Fonts->Fonts ) {
+            font->SetFallbackStrSizeCallback( GetFallbackStrWidth );
+            font->SetFallbackCharSizeCallback( GetFallbackCharWidth );
+            font->SetRenderFallbackCharCallback( CanRenderFallbackChar );
+        }
         check_font( io.Fonts->Fonts[0] );
         check_font( io.Fonts->Fonts[1] );
         ImGui::SetCurrentFont( ImGui::GetDefaultFont() );
@@ -474,6 +578,9 @@ void cataimgui::client::load_fonts( UNUSED const Font_Ptr &gui_font,
 
 cataimgui::client::~client()
 {
+#if defined(TILES) && defined(ENABLE_FP3D)
+    survival_zoom_fonts = {};
+#endif
     ImGui_ImplSDL3_Shutdown();
 }
 
@@ -574,6 +681,9 @@ void cataimgui::client::new_frame()
         ImGui_ImplSDLRenderer3_CreateDeviceObjects();
     }
 #endif
+#if defined(TILES) && defined(ENABLE_FP3D)
+    prepare_survival_font( sdl_renderer.get() );
+#endif
     ImGui_ImplSDLRenderer3_NewFrame();
     ImGui_ImplSDL3_NewFrame();
 
@@ -653,6 +763,9 @@ void cataimgui::client::present_overlay()
 
 void cataimgui::client::end_frame()
 {
+#if defined(TILES) && defined(ENABLE_FP3D)
+    fp3d_menu::controls::draw();
+#endif
     ImGui::Render();
     ImDrawData *draw_data = ImGui::GetDrawData();
 #if defined(TILES) && defined(ENABLE_FP3D)
@@ -1036,6 +1149,95 @@ void cataimgui::window::hide_if_hidden() const
     }
 }
 
+namespace title_menu_outline
+{
+namespace
+{
+bool on_title_screen = false;
+ImVec4 panel_color( world_panel_style::rgb c )
+{
+    return { c.r / 255.f, c.g / 255.f, c.b / 255.f, 1.f };
+}
+const ImVec4 border = panel_color( world_panel_style::divider );
+const ImVec4 accent = panel_color( world_panel_style::accent );
+const ImVec4 clear( 0.f, 0.f, 0.f, 0.f );
+constexpr int color_count = 20;
+} // namespace
+
+screen_scope::screen_scope() : previous( on_title_screen )
+{
+    on_title_screen = true;
+}
+
+screen_scope::~screen_scope()
+{
+    on_title_screen = previous;
+}
+
+bool active()
+{
+    return on_title_screen;
+}
+
+widget_style::widget_style() : enabled( on_title_screen )
+{
+    if( !enabled ) {
+        return;
+    }
+    const ImVec4 hovered( .21f, .19f, .15f, .48f );
+    const ImVec4 pressed( .29f, .23f, .15f, .56f );
+    ImGui::PushStyleVar( ImGuiStyleVar_FrameBorderSize, 1.f );
+    ImGui::PushStyleColor( ImGuiCol_Button, clear );
+    ImGui::PushStyleColor( ImGuiCol_ButtonHovered, hovered );
+    ImGui::PushStyleColor( ImGuiCol_ButtonActive, pressed );
+    ImGui::PushStyleColor( ImGuiCol_Border, border );
+    ImGui::PushStyleColor( ImGuiCol_BorderShadow, clear );
+    ImGui::PushStyleColor( ImGuiCol_Header, hovered );
+    ImGui::PushStyleColor( ImGuiCol_HeaderHovered, hovered );
+    ImGui::PushStyleColor( ImGuiCol_HeaderActive, pressed );
+    ImGui::PushStyleColor( ImGuiCol_TabHovered, hovered );
+    ImGui::PushStyleColor( ImGuiCol_TabActive, pressed );
+    ImGui::PushStyleColor( ImGuiCol_NavCursor, accent );
+    ImGui::PushStyleColor( ImGuiCol_TextSelectedBg, pressed );
+    const ImVec4 surface = panel_color( world_panel_style::surface );
+    ImGui::PushStyleColor( ImGuiCol_WindowBg, surface );
+    ImGui::PushStyleColor( ImGuiCol_ChildBg, surface );
+    ImGui::PushStyleColor( ImGuiCol_PopupBg, surface );
+    ImGui::PushStyleColor( ImGuiCol_TitleBg, surface );
+    ImGui::PushStyleColor( ImGuiCol_TitleBgActive, surface );
+    ImGui::PushStyleColor( ImGuiCol_TitleBgCollapsed, surface );
+    ImGui::PushStyleColor( ImGuiCol_FrameBg, panel_color( world_panel_style::inset ) );
+    ImGui::PushStyleColor( ImGuiCol_Text, ImVec4( .92f, .91f, .88f, 1.f ) );
+}
+
+widget_style::~widget_style()
+{
+    if( enabled ) {
+        ImGui::PopStyleColor( color_count );
+        ImGui::PopStyleVar();
+    }
+}
+
+bool selectable( const char *label, bool selected, int flags, const ImVec2 &size )
+{
+    if( !on_title_screen ) {
+        return ImGui::Selectable( label, selected, flags, size );
+    }
+    ImGui::PushStyleColor( ImGuiCol_Header, panel_color( world_panel_style::selected_row ) );
+    ImGui::PushStyleColor( ImGuiCol_HeaderHovered, panel_color( world_panel_style::selected ) );
+    ImGui::PushStyleColor( ImGuiCol_HeaderActive, panel_color( world_panel_style::selected_row ) );
+    const bool clicked = ImGui::Selectable( label, selected, flags, size );
+    ImGui::PopStyleColor( 3 );
+    if( ImGui::IsItemVisible() && ( selected || clicked ) ) {
+        const ImVec2 min = ImGui::GetItemRectMin();
+        const ImVec2 max = ImGui::GetItemRectMax();
+        ImGui::GetWindowDrawList()->AddRectFilled( { min.x + 1.f, min.y + 1.f },
+                { min.x + 3.f, max.y - 1.f }, ImGui::GetColorU32( accent ) );
+    }
+    return clicked;
+}
+} // namespace title_menu_outline
+
 void cataimgui::window::draw()
 {
     button_action.clear();
@@ -1045,7 +1247,18 @@ void cataimgui::window::draw()
 #if defined(TILES) && defined(ENABLE_FP3D)
     const fp3d_simple_ui::scoped_theme survival_theme( use_default_theme );
     const bool simple_view = fp3d_simple_ui::active();
+    ImFont *simple_font = simple_view && use_default_theme ?
+                         survival_font( get_option<int>( fp3d_survival_zoom::option ) ) : nullptr;
+    if( simple_font ) {
+        ImGui::PushFont( simple_font );
+    }
+    const on_out_of_scope restore_font( [simple_font] {
+        if( simple_font ) {
+            ImGui::PopFont();
+        }
+    } );
 #endif
+    const title_menu_outline::widget_style title_style;
     bool handled_resize = false;
     if( is_bounds_changed() ) {
         cached_bounds = get_bounds();
@@ -1082,7 +1295,8 @@ void cataimgui::window::draw()
             ImGui::EndDisabled();
         }
 #endif
-        if( p_impl->window_adaptor->is_on_top && !force_to_back ) {
+        if( p_impl->window_adaptor->is_on_top && !force_to_back &&
+            !ImGui::IsPopupOpen( nullptr, ImGuiPopupFlags_AnyPopup ) ) {
             ImGui::BringWindowToDisplayFront( ImGui::GetCurrentWindow() );
         }
         if( handled_resize ) {

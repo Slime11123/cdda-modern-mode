@@ -6,6 +6,7 @@
 #include "imgui/imgui.h"
 #include "item.h"
 #include "scoped_rng.h"
+#include "title_menu_outline.h"
 
 namespace fp3d_simple_ui
 {
@@ -45,7 +46,8 @@ std::unique_ptr<cataimgui::window> create_panel( const std::string &title,
 
 bool active()
 {
-    return fp3d_compositor::survival_menu_available();
+    return ImGui::GetCurrentContext() && !title_menu_outline::active() &&
+           fp3d_compositor::uses_hud();
 }
 
 std::vector<iteminfo> item_information( const item &object )

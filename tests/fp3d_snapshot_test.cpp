@@ -14,6 +14,7 @@
 #include <limits>
 #include <memory>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
 
 #include "avatar.h"
@@ -29,10 +30,14 @@
 #include "fp3d_geometry_curved.h"
 #include "fp3d_gpu_camera_math.h"
 #include "fp3d_horizons.h"
+#include "fp3d_horizons_search.h"
 #include "fp3d_iris_block_light.h"
 #include "fp3d_iris_frame.h"
 #include "fp3d_iris_materials.h"
 #include "fp3d_iris_pack.h"
+#include "fp3d_local_lights.h"
+#include "creature_tracker.h"
+#include "realtime_vehicle.h"
 #include "fp3d_materials.h"
 #include "fp3d_scene.h"
 #include "item.h"
@@ -462,6 +467,136 @@ TEST_CASE( "fp3d_vehicle_prototype_manifest", "[.][vehicle_manifest]" )
     REQUIRE( output.good() );
 }
 
+TEST_CASE( "realtime_vehicle_grade_is_rigid_and_invertible", "[fp3d][vehicle][ramp]" )
+{
+    using fp3d_vehicle::fit_body_grade;
+    const auto plane = fit_body_grade( { { 0, .25f, 0 }, { 2, 1.25f, 0 },
+                                         { 0, -.25f, 2 }, { 2, .75f, 2 } } );
+    CHECK( plane.lift == Approx( .25f ) );
+    const auto wheel = plane.rotate( 2, 0, 1 );
+    CHECK( wheel[1] == Approx( wheel[0] * .5f - wheel[2] * .25f ) );
+    CHECK( std::hypot( wheel[0], wheel[1], wheel[2] ) == Approx( std::sqrt( 5.f ) ) );
+    const auto roof = plane.rotate( 2, 1.8f, 1 );
+    const auto local = plane.rotate( roof[0], roof[1], roof[2], true );
+    CHECK( local[0] == Approx( 2.f ) );
+    CHECK( local[1] == Approx( 1.8f ) );
+    CHECK( local[2] == Approx( 1.f ) );
+    const auto bike = fit_body_grade( { { -1, 0, -1 }, { 1, 1, 1 } } );
+    CHECK( bike.sx == Approx( bike.sz ) );
+    CHECK( bike.lift == Approx( .5f ) );
+    CHECK_FALSE( fit_body_grade( { { 0, 0, 0 } } ).tilted() );
+    CHECK_FALSE( fit_body_grade( {} ).tilted() );
+}
+
+TEST_CASE( "realtime_passenger_and_chassis_use_independent_subtile_positions",
+           "[fp3d][vehicle][realtime_native]" )
+{
+    prepare_scene();
+    auto &you = get_avatar();
+    auto &here = get_map();
+    auto &tracker = get_creature_tracker();
+    const bool previous = tracker.continuous_projection();
+    const auto origin = you.pos_bub( here ) + tripoint_rel_ms::east;
+    vehicle *car = here.add_vehicle( vproto_id( "none" ), origin, 0_degrees, 0, 0, false );
+    REQUIRE( car );
+    on_out_of_scope cleanup( [&] {
+        if( you.in_vehicle ) {
+            here.unboard_vehicle( you.pos_bub( here ) );
+        }
+        you.set_realtime_tile_position( .5, .5 );
+        tracker.set_continuous_projection( previous );
+        clear_vehicles();
+    } );
+    REQUIRE( car->install_part( here, point_rel_ms::zero, vpart_id( "frame" ) ) >= 0 );
+    REQUIRE( car->install_part( here, point_rel_ms::zero, vpart_id( "seat" ) ) >= 0 );
+    here.rebuild_vehicle_level_caches();
+    refresh_vision( here, 0 );
+    here.board_vehicle( origin, &you );
+    REQUIRE( you.in_vehicle );
+    tracker.set_continuous_projection( true );
+    car->realtime_pose = realtime::ground_vehicle_pose( *car );
+    car->realtime_pose->x += .125;
+    car->realtime_pose->y -= .25;
+    you.set_realtime_tile_position( .875, .375 );
+    refresh_vision( here, 0 );
+    const auto scene = fp3d_snapshot::capture( you, here );
+    REQUIRE( scene.rider );
+    REQUIRE( scene.vehicles.size() == 1 );
+    const auto &body = scene.vehicles.front();
+    CHECK( body.continuous );
+    CHECK( body.root_offset[0] == Approx( .125f ) );
+    CHECK( body.root_offset[1] == Approx( -.25f ) );
+    CHECK( scene.rider->continuous );
+    CHECK( scene.player_eye().x == Approx( .375f ) );
+    CHECK( scene.player_eye().y == Approx( -.125f ) );
+    CHECK( scene.player_eye().height == Approx( 1.42f ) );
+    SECTION( "a one-frame cabin follows the actual ramp surface" ) {
+        here.ter_set( origin, ter_str_id( "t_ramp_up_low" ) );
+        here.ter_set( origin + tripoint_rel_ms::east, ter_str_id( "t_ramp_up_high" ) );
+        refresh_vision( here, 0 );
+        const auto slope = fp3d_snapshot::capture( you, here );
+        REQUIRE( slope.rider );
+        const float lift = fp3d_camera::floor_height * ( .25f + .125f * .5f );
+        CHECK( slope.rider->deck_elevation == Approx( lift ) );
+        CHECK( slope.player_eye().height == Approx( 1.42f + lift ) );
+        const fp3d_camera::orbit orbit;
+        const auto flat = fp3d_camera::orbit_pose( orbit, 0, 0 );
+        const auto uphill = fp3d_camera::orbit_pose( orbit, 0, 0, slope.rider->deck_elevation );
+        CHECK( uphill.eye.height == Approx( flat.eye.height + lift ) );
+        here.ter_set( origin, ter_str_id( "t_pavement" ) );
+        here.ter_set( origin + tripoint_rel_ms::east, ter_str_id( "t_pavement" ) );
+    }
+    tracker.set_continuous_projection( false );
+    refresh_vision( here, 0 );
+    const auto classic = fp3d_snapshot::capture( you, here );
+    REQUIRE( classic.rider );
+    CHECK_FALSE( classic.rider->continuous );
+    REQUIRE( classic.vehicles.size() == 1 );
+    CHECK_FALSE( classic.vehicles.front().continuous );
+}
+
+TEST_CASE( "fp3d_local_light_budget_preserves_priority_and_ties", "[fp3d][lights]" )
+{
+    fp3d_snapshot::scene_snapshot scene;
+    scene.origin = tripoint_abs_ms( 20, 20, 0 );
+    const fp3d_camera::offset camera{ 0.f, 0.f, 1.f };
+    for( int x : { 7, 2, -2, 4, 1, -1, 30 } ) {
+        scene.lights.push_back( { scene.origin + tripoint_rel_ms( x, 0, 0 ),
+                                 fp3d_snapshot::light_kind::fixture, 15.f, 1.f, "lamp" } );
+    }
+    CHECK( fp3d_local_lights::select( scene, camera, 0 ).empty() );
+    const auto all = fp3d_local_lights::select( scene, camera, 100 );
+    REQUIRE( all.size() == 6 );
+    const std::array<float, 6> expected{ 1, -1, 2, -2, 4, 7 };
+    for( size_t count = 1; count <= expected.size(); ++count ) {
+        const auto selected = fp3d_local_lights::select( scene, camera, count );
+        REQUIRE( selected.size() == count );
+        for( size_t i = 0; i < count; ++i ) {
+            CHECK( selected[i].position[0] == expected[i] );
+        }
+    }
+}
+
+TEST_CASE( "realtime_held_light_stays_on_carrier_when_camera_zooms_out",
+           "[fp3d][realtime_native][lights]" )
+{
+    fp3d_snapshot::scene_snapshot scene;
+    scene.origin = tripoint_abs_ms( 65, 65, 0 );
+    scene.lights.push_back( { scene.origin, fp3d_snapshot::light_kind::beam, 20.f, 1.24f,
+                              "native:flashlight_active_light", std::array<float, 2>{ .25f, -.375f } } );
+    const fp3d_camera::offset camera{ -4.f, 1.f, 48.f };
+    const auto live = fp3d_local_lights::select( scene, camera );
+    REQUIRE( live.size() == 1 );
+    CHECK( live.front().position[0] == Approx( .25f ) );
+    CHECK( live.front().position[1] == Approx( 1.24f ) );
+    CHECK( live.front().position[2] == Approx( -.375f ) );
+    scene.lights.front().realtime_offset.reset();
+    const auto classic = fp3d_local_lights::select( scene, camera );
+    REQUIRE( classic.size() == 1 );
+    CHECK( classic.front().position[0] == Approx( camera.x ) );
+    CHECK( classic.front().position[2] == Approx( camera.y ) );
+}
+
 TEST_CASE( "fp3d_vehicle_rider_pose_matches_interpolated_seat", "[fp3d][geometry][vehicle][p18]" )
 {
     prepare_scene();
@@ -500,9 +635,15 @@ TEST_CASE( "fp3d_vehicle_rider_pose_matches_interpolated_seat", "[fp3d][geometry
     REQUIRE( native.vertices.size() == moving.vertices.size() );
     CHECK( moving.vertices.front().position[0] == Approx( native.vertices.front().position[0] - .4f ) );
     CHECK( moving.vertices.front().position[2] == Approx( native.vertices.front().position[2] + .2f ) );
+    v.continuous = true;
+    v.root_offset = { .25f, -.125f };
+    const auto live = build( 3050, &seat );
+    REQUIRE( live.vertices.size() == native.vertices.size() );
+    CHECK( live.vertices.front().position[0] == Approx( native.vertices.front().position[0] + .25f ) );
+    CHECK( live.vertices.front().position[2] == Approx( native.vertices.front().position[2] - .125f ) );
 }
 
-TEST_CASE( "fp3d_vehicle_open_door_hinge_is_exterior_right_and_glass_moves",
+TEST_CASE( "fp3d_vehicle_side_doors_hinge_at_the_front_and_glass_moves",
            "[fp3d][geometry][vehicle][p18]" )
 {
     using fp3d_vehicle::role;
@@ -533,13 +674,12 @@ TEST_CASE( "fp3d_vehicle_open_door_hinge_is_exterior_right_and_glass_moves",
         std::vector<fp3d_geometry::draw_range> ranges;
         REQUIRE( fp3d_vehicle::append_gpu_vehicle_glass( scene, view, {}, glass, ranges ) == 1 );
         REQUIRE_FALSE( glass.vertices.empty() );
-        const float hinge = 8.f + .43f * side;
+        const float hinge = 8.f + .43f;
         const float wall = side * 1.48f;
         for( const auto &vertex : glass.vertices ) {
             CHECK( ( vertex.position[2] - wall ) * side > 0.f );
         }
-        // The near end remains at the exterior-right edge; the other
-        // end swings beyond the original side of the vehicle.
+        // The front edge stays at the same pillar on either side of the car.
         CHECK( std::any_of( glass.vertices.begin(), glass.vertices.end(), [&]( const auto &vertex ) {
             return std::abs( vertex.position[0] - hinge ) < .025f &&
                    std::abs( vertex.position[2] - wall ) < .06f;
@@ -790,9 +930,6 @@ TEST_CASE( "fp3d_vehicle_wheel_phase_retains_native_speed_history", "[fp3d][geom
     build( 1300 );
     CHECK( different( stopped, build( 1400 ) ) );
     v.velocity_vmi = 0;
-    v.steering_degrees = 15.f;
-    build( 1400 );
-    CHECK( different( idle, build( 1500 ) ) );
     for( auto &part : v.parts ) {
         if( part.kind == fp3d_vehicle::role::wheel ) {
             part.broken = true;
@@ -800,6 +937,65 @@ TEST_CASE( "fp3d_vehicle_wheel_phase_retains_native_speed_history", "[fp3d][geom
     }
     v.velocity_vmi = 1000;
     CHECK_FALSE( different( build( 1600 ), build( 1700 ) ) );
+}
+
+TEST_CASE( "fp3d_vehicle_front_wheels_follow_native_turns", "[fp3d][geometry][vehicle][p18]" )
+{
+    const int direction = GENERATE( -1, 1 );
+    prepare_scene();
+    avatar &you = get_avatar();
+    map &here = get_map();
+    const auto mount = you.pos_bub( here ) + tripoint_rel_ms( 5, 5, 0 );
+    vehicle *car = here.add_vehicle( vproto_id( "car" ), mount, 0_degrees, 100, 0 );
+    REQUIRE( car );
+    car->velocity = 1000;
+    refresh_vision( here, mount.z() );
+    car->turn( 15_degrees * direction );
+    const auto pending = fp3d_snapshot::capture( you, here );
+    REQUIRE( pending.vehicles.size() == 1 );
+    CHECK( pending.vehicles.front().steering_degrees == Approx( 15.f * direction ) );
+
+    REQUIRE( here.move_vehicle( *car, tripoint_rel_ms( 1, 0, 0 ), tileray( car->turn_dir ) ) == car );
+    refresh_vision( here, mount.z() );
+    auto scene = fp3d_snapshot::capture( you, here );
+    REQUIRE( scene.vehicles.size() == 1 );
+    auto &v = scene.vehicles.front();
+    REQUIRE( v.steering_degrees == Approx( 14.f * direction ) );
+
+    // Isolate the road wheels from the body yaw and the cabin steering wheel.
+    v.angle_degrees = 0.f;
+    v.parts.erase( std::remove_if( v.parts.begin(), v.parts.end(), []( const auto &p ) {
+        return p.id == "controls";
+    } ), v.parts.end() );
+    const auto build = [&]() {
+        fp3d_geometry::mesh mesh;
+        std::vector<fp3d_geometry::draw_range> ranges;
+        CHECK( fp3d_vehicle::append_gpu_vehicle_geometry( scene, {}, {}, 800, 600,
+                mesh, ranges ).wheels == 4 );
+        return mesh;
+    };
+    const auto steered = build();
+    v.steering_degrees = 0.f;
+    const auto straight = build();
+    REQUIRE( steered.vertices.size() == straight.vertices.size() );
+    const auto offset = v.origin - scene.origin;
+    const float rear_of_front_wheels = offset.x() - v.pivot_x;
+    const float centerline = offset.y() - v.pivot_y + .5f;
+    std::array<bool, 2> front_wheels_turned{};
+    for( size_t i = 0; i < straight.vertices.size(); ++i ) {
+        const auto &a = straight.vertices[i];
+        const auto &b = steered.vertices[i];
+        if( a.position == b.position && a.normal == b.normal ) {
+            continue;
+        }
+        CHECK( a.position[0] > rear_of_front_wheels );
+        if( std::abs( a.normal[2] ) > .99f ) {
+            CHECK( b.normal[0] * a.normal[2] * direction < -.2f );
+            front_wheels_turned[a.position[2] > centerline] = true;
+        }
+    }
+    CHECK( front_wheels_turned[0] );
+    CHECK( front_wheels_turned[1] );
 }
 
 TEST_CASE( "fp3d_special_vehicle_details_follow_installed_modules", "[fp3d][geometry][vehicle][p17]" )
@@ -906,9 +1102,12 @@ TEST_CASE( "fp3d_road_wheel_details_follow_wheel_condition", "[fp3d][geometry][v
             return v.color == color;
         } );
     };
-    const std::array<float, 4> tread{ .115f, .125f, .125f, 1.f };
+    // The centre strip now alternates two rubber tones on the wheel cylinder.
+    const std::array<float, 4> tread{ .093f, .093f + .003f, .093f + .004f, 1.f };
+    const std::array<float, 4> groove{ .080f, .080f + .003f, .080f + .004f, 1.f };
     const std::array<float, 4> lug{ .71f, .72f, .73f, 1.f };
     CHECK( count_color( tread ) > 0 );
+    CHECK( count_color( groove ) > 0 );
     CHECK( count_color( lug ) > 0 );
     for( auto &part : vehicle.parts ) {
         if( part.kind == fp3d_vehicle::role::wheel ) {
@@ -916,12 +1115,14 @@ TEST_CASE( "fp3d_road_wheel_details_follow_wheel_condition", "[fp3d][geometry][v
         }
     }
     CHECK( count_color( tread ) == 0 );
+    CHECK( count_color( groove ) == 0 );
     CHECK( count_color( lug ) == 0 );
     vehicle.parts.erase( std::remove_if( vehicle.parts.begin(), vehicle.parts.end(),
     []( const auto &p ) {
         return p.kind == fp3d_vehicle::role::wheel;
     } ), vehicle.parts.end() );
     CHECK( count_color( tread ) == 0 );
+    CHECK( count_color( groove ) == 0 );
     CHECK( count_color( lug ) == 0 );
 }
 
@@ -2864,6 +3065,52 @@ TEST_CASE( "Legacy landscape joins ground to the distant skyline", "[fp3d][lands
         }
     }
     CHECK( rng_get_engine() == rng_before );
+
+    // A stationary camera must see both upper-only and ground-level edits.
+    auto initial = fp3d_snapshot::capture_camera( you, here, 0, 0 );
+    REQUIRE_FALSE( initial.landscape.empty() );
+    const auto check_sources = [&]( const fp3d_snapshot::scene_snapshot &snapshot ) {
+        constexpr int reach = fp3d_snapshot::city_radius / side;
+        constexpr int width = 2 * reach + 1;
+        REQUIRE( snapshot.landscape_sources.size() == width * width );
+        const auto center = project_to<coords::omt>( snapshot.origin );
+        for( int y = 0; y < width; ++y ) {
+            for( int x = 0; x < width; ++x ) {
+                const auto omt = center + tripoint_rel_omt( x - reach, y - reach, -center.z() );
+                if( snapshot.landscape_sources[y * width + x] != overmap_buffer.ter_existing( omt ) ) {
+                    CAPTURE( x, y, omt );
+                    FAIL( "Batched landscape source differs from the native terrain lookup" );
+                }
+            }
+        }
+    };
+    check_sources( initial );
+    const auto *storage = initial.landscape.data();
+    const auto *sources = initial.landscape_sources.data();
+    const auto cabin = cabins.back();
+    seed( cabin + tripoint_rel_omt( 0, 0, 1 ), oter_id( "house_2story_second_north" ) );
+    seed( cabin + tripoint_rel_omt( 0, 0, 2 ), oter_id( "house_2story_roof_north" ) );
+    auto raised = fp3d_snapshot::capture_camera_reusing( you, here, &initial, 0, 0, false );
+    CHECK( raised.landscape.data() == storage );
+    CHECK( raised.landscape_sources.data() == sources );
+    const auto facade = [&]( const auto &patch ) {
+        return patch.position == project_to<coords::ms>( cabin ) && patch.building_height > 0;
+    };
+    const auto tall = std::find_if( raised.landscape.begin(), raised.landscape.end(), facade );
+    REQUIRE( tall != raised.landscape.end() );
+    CHECK( tall->building_height == 2 * fp3d_camera::floor_height );
+    seed( cabin, terrains.back() );
+    const auto road = fp3d_snapshot::capture_camera_reusing( you, here, &raised, 0, 0, false );
+    check_sources( road );
+    CHECK( std::none_of( road.landscape.begin(), road.landscape.end(), facade ) );
+    const auto fresh = fp3d_snapshot::capture_camera( you, here, 0, 0 );
+    REQUIRE( road.landscape.size() == fresh.landscape.size() );
+    CHECK( std::equal( road.landscape.begin(), road.landscape.end(), fresh.landscape.begin(),
+    []( const auto &a, const auto &b ) {
+        return a.position == b.position && a.terrain == b.terrain && a.wooded == b.wooded &&
+               a.width == b.width && a.depth == b.depth && a.building_height == b.building_height &&
+               a.ground_present == b.ground_present && a.wall_material == b.wall_material;
+    } ) );
 }
 
 TEST_CASE( "fp3d_landscape_modes_keep_native_scene", "[fp3d][landscape][horizons]" )
@@ -2900,6 +3147,68 @@ TEST_CASE( "fp3d_landscape_modes_keep_native_scene", "[fp3d][landscape][horizons
     CHECK( fp3d_horizons::selected_mode() == fp3d_horizons::mode::advanced );
 }
 
+TEST_CASE( "fp3d_legacy_landscape_returns_after_advanced", "[fp3d][landscape][horizons]" )
+{
+    prepare_scene();
+    avatar &you = get_avatar();
+    map &here = get_map();
+    const override_option enabled( "FP3D_LANDSCAPE", "true" );
+    const override_option detail( "FP3D_LANDSCAPE_DETAIL", "legacy" );
+    fp3d_snapshot::prepare_view( you, here );
+    auto frame = fp3d_snapshot::capture_camera( you, here, 0, 0 );
+    const auto count = frame.landscape.size();
+    REQUIRE( count > 0 );
+    {
+        const override_option advanced( "FP3D_LANDSCAPE_DETAIL", "advanced" );
+        frame = fp3d_snapshot::capture_camera_reusing( you, here, &frame, 0, 0, false );
+        REQUIRE( frame.landscape.empty() );
+        REQUIRE( frame.landscape_sources.empty() );
+    }
+    REQUIRE( fp3d_horizons::selected_mode() == fp3d_horizons::mode::legacy );
+    SECTION( "Stationary camera reuses the advanced frame" ) {
+        const auto *cells = frame.cells.data();
+        CHECK( fp3d_snapshot::ensure_legacy_landscape( frame ) );
+        CHECK( frame.landscape.size() == count );
+        CHECK( frame.cells.data() == cells );
+        CHECK_FALSE( fp3d_snapshot::ensure_legacy_landscape( frame ) );
+        frame = fp3d_snapshot::capture_camera_reusing( you, here, &frame, 0, 0, false );
+        CHECK( frame.landscape.size() == count );
+    }
+    SECTION( "Moving with an invalidated native visibility cache" ) {
+        you.setpos( here, you.pos_bub( here ) + tripoint_rel_ms::east );
+        here.invalidate_visibility_cache();
+        frame = fp3d_snapshot::capture_camera_reusing( you, here, &frame, 0, 0, false );
+        CHECK( frame.origin == you.pos_abs() );
+        CHECK_FALSE( frame.landscape.empty() );
+    }
+    SECTION( "The only exterior on the upper storey is open air" ) {
+        const auto upstairs = you.pos_bub( here ) + tripoint_rel_ms::above;
+        REQUIRE( here.ter_set( upstairs, ter_str_id( "t_floor" ) ) );
+        you.setpos( here, upstairs );
+        fp3d_snapshot::prepare_view( you, here );
+        REQUIRE_FALSE( here.is_outside( upstairs ) );
+        frame = fp3d_snapshot::capture_camera_reusing( you, here, &frame, 0, 0, false );
+        CHECK( frame.sky.visible );
+        CHECK_FALSE( frame.landscape.empty() );
+    }
+    SECTION( "Night lighting does not remove the 3D terrain" ) {
+        calendar::turn = calendar::turn_zero;
+        on_out_of_scope day( []() { set_time_to_day(); } );
+        fp3d_snapshot::prepare_view( you, here );
+        frame = fp3d_snapshot::capture_camera_reusing( you, here, &frame, 0, 0, false );
+        REQUIRE( frame.sky.daylight < .25f );
+        CHECK( frame.landscape.size() == count );
+    }
+    SECTION( "No terrain is restored for a blind player or underground" ) {
+        frame.player_blind = true;
+        CHECK_FALSE( fp3d_snapshot::ensure_legacy_landscape( frame ) );
+        frame.player_blind = false;
+        frame.origin.z() = -1;
+        CHECK_FALSE( fp3d_snapshot::ensure_legacy_landscape( frame ) );
+        CHECK( frame.landscape.empty() );
+    }
+}
+
 TEST_CASE( "fp3d_horizons_numeric_settings_accept_menu_values", "[fp3d][horizons]" )
 {
     const auto name = GENERATE( "FP3D_HORIZONS_DISTANCE", "FP3D_HORIZONS_QUALITY",
@@ -2917,6 +3226,104 @@ TEST_CASE( "fp3d_horizons_numeric_settings_accept_menu_values", "[fp3d][horizons
     CHECK( option.getValue() == std::to_string( selected ) );
     option.setValue( distance ? "1536" : "4" );
     CHECK( option.getValue() == option.getDefaultValue() );
+}
+
+TEST_CASE( "fp3d_horizons_stationary_publication_and_teleport", "[fp3d][horizons]" )
+{
+    prepare_scene();
+    fp3d_horizons::manager manager;
+    // Keep exactly one region in range, including on the negative side.
+    constexpr int side = SEEX * 8;
+    const auto update = [&]( int x, float yaw ) {
+        return manager.update( tripoint_abs_ms( x, 0, 0 ), std::nullopt, side / 2, side / 2,
+                               yaw, 1.6f, 960, 1, 2, 3, true, true, false );
+    };
+    for( int x : { 0, -side * 2 } ) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds( 5 );
+        while( manager.visible().empty() && std::chrono::steady_clock::now() < deadline ) {
+            update( x, 0.f );
+            std::this_thread::yield();
+        }
+        REQUIRE( manager.visible().size() == 1 );
+        const auto &region = *manager.visible().front().data;
+        CHECK( region.position == tripoint_abs_ms( x, 0, 0 ) );
+        CHECK( region.bytes >= sizeof( region ) );
+        std::vector<std::string> ids;
+        std::vector<size_t> expected;
+        for( size_t i = 0; i < region.patches.size(); ++i ) {
+            const auto &part = region.patches[i];
+            const size_t before = ids.size();
+            for( const auto *id : { &part.material, &part.roof } ) {
+                if( !id->empty() && std::find( ids.begin(), ids.end(), *id ) == ids.end() ) {
+                    ids.push_back( *id );
+                }
+            }
+            if( ids.size() != before ) {
+                expected.push_back( i );
+            }
+        }
+        CHECK( region.material_patches == expected );
+        CHECK_FALSE( update( x, 90.f ) );
+        REQUIRE( manager.visible().size() == 1 );
+        CHECK( manager.visible().front().data.get() == &region );
+        if( x == 0 ) {
+            CHECK( update( -side * 2, 90.f ) );
+            CHECK( manager.visible().empty() );
+        }
+    }
+    manager.clear();
+    CHECK( manager.visible().empty() );
+}
+
+TEST_CASE( "fp3d_horizons_ring_search_matches_row_order", "[fp3d][horizons]" )
+{
+    constexpr int side = 96;
+    for( int distance : { 256, 1024, 4096 } ) {
+        for( int start : { 0, 1, 4, 16, 48 } ) {
+            for( float east : { -192.f, -96.125f, 0.f, 47.f, 95.875f } ) {
+                const float south = -east;
+                const auto cell = []( float pos ) {
+                    return static_cast<int>( std::floor( pos / side ) );
+                };
+                const int left = cell( east - distance );
+                const int top = cell( south - distance );
+                const int right = cell( std::ceil( east ) + distance );
+                const int bottom = cell( std::ceil( south ) + distance );
+                int visits = 0;
+                const auto score = [&]( int x, int y ) -> std::optional<float> {
+                    ++visits;
+                    const float dx = ( x + .5f ) * side - east;
+                    const float dy = ( y + .5f ) * side - south;
+                    const float d = std::hypot( std::max( 0.f, std::abs( dx ) - side * .5f ),
+                                                std::max( 0.f, std::abs( dy ) - side * .5f ) );
+                    if( d > distance || d < start * side ) {
+                        return std::nullopt;
+                    }
+                    return d - .2f * dy;
+                };
+                std::optional<std::pair<int, int>> expected;
+                float best = 0;
+                for( int y = top; y <= bottom; ++y ) {
+                    for( int x = left; x <= right; ++x ) {
+                        const auto value = score( x, y );
+                        if( value && ( !expected || *value < best ) ) {
+                            best = *value;
+                            expected.emplace( x, y );
+                        }
+                    }
+                }
+                const int full = visits;
+                visits = 0;
+                const auto actual = fp3d_horizons::closest_request( cell( east ), cell( south ), side,
+                                    left, top, right, bottom, score );
+                CHECK( actual == expected );
+                CHECK( visits <= full );
+                if( start == 0 ) {
+                    CHECK( visits <= 9 );
+                }
+            }
+        }
+    }
 }
 
 TEST_CASE( "fp3d_horizons_lod_replaces_overlapping_footprints_together", "[fp3d][horizons]" )
@@ -3830,6 +4237,7 @@ TEST_CASE( "fp3d_camera_geometry_reuse_tracks_live_map_changes", "[fp3d][camera_
     previous.render_generation = 100;
     fp3d_snapshot::reuse_geometry( previous, nullptr );
     unsigned generation = 101;
+    const auto *initial_cells = previous.cells.data();
     const auto changed = [&]() {
         auto scene = fp3d_snapshot::capture_camera_reusing( you, here, &previous, 1, 0, false );
         scene.render_generation = generation++;
@@ -3852,6 +4260,7 @@ TEST_CASE( "fp3d_camera_geometry_reuse_tracks_live_map_changes", "[fp3d][camera_
     here.delete_field( p, fd_blood );
     changed();
     CHECK( find_cell( previous, here.get_abs( p ) )->ground_fields.empty() );
+    CHECK( previous.cells.data() == initial_cells );
     here.furn_set( p, furn_str_id( "f_null" ) );
     here.ter_set( p, ter_str_id( "t_open_air" ) );
     changed();
@@ -4358,6 +4767,52 @@ TEST_CASE( "fp3d_skylight_is_a_translucent_ceiling_not_an_opaque_roof", "[fp3d][
     CHECK( room->ceiling_present );
     CHECK_FALSE( room->glass_ceiling );
 }
+
+TEST_CASE( "Iris skylight reaches open underground shafts but stops at solid roofs",
+           "[fp3d][iris_open_underground]" )
+{
+    prepare_scene();
+    map &here = get_map();
+    const auto surface = get_avatar().pos_bub( here );
+    const auto open = surface + tripoint_rel_ms( 0, 0, -1 );
+    const auto sealed = surface + tripoint_rel_ms( 5, 0, -1 );
+    const auto deep = surface + tripoint_rel_ms( 0, 0, -2 );
+    REQUIRE( here.ter_set( surface, ter_str_id( "t_open_air" ) ) );
+    REQUIRE( here.ter_set( open, ter_str_id( "t_open_air" ) ) );
+    REQUIRE( here.ter_set( deep, ter_str_id( "t_floor" ) ) );
+    REQUIRE( here.ter_set( sealed, ter_str_id( "t_floor" ) ) );
+    REQUIRE( here.ter_set( sealed + tripoint_rel_ms::above, ter_str_id( "t_flat_roof" ) ) );
+    refresh_vision( here, surface.z() );
+    fp3d_snapshot::scene_snapshot scene;
+    for( const auto &p : { surface, open, deep, sealed } ) {
+        scene.cells.emplace_back().position = here.get_abs( p );
+    }
+    fp3d_iris::sky_sampling_cache cache;
+    const auto check = [&]( bool expect_open ) {
+        cache.begin_frame( here );
+        const auto plain = fp3d_iris::capture_sky_exposure( scene, here );
+        const auto cached = fp3d_iris::capture_sky_exposure( scene, here, {}, &cache );
+        const auto exposure = []( const auto &seeds, const auto &p ) {
+            const auto it = std::find_if( seeds.begin(), seeds.end(), [&]( const auto &seed ) {
+                return seed.position == p;
+            } );
+            return it == seeds.end() ? 0 : it->level;
+        };
+        for( const auto &p : { open, deep, sealed } ) {
+            const auto abs = here.get_abs( p );
+            const int wanted = p != sealed && expect_open ? fp3d_iris::max_block_light : 0;
+            CHECK( exposure( plain, abs ) == wanted );
+            CHECK( exposure( cached, abs ) == wanted );
+        }
+        const auto levels = fp3d_iris::propagate_scene_lights( scene, 15.f, {}, cached );
+        CHECK( fp3d_iris::light_level_at( levels.sky, here.get_abs( sealed ) ) == 0 );
+    };
+    check( true );
+    REQUIRE( here.ter_set( surface, ter_str_id( "t_flat_roof" ) ) );
+    refresh_vision( here, surface.z() );
+    check( false );
+}
+
 
 TEST_CASE( "fp3d_iris_capture_sky_from_native_map_caches", "[fp3d][iris_sky_capture]" )
 {
@@ -5885,9 +6340,11 @@ TEST_CASE( "fp3d_pointer_room_switch_restores_roofs_and_preserves_storeys",
     CHECK( find_cell( first, here.get_abs( high_facade ) ) );
     CHECK( find_cell( first, a )->furniture.has_value() );
     const auto anchor = first.pointer_room->anchor;
+    const auto *topology = first.pointer_room->topology.data();
     auto cached = take( &first, a + tripoint_rel_ms::south );
     REQUIRE( cached.pointer_room );
     CHECK( cached.pointer_room->anchor == anchor );
+    CHECK( cached.pointer_room->topology.data() == topology );
     auto second = take( &cached, b );
     CHECK( find_cell( second, roof_a ) );
     CHECK_FALSE( find_cell( second, roof_b ) );
@@ -5951,6 +6408,12 @@ TEST_CASE( "fp3d_overhead_moving_capture_cost_and_entity_visibility",
     auto &you = get_avatar();
     auto &here = get_map();
     const auto start = you.pos_bub( here );
+    // clear_map() defaults to z <= 0. This camera captures ten levels above
+    // ground as well, including items or fields left there by earlier cases.
+    for( int z = 1; z <= OVERMAP_HEIGHT; ++z ) {
+        clear_items( z );
+        clear_fields( z );
+    }
     // Broad daylight view with sparse contents, matching ordinary road movement.
     here.add_item_or_charges( start + tripoint_rel_ms( 3, 0, 0 ), item( itype_id( "rock" ) ) );
     fp3d_snapshot::scene_snapshot previous;

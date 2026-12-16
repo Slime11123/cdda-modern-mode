@@ -10,6 +10,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <numeric>
 #include <optional>
 #include <string>
 #include <utility>
@@ -29,6 +30,7 @@
 #include "craft_command.h"
 #include "crafting_gui.h"
 #include "creature.h"
+#include "creature_tracker.h"
 #include "debug.h"
 #include "dialogue.h"
 #include "effect_on_condition.h"
@@ -36,6 +38,7 @@
 #include "enums.h"
 #include "faction.h"
 #include "flag.h"
+#include "fp3d_ui_language.h"
 #include "game.h"
 #include "game_constants.h"
 #include "game_inventory.h"
@@ -63,7 +66,11 @@
 #include "point.h"
 #include "proficiency.h"
 #include "recipe.h"
+#include "realtime_npc_work.h"
+#include "realtime_craft_choices.h"
+#include "realtime_craft_output.h"
 #include "recipe_dictionary.h"
+#include "realtime_item_work.h"
 #include "requirements.h"
 #include "ret_val.h"
 #include "rng.h"
@@ -728,6 +735,16 @@ void Character::make_craft_with_command( const recipe_id &id_to_make, int batch_
         return;
     }
 
+    if( realtime::craft_choices::current( *this ) ) {
+        // A prompt or a stale selection abandons this draft without replacing
+        // the previous successful command used for repeat crafting.
+        craft_command draft( &recipe_to_make, batch_size, is_long, this, loc );
+        draft.execute();
+        if( activity.id() == ACT_CRAFT ) {
+            *last_craft = std::move( draft );
+        }
+        return;
+    }
     *last_craft = craft_command( &recipe_to_make, batch_size, is_long, this, loc );
     last_craft->execute();
 }
@@ -744,6 +761,14 @@ static std::optional<item_location> wield_craft( Character &p, item &craft )
         return weapon;
     }
     return std::nullopt;
+}
+
+static bool automatic_disassembly( const Character &who )
+{
+    return who.activity.id() == ACT_DISASSEMBLE && who.is_avatar() &&
+           get_creature_tracker().continuous_projection() &&
+           ( who.activity.get_str_value( 1 ) == "ACT_MULTIPLE_DIS" ||
+             who.activity.get_str_value( 1 ) == "realtime_peer_disassembly" );
 }
 
 static item_location set_item_inventory( Character &p, item &newit )
@@ -944,6 +969,20 @@ void Character::start_craft( craft_command &command, const std::optional<tripoin
         return;
     }
 
+    const bool realtime = get_creature_tracker().continuous_projection();
+    std::optional<tripoint_bub_ms> destination = loc;
+    if( realtime ) {
+        map &here = get_map();
+        destination = loc.value_or( pos_bub( here ) );
+        if( !here.inbounds( *destination ) || destination->z() != posz() ||
+            square_dist( *destination, pos_bub( here ) ) > 1 ||
+            !here.can_put_items( *destination ) || here.dangerous_field_at( *destination ) ||
+            here.has_flag( ter_furn_flag::TFLAG_DESTROY_ITEM, *destination ) ) {
+            add_msg_if_player( m_info, _( "There is no suitable place to set down this craft." ) );
+            return;
+        }
+    }
+
     item craft = command.create_in_progress_craft();
     if( craft.is_null() ) {
         return;
@@ -958,7 +997,18 @@ void Character::start_craft( craft_command &command, const std::optional<tripoin
         calc_encumbrance();
     }
 
-    item_location craft_in_world = place_craft_or_disassembly( *this, craft, loc );
+    item_location craft_in_world = realtime ? set_item_map_or_vehicle( *this, *destination, craft ) :
+                                   place_craft_or_disassembly( *this, craft, destination );
+
+    if( realtime && !craft_in_world ) {
+        // Keep the already consumed components in their in-progress item even
+        // when ordinary placement rejects the available storage capacity.
+        map &here = get_map();
+        item &placed = here.add_item( *destination, craft );
+        if( !placed.is_null() ) {
+            craft_in_world = item_location( map_cursor( *destination ), &placed );
+        }
+    }
 
     if( !craft_in_world ) {
         return;
@@ -968,7 +1018,11 @@ void Character::start_craft( craft_command &command, const std::optional<tripoin
         assign_activity( craft_activity_actor( craft_in_world, command.is_long() ) );
     } else {
         // set flag to craft
-        craft_in_world.get_item()->set_var( "crafter", name );
+        if( realtime ) {
+            realtime::assign_npc_craft( *craft_in_world, *this );
+        } else {
+            craft_in_world.get_item()->set_var( "crafter", name );
+        }
         assign_activity( ACT_MULTIPLE_CRAFT );
     }
 
@@ -1510,11 +1564,12 @@ static void spawn_items( Character &guy, std::vector<item> &results,
     }
 }
 
-void Character::complete_craft( item &craft, const std::optional<tripoint_bub_ms> &loc )
+static bool finish_craft_impl( Character &who, item &craft,
+                               const std::optional<tripoint_bub_ms> &loc, item_location *project )
 {
     if( !craft.is_craft() ) {
         debugmsg( "complete_craft() called on non-craft '%s.'  Aborting.", craft.tname() );
-        return;
+        return false;
     }
 
     const recipe &making = craft.get_making();
@@ -1523,31 +1578,76 @@ void Character::complete_craft( item &craft, const std::optional<tripoint_bub_ms
     const double relative_rot = craft.get_relative_rot();
     const bool should_heat = making.hot_result();
     std::vector<item> newits;
-
+    std::vector<item> bps;
+    const auto roll = project ? realtime::load_craft_output( **project, newits, bps ) :
+                      realtime::craft_roll::unrolled;
+    if( roll == realtime::craft_roll::invalid ) {
+        who.add_msg_if_player( m_bad, "%s", fp3d_ui::text(
+                                   "Could not load the saved craft results. The finished project was kept.",
+                                   "无法读取已保存的制作产物。已保留完成的制作项目。" ) );
+        return false;
+    }
+    if( roll == realtime::craft_roll::unrolled ) {
+        if( !making.is_practice() && !making.result().is_null() ) {
+            newits = making.create_results( batch_size, &used );
+        }
+        if( project && making.has_byproducts() ) {
+            bps = making.create_byproducts( batch_size );
+        }
+    }
+    const bool has_result = !newits.empty();
+    const bool allow_wield = newits.size() == 1;
+    if( project ) {
+        std::vector<const item *> liquids;
+        const auto liquid = []( const item &it ) { return it.made_of( phase_id::LIQUID ); };
+        for( auto *batch : { &newits, &bps } ) {
+            for( item &it : *batch ) {
+                if( liquid( it ) ) {
+                    set_temp_rot( it, relative_rot, should_heat );
+                    it.set_owner( who.get_faction()->id );
+                    liquids.push_back( &it );
+                }
+            }
+        }
+        const bool tank = who.activity.name.rfind( realtime::craft_tank_prefix, 0 ) == 0;
+        if( !realtime::store_craft_liquids( who, liquids, tank ? who.activity.name : std::string() ) ) {
+            if( roll == realtime::craft_roll::unrolled ) {
+                realtime::remember_craft_output( **project, newits, bps );
+            }
+            who.add_msg_if_player( m_info, "%s", tank ? fp3d_ui::text(
+                                       "Tank unavailable or not enough space. Nothing was transferred.",
+                                       "储罐不可用或容量不足，本批次尚未转移。" ) : fp3d_ui::text(
+                                       "Not enough liquid storage. Bring an open container or select a vehicle tank from the finished craft's menu.",
+                                       "液体容器容量不足。备好未密封的容器，或右键已完工的半成品选择车辆储罐。" ) );
+            return false;
+        }
+        // The delivered liquids must not enter the native blocking picker.
+        for( auto *batch : { &newits, &bps } ) {
+            batch->erase( std::remove_if( batch->begin(), batch->end(), liquid ), batch->end() );
+        }
+        project->remove_item();
+        who.cancel_activity();
+    }
     if( making.is_practice() ) {
         add_msg( _( "You finish practicing %s." ), making.result_name() );
-        // practice recipes don't produce a result item
-    } else if( !making.result().is_null() ) {
-        newits = making.create_results( batch_size, &used );
-        // only wield crafted items if there's only one
-        bool allow_wield = newits.size() == 1;
-        spawn_items( *this, newits, loc, relative_rot, should_heat, allow_wield );
+    } else {
+        spawn_items( who, newits, loc, relative_rot, should_heat, allow_wield );
     }
 
     // messages, learning of recipe
-    if( !making.is_practice() && ( !newits.empty() || !making.result_eocs.empty() ) ) {
+    if( !making.is_practice() && ( has_result || !making.result_eocs.empty() ) ) {
         // TODO: reconsider recipe memorization
-        if( knows_recipe( &making ) ) {
-            if( is_avatar() ) {
+        if( who.knows_recipe( &making ) ) {
+            if( who.is_avatar() ) {
                 add_msg( _( "You craft %s from memory." ), making.result_name() );
             } else {
-                add_msg( _( "%1s crafts %2s from memory." ), get_name(), making.result_name() );
+                add_msg( _( "%1s crafts %2s from memory." ), who.get_name(), making.result_name() );
             }
         } else {
-            if( is_avatar() ) {
+            if( who.is_avatar() ) {
                 add_msg( _( "You craft %s using a reference." ), making.result_name() );
             } else {
-                add_msg( _( "%1s crafts %2s using a reference." ), get_name(), making.result_name() );
+                add_msg( _( "%1s crafts %2s using a reference." ), who.get_name(), making.result_name() );
             }
             // If we made it, but we don't know it, we're using a book, device or NPC
             // as a reference and have a chance to learn it.
@@ -1559,32 +1659,34 @@ void Character::complete_craft( item &craft, const std::optional<tripoint_bub_ms
             int difficulty = making.difficulty;
             ///\EFFECT_INT increases chance to learn recipe when crafting from a book
             const double learning_speed =
-                std::max( get_skill_level( making.skill_used ), 1.0f ) *
-                std::max( get_int(), 1 );
+                std::max( who.get_skill_level( making.skill_used ), 1.0f ) *
+                std::max( who.get_int(), 1 );
             const double time_to_learn = 1000 * 8 * std::pow( difficulty, 4 ) / learning_speed;
-            if( x_in_y( making.time_to_craft_moves( *this ), time_to_learn ) ) {
-                learn_recipe( &making );
-                if( is_avatar() ) {
+            if( x_in_y( making.time_to_craft_moves( who ), time_to_learn ) ) {
+                who.learn_recipe( &making );
+                if( who.is_avatar() ) {
                     add_msg( m_good, _( "You memorized the recipe for %s!" ),
                              making.result_name() );
                 } else {
-                    add_msg_if_player_sees( pos_bub(), m_good, _( "%1s memorized the recipe for %2s!" ),
-                                            get_name(), making.result_name() );
+                    add_msg_if_player_sees( who.pos_bub(), m_good, _( "%1s memorized the recipe for %2s!" ),
+                                            who.get_name(), making.result_name() );
                 }
             }
         }
     }
 
     if( making.has_byproducts() ) {
-        std::vector<item> bps = making.create_byproducts( batch_size );
-        spawn_items( *this, bps, loc, relative_rot, should_heat );
+        if( !project ) {
+            bps = making.create_byproducts( batch_size );
+        }
+        spawn_items( who, bps, loc, relative_rot, should_heat );
     }
 
-    recoil = MAX_RECOIL;
+    who.recoil = MAX_RECOIL;
 
-    inv->restack( *this );
+    who.inv->restack( who );
     for( const effect_on_condition_id &eoc : making.result_eocs ) {
-        dialogue d( get_talker_for( *this ), nullptr );
+        dialogue d( get_talker_for( who ), nullptr );
         if( eoc->type == eoc_type::ACTIVATION ) {
             for( int i = 0; i < batch_size; i++ ) {
                 eoc->activate( d );
@@ -1593,6 +1695,18 @@ void Character::complete_craft( item &craft, const std::optional<tripoint_bub_ms
             debugmsg( "Must use an activation eoc for a recipe.  If you don't want the effect_on_condition to happen on its own, remove the recurrence min and max.  Otherwise, create a non-recurring effect_on_condition for this recipe with its condition and effects, then have a recurring one queue it." );
         }
     }
+    return true;
+}
+
+void Character::complete_craft( item &craft, const std::optional<tripoint_bub_ms> &loc )
+{
+    finish_craft_impl( *this, craft, loc, nullptr );
+}
+
+bool realtime::finish_craft( Character &who, item &copy, const std::optional<tripoint_bub_ms> &site,
+                             item_location project )
+{
+    return project && finish_craft_impl( who, copy, site, &project );
 }
 
 bool Character::can_continue_craft( item &craft )
@@ -1608,12 +1722,20 @@ bool Character::can_continue_craft( item &craft )
 bool Character::can_continue_craft( item &craft, const requirement_data &continue_reqs )
 {
     const recipe &rec = craft.get_making();
+    const bool realtime = get_creature_tracker().continuous_projection();
     if( !rec.character_has_required_proficiencies( *this ) ) {
+        return false;
+    }
+    if( realtime && !rec.supports_realtime_crafting() ) {
         return false;
     }
 
     // Avoid building an inventory from the map if we don't have to, as it is expensive
     if( !continue_reqs.is_empty() ) {
+        if( realtime ) {
+            add_msg_if_player( m_info, _( "Crafting stopped because the in-progress item needs replacement components." ) );
+            return false;
+        }
 
         auto std_filter = [&rec]( const item & it ) {
             return rec.get_component_filter()( it ) && ( it.is_container_empty() ||
@@ -1721,7 +1843,9 @@ bool Character::can_continue_craft( item &craft, const requirement_data &continu
                 std::vector<std::vector<item_comp>>() );
 
         if( !tool_continue_reqs.can_make_with_inventory( crafting_inventory(), return_true<item> ) ) {
-            if( is_avatar() ) {
+            if( realtime ) {
+                add_msg_if_player( m_info, _( "You don't have the necessary tools to continue crafting!" ) );
+            } else if( is_avatar() ) {
                 std::string buffer = _( "You don't have the necessary tools to continue crafting!" );
                 buffer += "\n";
                 buffer += tool_continue_reqs.list_missing();
@@ -1742,7 +1866,8 @@ bool Character::can_continue_craft( item &craft, const requirement_data &continu
             map_inv, true, true, false, []( int charges ) {
                 return charges / 20;
             } );
-            if( selection.use_from == usage_from::cancel ) {
+            if( selection.use_from == usage_from::cancel ||
+                ( realtime && selection.comp.type.is_null() ) ) {
                 return false;
             }
             new_tool_selections.push_back( selection );
@@ -1759,6 +1884,11 @@ const requirement_data *Character::select_requirements(
     const read_only_visitable &inv,
     const std::function<bool( const item & )> &filter ) const
 {
+    auto *plan = realtime::craft_choices::current( *this );
+    if( is_avatar() && get_creature_tracker().continuous_projection() &&
+        ( !plan || alternatives.empty() ) ) {
+        return alternatives.size() == 1 ? alternatives.front() : nullptr;
+    }
     cata_assert( !alternatives.empty() );
     if( alternatives.size() == 1 || !is_avatar() ) {
         return alternatives.front();
@@ -1778,7 +1908,15 @@ const requirement_data *Character::select_requirements(
     menu.allow_cancel = true;
     menu.desc_enabled = true;
     menu.title = _( "Use which selection of components?" );
-    menu.query();
+    if( plan ) {
+        realtime::craft_choices::options rows;
+        for( const auto *group : alternatives ) {
+            rows.emplace_back( group, usage_from::none, "", 0 );
+        }
+        menu.ret = plan->choose( menu, std::move( rows ) );
+    } else {
+        menu.query();
+    }
 
     if( menu.ret < 0 || static_cast<size_t>( menu.ret ) >= alternatives.size() ) {
         return nullptr;
@@ -1892,6 +2030,7 @@ comp_selection<item_comp> Character::select_item_component( const std::vector<it
         }
     }
 
+    auto *plan = realtime::craft_choices::current( *this );
     /* select 1 component to use */
     if( player_has.size() + map_has.size() + mixed.size() == 1 ) { // Only 1 choice
         if( player_has.size() == 1 ) {
@@ -1904,6 +2043,9 @@ comp_selection<item_comp> Character::select_item_component( const std::vector<it
             selected.use_from = usage_from::both;
             selected.comp = mixed[0].first;
         }
+    } else if( is_avatar() && get_creature_tracker().continuous_projection() &&
+               ( !plan || ( player_has.empty() && map_has.empty() && mixed.empty() ) ) ) {
+        selected.use_from = usage_from::cancel;
     } else if( !npc_query && is_npc() ) {
         if( !player_has.empty() ) {
             selected.use_from = usage_from::player;
@@ -2027,7 +2169,20 @@ comp_selection<item_comp> Character::select_item_component( const std::vector<it
 
         // Get the selection via a menu popup
         cmenu.title = _( "Use which component?" );
-        cmenu.query();
+        if( plan ) {
+            realtime::craft_choices::options rows;
+            const auto append = [&]( const auto &items, usage_from source ) {
+                for( const auto &entry : items ) {
+                    rows.emplace_back( nullptr, source, entry.first.type.str(), entry.first.count );
+                }
+            };
+            append( map_has, usage_from::map );
+            append( player_has, usage_from::player );
+            append( mixed, usage_from::both );
+            cmenu.ret = plan->choose( cmenu, std::move( rows ) );
+        } else {
+            cmenu.query();
+        }
 
         if( cmenu.ret < 0 ||
             static_cast<size_t>( cmenu.ret ) >= map_has.size() + player_has.size() + mixed.size() ) {
@@ -2264,7 +2419,16 @@ Character::select_tool_component( const std::vector<tool_comp> &tools, int batch
         return selected;    // Default to using a tool that doesn't require charges
     }
 
-    if( ( both_has.size() + player_has.size() + map_has.size() == 1 ) || ( !npc_query && is_npc() ) ) {
+    const bool automatic = automatic_disassembly( *this );
+    const size_t choices = both_has.size() + player_has.size() + map_has.size();
+    auto *plan = realtime::craft_choices::current( *this );
+    if( is_avatar() && get_creature_tracker().continuous_projection() &&
+        ( choices == 0 || ( !plan && !automatic && choices > 1 ) ) ) {
+        selected.use_from = usage_from::cancel;
+        return selected;
+    }
+
+    if( automatic || choices == 1 || ( !npc_query && is_npc() ) ) {
         if( !both_has.empty() ) {
             selected.use_from = usage_from::both;
             selected.comp = both_has[0];
@@ -2323,7 +2487,20 @@ Character::select_tool_component( const std::vector<tool_comp> &tools, int batch
 
         // Get selection via a popup menu
         tmenu.title = _( "Use which tool?" );
-        tmenu.query();
+        if( plan ) {
+            realtime::craft_choices::options rows;
+            const auto append = [&]( const auto &items, usage_from source ) {
+                for( const auto &entry : items ) {
+                    rows.emplace_back( nullptr, source, entry.type.str(), entry.count );
+                }
+            };
+            append( map_has, usage_from::map );
+            append( player_has, usage_from::player );
+            append( both_has, usage_from::both );
+            tmenu.ret = plan->choose( tmenu, std::move( rows ) );
+        } else {
+            tmenu.query();
+        }
 
         if( tmenu.ret < 0 || static_cast<size_t>( tmenu.ret ) >= map_has.size()
             + player_has.size() + both_has.size() ) {
@@ -2359,7 +2536,8 @@ bool Character::craft_consume_tools( item &craft, int multiplier, bool start_cra
         return true;
     }
 
-    const auto calc_charges = [&craft, &start_craft, &multiplier]( int charges ) {
+    const bool realtime = get_creature_tracker().continuous_projection();
+    const auto calc_charges = [&craft, &start_craft, &multiplier, realtime]( int charges ) {
         int ret = charges;
 
         if( ret <= 0 ) {
@@ -2368,6 +2546,12 @@ bool Character::craft_consume_tools( item &craft, int multiplier, bool start_cra
 
         // Account for batch size
         ret *= craft.get_making_batch_size();
+
+        if( realtime ) {
+            // The initial payment already includes the remainder. Grouping
+            // several 5% boundaries must not collect any of it a second time.
+            return ( ret / 20 ) * multiplier + ( start_craft ? ret % 20 : 0 );
+        }
 
         // In case more than 5% progress was accomplished in one turn
         ret *= multiplier;
@@ -2392,7 +2576,9 @@ bool Character::craft_consume_tools( item &craft, int multiplier, bool start_cra
     for( const comp_selection<tool_comp> &tool_sel : cached_tool_selections ) {
         itype_id type = tool_sel.comp.type;
         if( tool_sel.comp.count > 0 ) {
-            const int count = calc_charges( tool_sel.comp.count );
+            // consume_tools multiplies by the substitute tool's charge factor.
+            const int count = calc_charges( tool_sel.comp.count ) *
+                              ( realtime ? type->charge_factor() : 1 );
             switch( tool_sel.use_from ) {
                 case usage_from::player:
                     if( !has_charges( type, count ) ) {
@@ -2589,16 +2775,120 @@ ret_val<void> Character::can_disassemble( const item &obj, const read_only_visit
     return ret_val<void>::make_success();
 }
 
+int realtime::disassembly_step( const item &stack )
+{
+    if( !stack.count_by_charges() || stack.charges <= 1 || stack.components.empty() ) {
+        return 1;
+    }
+    // Every share must contain an integral amount of every original material.
+    // Never duplicate a nested history or the contents of a charged component.
+    int shares = stack.charges;
+    for( const auto &group : stack.components ) {
+        const auto &parts = group.second;
+        if( parts.empty() || parts.size() > static_cast<size_t>( std::numeric_limits<int>::max() ) ) {
+            return stack.charges;
+        }
+        int amount = static_cast<int>( parts.size() );
+        if( group.first->count_by_charges() ) {
+            const item &part = parts.front();
+            if( parts.size() != 1 || part.charges <= 0 || !part.components.empty() || !part.empty() ) {
+                return stack.charges;
+            }
+            amount = part.charges;
+        }
+        shares = std::gcd( shares, amount );
+    }
+    return stack.charges / shares;
+}
+
+static void divide_disassembly_components( item &portion, item_components &remaining, int original )
+{
+    // Both lists are private until the map or vehicle accepts the partial.
+    for( auto &group : portion.components ) {
+        auto &parts = group.second;
+        if( group.first->count_by_charges() ) {
+            item &taken = parts.front();
+            item rest( taken );
+            taken.charges = static_cast<int>( static_cast<int64_t>( taken.charges ) * portion.charges /
+                                             original );
+            taken.realtime_item_id = 0;
+            rest.charges -= taken.charges;
+            remaining.add( rest );
+        } else {
+            const size_t kept = static_cast<int64_t>( parts.size() ) * portion.charges / original;
+            for( size_t i = kept; i < parts.size(); ++i ) {
+                remaining.add( parts[i] );
+            }
+            parts.resize( kept );
+        }
+    }
+}
+
 item_location Character::create_in_progress_disassembly( item_location target )
 {
+    const bool zone = automatic_disassembly( *this );
+    const bool carried = zone && activity.get_str_value( 1 ) == "realtime_peer_disassembly" &&
+                         target && target.held_by( *this ) && target->typeId() != itype_disassembly;
+    const bool cargo = zone && activity.get_str_value( 1 ) == "realtime_peer_disassembly" &&
+                       !activity.get_str_value( 2 ).empty();
+    if( zone && ( !target || ( cargo ? realtime::disassembly_cargo_site( *this, target ) !=
+                              activity.get_str_value( 2 ) : !carried && target.where() != item_location::type::map ) ||
+                  target.pos_abs() != activity.placement ) ) {
+        return item_location::nowhere;
+    }
     item &orig_item = *target.get_item();
+    item_location work;
     item new_disassembly;
     if( target->typeId() == itype_disassembly ) {
+        if( zone ) {
+            return target;
+        }
         new_disassembly = item( orig_item );
     } else {
         const recipe &r = recipe_dictionary::get_uncraft( target->typeId() );
-        new_disassembly = item( &r, activity.position, orig_item );
+        std::optional<item_components> remaining;
+        if( zone && activity.get_str_value( 1 ) == "realtime_peer_disassembly" &&
+            orig_item.count_by_charges() && activity.position < orig_item.charges ) {
+            if( activity.position <= 0 || activity.position % realtime::disassembly_step( orig_item ) != 0 ) {
+                return item_location::nowhere;
+            }
+            item portion( orig_item );
+            portion.charges = activity.position;
+            portion.realtime_item_id = 0;
+            if( !portion.components.empty() ) {
+                divide_disassembly_components( portion, remaining.emplace(), orig_item.charges );
+            }
+            new_disassembly = item( &r, activity.position, portion );
+        } else {
+            new_disassembly = item( &r, activity.position, orig_item );
+        }
+        if( zone ) {
+            // Keep the partial on its source tile, and never consume the source if placement fails.
+            map &here = get_map();
+            const auto tile = target.pos_bub( here );
+            if( cargo ) {
+                const auto bay = here.veh_at( tile ).cargo();
+                if( !bay ) {
+                    return item_location::nowhere;
+                }
+                vehicle &car = bay->vehicle();
+                const auto placed = car.add_item( here, bay->part(), new_disassembly );
+                if( !placed ) {
+                    return item_location::nowhere;
+                }
+                work = item_location( vehicle_cursor( car, bay->part_index() ), & **placed );
+            } else {
+                item &placed = here.add_item( tile, std::move( new_disassembly ) );
+                if( placed.is_null() ) {
+                    return item_location::nowhere;
+                }
+                work = item_location( map_cursor( tile ), &placed );
+            }
+        }
 
+        if( remaining ) {
+            orig_item.components = std::move( *remaining );
+        }
         // Remove any batteries, ammo, contents and mods first
         remove_ammo( orig_item, *this );
         remove_radio_mod( orig_item, *this );
@@ -2616,6 +2906,10 @@ item_location Character::create_in_progress_disassembly( item_location target )
         target.remove_item();
     }
 
+    if( zone ) {
+        invalidate_crafting_inventory();
+        return work;
+    }
     item_location disassembly_in_world = place_craft_or_disassembly( *this, new_disassembly,
                                          std::nullopt );
 
@@ -2717,6 +3011,9 @@ bool Character::disassemble( item_location target, bool interactive, bool disass
         new_act.index = false;
         new_act.position = num_dis;
         new_act.values.push_back( disassemble_all );
+        if( is_avatar() && get_creature_tracker().continuous_projection() && !disassemble_all ) {
+            new_act.str_values.emplace_back( "realtime_single_disassembly" );
+        }
         assign_activity( new_act );
     } else {
         // index is used as a bool that indicates if we want recursive uncraft.
@@ -2837,6 +3134,29 @@ void Character::complete_disassemble( item_location &target, const recipe &dis )
     const requirement_data dis_requirements = dis.disassembly_requirements();
     const tripoint_bub_ms loc = target.pos_bub( here );
 
+    // Resolve charged alternatives before removing the partial. A missing tool
+    // must leave a resumable item rather than yield free components.
+    const bool zone = automatic_disassembly( *this );
+    std::vector<comp_selection<tool_comp>> selected;
+    if( zone && !dis_requirements.get_tools().empty() ) {
+        inventory nearby;
+        nearby.form_from_map( pos_bub(), PICKUP_RANGE, this );
+        invalidate_crafting_inventory();
+        for( const auto &options : dis_requirements.get_tools() ) {
+            auto tool = select_tool_component( options, 1, nearby );
+            if( tool.use_from == usage_from::cancel ) {
+                target->erase_var( "activity_var" );
+                if( !backlog.empty() && backlog.front().id().str() == "ACT_MULTIPLE_DIS" ) {
+                    backlog.pop_front();
+                }
+                activity.set_to_null();
+                add_msg_if_player( m_info, _( "You can't do that right now." ) );
+                return;
+            }
+            selected.push_back( tool );
+        }
+    }
+
     // Get the item to disassemble, and make a copy to keep its data (damage/components)
     // after the original has been removed.
     item org_item = target.get_item()->components.only_item();
@@ -2853,8 +3173,14 @@ void Character::complete_disassemble( item_location &target, const recipe &dis )
     target.remove_item();
 
     // Consume tool charges
-    for( const auto &it : dis_requirements.get_tools() ) {
-        consume_tools( it );
+    if( zone ) {
+        for( const auto &tool : selected ) {
+            consume_tools( tool, 1 );
+        }
+    } else {
+        for( const auto &it : dis_requirements.get_tools() ) {
+            consume_tools( it );
+        }
     }
 
     // add the components to the map
@@ -2980,7 +3306,9 @@ void Character::complete_disassemble( item_location &target, const recipe &dis )
             }
 
             if( act_item.made_of( phase_id::LIQUID ) ) {
-                if( is_avatar() ) {
+                if( zone ) {
+                    here.add_item_or_charges( loc, act_item );
+                } else if( is_avatar() ) {
                     liquid_handler::handle_all_liquid( act_item, PICKUP_RANGE );
                 } else {
                     liquid_handler::handle_npc_liquid( act_item, *this );
@@ -3052,7 +3380,9 @@ void remove_ammo( std::list<item> &dis_items, Character &p )
 void drop_or_handle( const item &newit, Character &p )
 {
     if( newit.made_of( phase_id::LIQUID ) ) {
-        if( p.is_avatar() ) {
+        if( automatic_disassembly( p ) ) {
+            get_map().add_item_or_charges( get_map().get_bub( p.activity.placement ), newit );
+        } else if( p.is_avatar() ) {
             liquid_handler::handle_all_liquid( newit, PICKUP_RANGE );
         } else {
             liquid_handler::handle_npc_liquid( newit, p );
@@ -3118,9 +3448,16 @@ std::vector<Character *> Character::get_crafting_group() const
 
 static bool is_anyone_crafting( const item_location &itm, const Character *you = nullptr )
 {
+    if( get_creature_tracker().continuous_projection() ) {
+        const auto &player = get_avatar();
+        if( player.activity.id() == ACT_CRAFT && !player.activity.targets.empty() &&
+            player.activity.targets.back() == itm ) {
+            return true;
+        }
+    }
     for( const npc &guy : g->all_npcs() ) {
         if( !( you && you->getID() == guy.getID() ) &&
-            guy.activity.id() == ACT_CRAFT ) {
+            guy.activity.id() == ACT_CRAFT && !guy.activity.targets.empty() ) {
             item_location target = guy.activity.targets.back();
             if( target == itm ) {
                 return true;
@@ -3130,19 +3467,50 @@ static bool is_anyone_crafting( const item_location &itm, const Character *you =
     return false;
 }
 
+void realtime::assign_npc_craft( item &project, const Character &worker )
+{
+    project.set_var( "crafter", worker.name );
+    project.set_var( "realtime_crafter_id", worker.getID().get_value() );
+}
+
+bool realtime::npc_craft_assigned( const item &project, const Character &worker )
+{
+    if( !project.has_var( "crafter" ) ) {
+        return false;
+    }
+    return project.has_var( "realtime_crafter_id" ) ?
+           project.get_var( "realtime_crafter_id", -1.0 ) == worker.getID().get_value() :
+           project.get_var( "crafter", "" ) == worker.name;
+}
+
+bool realtime::npc_craft_available( const item_location &project, const Character &worker )
+{
+    return project && project->is_craft() && npc_craft_assigned( *project, worker ) &&
+           project->get_making().supports_realtime_crafting() &&
+           realtime_transfer_reachable( project, worker ) && !is_anyone_crafting( project, &worker );
+}
+
 item_location npc::get_item_to_craft()
 {
-    // check inventory
+    const bool live = get_creature_tracker().continuous_projection();
     item_location to_craft;
-    visit_items( [ this, &to_craft ]( item * itm, item * ) {
-        if( itm->get_var( "crafter", "" ) == name ) {
-            to_craft = item_location( *this, itm );
-            if( !is_anyone_crafting( to_craft, this ) ) {
-                return VisitResponse::ABORT;
+    if( live ) {
+        for( const auto &loc : all_items_loc() ) {
+            if( realtime::npc_craft_available( loc, *this ) ) {
+                return loc;
             }
         }
-        return VisitResponse::NEXT;
-    } );
+    } else {
+        visit_items( [ this, &to_craft ]( item * itm, item * ) {
+            if( itm->get_var( "crafter", "" ) == name ) {
+                to_craft = item_location( *this, itm );
+                if( !is_anyone_crafting( to_craft, this ) ) {
+                    return VisitResponse::ABORT;
+                }
+            }
+            return VisitResponse::NEXT;
+        } );
+    }
     if( to_craft ) {
         return to_craft;
     }
@@ -3154,7 +3522,12 @@ item_location npc::get_item_to_craft()
             continue;
         }
         for( item &itm : here.i_at( adj ) ) {
-            if( itm.get_var( "crafter", "" ) == name ) {
+            if( live ) {
+                const item_location candidate( map_cursor( adj ), &itm );
+                if( realtime::npc_craft_available( candidate, *this ) ) {
+                    return candidate;
+                }
+            } else if( itm.get_var( "crafter", "" ) == name ) {
                 to_craft = item_location( map_cursor( adj ), &itm );
                 if( !is_anyone_crafting( to_craft, this ) ) {
                     return to_craft;
@@ -3163,7 +3536,12 @@ item_location npc::get_item_to_craft()
         }
         if( const std::optional<vpart_reference> vp = here.veh_at( adj ).cargo() ) {
             for( item &itm : vp->items() ) {
-                if( itm.get_var( "crafter", "" ) == name ) {
+                if( live ) {
+                    const item_location candidate( vehicle_cursor( vp->vehicle(), vp->part_index() ), &itm );
+                    if( realtime::npc_craft_available( candidate, *this ) ) {
+                        return candidate;
+                    }
+                } else if( itm.get_var( "crafter", "" ) == name ) {
                     to_craft = item_location( vehicle_cursor( vp->vehicle(), vp->part_index() ), &itm );
                     if( !is_anyone_crafting( to_craft, this ) ) {
                         return to_craft;
@@ -3215,6 +3593,13 @@ void npc::do_npc_craft( const std::optional<tripoint_bub_ms> &loc, const recipe_
         }
     }
 
+    if( get_creature_tracker().continuous_projection() ) {
+        craft_item_list.erase( std::remove_if( craft_item_list.begin(), craft_item_list.end(),
+        [this]( const item_location &project ) {
+            return !realtime_transfer_reachable( project, *this ) ||
+                   !project->get_making().supports_realtime_crafting();
+        } ), craft_item_list.end() );
+    }
     if( craft_item_list.empty() ) {
         craft( loc, goto_recipe );
     } else {
@@ -3240,18 +3625,26 @@ void npc::do_npc_craft( const std::optional<tripoint_bub_ms> &loc, const recipe_
                 for( item_location &itm : craft_item_list ) {
                     // set flag to craft
                     std::string entry;
-                    bool enable = itm->get_var( "crafter", "" ) == name;
-                    if( selected == 1 ) {
-                        itm->set_var( "crafter", name );
-                        enable = true;
-                    } else if( selected == index ) {
-                        if( enable ) {
-                            itm->erase_var( "crafter" );
-                            enable = false;
+                    const bool live = get_creature_tracker().continuous_projection();
+                    if( live && ( !itm || !itm->is_craft() || !realtime_transfer_reachable( itm, *this ) ||
+                                  is_anyone_crafting( itm, this ) ) ) {
+                        return;
+                    }
+                    bool enable = live ? realtime::npc_craft_assigned( *itm, *this ) :
+                                  itm->get_var( "crafter", "" ) == name;
+                    if( selected == index && enable ) {
+                        itm->erase_var( "crafter" );
+                        if( live ) {
+                            itm->erase_var( "realtime_crafter_id" );
+                        }
+                        enable = false;
+                    } else if( selected == 1 || selected == index ) {
+                        if( live ) {
+                            realtime::assign_npc_craft( *itm, *this );
                         } else {
                             itm->set_var( "crafter", name );
-                            enable = true;
                         }
+                        enable = true;
                     }
                     if( enable ) {
                         entry = string_format( "[x] %s", itm->tname() );

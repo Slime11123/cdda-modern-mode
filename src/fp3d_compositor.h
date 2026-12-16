@@ -3,6 +3,7 @@
 #define CATA_SRC_FP3D_COMPOSITOR_H
 
 #if defined(TILES) && defined(ENABLE_FP3D)
+#include <cstdint>
 #include <string>
 #include <array>
 #include <vector>
@@ -43,14 +44,17 @@ struct map_overlay {
     int rotation = 0;
     std::string text;
     int color = 0;
+    int screen_rise = 0;
+    bool player_feedback = false;
 };
 void clear_map_overlays();
 void add_map_overlay( map_overlay overlay );
 const std::vector<map_overlay> &map_overlays();
 bool requested();
 bool view_3d();
-bool world_projectile_animations();
-void queue_world_projectile( std::vector<tripoint_abs_ms> path, fp3d_projectile_fx::kind type );
+bool world_projectile_animations( bool continuous = false );
+void queue_world_projectile( std::vector<tripoint_abs_ms> path, fp3d_projectile_fx::kind type,
+                             bool continuous = false );
 bool default_view_3d();
 bool default_modern_controls( bool three_d );
 void apply_modes( bool three_d, bool modern );
@@ -66,11 +70,19 @@ bool preferred_overhead();
 fp3d_camera::view_mode preferred_camera();
 void set_camera_mode( fp3d_camera::view_mode mode );
 void toggle_camera();
-// Per-character save preference, independent of global rendering defaults.
+// Save the current view and retain its camera when a 2D startup preference applies.
 std::string saved_view_mode();
 void restore_view_mode( const std::string &mode );
+void apply_world_entry_preferences();
 // Modern movement follows the active camera heading, including overhead orbit.
 float movement_heading();
+bool player_on_screen( std::uint64_t entity );
+float aim_camera_pitch();
+void set_realtime_player_position( double x, double y, int z,
+                                   const std::array<float, 2> &direction, bool running, bool crouching );
+void set_realtime_scene_time( std::uint64_t tick, double fraction, bool reset );
+void clear_realtime_player_position();
+void set_realtime_aim_steadiness( std::optional<float> value, bool weapon_raised );
 // Read-only presentation state of the overhead camera (HUD and regression
 // tests). Never a perception input.
 float overhead_azimuth();
@@ -85,6 +97,8 @@ bool overhead_tile_visible( const tripoint_abs_ms &position );
 // native secondary-select binding can never arrive. The compositor owns the
 // click and hands the world dispatcher one plain "SEC_SELECT" request instead,
 // which then opens the ordinary modern 2D dropdown on the picked tile.
+bool peer_secondary_held();
+bool peer_secondary_click();
 bool take_secondary_select( point *mouse = nullptr );
 std::optional<fp3d_targeting::target> take_secondary_select_target();
 std::optional<fp3d_targeting::target> overhead_context_target();
@@ -136,6 +150,21 @@ void set_pickup_highlight( std::optional<pickup_highlight> source );
 bool turn_based();
 bool needs_separate_ui_overlay();
 bool panel_input_active();
+bool realtime_panel_active();
+// Keeps gameplay HUD visible under a live native dialog without enabling world clicks.
+class scoped_native_modal_hud
+{
+    public:
+        explicit scoped_native_modal_hud( bool enable );
+        ~scoped_native_modal_hud();
+        scoped_native_modal_hud( const scoped_native_modal_hud & ) = delete;
+        scoped_native_modal_hud &operator=( const scoped_native_modal_hud & ) = delete;
+
+    private:
+        bool previous;
+        std::string restore;
+};
+bool native_modal_hud_active();
 void panel_pointer_input();
 std::vector<std::string> hud_lines();
 struct player_preview_frame {
@@ -203,6 +232,7 @@ void movement_finished( const tripoint_abs_ms &before, const tripoint_abs_ms &af
 void notify_player_step( const tripoint_abs_ms &before, const tripoint_abs_ms &after,
                          bool running, bool crouching );
 void notify_player_death();
+bool advance_room_death();
 void cancel_player_death();
 bool tick();
 void compose();

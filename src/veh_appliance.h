@@ -2,6 +2,7 @@
 #ifndef CATA_SRC_VEH_APPLIANCE_H
 #define CATA_SRC_VEH_APPLIANCE_H
 
+#include <cstddef>
 #include <functional>
 #include <optional>
 #include <vector>
@@ -20,10 +21,15 @@ class Character;
 class map;
 class ui_adaptor;
 class vehicle;
+class veh_menu;
+struct veh_menu_item;
 
 vpart_id vpart_appliance_from_item( const itype_id &item_id );
+bool select_live_appliance_facing( const vpart_id &part, std::optional<int> &degrees );
+bool select_live_light_facing( std::optional<int> &degrees );
 bool place_appliance( map &here, const tripoint_bub_ms &p, const vpart_id &vpart,
-                      const Character &owner, const std::optional<item> &base = std::nullopt );
+                      const Character &owner, const std::optional<item> &base = std::nullopt,
+                      std::optional<int> world_degrees = std::nullopt );
 
 /**
  * Appliance interaction UI. Works similarly to veh_interact, but has
@@ -68,8 +74,10 @@ class veh_app_interact
         // Activity to be returned from run(), or a null activity if
         // no further action is required.
         player_activity act;
-        // Functions corresponding to the actions listed in imenu.entries.
+        // General actions precede the part actions in imenu.entries. Retain the
+        // displayed rows so a live rebuild cannot silently change their targets.
         std::vector<std::function<void()>> app_actions;
+        std::vector<veh_menu_item> part_actions;
         // Curses window to represent the whole drawing area of the interaction UI.
         catacurses::window w_border;
         // Curses window to represent the upper portion that displays
@@ -92,9 +100,9 @@ class veh_app_interact
         /**
          * Populates the list of available actions for this appliance. The action display
          * names are stored as uilist entries in imenu, and the associated functions
-         * are stored in app_actions.
+         * are stored in app_actions and part_actions. Returns the first vehicle part action index.
         */
-        void populate_app_actions( map &here );
+        size_t populate_app_actions( map &here, veh_menu &menu );
         /**
          * Initializes the ui_adaptor and callbacks responsible for drawing w_border and w_info.
         */

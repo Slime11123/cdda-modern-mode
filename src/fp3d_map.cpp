@@ -9,7 +9,11 @@
 #include "calendar.h"
 #include "overmap_ui.h"
 #include "avatar.h"
+#include "game.h"
+#include "game_constants.h"
+#include "line.h"
 #include "map_scale_constants.h"
+#include "npc.h"
 #include "omdata.h"
 #include "output.h"
 #include "overmap.h"
@@ -48,6 +52,50 @@ cached_marker_list &marker_cache()
     static cached_marker_list cache;
     return cache;
 }
+}
+sightings observe( const avatar &viewer, const std::set<tripoint_abs_omt> *surveyed )
+{
+    sightings result;
+    if( viewer.is_dead_state() || viewer.is_blind() || viewer.in_sleep_state() ) {
+        return result;
+    }
+    const auto origin = viewer.pos_abs_omt();
+    const int range = std::clamp( viewer.overmap_modified_sight_range(
+                                      g->light_level( viewer.posz() ) ), 0, MAX_VIEW_DISTANCE );
+    const auto known = [&]( const tripoint_abs_omt &p ) {
+        return surveyed ? surveyed->count( p ) != 0 :
+               overmap_buffer.seen_more_than( p, om_vision_level::details );
+    };
+    for( const auto &np : overmap_buffer.get_npcs_near( viewer.pos_abs_sm(), range ) ) {
+        if( np && !np->is_dead() && !np->guaranteed_hostile() && np->posz() == origin.z() &&
+            known( np->pos_abs_omt() ) ) {
+            result[np->pos_abs_omt()] |= person;
+        }
+    }
+    if( range <= 0 ) {
+        return result;
+    }
+    // Only search within sight. Checking the ray against existing terrain
+    // first prevents Character::overmap_los from generating missing overmaps.
+    for( int y = -range; y <= range; ++y ) {
+        for( int x = -range; x <= range; ++x ) {
+            const auto p = origin + point( x, y );
+            if( !known( p ) ) {
+                continue;
+            }
+            const int size = overmap_buffer.get_horde_size( p );
+            if( size < HORDE_VISIBILITY_SIZE ) {
+                continue;
+            }
+            const auto ray = line_to( origin, p );
+            if( std::all_of( ray.begin(), ray.end(), []( const tripoint_abs_omt &tile ) {
+                return overmap_buffer.ter_existing( tile ) != oter_id();
+            } ) && viewer.overmap_los( p, range ) ) {
+                result[p] |= size > HORDE_VISIBILITY_SIZE * 2 ? large_horde : horde;
+            }
+        }
+    }
+    return result;
 }
 const char *marker_color_name( int index )
 {

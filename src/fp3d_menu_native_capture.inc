@@ -386,9 +386,6 @@ bool menu_start_isolated_worker()
     std::filesystem::remove( menu_frames_path() / "frame_shm.txt", shm_ec );
 #endif
     menu_play_texture.reset();
-#if defined(_WIN32)
-    menu_detach_shared_frame();
-#endif
     std::wstring command = quote( executable ) +
                            L" --basepath " + quote( base ) +
                            L" --userdir " + quote( private_userdir ) +
@@ -488,7 +485,7 @@ void menu_worker_watchdog()
         return;
     }
     last_restart = now;
-    menu_start_isolated_worker();
+    start_native_menu_demo();
 #endif
 }
 #if defined(_WIN32)
@@ -732,23 +729,8 @@ void menu_commit_static_backdrop( const std::string &image_path )
     menu_load_next_frame();
     fp3d_menu::timeline_mark( "static_backdrop_ready" );
 }
-void menu_draw_native_background( int width, int height )
+bool menu_draw_live_texture( SDL_Texture *live, int width, int height )
 {
-    menu_poll_frame();
-    SDL_Texture *live = nullptr;
-#if defined(_WIN32)
-    // A texture that was merely created (mapping attached, no upload yet) must
-    // never hide a usable PNG frame or paint a black rectangle.
-    if( menu_shm_texture && menu_shm_has_frame ) {
-        live = menu_shm_texture.get();
-    }
-#endif
-    if( live == nullptr ) {
-        live = menu_play_texture.get();
-    }
-    if( live == nullptr || width <= 0 || height <= 0 ) {
-        return;
-    }
 #if defined(_WIN32)
     // Diagnostic: how often the title screen redraws, and which shared frame
     // sequence it consumed. Makes the end-to-end rate measurable.
@@ -774,7 +756,7 @@ void menu_draw_native_background( int width, int height )
     QueryTexturePixels( live, nullptr, nullptr,
                       &image_width, &image_height );
     if( image_width <= 0 || image_height <= 0 ) {
-        return;
+        return false;
     }
     // Cover the title without stretching map cells or vehicle proportions.
     // Crop overflow along the longer axis, always at its center.
@@ -788,7 +770,24 @@ void menu_draw_native_background( int width, int height )
         src.y = ( image_height - src.h ) / 2;
     }
     SDL_Rect dst = { 0, 0, width, height };
-    RenderTexturePixels( renderer.get(), live, &src, &dst );
+    return RenderTexturePixels( renderer.get(), live, &src, &dst ) == 0;
+}
+void menu_draw_native_background( int width, int height )
+{
+    menu_poll_frame();
+    if( width <= 0 || height <= 0 ) {
+        return;
+    }
+    SDL_Texture *live = menu_play_texture.get();
+#if defined(_WIN32)
+    // A newly attached mapping has no usable pixels until the upload succeeds.
+    if( menu_shm_texture && menu_shm_has_frame ) {
+        live = menu_shm_texture.get();
+    }
+#endif
+    if( !live || !menu_draw_live_texture( live, width, height ) ) {
+        return;
+    }
     // Preserve *all* original ASCII title/menu text and version metadata.
     SDL_BlendMode blend;
     SDL_GetRenderDrawBlendMode( renderer.get(), &blend );

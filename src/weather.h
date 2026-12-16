@@ -87,6 +87,10 @@ struct trap;
 
 double precip_mm_per_hour( precip_class p );
 void handle_weather_effects( const weather_type_id &w );
+class map;
+class weather_manager;
+void handle_realtime_weather( weather_manager &weather, map &here, Character &target,
+                              const time_point &previous );
 
 /**
  * Weather drawing tracking.

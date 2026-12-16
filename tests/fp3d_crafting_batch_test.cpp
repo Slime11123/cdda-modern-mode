@@ -1,4 +1,5 @@
 #include "fp3d_crafting.h"
+#include "fp3d_ui_language.h"
 #if defined(TILES) && defined(ENABLE_FP3D)
 #include <cstdlib>
 #include <fstream>
@@ -74,10 +75,10 @@ TEST_CASE( "fp3d_material_preview_matches_native_batch_requirements_without_cons
         }
         REQUIRE( native == ( batch <= 5 ) );
         const auto view = fp3d_crafting::details( id, you, batch );
-        CHECK( view.find( native ? "开工材料与工具：已满足。" :
-                          "开工材料与工具：尚未满足。" ) !=
+        CHECK( view.find( native ? fp3d_ui::text( "Starting materials and tools: available.", "开工材料与工具：已满足。" ) :
+                          fp3d_ui::text( "Starting materials and tools: missing.", "开工材料与工具：尚未满足。" ) ) !=
                std::string::npos );
-        CHECK( ( view.find( "当前缺少：" ) != std::string::npos ) == !native );
+        CHECK( ( view.find( fp3d_ui::text( "Still needed:", "当前缺少：" ) ) != std::string::npos ) == !native );
         CHECK( ground_planks() == 5 );
         CHECK_FALSE( you.activity );
         CHECK( you.get_moves() == moves );
@@ -87,8 +88,8 @@ TEST_CASE( "fp3d_material_preview_matches_native_batch_requirements_without_cons
     get_map().i_clear( you.pos_bub() );
     you.invalidate_crafting_inventory();
     const auto after_removal = fp3d_crafting::details( id, you );
-    CHECK( after_removal.find( "开工材料与工具：尚未满足。" ) != std::string::npos );
-    CHECK( after_removal.find( "当前缺少：" ) != std::string::npos );
+    CHECK( after_removal.find( fp3d_ui::text( "Starting materials and tools: missing.", "开工材料与工具：尚未满足。" ) ) != std::string::npos );
+    CHECK( after_removal.find( fp3d_ui::text( "Still needed:", "当前缺少：" ) ) != std::string::npos );
     CHECK( ground_planks() == 0 );
     CHECK( you.get_moves() == moves );
     CHECK( calendar::turn == clock );

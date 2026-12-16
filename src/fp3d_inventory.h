@@ -2,18 +2,27 @@
 #ifndef CATA_SRC_FP3D_INVENTORY_H
 #define CATA_SRC_FP3D_INVENTORY_H
 #if defined(TILES) && defined(ENABLE_FP3D)
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <vector>
 #include "action.h"
 #include "coordinates.h"
 #include "item_location.h"
+#include "safe_reference.h"
 #include "type_id.h"
 #include "npc_orders.h"
 class avatar;
+class item;
 class map;
+class vehicle;
 class JsonObject;
 class JsonOut;
+namespace realtime
+{
+struct cabin_cargo;
+struct liquid_pour;
+}
 namespace fp3d_inventory
 {
 struct entry {
@@ -46,15 +55,39 @@ struct model {
     std::vector<entry> entries;
     std::vector<group> groups;
 };
+// A live targeted panel may survive many simulation steps. Bind the storage
+// itself, while allowing its contents to change after each transfer.
+class pickup_site
+{
+    public:
+        pickup_site( map &here, const tripoint_bub_ms &p );
+        bool matches( const map &here ) const;
+    private:
+        tripoint_abs_ms position;
+        ter_id terrain;
+        furn_id furniture;
+        std::uint64_t revision = 0;
+        safe_reference<vehicle> chassis;
+        std::optional<safe_reference<item>> loose_container;
+        std::uint64_t cargo_part = 0;
+        bool has_cargo = false;
+};
+bool storage_furniture( const map &here, const tripoint_bub_ms &p );
 struct slot_icon {
     std::string id;
     std::string variant;
 };
 model capture( avatar &you, map &here,
                std::optional<tripoint_abs_ms> nearby_target = std::nullopt,
-               bool pickup_view = false );
+               bool pickup_view = false, bool cargo_only = false );
 bool accessible( const item_location &location, const avatar &you, const map &here );
-enum class operation_kind { pickup, drop, wield, wear, takeoff, use, insert, place, native, follower_order, craft, completed };
+std::vector<std::pair<std::string, realtime::liquid_pour>> pour_options(
+    avatar &you, map &here, const model &view, const item_location &selected, size_t limit = SIZE_MAX );
+// Local map destinations are separate from the transmitted container list.
+void append_map_pours( avatar &you, map &here, const model &view, const item_location &selected,
+                       std::vector<std::pair<std::string, realtime::liquid_pour>> &containers,
+                       std::vector<std::pair<std::string, realtime::liquid_pour>> &ground );
+enum class operation_kind { pickup, drop, wield, wear, takeoff, use, insert, place, native, follower_order, squad_order, craft, completed };
 struct operation {
     operation_kind kind = operation_kind::pickup;
     drop_locations items;
@@ -74,7 +107,13 @@ struct operation {
     std::string use_method;
     bool activate_relic = false;
     bool best_effort = false;
+    bool strict_destination = false;
+    bool repeat_crafting = false;
 };
+// Validate an in-cabin placement against the displayed destination before
+// translating it to the current native vehicle tile.
+bool follow_cabin_cargo( operation &action, const realtime::cabin_cargo &cargo,
+                         const tripoint_abs_ms &displayed, const avatar &you, const map &here );
 struct use_option {
     std::string method;
     std::string name;
@@ -82,9 +121,20 @@ struct use_option {
     bool enabled = false;
     bool relic = false;
 };
-std::vector<use_option> use_options( const item_location &location, const avatar &you, const map &here );
+bool is_deployment( const operation &request );
+bool is_single_repair( const operation &request );
+bool is_realtime_native_use( const operation &request );
+inline constexpr char mend_from_inventory[] = "fp3d_mend_from_inventory";
+inline constexpr char reload_from_inventory[] = "fp3d_reload_from_inventory";
+std::vector<item_location> realtime_reload_targets( const item_location &source, avatar &you,
+        const map &here );
+bool start_realtime_inventory_reload( const operation &request, avatar &you, const map &here );
+std::vector<use_option> use_options( const item_location &location, const avatar &you, const map &here,
+                                     bool realtime = false );
 void assign_slot( int index, item_location item );
-std::optional<operation> select_slot( int index, avatar &you );
+std::optional<operation> select_slot( int index, avatar &you, bool select_immediately = true );
+std::string wield_realtime( const operation &action, avatar &you, const map &here );
+std::string change_realtime_attire( const operation &action, avatar &you, const map &here );
 int active_slot();
 void clear_slots();
 void save_slots( const avatar &you, JsonOut &json );

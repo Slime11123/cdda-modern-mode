@@ -7,13 +7,17 @@
 #include "bodypart.h"
 #include "calendar.h"
 #include "cata_catch.h"
+#include "cata_scope_helpers.h"
 #include "character.h"
 #include "item.h"
+#include "map_helpers.h"
 #include "pimpl.h"
 #include "player_helpers.h"
 #include "type_id.h"
 #include "units.h"
 #include "weather.h"
+#include "weather_gen.h"
+#include "weather_type.h"
 
 static const itype_id itype_balclava( "balclava" );
 static const itype_id itype_bandana( "bandana" );
@@ -43,13 +47,26 @@ static const itype_id itype_tshirt( "tshirt" );
 static const itype_id itype_under_armor( "under_armor" );
 static const itype_id itype_vest( "vest" );
 
+// Local body heat and evaporation read different parts of the weather sample.
+// A test changes the temperature repeatedly without advancing a world turn.
+static void set_ambient_temperature( int fahrenheit )
+{
+    weather_manager &weather = get_weather();
+    weather.temperature = units::from_fahrenheit( fahrenheit );
+    weather.forced_temperature = weather.temperature;
+    weather.weather_precise->temperature = weather.temperature;
+    weather.weather_precise->humidity = 50;
+    weather.windspeed = 0;
+    weather.weather_id = WEATHER_CLEAR;
+}
+
 // Set the stage for a particular ambient and target temperature and run update_bodytemp() until
 // core body temperature settles.
 static void temperature_check( Character *p, const int ambient_temp,
                                const units::temperature target_temp )
 {
     p->set_body();
-    get_weather().temperature = units::from_fahrenheit( ambient_temp );
+    set_ambient_temperature( ambient_temp );
     p->set_all_parts_temp_cur( BODYTEMP_NORM );
     p->set_all_parts_temp_conv( BODYTEMP_NORM );
 
@@ -65,6 +82,8 @@ static void temperature_check( Character *p, const int ambient_temp,
         prev_temp = torso_temp_cur;
         p->update_bodytemp();
     }
+    const float torso_c = units::to_celsius( p->get_part_temp_cur( bodypart_id( "torso" ) ) );
+    CAPTURE( ambient_temp, units::to_celsius( target_temp ), torso_c );
     const units::temperature high = target_temp + 0.2_C_delta;
     const units::temperature low = target_temp - 0.2_C_delta;
     CHECK( low < p->get_part_temp_cur( bodypart_id( "torso" ) ) );
@@ -79,13 +98,15 @@ static void temperature_and_sweat_check( Character *p, const int ambient_temp,
 
     weather_manager &weather = get_weather();
 
-    weather.temperature = units::from_fahrenheit( ambient_temp );
+    set_ambient_temperature( ambient_temp );
 
     for( int i = 0; i < 1000; i++ ) {
         p->process_effects();
         p->update_bodytemp();
         p->update_body_wetness( *weather.weather_precise );
     }
+    const float torso_c = units::to_celsius( p->get_part_temp_cur( bodypart_id( "torso" ) ) );
+    CAPTURE( ambient_temp, units::to_celsius( target_temp ), torso_c );
     const units::temperature high = target_temp + 0.2_C_delta;
     const units::temperature low = target_temp - 0.2_C_delta;
     CHECK( low < p->get_part_temp_cur( bodypart_id( "torso" ) ) );
@@ -113,7 +134,11 @@ static void test_temperature_spread( Character *p, const std::array<int, 7> &amb
 
 TEST_CASE( "player_body_temperatures_converge_on_expected_values", "[.bodytemp]" )
 {
-
+    restore_on_out_of_scope restore_weather( get_weather() );
+    restore_on_out_of_scope restore_calendar( calendar::turn );
+    clear_avatar();
+    clear_map();
+    set_time( calendar::turn_zero );
     Character &dummy = get_player_character();
 
     // Strip off any potentially encumbering clothing.
@@ -185,8 +210,12 @@ TEST_CASE( "player_body_temperatures_converge_on_expected_values", "[.bodytemp]"
 
 TEST_CASE( "sweating", "[char][suffer][.bodytemp]" )
 {
+    restore_on_out_of_scope restore_weather( get_weather() );
+    restore_on_out_of_scope restore_calendar( calendar::turn );
     avatar &dummy = get_avatar();
     clear_character( dummy );
+    clear_map();
+    set_time( calendar::turn_zero );
 
     // three different materials of breathability, same warmth
     item fur_jumper( itype_test_jumpsuit_fur );

@@ -1,4 +1,5 @@
 #include "activity_handlers.h" // IWYU pragma: associated
+#include "realtime_item_work.h"
 
 #include <algorithm>
 #include <cmath>
@@ -64,6 +65,7 @@
 #include "requirements.h"
 #include "ret_val.h"
 #include "rng.h"
+#include "skill.h"
 #include "stomach.h"
 #include "temp_crafting_inventory.h"
 #include "translations.h"
@@ -71,6 +73,8 @@
 #include "units.h"
 #include "value_ptr.h"
 #include "veh_type.h"
+#include "realtime_corpse_work.h"
+#include "realtime_vehicle.h"
 #include "vehicle.h"
 #include "vehicle_selector.h"
 #include "visitable.h"
@@ -92,6 +96,7 @@ static const activity_id ACT_MULTIPLE_CONSTRUCTION( "ACT_MULTIPLE_CONSTRUCTION" 
 static const activity_id ACT_MULTIPLE_CRAFT( "ACT_MULTIPLE_CRAFT" );
 static const activity_id ACT_MULTIPLE_DIS( "ACT_MULTIPLE_DIS" );
 static const activity_id ACT_MULTIPLE_FARM( "ACT_MULTIPLE_FARM" );
+static const activity_id ACT_FERTILIZE_PLOT( "ACT_FERTILIZE_PLOT" );
 static const activity_id ACT_MULTIPLE_FISH( "ACT_MULTIPLE_FISH" );
 static const activity_id ACT_MULTIPLE_MINE( "ACT_MULTIPLE_MINE" );
 static const activity_id ACT_MULTIPLE_MOP( "ACT_MULTIPLE_MOP" );
@@ -194,7 +199,7 @@ static bool same_type( const std::list<item> &items )
 // for contents handling with item_location.
 static bool handle_spillable_contents( Character &c, item &it, map &m )
 {
-    if( it.is_bucket_nonempty() ) {
+    if( realtime::would_spill_on_stow( it ) ) {
         it.spill_open_pockets( c, /*avoid=*/&it );
 
         // If bucket is still not empty then player opted not to handle the
@@ -614,6 +619,33 @@ static bool vehicle_activity( Character &you, const tripoint_bub_ms &src_loc, in
     if( !veh ) {
         return false;
     }
+    if( you.is_avatar() && get_creature_tracker().continuous_projection() ) {
+        // A zone may select a different part each step. Bind the actual part
+        // before assigning work and never substitute a shifted index.
+        if( vpindex < 0 || vpindex >= veh->part_count() ) {
+            return false;
+        }
+        const auto &part = veh->part( vpindex );
+        const auto &info = part.info();
+        const auto &parent = type == 'r' ? ACT_VEHICLE_REPAIR : ACT_VEHICLE_DECONSTRUCTION;
+        if( part.removed || part.is_fake || veh->abs_part_pos( part ) != here.get_abs( src_loc ) ||
+            !realtime::valid_zone_site( parent, you, here, here.get_abs( src_loc ) ) ||
+            ( type == 'r' && !part.is_repairable() ) ) {
+            return false;
+        }
+        const auto time = type == 'r' ? info.repair_time( you ) * part.get_base().repairable_levels() :
+                          info.removal_time( you );
+        player_activity work( ACT_VEHICLE, std::max( 1, to_moves<int>( time ) ), type );
+        work.name = parent.str();
+        work.values = { 0, 0, 0, 0, part.mount.x(), part.mount.y(), vpindex };
+        work.str_values = { info.id.str(), part.variant };
+        if( !realtime::bind_vehicle_work( *you.as_avatar(), here, *veh, work ) ) {
+            return false;
+        }
+        you.assign_activity( work );
+        you.activity_vehicle_part_index = -1;
+        return true;
+    }
     time_duration time_to_take = 0_seconds;
     if( vpindex >= veh->part_count() ) {
         // if parts got removed during our work, we can't just carry on removing, we want to repair parts!
@@ -799,7 +831,7 @@ static std::vector<tripoint_bub_ms> route_best_workbench(
         return best_bench_multi_a > best_bench_multi_b;
     };
     std::stable_sort( sorted.begin(), sorted.end(), cmp );
-    if( sorted.front() == you.pos_bub() ) {
+    if( sorted.empty() || sorted.front() == you.pos_bub() ) {
         // We are on the best tile
         return {};
     }
@@ -976,6 +1008,10 @@ static bool are_requirements_nearby(
     const bool check_weight = check_weight_if( activity_to_restore ) || ( !you.backlog.empty() &&
                               check_weight_if( you.backlog.front().id() ) );
 
+    // The realtime vehicle fetcher checks the requested portion, not the
+    // combined mass of every charge in the source stack.
+    const bool split_material = you.is_avatar() && get_creature_tracker().continuous_projection() &&
+                                realtime::vehicle_zone_job( activity_to_restore );
     if( check_weight ) {
         volume_allowed = you.volume_capacity() - you.volume_carried();
         weight_allowed = you.weight_capacity() - you.weight_carried();
@@ -1008,10 +1044,15 @@ static bool are_requirements_nearby(
                     continue;
                 }
 
-                if( check_weight ) {
+                if( check_weight && !( split_material && elem2.count_by_charges() ) ) {
                     // this fetch task will need to pick up an item. so check for its weight/volume before setting off.
-                    if( elem2.volume() > volume_allowed ||
-                        elem2.weight() > weight_allowed ) {
+                    // Realtime tool collection can also use empty hands. Keep the
+                    // weight limit and never displace an item already held.
+                    if( elem2.weight() > weight_allowed ||
+                        ( elem2.volume() > volume_allowed &&
+                          !( you.is_avatar() && get_creature_tracker().continuous_projection() &&
+                             realtime::supports_zone_job( activity_to_restore ) &&
+                             !you.has_weapon() && you.can_wield( elem2 ).success() ) ) ) {
                         continue;
                     }
                 }
@@ -1050,6 +1091,215 @@ static bool are_requirements_nearby(
     return needed_things.obj().can_make_with_inventory( temp_inv, is_crafting_component );
 }
 
+bool realtime::consume_work_requirements( avatar &who, const requirement_data &requirements,
+        std::vector<item> &used, const itype_id &required_base, const item *protected_item )
+{
+    if( who.has_trait( trait_id( "DEBUG_HS" ) ) ) {
+        if( !required_base.is_null() ) {
+            used.emplace_back( required_base );
+        }
+        return true;
+    }
+    const auto usable = [&who, protected_item]( const item &it ) {
+        if( protected_item && ( &it == protected_item || it.has_item( *protected_item ) ||
+                               it.is_favorite || it.has_var( "activity_var" ) ) ) {
+            return false;
+        }
+        return is_crafting_component( it ) && it.is_owned_by( who, true ) &&
+               !it.is_bucket_nonempty() && it.contains_no_solids();
+    };
+    who.invalidate_crafting_inventory();
+    if( !requirements.can_make_with_inventory( who.crafting_inventory(), usable, 1,
+            craft_flags::none, false ) ) {
+        return false;
+    }
+    // No selector may open during a simulation step. Prefer the first available
+    // recipe alternative, and resolve the exact replacement base before payment.
+    inventory nearby;
+    nearby.form_from_map( who.pos_bub(), PICKUP_RANGE, &who );
+    std::vector<comp_selection<item_comp>> choices;
+    for( const auto &group : requirements.get_components() ) {
+        const bool base_group = !required_base.is_null() &&
+                                std::any_of( group.begin(), group.end(), [&]( const auto &entry ) {
+            return entry.type == required_base;
+        } );
+        const size_t previous = choices.size();
+        for( const auto &component : group ) {
+            if( base_group && component.type != required_base ) {
+                continue;
+            }
+            const auto selection = who.select_item_component( { component }, 1, nearby, true, usable );
+            if( selection.use_from != usage_from::cancel && selection.comp.type == component.type ) {
+                choices.push_back( selection );
+                break;
+            }
+        }
+        if( choices.size() == previous ) {
+            return false;
+        }
+    }
+    const auto refund = [&]() {
+        for( item &part : used ) {
+            who.i_add_or_drop( part );
+        }
+        used.clear();
+        who.invalidate_crafting_inventory();
+        return false;
+    };
+    for( const auto &selection : choices ) {
+        int count = 0;
+        for( item &part : who.consume_items( selection, 1, usable ) ) {
+            count += selection.comp.count > 0 ? part.count() : 1;
+            used.push_back( std::move( part ) );
+        }
+        if( count != std::abs( selection.comp.count ) ) {
+            return refund();
+        }
+    }
+    if( !required_base.is_null() && std::none_of( used.begin(), used.end(), [&]( const item &part ) {
+        return part.typeId() == required_base;
+    } ) ) {
+        return refund();
+    }
+    who.invalidate_crafting_inventory();
+    nearby.clear();
+    nearby.form_from_map( who.pos_bub(), PICKUP_RANGE, &who );
+    std::vector<comp_selection<tool_comp>> tools;
+    std::map<itype_id, int> reserved;
+    for( const auto &group : requirements.get_tools() ) {
+        auto tool = who.select_tool_component( group, 1, nearby, true );
+        if( tool.use_from == usage_from::cancel ) {
+            for( const auto &candidate : group ) {
+                tool = who.select_tool_component( { candidate }, 1, nearby, true );
+                if( tool.use_from == usage_from::cancel ) {
+                    tool = who.select_tool_component( { candidate }, 1, nearby, true, false );
+                }
+                if( tool.use_from != usage_from::cancel && !tool.comp.type.is_null() ) {
+                    break;
+                }
+            }
+        }
+        if( tool.use_from == usage_from::cancel || tool.comp.type.is_null() ) {
+            return refund();
+        }
+        if( tool.comp.count > 0 ) {
+            int &total = reserved[tool.comp.type];
+            if( total > std::numeric_limits<int>::max() - tool.comp.count ) {
+                return refund();
+            }
+            total += tool.comp.count;
+        }
+    }
+    // A repeated tool may need a different source for the combined amount.
+    for( const auto &entry : reserved ) {
+        const tool_comp required( entry.first, entry.second );
+        auto tool = who.select_tool_component( { required }, 1, nearby, true );
+        if( tool.use_from == usage_from::cancel ) {
+            tool = who.select_tool_component( { required }, 1, nearby, true, false );
+        }
+        if( tool.use_from == usage_from::cancel || tool.comp.type != entry.first ) {
+            return refund();
+        }
+        tools.push_back( tool );
+    }
+    for( const auto &tool : tools ) {
+        who.consume_tools( tool, 1 );
+    }
+    who.invalidate_crafting_inventory();
+    return true;
+}
+
+std::optional<construction_id> realtime::blueprint_at( Character &who, const tripoint_abs_ms &site )
+{
+    const auto &mgr = zone_manager::get_manager();
+    for( const zone_data *zone : mgr.get_zones_at( site, zone_type_CONSTRUCTION_BLUEPRINT,
+            _fac_id( who ) ) ) {
+        if( !zone->get_enabled() || zone->get_temporarily_disabled() ) {
+            continue;
+        }
+        const auto *options = dynamic_cast<const blueprint_options *>( &zone->get_options() );
+        if( options && options->get_index().is_valid() ) {
+            return options->get_index();
+        }
+    }
+    return std::nullopt;
+}
+
+static bool zone_disassembly_candidate( const item &it, Character &who )
+{
+    if( it.typeId() == itype_disassembly &&
+        ( !it.is_craft() || it.components.size() != 1 ||
+          !recipe_dictionary::get_uncraft( it.components.begin()->first ) ) ) {
+        return false;
+    }
+    return !it.is_favorite && !it.has_var( "activity_var" ) && it.is_owned_by( who, true ) &&
+           it.is_disassemblable() && ( !it.count_by_charges() || it.charges > 0 ) &&
+           ( !it.goes_bad() || !it.rotten() ) && it.get_var( "contained_name" ).empty();
+}
+
+bool realtime::zone_tool_supports( const activity_id &order, const item &tool, const Character &who )
+{
+    if( tool.is_broken() ) {
+        return false;
+    }
+    if( order == ACT_FERTILIZE_PLOT ) {
+        return tool.type->has_flag( flag_FERTILIZER ) && ( !tool.count_by_charges() || tool.charges > 0 );
+    }
+    if( order == ACT_MULTIPLE_MOP ) {
+        return tool.has_flag( json_flag_MOP );
+    }
+    if( order == ACT_MULTIPLE_FISH ) {
+        const int level = tool.get_quality( qual_FISHING_ROD );
+        return level == 1 || level == 2;
+    }
+    if( order == ACT_MULTIPLE_CHOP_TREES || order == ACT_MULTIPLE_CHOP_PLANKS ) {
+        return tool.has_quality( qual_AXE ) && tool.ammo_sufficient( &who );
+    }
+    return order == ACT_MULTIPLE_MINE &&
+           ( tool.has_flag( flag_DIG_TOOL ) || tool.type->can_use( "JACKHAMMER" ) ) &&
+           tool.ammo_sufficient( &who );
+}
+
+static item_location zone_fishing_rod( Character &who )
+{
+    item_location best;
+    int quality = 0;
+    for( item *candidate : who.items_with( []( const item &it ) {
+        return it.has_quality( qual_FISHING_ROD ) && !it.is_broken();
+    } ) ) {
+        const int level = candidate->get_quality( qual_FISHING_ROD );
+        item_location rod( who, candidate );
+        if( level > quality && level <= 2 && realtime_transfer_reachable( rod, who ) ) {
+            best = rod;
+            quality = level;
+        }
+    }
+    return best;
+}
+
+// Repeated study uses a physical book the NPC can learn from. Preserve
+// the full pocket path so a sealed or transferred book cannot grant XP.
+static item_location study_book( Character &reader )
+{
+    item_location needs_light;
+    for( const item_location &book : reader.all_items_loc() ) {
+        if( !book || !book->is_book() || !book->type->book->skill ||
+            book->type->use_methods.count( "MA_MANUAL" ) ||
+            !reader.get_skill_level_object( book->type->book->skill ).can_train() ||
+            !read_activity_actor::valid_realtime_source( reader, book, item_location() ) ) {
+            continue;
+        }
+        const auto condition = reader.check_read_condition( *book );
+        if( condition == read_condition_result::SUCCESS ) {
+            return book;
+        }
+        if( condition == read_condition_result::TOO_DARK ) {
+            needs_light = book;
+        }
+    }
+    return needs_light;
+}
+
 static activity_reason_info can_do_activity_there( const activity_id &act, Character &you,
         const tripoint_bub_ms &src_loc, const int distance = MAX_VIEW_DISTANCE )
 {
@@ -1061,13 +1311,16 @@ static activity_reason_info can_do_activity_there( const activity_id &act, Chara
     map &here = get_map();
     if( act == ACT_VEHICLE_DECONSTRUCTION ||
         act == ACT_VEHICLE_REPAIR ) {
+        const bool live = you.is_avatar() && get_creature_tracker().continuous_projection();
         std::vector<int> already_working_indexes;
         vehicle *veh = veh_pointer_or_null( here.veh_at( src_loc ) );
         if( !veh || veh->is_appliance() ) {
             return activity_reason_info::fail( do_activity_reason::NO_ZONE );
         }
         // if the vehicle is moving or player is controlling it.
-        if( std::abs( veh->velocity ) > 100 || veh->player_in_control( here, player_character ) ) {
+        const bool moving = live ? !realtime::vehicle_stationary_for_work( *veh ) :
+                            std::abs( veh->velocity ) > 100;
+        if( moving || veh->player_in_control( here, player_character ) ) {
             return activity_reason_info::fail( do_activity_reason::NO_ZONE );
         }
         for( const npc &guy : g->all_npcs() ) {
@@ -1075,14 +1328,14 @@ static activity_reason_info can_do_activity_there( const activity_id &act, Chara
                 continue;
             }
             // If the NPC has an activity - make sure they're not duplicating work.
-            tripoint_bub_ms guy_work_spot;
+            tripoint_bub_ms guy_work_spot = tripoint_bub_ms::zero;
             if( guy.has_player_activity() &&
                 guy.activity.placement != player_activity::invalid_place ) {
                 guy_work_spot = here.get_bub( guy.activity.placement );
             }
             // If their position or intended position or player position/intended position
             // then discount, don't need to move each other out of the way.
-            if( here.get_bub( player_character.activity.placement ) == src_loc ||
+            if( ( !live && here.get_bub( player_character.activity.placement ) == src_loc ) ||
                 guy_work_spot == src_loc || guy.pos_bub() == src_loc ||
                 ( you.is_npc() && player_character.pos_bub() == src_loc ) ) {
                 return activity_reason_info::fail( do_activity_reason::ALREADY_WORKING );
@@ -1094,7 +1347,7 @@ static activity_reason_info can_do_activity_there( const activity_id &act, Chara
                     already_working_indexes.push_back( guy.activity_vehicle_part_index );
                 }
             }
-            if( player_character.activity_vehicle_part_index != -1 ) {
+            if( !live && player_character.activity_vehicle_part_index != -1 ) {
                 already_working_indexes.push_back( player_character.activity_vehicle_part_index );
             }
         }
@@ -1105,7 +1358,9 @@ static activity_reason_info can_do_activity_there( const activity_id &act, Chara
             for( vehicle_part *part_elem : parts ) {
                 const int vpindex = veh->index_of_part( part_elem, true );
                 // if part is not on this vehicle, or if its attached to another part that needs to be removed first.
-                if( vpindex < 0 || !veh->can_unmount( *part_elem ).success() ) {
+                if( ( live && ( part_elem->is_fake || part_elem->removed ||
+                                 veh->abs_part_pos( *part_elem ) != here.get_abs( src_loc ) ) ) ||
+                    vpindex < 0 || !veh->can_unmount( *part_elem ).success() ) {
                     continue;
                 }
                 const vpart_info &vpinfo = part_elem->info();
@@ -1149,7 +1404,9 @@ static activity_reason_info can_do_activity_there( const activity_id &act, Chara
                 const vpart_info &vpinfo = part_elem->info();
                 int vpindex = veh->index_of_part( part_elem, true );
                 // if part is undamaged or beyond repair - can skip it.
-                if( !part_elem->is_repairable() ) {
+                if( ( live && ( vpindex < 0 || part_elem->is_fake || part_elem->removed ||
+                                 veh->abs_part_pos( *part_elem ) != here.get_abs( src_loc ) ) ) ||
+                    !part_elem->is_repairable() ) {
                     continue;
                 }
                 // If repairing this part would make the vehicle non-flyable, avoid it
@@ -1165,7 +1422,9 @@ static activity_reason_info can_do_activity_there( const activity_id &act, Chara
                 if( !you.meets_skill_requirements( vpinfo.repair_skills ) ) {
                     continue;
                 }
-                const requirement_data &reqs = vpinfo.repair_requirements();
+                const requirement_data reqs = live ?
+                                              vpinfo.repair_requirements() * part_elem->get_base().repairable_levels() :
+                                              vpinfo.repair_requirements();
                 const inventory &inv =
                     you.crafting_inventory( src_loc, PICKUP_RANGE - 1, false );
                 const bool can_make = reqs.can_make_with_inventory( inv, is_crafting_component );
@@ -1211,6 +1470,10 @@ static activity_reason_info can_do_activity_there( const activity_id &act, Chara
         if( !here.has_flag( ter_furn_flag::TFLAG_FISHABLE, src_loc ) ) {
             return activity_reason_info::fail( do_activity_reason::NO_ZONE );
         }
+        if( you.is_avatar() && get_creature_tracker().continuous_projection() ) {
+            return zone_fishing_rod( you ) ? activity_reason_info::ok( do_activity_reason::NEEDS_FISHING ) :
+                   activity_reason_info::fail( do_activity_reason::NEEDS_FISHING );
+        }
         std::vector<item *> rod_inv = you.items_with( []( const item & itm ) {
             return itm.has_quality( qual_FISHING_ROD );
         } );
@@ -1238,7 +1501,9 @@ static activity_reason_info can_do_activity_there( const activity_id &act, Chara
         int small_count = 0;
         for( const item &i : here.i_at( src_loc ) ) {
             // make sure nobody else is working on that corpse right now
-            if( i.is_corpse() && !i.has_var( "activity_var" ) ) {
+            if( i.is_corpse() && !i.has_var( "activity_var" ) &&
+                ( !you.is_avatar() || !get_creature_tracker().continuous_projection() ||
+                  ( i.is_owned_by( you, true ) && !realtime::corpse_in_use( i ) ) ) ) {
                 const mtype corpse = *i.get_mtype();
                 if( corpse.size > creature_size::medium ) {
                     big_count += 1;
@@ -1320,8 +1585,11 @@ static activity_reason_info can_do_activity_there( const activity_id &act, Chara
         return activity_reason_info::fail( do_activity_reason::NO_ZONE );
     }
     if( act == ACT_MULTIPLE_CONSTRUCTION ) {
-        zones = mgr.get_zones( zone_type_CONSTRUCTION_BLUEPRINT,
-                               here.get_abs( src_loc ), _fac_id( you ) );
+        const bool live = you.is_avatar() && get_creature_tracker().continuous_projection();
+        if( !live ) {
+            zones = mgr.get_zones( zone_type_CONSTRUCTION_BLUEPRINT,
+                                   here.get_abs( src_loc ), _fac_id( you ) );
+        }
         const partial_con *part_con = here.partial_con_at( src_loc );
         std::optional<construction_id> part_con_idx;
         if( part_con ) {
@@ -1337,6 +1605,18 @@ static activity_reason_info can_do_activity_there( const activity_id &act, Chara
                 return activity_reason_info::fail( do_activity_reason::BLOCKING_TILE );
             }
             nearest_src_loc = route.back();
+        }
+        if( live ) {
+            const auto goal = realtime::blueprint_at( you, here.get_abs( src_loc ) );
+            if( !goal ) {
+                return activity_reason_info::fail( do_activity_reason::NO_ZONE );
+            }
+            const auto step = find_base_construction( you, nearest_src_loc, src_loc, part_con_idx, *goal );
+            if( step.con_idx && ( !step.con_idx->is_valid() ||
+                                  !realtime_blueprint_supported( step.con_idx->obj(), part_con ) ) ) {
+                return activity_reason_info::fail( do_activity_reason::BLOCKING_TILE );
+            }
+            return step;
         }
         if( !zones.empty() ) {
             const blueprint_options &options = dynamic_cast<const blueprint_options &>
@@ -1386,7 +1666,7 @@ static activity_reason_info can_do_activity_there( const activity_id &act, Chara
                 // do we have the required seed on our person?
                 // If its a farm zone with no specified seed, and we've checked for tilling and harvesting.
                 // then it means no further work can be done here
-            } else if( !seed.is_empty() &&
+            } else if( !seed.is_empty() && seed.is_valid() && seed->seed &&
                        warm_enough_to_plant( src_loc ) &&
                        here.has_flag_ter_or_furn( seed->seed->required_terrain_flag, src_loc ) ) {
                 if( here.has_items( src_loc ) ) {
@@ -1442,12 +1722,17 @@ static activity_reason_info can_do_activity_there( const activity_id &act, Chara
         const inventory &inv = you.crafting_inventory( src_loc, PICKUP_RANGE, false );
         requirement_data req;
         for( item &i : here.i_at( src_loc ) ) {
+            const bool live = you.is_avatar() && get_creature_tracker().continuous_projection();
+            if( live && !zone_disassembly_candidate( i, you ) ) {
+                continue;
+            }
             // Skip items marked by other ppl.
             if( i.has_var( "activity_var" ) && i.get_var( "activity_var" ) != you.name ) {
                 continue;
             }
-            //unmark the item before check
-            i.erase_var( "activity_var" );
+            if( !live ) {
+                i.erase_var( "activity_var" );
+            }
             if( i.is_disassemblable() ) {
                 // Are the requirements fulfilled?
                 const recipe &r = recipe_dictionary::get_uncraft( ( i.typeId() == itype_disassembly ) ?
@@ -1470,8 +1755,10 @@ static activity_reason_info can_do_activity_there( const activity_id &act, Chara
                 } ) ) {
                     continue;
                 }
-                // check passed, mark the item
-                i.set_var( "activity_var", you.name );
+                // Re-select at arrival. A cancelled walk must not reserve an item.
+                if( !live ) {
+                    i.set_var( "activity_var", you.name );
+                }
                 return activity_reason_info::ok( do_activity_reason::NEEDS_DISASSEMBLE );
             }
         }
@@ -1513,6 +1800,29 @@ static void add_basecamp_storage_to_loot_zone_list(
             }
         }
     }
+}
+
+static bool usable_zone_tool( Character &who, const activity_id &job, const item &tool )
+{
+    // The parent's native requirement selects the particular seed or tool quality.
+    const bool suitable = job == ACT_MULTIPLE_DIS || job == ACT_MULTIPLE_CONSTRUCTION ||
+                          realtime::vehicle_zone_job( job ) ?
+                          !tool.is_favorite && !tool.has_var( "activity_var" ) :
+                          job == ACT_MULTIPLE_FARM ?
+                          tool.is_seed() || tool.has_quality( qual_DIG, 1 ) || tool.has_quality( qual_GRASS_CUT, 1 ) :
+                          job == ACT_MULTIPLE_BUTCHER ?
+                          tool.has_quality( qual_BUTCHER, 1 ) || tool.has_quality( qual_SAW_W, 1 ) ||
+                          tool.has_quality( qual_SAW_M, 1 ) :
+                          job == ACT_MULTIPLE_FISH ?
+                          tool.has_quality( qual_FISHING_ROD, 1 ) && tool.get_quality( qual_FISHING_ROD ) <= 2 :
+                          job == ACT_MULTIPLE_MINE ?
+                          tool.has_flag( flag_DIG_TOOL ) || tool.type->can_use( "JACKHAMMER" ) :
+                          tool.has_quality( qual_AXE, 1 );
+    const bool split = ( job == ACT_MULTIPLE_CONSTRUCTION || realtime::vehicle_zone_job( job ) ) &&
+                       tool.count_by_charges();
+    return suitable && !tool.is_broken() && tool.is_owned_by( who, true ) &&
+           tool.ammo_sufficient( &who ) &&
+           ( split || ( who.can_pickWeight( tool ) && ( !who.has_weapon() || who.can_stash( tool ) ) ) );
 }
 
 static std::vector<std::tuple<tripoint_bub_ms, itype_id, int>> requirements_map( Character &you,
@@ -1583,9 +1893,37 @@ static std::vector<std::tuple<tripoint_bub_ms, itype_id, int>> requirements_map(
     }
     // a vector of every item in every tile that matches any part of the requirements.
     // will be filtered for amounts/charges afterwards.
+    const bool live_tool = you.is_avatar() && get_creature_tracker().continuous_projection() &&
+                           realtime::supports_zone_job( activity_to_restore );
+    const bool live_components = live_tool && ( activity_to_restore == ACT_MULTIPLE_CONSTRUCTION ||
+                                 realtime::vehicle_zone_job( activity_to_restore ) );
+    if( live_components ) {
+        const auto usable = [&you]( const item &it ) {
+            return !it.is_favorite && !it.has_var( "activity_var" ) && it.is_owned_by( you, true ) &&
+                   is_crafting_component( it ) && !it.is_bucket_nonempty() && it.contains_no_solids();
+        };
+        for( auto &alternatives : req_comps ) {
+            for( item_comp &part : alternatives ) {
+                if( part.count > 0 ) {
+                    part.count -= part.type->count_by_charges() ?
+                                  you.charges_of( part.type, part.count, usable ) :
+                                  you.amount_of( part.type, false, part.count, usable );
+                }
+            }
+        }
+    }
     for( const tripoint_bub_ms &point_elem : pickup_task ? loot_spots : combined_spots ) {
+        if( live_tool && ( !here.inbounds( point_elem ) || point_elem.z() != you.posz() ||
+                           here.dangerous_field_at( point_elem ) || !here.accessible_items( point_elem ) ||
+                           !here.can_put_items_ter_furn( point_elem ) ||
+                           mgr.has( zone_type_LOOT_IGNORE, here.get_abs( point_elem ), _fac_id( you ) ) ) ) {
+            continue;
+        }
         std::map<itype_id, int> temp_map;
         for( const item &stack_elem : here.i_at( point_elem ) ) {
+            if( live_tool && !usable_zone_tool( you, activity_to_restore, stack_elem ) ) {
+                continue;
+            }
             for( std::vector<item_comp> &elem : req_comps ) {
                 for( item_comp &comp_elem : elem ) {
                     if( comp_elem.type == stack_elem.typeId() ) {
@@ -1654,6 +1992,11 @@ static std::vector<std::tuple<tripoint_bub_ms, itype_id, int>> requirements_map(
     // Ok we now have a list of all the items that match the requirements, their points, and a quantity for each one.
     // we need to consolidate them, and winnow it down to the minimum required counts, instead of all matching.
     for( const std::vector<item_comp> &elem : req_comps ) {
+        if( live_components && std::any_of( elem.begin(), elem.end(), []( const item_comp &part ) {
+            return part.count <= 0;
+        } ) ) {
+            continue;
+        }
         bool line_found = false;
         for( const item_comp &comp_elem : elem ) {
             if( line_found || comp_elem.count <= 0 ) {
@@ -2005,6 +2348,20 @@ static bool butcher_corpse_activity( Character &you, const tripoint_bub_ms &src_
             if( corpse.size > creature_size::medium && reason != do_activity_reason::NEEDS_BIG_BUTCHERING ) {
                 continue;
             }
+            if( you.is_avatar() && get_creature_tracker().continuous_projection() ) {
+                if( !elem.is_owned_by( you, true ) || realtime::corpse_in_use( elem ) ) {
+                    continue;
+                }
+                item_location target( map_cursor( src_loc ), &elem );
+                if( !realtime_transfer_reachable( target, you ) ) {
+                    continue;
+                }
+                player_activity job( butchery_activity_actor( butchery_data( target, butcher_type::FULL ) ) );
+                job.placement = here.get_abs( src_loc );
+                job.str_values = { ACT_MULTIPLE_BUTCHER.str() };
+                you.assign_activity( job );
+                return true;
+            }
             elem.set_var( "activity_var", you.name );
             you.assign_activity( ACT_BUTCHER_FULL, 0, true );
             you.activity.targets.emplace_back( map_cursor( src_loc ), &elem );
@@ -2017,10 +2374,33 @@ static bool butcher_corpse_activity( Character &you, const tripoint_bub_ms &src_
     return false;
 }
 
-static bool chop_plank_activity( Character &you, const tripoint_bub_ms &src_loc )
+static bool chop_plank_activity( Character &you, const tripoint_bub_ms &src_loc, item *selected )
 {
-    item &best_qual = you.best_item_with_quality( qual_AXE );
+    item &best_qual = selected ? *selected : you.best_item_with_quality( qual_AXE );
     if( best_qual.is_null() ) {
+        return false;
+    }
+    if( you.is_avatar() && get_creature_tracker().continuous_projection() ) {
+        map &here = get_map();
+        if( best_qual.is_broken() || !best_qual.ammo_sufficient( &you ) ) {
+            return false;
+        }
+        for( item &log : here.i_at( src_loc ) ) {
+            if( log.typeId() != itype_log ) {
+                continue;
+            }
+            player_activity job( chop_planks_activity_actor( to_moves<int>( 20_minutes ) ) );
+            realtime::remember_tool_site( job, you, here, src_loc, item_location( you, &best_qual ) );
+            if( job.targets.empty() ) {
+                return false;
+            }
+            job.targets.emplace_back( map_cursor( src_loc ), &log );
+            if( best_qual.type->can_have_charges() ) {
+                you.consume_charges( best_qual, best_qual.type->charges_to_use() );
+            }
+            you.assign_activity( job );
+            return true;
+        }
         return false;
     }
     if( best_qual.type->can_have_charges() ) {
@@ -2558,6 +2938,435 @@ void activity_on_turn_move_loot( player_activity &act, Character &you )
     you.activity.set_to_null();
 }
 
+namespace
+{
+const activity_id ACT_UNLOAD_LOOT( "ACT_UNLOAD_LOOT" );
+
+// The activity, including its pending item locations, is serialized while
+// walking. Only the current route is transient. Never resume by stack index.
+enum loot_phase : int { scan_loot, collect_loot, unpack_loot, deliver_loot };
+
+struct loot_task {
+    Character &who;
+    map &here;
+    player_activity &job;
+    zone_manager &zones = zone_manager::get_manager();
+    const faction_id fac = _fac_id( who );
+    std::optional<bool> personal;
+    const bool tidy = job.id() == ACT_TIDY_UP;
+    const bool unpack = job.id() == ACT_UNLOAD_LOOT;
+    std::unordered_set<const item *> reserved;
+
+    loot_task( game &owner, Character &actor, map &region ) :
+        who( actor ), here( region ), job( actor.activity ) {
+        if( job.get_str_value( 0 ) == "static" ) {
+            personal = false;
+        } else if( job.get_str_value( 0 ) == "personal" ) {
+            personal = true;
+        }
+        for( const npc &other : owner.all_npcs() ) {
+            for( const auto &target : other.activity.targets ) {
+                if( target ) {
+                    reserved.insert( target.get_item() );
+                }
+            }
+        }
+    }
+
+    bool matches( const zone_type_id &type, const tripoint_abs_ms &site, const item *it = nullptr ) const {
+        return zones.loot_zone_accepts( site, type, fac, personal, it );
+    }
+
+    bool usable( const tripoint_abs_ms &site ) const {
+        if( site.z() != who.posz() || !here.inbounds( site ) || matches( zone_type_LOOT_IGNORE, site ) ) {
+            return false;
+        }
+        const auto p = here.get_bub( site );
+        if( here.dangerous_field_at( p ) || here.get_field( p, fd_fire ) ||
+            here.impassable_field_at( p ) || !here.accessible_items( p ) ||
+            !here.can_put_items( p ) || here.has_flag_furn( ter_furn_flag::TFLAG_PLANT, p ) ) {
+            return false;
+        }
+        const auto cargo = here.veh_at( p ).cargo();
+        if( !cargo ) {
+            return true;
+        }
+        const vehicle &car = cargo->vehicle();
+        return car.realtime_entity_id && !car.is_locked && !cargo->part().is_cleaner_on() &&
+               car.is_owned_by( who, true ) && !realtime::vehicle_in_motion( car ) &&
+               car.velocity == 0 && car.vertical_velocity == 0;
+    }
+
+    std::string storage( const tripoint_abs_ms &site ) const {
+        const auto p = here.get_bub( site );
+        if( const auto cargo = here.veh_at( p ).cargo() ) {
+            if( !realtime::ensure_part_identity( cargo->vehicle(), cargo->part_index() ) ) {
+                return {};
+            }
+            return std::to_string( cargo->vehicle().realtime_entity_id ) + "/" +
+                   std::to_string( cargo->part().realtime_part_id );
+        }
+        return here.ter( p ).id().str() + "/" + realtime::storage_fixture_key( here, p );
+    }
+
+    bool fits( const tripoint_abs_ms &site, const item &it ) const {
+        const auto p = here.get_bub( site );
+        if( const auto cargo = here.veh_at( p ).cargo() ) {
+            return cargo->items().free_volume() >= it.volume();
+        }
+        return here.free_volume( p ) >= it.volume() && here.i_at( p ).size() < MAX_ITEM_IN_SQUARE;
+    }
+
+    bool eligible( const item &it, const tripoint_abs_ms &from ) const {
+        if( it.is_craft() || it.typeId() == itype_disassembly || !it.is_owned_by( who, true ) ||
+            !it.made_of( phase_id::SOLID ) || it.count() <= 0 ||
+            ( it.is_favorite && matches( zone_type_LOOT_IGNORE_FAVORITES, from ) ) ) {
+            return false;
+        }
+        if( tidy ? ( !it.has_var( "activity_var" ) || it.get_var( "activity_var" ) != who.name ) :
+            it.has_var( "activity_var" ) ) {
+            return false;
+        }
+        return reserved.count( &it ) == 0;
+    }
+
+    // Unpack one loose solid per operation. Re-read stacked zone options
+    // after each transfer so a changed filter cannot empty a closed bag.
+    item *contents( item &bag, const tripoint_abs_ms &site, bool has_destination ) const {
+        if( bag.any_pockets_sealed() || who.rate_action_unload( bag ) != hint_rating::good ) {
+            return nullptr;
+        }
+        bool allowed = bag.is_corpse() && matches( zone_type_STRIP_CORPSES, site ) &&
+                       ( unpack || !has_destination );
+        bool sparse = !allowed;
+        int limit = 0;
+        for( const auto *zone : zones.get_zones_at( site, zone_type_UNLOAD_ALL, fac ) ) {
+            if( !zone->get_enabled() || ( personal && zone->get_is_personal() != *personal ) ) {
+                continue;
+            }
+            const auto &rules = dynamic_cast<const unload_options &>( zone->get_options() );
+            if( !unpack && has_destination && !rules.unload_always() ) {
+                continue;
+            }
+            allowed = true;
+            sparse &= rules.unload_sparse_only();
+            limit = std::max( limit, rules.unload_sparse_threshold() );
+        }
+        if( !allowed ) {
+            return nullptr;
+        }
+        const auto objects = bag.all_items_top( pocket_type::CONTAINER );
+        std::unordered_map<itype_id, int> counts;
+        if( sparse ) {
+            for( const item *it : objects ) {
+                ++counts[it->typeId()];
+            }
+        }
+        for( item *it : objects ) {
+            if( ( !sparse || counts[it->typeId()] <= limit ) && !it->is_irremovable() &&
+                eligible( *it, site ) && fits( site, *it ) ) {
+                return it;
+            }
+        }
+        return nullptr;
+    }
+
+    void begin_step( loot_phase phase, item_location loc, const tripoint_abs_ms &dest,
+                     const zone_type_id &type, const std::string &from, const std::string &to ) {
+        job.index = phase;
+        job.placement = dest;
+        job.position = loc->count();
+        job.str_values.resize( 2 );
+        job.str_values.insert( job.str_values.end(), { from, to, loc->typeId().str(), type.str() } );
+        job.moves_total = job.moves_left = std::max( 1, who.item_handling_cost( *loc ) );
+        job.targets = { loc };
+    }
+
+    bool plan( item_location source, const tripoint_abs_ms &site, bool carried = false ) {
+        if( !source || !eligible( *source, site ) ) {
+            return false;
+        }
+        const auto type = tidy ? zone_type_LOOT_UNSORTED : unpack ? zone_type_id() :
+                          zones.get_near_zone_type_for_item( *source, site, MAX_VIEW_DISTANCE, fac, personal );
+        const auto from = carried ? "inventory" : storage( site );
+        if( from.empty() ) {
+            return false;
+        }
+        if( !tidy ) {
+            if( item *child = contents( *source, site, !type.is_empty() ) ) {
+                begin_step( unpack_loot, item_location( source, child ), site, type, from, from );
+                return true;
+            }
+        }
+        if( type.is_empty() || ( !carried && matches( type, site, source.get_item() ) ) ||
+            ( !carried && ( !who.can_pickWeight( *source ) || !who.can_stash( *source ) ) ) ) {
+            return false;
+        }
+        const auto candidates = zones.get_near( type, site, MAX_VIEW_DISTANCE, source.get_item(), fac );
+        for( const auto &dest : get_sorted_tiles_by_distance( site, candidates ) ) {
+            if( !usable( dest ) || !matches( type, dest, source.get_item() ) || !fits( dest, *source ) ) {
+                continue;
+            }
+            const auto to = storage( dest );
+            if( !to.empty() ) {
+                begin_step( carried ? deliver_loot : collect_loot, source, dest, type, from, to );
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool select( const tripoint_abs_ms &site ) {
+        if( !usable( site ) || ( !unpack && !tidy && !matches( zone_type_LOOT_UNSORTED, site ) ) ) {
+            return false;
+        }
+        const auto p = here.get_bub( site );
+        if( const auto cargo = here.veh_at( p ).cargo() ) {
+            for( item &it : cargo->items() ) {
+                if( plan( item_location( vehicle_cursor( cargo->vehicle(), cargo->part_index() ), &it ), site ) ) {
+                    return true;
+                }
+            }
+        }
+        for( item &it : here.i_at( p ) ) {
+            if( plan( item_location( map_cursor( p ), &it ), site ) ) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool validate( const tripoint_abs_ms &from ) {
+        if( job.targets.size() != 1 || job.str_values.size() != 6 || job.position <= 0 ||
+            job.index < collect_loot || job.index > deliver_loot ||
+            job.moves_left < 0 || job.moves_left > job.moves_total || job.moves_total <= 0 ||
+            !usable( job.placement ) || storage( job.placement ) != job.str_values[3] ) {
+            return false;
+        }
+        const bool delivery = job.index == deliver_loot;
+        if( !delivery && ( !usable( from ) || storage( from ) != job.str_values[2] ) ) {
+            return false;
+        }
+        auto &loc = job.targets.front();
+        if( !loc || loc->typeId().str() != job.str_values[4] || loc->count() < job.position ||
+            !eligible( *loc, from ) || ( !loc->count_by_charges() && job.position != loc->count() ) ) {
+            return false;
+        }
+        if( delivery ) {
+            if( !loc.held_by( who ) || who.is_worn( *loc ) || who.is_wielding( *loc ) ) {
+                return false;
+            }
+        } else if( loc.held_by( who ) || loc.pos_abs() != from ||
+                   ( !tidy && !unpack && !matches( zone_type_LOOT_UNSORTED, from ) ) ) {
+            return false;
+        }
+        const zone_type_id type( job.str_values[5] );
+        if( job.index == unpack_loot ) {
+            if( tidy || job.placement != from || !loc.has_parent() ) {
+                return false;
+            }
+            auto parent = loc.parent_item();
+            return parent && eligible( *parent, from ) &&
+                   contents( *parent, from, !type.is_empty() ) == loc.get_item();
+        }
+        if( unpack || type.is_empty() || ( tidy && type != zone_type_LOOT_UNSORTED ) ||
+            !matches( type, job.placement, loc.get_item() ) ) {
+            return false;
+        }
+        // Contents and freshness may have changed during the walk. Never
+        // deliver into a category that no longer accepts this load.
+        return tidy || zones.get_near_zone_type_for_item( *loc, from, MAX_VIEW_DISTANCE,
+                       fac, personal ) == type;
+    }
+
+    bool transfer() {
+        auto source = job.targets.front();
+        if( !realtime_transfer_reachable( source, who ) ) {
+            return false;
+        }
+        if( job.index == collect_loot ) {
+            if( source->count() != job.position || !fits( job.placement, *source ) ||
+                !who.can_pickWeight( *source ) || !who.can_stash( *source ) ) {
+                return false;
+            }
+            // Never auto-wield a load. A merged stack may include the player's
+            // own supplies, so retain the number collected before merging.
+            auto carried = who.try_add( *source, nullptr, nullptr, false );
+            if( !carried ) {
+                return false;
+            }
+            source.remove_item();
+            job.targets = { carried };
+            job.index = deliver_loot;
+            job.moves_left = job.moves_total;
+            return true;
+        }
+        const auto tile = here.get_bub( job.placement );
+        if( !who.sees( here, tile ) || !here.could_see_items( tile, who ) ) {
+            return false;
+        }
+        item load = *source;
+        const bool split = load.count_by_charges() && load.charges > job.position;
+        if( split ) {
+            load.charges = job.position;
+            load.realtime_item_id = 0;
+        }
+        if( tidy ) {
+            load.erase_var( "activity_var" );
+        }
+        if( !fits( job.placement, load ) ) {
+            return false;
+        }
+        if( const auto cargo = here.veh_at( tile ).cargo() ) {
+            if( !cargo->vehicle().add_item( here, cargo->part(), load ) ) {
+                return false;
+            }
+        } else if( !here.add_item_or_charges_ret_loc( tile, load, false ) ) {
+            return false;
+        }
+        if( split ) {
+            source->charges -= job.position;
+            source.on_contents_changed();
+        } else {
+            source.remove_item();
+        }
+        job.index = scan_loot;
+        job.targets.clear();
+        job.str_values.resize( 2 );
+        job.moves_left = job.moves_total = 0;
+        return true;
+    }
+};
+} // namespace
+
+bool realtime::is_loot_job( const activity_id &job )
+{
+    return job == ACT_MOVE_LOOT || job == ACT_UNLOAD_LOOT || job == ACT_TIDY_UP;
+}
+
+bool realtime::valid_loot_walk( const player_activity &job, Character &who, map &here )
+{
+    if( !is_loot_job( job.id() ) || job.coords.empty() || job.str_values.size() != 6 ||
+        job.str_values[1] != "live_loot" || job.targets.size() != 1 || !job.targets.front() ) {
+        return false;
+    }
+    const auto &loc = job.targets.front();
+    const auto &site = job.index == deliver_loot ? job.placement : job.coords.back();
+    const auto &zones = zone_manager::get_manager();
+    const auto fac = _fac_id( who );
+    if( !here.inbounds( site ) || site.z() != who.posz() || here.dangerous_field_at( here.get_bub( site ) ) ||
+        !loc->is_owned_by( who, true ) || loc->typeId().str() != job.str_values[4] ) {
+        return false;
+    }
+    if( job.index == deliver_loot ) {
+        return loc.held_by( who ) && zones.has( zone_type_id( job.str_values[5] ), site, fac );
+    }
+    if( loc.pos_abs() != site || loc.held_by( who ) ) {
+        return false;
+    }
+    if( job.index == unpack_loot ) {
+        return zones.has( zone_type_UNLOAD_ALL, site, fac ) || zones.has( zone_type_STRIP_CORPSES, site, fac );
+    }
+    return job.index == collect_loot && ( job.id() == ACT_TIDY_UP ||
+                                          zones.has( zone_type_LOOT_UNSORTED, site, fac ) ) &&
+           zones.has( zone_type_id( job.str_values[5] ), job.placement, fac );
+}
+
+std::optional<tripoint_abs_ms> realtime::advance_loot_job( game &owner, Character &who, map &here,
+        int moves )
+{
+    auto &job = who.activity;
+    const auto scope = job.get_str_value( 0 );
+    loot_task task( owner, who, here );
+    if( here.check_vehicle_zones( who.posz() ) ) {
+        task.zones.cache_vzones( &here );
+    }
+    if( job.get_str_value( 1 ) != "live_loot" ) {
+        job.index = scan_loot;
+        job.str_values = { scope, "live_loot" };
+        job.targets.clear();
+        job.moves_left = job.moves_total = 0;
+        std::unordered_set<tripoint_abs_ms> sources;
+        const auto gather = [&]( const zone_type_id &type ) {
+            for( const auto &site : task.zones.get_near( type, who.pos_abs(), MAX_VIEW_DISTANCE,
+                    nullptr, task.fac ) ) {
+                if( site.z() != who.posz() || !here.inbounds( site ) || !task.matches( type, site ) ) {
+                    continue;
+                }
+                const auto p = here.get_bub( site );
+                const auto cargo = here.veh_at( p ).cargo();
+                if( here.has_items( p ) || ( cargo && !cargo->items().empty() ) ) {
+                    sources.insert( site );
+                }
+            }
+        };
+        if( task.tidy ) {
+            for( const auto &p : here.points_in_radius( who.pos_bub( here ), MAX_VIEW_DISTANCE, 0 ) ) {
+                const auto items = here.i_at( p );
+                const auto marked = [&]( const item &it ) {
+                    return it.has_var( "activity_var" ) && it.get_var( "activity_var" ) == who.name;
+                };
+                if( std::any_of( items.begin(), items.end(), marked ) ) {
+                    sources.insert( here.get_abs( p ) );
+                } else if( const auto cargo = here.veh_at( p ).cargo() ) {
+                    const auto stack = cargo->items();
+                    if( std::any_of( stack.begin(), stack.end(), marked ) ) {
+                        sources.insert( here.get_abs( p ) );
+                    }
+                }
+            }
+        } else if( task.unpack ) {
+            gather( zone_type_UNLOAD_ALL );
+            gather( zone_type_STRIP_CORPSES );
+        } else {
+            gather( zone_type_LOOT_UNSORTED );
+        }
+        job.coords = get_sorted_tiles_by_distance( who.pos_abs(), sources );
+        std::reverse( job.coords.begin(), job.coords.end() );
+    }
+    if( job.index == scan_loot ) {
+        // Examine at most one source tile per fixed step. Rescan after a
+        // transfer rather than incrementing an index into a mutable stack.
+        if( !job.coords.empty() ) {
+            if( !task.select( job.coords.back() ) ) {
+                job.coords.pop_back();
+                return std::nullopt;
+            }
+        } else if( task.tidy ) {
+            for( item_location &it : who.all_items_loc() ) {
+                if( it && it.has_parent() && task.plan( it, who.pos_abs(), true ) ) {
+                    job.coords.push_back( who.pos_abs() );
+                    break;
+                }
+            }
+        }
+        if( job.index == scan_loot ) {
+            if( job.id() == ACT_MOVE_LOOT ) {
+                who.add_msg_if_player( m_info, _( "%s sorted out every item possible." ), who.disp_name( false, true ) );
+            }
+            who.activity = player_activity();
+            return std::nullopt;
+        }
+    }
+    if( !job.coords.empty() && task.validate( job.coords.back() ) ) {
+        const auto target = job.index == deliver_loot ? job.placement : job.coords.back();
+        if( square_dist( who.pos_abs(), target ) > 1 ) {
+            return target;
+        }
+        job.moves_left -= std::min( job.moves_left, moves );
+        if( job.moves_left > 0 ) {
+            return std::nullopt;
+        }
+        if( task.transfer() ) {
+            who.invalidate_crafting_inventory();
+            return std::nullopt;
+        }
+    }
+    who.add_msg_if_player( m_info, _( "You can't do that right now." ) );
+    who.activity = player_activity();
+    return std::nullopt;
+}
+
 static int chop_moves( Character &you, item &it )
 {
     // quality of tool
@@ -2572,7 +3381,7 @@ static int chop_moves( Character &you, item &it )
     return moves;
 }
 
-static bool mine_activity( Character &you, const tripoint_bub_ms &src_loc )
+static bool mine_activity( Character &you, const tripoint_bub_ms &src_loc, item *selected )
 {
     std::vector<item *> mining_inv = you.items_with( [&you]( const item & itm ) {
         return ( itm.has_flag( flag_DIG_TOOL ) && !itm.type->can_use( "JACKHAMMER" ) ) ||
@@ -2602,6 +3411,13 @@ static bool mine_activity( Character &you, const tripoint_bub_ms &src_loc )
             }
         }
     }
+    if( selected ) {
+        if( std::find( mining_inv.begin(), mining_inv.end(), selected ) == mining_inv.end() ) {
+            return false;
+        }
+        chosen_item = selected;
+        powered = selected->type->can_use( "JACKHAMMER" );
+    }
     if( chosen_item == nullptr ) {
         return false;
     }
@@ -2613,6 +3429,15 @@ static bool mine_activity( Character &you, const tripoint_bub_ms &src_loc )
     if( here.move_cost( src_loc ) == 2 ) {
         // We're breaking up some flat surface like pavement, which is much easier
         moves /= 2;
+    }
+    if( you.is_avatar() && get_creature_tracker().continuous_projection() ) {
+        player_activity job( powered ? ACT_JACKHAMMER : ACT_PICKAXE, moves );
+        realtime::remember_tool_site( job, you, here, src_loc, item_location( you, chosen_item ) );
+        if( job.targets.empty() || chosen_item->is_broken() ) {
+            return false;
+        }
+        you.assign_activity( job );
+        return true;
     }
     you.assign_activity( powered ? ACT_JACKHAMMER : ACT_PICKAXE, moves );
     you.activity.targets.emplace_back( you, chosen_item );
@@ -2630,13 +3455,34 @@ static bool mop_activity( Character &you, const tripoint_bub_ms &src_loc )
     return true;
 }
 
-static bool chop_tree_activity( Character &you, const tripoint_bub_ms &src_loc )
+static bool chop_tree_activity( Character &you, const tripoint_bub_ms &src_loc, item *selected )
 {
-    item &best_qual = you.best_item_with_quality( qual_AXE );
+    item &best_qual = selected ? *selected : you.best_item_with_quality( qual_AXE );
     if( best_qual.is_null() ) {
         return false;
     }
     int moves = chop_moves( you, best_qual );
+    if( you.is_avatar() && get_creature_tracker().continuous_projection() ) {
+        map &here = get_map();
+        const bool tree = here.has_flag( ter_furn_flag::TFLAG_TREE, src_loc );
+        if( best_qual.is_broken() || !best_qual.ammo_sufficient( &you ) ||
+            ( tree && src_loc == you.pos_bub( here ) ) ||
+            ( !tree && here.ter( src_loc ) != ter_t_trunk && here.ter( src_loc ) != ter_t_stump ) ) {
+            return false;
+        }
+        const item_location tool( you, &best_qual );
+        player_activity job = tree ? player_activity( chop_tree_activity_actor( moves, tool ) ) :
+                              player_activity( chop_logs_activity_actor( moves, tool ) );
+        realtime::remember_tool_site( job, you, here, src_loc, tool );
+        if( job.targets.empty() ) {
+            return false;
+        }
+        if( best_qual.type->can_have_charges() ) {
+            you.consume_charges( best_qual, best_qual.type->charges_to_use() );
+        }
+        you.assign_activity( job );
+        return true;
+    }
     if( best_qual.type->can_have_charges() ) {
         you.consume_charges( best_qual, best_qual.type->charges_to_use() );
     }
@@ -2680,7 +3526,7 @@ static zone_type_id get_zone_for_act( const tripoint_bub_ms &src_loc, const zone
     if( act_id == ACT_MULTIPLE_CONSTRUCTION ) {
         ret = zone_type_CONSTRUCTION_BLUEPRINT;
     }
-    if( act_id == ACT_MULTIPLE_FARM ) {
+    if( act_id == ACT_MULTIPLE_FARM || act_id == ACT_FERTILIZE_PLOT ) {
         ret = zone_type_FARM_PLOT;
     }
     if( act_id == ACT_MULTIPLE_BUTCHER ) {
@@ -2710,8 +3556,304 @@ static zone_type_id get_zone_for_act( const tripoint_bub_ms &src_loc, const zone
     return ret;
 }
 
+bool realtime::vehicle_zone_job( const activity_id &job )
+{
+    return job == ACT_VEHICLE_REPAIR || job == ACT_VEHICLE_DECONSTRUCTION;
+}
+
+bool realtime::supports_zone_job( const activity_id &job )
+{
+    return vehicle_zone_job( job ) || job == ACT_MULTIPLE_CONSTRUCTION || job == ACT_MULTIPLE_DIS ||
+           job == ACT_MULTIPLE_FARM || job == ACT_FERTILIZE_PLOT ||
+           job == ACT_MULTIPLE_BUTCHER || job == ACT_MULTIPLE_FISH ||
+           job == ACT_MULTIPLE_MOP || job == ACT_MULTIPLE_MINE ||
+           job == ACT_MULTIPLE_CHOP_TREES || job == ACT_MULTIPLE_CHOP_PLANKS;
+}
+
+bool realtime::valid_zone_site( const activity_id &job, Character &who, map &here,
+                                const tripoint_abs_ms &site )
+{
+    if( !supports_zone_job( job ) || !here.inbounds( site ) || site.z() != who.posz() ) {
+        return false;
+    }
+    const auto tile = here.get_bub( site );
+    const auto fac = _fac_id( who );
+    const auto &mgr = zone_manager::get_manager();
+    if( !mgr.has( get_zone_for_act( tile, mgr, job, fac ), site, fac ) ) {
+        return false;
+    }
+    if( job == ACT_MULTIPLE_MOP ) {
+        return here.mopsafe_field_at( tile ) && here.terrain_moppable( tile ) &&
+               who.cache_has_item_with( json_flag_MOP );
+    }
+    if( here.dangerous_field_at( tile ) || who.is_underwater() ) {
+        return false;
+    }
+    if( job == ACT_MULTIPLE_FISH ) {
+        return !who.is_mounted() && !who.in_vehicle &&
+               here.has_flag_ter( ter_furn_flag::TFLAG_DEEP_WATER, tile ) &&
+               here.has_flag( ter_furn_flag::TFLAG_FISHABLE, tile );
+    }
+    if( vehicle_zone_job( job ) ) {
+        const auto vp = here.veh_at( tile );
+        if( !vp || who.in_vehicle || who.is_mounted() || who.controlling_vehicle ) {
+            return false;
+        }
+        const auto &car = vp->vehicle();
+        if( job == ACT_VEHICLE_DECONSTRUCTION ) {
+            for( const int seat : car.boarded_parts() ) {
+                if( car.abs_part_pos( car.part( seat ) ) == site ) {
+                    return false;
+                }
+            }
+        }
+        return car.realtime_entity_id && !car.is_appliance() && !car.is_locked &&
+               car.is_owned_by( who, true ) && vehicle_stationary_for_work( car );
+    }
+    if( job == ACT_MULTIPLE_CONSTRUCTION ) {
+        return !here.veh_at( tile ) && !get_creature_tracker().creature_at( tile ) &&
+               blueprint_at( who, site ).has_value();
+    }
+    if( job == ACT_MULTIPLE_DIS ) {
+        const auto items = here.i_at( tile );
+        return here.accessible_items( tile ) && here.can_put_items_ter_furn( tile ) &&
+               std::any_of( items.begin(), items.end(), [&]( const item &it ) {
+            return zone_disassembly_candidate( it, who ) ||
+                   ( it.typeId() == itype_disassembly && it.get_var( "activity_var" ) == who.name );
+        } );
+    }
+    if( job == ACT_MULTIPLE_BUTCHER ) {
+        const auto items = here.i_at( tile );
+        return std::any_of( items.begin(), items.end(), [&]( const item &it ) {
+            return it.is_corpse() && !it.has_var( "activity_var" ) && it.is_owned_by( who, true ) &&
+                   !corpse_in_use( it, &who );
+        } );
+    }
+    if( job == ACT_MULTIPLE_FARM || job == ACT_FERTILIZE_PLOT ) {
+        if( here.veh_at( tile ) ) {
+            return false;
+        }
+        if( here.has_flag_furn( ter_furn_flag::TFLAG_PLANT, tile ) ) {
+            const auto items = here.i_at( tile );
+            return std::any_of( items.begin(), items.end(), []( const item &it ) {
+                return it.is_seed();
+            } );
+        }
+        return job == ACT_MULTIPLE_FARM;
+    }
+    if( job == ACT_MULTIPLE_MINE ) {
+        return here.has_flag( ter_furn_flag::TFLAG_MINEABLE, tile ) && !here.veh_at( tile ) &&
+               !here.impassable_field_at( tile ) && !who.has_effect( effect_incorporeal );
+    }
+    if( job == ACT_MULTIPLE_CHOP_TREES ) {
+        return here.has_flag( ter_furn_flag::TFLAG_TREE, tile ) || here.ter( tile ) == ter_t_trunk ||
+               here.ter( tile ) == ter_t_stump;
+    }
+    const auto items = here.i_at( tile );
+    return std::any_of( items.begin(), items.end(), []( const item &it ) {
+        return it.typeId() == itype_log;
+    } );
+}
+
+static bool has_plot_fertilizer( Character &who, const itype_id &type )
+{
+    return !type.is_empty() && type.is_valid() && type->has_flag( flag_FERTILIZER ) &&
+           who.has_amount( type, 1 ) && ( !type->count_by_charges() || who.has_charges( type, 1 ) );
+}
+
+bool realtime::valid_zone_walk( const activity_id &job, Character &who, map &here,
+                                const tripoint_abs_ms &site, const std::string &fertilizer,
+                                const std::string &blueprint, std::uint64_t vehicle_id,
+                                std::uint64_t part_id )
+{
+    if( !valid_zone_site( job, who, here, site ) ) {
+        return false;
+    }
+    if( vehicle_zone_job( job ) ) {
+        const auto vp = here.veh_at( site );
+        if( !vp || !part_id || vp->vehicle().realtime_entity_id != vehicle_id ) {
+            return false;
+        }
+        const auto &car = vp->vehicle();
+        for( int i = 0; i < car.part_count(); ++i ) {
+            const auto &part = car.part( i );
+            if( part.realtime_part_id == part_id && !part.is_fake && !part.removed ) {
+                return car.abs_part_pos( part ) == site &&
+                       ( job != ACT_VEHICLE_REPAIR || part.is_repairable() );
+            }
+        }
+        return false;
+    }
+    if( job == ACT_MULTIPLE_CONSTRUCTION ) {
+        const auto goal = blueprint_at( who, site );
+        return goal && goal->obj().str_id.str() == blueprint;
+    }
+    if( job != ACT_FERTILIZE_PLOT ) {
+        return true;
+    }
+    const itype_id type( fertilizer );
+    return !type.is_empty() && type.is_valid() && type->has_flag( flag_FERTILIZER ) &&
+           iexamine::can_fertilize( who, here.get_bub( site ), type ).success();
+}
+
+bool realtime::valid_fertilizing( Character &who, map &here, const player_activity &job )
+{
+    const itype_id type( job.get_str_value( 0 ) );
+    if( job.id() != ACT_FERTILIZE_PLOT || job.get_str_value( 1 ) != "realtime_fertilize" ||
+        job.moves_total != to_moves<int>( 10_seconds ) || job.moves_left <= 0 ||
+        job.moves_left > job.moves_total || who.is_mounted() || who.in_vehicle ||
+        !valid_zone_site( job.id(), who, here, job.placement ) ||
+        square_dist( job.placement, who.pos_abs() ) > 1 || !has_plot_fertilizer( who, type ) ||
+        job.targets.size() != 1 || !job.targets.front() || !job.targets.front()->is_seed() ||
+        job.targets.front().where() != item_location::type::map ||
+        job.targets.front().pos_abs() != job.placement ) {
+        return false;
+    }
+    const auto tile = here.get_bub( job.placement );
+    return here.furn( tile ).id().str() == job.get_str_value( 2 ) &&
+           iexamine::can_fertilize( who, tile, type ).success();
+}
+
+void realtime::plan_fertilizing( Character &who, map &here )
+{
+    player_activity &job = who.activity;
+    const itype_id type( job.get_str_value( 0 ) );
+    if( job.str_values.size() != 1 || !has_plot_fertilizer( who, type ) ) {
+        job.set_to_null();
+        return;
+    }
+    const auto sites = zone_manager::get_manager().get_near( zone_type_FARM_PLOT, who.pos_abs() );
+    for( const auto &site : get_sorted_tiles_by_distance( who.pos_abs(), sites ) ) {
+        if( !valid_zone_site( job.id(), who, here, site ) ) {
+            continue;
+        }
+        const auto tile = here.get_bub( site );
+        if( !iexamine::can_fertilize( who, tile, type ).success() ) {
+            continue;
+        }
+        if( square_dist( who.pos_abs(), site ) > 1 ) {
+            const auto route = route_adjacent( who, tile );
+            if( route.empty() ) {
+                continue;
+            }
+            job.placement = site;
+            who.set_destination( route, job );
+            job.set_to_null();
+            return;
+        }
+        // valid_zone_site found a seed, and can_fertilize requires at most one item.
+        job.placement = site;
+        auto items = here.i_at( tile );
+        job.targets = { item_location( map_cursor( tile ), &*items.begin() ) };
+        job.str_values = { type.str(), "realtime_fertilize", here.furn( tile ).id().str() };
+        job.moves_left = job.moves_total = to_moves<int>( 10_seconds );
+        return;
+    }
+    who.add_msg_if_player( m_info, _( "You fertilized every plot you could." ) );
+    job.set_to_null();
+}
+
+void realtime::fetch_zone_tool( Character &who, map &here )
+{
+    if( who.activity.id() != ACT_FETCH_REQUIRED || who.backlog.empty() ||
+        !supports_zone_job( who.backlog.front().id() ) ) {
+        return;
+    }
+    const player_activity &parent = who.backlog.front();
+    const activity_id job = parent.id();
+    const auto site = parent.placement;
+    // A guest returning from a supply trip must still satisfy the native
+    // requirement, but only the original ground item may fulfill this leg.
+    const bool peer = &who != &get_avatar() && who.is_avatar();
+    const bool returning = peer && !who.activity.targets.empty();
+    const item_location reserved = returning ? who.activity.targets.front() : item_location();
+    const bool allowed = job != ACT_MULTIPLE_MOP && job != ACT_FERTILIZE_PLOT &&
+                         valid_zone_site( job, who, here, site ) &&
+                         !parent.str_values.empty() && requirement_id( parent.str_values.front() ).is_valid();
+    // requirements_map needs the native requirement on the backlog. Do not persist a
+    // dynamically generated requirement ID during travel; replan from the parent.
+    std::vector<std::tuple<tripoint_bub_ms, itype_id, int>> candidates;
+    if( allowed ) {
+        candidates = requirements_map( who );
+    }
+    who.activity = player_activity();
+    who.backlog.pop_front();
+    const auto from = who.pos_bub( here );
+    std::stable_sort( candidates.begin(), candidates.end(), [&]( const auto &a, const auto &b ) {
+        return square_dist( from, std::get<0>( a ) ) < square_dist( from, std::get<0>( b ) );
+    } );
+    for( const auto &candidate : candidates ) {
+        const auto tile = std::get<0>( candidate );
+        if( !here.inbounds( tile ) || tile.z() != from.z() || here.dangerous_field_at( tile ) ||
+            !here.accessible_items( tile ) ) {
+            continue;
+        }
+        if( returning && ( !reserved || reserved.pos_abs() != here.get_abs( tile ) ||
+                           square_dist( from, tile ) > 1 ) ) {
+            continue;
+        }
+        for( item &tool : here.i_at( tile ) ) {
+            if( ( returning && reserved.get_item() != &tool ) ||
+                tool.typeId() != std::get<1>( candidate ) || !usable_zone_tool( who, job, tool ) ) {
+                continue;
+            }
+            if( square_dist( from, tile ) > 1 ) {
+                const auto route = route_adjacent( who, tile );
+                if( route.empty() ) {
+                    continue;
+                }
+                player_activity destination( job );
+                destination.placement = site;
+                if( peer ) {
+                    destination.targets.emplace_back( map_cursor( tile ), &tool );
+                    destination.str_values = { "realtime_peer_fetch" };
+                }
+                who.set_destination( route, destination );
+                return;
+            }
+            item_location source( map_cursor( tile ), &tool );
+            if( !realtime_transfer_reachable( source, who ) ) {
+                continue;
+            }
+            player_activity next( job );
+            if( ( job == ACT_MULTIPLE_CONSTRUCTION || vehicle_zone_job( job ) ) && tool.count_by_charges() ) {
+                item portion = tool;
+                const int quantity = std::min( tool.charges, std::get<2>( candidate ) );
+                portion.charges = quantity;
+                if( quantity < tool.charges ) {
+                    portion.realtime_item_id = 0;
+                }
+                if( quantity <= 0 || !who.can_pickWeight( portion ) ||
+                    ( who.has_weapon() && !who.can_stash( portion ) ) || !who.try_add( portion ) ) {
+                    continue;
+                }
+                if( quantity < tool.charges ) {
+                    tool.charges -= quantity;
+                } else {
+                    source.remove_item();
+                }
+            } else {
+                const item_location carried = who.try_add( tool );
+                if( !carried ) {
+                    continue;
+                }
+                source.remove_item();
+                if( peer && ( job == ACT_MULTIPLE_FISH || job == ACT_MULTIPLE_MINE ||
+                              job == ACT_MULTIPLE_CHOP_TREES || job == ACT_MULTIPLE_CHOP_PLANKS ) ) {
+                    // The trip to the work site now follows the same path as
+                    // an explicit selection of this tool in the inventory.
+                    next.targets = { carried };
+                }
+            }
+            who.invalidate_crafting_inventory();
+            who.assign_activity( next );
+            return;
+        }
+    }
+    who.add_msg_if_player( m_info, _( "You can't do that right now." ) );
+}
+
 /** Determine all locations for this generic activity */
-/** Returns locations */
 static std::unordered_set<tripoint_abs_ms> generic_multi_activity_locations(
     Character &you, const activity_id &act_id )
 {
@@ -2787,7 +3929,8 @@ static std::unordered_set<tripoint_abs_ms> generic_multi_activity_locations(
         zone_type_id zone_type = get_zone_for_act( tripoint_bub_ms::zero, mgr, act_id, _fac_id( you ) );
         src_set = mgr.get_near( zone_type, abspos, MAX_VIEW_DISTANCE, nullptr, _fac_id( you ) );
         // multiple construction will form a list of targets based on blueprint zones and unfinished constructions
-        if( act_id == ACT_MULTIPLE_CONSTRUCTION ) {
+        if( act_id == ACT_MULTIPLE_CONSTRUCTION &&
+            !( you.is_avatar() && get_creature_tracker().continuous_projection() ) ) {
             for( const tripoint_bub_ms &elem : here.points_in_radius( localpos, MAX_VIEW_DISTANCE ) ) {
                 partial_con *pc = here.partial_con_at( elem );
                 if( pc ) {
@@ -3023,6 +4166,10 @@ static requirement_check_result generic_multi_activity_check_requirement(
                     reqs = vpi.removal_requirements();
                 } else if( reason == do_activity_reason::NEEDS_VEH_REPAIR ) {
                     reqs = vpi.repair_requirements();
+                    if( you.is_avatar() && get_creature_tracker().continuous_projection() ) {
+                        const auto &part = veh->part( you.activity_vehicle_part_index );
+                        reqs = reqs * part.get_base().repairable_levels();
+                    }
                 }
             }
             const requirement_id req_id( std::to_string( reqs.make_hash() ) );
@@ -3092,6 +4239,8 @@ static requirement_check_result generic_multi_activity_check_requirement(
                            reason == do_activity_reason::NEEDS_TREE_CHOPPING ||
                            reason == do_activity_reason::NEEDS_VEH_DECONST ||
                            reason == do_activity_reason::NEEDS_VEH_REPAIR ||
+                           ( reason == do_activity_reason::NEEDS_FISHING &&
+                             you.is_avatar() && get_creature_tracker().continuous_projection() ) ||
                            reason == do_activity_reason::NEEDS_MINING;
         // is it even worth fetching anything if there isn't enough nearby?
         if( !are_requirements_nearby( tool_pickup ? loot_zone_spots : combined_spots, what_we_need, you,
@@ -3127,6 +4276,12 @@ static requirement_check_result generic_multi_activity_check_requirement(
                 player_activity &act_prev = you.backlog.front();
                 act_prev.str_values.push_back( what_we_need.str() );
                 act_prev.values.push_back( static_cast<int>( reason ) );
+                // Live zone tools go into inventory. They do not need a drop-off tile.
+                if( you.is_avatar() && get_creature_tracker().continuous_projection() &&
+                    realtime::supports_zone_job( act_id ) ) {
+                    act_prev.placement = src;
+                    return requirement_check_result::RETURN_EARLY;
+                }
                 // come back here after successfully fetching your stuff
                 if( act_prev.coords.empty() ) {
                     std::vector<tripoint_bub_ms> local_src_set;
@@ -3167,7 +4322,7 @@ static requirement_check_result generic_multi_activity_check_requirement(
 /** Returns true if this multi activity may be processed further */
 static bool generic_multi_activity_do(
     Character &you, const activity_id &act_id, const activity_reason_info &act_info,
-    const tripoint_abs_ms &src, const tripoint_bub_ms &src_loc )
+    const tripoint_abs_ms &src, const tripoint_bub_ms &src_loc, item_location selected )
 {
     // If any of the following activities return without processing
     // then they MUST return true here, to stop infinite loops.
@@ -3177,18 +4332,47 @@ static bool generic_multi_activity_do(
     const zone_data *zone =
         mgr.get_zone_at( src, get_zone_for_act( src_loc, mgr, act_id, _fac_id( you ) ), _fac_id( you ) );
     map &here = get_map();
+    const bool live_farm = act_id == ACT_MULTIPLE_FARM && you.is_avatar() &&
+                           get_creature_tracker().continuous_projection();
     // something needs to be done, now we are there.
     // it was here earlier, in the space of one turn, maybe it got harvested by someone else.
     if( ( ( reason == do_activity_reason::NEEDS_HARVESTING ) ||
           ( reason == do_activity_reason::NEEDS_CUT_HARVESTING ) ) &&
         here.has_flag_furn( ter_furn_flag::TFLAG_GROWTH_HARVEST, src_loc ) ) {
-        iexamine::harvest_plant( you, src_loc, true );
+        iexamine::harvest_plant( you, src_loc, !live_farm );
+        if( live_farm ) {
+            if( you.activity ) {
+                you.backlog.emplace_front( act_id );
+            }
+            return false;
+        }
     } else if( ( reason == do_activity_reason::NEEDS_CLEARING ) &&
                here.has_flag_furn( ter_furn_flag::TFLAG_GROWTH_OVERGROWN, src_loc ) ) {
         iexamine::clear_overgrown( you, src_loc );
+        if( live_farm ) {
+            if( you.activity ) {
+                you.backlog.emplace_front( act_id );
+            }
+            return false;
+        }
     } else if( reason == do_activity_reason::NEEDS_TILLING &&
                here.has_flag( ter_furn_flag::TFLAG_PLOWABLE, src_loc ) &&
                you.has_quality( qual_DIG, 1 ) && !here.has_furn( src_loc ) ) {
+        if( live_farm ) {
+            item &dig = you.best_item_with_quality( qual_DIG );
+            if( dig.is_null() || dig.is_broken() ) {
+                return true;
+            }
+            const item_location tool( you, &dig );
+            player_activity job( churn_activity_actor( 18000, tool ) );
+            job.targets = { tool };
+            job.placement = src;
+            job.str_values = { "realtime_till", here.ter( src_loc ).id().str(),
+                               here.furn( src_loc ).id().str(), dig.typeId().str() };
+            you.assign_activity( job );
+            you.backlog.emplace_front( act_id );
+            return false;
+        }
         you.assign_activity( churn_activity_actor( 18000, item_location() ) );
         you.backlog.emplace_front( act_id );
         you.activity.placement = src;
@@ -3198,6 +4382,9 @@ static bool generic_multi_activity_do(
         for( const zone_data &zone : zones ) {
             const itype_id seed =
                 dynamic_cast<const plot_options &>( zone.get_options() ).get_seed();
+            if( live_farm && ( seed.is_empty() || !seed.is_valid() || !seed->seed ) ) {
+                continue;
+            }
             std::vector<item *> seed_inv = you.cache_get_items_with( "is_seed", itype_id( seed ), {},
                                            &item::is_seed );
             if( seed_inv.empty() ) {
@@ -3213,7 +4400,7 @@ static bool generic_multi_activity_do(
             return false;
         }
     } else if( reason == do_activity_reason::NEEDS_CHOPPING && you.has_quality( qual_AXE, 1 ) ) {
-        if( chop_plank_activity( you, src_loc ) ) {
+        if( chop_plank_activity( you, src_loc, selected.get_item() ) ) {
             you.backlog.emplace_front( act_id );
             return false;
         }
@@ -3238,6 +4425,9 @@ static bool generic_multi_activity_do(
             return false;
         }
     } else if( reason == do_activity_reason::CAN_DO_CONSTRUCTION ) {
+        if( you.is_avatar() && get_creature_tracker().continuous_projection() ) {
+            return !act_info.con_idx || !start_realtime_blueprint( you, act_info.con_idx->obj(), src_loc );
+        }
         if( here.partial_con_at( src_loc ) ) {
             you.backlog.emplace_front( act_id );
             you.assign_activity( ACT_BUILD );
@@ -3261,11 +4451,31 @@ static bool generic_multi_activity_do(
             return false;
         }
     } else if( reason == do_activity_reason::NEEDS_TREE_CHOPPING && you.has_quality( qual_AXE, 1 ) ) {
-        if( chop_tree_activity( you, src_loc ) ) {
+        if( chop_tree_activity( you, src_loc, selected.get_item() ) ) {
             you.backlog.emplace_front( act_id );
             return false;
         }
     } else if( reason == do_activity_reason::NEEDS_FISHING && you.has_quality( qual_FISHING_ROD, 1 ) ) {
+        if( you.is_avatar() && get_creature_tracker().continuous_projection() ) {
+            item_location rod = selected ? selected : zone_fishing_rod( you );
+            if( !rod || !realtime::valid_zone_site( act_id, you, here, src ) ) {
+                return true;
+            }
+            player_activity work( ACT_FISH, to_moves<int>( 5_hours ), 0, 0, rod->tname() );
+            work.coord_set = g->get_fishable_locations_abs( MAX_VIEW_DISTANCE, src_loc );
+            if( !work.coord_set.count( src ) ) {
+                return true;
+            }
+            work.targets.push_back( rod );
+            work.placement = src;
+            work.str_values = { "realtime_tool", here.ter( src_loc ).id().str(),
+                                here.furn( src_loc ).id().str(), rod->typeId().str(), act_id.str() };
+            work.values = { 0 };
+            you.activity = player_activity();
+            you.backlog.emplace_front( act_id );
+            you.assign_activity( work );
+            return false;
+        }
         you.backlog.emplace_front( act_id );
         // we don't want to keep repeating the fishing activity, just piggybacking on this functions structure to find requirements.
         you.activity = player_activity();
@@ -3275,11 +4485,25 @@ static bool generic_multi_activity_do(
         you.activity.targets.emplace_back( you, &best_rod );
         you.activity.coord_set =
             g->get_fishable_locations_abs( MAX_VIEW_DISTANCE, src_loc );
+        if( you.is_npc() && get_creature_tracker().continuous_projection() ) {
+            const map &world = get_map();
+            you.activity.placement = world.get_abs( src_loc );
+            you.activity.str_values = { "realtime_tool", world.ter( src_loc ).id().str(),
+                                        world.furn( src_loc ).id().str(), best_rod.typeId().str() };
+            you.activity.values = { 0, 0 }; // Practice seconds and fractional work milliseconds.
+        }
         return false;
     } else if( reason == do_activity_reason::NEEDS_MINING ) {
         // if have enough batteries to continue etc.
+        if( you.is_avatar() && get_creature_tracker().continuous_projection() ) {
+            if( mine_activity( you, src_loc, selected.get_item() ) ) {
+                you.backlog.emplace_front( act_id );
+                return false;
+            }
+            return true;
+        }
         you.backlog.emplace_front( act_id );
-        if( mine_activity( you, src_loc ) ) {
+        if( mine_activity( you, src_loc, selected.get_item() ) ) {
             return false;
         }
     } else if( reason == do_activity_reason::NEEDS_MOP ) {
@@ -3289,13 +4513,17 @@ static bool generic_multi_activity_do(
         }
     } else if( reason == do_activity_reason::NEEDS_VEH_DECONST ) {
         if( vehicle_activity( you, src_loc, you.activity_vehicle_part_index, 'o' ) ) {
-            you.backlog.emplace_front( act_id );
+            if( !you.is_avatar() || !get_creature_tracker().continuous_projection() ) {
+                you.backlog.emplace_front( act_id );
+            }
             return false;
         }
         you.activity_vehicle_part_index = -1;
     } else if( reason == do_activity_reason::NEEDS_VEH_REPAIR ) {
         if( vehicle_activity( you, src_loc, you.activity_vehicle_part_index, 'r' ) ) {
-            you.backlog.emplace_front( act_id );
+            if( !you.is_avatar() || !get_creature_tracker().continuous_projection() ) {
+                you.backlog.emplace_front( act_id );
+            }
             return false;
         }
 
@@ -3309,6 +4537,10 @@ static bool generic_multi_activity_do(
                 you.lighting_craft_speed_multiplier( to_craft->get_making() ) > 0 ) {
                 player_activity act = player_activity( craft_activity_actor( to_craft, false ) );
                 you.assign_activity( act );
+                if( get_creature_tracker().continuous_projection() && !you.activity ) {
+                    // A failed start must not immediately requeue the same project.
+                    return false;
+                }
                 you.backlog.emplace_front( ACT_MULTIPLE_CRAFT );
                 you.backlog.front().auto_resume = true;
                 return false;
@@ -3316,6 +4548,36 @@ static bool generic_multi_activity_do(
         }
     } else if( reason == do_activity_reason::NEEDS_DISASSEMBLE ) {
         map_stack items = here.i_at( src_loc );
+        if( you.is_avatar() && get_creature_tracker().continuous_projection() ) {
+            you.invalidate_crafting_inventory();
+            for( item &elem : items ) {
+                item_location source( map_cursor( src_loc ), &elem );
+                if( !zone_disassembly_candidate( elem, you ) || !realtime_transfer_reachable( source, you ) ||
+                    !you.can_disassemble( elem, you.crafting_inventory() ).success() ) {
+                    continue;
+                }
+                const bool resume = elem.typeId() == itype_disassembly;
+                const recipe &r = resume ? elem.get_making() : recipe_dictionary::get_uncraft( elem.typeId() );
+                const int qty = resume ? elem.get_making_batch_size() :
+                                elem.count_by_charges() ? elem.charges : 1;
+                const int64_t cost = r.time_to_craft_moves( you, recipe_time_flag::ignore_proficiencies );
+                if( qty < 1 || cost < 0 || cost > std::numeric_limits<int>::max() / qty ) {
+                    continue;
+                }
+                player_activity job( disassemble_activity_actor( static_cast<int>( cost * qty ) ) );
+                job.targets.push_back( source );
+                job.placement = here.get_abs( src_loc );
+                job.position = qty;
+                job.index = 0;
+                job.str_values = { "realtime_single_disassembly", ACT_MULTIPLE_DIS.str() };
+                you.assign_activity( job );
+                if( you.activity.id() == job.id() ) {
+                    you.backlog.emplace_front( ACT_MULTIPLE_DIS );
+                }
+                return false;
+            }
+            return true;
+        }
         for( item &elem : items ) {
             if( elem.is_disassemblable() ) {
                 // Disassemble the checked one.
@@ -3362,9 +4624,49 @@ bool generic_multi_activity_handler( player_activity &act, Character &you, bool 
     const tripoint_abs_ms abspos = here.get_abs( you.pos_bub() );
     // NOLINTNEXTLINE(performance-unnecessary-copy-initialization)
     activity_id activity_to_restore = act.id();
+    // Inventory-originated zone orders keep the requested tool. The ordinary
+    // zone menu still lets the native planner choose from the full inventory.
+    const bool returning = act.get_str_value( 0 ) == "realtime_peer_fetch";
+    const auto original_site = act.placement;
+    item_location selected;
+    if( act.get_str_value( 0 ) == "realtime_peer_zone" ) {
+        if( act.targets.size() != 1 || !act.targets.front() || !act.targets.front().held_by( you ) ||
+            !realtime_transfer_reachable( act.targets.front(), you ) ||
+            !realtime::zone_tool_supports( activity_to_restore, *act.targets.front(), you ) ) {
+            if( !check_only ) {
+                you.cancel_activity();
+            }
+            return false;
+        }
+        selected = act.targets.front();
+    }
     // Nuke the current activity, leaving the backlog alone
     if( !check_only ) {
         you.activity = player_activity();
+    }
+    if( activity_to_restore == ACT_MULTIPLE_READ && you.is_npc() &&
+        get_creature_tracker().continuous_projection() ) {
+        // Don't scan the entire view radius between chapters when the
+        // reader already has enough light. Otherwise use native routing.
+        item_location book = study_book( you );
+        if( !book ) {
+            if( !check_only ) {
+                check_npc_revert( you );
+            }
+            return false;
+        }
+        if( !here.dangerous_field_at( you.pos_bub() ) &&
+            you.check_read_condition( *book ) == read_condition_result::SUCCESS ) {
+            if( check_only ) {
+                return true;
+            }
+            item_location device;
+            you.backlog.emplace_front( activity_to_restore );
+            const time_duration chapter = you.as_npc()->time_to_read( *book, you );
+            you.assign_activity( read_activity_actor( chapter, book, device, true,
+                                 you.getID().get_value() ) );
+            return false;
+        }
     }
     // now we setup the target spots based on which activity is occurring
     // the set of target work spots - potentially after we have fetched required tools.
@@ -3391,7 +4693,15 @@ bool generic_multi_activity_handler( player_activity &act, Character &you, bool 
 
     failure_reasons reason;
 
+    const bool live_zone = you.is_avatar() && get_creature_tracker().continuous_projection() &&
+                           realtime::supports_zone_job( activity_to_restore );
     for( const tripoint_abs_ms &src : src_sorted ) {
+        if( returning && src != original_site ) {
+            continue;
+        }
+        if( live_zone && !realtime::valid_zone_site( activity_to_restore, you, here, src ) ) {
+            continue;
+        }
         const tripoint_bub_ms &src_loc = here.get_bub( src );
         if( !here.inbounds( src_loc ) && !check_only ) {
             if( !here.inbounds( you.pos_bub() ) ) {
@@ -3414,6 +4724,11 @@ bool generic_multi_activity_handler( player_activity &act, Character &you, bool 
         }
         activity_reason_info act_info = can_do_activity_there( activity_to_restore, you,
                                         src_loc, MAX_VIEW_DISTANCE );
+        if( live_zone && activity_to_restore == ACT_MULTIPLE_MOP && !act_info.can_do &&
+            act_info.reason == do_activity_reason::NEEDS_MOP ) {
+            you.add_msg_if_player( m_info, _( "You can't do that right now." ) );
+            return false;
+        }
         // see activity_handlers.h enum for requirement_check_result
         const requirement_check_result req_res = generic_multi_activity_check_requirement(
                     you, activity_to_restore, act_info, src, src_loc, src_set, check_only );
@@ -3479,7 +4794,11 @@ bool generic_multi_activity_handler( player_activity &act, Character &you, bool 
                 // we don't need to check for safe mode,
                 // activity will be restarted only if
                 // player arrives on destination tile
-                you.set_destination( route, player_activity( activity_to_restore ) );
+                player_activity destination( activity_to_restore );
+                if( live_zone ) {
+                    destination.placement = src;
+                }
+                you.set_destination( route, destination );
                 return true;
             }
         }
@@ -3498,7 +4817,7 @@ bool generic_multi_activity_handler( player_activity &act, Character &you, bool 
             return false;
         }
         if( !check_only ) {
-            if( !generic_multi_activity_do( you, activity_to_restore, act_info, src, src_loc ) ) {
+            if( !generic_multi_activity_do( you, activity_to_restore, act_info, src, src_loc, selected ) ) {
                 // if the activity was successful
                 // then a new activity was assigned
                 // and the backlog was given the multi-act

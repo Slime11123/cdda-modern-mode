@@ -1,4 +1,5 @@
 #include "messages.h"
+#include "realtime_messages.h"
 
 #include <algorithm>
 #include <array>
@@ -185,7 +186,8 @@ class messages_impl
                 return;
             }
 
-            if( type == m_debug && !debug_mode ) {
+            if( ( type == m_debug && !debug_mode ) ||
+                realtime::scoped_player_messages::redirect( msg ) ) {
                 return;
             }
 

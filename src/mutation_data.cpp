@@ -28,6 +28,7 @@
 #include "string_formatter.h"
 #include "trait_group.h"
 #include "translations.h"
+#include "realtime_modal_input.h"
 #include "uilist.h"
 #include "weighted_list.h"
 
@@ -835,7 +836,7 @@ const mutation_variant *mutation_branch::pick_variant_menu() const
         return nullptr;
     }
     uilist menu;
-    menu.allow_cancel = false;
+    menu.allow_cancel = realtime::live_menu_active();
     menu.desc_enabled = true;
     menu.text = string_format( _( "Pick variant for: %s" ), name() );
     std::vector<const mutation_variant *> options;
@@ -848,6 +849,9 @@ const mutation_variant *mutation_branch::pick_variant_menu() const
     }
     menu.query();
 
+    if( menu.ret < 0 || static_cast<size_t>( menu.ret ) >= options.size() ) {
+        return nullptr;
+    }
     return options[menu.ret];
 }
 
