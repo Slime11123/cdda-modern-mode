@@ -2,6 +2,8 @@
 #ifndef CATA_SRC_VEHICLE_H
 #define CATA_SRC_VEHICLE_H
 
+#include "realtime_vehicle.h"
+
 #include <array>
 #include <climits>
 #include <cstdint>
@@ -199,25 +201,26 @@ enum towing_point_side : int {
 class towing_data
 {
     private:
-        vehicle *towing;
-        vehicle *towed_by;
+        safe_reference<vehicle> towing;
+        safe_reference<vehicle> towed_by;
     public:
-        explicit towing_data( vehicle *towed_veh = nullptr, vehicle *tower_veh = nullptr ) :
-            towing( towed_veh ), towed_by( tower_veh ) {}
         vehicle *get_towed_by() const {
-            return towed_by;
+            return towed_by.get();
         }
         bool set_towing( vehicle *tower_veh, vehicle *towed_veh );
         vehicle *get_towed() const {
-            return towing;
+            return towing.get();
         }
         void clear_towing() {
-            towing = nullptr;
-            towed_by = nullptr;
+            towing = {};
+            towed_by = {};
+            other_towing_point = tripoint_bub_ms::zero;
+            pending_tower_id = 0;
         }
         towing_point_side tow_direction = NUM_TOW_TYPES;
         // temp variable used for saving/loading
         tripoint_bub_ms other_towing_point;
+        std::uint64_t pending_tower_id = 0;
 };
 
 struct bounding_box {
@@ -300,6 +303,9 @@ struct vehicle_part {
             tripoint_rel_ms mount; // if value is tripoint_rel_ms::zero this is the pivot
             units::angle face_dir; // direction relative to the carrier vehicle
             std::string veh_name;  // carried vehicle name this part belongs to
+            std::uint64_t realtime_vehicle_id = 0;
+            std::uint64_t realtime_part_id = 0;
+            std::uint64_t realtime_last_part = 0;
 
             void deserialize( const JsonObject &data );
             void serialize( JsonOut &json ) const;
@@ -487,6 +493,9 @@ struct vehicle_part {
         /** parts are considered broken at zero health */
         bool is_broken() const;
 
+        // The native cleaners store the cycle start in the load's birthday.
+        static constexpr time_duration cleaning_cycle = 90_minutes;
+
         /** Is this an enabled autoclave, dishwasher, or washing machine? */
         bool is_cleaner_on() const;
 
@@ -516,6 +525,8 @@ struct vehicle_part {
          * so our indices can remain consistent.
          */
         bool removed = false; // NOLINT(cata-serialize)
+        // Allocated when a work order first targets this part. Survives vector compaction.
+        std::uint64_t realtime_part_id = 0;
         bool enabled = true;
 
         /** ID of player passenger */
@@ -545,6 +556,9 @@ struct vehicle_part {
         time_point last_disconnected = calendar::before_time_starts;
 
         time_point last_charged = calendar::turn;
+        // Progress towards the next whole kJ drawn, and paid output in sevenths of a kJ.
+        int realtime_recharge_j = 0;
+        int realtime_recharge_sevenths = 0;
 
     private:
         // part type definition
@@ -991,7 +1005,7 @@ class vehicle
         // deserializes vehicle from json (including parts)
         void deserialize( const JsonObject &data );
         // deserializes parts from json to parts vector (clearing it first)
-        void deserialize_parts( const JsonArray &data );
+        void deserialize_parts( const JsonArray &data, bool require_all = false );
         // Vehicle parts list - all the parts on a single tile
         int print_part_list( const catacurses::window &win, int y1, int max_y, int width,
                              int p,
@@ -1155,7 +1169,7 @@ class vehicle
 
         // remove a vehicle specified by a list of part indices
         bool remove_carried_vehicle( map &here, const std::vector<int> &carried_parts,
-                                     const std::vector<int> &racks );
+                                     const std::vector<int> &racks, bool check_space = false );
         // split the current vehicle into up to four vehicles if they have no connection other
         // than the structure part at exclude
         bool find_and_split_vehicles( map &here, std::set<int> exclude );
@@ -1474,7 +1488,7 @@ class vehicle
         std::vector<int> boarded_parts() const;
 
         // get a list of part indices and Creature pointers with a rider
-        std::vector<rider_data> get_riders() const;
+        std::vector<rider_data> get_riders( bool by_passenger_id = false ) const;
 
         // is given character a passenger of this vehicle
         bool is_passenger( Character &c ) const;
@@ -1547,6 +1561,11 @@ class vehicle
         int consumption_per_hour( const itype_id &ftype, units::energy fuel_per_s ) const;
 
         void consume_fuel( map &here, int load, bool idling );
+        void consume_realtime_drive( map &here, int milliseconds );
+    private:
+        void consume_engine_energy( double st, double load, bool idling );
+        void apply_driver_effort( map &here, int load, double st, bool require_driver );
+    public:
 
         /**
          * Maps used fuel to its basic (unscaled by load/strain) consumption.
@@ -1588,7 +1607,7 @@ class vehicle
         units::power active_reactor_epower( map &here ) const;
         // Produce and consume electrical power, with excess power stored or
         // taken from batteries.
-        void power_parts( map &here );
+        void power_parts( map &here, std::optional<time_duration> realtime_elapsed = std::nullopt );
 
         // Current and total battery power (kJ) level as a pair
         std::pair<int, int> battery_power_level( ) const;
@@ -1822,6 +1841,8 @@ class vehicle
         // idle fuel consumption
         // @param on_map if true vehicle processes noise/smoke and updates time
         void idle( map &here, bool on_map );
+        void idle( map &here, bool on_map, bool realtime_second,
+                   time_duration accessory_time = 1_turns );
         // continuous processing for running vehicle alarms
         void alarm( map &here );
         // leak from broken tanks
@@ -1865,7 +1886,8 @@ class vehicle
         // Handle given part collision with vehicle, monster/NPC/player or terrain obstacle
         // Returns collision, which has type, impulse, part, & target.
         veh_collision part_collision( map &here, int part, const tripoint_abs_ms &p,
-                                      bool just_detect, bool bash_floor );
+                                      bool just_detect, bool bash_floor,
+                                      std::optional<Creature *> swept_target = std::nullopt );
 
         // Process the trap beneath
         void handle_trap( map *here, const tripoint_bub_ms &p, vehicle_part &vp_wheel );
@@ -2106,7 +2128,7 @@ class vehicle
         item get_folded_item( map &here ) const;
         // restores vehicle parts from a folded item
         // @returns true if succeeded
-        bool restore_folded_parts( const item &it );
+        bool restore_folded_parts( const item &it, bool require_all = false );
 
         //true if an alarm part is installed on the vehicle
         bool has_security_working( map &here ) const;
@@ -2123,18 +2145,20 @@ class vehicle
         void beeper_sound( map &here ) const;
         void play_music( map &here ) const;
         void play_chimes( map &here ) const;
-        void operate_planter( map &here );
+        // One accepted sweep step, keyed by the physical mount shared by stacked parts.
+        using implement_step = std::map<point_rel_ms, tripoint_abs_ms>;
+        void operate_planter( map &here, const implement_step *entered = nullptr );
         void autopilot_patrol_check( map &here );
         void toggle_autopilot( map &here );
         void enable_patrol( map &here );
         void toggle_tracking();
         void display_effects();
         //scoop operation,pickups, battery drain, etc.
-        void operate_scoop( map &here );
-        void operate_reaper( map &here );
+        void operate_scoop( map &here, const implement_step *entered = nullptr );
+        void operate_reaper( map &here, const implement_step *entered = nullptr );
         // for destroying any terrain around vehicle part. Automated mining tool.
         void crash_terrain_around( map &here );
-        void transform_terrain( map &here );
+        void transform_terrain( map &here, const implement_step *entered = nullptr );
         //main method for the control of individual engines
         void control_engines( map &here );
         //returns whether the engine is enabled or not, and has fueltype
@@ -2173,8 +2197,9 @@ class vehicle
         rl_vec2d move_vec() const;
         // As above, but calculated for the actually used variable `dir`
         rl_vec2d dir_vec() const;
-        // update vehicle parts as the vehicle moves
-        void on_move( map &here );
+        // Classic moves operate at the current position. A continuous move supplies
+        // only the mount crossings it committed, possibly none during a turn.
+        void on_move( map &here, const std::vector<implement_step> *path = nullptr );
         // move the vehicle on the map. Returns updated pointer to self.
         vehicle *act_on_map( map &here );
         // check if the vehicle should be falling or is in water
@@ -2225,6 +2250,9 @@ class vehicle
         bool refresh_zones();
 
         bounding_box get_bounding_box( bool use_precalc = true, bool no_fake = false );
+        bounding_box cached_mount_bounds() const {
+            return { mount_min, mount_max };
+        }
         // Retroactively pass time spent outside bubble
         // Funnels, solar panels
         void update_time( map &here, const time_point &update_to );
@@ -2295,7 +2323,8 @@ class vehicle
         std::set<int> advance_precalc_mounts( const point_sm_ms &new_pos, map *here,
                                               const tripoint_bub_ms &src,
                                               const tripoint_rel_ms &dp, int ramp_offset,
-                                              bool adjust_pos, std::set<int> parts_to_move );
+                                              bool adjust_pos, std::set<int> parts_to_move,
+                                              bool continuous = false );
         // make sure the vehicle is supported across z-levels or on the same z-level
         bool level_vehicle( map &here );
 
@@ -2477,6 +2506,17 @@ class vehicle
         bool all_wheels_on_one_axis = false; // NOLINT(cata-serialize)
         // at least one engine is on, of any type
         bool engine_on = false;
+        std::optional<realtime::vehicle_pose> realtime_pose;
+        // Powered milliseconds already billed in the current action second.
+        int realtime_drive_ms = 0;
+        int realtime_driver_effort_ms = 0;
+        // A saved speed alone cannot authorize propulsion in a continuous world.
+        character_id realtime_cruise_driver;
+        std::uint64_t realtime_cruise_controls = 0;
+        // The part of a whole battery charge still available to this vehicle's electrical loads.
+        int realtime_power_credit_mj = 0;
+        std::uint64_t realtime_entity_id = 0;
+        std::uint64_t realtime_last_part = 0;
         // vehicle tracking on/off
         bool tracking_on = false;
         // vehicle has no key

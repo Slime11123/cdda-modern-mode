@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <functional>
 #include <iterator>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <tuple>
@@ -130,14 +131,34 @@ SDL_Color get_critter_color( Creature *critter, int flicker, int mixture )
 class pixel_minimap::shared_texture_pool
 {
     public:
-        explicit shared_texture_pool( const std::function<SDL_Texture_Ptr()> &generator ) {
-            const size_t pool_size = ( MAPSIZE + 1 ) * ( MAPSIZE + 1 );
+        shared_texture_pool( const SDL_Renderer_Ptr &renderer, const point &chunk_size,
+                             const std::function<SDL_Texture_Ptr()> &generator )
+            : chunk_size( chunk_size ) {
+            const size_t pool_size = side * side;
+            // Huge HUD sizes and renderers without the required maximum texture size
+            // still use the original per-submap targets.
+            const Sint64 limit = SDL_GetNumberProperty( SDL_GetRendererProperties( renderer.get() ),
+                                 SDL_PROP_RENDERER_MAX_TEXTURE_SIZE_NUMBER, 0 );
+            if( chunk_size.x > 0 && chunk_size.y > 0 &&
+                chunk_size.x <= std::numeric_limits<int>::max() / side &&
+                chunk_size.y <= std::numeric_limits<int>::max() / side &&
+                ( limit <= 0 || ( chunk_size.x <= limit / side && chunk_size.y <= limit / side ) ) ) {
+                atlas.reset( SDL_CreateTexture( renderer.get(), SDL_PIXELFORMAT_ARGB8888,
+                                                SDL_TEXTUREACCESS_TARGET,
+                                                chunk_size.x * side, chunk_size.y * side ) );
+                if( atlas && ( !SDL_SetTextureBlendMode( atlas.get(), SDL_BLENDMODE_BLEND ) ||
+                               !SDL_SetTextureScaleMode( atlas.get(), SDL_SCALEMODE_NEAREST ) ) ) {
+                    atlas.reset();
+                }
+            }
 
             texture_pool.reserve( pool_size );
             inactive_index.reserve( pool_size );
 
             for( size_t i = 0; i < pool_size; ++i ) {
-                texture_pool.emplace_back( generator() );
+                if( !atlas ) {
+                    texture_pool.emplace_back( generator() );
+                }
                 inactive_index.push_back( i );
             }
         }
@@ -151,19 +172,36 @@ class pixel_minimap::shared_texture_pool
             }
             index = inactive_index.back();
             inactive_index.pop_back();
-            return std::move( texture_pool[index] );
+            return atlas ? SDL_Texture_Ptr{} : std::move( texture_pool[index] );
         }
 
         //releases the provided texture back into the inactive pool to be used again
         //called automatically in the submap cache destructor
         void release_tex( size_t index, SDL_Texture_Ptr &&ptr ) {
-            if( ptr ) {
-                inactive_index.push_back( index );
+            if( index == invalid_index ) {
+                return;
+            }
+            inactive_index.push_back( index );
+            if( !atlas ) {
                 texture_pool[index] = std::move( ptr );
             }
         }
 
+        SDL_Texture *shared_target() const {
+            return atlas.get();
+        }
+
+        SDL_Rect atlas_slot( size_t index ) const {
+            return { static_cast<int>( index % side ) * chunk_size.x,
+                     static_cast<int>( index / side ) * chunk_size.y, chunk_size.x, chunk_size.y };
+        }
+
+        static constexpr size_t invalid_index = std::numeric_limits<size_t>::max();
+
     private:
+        static constexpr int side = MAPSIZE + 1;
+        point chunk_size;
+        SDL_Texture_Ptr atlas;
         std::vector<SDL_Texture_Ptr> texture_pool;
         std::vector<size_t> inactive_index;
 };
@@ -176,7 +214,7 @@ struct pixel_minimap::submap_cache {
     //the texture updates are drawn to
     SDL_Texture_Ptr chunk_tex;
     //the submap being handled
-    size_t texture_index = 0;
+    size_t texture_index = shared_texture_pool::invalid_index;
     //the list of updates to apply to the texture
     //reduces render target switching to once per submap
     std::vector<point> update_list;
@@ -196,7 +234,7 @@ struct pixel_minimap::submap_cache {
     }
 
     submap_cache( const submap_cache & ) = delete;
-    submap_cache( submap_cache && ) = default;
+    submap_cache( submap_cache && ) = delete;
 
     SDL_Color &color_at( const point &p ) {
         cata_assert( p.x < SEEX );
@@ -265,22 +303,53 @@ void pixel_minimap::clear_unused_cache()
 //the render target will be set back to display_buffer after all submaps are updated
 void pixel_minimap::flush_cache_updates()
 {
+    SDL_Texture *const atlas = tex_pool->shared_target();
+    bool atlas_bound = false;
+    SDL_Rect previous_clip{};
+    bool was_clipped = false;
     for( auto &mcp : cache ) {
-        if( mcp.second.update_list.empty() ) {
+        if( mcp.second.update_list.empty() ||
+            mcp.second.texture_index == shared_texture_pool::invalid_index ) {
             continue;
         }
 
-        SetRenderTarget( renderer, mcp.second.chunk_tex );
+        SDL_Rect slot{};
+        if( atlas ) {
+            if( !atlas_bound ) {
+                if( !SDL_SetRenderTarget( renderer.get(), atlas ) ) {
+                    return;
+                }
+                atlas_bound = true;
+                was_clipped = SDL_RenderClipEnabled( renderer.get() );
+                SDL_GetRenderClipRect( renderer.get(), &previous_clip );
+            }
+            slot = tex_pool->atlas_slot( mcp.second.texture_index );
+            SDL_SetRenderClipRect( renderer.get(), &slot );
+        } else {
+            if( !mcp.second.chunk_tex ) {
+                continue;
+            }
+            SetRenderTarget( renderer, mcp.second.chunk_tex );
+        }
+        const point origin( slot.x, slot.y );
 
         if( !mcp.second.ready ) {
             mcp.second.ready = true;
 
             SetRenderDrawColor( renderer, 0x00, 0x00, 0x00, 0x00 );
-            RenderClear( renderer );
+            if( atlas ) {
+                SDL_BlendMode previous_blend = SDL_BLENDMODE_NONE;
+                SDL_GetRenderDrawBlendMode( renderer.get(), &previous_blend );
+                SDL_SetRenderDrawBlendMode( renderer.get(), SDL_BLENDMODE_NONE );
+                RenderFillRect( renderer, &slot );
+                SDL_SetRenderDrawBlendMode( renderer.get(), previous_blend );
+            } else {
+                RenderClear( renderer );
+            }
 
             for( int y = 0; y < SEEY; ++y ) {
                 for( int x = 0; x < SEEX; ++x ) {
-                    const point tile_pos = projector->get_tile_pos( { x, y }, { SEEX, SEEY } );
+                    const point tile_pos = origin + projector->get_tile_pos( { x, y }, { SEEX, SEEY } );
                     const point tile_size = projector->get_tile_size();
 
                     const SDL_Rect rect = SDL_Rect{ tile_pos.x, tile_pos.y, tile_size.x, tile_size.y };
@@ -291,7 +360,7 @@ void pixel_minimap::flush_cache_updates()
         }
 
         for( const point &p : mcp.second.update_list ) {
-            const point tile_pos = projector->get_tile_pos( p, { SEEX, SEEY } );
+            const point tile_pos = origin + projector->get_tile_pos( p, { SEEX, SEEY } );
             const SDL_Color tile_color = mcp.second.color_at( p );
 
             if( pixel_size.x == 1 && pixel_size.y == 1 ) {
@@ -303,6 +372,9 @@ void pixel_minimap::flush_cache_updates()
         }
 
         mcp.second.update_list.clear();
+    }
+    if( atlas_bound ) {
+        SDL_SetRenderClipRect( renderer.get(), was_clipped ? &previous_clip : nullptr );
     }
 }
 
@@ -359,7 +431,7 @@ pixel_minimap::submap_cache &pixel_minimap::get_cache_at( const tripoint_abs_sm 
     auto it = cache.find( abs_sm_pos );
 
     if( it == cache.end() ) {
-        it = cache.emplace( abs_sm_pos, submap_cache( *tex_pool ) ).first;
+        it = cache.try_emplace( abs_sm_pos, *tex_pool ).first;
     }
 
     return it->second;
@@ -429,7 +501,7 @@ void pixel_minimap::set_screen_rect( const SDL_Rect &screen_rect )
         return result;
     };
 
-    tex_pool = std::make_unique<shared_texture_pool>( chunk_texture_generator );
+    tex_pool = std::make_unique<shared_texture_pool>( renderer, chunk_size, chunk_texture_generator );
 }
 
 void pixel_minimap::reset()
@@ -499,7 +571,14 @@ void pixel_minimap::render_cache( const tripoint_bub_ms &center )
 
         const SDL_Rect chunk_rect = projector->get_chunk_rect( ms_pos.xy().raw(), {SEEX, SEEY} );
 
-        RenderCopy( renderer, elem.second.chunk_tex, nullptr, &chunk_rect );
+        if( SDL_Texture *const atlas = tex_pool->shared_target() ) {
+            if( elem.second.ready ) {
+                const SDL_Rect slot = tex_pool->atlas_slot( elem.second.texture_index );
+                RenderTexturePixels( renderer.get(), atlas, &slot, &chunk_rect );
+            }
+        } else if( elem.second.chunk_tex ) {
+            RenderCopy( renderer, elem.second.chunk_tex, nullptr, &chunk_rect );
+        }
     }
 }
 

@@ -92,6 +92,7 @@
 #if defined(TILES) && defined(ENABLE_FP3D)
 #include "cata_imgui.h"
 #include "fp3d_aim_reticle.h"
+#include "fp3d_hit_marker.h"
 #include "fp3d_aiming.h"
 #include "fp3d_compositor.h"
 #include "fp3d_materials.h"
@@ -1141,6 +1142,12 @@ int Character::fire_gun( map &here, const tripoint_bub_ms &target, int shots, it
             hits++;
         }
 
+#if defined(TILES) && defined(ENABLE_FP3D)
+        if( is_avatar() && std::any_of( shot.targets_hit.begin(), shot.targets_hit.end(),
+        []( const auto & entry ) { return entry.first && entry.second.first > 0; } ) ) {
+            fp3d_hit_marker::confirm( true, 1, SDL_GetTicks() );
+        }
+#endif
         for( std::pair<Creature *const, std::pair<int, int>> &hit_entry : shot.targets_hit ) {
             if( hit_entry.second.first == 0 ) {
                 continue;

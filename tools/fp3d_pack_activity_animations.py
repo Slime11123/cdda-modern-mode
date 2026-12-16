@@ -164,7 +164,11 @@ class Bank:
     def __init__(self, first_source, read_skeleton=skeleton):
         first, _ = read_glb(first_source)
         self.read_skeleton = read_skeleton
-        self.rig, self.roots, _ = self.read_skeleton(first)
+        rig, roots, _ = self.read_skeleton(first)
+        self.init_rig(rig, roots)
+
+    def init_rig(self, rig, roots):
+        self.rig, self.roots = rig, roots
         self.data = bytearray()
         self.views = []
         self.accessors = []
@@ -238,9 +242,9 @@ class Bank:
                                            "durationScale": spec.duration_scale, "duration": duration,
                                            "sourceFile": source.name}})
 
-    def write(self, path, source):
+    def write(self, path, source, license_id="CC0-1.0"):
         document = {"asset": {"version": "2.0", "generator": "CDDA Modern Mode animation packer",
-                              "extras": {"source": source, "license": "CC0-1.0"}},
+                              "extras": {"source": source, "license": license_id}},
                     "scene": 0, "scenes": [{"nodes": self.roots}], "nodes": self.rig,
                     "animations": self.animations, "accessors": self.accessors,
                     "bufferViews": self.views, "buffers": [{"byteLength": len(self.data)}]}

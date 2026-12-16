@@ -1,3 +1,4 @@
+#include "fp3d_menu.h"
 #include "auto_note.h"
 
 #include <cstddef>
@@ -40,9 +41,9 @@ void auto_note_settings::clear()
     discovered.clear();
 }
 
-bool auto_note_settings::save( bool bCharacter )
+bool auto_note_settings::save( bool bCharacter, bool pending_character )
 {
-    if( bCharacter && ( !file_exist( PATH_INFO::player_base_save_path() + ".sav" ) &&
+    if( bCharacter && !pending_character && ( !file_exist( PATH_INFO::player_base_save_path() + ".sav" ) &&
                         !file_exist( PATH_INFO::player_base_save_path() + ".sav" + zzip_suffix ) ) ) {
         return true;
     }
@@ -480,7 +481,12 @@ void auto_note_manager_gui::show()
     while( true ) {
         ui_manager::redraw();
 
-        const std::string action = ctxt.handle_input();
+        const std::string action = fp3d_menu::read( ctxt, {
+            { bCharacter ? _( "Character" ) : _( "Global" ), w, [&]( int y ) {
+                if( y + startPosition < static_cast<int>( bCharacter ? char_displayCache.size() : global_displayCache.size() ) ) {
+                    currentLine = y + startPosition;
+                }
+            }, {} } } );
 
         // Actions that also work with no items to display
         if( action == "SWITCH_AUTO_NOTE_OPTION" ) {

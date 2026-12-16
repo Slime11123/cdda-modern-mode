@@ -2,6 +2,7 @@
 #include "fp3d_save_preview.h"
 #if defined(TILES) && defined(ENABLE_FP3D)
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <ctime>
 #include <filesystem>
@@ -11,6 +12,7 @@
 #include "avatar.h"
 #include "calendar.h"
 #include "cata_imgui.h"
+#include "world_panel_style.h"
 #include "cata_path.h"
 #include "cata_scope_helpers.h"
 #include "cata_utility.h"
@@ -38,10 +40,13 @@ namespace fp3d_save_preview
 {
 namespace
 {
-const std::vector<std::pair<std::string, std::string>> difficulty_options = {
+std::array<std::pair<std::string, std::string>, 4> difficulty_options()
+{
+    return { {
     { "MONSTER_SPEED", fp3d_ui::text( "Monster Speed", "怪物速度" ) }, { "MONSTER_RESILIENCE", fp3d_ui::text( "Monster Resilience", "怪物韧性" ) },
     { "SPAWN_DENSITY", fp3d_ui::text( "Monster Spawn Density", "怪物生成密度" ) }, { "ITEM_SPAWNRATE", fp3d_ui::text( "Item Spawn Rate", "物品生成倍率" ) }
-};
+    } };
+}
 
 SDL_Surface_Ptr opaque_preview( SDL_Surface *source )
 {
@@ -139,9 +144,38 @@ std::string time_text( std::time_t stamp )
 
 struct entry {
     WORLD *world;
-    save_t save;
+    std::optional<save_t> save;
     std::time_t last_played;
+
+    bool is_realtime_save() const {
+        return save.has_value() &&
+               world->simulation_settings().mode == world_simulation_mode::modern_realtime;
+    }
 };
+
+const char *realtime_save_label()
+{
+    return fp3d_ui::text( "Modern Realtime", "现代实时" );
+}
+
+void draw_realtime_save_badge( ImVec2 top_left )
+{
+    const char *label = realtime_save_label();
+    const ImVec2 text_size = ImGui::CalcTextSize( label );
+    const ImVec2 padding{ 6.f, 2.f };
+    const ImVec2 end{ top_left.x + text_size.x + 2 * padding.x,
+                      top_left.y + text_size.y + 2 * padding.y };
+    ImDrawList *draw = ImGui::GetWindowDrawList();
+    draw->AddRectFilled( top_left, end, IM_COL32( 69, 49, 14, 255 ), 3.f );
+    draw->AddRect( top_left, end, IM_COL32( 223, 172, 59, 255 ), 3.f );
+    draw->AddText( ImVec2( top_left.x + padding.x, top_left.y + padding.y ),
+                   IM_COL32( 255, 220, 120, 255 ), label );
+}
+
+ImVec4 panel_color( world_panel_style::rgb c )
+{
+    return { c.r / 255.f, c.g / 255.f, c.b / 255.f, 1.f };
+}
 
 class browser : public cataimgui::window
 {
@@ -149,11 +183,17 @@ class browser : public cataimgui::window
         std::vector<entry> entries;
         std::vector<int> filtered;
         int selected = -1;
-        bool accepted = false;
+        std::optional<world_action> action;
 
-        explicit browser( const std::string &world ) : cataimgui::window( fp3d_ui::text( "Load World", "读取世界" ) ) {
+        bool can_load() const {
+            return selected >= 0 && entries[selected].save.has_value();
+        }
+
+        browser( const std::string &world, bool manage, const std::string &preferred_world ) :
+            cataimgui::window( fp3d_ui::text( "Load World", "读取世界" ) ), manage( manage ) {
             for( const auto &[name, w] : world_generator->get_all_worlds() ) {
                 if( !world.empty() && world != name ) { continue; }
+                const size_t before = entries.size();
                 for( const auto &s : w->world_saves ) {
                     if( MAP_SHARING::isSharing() && s.decoded_name() != MAP_SHARING::getUsername() ) {
                         continue;
@@ -163,10 +203,25 @@ class browser : public cataimgui::window
                     if( !stamp ) { stamp = modified( base + ".sav.zzip" ); }
                     entries.push_back( { w.get(), s, stamp } );
                 }
+                if( manage && before == entries.size() ) {
+                    entries.push_back( { w.get(), std::nullopt, 0 } );
+                }
             }
             std::stable_sort( entries.begin(), entries.end(), []( const entry &a, const entry &b ) {
+                if( a.save.has_value() != b.save.has_value() ) {
+                    return a.save.has_value();
+                }
                 return a.last_played > b.last_played;
             } );
+            if( !preferred_world.empty() ) {
+                const auto it = std::find_if( entries.begin(), entries.end(), [&]( const entry &e ) {
+                    return e.world->world_name == preferred_world;
+                } );
+                if( it != entries.end() ) {
+                    select( std::distance( entries.begin(), it ) );
+                    follow_selection = true;
+                }
+            }
             refilter();
         }
 
@@ -180,24 +235,28 @@ class browser : public cataimgui::window
         }
 
         void draw() override {
-            // Use the player's original CDDA palette, including its blue selection highlight.
-            const std::vector<std::pair<ImGuiCol, nc_color>> colors = {
-                { ImGuiCol_WindowBg, c_black }, { ImGuiCol_ChildBg, c_black },
-                { ImGuiCol_TitleBg, c_black }, { ImGuiCol_TitleBgActive, c_black },
-                { ImGuiCol_Text, c_light_gray }, { ImGuiCol_Border, c_dark_gray },
-                { ImGuiCol_Separator, c_dark_gray }, { ImGuiCol_Header, c_blue },
-                { ImGuiCol_HeaderHovered, c_blue }, { ImGuiCol_HeaderActive, c_blue },
-                { ImGuiCol_Button, c_blue }, { ImGuiCol_ButtonHovered, c_light_blue },
-                { ImGuiCol_ButtonActive, c_blue }, { ImGuiCol_FrameBg, c_dark_gray }
-            };
-            for( auto [id, color] : colors ) {
-                ImGui::PushStyleColor( id, cataimgui::imvec4_from_color( color ) );
-            }
+            using namespace world_panel_style;
+            ImGui::PushStyleColor( ImGuiCol_WindowBg, panel_color( surface ) );
+            ImGui::PushStyleColor( ImGuiCol_ChildBg, panel_color( surface ) );
+            ImGui::PushStyleColor( ImGuiCol_TitleBg, panel_color( surface ) );
+            ImGui::PushStyleColor( ImGuiCol_TitleBgActive, panel_color( surface ) );
+            ImGui::PushStyleColor( ImGuiCol_Text, ImVec4( .92f, .91f, .88f, 1.f ) );
+            ImGui::PushStyleColor( ImGuiCol_TextDisabled, ImVec4( .70f, .69f, .66f, 1.f ) );
+            ImGui::PushStyleColor( ImGuiCol_Separator, panel_color( divider ) );
+            ImGui::PushStyleColor( ImGuiCol_FrameBg, panel_color( inset ) );
+            ImGui::PushStyleColor( ImGuiCol_FrameBgHovered, panel_color( world_panel_style::selected ) );
+            ImGui::PushStyleColor( ImGuiCol_FrameBgActive, panel_color( world_panel_style::selected ) );
+            ImGui::PushStyleVar( ImGuiStyleVar_WindowPadding, ImVec2( 16, 12 ) );
+            ImGui::PushStyleVar( ImGuiStyleVar_FramePadding, ImVec2( 9, 5 ) );
+            ImGui::PushStyleVar( ImGuiStyleVar_ItemSpacing, ImVec2( 10, 7 ) );
             cataimgui::window::draw();
-            ImGui::PopStyleColor( colors.size() );
+            ImGui::PopStyleVar( 3 );
+            ImGui::PopStyleColor( 10 );
         }
 
     private:
+        const bool manage;
+        std::optional<world_simulation_mode> world_filter;
         std::string search;
         SDL_Texture_Ptr preview;
         int preview_width = 0, preview_height = 0;
@@ -207,16 +266,23 @@ class browser : public cataimgui::window
         bool follow_selection = false;
 
         cataimgui::bounds get_bounds() override {
-            const auto size = ImGui::GetMainViewport()->Size;
-            return { -1, -1, std::min( 1100.f, size.x * .90f ),
-                     std::min( 760.f, size.y * .88f ) };
+            const auto *viewport = ImGui::GetMainViewport();
+            const auto size = viewport->Size;
+            const float width = std::min( 1260.f, size.x * .80f );
+            return { viewport->Pos.x + ( size.x - width ) * .5f + size.x * .05f, -1,
+                     width, std::min( 840.f, size.y * .84f ) };
         }
 
         void refilter() {
             filtered.clear();
             for( size_t i = 0; i < entries.size(); ++i ) {
                 const auto &e = entries[i];
-                if( search.empty() || lcmatch( e.save.decoded_name() + " " + e.world->world_name, search ) ) {
+                if( world_filter && !matches_save_mode( world_filter, e.world->simulation_settings().mode,
+                                                        e.save.has_value() ) ) {
+                    continue;
+                }
+                const std::string name = e.save ? e.save->decoded_name() : std::string();
+                if( search.empty() || lcmatch( name + " " + e.world->world_name, search ) ) {
                     filtered.push_back( i );
                 }
             }
@@ -231,11 +297,11 @@ class browser : public cataimgui::window
             days = -1;
             mods.clear();
             difficulty.clear();
-            if( index < 0 ) { return; }
+            if( index < 0 || !entries[index].save ) { return; }
             const auto &e = entries[index];
-            const auto base = e.world->folder_path() / e.save.base_path();
+            const auto base = e.world->folder_path() / e.save->base_path();
             for( const auto &id : e.world->active_mod_order ) { mods.push_back( id.str() ); }
-            for( const auto &[key, label] : difficulty_options ) {
+            for( const auto &[key, label] : difficulty_options() ) {
                 auto option = e.world->WORLD_OPTIONS.find( key );
                 if( option != e.world->WORLD_OPTIONS.end() ) {
                     difficulty.push_back( label + "：" + option->second.getValueName() );
@@ -247,7 +313,7 @@ class browser : public cataimgui::window
                     data.allow_omitted_members();
                     days = data.get_int( "days", -1 );
                     data.read( "mods", mods );
-                    data.read( "difficulty", difficulty );
+                    // Difficulty labels are resolved from world options in the current language.
                 } else {
                     // Inspect old saves without loading their world or changing the avatar.
                     std::string text;
@@ -258,7 +324,7 @@ class browser : public cataimgui::window
                     } else if( file_exist( base + ".sav.zzip" ) ) {
                         auto archive = zzip::load( ( base + ".sav.zzip" ).get_unrelative_path() );
                         if( archive ) {
-                            auto bytes = archive->get_file( std::filesystem::u8path( e.save.base_path() + ".sav" ) );
+                            auto bytes = archive->get_file( std::filesystem::u8path( e.save->base_path() + ".sav" ) );
                             text.assign( reinterpret_cast<const char *>( bytes.data() ), bytes.size() );
                         }
                     }
@@ -282,32 +348,108 @@ class browser : public cataimgui::window
         }
 
         void draw_controls() override {
+            using namespace world_panel_style;
+            if( manage ) {
+                const std::array<std::pair<const char *, std::optional<world_simulation_mode>>, 3> filters{ {
+                    { fp3d_ui::text( "All", "全部" ), std::nullopt },
+                    { fp3d_ui::text( "Turn-based", "回合制" ), world_simulation_mode::classic },
+                    { fp3d_ui::text( "Modern Real-Time", "现代实时" ), world_simulation_mode::modern_realtime }
+                } };
+                float filters_width = 0.f;
+                const ImGuiStyle &style = ImGui::GetStyle();
+                for( const auto &[label, mode] : filters ) {
+                    filters_width += ImGui::CalcTextSize( label ).x + style.FramePadding.x * 2.f +
+                                     style.ItemSpacing.x;
+                }
+                const float available = ImGui::GetContentRegionAvail().x;
+                // On a very narrow window give each filter its own line instead of clipping.
+                for( size_t index = 0; index < filters.size(); ++index ) {
+                    const auto &[label, mode] = filters[index];
+                    if( index > 0 && available >= filters_width ) { ImGui::SameLine(); }
+                    const bool current = world_filter == mode;
+                    if( current ) {
+                        ImGui::PushStyleColor( ImGuiCol_Button, panel_color( world_panel_style::selected ) );
+                        ImGui::PushStyleColor( ImGuiCol_Border, panel_color( accent ) );
+                    }
+                    if( ImGui::Button( label ) && !current ) {
+                        world_filter = mode;
+                        refilter();
+                        follow_selection = true;
+                    }
+                    if( current ) { ImGui::PopStyleColor( 2 ); }
+                }
+                if( available - filters_width >= 180.f ) { ImGui::SameLine(); }
+            }
             ImGui::SetNextItemWidth( -1 );
             if( ImGui::InputTextWithHint( "##save-search", fp3d_ui::text( "Search saves or worlds", "搜索存档名 / 世界名" ), &search ) ) { refilter(); }
-            ImGui::Separator();
+            ImGui::Spacing();
             const float footer = ImGui::GetFrameHeightWithSpacing() + 8;
             const float height = std::max( 1.f, ImGui::GetContentRegionAvail().y - footer );
-            const float left = ImGui::GetContentRegionAvail().x * .40f;
-            ImGui::BeginChild( "save-list", ImVec2( left, height ), ImGuiChildFlags_Borders );
+            const float left = ImGui::GetContentRegionAvail().x * .38f;
+            const ImVec2 top = ImGui::GetCursorScreenPos();
+            const float divider_x = top.x + left + 5.f;
+            ImGui::GetWindowDrawList()->AddLine( { divider_x, top.y }, { divider_x, top.y + height },
+                                                 ImGui::GetColorU32( panel_color( divider ) ) );
+            ImGui::BeginChild( "save-list", ImVec2( left, height ) );
             for( int index : filtered ) {
                 const auto &e = entries[index];
                 ImGui::PushID( index );
-                const std::string label = e.save.decoded_name() + "\n" + e.world->world_name;
-                if( ImGui::Selectable( label.c_str(), index == selected, ImGuiSelectableFlags_AllowDoubleClick,
-                                      ImVec2( 0, ImGui::GetTextLineHeightWithSpacing() * 2 + 8 ) ) ) {
+                const char *no_characters = MAP_SHARING::isSharing() ?
+                                            fp3d_ui::text( "No available characters", "暂无可用角色" ) :
+                                            fp3d_ui::text( "No characters", "无角色" );
+                const std::string label = "  " + ( e.save ? e.save->decoded_name() : no_characters ) +
+                                          "\n  " + e.world->world_name;
+                const bool realtime = e.is_realtime_save();
+                const ImVec2 row = ImGui::GetCursorScreenPos();
+                const float lines = 2 * ImGui::GetTextLineHeightWithSpacing();
+                const float badge_height = realtime ? ImGui::GetTextLineHeight() + 6.f : 0.f;
+                ImGui::PushStyleColor( ImGuiCol_Header, panel_color( selected_row ) );
+                ImGui::PushStyleColor( ImGuiCol_HeaderHovered, panel_color( world_panel_style::selected ) );
+                ImGui::PushStyleColor( ImGuiCol_HeaderActive, panel_color( selected_row ) );
+                const bool clicked = ImGui::Selectable( label.c_str(), index == selected,
+                                     ImGuiSelectableFlags_AllowDoubleClick,
+                                     ImVec2( 0, lines + 12.f + badge_height ) );
+                ImGui::PopStyleColor( 3 );
+                if( clicked ) {
                     select( index );
-                    if( ImGui::IsMouseDoubleClicked( 0 ) ) { accepted = true; }
+                    if( ImGui::IsMouseDoubleClicked( 0 ) && can_load() ) {
+                        action = world_action::load;
+                    }
+                }
+                if( ImGui::IsItemVisible() ) {
+                    if( index == selected ) {
+                        const auto min = ImGui::GetItemRectMin();
+                        const auto max = ImGui::GetItemRectMax();
+                        ImGui::GetWindowDrawList()->AddRectFilled( { row.x, min.y + 2.f },
+                                { row.x + 2.f, max.y - 2.f }, ImGui::GetColorU32( panel_color( accent ) ) );
+                    }
+                    if( realtime ) {
+                        draw_realtime_save_badge( ImVec2( row.x + 9.f, row.y + lines + 2.f ) );
+                    }
                 }
                 if( follow_selection && index == selected ) { ImGui::SetScrollHereY(); }
-                ImGui::Separator();
                 ImGui::PopID();
             }
             follow_selection = false;
             if( filtered.empty() ) { ImGui::TextWrapped( "%s", entries.empty() ? fp3d_ui::text( "No saved games available", "暂无可读取的存档" ) : fp3d_ui::text( "No matching saves", "没有匹配的存档" ) ); }
             ImGui::EndChild();
             ImGui::SameLine();
-            ImGui::BeginChild( "save-details", ImVec2( 0, height ), ImGuiChildFlags_Borders );
-            if( selected >= 0 ) {
+            ImGui::BeginChild( "save-details", ImVec2( 0, height ) );
+            const auto draw_world = [&]() {
+                if( selected < 0 ) { return; }
+                const auto &e = entries[selected];
+                ImGui::TextWrapped( fp3d_ui::text( "World: %s", "世界：%s" ),
+                                    e.world->world_name.c_str() );
+                if( manage && ImGui::Button( fp3d_ui::text( "Manage World...", "管理世界…" ) ) ) {
+                    action = world_action::manage_world;
+                }
+            };
+            if( !can_load() && selected >= 0 ) {
+                draw_world();
+                ImGui::TextDisabled( "%s", fp3d_ui::text( "No characters available in this world.",
+                                     "这个世界暂无可读取的角色。" ) );
+            }
+            if( can_load() ) {
                 const auto &e = entries[selected];
                 const float width = ImGui::GetContentRegionAvail().x;
                 if( preview && preview_width > 0 && preview_height > 0 ) {
@@ -318,22 +460,25 @@ class browser : public cataimgui::window
                 } else {
                     ImGui::BeginChild( "no-preview",
                                        ImVec2( width, std::min( width * 9.f / 16.f, height * .43f ) ),
-                                       ImGuiChildFlags_Borders );
+                                       ImGuiChildFlags_None );
+                    ImGui::Dummy( ImVec2( 0, 8 ) );
                     ImGui::TextWrapped( fp3d_ui::text( "No preview yet.\nOne will be captured the next time you save.", "暂无存档截图\n下次保存时自动生成。" ) );
                     ImGui::EndChild();
                 }
-                cataimgui::draw_colored_text( e.save.decoded_name(), c_yellow );
-                ImGui::Separator();
-                ImGui::TextWrapped( fp3d_ui::text( "World: %s", "世界名称：%s" ), e.world->world_name.c_str() );
-                ImGui::TextWrapped( fp3d_ui::text( "Character: %s", "角色名称：%s" ), e.save.decoded_name().c_str() );
+                ImGui::Spacing();
+                ImGui::TextColored( panel_color( accent ), "%s", e.save->decoded_name().c_str() );
+                if( e.is_realtime_save() ) {
+                    ImGui::TextColored( panel_color( accent ), "%s", realtime_save_label() );
+                }
+                draw_world();
                 ImGui::TextWrapped( fp3d_ui::text( "Last played: %s", "最后游玩：%s" ), time_text( e.last_played ).c_str() );
                 if( days >= 0 ) { ImGui::Text( fp3d_ui::text( "Save age: day %d", "存档天数：第 %d 天" ), days ); }
                 else { ImGui::TextUnformatted( fp3d_ui::text( "Save age: unknown", "存档天数：未知" ) ); }
-                ImGui::Separator();
-                cataimgui::draw_colored_text( fp3d_ui::text( "Difficulty (World Settings)", "存档难度（世界设置）" ), c_light_cyan );
+                ImGui::Spacing();
+                cataimgui::draw_colored_text( fp3d_ui::text( "Difficulty (World Settings)", "存档难度（世界设置）" ), c_white );
                 for( const auto &line : difficulty ) { ImGui::TextWrapped( "%s", line.c_str() ); }
-                ImGui::Separator();
-                cataimgui::draw_colored_text( string_format( fp3d_ui::text( "Loaded Mods (%d)", "加载的模组（%d）" ), mods.size() ), c_light_cyan );
+                ImGui::Spacing();
+                cataimgui::draw_colored_text( string_format( fp3d_ui::text( "Loaded Mods (%d)", "加载的模组（%d）" ), mods.size() ), c_white );
                 for( const auto &id : mods ) {
                     const mod_id mod( id );
                     const auto label = mod.is_valid() ? mod->name() : id + fp3d_ui::text( " (Missing)", "（缺失）" );
@@ -344,14 +489,29 @@ class browser : public cataimgui::window
             ImGui::Separator();
             if( ImGui::Button( fp3d_ui::text( "Back [Esc]", "返回 [Esc]" ) ) ) { is_open = false; }
             ImGui::SameLine();
-            ImGui::Text( fp3d_ui::text( "%d saves", "%d 个存档" ), static_cast<int>( filtered.size() ) );
+            const int save_count = std::count_if( filtered.begin(), filtered.end(), [&]( int i ) {
+                return entries[i].save.has_value();
+            } );
+            ImGui::Text( fp3d_ui::text( "%d saves", "%d 个存档" ), save_count );
             ImGui::SameLine();
-            const float button_width = ImGui::CalcTextSize( fp3d_ui::text( "Load Save [Enter]", "读取存档 [Enter]" ) ).x +
+            const bool create_character = manage && selected >= 0 &&
+                                          entries[selected].world->world_saves.empty();
+            const char *button = create_character ? fp3d_ui::text( "Create Character", "创建角色" ) :
+                                 manage ? fp3d_ui::text( "Enter Game [Enter]", "进入游戏 [Enter]" ) :
+                                 fp3d_ui::text( "Load Save [Enter]", "读取存档 [Enter]" );
+            const float button_width = ImGui::CalcTextSize( button ).x +
                                        ImGui::GetStyle().FramePadding.x * 2;
             ImGui::SetCursorPosX( std::max( ImGui::GetCursorPosX(),
                                            ImGui::GetWindowContentRegionMax().x - button_width ) );
-            ImGui::BeginDisabled( selected < 0 );
-            if( ImGui::Button( fp3d_ui::text( "Load Save [Enter]", "读取存档 [Enter]" ) ) ) { accepted = true; }
+            ImGui::BeginDisabled( !create_character && !can_load() );
+            ImGui::PushStyleColor( ImGuiCol_Button, panel_color( primary ) );
+            ImGui::PushStyleColor( ImGuiCol_ButtonHovered, panel_color( primary_hover ) );
+            ImGui::PushStyleColor( ImGuiCol_ButtonActive, panel_color( primary ) );
+            ImGui::PushStyleColor( ImGuiCol_Border, panel_color( accent ) );
+            if( ImGui::Button( button ) ) {
+                action = create_character ? world_action::create_character : world_action::load;
+            }
+            ImGui::PopStyleColor( 4 );
             ImGui::EndDisabled();
         }
 };
@@ -365,7 +525,7 @@ void record()
         const auto &world = *world_generator->active_world;
         std::vector<std::string> mods, difficulty;
         for( const auto &id : world.active_mod_order ) { mods.push_back( id.str() ); }
-        for( const auto &[key, label] : difficulty_options ) {
+        for( const auto &[key, label] : difficulty_options() ) {
             auto option = world.WORLD_OPTIONS.find( key );
             if( option != world.WORLD_OPTIONS.end() ) {
                 difficulty.push_back( label + "：" + option->second.getValueName() );
@@ -390,25 +550,43 @@ void record()
     }
 }
 
-std::optional<std::pair<std::string, save_t>> browse( const std::string &world )
+static std::optional<world_selection> browse_impl( const std::string &world, bool manage,
+        const std::string &preferred_world )
 {
-    browser panel( world );
+    browser panel( world, manage, preferred_world );
     input_context input( "SAVE_BROWSER", keyboard_mode::keycode );
     for( const auto *action : { "QUIT", "CONFIRM", "UP", "DOWN", "PAGE_UP", "PAGE_DOWN",
                                "SELECT", "MOUSE_MOVE", "ANY_INPUT" } ) { input.register_action( action ); }
-    while( panel.get_is_open() && !panel.accepted ) {
+    while( panel.get_is_open() && !panel.action ) {
         ui_manager::redraw();
+        if( panel.action || !panel.get_is_open() ) { break; }
         const auto action = input.handle_input( 33 );
         if( action == "QUIT" ) { break; }
         if( !ImGui::GetIO().WantTextInput ) {
-            if( action == "CONFIRM" && panel.selected >= 0 ) { panel.accepted = true; }
+            if( action == "CONFIRM" && panel.can_load() ) { panel.action = world_action::load; }
             if( action == "UP" || action == "DOWN" ) { panel.move( action == "UP" ? -1 : 1 ); }
             if( action == "PAGE_UP" || action == "PAGE_DOWN" ) { panel.move( action == "PAGE_UP" ? -8 : 8 ); }
         }
     }
-    if( panel.accepted && panel.selected >= 0 ) {
-        const auto &e = panel.entries[panel.selected];
-        return std::make_pair( e.world->world_name, e.save );
+    if( !panel.action ) {
+        return std::nullopt;
+    }
+    if( panel.selected < 0 ) {
+        return std::nullopt;
+    }
+    const auto &e = panel.entries[panel.selected];
+    return world_selection{ *panel.action, e.world->world_name, e.save };
+}
+
+std::optional<world_selection> browse_worlds( const std::string &preferred_world )
+{
+    return browse_impl( {}, true, preferred_world );
+}
+
+std::optional<std::pair<std::string, save_t>> browse( const std::string &world )
+{
+    if( auto selection = browse_impl( world, false, {} ); selection && selection->save ) {
+        return std::make_pair( selection->world, *selection->save );
     }
     return std::nullopt;
 }

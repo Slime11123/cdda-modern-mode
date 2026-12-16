@@ -3,7 +3,9 @@
 #define CATA_SRC_MONSTER_H
 
 #include <algorithm>
+#include <array>
 #include <bitset>
+#include <chrono>
 #include <climits>
 #include <cstddef>
 #include <functional>
@@ -28,6 +30,10 @@
 #include "value_ptr.h"
 #include "weakpoint.h"
 
+namespace mattack
+{
+enum class encounter;
+}
 class Character;
 class JsonObject;
 class JsonOut;
@@ -114,7 +120,7 @@ class monster : public Creature
         void set_baby_timer( const time_point &time );
         void try_reproduce();
         void try_biosignature();
-        void refill_udders();
+        void refill_udders( std::optional<time_point> realtime_boundary = std::nullopt );
         void spawn( const tripoint_bub_ms &p );
         void spawn( const tripoint_abs_ms &loc );
         std::vector<material_id> get_absorb_material() const;
@@ -268,6 +274,15 @@ class monster : public Creature
         // will change mon_plan::dist
         void anger_cub_threatened( monster_plan &mon_plan );
         void move(); // Actual movement
+        void move_with_destination( const std::function<bool( const tripoint_bub_ms &, float )> &walk,
+                                    bool idle_wander = false );
+        void update_special_attack_cooldowns( int turns = 1 );
+        // Absolute deadlines in the local authority's action clock, never wall time.
+        std::chrono::milliseconds realtime_next_status{ 0 };
+        std::chrono::milliseconds realtime_next_decision{ 0 };
+        mattack::encounter realtime_encounter{}; // NOLINT(cata-serialize)
+        bool in_melee_range( const Creature &target ) const;
+        void resume_realtime_actions( std::chrono::milliseconds now );
         void footsteps( const tripoint_bub_ms &p ); // noise made by movement
         void shove_vehicle( const tripoint_bub_ms &remote_destination,
                             const tripoint_bub_ms &nearby_destination ); // shove vehicles out of the way
@@ -305,7 +320,8 @@ class monster : public Creature
          * @return true if movement successful, false otherwise
          */
         bool move_to( const tripoint_bub_ms &p, bool force = false, bool step_on_critter = false,
-                      float stagger_adjustment = 1.0 );
+                      float stagger_adjustment = 1.0, bool charge_moves = true,
+                      std::optional<std::array<double, 2>> offset = std::nullopt );
 
         /**
          * Attack any enemies at the given location.
@@ -343,7 +359,8 @@ class monster : public Creature
          * bash the designated target.  **/
         int group_bash_skill( const tripoint_bub_ms &target );
 
-        void stumble();
+        void stumble( const std::function<bool( const tripoint_bub_ms &, float )> &walk = {},
+                      bool forced = false );
         void knock_back_to( const tripoint_bub_ms &to ) override;
 
         // Combat
@@ -399,6 +416,9 @@ class monster : public Creature
          * You might want to use @ref heal / @ref apply_damage or @ref deal_damage instead.
          */
         void set_hp( int hp );
+        std::chrono::steady_clock::time_point player_hit_bar_until() const {
+            return last_player_hit_bar_until;
+        }
 
         /** Processes monster-specific effects before calling Creature::process_effects(). */
         void process_effects() override;
@@ -464,8 +484,12 @@ class monster : public Creature
         bool has_special( const std::string &special_name ) const;
         /** Test whether the specified special is ready. */
         bool special_available( std::string_view special_name ) const;
+        const auto &special_states() const {
+            return special_attacks;
+        }
 
         void process_turn() override;
+        void process_realtime_second();
         /** Resets the value of all bonus fields to 0, clears special effect flags. */
         void reset_bonuses() override;
         /** Resets stats, and applies effects in an idempotent manner */
@@ -623,12 +647,17 @@ class monster : public Creature
         std::function<bool( const tripoint_bub_ms & )> get_path_avoid() const override;
         std::vector<std::pair<std::string, std::string>> get_overlay_ids() const;
     private:
+        void process_turn_impl( std::optional<std::chrono::milliseconds> action_time );
         void process_trigger( mon_trigger trig, int amount );
         void process_trigger( mon_trigger trig, const std::function<int()> &amount_func );
 
         int hp = 0;
+        // Presentation only: never serialized and never used by combat AI.
+        std::chrono::steady_clock::time_point last_player_hit_bar_until{};
         std::map<std::string, mon_special_attack, std::less<>> special_attacks;
         std::optional<tripoint_abs_ms> goal;
+        // Resolved afresh by plan(), never a persisted pointer or tile occupant.
+        std::uint64_t realtime_target_id = 0; // NOLINT(cata-serialize)
         bool dead = false;
         /** Normal upgrades **/
         int next_upgrade_time();

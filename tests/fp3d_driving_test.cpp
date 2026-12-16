@@ -1,6 +1,12 @@
 #include "fp3d_input.h"
 #if defined(TILES) && defined(ENABLE_FP3D)
+#include "action.h"
 #include "fp3d_hud.h"
+#include "fp3d_vehicle_panel.h"
+#include "creature_tracker.h"
+#include "realtime_modal_input.h"
+#include "realtime_session.h"
+#include "realtime_vehicle.h"
 #include <algorithm>
 #include <cstdlib>
 #include <fstream>
@@ -60,6 +66,281 @@ TEST_CASE( "fp3d_driver_station_and_control_are_independent", "[fp3d][driver_hud
     CHECK( fp3d_hud::vehicle_status( you, here ) );
     car->set_hp( car->part( driver.part_index() ), 0, true );
     CHECK_FALSE( fp3d_hud::vehicle_status( you, here ) );
+}
+
+TEST_CASE( "realtime_vehicle_panel_keeps_the_selected_driver_station",
+           "[realtime_vehicle][fp3d][driver_hud]" )
+{
+    clear_avatar();
+    clear_map();
+    clear_vehicles();
+    auto &tracker = get_creature_tracker();
+    const bool previous = tracker.continuous_projection();
+    tracker.set_continuous_projection( true );
+    map &here = get_map();
+    avatar &you = get_avatar();
+    on_out_of_scope reset( [&] {
+        if( you.in_vehicle ) {
+            here.unboard_passenger( you, you.pos_bub( here ) );
+        }
+        you.controlling_vehicle = false;
+        clear_vehicles();
+        tracker.set_continuous_projection( previous );
+    } );
+    vehicle *car = here.add_vehicle( vproto_id( "car" ), tripoint_bub_ms( 65, 65, 0 ),
+                                     0_degrees, 100, 0 );
+    REQUIRE( car );
+    const auto controls = car->get_avail_parts( "CONTROLS" );
+    REQUIRE( controls.begin() != controls.end() );
+    const auto driver = *controls.begin();
+    const auto position = driver.pos_bub( here );
+    here.board_vehicle( position, &you );
+    REQUIRE( you.in_vehicle );
+    const int seat = realtime::passenger_seat( *car, you );
+    REQUIRE( seat >= 0 );
+    const fp3d_interaction::vehicle_panel_target panel( you, here, position, true );
+    REQUIRE( panel.resolve( you, here ) == car );
+    CHECK_FALSE( panel.stop_driving( you, here ) );
+    you.controlling_vehicle = true;
+    car->is_locked = false;
+    car->engine_on = true;
+    REQUIRE( car->player_in_control( here, you ) );
+
+    SECTION( "the vehicle panel distinguishes waiting, following and patrolling" ) {
+        you.controlling_vehicle = false;
+        const auto status = [&] { return fp3d_hud::vehicle_status( you, here, *car ).status; };
+        const auto off = status();
+        car->autopilot_on = true;
+        car->is_following = true;
+        const auto waiting = status();
+        REQUIRE( waiting.size() == off.size() + 2 );
+        car->velocity = 100;
+        const auto following = status();
+        CHECK( following.front() != waiting.front() );
+        car->is_following = false;
+        car->is_patrolling = true;
+        const auto patrolling = status();
+        CHECK( patrolling.front() != following.front() );
+        car->precollision_on = !car->precollision_on;
+        CHECK( status()[1] != patrolling[1] );
+        car->stop_autodriving();
+        CHECK( status() == off );
+    }
+
+    SECTION( "a driver uses the wheel to cruise on the continuous clock" ) {
+        using fp3d_interaction::driving_action;
+        using namespace std::chrono_literals;
+        REQUIRE( car->valid_wheel_config( here ) );
+        REQUIRE( car->max_ground_velocity( here ) > 800 );
+        REQUIRE( panel.apply_driving_action( you, here, driving_action::cruise_up ) );
+        REQUIRE( car->cruise_velocity == 400 );
+        REQUIRE( car->realtime_cruise_controls == car->part( driver.part_index() ).realtime_part_id );
+        REQUIRE( car->realtime_cruise_driver == you.getID() );
+        const auto before = realtime::ground_vehicle_pose( *car );
+        REQUIRE( realtime::step_vehicle( you, here, *car, {}, 50ms ) );
+        REQUIRE( car->realtime_pose );
+        CHECK( car->realtime_pose->x > before.x );
+        CHECK( car->realtime_pose->x < before.x + 1.0 );
+        CHECK( car->realtime_pose->speed > 0 );
+        CHECK( car->realtime_pose->speed <= 400 );
+        CHECK( car->realtime_drive_ms > 0 );
+        CHECK( car->realtime_drive_ms <= 50 );
+        SECTION( "steering keeps the target and holding speed costs power" ) {
+            car->velocity = 400;
+            car->realtime_pose->speed = 400;
+            const int used = car->realtime_drive_ms;
+            realtime::movement_intent turn;
+            turn.x = 1;
+            REQUIRE( realtime::step_vehicle( you, here, *car, turn, 50ms ) );
+            REQUIRE( car->realtime_pose );
+            CHECK( car->realtime_pose->heading != before.heading );
+            CHECK( car->realtime_pose->speed == 400 );
+            CHECK( car->cruise_velocity == 400 );
+            CHECK( car->realtime_drive_ms > used );
+            CHECK( car->realtime_drive_ms < used + 50 );
+            REQUIRE( panel.apply_driving_action( you, here, driving_action::cruise_up ) );
+            CHECK( car->cruise_velocity == 800 );
+            REQUIRE( panel.apply_driving_action( you, here, driving_action::cruise_down ) );
+            CHECK( car->cruise_velocity == 400 );
+            REQUIRE( panel.apply_driving_action( you, here, driving_action::cancel_cruise ) );
+            CHECK( car->cruise_velocity == 0 );
+            CHECK( car->realtime_cruise_controls == 0 );
+            CHECK( you.controlling_vehicle );
+            CHECK( car->velocity == 400 );
+        }
+        SECTION( "a manual throttle or brake overrides the target immediately" ) {
+            realtime::movement_intent manual;
+            manual.y = GENERATE( -1, 0, 1 );
+            manual.brake = manual.y == 0;
+            REQUIRE( realtime::step_vehicle( you, here, *car, manual, 50ms ) );
+        }
+        SECTION( "replacing controls invalidates active cruise and queued input" ) {
+            car->part( driver.part_index() ).realtime_part_id = ++car->realtime_last_part;
+            CHECK_FALSE( panel.apply_driving_action( you, here, driving_action::cruise_up ) );
+            REQUIRE( realtime::step_vehicle( you, here, *car, {}, 50ms ) );
+        }
+        SECTION( "a new driver cannot inherit cruise" ) {
+            car->realtime_cruise_driver = character_id( you.getID().get_value() + 1 );
+            REQUIRE( realtime::step_vehicle( you, here, *car, {}, 50ms ) );
+        }
+        SECTION( "letting go of the controls clears cruise" ) {
+            REQUIRE( realtime::interact_with_vehicle_controls( you, here, you.pos_abs() ) );
+            CHECK_FALSE( you.controlling_vehicle );
+        }
+        SECTION( "a projected rider brakes the actual chassis and its saved speed" ) {
+            car->velocity = 3000;
+            car->realtime_pose->speed = 3000;
+            car->last_turn = 0_degrees;
+            you.setpos( here, position + tripoint_rel_ms( 6, 0, 0 ), false );
+            REQUIRE_FALSE( here.veh_at( you.pos_bub( here ) ) );
+            handbrake( here );
+            CHECK( car->velocity == 500 );
+            CHECK( car->realtime_pose->speed == 500 );
+            you.setpos( here, position, false );
+        }
+        CHECK( car->cruise_velocity == 0 );
+        CHECK_FALSE( car->realtime_cruise_driver.is_valid() );
+        CHECK( car->realtime_cruise_controls == 0 );
+    }
+    SECTION( "cruise can reverse from rest and does not overshoot in reverse" ) {
+        REQUIRE( panel.apply_driving_action( you, here, fp3d_interaction::driving_action::cruise_down ) );
+        REQUIRE( car->cruise_velocity == -400 );
+        const auto before = realtime::ground_vehicle_pose( *car );
+        REQUIRE( realtime::step_vehicle( you, here, *car, {}, std::chrono::milliseconds( 50 ) ) );
+        REQUIRE( car->realtime_pose );
+        CHECK( car->realtime_pose->x < before.x );
+        CHECK( car->realtime_pose->speed < 0 );
+        CHECK( car->realtime_pose->speed >= -400 );
+    }
+    SECTION( "the survival menu selects the occupied station and rechecks the lock" ) {
+        REQUIRE( realtime::native_menu_action( ACTION_CONTROL_VEHICLE ) );
+        CHECK_FALSE( realtime::native_menu_action( ACTION_SAFEMODE ) );
+        CHECK_FALSE( panel.can_start_driving( you, here ) );
+        you.controlling_vehicle = false;
+        const auto stations = fp3d_interaction::vehicle_panels( you, here );
+        REQUIRE( stations.size() == 1 );
+        const auto choice = fp3d_interaction::choose_vehicle_panel( you, here, stations );
+        REQUIRE( choice );
+        REQUIRE( choice->can_start_driving( you, here ) );
+        car->is_locked = true;
+        CHECK_FALSE( choice->can_start_driving( you, here ) );
+        car->is_locked = false;
+        REQUIRE( realtime::interact_with_vehicle_controls( you, here, you.pos_abs() ) );
+        CHECK( you.controlling_vehicle );
+        CHECK( realtime::passenger_seat( *car, you ) == seat );
+    }
+    SECTION( "stop from status leaves the driver aboard" ) {
+        REQUIRE( panel.stop_driving( you, here ) );
+        CHECK_FALSE( you.controlling_vehicle );
+        CHECK_FALSE( car->engine_on );
+        CHECK( you.in_vehicle );
+        CHECK( realtime::passenger_seat( *car, you ) == seat );
+        CHECK( panel.resolve( you, here ) == car );
+        CHECK_FALSE( panel.stop_driving( you, here ) );
+    }
+    SECTION( "locked controls still allow the driver to release the wheel" ) {
+        car->is_locked = true;
+        REQUIRE( panel.stop_driving( you, here ) );
+        CHECK_FALSE( you.controlling_vehicle );
+        CHECK( car->engine_on );
+        CHECK( car->is_locked );
+        CHECK( you.in_vehicle );
+    }
+    SECTION( "a world-position panel is read only for driving" ) {
+        const fp3d_interaction::vehicle_panel_target outside( you, here, position, false );
+        REQUIRE( outside.resolve( you, here ) == car );
+        CHECK_FALSE( outside.stop_driving( you, here ) );
+        CHECK_FALSE( outside.apply_driving_action( you, here, fp3d_interaction::driving_action::cruise_up ) );
+        CHECK( car->cruise_velocity == 0 );
+        CHECK( you.controlling_vehicle );
+    }
+    SECTION( "same mount and part count cannot mask a changed target" ) {
+        const int replaced = GENERATE( 0, 1 ) == 0 ? seat : static_cast<int>( driver.part_index() );
+        car->part( replaced ).realtime_part_id = ++car->realtime_last_part;
+        CHECK_FALSE( panel.resolve( you, here ) );
+        CHECK_FALSE( panel.stop_driving( you, here ) );
+        CHECK( you.controlling_vehicle );
+        CHECK( car->engine_on );
+    }
+    SECTION( "a projected rider still operates the original station" ) {
+        const auto next = position + tripoint_rel_ms::east;
+        you.setpos( here, next, false );
+        REQUIRE( you.pos_bub( here ) == next );
+        REQUIRE( panel.resolve( you, here ) == car );
+        CHECK( panel.position( you, here ) == position );
+        const fp3d_interaction::vehicle_panel_target reopened( you, here, next, true );
+        REQUIRE( reopened.resolve( you, here ) == car );
+        CHECK( reopened.position( you, here ) == position );
+        CHECK( reopened.stop_driving( you, here ) );
+        CHECK_FALSE( car->engine_on );
+        CHECK( you.in_vehicle );
+    }
+    SECTION( "broken controls close the panel" ) {
+        car->set_hp( car->part( driver.part_index() ), 0, true );
+        CHECK_FALSE( panel.resolve( you, here ) );
+        CHECK_FALSE( panel.stop_driving( you, here ) );
+    }
+    SECTION( "leaving the driver seat invalidates the old menu" ) {
+        here.unboard_passenger( you, position );
+        REQUIRE_FALSE( you.in_vehicle );
+        CHECK_FALSE( panel.resolve( you, here ) );
+        CHECK_FALSE( panel.stop_driving( you, here ) );
+    }
+    SECTION( "an interrupted dialog cannot stop the engine" ) {
+        auto before = realtime::exchange_modal_input( { {}, {}, true } );
+        on_out_of_scope restore( [&] { realtime::exchange_modal_input( std::move( before ) ); } );
+        CHECK_FALSE( panel.resolve( you, here ) );
+        CHECK_FALSE( panel.stop_driving( you, here ) );
+        CHECK( car->engine_on );
+    }
+}
+
+TEST_CASE( "realtime_external_control_panels_require_a_stationary_target",
+           "[realtime_vehicle][fp3d][driver_hud]" )
+{
+    restore_on_out_of_scope restore_time( calendar::turn );
+    clear_avatar();
+    clear_map();
+    clear_vehicles();
+    set_time_to_day();
+    auto &tracker = get_creature_tracker();
+    const bool previous = tracker.continuous_projection();
+    tracker.set_continuous_projection( true );
+    on_out_of_scope reset( [&] {
+        clear_vehicles();
+        tracker.set_continuous_projection( previous );
+    } );
+    map &here = get_map();
+    avatar &you = get_avatar();
+    const tripoint_bub_ms origin( 65, 65, 0 );
+    you.setpos( here, origin );
+    for( const auto &offset : { tripoint_rel_ms::east, tripoint_rel_ms::west } ) {
+        const auto tile = origin + offset;
+        here.ter_set( tile, ter_id( "t_pavement" ) );
+        auto *car = here.add_vehicle( vproto_id( "none" ), tile, 0_degrees, 0, 0, false );
+        REQUIRE( car );
+        REQUIRE( car->install_part( here, point_rel_ms::zero, vpart_id( "frame" ) ) >= 0 );
+        REQUIRE( car->install_part( here, point_rel_ms::zero, vpart_id( "seat" ) ) >= 0 );
+        REQUIRE( car->install_part( here, point_rel_ms::zero, vpart_id( "controls" ) ) >= 0 );
+    }
+    here.rebuild_vehicle_level_caches();
+    here.build_map_cache( 0, true );
+    const auto stations = fp3d_interaction::vehicle_panels( you, here );
+    REQUIRE( stations.size() == 2 );
+    auto *first = stations.front().resolve( you, here );
+    REQUIRE( first );
+    CHECK_FALSE( stations.front().can_start_driving( you, here ) );
+    SECTION( "fractional motion" ) {
+        first->realtime_pose = realtime::ground_vehicle_pose( *first );
+        first->realtime_pose->speed = 0.25;
+    }
+    SECTION( "vertical motion" ) {
+        first->vertical_velocity = -1;
+    }
+    CHECK_FALSE( stations.front().resolve( you, here ) );
+    const auto remaining = fp3d_interaction::vehicle_panels( you, here );
+    REQUIRE( remaining.size() == 1 );
+    CHECK( remaining.front().resolve( you, here ) == stations.back().resolve( you, here ) );
 }
 
 // Same native physics in both modes; only the driver's command translation differs.

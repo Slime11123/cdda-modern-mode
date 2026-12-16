@@ -1,4 +1,6 @@
 #include "iuse_actor.h"
+#include "realtime_item_work.h"
+#include "realtime_tent.h"
 
 #include <imgui/imgui.h>
 #include <algorithm>
@@ -32,6 +34,11 @@
 #include "crafting.h"
 #include "creature.h"
 #include "creature_tracker.h"
+#include "realtime_grooming.h"
+#include "realtime_modal_input.h"
+#include "talker_topic.h"
+#include "realtime_spell_study.h"
+#include "realtime_spell_cast.h"
 #include "damage.h"
 #include "debug.h"
 #include "dialogue.h"
@@ -87,6 +94,7 @@
 #include "string_formatter.h"
 #include "string_input_popup.h"
 #include "talker.h"
+#include "talker_avatar.h"
 #include "translations.h"
 #include "trap.h"
 #include "type_id.h"
@@ -1233,11 +1241,23 @@ void deploy_furn_actor::load( const JsonObject &obj, const std::string & )
 
 
 static ret_val<tripoint_bub_ms> check_deploy_square( Character *p, item &it,
-        map *here, const tripoint_bub_ms &pos )
+        map *here, const tripoint_bub_ms &pos, const vpart_id *appliance = nullptr,
+        std::optional<int> *facing = nullptr )
 {
     if( p->cant_do_mounted() ) {
         return ret_val<tripoint_bub_ms>::make_failure( pos );
     }
+    const bool live = p->is_avatar() && get_creature_tracker().continuous_projection();
+    const auto origin = p->pos_abs();
+    const auto source = here->get_abs( pos );
+    const auto type = it.typeId();
+    const item_location original = live ? form_loc( *p, here, pos, it ) : item_location();
+    const auto valid_source = [&]() {
+        return !live || ( !realtime::modal_input_interrupted() && !p->is_dead_state() &&
+                          !p->in_sleep_state() && !p->is_mounted() && p->pos_abs() == origin &&
+                          here->get_abs( pos ) == source && original && original.pos_abs() == source &&
+                          original.get_item() == &it && original->typeId() == type );
+    };
     tripoint_bub_ms pnt( pos );
     if( pos == p->pos_bub( *here ) ) {
         // TODO: Use map aware 'choose_adjacent' when available, or reject operation if not reality bubble map
@@ -1248,12 +1268,18 @@ static ret_val<tripoint_bub_ms> check_deploy_square( Character *p, item &it,
         }
     }
 
+    if( !valid_source() || ( live && ( !here->inbounds( pnt ) || pnt.z() != p->posz() ||
+                                      square_dist( p->pos_bub( *here ), pnt ) > 1 ) ) ) {
+        return ret_val<tripoint_bub_ms>::make_failure( pos );
+    }
     if( pnt == p->pos_bub( *here ) ) {
         return ret_val<tripoint_bub_ms>::make_failure( pos,
                 _( "You attempt to become one with the %s.  It doesn't work." ), it.tname() );
     }
 
     tripoint_bub_ms where = pnt;
+    const auto terrain = here->ter( pnt );
+    const auto furniture = here->furn( pnt );
     tripoint_bub_ms below = pnt + tripoint::below;
     while( here->valid_move( where, below, false, true ) ) {
         where += tripoint::below;
@@ -1269,6 +1295,16 @@ static ret_val<tripoint_bub_ms> check_deploy_square( Character *p, item &it,
         }
     }
 
+    if( live ) {
+        const auto valid_target = [&]() {
+            return valid_source() && here->ter( pnt ) == terrain && here->furn( pnt ) == furniture &&
+                   !here->partial_con_at( pnt ) && !get_creature_tracker().creature_at( pnt );
+        };
+        if( !valid_target() || ( appliance && ( !facing ||
+                !select_live_appliance_facing( *appliance, *facing ) || !valid_target() ) ) ) {
+            return ret_val<tripoint_bub_ms>::make_failure( pos );
+        }
+    }
     optional_vpart_position veh_there = here->veh_at( pnt );
     if( veh_there.has_value() ) {
         // TODO: check for protrusion+short furniture, wheels+tiny furniture, NOCOLLIDE flag, etc.
@@ -1366,7 +1402,9 @@ std::optional<int> deploy_appliance_actor::use( Character *p, item &it,
 std::optional<int> deploy_appliance_actor::use( Character *p, item &it,
         map *here, const tripoint_bub_ms &pos ) const
 {
-    ret_val<tripoint_bub_ms> suitable = check_deploy_square( p, it, here, pos );
+    std::optional<int> facing;
+    const vpart_id part = vpart_appliance_from_item( appliance_base );
+    ret_val<tripoint_bub_ms> suitable = check_deploy_square( p, it, here, pos, &part, &facing );
     if( !suitable.success() ) {
         p->add_msg_if_player( m_info, suitable.str() );
         return std::nullopt;
@@ -1375,8 +1413,7 @@ std::optional<int> deploy_appliance_actor::use( Character *p, item &it,
     // TODO: Use map aware operation when available
     it.spill_contents( suitable.value() );
     // TODO: Use map aware operation when available
-    if( place_appliance( *here, suitable.value(),
-                         vpart_appliance_from_item( appliance_base ), *p, it ) ) {
+    if( place_appliance( *here, suitable.value(), part, *p, it, facing ) ) {
         form_loc( *p, here, pos, it ).remove_item();
         p->mod_moves( -to_moves<int>( 2_seconds ) );
     }
@@ -1472,7 +1509,14 @@ std::unique_ptr<iuse_actor> firestarter_actor::clone() const
 firestarter_actor::start_type firestarter_actor::prep_firestarter_use( Character &p,
         map *here, tripoint_bub_ms &pos )
 {
-    if( here != &reality_bubble() ) { // Unless 'choose_adjacent' gets map aware.
+    // A remote player has already selected the exact tile. Do not open a
+    // modal selector or answer a local confirmation on the host's display.
+    const bool remote = p.is_avatar() && get_creature_tracker().continuous_projection() &&
+                        &p != &get_player_character();
+    if( remote && ( here != &get_map() || pos == p.pos_bub( *here ) ) ) {
+        return start_type::NONE;
+    }
+    if( !remote && here != &reality_bubble() ) { // Unless 'choose_adjacent' gets map aware.
         debugmsg( "Usage outside reality bubble is not supported" );
         return start_type::NONE;
     }
@@ -1497,6 +1541,8 @@ firestarter_actor::start_type firestarter_actor::prep_firestarter_use( Character
     const bool is_kiln = f_id == furn_f_kiln_empty ||
                          f_id == furn_f_kiln_metal_empty || f_id == furn_f_kiln_portable_empty;
 
+    // Kiln and rack preparation only validate the contents in realtime.
+    // The guest has already confirmed the selected batch on their own client.
     if( is_smoking_rack ) {
         return iexamine::smoker_prep( p, pos ) ? start_type::SMOKER : start_type::NONE;
     } else if( is_kiln ) {
@@ -1520,7 +1566,7 @@ firestarter_actor::start_type firestarter_actor::prep_firestarter_use( Character
         }
     }
     if( target_is_firewood ) {
-        if( !query_yn( _( "Do you really want to burn your firewood source?" ) ) ) {
+        if( remote || !query_yn( _( "Do you really want to burn your firewood source?" ) ) ) {
             return start_type::NONE;
         }
     }
@@ -1535,7 +1581,7 @@ firestarter_actor::start_type firestarter_actor::prep_firestarter_use( Character
             continue;
         }
         if( here->has_flag_furn( "FIRE_CONTAINER", query ) ) {
-            if( !query_yn( _( "Are you sure you want to start fire here?  There's a fireplace adjacent." ) ) ) {
+            if( remote || !query_yn( _( "Are you sure you want to start fire here?  There's a fireplace adjacent." ) ) ) {
                 return start_type::NONE;
             } else {
                 // Don't ask multiple times if they say no and there are multiple fireplaces
@@ -1550,16 +1596,16 @@ firestarter_actor::start_type firestarter_actor::prep_firestarter_use( Character
             has_unactivated_brazier = true;
         }
     }
-    if( has_unactivated_brazier &&
+    if( has_unactivated_brazier && ( remote ||
         !query_yn(
-            _( "There's a brazier there but you haven't set it up to contain the fire.  Continue?" ) ) ) {
+            _( "There's a brazier there but you haven't set it up to contain the fire.  Continue?" ) ) ) ) {
         return start_type::NONE;
     }
 
     return start_type::FIRE;
 }
 
-void firestarter_actor::resolve_firestarter_use( Character *p, map *here,
+bool firestarter_actor::resolve_firestarter_use( Character *p, map *here,
         const tripoint_bub_ms &pos, start_type st )
 {
     if( firestarter_actor::resolve_start( p, here, pos, st ) ) {
@@ -1575,7 +1621,9 @@ void firestarter_actor::resolve_firestarter_use( Character *p, map *here,
                 p->rem_morale( morale_pyromania_nofire );
             }
         }
+        return true;
     }
+    return false;
 }
 
 bool firestarter_actor::resolve_start( Character *p, map *here,
@@ -1661,6 +1709,12 @@ std::optional<int> firestarter_actor::use( Character *p, item &it,
 std::optional<int> firestarter_actor::use( Character *p, item &it,
         map *here,  const tripoint_bub_ms &spos ) const
 {
+    return use_with_tinder( p, it, here, spos, item_location() );
+}
+
+std::optional<int> firestarter_actor::use_with_tinder( Character *p, item &it, map *here,
+        const tripoint_bub_ms &spos, const item_location &tinder ) const
+{
     if( !p ) {
         debugmsg( "%s called action firestarter that requires character but no character is present",
                   it.typeId().str() );
@@ -1669,12 +1723,49 @@ std::optional<int> firestarter_actor::use( Character *p, item &it,
 
     tripoint_bub_ms pos = spos;
 
+    const bool live = p->is_avatar() && get_creature_tracker().continuous_projection();
+    item_location tool;
+    if( live ) {
+        if( p->has_item( it ) ) {
+            tool = item_location( *p, &it );
+        } else {
+            const auto nearby = p->nearby( [&it]( const item *candidate, const item * ) {
+                return candidate == &it;
+            }, PICKUP_RANGE );
+            if( nearby.empty() ) {
+                return std::nullopt;
+            }
+            tool = nearby.front();
+        }
+    }
     float light = light_mod( here, p->pos_bub( *here ) );
     start_type st = prep_firestarter_use( *p, here, pos );
     if( st == start_type::NONE ) {
         return std::nullopt;
     }
+    if( live ) {
+        if( !realtime_transfer_reachable( tool, *p, PICKUP_RANGE ) ||
+            !can_use( *p, *tool, here, pos ).success() ||
+            !here->inbounds( pos ) || pos.z() != p->posz() ||
+            square_dist( pos, p->pos_bub( *here ) ) != 1 ) {
+            return std::nullopt;
+        }
+        light = light_mod( here, p->pos_bub( *here ) );
+        if( light < 0.1f ) {
+            p->add_msg_if_player( m_info, _( "You need direct sunlight to light a fire with this." ) );
+            return std::nullopt;
+        }
+    }
 
+    const bool remote = live && p != &get_player_character();
+    if( tinder && ( !remote || ( st != start_type::FIRE && st != start_type::KILN ) ||
+                    !it.has_flag( flag_REQUIRES_TINDER ) ) ) {
+        return std::nullopt;
+    }
+    const bool processor = live && ( st == start_type::KILN || st == start_type::SMOKER );
+    if( processor && !tool.held_by( *p ) && tool.pos_abs() == here->get_abs( pos ) ) {
+        return std::nullopt;
+    }
     double skill_level = p->get_skill_level( skill_survival );
     /** @EFFECT_SURVIVAL speeds up fire starting */
     float moves_modifier = std::pow( 0.8, std::min( 5.0, skill_level ) );
@@ -1683,7 +1774,7 @@ std::optional<int> firestarter_actor::use( Character *p, item &it,
     const int min_moves = std::min<int>(
                               moves_base, std::sqrt( 1 + moves_base / moves_per_turn ) * moves_per_turn );
     const int moves = std::max<int>( min_moves, moves_base * moves_modifier ) / light;
-    if( moves > to_moves<int>( 1_minutes ) ) {
+    if( !live && moves > to_moves<int>( 1_minutes ) ) {
         // If more than 1 minute, inform the player
         const int minutes = moves / to_moves<int>( 1_minutes );
         p->add_msg_if_player( m_info, need_sunlight ?
@@ -1692,15 +1783,29 @@ std::optional<int> firestarter_actor::use( Character *p, item &it,
                               n_gettext( "At your skill level, it will take around %d minute to light a fire.",
                                          "At your skill level, it will take around %d minutes to light a fire.", minutes ),
                               minutes );
-    } else if( moves < to_moves<int>( 2_turns ) && here->is_flammable( pos ) ) {
-        // If less than 2 turns, don't start a long action
-        resolve_firestarter_use( p, here,  pos, st );
+    } else if( !live && moves < to_moves<int>( 2_turns ) && here->is_flammable( pos ) ) {
+        // Realtime ignition uses the shared work clock, including short jobs.
+        resolve_firestarter_use( p, here, pos, st );
         p->mod_moves( -moves );
         return 1;
     }
 
     // skill gains are handled by the activity, but stored here in the index field
     const int potential_skill_gain = moves_modifier * ( std::min( 10.0, moves_cost_fast / 100.0 ) + 2 );
+    if( live ) {
+        player_activity work( ACT_START_FIRE, moves, potential_skill_gain, 0, tool->tname() );
+        work.targets.push_back( tool );
+        if( tinder ) {
+            work.targets.push_back( tinder );
+        }
+        work.values.push_back( g->natural_light_level( pos.z() ) );
+        work.placement = here->get_abs( pos );
+        if( !activity_handlers::prepare_realtime_fire( work, *p ) ) {
+            return std::nullopt;
+        }
+        p->assign_activity( work );
+        return 0;
+    }
     p->assign_activity( ACT_START_FIRE, moves, potential_skill_gain,
                         0, it.tname() );
     p->activity.targets.emplace_back( *p, &it );
@@ -2710,9 +2815,14 @@ std::optional<int> learn_spell_actor::use( Character *p, item &it,
     return learn_spell_actor::use( p, it, &get_map(), pos );
 }
 
-std::optional<int> learn_spell_actor::use( Character *p, item &, map *,
-        const tripoint_bub_ms & ) const
+static std::optional<int> select_spell_study( Character *p, const std::vector<std::string> &spells,
+        const item_location &source, const item_location &device )
 {
+    const bool live = static_cast<bool>( source );
+    const auto available = [&] {
+        return !live || ( !realtime::modal_input_interrupted() && !p->activity &&
+                          realtime::spell_source_available( *p, source, device ) );
+    };
     //TODO: combine/replace the checks below with "checks for conditions" from Character::check_read_condition
 
     if( p->fine_detail_vision_mod() > 4 ) {
@@ -2768,12 +2878,12 @@ std::optional<int> learn_spell_actor::use( Character *p, item &, map *,
     spellbook_uilist.title = _( "Study a spell:" );
     spellbook_uilist.query();
     const int action = spellbook_uilist.ret;
-    if( action < 0 ) {
+    if( action < 0 || static_cast<size_t>( action ) >= spells.size() || !available() ) {
         return std::nullopt;
     }
     const bool knows_spell = p->magic->knows_spell( spells[action] );
     player_activity study_spell( ACT_STUDY_SPELL,
-                                 p->magic->time_to_learn_spell( *p, spells[action] ) );
+                                 live ? 0 : p->magic->time_to_learn_spell( *p, spells[action] ) );
     study_spell.str_values = {
         "", // reserved for "until you gain a spell level" option [0]
         "learn"
@@ -2789,7 +2899,7 @@ std::optional<int> learn_spell_actor::use( Character *p, item &, map *,
             { to_moves<int>( 8_hours ), true, -1, _( "8 hours" ) },
             { 10100, true, -1, _( "Until you gain a spell level" ) }
         } );
-        if( study_time <= 0 ) {
+        if( study_time <= 0 || !available() || !p->magic->knows_spell( spells[action] ) ) {
             return std::nullopt;
         }
         study_spell.moves_total = study_time;
@@ -2800,14 +2910,75 @@ std::optional<int> learn_spell_actor::use( Character *p, item &, map *,
         }
     }
     study_spell.moves_left = study_spell.moves_total;
-    if( study_spell.moves_total == 10100 ) {
+    if( knows_spell && study_spell.moves_total == 10100 ) {
         study_spell.str_values[0] = "gain_level";
         study_spell.values[0] = 0; // reserved for xp
         study_spell.values[1] = p->magic->get_spell( spell_id( spells[action] ) ).get_level() + 1;
     }
     study_spell.name = spells[action];
-    p->assign_activity( study_spell );
+    if( live ) {
+        const auto consent = p->magic->confirm_spell_class( spell_id( study_spell.name ).obj(), *p );
+        if( !consent || !available() ||
+            !realtime::start_spell_study( *p, study_spell, source, device, *consent ) ) {
+            return std::nullopt;
+        }
+    } else {
+        p->assign_activity( study_spell );
+    }
     return 0;
+}
+
+bool realtime::choose_spell_study( Character &who, const item_location &source,
+                                   const item_location &device )
+{
+    const auto origin = who.pos_abs();
+    const auto available = [&] {
+        return !who.activity && who.pos_abs() == origin && spell_source_available( who, source, device );
+    };
+    if( !live_menu_active() || !available() ) {
+        return false;
+    }
+    const auto *method = source->type->get_use( "learn_spell" );
+    const auto *teacher = method ? dynamic_cast<const learn_spell_actor *>( method->get_actor_ptr() ) : nullptr;
+    if( !teacher ) {
+        return false;
+    }
+    if( source->is_book() ) {
+        std::vector<std::string> reasons;
+        if( !who.get_book_reader( *source, reasons ) ) {
+            for( const auto &reason : reasons ) {
+                who.add_msg_if_player( m_bad, reason );
+            }
+            return false;
+        }
+    }
+    // The world keeps running inside the selector. Retain only valid spell
+    // IDs and never dereference the source item after returning from a prompt.
+    std::vector<std::string> choices;
+    for( const std::string &name : teacher->spells ) {
+        if( spell_id( name ).is_valid() ) {
+            choices.push_back( name );
+        }
+    }
+    const scoped_menu_target guard( available );
+    return select_spell_study( &who, choices, source, device ).has_value();
+}
+
+std::optional<int> learn_spell_actor::use( Character *p, item &it, map *,
+        const tripoint_bub_ms & ) const
+{
+    if( p->is_avatar() && get_creature_tracker().continuous_projection() ) {
+        if( !p->has_item( it ) ) {
+            return std::nullopt;
+        }
+        const item_location source = form_loc_recursive( *p, it );
+        if( !realtime::choose_spell_study( *p, source,
+                                          source.is_efile() ? source.parent_item() : item_location() ) ) {
+            return std::nullopt;
+        }
+        return 0;
+    }
+    return select_spell_study( p, spells, {}, {} );
 }
 
 std::unique_ptr<iuse_actor> cast_spell_actor::clone() const
@@ -2890,6 +3061,13 @@ std::optional<int> cast_spell_actor::use( Character *p, item &it, map * /*here*/
     } else {
         // [2]
         cast_spell.values.emplace_back( 0 );
+    }
+    if( p->is_avatar() && get_creature_tracker().continuous_projection() ) {
+        cast_spell.targets.emplace_back( *p, &it );
+        if( !realtime::start_spell_cast( *p, std::move( cast_spell ) ) ) {
+            return std::nullopt;
+        }
+        return 0;
     }
     p->assign_activity( cast_spell );
     p->activity.targets.emplace_back( *p, &it );
@@ -3131,6 +3309,20 @@ std::optional<int> repair_item_actor::use( Character *p, item &it,
         return std::nullopt;
     }
 
+    if( p->is_avatar() && get_creature_tracker().continuous_projection() ) {
+        item_location tool = form_loc( *p, here, pos, it );
+        if( !tool ) {
+            return std::nullopt;
+        }
+        // Pick the item before starting the timed attempt; finishing cannot open menus.
+        item_location target = game_menus::inv::repair( *p, this, &it );
+        if( !tool || !target || !target->is_owned_by( *p, true ) ||
+            !can_use_tool( *p, *tool, true ) || !can_repair_target( *p, *target, true, true ) ) {
+            return std::nullopt;
+        }
+        realtime::start_single_repair( *p, *this, tool, target );
+        return 0;
+    }
     p->assign_activity( ACT_REPAIR_ITEM, 0, p->get_item_position( &it ), INT_MIN );
     // We also need to store the repair actor subtype in the activity
     p->activity.str_values.push_back( type );
@@ -3138,6 +3330,39 @@ std::optional<int> repair_item_actor::use( Character *p, item &it,
     p->activity.targets.emplace_back( form_loc( *p, here, pos, it ) );
     // All repairs are done in the activity, including charge cost and target item selection
     return 0;
+}
+
+void realtime::start_single_repair( Character &who, const repair_item_actor &method,
+                                    const item_location &tool, const item_location &target )
+{
+    player_activity activity( ACT_REPAIR_ITEM, std::max( 1, method.move_cost ) );
+    activity.targets = { tool, target };
+    activity.str_values = { method.type, "realtime_single_repair" };
+    who.assign_activity( activity );
+}
+
+bool realtime::valid_carried_repair( Character &who, const player_activity &job )
+{
+    if( job.targets.size() != 2 || who.is_mounted() || who.controlling_vehicle ) {
+        return false;
+    }
+    const auto &kit = job.targets[0];
+    const auto &fix = job.targets[1];
+    const bool ground = kit && job.coords.size() == 1 && !who.in_vehicle &&
+                        kit.where() == item_location::type::map && kit.pos_abs() == job.coords.front();
+    if( !kit || !fix || ( ground ? !fix->is_armor() : !kit.held_by( who ) || !job.coords.empty() ) ||
+        !fix.held_by( who ) || &*kit == &*fix || !realtime_transfer_reachable( kit, who ) ||
+        !realtime_transfer_reachable( fix, who ) ||
+        !kit->is_owned_by( who, true ) || !fix->is_owned_by( who, true ) ||
+        kit->is_broken() || fix->damage() <= 0 || fix->is_craft() ) {
+        return false;
+    }
+    const auto *use = kit->type->get_use( job.get_str_value( 0 ) );
+    const auto *method = use ? dynamic_cast<const repair_item_actor *>( use->get_actor_ptr() ) : nullptr;
+    return method && method->can_use_tool( who, *kit, false ) &&
+           ( job.get_str_value( 2 ) != "repeat_mending" ||
+             ( fix->is_armor() && fix->damage() > fix->degradation() &&
+               method->repair_chance( who, *fix, repair_item_actor::RT_REPAIR ).first > 0 ) );
 }
 
 std::unique_ptr<iuse_actor> repair_item_actor::clone() const
@@ -3734,12 +3959,7 @@ std::optional<int> heal_actor::use( Character *p, item &it, map *here,
         return std::nullopt;
     }
 
-    // each tier of proficiency cuts required time by half
-    int cost = move_cost;
-    cost = p->has_proficiency( proficiency_prof_wound_care_expert ) ? cost / 2 : cost;
-    cost = p->has_proficiency( proficiency_prof_wound_care ) ? cost / 2 : cost;
-
-    p->assign_activity( firstaid_activity_actor( cost, it.tname(), patient.getID() ) );
+    p->assign_activity( firstaid_activity_actor( treatment_cost( *p ), it.tname(), patient.getID() ) );
 
     // Player: Only time this item_location gets used in firstaid::finish() is when activating the item's
     // container from the inventory window, so an item_on_person impl is all that is needed.
@@ -3749,6 +3969,28 @@ std::optional<int> heal_actor::use( Character *p, item &it, map *here,
     p->activity.str_values.emplace_back( hpp.c_str() );
     p->set_moves( 0 );
     return 0;
+}
+
+int heal_actor::treatment_cost( const Character &healer ) const
+{
+    const int cost = healer.has_proficiency( proficiency_prof_wound_care_expert ) ?
+                     move_cost / 2 : move_cost;
+    return healer.has_proficiency( proficiency_prof_wound_care ) ? cost / 2 : cost;
+}
+
+bool heal_actor::can_treat_self( const Character &who, bodypart_id part ) const
+{
+    if( part->has_flag( json_flag_BIONIC_LIMB ) ) {
+        return false;
+    }
+    if( ( infect > 0 && who.has_effect( effect_infected, part ) ) ||
+        ( bite > 0 && who.has_effect( effect_bite, part ) ) ||
+        ( get_stopbleed_level( who ) > 0 && who.has_effect( effect_bleed, part ) ) ) {
+        return true;
+    }
+    return !who.is_limb_broken( part ) && who.get_part_hp_cur( part ) < who.get_part_hp_max( part ) &&
+           ( get_heal_value( who, part ) != 0 || get_bandaged_level( who ) > 0 ||
+             get_disinfected_level( who ) > 0 );
 }
 
 std::unique_ptr<iuse_actor> heal_actor::clone() const
@@ -4999,6 +5241,13 @@ void link_up_actor::info( const item &it, std::vector<iteminfo> &dump ) const
     }
 }
 
+int realtime::cable_reel_moves( int length )
+{
+    constexpr int moves_per_square = 200;
+    return length <= item::LINK_RESPOOL_THRESHOLD ? 0 :
+           ( length - item::LINK_RESPOOL_THRESHOLD ) * moves_per_square;
+}
+
 std::optional<int> link_up_actor::use( Character *p, item &it, const tripoint_bub_ms &pos ) const
 {
     return link_up_actor::use( p, it, &get_map(), pos );
@@ -5023,10 +5272,11 @@ std::optional<int> link_up_actor::use( Character *p, item &it, map *here,
     const bool has_loose_end = !unspooled && is_cable_item ?
                                it.link_has_state( link_state::no_link ) : it.has_no_links();
 
-    const int respool_time_per_square = 200;
-    const bool past_respool_threshold = it.link_length() > item::LINK_RESPOOL_THRESHOLD;
-    const int respool_time_total = !past_respool_threshold ? 0 :
-                                   ( it.link_length() - item::LINK_RESPOOL_THRESHOLD ) * respool_time_per_square;
+    const int initial_length = it.link_length();
+    const bool past_respool_threshold = initial_length > item::LINK_RESPOOL_THRESHOLD;
+    const bool live = p->is_avatar() && get_creature_tracker().continuous_projection();
+    const auto source = live ? it.get_safe_reference() : safe_reference<item>();
+    const auto chassis = live && it.has_link_data() ? it.link().t_veh : safe_reference<vehicle>();
 
     vehicle *t_veh = it.has_link_data() ? it.link().t_veh.get() : nullptr;
 
@@ -5178,6 +5428,13 @@ std::optional<int> link_up_actor::use( Character *p, item &it, map *here,
         choice = link_menu.ret;
     }
 
+    // A live menu can outlast the item, its vehicle or the connection itself.
+    if( live && ( !source || source.get() != &it || ( t_veh && !chassis ) ||
+                  ( it.has_link_data() ? it.link().t_veh.get() : nullptr ) != chassis.get() ||
+                  unspooled != ( it.link_length() == -1 ) ) ) {
+        return std::nullopt;
+    }
+
     if( choice < 0 ) {
         // Cancelled selection.
         return std::nullopt;
@@ -5189,7 +5446,7 @@ std::optional<int> link_up_actor::use( Character *p, item &it, map *here,
         p->assign_activity( invoke_item_activity_actor( item_location{*p, &it}, "link_up" ) );
         p->activity.auto_resume = true;
 
-        if( t_veh ) {
+        if( t_veh && !( live && unspooled ) ) {
             // Cancel out the linked device's power draw so the vehicle's power display will be accurate.
             int power_draw = it.charge_linked_batteries( *t_veh, 0 );
             t_veh->linked_item_epower_this_turn += units::from_milliwatt( power_draw );
@@ -5198,6 +5455,9 @@ std::optional<int> link_up_actor::use( Character *p, item &it, map *here,
         it.reset_link( true, p );
         // Cables that are too long need to be manually rewound before reuse.
         if( it.link_length() == -1 ) {
+            // link_length() reports -1 after detachment. The link retains the actual slack.
+            const int length = live ? it.link().length : initial_length;
+            const int respool_time_total = realtime::cable_reel_moves( length );
             p->assign_activity( player_activity( reel_cable_activity_actor( respool_time_total, item_location{*p, &it} ) ) );
             return 0;
         } else {
@@ -5657,6 +5917,33 @@ void deploy_tent_actor::load( const JsonObject &obj, const std::string & )
     assign( obj, "broken_type", broken_type );
 }
 
+bool realtime::pitch_tent( Character &who, map &here, const item_location &kit,
+                           const tripoint_rel_ms &direction )
+{
+    if( !get_creature_tracker().continuous_projection() || who.activity || !kit ||
+        !realtime_transfer_reachable( kit, who ) || direction.z() != 0 ||
+        direction == tripoint_rel_ms::zero || square_dist( direction, tripoint_rel_ms::zero ) > 1 ) {
+        return false;
+    }
+    const auto *use = kit->type->get_use( "deploy_tent" );
+    const auto *tent = use ? dynamic_cast<const deploy_tent_actor *>( use->get_actor_ptr() ) : nullptr;
+    if( !tent || tent->radius <= 0 || tent->radius > MAPSIZE_X / 2 ) {
+        return false;
+    }
+    const int radius = tent->radius;
+    const auto center = who.pos_bub( here ) + point_rel_ms( ( radius + 1 ) * direction.x(),
+                        ( radius + 1 ) * direction.y() );
+    player_activity job( tent_placement_activity_actor( to_moves<int>( 20_minutes ), direction,
+                         radius, item(), tent->wall, tent->floor, tent->floor_center, tent->door_closed ) );
+    job.targets = { kit };
+    if( !bind_tent_site( job, here, center, radius ) ||
+        !valid_tent_site( job, who, here, get_creature_tracker() ) ) {
+        return false;
+    }
+    who.assign_activity( job );
+    return who.activity.id() == job.id();
+}
+
 std::optional<int> deploy_tent_actor::use( Character *p, item &it,
         const tripoint_bub_ms &pos ) const
 {
@@ -5664,7 +5951,7 @@ std::optional<int> deploy_tent_actor::use( Character *p, item &it,
 }
 
 std::optional<int> deploy_tent_actor::use( Character *p, item &it, map *here,
-        const tripoint_bub_ms & ) const
+        const tripoint_bub_ms &pos ) const
 {
     map &bubble_map = reality_bubble();
 
@@ -5677,9 +5964,11 @@ std::optional<int> deploy_tent_actor::use( Character *p, item &it, map *here,
     if( p->cant_do_mounted() ) {
         return std::nullopt;
     }
+    const bool live = p->is_avatar() && get_creature_tracker().continuous_projection();
+    const auto source = live ? form_loc( *p, here, pos, it ) : item_location();
     const std::optional<tripoint_rel_ms> dir = choose_direction( string_format(
                 _( "Put up the %s where (%dx%d clear area)?" ), it.tname(), diam, diam ) );
-    if( !dir ) {
+    if( !dir || ( live && ( !source || source.get_item() != &it || p->activity || p->in_vehicle ) ) ) {
         return std::nullopt;
     }
     const tripoint_rel_ms direction = *dir;
@@ -5711,6 +6000,13 @@ std::optional<int> deploy_tent_actor::use( Character *p, item &it, map *here,
     }
 
     //checks done start activity:
+    if( live ) {
+        if( !realtime::pitch_tent( *p, *here, source, direction ) ) {
+            p->add_msg_if_player( m_info, _( "You can't do that right now." ) );
+            return std::nullopt;
+        }
+        return 0;
+    }
     tent_placement_activity_actor actor( to_moves<int>( 20_minutes ), direction, radius, it, wall,
                                          floor, floor_center, door_closed );
     get_player_character().assign_activity( actor );
@@ -6111,6 +6407,407 @@ std::optional<int> effect_on_conditions_actor::use( Character *p, item &it,
     return effect_on_conditions_actor::use( p, it, &get_map(), pos );
 }
 
+namespace
+{
+bool grooming_tool_ready( const Character &who, const item_location &kit, bool beard )
+{
+    if( !who.is_avatar() || who.is_dead_state() || who.in_sleep_state() ||
+        !kit || !kit.held_by( who ) || !realtime_transfer_reachable( kit, who ) || kit->is_broken() ) {
+        return false;
+    }
+    const auto *method = kit->type->get_use( "effect_on_conditions" );
+    const auto *use = method ?
+                      dynamic_cast<const effect_on_conditions_actor *>( method->get_actor_ptr() ) : nullptr;
+    return use && use->eocs.size() == 1 &&
+           use->eocs.front().str() == ( beard ? "barber_beard" : "barber_hair" ) &&
+           ( !use->need_worn || who.is_worn( *kit ) ) &&
+           ( !use->need_wielding || who.is_wielding( *kit ) ) &&
+           kit->ammo_sufficient( &who, "effect_on_conditions" );
+}
+
+std::string grooming_topic( bool beard )
+{
+    return beard ? "TALK_CUT_YOUR_BEARD" : "TALK_CUT_YOUR_HAIR";
+}
+
+// Match the original untranslated effect, never a row index or translated label.
+// The saved string is only a key. Only a currently available response can run.
+std::string grooming_key( const talk_response &choice )
+{
+    const auto effect = choice.debug_info.find( "effect" );
+    if( choice.trial || choice.ignore_conditionals || choice.success.effects.empty() ||
+        choice.success.next_topic.id != "TALK_DONE" || effect == choice.debug_info.end() ) {
+        return {};
+    }
+    return effect->second;
+}
+
+bool resolve_grooming( avatar &who, bool beard, const std::string &key, bool apply )
+{
+    const std::string topic = grooming_topic( beard );
+    dialogue d( get_talker_for( who ), get_talker_for( std::vector<std::string>{ topic } ) );
+    d.gen_responses( talk_topic( topic ) );
+    for( size_t i = 0; i < d.responses.size(); ++i ) {
+        const auto &choice = d.responses[i];
+        if( !key.empty() && grooming_key( choice ) == key &&
+            ( !d.response_condition_exists[i] || d.response_condition_eval[i] ) ) {
+            if( apply ) {
+                choice.success.apply( d );
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+void choose_grooming( avatar &who, const item_location &kit, bool beard )
+{
+    const auto origin = who.pos_abs();
+    const auto available = [&]() {
+        return !who.activity && who.pos_abs() == origin && grooming_tool_ready( who, kit, beard );
+    };
+    if( !realtime::live_menu_active() || !available() ) {
+        return;
+    }
+    const std::string topic = grooming_topic( beard );
+    dialogue d( get_talker_for( who ), get_talker_for( std::vector<std::string>{ topic } ) );
+    d.gen_responses( talk_topic( topic ) );
+    uilist menu;
+    menu.title = d.dynamic_line( talk_topic( topic ) );
+    for( size_t i = 0; i < d.responses.size(); ++i ) {
+        const talk_response &choice = d.responses[i];
+        const bool cancel = choice.success.effects.empty() && choice.success.next_topic.id == "TALK_DONE";
+        menu.addentry( static_cast<int>( i ), cancel || !grooming_key( choice ).empty(),
+                       MENU_AUTOASSIGN, choice.truetext.translated() );
+    }
+    if( d.responses.empty() ) {
+        return;
+    }
+    realtime::scoped_menu_target guard( available );
+    menu.query();
+    if( menu.ret >= 0 && static_cast<size_t>( menu.ret ) < d.responses.size() &&
+        available() && !realtime::modal_input_interrupted() ) {
+        realtime::start_grooming( who, kit, beard, grooming_key( d.responses[menu.ret] ) );
+    }
+}
+} // namespace
+
+namespace
+{
+// Generic item counting visits CONTAINER pockets only. Let this one
+// stock selector also see a browsed file in the player's electronic storage.
+class recovery_user final : public talker_avatar
+{
+    public:
+        recovery_user( avatar &who, const item_location &program ) :
+            talker_character_const( &who ), talker_avatar_const( &who ), talker_character( &who ),
+            talker_avatar( &who ), file( program ) {}
+        std::unique_ptr<talker> clone() const override {
+            return std::make_unique<recovery_user>( *this );
+        }
+        std::unique_ptr<const_talker> const_clone() const override {
+            return std::make_unique<recovery_user>( *this );
+        }
+        bool has_amount( const itype_id &type, int count ) const override {
+            return ( count == 1 && file && file->typeId() == type ) ||
+                   talker_avatar::has_amount( type, count );
+        }
+    private:
+        item_location file;
+};
+} // namespace
+
+namespace
+{
+// The native EOC consumes by type. Keep its cost bound to the specific
+// non-stackable item the player selected, including in a nested run_eocs.
+class selected_item_user final : public talker_avatar
+{
+    public:
+        selected_item_user( avatar &who, const item_location &loc ) :
+            talker_character_const( &who ), talker_avatar_const( &who ), talker_character( &who ),
+            talker_avatar( &who ), selected( loc ) {}
+        std::unique_ptr<talker> clone() const override {
+            return std::make_unique<selected_item_user>( *this );
+        }
+        std::list<item> use_amount( const itype_id &type, int count ) override {
+            if( !selected || selected->typeId() != type || count != 1 ||
+                !selected.held_by( *get_character() ) || selected->count_by_charges() ) {
+                return {};
+            }
+            std::list<item> used{ *selected };
+            selected.remove_item();
+            return used;
+        }
+    private:
+        item_location selected;
+};
+
+effect_on_condition_id infusion_effect( const item &bag )
+{
+    const std::string kind = bag.typeId().str();
+    if( kind != "saline_bag_250" && kind != "saline_bag_500" &&
+        kind != "saline_bag_1000" && kind != "saline_bag_2000" ) {
+        return {};
+    }
+    const auto *method = bag.type->get_use( "effect_on_conditions" );
+    const auto *use = method ?
+                      dynamic_cast<const effect_on_conditions_actor *>( method->get_actor_ptr() ) : nullptr;
+    if( !use || use->eocs.size() != 1 || use->need_worn || use->need_wielding ||
+        use->eocs.front().str() != "SALINE_INFUSION_" + kind.substr( 11 ) ) {
+        return {};
+    }
+    return use->eocs.front();
+}
+} // namespace
+
+bool realtime::can_start_infusion( avatar &who, const item_location &bag )
+{
+    if( !bag || !bag.held_by( who ) || !bag->is_owned_by( who, true ) || bag->is_broken() ||
+        who.is_underwater() || !realtime_transfer_reachable( bag, who ) ||
+        !get_creature_tracker().continuous_projection() ) {
+        return false;
+    }
+    const auto effect = infusion_effect( *bag );
+    if( effect.is_null() || !effect.is_valid() || effect->type != eoc_type::ACTIVATION ||
+        !who.has_amount( bag->typeId(), 1 ) ) {
+        return false;
+    }
+    dialogue d( get_talker_for( who ), nullptr );
+    return effect->test_condition( d );
+}
+
+bool realtime::start_infusion( avatar &who, const item_location &bag )
+{
+    if( who.activity || !can_start_infusion( who, bag ) ) {
+        return false;
+    }
+    const auto effect = infusion_effect( *bag );
+    auto target = bag;
+    dialogue d( std::make_unique<selected_item_user>( who, bag ), get_talker_for( target ) );
+    write_var_value( var_type::context, "id", &d, bag->typeId().str() );
+    if( !effect->activate( d ) || who.activity.id().str() != "ACT_SALINE_INFUSE" ) {
+        return false;
+    }
+    who.activity.placement = who.pos_abs();
+    return true;
+}
+
+static effect_on_condition_id recovery_effect( bool advanced )
+{
+    return effect_on_condition_id( advanced ? "EOC_SMARTPHONE_RECOVERY_ADVANCED" :
+                                   "EOC_SMARTPHONE_RECOVERY_BASIC" );
+}
+
+realtime::phone_batch realtime::recovery_options( avatar &who, bool advanced )
+{
+    static const itype_id locked( "smart_phone_locked" );
+    static const itype_id laptop( "laptop" );
+    phone_batch offer;
+    if( who.is_mounted() || who.is_underwater() || who.in_sleep_state() || who.is_dead_state() ||
+        !who.has_amount( locked, 1 ) ) {
+        return {};
+    }
+    bool powered = true;
+    for( auto &loc : who.all_items_loc() ) {
+        if( !loc ) {
+            continue;
+        }
+        if( advanced && !offer.program && loc->is_estorage() && loc->is_browsed() &&
+            !loc->is_broken() && loc->is_owned_by( who, true ) ) {
+            for( auto *file : loc->efiles() ) {
+                if( file->typeId().str() == "software_hacking" && file->is_owned_by( who, true ) ) {
+                    offer.program = item_location( loc, file );
+                    break;
+                }
+            }
+        }
+        if( loc->typeId() == locked ) {
+            if( !loc.held_by( who ) || !loc->is_owned_by( who, true ) || loc->is_broken() ||
+                !realtime_transfer_reachable( loc, who ) ) {
+                return {};
+            }
+            const auto *method = loc->type->get_use( "effect_on_conditions" );
+            const auto *use = method ?
+                              dynamic_cast<const effect_on_conditions_actor *>( method->get_actor_ptr() ) : nullptr;
+            if( !use || use->eocs.size() != 1 || use->eocs.front().str() != "EOC_SMARTPHONE_RECOVERY" ||
+                use->need_worn || use->need_wielding ) {
+                return {};
+            }
+            offer.phones.push_back( loc );
+        } else if( advanced && loc->typeId() == laptop ) {
+            if( !loc.held_by( who ) || !loc->is_owned_by( who, true ) || loc->is_broken() ||
+                !realtime_transfer_reachable( loc, who ) || loc->ammo_remaining( &who ) < 20 ) {
+                powered = false;
+            }
+            offer.laptops.push_back( loc );
+        }
+    }
+    if( offer.phones.empty() || offer.phones.size() > 2048 ||
+        who.amount_of( locked ) != static_cast<int>( offer.phones.size() ) || !recovery_effect( false ).is_valid() ) {
+        return {};
+    }
+    if( !offer.laptops.empty() ) {
+        dialogue d( std::make_unique<recovery_user>( who, offer.program ), nullptr );
+        const auto script = recovery_effect( true );
+        if( !powered || !script.is_valid() || !script->test_condition( d ) ) {
+            offer.laptops.clear();
+        }
+    }
+    return offer;
+}
+
+bool realtime::start_recovery( avatar &who, const phone_batch &offer, bool advanced )
+{
+    if( !get_creature_tracker().continuous_projection() || who.activity || offer.phones.empty() ||
+        ( advanced && offer.laptops.empty() ) ) {
+        return false;
+    }
+    const auto now = recovery_options( who, advanced );
+    if( now.phones != offer.phones || ( advanced &&
+                                       ( now.laptops != offer.laptops || now.program != offer.program ) ) ) {
+        return false;
+    }
+    dialogue d( std::make_unique<recovery_user>( who, now.program ), nullptr );
+    if( !recovery_effect( advanced )->activate( d ) ) {
+        return false;
+    }
+    auto &job = who.activity;
+    if( job.id().str() != ( advanced ? "ACT_PHONE_RECOVERY_ADVANCED" : "ACT_PHONE_RECOVERY_BASIC" ) ) {
+        return false;
+    }
+    job.str_values = { "peer_recovery" };
+    job.targets = now.phones;
+    job.targets.insert( job.targets.end(), now.laptops.begin(), now.laptops.end() );
+    if( now.program ) {
+        job.targets.push_back( now.program );
+    }
+    job.index = static_cast<int>( now.phones.size() );
+    job.placement = who.pos_abs();
+    return true;
+}
+
+bool realtime::valid_recovery( avatar &who )
+{
+    const auto &job = who.activity;
+    const bool advanced = job.id().str() == "ACT_PHONE_RECOVERY_ADVANCED";
+    if( job.index < 1 || job.placement != who.pos_abs() ) {
+        return false;
+    }
+    const auto now = recovery_options( who, advanced );
+    return now.phones.size() == static_cast<size_t>( job.index ) &&
+           ( !advanced || !now.laptops.empty() ) &&
+           now.phones.size() + now.laptops.size() + ( now.program ? 1 : 0 ) == job.targets.size() &&
+           ( !now.program || job.targets.back() == now.program ) &&
+           std::equal( now.phones.begin(), now.phones.end(), job.targets.begin() ) &&
+           std::equal( now.laptops.begin(), now.laptops.end(), job.targets.begin() + job.index );
+}
+
+std::vector<realtime::grooming_option> realtime::grooming_options( avatar &who,
+        const item_location &kit, bool beard )
+{
+    if( !grooming_tool_ready( who, kit, beard ) ) {
+        return {};
+    }
+    return barber_options( who, beard, false );
+}
+
+static std::string barber_key( const trait_and_var &style )
+{
+    return style.trait.str() + ":" + style.variant;
+}
+
+bool realtime::apply_barber_style( avatar &who, bool beard, bool ranch, const std::string &key )
+{
+    if( !ranch ) {
+        return resolve_grooming( who, beard, key, true );
+    }
+    const auto styles = mutations_var_in_type( beard ? "facial_hair" : "hair_style" );
+    const auto replacement = std::find_if( styles.begin(), styles.end(), [&]( const trait_and_var &style ) {
+        return barber_key( style ) == key;
+    } );
+    if( replacement == styles.end() ) {
+        return false;
+    }
+    for( const auto &style : styles ) {
+        if( who.has_trait_variant( style ) ) {
+            who.remove_mutation( style.trait, true );
+            break;
+        }
+    }
+    who.set_mutation( replacement->trait, replacement->trait->variant( replacement->variant ) );
+    return true;
+}
+
+std::vector<realtime::grooming_option> realtime::barber_options( avatar &who, bool beard, bool ranch )
+{
+    std::vector<grooming_option> result;
+    if( ranch ) {
+        for( const auto &style : mutations_var_in_type( beard ? "facial_hair" : "hair_style" ) ) {
+            result.push_back( { style.name(), barber_key( style ) } );
+        }
+        return result;
+    }
+    const std::string topic = grooming_topic( beard );
+    dialogue d( get_talker_for( who ), get_talker_for( std::vector<std::string>{ topic } ) );
+    d.gen_responses( talk_topic( topic ) );
+    for( size_t i = 0; i < d.responses.size(); ++i ) {
+        const auto &choice = d.responses[i];
+        if( d.response_condition_exists[i] && !d.response_condition_eval[i] ) {
+            continue;
+        }
+        const auto key = grooming_key( choice );
+        if( !key.empty() ) {
+            result.push_back( { choice.truetext.translated(), key } );
+        }
+    }
+    return result;
+}
+
+bool realtime::start_grooming( avatar &who, const item_location &kit, bool beard,
+                               const std::string &choice )
+{
+    if( !get_creature_tracker().continuous_projection() || who.activity || choice.empty() ||
+        !grooming_tool_ready( who, kit, beard ) || !resolve_grooming( who, beard, choice, false ) ) {
+        return false;
+    }
+    player_activity job = beard ? player_activity( shave_activity_actor() ) :
+                          player_activity( haircut_activity_actor() );
+    job.targets.push_back( kit );
+    job.str_values = { "realtime_grooming", kit->typeId().str(), choice };
+    job.placement = who.pos_abs();
+    who.assign_activity( job );
+    return true;
+}
+
+bool realtime::valid_grooming( const Character &who, const player_activity &job )
+{
+    const bool beard = job.id().str() == "ACT_SHAVE";
+    return job.get_str_value( 0 ) == "realtime_grooming" && job.str_values.size() == 3 &&
+           !job.str_values[2].empty() && job.placement == who.pos_abs() &&
+           job.moves_total > 0 && job.moves_left >= 0 && job.moves_left <= job.moves_total &&
+           ( beard ? dynamic_cast<const shave_activity_actor *>( job.get_actor() ) != nullptr :
+             job.id().str() == "ACT_HAIRCUT" &&
+             dynamic_cast<const haircut_activity_actor *>( job.get_actor() ) != nullptr ) &&
+           job.targets.size() == 1 && grooming_tool_ready( who, job.targets.front(), beard ) &&
+           job.targets.front()->typeId().str() == job.str_values[1];
+}
+
+void realtime::finish_grooming( Character &who, player_activity &job )
+{
+    if( job.moves_left > 0 || !valid_grooming( who, job ) ) {
+        job.set_to_null();
+        return;
+    }
+    const bool beard = job.id().str() == "ACT_SHAVE";
+    const std::string key = job.str_values[2];
+    item_location kit = job.targets.front();
+    job.set_to_null();
+    if( resolve_grooming( *who.as_avatar(), beard, key, true ) && kit && kit.held_by( who ) ) {
+        kit->activation_consume( 1, who.pos_bub(), &who );
+    }
+}
+
 std::optional<int> effect_on_conditions_actor::use( Character *p, item &it,
         map *here, const tripoint_bub_ms &pos ) const
 {
@@ -6138,6 +6835,13 @@ std::optional<int> effect_on_conditions_actor::use( Character *p, item &it,
         loc = item_location( *p->as_character(), &it );
     } else {
         loc = item_location( map_cursor( here, pos ), &it );
+    }
+
+    if( p && p->is_avatar() && get_creature_tracker().continuous_projection() &&
+        eocs.size() == 1 && ( eocs.front().str() == "barber_hair" ||
+                              eocs.front().str() == "barber_beard" ) ) {
+        choose_grooming( *p->as_avatar(), loc, eocs.front().str() == "barber_beard" );
+        return 0; // The activity consumes one use only on successful completion.
     }
 
     dialogue d( ( char_ptr == nullptr ? nullptr : get_talker_for( char_ptr ) ), get_talker_for( loc ) );

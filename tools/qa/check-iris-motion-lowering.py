@@ -26,6 +26,13 @@ void main() {
 
 native = lower(SOURCE)
 assert native != SOURCE and lower(native) == native
+assert "uniform ivec4 cata_iris_actor_counts;" in native
+for actor in range(8):
+    assert f"greaterThan(uv, cata_iris_actor_bounds_{actor}.xy)" in native
+    assert f"greaterThan(previous_uv, cata_iris_previous_actor_bounds_{actor}.xy)" in native
+    assert f"cata_iris_actor_counts.x > {actor}" in native
+    assert f"cata_iris_actor_counts.y > {actor}" in native
+assert "|| cata_actor_reject ||" in native
 history_lookup = native.index("catmull_rom_filter_fast_rgb")
 assert "uniform vec4 cata_iris_avatar_bounds;" in native
 assert "uniform vec4 cata_iris_previous_avatar_bounds;" in native
@@ -39,6 +46,9 @@ assert "cata_hand || cata_sky" in native
 assert "dhDepthTex" not in native
 assert "cata_iris_previous_dh_depth" not in native
 assert "cameraPosition - previousCameraPosition" in native
+assert "smoothstep(0.75, 3.0, cata_motion_pixels)" in native
+assert "cata_center_is_sky || cata_edge" in native
+assert "smoothstep(0.005, 0.035, cata_camera_step)" in native
 assert native.index("result.a = mix") < native.index("result.a = exposure") < native.index("bloom_input")
 fsr = bypass(native)
 assert "uniform int cata_iris_external_upscale;" in fsr
@@ -69,3 +79,23 @@ for dh_sampler in ("dhDepthTex", "dhDepthTex0"):
     assert lower(dh) == dh and bypass(dh) != dh
 
 print("Photon avatar history rejection, TAA, FSR bypass, and DH depth history: PASS")
+
+# The previous hit must match the previous depth before we sample color history.
+reflection = compiler["lower_photon_reflection_history"]
+TRACE = """
+vec3 trace_specular_ray(vec3 ray_dir) {
+    vec3 sky_reflection = vec3(0.0);
+    vec3 hit_pos_scene = vec3(0.1);
+    vec2 hit_uv_prev = reproject_scene_space(hit_pos_scene, false, false).xy;
+    if (clamp01(hit_uv_prev) != hit_uv_prev) { return sky_reflection; }
+    vec3 reflection = textureLod(colortex5, hit_uv_prev, 0).rgb;
+    return reflection;
+}
+"""
+checked_trace = reflection(TRACE)
+assert checked_trace != TRACE and reflection(checked_trace) == checked_trace
+assert checked_trace.index("texelFetch(cata_iris_previous_scene_depth") < checked_trace.index("textureLod(colortex5")
+assert "cata_reflection_tolerance" in checked_trace
+assert reflection(TRACE.replace("colortex5", "colortex4")) == TRACE.replace("colortex5", "colortex4")
+assert reflection(native + TRACE).count("uniform sampler2D cata_iris_previous_scene_depth;") == 1
+print("Photon previously visible SSR hit validation: PASS")

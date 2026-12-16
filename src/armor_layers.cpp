@@ -11,6 +11,8 @@
 #include <utility>
 #include <vector>
 
+#include "fp3d_menu.h"
+#include "activity_actor_definitions.h"
 #include "body_part_set.h"
 #include "bodypart.h"
 #include "catacharset.h"
@@ -19,6 +21,7 @@
 #include "color.h"
 #include "coordinates.h"
 #include "creature.h"
+#include "creature_tracker.h"
 #include "cursesdef.h"
 #include "damage.h"
 #include "debug.h"
@@ -35,6 +38,8 @@
 #include "pimpl.h"
 #include "player_activity.h"
 #include "point.h"
+#include "realtime_modal_input.h"
+#include "safe_reference.h"
 #include "string_formatter.h"
 #include "translation.h"
 #include "translations.h"
@@ -602,6 +607,41 @@ static void draw_grid( const catacurses::window &w, int left_pane_w, int mid_pan
     wnoutrefresh( w );
 }
 
+static void shift_worn( Character &guy, std::list<item> &layers,
+                        std::list<item>::iterator to, std::list<item>::iterator from )
+{
+    layers.splice( to, layers, from );
+    guy.calc_encumbrance();
+}
+
+bool outfit::shift_layer( Character &guy, const item &piece, bool outward )
+{
+    auto from = std::find_if( worn.begin(), worn.end(), [&]( const item &it ) {
+        return &it == &piece;
+    } );
+    if( &guy.worn != this || from == worn.end() || piece.has_flag( flag_INTEGRATED ) ||
+        ( outward ? std::next( from ) == worn.end() : from == worn.begin() ) ) {
+        return false;
+    }
+    auto neighbor = outward ? std::next( from ) : std::prev( from );
+    if( neighbor->has_flag( flag_INTEGRATED ) ) {
+        return false;
+    }
+    shift_worn( guy, worn, outward ? std::next( neighbor ) : neighbor, from );
+    return true;
+}
+
+void outfit::sort_by_layer( Character &guy )
+{
+    worn.sort( []( const item &l, const item &r ) {
+        if( l.has_flag( flag_INTEGRATED ) == r.has_flag( flag_INTEGRATED ) ) {
+            return l.get_layer() < r.get_layer();
+        }
+        return l.has_flag( flag_INTEGRATED );
+    } );
+    guy.calc_encumbrance();
+}
+
 void outfit::sort_armor( Character &guy )
 {
     // FIXME: get_all_body_parts() doesn't return a sorted list
@@ -693,6 +733,13 @@ void outfit::sort_armor( Character &guy )
     ctxt.register_action( "SCROLL_ITEM_INFO_DOWN" );
 
     Character &player_character = get_player_character();
+    const bool live = guy.is_avatar() && get_creature_tracker().continuous_projection() &&
+                      realtime::live_menu_active() && guy.has_activity( ACT_ARMOR_LAYERS );
+    const int starting_moves = guy.get_moves();
+    if( live ) {
+        tabindex = std::clamp( guy.activity.get_value( 0 ), 0, tabcount - 1 );
+        leftListIndex = std::clamp( guy.activity.get_value( 1 ), 0, static_cast<int>( worn.size() ) );
+    }
     auto do_return_entry = [&player_character]() {
         player_character.assign_activity( ACT_ARMOR_LAYERS, 0 );
         player_character.activity.auto_resume = true;
@@ -928,7 +975,17 @@ void outfit::sort_armor( Character &guy )
 
     bool exit = false;
     while( !exit ) {
-        if( guy.is_avatar() ) {
+        if( live ) {
+            if( !guy.has_activity( ACT_ARMOR_LAYERS ) || realtime::modal_input_interrupted() ) {
+                return;
+            }
+            // The outer loop settles the native cost once. The picker remains
+            // pending until that cost is paid, including across a save.
+            if( guy.get_moves() < starting_moves ) {
+                guy.activity.values = { tabindex, leftListIndex };
+                return;
+            }
+        } else if( guy.is_avatar() ) {
             // Totally hoisted this from advanced_inv
             if( player_character.get_moves() < 0 ) {
                 do_return_entry();
@@ -947,7 +1004,36 @@ void outfit::sort_armor( Character &guy )
         }
 
         ui_manager::redraw();
-        const std::string action = ctxt.handle_input();
+        std::optional<realtime::scoped_menu_target> keep_worn;
+        if( live ) {
+            // tmp_worn contains iterators. Damage can destroy a layer while a
+            // nested question or a wear selector is waiting for input.
+            std::vector<std::pair<safe_reference<item>, itype_id>> layers;
+            layers.reserve( worn.size() );
+            for( item &it : worn ) {
+                layers.emplace_back( it.get_safe_reference(), it.typeId() );
+            }
+            keep_worn.emplace( [&, layers = std::move( layers ), origin = guy.pos_abs()] {
+                return guy.has_activity( ACT_ARMOR_LAYERS ) && guy.pos_abs() == origin &&
+                       !guy.in_sleep_state() && guy.get_all_body_parts().size() == armor_cat.size() - 1 &&
+                       std::equal( layers.begin(), layers.end(), worn.begin(), worn.end(),
+                []( const auto &layer, const item &it ) {
+                    return layer.first.get() == &it && layer.second == it.typeId();
+                } );
+            } );
+        }
+        const std::string action = fp3d_menu::read( ctxt, {
+            { {}, w_sort_left, [&]( int y ) {
+                if( selected < 0 && y > 0 && y <= leftListLines && y - 1 + leftListOffset < leftListSize ) {
+                    leftListIndex = leftListOffset + y - 1;
+                    mid_pane.offset = 0;
+                }
+            }, {} },
+            { {}, w_sort_middle, {}, {} },
+            { {}, w_sort_right, {}, {} } } );
+        if( live && realtime::modal_input_interrupted() ) {
+            return;
+        }
         if( guy.is_npc() && action == "ASSIGN_INVLETS" ) {
             // It doesn't make sense to assign invlets to NPC items
             continue;
@@ -960,9 +1046,8 @@ void outfit::sort_armor( Character &guy )
                 if( leftListIndex > selected ) {
                     ++to;
                 }
-                worn.splice( to, worn, tmp_worn[selected] );
+                shift_worn( guy, worn, to, tmp_worn[selected] );
                 selected = leftListIndex;
-                guy.calc_encumbrance();
             }
         };
 
@@ -1036,6 +1121,9 @@ void outfit::sort_armor( Character &guy )
                 if( player_character.query_yn( _( "Swap side for %s?" ),
                                                colorize( tmp_worn[leftListIndex]->tname(),
                                                        tmp_worn[leftListIndex]->color_in_inventory() ) ) ) {
+                    if( live && realtime::modal_input_interrupted() ) {
+                        return;
+                    }
                     guy.change_side( *tmp_worn[leftListIndex] );
                 }
             }
@@ -1049,16 +1137,39 @@ void outfit::sort_armor( Character &guy )
             }
         } else if( action == "SORT_ARMOR" ) {
             mid_pane.offset = 0;
-            worn.sort(
-            []( const item & l, const item & r ) {
-                if( l.has_flag( flag_INTEGRATED ) == r.has_flag( flag_INTEGRATED ) ) {
-                    return l.get_layer() < r.get_layer();
-                } else {
-                    return l.has_flag( flag_INTEGRATED );
+            sort_by_layer( guy );
+        } else if( live && ( action == "EQUIP_ARMOR" || action == "EQUIP_ARMOR_HERE" ) ) {
+            const bool at_cursor = action == "EQUIP_ARMOR_HERE";
+            const auto loc = at_cursor ? game_menus::inv::wear( guy, armor_cat[tabindex] ) :
+                             game_menus::inv::wear( guy );
+            if( realtime::modal_input_interrupted() || !guy.has_activity( ACT_ARMOR_LAYERS ) ) {
+                return;
+            }
+            if( !realtime_transfer_reachable( loc, guy ) ) {
+                continue;
+            }
+            // Wear directly from the validated source, like the realtime
+            // inventory. Do not obtain the item first if it cannot be worn.
+            safe_reference<item> anchor;
+            if( at_cursor && leftListIndex < leftListSize ) {
+                if( tmp_worn[leftListIndex]->has_flag( flag_INTEGRATED ) ) {
+                    popup( _( "Can't put this on under your integrated armor!" ) );
+                    continue;
+                }
+                anchor = tmp_worn[leftListIndex]->get_safe_reference();
+            }
+            keep_worn.reset();
+            selected = -1;
+            const auto equipped = guy.wear( loc );
+            if( equipped && anchor ) {
+                const auto cursor = std::find_if( worn.begin(), worn.end(), [&]( const item &it ) {
+                    return &it == anchor.get();
+                } );
+                if( cursor != worn.end() ) {
+                    worn.splice( cursor, worn, *equipped );
+                    guy.calc_encumbrance();
                 }
             }
-            );
-            guy.calc_encumbrance();
         } else if( action == "EQUIP_ARMOR" ) {
             mid_pane.offset = 0;
             // filter inventory for all items that are armor/clothing
@@ -1130,6 +1241,18 @@ void outfit::sort_armor( Character &guy )
             // query (for now)
             if( leftListIndex < leftListSize ) {
                 if( player_character.query_yn( _( "Remove selected armor?" ) ) ) {
+                    if( live ) {
+                        if( realtime::modal_input_interrupted() ) {
+                            return;
+                        }
+                        item_location loc( guy, &*tmp_worn[leftListIndex] );
+                        keep_worn.reset();
+                        if( guy.takeoff( loc ) ) {
+                            selected = -1;
+                            leftListIndex = std::max( 0, leftListIndex - 1 );
+                        }
+                        continue;
+                    }
                     do_return_entry();
 
                     //create an item_location for player::takeoff to handle.

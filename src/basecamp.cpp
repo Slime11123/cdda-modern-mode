@@ -1,4 +1,5 @@
 #include "basecamp.h"
+#include "creature_tracker.h"
 
 #include <algorithm>
 #include <map>
@@ -349,7 +350,8 @@ bool basecamp::allowed_access_by( Character &guy, bool water_request ) const
     return false;
 }
 
-std::vector<basecamp_upgrade> basecamp::available_upgrades( const point_rel_omt &dir )
+std::vector<basecamp_upgrade> basecamp::available_upgrades( const point_rel_omt &dir,
+        const inventory *stock )
 {
     std::vector<basecamp_upgrade> ret_data;
     auto e = expansions.find( dir );
@@ -406,7 +408,8 @@ std::vector<basecamp_upgrade> basecamp::available_upgrades( const point_rel_omt 
                 const mapgen_arguments &args = args_and_reqs.first;
                 const requirement_data &reqs = args_and_reqs.second.consolidated_reqs;
                 bool can_make =
-                    reqs.can_make_with_inventory( _inv, recp.get_component_filter(), 1, craft_flags::none, false );
+                    reqs.can_make_with_inventory( stock ? *stock : _inv, recp.get_component_filter(), 1,
+                                                  craft_flags::none, false );
                 ret_data.push_back( { bldg, args, recp.blueprint_name(), can_make, in_progress } );
             }
         }
@@ -543,7 +546,15 @@ void basecamp::reset_camp_resources( map &here )
 void basecamp::reset_camp_workers()
 {
     camp_workers.clear();
-    for( const auto &elem : overmap_buffer.get_companion_mission_npcs() ) {
+    // A remote board may be outside the host's active region. Keep the
+    // original 100-submap radius but center it on the camp in real time.
+    const auto candidates = get_creature_tracker().continuous_projection() ?
+                            overmap_buffer.get_npcs_near( project_to<coords::sm>( omt_pos ), 100 ) :
+                            overmap_buffer.get_companion_mission_npcs();
+    for( const auto &elem : candidates ) {
+        if( !elem->has_companion_mission() ) {
+            continue;
+        }
         npc_companion_mission c_mission = elem->get_companion_mission();
         if( c_mission.position == omt_pos && c_mission.role_id == "FACTION_CAMP" ) {
             camp_workers.push_back( elem );

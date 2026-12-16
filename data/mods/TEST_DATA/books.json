@@ -15,5 +15,24 @@
     "intelligence": 8,
     "time": "30 m",
     "read_skill": "fabrication"
+  },
+  {
+    "type": "ITEM",
+    "subtypes": [ "BOOK" ],
+    "id": "test_spell_study_book",
+    "copy-from": "test_textbook_fabrication",
+    "name": { "str": "Test spell textbook" },
+    "description": "A book for testing spell study with and without a class requirement.",
+    "use_action": { "type": "learn_spell", "spells": [ "test_spell_pew", "test_eoc_spell" ] }
+  },
+  {
+    "type": "ITEM",
+    "subtypes": [ "BOOK" ],
+    "id": "test_live_cast_book",
+    "copy-from": "test_textbook_fabrication",
+    "name": { "str": "Test spellcasting book" },
+    "description": "A test book that draws on the reader's mana.",
+    "flags": [ "USE_PLAYER_ENERGY" ],
+    "use_action": { "type": "cast_spell", "spell_id": "test_spell_kiss", "level": 0, "no_fail": true }
   }
 ]

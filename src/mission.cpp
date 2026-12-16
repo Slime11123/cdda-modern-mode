@@ -1,4 +1,8 @@
 #include "mission.h"
+#if defined(TILES) && defined(ENABLE_FP3D)
+#include "fp3d_multiplayer.h"
+#include "worldfactory.h"
+#endif
 
 #include <algorithm>
 #include <cstdlib>
@@ -14,6 +18,11 @@
 #include "avatar.h"
 #include "character.h"
 #include "creature.h"
+#include "current_map.h"
+#include "mission_player.h"
+#include "realtime_messages.h"
+#include "realtime_regions.h"
+#include <optional>
 #include "debug.h"
 #include "dialogue.h"
 #include "dialogue_chatbin.h"
@@ -28,6 +37,7 @@
 #include "map_iterator.h"
 #include "monster.h"
 #include "npc.h"
+#include "npc_orders.h"
 #include "omdata.h"
 #include "overmapbuffer.h"
 #include "player_activity.h"
@@ -44,6 +54,37 @@ static const efftype_id effect_run( "run" );
 
 static const mission_type_id mission_NULL( "NULL" );
 
+namespace
+{
+avatar *mission_owner( const character_id &id )
+{
+    avatar &local = get_avatar();
+    if( id == local.getID() ) {
+        return &local;
+    }
+    const auto &guests = realtime::online_guests();
+    const auto it = guests.find( id.get_value() );
+    return it == guests.end() ? nullptr : it->second;
+}
+
+// World ticks also process missions when their owner is outside the host map.
+struct mission_context {
+    scoped_mission_player actor;
+    realtime::scoped_player_messages messages;
+    std::shared_ptr<map> region;
+    std::optional<swap_map> area;
+
+    explicit mission_context( avatar &who ) : actor( who ), messages( &who ) {
+        if( &who != &get_avatar() ) {
+            region = realtime::region_for( reality_bubble(), who.pos_abs() );
+            area.emplace( region ? *region : reality_bubble() );
+        } else if( realtime::is_guest_region( get_map() ) ) {
+            area.emplace( reality_bubble() );
+        }
+    }
+};
+} // namespace
+
 mission mission_type::create( const character_id &npc_id ) const
 {
     mission ret;
@@ -58,7 +99,7 @@ mission mission_type::create( const character_id &npc_id ) const
     ret.monster_type = monster_type;
     ret.monster_kill_goal = monster_kill_goal;
 
-    struct dialogue d( get_talker_for( get_player_character() ),
+    struct dialogue d( get_talker_for( scoped_mission_player::get() ),
                        get_talker_for( g->find_npc( npc_id ) ) );
     time_duration deadline_as_var = deadline.evaluate( d );
     if( deadline_as_var != 0_turns ) {
@@ -210,14 +251,21 @@ void mission::on_creature_death( Creature &poor_dead_dude )
     }
     npc *p = dynamic_cast<npc *>( &poor_dead_dude );
     if( p == nullptr ) {
-        // Must be the player
-        for( mission *&miss : get_avatar().get_active_missions() ) {
-            // mission is free and can be reused
-            miss->player_id = character_id();
+        if( auto *dead = dynamic_cast<avatar *>( &poor_dead_dude ) ) {
+#if defined(TILES) && defined(ENABLE_FP3D)
+            // A respawning character retains the same ID and active missions.
+            if( fp3d_multiplayer::session_phase() == fp3d_multiplayer::phase::hosting ||
+                ( world_generator && world_generator->active_world &&
+                  world_generator->active_world->simulation_settings().mode == world_simulation_mode::modern_realtime ) ) {
+                return;
+            }
+#endif
+            for( mission *miss : dead->get_active_missions() ) {
+                if( miss->player_id == dead->getID() ) {
+                    miss->player_id = character_id();
+                }
+            }
         }
-        // The missions remains assigned to the (dead) character. This should not cause any problems
-        // as the character is dismissed anyway.
-        // Technically, the active missions could be moved to the failed mission section.
         return;
     }
     const character_id dead_guys_id = p->getID();
@@ -314,6 +362,7 @@ void mission::assign( avatar &u )
                   uid, player_id.get_value() );
         return;
     }
+    const mission_context context( u );
     player_id = u.getID();
     u.on_mission_assignment( *this );
     if( status == mission_status::yet_to_start ) {
@@ -337,14 +386,21 @@ void mission::assign( avatar &u )
 
 void mission::fail()
 {
-    status = mission_status::failure;
-    avatar &player_character = get_avatar();
-    if( player_character.getID() == player_id ) {
-        player_character.on_mission_finished( *this );
+    if( status == mission_status::failure || status == mission_status::success ) {
+        return;
     }
-    // Tracks completion/failure
+    status = mission_status::failure;
     deadline = calendar::turn;
-
+    avatar *owner = mission_owner( player_id );
+    if( !owner && player_id.is_valid() ) {
+        // A disconnected character reconciles failed missions on load. Never
+        // apply their scripted failure effects to the local player.
+        return;
+    }
+    const mission_context context( owner ? *owner : get_avatar() );
+    if( owner ) {
+        owner->on_mission_finished( *this );
+    }
     type->fail( this );
 }
 
@@ -381,14 +437,12 @@ void mission::step_complete( const int _step )
 
 void mission::wrap_up()
 {
-    avatar &player_character = get_avatar();
-    if( player_character.getID() != player_id ) {
-        // This is called from npctalk.cpp, the npc should only offer the option to wrap up mission
-        // that have been assigned to the current player.
-        debugmsg( "mission::wrap_up called, player %d was assigned, but current player is %d",
-                  player_id.get_value(), player_character.getID().get_value() );
+    avatar *owner = mission_owner( player_id );
+    if( !owner || !in_progress() ) {
+        return;
     }
-
+    avatar &player_character = *owner;
+    const mission_context context( player_character );
     status = mission_status::success;
     player_character.on_mission_finished( *this );
     std::vector<item_comp> comps;
@@ -484,7 +538,12 @@ bool mission::is_complete( const character_id &_npc_id ) const
         return true;
     }
 
-    avatar &player_character = get_avatar();
+    avatar *owner = mission_owner( player_id );
+    if( !owner || has_failed() ) {
+        return false;
+    }
+    avatar &player_character = *owner;
+    const mission_context context( player_character );
     switch( type->goal ) {
         case MGOAL_GO_TO: {
             const tripoint_abs_omt cur_pos = player_character.pos_abs_omt();
@@ -591,13 +650,15 @@ bool mission::is_complete( const character_id &_npc_id ) const
 
         case MGOAL_RECRUIT_NPC: {
             npc *p = g->find_npc( target_npc_id );
-            return p != nullptr && p->get_attitude() == NPCATT_FOLLOW;
+            return p != nullptr && p->get_attitude() == NPCATT_FOLLOW &&
+                   npc_orders::leader( *p ) == owner;
         }
 
         case MGOAL_RECRUIT_NPC_CLASS: {
-            const auto npcs = overmap_buffer.get_npcs_near_player( 100 );
+            const auto npcs = overmap_buffer.get_npcs_near( player_character.pos_abs_sm(), 100 );
             for( const auto &npc : npcs ) {
-                if( npc->myclass == recruit_class && npc->get_attitude() == NPCATT_FOLLOW ) {
+                if( npc->myclass == recruit_class && npc->get_attitude() == NPCATT_FOLLOW &&
+                    npc_orders::leader( *npc ) == owner ) {
                     return true;
                 }
             }

@@ -17,6 +17,34 @@
 #include "rng.h"
 #include "scoped_rng.h"
 
+TEST_CASE( "fp3d_fault_mending_requires_a_live_repairable_target", "[fp3d][inventory]" )
+{
+    using namespace fp3d_inventory;
+    clear_avatar();
+    avatar &you = get_avatar();
+    you.set_wielded_item( item( itype_id( "mp3" ) ) );
+    auto target = you.get_wielded_item();
+    const fault_id fault( "fault_electronic_blown_fuse" );
+    REQUIRE( target->set_fault( fault, true, false ) );
+    const auto offered = [&]( bool live ) {
+        const auto options = use_options( target, you, get_map(), live );
+        return std::any_of( options.begin(), options.end(), []( const use_option &opt ) {
+            return opt.method == mend_from_inventory;
+        } );
+    };
+    CHECK_FALSE( offered( false ) );
+    CHECK( offered( true ) );
+    operation request;
+    request.kind = operation_kind::use;
+    request.items.emplace_back( target, 1 );
+    request.use_method = mend_from_inventory;
+    CHECK( is_single_repair( request ) );
+    CHECK( is_realtime_native_use( request ) );
+    target->remove_fault( fault );
+    CHECK_FALSE( offered( true ) );
+    CHECK_FALSE( is_realtime_native_use( request ) );
+}
+
 TEST_CASE( "fp3d_item_use_preview_preserves_normal_samples_items_and_turn", "[fp3d][inventory]" )
 {
     clear_avatar();
@@ -49,6 +77,60 @@ TEST_CASE( "fp3d_item_use_preview_preserves_normal_samples_items_and_turn", "[fp
         CHECK( calendar::turn == clock );
         CHECK_FALSE( you.activity );
     }
+}
+
+TEST_CASE( "fp3d_live_deployment_only_accepts_one_matching_item", "[fp3d][inventory][realtime_native]" )
+{
+    clear_avatar();
+    clear_map();
+    avatar &you = get_avatar();
+    fp3d_inventory::operation request;
+    request.kind = fp3d_inventory::operation_kind::use;
+    SECTION( "furniture" ) {
+        you.set_wielded_item( item( itype_id( "432gal_drum_rubber" ) ) );
+        request.use_method = "deploy_furn";
+    }
+    SECTION( "appliance" ) {
+        you.set_wielded_item( item( itype_id( "apartment_fridge" ) ) );
+        request.use_method = "deploy_appliance";
+    }
+    SECTION( "tent" ) {
+        you.set_wielded_item( item( itype_id( "tent_kit" ) ) );
+        request.use_method = "deploy_tent";
+    }
+    CHECK_FALSE( fp3d_inventory::is_deployment( request ) );
+    request.items.emplace_back( you.get_wielded_item(), 1 );
+    REQUIRE( fp3d_inventory::is_deployment( request ) );
+    request.activate_relic = true;
+    CHECK_FALSE( fp3d_inventory::is_deployment( request ) );
+    request.activate_relic = false;
+    request.items.front().second = 2;
+    CHECK_FALSE( fp3d_inventory::is_deployment( request ) );
+    request.items.front().second = 1;
+    request.use_method = request.use_method == "deploy_furn" ? "deploy_appliance" : "deploy_furn";
+    CHECK_FALSE( fp3d_inventory::is_deployment( request ) );
+    request.items.clear();
+    request.items.emplace_back( item_location(), 1 );
+    CHECK_FALSE( fp3d_inventory::is_deployment( request ) );
+}
+
+TEST_CASE( "fp3d_realtime_topical_medication_requires_a_body_part", "[fp3d][inventory]" )
+{
+    clear_avatar();
+    clear_map();
+    avatar &you = get_avatar();
+    map &here = get_map();
+    you.set_wielded_item( item( itype_id( "bfipowder" ) ) );
+    const auto location = you.get_wielded_item();
+    REQUIRE( location );
+    const auto classic = fp3d_inventory::use_options( location, you, here );
+    REQUIRE( classic.size() == 1 );
+    CHECK( classic.front().method.empty() );
+    const auto live = fp3d_inventory::use_options( location, you, here, true );
+    REQUIRE( live.size() == 1 );
+    CHECK( live.front().method == "heal" );
+    CHECK( live.front().enabled );
+    CHECK_FALSE( you.activity );
 }
 
 TEST_CASE( "fp3d_item_use_choices_preserve_native_effects_and_costs", "[fp3d][inventory]" )

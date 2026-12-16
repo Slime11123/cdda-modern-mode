@@ -2,7 +2,10 @@
 #ifndef CATA_SRC_PLANAR_VISIBILITY_H
 #define CATA_SRC_PLANAR_VISIBILITY_H
 
+#include <algorithm>
+#include <cmath>
 #include <cstdlib>
+#include <limits>
 
 #include "coordinates.h"
 
@@ -62,6 +65,81 @@ bool clear_interior( const point_bub_ms &from, const point_bub_ms &to,
         return x == to.x() || transparent( x, to.y() );
     }
     return true;
+}
+
+// Interior segments report their fraction of the total length. A corner
+// touches both side tiles for zero length, and only two solid sides block it.
+template<typename Visit>
+bool trace_between( double from_x, double from_y, double to_x, double to_y,
+                    const Visit &visit )
+{
+    int x = std::floor( from_x );
+    int y = std::floor( from_y );
+    const int end_x = std::floor( to_x );
+    const int end_y = std::floor( to_y );
+    const double dx = to_x - from_x;
+    const double dy = to_y - from_y;
+    const int sx = ( dx > 0.0 ) - ( dx < 0.0 );
+    const int sy = ( dy > 0.0 ) - ( dy < 0.0 );
+    const double infinity = std::numeric_limits<double>::infinity();
+    const double step_x = sx == 0 ? infinity : 1.0 / std::abs( dx );
+    const double step_y = sy == 0 ? infinity : 1.0 / std::abs( dy );
+    double next_x = sx == 0 ? infinity : ( x + ( sx > 0 ) - from_x ) / dx;
+    double next_y = sy == 0 ? infinity : ( y + ( sy > 0 ) - from_y ) / dy;
+    while( x != end_x || y != end_y ) {
+        const double cross_x = x == end_x ? infinity : next_x;
+        const double cross_y = y == end_y ? infinity : next_y;
+        if( std::abs( cross_x - cross_y ) <= 1e-10 ) {
+            if( !visit( x + sx, y, 0.0 ) && !visit( x, y + sy, 0.0 ) ) {
+                return false;
+            }
+            x += sx;
+            y += sy;
+            next_x += step_x;
+            next_y += step_y;
+        } else if( cross_x < cross_y ) {
+            x += sx;
+            next_x += step_x;
+        } else {
+            y += sy;
+            next_y += step_y;
+        }
+        if( x != end_x || y != end_y ) {
+            const double enter = std::min( cross_x, cross_y );
+            const double leave = std::min( x == end_x ? infinity : next_x, y == end_y ? infinity : next_y );
+            if( !visit( x, y, std::max( 0.0, leave - enter ) ) ) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+template<typename Transparent>
+bool clear_between( double from_x, double from_y, double to_x, double to_y,
+                    const Transparent &transparent )
+{
+    return trace_between( from_x, from_y, to_x, to_y, [&]( int x, int y, double ) {
+        return transparent( x, y );
+    } );
+}
+
+// Endpoints are exposed surfaces: a visible wall must not hide itself.
+// Integrate weather and field extinction over the actual intervening lengths.
+template<typename Extinction>
+double optical_depth( double from_x, double from_y, double to_x, double to_y,
+                      double distance, double open_air, const Extinction &extinction )
+{
+    double average = open_air;
+    const bool clear = trace_between( from_x, from_y, to_x, to_y, [&]( int x, int y, double length ) {
+        const double coefficient = extinction( x, y );
+        if( coefficient <= 0.0 ) {
+            return false;
+        }
+        average += length * ( coefficient - open_air );
+        return true;
+    } );
+    return clear ? average * distance : std::numeric_limits<double>::infinity();
 }
 } // namespace planar_visibility
 

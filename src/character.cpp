@@ -1,3 +1,4 @@
+#include "fp3d_menu.h"
 #include "character.h"
 
 #if defined(TILES) && defined(ENABLE_FP3D)
@@ -24,6 +25,11 @@ bool menu_demo_spectator_visibility();
 #include "action.h"
 #include "activity_actor_definitions.h"
 #include "activity_handlers.h"
+#include "realtime_climbing.h"
+#include "realtime_modal_input.h"
+#include "realtime_toolmod.h"
+#include "realtime_item_work.h"
+#include "realtime_player_status_clock.h"
 #include "addiction.h"
 #include "anatomy.h"
 #include "avatar.h"
@@ -63,6 +69,9 @@ bool menu_demo_spectator_visibility();
 #include "flag.h"
 #include "fungal_effects.h"
 #include "game.h"
+#if defined(TILES) && defined(ENABLE_FP3D_PEER_IMPACTS)
+#include "fp3d_peer_impacts.h"
+#endif
 #include "game_constants.h"
 #include "gun_mode.h"
 #include "handle_liquid.h"
@@ -92,6 +101,7 @@ bool menu_demo_spectator_visibility();
 #include "math_parser_diag_value.h"
 #include "memorial_logger.h"
 #include "messages.h"
+#include "realtime_messages.h"
 #include "mission.h"
 #include "monster.h"
 #include "morale.h"
@@ -114,6 +124,10 @@ bool menu_demo_spectator_visibility();
 #include "ret_val.h"
 #include "rng.h"
 #include "scent_map.h"
+#include "realtime_regions.h"
+#include "realtime_scent.h"
+#include "realtime_sight.h"
+#include "realtime_hearing.h"
 #include "skill.h"
 #include "sounds.h"
 #include "stomach.h"
@@ -913,17 +927,20 @@ std::string Character::skin_name() const
 //message related stuff
 void Character::add_msg_if_player( const std::string &msg ) const
 {
+    const realtime::scoped_player_messages personal( this );
     Messages::add_msg( msg );
 }
 
 void Character::add_msg_player_or_npc( const std::string &player_msg,
                                        const std::string &/*npc_msg*/ ) const
 {
+    const realtime::scoped_player_messages personal( this );
     Messages::add_msg( player_msg );
 }
 
 void Character::add_msg_if_player( const game_message_params &params, const std::string &msg ) const
 {
+    const realtime::scoped_player_messages personal( this );
     Messages::add_msg( params, msg );
 }
 
@@ -931,12 +948,14 @@ void Character::add_msg_player_or_npc( const game_message_params &params,
                                        const std::string &player_msg,
                                        const std::string &/*npc_msg*/ ) const
 {
+    const realtime::scoped_player_messages personal( this );
     Messages::add_msg( params, player_msg );
 }
 
 void Character::add_msg_player_or_say( const std::string &player_msg,
                                        const std::string &/*npc_speech*/ ) const
 {
+    const realtime::scoped_player_messages personal( this );
     Messages::add_msg( player_msg );
 }
 
@@ -944,6 +963,7 @@ void Character::add_msg_player_or_say( const game_message_params &params,
                                        const std::string &player_msg,
                                        const std::string &/*npc_speech*/ ) const
 {
+    const realtime::scoped_player_messages personal( this );
     Messages::add_msg( params, player_msg );
 }
 
@@ -1729,10 +1749,19 @@ void Character::mount_creature( monster &z )
         if( player_avatar.is_hauling() ) {
             player_avatar.stop_hauling();
         }
-        g->place_player( pnt );
+        const bool live = get_creature_tracker().continuous_projection();
+        const auto offset = z.realtime_tile_position();
+        g->place_player( pnt, live );
+        if( live && is_mounted() && pos_abs() == z.pos_abs() ) {
+            set_realtime_tile_position( offset[0], offset[1] );
+        }
     } else {
         npc &guy = dynamic_cast<npc &>( *this );
         guy.setpos( here, pnt );
+        if( get_creature_tracker().continuous_projection() && pos_abs() == z.pos_abs() ) {
+            const auto offset = z.realtime_tile_position();
+            set_realtime_tile_position( offset[0], offset[1] );
+        }
     }
     z.facing = facing;
     // some rideable mechs have night-vision
@@ -1743,6 +1772,23 @@ void Character::mount_creature( monster &z )
         g->update_overmap_seen();
     }
     mod_moves( -100 );
+}
+
+bool Character::mount_obstacle( const map &here, const tripoint_bub_ms &dest ) const
+{
+    return is_mounted() && !mounted_creature->has_flag( mon_flag_RIDEABLE_MECH ) &&
+           ( here.has_flag_ter_or_furn( ter_furn_flag::TFLAG_MOUNTABLE, dest ) ||
+              here.has_flag_ter_or_furn( ter_furn_flag::TFLAG_BARRICADABLE_DOOR, dest ) ||
+              here.has_flag_ter_or_furn( ter_furn_flag::TFLAG_OPENCLOSE_INSIDE, dest ) ||
+              here.has_flag_ter_or_furn( ter_furn_flag::TFLAG_BARRICADABLE_DOOR_DAMAGED, dest ) ||
+              here.has_flag_ter_or_furn( ter_furn_flag::TFLAG_BARRICADABLE_DOOR_REINFORCED, dest ) );
+}
+
+int Character::mounted_move_cost( int terrain_cost, bool diagonal ) const
+{
+    const double base = run_cost( terrain_cost, diagonal ) * 100.0 /
+                        std::max( 1, mounted_creature->get_speed() );
+    return static_cast<int>( std::ceil( base + get_weight() / 4800.0_gram ) );
 }
 
 bool Character::check_mount_will_move( const tripoint_bub_ms &dest_loc )
@@ -1954,7 +2000,16 @@ void Character::dismount()
         add_msg_debug( debugmode::DF_CHARACTER, "dismount called when not riding" );
         return;
     }
+    const auto origin = pos_abs();
+    const auto mount = mounted_creature;
     if( const std::optional<tripoint_bub_ms> pnt = choose_adjacent( _( "Dismount where?" ) ) ) {
+        if( get_creature_tracker().continuous_projection() &&
+            ( realtime::modal_input_interrupted() || !is_mounted() || mounted_creature != mount ||
+              mount->is_dead() || origin != pos_abs() || mount->pos_abs() != origin ||
+              is_dead_state() || in_sleep_state() || here.veh_at( *pnt ) ||
+              !here.has_floor( *pnt ) || here.has_flag( ter_furn_flag::TFLAG_DEEP_WATER, *pnt ) ) ) {
+            return;
+        }
         if( !g->is_empty( *pnt ) ) {
             add_msg( m_warning, _( "You cannot dismount there!" ) );
             return;
@@ -2134,7 +2189,7 @@ bool Character::uncanny_dodge()
 
     //uncanny dodge triggered in car and wasn't secured by seatbelt
     if( in_vehicle && veh_part ) {
-        here.unboard_vehicle( pos_bub( here ) );
+        here.unboard_passenger( *this, pos_bub( here ) );
     }
     if( adjacent.xy() != pos_bub().xy() ) {
         set_pos_bub_only( here, adjacent );
@@ -2361,14 +2416,10 @@ void Character::make_footstep_noise() const
         return;
     }
     if( is_mounted() ) {
-        sounds::sound( pos_bub(), volume, sounds::sound_t::movement,
-                       mounted_creature.get()->type->get_footsteps(),
-                       false, "none", "none" );
+        sounds::character_footstep( *this, volume, mounted_creature.get()->type->get_footsteps(), false );
     } else {
-        sounds::sound( pos_bub(), volume, sounds::sound_t::movement, _( "footsteps" ), true,
-                       "none", "none" );    // Sound of footsteps may awaken nearby monsters
+        sounds::character_footstep( *this, volume, _( "footsteps" ), true );
     }
-    sfx::do_footstep( *this );
 }
 
 void Character::make_clatter_sound() const
@@ -2378,8 +2429,7 @@ void Character::make_clatter_sound() const
     if( volume <= 0 ) {
         return;
     }
-    sounds::sound( pos_bub(), volume, sounds::sound_t::movement, _( "clattering equipment" ), true,
-                   "none", "none" );   // Sound of footsteps may awaken nearby monsters
+    sounds::movement_sound( *this, volume, _( "clattering equipment" ), true );
 }
 
 steed_type Character::get_steed_type() const
@@ -2425,6 +2475,16 @@ void Character::expose_to_disease( const diseasetype_id &dis_type )
 }
 
 void Character::process_turn()
+{
+    process_turn_impl( true, calendar::turn );
+}
+
+void Character::process_realtime_second( const time_point &previous )
+{
+    process_turn_impl( false, previous );
+}
+
+void Character::process_turn_impl( bool replenish_moves, const time_point &previous )
 {
     map &here = get_map();
     // Has to happen before reset_stats
@@ -2479,10 +2539,14 @@ void Character::process_turn()
         it.process_relic( this, pos_bub() );
     } );
 
-    suffer();
+    if( replenish_moves ) {
+        suffer();
+    } else {
+        suffer_since( previous );
+    }
     recalc_speed_bonus();
     //
-    if( !has_effect( effect_ridden ) ) {
+    if( replenish_moves && !has_effect( effect_ridden ) ) {
         moves += get_speed();
     }
     // NPCs currently don't make any use of their scent, pointless to calculate it
@@ -2529,7 +2593,7 @@ void Character::process_turn()
     if( in_sleep_state() ) {
         blocks_left = 0;
         set_dodges_left( 0 );
-    } else if( moves > 0 ) {
+    } else if( !replenish_moves || moves > 0 ) {
         blocks_left = get_num_blocks();
         set_dodges_left( get_num_dodges() );
     }
@@ -2553,14 +2617,12 @@ void Character::process_turn()
         !has_effect( effect_sleep ) && !has_effect( effect_narcosis ) ) {
         const tripoint_abs_omt ompos = pos_abs_omt();
         const point_abs_omt pos = ompos.xy();
-        if( overmap_time.find( pos ) == overmap_time.end() ) {
-            overmap_time[pos] = 1_turns;
-        } else {
-            overmap_time[pos] += 1_turns;
-        }
+        overmap_time[pos] += replenish_moves ? 1_turns : calendar::turn - previous;
     }
     // Decay time spent in other overmap tiles.
-    if( !is_npc() && calendar::once_every( 1_hours ) ) {
+    const int hours = replenish_moves ? static_cast<int>( calendar::once_every( 1_hours ) ) :
+                      calendar::periods_crossed( previous, calendar::turn, 1_hours );
+    if( !is_npc() && hours > 0 ) {
         const tripoint_abs_omt ompos = pos_abs_omt();
         const time_point now = calendar::turn;
         time_duration decay_time = 0_days;
@@ -2585,7 +2647,7 @@ void Character::process_turn()
             const time_duration modified_decay_time = it->second > 5_minutes ? decay_time : 1_hours;
             if( since_visit > modified_decay_time ) {
                 // Reduce the tracked time spent in this overmap tile.
-                const time_duration decay_amount = std::min( since_visit - modified_decay_time, 1_hours );
+                const time_duration decay_amount = std::min( since_visit - modified_decay_time, hours * 1_hours );
                 const time_duration updated_value = it->second - decay_amount;
                 if( updated_value <= 0_turns ) {
                     // We can stop tracking this tile if there's no longer any time recorded there.
@@ -2598,7 +2660,7 @@ void Character::process_turn()
             ++it;
         }
     }
-    effect_on_conditions::process_effect_on_conditions( *this );
+    effect_on_conditions::process_effect_on_conditions( *this, !replenish_moves );
 }
 
 void Character::recalc_hp()
@@ -3106,7 +3168,7 @@ void Character::conduct_blood_analysis()
     g->invalidate_main_ui_adaptor();
     while( !stop ) {
         ui_manager::redraw();
-        const std::string action = ctxt.handle_input();
+        const std::string action = fp3d_menu::read( ctxt, { { {}, w, {}, {}, 1, getmaxy( w ) - 1 } } );
         if( action == "CONFIRM" || action == "QUIT" ) {
             stop = true;
         }
@@ -3207,6 +3269,10 @@ void Character::remove_mission_items( int mission_id )
 void Character::on_move( const tripoint_abs_ms &old_pos )
 {
     Creature::on_move( old_pos );
+    if( is_avatar() && !realtime::online_guests().empty() &&
+        realtime::remote_passenger( getID() ) == this && pos_abs() != old_pos ) {
+        realtime::mark_guest_scent( *static_cast<avatar *>( this ), get_map(), false );
+    }
     // Ugly to compare a tripoint_bub_ms with a tripoint_abs_ms, but the 'z' component
     // is the same regardless of the x/y reference point.
     if( this->posz() != old_pos.z() ) {
@@ -4919,14 +4985,20 @@ int Character::get_max_healthy() const
     return std::max( 200 - over_factor - under_factor, -200 );
 }
 
-void Character::regen( int rate_multiplier )
+void Character::recover_pain( int rate_multiplier )
 {
     int pain_ticks = std::max( 1, roll_remainder( enchantment_cache->modify_value(
                                    enchant_vals::mod::PAIN_REMOVE, rate_multiplier ) ) );
     while( get_pain() > 0 && pain_ticks-- > 0 ) {
         mod_pain( -roll_remainder( 0.2f + get_pain() / 50.0f ) );
     }
+}
 
+void Character::regen( int rate_multiplier, bool include_pain )
+{
+    if( include_pain ) {
+        recover_pain( rate_multiplier );
+    }
     float rest = rest_quality();
     float heal_rate = healing_rate( rest ) * to_turns<int>( 5_minutes );
     if( heal_rate > 0.0f ) {
@@ -4982,6 +5054,11 @@ void Character::regen( int rate_multiplier )
 
 void Character::update_health()
 {
+    update_health_impl( calendar::once_every( 1_days ) );
+}
+
+void Character::update_health_impl( bool daily )
+{
     // Limit daily_health to [-200, 200].
     // This also sets approximate bounds for the character's health.
     if( get_daily_health() > 200 ) {
@@ -4997,7 +5074,7 @@ void Character::update_health()
         effective_daily_health = get_daily_health();
     }
 
-    if( calendar::once_every( 1_days ) ) {
+    if( daily ) {
         mod_health_tally( effective_daily_health );
         int mean_daily_health = get_health_tally() / 7;
         mod_livestyle( mean_daily_health );
@@ -5152,6 +5229,12 @@ bool Character::needs_food() const
 
 void Character::update_needs( int rate_multiplier )
 {
+    update_needs_at( rate_multiplier, calendar::turn );
+}
+
+void Character::update_needs_at( int rate_multiplier, const time_point &boundary,
+                                 bool include_painkiller )
+{
     const int current_stim = get_stim();
     // Hunger, thirst, & sleepiness up every 5 minutes
     effect &sleep = get_effect( effect_sleep );
@@ -5234,7 +5317,7 @@ void Character::update_needs( int rate_multiplier )
 
             }
         }
-        if( calendar::once_every( 10_minutes ) &&
+        if( ( boundary - calendar::turn_zero ) % 10_minutes == 0_turns &&
             ( has_trait( trait_WATERSLEEP ) || has_trait( trait_UNDINE_SLEEP_WATER ) ) ) {
             mod_sleepiness( -3 ); // Fish sleep less in water
         }
@@ -5255,8 +5338,8 @@ void Character::update_needs( int rate_multiplier )
         set_stim( std::max( current_stim - rate_multiplier, 0 ) );
     }
 
-    if( get_painkiller() > 0 ) {
-        mod_painkiller( -std::min( get_painkiller(), rate_multiplier ) );
+    if( include_painkiller ) {
+        decay_painkiller( rate_multiplier );
     }
 
     if( get_bp_effect_mod() > 0 ) {
@@ -5391,43 +5474,21 @@ bool Character::has_mission_item( int mission_id ) const
 
 void Character::check_needs_extremes()
 {
-    // Check if we've overdosed... in any deadly way.
-    if( get_stim() > 250 ) {
-        add_msg_player_or_npc( m_bad,
-                               _( "You have a sudden heart attack!" ),
-                               _( "<npcname> has a sudden heart attack!" ) );
-        get_event_bus().send<event_type::dies_from_drug_overdose>( getID(), efftype_id() );
-        set_part_hp_cur( body_part_torso, 0 );
-    } else if( get_stim() < -200 || get_painkiller() > 240 ) {
-        add_msg_player_or_npc( m_bad,
-                               _( "Your breathing stops completely." ),
-                               _( "<npcname>'s breathing stops completely." ) );
-        get_event_bus().send<event_type::dies_from_drug_overdose>( getID(), efftype_id() );
-        set_part_hp_cur( body_part_torso, 0 );
-    } else if( has_effect( effect_jetinjector ) && get_effect_dur( effect_jetinjector ) > 40_minutes ) {
-        if( !has_flag( json_flag_PAIN_IMMUNE ) ) {
-            add_msg_player_or_npc( m_bad,
-                                   _( "Your heart spasms painfully and stops." ),
-                                   _( "<npcname>'s heart spasms painfully and stops." ) );
-        } else {
-            add_msg_player_or_npc( _( "Your heart spasms and stops." ),
-                                   _( "<npcname>'s heart spasms and stops." ) );
-        }
-        get_event_bus().send<event_type::dies_from_drug_overdose>( getID(), effect_jetinjector );
-        set_part_hp_cur( body_part_torso, 0 );
-    } else if( get_effect_dur( effect_adrenaline ) > 50_minutes ) {
-        add_msg_player_or_npc( m_bad,
-                               _( "Your heart spasms and stops." ),
-                               _( "<npcname>'s heart spasms and stops." ) );
-        get_event_bus().send<event_type::dies_from_drug_overdose>( getID(), effect_adrenaline );
-        set_part_hp_cur( body_part_torso, 0 );
-    } else if( get_effect_int( effect_drunk ) > 4 ) {
-        add_msg_player_or_npc( m_bad,
-                               _( "Your breathing slows down to a stop." ),
-                               _( "<npcname>'s breathing slows down to a stop." ) );
-        get_event_bus().send<event_type::dies_from_drug_overdose>( getID(), effect_drunk );
-        set_part_hp_cur( body_part_torso, 0 );
+    check_needs_extremes_at( calendar::turn );
+}
+
+void Character::decay_painkiller( int rate_multiplier )
+{
+    if( get_painkiller() > 0 ) {
+        mod_painkiller( -std::min( get_painkiller(), rate_multiplier ) );
     }
+}
+
+void Character::check_nutrition_extremes_at( const time_point &boundary )
+{
+    const auto due = [&]( const time_duration &period ) {
+        return ( boundary - calendar::turn_zero ) % period == 0_turns;
+    };
 
     // check if we've starved
     if( needs_food() ) {
@@ -5436,7 +5497,7 @@ void Character::check_needs_extremes()
             get_event_bus().send<event_type::dies_of_starvation>( getID() );
             set_part_hp_cur( body_part_torso, 0 );
         } else {
-            if( calendar::once_every( 12_hours ) ) {
+            if( due( 12_hours ) ) {
                 std::string category;
                 if( stomach.contains() <= stomach.capacity( *this ) / 4 ) {
                     if( get_kcal_percent() < 0.1f ) {
@@ -5475,15 +5536,63 @@ void Character::check_needs_extremes()
             add_msg_if_player( m_bad, _( "You have died of dehydration." ) );
             get_event_bus().send<event_type::dies_of_thirst>( getID() );
             set_part_hp_cur( body_part_torso, 0 );
-        } else if( get_thirst() >= 1000 && calendar::once_every( 30_minutes ) ) {
+        } else if( get_thirst() >= 1000 && due( 30_minutes ) ) {
             add_msg_if_player( m_warning, _( "Even your eyes feel dry…" ) );
-        } else if( get_thirst() >= 800 && calendar::once_every( 30_minutes ) ) {
+        } else if( get_thirst() >= 800 && due( 30_minutes ) ) {
             add_msg_if_player( m_warning, _( "You are THIRSTY!" ) );
-        } else if( calendar::once_every( 30_minutes ) ) {
+        } else if( due( 30_minutes ) ) {
             add_msg_if_player( m_warning, _( "Your mouth feels so dry…" ) );
         }
     }
 
+}
+
+void Character::check_needs_extremes_at( const time_point &boundary, bool check_nutrition )
+{
+    const auto due = [&]( const time_duration &period ) {
+        return ( boundary - calendar::turn_zero ) % period == 0_turns;
+    };
+    // Check if we've overdosed... in any deadly way.
+    if( get_stim() > 250 ) {
+        add_msg_player_or_npc( m_bad,
+                               _( "You have a sudden heart attack!" ),
+                               _( "<npcname> has a sudden heart attack!" ) );
+        get_event_bus().send<event_type::dies_from_drug_overdose>( getID(), efftype_id() );
+        set_part_hp_cur( body_part_torso, 0 );
+    } else if( get_stim() < -200 || get_painkiller() > 240 ) {
+        add_msg_player_or_npc( m_bad,
+                               _( "Your breathing stops completely." ),
+                               _( "<npcname>'s breathing stops completely." ) );
+        get_event_bus().send<event_type::dies_from_drug_overdose>( getID(), efftype_id() );
+        set_part_hp_cur( body_part_torso, 0 );
+    } else if( has_effect( effect_jetinjector ) && get_effect_dur( effect_jetinjector ) > 40_minutes ) {
+        if( !has_flag( json_flag_PAIN_IMMUNE ) ) {
+            add_msg_player_or_npc( m_bad,
+                                   _( "Your heart spasms painfully and stops." ),
+                                   _( "<npcname>'s heart spasms painfully and stops." ) );
+        } else {
+            add_msg_player_or_npc( _( "Your heart spasms and stops." ),
+                                   _( "<npcname>'s heart spasms and stops." ) );
+        }
+        get_event_bus().send<event_type::dies_from_drug_overdose>( getID(), effect_jetinjector );
+        set_part_hp_cur( body_part_torso, 0 );
+    } else if( get_effect_dur( effect_adrenaline ) > 50_minutes ) {
+        add_msg_player_or_npc( m_bad,
+                               _( "Your heart spasms and stops." ),
+                               _( "<npcname>'s heart spasms and stops." ) );
+        get_event_bus().send<event_type::dies_from_drug_overdose>( getID(), effect_adrenaline );
+        set_part_hp_cur( body_part_torso, 0 );
+    } else if( get_effect_int( effect_drunk ) > 4 ) {
+        add_msg_player_or_npc( m_bad,
+                               _( "Your breathing slows down to a stop." ),
+                               _( "<npcname>'s breathing slows down to a stop." ) );
+        get_event_bus().send<event_type::dies_from_drug_overdose>( getID(), effect_drunk );
+        set_part_hp_cur( body_part_torso, 0 );
+    }
+
+    if( check_nutrition ) {
+        check_nutrition_extremes_at( boundary );
+    }
     // Check if we're falling asleep, unless we're sleeping
     if( get_sleepiness() >= sleepiness_levels::EXHAUSTED + 25 && !in_sleep_state() ) {
         if( get_sleepiness() >= sleepiness_levels::MASSIVE_SLEEPINESS ) {
@@ -5491,9 +5600,9 @@ void Character::check_needs_extremes()
             get_event_bus().send<event_type::falls_asleep_from_exhaustion>( getID() );
             mod_sleepiness( -10 );
             fall_asleep();
-        } else if( get_sleepiness() >= 800 && calendar::once_every( 30_minutes ) ) {
+        } else if( get_sleepiness() >= 800 && due( 30_minutes ) ) {
             add_msg_if_player( m_warning, _( "Anywhere would be a good place to sleep…" ) );
-        } else if( calendar::once_every( 30_minutes ) ) {
+        } else if( due( 30_minutes ) ) {
             add_msg_if_player( m_warning, _( "You feel like you haven't slept in days." ) );
         }
     }
@@ -5502,7 +5611,7 @@ void Character::check_needs_extremes()
     // Penalties start at Dead Tired and go from there
     if( get_sleepiness() >= sleepiness_levels::DEAD_TIRED && !in_sleep_state() ) {
         if( get_sleepiness() >= 700 ) {
-            if( calendar::once_every( 30_minutes ) ) {
+            if( due( 30_minutes ) ) {
                 add_msg_if_player( m_warning, _( "You're too physically tired to stop yawning." ) );
                 add_effect( effect_lack_sleep, 30_minutes + 1_turns );
             }
@@ -5512,7 +5621,7 @@ void Character::check_needs_extremes()
                 fall_asleep( 30_seconds );
             }
         } else if( get_sleepiness() >= sleepiness_levels::EXHAUSTED ) {
-            if( calendar::once_every( 30_minutes ) ) {
+            if( due( 30_minutes ) ) {
                 add_msg_if_player( m_warning, _( "How much longer until bedtime?" ) );
                 add_effect( effect_lack_sleep, 30_minutes + 1_turns );
             }
@@ -5521,7 +5630,7 @@ void Character::check_needs_extremes()
                 fall_asleep( 30_seconds );
             }
         } else if( get_sleepiness() >= sleepiness_levels::DEAD_TIRED &&
-                   calendar::once_every( 30_minutes ) ) {
+                   due( 30_minutes ) ) {
             add_msg_if_player( m_warning, _( "*yawn* You should really get some sleep." ) );
             add_effect( effect_lack_sleep, 30_minutes + 1_turns );
         }
@@ -5532,7 +5641,7 @@ void Character::check_needs_extremes()
     float sleep_deprivation_pct = sleep_deprivation / static_cast<float>( SLEEP_DEPRIVATION_MASSIVE );
 
     if( sleep_deprivation >= SLEEP_DEPRIVATION_HARMLESS && !in_sleep_state() ) {
-        if( calendar::once_every( 60_minutes ) ) {
+        if( due( 60_minutes ) ) {
             if( sleep_deprivation < SLEEP_DEPRIVATION_MINOR ) {
                 add_msg_if_player( m_warning,
                                    _( "Your mind feels tired.  It's been a while since you've slept well." ) );
@@ -5573,7 +5682,7 @@ void Character::check_needs_extremes()
             bool can_pass_out = ( get_stim() < 30 && sleep_deprivation >= SLEEP_DEPRIVATION_MINOR ) ||
                                 sleep_deprivation >= SLEEP_DEPRIVATION_MAJOR;
 
-            if( can_pass_out && calendar::once_every( 10_minutes ) ) {
+            if( can_pass_out && due( 10_minutes ) ) {
                 /** @EFFECT_PER slightly increases resilience against passing out from sleep deprivation */
                 if( one_in( static_cast<int>( ( 1 - sleep_deprivation_pct ) * 100 ) + per_cur ) ||
                     sleep_deprivation >= SLEEP_DEPRIVATION_MASSIVE ) {
@@ -5668,9 +5777,34 @@ bool Character::is_hibernating() const
            get_thirst() <= 80 && has_active_mutation( trait_HIBERNATE );
 }
 
+bool realtime::start_toolmod( Character &who, const item_location &tool, const item_location &mod,
+                              bool permanent )
+{
+    if( !get_creature_tracker().continuous_projection() || who.activity ||
+        !toolmod_available( who, tool, mod ) || mod->is_irremovable() != permanent ||
+        ( !who.has_trait( trait_DEBUG_HS ) && !who.can_use( *mod, *tool ) ) ) {
+        return false;
+    }
+    player_activity job( ACT_TOOLMOD_ADD, 1, -1 );
+    job.placement = who.pos_abs();
+    job.targets = { tool, mod };
+    job.str_values = { "realtime_toolmod", tool->typeId().str(), mod->typeId().str() };
+    who.assign_activity( job );
+    return valid_toolmod( who, who.activity );
+}
+
 void Character::toolmod_add( item_location tool, item_location mod )
 {
-    if( !tool && !mod ) {
+    const bool live = is_avatar() && get_creature_tracker().continuous_projection();
+    const auto origin = pos_abs();
+    const auto available = [&]() {
+        return !activity && pos_abs() == origin && realtime::toolmod_available( *this, tool, mod ) &&
+               !realtime::modal_input_interrupted();
+    };
+    if( live && !available() ) {
+        return;
+    }
+    if( !tool || !mod ) {
         debugmsg( "Tried toolmod installation but mod/tool not available" );
         return;
     }
@@ -5679,7 +5813,11 @@ void Character::toolmod_add( item_location tool, item_location mod )
         return;
     }
 
-    if( mod->is_irremovable() ) {
+    const bool permanent = mod->is_irremovable();
+    if( permanent ) {
+        if( live && !realtime::live_menu_active() ) {
+            return;
+        }
         if( !query_yn( _( "Permanently install your %1$s in your %2$s?" ),
                        colorize( mod->tname(), mod->color_in_inventory() ),
                        colorize( tool->tname(), tool->color_in_inventory() ) ) ) {
@@ -5688,6 +5826,13 @@ void Character::toolmod_add( item_location tool, item_location mod )
         }
     }
 
+    if( live ) {
+        if( !available() ) {
+            return;
+        }
+        realtime::start_toolmod( *this, tool, mod, permanent );
+        return;
+    }
     assign_activity( ACT_TOOLMOD_ADD, 1, -1 );
     activity.targets.emplace_back( std::move( tool ) );
     activity.targets.emplace_back( std::move( mod ) );
@@ -6570,8 +6715,51 @@ std::string Character::activity_level_str() const
     return activity_history.activity_level_str();
 }
 
+static time_duration time_to_mend( const Character &who, const item &obj, const fault_fix &fix )
+{
+    time_duration duration = fix.time;
+    for( const auto &[flag_id, mult] : fix.time_save_flags ) {
+        if( obj.has_flag( flag_id ) ) {
+            duration *= mult;
+        }
+    }
+    for( const auto &[proficiency_id, mult] : fix.time_save_profs ) {
+        if( who.has_proficiency( proficiency_id ) ) {
+            duration *= mult;
+        }
+    }
+    return duration;
+}
+
+bool realtime::start_mending( Character &who, const item_location &obj, const fault_id &fault,
+                              const fault_fix_id &fix_id )
+{
+    if( !obj || !fix_id.is_valid() || who.activity || !who.is_avatar() ||
+        !get_creature_tracker().continuous_projection() ) {
+        return false;
+    }
+    const fault_fix &fix = *fix_id;
+    player_activity job( ACT_MEND_ITEM, to_moves<int>( time_to_mend( who, *obj, fix ) ) );
+    job.name = fault.str();
+    job.str_values = { fix.id.str(), "realtime_mend", obj->typeId().str() };
+    job.placement = obj.pos_abs();
+    job.targets.push_back( obj );
+    who.invalidate_crafting_inventory();
+    if( !valid_mending( who, job ) ||
+        !fix.get_requirements().can_make_with_inventory( who.crafting_inventory(), is_crafting_component ) ) {
+        return false;
+    }
+    who.assign_activity( job );
+    return who.activity.id() == ACT_MEND_ITEM;
+}
+
 void Character::mend_item( item_location &&obj, bool interactive )
 {
+    const bool live = is_avatar() && get_creature_tracker().continuous_projection();
+    if( live && ( activity || !realtime_transfer_reachable( obj, *this ) || fine_detail_vision_mod() > 4 ) ) {
+        add_msg( m_info, _( "You can't do that right now." ) );
+        return;
+    }
     if( has_trait( trait_DEBUG_HS ) ) {
         uilist menu;
         menu.text = _( "Toggle which fault?" );
@@ -6587,6 +6775,10 @@ void Character::mend_item( item_location &&obj, bool interactive )
             return;
         }
         menu.query();
+        if( live && ( realtime::modal_input_interrupted() || activity ||
+                      !realtime_transfer_reachable( obj, *this ) ) ) {
+            return;
+        }
         if( menu.ret >= 0 ) {
             if( opts[menu.ret].second ) {
                 obj->remove_fault( opts[menu.ret].first );
@@ -6618,6 +6810,9 @@ void Character::mend_item( item_location &&obj, bool interactive )
                 }
             }
             opt.doable &= fix.get_requirements().can_make_with_inventory( inv, is_crafting_component );
+            if( interactive || live ) {
+                opt.time_to_fix = time_to_mend( *this, *obj, fix );
+            }
             mending_options.emplace_back( opt );
         }
     }
@@ -6679,19 +6874,6 @@ void Character::mend_item( item_location &&obj, bool interactive )
                                         fix.mod_damage / itype::damage_scale );
             }
 
-            opt.time_to_fix = fix.time;
-            // if an item has a time saver flag multiply total time by that flag's time factor
-            for( const auto &[flag_id, mult] : fix.time_save_flags ) {
-                if( obj->has_flag( flag_id ) ) {
-                    opt.time_to_fix *= mult;
-                }
-            }
-            // if you have a time saver prof multiply total time by that prof's time factor
-            for( const auto &[proficiency_id, mult] : fix.time_save_profs ) {
-                if( has_proficiency( proficiency_id ) ) {
-                    opt.time_to_fix *= mult;
-                }
-            }
             descr += string_format( _( "Time required: <color_cyan>%s</color>\n" ),
                                     to_string_approx( opt.time_to_fix ) );
             if( fix.skills.empty() ) {
@@ -6723,7 +6905,8 @@ void Character::mend_item( item_location &&obj, bool interactive )
             menu.addentry_desc( -1, true, -1, fix.name.translated(), colorize( descr, col ) );
         }
         menu.query();
-        if( menu.ret < 0 ) {
+        if( menu.ret < 0 || ( live && ( realtime::modal_input_interrupted() || activity ||
+                                        !realtime_transfer_reachable( obj, *this ) ) ) ) {
             add_msg( _( "Never mind." ) );
             return;
         }
@@ -6740,6 +6923,12 @@ void Character::mend_item( item_location &&obj, bool interactive )
         }
 
         const fault_fix &fix = opt.fix;
+        if( live ) {
+            if( !realtime::start_mending( *this, obj, opt.fault, fix.id ) ) {
+                add_msg( m_info, _( "You are currently unable to mend the %s." ), obj->tname() );
+            }
+            return;
+        }
         assign_activity( ACT_MEND_ITEM, to_moves<int>( opt.time_to_fix ) );
         activity.name = opt.fault.str();
         activity.str_values.emplace_back( fix.id.str() );
@@ -7002,20 +7191,24 @@ void Character::burn_move_stamina( int moves )
 
     ///\EFFECT_SWIMMING decreases stamina burn when swimming
     //Appropriate traits let you walk along the bottom without getting as tired
-    if( here.has_flag( ter_furn_flag::TFLAG_DEEP_WATER, pos_bub( here ) ) &&
+    const bool swimming = here.has_flag( ter_furn_flag::TFLAG_DEEP_WATER, pos_bub( here ) ) &&
         !has_flag( json_flag_WATERWALKING ) &&
         ( !has_flag( json_flag_WALK_UNDERWATER ) ||
           here.has_flag( ter_furn_flag::TFLAG_GOES_DOWN, pos_bub( here ) ) ) &&
         !here.has_flag_furn( "BRIDGE", pos_bub( here ) ) &&
-        !( in_vehicle && here.veh_at( pos_bub( here ) )->vehicle().can_float( here ) ) ) {
+        !( in_vehicle && here.veh_at( pos_bub( here ) )->vehicle().can_float( here ) );
+    if( swimming ) {
         burn_ratio += 100 / std::pow( 1.1, get_skill_level( skill_swimming ) );
     }
 
     burn_ratio *= move_mode->stamina_mult();
-    burn_energy_legs( -( ( moves * burn_ratio ) / 100.0 ) * get_modifier(
-                          character_modifier_stamina_move_cost_mod ) * get_modifier(
-                          character_modifier_move_mode_move_cost_mod ) );
-    add_msg_debug( debugmode::DF_CHARACTER, "Stamina burn: %d", -( ( moves * burn_ratio ) / 100 ) );
+    const double sprint_cost = is_avatar() && is_running() && !swimming && g &&
+                               get_creature_tracker().continuous_projection() ? 0.75 : 1.0;
+    const double stamina_burn = -( ( moves * burn_ratio ) / 100.0 ) * sprint_cost *
+                                get_modifier( character_modifier_stamina_move_cost_mod ) *
+                                get_modifier( character_modifier_move_mode_move_cost_mod );
+    burn_energy_legs( stamina_burn );
+    add_msg_debug( debugmode::DF_CHARACTER, "Stamina burn: %d", static_cast<int>( stamina_burn ) );
     // Chance to suffer pain if overburden and stamina runs out or has trait BADBACK
     // Starts at 1 in 25, goes down by 5 for every 50% more carried
     if( ( current_weight > max_weight ) && ( has_trait( trait_BADBACK ) || get_stamina() == 0 ) &&
@@ -7069,6 +7262,9 @@ void Character::update_stamina( int turns )
             // at 50% stamina its -10 (50%), cuts by 25% at 25% stamina
             stamina_recovery += current_stim / 5.0f * get_stamina() / get_stamina_max();
         }
+    }
+    if( is_avatar() && g && get_creature_tracker().continuous_projection() ) {
+        stamina_recovery *= stamina_recovery > 0.0f ? 4.0f : 1.5f;
     }
     const int max_stam = get_stamina_max();
     if( get_power_level() >= 3_kJ && has_active_bionic( bio_gills ) ) {
@@ -8310,6 +8506,14 @@ void Character::apply_damage( Creature *source, bodypart_id hurt, int dam,
     const int dam_to_bodypart = std::min( dam, get_part_hp_cur( part_to_damage ) );
 
     mod_part_hp_cur( part_to_damage, - dam_to_bodypart );
+#if defined(TILES) && defined(ENABLE_FP3D_PEER_IMPACTS)
+    if( is_npc() && dam_to_bodypart > 0 ) {
+        fp3d_multiplayer::record_creature_impact( *this, dam_to_bodypart );
+    }
+#endif
+    if( dam_to_bodypart > 0 && activity.realtime_lesson() && get_creature_tracker().continuous_projection() ) {
+        activity.position = -1; // Interrupt the group before the next lesson payment.
+    }
     if( source ) {
         cata::event e = cata::event::make<event_type::character_takes_damage>( getID(), dam_to_bodypart,
                         part_to_damage.id(), pain );
@@ -8365,6 +8569,11 @@ dealt_damage_instance Character::deal_damage( Creature *source, bodypart_id bp,
 
     const tripoint_bub_ms pos = pos_bub( here );
 
+#if defined(TILES) && defined(ENABLE_FP3D_PEER_IMPACTS)
+    if( dam > 0 && source && is_avatar() ) {
+        fp3d_multiplayer::share_combat_text( *source, *this, dam, m_bad, bp.id().str(), true );
+    }
+#endif
     // TODO: Pre or post blit hit tile onto "this"'s location here
     if( dam > 0 && get_player_view().sees( here, pos ) ) {
         g->draw_hit_player( *this, dam );
@@ -8542,6 +8751,9 @@ void Character::hurtall( int dam, Creature *source, bool disturb /*= true*/ )
         // Don't use apply_damage here or it will annoy the player with 6 queries
         const int dam_to_bodypart = std::min( dam, get_part_hp_cur( bp ) );
         mod_part_hp_cur( bp, - dam_to_bodypart );
+        if( dam_to_bodypart > 0 && activity.realtime_lesson() && get_creature_tracker().continuous_projection() ) {
+            activity.position = -1; // Interrupt the group before the next lesson payment.
+        }
 
         if( source ) {
             cata::event e = cata::event::make<event_type::character_takes_damage>( getID(), dam_to_bodypart,
@@ -8583,7 +8795,9 @@ void Character::on_hurt( Creature *source, bool disturb /*= true*/ )
         if( has_effect( effect_sleep ) && !has_bionic( bio_sleep_shutdown ) ) {
             wake_up();
         }
-        if( uistate.distraction_attack && !is_npc() && !has_effect( effect_narcosis ) ) {
+        if( !is_npc() && !has_effect( effect_narcosis ) &&
+            ( uistate.distraction_attack ||
+              ( is_avatar() && get_creature_tracker().continuous_projection() ) ) ) {
             if( source != nullptr ) {
                 if( sees( here, *source ) ) {
                     g->cancel_activity_or_ignore_query( distraction_type::attacked,
@@ -8629,6 +8843,15 @@ mutation_category_id Character::get_threshold_category() const
     return mutation_category_id::NULL_ID();
 }
 
+static void reset_character_scent( const Character &who )
+{
+    if( &who != &get_avatar() && who.is_avatar() ) {
+        realtime::forget_guest_scent( who );
+    } else {
+        get_scent().reset();
+    }
+}
+
 void Character::update_type_of_scent( bool init )
 {
     scenttype_id new_scent = scent_sc_human;
@@ -8639,7 +8862,7 @@ void Character::update_type_of_scent( bool init )
     }
 
     if( !init && new_scent != get_type_of_scent() ) {
-        get_scent().reset();
+        reset_character_scent( *this );
     }
     set_type_of_scent( new_scent );
 }
@@ -8650,7 +8873,7 @@ void Character::update_type_of_scent( const trait_id &mut, bool gain )
     if( mut_scent ) {
         if( gain && mut_scent.value() != get_type_of_scent() ) {
             set_type_of_scent( mut_scent.value() );
-            get_scent().reset();
+            reset_character_scent( *this );
         } else {
             update_type_of_scent();
         }
@@ -10888,7 +11111,8 @@ bool Character::can_hear( const tripoint_bub_ms &source, const int volume ) cons
     if( source == pos_bub() && volume == 0 ) {
         return true;
     }
-    const int dist = rl_dist( source, pos_bub() );
+    const int dist = get_creature_tracker().continuous_projection() ?
+                     sounds::realtime_sound_distance( source, *this, get_map() ) : rl_dist( source, pos_bub() );
     const float volume_multiplier = hearing_ability();
     return ( volume - get_weather().weather_id->sound_attn ) * volume_multiplier >= dist;
 }
@@ -11009,11 +11233,14 @@ void Character::process_one_effect( effect &it, bool is_new )
         }
     }
 
+    const time_point status_effect_time = stomach.status_time() ?
+                                          realtime::player_status_effect_time( *stomach.status_time() ) : calendar::turn;
+
     // Handle hunger
     val = get_effect( "HUNGER", reduced );
     if( val != 0 ) {
         mod = 1;
-        if( is_new || it.activated( calendar::turn, "HUNGER", val, reduced, mod ) ) {
+        if( is_new || it.activated( status_effect_time, "HUNGER", val, reduced, mod ) ) {
             mod_hunger( bound_mod_to_vals( get_hunger(), val, it.get_max_val( "HUNGER", reduced ),
                                            it.get_min_val( "HUNGER", reduced ) ) );
         }
@@ -11023,7 +11250,7 @@ void Character::process_one_effect( effect &it, bool is_new )
     val = get_effect( "THIRST", reduced );
     if( val != 0 ) {
         mod = 1;
-        if( is_new || it.activated( calendar::turn, "THIRST", val, reduced, mod ) ) {
+        if( is_new || it.activated( status_effect_time, "THIRST", val, reduced, mod ) ) {
             mod_thirst( bound_mod_to_vals( get_thirst(), val, it.get_max_val( "THIRST", reduced ),
                                            it.get_min_val( "THIRST", reduced ) ) );
         }
@@ -11033,7 +11260,7 @@ void Character::process_one_effect( effect &it, bool is_new )
     val = get_effect( "PERSPIRATION", reduced );
     if( val != 0 ) {
         mod = 1;
-        if( is_new || it.activated( calendar::turn, "PERSPIRATION", val, reduced, mod ) ) {
+        if( is_new || it.activated( status_effect_time, "PERSPIRATION", val, reduced, mod ) ) {
             // multiplier to balance values around drench capacity of different body parts
             int mult = enchantment_cache->modify_value( enchant_vals::mod::SWEAT_MULTIPLIER,
                        1 ) * get_part_drench_capacity( bp ) / 100;
@@ -11083,7 +11310,7 @@ void Character::process_one_effect( effect &it, bool is_new )
                 mod *= 3;
             }
         }
-        if( is_new || it.activated( calendar::turn, "PAIN", val, reduced, mod ) ) {
+        if( is_new || it.activated( status_effect_time, "PAIN", val, reduced, mod ) ) {
             int pain_inc = bound_mod_to_vals( get_pain(), val, it.get_max_val( "PAIN", reduced ), 0 );
             mod_pain( pain_inc );
             if( pain_inc > 0 ) {
@@ -11141,7 +11368,7 @@ void Character::process_one_effect( effect &it, bool is_new )
     val = get_effect( "PKILL", reduced );
     if( val != 0 ) {
         mod = it.get_addict_mod( "PKILL", addiction_level( addiction_opiate ) );
-        if( is_new || it.activated( calendar::turn, "PKILL", val, reduced, mod ) ) {
+        if( is_new || it.activated( status_effect_time, "PKILL", val, reduced, mod ) ) {
             mod_painkiller( bound_mod_to_vals( get_painkiller(), val, it.get_max_val( "PKILL", reduced ), 0 ) );
         }
     }
@@ -11535,6 +11762,19 @@ npc_attitude Character::get_attitude() const
     return NPCATT_NULL;
 }
 
+bool realtime::sees_tile( const Character &viewer, const map &area, const tripoint_bub_ms &tile )
+{
+    const auto from = viewer.pos_bub( area );
+    if( tile.z() != from.z() || !area.inbounds( tile ) || !area.inbounds( from ) ) {
+        return false;
+    }
+    if( tile == from ) {
+        return true;
+    }
+    const int range = std::max( 1, viewer.sight_range( area.ambient_light_at( tile ) ) );
+    return area.sees( from, tile, range );
+}
+
 bool Character::sees( const map &here, const tripoint_bub_ms &t, bool, int ) const
 {
 #if defined(TILES) && defined(ENABLE_FP3D)
@@ -11544,8 +11784,14 @@ bool Character::sees( const map &here, const tripoint_bub_ms &t, bool, int ) con
         return true;
     }
 #endif
+    if( is_avatar() && !realtime::online_guests().empty() &&
+        realtime::remote_passenger( getID() ) == this ) {
+        return !is_blind() && realtime::sees_tile( *this, here, t );
+    }
     const int wanted_range = rl_dist( pos_bub( here ), t );
-    bool can_see = this->is_avatar() ? here.pl_sees( t, std::min( sight_max, wanted_range ) ) :
+    const bool continuous = g && get_creature_tracker().continuous_projection() && posz() == t.z();
+    bool can_see = this->is_avatar() ? here.pl_sees( t, continuous ? sight_max :
+                   std::min( sight_max, wanted_range ) ) :
                    Creature::sees( here, t );
     // Clairvoyance is now pretty cheap, so we can check it early
     if( wanted_range < MAX_CLAIRVOYANCE && wanted_range < clairvoyance() ) {
@@ -11773,6 +12019,13 @@ bool Character::add_or_drop_with_msg( item &it, const bool /*unloading*/, const 
     return true;
 }
 
+int container_stack_unload_cost( const Character &who, const item &stack, const item *previous )
+{
+    return previous && previous->stacks_with( stack ) ?
+           std::max( who.item_handling_cost( stack, true, 0, -1, true ), 1 ) :
+           who.item_handling_cost( stack );
+}
+
 bool Character::unload( item_location &loc, bool bypass_activity,
                         const item_location &new_container )
 {
@@ -11800,11 +12053,7 @@ bool Character::unload( item_location &loc, bool bypass_activity,
 
             for( item *contained : it.all_items_top( ptype, true ) ) {
                 if( new_container == item_location::nowhere ) {
-                    if( prev_contained && prev_contained->stacks_with( *contained ) ) {
-                        moves += std::max( this->item_handling_cost( *contained, true, 0, -1, true ), 1 );
-                    } else {
-                        moves += this->item_handling_cost( *contained );
-                    }
+                    moves += container_stack_unload_cost( *this, *contained, prev_contained );
                     prev_contained = contained;
                 } else {
                     // redirect to insert actor
@@ -13508,13 +13757,7 @@ int Character::climbing_cost( const tripoint_bub_ms &from, const tripoint_bub_ms
         return 0;
     }
 
-    const int diff = here.climb_difficulty( from );
-
-    if( diff > 5 ) {
-        return 0;
-    }
-
-    return 50 + diff * 100;
+    return realtime::climbing_moves( here.climb_difficulty( from ) );
     // TODO: All sorts of mutations, equipment weight etc.
 }
 

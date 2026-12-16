@@ -13,6 +13,8 @@
 #include "coordinates.h"
 #include "condition.h"
 #include "creature.h"
+#include "creature_tracker.h"
+#include "realtime_modal_input.h"
 #include "debug.h"
 #include "dialogue.h"
 #include "dialogue_helpers.h"
@@ -62,10 +64,29 @@ void appliance_convert_examine_actor::load( const JsonObject &jo, const std::str
 
 void appliance_convert_examine_actor::call( Character &you, const tripoint_bub_ms &examp ) const
 {
+    map &here = get_map();
+    const bool live = you.is_avatar() && get_creature_tracker().continuous_projection();
+    const auto origin = you.pos_abs();
+    const auto target = here.get_abs( examp );
+    const auto old_furniture = here.furn( examp );
+    const auto old_terrain = here.ter( examp );
     if( !query_yn( _( "Connect %s to grid?" ), item::nname( appliance_item ) ) ) {
         return;
     }
-    map &here = get_map();
+    const vpart_id part = vpart_appliance_from_item( appliance_item );
+    std::optional<int> facing;
+    if( live ) {
+        const auto valid = [&]() {
+            return !realtime::modal_input_interrupted() && !you.is_dead_state() && !you.in_sleep_state() &&
+                   you.pos_abs() == origin && here.get_abs( examp ) == target && origin.z() == target.z() &&
+                   square_dist( origin, target ) == 1 && here.furn( examp ) == old_furniture &&
+                   here.ter( examp ) == old_terrain && !here.veh_at( examp ) && !here.partial_con_at( examp ) &&
+                   !get_creature_tracker().creature_at( examp );
+        };
+        if( !valid() || !select_live_appliance_facing( part, facing ) || !valid() ) {
+            return;
+        }
+    }
     if( furn_set ) {
         here.furn_set( examp, *furn_set );
     }
@@ -73,7 +94,14 @@ void appliance_convert_examine_actor::call( Character &you, const tripoint_bub_m
         here.ter_set( examp, *ter_set );
     }
 
-    place_appliance( here, examp, vpart_appliance_from_item( appliance_item ), you );
+    if( !place_appliance( here, examp, part, you, std::nullopt, facing ) && live ) {
+        if( ter_set ) {
+            here.ter_set( examp, old_terrain );
+        }
+        if( furn_set ) {
+            here.furn_set( examp, old_furniture );
+        }
+    }
 }
 
 void appliance_convert_examine_actor::finalize() const
@@ -99,13 +127,13 @@ std::unique_ptr<iexamine_actor> appliance_convert_examine_actor::clone() const
     return std::make_unique<appliance_convert_examine_actor>( *this );
 }
 
-void cardreader_examine_actor::consume_card( const std::vector<item_location> &cards ) const
+static item_location select_reader_card( const std::vector<item_location> &cards, bool live )
 {
-    if( !consume ) {
-        return;
-    }
     std::vector<item_location> opts;
     for( const item_location &it : cards ) {
+        if( !it ) {
+            continue;
+        }
         const auto stacks = [&it]( const item_location & compare ) {
             return it->stacks_with( *compare );
         };
@@ -115,19 +143,24 @@ void cardreader_examine_actor::consume_card( const std::vector<item_location> &c
         opts.push_back( it );
     }
 
+    if( opts.empty() ) {
+        return {};
+    }
     if( opts.size() == 1 ) {
-        opts[0].remove_item();
-        return;
+        return opts.front();
     }
 
     uilist query;
     query.text = _( "Use which item?" );
-    query.allow_cancel = false;
+    query.allow_cancel = live;
     for( size_t i = 0; i < opts.size(); ++i ) {
         query.entries.emplace_back( static_cast<int>( i ), true, -1, opts[i]->tname() );
     }
     query.query();
-    opts[query.ret].remove_item();
+    if( query.ret < 0 || static_cast<size_t>( query.ret ) >= opts.size() ) {
+        return {};
+    }
+    return opts[query.ret];
 }
 
 std::vector<item_location> cardreader_examine_actor::get_cards( Character &you,
@@ -207,9 +240,52 @@ void cardreader_examine_actor::call( Character &you, const tripoint_bub_ms &exam
     bool open = false;
     map &here = get_map();
 
-    std::vector<item_location> cards = get_cards( you, examp );
-
-    if( !cards.empty() && query_yn( _( query_msg ) ) ) {
+    const bool live = you.is_avatar() && get_creature_tracker().continuous_projection();
+    const auto origin = you.pos_abs();
+    const auto target = here.get_abs( examp );
+    const auto terrain = here.ter( examp );
+    const auto furniture = here.furn( examp );
+    const auto valid = [&] {
+        return !live || ( !realtime::modal_input_interrupted() && !you.is_dead_state() &&
+                          !you.in_sleep_state() && you.pos_abs() == origin && origin.z() == target.z() &&
+                          square_dist( origin, target ) <= 1 && here.get_abs( examp ) == target &&
+                          here.ter( examp ) == terrain && here.furn( examp ) == furniture );
+    };
+    realtime::scoped_menu_target keep_reader( valid );
+    const auto cards = get_cards( you, examp );
+    const bool use_card = !cards.empty() && query_yn( _( query_msg ) );
+    if( !valid() ) {
+        return;
+    }
+    if( use_card ) {
+        item_location selected;
+        if( live ) {
+            // Finish all waiting before applying changes. Rebuild the eligible
+            // list after each prompt and never substitute a newly acquired card.
+            auto available = get_cards( you, examp );
+            std::vector<item_location> eligible;
+            for( const item_location &card : cards ) {
+                if( card && std::find( available.begin(), available.end(), card ) != available.end() ) {
+                    eligible.push_back( card );
+                }
+            }
+            if( eligible.empty() ) {
+                return;
+            }
+            realtime::scoped_menu_target keep_cards( [&] {
+                return std::any_of( eligible.begin(), eligible.end(), [&]( const item_location &card ) {
+                    return card && you.has_item( *card );
+                } );
+            } );
+            selected = consume ? select_reader_card( eligible, true ) : eligible.front();
+            if( !valid() || !selected ) {
+                return;
+            }
+            available = get_cards( you, examp );
+            if( std::find( available.begin(), available.end(), selected ) == available.end() ) {
+                return;
+            }
+        }
         you.mod_moves( -to_moves<int>( 1_seconds ) );
         open = apply( examp );
         for( monster &critter : g->all_monsters() ) {
@@ -226,12 +302,19 @@ void cardreader_examine_actor::call( Character &you, const tripoint_bub_ms &exam
         }
         if( open ) {
             add_msg( _( success_msg ) );
-            consume_card( cards );
+            if( consume ) {
+                if( !live ) {
+                    selected = select_reader_card( cards, false );
+                }
+                if( selected ) {
+                    selected.remove_item();
+                }
+            }
         } else {
             add_msg( _( redundant_msg ) );
         }
     } else if( allow_hacking && iexamine::can_hack( you ) &&
-               query_yn( _( "Attempt to hack this card-reader?" ) ) ) {
+               query_yn( _( "Attempt to hack this card-reader?" ) ) && valid() ) {
         iexamine::try_start_hacking( you, examp );
     } else if( !allow_hacking && iexamine::can_hack( you ) ) {
         add_msg( _( "This card-reader cannot be hacked." ) );

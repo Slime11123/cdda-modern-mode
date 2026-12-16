@@ -1,4 +1,5 @@
 #include "string_input_popup.h"
+#include "realtime_modal_input.h"
 
 #include <cctype>
 #include <climits>
@@ -470,6 +471,20 @@ const std::string &string_input_popup::query_string( const bool loop, const bool
         ch = ev.type == input_event_t::keyboard_char ? ev.get_first_input() : 0;
         _handled = true;
 
+        const auto cancel_input = [&]() -> const std::string & {
+#if defined(__ANDROID__)
+            if( get_option<bool>( "ANDROID_AUTO_KEYBOARD" ) ) {
+                StopTextInput();
+            }
+#endif
+            _text.clear();
+            _position = -1;
+            _canceled = true;
+            return _text;
+        };
+        if( realtime::modal_input_interrupted() ) {
+            return cancel_input();
+        }
         bool next_loop = false;
         for( const auto &cb : callbacks ) {
             if( ( !std::get<0>( cb ).empty() && std::get<0>( cb ) == action ) ||
@@ -487,15 +502,7 @@ const std::string &string_input_popup::query_string( const bool loop, const bool
         if( desc_view_ptr && desc_view_ptr->handle_navigation( action, *ctxt ) ) {
             // NO FURTHER ACTION REQUIRED
         } else if( action == "TEXT.QUIT" ) {
-#if defined(__ANDROID__)
-            if( get_option<bool>( "ANDROID_AUTO_KEYBOARD" ) ) {
-                StopTextInput();
-            }
-#endif
-            _text.clear();
-            _position = -1;
-            _canceled = true;
-            return _text;
+            return cancel_input();
         } else if( action == "TEXT.CONFIRM" ) {
             add_to_history( ret.str() );
             _confirmed = true;

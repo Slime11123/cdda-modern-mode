@@ -106,7 +106,12 @@ bool talker_npc::will_talk_to_u( const Character &you, bool force ) const
 
 std::vector<std::string> talker_npc::get_topics( bool radio_contact ) const
 {
-    avatar &player_character = get_avatar();
+    return get_topics_for( get_avatar(), radio_contact );
+}
+
+std::vector<std::string> talker_npc::get_topics_for( avatar &player_character,
+        bool radio_contact ) const
+{
     std::vector<std::string> add_topics;
     // For each active mission we have, let the mission know we talked to this NPC.
     for( mission *&mission : player_character.get_active_missions() ) {

@@ -5,8 +5,15 @@
 #include <optional>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "avatar.h"
+#include "current_map.h"
+#include "realtime_regions.h"
+#include "realtime_messages.h"
+#if defined(TILES) && defined(ENABLE_FP3D)
+#include "fp3d_multiplayer.h"
+#endif
 #include "avatar_action.h"
 #include "character.h"
 #include "coordinates.h"
@@ -112,6 +119,57 @@ timed_event::timed_event( timed_event_type e_t, const time_point &w, const tripo
 }
 
 
+namespace
+{
+bool multiplayer_events()
+{
+#if defined(TILES) && defined(ENABLE_FP3D)
+    if( fp3d_multiplayer::session_phase() == fp3d_multiplayer::phase::hosting ) {
+        return true;
+    }
+#endif
+    return !realtime::online_guests().empty();
+}
+
+// Only these events scan a whole floor or spawn relative to a local puzzle.
+// Other events have their own targeting (including off-screen mapgen).
+bool floor_event( timed_event_type type )
+{
+    return type == timed_event_type::TEMPLE_OPEN || type == timed_event_type::TEMPLE_FLOOD ||
+           type == timed_event_type::TEMPLE_SPAWN || type == timed_event_type::ROOTS_DIE;
+}
+
+map *event_area( const tripoint_abs_ms &where )
+{
+    map &primary = reality_bubble();
+    if( primary.get_abs_sub().z() == where.z() && primary.inbounds( where ) ) {
+        return &primary;
+    }
+    for( const auto &area : realtime::active_regions() ) {
+        if( area->inbounds( where ) ) {
+            return area.get();
+        }
+    }
+    return nullptr;
+}
+
+template<typename Function>
+void for_local_players( map &area, const Function &visit )
+{
+    const auto local = [&]( avatar &who ) {
+        if( !who.is_dead_state() && who.pos_abs().z() == area.get_abs_sub().z() &&
+            area.inbounds( who.pos_abs() ) ) {
+            visit( who, who.pos_bub( area ) );
+        }
+    };
+    local( get_avatar() );
+    for( const auto &entry : realtime::online_guests() ) {
+        local( *entry.second );
+    }
+}
+
+} // namespace
+
 void timed_event::actualize()
 {
     avatar &player_character = get_avatar();
@@ -205,18 +263,21 @@ void timed_event::actualize()
 
         case timed_event_type::TEMPLE_OPEN: {
             get_event_bus().send<event_type::opens_temple>();
-            bool saw_grate = false;
+            std::vector<tripoint_bub_ms> opened;
             for( const tripoint_bub_ms &p : here.points_on_zlevel() ) {
                 if( here.ter( p ) == ter_t_grate ) {
                     here.ter_set( p, ter_t_stairs_down );
-                    if( !saw_grate && player_character.sees( here, p ) ) {
-                        saw_grate = true;
-                    }
+                    opened.push_back( p );
                 }
             }
-            if( saw_grate ) {
-                add_msg( _( "The nearby grates open to reveal a staircase!" ) );
-            }
+            for_local_players( here, [&]( avatar &who, const tripoint_bub_ms & ) {
+                for( const auto &grate : opened ) {
+                    if( who.sees( here, grate ) ) {
+                        who.add_msg_if_player( m_neutral, _( "The nearby grates open to reveal a staircase!" ) );
+                        break;
+                    }
+                }
+            } );
         }
         break;
 
@@ -259,29 +320,35 @@ void timed_event::actualize()
                 // We finished flooding the entire chamber!
                 return;
             }
-            // Check if we should print a message
-            if( flood_buf[pos.x()][pos.y()] != here.ter(
-                    pos ) ) {
-                if( flood_buf[pos.x()][pos.y()] == ter_t_water_sh ) {
-                    add_msg( m_warning, _( "Water quickly floods up to your knees." ) );
-                    get_memorial().add(
-                        pgettext( "memorial_male", "Water level reached knees." ),
-                        pgettext( "memorial_female", "Water level reached knees." ) );
-                } else {
-                    // Must be deep water!
-                    add_msg( m_warning, _( "Water fills nearly to the ceiling!" ) );
-                    get_memorial().add(
-                        pgettext( "memorial_male", "Water level reached the ceiling." ),
-                        pgettext( "memorial_female", "Water level reached the ceiling." ) );
-                    avatar_action::swim( here, player_character, pos );
+            for_local_players( here, [&]( avatar &who, const tripoint_bub_ms &tile ) {
+                const ter_id water = flood_buf[tile.x()][tile.y()];
+                if( water == here.ter( tile ) ) {
+                    return;
                 }
-            }
+                if( water == ter_t_water_sh ) {
+                    who.add_msg_if_player( m_warning, _( "Water quickly floods up to your knees." ) );
+                    if( &who == &player_character ) {
+                        get_memorial().add(
+                            pgettext( "memorial_male", "Water level reached knees." ),
+                            pgettext( "memorial_female", "Water level reached knees." ) );
+                    }
+                } else {
+                    who.add_msg_if_player( m_warning, _( "Water fills nearly to the ceiling!" ) );
+                    if( &who == &player_character ) {
+                        get_memorial().add(
+                            pgettext( "memorial_male", "Water level reached the ceiling." ),
+                            pgettext( "memorial_female", "Water level reached the ceiling." ) );
+                    }
+                    const realtime::scoped_player_messages personal( &who );
+                    avatar_action::swim( here, who, tile );
+                }
+            } );
             // flood_buf is filled with correct tiles; now copy them back to here
             for( const tripoint_bub_ms &p : here.points_on_zlevel() ) {
                 here.ter_set( p, flood_buf[p.x()][p.y()] );
             }
             get_timed_events().add( timed_event_type::TEMPLE_FLOOD,
-                                    calendar::turn + rng( 2_turns, 3_turns ) );
+                                    calendar::turn + rng( 2_turns, 3_turns ), -1, map_square );
         }
         break;
 
@@ -291,7 +358,8 @@ void timed_event::actualize()
                 }
             };
             const mtype_id &montype = random_entry( temple_monsters );
-            g->place_critter_around( montype, pos, 2 );
+            const auto center = multiplayer_events() ? here.get_bub( map_square ) : pos;
+            g->place_critter_around( montype, center, 2 );
         }
         break;
 
@@ -346,24 +414,29 @@ void timed_event::actualize()
     }
 }
 
-void timed_event::per_turn()
+void timed_event::per_turn( std::optional<time_point> previous_calendar )
 {
     Character &player_character = get_player_character();
     map &here = get_map();
+    const auto periodic = [&]( const time_duration &interval ) {
+        return previous_calendar ?
+               calendar::periods_crossed( *previous_calendar, calendar::turn, interval ) > 0 :
+               calendar::once_every( interval );
+    };
     switch( type ) {
         case timed_event_type::SPAWN_WYRMS:
             if( here.get_abs_sub().z() >= 0 ) {
-                when -= 1_turns;
+                when -= previous_calendar ? calendar::turn - *previous_calendar : 1_turns;
                 return;
             }
-            if( calendar::once_every( time_duration::from_seconds( rng( 2, 3 ) ) ) &&
+            if( periodic( time_duration::from_seconds( rng( 2, 3 ) ) ) &&
                 !player_character.is_deaf() ) {
                 add_msg( m_warning, _( "You hear screeches from the rock above and around you!" ) );
             }
             break;
 
         case timed_event_type::AMIGARA:
-            if( calendar::once_every( time_duration::from_seconds( rng( 2, 3 ) ) ) ) {
+            if( periodic( time_duration::from_seconds( rng( 2, 3 ) ) ) ) {
                 add_msg( m_warning, _( "The entire cavern shakes!" ) );
             }
             break;
@@ -377,7 +450,7 @@ void timed_event::per_turn()
                 }
             }
 
-            if( calendar::once_every( time_duration::from_seconds( 10 ) ) && faults ) {
+            if( periodic( 10_seconds ) && faults ) {
                 add_msg( m_info, _( "You hear someone whispering \"%s\"" ),
                          SNIPPET.random_from_category( "amigara_whispers" ).value_or( translation() ) );
             }
@@ -385,8 +458,10 @@ void timed_event::per_turn()
         break;
 
         case timed_event_type::TEMPLE_OPEN:
-            if( calendar::once_every( time_duration::from_seconds( rng( 2, 3 ) ) ) ) {
-                add_msg( m_warning, _( "The earth rumbles." ) );
+            if( periodic( time_duration::from_seconds( rng( 2, 3 ) ) ) ) {
+                for_local_players( here, [&]( avatar &who, const tripoint_bub_ms & ) {
+                    who.add_msg_if_player( m_warning, _( "The earth rumbles." ) );
+                } );
             }
             break;
 
@@ -396,10 +471,21 @@ void timed_event::per_turn()
     }
 }
 
-void timed_event_manager::process()
+void timed_event_manager::process( std::optional<time_point> previous_calendar )
 {
     for( auto it = events.begin(); it != events.end(); ) {
-        it->per_turn();
+        std::optional<swap_map> context;
+        if( floor_event( it->type ) && multiplayer_events() ) {
+            map *area = event_area( it->map_square );
+            if( !area ) {
+                // No one is simulating this floor. Preserve the original deadline
+                // and location until it becomes active again.
+                ++it;
+                continue;
+            }
+            context.emplace( *area );
+        }
+        it->per_turn( previous_calendar );
         if( it->when <= calendar::turn ) {
             it->actualize();
             it = events.erase( it );

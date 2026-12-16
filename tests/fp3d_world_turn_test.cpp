@@ -1,5 +1,7 @@
 #include "fp3d_compositor.h"
 #if defined(TILES) && defined(ENABLE_FP3D)
+#include <algorithm>
+#include <chrono>
 #include <cstdlib>
 #include <fstream>
 #include <memory>
@@ -14,22 +16,207 @@
 #include "cata_catch.h"
 #include "cata_scope_helpers.h"
 #include "cata_tiles.h"
+#include "timed_event.h"
+#include "creature_tracker.h"
 #include "do_turn.h"
+#include "fp3d_camera.h"
 #include "fp3d_hud.h"
+#include "fp3d_realtime_approach.h"
 #include "fp3d_snapshot.h"
 #include "game.h"
 #include "gamemode.h"
 #include "json.h"
+#include "json_loader.h"
 #include "map.h"
 #include "map_helpers.h"
 #include "monster.h"
 #include "options_helpers.h"
 #include "player_helpers.h"
+#include "realtime_player_simulation.h"
 #include "rng.h"
+#include "scent_map.h"
 #include "sdl_geometry.h"
 #include "sdltiles.h"
 #include "weather.h"
 #include "weather_type.h"
+#include "worldfactory.h"
+
+namespace
+{
+struct hidden_world_renderer {
+    bool video = SDL_InitSubSystem( SDL_INIT_VIDEO );
+    on_out_of_scope quit_video{ [this]() {
+        if( video ) {
+            SDL_QuitSubSystem( SDL_INIT_VIDEO );
+        }
+    } };
+    SDL_Window_Ptr window;
+    SDL_Renderer_Ptr renderer;
+    GeometryRenderer_Ptr geometry = std::make_unique<DefaultGeometryRenderer>();
+    tileset_cache cache;
+    restore_on_out_of_scope<decltype( tilecontext )> old_tiles{ tilecontext };
+
+    hidden_world_renderer() {
+        REQUIRE( video );
+        window.reset( SDL_CreateWindow( "FP3D hidden world turn regression", 640, 480,
+                                       SDL_WINDOW_HIDDEN ) );
+        REQUIRE( window );
+        SDL_SetHintWithPriority( SDL_HINT_GPU_DRIVER, "direct3d12", SDL_HINT_OVERRIDE );
+        renderer.reset( SDL_CreateRenderer( window.get(), "gpu" ) );
+        REQUIRE( renderer );
+        tilecontext = std::make_shared<cata_tiles>( renderer, geometry, cache );
+        REQUIRE( TILESETS.count( "retrodays" ) == 1 );
+        tilecontext->load_tileset( "retrodays", false, true, false, false );
+    }
+
+    ~hidden_world_renderer() {
+        fp3d_compositor::release();
+        tilecontext.reset();
+    }
+};
+} // namespace
+
+TEST_CASE( "fp3d_world_clocks_survive_view_changes", "[.fp3d_clock_views]" )
+{
+    using namespace std::chrono_literals;
+    const bool live = GENERATE( false, true );
+    const bool timed = GENERATE( false, true );
+    CAPTURE( live, timed );
+    WORLD world( "FP3D clock views" );
+    if( live ) {
+        world.load_options( json_loader::from_string( R"([
+            {"name":"WORLD_SIMULATION_MODE","value":"modern_realtime"}
+        ])" ).get_array() );
+    }
+    WORLD *const previous = world_generator->active_world;
+    on_out_of_scope restore_world( [previous]() {
+        world_generator->set_active_world( previous );
+    } );
+    world_generator->set_active_world( &world );
+    const auto &settings = world.simulation_settings();
+    REQUIRE( ( settings.mode == world_simulation_mode::modern_realtime ) == live );
+    REQUIRE( settings.day_minutes == 50 );
+    override_option view( "FP3D_VIEW", "auto" );
+    override_option controls( "FP3D_CONTROLS", "modern" );
+    override_option hud( "FP3D_UI_STYLE", "hud" );
+    override_option turn( "TURN_DURATION", timed ? "0.25" : "0" );
+    override_option autosave( "AUTOSAVE", "false" );
+    override_option spawns( "NPC_SPAWNTIME", "0" );
+    hidden_world_renderer display;
+    clear_avatar();
+    clear_map();
+    clear_npcs();
+    restore_on_out_of_scope old_time( calendar::turn );
+    set_time_to_day();
+    scoped_weather_override weather_clear( WEATHER_CLEAR );
+    restore_on_out_of_scope old_new_game( g->new_game );
+    restore_on_out_of_scope old_quit( g->uquit );
+    g->new_game = false;
+    g->uquit = QUIT_NO;
+    avatar &you = get_avatar();
+    map &here = get_map();
+    auto &tracker = get_creature_tracker();
+    const bool projection = tracker.continuous_projection();
+    on_out_of_scope restore_game( [&]() {
+        you.abort_automove();
+        tracker.set_continuous_projection( projection );
+        g->set_safe_mode( SAFE_MODE_ON );
+    } );
+    tracker.set_continuous_projection( false );
+    g->set_safe_mode( SAFE_MODE_OFF );
+    const tripoint_bub_ms start( 65, 65, 0 );
+    you.setpos( here, start );
+    you.set_realtime_tile_position( 0.5, 0.5 );
+    you.set_moves( 100 );
+    std::vector<tripoint_bub_ms> route;
+    for( int i = 0; i <= 10; ++i ) {
+        const auto p = start + tripoint_rel_ms( i, 0, 0 );
+        here.ter_set( p, ter_str_id( "t_pavement" ) );
+        if( i ) {
+            route.push_back( p );
+        }
+    }
+    const auto cabinet = start + tripoint_rel_ms::north;
+    here.ter_set( cabinet, ter_str_id( "t_floor" ) );
+    here.furn_set( cabinet, furn_str_id( "f_locker" ) );
+    fp3d_compositor::attach( display.renderer.get(), display.window.get() );
+    const auto check_views = [&]() {
+        const auto clock = calendar::turn;
+        const auto position = you.pos_abs();
+        const auto fraction = you.realtime_tile_position();
+        const int moves = you.get_moves();
+        for( const std::string mode : { "first_person", "third_person", "overhead", "2d" } ) {
+            CAPTURE( mode );
+            fp3d_compositor::apply_modes( true, true );
+            fp3d_compositor::set_camera_mode( mode == "overhead" ? fp3d_camera::view_mode::overhead :
+                                             mode == "third_person" ? fp3d_camera::view_mode::third_person :
+                                             fp3d_camera::view_mode::first_person );
+            fp3d_compositor::apply_modes( mode != "2d", true );
+            REQUIRE( fp3d_compositor::saved_view_mode() == mode );
+            fp3d_hud::capture( you );
+            if( mode != "2d" ) {
+                fp3d_snapshot::prepare_view( you, here );
+                auto scene = fp3d_snapshot::capture( you, here );
+                if( live ) {
+                    using namespace fp3d_interaction;
+                    // Aim north at the adjacent locker. Other views use the same
+                    // live action validation with a tile already selected.
+                    auto hit = mode == "first_person" ? fp3d_targeting::ray( scene, 0, 0 ) :
+                               tile_target( cabinet, you, here );
+                    REQUIRE( hit );
+                    REQUIRE( hit->position == here.get_abs( cabinet ) );
+                    REQUIRE( can_browse_on_tap( you, here, *hit ) );
+                    REQUIRE( refresh_realtime_fixture( *hit, you, here ) );
+                    const auto choices = context_2d_entries( cabinet, you, here, &*hit );
+                    const auto *tap = default_context_entry( choices, prefer_pickup_on_interact( here, *hit ) );
+                    REQUIRE( tap );
+                    REQUIRE( tap->action == ACTION_PICKUP );
+                    CHECK( interaction_in_range( you, here, *hit, *tap ) );
+                    const tile_interaction request{ *hit, *tap, std::nullopt, true,
+                                                    fp3d_inventory::pickup_site( here, cabinet ),
+                                                    target_binding( here, *hit ) };
+                    CHECK( current_target( request, *g, you, here ) );
+                    CHECK( std::any_of( choices.begin(), choices.end(), [&]( const auto &entry ) {
+                        return entry.visible && entry.enabled && entry.action != ACTION_PICKUP &&
+                               entry.action != ACTION_NULL && interaction_in_range( you, here, *hit, entry );
+                    } ) );
+                }
+                fp3d_compositor::publish( std::move( scene ) );
+            }
+            CHECK( tracker.continuous_projection() == live );
+            CHECK( you.pos_abs() == position );
+            CHECK( you.realtime_tile_position() == fraction );
+            CHECK( you.get_moves() == moves );
+            CHECK( calendar::turn == clock );
+        }
+    };
+    const auto before = calendar::turn;
+    if( live ) {
+        constexpr realtime::player_id player{ 1 };
+        realtime::native_player_simulation authority( *g, here, you, tracker, get_weather(),
+                get_timed_events(), get_scent(), player, settings.day_minutes );
+        realtime::local_transport transport;
+        realtime::game_session session( authority, transport );
+        realtime::player_command input;
+        input.sequence = 1;
+        input.movement.x = 1;
+        REQUIRE( session.submit( player, input ) );
+        session.step( 50ms );
+        REQUIRE( you.pos_bub( here ) == start );
+        CHECK( you.realtime_tile_position()[0] > 0.5 );
+        check_views();
+        CHECK( authority.time().calendar_elapsed == 1440ms );
+    } else {
+        // Exercise the native timeout calculation without blocking for input.
+        const float duration = get_option<float>( "TURN_DURATION" );
+        CHECK( classic_turn_moves_elapsed( 253ms, duration ) == ( timed ? 101 : 0 ) );
+        you.set_destination( route );
+        REQUIRE_FALSE( do_turn() );
+        CHECK( you.pos_bub( here ) != start );
+        check_views();
+    }
+    CHECK( calendar::turn == before + 1_seconds );
+}
 
 // Bounded full world turns. Navigation uses a native destination. Optional
 // combat drains AP with native attack primitives before each world turn, so
@@ -45,26 +232,7 @@ TEST_CASE( "fp3d_full_world_turn_navigation_comparison", "[.fp3d_world_turn_comp
     const char *combat_flag = std::getenv( "CDDA_FP3D_WORLD_COMBAT" );
     const bool combat = combat_flag && std::string( combat_flag ) == "1";
     REQUIRE( ( modern || std::string( mode ) == "native" ) );
-    REQUIRE( SDL_InitSubSystem( SDL_INIT_VIDEO ) );
-    on_out_of_scope quit_video( []() {
-        SDL_QuitSubSystem( SDL_INIT_VIDEO );
-    } );
-    SDL_Window_Ptr window( SDL_CreateWindow( "FP3D hidden world turn regression", 640, 480,
-                           SDL_WINDOW_HIDDEN ) );
-    REQUIRE( window );
-    SDL_SetHintWithPriority( SDL_HINT_GPU_DRIVER, "direct3d12", SDL_HINT_OVERRIDE );
-    SDL_Renderer_Ptr renderer( SDL_CreateRenderer( window.get(), "gpu" ) );
-    REQUIRE( renderer );
-    GeometryRenderer_Ptr geometry = std::make_unique<DefaultGeometryRenderer>();
-    tileset_cache cache;
-    restore_on_out_of_scope old_tilecontext( tilecontext );
-    tilecontext = std::make_shared<cata_tiles>( renderer, geometry, cache );
-    REQUIRE( TILESETS.count( "retrodays" ) == 1 );
-    tilecontext->load_tileset( "retrodays", false, true, false, false );
-    on_out_of_scope release_renderer( []() {
-        fp3d_compositor::release();
-        tilecontext.reset();
-    } );
+    hidden_world_renderer display;
     clear_avatar();
     clear_map();
     set_time_to_day();
@@ -110,7 +278,7 @@ TEST_CASE( "fp3d_full_world_turn_navigation_comparison", "[.fp3d_world_turn_comp
     } );
     if( modern ) {
         REQUIRE( fp3d_compositor::requested() );
-        fp3d_compositor::attach( renderer.get(), window.get() );
+        fp3d_compositor::attach( display.renderer.get(), display.window.get() );
         fp3d_snapshot::scene_snapshot scene;
         scene.origin = you.pos_abs();
         fp3d_compositor::publish( std::move( scene ) );

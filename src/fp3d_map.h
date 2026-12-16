@@ -5,7 +5,9 @@
 #if defined(TILES) && defined(ENABLE_FP3D)
 #include <array>
 #include <cstdint>
+#include <map>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -14,6 +16,11 @@
 class avatar;
 namespace fp3d_map
 {
+// Use the observer's own overmap knowledge. A peer's survey may differ from
+// the host even when both characters occupy the same tile.
+enum sighting : int { horde = 1, large_horde = 2, person = 4 };
+using sightings = std::map<tripoint_abs_omt, int>;
+sightings observe( const avatar &viewer, const std::set<tripoint_abs_omt> *surveyed = nullptr );
 struct cell {
     tripoint_abs_omt position;
     std::string name = fp3d_ui::text( "Unexplored", "未探索" );

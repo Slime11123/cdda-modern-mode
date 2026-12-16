@@ -3,6 +3,7 @@
 #define CATA_SRC_NPC_H
 
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <iosfwd>
 #include <list>
@@ -525,6 +526,13 @@ struct healing_options {
 
 // Data relevant only for this action
 struct npc_short_term_cache {
+    // A failed overmap search must not run again on every local AI decision.
+    struct failed_route {
+        tripoint_abs_omt from;
+        tripoint_abs_omt destination;
+        time_point attempted;
+    };
+    std::optional<failed_route> travel_failure;
     float danger = 0.0f;
     float total_danger = 0.0f;
     float danger_assessment = 0.0f;
@@ -1093,6 +1101,12 @@ class npc : public Character
         void move(); // Picks an action & a target and calls execute_action
         void execute_action( npc_action action ); // Performs action
         void process_turn() override;
+        void process_realtime_npc_second( const time_point &previous );
+        // Deadlines belong to the NPC, even when its simulation window is unloaded.
+        std::chrono::milliseconds realtime_next_status{ 0 };
+        std::chrono::milliseconds realtime_next_decision{ 0 };
+        activity_id realtime_scheduled_work = activity_id::NULL_ID();
+        void resume_realtime_actions( std::chrono::milliseconds now );
 
         using Character::invoke_item;
         bool invoke_item( item *, const tripoint_bub_ms &pt, int pre_obtain_moves ) override;
@@ -1178,6 +1192,20 @@ class npc : public Character
         // nomove is used to resolve recursive invocation
         void move_to( const tripoint_bub_ms &p, bool no_bashing = false,
                       std::set<tripoint_bub_ms> *nomove = nullptr );
+        struct realtime_walk_target {
+            tripoint_abs_ms position;
+            std::optional<point_rel_ms> mount;
+        };
+        struct realtime_action {
+            std::optional<realtime_walk_target> walk;
+            activity_id work = activity_id::NULL_ID();
+            // Native AI consumes its own serving immediately. Only the
+            // recovery interval is outstanding when the decision returns.
+            std::optional<time_duration> consumption;
+        };
+        realtime_action choose_realtime_action();
+        void finish_move_to( map &here, const tripoint_bub_ms &p,
+                             std::optional<std::array<double, 2>> offset = std::nullopt );
         // Next in <path>
         void move_to_next();
         // Maneuver so we won't shoot u
@@ -1227,6 +1255,7 @@ class npc : public Character
         bool can_do_pulp();
         /** perform a player activity, returning true if it took up the turn */
         bool do_player_activity();
+        void finish_player_activity();
 
         // Combat functions and player interaction functions
         // Returns true if did something
@@ -1248,6 +1277,9 @@ class npc : public Character
         bool has_omt_destination() const;
         // Pick a place to go
         void set_omt_destination();
+        // Keep the assigned destination across local and overmap travel.
+        // A true result guarantees a usable next waypoint at omt_path.back().
+        bool prepare_realtime_travel();
         // Move there; on the micro scale
         void go_to_omt_destination();
         // We made it!
@@ -1321,6 +1353,8 @@ class npc : public Character
         const dialogue_chatbin_snippets &chat_snippets() const;
 
     private:
+        void process_npc_periods( bool minute, int hours );
+        realtime_action *realtime_action_out = nullptr; // NOLINT(cata-serialize)
         npc_attitude attitude = NPCATT_NULL; // What we want to do to the player
         npc_attitude previous_attitude = NPCATT_NULL;
         bool known_to_u = false; // Does the player know this NPC?
@@ -1379,10 +1413,13 @@ class npc : public Character
         time_point companion_mission_time;
         //When you are expected to return for calculated/variable mission returns
         time_point companion_mission_time_ret;
+        bool companion_return_due() const;
         //Work exertion level of current mission
         float companion_mission_exertion = 1.0f;
         //Travel time for the current mission
         time_duration companion_mission_travel_time = 0_hours;
+        // Missing on legacy assignments. A negative value denotes a food-exempt project.
+        std::optional<int> realtime_camp_prepaid_kcal;
         //Inventory that is added and dropped on mission
         inventory companion_mission_inv;
         npc_mission mission = NPC_MISSION_NULL;

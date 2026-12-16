@@ -38,6 +38,8 @@ assert "r2(frameCounter" not in native and "noisetex" not in native
 assert "i < 4;" in native and native.count("float(4)") == 3
 assert native.index("lessThanEqual") < native.index("catmull_rom_filter_fast")
 assert "vec2(textureSize(colortex14, 0))" in native
+assert "previous_screen_pos.xy - screen_pos.xy" in native
+assert native.index("dot(cata_ao_motion, cata_ao_motion) <= 1.0") < native.index("catmull_rom_filter_fast")
 assert "texelFetch(colortex14, cata_ao_texel, 0)" in native
 assert "ao = mix(ao, history.xy, history_weight)" in native
 higher = SOURCE.replace("i < 2", "i < 8").replace("float(2)", "float(8)")

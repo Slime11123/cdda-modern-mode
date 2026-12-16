@@ -253,6 +253,7 @@ class recipe
         std::map<itype_id, int> get_byproducts() const;
         bool in_byproducts( const itype_id &it ) const;
         bool has_byproducts() const;
+        bool supports_realtime_crafting() const;
 
         int64_t batch_time( const Character &guy, int batch, float multiplier, size_t assistants ) const;
         time_duration batch_duration( const Character &guy, int batch = 1, float multiplier = 1.0,

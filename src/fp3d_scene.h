@@ -86,6 +86,14 @@ inline bool metal_door( const fp3d_snapshot::cell *tile )
            tile->terrain.compare( 0, 13, "t_door_metal_" ) == 0;
 }
 
+inline bool wooden_door( const fp3d_snapshot::cell *tile )
+{
+    return tile && ( tile->terrain == "t_door_c" || tile->terrain == "t_door_o" ||
+                     tile->terrain == "t_door_locked" || tile->terrain == "t_door_locked_interior" ||
+                     tile->terrain == "t_door_locked_alarm" || tile->terrain == "t_door_c_peep" ||
+                     tile->terrain == "t_door_o_peep" || tile->terrain == "t_door_locked_peep" );
+}
+
 template<typename Lookup>
 bool opening_turn( const fp3d_snapshot::cell &tile, const Lookup &cell_at )
 {
@@ -95,15 +103,33 @@ bool opening_turn( const fp3d_snapshot::cell &tile, const Lookup &cell_at )
     const auto *south = cell_at( tile.position + tripoint_rel_ms::south );
     const auto score = [&]( const fp3d_snapshot::cell *a, const fp3d_snapshot::cell *b ) {
         const int jambs = int( wall_neighbour( a ) ) + int( wall_neighbour( b ) );
-        if( !metal_door( &tile ) ) {
-            return 2 * jambs;
-        }
-        const int adjacent_leaves = int( metal_door( a ) ) + int( metal_door( b ) );
+        const int adjacent_leaves = metal_door( &tile ) ? int( metal_door( a ) ) + int( metal_door( b ) ) :
+                                    wooden_door( &tile ) ? int( wooden_door( a ) ) + int( wooden_door( b ) ) : 0;
         // A same-axis leaf is part of a paired/continuous opening, not empty
         // floor. The opposite jamb and leaf together outrank a lone side wall.
         return 2 * jambs + adjacent_leaves;
     };
     return score( east, west ) < score( north, south );
+}
+
+template<typename Lookup>
+int wooden_door_partner( const fp3d_snapshot::cell &tile, bool along_x, const Lookup &cell_at )
+{
+    if( !wooden_door( &tile ) ) {
+        return 0;
+    }
+    // Positive local X points east for an east-west opening, north after rotation.
+    const auto axis = along_x ? tripoint_rel_ms::east : tripoint_rel_ms::north;
+    for( int side : { -1, 1 } ) {
+        const auto step = axis * side;
+        const auto *outside = cell_at( tile.position - step );
+        const auto *far_wall = cell_at( tile.position + step + step );
+        if( wooden_door( cell_at( tile.position + step ) ) &&
+            wall_neighbour( outside ) && wall_neighbour( far_wall ) ) {
+            return side;
+        }
+    }
+    return 0;
 }
 
 template<typename Lookup>
@@ -370,6 +396,7 @@ inline const char *default_window_surround( const fp3d_snapshot::cell &tile )
 inline bool stair_flight_visible( const fp3d_snapshot::cell &tile, const fp3d_snapshot::cell *above )
 {
     return tile.kind != fp3d_snapshot::terrain_kind::ladder && tile.goes_up &&
+           !fp3d_furniture::world_prop( tile.terrain ) &&
            ( above ? above->goes_down || !above->floor_present :
              !tile.ceiling_present && !tile.exterior_only &&
              tile.known == fp3d_snapshot::knowledge::visible );

@@ -757,6 +757,19 @@ bool calendar::once_every( const time_duration &event_frequency )
     return ( calendar::turn - calendar::turn_zero ) % event_frequency == 0_turns;
 }
 
+int calendar::periods_crossed( const time_point &from, const time_point &to,
+                              const time_duration &period )
+{
+    if( to <= from || period <= 0_turns ) {
+        return 0;
+    }
+    const auto bucket = [&]( const time_point &time ) {
+        const time_duration offset = time - calendar::turn_zero;
+        return static_cast<int>( std::floor( offset / period ) );
+    };
+    return bucket( to ) - bucket( from );
+}
+
 std::string calendar::name_season( season_type s )
 {
     static const std::array<std::string, 5> season_names_untranslated = {{

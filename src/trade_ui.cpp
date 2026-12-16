@@ -8,12 +8,22 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <functional>
 #include <memory>
 #include <unordered_set>
 
 #include "character.h"
+#include "creature_tracker.h"
+#include "fp3d_ui_language.h"
+#include "line.h"
+#include "map.h"
+#include "messages.h"
+#include "realtime_modal_input.h"
+#include "realtime_collision.h"
+#include "realtime_interaction_watch.h"
+#include "realtime_item_work.h"
 #include "clzones.h"
 #include "color.h"
 #include "enums.h"
@@ -31,6 +41,8 @@
 #include "ret_val.h"
 #include "string_formatter.h"
 #include "type_id.h"
+#include "vehicle.h"
+#include "vehicle_selector.h"
 
 static const flag_id json_flag_NO_UNWIELD( "NO_UNWIELD" );
 static const item_category_id item_category_ITEMS_WORN( "ITEMS_WORN" );
@@ -48,6 +60,19 @@ point _pane_size()
     return { TERMX / 2, TERMY - _pane_orig( 0 ).y };
 }
 
+bool cargo_available( const item_location &root )
+{
+    if( root.where() != item_location::type::vehicle ) {
+        return true;
+    }
+    const vehicle_cursor *cursor = root.veh_cursor();
+    if( !cursor || cursor->part < 0 || cursor->part >= cursor->veh.part_count() ) {
+        return false;
+    }
+    const vehicle_part &part = cursor->veh.part( cursor->part );
+    return !part.removed && !part.is_broken() && !part.is_cleaner_on();
+}
+
 } // namespace
 
 trade_preset::trade_preset( Character const &you, Character const &trader )
@@ -63,6 +88,20 @@ trade_preset::trade_preset( Character const &you, Character const &trader )
 
 bool trade_preset::is_shown( item_location const &loc ) const
 {
+    if( get_creature_tracker().continuous_projection() ) {
+        // A closed package may itself be sold. Its contents must still be
+        // reachable through every enclosing pocket at the time of payment.
+        const auto root = realtime::open_storage_root( loc );
+        if( !root || !cargo_available( root ) ) {
+            return false;
+        }
+        for( auto current = loc; current.has_parent(); ) {
+            current = current.parent_item();
+            if( !current->is_owned_by( _u, true ) ) {
+                return false;
+            }
+        }
+    }
     return !loc->has_var( VAR_TRADE_IGNORE ) && inventory_selector_preset::is_shown( loc ) &&
            loc->is_owned_by( _u ) && loc->made_of( phase_id::SOLID ) && !loc->is_frozen_liquid() &&
            ( !_u.is_wielding( *loc ) || !loc->has_flag( json_flag_NO_UNWIELD ) );
@@ -102,6 +141,58 @@ std::string trade_preset::get_denial( const item_location &loc ) const
     }
 
     return inventory_selector_preset::get_denial( loc );
+}
+
+bool trade_preset::realtime_offer_matches( const trade_selector::select_t &offer,
+        int quoted_value ) const
+{
+    const map &here = get_map();
+    std::unordered_set<const item *> selected;
+    for( const auto &[loc, count] : offer ) {
+        if( !loc || count <= 0 || count > loc->count() ||
+            !selected.insert( loc.get_item() ).second ) {
+            return false;
+        }
+    }
+    std::optional<std::unordered_set<tripoint_bub_ms>> stock;
+    std::int64_t value = 0;
+    for( const auto &entry : offer ) {
+        const item_location &loc = entry.first;
+        auto root = loc;
+        while( root.has_parent() ) {
+            auto parent = root.parent_item();
+            if( !parent || selected.count( parent.get_item() ) || !parent->contained_where( *root ) ) {
+                return false;
+            }
+            root = parent;
+        }
+        if( root.where() == item_location::type::character ) {
+            if( !root.held_by( _u ) || !_u.has_item( *root ) ) {
+                return false;
+            }
+        } else {
+            const auto pos = root.pos_bub( here );
+            if( !here.inbounds( pos ) || !here.accessible_items( pos ) ) {
+                return false;
+            }
+            if( const npc *shop = _u.as_npc(); shop && shop->is_shopkeeper() ) {
+                if( !stock ) {
+                    stock = zone_manager::get_manager().get_point_set_loot(
+                                shop->pos_abs(), PICKUP_RANGE, shop->get_fac_id() );
+                }
+                if( !stock->count( pos ) ) {
+                    return false;
+                }
+            } else if( pos.z() != _u.posz() || square_dist( pos, _u.pos_bub() ) > 1 ) {
+                return false;
+            }
+        }
+        if( !is_shown( loc ) || !get_denial( loc ).empty() ) {
+            return false;
+        }
+        value += npc_trading::trading_price( _trader, _u, entry );
+    }
+    return value == quoted_value;
 }
 
 bool trade_preset::cat_sort_compare( const inventory_entry &lhs, const inventory_entry &rhs ) const
@@ -176,6 +267,56 @@ void trade_ui::pushevent( event const &ev )
 
 trade_ui::trade_result_t trade_ui::perform_trade()
 {
+    const bool live = get_creature_tracker().continuous_projection();
+    std::optional<realtime::interaction_watch> damage;
+    if( live ) {
+        damage.emplace( get_event_bus(), _parties[_you]->getID(), _parties[_trader]->getID() );
+    }
+    // Inventory selectors retain every stack member, including hidden contents.
+    // A simulation step may destroy one before the next redraw or input action.
+    struct stock_entry {
+        item_location location;
+        itype_id type;
+        int count;
+        faction_id owner;
+        bool sealed;
+    };
+    std::vector<stock_entry> sources;
+    if( live ) {
+        for( const auto &pane : _panes ) {
+            for( const inventory_entry *entry : pane->trade_entries() ) {
+                for( const auto &loc : entry->locations ) {
+                    if( !loc ) {
+                        return _result( false );
+                    }
+                    sources.push_back( { loc, loc->typeId(), loc->count(), loc->get_owner(),
+                                         loc->any_pockets_sealed() } );
+                }
+            }
+        }
+    }
+    const auto interrupted = [&]() {
+        if( !live ) {
+            return false;
+        }
+        if( damage->interrupted() || realtime::modal_input_interrupted() ||
+            !realtime::can_interact_with_npc( *_parties[_you], *_parties[_trader]->as_npc(), get_map() ) ) {
+            return true;
+        }
+        if( std::any_of( sources.begin(), sources.end(), []( const auto &source ) {
+            return !source.location || source.location->typeId() != source.type ||
+                   source.location->count() != source.count || source.location->get_owner() != source.owner ||
+                   source.location->any_pockets_sealed() != source.sealed || !cargo_available( source.location );
+        } ) ) {
+            add_msg( m_info, "%s", fp3d_ui::text( "Stock changed. Please reopen trade.",
+                                                "交易物品已变化，请重新打开交易界面。" ) );
+            return true;
+        }
+        return false;
+    };
+    if( interrupted() ) {
+        return _result( false );
+    }
 #if defined(TILES) && defined(ENABLE_FP3D)
     if( fp3d_compositor::survival_menu_available() ) {
         _header_ui.on_redraw( []( const ui_adaptor & ) {} );
@@ -189,8 +330,20 @@ trade_ui::trade_result_t trade_ui::perform_trade()
         while( true ) {
             ui_manager::redraw();
             const std::string action = ctxt.handle_input( 20 );
+            if( interrupted() ) {
+                return _result( false );
+            }
             modern.handle_action( action );
-            if( const auto result = modern.process_action() ) {
+            if( live && !modern.has_pending_action() ) {
+                continue;
+            }
+            realtime::scoped_menu_target keep_offer( [&] { return !interrupted(); } );
+            const auto result = modern.process_action();
+            // Nested quantity or confirmation menus can run more world steps.
+            if( interrupted() ) {
+                return _result( false );
+            }
+            if( result ) {
                 return *result;
             }
         }
@@ -200,12 +353,18 @@ trade_ui::trade_result_t trade_ui::perform_trade()
     _traded = false;
 
     while( !_exit ) {
-        _panes[_cpane]->execute();
+        if( !_panes[_cpane]->execute( interrupted ) ) {
+            return _result( false );
+        }
 
         while( !_queue.empty() ) {
             event const ev = _queue.front();
             _queue.pop();
+            realtime::scoped_menu_target keep_offer( [&] { return !interrupted(); } );
             _process( ev );
+            if( interrupted() ) {
+                return _result( false );
+            }
         }
     }
 
@@ -252,7 +411,11 @@ void trade_ui::autobalance( inventory_entry &entry )
     if( !entry.is_selectable() ) { return; }
     int const sign = _cpane == _you ? -1 : 1;
     if( ( sign < 0 && _balance < 0 ) || ( sign > 0 && _balance > 0 ) ) {
-        size_t const avail = entry.get_available_count() - entry.chosen_count;
+        const size_t total = entry.get_available_count();
+        if( entry.chosen_count >= total ) {
+            return;
+        }
+        size_t const avail = total - entry.chosen_count;
         double const price = npc_trading::trading_price( *_parties[-_cpane + 1], *_parties[_cpane],
                              entry_t{ entry.any_item(), 1 } ) * sign;
         if( price == 0 ) { return; }
@@ -313,7 +476,9 @@ bool trade_ui::_confirm_trade() const
 {
     const auto confirmation = _trade_confirmation();
     if( confirmation.first ) {
-        return query_yn( confirmation.second );
+        return query_yn( confirmation.second ) &&
+               ( !get_creature_tracker().continuous_projection() ||
+                 ( !realtime::modal_input_interrupted() && _trade_confirmation().first ) );
     }
     popup( confirmation.second );
     return false;
@@ -322,8 +487,23 @@ bool trade_ui::_confirm_trade() const
 std::pair<bool, std::string> trade_ui::_trade_confirmation() const
 {
     npc const &np = *_parties[_trader]->as_npc();
+    if( get_creature_tracker().continuous_projection() &&
+        ( realtime::modal_input_interrupted() ||
+          !realtime::can_interact_with_npc( *_parties[_you], np, get_map() ) ||
+          ( _delta_bank > 0 && _delta_bank > _parties[_you]->cash ) ||
+          !_upreset.realtime_offer_matches( _panes[_you]->to_trade(), _trade_values[_you] ) ||
+          !_tpreset.realtime_offer_matches( _panes[_trader]->to_trade(), _trade_values[_trader] ) ) ) {
+        return { false, fp3d_ui::text( "This offer has changed. Please review the trade.",
+                                      "交易条件已变化，请重新核对交易。" ) };
+    }
 
-    if( !npc_trading::npc_will_accept_trade( np, _balance ) ) {
+    return npc_trading::check_terms( np, _balance, _panes[_you]->to_trade() );
+}
+
+std::pair<bool, std::string> npc_trading::check_terms( const npc &np, int balance,
+        const trade_selector::select_t &items_you )
+{
+    if( !npc_trading::npc_will_accept_trade( np, balance ) ) {
         if( np.max_credit_extended() == 0 ) {
             return { false, _( "You'll need to offer me more than that." ) };
         } else {
@@ -331,9 +511,9 @@ std::pair<bool, std::string> trade_ui::_trade_confirmation() const
                                            format_money( np.max_credit_extended() ) ) };
         }
     } else if( !np.is_shopkeeper() &&
-               !npc_trading::npc_can_fit_items( np, _panes[_you]->to_trade() ) ) {
+               !npc_trading::npc_can_fit_items( np, items_you ) ) {
         return { false, string_format( _( "%s doesn't have the appropriate pockets to accept that." ), np.get_name() ) };
-    } else if( npc_trading::calc_npc_owes_you( np, _balance ) < _balance ) {
+    } else if( npc_trading::calc_npc_owes_you( np, balance ) < balance ) {
         // NPC is happy with the trade, but isn't willing to remember the whole debt.
         return { true, string_format(
                    _( "I'm never going to be able to pay you back for all that.  The most I'm "
@@ -361,6 +541,12 @@ std::vector<inventory_entry *> trade_selector::trade_entries() const
 
 bool trade_selector::set_trade_count( const item_location &loc, size_t count )
 {
+    // A quantity dialog can outlive the original stock. Always allow clearing
+    // a selection whose still-present container has since been sealed.
+    if( count > 0 && get_creature_tracker().continuous_projection() &&
+        ( !loc || !preset.is_shown( loc ) ) ) {
+        return false;
+    }
     const auto entries = trade_entries();
     const auto found = std::find_if( entries.begin(), entries.end(), [&]( const inventory_entry * row ) {
         return std::find( row->locations.begin(), row->locations.end(), loc ) != row->locations.end();

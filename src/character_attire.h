@@ -203,6 +203,8 @@ class outfit
                             std::list<item> &worn_remains, bool &armor_destroyed );
         /** Draws the UI and handles player input for the armor re-ordering window */
         void sort_armor( Character &guy );
+        void sort_by_layer( Character &guy );
+        bool shift_layer( Character &guy, const item &piece, bool outward );
         /*
          * when you break out of a grab you have a chance to lose some things from your pockets
          * that are hanging off your character

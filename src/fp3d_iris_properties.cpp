@@ -641,6 +641,11 @@ pack_properties inspect_properties( const pack_text &pack, const property_macros
                     result.buffer_sizes[buffer] = { *width, *height };
                 } else if( key == "dhShadow.enabled" ) {
                     result.dh_shadows = record.value != "false";
+                } else if( key == "shadow.culling" || key == "shadowCulling" ) {
+                    result.shadow_bounds.mode = record.value == "reversed" ? shadow_culling::reversed :
+                                                record.value == "false" ? shadow_culling::disabled :
+                                                record.value == "true" ? shadow_culling::enabled :
+                                                shadow_culling::automatic;
                 } else if( key == "shadowEntities" ) {
                     result.shadow_draws.entities = record.value != "false";
                 } else if( key == "shadowBlockEntities" ) {
@@ -734,21 +739,80 @@ static void adapt_photon_avatar_shadow_receiver( pack_text &pack )
         { pcss, "    scene_pos = scene_pos - cameraPosition;\n#endif",
           "    scene_pos = scene_pos - cameraPosition;\n    }\n#endif" },
     };
-    for( const auto &edit : edits ) {
-        const auto source = pack.files.find( edit.file );
-        if( source == pack.files.end() ) {
-            return;
+    const auto apply_group = [&]( const auto &group ) {
+        for( const auto &edit : group ) {
+            const auto source = pack.files.find( edit.file );
+            if( source == pack.files.end() ) {
+                return false;
+            }
+            const auto offset = source->second.find( edit.anchor );
+            if( offset == std::string::npos ||
+                source->second.find( edit.anchor, offset + edit.anchor.size() ) != std::string::npos ) {
+                return false;
+            }
         }
-        const auto offset = source->second.find( edit.anchor );
-        if( offset == std::string::npos ||
-            source->second.find( edit.anchor, offset + edit.anchor.size() ) != std::string::npos ) {
-            return;
+        for( const auto &edit : group ) {
+            auto &source = pack.files.at( edit.file );
+            source.replace( source.find( edit.anchor ), edit.anchor.size(), edit.replacement );
         }
+        return true;
+    };
+    if( !apply_group( edits ) ) {
+        return;
     }
-    for( const auto &edit : edits ) {
-        auto &source = pack.files.at( edit.file );
-        source.replace( source.find( edit.anchor ), edit.anchor.size(), edit.replacement );
-    }
+
+    // Photon normally applies its terrain BRDF to all entity pixels. Store
+    // MToon's painted color in the same G-buffer and reserve mask 254 for it.
+    // If the pack has a different layout, retain the shadow adapter above.
+    constexpr const char *vertex = "program/gbuffers_all_solid.vsh";
+    constexpr source_edit toon_edits[] = {
+        { vertex, "flat out mat3 tbn;", R"(flat out mat3 tbn;
+#if defined PROGRAM_GBUFFERS_ENTITIES
+out vec3 cata_toon_normal;
+#endif)" },
+        { vertex, "    tbn = get_tbn_matrix();", R"(    tbn = get_tbn_matrix();
+#if defined PROGRAM_GBUFFERS_ENTITIES
+    cata_toon_normal = tbn[2];
+#endif)" },
+        { solid, "uniform int cata_iris_avatar;", R"(uniform int cata_iris_avatar;
+uniform vec4 cata_iris_toon;
+uniform vec4 cata_iris_toon_shade;
+uniform vec4 cata_iris_toon_rim;
+in vec3 cata_toon_normal;)" },
+        { solid, "        gbuffer_data_0.y = pack_unorm_2x8(base_color.b, 1.0);",
+          R"(        if (cata_iris_toon.x > 0.0) {
+            vec3 n = normalize(cata_toon_normal);
+            vec3 eye = normalize(gbufferModelViewInverse[3].xyz - scene_pos);
+            float feather = cata_iris_toon.y;
+            float shade = clamp01(0.5 + 0.5 * (dot(n, light_dir) + cata_iris_toon_shade.a) / feather);
+            vec3 paint = pow(max(base_color.rgb, vec3(0.0)), vec3(2.2));
+            vec3 dark = cata_iris_toon_shade.rgb * mix(vec3(1.0), paint, cata_iris_toon.w);
+            float rim = pow(clamp01(1.0 - dot(n, eye) + cata_iris_toon.z), max(0.0001, cata_iris_toon_rim.a));
+            paint = mix(dark, paint, 0.4 + 0.6 * shade) + cata_iris_toon_rim.rgb * rim;
+            vec3 ink = pow(clamp01(paint), vec3(1.0 / 2.2));
+            gbuffer_data_0.x = pack_unorm_2x8(ink.rg);
+            gbuffer_data_0.y = pack_unorm_2x8(ink.b, 254.0 / 255.0);
+        } else {
+            gbuffer_data_0.y = pack_unorm_2x8(base_color.b, 1.0);
+        })" },
+        { deferred, "bool avatar_receiver = data[1].y == 1.0;",
+          R"(bool toon_receiver = round(data[1].y * 255.0) == 254.0;
+        bool avatar_receiver = toon_receiver || data[1].y == 1.0;)" },
+        { deferred, "        fragment_color = get_diffuse_lighting(",
+          R"(        if (toon_receiver) material.albedo = vec3(1.0);
+        fragment_color = get_diffuse_lighting()" },
+        { deferred, "        // Specular highlight",
+          R"(        if (toon_receiver) {
+            // Keep the pack's filtered shadows, sky and local light. Limit the
+            // illuminant's chroma and highlights, not the painted palette.
+            float energy = dot(fragment_color, vec3(0.2627, 0.6780, 0.0593));
+            vec3 light = mix(vec3(energy), fragment_color, 0.25);
+            fragment_color = srgb_eotf_inv(albedo) * (light / (1.0 + 0.55 * energy));
+        } else {
+        // Specular highlight)" },
+        { deferred, "        // Apply fog", "        }\n        // Apply fog" },
+    };
+    apply_group( toon_edits );
 }
 
 std::string resolve_pack_dimension( const pack_properties &properties, std::string &error )

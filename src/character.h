@@ -897,7 +897,9 @@ class Character : public Creature, public visitable
         /**
           * Handles passive regeneration of pain and maybe hp.
           */
-        void regen( int rate_multiplier );
+        void regen( int rate_multiplier, bool include_pain = true );
+        void recover_pain( int rate_multiplier );
+        void decay_painkiller( int rate_multiplier );
         /**
          * Check player capable of taking off an item.
          * @param it Thing to be taken off
@@ -937,7 +939,9 @@ class Character : public Creature, public visitable
         /** Updates all "biology" by one turn. Should be called once every turn. */
         void update_body();
         /** Updates all "biology" as if time between `from` and `to` passed. */
-        void update_body( const time_point &from, const time_point &to );
+        void update_body( const time_point &from, const time_point &to,
+                          std::optional<int> action_seconds = std::nullopt,
+                          std::optional<time_point> status_from = std::nullopt );
         /** Updates the stomach to give accurate hunger messages */
         void update_stomach( const time_point &from, const time_point &to );
         /** Updates the mutations from enchantments */
@@ -955,7 +959,7 @@ class Character : public Creature, public visitable
         /** Returns if the player has hibernation mutation and is asleep and well fed */
         bool is_hibernating() const;
         /** Maintains body temperature */
-        void update_bodytemp();
+        void update_bodytemp( std::optional<time_point> status_from = std::nullopt );
         void update_frostbite( const bodypart_id &bp, int FBwindPower,
                                const std::map<bodypart_id, int> &warmth_per_bp );
         /** Equalizes heat between body parts */
@@ -1083,6 +1087,19 @@ class Character : public Creature, public visitable
          * Handles end-of-turn processing.
          */
         void process_turn() override;
+        void process_realtime_second( const time_point &previous );
+
+    private:
+        void process_turn_impl( bool replenish_moves, const time_point &previous );
+        void suffer_since( const time_point &previous );
+        void process_bionic_interval( bionic &bio, const time_point &previous, const time_point &end );
+        void update_health_impl( bool daily );
+        void update_needs_at( int rate_multiplier, const time_point &boundary,
+                              bool include_painkiller = true );
+        void check_needs_extremes_at( const time_point &boundary, bool check_nutrition = true );
+        void check_nutrition_extremes_at( const time_point &boundary );
+
+    public:
 
         /** Recalculates HP after a change to max strength or enchantment */
         void recalc_hp();
@@ -1167,6 +1184,8 @@ class Character : public Creature, public visitable
          * technique should be used).
          */
         bool melee_attack( Creature &t, bool allow_special );
+        // The authority has already checked direction, distance and solid cover.
+        bool melee_attack_continuous( Creature &target, bool extended_reach );
         /** Handles combat effects, returns a string of any valid combat effect messages */
         std::string melee_special_effects( Creature &t, damage_instance &d, item &weap );
         /** Performs special attacks and their effects (poisonous, stinger, etc.) */
@@ -1223,6 +1242,10 @@ class Character : public Creature, public visitable
     private:
         mutable std::optional<bool> cached_dead_state;
     public:
+        // Bulk health assignments bypass the individual limb setters.
+        void invalidate_dead_state_cache() {
+            cached_dead_state.reset();
+        }
         void set_part_hp_cur( const bodypart_id &id, int set ) override;
         void mod_part_hp_cur( const bodypart_id &id, int set ) override;
 
@@ -1462,6 +1485,8 @@ class Character : public Creature, public visitable
         bool cant_do_mounted( bool msg = true ) const;
         bool is_mounted() const;
         bool check_mount_will_move( const tripoint_bub_ms &dest_loc );
+        bool mount_obstacle( const map &here, const tripoint_bub_ms &dest ) const;
+        int mounted_move_cost( int terrain_cost, bool diagonal ) const;
         bool check_mount_is_spooked();
         void dismount();
         void forced_dismount();
@@ -1736,6 +1761,7 @@ class Character : public Creature, public visitable
 
         /** Handles bionic effects over time of the entered bionic */
         void process_bionic( bionic &bio );
+        void process_bionic( bionic &bio, const time_point &previous );
         /** Checks if bionic can be deactivated (e.g. it's not incapacitated and power level is sufficient)
          *  returns either success or failure with log message */
         ret_val<void> can_deactivate_bionic( bionic &bio, bool eff_only = false ) const;
@@ -3347,6 +3373,10 @@ class Character : public Creature, public visitable
         std::string visible_mutations( int visibility_cap ) const;
 
         player_activity get_destination_activity() const;
+        // Inspect a route without copying its remaining work list every frame.
+        const player_activity &destination_activity_view() const {
+            return destination_activity;
+        }
         void set_destination_activity( const player_activity &new_destination_activity );
         void clear_destination_activity();
 

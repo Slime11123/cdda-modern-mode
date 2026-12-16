@@ -10,11 +10,13 @@
 #include <utility>
 
 #include "avatar.h"
+#include "realtime_regions.h"
 #include "cata_assert.h"
 #include "debug.h"
 #include "flood_fill.h"
 #include "monster_ai_profile.h"
 #include "game.h"
+#include "level_cache.h"
 #include "map.h"
 #include "map_scale_constants.h"
 #include "mapdata.h"
@@ -38,6 +40,19 @@ creature_tracker::~creature_tracker() = default;
 
 shared_ptr_fast<monster> creature_tracker::find( const tripoint_abs_ms &pos ) const
 {
+    if( continuous_projection_ ) {
+        shared_ptr_fast<monster> hallucination;
+        const auto occupants = projected_monsters.equal_range( pos );
+        for( auto entry = occupants.first; entry != occupants.second; ++entry ) {
+            if( !entry->second->is_dead() ) {
+                if( !entry->second->is_hallucination() ) {
+                    return entry->second;
+                }
+                hallucination = entry->second;
+            }
+        }
+        return hallucination;
+    }
     const auto iter = monsters_by_location.find( pos );
     if( iter != monsters_by_location.end() ) {
         const shared_ptr_fast<monster> &mon_ptr = iter->second;
@@ -46,6 +61,67 @@ shared_ptr_fast<monster> creature_tracker::find( const tripoint_abs_ms &pos ) co
         }
     }
     return nullptr;
+}
+
+void creature_tracker::set_continuous_projection( bool enabled )
+{
+    if( enabled != continuous_projection_ ) {
+        continuous_projection_ = enabled;
+        rebuild_cache();
+        invalidate_reachability_cache();
+    }
+}
+
+shared_ptr_fast<monster> creature_tracker::shared_monster( const monster &critter ) const
+{
+    if( !continuous_projection_ ) {
+        const shared_ptr_fast<monster> result = find( critter.pos_abs() );
+        return result.get() == &critter ? result : nullptr;
+    }
+    const auto occupants = projected_monsters.equal_range( critter.pos_abs() );
+    const auto entry = std::find_if( occupants.first, occupants.second, [&]( const auto & candidate ) {
+        return candidate.second.get() == &critter && !candidate.second->is_dead();
+    } );
+    return entry == occupants.second ? nullptr : entry->second;
+}
+
+bool creature_tracker::is_projected_monster_at( const tripoint_abs_ms &pos,
+        const monster *identity ) const
+{
+    const auto occupants = projected_monsters.equal_range( pos );
+    return std::any_of( occupants.first, occupants.second, [&]( const auto &entry ) {
+        return entry.second.get() == identity && !entry.second->is_dead();
+    } );
+}
+
+void creature_tracker::projected_occupants( const tripoint_abs_ms &pos, std::vector<Creature *> &out )
+{
+    out.clear();
+    if( !continuous_projection_ ) {
+        if( Creature *single = creature_at( pos ) ) {
+            out.push_back( single );
+        }
+        return;
+    }
+    const auto occupants = projected_monsters.equal_range( pos );
+    for( auto entry = occupants.first; entry != occupants.second; ++entry ) {
+        monster &mon = *entry->second;
+        if( !mon.is_dead() && !mon.is_hallucination() ) {
+            out.push_back( &mon );
+        }
+    }
+    avatar &player = get_avatar();
+    if( player.pos_abs() == pos && !player.is_dead_state() ) {
+        out.push_back( &player );
+    }
+    if( avatar *guest = realtime::guest_at( pos ) ) {
+        out.push_back( guest );
+    }
+    for( const auto &person : active_npc ) {
+        if( person->pos_abs() == pos && !person->is_dead() && !person->is_hallucination() ) {
+            out.push_back( person.get() );
+        }
+    }
 }
 
 int creature_tracker::temporary_id( const monster &critter ) const
@@ -86,7 +162,7 @@ bool creature_tracker::add( const shared_ptr_fast<monster> &critter_ptr )
             // But don't remove - that would change the monster order and could segfault
         } else if( critter.is_hallucination() ) {
             return false;
-        } else {
+        } else if( !continuous_projection_ ) {
             debugmsg( "there's already a monster at %s", critter.pos_abs().to_string_writable() );
             return false;
         }
@@ -97,7 +173,12 @@ bool creature_tracker::add( const shared_ptr_fast<monster> &critter_ptr )
     }
 
     monsters_list.emplace_back( critter_ptr );
-    monsters_by_location[critter.pos_abs()] = critter_ptr;
+    if( continuous_projection_ ) {
+        projected_monsters.emplace( critter.pos_abs(), critter_ptr );
+        invalidate_reachability_cache();
+    } else {
+        monsters_by_location[critter.pos_abs()] = critter_ptr;
+    }
     return true;
 }
 
@@ -115,6 +196,22 @@ bool creature_tracker::update_pos( const monster &critter, const tripoint_abs_ms
         // find ignores dead critters anyway, changing their position in the
         // monsters_by_location map is useless.
         remove_from_location_map( critter );
+        return true;
+    }
+
+    if( continuous_projection_ ) {
+        const auto occupants = projected_monsters.equal_range( old_pos );
+        const auto entry = std::find_if( occupants.first, occupants.second, [&]( const auto & occupant ) {
+            return occupant.second.get() == &critter;
+        } );
+        if( entry == occupants.second ) {
+            return false;
+        }
+        if( old_pos != new_pos ) {
+            auto node = projected_monsters.extract( entry );
+            node.key() = new_pos;
+            projected_monsters.insert( std::move( node ) );
+        }
         return true;
     }
 
@@ -150,6 +247,17 @@ bool creature_tracker::update_pos( const monster &critter, const tripoint_abs_ms
 
 void creature_tracker::remove_from_location_map( const monster &critter )
 {
+    if( continuous_projection_ ) {
+        const auto occupants = projected_monsters.equal_range( critter.pos_abs() );
+        const auto entry = std::find_if( occupants.first, occupants.second, [&]( const auto & occupant ) {
+            return occupant.second.get() == &critter;
+        } );
+        if( entry != occupants.second ) {
+            projected_monsters.erase( entry );
+        }
+        invalidate_reachability_cache();
+        return;
+    }
     const auto pos_iter = monsters_by_location.find( critter.pos_abs() );
     if( pos_iter != monsters_by_location.end() && pos_iter->second.get() == &critter ) {
         monsters_by_location.erase( pos_iter );
@@ -187,6 +295,7 @@ void creature_tracker::clear()
 {
     monsters_list.clear();
     monsters_by_location.clear();
+    projected_monsters.clear();
     removed_this_turn_.clear();
     creatures_by_zone_and_faction_.clear();
     invalidate_reachability_cache();
@@ -195,14 +304,26 @@ void creature_tracker::clear()
 void creature_tracker::rebuild_cache()
 {
     monsters_by_location.clear();
+    projected_monsters.clear();
     for( const shared_ptr_fast<monster> &mon_ptr : monsters_list ) {
-        monsters_by_location[mon_ptr->pos_abs()] = mon_ptr;
+        if( continuous_projection_ ) {
+            projected_monsters.emplace( mon_ptr->pos_abs(), mon_ptr );
+        } else {
+            monsters_by_location[mon_ptr->pos_abs()] = mon_ptr;
+        }
     }
 }
 
 bool creature_tracker::is_present( Creature *creature ) const
 {
     if( creature->is_monster() ) {
+        if( continuous_projection_ ) {
+            const auto occupants = projected_monsters.equal_range( creature->pos_abs() );
+            return std::any_of( occupants.first, occupants.second, [&]( const auto & entry ) {
+                return static_cast<const Creature *>( entry.second.get() ) == creature &&
+                       !entry.second->is_dead();
+            } );
+        }
         if( const auto iter = monsters_by_location.find( creature->pos_abs() );
             iter != monsters_by_location.end() ) {
             if( static_cast<const Creature *>( iter->second.get() ) == creature ) {
@@ -223,12 +344,26 @@ bool creature_tracker::is_present( Creature *creature ) const
 
 void creature_tracker::swap_positions( monster &first, monster &second )
 {
-    if( first.pos_abs() == second.pos_abs() ) {
+    if( first.pos_abs() == second.pos_abs() && !continuous_projection_ ) {
         return;
     }
 
     if( first.get_reachable_zone() != second.get_reachable_zone() ) {
         invalidate_reachability_cache();
+    }
+
+    if( continuous_projection_ ) {
+        const tripoint_abs_ms first_pos = first.pos_abs();
+        const tripoint_abs_ms second_pos = second.pos_abs();
+        const auto first_offset = first.realtime_tile_position();
+        const auto second_offset = second.realtime_tile_position();
+        update_pos( first, first_pos, second_pos );
+        update_pos( second, second_pos, first_pos );
+        second.spawn( first_pos );
+        first.spawn( second_pos );
+        first.set_realtime_tile_position( second_offset[0], second_offset[1] );
+        second.set_realtime_tile_position( first_offset[0], first_offset[1] );
+        return;
     }
 
     // Either of them may be invalid!
@@ -311,6 +446,27 @@ T *creature_tracker::creature_at( const tripoint_bub_ms &p, bool allow_hallucina
 template<typename T>
 T *creature_tracker::creature_at( const tripoint_abs_ms &p, bool allow_hallucination )
 {
+    if( continuous_projection_ ) {
+        // Queries for an explicit character type must also work in a shared tile.
+        if constexpr( std::is_base_of_v<Character, std::remove_const_t<T>> ) {
+            if( p == get_avatar().pos_abs() ) {
+                if( T *result = dynamic_cast<T *>( &get_avatar() ) ) {
+                    return result;
+                }
+            }
+            if( auto *guest = dynamic_cast<T *>( realtime::guest_at( p ) ) ) {
+                return guest;
+            }
+            for( const shared_ptr_fast<npc> &candidate : active_npc ) {
+                if( candidate->pos_abs() == p && !candidate->is_dead() ) {
+                    if( T *result = dynamic_cast<T *>( candidate.get() ) ) {
+                        return result;
+                    }
+                }
+            }
+            return nullptr;
+        }
+    }
     if( const shared_ptr_fast<monster> mon_ptr = find( p ) ) {
         if( !allow_hallucination && mon_ptr->is_hallucination() ) {
             return nullptr;
@@ -332,6 +488,11 @@ T *creature_tracker::creature_at( const tripoint_abs_ms &p, bool allow_hallucina
         avatar &you = get_avatar();
         if( p == you.pos_abs() ) {
             return dynamic_cast<T *>( &you );
+        }
+        if( continuous_projection_ ) {
+            if( auto *guest = dynamic_cast<T *>( realtime::guest_at( p ) ) ) {
+                return guest;
+            }
         }
     }
     for( auto &cur_npc : active_npc ) {
@@ -387,59 +548,114 @@ void creature_tracker::flood_fill_zone( const Creature &origin )
     for( const auto &entry : monsters_by_location ) {
         mark_occupied( entry.first );
     }
+    for( const auto &entry : projected_monsters ) {
+        mark_occupied( entry.first );
+    }
     for( const auto &entry : active_npc ) {
         mark_occupied( entry->pos_abs() );
     }
 
+    // The map cannot shift during this traversal. Cache its read-only lookup
+    // pointers only for this fill, so the next fill sees all tile mutations.
+    struct vertical_submap {
+        const submap *tiles = nullptr;
+        const ter_t *uniform_terrain = nullptr;
+    };
+    std::array<std::array<vertical_submap, MAPSIZE * MAPSIZE>, OVERMAP_LAYERS> vertical{};
+    std::array<const level_cache *, OVERMAP_LAYERS> levels{};
+    const int width = map.getmapsize() * SEEX;
+    const int height = map.getmapsize() * SEEY;
+    const auto transparent = [&]( const tripoint_bub_ms &pos ) {
+        const level_cache *&level = levels[pos.z() + OVERMAP_DEPTH];
+        if( !level ) {
+            level = &map.get_cache_ref( pos.z() );
+        }
+        return level->transparent_cache_wo_fields[pos.x()][pos.y()];
+    };
+    const auto spans_down = []( const ter_t &terrain ) {
+        return terrain.has_flag( ter_furn_flag::TFLAG_NO_FLOOR ) ||
+               terrain.has_flag( ter_furn_flag::TFLAG_GOES_DOWN );
+    };
     ff::flood_fill_visit_10_connected( origin.pos_bub(),
-    [&map]( const tripoint_bub_ms & loc, int direction ) {
+    [&]( const tripoint_bub_ms & loc, int direction ) {
+        // The span walker checks ordinary bubble bounds before calling us.
+        // Also exclude tiles outside smaller maps used by native logic.
+        if( loc.x() >= width || loc.y() >= height ) {
+            return false;
+        }
         if( direction == 0 ) {
-            return map.inbounds( loc ) && ( map.is_transparent_wo_fields( loc ) ||
-                                            map.passable( loc ) );
+            return transparent( loc ) || map.passable( loc );
         }
-        if( direction == 1 ) {
-            const maptile &up = map.maptile_at( loc );
-            const ter_t &up_ter = up.get_ter_t();
-            if( up_ter.id.is_null() ) {
-                return false;
-            }
-            if( ( ( up_ter.movecost != 0 && up.get_furn_t().movecost >= 0 ) ||
-                  map.is_transparent_wo_fields( loc ) ) &&
-                ( up_ter.has_flag( ter_furn_flag::TFLAG_NO_FLOOR ) ||
-                  up_ter.has_flag( ter_furn_flag::TFLAG_GOES_DOWN ) ) ) {
-                return true;
+        const int upper_z = loc.z() + ( direction == -1 );
+        if( upper_z > OVERMAP_HEIGHT ) {
+            return false;
+        }
+        const int chunk_index = ( loc.y() / SEEY ) * MAPSIZE + loc.x() / SEEX;
+        vertical_submap &entry = vertical[upper_z + OVERMAP_DEPTH][chunk_index];
+        if( !entry.tiles ) {
+            const tripoint_bub_ms upper_pos( loc.xy(), upper_z );
+            const const_maptile tile = std::as_const( map ).maptile_at( upper_pos );
+            entry.tiles = tile.wrapped_submap();
+            if( entry.tiles->is_uniform() ) {
+                entry.uniform_terrain = &tile.get_ter_t();
             }
         }
+        const point_sm_ms inside( loc.x() % SEEX, loc.y() % SEEY );
+        const ter_t &terrain = entry.uniform_terrain ? *entry.uniform_terrain :
+                               entry.tiles->get_ter( inside ).obj();
+        if( terrain.id.is_null() || !spans_down( terrain ) ) {
+            return false;
+        }
+        if( transparent( loc ) ) {
+            return true;
+        }
+        if( terrain.movecost == 0 ) {
+            return false;
+        }
+        // Descending checks the upper terrain and the destination furniture.
         if( direction == -1 ) {
-            const maptile &up = map.maptile_at( loc + tripoint::above );
-            const ter_t &up_ter = up.get_ter_t();
-            if( up_ter.id.is_null() ) {
-                return false;
-            }
-            const maptile &down = map.maptile_at( loc );
-            const ter_t &down_ter = up.get_ter_t();
-            if( down_ter.id.is_null() ) {
-                return false;
-            }
-            if( ( ( down_ter.movecost != 0 && down.get_furn_t().movecost >= 0 ) ||
-                  map.is_transparent_wo_fields( loc ) ) &&
-                ( up_ter.has_flag( ter_furn_flag::TFLAG_NO_FLOOR ) ||
-                  up_ter.has_flag( ter_furn_flag::TFLAG_GOES_DOWN ) ) ) {
-                return true;
-            }
+            return map.maptile_at( loc ).get_furn_t().movecost >= 0;
         }
-        return false;
+        return entry.tiles->get_furn( inside )->movecost >= 0;
     },
-    [this, &occupied, &cell_index]( const tripoint_bub_ms & loc ) {
+    [this, &map, &occupied, &cell_index]( const tripoint_bub_ms & loc ) {
         if( !occupied[loc.z() + OVERMAP_DEPTH][cell_index( loc )] ) {
             return;
         }
-        if( Creature *creature = this->creature_at<Creature>( loc, true ) ) {
+        const auto add_creature = [&]( Creature *creature ) {
+            if( !creature ) {
+                return;
+            }
+            const monster *mon = creature->as_monster();
+            const npc *person = creature->as_npc();
+            // Preserve the concrete death flags as well as the base HP check.
+            const bool dead = mon ? mon->is_dead() : person ? person->is_dead() :
+                              creature->is_dead_state();
+            if( dead ) {
+                return;
+            }
             if( shared_ptr_fast<Creature> ptr = g->shared_from( *creature ) ) {
                 const int n = zone_number_ * zone_tick_;
                 creatures_by_zone_and_faction_[n][creature->get_monster_faction()].emplace_back( std::move( ptr ) );
                 creature->set_reachable_zone( n );
             }
+        };
+        if( continuous_projection_ ) {
+            const tripoint_abs_ms abs = map.get_abs( loc );
+            const auto occupants = projected_monsters.equal_range( abs );
+            for( auto it = occupants.first; it != occupants.second; ++it ) {
+                add_creature( it->second.get() );
+            }
+            if( get_avatar().pos_abs() == abs ) {
+                add_creature( &get_avatar() );
+            }
+            for( const shared_ptr_fast<npc> &entry : active_npc ) {
+                if( entry->pos_abs() == abs ) {
+                    add_creature( entry.get() );
+                }
+            }
+        } else {
+            add_creature( this->creature_at<Creature>( loc, true ) );
         }
     } );
     if( zone_number_ == std::numeric_limits<int>::max() ) {

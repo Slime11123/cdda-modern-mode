@@ -41,6 +41,8 @@
 #include "coordinates.h"
 #include "craft_command.h"
 #include "creature.h"
+#include "creature_tracker.h"
+#include "realtime_processor.h"
 #include "damage.h"
 #include "debug.h"
 #include "dialogue.h"
@@ -982,6 +984,8 @@ item item::split( int qty )
         return item();
     }
     item res = *this;
+    // A split creates a second stack. The original keeps its identity.
+    res.realtime_item_id = 0;
     res.charges = qty;
     charges -= qty;
     return res;
@@ -13957,6 +13961,9 @@ bool item::process_corpse( map &here, Character *carrier, const tripoint_bub_ms 
 
 bool item::process_fake_mill( map &here, Character * /*carrier*/, const tripoint_bub_ms &pos )
 {
+    if( get_creature_tracker().continuous_projection() ) {
+        return realtime::process_timer( here, pos, *this );
+    }
     const furn_id &f = here.furn( pos );
     if( f != furn_f_wind_mill_active &&
         f != furn_f_water_mill_active ) {
@@ -13973,6 +13980,9 @@ bool item::process_fake_mill( map &here, Character * /*carrier*/, const tripoint
 
 bool item::process_fake_smoke( map &here, Character * /*carrier*/, const tripoint_bub_ms &pos )
 {
+    if( get_creature_tracker().continuous_projection() ) {
+        return realtime::process_timer( here, pos, *this );
+    }
     const furn_id &f = here.furn( pos );
     if( f != furn_f_smoking_rack_active &&
         f != furn_f_metal_smoking_rack_active ) {
@@ -14277,6 +14287,7 @@ ret_val<void> item::link_to( vehicle &veh, const point_rel_ms &mount, link_state
 
         link().source = bio_link ? link_state::bio_cable : link_state::no_link;
         link().target = link_type;
+        link().realtime_chassis = link().realtime_socket = 0;
         link().t_veh = veh.get_safe_reference();
         link().t_abs_pos = link().t_veh->pos_abs();
         link().t_mount = mount;
@@ -14450,6 +14461,16 @@ bool item::process_link( map &here, Character *carrier, const tripoint_bub_ms &p
     const bool is_cable_item = has_flag( flag_CABLE_SPOOL );
 
     // Handle links to items in the inventory.
+    if( link().realtime_supply ) {
+        const bool solar = link().source == link_state::solarpack;
+        if( !carrier || !carrier->cache_has_item_with( solar ? flag_SOLARPACK_ON : flag_IS_UPS,
+        [&]( const item &it ) {
+            return it.realtime_item_id == link().realtime_supply && !it.is_broken() &&
+                   it.get_var( "cable" ) == "plugged_in" && ( !solar || carrier->is_worn( it ) );
+        } ) ) {
+            return reset_link( true, carrier, -2, true, pos );
+        }
+    }
     if( link().source == link_state::solarpack ) {
         if( carrier == nullptr || !carrier->worn_with_flag( flag_SOLARPACK_ON ) ) {
             add_msg_if_player_sees( pos, m_bad, _( "The %s has come loose from the solar pack." ),
@@ -14567,7 +14588,9 @@ bool item::process_link( map &here, Character *carrier, const tripoint_bub_ms &p
     } else if( link().target == link_state::vehicle_tow || link().source == link_state::vehicle_tow ) {
         link_vp_index = t_veh->part_at( t_veh->coord_translate( link().t_mount ) );
     }
-    if( link_vp_index == -1 ) {
+    if( link_vp_index == -1 ||
+        ( link().realtime_chassis && ( t_veh->realtime_entity_id != link().realtime_chassis ||
+                                       t_veh->part( link_vp_index ).realtime_part_id != link().realtime_socket ) ) ) {
         // The part with cable ports was lost, so disconnect the cable.
         return reset_link( true, carrier, -2, true, pos );
     }
@@ -14731,6 +14754,16 @@ bool item::reset_link( bool unspool_if_too_long, Character *p, int vpart_index,
         return false;
     }
 
+    if( link().realtime_supply && p ) {
+        for( item *supply : p->cache_get_items_with( link().source == link_state::solarpack ?
+                flag_SOLARPACK_ON : flag_IS_UPS ) ) {
+            if( supply->realtime_item_id == link().realtime_supply ) {
+                supply->erase_var( "cable" );
+                break;
+            }
+        }
+        link().realtime_supply = 0;
+    }
     if( vpart_index != -2 && link().t_veh ) {
         if( vpart_index == -1 ) {
             vehicle *t_veh = link().t_veh.get();
@@ -14753,7 +14786,9 @@ bool item::reset_link( bool unspool_if_too_long, Character *p, int vpart_index,
                 vpart_index = t_veh->part_at( t_veh->coord_translate( link().t_mount ) );
             }
         }
-        if( vpart_index != -1 ) {
+        if( vpart_index != -1 && ( !link().realtime_chassis ||
+            ( link().t_veh->realtime_entity_id == link().realtime_chassis &&
+              link().t_veh->part( vpart_index ).realtime_part_id == link().realtime_socket ) ) ) {
             link().t_veh->part( vpart_index ).remove_flag( vp_flag::linked_flag );
         }
     }

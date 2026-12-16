@@ -18,6 +18,7 @@
 #include "cata_utility.h"
 #include "character.h"
 #include "colony.h"
+#include "creature_tracker.h"
 #include "cuboid_rectangle.h"
 #include "debug.h"
 #include "field.h"
@@ -28,12 +29,14 @@
 #include "level_cache.h"
 #include "line.h"
 #include "map.h"
+#include "realtime_regions.h"
 #include "map_iterator.h"
 #include "mapdata.h"
 #include "math_defines.h"
 #include "monster.h"
 #include "mtype.h"
 #include "npc.h"
+#include "planar_visibility.h"
 #include "point.h"
 #include "string_formatter.h"
 #include "submap.h"
@@ -132,7 +135,7 @@ bool map::build_transparency_cache( const int zlev )
     // Traverse the submaps in order
     for( int smx = 0; smx < my_MAPSIZE; ++smx ) {
         for( int smy = 0; smy < my_MAPSIZE; ++smy ) {
-            const submap *cur_submap = get_submap_at_grid( tripoint_rel_sm{smx, smy, zlev} );
+            const submap *cur_submap = light_submap( tripoint_rel_sm{smx, smy, zlev} );
             if( cur_submap == nullptr ) {
                 debugmsg( "Tried to build transparency cache at (%d,%d,%d) but the submap is not loaded", smx, smy,
                           zlev );
@@ -214,10 +217,19 @@ bool map::build_vision_transparency_cache( int zlev )
 {
     level_cache &map_cache = get_cache( zlev );
 
-    // We copy the transparency_cache so we need to recalc if it's dirty
-    if( map_cache.transparency_cache_dirty.none() /*&& map_cache.vision_transparency_cache_dirty.none()*/ ) {
+    // Continuous movement bypasses avatar_action::move. Refresh the adjacent
+    // crouching mask when the eye enters another cell, without recomputing
+    // physical transparency for all terrain and fields on the level.
+    const bool live = g && get_creature_tracker().continuous_projection() && this == &get_map();
+    std::optional<point_bub_ms> eye_tile;
+    if( live && get_avatar().posz() == zlev ) {
+        eye_tile = get_avatar().pos_bub( *this ).xy();
+    }
+    const bool moved_eye = eye_tile != map_cache.realtime_vision_origin;
+    if( !moved_eye && map_cache.transparency_cache_dirty.none() ) {
         return false;
     }
+    map_cache.realtime_vision_origin = eye_tile;
 
     const cata::mdarray<float, point_bub_ms> &transparency_cache = map_cache.transparency_cache;
     cata::mdarray<float, point_bub_ms> &vision_transparency_cache = map_cache.vision_transparency_cache;
@@ -229,7 +241,7 @@ bool map::build_vision_transparency_cache( int zlev )
     const tripoint_bub_ms p = player_character.pos_bub();
     const bool is_player_z = p.z() == zlev;
 
-    bool dirty = false;
+    bool dirty = moved_eye;
 
     if( is_player_z ) {
         // This segment handles vision when the player is crouching or prone. It only checks adjacent tiles.
@@ -264,13 +276,19 @@ bool map::build_vision_transparency_cache( int zlev )
                           zlev );
                 continue;
             }
-            if( !map_cache.transparency_cache_dirty[smx * MAPSIZE + smy] ) {
+            // memcpy above also reset the mask in unchanged submaps.
+            // Revisit just those known to contain translucent terrain.
+            const int index = smx * MAPSIZE + smy;
+            if( !map_cache.transparency_cache_dirty[index] &&
+                !( live && map_cache.translucent_submaps[index] ) ) {
                 continue;
             }
+            map_cache.translucent_submaps.reset( index );
             for( int smi = 0; smi < SEEX; smi++ ) {
                 for( int smj = 0; smj < SEEY; smj++ ) {
                     if( cur_submap->get_ter( point_sm_ms{smi, smj} ).obj().has_flag(
                             ter_furn_flag::TFLAG_TRANSLUCENT ) ) {
+                        map_cache.translucent_submaps.set( index );
                         const int i = smi + ( smx * SEEX );
                         const int j = smj + ( smy * SEEY );
                         dirty |= vision_transparency_cache[i][j] != LIGHT_TRANSPARENCY_SOLID;
@@ -304,7 +322,8 @@ void map::apply_character_light( Character &p )
         apply_light_source( p.pos_bub(), held_luminance );
     }
 
-    if( held_luminance >= 4 && held_luminance > ambient_light_at( p.pos_bub() ) - 0.5f ) {
+    if( held_luminance >= 4 && !realtime::is_guest_region( *this ) &&
+        held_luminance > ambient_light_at( p.pos_bub() ) - 0.5f ) {
         p.add_effect( effect_haslight, 1_turns );
     }
 }
@@ -315,7 +334,7 @@ void map::apply_character_light( Character &p )
 // Once this is complete, additional operations add more dynamic lighting.
 void map::build_sunlight_cache( int pzlev )
 {
-    const int zlev_min = -OVERMAP_DEPTH;
+    const int zlev_min = realtime::is_guest_region( *this ) ? pzlev : -OVERMAP_DEPTH;
     // Start at the topmost populated zlevel to avoid unnecessary raycasting
     // Plus one zlevel to prevent clipping inside structures
     const int zlev_max = clamp( calc_max_populated_zlev() + 1, std::min( pzlev + 1, OVERMAP_HEIGHT ),
@@ -453,7 +472,8 @@ void map::generate_lightmap( const int zlev )
     auto &sm = map_cache.sm;
     auto &outside_cache = map_cache.outside_cache;
     auto &prev_floor_cache = get_cache( clamp( zlev + 1, -OVERMAP_DEPTH, OVERMAP_DEPTH ) ).floor_cache;
-    bool top_floor = zlev == OVERMAP_DEPTH;
+    const bool remote = realtime::is_guest_region( *this );
+    const bool top_floor = zlev == OVERMAP_HEIGHT;
     lm.fill( four_quadrants{} );
     sm.fill( 0 );
 
@@ -484,9 +504,17 @@ void map::generate_lightmap( const int zlev )
 
     build_sunlight_cache( zlev );
 
-    apply_character_light( get_player_character() );
+    const auto character_light = [&]( Character &who ) {
+        if( ( !remote || who.posz() == zlev ) && inbounds( who.pos_bub( *this ) ) ) {
+            apply_character_light( who );
+        }
+    };
+    character_light( get_player_character() );
+    for( const auto &entry : realtime::online_guests() ) {
+        character_light( *entry.second );
+    }
     for( npc &guy : g->all_npcs() ) {
-        apply_character_light( guy );
+        character_light( guy );
     }
 
     std::vector<std::pair<tripoint_bub_ms, float>> lm_override;
@@ -559,7 +587,7 @@ void map::generate_lightmap( const int zlev )
             continue;
         }
         const tripoint_bub_ms mp = critter.pos_bub();
-        if( inbounds( mp ) ) {
+        if( ( !remote || mp.z() == zlev ) && inbounds( mp ) ) {
             if( critter.has_effect( effect_onfire ) ) {
                 apply_light_source( mp, 8 );
             }
@@ -580,6 +608,10 @@ void map::generate_lightmap( const int zlev )
         vehicle *v = vv.v;
 
         auto lights = v->lights();
+        if( !lights.empty() && ( remote || !realtime::online_guests().empty() ) &&
+            v->is_appliance() && v->connected_battery_power_level( *this ).first <= 0 ) {
+            lights.clear();
+        }
 
         float veh_luminance = 0.0f;
         float iteration = 1.0f;
@@ -728,14 +760,83 @@ float map::light_transparency( const tripoint_bub_ms &p ) const
 
 // End of tile light/transparency
 
-map::apparent_light_info map::apparent_light_helper( const level_cache &map_cache,
-        const tripoint_bub_ms &p )
+static double player_vision_distance( const avatar &you, const tripoint_bub_ms &origin,
+                                      const tripoint_bub_ms &target )
 {
-    avatar const &u = get_avatar();
-    const int dist = rl_dist( u.pos_bub(), p );
-    const float abs_vis =
-        std::max( map_cache.seen_cache[p.x()][p.y()], map_cache.camera_cache[p.x()][p.y()] );
-    const float vis = dist > u.unimpaired_range() ? map_cache.camera_cache[p.x()][p.y()] : abs_vis;
+    if( origin == target ) {
+        return 0.0;
+    }
+    if( origin.z() != target.z() || !get_creature_tracker().continuous_projection() ) {
+        return rl_dist( origin, target );
+    }
+    const auto &offset = you.realtime_tile_position();
+    const double dx = target.x() - origin.x() + 0.5 - offset[0];
+    const double dy = target.y() - origin.y() + 0.5 - offset[1];
+    return std::sqrt( dx * dx + dy * dy );
+}
+
+static float realtime_direct_visibility( const level_cache &cache, double x0, double y0,
+        int x, int y, double distance )
+{
+    const double depth = planar_visibility::optical_depth( x0, y0, x + 0.5, y + 0.5,
+                         distance, LIGHT_TRANSPARENCY_OPEN_AIR, [&]( int i, int j ) {
+        return cache.vision_transparency_cache[i][j];
+    } );
+    return std::isfinite( depth ) ? static_cast<float>( std::exp( -depth ) ) : LIGHT_TRANSPARENCY_SOLID;
+}
+
+void map::refresh_realtime_sight( const tripoint_bub_ms &origin, const avatar &viewer )
+{
+    auto &cache = get_cache( origin.z() );
+    const auto &eye = viewer.realtime_tile_position();
+    const double x0 = origin.x() + eye[0];
+    const double y0 = origin.y() + eye[1];
+    const int radius = MAX_VIEW_DISTANCE;
+    const int end_x = std::min( my_MAPSIZE * SEEX, origin.x() + radius + 1 );
+    const int end_y = std::min( my_MAPSIZE * SEEY, origin.y() + radius + 1 );
+    // An eye shift within the tile cannot affect cells outside this square.
+    // Camera, mirror and other-storey casts retain their own origins.
+    for( int x = std::max( 0, origin.x() - radius ); x < end_x; ++x ) {
+        const double dx = x + 0.5 - x0;
+        for( int y = std::max( 0, origin.y() - radius ); y < end_y; ++y ) {
+            const double dy = y + 0.5 - y0;
+            const double squared = dx * dx + dy * dy;
+            float &seen = cache.seen_cache[x][y];
+            if( squared > radius * radius ) {
+                seen = LIGHT_TRANSPARENCY_SOLID;
+                continue;
+            }
+            seen = realtime_direct_visibility( cache, x0, y0, x, y, std::sqrt( squared ) );
+        }
+    }
+    cache.seen_cache[origin.x()][origin.y()] = VISIBILITY_FULL;
+    cache.realtime_eye = eye;
+    invalidate_visibility_cache();
+}
+
+static map::apparent_light_info evaluate_apparent_light( const level_cache &map_cache,
+        const tripoint_bub_ms &p, const avatar &u, const tripoint_bub_ms &origin,
+        double dist, int sight_range )
+{
+    const auto &offset = u.realtime_tile_position();
+    if( u.outside_realtime_view( p.x() - origin.x() + 0.5 - offset[0],
+                                 p.y() - origin.y() + 0.5 - offset[1] ) &&
+        map_cache.camera_cache[p.x()][p.y()] <= LIGHT_TRANSPARENCY_SOLID + 0.1 ) {
+        return { true, true, 0.0 };
+    }
+    float seen = map_cache.seen_cache[p.x()][p.y()];
+    if( map_cache.realtime_eye && *map_cache.realtime_eye != offset && origin.z() == p.z() &&
+        map_cache.realtime_vision_origin == origin.xy() && get_creature_tracker().continuous_projection() &&
+        !get_map().veh_at( origin ) ) {
+        // An action may query sight before the next redraw. A small eye shift
+        // can reveal or hide a corner, even if the distance hardly changes.
+        seen = dist > MAX_VIEW_DISTANCE ? LIGHT_TRANSPARENCY_SOLID :
+               realtime_direct_visibility( map_cache, origin.x() + offset[0], origin.y() + offset[1],
+                                           p.x(), p.y(), dist );
+    }
+    const float camera = map_cache.camera_cache[p.x()][p.y()];
+    const float abs_vis = std::max( seen, camera );
+    const float vis = dist > sight_range ? camera : abs_vis;
     const bool obstructed = vis <= LIGHT_TRANSPARENCY_SOLID + 0.1;
     const bool abs_obstructed = abs_vis <= LIGHT_TRANSPARENCY_SOLID + 0.1;
 
@@ -784,7 +885,7 @@ map::apparent_light_info map::apparent_light_helper( const level_cache &map_cach
             if( is_opaque( neighbour ) ) {
                 continue;
             }
-            if( ( rl_dist( u.pos_bub().xy(), neighbour ) > u.unimpaired_range() &&
+            if( ( rl_dist( origin.xy(), neighbour ) > sight_range &&
                   map_cache.camera_cache[neighbour.x()][neighbour.y()] == 0 ) ||
                 ( map_cache.seen_cache[neighbour.x()][neighbour.y()] == 0 &&
                   map_cache.camera_cache[neighbour.x()][neighbour.y()] == 0 ) ) {
@@ -802,6 +903,15 @@ map::apparent_light_info map::apparent_light_helper( const level_cache &map_cach
         apparent_light = vis * map_cache.lm[p.x()][p.y()].max();
     }
     return { obstructed, abs_obstructed, apparent_light };
+}
+
+map::apparent_light_info map::apparent_light_helper( const level_cache &map_cache,
+        const tripoint_bub_ms &p )
+{
+    const avatar &viewer = get_avatar();
+    const auto origin = viewer.pos_bub();
+    return evaluate_apparent_light( map_cache, p, viewer, origin,
+                                    player_vision_distance( viewer, origin, p ), viewer.unimpaired_range() );
 }
 
 lit_level map::apparent_light_at( const tripoint_bub_ms &p,
@@ -826,22 +936,34 @@ lit_level map::apparent_light_at( const tripoint_bub_ms &p,
 lit_level map::apparent_light_at_raw( const tripoint_bub_ms &p,
                                       const visibility_variables &cache ) const
 {
-    Character &player_character = get_player_character();
-    const int dist = rl_dist( player_character.pos_bub(), p );
+    const avatar &viewer = get_avatar();
+    const tripoint_bub_ms origin = viewer.pos_bub();
 
     // Clairvoyance overrides everything.
-    if( cache.u_clairvoyance > 0 && dist <= cache.u_clairvoyance ) {
+    if( cache.u_clairvoyance > 0 && rl_dist( origin, p ) <= cache.u_clairvoyance ) {
         return lit_level::BRIGHT;
     }
     if( cache.clairvoyance_field && field_at( p ).find_field( *cache.clairvoyance_field ) ) {
         return lit_level::BRIGHT;
     }
     const level_cache &map_cache = get_cache_ref( p.z() );
-    const apparent_light_info a = apparent_light_helper( map_cache, p );
+    // A fresh zero ray cannot contribute light. A displaced eye may have
+    // just cleared a corner, so leave stale cells to the direct ray fallback.
+    const float camera = map_cache.camera_cache[p.x()][p.y()];
+    if( camera == 0.0f && map_cache.seen_cache[p.x()][p.y()] == 0.0f &&
+        map_cache.realtime_eye && *map_cache.realtime_eye == viewer.realtime_tile_position() &&
+        origin.z() == p.z() && map_cache.realtime_vision_origin == origin.xy() &&
+        get_creature_tracker().continuous_projection() ) {
+        return lit_level::BLANK;
+    }
+    const double distance = player_vision_distance( viewer, origin, p );
+    const int sight_range = viewer.unimpaired_range();
+    const apparent_light_info a = evaluate_apparent_light( map_cache, p, viewer, origin, distance,
+                                  sight_range );
 
     // Unimpaired range is an override to strictly limit vision range based on various conditions,
     // but the player can still see light sources
-    if( dist > player_character.unimpaired_range() && map_cache.camera_cache[p.x()][p.y()] == 0.0 ) {
+    if( camera == 0.0f && distance > sight_range ) {
         if( !a.abs_obstructed && map_cache.sm[p.x()][p.y()] > 0.0 ) {
             return lit_level::BRIGHT_ONLY;
         }
@@ -880,9 +1002,13 @@ bool map::pl_sees( const tripoint_bub_ms &t, const int max_range ) const
 
     const level_cache &map_cache = get_cache_ref( t.z() );
     Character &player_character = get_player_character();
-    if( max_range >= 0 && square_dist( get_abs( t ), player_character.pos_abs() ) > max_range &&
-        map_cache.camera_cache[t.x()][t.y()] == 0 ) {
-        return false;    // Out of range!
+    if( max_range >= 0 && map_cache.camera_cache[t.x()][t.y()] == 0 ) {
+        const double distance = get_creature_tracker().continuous_projection() && t.z() == player_character.posz() ?
+                                player_vision_distance( get_avatar(), player_character.pos_bub( *this ), t ) :
+                                square_dist( get_abs( t ), player_character.pos_abs() );
+        if( distance > max_range ) {
+            return false;
+        }
     }
 
     const apparent_light_info a = apparent_light_helper( map_cache, t );
@@ -1089,6 +1215,9 @@ void map::build_seen_cache( const tripoint_bub_ms &origin, const int target_z, i
         seen_caches[z + OVERMAP_DEPTH] = camera ? &cur_cache.camera_cache : &cur_cache.seen_cache;
         floor_caches[z + OVERMAP_DEPTH] = &cur_cache.floor_cache;
         if( !cumulative ) {
+            if( !camera ) {
+                cur_cache.realtime_eye.reset();
+            }
             std::uninitialized_fill_n(
                 &( *seen_caches[z + OVERMAP_DEPTH] )[0][0], map_dimensions, light_transparency_solid );
         }
@@ -1105,6 +1234,10 @@ void map::build_seen_cache( const tripoint_bub_ms &origin, const int target_z, i
         seen_caches, transparency_caches, floor_caches, origin, penalty, 1.0,
         directions_to_cast );
     seen_cache_process_ledges( seen_caches, floor_caches, std::nullopt );
+    if( !camera && !cumulative && penalty == 0 && this == &get_map() &&
+        get_creature_tracker().continuous_projection() && origin == get_avatar().pos_bub( *this ) ) {
+        refresh_realtime_sight( origin, get_avatar() );
+    }
 
     const optional_vpart_position vp = veh_at( origin );
     if( !vp ) {

@@ -259,17 +259,21 @@ struct availability {
                 }
             }
         }
-        bool confirm( int batch_size ) const {
+        bool confirm( int batch_size, bool interactive = true ) const {
             if( !can_craft || !crafter_has_primary_skill ) {
-                popup( _( "Crafter can't craft that!" ) );
+                if( interactive ) {
+                    popup( _( "Crafter can't craft that!" ) );
+                }
                 return false;
             }
-            if( inv_override == nullptr &&
+            if( interactive && inv_override == nullptr &&
                 !crafter.check_eligible_containers_for_crafting( *rec, batch_size ) ) {
                 return false;
             }
             if( crafter.lighting_craft_speed_multiplier( *rec ) <= 0.0f ) {
-                popup( _( "Crafter can't see!" ) );
+                if( interactive ) {
+                    popup( _( "Crafter can't see!" ) );
+                }
                 return false;
             }
             return true;
@@ -375,9 +379,10 @@ struct availability {
 };
 } // namespace
 
-bool confirm_crafting_recipe( Character &crafter, const recipe &rec, int batch_size )
+bool confirm_crafting_recipe( Character &crafter, const recipe &rec, int batch_size,
+                              bool interactive )
 {
-    return availability( crafter, &rec, batch_size ).confirm( batch_size );
+    return availability( crafter, &rec, batch_size ).confirm( batch_size, interactive );
 }
 
 static std::string craft_success_chance_string( const recipe &recp, const Character &guy )

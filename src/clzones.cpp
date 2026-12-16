@@ -989,7 +989,7 @@ std::unordered_set<tripoint_bub_ms> zone_manager::get_point_set_loot( const trip
 {
     std::unordered_set<tripoint_bub_ms> res;
     map &here = get_map();
-    for( const std::pair<std::string, std::unordered_set<tripoint_abs_ms>> cache : area_cache ) {
+    for( const auto &cache : area_cache ) {
         zone_type_id type = zone_data::unhash_type( cache.first );
         faction_id z_fac = zone_data::unhash_fac( cache.first );
         if( fac == z_fac && type.str().substr( 0, 4 ) == "LOOT" ) {
@@ -1000,7 +1000,7 @@ std::unordered_set<tripoint_bub_ms> zone_manager::get_point_set_loot( const trip
             }
         }
     }
-    for( const std::pair<std::string, std::unordered_set<tripoint_abs_ms>> cache : vzone_cache ) {
+    for( const auto &cache : vzone_cache ) {
         zone_type_id type = zone_data::unhash_type( cache.first );
         faction_id z_fac = zone_data::unhash_fac( cache.first );
         if( fac == z_fac && type.str().substr( 0, 4 ) == "LOOT" ) {
@@ -1013,7 +1013,7 @@ std::unordered_set<tripoint_bub_ms> zone_manager::get_point_set_loot( const trip
     }
 
     if( npc_search ) {
-        for( const std::pair<std::string, std::unordered_set<tripoint_abs_ms>> cache : vzone_cache ) {
+        for( const auto &cache : vzone_cache ) {
             zone_type_id type = zone_data::unhash_type( cache.first );
             if( type == zone_type_NO_NPC_PICKUP ) {
                 for( tripoint_abs_ms point : cache.second ) {
@@ -1041,9 +1041,13 @@ std::unordered_set<tripoint_abs_ms> zone_manager::get_vzone_set( const zone_type
 bool zone_manager::has( const zone_type_id &type, const tripoint_abs_ms &where,
                         const faction_id &fac ) const
 {
-    const auto &point_set = get_point_set( type, fac );
-    const auto &vzone_set = get_vzone_set( type, fac );
-    return point_set.find( where ) != point_set.end() || vzone_set.find( where ) != vzone_set.end();
+    const auto key = zone_data::make_type_hash( type, fac );
+    const auto ground = area_cache.find( key );
+    if( ground != area_cache.end() && ground->second.count( where ) ) {
+        return true;
+    }
+    const auto on_vehicle = vzone_cache.find( key );
+    return on_vehicle != vzone_cache.end() && on_vehicle->second.count( where );
 }
 
 bool zone_manager::has_near( const zone_type_id &type, const tripoint_abs_ms &where, int range,
@@ -1139,33 +1143,50 @@ std::vector<zone_data const *> zone_manager::get_zones_at( const tripoint_abs_ms
     return ret;
 }
 
+static bool matches_loot_filter( const zone_data &zone, const item &it )
+{
+    const auto &options = dynamic_cast<const loot_options &>( zone.get_options() );
+    const auto &mark = options.get_mark();
+    const item *content = it.this_or_single_content();
+    if( zone.get_type() == zone_type_LOOT_CUSTOM ) {
+        const auto filter = item_filter_from_string( mark );
+        return filter( *content ) || ( content != &it && filter( it ) );
+    }
+    const item_group_id group( mark );
+    return item_group::group_contains_item( group, content->typeId() ) ||
+           ( content != &it && item_group::group_contains_item( group, it.typeId() ) );
+}
+
 bool zone_manager::custom_loot_has( const tripoint_abs_ms &where, const item *it,
                                     const zone_type_id &ztype, const faction_id &fac ) const
 {
-    std::vector<zone_data const *> const zones = get_zones_at( where, ztype, fac );
-    if( zones.empty() || !it ) {
+    if( !it || ( ztype != zone_type_LOOT_CUSTOM && ztype != zone_type_LOOT_ITEM_GROUP ) ) {
         return false;
     }
-    item const *const check_it = it->this_or_single_content();
-    for( zone_data const *zone : zones ) {
-        loot_options const &options = dynamic_cast<const loot_options &>( zone->get_options() );
-        std::string const filter_string = options.get_mark();
-        bool has = false;
-        if( ztype == zone_type_LOOT_CUSTOM ) {
-            auto const z = item_filter_from_string( filter_string );
-            has = z( *check_it ) || ( check_it != it && z( *it ) );
-        } else if( ztype == zone_type_LOOT_ITEM_GROUP ) {
-            has = item_group::group_contains_item( item_group_id( filter_string ),
-                                                   check_it->typeId() ) ||
-                  ( check_it != it &&
-                    item_group::group_contains_item( item_group_id( filter_string ),
-                            it->typeId() ) );
-        }
-        if( has ) {
+    for( const auto *zone : get_zones_at( where, ztype, fac ) ) {
+        if( matches_loot_filter( *zone, *it ) ) {
             return true;
         }
     }
+    return false;
+}
 
+bool zone_manager::loot_zone_accepts( const tripoint_abs_ms &where, const zone_type_id &type,
+                                      const faction_id &fac, std::optional<bool> personal, const item *it ) const
+{
+    if( type.is_empty() || !has( type, where, fac ) ) {
+        return false;
+    }
+    const bool filter = type == zone_type_LOOT_CUSTOM || type == zone_type_LOOT_ITEM_GROUP;
+    if( !personal && !filter ) {
+        return true;
+    }
+    for( const auto *zone : get_zones_at( where, type, fac ) ) {
+        if( zone->get_enabled() && ( !personal || zone->get_is_personal() == *personal ) &&
+            ( !filter || ( it && matches_loot_filter( *zone, *it ) ) ) ) {
+            return true;
+        }
+    }
     return false;
 }
 
@@ -1240,41 +1261,60 @@ std::optional<tripoint_abs_ms> zone_manager::get_nearest( const zone_type_id &ty
 zone_type_id zone_manager::get_near_zone_type_for_item( const item &it,
         const tripoint_abs_ms &where, int range, const faction_id &fac ) const
 {
+    return get_near_zone_type_for_item( it, where, range, fac, std::nullopt );
+}
+
+zone_type_id zone_manager::get_near_zone_type_for_item( const item &it,
+        const tripoint_abs_ms &where, int range, const faction_id &fac,
+        std::optional<bool> personal ) const
+{
+    // A live sorter must not temporarily disable zones for every other actor.
+    const auto available = [&]( const zone_type_id &type ) {
+        if( !personal ) {
+            return has_near( type, where, range, fac );
+        }
+        for( const auto &site : get_near( type, where, range, &it, fac ) ) {
+            if( loot_zone_accepts( site, type, fac, personal, &it ) ) {
+                return true;
+            }
+        }
+        return false;
+    };
     const item_category &cat = it.get_category_of_contents();
 
-    if( has_near( zone_type_LOOT_CUSTOM, where, range, fac ) ) {
+    if( available( zone_type_LOOT_CUSTOM ) ) {
         if( !get_near( zone_type_LOOT_CUSTOM, where, range, &it, fac ).empty() ) {
             return zone_type_LOOT_CUSTOM;
         }
     }
-    if( has_near( zone_type_LOOT_ITEM_GROUP, where, range, fac ) ) {
+    if( available( zone_type_LOOT_ITEM_GROUP ) ) {
         if( !get_near( zone_type_LOOT_ITEM_GROUP, where, range, &it, fac ).empty() ) {
             return zone_type_LOOT_ITEM_GROUP;
         }
     }
     if( it.has_flag( STATIC( flag_id( "FIREWOOD" ) ) ) ) {
-        if( has_near( zone_type_LOOT_WOOD, where, range, fac ) ) {
+        if( available( zone_type_LOOT_WOOD ) ) {
             return zone_type_LOOT_WOOD;
         }
     }
     if( it.is_corpse() ) {
-        if( has_near( zone_type_LOOT_CORPSE, where, range, fac ) ) {
+        if( available( zone_type_LOOT_CORPSE ) ) {
             return zone_type_LOOT_CORPSE;
         }
     }
     if( it.typeId() == itype_disassembly ) {
-        if( has_near( zone_type_DISASSEMBLE, where, range, fac ) ) {
+        if( available( zone_type_DISASSEMBLE ) ) {
             return zone_type_DISASSEMBLE;
         }
     }
 
     std::optional<zone_type_id> zone_check_first = cat.priority_zone( it );
-    if( zone_check_first && has_near( *zone_check_first, where, range, fac ) ) {
+    if( zone_check_first && available( *zone_check_first ) ) {
         return *zone_check_first;
     }
 
     std::optional<zone_type_id> zone_cat = cat.zone();
-    if( zone_cat && has_near( *zone_cat, where, range, fac ) ) {
+    if( zone_cat && available( *zone_cat ) ) {
         return *cat.zone();
     }
 
@@ -1306,29 +1346,30 @@ zone_type_id zone_manager::get_near_zone_type_for_item( const item &it,
 
         if( it_food != nullptr ) {
             if( it_food->get_comestible()->comesttype == "DRINK" ) {
-                if( perishable && has_near( zone_type_LOOT_PDRINK, where, range, fac ) ) {
+                if( perishable && available( zone_type_LOOT_PDRINK ) ) {
                     if( !get_near( zone_type_LOOT_PDRINK, where, range, &it, fac ).empty() ) {
                         return zone_type_LOOT_PDRINK;
                     }
-                } else if( has_near( zone_type_LOOT_DRINK, where, range, fac ) ) {
+                } else if( available( zone_type_LOOT_DRINK ) ) {
                     if( !get_near( zone_type_LOOT_DRINK, where, range, &it, fac ).empty() ) {
                         return zone_type_LOOT_DRINK;
                     }
                 }
             }
 
-            if( perishable && has_near( zone_type_LOOT_PFOOD, where, range, fac ) ) {
+            if( perishable && available( zone_type_LOOT_PFOOD ) ) {
                 if( !get_near( zone_type_LOOT_PFOOD, where, range, &it, fac ).empty() ) {
                     return zone_type_LOOT_PFOOD;
                 }
             }
         }
-        if( !get_near( zone_type_LOOT_FOOD, where, range, &it, fac ).empty() ) {
+        if( ( !personal || available( zone_type_LOOT_FOOD ) ) &&
+            !get_near( zone_type_LOOT_FOOD, where, range, &it, fac ).empty() ) {
             return zone_type_LOOT_FOOD;
         }
     }
 
-    if( has_near( zone_type_LOOT_DEFAULT, where, range, fac ) ) {
+    if( available( zone_type_LOOT_DEFAULT ) ) {
         if( !get_near( zone_type_LOOT_DEFAULT, where, range, &it, fac ).empty() ) {
             return zone_type_LOOT_DEFAULT;
         }

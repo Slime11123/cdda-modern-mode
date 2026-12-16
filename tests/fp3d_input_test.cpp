@@ -1,8 +1,10 @@
 #include "fp3d_input.h"
+#include "modern_2d_camera.h"
 #if defined(TILES) && defined(ENABLE_FP3D)
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include "cached_options.h"
 #include "cata_catch.h"
 #include "cata_scope_helpers.h"
 #include "fp3d_performance.h"
@@ -12,7 +14,23 @@
 #include "input_enums.h"
 #include "options.h"
 #include "path_info.h"
+#include "realtime_session.h"
 #include "sdl_wrappers.h"
+
+TEST_CASE( "realtime_input_wait_respects_render_and_simulation_deadlines",
+           "[fp3d][frame_pacing][nogame]" )
+{
+    using namespace std::chrono_literals;
+    using fp3d_performance::input_wait_ns;
+    CHECK( input_wait_ns( 0, 40ms, false ) == 0 );
+    CHECK( input_wait_ns( 0, 40ms, true ) == 8'000'000 );
+    CHECK( input_wait_ns( 0, 1ns, true ) == 1 );
+    CHECK( input_wait_ns( 33'333'334, 50ms, false ) == 8'000'000 );
+    CHECK( input_wait_ns( 33'333'334, 10us, false ) == 10'000 );
+    CHECK( input_wait_ns( 500'001, 3ms, false ) == 500'001 );
+    CHECK( input_wait_ns( 2'500'000, 0ns, false ) == 0 );
+    CHECK( input_wait_ns( 2'500'000, -10ms, true ) == 0 );
+}
 
 TEST_CASE( "modern_performance_frame_limits_match_saved_options", "[fp3d][performance_settings]" )
 {
@@ -48,6 +66,9 @@ TEST_CASE( "3D world pacing uses one high-resolution deadline and recovers from 
     frame_deadline loop;
     constexpr std::uint64_t period = 6'250'000;
     REQUIRE( loop.admit( 0, period ) );
+    CHECK( loop.remaining_ns( 0 ) == period );
+    CHECK( loop.remaining_ns( period - 1 ) == 1 );
+    CHECK( loop.remaining_ns( period + 1 ) == 0 );
     CHECK_FALSE( loop.admit( 1, period ) );
     CHECK_FALSE( loop.admit( period - 1, period ) );
     CHECK( loop.admit( period + 100'000, period ) );
@@ -59,7 +80,36 @@ TEST_CASE( "3D world pacing uses one high-resolution deadline and recovers from 
     CHECK( loop.admit( stall + period, period ) );
     CHECK( loop.admit( stall + period + 1, 8'333'334 ) );
     CHECK( loop.admit( stall + period + 2, 0 ) );
+    CHECK( loop.remaining_ns( stall + period + 2 ) == 0 );
     CHECK( loop.admit( stall + period + 3, period ) );
+}
+
+TEST_CASE( "fp3d_idle_snapshot_gate", "[fp3d][performance]" )
+{
+    fp3d_performance::idle_snapshot_gate gate;
+    CHECK( gate.publish( true, 1 ) );
+    CHECK_FALSE( gate.consume_reuse() );
+    CHECK_FALSE( gate.publish( true, 1 ) );
+    CHECK( gate.consume_reuse() );
+    CHECK_FALSE( gate.consume_reuse() );
+    CHECK( gate.publish( true, 1 ) );
+    CHECK_FALSE( gate.consume_reuse() );
+    CHECK( gate.publish( true, 2 ) );
+    CHECK_FALSE( gate.consume_reuse() );
+    CHECK( gate.publish( false, 1 ) );
+    CHECK_FALSE( gate.consume_reuse() );
+    CHECK( gate.publish( true, 1 ) );
+    // A rejected present leaves the full redraw pending.
+    CHECK( gate.publish( true, 1 ) );
+    CHECK_FALSE( gate.consume_reuse() );
+    CHECK_FALSE( gate.publish( true, 1 ) );
+    CHECK( gate.publish( false, 1 ) );
+    CHECK_FALSE( gate.consume_reuse() );
+    CHECK( gate.publish( true, 1 ) );
+    CHECK_FALSE( gate.consume_reuse() );
+    CHECK_FALSE( gate.publish( true, 1 ) );
+    gate = {};
+    CHECK_FALSE( gate.consume_reuse() );
 }
 
 TEST_CASE( "Legacy turn redraws wait for the frame budget and merge into one snapshot",
@@ -99,6 +149,41 @@ TEST_CASE( "mode_settings_shortcuts_accept_classic_and_modern_key_events", "[fp3
     CHECK_FALSE( fp3d_input::is_mode_settings_key( input_event( SDLK_F4, input_event_t::keyboard_code ) ) );
     CHECK_FALSE( fp3d_input::is_mode_settings_key( input_event( '?', input_event_t::keyboard_char ) ) );
     CHECK_FALSE( fp3d_input::is_mode_settings_key( input_event() ) );
+}
+
+TEST_CASE( "realtime_movement_reads_physical_bindings_in_character_input_mode",
+           "[fp3d][input][realtime_input]" )
+{
+    using fp3d_input::mode;
+    restore_on_out_of_scope restore_manager( inp_mngr );
+    restore_on_out_of_scope restore_keycode_mode( keycode_mode );
+    inp_mngr = input_manager();
+    inp_mngr.init();
+    keycode_mode = false;
+    REQUIRE_FALSE( is_keycode_mode_supported() );
+
+    const auto diagonal = []( int key ) { return key == SDLK_W || key == SDLK_D; };
+    const auto walking = fp3d_input::resolve_realtime_movement( mode::modern_2d, 90, diagonal, false,
+                         false );
+    CHECK( walking.x == 1 );
+    CHECK( walking.y == -1 );
+    CHECK( walking.heading_degrees == 0 );
+
+    const auto reverse = []( int key ) { return key == SDLK_S || key == SDLK_A || key == SDLK_SPACE; };
+    const auto running = fp3d_input::resolve_realtime_movement( mode::first_person_3d, 90, reverse,
+                         true, false );
+    CHECK( running.x == -1 );
+    CHECK( running.y == 1 );
+    CHECK( running.heading_degrees == 90 );
+    CHECK( running.stance == realtime::movement_stance::run );
+    CHECK( running.brake );
+
+    const auto north = []( int key ) { return key == SDLK_W; };
+    const auto crouching = fp3d_input::resolve_realtime_movement( mode::modern_2d, 0, north, false,
+                           true );
+    CHECK( crouching.x == 0 );
+    CHECK( crouching.y == -1 );
+    CHECK( crouching.stance == realtime::movement_stance::crouch );
 }
 
 TEST_CASE( "fp3d_three_modes_keep_2d_movement_independent", "[fp3d][input]" )
@@ -152,6 +237,48 @@ TEST_CASE( "fp3d_three_modes_keep_2d_movement_independent", "[fp3d][input]" )
     CHECK( !fp3d_input::resolve( mode::first_person_3d,
                                  input_event( 'w', input_event_t::keyboard_code ), 0 ).empty() );
     CHECK( original.input_to_action( input_event( 'w', input_event_t::keyboard_code ) ) == original_w );
+}
+
+TEST_CASE( "modern 2D zoom moves by fine reversible steps without wrapping",
+           "[fp3d][modern_2d_zoom]" )
+{
+    CHECK( modern_2d_zoom_step( 16, true ) == 18 );
+    CHECK( modern_2d_zoom_step( 16, false ) == 14 );
+    CHECK( modern_2d_zoom_step( 64, true ) > 64 );
+    CHECK( modern_2d_zoom_step( 4, false ) == 4 );
+    CHECK( modern_2d_zoom_step( 192, true ) == 192 );
+    int scale = 4;
+    int changes = 0;
+    for( ; changes < 100 && scale < 192; ++changes ) {
+        const int next = modern_2d_zoom_step( scale, true );
+        REQUIRE( next > scale );
+        CHECK( modern_2d_zoom_step( next, false ) == scale );
+        scale = next;
+    }
+    CHECK( scale == 192 );
+    CHECK( changes >= 30 );
+}
+
+TEST_CASE( "modern_2d_wheel_zooms_only_in_the_modern_profile", "[fp3d][modern_2d_zoom]" )
+{
+    restore_on_out_of_scope restore_manager( inp_mngr );
+    inp_mngr = input_manager();
+    inp_mngr.init();
+    using fp3d_input::mode;
+    const auto gameplay = get_default_mode_input_context();
+    for( const auto &entry : {
+             std::pair{ MouseInput::ScrollWheelUp, ACTION_ZOOM_IN },
+             std::pair{ MouseInput::ScrollWheelDown, ACTION_ZOOM_OUT }
+         } ) {
+        const input_event wheel( entry.first, input_event_t::mouse );
+        const auto action = action_ident( entry.second );
+        CHECK( fp3d_input::resolve( mode::modern_2d, wheel, 0 ) == action );
+        CHECK( fp3d_input::resolve( mode::modern_2d, wheel, 0, true ) == action );
+        CHECK( fp3d_input::resolve( mode::original_2d, wheel, 0 ).empty() );
+        CHECK( fp3d_input::resolve( mode::first_person_3d, wheel, 0 ) != action );
+        CHECK( gameplay.is_registered_action( action ) );
+        CHECK( gameplay.input_to_action( wheel ) != action );
+    }
 }
 
 TEST_CASE( "fp3d_control_profiles_are_independent_and_rebindable", "[fp3d][input]" )
@@ -220,6 +347,12 @@ TEST_CASE( "fp3d_control_profiles_are_independent_and_rebindable", "[fp3d][input
     CHECK( fp3d_input::resolve( fp3d_input::mode::modern_2d,
                                 input_event( 'z', input_event_t::keyboard_code ), 0 ) ==
            action_ident( get_movement_action_from_delta( tripoint_rel_ms::north, iso_rotate::yes ) ) );
+    const auto new_north = []( int key ) { return key == SDLK_Z; };
+    const auto old_north = []( int key ) { return key == SDLK_W; };
+    CHECK( fp3d_input::resolve_realtime_movement( fp3d_input::mode::modern_2d, 0, new_north,
+            false, false ).y == -1 );
+    CHECK( fp3d_input::resolve_realtime_movement( fp3d_input::mode::modern_2d, 0, old_north,
+            false, false ).y == 0 );
     CHECK( fp3d_input::resolve( fp3d_input::mode::first_person_3d, w, 0 ).empty() );
     CHECK( !fp3d_input::resolve( fp3d_input::mode::first_person_3d, r, 0 ).empty() );
     CHECK( original.input_to_action( w ) == original_w );
@@ -238,6 +371,38 @@ TEST_CASE( "fp3d_control_profiles_are_independent_and_rebindable", "[fp3d][input
     CHECK( fp3d_input::resolve( fp3d_input::mode::modern_2d, shift, 0 ).empty() );
     CHECK( fp3d_input::resolve( fp3d_input::mode::first_person_3d, shift, 0 ) ==
            action_ident( ACTION_TOGGLE_RUN ) );
+}
+
+TEST_CASE( "modern_reload_tap_hold_and_cancel", "[fp3d_reload_wheel][input]" )
+{
+    using namespace fp3d_input;
+    const input_event r( 'r', input_event_t::keyboard_code );
+    CHECK( resolve( mode::original_2d, r, 0 ).empty() );
+    gestures classic;
+    CHECK_FALSE( classic.event( r, true, 0, mode::original_2d ) );
+    CHECK( classic.poll( 500 ).empty() );
+    CHECK( get_default_mode_input_context().is_registered_action( "FP3D_RELOAD_LONG" ) );
+    for( const auto profile : { mode::modern_2d, mode::first_person_3d } ) {
+        gestures input;
+        input.set_hold_delay( 300 );
+        REQUIRE( input.event( r, true, 100, profile ) );
+        CHECK( input.poll( 399 ).empty() );
+        REQUIRE( input.event( r, false, 399, profile ) );
+        CHECK( input.poll( 399 ) == action_ident( ACTION_RELOAD_WIELDED ) );
+        REQUIRE( input.event( r, true, 500, profile ) );
+        REQUIRE( input.event( r, true, 720, profile ) );
+        CHECK( input.poll( 800 ) == "FP3D_RELOAD_LONG" );
+        CHECK( input.poll( 1200 ).empty() );
+        REQUIRE( input.event( r, false, 1250, profile ) );
+        CHECK( input.poll( 1250 ).empty() );
+        REQUIRE( input.event( r, true, 1500, profile ) );
+        REQUIRE( input.event( r, false, 1800, profile ) );
+        CHECK( input.poll( 1900 ) == "FP3D_RELOAD_LONG" );
+        REQUIRE( input.event( r, true, 2000, profile ) );
+        input.cancel();
+        CHECK_FALSE( input.event( r, false, 2100, profile ) );
+        CHECK( input.poll( 2400 ).empty() );
+    }
 }
 
 TEST_CASE( "fp3d_gestures_classify_once_and_cancel_without_world_ticks", "[fp3d][input]" )
@@ -281,6 +446,39 @@ TEST_CASE( "fp3d_gestures_classify_once_and_cancel_without_world_ticks", "[fp3d]
                                     input_event( 'w', input_event_t::keyboard_code ), yaw, true ) ==
                action_ident( get_movement_action_from_delta( tripoint_rel_ms::north, iso_rotate::no ) ) );
     }
+}
+
+TEST_CASE( "modern_control_profiles_bind_crouch_and_prone", "[fp3d_posture_keys]" )
+{
+    const input_event c( 'c', input_event_t::keyboard_code );
+    const input_event z( 'z', input_event_t::keyboard_code );
+    for( const auto profile : { fp3d_input::mode::modern_2d, fp3d_input::mode::first_person_3d } ) {
+        CHECK( fp3d_input::resolve( profile, c, 0.f ) == action_ident( ACTION_TOGGLE_CROUCH ) );
+        CHECK( fp3d_input::resolve( profile, z, 0.f ) == action_ident( ACTION_TOGGLE_PRONE ) );
+        fp3d_input::gestures gestures;
+        REQUIRE( gestures.event( z, true, 0, profile ) );
+        CHECK( gestures.poll( 0 ) == action_ident( ACTION_TOGGLE_PRONE ) );
+        CHECK( gestures.event( z, true, 10, profile ) );
+        CHECK( gestures.poll( 10 ).empty() );
+        CHECK( gestures.event( z, false, 20, profile ) );
+        CHECK( gestures.poll( 20 ).empty() );
+    }
+    CHECK( fp3d_input::resolve( fp3d_input::mode::original_2d, c, 0.f ).empty() );
+    CHECK( fp3d_input::resolve( fp3d_input::mode::original_2d, z, 0.f ).empty() );
+}
+
+TEST_CASE( "modern_control_profiles_bind_fire_mode", "[fp3d_fire_mode]" )
+{
+    const input_event b( 'b', input_event_t::keyboard_code );
+    CHECK( fp3d_input::modern_2d_context().input_to_action( b ) == "FP3D_FIRE_MODE" );
+    CHECK( fp3d_input::context().input_to_action( b ) == "FP3D_FIRE_MODE" );
+    for( const auto profile : { fp3d_input::mode::modern_2d, fp3d_input::mode::first_person_3d } ) {
+        CHECK( fp3d_input::resolve( profile, b, 0.f ) == action_ident( ACTION_SELECT_FIRE_MODE ) );
+        input_event ctrl_b = b;
+        ctrl_b.modifiers.insert( keymod_t::ctrl );
+        CHECK( fp3d_input::resolve( profile, ctrl_b, 0.f ) != action_ident( ACTION_SELECT_FIRE_MODE ) );
+    }
+    CHECK( fp3d_input::resolve( fp3d_input::mode::original_2d, b, 0.f ).empty() );
 }
 
 TEST_CASE( "fp3d_hotbar_and_modifier_commands_are_independent", "[fp3d][input]" )

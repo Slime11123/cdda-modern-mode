@@ -12,6 +12,23 @@
 #include "string_formatter.h"
 #include "translations.h"
 
+const char *portable_program( int choice )
+{
+    static constexpr const char *ids[portable_program_count] = {
+        "robot_finds_kitten", "snake_game", "sokoban_game", "minesweeper_game", "lightson_game"
+    };
+    return choice >= 1 && choice <= portable_program_count ? ids[choice - 1] : nullptr;
+}
+
+std::string portable_program_name( int choice )
+{
+    static constexpr const char *names[portable_program_count] = {
+        translate_marker( "robotfindskitten" ), translate_marker( "S N A K E" ),
+        translate_marker( "Sokoban" ), translate_marker( "Minesweeper" ), translate_marker( "Lights on!" )
+    };
+    return portable_program( choice ) ? _( names[choice - 1] ) : std::string();
+}
+
 bool play_videogame( const std::string &function_name,
                      std::map<std::string, std::string> &game_data,
                      int &score )

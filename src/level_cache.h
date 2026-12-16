@@ -4,6 +4,7 @@
 
 #include <array>
 #include <bitset>
+#include <optional>
 #include <set>
 #include <unordered_map>
 #include <utility>
@@ -67,6 +68,10 @@ struct level_cache {
         // stores "visibility" of the tiles to the player
         // values range from 1 (fully visible to player) to 0 (not visible)
         cata::mdarray<float, point_bub_ms> seen_cache;
+        // Fractional origin of the direct same-storey visibility pass.
+        std::optional<std::array<double, 2>> realtime_eye;
+        std::optional<point_bub_ms> realtime_vision_origin;
+        std::bitset<MAPSIZE *MAPSIZE> translucent_submaps;
 
         // same as `seen_cache` (same units) but contains values for cameras and mirrors
         // effective "visibility_cache" is calculated as "max(seen_cache, camera_cache)"

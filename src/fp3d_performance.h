@@ -2,7 +2,9 @@
 #ifndef CATA_SRC_FP3D_PERFORMANCE_H
 #define CATA_SRC_FP3D_PERFORMANCE_H
 
+#include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdint>
 
 namespace fp3d_performance
@@ -28,9 +30,30 @@ inline constexpr std::uint64_t world_frame_period_ns( int cap, std::uint64_t ref
            ( 1'000'000'000'000ull + refresh_millihz - 1 ) / refresh_millihz;
 }
 
+// The display clock may run more slowly than input and the simulation.
+// A zero display wait means the renderer can already accept another frame.
+inline constexpr std::uint64_t input_wait_ns( std::uint64_t display_wait,
+        std::chrono::nanoseconds step_wait, bool minimized )
+{
+    constexpr std::uint64_t maximum = 8'000'000;
+    if( step_wait.count() <= 0 || ( !display_wait && !minimized ) ) {
+        return 0;
+    }
+    return std::min( { maximum, display_wait ? display_wait : maximum,
+                       static_cast<std::uint64_t>( step_wait.count() ) } );
+}
+
+#if defined(TILES) && defined(ENABLE_FP3D)
+void wait_for_realtime_input( std::chrono::nanoseconds step_wait );
+#endif
+
 class frame_deadline
 {
     public:
+        std::uint64_t remaining_ns( std::uint64_t now ) const {
+            return next_ > now ? next_ - now : 0;
+        }
+
         bool admit( std::uint64_t now, std::uint64_t period ) {
             if( !period ) {
                 *this = {};
@@ -65,6 +88,36 @@ inline constexpr bool turn_redraw_due( std::uint64_t now, std::uint64_t last_fra
     const auto minimum = synced && display > configured ? display : configured;
     return !last_frame || now - last_frame >= minimum;
 }
+
+// Only coalesce redundant idle invalidations. A transition into or out of
+// activity always publishes immediately, including a multi-step catch-up.
+class idle_snapshot_gate
+{
+    public:
+        // Input polls may outnumber admitted displays. Keep the decision
+        // until the camera actually draws. Two unpresented ticks need a
+        // fresh scene even if both were idle.
+        bool publish( bool idle, unsigned steps ) {
+            reuse_ = idle && steps == 1 && last_idle_ && !pending_;
+            pending_ = true;
+            last_idle_ = idle && !reuse_;
+            return !reuse_;
+        }
+
+        bool consume_reuse() {
+            const bool reuse = pending_ && reuse_;
+            pending_ = false;
+            return reuse;
+        }
+
+    private:
+        bool pending_ = false;
+        bool reuse_ = false;
+        bool last_idle_ = false;
+};
+
+// Borrowed only during a synchronous local realtime presentation.
+inline thread_local idle_snapshot_gate *camera_gate = nullptr;
 
 class world_redraw_request
 {

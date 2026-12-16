@@ -642,6 +642,10 @@ class zone_manager
             const faction_id &fac = your_fac ) const;
         zone_type_id get_near_zone_type_for_item( const item &it, const tripoint_abs_ms &where,
                 int range = MAX_DISTANCE, const faction_id &fac = your_fac ) const;
+        zone_type_id get_near_zone_type_for_item( const item &it, const tripoint_abs_ms &where,
+                int range, const faction_id &fac, std::optional<bool> personal ) const;
+        bool loot_zone_accepts( const tripoint_abs_ms &where, const zone_type_id &type,
+                                const faction_id &fac, std::optional<bool> personal, const item *it ) const;
         std::vector<zone_data> get_zones( const zone_type_id &type, const tripoint_abs_ms &where,
                                           const faction_id &fac = your_fac ) const;
         const zone_data *get_zone_at( const tripoint_abs_ms &where, bool loot_only = false,

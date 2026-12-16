@@ -7560,13 +7560,20 @@ vehicle *map::add_vehicle( const vproto_id &type, const tripoint_bub_ms &p, cons
     std::tie( quotient, remainder ) = coords::project_remain<coords::sm>( p_ms );
     veh->sm_pos = abs_sub.xy() + rebase_rel( quotient );
     veh->pos = remainder;
-    veh->init_state( *this, veh_fuel, veh_status, force_status );
-    veh->place_spawn_items( *this );
     veh->face.init( dir );
     veh->turn_dir = dir;
     // for backwards compatibility, we always spawn with a pivot point of (0,0) so
     // that the mount at (0,0) is located at the spawn position.
     veh->precalc_mounts( 0, dir, point_rel_ms::zero );
+    // Initial damage can remove parts, and a later collision can destroy terrain
+    // or merge another vehicle. Reject a partial spawn before any of these effects.
+    for( const vpart_reference &vp : veh->get_all_parts() ) {
+        if( !inbounds( veh->bub_part_pos( *this, vp.part() ) ) ) {
+            return nullptr;
+        }
+    }
+    veh->init_state( *this, veh_fuel, veh_status, force_status );
+    veh->place_spawn_items( *this );
 
     std::unique_ptr<vehicle> placed_vehicle_up =
         add_vehicle_to_map( std::move( veh ), merge_wrecks );

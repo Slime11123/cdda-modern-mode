@@ -22,6 +22,51 @@
 
 namespace fp3d_vehicle
 {
+body_grade fit_body_grade( const std::vector<std::array<float, 3>> &supports )
+{
+    if( supports.empty() ) {
+        return {};
+    }
+    double mx = 0, my = 0, mz = 0;
+    for( const auto &p : supports ) {
+        mx += p[0];
+        my += p[1];
+        mz += p[2];
+    }
+    mx /= supports.size();
+    my /= supports.size();
+    mz /= supports.size();
+    double xx = 0, xz = 0, zz = 0, xy = 0, zy = 0;
+    for( const auto &p : supports ) {
+        const double x = p[0] - mx;
+        const double y = p[1] - my;
+        const double z = p[2] - mz;
+        xx += x * x;
+        xz += x * z;
+        zz += z * z;
+        xy += x * y;
+        zy += z * y;
+    }
+    // Fit the road plane. A bicycle only determines the grade along its
+    // wheelbase, so take the minimum-norm slope for collinear supports.
+    const double det = xx * zz - xz * xz;
+    const double trace = xx + zz;
+    double dx = 0, dz = 0;
+    if( det > 1e-8 * trace * trace ) {
+        dx = ( xy * zz - zy * xz ) / det;
+        dz = ( zy * xx - xy * xz ) / det;
+    } else if( trace > 0 ) {
+        dx = xy / trace;
+        dz = zy / trace;
+    }
+    const double cosine = 1.0 / std::sqrt( 1.0 + dx * dx + dz * dz );
+    // Rotation shortens the horizontal projection. The intercept is the
+    // height of the fitted road at the pivot, independent of that shortening.
+    return { static_cast<float>( my - dx * mx - dz * mz ),
+             static_cast<float>( dx * cosine ), static_cast<float>( dz * cosine ),
+             static_cast<float>( cosine ) };
+}
+
 namespace
 {
 
@@ -388,6 +433,9 @@ visual_pose_delta vehicle_visual_pose( const vehicle_view &v,
                                       const fp3d_snapshot::scene_snapshot &scene,
                                       std::uint64_t now, const fp3d_camera::offset *rider_visual )
 {
+    if( v.continuous ) {
+        return { v.root_offset[0], v.root_offset[1], 0.f };
+    }
     if( !now || !v.render_identity ) {
         return {};
     }
@@ -523,28 +571,31 @@ std::optional<vehicle_view> animated_doors( const vehicle_view &v, std::uint64_t
 struct vehicle_transform {
     tripoint_rel_ms offset;
     visual_pose_delta visual;
+    body_grade grade;
     float cosine;
     float sine;
     float scale;
 
     vehicle_transform( const vehicle_view &v, const fp3d_snapshot::scene_snapshot &scene,
                        const shell_profile &profile, visual_pose_delta delta = {} ) :
-        offset( v.origin - scene.origin ), visual( delta ),
+        offset( v.origin - scene.origin ), visual( delta ), grade( v.grade ),
         cosine( std::cos( ( v.angle_degrees + visual.heading ) * pi / 180.f ) ),
         sine( std::sin( ( v.angle_degrees + visual.heading ) * pi / 180.f ) ),
         scale( profile.enclosed ? enclosed_cab_vertical_scale : 1.f ) {}
 
     point3 position( const point3 &p, float vertical_scale ) const {
-        return { offset.x() + visual.x + cosine * p.x - sine * p.z,
-                 offset.z() * fp3d_camera::floor_height + p.y * vertical_scale,
-                 offset.y() + visual.z + sine * p.x + cosine * p.z };
+        const auto q = grade.rotate( cosine * p.x - sine * p.z, p.y * vertical_scale,
+                                     sine * p.x + cosine * p.z );
+        return { offset.x() + visual.x + q[0],
+                 offset.z() * fp3d_camera::floor_height + grade.lift + q[1],
+                 offset.y() + visual.z + q[2] };
     }
     point3 local_eye( fp3d_camera::offset camera ) const {
         const float x = camera.x - offset.x() - visual.x;
         const float z = camera.y - offset.y() - visual.z;
-        return { cosine * x + sine * z,
-                 ( camera.height - offset.z() * fp3d_camera::floor_height ) / scale,
-                 -sine * x + cosine * z };
+        const auto q = grade.rotate( x, camera.height - offset.z() * fp3d_camera::floor_height -
+                                     grade.lift, z, true );
+        return { cosine * q[0] + sine * q[2], q[1] / scale, -sine * q[0] + cosine * q[2] };
     }
 };
 
@@ -570,9 +621,10 @@ struct panel_transform {
         }
         const bool hinged = part.kind == role::door && part.open &&
                             !( tall && ( sliding || part.id == "door_shutter" ) );
-        // The right edge as viewed from outside is the fixed hinge, mirrored on opposite sides.
-        hinge = hinged ? .43f * panel.outward : 0.f;
-        const float angle = hinged ? panel.outward * ( hinge > 0.f ? 1.f : -1.f ) *
+        // Both side doors pivot at the edge toward the front of the vehicle (+X).
+        const float hinge_side = panel.along_x ? 1.f : panel.outward;
+        hinge = hinged ? .43f * hinge_side : 0.f;
+        const float angle = hinged ? panel.outward * hinge_side *
                             77.f * pi / 180.f * fraction : 0.f;
         sine = std::sin( angle );
         cosine = std::cos( angle );
@@ -1489,7 +1541,8 @@ void emit_closed_silhouette( const vehicle_view &v, const shell_profile &profile
                       { x + .495f, door_top, skin_z + outside }, dark );
                 draw_seam( { x - .48f, door_top, skin_z + outside },
                       { x + .48f, door_top, skin_z + outside }, edges );
-                emit_door_handle( box, x + ( side == 0 ? .23f : -.23f ), skin_z,
+                const bool sliding = panel && panel->id == "door_sliding" && shape.rise_at( ix ) > 0.f;
+                emit_door_handle( box, x + ( sliding && side == 0 ? .23f : -.23f ), skin_z,
                                   .036f, side == 0 ? -1.f : 1.f );
             }
         }
@@ -3207,8 +3260,11 @@ bool emit_modular_part( const vehicle_view &v, const part_view &part, const shel
 
 template<typename Box>
 void emit_door( const part_view &part, const color3 &coating, const color3 &metal,
-                float outward, const Box &box, float rise )
+                const panel_pose &panel, const Box &box, float rise )
 {
+    const float outward = panel.outward;
+    const bool sliding = rise > 0.f && part.id == "door_sliding";
+    const float handle_x = -.23f * ( panel.along_x && !sliding ? 1.f : outward );
     if( rise > 0.f && part.open && part.id == "door_shutter" ) {
         const float fraction = part.visual_open_fraction >= 0.f ? part.visual_open_fraction : 1.f;
         const float bottom = .35f + fraction * ( 1.27f + rise - .35f );
@@ -3228,7 +3284,7 @@ void emit_door( const part_view &part, const color3 &coating, const color3 &meta
     } else if( rise > 0.f && !part.glazed_door ) {
         const float top = upright_wall( &part ) ? 1.37f + rise : .95f;
         box( 0, 0, .94f, .082f, .35f, top, coating );
-        emit_door_handle( box, -.23f * outward, 0.f, .05f, outward );
+        emit_door_handle( box, handle_x, 0.f, .05f, outward );
     } else {
         // In CDDA doors typically ALSO have WINDOW. That is an
         // upper transparent opening, not a full-height glass box.
@@ -3236,7 +3292,7 @@ void emit_door( const part_view &part, const color3 &coating, const color3 &meta
         box( 0, 0, .86f, .10f, 1.21f + rise, 1.29f + rise, coating );
         box( -.41f, 0, .07f, .10f, .87f, 1.28f + rise, coating );
         box( .41f, 0, .07f, .10f, .87f, 1.28f + rise, coating );
-        emit_door_handle( box, -.23f * outward, 0.f, .05f, outward );
+        emit_door_handle( box, handle_x, 0.f, .05f, outward );
     }
 }
 
@@ -3385,9 +3441,9 @@ bool in_view( const vehicle_view &v, const fp3d_snapshot::scene_snapshot &scene,
         }
     }
     const float extent = std::sqrt( farthest_mount_squared ) + 1.8f;
-    return view.contains( rel.x() - camera.x,
-                          rel.z() * fp3d_camera::floor_height + .73f - fp3d_camera::eye_height,
-                          rel.y() - camera.y, extent );
+    return view.contains( rel.x() + v.root_offset[0] - camera.x,
+                          rel.z() * fp3d_camera::floor_height + v.grade.lift + .73f - fp3d_camera::eye_height,
+                          rel.y() + v.root_offset[1] - camera.y, extent );
 }
 
 
@@ -3404,9 +3460,9 @@ std::vector<const vehicle_view *> visible_glass_vehicles(
     }
     const auto distance = [&]( const vehicle_view *v ) {
         const auto p = v->origin - scene.origin;
-        const float x = p.x() - camera.x;
-        const float z = p.y() - camera.y;
-        const float y = p.z() * fp3d_camera::floor_height - fp3d_camera::eye_height;
+        const float x = p.x() + v->root_offset[0] - camera.x;
+        const float z = p.y() + v->root_offset[1] - camera.y;
+        const float y = p.z() * fp3d_camera::floor_height + v->grade.lift - fp3d_camera::eye_height;
         return x * x + y * y + z * z;
     };
     std::sort( visible.begin(), visible.end(), [&]( const auto *a, const auto *b ) {
@@ -3434,7 +3490,8 @@ static bool same_vehicle_body( const vehicle_view &a, const vehicle_view &b )
 {
     const auto vehicle_key = []( const vehicle_view &v ) {
         return std::tie( v.origin, v.name, v.angle_degrees, v.pivot_x, v.pivot_y, v.real_parts,
-                         v.velocity_vmi, v.steering_degrees, v.engine_running );
+                         v.velocity_vmi, v.steering_degrees, v.engine_running, v.continuous, v.root_offset,
+                         v.grade.lift, v.grade.sx, v.grade.sz );
     };
     const auto part_key = []( const part_view &p ) {
         return std::tie( p.index, p.mount_x, p.mount_y, p.native_position, p.id, p.variant, p.looks_like,
@@ -3515,10 +3572,10 @@ gpu_vehicle_counts append_gpu_vehicle_geometry( const fp3d_snapshot::scene_snaps
         const auto animated = animated_doors( native, animation_ms );
         const auto &v = animated ? *animated : native;
         animation_state motion;
+        const float target = std::clamp( std::remainder( v.steering_degrees, 360.f ), -30.f, 30.f );
+        motion.steering = target;
         if( animation_ms && v.render_identity ) {
             auto &state = history[v.render_identity];
-            const float target = std::clamp( std::remainder( v.steering_degrees, 360.f ),
-                                            -30.f, 30.f );
             if( state.tick && animation_ms >= state.tick ) {
                 const auto dt = std::min<std::uint64_t>( animation_ms - state.tick, 100 );
                 state.distance += static_cast<double>( dt ) * state.velocity * .0000044704;
@@ -3539,8 +3596,9 @@ gpu_vehicle_counts append_gpu_vehicle_geometry( const fp3d_snapshot::scene_snaps
         constexpr size_t max_cached_bodies = 96;
         const bool can_cache_body = camera_visibility && !animated && v.render_identity &&
                                     !highlighted_cargo && !scene.rider && !rider_visual &&
-                                    !v.velocity_vmi && !v.engine_running && visual.x == 0.f &&
-                                    visual.z == 0.f && visual.heading == 0.f &&
+                                    !v.velocity_vmi && !v.engine_running &&
+                                    ( v.continuous || ( visual.x == 0.f && visual.z == 0.f &&
+                                                        visual.heading == 0.f ) ) &&
                                     v.parts.size() >= 12 && v.parts.size() <= 768 &&
                                     std::none_of( v.parts.begin(), v.parts.end(), []( const auto &part ) {
             return part.enabled || part.visual_open_fraction >= 0.f;
@@ -4250,7 +4308,7 @@ gpu_vehicle_counts append_gpu_vehicle_geometry( const fp3d_snapshot::scene_snaps
                         leaf.glazed_door |= moving_door_glass( profile, shape, part );
                         emit_door( leaf, part_paint( &part, shade_paint( profile.paint, damage ) ),
                                    { .47f * damage, .50f * damage, .53f * damage },
-                                   panel.panel.outward, emit, rise );
+                                   panel.panel, emit, rise );
                     } else if( side_window ) {
                         emit_side_window( { .34f * damage, .45f * damage, .50f * damage }, emit );
                     } else {
@@ -4424,8 +4482,8 @@ gpu_vehicle_counts append_gpu_vehicle_geometry( const fp3d_snapshot::scene_snaps
             const size_t wheel_start = mesh.vertices.size();
             fp3d_geometry::vehicle_wheel( sink, wx, wz, part.broken,
                                           narrow_wheel, uv, wheel_scale, road_detail );
-            if( animation_ms && !part.broken ) {
-                const bool steerable = std::any_of( v.parts.begin(), v.parts.end(),
+            if( !part.broken && ( motion.distance != 0.0 || motion.steering != 0.f ) ) {
+                const bool steerable = motion.steering != 0.f && std::any_of( v.parts.begin(), v.parts.end(),
                 [&]( const part_view &p ) {
                     return p.mount_x == part.mount_x && p.mount_y == part.mount_y && !p.broken &&
                            p.id.find( "wheel_mount" ) == 0 &&
@@ -4489,8 +4547,8 @@ gpu_vehicle_counts append_gpu_vehicle_geometry( const fp3d_snapshot::scene_snaps
             const float sy = ny / scale;
             const float length = std::hypot( nx, sy, nz );
             if( length > 0.f ) {
-                vertex.normal = { ( transform.cosine * nx - transform.sine * nz ) / length, sy / length,
-                                  ( transform.sine * nx + transform.cosine * nz ) / length };
+                vertex.normal = transform.grade.rotate( ( transform.cosine * nx - transform.sine * nz ) / length,
+                                sy / length, ( transform.sine * nx + transform.cosine * nz ) / length );
             }
         }
         if( measure && std::isfinite( bounds.min[0] ) && std::isfinite( bounds.min[1] ) &&

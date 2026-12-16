@@ -128,7 +128,7 @@ class auto_note_settings
 
         void load( bool bCharacter );
 
-        bool save( bool bCharacter );
+        bool save( bool bCharacter, bool pending_character = false );
 
         void clear();
 

@@ -32,6 +32,15 @@ class creature_tracker
          * Dead monsters are ignored and not returned.
          */
         shared_ptr_fast<monster> find( const tripoint_abs_ms &pos ) const;
+        shared_ptr_fast<monster> shared_monster( const monster &critter ) const;
+        bool is_projected_monster_at( const tripoint_abs_ms &pos, const monster *identity ) const;
+        // Reuse caller storage for repeated collision queries. Pointers are
+        // valid only until the next change to the creature lists.
+        void projected_occupants( const tripoint_abs_ms &pos, std::vector<Creature *> &out );
+        void set_continuous_projection( bool enabled );
+        bool continuous_projection() const {
+            return continuous_projection_;
+        }
 
         /**
          * Returns the reachable creature matching the given predicate.
@@ -148,6 +157,11 @@ class creature_tracker
         std::vector<shared_ptr_fast<monster>> monsters_list;
         // NOLINTNEXTLINE(cata-serialize)
         std::unordered_map<tripoint_abs_ms, shared_ptr_fast<monster>> monsters_by_location;
+        // The continuous simulation owns narrow-phase occupancy. This cache projects
+        // every live actor into the existing map for native perception and scripts.
+        bool continuous_projection_ = false;  // NOLINT(cata-serialize)
+        std::unordered_multimap<tripoint_abs_ms, shared_ptr_fast<monster>>
+                projected_monsters;  // NOLINT(cata-serialize)
 
         /**
          * Creatures that get removed via @ref remove are stored here until the end of the turn.

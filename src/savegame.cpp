@@ -1,7 +1,9 @@
 #include "game.h" // IWYU pragma: associated
 
 #include <algorithm>
+#include <cmath>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <sstream>
 #include <string>
@@ -39,9 +41,12 @@
 #include "overmap_types.h"
 #include "path_info.h"
 #include "regional_settings.h"
+#include "realtime_game_save.h"
+#include "realtime_player_simulation.h"
 #include "scent_map.h"
 #include "stats_tracker.h"
 #include "timed_event.h"
+#include "worldfactory.h"
 
 class overmap_connection;
 
@@ -78,6 +83,173 @@ const int savegame_version = 36;
  */
 int savegame_loading_version = savegame_version;
 
+static void write_simulation_clock( JsonOut &out, const realtime::simulation_checkpoint &simulation,
+                                    int day_minutes )
+{
+    out.member( "version", 1 );
+    out.member( "day_minutes", day_minutes );
+    out.member( "tick", simulation.clock.tick.value );
+    out.member( "action_ms", simulation.clock.action_time.count() );
+    out.member( "calendar_ms", simulation.clock.calendar_elapsed.count() );
+    out.member( "calendar_remainder", simulation.calendar_remainder );
+    out.member( "snapshot_version", simulation.version );
+    out.member( "last_entity", simulation.last_entity );
+}
+
+void realtime::save_checkpoint::serialize( JsonOut &out ) const
+{
+    out.start_object();
+    write_simulation_clock( out, simulation, day_minutes );
+    if( last_body_turn ) {
+        out.member( "last_body_turn", *last_body_turn );
+    }
+    out.member( "activity", activity );
+    out.member( "activity_moves_left", activity_moves_left );
+    out.member( "activity_move_credit", activity_move_credit );
+    out.member( "craft_elapsed_ms", craft_elapsed_ms );
+    if( activity_pace ) {
+        out.member( "activity_pace" );
+        out.start_object();
+        out.member( "assignment", activity_pace->assignment );
+        out.member( "moves_total", activity_pace->moves_total );
+        out.member( "age_ms", activity_pace->age_ms );
+        out.member( "paid_ms", activity_pace->paid_ms );
+        out.member( "nominal_ms", activity_pace->nominal_ms );
+        out.end_object();
+    }
+    out.member( "next_attack_ms", next_attack_ms );
+    out.member( "next_escape_ms", next_escape_ms );
+    out.member( "distance_since_footstep", distance_since_footstep );
+    out.member( "stamina_effort", stamina_effort );
+    out.member( "view_heading", view_heading );
+    out.member( "walking_overmap", walking_overmap );
+    if( walking_overmap && travel_mount_id ) {
+        out.member( "travel_mount_id", travel_mount_id );
+    }
+    if( local_walk && !zone_walk && !walking_overmap && activity.empty() ) {
+        out.member( "local_walk", *local_walk );
+    }
+    if( zone_walk ) {
+        out.member( "zone_job", zone_walk->job );
+        if( !zone_walk->fertilizer.empty() ) {
+            out.member( "zone_fertilizer", zone_walk->fertilizer );
+        }
+        if( !zone_walk->blueprint.empty() ) {
+            out.member( "zone_blueprint", zone_walk->blueprint );
+        }
+        if( zone_walk->vehicle_id && zone_walk->part_id ) {
+            out.member( "zone_vehicle", zone_walk->vehicle_id );
+            out.member( "zone_part", zone_walk->part_id );
+        }
+        out.member( "zone_site", tripoint_abs_ms( zone_walk->x, zone_walk->y, zone_walk->z ) );
+    }
+    out.end_object();
+}
+
+std::optional<realtime::save_checkpoint> realtime::save_checkpoint::load( const JsonObject &data,
+        int day_minutes )
+{
+    data.allow_omitted_members();
+    int version = 0;
+    int stored_day_minutes = 0;
+    if( !data.read( "version", version, false ) || version != 1 ||
+        !data.read( "day_minutes", stored_day_minutes, false ) || stored_day_minutes != day_minutes ||
+        day_minutes < world_simulation_settings::min_day_minutes ||
+        day_minutes > world_simulation_settings::max_day_minutes ) {
+        return std::nullopt;
+    }
+    save_checkpoint state;
+    state.day_minutes = day_minutes;
+    auto &simulation = state.simulation;
+    std::int64_t action_ms = 0;
+    std::int64_t calendar_ms = 0;
+    if( !data.read( "tick", simulation.clock.tick.value, false ) ||
+        !data.read( "action_ms", action_ms, false ) || !data.read( "calendar_ms", calendar_ms, false ) ||
+        !data.read( "calendar_remainder", simulation.calendar_remainder, false ) ||
+        !data.read( "snapshot_version", simulation.version, false ) ||
+        !data.read( "last_entity", simulation.last_entity, false ) ) {
+        return std::nullopt;
+    }
+    simulation.clock.action_time = std::chrono::milliseconds( action_ms );
+    simulation.clock.calendar_elapsed = std::chrono::milliseconds( calendar_ms );
+    constexpr std::uint64_t max_counter = std::numeric_limits<std::int64_t>::max();
+    if( !simulation.valid_clock( day_minutes ) ||
+        simulation.version < simulation.clock.tick.value || simulation.version > max_counter ||
+        simulation.last_entity > max_counter ) {
+        return std::nullopt;
+    }
+    int body_turn = 0;
+    if( data.read( "last_body_turn", body_turn, false ) ) {
+        state.last_body_turn = body_turn;
+    }
+    data.read( "activity", state.activity, false );
+    data.read( "activity_moves_left", state.activity_moves_left, false );
+    data.read( "activity_move_credit", state.activity_move_credit, false );
+    data.read( "craft_elapsed_ms", state.craft_elapsed_ms, false );
+    if( data.has_member( "activity_pace" ) ) {
+        // No record denotes an older save. A malformed record must not
+        // silently opt into the legacy type-and-moves matching rule.
+        auto &pace = state.activity_pace.emplace();
+        if( data.has_object( "activity_pace" ) ) {
+            const JsonObject record = data.get_object( "activity_pace" );
+            record.allow_omitted_members();
+            if( !record.read( "assignment", pace.assignment, false ) ||
+                !record.read( "moves_total", pace.moves_total, false ) ||
+                !record.read( "age_ms", pace.age_ms, false ) ||
+                !record.read( "paid_ms", pace.paid_ms, false ) ||
+                !record.read( "nominal_ms", pace.nominal_ms, false ) ) {
+                pace = {};
+            }
+        }
+    }
+    data.read( "walking_overmap", state.walking_overmap, false );
+    data.read( "travel_mount_id", state.travel_mount_id, false );
+    std::string job;
+    tripoint_abs_ms site;
+    if( !state.walking_overmap && state.activity.empty() &&
+        data.read( "zone_job", job, false ) && data.read( "zone_site", site, false ) ) {
+        state.zone_walk = zone_walk_checkpoint{ job, site.x(), site.y(), site.z(), {}, {} };
+        data.read( "zone_fertilizer", state.zone_walk->fertilizer, false );
+        data.read( "zone_blueprint", state.zone_walk->blueprint, false );
+        data.read( "zone_vehicle", state.zone_walk->vehicle_id, false );
+        data.read( "zone_part", state.zone_walk->part_id, false );
+    }
+    std::array<int, 3> destination{};
+    if( !state.walking_overmap && !state.zone_walk && state.activity.empty() &&
+        data.read( "local_walk", destination, false ) ) {
+        state.local_walk = destination;
+    }
+    data.read( "vehicle_fuel_elapsed_ms", state.vehicle_fuel_elapsed_ms, false );
+    data.read( "next_attack_ms", state.next_attack_ms, false );
+    data.read( "next_escape_ms", state.next_escape_ms, false );
+    data.read( "distance_since_footstep", state.distance_since_footstep, false );
+    data.read( "stamina_effort", state.stamina_effort, false );
+    data.read( "view_heading", state.view_heading, false );
+    // Fractional movement and fuel retain less than one unit between steps.
+    if( !( state.distance_since_footstep >= 0.0 && state.distance_since_footstep < 1.0 ) ) {
+        state.distance_since_footstep = 0.0;
+    }
+    if( !( state.stamina_effort >= 0.0 && state.stamina_effort < std::numeric_limits<int>::max() / 2.0 ) ) {
+        state.stamina_effort = 0.0;
+    }
+    if( state.craft_elapsed_ms < 0 || state.craft_elapsed_ms >= 1000 ) {
+        state.craft_elapsed_ms = 0;
+    }
+    if( state.vehicle_fuel_elapsed_ms < 0 || state.vehicle_fuel_elapsed_ms >= 1000 ) {
+        state.vehicle_fuel_elapsed_ms = 0;
+    }
+    if( state.next_attack_ms < 0 || state.next_attack_ms - action_ms > std::numeric_limits<int>::max() ) {
+        state.next_attack_ms = 0;
+    }
+    if( state.next_escape_ms < 0 || state.next_escape_ms - action_ms > std::numeric_limits<int>::max() ) {
+        state.next_escape_ms = 0;
+    }
+    if( !std::isfinite( state.view_heading ) ) {
+        state.view_heading = 90.0;
+    }
+    return state;
+}
+
 /*
  * Save to opened character.sav
  */
@@ -94,6 +266,23 @@ void game::serialize_json( std::ostream &fout )
     // basic game state information.
     json.member( "savegame_loading_version", savegame_version );
     json.member( "turn", calendar::turn );
+    if( critter_tracker->continuous_projection() ) {
+        if( realtime_authority ) {
+            json.member( "realtime_simulation", realtime_authority->prepare_save() );
+        } else if( realtime_checkpoint ) {
+            json.member( "realtime_simulation", *realtime_checkpoint );
+        }
+        if( const auto seat = realtime::remember_seat( get_map(), u ) ) {
+            json.member( "realtime_seat" );
+            json.start_object();
+            json.member( "version", 1 );
+            json.member( "vehicle", seat->chassis );
+            json.member( "part", seat->part );
+            json.member( "forward", seat->forward );
+            json.member( "right", seat->right );
+            json.end_object();
+        }
+    }
     json.member( "calendar_start", calendar::start_of_cataclysm );
     json.member( "game_start", calendar::start_of_game );
     json.member( "initial_season", static_cast<int>( calendar::initial_season ) );
@@ -131,6 +320,16 @@ void game::serialize_json( std::ostream &fout )
     json.member( "achievements_tracker", *achievements_tracker_ptr );
 
     json.member( "player", u );
+    // Preserve the native character format for existing readers. Modern worlds
+    // also store these fields with the map's current timeline in the master.
+    serialize_world_scripts( json );
+    Messages::serialize( json );
+    json.member( "unique_npcs", unique_npcs );
+    json.end_object();
+}
+
+void game::serialize_world_scripts( JsonOut &json ) const
+{
     json.member( "inactive_global_effect_on_condition_vector",
                  inactive_global_effect_on_condition_vector );
 
@@ -148,9 +347,6 @@ void game::serialize_json( std::ostream &fout )
     }
     json.end_array();
     global_variables_instance.serialize( json );
-    Messages::serialize( json );
-    json.member( "unique_npcs", unique_npcs );
-    json.end_object();
 }
 
 std::string scent_map::serialize( bool is_type ) const
@@ -213,6 +409,9 @@ void game::unserialize( std::istream &fin, const cata_path &path )
         }
         unserialize_impl( data );
     } catch( const JsonError &jsonerr ) {
+        if( critter_tracker->continuous_projection() ) {
+            throw;
+        }
         debugmsg( "Bad save json\n%s", jsonerr.c_str() );
         return;
     }
@@ -225,6 +424,9 @@ void game::unserialize( std::string fin )
         savegame_loading_version = data.get_int( "savegame_loading_version" );
         unserialize_impl( data );
     } catch( const JsonError &jsonerr ) {
+        if( critter_tracker->continuous_projection() ) {
+            throw;
+        }
         debugmsg( "Bad save json\n%s", jsonerr.c_str() );
         return;
     }
@@ -232,6 +434,37 @@ void game::unserialize( std::string fin )
 
 void game::unserialize_impl( const JsonObject &data )
 {
+    if( critter_tracker->continuous_projection() && !realtime::valid_character_record( data ) ) {
+        data.throw_error( "Incomplete realtime character save" );
+    }
+    pending_realtime_seat.reset();
+    if( critter_tracker->continuous_projection() && data.has_member( "realtime_seat" ) ) {
+        realtime::read_local_seat( data, pending_realtime_seat.emplace() );
+    }
+    // setup() clears the checkpoint. Only a modern master loaded before the
+    // character can supply the shared timeline here. Older worlds keep using
+    // the character's clock until their first save in the new format.
+    const bool shared_clock = critter_tracker->continuous_projection() && realtime_checkpoint.has_value();
+    std::optional<realtime::save_checkpoint> personal;
+    const WORLD *world = world_generator ? world_generator->active_world : nullptr;
+    if( critter_tracker->continuous_projection() && world && data.has_object( "realtime_simulation" ) ) {
+        personal = realtime::save_checkpoint::load( data.get_object( "realtime_simulation" ),
+                   world->simulation_settings().day_minutes );
+    }
+    if( !shared_clock ) {
+        realtime_checkpoint = std::move( personal );
+    } else if( personal ) {
+        const auto &shared = realtime_checkpoint->simulation;
+        if( personal->simulation.clock.tick.value != shared.clock.tick.value ) {
+            // Time played as a different survivor must not replay metabolism
+            // or environmental effects on this character's first update.
+            personal->last_body_turn.reset();
+        }
+        const auto last_entity = std::max( personal->simulation.last_entity, shared.last_entity );
+        personal->simulation = shared;
+        personal->simulation.last_entity = last_entity;
+        realtime_checkpoint = std::move( personal );
+    }
     int tmpturn = 0;
     int tmpcalstart = 0;
     int tmprun = 0;
@@ -240,8 +473,7 @@ void game::unserialize_impl( const JsonObject &data )
 
     data.read( "turn", tmpturn );
     data.read( "calendar_start", tmpcalstart );
-    calendar::initial_season = static_cast<season_type>( data.get_int( "initial_season",
-                               static_cast<int>( SPRING ) ) );
+    const int initial_season = data.get_int( "initial_season", static_cast<int>( SPRING ) );
 
     data.read( "auto_travel_mode", auto_travel_mode );
     data.read( "run_mode", tmprun );
@@ -256,17 +488,23 @@ void game::unserialize_impl( const JsonObject &data )
     data.read( "view_offset_y", u.view_offset.y() );
     data.read( "view_offset_z", u.view_offset.z() );
 
-    calendar::turn = time_point( tmpturn );
-    calendar::start_of_cataclysm = time_point( tmpcalstart );
+    if( !shared_clock ) {
+        calendar::turn = time_point( tmpturn );
+        calendar::start_of_cataclysm = time_point( tmpcalstart );
+        calendar::initial_season = static_cast<season_type>( initial_season );
+    }
 
     if( !data.read( "game_start", calendar::start_of_game ) ) {
         calendar::start_of_game = calendar::start_of_cataclysm;
     }
 
+    const bool world_population = critter_tracker->continuous_projection() && pending_realtime_population;
     load_map( project_combine( com, lev ), /*pump_events=*/true );
 
     safe_mode = static_cast<safe_mode_type>( tmprun );
-    if( get_option<bool>( "SAFEMODE" ) && safe_mode == SAFE_MODE_OFF ) {
+    if( critter_tracker->continuous_projection() ) {
+        safe_mode = SAFE_MODE_OFF;
+    } else if( get_option<bool>( "SAFEMODE" ) && safe_mode == SAFE_MODE_OFF ) {
         safe_mode = SAFE_MODE_ON;
     }
 
@@ -278,7 +516,11 @@ void game::unserialize_impl( const JsonObject &data )
     } else {
         scent.reset();
     }
-    data.read( "active_monsters", *critter_tracker );
+    if( world_population ) {
+        data.get_member_opt( "active_monsters" );
+    } else {
+        data.read( "active_monsters", *critter_tracker );
+    }
 
     data.has_null( "stair_monsters" ); // TEMPORARY until 0.G
     data.has_null( "monstairz" ); // TEMPORARY until 0.G
@@ -289,7 +531,28 @@ void game::unserialize_impl( const JsonObject &data )
 
     data.read( "kill_tracker", *kill_tracker_ptr );
 
-    data.read( "player", u );
+    if( !data.read( "player", u ) && critter_tracker->continuous_projection() ) {
+        data.throw_error( "Could not load realtime character" );
+    }
+    if( !critter_tracker->continuous_projection() || !realtime_world_scripts_loaded ) {
+        unserialize_world_scripts( data );
+    } else {
+        // A different character may have consumed, cancelled or rescheduled
+        // every entry since this save, including the last entry in a queue.
+        data.get_member_opt( "inactive_global_effect_on_condition_vector" );
+        data.get_member_opt( "queued_global_effect_on_conditions" );
+        data.get_member_opt( "global_vals" );
+        data.get_member_opt( "unique_npcs" );
+    }
+    inp_mngr.pump_events();
+    data.read( "stats_tracker", *stats_tracker_ptr );
+    data.read( "achievements_tracker", *achievements_tracker_ptr );
+    inp_mngr.pump_events();
+    Messages::deserialize( data );
+}
+
+void game::unserialize_world_scripts( const JsonObject &data )
+{
     data.read( "inactive_global_effect_on_condition_vector",
                inactive_global_effect_on_condition_vector );
     //load queued_eocs
@@ -302,12 +565,6 @@ void game::unserialize_impl( const JsonObject &data )
     }
     global_variables_instance.unserialize( data );
     data.read( "unique_npcs", unique_npcs );
-    inp_mngr.pump_events();
-    data.read( "stats_tracker", *stats_tracker_ptr );
-    data.read( "achievements_tracker", *achievements_tracker_ptr );
-    inp_mngr.pump_events();
-    Messages::deserialize( data );
-
 }
 
 void scent_map::deserialize( const std::string &data, bool is_type )
@@ -1550,6 +1807,9 @@ void game::unserialize_master( const cata_path &file_name, std::istream &fin )
         JsonValue jv = json_loader::from_path_at_offset( file_name, json_offset );
         unserialize_master( jv );
     } catch( const JsonError &e ) {
+        if( critter_tracker->continuous_projection() ) {
+            throw;
+        }
         debugmsg( "error loading %s: %s", SAVE_MASTER, e.c_str() );
     }
 }
@@ -1557,6 +1817,40 @@ void game::unserialize_master( const cata_path &file_name, std::istream &fin )
 void game::unserialize_master( const JsonValue &jv )
 {
     JsonObject game_json = jv;
+    if( critter_tracker->continuous_projection() && !realtime::valid_master_record( game_json ) ) {
+        game_json.throw_error( "Incomplete realtime master save" );
+    }
+    if( critter_tracker->continuous_projection() ) {
+        realtime_checkpoint.reset();
+        if( game_json.has_object( "realtime_world_clock" ) ) {
+            const JsonObject clock = game_json.get_object( "realtime_world_clock" );
+            const auto shared = realtime::save_checkpoint::load( clock,
+                                world_generator->active_world->simulation_settings().day_minutes );
+            if( !shared ) {
+                clock.throw_error( "Incompatible realtime world clock" );
+            }
+            // New survivors start with the world clock and allocator only.
+            // Never inherit another survivor's activity, travel or cooldowns.
+            auto &checkpoint = realtime_checkpoint.emplace();
+            checkpoint.day_minutes = shared->day_minutes;
+            checkpoint.simulation = shared->simulation;
+            calendar::turn = time_point::from_turn( clock.get_int( "turn" ) );
+            calendar::start_of_cataclysm = time_point::from_turn( clock.get_int( "calendar_start" ) );
+            calendar::initial_season = static_cast<season_type>( clock.get_int( "initial_season" ) );
+        }
+        pending_realtime_population.reset();
+        if( game_json.has_object( "realtime_population" ) ) {
+            pending_realtime_population = std::make_unique<JsonObject>(
+                                              game_json.get_object( "realtime_population" ) );
+        }
+        realtime_world_scripts_loaded = game_json.has_object( "realtime_world_scripts" );
+        if( realtime_world_scripts_loaded ) {
+            const JsonObject scripts = game_json.get_object( "realtime_world_scripts" );
+            scripts.get_int( "version" );
+            queued_global_effect_on_conditions = queued_eocs{};
+            unserialize_world_scripts( scripts );
+        }
+    }
     for( JsonMember jsin : game_json ) {
         std::string name = jsin.name();
         if( name == "next_mission_id" ) {
@@ -1701,6 +1995,32 @@ void game::serialize_master( std::ostream &fout )
 
         json.member( "next_mission_id", next_mission_id );
         json.member( "next_npc_id", next_npc_id );
+        if( critter_tracker->continuous_projection() && ( realtime_authority || realtime_checkpoint ) ) {
+            // The character writer already synchronized live entities. Snapshot
+            // the same counters without a second pass over vehicles or items.
+            const auto &state = realtime_authority ? realtime_authority->checkpoint() : *realtime_checkpoint;
+            json.member( "realtime_world_clock" );
+            json.start_object();
+            write_simulation_clock( json, state.simulation, state.day_minutes );
+            json.member( "turn", calendar::turn );
+            json.member( "calendar_start", calendar::start_of_cataclysm );
+            json.member( "initial_season", static_cast<int>( calendar::initial_season ) );
+            json.end_object();
+        }
+        if( critter_tracker->continuous_projection() ) {
+            json.member( "realtime_population" );
+            json.start_object();
+            json.member( "version", 1 );
+            json.member( "owner", u.get_save_id() );
+            json.member( "monsters", *critter_tracker );
+            json.end_object();
+            json.member( "realtime_world_scripts" );
+            json.start_object();
+            json.member( "version", 1 );
+            serialize_world_scripts( json );
+            json.member( "unique_npcs", unique_npcs );
+            json.end_object();
+        }
 
         json.member( "active_missions" );
         mission::serialize_all( json );
@@ -1718,6 +2038,9 @@ void game::serialize_master( std::ostream &fout )
 
         json.end_object();
     } catch( const JsonError &e ) {
+        if( critter_tracker->continuous_projection() ) {
+            throw;
+        }
         debugmsg( "error saving to %s: %s", SAVE_MASTER, e.c_str() );
     }
 }
@@ -1823,6 +2146,7 @@ void creature_tracker::deserialize( const JsonArray &ja )
 {
     monsters_list.clear();
     monsters_by_location.clear();
+    projected_monsters.clear();
     for( JsonValue jv : ja ) {
         // TODO: would be nice if monster had a constructor using JsonIn or similar, so this could be one statement.
         shared_ptr_fast<monster> mptr = make_shared_fast<monster>();

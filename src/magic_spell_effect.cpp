@@ -533,7 +533,7 @@ static void damage_targets( const spell &sp, Creature &caster,
         if( sp.has_flag( spell_flag::IGNITE_FLAMMABLE ) && here.is_flammable( target ) ) {
             here.add_field( target, fd_fire, 1, 10_minutes );
 
-            Character &player_character = get_player_character();
+            Character &player_character = caster.is_avatar() ? *caster.as_character() : get_player_character();
             if( player_character.has_trait( trait_PYROMANIA ) &&
                 !player_character.has_morale( morale_pyromania_startfire ) ) {
                 player_character.add_msg_if_player( m_good,

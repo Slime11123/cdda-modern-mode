@@ -2,6 +2,7 @@
 #include <cstdio>
 #include <sstream>
 #include <string>
+#include <vector>
 
 #include "cata_catch.h"
 #include "coordinates.h"
@@ -10,11 +11,65 @@
 #include "map_memory.h"
 #include "map_scale_constants.h"
 #include "point.h"
+#include "realtime_map_shift.h"
 
 static constexpr tripoint_abs_ms p1{ -SEEX - 2, -SEEY - 3, -1 };
 static constexpr tripoint_abs_ms p2{ 5, 7, -1 };
 static constexpr tripoint_abs_ms p3{ SEEX * 2 + 5, SEEY + 7, -1 };
 static constexpr tripoint_abs_ms p4{ SEEX * 3 + 2, SEEY * 7 + 1, -1 };
+
+template<int Width, int Step>
+static void compare_realtime_map_shift( const point_rel_sm &direction )
+{
+    std::bitset<Width * Width> expected;
+    expected.set();
+    for( int pass = 0; pass < 2; ++pass ) {
+        if( pass == 1 ) {
+            for( int i = 0; i < Width * Width; ++i ) {
+                expected.set( i, ( i * 37 + i / Width ) % 11 < 5 );
+            }
+        }
+        auto shifted = expected;
+        for( int i = 0; i < 3; ++i ) {
+            shift_bitset_cache<Width, Step>( expected, direction );
+            realtime::shift_cached_bits<Width, Step>( shifted, direction );
+            CHECK( shifted == expected );
+        }
+    }
+}
+
+TEST_CASE( "realtime_map_shift_matches_classic_edges", "[map_memory][map_shift][nogame]" )
+{
+    for( int x = -1; x <= 1; ++x ) {
+        for( int y = -1; y <= 1; ++y ) {
+            CAPTURE( x, y );
+            compare_realtime_map_shift<MAPSIZE_X, SEEX>( point_rel_sm( x, y ) );
+            compare_realtime_map_shift<MAPSIZE, 1>( point_rel_sm( x, y ) );
+        }
+    }
+}
+
+TEST_CASE( "realtime_map_shift_keeps_order_and_floor_of_surviving_locations",
+           "[map_memory][map_shift][nogame]" )
+{
+    const auto inside = []( const tripoint_bub_ms &p ) {
+        return p.x() >= 0 && p.y() >= 0 && p.x() < MAPSIZE_X && p.y() < MAPSIZE_Y;
+    };
+    std::vector<tripoint_bub_ms> locations = {
+        { 0, 0, 0 }, { SEEX, 2, 1 }, { SEEX, MAPSIZE_Y - 1, 0 },
+        { SEEX + 1, 0, -1 }, { SEEX, 2, 1 }, { SEEX - 1, 0, -1 }
+    };
+    const std::vector<tripoint_bub_ms> expected = {
+        { 0, SEEY + 2, 1 }, { 1, SEEY, -1 }, { 0, SEEY + 2, 1 }
+    };
+    const tripoint_rel_ms offset( -SEEX, SEEY, 0 );
+    realtime::shift_locations( locations, offset, inside );
+    CHECK( locations == expected );
+    realtime::shift_locations( locations, offset, inside );
+    CHECK( locations.empty() );
+    realtime::shift_locations( locations, offset, inside );
+    CHECK( locations.empty() );
+}
 
 TEST_CASE( "map_memory_keeps_region", "[map_memory]" )
 {

@@ -29,6 +29,7 @@
 #include "coordinates.h"
 #include "creature.h"
 #include "creature_tracker.h"
+#include "realtime_collision.h"
 #include "damage.h"
 #include "debug.h"
 #include "dispersion.h"
@@ -1918,14 +1919,14 @@ bool mattack::fungus_sprout( monster *z )
     return true;
 }
 
-bool mattack::fungus_fortify( monster *z )
+static bool fungus_fortify_impl( monster *z, Character &player_character,
+                                 std::optional<mattack::response> answer )
 {
     if( z->friendly ) {
         // TODO: handle friendly monsters
         return false;
     }
-    Creature *target = &get_player_character();
-    Character &player_character = get_player_character();
+    Creature *target = &player_character;
     bool mycus = false;
     bool peaceful = true;
     //No nifty support effects.  Yet.  This lets it rebuild hedges.
@@ -1938,10 +1939,19 @@ bool mattack::fungus_fortify( monster *z )
         player_character.has_trait( trait_MARLOSS_BLUE ) &&
         !player_character.crossed_threshold() && !mycus ) {
         // You have the other two.  Is it really necessary for us to fight?
-        add_msg( m_info, _( "The %s spreads its tendrils.  It seems as though it's expecting you…" ),
-                 z->name() );
+        if( !answer ) {
+            add_msg( m_info, _( "The %s spreads its tendrils.  It seems as though it's expecting you…" ),
+                     z->name() );
+        }
         if( rl_dist( z->pos_bub(), player_character.pos_bub() ) < 3 ) {
-            if( query_yn( _( "The tower extends and aims several tendrils from its depths.  Hold still?" ) ) ) {
+            if( !answer && get_creature_tracker().continuous_projection() ) {
+                z->realtime_encounter = mattack::encounter::tower;
+                return true;
+            }
+            if( !answer ) {
+                answer = mattack::ask_encounter( mattack::encounter::tower, false );
+            }
+            if( *answer == mattack::response::accept ) {
                 add_msg( m_warning,
                          _( "The %s works several tendrils into your arms, legs, torso, and even neck…" ),
                          z->name() );
@@ -2051,6 +2061,11 @@ bool mattack::fungus_fortify( monster *z )
     target->on_hit( &here, z, hit,  z->type->melee_skill );
     player_character.check_dead_state( &here );
     return true;
+}
+
+bool mattack::fungus_fortify( monster *z )
+{
+    return fungus_fortify_impl( z, get_player_character(), std::nullopt );
 }
 
 bool mattack::fungal_trail( monster *z )
@@ -3637,6 +3652,166 @@ bool mattack::slimespring( monster *z )
     return true;
 }
 
+mattack::response mattack::ask_encounter( encounter kind, bool live )
+{
+    if( kind == encounter::tower ) {
+        const std::string prompt = _( "The tower extends and aims several tendrils from its depths.  Hold still?" );
+        if( !live ) {
+            return query_yn( prompt ) ? response::accept : response::decline;
+        }
+        const auto answer = query_ynq( prompt );
+        if( answer == query_ynq_result::quit ) {
+            return response::cancel;
+        }
+        return answer == query_ynq_result::yes ? response::accept : response::decline;
+    }
+    if( kind == encounter::none ) {
+        return response::cancel;
+    }
+    uilist amenu;
+    amenu.allow_cancel = live;
+    amenu.text = _( "The robot orders you to present your hands and be cuffed." );
+    amenu.addentry( 0, true, 'a', _( "Allow yourself to be arrested." ) );
+    amenu.addentry( 1, true, 'r', _( "Resist arrest!" ) );
+    if( kind == encounter::arrest_with_trick ) {
+        amenu.addentry( 2, true, 't', _( "Feign death." ) );
+    }
+    amenu.query();
+    switch( amenu.ret ) {
+        case 0:
+            return response::accept;
+        case 1:
+            return response::decline;
+        case 2:
+            return response::trick;
+        default:
+            return response::cancel;
+    }
+}
+
+static bool finish_arrest( monster *z, Character *foe, mattack::response choice )
+{
+    map &here = get_map();
+    const tripoint_bub_ms z_pos = z->pos_bub( here );
+    if( choice == mattack::response::accept ) {
+        z->anger = 0;
+
+        item handcuffs( itype_e_handcuffs, calendar::turn_zero );
+        handcuffs.charges = handcuffs.type->maximum_charges();
+        handcuffs.active = true;
+        const tripoint_bub_ms foe_pos = foe->pos_bub( here );
+
+        handcuffs.set_var( "HANDCUFFS_X", foe_pos.x() );
+        handcuffs.set_var( "HANDCUFFS_Y", foe_pos.y() );
+
+        const bool is_uncanny = foe->has_active_bionic( bio_uncanny_dodge ) &&
+                                foe->get_power_level() > bio_uncanny_dodge.obj().power_trigger &&
+                                !one_in( 3 );
+        ///\EFFECT_DEX >13 allows and increases chance to slip out of handcuffs
+        const bool is_dex = foe->dex_cur > 13 && !one_in( foe->dex_cur - 11 );
+
+        if( is_uncanny || is_dex ) {
+
+            if( is_uncanny ) {
+                foe->mod_power_level( -bio_uncanny_dodge->power_trigger );
+            }
+
+            add_msg( m_good,
+                     _( "You deftly slip out of the handcuffs just as the robot closes them.  The robot didn't seem to notice!" ) );
+            foe->i_add( handcuffs );
+        } else {
+            foe->wield( foe->i_add( handcuffs ) );
+            item_location wielded = foe->get_wielded_item();
+            if( wielded && wielded->type == handcuffs.type ) {
+                wielded->set_flag( flag_NO_UNWIELD );
+            }
+            foe->mod_moves( -to_moves<int>( 3_seconds ) );
+            add_msg( m_bad, _( "The robot puts handcuffs on you." ) );
+        }
+
+        sounds::sound( z_pos, 5, sounds::sound_t::electronic_speech,
+                       _( "You are under arrest, citizen.  You have the right to remain silent.  If you do not remain silent, anything you say may be used against you in a court of law." ),
+                       false, "speech", z->type->id.str() );
+        sounds::sound( z_pos, 5, sounds::sound_t::electronic_speech,
+                       _( "You have the right to an attorney.  If you cannot afford an attorney, one will be provided at no cost to you.  You may have your attorney present during any questioning." ) );
+        sounds::sound( z_pos, 5, sounds::sound_t::electronic_speech,
+                       _( "If you do not understand these rights, an officer will explain them in greater detail when taking you into custody." ) );
+        sounds::sound( z_pos, 5, sounds::sound_t::electronic_speech,
+                       _( "Do not attempt to flee or to remove the handcuffs, citizen.  That can be dangerous to your health." ) );
+
+        z->mod_moves( -to_moves<int>( 3_seconds ) );
+
+        return true;
+    }
+
+    bool bad_trick = false;
+
+    if( choice == mattack::response::trick ) {
+
+        ///\EFFECT_INT >10 allows and increases chance of successful feign death
+        if( !one_in( foe->int_cur - 10 ) ) {
+
+            add_msg( m_good,
+                     _( "You fall to the ground and feign a sudden convulsive attack.  Though you're obviously still alive, the robot cannot tell the difference between your 'attack' and a potentially fatal medical condition.  It backs off, signaling for medical help." ) );
+
+            z->mod_moves( -to_moves<int>( 3_seconds ) );
+            z->anger = -rng( 0, 50 );
+            return true;
+        } else {
+            add_msg( m_bad, _( "Your awkward movements do not fool the robot." ) );
+            foe->mod_moves( -to_moves<int>( 1_seconds ) );
+            bad_trick = true;
+        }
+    }
+
+    if( ( choice == mattack::response::decline ) || bad_trick ) {
+
+        add_msg( m_bad, _( "The robot sprays tear gas!" ) );
+        z->mod_moves( -to_moves<int>( 2_seconds ) );
+
+        for( const tripoint_bub_ms &dest : here.points_in_radius( z_pos, 2 ) ) {
+            if( here.passable( dest ) &&
+                here.clear_path( z_pos, dest, 3, 1, 100 ) ) {
+                here.add_field( dest, fd_tear_gas, rng( 1, 3 ) );
+            }
+        }
+
+        return true;
+    }
+
+    return true;
+}
+
+bool mattack::encounter_valid( encounter kind, monster &source, Character &actor )
+{
+    if( kind == encounter::none || source.is_dead() || source.friendly ||
+        source.is_hallucination() || actor.is_dead_state() || actor.in_sleep_state() ||
+        source.posz() != actor.posz() ) {
+        return false;
+    }
+    if( kind == encounter::tower ) {
+        return actor.has_trait( trait_MARLOSS ) && actor.has_trait( trait_MARLOSS_BLUE ) &&
+               !actor.crossed_threshold() && !actor.has_trait( trait_THRESH_MARLOSS ) &&
+               !actor.has_trait( trait_THRESH_MYCUS ) && rl_dist( source.pos_abs(), actor.pos_abs() ) < 3 &&
+               realtime::within_creature_reach( source, actor, get_map(), 3.0 );
+    }
+    return !actor.is_armed() && source.attack_target() == &actor &&
+           source.in_melee_range( actor ) && source.anger >= source.type->agro;
+}
+
+bool mattack::resolve_encounter( encounter kind, response answer, monster &source, Character &actor )
+{
+    if( answer == response::cancel ||
+        ( answer == response::trick && ( kind != encounter::arrest_with_trick || actor.int_cur <= 10 ) ) ||
+        !encounter_valid( kind, source, actor ) ) {
+        return false;
+    }
+    if( kind == encounter::tower ) {
+        return fungus_fortify_impl( &source, actor, answer );
+    }
+    return finish_arrest( &source, &actor, answer );
+}
+
 bool mattack::riotbot( monster *z )
 {
     map &here = get_map();
@@ -3692,7 +3867,8 @@ bool mattack::riotbot( monster *z )
                        z->type->id.str() );
 
         // We need to come closer and arrest
-        if( !z->is_adjacent( foe, false ) ) {
+        if( get_creature_tracker().continuous_projection() ? !z->in_melee_range( *foe ) :
+            !z->is_adjacent( foe, false ) ) {
             return true;
         }
 
@@ -3703,110 +3879,15 @@ bool mattack::riotbot( monster *z )
             return true;
         }
 
-        enum {ur_arrest, ur_resist, ur_trick};
-
-        // Arrest!
-        uilist amenu;
-        amenu.allow_cancel = false;
-        amenu.text = _( "The robot orders you to present your hands and be cuffed." );
-
-        amenu.addentry( ur_arrest, true, 'a', _( "Allow yourself to be arrested." ) );
-        amenu.addentry( ur_resist, true, 'r', _( "Resist arrest!" ) );
+        // Roll once per offer, even if several frames elapse before the answer.
         ///\EFFECT_INT >10 allows and increases chance whether you can feign death to avoid riot bot arrest
-        if( foe->int_cur > 12 || ( foe->int_cur > 10 && !one_in( foe->int_cur - 8 ) ) ) {
-            amenu.addentry( ur_trick, true, 't', _( "Feign death." ) );
-        }
-
-        amenu.query();
-        const int choice = amenu.ret;
-
-        if( choice == ur_arrest ) {
-            z->anger = 0;
-
-            item handcuffs( itype_e_handcuffs, calendar::turn_zero );
-            handcuffs.charges = handcuffs.type->maximum_charges();
-            handcuffs.active = true;
-            const tripoint_bub_ms foe_pos = foe->pos_bub( here );
-
-            handcuffs.set_var( "HANDCUFFS_X", foe_pos.x() );
-            handcuffs.set_var( "HANDCUFFS_Y", foe_pos.y() );
-
-            const bool is_uncanny = foe->has_active_bionic( bio_uncanny_dodge ) &&
-                                    foe->get_power_level() > bio_uncanny_dodge.obj().power_trigger &&
-                                    !one_in( 3 );
-            ///\EFFECT_DEX >13 allows and increases chance to slip out of handcuffs
-            const bool is_dex = foe->dex_cur > 13 && !one_in( foe->dex_cur - 11 );
-
-            if( is_uncanny || is_dex ) {
-
-                if( is_uncanny ) {
-                    foe->mod_power_level( -bio_uncanny_dodge->power_trigger );
-                }
-
-                add_msg( m_good,
-                         _( "You deftly slip out of the handcuffs just as the robot closes them.  The robot didn't seem to notice!" ) );
-                foe->i_add( handcuffs );
-            } else {
-                foe->wield( foe->i_add( handcuffs ) );
-                item_location wielded = foe->get_wielded_item();
-                if( wielded && wielded->type == handcuffs.type ) {
-                    wielded->set_flag( flag_NO_UNWIELD );
-                }
-                foe->mod_moves( -to_moves<int>( 3_seconds ) );
-                add_msg( m_bad, _( "The robot puts handcuffs on you." ) );
-            }
-
-            sounds::sound( z_pos, 5, sounds::sound_t::electronic_speech,
-                           _( "You are under arrest, citizen.  You have the right to remain silent.  If you do not remain silent, anything you say may be used against you in a court of law." ),
-                           false, "speech", z->type->id.str() );
-            sounds::sound( z_pos, 5, sounds::sound_t::electronic_speech,
-                           _( "You have the right to an attorney.  If you cannot afford an attorney, one will be provided at no cost to you.  You may have your attorney present during any questioning." ) );
-            sounds::sound( z_pos, 5, sounds::sound_t::electronic_speech,
-                           _( "If you do not understand these rights, an officer will explain them in greater detail when taking you into custody." ) );
-            sounds::sound( z_pos, 5, sounds::sound_t::electronic_speech,
-                           _( "Do not attempt to flee or to remove the handcuffs, citizen.  That can be dangerous to your health." ) );
-
-            z->mod_moves( -to_moves<int>( 3_seconds ) );
-
+        const bool trick = foe->int_cur > 12 || ( foe->int_cur > 10 && !one_in( foe->int_cur - 8 ) );
+        const encounter kind = trick ? encounter::arrest_with_trick : encounter::arrest;
+        if( get_creature_tracker().continuous_projection() ) {
+            z->realtime_encounter = kind;
             return true;
         }
-
-        bool bad_trick = false;
-
-        if( choice == ur_trick ) {
-
-            ///\EFFECT_INT >10 allows and increases chance of successful feign death
-            if( !one_in( foe->int_cur - 10 ) ) {
-
-                add_msg( m_good,
-                         _( "You fall to the ground and feign a sudden convulsive attack.  Though you're obviously still alive, the robot cannot tell the difference between your 'attack' and a potentially fatal medical condition.  It backs off, signaling for medical help." ) );
-
-                z->mod_moves( -to_moves<int>( 3_seconds ) );
-                z->anger = -rng( 0, 50 );
-                return true;
-            } else {
-                add_msg( m_bad, _( "Your awkward movements do not fool the robot." ) );
-                foe->mod_moves( -to_moves<int>( 1_seconds ) );
-                bad_trick = true;
-            }
-        }
-
-        if( ( choice == ur_resist ) || bad_trick ) {
-
-            add_msg( m_bad, _( "The robot sprays tear gas!" ) );
-            z->mod_moves( -to_moves<int>( 2_seconds ) );
-
-            for( const tripoint_bub_ms &dest : here.points_in_radius( z_pos, 2 ) ) {
-                if( here.passable( dest ) &&
-                    here.clear_path( z_pos, dest, 3, 1, 100 ) ) {
-                    here.add_field( dest, fd_tear_gas, rng( 1, 3 ) );
-                }
-            }
-
-            return true;
-        }
-
-        return true;
+        return finish_arrest( z, foe, ask_encounter( kind, false ) );
     }
 
     if( calendar::once_every( 5_turns ) ) {

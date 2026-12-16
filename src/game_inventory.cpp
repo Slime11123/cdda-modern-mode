@@ -1,8 +1,10 @@
 #include "game_inventory.h"
+#include "fp3d_menu.h"
 
 #include <imgui/imgui.h>
 #include <algorithm>
 #include <bitset>
+#include <chrono>
 #include <cmath>
 #include <functional>
 #include <iterator>
@@ -23,6 +25,7 @@
 #include "character.h"
 #include "character_id.h"
 #include "color.h"
+#include "creature_tracker.h"
 #include "damage.h"
 #include "debug.h"
 #include "display.h"
@@ -52,6 +55,8 @@
 #include "player_activity.h"
 #include "pocket_type.h"
 #include "point.h"
+#include "realtime_cooperation.h"
+#include "realtime_modal_input.h"
 #include "recipe.h"
 #include "recipe_dictionary.h"
 #include "requirements.h"
@@ -190,11 +195,21 @@ static item_location inv_internal( Character &u, const inventory_selector_preset
         const std::string msg = none_message.empty()
                                 ? _( "You don't have the necessary item at hand." )
                                 : none_message;
-        popup( msg, PF_GET_KEY );
+        if( realtime::live_menu_active() && u.has_activity( consuming ) ) {
+            u.add_msg_if_player( m_info, "%s", msg );
+        } else {
+            popup( msg, PF_GET_KEY );
+        }
         return item_location();
     }
 
+    const activity_id picker = u.activity.id();
     item_location location = inv_s.execute();
+    if( realtime::live_menu_active() && consume_activity_actor::is_consume_menu( picker ) &&
+        ( !location || u.activity.id() != picker || realtime::modal_input_interrupted() ) ) {
+        // The highlighted row may already be gone after the last world step.
+        return item_location();
+    }
 
     if( u.has_activity( consuming ) ) {
         inventory_entry const &e = inv_s.get_highlighted();
@@ -789,6 +804,10 @@ class comestible_inventory_preset : public inventory_selector_preset
             map &here = get_map();
 
             const item &med = *loc;
+            if( realtime::live_menu_active() && get_creature_tracker().continuous_projection() &&
+                !med.is_medical_tool() && !consume_activity_actor::supports_realtime_consumption( med ) ) {
+                return _( "You can't do that right now." );
+            }
 
             if(
                 ( loc->made_of_from_type( phase_id::LIQUID ) &&
@@ -1017,7 +1036,14 @@ item_location game_menus::inv::consume( const item_location &loc )
     static item_location container_location;
     if( !you.has_activity( ACT_EAT_MENU ) ) {
         you.assign_activity( ACT_EAT_MENU );
-        container_location = loc;
+        if( !get_creature_tracker().continuous_projection() ) {
+            container_location = loc;
+        }
+    }
+    const bool live = get_creature_tracker().continuous_projection();
+    if( live && loc ) {
+        // Do not fall back to all nearby food if a selected container disappears.
+        you.activity.name = "realtime_single_container";
     }
     std::string none_message = you.activity.str_values.size() == 2 ?
                                _( "You have nothing else to consume." ) : _( "You have nothing to consume." );
@@ -1025,7 +1051,7 @@ item_location game_menus::inv::consume( const item_location &loc )
                          _( "Consume item" ), 1,
                          none_message,
                          get_consume_needs_hint( you ),
-                         container_location );
+                         live ? loc : container_location );
 }
 
 class comestible_filtered_inventory_preset : public comestible_inventory_preset
@@ -1613,6 +1639,24 @@ item_location game_menus::inv::ebookread( Character &you, item_location &ereader
     return location;
 }
 
+time_duration game_menus::inv::work_duration( const Character &who, const activity_id &activity,
+        int moves )
+{
+    if( moves > 0 && who.is_avatar() && get_creature_tracker().continuous_projection() ) {
+        const bool timed = activity->based_on() == based_on_type::TIME;
+        const double rate = timed ? 100.0 : std::max( 1, who.get_speed() ) *
+                            who.exertion_adjusted_move_multiplier( activity->exertion_level() );
+        if( rate > 0.0 ) {
+            using ms = std::chrono::milliseconds;
+            const ms work( static_cast<ms::rep>( timed ?
+                           std::ceil( moves / 100.0 ) * 1000 : std::ceil( moves * 1000.0 / rate ) ) );
+            const auto real = realtime::work_pace{}.remaining( 0, work, 1 );
+            return time_duration::from_seconds( std::chrono::ceil<std::chrono::seconds>( real ).count() );
+        }
+    }
+    return time_duration::from_moves( moves );
+}
+
 drop_locations game_menus::inv::ebooksave( Character &who, item_location &ereader )
 {
     std::set<itype_id> already_saved;
@@ -1628,23 +1672,28 @@ drop_locations game_menus::inv::ebooksave( Character &who, item_location &ereade
 
     const inventory_filter_preset preset( [&who, &already_saved]( const item_location & loc ) {
 
-        return ( loc->is_owned_by( who, true ) &&
+        return ( loc && loc->is_owned_by( who, true ) &&
                  loc->is_estorable() &&
                  loc->is_ecopiable() &&
                  !already_saved.count( loc->typeId() ) );
     } );
 
-    const int available_charges = ereader->ammo_remaining( );
-    auto make_raw_stats = [&available_charges, &ereader](
+    auto make_raw_stats = [&who, &ereader](
                               const std::vector<std::pair<item_location, int>> &locs
     ) {
         std::vector<item_location> books;
         books.reserve( locs.size() );
         for( const auto &pair : locs ) {
-            books.push_back( pair.first );
+            if( pair.first ) {
+                books.push_back( pair.first );
+            }
         }
-        const int required_charges = ebooksave_activity_actor::required_charges( books, ereader );
-        const time_duration required_time = ebooksave_activity_actor::required_time( books );
+        const int available_charges = ereader ? ereader->ammo_remaining() : 0;
+        const int required_charges = ereader ?
+                                     ebooksave_activity_actor::required_charges( books, ereader ) : 0;
+        static const activity_id scan( "ACT_EBOOKSAVE" );
+        const time_duration required_time = work_duration( who, scan,
+                                            to_moves<int>( ebooksave_activity_actor::required_time( books ) ) );
         auto int_to_str = []( int val ) -> std::string {
             return string_format( "%d", val );
         };
@@ -2550,7 +2599,7 @@ void game_menus::inv::compare_item_menu::draw_controls()
     ImGuiStyle &style = ImGui::GetStyle();
     float spacing_x = style.ItemSpacing.x;
     float top_y = ImGui::GetCursorPosY();
-    float confirm_height = confirm_message.empty() ? 0.f : ImGui::GetFrameHeightWithSpacing();
+    float confirm_height = confirm_message.empty() && !fp3d_menu::enabled() ? 0.f : ImGui::GetFrameHeightWithSpacing();
 
     // cataimgui::set_scroll resets scroll, so we need a copy for parallel scrolling
     // not ideal, but this is such a special use case it's probably not worth changing
@@ -2572,6 +2621,8 @@ void game_menus::inv::compare_item_menu::draw_controls()
         action_button( "CONFIRM", ctxt.get_button_text( "CONFIRM" ) );
         ImGui::SameLine();
         action_button( "QUIT", ctxt.get_button_text( "QUIT" ) );
+    } else if( fp3d_menu::enabled() ) {
+        action_button( "QUIT", _( "Back" ) );
     }
 }
 

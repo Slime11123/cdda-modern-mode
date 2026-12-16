@@ -1,3 +1,4 @@
+#include "fp3d_menu.h"
 #include "mission_companion.h"
 
 #include <algorithm>
@@ -971,6 +972,7 @@ bool talk_function::display_and_choose_opts(
     catacurses::window w_list;
     catacurses::window w_tabs;
     catacurses::window w_info;
+    std::vector<int> visible_tasks;
 
     ui_adaptor ui;
     ui.on_screen_resize( [&]( ui_adaptor & ui ) {
@@ -1040,6 +1042,7 @@ bool talk_function::display_and_choose_opts(
             }
         }
 
+        visible_tasks.assign( maxy, -1 );
         size_t list_line = 2;
         for( size_t current = name_index; list_line < info_height + 2 &&
              current < cur_key_list.size(); current++ ) {
@@ -1063,6 +1066,7 @@ bool talk_function::display_and_choose_opts(
                 break;  //  Skip last entry that would spill over into the bar.
             }
             for( size_t name_line = 0; name_line < name_text.size(); name_line++ ) {
+                visible_tasks[list_line] = current;
                 print_colored_text( w_list, point( name_line ? 5 : 1, list_line ),
                                     col, col, name_text[name_line] );
                 list_line += 1;
@@ -1117,7 +1121,14 @@ bool talk_function::display_and_choose_opts(
     while( true ) {
         mission_key.cur_key = cur_key_list[sel];
         ui_manager::redraw();
-        const std::string action = ctxt.handle_input();
+        const std::string action = fp3d_menu::read( ctxt, {
+            { {}, w_list, [&]( int y ) {
+                if( y < static_cast<int>( visible_tasks.size() ) && visible_tasks[y] >= 0 ) {
+                    sel = visible_tasks[y];
+                    info_offset = 0;
+                }
+            }, {} },
+            { {}, w_info, {}, {} } } );
         const int recmax = static_cast<int>( cur_key_list.size() );
         const int scroll_rate = recmax > 20 ? 10 : 3;
         if( action == "UP" || action == "SCROLL_UP" || action == "DOWN" || action == "SCROLL_DOWN" ) {
@@ -1327,7 +1338,7 @@ npc_ptr talk_function::individual_mission( const tripoint_abs_omt &omt_pos,
         }
     }
     if( comp->in_vehicle ) {
-        get_map().unboard_vehicle( comp->pos_bub() );
+        get_map().unboard_passenger( *comp, comp->pos_bub() );
     }
     popup( "%s %s", comp->get_name(), desc );
     comp->set_companion_mission( omt_pos, role_id, miss_id );

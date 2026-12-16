@@ -1,0 +1,372 @@
+#include "fp3d_peer_scene.h"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <limits>
+#include <unordered_map>
+
+#include "field_type.h"
+#include "fp3d_iris_block_light.h"
+#include "fp3d_peer_view.h"
+#include "fp3d_pit.h"
+#include "fp3d_snapshot.h"
+#include "mapdata.h"
+#include "weather_type.h"
+
+namespace fp3d_multiplayer
+{
+namespace
+{
+using namespace fp3d_snapshot;
+
+tripoint_abs_ms tile_of( const peer_pose &pose )
+{
+    return tripoint_abs_ms( static_cast<int>( std::floor( pose.x ) ),
+                            static_cast<int>( std::floor( pose.y ) ), pose.z );
+}
+
+bool update_chassis( fp3d_vehicle::vehicle_view &car, const peer_view &view )
+{
+    const auto it = view.visual_chassis.find( car.render_identity );
+    if( it == view.visual_chassis.end() ) {
+        return false;
+    }
+    const auto &pose = it->second;
+    const std::array<float, 2> offset{ static_cast<float>( pose.x - car.origin.x() - .5 ),
+                                       static_cast<float>( pose.y - car.origin.y() - .5 ) };
+    const float heading = static_cast<float>( pose.heading );
+    if( car.angle_degrees == heading && car.root_offset == offset ) {
+        return false;
+    }
+    car.continuous = true;
+    car.root_offset = offset;
+    car.angle_degrees = heading;
+    return true;
+}
+
+void place_actor( sprite &image, const peer_pose &pose )
+{
+    image.position = tile_of( pose );
+    image.creature_entity_id = pose.id;
+    image.mirrored = pose.left;
+    image.realtime_offset = std::array<float, 2>{
+        static_cast<float>( pose.x - image.position.x() - 0.5 ),
+        static_cast<float>( pose.y - image.position.y() - 0.5 )
+    };
+}
+
+void surface_effect( scene_snapshot &scene, cell &tile, const std::string &id, int intensity )
+{
+    const field_type_str_id type( id );
+    if( !type.is_valid() || intensity <= 0 || intensity > type->get_max_intensity() ||
+        !type->display_field || id == "fd_direction" ) {
+        return;
+    }
+    const bool gas = type->phase == phase_id::GAS;
+    if( !gas && type->phase != phase_id::PLASMA && id != "fd_fatigue" ) {
+        tile.ground_fields.push_back( { id, intensity } );
+        return;
+    }
+    auto &image = scene.sprites.emplace_back();
+    image.kind = sprite_kind::field;
+    image.position = tile.position;
+    image.id = id;
+    image.field_intensity = intensity;
+    image.field_emissive = type->get_intensity_level( intensity - 1 ).light_emitted > 0.f;
+    const bool cloud = gas && id != "fd_flame_burst" && id != "fd_fire_vent" && id != "fd_incendiary";
+    image.height = ( cloud ? .95f : .75f ) + .15f * std::clamp( intensity, 1, 3 );
+    image.elevation = fp3d_pit::surface_height( tile.terrain ) + ( cloud ? .45f : 0.f );
+}
+} // namespace
+
+bool update_peer_offsets( fp3d_snapshot::scene_snapshot &scene, const peer_view &view,
+                          const std::vector<peer_pose> &display )
+{
+    // Keep geometry and occlusion fixed between authoritative samples.
+    bool changed = false;
+    for( auto &car : scene.vehicles ) {
+        changed |= update_chassis( car, view );
+        if( scene.rider && !display.empty() && display.front().chassis == car.render_identity ) {
+            auto &rider = *scene.rider;
+            const double x = display.front().x - .5;
+            const double y = display.front().y - .5;
+            changed |= rider.world_x != x || rider.world_y != y || rider.vehicle_angle != car.angle_degrees;
+            rider.world_x = x;
+            rider.world_y = y;
+            rider.vehicle_angle = car.angle_degrees;
+        }
+    }
+    const double age = std::chrono::duration<double>( std::chrono::steady_clock::now() -
+                       view.creature_time ).count();
+    for( auto &image : scene.sprites ) {
+        if( !image.creature_entity_id ) {
+            continue;
+        }
+        const auto update = [&]( double x, double y ) {
+            const std::array<float, 2> offset{
+                static_cast<float>( x - image.position.x() - .5 ),
+                static_cast<float>( y - image.position.y() - .5 )
+            };
+            if( image.realtime_offset != offset ) {
+                image.realtime_offset = offset;
+                if( image.is_avatar ) {
+                    scene.player_offset = offset;
+                }
+                changed = true;
+            }
+        };
+        const auto actor = view.creatures.find( image.creature_entity_id );
+        if( actor != view.creatures.end() && actor->second.z == image.position.z() ) {
+            const auto pos = view.creature_position( actor->second, age );
+            update( pos.first, pos.second );
+            continue;
+        }
+        for( const auto &pose : display ) {
+            if( pose.id == image.creature_entity_id && pose.z == image.position.z() ) {
+                update( pose.x, pose.y );
+                break;
+            }
+        }
+    }
+    return changed;
+}
+
+float player_sprite_height( int posture )
+{
+    if( posture & ( peer_pose::sleeping | peer_pose::dead | peer_pose::prone ) ) {
+        return .55f;
+    }
+    if( posture & peer_pose::swimming ) {
+        return .9f;
+    }
+    return posture & peer_pose::crouching ? 1.2f : 1.8f;
+}
+
+std::vector<fp3d_iris::block_light_source> peer_sky_exposure(
+    const fp3d_snapshot::scene_snapshot &scene )
+{
+    // The peer has one floor of host-provided roof data. Cutting the roof
+    // away for the overhead camera must not let sunlight into the room.
+    std::vector<fp3d_iris::block_light_source> exposed;
+    for( const auto &tile : scene.cells ) {
+        if( tile.known == fp3d_snapshot::knowledge::visible && !tile.exterior_only &&
+            tile.position.z() >= 0 && !tile.ceiling_present && !tile.cutaway_ceiling ) {
+            exposed.push_back( { tile.position, fp3d_iris::max_block_light } );
+        }
+    }
+    return exposed;
+}
+
+fp3d_snapshot::scene_snapshot capture_peer_scene( const peer_view &view,
+        const std::vector<peer_pose> &display, bool overhead )
+{
+    using namespace fp3d_snapshot;
+    scene_snapshot scene;
+    const auto &terrain = view.terrain;
+    if( display.empty() || terrain.z != display.front().z ) {
+        return scene;
+    }
+    scene.origin = tile_of( display.front() );
+    scene.min_z = scene.max_z = terrain.z;
+    scene.player_crouching = display.front().flags & ( peer_pose::crouching | peer_pose::prone );
+    scene.player_night_vision = terrain.night_vision ? 1.f : 0.f;
+    const auto at = [&]( const tripoint_abs_ms &p ) -> const peer_tile * {
+        const auto found = terrain.cells.find( { p.x(), p.y() } );
+        return p.z() == terrain.z && found != terrain.cells.end() && !found->second.remembered ?
+               &found->second : nullptr;
+    };
+    const auto *self = at( scene.origin );
+    const bool outdoors = terrain.z >= 0 && self && !self->covered;
+    if( view.environment ) {
+        const auto &env = *view.environment;
+        scene.season = static_cast<season_type>( env.season );
+        scene.sky = fp3d_sky::sample( time_point::from_turn( env.turn ), terrain.z >= 0 );
+        const weather_type_id weather( env.weather );
+        if( terrain.z >= 0 && weather.is_valid() ) {
+            scene.weather = fp3d_weather::sample( *weather, env.wind_speed, env.wind_direction,
+                                                  env.lightning, outdoors );
+        }
+    }
+    std::unordered_map<std::string, cell> definitions;
+    scene.cells.reserve( terrain.cells.size() );
+    for( const auto &[xy, source] : terrain.cells ) {
+        auto [it, fresh] = definitions.try_emplace( source.first );
+        if( fresh ) {
+            const ter_str_id id( source.first );
+            if( id.is_valid() ) {
+                cell &base = it->second;
+                base.terrain = source.first;
+                base.kind = terrain_shape( base.terrain );
+                base.water = terrain_water( *id );
+                base.open_air = base.terrain == "t_open_air";
+                base.floor_present = !id->has_flag( ter_furn_flag::TFLAG_NO_FLOOR ) &&
+                                     !id->has_flag( ter_furn_flag::TFLAG_NO_FLOOR_WATER );
+                base.goes_up = id->has_flag( ter_furn_flag::TFLAG_GOES_UP );
+                base.goes_down = id->has_flag( ter_furn_flag::TFLAG_GOES_DOWN );
+                base.vegetation_height = vegetation_height( base.terrain );
+                if( base.vegetation_height > 0 ) {
+                    base.vegetation = base.terrain;
+                    base.kind = terrain_kind::floor;
+                }
+            }
+        }
+        if( it->second.terrain.empty() ) {
+            continue;
+        }
+        auto &tile = scene.cells.emplace_back( it->second );
+        tile.position = tripoint_abs_ms( xy.first, xy.second, terrain.z );
+        if( !source.second.empty() ) {
+            tile.furniture = fp3d_furniture::describe( source.second );
+            const auto height = vegetation_height( source.second );
+            if( height > 0 || source.second == "f_lilypad" ) {
+                tile.vegetation = source.second;
+                tile.vegetation_height = height;
+            }
+        }
+        if( source.remembered ) {
+            tile.known = knowledge::remembered;
+            ++scene.remembered;
+            continue;
+        }
+        ++scene.visible;
+        tile.ceiling_present = source.covered && !overhead;
+        tile.cutaway_ceiling = source.covered && overhead;
+        if( !source.covered && scene.weather.particles != fp3d_weather::precipitation::none ) {
+            scene.weather.columns.push_back( tile.position );
+        }
+        if( !source.item.empty() ) {
+            auto &image = scene.sprites.emplace_back();
+            image.position = tile.position;
+            image.kind = sprite_kind::item;
+            image.id = source.item;
+            image.height = .7f;
+            image.multiple_items = source.pile.size() > 1;
+            image.elevation = fp3d_pit::surface_height( tile.terrain );
+            if( tile.furniture ) {
+                image.elevation += fp3d_furniture::item_surface( tile.furniture->shape );
+            }
+        }
+        if( !source.field_id.empty() ) {
+            surface_effect( scene, tile, source.field_id, source.intensity );
+        }
+        for( const auto &[id, intensity] : source.other_fields ) {
+            surface_effect( scene, tile, id, intensity );
+        }
+        const furn_str_id furniture( source.second );
+        const int light = std::max<int>( ter_str_id( tile.terrain )->light_emitted,
+                                         furniture.is_valid() ? furniture->light_emitted : 0 );
+        if( light > 0 ) {
+            scene.lights.push_back( { tile.position, light_kind::fixture, static_cast<float>( light ),
+                                      1.2f, tile.terrain } );
+        }
+    }
+    connect_ground_terrain( scene );
+    for( const auto &entry : terrain.vehicles ) {
+        scene.vehicles.push_back( *entry.second );
+        auto &car = scene.vehicles.back();
+        update_chassis( car, view );
+        ++scene.enumerated_vehicles;
+        scene.visible_vehicle_parts += car.parts.size();
+        if( !( display.front().flags & ( peer_pose::passenger | peer_pose::driving ) ) ) {
+            continue;
+        }
+        const auto &me = display.front();
+        if( me.chassis && me.chassis != entry.first ) {
+            continue;
+        }
+        for( const auto &part : car.parts ) {
+            // Use the actual occupied mount, including aisles and other
+            // boardable parts. Old rooms only provide the rounded tile.
+            if( me.chassis ? ( part.mount_x != me.mount_x || part.mount_y != me.mount_y ) :
+                ( part.native_position != scene.origin || part.kind != fp3d_vehicle::role::seat ) ) {
+                continue;
+            }
+            fp3d_camera::rider_pose rider;
+            rider.continuous = true;
+            rider.seated = true;
+            rider.world_x = display.front().x - .5;
+            rider.world_y = display.front().y - .5;
+            rider.eye = 1.42f;
+            rider.vehicle_angle = car.angle_degrees;
+            rider.mount_x = part.mount_x;
+            rider.mount_y = part.mount_y;
+            rider.storey = terrain.z;
+            rider.driver = display.front().flags & peer_pose::driving;
+            rider.moving = car.velocity_vmi != 0;
+            scene.rider = rider;
+            break;
+        }
+    }
+    connect_ground_fields( scene );
+    connect_stairs( scene );
+    for( const auto &pose : display ) {
+        const bool local = &pose == &display.front();
+        const auto *floor = at( tile_of( pose ) );
+        if( !floor && !local ) {
+            continue;
+        }
+        auto &image = scene.sprites.emplace_back();
+        place_actor( image, pose );
+        image.kind = sprite_kind::character;
+        image.is_avatar = local;
+        image.elevation = floor ? fp3d_pit::surface_height( floor->first ) : 0.f;
+        if( pose.outfit ) {
+            image.id = pose.outfit->base;
+            image.male = pose.outfit->male;
+            image.overlays = pose.outfit->overlays;
+        } else if( !pose.layers.empty() ) {
+            image.id = pose.layers.front();
+            image.male = image.id != "player_female";
+        }
+        if( pose.id <= std::numeric_limits<int>::max() ) {
+            image.walk_actor = static_cast<int>( pose.id );
+        }
+        image.walk_eligible = !( pose.flags & ( peer_pose::passenger | peer_pose::driving |
+                                               peer_pose::sleeping | peer_pose::dead | peer_pose::swimming |
+                                               peer_pose::prone ) );
+        image.height = player_sprite_height( pose.flags );
+        if( local ) {
+            scene.player_offset = *image.realtime_offset;
+        }
+    }
+    if( std::chrono::steady_clock::now() - view.creature_time < std::chrono::seconds( 1 ) ) {
+        for( const auto &[id, pose] : view.creatures ) {
+            const auto *floor = at( tile_of( pose ) );
+            if( !floor || pose.layers.empty() ) {
+                continue;
+            }
+            auto &image = scene.sprites.emplace_back();
+            place_actor( image, pose );
+            image.elevation = fp3d_pit::surface_height( floor->first );
+            image.id = pose.layers.front();
+            image.display_scale = peer_actor_scale( !pose.stance.empty() );
+            if( !pose.stance.empty() ) {
+                image.kind = sprite_kind::character;
+                image.male = pose.outfit ? pose.outfit->male : image.id != "npc_female";
+                if( pose.outfit ) {
+                    image.overlays = pose.outfit->overlays;
+                }
+                image.height = player_sprite_height( pose.flags );
+                if( id <= std::numeric_limits<int>::max() ) {
+                    image.walk_actor = static_cast<int>( id );
+                }
+                image.walk_eligible = !( pose.flags & ( peer_pose::passenger | peer_pose::driving |
+                                                        peer_pose::sleeping | peer_pose::dead | peer_pose::swimming |
+                                                        peer_pose::prone ) );
+            } else if( const float height = fitted_monster_height( image.id ); height > 0.f ) {
+                image.height = height;
+            }
+            for( const auto &effect : pose.effects ) {
+                if( effect == "bleed" ) {
+                    image.bleeding = true;
+                } else {
+                    image.status_icons.emplace_back( "overlay_effect_" + effect );
+                }
+            }
+        }
+    }
+    update_peer_offsets( scene, view, display );
+    return scene;
+}
+} // namespace fp3d_multiplayer

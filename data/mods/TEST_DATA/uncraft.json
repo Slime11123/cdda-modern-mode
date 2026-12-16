@@ -28,6 +28,14 @@
     "components": [ [ [ "string_36", 1 ] ], [ [ "cotton_patchwork", 100 ] ] ]
   },
   {
+    "result": "test_counted_rag_bundle",
+    "type": "uncraft",
+    "activity_level": "MODERATE_EXERCISE",
+    "difficulty": 0,
+    "time": "20 s",
+    "components": [ [ [ "cotton_patchwork", 1 ] ] ]
+  },
+  {
     "result": "test_knotted_string_ball",
     "type": "uncraft",
     "activity_level": "MODERATE_EXERCISE",

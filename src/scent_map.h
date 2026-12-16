@@ -77,6 +77,8 @@ class scent_map
         /**@{*/
         void set( const tripoint_bub_ms &p, int value, const scenttype_id &type = scenttype_id() );
         int get( const tripoint_bub_ms &p ) const;
+        int sample_realtime( const map &here, const tripoint_bub_ms &p,
+                             const std::array<double, 2> &offset ) const;
         /**@}*/
         void set_unsafe( const tripoint_bub_ms &p, int value, const scenttype_id &type = scenttype_id() );
         int get_unsafe( const tripoint_bub_ms &p ) const;

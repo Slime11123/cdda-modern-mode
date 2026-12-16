@@ -194,7 +194,7 @@ bool teleport::teleport_to_point( Creature &critter, tripoint_bub_ms target, boo
         return false;
     }
     if( p && p->in_vehicle ) {
-        here.unboard_vehicle( p->pos_bub() );
+        here.unboard_passenger( *p, p->pos_bub() );
     }
     map tm;
     map *dest = &here;

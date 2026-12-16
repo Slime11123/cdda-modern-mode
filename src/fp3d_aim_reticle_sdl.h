@@ -9,10 +9,11 @@
 
 namespace fp3d_aim_reticle
 {
-inline bool draw( SDL_Renderer *renderer, const SDL_FRect &view, std::optional<float> steadiness )
+inline bool draw( SDL_Renderer *renderer, const SDL_FRect &view, std::optional<float> steadiness,
+                  std::optional<SDL_FPoint> center = std::nullopt )
 {
-    const float x = view.x + view.w / 2.f;
-    const float y = view.y + view.h / 2.f;
+    const float x = center ? center->x : view.x + view.w / 2.f;
+    const float y = center ? center->y : view.y + view.h / 2.f;
     const float aim = steadiness.value_or( 0.f );
     const float span = std::min( view.w, view.h );
     const auto shape = corners( radius( span, aim ) );

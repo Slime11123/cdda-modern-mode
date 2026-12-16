@@ -1,4 +1,5 @@
 #include "fp3d_entry.h"
+#include "fp3d_ui_language.h"
 #if defined(TILES) && defined(ENABLE_FP3D)
 #include <limits>
 
@@ -82,7 +83,7 @@ TEST_CASE( "fp3d_entry_uses_the_loaded_character_and_native_calendar", "[fp3d][e
     const auto turn = calendar::turn;
     const auto rng_before = rng_get_engine();
     const auto result = fp3d_entry::capture( you );
-    CHECK( result.day == "第 4 天" );
+    CHECK( result.day == fp3d_ui::text( "Day 4", "第 4 天" ) );
     CHECK( result.date == display::date_string() + " " + display::time_string( you ) );
     CHECK( result.rows[0].second == you.name );
     CHECK( result.rows[1].second == you.custom_profession );
@@ -97,5 +98,15 @@ TEST_CASE( "fp3d_entry_uses_the_loaded_character_and_native_calendar", "[fp3d][e
     you.custom_profession.clear();
     you.prof = profession::generic();
     CHECK( fp3d_entry::capture( you ).rows[1].second == you.prof->gender_appropriate_name( you.male ) );
+#if defined(LOCALIZE)
+    const auto previous = TranslationManager::GetInstance().GetCurrentLanguage();
+    on_out_of_scope restore_language( [&]() { set_language( previous ); } );
+    set_language( "en" );
+    CHECK( fp3d_entry::capture( you ).day == "Day 4" );
+    CHECK( fp3d_entry::capture( you ).rows[4].first == "Kills" );
+    set_language( "zh_CN" );
+    CHECK( fp3d_entry::capture( you ).day == "第 4 天" );
+    CHECK( fp3d_entry::capture( you ).rows[4].first == "击杀数" );
+#endif
 }
 #endif

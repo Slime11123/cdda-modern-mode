@@ -1726,8 +1726,8 @@ bool Character::consume_effects( item &food )
     }
 
     // update speculative values
-    if( is_avatar() ) {
-        get_avatar().add_ingested_kcal( ingested.nutr.calories / 1000 );
+    if( avatar *eater = as_avatar() ) {
+        eater->add_ingested_kcal( ingested.nutr.calories / 1000 );
     }
     for( const auto &v : ingested.nutr.vitamins() ) {
         // update the estimated values for daily vitamins
@@ -1949,7 +1949,7 @@ trinary Character::consume( item &target, bool force )
     const bool medication = consume_med( target, *this );
     if( medication || eat( target, *this, force ) ) {
 #if defined(TILES) && defined(ENABLE_FP3D)
-        if( !medication && is_avatar() && ( chew || drink ) ) {
+        if( !medication && is_avatar() && this == &get_avatar() && ( chew || drink ) ) {
             using action = fp3d_player_model::activity_action;
             fp3d_compositor::player_activity_started( chew ? action::eat : action::drink );
         }

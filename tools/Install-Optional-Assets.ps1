@@ -78,7 +78,7 @@ function Install-Pack($Pack) {
     try {
         Write-Host "正在下载 $($Pack.Name) ..."
         & "$env:SystemRoot\System32\curl.exe" --fail --silent --show-error --location `
-            --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 180 `
+            --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 600 --retry 2 --retry-delay 3 `
             --output $archive $Pack.Uri
         if ($LASTEXITCODE -ne 0) {
             throw "下载失败，curl 退出码 $LASTEXITCODE。"

@@ -13,6 +13,7 @@
 #include "enums.h"
 #include "item_stack.h"
 
+class Character;
 class JsonArray;
 class JsonObject;
 class JsonOut;
@@ -22,8 +23,26 @@ struct itype;
 
 namespace auto_pickup
 {
+// Guest preferences live with the character. Type IDs are independent of the
+// language used to display the inventory on either end of a connection.
+struct guest_rules {
+    enum setting : int { enabled = 1, adjacent = 2, owned = 4, safe = 8 };
+    const Character &owner;
+    int flags = safe;
+    int weight = 0;
+    int volume = 0;
+    std::vector<std::string> patterns;
+    bool append( const std::string &pattern );
+    rule_state match( const item &it ) const;
+    explicit guest_rules( const Character &who );
+    bool includes( const item &it ) const;
+    static void set_item( Character &who, const item &it, bool include );
+    void save( Character &who ) const;
+};
+
 std::list<std::pair<item_location, int>> select_items(
-        const std::vector<item_stack::iterator> &from, const tripoint_bub_ms &location );
+        const std::vector<item_stack::iterator> &from, const tripoint_bub_ms &location,
+        const guest_rules *personal = nullptr );
 /**
  * The currently-active set of auto-pickup rules, in a form that allows quick
  * lookup. When this is filled (by @ref auto_pickup::create_rule()), every
@@ -119,7 +138,7 @@ class player_settings : public base_settings
 {
     private:
         void load( bool bCharacter );
-        bool save( bool bCharacter );
+        bool save( bool bCharacter, bool pending_character = false );
 
         rule_list global_rules;
         rule_list character_rules;
@@ -136,7 +155,7 @@ class player_settings : public base_settings
         void clear_character_rules();
 
         void show();
-        bool save_character();
+        bool save_character( bool pending_character = false );
         bool save_global();
         void load_character();
         void load_global();

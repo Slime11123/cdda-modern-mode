@@ -1,0 +1,11 @@
+#pragma once
+// Generated only in the build directory. These are public game client values;
+// never give this client a trusted-server policy.
+namespace bundled_eos
+{
+inline constexpr char product_id[] = "@eos_product_id@";
+inline constexpr char sandbox_id[] = "@eos_sandbox_id@";
+inline constexpr char deployment_id[] = "@eos_deployment_id@";
+inline constexpr char client_id[] = "@eos_client_id@";
+inline constexpr char client_secret[] = "@eos_client_secret@";
+}

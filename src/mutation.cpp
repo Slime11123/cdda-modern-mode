@@ -1,4 +1,5 @@
 #include "mutation.h"
+#include "realtime_modal_input.h"
 
 #include <algorithm>
 #include <climits>
@@ -6,6 +7,7 @@
 #include <cstdlib>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -16,6 +18,7 @@
 #include "color.h"
 #include "coordinates.h"
 #include "creature.h"
+#include "creature_tracker.h"
 #include "debug.h"
 #include "dialogue.h"
 #include "effect_on_condition.h"
@@ -897,6 +900,11 @@ void Character::activate_cached_mutation( const trait_id &mut )
                mut == trait_GASTROPOD_EXTREMITY3 ) {
         tdata.powered = false;
         assign_activity( ACT_PULL_CREATURE, to_moves<int>( 1_seconds ), 0, 0, mutation_name( mut ) );
+        if( is_avatar() && get_creature_tracker().continuous_projection() &&
+            activity.id() == ACT_PULL_CREATURE ) {
+            activity.placement = pos_abs();
+            activity.str_values = { mut.str() };
+        }
         return;
     } else if( mut == trait_SNAIL_TRAIL ) {
         here.add_field( pos_bub(), fd_sludge, 1 );
@@ -946,11 +954,17 @@ void Character::activate_cached_mutation( const trait_id &mut )
         if( !overmap_buffer.ter( pos_abs_omt() ).obj().is_wooded() ) {
             add_msg_if_player( m_info, _( "You can only do that in a wooded area." ) );
             return;
-        }        // Check for adjacent trees.
-        bool adjacent_tree = false;
+        }
+        const bool live = is_avatar() && get_creature_tracker().continuous_projection();
+        if( live && ( is_mounted() || in_vehicle || is_underwater() ) ) {
+            add_msg_if_player( m_info, _( "You can't do that right now." ) );
+            return;
+        }
+        std::optional<tripoint_abs_ms> adjacent_tree;
         for( const tripoint_bub_ms &p2 : here.points_in_radius( pos_bub(), 1 ) ) {
-            if( here.has_flag( ter_furn_flag::TFLAG_TREE, p2 ) ) {
-                adjacent_tree = true;
+            if( ( !live || p2.z() == posz() ) && here.has_flag( ter_furn_flag::TFLAG_TREE, p2 ) ) {
+                adjacent_tree = here.get_abs( p2 );
+                break;
             }
         }
 
@@ -971,21 +985,29 @@ void Character::activate_cached_mutation( const trait_id &mut )
         }
 
         assign_activity( ACT_TREE_COMMUNION );
-
+        const auto start = [&]( time_duration delay ) {
+            const int seconds = to_turns<int>( delay );
+            activity.values.push_back( seconds );
+            if( live ) {
+                activity.values.push_back( seconds );
+                activity.name = mut.str();
+                activity.placement = pos_abs();
+                activity.coords = { *adjacent_tree };
+                activity.str_values = { here.ter( here.get_bub( *adjacent_tree ) ).id().str() };
+            }
+        };
         if( has_flag( json_flag_TREE_COMMUNION_PLUS ) ) {
-            const time_duration startup_time = rng( 10_minutes, 20_minutes );
-            activity.values.push_back( to_turns<int>( startup_time ) );
+            start( rng( 10_minutes, 20_minutes ) );
             return;
         } else if( has_flag( json_flag_ROOTS2 ) || has_flag( json_flag_ROOTS3 ) ||
                    has_flag( json_flag_CHLOROMORPH ) ) {
             const time_duration startup_time = ( has_flag( json_flag_ROOTS3 ) ||
                                                  has_flag( json_flag_CHLOROMORPH ) ) ? rng( 15_minutes,
                                                          30_minutes ) : rng( 60_minutes, 90_minutes );
-            activity.values.push_back( to_turns<int>( startup_time ) );
+            start( startup_time );
             return;
         } else {
-            const time_duration startup_time = rng( 120_minutes, 180_minutes );
-            activity.values.push_back( to_turns<int>( startup_time ) );
+            start( rng( 120_minutes, 180_minutes ) );
             return;
         }
     } else if( !mdata.spawn_item.is_empty() ) {
@@ -2659,18 +2681,35 @@ void Character::customize_appearance( customize_appearance_choice choice )
 
     make_entries( traits );
 
+    const auto current_appearance = [&]() {
+        std::vector<trait_id> result;
+        for( const trait_id &candidate : traits ) {
+            if( has_trait( candidate ) ) {
+                result.push_back( candidate );
+            }
+        }
+        return result;
+    };
+    const bool live = realtime::live_menu_active();
+    const auto original = live ? current_appearance() : std::vector<trait_id>{};
     amenu.query();
-    if( amenu.ret >= 0 ) {
+    if( amenu.ret >= 0 && static_cast<size_t>( amenu.ret ) < traits.size() ) {
         const trait_id &trait_selected = traits[amenu.ret];
+        const mutation_variant *variant = nullptr;
+        if( !trait_selected->variants.empty() ) {
+            variant = trait_selected->pick_variant_menu();
+            if( !variant ) {
+                return;
+            }
+        }
+        if( live && ( realtime::modal_input_interrupted() || is_dead_state() ||
+                      in_sleep_state() || original != current_appearance() ) ) {
+            return;
+        }
         if( has_permanent_trait( current_trait ) ) {
             remove_mutation( current_trait );
         }
-        if( !trait_selected->variants.empty() ) {
-            const mutation_variant *variant = trait_selected->pick_variant_menu();
-            set_mutation( trait_selected, variant );
-        } else {
-            set_mutation( trait_selected );
-        }
+        set_mutation( trait_selected, variant );
         if( one_in( 3 ) ) {
             add_msg( m_neutral, end_message );
         }

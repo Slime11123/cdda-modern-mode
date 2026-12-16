@@ -30,6 +30,7 @@
 #include "game.h"
 #include "game_constants.h"
 #include "game_inventory.h"
+#include "realtime_modal_input.h"
 #include "gun_mode.h"
 #include "inventory.h"
 #include "item.h"
@@ -113,7 +114,7 @@ static const trait_id trait_SHELL3( "SHELL3" );
 
 #define dbg(x) DebugLog((x),D_SDL) << __FILE__ << ":" << __LINE__ << ": "
 
-static bool check_water_affect_items( avatar &you )
+bool avatar_action::confirm_water_entry( avatar &you )
 {
     if( you.has_effect( effect_stunned ) || you.has_effect( effect_psi_stunned ) ) {
         return true;
@@ -138,6 +139,14 @@ static bool check_water_affect_items( avatar &you )
     }
 
     if( dissolved.empty() && destroyed.empty() && wet.empty() ) {
+        if( get_creature_tracker().continuous_projection() ) {
+            uilist choice;
+            choice.title = _( "Dive into the water?" );
+            choice.addentry( 0, true, 'N', _( "No" ) );
+            choice.addentry( 1, true, 'Y', _( "Yes" ) );
+            choice.query();
+            return choice.ret == 1;
+        }
         return query_yn( _( "Dive into the water?" ) );
     }
 
@@ -508,7 +517,7 @@ bool avatar_action::move( avatar &you, map &m, const tripoint_rel_ms &d )
             }
         }
         if( ( fromSwimmable && fromDeepWater && !fromBoat ) ||
-            check_water_affect_items( you ) ) {
+            confirm_water_entry( you ) ) {
             if( ( !fromDeepWater || fromBoat ) && you.swim_speed() < 500 ) {
                 add_msg( _( "You start swimming." ) );
                 add_msg( m_info, _( "%s to dive underwater." ),
@@ -654,7 +663,13 @@ void avatar_action::swim( map &m, avatar &you, const tripoint_bub_ms &p )
         }
     }
     if( you.oxygen <= 5 && you.is_underwater() ) {
-        if( movecost < 500 ) {
+        if( get_creature_tracker().continuous_projection() ) {
+            if( movecost < 500 ) {
+                add_msg( m_bad, _( "You need to breathe!  (%s to surface.)" ), press_x( ACTION_MOVE_UP ) );
+            } else {
+                add_msg( m_bad, _( "You need to breathe but you can't swim!  Get to dry land, quick!" ) );
+            }
+        } else if( movecost < 500 ) {
             popup( _( "You need to breathe!  (%s to surface.)" ), press_x( ACTION_MOVE_UP ) );
         } else {
             popup( _( "You need to breathe but you can't swim!  Get to dry land, quick!" ) );
@@ -663,7 +678,7 @@ void avatar_action::swim( map &m, avatar &you, const tripoint_bub_ms &p )
     const tripoint_bub_ms you_pos = you.pos_bub( here );
     bool diagonal = p.x() != you_pos.x() && p.y() != you_pos.y();
     if( you.in_vehicle ) {
-        m.unboard_vehicle( you.pos_bub() );
+        m.unboard_passenger( you, you.pos_bub() );
     }
     if( you.is_mounted() && m.veh_at( you.pos_bub() ).part_with_feature( VPFLAG_BOARDABLE, true ) ) {
         add_msg( m_warning, _( "You cannot board a vehicle while mounted." ) );
@@ -676,9 +691,12 @@ void avatar_action::swim( map &m, avatar &you, const tripoint_bub_ms &p )
     }
     tripoint_abs_ms old_abs_pos = you.pos_abs();
     you.setpos( m, p );
-    g->update_map( you );
-
-    cata_event_dispatch::avatar_moves( old_abs_pos, you, m );
+    // A flooding chamber can force a remote avatar to swim in place.
+    // Only the local avatar may recenter the primary reality bubble.
+    if( &you == &get_avatar() ) {
+        g->update_map( you );
+        cata_event_dispatch::avatar_moves( old_abs_pos, you, m );
+    }
 
     if( m.veh_at( you.pos_bub() ).part_with_feature( VPFLAG_BOARDABLE, true ) ) {
         m.board_vehicle( you.pos_bub(), &you );
@@ -957,6 +975,16 @@ bool avatar_action::eat_here( avatar &you )
 
 void avatar_action::eat( avatar &you, item_location &loc )
 {
+    if( get_creature_tracker().continuous_projection() ) {
+        if( realtime::modal_input_interrupted() ) {
+            if( consume_activity_actor::is_consume_menu( you.activity.id() ) ) {
+                you.activity.set_to_null();
+            }
+            return;
+        }
+        consume_activity_actor::start_realtime_consumption( you, loc );
+        return;
+    }
     std::string filter;
     if( !you.activity.str_values.empty() ) {
         filter = you.activity.str_values.back();
@@ -987,6 +1015,16 @@ void avatar_action::eat( avatar &you, item_location &loc,
 void avatar_action::eat_or_use( avatar &you, item_location loc )
 {
     if( loc && loc->is_medical_tool() ) {
+        if( get_creature_tracker().continuous_projection() ) {
+            if( consume_activity_actor::is_consume_menu( you.activity.id() ) ) {
+                you.activity.set_to_null();
+            }
+            if( !realtime::modal_input_interrupted() &&
+                !game_menus::inv::apply_live_medicine( you, loc ) ) {
+                add_msg( m_info, _( "You can't do that right now." ) );
+            }
+            return;
+        }
         avatar_action::use_item( you, loc, "heal" );
     } else {
         avatar_action::eat( you, loc );

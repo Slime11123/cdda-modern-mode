@@ -1,0 +1,20 @@
+#pragma once
+#include <functional>
+#include <optional>
+#include <vector>
+
+#include "coordinates.h"
+
+class cata_path;
+class map;
+
+namespace fp3d_multiplayer
+{
+bool remember_origin( const cata_path &dir, const tripoint_abs_ms &pos );
+std::optional<tripoint_abs_ms> world_origin( const cata_path &dir );
+std::optional<tripoint_abs_ms> nearest_spawn( const tripoint_abs_ms &center,
+        const std::function<bool( const tripoint_abs_ms & )> &allowed );
+bool safe_spawn( const tripoint_abs_ms &pos, const std::vector<tripoint_abs_ms> &reserved );
+std::optional<tripoint_abs_ms> find_respawn( map &primary, const tripoint_abs_ms &center,
+        const std::vector<tripoint_abs_ms> &occupied );
+}

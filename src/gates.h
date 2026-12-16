@@ -2,6 +2,8 @@
 #ifndef CATA_SRC_GATES_H
 #define CATA_SRC_GATES_H
 
+#include <optional>
+
 #include <string>
 #include <vector>
 
@@ -20,6 +22,8 @@ void load( const JsonObject &jo, const std::string &src );
 void check();
 void reset();
 
+/** Relative layout of the gate spans affected by this handle. */
+std::string gate_state( const tripoint_bub_ms &pos );
 /** opens the gate via player's activity */
 void open_gate( const tripoint_bub_ms &pos, Character &p );
 /** opens the gate immediately */
@@ -29,6 +33,9 @@ void open_gate( const tripoint_bub_ms &pos );
 
 namespace doors
 {
+
+// Returns the native cost for a map door, including nudging loose items.
+std::optional<int> map_door_close_moves( map &m, const Creature &who, const tripoint_bub_ms &p );
 
 /**
  * Handles deducting moves, printing messages (only non-NPCs cause messages), actually closing it,

@@ -1,4 +1,6 @@
 #include "action.h"
+#include "fp3d_menu.h"
+#include "realtime_modal_input.h"
 
 #include <algorithm>
 #include <climits>
@@ -743,7 +745,63 @@ bool can_interact_at( action_id action, map &here, const tripoint_bub_ms &p )
     return can_interact_at( action, here, p );
 }
 
-action_id handle_action_menu( map &here )
+bool realtime::native_menu_action( action_id action )
+{
+    switch( action ) {
+        case ACTION_CAST_SPELL:
+        case ACTION_RECAST_SPELL:
+        case ACTION_MAP:
+        case ACTION_READ:
+        case ACTION_EAT:
+        case ACTION_OPEN_CONSUME:
+        case ACTION_SORT_ARMOR:
+        case ACTION_INVENTORY:
+        case ACTION_MISSIONS:
+        case ACTION_MESSAGES:
+        case ACTION_MORALE:
+        case ACTION_MEDICAL:
+        case ACTION_BODYSTATUS:
+        case ACTION_PL_INFO:
+        case ACTION_DIARY:
+        case ACTION_FACTIONS:
+        case ACTION_BIONICS:
+        case ACTION_MUTATIONS:
+        case ACTION_CONTROL_VEHICLE:
+        case ACTION_WAIT:
+        case ACTION_SLEEP:
+        case ACTION_ZONES:
+        case ACTION_LOOT:
+        case ACTION_WORKOUT:
+        case ACTION_GRAB:
+        case ACTION_MOVE_UP:
+        case ACTION_MOVE_DOWN:
+        case ACTION_HAUL:
+        case ACTION_HAUL_TOGGLE:
+        case ACTION_MEND:
+        case ACTION_DISASSEMBLE:
+        case ACTION_HELP:
+        case ACTION_WORLD_MODS:
+            return true;
+        default:
+            return false;
+    }
+}
+
+bool realtime::settings_menu_action( action_id action )
+{
+    switch( action ) {
+        case ACTION_OPTIONS:
+        case ACTION_KEYBINDINGS:
+        case ACTION_COLOR:
+        case ACTION_AUTOPICKUP:
+        case ACTION_AUTONOTES:
+            return true;
+        default:
+            return false;
+    }
+}
+
+static action_id action_menu( map &here, bool live )
 {
     const input_context ctxt = get_default_mode_input_context();
     std::string catgname;
@@ -980,6 +1038,9 @@ action_id handle_action_menu( map &here )
             REGISTER_ACTION( ACTION_LONGCRAFT );
             REGISTER_ACTION( ACTION_CONSTRUCT );
             REGISTER_ACTION( ACTION_DISASSEMBLE );
+            if( live ) {
+                REGISTER_ACTION( ACTION_MEND );
+            }
         } else if( category == _( "Info" ) ) {
             REGISTER_ACTION( ACTION_PL_INFO );
             REGISTER_ACTION( ACTION_MISSIONS );
@@ -1019,9 +1080,20 @@ action_id handle_action_menu( map &here )
             title += ": " + catgname;
         }
 
+        if( live ) {
+            entries.erase( std::remove_if( entries.begin(), entries.end(), []( const uilist_entry &entry ) {
+                if( entry.retval < 0 || entry.retval >= NUM_ACTIONS ) {
+                    return false;
+                }
+                const action_id action = static_cast<action_id>( entry.retval );
+                return action != ACTION_PICKUP && action != ACTION_MAP && action != ACTION_TOGGLE_RUN &&
+                       action != ACTION_RELOAD_WIELDED && !realtime::native_menu_action( action ) &&
+                       !realtime::settings_menu_action( action );
+            } ), entries.end() );
+        }
         int selection;
 #if defined(TILES) && defined(ENABLE_FP3D)
-        if( fp3d_compositor::view_3d() && fp3d_compositor::survival_menu_available() ) {
+        if( ( live || fp3d_compositor::view_3d() ) && fp3d_compositor::survival_menu_available() ) {
             // Navigation lives in the centre; keep all sectors for native choices.
             if( category != "back" ) { entries.pop_back(); }
             const auto selected = fp3d_quick_menu::show_paged( entries, title, wheel_pages[category] );
@@ -1036,7 +1108,7 @@ action_id handle_action_menu( map &here )
             selection = smenu.ret;
         }
 
-        if( selection < 0 || selection == NUM_ACTIONS ) {
+        if( selection < 0 || selection == NUM_ACTIONS || ( live && realtime::modal_input_interrupted() ) ) {
             return ACTION_NULL;
         } else if( selection == 2 * NUM_ACTIONS ) {
             if( category != "back" ) {
@@ -1053,6 +1125,16 @@ action_id handle_action_menu( map &here )
 
 #undef REGISTER_ACTION
 #undef REGISTER_CATEGORY
+}
+
+action_id handle_action_menu( map &here )
+{
+    return action_menu( here, false );
+}
+
+action_id realtime::show_action_categories( map &here )
+{
+    return action_menu( here, true );
 }
 
 action_id handle_main_menu()
@@ -1137,7 +1219,7 @@ std::optional<tripoint_rel_ms> choose_direction( const std::string &message,
     bool done = false;
     do {
         ui_manager::redraw();
-        action = ctxt.handle_input();
+        action = fp3d_menu::read( ctxt, {} );
         if( std::optional<tripoint_rel_ms> vec = ctxt.get_direction_rel_ms( action ) ) {
             FacingDirection &facing = get_player_character().facing;
             // Make player's sprite face left/right if interacting with something to the left or right

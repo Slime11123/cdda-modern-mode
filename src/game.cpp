@@ -1,10 +1,22 @@
+#include "fp3d_menu.h"
 #include "game.h"
+#include "realtime_furniture.h"
 #include "fp3d_save_preview.h"
+#include "fp3d_ui_language.h"
+#if defined(TILES) && defined(ENABLE_FP3D)
+#include "fp3d_multiplayer.h"
+#include "fp3d_multiplayer_characters.h"
+#include "fp3d_spawn.h"
+#include "fp3d_admission.h"
+#endif
 
 #if defined(ENABLE_FP3D)
 #include "fp3d_compositor.h"
+#include "fp3d_regression.h"
+#include "fp3d_walk_redraw.h"
 #include "fp3d_snapshot.h"
 #include "fp3d_input.h"
+#include "fp3d_npc_dialogue.h"
 #include "fp3d_entry.h"
 #include "fp3d_light_lab.h"
 #endif
@@ -33,6 +45,7 @@
 #include <queue>
 #include <set>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <tuple>
 #include <type_traits>
@@ -187,6 +200,16 @@
 #include "recipe.h"
 #include "recipe_dictionary.h"
 #include "ret_val.h"
+#include "realtime_player_simulation.h"
+#include "realtime_game_save.h"
+#include "realtime_item_work.h"
+#include "realtime_regions.h"
+#include "realtime_climbing.h"
+#include "realtime_weather.h"
+#include "realtime_modal_input.h"
+#include "realtime_robot.h"
+#include "realtime_collision.h"
+#include "realtime_vehicle.h"
 #include "rng.h"
 #include "safemode_ui.h"
 #include "scenario.h"
@@ -794,8 +817,27 @@ void game::reenter_fullscreen()
 /*
  * Initialize more stuff after mapbuffer is loaded.
  */
+bool modern_realtime_preview_available()
+{
+#if defined(TILES) && defined(ENABLE_FP3D)
+    const char *enabled = std::getenv( "CDDA_REALTIME_PREVIEW" );
+    return enabled && enabled[0] == '1' && enabled[1] == '\0';
+#else
+    return false;
+#endif
+}
+
 void game::setup()
 {
+    const WORLD *world = world_generator->active_world;
+    const bool realtime = world &&
+                          world->simulation_settings().mode == world_simulation_mode::modern_realtime;
+    if( realtime && !modern_realtime_preview_available() ) {
+        throw std::runtime_error( _( "This build cannot play modern realtime worlds yet." ) );
+    }
+#if defined(_WIN32) && defined(TILES) && defined(ENABLE_FP3D)
+    fp3d_npc_dialogue::reset();
+#endif
     new_game = true;
 #if defined(TILES) && defined(ENABLE_FP3D)
     fp3d_compositor::start_iris_world_loading();
@@ -828,6 +870,11 @@ void game::setup()
     next_npc_id = character_id( 1 );
     next_mission_id = 1;
     uquit = QUIT_NO;   // We haven't quit the game
+    realtime_interaction_interrupted = false;
+    realtime_world_scripts_loaded = false;
+    pending_realtime_population.reset();
+    pending_realtime_seat.reset();
+    realtime_checkpoint.reset();
     bVMonsterLookFire = true;
 
     // invalidate calendar caches in case we were previously playing
@@ -848,6 +895,7 @@ void game::setup()
 
     sounds::reset_sounds();
     clear_zombies();
+    critter_tracker->set_continuous_projection( realtime );
     critter_tracker->clear_npcs();
     faction_manager_ptr->clear();
     mission::clear_all();
@@ -875,6 +923,14 @@ void game::setup()
     // back to menu for save loading, new game etc
 }
 
+void game::initialize_turn_weather()
+{
+    new_game = false;
+    const std::string setting = get_option<std::string>( "ETERNAL_WEATHER" );
+    weather.weather_override = setting == "normal" ? WEATHER_NULL : weather_type_id( setting );
+    weather.set_nextweather( calendar::turn );
+}
+
 bool game::has_gametype() const
 {
     return gamemode && gamemode->id() != special_game_type::NONE;
@@ -891,6 +947,40 @@ void game::load_map( const tripoint_abs_sm &pos_sm,
     map &here = get_map();
 
     here.load( pos_sm, true, pump_events );
+    if( !critter_tracker->continuous_projection() || !pending_realtime_population ) {
+        return;
+    }
+    const auto population = std::move( pending_realtime_population );
+    population->get_int( "version" );
+    const bool switching = population->get_string( "owner" ) != u.get_save_id();
+    if( !population->read( "monsters", *critter_tracker ) ) {
+        population->throw_error( "Invalid realtime monster population" );
+    }
+    if( !switching ) {
+        return;
+    }
+
+    // A different survivor may be centered on another part of the world.
+    // Keep the overlap live and park the remainder in normal overmap storage.
+    const auto previous = critter_tracker->get_monsters_list();
+    for( const auto &mon : previous ) {
+        if( mon->is_dead() || mon->is_hallucination() ) {
+            remove_zombie( *mon );
+        } else if( !here.inbounds( mon->pos_abs() ) ) {
+            despawn_monster( *mon );
+        }
+    }
+    // Restore only individuals. Running static/group spawns again on load
+    // would alter a previously explored area just by switching characters.
+    const int bottom = here.supports_zlevels() ? -OVERMAP_DEPTH : pos_sm.z();
+    const int top = here.supports_zlevels() ? OVERMAP_HEIGHT : pos_sm.z();
+    for( int z = bottom; z <= top; ++z ) {
+        for( int x = 0; x < here.getmapsize(); ++x ) {
+            for( int y = 0; y < here.getmapsize(); ++y ) {
+                overmap_buffer.spawn_monster( pos_sm.xy() + tripoint_rel_sm( x, y, z ) );
+            }
+        }
+    }
 }
 
 void game::legacy_migrate_npctalk_var_prefix( global_variables::impl_t &map_of_vars )
@@ -923,9 +1013,25 @@ bool game::start_isolated_menu_game()
 }
 #endif
 
+static bool load_realtime_master( game &owner, const cata_path &master )
+{
+    return read_from_file( master, [&]( std::istream &in ) {
+        owner.unserialize_master( master, in );
+    } );
+}
+
 // Set up all default values for a new game
 bool game::start_game()
 {
+    if( const WORLD *world = world_generator->active_world;
+        world && world->simulation_settings().mode == world_simulation_mode::modern_realtime ) {
+        const auto id = realtime::new_character_save_id( *world, u.get_save_id() );
+        if( !id ) {
+            popup( _( "Failed to save game data" ) );
+            return false;
+        }
+        u.set_save_id( *id );
+    }
     if( !gamemode ) {
         gamemode = std::make_unique<special_game>();
     }
@@ -934,7 +1040,8 @@ bool game::start_game()
     new_game = true;
     start_calendar();
     weather.nextweather = calendar::turn;
-    safe_mode = ( get_option<bool>( "SAFEMODE" ) ? SAFE_MODE_ON : SAFE_MODE_OFF );
+    safe_mode = !critter_tracker->continuous_projection() && get_option<bool>( "SAFEMODE" ) ?
+                SAFE_MODE_ON : SAFE_MODE_OFF;
     mostseen = 0; // ...and mostseen is 0, we haven't seen any monsters yet.
     get_safemode().load_global();
 
@@ -946,7 +1053,20 @@ bool game::start_game()
     ui_manager::redraw();
     refresh_display();
 
-    load_master();
+    if( critter_tracker->continuous_projection() ) {
+        const cata_path master = PATH_INFO::world_base_save_path() / SAVE_MASTER;
+        // An existing world's clock and IDs must be restored before generating
+        // this survivor's profession items. Never replace an unreadable master.
+        if( ( !world_generator->active_world->world_saves.empty() || file_exist( master ) ) &&
+            !load_realtime_master( *this, master ) ) {
+            return false;
+        }
+        if( realtime_checkpoint ) {
+            calendar::start_of_game = calendar::turn;
+        }
+    } else {
+        load_master();
+    }
     u.setID( assign_npc_id() ); // should be as soon as possible, but *after* load_master
 
     // Make sure the items are added after the calendar is started
@@ -1058,12 +1178,21 @@ bool game::start_game()
         }
     }
 
+    std::unordered_set<const monster *> existing;
+    if( !spawn_near && critter_tracker->continuous_projection() ) {
+        for( const monster &critter : all_monsters() ) {
+            existing.insert( &critter );
+        }
+    }
     here.spawn_monsters( !spawn_near ); // Static monsters
 
     // Make sure that no monsters are near the player
     // This can happen in lab starts
     if( !spawn_near ) {
         for( monster &critter : all_monsters() ) {
+            if( existing.count( &critter ) ) {
+                continue;
+            }
             if( rl_dist( critter.pos_bub(), u.pos_bub() ) <= 5 ||
                 here.clear_path( critter.pos_bub(), u.pos_bub(), 40, 1, 100 ) ) {
                 remove_zombie( critter );
@@ -1194,6 +1323,15 @@ bool game::start_game()
         }
     }
 
+#if defined(TILES) && defined(ENABLE_FP3D)
+    // Scenario placement (including helicopter crashes) has finished.
+    if( const WORLD *initial_world = world_generator->active_world;
+        initial_world && initial_world->world_saves.empty() &&
+        initial_world->simulation_settings().mode == world_simulation_mode::modern_realtime &&
+        !fp3d_multiplayer::remember_origin( initial_world->folder_path(), u.pos_abs() ) ) {
+        DebugLog( D_WARNING, D_GAME ) << "Could not record multiplayer world origin";
+    }
+#endif
     get_event_bus().send<event_type::game_start>( getVersionString() );
     get_event_bus().send<event_type::game_avatar_new>( /*is_new_game=*/true, /*is_debug=*/false,
             u.getID(), u.name, u.male, u.prof->ident(), u.custom_profession );
@@ -1276,13 +1414,18 @@ vehicle *game::place_vehicle_nearby(
 void game::load_npcs()
 {
     map &here = get_map();
-    const int radius = HALF_MAPSIZE - 1;
     const tripoint_abs_sm abs_sub( here.get_abs_sub() );
     const half_open_rectangle<point_abs_sm> map_bounds( abs_sub.xy(), abs_sub.xy() + point( MAPSIZE,
             MAPSIZE ) );
     // uses submap coordinates
     std::vector<shared_ptr_fast<npc>> just_added;
-    for( const auto &temp : overmap_buffer.get_npcs_near_player( radius ) ) {
+    // During long-distance respawn the destination map is loaded before the
+    // avatar moves. Include the perimeter where overmap travellers enter.
+    const int half = here.getmapsize() / 2;
+    const auto nearby = critter_tracker->continuous_projection() ?
+                        overmap_buffer.get_npcs_near( abs_sub + point( half, half ), half ) :
+                        overmap_buffer.get_npcs_near_player( HALF_MAPSIZE - 1 );
+    for( const auto &temp : nearby ) {
         const character_id &id = temp->getID();
         const auto found = std::find_if( critter_tracker->active_npc.begin(),
                                          critter_tracker->active_npc.end(),
@@ -1327,12 +1470,16 @@ void game::load_npcs()
     }
 
     npcs_dirty = false;
+    if( &here == &reality_bubble() ) {
+        realtime::load_region_npcs( *this );
+    }
 }
 
 void game::load_npcs( map *here )
 {
+    const bool remote = realtime::is_guest_region( *here );
     const int mapsize = here->getmapsize();
-    const int radius = mapsize / 2 - 1;
+    const int radius = remote ? mapsize / 2 : mapsize / 2 - 1;
     const tripoint_abs_sm abs_sub( here->get_abs_sub() );
     const tripoint_abs_sm center = abs_sub + point_rel_sm{radius, radius};
     const half_open_rectangle<point_abs_sm> map_bounds( abs_sub.xy(), abs_sub.xy() + point( mapsize,
@@ -1340,6 +1487,10 @@ void game::load_npcs( map *here )
     // uses submap coordinates
     std::vector<shared_ptr_fast<npc>> just_added;
     for( const auto &temp : overmap_buffer.get_npcs_near( center, radius ) ) {
+        if( remote && ( !here->inbounds( temp->pos_abs() ) ||
+                        reality_bubble().inbounds( temp->pos_abs() ) ) ) {
+            continue;
+        }
         const character_id &id = temp->getID();
         const auto found = std::find_if( critter_tracker->active_npc.begin(),
                                          critter_tracker->active_npc.end(),
@@ -1383,7 +1534,9 @@ void game::load_npcs( map *here )
         npc->on_load( here );
     }
 
-    npcs_dirty = false;
+    if( !remote ) {
+        npcs_dirty = false;
+    }
 }
 
 void game::on_witness_theft( const item &target )
@@ -1605,7 +1758,11 @@ void game::catch_a_monster( monster *fish, const tripoint_bub_ms &pos, Character
     //spawn the corpse, rotten by a part of the duration
     here.add_item_or_charges( pos, item::make_corpse( fish->type->id, calendar::turn + rng( 0_turns,
                               catch_duration ) ) );
-    if( u.sees( here, pos ) ) {
+    // The last fish goes through the same personal log as the rest of the catch.
+    // A guest can be fishing outside the host's visible map.
+    if( critter_tracker->continuous_projection() && p && p != &u ) {
+        p->add_msg_if_player( m_good, _( "You caught a %s." ), fish->type->nname() );
+    } else if( u.sees( here, pos ) ) {
         u.add_msg_if_player( m_good, _( "You caught a %s." ), fish->type->nname() );
     }
     //quietly kill the caught
@@ -1629,6 +1786,25 @@ static bool cancel_auto_move( Character &you, const std::string &text )
 
 bool game::cancel_activity_or_ignore_query( const distraction_type type, const std::string &text )
 {
+    if( critter_tracker->continuous_projection() ) {
+        add_msg( m_warning, text );
+        if( type != distraction_type::attacked ) {
+            return false;
+        }
+        realtime_interaction_interrupted = true;
+        if( u.get_effect_dur( STATIC( efftype_id( "sleep" ) ) ) > 0_turns &&
+            !u.has_effect( STATIC( efftype_id( "narcosis" ) ) ) ) {
+            u.wake_up();
+        }
+        const bool interrupted = u.activity || u.has_destination();
+        if( u.has_destination() ) {
+            u.abort_automove();
+        }
+        if( u.activity ) {
+            u.cancel_activity();
+        }
+        return interrupted;
+    }
     if( u.has_distant_destination() ) {
         if( cancel_auto_move( u, text ) ) {
             return true;
@@ -1684,6 +1860,10 @@ bool game::cancel_activity_or_ignore_query( const distraction_type type, const s
 
 bool game::portal_storm_query( const distraction_type type, const std::string &text )
 {
+    if( critter_tracker->continuous_projection() ) {
+        add_msg( m_warning, text );
+        return false;
+    }
     if( u.has_distant_destination() ) {
         if( cancel_auto_move( u, text ) ) {
             return true;
@@ -1725,6 +1905,10 @@ bool game::portal_storm_query( const distraction_type type, const std::string &t
 
 bool game::cancel_activity_query( const std::string &text )
 {
+    if( critter_tracker->continuous_projection() ) {
+        add_msg( m_warning, text );
+        return false;
+    }
     if( u.has_destination() ) {
         if( cancel_auto_move( u, text ) ) {
             return true;
@@ -1927,6 +2111,10 @@ static void update_faction_api( npc *guy )
 void game::validate_linked_vehicles()
 {
     map &here = get_map();
+    if( get_creature_tracker().continuous_projection() ) {
+        realtime::restore_towing_links( here );
+        return;
+    }
 
     for( wrapped_vehicle &veh : here.get_vehicles() ) {
         vehicle *v = veh.v;
@@ -3026,7 +3214,7 @@ bool game::is_game_over()
     }
     if( uquit == QUIT_DIED ) {
         if( u.in_vehicle ) {
-            here.unboard_vehicle( u.pos_bub() );
+            here.unboard_passenger( u, u.pos_bub() );
         }
         u.place_corpse( &here );
         return true;
@@ -3034,7 +3222,7 @@ bool game::is_game_over()
     if( uquit == QUIT_SUICIDE ) {
         bury_screen();
         if( u.in_vehicle ) {
-            here.unboard_vehicle( u.pos_bub() );
+            here.unboard_passenger( u, u.pos_bub() );
         }
         return true;
     }
@@ -3197,7 +3385,7 @@ class modern_death_window : public cataimgui::window
     public:
         modern_death_window( std::string &words, bool can_watch, bool auto_watch,
                              const std::vector<std::pair<std::string, std::string>> &endings ) :
-            cataimgui::window( _( "Death summary" ), ImGuiWindowFlags_NoCollapse ),
+            cataimgui::window( fp3d_ui::text( "Death summary", "死亡结算" ), ImGuiWindowFlags_NoCollapse ),
             last_words( words ), watch_allowed( can_watch ), watch_default( auto_watch ),
             epilogues( endings ) {}
         death_menu_action choice = death_menu_action::none;
@@ -3207,30 +3395,30 @@ class modern_death_window : public cataimgui::window
         }
         void draw_controls() override {
             avatar &u = get_avatar();
-            ImGui::TextColored( ImVec4( .82f, .36f, .30f, 1.f ), "%s", _( "You died" ) );
+            ImGui::TextColored( ImVec4( .82f, .36f, .30f, 1.f ), "%s", fp3d_ui::text( "You died", "你死了" ) );
             ImGui::Separator();
             ImGui::TextWrapped( "%s", u.disp_name().c_str() );
-            ImGui::Text( "%s: %s", _( "Survival time" ),
+            ImGui::Text( "%s: %s", fp3d_ui::text( "Survival time", "存活时间" ),
                          to_string( calendar::turn - calendar::start_of_game ).c_str() );
             const kill_tracker &kills = g->get_kill_tracker();
-            ImGui::Text( "%s: %d", _( "Total kills" ), kills.total_kill_count() );
-            ImGui::TextWrapped( "%s: %s", _( "Time of death" ), to_string( calendar::turn ).c_str() );
+            ImGui::Text( "%s: %d", fp3d_ui::text( "Total kills", "总击杀数" ), kills.total_kill_count() );
+            ImGui::TextWrapped( "%s: %s", fp3d_ui::text( "Time of death", "死亡时间" ), to_string( calendar::turn ).c_str() );
             const Creature *killer = u.get_killer();
             if( killer && g->get_creature_if( [killer]( const Creature &c ) { return &c == killer; } ) ) {
-                ImGui::TextWrapped( "%s: %s", _( "Killed by" ), killer->disp_name().c_str() );
+                ImGui::TextWrapped( "%s: %s", fp3d_ui::text( "Killed by", "击杀者" ), killer->disp_name().c_str() );
             }
             ImGui::Separator();
             const float bottom = ImGui::GetFrameHeightWithSpacing() * 5.f;
             if( ImGui::BeginChild( "death_summary_details", ImVec2( 0, -bottom ), true ) ) {
                 if( ImGui::BeginTabBar( "death_summary_tabs" ) ) {
-                    if( ImGui::BeginTabItem( _( "Overview" ) ) ) {
-                        ImGui::TextWrapped( "%s: %s", _( "Location" ),
+                    if( ImGui::BeginTabItem( fp3d_ui::text( "Overview", "概览" ) ) ) {
+                        ImGui::TextWrapped( "%s: %s", fp3d_ui::text( "Location", "地点" ),
                                             u.pos_abs_omt().to_string().c_str() );
-                        ImGui::Text( "%s: %d", _( "Monster kills" ), kills.monster_kill_count() );
-                        ImGui::Text( "%s: %d", _( "NPC kills" ), kills.npc_kill_count() );
+                        ImGui::Text( "%s: %d", fp3d_ui::text( "Monster kills", "怪物击杀数" ), kills.monster_kill_count() );
+                        ImGui::Text( "%s: %d", fp3d_ui::text( "NPC kills", "NPC 击杀数" ), kills.npc_kill_count() );
                         ImGui::EndTabItem();
                     }
-                    if( ImGui::BeginTabItem( _( "Kills" ) ) ) {
+                    if( ImGui::BeginTabItem( fp3d_ui::text( "Kills", "击杀记录" ) ) ) {
                         for( const auto &entry : kills.kills ) {
                             ImGui::TextWrapped( "%s: %d", entry.first.obj().nname().c_str(), entry.second );
                         }
@@ -3239,15 +3427,15 @@ class modern_death_window : public cataimgui::window
                         }
                         ImGui::EndTabItem();
                     }
-                    if( ImGui::BeginTabItem( _( "Messages" ) ) ) {
+                    if( ImGui::BeginTabItem( fp3d_ui::text( "Messages", "消息" ) ) ) {
                         for( const auto &message : Messages::recent_messages( Messages::size() ) ) {
                             ImGui::TextWrapped( "%s  %s", message.first.c_str(), message.second.c_str() );
                         }
                         ImGui::EndTabItem();
                     }
-                    if( ImGui::BeginTabItem( _( "Epilogues" ) ) ) {
+                    if( ImGui::BeginTabItem( fp3d_ui::text( "Epilogues", "后日谈" ) ) ) {
                         if( epilogues.empty() ) {
-                            ImGui::TextWrapped( "%s", _( "No epilogues." ) );
+                            ImGui::TextWrapped( "%s", fp3d_ui::text( "No epilogues.", "暂无后日谈。" ) );
                         }
                         for( const auto &ending : epilogues ) {
                             ImGui::TextColored( ImVec4( .88f, .66f, .32f, 1.f ), "%s", ending.first.c_str() );
@@ -3260,23 +3448,23 @@ class modern_death_window : public cataimgui::window
                 }
             }
             ImGui::EndChild();
-            ImGui::TextUnformatted( _( "Last Words:" ) );
+            ImGui::TextUnformatted( fp3d_ui::text( "Last Words:", "遗言：" ) );
             ImGui::SetNextItemWidth( -1 );
             ImGui::InputText( "##modern_last_words", &last_words );
-            if( ImGui::Button( _( "Your scores" ) ) ) {
+            if( ImGui::Button( fp3d_ui::text( "Your scores", "你的分数" ) ) ) {
                 choice = death_menu_action::scores;
             }
             ImGui::SameLine();
-            if( ImGui::Button( _( "Open diary" ) ) ) {
+            if( ImGui::Button( fp3d_ui::text( "Open diary", "打开日记" ) ) ) {
                 choice = death_menu_action::diary;
             }
             if( watch_allowed ) {
-                if( ImGui::Button( _( "Watch the last moments of your life" ) ) ) {
+                if( ImGui::Button( fp3d_ui::text( "Watch the last moments of your life", "观看生前最后时刻" ) ) ) {
                     choice = death_menu_action::watch;
                 }
             }
             if( !watch_default ) {
-                if( ImGui::Button( _( "Return to main menu" ) ) ) {
+                if( ImGui::Button( fp3d_ui::text( "Return to main menu", "返回主菜单" ) ) ) {
                     choice = death_menu_action::finish;
                 }
             }
@@ -3424,22 +3612,23 @@ void game::load_master()
     } );
 }
 
-bool game::load( const std::string &world )
+bool game::load( const std::string &world_name )
 {
+    // The input may refer to an entry in the registry that init() replaces.
+    // Release the previous world's options before invalidating that registry.
+    const std::string world = world_name;
+    world_generator->set_active_world( nullptr );
     world_generator->init();
+    const auto selected = realtime::startup_character_id( *world_generator, world );
+    if( !selected ) {
+        return false;
+    }
     WORLD *const wptr = world_generator->get_world( world );
-    if( !wptr ) {
-        return false;
-    }
-    if( wptr->world_saves.empty() ) {
-        debugmsg( "world '%s' contains no saves", world );
-        return false;
-    }
 
     try {
         world_generator->set_active_world( wptr );
         g->setup();
-        if( !g->load( wptr->world_saves.front() ) ) {
+        if( !g->load( save_t::from_save_id( *selected ) ) ) {
             return false;
         }
     } catch( const std::exception &err ) {
@@ -3450,6 +3639,51 @@ bool game::load( const std::string &world )
     return true;
 }
 
+static void restore_local_seat( map &area, avatar &rider, const realtime::saved_seat &saved )
+{
+    if( !rider.in_vehicle || rider.is_dead_state() ) {
+        return;
+    }
+    if( vehicle *native = realtime::passenger_vehicle( area, rider ) ) {
+        const int index = realtime::passenger_seat( *native, rider );
+        auto &part = native->part( index );
+        if( native->realtime_entity_id == saved.chassis && part.realtime_part_id == saved.part &&
+            part.is_available() ) {
+            // Same driver's own save. Keep the native controls and exact pose.
+            return;
+        }
+        // Only this character's stale reservation may be released here.
+        part.remove_flag( vp_flag::passenger_flag );
+        part.passenger_id = character_id();
+        native->invalidate_mass();
+    }
+    rider.controlling_vehicle = false;
+    if( rider.activity.id().str() == "ACT_AUTODRIVE" ||
+        rider.activity.id().str() == "ACT_START_ENGINES" ) {
+        rider.cancel_activity();
+    }
+    if( realtime::rejoin_seat( area, rider, saved ) ) {
+        return;
+    }
+    rider.in_vehicle = false;
+    rider.clear_destination();
+#if defined(TILES) && defined(ENABLE_FP3D)
+    // Another survivor may have moved the car, replaced the part or taken
+    // this seat. Do not leave the returning player inside an occupied part.
+    const auto origin = rider.pos_abs();
+    if( area.veh_at( area.get_bub( origin ) ) || !area.passable( area.get_bub( origin ) ) ||
+        get_creature_tracker().creature_at( origin ) != &rider ) {
+        for( const auto &tile : area.points_in_radius( area.get_bub( origin ), 6 ) ) {
+            if( fp3d_multiplayer::safe_spawn( area.get_abs( tile ), {} ) ) {
+                rider.setpos( area, tile, false );
+                rider.set_realtime_tile_position( 0.5, 0.5 );
+                break;
+            }
+        }
+    }
+#endif
+}
+
 bool game::load( const save_t &name )
 {
     map &here = get_map();
@@ -3458,6 +3692,15 @@ bool game::load( const save_t &name )
     const cata_path save_file_path = PATH_INFO::world_base_save_path() /
                                      ( name.base_path() + SAVE_EXTENSION );
 
+    const bool live = critter_tracker->continuous_projection();
+    if( live ) {
+        const auto record = world_generator->active_world->has_compression_enabled() ?
+                            save_file_path + zzip_suffix : save_file_path;
+        // Opening a missing archive with zzip::load would create an empty save.
+        if( !realtime::save_record_present( record.get_unrelative_path() ) ) {
+            return false;
+        }
+    }
     bool abort = false;
 
     using named_entry = std::pair<std::string, std::function<void()>>;
@@ -3465,8 +3708,11 @@ bool game::load( const save_t &name )
             {
                 _( "Master save" ), [&]()
                 {
-                    // Now load up the master game data; factions (and more?)
-                    load_master();
+                    if( live ) {
+                        abort = !load_realtime_master( *this, worldpath / SAVE_MASTER );
+                    } else {
+                        load_master();
+                    }
                 }
             },
             {
@@ -3536,7 +3782,8 @@ bool game::load( const save_t &name )
                         gamemode = std::make_unique<special_game>();
                     }
 
-                    safe_mode = get_option<bool>( "SAFEMODE" ) ? SAFE_MODE_ON : SAFE_MODE_OFF;
+                    safe_mode = !critter_tracker->continuous_projection() && get_option<bool>( "SAFEMODE" ) ?
+                                SAFE_MODE_ON : SAFE_MODE_OFF;
                     mostseen = 0; // ...and mostseen is 0, we haven't seen any monsters yet.
 
                     init_autosave();
@@ -3554,6 +3801,10 @@ bool game::load( const save_t &name )
                     validate_mounted_npcs();
                     validate_camps();
                     validate_linked_vehicles();
+                    if( live && pending_realtime_seat ) {
+                        restore_local_seat( here, u, *pending_realtime_seat );
+                        pending_realtime_seat.reset();
+                    }
                     update_map( u );
                     for( item *&e : u.inv_dump() ) {
                         e->set_owner( get_player_character() );
@@ -3600,6 +3851,13 @@ bool game::load( const save_t &name )
                     }
 
                     effect_on_conditions::load_existing_character( u );
+                    if( live ) {
+                        // The previous world or the loading UI may have cached
+                        // sunlight before the realtime master restored its clock.
+                        // An activity can run before the first rendered frame.
+                        reset_light_level();
+                        here.invalidate_visibility_cache();
+                    }
                     // recalculate light level for correctly resuming crafting and disassembly
                     here.build_map_cache( here.get_abs_sub().z() );
                 }
@@ -3848,6 +4106,9 @@ bool game::save_player_data()
         std::filesystem::path tmp_path = save_path;
         tmp_path.concat( ".tmp" ); // NOLINT(cata-u8-path)
         std::optional<zzip> z = zzip::load( save_path );
+        if( !z ) {
+            return false;
+        }
         saved_data = z->add_file( ( playerfile + SAVE_EXTENSION ).get_unrelative_path().filename(),
                                   save.str() );
         if( saved_data && z->compact_to( tmp_path, 2.0 ) ) {
@@ -3859,19 +4120,26 @@ bool game::save_player_data()
             serialize_json( fout );
         }, _( "player data" ) );
     }
-    const bool saved_map_memory = u.save_map_memory();
+    return saved_data;
+}
+
+static bool save_character_details( [[maybe_unused]] game &session, avatar &player,
+                                    memorial_logger &log )
+{
+    const cata_path playerfile = PATH_INFO::player_base_save_path();
+    const bool saved_map_memory = player.save_map_memory();
     const bool saved_log = write_to_file( playerfile + SAVE_EXTENSION_LOG, [&](
     std::ostream & fout ) {
-        memorial().save( fout );
+        log.save( fout );
     }, _( "player memorial" ) );
 #if defined(__ANDROID__)
     const bool saved_shortcuts = write_to_file( playerfile + SAVE_EXTENSION_SHORTCUTS, [&](
     std::ostream & fout ) {
-        save_shortcuts( fout );
+        session.save_shortcuts( fout );
     }, _( "quick shortcuts" ) );
 #endif
-    const bool saved_diary = u.get_avatar_diary()->store();
-    return saved_data && saved_map_memory && saved_log && saved_diary
+    const bool saved_diary = player.get_avatar_diary()->store();
+    return saved_map_memory && saved_log && saved_diary
 #if defined(__ANDROID__)
            && saved_shortcuts
 #endif
@@ -3991,13 +4259,36 @@ bool game::save()
             std::chrono::steady_clock::now() - time_of_last_load );
     std::chrono::seconds total_time_played = time_played_at_last_load + time_since_load;
     events().send<event_type::game_save>( time_since_load, total_time_played );
+    WORLD &world = *world_generator->active_world;
+    const bool live = world.simulation_settings().mode == world_simulation_mode::modern_realtime;
     try {
-        if( !save_player_data() ||
+#if defined(TILES) && defined(ENABLE_FP3D)
+        if( !fp3d_multiplayer::admission_server::prepare_item_save() ) {
+            popup( fp3d_ui::text( "Could not save multiplayer item identities.",
+                                  "无法保存联机物品编号。" ) );
+            return false;
+        }
+#endif
+        std::optional<realtime::pending_game_save> pending;
+        if( live ) {
+            pending.emplace( ( PATH_INFO::player_base_save_path() + SAVE_EXTENSION ).get_unrelative_path(),
+                             world.has_compression_enabled() );
+            if( !pending->prepare( [this]( std::ostream &out ) {
+                serialize_json( out );
+            }, [this]( std::ostream &out ) {
+                serialize_master( out );
+            } ) ) {
+                add_msg( m_bad, _( "Failed to save game data" ) );
+                return false;
+            }
+        }
+        if( ( !live && !save_player_data() ) ||
+            !save_character_details( *this, u, memorial() ) ||
             !save_achievements() ||
-            !save_factions_missions_npcs() ||
+            ( !live && !save_factions_missions_npcs() ) ||
             !save_maps() ||
-            !get_auto_pickup().save_character() ||
-            !get_auto_notes_settings().save( true ) ||
+            !get_auto_pickup().save_character( live ) ||
+            !get_auto_notes_settings().save( true, live ) ||
             !get_safemode().save_character() ||
             !zone_manager::get_manager().save_zones() ||
             !write_to_file( PATH_INFO::world_base_save_path() / "uistate.json", [&](
@@ -4005,13 +4296,37 @@ bool game::save()
         JsonOut jsout( fout );
             uistate.serialize( jsout );
         }, _( "uistate data" ) ) ) {
-            debugmsg( "game not saved" );
+            if( live ) {
+                add_msg( m_bad, _( "Failed to save game data" ) );
+            } else {
+                debugmsg( "game not saved" );
+            }
             return false;
         } else {
-            world_generator->last_world_name = world_generator->active_world->world_name;
-            world_generator->last_character_name = u.name;
+#if defined(TILES) && defined(ENABLE_FP3D)
+            if( fp3d_multiplayer::session_phase() == fp3d_multiplayer::phase::hosting &&
+                ( !fp3d_multiplayer::admission_server::save_all( pending ? &*pending : nullptr ) ||
+                  !fp3d_multiplayer::save_host_character( PATH_INFO::world_base_save_path(), u,
+                          realtime_authority ? realtime_authority->checkpoint().view_heading : 90.0,
+                          pending ? &*pending : nullptr ) ) ) {
+                popup( fp3d_ui::text( "Could not save multiplayer character details.",
+                                      "无法保存联机角色信息。" ) );
+                return false;
+            }
+#endif
+            if( pending && !pending->commit() ) {
+                add_msg( m_bad, _( "Failed to save game data" ) );
+                return false;
+            }
+#if defined(TILES) && defined(ENABLE_FP3D)
+            if( pending && fp3d_multiplayer::session_phase() == fp3d_multiplayer::phase::hosting ) {
+                fp3d_multiplayer::admission_server::mark_memory_saved();
+            }
+#endif
+            world_generator->last_world_name = world.world_name;
+            world_generator->last_character_name = live ? u.get_save_id() : u.name;
             world_generator->save_last_world_info();
-            world_generator->active_world->add_save( save_t::from_save_id( u.get_save_id() ) );
+            world.add_save( save_t::from_save_id( u.get_save_id() ) );
 #if defined(TILES) && defined(ENABLE_FP3D)
             fp3d_save_preview::record();
 #endif
@@ -4027,9 +4342,20 @@ bool game::save()
 #endif
             return true;
         }
-    } catch( std::ios::failure & ) {
-        popup( _( "Failed to save game data" ) );
+    } catch( const std::ios::failure & ) {
+        if( live ) {
+            add_msg( m_bad, _( "Failed to save game data" ) );
+        } else {
+            popup( _( "Failed to save game data" ) );
+        }
         return false;
+    } catch( const std::exception &err ) {
+        if( live ) {
+            DebugLog( D_ERROR, DC_ALL ) << "Realtime save failed: " << err.what();
+            add_msg( m_bad, _( "Failed to save game data" ) );
+            return false;
+        }
+        throw;
     }
 }
 
@@ -4527,6 +4853,7 @@ void game::draw( ui_adaptor &ui )
     }
 #endif
     ter_view_p.z() = ( u.pos_bub() + u.view_offset ).z();
+    bool deferred_walk = false;
 #if defined(ENABLE_FP3D)
     const bool capture_3d = fp3d_compositor::active() && ter_view_p.z() == u.posz();
     const bool capture_gpu_qa = fp3d_compositor::gpu_world_qa_requested() &&
@@ -4538,7 +4865,18 @@ void game::draw( ui_adaptor &ui )
     } else
 #endif
     {
+#if defined(TILES) && defined(ENABLE_FP3D)
+        std::optional<fp3d_regression::turn_probe> draw_cost;
+        if( critter_tracker->continuous_projection() && fp3d_regression::sampling_realtime_frames() ) {
+            draw_cost.emplace( "realtime_2d_draw_map_cache" );
+        }
+#endif
         here.build_map_cache( ter_view_p.z() );
+#if defined(TILES) && defined(ENABLE_FP3D)
+        if( draw_cost ) {
+            draw_cost->stage( "realtime_2d_draw_visibility" );
+        }
+#endif
         here.update_visibility_cache( ter_view_p.z() );
     }
 
@@ -4550,7 +4888,12 @@ void game::draw( ui_adaptor &ui )
         // The overhead camera asks the capture to lift the avatar's own ceiling
         // and the storeys above it. Live camera geometry retains those surfaces;
         // rendering and picking share the same cut mask for instant restoration.
-        fp3d_compositor::publish_camera( u, here, fp3d_compositor::overhead() );
+        deferred_walk = fp3d::walk_redraw::may_defer && !capture_gpu_qa &&
+                        !is_looking && u.view_offset == tripoint_rel_ms::zero &&
+                        is_draw_tiles_mode() && fp3d_compositor::queue_walk_snapshot( u.pos_abs() );
+        if( !deferred_walk ) {
+            fp3d_compositor::publish_camera( u, here, fp3d_compositor::overhead() );
+        }
     } else if( fp3d_compositor::uses_hud() &&
                fp3d_compositor::controls() != fp3d_input::mode::first_person_3d ) {
         fp3d_compositor::publish_hud( fp3d_hud::capture( u ) );
@@ -4559,7 +4902,13 @@ void game::draw( ui_adaptor &ui )
         fp3d_compositor::capture_gpu_world_qa( u, here );
     }
 #endif
-    draw_ter();
+    if( deferred_walk ) {
+        // The last completed 3D texture remains on screen. The stale scene
+        // center must not make draw_ter fall back to redrawing native 2D.
+        ter_view_p = u.pos_bub( here ) + u.view_offset;
+    } else {
+        draw_ter();
+    }
     for( auto it = draw_callbacks.begin(); it != draw_callbacks.end(); ) {
         shared_ptr_fast<draw_callback_t> cb = it->lock();
         if( cb ) {
@@ -4568,6 +4917,9 @@ void game::draw( ui_adaptor &ui )
         } else {
             it = draw_callbacks.erase( it );
         }
+    }
+    if( critter_tracker->continuous_projection() ) {
+        draw_realtime_combat_effects( here );
     }
     draw_async_anim_curses();
     // Only draw blinking symbols when in active phase
@@ -4896,6 +5248,22 @@ Creature *game::is_hostile_very_close( bool dangerous )
 
 Creature *game::is_hostile_within( int distance, bool dangerous )
 {
+    if( critter_tracker->continuous_projection() && !dangerous ) {
+        const tripoint_abs_ms origin = u.pos_abs();
+        const auto &from = u.realtime_tile_position();
+        const map &here = get_map();
+        return get_creature_if( [&]( const Creature & critter ) {
+            if( &critter == &u || critter.is_dead_state() ||
+                square_dist( origin, critter.pos_abs() ) > distance + 1 ) {
+                return false;
+            }
+            const auto delta = critter.pos_abs() - origin;
+            const auto &to = critter.realtime_tile_position();
+            return std::hypot( delta.x() + to[0] - from[0], delta.y() + to[1] - from[1],
+                               static_cast<double>( delta.z() ) ) <= distance &&
+                   u.attitude_to( critter ) == Creature::Attitude::HOSTILE && u.sees( here, critter );
+        } );
+    }
     for( Creature *&critter : u.get_visible_creatures( distance ) ) {
         if( u.attitude_to( *critter ) == Creature::Attitude::HOSTILE ) {
             if( dangerous ) {
@@ -5014,6 +5382,18 @@ std::unordered_set<tripoint_bub_ms> game::get_fishable_locations_bub( int distan
 std::vector<monster *> game::get_fishable_monsters( std::unordered_set<tripoint_abs_ms>
         &fishable_locations )
 {
+    if( critter_tracker->continuous_projection() ) {
+        // The rod keeps the connected water body in absolute coordinates. Only
+        // the fish move between attempts, so avoid remapping every water tile.
+        std::vector<monster *> fish;
+        for( monster &critter : all_monsters() ) {
+            if( critter.has_flag( mon_flag_FISHABLE ) && !critter.is_dead_state() &&
+                fishable_locations.count( critter.pos_abs() ) ) {
+                fish.push_back( &critter );
+            }
+        }
+        return fish;
+    }
     const map &here = get_map();
     std::unordered_set<tripoint_bub_ms> temp;
 
@@ -5247,7 +5627,8 @@ void game::mon_info_update( )
         if( safe_mode == SAFE_MODE_ON ) {
             set_safe_mode( SAFE_MODE_STOP );
         }
-    } else if( calendar::turn > previous_turn && get_option<bool>( "AUTOSAFEMODE" ) &&
+    } else if( !critter_tracker->continuous_projection() && calendar::turn > previous_turn &&
+               get_option<bool>( "AUTOSAFEMODE" ) &&
                newseen == 0 ) { // Auto safe mode, but only if it's a new turn
         turnssincelastmon += calendar::turn - previous_turn;
         time_duration auto_safe_mode =
@@ -5596,10 +5977,8 @@ shared_ptr_fast<T> game::shared_from( const T &critter )
         return std::dynamic_pointer_cast<T>( u_shared_ptr );
     }
     if( critter.is_monster() ) {
-        if( const shared_ptr_fast<monster> mon_ptr = critter_tracker->find( critter.pos_abs() ) ) {
-            if( static_cast<const Creature *>( mon_ptr.get() ) == static_cast<const Creature *>( &critter ) ) {
-                return std::dynamic_pointer_cast<T>( mon_ptr );
-            }
+        if( const monster *mon = critter.as_monster() ) {
+            return std::dynamic_pointer_cast<T>( critter_tracker->shared_monster( *mon ) );
         }
     }
     if( critter.is_npc() ) {
@@ -5981,6 +6360,26 @@ bool game::swap_critters( Creature &a, Creature &b )
         return true;
     }
     creature_tracker &creatures = get_creature_tracker();
+    if( creatures.continuous_projection() ) {
+        monster *first_monster = a.as_monster();
+        monster *second_monster = b.as_monster();
+        if( first_monster && second_monster ) {
+            // A projected tile can contain several monsters. Check and exchange
+            // the two actual occupants, including their offsets within each tile.
+            if( !creatures.is_present( first_monster ) || !creatures.is_present( second_monster ) ) {
+                return false;
+            }
+            creatures.swap_positions( *first_monster, *second_monster );
+            if( realtime_authority ) {
+                realtime_authority->sync_monster_position( *first_monster );
+                realtime_authority->sync_monster_position( *second_monster );
+            }
+            return true;
+        }
+        if( creatures.creature_at( a_pos ) != &a || creatures.creature_at( b_pos ) != &b ) {
+            return false;
+        }
+    }
     if( creatures.creature_at( a_pos ) != &a ) {
         if( creatures.creature_at( a_pos ) == nullptr ) {
             debugmsg( "Tried to swap %s and %s when the latter isn't present at its own location %s.",
@@ -6033,11 +6432,11 @@ bool game::swap_critters( Creature &a, Creature &b )
     const tripoint_bub_ms other_npc_pos = second.pos_bub( );
 
     if( u_or_npc->in_vehicle ) {
-        here.unboard_vehicle( u_or_npc_pos );
+        here.unboard_passenger( *u_or_npc, u_or_npc_pos );
     }
 
     if( other_npc && other_npc->in_vehicle ) {
-        here.unboard_vehicle( other_npc_pos );
+        here.unboard_passenger( *other_npc, other_npc_pos );
     }
 
     tripoint_bub_ms temp = second.pos_bub( );
@@ -6251,15 +6650,52 @@ void game::save_cyborg( item *cyborg, const tripoint_bub_ms &couch_pos, Characte
 
 }
 
+static void assign_vehicle_work( map &here, avatar &who, const safe_reference<vehicle> &target,
+                                 player_activity &act )
+{
+    if( !act ) {
+        return;
+    }
+    if( get_creature_tracker().continuous_projection() ) {
+        if( realtime::modal_input_interrupted() || !target || who.activity ) {
+            return;
+        }
+        if( act.id() == activity_id( "ACT_VEHICLE" ) &&
+            !realtime::bind_vehicle_work( who, here, *target, act ) ) {
+            add_msg( m_info, fp3d_ui::text( "Cannot start vehicle work here. Check the part and your distance.",
+                                           "无法开始作业，请检查车辆零件和距离。" ) );
+            return;
+        }
+        if( act.id() == activity_id( "ACT_VEHICLE" ) && act.index == 'f' &&
+            act.targets.size() == 2 && act.position > 1 && realtime::live_menu_active() ) {
+            const auto valid = [&] {
+                return target && !who.activity && !realtime::modal_input_interrupted() &&
+                       realtime::validate_vehicle_work( who, here, act );
+            };
+            realtime::scoped_menu_target guard( valid );
+            const int limit = act.position;
+            int amount = limit;
+            do {
+                if( !query_int( amount, true, fp3d_ui::text( "Amount to transfer (1–%d)", "转移数量（1–%d）" ),
+                                limit ) || !valid() ) {
+                    return;
+                }
+            } while( amount < 1 || amount > limit );
+            act.position = amount;
+        }
+    } else {
+        who.set_moves( 0 );
+    }
+    who.assign_activity( act );
+}
+
 void game::exam_appliance( vehicle &veh, const point_rel_ms &c )
 {
     map &here = get_map();
 
+    const auto target = veh.get_safe_reference();
     player_activity act = veh_app_interact::run( here, veh, c );
-    if( act ) {
-        u.set_moves( 0 );
-        u.assign_activity( act );
-    }
+    assign_vehicle_work( here, u, target, act );
 }
 
 void game::exam_vehicle( vehicle &veh, const point_rel_ms &c )
@@ -6270,11 +6706,9 @@ void game::exam_vehicle( vehicle &veh, const point_rel_ms &c )
         add_msg( m_info, _( "This is your %s" ), veh.name );
         return;
     }
+    const auto target = veh.get_safe_reference();
     player_activity act = veh_interact::run( here, veh, c );
-    if( act ) {
-        u.set_moves( 0 );
-        u.assign_activity( act );
-    }
+    assign_vehicle_work( here, u, target, act );
 }
 
 void game::open_gate( const tripoint_bub_ms &p )
@@ -6289,11 +6723,12 @@ void game::moving_vehicle_dismount( const tripoint_bub_ms &dest_loc )
     const tripoint_bub_ms pos = u.pos_bub( );
 
     const optional_vpart_position vp = here.veh_at( pos );
-    if( !vp ) {
+    vehicle *const veh = get_creature_tracker().continuous_projection() ?
+                         realtime::passenger_vehicle( here, u ) : ( vp ? &vp->vehicle() : nullptr );
+    if( !veh ) {
         debugmsg( "Tried to exit non-existent vehicle." );
         return;
     }
-    vehicle *const veh = &vp->vehicle();
     if( pos == dest_loc ) {
         debugmsg( "Need somewhere to dismount towards." );
         return;
@@ -6302,7 +6737,7 @@ void game::moving_vehicle_dismount( const tripoint_bub_ms &dest_loc )
     // TODO:: make dir() const correct!
     const units::angle d = ray.dir();
     add_msg( _( "You dive from the %s." ), veh->name );
-    here.unboard_vehicle( pos );
+    here.unboard_passenger( u, pos );
     u.mod_moves( -to_moves<int>( 2_seconds ) );
     // Dive three tiles in the direction of tox and toy
     fling_creature( &u, d, 30, true, true );
@@ -6488,6 +6923,12 @@ bool game::npc_menu( npc &who )
     amenu.query();
 
     const int choice = amenu.ret;
+    if( critter_tracker->continuous_projection() &&
+        ( realtime::modal_input_interrupted() ||
+          ( ( choice == talk || choice == trade ) &&
+            !realtime::can_interact_with_npc( u, who, get_map() ) ) ) ) {
+        return false;
+    }
     if( choice == talk ) {
         u.talk_to( get_talker_for( who ) );
     } else if( choice == swap_pos ) {
@@ -6765,6 +7206,10 @@ void game::examine( const tripoint_bub_ms &examp, bool with_pickup )
         }
     }
 
+    if( get_creature_tracker().continuous_projection() && here.partial_con_at( examp ) ) {
+        examine_realtime_construction( u, examp );
+        return;
+    }
     iexamine::part_con( get_avatar(), examp );
     // trap::iexamine will handle the invisible traps.
     here.tr_at( examp ).examine( examp );
@@ -7934,7 +8379,13 @@ void game::zones_manager()
         ui_manager::redraw();
 
         //Wait for input
-        const std::string action = ctxt.handle_input();
+        const std::string action = fp3d_menu::read( ctxt, {
+            { {}, w_zones, [&]( int y ) {
+                if( y + start_index < static_cast<int>( zone_cnt ) ) {
+                    active_index = y + start_index;
+                }
+            }, {} },
+            { {}, w_zones_options, {}, {} } } );
 
         if( action == "ADD_ZONE" ) {
             do { // not a loop, just for quick bailing out if canceled
@@ -8846,11 +9297,14 @@ static constexpr int MAXIMUM_ZOOM_LEVEL = 4;
 void game::zoom_out()
 {
 #if defined(TILES)
+    int next = 64;
     if( tileset_zoom > MAXIMUM_ZOOM_LEVEL ) {
-        tileset_zoom = tileset_zoom / 2;
-    } else {
-        tileset_zoom = 64;
+        // Native menus can be opened from a modern view at a fractional step.
+        while( next >= tileset_zoom && next > MAXIMUM_ZOOM_LEVEL ) {
+            next /= 2;
+        }
     }
+    tileset_zoom = next;
     rescale_tileset( tileset_zoom );
 #endif
 }
@@ -8870,11 +9324,13 @@ void game::zoom_out_overmap()
 void game::zoom_in()
 {
 #if defined(TILES)
-    if( tileset_zoom == 64 ) {
-        tileset_zoom = MAXIMUM_ZOOM_LEVEL;
-    } else {
-        tileset_zoom = tileset_zoom * 2;
+    int next = MAXIMUM_ZOOM_LEVEL;
+    if( tileset_zoom < 64 ) {
+        while( next <= tileset_zoom ) {
+            next *= 2;
+        }
     }
+    tileset_zoom = next;
     rescale_tileset( tileset_zoom );
 #endif
 }
@@ -9246,6 +9702,7 @@ game::vmenu_ret game::list_items( const std::vector<map_item_stack> &item_list )
     int iCatSortNum = 0;
     int iScrollPos = 0;
     std::map<int, std::string> mSortCategory;
+    int first_visible_item = 0;
 
     ui.on_redraw( [&]( ui_adaptor & ui ) {
         reset_item_list_state( w_items_border, iInfoHeight, uistate.list_item_sort );
@@ -9257,6 +9714,7 @@ game::vmenu_ret game::list_items( const std::vector<map_item_stack> &item_list )
         } else {
             werase( w_items );
             calcStartPos( iStartPos, iActive, iMaxRows, iItemNum );
+            first_visible_item = iStartPos;
             int iNum = 0;
             // ITEM LIST
             int index = 0;
@@ -9688,7 +10146,15 @@ game::vmenu_ret game::list_items( const std::vector<map_item_stack> &item_list )
 
         ui_manager::redraw();
 
-        action = ctxt.handle_input();
+        action = fp3d_menu::read( ctxt, {
+            { {}, w_items, [&]( int y ) {
+                const int i = y + first_visible_item;
+                if( i < iItemNum && mSortCategory[i].empty() ) {
+                    iActive = i;
+                    page_num = 0;
+                    iScrollPos = 0;
+                } }, {} },
+            { {}, w_item_info, {}, {} } } );
     } while( action != "QUIT" );
 
     u.view_offset = stored_view_offset;
@@ -9768,6 +10234,7 @@ game::vmenu_ret game::list_monsters( const std::vector<Creature *> &monster_list
 
     // first integer is the row the attitude category string is printed in the menu
     std::map<int, Creature::Attitude> mSortCategory;
+    std::vector<int> visible_creatures;
     const bool player_knows = !u.has_trait( trait_INATTENTIVE );
     if( player_knows ) {
         for( int i = 0, last_attitude = -1; i < static_cast<int>( monster_list.size() ); i++ ) {
@@ -9787,6 +10254,7 @@ game::vmenu_ret game::list_monsters( const std::vector<Creature *> &monster_list
             mvwprintz( w_monsters_border, point( 2, 0 ), c_light_green, "<Tab> " );
             wprintz( w_monsters_border, c_white, _( "Monsters" ) );
 
+            visible_creatures.assign( iMaxRows, -1 );
             if( monster_list.empty() ) {
                 werase( w_monsters );
                 mvwprintz( w_monsters, point( 2, iMaxRows / 3 ), c_white,
@@ -9840,6 +10308,7 @@ game::vmenu_ret game::list_monsters( const std::vector<Creature *> &monster_list
                         }
                     }
 
+                    visible_creatures[y] = iCurMon;
                     // select current monster
                     Creature *critter = monster_list[iCurMon];
                     const bool selected = iCurMon == iActive;
@@ -10034,7 +10503,13 @@ game::vmenu_ret game::list_monsters( const std::vector<Creature *> &monster_list
 
         ui_manager::redraw();
 
-        action = ctxt.handle_input();
+        action = fp3d_menu::read( ctxt, {
+            { {}, w_monsters, [&]( int y ) {
+                if( y < static_cast<int>( visible_creatures.size() ) && visible_creatures[y] >= 0 ) {
+                    iActive = visible_creatures[y];
+                }
+            }, {} },
+            { {}, w_monster_info, {}, {} } } );
     } while( action != "QUIT" );
 
     u.view_offset = stored_view_offset;
@@ -10310,7 +10785,7 @@ void game::butcher( std::optional<tripoint_bub_ms> corpse_target )
         return;
     }
 
-    Creature *hostile_critter = is_hostile_very_close( true );
+    Creature *hostile_critter = realtime_authority ? nullptr : is_hostile_very_close( true );
     if( hostile_critter != nullptr ) {
         if( !query_yn( _( "You see %s nearby!  Start butchering anyway?" ),
                        hostile_critter->disp_name() ) ) {
@@ -10318,6 +10793,9 @@ void game::butcher( std::optional<tripoint_bub_ms> corpse_target )
         }
     }
 
+#if defined(TILES) && defined(ENABLE_FP3D)
+    const fp3d_compositor::scoped_native_modal_hud keep_butchery_hud( realtime_authority != nullptr );
+#endif
     // Magic indices for special butcher options
     enum : int {
         MULTISALVAGE = MAX_ITEM_IN_SQUARE + 1,
@@ -10442,7 +10920,11 @@ void game::butcher( std::optional<tripoint_bub_ms> corpse_target )
         case BUTCHER_OTHER:
             switch( indexer_index ) {
                 case MULTISALVAGE:
-                    u.assign_activity( longsalvage_activity_actor( salvage_tool_index ) );
+                    if( critter_tracker->continuous_projection() ) {
+                        u.assign_activity( longsalvage_activity_actor( item_location( u, salvage_tool ) ) );
+                    } else {
+                        u.assign_activity( longsalvage_activity_actor( salvage_tool_index ) );
+                    }
                     break;
                 case MULTIBUTCHER: {
                     const std::optional<butcher_type> bt = butcher_submenu( corpses );
@@ -10698,6 +11180,13 @@ void game::reload_weapon( bool try_everything )
 
 bool game::check_safe_mode_allowed( bool repeat_safe_mode_warnings )
 {
+    if( critter_tracker->continuous_projection() ) {
+        if( u.has_effect( effect_laserlocked ) && !safe_mode_warning_logged ) {
+            add_msg( m_warning, _( "You are being laser-targeted!" ) );
+            safe_mode_warning_logged = true;
+        }
+        return true;
+    }
     if( !repeat_safe_mode_warnings && safe_mode_warning_logged ) {
         // Already warned player since safe_mode_warning_logged is set.
         return false;
@@ -10843,13 +11332,66 @@ bool game::check_safe_mode_allowed( bool repeat_safe_mode_warnings )
 
 void game::set_safe_mode( safe_mode_type mode )
 {
-    safe_mode = mode;
+    safe_mode = critter_tracker->continuous_projection() ? SAFE_MODE_OFF : mode;
     safe_mode_warning_logged = false;
+}
+
+void realtime::show_robot_menu( Character &who, monster &robot, const map &here,
+                                const creature_tracker &creatures )
+{
+    const auto keep_alive = creatures.shared_monster( robot );
+    if( !keep_alive || !live_menu_active() ) {
+        return;
+    }
+    const auto site = robot.pos_abs();
+    const auto type = robot.type->id;
+    const auto id = robot.realtime_entity_id();
+    const bool docile = robot.has_effect( effect_docile );
+    const auto valid = [&] {
+        return !who.activity && robot.pos_abs() == site && robot.type->id == type &&
+               robot.realtime_entity_id() == id && creatures.is_projected_monster_at( site, &robot ) &&
+               can_service_robot( who, robot ) && within_interaction_reach( who, robot, here ) &&
+               who.sees( here, robot ) && robot.has_effect( effect_docile ) == docile;
+    };
+    if( !valid() ) {
+        return;
+    }
+    scoped_menu_target guard( valid );
+    uilist menu;
+    menu.text = robot.disp_name();
+    menu.addentry( 0, true, MENU_AUTOASSIGN, string_format( _( "Deactivate the %s?" ), robot.name() ) );
+    if( type == mon_manhack ) {
+        menu.addentry( 1, true, MENU_AUTOASSIGN, docile ? _( "Engage targets." ) : _( "Follow me." ) );
+    }
+    menu.query();
+    if( ( menu.ret == 0 || menu.ret == 1 ) && !modal_input_interrupted() && valid() ) {
+        start_robot_work( who, robot, menu.ret == 1, here, creatures );
+    }
 }
 
 bool game::disable_robot( const tripoint_bub_ms &p )
 {
-    monster *const mon_ptr = get_creature_tracker().creature_at<monster>( p );
+    auto &creatures = get_creature_tracker();
+    if( creatures.continuous_projection() ) {
+        if( !realtime::live_menu_active() ) {
+            return false;
+        }
+        // A legacy tile-only examine has no selected entity. Never guess the
+        // identity on a shared tile. The modern picker supplies it explicitly.
+        map &here = get_map();
+        std::vector<Creature *> occupants;
+        creatures.projected_occupants( here.get_abs( p ), occupants );
+        if( occupants.size() != 1 ) {
+            return false;
+        }
+        monster *robot = occupants.front()->as_monster();
+        if( !robot || !realtime::can_service_robot( u, *robot ) ) {
+            return false;
+        }
+        realtime::show_robot_menu( u, *robot, here, creatures );
+        return true;
+    }
+    monster *const mon_ptr = creatures.creature_at<monster>( p );
     if( !mon_ptr ) {
         return false;
     }
@@ -11212,18 +11754,11 @@ bool game::walk_move( const tripoint_bub_ms &dest_loc, const bool via_ramp,
     const int previous_moves = u.get_moves();
     if( u.is_mounted() ) {
         auto *crit = u.mounted_creature.get();
-        if( !crit->has_flag( mon_flag_RIDEABLE_MECH ) &&
-            ( here.has_flag_ter_or_furn( ter_furn_flag::TFLAG_MOUNTABLE, dest_loc ) ||
-              here.has_flag_ter_or_furn( ter_furn_flag::TFLAG_BARRICADABLE_DOOR, dest_loc ) ||
-              here.has_flag_ter_or_furn( ter_furn_flag::TFLAG_OPENCLOSE_INSIDE, dest_loc ) ||
-              here.has_flag_ter_or_furn( ter_furn_flag::TFLAG_BARRICADABLE_DOOR_DAMAGED, dest_loc ) ||
-              here.has_flag_ter_or_furn( ter_furn_flag::TFLAG_BARRICADABLE_DOOR_REINFORCED, dest_loc ) ) ) {
+        if( u.mount_obstacle( here, dest_loc ) ) {
             add_msg( m_warning, _( "You cannot pass obstacles whilst mounted." ) );
             return false;
         }
-        const double base_moves = u.run_cost( mcost, diag ) * 100.0 / crit->get_speed();
-        const double encumb_moves = u.get_weight() / 4800.0_gram;
-        u.mod_moves( -static_cast<int>( std::ceil( base_moves + encumb_moves ) ) );
+        u.mod_moves( -u.mounted_move_cost( mcost, diag ) );
         crit->use_mech_power( u.current_movement_mode()->mech_power_use() );
     } else {
         u.mod_moves( -u.run_cost( mcost, diag ) );
@@ -11642,7 +12177,9 @@ point_rel_sm game::place_player( const tripoint_bub_ms &dest_loc, bool quick )
         }
     }
 
-    if( monster *const mon_ptr = get_creature_tracker().creature_at<monster>( dest_loc ) ) {
+    // Continuous movement already resolved actor contact before placing the avatar.
+    if( monster *const mon_ptr = get_creature_tracker().continuous_projection() ? nullptr :
+                                 get_creature_tracker().creature_at<monster>( dest_loc ) ) {
         // We displaced a monster. It's probably a bug if it wasn't a friendly mon...
         // Immobile monsters can't be displaced.
         monster &critter = *mon_ptr;
@@ -11688,7 +12225,7 @@ point_rel_sm game::place_player( const tripoint_bub_ms &dest_loc, bool quick )
         if( u.pos_bub() == dest_loc ) {
             was_in_control_same_pos = true;
         } else {
-            here.unboard_vehicle( u.pos_bub() );
+            here.unboard_passenger( u, u.pos_bub() );
         }
     }
     // Move the player
@@ -11899,7 +12436,7 @@ void game::place_player_overmap( const tripoint_abs_omt &om_dest, bool move_play
         despawn_monster( critter );
     }
     if( u.in_vehicle ) {
-        here.unboard_vehicle( u.pos_bub() );
+        here.unboard_passenger( u, u.pos_bub() );
     }
     for( int z = -OVERMAP_DEPTH; z <= OVERMAP_HEIGHT; z++ ) {
         here.clear_vehicle_list( z );
@@ -11973,7 +12510,7 @@ bool game::phasing_move( const tripoint_bub_ms &dest_loc, const bool via_ramp )
 
     if( tunneldist != 0 ) {
         if( u.in_vehicle ) {
-            here.unboard_vehicle( pos );
+            here.unboard_passenger( u, pos );
         }
 
         add_msg( _( "You quantum tunnel through the %d-tile wide barrier!" ), tunneldist );
@@ -12032,7 +12569,7 @@ bool game::phasing_move_enchant( const tripoint_bub_ms &dest_loc, const int phas
 
     if( tunneldist != 0 ) {
         if( u.in_vehicle ) {
-            here.unboard_vehicle( pos );
+            here.unboard_passenger( u, pos );
         }
 
         if( dest.z() != pos.z() ) {
@@ -12055,7 +12592,14 @@ bool game::phasing_move_enchant( const tripoint_bub_ms &dest_loc, const int phas
     return false;
 }
 
-bool game::can_move_furniture( tripoint_bub_ms fdest, const tripoint_rel_ms &dp )
+bool game::can_move_furniture( tripoint_bub_ms fdest, const tripoint_rel_ms &dp,
+                               bool already_pulled )
+{
+    return realtime::can_move_furniture( u, fdest, dp, already_pulled );
+}
+
+bool realtime::can_move_furniture( avatar &u, tripoint_bub_ms fdest, const tripoint_rel_ms &dp,
+                                   bool already_pulled )
 {
     map &here = get_map();
 
@@ -12072,7 +12616,7 @@ bool game::can_move_furniture( tripoint_bub_ms fdest, const tripoint_rel_ms &dp 
         creatures.creature_at<monster>( fdest ) != nullptr ) {
         return false;
     }
-    if( !( !pulling_furniture || is_empty( u.pos_bub() + dp ) ) &&
+    if( pulling_furniture && !already_pulled && !g->is_empty( u.pos_bub() + dp ) &&
         ( !has_floor || here.has_flag( ter_furn_flag::TFLAG_FLAT, fdest ) ||
           is_ramp_or_road ) ) {
         return false;
@@ -12093,6 +12637,11 @@ bool game::can_move_furniture( tripoint_bub_ms fdest, const tripoint_rel_ms &dp 
 
 int game::grabbed_furn_move_time( const tripoint_rel_ms &dp )
 {
+    return realtime::furniture_move_time( u, dp );
+}
+
+int realtime::furniture_move_time( avatar &u, const tripoint_rel_ms &dp )
+{
     map &here = get_map();
 
     // Furniture: pull, push, or standing still and nudging object around.
@@ -12105,7 +12654,7 @@ int game::grabbed_furn_move_time( const tripoint_rel_ms &dp )
 
     tripoint_bub_ms fdest = fpos + tripoint_rel_ms( dp.xy(), 0 ); // intended destination of furniture.
 
-    const bool canmove = can_move_furniture( fdest, dp );
+    const bool canmove = can_move_furniture( u, fdest, dp );
     const furn_t &furntype = here.furn( fpos ).obj();
     const map_stack &ms = here.i_at( fdest );
     const int dst_items = ms.size();
@@ -12161,12 +12710,20 @@ int game::grabbed_furn_move_time( const tripoint_rel_ms &dp )
     return moves_total;
 }
 
-bool game::grabbed_furn_move( const tripoint_rel_ms &dp )
+bool game::grabbed_furn_move( const tripoint_rel_ms &dp, bool already_pulled )
+{
+    return realtime::move_furniture( u, dp, already_pulled );
+}
+
+bool realtime::move_furniture( avatar &u, const tripoint_rel_ms &dp, bool already_pulled )
 {
     map &here = get_map();
     // Furniture: pull, push, or standing still and nudging object around.
     // Can push furniture out of reach.
-    tripoint_bub_ms fpos = ( u.pos_bub() + u.grab_point );
+    const bool live = get_creature_tracker().continuous_projection();
+    // A continuous pull commits only after the player has cleared the old tile.
+    const tripoint_bub_ms fpos = u.pos_bub() + u.grab_point -
+                                 ( already_pulled ? dp : tripoint_rel_ms::zero );
     // supposed position of grabbed furniture
     if( !here.has_furn( fpos ) ) {
         // Where did it go? We're grabbing thin air so reset.
@@ -12192,7 +12749,7 @@ bool game::grabbed_furn_move( const tripoint_rel_ms &dp )
 
     // Unfortunately, game::is_empty fails for tiles we're standing on,
     // which will forbid pulling, so:
-    const bool canmove = can_move_furniture( fdest, dp );
+    const bool canmove = can_move_furniture( u, fdest, dp, already_pulled );
     // @TODO: it should be possible to move over invisible traps. This should probably
     // trigger the trap.
     // The current check (no move if trap) allows a player to detect invisible traps by
@@ -12318,7 +12875,17 @@ bool game::grabbed_furn_move( const tripoint_rel_ms &dp )
     }
 
     if( src_items > 0 ) { // Move the stuff inside.
-        if( dst_item_ok && src_item_ok ) {
+        if( live && dst_item_ok && src_item_ok && dst_items == 0 ) {
+            // Never erase an item unless it was accepted by the new container.
+            map_stack contents = here.i_at( fpos );
+            for( auto it = contents.begin(); it != contents.end(); ) {
+                if( here.add_item_or_charges( fdest, *it, false ).is_null() ) {
+                    ++it;
+                } else {
+                    it = contents.erase( it );
+                }
+            }
+        } else if( !live && dst_item_ok && src_item_ok ) {
             // Assume contents of both cells are legal, so we can just swap contents.
             std::list<item> temp;
             map_stack ms = here.i_at( fpos );
@@ -12339,7 +12906,7 @@ bool game::grabbed_furn_move( const tripoint_rel_ms &dp )
     }
 
     if( !here.has_floor_or_water( fdest ) && !here.has_flag( ter_furn_flag::TFLAG_FLAT, fdest ) ) {
-        std::string danger_tile = enumerate_as_string( get_dangerous_tile( fdest ) );
+        std::string danger_tile = enumerate_as_string( g->get_dangerous_tile( fdest ) );
         add_msg( _( "You let go of the %1$s as it falls down the %2$s." ), furntype.name(), danger_tile );
         u.grab( object_type::NONE );
         return true;
@@ -12529,7 +13096,8 @@ bool game::fling_creature( Creature *c, const units::angle &dir, float flvel, bo
     bool thru = true;
     const bool is_u = c == &u;
     // Don't animate critters getting bashed if animations are off
-    const bool animate = is_u || get_option<bool>( "ANIMATIONS" );
+    const bool animate = !get_creature_tracker().continuous_projection() &&
+                         ( is_u || get_option<bool>( "ANIMATIONS" ) );
 
     Character *you = dynamic_cast<Character *>( c );
 
@@ -12607,7 +13175,7 @@ bool game::fling_creature( Creature *c, const units::angle &dir, float flvel, bo
         if( thru ) {
             if( you != nullptr ) {
                 if( you->in_vehicle ) {
-                    here.unboard_vehicle( you->pos_bub( here ) );
+                    here.unboard_passenger( *you, you->pos_bub( here ) );
                 }
                 // If we're flinging the player around, make sure the map stays centered on them.
                 if( is_u ) {
@@ -12748,6 +13316,13 @@ void game::vertical_move( int movez, bool force, bool peeking )
     map &here = get_map();
     tripoint_bub_ms pos = u.pos_bub( here );
 
+    const bool live_move = !force && !peeking && get_creature_tracker().continuous_projection();
+    const auto departure = u.pos_abs();
+    const auto interrupted = [&]() {
+        return live_move && ( realtime::modal_input_interrupted() || u.pos_abs() != departure ||
+                              u.is_dead_state() || u.in_sleep_state() );
+    };
+
     // Force means we're going down, even if there's no staircase, etc.
     bool climbing = false;
     climbing_aid_id climbing_aid = climbing_aid_default;
@@ -12798,7 +13373,8 @@ void game::vertical_move( int movez, bool force, bool peeking )
             if( query_yn(
                     _( "You can't climb because you have to wield a %s with both hands.\n\nPut it away?" ),
                     weapon->tname() ) ) {
-                if( !u.unwield() ) {
+                if( interrupted() || ( live_move && ( !weapon || weapon != u.get_wielded_item() ) ) ||
+                    !u.unwield() || interrupted() ) {
                     return;
                 }
             } else {
@@ -12839,7 +13415,7 @@ void game::vertical_move( int movez, bool force, bool peeking )
 
             // climbing up, select which tile to climb to
             const std::optional<tripoint_bub_ms> pnt = point_selection_menu( pts );
-            if( !pnt ) {
+            if( !pnt || interrupted() ) {
                 return;
             }
             if( here.dangerous_field_at( *pnt ) &&
@@ -12899,8 +13475,19 @@ void game::vertical_move( int movez, bool force, bool peeking )
         return;
     }
 
-    if( climbing &&
-        slip_down( ( ( movez > 1 ) ? climb_maneuver::up : climb_maneuver::down ), climbing_aid ) ) {
+    if( interrupted() ) {
+        return;
+    }
+    if( live_move && climbing && movez == 1 &&
+        ( here.has_floor_or_support( pos + tripoint::above ) ||
+          !( here.passable_through( stairs ) ||
+             ( stairs == pos + tripoint::above && ( climb_flying ||
+                     ( wall_cling && here.is_wall_adjacent( stairs ) ) ) ) ) ) ) {
+        add_msg( m_info, _( "You can't do that right now." ) );
+        return;
+    }
+    const bool ascending = live_move ? movez > 0 : movez > 1;
+    if( climbing && slip_down( ascending ? climb_maneuver::up : climb_maneuver::down, climbing_aid ) ) {
         return;
     }
 
@@ -13005,7 +13592,7 @@ void game::vertical_move( int movez, bool force, bool peeking )
     if( !force && !climbing && !swimming ) {
         const std::optional<tripoint_bub_ms> pnt = find_or_make_stairs( here, z_after, rope_ladder, peeking,
                 pos );
-        if( !pnt ) {
+        if( !pnt || interrupted() ) {
             return;
         }
         stairs = *pnt;
@@ -13013,6 +13600,10 @@ void game::vertical_move( int movez, bool force, bool peeking )
 
     if( !force && !climbing && here.dangerous_field_at( stairs ) &&
         !query_yn( _( "There appears to be a dangerous field at your destination.  Continue?" ) ) ) {
+        return;
+    }
+
+    if( interrupted() ) {
         return;
     }
 
@@ -13139,7 +13730,19 @@ void game::vertical_move( int movez, bool force, bool peeking )
     }
 
     if( u.is_hauling() ) {
-        start_hauling( old_pos );
+        if( !get_creature_tracker().continuous_projection() ) {
+            start_hauling( old_pos );
+        } else if( live_move && !climbing && !swimming && !rope_ladder && !u.activity &&
+                   std::abs( movez ) == 1 && u.pos_bub( here ) == stairs &&
+                   here.inbounds( old_abs_pos ) &&
+                   here.has_flag( movez > 0 ? ter_furn_flag::TFLAG_GOES_UP : ter_furn_flag::TFLAG_GOES_DOWN,
+                                  here.get_bub( old_abs_pos ) ) &&
+                   here.has_flag( movez > 0 ? ter_furn_flag::TFLAG_GOES_DOWN : ter_furn_flag::TFLAG_GOES_UP,
+                                  stairs ) ) {
+            start_hauling( here.get_bub( old_abs_pos ) );
+        } else {
+            u.stop_hauling();
+        }
     }
 
     here.invalidate_map_cache( here.get_abs_sub().z() );
@@ -13153,22 +13756,25 @@ void game::vertical_move( int movez, bool force, bool peeking )
 
 void game::start_hauling( const tripoint_bub_ms &pos )
 {
-    map &here = get_map();
+    realtime::continue_hauling( u, get_map(), pos );
+}
 
+void realtime::continue_hauling( Character &who, map &here, const tripoint_bub_ms &pos )
+{
     std::vector<item_location> candidate_items = here.get_haulable_items( pos );
     // Find target items and quantities thereof for the new activity
-    u.trim_haul_list( candidate_items );
-    std::vector<item_location> target_items = u.haul_list;
+    who.trim_haul_list( candidate_items );
+    std::vector<item_location> target_items = who.haul_list;
 
-    if( u.is_autohauling() && !u.suppress_autohaul ) {
-        for( const item_location &item : u.haul_list ) {
+    if( who.is_autohauling() && !who.suppress_autohaul ) {
+        for( const item_location &item : who.haul_list ) {
             candidate_items.erase( std::remove( candidate_items.begin(), candidate_items.end(), item ),
                                    candidate_items.end() );
         }
-        if( u.hauling_filter.empty() ) {
+        if( who.hauling_filter.empty() ) {
             target_items.insert( target_items.end(), candidate_items.begin(), candidate_items.end() );
         } else {
-            std::function<bool( const item & )> filter = item_filter_from_string( u.hauling_filter );
+            std::function<bool( const item & )> filter = item_filter_from_string( who.hauling_filter );
             std::copy_if( candidate_items.begin(), candidate_items.end(), std::back_inserter( target_items ),
             [&filter]( const item_location & item ) {
                 return filter( *item );
@@ -13176,16 +13782,16 @@ void game::start_hauling( const tripoint_bub_ms &pos )
         }
     }
 
-    u.suppress_autohaul = false;
-    u.haul_list.clear();
+    who.suppress_autohaul = false;
+    who.haul_list.clear();
 
     // Quantity of 0 means move all
     const std::vector<int> quantities( target_items.size(), 0 );
 
     if( target_items.empty() ) {
         // Nothing to haul
-        if( !u.is_autohauling() ) {
-            u.stop_hauling();
+        if( !who.is_autohauling() ) {
+            who.stop_hauling();
         }
         return;
     }
@@ -13197,7 +13803,22 @@ void game::start_hauling( const tripoint_bub_ms &pos )
 
     const move_items_activity_actor actor( target_items, quantities, to_vehicle, relative_destination,
                                            true );
-    u.assign_activity( actor );
+    if( get_creature_tracker().continuous_projection() ) {
+        player_activity job( actor );
+        job.str_values = { "realtime_haul" };
+        job.coords = { here.get_abs( pos ) };
+        job.placement = who.pos_abs();
+        if( pos.z() != who.posz() ) {
+            job.str_values.push_back( "stairs" );
+        }
+        // Price the first stack before the room clock estimates and scales this job.
+        const float mult = std::max( 0.01f, who.exertion_adjusted_move_multiplier( job.exertion_level() ) );
+        job.moves_total = job.moves_left = std::max( 1, static_cast<int>(
+                                           Pickup::cost_to_move_item( who, *target_items.back() ) / mult ) );
+        who.assign_activity( job );
+    } else {
+        who.assign_activity( actor );
+    }
 }
 
 std::optional<tripoint_bub_ms> game::find_stairs( const map &mp, int z_after,
@@ -13531,6 +14152,11 @@ point_rel_sm game::update_map( int &x, int &y, bool z_level_changed )
 
     // Shift NPCs
     for( auto it = critter_tracker->active_npc.begin(); it != critter_tracker->active_npc.end(); ) {
+        if( !here.inbounds( ( *it )->pos_abs() ) &&
+            realtime::monster_region_active( ( *it )->pos_abs() ) ) {
+            ++it;
+            continue;
+        }
         ( *it )->shift( shift );
         const tripoint_bub_ms pos = ( *it )->pos_bub( here );
 
@@ -13546,6 +14172,9 @@ point_rel_sm game::update_map( int &x, int &y, bool z_level_changed )
     }
 
     scent.shift( shift_ms );
+    if( critter_tracker->continuous_projection() ) {
+        sounds::shift_realtime_sounds( shift_ms );
+    }
 
     // Also ensure the player is on current z-level
     // m.get_abs_sub().z should later be removed, when there is no longer such a thing
@@ -13647,6 +14276,9 @@ void game::despawn_nonlocal_monsters()
     for( monster &critter : g->all_monsters() ) {
         const tripoint_bub_ms pos = critter.pos_bub( here );
 
+        if( realtime::monster_region_active( critter.pos_abs() ) ) {
+            continue;
+        }
         if( pos.x() < 0 - MAPSIZE_X / 6 ||
             pos.y() < 0 - MAPSIZE_Y / 6 ||
             pos.x() > ( MAPSIZE_X * 7 ) / 6 ||
@@ -13666,7 +14298,8 @@ void game::shift_monsters( const tripoint_rel_sm &shift )
             critter.shift( shift.xy() );
         }
 
-        if( reality_bubble().inbounds( critter.pos_bub() ) ) {
+        if( reality_bubble().inbounds( critter.pos_bub() ) ||
+            realtime::monster_region_active( critter.pos_abs() ) ) {
             // We're inbounds, so don't despawn after all.
             continue;
         }
@@ -13680,6 +14313,11 @@ void game::perhaps_add_random_npc( bool ignore_spawn_timers_and_rates )
     if( !ignore_spawn_timers_and_rates && !calendar::once_every( 1_hours ) ) {
         return;
     }
+    roll_random_npc_spawn( ignore_spawn_timers_and_rates );
+}
+
+void game::roll_random_npc_spawn( bool ignore_spawn_timers_and_rates )
+{
     // Create a new NPC?
 
     double spawn_time = get_option<float>( "NPC_SPAWNTIME" );
@@ -13762,6 +14400,10 @@ void game::perhaps_add_random_npc( bool ignore_spawn_timers_and_rates )
 // Redraw window and show spinner, so cata window doesn't look frozen while pathfinding on overmap
 void game::display_om_pathfinding_progress( size_t /* open_set */, size_t /* known_size */ )
 {
+    if( get_creature_tracker().continuous_projection() ) {
+        // The live map dispatches travel during a simulation step. Avoid nested UI redraws.
+        return;
+    }
     ui_adaptor dummy( ui_adaptor::disable_uis_below {} );
     static_popup pop;
     pop.on_top( true ).wait_message( "%s", _( "Hang on a bit…" ) );
@@ -13899,26 +14541,31 @@ void game::init_autosave()
     last_save_timestamp = std::time( nullptr );
 }
 
-void game::quicksave()
+bool game::quicksave()
 {
-    //Don't autosave if the player hasn't done anything since the last autosave/quicksave,
-    if( !moves_since_last_save ) {
-        return;
+    const WORLD *world = world_generator->active_world;
+    // Realtime interactions can change state before the next simulation step.
+    if( !world || ( !moves_since_last_save &&
+                    world->simulation_settings().mode != world_simulation_mode::modern_realtime ) ) {
+        return false;
     }
     add_msg( m_info, _( "Saving game, this may take a while." ) );
 
-    static_popup popup;
-    popup.message( "%s", _( "Saving game, this may take a while." ) );
-    ui_manager::redraw();
-    refresh_display();
+    std::optional<static_popup> saving_popup;
+    if( !test_mode ) {
+        saving_popup.emplace();
+        saving_popup->message( "%s", _( "Saving game, this may take a while." ) );
+        ui_manager::redraw();
+        refresh_display();
+    }
 
-    time_t now = std::time( nullptr ); //timestamp for start of saving procedure
-
-    //perform save
-    save();
-    //Now reset counters for autosaving, so we don't immediately autosave after a quicksave or autosave.
-    moves_since_last_save = 0;
-    last_save_timestamp = now;
+    const std::time_t now = std::time( nullptr );
+    if( save() ) {
+        moves_since_last_save = 0;
+        last_save_timestamp = now;
+        return true;
+    }
+    return false;
 }
 
 void game::quickload()
@@ -13930,8 +14577,18 @@ void game::quickload()
     std::string const world_name = active_world->world_name;
     std::string const &save_id = u.get_save_id();
 
-    if( active_world->save_exists( save_t::from_save_id( save_id ) ) ) {
-        if( moves_since_last_save != 0 ) { // See if we need to reload anything
+    const auto entry = save_t::from_save_id( save_id );
+    if( active_world->save_exists( entry ) ) {
+        const bool live = active_world->simulation_settings().mode == world_simulation_mode::modern_realtime;
+        if( live && !realtime::can_quickload( ( active_world->folder_path() /
+                ( entry.base_path() + SAVE_EXTENSION ) ).get_unrelative_path(),
+                active_world->has_compression_enabled() ) ) {
+            add_msg( m_bad, "%s", fp3d_ui::text( "Quickload check failed. The current game is still running.",
+                                               "快速读档检查失败，已保留当前游戏。" ) );
+            return;
+        }
+        // A realtime inventory transfer can commit between fixed simulation steps.
+        if( moves_since_last_save != 0 || live ) {
             moves_since_last_save = 0;
             last_save_timestamp = std::time( nullptr );
 
@@ -13943,6 +14600,8 @@ void game::quickload()
 
         }
 
+    } else if( active_world->simulation_settings().mode == world_simulation_mode::modern_realtime ) {
+        add_msg( m_info, _( "No saves for current character yet." ) );
     } else {
         popup_getkey( _( "No saves for current character yet." ) );
     }
@@ -14138,6 +14797,12 @@ void game::shift_destination_preview( const point_rel_ms &delta )
 
 float game::slip_down_chance( climb_maneuver, climbing_aid_id aid_id,
                               bool show_chance_messages )
+{
+    return realtime::climb_slip_chance( u, aid_id, show_chance_messages );
+}
+
+float realtime::climb_slip_chance( const avatar &u, climbing_aid_id aid_id,
+                                   bool show_chance_messages )
 {
     if( aid_id.is_null() ) {
         // The NULL climbing aid ID may be passed as a default argument.
@@ -14413,7 +15078,9 @@ void game::climb_down( const tripoint_bub_ms &examp )
         climb_down_menu_pick( examp, cmenu.entries[0].retval );
     } else {
         cmenu.query();
-        climb_down_menu_pick( examp, cmenu.ret );
+        if( !get_creature_tracker().continuous_projection() || !realtime::modal_input_interrupted() ) {
+            climb_down_menu_pick( examp, cmenu.ret );
+        }
     }
 }
 
@@ -14439,6 +15106,7 @@ void game::climb_down_using( const tripoint_bub_ms &examp, climbing_aid_id aid_i
 
     // Scan the height of the drop and what's in the way.
     const climbing_aid::fall_scan fall( examp );
+    const auto departure = you.pos_abs();
 
     int estimated_climb_cost = you.climbing_cost( tripoint_bub_ms( fall.pos_bottom() ), examp );
     const float fall_mod = you.fall_damage_mod();
@@ -14572,6 +15240,25 @@ void game::climb_down_using( const tripoint_bub_ms &examp, climbing_aid_id aid_i
         }
     }
 
+    if( get_creature_tracker().continuous_projection() ) {
+        if( realtime::modal_input_interrupted() || you.pos_abs() != departure ||
+            you.is_dead_state() || you.in_sleep_state() ||
+            !here.valid_move( you.pos_bub(), examp, false, true ) ) {
+            return;
+        }
+        const climbing_aid::fall_scan now( examp );
+        const auto aids = climbing_aid::list_all( climbing_aid::detect_conditions( you, examp ) );
+        if( !now || now.height != fall.height || now.height_until_creature != fall.height_until_creature ||
+            now.height_until_vehicle != fall.height_until_vehicle ||
+            now.height_until_furniture != fall.height_until_furniture ||
+            std::find( aids.begin(), aids.end(), &aid ) == aids.end() ) {
+            you.add_msg_if_player( m_info, _( "You can't climb down there." ) );
+            return;
+        }
+        if( you.is_hauling() ) {
+            you.stop_hauling();
+        }
+    }
     you.set_activity_level( ACTIVE_EXERCISE );
     float weary_mult = 1.0f / you.exertion_adjusted_move_multiplier( ACTIVE_EXERCISE );
 
@@ -14954,7 +15641,7 @@ timed_event_manager &get_timed_events()
 
 weather_manager &get_weather()
 {
-    return g->weather;
+    return realtime::region_weather( g->weather );
 }
 
 global_variables &get_globals()

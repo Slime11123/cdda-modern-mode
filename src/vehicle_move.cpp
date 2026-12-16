@@ -688,6 +688,12 @@ void vehicle::turn( units::angle deg )
 void vehicle::stop( map &here )
 {
     velocity = 0;
+    if( g && get_creature_tracker().continuous_projection() ) {
+        realtime::cancel_cruise( *this );
+        if( realtime_pose ) {
+            realtime_pose->speed = 0.0;
+        }
+    }
     skidding = false;
     move = face;
     last_turn = 0_degrees;
@@ -834,19 +840,20 @@ static void terrain_collision_data( map &here, const tripoint_bub_ms &p, bool ba
 }
 
 veh_collision vehicle::part_collision( map &here, int part, const tripoint_abs_ms &p,
-                                       bool just_detect, bool bash_floor )
+                                       bool just_detect, bool bash_floor,
+                                       std::optional<Creature *> swept_target )
 {
     tripoint_bub_ms pos = here.get_bub( p );
     // Vertical collisions need to be handled differently
     // All collisions have to be either fully vertical or fully horizontal for now
-    const bool vert_coll = bash_floor || p.z() != sm_pos.z();
-    Creature *critter = get_creature_tracker().creature_at( p, true );
+    const bool vert_coll = bash_floor || ( !swept_target && p.z() != sm_pos.z() );
+    Creature *critter = swept_target ? *swept_target : get_creature_tracker().creature_at( p, true );
     Character *ph = dynamic_cast<Character *>( critter );
 
     Character *driver = get_driver( here );
 
     // If in a vehicle assume it's this one
-    if( ph != nullptr && ph->in_vehicle ) {
+    if( !swept_target && ph != nullptr && ph->in_vehicle ) {
         critter = nullptr;
         ph = nullptr;
     }
@@ -854,7 +861,7 @@ veh_collision vehicle::part_collision( map &here, int part, const tripoint_abs_m
     const optional_vpart_position ovp = here.veh_at( p );
     // Disable vehicle/critter collisions when bashing floor
     // TODO: More elegant code
-    const bool is_veh_collision = !bash_floor && ovp && &ovp->vehicle() != this;
+    const bool is_veh_collision = !swept_target && !bash_floor && ovp && &ovp->vehicle() != this;
     const bool is_body_collision = !bash_floor && critter != nullptr;
 
     veh_collision ret;
@@ -884,7 +891,8 @@ veh_collision vehicle::part_collision( map &here, int part, const tripoint_abs_m
 
     if( is_body_collision ) {
         // critters on a BOARDABLE part in this vehicle aren't colliding
-        if( ovp && ( &ovp->vehicle() == this ) && get_monster( here, ovp->part_index() ) ) {
+        if( !swept_target && ovp && ( &ovp->vehicle() == this ) &&
+            get_monster( here, ovp->part_index() ) ) {
             return ret;
         }
         // we just ran into a fish, so move it out of the way
@@ -2191,12 +2199,12 @@ float map::vehicle_wheel_traction( const vehicle &veh, bool ignore_movement_modi
 }
 
 units::angle map::shake_vehicle( vehicle &veh, const int velocity_before,
-                                 const units::angle &direction )
+                                 const units::angle &direction, bool continuous )
 {
     map &here = get_map();
     const int d_vel = std::abs( veh.velocity - velocity_before ) / 100;
 
-    std::vector<rider_data> riders = veh.get_riders();
+    std::vector<rider_data> riders = veh.get_riders( continuous );
 
     units::angle coll_turn = 0_degrees;
     for( const rider_data &r : riders ) {
@@ -2292,7 +2300,11 @@ units::angle map::shake_vehicle( vehicle &veh, const int velocity_before,
                                                "the power of the impact!" ),
                                             _( "<npcname> is hurled from the %s's seat by "
                                                "the power of the impact!" ), veh.name );
-                unboard_vehicle( part_pos );
+                if( continuous ) {
+                    unboard_vehicle( vpart_reference( veh, ps ), psg );
+                } else {
+                    unboard_vehicle( part_pos );
+                }
             } else {
                 add_msg_if_player_sees( part_pos, m_bad,
                                         _( "The %s is hurled from %s's by the power of the impact!" ),

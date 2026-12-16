@@ -45,6 +45,7 @@ struct uv_rect {
 };
 struct sprite_quad {
     float left, right, bottom, top;
+    bool symbol = false;
 };
 struct field_frame {
     int ticks;
@@ -60,6 +61,8 @@ std::vector<field_frame> sprite_animation_gpu( const fp3d_snapshot::sprite &imag
 // now_ms follows cata_tiles: one animation tick per 17 ms of wall clock, so the
 // 3D view never runs faster or slower with the frame rate. phase desynchronises
 // equal creatures standing on different tiles. Null when nothing is resident.
+// One-based native weighted entry, or zero for unsupported art.
+int zombie_walk_variant( const fp3d_snapshot::sprite &image );
 float sprite_aspect( const std::optional<uv_rect> &uv );
 sprite_quad sprite_billboard( const fp3d_snapshot::sprite &image, const std::optional<uv_rect> &uv );
 const sprite_alpha_mask *sprite_alpha( const fp3d_snapshot::sprite &image, std::int64_t now_ms,
@@ -72,7 +75,7 @@ const tile_type *resolve_terrain( const tileset &set, std::string id, season_typ
                                   int subtile = -1 );
 const tile_type *resolve_vegetation( const tileset &set, std::string id, season_type season );
 const tile_type *resolve_sprite( const tileset &set, const fp3d_snapshot::sprite &image,
-                                 season_type season );
+                                 season_type season, bool *symbol = nullptr );
 const tile_type *resolve_overlay( const tileset &set, bool male, const std::string &overlay,
                                   const std::string &variant );
 std::string terrain_key( const fp3d_snapshot::cell &tile );
@@ -105,12 +108,13 @@ void prepare( const fp3d_snapshot::scene_snapshot &scene,
               const std::vector<fp3d_horizons::visible_region> &horizons = {} );
 // An independently owned menu icon, not a UV borrowed from the world atlas.
 SDL_Texture_Ptr character_icon( const Character &character );
-SDL_Texture_Ptr item_icon( const fp3d_snapshot::sprite &image );
+SDL_Texture_Ptr item_icon( const fp3d_snapshot::sprite &image, bool placeholder = true );
 // Draw a small genuine tile from whichever tileset the native renderer loaded.
 // Unlike item_icon this has no fake/magenta placeholder on absent art.
 SDL_Texture_Ptr tileset_icon( const std::string &id );
 unsigned revision();
 std::size_t atlas_slot_count();
+std::size_t terrain_atlas_slot_count();
 bool ready();
 bool bind();
 // Borrow the exact existing colour atlas from its SDL GPU renderer.

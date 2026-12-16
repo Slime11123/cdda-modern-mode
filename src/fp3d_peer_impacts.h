@@ -1,0 +1,23 @@
+#pragma once
+
+#include <string>
+#include <vector>
+#include "coordinates.h"
+
+class Creature;
+enum game_message_type : int;
+namespace fp3d_projectile_fx
+{
+enum class kind : unsigned;
+}
+namespace fp3d_multiplayer
+{
+// The simulation supplies the traversed tiles, including misses, before local rendering.
+void record_projectile( const std::vector<tripoint_abs_ms> &path, fp3d_projectile_fx::kind type );
+
+// Capture one resolved hit independently of the host's local message and animation settings.
+void share_combat_text( const Creature &source, const Creature &target, int damage,
+                        game_message_type quality, const std::string &part, bool host_native );
+
+void record_creature_impact( const Creature &target, int damage, bool died = false );
+}

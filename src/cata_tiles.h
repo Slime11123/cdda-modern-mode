@@ -4,6 +4,7 @@
 
 #include <array>
 #include <bitset>
+#include <chrono>
 #include <cstddef>
 #include <map>
 #include <memory>
@@ -16,6 +17,10 @@
 #include <utility>
 #include <vector>
 
+#if defined(ENABLE_FP3D)
+#include "fp3d_sprite_walk.h"
+#include "fp3d_creature_walk.h"
+#endif
 #include "animation.h"
 #include "calendar.h"
 #include "coordinates.h"
@@ -36,6 +41,7 @@
 class Character;
 class JsonObject;
 class cata_path;
+class map;
 class memorized_tile;
 class monster;
 class nc_color;
@@ -126,8 +132,11 @@ class tile_lookup_res
         }
 };
 
+struct ImDrawList;
+
 class texture
 {
+        friend class cata_tiles;
     private:
         std::shared_ptr<SDL_Texture> sdl_texture_ptr;
         SDL_Rect srcrect = { 0, 0, 0, 0 };
@@ -167,6 +176,27 @@ class texture
                             const SDL_Point *const center, const SDL_FlipMode flip ) const {
             return RenderTextureRotatedPixels( renderer.get(), sdl_texture_ptr.get(), &srcrect, dstrect, angle, center,
                                      flip );
+        }
+#if defined(ENABLE_FP3D)
+        bool render_zombie_walk( const SDL_Renderer_Ptr &renderer, const SDL_FRect &rect,
+                                 int variant, int frame, bool mirror ) const;
+#endif
+        bool render_quad( const SDL_Renderer_Ptr &renderer,
+                          const std::array<SDL_FPoint, 4> &corners, float opacity = 1.f ) const {
+            if( !sdl_texture_ptr || srcrect.w == 0 || srcrect.h == 0 ) {
+                return true;
+            }
+            const float w = sdl_texture_ptr->w;
+            const float h = sdl_texture_ptr->h;
+            const SDL_FColor white{ 1.0f, 1.0f, 1.0f, opacity };
+            const SDL_Vertex vertices[] = {
+                { corners[0], white, { srcrect.x / w, srcrect.y / h } },
+                { corners[1], white, { ( srcrect.x + srcrect.w ) / w, srcrect.y / h } },
+                { corners[2], white, { ( srcrect.x + srcrect.w ) / w, ( srcrect.y + srcrect.h ) / h } },
+                { corners[3], white, { srcrect.x / w, ( srcrect.y + srcrect.h ) / h } }
+            };
+            constexpr int triangles[] = { 0, 1, 2, 0, 2, 3 };
+            return SDL_RenderGeometry( renderer.get(), sdl_texture_ptr.get(), vertices, 4, triangles, 6 );
         }
 };
 
@@ -436,6 +466,8 @@ enum class text_alignment : int {
     right,
 };
 
+int msgtype_to_tilecolor( game_message_type type, bool old_message );
+
 struct formatted_text {
     std::string text;
     int color;
@@ -462,8 +494,12 @@ class cata_tiles
 
     public:
 #if defined(ENABLE_FP3D)
+        // Front to back, no live pointers leave the renderer.
+        std::vector<std::pair<tripoint_abs_ms, uint64_t>> realtime_sprite_hits( const point &cursor ) const;
         std::optional<tripoint_abs_ms> monster_at_pixel( const point &pixel ) const;
         bool update_monster_hover( const point &pixel );
+        bool sprite_walk_redraw_due( uint64_t now ) const;
+        bool monster_health_redraw_due() const;
 #endif
         cata_tiles( const SDL_Renderer_Ptr &render, const GeometryRenderer_Ptr &geometry,
                     tileset_cache &cache );
@@ -497,6 +533,15 @@ class cata_tiles
 
 
         /** Draw a live paper-doll using the currently loaded player sprite and appearance overlays. */
+#if defined(ENABLE_FP3D)
+        void draw_peer_tile( ImDrawList &list, const std::string &id, float x, float y,
+                             float size, bool left, lit_level light, bool night_vision ) const;
+        std::vector<std::string> peer_layers( const Character &who );
+#endif
+        // Resolve logical appearance layers against this renderer's active tileset.
+        bool find_overlay_looks_like( bool male, const std::string &overlay, const std::string &variant,
+                                      std::string &draw_id );
+        void draw_sound_marker( const point &anchor, int floor_delta, float opacity );
         bool draw_character_preview( const Character &ch, const SDL_Rect &bounds,
                                      const std::vector<std::pair<std::string, std::string>> &gear );
 
@@ -531,9 +576,6 @@ class cata_tiles
         std::optional<tile_lookup_res>
         find_tile_looks_like_by_string_id( std::string_view id, TILE_CATEGORY category,
                                            int looks_like_jumps_limit ) const;
-
-        bool find_overlay_looks_like( bool male, const std::string &overlay, const std::string &variant,
-                                      std::string &draw_id );
 
     private:
         bool draw_from_id_string_internal( const std::string &id, const tripoint_bub_ms &pos, int subtile,
@@ -588,10 +630,11 @@ class cata_tiles
         bool draw_sprite_at(
             const tile_type &tile, const weighted_int_list<std::vector<int>> &svlist,
             const point &, unsigned int loc_rand, bool rota_fg, int rota, lit_level ll,
-            bool apply_night_vision_goggles, int retract, int &height_3d, const point &offset );
+            bool apply_night_vision_goggles, int retract, int &height_3d, const point &offset,
+            bool prefer_vehicle_top );
         bool draw_tile_at( const tile_type &tile, const point &, unsigned int loc_rand, int rota,
                            lit_level ll, bool apply_night_vision_goggles, int retract, int &height_3d,
-                           const point &offset );
+                           const point &offset, bool prefer_vehicle_top );
 
         /* Tile Picking */
         void get_tile_values( int t, const std::array<int, 4> &tn, int &subtile, int &rotation,
@@ -652,6 +695,9 @@ class cata_tiles
                                const std::array<bool, 5> &invisible, bool memorize_only );
         bool draw_critter_at( const tripoint_bub_ms &p, lit_level ll, int &height_3d,
                               const std::array<bool, 5> &invisible, bool memorize_only );
+        bool draw_critter_sprite( const tripoint_bub_ms &p, lit_level ll, int &height_3d,
+                                  const std::array<bool, 5> &invisible, const Creature *critter,
+                                  bool realtime );
         bool draw_critter_at_below( const tripoint_bub_ms &p, lit_level ll, int &height_3d,
                                     const std::array<bool, 5> &invisible, bool memorize_only );
         bool draw_critter_above( const tripoint_bub_ms &p, lit_level ll, int &height_3d,
@@ -805,6 +851,8 @@ class cata_tiles
             // This weird type casting relies on the underlying logic being the same regardless of the coordinate system and scale.
             return player_to_screen( point_bub_ms( pos.raw() ) );
         }
+        static std::array<double, 2> screen_tile_fraction( const point &pixel, const point &tile_size,
+                const point &window_size, const point_rel_ms &relative_tile, bool iso );
         static point_bub_ms screen_to_player(
             const point &scr_pos, const point &tile_size,
             const point &win_size, const point_bub_ms &center,
@@ -878,16 +926,33 @@ class cata_tiles
             tripoint_abs_ms position;
             const monster *identity;
             texture art;
-            SDL_Rect rect;
+            SDL_FRect rect;
             double angle;
             SDL_FlipMode flip;
-            std::pair<float, float> source_point( const point &pixel ) const;
+            uint64_t entity_id = 0;
+            float shear = 0;
+            bool opaque_at( const point &pixel ) const;
         };
+        fp3d_creature_walk::tracker creature_steps;
+        bool animate_creature_steps = false;
+        int zombie_step = -1;
+        int zombie_profile = 0;
+        fp3d_sprite_walk::tracker sprite_steps;
+        fp3d_sprite_walk::pose drawing_character_step;
+        bool animate_sprite_steps = false;
+        uint64_t sprite_walk_frame = 0;
+        bool sprite_walk_frame_active = false;
+        const Creature *drawing_occupant = nullptr;
         const monster *drawing_monster = nullptr;
+        static std::vector<std::pair<tripoint_abs_ms, uint64_t>> collect_sprite_hits(
+            const std::vector<monster_sprite_hit> &sprites, const point &pixel );
         std::vector<monster_sprite_hit> monster_sprites;
         SDL_Rect monster_viewport{};
-        std::optional<tripoint_abs_ms> last_monster_hover;
+        const monster *last_monster_hover = nullptr;
+        const monster_sprite_hit *monster_sprite_at_pixel( const point &cursor ) const;
         void draw_monster_hover();
+        void draw_monster_health_bars();
+        std::optional<std::chrono::steady_clock::time_point> monster_health_redraw_at;
 #endif
         bool do_draw_highlight = false;
         bool do_draw_weather = false;
@@ -949,6 +1014,17 @@ class cata_tiles
          * Allows usage of night vision tilesets during sprite rendering.
          */
         bool nv_goggles_activated = false;
+
+        bool drawing_realtime_vehicles = false;
+        struct rigid_vehicle_tile {
+            SDL_FPoint pivot;
+            double mount_x;
+            double mount_y;
+            double c;
+            double s;
+        };
+        std::optional<rigid_vehicle_tile> vehicle_tile;
+        void draw_realtime_vehicles( map &here, int z, int view_z );
 
         pimpl<pixel_minimap> minimap;
 

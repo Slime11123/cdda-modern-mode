@@ -81,29 +81,52 @@ fs::path detail::root_path()
     return fs::current_path( error ) / "shaderpacks";
 }
 
+std::string detail::read_choice( const fs::path &config, const fs::path &packs )
+{
+    // Older installations kept a single preference beside the executable.
+    // A profile's explicit "off" must override that shared default too.
+    const auto preference = config / "fp3d_shaderpack.txt";
+    std::error_code ec;
+    const bool configured = fs::exists( preference, ec );
+    if( ec ) {
+        return "off";
+    }
+    std::ifstream file( configured ? preference : packs / ".selected", std::ios::binary );
+    std::string saved;
+    if( file && std::getline( file, saved ) ) {
+        if( !saved.empty() && saved.back() == '\r' ) {
+            saved.pop_back();
+        }
+        if( valid_pack_id( saved ) ) {
+            return saved;
+        }
+    }
+    return "off";
+}
+
+bool detail::write_choice( const fs::path &config, const std::string &id )
+{
+    if( config.empty() || !valid_pack_id( id ) ) {
+        return false;
+    }
+    std::error_code ec;
+    fs::create_directories( config, ec );
+    return !ec && write_to_file( ( config / "fp3d_shaderpack.txt" ).u8string(),
+    [&]( std::ostream &output ) {
+        output << id << '\n';
+    }, nullptr );
+}
+
 void detail::restore_choice()
 {
     if( choice_loaded ) {
         return;
     }
     choice_loaded = true;
-    choice = "off";
-    std::ifstream file( root_path() / ".selected", std::ios::binary );
-    std::string saved;
-    if( file && std::getline( file, saved ) ) {
-        // Windows Notepad and Python's text mode commonly write CRLF.
-        // getline() removes LF only; reject embedded control characters,
-        // but accept a single trailing CR from the platform line ending.
-        if( !saved.empty() && saved.back() == '\r' ) {
-            saved.pop_back();
-        }
-        if( valid_pack_id( saved ) ) {
-            if( retired_selection( saved ) ) {
-                report = fp3d_ui::text( "Legacy built-in shaders are disabled. Using native 3D rendering.", "原有内置光影选项已停用，当前使用原生 3D 画面。" );
-            } else {
-                choice = saved;
-            }
-        }
+    choice = read_choice( fs::u8path( PATH_INFO::config_dir() ), root_path() );
+    if( retired_selection( choice ) ) {
+        choice = "off";
+        report = fp3d_ui::text( "Legacy built-in shaders are disabled. Using native 3D rendering.", "原有内置光影选项已停用，当前使用原生 3D 画面。" );
     }
 }
 
@@ -276,6 +299,7 @@ struct iris_compile_job {
 };
 std::shared_ptr<iris_compile_job> compile_job;
 std::set<std::string> iris_device_features;
+std::string iris_device_key;
 
 bool load_iris_texture_metadata( const fp3d_iris::pack_source &pack, const std::string &path,
                                  iris_sampled_texture &texture, iris_compile_state &result )
@@ -748,7 +772,8 @@ void cache_field( std::string &key, std::string_view value )
 
 std::string iris_fast_identity( const fp3d_iris::pack_source &pack,
                                const std::string &python, const std::string &script,
-                               const std::string &dxc, const std::set<std::string> &features )
+                               const std::string &dxc, const std::set<std::string> &features,
+                               const std::string &device_key, const std::string &archive_hash )
 {
     using namespace fp3d_iris;
     try {
@@ -757,7 +782,18 @@ std::string iris_fast_identity( const fp3d_iris::pack_source &pack,
             fs::u8path( dxc ) != root / "bin" / "dxc.exe" ) {
             return {};
         }
-        std::string identity = "cataclysm-iris-fast-cache-v1";
+        std::string identity = "cataclysm-iris-fast-cache-v2";
+        cache_field( identity, device_key );
+        cache_field( identity, std::to_string( pack.effective_options.values.size() ) );
+        for( const auto &[name, value] : pack.effective_options.values ) {
+            cache_field( identity, name );
+            cache_field( identity, value );
+        }
+        cache_field( identity, std::to_string( pack.effective_options.programs.size() ) );
+        for( const auto &[name, enabled] : pack.effective_options.programs ) {
+            cache_field( identity, name );
+            cache_field( identity, enabled ? "1" : "0" );
+        }
         for( const auto &path : { fs::u8path( script ), fs::u8path( python ) } ) {
             const auto hash = cache_file_sha256( path );
             if( hash.empty() ) { return {}; }
@@ -787,9 +823,8 @@ std::string iris_fast_identity( const fp3d_iris::pack_source &pack,
             cache_field( identity, hash );
         }
         if( pack.path.extension() == ".zip" ) {
-            const auto hash = cache_file_sha256( pack.path );
-            if( hash.empty() ) { return {}; }
-            cache_field( identity, hash );
+            if( archive_hash.empty() ) { return {}; }
+            cache_field( identity, archive_hash );
         }
         cache_field( identity, pack.program_directory );
         for( const auto &feature : features ) {
@@ -934,18 +969,15 @@ fp3d_iris::property_macros probe_iris_property_macros( const fp3d_iris::pack_sou
     struct probe_files {
         const fs::path &input;
         const fs::path &output;
+        bool written = false;
         ~probe_files() {
+            if( !written ) { return; }
             std::error_code ignored;
             fs::remove( input, ignored );
             fs::remove( output, ignored );
         }
-    } cleanup{ input, output };
-    std::ofstream source( input, std::ios::binary | std::ios::trunc );
-    source << expanded.source;
-    source.close();
-    if( !source ) {
-        throw std::runtime_error( "Cannot write Iris property macro probe" );
-    }
+    };
+    probe_files cleanup{ input, output };
     std::vector<std::string> args{ python, script, input.u8string(), output.u8string(), "--stage",
                                   stage, "--preprocess-only" };
     append_iris_defines( args, device_features, dh );
@@ -957,6 +989,13 @@ fp3d_iris::property_macros probe_iris_property_macros( const fp3d_iris::pack_sou
     const auto stamp = cache / "property-macros.fast";
     const bool hit = iris_cache_matches( stamp, key, { cached } );
     if( !hit ) {
+        cleanup.written = true;
+        std::ofstream source( input, std::ios::binary | std::ios::trunc );
+        source << expanded.source;
+        source.close();
+        if( !source ) {
+            throw std::runtime_error( "Cannot write Iris property macro probe" );
+        }
         const auto probe = run_iris_compiler( args );
         if( !probe.started || probe.code != 0 ) {
             throw std::runtime_error( "Iris property macro probe failed: " + probe.log );
@@ -978,6 +1017,48 @@ fp3d_iris::property_macros probe_iris_property_macros( const fp3d_iris::pack_sou
         if( !ignored ) { iris_cache_publish( stamp, key, { cached } ); }
     }
     return active;
+}
+
+// Photon reads albedo through read_tex. Filter only solid terrain here, leaving
+// original alpha, parallax detail, shadow coverage and pack-owned images alone.
+static void adapt_terrain_minification( std::string &source )
+{
+    const std::string read = "read_tex(gtexture)";
+    const auto begin = source.find( "void main() {" );
+    if( begin == std::string::npos || source.find( read, begin ) == std::string::npos ||
+        source.find( "uniform sampler2D gtexture;" ) == std::string::npos ||
+        source.find( "in vec2 uv;" ) == std::string::npos ||
+        source.find( "cata_iris_filtered_atlas" ) != std::string::npos ) {
+        return;
+    }
+    const std::string filtered = "cata_terrain_color(uv, " + read + ")";
+    for( auto pos = source.find( read, begin ); pos != std::string::npos;
+         pos = source.find( read, pos + filtered.size() ) ) {
+        source.replace( pos, read.size(), filtered );
+    }
+    source.insert( begin, R"glsl(
+uniform sampler2D cata_iris_filtered_atlas;
+vec4 cata_terrain_level(vec2 coord, vec2 tile, float level) {
+    // Clamp each mip independently. A single inset for both levels produces
+    // visible seams when the coarser filter crosses a material boundary.
+    float inset = 0.5 * exp2(level);
+    vec2 p = clamp(coord, tile + inset, tile + (64.0 - inset));
+    return textureLod(cata_iris_filtered_atlas, p / 2048.0, level);
+}
+vec4 cata_terrain_color(vec2 coord, vec4 original) {
+    vec2 p = coord * 2048.0;
+    vec2 dx = dFdx(p), dy = dFdy(p);
+    float footprint = max(dot(dx, dx), dot(dy, dy));
+    if (footprint <= 1.0) return original;
+    float lod = min(6.0, 0.5 * log2(footprint));
+    vec2 tile = floor(p / 64.0) * 64.0;
+    vec4 a = cata_terrain_level(p, tile, floor(lod));
+    vec4 b = cata_terrain_level(p, tile, ceil(lod));
+    vec4 filtered = mix(a, b, fract(lod));
+    // Do not darken the edges of cutouts with transparent neighbours.
+    return vec4(mix(original.rgb, filtered.rgb, smoothstep(0.9, 1.0, filtered.a)), original.a);
+}
+)glsl" );
 }
 
 // Photon 1.4 samples one cloud pixel per 4x4 block and normally fills the
@@ -1085,10 +1166,10 @@ bool check_required_iris_features( const std::vector<std::string> &required,
     return !result.missing_required_features;
 }
 
-iris_compile_state compile_iris_sources( iris_selection selection, const fs::path &cache,
+iris_compile_state compile_iris_sources( iris_selection selection, fs::path cache,
         const std::string &python, const std::string &script, const std::string &dxc,
         const std::set<std::string> &device_features, iris_compile_job &progress,
-        bool dh_variant = false )
+        std::string identity, const std::string &archive_hash, bool dh_variant = false )
 {
     using namespace fp3d_iris;
     iris_compile_state result;
@@ -1107,13 +1188,17 @@ iris_compile_state compile_iris_sources( iris_selection selection, const fs::pat
         return result;
     }
     std::error_code ec;
+    const auto start = std::chrono::steady_clock::now();
+    // Limit disk growth to four variants per pack and DH mode. The full
+    // invocation digest still decides validity when two settings share a slot.
+    if( !identity.empty() ) {
+        cache /= "variant-" + std::to_string( static_cast<unsigned char>( identity.front() ) % 4 );
+    }
     fs::create_directories( cache, ec );
     if( ec ) {
         result.diagnostics.push_back( "Cannot create Iris cache: " + ec.message() );
         return result;
     }
-    const auto start = std::chrono::steady_clock::now();
-    auto identity = iris_fast_identity( *selection.source, python, script, dxc, device_features );
     if( dh_variant && !identity.empty() ) {
         cache_field( identity, "horizons-native-dh-interface-1" );
     }
@@ -1139,7 +1224,7 @@ iris_compile_state compile_iris_sources( iris_selection selection, const fs::pat
     const bool parallax = pom != options.end() && pom->second != "false" && pom->second != "0";
     result.verified_opaque_camera_coverage = !parallax &&
             selection.source->path.filename() == "photon_v1.4.zip" &&
-            cache_file_sha256( selection.source->path ) ==
+            archive_hash ==
             "da0929b38f5fd99befaaa8cd141cbf60e1fad05b92d916d0eeeee7c79f86c0fd";
     auto plan = prepare_pack_compilation( *selection.source, macros );
     if( !plan.error.empty() ) {
@@ -1253,6 +1338,9 @@ iris_compile_state compile_iris_sources( iris_selection selection, const fs::pat
             const bool dh_surface = job.name == "dh_terrain" || job.name == "dh_water";
             if( kind == shader_stage::fragment ) {
                 adapt_cloud_disocclusion( expanded.source );
+                if( is_iris_terrain_program( job.name ) ) {
+                    adapt_terrain_minification( expanded.source );
+                }
                 if( dh_surface ) {
                     use_native_dh_coverage( expanded.source );
                 }
@@ -1265,13 +1353,6 @@ iris_compile_state compile_iris_sources( iris_selection selection, const fs::pat
             const auto input = cache / ( stem + "." + std::to_string( SDL_GetPerformanceCounter() ) + ".glsl" );
             const auto output = cache / ( stem + ".dxil" );
             const auto replay_output = cache / ( stem + ".replay.dxil" );
-            std::ofstream source( input, std::ios::binary | std::ios::trunc );
-            source << expanded.source;
-            source.close();
-            if( !source ) {
-                program_diagnostics.push_back( "Cannot write Iris source: " + input.u8string() );
-                continue;
-            }
             std::vector<std::string> args{ python, script, input.u8string(), output.u8string(), "--stage",
                     stage, "--auto-pack-bindings", "--format", "dxil", "--reflect", "--cache" };
             append_iris_defines( args, optional_features, dh_variant );
@@ -1317,35 +1398,45 @@ iris_compile_state compile_iris_sources( iris_selection selection, const fs::pat
             auto metadata = output;
             metadata += ".json";
             std::vector<fs::path> fast_files{ output, metadata };
-            // Shadow replay is a separate verified companion artifact.
-            if( shadow && kind == shader_stage::vertex ) {
-                const auto candidate = load_compiled_shader( output );
-                if( candidate.layout.shadow_replay_sha256 ) {
-                    auto replay_metadata = replay_output;
-                    replay_metadata += ".json";
-                    fast_files.insert( fast_files.end(), { replay_output, replay_metadata } );
-                }
-            }
-            bool fast_hit = iris_cache_matches( stamp, fast_key, fast_files );
-            if( fast_hit ) {
-                const auto check = load_compiled_shader( output );
-                fast_hit = check.error.empty() && !check.layout.cache_key.empty();
-                if( fast_hit && check.layout.shadow_replay_sha256 ) {
-                    const auto replay = load_compiled_shader( replay_output );
-                    fast_hit = replay.error.empty() && replay.layout.compute &&
-                               replay.layout.compute->shadow_replay_buffers &&
-                               replay.layout.bytecode_sha256 == *check.layout.shadow_replay_sha256;
+            compiled_shader artifact;
+            compiled_shader replay;
+            bool fast_hit = false;
+            if( !fast_key.empty() ) {
+                artifact = load_compiled_shader( output );
+                if( artifact.error.empty() && !artifact.layout.cache_key.empty() ) {
+                    const bool needs_replay = shadow && kind == shader_stage::vertex &&
+                                              artifact.layout.shadow_replay_sha256.has_value();
+                    if( needs_replay ) {
+                        auto replay_metadata = replay_output;
+                        replay_metadata += ".json";
+                        fast_files.insert( fast_files.end(), { replay_output, replay_metadata } );
+                    }
+                    fast_hit = iris_cache_matches( stamp, fast_key, fast_files );
+                    if( fast_hit && needs_replay ) {
+                        replay = load_compiled_shader( replay_output );
+                        fast_hit = replay.error.empty() && !replay.layout.cache_key.empty() &&
+                                   replay.layout.compute && replay.layout.compute->shadow_replay_buffers &&
+                                   replay.layout.bytecode_sha256 == *artifact.layout.shadow_replay_sha256;
+                    }
                 }
             }
             iris_process_result invocation{ 0, {}, true };
             if( fast_hit ) {
                 ++fast_hits;
             } else {
+                std::ofstream source( input, std::ios::binary | std::ios::trunc );
+                source << expanded.source;
+                source.close();
+                if( !source ) {
+                    fs::remove( input, ec );
+                    program_diagnostics.push_back( "Cannot write Iris source: " + input.u8string() );
+                    continue;
+                }
                 fs::remove( stamp, ec );
                 ++compiler_calls;
                 invocation = run_iris_compiler( args );
+                fs::remove( input, ec );
             }
-            fs::remove( input, ec );
             if( !invocation.started ) {
                 result.diagnostics.push_back( name + ": " + invocation.log );
                 return result;
@@ -1354,7 +1445,9 @@ iris_compile_state compile_iris_sources( iris_selection selection, const fs::pat
                 program_diagnostics.push_back( name + ": " + invocation.log );
                 continue;
             }
-            auto artifact = load_compiled_shader( output );
+            if( !fast_hit ) {
+                artifact = load_compiled_shader( output );
+            }
             if( !artifact.error.empty() || artifact.layout.cache_key.empty() ) {
                 program_diagnostics.push_back( name + ": " + ( artifact.error.empty() ?
                                               "Compiler did not produce an Iris cache key" : artifact.error ) );
@@ -1362,7 +1455,9 @@ iris_compile_state compile_iris_sources( iris_selection selection, const fs::pat
             }
             if( kind == shader_stage::vertex ) {
                 if( shadow && artifact.layout.shadow_replay_sha256 ) {
-                    auto replay = load_compiled_shader( replay_output );
+                    if( !fast_hit ) {
+                        replay = load_compiled_shader( replay_output );
+                    }
                     if( !replay.error.empty() || replay.layout.cache_key.empty() || !replay.layout.compute ||
                         !replay.layout.compute->shadow_replay_buffers ||
                         replay.layout.bytecode_sha256 != *artifact.layout.shadow_replay_sha256 ) {
@@ -1412,6 +1507,30 @@ iris_compile_state compile_iris_sources( iris_selection selection, const fs::pat
                  fast_hits, compiler_calls, static_cast<long long>(
                      std::chrono::duration_cast<std::chrono::milliseconds>(
                          std::chrono::steady_clock::now() - start ).count() ) );
+        // Use the widest positive bounds across compiled variants. Never
+        // tighten the map projection itself or discard shadow replay inputs.
+        float distance = 0.f;
+        float multiplier = 0.f;
+        bool unlimited = false;
+        std::optional<float> voxel;
+        auto &limits = result.properties.shadow_bounds;
+        for( const auto &stage : result.stages ) {
+            const auto &layout = stage.layout;
+            limits.resolution = layout.shadow_resolution.value_or( limits.resolution );
+            distance = std::max( distance, layout.shadow_distance.value_or( 0.f ) );
+            if( layout.shadow_render_mul ) {
+                unlimited |= *layout.shadow_render_mul == 0.f;
+                multiplier = std::max( multiplier, *layout.shadow_render_mul );
+            }
+            if( layout.voxel_distance ) {
+                voxel = std::max( voxel.value_or( 0.f ), *layout.voxel_distance );
+            }
+            if( layout.shadow_replay_sha256 && limits.mode == fp3d_iris::shadow_culling::automatic ) {
+                limits.mode = fp3d_iris::shadow_culling::disabled;
+            }
+        }
+        limits.protected_radius = voxel.value_or( 160.f );
+        limits.render_distance = unlimited ? 0.f : distance * multiplier;
         load_iris_noise( *selection.source, result );
         load_iris_custom_textures( *selection.source, result );
         load_iris_storage_buffers( *selection.source, result );
@@ -1449,7 +1568,23 @@ void set_iris_gpu_device( SDL_GPUDevice *device )
             features.insert( "CUSTOM_IMAGES" );
         }
     }
-    if( iris_device_features != features ) {
+    // Capture properties on the device owner thread. Workers never need a
+    // live device, even if the renderer is recreated during compilation.
+    std::string key;
+    if( device ) {
+        const char *backend = SDL_GetGPUDeviceDriver( device );
+        cache_field( key, backend ? backend : "" );
+        cache_field( key, std::to_string( SDL_GetGPUShaderFormats( device ) ) );
+#if defined(SDL_PROP_GPU_DEVICE_NAME_STRING)
+        const auto properties = SDL_GetGPUDeviceProperties( device );
+        for( const auto *name : { SDL_PROP_GPU_DEVICE_NAME_STRING, SDL_PROP_GPU_DEVICE_DRIVER_NAME_STRING,
+                                 SDL_PROP_GPU_DEVICE_DRIVER_VERSION_STRING, SDL_PROP_GPU_DEVICE_DRIVER_INFO_STRING } ) {
+            cache_field( key, properties ? SDL_GetStringProperty( properties, name, "" ) : "" );
+        }
+#endif
+    }
+    if( iris_device_features != features || iris_device_key != key ) {
+        iris_device_key = std::move( key );
         iris_device_features = std::move( features );
         ++selection_revision;
     }
@@ -1497,12 +1632,19 @@ const iris_compile_state &poll_iris_compilation()
             const auto gpu_fallback = selection.revision == dh_gpu_fallback_revision ?
                                       dh_gpu_fallback_reason : std::string{};
             compile_future = std::async( std::launch::async, [selection, cache, compiler, progress = compile_job,
-        features = iris_device_features, gpu_fallback] {
+        features = iris_device_features, device_key = iris_device_key, gpu_fallback] {
             try {
+                // Both paths use the same selection snapshot. Hash its tools,
+                // expanded sources and archive only once per background job.
+                const auto &source = *selection.source;
+                const auto archive_hash = source.path.extension() == ".zip" ?
+                                          fp3d_iris::cache_file_sha256( source.path ) : std::string{};
+                const auto identity = iris_fast_identity( source, compiler.python, compiler.script,
+                                      compiler.dxc, features, device_key, archive_hash );
                 std::string dh_fallback = gpu_fallback;
                 if( selection.want_dh ) {
                     auto dh = compile_iris_sources( selection, cache / "dh-v1", compiler.python, compiler.script,
-                                                     compiler.dxc, features, *progress, true );
+                                                     compiler.dxc, features, *progress, identity, archive_hash, true );
                     if( progress->stop || ( dh.dh_variant && !dh.stages.empty() && dh.diagnostics.empty() ) ) {
                         return dh;
                     }
@@ -1512,7 +1654,7 @@ const iris_compile_state &poll_iris_compilation()
                                  dh_fallback.c_str() );
                 }
                 auto ordinary = compile_iris_sources( selection, cache, compiler.python, compiler.script,
-                                                       compiler.dxc, features, *progress );
+                                                       compiler.dxc, features, *progress, identity, archive_hash );
                 ordinary.dh_fallback = std::move( dh_fallback );
                 return ordinary;
             } catch( const std::exception &error ) {
@@ -1585,10 +1727,7 @@ bool choose( const std::string &id )
     report = id == "off" ? fp3d_ui::text( "Shaders are off. Native 3D resumes when you return to the game.", "光影已关闭，返回游戏后恢复原版 3D。" ) :
              fp3d_ui::text( "Shader pack selected. It applies when you return to the 3D world.", "已选择光影；返回 3D 世界后应用。" );
     refresh_selected_pack();
-    std::ofstream file( root_path() / ".selected", std::ios::binary | std::ios::trunc );
-    if( file ) {
-        file << id << '\n';
-    } else {
+    if( !write_choice( fs::u8path( PATH_INFO::config_dir() ), id ) ) {
         report = fp3d_ui::text( "Shader pack selected, but the preference could not be saved.", "光影已选择，但偏好无法写入文件。" );
     }
     return true;

@@ -8,6 +8,7 @@
 #include <vector>
 #include "type_id.h"
 #include "fp3d_scene.h"
+#include "fp3d_crafting.h"
 #include "coordinates.h"
 struct construction;
 class avatar;
@@ -22,16 +23,20 @@ struct project {
     construction_group_str_id id;
     std::string name;
     std::string category;
+    std::string tile;
 };
 std::vector<project> catalogue();
 // Optional crafter adds native material/tool/knowledge checks, before choosing a site.
 std::string details( const construction_group_str_id &group, avatar *crafter = nullptr );
+std::vector<fp3d_crafting::detail_row> details_with_icons( const construction_group_str_id &group,
+        avatar &crafter );
 // Implemented beside the native menu so its private legality checks are reused.
 bool begin( const construction_group_str_id &group );
 // Main-thread handoff after 3D site selection. begin() owns the initial faction
 // confirmation; this rechecks the selected site and uses native consumption.
 bool start( const construction_str_id &project, const fp3d_targeting::target &target,
-            unsigned furniture_turns = 0 );
+            unsigned furniture_turns = 0, std::optional<int> appliance_degrees = std::nullopt,
+            std::optional<std::string> vehicle_name = std::nullopt );
 // Read-only legality check shared by the preview and its final position confirmation.
 bool preview_allowed( avatar &you, map &here, const construction &project,
                       const fp3d_targeting::target &target );

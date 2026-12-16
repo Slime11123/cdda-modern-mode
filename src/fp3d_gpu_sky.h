@@ -2,6 +2,7 @@
 #ifndef CATA_SRC_FP3D_GPU_SKY_H
 #define CATA_SRC_FP3D_GPU_SKY_H
 
+#include "fp3d_draw_probe.h"
 #include <array>
 
 #include "fp3d_gpu_target.h"
@@ -179,12 +180,14 @@ class sky_pipeline
             SDL_PushGPUVertexUniformData( cmd, 0, &sky, sizeof( sky ) );
             SDL_PushGPUFragmentUniformData( cmd, 0, &sky, sizeof( sky ) );
             if( sky.star_cloud_mode[3] != 7.f ) {
+                fp3d_regression::draw_probe::direct();
                 SDL_DrawGPUPrimitives( pass, 3, 1, 0, 0 );
             }
             const auto details = static_cast<Uint32>( sky.star_cloud_mode[0] + sky.star_cloud_mode[1] );
             if( details ) {
                 sky.star_cloud_mode[2] = 1;
                 SDL_PushGPUVertexUniformData( cmd, 0, &sky, sizeof( sky ) );
+                fp3d_regression::draw_probe::direct();
                 SDL_DrawGPUPrimitives( pass, 6, details, 0, 0 );
             }
         }

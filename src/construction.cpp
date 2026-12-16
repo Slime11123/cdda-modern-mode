@@ -1,3 +1,4 @@
+#include "fp3d_menu.h"
 #include "construction.h"
 #if defined(ENABLE_FP3D)
 #include "fp3d_compositor.h"
@@ -15,6 +16,7 @@
 #include <utility>
 
 #include "action.h"
+#include "activity_handlers.h"
 #include "avatar.h"
 #include "build_reqs.h"
 #include "calendar.h"
@@ -26,6 +28,10 @@
 #include "construction_group.h"
 #include "coordinates.h"
 #include "crafting.h"
+#include "craft_command.h"
+#include "creature_tracker.h"
+#include "fp3d_ui_language.h"
+#include "realtime_modal_input.h"
 #include "creature.h"
 #include "cursesdef.h"
 #include "debug.h"
@@ -1010,7 +1016,13 @@ construction_id construction_menu( const bool blueprint )
         g->invalidate_main_ui_adaptor();
         ui_manager::redraw();
 
-        const std::string action = ctxt.handle_input();
+        const std::string action = fp3d_menu::read( ctxt, {
+            { {}, w_list, [&]( int y ) {
+                if( y + offset < static_cast<int>( constructs.size() ) ) {
+                    select = y + offset;
+                }
+            }, {} },
+            { {}, w_con, {}, {}, 1, getmaxy( w_con ) - 1, w_list_width + 2 } } );
         const int recmax = static_cast<int>( constructs.size() );
         const int scroll_rate = recmax > 20 ? 10 : 3;
         if( action == "TIMEOUT" ) {
@@ -1111,7 +1123,9 @@ bool fp3d_construction::begin( const construction_group_str_id &group )
     bool allowed;
     {
         scoped_rng_restore restore_rng;
-        allowed = player_can_build( you, you.crafting_inventory(), group );
+        allowed = get_creature_tracker().continuous_projection() ?
+                  !valid_constructions_near_player( { group }, you.crafting_inventory(), you ).first.empty() :
+                  player_can_build( you, you.crafting_inventory(), group );
     }
     if( !allowed ) {
         add_msg( m_info, _( "You can't build that!" ) );
@@ -1121,7 +1135,10 @@ bool fp3d_construction::begin( const construction_group_str_id &group )
         add_msg( m_info, _( "It is too dark to construct right now." ) );
         return false;
     }
-    if( !g->warn_player_maybe_anger_local_faction( true ) ) { return false; }
+    if( !g->warn_player_maybe_anger_local_faction( true ) ||
+        ( get_creature_tracker().continuous_projection() && realtime::modal_input_interrupted() ) ) {
+        return false;
+    }
     place_construction( { group } );
     uistate.last_construction = group;
     return true;
@@ -1226,6 +1243,106 @@ bool can_construct( const construction &con, const tripoint_bub_ms &p )
     return true;
 }
 
+static std::optional<vpart_id> live_appliance_part( const itype_id &base )
+{
+    for( const vpart_info &part : vehicles::parts::get_all() ) {
+        if( part.base_item == base && part.has_flag( "APPLIANCE" ) ) {
+            return part.id;
+        }
+    }
+    return std::nullopt;
+}
+
+bool realtime_construction_supported( const construction &project )
+{
+    if( project.vehicle_start ) {
+        const auto &components = project.requirements->get_components();
+        return project.post_special == construct::done_vehicle && project.post_specials.size() <= 1 &&
+               project.do_turn_special == construct::done_nothing && project.post_terrain.empty() &&
+               project.category != construction_category_APPLIANCE && components.size() == 1 &&
+               !components.front().empty();
+    }
+    if( project.category == construction_category_APPLIANCE ) {
+        if( project.do_turn_special != construct::done_nothing ||
+            project.post_specials.size() > 1 || !project.post_terrain.empty() ) {
+            return false;
+        }
+        if( project.post_special == construct::done_wiring ) {
+            return true;
+        }
+        const auto &components = project.requirements->get_components();
+        return project.post_special == construct::done_appliance &&
+               components.size() == 1 && !components.front().empty() &&
+               std::all_of( components.front().begin(), components.front().end(), []( const auto &part ) {
+            return part.count == 1 && live_appliance_part( part.type ).has_value();
+        } );
+    }
+    // Only dispatch completion handlers that do not open a nested menu.
+    const auto supported = []( auto handler ) {
+        return handler == construct::done_nothing || handler == construct::done_window_curtains ||
+               handler == construct::done_extract_maybe_revert_to_dirt ||
+               handler == construct::done_mark_firewood || handler == construct::done_mark_practice_target ||
+               handler == construct::done_wood_stairs || handler == construct::add_roof ||
+               handler == construct::remove_above || handler == construct::add_matching_down_above ||
+               handler == construct::done_ramp_low || handler == construct::done_ramp_high ||
+               handler == construct::done_deconstruct;
+    };
+    if( ( project.do_turn_special != construct::done_nothing &&
+          project.do_turn_special != construct::do_turn_shovel &&
+          project.do_turn_special != construct::do_turn_deconstruct ) ||
+        !supported( project.post_special ) ||
+        !std::all_of( project.post_specials.begin(), project.post_specials.end(), supported ) ) {
+        return false;
+    }
+    return true;
+}
+
+bool realtime_construction_site_valid( Character &who, const construction &project,
+                                       const tripoint_bub_ms &p )
+{
+    map &here = get_map();
+    if( !here.inbounds( p ) || p.z() != who.posz() || square_dist( who.pos_bub(), p ) != 1 ||
+        who.is_mounted() || who.in_vehicle || who.is_dead_state() || who.in_sleep_state() ||
+        here.veh_at( p ) || get_creature_tracker().creature_at( p ) ||
+        here.dangerous_field_at( p ) || !realtime_construction_supported( project ) ||
+        !can_construct( project, p ) ) {
+        return false;
+    }
+    const partial_con *pc = here.partial_con_at( p );
+    if( pc && ( pc->id != project.id ||
+                ( !pc->site_terrain.empty() && pc->site_terrain != here.ter( p ).id().str() ) ||
+                ( !pc->site_furniture.empty() && pc->site_furniture != here.furn( p ).id().str() ) ) ) {
+        return false;
+    }
+    return ( who.has_trait( trait_DEBUG_HS ) ||
+           ( who.meets_skill_requirements( project ) &&
+             ( project.dark_craftable || who.fine_detail_vision_mod() < 4 ) ) );
+}
+
+bool realtime_build_valid( Character &who, const player_activity &activity )
+{
+    map &here = get_map();
+    const auto site = here.get_bub( activity.placement );
+    if( !here.inbounds( site ) ) {
+        return false;
+    }
+    if( activity.str_values.size() == 4 ) {
+        const auto goal = realtime::blueprint_at( who, activity.placement );
+        if( !goal || goal->obj().str_id.str() != activity.str_values[3] || who.backlog.empty() ||
+            who.backlog.front().id() != ACT_MULTIPLE_CONSTRUCTION ) {
+            return false;
+        }
+    } else if( activity.str_values.size() != 3 ) {
+        return false;
+    }
+    const partial_con *pc = here.partial_con_at( site );
+    return pc && pc->id.is_valid() &&
+           pc->id->str_id.str() == activity.str_values[0] &&
+           here.ter( site ).id().str() == activity.str_values[1] &&
+           here.furn( site ).id().str() == activity.str_values[2] &&
+           realtime_construction_site_valid( who, pc->id.obj(), site );
+}
+
 bool can_construct( const construction &con )
 {
     tripoint_bub_ms avatar_pos = get_player_character().pos_bub();
@@ -1249,7 +1366,12 @@ std::pair<std::map<tripoint_bub_ms, const construction *>, std::vector<construct
         std::vector<construction *> const temp = constructions_by_group( group );
         for( const tripoint_bub_ms &p : here.points_in_radius( player_character.pos_bub(), 1 ) ) {
             for( const auto *con : temp ) {
-                if( p != player_character.pos_bub() && can_construct( *con, p ) &&
+                if( get_creature_tracker().continuous_projection() ) {
+                    if( realtime_construction_site_valid( player_character, *con, p ) &&
+                        ( here.partial_con_at( p ) || player_can_build( player_character, total_inv, *con, true ) ) ) {
+                        valid[p] = con;
+                    }
+                } else if( p != player_character.pos_bub() && can_construct( *con, p ) &&
                     player_can_build( player_character, total_inv, *con, true ) ) {
                     valid[ p ] = con;
                 }
@@ -1260,16 +1382,355 @@ std::pair<std::map<tripoint_bub_ms, const construction *>, std::vector<construct
     return ret;
 }
 
-// Shared native commitment step. Selection/UI stays with each caller.
-static bool start_construction_at( const construction &con, const tripoint_bub_ms &pnt,
-                                   unsigned furniture_turns = 0 )
+// A modal selection can span multiple simulation steps. Never keep a pointer
+// into a submap across one of these selections.
+struct live_build_site {
+    tripoint_abs_ms origin;
+    tripoint_abs_ms position;
+    ter_id terrain;
+    furn_id furniture;
+    std::optional<construction_id> unfinished;
+    int progress = 0;
+
+    live_build_site( Character &who, map &here, const tripoint_bub_ms &p ) :
+        origin( who.pos_abs() ), position( here.get_abs( p ) ), terrain( here.ter( p ) ),
+        furniture( here.furn( p ) ) {
+        if( const partial_con *pc = here.partial_con_at( p ) ) {
+            unfinished = pc->id;
+            progress = pc->counter;
+        }
+    }
+
+    bool matches( Character &who, map &here, const tripoint_bub_ms &p ) const {
+        if( realtime::modal_input_interrupted() || who.activity || who.pos_abs() != origin ||
+            !here.inbounds( p ) || here.get_abs( p ) != position || here.ter( p ) != terrain ||
+            here.furn( p ) != furniture ) {
+            return false;
+        }
+        const partial_con *pc = here.partial_con_at( p );
+        return pc ? unfinished == pc->id && progress == pc->counter : !unfinished;
+    }
+};
+
+static bool confirm_deconstruction( map &here, const tripoint_bub_ms &p, Character &who );
+
+static void assign_live_build( avatar &you, map &here, const tripoint_bub_ms &site,
+                               const construction &project )
 {
-    avatar &player_character = get_avatar();
+    you.assign_activity( ACT_BUILD );
+    you.activity.placement = here.get_abs( site );
+    you.activity.str_values = { project.str_id.str(), here.ter( site ).id().str(),
+                                here.furn( site ).id().str() };
+}
+
+static bool resume_live_build( avatar &you, map &here, const tripoint_bub_ms &site,
+                               const construction &project, std::optional<int> degrees = std::nullopt )
+{
+    partial_con *pc = here.partial_con_at( site );
+    if( !pc || !realtime_construction_site_valid( you, project, site ) ) {
+        return false;
+    }
+    // Legacy sites may lack a heading. Resolve it here, never in the completion handler.
+    if( project.post_special == construct::done_appliance && !pc->appliance_degrees ) {
+        if( pc->components.size() != 1 ) {
+            return false;
+        }
+        const auto base = pc->components.front().typeId();
+        const auto part = live_appliance_part( base );
+        const live_build_site initial( you, here, site );
+        if( !part || !select_live_appliance_facing( *part, degrees ) ||
+            !initial.matches( you, here, site ) || !realtime_construction_site_valid( you, project, site ) ) {
+            return false;
+        }
+        pc = here.partial_con_at( site );
+        if( !pc || pc->components.size() != 1 || pc->components.front().typeId() != base ||
+            pc->appliance_degrees ) {
+            return false;
+        }
+        pc->appliance_degrees = degrees;
+    }
+    pc->site_terrain = here.ter( site ).id().str();
+    pc->site_furniture = here.furn( site ).id().str();
+    assign_live_build( you, here, site, project );
+    return true;
+}
+
+void examine_realtime_construction( Character &who, const tripoint_bub_ms &p )
+{
+    map &here = get_map();
+    const partial_con *pc = here.partial_con_at( p );
+    if( !pc || !pc->id.is_valid() || !who.is_avatar() || who.activity ||
+        who.is_mounted() || who.in_vehicle || who.posz() != p.z() ||
+        square_dist( who.pos_bub(), p ) != 1 || !get_creature_tracker().continuous_projection() ) {
+        return;
+    }
+    const live_build_site initial( who, here, p );
+    const construction_id project = pc->id;
+    const int progress = pc->counter;
+    uilist menu;
+    menu.title = string_format( "%s (%d%%)", project->group->name(), progress / 100000 );
+    menu.addentry( 0, realtime_construction_site_valid( who, project.obj(), p ), -1,
+                   fp3d_ui::text( "Resume construction", "继续施工" ) );
+    menu.addentry( 1, true, -1, fp3d_ui::text( "Leave unfinished", "保留工地并离开" ) );
+    menu.addentry( 2, true, -1, fp3d_ui::text( "Remove site and recover materials", "撤销工地并取回材料" ) );
+    menu.query();
+    if( !initial.matches( who, here, p ) || who.is_dead_state() || who.in_sleep_state() ||
+        who.is_mounted() || who.in_vehicle ) {
+        return;
+    }
+    if( menu.ret == 0 ) {
+        resume_live_build( *who.as_avatar(), here, p, project.obj() );
+    } else if( menu.ret == 2 ) {
+        auto components = std::move( here.partial_con_at( p )->components );
+        here.partial_con_remove( p );
+        for( const item &component : components ) {
+            here.add_item_or_charges( who.pos_bub(), component );
+        }
+        who.invalidate_crafting_inventory();
+    }
+}
+
+// Ask for alternatives before removing anything. The live menu may advance
+// the world, so a fresh inventory is required after the last selection.
+static std::vector<comp_selection<tool_comp>> live_build_tools( avatar &you, inventory &nearby,
+        const std::vector<tool_comp> &alternatives )
+{
+    std::vector<comp_selection<tool_comp>> options;
+    for( const auto &candidate : alternatives ) {
+        const auto choice = you.select_tool_component( { candidate }, 1, nearby, true );
+        if( choice.use_from == usage_from::none && choice.comp.type == candidate.type ) {
+            // Native construction prefers reusable tools over spending charges.
+            return { choice };
+        }
+        if( choice.use_from != usage_from::cancel ) {
+            options.push_back( choice );
+        } else if( candidate.count > 0 ) {
+            // The live selector also returns cancel for two sufficient sources.
+            inventory empty;
+            const auto carried = you.select_tool_component( { candidate }, 1, empty, true );
+            const auto local = you.select_tool_component( { candidate }, 1, nearby, true, false );
+            if( carried.use_from == usage_from::player ) {
+                options.push_back( carried );
+            }
+            if( local.use_from == usage_from::map ) {
+                options.push_back( local );
+            }
+        }
+    }
+    return options;
+}
+
+static bool select_appliance_facing( const itype_id &base, std::optional<int> &degrees )
+{
+    const auto part = live_appliance_part( base );
+    return part && select_live_appliance_facing( *part, degrees );
+}
+
+static bool prepare_live_build( avatar &you, map &here, const tripoint_bub_ms &site,
+                                const construction &project, std::list<item> &used,
+                                std::vector<comp_selection<tool_comp>> &tools, std::optional<int> &degrees,
+                                bool automatic )
+{
+    const live_build_site initial( you, here, site );
+    const auto usable = [&you, automatic]( const item &it ) {
+        return ( !automatic || ( !it.is_favorite && !it.has_var( "activity_var" ) ) ) &&
+               is_crafting_component( it ) && it.is_owned_by( you, true ) &&
+               !it.is_bucket_nonempty() && it.contains_no_solids();
+    };
+    std::vector<item_comp> choices;
+    inventory nearby;
+    nearby.form_from_map( you.pos_bub(), PICKUP_RANGE, &you );
+    for( const auto &alternatives : project.requirements->get_components() ) {
+        std::vector<item_comp> available;
+        for( const auto &candidate : alternatives ) {
+            const auto selected = you.select_item_component( { candidate }, 1, nearby, true, usable );
+            if( selected.use_from != usage_from::cancel && !selected.comp.type.is_null() ) {
+                available.push_back( candidate );
+            }
+        }
+        if( available.empty() ) {
+            return false;
+        }
+        if( automatic || available.size() == 1 ) {
+            choices.push_back( available.front() );
+            continue;
+        }
+        uilist menu;
+        menu.title = fp3d_ui::text( "Select a building material", "选择建造材料" );
+        for( const item_comp &component : available ) {
+            menu.addentry( component.to_string() );
+        }
+        menu.query();
+        if( realtime::modal_input_interrupted() || menu.ret < 0 ||
+            static_cast<size_t>( menu.ret ) >= available.size() ) {
+            return false;
+        }
+        choices.push_back( available[menu.ret] );
+        if( !initial.matches( you, here, site ) ) {
+            return false;
+        }
+        you.invalidate_crafting_inventory();
+        nearby.clear();
+        nearby.form_from_map( you.pos_bub(), PICKUP_RANGE, &you );
+    }
+    if( project.post_special == construct::done_appliance ) {
+        if( choices.size() != 1 || !select_appliance_facing( choices.front().type, degrees ) ||
+            !initial.matches( you, here, site ) ) {
+            return false;
+        }
+        you.invalidate_crafting_inventory();
+        nearby.clear();
+        nearby.form_from_map( you.pos_bub(), PICKUP_RANGE, &you );
+    }
+    for( const auto &alternatives : project.requirements->get_tools() ) {
+        const auto options = live_build_tools( you, nearby, alternatives );
+        if( options.empty() ) {
+            return false;
+        }
+        if( automatic || options.size() == 1 ) {
+            tools.push_back( options.front() );
+            continue;
+        }
+        uilist menu;
+        menu.title = _( "Use which tool?" );
+        for( const auto &option : options ) {
+            const auto source = option.use_from == usage_from::map ? _( " (nearby)" ) :
+                                option.use_from == usage_from::player ? _( " (on person)" ) : _( " (at hand)" );
+            menu.addentry( option.comp.to_string() + source );
+        }
+        menu.query();
+        if( menu.ret < 0 || static_cast<size_t>( menu.ret ) >= options.size() ||
+            !initial.matches( you, here, site ) ) {
+            return false;
+        }
+        tools.push_back( options[menu.ret] );
+        you.invalidate_crafting_inventory();
+        nearby.clear();
+        nearby.form_from_map( you.pos_bub(), PICKUP_RANGE, &you );
+    }
+    you.invalidate_crafting_inventory();
+    if( !initial.matches( you, here, site ) ||
+        !realtime_construction_site_valid( you, project, site ) ||
+        !player_can_build( you, you.crafting_inventory(), project, true ) ) {
+        return false;
+    }
+    std::vector<comp_selection<item_comp>> materials;
+    for( const auto &choice : choices ) {
+        const auto selection = you.select_item_component( { choice }, 1, nearby, true, usable );
+        if( selection.use_from == usage_from::cancel || selection.comp.type != choice.type ) {
+            return false;
+        }
+        materials.push_back( selection );
+    }
+    // Revalidate the selected source, including charges reserved by earlier
+    // requirements, before removing the first component.
+    std::map<std::pair<itype_id, usage_from>, int> reserved;
+    for( const auto &tool : tools ) {
+        tool_comp required = tool.comp;
+        if( required.count > 0 ) {
+            required.count = ( reserved[{ required.type, tool.use_from }] += required.count );
+        }
+        const auto options = live_build_tools( you, nearby, { required } );
+        const auto same_source = [&]( const auto &option ) {
+            return option.use_from == tool.use_from;
+        };
+        if( std::none_of( options.begin(), options.end(), same_source ) ) {
+            return false;
+        }
+    }
+    for( const auto &selection : materials ) {
+        auto taken = you.consume_items( selection, 1, usable );
+        int count = 0;
+        for( const item &part : taken ) {
+            count += selection.comp.count > 0 ? part.count() : 1;
+        }
+        used.splice( used.end(), taken );
+        if( count != std::abs( selection.comp.count ) ) {
+            for( item &part : used ) {
+                you.i_add_or_drop( part );
+            }
+            you.invalidate_crafting_inventory();
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool available_wiring( map &here, const tripoint_bub_ms &p )
+{
+    return here.has_flag_ter( ter_furn_flag::TFLAG_WIRED_WALL, p ) && !here.veh_at( p ) &&
+           !here.partial_con_at( p ) && !get_creature_tracker().creature_at( p );
+}
+
+static std::vector<tripoint_bub_ms> nearby_wiring( map &here, const tripoint_bub_ms &p )
+{
+    const auto omt = project_to<coords::omt>( here.get_abs( p ) );
+    const auto first = here.get_bub( project_to<coords::ms>( omt ) );
+    const auto last = here.get_bub( project_to<coords::ms>( omt + tripoint_rel_omt( 1, 1, 0 ) ) ) -
+                      tripoint_rel_ms( 1, 1, 0 );
+    std::vector<tripoint_bub_ms> result;
+    for( const auto &tile : here.points_in_rectangle( first, last ) ) {
+        if( tile != p && available_wiring( here, tile ) ) {
+            result.push_back( tile );
+        }
+    }
+    return result;
+}
+
+static vpart_id vpart_from_item( const itype_id &item_id );
+
+bool realtime_blueprint_supported( const construction &project, const partial_con *site )
+{
+    if( !realtime_construction_supported( project ) ) {
+        return false;
+    }
+    // Check before fetching any supplies. A zone cannot choose a name or confirm demolition.
+    if( !site && ( project.vehicle_start || ( project.do_turn_special == construct::do_turn_deconstruct &&
+                   get_option<bool>( "QUERY_DECONSTRUCT" ) ) ) ) {
+        return false;
+    }
+    if( project.post_special == construct::done_appliance ) {
+        return site && site->appliance_degrees.has_value();
+    }
+    // Projects without a changed tile or an installed object can repeat indefinitely.
+    return !project.post_terrain.empty() || project.vehicle_start ||
+           project.post_special == construct::done_wiring || project.post_special == construct::done_deconstruct;
+}
+
+// Shared native commitment step. Selection/UI stays with each caller.
+static bool start_construction_at( avatar &player_character, const construction &con,
+                                   const tripoint_bub_ms &pnt, unsigned furniture_turns = 0,
+                                   std::optional<int> degrees = std::nullopt,
+                                   std::optional<std::string> vehicle_name = std::nullopt,
+                                   bool automatic = false )
+{
     map &here = get_map();
     // Maybe there is already a partial_con on an existing trap, that isn't caught by the usual trap-checking.
     // because the pre-requisite construction is already a trap anyway.
     // This shouldn't normally happen, unless it's a spike pit being built on a pit for example.
     partial_con *pre_c = here.partial_con_at( pnt );
+    const bool live = get_creature_tracker().continuous_projection();
+    if( live ) {
+        if( ( !automatic && realtime::modal_input_interrupted() ) || player_character.activity ||
+            !realtime_construction_site_valid( player_character, con, pnt ) ) {
+            return false;
+        }
+        if( automatic && !realtime_blueprint_supported( con, pre_c ) ) {
+            return false;
+        }
+        if( pre_c ) {
+            return resume_live_build( player_character, here, pnt, con, degrees );
+        }
+        if( con.do_turn_special == construct::do_turn_deconstruct &&
+            get_option<bool>( "QUERY_DECONSTRUCT" ) ) {
+            const live_build_site initial( player_character, here, pnt );
+            if( !confirm_deconstruction( here, pnt, player_character ) ||
+                !initial.matches( player_character, here, pnt ) ||
+                !realtime_construction_site_valid( player_character, con, pnt ) ) {
+                return false;
+            }
+        }
+    }
     if( pre_c ) {
         add_msg( m_info,
                  _( "There is already an unfinished construction there, examine it to continue working on it." ) );
@@ -1279,10 +1740,55 @@ static bool start_construction_at( const construction &con, const tripoint_bub_m
     // create the partial construction struct
     partial_con pc;
     pc.id = con.id;
+    if( live && con.vehicle_start ) {
+        if( !vehicle_name ) {
+            const live_build_site initial( player_character, here, pnt );
+            string_input_popup prompt;
+            vehicle_name = prompt.title( _( "Enter new vehicle name:" ) ).width( 20 ).query_string();
+            if( prompt.canceled() || !initial.matches( player_character, here, pnt ) ||
+                !realtime_construction_site_valid( player_character, con, pnt ) ) {
+                return false;
+            }
+            player_character.invalidate_crafting_inventory();
+        }
+        pc.vehicle_name = vehicle_name->empty() ? _( "Car" ) : *vehicle_name;
+    }
+    if( live && !automatic && con.post_special == construct::done_wiring && !nearby_wiring( here, pnt ).empty() ) {
+        const live_build_site initial( player_character, here, pnt );
+        uilist menu;
+        menu.title = _( "Also reveal all nearby wirings?" );
+        menu.addentry( fp3d_ui::text( "Only this wall", "仅当前墙面" ) );
+        menu.addentry( fp3d_ui::text( "Include wiring in this overmap tile", "同时揭露本大地图格内的线路" ) );
+        menu.query();
+        if( ( menu.ret != 0 && menu.ret != 1 ) || !initial.matches( player_character, here, pnt ) ||
+            !realtime_construction_site_valid( player_character, con, pnt ) ) {
+            return false;
+        }
+        pc.reveal_nearby_wiring = menu.ret == 1;
+    }
+    if( live && con.post_special == construct::done_appliance ) {
+        pc.appliance_degrees = degrees;
+    }
+    std::vector<comp_selection<tool_comp>> tools;
     if( player_character.has_trait( trait_DEBUG_HS ) ) {
         // Gift components
         for( const auto &it : con.requirements->get_components() ) {
             used.emplace_back( it.front().type );
+        }
+        if( live && con.post_special == construct::done_appliance ) {
+            const live_build_site initial( player_character, here, pnt );
+            if( used.size() != 1 || !select_appliance_facing( used.front().typeId(), pc.appliance_degrees ) ||
+                !initial.matches( player_character, here, pnt ) ||
+                !realtime_construction_site_valid( player_character, con, pnt ) ) {
+                return false;
+            }
+        }
+    } else if( live ) {
+        if( !prepare_live_build( player_character, here, pnt, con, used, tools, pc.appliance_degrees,
+                                 automatic ) ) {
+            add_msg( m_info, "%s", fp3d_ui::text( "Construction canceled. Check materials and tools.",
+                                                 "建造已取消，请检查材料和工具。" ) );
+            return false;
         }
     } else {
         // Use up the components
@@ -1297,17 +1803,48 @@ static bool start_construction_at( const construction &con, const tripoint_bub_m
     }
     pc.components = used;
     pc.furniture_turns = con.post_is_furniture ? furniture_turns : 0;
+    if( live ) {
+        pc.site_terrain = here.ter( pnt ).id().str();
+        pc.site_furniture = here.furn( pnt ).id().str();
+    }
     here.partial_con_set( pnt, pc );
-    for( const auto &it : con.requirements->get_tools() ) {
-        player_character.consume_tools( it );
+    if( live ) {
+        for( const auto &tool : tools ) {
+            player_character.consume_tools( tool, 1 );
+        }
+    } else {
+        for( const auto &it : con.requirements->get_tools() ) {
+            player_character.consume_tools( it );
+        }
     }
     player_character.invalidate_crafting_inventory();
     player_character.invalidate_weight_carried_cache();
-    player_character.assign_activity( ACT_BUILD );
-    player_character.activity.placement = here.get_abs( pnt );
+    if( live ) {
+        assign_live_build( player_character, here, pnt, con );
+    } else {
+        player_character.assign_activity( ACT_BUILD );
+        player_character.activity.placement = here.get_abs( pnt );
+    }
     return true;
 }
 
+
+bool start_realtime_blueprint( Character &who, const construction &project,
+                               const tripoint_bub_ms &site )
+{
+    avatar *you = who.as_avatar();
+    if( !you || !get_creature_tracker().continuous_projection() ) {
+        return false;
+    }
+    const auto goal = realtime::blueprint_at( who, get_map().get_abs( site ) );
+    if( !goal || !start_construction_at( *you, project, site, 0, std::nullopt, std::nullopt, true ) ) {
+        return false;
+    }
+    // A prerequisite may have a different id from the final blueprint.
+    who.activity.str_values.push_back( goal->obj().str_id.str() );
+    who.backlog.emplace_front( ACT_MULTIPLE_CONSTRUCTION );
+    return true;
+}
 
 void place_construction( std::vector<construction_group_str_id> const &groups )
 {
@@ -1319,6 +1856,13 @@ void place_construction( std::vector<construction_group_str_id> const &groups )
     std::map<tripoint_bub_ms, const construction *> &valid = valid_pair.first;
     std::vector<construction *> &cons = valid_pair.second;
     map &here = get_map();
+    const bool live = get_creature_tracker().continuous_projection();
+    std::map<tripoint_bub_ms, live_build_site> previews;
+    if( live ) {
+        for( const auto &entry : valid ) {
+            previews.emplace( entry.first, live_build_site( player_character, here, entry.first ) );
+        }
+    }
 
     bool blink = true;
     std::optional<tripoint_bub_ms> mouse_pos;
@@ -1348,6 +1892,9 @@ void place_construction( std::vector<construction_group_str_id> const &groups )
                 loc, _( "Construct where?" ),
                 /*allow_vertical=*/false, /*timeout=*/get_option<int>( "BLINK_SPEED" ),
     [&]( const input_context & ctxt, const std::string & action ) {
+        if( live && realtime::modal_input_interrupted() ) {
+            return std::pair<bool, std::optional<tripoint_bub_ms>>( true, std::nullopt );
+        }
         if( action == "TIMEOUT" ) {
             blink = !blink;
         } else {
@@ -1372,6 +1919,9 @@ void place_construction( std::vector<construction_group_str_id> const &groups )
     }
     const tripoint_bub_ms &pnt = *pnt_;
 
+    if( live && ( !previews.count( pnt ) || !previews.at( pnt ).matches( player_character, here, pnt ) ) ) {
+        return;
+    }
     if( valid.find( pnt ) == valid.end() ) {
         cons.front()->explain_failure( pnt );
         return;
@@ -1385,7 +1935,44 @@ void place_construction( std::vector<construction_group_str_id> const &groups )
         return;
     }
 #endif
-    start_construction_at( con, pnt );
+    start_construction_at( player_character, con, pnt );
+}
+
+static std::optional<vpart_id> initial_vehicle_part( const itype_id &base )
+{
+    for( const vpart_info &part : vehicles::parts::get_all() ) {
+        if( part.base_item == base && part.has_flag( flag_INITIAL_PART ) ) {
+            return part.id;
+        }
+    }
+    return std::nullopt;
+}
+
+static bool install_live_frame( map &here, Character &builder, const tripoint_bub_ms &site,
+                                const partial_con &work )
+{
+    if( work.components.size() != 1 || !realtime_construction_site_valid( builder, work.id.obj(), site ) ) {
+        return false;
+    }
+    const item &base = work.components.front();
+    const auto frame = initial_vehicle_part( base.typeId() );
+    if( !frame ) {
+        return false;
+    }
+    vehicle *veh = here.add_vehicle( vehicle_prototype_none, site, 270_degrees, 0, 0, false );
+    if( !veh ) {
+        return false;
+    }
+    const int index = veh->can_mount( point_rel_ms::zero, frame->obj() ).success() ?
+                      veh->install_part( here, point_rel_ms::zero, *frame, item( base ) ) : -1;
+    if( index < 0 ) {
+        here.destroy_vehicle( veh );
+        return false;
+    }
+    veh->name = work.vehicle_name.empty() ? _( "Car" ) : work.vehicle_name;
+    veh->part( index ).set_flag( vp_flag::unsalvageable_flag );
+    here.add_vehicle_to_cache( veh );
+    return true;
 }
 
 void complete_construction( Character *you )
@@ -1409,6 +1996,44 @@ void complete_construction( Character *you )
     }
     const construction &built = pc->id.obj();
     const unsigned furniture_turns = pc->furniture_turns;
+    const bool live = you->is_avatar() && get_creature_tracker().continuous_projection();
+    const bool live_appliance = live && built.category == construction_category_APPLIANCE;
+    const bool live_frame = live && built.vehicle_start;
+    if( live_frame ) {
+        if( !install_live_frame( here, *you, terp, *pc ) ) {
+            you->cancel_activity();
+            add_msg( m_info, _( "You can't build that!" ) );
+            return;
+        }
+    } else if( live_appliance && built.post_special == construct::done_wiring ) {
+        const bool nearby = pc->reveal_nearby_wiring;
+        const auto wire = vpart_from_item( itype_wall_wiring );
+        if( !realtime_construction_site_valid( *you, built, terp ) ||
+            !place_appliance( here, terp, wire, *you ) ) {
+            you->cancel_activity();
+            add_msg( m_info, _( "You can't build that!" ) );
+            return;
+        }
+        if( nearby ) {
+            for( const auto &tile : nearby_wiring( here, terp ) ) {
+                if( available_wiring( here, tile ) ) {
+                    place_appliance( here, tile, wire, *you );
+                }
+            }
+        }
+    } else if( live_appliance ) {
+        // Keep paid components at the site until native installation succeeds.
+        const auto part = pc->components.size() == 1 ?
+                          live_appliance_part( pc->components.front().typeId() ) : std::nullopt;
+        if( !part || ( ( *part )->has_flag( "HALF_CIRCLE_LIGHT" ) && !pc->appliance_degrees ) ||
+            !realtime_construction_site_valid( *you, built, terp ) ||
+            !place_appliance( here, terp, *part, *you, pc->components.front(), pc->appliance_degrees ) ) {
+            you->cancel_activity();
+            add_msg( m_info, _( "You can't build that!" ) );
+            return;
+        }
+    }
+    const bool blueprint = live && you->activity.str_values.size() == 4;
     you->activity.str_values.emplace_back( built.str_id );
     const auto award_xp = [&]( Character & practicer ) {
         for( const auto &pr : built.required_skills ) {
@@ -1436,8 +2061,8 @@ void complete_construction( Character *you )
 
     // partial_con contains components for vehicle and appliance construction
     // it's removal is handled in done_appliance() / done_vehicle
-    if( pc->id->category != construction_category_APPLIANCE &&
-        pc->id->str_id != construction_constr_veh ) {
+    if( live_frame || live_appliance || ( built.category != construction_category_APPLIANCE &&
+                                        built.str_id != construction_constr_veh ) ) {
         here.partial_con_remove( terp );
     }
 
@@ -1490,11 +2115,15 @@ void complete_construction( Character *you )
         for( const auto &special : built.post_specials ) {
             special( terp, *you );
         }
-    } else {
+    } else if( !live_appliance && !live_frame ) {
         built.post_special( terp, *you );
     }
+    if( blueprint && !you->activity && !you->backlog.empty() &&
+        you->backlog.front().id() == ACT_MULTIPLE_CONSTRUCTION ) {
+        activity_handlers::resume_for_multi_activities( *you );
+    }
     // Players will not automatically resume backlog, other Characters will.
-    if( you->is_avatar() && !you->backlog.empty() &&
+    if( you->is_avatar() && !get_creature_tracker().continuous_projection() && !you->backlog.empty() &&
         you->backlog.front().id() == ACT_MULTIPLE_CONSTRUCTION ) {
         you->backlog.clear();
         you->assign_activity( ACT_MULTIPLE_CONSTRUCTION );
@@ -1750,10 +2379,8 @@ void construct::done_grave( const tripoint_bub_ms &p, Character &player_characte
 
 static vpart_id vpart_from_item( const itype_id &item_id )
 {
-    for( const vpart_info &vpi : vehicles::parts::get_all() ) {
-        if( vpi.base_item == item_id && vpi.has_flag( flag_INITIAL_PART ) ) {
-            return vpi.id;
-        }
+    if( const auto initial = initial_vehicle_part( item_id ) ) {
+        return *initial;
     }
     // The INITIAL_PART flag is optional, if no part (based on the given item) has it, just use the
     // first part that is based in the given item (this is fine for example if there is only one
@@ -2146,34 +2773,24 @@ void construct::add_roof( const tripoint_bub_ms &p, Character &/*who*/ )
     here.ter_set( p + tripoint::above, roof );
 }
 
+static bool confirm_deconstruction( map &here, const tripoint_bub_ms &p, Character &who )
+{
+    const auto confirm = [&who]( const auto &object ) {
+        return !object.deconstruct || who.query_yn( string_format( _( "%s\nConfirm deconstruct?" ),
+                object.deconstruct->potential_deconstruct_items( object.name() ) ) );
+    };
+    return here.has_furn( p ) ? confirm( here.furn( p ).obj() ) : confirm( here.ter( p ).obj() );
+}
+
 void construct::do_turn_deconstruct( const tripoint_bub_ms &p, Character &who )
 {
+    // Live players confirm at selection time, outside the simulation step.
     map &here = get_map();
-    // Only run once at the start of construction
-    if( here.partial_con_at( p )->counter == 0 && who.is_avatar() &&
-        get_option<bool>( "QUERY_DECONSTRUCT" ) ) {
-        bool cancel_construction = false;
-
-        auto deconstruct_query = [&]( const std::string & info ) {
-            cancel_construction = !who.query_yn( string_format( _( "%s\nConfirm deconstruct?" ), info ) );
-        };
-
-        std::string tname;
-        if( here.has_furn( p ) ) {
-            const furn_t &f = here.furn( p ).obj();
-            if( f.deconstruct ) {
-                deconstruct_query( f.deconstruct->potential_deconstruct_items( f.name() ) );
-            }
-        } else {
-            const ter_t &t = here.ter( p ).obj();
-            if( t.deconstruct ) {
-                deconstruct_query( t.deconstruct->potential_deconstruct_items( t.name() ) );
-            }
-        }
-        if( cancel_construction ) {
-            here.partial_con_remove( p );
-            who.cancel_activity();
-        }
+    if( who.is_avatar() && !get_creature_tracker().continuous_projection() &&
+        here.partial_con_at( p )->counter == 0 && get_option<bool>( "QUERY_DECONSTRUCT" ) &&
+        !confirm_deconstruction( here, p, who ) ) {
+        here.partial_con_remove( p );
+        who.cancel_activity();
     }
 }
 
@@ -2831,7 +3448,8 @@ bool construction_str_id::is_valid() const
 
 #if defined(TILES) && defined(ENABLE_FP3D)
 bool fp3d_construction::start( const construction_str_id &project,
-                              const fp3d_targeting::target &target, unsigned furniture_turns )
+                              const fp3d_targeting::target &target, unsigned furniture_turns,
+                              std::optional<int> appliance_degrees, std::optional<std::string> vehicle_name )
 {
     if( !project.is_valid() ) {
         return false;
@@ -2853,6 +3471,7 @@ bool fp3d_construction::start( const construction_str_id &project,
             return false;
         }
     }
-    return start_construction_at( con, here.get_bub( target.position ), furniture_turns );
+    return start_construction_at( you, con, here.get_bub( target.position ), furniture_turns,
+                                  appliance_degrees, std::move( vehicle_name ) );
 }
 #endif

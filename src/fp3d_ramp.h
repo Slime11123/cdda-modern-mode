@@ -34,8 +34,8 @@ struct surface {
     }
 };
 
-template<typename Lookup>
-surface plane( const fp3d_snapshot::cell &tile, const Lookup &lookup )
+template<typename Tile, typename Lookup>
+surface plane( const Tile &tile, const Lookup &lookup )
 {
     const float height = fp3d_camera::floor_height;
     if( !paired( tile.terrain ) ) {

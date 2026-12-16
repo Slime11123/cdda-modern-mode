@@ -1,6 +1,9 @@
 #include "do_turn.h"
+#include "current_map.h"
 #include "fp3d_regression.h"
+#include "fp3d_npc_dialogue.h"
 #include "fp3d_compositor.h"
+#include "fp3d_walk_redraw.h"
 
 #if defined(EMSCRIPTEN)
 #include <emscripten.h>
@@ -41,6 +44,7 @@
 #include "help.h"
 #include "input.h"
 #include "input_context.h"
+#include "line.h"
 #include "make_static.h"
 #include "magic_enchantment.h"
 #include "map.h"
@@ -63,6 +67,7 @@
 #include "player_activity.h"
 #include "point.h"
 #include "popup.h"
+#include "realtime_regions.h"
 #include "rng.h"
 #include "scent_map.h"
 #include "sdlsound.h"
@@ -107,8 +112,21 @@ extern bool add_best_key_for_action_to_quick_shortcuts( action_id action,
 
 namespace turn_handler
 {
+static void release_session_resources();
+
+void cleanup_realtime_session()
+{
+#if defined(_WIN32) && defined(TILES) && defined(ENABLE_FP3D)
+    fp3d_npc_dialogue::reset();
+#endif
+    release_session_resources();
+}
+
 bool cleanup_at_end()
 {
+#if defined(_WIN32) && defined(TILES) && defined(ENABLE_FP3D)
+    fp3d_npc_dialogue::reset();
+#endif
     avatar &u = get_avatar();
     if( g->uquit == QUIT_DIED || g->uquit == QUIT_SUICIDE ) {
         // Put (non-hallucinations) into the overmap so they are not lost.
@@ -206,6 +224,12 @@ bool cleanup_at_end()
         }
     }
 
+    release_session_resources();
+    return true;
+}
+
+static void release_session_resources()
+{
     //Reset any offset due to driving
     g->set_driving_view_offset( point_rel_ms::zero );
 
@@ -224,7 +248,6 @@ bool cleanup_at_end()
 #if defined(__ANDROID__)
     quick_shortcuts_map.clear();
 #endif
-    return true;
 }
 
 } // namespace turn_handler
@@ -277,6 +300,64 @@ void handle_key_blocking_activity()
 
 namespace
 {
+void daily_monster_update( monster &critter, std::optional<time_point> boundary = std::nullopt )
+{
+    if( critter.has_flag( mon_flag_MILKABLE ) ) {
+        critter.refill_udders( boundary );
+    }
+    critter.try_biosignature();
+    critter.try_reproduce();
+}
+
+void move_world_hordes( map &m, avatar &u )
+{
+    if( get_option<bool>( "WANDER_SPAWNS" ) ) {
+        overmap_buffer.move_hordes();
+    }
+    if( u.has_trait( trait_HAS_NEMESIS ) ) {
+        overmap_buffer.move_nemesis();
+    }
+    // Hordes that reached the reality bubble need to spawn,
+    // make them spawn in invisible areas only.
+    m.spawn_monsters( false );
+    realtime::spawn_region_hordes();
+}
+
+struct emitted_locations {
+    std::set<tripoint_abs_ms> furniture;
+    std::set<tripoint_abs_ms> terrain;
+};
+
+void emit_map_fields( map &m, emitted_locations *seen = nullptr )
+{
+    for( const tripoint_bub_ms &elem : m.get_furn_field_locations() ) {
+        if( seen && !seen->furniture.insert( m.get_abs( elem ) ).second ) {
+            continue;
+        }
+        const furn_t &furn = *m.furn( elem );
+        for( const emit_id &e : furn.emissions ) {
+            m.emit_field( elem, e );
+        }
+    }
+    for( const tripoint_bub_ms &elem : m.get_ter_field_locations() ) {
+        if( seen && !seen->terrain.insert( m.get_abs( elem ) ).second ) {
+            continue;
+        }
+        const ter_t &ter = *m.ter( elem );
+        for( const emit_id &e : ter.emissions ) {
+            m.emit_field( elem, e );
+        }
+    }
+}
+
+void update_npc_morale( game &owner )
+{
+    for( npc &guy : owner.all_npcs() ) {
+        guy.update_morale();
+        guy.check_and_recover_morale();
+    }
+}
+
 void monmove()
 {
     g->cleanup_dead();
@@ -320,11 +401,7 @@ void monmove()
 
         m.creature_in_field( critter );
         if( calendar::once_every( 1_days ) ) {
-            if( critter.has_flag( mon_flag_MILKABLE ) ) {
-                critter.refill_udders();
-            }
-            critter.try_biosignature();
-            critter.try_reproduce();
+            daily_monster_update( critter );
         }
         while( critter.get_moves() > 0 && !critter.is_dead() && !critter.has_effect( effect_ridden ) ) {
             critter.made_footstep = false;
@@ -414,23 +491,111 @@ void monmove()
     g->cleanup_dead();
 }
 
-void overmap_npc_move()
+bool in_live_region( const tripoint_abs_ms &pos )
 {
-    avatar &u = get_avatar();
+    return reality_bubble().inbounds( pos ) || realtime::monster_region_active( pos );
+}
+
+// The local AI owns the entire loaded area, including tiles outside sight.
+// Only hand off a walker whose next step would leave every active map.
+tripoint_abs_ms travel_step( const tripoint_abs_ms &pos, const tripoint_abs_omt &target )
+{
+    const auto delta = project_to<coords::ms>( target ) + point( SEEX, SEEY ) - pos;
+    return pos + point( std::clamp( delta.x(), -1, 1 ), std::clamp( delta.y(), -1, 1 ) );
+}
+
+bool exiting_region( const npc &person )
+{
+    if( person.omt_path.empty() || !person.has_omt_destination() ||
+        person.omt_path.back().z() != person.posz() ) {
+        return false;
+    }
+    return !in_live_region( travel_step( person.pos_abs(), person.omt_path.back() ) );
+}
+
+bool advance_realtime_traveller( game &owner, npc &person, const tripoint_abs_omt &target )
+{
+    const bool active = person.is_active();
+    const auto start = person.pos_abs();
+    auto destination = project_to<coords::ms>( target ) + point( SEEX, SEEY );
+    if( active ) {
+        destination = travel_step( start, target );
+        if( in_live_region( destination ) ) {
+            return false;
+        }
+        person.on_unload();
+        owner.remove_npc( person.getID() );
+    } else {
+        if( in_live_region( start ) ) {
+            return true;
+        }
+        // Stop at the first loaded tile, even if the route crosses a corner
+        // and ends outside. Local placement checks obstacles and occupants.
+        for( const auto &tile : line_to( start.raw(), destination.raw() ) ) {
+            if( in_live_region( tripoint_abs_ms( tile ) ) ) {
+                destination = tripoint_abs_ms( tile );
+                break;
+            }
+        }
+        // Retain native travel and random placement away from active areas.
+        const auto &regions = realtime::active_regions();
+        if( !in_live_region( destination ) && !reality_bubble().inbounds( target ) &&
+            std::none_of( regions.begin(), regions.end(), [&]( const auto &area ) {
+            return area->inbounds( target );
+        } ) ) {
+            person.travel_overmap( target );
+            return false;
+        }
+    }
+    person.setpos( destination, false );
+    if( person.pos_abs_omt() == person.goal ) {
+        person.reach_omt_destination();
+    }
+    return in_live_region( destination );
+}
+
+void overmap_npc_move( game &owner, avatar &u, bool hourly, bool live )
+{
     std::vector<npc *> travelling_npcs;
     static constexpr int move_search_radius = 600;
-    for( auto &elem : overmap_buffer.get_npcs_near_player( move_search_radius ) ) {
-        if( !elem ) {
-            continue;
+    std::vector<tripoint_abs_ms> observers{ u.pos_abs() };
+    for( const auto &entry : realtime::online_guests() ) {
+        if( !entry.second->is_dead_state() ) {
+            observers.push_back( entry.second->pos_abs() );
         }
-        npc *npc_to_add = elem.get();
-        if( ( !npc_to_add->is_active() || rl_dist( u.pos_bub(), npc_to_add->pos_bub() ) > SEEX * 2 ) &&
-            npc_to_add->mission == NPC_MISSION_TRAVELLING ) {
-            travelling_npcs.push_back( npc_to_add );
+    }
+    std::set<character_id> visited;
+    for( const auto &center : observers ) {
+        const auto origin = project_to<coords::sm>( center );
+        for( const auto &elem : overmap_buffer.get_npcs_near( origin, move_search_radius ) ) {
+            if( !elem || elem->mission != NPC_MISSION_TRAVELLING ||
+                !visited.insert( elem->getID() ).second ) {
+                continue;
+            }
+            if( live ) {
+                if( elem->is_dead_state() || elem->in_vehicle || elem->is_mounted() ||
+                    elem->in_sleep_state() || elem->has_effect( effect_npc_suspend ) ||
+                    ( elem->is_active() && !exiting_region( *elem ) ) ) {
+                    continue;
+                }
+            } else if( elem->is_active() && std::any_of( observers.begin(), observers.end(),
+            [&]( const tripoint_abs_ms &p ) {
+                return rl_dist( p, elem->pos_abs() ) <= SEEX * 2;
+            } ) ) {
+                continue;
+            }
+            travelling_npcs.push_back( elem.get() );
         }
     }
     bool npcs_need_reload = false;
     for( npc *&elem : travelling_npcs ) {
+        if( live && elem->has_omt_destination() ) {
+            if( elem->prepare_realtime_travel() &&
+                advance_realtime_traveller( owner, *elem, elem->omt_path.back() ) ) {
+                npcs_need_reload = true;
+            }
+            continue;
+        }
         if( elem->has_omt_destination() ) {
             if( !elem->omt_path.empty() ) {
                 if( rl_dist( elem->omt_path.back(), elem->pos_abs_omt() ) > 2 ) {
@@ -451,17 +616,74 @@ void overmap_npc_move()
                 npcs_need_reload = true;
             }
         }
-        if( !elem->has_omt_destination() && calendar::once_every( 1_hours ) && one_in( 3 ) ) {
+        if( !elem->has_omt_destination() && hourly && one_in( 3 ) ) {
             // travelling destination is reached/not set, try different one
             elem->set_omt_destination();
         }
     }
     if( npcs_need_reload ) {
-        g->reload_npcs();
+        if( live ) {
+            owner.load_npcs();
+        } else {
+            owner.reload_npcs();
+        }
     }
 }
 
 } // namespace
+
+void game::advance_realtime_calendar( const time_point &previous )
+{
+    if( npcs_dirty ) {
+        load_npcs();
+    }
+    m.process_realtime_crops( previous );
+    // Walk shared calendar boundaries in order, without rewinding the world clock.
+    constexpr time_duration interval = 10_seconds;
+    static_assert( to_turns<int>( time_between_npc_OM_moves ) % to_turns<int>( interval ) == 0 );
+    calendar::for_each_boundary( previous, calendar::turn, interval, [&]( const time_point &boundary ) {
+        const time_duration at = boundary - calendar::turn_zero;
+        const bool daily = at % 1_days == 0_turns;
+        const bool hourly = at % 1_hours == 0_turns;
+        if( daily ) {
+            overmap_buffer.process_mongroups();
+        }
+        if( at % 150_seconds == 0_turns ) {
+            move_world_hordes( m, u );
+        }
+        if( hourly ) {
+            roll_random_npc_spawn( false );
+        }
+        if( daily ) {
+            for( monster &critter : all_monsters() ) {
+                if( !critter.is_dead() ) {
+                    daily_monster_update( critter, boundary );
+                }
+            }
+        }
+        if( at % time_between_npc_OM_moves == 0_turns ) {
+            overmap_npc_move( *this, u, hourly, true );
+        }
+        const auto &regions = realtime::active_regions();
+        emitted_locations seen;
+        emit_map_fields( m, regions.empty() ? nullptr : &seen );
+        for( const auto &area : regions ) {
+            const swap_map context( *area );
+            emit_map_fields( *area, &seen );
+        }
+        if( at % 1_minutes == 0_turns ) {
+            // The calendar and surviving NPCs continue while the player
+            // is waiting for respawn. Do not age the dead player's morale.
+            if( !u.is_dead_state() ) {
+                u.update_morale();
+            }
+            update_npc_morale( *this );
+        }
+    } );
+    if( !u.is_dead_state() && calendar::periods_crossed( previous, calendar::turn, 9_turns ) > 0 ) {
+        u.check_and_recover_morale();
+    }
+}
 
 // MAIN GAME LOOP
 // Returns true if game is over (death, saved, quit, etc)
@@ -480,15 +702,7 @@ bool do_turn()
     weather_manager &weather = get_weather();
     // Actual stuff
     if( g->new_game ) {
-        g->new_game = false;
-        if( get_option<std::string>( "ETERNAL_WEATHER" ) != "normal" ) {
-            weather.weather_override = static_cast<weather_type_id>
-                                       ( get_option<std::string>( "ETERNAL_WEATHER" ) );
-            weather.set_nextweather( calendar::turn );
-        } else {
-            weather.weather_override = WEATHER_NULL;
-            weather.set_nextweather( calendar::turn );
-        }
+        g->initialize_turn_weather();
     } else {
         g->gamemode->per_turn();
         calendar::turn += 1_turns;
@@ -533,15 +747,7 @@ bool do_turn()
     // Move hordes every 2.5 min
     if( calendar::once_every( time_duration::from_minutes( 2.5 ) ) ) {
 
-        if( get_option<bool>( "WANDER_SPAWNS" ) ) {
-            overmap_buffer.move_hordes();
-        }
-        if( u.has_trait( trait_HAS_NEMESIS ) ) {
-            overmap_buffer.move_nemesis();
-        }
-        // Hordes that reached the reality bubble need to spawn,
-        // make them spawn in invisible areas only.
-        m.spawn_monsters( false );
+        move_world_hordes( m, u );
     }
 
     g->debug_hour_timer.print_time();
@@ -610,6 +816,11 @@ bool do_turn()
                 if( !u.activity && g->uquit != QUIT_WATCH
                     && ( !u.has_distant_destination() || calendar::once_every( 10_seconds ) ) ) {
                     g->wait_popup_reset();
+#if defined(TILES) && defined(ENABLE_FP3D)
+                    // Keep gameplay visibility current through the usual draw callback.
+                    // Only a confirmed walk's render snapshot may wait for admission.
+                    fp3d::walk_redraw::scope coalesce_walk( !g->queue_screenshot );
+#endif
                     ui_manager::redraw();
                 }
 
@@ -709,28 +920,22 @@ bool do_turn()
     fp3d_probe.stage( "monster_movement" );
 #endif
     monmove();
+#if defined(_WIN32) && defined(TILES) && defined(ENABLE_FP3D)
+    if( !menu_spectator ) {
+        fp3d_npc_dialogue::on_turn();
+    }
+#endif
 #if defined(TILES) && defined(ENABLE_FP3D)
     fp3d_probe.stage( "overmap_npcs" );
 #endif
     if( calendar::once_every( time_between_npc_OM_moves ) ) {
-        overmap_npc_move();
+        overmap_npc_move( *g, u, calendar::once_every( 1_hours ), false );
     }
 #if defined(TILES) && defined(ENABLE_FP3D)
     fp3d_probe.stage( "field_emissions" );
 #endif
     if( calendar::once_every( 10_seconds ) ) {
-        for( const tripoint_bub_ms &elem : m.get_furn_field_locations() ) {
-            const furn_t &furn = *m.furn( elem );
-            for( const emit_id &e : furn.emissions ) {
-                m.emit_field( elem, e );
-            }
-        }
-        for( const tripoint_bub_ms &elem : m.get_ter_field_locations() ) {
-            const ter_t &ter = *m.ter( elem );
-            for( const emit_id &e : ter.emissions ) {
-                m.emit_field( elem, e );
-            }
-        }
+        emit_map_fields( m );
     }
 #if defined(TILES) && defined(ENABLE_FP3D)
     fp3d_probe.stage( "player_turn" );
@@ -828,10 +1033,7 @@ bool do_turn()
 
     if( calendar::once_every( 1_minutes ) ) {
         u.update_morale();
-        for( npc &guy : g->all_npcs() ) {
-            guy.update_morale();
-            guy.check_and_recover_morale();
-        }
+        update_npc_morale( *g );
     }
 
     if( calendar::once_every( 9_turns ) ) {

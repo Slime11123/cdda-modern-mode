@@ -15,8 +15,14 @@
 #include "options.h"
 #include "pimpl.h"
 #include "type_id.h"
+#include "world_simulation_settings.h"
 
 enum class special_game_type;
+
+namespace realtime
+{
+struct room_config;
+} // namespace realtime
 
 class JsonArray;
 class JsonObject;
@@ -78,8 +84,11 @@ struct WORLD {
 
         bool save_exists( const save_t &name ) const;
         void add_save( const save_t &name );
+        void refresh_character_saves();
 
         bool save() const;
+        const world_simulation_settings &simulation_settings() const;
+        bool configure_realtime_room( realtime::room_config &room ) const;
 
         void load_options( const JsonArray &options_json );
         bool load_options();
@@ -91,6 +100,9 @@ struct WORLD {
         bool has_compression_enabled() const;
         bool set_compression_enabled( bool enabled ) const;
 
+    private:
+        friend class worldfactory;
+        world_simulation_settings simulation;
 };
 
 class mod_manager;

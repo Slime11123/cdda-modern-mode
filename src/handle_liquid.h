@@ -7,6 +7,8 @@
 #include "point.h"
 
 class Character;
+class map;
+class player_activity;
 class item;
 class monster;
 class vehicle;
@@ -20,6 +22,7 @@ enum liquid_dest : int {
     LD_GROUND
 };
 
+class vehicle_part;
 struct liquid_dest_opt {
     liquid_dest dest_opt = LD_NULL;
     tripoint_bub_ms pos;
@@ -30,6 +33,14 @@ struct liquid_dest_opt {
 // Contains functions that handle liquid
 namespace liquid_handler
 {
+bool realtime_source_tank( const vehicle_part &part, const vehicle_part *excluded );
+bool validate_realtime_transfer( player_activity &act, const Character &who, map &here );
+// A faucet may draw from a distant tank on the same chassis. A direct
+// selection from the native siphon menu has no faucet.
+bool start_tank_drink( Character &who, map &here, vehicle &car, int tank, int faucet = -1 );
+bool valid_tank_drink( const player_activity &act, const Character &who, map &here,
+                       const item_location &drink );
+bool fill_from_faucet( vehicle &car, int tank, int faucet );
 /**
  * Consume / handle all of the liquid. The function can be used when the liquid needs
  * to be handled and can not be put back to where it came from (e.g. when it's a newly

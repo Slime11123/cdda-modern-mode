@@ -1,0 +1,190 @@
+#if defined(_WIN32) && defined(TILES) && defined(ENABLE_FP3D)
+
+#include "avatar.h"
+#include "cata_catch.h"
+#include "cata_scope_helpers.h"
+#include "craft_command.h"
+#include "creature_tracker.h"
+#include "fp3d_crafting.h"
+#include "game.h"
+#include "inventory.h"
+#include "item.h"
+#include "map.h"
+#include "map_helpers.h"
+#include "options_helpers.h"
+#include "player_helpers.h"
+#include "realtime_craft_choices.h"
+#include "realtime_player_simulation.h"
+#include "recipe.h"
+#include "scent_map.h"
+#include "skill.h"
+#include "timed_event.h"
+#include "uilist.h"
+#include "weather.h"
+#include "weather_type.h"
+
+TEST_CASE( "live_craft_choice_rechecks_materials_before_starting", "[craft_choices][fp3d][crafting]" )
+{
+    using namespace realtime;
+    restore_on_out_of_scope restore_calendar( calendar::turn );
+    on_out_of_scope restore_safe_mode( [] { g->set_safe_mode( SAFE_MODE_ON ); } );
+    clear_avatar();
+    clear_map();
+    set_time_to_day();
+    scoped_weather_override clear( WEATHER_CLEAR );
+    map &here = get_map();
+    avatar &you = get_avatar();
+    const tripoint_bub_ms start( 65, 65, 0 );
+    const auto adjacent = start + point::east;
+    const bool bench = GENERATE( false, true );
+    const auto workstation = start + point::west;
+    if( bench ) {
+        here.furn_set( workstation, furn_str_id( "f_workbench" ) );
+    }
+    you.setpos( here, start );
+    you.set_skill_level( skill_id( "tailor" ), 10 );
+    const recipe_id recipe( "string_36" );
+    you.learn_recipe( &*recipe );
+    const itype_id cord( "string_6" );
+    const itype_id thread( "thread" );
+    for( int i = 0; i < 6; ++i ) {
+        REQUIRE_FALSE( here.add_item( start, item( cord ) ).is_null() );
+    }
+    REQUIRE_FALSE( here.add_item( adjacent, item( thread, calendar::turn, 300 ) ).is_null() );
+    native_player_simulation authority( *g, here, you, get_creature_tracker(), get_weather(),
+                                        get_timed_events(), get_scent(), player_id{ 1 }, 50 );
+    here.build_map_cache( 0, true );
+    here.update_visibility_cache( 0 );
+    const auto count = [&]( const tripoint_bub_ms &tile, const itype_id &id ) {
+        int total = 0;
+        for( const item &entry : here.i_at( tile ) ) {
+            if( entry.typeId() == id ) {
+                total += entry.count();
+            }
+        }
+        return total;
+    };
+    const int action = GENERATE( -1, 0, 1, 2 );
+    CAPTURE( action, bench );
+    int prompts = 0;
+    std::string error;
+    const auto attempt = [&] {
+        return fp3d_crafting::start( you, recipe, 1, error,
+                                      bench ? std::make_optional( workstation ) : std::nullopt );
+    };
+    CHECK_FALSE( attempt() ); // No interactive menu during an automated operation.
+    REQUIRE( count( start, cord ) == 6 );
+    REQUIRE( count( adjacent, thread ) == 300 );
+    const bool started = craft_choices::run( you, attempt, [&]( uilist &menu ) {
+        ++prompts;
+        CHECK_FALSE( craft_choices::current( you ) );
+        REQUIRE( menu.entries.size() == 2 );
+        CHECK( count( start, cord ) == 6 );
+        CHECK( count( adjacent, thread ) == 300 );
+        if( action == 2 ) {
+            here.i_clear( adjacent );
+            return 1;
+        }
+        return action;
+    } );
+    CAPTURE( error );
+    CHECK( prompts == 1 );
+    CHECK_FALSE( craft_choices::current( you ) );
+    CHECK( started == ( action == 0 || action == 1 ) );
+    CHECK( ( you.activity.id() == activity_id( "ACT_CRAFT" ) ) == started );
+    if( bench && started ) {
+        const auto stock = here.i_at( workstation );
+        REQUIRE( stock.size() == 1 );
+        CHECK( stock.begin()->is_craft() );
+    }
+    CHECK( count( start, cord ) == ( action == 0 ? 0 : 6 ) );
+    CHECK( count( adjacent, thread ) == ( action == 1 || action == 2 ? 0 : 300 ) );
+}
+
+TEST_CASE( "live_tool_choice_does_not_consume_charges_while_selecting", "[craft_choices]" )
+{
+    using namespace realtime;
+    clear_avatar();
+    clear_map();
+    on_out_of_scope restore_safe_mode( [] { g->set_safe_mode( SAFE_MODE_ON ); } );
+    map &here = get_map();
+    avatar &you = get_avatar();
+    const auto tile = you.pos_bub( here );
+    const std::vector<tool_comp> tools{
+        { itype_id( "thread" ), 2 }, { itype_id( "duct_tape" ), 3 }
+    };
+    for( const auto &tool : tools ) {
+        REQUIRE_FALSE( here.add_item( tile, item( tool.type, calendar::turn, 10 ) ).is_null() );
+    }
+    native_player_simulation authority( *g, here, you, get_creature_tracker(), get_weather(),
+                                        get_timed_events(), get_scent(), player_id{ 1 }, 50 );
+    const int answer = GENERATE( -1, 0, 1 );
+    int prompts = 0;
+    comp_selection<tool_comp> chosen;
+    const auto attempt = [&] {
+        inventory nearby;
+        nearby.form_from_map( tile, 1, &you );
+        chosen = you.select_tool_component( tools, 1, nearby, true );
+        return chosen.use_from != usage_from::cancel;
+    };
+    CHECK_FALSE( attempt() );
+    const bool selected = craft_choices::run( you, attempt, [&]( uilist &menu ) {
+        ++prompts;
+        REQUIRE( menu.entries.size() == 2 );
+        return answer;
+    } );
+    CHECK( prompts == 1 );
+    CHECK( selected == ( answer >= 0 ) );
+    if( answer >= 0 ) {
+        CHECK( chosen.use_from == usage_from::map );
+        CHECK( chosen.comp.type == tools[answer].type );
+        CHECK( chosen.comp.count == tools[answer].count );
+    }
+    REQUIRE( here.i_at( tile ).size() == 2 );
+    for( const auto &entry : here.i_at( tile ) ) {
+        CHECK( entry.charges == 10 );
+    }
+}
+
+TEST_CASE( "live_craft_choice_preserves_sources_and_rejects_reordered_options", "[craft_choices]" )
+{
+    using namespace realtime;
+    clear_avatar();
+    avatar &you = get_avatar();
+    avatar other;
+    const bool reorder = GENERATE( false, true );
+    int prompts = 0;
+    int commits = 0;
+    const auto attempt = [&] {
+        auto *plan = craft_choices::current( you );
+        REQUIRE( plan );
+        CHECK_FALSE( craft_choices::current( other ) );
+        for( const std::string type : { "string_6", "thread" } ) {
+            uilist menu;
+            menu.addentry( "nearby" );
+            menu.addentry( "carried" );
+            craft_choices::options rows{
+                { nullptr, usage_from::map, type, 1 },
+                { nullptr, usage_from::player, type, 1 }
+            };
+            if( reorder && prompts == 2 ) {
+                std::swap( rows[0], rows[1] );
+            }
+            const int answer = plan->choose( menu, rows );
+            if( answer < 0 ) {
+                return false;
+            }
+            CHECK( answer == ( type == "thread" ? 1 : 0 ) );
+            if( !plan->confirm( rows[answer] ) ) {
+                return false;
+            }
+        }
+        ++commits;
+        return true;
+    };
+    CHECK( craft_choices::run( you, attempt, [&]( uilist & ) { return prompts++; } ) == !reorder );
+    CHECK( prompts == 2 );
+    CHECK( commits == ( reorder ? 0 : 1 ) );
+}
+
+#endif

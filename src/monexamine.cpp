@@ -15,6 +15,7 @@
 #include "character.h"
 #include "coordinates.h"
 #include "creature.h"
+#include "creature_tracker.h"
 #include "debug.h"
 #include "enums.h"
 #include "flag.h"
@@ -30,11 +31,14 @@
 #include "mapdata.h"
 #include "messages.h"
 #include "monster.h"
+#include "realtime_collision.h"
+#include "realtime_modal_input.h"
 #include "mtype.h"
 #include "output.h"
 #include "pathfinding.h"
 #include "point.h"
 #include "rng.h"
+#include "safe_reference.h"
 #include "string_formatter.h"
 #include "string_input_popup.h"
 #include "talker.h"  // IWYU pragma: keep
@@ -279,17 +283,47 @@ bool give_items_to( monster &z )
         return true;
     }
 
+    avatar &player_character = get_avatar();
+    const auto &tracker = get_creature_tracker();
+    const bool live = tracker.continuous_projection();
+    drop_locations items;
+    if( live ) {
+        const auto bag = z.storage_item->get_safe_reference();
+        const auto available = [&]() {
+            return z.storage_item && bag.get() == &*z.storage_item && z.has_effect( effect_pet ) &&
+                   !player_character.is_mounted() && tracker.is_projected_monster_at( z.pos_abs(), &z ) &&
+                   realtime::within_interaction_reach( player_character, z, get_map() );
+        };
+        realtime::scoped_menu_target guard( available );
+        items = game_menus::inv::multidrop( player_character );
+        if( realtime::modal_input_interrupted() || !available() ) {
+            return true;
+        }
+    } else {
+        items = game_menus::inv::multidrop( player_character );
+    }
     item &storage = *z.storage_item;
     units::mass max_weight = z.weight_capacity() - z.get_carried_weight();
     units::volume max_volume = storage.get_total_capacity() - z.get_carried_volume();
     units::length max_length = storage.max_containable_length();
-    avatar &player_character = get_avatar();
-    drop_locations items = game_menus::inv::multidrop( player_character );
     drop_locations to_move;
     for( const drop_location &itq : items ) {
+        if( live && ( !itq.first || !itq.first.held_by( player_character ) || itq.second <= 0 ||
+                      itq.second > itq.first->count() ) ) {
+            continue;
+        }
         const item &it = *itq.first;
-        units::volume item_volume = it.volume() * itq.second;
-        units::mass item_weight = it.weight() * itq.second;
+        units::volume item_volume = it.volume();
+        units::mass item_weight = it.weight();
+        if( live && it.count_by_charges() ) {
+            item portion( it );
+            portion.charges = itq.second;
+            item_volume = portion.volume();
+            item_weight = portion.weight();
+        } else {
+            item_volume *= itq.second;
+            item_weight *= itq.second;
+        }
         units::length item_length = it.length();
         if( max_weight < item_weight ) {
             add_msg( _( "The %1$s is too heavy for the %2$s to carry." ), it.tname(), pet_name );
@@ -310,6 +344,14 @@ bool give_items_to( monster &z )
     if( to_move.empty() ) {
         add_msg( _( "Never mind." ) );
         return true;
+    }
+    if( live ) {
+        if( !stash_activity_actor::start_realtime( player_character, z, to_move, get_map(), tracker ) ) {
+            add_msg( m_info, _( "You can't do that right now." ) );
+            return true;
+        }
+        z.add_effect( effect_controlled, 5_turns );
+        return to_move.size() == items.size();
     }
     z.add_effect( effect_controlled, 5_turns );
     player_character.drop( to_move, z.pos_bub(), true );
@@ -388,14 +430,6 @@ void remove_armor( monster &z )
         add_msg( m_bad, _( "Your %1$s isn't wearing armor!" ), pet_name );
     }
     z.remove_effect( effect_monster_armor );
-}
-
-void play_with( monster &z )
-{
-    std::string pet_name = z.get_name();
-    Character &player_character = get_player_character();
-    const std::string &petstr = z.type->petfood.pet;
-    player_character.assign_activity( play_with_pet_activity_actor( pet_name, petstr ) );
 }
 
 void cull( monster &z )
@@ -507,6 +541,29 @@ void milk_source( monster &source_mon )
 {
     map &here = get_map();
 
+    const auto &creatures = get_creature_tracker();
+    if( creatures.continuous_projection() ) {
+        const auto animal = creatures.shared_monster( source_mon );
+        if( !animal || animal->type->starting_ammo.empty() ) {
+            return;
+        }
+        const auto supply = animal->ammo.find( animal->type->starting_ammo.begin()->first );
+        if( supply == animal->ammo.end() || supply->second <= 0 ) {
+            add_msg( _( "The %s has no more milk." ), animal->get_name() );
+            return;
+        }
+        item milk( supply->first, calendar::turn, supply->second );
+        const auto type = animal->type->id;
+        const auto destination = liquid_handler::select_liquid_target( milk, 1 );
+        if( destination.dest_opt != LD_NULL &&
+            ( type != animal->type->id ||
+              !milk_activity_actor::start_realtime( get_player_character(), *animal, destination,
+                      here, creatures ) ) ) {
+            add_msg( m_info, _( "You can't do that right now." ) );
+        }
+        return;
+    }
+
     itype_id milked_item = source_mon.type->starting_ammo.begin()->first;
     auto milkable_ammo = source_mon.ammo.find( milked_item );
     if( milkable_ammo == source_mon.ammo.end() ) {
@@ -575,24 +632,6 @@ void milk_source( monster &source_mon )
     }
 }
 
-void shear_animal( monster &z )
-{
-    Character &guy = get_player_character();
-    if( !guy.has_quality( qual_SHEAR ) ) {
-        add_msg( _( "You don't have a shearing tool." ) );
-    }
-
-    // was monster already tied before shearing
-    const bool monster_tied = z.has_effect( effect_tied );
-
-    // tie the critter so it doesn't move while being sheared
-    if( !monster_tied ) {
-        z.add_effect( effect_tied, 1_turns, true );
-    }
-
-    guy.assign_activity( shearing_activity_actor( z.pos_bub(), !monster_tied ) );
-}
-
 void remove_battery( monster &z )
 {
     get_map().add_item_or_charges( get_player_character().pos_bub(), *z.battery_item );
@@ -645,8 +684,54 @@ bool Character::can_mount( const monster &critter ) const
                      get_weight() <= critter.get_weight() * critter.get_mountable_weight_ratio() );
 }
 
+void monexamine::play_with( Character &player_character, monster &z )
+{
+    std::string pet_name = z.get_name();
+    const std::string &petstr = z.type->petfood.pet;
+    player_activity job( play_with_pet_activity_actor( pet_name, petstr ) );
+    const auto &creatures = get_creature_tracker();
+    if( creatures.continuous_projection() &&
+        !realtime::bind_animal_work( job, player_character, z, get_map(), creatures ) ) {
+        add_msg( m_info, _( "You can't do that right now." ) );
+        return;
+    }
+    player_character.assign_activity( job );
+}
+
+void monexamine::shear_animal( Character &guy, monster &z )
+{
+    if( !guy.has_quality( qual_SHEAR ) ) {
+        add_msg( _( "You don't have a shearing tool." ) );
+    }
+
+    // was monster already tied before shearing
+    const bool monster_tied = z.has_effect( effect_tied );
+
+    player_activity job( shearing_activity_actor( z.pos_bub(), !monster_tied ) );
+    const auto &creatures = get_creature_tracker();
+    if( creatures.continuous_projection() &&
+        !realtime::bind_animal_work( job, guy, z, get_map(), creatures ) ) {
+        add_msg( m_info, _( "You can't do that right now." ) );
+        return;
+    }
+
+    // tie the critter so it doesn't move while being sheared
+    if( !monster_tied ) {
+        z.add_effect( effect_tied, 1_turns, true );
+    }
+
+    guy.assign_activity( job );
+}
+
 bool monexamine::pet_menu( monster &z )
 {
+    const auto &tracker = get_creature_tracker();
+    const bool live = tracker.continuous_projection();
+    // Native menus can outlive a removed creature while the simulation advances.
+    const auto keep_alive = live ? tracker.shared_monster( z ) : nullptr;
+    if( live && !keep_alive ) {
+        return true;
+    }
     enum choices {
         swap_pos = 0,
         push_monster,
@@ -822,6 +907,11 @@ bool monexamine::pet_menu( monster &z )
         }
     }
     amenu.query();
+    if( live && ( realtime::modal_input_interrupted() || tracker.shared_monster( z ) != keep_alive ||
+                  !z.has_effect( effect_pet ) || player_character.is_mounted() ||
+                  !realtime::within_interaction_reach( player_character, z, get_map() ) ) ) {
+        return true;
+    }
     int choice = amenu.ret;
 
     switch( choice ) {
@@ -861,7 +951,7 @@ bool monexamine::pet_menu( monster &z )
             break;
         case play_with_pet:
             if( query_yn( _( "Spend a few minutes to play with your %s?" ), pet_name ) ) {
-                play_with( z );
+                play_with( player_character, z );
             }
             break;
         case cull_pet:
@@ -888,13 +978,20 @@ bool monexamine::pet_menu( monster &z )
             remove_saddle_from( z );
             break;
         case mount:
+            if( live && ( player_character.activity || player_character.in_vehicle ||
+                          ( z.has_flag( mon_flag_RIDEABLE_MECH ) ?
+                            ( player_character.get_wielded_item() || !z.battery_item || z.mounted_player ) :
+                            !player_character.can_mount( z ) ) ) ) {
+                add_msg( m_info, _( "You can't do that right now." ) );
+                break;
+            }
             mount_pet( z );
             break;
         case milk:
             milk_source( z );
             break;
         case shear:
-            shear_animal( z );
+            shear_animal( player_character, z );
             break;
         case pay:
             pay_bot( z );

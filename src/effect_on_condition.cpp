@@ -16,6 +16,7 @@
 #include "character_id.h"
 #include "condition.h"
 #include "creature.h"
+#include "creature_tracker.h"
 #include "debug.h"
 #include "event.h"
 #include "flexbuffer_json.h"
@@ -75,6 +76,94 @@ void effect_on_conditions::check_consistency()
 {
 }
 
+namespace
+{
+// Inspect the loaded definition, not the ID: mods can replace vanilla EOCs.
+// Math can ask for keyboard input. Accept only local progress counters and
+// simple thresholds, leaving execution to the normal dialogue interpreter.
+bool craft_expression( const JsonObject &obj, bool condition )
+{
+    if( obj.size() != 1 || !obj.has_array( "math" ) ) {
+        return false;
+    }
+    const JsonArray parts = obj.get_array( "math" );
+    if( parts.size() != 1 || !parts.has_string( 0 ) ) {
+        return false;
+    }
+    const std::string expr = parts.get_string( 0 );
+    const auto identifier = []( std::string_view name ) {
+        return !name.empty() && name.find_first_not_of(
+                   "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_0123456789" ) == std::string_view::npos;
+    };
+    std::string_view lhs( expr );
+    if( !condition ) {
+        if( lhs.size() <= 4 || lhs.substr( lhs.size() - 2 ) != "++" ) {
+            return false;
+        }
+        lhs.remove_suffix( 2 );
+    } else {
+        const size_t pos = lhs.find( " >= " );
+        if( pos == std::string_view::npos || pos + 4 == lhs.size() ||
+            lhs.find_first_not_of( "0123456789", pos + 4 ) != std::string_view::npos ) {
+            return false;
+        }
+        lhs = lhs.substr( 0, pos );
+        constexpr std::string_view skill = "u_skill('";
+        if( lhs.size() > skill.size() + 2 && lhs.substr( 0, skill.size() ) == skill &&
+            lhs.substr( lhs.size() - 2 ) == "')" ) {
+            return identifier( lhs.substr( skill.size(), lhs.size() - skill.size() - 2 ) );
+        }
+    }
+    return lhs.substr( 0, 2 ) == "u_" && identifier( lhs.substr( 2 ) );
+}
+
+bool craft_effects( const JsonObject &jo, const char *member )
+{
+    if( !jo.has_array( member ) ) {
+        return false;
+    }
+    for( const JsonValue value : jo.get_array( member ) ) {
+        if( !value.test_object() ) {
+            return false;
+        }
+        const JsonObject step = value.get_object();
+        step.allow_omitted_members();
+        // Exact field sets exclude popups, indirect variable expressions,
+        // nested EOCs and effects which replace the current activity.
+        if( step.has_string( "u_message" ) && ( step.size() == 1 ||
+                ( step.size() == 2 && step.has_string( "type" ) ) ) ) {
+            continue;
+        }
+        if( step.size() == 5 && step.has_string( "u_add_morale" ) && step.has_int( "bonus" ) &&
+            step.has_int( "max_bonus" ) && step.has_string( "duration" ) && step.has_string( "decay_start" ) ) {
+            continue;
+        }
+        if( step.size() == 1 && ( step.has_string( "u_lose_trait" ) || step.has_string( "u_add_trait" ) ||
+                                  step.has_string( "u_forget_recipe" ) || craft_expression( step, false ) ) ) {
+            continue;
+        }
+        return false;
+    }
+    return true;
+}
+
+bool craft_activation( const JsonObject &jo )
+{
+    if( jo.has_member( "condition" ) ) {
+        if( !jo.has_object( "condition" ) ) {
+            return false;
+        }
+        const JsonObject check = jo.get_object( "condition" );
+        check.allow_omitted_members();
+        if( !craft_expression( check, true ) ) {
+            return false;
+        }
+    }
+    return craft_effects( jo, "effect" ) &&
+           ( !jo.has_member( "false_effect" ) || craft_effects( jo, "false_effect" ) );
+}
+} // namespace
+
 void effect_on_condition::load( const JsonObject &jo, std::string_view src )
 {
     mandatory( jo, was_loaded, "id", id );
@@ -114,6 +203,8 @@ void effect_on_condition::load( const JsonObject &jo, std::string_view src )
     if( type == eoc_type::EVENT ) {
         mandatory( jo, was_loaded, "required_event", required_event );
     }
+    realtime_craft_compatible = type == eoc_type::ACTIVATION && !global && !was_loaded &&
+                                !jo.has_member( "copy-from" ) && !has_deactivate_condition && craft_activation( jo );
 }
 
 effect_on_condition_id effect_on_conditions::load_inline_eoc( const JsonValue &jv,
@@ -136,6 +227,10 @@ static time_duration next_recurrence( const effect_on_condition_id &eoc, dialogu
 {
     return eoc->recurrence.evaluate( d );
 }
+
+static void process_new_eocs( queued_eocs &eoc_queue,
+                              std::vector<effect_on_condition_id> &eoc_vector,
+                              std::map<effect_on_condition_id, bool> &new_eocs, bool global_queue );
 
 void effect_on_conditions::load_new_character( Character &you )
 {
@@ -161,8 +256,19 @@ void effect_on_conditions::load_new_character( Character &you )
         }
     }
 
+    // A new survivor in a running world inherits scheduled and dormant global
+    // scripts. Keep their existing deadlines and only seed missing definitions.
+    std::map<effect_on_condition_id, bool> known_globals;
+    const bool realtime = is_avatar && get_creature_tracker().continuous_projection();
+    if( realtime ) {
+        process_new_eocs( g->queued_global_effect_on_conditions,
+                          g->inactive_global_effect_on_condition_vector, known_globals, true );
+    }
     for( const effect_on_condition &eoc : effect_on_conditions::get_all() ) {
         if( eoc.type == eoc_type::RECURRING && ( ( is_avatar && eoc.global ) || !eoc.global ) ) {
+            if( eoc.global && known_globals.count( eoc.id ) != 0 ) {
+                continue;
+            }
             dialogue d( get_talker_for( you ), nullptr );
             queued_eoc new_eoc = queued_eoc{ eoc.id, calendar::turn + next_recurrence( eoc.id, d ), {} };
             if( eoc.global ) {
@@ -173,7 +279,7 @@ void effect_on_conditions::load_new_character( Character &you )
         }
     }
 
-    effect_on_conditions::process_effect_on_conditions( you );
+    effect_on_conditions::process_effect_on_conditions( you, realtime );
 }
 
 static void process_new_eocs( queued_eocs &eoc_queue,
@@ -183,10 +289,8 @@ static void process_new_eocs( queued_eocs &eoc_queue,
     queued_eocs temp_queued_eocs;
     while( !eoc_queue.empty() ) {
         // Check if EoC is moved from global to local, or vice versa
-        if( global_queue == eoc_queue.top().eoc->global ) {
-            if( eoc_queue.top().eoc.is_valid() ) {
-                temp_queued_eocs.push( eoc_queue.top() );
-            }
+        if( eoc_queue.top().eoc.is_valid() && global_queue == eoc_queue.top().eoc->global ) {
+            temp_queued_eocs.push( eoc_queue.top() );
             new_eocs[eoc_queue.top().eoc] = false;
         }
         eoc_queue.pop();
@@ -243,8 +347,18 @@ void effect_on_conditions::queue_effect_on_condition( time_duration duration,
     }
 }
 
+static time_point next_realtime_deadline( time_point due, time_duration period )
+{
+    // Keep phase without replaying missed scripts against the same world snapshot.
+    const auto now = to_turn<long long>( calendar::turn );
+    const auto interval = std::max( 1LL, to_turns<long long>( period ) );
+    const auto delay = interval - ( now - to_turn<long long>( due ) ) % interval;
+    return time_point::from_turn( static_cast<int>( std::min( now + delay,
+                                  to_turn<long long>( calendar::turn_max ) ) ) );
+}
+
 static void process_eocs( queued_eocs &eoc_queue, std::vector<effect_on_condition_id> &eoc_vector,
-                          dialogue &d )
+                          dialogue &d, bool realtime )
 {
     static std::vector<queued_eocs::storage_iter> eocs_to_queue;
     eocs_to_queue.clear();
@@ -260,22 +374,15 @@ static void process_eocs( queued_eocs &eoc_queue, std::vector<effect_on_conditio
             nested_d.set_value( val.first, val.second );
         }
         bool activated = top.eoc->activate( nested_d );
-        if( top.eoc->type == eoc_type::RECURRING ) {
-            if( activated ) { // It worked so add it back
-                it->time = calendar::turn + next_recurrence( top.eoc, d );
-                eocs_to_queue.emplace_back( it );
-            } else {
-                if( !top.eoc->check_deactivate(
-                        nested_d ) ) { // It failed but shouldn't be deactivated so add it back
-                    it->time = calendar::turn + next_recurrence( top.eoc, d );
-                    eocs_to_queue.emplace_back( it );
-                } else { // It failed and should be deactivated for now
-                    eoc_vector.push_back( top.eoc );
-                    eoc_queue.list.erase( it );
-                }
-            }
-        } else {
+        if( top.eoc->type != eoc_type::RECURRING ) {
             eoc_queue.list.erase( it );
+        } else if( !activated && top.eoc->check_deactivate( nested_d ) ) {
+            eoc_vector.push_back( top.eoc );
+            eoc_queue.list.erase( it );
+        } else {
+            const time_duration period = next_recurrence( top.eoc, d );
+            it->time = realtime ? next_realtime_deadline( it->time, period ) : calendar::turn + period;
+            eocs_to_queue.emplace_back( it );
         }
     }
     for( queued_eocs::storage_iter &q_eoc : eocs_to_queue ) {
@@ -283,14 +390,14 @@ static void process_eocs( queued_eocs &eoc_queue, std::vector<effect_on_conditio
     }
 }
 
-void effect_on_conditions::process_effect_on_conditions( Character &you )
+void effect_on_conditions::process_effect_on_conditions( Character &you, bool realtime )
 {
     dialogue d( get_talker_for( you ), nullptr );
-    process_eocs( you.queued_effect_on_conditions, you.inactive_effect_on_condition_vector, d );
+    process_eocs( you.queued_effect_on_conditions, you.inactive_effect_on_condition_vector, d, realtime );
     //only handle global eocs on the avatars turn
     if( you.is_avatar() ) {
         process_eocs( g->queued_global_effect_on_conditions, g->inactive_global_effect_on_condition_vector,
-                      d );
+                      d, realtime );
     }
 }
 

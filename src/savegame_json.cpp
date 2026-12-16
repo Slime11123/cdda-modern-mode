@@ -48,6 +48,7 @@
 #include "bodypart.h"
 #include "calendar.h"
 #include "cata_io.h"
+#include "cata_scope_helpers.h"
 #include "cata_utility.h"
 #include "cata_variant.h"
 #include "character.h"
@@ -124,6 +125,7 @@
 #include "value_ptr.h"
 #include "veh_type.h"
 #include "vehicle.h"
+#include "realtime_regions.h"
 #include "vitamin.h"
 #include "vpart_position.h"
 #include "vpart_range.h"
@@ -366,6 +368,11 @@ void player_activity::serialize( JsonOut &json ) const
 
     if( !type.is_null() ) {
         json.member( "actor", actor );
+        // Reconstructing the active job in the same simulation must preserve
+        // its fractional work. A new simulation binds its own IDs on entry.
+        if( realtime_work_id ) {
+            json.member( "realtime_work_id", realtime_work_id );
+        }
         json.member( "moves_total", moves_total );
         json.member( "moves_left", moves_left );
         json.member( "interruptable", interruptable );
@@ -381,7 +388,15 @@ void player_activity::serialize( JsonOut &json ) const
         json.member( "values", values );
         json.member( "str_values", str_values );
         json.member( "auto_resume", auto_resume );
-        json.member( "monsters", monsters );
+        // Live animal activities restore the exact entity from str_values after the
+        // tracker loads. Legacy weak references only encode a (possibly shared) tile.
+        if( get_str_value( 0 ) != "realtime_animal" ||
+            ( type.str() != "ACT_SHEARING" && type.str() != "ACT_PLAY_WITH_PET" &&
+              type.str() != "ACT_MILK" && type.str() != "ACT_STASH" &&
+              type.str() != "ACT_FIND_MOUNT" && type.str() != "ACT_DISABLE" &&
+              type.str() != "ACT_ROBOT_CONTROL" ) ) {
+            json.member( "monsters", monsters );
+        }
     }
     json.end_object();
 }
@@ -389,6 +404,8 @@ void player_activity::serialize( JsonOut &json ) const
 void player_activity::deserialize( const JsonObject &data )
 {
     data.allow_omitted_members();
+    realtime_work_id = data.has_member( "realtime_work_id" ) ?
+                       data.get_member( "realtime_work_id" ).get_uint64() : 0;
     std::string tmptype;
     int tmppos = 0;
 
@@ -408,17 +425,29 @@ void player_activity::deserialize( const JsonObject &data )
         is_obsolete = true;
     }
 
-    if( type.is_null() ) {
+    // An obsolete menu has no current activity ID. It still needs the
+    // migration actor below to discard its obsolete queued work.
+    if( !is_obsolete && type.is_null() ) {
         return;
     }
 
     const bool has_actor = activity_actors::deserialize_functions.find( type ) !=
                            activity_actors::deserialize_functions.end();
+    str_values = data.get_string_array( "str_values" );
+    // Single crops use the native finish callback. Foraging shares the ID
+    // but requires a serialized harvest_activity_actor.
+    const bool single_crop = type.str() == "ACT_HARVEST" &&
+                             ( str_values.size() == 3 || ( str_values.size() == 4 &&
+                                     str_values.back() == "ACT_MULTIPLE_FARM" ) ) &&
+                             ( str_values.front() == "realtime_single_crop" ||
+                               str_values.front() == "realtime_clear_crop" ) && g &&
+                             get_creature_tracker().continuous_projection();
 
     // Handle migration of pre-activity_actor activities
     // ACT_MIGRATION_CANCEL will clear the backlog and reset npc state
     // this may cause inconvenience but should avoid any lasting damage to npcs
-    if( is_obsolete || ( has_actor && ( data.has_null( "actor" ) || !data.has_member( "actor" ) ) ) ) {
+    if( is_obsolete || ( has_actor && !single_crop &&
+                         ( data.has_null( "actor" ) || !data.has_member( "actor" ) ) ) ) {
         type = ACT_MIGRATION_CANCEL;
         actor = std::make_unique<migration_cancel_activity_actor>();
     } else {
@@ -442,7 +471,6 @@ void player_activity::deserialize( const JsonObject &data )
     data.read( "placement", placement );
     data.read( "relative_placement", relative_placement );
     values = data.get_int_array( "values" );
-    str_values = data.get_string_array( "str_values" );
     data.read( "auto_resume", auto_resume );
     data.read( "monsters", monsters );
 
@@ -645,6 +673,31 @@ void activity_tracker::deserialize( const JsonObject &jo )
         tracker *= 1000;
         intake *= 1000;
     }
+}
+
+// The last saved world may have been changed by another survivor. A slot
+// can now belong to an unrelated monster, even on the very same square.
+static shared_ptr_fast<monster> restored_monster_reference( const JsonObject &data,
+        const char *key, int slot )
+{
+    creature_tracker &tracker = get_creature_tracker();
+    const auto candidate = tracker.from_temporary_id( slot );
+    if( !tracker.continuous_projection() || !data.has_member( key ) ) {
+        return candidate;
+    }
+    std::uint64_t id = 0;
+    if( !data.read( key, id, false ) || !id ) {
+        return nullptr;
+    }
+    if( candidate && candidate->realtime_entity_id() == id ) {
+        return candidate;
+    }
+    for( const auto &mon : tracker.get_monsters_list() ) {
+        if( mon->realtime_entity_id() == id ) {
+            return mon;
+        }
+    }
+    return nullptr;
 }
 
 /**
@@ -1052,7 +1105,15 @@ void Character::load( const JsonObject &data )
         int temp_id;
         if( data.read( "mounted_creature", temp_id ) ) {
             mounted_creature_id = temp_id;
-            mounted_creature = g->critter_tracker->from_temporary_id( temp_id );
+            mounted_creature = restored_monster_reference( data, "realtime_mounted_creature", temp_id );
+            if( get_creature_tracker().continuous_projection() && data.has_member( "realtime_mounted_creature" ) ) {
+                if( !mounted_creature || mounted_creature->pos_abs() != pos_abs() ) {
+                    mounted_creature.reset();
+                    remove_effect( effect_riding );
+                } else {
+                    mounted_creature_id = g->critter_tracker->temporary_id( *mounted_creature );
+                }
+            }
         } else {
             mounted_creature = nullptr;
         }
@@ -1302,7 +1363,7 @@ void Character::load( const JsonObject &data )
         last_target = overmap_buffer.find_npc( character_id( tmptar ) );
     } else if( tmptartyp == -1 ) {
         // Need to do this *after* the monsters have been loaded!
-        last_target = g->critter_tracker->from_temporary_id( tmptar );
+        last_target = restored_monster_reference( data, "realtime_last_target", tmptar );
     }
     data.read( "destination_point", destination_point );
     camps.clear();
@@ -1440,6 +1501,9 @@ void Character::store( JsonOut &json ) const
     // storing the mount
     if( is_mounted() ) {
         json.member( "mounted_creature", g->critter_tracker->temporary_id( *mounted_creature ) );
+        if( get_creature_tracker().continuous_projection() && mounted_creature->realtime_entity_id() ) {
+            json.member( "realtime_mounted_creature", mounted_creature->realtime_entity_id() );
+        }
     }
 
     morale->store( json );
@@ -1515,8 +1579,11 @@ void Character::store( JsonOut &json ) const
             json.member( "last_target", guy->getID() );
             json.member( "last_target_type", +1 );
         } else if( const monster *const mon = dynamic_cast<const monster *>( lt_ptr.get() ) ) {
-            // monsters don't have IDs, so get its index in the creature_tracker instead
+            // Keep the legacy slot alongside the shared world's stable ID.
             json.member( "last_target", g->critter_tracker->temporary_id( *mon ) );
+            if( get_creature_tracker().continuous_projection() && mon->realtime_entity_id() ) {
+                json.member( "realtime_last_target", mon->realtime_entity_id() );
+            }
             json.member( "last_target_type", -1 );
         }
     } else {
@@ -1590,8 +1657,10 @@ void avatar::store( JsonOut &json ) const
 {
     Character::store( json );
 #if defined(TILES) && defined(ENABLE_FP3D)
-    fp3d_inventory::save_slots( *this, json );
-    json.member( "fp3d_view_mode", fp3d_compositor::saved_view_mode() );
+    if( this == &get_avatar() ) {
+        fp3d_inventory::save_slots( *this, json );
+        json.member( "fp3d_view_mode", fp3d_compositor::saved_view_mode() );
+    }
 #endif
 
     // player-specific specifics
@@ -1673,7 +1742,9 @@ void avatar::load( const JsonObject &data )
 {
     Character::load( data );
 #if defined(TILES) && defined(ENABLE_FP3D)
-    fp3d_inventory::load_slots( *this, data );
+    if( this == &get_avatar() ) {
+        fp3d_inventory::load_slots( *this, data );
+    }
 #endif
 
     std::string prof_ident = "(null)";
@@ -1766,9 +1837,9 @@ void avatar::load( const JsonObject &data )
     // another character (not the current one) fails, the other character(s) are not informed.
     // We must inform them when they get loaded the next time.
     // Only active missions need checking, failed/complete will not change anymore.
-    const auto last = std::remove_if( active_missions.begin(),
+    const auto last = std::stable_partition( active_missions.begin(),
     active_missions.end(), []( mission const * m ) {
-        return m->has_failed();
+        return !m->has_failed();
     } );
     std::copy( last, active_missions.end(), std::back_inserter( failed_missions ) );
     active_missions.erase( last, active_missions.end() );
@@ -1803,7 +1874,9 @@ void avatar::load( const JsonObject &data )
     data.read( "may_activity_occupancy_after_end_items_loc",
                may_activity_occupancy_after_end_items_loc );
 #if defined(TILES) && defined(ENABLE_FP3D)
-    fp3d_compositor::restore_view_mode( data.get_string( "fp3d_view_mode", "" ) );
+    if( this == &get_avatar() ) {
+        fp3d_compositor::restore_view_mode( data.get_string( "fp3d_view_mode", "" ) );
+    }
 #endif
 }
 
@@ -2088,6 +2161,24 @@ void npc::deserialize( const JsonObject &data )
 void npc::load( const JsonObject &data )
 {
     Character::load( data );
+    realtime_next_status = std::chrono::milliseconds::zero();
+    realtime_next_decision = std::chrono::milliseconds::zero();
+    realtime_scheduled_work = activity_id::NULL_ID();
+    if( g && get_creature_tracker().continuous_projection() ) {
+        std::int64_t status = 0;
+        std::int64_t decision = 0;
+        if( data.read( "realtime_next_status_ms", status, false ) && status > 0 ) {
+            realtime_next_status = std::chrono::milliseconds( status );
+            if( data.read( "realtime_next_decision_ms", decision, false ) && decision > 0 ) {
+                realtime_next_decision = std::chrono::milliseconds( decision );
+                std::string work;
+                if( activity && data.read( "realtime_scheduled_work", work, false ) &&
+                    work == activity.id().str() ) {
+                    realtime_scheduled_work = activity.id();
+                }
+            }
+        }
+    }
 
     // TEMPORARY Remove if branch after 0.G (keep else branch)
     if( !data.has_member( "location" ) ) {
@@ -2217,7 +2308,25 @@ void npc::load( const JsonObject &data )
         }
     }
 
+    const bool live_mission = g && get_creature_tracker().continuous_projection();
+    realtime_camp_prepaid_kcal.reset();
     data.read( "comp_mission_id", comp_mission.miss_id );
+    if( live_mission ) {
+        comp_mission.destination.reset();
+        companion_mission_points.clear();
+        companion_mission_travel_time = 0_turns;
+        if( has_companion_mission() ) {
+            tripoint_abs_omt destination;
+            if( data.read( "comp_mission_destination", destination, false ) &&
+                destination != tripoint_abs_omt::invalid ) {
+                comp_mission.destination = destination;
+            }
+            int prepaid = 0;
+            if( data.read( "realtime_camp_prepaid_kcal", prepaid, false ) && prepaid >= -1 ) {
+                realtime_camp_prepaid_kcal = prepaid;
+            }
+        }
+    }
 
     if( data.read( "comp_mission_pt", comp_miss_pt ) ) {
         comp_mission.position = comp_miss_pt;
@@ -2253,8 +2362,10 @@ void npc::load( const JsonObject &data )
         companion_mission_exertion = companion_mission_e;
     }
 
-    if( data.read( "comp_mission_travel_time", companion_mission_t_t ) ) {
-        companion_mission_travel_time = companion_mission_t_t;
+    if( ( live_mission && data.read( "companion_mission_travel_time", companion_mission_t_t, false ) ) ||
+        data.read( "comp_mission_travel_time", companion_mission_t_t ) ) {
+        companion_mission_travel_time = live_mission ? std::max( 0_turns, companion_mission_t_t ) :
+                                        companion_mission_t_t;
     }
 
     companion_mission_inv.clear();
@@ -2304,6 +2415,15 @@ void npc::serialize( JsonOut &json ) const
 void npc::store( JsonOut &json ) const
 {
     Character::store( json );
+    if( g && get_creature_tracker().continuous_projection() && realtime_next_status.count() > 0 ) {
+        json.member( "realtime_next_status_ms", realtime_next_status.count() );
+        if( realtime_next_decision.count() > 0 ) {
+            json.member( "realtime_next_decision_ms", realtime_next_decision.count() );
+            if( activity && realtime_scheduled_work == activity.id() ) {
+                json.member( "realtime_scheduled_work", realtime_scheduled_work.str() );
+            }
+        }
+    }
 
     json.member( "marked_for_death", marked_for_death );
     json.member( "dead", dead );
@@ -2352,6 +2472,14 @@ void npc::store( JsonOut &json ) const
     json.member( "companion_mission_time_ret", companion_mission_time_ret );
     json.member( "companion_mission_exertion", companion_mission_exertion );
     json.member( "companion_mission_travel_time", companion_mission_travel_time );
+    if( g && get_creature_tracker().continuous_projection() && has_companion_mission() ) {
+        if( comp_mission.destination ) {
+            json.member( "comp_mission_destination", *comp_mission.destination );
+        }
+        if( realtime_camp_prepaid_kcal ) {
+            json.member( "realtime_camp_prepaid_kcal", *realtime_camp_prepaid_kcal );
+        }
+    }
     json.member( "companion_mission_inv" );
     companion_mission_inv.json_save_items( json );
     json.member( "restock", restock );
@@ -2535,6 +2663,19 @@ void monster::load( const JsonObject &data )
     }
     data.read( "hp", hp );
 
+    realtime_next_status = std::chrono::milliseconds::zero();
+    realtime_next_decision = std::chrono::milliseconds::zero();
+    if( g && get_creature_tracker().continuous_projection() ) {
+        std::int64_t status = 0;
+        std::int64_t decision = 0;
+        if( data.read( "realtime_next_status_ms", status, false ) && status > 0 ) {
+            realtime_next_status = std::chrono::milliseconds( status );
+            if( data.read( "realtime_next_decision_ms", decision, false ) && decision > 0 ) {
+                realtime_next_decision = std::chrono::milliseconds( decision );
+            }
+        }
+    }
+
     // sp_timeout indicates an old save, prior to the special_attacks refactor
     if( data.has_array( "sp_timeout" ) ) {
         JsonArray parray = data.get_array( "sp_timeout" );
@@ -2671,6 +2812,12 @@ void monster::store( JsonOut &json ) const
     }
     json.member( "hp", hp );
     json.member( "special_attacks", special_attacks );
+    if( g && get_creature_tracker().continuous_projection() && realtime_next_status.count() > 0 ) {
+        json.member( "realtime_next_status_ms", realtime_next_status.count() );
+        if( realtime_next_decision.count() > 0 ) {
+            json.member( "realtime_next_decision_ms", realtime_next_decision.count() );
+        }
+    }
     json.member( "friendly", friendly );
     json.member( "fish_population", fish_population );
     json.member( "faction", faction.id().str() );
@@ -2800,6 +2947,13 @@ void item::link_data::serialize( JsonOut &jsout ) const
     jsout.member( "link_t_state", target );
     jsout.member( "link_t_abs_pos", t_abs_pos );
     jsout.member( "link_t_mount", t_mount );
+    if( realtime_chassis && realtime_socket && g && get_creature_tracker().continuous_projection() ) {
+        jsout.member( "realtime_chassis", realtime_chassis );
+        jsout.member( "realtime_socket", realtime_socket );
+    }
+    if( realtime_supply && g && get_creature_tracker().continuous_projection() ) {
+        jsout.member( "realtime_supply", realtime_supply );
+    }
     jsout.member( "link_length", length );
     jsout.member( "link_max_length", max_length );
     jsout.member( "link_last_processed", last_processed );
@@ -2817,6 +2971,12 @@ void item::link_data::deserialize( const JsonObject &data )
     data.read( "link_t_state", target );
     data.read( "link_t_abs_pos", t_abs_pos );
     data.read( "link_t_mount", t_mount );
+    realtime_chassis = realtime_socket = realtime_supply = 0;
+    if( g && get_creature_tracker().continuous_projection() ) {
+        data.read( "realtime_chassis", realtime_chassis, false );
+        data.read( "realtime_socket", realtime_socket, false );
+        data.read( "realtime_supply", realtime_supply, false );
+    }
     data.read( "link_length", length );
     data.read( "link_max_length", max_length );
     data.read( "link_last_processed", last_processed );
@@ -3167,6 +3327,13 @@ void item::migrate_content_item( const item &contained )
 void item::deserialize( const JsonObject &data )
 {
     data.allow_omitted_members();
+    realtime_item_id = 0;
+    if( g && get_creature_tracker().continuous_projection() ) {
+        std::int64_t saved_id = 0;
+        if( data.read( "realtime_item_id", saved_id, false ) && saved_id > 0 ) {
+            realtime_item_id = static_cast<std::uint64_t>( saved_id );
+        }
+    }
     // Since deserialization is handled by the archive, don't check it here.
     // CATA_DO_NOT_CHECK_SERIALIZE
     io::JsonObjectInputArchive archive( data );
@@ -3251,6 +3418,9 @@ void item::serialize( JsonOut &json ) const
 
     io::JsonObjectOutputArchive archive( json );
     const_cast<item *>( this )->io( archive );
+    if( realtime_item_id && g && get_creature_tracker().continuous_projection() ) {
+        json.member( "realtime_item_id", realtime_item_id );
+    }
     if( !contents.empty_with_no_mods() || contents.has_additional_pockets() ) {
         json.member( "contents", contents );
     }
@@ -3265,6 +3435,10 @@ void item::serialize( JsonOut &json ) const
 void vehicle_part::deserialize( const JsonObject &data )
 {
     data.allow_omitted_members();
+    realtime_part_id = 0;
+    if( g && get_creature_tracker().continuous_projection() ) {
+        data.read( "realtime_part_id", realtime_part_id, false );
+    }
     vpart_id pid;
     data.read( "id", pid );
     data.read( "variant", variant );
@@ -3307,6 +3481,14 @@ void vehicle_part::deserialize( const JsonObject &data )
     data.read( "enabled", enabled );
     data.read( "flags", flags );
     data.read( "passenger_id", passenger_id );
+    // A local avatar is absent when a different save in this world is
+    // loaded. Never reserve its seat in that survivor's reality bubble.
+    if( g && get_creature_tracker().continuous_projection() &&
+        data.has_string( "realtime_passenger_save" ) &&
+        data.get_string( "realtime_passenger_save" ) != get_avatar().get_save_id() ) {
+        remove_flag( vp_flag::passenger_flag );
+        passenger_id = character_id();
+    }
     if( data.has_int( "z_offset" ) ) {
         int z_offset = data.get_int( "z_offset" );
         if( std::abs( z_offset ) > 10 ) {
@@ -3338,6 +3520,18 @@ void vehicle_part::deserialize( const JsonObject &data )
     data.read( "locked", locked );
     data.read( "last_disconnected", last_disconnected );
     data.read( "last_charged", last_charged );
+    realtime_recharge_j = 0;
+    realtime_recharge_sevenths = 0;
+    if( g && get_creature_tracker().continuous_projection() && info().has_flag( VPFLAG_RECHARGE ) ) {
+        data.read( "realtime_recharge_j", realtime_recharge_j, false );
+        data.read( "realtime_recharge_sevenths", realtime_recharge_sevenths, false );
+        if( realtime_recharge_j < 0 || realtime_recharge_j >= 1000 ) {
+            realtime_recharge_j = 0;
+        }
+        if( realtime_recharge_sevenths < 0 || realtime_recharge_sevenths >= 7 ) {
+            realtime_recharge_sevenths = 0;
+        }
+    }
     data.read( "hidden", hidden );
 
     if( migration != nullptr ) {
@@ -3350,6 +3544,9 @@ void vehicle_part::deserialize( const JsonObject &data )
 void vehicle_part::serialize( JsonOut &json ) const
 {
     json.start_object();
+    if( realtime_part_id && g && get_creature_tracker().continuous_projection() ) {
+        json.member( "realtime_part_id", realtime_part_id );
+    }
     json.member( "id", info_->id.str() );
     if( !variant.empty() ) {
         json.member( "variant", variant );
@@ -3361,7 +3558,12 @@ void vehicle_part::serialize( JsonOut &json ) const
     json.member( "direction", std::lround( to_degrees( direction ) ) );
     json.member( "blood", blood );
     json.member( "enabled", enabled );
-    json.member( "flags", flags );
+    // A remote body exists only while its owner is connected. Saving a
+    // passenger flag here would reserve the seat indefinitely after restart.
+    // The authenticated character file carries the seat binding instead.
+    const bool remote = has_flag( vp_flag::passenger_flag ) &&
+                        realtime::remote_passenger( passenger_id );
+    json.member( "flags", remote ? flags & ~static_cast<uint32_t>( vp_flag::passenger_flag ) : flags );
     if( !carried_stack.empty() ) {
         std::stack<vehicle_part::carried_part_data> carried_copy = carried_stack;
         json.member( "carried_stack" );
@@ -3372,7 +3574,12 @@ void vehicle_part::serialize( JsonOut &json ) const
         }
         json.end_array();
     }
-    json.member( "passenger_id", passenger_id );
+    json.member( "passenger_id", remote ? character_id() : passenger_id );
+    if( !remote && has_flag( vp_flag::passenger_flag ) && g &&
+        get_creature_tracker().continuous_projection() && passenger_id.is_valid() &&
+        passenger_id == get_avatar().getID() ) {
+        json.member( "realtime_passenger_save", get_avatar().get_save_id() );
+    }
     json.member( "crew_id", crew_id );
     if( precalc[0].z() ) {
         json.member( "z_offset", precalc[0].z() );
@@ -3394,6 +3601,11 @@ void vehicle_part::serialize( JsonOut &json ) const
     json.member( "locked", locked );
     json.member( "last_disconnected", last_disconnected );
     json.member( "last_charged", last_charged );
+    if( ( realtime_recharge_j || realtime_recharge_sevenths ) &&
+        g && get_creature_tracker().continuous_projection() ) {
+        json.member( "realtime_recharge_j", realtime_recharge_j );
+        json.member( "realtime_recharge_sevenths", realtime_recharge_sevenths );
+    }
     json.member( "hidden", hidden );
     json.end_object();
 }
@@ -3401,6 +3613,11 @@ void vehicle_part::serialize( JsonOut &json ) const
 void vehicle_part::carried_part_data::deserialize( const JsonObject &data )
 {
     data.read( "veh_name", veh_name );
+    if( g && get_creature_tracker().continuous_projection() ) {
+        data.read( "realtime_vehicle_id", realtime_vehicle_id, false );
+        data.read( "realtime_part_id", realtime_part_id, false );
+        data.read( "realtime_last_part", realtime_last_part, false );
+    }
     face_dir = units::from_degrees( data.get_int( "face_dir" ) );
     data.read( "mount_x", mount.x() );
     data.read( "mount_y", mount.y() );
@@ -3411,6 +3628,11 @@ void vehicle_part::carried_part_data::serialize( JsonOut &json ) const
 {
     json.start_object();
     json.member( "veh_name", veh_name );
+    if( realtime_vehicle_id && g && get_creature_tracker().continuous_projection() ) {
+        json.member( "realtime_vehicle_id", realtime_vehicle_id );
+        json.member( "realtime_part_id", realtime_part_id );
+        json.member( "realtime_last_part", realtime_last_part );
+    }
     json.member( "face_dir", std::lround( to_degrees( face_dir ) ) );
     json.member( "mount_x", mount.x() );
     json.member( "mount_y", mount.y() );
@@ -3475,6 +3697,51 @@ void vehicle::deserialize( const JsonObject &data )
     last_turn = units::from_degrees( turn_dir_int );
     data.read( "velocity", velocity );
     data.read( "avg_velocity", avg_velocity );
+    std::array<double, 4> continuous_pose{};
+    const bool continuous = g && get_creature_tracker().continuous_projection();
+    realtime_entity_id = 0;
+    realtime_last_part = 0;
+    realtime_drive_ms = 0;
+    realtime_driver_effort_ms = 0;
+    realtime_power_credit_mj = 0;
+    if( continuous ) {
+        data.read( "realtime_power_credit_mj", realtime_power_credit_mj, false );
+        if( realtime_power_credit_mj < 0 || realtime_power_credit_mj >= 1000000 ) {
+            realtime_power_credit_mj = 0;
+        }
+        data.read( "realtime_drive_ms", realtime_drive_ms, false );
+        data.read( "realtime_driver_effort_ms", realtime_driver_effort_ms, false );
+        if( realtime_drive_ms < 0 || realtime_drive_ms > 1000 ) {
+            realtime_drive_ms = 0;
+        }
+        if( realtime_driver_effort_ms < 0 || realtime_driver_effort_ms >= 1000 ) {
+            realtime_driver_effort_ms = 0;
+        }
+        data.read( "realtime_last_part", realtime_last_part, false );
+    }
+    std::uint64_t saved_vehicle_id = 0;
+    if( continuous &&
+        data.read( "realtime_entity_id", saved_vehicle_id, false ) &&
+        saved_vehicle_id <= static_cast<std::uint64_t>( std::numeric_limits<std::int64_t>::max() ) ) {
+        realtime_entity_id = saved_vehicle_id;
+    }
+    realtime_pose.reset();
+    if( continuous && data.read( "realtime_pose", continuous_pose, false ) &&
+        std::all_of( continuous_pose.begin(), continuous_pose.end(), []( double value ) {
+            return std::isfinite( value );
+        } ) && std::all_of( continuous_pose.begin(), continuous_pose.begin() + 2, []( double coord ) {
+            return coord >= std::numeric_limits<int>::min() &&
+                   std::floor( coord ) <= std::numeric_limits<int>::max();
+        } ) && std::abs( continuous_pose[2] ) <= 360.0 &&
+        std::abs( std::remainder( continuous_pose[2] - fdir, 360.0 ) ) <= 0.5001 ) {
+        // Native collisions can change velocity after the last continuous step.
+        // Keep the body transform, but never restore the pre-impact speed.
+        if( std::abs( continuous_pose[3] - velocity ) > 0.5 ) {
+            continuous_pose[3] = velocity;
+        }
+        realtime_pose = realtime::vehicle_pose{ continuous_pose[0], continuous_pose[1],
+                                                continuous_pose[2], continuous_pose[3] };
+    }
     data.read( "falling", is_falling );
     if( !data.read( "in_deep_water", in_deep_water ) ) {
         // fallback; remove after 0.I
@@ -3483,6 +3750,20 @@ void vehicle::deserialize( const JsonObject &data )
     data.read( "in_water", in_water );
     data.read( "flying", is_flying );
     data.read( "cruise_velocity", cruise_velocity );
+    realtime_cruise_driver = character_id();
+    realtime_cruise_controls = 0;
+    if( continuous && cruise_velocity ) {
+        int driver = 0;
+        std::uint64_t controls = 0;
+        if( realtime_entity_id && data.read( "realtime_cruise_driver", driver, false ) && driver > 0 &&
+            data.read( "realtime_cruise_controls", controls, false ) && controls && controls <= realtime_last_part ) {
+            realtime_cruise_driver = character_id( driver );
+            realtime_cruise_controls = controls;
+        } else {
+            // Legacy targets did not engage the continuous drivetrain.
+            cruise_velocity = 0;
+        }
+    }
     data.read( "vertical_velocity", vertical_velocity );
     data.read( "engine_on", engine_on );
     data.read( "tracking_on", tracking_on );
@@ -3495,9 +3776,19 @@ void vehicle::deserialize( const JsonObject &data )
     data.read( "precollision_on", precollision_on );
     data.read( "last_update_turn", last_update );
 
-    units::angle fdir_angle = units::from_degrees( fdir );
+    // Restore the same heading for the ray and mount cache before placing passengers.
+    const units::angle fdir_angle = units::from_degrees( realtime_pose ? realtime_pose->heading : fdir );
     face.init( fdir_angle );
-    move.init( units::from_degrees( mdir ) );
+    // Preserve independent skid and steering directions when present.
+    if( realtime_pose && !skidding && ( mdir - static_cast<long long>( fdir ) ) % 360 == 0 ) {
+        move.init( fdir_angle );
+    } else {
+        move.init( units::from_degrees( mdir ) );
+    }
+    if( realtime_pose && std::abs( std::remainder( to_degrees( turn_dir ) -
+            realtime_pose->heading, 360.0 ) ) <= 0.5001 ) {
+        turn_dir = fdir_angle;
+    }
     data.read( "name", name );
     std::string temp_id;
     std::string temp_old_id;
@@ -3547,6 +3838,10 @@ void vehicle::deserialize( const JsonObject &data )
         loot_zones.emplace( p, zd );
     }
     data.read( "other_tow_point", tow_data.other_towing_point );
+    tow_data.pending_tower_id = 0;
+    if( continuous ) {
+        data.read( "realtime_tower_id", tow_data.pending_tower_id, false );
+    }
     // Note that it's possible for a vehicle to be loaded midway
     // through a turn if the player is driving REALLY fast and their
     // own vehicle motion takes them in range. An undefined value for
@@ -3564,9 +3859,13 @@ void vehicle::deserialize( const JsonObject &data )
     recalculate_enchantment_cache();
 }
 
-void vehicle::deserialize_parts( const JsonArray &data )
+void vehicle::deserialize_parts( const JsonArray &data, bool require_all )
 {
     parts.clear();
+    // Projected edge parts are rebuilt by refresh(). Their indices refer
+    // to the previous vector when reloading into an existing vehicle.
+    fake_parts.clear();
+    edges.clear();
     parts.reserve( data.size() );
     for( const JsonValue jv : data ) {
         try {
@@ -3574,9 +3873,25 @@ void vehicle::deserialize_parts( const JsonArray &data )
             jv.read( part, /* throw_on_error = */ true );
             parts.emplace_back( std::move( part ) );
         } catch( const JsonError &err ) {
+            if( require_all ) {
+                throw;
+            }
             debugmsg( err.what() );
         }
     }
+}
+
+// JsonOut normally writes six fractional digits. A rounded coordinate on
+// the next tile would invalidate the saved pose or recenter a passenger.
+template<size_t N>
+static void write_realtime_position( JsonOut &out, const char *name,
+                                     const std::array<double, N> &values )
+{
+    std::ostream &stream = *out.get_stream();
+    const auto previous = stream.precision();
+    on_out_of_scope restore( [&] { stream.precision( previous ); } );
+    stream.precision( std::numeric_limits<double>::max_digits10 );
+    out.member( name, values );
 }
 
 void vehicle::serialize( JsonOut &json ) const
@@ -3590,6 +3905,32 @@ void vehicle::serialize( JsonOut &json ) const
     json.member( "values", values );
     json.member( "chat_topics", chat_topics );
     json.member( "faceDir", std::lround( to_degrees( face.dir() ) ) );
+    const bool continuous = g && get_creature_tracker().continuous_projection();
+    if( realtime_entity_id && continuous ) {
+        json.member( "realtime_entity_id", realtime_entity_id );
+        if( realtime_last_part ) {
+            json.member( "realtime_last_part", realtime_last_part );
+        }
+    }
+    if( continuous && realtime_entity_id && cruise_velocity && realtime_cruise_controls &&
+        realtime_cruise_driver.is_valid() ) {
+        json.member( "realtime_cruise_driver", realtime_cruise_driver.get_value() );
+        json.member( "realtime_cruise_controls", realtime_cruise_controls );
+    }
+    if( continuous && realtime_drive_ms ) {
+        json.member( "realtime_drive_ms", realtime_drive_ms );
+    }
+    if( continuous && realtime_driver_effort_ms ) {
+        json.member( "realtime_driver_effort_ms", realtime_driver_effort_ms );
+    }
+    if( continuous && realtime_power_credit_mj ) {
+        json.member( "realtime_power_credit_mj", realtime_power_credit_mj );
+    }
+    if( continuous && realtime_pose ) {
+        write_realtime_position( json, "realtime_pose", std::array<double, 4>{
+            realtime_pose->x, realtime_pose->y, realtime_pose->heading, realtime_pose->speed
+        } );
+    }
     json.member( "moveDir", std::lround( to_degrees( move.dir() ) ) );
     json.member( "turn_dir", std::lround( to_degrees( turn_dir ) ) );
     json.member( "last_turn", std::lround( to_degrees( last_turn ) ) );
@@ -3624,11 +3965,17 @@ void vehicle::serialize( JsonOut &json ) const
     }
     json.end_array();
     tripoint_bub_ms other_tow_temp_point;
+    std::uint64_t tower_id = tow_data.pending_tower_id;
     if( is_towed() ) {
         vehicle *tower = tow_data.get_towed_by();
-        if( tower ) {
-            other_tow_temp_point = tower->bub_part_pos( here, tower->get_tow_part() );
+        const int index = tower->get_tow_part();
+        if( index >= 0 ) {
+            other_tow_temp_point = tower->bub_part_pos( here, index );
+            tower_id = tower->realtime_entity_id;
         }
+    }
+    if( continuous && tower_id ) {
+        json.member( "realtime_tower_id", tower_id );
     }
     json.member( "other_tow_point", other_tow_temp_point );
 
@@ -3779,11 +4126,17 @@ void faction::deserialize( const JsonObject &jo )
     jo.read( "known_by_u", known_by_u );
     jo.read( "size", size );
     jo.read( "power", power );
+    const bool live_larder = g && get_creature_tracker().continuous_projection();
+    if( live_larder ) {
+        empty_food_supply();
+    }
     if( jo.has_int( "food_supply" ) ) {
         int calories;
         // Legacy kcal value found, migrate to calories
         jo.read( "food_supply", calories );
-        calories *= 1000;
+        if( !live_larder ) {
+            calories *= 1000;
+        }
         add_kcal( calories, calendar::turn_zero );
     } else if( jo.has_object( "fac_food_supply" ) ) {
         std::map<time_point, nutrients> legacy_food;
@@ -3843,6 +4196,14 @@ void faction::serialize( JsonOut &json ) const
 void Creature::store( JsonOut &jsout ) const
 {
     jsout.member( "location", location );
+    if( g && get_creature_tracker().continuous_projection() ) {
+        if( realtime_tile_position_[0] != 0.5 || realtime_tile_position_[1] != 0.5 ) {
+            write_realtime_position( jsout, "realtime_tile_position", realtime_tile_position_ );
+        }
+        if( realtime_entity_id_ != 0 ) {
+            jsout.member( "realtime_entity_id", realtime_entity_id_ );
+        }
+    }
 
     jsout.member( "moves", moves );
     jsout.member( "pain", pain );
@@ -3890,6 +4251,26 @@ void Creature::load( const JsonObject &jsin )
 {
     jsin.allow_omitted_members();
     jsin.read( "location", location );
+    std::array<double, 2> tile_position{ 0.5, 0.5 };
+    realtime_entity_id_ = 0;
+    if( g && get_creature_tracker().continuous_projection() ) {
+        if( !jsin.read( "realtime_tile_position", tile_position, false ) ) {
+            tile_position = { 0.5, 0.5 };
+        }
+        // Older writers rounded values in [0.9999995, 1) to exactly 1.
+        // Keep the rider on the saved tile without losing the other axis.
+        for( double &axis : tile_position ) {
+            if( axis == 1.0 ) {
+                axis = 0.99999975;
+            }
+        }
+        std::uint64_t stored_id = 0;
+        if( jsin.read( "realtime_entity_id", stored_id, false ) &&
+            stored_id <= static_cast<std::uint64_t>( std::numeric_limits<std::int64_t>::max() ) ) {
+            realtime_entity_id_ = stored_id;
+        }
+    }
+    set_realtime_tile_position( tile_position[0], tile_position[1] );
     jsin.read( "moves", moves );
     jsin.read( "pain", pain );
 
@@ -4987,6 +5368,19 @@ void submap::store( JsonOut &jsout ) const
     jsout.end_array();
 
     // Write out as array of arrays of single entries
+    if( storage_revisions && !storage_revisions->empty() ) {
+        jsout.member( "realtime_storage" );
+        jsout.start_array();
+        for( const auto &entry : *storage_revisions ) {
+            jsout.start_array();
+            jsout.write( entry.first.x() );
+            jsout.write( entry.first.y() );
+            jsout.write( entry.second );
+            jsout.end_array();
+        }
+        jsout.end_array();
+    }
+
     jsout.member( "cosmetics" );
     jsout.start_array();
     for( const submap::cosmetic_t &cosm : cosmetics ) {
@@ -5039,9 +5433,24 @@ void submap::store( JsonOut &jsout ) const
             jsout.write( it );
         }
         jsout.end_array();
-        if( elem.second.furniture_turns ) {
+        if( elem.second.furniture_turns || !elem.second.site_terrain.empty() ||
+            elem.second.appliance_degrees || elem.second.reveal_nearby_wiring ||
+            !elem.second.vehicle_name.empty() ) {
             jsout.start_object();
             jsout.member( "furniture_turns", elem.second.furniture_turns );
+            if( elem.second.appliance_degrees ) {
+                jsout.member( "appliance_degrees", *elem.second.appliance_degrees );
+            }
+            if( elem.second.reveal_nearby_wiring ) {
+                jsout.member( "reveal_nearby_wiring", true );
+            }
+            if( !elem.second.vehicle_name.empty() ) {
+                jsout.member( "vehicle_name", elem.second.vehicle_name );
+            }
+            if( !elem.second.site_terrain.empty() ) {
+                jsout.member( "site_terrain", elem.second.site_terrain );
+                jsout.member( "site_furniture", elem.second.site_furniture );
+            }
             jsout.end_object();
         }
     }
@@ -5271,6 +5680,25 @@ void submap::load( const JsonValue &jv, const std::string &member_name, int vers
                 graffiti_entry.throw_error( "Too many values for graffiti" );
             }
         }
+    } else if( member_name == "realtime_storage" ) {
+        const JsonArray entries = jv;
+        if( entries.size() > elements ) {
+            jv.throw_error( "Too many storage revisions" );
+        }
+        auto revisions = std::make_unique<storage_revision_map>();
+        for( const JsonArray row : entries ) {
+            if( row.size() != 3 || !row[0].test_int() || !row[1].test_int() ||
+                !row[2].test_int() || row[2].get_int64() < 0 ) {
+                row.throw_error( "Invalid storage revision" );
+            }
+            const auto x = row[0].get_int64();
+            const auto y = row[1].get_int64();
+            if( x < 0 || x >= SEEX || y < 0 || y >= SEEY ||
+                !revisions->emplace( point_sm_ms( x, y ), row[2].get_uint64() ).second ) {
+                row.throw_error( "Invalid or duplicate storage position" );
+            }
+        }
+        storage_revisions = std::move( revisions );
     } else if( member_name == "cosmetics" ) {
         JsonArray cosmetics_json = jv;
         std::map<std::string, std::string> tcosmetics;
@@ -5353,7 +5781,16 @@ void submap::load( const JsonValue &jv, const std::string &member_name, int vers
                 pc.components.push_back( tmp );
             }
             if( partial_constructions_json.has_more() && partial_constructions_json.test_object() ) {
-                const int turns = partial_constructions_json.next_object().get_int( "furniture_turns", 0 );
+                const JsonObject metadata = partial_constructions_json.next_object();
+                const int turns = metadata.get_int( "furniture_turns", 0 );
+                const int facing = metadata.get_int( "appliance_degrees", -1 );
+                pc.reveal_nearby_wiring = metadata.get_bool( "reveal_nearby_wiring", false );
+                pc.vehicle_name = metadata.get_string( "vehicle_name", "" );
+                if( facing >= 0 && facing < 360 ) {
+                    pc.appliance_degrees = facing;
+                }
+                pc.site_terrain = metadata.get_string( "site_terrain", "" );
+                pc.site_furniture = metadata.get_string( "site_furniture", "" );
                 pc.furniture_turns = turns >= 1 && turns <= 3 ? turns : 0;
             }
             partial_constructions[pt] = pc;

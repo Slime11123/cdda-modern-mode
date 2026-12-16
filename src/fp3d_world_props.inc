@@ -3,7 +3,80 @@
 // so the sprite silhouette and its painted shadow never get wrapped on the mesh.
 const world_prop_definition *world_prop( const std::string &id )
 {
+    if( id == "t_fungus_colony" || id == "t_fungus_mound" || id == "f_fungal_clump" ||
+        id == "f_fungal_mass" || id == "f_fungal_tangle" ) {
+        return nullptr;
+    }
+    if( fp3d_models::family() ) {
+        if( id == "t_afs_starcrane_control" || id == "t_afs_starcrane_control_deco" ) {
+            static const world_prop_definition panel{ kind::prop_terminal, "t_intercom", {}, {}, -1, false, false, false };
+            return &panel;
+        }
+        if( id == "t_nether_crystal_structure" ) {
+            static const world_prop_definition crystal{ kind::prop_crystal, "f_boulder_large", {}, {}, -1, false, false, false };
+            return &crystal;
+        }
+    }
     static const std::unordered_map<std::string, world_prop_definition> definitions{
+        { "t_trunk", { kind::prop_fallen_log, "t_trunk", { 2, 10, 29, 21 }, {}, -1, false, false, false } },
+        { "t_wall_wattle_half", { kind::prop_lattice_wall, "t_wall_wattle_half", { 11, 2, 20, 28 }, {}, -1, true, false, false } },
+        { "t_rock_wall_half", { kind::prop_masonry, "t_rock_wall_half", { 2, 9, 29, 21 }, {}, -1, true, false, false } },
+        { "t_wall_half", { kind::prop_stud_wall, "t_wall_log", { 2, 2, 29, 29 }, {}, -1, true, false, false } },
+        { "t_brick_wall_halfway", { kind::prop_masonry, "t_brick_wall_halfway", { 1, 8, 30, 23 }, {}, -1, true, false, false } },
+        { "t_adobe_brick_wall_halfway", { kind::prop_masonry, "t_adobe_brick_wall_halfway", { 2, 18, 29, 29 }, {}, -1, true, false, false } },
+        { "t_wall_log_half", { kind::prop_log_wall, "t_wall_log_half", { 1, 1, 30, 30 }, {}, -1, true, false, false } },
+        { "t_sconc_wall_halfway", { kind::prop_poured_wall, "t_sconc_wall_halfway", { 2, 21, 29, 29 }, {}, -1, true, false, false } },
+        { "t_strconc_wall_halfway", { kind::prop_poured_wall, "t_strconc_wall_halfway", { 2, 21, 29, 29 }, {}, -1, true, false, false } },
+        { "t_scrap_wall_halfway", { kind::prop_sheet_wall, "t_scrap_wall_halfway", { 4, 6, 27, 27 }, {}, -1, true, false, false } },
+        { "t_rad_platform", { kind::prop_irradiator, "t_rad_platform", { 1, 1, 30, 7 }, { 0, 0, 31, 31 }, 0, false, false, false } },
+        { "t_utility_light", { kind::prop_floodlight, "t_utility_light", { 15, 15, 16, 15 }, {}, -1, false, false, false } },
+        { "t_LIXA_laser", { kind::prop_optics, "f_machinery_electronic", { 3, 22, 26, 26 }, { 2, 3, 29, 19 }, 1, false, false, false } },
+        { "t_m_frame", { kind::prop_steel_frame, "t_m_frame", { 1, 2, 2, 29 }, {}, -1, true, false, false } },
+        { "t_palisade_gate_o", { kind::prop_raised_gate, "t_palisade", { 2, 13, 6, 27 }, {}, -1, true, false, false } },
+        { "t_rope_up", { kind::prop_climbing_line, "t_wall_log", { 2, 3, 6, 28 }, {}, -1, false, true, false } },
+        { "t_sunkenhelicopter_windshield_n", { kind::prop_windshield, "t_window", { 3, 3, 27, 28 }, {}, -1, true, false, false } },
+        { "t_rockyobstacle", { kind::prop_boulders, "t_rock", { 1, 1, 30, 30 }, {}, -1, false, false, false } },
+        { "t_scaffolding_pipe_down", { kind::prop_scaffold_end, "t_metal_floor", { 3, 3, 28, 28 }, {}, -1, false, false, false } },
+        { "t_scaffolding_pipe_up", { kind::prop_scaffold, "t_metal_floor", { 3, 3, 28, 28 }, {}, -1, false, false, false } },
+        { "t_scaffolding_pipe_updown", { kind::prop_scaffold_through, "t_metal_floor", { 3, 3, 28, 28 }, {}, -1, false, false, false } },
+        { "t_skylight_frame", { kind::prop_roof_frame, "t_wall_log", { 1, 1, 29, 29 }, {}, -1, false, false, false } },
+        { "t_vitrified_fence_post", { kind::prop_fence_stake, "t_metal_floor", { 3, 3, 28, 28 }, {}, -1, false, false, true } },
+        { "t_wattle_fence_posts", { kind::prop_wattle_posts, "t_fence_post", { 13, 7, 16, 25 }, {}, -1, true, false, false } },
+        { "t_vitrified_fence_barbed", { kind::prop_barbed, "t_metal_floor", { 3, 3, 28, 28 }, {}, -1, true, false, true } },
+        { "t_gutter", { kind::prop_gutter, "t_gutter", { 14, 5, 17, 24 }, {}, -1, true, false, false } },
+        { "t_gutter_drop", { kind::prop_drain, "t_gutter_drop", { 14, 1, 17, 5 }, {}, -1, true, false, false } },
+        { "t_vitrified_gutter_drop", { kind::prop_drain, "t_metal_floor", { 2, 2, 29, 29 }, {}, -1, true, false, true } },
+        { "t_pit_shallow", { kind::prop_shallow, "t_dirt", { 1, 1, 30, 30 }, {}, -1, false, false, false } },
+        { "t_pit_straw", { kind::prop_straw, "t_pit_straw", { 2, 2, 29, 29 }, {}, -1, false, false, false } },
+        { "t_pit_BEM_human_sample", { kind::prop_cache_pit, "t_metal_floor", { 3, 3, 28, 28 }, {}, -1, false, false, false } },
+        { "t_pit_spiked", { kind::prop_pit_points, "t_wall_log", { 1, 1, 29, 29 }, {}, -1, false, false, false } },
+        { "t_pit_corpsed", { kind::prop_pit_heap, "t_pit_corpsed", { 2, 2, 29, 29 }, {}, -1, false, false, false } },
+        { "t_pit_covered", { kind::prop_pit_bridge, "t_pit_covered", { 15, 13, 17, 17 }, {}, -1, false, false, false } },
+        { "t_pit_glass_covered", { kind::prop_pit_bridge_glass, "t_pit_glass_covered", { 15, 13, 17, 17 }, {}, -1, false, false, false } },
+        { "t_pit_spiked_covered", { kind::prop_pit_bridge_points, "t_pit_spiked_covered", { 15, 13, 17, 17 }, {}, -1, false, false, false } },
+        { "t_slope_down", { kind::prop_slope_lip, "t_rock", { 1, 1, 30, 30 }, {}, -1, false, false, false } },
+        { "t_slope_up", { kind::prop_earth_slope, "t_rock", { 1, 1, 30, 30 }, {}, -1, false, false, false } },
+        { "t_triffid_slope_down", { kind::prop_slope_lip, "t_triffid_bark_wall", { 1, 1, 30, 30 }, {}, -1, false, false, false } },
+        { "t_triffid_slope_up", { kind::prop_earth_slope, "t_triffid_bark_wall", { 1, 1, 30, 30 }, {}, -1, false, false, false } },
+        { "t_dirtmoundfloor", { kind::prop_burrow_hill, "t_dirtmoundfloor", { 1, 1, 30, 30 }, {}, -1, false, false, false } },
+        { "t_sandmound", { kind::prop_heap, "t_sandmound", { 10, 10, 19, 16 }, {}, -1, false, false, false } },
+        { "t_claymound", { kind::prop_heap, "t_claymound", { 6, 9, 24, 22 }, {}, -1, false, false, false } },
+        { "t_claymound_underground", { kind::prop_heap, "t_claymound_underground", { 1, 1, 30, 30 }, {}, -1, false, false, false } },
+        { "t_vitrified_soil_talker", { kind::prop_heap, "t_metal_floor", { 3, 3, 28, 28 }, {}, -1, false, false, true } },
+        { "t_fungus_colony", { kind::prop_mushrooms, "f_fungal_clump", { 8, 8, 14, 14 }, {}, -1, false, false, false } },
+        { "t_fungus_mound", { kind::prop_mycelium, "t_fungus_mound", { 1, 1, 30, 30 }, {}, -1, false, false, false } },
+        { "t_manhole", { kind::prop_manhole, "t_manhole_cover", { 9, 18, 22, 26 }, {}, -1, false, false, false } },
+        { "t_den_large", { kind::prop_den, "t_dirt", { 2, 2, 29, 29 }, {}, -1, false, false, false } },
+        { "t_den_small", { kind::prop_small_den, "t_dirt", { 2, 2, 29, 29 }, {}, -1, false, false, false } },
+        { "t_dock_deep_frame", { kind::prop_dock_frame, "t_dock_deep_frame", { 10, 8, 21, 9 }, {}, -1, false, false, false } },
+        { "t_metal_dock_deep_frame", { kind::prop_dock_frame, "t_metal_dock_deep_frame", { 10, 16, 21, 24 }, {}, -1, false, false, false } },
+        { "t_resin_hole", { kind::prop_resin_arch, "t_wall_resin", { 2, 2, 29, 29 }, {}, -1, true, false, false } },
+        { "t_support_l", { kind::prop_girder, "t_support_l", { 9, 13, 21, 29 }, {}, -1, false, false, false } },
+        { "t_support_s", { kind::prop_beam, "t_support_l", { 9, 13, 21, 29 }, {}, -1, false, false, false } },
+        { "t_nm_brain", { kind::prop_brain, "t_nm_brain", { 1, 1, 30, 30 }, {}, -1, false, false, false } },
+        { "t_orifice", { kind::prop_maw, "t_nm_brain", { 1, 1, 30, 30 }, {}, -1, true, false, false } },
+        { "t_vitrified_column", { kind::prop_crystal, "t_reinforced_glass", { 6, 5, 26, 26 }, {}, -1, false, false, true } },
+        { "t_wall_lighthouse_lens", { kind::prop_fresnel, "t_reinforced_glass", { 6, 5, 26, 26 }, {}, -1, true, false, false } },
         { "f_roof_turbine_vent", { kind::udp_turbine_vent, "f_roof_turbine_vent", { 12, 19, 12, 20 }, { 12, 19, 12, 20 }, -1, false, false, false } },
         { "t_sai_box", { kind::prop_telecom_cabinet, "t_sai_box", { 6, 4, 25, 8 }, { 3, 11, 28, 29 }, 1, false, true, false } },
         { "t_sai_box_damaged", { kind::prop_telecom_cabinet_damaged, "t_sai_box_damaged", { 6, 4, 25, 8 }, { 3, 11, 28, 29 }, 1, false, true, false } },
@@ -234,6 +307,7 @@ const world_prop_definition *world_prop( const std::string &id )
         { "t_sewage_pump", { kind::prop_motor, "t_sewage_pump", { 15, 10, 17, 12 }, { 15, 10, 17, 12 }, -1, false, false, false } },
         { "t_slide", { kind::prop_slide, "t_slide", { 13, 3, 15, 5 }, { 13, 3, 15, 5 }, -1, false, false, false } },
         { "t_slot_machine", { kind::prop_kiosk, "t_slot_machine", { 17, 19, 19, 21 }, { 9, 10, 22, 19 }, 1, false, false, false } },
+        { "t_switchgear_s", { kind::prop_switchgear, "t_switchgear_s", { 8, 2, 23, 7 }, { 7, 2, 24, 30 }, 1, false, true, false } },
         { "t_splitrail_fence", { kind::prop_railfence, "t_splitrail_fence", { 20, 17, 22, 19 }, { 20, 17, 22, 19 }, -1, true, false, false } },
         { "t_stump", { kind::prop_stump, "t_stump", { 14, 26, 15, 28 }, { 14, 23, 16, 24 }, 0, false, false, false } },
         { "t_switch_even", { kind::prop_switch, "t_switch_even", { 16, 9, 18, 11 }, { 12, 11, 19, 21 }, 1, false, true, false } },
@@ -262,6 +336,25 @@ const world_prop_definition *world_prop( const std::string &id )
 
 std::array<int, 4> world_prop_shell( const world_prop_definition &prop, unsigned part )
 {
+    // Use the lit areas of the two lenses, never the halo or the cast shadow.
+    if( prop.shape == kind::prop_floodlight && ( part == 6 || part == 8 ) ) {
+        return { 10, 17, 11, 17 };
+    }
+    if( prop.shape == kind::prop_gutter && part < 4 ) {
+        return { 7, 1, 8, 4 };
+    }
+    if( prop.shape == kind::prop_drain && part < 4 && !prop.black_glass ) {
+        return { 7, 1, 8, 4 };
+    }
+    if( prop.shape == kind::prop_poured_wall && part >= 2 ) {
+        return { 12, 4, 13, 6 };
+    }
+    if( prop.shape == kind::prop_windshield && part != 5 ) {
+        return { 0, 2, 1, 27 };
+    }
+    if( prop.shape == kind::prop_fresnel && part < 4 ) {
+        return { 3, 1, 6, 2 };
+    }
     if( prop.shape == kind::gap_backboard_wall ) {
         if( part == 1 ) { return { 10, 10, 11, 11 }; }
         if( part == 2 ) { return { 21, 12, 22, 13 }; }
@@ -329,6 +422,8 @@ std::array<int, 4> world_prop_shell( const world_prop_definition &prop, unsigned
             if( part == 4 || part == 5 ) { return { 13, 17, 15, 17 }; } // curved crown
             if( part >= 6 ) { return { 12, 20, 13, 21 }; } // bright louver face
             return { 13, 28, 15, 29 }; // galvanized duct
+        case kind::prop_switchgear:
+            return part == 2 ? std::array<int, 4>{ 8, 29, 25, 31 } : prop.shell;
         case kind::prop_telecom_cabinet:
         case kind::prop_telecom_cabinet_damaged:
             return part >= 5 ? std::array<int, 4>{ 3, 30, 5, 30 } : prop.shell;
@@ -349,8 +444,366 @@ std::array<int, 4> world_prop_shell( const world_prop_definition &prop, unsigned
 
 namespace
 {
+// Local coordinates are in tiles. These pieces also supply the picking bounds.
+// Source sprites contain painted walls, ground shadows and direction arrows;
+// only the material rectangles in the prop table are sampled.
+static std::vector<part> terrain_kit( kind shape )
+{
+    std::vector<part> pieces;
+    const auto box = [&]( float x, float z, float w, float d, float lo, float hi ) {
+        pieces.push_back( { x, z, w, d, lo, hi } );
+    };
+    const auto post = [&]( float x, float z, float diameter, float lo, float hi ) {
+        pieces.push_back( { x, z, diameter, diameter, lo, hi, true } );
+    };
+    const auto oval = [&]( float x, float z, float w, float d, float lo, float hi ) {
+        box( x, z, w, d, lo, hi );
+        pieces.back().sphere = true;
+    };
+    const auto rim = [&]( float size, float edge, float lo, float hi ) {
+        for( float s : { -1.f, 1.f } ) {
+            box( s * ( size - edge ) / 2, 0, edge, size, lo, hi );
+            box( 0, s * ( size - edge ) / 2, size - 2 * edge, edge, lo, hi );
+        }
+    };
+    const auto ring = [&]( float x, float z, float diameter, float lo, float hi ) {
+        post( x, z, diameter, lo, hi );
+        pieces.back().hollow = true;
+        pieces.back().horizontal = true; // Opening faces the sky.
+        pieces.back().inner = .78f;
+    };
+    switch( shape ) {
+        case kind::prop_fallen_log:
+            pieces.push_back( { 0, 0, .37f, .99f, 0, .37f, true, false, true } );
+            post( .08f, -.18f, .095f, .29f, .45f );
+            post( -.12f, .24f, .07f, .24f, .36f );
+            break;
+        case kind::prop_stud_wall:
+        case kind::prop_lattice_wall:
+            for( float x : { -.45f, 0.f, .45f } ) {
+                box( x, 0, .09f, .15f, 0, x == 0 ? 1.18f : 1.04f );
+            }
+            box( 0, 0, 1, .16f, 0, .09f );
+            if( shape == kind::prop_lattice_wall ) {
+                for( int i = 0; i < 10; ++i ) {
+                    box( 0, i % 2 ? -.085f : .085f, 1, .038f, .09f + .085f * i, .15f + .085f * i );
+                }
+                box( 0, 0, 1, .19f, .09f, .38f );
+            } else {
+                box( 0, 0, 1, .16f, .88f, .96f );
+                box( 0, .09f, .07f, .04f, -.11f, 1.06f );
+                pieces.back().roll = 45.f;
+            }
+            break;
+        case kind::prop_masonry:
+            box( 0, 0, 1, .23f, 0, .76f );
+            box( -.205f, 0, .59f, .225f, .76f, .96f );
+            box( .297f, 0, .395f, .225f, .76f, .91f );
+            box( -.26f, 0, .33f, .22f, .96f, 1.15f );
+            break;
+        case kind::prop_log_wall:
+            for( int i = 0; i < 5; ++i ) {
+                const float y = i * .195f;
+                box( 0, 0, 1, .23f, y, y + .166f );
+                box( 0, 0, 1, .18f, y + .166f, y + .195f );
+            }
+            break;
+        case kind::prop_poured_wall:
+            box( 0, 0, 1, .27f, 0, .78f );
+            box( -.28f, 0, .44f, .27f, .78f, .86f );
+            for( float x : { -.42f, -.14f, .14f, .42f } ) {
+                post( x, 0, .032f, .76f, 1.25f + x * .12f );
+            }
+            box( 0, .016f, .91f, .026f, 1, 1.03f );
+            break;
+        case kind::prop_sheet_wall:
+            box( 0, 0, 1, .08f, 0, .89f );
+            for( float x : { -.43f, .43f } ) {
+                box( x, 0, .075f, .145f, 0, 1.16f );
+            }
+            for( int i = -3; i <= 3; ++i ) {
+                box( .12f * i, .045f, .05f, .04f, .02f, .88f );
+            }
+            break;
+        case kind::prop_irradiator:
+            box( 0, 0, .80f, .80f, .21f, .28f );
+            box( 0, 0, .95f, .95f, 0, .21f );
+            rim( .96f, .072f, .21f, .38f );
+            for( float x : { -.445f, .445f } ) {
+                for( float z : { -.445f, .445f } ) {
+                    post( x, z, .108f, .36f, .49f );
+                }
+            }
+            break;
+        case kind::prop_floodlight:
+            post( 0, 0, .055f, .18f, 1.58f );
+            for( float s : { -1.f, 1.f } ) {
+                box( s * .152f, .07f, .045f, .058f, -.036f, .54f );
+                pieces.back().roll = s * 32.f;
+            }
+            box( 0, -.16f, .05f, .37f, 0, .06f );
+            box( 0, 0, .75f, .05f, 1.38f, 1.43f );
+            for( float x : { -.225f, .225f } ) {
+                box( x, 0, .34f, .16f, 1.43f, 1.69f );
+                box( x, .087f, .28f, .022f, 1.46f, 1.66f );
+            }
+            break;
+        case kind::prop_optics:
+            box( 0, 0, .93f, .85f, 0, .87f );
+            box( 0, .367f, .74f, .166f, .86f, 1.26f );
+            box( 0, -.10f, .81f, .64f, .87f, 1.42f );
+            ring( 0, -.1f, .58f, 1.42f, 1.54f );
+            post( 0, -.1f, .38f, 1.42f, 1.5f );
+            break;
+        case kind::prop_steel_frame:
+        case kind::prop_windshield:
+            for( float x : { -.455f, .455f } ) {
+                box( x, 0, .09f, .17f, 0, 2.2f );
+            }
+            box( 0, 0, .82f, .17f, 2.09f, 2.2f );
+            box( 0, 0, .82f, .15f, 0, .73f );
+            box( 0, 0, .88f, .23f, .73f, .8f );
+            if( shape == kind::prop_windshield ) {
+                box( 0, 0, .82f, .033f, .8f, 2.09f );
+                box( 0, 0, .048f, .09f, .8f, 2.09f );
+            }
+            break;
+        case kind::prop_raised_gate:
+            for( int i = -2; i <= 2; ++i ) {
+                post( .2f * i, 0, .196f, 1.88f, 2.2f );
+            }
+            box( 0, .09f, 1, .055f, 1.95f, 2.06f );
+            break;
+        case kind::prop_climbing_line:
+            post( 0, -.29f, .043f, .13f, 2.2f );
+            for( int i = 0; i < 6; ++i ) {
+                oval( 0, -.29f, .087f, .083f, .10f + i * .35f, .20f + i * .35f );
+            }
+            break;
+        case kind::prop_boulders:
+            oval( -.21f, .14f, .57f, .66f, -.09f, .67f );
+            oval( .23f, -.18f, .51f, .58f, -.05f, .84f );
+            oval( .23f, .29f, .42f, .36f, -.06f, .33f );
+            break;
+        case kind::prop_scaffold_end:
+        case kind::prop_scaffold:
+        case kind::prop_scaffold_through: {
+            const float height = shape == kind::prop_scaffold_end ? .94f : 2.2f;
+            for( float x : { -.43f, .43f } ) {
+                for( float z : { -.43f, .43f } ) {
+                    post( x, z, .065f, 0, height );
+                }
+                box( x, 0, .047f, .87f, height - .11f, height - .06f );
+            }
+            if( shape != kind::prop_scaffold_end ) {
+                for( int i = 0; i < 7; ++i ) {
+                    box( 0, -.43f, .86f, .043f, .22f + i * .30f, .26f + i * .30f );
+                }
+                for( float angle : { -23.f, 23.f } ) {
+                    box( 0, .43f, .036f, .04f, .01f, 2.19f );
+                    pieces.back().roll = angle;
+                }
+            }
+            if( shape != kind::prop_scaffold ) {
+                box( 0, -.43f, .86f, .04f, .82f, .87f );
+                rim( .96f, .115f, -.03f, .06f );
+            }
+            break;
+        }
+        case kind::prop_roof_frame:
+            rim( 1.f, .086f, -.10f, .065f );
+            rim( .84f, .035f, -.015f, .03f );
+            break;
+        case kind::prop_fence_stake:
+            post( 0, 0, .105f, 0, 1.24f );
+            break;
+        case kind::prop_wattle_posts:
+            for( int i = -2; i <= 2; ++i ) {
+                post( .2f * i, 0, .062f, 0, 1.12f - .038f * std::abs( i ) );
+            }
+            break;
+        case kind::prop_gutter:
+        case kind::prop_drain:
+            for( float z : { -.118f, .118f } ) {
+                box( 0, z, 1, .025f, -.02f, .145f );
+                box( 0, z, 1, .047f, .14f, .16f );
+            }
+            if( shape == kind::prop_drain ) {
+                for( float x : { -.30f, .30f } ) {
+                    box( x, 0, .40f, .22f, -.01f, .042f );
+                }
+                ring( 0, 0, .225f, -.07f, .065f );
+            } else {
+                box( 0, 0, 1, .22f, -.01f, .042f );
+            }
+            break;
+        case kind::prop_shallow:
+        case kind::prop_straw:
+        case kind::prop_cache_pit:
+            oval( 0, 0, .61f, .59f, -.31f, -.237f );
+            if( shape == kind::prop_cache_pit ) {
+                post( .12f, -.11f, .11f, -.25f, -.11f );
+                post( .12f, -.11f, .125f, -.12f, -.09f );
+            }
+            break;
+        case kind::prop_pit_heap:
+            for( int i = -1; i <= 1; ++i ) {
+                oval( i * .04f, .20f * i, .69f, .27f, -.32f, -.12f + .034f * i );
+            }
+            break;
+        case kind::prop_pit_points:
+        case kind::prop_pit_bridge:
+        case kind::prop_pit_bridge_points:
+        case kind::prop_pit_bridge_glass:
+            if( shape != kind::prop_pit_points ) {
+                for( float x : { -.091f, .091f } ) {
+                    box( x, 0, .177f, 1, -.058f, .018f );
+                }
+            }
+            if( shape != kind::prop_pit_bridge ) {
+                for( int i = -1; i <= 1; ++i ) {
+                    for( int j = -1; j <= 1; ++j ) {
+                        post( .22f * i, .22f * j, .068f, -.88f, -.47f + i * .046f - j * .035f );
+                    }
+                }
+            }
+            break;
+        case kind::prop_slope_lip:
+            for( float x : { -.46f, .46f } ) {
+                oval( x, 0, .08f, 1, -.13f, .067f );
+            }
+            break;
+        case kind::prop_earth_slope:
+            // GPU rendering and ray hits use a continuous incline.
+            box( 0, 0, 1, 1, 0, 2.2f );
+            break;
+        case kind::prop_heap:
+            oval( 0, 0, .98f, .94f, -.24f, .47f );
+            oval( .07f, -.06f, .62f, .62f, .15f, .54f );
+            break;
+        case kind::prop_mushrooms:
+        case kind::prop_mycelium:
+            oval( 0, 0, .96f, .94f, -.24f, .34f );
+            if( shape == kind::prop_mushrooms ) {
+                for( int i = -1; i <= 1; ++i ) {
+                    const float x = i * .235f;
+                    const float z = i == 0 ? -.12f : .11f;
+                    const float y = .64f - .16f * std::abs( i );
+                    post( x, z, .09f, .17f, y );
+                    oval( x, z, .34f, .31f, y - .037f, y + .12f );
+                }
+            } else {
+                oval( -.15f, -.04f, .57f, .56f, .12f, .67f );
+                oval( .18f, .12f, .41f, .42f, .15f, .49f );
+            }
+            break;
+        case kind::prop_manhole:
+            rim( 1.f, .112f, -.08f, 0 );
+            for( float x : { -.34f, .34f } ) {
+                for( float z : { -.34f, .34f } ) {
+                    box( x, z, .14f, .14f, -.075f, -.001f );
+                }
+            }
+            ring( 0, 0, .985f, -.13f, .034f );
+            ring( 0, 0, .82f, -.34f, -.12f );
+            for( float x : { -.16f, .16f } ) {
+                post( x, -.27f, .033f, -.82f, 0 );
+            }
+            for( int i = 0; i < 3; ++i ) {
+                box( 0, -.27f, .32f, .035f, -.16f - i * .27f, -.13f - i * .27f );
+            }
+            break;
+        case kind::prop_burrow_hill:
+        case kind::prop_den:
+        case kind::prop_small_den:
+        case kind::prop_resin_arch: {
+            const float s = shape == kind::prop_small_den ? .48f : 1.f;
+            const float h = shape == kind::prop_burrow_hill ? 1.18f :
+                            shape == kind::prop_resin_arch ? 2.2f : .64f * s;
+            for( float sign : { -1.f, 1.f } ) {
+                oval( sign * .35f * s, 0, .30f * s, .91f * s, -.08f, h * .91f );
+            }
+            oval( 0, 0, .94f * s, .89f * s, h * .57f, h );
+            if( shape != kind::prop_resin_arch ) {
+                oval( 0, -.2f * s, .83f * s, .6f * s, -.06f, h * .81f );
+            }
+            break;
+        }
+        case kind::prop_dock_frame:
+            rim( 1.f, .12f, 0, .14f );
+            box( 0, 0, .10f, .76f, 0, .12f );
+            break;
+        case kind::prop_girder:
+        case kind::prop_beam: {
+            const float w = shape == kind::prop_girder ? .52f : .275f;
+            for( float z : { -.32f * w, .32f * w } ) {
+                box( 0, z, w, .046f, .075f, 2.125f );
+            }
+            box( 0, 0, .055f, .64f * w, .075f, 2.125f );
+            for( float y : { 0.f, 2.125f } ) {
+                box( 0, 0, w + .14f, w + .12f, y, y + .075f );
+            }
+            for( float x : { -.38f * w, .38f * w } ) {
+                for( float z : { -.5f * w, .5f * w } ) {
+                    post( x, z, .047f, .075f, .108f );
+                }
+            }
+            break;
+        }
+        case kind::prop_brain:
+            oval( 0, 0, .62f, .62f, -.06f, .73f );
+            for( float x : { -.209f, .209f } ) {
+                oval( x, 0, .54f, .91f, .29f, 1.09f );
+                for( int i = -1; i <= 1; ++i ) {
+                    oval( x, i * .25f, .45f, .36f, .71f, 1.18f - .09f * std::abs( i ) );
+                }
+            }
+            break;
+        case kind::prop_maw:
+            box( 0, -.19f, 1, .24f, 0, 2.2f );
+            for( int i = 0; i < 12; ++i ) {
+                const float a = .52359878f * i;
+                oval( .35f * std::sin( a ), .02f, .24f, .31f,
+                      .93f + .46f * std::cos( a ), 1.27f + .46f * std::cos( a ) );
+            }
+            break;
+        case kind::prop_crystal:
+            post( 0, 0, .54f, 0, 2.2f );
+            for( float x : { -.26f, .26f } ) {
+                box( x, 0, .18f, .25f, 0, 1.28f + x );
+                pieces.back().roll = x * -24.f;
+            }
+            break;
+        case kind::prop_fresnel:
+            box( 0, 0, 1, .28f, 0, .65f );
+            box( 0, 0, 1, .28f, 1.85f, 2.2f );
+            for( float x : { -.46f, .46f } ) {
+                box( x, 0, .08f, .26f, .65f, 1.85f );
+            }
+            for( int i = -4; i <= 4; ++i ) {
+                const float y = 1.25f + i * .133f;
+                box( 0, 0, .84f, .42f - .05f * std::abs( i ), y - .066f, y + .066f );
+            }
+            break;
+        default:
+            break;
+    }
+    return pieces;
+}
+
 const std::vector<part> *world_prop_parts( kind shape )
 {
+    if( shape >= kind::prop_fallen_log && shape <= kind::prop_fresnel ) {
+        static const auto kits = [] {
+            std::array<std::vector<part>, static_cast<int>( kind::prop_fresnel ) -
+                       static_cast<int>( kind::prop_fallen_log ) + 1> result;
+            for( size_t i = 0; i < result.size(); ++i ) {
+                result[i] = terrain_kit( static_cast<kind>( static_cast<int>( kind::prop_fallen_log ) + i ) );
+            }
+            return result;
+        }();
+        return &kits[static_cast<int>( shape ) - static_cast<int>( kind::prop_fallen_log )];
+    }
     switch( shape ) {
         case kind::gap_pot: {
             static const std::vector<part> geometry{
@@ -1033,6 +1486,15 @@ const std::vector<part> *world_prop_parts( kind shape )
                 { 0, -0.34f, 0.7f, 0.12f, 0.21f, 1.04f },
                 { 0, -0.06f, 0.92f, 0.69f, 0.99f, 1.19f },
                 { 0, -0.18f, 0.41f, 0.35f, 1.18f, 1.42f },
+            };
+            return &geometry;
+        }
+        case kind::prop_switchgear: {
+            static const std::vector<part> geometry{
+                { 0.f, -.04f, .69f, .47f, .07f, 1.24f },
+                { 0.f, .202f, .61f, .03f, .13f, 1.18f },
+                { 0.f, -.04f, .70f, .48f, 0.f, .085f },
+                { 0.f, -.04f, .72f, .50f, 1.22f, 1.275f },
             };
             return &geometry;
         }

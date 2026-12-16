@@ -62,6 +62,24 @@ inline constexpr std::array<std::string_view, 8> color_buffer_aliases{
     "gcolor", "gdepth", "gnormal", "composite", "gaux1", "gaux2", "gaux3", "gaux4"
 };
 
+enum class shadow_culling { automatic, enabled, disabled, reversed };
+
+struct shadow_limits {
+    shadow_culling mode = shadow_culling::automatic;
+    unsigned resolution = 1024;
+    float protected_radius = 160.f;
+    float render_distance = 0.f; // Zero leaves the existing projection unconstrained.
+
+    bool protects( float player_distance_squared, float radius ) const {
+        const float limit = protected_radius + radius;
+        return mode == shadow_culling::reversed && player_distance_squared <= limit * limit;
+    }
+    bool beyond( float camera_distance_squared, float radius ) const {
+        const float limit = render_distance + radius;
+        return render_distance > 0.f && camera_distance_squared > limit * limit;
+    }
+};
+
 struct shadow_participants {
     bool entities = true;
     bool block_entities = true;
@@ -83,6 +101,7 @@ struct pack_properties {
     std::map<std::string, bool> program_enabled;
     bool dh_shadows = true;
     shadow_participants shadow_draws;
+    shadow_limits shadow_bounds;
     std::map<std::string, custom_uniform_expression> uniform_expressions;
     pack_buffer_flips buffer_flips;
     std::map<std::string, std::vector<std::string>> blend_modes;

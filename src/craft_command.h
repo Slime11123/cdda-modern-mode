@@ -118,6 +118,8 @@ class craft_command
         std::vector<comp_selection<item_comp>> item_selections;
         std::vector<comp_selection<tool_comp>> tool_selections;
 
+        std::function<bool( const item & )> component_filter() const;
+
         /** Checks if tools we selected in a previous call to execute() are still available. */
         std::vector<comp_selection<item_comp>> check_item_components_missing(
                                                 const read_only_visitable &map_inv ) const;

@@ -34,6 +34,11 @@ struct block_light_cell {
     bool glass_above = false;
     bool glass_floor = false;
 
+    bool operator==( const block_light_cell &other ) const {
+        return open_faces == other.open_faces && attenuation == other.attenuation &&
+               glass_above == other.glass_above && glass_floor == other.glass_floor;
+    }
+
     bool passes( light_face face ) const {
         return ( open_faces & static_cast<std::uint8_t>( face ) ) != 0;
     }
@@ -42,6 +47,10 @@ struct block_light_cell {
 struct block_light_source {
     tripoint_abs_ms position;
     int level = 0;
+
+    bool operator==( const block_light_source &other ) const {
+        return position == other.position && level == other.level;
+    }
 };
 
 using block_light_topology = std::unordered_map<tripoint_abs_ms, block_light_cell>;
@@ -104,8 +113,29 @@ struct scene_light_levels {
     block_light_levels block;
     block_light_levels sky;
 };
-// Render-only light for exposed surfaces in a shutter's tile. The solver
-// still treats the closed shutter as opaque.
+// Render-only light for closed shutters and curtains. Never feed these
+// values back into the propagation solver.
+class shutter_light_cache
+{
+    public:
+        void rebuild( const fp3d_snapshot::scene_snapshot &scene );
+        // Returns true when a previously packed light volume needs refreshing.
+        bool update( const scene_light_levels &lights, const tripoint_abs_ms &viewer,
+                     bool lights_changed );
+        const std::optional<scene_light_levels> &levels() const {
+            return levels_;
+        }
+    private:
+        struct receiver {
+            tripoint_abs_ms position;
+            bool along_x;
+            bool along_y;
+        };
+        std::vector<receiver> receivers_;
+        std::optional<scene_light_levels> levels_;
+        bool rebuilt_ = false;
+};
+
 std::optional<scene_light_levels> shutter_surface_lights( const fp3d_snapshot::scene_snapshot &scene,
         const scene_light_levels &lights, const tripoint_abs_ms &viewer );
 scene_light_levels propagate_scene_lights( const fp3d_snapshot::scene_snapshot &scene,
@@ -114,6 +144,11 @@ scene_light_levels propagate_scene_lights( const fp3d_snapshot::scene_snapshot &
 
 struct scene_light_update {
     bool rebuilt = true;
+    bool topology_reused = false;
+    bool block_inputs_reused = false;
+    bool sky_inputs_reused = false;
+    bool block_changed = false;
+    bool sky_changed = false;
     std::size_t changed_inputs = 0;
     std::size_t visited = 0;
 };
@@ -124,8 +159,8 @@ class scene_light_cache
         // Inputs and retained outputs are in world coordinates, never camera-relative.
         const scene_light_levels &update( const fp3d_snapshot::scene_snapshot &scene,
                                          float full_level_emission,
-                                         const block_light_topology &receiver_air,
-                                         const std::vector<block_light_source> &exposed );
+                                         block_light_topology receiver_air,
+                                         std::vector<block_light_source> exposed );
         const scene_light_levels &lights() const {
             return lights_;
         }
@@ -135,6 +170,10 @@ class scene_light_cache
 
     private:
         bool ready_ = false;
+        unsigned geometry_generation_ = 0;
+        block_light_topology receiver_air_;
+        std::vector<block_light_source> block_inputs_;
+        std::vector<block_light_source> sky_inputs_;
         block_light_topology topology_;
         block_light_levels block_sources_;
         block_light_levels sky_sources_;

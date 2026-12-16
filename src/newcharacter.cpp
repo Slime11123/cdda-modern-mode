@@ -1,4 +1,9 @@
 #include "avatar.h" // IWYU pragma: associated
+#if defined(TILES) && defined(ENABLE_FP3D)
+#include "fp3d_guest.h"
+#include "fp3d_multiplayer.h"
+#include "cata_scope_helpers.h"
+#endif
 
 #include <algorithm>
 #include <climits>
@@ -84,6 +89,9 @@
 #include "units_utility.h"
 #include "veh_type.h"
 #include "worldfactory.h"
+#include "chargen_sidebar_layout.h"
+#include "fp3d_ui_language.h"
+#include "world_panel_style.h"
 
 static const std::string flag_CHALLENGE( "CHALLENGE" );
 static const std::string flag_CITY_START( "CITY_START" );
@@ -112,7 +120,7 @@ static bool outfit = true;
 static bool isWide = false;
 
 // Colors used in this file: (Most else defaults to c_light_gray)
-#define COL_SELECT          h_white   // Selected value
+#define COL_SELECT          c_yellow   // Selected value
 #define COL_STAT_BONUS      c_light_green // Bonus
 #define COL_STAT_NEUTRAL    c_white   // Neutral Property
 #define COL_STAT_PENALTY    c_light_red   // Penalty
@@ -158,11 +166,35 @@ static bool navigate_chargen_list( const std::string &action, int &selection, in
            navigate_ui_list( action, selection, step, count, wrap );
 }
 
+static void refresh_chargen( const catacurses::window &w,
+                             const std::vector<world_panel_style::button> &chrome = {} )
+{
+#if defined(TILES)
+    world_panel_style::refresh_native( w, chrome );
+#else
+    ( void )chrome;
+    wnoutrefresh( w );
+#endif
+}
+
 class tab_manager
 {
         std::vector<std::string> &tab_names;
         std::map<size_t, inclusive_rectangle<point>> tab_map;
         point window_pos;
+        chargen_sidebar::layout sidebar_layout;
+        catacurses::window sidebar;
+        catacurses::window portrait;
+        catacurses::window inspector;
+        const avatar &character;
+        int inspector_width = 0;
+        std::vector<world_panel_style::button> page_chrome;
+#if defined(TILES)
+        const profession *preview_profession = nullptr;
+        bool preview_outfit = false;
+        std::vector<trait_id> preview_mutations;
+        std::vector<std::pair<std::string, std::string>> preview_gear;
+#endif
         struct click_target {
             inclusive_rectangle<point> area;
             std::string action;
@@ -179,10 +211,31 @@ class tab_manager
         bool quit = false;
         tab_list position;
 
-        explicit tab_manager( std::vector<std::string> &tab_names ) : tab_names( tab_names ),
-            position( tab_names ) {
+        tab_manager( std::vector<std::string> &tab_names, const avatar &character ) :
+            tab_names( tab_names ), character( character ), position( tab_names ) {
         }
 
+        ~tab_manager() {
+#if defined(TILES)
+            clear_character_creation_preview();
+#endif
+        }
+
+        bool has_inspector() const {
+            return inspector_width > 0;
+        }
+        void draw_inspector( const std::string &title = {}, const std::string &description = {} );
+        void refresh_page( const catacurses::window &w ) const {
+            refresh_chargen( w, page_chrome );
+        }
+
+        void resize( ui_adaptor &ui );
+        int content_width() const {
+            return TERMX - sidebar_layout.width - inspector_width;
+        }
+        catacurses::window content_window( int h, int w, const point &offset ) const {
+            return catacurses::newwin( h, w, offset + point( sidebar_layout.width, 0 ) );
+        }
         void draw( const catacurses::window &w, const input_context &ctxt );
         bool handle_input( const std::string &action, const input_context &ctxt );
         void set_up_tab_navigation( input_context &ctxt );
@@ -193,24 +246,205 @@ class tab_manager
                          int &offset, int height, int count );
 };
 
+void tab_manager::resize( ui_adaptor &ui )
+{
+    int label_width = 0;
+    for( const std::string &label : tab_names ) {
+        label_width = std::max( label_width, utf8_width( label ) );
+    }
+    sidebar_layout = chargen_sidebar::fit( TERMX, TERMY, label_width, tab_names.size() );
+    sidebar = sidebar_layout.width > 0 ?
+              catacurses::newwin( TERMY, sidebar_layout.width, point::zero ) : catacurses::window();
+#if defined(TILES)
+    clear_character_creation_preview();
+    inspector_width = sidebar_layout.width > 0 ?
+                      chargen_sidebar::inspector_width( TERMX, TERMY, sidebar_layout.width ) : 0;
+    if( has_inspector() ) {
+        const int portrait_height = std::clamp( TERMY * 2 / 5, 13, 26 );
+        portrait = catacurses::newwin( portrait_height, inspector_width - 1,
+                                      point( TERMX - inspector_width, 1 ) );
+        inspector = catacurses::newwin( TERMY - portrait_height - 3, inspector_width - 1,
+                                        point( TERMX - inspector_width, portrait_height + 2 ) );
+    } else {
+        portrait = catacurses::window();
+        inspector = catacurses::window();
+    }
+#endif
+    ui.position( point::zero, point( TERMX, TERMY ) );
+}
+
+void tab_manager::draw_inspector( const std::string &title, const std::string &description )
+{
+    if( !has_inspector() ) {
+        return;
+    }
+    werase( portrait );
+    draw_border( portrait, c_dark_gray );
+    const int width = getmaxx( portrait ) - 4;
+    const std::string current_prof = character.prof ?
+                                     character.prof->gender_appropriate_name( character.male ) : "";
+    mvwprintz( portrait, point( 2, 1 ), c_yellow,
+               fp3d_ui::text( "Character preview", "角色预览" ) );
+    mvwprintz( portrait, point( 2, getmaxy( portrait ) - 3 ), c_white,
+               trim_by_length( character.name.empty() ?
+                               fp3d_ui::text( "Unnamed survivor", "未命名幸存者" ) : character.name, width ) );
+    mvwprintz( portrait, point( 2, getmaxy( portrait ) - 2 ), c_light_gray,
+               trim_by_length( current_prof, width ) );
+#if defined(TILES)
+    const std::vector<trait_id> mutations = character.get_mutations();
+    if( preview_profession != character.prof || preview_outfit != outfit ||
+        preview_mutations != mutations ) {
+        preview_gear.clear();
+        if( character.prof ) {
+            for( const item &gear : character.prof->items( outfit, mutations ) ) {
+                if( gear.is_armor() && !gear.has_flag( json_flag_no_auto_equip ) ) {
+                    preview_gear.emplace_back( "worn_" + gear.typeId().str(),
+                                               gear.has_itype_variant() ? gear.itype_variant().id : "" );
+                }
+            }
+        }
+        preview_profession = character.prof;
+        preview_outfit = outfit;
+        preview_mutations = mutations;
+    }
+    set_character_creation_preview( &character, portrait, preview_gear );
+#endif
+    refresh_chargen( portrait );
+
+    werase( inspector );
+    draw_border( inspector, c_dark_gray );
+    mvwprintz( inspector, point( 2, 1 ), c_yellow, trim_by_length(
+                   title.empty() ? tab_names[position.cur_index()] : title, width ) );
+    const std::array<const char *, 8> hints = {{
+        fp3d_ui::text( "Choose how character points are allocated.", "选择角色点数的分配方式。" ),
+        fp3d_ui::text( "Choose where and how your story begins.", "选择故事的开局地点和条件。" ),
+        fp3d_ui::text( "Choose a profession and its starting equipment.", "选择职业和初始装备。" ),
+        fp3d_ui::text( "Choose additional interests and experience.", "选择角色额外的兴趣与经历。" ),
+        fp3d_ui::text( "Adjust your four starting attributes.", "调整角色的四项初始属性。" ),
+        fp3d_ui::text( "Choose your character's advantages and drawbacks.", "选择角色的优势和缺点。" ),
+        fp3d_ui::text( "Choose the skills your survivor starts with.", "设置幸存者的初始技能。" ),
+        fp3d_ui::text( "Edit appearance and identity, then review your character.", "编辑外观和身份，确认角色设置。" ),
+    }};
+    const auto lines = foldstring( description.empty() ? hints[position.cur_index()] : description,
+                                   width );
+    int y = 3;
+    for( const std::string &line : lines ) {
+        if( y >= getmaxy( inspector ) - 2 ) {
+            break;
+        }
+        nc_color color = c_light_gray;
+        print_colored_text( inspector, point( 2, y++ ), color, c_light_gray, line );
+    }
+    refresh_chargen( inspector );
+}
+
 void tab_manager::draw( const catacurses::window &w, const input_context &ctxt )
 {
     click_targets.clear();
     scroll_targets.clear();
-    std::pair<std::vector<std::string>, size_t> fitted_tabs = fit_tabs_to_width( getmaxx( w ),
-            position.cur_index(), tab_names );
-    tab_map = draw_tabs( w, fitted_tabs.first, position.cur_index() - fitted_tabs.second,
-                         fitted_tabs.second );
-    window_pos = point( getbegx( w ), getbegy( w ) );
-    draw_border_below_tabs( w );
+    page_chrome.clear();
+    const bool wide_wizard = has_inspector();
+    if( sidebar_layout.width > 0 ) {
+        werase( sidebar );
+        tab_map.clear();
+        window_pos = point::zero;
+        const int right = sidebar_layout.width - 2;
+        std::vector<world_panel_style::button> tab_chrome;
+        if( wide_wizard ) {
+            draw_border( sidebar, c_dark_gray );
+            const int bar_width = sidebar_layout.width - 4;
+            mvwprintz( sidebar, point( 2, 1 ), c_yellow,
+                       trim_by_length( fp3d_ui::text( "New character", "新角色" ), bar_width ) );
+            const std::string step_label = string_format( fp3d_ui::text( "Step %d/%d", "步骤 %d/%d" ),
+                                           position.cur_index() + 1, static_cast<int>( tab_names.size() ) );
+            mvwprintz( sidebar, point( 2, 3 ), c_light_gray,
+                       utf8_width( step_label ) <= bar_width ? step_label :
+                       string_format( "%d/%d", position.cur_index() + 1, static_cast<int>( tab_names.size() ) ) );
+            const int filled = bar_width * ( position.cur_index() + 1 ) / tab_names.size();
+            wattron( sidebar, c_dark_gray );
+            mvwhline( sidebar, point( 2, 4 ), LINE_OXOX, bar_width );
+            wattroff( sidebar, c_dark_gray );
+            wattron( sidebar, c_yellow );
+            mvwhline( sidebar, point( 2, 4 ), LINE_OXOX, filled );
+            wattroff( sidebar, c_yellow );
+        }
+        for( size_t index = 0; index < tab_names.size(); ++index ) {
+            const int top = wide_wizard ? 6 + 2 * static_cast<int>( index ) :
+                            sidebar_layout.row( index );
+            const bool selected = static_cast<int>( index ) == position.cur_index();
+            const nc_color color = selected ? c_yellow : c_light_gray;
+            if( wide_wizard ) {
+                if( selected ) {
+                    tab_chrome.push_back( { 1, top, right, false, true, true } );
+                }
+                const std::string label = string_format( "%2d  %s", static_cast<int>( index ) + 1,
+                                          tab_names[index] );
+                mvwprintz( sidebar, point( 2, top ), color,
+                           trim_by_length( label, right - 2 ) );
+                if( index + 1 < tab_names.size() ) {
+                    mvwputch( sidebar, point( 3, top + 1 ), c_dark_gray, LINE_XOXO );
+                }
+                tab_map.emplace( index, inclusive_rectangle<point>( point( 1, top ),
+                                 point( right, top ) ) );
+                continue;
+            }
+            if( selected ) {
+                tab_chrome.push_back( { 1, top + ( sidebar_layout.row_height == 3 ? 1 : 0 ),
+                                        right, false, true, true } );
+            }
+            if( sidebar_layout.row_height == 3 ) {
+                for( int row : { top, top + 2 } ) {
+                    mvwputch( sidebar, point( 1, row ), color, row == top ? LINE_OXXO : LINE_XXOO );
+                    wattron( sidebar, color );
+                    mvwhline( sidebar, point( 2, row ), LINE_OXOX, right - 2 );
+                    wattroff( sidebar, color );
+                    mvwputch( sidebar, point( right, row ), color, row == top ? LINE_OOXX : LINE_XOOX );
+                }
+                mvwputch( sidebar, point( 1, top + 1 ), color, LINE_XOXO );
+                mvwputch( sidebar, point( right, top + 1 ), color, LINE_XOXO );
+                mvwprintz( sidebar, point( 3, top + 1 ), color,
+                           trim_by_length( tab_names[index], right - 3 ) );
+            } else {
+                mvwprintz( sidebar, point( 1, top ), color,
+                           "[ " + trim_by_length( tab_names[index], right - 4 ) + " ]" );
+            }
+            tab_map.emplace( index, inclusive_rectangle<point>( point( 1, top ),
+                             point( right, top + sidebar_layout.row_height - 1 ) ) );
+        }
+        refresh_chargen( sidebar, tab_chrome );
+        mvwprintz( w, point( 2, 0 ), c_yellow, tab_names[position.cur_index()] );
+    } else {
+        const auto fitted_tabs = fit_tabs_to_width( getmaxx( w ), position.cur_index(), tab_names );
+        tab_map = draw_tabs( w, fitted_tabs.first, position.cur_index() - fitted_tabs.second,
+                             fitted_tabs.second );
+        window_pos = point( getbegx( w ), getbegy( w ) );
+        draw_border_below_tabs( w );
+    }
 
     wattron( w, BORDER_COLOR );
     mvwaddch( w, point( 0, 5 ), LINE_XXXO ); // |-
-    mvwhline( w, point( 1, 5 ), LINE_OXOX, TERMX - 2 ); // -
-    mvwaddch( w, point( TERMX - 1, 5 ), LINE_XOXX ); // -|
+    mvwhline( w, point( 1, 5 ), LINE_OXOX, getmaxx( w ) - 2 ); // -
+    mvwaddch( w, point( getmaxx( w ) - 1, 5 ), LINE_XOXX ); // -|
     wattroff( w, BORDER_COLOR );
+    const int footer = getmaxy( w ) - 1;
     int x = std::max( 2, getmaxx( w ) - 60 );
-    for( const auto &button : {
+    if( wide_wizard ) {
+        const bool finishing = position.cur_index() + 1 == static_cast<int>( tab_names.size() );
+        const auto footer_button = [&]( int start, int width, const char *label, const char *action,
+                                        bool primary ) {
+            page_chrome.push_back( { start, footer, width, primary } );
+            mvwprintz( w, point( start + ( width - utf8_width( label ) ) / 2, footer ),
+                       c_white, label );
+            add_click( w, point( start, footer ), point( start + width - 1, footer ), action );
+        };
+        footer_button( 2, 14, fp3d_ui::text( "Cancel", "取消" ), "QUIT", false );
+        if( position.cur_index() > 0 ) {
+            footer_button( getmaxx( w ) - 34, 14, fp3d_ui::text( "Back", "上一步" ), "PREV_TAB", false );
+        }
+        footer_button( getmaxx( w ) - 18, 16,
+                       finishing ? fp3d_ui::text( "Finish", "完成" ) : fp3d_ui::text( "Next", "下一步" ),
+                       "NEXT_TAB", true );
+    } else for( const auto &button : {
              std::pair{ _( "Back" ), "QUIT" },
              std::pair{ _( "上一页" ), "PREV_TAB" },
              std::pair{ position.cur_index() + 1 == static_cast<int>( tab_names.size() ) ? _( "Finish" ) : _( "下一页" ), "NEXT_TAB" }
@@ -250,7 +484,10 @@ void tab_manager::draw( const catacurses::window &w, const input_context &ctxt )
         if( x + width >= getmaxx( w ) ) {
             break;
         }
-        mvwprintz( w, point( x, 2 ), c_light_green, label );
+        if( wide_wizard ) {
+            page_chrome.push_back( { x, 2, width } );
+        }
+        mvwprintz( w, point( x, 2 ), wide_wizard ? c_light_gray : c_light_green, label );
         add_click( w, point( x, 2 ), point( x + width - 1, 2 ), button.second );
         x += width + 1;
     }
@@ -899,7 +1136,7 @@ bool avatar::create( character_type type, const std::string &tempname )
         _( "SKILLS" ),
         _( "DESCRIPTION" ),
     };
-    tab_manager tabs( character_tabs );
+    tab_manager tabs( character_tabs, *this );
 
     const std::string point_pool = get_option<std::string>( "CHARACTER_POINT_POOLS" );
     pool_type pool = pool_type::FREEFORM;
@@ -946,7 +1183,9 @@ bool avatar::create( character_type type, const std::string &tempname )
     }
 
     auto nameExists = [&]( const std::string & name ) {
-        return world_generator->active_world->save_exists( save_t::from_save_id( name ) ) &&
+        const WORLD &world = *world_generator->active_world;
+        return world.simulation_settings().mode == world_simulation_mode::classic &&
+               world.save_exists( save_t::from_save_id( name ) ) &&
                !query_yn( _( "A save with the name '%s' already exists in this world.\n"
                              "Saving will overwrite the already existing character.\n\n"
                              "Continue anyways?" ), name );
@@ -1003,12 +1242,45 @@ bool avatar::create( character_type type, const std::string &tempname )
         return true;
     }
 
+#if defined(TILES) && defined(ENABLE_FP3D)
+    if( fp3d_multiplayer::session_phase() == fp3d_multiplayer::phase::creating_guest ) {
+        // Only the host rolls equipment, applies profession bonuses and initializes the avatar.
+        return true;
+    }
+#endif
     save_template( _( "Last Character" ), pool );
 
     initialize( type );
 
     return true;
 }
+
+#if defined(TILES) && defined(ENABLE_FP3D)
+bool fp3d_multiplayer::guest_outfit()
+{
+    return outfit;
+}
+
+bool fp3d_multiplayer::finish_guest( avatar &who, bool selected_outfit )
+{
+    if( get_option<std::string>( "CHARACTER_POINT_POOLS" ) == "multi_pool" ) {
+        const multi_pool points( who );
+        if( points.stat_points_left < 0 || points.trait_points_left < 0 || points.skill_points_left < 0 ) {
+            return false;
+        }
+    }
+    const bool previous = outfit;
+    const on_out_of_scope restore( [previous] { outfit = previous; } );
+    outfit = selected_outfit;
+    who.initialize( character_type::NOW );
+    who.add_profession_items();
+    who.migrate_items_to_storage( true );
+    who.set_moves( 0 );
+    who.process_turn();
+    who.set_stamina( who.get_stamina_max() );
+    return true;
+}
+#endif
 
 void Character::set_skills_from_hobbies( bool no_override )
 {
@@ -1308,12 +1580,12 @@ void set_points( tab_manager &tabs, avatar &u, pool_type &pool )
     catacurses::window w;
     catacurses::window w_description;
     const auto init_windows = [&]( ui_adaptor & ui ) {
-        const int freeWidth = TERMX - FULL_SCREEN_WIDTH;
+        tabs.resize( ui );
+        const int freeWidth = tabs.content_width() - FULL_SCREEN_WIDTH;
         isWide = freeWidth > 15;
-        w = catacurses::newwin( TERMY, TERMX, point::zero );
-        w_description = catacurses::newwin( TERMY - iHeaderHeight - iHelpHeight - 1,
-                                            TERMX - iSecondColumn - 1, point( iSecondColumn, iHeaderHeight ) );
-        ui.position_from_window( w );
+        w = tabs.content_window( TERMY, tabs.content_width(), point::zero );
+        w_description = tabs.content_window( TERMY - iHeaderHeight - iHelpHeight - 1,
+                                            tabs.content_width() - iSecondColumn - 1, point( iSecondColumn, iHeaderHeight ) );
     };
     init_windows( ui );
     ui.on_screen_resize( init_windows );
@@ -1395,7 +1667,7 @@ void set_points( tab_manager &tabs, avatar &u, pool_type &pool )
         for( int i = 0; i < opts_length; i++ ) {
             nc_color color;
             if( pool == std::get<0>( opts[i] ) ) {
-                color = highlighted == i ? hilite( c_light_green ) : c_green;
+                color = highlighted == i ? c_yellow : c_green;
             } else {
                 color = highlighted == i ? COL_SELECT : c_light_gray;
             }
@@ -1418,8 +1690,9 @@ void set_points( tab_manager &tabs, avatar &u, pool_type &pool )
         // Helptext points tab
         fold_and_print( w, point( 2, TERMY - foldstring( help_text, getmaxx( w ) - 4 ).size() - 1 ),
                         getmaxx( w ) - 4, COL_NOTE_MINOR, help_text );
-        wnoutrefresh( w );
-        wnoutrefresh( w_description );
+        tabs.refresh_page( w );
+        tabs.draw_inspector();
+        refresh_chargen( w_description );
     } );
 
     const int opts_length = static_cast<int>( opts.size() );
@@ -1650,14 +1923,14 @@ void set_stats( tab_manager &tabs, avatar &u, pool_type pool )
     scrolling_text_view details( w_details_pane );
     bool details_recalc = true;
     const auto init_windows = [&]( ui_adaptor & ui ) {
-        const int thirds = std::min( ( TERMX - 4 ) / 3, 38 );  // to allign scrollbar with the traits tab
+        tabs.resize( ui );
+        const int thirds = std::min( ( tabs.content_width() - 4 ) / 3, 38 );  // to allign scrollbar with the traits tab
         iSecondColumn = std::max( thirds, utf8_width( pools_to_string( u, pool ), true ) + 2 );
         const size_t iContentHeight = TERMY - iHeaderHeight - iHelpHeight - 1;
-        w = catacurses::newwin( TERMY, TERMX, point::zero );
-        w_details_pane = catacurses::newwin( iContentHeight, TERMX - iSecondColumn - 1,
+        w = tabs.content_window( TERMY, tabs.content_width(), point::zero );
+        w_details_pane = tabs.content_window( iContentHeight, tabs.content_width() - iSecondColumn - 1,
                                              point( iSecondColumn, iHeaderHeight ) );
         details_recalc = true;
-        ui.position_from_window( w );
     };
     init_windows( ui );
     ui.on_screen_resize( init_windows );
@@ -1694,8 +1967,8 @@ void set_stats( tab_manager &tabs, avatar &u, pool_type pool )
                 mvwprintz( w, point( 2, i + iHeaderHeight ), i == sel ? COL_SELECT : c_light_gray, "%s:",
                            stat_labels[i].translated() );
                 mvwprintz( w, point( 16, i + iHeaderHeight ), c_light_gray, "%2d", *stats[i] );
-                mvwprintz( w, point( 12, i + iHeaderHeight ), c_light_green, "[-]" );
-                mvwprintz( w, point( 20, i + iHeaderHeight ), c_light_green, "[+]" );
+                mvwprintz( w, point( 12, i + iHeaderHeight ), c_light_green, "[<]" );
+                mvwprintz( w, point( 20, i + iHeaderHeight ), c_light_green, "[>]" );
                 mvwprintz( w, point( 24, i + iHeaderHeight ), c_light_gray, "(%s)",
                            stat_level_description( *stats[i] ) );
                 const auto select_stat = [&, i]() { sel = i; details_recalc = true; };
@@ -1753,9 +2026,11 @@ void set_stats( tab_manager &tabs, avatar &u, pool_type pool )
             details_recalc = false;
         }
 
-        wnoutrefresh( w );
+        tabs.refresh_page( w );
+        tabs.draw_inspector();
         ui.set_cursor( w_details_pane, point::zero );
         details.draw( COL_STAT_NEUTRAL );
+        refresh_chargen( w_details_pane );
     } );
 
     do {
@@ -1985,11 +2260,11 @@ void set_traits( tab_manager &tabs, avatar &u, pool_type pool )
     scrolling_text_view details( w_details_pane );
     bool details_recalc = true;
     const auto init_windows = [&]( ui_adaptor & ui ) {
-        w = catacurses::newwin( TERMY, TERMX, point::zero );
-        w_details_pane = catacurses::newwin( iDetailHeight, TERMX - 1,
+        tabs.resize( ui );
+        w = tabs.content_window( TERMY, tabs.content_width(), point::zero );
+        w_details_pane = tabs.content_window( iDetailHeight, tabs.content_width() - 1,
                                              point( 0, TERMY - iDetailHeight - 1 ) );
-        ui.position_from_window( w );
-        page_width = std::min( ( TERMX - 4 ) / used_pages, 38 );
+        page_width = std::min( ( tabs.content_width() - 4 ) / used_pages, 38 );
         iContentHeight = TERMY - iHeaderHeight - iDetailHeight - 1;
 
         details_recalc = true;
@@ -2066,8 +2341,8 @@ void set_traits( tab_manager &tabs, avatar &u, pool_type pool )
                     col_tr = COL_TR_NEUT;
                     break;
             }
-            nc_color hi_on = hilite( col_on_act );
-            nc_color hi_off = hilite( c_white );
+            nc_color hi_on = c_yellow;
+            nc_color hi_off = c_yellow;
 
             int &start = iStartPos[iCurrentPage];
             int current = iCurrentLine[iCurrentPage];
@@ -2100,7 +2375,7 @@ void set_traits( tab_manager &tabs, avatar &u, pool_type pool )
                     if( current == i ) {
                         cLine = hi_off;
                         if( u.has_conflicting_trait( cur_trait ) ) {
-                            cLine = hilite( c_dark_gray );
+                            cLine = c_light_gray;
                         } else if( u.has_trait( cur_trait ) ) {
                             cLine = hi_on;
                         }
@@ -2180,10 +2455,12 @@ void set_traits( tab_manager &tabs, avatar &u, pool_type pool )
             .apply( w );
         }
 
-        wnoutrefresh( w );
+        tabs.refresh_page( w );
+        tabs.draw_inspector();
         ui.set_cursor( w_details_pane, point::zero );
         // color is never visible (COL_TR_NEUT), text is already colorized
         details.draw( COL_TR_NEUT );
+        refresh_chargen( w_details_pane );
     } );
 
     do {
@@ -2695,12 +2972,12 @@ void set_profession( tab_manager &tabs, avatar &u, pool_type pool )
     const int iHeaderHeight = 6;
     scrollbar list_sb;
     const auto init_windows = [&]( ui_adaptor & ui ) {
+        tabs.resize( ui );
         iContentHeight = TERMY - iHeaderHeight - 1;
-        w = catacurses::newwin( TERMY, TERMX, point::zero );
-        w_details_pane = catacurses::newwin( iContentHeight, TERMX / 2 - 1, point( TERMX / 2,
+        w = tabs.content_window( TERMY, tabs.content_width(), point::zero );
+        w_details_pane = tabs.content_window( iContentHeight, tabs.content_width() / 2 - 1, point( tabs.content_width() / 2,
                                              iHeaderHeight ) );
         details_recalc =  true;
-        ui.position_from_window( w );
     };
     init_windows( ui );
     ui.on_screen_resize( init_windows );
@@ -2727,8 +3004,8 @@ void set_profession( tab_manager &tabs, avatar &u, pool_type pool )
     ui.on_redraw( [&]( ui_adaptor & ui ) {
         werase( w );
         tabs.draw( w, ctxt );
-        mvwputch( w, point( TERMX / 2, iHeaderHeight - 1 ), BORDER_COLOR, LINE_OXXX );  // '┬'
-        mvwputch( w, point( TERMX / 2, TERMY - 1 ), BORDER_COLOR, LINE_XXOX );  // '┴'
+        mvwputch( w, point( tabs.content_width() / 2, iHeaderHeight - 1 ), BORDER_COLOR, LINE_OXXX );  // '┬'
+        mvwputch( w, point( tabs.content_width() / 2, TERMY - 1 ), BORDER_COLOR, LINE_XXOX );  // '┴'
         draw_filter_and_sorting_indicators( w, ctxt, filterstring, profession_sorter );
 
         const bool cur_id_is_valid = cur_id >= 0 && static_cast<size_t>( cur_id ) < sorted_profs.size();
@@ -2767,7 +3044,7 @@ void set_profession( tab_manager &tabs, avatar &u, pool_type pool )
         //Draw options
         scroll_state.update( iStartPos, cur_id, iContentHeight, profs_length );
         tabs.add_scroll( w, point( 0, iHeaderHeight ),
-                         point( TERMX / 2 - 1, iHeaderHeight + iContentHeight - 1 ),
+                         point( tabs.content_width() / 2 - 1, iHeaderHeight + iContentHeight - 1 ),
                          iStartPos, iContentHeight, profs_length );
         const int end_pos = iStartPos + std::min( { iContentHeight, profs_length, sorted_profs.size() } );
         std::string cur_prof_notes;
@@ -2792,7 +3069,7 @@ void set_profession( tab_manager &tabs, avatar &u, pool_type pool )
                 }
             } else {
                 col = ( cur_id_is_valid &&
-                        sorted_profs[i] == sorted_profs[cur_id] ? hilite( c_light_green ) : COL_SKILL_USED );
+                        sorted_profs[i] == sorted_profs[cur_id] ? c_yellow : COL_SKILL_USED );
                 if( i == cur_id ) {
                     cur_prof_notes = _( "active" );
                 }
@@ -2803,7 +3080,7 @@ void set_profession( tab_manager &tabs, avatar &u, pool_type pool )
                 const point opt_pos( 2, iHeaderHeight + i - iStartPos );
                 mvwprintz( w, opt_pos, col,
                            sorted_profs[i]->gender_appropriate_name( u.male ) );
-                tabs.add_click( w, opt_pos, point( TERMX / 2 - 1, opt_pos.y ),
+                tabs.add_click( w, opt_pos, point( tabs.content_width() / 2 - 1, opt_pos.y ),
                 "CONFIRM", [&, i]() { cur_id = i; details_recalc = true; } );
             }
         }
@@ -2820,9 +3097,16 @@ void set_profession( tab_manager &tabs, avatar &u, pool_type pool )
         .viewport_size( iContentHeight )
         .apply( w );
 
-        wnoutrefresh( w );
+        tabs.refresh_page( w );
+        if( cur_id_is_valid ) {
+            tabs.draw_inspector( sorted_profs[cur_id]->gender_appropriate_name( u.male ),
+                                 sorted_profs[cur_id]->description( u.male ) );
+        } else {
+            tabs.draw_inspector();
+        }
         ui.set_cursor( w_details_pane, point::zero );
         details.draw( c_light_gray );
+        refresh_chargen( w_details_pane );
     } );
 
     do {
@@ -3057,12 +3341,12 @@ void set_hobbies( tab_manager &tabs, avatar &u, pool_type pool )
     scrollbar list_sb;
 
     const auto init_windows = [&]( ui_adaptor & ui ) {
+        tabs.resize( ui );
         iContentHeight = TERMY - iHeaderHeight - 1;
-        w = catacurses::newwin( TERMY, TERMX, point::zero );
-        w_details_pane = catacurses::newwin( iContentHeight, TERMX / 2 - 1, point( TERMX / 2,
+        w = tabs.content_window( TERMY, tabs.content_width(), point::zero );
+        w_details_pane = tabs.content_window( iContentHeight, tabs.content_width() / 2 - 1, point( tabs.content_width() / 2,
                                              iHeaderHeight ) );
         details_recalc = true;
-        ui.position_from_window( w );
     };
     init_windows( ui );
     ui.on_screen_resize( init_windows );
@@ -3089,8 +3373,8 @@ void set_hobbies( tab_manager &tabs, avatar &u, pool_type pool )
     ui.on_redraw( [&]( ui_adaptor & ui ) {
         werase( w );
         tabs.draw( w, ctxt );
-        mvwputch( w, point( TERMX / 2, iHeaderHeight - 1 ), BORDER_COLOR, LINE_OXXX );  // '┬'
-        mvwputch( w, point( TERMX / 2, TERMY - 1 ), BORDER_COLOR, LINE_XXOX );  // '┴'
+        mvwputch( w, point( tabs.content_width() / 2, iHeaderHeight - 1 ), BORDER_COLOR, LINE_OXXX );  // '┬'
+        mvwputch( w, point( tabs.content_width() / 2, TERMY - 1 ), BORDER_COLOR, LINE_XXOX );  // '┴'
         draw_filter_and_sorting_indicators( w, ctxt, filterstring, profession_sorter );
 
         const bool cur_id_is_valid = cur_id >= 0 && static_cast<size_t>( cur_id ) < sorted_hobbies.size();
@@ -3128,7 +3412,7 @@ void set_hobbies( tab_manager &tabs, avatar &u, pool_type pool )
         //Draw options
         scroll_state.update( iStartPos, cur_id, iContentHeight, hobbies_length );
         tabs.add_scroll( w, point( 0, iHeaderHeight ),
-                         point( TERMX / 2 - 1, iHeaderHeight + iContentHeight - 1 ),
+                         point( tabs.content_width() / 2 - 1, iHeaderHeight + iContentHeight - 1 ),
                          iStartPos, iContentHeight, hobbies_length );
         const int end_pos = iStartPos + std::min( { iContentHeight, hobbies_length, sorted_hobbies.size() } );
         std::string cur_hob_notes;
@@ -3136,7 +3420,7 @@ void set_hobbies( tab_manager &tabs, avatar &u, pool_type pool )
             nc_color col;
             if( u.hobbies.count( &sorted_hobbies[i].obj() ) != 0 ) {
                 col = ( cur_id_is_valid &&
-                        sorted_hobbies[i] == sorted_hobbies[cur_id] ? hilite( c_light_green ) : COL_SKILL_USED );
+                        sorted_hobbies[i] == sorted_hobbies[cur_id] ? c_yellow : COL_SKILL_USED );
                 if( i == cur_id ) {
                     cur_hob_notes = _( "active" );
                 }
@@ -3151,7 +3435,7 @@ void set_hobbies( tab_manager &tabs, avatar &u, pool_type pool )
             } else {
                 mvwprintz( w, opt_pos, col,
                            sorted_hobbies[i]->gender_appropriate_name( u.male ) );
-                tabs.add_click( w, opt_pos, point( TERMX / 2 - 1, opt_pos.y ),
+                tabs.add_click( w, opt_pos, point( tabs.content_width() / 2 - 1, opt_pos.y ),
                 "CONFIRM", [&, i]() { cur_id = i; details_recalc = true; } );
             }
         }
@@ -3169,9 +3453,16 @@ void set_hobbies( tab_manager &tabs, avatar &u, pool_type pool )
         .viewport_size( iContentHeight )
         .apply( w );
 
-        wnoutrefresh( w );
+        tabs.refresh_page( w );
+        if( cur_id_is_valid ) {
+            tabs.draw_inspector( sorted_hobbies[cur_id]->gender_appropriate_name( u.male ),
+                                 sorted_hobbies[cur_id]->description( u.male ) );
+        } else {
+            tabs.draw_inspector();
+        }
         ui.set_cursor( w_details_pane, point::zero );
         details.draw( c_light_gray );
+        refresh_chargen( w_details_pane );
     } );
 
     do {
@@ -3416,13 +3707,13 @@ void set_skills( tab_manager &tabs, avatar &u, pool_type pool )
     ctxt.register_action( "QUIT" );
 
     const auto init_windows = [&]( ui_adaptor & ui ) {
+        tabs.resize( ui );
         iContentHeight = TERMY - iHelpHeight - iHeaderHeight - 1;
-        w = catacurses::newwin( TERMY, TERMX, point::zero );
-        w_list = catacurses::newwin( iContentHeight, iSecondColumn - 1, point( 1, iHeaderHeight ) );
-        w_details_pane = catacurses::newwin( iContentHeight, TERMX - iSecondColumn - 1,
+        w = tabs.content_window( TERMY, tabs.content_width(), point::zero );
+        w_list = tabs.content_window( iContentHeight, iSecondColumn - 1, point( 1, iHeaderHeight ) );
+        w_details_pane = tabs.content_window( iContentHeight, tabs.content_width() - iSecondColumn - 1,
                                              point( iSecondColumn, iHeaderHeight ) );
         details_recalc = true;
-        ui.position_from_window( w );
     };
     init_windows( ui );
     ui.on_screen_resize( init_windows );
@@ -3520,15 +3811,15 @@ void set_skills( tab_manager &tabs, avatar &u, pool_type pool )
                 skill_text = colorize( thisSkill->name(), ( i == cur_pos ? COL_SELECT : c_light_gray ) );
             } else {
                 skill_text = colorize( thisSkill->name(),
-                                       ( i == cur_pos ? hilite( COL_SKILL_USED ) : COL_SKILL_USED ) );
+                                       ( i == cur_pos ? c_yellow : COL_SKILL_USED ) );
                 if( prof_skill_level > 0 ) {
                     skill_text.append( colorize( string_format( " ( %d + %d )", prof_skill_level,
                                                  static_cast<int>( u.get_skill_level( thisSkill->ident() ) ) ),
-                                                 ( i == cur_pos ? hilite( COL_SKILL_USED ) : COL_SKILL_USED ) ) );
+                                                 ( i == cur_pos ? c_yellow : COL_SKILL_USED ) ) );
                 } else {
                     skill_text.append( colorize( string_format( " ( %d )",
                                                  static_cast<int>( u.get_skill_level( thisSkill->ident() ) ) ),
-                                                 ( i == cur_pos ? hilite( COL_SKILL_USED ) : COL_SKILL_USED ) ) );
+                                                 ( i == cur_pos ? c_yellow : COL_SKILL_USED ) ) );
                 }
             }
             if( i == cur_pos ) {
@@ -3542,8 +3833,8 @@ void set_skills( tab_manager &tabs, avatar &u, pool_type pool )
                 if( !skill_list[i].is_header ) {
                     const int minus_x = getmaxx( w_list ) - 8;
                     const int plus_x = getmaxx( w_list ) - 4;
-                    mvwprintz( w_list, point( minus_x, y ), c_light_green, "[-]" );
-                    mvwprintz( w_list, point( plus_x, y ), c_light_green, "[+]" );
+                    mvwprintz( w_list, point( minus_x, y ), c_light_green, "[<]" );
+                    mvwprintz( w_list, point( plus_x, y ), c_light_green, "[>]" );
                     const auto select_skill = [&, i]() {
                         cur_pos = i;
                         currentSkill = skill_list[i].skill;
@@ -3578,10 +3869,12 @@ void set_skills( tab_manager &tabs, avatar &u, pool_type pool )
         .viewport_size( iContentHeight )
         .apply( w );
 
-        wnoutrefresh( w );
-        wnoutrefresh( w_list );
+        tabs.refresh_page( w );
+        tabs.draw_inspector();
+        refresh_chargen( w_list );
         ui.set_cursor( w_details_pane, point::zero );
         details.draw( c_light_gray );
+        refresh_chargen( w_details_pane );
     } );
 
     do {
@@ -3794,13 +4087,13 @@ void set_scenario( tab_manager &tabs, avatar &u, pool_type pool )
     const bool screen_reader_mode = get_option<bool>( "SCREEN_READER_MODE" );
 
     const auto init_windows = [&]( ui_adaptor & ui ) {
+        tabs.resize( ui );
         iContentHeight = TERMY - iHeaderHeight - 1;
-        w = catacurses::newwin( TERMY, TERMX, point::zero );
-        const int second_column_w = TERMX / 2 - 1;
+        w = tabs.content_window( TERMY, tabs.content_width(), point::zero );
+        const int second_column_w = tabs.content_width() / 2 - 1;
         point origin = point( second_column_w + 1, iHeaderHeight );
-        w_details_pane = catacurses::newwin( iContentHeight, second_column_w, origin );
+        w_details_pane = tabs.content_window( iContentHeight, second_column_w, origin );
         details_recalc = true;
-        ui.position_from_window( w );
     };
     init_windows( ui );
     ui.on_screen_resize( init_windows );
@@ -3829,8 +4122,8 @@ void set_scenario( tab_manager &tabs, avatar &u, pool_type pool )
     ui.on_redraw( [&]( ui_adaptor & ui ) {
         werase( w );
         tabs.draw( w, ctxt );
-        mvwputch( w, point( TERMX / 2, iHeaderHeight - 1 ), BORDER_COLOR, LINE_OXXX );  // '┬'
-        mvwputch( w, point( TERMX / 2, TERMY - 1 ), BORDER_COLOR, LINE_XXOX );  // '┴'
+        mvwputch( w, point( tabs.content_width() / 2, iHeaderHeight - 1 ), BORDER_COLOR, LINE_OXXX );  // '┬'
+        mvwputch( w, point( tabs.content_width() / 2, TERMY - 1 ), BORDER_COLOR, LINE_XXOX );  // '┴'
         draw_filter_and_sorting_indicators( w, ctxt, filterstring, scenario_sorter );
 
         const bool cur_id_is_valid = cur_id >= 0 && static_cast<size_t>( cur_id ) < sorted_scens.size();
@@ -3869,7 +4162,7 @@ void set_scenario( tab_manager &tabs, avatar &u, pool_type pool )
         //Draw options
         scroll_state.update( iStartPos, cur_id, iContentHeight, scens_length );
         tabs.add_scroll( w, point( 0, iHeaderHeight ),
-                         point( TERMX / 2 - 1, iHeaderHeight + iContentHeight - 1 ),
+                         point( tabs.content_width() / 2 - 1, iHeaderHeight + iContentHeight - 1 ),
                          iStartPos, iContentHeight, scens_length );
         const int end_pos = iStartPos + std::min( { iContentHeight, scens_length, sorted_scens.size() } );
         std::string current_scenario_notes;
@@ -3895,7 +4188,7 @@ void set_scenario( tab_manager &tabs, avatar &u, pool_type pool )
                 }
             } else {
                 col = ( cur_id_is_valid &&
-                        sorted_scens[i] == sorted_scens[cur_id] ? hilite( c_light_green ) : COL_SKILL_USED );
+                        sorted_scens[i] == sorted_scens[cur_id] ? c_yellow : COL_SKILL_USED );
                 if( i == cur_id ) {
                     current_scenario_notes = _( "active" );
                 }
@@ -3906,7 +4199,7 @@ void set_scenario( tab_manager &tabs, avatar &u, pool_type pool )
             } else {
                 mvwprintz( w, opt_pos, col,
                            sorted_scens[i]->gender_appropriate_name( u.male ) );
-                tabs.add_click( w, opt_pos, point( TERMX / 2 - 1, opt_pos.y ),
+                tabs.add_click( w, opt_pos, point( tabs.content_width() / 2 - 1, opt_pos.y ),
                 "CONFIRM", [&, i]() { cur_id = i; details_recalc = true; } );
             }
         }
@@ -3924,9 +4217,16 @@ void set_scenario( tab_manager &tabs, avatar &u, pool_type pool )
         .viewport_size( iContentHeight )
         .apply( w );
 
-        wnoutrefresh( w );
+        tabs.refresh_page( w );
+        if( cur_id_is_valid ) {
+            tabs.draw_inspector( sorted_scens[cur_id]->gender_appropriate_name( u.male ),
+                                 sorted_scens[cur_id]->description( u.male ) );
+        } else {
+            tabs.draw_inspector();
+        }
         ui.set_cursor( w_details_pane, point::zero );
         details.draw( c_light_gray );
+        refresh_chargen( w_details_pane );
     } );
 
     do {
@@ -4066,7 +4366,7 @@ static void draw_name( ui_adaptor &ui, const catacurses::window &w_name,
         mvwprintz( w_name, opt_pos, c_white, you.name );
     }
 
-    wnoutrefresh( w_name );
+    refresh_chargen( w_name );
 }
 
 static void draw_gender( ui_adaptor &ui, const catacurses::window &w_gender,
@@ -4087,7 +4387,7 @@ static void draw_gender( ui_adaptor &ui, const catacurses::window &w_gender,
     }
     mvwprintz( w_gender, female_pos, ( you.male ? c_light_gray : c_pink ),
                _( "Female" ) );
-    wnoutrefresh( w_gender );
+    refresh_chargen( w_gender );
 }
 
 static void draw_outfit( ui_adaptor &ui, const catacurses::window &w_outfit, const bool highlight )
@@ -4107,7 +4407,7 @@ static void draw_outfit( ui_adaptor &ui, const catacurses::window &w_outfit, con
     }
     mvwprintz( w_outfit, female_pos, ( outfit ? c_light_gray : c_pink ),
                _( "Female" ) );
-    wnoutrefresh( w_outfit );
+    refresh_chargen( w_outfit );
 }
 
 static void draw_height( ui_adaptor &ui, const catacurses::window &w_height,
@@ -4120,7 +4420,7 @@ static void draw_height( ui_adaptor &ui, const catacurses::window &w_height,
         ui.set_cursor( w_height, opt_pos );
     }
     mvwprintz( w_height, opt_pos, c_white, you.height_string() );
-    wnoutrefresh( w_height );
+    refresh_chargen( w_height );
 }
 
 static void draw_age( ui_adaptor &ui, const catacurses::window &w_age,
@@ -4133,7 +4433,7 @@ static void draw_age( ui_adaptor &ui, const catacurses::window &w_age,
         ui.set_cursor( w_age, opt_pos );
     }
     mvwprintz( w_age, opt_pos, c_white, you.age_string( get_scenario()->start_of_game() ) );
-    wnoutrefresh( w_age );
+    refresh_chargen( w_age );
 }
 
 static void draw_blood( ui_adaptor &ui, const catacurses::window &w_blood,
@@ -4147,7 +4447,7 @@ static void draw_blood( ui_adaptor &ui, const catacurses::window &w_blood,
     }
     mvwprintz( w_blood, opt_pos, c_white,
                io::enum_to_string( you.my_blood_type ) + ( you.blood_rh_factor ? "+" : "-" ) );
-    wnoutrefresh( w_blood );
+    refresh_chargen( w_blood );
 }
 
 static void draw_location( ui_adaptor &ui, const catacurses::window &w_location,
@@ -4176,7 +4476,7 @@ static void draw_location( ui_adaptor &ui, const catacurses::window &w_location,
                string_format( n_gettext( "%s (%d variant)", "%s (%d variants)",
                                          you.start_location.obj().targets_count() ),
                               you.start_location.obj().name(), you.start_location.obj().targets_count() ) );
-    wnoutrefresh( w_location );
+    refresh_chargen( w_location );
 }
 
 } // namespace char_creation
@@ -4270,68 +4570,67 @@ void set_description( tab_manager &tabs, avatar &you, const bool allow_reroll,
     catacurses::window w_calendar;
     catacurses::window w_save_preset;
     const auto init_windows = [&]( ui_adaptor & ui ) {
-        isWide = TERMX >= 100 && TERMY >= 38;
-        const int ncol_small = ( TERMX / 2 ) - 2;
-        const int begin_sncol = TERMX / 2;
+        tabs.resize( ui );
+        isWide = tabs.content_width() >= 100 && TERMY >= 38;
+        const int ncol_small = ( tabs.content_width() / 2 ) - 2;
+        const int begin_sncol = tabs.content_width() / 2;
         if( isWide ) {
-            w_save_preset = catacurses::newwin( 3, 26, point( TERMX - 28, TERMY - 5 ) );
-            const int column_width = ( TERMX - 8 ) / 3;
+            w_save_preset = tabs.content_window( 3, 26, point( tabs.content_width() - 28, TERMY - 5 ) );
+            const int column_width = ( tabs.content_width() - 8 ) / 3;
             const int middle = column_width + 4;
             const int right = column_width * 2 + 6;
             const int bottom = std::max( 30, TERMY - iHelpHeight - 2 );
             const int extra_height = std::max( 2, ( bottom - 22 ) / 3 );
-            w = catacurses::newwin( TERMY, TERMX, point::zero );
-            w_name = catacurses::newwin( 1, column_width, point( 2, 8 ) );
-            w_gender = catacurses::newwin( 1, column_width, point( 2, 10 ) );
-            w_outfit = catacurses::newwin( 1, column_width, point( 2, 12 ) );
-            w_age = catacurses::newwin( 1, column_width, point( 2, 14 ) );
-            w_height = catacurses::newwin( 1, column_width, point( 2, 16 ) );
-            w_blood = catacurses::newwin( 1, column_width, point( 2, 18 ) );
-            w_traits = catacurses::newwin( extra_height, column_width, point( 2, 22 ) );
-            w_bionics = catacurses::newwin( extra_height, column_width, point( 2, 22 + extra_height ) );
-            w_proficiencies = catacurses::newwin( bottom - 22 - extra_height * 2, column_width,
+            w = tabs.content_window( TERMY, tabs.content_width(), point::zero );
+            w_name = tabs.content_window( 1, column_width, point( 2, 8 ) );
+            w_gender = tabs.content_window( 1, column_width, point( 2, 10 ) );
+            w_outfit = tabs.content_window( 1, column_width, point( 2, 12 ) );
+            w_age = tabs.content_window( 1, column_width, point( 2, 14 ) );
+            w_height = tabs.content_window( 1, column_width, point( 2, 16 ) );
+            w_blood = tabs.content_window( 1, column_width, point( 2, 18 ) );
+            w_traits = tabs.content_window( extra_height, column_width, point( 2, 22 ) );
+            w_bionics = tabs.content_window( extra_height, column_width, point( 2, 22 + extra_height ) );
+            w_proficiencies = tabs.content_window( bottom - 22 - extra_height * 2, column_width,
                                                point( 2, 22 + extra_height * 2 ) );
-            w_scenario = catacurses::newwin( 1, column_width, point( middle, 8 ) );
-            w_profession = catacurses::newwin( 1, column_width, point( middle, 10 ) );
-            w_location = catacurses::newwin( 1, column_width, point( middle, 12 ) );
-            w_calendar = catacurses::newwin( 4, column_width, point( middle, 14 ) );
-            w_vehicle = catacurses::newwin( 1, column_width, point( middle, 19 ) );
-            w_addictions = catacurses::newwin( 2, column_width, point( middle, 21 ) );
-            w_hobbies = catacurses::newwin( bottom - 25, column_width, point( middle, 25 ) );
-            w_stats = catacurses::newwin( 6, column_width, point( right, 8 ) );
+            w_scenario = tabs.content_window( 1, column_width, point( middle, 8 ) );
+            w_profession = tabs.content_window( 1, column_width, point( middle, 10 ) );
+            w_location = tabs.content_window( 1, column_width, point( middle, 12 ) );
+            w_calendar = tabs.content_window( 4, column_width, point( middle, 14 ) );
+            w_vehicle = tabs.content_window( 1, column_width, point( middle, 19 ) );
+            w_addictions = tabs.content_window( 2, column_width, point( middle, 21 ) );
+            w_hobbies = tabs.content_window( bottom - 25, column_width, point( middle, 25 ) );
+            w_stats = tabs.content_window( 6, column_width, point( right, 8 ) );
             // Leave room for a real tileset character preview below the skill summary.
-            const bool show_preview = bottom >= 42;
-            w_skills = catacurses::newwin( show_preview ? 14 : bottom - 15,
+            const bool show_preview = bottom >= 42 && !tabs.has_inspector();
+            w_skills = tabs.content_window( show_preview ? 14 : bottom - 15,
                                           column_width, point( right, 15 ) );
-            w_preview = show_preview ? catacurses::newwin(
+            w_preview = show_preview ? tabs.content_window(
                             std::max( 8, std::min( bottom, TERMY - 8 ) - 29 ),
                             column_width, point( right, 29 ) ) : catacurses::window();
-            ui.position_from_window( w );
         } else {
             w_save_preset = catacurses::window();
-            w = catacurses::newwin( TERMY, TERMX, point::zero );
-            w_name = catacurses::newwin( 1, ncol_small, point( 2, 5 ) );
-            w_gender = catacurses::newwin( 1, ncol_small, point( 2, 6 ) );
-            w_outfit = catacurses::newwin( 1, ncol_small, point( 2, 7 ) );
-            w_height = catacurses::newwin( 1, ncol_small, point( 2, 8 ) );
-            w_age = catacurses::newwin( 1, ncol_small, point( begin_sncol, 6 ) );
-            w_blood = catacurses::newwin( 1, ncol_small, point( begin_sncol, 7 ) );
-            w_location = catacurses::newwin( 1, ncol_small, point( begin_sncol, 8 ) );
-            w_stats = catacurses::newwin( 6, ncol_small, point( 2, 10 ) );
-            w_scenario = catacurses::newwin( 1, ncol_small, point( begin_sncol, 10 ) );
-            w_profession = catacurses::newwin( 1, ncol_small, point( begin_sncol, 11 ) );
-            w_calendar = catacurses::newwin( 4, ncol_small, point( begin_sncol, 13 ) );
-            w_vehicle = catacurses::newwin( 2, ncol_small, point( begin_sncol, 18 ) );
-            w_addictions = catacurses::newwin( 2, ncol_small, point( begin_sncol, 20 ) );
+            w = tabs.content_window( TERMY, tabs.content_width(), point::zero );
+            w_name = tabs.content_window( 1, ncol_small, point( 2, 5 ) );
+            w_gender = tabs.content_window( 1, ncol_small, point( 2, 6 ) );
+            w_outfit = tabs.content_window( 1, ncol_small, point( 2, 7 ) );
+            w_height = tabs.content_window( 1, ncol_small, point( 2, 8 ) );
+            w_age = tabs.content_window( 1, ncol_small, point( begin_sncol, 6 ) );
+            w_blood = tabs.content_window( 1, ncol_small, point( begin_sncol, 7 ) );
+            w_location = tabs.content_window( 1, ncol_small, point( begin_sncol, 8 ) );
+            w_stats = tabs.content_window( 6, ncol_small, point( 2, 10 ) );
+            w_scenario = tabs.content_window( 1, ncol_small, point( begin_sncol, 10 ) );
+            w_profession = tabs.content_window( 1, ncol_small, point( begin_sncol, 11 ) );
+            w_calendar = tabs.content_window( 4, ncol_small, point( begin_sncol, 13 ) );
+            w_vehicle = tabs.content_window( 2, ncol_small, point( begin_sncol, 18 ) );
+            w_addictions = tabs.content_window( 2, ncol_small, point( begin_sncol, 20 ) );
             w_traits = catacurses::window();
             w_bionics = catacurses::window();
             w_proficiencies = catacurses::window();
             w_hobbies = catacurses::window();
             w_skills = catacurses::window();
             w_preview = catacurses::window();
-            ui.position_from_window( w );
         }
-        w_guide = catacurses::newwin( iHelpHeight, isWide ? TERMX - 34 : TERMX - 4,
+        w_guide = tabs.content_window( iHelpHeight, isWide ? tabs.content_width() - 34 : tabs.content_width() - 4,
                                       point( 2, TERMY - iHelpHeight - 1 ) );
     };
     init_windows( ui );
@@ -4412,7 +4711,7 @@ void set_description( tab_manager &tabs, avatar &you, const bool allow_reroll,
         const std::string help_text = isWide ?
                                      _( "点击基本信息或日期直接编辑；点击场景、职业、背景、属性、特性或技能可返回对应页面。\n完成调整后，点击右下角“完成”创建角色。" ) :
                                      assemble_description_help( ctxt, allow_reroll );
-        const int new_iHelpHeight = foldstring( help_text, isWide ? TERMX - 34 : TERMX - 4 ).size();
+        const int new_iHelpHeight = foldstring( help_text, isWide ? tabs.content_width() - 34 : tabs.content_width() - 4 ).size();
         if( new_iHelpHeight != iHelpHeight ) {
             iHelpHeight = new_iHelpHeight;
             init_windows( ui );
@@ -4424,7 +4723,7 @@ void set_description( tab_manager &tabs, avatar &you, const bool allow_reroll,
         // Group identity, starting conditions and abilities in reading order.
         wattron( w, BORDER_COLOR );
         if( isWide ) {
-            const int column_width = ( TERMX - 8 ) / 3;
+            const int column_width = ( tabs.content_width() - 8 ) / 3;
             const int bottom = TERMY - iHelpHeight - 2;
             for( const int x : { column_width + 3, column_width * 2 + 5 } ) {
                 mvwvline( w, point( x, 6 ), LINE_XOXO, bottom - 6 );
@@ -4438,7 +4737,8 @@ void set_description( tab_manager &tabs, avatar &you, const bool allow_reroll,
             mvwaddch( w, point( getmaxx( w ) - 1, 9 ), LINE_XOXX );
         }
         wattroff( w, BORDER_COLOR );
-        wnoutrefresh( w );
+        tabs.refresh_page( w );
+        tabs.draw_inspector();
 
         werase( w_stats );
         std::vector<std::string> vStatNames;
@@ -4458,7 +4758,7 @@ void set_description( tab_manager &tabs, avatar &you, const bool allow_reroll,
         mvwprintz( w_stats, point( pos + 1, 2 ), c_light_gray, "%2d", you.dex_max );
         mvwprintz( w_stats, point( pos + 1, 3 ), c_light_gray, "%2d", you.int_max );
         mvwprintz( w_stats, point( pos + 1, 4 ), c_light_gray, "%2d", you.per_max );
-        wnoutrefresh( w_stats );
+        refresh_chargen( w_stats );
 
         if( isWide ) {
             werase( w_traits );
@@ -4475,7 +4775,7 @@ void set_description( tab_manager &tabs, avatar &you, const bool allow_reroll,
                                     current_trait.trait->get_display_color(), current_trait.name() );
                 }
             }
-            wnoutrefresh( w_traits );
+            refresh_chargen( w_traits );
         }
 
         if( isWide ) {
@@ -4560,7 +4860,7 @@ void set_description( tab_manager &tabs, avatar &you, const bool allow_reroll,
             if( !has_skills ) {
                 mvwprintz( w_skills, point( utf8_width( _( "Skills:" ) ) + 1, 0 ), c_light_red, _( "None!" ) );
             }
-            wnoutrefresh( w_skills );
+            refresh_chargen( w_skills );
         }
 
         if( isWide ) {
@@ -4586,7 +4886,7 @@ void set_description( tab_manager &tabs, avatar &you, const bool allow_reroll,
                     }
                 }
             }
-            wnoutrefresh( w_bionics );
+            refresh_chargen( w_bionics );
         }
 
         // Proficiencies description tab
@@ -4617,7 +4917,7 @@ void set_description( tab_manager &tabs, avatar &you, const bool allow_reroll,
                 }
                 wattroff( w_proficiencies, c_light_gray );
             }
-            wnoutrefresh( w_proficiencies );
+            refresh_chargen( w_proficiencies );
         }
 
         if( w_preview ) {
@@ -4646,17 +4946,13 @@ void set_description( tab_manager &tabs, avatar &you, const bool allow_reroll,
             }
             set_character_creation_preview( &you, w_preview, preview_gear );
 #endif
-            wnoutrefresh( w_preview );
-        } else {
-#if defined(TILES)
-            clear_character_creation_preview();
-#endif
+            refresh_chargen( w_preview );
         }
 
         // Helptext description window
         werase( w_guide );
         fold_and_print( w_guide, point::zero, getmaxx( w_guide ), c_light_gray, help_text );
-        wnoutrefresh( w_guide );
+        refresh_chargen( w_guide );
 
         char_creation::draw_name( ui, w_name, you, current_selector == char_creation::NAME,
                                   no_name_entered );
@@ -4727,7 +5023,7 @@ void set_description( tab_manager &tabs, avatar &you, const bool allow_reroll,
                 wprintz( w_vehicle, c_light_red, _( "None!" ) );
             }
         }
-        wnoutrefresh( w_vehicle );
+        refresh_chargen( w_vehicle );
 
         werase( w_addictions );
         // Profession addictions description tab
@@ -4762,17 +5058,17 @@ void set_description( tab_manager &tabs, avatar &you, const bool allow_reroll,
                 }
             }
         }
-        wnoutrefresh( w_addictions );
+        refresh_chargen( w_addictions );
 
         werase( w_scenario );
         mvwprintz( w_scenario, point::zero, COL_HEADER, _( "Scenario: " ) );
         wprintz( w_scenario, c_light_gray, get_scenario()->gender_appropriate_name( you.male ) );
-        wnoutrefresh( w_scenario );
+        refresh_chargen( w_scenario );
 
         werase( w_profession );
         mvwprintz( w_profession, point::zero, COL_HEADER, _( "Profession: " ) );
         wprintz( w_profession, c_light_gray, you.prof->gender_appropriate_name( you.male ) );
-        wnoutrefresh( w_profession );
+        refresh_chargen( w_profession );
 
         werase( w_calendar );
         mvwprintz( w_calendar, point::zero, COL_HEADER, _( "Start of cataclysm:" ) );
@@ -4782,7 +5078,7 @@ void set_description( tab_manager &tabs, avatar &you, const bool allow_reroll,
         wprintz( w_calendar, COL_HEADER, _( "Start of game:" ) );
         wprintz( w_calendar, c_light_gray, "\n" );
         wprintz( w_calendar, c_light_gray, to_string( get_scenario()->start_of_game() ) );
-        wnoutrefresh( w_calendar );
+        refresh_chargen( w_calendar );
 
         if( isWide ) {
             werase( w_hobbies );
@@ -4805,7 +5101,7 @@ void set_description( tab_manager &tabs, avatar &you, const bool allow_reroll,
                 }
                 wattroff( w_hobbies, c_light_gray );
             }
-            wnoutrefresh( w_hobbies );
+            refresh_chargen( w_hobbies );
         }
         const auto date_click = [&]( int first, const std::string &action ) {
             tabs.add_click( w_calendar, point( 0, first ),
@@ -4823,7 +5119,7 @@ void set_description( tab_manager &tabs, avatar &you, const bool allow_reroll,
                            c_light_green, _( "[编辑]" ) );
                 tabs.add_click( field, point::zero,
                                 point( getmaxx( field ) - 1, getmaxy( field ) - 1 ), action );
-                wnoutrefresh( field );
+                refresh_chargen( field );
             };
             edit_summary( w_scenario, "EDIT_SCENARIO" );
             edit_summary( w_profession, "EDIT_PROFESSION" );
@@ -4843,7 +5139,7 @@ void set_description( tab_manager &tabs, avatar &you, const bool allow_reroll,
             tabs.add_click( w_save_preset, point::zero,
                             point( getmaxx( w_save_preset ) - 1, getmaxy( w_save_preset ) - 1 ),
                             "SAVE_TEMPLATE" );
-            wnoutrefresh( w_save_preset );
+            refresh_chargen( w_save_preset );
         }
     } );
 

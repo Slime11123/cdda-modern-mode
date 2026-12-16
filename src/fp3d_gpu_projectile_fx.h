@@ -2,6 +2,7 @@
 #ifndef CATA_SRC_FP3D_GPU_PROJECTILE_FX_H
 #define CATA_SRC_FP3D_GPU_PROJECTILE_FX_H
 
+#include "fp3d_draw_probe.h"
 #include "fp3d_gpu_target.h"
 #include "fp3d_projectile_fx.h"
 
@@ -69,6 +70,7 @@ class projectile_pipeline
             SDL_PushGPUVertexUniformData( cmd, 0, &projectiles, sizeof( projectiles ) );
             const SDL_GPUTextureSamplerBinding depth{ target.depth(), sampler_ };
             SDL_BindGPUFragmentSamplers( pass, 0, &depth, 1 );
+            fp3d_regression::draw_probe::direct();
             SDL_DrawGPUPrimitives( pass, 6, count, 0, 0 );
             SDL_EndGPURenderPass( pass );
             return true;

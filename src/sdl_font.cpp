@@ -331,6 +331,10 @@ SDL_Texture_Ptr CachedTTFFont::create_glyph( const SDL_Renderer_Ptr &renderer,
     }
     const int wf = utf8_width( ch );
     ch_width = width * wf;
+    // A combining or zero-width character has no destination surface to scale into.
+    if( ch_width <= 0 || height <= 0 || sglyph->w <= 0 || sglyph->h <= 0 ) {
+        return nullptr;
+    }
     // Normalize both solid (indexed) and blended glyphs before scaling.
     SDL_Surface_Ptr converted( SDL_ConvertSurface( sglyph.get(), SDL_PIXELFORMAT_RGBA32 ) );
     if( !converted ) {

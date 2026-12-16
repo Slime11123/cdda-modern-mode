@@ -16,6 +16,7 @@
 #include "character.h"
 #include "coordinates.h"
 #include "creature.h"
+#include "creature_tracker.h"
 #include "damage.h"
 #include "debug.h"
 #include "display.h"
@@ -287,6 +288,18 @@ Character::wear( item_location item_wear, bool interactive )
 
     bool was_weapon;
     item to_wear_copy( to_wear );
+    worn.check_rigid_sidedness( to_wear_copy );
+    worn.one_per_layer_sidedness( to_wear_copy );
+    if( &to_wear != &weapon && is_avatar() && get_creature_tracker().continuous_projection() ) {
+        // A rejected realtime drag must leave the item in its original pocket or tile.
+        const auto allowed = can_wear( to_wear_copy );
+        if( !allowed.success() ) {
+            if( interactive ) {
+                add_msg_if_player( m_info, "%s", allowed.c_str() );
+            }
+            return std::nullopt;
+        }
+    }
     if( &to_wear == &weapon ) {
         weapon = item();
         was_weapon = true;
@@ -298,9 +311,6 @@ Character::wear( item_location item_wear, bool interactive )
         item_wear.remove_item();
         was_weapon = false;
     }
-
-    worn.check_rigid_sidedness( to_wear_copy );
-    worn.one_per_layer_sidedness( to_wear_copy );
 
     auto result = wear_item( to_wear_copy, interactive );
     if( !result ) {
@@ -2379,10 +2389,21 @@ void outfit::pickup_stash( const item &newit, int &remaining_charges, bool ignor
 
 static std::vector<pocket_data_with_parent> get_child_pocket_with_parent(
     const item_pocket *pocket, const item_location &parent, item_location it, const int nested_level,
-    const std::function<bool( const item_pocket * )> &filter = return_true<const item_pocket *> )
+    const std::function<bool( const item_pocket * )> &filter, const Character *live_owner )
 {
     std::vector<pocket_data_with_parent> ret;
     if( pocket != nullptr ) {
+        // Don't traverse a closed outer pocket to fill a bag hidden inside it.
+        if( live_owner ) {
+            if( pocket->sealed() || pocket->is_forbidden() ) {
+                return ret;
+            }
+            // A carried open receptacle is only upright when held directly.
+            if( pocket->will_spill() &&
+                ( nested_level > 0 || !it || !live_owner->is_wielding( *it ) ) ) {
+                return ret;
+            }
+        }
         pocket_data_with_parent pocket_data = { pocket, item_location::nowhere, nested_level };
         const item_location new_parent = item_location( it );
 
@@ -2398,7 +2419,7 @@ static std::vector<pocket_data_with_parent> get_child_pocket_with_parent(
             for( const item_pocket *pocket_nest : contained->get_all_contained_pockets() ) {
                 std::vector<pocket_data_with_parent> child =
                     get_child_pocket_with_parent( pocket_nest, new_parent,
-                                                  poc_loc, nested_level + 1, filter );
+                                                  poc_loc, nested_level + 1, filter, live_owner );
                 ret.insert( ret.end(), child.begin(), child.end() );
             }
         }
@@ -2429,10 +2450,12 @@ std::vector<pocket_data_with_parent> Character::get_all_pocket_with_parent(
         }
     }
 
+    const Character *live_owner = is_avatar() && get_creature_tracker().continuous_projection() ?
+                                  this : nullptr;
     for( item_location &loc : locs ) {
         for( const item_pocket *pocket : loc->get_all_contained_pockets() ) {
             std::vector<pocket_data_with_parent> child =
-                get_child_pocket_with_parent( pocket, item_location::nowhere, loc, 0, filter );
+                get_child_pocket_with_parent( pocket, item_location::nowhere, loc, 0, filter, live_owner );
             ret.insert( ret.end(), child.begin(), child.end() );
         }
     }

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <iterator>
 #include <list>
 #include <memory>
@@ -15,6 +16,7 @@
 #include "character_id.h"
 #include "color.h"
 #include "coordinates.h"
+#include "creature_tracker.h"
 #include "debug.h"
 #include "enums.h"
 #include "flexbuffer_json.h"
@@ -26,6 +28,8 @@
 #include "line.h"
 #include "magic_enchantment.h"
 #include "map.h"
+#include "realtime_regions.h"
+#include "realtime_vehicle.h"
 #include "map_selector.h"
 #include "pimpl.h"
 #include "point.h"
@@ -57,11 +61,21 @@ static int find_index( const T &sel, const item *obj )
 }
 
 template <typename T>
-static item *retrieve_index( const T &sel, int idx )
+static item *retrieve_index( const T &sel, int idx, std::uint64_t saved_id )
 {
     item *obj = nullptr;
-    sel.visit_items( [&idx, &obj]( const item * e, item * ) {
-        if( idx-- == 0 ) {
+    sel.visit_items( [&idx, &obj, saved_id]( const item * e, item * ) {
+        if( saved_id ) {
+            if( e->realtime_item_id != saved_id ) {
+                return VisitResponse::NEXT;
+            }
+            // Never redirect an activity to one of two ambiguous copies.
+            if( obj ) {
+                obj = nullptr;
+                return VisitResponse::ABORT;
+            }
+            obj = const_cast<item *>( e );
+        } else if( idx-- == 0 ) {
             obj = const_cast<item *>( e );
             return VisitResponse::ABORT;
         }
@@ -111,6 +125,17 @@ class item_location::impl
         virtual void on_contents_changed() = 0;
         virtual void serialize( JsonOut &js ) const = 0;
         virtual item *unpack( int ) const = 0;
+        std::uint64_t saved_id = 0;
+
+        void save_identity( JsonOut &js ) const {
+            if( g && get_creature_tracker().continuous_projection() ) {
+                const item *it = target();
+                const auto id = it ? it->realtime_item_id : saved_id;
+                if( id ) {
+                    js.member( "realtime_item_id", id );
+                }
+            }
+        }
 
         item *target() const {
             ensure_unpacked();
@@ -126,8 +151,10 @@ class item_location::impl
         void ensure_unpacked() const {
             if( needs_unpacking ) {
                 if( item *i = unpack( idx ) ) {
-                    what = i->get_safe_reference();
-                } else {
+                    if( !saved_id || i->realtime_item_id == saved_id ) {
+                        what = i->get_safe_reference();
+                    }
+                } else if( !saved_id ) {
                     debugmsg( "item_location lost its target item during a save/load cycle" );
                 }
                 needs_unpacking = false;
@@ -222,13 +249,31 @@ class item_location::impl::item_on_map : public item_location::impl
         void serialize( JsonOut &js ) const override {
             js.start_object();
             js.member( "type", "map" );
+            save_identity( js );
             js.member( "position", pos_abs() );
             js.member( "idx", find_index( cur, target() ) );
             js.end_object();
         }
 
         item *unpack( int idx ) const override {
-            return retrieve_index( cur, idx );
+            map &here = get_map();
+            const auto p = cur.pos_bub( here );
+            if( saved_id && here.inbounds( p ) && here.has_flag( ter_furn_flag::TFLAG_SEALED, p ) &&
+                !here.has_flag( ter_furn_flag::TFLAG_LIQUIDCONT, p ) ) {
+                // Ordinary item scans hide planted seeds. An existing activity can
+                // reacquire its exact saved seed, but may not choose a substitute.
+                item *match = nullptr;
+                for( item &it : here.i_at( p ) ) {
+                    if( it.realtime_item_id == saved_id ) {
+                        if( match ) {
+                            return nullptr;
+                        }
+                        match = &it;
+                    }
+                }
+                return match;
+            }
+            return retrieve_index( cur, idx, saved_id );
         }
 
         type where() const override {
@@ -322,6 +367,11 @@ class item_location::impl::item_on_person : public item_location::impl
         bool ensure_who_unpacked() const {
             if( !who ) {
                 who = g->critter_by_id<Character>( who_id );
+                if( !who && who_id.is_valid() && get_creature_tracker().continuous_projection() ) {
+                    // A restored activity can refer to a connected avatar in
+                    // another region. Its owner is not the local avatar or an NPC.
+                    who = realtime::remote_passenger( who_id );
+                }
                 if( !who ) {
                     // If we failed to find it throw a debug message cause we're probably going to crash soon
                     debugmsg( "Failed to find item_location owner with character_id %d", who_id.get_value() );
@@ -349,6 +399,7 @@ class item_location::impl::item_on_person : public item_location::impl
             }
             js.start_object();
             js.member( "type", "character" );
+            save_identity( js );
             js.member( "character", who_id );
             js.member( "idx", find_index( *who, target() ) );
             js.end_object();
@@ -358,7 +409,7 @@ class item_location::impl::item_on_person : public item_location::impl
             if( !ensure_who_unpacked() ) {
                 return nullptr;
             }
-            return retrieve_index( *who, idx );
+            return retrieve_index( *who, idx, saved_id );
         }
 
         type where() const override {
@@ -483,13 +534,63 @@ class item_location::impl::item_on_person : public item_location::impl
 class item_location::impl::item_on_vehicle : public item_location::impl
 {
     private:
-        vehicle_cursor cur;
+        mutable vehicle_cursor cur;
+        safe_reference<vehicle> chassis;
+        std::uint64_t part_id = 0;
+
+        void bind_part() {
+            if( !g || !get_creature_tracker().continuous_projection() || !cur.veh.realtime_entity_id ||
+                cur.part < 0 || cur.part >= cur.veh.part_count() ) {
+                return;
+            }
+            // Opening a full cargo list creates a cursor per item on the same part.
+            if( cur.veh.part( cur.part ).realtime_part_id ||
+                realtime::ensure_part_identity( cur.veh, cur.part ) ) {
+                chassis = cur.veh.get_safe_reference();
+                part_id = cur.veh.part( cur.part ).realtime_part_id;
+            }
+        }
+
+        bool resolve_part() const {
+            if( !part_id ) {
+                return true;
+            }
+            if( !chassis ) {
+                return false;
+            }
+            const auto matches = [&]( int index ) {
+                const vehicle_part &part = chassis->part( index );
+                return !part.removed && !part.is_fake && part.realtime_part_id == part_id;
+            };
+            if( cur.part >= 0 && cur.part < chassis->part_count() && matches( cur.part ) ) {
+                return true;
+            }
+            for( int i = 0; i < chassis->part_count(); ++i ) {
+                if( matches( i ) ) {
+                    cur.part = i;
+                    return true;
+                }
+            }
+            return false;
+        }
 
     public:
-        item_on_vehicle( const vehicle_cursor &cur, item *which ) : impl( which ), cur( cur ) {}
-        item_on_vehicle( const vehicle_cursor &cur, int idx ) : impl( idx ), cur( cur ) {}
+        item_on_vehicle( const vehicle_cursor &cur, item *which ) : impl( which ), cur( cur ) {
+            bind_part();
+        }
+        item_on_vehicle( const vehicle_cursor &cur, int idx ) : impl( idx ), cur( cur ) {
+            bind_part();
+        }
+
+        bool valid() const override {
+            return resolve_part() && impl::valid();
+        }
 
         void serialize( JsonOut &js ) const override {
+            if( !resolve_part() ) {
+                item_location::nowhere.serialize( js );
+                return;
+            }
             const std::vector<wrapped_vehicle> &vehicles = get_map().get_vehicles();
             const auto same_veh = [this]( const wrapped_vehicle & wv ) {
                 return wv.v == &cur.veh;
@@ -504,8 +605,13 @@ class item_location::impl::item_on_vehicle : public item_location::impl
             }
             js.start_object();
             js.member( "type", "vehicle" );
+            save_identity( js );
             js.member( "position", pos_abs() );
             js.member( "part", cur.part );
+            if( part_id && g && get_creature_tracker().continuous_projection() ) {
+                js.member( "realtime_vehicle_id", cur.veh.realtime_entity_id );
+                js.member( "realtime_part_id", part_id );
+            }
             if( target() != &cur.veh.part( cur.part ).base ) {
                 js.member( "idx", find_index( cur, target() ) );
             }
@@ -513,7 +619,10 @@ class item_location::impl::item_on_vehicle : public item_location::impl
         }
 
         item *unpack( int idx ) const override {
-            return idx >= 0 ? retrieve_index( cur, idx ) : &cur.veh.part( cur.part ).base;
+            if( !resolve_part() ) {
+                return nullptr;
+            }
+            return idx >= 0 ? retrieve_index( cur, idx, saved_id ) : &cur.veh.part( cur.part ).base;
         }
 
         type where() const override {
@@ -521,11 +630,11 @@ class item_location::impl::item_on_vehicle : public item_location::impl
         }
 
         tripoint_bub_ms pos_bub( const map &here ) const override {
-            return cur.veh.bub_part_pos( here, cur.part );
+            return resolve_part() ? cur.veh.bub_part_pos( here, cur.part ) : tripoint_bub_ms::invalid;
         }
 
         tripoint_abs_ms pos_abs() const override {
-            return cur.veh.abs_part_pos( cur.part );
+            return resolve_part() ? cur.veh.abs_part_pos( cur.part ) : tripoint_abs_ms::invalid;
         }
 
         Character *carrier() const override {
@@ -533,7 +642,7 @@ class item_location::impl::item_on_vehicle : public item_location::impl
         }
 
         const vehicle_cursor *veh_cursor() const override {
-            return &cur;
+            return resolve_part() ? &cur : nullptr;
         }
 
         std::string describe( const Character *ch ) const override {
@@ -659,26 +768,32 @@ class item_location::impl::item_in_container : public item_location::impl
         item_in_container( const item_location &container, item *which ) :
             impl( which ), container( container ) {}
 
+        item_in_container( const item_location &container, int idx ) :
+            impl( idx ), container( container ) {}
+
         void serialize( JsonOut &js ) const override {
             js.start_object();
             js.member( "idx", calc_index() );
             js.member( "type", "in_container" );
+            save_identity( js );
             js.member( "parent", container );
             js.end_object();
         }
 
         item *unpack( int idx ) const override {
-            if( idx < 0 || static_cast<size_t>( idx ) >= target()->num_item_stacks() ) {
+            if( !container ) {
                 return nullptr;
             }
-            std::list<const item *> all_items = container->all_items_ptr();
-            auto iter = all_items.begin();
-            std::advance( iter, idx );
-            if( iter != all_items.end() ) {
-                return const_cast<item *>( *iter );
-            } else {
-                return nullptr;
+            const item *match = nullptr;
+            for( const item *child : container->all_items_container_top() ) {
+                if( saved_id ? child->realtime_item_id == saved_id : idx-- == 0 ) {
+                    if( match ) {
+                        return nullptr;
+                    }
+                    match = child;
+                }
             }
+            return const_cast<item *>( match );
         }
 
         Character *carrier() const override {
@@ -865,6 +980,15 @@ void item_location::deserialize( const JsonObject &obj )
 
     std::string type = obj.get_string( "type" );
 
+    std::int64_t identity = 0;
+    if( g && get_creature_tracker().continuous_projection() && obj.has_member( "realtime_item_id" ) ) {
+        if( !obj.read( "realtime_item_id", identity, false ) || identity <= 0 ) {
+            ptr = std::make_shared<impl::nowhere>();
+            return;
+        }
+        ptr = std::make_shared<impl::nowhere>();
+    }
+
     int idx = -1;
     tripoint_bub_ms pos_ = tripoint_bub_ms::invalid;
     tripoint_abs_ms position = tripoint_abs_ms::invalid;
@@ -891,14 +1015,45 @@ void item_location::deserialize( const JsonObject &obj )
         ptr = std::make_shared<impl::item_on_map>( map_cursor( position ), idx );
 
     } else if( type == "vehicle" ) {
-        vehicle *const veh = veh_pointer_or_null( here.veh_at( position ) );
+        vehicle *veh = nullptr;
         int part = obj.get_int( "part" );
+        if( g && get_creature_tracker().continuous_projection() && obj.has_member( "realtime_vehicle_id" ) ) {
+            ptr = std::make_shared<impl::nowhere>();
+            std::uint64_t vehicle_id = 0;
+            std::uint64_t part_id = 0;
+            if( !obj.read( "realtime_vehicle_id", vehicle_id, false ) || !vehicle_id ||
+                !obj.read( "realtime_part_id", part_id, false ) || !part_id ) {
+                return;
+            }
+            veh = here.realtime_vehicle_by_id( vehicle_id );
+            if( !veh ) {
+                return;
+            }
+            part = -1;
+            for( int i = 0; i < veh->part_count(); ++i ) {
+                const vehicle_part &candidate = veh->part( i );
+                if( !candidate.removed && !candidate.is_fake && candidate.realtime_part_id == part_id ) {
+                    if( part != -1 ) {
+                        return;
+                    }
+                    part = i;
+                }
+            }
+        } else {
+            veh = veh_pointer_or_null( here.veh_at( position ) );
+        }
         if( veh && part >= 0 && part < veh->part_count() ) {
             ptr = std::make_shared<impl::item_on_vehicle>( vehicle_cursor( *veh, part ), idx );
         }
     } else if( type == "in_container" ) {
         item_location parent;
         obj.read( "parent", parent );
+        if( identity ) {
+            // Inventory contents may still be loading. Resolve the whole chain lazily.
+            ptr = std::make_shared<impl::item_in_container>( parent, idx );
+            ptr->saved_id = identity;
+            return;
+        }
         if( !parent.ptr->valid() ) {
             if( parent == nowhere ) {
                 debugmsg( "parent location doesn't exist.  Item_location has lost its target over a save/load cycle." );
@@ -918,6 +1073,9 @@ void item_location::deserialize( const JsonObject &obj )
             // probably pointing to the wrong item
             debugmsg( "contents index greater than contents size" );
         }
+    }
+    if( identity ) {
+        ptr->saved_id = identity;
     }
 }
 

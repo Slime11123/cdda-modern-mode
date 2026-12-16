@@ -198,6 +198,65 @@ TEST_CASE( "place_player_can_safely_move_multiple_submaps" )
     get_map().check_submap_active_item_consistency();
 }
 
+TEST_CASE( "map_shift_actualization_preserves_uniform_and_special_edge_submaps",
+           "[map][map_shift]" )
+{
+    clear_map();
+    map &here = get_map();
+    const auto origin = here.get_abs_sub();
+    const on_out_of_scope restore_origin( [&]() {
+        if( here.get_abs_sub() != origin ) {
+            here.shift( point_rel_sm::west );
+        }
+    } );
+
+    const tripoint_bub_ms inert( 1, 3 * SEEY + 2, 0 );
+    const tripoint_bub_ms emitted( 1, 4 * SEEY + 2, 0 );
+    const tripoint_bub_ms populated( 1, 5 * SEEY + 2, 0 );
+    const auto prepare_uniform = [&]( const tripoint_bub_ms &position, const ter_id id ) {
+        submap *block = here.maptile_at( position ).wrapped_submap();
+        REQUIRE( block );
+        *block = submap{};
+        block->set_all_ter( id, true );
+        block->last_touched = calendar::turn - 1_turns;
+        REQUIRE( block->is_uniform() );
+        return block;
+    };
+    static const ter_id inert_id( "t_pavement" );
+    static const ter_id emitted_id( "t_strconc_floor_glimmer" );
+    static const furn_id emitter( "f_swamp_gas" );
+    static const trap_id trap( "tr_beartrap" );
+    static const field_type_id field( "fd_blood" );
+    REQUIRE_FALSE( emitted_id->emissions.empty() );
+    REQUIRE_FALSE( emitter->emissions.empty() );
+    submap *const inert_block = prepare_uniform( inert, inert_id );
+    submap *const emitted_block = prepare_uniform( emitted, emitted_id );
+    here.furn_set( populated, emitter );
+    here.trap_set( populated, trap );
+    here.add_field( populated, field, 1 );
+    REQUIRE_FALSE( here.maptile_at( populated ).wrapped_submap()->is_uniform() );
+
+    here.shift( point_rel_sm::east );
+    REQUIRE( here.get_abs_sub() == origin + point_rel_sm::east );
+    here.shift( point_rel_sm::west );
+    REQUIRE( here.get_abs_sub() == origin );
+
+    CHECK( inert_block->is_uniform() );
+    CHECK( inert_block->last_touched == calendar::turn );
+    CHECK( here.ter( inert ) == inert_id );
+    CHECK( emitted_block->last_touched == calendar::turn );
+    const auto &terrain_emitters = here.get_ter_field_locations();
+    CHECK( std::find( terrain_emitters.begin(), terrain_emitters.end(), emitted ) !=
+           terrain_emitters.end() );
+    const auto &furniture_emitters = here.get_furn_field_locations();
+    CHECK( std::find( furniture_emitters.begin(), furniture_emitters.end(), populated ) !=
+           furniture_emitters.end() );
+    const auto &traps = here.trap_locations( trap );
+    CHECK( std::find( traps.begin(), traps.end(), populated ) != traps.end() );
+    CHECK( here.field_at( populated ).find_field( field ) != nullptr );
+    clear_map();
+}
+
 TEST_CASE( "active_items_skip_unloaded_submaps_without_stalling", "[active_item][map][cco]" )
 {
     map unloaded;

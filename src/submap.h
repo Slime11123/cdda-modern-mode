@@ -119,13 +119,27 @@ class submap
             return m->frn[p.x()][p.y()];
         }
 
+        // The revision belongs to the square, not to the stack stored on it.
+        // Only live interactions opt into tracking, including on shared submaps.
+        std::uint64_t watch_storage( const point_sm_ms &p ) const;
+
         void set_furn( const point_sm_ms &p, furn_id furn ) {
             ensure_nonuniform();
+            if( storage_revisions && m->frn[p.x()][p.y()] != furn ) {
+                invalidate_storage( p );
+            }
             m->frn[p.x()][p.y()] = furn;
         }
 
         void set_all_furn( const furn_id &furn ) {
             ensure_nonuniform();
+            if( storage_revisions ) {
+                for( auto &entry : *storage_revisions ) {
+                    if( get_furn( entry.first ) != furn ) {
+                        ++entry.second;
+                    }
+                }
+            }
             std::uninitialized_fill_n( &m->frn[0][0], elements, furn );
         }
         int get_map_damage( const point_sm_ms &p ) const {
@@ -149,11 +163,22 @@ class submap
 
         void set_ter( const point_sm_ms &p, ter_id terr ) {
             ensure_nonuniform();
+            if( storage_revisions && m->ter[p.x()][p.y()] != terr ) {
+                invalidate_storage( p );
+            }
             m->ter[p.x()][p.y()] = terr;
         }
 
         void set_all_ter( const ter_id &terr, bool uniform_ok = false ) {
-            if( !uniform_ok ) {
+            if( storage_revisions ) {
+                for( auto &entry : *storage_revisions ) {
+                    if( get_ter( entry.first ) != terr ) {
+                        ++entry.second;
+                    }
+                }
+            }
+            // Uniform submaps may be regenerated instead of being saved.
+            if( !uniform_ok || ( storage_revisions && is_uniform() && uniform_ter != terr ) ) {
                 ensure_nonuniform();
             }
             if( is_uniform() ) {
@@ -325,6 +350,10 @@ class submap
         };
 
     private:
+        using storage_revision_map = std::map<point_sm_ms, std::uint64_t>;
+        mutable std::unique_ptr<storage_revision_map> storage_revisions;
+        void invalidate_storage( const point_sm_ms &p );
+        void invalidate_all_storage();
         std::map<point_sm_ms, tile_data> ephemeral_data;
         std::map<point_sm_ms, computer> computers;
         std::unique_ptr<maptile_soa> m;

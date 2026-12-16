@@ -11,6 +11,7 @@
 #include "cuboid_rectangle.h"
 #include "input.h"
 #include "input_context.h"
+#include "realtime_modal_input.h"
 #include "input_enums.h"
 #include "output.h"
 #include "rng.h"
@@ -283,7 +284,7 @@ void robot_finds_kitten::process_input()
         case ui_state::end_animation:
             if( end_animation_frame + 1 == num_end_animation_frames ) {
                 const std::string action = ctxt.handle_input();
-                if( action != "HELP_KEYBINDINGS" ) {
+                if( action != "HELP_KEYBINDINGS" && !( realtime::live_menu_active() && action == "TIMEOUT" ) ) {
                     current_ui_state = ui_state::exit;
                 }
             } else {
@@ -296,6 +297,14 @@ void robot_finds_kitten::process_input()
                                                      // Pump events every 100 ms
                                                      std::chrono::nanoseconds( 100000000 ) );
                     if( sleep_for > std::chrono::nanoseconds( 0 ) ) {
+                        if( realtime::live_menu_active() ) {
+                            const auto wait = std::chrono::ceil<std::chrono::milliseconds>( sleep_for );
+                            if( ctxt.handle_input( static_cast<int>( wait.count() ) ) == "QUIT" ) {
+                                current_ui_state = ui_state::exit;
+                                return;
+                            }
+                            continue;
+                        }
                         std::this_thread::sleep_for( sleep_for );
                         inp_mngr.pump_events();
                     } else {

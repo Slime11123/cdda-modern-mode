@@ -16,6 +16,7 @@
 #include "item_group.h"
 #include "mutation.h"
 #include "npc.h"
+#include "npc_customer.h"
 #include "rng.h"
 #include "shop_cons_rate.h"
 #include "skill.h"
@@ -194,7 +195,7 @@ static distribution load_distribution( const JsonObject &jo, std::string_view na
 
 bool shopkeeper_item_group::can_sell( npc const &guy ) const
 {
-    const_dialogue temp( get_const_talker_for( get_avatar() ), get_const_talker_for( guy ) );
+    const_dialogue temp( get_const_talker_for( scoped_npc_customer::get() ), get_const_talker_for( guy ) );
     faction *const fac = guy.get_faction();
 
     return ( fac == nullptr || trust <= guy.get_faction()->trusts_u ) &&

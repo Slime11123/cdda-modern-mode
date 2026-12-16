@@ -66,40 +66,37 @@ void vehicle_wheel( Sink &sink, float x, float z, bool damaged, bool narrow,
     constexpr float pi = 3.14159265358979323846f;
     constexpr int sides = 16;
     sink.textured( false );
-    sink.color( damaged ? .23f : .085f, damaged ? .19f : .095f, .09f );
-    sink.begin( primitive::quad_strip );
-    for( int i = 0; i <= sides; ++i ) {
-        const float a = 2 * pi * i / sides;
-        sink.normal( std::cos( a ), std::sin( a ), 0 );
-        sink.point( x + radius * std::cos( a ), y + radius * std::sin( a ), z - half_thickness );
-        sink.point( x + radius * std::cos( a ), y + radius * std::sin( a ), z + half_thickness );
-    }
-    sink.end();
-    if( detailed && !damaged ) {
-        // Raised, low-profile tread blocks use the same polygonal radius
-        // as the tire. The groove between them remains rubber, not a hole.
-        sink.color( .115f, .125f, .125f );
-        sink.begin( primitive::quads );
-        for( int i = 0; i < sides; ++i ) {
-            const float a = 2.f * pi * ( i + .15f ) / sides;
-            const float b = 2.f * pi * ( i + .85f ) / sides;
-            const float r = radius * 1.009f;
-            for( float band : { -.52f, .52f } ) {
-                const float lo = z + half_thickness * ( band - .38f );
-                const float hi = z + half_thickness * ( band + .38f );
-                sink.normal( std::cos( a ), std::sin( a ), 0 );
-                sink.point( x + r * std::cos( a ), y + r * std::sin( a ), lo );
-                sink.point( x + r * std::cos( a ), y + r * std::sin( a ), hi );
-                sink.normal( std::cos( b ), std::sin( b ), 0 );
-                sink.point( x + r * std::cos( b ), y + r * std::sin( b ), hi );
-                sink.point( x + r * std::cos( b ), y + r * std::sin( b ), lo );
-            }
+    const auto rubber_strip = [&]( float lo, float hi, bool patterned ) {
+        sink.begin( primitive::quad_strip );
+        for( int i = 0; i <= sides; ++i ) {
+            const float a = 2 * pi * i / sides;
+            const float rubber = patterned ? ( i % 2 == 0 ? .093f : .080f ) : .086f;
+            sink.color( damaged ? .23f : rubber, damaged ? .19f : rubber + .003f,
+                        damaged ? .09f : rubber + .004f );
+            sink.normal( std::cos( a ), std::sin( a ), 0 );
+            sink.point( x + radius * std::cos( a ), y + radius * std::sin( a ),
+                        z + lo * half_thickness );
+            sink.point( x + radius * std::cos( a ), y + radius * std::sin( a ),
+                        z + hi * half_thickness );
         }
         sink.end();
+    };
+    if( detailed && !damaged ) {
+        // The tread and shoulders partition the same cylinder. Never overlay
+        // unsupported patches at a larger radius: they float above each facet.
+        rubber_strip( -1.f, -.69f, false );
+        rubber_strip( -.69f, .69f, true );
+        rubber_strip( .69f, 1.f, false );
+    } else {
+        rubber_strip( -1.f, 1.f, false );
     }
     for( float side : { z - half_thickness, z + half_thickness } ) {
         sink.textured( false );
-        sink.color( .14f, .15f, .15f );
+        if( detailed && !damaged ) {
+            sink.color( .100f, .103f, .105f );
+        } else {
+            sink.color( .14f, .15f, .15f );
+        }
         sink.begin( primitive::triangle_fan );
         sink.normal( 0, 0, side < z ? -1 : 1 );
         sink.point( x, y, side );

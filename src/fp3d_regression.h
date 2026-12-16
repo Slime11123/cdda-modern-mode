@@ -3,10 +3,15 @@
 #define CATA_SRC_FP3D_REGRESSION_H
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 struct SDL_Renderer;
 struct SDL_GPUDevice;
 struct SDL_GPUFence;
 struct SDL_GPUTransferBuffer;
+namespace realtime
+{
+struct frame_update;
+}
 namespace fp3d_snapshot
 {
 struct scene_snapshot;
@@ -33,6 +38,10 @@ bool vehicle_fixture_ready();
 void action_started();
 // After native world/body/weather updates, before the next action redraw.
 void native_turn_finished();
+void realtime_world_ready();
+bool sampling_realtime_frames();
+void realtime_frame_finished( const realtime::frame_update &update, std::size_t active_monsters,
+                              std::uint64_t tick, bool live_menu );
 // Opt-in QA sampling of actual presents and native snapshot costs.
 void presented( SDL_Renderer *renderer );
 void iris_loading_progress_drawn( SDL_Renderer *renderer, std::size_t completed, std::size_t total );
@@ -57,6 +66,8 @@ void prepare_costs( double total_ms, double player_layer_ms, double extra_layers
                     double visibility_ms, int extra_layer_calls );
 // One published snapshot generation, and the per-generation materials pass.
 void publish_called();
+void observe_scene_changes( const fp3d_snapshot::scene_snapshot &scene, unsigned atlas,
+                            std::uint64_t lighting_revision );
 void material_prepare( double milliseconds );
 // One scene::draw() pass: its CPU time and the incremental work it had to do.
 void scene_draw( double cpu_ms, int indexed_cells, int chunks, int rebuilt, int landscape_chunks,
@@ -88,27 +99,31 @@ struct gpu_buffer_frame {
     unsigned compute_upload_bytes = 0;
     bool compute_input_reused = false;
     bool compute_dispatch_reused = false;
+    unsigned light_compute_groups = 0;
+    unsigned light_compute_upload_bytes = 0;
+    unsigned light_vertex_upload_bytes = 0;
+    bool light_dispatch_reused = false;
     unsigned occlusion_candidates = 0;
     unsigned resident_page_upload_bytes = 0;
     unsigned resident_instance_merged_gap_bytes = 0;
     unsigned resident_packed_instances = 0;
+    unsigned camera_visible_chunks = 0;
+    unsigned camera_occluded_chunks = 0;
+    unsigned model_cache_hits = 0;
+    unsigned model_cache_misses = 0;
+    unsigned static_draw_hits = 0;
+    unsigned static_draw_builds = 0;
+    double mesh_stage_cpu_ms = 0;
+    double copy_record_cpu_ms = 0;
+    unsigned direct_draw_calls = 0;
+    unsigned indirect_draw_calls = 0;
+    std::uint64_t recorded_indirect_commands = 0;
 };
+class draw_probe;
 bool sampling_gpu_buffers();
 void sample_gpu_buffers( const gpu_buffer_frame &frame );
-// Default-off timestamp queries. Results are polled on later frames, never waited on.
-class gpu_probe
-{
-    public:
-        explicit gpu_probe( const char *name );
-        ~gpu_probe();
-        gpu_probe( const gpu_probe & ) = delete;
-        gpu_probe &operator=( const gpu_probe & ) = delete;
-        void finish();
-    private:
-        int slot = -1;
-};
-void gpu_collect();
-// Call before destroying the current compositor GL context.
-void gpu_release();
+void sample_model_upload( unsigned bytes, unsigned budget, double cpu_ms );
+struct gpu_time_batch;
+void sample_world_submission( draw_probe &draws, std::shared_ptr<gpu_time_batch> batch );
 }
 #endif

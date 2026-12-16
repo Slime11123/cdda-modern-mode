@@ -482,8 +482,38 @@ TEST_CASE( "Local PMX avatars render from head to feet on D3D12", "[.][mmd_uprig
     CHECK( exercised > 0 );
 }
 
+TEST_CASE( "Reload animation follows activity progress and stops on cancellation",
+           "[fp3d][vrm_reload_clock]" )
+{
+    using namespace fp3d_player_model;
+    for( auto clip : { activity_action::reload, activity_action::long_reload, activity_action::bow_ready,
+                       activity_action::crossbow_reload } ) {
+        activity_playback playback;
+        activity_durations durations{};
+        durations[static_cast<unsigned>( clip )] = 2.5f;
+        activity_input input;
+        input.reload_clip = clip;
+        input.reload_progress = .2f;
+        auto sample = playback.update( 0, input, durations, false )[5];
+        CHECK( sample.action == clip );
+        CHECK( sample.time == Approx( .5f ) );
+        CHECK( sample.weight == Approx( 1.f ) );
+        CHECK( playback.update( 5000, input, durations, false )[5].time == Approx( .5f ) );
+        input.reload_progress = .8f;
+        CHECK( playback.update( 5010, input, durations, false )[5].time == Approx( 2.f ) );
+        input.reload_progress.reset();
+        CHECK( playback.update( 5020, input, durations, false )[5].weight == 0.f );
+        input.reload_progress = .15f;
+        CHECK( playback.update( 5030, input, durations, false )[5].time == Approx( .375f ) );
+        input.reload_progress = 1.f;
+        CHECK( playback.update( 5040, input, durations, false )[5].weight == 0.f );
+        input.reload_progress.reset();
+        CHECK( playback.update( 5050, input, durations, false )[5].weight == 0.f );
+    }
+}
+
 TEST_CASE( "Real VRM gameplay deforms Iris vertices with the configured animation bundle",
-           "[.][vrm_runtime_walk][vrm_runtime_punch][vrm_runtime_melee_variants]" )
+           "[.][vrm_runtime_walk][vrm_runtime_punch][vrm_runtime_melee_variants][vrm_runtime_props]" )
 {
     using namespace fp3d_player_model;
     const char *fixture = std::getenv( "CDDA_VRM_TEST_MODEL" );
@@ -643,6 +673,164 @@ TEST_CASE( "Real VRM gameplay deforms Iris vertices with the configured animatio
             CHECK( changed_vertices( other, after ) > 100 );
         }
         weapon_poses.push_back( std::move( after ) );
+    }
+    for( const char *item : { "glock_19", "ak47", "compbow", "scar_h" } ) {
+        CAPTURE( item );
+        player.select_held_item( item );
+        player.reset_playback();
+        locomotion_input motion;
+        fp3d_geometry::mesh last;
+        std::size_t idle_count = 0;
+        std::size_t hidden_count = 0;
+        const bool detachable = std::string_view( item ) != "compbow";
+        for( int phase = 0; phase < 10; ++phase ) {
+            CAPTURE( phase );
+            if( phase == 1 ) {
+                motion.activities.upper_body = activity_action::aim;
+            } else if( phase == 2 ) {
+                motion.activities.one_shot = activity_event{ activity_action::fire, ++sequence };
+            } else if( phase == 3 ) {
+                motion.activities.one_shot.reset();
+                motion.activities.magazine = detachable ? magazine_change::swap : magazine_change::none;
+                motion.activities.reload_progress = .45f;
+            } else if( phase == 4 || phase == 9 ) {
+                motion.activities.reload_progress.reset();
+                motion.activities.magazine = magazine_change::none;
+            } else if( phase >= 5 ) {
+                motion.activities.magazine = !detachable || phase == 8 ? magazine_change::none :
+                                             phase == 7 ? magazine_change::insert : magazine_change::swap;
+                motion.activities.reload_progress = phase == 5 ? .32f : phase == 6 ? .67f :
+                                                    phase == 7 ? .2f : .45f;
+            }
+            for( int i = 0; i < ( phase < 5 ? 6 : 2 ); ++i ) {
+                SDL_Delay( 40 );
+                REQUIRE( player.update( id, motion, face, {}, {}, display ) );
+            }
+            fp3d_geometry::mesh prop;
+            player.append_held_mesh( prop );
+            REQUIRE_FALSE( prop.vertices.empty() );
+            REQUIRE_FALSE( prop.indices.empty() );
+            if( phase == 0 ) {
+                idle_count = prop.indices.size();
+            }
+            if( detachable && phase == 3 ) {
+                hidden_count = prop.indices.size();
+                CHECK( hidden_count < idle_count );
+            } else if( detachable && phase == 7 ) {
+                CHECK( prop.indices.size() == hidden_count );
+            } else if( detachable && ( phase == 5 || phase == 6 ) ) {
+                CHECK( prop.indices.size() >= idle_count );
+            } else {
+                CHECK( prop.indices.size() == idle_count );
+            }
+            CHECK( *std::max_element( prop.indices.begin(), prop.indices.end() ) < prop.vertices.size() );
+            CHECK( std::all_of( prop.vertices.begin(), prop.vertices.end(), []( const auto &v ) {
+                return std::all_of( v.position.begin(), v.position.end(), []( float x ) {
+                    return std::isfinite( x ) && std::abs( x ) < 5.f;
+                } );
+            } ) );
+            if( phase > 0 && phase < 5 ) {
+                CHECK( last.vertices.front().position != prop.vertices.front().position );
+            }
+            const bool two_handed = std::string_view( item ) == "scar_h" || std::string_view( item ) == "ak47";
+            if( two_handed && ( phase <= 2 || phase == 4 ) ) {
+                const auto left = player.hand_attachment( avatar_hand::left );
+                const auto right = player.hand_attachment( avatar_hand::right );
+                REQUIRE( left );
+                REQUIRE( right );
+                const float vertical = ( *left )[13] - ( *right )[13];
+                const float forward = ( *right )[14] - ( *left )[14];
+                CAPTURE( vertical, forward );
+                CHECK( ( *right )[12] > .08f );
+                CHECK( forward > .12f );
+                if( std::string_view( item ) == "scar_h" && ( phase == 1 || phase == 4 ) ) {
+                    CHECK( std::abs( vertical - .054f ) < .025f );
+                    CHECK( std::abs( forward - .228f ) < .045f );
+                }
+            }
+            if( std::getenv( "CDDA_VRM_TEST_DUMP_PROPS" ) ) {
+                const auto body = capture_pose();
+                const auto file = std::string( "pose-" ) + item + "-" + std::to_string( phase );
+                std::ofstream dump( file + ".bin", std::ios::binary );
+                for( std::size_t i = 0; i + 2 < body.size(); i += 12 ) {
+                    dump.write( reinterpret_cast<const char *>( &body[i] ), 3 * sizeof( float ) );
+                }
+                std::ofstream geometry( file + ".mesh", std::ios::binary );
+                for( const auto &v : prop.vertices ) {
+                    geometry.write( reinterpret_cast<const char *>( v.position.data() ), 3 * sizeof( float ) );
+                }
+                for( auto hand : { avatar_hand::left, avatar_hand::right } ) {
+                    const auto attachment = player.hand_attachment( hand );
+                    REQUIRE( attachment );
+                    geometry.write( reinterpret_cast<const char *>( attachment->data() ), 16 * sizeof( float ) );
+                }
+            }
+            last = std::move( prop );
+        }
+    }
+    for( const char *item : { "crossbow", "hand_crossbow", "rep_crossbow", "bullet_crossbow",
+                              "compcrossbow", "compositecrossbow", "huge_crossbow" } ) {
+        CAPTURE( item );
+        player.select_held_item( item );
+        player.reset_playback();
+        locomotion_input loading;
+        const auto wrist_height = [&]( float progress ) {
+            loading.activities.reload_progress = progress;
+            REQUIRE( player.update( id, loading, face, {}, {}, display ) );
+            const auto wrist = player.hand_attachment( avatar_hand::left );
+            REQUIRE( wrist );
+            return ( *wrist )[13];
+        };
+        // The original upper-body track has a distinct high reach at sample 42.
+        const float low = wrist_height( .25f );
+        const float high = wrist_height( .65f );
+        CAPTURE( low, high );
+        CHECK( high > low + .18f );
+        CHECK( wrist_height( .94f ) < high - .12f );
+    }
+    for( const char *item : { "scar_h", "glock_19" } ) {
+        CAPTURE( item );
+        player.select_held_item( item );
+        player.reset_playback();
+        locomotion_input aiming;
+        aiming.activities.upper_body = activity_action::aim;
+        for( int i = 0; i < 6; ++i ) {
+            SDL_Delay( 40 );
+            REQUIRE( player.update( id, aiming, face, {}, {}, display ) );
+        }
+        fp3d_geometry::mesh level;
+        player.append_held_mesh( level );
+        REQUIRE_FALSE( level.vertices.empty() );
+        const auto ends = std::minmax_element( level.vertices.begin(), level.vertices.end(),
+        []( const auto &a, const auto &b ) {
+            return a.position[2] < b.position[2];
+        } );
+        const auto front = ends.first - level.vertices.begin();
+        const auto back = ends.second - level.vertices.begin();
+        const float span = ends.second->position[2] - ends.first->position[2];
+        const float rise = ends.first->position[1] - ends.second->position[1];
+        REQUIRE( span > .1f );
+        for( const float pitch : { 25.f, -20.f, 3.f, 0.f } ) {
+            CAPTURE( pitch );
+            placement_frame camera;
+            camera.view_pitch = pitch;
+            camera.heading = 32.f;
+            REQUIRE( player.update( id, aiming, face, {}, camera, display ) );
+            fp3d_geometry::mesh tilted;
+            player.append_held_mesh( tilted );
+            REQUIRE( tilted.vertices.size() == level.vertices.size() );
+            const float angle = pitch * .01745329252f;
+            const float dy = tilted.vertices[front].position[1] - tilted.vertices[back].position[1];
+            CHECK( dy == Approx( rise * std::cos( angle ) - span * std::sin( angle ) ).margin( .002f ) );
+        }
+    }
+    for( const char *item : { "unmapped_prop", "" } ) {
+        player.select_held_item( "compbow" );
+        player.select_held_item( item );
+        fp3d_geometry::mesh prop;
+        player.append_held_mesh( prop );
+        CHECK( prop.vertices.empty() );
+        CHECK( prop.indices.empty() );
     }
 }
 

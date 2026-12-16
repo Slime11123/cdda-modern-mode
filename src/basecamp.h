@@ -71,6 +71,8 @@ class window;
 namespace base_camps
 {
 
+bool workers_ready_to_return( const comp_list &workers, bool joint_upgrade );
+
 enum tab_mode : int {
     TAB_MAIN,
     TAB_N,
@@ -228,7 +230,8 @@ class basecamp
         /// Returns the name of the building the current building @ref dir upgrades into,
         /// "null" if there isn't one
         std::string next_upgrade( const point_rel_omt &dir, int offset = 1 ) const;
-        std::vector<basecamp_upgrade> available_upgrades( const point_rel_omt &dir );
+        std::vector<basecamp_upgrade> available_upgrades( const point_rel_omt &dir,
+                const inventory *stock = nullptr );
 
         // camp utility functions
         int recruit_evaluation() const;
@@ -258,11 +261,49 @@ class basecamp
                            bool is_player_meal = false );
         /// Helper, forwards to above
         void feed_workers( Character &worker, nutrients food, bool is_player_meal = false );
+        // Real-time assignments record the ration paid at departure independently of ETA changes.
+        int realtime_camp_food_due( const npc &worker, time_duration elapsed ) const;
+        int serve_realtime_meal( Character &worker, int kcal, bool is_player_meal = false );
         void player_eats_meal();
         item make_fake_food( const nutrients &to_use ) const;
         /// Takes all the food from the camp_food zone and increases the faction
         /// food_supply
         bool distribute_food( bool player_command = true );
+        struct stock_item {
+            item_location source;
+            tripoint_abs_ms position;
+            itype_id type;
+            int count;
+            bool operator==( const stock_item &rhs ) const {
+                return source == rhs.source && position == rhs.position && type == rhs.type && count == rhs.count;
+            }
+        };
+        using stock_batch = std::vector<stock_item>;
+        stock_batch food_for_distribution( Character &who, bool vitamins );
+        bool distribute_batch( Character &who, bool vitamins, const stock_batch &offered );
+        int available_calories() const;
+        struct board_project {
+            mission_id job;
+            std::vector<int> crew;
+            stock_batch materials;
+            stock_batch charges;
+            std::string label;
+            int kcal = 0;
+            time_duration work = 0_turns;
+            time_point due = calendar::before_time_starts;
+            bool returning = false;
+            bool ready = false;
+        };
+        struct project_stock {
+            stock_batch stock;
+            inventory crafting;
+            std::map<itype_id, itype_id> facilities;
+            bool reserve( const recipe &making, const requirement_data &requirements,
+                          board_project &project ) const;
+        };
+        project_stock project_supplies( Character &who );
+        std::vector<board_project> board_projects( Character &who, const comp_list &available );
+        bool apply_project( Character &who, const comp_list &available, const board_project &offer );
         std::string name_display_of( const mission_id &miss_id );
         void handle_hide_mission( const point_rel_omt &dir );
         void handle_reveal_mission( const point_rel_omt &dir );
@@ -427,7 +468,8 @@ class basecamp
         /// called with a companion @ref comp who is not the camp manager, finishes updating their
         /// skills, consuming food, and returning them to the base.
         void finish_return( npc &comp, bool fixed_time, const std::string &return_msg,
-                            const std::string &skill, int difficulty, bool cancel = false );
+                            const std::string &skill, int difficulty, bool cancel = false,
+                            bool from_board = false );
         /// a wrapper function for @ref companion_choose_return and @ref finish_return
         npc_ptr mission_return( const mission_id &miss_id, time_duration min_duration,
                                 bool fixed_time, const std::string &return_msg,
@@ -439,7 +481,7 @@ class basecamp
 
         /// Called to close upgrade missions, @ref miss is the name of the mission id
         /// and @ref dir is the direction of the location to be upgraded
-        bool upgrade_return( const mission_id &miss_id );
+        bool upgrade_return( const mission_id &miss_id, bool from_board = false );
 
         /// Choose which expansion slot to check for field conversion
         bool survey_field_return( const mission_id &miss_id );
@@ -497,6 +539,7 @@ class basecamp
         faction *fac() const;
         // lazy re-evaluation of available camp resources
         void reset_camp_resources( map &here );
+        stock_batch board_stock( Character &who, bool food, bool vitamins );
         void add_resource( const itype_id &camp_resource );
         // Translated name w/ parse_tags evaluated
         std::string name;

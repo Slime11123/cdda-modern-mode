@@ -88,7 +88,7 @@ TEST_CASE( "fp3d_map_obeys_native_knowledge_notes_and_route_without_simulation",
     } );
     REQUIRE( unknown != view.cells.end() );
     CHECK_FALSE( unknown->known );
-    CHECK( unknown->name == "未探索" );
+    CHECK( unknown->name == fp3d_ui::text( "Unexplored", "未探索" ) );
     CHECK( unknown->symbol.empty() );
     CHECK( unknown->note == "玩家手写的未知地区标记" );
     CHECK( unknown->route );

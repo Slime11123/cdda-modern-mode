@@ -4,6 +4,7 @@
 
 #include <climits>
 #include <cstddef>
+#include <cstdint>
 #include <map>
 #include <optional>
 #include <set>
@@ -39,10 +40,16 @@ class player_activity
         std::set<distraction_type> ignored_distractions; // NOLINT(cata-serialize)
 
         bool ignoreQuery = false; // NOLINT(cata-serialize)
+        // Valid only while dispatching a timed legacy callback.
+        int work_minutes = -1; // NOLINT(cata-serialize)
 
     public:
         /** Total number of moves required to complete the activity */
         int moves_total = 0;
+        int minute_ticks() const;
+        // Local authority only. A replacement job cannot inherit fractional
+        // work from the previous job even when type and moves_left match.
+        std::uint64_t realtime_work_id = 0; // NOLINT(cata-serialize)
         /** The number of moves remaining in this activity before it is complete. */
         int moves_left = calendar::INDEFINITELY_LONG;
         /** Controls whether this activity can be cancelled at all */
@@ -116,6 +123,8 @@ class player_activity
             return type;
         }
         bool rooted() const;
+        bool realtime_stationary() const;
+        bool realtime_lesson() const;
 
         // Question to ask when the activity is to be stopped,
         // e.g. "Stop doing something?", already translated.
@@ -159,7 +168,7 @@ class player_activity
          * at the end of the turn, do_turn also executes whatever actions, if
          * any, are needed to conclude the activity.
          */
-        void do_turn( Character &you );
+        void do_turn( Character &you, bool actor_controls_completion = false, int calendar_turns = 0 );
 
         /**
          * Performs activity-specific cleanup when Character::cancel_activity() is called

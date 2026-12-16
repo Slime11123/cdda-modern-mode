@@ -1,0 +1,2009 @@
+#include "fp3d_admission.h"
+
+#include <algorithm>
+#include <cmath>
+#include <ctime>
+#include <deque>
+#include <memory>
+#include <array>
+#include <fstream>
+#include <zlib.h>
+#include "filesystem.h"
+#include "path_info.h"
+#include <set>
+#include "avatar.h"
+#include "gun_mode.h"
+#include "item.h"
+#include "item_location.h"
+#include "effect.h"
+#include "fp3d_hotbar.h"
+#include "fp3d_peer_inventory.h"
+#include "fp3d_peer_vehicles.h"
+#include "iuse_software.h"
+#include "realtime_modal_input.h"
+#include "character_id.h"
+#include "fp3d_guest.h"
+#include "cata_tiles.h"
+#include "sdltiles.h"
+#include "calendar.h"
+#include "game.h"
+#include "weather.h"
+#include "weather_type.h"
+#include "fp3d_spawn.h"
+#include "fp3d_respawn.h"
+#include "profession.h"
+#include <sstream>
+#include <utility>
+
+#include "fp3d_identity.h"
+#include "fp3d_item_registry.h"
+#include "npc.h"
+#include "fp3d_multiplayer.h"
+#include "fp3d_room_chat.h"
+#include "json.h"
+#include "json_loader.h"
+#include "mod_manager.h"
+#include "options.h"
+#include "realtime_session.h"
+#include "realtime_regions.h"
+#include "realtime_corpse_work.h"
+#include "realtime_scent.h"
+#include "npc_speech.h"
+#include "realtime_hearing.h"
+#include "realtime_messages.h"
+#include "realtime_vehicle.h"
+#include "vehicle.h"
+#include "current_map.h"
+#include "map.h"
+#include "mapbuffer.h"
+#include "realtime_player_simulation.h"
+#include "cata_scope_helpers.h"
+#include "ui_manager.h"
+#include "worldfactory.h"
+
+namespace fp3d_multiplayer
+{
+namespace
+{
+using fp3d_net::kind;
+admission_server *running_server = nullptr;
+using clock_type = std::chrono::steady_clock;
+
+// The packet format and native character schema evolve independently.
+// CRC is a compatibility check for installed game data, not authentication.
+constexpr int room_protocol = 5;
+
+std::map<std::string, std::string> room_options( const WORLD &world )
+{
+    std::map<std::string, std::string> result;
+    for( const auto &entry : world.WORLD_OPTIONS ) {
+        if( !entry.second.getDefaultText( false ).empty() ) {
+            result.emplace( entry.first, entry.second.getValue( true ) );
+        }
+    }
+    return result;
+}
+} // namespace
+
+std::string room_rules( const WORLD &world )
+{
+    try {
+        uLong hash = crc32( 0, Z_NULL, 0 );
+        std::uint64_t size = 0;
+        auto append = [&]( const char *data, size_t length ) {
+            hash = crc32( hash, reinterpret_cast<const Bytef *>( data ), static_cast<uInt>( length ) );
+            size += length;
+        };
+        const auto field = [&]( const std::string &text ) {
+            append( text.c_str(), text.size() + 1 );
+        };
+        const auto core = PATH_INFO::jsondir().lexically_normal();
+        const auto pack = [&]( const cata_path &root, bool base_game, bool optional ) {
+            const auto base = root.get_unrelative_path().lexically_normal();
+            std::vector<cata_path> files;
+            if( dir_exist( base ) ) {
+                if( base_game ) {
+                    files = get_files_from_path( ".json", root, true, true );
+                } else {
+                    files = get_files_from_path_with_path_exclusion( ".json", "mod_interactions", root, true, true );
+                    // As in DynamicDataLoader, only interactions with a loaded
+                    // mod contribute to this world's content.
+                    const auto interactions = root / "mod_interactions";
+                    if( dir_exist( interactions.get_unrelative_path() ) ) {
+                        for( const auto &mod : world.active_mod_order ) {
+                            const auto folder = interactions / mod.str();
+                            if( dir_exist( folder.get_unrelative_path() ) ) {
+                                const auto extra = get_files_from_path( ".json", folder, true, true );
+                                files.insert( files.end(), extra.begin(), extra.end() );
+                            }
+                        }
+                    }
+                }
+            } else if( file_exist( base ) ) {
+                files.emplace_back( root );
+            }
+            if( files.empty() ) {
+                return optional;
+            }
+            std::sort( files.begin(), files.end(), []( const cata_path &a, const cata_path &b ) {
+                return a.get_unrelative_path() < b.get_unrelative_path();
+            } );
+            std::array<char, 32768> buffer;
+            for( const auto &file : files ) {
+                const auto path = file.get_unrelative_path().lexically_normal();
+                field( path.lexically_relative( base ).generic_u8string() );
+                std::ifstream input( path, std::ios::binary );
+                if( !input ) {
+                    return false;
+                }
+                while( input.read( buffer.data(), buffer.size() ) || input.gcount() ) {
+                    // Accept both LF and CRLF checkouts of the same data.
+                    const auto end = std::remove( buffer.begin(), buffer.begin() + input.gcount(), '\r' );
+                    append( buffer.data(), end - buffer.begin() );
+                }
+                if( input.bad() || !input.eof() ) {
+                    return false;
+                }
+                field( "" );
+            }
+            return true;
+        };
+        const auto &sim = world.simulation_settings();
+        if( sim.mode != world_simulation_mode::modern_realtime || world.active_mod_order.empty() ||
+            !pack( core, true, false ) ) {
+            return {};
+        }
+        field( std::to_string( sim.day_minutes ) );
+        field( sim.keep_inventory_on_death ? "retain" : "drop" );
+        for( const auto &entry : room_options( world ) ) {
+            field( entry.first );
+            field( entry.second );
+        }
+        for( const auto &mod : world.active_mod_order ) {
+            if( !mod.is_valid() ) {
+                return {};
+            }
+            field( mod.str() );
+            field( mod->version );
+            const auto root = mod->path.lexically_normal();
+            if( root.get_unrelative_path() == core.get_unrelative_path() ) {
+                field( "core" );
+            } else if( !pack( root, false, false ) ) {
+                return {};
+            }
+        }
+        if( !pack( world.folder_path() / "mods", false, true ) ) {
+            return {};
+        }
+        return std::to_string( size ) + "-" + std::to_string( hash );
+    } catch( const std::exception & ) {
+        return {};
+    }
+}
+
+namespace
+{
+void write_rules( JsonOut &out, const std::string &digest )
+{
+    out.member( "protocol", room_protocol );
+    out.member( "save_version", savegame_version );
+    out.member( "rules", digest );
+}
+
+bool matching_rules( const JsonObject &obj, const std::string &digest )
+{
+    return !digest.empty() && obj.get_int( "protocol", -1 ) == room_protocol &&
+           obj.get_int( "save_version", -1 ) == savegame_version &&
+           obj.get_string( "rules", "" ) == digest;
+}
+
+std::string character_list( const WORLD &world, const std::string &owner, const std::string &digest )
+{
+    const auto records = guest_characters( world.folder_path(), world_id(), owner );
+    std::ostringstream buffer;
+    JsonOut out( buffer );
+    out.start_object();
+    out.member( "world", world_id() );
+    write_rules( out, digest );
+    out.member( "mods", world.active_mod_order );
+    out.member( "options" );
+    out.start_array();
+    const auto option = [&]( const std::string &key, const std::string &value ) {
+        out.start_object();
+        out.member( "name", key );
+        out.member( "value", value );
+        out.end_object();
+    };
+    option( "WORLD_SIMULATION_MODE", "modern_realtime" );
+    option( "REALTIME_DAY_MINUTES", std::to_string( world.simulation_settings().day_minutes ) );
+    option( "MULTIPLAYER_KEEP_INVENTORY", world.simulation_settings().keep_inventory_on_death ? "true" : "false" );
+    for( const auto &entry : room_options( world ) ) {
+        option( entry.first, entry.second );
+    }
+    out.end_array();
+    out.member( "characters" );
+    out.start_array();
+    for( const auto &r : records ) {
+        out.start_object();
+        out.member( "id", r.id );
+        out.member( "name", r.name );
+        out.member( "profession", r.profession );
+        out.member( "x", r.x );
+        out.member( "y", r.y );
+        out.member( "z", r.z );
+        out.member( "last", r.last_played );
+        out.member( "dead", r.awaiting_respawn );
+        out.end_object();
+    }
+    out.end_array();
+    out.end_object();
+    return buffer.str();
+}
+}
+
+void admission_server::initialize( const realtime::world_snapshot &snapshot )
+{
+    if( initialized() || !snapshot.viewer || !snapshot.viewer->connected || !snapshot.clock.tick.value ||
+        session_phase() != phase::hosting || !fp3d_identity::valid_uuid( world_id() ) ) {
+        return;
+    }
+    const auto entity = snapshot.entities.find( snapshot.viewer->entity );
+    if( entity == snapshot.entities.end() || entity->second.kind != realtime::entity_kind::player ) {
+        return;
+    }
+    const auto &pos = entity->second.position;
+    if( !std::isfinite( pos.x ) || !std::isfinite( pos.y ) ) {
+        return;
+    }
+    std::ostringstream buffer;
+    JsonOut out( buffer );
+    out.start_object();
+    out.member( "world", world_id() );
+    out.member( "tick", snapshot.clock.tick.value );
+    out.member( "version", snapshot.version );
+    out.member( "host", entity->first.value );
+    out.member( "x", pos.x );
+    out.member( "y", pos.y );
+    out.member( "z", pos.z );
+    out.end_object();
+    // Pre-origin saves do not contain exact starting coordinates. Keep
+    // the room's first host position separate from the permanent world origin.
+    if( world_generator->active_world ) {
+        rules_digest = room_rules( *world_generator->active_world );
+        respawn_origin = world_origin( world_generator->active_world->folder_path() );
+    }
+    legacy_start = !respawn_origin;
+    if( legacy_start ) {
+        respawn_origin = get_avatar().pos_abs();
+    }
+    initial = buffer.str();
+    chat::begin( {} );
+}
+
+struct admission_server::active_guest {
+    character_record record;
+    std::string scenario;
+    std::unique_ptr<avatar> player;
+    fp3d_inventory::hotbar bar;
+    inventory_session inventory;
+    std::uint64_t interaction_inventory_revision = 0;
+    realtime::player_id endpoint;
+    clock_type::time_point next_command{};
+    bool leaving = false;
+    std::uint64_t death_tick = 0;
+    std::optional<std::uint64_t> respawn_near;
+    bool respawn_failed = false;
+    clock_type::time_point next_map{};
+    clock_type::time_point next_poses{};
+    clock_type::time_point next_reliable{};
+    std::uint64_t fast_tick = 0;
+    std::uint64_t next_far_tick = 0;
+    std::uint64_t last_motion_ack = 0;
+    std::uint64_t refresh_motion = 0;
+    size_t actor_cursor = 0;
+    size_t car_cursor = 0;
+    std::map<std::uint64_t, fp3d_net::motion> last_players;
+    clock_type::time_point next_creatures{};
+    clock_type::time_point next_distant{};
+    clock_type::time_point actor_keepalive{};
+    creature_frame sent_creatures;
+    bool resend_creatures = false;
+    peer_map terrain;
+    std::map<std::uint64_t, player_outfit> outfits;
+    std::deque<std::string> notices;
+    std::uint64_t audio_sequence = 0;
+    std::optional<peer_environment> environment;
+    clock_type::time_point next_hud{};
+    bool announced = false;
+    std::string last_roster;
+};
+
+admission_server::admission_server( realtime::native_player_simulation &authority,
+                                    realtime::game_session &session ) : authority( authority ), session( session )
+{
+    running_server = this;
+}
+
+admission_server::~admission_server()
+{
+    running_server = nullptr;
+    chat::clear();
+    for( const auto &entry : guests ) {
+        realtime::forget_guest_scent( *entry.second->player );
+        sounds::forget_listener( *entry.second->player );
+        authority.detach_guest( entry.second->endpoint );
+    }
+}
+
+std::string admission_server::player_label( const avatar &who, const std::string &name )
+{
+    return running_server ? working_name( name, running_server->authority.work_for( who ) ) : name;
+}
+
+std::optional<fp3d_hud::activity_view> admission_server::local_activity()
+{
+    return running_server ? fp3d_hud::room_activity_status( running_server->authority, get_avatar(), get_map() ) :
+           fp3d_hud::activity_status( get_avatar(), get_map() );
+}
+
+std::vector<std::pair<const avatar *, std::string>> admission_server::visible_guests()
+{
+    std::vector<std::pair<const avatar *, std::string>> result;
+    if( running_server ) {
+        for( const auto &entry : running_server->guests ) {
+            result.emplace_back( entry.second->player.get(), entry.second->record.nickname );
+        }
+    }
+    return result;
+}
+
+void admission_server::publish( active_guest &viewer, const std::string &key )
+{
+    const auto now = clock_type::now();
+    const realtime::scoped_player_messages personal( viewer.player.get() );
+    map &area = authority.guest_map( viewer.endpoint );
+    const swap_map context( area );
+    // A newer panel owns its own offers and revisions. Do not overwrite them
+    // even if the client would discard the delayed pickup response.
+    if( const auto pickup = authority.take_guest_pickup( viewer.endpoint );
+        pickup && pickup->sequence == viewer.terrain.last_action &&
+        viewer.inventory.revision == viewer.interaction_inventory_revision ) {
+        const fp3d_inventory::scoped_hotbar use( viewer.bar );
+        const auto result = viewer.inventory.handle( *viewer.player, area, browse_request( pickup->target ),
+                            viewer.terrain.surveyed, authority.time().action_time );
+        if( !result.empty() ) {
+            send_message( key, kind::inventory, "pickup:" + std::to_string( pickup->sequence ) + ":" + result );
+        }
+    }
+    const bool map_due = now >= viewer.next_map;
+    if( map_due ) {
+        realtime::refresh_region( area );
+        // Evaluate sight with this player's light and equipment.
+        viewer.player->recalc_sight_limits();
+        viewer.next_map = now + std::chrono::milliseconds( 200 );
+    }
+    const auto publish_map = [&]() {
+        if( !map_due ) {
+            return;
+        }
+        viewer.terrain.publish( *viewer.player, key, authority.time().tick.value );
+        const auto closed = viewer.inventory.check_talk( *viewer.player, area );
+        if( !closed.empty() ) {
+            send_message( key, kind::inventory, closed );
+        }
+    };
+    if( now < viewer.next_poses || !tilecontext ) {
+        publish_map();
+        return;
+    }
+    const auto period = std::chrono::milliseconds( 50 );
+    viewer.next_poses = viewer.next_poses + period <= now ? now + period : viewer.next_poses + period;
+    const auto tick = authority.time().tick.value;
+    const bool hybrid = fp3d_lan::hybrid( key );
+    auto cars = chassis_motion( *viewer.player, area, viewer.terrain );
+    if( hybrid && tick > viewer.fast_tick ) {
+        using namespace fp3d_net;
+        const auto link = fp3d_lan::traffic_stats( key );
+        const bool pressure = link.loss >= 5 || link.jitter > 35 || link.tcp_pending > 65536;
+        const auto pos = viewer.player->pos_abs();
+        motion_batch players;
+        bool moving = false;
+        players.version = authority.state_version();
+        std::map<std::uint64_t, motion> latest;
+        const auto player = [&]( const avatar &who, realtime::player_id endpoint ) {
+            const auto input = authority.player_input( endpoint );
+            if( !input || ( &who != viewer.player.get() && !guest_sees( *viewer.player, who ) ) ) {
+                return;
+            }
+            if( &who == viewer.player.get() ) {
+                players.ack = input->acknowledged_sequence;
+            }
+            const auto offset = who.realtime_tile_position();
+            motion m;
+            m.id = input->entity.value;
+            m.x = who.pos_abs().x() + offset[0];
+            m.y = who.pos_abs().y() + offset[1];
+            m.z = who.posz();
+            m.left = who.facing == FacingDirection::LEFT;
+            m.posture = peer_pose::posture( who, area );
+            m.heading = input->view_heading_degrees;
+            const auto old = viewer.last_players.find( m.id );
+            if( old != viewer.last_players.end() && old->second.z == m.z ) {
+                const double dt = ( tick - viewer.fast_tick ) * .05;
+                m.vx = ( m.x - old->second.x ) / dt;
+                m.vy = ( m.y - old->second.y ) / dt;
+                moving |= m.vx || m.vy || old->second.vx || old->second.vy ||
+                          m.left != old->second.left || m.posture != old->second.posture ||
+                          m.heading != old->second.heading;
+            } else {
+                moving = true;
+            }
+            latest[m.id] = m;
+            players.rows.push_back( m );
+        };
+        player( *viewer.player, viewer.endpoint );
+        player( get_avatar(), realtime::player_id{ 1 } );
+        for( const auto &entry : guests ) {
+            if( entry.second.get() != &viewer ) {
+                player( *entry.second->player, entry.second->endpoint );
+            }
+        }
+        viewer.last_players = std::move( latest );
+        viewer.fast_tick = tick;
+        if( !players.rows.empty() && ( moving || players.ack != viewer.last_motion_ack ||
+                                       tick >= viewer.refresh_motion ) &&
+            fp3d_lan::send_fast( key, fast_kind::players, tick, encode_motion( fast_kind::players, players ) ) ) {
+            viewer.last_motion_ack = players.ack;
+            viewer.refresh_motion = tick + 4;
+        }
+        const auto dist = [&]( const motion &m ) {
+            return std::max( std::abs( m.x - pos.x() ), std::abs( m.y - pos.y() ) );
+        };
+        const auto dispatch = [&]( fast_kind type, std::vector<motion> rows, size_t width, size_t packets ) {
+            std::sort( rows.begin(), rows.end(), [&]( const motion &lhs, const motion &rhs ) {
+                return dist( lhs ) < dist( rhs );
+            } );
+            if( rows.size() > width * packets ) {
+                // Reserve the last packet for a rotating slice of the overflow.
+                // The nearest one or more packets retain their regular cadence.
+                size_t &cursor = type == fast_kind::actors ? viewer.actor_cursor : viewer.car_cursor;
+                const size_t fixed = ( packets - 1 ) * width;
+                const size_t count = rows.size() - fixed;
+                auto begin = rows.begin() + fixed;
+                std::rotate( begin, begin + cursor % count, rows.end() );
+                cursor = ( cursor + width ) % count;
+            }
+            motion_batch batch;
+            for( size_t offset = 0; offset < rows.size() && offset / width < packets; offset += width ) {
+                batch.rows.assign( rows.begin() + offset, rows.begin() + std::min( rows.size(), offset + width ) );
+                fp3d_lan::send_fast( key, type, tick, encode_motion( type, batch ) );
+            }
+        };
+        dispatch( fast_kind::vehicles, cars, 32, 2 );
+        // This pass captures no JSON, outfits, health, effects or other reliable state.
+        // TCP must have established visibility before a transform can be sent.
+        std::vector<motion> actors;
+        const bool distant = tick >= viewer.next_far_tick;
+        if( distant ) {
+            viewer.next_far_tick = tick + ( pressure ? 4 : 3 );
+        }
+        if( viewer.sent_creatures.z == pos.z() && !viewer.sent_creatures.positions.empty() ) {
+            for( const Creature &who : g->all_creatures() ) {
+                const auto id = who.realtime_entity_id();
+                if( !id || who.is_avatar() || who.is_dead_state() || who.is_hallucination() ||
+                    who.posz() != pos.z() || !viewer.sent_creatures.positions.count( id ) ||
+                    ( !distant && square_dist( pos, who.pos_abs() ) > 12 ) ||
+                    !guest_sees_tile( *viewer.player, who.pos_abs() ) || !viewer.player->sees( area, who ) ) {
+                    continue;
+                }
+                const auto offset = who.realtime_tile_position();
+                motion m;
+                m.id = id;
+                m.x = who.pos_abs().x() + offset[0];
+                m.y = who.pos_abs().y() + offset[1];
+                m.z = pos.z();
+                m.left = who.facing == FacingDirection::LEFT;
+                const auto &old = viewer.sent_creatures.positions.at( id );
+                m.vx = m.x - old.x;
+                m.vy = m.y - old.y;
+                if( m.x != old.x || m.y != old.y || m.left != old.left || distant ) {
+                    actors.push_back( m );
+                }
+            }
+        }
+        dispatch( fast_kind::actors, std::move( actors ), 48, pressure ? 2 : 5 );
+    }
+    // Send transforms for known entities before building/compressing a map update.
+    publish_map();
+    if( hybrid && !viewer.resend_creatures && viewer.notices.empty() &&
+        now < viewer.next_hud && now < viewer.next_reliable &&
+        viewer.player->is_dead_state() == ( viewer.death_tick != 0 ) ) {
+        return;
+    }
+    viewer.next_reliable = now + std::chrono::milliseconds( 200 );
+    if( now >= viewer.next_creatures && tick > viewer.sent_creatures.tick ) {
+        viewer.next_creatures = now + std::chrono::milliseconds( 100 );
+        const auto &sent = viewer.sent_creatures;
+        const creature_frame empty;
+        const auto &base = viewer.resend_creatures ? empty : sent;
+        const bool refresh_all = !base.tick || now >= viewer.next_distant || base.z != viewer.player->posz();
+        auto frame = creature_frame::capture( *viewer.player, tick, refresh_all ? nullptr : &base );
+        if( refresh_all ) {
+            viewer.next_distant = now + std::chrono::milliseconds( 300 );
+        }
+        if( ( !base.tick || base.z != frame.z || base.rows != frame.rows ||
+              ( !frame.captions.empty() && frame.captions.back().serial > base.last_impact ) ||
+              ( !frame.impacts.empty() && frame.impacts.back().serial > base.last_impact ) ||
+              ( !frame.projectiles.empty() && frame.projectiles.back().serial > base.last_impact ) ||
+              now >= viewer.actor_keepalive ) &&
+            send_message( key, kind::creatures, frame.encode( base ) ) ) {
+            viewer.resend_creatures = false;
+            viewer.sent_creatures = std::move( frame );
+            viewer.actor_keepalive = now + std::chrono::milliseconds( 500 );
+        }
+    }
+    std::ostringstream buffer;
+    JsonOut out( buffer );
+    out.start_object();
+    out.member( "tick", authority.time().tick.value );
+    out.member( "version", authority.state_version() );
+    if( map_due ) {
+        // A fresh map may have introduced or removed chassis IDs.
+        cars = chassis_motion( *viewer.player, area, viewer.terrain );
+    }
+    write_chassis_motion( out, cars );
+    if( const auto input = authority.player_input( viewer.endpoint ) ) {
+        out.member( "ack", input->acknowledged_sequence );
+    }
+    if( viewer.player->is_dead_state() && awaiting_respawn( *viewer.player ) ) {
+        if( !viewer.death_tick ) {
+            viewer.death_tick = std::max<std::uint64_t>( 1, tick );
+        }
+        out.member( "death_tick", viewer.death_tick );
+        out.member( "room_start", legacy_start );
+        out.member( "respawn_failed", viewer.respawn_failed );
+        out.member( "respawn_targets" );
+        out.start_array();
+        for( const auto &[endpoint, name] : living_players() ) {
+            out.start_object();
+            out.member( "id", endpoint );
+            out.member( "name", name );
+            out.end_object();
+        }
+        out.end_array();
+    }
+    if( const auto progress = authority.guest_attack_progress( viewer.endpoint ) ) {
+        out.member( "attack_progress", *progress );
+    }
+    const auto held = viewer.player->get_wielded_item();
+    if( held && held->is_gun() && !viewer.player->is_dead_state() ) {
+        const auto mode = held->gun_current_mode();
+        if( mode && !mode.melee() ) {
+            out.member( "aim_range", std::clamp( mode->gun_range( viewer.player.get() ), 1, 64 ) );
+        }
+    }
+    if( const auto value = authority.guest_steadiness( viewer.endpoint ) ) {
+        out.member( "steadiness", *value );
+    }
+    auto next_environment = viewer.environment;
+    if( now >= viewer.next_hud ) {
+        const auto &weather = get_weather();
+        next_environment = peer_environment{
+            g->get_seed(), authority.world_day_minutes(), to_turn<int>( calendar::turn ),
+            static_cast<int>( season_of_year( calendar::turn ) ), weather.weather_id.str(),
+            static_cast<int>( std::lround( 100 * units::to_celsius(
+                    get_weather().get_temperature( viewer.player->pos_bub( area ) ) ) ) ),
+            weather.winddirection, weather.windspeed, weather.lightning_active
+        };
+        next_environment->write_changes( out, viewer.environment );
+        viewer.next_hud = now + std::chrono::milliseconds( 200 );
+        const fp3d_inventory::scoped_hotbar use( viewer.bar );
+        auto hud = fp3d_hud::capture_peer( *viewer.player );
+        viewer.inventory.append_markers( *viewer.player, hud );
+        out.member( "hud" );
+        out.start_object();
+        out.member( "ping", latency_ms( key ) );
+        viewer.terrain.cabin.publish( *viewer.player, area, out, hud );
+        out.member( "time", hud.day_time );
+        out.member( "temp", hud.temperature );
+        out.member( "summary", hud.status );
+        const avatar &worker = authority.work_owner( *viewer.player );
+        const auto work_id = worker.has_effect( efftype_id( "sleep" ) ) ?
+                             std::string( "sleep" ) : worker.activity.id().str();
+        if( peer_activity_visible( work_id ) || &worker != viewer.player.get() ) {
+            if( const auto work = fp3d_hud::room_activity_status( authority, *viewer.player, area ) ) {
+                out.member( "work" );
+                out.start_array();
+                out.write( work_id );
+                out.write( work->title );
+                out.write( work->progress.value_or( -1.f ) );
+                out.write( work->remaining );
+                out.write( work->can_cancel );
+                out.write( work->icon );
+                if( work->assisting.entity ) {
+                    out.write( work->assisting.entity );
+                    out.write( work->assisting.work );
+                }
+                out.end_array();
+            }
+        }
+        viewer.terrain.publish_payment( *viewer.player, out );
+        if( &worker == viewer.player.get() && work_id == "ACT_PULL_CREATURE" &&
+            worker.activity.moves_left == 0 && worker.activity.realtime_work_id ) {
+            out.member( "pull_job", worker.activity.realtime_work_id );
+            out.member( "pull_options" );
+            out.start_array();
+            size_t count = 0;
+            for( const auto &option : authority.pull_targets( worker, area ) ) {
+                if( ++count > 64 ) {
+                    break;
+                }
+                out.start_array();
+                out.write( option.id.value );
+                out.write( option.name );
+                out.write( option.dx );
+                out.write( option.dy );
+                out.end_array();
+            }
+            out.end_array();
+        }
+        if( &worker == viewer.player.get() && work_id == "ACT_INVOKE_ITEM" ) {
+            viewer.terrain.cabin.publish_links( worker, area, out );
+        }
+        if( &worker == viewer.player.get() && work_id == "ACT_GAME" &&
+            worker.activity.realtime_work_id && portable_program( worker.activity.get_value( 0 ) ) ) {
+            out.member( "game_job", worker.activity.realtime_work_id );
+            out.member( "program", worker.activity.get_value( 0 ) );
+        }
+        out.member( "mission", hud.mission );
+        out.member( "compass" );
+        out.start_array();
+        size_t count = 0;
+        for( const auto &marker : hud.map_markers ) {
+            if( ++count > 64 ) {
+                break;
+            }
+            out.start_array();
+            out.write( marker.heading );
+            out.write( marker.distance );
+            out.write( static_cast<int>( marker.red ) );
+            out.write( static_cast<int>( marker.green ) );
+            out.write( static_cast<int>( marker.blue ) );
+            out.write( static_cast<int>( marker.mission_icon ) );
+            out.write( marker.tracked );
+            out.end_array();
+        }
+        out.end_array();
+        out.member( "movement", hud.movement_mode );
+        out.member( "noise", hud.nearby_sound );
+        out.member( "sounds" );
+        out.start_array();
+        for( const auto &marker : sounds::get_realtime_markers( *viewer.player ) ) {
+            out.start_array();
+            out.write( marker.position.x() );
+            out.write( marker.position.y() );
+            out.write( marker.position.z() );
+            out.write( marker.opacity );
+            out.end_array();
+        }
+        out.end_array();
+        out.member( "held", hud.held_item_icon.id );
+        out.member( "variant", hud.held_item_icon.variant );
+        out.member( "active", fp3d_inventory::active_slot() );
+        out.member( "bar" );
+        out.start_array();
+        for( const auto &icon : fp3d_inventory::slot_icons( *viewer.player ) ) {
+            out.start_array();
+            out.write( icon.id );
+            out.write( icon.variant );
+            out.end_array();
+        }
+        out.end_array();
+        out.member( "weapon", hud.weapon_status );
+        out.member( "empty", hud.weapon_empty );
+        out.member( "warnings", hud.warnings );
+        out.member( "effects" );
+        out.start_array();
+        for( const auto &icon : hud.effect_icons ) {
+            out.start_array();
+            out.write( icon.tile_id );
+            out.write( icon.label );
+            out.end_array();
+        }
+        out.end_array();
+        out.member( "body" );
+        out.start_array();
+        for( const auto &part : hud.body_regions ) {
+            out.start_array();
+            out.write( part.current );
+            out.write( part.maximum );
+            out.write( string_from_color( part.color ) );
+            out.end_array();
+        }
+        out.end_array();
+        out.member( "status" );
+        out.start_array();
+        for( const auto &meter : hud.status_entries ) {
+            out.start_array();
+            out.write( meter.label );
+            out.write( meter.value );
+            out.write( meter.fill );
+            out.write( meter.rgb );
+            out.end_array();
+        }
+        out.end_array();
+        out.end_object();
+    }
+    decltype( viewer.outfits ) visible_outfits;
+    out.member( "players" );
+    out.start_array();
+    const auto pose = [&]( const avatar &who, const std::string &name, realtime::player_id id ) {
+        const auto input = authority.player_input( id );
+        if( !input || ( &who != viewer.player.get() && !guest_sees( *viewer.player, who ) ) ) {
+            return;
+        }
+        const auto pos = who.pos_abs();
+        const auto offset = who.realtime_tile_position();
+        out.start_object();
+        out.member( "id", input->entity.value );
+        out.member( "name", name );
+        out.member( "x", pos.x() + offset[0] );
+        out.member( "y", pos.y() + offset[1] );
+        out.member( "z", pos.z() );
+        out.member( "left", who.facing == FacingDirection::LEFT );
+        out.member( "posture", peer_pose::posture( who, area ) );
+        const auto job = authority.work_for( who );
+        if( !job.activity.empty() ) {
+            out.member( "job", job.activity );
+            out.member( "assignment", job.work );
+            out.member( "helping", job.helping );
+            out.member( "crew", job.participants );
+            if( job.listening ) {
+                out.member( "listening", true );
+            }
+        }
+        if( const vehicle *car = realtime::passenger_vehicle( area, who );
+            car && car->realtime_entity_id ) {
+            const int seat = realtime::passenger_seat( *car, who );
+            const auto mount = car->part( seat ).mount;
+            out.member( "rider" );
+            out.start_array();
+            out.write( car->realtime_entity_id );
+            out.write( mount.x() );
+            out.write( mount.y() );
+            out.end_array();
+        }
+        const auto old = viewer.outfits.find( input->entity.value );
+        auto &look = visible_outfits[input->entity.value];
+        look = player_outfit::capture( who );
+        look.write_changes( out, old == viewer.outfits.end() ? nullptr : &old->second );
+        out.end_object();
+    };
+    pose( *viewer.player, viewer.record.nickname, viewer.endpoint );
+    pose( get_avatar(), host_identity().name, realtime::player_id{ 1 } );
+    for( const auto &entry : guests ) {
+        const auto &guest = *entry.second;
+        if( &guest != &viewer ) {
+            pose( *guest.player, guest.record.nickname, guest.endpoint );
+        }
+    }
+    out.end_array();
+    bool notice = false;
+    if( !viewer.notices.empty() ) {
+        std::ostringstream encoded;
+        JsonOut value( encoded );
+        value.write( viewer.notices.front() );
+        // Respect the control channel's 16 KiB limit, including JSON escaping.
+        if( encoded.tellp() > 15000 ) {
+            viewer.notices.pop_front();
+        } else if( static_cast<std::streamoff>( buffer.tellp() ) +
+                   static_cast<std::streamoff>( encoded.tellp() ) + 32 < 16384 ) {
+            out.member( "notice", viewer.notices.front() );
+            notice = true;
+        }
+    }
+    const auto effects = sounds::pending_effects( *viewer.player );
+    if( !effects.empty() ) {
+        out.member( "audio_seq", viewer.audio_sequence + 1 );
+        out.member( "audio" );
+        out.start_array();
+        for( const auto &effect : effects ) {
+            out.start_array();
+            out.write( effect.id );
+            out.write( effect.variant );
+            out.write( effect.season );
+            out.write( effect.indoors );
+            out.write( effect.night );
+            out.write( effect.volume );
+            out.write( effect.bearing );
+            out.end_array();
+        }
+        out.end_array();
+    }
+    out.end_object();
+    if( send_message( key, kind::poses, buffer.str() ) ) {
+        if( !effects.empty() ) {
+            ++viewer.audio_sequence;
+            sounds::consume_effects( *viewer.player, effects.size() );
+        }
+        if( notice ) {
+            viewer.notices.pop_front();
+        }
+        viewer.environment = std::move( next_environment );
+        viewer.outfits = std::move( visible_outfits );
+    }
+}
+
+respawn_targets admission_server::living_players() const
+{
+    respawn_targets result;
+    if( !get_avatar().is_dead_state() ) {
+        result.emplace_back( 1, host_identity().name );
+    }
+    for( const auto &[key, guest] : guests ) {
+        if( !guest->leaving && transport_open( key ) && !guest->player->is_dead_state() ) {
+            result.emplace_back( guest->endpoint.value, guest->record.nickname );
+        }
+    }
+    return result;
+}
+
+bool admission_server::try_respawn( std::uint64_t endpoint, std::uint64_t near )
+{
+    if( session_phase() != phase::hosting || !world_generator->active_world ) {
+        return false;
+    }
+    std::optional<tripoint_abs_ms> center;
+    if( !near ) {
+        center = respawn_origin;
+    }
+    std::vector<tripoint_abs_ms> occupied;
+    if( !get_avatar().is_dead_state() ) {
+        occupied.push_back( get_avatar().pos_abs() );
+        if( near == 1 ) {
+            center = get_avatar().pos_abs();
+        }
+    }
+    for( const auto &[key, guest] : guests ) {
+        if( !guest->player->is_dead_state() ) {
+            occupied.push_back( guest->player->pos_abs() );
+            if( near == guest->endpoint.value && !guest->leaving && transport_open( key ) ) {
+                center = guest->player->pos_abs();
+            }
+        }
+    }
+    if( !center ) {
+        return false;
+    }
+    const auto spawn = find_respawn( reality_bubble(), *center, occupied );
+    if( !spawn || !authority.respawn_player( realtime::player_id{ endpoint }, *spawn ) ) {
+        return false;
+    }
+    next_roster = {};
+    life_changed = true;
+    return true;
+}
+
+std::optional<bool> admission_server::checkpoint_changes( bool host_watching )
+{
+    if( session_phase() != phase::hosting || !world_generator->active_world ||
+        clock_type::now() < retry_checkpoint ) {
+        return std::nullopt;
+    }
+    const bool keep = world_generator->active_world->simulation_settings().keep_inventory_on_death;
+    const auto settle = [&]( avatar &who, map &area ) {
+        if( who.is_dead_state() && !awaiting_respawn( who ) && settle_death( who, area, keep ) ) {
+            life_changed = true;
+        }
+    };
+    if( host_watching ) {
+        settle( get_avatar(), reality_bubble() );
+    }
+    for( const auto &entry : guests ) {
+        auto &guest = *entry.second;
+        if( guest.leaving || guest.player->is_dead_state() ) {
+            // Save progress and free shared targets before the checkpoint, not just on detach.
+            authority.release_guest_reservations( guest.endpoint );
+        }
+        if( guest.player->is_dead_state() ) {
+            const fp3d_inventory::scoped_hotbar use( guest.bar );
+            settle( *guest.player, authority.guest_map( guest.endpoint ) );
+            if( guest.respawn_near && !guest.leaving && transport_open( entry.first ) ) {
+                guest.respawn_failed = !try_respawn( guest.endpoint.value, *guest.respawn_near );
+                guest.respawn_near.reset();
+                guest.next_poses = {};
+                if( !guest.respawn_failed ) {
+                    guest.death_tick = 0;
+                    guest.next_hud = {};
+                    guest.next_map = {};
+                    guest.resend_creatures = true;
+                    // Invalidate old item handles and dialogue without reusing
+                    // a pre-death panel revision or losing explored map markers.
+                    auto &panel = guest.inventory;
+                    inventory_session fresh;
+                    fresh.revision = panel.revision + 1;
+                    fresh.item_revision = panel.item_revision;
+                    fresh.health_revision = panel.health_revision;
+                    fresh.order_revision = panel.order_revision;
+                    panel = std::move( fresh );
+                    panel.restore_markers( *guest.player, guest.terrain.surveyed );
+                }
+            }
+        }
+    }
+    if( !life_changed && std::none_of( guests.begin(), guests.end(), []( const auto &entry ) {
+            return entry.second->leaving;
+        } ) ) {
+        return std::nullopt;
+    }
+    // A guest may have just taken a stack from the map, or left it behind.
+    // Save the same state as the host before releasing any departing avatar.
+    // Called at the normal safe save point, never inside a nested UI pump.
+    if( !g->save() ) {
+        retry_checkpoint = clock_type::now() + std::chrono::seconds( 3 );
+        return false;
+    }
+    life_changed = false;
+    for( auto it = guests.begin(); it != guests.end(); ) {
+        auto &guest = *it->second;
+        if( !guest.leaving ) {
+            ++it;
+            continue;
+        }
+        const auto &key = it->first;
+        chat::remove( key );
+        if( guest.announced ) {
+            chat::departed( guest.record.owner, guest.record.id, guest.record.nickname );
+        }
+        realtime::forget_guest_scent( *guest.player );
+        sounds::forget_listener( *guest.player );
+        authority.detach_guest( guest.endpoint );
+        join_order.erase( std::remove( join_order.begin(), join_order.end(), key ), join_order.end() );
+        preparing.erase( key );
+        peers.erase( key );
+        it = guests.erase( it );
+    }
+    return true;
+}
+
+bool admission_server::ensure_item_index()
+{
+    if( items ) {
+        return true;
+    }
+    if( !world_generator->active_world || session_phase() != phase::hosting ) {
+        return false;
+    }
+    auto index = std::make_unique<realtime::room_item_index>( authority );
+    if( !index->open( world_generator->active_world->folder_path(), world_id() ) ) {
+        return false;
+    }
+    items = std::move( index );
+    return true;
+}
+
+bool admission_server::identify_item( item &object )
+{
+    if( !running_server || session_phase() != phase::hosting ) {
+        return true;
+    }
+    return running_server->ensure_item_index() && running_server->items->identify( object );
+}
+
+bool admission_server::prepare_item_save()
+{
+    auto *server = running_server;
+    if( !server || session_phase() != phase::hosting ) {
+        return true;
+    }
+    if( !server->ensure_item_index() ) {
+        return false;
+    }
+    // save_maps() runs before the character files, so allocate the part
+    // identifiers while the vehicles are still going to be serialized.
+    realtime::remember_seat( reality_bubble(), get_avatar() );
+    for( const auto &entry : server->guests ) {
+        auto &guest = *entry.second;
+        guest.record.seat = realtime::remember_seat( server->authority.guest_map( guest.endpoint ),
+                            *guest.player );
+    }
+    auto &index = *server->items;
+    index.prune();
+    // Includes distant active regions and buffered terrain awaiting a save.
+    // Do not walk the map buffer on every simulation step.
+    for( const auto &entry : MAPBUFFER ) {
+        if( entry.second && !index.identify( *entry.second ) ) {
+            return false;
+        }
+    }
+    if( !index.identify( get_avatar() ) ) {
+        return false;
+    }
+    for( auto &entry : server->guests ) {
+        if( !index.identify( *entry.second->player ) ) {
+            return false;
+        }
+    }
+    for( npc &person : g->all_npcs() ) {
+        if( !person.is_hallucination() && !index.identify( person ) ) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool admission_server::save_guest( active_guest &guest, realtime::pending_game_save *pending )
+{
+    if( !world_generator->active_world || !ensure_item_index() || !items->identify( *guest.player ) ) {
+        return false;
+    }
+    auto &r = guest.record;
+    const auto &body = *guest.player;
+    const auto offset = body.realtime_tile_position();
+    const auto pos = body.pos_abs();
+    r.x = pos.x() + offset[0];
+    r.y = pos.y() + offset[1];
+    r.z = pos.z();
+    r.awaiting_respawn = body.is_dead_state();
+    r.seat = realtime::remember_seat( authority.guest_map( guest.endpoint ), body );
+    r.last_played = std::time( nullptr );
+    if( const auto input = authority.player_input( guest.endpoint ) ) {
+        r.heading = input->view_heading_degrees;
+    }
+    const auto dir = world_generator->active_world->folder_path();
+    const auto work = authority.guest_work( guest.endpoint );
+    return store_character( dir, r, &body, guest.scenario, &guest.bar, pending, &work ) &&
+           guest.terrain.save_memory( dir, r.id, pending );
+}
+
+bool admission_server::notify_event( const avatar *target, const std::string &message )
+{
+    if( !running_server || session_phase() != phase::hosting ) {
+        return false;
+    }
+    // A global event belongs to everyone. A personal warning must not leak
+    // another character's situation into the rest of the group's logs.
+    for( auto &entry : running_server->guests ) {
+        auto &guest = *entry.second;
+        if( !target || guest.player.get() == target ) {
+            auto &queue = guest.notices;
+            if( queue.size() == 64 ) {
+                queue.pop_front();
+            }
+            queue.push_back( message );
+        }
+    }
+    return true;
+}
+
+void admission_server::mark_memory_saved()
+{
+    if( running_server ) {
+        for( auto &entry : running_server->guests ) {
+            entry.second->terrain.memory_dirty = false;
+        }
+    }
+}
+
+bool admission_server::save_all( realtime::pending_game_save *pending )
+{
+    if( running_server ) {
+        for( auto &entry : running_server->guests ) {
+            if( !running_server->save_guest( *entry.second, pending ) ) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+std::string admission_server::admit( const std::string &key, const std::string &owner,
+                                    const std::string &nickname, bool creating, const std::string &payload )
+{
+    if( payload.size() > 65536 ) {
+        return "invalid";
+    }
+    const auto obj = json_loader::from_string( payload ).get_object();
+    obj.allow_omitted_members();
+    if( obj.get_string( "world" ) != world_id() ) {
+        return "world";
+    }
+    const auto dir = world_generator->active_world->folder_path();
+    if( !matching_rules( obj, rules_digest ) ) {
+        return "incompatible";
+    }
+    const auto choice = obj.get_string( "choice" );
+    if( guests.count( key ) == 0 ) {
+        std::vector<tripoint_abs_ms> reserved = { get_avatar().pos_abs() };
+        for( const auto &entry : guests ) {
+            if( entry.second->record.owner == owner ) {
+                return "occupied";
+            }
+            reserved.push_back( entry.second->player->pos_abs() );
+        }
+        const auto allowed = [&]( const tripoint_abs_ms &p ) { return safe_spawn( p, reserved ); };
+        realtime::guest_work_checkpoint work;
+        auto guest = std::make_unique<active_guest>();
+        auto &r = guest->record;
+        std::shared_ptr<map> region;
+        map *restored_cabin = nullptr;
+        const on_out_of_scope release_seat( [&] {
+            if( restored_cabin ) {
+                auto &rider = *guest->player;
+                restored_cabin->unboard_passenger( rider, rider.pos_bub( *restored_cabin ) );
+            }
+        } );
+        if( creating ) {
+            if( choice != "host" && choice != "origin" ) {
+                return "invalid";
+            }
+            auto center = std::make_optional( get_avatar().pos_abs() );
+            if( choice == "origin" ) {
+                center = world_origin( dir );
+                if( !center ) {
+                    return "origin";
+                }
+            }
+            region = realtime::region_for( reality_bubble(), *center );
+            const swap_map context( region ? *region : reality_bubble() );
+            const auto pos = nearest_spawn( *center, allowed );
+            if( !pos ) {
+                return "space";
+            }
+            const auto draft = json_loader::from_string( obj.get_string( "draft" ) ).get_object();
+            guest->player = create_guest_avatar( draft, *pos );
+            if( !guest->player || guest->player->is_dead_state() ) {
+                return "invalid";
+            }
+            guest->scenario = draft.get_string( "scenario" );
+            r.world = world_id();
+            r.owner = owner;
+            r.name = guest->player->name;
+            r.native_id = guest->player->getID().get_value();
+            r.profession = guest->player->prof->ident().str();
+        } else {
+            const auto saved = guest_character( dir, world_id(), owner, choice );
+            if( !saved ) {
+                return "character";
+            }
+            r = *saved;
+            guest->player = std::make_unique<avatar>();
+            if( !restore_guest( dir, r, *guest->player, guest->scenario, &guest->bar, &work ) ||
+                !guest->terrain.load_memory( dir, r.id ) ) {
+                return "character";
+            }
+            guest->inventory.restore_markers( *guest->player, guest->terrain.surveyed );
+            const auto pos = guest->player->pos_abs();
+            if( pos.x() != std::floor( r.x ) || pos.y() != std::floor( r.y ) || pos.z() != r.z ) {
+                return "character";
+            }
+            region = realtime::region_for( reality_bubble(), pos );
+            const swap_map context( region ? *region : reality_bubble() );
+            avatar &body = *guest->player;
+            // Reconnecting does not reclaim driving control from the
+            // current driver, even for old saves with native seat flags.
+            body.controlling_vehicle = false;
+            if( body.activity.id().str() == "ACT_START_ENGINES" ||
+                body.activity.id().str() == "ACT_AUTODRIVE" ) {
+                body.cancel_activity();
+            }
+            if( body.in_vehicle && r.seat && !r.awaiting_respawn ) {
+                const auto try_region = [&]( map &area ) {
+                    if( !restored_cabin && realtime::rejoin_seat( area, body, *r.seat ) ) {
+                        restored_cabin = &area;
+                    }
+                };
+                try_region( get_map() );
+                if( region ) {
+                    try_region( reality_bubble() );
+                }
+                for( const auto &active : realtime::active_regions() ) {
+                    try_region( *active );
+                }
+            }
+            // Prefer the original seat in a moving vehicle. If it was
+            // taken, destroyed or unloaded, use an unoccupied safe tile.
+            if( !restored_cabin && !r.awaiting_respawn && ( body.in_vehicle ?
+                r.seat || !realtime::passenger_vehicle( get_map(), body ) : !allowed( pos ) ) ) {
+                const auto landing = nearest_spawn( pos, allowed );
+                if( !landing ) {
+                    return "occupied";
+                }
+                body.in_vehicle = false;
+                work.walking_to.reset(); // The original departure tile was no longer safe.
+                body.setpos( *landing, false );
+                body.set_realtime_tile_position( 0.5, 0.5 );
+            } else if( !restored_cabin ) {
+                body.set_realtime_tile_position( r.x - pos.x(), r.y - pos.y() );
+            }
+        }
+        r.nickname = nickname;
+        // Never reuse a retired endpoint. Any queued command for it dies with the old binding.
+        const realtime::player_id endpoint{ next_endpoint++ };
+        guest->endpoint = endpoint;
+        if( !authority.attach_guest( endpoint, *guest->player, r.heading, r.awaiting_respawn,
+                                    { &guest->terrain.surveyed, &guest->terrain.memory_dirty }, &work ) ) {
+            return "occupied";
+        }
+        // Loading and character selection do not vote on world time.
+        authority.set_guest_active( endpoint, false );
+        restored_cabin = nullptr; // detach_guest now owns cleanup.
+        const on_out_of_scope rollback( [&] {
+            if( !guests.count( key ) ) {
+                authority.detach_guest( endpoint );
+            }
+        } );
+        if( !save_guest( *guest ) ) {
+            return "save";
+        }
+        guests.emplace( key, std::move( guest ) );
+    }
+    const auto &r = guests.at( key )->record;
+    std::ostringstream buffer;
+    JsonOut out( buffer );
+    out.start_object();
+    out.member( "world", r.world );
+    out.member( "id", r.id );
+    out.member( "name", r.name );
+    out.member( "x", r.x );
+    out.member( "y", r.y );
+    out.member( "z", r.z );
+    out.end_object();
+    return buffer.str();
+}
+
+void admission_server::publish_roster()
+{
+    const auto now = clock_type::now();
+    if( now < next_roster ) {
+        return;
+    }
+    next_roster = now + std::chrono::milliseconds( 200 );
+    using chat::presence;
+    const auto status = []( const avatar &body ) {
+        return body.is_dead_state() ? presence::respawn :
+               body.in_sleep_state() ? presence::asleep : presence::online;
+    };
+    chat::observe_life( host_identity().player_id, host_identity().name, get_avatar().is_dead_state() );
+    std::vector<chat::player_row> rows{ { host_identity().name, true, true, status( get_avatar() ), 0 } };
+    std::vector<const avatar *> bodies{ &get_avatar() };
+    std::vector<std::string> owners{ host_identity().player_id };
+    const auto &members = view().members;
+    std::map<std::string, size_t> recipients;
+    for( const auto &key : join_order ) {
+        const auto member = std::find_if( members.begin(), members.end(), [&]( const auto &entry ) {
+            return !entry.host && entry.connection_id == key;
+        } );
+        if( member == members.end() ) {
+            continue;
+        }
+        auto current = presence::waiting;
+        if( !transport_open( key ) ) {
+            current = presence::reconnecting;
+        } else if( const auto guest = guests.find( key ); guest != guests.end() ) {
+            current = status( *guest->second->player );
+            chat::observe_life( member->player_id, member->name, current == presence::respawn );
+            recipients.emplace( key, rows.size() );
+        } else if( const auto stage = preparing.find( key ); stage != preparing.end() ) {
+            current = stage->second == "creating" ? presence::creating : presence::loading;
+        } else if( chat::returning( member->player_id ) ) {
+            current = presence::reconnecting;
+        }
+        rows.push_back( { member->name, false, false, current, latency_ms( key ) } );
+        owners.push_back( member->player_id );
+        bodies.push_back( recipients.count( key ) ? guests.at( key )->player.get() : nullptr );
+    }
+    // Use persistent identity, not a nickname or transport endpoint. An old
+    // color may have been reused while a returning player was away.
+    std::set<int> used;
+    for( size_t i = 0; i < rows.size(); ++i ) {
+        const int prior = marker_colors[owners[i]];
+        if( prior && used.insert( prior ).second ) {
+            rows[i].color = prior;
+        }
+    }
+    chat::assign_colors( rows );
+    for( size_t i = 0; i < rows.size(); ++i ) {
+        marker_colors[owners[i]] = rows[i].color;
+    }
+    const auto relative_to = [&]( size_t viewer ) {
+        const auto &eye = *bodies[viewer];
+        const auto offset = eye.realtime_tile_position();
+        for( size_t i = 0; i < rows.size(); ++i ) {
+            auto &row = rows[i];
+            row.self = i == viewer;
+            row.entity = 0;
+            if( row.self || !bodies[i] || bodies[i]->is_dead_state() || eye.is_dead_state() ) {
+                continue;
+            }
+            const auto &other = *bodies[i];
+            const auto delta = other.pos_abs() - eye.pos_abs();
+            const auto pos = other.realtime_tile_position();
+            row.entity = other.realtime_entity_id();
+            row.east = delta.x() + pos[0] - offset[0];
+            row.south = delta.y() + pos[1] - offset[1];
+            row.floors = delta.z();
+        }
+    };
+    relative_to( 0 );
+    chat::publish_players( rows );
+    for( const auto &[key, index] : recipients ) {
+        relative_to( index );
+        auto payload = chat::encode_players( rows );
+        auto &sent = guests.at( key )->last_roster;
+        if( sent != payload && send_message( key, kind::roster, payload ) ) {
+            sent = std::move( payload );
+        }
+    }
+}
+
+void admission_server::service()
+{
+    if( !initialized() || !view().host || !world_generator->active_world ) {
+        return;
+    }
+    const auto now = clock_type::now();
+    if( now >= next_item_refresh ) {
+        next_item_refresh = now + std::chrono::seconds( 1 );
+        if( ensure_item_index() ) {
+            items->identify( get_avatar() );
+            for( auto &entry : guests ) {
+                items->identify( *entry.second->player );
+            }
+        }
+    }
+    const auto &members = view().members;
+    for( auto it = peers.begin(); it != peers.end(); ) {
+        if( !transport_open( it->first ) ) {
+            const auto found = guests.find( it->first );
+            if( found != guests.end() ) {
+                if( !found->second->leaving ) {
+                    found->second->leaving = true;
+                    authority.set_guest_active( found->second->endpoint, false );
+                }
+                ++it;
+                continue;
+            }
+            join_order.erase( std::remove( join_order.begin(), join_order.end(), it->first ), join_order.end() );
+            preparing.erase( it->first );
+            it = peers.erase( it );
+        } else {
+            ++it;
+        }
+    }
+    for( const auto &m : members ) {
+        const auto &key = m.connection_id;
+        if( m.host || key.empty() || m.player_id.empty() ) {
+            continue;
+        }
+        if( !peers.count( key ) ) {
+            if( !send_message( key, kind::ready, initial ) ) {
+                continue;
+            }
+            peers.emplace( key, clock_type::time_point{} );
+            join_order.push_back( key );
+        }
+        if( auto found = guests.find( key ); found != guests.end() ) {
+            if( found->second->leaving ) {
+                continue;
+            }
+            // The lobby nickname is independent of the saved character name.
+            found->second->record.nickname = m.name;
+            publish( *found->second, key );
+        }
+        // Drain bursts independently of display FPS, with a per-peer work limit.
+        for( int count = 0; count < 16; ++count ) {
+            // Leave the next edge in the queue until the input budget resets.
+            // Consuming and dropping it here can lose a single click in a burst.
+            const auto active = guests.find( key );
+            if( active != guests.end() && clock_type::now() < active->second->next_command &&
+                !active->second->player->is_dead_state() ) {
+                break;
+            }
+            const auto request = receive_message( key );
+            if( !request ) {
+                // Keep TCP edges in order. The UDP decoder has no action, item,
+                // position or combat fields and feeds the same authority as TCP.
+                if( active != guests.end() && !active->second->player->is_dead_state() ) {
+                    auto &guest = *active->second;
+                    const auto packet = fp3d_lan::receive_fast( key );
+                    if( packet && packet->type == fp3d_net::fast_kind::input ) {
+                        const auto held = fp3d_net::decode_input( packet->bytes );
+                        const auto tick = authority.time().tick.value;
+                        if( held && packet->tick <= tick && tick - packet->tick <= 16 &&
+                            held->version <= authority.state_version() ) {
+                            realtime::player_command command;
+                            command.sequence = held->sequence;
+                            command.observed_tick.value = packet->tick;
+                            command.observed_version = held->version;
+                            command.movement.x = held->x;
+                            command.movement.y = held->y;
+                            command.movement.stance = static_cast<realtime::movement_stance>( held->stance );
+                            command.movement.brake = held->brake && guest.player->controlling_vehicle;
+                            command.movement.heading_degrees = held->camera;
+                            command.view_heading_degrees = std::remainder(
+                                std::atan2( held->y, held->x ) * 57.295779513 + held->camera, 360. );
+                            if( session.submit( guest.endpoint, command ) ) {
+                                guest.next_command = now + std::chrono::milliseconds( 10 );
+                                authority.set_guest_active( guest.endpoint, true );
+                            }
+                        }
+                    }
+                }
+                break;
+            }
+            if( request->type == kind::roster && !guests.count( key ) ) {
+                if( request->payload == "creating" || request->payload == "loading" ) {
+                    preparing[key] = request->payload;
+                } else if( request->payload == "waiting" ) {
+                    preparing.erase( key );
+                }
+                continue;
+            }
+            if( request->type == kind::interact && guests.count( key ) &&
+                request->payload.compare( 0, 8, "respawn:" ) == 0 ) {
+                auto &guest = *guests.at( key );
+                // Queue until the outer simulation save point. Only the owner
+                // can act, and a packet for an earlier death cannot be reused.
+                if( guest.death_tick && guest.player->is_dead_state() && !guest.respawn_near &&
+                    request->payload.size() <= 128 && now >= guest.next_command ) {
+                    guest.next_command = now + std::chrono::milliseconds( 250 );
+                    try {
+                        const auto obj = json_loader::from_string( request->payload.substr( 8 ) ).get_object();
+                        obj.allow_omitted_members();
+                        if( obj.get_member( "death" ).get_uint64() == guest.death_tick ) {
+                            guest.respawn_near = obj.get_member( "near" ).get_uint64();
+                        }
+                    } catch( const std::exception & ) {
+                        // Malformed requests have no effect.
+                    }
+                }
+                continue;
+            }
+            if( guests.count( key ) && guests.at( key )->player->is_dead_state() &&
+                ( request->type == kind::inventory || request->type == kind::interact ||
+                  request->type == kind::command ) ) {
+                continue;
+            }
+            if( request->type == kind::inventory && guests.count( key ) ) {
+                auto &guest = *guests.at( key );
+                const realtime::scoped_player_messages personal( guest.player.get() );
+                map &area = authority.guest_map( guest.endpoint );
+                const swap_map context( area );
+                const fp3d_inventory::scoped_hotbar use( guest.bar );
+                const auto result = guest.inventory.handle( *guest.player, area, request->payload,
+                                    guest.terrain.surveyed, authority.time().action_time );
+                if( !result.empty() ) {
+                    send_message( key, kind::inventory, result );
+                    guest.next_hud = {};
+                    guest.next_poses = {};
+                }
+                continue;
+            }
+            if( request && request->type == kind::interact && guests.count( key ) ) {
+                auto &guest = *guests.at( key );
+                const realtime::scoped_player_messages personal( guest.player.get() );
+                int stairs = 0;
+                std::optional<tripoint_abs_ms> walk;
+                {
+                    const swap_map context( authority.guest_map( guest.endpoint ) );
+                    const fp3d_inventory::scoped_hotbar use( guest.bar );
+                    if( !guest.terrain.interact( *guest.player, request->payload, &stairs, &walk, &authority ) ) {
+                        continue;
+                    }
+                    guest.interaction_inventory_revision = guest.inventory.revision;
+                }
+                if( walk ) {
+                    authority.guest_travel( guest.endpoint, *walk, false, stairs );
+                } else if( !stairs || authority.guest_stairs( guest.endpoint, stairs ) ) {
+                    guest.next_map = {};
+                    guest.next_poses = {};
+                    guest.next_hud = {};
+                }
+                continue;
+            }
+            if( request && request->type == kind::chat && guests.count( key ) ) {
+                chat::accept( key, request->payload );
+                continue;
+            }
+            if( request && request->type == kind::resync && guests.count( key ) ) {
+                // Keep action revisions monotonic across a full resync.
+                guests.at( key )->terrain.force_full = true;
+                guests.at( key )->last_roster.clear();
+                guests.at( key )->resend_creatures = true;
+                guests.at( key )->next_map = {};
+                guests.at( key )->environment.reset();
+                guests.at( key )->outfits.clear();
+                guests.at( key )->next_hud = {};
+                continue;
+            }
+            if( request && request->type == kind::command && request->payload.size() <= 512 &&
+                guests.count( key ) ) {
+                auto &guest = *guests.at( key );
+                const auto now = clock_type::now();
+                if( now < guest.next_command ) {
+                    continue;
+                }
+                guest.next_command = now + std::chrono::milliseconds( 10 );
+                try {
+                    const auto obj = json_loader::from_string( request->payload ).get_object();
+                    obj.allow_omitted_members();
+                    realtime::player_command command;
+                    command.sequence = obj.get_member( "sequence" ).get_uint64();
+                    command.observed_tick.value = obj.get_member( "tick" ).get_uint64();
+                    command.observed_version = obj.get_member( "version" ).get_uint64();
+                    command.movement.x = obj.get_int( "x" );
+                    command.movement.y = obj.get_int( "y" );
+                    command.movement.brake = obj.get_bool( "brake", false ) && guest.player->controlling_vehicle;
+                    const int stance = obj.get_int( "stance" );
+                    const auto heading = obj.get_float( "heading" );
+                    if( stance >= 0 && stance <= 3 && std::isfinite( heading ) &&
+                        command.movement.x >= -1 && command.movement.x <= 1 &&
+                        command.movement.y >= -1 && command.movement.y <= 1 ) {
+                        command.movement.stance = static_cast<realtime::movement_stance>( stance );
+                        command.view_heading_degrees = heading;
+                        const auto movement_heading = obj.get_float( "camera", 0.f );
+                        if( !std::isfinite( movement_heading ) || std::abs( movement_heading ) > 360.f ) {
+                            continue;
+                        }
+                        command.movement.heading_degrees = movement_heading;
+                        if( obj.has_member( "primary" ) ) {
+                            const auto primary = obj.get_array( "primary" );
+                            if( primary.size() != 3 ) {
+                                continue;
+                            }
+                            const double bearing = primary.get_float( 0 );
+                            if( !std::isfinite( bearing ) || std::abs( bearing ) > 360.0 ) {
+                                continue;
+                            }
+                            command.combat.heading_degrees = bearing;
+                            command.combat.primary_pressed = primary[1].get_bool();
+                            command.combat.primary_held = primary[2].get_bool();
+                            command.view_heading_degrees = bearing;
+                        }
+                        command.combat.cycle_fire_mode = obj.get_bool( "cycle_mode", false );
+                        if( obj.has_member( "aim" ) ) {
+                            const auto aim = obj.get_array( "aim" );
+                            if( ( aim.size() != 3 && aim.size() != 4 ) || !obj.has_member( "primary" ) ) {
+                                continue;
+                            }
+                            const auto origin = guest.player->pos_abs();
+                            const int x = aim.get_int( 0 );
+                            const int y = aim.get_int( 1 );
+                            const int z = aim.get_int( 2 );
+                            // Check absolute coordinates before any map conversion.
+                            if( std::abs( x - double( origin.x() ) ) > 65 ||
+                                std::abs( y - double( origin.y() ) ) > 65 || z != origin.z() ) {
+                                continue;
+                            }
+                            if( aim.size() == 4 ) {
+                                command.combat.aim_camera_pitch_degrees = aim.get_float( 3 );
+                            }
+                            command.combat.aim_held = true;
+                            command.combat.aim_point = realtime::world_position{ x + .5, y + .5, z };
+                        }
+                        if( session.submit( guest.endpoint, command ) ) {
+                            authority.set_guest_active( guest.endpoint, true );
+                        }
+                    }
+                } catch( const std::exception & ) {
+                    // Invalid input has no effects. Movement also expires without a fresh command.
+                }
+            } else if( request && request->type == kind::characters_request && request->payload == world_id() &&
+                clock_type::now() >= peers.at( key ) ) {
+                peers.at( key ) = clock_type::now() + std::chrono::milliseconds( 250 );
+                send_message( key, kind::characters,
+                                        character_list( *world_generator->active_world, m.player_id, rules_digest ) );
+            } else if( request && ( request->type == kind::create || request->type == kind::resume ) ) {
+                std::string result = "busy";
+                if( clock_type::now() >= peers.at( key ) ) {
+                    peers.at( key ) = clock_type::now() + std::chrono::milliseconds( 500 );
+                    try {
+                        const realtime::scoped_player_messages personal( nullptr );
+                        result = admit( key, m.player_id, m.name, request->type == kind::create,
+                                        request->payload );
+                    } catch( const std::exception & ) {
+                        result = "invalid";
+                    }
+                }
+                if( send_message( key, request->type, result ) && guests.count( key ) &&
+                    !guests.at( key )->announced ) {
+                    guests.at( key )->announced = true;
+                    chat::add( key, guests.at( key )->player->realtime_entity_id() );
+                    chat::joined( m.player_id, guests.at( key )->record.id, m.name );
+                }
+            }
+        }
+    }
+    publish_roster();
+}
+
+void admission_client::report_preparation( const std::string &status ) const
+{
+    if( !connection.empty() && admitted.id.empty() ) {
+        send_message( connection, kind::roster, status );
+    }
+}
+
+bool admission_client::play_program()
+{
+    auto &screen = world_view;
+    if( !screen.requested_program || screen.death_tick || screen.inventory || screen.menu ||
+        chat::typing() ||
+        screen.requested_program != screen.program || !screen.game_job || admitted.id.empty() ) {
+        return false;
+    }
+    const int choice = std::exchange( screen.requested_program, 0 );
+    const auto job = screen.game_job;
+    const auto peer = connection;
+    const auto *name = portable_program( choice );
+    if( !name ) {
+        return false;
+    }
+    // This is called outside the outer ImGui frame. Keep receiving world
+    // updates from the normal input pump while the native game owns the keys.
+    const auto current = [&] {
+        return connection == peer && !admitted.id.empty() && !screen.death_tick &&
+               screen.game_job == job && screen.program == choice;
+    };
+    realtime::modal_input_state modal;
+    modal.idle = [&] {
+        fp3d_multiplayer::tick();
+        service();
+        return current();
+    };
+    auto previous = realtime::exchange_modal_input( std::move( modal ) );
+    running_program = true;
+    const on_out_of_scope restore( [&] {
+        running_program = false;
+        realtime::exchange_modal_input( std::move( previous ) );
+    } );
+    // Only the activity handler on the host grants morale for paid minutes.
+    // Local minigame scores are never accepted as character state.
+    std::map<std::string, std::string> result;
+    int score = 0;
+    // The guest still runs inside the lobby. Keep its menu and Enter shortcut
+    // out of the native game, including nested prompts such as difficulty.
+    const auto backdrop = std::make_shared<background_pane>();
+    chat::block_input_while_open( backdrop );
+    play_videogame( name, result, score );
+    if( current() ) {
+        cancel_work();
+    }
+    return true;
+}
+
+bool rejoin_target::matches( method selected, const lobby_view &lobby ) const
+{
+    return selected == provider && !lobby.host && !session.empty() && session == lobby.session_id &&
+           !code.empty() && code == lobby.code && !lobby.members.empty() && lobby.members.front().host &&
+           !host.empty() && host == lobby.members.front().player_id && !owner.empty() &&
+           std::any_of( lobby.members.begin(), lobby.members.end(), [&]( const auto &member ) {
+        return member.self && !member.host && member.player_id == owner;
+    } );
+}
+
+bool rejoin_target::offered( const std::string &id, const std::vector<character_record> &list ) const
+{
+    return world == id && !world.empty() && !character.empty() &&
+           std::count_if( list.begin(), list.end(), [&]( const auto &row ) {
+        return row.id == character;
+    } ) == 1;
+}
+
+void admission_client::remember_room()
+{
+    const auto &room = view();
+    const auto self = std::find_if( room.members.begin(), room.members.end(),
+    []( const auto &member ) { return member.self; } );
+    if( self != room.members.end() && !self->name.empty() && !verified_rules.empty() ) {
+        resume = rejoin_target{ selected_method(), room.code, room.session_id, room.members.front().player_id,
+                                self->player_id, self->name, admitted.world, admitted.id, verified_rules };
+    }
+}
+
+void admission_client::cancel_reconnect()
+{
+    if( rejoining ) {
+        leave();
+        chat::clear();
+        *this = {};
+    }
+}
+
+void admission_client::lost_transport()
+{
+    const auto &room = view();
+    const bool transient = room.error == issue::room_timeout ||
+                           ( !room.host && !room.code.empty() && room.error != issue::closed );
+    auto target = std::move( resume );
+    const auto until = rejoining ? retry_until : clock_type::now() + std::chrono::seconds( 30 );
+    // Only completed lines survive an automatic reconnect. Keep them off the
+    // lobby HUD until the original room, rules and character are verified.
+    auto history = rejoining ? std::move( resume_chat ) : chat::take_history();
+    *this = {};
+    if( transient && target && target->provider == selected_method() ) {
+        if( !room.code.empty() ) {
+            leave();
+        }
+        rejoining = true;
+        resume_chat = std::move( history );
+        resume = std::move( target );
+        retry_at = clock_type::now() + std::chrono::seconds( 1 );
+        retry_until = until;
+    }
+}
+
+bool admission_client::retry_transport()
+{
+    const auto now = clock_type::now();
+    const auto &room = view();
+    if( room.error == issue::closed ) {
+        // Keep the provider's closure message visible in the lobby.
+        *this = {};
+        return false;
+    }
+    if( !resume || now >= retry_until || selected_method() != resume->provider || failed ||
+        ( !error.empty() && error != "busy" && error != "occupied" ) ) {
+        cancel_reconnect();
+        recovery_failed = true;
+        return false;
+    }
+    if( room.pending ) {
+        return false;
+    }
+    if( room.code.empty() ) {
+        if( !connection.empty() ) {
+            lost_transport();
+        } else if( now >= retry_at ) {
+            retry_at = now + std::chrono::seconds( 3 );
+            join( resume->code, resume->nickname );
+        }
+        return false;
+    }
+    if( room.members.empty() ) {
+        return false;
+    }
+    if( !resume->matches( selected_method(), room ) || ( ready() && world_id != resume->world ) ) {
+        cancel_reconnect();
+        recovery_failed = true;
+        return false;
+    }
+    if( ready() && !waiting && now >= retry_at ) {
+        retry_at = now + std::chrono::seconds( 1 );
+        if( !choosing ) {
+            request();
+        } else if( resume->offered( world_id, characters ) && verified_rules == resume->rules ) {
+            enter( resume->character );
+        } else {
+            cancel_reconnect();
+            recovery_failed = true;
+            return false;
+        }
+    }
+    return true;
+}
+
+void admission_client::service()
+{
+    if( rejoining && !retry_transport() ) {
+        return;
+    }
+    const auto &room = view();
+    if( room.host || room.code.empty() || room.members.empty() ||
+        !transport_open( room.members.front().connection_id ) ) {
+        if( !connection.empty() ) {
+            lost_transport();
+        }
+        return;
+    }
+    const auto &host = room.members.front();
+    if( !connection.empty() && connection != host.connection_id ) {
+        lost_transport();
+        return;
+    }
+    if( connection.empty() ) {
+        chat::clear();
+        recovery_failed = false;
+        connection = host.connection_id;
+    }
+    if( waiting && clock_type::now() > deadline ) {
+        waiting = false;
+        failed = true;
+    }
+    if( !running_program ) {
+        world_view.service_menu( connection );
+    }
+    if( world_view.return_to_lobby ) {
+        leave();
+        chat::clear();
+        *this = {};
+        return;
+    }
+    if( !admitted.id.empty() && fp3d_lan::hybrid( connection ) ) {
+        const double jitter = fp3d_lan::traffic_stats( connection ).jitter;
+        while( const auto packet = fp3d_lan::receive_fast( connection ) ) {
+            world_view.apply_fast( *packet, jitter );
+        }
+        // Pump a recent held sample at network cadence, even between draw calls.
+        world_view.flush_motion( connection );
+    }
+    // Drain bursts independently of display FPS, with a per-peer work limit.
+    for( int count = 0; count < 16; ++count ) {
+        const auto msg = receive_message( connection );
+        if( !msg ) {
+            return;
+        }
+        try {
+            if( !admitted.id.empty() && msg->type == kind::chat ) {
+                chat::accept( connection, msg->payload );
+            } else if( !admitted.id.empty() && msg->type == kind::roster ) {
+                chat::receive_players( msg->payload );
+            } else if( !admitted.id.empty() && msg->type == kind::inventory ) {
+                world_view.receive_inventory( msg->payload );
+            } else if( !admitted.id.empty() && msg->type == kind::creatures ) {
+                if( !world_view.apply_creatures( msg->payload ) ) {
+                    send_message( connection, kind::resync, world_id );
+                }
+            } else if( !admitted.id.empty() && msg->type == kind::poses ) {
+                if( !world_view.apply_poses( msg->payload ) ) {
+                    send_message( connection, kind::resync, world_id );
+                }
+            } else if( !admitted.id.empty() && ( msg->type == kind::snapshot || msg->type == kind::delta ) ) {
+                if( !world_view.apply_terrain( msg->payload, msg->type == kind::snapshot ) ) {
+                    send_message( connection, kind::resync, world_id );
+                } else if( world_view.inventory ) {
+                    world_view.inventory->sightings = world_view.terrain.sightings;
+                }
+            } else if( msg->type == kind::ready ) {
+                const JsonObject obj = json_loader::from_string( msg->payload ).get_object();
+                obj.allow_omitted_members();
+                const auto id = obj.get_string( "world" );
+                if( fp3d_identity::valid_uuid( id ) && obj.get_member( "tick" ).get_uint64() &&
+                    obj.get_member( "host" ).get_uint64() && std::isfinite( obj.get_float( "x" ) ) &&
+                    std::isfinite( obj.get_float( "y" ) ) ) {
+                    world_id = id;
+                }
+            } else if( waiting && entering && ( msg->type == kind::create || msg->type == kind::resume ) ) {
+                waiting = false;
+                if( msg->payload.empty() || msg->payload.front() != '{' ) {
+                    error = msg->payload.empty() ? "invalid" : msg->payload;
+                    return;
+                }
+                const auto obj = json_loader::from_string( msg->payload ).get_object();
+                character_record r;
+                r.world = obj.get_string( "world" );
+                r.id = obj.get_string( "id" );
+                r.name = obj.get_string( "name" );
+                r.x = obj.get_float( "x" );
+                r.y = obj.get_float( "y" );
+                r.z = obj.get_int( "z" );
+                if( world_id != r.world || !fp3d_identity::valid_uuid( r.id ) || r.name.size() > 256 ||
+                    !std::isfinite( r.x ) || !std::isfinite( r.y ) ) {
+                    failed = true;
+                    return;
+                }
+                if( rejoining && ( msg->type != kind::resume || !resume ||
+                                   r.world != resume->world || r.id != resume->character ) ) {
+                    failed = true;
+                    return;
+                }
+                admitted = std::move( r );
+                chat::begin( connection, rejoining ? std::move( resume_chat ) : std::deque<std::string>{} );
+                rejoining = false;
+                remember_room();
+                send_message( connection, kind::resync, world_id );
+                draft.clear();
+            } else if( waiting && !entering && msg->type == kind::characters ) {
+                const JsonObject obj = json_loader::from_string( msg->payload ).get_object();
+                obj.allow_omitted_members();
+                if( obj.get_string( "world" ) != world_id ) {
+                    return;
+                }
+                std::vector<character_record> rows;
+                for( const JsonObject row : obj.get_array( "characters" ) ) {
+                    row.allow_omitted_members();
+                    character_record r;
+                    r.id = row.get_string( "id" );
+                    r.name = row.get_string( "name" );
+                    r.profession = row.get_string( "profession" );
+                    r.x = row.get_float( "x" );
+                    r.y = row.get_float( "y" );
+                    r.z = row.get_int( "z" );
+                    r.last_played = row.get_member( "last" ).get_int64();
+                    r.awaiting_respawn = row.get_bool( "dead" );
+                    if( !fp3d_identity::valid_uuid( r.id ) || !std::isfinite( r.x ) || !std::isfinite( r.y ) ||
+                        r.name.size() > 512 || r.profession.size() > 512 ) {
+                        return;
+                    }
+                    rows.push_back( std::move( r ) );
+                }
+                verified_rules.clear();
+                if( rejoining ) {
+                    if( !resume || !matching_rules( obj, resume->rules ) ) {
+                        failed = true;
+                        return;
+                    }
+                    verified_rules = resume->rules;
+                }
+                settings = msg->payload;
+                characters = std::move( rows );
+                waiting = false;
+                choosing = true;
+            }
+        } catch( const std::exception & ) {
+            waiting = false;
+            failed = true;
+        }
+    }
+}
+
+bool admission_client::enter( const std::string &choice )
+{
+    if( waiting || !choosing || !ready() || verified_rules.empty() || !admitted.id.empty() ) {
+        return false;
+    }
+    std::ostringstream buffer;
+    JsonOut out( buffer );
+    out.start_object();
+    out.member( "world", world_id );
+    write_rules( out, verified_rules );
+    out.member( "choice", choice );
+    if( !draft.empty() ) {
+        out.member( "draft", draft );
+    }
+    out.end_object();
+    entering = true;
+    error.clear();
+    waiting = send_message( connection, draft.empty() ? kind::resume : kind::create, buffer.str() );
+    failed = !waiting;
+    deadline = clock_type::now() + std::chrono::seconds( 30 );
+    return waiting;
+}
+
+bool admission_client::request()
+{
+    if( waiting || !ready() ) {
+        return false;
+    }
+    entering = false;
+    error.clear();
+    waiting = send_message( connection, kind::characters_request, world_id );
+    failed = !waiting;
+    deadline = clock_type::now() + std::chrono::seconds( 15 );
+    return waiting;
+}
+
+bool admission_client::configure( WORLD &world )
+{
+    verified_rules.clear();
+    if( !choosing || settings.empty() ) {
+        return false;
+    }
+    try {
+        const JsonObject obj = json_loader::from_string( settings ).get_object();
+        obj.allow_omitted_members();
+        std::vector<mod_id> mods;
+        for( const std::string id : obj.get_array( "mods" ) ) {
+            const mod_id mod( id );
+            if( !mod.is_valid() || std::find( mods.begin(), mods.end(), mod ) != mods.end() ) {
+                return false;
+            }
+            mods.push_back( mod );
+        }
+        if( mods.empty() ) {
+            return false;
+        }
+        world.active_mod_order = std::move( mods );
+        world.load_options( obj.get_array( "options" ) );
+        const auto digest = room_rules( world );
+        if( !matching_rules( obj, digest ) ) {
+            return false;
+        }
+        verified_rules = digest;
+        return true;
+    } catch( const std::exception & ) {
+        return false;
+    }
+}
+}

@@ -35,6 +35,7 @@ void eat_or_use( avatar &you, item_location loc );
 bool move( avatar &you, map &m, const tripoint_rel_ms &d );
 /** Handles swimming by the player. Called by avatar_action::move(). */
 void swim( map &m, avatar &you, const tripoint_bub_ms &p );
+bool confirm_water_entry( avatar &you );
 
 void autoattack( avatar &you, map &m );
 

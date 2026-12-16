@@ -12,6 +12,8 @@ extern std::string choice;
 extern std::string report;
 extern std::uint64_t selection_revision;
 std::filesystem::path root_path();
+std::string read_choice( const std::filesystem::path &config, const std::filesystem::path &packs );
+bool write_choice( const std::filesystem::path &config, const std::string &id );
 void restore_choice();
 }
 #endif

@@ -14365,6 +14365,33 @@ msgstr "安全"
 msgid "Off"
 msgstr "关"
 
+msgid "Modern realtime mode"
+msgstr "现代实时模式"
+
+msgid "Real minutes per game day"
+msgstr "游戏一天对应的现实分钟"
+
+msgid "Experimental. Playing requires the modern simulation."
+msgstr "实验功能。进入世界需要现代实时模拟支持。"
+
+msgid "This build cannot play modern realtime worlds yet."
+msgstr "此版本暂时无法游玩现代实时世界。"
+
+msgid "Realtime sound marker duration"
+msgstr "实时声音标记时长"
+
+msgid "How long heard sounds remain marked in modern realtime worlds, in real seconds."
+msgstr "现代实时世界里声音标记显示的现实秒数。"
+
+msgid "You are being laser-targeted!"
+msgstr "你被激光瞄准了！"
+
+msgid "No ammunition available to reload."
+msgstr "没有可用于装填的弹药。"
+
+msgid "The reload was interrupted because the weapon or ammunition is out of reach."
+msgstr "武器或弹药已超出触及范围，装填中断。"
+
 #: src/display.cpp:458 src/options.cpp:2857
 msgid "On"
 msgstr "开"
@@ -706420,3 +706447,69 @@ msgstr "先缩小镜头规划路线，选择交互目标时再放大。"
 
 msgid "Check doors, corners, and your retreat route before moving deeper indoors."
 msgstr "深入室内前，先确认门口、拐角和撤退路线。"
+
+msgid "You can't pick up an item that belongs to someone else."
+msgstr "你不能拾取属于别人的物品。"
+
+msgid "The item is out of reach."
+msgstr "物品已无法触及。"
+
+msgid "The item is no longer available."
+msgstr "物品已不在原处。"
+
+msgid "The items could no longer be dropped here."
+msgstr "这些物品已无法丢在此处。"
+
+msgid "You can't do that right now."
+msgstr "当前无法执行此操作。"
+
+msgid "The item operation could not be started."
+msgstr "未能开始操作物品。"
+
+msgid "Put down your current weapon before wielding another item."
+msgstr "请先放下当前武器，再持握其他物品。"
+
+msgid "You can't wield that item."
+msgstr "你无法持握该物品。"
+
+msgid "You need enough materials and tool charges to finish this craft."
+msgstr "你需要有足够的材料和工具电量才能完成制作。"
+
+msgid "This craft needs available materials that can be used without a prompt."
+msgstr "这项制作需要可直接使用的材料。"
+
+msgid "There is no suitable place to set down this craft."
+msgstr "附近没有适合放置半成品的位置。"
+
+msgid "Crafting stopped because the in-progress item needs replacement components."
+msgstr "半成品需要补充材料，制作已停止。"
+
+msgid "You can't continue this craft right now."
+msgstr "当前无法继续这项制作。"
+
+msgid "operating a door"
+msgstr "操作门"
+
+msgid "Opening the door"
+msgstr "开门中"
+
+msgid "Closing the door"
+msgstr "关门中"
+
+msgid "Door operation interrupted."
+msgstr "开关门操作已中断。"
+
+msgid "You can't operate that door right now."
+msgstr "当前无法开关这扇门。"
+
+msgid "Point at a nearby door to interact with it."
+msgstr "请指向附近的门再进行操作。"
+
+msgid "Stop the vehicle before stepping out."
+msgstr "请先停车再下车。"
+
+msgid "There is no room to step out of this vehicle."
+msgstr "附近没有可以下车的位置。"
+
+msgid "You can't take control of this vehicle right now."
+msgstr "当前无法驾驶这辆车。"

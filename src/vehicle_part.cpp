@@ -7,6 +7,7 @@
 
 #include "ammo.h"
 #include "character.h"
+#include "creature_tracker.h"
 #include "debug.h"
 #include "enums.h"
 #include "fault.h"
@@ -461,7 +462,11 @@ bool vehicle_part::can_reload( const item &obj ) const
         return ammo_remaining( ) < ammo_capacity( a_val->type );
     }
 
-    // Nothing in tank
+    // Some drinks have no ammo type. A later batch of a live pour must
+    // still fit the same volume and weight limits as the first batch.
+    if( is_tank() && g && get_creature_tracker().continuous_projection() ) {
+        return ammo_remaining() < item_capacity( ammo_current() );
+    }
     return ammo_capacity( obj.ammo_type() ) > 0;
 }
 
@@ -492,8 +497,10 @@ bool vehicle_part::fill_with( item &liquid, int qty )
     int charges_max = 0;
     if( cata::value_ptr<islot_ammo> a_val = item::find_type( ammo_current() )->ammo ) {
         charges_max = ammo_capacity( a_val->type ) - ammo_remaining( );
+    } else if( is_tank() && !liquid.is_ammo() && g &&
+               get_creature_tracker().continuous_projection() ) {
+        charges_max = item_capacity( liquid.typeId() ) - ammo_remaining();
     } else {
-        // Nothing in tank
         charges_max = ammo_capacity( liquid.ammo_type() );
     }
     qty = qty < liquid.charges ? qty : liquid.charges;

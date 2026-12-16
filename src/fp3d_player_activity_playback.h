@@ -17,11 +17,16 @@ struct activity_event {
     std::uint64_t sequence;
 };
 
+enum class magazine_change { none, insert, swap };
+
 struct activity_input {
     std::optional<activity_action> full_body;
     std::optional<activity_action> upper_body;
     std::optional<activity_event> one_shot;
     bool stationary = true;
+    std::optional<float> reload_progress;
+    magazine_change magazine = magazine_change::none;
+    activity_action reload_clip = activity_action::reload;
 };
 
 struct activity_sample {
@@ -33,15 +38,23 @@ struct activity_sample {
 using activity_durations = std::array<float, activity_clips.size()>;
 using activity_layers = std::array<activity_sample, 6>;
 
-inline float aiming_body_pitch( const activity_layers &layers, float view_pitch )
+inline float aiming_weight( const activity_layers &layers )
 {
     float blend = 0.f;
     for( const auto &sample : layers ) {
-        if( sample.action == activity_action::aim || sample.action == activity_action::fire ) {
+        if( sample.action == activity_action::aim || sample.action == activity_action::fire ||
+            sample.action == activity_action::long_fire || sample.action == activity_action::long_aim ||
+            sample.action == activity_action::bow_aim ||
+            sample.action == activity_action::bow_release ) {
             blend += ( 1.f - blend ) * sample.weight;
         }
     }
-    return blend * std::clamp( view_pitch * .8f, -45.f, 45.f );
+    return blend;
+}
+
+inline float aiming_body_pitch( const activity_layers &layers, float view_pitch )
+{
+    return aiming_weight( layers ) * std::clamp( view_pitch * .8f, -45.f, 45.f );
 }
 
 inline bool rest_pose_action( activity_action action )
@@ -64,6 +77,26 @@ inline float upright_head_pitch( const activity_layers &layers, float pitch )
 class activity_playback
 {
     public:
+        void change_held_item() {
+            // Cancel only the previous prop's transient pose. Preserve movement,
+            // unrelated interactions, and the sequence of the last consumed event.
+            if( one_shot_.current ) {
+                switch( one_shot_.current->action ) {
+                    case activity_action::fire:
+                    case activity_action::reload:
+                    case activity_action::long_fire:
+                    case activity_action::long_reload:
+                    case activity_action::bow_release:
+                    case activity_action::bow_ready:
+                    case activity_action::crossbow_reload:
+                        one_shot_ = layer{};
+                        break;
+                    default:
+                        break;
+                }
+            }
+        }
+
         activity_layers update( std::uint64_t now, const activity_input &input,
                                 const activity_durations &durations, bool dead ) {
             if( dead ) {
@@ -80,6 +113,21 @@ class activity_playback
             auto &shot = one_shot_;
             if( input.full_body == activity_action::sleep || input.full_body == activity_action::lie_down ) {
                 shot = layer{};
+                return result;
+            }
+            if( input.reload_progress && !input.full_body ) {
+                // Sample the live activity directly. A paused or interrupted
+                // activity must never leave a second, wall-clock clip playing.
+                shot = layer{};
+                if( input.one_shot ) {
+                    seen_event_ = input.one_shot->sequence;
+                }
+                const float progress = std::clamp( *input.reload_progress, 0.f, 1.f );
+                const float length = duration( durations, input.reload_clip );
+                if( length > 0.f && progress < 1.f ) {
+                    const float weight = std::min( { 1.f, progress * 12.f, ( 1.f - progress ) * 12.f } );
+                    result[5] = { input.reload_clip, length * progress, weight };
+                }
                 return result;
             }
             shot.advance( seconds, durations, false );

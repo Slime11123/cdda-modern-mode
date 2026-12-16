@@ -1,5 +1,13 @@
 #include "fp3d_hud.h"
 #if defined(TILES) && defined(ENABLE_FP3D)
+#include <chrono>
+#include <sstream>
+#include "json.h"
+#include "json_loader.h"
+#include "realtime_vehicle.h"
+#include "vehicle.h"
+#include "vpart_range.h"
+#include <string>
 #include <vector>
 #include "action.h"
 #include "avatar.h"
@@ -19,6 +27,12 @@
 #include "player_activity.h"
 #include "player_helpers.h"
 #include "rng.h"
+#include "creature_tracker.h"
+#include "realtime_modal_input.h"
+#include "realtime_player_simulation.h"
+#include "scent_map.h"
+#include "timed_event.h"
+#include "weather.h"
 
 TEST_CASE( "fp3d_navigation_display_preserves_native_route_and_move_costs", "[fp3d][navigation]" )
 {
@@ -206,6 +220,202 @@ TEST_CASE( "fp3d_map_uses_native_travel_confirmation_and_activity_routes", "[fp3
         CHECK( you.omt_path == previous );
         CHECK_FALSE( you.activity );
         CHECK( you.get_moves() == 20000 );
+    }
+    SECTION( "confirmed ground navigation uses one continuous chassis step" ) {
+        using namespace realtime;
+        using namespace std::chrono_literals;
+        restore_on_out_of_scope restore_calendar( calendar::turn );
+        const std::string outcome = GENERATE( "arrive", "brake", "steer", "cancel", "control",
+                                             "wall", "view", "turn", "blind" );
+        const auto origin = here.get_bub( midpoint( project_bounds<coords::ms>( source ) ) );
+        for( int x = -6; x <= 32; ++x ) {
+            for( int y = -6; y <= ( outcome == "turn" ? 32 : 6 ); ++y ) {
+                here.ter_set( origin + tripoint_rel_ms( x, y, 0 ), ter_id( "t_pavement" ) );
+            }
+        }
+        you.setpos( here, origin + tripoint_rel_ms::north * 5 );
+        auto *car = here.add_vehicle( vproto_id( "car" ), origin, 0_degrees, 100, 0, false );
+        REQUIRE( car );
+        on_out_of_scope cleanup( [&] {
+            you.remove_effect( efftype_id( "blind" ) );
+            if( you.in_vehicle ) {
+                here.unboard_vehicle( you.pos_bub( here ) );
+            }
+            you.controlling_vehicle = false;
+            clear_vehicles();
+        } );
+        const auto controls = car->get_avail_parts( "CONTROLS" );
+        REQUIRE( controls.begin() != controls.end() );
+        const auto driver = *controls.begin();
+        here.board_vehicle( driver.pos_bub( here ), &you );
+        you.controlling_vehicle = true;
+        car->engine_on = true;
+        car->is_locked = false;
+        here.build_map_cache( 0, true );
+        here.update_visibility_cache( 0 );
+        REQUIRE( driven_vehicle( here, you ) == car );
+        REQUIRE( driving_path( here, you, destination ).empty() );
+        constexpr player_id player{ 1 };
+        native_player_simulation authority( *g, here, you, get_creature_tracker(), get_weather(),
+                                            get_timed_events(), get_scent(), player, 50 );
+        authority.set_2d_vehicle_controls( true );
+        car->engine_on = false;
+        REQUIRE( driving_path( here, you, destination ).empty() );
+        car->engine_on = true;
+        auto route = driving_path( here, you, destination );
+        REQUIRE( route.size() == 2 );
+        REQUIRE( route.back() == source );
+        const auto finish = outcome == "turn" ? destination + tripoint_rel_omt( 0, 1, 0 ) : destination;
+        if( outcome == "turn" ) {
+            route.insert( route.begin(), finish );
+        }
+        const auto start = ground_vehicle_pose( *car );
+        you.omt_path = route;
+        authority.step( 50ms, {} );
+        CHECK( ground_vehicle_pose( *car ).x == start.x );
+        CHECK_FALSE( you.activity );
+        REQUIRE( begin_autodrive( here, you, route ) );
+        REQUIRE( you.activity.id() == activity_id( "ACT_AUTODRIVE" ) );
+        REQUIRE_FALSE( car->is_autodriving );
+        if( outcome == "wall" ) {
+            for( int y = -6; y <= 6; ++y ) {
+                here.ter_set( origin + tripoint_rel_ms( 10, y, 0 ), ter_id( "t_wall" ) );
+            }
+        }
+        authority.step( 50ms, {} );
+        const auto moved = ground_vehicle_pose( *car );
+        REQUIRE( moved.x > start.x );
+        CHECK( moved.x - start.x <= 0.25 );
+        CHECK( moved.y == Approx( start.y ) );
+        REQUIRE( you.activity );
+        CHECK_FALSE( authority.checkpoint().walking_overmap );
+        if( outcome == "brake" || outcome == "steer" || outcome == "cancel" ) {
+            player_command command;
+            command.sequence = 1;
+            command.movement.brake = outcome == "brake";
+            command.movement.x = outcome == "steer" ? 1 : 0;
+            command.combat.cancel_pressed = outcome == "cancel";
+            authority.step( 50ms, { { player, command } } );
+            if( outcome == "brake" ) {
+                CHECK( ground_vehicle_pose( *car ).speed < moved.speed );
+            }
+        } else if( outcome == "control" || outcome == "view" ) {
+            if( outcome == "control" ) {
+                car->part( driver.part_index() ).realtime_part_id = ++car->realtime_last_part;
+            } else {
+                authority.set_2d_vehicle_controls( false );
+            }
+            authority.step( 50ms, {} );
+        } else {
+            std::ostringstream data;
+            JsonOut out( data );
+            you.activity.serialize( out );
+            player_activity loaded;
+            loaded.deserialize( json_loader::from_string( data.str() ).get_object() );
+            REQUIRE( loaded.id() == you.activity.id() );
+            REQUIRE( loaded.coords == you.activity.coords );
+            REQUIRE( loaded.str_values == you.activity.str_values );
+            you.activity = loaded;
+            if( outcome == "blind" ) {
+                you.add_effect( efftype_id( "blind" ), 1_hours );
+            }
+            for( int tick = 0; tick < 650 && you.activity; ++tick ) {
+                const auto before = ground_vehicle_pose( *car );
+                authority.step( 50ms, {} );
+                CHECK( ground_vehicle_pose( *car ).x - before.x <= 0.25 );
+            }
+            CHECK( car->velocity == 0 );
+            if( outcome == "wall" ) {
+                CHECK( ground_vehicle_pose( *car ).x < start.x + 9.0 );
+                CHECK( here.ter( origin + tripoint_rel_ms( 10, 0, 0 ) ) == ter_id( "t_wall" ) );
+            } else if( outcome == "blind" ) {
+                CHECK( car->pos_abs_omt() == source );
+            } else {
+                CHECK( car->pos_abs_omt() == finish );
+                if( outcome == "turn" ) {
+                    CHECK( ground_vehicle_pose( *car ).heading == Approx( 90.0 ).margin( 6.0 ) );
+                }
+            }
+        }
+        CHECK_FALSE( you.activity );
+        CHECK( you.omt_path.empty() );
+        CHECK( you.in_vehicle );
+        CHECK( you.controlling_vehicle );
+    }
+    SECTION( "live full map only hands off confirmed routes to continuous movement" ) {
+        using namespace realtime;
+        using namespace std::chrono_literals;
+        restore_on_out_of_scope restore_calendar( calendar::turn );
+        REQUIRE( native_menu_action( ACTION_MAP ) );
+        here.build_map_cache( 0, true );
+        constexpr player_id player{ 1 };
+        you.omt_path = path;
+        const std::string outcome = GENERATE( "stale", "level", "cancel", "arrive" );
+        save_checkpoint saved;
+        {
+            native_player_simulation authority( *g, here, you, get_creature_tracker(), get_weather(),
+                                                get_timed_events(), get_scent(), player, 50 );
+            const auto start = authority.player_position();
+            authority.step( 50ms, {} );
+            CHECK_FALSE( authority.local_travel_active() );
+            CHECK_FALSE( authority.checkpoint().walking_overmap );
+            CHECK( authority.player_position() == start );
+            CHECK( you.omt_path == path );
+            player_activity request( activity_id( "ACT_TRAVELLING" ) );
+            request.str_values = { "realtime_overmap" };
+            request.placement = you.pos_abs();
+            if( outcome == "stale" ) {
+                request.placement += tripoint_rel_ms::east;
+                you.assign_activity( request );
+                authority.step( 50ms, {} );
+                CHECK_FALSE( you.activity );
+                CHECK_FALSE( authority.local_travel_active() );
+                CHECK( you.omt_path.empty() );
+                CHECK( authority.player_position() == start );
+                return;
+            }
+            if( outcome == "level" ) {
+                you.omt_path.front().z() += 1;
+                you.assign_activity( request );
+                authority.step( 50ms, {} );
+                CHECK_FALSE( you.activity );
+                CHECK_FALSE( authority.local_travel_active() );
+                CHECK( you.omt_path.empty() );
+                return;
+            }
+            you.assign_activity( request );
+            authority.step( 50ms, {} );
+            REQUIRE_FALSE( you.activity );
+            REQUIRE_FALSE( you.has_destination() );
+            REQUIRE( authority.local_travel_active() );
+            REQUIRE_FALSE( you.omt_path.empty() );
+            CHECK( you.omt_path.front() == destination );
+            CHECK_FALSE( authority.player_position() == start );
+            CHECK( you.pos_abs() == request.placement );
+            saved = authority.checkpoint();
+            REQUIRE( saved.walking_overmap );
+        }
+        native_player_simulation resumed( *g, here, you, get_creature_tracker(), get_weather(),
+                                          get_timed_events(), get_scent(), player, 50, &saved );
+        REQUIRE( resumed.local_travel_active() );
+        if( outcome == "cancel" ) {
+            player_command cancel;
+            cancel.sequence = 1;
+            cancel.combat.cancel_pressed = true;
+            resumed.step( 50ms, { { player, cancel } } );
+            CHECK_FALSE( resumed.local_travel_active() );
+            CHECK_FALSE( resumed.checkpoint().walking_overmap );
+            CHECK( you.omt_path.empty() );
+        } else {
+            for( int tick = 0; tick < 500 && resumed.local_travel_active(); ++tick ) {
+                resumed.step( 50ms, {} );
+            }
+            CHECK_FALSE( resumed.local_travel_active() );
+            CHECK_FALSE( resumed.checkpoint().walking_overmap );
+            CHECK_FALSE( you.has_destination() );
+            CHECK( you.omt_path.empty() );
+            CHECK( you.pos_abs_omt() == destination );
+        }
     }
     SECTION( "native travelling hands off to local route and resumes at arrival" ) {
         g->set_safe_mode( SAFE_MODE_OFF );

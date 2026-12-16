@@ -1,3 +1,4 @@
+#include "fp3d_menu.h"
 #include "distraction_manager.h"
 
 #include <string>
@@ -142,7 +143,25 @@ void distraction_manager_gui::show()
     while( true ) {
         ui_manager::redraw();
 
-        const std::string action = ctxt.handle_input();
+        std::string action;
+        if( fp3d_menu::enabled() ) {
+            fp3d_menu::pane list{ _( "Distractions manager" ), {}, [&]( int index ) {
+                currentLine = index;
+            }, {} };
+            for( int i = 0; i < number_of_distractions; ++i ) {
+                const auto &entry = get_configurable_distractions()[i];
+                const std::string status = *entry.state ? colorize( _( "Enabled" ), c_light_green ) :
+                                           colorize( _( "Disabled" ), c_light_red );
+                list.rows.push_back( { status + "   " + _( entry.name.c_str() ),
+                                       _( entry.description.c_str() ), {}, i, i == currentLine } );
+            }
+            action = fp3d_menu::read( ctxt, { std::move( list ) } );
+            if( action == "FP3D_MENU_ROW" ) {
+                action = "CONFIRM";
+            }
+        } else {
+            action = ctxt.handle_input();
+        }
 
         if( action == "QUIT" ) {
             break;

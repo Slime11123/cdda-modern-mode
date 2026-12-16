@@ -3,6 +3,7 @@
 #define CATA_SRC_FP3D_QUICK_MENU_H
 #if defined(TILES) && defined(ENABLE_FP3D)
 #include <array>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
@@ -24,8 +25,15 @@ struct entry {
     const char *command;
     bool enabled = true;
     bool visible = true;
+    std::uint64_t switch_target = 0;
+    int amount = 0;
+    std::string item_icon_id = {};
 };
-const std::array<entry, 8> &entries();
+entry assist_entry( bool stop );
+std::unique_ptr<cataimgui::window> create_context( const std::vector<entry> &choices,
+        const std::string &heading, int scale_percent );
+std::optional<entry> context_choice( cataimgui::window &menu );
+std::array<entry, 8> entries();
 std::vector<entry> entries( bool include_character_actions );
 // Clockwise sectors start at twelve o'clock. The centre and exterior have no sector.
 int sector_at( float x, float y, float inner_radius, float outer_radius, int count = 8 );
@@ -44,7 +52,20 @@ std::optional<int> show_paged( const std::vector<uilist_entry> &choices,
                              const std::string &heading, int &page );
 // Cursor-anchored list; all actions are returned to the native dispatcher.
 std::unique_ptr<cataimgui::window> create_dropdown( const std::vector<entry> &choices,
-        const point &anchor, int scale_percent = 100 );
+        const point &anchor, int scale_percent = 100, const std::string &summary = {} );
+std::unique_ptr<cataimgui::window> create_quantity_dropdown( const entry &confirm, int limit,
+        const point &anchor, int scale_percent, const std::string &summary );
+std::unique_ptr<cataimgui::window> create_angle_dropdown( const entry &confirm,
+        const point &anchor, int scale_percent );
+std::unique_ptr<cataimgui::window> create_fuel_dropdown( const entry &confirm, int limit,
+        int price, const point &anchor, int scale_percent, const std::string &summary );
+std::unique_ptr<cataimgui::window> create_money_dropdown( const entry &confirm, int limit,
+        const point &anchor, int scale_percent );
+// Change availability without discarding a pending click on another row.
+// As with entry, the replacement description must outlive the menu.
+void set_dropdown_available( cataimgui::window &menu, const char *command, bool enabled,
+                             const char *description );
+std::optional<entry> take_dropdown_choice( cataimgui::window &menu );
 std::optional<entry> show_dropdown( const std::vector<entry> &choices, const point &anchor );
 }
 #endif

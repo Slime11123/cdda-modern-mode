@@ -1,12 +1,29 @@
+#include "fp3d_ui_language.h"
 #include "fp3d_interaction.h"
 #if defined(TILES) && defined(ENABLE_FP3D)
 #include <algorithm>
 #include <sstream>
+#include "activity_actor_definitions.h"
 #include "avatar.h"
+#include "fp3d_inventory.h"
+#include "level_cache.h"
+#include "realtime_sight.h"
 #include "avatar_action.h"
 #include "calendar.h"
 #include "cata_catch.h"
+#include "creature_tracker.h"
 #include "fp3d_compositor.h"
+#include "fp3d_hud.h"
+#include "fp3d_realtime_approach.h"
+#include "options_helpers.h"
+#include "realtime_player_simulation.h"
+#include "realtime_door_activity.h"
+#include "scent_map.h"
+#include "timed_event.h"
+#include "veh_type.h"
+#include "vehicle.h"
+#include "weather.h"
+#include "weather_type.h"
 #include "fp3d_snapshot.h"
 #include "game.h"
 #include "json.h"
@@ -71,6 +88,39 @@ TEST_CASE( "fp3d_stair_wheel_uses_terrain_flags_and_requires_standing_on_stairs"
     const auto scene = fp3d_snapshot::capture( you, here );
     CHECK( std::find( scene.interactable.begin(), scene.interactable.end(),
                       target.position ) != scene.interactable.end() );
+}
+
+TEST_CASE( "realtime_ledge_offers_interaction_instead_of_a_walk_into_air",
+           "[fp3d][context_2d][glide]" )
+{
+    clear_avatar();
+    clear_map();
+    set_time_to_day();
+    avatar &you = get_avatar();
+    map &here = get_map();
+    auto &tracker = get_creature_tracker();
+    const bool previous = tracker.continuous_projection();
+    const tripoint_bub_ms standing( 65, 65, 0 );
+    const auto edge = standing + tripoint_rel_ms::east;
+    const auto original = here.ter( edge );
+    on_out_of_scope restore( [&] {
+        here.ter_set( edge, original );
+        tracker.set_continuous_projection( previous );
+    } );
+    you.setpos( here, standing );
+    here.ter_set( edge, ter_id( "t_open_air" ) );
+    tracker.set_continuous_projection( true );
+    fp3d_snapshot::prepare_view( you, here );
+    const auto picked = fp3d_interaction::tile_target( edge, you, here );
+    REQUIRE( picked );
+    const auto options = fp3d_interaction::context_2d_entries( edge, you, here, &*picked );
+    REQUIRE_FALSE( options.empty() );
+    CHECK_FALSE( options.front().enabled );
+    const auto *choice = fp3d_interaction::default_context_entry( options );
+    REQUIRE( choice );
+    CHECK( choice->action == ACTION_EXAMINE );
+    REQUIRE( choice->command );
+    CHECK( std::string( choice->command ) == "FP3D_OBJECT_USE" );
 }
 
 TEST_CASE( "modern_context_vertical_entries_cover_stairs_and_downspouts",
@@ -165,10 +215,621 @@ TEST_CASE( "fp3d_object_context_contains_object_actions_and_never_npc_commands",
     CHECK( choices[3].enabled );
     CHECK_FALSE( choices[2].visible );
     CHECK_FALSE( choices[5].visible );
-    CHECK_FALSE( choices[6].visible );
+    REQUIRE( choices[6].visible );
+    CHECK( choices[6].enabled );
+    CHECK( choices[6].action == ACTION_GRAB );
+    CHECK_FALSE( choices[6].command );
     CHECK( rng_get_engine() == engine );
     CHECK( you.get_moves() == moves );
     CHECK( calendar::turn == clock );
+}
+
+TEST_CASE( "fp3d_realtime_object_menu_keeps_single_and_repeat_separate", "[fp3d][interaction]" )
+{
+    clear_avatar();
+    clear_map();
+    clear_npcs();
+    set_time_to_day();
+    avatar &you = get_avatar();
+    auto &tracker = get_creature_tracker();
+    const bool original = tracker.continuous_projection();
+    on_out_of_scope restore( [&]() { tracker.set_continuous_projection( original ); } );
+    map &here = get_map();
+    you.setpos( here, tripoint_bub_ms( 65, 65, 0 ) );
+    const auto tile = you.pos_bub( here ) + tripoint_rel_ms::north;
+    here.furn_set( tile, furn_str_id( "f_locker" ) );
+    fp3d_snapshot::prepare_view( you, here );
+    for( bool live : { false, true } ) {
+        tracker.set_continuous_projection( live );
+        const auto choices = fp3d_interaction::context_2d_entries( tile, you, here );
+        const auto has = [&]( const std::string &command ) {
+            return std::any_of( choices.begin(), choices.end(), [&]( const auto &entry ) {
+                return entry.command && entry.command == command && entry.action == ACTION_SMASH &&
+                       entry.enabled;
+            } );
+        };
+        CHECK( has( "FP3D_OBJECT_SMASH" ) );
+        CHECK( has( "FP3D_REPEAT_SMASH" ) == live );
+    }
+}
+
+TEST_CASE( "fp3d_realtime_autodoc_tap_operates_and_wheel_still_browses",
+           "[fp3d][interaction][realtime][bionics]" )
+{
+    using namespace fp3d_interaction;
+    clear_avatar();
+    clear_map();
+    clear_npcs();
+    set_time_to_day();
+    avatar &you = get_avatar();
+    map &here = get_map();
+    const tripoint_bub_ms couch( 65, 65, 0 );
+    const auto device = couch + tripoint_rel_ms::north;
+    you.setpos( here, couch );
+    here.furn_set( couch, furn_str_id( "f_autodoc_couch" ) );
+    here.furn_set( device, furn_str_id( "f_autodoc" ) );
+    fp3d_snapshot::prepare_view( you, here );
+    const auto target = tile_target( device, you, here );
+    REQUIRE( target );
+    REQUIRE( browse_pickup_target( here, device ) );
+    REQUIRE_FALSE( prefer_pickup_on_interact( here, *target ) );
+    CHECK_FALSE( can_browse_on_tap( you, here, *target ) );
+    const auto menu = context_2d_entries( device, you, here, &*target );
+    const auto *tap = default_context_entry( menu, prefer_pickup_on_interact( here, *target ) );
+    REQUIRE( tap );
+    CHECK( tap->action == ACTION_EXAMINE );
+    REQUIRE( tap->command );
+    CHECK( std::string( tap->command ) == "FP3D_OBJECT_USE" );
+    CHECK( std::any_of( menu.begin(), menu.end(), []( const auto &entry ) {
+        return entry.action == ACTION_PICKUP && entry.visible && entry.enabled;
+    } ) );
+}
+
+TEST_CASE( "fp3d_realtime_maple_interaction_keeps_the_spile_attached",
+           "[fp3d][interaction][realtime][farm]" )
+{
+    using namespace fp3d_interaction;
+    clear_avatar();
+    clear_map();
+    clear_npcs();
+    set_time_to_day();
+    auto &tracker = get_creature_tracker();
+    const bool previous = tracker.continuous_projection();
+    tracker.set_continuous_projection( true );
+    on_out_of_scope restore( [&] { tracker.set_continuous_projection( previous ); } );
+    avatar &you = get_avatar();
+    map &here = get_map();
+    you.setpos( here, tripoint_bub_ms( 65, 65, 0 ) );
+    const auto tile = you.pos_bub( here ) + tripoint_rel_ms::north;
+    here.ter_set( tile, ter_str_id( "t_tree_maple_tapped" ) );
+    item &spile = here.add_item( tile, item( itype_id( "tree_spile" ) ) );
+    REQUIRE_FALSE( spile.is_null() );
+    const bool extra = GENERATE( false, true );
+    if( extra ) {
+        here.add_item( tile, item( itype_id( "rock" ) ) );
+    }
+    fp3d_snapshot::prepare_view( you, here );
+    const auto target = tile_target( tile, you, here );
+    REQUIRE( target );
+    CHECK_FALSE( can_browse_on_tap( you, here, *target ) );
+    const auto menu = context_2d_entries( tile, you, here, &*target );
+    const auto *tap = default_context_entry( menu, prefer_pickup_on_interact( here, *target ) );
+    REQUIRE( tap );
+    CHECK( tap->action == ACTION_EXAMINE );
+    REQUIRE( tap->command );
+    CHECK( std::string( tap->command ) == "FP3D_OBJECT_USE" );
+    const fp3d_targeting::target trunk{ you.pos_abs(), here.get_abs( tile ),
+                                       fp3d_targeting::kind::terrain, "t_tree_maple_tapped" };
+    const auto aimed = realtime_camera_target( here, you, trunk );
+    REQUIRE( aimed );
+    CHECK( aimed->type == fp3d_targeting::kind::terrain );
+    const target_binding original( here, *aimed );
+    CHECK( original.matches( here, *aimed, {} ) );
+    const auto view = fp3d_inventory::capture( you, here, here.get_abs( tile ), true );
+    CHECK( std::none_of( view.entries.begin(), view.entries.end(), [&]( const auto &entry ) {
+        return entry.location.get_item() == &spile;
+    } ) );
+    CHECK( std::any_of( view.entries.begin(), view.entries.end(), []( const auto &entry ) {
+        return entry.location && entry.location->typeId() == itype_id( "rock" );
+    } ) == extra );
+    here.ter_set( tile, ter_str_id( "t_tree_maple" ) );
+    here.ter_set( tile, ter_str_id( "t_tree_maple_tapped" ) );
+    CHECK_FALSE( original.matches( here, *aimed, {} ) );
+}
+
+TEST_CASE( "fp3d_realtime_tap_uses_devices_and_keeps_explicit_pickup",
+           "[fp3d][interaction][realtime][liquid]" )
+{
+    using namespace fp3d_interaction;
+    clear_avatar();
+    clear_map();
+    clear_npcs();
+    set_time_to_day();
+    auto &tracker = get_creature_tracker();
+    const bool previous = tracker.continuous_projection();
+    tracker.set_continuous_projection( true );
+    on_out_of_scope restore( [&] { tracker.set_continuous_projection( previous ); } );
+    avatar &you = get_avatar();
+    map &here = get_map();
+    you.setpos( here, tripoint_bub_ms( 65, 65, 0 ) );
+    const auto tile = you.pos_bub( here ) + tripoint_rel_ms::north;
+    const auto fixture = GENERATE( "f_fvat_empty", "f_fvat_wood_empty", "f_compost_empty",
+                                   "f_fvat_full", "f_fvat_wood_full", "f_compost_full",
+                                   "f_wind_mill", "f_wind_mill_active", "f_water_mill", "f_water_mill_active",
+                                   "f_smoking_rack", "f_smoking_rack_active", "f_metal_smoking_rack",
+                                   "f_metal_smoking_rack_active", "f_kiln_empty", "f_kiln_full",
+                                   "f_kiln_portable_empty", "f_kiln_portable_full", "f_kiln_metal_empty",
+                                   "f_kiln_metal_full", "f_stook_empty", "f_stook_full" );
+    here.furn_set( tile, furn_str_id( fixture ) );
+    fp3d_snapshot::prepare_view( you, here );
+    const auto target = tile_target( tile, you, here );
+    REQUIRE( target );
+    REQUIRE( has_pickup_storage( here, tile ) );
+    REQUIRE_FALSE( prefer_pickup_on_interact( here, *target ) );
+    CHECK_FALSE( can_browse_on_tap( you, here, *target ) );
+    const auto menu = context_2d_entries( tile, you, here, &*target );
+    const auto *tap = default_context_entry( menu, prefer_pickup_on_interact( here, *target ) );
+    REQUIRE( tap );
+    CHECK( tap->action == ACTION_EXAMINE );
+    REQUIRE( tap->command );
+    CHECK( std::string( tap->command ) == "FP3D_OBJECT_USE" );
+    if( here.accessible_items( tile ) ) {
+        CHECK( std::any_of( menu.begin(), menu.end(), []( const auto &entry ) {
+            return entry.action == ACTION_PICKUP && entry.visible && entry.enabled;
+        } ) );
+        if( std::string( fixture ).find( "f_kiln_" ) == 0 ) {
+            here.add_item( tile, item( itype_id( "charcoal" ), calendar::turn, 100 ) );
+            CHECK( prefer_pickup_on_interact( here, *target ) );
+        }
+        tracker.set_continuous_projection( false );
+        CHECK( prefer_pickup_on_interact( here, *target ) );
+    }
+}
+
+TEST_CASE( "fp3d_realtime_machine_tap_opens_device_instead_of_looting_sealed_stock",
+           "[fp3d][interaction][realtime][vending]" )
+{
+    using namespace fp3d_interaction;
+    clear_avatar();
+    clear_map();
+    clear_npcs();
+    set_time_to_day();
+    auto &tracker = get_creature_tracker();
+    const bool previous = tracker.continuous_projection();
+    tracker.set_continuous_projection( true );
+    on_out_of_scope restore( [&] { tracker.set_continuous_projection( previous ); } );
+    avatar &you = get_avatar();
+    map &here = get_map();
+    you.setpos( here, tripoint_bub_ms( 65, 65, 0 ) );
+    const auto tile = you.pos_bub( here ) + tripoint_rel_ms::north;
+    const auto fixture = GENERATE( "f_vending_c", "f_vending_c_networked",
+                                   "f_vending_reinforced", "f_vending_reinforced_networked",
+                                   "f_atm", "f_aut_gas_console" );
+    CAPTURE( fixture );
+    here.furn_set( tile, furn_str_id( fixture ) );
+    if( std::string( fixture ).find( "f_vending" ) == 0 ) {
+        here.add_item_or_charges( tile, item( itype_id( "apple" ) ) );
+        REQUIRE_FALSE( here.i_at( tile ).empty() );
+    }
+    fp3d_snapshot::prepare_view( you, here );
+    const auto target = tile_target( tile, you, here );
+    REQUIRE( target );
+    REQUIRE_FALSE( prefer_pickup_on_interact( here, *target ) );
+    CHECK_FALSE( can_browse_on_tap( you, here, *target ) );
+    const auto menu = context_2d_entries( tile, you, here, &*target );
+    const auto *tap = default_context_entry( menu );
+    REQUIRE( tap );
+    CHECK( tap->action == ACTION_EXAMINE );
+    REQUIRE( tap->command );
+    CHECK( std::string( tap->command ) == "FP3D_OBJECT_USE" );
+    CHECK( std::none_of( menu.begin(), menu.end(), []( const auto &entry ) {
+        return entry.action == ACTION_PICKUP && entry.visible && entry.enabled;
+    } ) );
+}
+
+TEST_CASE( "fp3d_realtime_container_tap_preserves_wheel_choices", "[fp3d][interaction][realtime]" )
+{
+    clear_avatar();
+    clear_map();
+    clear_npcs();
+    set_time_to_day();
+    avatar &you = get_avatar();
+    map &here = get_map();
+    you.setpos( here, tripoint_bub_ms( 65, 65, 0 ) );
+    const auto cabinet = you.pos_bub( here ) + tripoint_rel_ms::north;
+    here.ter_set( cabinet, ter_str_id( "t_floor" ) );
+    here.furn_set( cabinet, furn_str_id( "f_locker" ) );
+    SECTION( "empty" ) {
+        REQUIRE( here.i_at( cabinet ).empty() );
+    }
+    SECTION( "one item" ) {
+        here.add_item_or_charges( cabinet, item( itype_id( "rock" ) ) );
+    }
+    fp3d_snapshot::prepare_view( you, here );
+    const auto target = fp3d_interaction::tile_target( cabinet, you, here );
+    REQUIRE( target );
+    REQUIRE( fp3d_interaction::has_pickup_storage( here, cabinet ) );
+    REQUIRE( fp3d_interaction::prefer_pickup_on_interact( here, *target ) );
+    CHECK( fp3d_interaction::can_browse_on_tap( you, here, *target ) );
+    const fp3d_targeting::target floor_hit{ you.pos_abs(), here.get_abs( cabinet ),
+                                           fp3d_targeting::kind::terrain, "t_floor" };
+    const auto resolved = fp3d_interaction::realtime_camera_target( here, you, floor_hit );
+    REQUIRE( resolved );
+    CHECK( resolved->type == fp3d_targeting::kind::furniture );
+    CHECK( resolved->id == "f_locker" );
+    CHECK( fp3d_interaction::can_browse_on_tap( you, here, floor_hit ) );
+    auto choices = fp3d_interaction::context_2d_entries( cabinet, you, here, &*target );
+    choices.insert( choices.begin(), { "Examine", "", ACTION_EXAMINE, nullptr } );
+    const auto *tap = fp3d_interaction::default_context_entry( choices, true );
+    REQUIRE( tap );
+    CHECK( tap->action == ACTION_PICKUP );
+    CHECK( fp3d_interaction::default_context_entry( choices )->action == ACTION_EXAMINE );
+    choices.insert( choices.begin(), { "Close", "", ACTION_CLOSE, nullptr } );
+    CHECK( fp3d_interaction::default_context_entry( choices, true )->action == ACTION_PICKUP );
+    choices.insert( choices.begin(), { "Open", "", ACTION_OPEN, nullptr } );
+    CHECK( fp3d_interaction::default_context_entry( choices, true )->action == ACTION_OPEN );
+    here.furn_set( cabinet, furn_str_id( "f_null" ) );
+    CHECK_FALSE( fp3d_interaction::context_target_valid( *target, you, here ) );
+}
+
+TEST_CASE( "fp3d_realtime_fixed_storage_keeps_the_site_when_contents_change",
+           "[fp3d][interaction][realtime]" )
+{
+    clear_avatar();
+    clear_map();
+    clear_npcs();
+    set_time_to_day();
+    auto &tracker = get_creature_tracker();
+    const bool previous = tracker.continuous_projection();
+    tracker.set_continuous_projection( true );
+    on_out_of_scope restore( [&] { tracker.set_continuous_projection( previous ); } );
+    avatar &you = get_avatar();
+    map &here = get_map();
+    you.setpos( here, tripoint_bub_ms( 65, 65, 0 ) );
+    const auto tile = you.pos_bub( here ) + tripoint_rel_ms::north;
+    here.ter_set( tile, ter_str_id( "t_rootcellar" ) );
+    here.furn_set( tile, furn_str_id( "f_null" ) );
+    fp3d_snapshot::prepare_view( you, here );
+    const auto empty = fp3d_interaction::tile_target( tile, you, here );
+    REQUIRE( empty );
+    CHECK( fp3d_interaction::can_browse_on_tap( you, here, *empty ) );
+    const auto bag = here.add_item_or_charges_ret_loc( tile, item( itype_id( "backpack" ) ) );
+    REQUIRE( bag );
+    const auto contents = fp3d_interaction::tile_target( tile, you, here );
+    REQUIRE( contents );
+    const auto target = fp3d_interaction::realtime_camera_target( here, you, contents );
+    REQUIRE( target );
+    CHECK( target->type == fp3d_targeting::kind::terrain );
+    CHECK( target->id == "t_rootcellar" );
+    const auto inventory = fp3d_inventory::capture( you, here, target->position, true );
+    CHECK( std::any_of( inventory.groups.begin(), inventory.groups.end(), []( const auto &group ) {
+        return group.nearby && group.source_sprite == "t_rootcellar";
+    } ) );
+    const fp3d_inventory::pickup_site site( here, tile );
+    here.i_clear( tile );
+    CHECK( site.matches( here ) );
+    CHECK( fp3d_interaction::can_browse_on_tap( you, here, *target ) );
+    const auto entries = fp3d_interaction::context_2d_entries( tile, you, here, &*target );
+    CHECK( std::any_of( entries.begin(), entries.end(), []( const auto &entry ) {
+        return entry.action == ACTION_PICKUP && entry.enabled && entry.visible;
+    } ) );
+    tracker.set_continuous_projection( false );
+    CHECK_FALSE( fp3d_interaction::has_pickup_storage( here, tile ) );
+    tracker.set_continuous_projection( true );
+    here.ter_set( tile, ter_str_id( "t_floor" ) );
+    CHECK_FALSE( site.matches( here ) );
+    CHECK_FALSE( fp3d_interaction::can_browse_on_tap( you, here, *target ) );
+}
+
+TEST_CASE( "fp3d_realtime_dim_locker_keeps_tap_wheel_and_inventory_in_agreement",
+           "[fp3d][interaction][realtime]" )
+{
+    clear_avatar();
+    clear_map();
+    clear_npcs();
+    set_time_to_day();
+    auto &tracker = get_creature_tracker();
+    const bool previous = tracker.continuous_projection();
+    tracker.set_continuous_projection( true );
+    on_out_of_scope restore( [&] { tracker.set_continuous_projection( previous ); } );
+    avatar &you = get_avatar();
+    map &here = get_map();
+    const tripoint_bub_ms origin( 65, 65, 0 );
+    you.setpos( here, origin );
+    const auto tile = origin + tripoint_rel_ms::north;
+    here.ter_set( tile, ter_str_id( "t_floor" ) );
+    here.furn_set( tile, furn_str_id( "f_locker" ) );
+    const auto object = here.add_item_or_charges_ret_loc( tile, item( itype_id( "rock" ) ) );
+    REQUIRE( object );
+    fp3d_snapshot::prepare_view( you, here );
+    auto &cache = here.access_cache( tile.z() );
+    auto &light = cache.lm[tile.x()][tile.y()];
+    auto &seen = cache.seen_cache[tile.x()][tile.y()];
+    auto &camera = cache.camera_cache[tile.x()][tile.y()];
+    auto &source = cache.sm[tile.x()][tile.y()];
+    restore_on_out_of_scope restore_light( light );
+    restore_on_out_of_scope restore_seen( seen );
+    restore_on_out_of_scope restore_camera( camera );
+    restore_on_out_of_scope restore_source( source );
+    restore_on_out_of_scope restore_eye( cache.realtime_eye );
+    cache.realtime_eye.reset();
+    light.fill( 0.f );
+    camera = source = 0.f;
+    seen = 1.f;
+    REQUIRE_FALSE( you.sees( here, tile ) );
+    const fp3d_targeting::target hit{ you.pos_abs(), here.get_abs( tile ),
+                                     fp3d_targeting::kind::furniture, "f_locker" };
+    const auto check = [&]( bool allowed ) {
+        CHECK( realtime::can_inspect_dim_storage( you, here, tile ) == allowed );
+        CHECK( fp3d_interaction::can_browse_on_tap( you, here, hit ) == allowed );
+        CHECK( fp3d_inventory::accessible( object, you, here ) == allowed );
+        CHECK( realtime_transfer_reachable( object, you ) == allowed );
+        const auto model = fp3d_inventory::capture( you, here, hit.position, true );
+        CHECK( std::any_of( model.entries.begin(), model.entries.end(), [&]( const auto &entry ) {
+            return entry.location == object;
+        } ) == allowed );
+    };
+    check( true );
+    const auto entries = fp3d_interaction::context_2d_entries( tile, you, here, &hit );
+    CHECK( std::any_of( entries.begin(), entries.end(), []( const auto &entry ) {
+        return entry.action == ACTION_PICKUP && entry.enabled && entry.visible;
+    } ) );
+    SECTION( "plain open shelves use the same adjacent visibility check" ) {
+        here.furn_set( tile, furn_str_id( "f_bookcase" ) );
+        const fp3d_targeting::target shelf{ you.pos_abs(), here.get_abs( tile ),
+                                            fp3d_targeting::kind::furniture, "f_bookcase" };
+        CHECK( fp3d_interaction::can_browse_on_tap( you, here, shelf ) );
+        CHECK( fp3d_inventory::accessible( object, you, here ) );
+        CHECK( realtime_transfer_reachable( object, you ) );
+        seen = 0.f;
+        CHECK_FALSE( fp3d_interaction::can_browse_on_tap( you, here, shelf ) );
+        CHECK_FALSE( realtime_transfer_reachable( object, you ) );
+    }
+    SECTION( "occlusion still blocks the cabinet" ) {
+        seen = 0.f;
+        check( false );
+    }
+    SECTION( "the same light level never reveals loose objects on the floor" ) {
+        here.furn_set( tile, furn_str_id( "f_null" ) );
+        check( false );
+    }
+    SECTION( "classic lighting is unchanged" ) {
+        tracker.set_continuous_projection( false );
+        check( false );
+    }
+    SECTION( "blindness still blocks browsing" ) {
+        you.add_effect( efftype_id( "blind" ), 1_hours );
+        on_out_of_scope sight( [&] { you.remove_effect( efftype_id( "blind" ) ); } );
+        check( false );
+    }
+}
+
+TEST_CASE( "fp3d_realtime_locker_pick_survives_one_adjacent_step", "[fp3d][interaction][realtime]" )
+{
+    clear_avatar();
+    clear_map();
+    clear_npcs();
+    set_time_to_day();
+    avatar &you = get_avatar();
+    map &here = get_map();
+    const tripoint_bub_ms origin( 65, 65, 0 );
+    const auto cabinet = origin + tripoint_rel_ms::north;
+    you.setpos( here, origin );
+    here.furn_set( cabinet, furn_str_id( "f_locker" ) );
+    fp3d_snapshot::prepare_view( you, here );
+    auto target = fp3d_interaction::tile_target( cabinet, you, here );
+    REQUIRE( target );
+    REQUIRE( target->type == fp3d_targeting::kind::furniture );
+    SECTION( "a replacement locker during a held E requires another press" ) {
+        auto &tracker = get_creature_tracker();
+        const bool previous = tracker.continuous_projection();
+        on_out_of_scope restore( [&] { tracker.set_continuous_projection( previous ); } );
+        tracker.set_continuous_projection( true );
+        const fp3d_inventory::pickup_site pressed( here, cabinet );
+        REQUIRE( pressed.matches( here ) );
+        here.furn_set( cabinet + tripoint_rel_ms::east, furn_str_id( "f_locker" ) );
+        here.add_item_or_charges( cabinet, item( itype_id( "rock" ) ) );
+        CHECK( pressed.matches( here ) );
+        here.furn_set( cabinet, furn_str_id( "f_null" ) );
+        here.furn_set( cabinet, furn_str_id( "f_locker" ) );
+        CHECK_FALSE( pressed.matches( here ) );
+        CHECK( fp3d_inventory::pickup_site( here, cabinet ).matches( here ) );
+    }
+    SECTION( "contents change while E is held beside another locker" ) {
+        const auto other = cabinet + tripoint_rel_ms::east;
+        here.furn_set( other, furn_str_id( "f_locker" ) );
+        here.add_item_or_charges( other, item( itype_id( "rock" ) ) );
+        for( const bool empty : { false, true } ) {
+            if( empty ) {
+                here.i_clear( cabinet );
+            } else {
+                here.add_item_or_charges( cabinet, item( itype_id( "rock" ) ) );
+            }
+            fp3d_snapshot::prepare_view( you, here );
+            REQUIRE( fp3d_interaction::refresh_realtime_fixture( *target, you, here ) );
+            CHECK( target->position == here.get_abs( cabinet ) );
+            const auto choices = fp3d_interaction::context_2d_entries( cabinet, you, here, &*target );
+            REQUIRE( fp3d_interaction::browse_pickup_target( here, cabinet ) );
+            const auto *tap = fp3d_interaction::default_context_entry( choices, true );
+            REQUIRE( tap );
+            CHECK( tap->action == ACTION_PICKUP );
+            CHECK( fp3d_interaction::context_2d_entries( other, you, here, &*target ).empty() );
+        }
+    }
+    SECTION( "the camera hits storage with a creature sharing the same tile" ) {
+        const bool loose = GENERATE( false, true );
+        if( loose ) {
+            here.furn_set( cabinet, furn_str_id( "f_null" ) );
+        }
+        auto &tracker = get_creature_tracker();
+        const bool previous = tracker.continuous_projection();
+        tracker.set_continuous_projection( true );
+        on_out_of_scope cleanup( [&] { tracker.set_continuous_projection( previous ); } );
+        here.add_item_or_charges( cabinet, item( itype_id( loose ? "backpack" : "rock" ) ) );
+        const auto &object = here.maptile_at( cabinet ).get_uppermost_item();
+        fp3d_targeting::target hit{ you.pos_abs(), here.get_abs( cabinet ),
+                                   fp3d_targeting::kind::item, fp3d_snapshot::item_sprite_id( object ) };
+        const auto spare = origin + tripoint_rel_ms::east;
+        monster &pet = spawn_test_monster( "mon_cat", spare );
+        pet.set_realtime_entity_id( 100 );
+        pet.friendly = -1;
+        pet.add_effect( efftype_id( "pet" ), 1_turns, true );
+        pet.setpos( here, cabinet );
+        on_out_of_scope reset_pet( [&] { pet.setpos( here, spare ); } );
+        fp3d_snapshot::prepare_view( you, here );
+        const auto storage = fp3d_interaction::realtime_camera_target( here, you, hit );
+        REQUIRE( storage );
+        CHECK( storage->type != fp3d_targeting::kind::creature );
+        CHECK( fp3d_interaction::can_browse_on_tap( you, here, hit ) );
+        const fp3d_targeting::target floor_hit{ you.pos_abs(), here.get_abs( cabinet ),
+                                               fp3d_targeting::kind::terrain, here.ter( cabinet ).id().str() };
+        const auto floor_target = fp3d_interaction::realtime_camera_target( here, you, floor_hit );
+        REQUIRE( floor_target );
+        REQUIRE( floor_target->type == fp3d_targeting::kind::creature );
+        CHECK_FALSE( fp3d_interaction::can_browse_on_tap( you, here, floor_hit ) );
+        REQUIRE( fp3d_interaction::refresh_realtime_fixture( hit, you, here ) );
+        if( loose ) {
+            REQUIRE( hit.type == fp3d_targeting::kind::item );
+        } else {
+            REQUIRE( hit.type == fp3d_targeting::kind::furniture );
+            CHECK( hit.id == "f_locker" );
+            here.i_clear( cabinet );
+        }
+        REQUIRE( fp3d_interaction::refresh_realtime_fixture( hit, you, here ) );
+        REQUIRE( fp3d_interaction::prefer_pickup_on_interact( here, hit ) );
+        const auto menu = fp3d_interaction::context_2d_entries( cabinet, you, here, &hit );
+        const auto *tap = fp3d_interaction::default_context_entry( menu, true );
+        REQUIRE( tap );
+        CHECK( tap->action == ACTION_PICKUP );
+        for( const auto &entry : menu ) {
+            CHECK_FALSE( fp3d_interaction::creature_action( entry ) );
+        }
+        const auto direct = fp3d_interaction::tile_target( cabinet, you, here );
+        REQUIRE( direct );
+        CHECK( direct->type == fp3d_targeting::kind::creature );
+    }
+    SECTION( "a current loose item stays an item" ) {
+        here.furn_set( cabinet, furn_str_id( "f_null" ) );
+        here.add_item_or_charges( cabinet, item( itype_id( "rock" ) ) );
+        fp3d_snapshot::prepare_view( you, here );
+        auto hit = fp3d_interaction::tile_target( cabinet, you, here );
+        REQUIRE( hit );
+        REQUIRE( hit->type == fp3d_targeting::kind::item );
+        REQUIRE( fp3d_interaction::refresh_realtime_fixture( *hit, you, here ) );
+        CHECK( hit->type == fp3d_targeting::kind::item );
+    }
+    SECTION( "the camera hit the displayed contents just before a step" ) {
+        here.add_item_or_charges( cabinet, item( itype_id( "rock" ) ) );
+        const auto &object = here.maptile_at( cabinet ).get_uppermost_item();
+        fp3d_targeting::target hit{ you.pos_abs(), here.get_abs( cabinet ),
+                                   fp3d_targeting::kind::item, fp3d_snapshot::item_sprite_id( object ) };
+        you.setpos( here, origin + tripoint_rel_ms::east );
+        SECTION( "still visible in the locker" ) {
+            fp3d_snapshot::prepare_view( you, here );
+            REQUIRE( fp3d_interaction::refresh_realtime_fixture( hit, you, here ) );
+            CHECK( hit.type == fp3d_targeting::kind::furniture );
+            CHECK( hit.id == "f_locker" );
+            CHECK( hit.position == here.get_abs( cabinet ) );
+            CHECK( hit.origin == you.pos_abs() );
+            // Holding E binds the cabinet, not the sprite that happened to be shown.
+            here.i_clear( cabinet );
+            const auto menu = fp3d_interaction::context_2d_entries( cabinet, you, here, &hit );
+            const auto *tap = fp3d_interaction::default_context_entry( menu, true );
+            REQUIRE( tap );
+            CHECK( tap->action == ACTION_PICKUP );
+            CHECK( menu.size() > 1 );
+        }
+        SECTION( "item disappeared before input" ) {
+            here.i_clear( cabinet );
+            fp3d_snapshot::prepare_view( you, here );
+            CHECK_FALSE( fp3d_interaction::refresh_realtime_fixture( hit, you, here ) );
+            CHECK( hit.origin == here.get_abs( origin ) );
+        }
+        SECTION( "loose object on the floor" ) {
+            here.furn_set( cabinet, furn_str_id( "f_null" ) );
+            fp3d_snapshot::prepare_view( you, here );
+            CHECK_FALSE( fp3d_interaction::refresh_realtime_fixture( hit, you, here ) );
+        }
+    }
+    SECTION( "adjacent to the same locker" ) {
+        you.setpos( here, origin + tripoint_rel_ms::east );
+        fp3d_snapshot::prepare_view( you, here );
+        CHECK_FALSE( fp3d_interaction::context_target_valid( *target, you, here ) );
+        CHECK( fp3d_interaction::can_browse_on_tap( you, here, *target ) );
+        REQUIRE( fp3d_interaction::refresh_realtime_fixture( *target, you, here ) );
+        CHECK( target->position == here.get_abs( cabinet ) );
+        const auto choices = fp3d_interaction::context_2d_entries( cabinet, you, here, &*target );
+        const auto *tap = fp3d_interaction::default_context_entry( choices, true );
+        REQUIRE( tap );
+        CHECK( tap->action == ACTION_PICKUP );
+    }
+    SECTION( "out of reach" ) {
+        you.setpos( here, origin + tripoint_rel_ms::south );
+        CHECK_FALSE( fp3d_interaction::can_browse_on_tap( you, here, *target ) );
+        CHECK_FALSE( fp3d_interaction::refresh_realtime_fixture( *target, you, here ) );
+        CHECK( target->origin == here.get_abs( origin ) );
+    }
+    SECTION( "replaced fixture" ) {
+        you.setpos( here, origin + tripoint_rel_ms::east );
+        here.furn_set( cabinet, furn_str_id( "f_rack" ) );
+        fp3d_snapshot::prepare_view( you, here );
+        CHECK_FALSE( fp3d_interaction::can_browse_on_tap( you, here, *target ) );
+        CHECK_FALSE( fp3d_interaction::refresh_realtime_fixture( *target, you, here ) );
+        CHECK( target->origin == here.get_abs( origin ) );
+    }
+}
+
+TEST_CASE( "fp3d_tap_browses_a_loose_container_before_generic_inspection", "[fp3d][interaction]" )
+{
+    clear_avatar();
+    clear_map();
+    clear_npcs();
+    set_time_to_day();
+    avatar &you = get_avatar();
+    map &here = get_map();
+    you.setpos( here, tripoint_bub_ms( 65, 65, 0 ) );
+    const auto p = you.pos_bub( here ) + tripoint_rel_ms::north;
+    here.ter_set( p, ter_str_id( "t_floor" ) );
+    here.furn_set( p, furn_str_id( "f_null" ) );
+    REQUIRE_FALSE( fp3d_interaction::browse_pickup_target( here, p ) );
+    here.add_item_or_charges( p, item( itype_id( "backpack" ) ) );
+    fp3d_snapshot::prepare_view( you, here );
+    REQUIRE_FALSE( fp3d_interaction::has_pickup_storage( here, p ) );
+    REQUIRE( fp3d_interaction::browse_pickup_target( here, p ) );
+    const auto choices = fp3d_interaction::context_2d_entries( p, you, here );
+    const auto *tap = fp3d_interaction::default_context_entry( choices, true );
+    REQUIRE( tap );
+    CHECK( tap->action == ACTION_PICKUP );
+    here.i_clear( p );
+    here.add_item_or_charges( p, item( itype_id( "rock" ) ) );
+    CHECK_FALSE( fp3d_interaction::browse_pickup_target( here, p ) );
+
+    auto &tracker = get_creature_tracker();
+    const bool previous = tracker.continuous_projection();
+    on_out_of_scope restore( [&] { tracker.set_continuous_projection( previous ); } );
+    tracker.set_continuous_projection( true );
+    here.add_item_or_charges( p, item( itype_id( "backpack" ) ) );
+    fp3d_snapshot::prepare_view( you, here );
+    const auto hit = fp3d_interaction::tile_target( p, you, here );
+    REQUIRE( hit );
+    REQUIRE( hit->type == fp3d_targeting::kind::item );
+    REQUIRE( here.maptile_at( p ).get_item_count() == 2 );
+    CHECK( fp3d_interaction::can_browse_on_tap( you, here, *hit ) );
+    const auto menu = fp3d_interaction::context_2d_entries( p, you, here, &*hit );
+    const auto *pickup = fp3d_interaction::default_context_entry( menu, true );
+    REQUIRE( pickup );
+    CHECK( pickup->action == ACTION_PICKUP );
+    tracker.set_continuous_projection( false );
+    CHECK_FALSE( fp3d_interaction::browse_pickup_target( here, p ) );
+    tracker.set_continuous_projection( true );
+    // A second rock merges with the bottom stack and leaves the bag on top.
+    here.add_item_or_charges( p, item( itype_id( "rock" ) ) );
+    REQUIRE( here.maptile_at( p ).get_uppermost_item().typeId() == itype_id( "backpack" ) );
+    CHECK( fp3d_interaction::browse_pickup_target( here, p ) );
+    here.add_item_or_charges( p, item( itype_id( "stick" ) ) );
+    REQUIRE( here.maptile_at( p ).get_uppermost_item().typeId() == itype_id( "stick" ) );
+    CHECK_FALSE( fp3d_interaction::can_browse_on_tap( you, here, *hit ) );
+    CHECK_FALSE( fp3d_interaction::browse_pickup_target( here, p ) );
 }
 
 TEST_CASE( "fp3d_snapshot_interaction_affordances_only_describe_visible_nearby_targets",
@@ -272,7 +933,7 @@ TEST_CASE( "fp3d_tile_dropdown_handles_corpses_in_item_stacks", "[fp3d][context_
     } );
     REQUIRE( butcher != choices.end() );
     const auto pulp = std::find_if( choices.begin(), choices.end(), []( const auto &choice ) {
-        return choice.action == ACTION_SMASH && std::string( choice.label ) == "砸碎尸体";
+        return choice.action == ACTION_SMASH && std::string( choice.label ) == fp3d_ui::text( "Pulp Corpse", "砸碎尸体" );
     } );
     REQUIRE( pulp != choices.end() );
     const auto intent = fp3d_interaction::resolve_2d_choice( *butcher, p, you, here );
@@ -291,7 +952,7 @@ TEST_CASE( "fp3d_tile_dropdown_handles_corpses_in_item_stacks", "[fp3d][context_
         return choice.action == ACTION_BUTCHER && choice.enabled;
     } ) );
     CHECK_FALSE( std::any_of( pulped.begin(), pulped.end(), []( const auto &choice ) {
-        return choice.action == ACTION_SMASH && std::string( choice.label ) == "砸碎尸体";
+        return choice.action == ACTION_SMASH && std::string( choice.label ) == fp3d_ui::text( "Pulp Corpse", "砸碎尸体" );
     } ) );
 }
 
@@ -315,7 +976,7 @@ TEST_CASE( "modern_2d_context_options_follow_target_and_revalidate", "[fp3d][con
     here.ter_set( p, ter_str_id( "t_door_c" ) );
     auto options = options_for();
     REQUIRE_FALSE( options.empty() );
-    CHECK( std::string( options.front().label ) == "前往此处" );
+    CHECK( std::string( options.front().label ) == fp3d_ui::text( "Travel Here", "前往此处" ) );
     const auto open = find_action( options, ACTION_OPEN );
     REQUIRE( open != options.end() );
     REQUIRE( open->enabled );
@@ -358,6 +1019,490 @@ TEST_CASE( "modern_2d_context_options_follow_target_and_revalidate", "[fp3d][con
 
     you.add_effect( efftype_id( "blind" ), 1_hours );
     CHECK( options_for().empty() );
+}
+
+TEST_CASE( "realtime_basement_door_and_vertical_interactions_share_the_live_tile",
+           "[fp3d][interaction][context_2d][realtime_native][basement]" )
+{
+    using namespace std::chrono_literals;
+    using namespace fp3d_interaction;
+    restore_on_out_of_scope restore_calendar( calendar::turn );
+    on_out_of_scope restore_safe_mode( [&owner = *g] { owner.set_safe_mode( SAFE_MODE_ON ); } );
+    clear_map();
+    clear_avatar();
+    clear_npcs();
+    avatar &you = get_avatar();
+    map &here = get_map();
+    const tripoint_bub_ms origin( 65, 65, -1 );
+    const auto goal = origin + tripoint_rel_ms::east;
+    for( const auto &p : here.points_in_radius( origin, 3, 0 ) ) {
+        here.ter_set( p, ter_str_id( "t_floor" ) );
+        here.furn_set( p, furn_str_id( "f_null" ) );
+    }
+    const auto before = you.pos_bub( here );
+    on_out_of_scope restore_position( [&] { you.setpos( here, before ); } );
+    you.setpos( here, origin );
+    auto &tracker = get_creature_tracker();
+    const bool previous = tracker.continuous_projection();
+    on_out_of_scope restore_tracker( [&] { tracker.set_continuous_projection( previous ); } );
+    tracker.set_continuous_projection( true );
+    std::string terrain = "t_door_c";
+    action_id wanted = ACTION_OPEN;
+    SECTION( "closed door" ) {}
+    SECTION( "stairs up" ) {
+        terrain = "t_stairs_up";
+        wanted = ACTION_MOVE_UP;
+    }
+    SECTION( "pipe up" ) {
+        terrain = "t_gutter_downspout";
+        wanted = ACTION_MOVE_UP;
+    }
+    SECTION( "pipe down" ) {
+        terrain = "t_gutter_drop";
+        wanted = ACTION_MOVE_DOWN;
+    }
+    here.ter_set( goal, ter_str_id( terrain ) );
+    here.build_map_cache( -1, true );
+    here.update_visibility_cache( -1 );
+    realtime::native_player_simulation authority( *g, here, you, tracker,
+            get_weather(), get_timed_events(), get_scent(), realtime::player_id{ 1 }, 50 );
+    CAPTURE( terrain, you.pos_abs(), here.get_abs( goal ), you.sees( here, goal ) );
+    const auto target = tile_target( goal, you, here );
+    REQUIRE( target );
+    REQUIRE( target->position == here.get_abs( goal ) );
+    CHECK_FALSE( tile_target( goal + tripoint_rel_ms::above, you, here ) );
+    const auto entries = context_2d_entries( goal, you, here, &*target );
+    const auto *choice = default_context_entry( entries, false );
+    REQUIRE( choice );
+    REQUIRE( choice->action == wanted );
+    tile_interaction action{ *target, *choice, std::nullopt, true, std::nullopt,
+                             target_binding( here, *target ) };
+    REQUIRE( current_target( action, *g, you, here ) );
+    if( wanted == ACTION_OPEN ) {
+        REQUIRE( realtime::can_reach_door( you, here, target->position ) );
+        realtime::start_door_interaction( you, here, target->position );
+        REQUIRE( you.activity.id() == realtime::door_activity_id() );
+        const bool replaced = GENERATE( true, false );
+        if( replaced ) {
+            here.ter_set( goal, ter_str_id( "t_floor" ) );
+            here.ter_set( goal, ter_str_id( terrain ) );
+            here.build_map_cache( -1, true );
+            CHECK_FALSE( current_target( action, *g, you, here ) );
+        }
+        for( int i = 0; i < 60 && you.activity; ++i ) {
+            authority.step( 50ms, {} );
+        }
+        CHECK_FALSE( you.activity );
+        CHECK( here.ter( goal ) == ter_str_id( replaced ? "t_door_c" : "t_door_o" ).id() );
+        CHECK_FALSE( current_target( action, *g, you, here ) );
+    } else {
+        REQUIRE( vertical_approach( you, *target, action.action ) );
+        REQUIRE_FALSE( interaction_in_range( you, here, *target, action.action ) );
+        authority.start_local_approach( target->position, tile_action_reach( action.action ),
+                                        make_approach( action ) );
+        REQUIRE( authority.local_travel_active() );
+        for( int i = 0; i < 80 && !authority.local_arrival(); ++i ) {
+            authority.step( 50ms, {} );
+        }
+        REQUIRE( authority.take_local_arrival() );
+        CHECK_FALSE( authority.take_local_arrival() );
+        REQUIRE( you.pos_abs() == target->position );
+        CHECK( interaction_in_range( you, here, *target, action.action ) );
+        here.ter_set( goal, ter_str_id( "t_floor" ) );
+        CHECK_FALSE( current_target( action, *g, you, here ) );
+    }
+    you.add_effect( efftype_id( "blind" ), 1_hours );
+    CHECK_FALSE( tile_target( goal, you, here ) );
+    you.remove_effect( efftype_id( "blind" ) );
+}
+
+TEST_CASE( "realtime_context_approach_is_cancelled_or_delivered_once",
+           "[fp3d][context_2d][realtime_native]" )
+{
+    using namespace std::chrono_literals;
+    using namespace fp3d_interaction;
+    restore_on_out_of_scope restore_calendar( calendar::turn );
+    on_out_of_scope restore_safe_mode( [&owner = *g] { owner.set_safe_mode( SAFE_MODE_ON ); } );
+    clear_map();
+    clear_avatar();
+    clear_npcs();
+    set_time_to_day();
+    scoped_weather_override weather_clear( WEATHER_CLEAR );
+    avatar &you = get_avatar();
+    map &here = get_map();
+    const tripoint_bub_ms origin( 65, 65, 0 );
+    const auto goal = origin + tripoint_rel_ms( 5, 0, 0 );
+    you.setpos( here, origin );
+    here.furn_set( goal, furn_str_id( "f_locker" ) );
+    here.build_map_cache( 0, true );
+    here.update_visibility_cache( 0 );
+    realtime::native_player_simulation authority( *g, here, you, get_creature_tracker(),
+            get_weather(), get_timed_events(), get_scent(), realtime::player_id{ 1 }, 50 );
+    const auto target = tile_target( goal, you, here );
+    REQUIRE( target );
+    REQUIRE( target->type == fp3d_targeting::kind::furniture );
+    REQUIRE_FALSE( here.could_see_items( goal, you ) );
+    const auto entries = context_2d_entries( goal, you, here, &*target );
+    CHECK( std::none_of( entries.begin(), entries.end(), []( const auto &entry ) {
+        return entry.action == ACTION_ITEMACTION;
+    } ) );
+    const auto choice = std::find_if( entries.begin(), entries.end(), []( const auto &entry ) {
+        return entry.enabled && entry.action == ACTION_PICKUP;
+    } );
+    REQUIRE( choice != entries.end() );
+    tile_interaction pick{ *target, *choice, std::nullopt, false,
+                           fp3d_inventory::pickup_site( here, goal ), target_binding( here, *target ) };
+    const auto job = make_approach( pick );
+    REQUIRE( job.id() == activity_id( "ACT_MODERN_2D_INTERACT" ) );
+    authority.start_local_approach( target->position, tile_action_reach( pick.action ), job );
+    REQUIRE( authority.local_travel_active() );
+    CHECK_FALSE( authority.checkpoint().local_walk );
+    CHECK_FALSE( you.get_destination_activity() );
+    CHECK_FALSE( authority.take_local_arrival() );
+    authority.step( 50ms, {} );
+    SECTION( "a replacement fixture cancels the walk before arrival" ) {
+        here.furn_set( goal, furn_str_id( "f_null" ) );
+        here.furn_set( goal, furn_str_id( GENERATE( "f_table", "f_locker" ) ) );
+        authority.step( 50ms, {} );
+        CHECK_FALSE( authority.local_travel_active() );
+        CHECK_FALSE( authority.take_local_arrival() );
+    }
+    SECTION( "a new route drops the old action" ) {
+        authority.start_local_walk( here.get_abs( origin + tripoint_rel_ms::north ) );
+        for( int i = 0; i < 60 && authority.local_travel_active(); ++i ) {
+            authority.step( 50ms, {} );
+        }
+        CHECK_FALSE( authority.take_local_arrival() );
+        CHECK( you.pos_bub( here ) == origin + tripoint_rel_ms::north );
+    }
+    SECTION( "content changes are allowed and extra ticks do not repeat the action" ) {
+        here.add_item_or_charges( goal, item( itype_id( "rock" ) ) );
+        for( int i = 0; i < 120 && !authority.local_arrival(); ++i ) {
+            authority.step( 50ms, {} );
+        }
+        REQUIRE( authority.local_arrival() );
+        CHECK( square_dist( you.pos_bub( here ), goal ) == 1 );
+        REQUIRE_FALSE( you.activity );
+        authority.step( 50ms, {} );
+        SECTION( "cancel before command acceptance" ) {
+            authority.cancel_local_travel();
+        }
+        SECTION( "replace before command acceptance" ) {
+            here.furn_set( goal, furn_str_id( "f_table" ) );
+        }
+        SECTION( "valid arrival" ) {
+            auto arrived = authority.take_local_arrival();
+            REQUIRE( arrived );
+            const auto *bound = arrival_choice( *arrived );
+            REQUIRE( bound );
+            CHECK( bound->action.action == ACTION_PICKUP );
+            CHECK( bound->target.position == here.get_abs( goal ) );
+            CHECK( current_target( *bound, *g, you, here ) );
+        }
+        CHECK_FALSE( authority.take_local_arrival() );
+        CHECK_FALSE( authority.local_travel_active() );
+    }
+}
+
+TEST_CASE( "realtime_exit_menu_follows_the_passenger_across_a_tile_boundary",
+           "[fp3d][context_2d][realtime_vehicle_entry]" )
+{
+    clear_avatar();
+    clear_map();
+    clear_npcs();
+    set_time_to_day();
+    avatar &you = get_avatar();
+    map &here = get_map();
+    auto &tracker = get_creature_tracker();
+    const bool original = tracker.continuous_projection();
+    tracker.set_continuous_projection( true );
+    on_out_of_scope cleanup( [&] {
+        if( you.in_vehicle ) {
+            here.unboard_passenger( you, you.pos_bub( here ) );
+        }
+        clear_vehicles();
+        tracker.set_continuous_projection( original );
+    } );
+    const tripoint_bub_ms origin( 65, 65, 0 );
+    const auto rider = origin + tripoint_rel_ms::west;
+    const auto landing = rider + tripoint_rel_ms::west;
+    you.setpos( here, rider );
+    vehicle *car = here.add_vehicle( vproto_id( "none" ), origin, 0_degrees, 0, 0, false );
+    REQUIRE( car );
+    REQUIRE( car->install_part( here, point_rel_ms::zero, vpart_id( "frame" ) ) >= 0 );
+    REQUIRE( car->install_part( here, point_rel_ms::zero, vpart_id( "seat" ) ) >= 0 );
+    here.rebuild_vehicle_level_caches();
+    here.board_vehicle( origin, &you );
+    car->realtime_pose = realtime::ground_vehicle_pose( *car );
+    car->realtime_pose->x -= 0.4;
+    you.setpos( here, rider, false );
+    you.set_realtime_tile_position( 0.95, 0.5 );
+    here.build_map_cache( 0, true );
+    here.update_visibility_cache( 0 );
+    REQUIRE_FALSE( here.veh_at( rider ) );
+    REQUIRE( realtime::passenger_exit_clear( here, you, *car, landing ) );
+    const auto entries = fp3d_interaction::context_2d_entries( landing, you, here );
+    CHECK( std::any_of( entries.begin(), entries.end(), []( const auto &entry ) {
+        return entry.enabled && entry.command && std::string( entry.command ) == "FP3D_EXIT_SEAT";
+    } ) );
+}
+
+TEST_CASE( "realtime_context_rejects_same_type_item_and_part_replacements",
+           "[fp3d][context_2d][realtime_native]" )
+{
+    using namespace fp3d_interaction;
+    clear_avatar();
+    clear_map();
+    clear_npcs();
+    set_time_to_day();
+    avatar &you = get_avatar();
+    map &here = get_map();
+    auto &tracker = get_creature_tracker();
+    const bool original = tracker.continuous_projection();
+    tracker.set_continuous_projection( true );
+    on_out_of_scope cleanup( [&] { tracker.set_continuous_projection( original ); } );
+    const tripoint_bub_ms origin( 65, 65, 0 );
+    you.setpos( here, origin );
+    const auto goal = origin + tripoint_rel_ms::east;
+    SECTION( "replace a ground item with the same sprite" ) {
+        const itype_id rock( "rock" );
+        here.add_item_or_charges( goal, item( rock ) );
+        here.build_map_cache( 0, true );
+        here.update_visibility_cache( 0 );
+        const auto target = tile_target( goal, you, here );
+        REQUIRE( target );
+        REQUIRE( target->type == fp3d_targeting::kind::item );
+        const target_binding binding( here, *target );
+        REQUIRE( binding.matches( here, *target, {} ) );
+        here.i_clear( goal );
+        here.add_item_or_charges( goal, item( rock ) );
+        CHECK_FALSE( binding.matches( here, *target, {} ) );
+    }
+    SECTION( "a camera hit on the frame binds the seat at that mount" ) {
+        vehicle *car = here.add_vehicle( vproto_id( "none" ), goal, 0_degrees, 0, 0, false );
+        REQUIRE( car );
+        on_out_of_scope cleanup_vehicle( [&] {
+            if( you.in_vehicle ) {
+                here.unboard_passenger( you, you.pos_bub( here ) );
+            }
+            clear_vehicles();
+        } );
+        const int frame = car->install_part( here, point_rel_ms::zero, vpart_id( "frame" ) );
+        REQUIRE( frame >= 0 );
+        const int seat = car->install_part( here, point_rel_ms::zero, vpart_id( "seat" ) );
+        REQUIRE( seat >= 0 );
+        REQUIRE( car->install_part( here, point_rel_ms::east, vpart_id( "frame" ) ) >= 0 );
+        REQUIRE( car->install_part( here, point_rel_ms::east, vpart_id( "seat" ) ) >= 0 );
+        here.rebuild_vehicle_level_caches();
+        here.build_map_cache( 0, true );
+        here.update_visibility_cache( 0 );
+        auto hit = tile_target( goal, you, here );
+        REQUIRE( hit );
+        REQUIRE( hit->type == fp3d_targeting::kind::vehicle );
+        hit->vehicle_part = frame;
+        hit->id = car->part( frame ).info().id.str();
+        REQUIRE( context_target_valid( *hit, you, here ) );
+        CHECK_FALSE( camera_cabin_destination( here, you, *hit ) );
+        SECTION( "an unchanged frame cannot authorize boarding a replacement seat" ) {
+            const target_binding binding( here, *hit );
+            interaction_action board;
+            board.command = "FP3D_BOARD_SEAT";
+            REQUIRE( binding.matches( here, *hit, board ) );
+            auto other_mount = *hit;
+            ++other_mount.vehicle_mount_x;
+            CHECK_FALSE( binding.matches( here, other_mount, board ) );
+            car->part( seat ).realtime_part_id = ++car->realtime_last_part;
+            CHECK_FALSE( binding.matches( here, *hit, board ) );
+            CHECK( binding.matches( here, *hit, {} ) );
+        }
+        SECTION( "a passenger can walk to the selected seat but not a replacement" ) {
+            here.board_vehicle( goal + tripoint_rel_ms::east, &you );
+            REQUIRE( you.in_vehicle );
+            fp3d_snapshot::prepare_view( you, here );
+            hit->origin = you.pos_abs();
+            const auto walk = camera_cabin_destination( here, you, *hit );
+            REQUIRE( walk );
+            REQUIRE( walk->resolve( here, you ) == seat );
+            std::vector<fp3d_quick_menu::entry> entries{ { "Ground", "", ACTION_PICKUP, nullptr } };
+            car->realtime_pose = realtime::ground_vehicle_pose( *car );
+            car->realtime_pose->speed = 0.25;
+            add_cabin_actions( entries, here, you, hit->position, walk, std::nullopt );
+            REQUIRE( entries.size() == 1 );
+            REQUIRE( entries.front().command );
+            CHECK( std::string( entries.front().command ) == "REALTIME_CABIN_WALK" );
+            you.controlling_vehicle = true;
+            CHECK_FALSE( camera_cabin_destination( here, you, *hit ) );
+            CHECK( walk->resolve( here, you ) < 0 );
+            you.controlling_vehicle = false;
+            car->part( seat ).realtime_part_id = ++car->realtime_last_part;
+            CHECK( walk->resolve( here, you ) < 0 );
+            add_cabin_actions( entries, here, you, hit->position, walk, std::nullopt );
+            CHECK( entries.empty() );
+        }
+        SECTION( "the passenger cannot walk to their own seat again" ) {
+            here.board_vehicle( goal, &you );
+            REQUIRE( you.in_vehicle );
+            hit->origin = you.pos_abs();
+            CHECK_FALSE( camera_cabin_destination( here, you, *hit ) );
+        }
+    }
+    SECTION( "same part index and mount with a new door identity" ) {
+        vehicle *car = here.add_vehicle( vproto_id( "none" ), goal, 0_degrees, 0, 0, false );
+        REQUIRE( car );
+        REQUIRE( car->install_part( here, point_rel_ms::zero, vpart_id( "frame" ) ) >= 0 );
+        const int door = car->install_part( here, point_rel_ms::zero, vpart_id( "door" ) );
+        REQUIRE( door >= 0 );
+        here.rebuild_vehicle_level_caches();
+        here.build_map_cache( 0, true );
+        here.update_visibility_cache( 0 );
+        const auto target = tile_target( goal, you, here );
+        REQUIRE( target );
+        REQUIRE( target->type == fp3d_targeting::kind::vehicle );
+        const target_binding binding( here, *target );
+        interaction_action open;
+        open.action = ACTION_OPEN;
+        REQUIRE( binding.matches( here, *target, open ) );
+        ++car->part( door ).realtime_part_id;
+        CHECK_FALSE( binding.matches( here, *target, open ) );
+    }
+}
+
+TEST_CASE( "realtime_robot_controls_follow_the_selected_occupant",
+           "[fp3d][context_2d][realtime_native][robot]" )
+{
+    using namespace fp3d_interaction;
+    clear_avatar();
+    clear_map();
+    clear_npcs();
+    set_time_to_day();
+    avatar &you = get_avatar();
+    map &here = get_map();
+    auto &tracker = get_creature_tracker();
+    const tripoint_bub_ms start( 65, 65, 0 );
+    const auto site = start + tripoint_rel_ms::east;
+    const auto spare = start + tripoint_rel_ms::north;
+    you.setpos( here, start );
+    you.set_knowledge_level( skill_id( "electronics" ), 2 );
+    monster &other = spawn_test_monster( "mon_cat", site );
+    monster &robot = spawn_test_monster( "mon_manhack", spare );
+    robot.friendly = -1;
+    other.set_realtime_entity_id( 110 );
+    robot.set_realtime_entity_id( 111 );
+    const bool previous = tracker.continuous_projection();
+    tracker.set_continuous_projection( true );
+    on_out_of_scope cleanup( [&] {
+        robot.setpos( here, spare );
+        tracker.set_continuous_projection( previous );
+    } );
+    robot.setpos( here, site );
+    other.set_realtime_tile_position( 0.5, 0.1 );
+    robot.set_realtime_tile_position( 0.5, 0.9 );
+    fp3d_snapshot::prepare_view( you, here );
+    const auto target = tile_target( site, you, here, { 0.5, 0.9 } );
+    REQUIRE( target );
+    REQUIRE( context_creature( *target ) == &robot );
+    const auto choices = context_2d_entries( site, you, here, &*target );
+    const auto *entry = default_context_entry( choices );
+    REQUIRE( entry );
+    REQUIRE( entry->command );
+    REQUIRE( std::string( entry->command ) == "REALTIME_ROBOT" );
+    REQUIRE( interaction_in_range( you, here, *target, *entry ) );
+    tile_interaction request{ *target, *entry, std::nullopt, true, std::nullopt, target_binding( here, *target ) };
+    REQUIRE( current_target( request, *g, you, here ) );
+    robot.setpos( here, spare );
+    CHECK_FALSE( current_target( request, *g, you, here ) );
+}
+
+TEST_CASE( "realtime_context_tracks_the_clicked_occupant_of_a_shared_tile",
+           "[fp3d][context_2d][realtime_native]" )
+{
+    clear_avatar();
+    clear_map();
+    clear_npcs();
+    set_time_to_day();
+    avatar &you = get_avatar();
+    map &here = get_map();
+    auto &tracker = get_creature_tracker();
+    const tripoint_bub_ms start( 65, 65, 0 );
+    const auto tile = start + tripoint_rel_ms::east;
+    const auto other = start + tripoint_rel_ms::north;
+    you.setpos( here, start );
+    npc &person = spawn_npc( tile.xy(), "test_talker" );
+    monster &animal = spawn_test_monster( "mon_cat", other );
+    tracker.set_continuous_projection( true );
+    on_out_of_scope cleanup( [&] {
+        animal.setpos( here, other );
+        tracker.set_continuous_projection( false );
+        clear_npcs();
+    } );
+    animal.setpos( here, tile );
+    animal.add_effect( efftype_id( "pet" ), 1_turns, true );
+    person.set_realtime_entity_id( 101 );
+    animal.set_realtime_entity_id( 102 );
+    person.set_realtime_tile_position( 0.2, 0.5 );
+    animal.set_realtime_tile_position( 0.8, 0.5 );
+    here.build_map_cache( 0, true );
+    here.update_visibility_cache( 0 );
+    const auto left = fp3d_interaction::tile_target( tile, you, here, { 0.1, 0.5 } );
+    const auto right = fp3d_interaction::tile_target( tile, you, here, { 0.9, 0.5 } );
+    REQUIRE( left );
+    REQUIRE( right );
+    CHECK( fp3d_interaction::context_creature( *left ) == &person );
+    CHECK( fp3d_interaction::context_creature( *right ) == &animal );
+    const std::vector<fp3d_interaction::sprite_pick> hits{
+        { here.get_abs( tile ), 102 }, { here.get_abs( tile ), 101 }
+    };
+    const auto stacked = fp3d_interaction::visible_sprite_targets( hits, you, here );
+    REQUIRE( stacked.size() == 2 );
+    CHECK( fp3d_interaction::context_creature( stacked.front() ) == &animal );
+    CHECK( fp3d_interaction::context_creature( stacked.back() ) == &person );
+    const auto person_info = fp3d_hud::inspect( you, here, *left );
+    const auto pet_info = fp3d_hud::inspect( you, here, *right );
+    REQUIRE( person_info.size() >= 2 );
+    REQUIRE( pet_info.size() >= 2 );
+    CHECK( person_info[1].text == person.disp_name() );
+    CHECK( pet_info[1].text == animal.disp_name() );
+    const auto people = fp3d_interaction::context_2d_entries( tile, you, here, &*left );
+    const auto pets = fp3d_interaction::context_2d_entries( tile, you, here, &*right );
+    REQUIRE( fp3d_interaction::default_context_entry( people ) );
+    REQUIRE( fp3d_interaction::default_context_entry( pets ) );
+    CHECK( fp3d_interaction::default_context_entry( people )->action == ACTION_CHAT );
+    CHECK( fp3d_interaction::default_context_entry( pets )->action == ACTION_EXAMINE );
+    animal.set_realtime_tile_position( 0.1, 0.5 );
+    person.set_realtime_tile_position( 0.9, 0.5 );
+    CHECK( fp3d_interaction::context_creature( *right ) == &animal );
+    SECTION( "a conversation follows the selected NPC when the pet stays behind" ) {
+        using namespace fp3d_interaction;
+        const tile_interaction talk{ *left, *default_context_entry( people ), tile_npc( *left ),
+                                     false, std::nullopt, target_binding( here, *left ) };
+        REQUIRE( talk.person == person.getID() );
+        REQUIRE( current_target( talk, *g, you, here ) );
+        const auto destination = start + tripoint_rel_ms::south;
+        person.setpos( here, destination );
+        const auto moved = current_target( talk, *g, you, here );
+        REQUIRE( moved );
+        CHECK( moved->position == here.get_abs( destination ) );
+        CHECK( context_creature( *moved ) == &person );
+        person.toggle_trait( trait_id( "DEBUG_CLOAK" ) );
+        CHECK_FALSE( current_target( talk, *g, you, here ) );
+        person.setpos( here, tile );
+        person.toggle_trait( trait_id( "DEBUG_CLOAK" ) );
+    }
+    animal.setpos( here, other );
+    const auto stale = fp3d_interaction::visible_sprite_targets( hits, you, here );
+    REQUIRE( stale.size() == 1 );
+    CHECK( stale.front().creature_entity_id == person.realtime_entity_id() );
+    const auto across = fp3d_interaction::visible_sprite_targets(
+                            { { here.get_abs( other ), 102 }, hits.back() }, you, here );
+    REQUIRE( across.size() == 2 );
+    CHECK( across.front().position == here.get_abs( other ) );
+    CHECK( across.back().position == here.get_abs( tile ) );
+    CHECK_FALSE( fp3d_interaction::context_target_valid( *right, you, here ) );
+    CHECK( fp3d_interaction::context_2d_entries( tile, you, here, &*right ).empty() );
+    CHECK( fp3d_interaction::context_target_valid( *left, you, here ) );
+    person.toggle_trait( trait_id( "DEBUG_CLOAK" ) );
+    CHECK_FALSE( fp3d_interaction::context_target_valid( *left, you, here ) );
+    CHECK( fp3d_interaction::visible_sprite_targets( hits, you, here ).empty() );
 }
 
 TEST_CASE( "modern_2d_context_travel_schedules_native_path_without_teleporting", "[fp3d][context_2d]" )
@@ -422,7 +1567,7 @@ TEST_CASE( "modern_2d_context_aim_passes_clicked_tile_to_native_aiming", "[fp3d]
     options = fp3d_interaction::context_2d_entries( target, you, here );
     const auto aim = std::find_if( options.begin(), options.end(), is_aim );
     REQUIRE( aim != options.end() );
-    CHECK( std::string( options.front().label ) == "前往此处" );
+    CHECK( std::string( options.front().label ) == fp3d_ui::text( "Travel Here", "前往此处" ) );
     const auto intent = fp3d_interaction::resolve_2d_choice( *aim, target, you, here );
     REQUIRE( intent );
     REQUIRE( intent->position == target );
@@ -489,11 +1634,13 @@ TEST_CASE( "modern_2d_distant_interaction_walks_then_resolves_the_selected_actio
     }
     SECTION( "search" ) {
         here.furn_set( target, furn_str_id( "f_locker" ) );
-        selected = ACTION_EXAMINE_AND_PICKUP;
+        selected = ACTION_EXAMINE;
+        command = "FP3D_OBJECT_INSPECT";
     }
     SECTION( "smash" ) {
         here.furn_set( target, furn_str_id( "f_locker" ) );
         selected = ACTION_SMASH;
+        command = "FP3D_OBJECT_SMASH";
     }
     SECTION( "pickup" ) {
         here.add_item_or_charges( target, item( itype_id( "rock" ) ) );
@@ -511,6 +1658,7 @@ TEST_CASE( "modern_2d_distant_interaction_walks_then_resolves_the_selected_actio
     SECTION( "stairs" ) {
         here.ter_set( target, ter_str_id( "t_stairs_up" ) );
         selected = ACTION_MOVE_UP;
+        command = "FP3D_STAIRS_UP";
         reach = 0;
     }
     fp3d_snapshot::prepare_view( you, here );
@@ -552,10 +1700,23 @@ TEST_CASE( "modern_2d_distant_interaction_walks_then_resolves_the_selected_actio
     CHECK( you.get_moves() < moves );
     REQUIRE( you.has_destination_activity() );
     fp3d_snapshot::prepare_view( you, here );
+    const int arrival_moves = you.get_moves();
     you.start_destination_activity();
     const auto arrived = fp3d_interaction::take_2d_arrival();
+    if( selected == ACTION_SMASH ) {
+        // The object command performs the action directly on arrival.
+        CHECK_FALSE( arrived );
+        CHECK( you.get_moves() < arrival_moves );
+        CHECK_FALSE( you.has_destination_activity() );
+        return;
+    }
     REQUIRE( arrived );
-    CHECK( arrived->position == here.get_bub( absolute_target ) );
+    if( selected == ACTION_MOVE_UP ) {
+        CHECK( you.pos_abs() == absolute_target );
+        CHECK_FALSE( arrived->position );
+    } else {
+        CHECK( arrived->position == here.get_bub( absolute_target ) );
+    }
     const auto expected_action = command == "FP3D_ATTACK" ?
                                  get_movement_action_from_delta( here.get_bub( absolute_target ) - you.pos_bub( here ), iso_rotate::yes ) : selected;
     CHECK( arrived->action == expected_action );

@@ -4,8 +4,10 @@
 
 #if defined(TILES) && defined(ENABLE_FP3D)
 #include <algorithm>
+#include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <thread>
@@ -31,22 +33,28 @@ class fp3d_terrain_worker
             float vegetation_height = 0;
             bool water_surface = false;
             bool exterior_only = false;
+            bool plain = false;
+            bool photon = false;
         };
+        using hints_ptr = std::shared_ptr<const std::vector<cell_hint>>;
         struct page {
             tripoint_abs_ms key;
             float radius = page_margin + minimum_cell_radius;
             shore_cache::mask occupied = 0;
             bool duplicates = false;
+            bool any_plain = false;
+            bool all_plain = true;
+            bool all_photon = true;
         };
         struct span {
             size_t first;
             size_t end;
-            size_t page_index;
+            size_t chunk_index;
         };
         struct page_plan {
             std::vector<page> pages;
             std::vector<span> spans;
-            std::vector<cell_hint> hints;
+            std::vector<bool> plain_cells;
             shore_cache shore;
         };
         struct prepared {
@@ -62,6 +70,7 @@ class fp3d_terrain_worker
             {
                 std::lock_guard lock( mutex_ );
                 stopping_ = true;
+                serial_.fetch_add( 1, std::memory_order_relaxed );
                 pending_.reset();
             }
             ready_.notify_one();
@@ -70,9 +79,9 @@ class fp3d_terrain_worker
             }
         }
 
-        bool submit( key id, std::vector<tripoint_abs_ms> positions, std::vector<cell_hint> hints = {} ) {
+        bool submit( key id, std::vector<tripoint_abs_ms> positions, hints_ptr hints = {} ) {
             if( id.first == 0 || positions.empty() || id.second != positions.size() ||
-                positions.size() > max_cells || ( !hints.empty() && hints.size() != positions.size() ) ) {
+                positions.size() > max_cells || ( hints && hints->size() != positions.size() ) ) {
                 return false;
             }
             std::lock_guard lock( mutex_ );
@@ -83,8 +92,9 @@ class fp3d_terrain_worker
                     return false;
                 }
             }
-            ++serial_;
-            pending_.emplace( job{ id, serial_, std::move( positions ), std::move( hints ) } );
+            serial_.fetch_add( 1, std::memory_order_relaxed );
+            pending_.emplace( job{ id, serial_.load( std::memory_order_relaxed ),
+                                  std::move( positions ), std::move( hints ) } );
             result_.reset();
             ready_.notify_one();
             return true;
@@ -92,14 +102,14 @@ class fp3d_terrain_worker
 
         void cancel() {
             std::lock_guard lock( mutex_ );
-            ++serial_;
+            serial_.fetch_add( 1, std::memory_order_relaxed );
             pending_.reset();
             result_.reset();
         }
 
         bool has_result( key id ) {
             std::lock_guard lock( mutex_ );
-            return result_ && result_->first == id;
+            return result_ && result_->first == id && !planning_;
         }
 
         std::optional<fp3d_cell_index> take( key id ) {
@@ -110,6 +120,11 @@ class fp3d_terrain_worker
         std::optional<prepared> take_prepared( key id ) {
             std::lock_guard lock( mutex_ );
             if( result_ && result_->first == id ) {
+                // The index is higher priority than the optional page plan.
+                // Taking it early cancels the rest of this generation.
+                if( planning_ ) {
+                    serial_.fetch_add( 1, std::memory_order_relaxed );
+                }
                 auto index = std::move( result_->second );
                 result_.reset();
                 return index;
@@ -122,19 +137,22 @@ class fp3d_terrain_worker
             key id;
             std::uint64_t serial;
             std::vector<tripoint_abs_ms> positions;
-            std::vector<cell_hint> hints;
+            hints_ptr hints;
         };
 
-        static page_plan plan_pages( job &work, const fp3d_cell_index &index ) {
+        std::optional<page_plan> plan_pages( const job &work ) const {
             page_plan plan;
-            plan.hints = std::move( work.hints );
+            plan.plain_cells.reserve( work.positions.size() );
             shore_cache::blocks water;
             std::unordered_map<tripoint_abs_ms, size_t> page_positions;
             tripoint_abs_ms previous;
             size_t page_index = 0;
             for( size_t i = 0; i < work.positions.size(); ++i ) {
+                if( i % 512 == 0 && work.serial != serial_.load( std::memory_order_relaxed ) ) {
+                    return std::nullopt;
+                }
                 const auto &position = work.positions[i];
-                const auto &hint = plan.hints[i];
+                const auto &hint = ( *work.hints )[i];
                 const auto key = shore_cache::block_of( position );
                 if( i == 0 || previous != key ) {
                     previous = key;
@@ -149,16 +167,29 @@ class fp3d_terrain_worker
                     plan.spans.push_back( { i, work.positions.size(), page_index } );
                 }
                 auto &page = plan.pages[page_index];
+                // Every occurrence affects culling, including duplicates and
+                // rows that revisit an earlier page. Only water is first-wins.
+                plan.plain_cells.push_back( hint.plain );
+                page.any_plain |= hint.plain;
+                page.all_plain &= hint.plain;
+                page.all_photon &= hint.plain && hint.photon;
                 const auto bit = shore_cache::cell_bit( position );
-                page.duplicates |= ( page.occupied & bit ) != 0;
+                // Match the index's first occurrence rule without reading it
+                // after ownership has passed to the render thread.
+                const bool duplicate = ( page.occupied & bit ) != 0;
+                page.duplicates |= duplicate;
                 page.occupied |= bit;
                 page.radius = std::max( page.radius, page_margin +
                                         ( hint.vegetation_height + .5f ) );
-                if( hint.water_surface && !hint.exterior_only && index.ordinal( position ) == i ) {
+                if( hint.water_surface && !hint.exterior_only && !duplicate ) {
                     water[key] |= bit;
                 }
             }
-            plan.shore.update( std::move( water ) );
+            if( !plan.shore.rebuild( std::move( water ), [&]() {
+                return work.serial != serial_.load( std::memory_order_relaxed );
+            } ) ) {
+                return std::nullopt;
+            }
             return plan;
         }
 
@@ -176,16 +207,35 @@ class fp3d_terrain_worker
                 }
                 try {
                     prepared value;
-                    value.cells.rebuild_positions( work->positions );
-                    if( !work->hints.empty() ) {
-                        value.plan = plan_pages( *work, value.cells );
+                    const auto obsolete = [&]() {
+                        return work->serial != serial_.load( std::memory_order_relaxed );
+                    };
+                    if( !value.cells.rebuild_positions( work->positions, obsolete ) ) {
+                        continue;
                     }
-                    std::lock_guard lock( mutex_ );
-                    if( !stopping_ && work->serial == serial_ ) {
+                    {
+                        std::lock_guard lock( mutex_ );
+                        if( stopping_ || obsolete() ) {
+                            continue;
+                        }
                         result_.emplace( work->id, std::move( value ) );
+                        planning_ = static_cast<bool>( work->hints );
+                        if( !planning_ ) {
+                            continue;
+                        }
+                    }
+                    auto plan = plan_pages( *work );
+                    std::lock_guard lock( mutex_ );
+                    if( !stopping_ && !obsolete() && result_ ) {
+                        result_->second.plan = std::move( plan );
+                        planning_ = false;
                     }
                 } catch( ... ) {
-                    // The caller never waits: it keeps the synchronous path.
+                    // A failed optional plan still leaves a usable index.
+                    std::lock_guard lock( mutex_ );
+                    if( work->serial == serial_.load( std::memory_order_relaxed ) ) {
+                        planning_ = false;
+                    }
                 }
             }
         }
@@ -193,7 +243,8 @@ class fp3d_terrain_worker
         std::mutex mutex_;
         std::condition_variable ready_;
         bool stopping_ = false;
-        std::uint64_t serial_ = 0;
+        bool planning_ = false;
+        std::atomic<std::uint64_t> serial_{ 0 };
         std::optional<job> pending_;
         std::optional<std::pair<key, prepared>> result_;
         std::thread thread_;

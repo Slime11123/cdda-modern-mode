@@ -8,7 +8,17 @@
 #include <utility>
 #include <vector>
 
+#include "activity_actor_definitions.h"
 #include "addiction.h"
+#include "fp3d_ui_language.h"
+#include "game_inventory.h"
+#include "creature_tracker.h"
+#include "item.h"
+#include "item_location.h"
+#include "itype.h"
+#include "messages.h"
+#include "realtime_modal_input.h"
+#include "uilist.h"
 #include "avatar_action.h"
 #include "bodypart.h"
 #include "calendar.h"
@@ -175,6 +185,10 @@ class medical_column
 
         int selection_count() const {
             return COLUMN_ROWS.first;
+        }
+
+        int entry_count() const {
+            return static_cast<int>( column_lines.size() );
         }
 
         int row_count() const {
@@ -707,6 +721,66 @@ static medical_column draw_stats_summary( const int column_count, Character &you
     return stats_column;
 }
 
+static bool apply_live_medicine( Character &who )
+{
+    const auto supplies = firstaid_activity_actor::realtime_supplies( who );
+    if( supplies.empty() ) {
+        add_msg( m_info, "%s", fp3d_ui::text( "No usable medical supplies.", "没有可用的医疗用品。" ) );
+        return false;
+    }
+    uilist menu;
+    menu.text = fp3d_ui::text( "Select medical supplies", "选择医疗用品" );
+    std::vector<itype_id> types;
+    for( const item_location &loc : supplies ) {
+        menu.addentry( static_cast<int>( types.size() ), true, MENU_AUTOASSIGN, "%s", loc->tname() );
+        types.push_back( loc->typeId() );
+    }
+    menu.query();
+    if( realtime::modal_input_interrupted() || menu.ret < 0 ||
+        static_cast<size_t>( menu.ret ) >= supplies.size() ) {
+        return false;
+    }
+    const item_location &selected = supplies[menu.ret];
+    return selected && selected->typeId() == types[menu.ret] &&
+           game_menus::inv::apply_live_medicine( who, selected );
+}
+
+bool game_menus::inv::apply_live_medicine( Character &who, const item_location &selected )
+{
+    if( !selected || !get_creature_tracker().continuous_projection() ) {
+        return false;
+    }
+    const itype_id type = selected->typeId();
+    const auto valid = [&] {
+        return selected && selected->typeId() == type && !who.is_dead_state() &&
+               !who.in_sleep_state() && !who.activity && !realtime::modal_input_interrupted();
+    };
+    if( !valid() ) {
+        return false;
+    }
+    if( !selected->type->get_use( "heal" ) ) {
+        // The consumption actor checks ownership, reach and the enclosing pocket on start.
+        consume_activity_actor::start_realtime_consumption( who, selected );
+        return consume_activity_actor::is_realtime_consumption( who.activity, who );
+    }
+    const auto parts = firstaid_activity_actor::realtime_parts( who, selected );
+    if( parts.empty() ) {
+        return false;
+    }
+    uilist treatment;
+    treatment.text = fp3d_ui::text( "Treat body part", "选择治疗部位" );
+    for( size_t i = 0; i < parts.size(); ++i ) {
+        treatment.addentry( static_cast<int>( i ), true, MENU_AUTOASSIGN, "%s", body_part_name( parts[i] ) );
+    }
+    realtime::scoped_menu_target keep_supply( [&] {
+        return valid() && realtime_transfer_reachable( selected, who ) &&
+               !selected->is_filthy() && !selected->is_broken();
+    } );
+    treatment.query();
+    return valid() && treatment.ret >= 0 && static_cast<size_t>( treatment.ret ) < parts.size() &&
+           firstaid_activity_actor::start_realtime( who, selected, parts[treatment.ret].id() );
+}
+
 void Character::disp_medical()
 {
     // Windows
@@ -799,10 +873,22 @@ void Character::disp_medical()
         medical_column stats_column = draw_stats_summary( column_id++, *this, point( third_column_x,
                                       TEXT_START_Y ), std::pair<int, int>( WIDTH - 2, 5 ) );
 
+        // Effects can expire between redraws, even while the cursor is on the last entry.
+        cursor_bounds = { health_column.entry_count(), effects_column.entry_count(),
+                          stats_column.entry_count() };
+        if( realtime::live_menu_active() ) {
+            const int last = std::max( 0, cursor_bounds[cursor.x] - 1 );
+            if( cursor.y > last || cursor.y < 0 ) {
+                cursor.y = std::clamp( cursor.y, 0, last );
+                info_scroll_position = 0;
+            }
+            scroll_position = std::clamp( scroll_position, 0, std::max( 0, last - SCROLL_POINT ) );
+        }
+
         // Description Text
         std::string desc_str;
         std::pair<std::string, std::string> detail_str;
-        switch( cursor.x ) {
+        switch( cursor_bounds[cursor.x] == 0 ? -1 : cursor.x ) {
             case 0:
                 desc_str = health_column.set_highlight( cursor.y ).description();
                 detail_str = health_column.detail_str( cursor.y );
@@ -869,6 +955,10 @@ void Character::disp_medical()
             std::vector<std::string> textformatted = foldstring( detail_str.second, info_width,
                     ' ' );
             info_lines = textformatted.size();
+            if( realtime::live_menu_active() ) {
+                info_scroll_position = std::clamp( info_scroll_position, 0,
+                                                  std::max( 0, info_lines - INFO_SCROLL_POINT - 1 ) );
+            }
             int i = 0;
             for( std::string &line : textformatted ) {
                 if( i - info_scroll_position >= INFO_CUTOFF ) {
@@ -894,12 +984,6 @@ void Character::disp_medical()
         stats_column.print_column( wMedical, stats_column.current_column( cursor.x ) ? scroll_position : 0,
                                    MAX_COLUMN_HEIGHT );
 
-        // Update Cursor Boundaries to number of selectable rows
-
-        cursor_bounds[0] = health_column.selection_count();
-        cursor_bounds[1] = effects_column.selection_count();
-        cursor_bounds[2] = stats_column.selection_count();
-
         // Draw Column Borders
 
         wattron( wMedical, BORDER_COLOR );
@@ -909,7 +993,11 @@ void Character::disp_medical()
 
         // Draw Scrollbars
 
-        const int content_size = ( cursor_bounds[cursor.x] - 1 ) * 2;
+        if( !realtime::live_menu_active() ) {
+            cursor_bounds = { health_column.selection_count(), effects_column.selection_count(),
+                              stats_column.selection_count() };
+        }
+        const int content_size = std::max( 0, cursor_bounds[cursor.x] - 1 ) * 2;
 
         scrollbar()
         .offset_x( 0 )
@@ -947,9 +1035,12 @@ void Character::disp_medical()
         ui_manager::redraw();
         const std::string action = ctxt.handle_input();
 
+        if( realtime::modal_input_interrupted() ) {
+            break;
+        }
         if( action == "DOWN" || action == "UP" ) {
             const int step = cursor.y + ( action == "DOWN" ? 1 : -1 );
-            const int limit = cursor_bounds[cursor.x] - 1;
+            const int limit = std::max( 0, cursor_bounds[cursor.x] - 1 );
 
             if( step == -1 ) {
                 cursor.y = limit;
@@ -977,8 +1068,8 @@ void Character::disp_medical()
             }
 
             // Match the cursor to the nearest row on the next column.
-            const int y_limit = cursor_bounds[cursor.x] - 1;
-            cursor.y = std::min( cursor.y - scroll_position, y_limit );
+            const int y_limit = std::max( 0, cursor_bounds[cursor.x] - 1 );
+            cursor.y = std::clamp( cursor.y - scroll_position, 0, y_limit );
 
             const int scroll_overflow = y_limit - SCROLL_POINT;
             if( scroll_overflow > 0 ) {
@@ -990,7 +1081,11 @@ void Character::disp_medical()
             info_scroll_position = 0;
         } else if( action == "APPLY" ) {
             avatar *a = this->as_avatar();
-            if( a ) {
+            if( a && realtime::live_menu_active() ) {
+                if( apply_live_medicine( *this ) || realtime::modal_input_interrupted() ) {
+                    break;
+                }
+            } else if( a ) {
                 avatar_action::use_item( *a );
             } else {
                 popup( _( "Applying not implemented for NPCs." ) );

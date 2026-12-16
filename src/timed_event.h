@@ -3,6 +3,7 @@
 #define CATA_SRC_TIMED_EVENT_H
 
 #include <list>
+#include <optional>
 #include <string>
 
 #include "calendar.h"
@@ -73,7 +74,7 @@ struct timed_event {
     // When the time runs out
     void actualize();
     // Every turn
-    void per_turn();
+    void per_turn( std::optional<time_point> previous_calendar = std::nullopt );
 };
 
 class timed_event_manager
@@ -112,7 +113,7 @@ class timed_event_manager
         void set_all( const std::string &key, time_duration time_in_future );
         /// Process all queued events, potentially altering the game state and
         /// modifying the event queue.
-        void process();
+        void process( std::optional<time_point> previous_calendar = std::nullopt );
         static void serialize_all( JsonOut &jsout );
         static void unserialize_all( const JsonArray &ja );
 };

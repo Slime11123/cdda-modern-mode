@@ -116,7 +116,9 @@ class program_samplers
                     } else if( linear_minification ) {
                         // A zero LOD clamp makes D3D12 choose magnification
                         // even when sampling a footprint larger than one texel.
-                        info.max_lod = 1.f;
+                        // Nearest mip selection must stay on level zero for
+                        // ordinary atlas reads, even with a full mip chain.
+                        info.max_lod = .25f;
                     }
                     sampler = SDL_CreateGPUSampler( device_, &info );
                     if( !sampler ) {

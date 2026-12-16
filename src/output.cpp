@@ -27,6 +27,7 @@
 #include "game_constants.h"
 #include "imgui/imgui.h"
 #include "input.h"
+#include "fp3d_menu.h"
 #include "input_context.h"
 #include "item.h"
 #include "line.h"
@@ -492,7 +493,7 @@ void scrollable_text( const std::function<catacurses::window()> &init_window,
     do {
         ui_manager::redraw();
 
-        action = ctxt.handle_input();
+        action = fp3d_menu::read( ctxt, { { title, w, {}, {}, 1, height - 1, 1 } } );
         if( action == "UP" || action == "SCROLL_UP" || action == "DOWN" || action == "SCROLL_DOWN" ) {
             beg_line = inc_clamp( beg_line, action == "DOWN" || action == "SCROLL_DOWN", max_beg_line );
         } else if( action == "PAGE_UP" ) {
@@ -1443,7 +1444,7 @@ input_event draw_item_info( const std::function<catacurses::window()> &init_wind
     std::string action;
     while( true ) {
         ui_manager::redraw();
-        action = ctxt.handle_input();
+        action = fp3d_menu::read( ctxt, {} );
         std::optional<point> coord = ctxt.get_coordinates_text( catacurses::stdscr );
 
         if( data.handle_scrolling && item_info_bar.handle_dragging( action, coord, *data.ptr_selected ) ) {

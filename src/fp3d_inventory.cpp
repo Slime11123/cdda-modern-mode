@@ -1,42 +1,187 @@
 #include "fp3d_ui_language.h"
-#include "fp3d_inventory.h"
+#include "fp3d_hotbar.h"
 #include "fp3d_crafting.h"
 #if defined(TILES) && defined(ENABLE_FP3D)
 #include <algorithm>
 #include <functional>
+#include <iterator>
 #include <array>
 #include "output.h"
 #include <utility>
 #include "activity_actor_definitions.h"
+#include "creature_tracker.h"
+#include "realtime_item_work.h"
+#include "realtime_maple.h"
+#include "realtime_sight.h"
 #include "avatar.h"
+#include "cata_scope_helpers.h"
+#include "ret_val.h"
+#include "fault.h"
 #include "fp3d_journal.h"
+#include "fp3d_reload_wheel.h"
+#include "flag.h"
 #include "avatar_action.h"
 #include "vehicle.h"
+#include "realtime_vehicle.h"
 #include "veh_type.h"
 #include "vehicle_selector.h"
 #include "vpart_position.h"
 #include "item.h"
 #include "item_pocket.h"
 #include "json.h"
+#include "line.h"
 #include "map.h"
+#include "submap.h"
 #include "mapdata.h"
 #include "messages.h"
 #include "units.h"
 #include "itype.h"
 #include "iuse.h"
+#include "iuse_actor.h"
 #include "scoped_rng.h"
+namespace fp3d_reload_wheel
+{
+namespace
+{
+item_location active_target( avatar &you )
+{
+    const auto held = you.get_wielded_item();
+    if( !held || !held->is_gun() || you.activity || you.is_dead_state() || you.in_sleep_state() ) {
+        return {};
+    }
+    const gun_mode mode = held->gun_current_mode();
+    return mode && !mode.melee() && mode.target != held.get_item() ?
+           item_location( held, mode.target ) : held;
+}
+
+std::vector<item::reload_option> carried_options( avatar &you, const map &here,
+        item_location target )
+{
+    std::vector<item::reload_option> options;
+    if( !target || !target->is_owned_by( you, true ) ) {
+        return options;
+    }
+    const auto append = [&]( const item_location &dest ) {
+        // Radius -1 restricts the native search to carried, non-empty sources.
+        for( const auto &source : you.find_ammo( *dest, false, -1 ) ) {
+            if( source->ammo_current().is_null() || !source->is_owned_by( you, true ) ||
+                !fp3d_inventory::accessible( source, you, here ) || !you.can_reload( *dest, &*source ) ) {
+                continue;
+            }
+            options.emplace_back( &you, dest, source );
+        }
+    };
+    append( target );
+    if( item *mag = target->magazine_current() ) {
+        append( item_location( target, mag ) );
+    }
+    return options;
+}
+
+bool begin( avatar &you, const map &here, const item_location &target,
+            const itype_id *type, bool realtime )
+{
+    if( !target || target != active_target( you ) ) {
+        return false;
+    }
+    auto options = carried_options( you, here, target );
+    item::reload_option *best = nullptr;
+    for( auto &entry : options ) {
+        if( !entry || ( type && entry.ammo->ammo_current() != *type ) ) {
+            continue;
+        }
+        if( !type && you.ammo_location && entry.ammo == you.ammo_location ) {
+            best = &entry;
+            break;
+        }
+        if( !best || entry.moves() < best->moves() ) {
+            best = &entry;
+        }
+    }
+    if( !best ) {
+        if( type || realtime ) {
+            add_msg( m_info, _( "No ammunition available to reload." ) );
+        }
+        return false;
+    }
+    if( !realtime && target->has_flag( flag_RELOAD_AND_SHOOT ) ) {
+        you.ammo_location = best->ammo;
+        add_msg( m_info, _( "Selected %s as default ammo for %s." ), best->ammo->tname(), target->tname() );
+        return true;
+    }
+    const int extra = !realtime && target->get_var( "dirt", 0 ) > 7800 ? 2500 : 0;
+    you.assign_activity( reload_activity_actor( std::move( *best ), extra ) );
+    return static_cast<bool>( you.activity );
+}
+} // namespace
+
+offer collect( avatar &you, const map &here )
+{
+    offer result;
+    result.target = active_target( you );
+    std::vector<int> totals;
+    for( const auto &entry : carried_options( you, here, result.target ) ) {
+        const auto &source = *entry.ammo;
+        const auto type = source.ammo_current();
+        const auto it = std::find( result.types.begin(), result.types.end(), type );
+        const size_t index = it - result.types.begin();
+        if( it == result.types.end() ) {
+            result.types.push_back( type );
+            totals.push_back( 0 );
+        }
+        totals[index] += source.is_ammo() ? source.count() : source.ammo_remaining();
+    }
+    for( size_t i = 0; i < totals.size(); ++i ) {
+        result.labels.push_back( item::nname( result.types[i], 1 ) + " ×" + std::to_string( totals[i] ) );
+    }
+    if( result.target && result.types.empty() ) {
+        add_msg( m_info, _( "No ammunition available to reload." ) );
+    }
+    return result;
+}
+
+bool offer::start( avatar &you, const map &here, size_t index, bool realtime ) const
+{
+    return index < types.size() && begin( you, here, target, &types[index], realtime );
+}
+
+bool quick_reload( avatar &you, const map &here, bool realtime )
+{
+    return begin( you, here, active_target( you ), nullptr, realtime );
+}
+
+const char *heading()
+{
+    return fp3d_ui::text( "Ammo", "选择弹药" );
+}
+
+std::vector<fp3d_quick_menu::entry> entries( const std::vector<std::string> &labels,
+        const std::vector<itype_id> &types )
+{
+    std::vector<fp3d_quick_menu::entry> result;
+    for( size_t i = 0; i < labels.size(); ++i ) {
+        result.push_back( { labels[i].c_str(), labels[i].c_str(), ACTION_NULL, "FP3D_RELOAD_LONG",
+                            true, true, i, 0, i < types.size() ? types[i].str() : "" } );
+    }
+    return result;
+}
+
+std::optional<size_t> choose( const offer &options )
+{
+    if( const auto choice = fp3d_quick_menu::show_context( entries( options.labels, options.types ),
+                            heading() ) ) {
+        return choice->switch_target;
+    }
+    return std::nullopt;
+}
+} // namespace fp3d_reload_wheel
+
 namespace fp3d_inventory
 {
 namespace
 {
 std::optional<operation> queued;
 std::array<item_location, 8> slots;
-struct slot_identity {
-    itype_id type;
-    std::string variant;
-    char invlet = 0;
-    bool valid = false;
-};
 std::array<slot_identity, 8> slot_identities;
 int chosen_slot = 0;
 
@@ -45,10 +190,10 @@ void remember_slot( int index, const item_location &location )
     if( index < 0 || index >= 8 ) {
         return;
     }
-    slots[index] = location;
+    slots[index] = location && !location->is_null() ? location : item_location();
     auto &identity = slot_identities[index];
     identity = {};
-    if( !location ) {
+    if( !slots[index] ) {
         return;
     }
     identity.type = location->typeId();
@@ -95,17 +240,250 @@ void refresh_slots( avatar &you )
 }
 }
 
+void scoped_hotbar::exchange()
+{
+    slots.swap( state.items );
+    slot_identities.swap( state.identities );
+    std::swap( chosen_slot, state.active );
+}
+
+scoped_hotbar::scoped_hotbar( hotbar &bar ) : state( bar )
+{
+    exchange();
+}
+
+scoped_hotbar::~scoped_hotbar()
+{
+    exchange();
+}
+
+static bool has_mendable_fault( const item &object )
+{
+    return std::any_of( object.faults.begin(), object.faults.end(), []( const fault_id &id ) {
+        return id.is_valid() && !id->get_fixes().empty();
+    } );
+}
+
+bool is_single_repair( const operation &request )
+{
+    if( request.kind != operation_kind::use || request.activate_relic || request.items.size() != 1 ||
+        !request.items.front().first || request.use_method.empty() ) {
+        return false;
+    }
+    if( request.use_method == mend_from_inventory ) {
+        return request.items.front().second == 1 && has_mendable_fault( *request.items.front().first );
+    }
+    const auto *method = request.items.front().first->type->get_use( request.use_method );
+    return method && dynamic_cast<const repair_item_actor *>( method->get_actor_ptr() );
+}
+
+bool is_deployment( const operation &request )
+{
+    if( request.kind != operation_kind::use || request.activate_relic || request.items.size() != 1 ||
+        !request.items.front().first || request.items.front().second != 1 ) {
+        return false;
+    }
+    if( request.use_method != "deploy_furn" && request.use_method != "deploy_appliance" &&
+        request.use_method != "deploy_tent" ) {
+        return false;
+    }
+    // A container must not inherit a deployment action from an item inside it.
+    const auto *method = request.items.front().first->type->get_use( request.use_method );
+    if( !method ) {
+        return false;
+    }
+    return ( request.use_method == "deploy_tent" &&
+             dynamic_cast<const deploy_tent_actor *>( method->get_actor_ptr() ) ) ||
+           ( request.use_method == "deploy_furn" &&
+             dynamic_cast<const deploy_furn_actor *>( method->get_actor_ptr() ) ) ||
+           ( request.use_method == "deploy_appliance" &&
+             dynamic_cast<const deploy_appliance_actor *>( method->get_actor_ptr() ) );
+}
+
+bool is_realtime_native_use( const operation &request )
+{
+    if( request.kind != operation_kind::use || request.items.size() != 1 ||
+        !request.items.front().first || request.use_method == reload_from_inventory ||
+        request.use_method == "heal" || request.use_method == "E_FILE_DEVICE" ||
+        request.use_method == "learn_spell" || request.use_method == "MEDITATE" ) {
+        return false;
+    }
+    const item &object = *request.items.front().first;
+    if( request.use_method == mend_from_inventory ) {
+        return is_single_repair( request );
+    }
+    if( request.activate_relic ) {
+        return object.has_relic_activation();
+    }
+    if( consume_activity_actor::supports_realtime_consumption( object, request.use_method ) ) {
+        return false;
+    }
+    return !request.use_method.empty() ? object.type->can_use( request.use_method ) :
+           object.has_flag( flag_id( "SPLINT" ) );
+}
+
+namespace
+{
+std::optional<item::reload_option> realtime_inventory_reload( const item_location &source,
+        const item_location &destination, avatar &you, const map &here )
+{
+    if( !accessible( source, you, here ) || !accessible( destination, you, here ) ||
+        !destination.held_by( you ) || !source->is_owned_by( you, true ) ||
+        !destination->is_owned_by( you, true ) || source == destination ) {
+        return std::nullopt;
+    }
+    if( !( source->is_ammo() || source->is_magazine() ) ||
+        !( destination->is_magazine() || destination->is_gun() || destination->is_tool() ) ) {
+        return std::nullopt;
+    }
+    std::vector<item::reload_option> choices;
+    you.list_ammo( destination, choices, true );
+    for( const auto &choice : choices ) {
+        if( choice && choice.ammo == source && accessible( choice.target, you, here ) ) {
+            return choice;
+        }
+    }
+    return std::nullopt;
+}
+} // namespace
+
+std::vector<item_location> realtime_reload_targets( const item_location &source, avatar &you,
+        const map &here )
+{
+    std::vector<item_location> result;
+    if( !source || !( source->is_ammo() || source->is_magazine() ) ) {
+        return result;
+    }
+    for( const auto &destination : you.all_items_loc() ) {
+        if( realtime_inventory_reload( source, destination, you, here ) ) {
+            result.push_back( destination );
+        }
+    }
+    return result;
+}
+
+bool start_realtime_inventory_reload( const operation &request, avatar &you, const map &here )
+{
+    if( request.kind != operation_kind::use || request.use_method != reload_from_inventory ||
+        request.items.size() != 1 || request.activate_relic || you.activity ) {
+        return false;
+    }
+    auto choice = realtime_inventory_reload( request.items.front().first, request.destination,
+                  you, here );
+    if( !choice ) {
+        return false;
+    }
+    you.assign_activity( reload_activity_actor( std::move( *choice ) ) );
+    return static_cast<bool>( you.activity );
+}
+
+static bool sees_nearby_items( const avatar &you, const map &here, const tripoint_bub_ms &p )
+{
+    if( &you == &get_avatar() ) {
+        return you.sees( here, p ) || realtime::can_inspect_dim_storage( you, here, p );
+    }
+    // The local avatar's FOV cache cannot represent a guest, even on the same map.
+    const auto from = you.pos_bub( here );
+    return p == from || here.sees( from, p, 1 );
+}
+
+static item_location visible_pour_source( const model &view, const item_location &selected )
+{
+    const auto source = realtime::pour_source( selected );
+    if( source && source != selected && std::none_of( view.entries.begin(), view.entries.end(),
+    [&]( const auto &row ) { return row.location == source; } ) ) {
+        return {};
+    }
+    return source;
+}
+
+void append_map_pours( avatar &you, map &here, const model &view, const item_location &selected,
+                       std::vector<std::pair<std::string, realtime::liquid_pour>> &containers,
+                       std::vector<std::pair<std::string, realtime::liquid_pour>> &ground )
+{
+    const auto source = visible_pour_source( view, selected );
+    if( !source || !source.has_parent() ) {
+        return;
+    }
+    const auto origin = you.pos_bub( here );
+    for( const auto &tile : here.points_in_radius( origin, 1, 0 ) ) {
+        auto plan = realtime::plan_map_pour( you, here, source, here.get_abs( tile ) );
+        if( !plan ) {
+            continue;
+        }
+        const auto offset = tile - origin;
+        const std::string direction = tile == origin ? fp3d_ui::text( "At your feet", "脚下" ) :
+                                      direction_name( direction_from( origin, tile ) );
+        auto label = string_format( "%s / %s (%d,%d)", direction, remove_color_tags( here.name( tile ) ),
+                                    offset.x(), offset.y() );
+        auto &rows = plan->destination_type == "keg" ? containers : ground;
+        rows.emplace_back( std::move( label ), std::move( *plan ) );
+    }
+}
+
+std::vector<std::pair<std::string, realtime::liquid_pour>> pour_options(
+    avatar &you, map &here, const model &view, const item_location &selected, size_t limit )
+{
+    std::vector<std::pair<std::string, realtime::liquid_pour>> options;
+    const auto source = visible_pour_source( view, selected );
+    if( source ) {
+        for( const auto &candidate : view.entries ) {
+            if( options.size() >= limit ) {
+                return options;
+            }
+            if( !candidate.location || !candidate.location->is_watertight_container() ) {
+                continue;
+            }
+            const auto pockets = candidate.location->get_all_contained_pockets();
+            for( size_t i = 0; i < pockets.size(); ++i ) {
+                auto plan = realtime::plan_liquid_pour( you, source, candidate.location,
+                            static_cast<int>( i ) );
+                if( !plan || options.size() >= limit ) {
+                    continue;
+                }
+                auto label = string_format( "%zu. %s (%s)", options.size() + 1,
+                                            remove_color_tags( candidate.name ),
+                                            remove_color_tags( candidate.group ) );
+                if( pockets.size() > 1 ) {
+                    label += string_format( fp3d_ui::text( " / Pocket %zu", " / 口袋 %zu" ), i + 1 );
+                }
+                options.emplace_back( std::move( label ), std::move( *plan ) );
+            }
+        }
+        for( auto &plan : realtime::nearby_tank_pours( you, here, source ) ) {
+            const auto *tank = plan.destination.veh_cursor();
+            if( !tank || options.size() >= limit ) {
+                continue;
+            }
+            const auto offset = plan.destination.pos_abs() - you.pos_abs();
+            auto label = string_format( fp3d_ui::text(
+                    "%zu. Vehicle tank / %s / %s (%d,%d)", "%zu. 车辆储罐 / %s / %s (%d,%d)" ),
+                    options.size() + 1, remove_color_tags( tank->veh.name ),
+                    remove_color_tags( tank->veh.part( tank->part ).name() ), offset.x(), offset.y() );
+            options.emplace_back( std::move( label ), std::move( plan ) );
+        }
+    }
+    return options;
+}
+
 bool accessible( const item_location &location, const avatar &you, const map &here )
 {
     if( !location || you.is_dead_state() ) {
         return false;
     }
     auto ancestor = location;
-    while( ancestor.has_parent() ) {
-        if( const auto *pocket = ancestor.parent_pocket(); pocket && pocket->sealed() ) {
+    if( get_creature_tracker().continuous_projection() ) {
+        ancestor = realtime::open_storage_root( location );
+        if( !ancestor ) {
             return false;
         }
-        ancestor = ancestor.parent_item();
+    } else {
+        while( ancestor.has_parent() ) {
+            if( const auto *pocket = ancestor.parent_pocket(); pocket && pocket->sealed() ) {
+                return false;
+            }
+            ancestor = ancestor.parent_item();
+        }
     }
     if( location.where_recursive() == item_location::type::character ) {
         return location.held_by( you );
@@ -115,18 +493,30 @@ bool accessible( const item_location &location, const avatar &you, const map &he
         return false;
     }
     const auto p = location.pos_bub( here );
+    if( ancestor.where() == item_location::type::map && realtime::installed_maple_tap( here, p, *ancestor ) ) {
+        return false;
+    }
     return !you.is_blind() && p.z() == you.posz() && here.inbounds( p ) &&
-           square_dist( p, you.pos_bub( here ) ) <= 1 && you.sees( here, p ) &&
+           square_dist( p, you.pos_bub( here ) ) <= 1 && sees_nearby_items( you, here, p ) &&
            here.accessible_items( p ) && here.could_see_items( p, you );
 }
 
-std::vector<use_option> use_options( const item_location &location, const avatar &you, const map &here )
+std::vector<use_option> use_options( const item_location &location, const avatar &you, const map &here,
+                                     bool realtime )
 {
     scoped_rng_restore restore_rng;
     std::vector<use_option> result;
     if( !accessible( location, you, here ) ) { return result; }
     const item &object = *location;
-    const bool default_action = !object.is_tool() && !object.type->can_use( "PETFOOD" ) &&
+    if( realtime && has_mendable_fault( object ) ) {
+        result.push_back( { mend_from_inventory, fp3d_ui::text( "Mend fault", "修复故障" ),
+                            fp3d_ui::text( "Choose a fault to mend.", "选择要修复的故障。" ),
+                            !you.is_mounted() && !you.in_vehicle && object.is_owned_by( you, true ) &&
+                            you.fine_detail_vision_mod() <= 4, false } );
+    }
+    // Topical medication needs the same body-part selector as a bandage.
+    const bool default_action = !( realtime && object.type->can_use( "heal" ) ) &&
+                                !object.is_tool() && !object.type->can_use( "PETFOOD" ) &&
                                 ( object.is_medication() || object.is_book() || object.has_flag( flag_id( "SPLINT" ) ) ||
                                   ( object.is_food() && !object.type->has_use() ) );
     if( default_action ) {
@@ -147,9 +537,81 @@ std::vector<use_option> use_options( const item_location &location, const avatar
     return result;
 }
 
-model capture( avatar &you, map &here, std::optional<tripoint_abs_ms> nearby_target, bool pickup_view )
+pickup_site::pickup_site( map &here, const tripoint_bub_ms &p ) :
+    position( here.get_abs( p ) ), terrain( here.ter( p ) ), furniture( here.furn( p ) )
+{
+    if( const auto cargo = here.veh_at( p ).cargo(); cargo && !cargo->part().is_cleaner_on() ) {
+        has_cargo = true;
+        vehicle &car = cargo->vehicle();
+        if( realtime::ensure_part_identity( car, cargo->part_index() ) ) {
+            chassis = car.get_safe_reference();
+            cargo_part = cargo->part().realtime_part_id;
+        }
+        return;
+    }
+    revision = realtime::storage_revision( here, p );
+    if( !here.has_furn( p ) && !realtime::fixed_pickup_storage( here, p ) &&
+        here.maptile_at( p ).get_item_count() > 0 ) {
+        // Bind the same top item that the 3D snapshot displays, even on a pile.
+        auto objects = here.i_at( p );
+        item &object = *std::prev( objects.end() );
+        if( object.is_container() || object.is_corpse() ) {
+            loose_container = object.get_safe_reference();
+        }
+    }
+}
+
+bool pickup_site::matches( const map &here ) const
+{
+    const auto p = here.get_bub( position );
+    if( !here.inbounds( p ) || here.ter( p ) != terrain || here.furn( p ) != furniture ||
+        !here.accessible_items( p ) || ( !has_cargo && revision != realtime::storage_revision( here, p ) ) ) {
+        return false;
+    }
+    if( loose_container ) {
+        const auto tile = here.maptile_at( p );
+        if( !*loose_container || tile.get_item_count() == 0 ||
+            &tile.get_uppermost_item() != loose_container->get() ) {
+            return false;
+        }
+    }
+    const auto cargo = here.veh_at( p ).cargo();
+    if( !cargo || cargo->part().is_cleaner_on() ) {
+        return !has_cargo;
+    }
+    return has_cargo && chassis && chassis.get() == &cargo->vehicle() &&
+           cargo_part == cargo->part().realtime_part_id;
+}
+
+bool follow_cabin_cargo( operation &action, const realtime::cabin_cargo &cargo,
+                         const tripoint_abs_ms &displayed, const avatar &you, const map &here )
+{
+    if( action.kind != operation_kind::place || !action.to_vehicle ||
+        action.destination_tile != displayed ) {
+        return false;
+    }
+    const auto current = cargo.resolve( here, you );
+    if( !current ) {
+        return false;
+    }
+    action.destination_tile = current;
+    action.strict_destination = true;
+    return true;
+}
+
+bool storage_furniture( const map &here, const tripoint_bub_ms &p )
+{
+    const furn_id furniture = here.furn( p );
+    return here.has_furn( p ) && ( furniture->has_flag( ter_furn_flag::TFLAG_CONTAINER ) ||
+                                  ( furniture->has_flag( ter_furn_flag::TFLAG_PLACE_ITEM ) &&
+                                    furniture->max_volume > 0_ml && here.can_put_items_ter_furn( p ) ) );
+}
+
+model capture( avatar &you, map &here, std::optional<tripoint_abs_ms> nearby_target, bool pickup_view,
+               bool cargo_only )
 {
     model result;
+    const bool live = get_creature_tracker().continuous_projection();
     std::function<void( item_location, size_t, bool )> append;
     append = [&]( item_location loc, size_t group_index, bool equipped ) {
         if( !loc ) {
@@ -168,8 +630,15 @@ model capture( avatar &you, map &here, std::optional<tripoint_abs_ms> nearby_tar
         int pocket_index = -1;
         for( item_pocket *pocket : object.get_all_contained_pockets() ) {
             ++pocket_index;
-            if( !pocket->is_type( pocket_type::CONTAINER ) || ( near && ( pocket->sealed() ||
-                    ( !pickup_view && !nearby_target && !pocket->transparent() ) ) ) ) {
+            if( !pocket->is_type( pocket_type::CONTAINER ) ) {
+                continue;
+            }
+            if( ( live && pocket->is_forbidden() ) ||
+                ( near && ( pocket->sealed() || ( !pickup_view && !nearby_target && !pocket->transparent() ) ) ) ) {
+                // Keep the same number as the seal menu even when earlier pockets are hidden.
+                if( live ) {
+                    ++number;
+                }
                 continue;
             }
             const size_t child_group = result.groups.size();
@@ -202,28 +671,33 @@ model capture( avatar &you, map &here, std::optional<tripoint_abs_ms> nearby_tar
     if( !you.is_blind() ) {
         for( const auto &p : here.points_in_radius( you.pos_bub( here ), 1 ) ) {
             if( ( nearby_target && here.get_abs( p ) != *nearby_target ) ||
-                p.z() != you.posz() || !you.sees( here, p ) || !here.accessible_items( p ) ||
+                p.z() != you.posz() || !sees_nearby_items( you, here, p ) || !here.accessible_items( p ) ||
                 !here.could_see_items( p, you ) ) {
                 continue;
             }
-            auto objects = here.i_at( p );
-            const auto offset = p - you.pos_bub( here );
-            const size_t index = result.groups.size();
-            const std::string source = here.has_furn( p ) ? here.furn( p ).obj().name() : fp3d_ui::text( "Ground", "地面" );
-            result.groups.push_back( { source + " (" + std::to_string( offset.x() ) + "," + std::to_string( offset.y() ) + ") / z=" + std::to_string( p.z() ), {}, 0, 0, true, {}, here.get_abs( p ), false } );
-            result.groups[index].capacity_l = units::to_milliliter( here.max_volume( p ) ) / 1000.0f;
-            result.groups[index].used_l = units::to_milliliter( objects.stored_volume() ) / 1000.0f;
-            if( here.has_furn( p ) ) {
-                const furn_id furniture = here.furn( p );
-                const bool open_storage = furniture->has_flag( ter_furn_flag::TFLAG_PLACE_ITEM ) &&
-                                          result.groups[index].capacity_l > 0 &&
-                                          here.can_put_items_ter_furn( p );
-                if( furniture->has_flag( ter_furn_flag::TFLAG_CONTAINER ) || open_storage ) {
-                    result.groups[index].source_sprite = furniture.id().str();
+            if( !cargo_only ) {
+                auto objects = here.i_at( p );
+                const auto offset = p - you.pos_bub( here );
+                const size_t index = result.groups.size();
+                const bool terrain_storage = live && !here.has_furn( p ) &&
+                                             realtime::fixed_pickup_storage( here, p );
+                const std::string source = here.has_furn( p ) ? here.furn( p ).obj().name() :
+                                           terrain_storage ? here.ter( p ).obj().name() :
+                                           fp3d_ui::text( "Ground", "地面" );
+                result.groups.push_back( { source + " (" + std::to_string( offset.x() ) + "," + std::to_string( offset.y() ) + ") / z=" + std::to_string( p.z() ), {}, 0, 0, true, {}, here.get_abs( p ), false } );
+                result.groups[index].capacity_l = units::to_milliliter( here.max_volume( p ) ) / 1000.0f;
+                result.groups[index].used_l = units::to_milliliter( objects.stored_volume() ) / 1000.0f;
+                if( terrain_storage ) {
+                    result.groups[index].source_sprite = here.ter( p ).id().str();
+                } else if( storage_furniture( here, p ) ) {
+                    result.groups[index].source_sprite = here.furn( p ).id().str();
                 }
-            }
-            for( item &object : objects ) {
-                append( item_location( map_cursor( p ), &object ), index, false );
+                for( item &object : objects ) {
+                    if( live && realtime::installed_maple_tap( here, p, object ) ) {
+                        continue;
+                    }
+                    append( item_location( map_cursor( p ), &object ), index, false );
+                }
             }
             if( const auto cargo = here.veh_at( p ).cargo(); cargo && !cargo->part().is_cleaner_on() ) {
                 auto storage = cargo->items();
@@ -273,9 +747,21 @@ void save_slots( const avatar &you, JsonOut &json )
             json.member( "type", identity.type );
             json.member( "variant", identity.variant );
             json.member( "invlet", static_cast<int>( identity.invlet ) );
-            if( slot && you.has_item( *slot ) ) {
+            if( slot && you.has_item( *slot ) && &you == &get_avatar() ) {
                 // Native item locations preserve the exact item, including nested pockets.
                 json.member( "item", slot );
+            } else if( slot && &you != &get_avatar() ) {
+                // Guest avatars are outside the global character tracker. Resolve against
+                // their own restored inventory, preserving duplicates without a global ID.
+                int index = 0;
+                you.visit_items( [&]( const item *it, item * ) {
+                    if( it == &*slot ) {
+                        json.member( "guest_index", index );
+                        return VisitResponse::ABORT;
+                    }
+                    ++index;
+                    return VisitResponse::NEXT;
+                } );
             }
         }
         json.end_object();
@@ -301,7 +787,23 @@ void load_slots( avatar &you, const JsonObject &data )
             identity.variant = saved.get_string( "variant", "" );
             identity.invlet = static_cast<char>( saved.get_int( "invlet", 0 ) );
             identity.valid = true;
-            saved.read( "item", slots[index] );
+            if( &you == &get_avatar() ) {
+                saved.read( "item", slots[index] );
+            } else if( saved.has_member( "guest_index" ) ) {
+                int offset = saved.get_int( "guest_index" );
+                you.visit_items( [&]( item *it, item * ) {
+                    if( offset-- == 0 ) {
+                        for( const auto &loc : you.all_items_loc() ) {
+                            if( loc && &*loc == it ) {
+                                slots[index] = loc;
+                                break;
+                            }
+                        }
+                        return VisitResponse::ABORT;
+                    }
+                    return VisitResponse::NEXT;
+                } );
+            }
         }
         ++index;
     }
@@ -344,23 +846,176 @@ static void clear_slots_for( const drop_locations &items )
         }
     }
 }
-std::optional<operation> select_slot( int index, avatar &you )
+std::optional<operation> select_slot( int index, avatar &you, bool select_immediately )
 {
     refresh_slots( you );
-    chosen_slot = ( index + 8 ) % 8;
-    if( !slots[chosen_slot] ) {
+    index = ( index + 8 ) % 8;
+    if( index < 0 ) {
+        return std::nullopt;
+    }
+    if( select_immediately ) {
+        chosen_slot = index;
+    }
+    if( !slots[index] ) {
         return std::nullopt;
     }
     operation action;
     action.kind = operation_kind::wield;
-    action.items.emplace_back( slots[chosen_slot], 1 );
-    action.hotbar_slot = chosen_slot;
+    action.items.emplace_back( slots[index], select_immediately ? 1 : 0 );
+    action.hotbar_slot = index;
     return action;
+}
+
+std::string change_realtime_attire( const operation &action, avatar &you, const map &here )
+{
+    if( action.items.size() != 1 || !accessible( action.items.front().first, you, here ) ||
+        !action.items.front().first->is_owned_by( you, true ) ) {
+        return _( "The item is no longer available." );
+    }
+    const auto &[target, quantity] = action.items.front();
+    if( action.kind == operation_kind::wear ) {
+        if( quantity == target->count() && you.wear( target ) ) {
+            return {};
+        }
+        return fp3d_ui::text( "You can't wear this item.", "无法穿戴该物品。" );
+    }
+    if( action.kind != operation_kind::takeoff || !target.held_by( you ) ) {
+        return _( "The item is no longer available." );
+    }
+    const auto allowed = you.can_takeoff( *target );
+    if( !allowed.success() ) {
+        return allowed.str();
+    }
+    return you.takeoff( target ) ? std::string() : _( "You can't take that item off." );
+}
+
+std::string wield_realtime( const operation &action, avatar &you, const map &here )
+{
+    if( action.items.size() != 1 || !accessible( action.items.front().first, you, here ) ||
+        !action.items.front().first->is_owned_by( you, true ) ) {
+        return _( "The item is no longer available." );
+    }
+    item_location target = action.items.front().first;
+    item_location previous = you.get_wielded_item();
+    const auto select = [&] {
+        if( action.hotbar_slot >= 0 && action.hotbar_slot < static_cast<int>( slots.size() ) ) {
+            chosen_slot = action.hotbar_slot;
+            remember_slot( chosen_slot, you.get_wielded_item() );
+        }
+    };
+    if( previous == target ) {
+        select();
+        return {};
+    }
+    const auto allowed = you.can_wield( *target );
+    if( !allowed.success() ) {
+        return allowed.str();
+    }
+    const int old_moves = you.get_moves();
+    on_out_of_scope restore_moves( [&] { you.set_moves( old_moves ); } );
+    std::array<bool, 8> old_slots{};
+    std::array<bool, 8> target_slots{};
+    refresh_slots( you );
+    for( size_t i = 0; i < slots.size(); ++i ) {
+        old_slots[i] = previous && slots[i] == previous;
+        target_slots[i] = slots[i] == target;
+    }
+
+    item old_copy;
+    item_location stored;
+    bool worn_on_back = false;
+    if( previous ) {
+        if( previous->has_item( *target ) ) {
+            return fp3d_ui::text( "Stow the held container before wielding something inside it.",
+                                  "请先收起手持容器，再拿里面的物品。" );
+        }
+        const auto can_put_away = you.can_unwield( *previous );
+        if( !can_put_away.success() ) {
+            return can_put_away.str();
+        }
+        if( realtime::would_spill_on_stow( *previous ) ) {
+            return fp3d_ui::text( "The held item would spill. Wielding was unchanged.",
+                                  "手持物品收起时会洒出，已取消换手。" );
+        }
+        old_copy = *previous;
+        // The target itself cannot serve as storage: it is about to leave its pocket.
+        auto pocket = you.best_pocket( *previous, target.get_item() );
+        if( !pocket.second ) {
+            pocket = you.best_pocket( *previous, target.get_item(), true );
+        }
+        if( pocket.second ) {
+            item *inserted = nullptr;
+            pocket.second->add( old_copy, &inserted );
+            if( inserted ) {
+                pocket.first.on_contents_changed();
+                pocket.second->on_contents_changed();
+                stored = item_location( pocket.first, inserted );
+            }
+        }
+        if( !stored && old_copy.is_armor() && !old_copy.has_flag( flag_id( "RESTRICT_HANDS" ) ) ) {
+            const auto covered = old_copy.get_covered_sub_body_parts();
+            const bool back_slot = std::any_of( covered.begin(), covered.end(), []( const auto &part ) {
+                return part.id().str() == "torso_hanging_back";
+            } );
+            if( back_slot ) {
+                if( auto worn = you.wear_item( old_copy, false, true, true, true ) ) {
+                    stored = item_location( you, &**worn );
+                    worn_on_back = true;
+                }
+            }
+        }
+        if( !stored ) {
+            return fp3d_ui::text( "No room to stow the held item. Wielding was unchanged.",
+                                  "没有位置收纳手持物品，已取消换手。" );
+        }
+        you.set_wielded_item( item() );
+    }
+
+    const int quantity = action.items.front().second;
+    const bool split = target->count_by_charges() && quantity > 0 && quantity < target->charges;
+    bool wielded;
+    if( split ) {
+        item portion = *target;
+        portion.realtime_item_id = 0;
+        portion.charges = quantity;
+        wielded = static_cast<Character &>( you ).wield( portion, 0 );
+        if( wielded ) {
+            target->charges -= quantity;
+            target.on_contents_changed();
+        }
+    } else {
+        wielded = static_cast<Character &>( you ).wield( target );
+    }
+    if( !wielded ) {
+        if( stored ) {
+            if( worn_on_back ) {
+                stored->on_takeoff( you );
+            }
+            if( old_copy.count_by_charges() && stored->charges > old_copy.charges ) {
+                stored->charges -= old_copy.charges;
+                stored.on_contents_changed();
+            } else {
+                stored.remove_item();
+            }
+            you.set_wielded_item( old_copy );
+        }
+        return _( "You can't wield that item." );
+    }
+    for( size_t i = 0; i < slots.size(); ++i ) {
+        if( old_slots[i] ) {
+            remember_slot( static_cast<int>( i ), stored );
+        }
+        if( target_slots[i] && !split ) {
+            remember_slot( static_cast<int>( i ), you.get_wielded_item() );
+        }
+    }
+    select();
+    return {};
 }
 
 bool can_insert( const operation &action, avatar &you, const map &here, std::string &error )
 {
-    if( action.kind != operation_kind::insert || action.items.empty() || !action.destination ) {
+    if( action.kind != operation_kind::insert || action.items.empty() ) {
         return true;
     }
     if( !accessible( action.destination, you, here ) ) {
@@ -377,6 +1032,13 @@ bool can_insert( const operation &action, avatar &you, const map &here, std::str
             error = fp3d_ui::text( "This item changed or is out of reach. Reopen the panel.", "物品已变化或无法触及，请重新打开面板。" );
             return false;
         }
+        if( part.first == you.get_wielded_item() ) {
+            const auto release = you.can_unwield( *part.first );
+            if( !release.success() ) {
+                error = release.str();
+                return false;
+            }
+        }
         auto ancestor = action.destination;
         while( ancestor ) {
             if( ancestor == part.first ) {
@@ -388,6 +1050,24 @@ bool can_insert( const operation &action, avatar &you, const map &here, std::str
             }
             ancestor = ancestor.parent_item();
         }
+    }
+    if( get_creature_tracker().continuous_projection() ) {
+        for( const auto &part : action.items ) {
+            const int index = realtime::insertion_pocket( you, action.destination, *part.first,
+                              action.destination_pocket );
+            if( index < 0 ) {
+                error = fp3d_ui::text( "No open pocket can safely hold this item.",
+                                      "没有可安全放入此物品的开放口袋。" );
+                return false;
+            }
+            if( part.first.has_parent() && part.first.parent_item() == action.destination &&
+                ( action.destination_pocket < 0 ||
+                  action.destination->get_all_contained_pockets()[index]->has_item( *part.first ) ) ) {
+                error = fp3d_ui::text( "This item is already in that pocket.", "物品已经在这个口袋中。" );
+                return false;
+            }
+        }
+        return true;
     }
     if( action.destination_pocket >= 0 ) {
         const auto pockets = action.destination->get_all_contained_pockets();
@@ -458,7 +1138,7 @@ bool execute( const operation &action, avatar &you, map &here, std::string *erro
             }
         }
         if( !fp3d_crafting::start( you, action.crafting_recipe, action.crafting_batch, crafting_error,
-                                 position ) ) {
+                                 position, action.repeat_crafting ) ) {
             return fail( crafting_error );
         }
         return true;
@@ -468,6 +1148,21 @@ bool execute( const operation &action, avatar &you, map &here, std::string *erro
             !fp3d_journal::issue_order( you, here, *action.talking_npc_id, *action.destination_tile,
                                         *action.follower_command ) ) {
             return fail( fp3d_ui::text( "This character is no longer available for that command. Refresh the Companions tab.", "此人物已变化、不可见或无法听从该命令，请刷新队友页。" ) );
+        }
+        return true;
+    }
+    if( action.kind == operation_kind::squad_order ) {
+        if( !action.follower_command ) {
+            return fail( fp3d_ui::text( "No squad command was selected.", "尚未选择小队命令。" ) );
+        }
+        const int count = fp3d_journal::issue_squad_order( you, here, *action.follower_command );
+        if( count == 0 ) {
+            return fail( fp3d_ui::text( "No visible companion can follow that command.",
+                                        "没有可见队友能听从此命令。" ) );
+        }
+        if( error ) {
+            *error = string_format( fp3d_ui::text( "The command reached %d squad members.", "已有 %d 名队友收到命令。" ),
+                                    count );
         }
         return true;
     }
@@ -587,9 +1282,10 @@ bool execute( const operation &action, avatar &you, map &here, std::string *erro
                 }
             }
             you.assign_activity( insert_item_activity_actor( action.destination, action.items ) );
-            if( action.destination_pocket >= 0 ) {
+            if( action.destination_pocket >= 0 || get_creature_tracker().continuous_projection() ) {
                 you.activity.values = { action.destination_pocket };
-                you.activity.str_values = { "fp3d_target_pocket", action.destination->typeId().str() };
+                you.activity.str_values = { action.destination_pocket < 0 ? "fp3d_auto_insert" :
+                                            "fp3d_target_pocket", action.destination->typeId().str() };
             }
             return true;
         case operation_kind::place: {
@@ -598,13 +1294,18 @@ bool execute( const operation &action, avatar &you, map &here, std::string *erro
             }
             const auto target = here.get_bub( *action.destination_tile );
             if( target.z() != you.posz() || !here.inbounds( target ) ||
-                square_dist( target, you.pos_bub( here ) ) > 1 || !you.sees( here, target ) ||
+                square_dist( target, you.pos_bub( here ) ) > 1 ||
+                ( !you.sees( here, target ) && !realtime::can_inspect_dim_storage( you, here, target ) ) ||
                 !here.accessible_items( target ) || !here.could_see_items( target, you ) ) {
                 return fail( fp3d_ui::text( "That destination is out of reach. Choose another one.", "目的地无法触及，请重新选择。" ) );
             }
             const auto cargo = here.veh_at( target ).cargo();
-            if( ( action.to_vehicle && !cargo ) ||
-                ( cargo && cargo->part().is_cleaner_on() ) || !here.can_put_items( target ) ) {
+            const bool can_place = action.strict_destination ?
+                                   ( action.to_vehicle ? cargo && !cargo->part().is_cleaner_on() :
+                                     here.can_put_items_ter_furn( target ) ) :
+                                   ( ( !action.to_vehicle || cargo ) &&
+                                     ( !cargo || !cargo->part().is_cleaner_on() ) && here.can_put_items( target ) );
+            if( !can_place ) {
                 return fail( fp3d_ui::text( "You can't put items here.", "此处不能放置物品。" ) );
             }
             const bool own = loc.held_by( you );
@@ -613,7 +1314,8 @@ bool execute( const operation &action, avatar &you, map &here, std::string *erro
                     return fail( fp3d_ui::text( "Move carried and nearby items separately.", "请分别移动随身物品和附近物品。" ) );
                 }
             }
-            if( own && !action.best_effort ) {
+            const bool directly_equipped = own && ( you.is_worn( *loc ) || loc == you.get_wielded_item() );
+            if( own && !action.best_effort && ( !action.strict_destination || directly_equipped ) ) {
                 // Native drop handles worn layers, capacity, spill prompts and cost.
                 you.drop( action.items, target );
                 clear_slots_for( action.items );
@@ -646,10 +1348,31 @@ bool execute( const operation &action, avatar &you, map &here, std::string *erro
                     std::reverse( items.begin(), items.end() );
                     std::reverse( quantities.begin(), quantities.end() );
                 }
+                const bool strict = action.best_effort || action.strict_destination;
+                const bool live = strict && get_creature_tracker().continuous_projection();
+                if( live && action.to_vehicle &&
+                    ( !cargo || !cargo->vehicle().realtime_entity_id || cargo->part().is_broken() ||
+                      !realtime::ensure_part_identity( cargo->vehicle(), cargo->part_index() ) ) ) {
+                    return fail( fp3d_ui::text( "The cargo bay is no longer available.", "货舱已不可用。" ) );
+                }
                 you.assign_activity( move_items_activity_actor( std::move( items ), std::move( quantities ),
                                      action.to_vehicle, target - you.pos_bub( here ) ) );
-                if( action.best_effort ) {
+                if( strict ) {
                     you.activity.str_values = { "fp3d_keep_unmoved_items" };
+                }
+                if( live ) {
+                    // A delayed or restored activity must not redirect a drop to
+                    // the same relative offset after the player or vehicle moves.
+                    you.activity.placement = *action.destination_tile;
+                    auto &binding = you.activity.str_values;
+                    if( action.to_vehicle ) {
+                        binding.push_back( std::to_string( cargo->vehicle().realtime_entity_id ) );
+                        binding.push_back( std::to_string( cargo->part().realtime_part_id ) );
+                        binding.push_back( cargo->vehicle().get_owner().str() );
+                    } else {
+                        binding.push_back( here.ter( target ).id().str() );
+                        binding.push_back( realtime::storage_fixture_key( here, target ) );
+                    }
                 }
             }
             return true;
@@ -678,6 +1401,19 @@ bool execute( const operation &action, avatar &you, map &here, std::string *erro
         case operation_kind::takeoff:
             return loc.held_by( you ) && you.takeoff( loc );
         case operation_kind::use: {
+            if( action.use_method == mend_from_inventory ) {
+                if( !get_creature_tracker().continuous_projection() || !is_single_repair( action ) ||
+                    you.activity || you.in_vehicle || you.is_mounted() || !realtime_transfer_reachable( loc, you ) ) {
+                    return fail( _( "You can't do that right now." ) );
+                }
+                you.mend_item( item_location( loc ) );
+                return true;
+            }
+            if( action.use_method == reload_from_inventory ) {
+                return start_realtime_inventory_reload( action, you, here ) ||
+                       fail( fp3d_ui::text( "The selected item can no longer be loaded.",
+                                           "选中的物品现在无法装填。" ) );
+            }
             const auto options = use_options( loc, you, here );
             const auto choice = std::find_if( options.begin(), options.end(), [&]( const auto &option ) {
                 return option.method == action.use_method && option.relic == action.activate_relic && option.enabled;
@@ -689,6 +1425,7 @@ bool execute( const operation &action, avatar &you, map &here, std::string *erro
         case operation_kind::native:
         case operation_kind::craft:
         case operation_kind::follower_order:
+        case operation_kind::squad_order:
             return false;
     }
     return false;

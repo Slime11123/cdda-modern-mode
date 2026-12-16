@@ -49,6 +49,7 @@
 #include "string_formatter.h"
 #include "string_input_popup.h"
 #include "trade_ui.h"
+#include "realtime_modal_input.h"
 #include "translation.h"
 #include "translation_cache.h"
 #include "translations.h"
@@ -3576,11 +3577,11 @@ void inventory_selector::draw_simple_inventory( cataimgui::window & )
     const bool valid = selected.is_selectable();
     if( ctxt.is_registered_action( "INCREASE_COUNT" ) && !comparing ) {
         ImGui::BeginDisabled( !valid );
-        if( ImGui::Button( "-" ) ) {
+        if( ImGui::Button( "<" ) ) {
             queue( "DECREASE_COUNT" );
         }
         ImGui::SameLine();
-        if( ImGui::Button( "+" ) ) {
+        if( ImGui::Button( ">" ) ) {
             queue( "INCREASE_COUNT" );
         }
         if( multi ) {
@@ -3707,6 +3708,31 @@ std::optional<item_location> inventory_selector::execute_simple_pick()
 
 item_location inventory_pick_selector::execute()
 {
+    std::optional<realtime::scoped_menu_target> keep_rows;
+    if( realtime::live_menu_active() && ( consume_activity_actor::is_consume_menu( u.activity.id() ) ||
+                                         u.activity.id().str() == "ACT_ARMOR_LAYERS" ) ) {
+        // Both the compact and full selectors cache rows, including folded
+        // stacks. Quit before the next redraw if a simulation step invalidates one.
+        std::vector<std::pair<item_location, itype_id>> rows;
+        for( const auto *column : get_all_columns() ) {
+            const auto entries = column->get_entries( []( const inventory_entry &entry ) {
+                return entry.is_item();
+            }, true );
+            for( const auto *entry : entries ) {
+                for( const auto &loc : entry->locations ) {
+                    if( loc ) {
+                        rows.emplace_back( loc, loc->typeId() );
+                    }
+                }
+            }
+        }
+        keep_rows.emplace( [this, rows = std::move( rows ), origin = u.pos_abs(), menu = u.activity.id()] {
+            return u.pos_abs() == origin && u.activity.id() == menu && !u.in_sleep_state() &&
+                   std::all_of( rows.begin(), rows.end(), []( const auto &row ) {
+                return row.first && row.first->typeId() == row.second;
+            } );
+        } );
+    }
 #if defined(TILES) && defined(ENABLE_FP3D)
     if( fp3d_simple_ui::active() && !drag_enabled && preset.get_cells_count() > 0 ) {
         if( const auto selection = execute_simple_pick() ) {
@@ -3721,6 +3747,9 @@ item_location inventory_pick_selector::execute()
     while( true ) {
         ui_manager::redraw();
         const inventory_input input = get_input();
+        if( keep_rows && realtime::modal_input_interrupted() ) {
+            return item_location();
+        }
 
         if( input.entry != nullptr ) {
             if( drag_enabled && input.action == "CLICK_AND_DRAG" ) {
@@ -5004,7 +5033,7 @@ trade_selector::select_t trade_selector::to_trade() const
     return to_use;
 }
 
-void trade_selector::execute()
+bool trade_selector::execute( const std::function<bool()> &interrupted )
 {
     debug_print_timer( tp_start );
     bool exit = false;
@@ -5015,6 +5044,13 @@ void trade_selector::execute()
         _ui->invalidate_ui();
         ui_manager::redraw_invalidated();
         std::string const &action = _ctxt_trade.handle_input();
+        if( interrupted() ) {
+            return false;
+        }
+        if( realtime::live_menu_active() && action == "TIMEOUT" ) {
+            continue;
+        }
+        realtime::scoped_menu_target keep_offer( [&] { return !interrupted(); } );
         if( action == ACTION_SWITCH_PANES ) {
             _parent->pushevent( trade_ui::event::SWITCH );
             get_active_column().on_deactivate();
@@ -5035,10 +5071,15 @@ void trade_selector::execute()
                 process_input( ctxt.input_to_action( iev ), iev.get_first_input() );
             inventory_drop_selector::on_input( input );
             if( input.action == "HELP_KEYBINDINGS" ) {
+                realtime::scoped_settings_pause pause;
                 ctxt.display_menu();
             }
         }
+        if( interrupted() ) {
+            return false;
+        }
     }
+    return true;
 }
 
 void trade_selector::on_toggle()

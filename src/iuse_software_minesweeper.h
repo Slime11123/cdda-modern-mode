@@ -10,7 +10,7 @@ class minesweeper_game
 {
     private:
         bool check_win();
-        void new_level();
+        bool new_level();
         point max;
         point min;
         point level;

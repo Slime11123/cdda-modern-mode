@@ -18,6 +18,8 @@
 #include "cached_options.h"
 #include "catacharset.h"
 #include "character.h"
+#include "creature_tracker.h"
+#include "realtime_item_work.h"
 #include "character_attire.h"
 #include "coordinates.h"
 #include "debug.h"
@@ -111,7 +113,9 @@ void Character::handle_contents_changed( const std::vector<item_location> &conta
             if( pocket && handle_drop && pocket->will_spill() ) {
                 // the pocket's contents (with a larger depth value) are not
                 // inside `sorted_containers` and can be safely disposed of.
-                pocket->handle_liquid_or_spill( *this, /*avoid=*/&*loc );
+                if( !is_avatar() || !get_creature_tracker().continuous_projection() ) {
+                    pocket->handle_liquid_or_spill( *this, /*avoid=*/&*loc );
+                }
                 // drop the container instead if canceled.
                 if( !pocket->empty() ) {
                     // drop later since we still need to access the container item
@@ -606,10 +610,12 @@ void Character::drop( const drop_locations &what, const tripoint_bub_ms &target,
     const tripoint_rel_ms placement = target - pos_bub();
     std::vector<drop_or_stash_item_info> items;
     for( drop_location item_pair : what ) {
-        if( is_avatar() && vp.has_value() && item_pair.first->is_bucket_nonempty() &&
-            !query_yn( _( "The %s would spill if stored there.  Remove its contents first?" ),
-                       item_pair.first->tname() ) ) {
-            continue;
+        if( is_avatar() && vp.has_value() && realtime::would_spill_on_stow( *item_pair.first ) ) {
+            if( get_creature_tracker().continuous_projection() ||
+                !query_yn( _( "The %s would spill if stored there.  Remove its contents first?" ),
+                           item_pair.first->tname() ) ) {
+                continue;
+            }
         }
         if( can_drop( *item_pair.first ).success() ) {
             items.emplace_back( item_pair.first, item_pair.second );
@@ -619,6 +625,9 @@ void Character::drop( const drop_locations &what, const tripoint_bub_ms &target,
         assign_activity( stash_activity_actor( items, placement ) );
     } else {
         assign_activity( drop_activity_actor( items, placement, /* force_ground = */ false ) );
+        if( is_avatar() && get_creature_tracker().continuous_projection() ) {
+            activity.placement = here.get_abs( target );
+        }
     }
 }
 

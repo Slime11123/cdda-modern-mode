@@ -11,6 +11,83 @@
 #include "map_helpers.h"
 #include "player_helpers.h"
 #include "rng.h"
+#include "cata_scope_helpers.h"
+#include "map_selector.h"
+#include "options_helpers.h"
+#include "weather.h"
+#include "weather_type.h"
+
+TEST_CASE( "realtime_wield_stows_or_keeps_the_current_item_without_dropping_it",
+           "[realtime_wield_swap]" )
+{
+    clear_map();
+    clear_avatar();
+    set_time_to_day();
+    scoped_weather_override weather_clear( WEATHER_CLEAR );
+    map &here = get_map();
+    avatar &you = get_avatar();
+    const tripoint_bub_ms tile( 65, 65, 0 );
+    you.setpos( here, tile );
+    here.build_map_cache( 0, true );
+    fp3d_inventory::clear_slots();
+    on_out_of_scope restore_slots( [] { fp3d_inventory::clear_slots(); } );
+    const itype_id rock( "rock" );
+    const itype_id backpack( "backpack" );
+    const itype_id rag( "string_6" );
+    auto ground = [&]( const itype_id &type ) {
+        item value( type, calendar::turn );
+        item &placed = here.add_item_or_charges( tile, value );
+        return item_location( map_cursor( tile ), &placed );
+    };
+    auto swap = [&]( const item_location &target ) {
+        fp3d_inventory::operation op;
+        op.kind = fp3d_inventory::operation_kind::wield;
+        op.items.emplace_back( target, 0 );
+        return fp3d_inventory::wield_realtime( op, you, here );
+    };
+
+    SECTION( "A regular item cannot be switched with no place to store it" ) {
+        you.set_wielded_item( item( rock, calendar::turn ) );
+        item_location replacement = ground( rag );
+        CHECK_FALSE( swap( replacement ).empty() );
+        REQUIRE( you.get_wielded_item() );
+        CHECK( you.get_wielded_item()->typeId() == rock );
+        REQUIRE( replacement );
+        CHECK( replacement->typeId() == rag );
+        CHECK( here.i_at( tile ).size() == 1 );
+    }
+
+    SECTION( "A held backpack can be worn on the back" ) {
+        you.set_wielded_item( item( backpack, calendar::turn ) );
+        item_location replacement = ground( rock );
+        REQUIRE( swap( replacement ).empty() );
+        REQUIRE( you.get_wielded_item() );
+        CHECK( you.get_wielded_item()->typeId() == rock );
+        CHECK( you.amount_worn( backpack ) == 1 );
+        CHECK( here.i_at( tile ).empty() );
+    }
+
+    SECTION( "Two registered items stay on their original slots after switching twice" ) {
+        REQUIRE( you.wear_item( item( backpack, calendar::turn ), false ) );
+        you.set_wielded_item( item( rock, calendar::turn ) );
+        const auto stored_rag = you.try_add( item( rag, calendar::turn ), nullptr, nullptr, false );
+        REQUIRE( stored_rag );
+        fp3d_inventory::assign_slot( 0, you.get_wielded_item() );
+        fp3d_inventory::assign_slot( 1, stored_rag );
+        const auto next = fp3d_inventory::select_slot( 1, you, false );
+        REQUIRE( next );
+        CHECK( fp3d_inventory::active_slot() == 0 );
+        REQUIRE( fp3d_inventory::wield_realtime( *next, you, here ).empty() );
+        CHECK( you.get_wielded_item()->typeId() == rag );
+        CHECK( fp3d_inventory::active_slot() == 1 );
+        const auto back = fp3d_inventory::select_slot( 0, you, false );
+        REQUIRE( back );
+        REQUIRE( fp3d_inventory::wield_realtime( *back, you, here ).empty() );
+        CHECK( you.get_wielded_item()->typeId() == rock );
+        CHECK( fp3d_inventory::active_slot() == 0 );
+        CHECK( here.i_at( tile ).empty() );
+    }
+}
 
 TEST_CASE( "fp3d_direction_selection_keeps_waiting_until_a_reachable_object_is_selected",
            "[fp3d][interaction]" )
@@ -83,6 +160,55 @@ TEST_CASE( "fp3d_pickup_sources_include_empty_and_stocked_display_furniture",
     CHECK( source( case_open )->source_sprite == "f_displaycase_o" );
     CHECK( source( case_open )->entries.size() == 1 );
     CHECK( source( case_sealed ) == view.groups.end() );
+}
+
+
+
+TEST_CASE( "context_dropdown_keeps_inspection_pickup_and_both_smash_targets_distinct",
+           "[right_click_smart]" )
+{
+    clear_avatar();
+    clear_map();
+    set_time_to_day();
+    map &here = get_map();
+    avatar &you = get_avatar();
+    const tripoint_bub_ms start( 65, 65, 0 );
+    const auto rack = start + tripoint_rel_ms::east;
+    const auto garden = start + tripoint_rel_ms::south;
+    const auto ground = start + tripoint_rel_ms::north;
+    you.setpos( here, start );
+    here.furn_set( rack, furn_str_id( "f_rack" ) );
+    here.furn_set( garden, furn_str_id( "f_plant_harvest" ) );
+    here.add_item_or_charges( rack, item::make_corpse( mtype_id( "mon_zombie" ), calendar::turn ) );
+    here.add_item_or_charges( ground, item( itype_id( "backpack" ), calendar::turn ) );
+    fp3d_snapshot::prepare_view( you, here );
+    const auto get = []( const auto &entries, std::string_view command ) {
+        return std::find_if( entries.begin(), entries.end(), [&]( const auto &entry ) {
+            return entry.command && entry.command == command;
+        } );
+    };
+
+    const auto rack_entries = fp3d_interaction::context_2d_entries( rack, you, here );
+    const auto inspect = get( rack_entries, "FP3D_OBJECT_INSPECT" );
+    REQUIRE( inspect != rack_entries.end() );
+    CHECK( inspect->action == ACTION_EXAMINE );
+    REQUIRE( std::any_of( rack_entries.begin(), rack_entries.end(), []( const auto &entry ) {
+        return entry.action == ACTION_PICKUP && entry.enabled;
+    } ) );
+    REQUIRE( get( rack_entries, "FP3D_OBJECT_SMASH" ) != rack_entries.end() );
+    REQUIRE( get( rack_entries, "FP3D_PULP" ) != rack_entries.end() );
+    const auto inspection = fp3d_interaction::resolve_2d_choice( *inspect, rack, you, here );
+    REQUIRE( inspection );
+    CHECK( inspection->action == ACTION_EXAMINE );
+
+    const auto crops = fp3d_interaction::context_2d_entries( garden, you, here );
+    REQUIRE( get( crops, "FP3D_OBJECT_USE" ) != crops.end() );
+    const auto item_choices = fp3d_interaction::context_2d_entries( ground, you, here );
+    REQUIRE( get( item_choices, "FP3D_ITEM_HOLD" ) != item_choices.end() );
+    REQUIRE( get( item_choices, "FP3D_ITEM_WEAR" ) != item_choices.end() );
+    here.add_item_or_charges( ground, item( itype_id( "rock" ), calendar::turn ) );
+    const auto pile = fp3d_interaction::context_2d_entries( ground, you, here );
+    CHECK( get( pile, "FP3D_ITEM_HOLD" ) == pile.end() );
 }
 
 TEST_CASE( "right_click_closed_curtains_requests_a_targeted_peek",

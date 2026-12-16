@@ -17,6 +17,7 @@
 #include "string_formatter.h"
 #include "string_input_popup.h"
 #include "translations.h"
+#include "realtime_modal_input.h"
 #include "uilist.h"
 #include "ui_manager.h"
 
@@ -27,7 +28,7 @@ minesweeper_game::minesweeper_game()
     offset = point::zero;
 }
 
-void minesweeper_game::new_level()
+bool minesweeper_game::new_level()
 {
     auto set_num = [&]( const std::string & sType, int &iVal, const int iMin, const int iMax ) {
         const std::string desc = string_format( _( "Min: %d Max: %d" ), iMin, iMax );
@@ -42,11 +43,15 @@ void minesweeper_game::new_level()
             .width( 5 )
             .description( desc )
             .edit( iVal );
+            if( realtime::modal_input_interrupted() ) {
+                return false;
+            }
         } while( iVal < iMin || iVal > iMax );
+        return true;
     };
 
     uilist difficulty;
-    difficulty.allow_cancel = false;
+    difficulty.allow_cancel = realtime::live_menu_active();
     difficulty.text = _( "Game Difficulty" );
     difficulty.entries.emplace_back( 0, true, 'b', _( "Beginner" ) );
     difficulty.entries.emplace_back( 1, true, 'i', _( "Intermediate" ) );
@@ -54,6 +59,9 @@ void minesweeper_game::new_level()
     difficulty.entries.emplace_back( 3, true, 'c', _( "Custom" ) );
     difficulty.query();
 
+    if( difficulty.ret < 0 ) {
+        return false;
+    }
     switch( difficulty.ret ) {
         case 0:
             level = point( 8, 8 );
@@ -71,13 +79,17 @@ void minesweeper_game::new_level()
         default:
             point new_level = min;
 
-            set_num( _( "Level width:" ), new_level.x, min.x, max.x );
-            set_num( _( "Level height:" ), new_level.y, min.y, max.y );
+            if( !set_num( _( "Level width:" ), new_level.x, min.x, max.x ) ||
+                !set_num( _( "Level height:" ), new_level.y, min.y, max.y ) ) {
+                return false;
+            }
 
             const int area = new_level.x * new_level.y;
             int new_ibombs = area * 0.1;
 
-            set_num( _( "Number of bombs:" ), new_ibombs, new_ibombs, area * 0.6 );
+            if( !set_num( _( "Number of bombs:" ), new_ibombs, new_ibombs, area * 0.6 ) ) {
+                return false;
+            }
 
             level = new_level;
             iBombs = new_ibombs;
@@ -113,6 +125,7 @@ void minesweeper_game::new_level()
             }
         }
     }
+    return true;
 }
 
 bool minesweeper_game::check_win()
@@ -287,7 +300,9 @@ int minesweeper_game::start_game()
 
     do {
         if( action == "NEW" ) {
-            new_level();
+            if( !new_level() ) {
+                return 0;
+            }
 
             iPlayerY = 0;
             iPlayerX = 0;

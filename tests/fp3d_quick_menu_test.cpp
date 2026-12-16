@@ -11,6 +11,7 @@
 #include "cata_catch.h"
 #include "cata_scope_helpers.h"
 #include "fp3d_input.h"
+#include "fp3d_ui_language.h"
 #include "game.h"
 #include "input_context.h"
 #include "input.h"
@@ -55,6 +56,56 @@ TEST_CASE( "The ninth wheel sector is present only for 3D character actions", "[
         }
     }
 }
+
+#if defined(LOCALIZE)
+TEST_CASE( "Q wheel labels and descriptions follow the current game language",
+           "[fp3d][wheel][localization]" )
+{
+    const auto previous = TranslationManager::GetInstance().GetCurrentLanguage();
+    on_out_of_scope restore_language( [&]() { set_language( previous ); } );
+    set_language( "en" );
+    const auto english = fp3d_quick_menu::entries( true );
+    const std::array<std::string_view, 9> expected_english = {{
+        "Throw", "Grab and Drag", "Mutation Abilities", "Bionics", "Reload",
+        "Nearby Items", "Survival Menu", "More Actions", "Character Actions"
+    }};
+    const std::array<std::string_view, 9> expected_chinese = {{
+        "投掷", "拖拽", "变异能力", "仿生装置", "装填",
+        "附近物品", "生存面板", "更多行动", "角色动作"
+    }};
+    for( const bool chinese : { true, false, true } ) {
+        set_language( chinese ? "zh_CN" : "en" );
+        REQUIRE( fp3d_ui::uses_chinese() == chinese );
+        const auto options = fp3d_quick_menu::entries( true );
+        REQUIRE( options.size() == english.size() );
+        for( size_t i = 0; i < options.size(); ++i ) {
+            CAPTURE( i, chinese );
+            CHECK( std::string_view( options[i].label ) ==
+                   ( chinese ? expected_chinese[i] : expected_english[i] ) );
+            CHECK( ( std::string_view( options[i].description ) == english[i].description ) ==
+                   !chinese );
+            CHECK( options[i].action == english[i].action );
+            CHECK( options[i].command == english[i].command );
+        }
+        CHECK( std::string_view( fp3d_quick_menu::entries().front().label ) ==
+               ( chinese ? expected_chinese.front() : expected_english.front() ) );
+    }
+}
+TEST_CASE( "Unbound modern action labels follow the game language", "[fp3d][keybinding_mouse_labels]" )
+{
+    const auto previous = TranslationManager::GetInstance().GetCurrentLanguage();
+    on_out_of_scope restore_language( [&]() { set_language( previous ); } );
+    input_context context( "UNBOUND_MODERN_LABEL_TEST" );
+    for( const bool chinese : { true, false, true } ) {
+        set_language( chinese ? "zh_CN" : "en" );
+        CHECK( context.get_action_name( "FP3D_INTERACT_LONG" ) ==
+               ( chinese ? "长按打开交互菜单" : "Hold to Open Interaction Menu" ) );
+        CHECK( context.get_action_name( "FP3D_SLOT_8" ) ==
+               ( chinese ? "快捷栏 8" : "Hotbar Slot 8" ) );
+    }
+}
+
+#endif
 
 TEST_CASE( "fp3d_wheel_choices_are_native_dispatchable_and_read_only", "[fp3d][wheel]" )
 {

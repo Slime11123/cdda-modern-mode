@@ -53,7 +53,14 @@ static bool operate_bionic( avatar &you, const bionic_request &request, bool &cl
         if( bio.info().fuel_opts.empty() && !bio.info().is_remote_fueled ) {
             return false;
         }
-        bio.toggle_safe_fuel_mod();
+        if( request.fuel_percent == 0 ) {
+            bio.toggle_safe_fuel_mod();
+        } else if( std::find( fuel_limits.begin(), fuel_limits.end(), request.fuel_percent ) !=
+                   fuel_limits.end() ) {
+            bio.set_safe_fuel_thresh( request.fuel_percent < 0 ? -1.0f : request.fuel_percent / 100.0f );
+        } else {
+            return false;
+        }
         return true;
     }
     if( request.control == bionic_control::weapon ) {

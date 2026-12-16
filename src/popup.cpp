@@ -1,4 +1,5 @@
 #include "popup.h"
+#include "realtime_modal_input.h"
 
 #include <algorithm>
 #include <array>
@@ -380,6 +381,10 @@ query_popup::result query_popup::query_once()
         if( !impl->has_button_action() ) {
             res.action = ctxt.handle_input( 50 );
             res.evt = ctxt.get_raw_input();
+        }
+        if( realtime::modal_input_interrupted() ) {
+            impl->take_button_action();
+            return { false, "QUIT", {} };
         }
         // An ImGui button can fire on a frame with no native input event.
         // Consume it before a subsequent redraw clears it.

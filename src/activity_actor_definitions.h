@@ -3,6 +3,7 @@
 #define CATA_SRC_ACTIVITY_ACTOR_DEFINITIONS_H
 
 #include <algorithm>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -25,6 +26,7 @@
 #include "pickup.h"
 #include "point.h"
 #include "recipe.h"
+#include "realtime_vehicle.h"
 #include "string_id.h"
 #include "type_id.h"
 #include "units.h"
@@ -40,6 +42,24 @@ class avatar;
 class npc;
 class SkillLevel;
 class player_activity;
+class creature_tracker;
+bool realtime_transfer_reachable( const item_location &location, const Character &who,
+                                  int radius = 1 );
+class monster;
+
+namespace realtime
+{
+bool bind_animal_work( player_activity &act, const Character &who, monster &animal,
+                       const map &here, const creature_tracker &creatures );
+bool valid_animal_work( player_activity &act, const Character &who, const map &here,
+                        const creature_tracker &creatures );
+bool bind_tent_site( player_activity &act, map &here, const tripoint_bub_ms &center, int radius );
+bool valid_tent_site( const player_activity &act, const Character &who, map &here,
+                      const creature_tracker &creatures );
+bool tool_sound_due( player_activity &act, time_duration period );
+void remember_tool_site( player_activity &act, const Character &who, const map &here,
+                         const tripoint_bub_ms &target, const item_location &tool );
+}
 
 struct islot_book;
 struct pulp_data;
@@ -278,14 +298,19 @@ class bookbinder_copy_activity_actor: public activity_actor
         item_location book_binder;
         recipe_id rec_id;
         int pages = 0;
+        std::map<itype_id, int> writing_plan;
+        bool finish_realtime( Character &who );
 
     public:
 
         bookbinder_copy_activity_actor() = default;
         bookbinder_copy_activity_actor(
             const item_location &book_binder,
-            const recipe_id &rec_id
-        ) : book_binder( book_binder ), rec_id( rec_id ) {};
+            const recipe_id &rec_id, std::map<itype_id, int> plan = {}
+        ) : book_binder( book_binder ), rec_id( rec_id ), writing_plan( std::move( plan ) ) {};
+
+        static std::map<itype_id, int> writing_capacity( const std::vector<const item *> &tools,
+                int needed );
 
         const activity_id &get_type() const override {
             static const activity_id ACT_BINDER_COPY_RECIPE( "ACT_BINDER_COPY_RECIPE" );
@@ -295,7 +320,8 @@ class bookbinder_copy_activity_actor: public activity_actor
         bool can_resume_with_internal( const activity_actor &other, const Character & ) const override {
             const bookbinder_copy_activity_actor &act = static_cast<const bookbinder_copy_activity_actor &>
                     ( other );
-            return rec_id == act.rec_id && book_binder == act.book_binder;
+            return rec_id == act.rec_id && book_binder == act.book_binder &&
+                   writing_plan == act.writing_plan;
         }
 
         static int pages_for_recipe( const recipe &r ) {
@@ -319,18 +345,25 @@ class hotwire_car_activity_actor : public activity_actor
     private:
         int moves_total;
 
-        /**
-         * Position of first vehicle part; used to identify the vehicle
-         * TODO: find something more reliable (to cover cases when vehicle is moved/damaged)
-         */
+        // Classic activities use the first part. Live jobs bind the selected controls.
         tripoint_abs_ms target;
+        std::uint64_t chassis = 0;
+        std::uint64_t controls = 0;
+        std::vector<double> pose;
+        int practiced = 0;
+        int checked_minute = -1;
+        vehicle *live_target( Character &who, bool refresh_tools ) const;
 
         bool can_resume_with_internal( const activity_actor &other, const Character & ) const override {
             const hotwire_car_activity_actor &a = static_cast<const hotwire_car_activity_actor &>( other );
-            return target == a.target && moves_total == a.moves_total;
+            return target == a.target && moves_total == a.moves_total &&
+                   chassis == a.chassis && controls == a.controls && pose == a.pose;
         }
 
     public:
+        static int work_cost( const Character &who );
+        static bool has_tools( const Character &who );
+        hotwire_car_activity_actor( int moves, vehicle &car, int index );
         hotwire_car_activity_actor( int moves_total,
                                     const tripoint_abs_ms &target ): moves_total( moves_total ),
             target( target ) {}
@@ -355,14 +388,19 @@ class hotwire_car_activity_actor : public activity_actor
 class glide_activity_actor : public activity_actor
 {
     private:
-        int jump_direction;
-        int glide_distance;
+        int jump_direction = -1;
+        int glide_distance = 0;
         int moved_tiles = 0;
         int moves_total = to_moves<int>( 1_seconds );
         explicit glide_activity_actor() = default;
 
     public:
         explicit glide_activity_actor( Character *you, int jump_direction, int glide_distance );
+        tripoint_rel_ms heading() const;
+        int tiles_per_level() const {
+            return glide_distance;
+        }
+        void canceled( player_activity &act, Character &who ) override;
 
         const activity_id &get_type() const override {
             static const activity_id ACT_GLIDE( "ACT_GLIDE" );
@@ -384,6 +422,7 @@ class glide_activity_actor : public activity_actor
 class bikerack_racking_activity_actor : public activity_actor
 {
     private:
+        realtime::rack_work target;
         int moves_total = to_moves<int>( 5_minutes );
         tripoint_bub_ms parent_vehicle_pos;
         tripoint_bub_ms racked_vehicle_pos;
@@ -391,8 +430,8 @@ class bikerack_racking_activity_actor : public activity_actor
 
         explicit bikerack_racking_activity_actor() = default;
     public:
-        explicit bikerack_racking_activity_actor( const vehicle &parent_vehicle,
-                const vehicle &racked_vehicle, const std::vector<int> &racks );
+        explicit bikerack_racking_activity_actor( vehicle &parent_vehicle,
+                vehicle &racked_vehicle, const std::vector<int> &racks );
 
         const activity_id &get_type() const override {
             static const activity_id ACT_BIKERACK_RACKING( "ACT_BIKERACK_RACKING" );
@@ -400,7 +439,7 @@ class bikerack_racking_activity_actor : public activity_actor
         }
 
         void start( player_activity &act, Character & ) override;
-        void do_turn( player_activity &, Character & ) override {}
+        void do_turn( player_activity &act, Character &who ) override;
         void finish( player_activity &act, Character & ) override;
 
         std::unique_ptr<activity_actor> clone() const override {
@@ -414,6 +453,7 @@ class bikerack_racking_activity_actor : public activity_actor
 class bikerack_unracking_activity_actor : public activity_actor
 {
     private:
+        realtime::rack_work target;
         int moves_total = to_moves<int>( 5_minutes );
         tripoint_bub_ms parent_vehicle_pos;
         std::vector<int> parts;
@@ -421,7 +461,7 @@ class bikerack_unracking_activity_actor : public activity_actor
 
         explicit bikerack_unracking_activity_actor() = default;
     public:
-        explicit bikerack_unracking_activity_actor( const vehicle &parent_vehicle,
+        explicit bikerack_unracking_activity_actor( vehicle &parent_vehicle,
                 const std::vector<int> &parts, const std::vector<int> &racks );
 
         const activity_id &get_type() const override {
@@ -430,7 +470,7 @@ class bikerack_unracking_activity_actor : public activity_actor
         }
 
         void start( player_activity &act, Character & ) override;
-        void do_turn( player_activity &, Character & ) override {}
+        void do_turn( player_activity &act, Character &who ) override;
         void finish( player_activity &act, Character & ) override;
 
         std::unique_ptr<activity_actor> clone() const override {
@@ -461,6 +501,10 @@ class read_activity_actor : public activity_actor
 
         static void read_book( Character &learner, const cata::value_ptr<islot_book> &islotbook,
                                SkillLevel &skill_level, double penalty );
+        static bool is_realtime( const player_activity &act );
+        static bool valid_realtime_source( const Character &who, const item_location &book,
+                                           const item_location &device );
+        static void advance_realtime_reader( player_activity &act, int elapsed_ms );
 
         void start( player_activity &act, Character &who ) override;
         void do_turn( player_activity &act, Character &who ) override;
@@ -505,6 +549,10 @@ class move_items_activity_actor : public activity_actor
         bool to_vehicle;
         tripoint_rel_ms relative_destination;
         bool hauling_mode;
+        // A guest region covers one floor. Keep the departure view alive
+        // while paying for stacks, and reacquire it after a save/load.
+        std::shared_ptr<map> haul_source;
+        void advance_haul( player_activity &act, Character &who, map &here );
 
     public:
         move_items_activity_actor( std::vector<item_location> target_items, std::vector<int> quantities,
@@ -649,6 +697,7 @@ class lockpick_activity_actor : public activity_actor
         const tripoint_abs_ms &work_target() const {
             return target;
         }
+        bool valid_realtime_lock( const player_activity &act, const Character &who, map &here ) const;
 
         /** Use regular lockpick. */
         static lockpick_activity_actor use_item(
@@ -727,6 +776,7 @@ class ebooksave_activity_actor : public activity_actor
         static constexpr int pages_per_charge = 120;
 
         void start_scanning_next_book( player_activity &act );
+        bool advance_realtime_scan( player_activity &act, Character &who );
         void completed_scanning_current_book( player_activity &act, Character &who );
 };
 
@@ -872,6 +922,8 @@ class efile_activity_actor : public activity_actor
                 const item_location &efile, const item_location &ed1, const item_location &ed2 );
         /** Returns whether the given edevice can process files (expand later if needed) */
         static bool edevice_has_use( const item *edevice );
+        static bool start_realtime_browse( Character &who, item_location device );
+        static bool is_realtime_browse( const player_activity &act );
         enum edevice_compatible {
             ECOMPAT_NONE,
             ECOMPAT_SLOW,
@@ -977,6 +1029,10 @@ class open_gate_activity_actor : public activity_actor
         open_gate_activity_actor( int gate_moves, const tripoint_bub_ms &gate_placement ) :
             moves_total( gate_moves ), placement( gate_placement ) {}
 
+        tripoint_bub_ms target_tile() const {
+            return placement;
+        }
+
         const activity_id &get_type() const override {
             static const activity_id ACT_OPEN_GATE( "ACT_OPEN_GATE" );
             return ACT_OPEN_GATE;
@@ -1029,13 +1085,19 @@ class consume_activity_actor : public activity_actor
         explicit consume_activity_actor( const item &consume_item ) :
             consume_item( consume_item ) {}
 
+        static bool is_consume_menu( const activity_id &id );
+        static bool supports_realtime_consumption( const item &target,
+                const std::string &method = {} );
+        static void start_realtime_consumption( Character &who, const item_location &target );
+        static bool is_realtime_consumption( const player_activity &act, const Character &who );
+
         const activity_id &get_type() const override {
             static const activity_id ACT_CONSUME( "ACT_CONSUME" );
             return ACT_CONSUME;
         }
 
         void start( player_activity &act, Character &guy ) override;
-        void do_turn( player_activity &, Character & ) override {}
+        void do_turn( player_activity &act, Character &guy ) override;
         void finish( player_activity &act, Character & ) override;
 
         std::unique_ptr<activity_actor> clone() const override {
@@ -1087,6 +1149,10 @@ class safecracking_activity_actor : public activity_actor
 {
     public:
         explicit safecracking_activity_actor( const tripoint_bub_ms &safe ) : safe( safe ) {};
+
+        tripoint_bub_ms target_tile() const {
+            return safe;
+        }
 
         const activity_id &get_type() const override {
             static const activity_id ACT_CRACKING( "ACT_CRACKING" );
@@ -1164,7 +1230,7 @@ class craft_activity_actor : public activity_actor
         float cached_crafting_speed; // NOLINT(cata-serialize)
         int cached_assistants; // NOLINT(cata-serialize)
         double cached_base_total_moves; // NOLINT(cata-serialize)
-        double cached_cur_total_moves; // NOLINT(cata-serialize)
+        double cached_cur_total_moves = 0; // NOLINT(cata-serialize)
         float cached_workbench_multiplier; // NOLINT(cata-serialize)
         bool use_cached_workbench_multiplier; // NOLINT(cata-serialize)
         bool check_if_craft_okay( item_location &craft_item, Character &crafter );
@@ -1185,6 +1251,7 @@ class craft_activity_actor : public activity_actor
             return std::make_unique<craft_activity_actor>( *this );
         }
 
+        std::optional<int> estimated_realtime_seconds( const Character &crafter ) const;
         std::string get_progress_message( const player_activity & ) const override;
 
         float exertion_level() const override;
@@ -1310,6 +1377,8 @@ class stash_activity_actor: public activity_actor
 {
     public:
         stash_activity_actor() = default;
+        static bool start_realtime( Character &who, monster &pet, const drop_locations &selection,
+                                    const map &here, const creature_tracker &creatures );
         stash_activity_actor( const std::vector<drop_or_stash_item_info> &items,
                               const tripoint_rel_ms &placement )
             : items( items ), placement( placement ) {}
@@ -1394,7 +1463,7 @@ class reload_activity_actor : public activity_actor
         }
 
         void start( player_activity &/*act*/, Character &/*who*/ ) override;
-        void do_turn( player_activity &/*act*/, Character &/*who*/ ) override {}
+        void do_turn( player_activity &act, Character &who ) override;
         void finish( player_activity &act, Character &who ) override;
         void canceled( player_activity &act, Character &/*who*/ ) override;
 
@@ -1404,6 +1473,8 @@ class reload_activity_actor : public activity_actor
 
         void serialize( JsonOut &jsout ) const override;
         static std::unique_ptr<activity_actor> deserialize( JsonValue &jsin );
+        bool is_ammunition_reload() const;
+        bool changes_magazine_of( const item *held ) const;
 
     private:
         explicit reload_activity_actor() = default;
@@ -1421,6 +1492,9 @@ class milk_activity_actor : public activity_actor
 {
     public:
         milk_activity_actor() = default;
+        static bool start_realtime( Character &who, monster &source, liquid_dest_opt destination,
+                                    map &here, const creature_tracker &creatures );
+        bool valid_destination( const player_activity &act, const Character &who, const map &here ) const;
         milk_activity_actor( int moves, int moves_per_unit, tripoint_abs_ms coords,
                              liquid_dest_opt &target, bool milking_tie = true ) : total_moves( moves ),
             moves_per_unit( moves_per_unit ), monster_coords( coords ), target( target ),
@@ -1434,7 +1508,7 @@ class milk_activity_actor : public activity_actor
         void start( player_activity &act, Character &/*who*/ ) override;
         void do_turn( player_activity &/*act*/, Character &/*who*/ ) override;
         void finish( player_activity &act, Character &who ) override;
-        void canceled( player_activity &/*act*/, Character &/*who*/ ) override {}
+        void canceled( player_activity &act, Character &who ) override;
 
         std::unique_ptr<activity_actor> clone() const override {
             return std::make_unique<milk_activity_actor>( *this );
@@ -1445,10 +1519,10 @@ class milk_activity_actor : public activity_actor
 
     private:
         int total_moves {};
-        int moves_per_unit;
+        int moves_per_unit = 0;
         tripoint_abs_ms monster_coords;
         liquid_dest_opt target;
-        bool milking_tie; // was the monster tied due to milking.
+        bool milking_tie = false; // was the monster tied due to milking.
         time_point next_unit_move;
 };
 
@@ -1497,6 +1571,8 @@ class disassemble_activity_actor : public activity_actor
         bool use_cached_workbench_multiplier = false; // NOLINT(cata-serialize)
     public:
         item_location target;
+
+        std::optional<double> estimated_work_seconds( const Character &who ) const;
 
         explicit disassemble_activity_actor( int moves_total ) :
             moves_total( moves_total ) {}
@@ -1637,6 +1713,13 @@ class tent_placement_activity_actor : public activity_actor
             it( it ), wall( wall ), floor( floor ), floor_center( floor_center ),
             door_closed( door_closed ) {}
 
+        int site_radius() const {
+            return radius;
+        }
+        tripoint_rel_ms direction() const {
+            return target;
+        }
+
         const activity_id &get_type() const override {
             static const activity_id ACT_TENT_PLACE( "ACT_TENT_PLACE" );
             return ACT_TENT_PLACE;
@@ -1701,7 +1784,7 @@ class outfit_swap_actor : public activity_actor
         }
 
         void start( player_activity &act, Character &who ) override;
-        void do_turn( player_activity &, Character & ) override {}
+        void do_turn( player_activity &act, Character &who ) override;
         void finish( player_activity &act, Character &who ) override;
 
         std::unique_ptr<activity_actor> clone() const override {
@@ -1712,6 +1795,7 @@ class outfit_swap_actor : public activity_actor
         static std::unique_ptr<activity_actor> deserialize( JsonValue & );
     private:
         item_location outfit_item;
+        bool valid_live_outfit( const player_activity &act, const Character &who ) const;
 
         bool can_resume_with_internal( const activity_actor &, const Character & ) const override {
             return false;
@@ -1827,6 +1911,9 @@ class tent_deconstruct_activity_actor : public activity_actor
     public:
         tent_deconstruct_activity_actor( int moves_total, int radius, tripoint_bub_ms target,
                                          itype_id tent ) : moves_total( moves_total ), radius( radius ), target( target ), tent( tent ) {}
+        int site_radius() const {
+            return radius;
+        }
 
         const activity_id &get_type() const override {
             static const activity_id ACT_TENT_DECONSTRUCT( "ACT_TENT_DECONSTRUCT" );
@@ -1853,6 +1940,8 @@ class reel_cable_activity_actor : public activity_actor
     public:
         reel_cable_activity_actor( int moves_total, const item_location &cable ) :
             moves_total( moves_total ), cable( cable ) {}
+        bool valid_realtime_cable( const Character &who ) const;
+        void canceled( player_activity &, Character &who ) override;
         const activity_id &get_type() const override {
             static const activity_id ACT_REEL_CABLE( "ACT_REEL_CABLE" );
             return ACT_REEL_CABLE;
@@ -1963,12 +2052,13 @@ class vehicle_unfolding_activity_actor : public activity_actor
         // This tries unfolding, optionally bailing early and only checking for errors
         // @param check_only if true stops early, only checking if unfolding is possible
         // @returns ( check_only && unfolding is possible ) || ( !check_only and successfully unfolded )
-        bool unfold_vehicle( Character &p, bool check_only ) const;
+        bool unfold_vehicle( Character &p, bool check_only, player_activity *work = nullptr ) const;
 
         // private empty constructor for deserialization
         explicit vehicle_unfolding_activity_actor() = default;
     public:
         explicit vehicle_unfolding_activity_actor( const item &it );
+        static bool start_realtime( Character &who, const item_location &source );
 
         const activity_id &get_type() const override {
             static const activity_id ACT_VEHICLE_UNFOLD( "ACT_VEHICLE_UNFOLD" );
@@ -1992,7 +2082,10 @@ class wash_activity_actor : public activity_actor
 {
     private:
         wash_activity_actor() = default;
+        bool valid_batch( const player_activity &act, const Character &who ) const;
+        bool consume_supplies( const player_activity &act, Character &who ) const;
     public:
+        static bool usable_supply( const item &supply );
         wash_activity_actor( drop_locations to_wash,
                              washing_requirements &requirements ) :
             to_wash( std::move( to_wash ) ),
@@ -2004,7 +2097,7 @@ class wash_activity_actor : public activity_actor
         }
 
         void start( player_activity &act, Character & ) override;
-        void do_turn( player_activity &, Character & ) override {};
+        void do_turn( player_activity &act, Character &who ) override;
         void finish( player_activity &act, Character &p ) override;
 
         std::unique_ptr<activity_actor> clone() const override {
@@ -2023,8 +2116,16 @@ class heat_activity_actor : public activity_actor
 {
     private:
         heat_activity_actor() = default;
-        int get_available_heater( Character &p, item_location &loc ) const;
+        bool realtime_batch_valid( const player_activity &act, Character &who ) const;
     public:
+        static int get_available_heater( Character &p, const item_location &loc );
+        static bool bind_realtime_heater( heater &source );
+        static bool start_realtime_batch( Character &who, const drop_locations &foods,
+                                          heating_requirements cost, heater source,
+                                          const item_location &vessel,
+                                          const std::vector<item_location> &outputs );
+        static bool start_realtime_single( Character &who, const item_location &food, int moves,
+                                           bool needs_fire );
         heat_activity_actor( drop_locations to_heat,
                              heating_requirements &requirements,
                              heater h ) :
@@ -2114,6 +2215,9 @@ class invoke_item_activity_actor : public activity_actor
         invoke_item_activity_actor( item_location item, std::string method ) :
             item( std::move( item ) ),
             method( std::move( method ) ) {};
+        std::optional<item_location> link_target() const {
+            return method == "link_up" ? std::optional<item_location>( item ) : std::nullopt;
+        }
         const activity_id &get_type() const override {
             static const activity_id ACT_INVOKE_ITEM( "ACT_INVOKE_ITEM" );
             return ACT_INVOKE_ITEM;
@@ -2318,8 +2422,14 @@ class firstaid_activity_actor : public activity_actor
             return patientID;
         }
 
+        static std::vector<item_location> realtime_supplies( Character &who );
+        static std::vector<bodypart_id> realtime_parts( const Character &who,
+                const item_location &supply );
+        static bool start_realtime( Character &who, const item_location &supply,
+                                    const bodypart_str_id &part );
+        static bool is_realtime( const player_activity &act );
         void start( player_activity &act, Character &who ) override;
-        void do_turn( player_activity &, Character & ) override {};
+        void do_turn( player_activity &act, Character &who ) override;
         void finish( player_activity &act, Character &who ) override;
 
         std::unique_ptr<activity_actor> clone() const override {
@@ -2394,6 +2504,8 @@ class longsalvage_activity_actor : public activity_actor
     public:
         longsalvage_activity_actor() = default;
         explicit longsalvage_activity_actor( int index ) : index( index ) {}
+        explicit longsalvage_activity_actor( const item_location &tool ) : initial_tool( tool ) {}
+        static bool valid_realtime( player_activity &act, const Character &who );
 
         const activity_id &get_type() const override {
             static const activity_id ACT_LONGSALVAGE( "ACT_LONGSALVAGE" );
@@ -2412,7 +2524,9 @@ class longsalvage_activity_actor : public activity_actor
         static std::unique_ptr<activity_actor> deserialize( JsonValue &jsin );
 
     private:
-        int index;
+        int index = 0;
+        // Only needed until start transfers the selection to serialized activity targets.
+        item_location initial_tool;
 };
 
 class mop_activity_actor : public activity_actor
@@ -2488,6 +2602,7 @@ class pulp_activity_actor : public activity_actor
         void start( player_activity &act, Character &you ) override;
         void do_turn( player_activity &act, Character &you ) override;
         bool punch_corpse_once( item &corpse, Character &you, tripoint_bub_ms pos, map &here );
+        std::pair<int, float> estimated_work() const;
         void finish( player_activity &, Character & ) override;
 
         bool can_pulp( item &corpse, Character &you );
@@ -2539,6 +2654,7 @@ class butchery_activity_actor : public activity_actor
         void do_turn( player_activity &act, Character &you ) override;
         void finish( player_activity &act, Character & /* you */ ) override;
         void canceled( player_activity &act, Character &you ) override;
+        bool prepare_realtime( player_activity &act, Character &you, int peer_consent = 0 );
         const item_location *current_corpse() const {
             return bd.empty() ? nullptr : &bd.back().corpse;
         }
@@ -2551,7 +2667,7 @@ class butchery_activity_actor : public activity_actor
         static std::unique_ptr<activity_actor> deserialize( JsonValue &jsin );
 
         // store said data in this_bd
-        void calculate_butchery_data( Character &you, butchery_data &this_bd );
+        int calculate_butchery_data( Character &you, butchery_data &this_bd );
         // return false if preparation failed for some reason
         bool initiate_butchery( player_activity &act, Character &you, butchery_data &this_bd );
 

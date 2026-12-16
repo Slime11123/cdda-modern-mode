@@ -1,4 +1,6 @@
 #include "creature.h"
+#include "realtime_pull.h"
+#include "realtime_regions.h"
 
 #include <algorithm>
 #include <array>
@@ -14,6 +16,7 @@
 #include <unordered_map>
 
 #include "anatomy.h"
+#include "avatar.h"
 #include "body_part_set.h"
 #include "calendar.h"
 #include "cata_assert.h"
@@ -34,9 +37,13 @@
 #include "event_bus.h"
 #include "explosion.h"
 #include "field.h"
+#include "flag.h"
 #include "flat_set.h"
 #include "flexbuffer_json.h"
 #include "game.h"
+#if defined(TILES) && defined(ENABLE_FP3D_PEER_IMPACTS)
+#include "fp3d_peer_impacts.h"
+#endif
 #include "game_constants.h"
 #include "item.h"
 #include "item_location.h"
@@ -56,6 +63,7 @@
 #include "mtype.h"
 #include "npc.h"
 #include "options.h"
+#include "planar_visibility.h"
 #include "output.h"
 #include "point.h"
 #include "projectile.h"
@@ -305,12 +313,22 @@ void Creature::move_to( const tripoint_abs_ms &loc )
 
 void Creature::set_pos_bub_only( const map &here, const tripoint_bub_ms &p )
 {
-    location = here.get_abs( p );
+    set_pos_abs_only( here.get_abs( p ) );
 }
 
 void Creature::set_pos_abs_only( const tripoint_abs_ms &loc )
 {
+    if( loc != location ) {
+        realtime_tile_position_ = { 0.5, 0.5 };
+    }
     location = loc;
+}
+
+void Creature::set_realtime_tile_position( double x, double y )
+{
+    realtime_tile_position_ = x >= 0.0 && x < 1.0 && y >= 0.0 && y < 1.0 ?
+                              std::array<double, 2>{ x, y } :
+                              std::array<double, 2>{ 0.5, 0.5 };
 }
 
 void Creature::on_move( const tripoint_abs_ms & ) {}
@@ -478,6 +496,66 @@ static bool majority_rule( const bool a_vote, const bool b_vote, const bool c_vo
     return ( a_vote + b_vote + c_vote ) > 1;
 }
 
+static int vision_range_at( const Creature &observer, const map &here, const tripoint_bub_ms &tile,
+                            double wanted_range, int range_mod = 0 )
+{
+    const float ambient = here.ambient_light_at( tile );
+    const int range_max = std::max( observer.sight_range( default_daylight_level() ),
+                                   observer.sight_range( 0 ) );
+    const int range_min = std::min( observer.sight_range( ambient ), range_max );
+    const bool brighter = ambient > here.get_cache_ref( tile.z() ).natural_light_level_cache;
+    if( wanted_range > range_min && !( wanted_range <= range_max && brighter ) ) {
+        return -1;
+    }
+    int range = brighter ? MAX_VIEW_DISTANCE : range_min;
+    if( observer.has_effect( effect_no_sight ) ) {
+        range = 1;
+    }
+    return range_mod > 0 ? std::min( range, range_mod ) : range;
+}
+
+static bool continuous_sight( const Creature &viewer, const map &here,
+                              const tripoint_bub_ms &from, const tripoint_bub_ms &to,
+                              double target_x, double target_y, double distance )
+{
+    const auto &eye = viewer.realtime_tile_position();
+    const auto &cache = here.get_cache_ref( from.z() );
+    const avatar *player = viewer.as_avatar();
+    // vision_transparency_cache incorporates the local avatar's stance. A remote
+    // map has no local eye at all. Use physical transparency and this observer's
+    // cover on the ray instead of modifying a cache shared by several players.
+    const bool guest = player && player != &get_avatar();
+    const bool low = guest && ( player->is_crouching() || player->is_prone() ||
+                                ( player->is_running() && player->has_effect( effect_quadruped_full ) ) );
+    const double depth = planar_visibility::optical_depth( from.x() + eye[0], from.y() + eye[1],
+                         to.x() + target_x, to.y() + target_y, distance, LIGHT_TRANSPARENCY_OPEN_AIR,
+    [&]( int x, int y ) {
+        if( guest ) {
+            const tripoint_bub_ms tile( x, y, from.z() );
+            if( tile == from ) {
+                return LIGHT_TRANSPARENCY_OPEN_AIR;
+            }
+            if( here.has_flag_ter( ter_furn_flag::TFLAG_TRANSLUCENT, tile ) ||
+                ( low && square_dist( from, tile ) == 1 && here.coverage( tile ) >= 30 ) ) {
+                return LIGHT_TRANSPARENCY_SOLID;
+            }
+            return cache.transparency_cache[x][y];
+        }
+        const float vision = cache.vision_transparency_cache[x][y];
+        if( player ) {
+            return vision;
+        }
+        // A crouching player's adjacent cover must not blind two other observers.
+        const float light = cache.transparency_cache[x][y];
+        if( light > LIGHT_TRANSPARENCY_SOLID && vision <= LIGHT_TRANSPARENCY_SOLID &&
+            here.has_flag_ter( ter_furn_flag::TFLAG_TRANSLUCENT, tripoint_bub_ms( x, y, from.z() ) ) ) {
+            return LIGHT_TRANSPARENCY_SOLID;
+        }
+        return light;
+    } );
+    return depth < std::log( 10.0 );
+}
+
 bool Creature::sees( const map &here, const Creature &critter ) const
 {
     return sees( here, critter, false );
@@ -505,19 +583,22 @@ bool Creature::sees( const map &here, const Creature &critter, bool ignore_light
         return false;
     }
 
-    const int target_range = rl_dist( pos_abs( ), critter.pos_abs( ) );
-    if( target_range > MAX_VIEW_DISTANCE ) {
+    const int grid_range = rl_dist( pos_abs(), critter.pos_abs() );
+    const bool continuous = g && pos.z() == critter_pos.z() &&
+                            get_creature_tracker().continuous_projection();
+    if( !continuous && grid_range > MAX_VIEW_DISTANCE ) {
         return false;
     }
 
     if( critter.has_flag( mon_flag_ALWAYS_VISIBLE ) || ( has_flag( mon_flag_ALWAYS_SEES_YOU ) &&
             critter.is_avatar() ) ) {
-        return true;
+        return grid_range <= MAX_VIEW_DISTANCE;
     }
 
     if( this->has_flag( mon_flag_ALL_SEEING ) ) {
         const monster *m = this->as_monster();
-        return target_range <= std::max( m->type->vision_day, m->type->vision_night );
+        return grid_range <= std::min( MAX_VIEW_DISTANCE, std::max( m->type->vision_day,
+                                       m->type->vision_night ) );
     }
 
     if( this->has_flag( mon_flag_MIND_SEEING ) && seen_by_mindseers ) {
@@ -525,7 +606,7 @@ bool Creature::sees( const map &here, const Creature &critter, bool ignore_light
                                         effect_eff_mind_seeing_bonus_10 ) * 10 ) + ( has_effect( effect_eff_mind_seeing_bonus_20 ) * 20 )
                                     + ( has_effect( effect_eff_mind_seeing_bonus_30 ) * 30 );
         int mindsight_vision = 5 + mindsight_bonus_range;
-        return target_range <= mindsight_vision;
+        return grid_range <= std::min( MAX_VIEW_DISTANCE, mindsight_vision );
     }
 
     if( critter.is_hallucination() && !is_avatar() ) {
@@ -536,8 +617,26 @@ bool Creature::sees( const map &here, const Creature &critter, bool ignore_light
     // Creature has stumbled into an invisible player and is now aware of them
     if( has_effect( effect_stumbled_into_invisible ) &&
         here.has_field_at( critter_pos, field_fd_last_known ) && critter.is_avatar() ) {
-        return true;
+        return grid_range <= MAX_VIEW_DISTANCE;
     }
+
+    const auto &from = realtime_tile_position();
+    const auto &to = critter.realtime_tile_position();
+    const double dx = critter_pos.x() - pos.x() + to[0] - from[0];
+    const double dy = critter_pos.y() - pos.y() + to[1] - from[1];
+    if( const avatar *viewer = as_avatar(); g && get_creature_tracker().continuous_projection() &&
+        viewer && viewer->outside_realtime_view( dx, dy ) ) {
+        return false;
+    }
+    const double target_range = continuous ?
+                                std::hypot( dx, dy ) : grid_range;
+    if( target_range > MAX_VIEW_DISTANCE ||
+        ( continuous && ( !here.inbounds( pos ) || !here.inbounds( critter_pos ) ) ) ) {
+        return false;
+    }
+    const auto clear_sight = [&] {
+        return continuous_sight( *this, here, pos, critter_pos, to[0], to[1], target_range );
+    };
 
     // This check is ridiculously expensive so defer it to after everything else.
     auto visible = []( const Character * ch ) {
@@ -547,13 +646,22 @@ bool Creature::sees( const map &here, const Creature &critter, bool ignore_light
     // Can always see adjacent monsters on the same level.
     // We also bypass lighting for vertically adjacent monsters, but still check for floors.
     if( target_range <= 1 ) {
-        return ( posz() == critter.posz() || here.sees( pos, critter_pos, 1 ) ) &&
-               visible( ch );
+        return visible( ch ) && ( continuous ? clear_sight() :
+                                  posz() == critter.posz() || here.sees( pos, critter_pos, 1 ) );
     }
 
     // If we cannot see without any of the penalties below, bail now.
-    if( ignore_light ? !here.sees( pos, critter_pos, MAX_VIEW_DISTANCE ) :
-        !sees( here, critter_pos, critter.is_avatar() ) ) {
+    if( continuous ) {
+        double range = ignore_light ? MAX_VIEW_DISTANCE :
+                       vision_range_at( *this, here, critter_pos, target_range );
+        if( !ignore_light && critter.is_avatar() && ch && range >= 0 ) {
+            range = std::floor( range * ( ch->visibility() / 100.0 ) );
+        }
+        if( target_range > range || !clear_sight() ) {
+            return false;
+        }
+    } else if( ignore_light ? !here.sees( pos, critter_pos, MAX_VIEW_DISTANCE ) :
+               !sees( here, critter_pos, critter.is_avatar() ) ) {
         return false;
     }
 
@@ -591,7 +699,23 @@ bool Creature::sees( const map &here, const Creature &critter, bool ignore_light
     if( ch != nullptr ) {
         if( ch->is_crouching() || ch->has_effect( effect_all_fours ) || ch->is_prone() ||
             posz() != critter.posz() ) {
-            const int coverage = std::max( here.obstacle_coverage( pos, critter_pos ),
+            std::optional<tripoint_bub_ms> adjacent_cover;
+            if( continuous ) {
+                // Trace outward from the hiding character. A point contact at
+                // a corner has no length and cannot provide cover on its own.
+                planar_visibility::trace_between( critter_pos.x() + to[0], critter_pos.y() + to[1],
+                pos.x() + from[0], pos.y() + from[1], [&]( int x, int y, double fraction ) {
+                    if( fraction == 0 ) {
+                        return true;
+                    }
+                    adjacent_cover.emplace( x, y, pos.z() );
+                    return false;
+                } );
+                if( !adjacent_cover ) {
+                    return visible( ch );
+                }
+            }
+            const int coverage = std::max( here.obstacle_coverage( pos, critter_pos, adjacent_cover ),
                                            here.ledge_coverage( *this, critter_pos ) );
             if( coverage < 30 ) {
                 return visible( ch );
@@ -625,7 +749,9 @@ bool Creature::sees( const map &here, const Creature &critter, bool ignore_light
             }
 
             if( coverage < profile ) {
-                const int vision_modifier = std::max( 30 * ( 1 - coverage / profile ), 1 );
+                const double vision_modifier = continuous ?
+                                               std::max( 30.0 * ( 1.0 - static_cast<double>( coverage ) / profile ), 1.0 ) :
+                                               std::max( 30 * ( 1 - coverage / profile ), 1 );
                 return target_range <= vision_modifier && visible( ch );
             }
             return false;
@@ -642,39 +768,38 @@ bool Creature::sees( const map &here, const tripoint_bub_ms &t, bool is_avatar,
     }
 
     const tripoint_bub_ms pos = pos_bub( here );
-    const int range_cur = sight_range( here.ambient_light_at( t ) );
-    const int range_day = sight_range( default_daylight_level() );
-    const int range_night = sight_range( 0 );
-    const int range_max = std::max( range_day, range_night );
-    const int range_min = std::min( range_cur, range_max );
+    if( g && get_creature_tracker().continuous_projection() && pos.z() == t.z() ) {
+        if( !here.inbounds( pos ) || !here.inbounds( t ) ) {
+            return false;
+        }
+        const avatar &player = get_avatar();
+        const bool player_target = is_avatar && t == player.pos_bub( here );
+        const auto &eye = realtime_tile_position();
+        const double tx = player_target ? player.realtime_tile_position()[0] : 0.5;
+        const double ty = player_target ? player.realtime_tile_position()[1] : 0.5;
+        const double dx = t.x() - pos.x() + tx - eye[0];
+        const double dy = t.y() - pos.y() + ty - eye[1];
+        const double distance = std::hypot( dx, dy );
+        if( distance > MAX_VIEW_DISTANCE || ( this->is_avatar() && player.outside_realtime_view( dx, dy ) ) ) {
+            return false;
+        }
+        const int range = vision_range_at( *this, here, t, distance, range_mod );
+        const double limit = player_target ? std::floor( range * ( player.visibility() / 100.0 ) ) : range;
+        return range >= 0 && distance <= limit && continuous_sight( *this, here, pos, t, tx, ty, distance );
+    }
     const int wanted_range = rl_dist( pos, t );
-    if( wanted_range <= range_min ||
-        ( wanted_range <= range_max &&
-          here.ambient_light_at( t ) > here.get_cache_ref( t.z() ).natural_light_level_cache ) ) {
-        int range = 0;
-        if( here.ambient_light_at( t ) > here.get_cache_ref( t.z() ).natural_light_level_cache ) {
-            range = MAX_VIEW_DISTANCE;
-        } else {
-            range = range_min;
-        }
-        if( has_effect( effect_no_sight ) ) {
-            range = 1;
-        }
-        if( range_mod > 0 ) {
-            range = std::min( range, range_mod );
-        }
-        if( is_avatar ) {
-            // Special case monster -> player visibility, forcing it to be symmetric with player vision.
-            const float player_visibility_factor = get_player_character().visibility() / 100.0f;
-            int adj_range = std::floor( range * player_visibility_factor );
-            return adj_range >= wanted_range &&
-                   here.get_cache_ref( posz() ).seen_cache[pos.x()][pos.y()] > LIGHT_TRANSPARENCY_SOLID;
-        } else {
-            return here.sees( pos, t, range );
-        }
-    } else {
+    const int range = vision_range_at( *this, here, t, wanted_range, range_mod );
+    if( range < 0 ) {
         return false;
     }
+    if( is_avatar ) {
+        // Special case monster -> player visibility, forcing it to be symmetric with player vision.
+        const float player_visibility_factor = get_player_character().visibility() / 100.0f;
+        int adj_range = std::floor( range * player_visibility_factor );
+        return adj_range >= wanted_range &&
+               here.get_cache_ref( posz() ).seen_cache[pos.x()][pos.y()] > LIGHT_TRANSPARENCY_SOLID;
+    }
+    return here.sees( pos, t, range );
 }
 
 // Helper function to check if potential area of effect of a weapon overlaps vehicle
@@ -729,6 +854,12 @@ Creature *Creature::auto_find_hostile_target( int range, int &boo_hoo, int area 
         self_area_iff = true;
     }
 
+    const tripoint_bub_ms origin = pos_bub( here );
+    const std::vector<npc *> protected_npcs = g->get_npcs_if( [&]( const npc &person ) {
+        return &person != this && !person.is_dead_state() &&
+               person.get_attitude() != NPCATT_KILL &&
+               rl_dist( origin, person.pos_bub( here ) ) <= range + area;
+    } );
     std::vector<Creature *> targets = g->get_creatures_if( [&]( const Creature & critter ) {
         if( critter.is_monster() ) {
             // friendly to the player, not a target for us
@@ -823,6 +954,24 @@ Creature *Creature::auto_find_hostile_target( int range, int &boo_hoo, int area 
         }
         if( target_rating <= best_target_rating || target_rating <= 0 ) {
             continue; // Handle this late so that boo_hoo++ can happen
+        }
+        if( !protected_npcs.empty() ) {
+            const tripoint_bub_ms target_pos = m->pos_bub( here );
+            const std::vector<tripoint_bub_ms> path = here.find_clear_path( origin, target_pos );
+            if( std::any_of( protected_npcs.begin(), protected_npcs.end(), [&]( const npc *person ) {
+                const tripoint_bub_ms npc_pos = person->pos_bub( here );
+                if( area > 0 && rl_dist( target_pos, npc_pos ) <= area ) {
+                    return true;
+                }
+                if( npc_pos == origin || std::find( path.begin(), path.end(), npc_pos ) == path.end() ) {
+                    return false;
+                }
+                // A roof turret does not hit occupants inside its own vehicle.
+                const optional_vpart_position part = here.veh_at( npc_pos );
+                return !in_veh || veh_pointer_or_null( part ) != in_veh || !part->is_inside();
+            } ) ) {
+                continue;
+            }
         }
         // Expensive check for proximity to vehicle
         if( self_area_iff && overlaps_vehicle( in_veh->get_points(), m->pos_abs(), area ) ) {
@@ -1399,6 +1548,13 @@ void Creature::deal_projectile_attack( map *here, Creature *source, dealt_projec
 
     int total_dam = dealt_dam.total_damage();
 
+#if defined(TILES) && defined(ENABLE_FP3D_PEER_IMPACTS)
+    if( source && source->is_avatar() && !is_avatar() && total_dam > 0 ) {
+        fp3d_multiplayer::share_combat_text( *source, *this, total_dam,
+                                            hit_selection.message.empty() ? m_neutral : hit_selection.gmtSCTcolor,
+                                            {}, print_messages );
+    }
+#endif
     if( print_messages ) {
         messaging_projectile_attack( source, hit_selection, total_dam );
     }
@@ -1563,26 +1719,33 @@ void Creature::longpull( const std::string &name, const tripoint_bub_ms &p )
         return;
     }
 
-    // Pull creature
-    const Character *ch = as_character();
-    const monster *mon = as_monster();
-    const int str = ch != nullptr ? ch->get_str() : mon != nullptr ? mon->get_grab_strength() : 10;
-    const int odds = units::to_kilogram( c->get_weight() ) / ( str * 3 );
-    if( one_in( clamp<int>( odds * odds, 1, 1000 ) ) ) {
-        add_msg_if_player( m_good, _( "You pull %1$s towards you with your %2$s!" ), c->disp_name(),
-                           name );
-        if( c->is_avatar() ) {
-            add_msg( m_warning, _( "%1$s pulls you in with their %2$s!" ), disp_name( false, true ), name );
-        }
+    resolve_creature_pull( *this, *c, name, [&] {
         c->move_to( tripoint_abs_ms( line_to( pos_abs().raw(), c->pos_abs().raw(), 0,
                                               0 ).front() ) );
-        c->add_effect( effect_stunned, 1_seconds );
-        sounds::sound( c->pos_bub( here ), 5, sounds::sound_t::combat, _( "Shhhk!" ) );
+    } );
+}
+
+void resolve_creature_pull( Creature &source, Creature &target, const std::string &name,
+                            const std::function<void()> &move )
+{
+    const Character *ch = source.as_character();
+    const monster *mon = source.as_monster();
+    const int str = ch != nullptr ? ch->get_str() : mon != nullptr ? mon->get_grab_strength() : 10;
+    const int odds = units::to_kilogram( target.get_weight() ) / ( std::max( 1, str ) * 3 );
+    if( one_in( clamp<int>( odds * odds, 1, 1000 ) ) ) {
+        source.add_msg_if_player( m_good, _( "You pull %1$s towards you with your %2$s!" ),
+                                  target.disp_name(), name );
+        if( target.is_avatar() ) {
+            add_msg( m_warning, _( "%1$s pulls you in with their %2$s!" ), source.disp_name( false, true ), name );
+        }
+        move();
+        target.add_effect( effect_stunned, 1_seconds );
+        sounds::sound( target.pos_bub( get_map() ), 5, sounds::sound_t::combat, _( "Shhhk!" ) );
     } else {
-        add_msg_if_player( m_bad, _( "%s weight makes it difficult to pull towards you." ),
-                           c->disp_name( true, true ) );
-        if( c->is_avatar() ) {
-            add_msg( m_info, _( "%1s tries to pull you in, but you resist!" ), disp_name( false, true ) );
+        source.add_msg_if_player( m_bad, _( "%s weight makes it difficult to pull towards you." ),
+                                  target.disp_name( true, true ) );
+        if( target.is_avatar() ) {
+            add_msg( m_info, _( "%1s tries to pull you in, but you resist!" ), source.disp_name( false, true ) );
         }
     }
 }
@@ -2000,6 +2163,18 @@ bool Creature::has_effect_with_flag( const flag_id &flag, const bodypart_id &bp 
     } );
 }
 
+bool Creature::has_movement_impairing_effect() const
+{
+    for( const auto &group : *effects ) {
+        // Movement impairment belongs to the effect type, independent of body part.
+        if( !group.second.empty() && ( group.second.begin()->second.impairs_movement() ||
+                                       group.first->has_flag( flag_EFFECT_IMPEDING ) ) ) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool Creature::has_effect_with_flag( const flag_id &flag ) const
 {
     return std::any_of( effects->begin(), effects->end(), [&]( const auto & elem ) {
@@ -2282,9 +2457,11 @@ Creature *Creature::get_summoner() const
         return nullptr;
     } else if( summoner.value() == get_player_character().getID() ) {
         return &get_player_character();
-    } else {
-        return g->find_npc( summoner.value() );
     }
+    if( Character *guest = realtime::remote_passenger( *summoner ) ) {
+        return guest;
+    }
+    return g->find_npc( *summoner );
 }
 
 void Creature::set_summoner( Creature *const summoner )
@@ -2725,12 +2902,18 @@ void Creature::set_all_parts_hp_cur( const int set )
     for( std::pair<const bodypart_str_id, bodypart> &elem : body ) {
         elem.second.set_hp_cur( set );
     }
+    if( Character *who = as_character(); who && g && get_creature_tracker().continuous_projection() ) {
+        who->invalidate_dead_state_cache();
+    }
 }
 
 void Creature::set_all_parts_hp_to_max()
 {
     for( std::pair<const bodypart_str_id, bodypart> &elem : body ) {
         elem.second.set_hp_to_max();
+    }
+    if( Character *who = as_character(); who && g && get_creature_tracker().continuous_projection() ) {
+        who->invalidate_dead_state_cache();
     }
 }
 

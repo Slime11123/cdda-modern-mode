@@ -1633,7 +1633,14 @@ void Character::hardcoded_effects( effect &it )
             }
         } else {
             if( dur == 1_turns ) {
-                if( player_character.has_alarm_clock() ) {
+                if( creatures.continuous_projection() ) {
+                    // Ring at the owner's position, without interrupting an activity.
+                    if( has_alarm_clock() ) {
+                        sounds::sound( pos, 16, sounds::sound_t::alarm, _( "beep-beep-beep!" ), false,
+                                       "tool", "alarm_clock" );
+                        add_msg_if_player( _( "Your alarm went off." ) );
+                    }
+                } else if( player_character.has_alarm_clock() ) {
                     sounds::sound( player_character.pos_bub( here ), 16, sounds::sound_t::alarm,
                                    _( "beep-beep-beep!" ), false, "tool", "alarm_clock" );
                     const std::string alarm = _( "Your alarm is going off." );

@@ -1,3 +1,4 @@
+#include "fp3d_menu.h"
 #include "faction_camp.h" // IWYU pragma: associated
 
 #include <algorithm>
@@ -33,6 +34,7 @@
 #include "coordinates.h"
 #include "crafting.h"
 #include "crafting_gui.h"
+#include "creature_tracker.h"
 #include "current_map.h"
 #include "cursesdef.h"
 #include "debug.h"
@@ -51,6 +53,9 @@
 #include "item.h"
 #include "item_group.h"
 #include "item_location.h"
+#include "map_selector.h"
+#include "vehicle_selector.h"
+#include "realtime_vehicle.h"
 #include "item_pocket.h"
 #include "itype.h"
 #include "kill_tracker.h"
@@ -469,13 +474,24 @@ static std::map<std::string, comp_list> companion_per_recipe_building_type( comp
     return result;
 }
 
-static bool update_time_left( std::string &entry, const comp_list &npc_list )
+bool base_camps::workers_ready_to_return( const comp_list &workers, bool joint_upgrade )
+{
+    const auto due = []( const npc_ptr &worker ) {
+        return worker && worker->companion_return_due();
+    };
+    return !workers.empty() && ( joint_upgrade ?
+                                 std::all_of( workers.begin(), workers.end(), due ) :
+                                 std::any_of( workers.begin(), workers.end(), due ) );
+}
+
+static bool update_time_left( std::string &entry, const comp_list &npc_list,
+                              bool joint_upgrade = false )
 {
     bool avail = false;
     Character &player_character = get_player_character();
     for( const auto &comp : npc_list ) {
         entry += comp->get_name();
-        if( comp->companion_mission_time_ret < calendar::turn ) {
+        if( comp->companion_return_due() ) {
             entry +=  _( " [DONE]\n" );
             avail = true;
         } else {
@@ -484,6 +500,10 @@ static bool update_time_left( std::string &entry, const comp_list &npc_list )
                      _( " left]\n" );
             avail = player_character.has_trait( trait_DEBUG_HS );
         }
+    }
+    if( get_creature_tracker().continuous_projection() ) {
+        avail = player_character.has_trait( trait_DEBUG_HS ) ||
+                base_camps::workers_ready_to_return( npc_list, joint_upgrade );
     }
     if( avail ) {
         entry += _( "\n\nDo you wish to bring your allies back into your party?" );
@@ -797,7 +817,7 @@ void basecamp::get_available_missions_by_dir( mission_data &mission_key, const p
 
         if( !npc_list.empty() ) {
             entry = action_of( miss_id.id );
-            bool avail = update_time_left( entry, npc_list );
+            bool avail = update_time_left( entry, npc_list, true );
             mission_key.add_return( miss_id, base_camps::recover_ally_string.translated()
                                     + dir_abbr + base_camps::expansion_string.translated(),
                                     entry, avail );
@@ -836,7 +856,7 @@ void basecamp::get_available_missions_by_dir( mission_data &mission_key, const p
                 mission_key.add_start( miss_id, display_name, entry, can_upgrade );
             } else {
                 entry = action_of( miss_id.id );
-                bool avail = update_time_left( entry, npc_list );
+                bool avail = update_time_left( entry, npc_list, true );
                 mission_key.add_return( miss_id,
                                         base_camps::recover_ally_string.translated() + dir_abbr +
                                         " " + upgrade.name, entry, avail );
@@ -1251,7 +1271,7 @@ void basecamp::get_available_missions_by_dir( mission_data &mission_key, const p
                 }
 
                 for( npc_ptr &comp : npcs.second ) {
-                    const bool done = comp->companion_mission_time_ret < calendar::turn;
+                    const bool done = comp->companion_return_due();
                     avail |= done;
                     entry += comp->get_name() + " ";
                     if( done ) {
@@ -1695,6 +1715,10 @@ void basecamp::player_eats_meal()
         add_msg( _( "There's only one meal left.  Guess that's dinner!" ) );
         kcal_to_eat = food_available;
     }
+    if( get_creature_tracker().continuous_projection() ) {
+        serve_realtime_meal( you, kcal_to_eat, true );
+        return;
+    }
     nutrients dinner = camp_food_supply( -kcal_to_eat );
     feed_workers( you, dinner, true );
 }
@@ -1973,7 +1997,11 @@ npc_ptr basecamp::start_mission( const mission_id &miss_id, time_duration total_
     if( comp != nullptr ) {
         comp->companion_mission_time_ret = calendar::turn + total_time;
         comp->companion_mission_exertion = exertion_level;
-        if( must_feed ) {
+        if( get_creature_tracker().continuous_projection() ) {
+            comp->companion_mission_travel_time = travel_time;
+            comp->realtime_camp_prepaid_kcal = must_feed ? serve_realtime_meal( *comp,
+                    time_to_food( total_time, exertion_level, travel_time ) ) : -1;
+        } else if( must_feed ) {
             // TODO update spent food after assigning a specific worker to the mission and recalculating travel time
             feed_workers( *comp.get()->as_character(), camp_food_supply( total_time, exertion_level,
                           travel_time ) );
@@ -2023,13 +2051,17 @@ comp_list basecamp::start_multi_mission( const mission_id &miss_id,
     comp_list result;
 
     time_duration work_days;
+    const bool live = get_creature_tracker().continuous_projection();
 
     while( true ) { //  We'll break out of the loop when all the workers have been assigned
         work_days = base_camps::to_workdays( base_time / ( result.size() + 1 ) );
 
-        if( must_feed &&
-            fac()->food_supply().kcal() < time_to_food( work_days * ( result.size() + 1 ),
-                    making.exertion_level() ) ) {
+        // Workdays include rest. Compute one person's cost before multiplying
+        // by the crew size, otherwise several short shifts turn into one long day.
+        const int count = static_cast<int>( result.size() ) + 1;
+        if( must_feed && fac()->food_supply().kcal() <
+            ( live ? time_to_food( work_days, making.exertion_level() ) * count :
+              time_to_food( work_days * count, making.exertion_level() ) ) ) {
             if( result.empty() ) {
                 popup( _( "You don't have enough food stored to feed your companion for this task." ) );
                 return result;
@@ -2060,8 +2092,13 @@ comp_list basecamp::start_multi_mission( const mission_id &miss_id,
         for( npc_ptr &comp : result ) {
             comp->companion_mission_time_ret = calendar::turn + work_days;
             comp->companion_mission_exertion = making.exertion_level();
+            if( live ) {
+                comp->companion_mission_time = calendar::turn;
+                comp->realtime_camp_prepaid_kcal = must_feed ? serve_realtime_meal( *comp,
+                        time_to_food( work_days, making.exertion_level() ) ) : -1;
+            }
         }
-        if( must_feed ) {
+        if( must_feed && !live ) {
             std::vector<std::reference_wrapper <Character>> work_party;
             for( npc_ptr &comp : result ) {
                 work_party.emplace_back( *comp.get()->as_character() );
@@ -2309,7 +2346,13 @@ void basecamp::worker_assignment_ui()
         }
 
         ui_manager::redraw();
-        const std::string action = ctxt.handle_input();
+        const std::string action = fp3d_menu::read( ctxt, {
+            { {}, w_followers, [&]( int y ) {
+                if( y >= 3 && entries_per_page > 0 ) {
+                    const size_t i = selection / entries_per_page * entries_per_page + y - 3;
+                    if( i < followers.size() ) { selection = i; }
+                }
+            }, {} } } );
         if( action == "INSPECT_NPC" ) {
             if( cur_npc ) {
                 cur_npc->disp_info();
@@ -2416,7 +2459,13 @@ void basecamp::job_assignment_ui()
 
         ui_manager::redraw();
 
-        const std::string action = ctxt.handle_input();
+        const std::string action = fp3d_menu::read( ctxt, {
+            { {}, w_jobs, [&]( int y ) {
+                if( y >= 3 && entries_per_page > 0 ) {
+                    const size_t i = selection / entries_per_page * entries_per_page + y - 3;
+                    if( i < stationed_npcs.size() ) { selection = i; }
+                }
+            }, {} } } );
         if( action == "INSPECT_NPC" ) {
             if( cur_npc ) {
                 cur_npc->disp_info();
@@ -2566,6 +2615,9 @@ void basecamp::start_cut_logs( const mission_id &miss_id, float exertion_level )
             const time_duration travel_time = companion_travel_time_calc( path, trips );
             const time_duration total_time = base_camps::to_workdays( travel_time + chop_time );
             comp->companion_mission_time_ret = calendar::turn + total_time;
+            if( get_creature_tracker().continuous_projection() ) {
+                comp->companion_mission_travel_time = travel_time;
+            }
             change_cleared_terrain( forest );
         }
     }
@@ -2642,6 +2694,9 @@ void basecamp::start_setup_hide_site( const mission_id &miss_id, float exertion_
             const time_duration travel_time = companion_travel_time_calc( path, trips );
             const time_duration total_time = base_camps::to_workdays( travel_time + build_time );
             comp->companion_mission_time_ret = calendar::turn + total_time;
+            if( get_creature_tracker().continuous_projection() ) {
+                comp->companion_mission_travel_time = travel_time;
+            }
             om_set_hide_site( *comp, forest, losing_equipment );
         }
     }
@@ -2711,6 +2766,9 @@ void basecamp::start_relay_hide_site( const mission_id &miss_id, float exertion_
                 const time_duration travel_time = companion_travel_time_calc( path, trips );
                 const time_duration total_time = base_camps::to_workdays( travel_time + build_time );
                 comp->companion_mission_time_ret = calendar::turn + total_time;
+                if( get_creature_tracker().continuous_projection() ) {
+                    comp->companion_mission_travel_time = travel_time;
+                }
                 om_set_hide_site( *comp, forest, losing_equipment, gaining_equipment );
             }
         } else {
@@ -3840,7 +3898,7 @@ npc_ptr basecamp::companion_crafting_choose_return( const mission_id &miss_id )
     const std::string bldg = recipe_group::get_building_of_recipe( miss_id.parameters );
 
     for( const npc_ptr &comp : lists[bldg] ) {
-        if( comp->companion_mission_time_ret < calendar::turn ) {
+        if( comp->companion_return_due() ) {
             npc_list.emplace_back( comp );
         }
     }
@@ -3849,9 +3907,12 @@ npc_ptr basecamp::companion_crafting_choose_return( const mission_id &miss_id )
 }
 
 void basecamp::finish_return( npc &comp, const bool fixed_time, const std::string &return_msg,
-                              const std::string &skill, int difficulty, const bool cancel )
+                              const std::string &skill, int difficulty, const bool cancel,
+                              bool from_board )
 {
-    popup( "%s %s", comp.get_name(), return_msg );
+    if( !from_board ) {
+        popup( "%s %s", comp.get_name(), return_msg );
+    }
     // this is the time the mission was expected to take, or did take for fixed time missions
     time_duration reserve_time = comp.companion_mission_time_ret - comp.companion_mission_time;
     time_duration mission_time = reserve_time;
@@ -3862,14 +3923,16 @@ void basecamp::finish_return( npc &comp, const bool fixed_time, const std::strin
         talk_function::companion_skill_trainer( comp, skill, mission_time, difficulty );
     }
 
-    // Missions that are not fixed_time pay their food costs at the end, instead of up-front.
+    const bool live = get_creature_tracker().continuous_projection();
     int need_food = 0;
-    if( !fixed_time ) {
+    if( live ) {
+        need_food = realtime_camp_food_due( comp, mission_time );
+    } else if( !fixed_time ) {
         // Assume the travel time is constant and any unplanned time was non-travel
         need_food = time_to_food( mission_time, comp.companion_mission_exertion,
                                   comp.companion_mission_travel_time );
     }
-    if( fac()->food_supply().kcal() < need_food ) {
+    if( !from_board && fac()->food_supply().kcal() < need_food ) {
         popup( _( "Your companion seems disappointed that your pantry is empty…" ) );
     }
     // movng all the logic from talk_function::companion return here instead of polluting
@@ -3889,11 +3952,19 @@ void basecamp::finish_return( npc &comp, const bool fixed_time, const std::strin
     comp.companion_mission_inv.clear();
     comp.companion_mission_points.clear();
     // npc *may* be active, or not if outside the reality bubble
-    g->reload_npcs();
+    if( from_board ) {
+        g->load_npcs( &get_map() );
+    } else {
+        g->reload_npcs();
+    }
     validate_assignees();
 
     // Missions that are not fixed_time can try to draw more food than is in the food supply
-    feed_workers( comp, camp_food_supply( -need_food ) );
+    if( live ) {
+        serve_realtime_meal( comp, need_food );
+    } else {
+        feed_workers( comp, camp_food_supply( -need_food ) );
+    }
     if( has_water() ) {
         comp.set_thirst( 0 );
     }
@@ -3951,14 +4022,13 @@ npc_ptr basecamp::emergency_recall( const mission_id &miss_id )
         }
 
         const std::string return_msg = _( "responds to the emergency recall…" );
-        // FIXME this might charge food for someone who was already fed?
         finish_return( *comp, false, return_msg, skill_menial.str(), 0, true );
     }
     return comp;
 
 }
 
-bool basecamp::upgrade_return( const mission_id &miss_id )
+bool basecamp::upgrade_return( const mission_id &miss_id, bool from_board )
 {
     const point_rel_omt dir = miss_id.dir.value();  //  Will always have a value
     const std::string bldg = miss_id.parameters.empty() ? next_upgrade( dir, 1 ) : miss_id.parameters;
@@ -3975,6 +4045,13 @@ bool basecamp::upgrade_return( const mission_id &miss_id )
 
     comp_list npc_list = get_mission_workers( miss_id );
     if( npc_list.empty() ) {
+        return false;
+    }
+
+    // A recall may have changed the group's deadline since the menu was built.
+    if( get_creature_tracker().continuous_projection() &&
+        ( from_board || !get_player_character().has_trait( trait_DEBUG_HS ) ) &&
+        !base_camps::workers_ready_to_return( npc_list, true ) ) {
         return false;
     }
 
@@ -4010,6 +4087,9 @@ bool basecamp::upgrade_return( const mission_id &miss_id )
             miss_id.mapgen_args, nullptr, true,
             mirror_horizontal, mirror_vertical, rotation );
     if( !has_vehicle_collision.success() ) {
+        if( from_board ) {
+            return false;
+        }
         popup( _( "%1$s failed to build the %2$s upgrade, %3$s vehicle/appliance seems to be in the way." ),
                companion_list,
                making.get_blueprint().str(),
@@ -4030,7 +4110,7 @@ bool basecamp::upgrade_return( const mission_id &miss_id )
                                "experience…" );
 
     for( const npc_ptr &comp : npc_list ) {
-        finish_return( *comp, false, msg, "construction", making.difficulty );
+        finish_return( *comp, false, msg, "construction", making.difficulty, false, from_board );
     }
 
     return true;
@@ -5632,6 +5712,133 @@ nutrients basecamp::camp_food_supply( const time_duration &total_time, float exe
     return camp_food_supply( -time_to_food( total_time, exertion_level, travel_time ) );
 }
 
+int basecamp::realtime_camp_food_due( const npc &worker, time_duration elapsed ) const
+{
+    const auto cost = [&]( time_duration duration ) {
+        return time_to_food( std::max( 0_turns, duration ), worker.companion_mission_exertion,
+                             worker.companion_mission_travel_time );
+    };
+    int paid = 0;
+    if( worker.realtime_camp_prepaid_kcal ) {
+        paid = *worker.realtime_camp_prepaid_kcal;
+        if( paid < 0 ) {
+            return 0;
+        }
+    } else {
+        // Old saves only have the scheduled interval. Camp jobs already drew
+        // rations for this interval when dispatched, except exempt upgrades.
+        const auto mission = worker.get_companion_mission();
+        if( mission.role_id == base_camps::id ) {
+            if( mission.miss_id.id == Camp_Upgrade ) {
+                const recipe_id upgrade( mission.miss_id.parameters );
+                if( upgrade.is_valid() && upgrade->has_flag( "NO_FOOD_REQ" ) ) {
+                    return 0;
+                }
+            }
+            if( worker.companion_mission_time > calendar::before_time_starts &&
+                worker.companion_mission_time_ret > worker.companion_mission_time &&
+                worker.companion_mission_time_ret != calendar::turn_max ) {
+                paid = cost( worker.companion_mission_time_ret - worker.companion_mission_time );
+            }
+        }
+    }
+    return std::max( 0, cost( elapsed ) - paid );
+}
+
+// False means the portion is returned. Classic callers already withdrew it;
+// live callers leave it in its original expiry bucket until it is accepted.
+static bool offer_camp_meal( basecamp &camp, Character &worker, const nutrients &food )
+{
+    item food_item = camp.make_fake_food( food );
+    // Handle allergies and other stuff
+    const bool guest = worker.is_avatar() && &worker != &get_player_character() &&
+                       get_creature_tracker().continuous_projection();
+    const ret_val<edible_rating> rating = worker.will_eat( food_item, !worker.is_npc() && !guest );
+    if( guest && !rating.success() ) {
+        worker.add_msg_if_player( m_info, "%s", rating.c_str() );
+        return false;
+    }
+    switch( rating.value() ) {
+        case EDIBLE: {
+            // This temporary item must be consumed immediately.
+            const trinary consumed = worker.consume( food_item, guest );
+            if( consumed == trinary::NONE && get_creature_tracker().continuous_projection() ) {
+                return false;
+            }
+            worker.update_stomach( calendar::turn, calendar::turn );
+            break;
+        }
+        case TOO_FULL:
+            worker.add_msg_player_or_npc( m_neutral,
+                                          _( "You are too full to eat right now, and put the meal back into storage." ),
+                                          _( "<npcname> is too full to eat right now, and puts the meal back into storage." ) );
+            return false;
+        case INEDIBLE:
+        case INEDIBLE_MUTATION:
+            debugmsg( "Always-edible food somehow inedible, please report this error." );
+            return false;
+        case ALLERGY:
+            worker.add_msg_if_npc( m_bad,
+                                   _( "%s takes one look at the food and declines, explaining they're allergic." ),
+                                   worker.get_name() );
+            return false;
+        case ALLERGY_WEAK:
+            worker.add_msg_if_npc( m_bad,
+                                   _( "%s takes a bite but spits it out.  It seems something in the food disagrees with them." ),
+                                   worker.get_name() );
+            return false;
+        case CANNIBALISM:
+            worker.add_msg_if_npc( m_bad,
+                                   _( "%s thanks you for the meal, but when they see what's in the meal their attitude suddenly changes!" ),
+                                   worker.get_name() );
+            if( worker.is_npc() ) {
+                worker.as_npc()->mutiny();
+            }
+            // Food specifically does not go back in the larder.
+            break;
+        case PARASITES:
+        // None of these should ever happen.
+        case ROTTEN:
+        case NAUSEA:
+        case NO_TOOL:
+            return !get_creature_tracker().continuous_projection();
+    }
+    return true;
+}
+
+int basecamp::serve_realtime_meal( Character &worker, int kcal, bool is_player_meal )
+{
+    if( kcal <= 0 || !allowed_access_by( worker ) ) {
+        return 0;
+    }
+    faction &owner_faction = *fac();
+    nutrients portion = owner_faction.food_supply();
+    const int available = std::clamp( portion.kcal(), 0, kcal );
+    if( owner_faction.consumes_food && available < kcal &&
+        owner_faction.id == get_player_character().get_faction()->id ) {
+        const int missing = kcal - available;
+        owner_faction.likes_u -= missing / 1250;
+        owner_faction.respects_u -= missing / 625;
+        owner_faction.trusts_u -= missing / 625;
+    }
+    if( !available ) {
+        return 0;
+    }
+    const auto calories = 1000LL * available;
+    portion *= static_cast<double>( calories ) / portion.calories;
+    portion.calories = calories;
+    // Preserve the camp provision cost when individual NPC hunger is disabled.
+    if( ( is_player_meal || !get_option<bool>( "NO_NPC_FOOD" ) ) &&
+        !offer_camp_meal( *this, worker, portion ) ) {
+        return 0;
+    }
+    if( !owner_faction.consumes_food ) {
+        return available;
+    }
+    const nutrients missing = owner_faction.consume_food_supply( portion );
+    return available - missing.kcal();
+}
+
 void basecamp::feed_workers( const std::vector<std::reference_wrapper <Character>> &workers,
                              nutrients food, bool is_player_meal )
 {
@@ -5652,55 +5859,8 @@ void basecamp::feed_workers( const std::vector<std::reference_wrapper <Character
             debugmsg( "Character %s improperly tried to access food stores at camp %s, please report this error.",
                       worker.disp_name(), name );
         }
-        item food_item = make_fake_food( food );
-        // Handle allergies and other stuff
-        bool query_player = !worker.is_npc();
-        const ret_val<edible_rating> rating = worker.will_eat( food_item, query_player );
-        switch( rating.value() ) {
-            case EDIBLE:
-                // I'd like to use consume_activity_actor here, but our little trick with make_fake_food() requires that the
-                // item be consumed immediately.
-                worker.consume( food_item );
-                worker.update_stomach( calendar::turn, calendar::turn ); //Handles setting hunger appropriately
-                break;
-            case TOO_FULL:
-                worker.add_msg_player_or_npc( m_neutral,
-                                              _( "You are too full to eat right now, and put the meal back into storage." ),
-                                              _( "<npcname> is too full to eat right now, and puts the meal back into storage." ) );
-                camp_food_supply( food );
-                break;
-            case INEDIBLE:
-            case INEDIBLE_MUTATION:
-                debugmsg( "Always-edible food somehow inedible, please report this error." );
-                camp_food_supply( food );
-                break;
-            case ALLERGY:
-                worker.add_msg_if_npc( m_bad,
-                                       _( "%s takes one look at the food and declines, explaining they're allergic." ),
-                                       worker.get_name() );
-                camp_food_supply( food );
-                break;
-            case ALLERGY_WEAK:
-                worker.add_msg_if_npc( m_bad,
-                                       _( "%s takes a bite but spits it out.  It seems something in the food disagrees with them." ),
-                                       worker.get_name() );
-                camp_food_supply( food );
-                break;
-            case CANNIBALISM:
-                worker.add_msg_if_npc( m_bad,
-                                       _( "%s thanks you for the meal, but when they see what's in the meal their attitude suddenly changes!" ),
-                                       worker.get_name() );
-                if( worker.is_npc() ) {
-                    worker.as_npc()->mutiny();
-                }
-                // Food specifically does not go back in the larder.
-                break;
-            case PARASITES:
-            // None of these should ever happen.
-            case ROTTEN:
-            case NAUSEA:
-            case NO_TOOL:
-                break;
+        if( !offer_camp_meal( *this, worker, food ) ) {
+            camp_food_supply( food );
         }
     }
 }
@@ -5719,6 +5879,9 @@ int basecamp::time_to_food( time_duration total_time, float work_exertion_level,
     const int days = to_days<int>( total_time );
     const time_duration work_and_travel_time = days * work_day_hours * 1_hours + total_time - days *
             24_hours;
+    if( g && get_creature_tracker().continuous_projection() ) {
+        travel_time = std::clamp( travel_time, 0_turns, std::max( 0_turns, work_and_travel_time ) );
+    }
     const time_duration work_time = work_and_travel_time - travel_time;
 
     float effective_hours = work_time * work_exertion_level / 1_hours +
@@ -5845,6 +6008,444 @@ static ret_val<std::map<time_point, nutrients>> nutrients_from( item &it, item *
 }
 
 // mission support
+int basecamp::available_calories() const
+{
+    const auto *owner_faction = fac();
+    return owner_faction ? std::max( 0, owner_faction->food_supply().kcal() ) : 0;
+}
+
+basecamp::stock_batch basecamp::food_for_distribution( Character &who, bool vitamins )
+{
+    return board_stock( who, true, vitamins );
+}
+
+basecamp::stock_batch basecamp::board_stock( Character &who, bool food, bool vitamins )
+{
+    stock_batch batch;
+    map &here = get_map();
+    if( !get_creature_tracker().continuous_projection() || !who.get_faction() ||
+        who.get_faction() != fac() || who.posz() != bb_pos.z() ||
+        square_dist( who.pos_abs(), bb_pos ) > 1 || !here.inbounds( bb_pos ) ) {
+        return batch;
+    }
+    auto &zones = zone_manager::get_manager();
+    if( here.check_vehicle_zones( who.posz() ) ) {
+        zones.cache_vzones();
+    }
+    if( !zones.has_near( zone_type_CAMP_STORAGE, bb_pos, MAX_VIEW_DISTANCE, get_owner() ) ) {
+        return batch;
+    }
+    const auto &kind = food ? zone_type_CAMP_FOOD : zone_type_CAMP_STORAGE;
+    const auto tiles = zones.get_near( kind, bb_pos, MAX_VIEW_DISTANCE, nullptr, get_owner() );
+    const std::set<tripoint_abs_ms> ordered( tiles.begin(), tiles.end() );
+    for( const auto &pos : ordered ) {
+        if( !here.inbounds( pos ) || pos.z() != who.posz() ) {
+            continue;
+        }
+        bool ground = false;
+        bool cargo = false;
+        for( const zone_data *zone : zones.get_zones_at( pos, kind, get_owner() ) ) {
+            if( zone->get_enabled() ) {
+                ( zone->get_is_vehicle() ? cargo : ground ) = true;
+            }
+        }
+        const auto collect = [&]( const auto &self, item_location loc, int depth ) -> void {
+            if( depth > 12 || !loc || !loc->is_owned_by( who, true ) || loc->is_favorite ||
+                loc->has_var( "activity_var" ) || loc->is_craft() ) {
+                return;
+            }
+            if( !food ) {
+                if( loc->count() > 0 && !loc->active && !loc->is_corpse() && loc->has_no_links() ) {
+                    batch.push_back( { loc, pos, loc->typeId(), loc->count() } );
+                }
+                return;
+            }
+            if( loc->is_food_container() ) {
+                for( item *it : loc->all_items_top( pocket_type::CONTAINER ) ) {
+                    self( self, item_location( loc, it ), depth + 1 );
+                }
+                return;
+            }
+            const auto amount = nutrients_if_distributable( *loc, vitamins );
+            if( amount && ( amount->kcal() > 0 || ( vitamins && !amount->vitamins().empty() ) ) ) {
+                batch.push_back( { loc, pos, loc->typeId(), loc->count() } );
+            }
+        };
+        if( ground && here.accessible_items( here.get_bub( pos ) ) ) {
+            for( item &it : here.i_at( here.get_bub( pos ) ) ) {
+                collect( collect, item_location( map_cursor( pos ), &it ), 0 );
+            }
+        }
+        if( cargo ) {
+            const auto rack = here.veh_at( pos ).cargo();
+            if( rack && !rack->part().is_broken() && !rack->part().is_cleaner_on() &&
+                !rack->vehicle().is_locked && rack->vehicle().is_owned_by( who, true ) &&
+                realtime::vehicle_stationary_for_work( rack->vehicle() ) ) {
+                for( item &it : rack->items() ) {
+                    collect( collect, item_location( vehicle_cursor( rack->vehicle(), rack->part_index() ), &it ), 0 );
+                }
+            }
+        }
+    }
+    return batch;
+}
+
+// The board offers a concrete withdrawal from camp storage.  Never use the
+// default character's pockets or ask the host to choose a substitute.
+basecamp::project_stock basecamp::project_supplies( Character &who )
+{
+    project_stock result;
+    result.stock = board_stock( who, false, false );
+    std::map<itype_id, int> fuel;
+    for( const auto &row : result.stock ) {
+        result.crafting += *row.source;
+        if( row.source->count_by_charges() ) {
+            fuel[row.type] += row.count;
+        }
+    }
+
+    // Refresh from the loaded map on every offer and confirmation. The single-player
+    // crafting cache can outlive a dismantled appliance or a change to camp storage.
+    map &here = get_map();
+    std::set<itype_id> tools;
+    for( const auto &[dir, expansion] : expansions ) {
+        for( const auto &[building, count] : expansion.provides ) {
+            const recipe_id blueprint( building );
+            if( count > 0 && blueprint.is_valid() ) {
+                const auto &resources = blueprint->blueprint_resources();
+                tools.insert( resources.begin(), resources.end() );
+            }
+        }
+        const auto origin = here.get_bub( project_to<coords::ms>( omt_pos + dir ) );
+        const auto corner = origin + point( 2 * SEEX - 1, 2 * SEEY - 1 );
+        for( const tripoint_bub_ms &p : here.points_in_rectangle( origin, corner ) ) {
+            if( !here.inbounds( p ) ) {
+                continue;
+            }
+            const auto &tool = here.furn( p ).obj().crafting_pseudo_item;
+            if( tool.is_valid() && tool->has_flag( flag_ALLOWS_REMOTE_USE ) ) {
+                tools.insert( tool );
+            }
+            const auto vp = here.veh_at( p );
+            if( vp && vp->vehicle().is_appliance() ) {
+                for( const auto &entry : vp->get_tools( here ) ) {
+                    if( entry.first.has_flag( flag_PSEUDO ) && entry.first.has_flag( flag_ALLOWS_REMOTE_USE ) ) {
+                        tools.insert( entry.first.typeId() );
+                    }
+                }
+            }
+        }
+    }
+    for( const itype_id &type : tools ) {
+        item tool( type, calendar::turn_zero );
+        tool.set_flag( flag_PSEUDO );
+        const auto ammo = tool.ammo_default();
+        if( !ammo.is_null() ) {
+            tool.ammo_unset();
+            if( fuel[ammo] > 0 ) {
+                tool.ammo_set( ammo, fuel[ammo] );
+            }
+        }
+        result.facilities.emplace( type, ammo );
+        result.crafting.add_item( tool );
+    }
+    return result;
+}
+
+bool basecamp::project_stock::reserve( const recipe &making, const requirement_data &requirements,
+                                      board_project &project ) const
+{
+    std::vector<int> remaining;
+    for( const auto &row : stock ) {
+        remaining.push_back( row.count );
+    }
+    const auto filter = making.get_component_filter();
+    // Both components and facility fuel must come from real, unclaimed piles.
+    // Keep one debit per pile even if several tools consume the same fuel.
+    std::vector<int> reserved( stock.size() );
+    const auto take = [&]( const itype_id &type, int count, bool fuel ) {
+        int need = count;
+        std::vector<std::pair<size_t, int>> selected;
+        for( size_t i = 0; i < stock.size() && need > 0; ++i ) {
+            const auto &row = stock[i];
+            if( row.type != type || !remaining[i] || !row.source ) {
+                continue;
+            }
+            if( fuel ? !row.source->count_by_charges() :
+                ( !filter( *row.source ) || !row.source->is_container_empty() ||
+                  !is_crafting_component( *row.source ) ) ) {
+                continue;
+            }
+            const int amount = std::min( remaining[i], need );
+            selected.emplace_back( i, amount );
+            need -= amount;
+        }
+        if( need != 0 ) {
+            return false;
+        }
+        for( const auto &[index, amount] : selected ) {
+            remaining[index] -= amount;
+            reserved[index] += amount;
+        }
+        project.label += "  " + item::nname( type ) + "×" + std::to_string( count );
+        return true;
+    };
+    for( const auto &group : requirements.get_components() ) {
+        if( !std::any_of( group.begin(), group.end(), [&]( const item_comp &component ) {
+        return take( component.type, std::abs( component.count ), false );
+        } ) ) {
+            return false;
+        }
+    }
+    std::vector<int> spent( stock.size() );
+    for( const auto &group : requirements.get_tools() ) {
+        const auto select = [&]( const tool_comp &tool ) {
+            for( size_t i = 0; i < stock.size(); ++i ) {
+                const auto &row = stock[i];
+                if( row.type != tool.type || remaining[i] <= 0 ) {
+                    continue;
+                }
+                if( tool.count <= 0 ) {
+                    return true;
+                }
+                const int charges = tool.count * tool.type->charge_factor();
+                if( row.source->ammo_remaining() - spent[i] >= charges ) {
+                    spent[i] += charges;
+                    project.charges.push_back( { row.source, row.position, row.type, charges } );
+                    project.label += "  " + item::nname( tool.type ) + "×" + std::to_string( charges );
+                    return true;
+                }
+            }
+            const auto facility = facilities.find( tool.type );
+            if( facility == facilities.end() ) {
+                return false;
+            }
+            if( tool.count <= 0 ) {
+                return true;
+            }
+            return !facility->second.is_null() &&
+                   take( facility->second, tool.count * tool.type->charge_factor(), true );
+        };
+        if( !std::any_of( group.begin(), group.end(), [&]( const tool_comp &tool ) {
+        return tool.count <= 0 && select( tool );
+        } ) && !std::any_of( group.begin(), group.end(), select ) ) {
+            return false;
+        }
+    }
+    for( size_t i = 0; i < stock.size(); ++i ) {
+        if( reserved[i] > 0 ) {
+            const auto &row = stock[i];
+            project.materials.push_back( { row.source, row.position, row.type, reserved[i] } );
+        }
+    }
+    return true;
+}
+
+std::vector<basecamp::board_project> basecamp::board_projects( Character &who,
+        const comp_list &available )
+{
+    std::vector<board_project> result;
+    if( !get_creature_tracker().continuous_projection() || !who.get_faction() ||
+        who.get_faction() != fac() || who.posz() != bb_pos.z() ||
+        square_dist( who.pos_abs(), bb_pos ) > 1 || !get_map().inbounds( bb_pos ) || expansions.empty() ) {
+        return result;
+    }
+    reset_camp_workers();
+    if( available.empty() && camp_workers.empty() ) {
+        return result;
+    }
+    const auto supplies = project_supplies( who );
+    for( const auto &direction : base_camps::all_directions ) {
+        const point_rel_omt &dir = direction.first;
+        for( const auto &upgrade : available_upgrades( dir, &supplies.crafting ) ) {
+            const recipe_id id( upgrade.bldg );
+            if( !id.is_valid() || !id->is_blueprint() || !has_update_mapgen_for( id->get_blueprint() ) ||
+                id->get_blueprint() == update_mapgen_faction_expansion_salt_water_pipe_swamp_N ||
+                id->get_blueprint() == update_mapgen_faction_expansion_salt_water_pipe_N ) {
+                continue; // Pipeline routes use their own surveying and segment missions.
+            }
+            board_project project;
+            project.job = { Camp_Upgrade, upgrade.bldg, upgrade.args, dir };
+            project.label = direction.second.bracket_abbr.translated() + " " + upgrade.name.translated();
+            const comp_list workers = get_mission_workers( project.job );
+            if( !workers.empty() ) {
+                project.returning = true;
+                project.ready = base_camps::workers_ready_to_return( workers, true );
+                for( const npc_ptr &worker : workers ) {
+                    project.crew.push_back( worker->getID().get_value() );
+                    project.label += "  " + worker->get_name();
+                    project.due = std::max( project.due, worker->companion_mission_time_ret );
+                }
+                if( project.due > calendar::turn ) {
+                    project.label += "  " + to_string( project.due - calendar::turn );
+                }
+                result.push_back( std::move( project ) );
+                continue;
+            }
+            if( !upgrade.avail || upgrade.in_progress || available.empty() ||
+                std::any_of( camp_workers.begin(), camp_workers.end(), [&]( const npc_ptr &worker ) {
+                const auto &job = worker->get_companion_mission().miss_id;
+                return job.id == Camp_Upgrade && job.dir == dir && job.parameters == upgrade.bldg;
+            } ) ) {
+                continue;
+            }
+            const auto &variants = id->blueprint_build_reqs().reqs_by_parameters;
+            const auto variant = variants.find( upgrade.args );
+            if( variant == variants.end() ) {
+                continue;
+            }
+            const build_reqs &req = variant->second;
+            auto skills = req.skills;
+            if( skills.empty() && id->skill_used.is_valid() ) {
+                skills[id->skill_used] = id->difficulty;
+            }
+            if( !supplies.reserve( *id, req.consolidated_reqs, project ) ) {
+                continue;
+            }
+            std::map<int, std::string> eligible;
+            for( const auto &worker : available ) {
+                if( !worker || worker->assigned_camp != omt_pos || worker->has_companion_mission() ||
+                    worker->activity || worker->is_travelling() || worker->is_mounted() ||
+                    worker->is_dead_state() || !worker->is_active() || !allowed_access_by( *worker ) ||
+                    std::any_of( skills.begin(), skills.end(), [&]( const auto &needed ) {
+                    return worker->get_knowledge_level( needed.first ) < needed.second;
+                } ) ) {
+                    continue;
+                }
+                eligible.emplace( worker->getID().get_value(), worker->get_name() );
+            }
+            const auto propose = [&]( const std::vector<int> &crew, const std::string &names ) {
+                board_project order = project;
+                order.crew = crew;
+                order.work = base_camps::to_workdays( time_duration::from_moves( req.time ) / crew.size() );
+                const int ration = id->has_flag( "NO_FOOD_REQ" ) ? 0 :
+                                   time_to_food( order.work, id->exertion_level() );
+                const int count = static_cast<int>( crew.size() );
+                if( ration > available_calories() / count || order.work <= 0_turns ) {
+                    return;
+                }
+                order.kcal = ration * count;
+                order.label = names + "  " + to_string( order.work ) + "  " +
+                              std::to_string( order.kcal ) + " kcal  " + order.label;
+                order.ready = true;
+                result.push_back( std::move( order ) );
+            };
+            // Offer individuals and successively larger teams in stable ID
+            // order. Avoid emitting a power set of crews for a large camp.
+            std::vector<int> team;
+            std::string names;
+            for( const auto &[worker, name] : eligible ) {
+                propose( { worker }, name );
+                if( !names.empty() ) {
+                    names += ", ";
+                }
+                names += name;
+                team.push_back( worker );
+                if( team.size() > 1 && names.size() <= 400 ) {
+                    propose( team, names );
+                }
+            }
+        }
+    }
+    return result;
+}
+
+bool basecamp::apply_project( Character &who, const comp_list &available, const board_project &offer )
+{
+    if( !offer.ready || offer.crew.empty() ) {
+        return false;
+    }
+    for( auto &current : board_projects( who, available ) ) {
+        if( !current.ready || !is_equal( current.job, offer.job ) || current.crew != offer.crew ||
+            current.returning != offer.returning || current.due != offer.due ||
+            current.materials != offer.materials || current.charges != offer.charges ||
+            current.kcal != offer.kcal || current.work != offer.work ) {
+            continue;
+        }
+        if( current.returning ) {
+            return upgrade_return( current.job, true );
+        }
+        comp_list crew;
+        for( const int member : current.crew ) {
+            const auto builder = std::find_if( available.begin(), available.end(), [&]( const npc_ptr &n ) {
+                return n && n->getID().get_value() == member;
+            } );
+            if( builder == available.end() ) {
+                return false;
+            }
+            crew.push_back( *builder );
+        }
+        const recipe_id id( current.job.parameters );
+        const point_rel_omt dir = *current.job.dir;
+        const auto site = expansions.find( dir );
+        bool horizontal;
+        bool vertical;
+        int rotation;
+        if( site == expansions.end() ||
+            !extract_and_check_orientation_flags( id, dir, horizontal, vertical, rotation,
+                    "%s failed to build the %s upgrade", crew.front()->get_name() ) ) {
+            return false;
+        }
+
+        map &here = get_map();
+        for( auto &row : current.charges ) {
+            row.source->ammo_consume( row.count, here, here.get_bub( row.position ), nullptr );
+            row.source.on_contents_changed();
+        }
+        for( auto &row : current.materials ) {
+            if( row.source->count_by_charges() && row.source->charges > row.count ) {
+                row.source->charges -= row.count;
+                row.source.on_contents_changed();
+            } else {
+                row.source.remove_item();
+            }
+        }
+        const int ration = current.kcal / static_cast<int>( crew.size() );
+        for( const auto &person : crew ) {
+            person->set_companion_mission( omt_pos, base_camps::id, current.job );
+            person->companion_mission_time = calendar::turn;
+            person->companion_mission_time_ret = calendar::turn + current.work;
+            person->companion_mission_exertion = id->exertion_level();
+            person->realtime_camp_prepaid_kcal = id->has_flag( "NO_FOOD_REQ" ) ? -1 :
+                                                 serve_realtime_meal( *person, ration );
+            person->on_unload();
+            g->remove_npc( person->getID() );
+        }
+        update_in_progress( current.job.parameters, dir );
+        apply_construction_marker( id->get_blueprint(), site->second.pos, current.job.mapgen_args,
+                                   horizontal, vertical, rotation, true );
+        return true;
+    }
+    return false;
+}
+
+bool basecamp::distribute_batch( Character &who, bool vitamins, const stock_batch &offered )
+{
+    if( offered.empty() || food_for_distribution( who, vitamins ) != offered ) {
+        return false;
+    }
+    std::map<time_point, nutrients> credited;
+    for( const auto &row : offered ) {
+        auto loc = row.source;
+        const auto amount = nutrients_if_distributable( *loc, vitamins );
+        if( !amount ) {
+            return false;
+        }
+        auto parent = loc.has_parent() ? loc.parent_item() : item_location{};
+        add_consumed_nutrients( credited, rot_time( *loc, parent ? parent.get_item() : nullptr ), *amount );
+    }
+    for( const auto &row : offered ) {
+        auto loc = row.source;
+        auto parent = loc.has_parent() ? loc.parent_item() : item_location{};
+        loc.remove_item();
+        if( parent ) {
+            parent.on_contents_changed();
+        }
+    }
+    fac()->add_to_food_supply( credited );
+    return true;
+}
+
 bool basecamp::distribute_food( bool player_command )
 {
     if( !validate_sort_points() ) {
@@ -5929,6 +6530,12 @@ bool basecamp::distribute_food( bool player_command )
 
 void faction_template::add_kcal( int kcal, time_point expires )
 {
+    if( g && get_creature_tracker().continuous_projection() ) {
+        nutrients added;
+        added.calories = 1000LL * kcal;
+        add_to_food_supply( { { expires, added } } );
+        return;
+    }
     prune_food_supply();
     for( auto it = _food_supply.begin(); it != _food_supply.end(); ++it ) {
         if( it->first < expires ) {
@@ -5971,6 +6578,26 @@ nutrients faction_template::add_to_food_supply( const std::map<time_point, nutri
     nutrients accumulator;
     // iteration over a map is lowest key -> highest key, the same direction of the list
     auto list_iter = _food_supply.begin();
+    if( g && get_creature_tracker().continuous_projection() ) {
+        // Both ranges are sorted. A delivery may append several expiry dates
+        // after the last existing batch, including to a newly created larder.
+        for( const auto &[expires, amount] : added ) {
+            if( expires != calendar::turn_zero && expires < calendar::turn ) {
+                continue;
+            }
+            while( list_iter != _food_supply.end() && list_iter->first < expires ) {
+                ++list_iter;
+            }
+            if( list_iter == _food_supply.end() || list_iter->first != expires ) {
+                list_iter = _food_supply.emplace( list_iter, expires, amount );
+            } else {
+                list_iter->second += amount;
+            }
+            ++list_iter;
+            accumulator += amount;
+        }
+        return accumulator;
+    }
     for( const std::pair<const time_point, nutrients> &entry : added ) {
         // on the exact right entry
         if( entry.first == list_iter->first ) {
@@ -6057,7 +6684,8 @@ nutrients faction_template::consume_food_supply( const nutrients &consumed )
         }
     }
     // we consumed everything perishable, consume non-perishable
-    if( to_supply.calories > 0 ) {
+    if( to_supply.calories > 0 || ( g && get_creature_tracker().continuous_projection() &&
+                                   !to_supply.vitamins().empty() ) ) {
         // eat everything here
         _food_supply.front().second = consume_left_behind( to_supply, _food_supply.front().second );
     }

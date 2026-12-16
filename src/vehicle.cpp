@@ -8,6 +8,7 @@
 #include <complex>
 #include <cstdint>
 #include <cstdlib>
+#include <limits>
 #include <list>
 #include <memory>
 #include <numeric>
@@ -32,6 +33,9 @@
 #include "coordinates.h"
 #include "creature.h"
 #include "creature_tracker.h"
+#include "item_pocket.h"
+#include "realtime_session.h"
+#include "realtime_regions.h"
 #include "cuboid_rectangle.h"
 #include "damage.h"
 #include "debug.h"
@@ -52,6 +56,7 @@
 #include "itype.h"
 #include "json.h"
 #include "json_loader.h"
+#include "level_cache.h"
 #include "make_static.h"
 #include "map.h"
 #include "map_iterator.h"
@@ -85,6 +90,7 @@
 #include "units_utility.h"
 #include "value_ptr.h"
 #include "veh_type.h"
+#include "veh_utils.h"
 #include "vehicle_selector.h"
 #include "weather.h"
 #include "weather_gen.h"
@@ -284,7 +290,14 @@ bool vehicle::player_in_control( const map &here, const Character &p ) const
         return true;
     }
 
-    const optional_vpart_position vp = here.veh_at( p.pos_bub() );
+    if( p.in_vehicle && p.controlling_vehicle && get_creature_tracker().continuous_projection() ) {
+        const int seat = realtime::passenger_seat( *this, p );
+        return ( seat >= 0 && ( part_with_feature( seat, VPFLAG_CONTROLS, false ) >= 0 ||
+                                ( part_with_feature( part( seat ).mount, "CONTROL_ANIMAL", true ) >= 0 &&
+                                  has_engine_type( fuel_type_animal, false ) && get_harnessed_animal( here ) ) ) ) ||
+               remote_controlled( p );
+    }
+    const optional_vpart_position vp = here.veh_at( p.pos_bub( here ) );
     if( vp && &vp->vehicle() == this &&
         p.controlling_vehicle &&
         ( ( part_with_feature( vp->mount_pos(), "CONTROL_ANIMAL", true ) >= 0 &&
@@ -969,11 +982,10 @@ void vehicle::smash( map &m, float hp_percent_loss_min, float hp_percent_loss_ma
                 ( !vpi1.location.empty() && vpi1.location == vpi2.location ) ) {
                 // Deferred creation of the handler to here so it is only created when actually needed.
                 if( !handler_ptr ) {
-                    // This is a heuristic: we just assume the default handler is good enough when called
-                    // on the main game map. And assume that we run from some mapgen code if called on
-                    // another instance.
-                    // TODO: Make this capable of distinguishing between mapgen and non bubble active maps.
-                    if( g && &reality_bubble() == &m ) {
+                    // Initial damage can run on the main map before insertion. Publishing
+                    // that vehicle to the collision cache would make it merge with itself.
+                    if( g && &reality_bubble() == &m &&
+                        m.get_cache_ref( pos_abs().z() ).vehicle_list.count( this ) ) {
                         handler_ptr = std::make_unique<DefaultRemovePartHandler>();
                     } else {
                         handler_ptr = std::make_unique<MapgenRemovePartHandler>( m );
@@ -1917,8 +1929,11 @@ bool vehicle::merge_rackable_vehicle( map *here, vehicle *carry_veh,
         // the mount point on the old vehicle (carry_veh) that will be destroyed
         point_rel_ms old_mount;
     };
-    remove_fake_parts( *here, /* cleanup = */ false );
-    invalidate_towing( *here, true );
+    const bool live = g && get_creature_tracker().continuous_projection();
+    if( !live ) {
+        remove_fake_parts( *here, /* cleanup = */ false );
+        invalidate_towing( *here, true );
+    }
     // By structs, we mean all the parts of the carry vehicle that are at the structure location
     // of the vehicle (i.e. frames)
     std::vector<int> carry_veh_structs = carry_veh->all_parts_at_location( part_location_structure );
@@ -1958,7 +1973,15 @@ bool vehicle::merge_rackable_vehicle( map *here, vehicle *carry_veh,
             point_rel_ms carry_mount;
             for( const point &offset : four_cardinal_directions ) {
                 carry_mount = parts[ rack_part ].mount + offset;
-                tripoint_abs_ms possible_pos = mount_to_tripoint_abs( carry_mount );
+                const tripoint_abs_ms possible_pos = live ?
+                        here->get_abs( realtime::vehicle_work_site( *here, *this, carry_mount ) ) :
+                        mount_to_tripoint_abs( carry_mount );
+                if( live && std::any_of( carry_data.begin(), carry_data.end(), [&]( const mapping &m ) {
+                    return m.carry_mount == carry_mount;
+                } ) ) {
+                    ++j;
+                    continue;
+                }
                 if( possible_pos == carry_pos ) {
                     break;
                 }
@@ -1992,6 +2015,20 @@ bool vehicle::merge_rackable_vehicle( map *here, vehicle *carry_veh,
     // Now that we have mapped all the parts of the carry vehicle to the vehicle with the rack
     // we can go ahead and merge
     if( found_all_parts ) {
+        if( live ) {
+            // A shared map tile is not proof that the aligned load fits. Check
+            // every destination before mutating either vehicle or its tow links.
+            for( const mapping &entry : carry_data ) {
+                const auto site = realtime::vehicle_work_site( *here, *this, entry.carry_mount );
+                const auto space = realtime::inspect_installation_space( *here, *this,
+                                   entry.carry_mount, site, carry_veh );
+                if( space.blocked || space.occupied ) {
+                    return false;
+                }
+            }
+            remove_fake_parts( *here, false );
+            invalidate_towing( *here, true );
+        }
         decltype( loot_zones ) new_zones;
         for( const mapping &carry_map : carry_data ) {
             for( const int &carry_part : carry_map.carry_parts_here ) {
@@ -2003,6 +2040,14 @@ bool vehicle::merge_rackable_vehicle( map *here, vehicle *carry_veh,
                     relative_dir,
                     carry_veh->name
                 } );
+                if( live ) {
+                    auto &saved = carried_part.carried_stack.top();
+                    saved.realtime_vehicle_id = carry_veh->realtime_entity_id;
+                    saved.realtime_last_part = carry_veh->realtime_last_part;
+                    saved.realtime_part_id = carried_part.realtime_part_id;
+                    // Part IDs are scoped to the chassis, including nested racks.
+                    carried_part.realtime_part_id = 0;
+                }
                 carried_part.enabled = false;
                 carried_part.set_flag( vp_flag::carried_flag );
                 //give each carried part a tracked_flag so that we can re-enable overmap tracking on unloading if necessary
@@ -2407,8 +2452,10 @@ void vehicle::part_removal_cleanup( map &here )
 }
 
 bool vehicle::remove_carried_vehicle( map &here, const std::vector<int> &carried_parts,
-                                      const std::vector<int> &racks )
+                                      const std::vector<int> &racks, bool check_space )
 {
+    const bool live = g && get_creature_tracker().continuous_projection();
+    int pivot_index = -1;
     if( carried_parts.empty() || racks.empty() ) {
         return false;
     }
@@ -2418,6 +2465,7 @@ bool vehicle::remove_carried_vehicle( map &here, const std::vector<int> &carried
         const auto &carried_stack = parts[carried_part].carried_stack;
         // pivot is the stack that has zeroed mount point, only it has valid axis set
         if( !carried_stack.empty() && carried_stack.top().mount == tripoint_rel_ms::zero ) {
+            pivot_index = carried_part;
             carried_pivot = carried_stack.top();
             pivot_pos = bub_part_pos( here, carried_part );
             break;
@@ -2438,6 +2486,18 @@ bool vehicle::remove_carried_vehicle( map &here, const std::vector<int> &carried
             new_dir = 180_degrees;
         }
     }
+    std::optional<realtime::vehicle_pose> detached;
+    if( live ) {
+        const auto center = realtime::mount_position( *this, pivot_index );
+        const auto tile = here.get_abs( pivot_pos );
+        const bool aligned = std::floor( center.x ) == tile.x() && std::floor( center.y ) == tile.y();
+        detached = realtime::vehicle_pose{ aligned ? center.x : tile.x() + 0.5,
+                                           aligned ? center.y : tile.y() + 0.5, to_degrees( new_dir ), 0 };
+        // Manual unloading can be cancelled. Damage-driven separation must still run.
+        if( check_space && !realtime::unrack_space_clear( here, *this, *detached, pivot_pos, carried_parts ) ) {
+            return false;
+        }
+    }
     vehicle *new_vehicle = here.add_vehicle( vehicle_prototype_none, pivot_pos, new_dir );
     if( new_vehicle == nullptr ) {
         add_msg_debug( debugmode::DF_VEHICLE, "Unable to unload bike rack, host face %d, new_dir %d!",
@@ -2446,6 +2506,11 @@ bool vehicle::remove_carried_vehicle( map &here, const std::vector<int> &carried
     }
 
     std::vector<point_rel_ms> new_mounts;
+    if( live ) {
+        new_vehicle->realtime_pose = detached;
+        new_vehicle->realtime_entity_id = carried_pivot->realtime_vehicle_id;
+        new_vehicle->realtime_last_part = carried_pivot->realtime_last_part;
+    }
     new_vehicle->name = carried_pivot->veh_name;
     new_vehicle->owner = owner;
     new_vehicle->old_owner = old_owner;
@@ -2492,6 +2557,9 @@ bool vehicle::remove_carried_vehicle( map &here, const std::vector<int> &carried
                 part.remove_flag( vp_flag::carried_flag );
                 part.remove_flag( vp_flag::tracked_flag );
             } else {
+                if( live ) {
+                    part.realtime_part_id = part.carried_stack.top().realtime_part_id;
+                }
                 part.carried_stack.pop();
                 if( part.carried_stack.empty() ) {
                     part.remove_flag( vp_flag::carried_flag );
@@ -2700,6 +2768,7 @@ bool vehicle::split_vehicles( map &here,
         }
 
         std::vector<Character *> passengers;
+        bool transfer_tow = false;
         for( size_t new_part = 0; new_part < split_parts.size(); new_part++ ) {
             const int mov_part = split_parts[ new_part ];
             vehicle_part &vp_mov = part( mov_part );
@@ -2720,16 +2789,7 @@ bool vehicle::split_vehicles( map &here,
                     passengers.push_back( passenger );
                 }
             }
-            // if this part is a towing part, transfer the tow_data to the new vehicle.
-            if( vpi_mov.has_flag( "TOW_CABLE" ) ) {
-                if( is_towed() ) {
-                    tow_data.get_towed_by()->tow_data.set_towing( tow_data.get_towed_by(), new_vehicle );
-                    tow_data.clear_towing();
-                } else if( is_towing() ) {
-                    tow_data.get_towed()->tow_data.set_towing( new_vehicle, tow_data.get_towed() );
-                    tow_data.clear_towing();
-                }
-            }
+            transfer_tow = transfer_tow || vpi_mov.has_flag( "TOW_CABLE" );
             // transfer the vehicle_part to the new vehicle
             new_vehicle->parts.emplace_back( vp_mov );
             new_vehicle->parts.back().mount = new_mount;
@@ -2789,6 +2849,20 @@ bool vehicle::split_vehicles( map &here,
         } else {
             // include refresh
             new_vehicle->shift_parts( here, - mnt_offset );
+        }
+
+        // set_towing reads mount bounds and both cable indices. Neither is
+        // valid on the split chassis until its parts have been refreshed.
+        if( transfer_tow ) {
+            if( is_towed() ) {
+                new_vehicle->tow_data.set_towing( tow_data.get_towed_by(), new_vehicle );
+            } else if( is_towing() ) {
+                new_vehicle->tow_data.set_towing( new_vehicle, tow_data.get_towed() );
+            } else {
+                new_vehicle->tow_data.pending_tower_id = tow_data.pending_tower_id;
+                new_vehicle->tow_data.other_towing_point = tow_data.other_towing_point;
+            }
+            tow_data.clear_towing();
         }
 
         // update the precalc points
@@ -3647,6 +3721,11 @@ void vehicle::precalc_mounts( int idir, const units::angle &dir,
         idir = 0;
     }
     tileray tdir( dir );
+    const bool continuous_mounts = idir == 0 && realtime_pose && g &&
+                                   get_creature_tracker().continuous_projection() &&
+                                   realtime::supports_continuous_ground_motion( *this ) &&
+                                   std::abs( std::remainder( to_degrees( dir ) - realtime_pose->heading,
+                                                           360.0 ) ) <= 0.5;
     std::unordered_map<point_rel_ms, tripoint_rel_ms> mount_to_precalc;
     for( vehicle_part &p : parts ) {
         if( p.removed ) {
@@ -3654,7 +3733,13 @@ void vehicle::precalc_mounts( int idir, const units::angle &dir,
         }
         auto q = mount_to_precalc.find( p.mount );
         if( q == mount_to_precalc.end() ) {
-            coord_translate( tdir, pivot, p.mount, p.precalc[idir] );
+            if( continuous_mounts ) {
+                const int z = p.precalc[idir].z();
+                p.precalc[idir] = realtime::project_ground_mount( *realtime_pose, p.mount - pivot );
+                p.precalc[idir].z() = z;
+            } else {
+                coord_translate( tdir, pivot, p.mount, p.precalc[idir] );
+            }
             mount_to_precalc.insert( { p.mount, p.precalc[idir]} );
         } else {
             p.precalc[idir] = q->second;
@@ -3675,12 +3760,19 @@ std::vector<int> vehicle::boarded_parts() const
     return res;
 }
 
-std::vector<rider_data> vehicle::get_riders() const
+std::vector<rider_data> vehicle::get_riders( bool by_passenger_id ) const
 {
     std::vector<rider_data> res;
     creature_tracker &creatures = get_creature_tracker();
     for( const vpart_reference &vp : get_avail_parts( VPFLAG_BOARDABLE ) ) {
-        Creature *rider = creatures.creature_at( vp.pos_abs() );
+        Creature *rider;
+        if( !by_passenger_id ) {
+            rider = creatures.creature_at( vp.pos_abs() );
+        } else if( vp.part().has_flag( vp_flag::passenger_flag ) ) {
+            rider = get_passenger( vp.part_index() );
+        } else {
+            rider = get_monster( get_map(), vp.part_index() );
+        }
         if( rider ) {
             rider_data r;
             r.prt = vp.part_index();
@@ -3709,6 +3801,9 @@ Character *vehicle::get_passenger( int you ) const
 {
     you = part_with_feature( you, VPFLAG_BOARDABLE, false );
     if( you >= 0 && parts[you].has_flag( vp_flag::passenger_flag ) ) {
+        if( Character *guest = realtime::remote_passenger( parts[you].passenger_id ) ) {
+            return guest;
+        }
         return g->critter_by_id<Character>( parts[you].passenger_id );
     }
     return nullptr;
@@ -3734,7 +3829,19 @@ monster *vehicle::get_monster( const map &here, int p ) const
 {
     p = part_with_feature( p, VPFLAG_BOARDABLE, false );
     if( p >= 0 ) {
-        return get_creature_tracker().creature_at<monster>( bub_part_pos( here, p ), true );
+        creature_tracker &tracker = get_creature_tracker();
+        if( tracker.continuous_projection() && parts[p].info().has_flag( "ANIMAL_CTRL" ) ) {
+            // A second occupant in this projection cell is not the draft animal.
+            std::vector<Creature *> occupants;
+            tracker.projected_occupants( abs_part_pos( p ), occupants );
+            for( Creature *occupant : occupants ) {
+                monster *animal = occupant->as_monster();
+                if( animal && animal->has_effect( effect_harnessed ) ) {
+                    return animal;
+                }
+            }
+        }
+        return tracker.creature_at<monster>( bub_part_pos( here, p ), true );
     }
     return nullptr;
 }
@@ -3895,7 +4002,7 @@ int64_t vehicle::fuel_left( map &here, const itype_id &ftype,
             // FIXME: Should return fl, not arbitrarily assume player
             driver = &get_player_character();
         }
-        const optional_vpart_position vp = here.veh_at( driver->pos_bub() );
+        const optional_vpart_position vp = here.veh_at( driver->pos_bub( here ) );
 
         //if the engine in the tile is a muscle engine, and someone is ready to control this vehicle
         // TODO: Allow NPCs to power those
@@ -5225,7 +5332,35 @@ units::energy vehicle::drain_energy( const itype_id &ftype, units::energy wanted
 
 void vehicle::consume_fuel( map &here, int load, bool idling )
 {
-    double st = strain( here );
+    const double st = strain( here );
+    consume_engine_energy( st, load, idling );
+    if( !idling ) {
+        apply_driver_effort( here, load, st, false );
+    }
+}
+
+void vehicle::consume_realtime_drive( map &here, int milliseconds )
+{
+    if( milliseconds <= 0 || !engine_on ) {
+        return;
+    }
+    if( realtime_drive_ms == 0 ) {
+        fuel_used_last_turn.clear();
+    }
+    const double st = strain( here );
+    // One second at full throttle is 1000 load units. Bill before the
+    // vehicle can be switched off, unloaded, or lose its engine on impact.
+    consume_engine_energy( st, milliseconds * ( 1.0 + alternator_load / 1000.0 ), false );
+    realtime_drive_ms = std::min( 1000, realtime_drive_ms + milliseconds );
+    realtime_driver_effort_ms += milliseconds;
+    if( realtime_driver_effort_ms >= 1000 ) {
+        realtime_driver_effort_ms %= 1000;
+        apply_driver_effort( here, 1000, st, true );
+    }
+}
+
+void vehicle::consume_engine_energy( double st, double load, bool idling )
+{
     for( const auto &fuel_pr : fuel_usage() ) {
         const itype_id &ft = fuel_pr.first;
         if( idling && ft == fuel_type_battery ) {
@@ -5245,11 +5380,14 @@ void vehicle::consume_fuel( map &here, int load, bool idling )
             fuel_remainder[ ft ] = -to_consume;
         }
     }
-    // Only process muscle power and training things when moving.
-    if( idling ) {
+}
+
+void vehicle::apply_driver_effort( map &here, int load, double st, bool require_driver )
+{
+    Character *driver = get_driver( here );
+    if( require_driver && !driver ) {
         return;
     }
-    Character *driver = get_driver( here );
 
     // Only process muscle power and training things when someone is actually driving.
     // Note that the vehicle can be moving even if nobody is driving it.
@@ -5601,14 +5739,54 @@ void vehicle::update_alternator_load( map &here )
     alternator_load = std::abs( 1000 * alternators_power / engine_vpower );
 }
 
-void vehicle::power_parts( map &here )
+void vehicle::power_parts( map &here, std::optional<time_duration> realtime_elapsed )
 {
     update_alternator_load( here );
     // Things that drain energy: engines and accessories.
     units::power engine_epower = total_engine_epower();
-    units::power epower = engine_epower + total_accessory_epower() + total_alternator_epower( here );
-
-    int delta_energy_bat = power_to_energy_bat( epower, 1_turns );
+    // Ignition and alternator output follow the same action second as engine fuel.
+    // Continuous loads share the calendar with weather generation in update_time().
+    const time_duration accessory_time = std::max( 0_turns, realtime_elapsed.value_or( 1_turns ) );
+    const units::power drive_power = engine_epower + total_alternator_epower( here );
+    units::energy net = drive_power * 1_turns;
+    int delta_energy_bat;
+    if( realtime_elapsed ) {
+        // The last environment sample can predate a start or extend past
+        // completion. Bill only its overlap with each cleaner's own cycle.
+        units::power continuous = 0_W;
+        for( int index : accessories ) {
+            vehicle_part &vp = parts[index];
+            if( !vp.enabled ) {
+                continue;
+            }
+            if( !vp.is_cleaner_on() ) {
+                continuous += vp.info().epower;
+                continue;
+            }
+            const auto load = get_items( vp );
+            if( vp.removed || !vp.is_available() || load.empty() ) {
+                vp.enabled = false;
+                continue;
+            }
+            const time_duration age = load.begin()->age();
+            const time_duration end = std::clamp( age, 0_turns, vehicle_part::cleaning_cycle );
+            const time_duration start = std::clamp( age - accessory_time, 0_turns, end );
+            net += vp.info().epower * ( end - start );
+        }
+        net += continuous * accessory_time;
+        // Battery APIs transfer whole kJ. Draw the first charge before a load
+        // can run, then spend its remaining mJ across successive calendar slices.
+        // Integer floor division keeps the credit nonnegative even for a drain.
+        constexpr int charge_mj = 1000000;
+        const std::int64_t balance = units::to_millijoule( net ) + realtime_power_credit_mj;
+        const int remainder = static_cast<int>( balance % charge_mj );
+        realtime_power_credit_mj = remainder < 0 ? remainder + charge_mj : remainder;
+        delta_energy_bat = static_cast<int>( balance / charge_mj ) - ( remainder < 0 ? 1 : 0 );
+    } else {
+        const units::power accessories_power = total_accessory_epower();
+        net += accessories_power * accessory_time;
+        delta_energy_bat = power_to_energy_bat( drive_power + accessories_power, 1_turns );
+    }
     Character &player_character = get_player_character();
 
     if( !reactors.empty() ) {
@@ -5624,6 +5802,9 @@ void vehicle::power_parts( map &here )
             bool reactor_working = false;
             bool reactor_online = false;
             for( const int p : reactors ) {
+                if( storage_deficit_bat == 0 ) {
+                    break;
+                }
                 vehicle_part &vp = parts[p];
                 // Check whether the reactor is on. If not, move on.
                 if( !vp.enabled ) {
@@ -5632,12 +5813,16 @@ void vehicle::power_parts( map &here )
                 // Keep track whether or not the vehicle has any reactors activated
                 reactor_online = true;
                 // the amount of energy the reactor generates each turn
-                const int gen_energy_bat = power_to_energy_bat( part_epower( vp ), 1_turns );
+                const int gen_energy_bat = power_to_energy_bat( part_epower( vp ), accessory_time );
                 if( vp.is_unavailable() ) {
                     continue;
                 } else if( vp.info().has_flag( STATIC( std::string( "PERPETUAL" ) ) ) ) {
                     reactor_working = true;
-                    delta_energy_bat += std::min( storage_deficit_bat, gen_energy_bat );
+                    const int supplied = std::min( storage_deficit_bat, gen_energy_bat );
+                    delta_energy_bat += supplied;
+                    if( realtime_elapsed ) {
+                        storage_deficit_bat -= supplied;
+                    }
                 } else if( vp.ammo_remaining( ) > 0 ) {
                     // Efficiency: one unit of fuel is this many units of battery
                     // Note: One battery is 1 kJ
@@ -5653,6 +5838,9 @@ void vehicle::power_parts( map &here )
                     vp.ammo_consume( fuel_consumed, &here, bub_part_pos( here, vp ) );
                     reactor_working = true;
                     delta_energy_bat += reactors_output_bat;
+                    if( realtime_elapsed ) {
+                        storage_deficit_bat -= reactors_output_bat;
+                    }
                 }
             }
 
@@ -5672,9 +5860,22 @@ void vehicle::power_parts( map &here )
     if( delta_energy_bat > 0 ) {
         // store epower surplus in battery
         charge_battery( here, delta_energy_bat );
-    } else if( epower < 0_W ) {
+    } else if( net < 0_J ) {
         // draw epower deficit from battery
         battery_deficit = discharge_battery( here, std::abs( delta_energy_bat ) );
+    }
+
+    if( realtime_elapsed && realtime_power_credit_mj > 0 ) {
+        if( battery_deficit != 0 ) {
+            // A failed withdrawal cannot leave a partially paid charge behind.
+            realtime_power_credit_mj = 0;
+        } else if( net > 0_J ) {
+            // A full or disconnected bank cannot store fractional generation.
+            const auto [remaining, capacity] = connected_battery_power_level( here );
+            if( remaining >= capacity ) {
+                realtime_power_credit_mj = 0;
+            }
+        }
     }
 
     if( battery_deficit != 0 ) {
@@ -5984,16 +6185,9 @@ int vehicle::charge_battery( map &here, int amount, bool apply_loss )
     return amount; // non zero if batteries couldn't absorb the entire amount
 }
 
-int vehicle::discharge_battery( map &here, int amount, bool apply_loss )
+static int discharge_network( const std::map<vpart_reference, float> &batteries, int amount,
+                              bool apply_loss, bool require_full )
 {
-    if( amount < 0 ) {
-        debugmsg( "called vehicle::discharge_battery(%d), potential bug", amount );
-        return amount;
-    }
-    if( amount == 0 ) {
-        return 0;
-    }
-    const std::map<vpart_reference, float> batteries = search_connected_batteries( here );
     if( batteries.empty() ) {
         return amount;
     }
@@ -6006,9 +6200,15 @@ int vehicle::discharge_battery( map &here, int amount, bool apply_loss )
         total_capacity += vp.ammo_capacity( ammo_battery );
     }
 
+    if( require_full && ( amount > total_charge || !std::isfinite( loss ) || loss < 0 || loss >= 1 ) ) {
+        return amount;
+    }
     int64_t discharged = amount;
     int64_t lost_amount = roll_remainder( amount * loss );
-    int64_t lossy_amount = amount + lost_amount;
+    int64_t lossy_amount = static_cast<int64_t>( amount ) + lost_amount;
+    if( require_full && lossy_amount > total_charge ) {
+        return amount;
+    }
     if( lossy_amount > total_charge ) { // not enough available, recalculate loss
         lossy_amount = total_charge; // cap at the maximum possible discharge
         lost_amount = roll_remainder( lossy_amount * loss );
@@ -6028,6 +6228,122 @@ int vehicle::discharge_battery( map &here, int amount, bool apply_loss )
     return amount; // non zero if batteries couldn't provide the entire amount
 }
 
+int vehicle::discharge_battery( map &here, int amount, bool apply_loss )
+{
+    if( amount < 0 ) {
+        debugmsg( "called vehicle::discharge_battery(%d), potential bug", amount );
+        return amount;
+    }
+    if( amount == 0 ) {
+        return 0;
+    }
+    return discharge_network( search_connected_batteries( here ), amount, apply_loss, false );
+}
+
+static bool pay_for_water_purification( map &here, vehicle &car, int charges )
+{
+    const int64_t cost = static_cast<int64_t>( charges ) * itype_water_purifier->charges_to_use();
+    if( cost == 0 ) {
+        return true;
+    }
+    if( cost < 0 || cost > std::numeric_limits<int>::max() ) {
+        return false;
+    }
+    auto batteries = car.search_connected_batteries( here );
+    for( auto it = batteries.begin(); it != batteries.end(); ) {
+        const auto &part = it->first.part();
+        if( part.removed || !part.is_available() || part.ammo_capacity( ammo_battery ) <= 0 ) {
+            it = batteries.erase( it );
+        } else {
+            ++it;
+        }
+    }
+    // Use the same cable-loss roll as a normal discharge. If the whole batch
+    // cannot be powered, leave every connected battery at its original level.
+    return discharge_network( batteries, static_cast<int>( cost ), true, true ) == 0;
+}
+
+bool veh_utils::water_tank_available( const vehicle_part &tank, bool for_rain )
+{
+    if( tank.removed || tank.is_fake || !tank.is_available() || !tank.is_tank() ) {
+        return false;
+    }
+    if( tank.get_base().empty() ) {
+        return for_rain;
+    }
+    return tank.get_base().num_item_stacks() == 1 && tank.contains_liquid() &&
+           tank.ammo_remaining() > 0 && ( tank.ammo_current() == itype_water ||
+                   ( for_rain && tank.ammo_current() == itype_water_clean ) );
+}
+
+veh_utils::water_result veh_utils::process_tank_water( map &here, vehicle &car, int station,
+        int index, int rain )
+{
+    if( !get_creature_tracker().continuous_projection() || rain < 0 ||
+        station < 0 || station >= car.part_count() || index < 0 || index >= car.part_count() ) {
+        return water_result::unavailable;
+    }
+    const auto &device = car.part( station );
+    auto &tank = car.part( index );
+    if( device.removed || device.is_fake || !device.is_available() ||
+        !water_tank_available( tank, rain > 0 ) ||
+        ( rain > 0 && ( !device.info().has_flag( "FUNNEL" ) || device.mount != tank.mount ) ) ) {
+        return water_result::unavailable;
+    }
+    const int stored = tank.ammo_remaining();
+    const int capacity = std::min( tank.item_capacity( itype_water ),
+                                   tank.item_capacity( itype_water_clean ) );
+    if( stored > capacity || ( rain > 0 && stored == capacity ) ) {
+        return water_result::unavailable;
+    }
+    const int added = std::min( rain, capacity - stored );
+    const int total = stored + added;
+    const auto purifier = vpart_position( car, station ).part_with_tool( here, itype_water_purifier );
+    if( !rain && ( !purifier || purifier->part_index() != static_cast<size_t>( station ) ||
+                   car.is_locked ) ) {
+        return water_result::unavailable;
+    }
+
+    // Check custom tank restrictions before charging any connected batteries.
+    item empty_tank = tank.get_base();
+    empty_tank.clear_items();
+    const auto accepts = [&]( const itype_id &water ) {
+        return ( tank.info().fuel_type.is_null() || tank.info().fuel_type == water ) &&
+               empty_tank.can_contain( item( water, calendar::turn, total ) ).success();
+    };
+    const bool can_purify = purifier && purifier->part().is_available() && accepts( itype_water_clean );
+    if( !rain && !can_purify ) {
+        return water_result::unavailable;
+    }
+    // A dirty tank needs its previous contents treated too. Clean water that
+    // was already in the tank has already been paid for.
+    const int untreated = tank.ammo_current() == itype_water_clean ? added : total;
+    const bool purified = can_purify && pay_for_water_purification( here, car, untreated );
+    if( !purified && !rain ) {
+        return water_result::insufficient_power;
+    }
+    if( !purified && !accepts( itype_water ) ) {
+        return water_result::unavailable;
+    }
+    const auto &type = purified ? itype_water_clean : itype_water;
+    if( stored == 0 ) {
+        tank.ammo_set( type, total );
+    } else {
+        auto base = car.part_base( index );
+        item &water = base->only_item();
+        if( water.typeId() != type ) {
+            water.convert( type );
+        }
+        if( purified ) {
+            water.poison = 0;
+        }
+        water.charges = total;
+        base.on_contents_changed();
+    }
+    car.invalidate_mass();
+    return purified ? water_result::purified : water_result::collected;
+}
+
 void vehicle::do_engine_damage( map &here, vehicle_part &vp, int strain )
 {
     strain = std::min( 25, strain );
@@ -6045,26 +6361,38 @@ void vehicle::do_engine_damage( map &here, vehicle_part &vp, int strain )
 
 void vehicle::idle( map &here, bool on_map )
 {
+    idle( here, on_map, false );
+}
+
+void vehicle::idle( map &here, bool on_map, bool realtime_second, time_duration accessory_time )
+{
+    const int powered_ms = realtime_second ? std::exchange( realtime_drive_ms, 0 ) : 0;
+    if( realtime_second && powered_ms == 0 ) {
+        fuel_used_last_turn.clear();
+    }
     avg_velocity = ( velocity + avg_velocity ) / 2;
 
-    power_parts( here );
+    power_parts( here, realtime_second ? std::make_optional( accessory_time ) : std::nullopt );
     Character &player_character = get_player_character();
     if( engine_on && total_power( here ) > 0_W ) {
         // Consume fuel at here only if the vehicle is not thrusting.
         // See the condition under which vehicle::thrust() is called in vehicle::gain_moves().
-        if( !( ( player_in_control( here, player_character ) || is_following || is_patrolling ) &&
-               cruise_velocity != 0 ) ) {
+        const bool grid_thrust = !realtime_second && cruise_velocity != 0 &&
+                                 ( player_in_control( here, player_character ) || is_following || is_patrolling );
+        if( powered_ms < 1000 && !grid_thrust ) {
             int idle_rate = alternator_load;
             if( idle_rate < 10 ) {
                 idle_rate = 10;    // minimum idle is 1% of full throttle
             }
             if( has_engine_type_not( fuel_type_muscle, true ) ) {
-                consume_fuel( here, idle_rate, true );
+                consume_engine_energy( strain( here ), idle_rate * ( 1.0 - powered_ms / 1000.0 ), true );
             }
 
             if( on_map ) {
-                noise_and_smoke( here, idle_rate, 1_turns );
+                noise_and_smoke( here, idle_rate + powered_ms * ( 1000 - idle_rate ) / 1000, 1_turns );
             }
+        } else if( powered_ms == 1000 && on_map ) {
+            noise_and_smoke( here, 1000, 1_turns );
         }
     } else {
         if( engine_on &&
@@ -6148,20 +6476,29 @@ void vehicle::idle( map &here, bool on_map )
     }
 }
 
-void vehicle::on_move( map &here )
+void vehicle::on_move( map &here, const std::vector<implement_step> *path )
 {
-    tiny_bitset part_flags = has_parts( { "TRANSFORM_TERRAIN", "SCOOP", "PLANTER", "REAPER" }, true );
-    if( part_flags.test( 0 ) ) {
-        transform_terrain( here );
-    }
-    if( part_flags.test( 1 ) ) {
-        operate_scoop( here );
-    }
-    if( part_flags.test( 2 ) ) {
-        operate_planter( here );
-    }
-    if( part_flags.test( 3 ) ) {
-        operate_reaper( here );
+    const auto operate = [&]( const implement_step *entered ) {
+        tiny_bitset part_flags = has_parts( { "TRANSFORM_TERRAIN", "SCOOP", "PLANTER", "REAPER" }, true );
+        if( part_flags.test( 0 ) ) {
+            transform_terrain( here, entered );
+        }
+        if( part_flags.test( 1 ) ) {
+            operate_scoop( here, entered );
+        }
+        if( part_flags.test( 2 ) ) {
+            operate_planter( here, entered );
+        }
+        if( part_flags.test( 3 ) ) {
+            operate_reaper( here, entered );
+        }
+    };
+    if( path ) {
+        for( const implement_step &step : *path ) {
+            operate( &step );
+        }
+    } else {
+        operate( nullptr );
     }
 
     Character &pc = get_player_character();
@@ -6310,9 +6647,20 @@ std::optional<vehicle_stack::iterator> vehicle::add_item( map &here, vehicle_par
     item itm_copy = itm;
 
     if( itm_copy.is_bucket_nonempty() ) {
-        // this is a vehicle, so there is only one pocket.
-        // so if it will spill, spill all of it
-        itm_copy.spill_contents( bub_part_pos( here, vp ) );
+        if( get_creature_tracker().continuous_projection() ) {
+            // Spilling from an open pocket must leave its sealed siblings intact.
+            bool spilled = false;
+            for( item_pocket *pocket : itm_copy.get_all_standard_pockets() ) {
+                if( !pocket->empty() && pocket->will_spill() && !pocket->get_pocket_data()->_no_unload ) {
+                    spilled |= pocket->spill_contents( &here, bub_part_pos( here, vp ) );
+                }
+            }
+            if( spilled ) {
+                itm_copy.on_contents_changed();
+            }
+        } else {
+            itm_copy.spill_contents( bub_part_pos( here, vp ) );
+        }
     }
 
     const vehicle_stack::iterator new_pos = vp.items.insert( itm_copy );
@@ -7252,11 +7600,14 @@ void vehicle::set_tow_directions()
 
 bool towing_data::set_towing( vehicle *tower_veh, vehicle *towed_veh )
 {
-    if( !towed_veh || !tower_veh ) {
+    if( !towed_veh || !tower_veh || tower_veh == towed_veh ||
+        tower_veh->get_tow_part() < 0 || towed_veh->get_tow_part() < 0 ) {
         return false;
     }
-    towed_veh->tow_data.towed_by = tower_veh;
-    tower_veh->tow_data.towing = towed_veh;
+    towed_veh->tow_data.pending_tower_id = 0;
+    towed_veh->tow_data.other_towing_point = tripoint_bub_ms::zero;
+    towed_veh->tow_data.towed_by = tower_veh->get_safe_reference();
+    tower_veh->tow_data.towing = towed_veh->get_safe_reference();
     tower_veh->set_tow_directions();
     towed_veh->set_tow_directions();
     return true;
@@ -7580,6 +7931,14 @@ bool vpart_position::is_inside() const
 
 void vehicle::unboard_all( map &here ) const
 {
+    if( get_creature_tracker().continuous_projection() ) {
+        for( const vpart_reference &seat : get_any_parts( VPFLAG_BOARDABLE ) ) {
+            if( seat.part().has_flag( vp_flag::passenger_flag ) ) {
+                here.unboard_vehicle( seat, seat.get_passenger(), true );
+            }
+        }
+        return;
+    }
     std::vector<int> bp = boarded_parts();
     for( const int &i : bp ) {
         here.unboard_vehicle( bub_part_pos( here, i ) );
@@ -8130,10 +8489,22 @@ item vehicle::get_folded_item( map &here ) const
     return folded;
 }
 
-bool vehicle::restore_folded_parts( const item &it )
+bool vehicle::restore_folded_parts( const item &it, bool require_all )
 {
-    const JsonValue jv_parts = json_loader::from_string( it.get_var( "folded_parts" ) );
-    deserialize_parts( static_cast<JsonArray>( jv_parts ) );
+    try {
+        const JsonValue jv_parts = json_loader::from_string( it.get_var( "folded_parts" ) );
+        deserialize_parts( static_cast<JsonArray>( jv_parts ), require_all );
+    } catch( const JsonError &err ) {
+        if( !require_all ) {
+            throw;
+        }
+        DebugLog( D_WARNING, D_MAIN ) << "Could not unfold vehicle: " << err.what();
+        parts.clear();
+        return false;
+    }
+    if( require_all && parts.empty() ) {
+        return false;
+    }
 
     // item should have snapshot of average part damage in item var. take difference of current
     // item's damage and snapshotted damage, then randomly apply to parts in chunks to roughly match.
@@ -8395,6 +8766,7 @@ void vehicle::update_time( map &here, const time_point &update_to )
     const item water( itype_water );
     const item water_clean( itype_water_clean );
 
+    const bool live_water = g && get_creature_tracker().continuous_projection();
     for( int idx : funnels ) {
         const vehicle_part &pt = parts[idx];
 
@@ -8406,6 +8778,7 @@ void vehicle::update_time( map &here, const time_point &update_to )
         // we need an empty tank (or one already containing water) below the funnel
         auto tank = std::find_if( parts.begin(), parts.end(), [&]( const vehicle_part & e ) {
             return pt.mount == e.mount && e.is_tank() &&
+                   ( !live_water || veh_utils::water_tank_available( e, true ) ) &&
                    ( e.can_reload( water ) || e.can_reload( water_clean ) );
         } );
 
@@ -8415,6 +8788,12 @@ void vehicle::update_time( map &here, const time_point &update_to )
 
         const double area_in_mm2 = std::pow( pt.info().bonus, 2 ) * M_PI;
         const int qty = roll_remainder( funnel_charges_per_turn( area_in_mm2, accum_weather.rain_amount ) );
+        if( live_water ) {
+            if( qty > 0 ) {
+                veh_utils::process_tank_water( here, *this, idx, index_of_part( &*tank ), qty );
+            }
+            continue;
+        }
         int c_qty = qty + ( tank->can_reload( water_clean ) ?  tank->ammo_remaining( ) : 0 );
         int cost_to_purify = c_qty * itype_water_purifier->charges_to_use();
 
@@ -8663,7 +9042,7 @@ std::vector<std::reference_wrapper<const vehicle_part>> vehicle::real_parts() co
 std::set<int> vehicle::advance_precalc_mounts( const point_sm_ms &new_pos,
         map *here, const tripoint_bub_ms &src,
         const tripoint_rel_ms &dp, int ramp_offset, const bool adjust_pos,
-        std::set<int> parts_to_move )
+        std::set<int> parts_to_move, bool continuous )
 {
     std::set<int> smzs;
     // when a vehicle part enters the low end of a down ramp, or the high end of an up ramp,
@@ -8694,6 +9073,9 @@ std::set<int> vehicle::advance_precalc_mounts( const point_sm_ms &new_pos,
     for( vehicle_part &prt : parts ) {
         index += 1;
         if( prt.is_real_or_active_fake() ) {
+            if( continuous ) {
+                smzs.insert( prt.precalc[0].z() - dp.z() );
+            }
             here->clear_vehicle_point_from_cache( this, src + prt.precalc[0] );
         }
         // no parts means this is a normal horizontal or vertical move
@@ -8705,12 +9087,14 @@ std::set<int> vehicle::advance_precalc_mounts( const point_sm_ms &new_pos,
         } else if( !adjust_pos &&  parts_to_move.find( index ) != parts_to_move.end() ) {
             prt.precalc[0].z() += dp.z();
         }
-        if( here->has_flag( ter_furn_flag::TFLAG_RAMP_UP, src + dp + prt.precalc[0] ) ) {
-            prt.precalc[0].z() += 1;
-        } else if( here->has_flag( ter_furn_flag::TFLAG_RAMP_DOWN, src + dp + prt.precalc[0] ) ) {
-            prt.precalc[0].z() -= 1;
+        if( !continuous ) {
+            if( here->has_flag( ter_furn_flag::TFLAG_RAMP_UP, src + dp + prt.precalc[0] ) ) {
+                prt.precalc[0].z() += 1;
+            } else if( here->has_flag( ter_furn_flag::TFLAG_RAMP_DOWN, src + dp + prt.precalc[0] ) ) {
+                prt.precalc[0].z() -= 1;
+            }
+            prt.precalc[0].z() -= ramp_offset;
         }
-        prt.precalc[0].z() -= ramp_offset;
         prt.precalc[1].z() = prt.precalc[0].z();
         smzs.insert( prt.precalc[0].z() );
     }

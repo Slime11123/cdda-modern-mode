@@ -224,48 +224,93 @@ block_light_levels scene_sky_light( const fp3d_snapshot::scene_snapshot &scene,
            propagate_sky_light( scene_topology( scene, receiver_air ), exposed );
 }
 
-std::optional<scene_light_levels> shutter_surface_lights( const fp3d_snapshot::scene_snapshot &scene,
-        const scene_light_levels &lights, const tripoint_abs_ms &viewer )
+void shutter_light_cache::rebuild( const fp3d_snapshot::scene_snapshot &scene )
 {
-    const auto is_shutter = []( const fp3d_snapshot::cell &tile ) {
-        return fp3d_scene::closed_glass_shutter( tile.terrain );
+    receivers_.clear();
+    rebuilt_ = true;
+    const auto is_curtain = []( const fp3d_snapshot::cell &tile ) {
+        return tile.kind == fp3d_snapshot::terrain_kind::window &&
+               tile.pane == fp3d_snapshot::window_pane::covered;
+    };
+    const auto is_shutter = [&]( const fp3d_snapshot::cell &tile ) {
+        return is_curtain( tile ) || fp3d_scene::closed_glass_shutter( tile.terrain );
     };
     const auto first = std::find_if( scene.cells.begin(), scene.cells.end(), is_shutter );
     if( first == scene.cells.end() ) {
-        return std::nullopt;
+        return;
     }
     fp3d_cell_index cells;
     cells.rebuild( scene.cells );
-    std::optional<scene_light_levels> surfaces;
     for( auto it = first; it != scene.cells.end(); ++it ) {
         if( !is_shutter( *it ) ) {
             continue;
         }
-        const auto links = fp3d_scene::glass_barrier_links( *it, [&]( const tripoint_abs_ms &pos ) {
+        const auto lookup = [&]( const tripoint_abs_ms &pos ) {
             return cells.get( pos );
-        } );
-        const auto offset = viewer - it->position;
-        const bool north_south = links[0] || links[2];
-        const bool east_west = links[1] || links[3];
-        const bool sample_x = north_south && ( !east_west || std::abs( offset.x() ) > std::abs( offset.y() ) );
-        const auto air = it->position + ( sample_x ?
-                         ( offset.x() < 0 ? tripoint_rel_ms::west : tripoint_rel_ms::east ) :
-                         ( offset.y() < 0 ? tripoint_rel_ms::north : tripoint_rel_ms::south ) );
-        const int block = light_level_at( lights.block, air );
-        const int sky = light_level_at( lights.sky, air );
-        if( block || sky ) {
-            if( !surfaces ) {
-                surfaces.emplace( lights );
-            }
-            if( block ) {
-                surfaces->block.try_emplace( it->position, block );
-            }
-            if( sky ) {
-                surfaces->sky.try_emplace( it->position, sky );
-            }
+        };
+        // The curtain is a single two-sided quad. Its fixed mesh normal
+        // cannot distinguish the room side from the sunlit exterior.
+        if( is_curtain( *it ) ) {
+            const bool turned = fp3d_scene::opening_turn( *it, lookup );
+            receivers_.push_back( { it->position, turned, !turned } );
+        } else {
+            const auto links = fp3d_scene::glass_barrier_links( *it, lookup );
+            receivers_.push_back( { it->position, links[0] || links[2], links[1] || links[3] } );
         }
     }
-    return surfaces;
+}
+
+bool shutter_light_cache::update( const scene_light_levels &lights, const tripoint_abs_ms &viewer,
+                                  bool lights_changed )
+{
+    bool changed = false;
+    if( rebuilt_ || lights_changed ) {
+        changed = levels_.has_value();
+        levels_.reset();
+        rebuilt_ = false;
+    }
+    for( const auto &surface : receivers_ ) {
+        const auto offset = viewer - surface.position;
+        const bool sample_x = surface.along_x && ( !surface.along_y ||
+                              std::abs( offset.x() ) > std::abs( offset.y() ) );
+        const auto air = surface.position + ( sample_x ?
+                         ( offset.x() < 0 ? tripoint_rel_ms::west : tripoint_rel_ms::east ) :
+                         ( offset.y() < 0 ? tripoint_rel_ms::north : tripoint_rel_ms::south ) );
+        // Change just the affected bytes when crossing the plane. Travelling
+        // along a wall normally leaves the entire GPU volume reusable.
+        const auto apply = [&]( block_light_levels scene_light_levels::*channel ) {
+            const auto &original = lights.*channel;
+            if( original.count( surface.position ) ) {
+                return;
+            }
+            const int value = light_level_at( original, air );
+            if( value == ( levels_ ? light_level_at( ( *levels_ ).*channel, surface.position ) : 0 ) ) {
+                return;
+            }
+            if( !levels_ ) {
+                levels_.emplace( lights );
+            }
+            auto &target = ( *levels_ ).*channel;
+            if( value ) {
+                target.insert_or_assign( surface.position, static_cast<std::uint8_t>( value ) );
+            } else {
+                target.erase( surface.position );
+            }
+            changed = true;
+        };
+        apply( &scene_light_levels::block );
+        apply( &scene_light_levels::sky );
+    }
+    return changed;
+}
+
+std::optional<scene_light_levels> shutter_surface_lights( const fp3d_snapshot::scene_snapshot &scene,
+        const scene_light_levels &lights, const tripoint_abs_ms &viewer )
+{
+    shutter_light_cache cache;
+    cache.rebuild( scene );
+    cache.update( lights, viewer, false );
+    return cache.levels();
 }
 
 scene_light_levels propagate_scene_lights( const fp3d_snapshot::scene_snapshot &scene,
@@ -292,20 +337,53 @@ scene_light_levels propagate_scene_lights( const fp3d_snapshot::scene_snapshot &
 }
 
 const scene_light_levels &scene_light_cache::update( const fp3d_snapshot::scene_snapshot &scene,
-        float full_level_emission, const block_light_topology &receiver_air,
-        const std::vector<block_light_source> &exposed )
+        float full_level_emission, block_light_topology receiver_air,
+        std::vector<block_light_source> exposed )
 {
     const auto sources = scene_block_sources( scene, full_level_emission );
     last_update_ = {};
     if( sources.empty() && exposed.empty() ) {
+        const bool block = !lights_.block.empty();
+        const bool sky = !lights_.sky.empty();
         *this = scene_light_cache{};
+        last_update_.block_changed = block;
+        last_update_.sky_changed = sky;
         return lights_;
     }
-    auto next = scene_topology( scene, receiver_air );
+    // A new realtime tick may publish only actor movement. Geometry identity
+    // covers owned cells, but air, emitters and sky can change independently.
+    const bool reuse_grid = ready_ && scene.geometry_generation &&
+                            geometry_generation_ == scene.geometry_generation && receiver_air_ == receiver_air;
+    // Both seed maps depend on which cells can receive light. A different
+    // air sample or a new door invalidates them even if all emitters match.
+    const bool reuse_block = reuse_grid && block_inputs_ == sources;
+    const bool reuse_sky = reuse_grid && sky_inputs_ == exposed;
+    last_update_.topology_reused = reuse_grid;
+    last_update_.block_inputs_reused = reuse_block;
+    last_update_.sky_inputs_reused = reuse_sky;
+    if( reuse_block && reuse_sky ) {
+        last_update_.rebuilt = false;
+        return lights_;
+    }
+    block_light_topology replacement;
+    if( !reuse_grid ) {
+        replacement = scene_topology( scene, receiver_air );
+    }
+    const auto &next = reuse_grid ? topology_ : replacement;
+    geometry_generation_ = scene.geometry_generation;
+    if( geometry_generation_ ) {
+        if( !reuse_grid ) {
+            receiver_air_ = std::move( receiver_air );
+        }
+        if( !reuse_block ) {
+            block_inputs_ = sources;
+        }
+        if( !reuse_sky ) {
+            sky_inputs_ = std::move( exposed );
+        }
+    }
+    const auto &sky_seeds = geometry_generation_ ? sky_inputs_ : exposed;
     block_light_levels block_sources, sky_sources, outside;
-    block_sources.reserve( sources.size() );
-    sky_sources.reserve( exposed.size() );
-    outside.reserve( exposed.size() );
     const auto add_seed = []( block_light_levels &seeds, const block_light_source &source ) {
         const auto level = static_cast<std::uint8_t>( std::clamp( source.level, 0, max_block_light ) );
         if( level ) {
@@ -313,17 +391,24 @@ const scene_light_levels &scene_light_cache::update( const fp3d_snapshot::scene_
             entry = std::max( entry, level );
         }
     };
-    for( const auto &source : sources ) {
-        if( next.count( source.position ) ) {
-            add_seed( block_sources, source );
+    if( !reuse_block ) {
+        block_sources.reserve( sources.size() );
+        for( const auto &source : sources ) {
+            if( next.count( source.position ) ) {
+                add_seed( block_sources, source );
+            }
         }
     }
-    for( const auto &source : exposed ) {
-        const auto cell = next.find( source.position );
-        if( cell != next.end() && cell->second.open_faces ) {
-            add_seed( sky_sources, source );
+    if( !reuse_sky ) {
+        sky_sources.reserve( sky_seeds.size() );
+        outside.reserve( sky_seeds.size() );
+        for( const auto &source : sky_seeds ) {
+            const auto cell = next.find( source.position );
+            if( cell != next.end() && cell->second.open_faces ) {
+                add_seed( sky_sources, source );
+            }
+            outside.try_emplace( source.position, source.level );
         }
-        outside.try_emplace( source.position, source.level );
     }
 
     std::unordered_set<tripoint_abs_ms> changed;
@@ -349,16 +434,22 @@ const scene_light_levels &scene_light_cache::update( const fp3d_snapshot::scene_
         return true;
     };
     const auto same_cell = []( const block_light_cell &a, const block_light_cell &b ) {
-        return a.open_faces == b.open_faces && a.attenuation == b.attenuation &&
-               a.glass_above == b.glass_above && a.glass_floor == b.glass_floor;
+        return a == b;
     };
     const auto same_level = []( std::uint8_t a, std::uint8_t b ) {
         return a == b;
     };
-    bool incremental = ready_ && compare( topology_, next, same_cell ) &&
-                       compare( block_sources_, block_sources, same_level ) &&
-                       compare( sky_sources_, sky_sources, same_level ) &&
-                       compare( exposed_, outside, same_level );
+    // Only topology changes couple the two propagation channels. A moving
+    // torch cannot alter incoming sky, even if a full block solve is needed.
+    bool incremental = reuse_grid || ( ready_ && compare( topology_, next, same_cell ) );
+    const bool same_topology = incremental && changed.empty();
+    const bool solve_block = !reuse_block && ( !same_topology || block_sources_ != block_sources );
+    const bool solve_sky = !reuse_sky && ( !same_topology || sky_sources_ != sky_sources ||
+                                         exposed_ != outside );
+    incremental = incremental &&
+                       ( !solve_block || compare( block_sources_, block_sources, same_level ) ) &&
+                       ( !solve_sky || ( compare( sky_sources_, sky_sources, same_level ) &&
+                                         compare( exposed_, outside, same_level ) ) );
     last_update_.changed_inputs = changed.size();
     if( incremental && changed.empty() ) {
         last_update_.rebuilt = false;
@@ -412,8 +503,8 @@ const scene_light_levels &scene_light_cache::update( const fp3d_snapshot::scene_
             int sky = 0;
             const auto cell = next.find( pos );
             if( cell != next.end() ) {
-                block = light_level_at( block_sources, pos );
-                sky = light_level_at( sky_sources, pos );
+                if( solve_block ) { block = light_level_at( block_sources, pos ); }
+                if( solve_sky ) { sky = light_level_at( sky_sources, pos ); }
                 for( const auto &direction : steps ) {
                     if( !cell->second.passes( direction.from ) ) {
                         continue;
@@ -423,17 +514,23 @@ const scene_light_levels &scene_light_cache::update( const fp3d_snapshot::scene_
                     if( source == next.end() || !source->second.passes( direction.to ) ) {
                         continue;
                     }
-                    block = std::max( block, transmit( light_level_at( lights_.block, from ),
-                                      direction.to, source->second, cell->second, false ) );
-                    sky = std::max( sky, transmit( light_level_at( lights_.sky, from ),
-                                    direction.to, source->second, cell->second, true ) );
+                    if( solve_block ) {
+                        block = std::max( block, transmit( light_level_at( lights_.block, from ),
+                                          direction.to, source->second, cell->second, false ) );
+                    }
+                    if( solve_sky ) {
+                        sky = std::max( sky, transmit( light_level_at( lights_.sky, from ),
+                                        direction.to, source->second, cell->second, true ) );
+                    }
                 }
             }
-            const auto fallback = outside.find( pos );
-            const bool wrote_block = write( lights_.block, pos, block, block > 0 );
-            const bool wrote_sky = write( lights_.sky, pos,
+            const auto fallback = solve_sky ? outside.find( pos ) : outside.end();
+            const bool wrote_block = solve_block && write( lights_.block, pos, block, block > 0 );
+            const bool wrote_sky = solve_sky && write( lights_.sky, pos,
                                           sky > 0 || fallback == outside.end() ? sky : fallback->second,
                                           sky > 0 || fallback != outside.end() );
+            last_update_.block_changed |= wrote_block;
+            last_update_.sky_changed |= wrote_sky;
             if( wrote_block || wrote_sky ) {
                 neighbors( pos );
             }
@@ -441,17 +538,29 @@ const scene_light_levels &scene_light_cache::update( const fp3d_snapshot::scene_
     }
 
     if( !incremental ) {
-        lights_.block = sources.empty() ? block_light_levels{} : propagate_block_light( next, sources );
-        lights_.sky = exposed.empty() ? block_light_levels{} : propagate_sky_light( next, exposed );
-        for( const auto &[pos, level] : outside ) {
-            lights_.sky.try_emplace( pos, level );
+        if( solve_block ) {
+            lights_.block = sources.empty() ? block_light_levels{} : propagate_block_light( next, sources );
+            last_update_.block_changed = true;
+        }
+        if( solve_sky ) {
+            lights_.sky = sky_seeds.empty() ? block_light_levels{} : propagate_sky_light( next, sky_seeds );
+            for( const auto &[pos, level] : outside ) {
+                lights_.sky.try_emplace( pos, level );
+            }
+            last_update_.sky_changed = true;
         }
     }
     last_update_.rebuilt = !incremental;
-    topology_ = std::move( next );
-    block_sources_ = std::move( block_sources );
-    sky_sources_ = std::move( sky_sources );
-    exposed_ = std::move( outside );
+    if( !same_topology ) {
+        topology_ = std::move( replacement );
+    }
+    if( solve_block ) {
+        block_sources_ = std::move( block_sources );
+    }
+    if( solve_sky ) {
+        sky_sources_ = std::move( sky_sources );
+        exposed_ = std::move( outside );
+    }
     ready_ = true;
     return lights_;
 }

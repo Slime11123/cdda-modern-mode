@@ -1,3 +1,4 @@
+#include "fp3d_menu.h"
 #include "safemode_ui.h"
 
 #include <algorithm>
@@ -276,7 +277,12 @@ void safemode::show( const std::string &custom_name_in, bool is_safemode_in )
 
         ui_manager::redraw();
 
-        const std::string action = ctxt.handle_input();
+        const std::string action = fp3d_menu::read( ctxt, {
+            { tab == GLOBAL_TAB ? _( "Global" ) : _( "Character" ), w, [&]( int y ) {
+                if( y + start_pos < static_cast<int>( current_tab.size() ) ) {
+                    line = y + start_pos;
+                }
+            }, {} } } );
         const int recmax = static_cast<int>( current_tab.size() );
         const int scroll_rate = recmax > 20 ? 10 : 3;
 
@@ -599,7 +605,12 @@ void safemode::test_pattern( const int tab_in, const int row_in )
 
         const int recmax = static_cast<int>( creature_list.size() );
         const int scroll_rate = recmax > 20 ? 10 : 3;
-        const std::string action = ctxt.handle_input();
+        const std::string action = fp3d_menu::read( ctxt, {
+            { {}, w_test_rule_content, [&]( int y ) {
+                if( y + start_pos < static_cast<int>( creature_list.size() ) ) {
+                    line = y + start_pos;
+                }
+            }, {} } } );
         if( navigate_ui_list( action, line, scroll_rate, recmax, true ) ) {
         } else if( action == "QUIT" ) {
             break;

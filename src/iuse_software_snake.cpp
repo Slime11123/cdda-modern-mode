@@ -1,5 +1,7 @@
 #include "iuse_software_snake.h"
 
+#include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <map>
 #include <string>
@@ -10,6 +12,7 @@
 #include "color.h"
 #include "cursesdef.h"
 #include "input_context.h"
+#include "realtime_modal_input.h"
 #include "output.h"
 #include "point.h"
 #include "rng.h"
@@ -213,7 +216,18 @@ int snake_game::start_game()
 
         ui_manager::redraw();
 
-        const std::string action = ctxt.handle_input( iGameSpeed );
+        std::string action;
+        if( realtime::live_menu_active() ) {
+            // A world update can wake input early. Only move on a key or a full interval.
+            using clock = std::chrono::steady_clock;
+            const auto deadline = clock::now() + std::chrono::milliseconds( std::max( 1, iGameSpeed ) );
+            do {
+                const auto left = std::chrono::ceil<std::chrono::milliseconds>( deadline - clock::now() );
+                action = ctxt.handle_input( std::max( 1, static_cast<int>( left.count() ) ) );
+            } while( action == "TIMEOUT" && clock::now() < deadline );
+        } else {
+            action = ctxt.handle_input( iGameSpeed );
+        }
 
         if( action == "UP" ) {
             if( iDirY != 1 ) {

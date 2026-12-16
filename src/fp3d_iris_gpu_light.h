@@ -70,6 +70,48 @@ inline std::optional<light_volume_snapshot> capture_light_volume(
 struct light_job {
     Uint32 first, count, mode, tint;
 };
+// The shader reads only first + thread.x, mode and tint. Contiguous
+// ranges with the same receiver rules can share one 64-thread group
+// regardless of material. Leave holes and overlapping writes untouched.
+inline bool compact_light_jobs( std::vector<light_job> &jobs, Uint32 output_count )
+{
+    if( jobs.empty() || jobs.size() > output_count ) {
+        return false;
+    }
+    const auto by_index = []( const light_job &a, const light_job &b ) {
+        return a.first < b.first;
+    };
+    if( !std::is_sorted( jobs.begin(), jobs.end(), by_index ) ) {
+        std::sort( jobs.begin(), jobs.end(), by_index );
+    }
+    size_t used = 0;
+    for( auto job : jobs ) {
+        if( !job.count || job.count > 64 || job.first >= output_count ||
+            job.count > output_count - job.first ) {
+            return false;
+        }
+        if( used ) {
+            auto &last = jobs[used - 1];
+            const Uint32 end = last.first + last.count;
+            if( job.first < end ) {
+                // The ordered CPU path can handle overlapping writes.
+                return false;
+            }
+            if( end == job.first && last.mode == job.mode && last.tint == job.tint ) {
+                const auto fill = std::min( 64u - last.count, job.count );
+                last.count += fill;
+                job.first += fill;
+                job.count -= fill;
+            }
+        }
+        if( job.count ) {
+            jobs[used++] = job;
+        }
+    }
+    jobs.resize( used );
+    return used <= 65535;
+}
+
 struct light_compute_uniforms {
     std::array<std::int32_t, 4> origin_delta;
     std::array<Uint32, 4> extent;
@@ -91,22 +133,10 @@ class resident_light_compute
         bool stage( SDL_GPUDevice *device, const light_volume_snapshot &volume,
                     std::vector<light_job> jobs, Uint32 output_count,
                     const light_compute_uniforms &uniforms ) {
-            if( disabled_ || !volume.words || volume.words->empty() || jobs.empty() ||
-                jobs.size() > 65535 || !output_count || output_count > 32 * 1024 * 1024 / sizeof( Uint64 ) ) {
+            if( disabled_ || !volume.words || volume.words->empty() ||
+                output_count > 32 * 1024 * 1024 / sizeof( Uint64 ) ||
+                !compact_light_jobs( jobs, output_count ) ) {
                 return false;
-            }
-            // Explicitly reject overlaps: CPU's ordered writes are the fallback
-            // when two material batches refer to the same instance indices.
-            std::sort( jobs.begin(), jobs.end(), []( const light_job &a, const light_job &b ) {
-                return a.first < b.first;
-            } );
-            Uint32 prior_end = 0;
-            for( const auto &job : jobs ) {
-                if( !job.count || job.count > 64 || job.first < prior_end ||
-                    job.first >= output_count || job.count > output_count - job.first ) {
-                    return false;
-                }
-                prior_end = job.first + job.count;
             }
             device_ = device;
             if( !pipeline_ ) {
@@ -158,6 +188,15 @@ class resident_light_compute
         }
         bool record_uploads( SDL_GPUCopyPass *copy ) {
             return volume_buffer_.record_delta( copy ) && jobs_buffer_.record_delta( copy );
+        }
+        Uint32 group_count() const {
+            return static_cast<Uint32>( jobs_.size() );
+        }
+        Uint32 upload_bytes() const {
+            return volume_buffer_.delta_bytes() + jobs_buffer_.delta_bytes();
+        }
+        Uint32 upload_copies() const {
+            return volume_buffer_.delta_copy_count() + jobs_buffer_.delta_copy_count();
         }
         bool can_reuse_output( bool instances_changed ) const {
             return output_valid_ && !instances_changed &&

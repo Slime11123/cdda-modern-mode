@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "cata_catch.h"
+#include "cata_tiles.h"
 #include "cata_imgui.h"
 #include "cached_options.h"
 #include "cata_scope_helpers.h"
@@ -15,6 +16,21 @@
 #include "fp3d_simple_ui.h"
 #include "fp3d_abilities.h"
 #include "fp3d_modern_ui.h"
+#include "fp3d_inventory.h"
+#include "fp3d_reload_ring.h"
+#include "fp3d_reload_wheel.h"
+#include "fp3d_materials.h"
+#include "json_loader.h"
+#include "path_info.h"
+#include "fp3d_peer_inventory.h"
+#include "fp3d_realtime_sct.h"
+#include "fp3d_hit_marker.h"
+#include "fp3d_realtime_2d_pose.h"
+#include "fp3d_realtime_scene_motion.h"
+#include "fp3d_status_icons.h"
+#include "activity_actor_definitions.h"
+#include "player_activity.h"
+
 #include "bionics.h"
 #include "character_martial_arts.h"
 #include "fp3d_snapshot.h"
@@ -36,6 +52,509 @@
 #include "map_helpers.h"
 #include "player_helpers.h"
 #include "ui_iteminfo.h"
+
+TEST_CASE( "reticle_hit_flash_requires_confirmed_local_ranged_contact", "[fp3d_hit_marker]" )
+{
+    using namespace fp3d_hit_marker;
+    restore_on_out_of_scope restore( last_hit );
+    last_hit.reset();
+    confirm( false, 2, 100 );
+    confirm( true, 0, 110 );
+    CHECK( opacity( 110 ) == 0.f );
+    confirm( true, 1, 120 );
+    CHECK( opacity( 120 ) == 1.f );
+    CHECK( opacity( 250 ) > 0.f );
+    CHECK( opacity( 250 ) < 1.f );
+    CHECK( opacity( 120 + duration_ms ) == 0.f );
+    CHECK( opacity( 119 ) == 0.f );
+}
+
+TEST_CASE( "realtime_3d_visible_motion_survives_tile_crossing_and_resets", "[fp3d][scene_motion]" )
+{
+    fp3d_realtime::scene_motion history;
+    fp3d_snapshot::scene_snapshot scene;
+    auto &zombie = scene.sprites.emplace_back();
+    zombie.position = tripoint_abs_ms( 8, 10, 0 );
+    zombie.creature_entity_id = 8;
+    zombie.realtime_offset = std::array<float, 2>{ .4f, 0.f };
+    history.capture( scene, 2 );
+    zombie.position = tripoint_abs_ms( 9, 10, 0 );
+    zombie.realtime_offset = std::array<float, 2>{ -.4f, 0.f };
+    history.capture( scene, 3 );
+    REQUIRE( history.apply( scene, 3, .5 ) );
+    CHECK( zombie.position == tripoint_abs_ms( 9, 10, 0 ) );
+    CHECK( zombie.realtime_offset->at( 0 ) == Approx( -.5f ) );
+    CHECK_FALSE( history.apply( scene, 3, .5 ) );
+    // Another publication on the same tick still starts at tick 2.
+    zombie.realtime_offset = std::array<float, 2>{ -.4f, 0.f };
+    history.capture( scene, 3 );
+    CHECK( history.apply( scene, 3, .25 ) );
+    CHECK( zombie.realtime_offset->at( 0 ) == Approx( -.55f ) );
+    CHECK( history.apply( scene, 4, .1 ) );
+    CHECK( zombie.realtime_offset->at( 0 ) == Approx( -.4f ) );
+    zombie.realtime_offset = std::array<float, 2>{ -.2f, 0.f };
+    history.capture( scene, 5 );
+    CHECK_FALSE( history.apply( scene, 5, .5 ) );
+    zombie.creature_entity_id = 9;
+    zombie.realtime_offset = std::array<float, 2>{ 0.f, 0.f };
+    history.capture( scene, 6 );
+    CHECK_FALSE( history.apply( scene, 6, .5 ) );
+    zombie.position = tripoint_abs_ms( 9, 10, 1 );
+    history.capture( scene, 7 );
+    CHECK_FALSE( history.apply( scene, 7, .5 ) );
+    zombie.position = tripoint_abs_ms( 16, 10, 1 );
+    history.capture( scene, 8 );
+    CHECK_FALSE( history.apply( scene, 8, .5 ) );
+    scene.sprites.clear();
+    history.capture( scene, 9 );
+    CHECK_FALSE( history.apply( scene, 9, .5 ) );
+}
+
+TEST_CASE( "realtime_3d_car_passenger_and_light_share_a_transform", "[fp3d][scene_motion]" )
+{
+    fp3d_realtime::scene_motion history;
+    fp3d_snapshot::scene_snapshot scene;
+    auto &car = scene.vehicles.emplace_back();
+    car.origin = tripoint_abs_ms( 50, 12, 0 );
+    car.realtime_entity_id = 71;
+    car.continuous = true;
+    scene.rider_vehicle_id = 71;
+    scene.rider.emplace().continuous = true;
+    auto &passenger = scene.sprites.emplace_back();
+    passenger.creature_entity_id = 5;
+    passenger.passenger_vehicle_id = 71;
+    auto &lamp = scene.lights.emplace_back();
+    lamp.vehicle_id = 71;
+    const auto place = [&]( int x, float angle, float dx, float dy ) {
+        car.origin = tripoint_abs_ms( x, 12, 0 );
+        car.angle_degrees = angle;
+        car.root_offset = {};
+        scene.origin = passenger.position = lamp.position = tripoint_abs_ms( x + 1, 12, 0 );
+        scene.player_offset = { dx, dy };
+        passenger.realtime_offset = lamp.realtime_offset = scene.player_offset;
+    };
+    place( 50, 0.f, 0.f, 0.f );
+    history.capture( scene, 5 );
+    place( 51, 30.f, std::sqrt( .75f ) - 1.f, .5f );
+    history.capture( scene, 6 );
+    REQUIRE( history.apply( scene, 6, .5 ) );
+    CHECK( car.root_offset[0] == Approx( -.5f ) );
+    CHECK( car.angle_degrees == Approx( 15.f ) );
+    CHECK( scene.rider->world_x == Approx( 50.5 + std::cos( 3.141592653589793 / 12 ) ) );
+    CHECK( scene.rider->world_y == Approx( 12.0 + std::sin( 3.141592653589793 / 12 ) ) );
+    CHECK( scene.player_offset == *passenger.realtime_offset );
+    CHECK( lamp.realtime_offset->at( 1 ) == Approx( scene.player_offset[1] ) );
+    REQUIRE( history.apply( scene, 6, 1.0 ) );
+    CHECK( car.root_offset[0] == 0.f );
+    CHECK( car.angle_degrees == 30.f );
+    place( 52, 40.f, 0.f, 0.f );
+    car.grade.lift = .3f;
+    history.capture( scene, 7 );
+    CHECK_FALSE( history.apply( scene, 7, .5 ) );
+}
+
+TEST_CASE( "realtime_2d_view_exit_releases_actor_and_vehicle_history",
+           "[fp3d_realtime_2d_pose][nogame]" )
+{
+    namespace pose = fp3d_realtime_2d_pose;
+    pose::prior.reserve( 4096 );
+    pose::latest.emplace( 77, pose::position{ 10, 10, 0 } );
+    pose::old_chassis.emplace( 44, pose::chassis_sample{ 44, 0, {} } );
+    pose::new_chassis = pose::old_chassis;
+    pose::old_riders.emplace( 77, 44 );
+    pose::new_riders = pose::old_riders;
+    pose::fraction = .25;
+    pose::moving = true;
+    pose::clear();
+    CHECK( pose::prior.bucket_count() == pose::samples{}.bucket_count() );
+    CHECK( pose::latest.empty() );
+    CHECK( pose::old_chassis.empty() );
+    CHECK( pose::new_chassis.empty() );
+    CHECK( pose::old_riders.empty() );
+    CHECK( pose::new_riders.empty() );
+    CHECK( pose::fraction == 1.0 );
+    CHECK_FALSE( pose::moving );
+}
+
+TEST_CASE( "realtime_2d_driving_keeps_camera_and_car_in_the_same_frame",
+           "[fp3d_realtime_2d_vehicle_pose]" )
+{
+    using namespace fp3d_realtime_2d_pose;
+    const chassis_sample prior_car{ 4, 0, { 100.0, 90.0, 359.0, 30.0 } };
+    const chassis_sample current_car{ 4, 0, { 101.0, 90.5, 1.0, 30.0 } };
+    const auto pose = blend_chassis( prior_car, current_car, .5 );
+    CHECK( pose.x == Approx( 100.5 ) );
+    CHECK( pose.y == Approx( 90.25 ) );
+    CHECK( pose.heading == Approx( 360.0 ) );
+    const position driver{ 103.0, 90.5, 0 };
+    const auto visual = reproject_rider( driver, current_car.pose, pose );
+    CHECK( std::hypot( visual.x - pose.x, visual.y - pose.y ) == Approx( 2.0 ) );
+    CHECK( visual.x - pose.x == Approx( 1.999695 ) );
+    CHECK( visual.y - pose.y == Approx( -.034905 ).margin( .00001 ) );
+    const chassis_sample aligned{ 8, 0, { 20.0, 10.0, 0.0, 30.0 } };
+    const chassis_sample turned{ 8, 0, { 21.0, 10.0, 30.0, 30.0 } };
+    const position walked{ 21.0 + std::cos( 3.141592653589793 / 6 ) * 1.4, 10.7, 0 };
+    const auto mid = blend_passenger( { 21.0, 10.0, 0 }, walked, aligned, turned, .5 );
+    CHECK( std::hypot( mid.x - 20.5, mid.y - 10.0 ) == Approx( 1.2 ) );
+    CHECK( mid.y == Approx( 10.0 + std::sin( 3.141592653589793 / 12 ) * 1.2 ) );
+    CHECK( blend_passenger( { 21.0, 10.0, 1 }, walked, aligned, turned, .5 ) == walked );
+    CHECK( blend_passenger( { 21.0, 10.0, 0 }, walked, aligned, current_car, .5 ) == walked );
+    CHECK_FALSE( continuous_chassis( prior_car, { 5, 0, current_car.pose } ) );
+    CHECK_FALSE( continuous_chassis( prior_car, { 4, 1, current_car.pose } ) );
+    CHECK( blend_chassis( prior_car, { 5, 0, current_car.pose }, .5 ).x == current_car.pose.x );
+}
+
+TEST_CASE( "realtime_pointer_preserves_subtile_coordinates_after_pan_and_zoom",
+           "[fp3d_realtime_2d_pose]" )
+{
+    const bool iso = GENERATE( false, true );
+    const int width = GENERATE( 16, 32, 64 );
+    const point size( width, width * 2 );
+    const point window( 831, 611 );
+    const point_bub_ms center( 65, 65 );
+    for( const point &pixel : { point( -5, 17 ), point( 421, 309 ), point( 762, 488 ) } ) {
+        const auto tile = cata_tiles::screen_to_player( pixel, size, window, center, iso );
+        const auto fraction = cata_tiles::screen_tile_fraction( pixel, size, window, tile - center, iso );
+        const auto shifted = pixel + ( iso ? point( width / 2, -width / 4 ) : point( width, 0 ) );
+        const auto next = cata_tiles::screen_to_player( shifted, size, window, center, iso );
+        CHECK( next == tile + point_rel_ms::east );
+        const auto other = cata_tiles::screen_tile_fraction( shifted, size, window, next - center, iso );
+        for( int axis : { 0, 1 } ) {
+            CHECK( fraction[axis] >= 0.0 );
+            CHECK( fraction[axis] <= 1.0 );
+            CHECK( fraction[axis] == Approx( other[axis] ) );
+        }
+    }
+}
+
+TEST_CASE( "realtime_2d_visual_motion_is_continuous_across_tiles", "[fp3d_realtime_2d_pose]" )
+{
+    using namespace fp3d_realtime_2d_pose;
+    const position before{ 79.95, -41.75, 0 };
+    const position after{ 80.15, -41.75, 0 };
+    REQUIRE( smooth_between( before, after ) );
+    CHECK( blend( before, after, 0.0 ) == before );
+    const auto midpoint = blend( before, after, .5 );
+    CHECK( midpoint.x == Approx( 80.05 ) );
+    CHECK( midpoint.y == before.y );
+    CHECK( midpoint.z == before.z );
+    const auto next = blend( before, after, 2.0 );
+    CHECK( next.x == Approx( after.x ) );
+    // Coordinate changes outside one ordinary simulation step must snap.
+    const position stairs{ 80.15, -41.75, 1 };
+    const position teleport{ 108.00, -41.75, 0 };
+    CHECK( blend( before, stairs, .25 ) == stairs );
+    CHECK( blend( before, teleport, .25 ) == teleport );
+    CHECK_FALSE( smooth_between( before, before ) );
+}
+
+TEST_CASE( "modern_status_icons_are_a_five_cell_nearest_neighbor_atlas", "[fp3d_status_icons]" )
+{
+    SDL_Surface_Ptr canvas( SDL_CreateSurface( 100, 100, SDL_PIXELFORMAT_RGBA32 ) );
+    REQUIRE( canvas );
+    SDL_Renderer_Ptr renderer( SDL_CreateSoftwareRenderer( canvas.get() ) );
+    REQUIRE( renderer );
+    SDL_Texture_Ptr atlas( fp3d_status_icons::load( renderer.get() ) );
+    REQUIRE( atlas );
+    float width = 0, height = 0;
+    REQUIRE( SDL_GetTextureSize( atlas.get(), &width, &height ) );
+    CHECK( width == 320.f );
+    CHECK( height == 64.f );
+    SDL_ScaleMode scale = SDL_SCALEMODE_LINEAR;
+    REQUIRE( SDL_GetTextureScaleMode( atlas.get(), &scale ) );
+    CHECK( scale == SDL_SCALEMODE_NEAREST );
+    for( int i = 0; i < fp3d_status_icons::count; ++i ) {
+        const SDL_Rect rect = fp3d_status_icons::source_rect( i );
+        CHECK( rect.x == 64 * i + 5 );
+        CHECK( rect.y == 5 );
+        CHECK( rect.w == 54 );
+        CHECK( rect.h == 54 );
+        const SDL_Rect icon = fp3d_status_icons::destination_rect( { 6, 68 + i * 24, 66, 24 } );
+        CHECK( icon.w == 22 );
+        CHECK( icon.h == 22 );
+        CHECK( icon.x + icon.w / 2 == 39 );
+        CHECK( icon.y + icon.h / 2 == 80 + i * 24 );
+    }
+    const SDL_Rect narrow = fp3d_status_icons::destination_rect( { 0, 0, 16, 24 } );
+    CHECK( narrow.w == 16 );
+    CHECK( narrow.y == 4 );
+}
+
+TEST_CASE( "realtime_combat_text_uses_native_steps_on_wall_time", "[fp3d_realtime_sct]" )
+{
+    using namespace std::chrono_literals;
+    fp3d_realtime_sct::clock clock;
+    scrollingcombattext text;
+    CHECK_FALSE( clock.advance( text, 10s ) );
+    text.vSCT.emplace_back( point( 40, 40 ), direction::NORTH, "damage", m_good );
+    REQUIRE( clock.reveal_new( text ) );
+    CHECK( text.vSCT.front().getStep() == 1 );
+    CHECK( text.vSCT.front().getPosY() != 0 );
+    CHECK_FALSE( clock.reveal_new( text ) );
+    CHECK_FALSE( clock.advance( text, 124ms ) );
+    CHECK( clock.advance( text, 1ms ) );
+    CHECK( text.vSCT.front().getStep() == 2 );
+    CHECK( clock.advance( text, 750ms ) );
+    CHECK( text.vSCT.front().getStep() == scrollingcombattext::iMaxSteps );
+    CHECK( clock.advance( text, 125ms ) );
+    CHECK( text.vSCT.empty() );
+    text.vSCT.emplace_back( point( 40, 40 ), direction::NORTH, "damage", m_bad );
+    REQUIRE( clock.reveal_new( text ) );
+    CHECK( clock.advance( text, 60s ) );
+    CHECK( text.vSCT.empty() );
+}
+
+TEST_CASE( "realtime_reload_ring_only_displays_an_active_reload", "[fp3d_reload_ring]" )
+{
+    using namespace fp3d_reload_ring;
+    CHECK_FALSE( fraction( false, 100, 50 ) );
+    CHECK_FALSE( fraction( true, 0, 10 ) );
+    CHECK_FALSE( fraction( true, 100, 0 ) );
+    CHECK( fraction( true, 100, 100 ) == std::optional<float>( 0.f ) );
+    CHECK( fraction( true, 100, 75 ) == std::optional<float>( .25f ) );
+    CHECK( fraction( true, 100, 25 ) == std::optional<float>( .75f ) );
+
+    SDL_Surface_Ptr canvas( SDL_CreateSurface( 100, 100, SDL_PIXELFORMAT_RGBA32 ) );
+    REQUIRE( canvas );
+    SDL_Renderer_Ptr canvas_renderer( SDL_CreateSoftwareRenderer( canvas.get() ) );
+    REQUIRE( canvas_renderer );
+    REQUIRE( SDL_SetRenderDrawColor( canvas_renderer.get(), 0, 0, 0, 255 ) );
+    REQUIRE( SDL_RenderClear( canvas_renderer.get() ) );
+    restore_on_out_of_scope restore( progress );
+    progress = fraction( true, 100, 75 );
+    draw( canvas_renderer.get(), { 0.f, 0.f, 100.f, 100.f }, 50.f, 50.f, 64.f );
+    REQUIRE( SDL_RenderPresent( canvas_renderer.get() ) );
+
+    Uint8 red, green, blue, alpha;
+    REQUIRE( SDL_ReadSurfacePixel( canvas.get(), 59, 41, &red, &green, &blue, &alpha ) );
+    CHECK( red > 200 );
+    REQUIRE( SDL_ReadSurfacePixel( canvas.get(), 41, 41, &red, &green, &blue, &alpha ) );
+    CHECK( red > 0 );
+    CHECK( red < 50 );
+    REQUIRE( SDL_ReadSurfacePixel( canvas.get(), 59, 59, &red, &green, &blue, &alpha ) );
+    CHECK( red < 50 );
+}
+
+TEST_CASE( "modern_reload_wheel_requires_a_current_carried_choice", "[fp3d_reload_wheel]" )
+{
+    clear_map();
+    clear_avatar();
+    avatar &you = get_avatar();
+    map &here = get_map();
+    REQUIRE( you.wear_item( item( itype_id( "backpack" ), calendar::turn ) ) );
+    CHECK( fp3d_reload_wheel::collect( you, here ).types.empty() );
+    you.set_wielded_item( item( itype_id( "glock_19" ) ) );
+    const auto magazine = []( const char *id ) {
+        item mag( itype_id( "glockmag" ), calendar::turn );
+        mag.ammo_set( itype_id( id ), 5 );
+        return mag;
+    };
+    here.add_item_or_charges( you.pos_bub( here ), magazine( "9mmP" ) );
+    REQUIRE( you.i_add( item( itype_id( "glockmag" ) ) ) );
+    REQUIRE( you.i_add( magazine( "9mm" ) ) );
+    REQUIRE( you.i_add( magazine( "9mm" ) ) );
+    auto special = you.i_add( magazine( "9mmfmj" ) );
+    REQUIRE( special );
+    const auto options = fp3d_reload_wheel::collect( you, here );
+    REQUIRE( options.types.size() == 2 );
+    const auto it = std::find( options.types.begin(), options.types.end(), itype_id( "9mmfmj" ) );
+    REQUIRE( it != options.types.end() );
+    const size_t index = it - options.types.begin();
+    CHECK( options.types[1 - index] == itype_id( "9mm" ) );
+    CHECK( options.labels[1 - index].find( "×10" ) != std::string::npos );
+    const auto sectors = fp3d_reload_wheel::entries( options.labels, options.types );
+    REQUIRE( sectors.size() == 2 );
+    CHECK( sectors[index].item_icon_id == "9mmfmj" );
+    CHECK( sectors[1 - index].item_icon_id == "9mm" );
+    CHECK( sectors[index].switch_target == index );
+    CHECK_FALSE( you.activity );
+    CHECK_FALSE( options.start( you, here, 2, false ) );
+    SECTION( "select the requested type in either clock mode" ) {
+        const bool realtime = GENERATE( false, true );
+        REQUIRE( options.start( you, here, index, realtime ) );
+        REQUIRE( you.activity.id() == activity_id( "ACT_RELOAD" ) );
+        CHECK( you.get_wielded_item()->ammo_remaining() == 0 );
+        process_activity( you );
+        CHECK( you.get_wielded_item()->ammo_current() == itype_id( "9mmfmj" ) );
+    }
+    SECTION( "tap needs no selection even with multiple carried types" ) {
+        REQUIRE( fp3d_reload_wheel::quick_reload( you, here, false ) );
+        CHECK( you.activity.id() == activity_id( "ACT_RELOAD" ) );
+        you.cancel_activity();
+    }
+    SECTION( "changing the wielded item invalidates the offer" ) {
+        you.set_wielded_item( item( itype_id( "rock" ) ) );
+        CHECK_FALSE( options.start( you, here, index, true ) );
+        CHECK_FALSE( you.activity );
+    }
+    SECTION( "never substitute a different type after inventory changes" ) {
+        special.remove_item();
+        CHECK_FALSE( options.start( you, here, index, true ) );
+        CHECK_FALSE( you.activity );
+    }
+    SECTION( "peer confirmation is tied to one request and cannot be replayed" ) {
+        fp3d_multiplayer::inventory_session server;
+        const auto response = server.handle( you, here, "reload:7" );
+        REQUIRE( response.find( "ammo:7:[" ) == 0 );
+        const auto rows = json_loader::from_string( response.substr( 7 ) ).get_array();
+        REQUIRE( rows.size() == options.types.size() );
+        for( size_t i = 0; i < rows.size(); ++i ) {
+            const auto row = rows.get_array( i );
+            CHECK( row.get_string( 0 ) == options.labels[i] );
+            CHECK( row.get_string( 1 ) == sectors[i].item_icon_id );
+        }
+        server.handle( you, here, "ammo:6:0" );
+        CHECK_FALSE( you.activity );
+        const auto pick = "ammo:7:" + std::to_string( index );
+        server.handle( you, here, pick );
+        REQUIRE( you.activity.id() == activity_id( "ACT_RELOAD" ) );
+        you.cancel_activity();
+        server.handle( you, here, pick );
+        CHECK_FALSE( you.activity );
+    }
+}
+
+// Needs the full graphics distribution. Render the actual wheel without a window.
+TEST_CASE( "reload_wheel_uses_the_current_item_tiles", "[.][reload_wheel_art]" )
+{
+    SDL_Surface_Ptr surface( SDL_CreateSurface( 960, 600, SDL_PIXELFORMAT_RGBA32 ) );
+    REQUIRE( surface );
+    SDL_Renderer_Ptr renderer( SDL_CreateSoftwareRenderer( surface.get() ) );
+    REQUIRE( renderer );
+    tileset_cache cache;
+    GeometryRenderer_Ptr geometry = std::make_unique<DefaultGeometryRenderer>();
+    restore_on_out_of_scope restore_tiles( tilecontext );
+    tilecontext = std::make_shared<cata_tiles>( renderer, geometry, cache );
+    restore_on_out_of_scope restore_names( TILESETS );
+    TILESETS.insert_or_assign( "UltimateCataclysm", PATH_INFO::gfxdir() / "UltimateCataclysm" );
+    const auto tiles = cache.load_tileset( "UltimateCataclysm", renderer, false, false, false, true );
+    REQUIRE( tiles );
+    fp3d_materials::set_tileset( tiles, renderer );
+    on_out_of_scope release( [] { fp3d_materials::release(); } );
+
+    ImGui::CreateContext();
+    on_out_of_scope destroy( [] { ImGui::DestroyContext(); } );
+    REQUIRE( ImGui_ImplSDLRenderer3_Init( renderer.get() ) );
+    on_out_of_scope shutdown( [] { ImGui_ImplSDLRenderer3_Shutdown(); } );
+    auto &io = ImGui::GetIO();
+    io.IniFilename = nullptr;
+    io.DisplaySize = ImVec2( 960, 600 );
+    ImFontConfig font;
+    font.SizePixels = 18;
+    REQUIRE( io.Fonts->AddFontDefault( &font ) );
+    const std::vector<itype_id> types{ itype_id( "9mm" ), itype_id( "9mmfmj" ), itype_id( "9mmP" ) };
+    std::vector<std::string> labels;
+    for( const auto &type : types ) {
+        labels.push_back( item::nname( type, 1 ) + " ×15" );
+    }
+    auto menu = fp3d_quick_menu::create_context( fp3d_reload_wheel::entries( labels, types ),
+                fp3d_reload_wheel::heading(), 100 );
+    const auto render = [&]() {
+        SDL_SetRenderDrawColor( renderer.get(), 40, 50, 60, 255 );
+        SDL_RenderClear( renderer.get() );
+        ImGui_ImplSDLRenderer3_NewFrame();
+        ImGui::NewFrame();
+        menu->draw();
+        ImGui::Render();
+        std::vector<ImTextureID> icons;
+        for( const ImDrawList *list : ImGui::GetDrawData()->CmdLists ) {
+            for( const ImDrawCmd &cmd : list->CmdBuffer ) {
+                if( cmd.ElemCount && cmd.GetTexID() != io.Fonts->TexID ) {
+                    icons.push_back( cmd.GetTexID() );
+                }
+            }
+        }
+        ImGui_ImplSDLRenderer3_RenderDrawData( ImGui::GetDrawData(), renderer.get() );
+        SDL_RenderPresent( renderer.get() );
+        return icons;
+    };
+    const auto icons = render();
+    REQUIRE( icons.size() == types.size() );
+    CHECK( icons[0] != icons[1] );
+    CHECK( render() == icons );
+    if( const char *file = std::getenv( "CDDA_RELOAD_WHEEL_QA_PNG" ) ) {
+        CHECK( IMG_SavePNG( surface.get(), file ) );
+    }
+    fp3d_materials::set_tileset( std::make_shared<tileset>(), renderer );
+    CHECK( render().empty() );
+}
+
+TEST_CASE( "modern_reload_wheel_shows_only_usable_loose_ammo", "[fp3d_reload_wheel]" )
+{
+    clear_map();
+    clear_avatar();
+    avatar &you = get_avatar();
+    map &here = get_map();
+    REQUIRE( you.wear_item( item( itype_id( "backpack" ), calendar::turn ) ) );
+    item held( itype_id( "glock_19" ) );
+    held.ammo_set( itype_id( "9mm" ), 1 );
+    you.set_wielded_item( held );
+    const auto standard = you.i_add( item( itype_id( "9mm" ), calendar::turn, 3 ) );
+    const auto variant = you.i_add( item( itype_id( "9mmfmj" ), calendar::turn, 4 ) );
+    REQUIRE( standard );
+    REQUIRE( variant );
+    REQUIRE( you.i_add( item( itype_id( "223" ), calendar::turn, 2 ) ) );
+    const auto options = fp3d_reload_wheel::collect( you, here );
+    // Native pockets accept different variants in the same ammo category.
+    REQUIRE( options.types.size() == 2 );
+    const bool alternate = GENERATE( false, true );
+    const itype_id chosen( alternate ? "9mmfmj" : "9mm" );
+    const auto it = std::find( options.types.begin(), options.types.end(), chosen );
+    REQUIRE( it != options.types.end() );
+    REQUIRE( options.start( you, here, it - options.types.begin(), true ) );
+    process_activity( you );
+    CHECK( you.get_wielded_item()->ammo_remaining() == ( alternate ? 5 : 4 ) );
+    CHECK_FALSE( static_cast<bool>( alternate ? variant : standard ) );
+    CHECK( ( alternate ? standard : variant )->charges == ( alternate ? 3 : 4 ) );
+}
+
+TEST_CASE( "inventory_use_offers_compatible_load_targets_in_both_modes", "[fp3d_inventory_use]" )
+{
+    clear_map();
+    clear_avatar();
+    avatar &you = get_avatar();
+    map &here = get_map();
+    REQUIRE( you.wear_item( item( itype_id( "backpack" ), calendar::turn ) ) );
+    item rounds( itype_id( "9mm" ), calendar::turn );
+    rounds.charges = 30;
+    const item_location ammo = you.i_add( rounds );
+    const item_location compatible = you.i_add( item( itype_id( "glockmag" ), calendar::turn ) );
+    const item_location incompatible = you.i_add( item( itype_id( "ak74mag" ), calendar::turn ) );
+    const item_location food = you.i_add( item( itype_id( "apple" ), calendar::turn ) );
+    REQUIRE( ammo );
+    REQUIRE( compatible );
+    REQUIRE( incompatible );
+    REQUIRE( food );
+    const auto targets = fp3d_inventory::realtime_reload_targets( ammo, you, here );
+    REQUIRE( targets.size() == 1 );
+    CHECK( targets.front() == compatible );
+    CHECK( fp3d_inventory::realtime_reload_targets( food, you, here ).empty() );
+    CHECK( fp3d_inventory::use_options( ammo, you, here ).empty() );
+    REQUIRE_FALSE( fp3d_inventory::use_options( food, you, here, true ).empty() );
+
+    fp3d_inventory::operation action;
+    action.kind = fp3d_inventory::operation_kind::use;
+    action.use_method = fp3d_inventory::reload_from_inventory;
+    action.items.emplace_back( ammo, 1 );
+    const bool realtime = GENERATE( false, true );
+    const auto use = [&] {
+        std::string error;
+        return realtime ? fp3d_inventory::start_realtime_inventory_reload( action, you, here ) :
+               fp3d_inventory::execute( action, you, here, &error );
+    };
+    action.destination = incompatible;
+    CHECK_FALSE( use() );
+    CHECK_FALSE( you.activity );
+    action.destination = compatible;
+    REQUIRE( use() );
+    CHECK( you.activity.id() == activity_id( "ACT_RELOAD" ) );
+    const auto *reload = dynamic_cast<const reload_activity_actor *>( you.activity.get_actor() );
+    REQUIRE( reload );
+    CHECK( reload->is_ammunition_reload() );
+    CHECK( compatible->ammo_remaining() == 0 );
+    CHECK( ammo->charges == 30 );
+    you.cancel_activity();
+}
 
 namespace
 {
@@ -219,6 +738,66 @@ TEST_CASE( "fp3d_ability_controls_use_character_state_and_reject_unavailable_req
     CHECK( you.martial_arts_data->selected_style() == karate );
     REQUIRE( fp3d_abilities::execute( you, true, close ) );
     CHECK( you.martial_arts_data->keep_hands_free );
+}
+
+TEST_CASE( "modern_2d_mouse_redraws_do_not_stain_the_retained_world", "[.][menu_hover_redraw]" )
+{
+    REQUIRE( SDL_InitSubSystem( SDL_INIT_VIDEO ) );
+    on_out_of_scope quit_video( []() { SDL_QuitSubSystem( SDL_INIT_VIDEO ); } );
+    SDL_SetHintWithPriority( SDL_HINT_GPU_DRIVER, "direct3d12", SDL_HINT_OVERRIDE );
+    SDL_Window_Ptr window( SDL_CreateWindow( "Menu hover redraw", 320, 240, SDL_WINDOW_HIDDEN ) );
+    REQUIRE( window );
+    SDL_Renderer_Ptr renderer( SDL_CreateRenderer( window.get(), "gpu" ) );
+    REQUIRE( renderer );
+    GeometryRenderer_Ptr geometry = std::make_unique<DefaultGeometryRenderer>();
+    auto client = std::make_unique<cataimgui::client>( renderer, window, geometry );
+    on_out_of_scope cleanup( [&]() {
+        ImGui_ImplSDLRenderer3_Shutdown();
+        client.reset();
+        ImGui::DestroyContext();
+    } );
+    REQUIRE( ImGui::GetIO().Fonts->AddFontDefault() );
+    fp3d_compositor::attach( renderer.get(), window.get() );
+    on_out_of_scope release( [] { fp3d_compositor::release(); } );
+    fp3d_compositor::set_input_context( "DEFAULTMODE" );
+    fp3d_compositor::apply_modes( false, true );
+    fp3d_compositor::set_input_context( "UILIST" );
+    REQUIRE_FALSE( fp3d_compositor::turn_based() );
+    auto menu = fp3d_simple_ui::create_panel( "Escape menu", []( cataimgui::window & ) {} );
+    CHECK( fp3d_compositor::needs_separate_ui_overlay() );
+    SDL_Texture_Ptr world( SDL_CreateTexture( renderer.get(), SDL_PIXELFORMAT_ARGB8888,
+                           SDL_TEXTUREACCESS_TARGET, 320, 240 ) );
+    REQUIRE( world );
+    REQUIRE( SDL_SetRenderTarget( renderer.get(), world.get() ) );
+    REQUIRE( SDL_SetRenderDrawColor( renderer.get(), 28, 48, 68, 255 ) );
+    REQUIRE( SDL_RenderClear( renderer.get() ) );
+    const auto red_at = [&]( int x ) {
+        const SDL_Rect area{ x, 50, 1, 1 };
+        const SDL_Surface_Ptr pixel( SDL_RenderReadPixels( renderer.get(), &area ) );
+        REQUIRE( pixel );
+        Uint8 r = 0, g = 0, b = 0, a = 0;
+        REQUIRE( SDL_ReadSurfacePixel( pixel.get(), 0, 0, &r, &g, &b, &a ) );
+        return r;
+    };
+    for( int x : { 40, 120, 200 } ) {
+        // Redraw only the movable UI layer, leaving the world's target cached.
+        client->new_frame();
+        ImGui::GetForegroundDrawList()->AddRectFilled( ImVec2( x, 40 ), ImVec2( x + 25, 62 ),
+                IM_COL32( 230, 70, 40, 255 ) );
+        client->end_frame();
+        CHECK( red_at( x + 4 ) == 28 );
+        REQUIRE( SDL_SetRenderTarget( renderer.get(), nullptr ) );
+        REQUIRE( SDL_RenderTexture( renderer.get(), world.get(), nullptr, nullptr ) );
+        client->present_overlay();
+        CHECK( red_at( x + 4 ) == 230 );
+        if( x > 40 ) {
+            CHECK( red_at( x - 76 ) == 28 );
+        }
+        REQUIRE( SDL_SetRenderTarget( renderer.get(), world.get() ) );
+    }
+    menu.reset();
+    CHECK_FALSE( fp3d_compositor::needs_separate_ui_overlay() );
+    REQUIRE( SDL_SetRenderTarget( renderer.get(), nullptr ) );
 }
 
 TEST_CASE( "fp3d_native_simple_windows_keep_input_and_style_isolated", "[.fp3d_simple_ui]" )

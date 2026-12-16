@@ -1,4 +1,5 @@
 #include "magic.h"
+#include "realtime_spell_study.h"
 
 #include <algorithm>
 #include <cmath>
@@ -22,6 +23,9 @@
 #include "condition.h"
 #include "creature.h"
 #include "creature_tracker.h"
+#include "realtime_modal_input.h"
+#include "realtime_spell_cast.h"
+#include "realtime_regions.h"
 #include "damage.h"
 #include "debug.h"
 #include "dialogue.h"
@@ -31,6 +35,7 @@
 #include "event_bus.h"
 #include "field.h"
 #include "flexbuffer_json.h"
+#include "fp3d_ui_language.h"
 #include "game_constants.h"
 #include "generic_factory.h"
 #include "imgui/imgui.h"
@@ -927,7 +932,8 @@ std::optional<tripoint_bub_ms> spell::select_target( Creature *source )
                     target_is_valid = false;
                 }
                 if( !target_is_valid ) {
-                    if( query_yn( _( "Stop targeting?  Time spent will be lost." ) ) ) {
+                    if( realtime::live_menu_active() ||
+                        query_yn( _( "Stop targeting?  Time spent will be lost." ) ) ) {
                         return std::nullopt;
                     }
                 }
@@ -1699,6 +1705,12 @@ bool spell::is_valid_target( const Creature &caster, const tripoint_bub_ms &p ) 
     bool valid = false;
     if( Creature *const cr = get_creature_tracker().creature_at<Creature>( p ) ) {
         Creature::Attitude cr_att = cr->attitude_to( caster );
+        // Cooperation is local to support spells. Do not change general hostility rules.
+        if( cr != &caster && cr->is_avatar() && caster.is_avatar() &&
+            get_creature_tracker().continuous_projection() && realtime::peer_support_spell( *this ) &&
+            ( realtime::guest_at( caster.pos_abs() ) == &caster || realtime::guest_at( cr->pos_abs() ) == cr ) ) {
+            cr_att = Creature::Attitude::FRIENDLY;
+        }
         valid = valid || ( cr_att != Creature::Attitude::FRIENDLY &&
                            is_valid_target( spell_target::hostile ) );
         valid = valid || ( cr_att == Creature::Attitude::FRIENDLY &&
@@ -1863,7 +1875,7 @@ double spell::get_failure_exp_percent( Creature &caster ) const
     }
 }
 
-static void blood_magic( Character *you, int cost )
+static std::optional<bodypart_id> select_blood_part( Character *you, int cost, bool live )
 {
     std::vector<uilist_entry> uile;
     std::vector<bodypart_id> parts;
@@ -1881,8 +1893,22 @@ static void blood_magic( Character *you, int cost )
     int action = -1;
     while( action < 0 ) {
         action = uilist( _( "Choose part\nto draw blood from." ), uile );
+        if( live && ( action < 0 || realtime::modal_input_interrupted() ) ) {
+            return std::nullopt;
+        }
     }
-    you->mod_part_hp_cur( parts[action], - cost );
+    return parts[action];
+}
+
+std::optional<bodypart_id> realtime::choose_blood_source( Character &who, int cost )
+{
+    return select_blood_part( &who, cost, true );
+}
+
+static void blood_magic( Character *you, int cost )
+{
+    const bodypart_id part = *select_blood_part( you, cost, false );
+    you->mod_part_hp_cur( part, - cost );
     you->mod_pain( std::max( 1, cost / 3 ) );
 }
 
@@ -2435,7 +2461,50 @@ void known_magic::learn_spell( const spell_id &sp, Character &guy, bool force )
     learn_spell( &sp.obj(), guy, force );
 }
 
-void known_magic::learn_spell( const spell_type *sp, Character &guy, bool force )
+std::string realtime::spell_class_prompt( const spell_type &sp, Character &guy )
+{
+    if( sp.spell_class->cancels.empty() ) {
+        return string_format( fp3d_ui::text(
+                                  "Learning this spell gives you the %s class.\n%s\nContinue?",
+                                  "学会此法术后，你将获得「%s」职业。\n%s\n是否继续？" ),
+                              sp.spell_class->name(), guy.mutation_desc( sp.spell_class ) );
+    }
+    std::string trait_cancel;
+    for( const trait_id &cancel : sp.spell_class->cancels ) {
+        if( cancel == sp.spell_class->cancels.back() &&
+            sp.spell_class->cancels.back() != sp.spell_class->cancels.front() ) {
+            trait_cancel = string_format( _( "%s and %s" ), trait_cancel, cancel->name() );
+        } else if( cancel == sp.spell_class->cancels.front() ) {
+            trait_cancel = cancel->name();
+            if( sp.spell_class->cancels.size() == 1 ) {
+                trait_cancel = string_format( "%s: %s", trait_cancel, guy.mutation_desc( cancel ) );
+            }
+        } else {
+            trait_cancel = string_format( _( "%s, %s" ), trait_cancel, guy.mutation_desc( cancel ) );
+        }
+        if( cancel == sp.spell_class->cancels.back() ) {
+            trait_cancel += ".";
+        }
+    }
+    return string_format(
+            _( "Learning this spell will make you a\n\n%s: %s\n\nand lock you out of\n\n%s\n\nContinue?" ),
+            sp.spell_class->name(), guy.mutation_desc( sp.spell_class ), trait_cancel );
+}
+
+std::optional<std::string> known_magic::confirm_spell_class( const spell_type &sp, Character &guy ) const
+{
+    if( !guy.is_avatar() || knows_spell( sp.id ) || sp.spell_class == trait_NONE ||
+        guy.has_trait( sp.spell_class ) ) {
+        return std::string();
+    }
+    if( query_yn( "%s", realtime::spell_class_prompt( sp, guy ) ) ) {
+        return sp.spell_class.str();
+    }
+    return std::nullopt;
+}
+
+void known_magic::learn_spell( const spell_type *sp, Character &guy, bool force,
+                               const std::string *confirmed_class )
 {
     if( !sp->is_valid() ) {
         debugmsg( "Tried to learn invalid spell" );
@@ -2452,26 +2521,8 @@ void known_magic::learn_spell( const spell_type *sp, Character &guy, bool force 
     }
     if( !force && sp->spell_class != trait_NONE ) {
         if( can_learn_spell( guy, sp->id ) && !guy.has_trait( sp->spell_class ) ) {
-            std::string trait_cancel;
-            for( const trait_id &cancel : sp->spell_class->cancels ) {
-                if( cancel == sp->spell_class->cancels.back() &&
-                    sp->spell_class->cancels.back() != sp->spell_class->cancels.front() ) {
-                    trait_cancel = string_format( _( "%s and %s" ), trait_cancel, cancel->name() );
-                } else if( cancel == sp->spell_class->cancels.front() ) {
-                    trait_cancel = cancel->name();
-                    if( sp->spell_class->cancels.size() == 1 ) {
-                        trait_cancel = string_format( "%s: %s", trait_cancel, guy.mutation_desc( cancel ) );
-                    }
-                } else {
-                    trait_cancel = string_format( _( "%s, %s" ), trait_cancel, guy.mutation_desc( cancel ) );
-                }
-                if( cancel == sp->spell_class->cancels.back() ) {
-                    trait_cancel += ".";
-                }
-            }
-            if( !guy.is_avatar() || query_yn(
-                    _( "Learning this spell will make you a\n\n%s: %s\n\nand lock you out of\n\n%s\n\nContinue?" ),
-                    sp->spell_class->name(), guy.mutation_desc( sp->spell_class ), trait_cancel ) ) {
+            if( !guy.is_avatar() || ( confirmed_class ? *confirmed_class == sp->spell_class.str() :
+                                      confirm_spell_class( *sp, guy ).has_value() ) ) {
                 guy.set_mutation( sp->spell_class );
                 guy.on_mutation_gain( sp->spell_class );
                 guy.add_msg_if_player( guy.mutation_desc( sp->spell_class ) );
@@ -2765,6 +2816,10 @@ class spellcasting_callback : public uilist_callback
             } else if( action == "CHOOSE_INVLET" ) {
                 int invlet = 0;
                 invlet = popup_getkey( _( "Choose a new hotkey for this spell." ) );
+                if( realtime::live_menu_active() && ( realtime::modal_input_interrupted() ||
+                    !get_player_character().magic->knows_spell( known_spells[entnum]->id() ) ) ) {
+                    return true;
+                }
                 if( inv_chars.valid( invlet ) ) {
                     if( spellcasting_callback::reserved_invlets.count( invlet ) ) {
                         popup( _( "Can't use a reserved hotkey." ) );
@@ -3246,6 +3301,15 @@ int known_magic::get_invlet( const spell_id &sp )
 spell &known_magic::select_spell( Character &guy )
 {
     std::vector<spell *> known_spells_sorted = get_spells();
+    // A live selector can outlast a mutation or a spellbook change.
+    std::vector<spell> displayed;
+    if( realtime::live_menu_active() ) {
+        displayed.reserve( known_spells_sorted.size() );
+        for( spell *&entry : known_spells_sorted ) {
+            displayed.push_back( *entry );
+            entry = &displayed.back();
+        }
+    }
 
     // Sort the spell lists by 3 dimensions.
     sort( known_spells_sorted.begin(), known_spells_sorted.end(),
@@ -3339,12 +3403,14 @@ spell &known_magic::select_spell( Character &guy )
     spell_menu.query( true, 50, true );
 
     casting_ignore = static_cast<spellcasting_callback *>( spell_menu.callback )->casting_ignore;
-    if( spell_menu.ret < 0 ) {
+    if( spell_menu.ret < 0 || static_cast<size_t>( spell_menu.ret ) >= known_spells_sorted.size() ||
+        ( realtime::live_menu_active() && ( realtime::modal_input_interrupted() ||
+          !knows_spell( known_spells_sorted[spell_menu.ret]->id() ) ) ) ) {
         static spell null_spell_reference( spell_id::NULL_ID() );
         return null_spell_reference;
     }
     spell *selected_spell = known_spells_sorted[spell_menu.ret];
-    return *selected_spell;
+    return displayed.empty() ? *selected_spell : get_spell( selected_spell->id() );
 }
 
 void known_magic::on_mutation_gain( const trait_id &mid, Character &guy )

@@ -2,25 +2,53 @@
 #include "fp3d_crafting.h"
 #if defined(TILES) && defined(ENABLE_FP3D)
 #include <algorithm>
+#include <climits>
+#include <type_traits>
 #include <utility>
 #include "avatar.h"
+#include "cata_utility.h"
 #include "calendar.h"
 #include "crafting.h"
 #include "color.h"
 #include "crafting_gui.h"
+#include "creature_tracker.h"
 #include "uistate.h"
 #include "scoped_rng.h"
 #include "rng.h"
 #include "itype.h"
 #include "inventory.h"
+#include "item.h"
+#include "localized_comparator.h"
 #include "output.h"
 #include "recipe.h"
+#include "activity_actor_definitions.h"
+#include "fp3d_admission.h"
+#include "game.h"
+#include "npc.h"
+#include "crafting.h"
 #include "recipe_dictionary.h"
+#include "realtime_craft_choices.h"
+#include "realtime_craft_output.h"
+#include "realtime_modal_input.h"
+#include "uilist.h"
 #include "requirements.h"
 #include "skill.h"
 #include "translations.h"
 namespace fp3d_crafting
 {
+entry describe( const recipe_id &rec, int difficulty )
+{
+    // result_name() constructs a random item variant. Read type metadata
+    // instead so opening the catalogue does not consume gameplay RNG.
+    const std::string name = !rec->name_.empty() ? rec->name_.translated() :
+                                 rec->result()->nname( 1 );
+    return { rec->ident(), rec->result(), rec->variant(), remove_color_tags( name ),
+                            rec->skill_used.is_null() ? fp3d_ui::text( "No primary skill", "无主技能" ) : rec->skill_used->name(),
+                            difficulty, rec->category,
+                            rec->category.str().empty() || rec->category.str() == "CC_*" ? fp3d_ui::text( "Uncategorized", "未分类" ) :
+                            _( rec->category.str().substr( 3 ) ) };
+}
+
 std::vector<entry> capture( const avatar &you )
 {
     // Native crafting inventory builds temporary item variants. This is a
@@ -31,15 +59,7 @@ std::vector<entry> capture( const avatar &you )
         if( rec->obsolete || rec->is_nested() ) {
             continue;
         }
-        // result_name() constructs a random item variant. Read type metadata
-        // instead so opening the catalogue does not consume gameplay RNG.
-        const std::string name = !rec->name_.empty() ? rec->name_.translated() :
-                                 rec->result()->nname( 1 );
-        result.push_back( { rec->ident(), rec->result(), rec->variant(), remove_color_tags( name ),
-                            rec->skill_used.is_null() ? fp3d_ui::text( "No primary skill", "无主技能" ) : rec->skill_used->name(),
-                            rec->get_difficulty( you ), rec->category,
-                            rec->category.str().empty() || rec->category.str() == "CC_*" ? fp3d_ui::text( "Uncategorized", "未分类" ) :
-                            _( rec->category.str().substr( 3 ) ) } );
+        result.push_back( describe( rec->ident(), rec->get_difficulty( you ) ) );
     }
     std::sort( result.begin(), result.end(), []( const auto & a, const auto & b ) {
         return a.name < b.name || ( a.name == b.name && a.id.str() < b.id.str() );
@@ -74,10 +94,91 @@ std::string details( const recipe_id &id )
     }
     // Native requirement formatting constructs temporary component items too.
     scoped_rng_restore restore_rng;
-    return id->description.translated() + "\n" +
-           id->simple_requirements().list_all();
+    return remove_color_tags( id->description.translated() + "\n" +
+                              id->simple_requirements().list_all() );
 }
-std::string details( const recipe_id &id, const avatar &crafter, int batch_size )
+namespace
+{
+template<typename T>
+itype_id requirement_icon( const T &requirement )
+{
+    if constexpr( std::is_same_v<T, quality_requirement> ) {
+        // Qualities can be fulfilled by many unrelated tool types.
+        return itype_id::NULL_ID();
+    } else {
+        return requirement.type;
+    }
+}
+
+template<typename T>
+bool has_marked_alternative( const std::vector<T> &group )
+{
+    return std::any_of( group.begin(), group.end(), []( const T & alternative ) {
+        return alternative.available == available_status::a_true;
+    } );
+}
+
+template<typename T, typename Filter>
+void append_requirement_rows( std::vector<detail_row> &rows, const std::vector<std::vector<T>> &groups,
+                              const inventory &available, const Filter &filter, int batch, bool missing_only,
+                              const char *heading = nullptr )
+{
+    if( groups.empty() ) {
+        return;
+    }
+    bool row_written = false;
+    for( const auto &group : groups ) {
+        if( group.empty() ) {
+            continue;
+        }
+        const bool has_one = has_marked_alternative( group );
+        if( missing_only && has_one ) {
+            continue;
+        }
+        if( heading && !row_written ) {
+            rows.push_back( { heading, {} } );
+        }
+        detail_row row{ missing_only ? ( row_written ? _( "and " ) : "" ) : "› ", {} };
+        row_written = true;
+        if( missing_only ) {
+            for( const T &alternative : group ) {
+                row.alternatives.push_back( { alternative.to_string(), requirement_icon( alternative ) } );
+            }
+        } else {
+            std::vector<detail_piece> present;
+            std::vector<detail_piece> absent;
+            for( const T &alternative : group ) {
+                const itype_id icon = requirement_icon( alternative );
+                int count = 0;
+                if constexpr( std::is_same_v<T, item_comp> ) {
+                    count = item::count_by_charges( icon ) ? available.charges_of( icon, INT_MAX, filter ) :
+                            available.amount_of( icon, false, INT_MAX, filter );
+                }
+                const nc_color color = alternative.get_color( has_one, available, filter, batch );
+                detail_piece piece{ colorize( alternative.to_string( batch, count ), color ), icon };
+                auto &pieces = alternative.has( available, filter, batch ) ? present : absent;
+                if( std::none_of( pieces.begin(), pieces.end(), [&]( const detail_piece & previous ) {
+                    return previous.text == piece.text && previous.icon == piece.icon;
+                } ) ) {
+                    pieces.push_back( std::move( piece ) );
+                }
+            }
+            const auto order = []( const detail_piece &a, const detail_piece &b ) {
+                return localized_compare( a.text, b.text );
+            };
+            std::sort( present.begin(), present.end(), order );
+            std::sort( absent.begin(), absent.end(), order );
+            row.alternatives = std::move( present );
+            for( auto &piece : absent ) {
+                row.alternatives.push_back( std::move( piece ) );
+            }
+        }
+        rows.push_back( std::move( row ) );
+    }
+}
+
+std::string make_details( const recipe_id &id, const avatar &crafter, int batch_size,
+                          std::vector<detail_row> *rows )
 {
     if( !id.is_valid() || batch_size < 1 || batch_size > 50 ) {
         return {};
@@ -113,33 +214,127 @@ std::string details( const recipe_id &id, const avatar &crafter, int batch_size 
                            craft_flags::start_only );
     result += materials ? colorize( fp3d_ui::text( "Starting materials and tools: available.", "开工材料与工具：已满足。" ), c_green ) + "\n" :
               colorize( fp3d_ui::text( "Starting materials and tools: missing.", "开工材料与工具：尚未满足。" ), c_red ) + "\n";
+    std::vector<detail_row> missing_rows;
     if( !materials ) {
         const auto needed = id->simple_requirements() * static_cast<unsigned>( batch_size );
         needed.can_make_with_inventory( available, filter, 1, craft_flags::start_only );
         const std::string missing = needed.list_missing();
-        result += missing.empty() ? fp3d_ui::text( "Available items can't satisfy the required combination of materials.\n", "现有物品无法同时满足所需材料组合。\n" ) :
-                  fp3d_ui::text( "Still needed:\n", "当前缺少：\n" ) + missing;
+        if( rows && !missing.empty() ) {
+            missing_rows.push_back( { fp3d_ui::text( "Still needed:", "当前缺少：" ), {} } );
+            append_requirement_rows( missing_rows, needed.get_tools(), available, filter, 1, true,
+                                     _( "These tools are missing:" ) );
+            append_requirement_rows( missing_rows, needed.get_qualities(), available, filter, 1, true,
+                                     _( "These tools are missing:" ) );
+            append_requirement_rows( missing_rows, needed.get_components(), available, filter, 1, true,
+                                     _( "These components are missing:" ) );
+        } else {
+            result += missing.empty() ? fp3d_ui::text( "Available items can't satisfy the required combination of materials.\n", "现有物品无法同时满足所需材料组合。\n" ) :
+                      fp3d_ui::text( "Still needed:\n", "当前缺少：\n" ) + missing;
+        }
     }
     if( deduped.is_too_complex() ) {
         result += fp3d_ui::text( "Complex combinations still require confirmation in the classic menu.\n", "复杂材料组合仍需原版确认。\n" );
     }
-    // The native crafting menu colorizes each alternative using the
-    // current inventory. Keep its color tags and reuse that same logic.
-    std::string requirements = id->description.translated() + "\n";
-    constexpr int preview_width = 76;
-    for( const std::string &line : id->simple_requirements().get_folded_tools_list(
-             preview_width, c_light_gray, available, batch_size ) ) {
-        requirements += line + "\n";
+    if( rows ) {
+        rows->push_back( { std::move( result ), {} } );
+        for( auto &line : missing_rows ) {
+            rows->push_back( std::move( line ) );
+        }
+        const std::string description = id->description.translated();
+        if( !description.empty() ) {
+            rows->push_back( { description, {} } );
+        }
+
+        // Run native requirement checks on a private copy, as the classic
+        // display path does to populate the availability colors.
+        append_tool_and_component_rows( *rows, id->simple_requirements(), available, filter,
+                                        batch_size, true );
+        return {};
     }
-    for( const std::string &line : id->simple_requirements().get_folded_components_list(
-             preview_width, c_light_gray, available, filter, batch_size ) ) {
-        requirements += line + "\n";
+    // Plain-text callers need the full batch counts. The visual menu uses
+    // the icon rows above and preserves its availability colors.
+    return remove_color_tags( result + "\n" + id->description.translated() + "\n" +
+                              ( id->simple_requirements() * static_cast<unsigned>( batch_size ) ).list_all() );
+}
+} // namespace
+
+std::string details( const recipe_id &id, const avatar &crafter, int batch_size )
+{
+    return make_details( id, crafter, batch_size, nullptr );
+}
+
+std::vector<detail_row> details_with_icons( const recipe_id &id, const avatar &crafter, int batch_size )
+{
+    std::vector<detail_row> result;
+    make_details( id, crafter, batch_size, &result );
+    return result;
+}
+
+void append_tool_and_component_rows( std::vector<detail_row> &rows,
+                                    const requirement_data &source, const inventory &available,
+                                    const std::function<bool( const item & )> &filter, int batch_size,
+                                    bool restrict_volume )
+{
+    const requirement_data requirements = source;
+    const auto tool_filter = return_true<item>;
+    requirements.can_make_with_inventory( available, tool_filter, 1, craft_flags::none, restrict_volume );
+    rows.push_back( { _( "Tools required:" ), {} } );
+    if( requirements.get_qualities().empty() && requirements.get_tools().empty() ) {
+        rows.push_back( { "› " + colorize( _( "NONE" ), c_green ), {} } );
+    } else {
+        append_requirement_rows( rows, requirements.get_qualities(), available, tool_filter, 1, false );
+        append_requirement_rows( rows, requirements.get_tools(), available, tool_filter, batch_size,
+                                 false );
     }
-    return result + "\n" + requirements;
+    requirements.can_make_with_inventory( available, filter, 1, craft_flags::none, restrict_volume );
+    append_requirement_rows( rows, requirements.get_components(), available, filter, batch_size,
+                             false, _( "Components required:" ) );
+}
+
+bool resume( avatar &actor, item_location target, const std::string &tank_key )
+{
+    if( !get_creature_tracker().continuous_projection() || !target || !target->is_craft() ||
+        square_dist( target.pos_abs(), actor.pos_abs() ) > 1 || target.pos_abs().z() != actor.posz() ||
+        !target->is_owned_by( actor, true ) ) {
+        return false;
+    }
+    const auto busy = [&]( const Character &other ) {
+        return other.activity.id() == activity_id( "ACT_CRAFT" ) && !other.activity.targets.empty() &&
+               other.activity.targets.front() && &*other.activity.targets.front() == &*target;
+    };
+    if( busy( get_avatar() ) ) {
+        return false;
+    }
+    for( const npc &worker : g->all_npcs() ) {
+        if( busy( worker ) ) {
+            return false;
+        }
+    }
+    for( const auto &guest : fp3d_multiplayer::admission_server::visible_guests() ) {
+        if( busy( *guest.first ) ) {
+            return false;
+        }
+    }
+    if( !crafting_allowed( actor, target->get_making() ) || !actor.can_continue_craft( *target ) ) {
+        return false;
+    }
+    if( !tank_key.empty() && !realtime::valid_craft_tank_request( actor, *target, tank_key ) ) {
+        return false;
+    }
+    actor.assign_activity( craft_activity_actor( target, false ) );
+    if( actor.activity.id() != activity_id( "ACT_CRAFT" ) ) {
+        return false;
+    }
+    // ACT_CRAFT reserves str_values for its workbench. Keep the selection
+    // on this attempt, not on the project left behind by cancellation.
+    if( !tank_key.empty() ) {
+        actor.activity.name = tank_key;
+    }
+    return true;
 }
 
 bool start( avatar &you, const recipe_id &id, int batch_size, std::string &error,
-            std::optional<tripoint_bub_ms> position )
+            std::optional<tripoint_bub_ms> position, bool repeat )
 {
     error.clear();
     if( you.is_dead_state() || you.activity || !id.is_valid() || batch_size < 1 || batch_size > 50 ||
@@ -147,7 +342,13 @@ bool start( avatar &you, const recipe_id &id, int batch_size, std::string &error
         error = fp3d_ui::text( "The recipe, batch size, or character state is invalid. Refresh Crafting.", "配方、批量或人物状态无效，请刷新制作页。" );
         return false;
     }
-    {
+    const bool realtime = get_creature_tracker().continuous_projection();
+    if( realtime && !id->supports_realtime_crafting() ) {
+        error = fp3d_ui::text( "This recipe needs output handling that is unavailable in realtime crafting.",
+                               "这道配方的产物需要实时制作暂未支持的处理方式。" );
+        return false;
+    }
+    const auto eligible = [&]() {
         // Selection/eligibility only. Product rolls belong to make_craft below.
         scoped_rng_restore restore_rng;
         you.invalidate_crafting_inventory();
@@ -155,18 +356,40 @@ bool start( avatar &you, const recipe_id &id, int batch_size, std::string &error
             error = fp3d_ui::text( "This recipe is no longer available in the classic crafting menu. Refresh Crafting.", "此配方已不在原版当前可用配方中，请刷新制作页。" );
             return false;
         }
-        if( !confirm_crafting_recipe( you, *id, batch_size ) || !crafting_allowed( you, *id ) ) {
+        if( !confirm_crafting_recipe( you, *id, batch_size, !realtime ) ||
+            !crafting_allowed( you, *id ) ) {
             error = fp3d_ui::text( "Crafting requirements weren't met, or confirmation was canceled.", "原版制作条件未通过，或确认已取消。" );
             return false;
         }
+        return true;
+    };
+    const auto origin = you.pos_abs();
+    const bool interactive = realtime && realtime::live_menu_active();
+    const auto attempt = [&]() {
+        if( you.is_dead_state() || you.activity || you.pos_abs() != origin ||
+            ( interactive && realtime::modal_input_interrupted() ) || !eligible() ) {
+            return false;
+        }
+        uistate.read_recipes.insert( id );
+        if( realtime && repeat ) {
+            you.make_all_craft( id, batch_size, position );
+        } else {
+            you.make_craft( id, batch_size, position );
+        }
+        return static_cast<bool>( you.activity );
+    };
+    const bool started = interactive ? realtime::craft_choices::run( you, attempt,
+    []( uilist &menu ) {
+        menu.query();
+        return realtime::modal_input_interrupted() ? -1 : menu.ret;
+    } ) : attempt();
+    if( !started && error.empty() ) {
+        error = realtime ?
+                fp3d_ui::text( "Crafting didn't start. Check material and tool choices and the placement location.",
+                               "制作未开始，请检查材料选项、工具和摆放位置。" ) :
+                fp3d_ui::text( "Crafting didn't start. Material selection or confirmation may have been canceled.", "制作未开始，材料选择或原版确认可能已取消。" );
     }
-    uistate.read_recipes.insert( id );
-    you.make_craft( id, batch_size, position );
-    if( !you.activity ) {
-        error = fp3d_ui::text( "Crafting didn't start. Material selection or confirmation may have been canceled.", "制作未开始，材料选择或原版确认可能已取消。" );
-        return false;
-    }
-    return true;
+    return started;
 }
 
 }

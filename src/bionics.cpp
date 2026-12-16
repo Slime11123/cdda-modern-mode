@@ -1,5 +1,7 @@
 #include "bionics.h"
 
+#include <map>
+
 #include <algorithm>
 #include <climits>
 #include <cmath>
@@ -1564,7 +1566,27 @@ static bool attempt_recharge( Character &p, bionic &bio, units::energy &amount )
 
 void Character::process_bionic( bionic &bio )
 {
+    process_bionic_interval( bio, calendar::turn - 1_turns, calendar::turn );
+}
 
+void Character::process_bionic( bionic &bio, const time_point &previous )
+{
+    // The evaporator consumes energy per game second and yields water every
+    // five game minutes. Stop at the exact second it runs out of power or
+    // switches off. Never replay arbitrary mod scripts or power generators.
+    if( bio.powered && bio.id == bio_evap && bio.info().processed_eocs.empty() &&
+        !bio.info().has_flag( json_flag_BIONIC_POWER_SOURCE ) ) {
+        for( time_point at = previous; at < calendar::turn && bio.powered; at += 1_turns ) {
+            process_bionic_interval( bio, at, at + 1_turns );
+        }
+        return;
+    }
+    process_bionic_interval( bio, previous, calendar::turn );
+}
+
+void Character::process_bionic_interval( bionic &bio, const time_point &previous,
+                                        const time_point &end )
+{
     // Only powered bionics should be processed
     if( !bio.powered ) {
         burn_fuel( bio );
@@ -1664,11 +1686,14 @@ void Character::process_bionic( bionic &bio )
                 break;
             }
         }
-        if( calendar::once_every( 60_turns ) ) {
-            if( get_stored_kcal() >= 5 && !damaged_hp_parts.empty() ) {
-                const bodypart_id part_to_heal = damaged_hp_parts[ rng( 0, damaged_hp_parts.size() - 1 ) ];
-                heal( part_to_heal, 1 );
-                mod_stored_kcal( -5 );
+        const int minutes = calendar::periods_crossed( previous, end, 1_minutes );
+        for( int i = 0; i < minutes && get_stored_kcal() >= 5 && !damaged_hp_parts.empty(); ++i ) {
+            const int index = rng( 0, damaged_hp_parts.size() - 1 );
+            const bodypart_id part_to_heal = damaged_hp_parts[index];
+            heal( part_to_heal, 1 );
+            mod_stored_kcal( -5 );
+            if( get_part_hp_cur( part_to_heal ) >= get_part_hp_max( part_to_heal ) ) {
+                damaged_hp_parts.erase( damaged_hp_parts.begin() + index );
             }
         }
     } else if( bio.id == bio_painkiller ) {
@@ -1706,7 +1731,8 @@ void Character::process_bionic( bionic &bio )
 
         // Aero-Evaporator provides water at 60 watts with 2 L / kWh efficiency
         // which is 10 mL per 5 minutes.  Humidity can modify the amount gained.
-        if( calendar::once_every( 5_minutes ) ) {
+        const int cycles = calendar::periods_crossed( previous, end, 5_minutes );
+        if( cycles > 0 && bio.powered ) {
             const w_point weatherPoint = *get_weather().weather_precise;
             int humidity = get_local_humidity( weatherPoint.humidity, get_weather().weather_id,
                                                g->is_sheltered( pos_bub() ) );
@@ -1725,7 +1751,7 @@ void Character::process_bionic( bionic &bio )
                                    bio.info().name );
             }
 
-            mod_thirst( -water_available );
+            mod_thirst( -water_available * cycles );
         }
 
         if( get_thirst() < -40 ) {
@@ -2039,16 +2065,11 @@ int Character::bionics_pl_skill( bool autodoc, int skill_level ) const
     return round( pl_skill );
 }
 
-int bionic_success_chance( bool autodoc, int skill_level, int difficulty, const Character &target )
+static int manipulation_chance( float adjusted_skill, int bionic_difficulty,
+                                const Character &operator_character )
 {
-    return bionic_manip_cos( target.bionics_adjusted_skill( autodoc, skill_level ), difficulty );
-}
-
-// bionic manipulation chance of success
-int bionic_manip_cos( float adjusted_skill, int bionic_difficulty )
-{
-    if( get_player_character().has_trait( trait_DEBUG_BIONICS ) ||
-        get_player_character().has_flag( json_flag_MANUAL_CBM_INSTALLATION ) ) {
+    if( operator_character.has_trait( trait_DEBUG_BIONICS ) ||
+        operator_character.has_flag( json_flag_MANUAL_CBM_INSTALLATION ) ) {
         return 100;
     }
 
@@ -2065,6 +2086,18 @@ int bionic_manip_cos( float adjusted_skill, int bionic_difficulty )
                                           ( skill_difficulty_parameter + std::sqrt( 1 / skill_difficulty_parameter ) ) );
 
     return chance_of_success;
+}
+
+int bionic_manip_cos( float adjusted_skill, int bionic_difficulty )
+{
+    return manipulation_chance( adjusted_skill, bionic_difficulty, get_player_character() );
+}
+
+int bionic_success_chance( bool autodoc, int skill_level, int difficulty, const Character &target )
+{
+    // A remote operator must not inherit the host's traits.
+    return manipulation_chance( target.bionics_adjusted_skill( autodoc, skill_level ), difficulty,
+                                target.is_avatar() ? target : get_player_character() );
 }
 
 bool Character::can_uninstall_bionic( const bionic &bio, Character &installer, bool autodoc,
@@ -3345,32 +3378,71 @@ std::vector<item *> Character::get_bionic_fuels( const bionic_id &bio )
     return stored_fuels;
 }
 
+namespace
+{
+// Native connections without IDs retain their original count-based matching.
+// A partially connected identified device is reserved but does not supply power.
+class plugged_sources
+{
+    public:
+        plugged_sources( Character &who, link_state kind ) {
+            for( const item *cord : who.cache_get_items_with( flag_CABLE_SPOOL ) ) {
+                if( !cord->link_has_state( kind ) ) {
+                    continue;
+                }
+                const bool complete = cord->link_has_states( kind, link_state::bio_cable );
+                const auto id = cord->link().realtime_supply;
+                if( id ) {
+                    assigned.emplace( id, complete );
+                } else if( complete ) {
+                    ++legacy;
+                }
+                remaining += complete;
+            }
+        }
+        bool take( const item &device ) {
+            const auto it = assigned.find( device.realtime_item_id );
+            if( it != assigned.end() ) {
+                if( !it->second ) {
+                    return false;
+                }
+                it->second = false;
+            } else if( legacy > 0 ) {
+                --legacy;
+            } else {
+                return false;
+            }
+            --remaining;
+            return true;
+        }
+        int remaining = 0;
+    private:
+        int legacy = 0;
+        std::map<std::uint64_t, bool> assigned;
+};
+} // namespace
+
 std::vector<item *> Character::get_cable_ups()
 {
     std::vector<item *> stored_fuels;
 
-    int n = cache_get_items_with( flag_CABLE_SPOOL, []( const item & it ) {
-        return it.link_has_states( link_state::ups, link_state::bio_cable );
-    } ).size();
-    if( n == 0 ) {
+    plugged_sources connected( *this, link_state::ups );
+    if( connected.remaining == 0 ) {
         return stored_fuels;
     }
 
-    // There is no way to check which cable is connected to which ups
-    // So if there are multiple cables and some of them are only partially connected this may add wrong ups
     for( item_location it : all_items_loc() ) {
         if( it->has_flag( flag_IS_UPS ) && it->get_var( "cable" ) == "plugged_in" &&
-            it->ammo_remaining( ) ) {
+            it->ammo_remaining() && connected.take( *it ) ) {
             stored_fuels.emplace_back( it.get_item() );
-            n--;
         }
-        if( n == 0 ) {
+        if( connected.remaining == 0 ) {
             break;
         }
     }
 
-    if( n > 0 && weapon.has_flag( flag_IS_UPS ) && weapon.get_var( "cable" ) == "plugged_in" &&
-        weapon.ammo_remaining( ) ) {
+    if( connected.remaining > 0 && weapon.has_flag( flag_IS_UPS ) && weapon.get_var( "cable" ) == "plugged_in" &&
+        weapon.ammo_remaining() && connected.take( weapon ) ) {
         stored_fuels.emplace_back( &weapon.first_ammo() );
     }
 
@@ -3381,26 +3453,23 @@ std::vector<item *> Character::get_cable_solar()
 {
     std::vector<item *> solar_sources;
 
-    int n = cache_get_items_with( flag_CABLE_SPOOL, []( const item & it ) {
-        return it.link_has_states( link_state::solarpack, link_state::bio_cable );
-    } ).size();
-    if( n == 0 ) {
+    plugged_sources connected( *this, link_state::solarpack );
+    if( connected.remaining == 0 ) {
         return solar_sources;
     }
 
-    // There is no way to check which cable is connected to which solar pack
-    // So if there are multiple cables and some of them are only partially connected this may add wrong solar pack
     for( item_location it : all_items_loc() ) {
-        if( it->has_flag( flag_SOLARPACK_ON ) && it->get_var( "cable" ) == "plugged_in" ) {
+        if( it->has_flag( flag_SOLARPACK_ON ) && it->get_var( "cable" ) == "plugged_in" &&
+            connected.take( *it ) ) {
             solar_sources.emplace_back( it.get_item() );
-            n--;
         }
-        if( n == 0 ) {
+        if( connected.remaining == 0 ) {
             break;
         }
     }
 
-    if( n > 0 && weapon.has_flag( flag_SOLARPACK_ON ) && weapon.get_var( "cable" ) == "plugged_in" ) {
+    if( connected.remaining > 0 && weapon.has_flag( flag_SOLARPACK_ON ) && weapon.get_var( "cable" ) == "plugged_in" &&
+        connected.take( weapon ) ) {
         solar_sources.emplace_back( &weapon );
     }
 
@@ -3425,14 +3494,24 @@ std::vector<vehicle *> Character::get_cable_vehicle() const
     map &here = get_map();
 
     for( const item *cable : cables ) {
-        if( cable->link().t_veh ) {
-            remote_vehicles.emplace_back( cable->link().t_veh.get() );
-        } else {
-            const optional_vpart_position vp = here.veh_at( cable->link().t_abs_pos );
-            if( vp ) {
-                remote_vehicles.emplace_back( &vp->vehicle() );
+        const auto &end = cable->link();
+        vehicle *car = end.t_veh.get();
+        if( !car ) {
+            const auto vp = here.veh_at( end.t_abs_pos );
+            if( !vp ) {
+                continue;
+            }
+            car = &vp->vehicle();
+        }
+        if( end.realtime_chassis ) {
+            const int idx = car->avail_linkable_part( end.t_mount, end.target == link_state::vehicle_port );
+            if( car->realtime_entity_id != end.realtime_chassis || idx < 0 ||
+                car->part( idx ).realtime_part_id != end.realtime_socket || car->is_locked ||
+                !car->is_owned_by( *this, true ) ) {
+                continue;
             }
         }
+        remote_vehicles.emplace_back( car );
     }
 
     return remote_vehicles;

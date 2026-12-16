@@ -51,7 +51,7 @@ vehicle_roof_visibility find_vehicle_roof_ghosts( const fp3d_snapshot::scene_sna
             }
             const float lx = float( part.mount_x - car.pivot_x );
             const float lz = float( part.mount_y - car.pivot_y );
-            const tripoint_abs_ms ground(
+            const tripoint_abs_ms ground = car.continuous ? part.native_position : tripoint_abs_ms(
                 car.origin.x() + int( std::round( cs * lx - sn * lz ) ),
                 car.origin.y() + int( std::round( sn * lx + cs * lz ) ),
                 car.origin.z() );

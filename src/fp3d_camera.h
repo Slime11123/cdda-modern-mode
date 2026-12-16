@@ -25,6 +25,21 @@ class frustum
     public:
         frustum( float yaw, float pitch, float aspect, float far_distance = far_clip );
         bool contains( float x, float y, float z, float radius ) const;
+        // all_candidates means every cell passes the sphere test, not that
+        // all geometry lies inside the view or is visible to the character.
+        enum class cell_group { outside, partial, all_candidates };
+        // Maximum change in each clip inequality over a square of cell
+        // centres on one storey. Recompute once when the view changes.
+        struct level_bounds {
+            float depth;
+            float left;
+            float right;
+            float lower;
+            float upper;
+        };
+        level_bounds project_level( float half_width ) const;
+        cell_group classify_cells( float x, float y, float z, const level_bounds &bounds,
+                                   float minimum_radius, float maximum_radius ) const;
         bool intersects_shadow( float x, float y, float z, float radius,
                                 const std::array<float, 3> &toward_light,
                                 std::optional<float> receiver_floor = std::nullopt ) const;
@@ -44,6 +59,7 @@ class frustum
             return -sin_pitch * cos_yaw;
         }
     private:
+        bool accepts( float side, float up, float depth, float radius ) const;
         float cos_yaw;
         float sin_yaw;
         float cos_pitch;
@@ -116,9 +132,13 @@ constexpr float third_max_distance = 6.f;
 float close_avatar_opacity( float eye_distance );
 float zoom_third_person_distance( float distance, float wheel_steps );
 pose third_person_pose( const offset &anchor, float yaw, float pitch, float distance );
+pose third_person_shoulder_pose( const offset &anchor, float yaw, float pitch, float distance,
+                                 float aim_blend );
 // Sweep the boom from the avatar to the desired camera eye.
 offset clip_camera_eye( const offset &anchor, const offset &desired,
                         const std::function<bool( const offset & )> &blocked );
+offset keep_first_person_wall_clearance( const offset &anchor, const offset &desired,
+        const std::function<bool( int, int )> &solid_wall );
 pose third_person_aim_pose( const pose &view, const offset &anchor );
 
 // Presentation only. Retarget from the currently displayed pose on another F6.
@@ -143,7 +163,7 @@ class view_transition
 // Horizontal coordinates use one renderer unit per tile; the vertical axis uses
 // the same unit (floor_height per storey). Pivot is scene-relative, so the
 // caller keeps using confirmed avatar positions.
-pose orbit_pose( const orbit &view, float pivot_x, float pivot_y );
+pose orbit_pose( const orbit &view, float pivot_x, float pivot_y, float elevation = 0.f );
 // NDC x/y and forward depth, using the world's exact perspective convention.
 std::optional<std::array<float, 3>> project( const pose &camera, float aspect,
         float x, float height, float z );
@@ -162,6 +182,10 @@ struct rider_pose {
     int mount_y = 0;
     int storey = 0;
     bool driver = false;
+    bool continuous = false;
+    bool seated = false;
+    bool moving = false;
+    float deck_elevation = 0.f;
 };
 
 // Only interpolates already-confirmed native position. Does not accelerate,

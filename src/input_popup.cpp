@@ -1,4 +1,5 @@
 #include "input_popup.h"
+#include "realtime_modal_input.h"
 
 #include <cstddef>
 
@@ -362,6 +363,10 @@ std::string string_input_popup_imgui::query()
         ui_manager::redraw_invalidated();
 
         std::string action = ctxt.handle_input();
+        if( realtime::modal_input_interrupted() ) {
+            is_cancelled = true;
+            break;
+        }
         if( has_button_action() ) {
             action = get_button_action();
         }
@@ -427,10 +432,14 @@ void number_input_popup<float>::draw_input_control()
 template<typename T>
 T number_input_popup<T>::query()
 {
-
+    is_cancelled = false;
     while( true ) {
         ui_manager::redraw_invalidated();
         std::string action = ctxt.handle_input();
+        if( realtime::modal_input_interrupted() ) {
+            is_cancelled = true;
+            break;
+        }
 
         if( has_button_action() ) {
             action = get_button_action();

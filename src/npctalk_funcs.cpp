@@ -20,12 +20,14 @@
 #include "bodypart.h"
 #include "calendar.h"
 #include "character.h"
+#include "creature_tracker.h"
 #include "character_id.h"
 #include "character_martial_arts.h"
 #include "clzones.h"
 #include "coordinates.h"
 #include "creature.h"
 #include "debug.h"
+#include "dialogue.h"
 #include "dialogue_chatbin.h"
 #include "enums.h"
 #include "event.h"
@@ -38,11 +40,16 @@
 #include "item_location.h"
 #include "magic.h"
 #include "map.h"
+#include "martialarts.h"
+#include "memory_fast.h"
 #include "messages.h"
 #include "mission.h"
+#include "mission_player.h"
 #include "monster.h"
 #include "mutation.h"
 #include "npc.h"
+#include "npc_orders.h"
+#include "npc_customer.h"
 #include "npc_opinion.h"
 #include "npctrade.h"
 #include "output.h"
@@ -51,6 +58,11 @@
 #include "overmapbuffer.h"
 #include "pimpl.h"
 #include "player_activity.h"
+#include "proficiency.h"
+#include "realtime_collision.h"
+#include "realtime_modal_input.h"
+#include "skill.h"
+#include "realtime_messages.h"
 #include "point.h"
 #include "rng.h"
 #include "simple_pathfinding.h"
@@ -130,10 +142,13 @@ void talk_function::assign_mission( npc &p )
                                       " is already assigned!";
         return;
     }
-    miss->assign( get_avatar() );
-    p.chatbin.missions_assigned.push_back( miss );
     const auto it = std::find( p.chatbin.missions.begin(), p.chatbin.missions.end(), miss );
+    if( it == p.chatbin.missions.end() ) {
+        return;
+    }
     p.chatbin.missions.erase( it );
+    p.chatbin.missions_assigned.push_back( miss );
+    miss->assign( scoped_mission_player::get() );
 }
 
 void talk_function::mission_success( npc &p )
@@ -189,10 +204,12 @@ void talk_function::clear_mission( npc &p )
         return;
     }
     p.chatbin.missions_assigned.erase( it );
-    if( p.chatbin.missions_assigned.empty() ) {
-        p.chatbin.mission_selected = nullptr;
-    } else {
-        p.chatbin.mission_selected = p.chatbin.missions_assigned.front();
+    p.chatbin.mission_selected = nullptr;
+    for( mission *other : p.chatbin.missions_assigned ) {
+        if( other->get_assigned_player_id() == scoped_mission_player::get().getID() ) {
+            p.chatbin.mission_selected = other;
+            break;
+        }
     }
     if( miss->has_follow_up() ) {
         p.add_new_mission( mission::reserve_new( miss->get_follow_up(), p.getID() ) );
@@ -290,8 +307,16 @@ void talk_function::find_mount( npc &p )
     // first find one nearby
     for( monster &critter : g->all_monsters() ) {
         if( p.can_mount( critter ) ) {
-            // keep the horse still for some time, so that NPC can catch up to it and mount it.
-            p.assign_activity( ACT_FIND_MOUNT );
+            if( get_creature_tracker().continuous_projection() ) {
+                player_activity job( ACT_FIND_MOUNT );
+                if( p.is_mounted() || p.in_vehicle || p.posz() != critter.posz() ||
+                    !realtime::bind_animal_work( job, p, critter, get_map(), get_creature_tracker() ) ) {
+                    continue;
+                }
+                p.assign_activity( job );
+            } else {
+                p.assign_activity( ACT_FIND_MOUNT );
+            }
             p.chosen_mount = g->shared_from( critter );
             // we found one, that's all we need.
             return;
@@ -431,6 +456,7 @@ void talk_function::goto_location( npc &p )
 
 void talk_function::assign_guard( npc &p )
 {
+    p.remove_value( "mp_follow_player" );
     if( !p.is_player_ally() ) {
         p.set_mission( NPC_MISSION_GUARD );
         p.set_omt_destination();
@@ -476,6 +502,7 @@ void talk_function::assign_camp( npc &p )
 
 void talk_function::stop_guard( npc &p )
 {
+    p.remove_value( "mp_follow_player" );
     if( !p.is_player_ally() ) {
         p.set_attitude( NPCATT_NULL );
         p.set_mission( NPC_MISSION_NULL );
@@ -670,99 +697,127 @@ void talk_function::give_equipment_allowance( npc &p, int allowance )
     p.add_effect( effect_asked_for_item, 3_hours );
 }
 
-void talk_function::lesser_give_aid( npc &p )
+static constexpr time_duration basic_aid_duration = 15_minutes;
+static constexpr time_duration full_aid_duration = 30_minutes;
+static constexpr time_duration socialize_duration = 10_minutes;
+
+bool talk_effect_t::group_aid() const
 {
-    Character &player_character = get_player_character();
-    for( const bodypart_id &bp :
-         player_character.get_all_body_parts( get_body_part_flags::only_main ) ) {
-        player_character.heal( bp, rng( 5, 15 ) );
-        if( player_character.has_effect( effect_bleed, bp.id() ) ) {
-            player_character.remove_effect( effect_bleed, bp );
+    return native_action == &talk_function::lesser_give_all_aid ||
+           native_action == &talk_function::give_all_aid;
+}
+
+time_duration talk_effect_t::service_duration() const
+{
+    if( barber_service() != barber_kind::none ) {
+        return barber == barber_kind::beard || barber == barber_kind::ranch_beard ? 5_minutes : 20_minutes;
+    }
+    if( music_service() == music_step::play ) {
+        return 4_minutes;
+    }
+    if( artisan_service() == artisan_step::measure ) {
+        return 10_minutes;
+    }
+    if( is_social_chat() || is_single_action( &talk_function::morale_chat_activity ) ) {
+        return socialize_duration;
+    }
+    if( group_aid() && ( aid_payment() || effects.size() == 1 ) ) {
+        return native_action == &talk_function::give_all_aid ? 60_minutes : 30_minutes;
+    }
+    if( aid_payment() || is_single_action( &talk_function::give_aid ) ||
+        is_single_action( &talk_function::lesser_give_aid ) ) {
+        return native_action == &talk_function::give_aid ? full_aid_duration : basic_aid_duration;
+    }
+    return 0_seconds;
+}
+
+static void start_npc_service( Character &actor, const npc &person, const activity_id &type, int moves )
+{
+    const int index = get_creature_tracker().continuous_projection() ? person.getID().get_value() : -1;
+    actor.assign_activity( type, moves, index );
+    actor.activity.str_values.push_back( person.get_name() );
+}
+
+std::vector<npc *> talk_function::aid_companions( const Character &customer, const npc &provider )
+{
+    std::vector<npc *> patients;
+    const bool live = get_creature_tracker().continuous_projection();
+    for( npc &person : g->all_npcs() ) {
+        if( !person.is_walking_with() || rl_dist( person.pos_abs(), customer.pos_abs() ) >= PICKUP_RANGE ) {
+            continue;
+        }
+        if( live && ( &person == &provider || person.is_dead_state() || person.is_hallucination() ||
+                      person.posz() != customer.posz() || person.has_companion_mission() ||
+                      npc_orders::leader( person ) != &customer ) ) {
+            continue;
+        }
+        patients.push_back( &person );
+    }
+    return patients;
+}
+
+static void treat_patient( Character &patient, bool full )
+{
+    for( const bodypart_id &bp : patient.get_all_body_parts( get_body_part_flags::only_main ) ) {
+        patient.heal( bp, full ? 5 * rng( 2, 5 ) : rng( 5, 15 ) );
+        if( full && patient.has_effect( effect_bite, bp.id() ) ) {
+            patient.remove_effect( effect_bite, bp );
+        }
+        if( patient.has_effect( effect_bleed, bp.id() ) ) {
+            patient.remove_effect( effect_bleed, bp );
+        }
+        if( full && patient.has_effect( effect_infected, bp.id() ) ) {
+            patient.remove_effect( effect_infected, bp );
         }
     }
-    const int moves = to_moves<int>( 15_minutes );
-    player_character.assign_activity( ACT_WAIT_NPC, moves );
-    player_character.activity.str_values.push_back( p.get_name() );
-    p.add_effect( effect_currently_busy, 60_minutes );
+}
+
+static void aid_service( npc &provider, bool full, bool group )
+{
+    Character &customer = scoped_mission_player::get();
+    treat_patient( customer, full );
+    const auto base_time = full ? full_aid_duration : basic_aid_duration;
+    if( group && !get_creature_tracker().continuous_projection() ) {
+        // Preserve both native service steps outside the continuous scheduler.
+        start_npc_service( customer, provider, ACT_WAIT_NPC, to_moves<int>( base_time ) );
+        provider.add_effect( effect_currently_busy, base_time * 4 );
+    }
+    if( group ) {
+        for( npc *patient : talk_function::aid_companions( customer, provider ) ) {
+            treat_patient( *patient, full );
+        }
+    }
+    const time_duration work = base_time * ( group ? 2 : 1 );
+    start_npc_service( customer, provider, ACT_WAIT_NPC, to_moves<int>( work ) );
+    provider.add_effect( effect_currently_busy, work * 4 );
+}
+
+void talk_function::lesser_give_aid( npc &p )
+{
+    aid_service( p, false, false );
 }
 
 void talk_function::lesser_give_all_aid( npc &p )
 {
-    lesser_give_aid( p ); // Provide lesser aid to the player first
-
-    Character &player_character = get_player_character();
-    for( npc &guy : g->all_npcs() ) {
-        if( guy.is_walking_with() && rl_dist( guy.pos_bub(), player_character.pos_bub() ) < PICKUP_RANGE ) {
-            for( const bodypart_id &bp :
-                 guy.get_all_body_parts( get_body_part_flags::only_main ) ) {
-                guy.heal( bp, rng( 5, 15 ) );
-                if( guy.has_effect( effect_bleed, bp.id() ) ) {
-                    guy.remove_effect( effect_bleed, bp );
-                }
-            }
-        }
-    }
-
-    const int moves = to_moves<int>( 30_minutes );
-    player_character.assign_activity( ACT_WAIT_NPC, moves );
-    player_character.activity.str_values.push_back( p.get_name() );
-    p.add_effect( effect_currently_busy, 120_minutes );
+    aid_service( p, false, true );
 }
 
 void talk_function::give_aid( npc &p )
 {
-    Character &player_character = get_player_character();
-    for( const bodypart_id &bp :
-         player_character.get_all_body_parts( get_body_part_flags::only_main ) ) {
-        player_character.heal( bp, 5 * rng( 2, 5 ) );
-        if( player_character.has_effect( effect_bite, bp.id() ) ) {
-            player_character.remove_effect( effect_bite, bp );
-        }
-        if( player_character.has_effect( effect_bleed, bp.id() ) ) {
-            player_character.remove_effect( effect_bleed, bp );
-        }
-        if( player_character.has_effect( effect_infected, bp.id() ) ) {
-            player_character.remove_effect( effect_infected, bp );
-        }
-    }
-
-    const int moves = to_moves<int>( 30_minutes );
-    player_character.assign_activity( ACT_WAIT_NPC, moves );
-    player_character.activity.str_values.push_back( p.get_name() );
-    p.add_effect( effect_currently_busy, 120_minutes );
+    aid_service( p, true, false );
 }
 
 void talk_function::give_all_aid( npc &p )
 {
-    give_aid( p ); // Provide aid to the player first
-
-    Character &player_character = get_player_character();
-    for( npc &guy : g->all_npcs() ) {
-        if( guy.is_walking_with() && rl_dist( guy.pos_bub(), player_character.pos_bub() ) < PICKUP_RANGE ) {
-            for( const bodypart_id &bp :
-                 guy.get_all_body_parts( get_body_part_flags::only_main ) ) {
-                guy.heal( bp, 5 * rng( 2, 5 ) );
-                if( guy.has_effect( effect_bite, bp.id() ) ) {
-                    guy.remove_effect( effect_bite, bp );
-                }
-                if( guy.has_effect( effect_bleed, bp.id() ) ) {
-                    guy.remove_effect( effect_bleed, bp );
-                }
-                if( guy.has_effect( effect_infected, bp.id() ) ) {
-                    guy.remove_effect( effect_infected, bp );
-                }
-            }
-        }
-    }
-
-    const int moves = to_moves<int>( 60_minutes );
-    player_character.assign_activity( ACT_WAIT_NPC, moves );
-    player_character.activity.str_values.push_back( p.get_name() );
-    p.add_effect( effect_currently_busy, 240_minutes );
+    aid_service( p, true, true );
 }
 
 static void generic_barber( const std::string &mut_type )
 {
+    if( &scoped_mission_player::get() != &get_avatar() ) {
+        // The guest picked the style in their own dialogue before paying.
+        return;
+    }
     uilist hair_menu;
     std::string menu_text;
     if( mut_type == "hair_style" ) {
@@ -807,30 +862,27 @@ void talk_function::barber_hair( npc &/*p*/ )
 
 void talk_function::buy_haircut( npc &p )
 {
-    Character &player_character = get_player_character();
+    Character &player_character = scoped_mission_player::get();
     player_character.add_morale( morale_haircut, 5, 5, 720_minutes, 3_minutes );
     const int moves = to_moves<int>( 20_minutes );
-    player_character.assign_activity( ACT_WAIT_NPC, moves );
-    player_character.activity.str_values.push_back( p.get_name() );
-    add_msg( m_good, _( "%s gives you a decent haircut…" ), p.get_name() );
+    start_npc_service( player_character, p, ACT_WAIT_NPC, moves );
+    player_character.add_msg_if_player( m_good, _( "%s gives you a decent haircut…" ), p.get_name() );
 }
 
 void talk_function::buy_shave( npc &p )
 {
-    Character &player_character = get_player_character();
+    Character &player_character = scoped_mission_player::get();
     player_character.add_morale( morale_shave, 10, 10, 360_minutes, 3_minutes );
     const int moves = to_moves<int>( 5_minutes );
-    player_character.assign_activity( ACT_WAIT_NPC, moves );
-    player_character.activity.str_values.push_back( p.get_name() );
-    add_msg( m_good, _( "%s gives you a decent shave…" ), p.get_name() );
+    start_npc_service( player_character, p, ACT_WAIT_NPC, moves );
+    player_character.add_msg_if_player( m_good, _( "%s gives you a decent shave…" ), p.get_name() );
 }
 
 void talk_function::morale_chat_activity( npc &p )
 {
-    Character &player_character = get_player_character();
-    const int moves = to_moves<int>( 10_minutes );
-    player_character.assign_activity( ACT_SOCIALIZE, moves );
-    player_character.activity.str_values.push_back( p.get_name() );
+    Character &player_character = scoped_mission_player::get();
+    const int moves = to_moves<int>( socialize_duration );
+    start_npc_service( player_character, p, ACT_SOCIALIZE, moves );
     if( one_in( 3 ) ) {
         p.say( SNIPPET.random_from_category( "npc_socialize" ).value_or( translation() ).translated() );
     }
@@ -886,12 +938,23 @@ void talk_function::drop_items_in_place( npc &p )
     }
 }
 
+static void bind_follower( npc &person, const avatar &leader )
+{
+    if( &leader == &get_avatar() ) {
+        person.remove_value( "mp_follow_player" );
+    } else {
+        person.set_value( "mp_follow_player", static_cast<double>( leader.getID().get_value() ) );
+    }
+}
+
 void talk_function::follow( npc &p )
 {
+    avatar &leader = scoped_mission_player::get();
+    bind_follower( p, leader );
     g->add_npc_follower( p.getID() );
     p.set_attitude( NPCATT_FOLLOW );
     p.set_fac( faction_your_followers );
-    get_player_character().cash += p.cash;
+    leader.cash += p.cash;
     p.cash = 0;
     if( !p.custom_profession.empty() ) {
         p.custom_profession.clear();
@@ -900,6 +963,7 @@ void talk_function::follow( npc &p )
 
 void talk_function::follow_only( npc &p )
 {
+    bind_follower( p, scoped_mission_player::get() );
     p.set_attitude( NPCATT_FOLLOW );
 }
 
@@ -1108,6 +1172,167 @@ bool npc_trading::pay_npc( npc &np, int cost )
     return npc_trading::trade( np, cost, _( "Pay:" ) );
 }
 
+namespace
+{
+bool lesson_participant( const Character &person, const map &here )
+{
+    static const efftype_id suspended( "npc_suspend" );
+    return person.getID().is_valid() && here.inbounds( person.pos_abs() ) &&
+           !person.is_dead_state() && !person.in_sleep_state() &&
+           ( person.is_avatar() || ( person.is_npc() && !person.has_effect( suspended ) &&
+                                     realtime::npc_available_for_dialogue( static_cast<const npc &>( person ) ) ) );
+}
+
+bool lesson_reachable( const Character &teacher, const Character &student, const map &here,
+                       bool seminar )
+{
+    return teacher.posz() == student.posz() &&
+           ( seminar ? student.can_hear( teacher.pos_bub( here ), teacher.get_shout_volume() ) :
+             realtime::within_interaction_reach( teacher, student, here ) );
+}
+
+bool still_attending( const Character &person, const map &here )
+{
+    const auto &act = person.activity;
+    return act.realtime_lesson() && act.placement == person.pos_abs() &&
+           act.position >= 0 && act.position < 1000 && act.moves_left > 0 &&
+           act.moves_left <= act.moves_total && lesson_participant( person, here ) &&
+           ( person.is_avatar() || static_cast<const npc &>( person ).has_player_activity() );
+}
+
+// The native roster stores student IDs on the teacher and the teacher ID on
+// both sides. Match the entire group before advancing or awarding any credit.
+int lesson_rate( Character &teacher, const std::vector<Character *> &participants,
+                 const map &here, std::vector<Character *> &group )
+{
+    const auto &lesson = teacher.activity;
+    if( lesson.id() != ACT_TRAIN_TEACHER || !still_attending( teacher, here ) ||
+        lesson.index != teacher.getID().get_value() || lesson.values.empty() ||
+        lesson.values.size() >= participants.size() || lesson.str_values.size() != 2 ||
+        ( lesson.str_values[1] != "seminar" && lesson.str_values[1] != "individual" ) ||
+        !( skill_id( lesson.name ).is_valid() || proficiency_id( lesson.name ).is_valid() ||
+           matype_id( lesson.name ).is_valid() || spell_id( lesson.name ).is_valid() ) ) {
+        return 0;
+    }
+    const auto rate = []( const Character &person ) {
+        return std::max( 1, static_cast<int>( person.get_speed() *
+                         person.exertion_adjusted_move_multiplier( person.activity.exertion_level() ) ) );
+    };
+    group.push_back( &teacher );
+    int speed = rate( teacher );
+    for( const int id : lesson.values ) {
+        const auto found = std::find_if( participants.begin(), participants.end(), [id]( const Character *p ) {
+            return p->getID().get_value() == id;
+        } );
+        if( found == participants.end() || std::find( group.begin(), group.end(), *found ) != group.end() ) {
+            return 0;
+        }
+        Character &student = **found;
+        const auto &act = student.activity;
+        if( act.id() != ACT_TRAIN || !still_attending( student, here ) ||
+            act.index != lesson.index || act.name != lesson.name ||
+            act.moves_left != lesson.moves_left || act.moves_total != lesson.moves_total ||
+            act.position != lesson.position || act.str_values.size() != 3 ||
+            act.str_values[1] != lesson.str_values[1] || act.values.size() != 1 ||
+            !lesson_reachable( teacher, student, here, lesson.str_values[1] == "seminar" ) ) {
+            return 0;
+        }
+        group.push_back( &student );
+        speed = std::min( speed, rate( student ) );
+    }
+    return speed;
+}
+
+void leave_lesson( Character &person )
+{
+    if( person.is_npc() && static_cast<npc &>( person ).has_player_activity() ) {
+        static_cast<npc &>( person ).revert_after_activity();
+    } else {
+        person.activity = player_activity();
+    }
+}
+} // namespace
+
+std::optional<std::int64_t> realtime::lesson_remaining_ms( game &owner, map &here, Character &actor )
+{
+    std::vector<Character *> participants{ &actor };
+    Character *teacher = &actor;
+    for( npc &person : owner.all_npcs() ) {
+        if( person.activity.realtime_lesson() ) {
+            participants.push_back( &person );
+            if( person.getID().get_value() == actor.activity.index ) {
+                teacher = &person;
+            }
+        }
+    }
+    std::vector<Character *> group;
+    const int rate = lesson_rate( *teacher, participants, here, group );
+    if( rate == 0 || std::find( group.begin(), group.end(), &actor ) == group.end() ) {
+        return std::nullopt;
+    }
+    return ( 1000LL * actor.activity.moves_left - actor.activity.position + rate - 1 ) / rate;
+}
+
+void realtime::advance_lessons( const std::vector<Character *> &participants, map &here,
+                                std::int64_t work_ms )
+{
+    std::vector<Character *> attended;
+    for( Character *teacher : participants ) {
+        if( teacher->activity.id() != ACT_TRAIN_TEACHER ) {
+            continue;
+        }
+        std::vector<Character *> group;
+        const int rate = lesson_rate( *teacher, participants, here, group );
+        if( rate == 0 ) {
+            continue;
+        }
+        attended.insert( attended.end(), group.begin(), group.end() );
+        // position carries thousandths of a move through save/load. Only the
+        // teacher spends the time budget, even for an NPC-only seminar.
+        const auto credit = teacher->activity.position + rate * work_ms;
+        const auto left = teacher->activity.moves_left - credit / 1000;
+        for( Character *person : group ) {
+            person->set_activity_level( person->activity.exertion_level() );
+            person->activity.moves_left = static_cast<int>( std::max<std::int64_t>( 0, left ) );
+            person->activity.position = static_cast<int>( credit % 1000 );
+        }
+        if( left > 0 ) {
+            continue;
+        }
+        // Detach all activities before rewards can send events or start new work.
+        std::vector<player_activity> finished;
+        for( Character *person : group ) {
+            finished.push_back( person->activity );
+            leave_lesson( *person );
+        }
+        // NPC completion messages belong to the player in this lesson too.
+        const auto player = std::find_if( group.begin(), group.end(), []( const Character *p ) {
+            return p->is_avatar();
+        } );
+        const auto recipient = [&]( Character *person ) {
+            return person->is_avatar() || player == group.end() ? person : *player;
+        };
+        {
+            const scoped_player_messages personal( recipient( teacher ) );
+            activity_handlers::teach_finish( &finished.front(), teacher );
+        }
+        for( size_t i = 1; i < group.size(); ++i ) {
+            const scoped_player_messages personal( recipient( group[i] ) );
+            activity_handlers::finish_training_subject( &finished[i], group[i] );
+        }
+    }
+    for( Character *person : participants ) {
+        if( person->activity.realtime_lesson() &&
+            std::find( attended.begin(), attended.end(), person ) == attended.end() ) {
+            if( person->is_avatar() ) {
+                person->cancel_activity();
+            } else {
+                leave_lesson( *person );
+            }
+        }
+    }
+}
+
 void talk_function::start_training_npc( npc &p )
 {
     teach_domain d;
@@ -1143,7 +1368,11 @@ void talk_function::start_training_seminar( npc &p )
         return n.is_player_ally() && n.is_following() && n.can_hear( p.pos_bub(), p.get_shout_volume() );
     } );
     std::vector<Character *> students;
+    std::vector<shared_ptr_fast<npc>> keep_followers;
     for( npc *n : followers ) {
+        if( n && get_creature_tracker().continuous_projection() ) {
+            keep_followers.push_back( g->shared_from( *n ) );
+        }
         if( n && p.getID() != n->getID() ) {
             students.push_back( n );
         }
@@ -1177,12 +1406,47 @@ void talk_function::start_training_seminar( npc &p )
     for( int sel : selected ) {
         picked.emplace_back( students[sel] );
     }
-    start_training_gen( p, picked, d );
+    start_training_gen( p, picked, d, true );
 }
 
 void talk_function::start_training_gen( Character &teacher, std::vector<Character *> &students,
-                                        teach_domain &d )
+                                        teach_domain &d, bool seminar, int guest_quote,
+                                        const std::string &guest_class )
 {
+    const bool live = get_creature_tracker().continuous_projection();
+    std::vector<shared_ptr_fast<npc>> keep_alive;
+    std::optional<realtime::scoped_menu_target> keep_roster;
+    const auto ready = [&]( Character &person ) {
+        return !person.activity && lesson_participant( person, get_map() ) &&
+               ( person.is_avatar() || g->shared_from( static_cast<npc &>( person ) ) );
+    };
+    const auto can_start = [&] {
+        return !realtime::modal_input_interrupted() && ready( teacher ) &&
+               std::all_of( students.begin(), students.end(), [&]( Character *student ) {
+            return ready( *student ) && lesson_reachable( teacher, *student, get_map(), seminar );
+        } );
+    };
+    if( live ) {
+        if( students.empty() ) {
+            return;
+        }
+        std::set<int> ids{ teacher.getID().get_value() };
+        if( teacher.is_npc() ) {
+            keep_alive.push_back( g->shared_from( static_cast<npc &>( teacher ) ) );
+        }
+        for( Character *student : students ) {
+            if( !student || !ids.insert( student->getID().get_value() ).second ) {
+                return;
+            }
+            if( student->is_npc() ) {
+                keep_alive.push_back( g->shared_from( static_cast<npc &>( *student ) ) );
+            }
+        }
+        if( !can_start() ) {
+            return;
+        }
+        keep_roster.emplace( can_start );
+    }
     int cost = 0;
     time_duration time = 0_turns;
     std::string name;
@@ -1190,6 +1454,8 @@ void talk_function::start_training_gen( Character &teacher, std::vector<Characte
     const matype_id &style = d.style;
     const spell_id &sp_id = d.spell;
     const proficiency_id &proficiency = d.prof;
+    std::vector<int> multipliers;
+    std::string confirmed_class;
     int expert_multiplier = 1;
     bool player_is_student = false;
 
@@ -1210,6 +1476,11 @@ void talk_function::start_training_gen( Character &teacher, std::vector<Characte
             tmp_time = calc_ma_style_training_time( teacher, *student, style );
             name = style.str();
         } else if( sp_id != spell_id() ) {
+            if( live && ( !teacher.magic->knows_spell( sp_id ) ||
+                          ( !student->magic->knows_spell( sp_id ) &&
+                            !student->magic->can_learn_spell( *student, sp_id ) ) ) ) {
+                return;
+            }
             // already checked if can learn this spell in npctalk.cpp
             tmp_cost = calc_spell_training_cost( teacher, *student, sp_id );
             tmp_time = calc_spell_training_time( teacher, *student, sp_id );
@@ -1219,19 +1490,63 @@ void talk_function::start_training_gen( Character &teacher, std::vector<Characte
             expert_multiplier = knows ? temp_spell.get_level() -
                                 student->magic->get_spell( sp_id ).get_level() : 1;
         } else if( proficiency != proficiency_id() ) {
+            if( live && ( !teacher.has_proficiency( proficiency ) ||
+                          student->has_proficiency( proficiency ) ) ) {
+                return;
+            }
             tmp_cost = calc_proficiency_training_cost( teacher, *student, proficiency );
             tmp_time = calc_proficiency_training_time( teacher, *student, proficiency );
             name = proficiency.str();
         } else {
-            debugmsg( "start_training with no valid skill or style set" );
+            if( !live ) {
+                debugmsg( "start_training with no valid skill or style set" );
+            }
             return;
+        }
+        if( live ) {
+            if( expert_multiplier < 1 || tmp_time <= 0_turns ) {
+                return;
+            }
+            multipliers.push_back( expert_multiplier );
         }
         // use the slowest common denominator and combine cost
         cost += tmp_cost;
         time = std::max( time, tmp_time );
     }
 
-    if( !teacher.is_avatar() ) {
+    const bool guest_student = live && std::any_of( students.begin(), students.end(),
+    []( const Character *student ) {
+        return student->is_avatar() && student != &get_avatar();
+    } );
+    // Only the guest dialogue that owns this quote may settle it. Never
+    // enter the local avatar's payment or spell-class dialog on their behalf.
+    if( guest_student ) {
+        const bool spell_lesson = sp_id != spell_id() && name == sp_id.str();
+        const bool dialogue_only = cost || spell_lesson || ( style != matype_id() && name == style.str() );
+        if( cost != guest_quote || cost < 0 || students.size() != 1 || !teacher.is_npc() ||
+            ( dialogue_only && students.front() != &scoped_npc_customer::get() ) ) {
+            return;
+        }
+        if( spell_lesson ) {
+            const Character &student = *students.front();
+            const auto &required = sp_id->spell_class;
+            if( !student.magic->knows_spell( sp_id ) && required.str() != "NONE" &&
+                !student.has_trait( required ) ) {
+                confirmed_class = required.str();
+            }
+        }
+        if( guest_class != confirmed_class ) {
+            return;
+        }
+    } else if( live && player_is_student && sp_id != spell_id() && name == sp_id.str() ) {
+        Character &student = get_player_character();
+        const auto consent = student.magic->confirm_spell_class( sp_id.obj(), student );
+        if( !consent || !can_start() ) {
+            return;
+        }
+        confirmed_class = *consent;
+    }
+    if( !teacher.is_avatar() && !guest_student ) {
         npc &p = static_cast<npc &>( teacher );
         mission *miss = p.chatbin.mission_selected;
         const character_id &pid = get_player_character().getID();
@@ -1242,11 +1557,24 @@ void talk_function::start_training_gen( Character &teacher, std::vector<Characte
             return;
         }
     }
+    if( live && !can_start() ) {
+        return;
+    }
+    keep_roster.reset();
     const int teacher_id = teacher.getID().get_value();
     player_activity tact( ACT_TRAIN_TEACHER, to_moves<int>( time ), teacher_id, 0, name );
+    if( live ) {
+        tact.str_values = { "realtime_lesson", seminar ? "seminar" : "individual" };
+        tact.placement = teacher.pos_abs();
+    }
     for( Character *student : students ) {
         player_activity act( ACT_TRAIN, to_moves<int>( time ), teacher_id, 0, name );
-        act.values.push_back( expert_multiplier );
+        if( live ) {
+            act.str_values = tact.str_values;
+            act.str_values.push_back( student->is_avatar() ? confirmed_class : "" );
+            act.placement = student->pos_abs();
+        }
+        act.values.push_back( live ? multipliers[tact.values.size()] : expert_multiplier );
         student->assign_activity( act );
         tact.values.push_back( student->getID().get_value() );
     }

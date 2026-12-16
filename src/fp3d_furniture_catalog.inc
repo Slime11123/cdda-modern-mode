@@ -83,11 +83,12 @@ std::optional<kind> catalog_kind( const std::string &id )
         { "f_clay_mound_short", kind::udp_mound_short },
         { "f_clay_mound_tall", kind::udp_mound_tall },
         { "f_cleat", kind::udp_cleat },
+        { "f_clothing_rail", kind::udp_clothing_rail },
         { "f_coffin_c", kind::udp_closed_coffin },
         { "f_coffin_o", kind::udp_open_coffin },
         { "f_compact_ASRG_containment", kind::udp_generator },
         { "f_console", kind::udp_terminal },
-        { "f_console_broken", kind::udp_machine },
+        { "f_console_broken", kind::udp_terminal },
         { "f_control_station", kind::udp_machine },
         { "f_counter_gate_c", kind::udp_gate },
         { "f_counter_gate_o", kind::udp_gate },
@@ -1361,8 +1362,8 @@ const std::vector<part> *catalog_parts( kind shape )
                 { 0.f, 0.f, 0.26f, 0.26f, 1.53f, 1.8f, true },
                 { -0.15f, 0.f, 0.095f, 0.1f, 0.12f, 0.61f },
                 { 0.15f, 0.f, 0.095f, 0.1f, 0.12f, 0.61f },
-                { -0.31f, 0.f, 0.11f, 0.1f, 0.78f, 1.35f },
-                { 0.31f, 0.f, 0.11f, 0.1f, 0.78f, 1.35f },
+                { -.245f, 0.f, .11f, .10f, .78f, 1.35f },
+                { .245f, 0.f, .11f, .10f, .78f, 1.35f },
             };
             return &geometry;
         }
@@ -1461,6 +1462,21 @@ const std::vector<part> *catalog_parts( kind shape )
                 { 0.f, 0.f, 0.11f, 0.11f, 0.13f, 1.84f, true },
                 { 0.f, 0.f, 0.72f, 0.08f, 1.58f, 1.69f },
                 { 0.f, 0.f, 0.08f, 0.68f, 1.58f, 1.69f },
+            };
+            return &geometry;
+        }
+        case kind::udp_clothing_rail: {
+            static const std::vector<part> geometry{
+                { -.39f, 0, .055f, .055f, .14f, 1.66f, true },
+                { .39f, 0, .055f, .055f, .14f, 1.66f, true },
+                { 0, 0, .83f, .054f, 1.61f, 1.664f },
+                { 0, 0, .83f, .047f, .18f, .227f },
+                { -.39f, 0, .09f, .48f, .08f, .155f },
+                { .39f, 0, .09f, .48f, .08f, .155f },
+                { -.39f, -.19f, .095f, .095f, 0, .09f, true },
+                { -.39f, .19f, .095f, .095f, 0, .09f, true },
+                { .39f, -.19f, .095f, .095f, 0, .09f, true },
+                { .39f, .19f, .095f, .095f, 0, .09f, true },
             };
             return &geometry;
         }

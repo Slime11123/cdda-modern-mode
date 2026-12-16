@@ -104,18 +104,30 @@ std::vector<item_reference> active_item_cache::get()
     return all_cached_items;
 }
 
-std::vector<item_reference> active_item_cache::get_for_processing()
+std::vector<item_reference> active_item_cache::get_for_processing( int calendar_seconds )
 {
+    const auto batch_size = [calendar_seconds]( const auto &queue ) -> std::size_t {
+        const int period = queue.first;
+        const std::size_t count = queue.second.size();
+        // One-turn devices run on the action clock, even if the calendar did not advance.
+        if( period == 1 || calendar_seconds >= period ) {
+            return count;
+        }
+        if( calendar_seconds <= 0 || count == 0 ) {
+            return 0;
+        }
+        // Native iteration includes the entry at index count / period.
+        return count * calendar_seconds / period + 1;
+    };
     std::vector<item_reference> items_to_process;
     items_to_process.reserve( std::accumulate( active_items.begin(), active_items.end(), std::size_t{ 0 },
-    []( size_t prev, const auto & kv ) {
-        return prev + kv.second.size() / static_cast<size_t>( kv.first );
+    [&]( std::size_t prev, const auto & kv ) {
+        return prev + batch_size( kv );
     } ) );
     for( std::pair<const int, std::list<item_reference>> &kv : active_items ) {
-        // Rely on iteration logic to make sure the number is sane.
-        int num_to_process = kv.second.size() / kv.first;
+        std::size_t num_to_process = batch_size( kv );
         std::list<item_reference>::iterator it = kv.second.begin();
-        for( ; it != kv.second.end() && num_to_process >= 0; ) {
+        for( ; it != kv.second.end() && num_to_process > 0; ) {
             if( it->item_ref ) {
                 items_to_process.push_back( *it );
                 --num_to_process;

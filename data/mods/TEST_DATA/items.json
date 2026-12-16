@@ -196,6 +196,13 @@
     "color": "white"
   },
   {
+    "id": "test_counted_rag_bundle",
+    "type": "ITEM",
+    "copy-from": "test_rag_bundle",
+    "name": "TEST stack of tied rags",
+    "stackable": true
+  },
+  {
     "id": "test_knotted_string_ball",
     "type": "ITEM",
     "category": "spare_parts",

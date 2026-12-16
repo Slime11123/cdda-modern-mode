@@ -3,6 +3,27 @@
 #include "calendar.h"
 #include "cata_catch.h"
 
+TEST_CASE( "calendar_boundaries_across_realtime_steps", "[calendar][realtime][nogame]" )
+{
+    const auto midnight = calendar::turn_zero + 1_days;
+    int count = 0;
+    const auto visit = [&]( const time_point &at ) {
+        CHECK( at == midnight + count * 5_minutes );
+        ++count;
+    };
+    calendar::for_each_boundary( midnight - 2_seconds, midnight, 5_minutes, visit );
+    calendar::for_each_boundary( midnight, midnight + 11_minutes, 5_minutes, visit );
+    calendar::for_each_boundary( midnight, midnight, 5_minutes, visit );
+    calendar::for_each_boundary( midnight, midnight + 1_days, 0_turns, visit );
+    CHECK( count == 3 );
+    calendar::for_each_boundary( calendar::turn_zero - 1_turns, calendar::turn_zero, 1_days,
+    [&]( const time_point &at ) {
+        CHECK( at == calendar::turn_zero );
+        ++count;
+    } );
+    CHECK( count == 4 );
+}
+
 TEST_CASE( "time_duration_to_string", "[calendar][nogame]" )
 {
     calendar::set_season_length( 91 );

@@ -23,6 +23,25 @@ static const ter_str_id ter_t_wall( "t_wall" );
 class cata_tiles_test_helper
 {
     public:
+#if defined(ENABLE_FP3D)
+        static auto overlapping_sprites( const point &pixel ) {
+            const tripoint_abs_ms back( 3, 5, 0 );
+            const tripoint_abs_ms front( 3, 6, 0 );
+            texture face( nullptr, SDL_Rect{ 0, 0, 2, 1 } );
+            auto alpha = std::make_shared<sprite_alpha_mask>();
+            alpha->width = 2;
+            alpha->height = 1;
+            alpha->pixels = { true, false };
+            face.set_alpha( alpha );
+            const SDL_FRect rect{ 0, 0, 16, 16 };
+            const cata_tiles::monster_sprite_hit layer{ front, nullptr, face, rect, 0,
+                    SDL_FLIP_HORIZONTAL, 22, 4.f };
+            return cata_tiles::collect_sprite_hits( {
+                { back, nullptr, texture(), rect, 0, SDL_FLIP_NONE, 11 },
+                layer, layer
+            }, pixel );
+        }
+#endif
         static void get_connect_values( const tripoint &p, int &subtile, int &rotation,
                                         const std::bitset<NUM_TERCONN> &connect_group,
                                         const std::bitset<NUM_TERCONN> &rotate_to_group ) {
@@ -30,6 +49,28 @@ class cata_tiles_test_helper
                                             rotate_to_group, {} );
         }
 };
+
+#if defined(ENABLE_FP3D)
+TEST_CASE( "realtime_pixel_pick_respects_alpha_layer_order_and_walk_shear",
+           "[fp3d][context_2d][realtime_native]" )
+{
+    const auto transparent = cata_tiles_test_helper::overlapping_sprites( point( 2, 2 ) );
+    REQUIRE( transparent.size() == 1 );
+    CHECK( transparent.front().second == 11 );
+    const auto stack = cata_tiles_test_helper::overlapping_sprites( point( 10, 2 ) );
+    REQUIRE( stack.size() == 2 );
+    CHECK( stack.front().second == 22 );
+    CHECK( stack.back().second == 11 );
+    CHECK( stack.front().first != stack.back().first );
+    const auto sheared = cata_tiles_test_helper::overlapping_sprites( point( 10, 15 ) );
+    REQUIRE( sheared.size() == 1 );
+    CHECK( sheared.front().second == 11 );
+    const auto edge = cata_tiles_test_helper::overlapping_sprites( point( 18, 15 ) );
+    REQUIRE( edge.size() == 1 );
+    CHECK( edge.front().second == 22 );
+    CHECK( cata_tiles_test_helper::overlapping_sprites( point( -2, 1 ) ).empty() );
+}
+#endif
 
 TEST_CASE( "walls_should_be_unconnected_without_nearby_walls", "[multitile][connects]" )
 {

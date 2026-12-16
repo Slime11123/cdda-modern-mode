@@ -18,6 +18,7 @@
 #include "fp3d_input.h"
 #include "fp3d_modern_ui.h"
 #include "fp3d_survival_style.h"
+#include "fp3d_ui_language.h"
 #include "game.h"
 #include "imgui/imgui.h"
 #include "input_context.h"
@@ -140,14 +141,23 @@ class guide_window : public cataimgui::window
 
         void draw() override {
             const palette::scoped_theme theme( 1.f );
-            const float scale = fp3d_modern_ui::scale_percent() / 100.f;
+            const int zoom = fp3d_modern_ui::scale_percent();
+            const float scale = zoom / 100.f;
             const ImVec2 screen = ImGui::GetIO().DisplaySize;
             const float padding = std::clamp( 12.f * scale, 5.f, screen.x * .025f + 5.f );
             ImGui::PushStyleVar( ImGuiStyleVar_WindowPadding, ImVec2( padding, padding ) );
             ImGui::PushStyleVar( ImGuiStyleVar_FrameRounding, 3.f );
             ImGui::PushStyleVar( ImGuiStyleVar_ChildRounding, 4.f );
             ImGui::PushStyleVar( ImGuiStyleVar_ItemSpacing, ImVec2( padding * .65f, padding * .65f ) );
+            ImFont *zoom_font = get_bounds().w * screen.x - 2 * padding >= 360.f * scale ?
+                                cataimgui::survival_font( zoom ) : nullptr;
+            if( zoom_font ) {
+                ImGui::PushFont( zoom_font );
+            }
             cataimgui::window::draw();
+            if( zoom_font ) {
+                ImGui::PopFont();
+            }
             ImGui::PopStyleVar( 4 );
         }
 
@@ -233,10 +243,22 @@ class guide_window : public cataimgui::window
             ImGui::TextWrapped( "%s", label.c_str() );
         }
 
+        void draw_fire_mode_help( const input_context &modern ) {
+            binding( modern, "FP3D_RELOAD" );
+            ImGui::TextWrapped( "%s", fp3d_ui::text(
+                                    "Tap to reload. Hold to choose compatible ammunition from your inventory. Click a sector to confirm or press Esc to cancel.",
+                                    "短按换弹，长按打开轮盘，选择随身携带的可用弹药。点击扇区确认，按 Esc 取消。" ) );
+            binding( modern, "FP3D_FIRE_MODE" );
+            ImGui::TextWrapped( "%s", fp3d_ui::text(
+                                    "With modern controls, this key cycles the firing modes available on the wielded weapon (such as semi-auto and full-auto). It works in turn-based and Modern Real-Time worlds.",
+                                    "使用现代键位时，此键在手持武器支持的射击模式间切换，例如半自动和全自动。回合制和现代实时制均可用。" ) );
+        }
+
         void draw_bindings( int order ) {
             const input_context native = get_default_mode_input_context();
             const bool use_native = mode.classic();
-            const input_context active = use_native ? native : mode.three_d ? fp3d_input::context() :
+            const input_context active = use_native ? native :
+                                         mode.controls == fp3d_input::mode::first_person_3d ? fp3d_input::context() :
                                          fp3d_input::modern_2d_context();
             if( order == 0 || order == 1 || order == 2 ) {
                 palette::title( _( "Current controls" ) );
@@ -257,6 +279,10 @@ class guide_window : public cataimgui::window
                                                     "MODERN_2D_EAST", "MODERN_2D_WAIT" } ) {
                             binding( active, action );
                         }
+                    }
+                    if( !use_native ) {
+                        binding( active, "FP3D_CROUCH" );
+                        binding( active, "FP3D_PRONE" );
                     }
                     binding( use_native ? native : active, use_native ? "examine" : "FP3D_INTERACT" );
                 }
@@ -282,7 +308,6 @@ class guide_window : public cataimgui::window
                 }
                 if( mode.three_d && !use_native && order == 13 ) {
                     binding( active, "FP3D_ATTACK" );
-                    binding( active, "FP3D_RELOAD" );
                     if( !mode.overhead ) {
                         binding( active, "FP3D_AIM" );
                     }
@@ -290,6 +315,11 @@ class guide_window : public cataimgui::window
                 if( order == 12 ) {
                     binding( input_context( "LIST_ITEMS", keyboard_mode::keycode ), "COMPARE" );
                 } else if( order == 13 ) {
+                    if( use_native ) {
+                        binding( native, action_ident( ACTION_SELECT_FIRE_MODE ) );
+                    } else {
+                        draw_fire_mode_help( active );
+                    }
                     const input_context target( "TARGET", keyboard_mode::keycode );
                     for( const char *action : { "AIM", "FIRE", "AIMED_SHOT", "CAREFUL_SHOT", "PRECISE_SHOT" } ) {
                         binding( target, action );
@@ -325,7 +355,7 @@ class guide_window : public cataimgui::window
 
             const input_context modern = fp3d_input::context();
             for( const char *action : { "FP3D_FORWARD", "FP3D_BACKWARD", "FP3D_LEFT", "FP3D_RIGHT",
-                                        "FP3D_RUN", "FP3D_CROUCH", "FP3D_WAIT" } ) {
+                                        "FP3D_RUN", "FP3D_CROUCH", "FP3D_PRONE", "FP3D_WAIT" } ) {
                 binding( modern, action );
             }
 
@@ -336,6 +366,9 @@ class guide_window : public cataimgui::window
                                    "Hold Interact to see the available actions." ) :
                                 _( "Tap Interact for the default action or hold it for more choices. "
                                    "Tap Pickup to collect items, or hold it to browse nearby items." ) );
+            ImGui::TextWrapped( "%s", fp3d_ui::text(
+                                    "In Modern Real-Time, point at an accessible locker within reach. Tap Interact (default E) to open Quick Pickup, even for a single item. Hold the same key for the action wheel. Time keeps passing in both menus.",
+                                    "现代实时模式下，对准身旁可取物的锁柜，短按互动键（默认 E）打开简易拾取。柜里只有一件物品也会打开。长按同一按键可打开智能操作轮盘。两个界面里时间都会继续推进。" ) );
             binding( modern, "FP3D_INTERACT" );
             if( overhead ) {
                 binding( modern, "FP3D_HIGHLIGHT" );
@@ -343,10 +376,11 @@ class guide_window : public cataimgui::window
                 binding( native, action_ident( ACTION_SEC_SELECT ) );
                 binding( native, action_ident( ACTION_FIRE ) );
             } else {
-                for( const char *action : { "FP3D_PICKUP", "FP3D_ATTACK", "FP3D_AIM", "FP3D_RELOAD" } ) {
+                for( const char *action : { "FP3D_PICKUP", "FP3D_ATTACK", "FP3D_AIM" } ) {
                     binding( modern, action );
                 }
             }
+            draw_fire_mode_help( modern );
             for( const char *action : { "FP3D_PANEL", "FP3D_ACTIONS", "FP3D_MAP" } ) {
                 binding( modern, action );
             }
@@ -425,9 +459,8 @@ class guide_window : public cataimgui::window
         void draw_controls() override {
             displayed = true;
             const float available = ImGui::GetContentRegionAvail().x;
-            const float scale = std::min( fp3d_modern_ui::scale_percent() / 100.f,
-                                          std::max( .70f, available / 360.f ) );
-            ImGui::SetWindowFontScale( scale );
+            const int zoom = fp3d_modern_ui::scale_percent();
+            const float scale = std::min( zoom / 100.f, std::max( .70f, available / 360.f ) );
             const bool compact = available < 660.f * scale;
             const float gap = ImGui::GetStyle().ItemSpacing.x;
             const float button_width = ImGui::GetFrameHeight();
@@ -479,8 +512,7 @@ class guide_window : public cataimgui::window
             }
             ImGui::PushStyleColor( ImGuiCol_Text, palette::color( palette::accent ) );
             ImGui::BeginDisabled( current == 0 );
-            ImGui::Button( _( "Previous page" ) );
-            if( clicked_item() ) {
+            if( ImGui::Button( _( "Previous page" ) ) ) {
                 turn_page( -1 );
             }
             ImGui::EndDisabled();
@@ -488,8 +520,7 @@ class guide_window : public cataimgui::window
             ImGui::Text( "%d / %d", current + 1, static_cast<int>( chapters.size() ) );
             ImGui::SameLine();
             ImGui::BeginDisabled( current + 1 == static_cast<int>( chapters.size() ) );
-            ImGui::Button( _( "Next page" ) );
-            if( clicked_item() ) {
+            if( ImGui::Button( _( "Next page" ) ) ) {
                 turn_page( 1 );
             }
             ImGui::EndDisabled();
@@ -503,6 +534,84 @@ void show( std::vector<chapter> chapters, bool first_visit )
     if( chapters.empty() ) {
         return;
     }
+    chapters.insert( std::next( chapters.begin() ), {
+        -1, fp3d_ui::text( "Game modes", "游戏模式" ),
+        {
+            fp3d_ui::text(
+                "<color_yellow>Classic turn-based</color>\nTime advances when you take an action that costs time, such as moving, waiting, or using an item. Standing still without issuing a command gives you time to plan.",
+                "<color_yellow>原版回合制</color>\n移动、等待、使用物品等耗时行动会推进游戏时间。停在原地不下指令，可以先观察和规划。" ),
+            fp3d_ui::text(
+                "<color_yellow>Modern Real-Time</color>\nWhile active play is running, time and nearby creatures keep moving even if you stand still. In solo and multiplayer, work such as reading and crafting takes one tenth of its normal duration, with a minimum of 2 real seconds. Day length does not affect these timers.",
+                "<color_yellow>现代实时制</color>\n正常游玩时，即使角色停在原地，时间也会继续走，附近生物仍会行动。单人和联机时，阅读、制作等工作用时缩短为原来的十分之一，最少需要现实 2 秒，不受游戏日长度影响。" ),
+            fp3d_ui::text(
+                "<color_yellow>Death in solo Modern Real-Time</color>\nYour world and character save are kept. Choose Respawn to return with the same character, or New character to start a separate survivor in this world. You can also save and return to the main menu, then load the original character to choose again. Keep inventory on death lets the original survivor retain equipment and carried items. When off, look for them in the corpse. A new survivor starts with their own gear.",
+                "<color_yellow>单人现代实时制下的死亡</color>\n死亡后会保留世界和角色存档。选择「复活」继续使用原角色，或选「新建角色」在同一世界另建幸存者。也可以保存后返回主菜单，下次载入原角色时再选。开启「死亡不掉落」后，原角色复活时保留装备和随身物品。关闭时可回到遗体处找回物品。新角色使用自己的初始装备。" ),
+            fp3d_ui::text(
+                "<color_yellow>2D driving in Modern Real-Time</color>\nOpen Vehicle Devices from the driver seat to take control. While driving, use the wheel to raise, lower or cancel cruise speed. You can steer while cruising. Manual acceleration, reversing or braking cancels cruise control.",
+                "<color_yellow>现代实时模式下的 2D 驾驶</color>\n坐在驾驶座上，打开「载具设备」即可接管车辆。驾驶时可以在轮盘里提高或降低巡航目标速度，也可以取消巡航。巡航中仍可转向，手动加速、倒车或刹车会取消巡航。" ),
+            fp3d_ui::text(
+                "<color_yellow>Moving inside a vehicle</color>\nIn Modern Real-Time, aim at a free seat or aisle as a passenger. Hold Interact (default E) in 3D or right-click in 2D and choose Walk Here Inside Vehicle. You can change seats while the vehicle moves. To get out, wait for a full stop and select a clear spot next to you.",
+                "<color_yellow>车内移动</color>\n现代实时模式下，乘客可以对准空座位或过道，在 3D 视角长按互动键（默认 E），或在 2D 视角点击右键，选择「在车内走到这里」。行驶中也能换座。下车时先等车辆停稳，再选择身旁的安全空地。" ),
+            fp3d_ui::text(
+                "<color_yellow>Loading furniture and harnessing animals</color>\nIn Modern Real-Time, stop the vehicle and stand next to an empty cargo space with furniture tie-downs. Use the vehicle menu to choose nearby furniture or a clear spot to unload it. At a yoke, choose a friendly animal within reach. The world keeps moving while you choose.",
+                "<color_yellow>装卸家具与使用挽具</color>\n现代实时模式下，先停稳车辆。站在带家具固定装置的空货舱旁，从载具菜单选择附近的家具。卸货时选择一处空地。站在挽具旁，可以选择身边的友好动物来拉车。选择期间世界仍会继续运行。" ),
+            fp3d_ui::text(
+                "<color_yellow>Seed drills and animal carriers</color>\nStop beside the implement. Choose the seed type and quantity from the vehicle menu. Excess seeds stay in your inventory. At an animal carrier, select a nearby creature. If the stall is blocked when releasing it, choose a clear tile nearby.",
+                "<color_yellow>播种机和动物运输笼</color>\n停稳车辆，靠近设备。通过载具菜单选择种类和数量，播种机装不下的种子会留在身上。在动物运输笼旁可以选择附近的动物。放出动物时，如果原位被挡住，可以另选附近的空地。" ),
+            fp3d_ui::text(
+                "<color_yellow>Opening sealed containers</color>\nIn Modern Real-Time, right-click a container in Quick Pickup or Inventory and choose Open seal. For multiple pockets, pick the pocket number. Wield a container that could spill or set it on the ground first. To transfer liquid, right-click the liquid and choose Pour into.",
+                "<color_yellow>拆封容器</color>\n现代实时模式下，在简易拾取或背包中右键点击容器，选择「拆封」。有多个口袋时，按编号选择要拆开的口袋。容易洒出的容器需要先拿在手里或放到地上。转移液体时，右键点击液体并选择「倒入容器」。" ),
+            fp3d_ui::text(
+                "<color_yellow>Pouring a measured amount</color>\nIn Modern Real-Time, right-click a liquid in Quick Pickup or Inventory and choose Pour into. Set the quantity or leave it at 0 to fill as much as possible. Select a pocket in a carried or nearby container, including containers in cargo. To refill a parked vehicle, stand next to its tank and choose the vehicle and tank from the same list. You can also drag a liquid onto a pocket. Keep open buckets in hand or on the ground.",
+                "<color_yellow>按量倒入液体</color>\n现代实时模式下，在简易拾取或背包中右键点击液体，选择「倒入容器」。填写数量，或保留 0 尽量装满。选择随身、附近或货舱中容器的口袋，也可以直接把液体拖到指定口袋。要给车辆补液，停稳后站到储罐旁，在同一列表里按车名和相对位置选择储罐。敞口桶需要拿在手上或放在地上。" ),
+            fp3d_ui::text(
+                "<color_yellow>Emptying a container</color>\nIn Modern Real-Time, right-click the liquid inside an open container. Choose Pour on the ground and select a direction, or choose Pour into to fill a nearby keg. Enter a quantity before choosing the destination. Zero transfers as much as possible. Liquid poured on ordinary ground gets dirty. If you stop, the rest stays in the original container.",
+                "<color_yellow>倒出容器里的液体</color>\n现代实时模式下，右键点击已开封容器里的液体。选择「倒在地上」后指定方向，或从「倒入容器」中选择身旁的储液桶。先填数量再选目标，0 表示尽量倒出。倒在普通地面上的液体会变脏。中途停止时，剩余液体留在原容器内。" ),
+            fp3d_ui::text(
+                "<color_yellow>Charcoal kilns and grain stooks</color>\nIn Modern Real-Time, examine a kiln to load wood or bone and light it. Empty any containers first. After 24 in-game hours, tap Interact to browse the charcoal. At an outdoor stooking spot, load fresh grain and stand it up. Examine it after 14 in-game days to take it down. Hold Interact for the full menu.",
+                "<color_yellow>炭窑与晾谷架</color>\n现代实时模式下，检查炭窑可以装入木料或骨料并点火。请先清空原料容器。烧制满 24 个游戏小时后，短按互动键查看木炭。到室外晾晒点装入新鲜谷物，架起后等 14 个游戏日，再次检查即可收取。长按互动键打开完整菜单。" ),
+            fp3d_ui::text(
+                "<color_yellow>Mills and smoking racks</color>\nIn Modern Real-Time, examine the equipment to load it. Start the mill with complete batches of grain or add charcoal and light the rack. Both take six in-game hours. Stopping early leaves the ingredients in place. Charcoal already burned is lost.",
+                "<color_yellow>磨坊与烟熏架</color>\n现代实时模式下，检查设备即可装料。磨坊凑够一批原料后就能启动，烟熏架需要加入木炭再点火。两种设备加工都需要游戏内六小时。中途停机可取回原料，已消耗的木炭不会退还。" ),
+            fp3d_ui::text(
+                "<color_yellow>Collecting maple sap</color>\nIn Modern Real-Time, examine a maple with a drill, a hammer and a spile nearby. Choose the spile and a container. Sap collects in late winter and early spring, even when you stay nearby. Examine the tapped tree to collect a measured amount, change the container or remove the spile with a hammer.",
+                "<color_yellow>采集枫树汁</color>\n现代实时模式下，在附近备好钻孔工具、锤击工具和采汁嘴，检查枫树，选择采汁嘴与收集容器。冬末和初春会产汁，留在附近也能收集。再次检查枫树可以按量取汁、更换容器，或用锤击工具拆下采汁嘴。" ),
+            fp3d_ui::text(
+                "<color_yellow>Fermentation vats and digesters</color>\nIn Modern Real-Time, examine the vat and choose an open container and the amount to add. You can withdraw ingredients until you seal the vat. Once fermentation finishes, examine it to collect the products and draw the liquid. Digesters store up to five days of biogas after day 30. Collecting gas preserves fermentation progress.",
+                "<color_yellow>发酵桶与堆肥罐</color>\n现代实时模式下，检查设备，选择已开封的原料容器和投料份数。密封前可以取回原料。发酵完成后再次检查设备，收取产物并按量取液。堆肥罐在第 30 天后开始积存沼气，最多存五天的量。集气会保留发酵进度。" ),
+            fp3d_ui::text(
+                "<color_yellow>Water sources and kegs</color>\nIn Modern Real-Time, examine a pump, dispenser or keg. Choose a destination and enter how many servings to take. The default fills as much as possible. To refill a keg, select the bottle to pour from. If you stop, only the transferred amount is deducted. Drinking uses one serving when you finish.",
+                "<color_yellow>水源与储液桶</color>\n现代实时模式下，检查水泵、饮水机或储液桶，选择去向后输入取用份数。默认尽量装满。给储液桶补液时，先选要倒出的那瓶饮料。中途停止只扣已转移的份数，直接饮用则在喝完后扣一份。" ),
+            fp3d_ui::text(
+                "<color_yellow>Drawing from a vehicle tank</color>\nIn Modern Real-Time, stop the vehicle, select the tank and destination, then enter the amount. The default is the most you can transfer. If the vehicle moves, the transfer stops. Liquid already moved stays at its destination.",
+                "<color_yellow>从车辆储罐按量取液</color>\n现代实时模式下，停稳车辆，选好储罐和去向，再输入转移数量。默认值为本次能转移的最大数量。车辆移动会中断操作，已经转出的液体保留在目标里。" ),
+            fp3d_ui::text(
+                "<color_yellow>Arcade machines</color>\nIn Modern Real-Time, switch on the powered machine and interact with that cabinet to choose a game. Stay beside it. The world keeps running while you play. Losing power or access to the cabinet ends play.",
+                "<color_yellow>街机</color>\n现代实时模式下，给街机接通电源并开机，与这台街机互动即可选择游戏。游玩时世界照常运行。断电或离开街机都会结束游玩。" ),
+            fp3d_ui::text(
+                "<color_yellow>Using a vehicle faucet</color>\nIn Modern Real-Time, stop the vehicle and stand by the faucet. Choose Have a drink or fill a container. Stay within reach until you finish. If interrupted, you keep the water already poured and an unfinished drink costs no water.",
+                "<color_yellow>使用车载水龙头</color>\n现代实时模式下，停稳车辆，靠近水龙头，选择喝水或往容器里装水。操作完成前请留在水龙头旁。中断时，已装入容器的水会保留，尚未喝完的一份不会扣除。" ),
+            fp3d_ui::text(
+                "<color_yellow>Purifying tank water</color>\nIn Modern Real-Time, stop beside the purifier and select Purify water in vehicle tank. If several tanks contain untreated water, choose one by position and energy cost. A funnel mounted with a purifier treats incoming rain and any untreated water already in the tank. Without enough power, the mixture stays untreated.",
+                "<color_yellow>车载净水</color>\n现代实时模式下，停稳车辆，在净水器旁选择净化车内储罐的水。若有多个储罐装着未净化的水，可按安装位置和耗电量选择。集雨漏斗与净水器装在同一位置时，会一起净化新收的雨水和罐内原有的污水。电量不足时，混合后的水仍需净化。" ),
+            fp3d_ui::text(
+                "<color_yellow>Taking items out of a bag</color>\nIn Modern Real-Time, right-click the bag in Quick Pickup or Inventory. Choose Take individual items to select a stack and quantity. Use Unload contents for one pocket or all available solids. Liquids and items in sealed or protected pockets stay in place. If your pockets are full, items may go into cargo at your position or onto the ground at your feet. In a moving vehicle, items that do not fit stay in the bag. They also stay there if the ground cannot accept them.",
+                "<color_yellow>取出包内物品</color>\n现代实时模式下，在简易拾取或背包里右键点击包，选择「按物品取出」可指定物品和数量。用「取出容器内物品」可选择一个口袋或全部可取的固体物品。液体、密封口袋和受保护口袋里的物品会留在原处。随身放不下时，优先使用脚下的车辆货位，其次放在脚边。车辆行驶中不会把物品扔到车外。没有合适落点时，物品留在原容器中。" ),
+            fp3d_ui::text(
+                "<color_yellow>Repeating a craft</color>\nIn Modern Real-Time, set the batch size in Crafting or at a workbench. Craft Selected Batch makes one batch. Repeat Selected Batch continues while the requirements are met. Cancel the activity to stop. If a finished batch needs more liquid storage, bring an open container and resume the project. You can also right-click the finished project and choose Collect into vehicle tank. Enter the amount for each nearby tank, then choose Collect batch. Use one liquid per tank. Other containers must hold any unassigned liquid. If the whole batch cannot fit, nothing is transferred.",
+                "<color_yellow>连续制作</color>\n现代实时模式下，在制作页或工作台设置批量。「制作所选批量」只做一批。「连续制作所选批量」会在条件满足时继续下一批，取消活动即可停止。成品装不下时，备好未密封的液体容器，再继续已完成的制作项目。也可以右键已完工的半成品，选择「收取到车辆储罐」，为附近各储罐填写份数，再选「收取整批」。每罐只能装一种液体，未分配的液体需要另备容器。整批装不下时，所有产物都会保留在制作项目中。" ),
+            fp3d_ui::text(
+                "<color_yellow>Moving a stack</color>\nIn Modern Real-Time, drop a stack on a bag to distribute it among its open pockets. Drop it on a numbered pocket to use only that pocket. Anything that does not fit stays at the source. Open sealed pockets separately.",
+                "<color_yellow>转移成堆物品</color>\n现代实时模式下，把一叠物品拖到包上，可以分装到多个未密封的口袋。拖到指定编号的口袋时，只会放入该口袋。放不下的部分留在原处。密封口袋需要先单独拆封。" ),
+            fp3d_ui::text(
+                "<color_yellow>Reading a memory card in Modern Real-Time</color>\nRight-click a powered reader and use Manage files to browse the reader and a compatible card. Choose Read e-book on either device to read directly from the card. Keep both devices within reach.",
+                "<color_yellow>现代实时模式下阅读存储卡</color>\n右键点击有电的阅读器，在「管理文件」中浏览本机和兼容的存储卡。右键点击任一设备，选择「阅读电子书」即可直接读卡。阅读期间两台设备都要在手边。" ),
+            fp3d_ui::text(
+                "<color_yellow>Choose a mode when creating a world</color>\nLeave Modern Real-Time off for turn-based play, or turn it on for real-time play. A new real-time world defaults to 50 real minutes per game day; you can adjust that in world creation. The simulation mode belongs to the world. Camera and control profiles are separate.",
+                "<color_yellow>在哪里选择</color>\n在「创建世界」里，关闭「现代实时模式」是原版回合制，打开则是现代实时制。新建实时世界默认现实 50 分钟过完游戏一天，可以在创建时调整。模式跟着世界走，切换视角或键位不会切换世界的时间规则。" )
+        },
+        chapter_view::current
+    } );
     const auto viewing = std::find_if( chapters.begin(), chapters.end(), []( const chapter &page ) {
         return page.core_order == 2;
     } );

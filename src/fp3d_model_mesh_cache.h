@@ -2,10 +2,16 @@
 #ifndef CATA_SRC_FP3D_MODEL_MESH_CACHE_H
 #define CATA_SRC_FP3D_MODEL_MESH_CACHE_H
 
+#include <algorithm>
 #include <cstddef>
+#include <cstdint>
+#include <vector>
 #include <map>
 #include <memory>
+#include <optional>
+#include <set>
 #include <utility>
+#include <tuple>
 #include "fp3d_geometry.h"
 
 namespace fp3d_geometry
@@ -37,12 +43,13 @@ class model_mesh_cache
                     return;
                 }
                 if( bytes > byte_limit - bytes_ || meshes_.size() >= model_limit ) {
-                    clear();
+                    trim( bytes );
                 }
-                found = meshes_.emplace( key, std::move( generated ) ).first;
+                found = meshes_.emplace( key, entry{ std::move( generated ), bytes, 0 } ).first;
                 bytes_ += bytes;
             }
-            append_mesh( output, found->second );
+            found->second.last_use = ++use_;
+            append_mesh( output, found->second.data );
         }
 
     private:
@@ -59,11 +66,39 @@ class model_mesh_cache
             bytes_ = 0;
         }
 
-        static constexpr std::size_t byte_limit = 8 * 1024 * 1024;
-        static constexpr std::size_t model_limit = 1024;
+        struct entry {
+            mesh data;
+            std::size_t bytes;
+            std::uint64_t last_use;
+        };
+        using meshes_type = std::map<Key, entry>;
+
+        void trim( std::size_t incoming ) {
+            // Keep the hot meshes when a city exceeds the cache budget.
+            // Trim in batches so a stream of new models does not sort per insertion.
+            std::vector<typename meshes_type::iterator> oldest;
+            oldest.reserve( meshes_.size() );
+            for( auto it = meshes_.begin(); it != meshes_.end(); ++it ) {
+                oldest.push_back( it );
+            }
+            std::sort( oldest.begin(), oldest.end(), []( auto left, auto right ) {
+                return left->second.last_use < right->second.last_use;
+            } );
+            const std::size_t byte_target = std::min( byte_limit * 3 / 4, byte_limit - incoming );
+            for( auto it : oldest ) {
+                if( bytes_ <= byte_target && meshes_.size() <= model_limit * 3 / 4 ) {
+                    break;
+                }
+                bytes_ -= it->second.bytes;
+                meshes_.erase( it );
+            }
+        }
+        static constexpr std::size_t byte_limit = 32 * 1024 * 1024;
+        static constexpr std::size_t model_limit = 2048;
         std::pair<unsigned, std::size_t> layout_{};
-        std::map<Key, mesh> meshes_;
+        meshes_type meshes_;
         std::size_t bytes_ = 0;
+        std::uint64_t use_ = 0;
 };
 struct model_range {
     std::uint32_t first;
@@ -76,28 +111,44 @@ template<typename Key>
 class resident_model_meshes
 {
     public:
-        void set_atlas_layout( unsigned revision, std::size_t slots ) {
-            const auto next = std::make_pair( revision, slots );
+        void set_atlas_layout( unsigned revision, std::size_t slots, bool shader_pack = false ) {
+            const auto next = std::make_tuple( revision, slots, shader_pack );
             if( layout_ != next ) {
                 ranges_.clear();
+                rejected_.clear();
                 geometry_.reset();
                 layout_ = next;
             }
         }
 
         template<typename Build>
-        std::optional<model_range> retain( const Key &key, const Build &build ) {
+        std::optional<model_range> retain( const Key &key, const Build &build,
+                                           std::optional<mesh> *overflow = nullptr ) {
+            if( overflow ) {
+                overflow->reset();
+            }
             const auto found = ranges_.find( key );
             if( found != ranges_.end() ) {
                 return found->second;
             }
-            if( ranges_.size() == model_limit ) {
+            const bool shader_pack = std::get<2>( layout_ );
+            const auto model_budget = shader_pack ? shader_model_limit : model_limit;
+            if( ranges_.size() >= model_budget ||
+                rejected_.count( key ) ) {
                 return std::nullopt;
             }
             mesh model;
             build( model );
             const std::size_t bytes = storage( model ) + ( geometry_ ? storage( *geometry_ ) : 0 );
-            if( bytes > byte_limit ) {
+            if( bytes > ( shader_pack ? shader_byte_limit : byte_limit ) ) {
+                // The atlas is append-only. A mesh that does not fit cannot
+                // become resident before the next atlas revision.
+                if( overflow ) {
+                    overflow->emplace( std::move( model ) );
+                }
+                if( rejected_.size() < model_budget ) {
+                    rejected_.insert( key );
+                }
                 return std::nullopt;
             }
             if( !geometry_ ) {
@@ -127,8 +178,13 @@ class resident_model_meshes
 
         static constexpr std::size_t byte_limit = 4 * 1024 * 1024;
         static constexpr std::size_t model_limit = 512;
-        std::pair<unsigned, std::size_t> layout_{};
+        // World shader passes often reuse a large palette of plant meshes.
+        // Bound that palette separately; the ordinary renderer keeps its limit.
+        static constexpr std::size_t shader_byte_limit = 16 * 1024 * 1024;
+        static constexpr std::size_t shader_model_limit = 1024;
+        std::tuple<unsigned, std::size_t, bool> layout_{};
         std::map<Key, model_range> ranges_;
+        std::set<Key> rejected_;
         std::shared_ptr<mesh> geometry_;
 };
 } // namespace fp3d_geometry

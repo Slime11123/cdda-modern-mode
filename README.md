@@ -2,13 +2,29 @@
 
 **An experimental first-person 3D and modern controls experience for Cataclysm: Dark Days Ahead.**
 
-> **AI-generated development:** This project was generated and developed with OpenAI GPT. It is an **independent community project** based on CDDA **0.I-1 (Ito-1)**.
+> **AI-generated development:** This project was generated and developed with OpenAI GPT. It is an **unofficial, independent community project** based on CDDA **0.I-1 (Ito-1)**.
 
-[简体中文](README.zh-CN.md) · [**Download for Windows**](https://github.com/Slime11123/cdda-modern-mode/releases) · [Report an issue](https://github.com/Slime11123/cdda-modern-mode/issues) · [Development notes](docs/DEVELOPMENT_STATUS.md)
+[简体中文](README.zh-CN.md) · [**Download for Windows**](https://github.com/Slime11123/cdda-modern-mode/releases/tag/a0.8.0) · [Report an issue](https://github.com/Slime11123/cdda-modern-mode/issues) · [Development notes](docs/DEVELOPMENT_STATUS.md)
 
 ---
 
-## Alpha 0.7.0: 3D characters and Advanced Horizons
+## a0.8.0 · Real-time worlds, multiplayer and NPC dialogue
+
+New installs start in **2D with modern controls**. Press **F5**, select **3D** and apply. Existing preferences are preserved.
+
+Three major additions since the previous public release, [alpha0.7.0](https://github.com/Slime11123/cdda-modern-mode/releases/tag/alpha0.7.0).
+
+- **Modern real-time worlds.** Enable Modern realtime mode when creating a world. Choose the real minutes per game day and whether to keep inventory on death. Time advances as you move, craft, rest or drive. Classic turn-based play remains the default.
+- **Multiplayer.** Save your name in Multiplayer and choose LAN or Direct IP. The host selects a modern real-time save. Guests can create or resume characters, explore together, share crafting work and ride or drive vehicles. The host saves the world and characters.
+- **Optional AI dialogue.** Configure your own provider under F5 → API Settings. Toggle free conversation, nearby NPC chatter and social effects separately. Enabling this feature sends dialogue and selected game context to the provider.
+
+**Other changes** include 315 held models covering 339 item IDs, new animations, monster hit feedback, connection statistics, splitting crafted liquids between vehicle tanks and per-profile shader pack selection.
+
+> Experimental Windows x64 build. Rooms allow 10 players including the host. Four players have been tested on one PC. Separate devices and full rooms remain unverified. EOS room codes are disabled in this package. Direct traffic is unencrypted. Play with trusted peers.
+
+[Download for Windows x64](https://github.com/Slime11123/cdda-modern-mode/releases/download/a0.8.0/CDDA-Modern-Mode-a0.8.0-Windows-x64.zip) · [Release notes](docs/RELEASE_NOTES_a0.8.0.md) · [Multiplayer guide](doc/MULTIPLAYER_PROVIDERS.md)
+
+## Earlier release · Alpha 0.7.0 · 3D characters and Advanced Horizons
 
 - **3D player characters:** The Windows x64 package includes the default DeepSeek avatar, converted to VRM 1.0, and the complete set of bundled movement and activity animations. VRM and MMD/PMX model selection is still available under F5.
 - **Advanced Horizons:** In F5's graphics settings, enable distant terrain and select **Advanced**. This mode builds lower-detail terrain beyond the loaded map and progressively fills it in. The legacy mode and an off switch are still available.
@@ -16,9 +32,11 @@
 
 [Download Alpha 0.7.0](https://github.com/Slime11123/cdda-modern-mode/releases/tag/alpha0.7.0) · [Release notes](docs/RELEASE_NOTES_alpha0.7.0.md)
 
-## First-person CDDA, with the original survival simulation
+## Explore CDDA in 3D
 
-Explore CDDA's world in a first-person 3D perspective, or switch back to classic 2D at any time. Modernized WASD movement, mouse aiming and integrated survival menus sit on top of CDDA's original turn-based rules, combat statistics, world generation and save system.
+Explore CDDA's world in a first-person 3D perspective, or switch back to classic 2D at any time. WASD movement, mouse aiming and the survival menu work in classic turn-based and modern real-time worlds.
+
+In every 3D camera view, monsters briefly show the active tileset's `animation_hit` sprite when they take damage, if the tileset provides it. This works in both turn-based and realtime play.
 
 | 3D world | Modern survival experience | Experimental graphics |
 | :--- | :--- | :--- |
@@ -43,24 +61,11 @@ Explore CDDA's world in a first-person 3D perspective, or switch back to classic
 ## Default 3D player model and animation credits
 
 - **DeepSeek Whale-tail Maid:** Original Blender model and character by **xxxxxxur**, from [deepseek-blender-model](https://github.com/xxxxxxur/deepseek-blender-model). The game uses a VRM 1.0 adaptation converted by this project, with game-ready skeletal binding, facial expressions, toon materials and secondary-motion setup. The model is separate from the game's code license and is distributed under [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/). See the [model credit and license notice](data/playermodels/DeepSeek/LICENSE.txt).
-- **Default selection:** New settings use DeepSeek when the bundled VRM is present. You can still choose the original player sprite or another model in **F5 → Player Model**. Existing selections are preserved. Already published Windows downloads are unchanged.
+- **Default selection:** New settings use DeepSeek when the bundled VRM is present. You can still choose the original player sprite or another model in **F5 → Player Model**. Existing selections are preserved.
 - **Animation packs (CC0 1.0):** Quaternius [Universal Animation Library Standard](https://quaternius.com/packs/universalanimationlibrary.html) ([download page](https://quaternius.itch.io/universal-animation-library)), [Universal Animation Library 2 Standard](https://quaternius.com/packs/universalanimationlibrary2.html) ([download page](https://quaternius.itch.io/universal-animation-library-2)), and [Mesh2Motion](https://github.com/Mesh2Motion/mesh2motion-app#licenses) ([source assets](https://github.com/Mesh2Motion/mesh2motion-assets)). See [the animation bundle credits](data/playeranimations/README.md).
 - **Crossbow reload animation.** [Wildfire Games](https://wildfiregames.com/) created the [0 A.D. infantry crossbowman animation](https://svn.wildfiregames.com/public/ps/trunk/binaries/data/mods/public/art/animation/biped/infantry/crossbowman/). CDDA Modern Mode trims the reload sequence from `attack_ranged.dae`, converts it to glTF and adapts it for upper-body playback on VRM and PMX characters. The [original animation](https://svn.wildfiregames.com/public/ps/trunk/binaries/data/mods/public/art/LICENSE.txt) and the adapted clip are licensed under [CC BY-SA 3.0](https://creativecommons.org/licenses/by-sa/3.0/).
 
-## Latest source development (2026-12-05)
-
-- **Three 3D views:** first-person, overhead and third-person, cycled with F6.
-- **VRM player models:** load models from `playermodels/`, with model selection, skeletal animation, expressions and caching. Bundled animation assets cover idle, walking, running, crouching, crouch walking and death.
-- **Advanced distance rendering:** ongoing development of Horizons and Cataclysm Iris integration.
-- **Controls and graphics:** updates to aiming, shooting, camera controls, vehicle interaction, shader materials and rendering.
-
-- **Player models and animation:** VRM and MMD (PMX) models load from `playermodels/`; shared animations cover locomotion and additional activities.
-- **Cataclysm Iris:** resident terrain lighting and camera-frustum filtering run on the GPU; tested with Photon v1.4 on Windows D3D12.
-- **World and title screen:** vehicle interactions, furniture and plant rendering, and the live 2D title-screen scenes have been updated.
-
-These are current main-branch development updates. Windows game downloads are available in Releases.
-
-## What's new — Alpha 0.6.2
+## Earlier release · Alpha 0.6.2
 
 - **Cataclysm Iris:** private compiler runtime bundled with the game; no separate Python or compiler setup. Use the existing F5 shaderpack settings.
 - **Shader cache:** reuse verified DXIL and reflection data without starting Python; local Photon preparation test 16.431 s → 0.256 s (85/85 hits).
@@ -72,7 +77,7 @@ Alpha 0.6.1 is skipped. Read the [full Alpha 0.6.2 release notes](docs/RELEASE_N
 ## Download and install (Windows x64)
 
 1. Open [GitHub Releases](https://github.com/Slime11123/cdda-modern-mode/releases) and download the newest **Windows-x64 ZIP**.
-2. **Extract the complete ZIP** to a new writable folder. Keep the included DLLs and `data/`, `gfx/`, `lang/` and `config/` directories together.
+2. **Extract the complete ZIP** to a new writable folder. Keep the included DLLs and `data/`, `gfx/`, `lang/`, `playeranimations/`, `playermodels/` and `iris/` directories together.
 3. **Double-click `cataclysm-tiles.exe`**.
 4. Press **F5** (or **F6** in 2D) to change 2D/3D, graphics, controls and HUD. In the 3D world **F6** switches camera views. Back up your `user/` saves and settings before upgrading.
 
@@ -86,10 +91,11 @@ A fresh install uses a larger, readable Windows 3D UI. Existing font, terminal-s
 | **Mouse** | Look, point and aim |
 | **E** | Interact or choose a context direction; ladders and climbable pipes |
 | **Q** | Quick action wheel |
+| **R (modern controls)** | With a ranged weapon equipped, tap to reload automatically or hold to choose ammunition from your inventory. Click to confirm or press Esc to cancel. |
 | **Tab** | Open or close the integrated survival menu |
 | **Z (3D)** | Crouch |
 | **F5** | Unified display and control settings |
-| **F6 (3D world)** | Switch 3D camera views; **F6 opens settings in 2D** |
+| **F6 (3D world)** | Cycle first-person, overhead and third-person views. **F6 opens settings in 2D** |
 | **Wheel / middle drag (god view)** | Zoom the overhead camera / turn its azimuth around the player |
 | **Right click (god view)** | Open the same dropdown the modern 2D mode uses on the tile under the cursor |
 

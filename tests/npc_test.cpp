@@ -12,6 +12,7 @@
 #include "calendar.h"
 #include "cata_catch.h"
 #include "character.h"
+#include "cata_scope_helpers.h"
 #include "common_types.h"
 #include "coordinates.h"
 #include "creature_tracker.h"
@@ -28,13 +29,16 @@
 #include "memory_fast.h"
 #include "monster.h"
 #include "npc.h"
+#include "npc_speech.h"
 #include "npctalk.h"
+#include "options_helpers.h"
 #include "output.h"
 #include "overmapbuffer.h"
 #include "pathfinding.h"
 #include "pimpl.h"
 #include "player_helpers.h"
 #include "point.h"
+#include "sounds.h"
 #include "test_data.h"
 #include "text_snippets.h"
 #include "translation.h"
@@ -43,6 +47,8 @@
 #include "veh_type.h"
 #include "vehicle.h"
 #include "vpart_position.h"
+#include "weather.h"
+#include "weather_type.h"
 
 class Creature;
 
@@ -356,6 +362,61 @@ static npc *make_companion( const tripoint_bub_ms &npc_pos )
     talk_function::follow( *guy );
 
     return get_creature_tracker().creature_at<npc>( npc_pos );
+}
+
+TEST_CASE( "npc_speech_bubbles_use_player_hearing", "[npc][sound]" )
+{
+    clear_map();
+    clear_avatar();
+    sounds::reset_sounds();
+    const on_out_of_scope cleanup( [] {
+        sounds::reset_sounds();
+        clear_avatar();
+        clear_npcs();
+    } );
+    const scoped_weather_override clear_weather( WEATHER_CLEAR );
+    get_weather().update_weather();
+    map &here = get_map();
+    Character &player = get_player_character();
+    const tripoint_bub_ms start( 60, 60, 0 );
+    player.setpos( here, start );
+    npc *speaker = &spawn_npc( start.xy() + point( 2, 0 ), "test_talker" );
+
+    SECTION( "A wall blocks the speaker from sight" ) {
+        here.ter_set( start + point::east, ter_id( "t_wall_metal" ) );
+        here.build_map_cache( 0, false );
+        REQUIRE_FALSE( here.sees( start, speaker->pos_bub(), 10 ) );
+        REQUIRE_FALSE( speaker->is_mute() );
+        REQUIRE( speaker->get_shout_volume() > 3 );
+        REQUIRE( player.can_hear( speaker->pos_bub(), speaker->get_shout_volume() ) );
+
+        speaker->say( "First line.", sounds::sound_t::order );
+        sounds::process_sound_markers( &player );
+        REQUIRE( npc_speech::active().size() == 1 );
+        CHECK( npc_speech::active().front().text == "First line." );
+        CHECK( npc_speech::active().front().position() == speaker->pos_abs() );
+        CHECK_FALSE( npc_speech::expire() );
+
+        speaker->setpos( here, start + point( 3, 0 ) );
+        CHECK( npc_speech::active().front().position() == speaker->pos_abs() );
+        speaker->say( "Next line.", sounds::sound_t::alert );
+        sounds::process_sound_markers( &player );
+        REQUIRE( npc_speech::active().size() == 1 );
+        CHECK( npc_speech::active().front().text == "Next line." );
+    }
+    SECTION( "The player is deaf" ) {
+        player.add_effect( efftype_id( "deaf" ), 1_hours, false, 3 );
+        REQUIRE( player.is_deaf() );
+        speaker->say( "Too quiet for me.", sounds::sound_t::order );
+        sounds::process_sound_markers( &player );
+        CHECK( npc_speech::active().empty() );
+    }
+    SECTION( "The speaker is beyond hearing range" ) {
+        speaker->setpos( here, start - point( 50, 0 ) );
+        speaker->say( "Too far away.", sounds::sound_t::order );
+        sounds::process_sound_markers( &player );
+        CHECK( npc_speech::active().empty() );
+    }
 }
 
 TEST_CASE( "npc-board-player-vehicle" )

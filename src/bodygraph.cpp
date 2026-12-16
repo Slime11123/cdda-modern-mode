@@ -1,4 +1,9 @@
+#include "fp3d_menu.h"
 #include "bodygraph.h"
+
+#include <chrono>
+
+#include "realtime_modal_input.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -606,12 +611,36 @@ void bodygraph_display::display()
 {
     shared_ptr_fast<ui_adaptor> current_ui = create_or_get_ui_adaptor();
     prepare_partlist();
+    if( partlist.empty() ) {
+        return;
+    }
     prepare_infolist();
 
+    using clock = std::chrono::steady_clock;
+    const auto interval = std::chrono::milliseconds( 200 );
+    auto next_refresh = clock::now() + interval;
     bool done = false;
     while( !done ) {
+        if( realtime::live_menu_active() && clock::now() >= next_refresh ) {
+            next_refresh = clock::now() + interval;
+            for( auto &part : partlist ) {
+                std::get<3>( part ) = u->has_part( std::get<0>( part ), body_part_filter::equivalent );
+            }
+            const int previous_top = top_info;
+            prepare_infolist();
+            top_info = std::clamp( previous_top, 0, std::max( 0,
+                                   static_cast<int>( info_txt.size() ) - ( all_height - 2 ) ) );
+            current_ui->invalidate_ui();
+        }
         ui_manager::redraw();
-        std::string action = ctxt.handle_input();
+        std::string action = fp3d_menu::read( ctxt, {
+            { {}, w_partlist, [&]( int y ) {
+                if( y + top_part < static_cast<int>( partlist.size() ) ) {
+                    sel_part = y + top_part;
+                }
+            }, {} },
+            { {}, w_graph, {}, {} },
+            { {}, w_info, {}, {} } } );
         if( action == "QUIT" || ( action == "LEFT" && id != bodygraph_full_body ) ) {
             done = true;
         } else if( action == "CONFIRM" || action == "RIGHT" ) {

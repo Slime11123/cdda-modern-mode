@@ -16,6 +16,12 @@ constexpr float window_opacity( int transparency )
     return ( 100 - std::clamp( transparency, minimum, maximum ) ) / 100.f;
 }
 
+// Tooltips and floating menus need a solid backdrop over lists and text.
+constexpr float popup_opacity( int transparency )
+{
+    return 1.f - ( 1.f - window_opacity( transparency ) ) * .25f;
+}
+
 constexpr float child_opacity( int transparency )
 {
     // The child sits over the root background. Fade it faster to limit stacked opacity.

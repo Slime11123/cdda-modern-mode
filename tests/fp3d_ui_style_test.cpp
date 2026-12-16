@@ -20,6 +20,7 @@
 #include "fp3d_ui_language.h"
 #include "fp3d_map.h"
 #include "fp3d_survival_transparency.h"
+#include "fp3d_survival_zoom.h"
 #include "options_helpers.h"
 #include "path_info.h"
 #include "sdl_wrappers.h"
@@ -27,8 +28,13 @@
 #include "avatar.h"
 #include "calendar.h"
 #include "cata_imgui.h"
+#include "title_menu_outline.h"
+#include "chargen_sidebar_layout.h"
+#include "fp3d_realtime_range.h"
 #include "color.h"
 #include "fp3d_modern_ui.h"
+#include "game.h"
+#include "kill_tracker.h"
 #include "imgui/imgui.h"
 #include "imgui/imgui_internal.h"
 #include "fp3d_quick_menu.h"
@@ -47,6 +53,94 @@
 #include "item.h"
 #include "trade_ui.h"
 #include <cmath>
+
+TEST_CASE( "realtime_weapon_range_overlay_is_overhead_and_aim_only", "[realtime_range_overlay]" )
+{
+    using namespace fp3d_realtime_range;
+    CHECK( visible_radius( true, true, true, 24 ) == 24 );
+    CHECK( visible_radius( false, true, true, 24 ) == 0 );
+    CHECK( visible_radius( true, false, true, 24 ) == 0 );
+    CHECK( visible_radius( true, true, false, 24 ) == 0 );
+    CHECK( visible_radius( true, true, true, 0 ) == 0 );
+    for( int i : { 0, 15, 32, 65, 127 } ) {
+        const auto p = point_at( 24.f, i, 128 );
+        CHECK( std::hypot( p.x, p.y ) == Approx( 24.f ) );
+    }
+}
+
+TEST_CASE( "chargen_sidebar_leaves_room_for_page_content", "[chargen_sidebar]" )
+{
+    const auto standard = chargen_sidebar::fit( 140, 52, 12, 8 );
+    CHECK( standard.width == 18 );
+    CHECK( standard.row_height == 3 );
+    CHECK( standard.row( 0 ) == 1 );
+    CHECK( standard.row( 7 ) + standard.row_height <= 52 );
+    const auto short_screen = chargen_sidebar::fit( 100, 24, 12, 8 );
+    CHECK( short_screen.row_height == 1 );
+    CHECK( short_screen.row( 7 ) < 24 );
+    CHECK( chargen_sidebar::fit( 80, 24, 12, 8 ).width == 0 );
+}
+
+TEST_CASE( "chargen_inspector_respects_editor_and_screen_sizes", "[chargen_sidebar]" )
+{
+    CHECK( chargen_sidebar::inspector_width( 128, 40, 20 ) == 28 );
+    CHECK( chargen_sidebar::inspector_width( 160, 44, 20 ) == 40 );
+    CHECK( chargen_sidebar::inspector_width( 240, 80, 24 ) == 48 );
+    CHECK( chargen_sidebar::inspector_width( 120, 40, 20 ) == 0 );
+    CHECK( chargen_sidebar::inspector_width( 160, 27, 20 ) == 0 );
+    CHECK( chargen_sidebar::inspector_width( 160, 40, 0 ) == 0 );
+}
+
+TEST_CASE( "title_menu_controls_draw_borders_without_blue_fill", "[title_menu_outline]" )
+{
+    ImGuiContext *previous = ImGui::GetCurrentContext();
+    ImGuiContext *context = ImGui::CreateContext();
+    ImGui::SetCurrentContext( context );
+    on_out_of_scope restore_context( [&] {
+        ImGui::DestroyContext( context );
+        ImGui::SetCurrentContext( previous );
+    } );
+    ImGuiIO &io = ImGui::GetIO();
+    io.IniFilename = nullptr;
+    io.DisplaySize = { 400.f, 300.f };
+    io.Fonts->AddFontDefault();
+    unsigned char *pixels;
+    int width;
+    int height;
+    io.Fonts->GetTexDataAsRGBA32( &pixels, &width, &height );
+    ImGui::GetStyle().Colors[ImGuiCol_Button] = { 0.f, 0.f, 1.f, 1.f };
+    const auto baseline = ImGui::GetStyle().FrameBorderSize;
+    ImGui::NewFrame();
+    {
+        const title_menu_outline::screen_scope title;
+        const title_menu_outline::widget_style style;
+        const auto button = ImGui::GetStyleColorVec4( ImGuiCol_Button );
+        CHECK( button.w == 0.f );
+        CHECK( ImGui::GetStyle().FrameBorderSize == 1.f );
+        ImGui::SetNextWindowSize( { 320.f, 200.f } );
+        REQUIRE( ImGui::Begin( "Title controls", nullptr, ImGuiWindowFlags_NoSavedSettings ) );
+        auto *draw = ImGui::GetWindowDrawList();
+        const auto count_color = [&]( ImU32 color, int start ) {
+            int count = 0;
+            for( int n = start; n < draw->VtxBuffer.Size; ++n ) {
+                count += draw->VtxBuffer[n].col == color;
+            }
+            return count;
+        };
+        int start = draw->VtxBuffer.Size;
+        ImGui::Button( "Play", { 100.f, 26.f } );
+        CHECK( count_color( ImGui::GetColorU32( ImGuiCol_Border ), start ) > 0 );
+        CHECK( count_color( IM_COL32( 0, 0, 255, 255 ), start ) == 0 );
+        start = draw->VtxBuffer.Size;
+        title_menu_outline::selectable( "Save entry", true, 0, { 150.f, 26.f } );
+        CHECK( count_color( ImGui::GetColorU32( ImGuiCol_NavCursor ), start ) > 0 );
+        ImGui::End();
+    }
+    const title_menu_outline::widget_style outside_title;
+    CHECK( ImGui::GetStyle().FrameBorderSize == baseline );
+    CHECK( ImGui::GetStyleColorVec4( ImGuiCol_Button ).z == 1.f );
+    ImGui::EndFrame();
+}
 
 TEST_CASE( "survival_weight_progress_clamps_and_warns", "[fp3d][survival_weight]" )
 {
@@ -170,6 +264,7 @@ TEST_CASE( "survival_map_uses_native_overmap_tiles_without_changing_renderer_or_
 
 TEST_CASE( "fp3d_ui_style_is_independent_of_view_and_controls", "[.fp3d_ui_style]" )
 {
+    override_option view( "FP3D_VIEW", "auto" );
     REQUIRE( fp3d_compositor::requested() );
     REQUIRE( SDL_InitSubSystem( SDL_INIT_VIDEO ) );
     on_out_of_scope quit_video( []() { SDL_QuitSubSystem( SDL_INIT_VIDEO ); } );
@@ -223,6 +318,13 @@ TEST_CASE( "fp3d_ui_style_is_independent_of_view_and_controls", "[.fp3d_ui_style
                 REQUIRE_FALSE( lines.empty() );
                 CHECK( lines.front() == ( is_3d ? "3D status" : "fresh 2D status" ) );
             }
+            {
+                const fp3d_compositor::scoped_native_modal_hud preparation( true );
+                fp3d_compositor::set_input_context( "QUERY_YN" );
+                CHECK( fp3d_compositor::hud_lines() == lines );
+            }
+            CHECK_FALSE( fp3d_compositor::native_modal_hud_active() );
+            CHECK( fp3d_compositor::hud_lines() == lines );
             fp3d_compositor::set_input_context( "INVENTORY" );
             CHECK( fp3d_compositor::hud_lines().empty() );
             fp3d_compositor::set_input_context( "DEFAULTMODE" );
@@ -263,8 +365,14 @@ TEST_CASE( "fp3d_ui_style_is_independent_of_view_and_controls", "[.fp3d_ui_style
             }
         }
     }
+    fp3d_compositor::add_map_overlay( { tripoint_abs_ms::zero, "footstep", 0, {} } );
+    REQUIRE_FALSE( fp3d_compositor::map_overlays().empty() );
     fp3d_compositor::set_input_context( "MAIN_MENU" );
     CHECK( fp3d_compositor::hud_lines().empty() );
+    CHECK( fp3d_compositor::map_overlays().empty() );
+    fp3d_compositor::set_input_context( "MAIN_MENU" );
+    fp3d_compositor::set_input_context( "DEFAULTMODE" );
+    CHECK( fp3d_compositor::map_overlays().empty() );
 }
 TEST_CASE( "modern_2d_edge_pan_uses_scaled_renderer_coordinates", "[.modern_2d_edge_coordinates]" )
 {
@@ -394,6 +502,9 @@ TEST_CASE( "The Q wheel never lightens the world behind it", "[.][fp3d][wheel_ex
     CHECK_FALSE( wheel->get_is_open() );
     CHECK( wheel->get_button_action() == action_ident( ACTION_THROW ) );
     fp3d_compositor::set_input_context( "DEFAULTMODE" );
+    // The window is closed to input, but its UI adaptor still owns the layer.
+    CHECK( fp3d_compositor::needs_separate_ui_overlay() );
+    wheel.reset();
     CHECK_FALSE( fp3d_compositor::needs_separate_ui_overlay() );
 }
 
@@ -459,7 +570,106 @@ TEST_CASE( "modern_2d_survival_panel_renders_without_a_3d_scene", "[.modern_2d_p
     CHECK( window_opacity( default_value ) == Approx( .65f ) );
     CHECK( window_opacity( maximum ) == Approx( .25f ) );
     CHECK( child_opacity( default_value ) < window_opacity( default_value ) );
+    CHECK( popup_opacity( minimum ) == Approx( 1.f ) );
+    CHECK( popup_opacity( default_value ) == Approx( .9125f ) );
+    CHECK( popup_opacity( maximum ) == Approx( .8125f ) );
+    for( int value = minimum + 1; value <= maximum; ++value ) {
+        CHECK( popup_opacity( value ) > window_opacity( value ) );
+    }
     CHECK( window_opacity( maximum + 1 ) == window_opacity( maximum ) );
+    SECTION( "realtime 3D locker interaction keeps compact pickup across refreshes" ) {
+        override_option render_mode( "FP3D_VIEW", "3d" );
+        override_option menu_scale( "FP3D_SURVIVAL_UI_SCALE", "100" );
+        const tripoint_bub_ms cabinet = you.pos_bub( here ) + tripoint_rel_ms::east;
+        here.furn_set( cabinet, furn_str_id( "f_locker" ) );
+        for( const char *mode : { "first_person", "third_person", "overhead" } ) {
+            CAPTURE( mode );
+            fp3d_compositor::restore_view_mode( mode );
+            REQUIRE( fp3d_compositor::view_3d() );
+            fp3d_compositor::set_input_context( "REALTIME_PANEL" );
+            auto panel = fp3d_modern_ui::open_realtime( you, here, -1, here.get_abs( cabinet ) );
+            for( int frame = 0; frame < 2; ++frame ) {
+                ImGui_ImplSDLRenderer3_NewFrame();
+                ImGui_ImplSDL3_NewFrame();
+                ImGui::NewFrame();
+                if( frame ) {
+                    fp3d_modern_ui::update_realtime( *panel, false, true, std::nullopt );
+                }
+                ImGui::LogToBuffer();
+                panel->draw();
+                const std::string captured = GImGui->LogBuffer.c_str();
+                ImGui::LogFinish();
+                ImGui::Render();
+                CHECK( captured.find( fp3d_ui::text( "Pick Up Items", "拾取物品" ) ) != std::string::npos );
+                CHECK( captured.find( fp3d_ui::text( "Crafting", "制作" ) ) == std::string::npos );
+                CHECK( panel->get_is_open() );
+            }
+        }
+        CHECK( calendar::turn == time );
+        CHECK( you.get_moves() == moves );
+        CHECK( you.pos_abs() == position );
+        CHECK( rng_get_engine() == random );
+        return;
+    }
+    SECTION( "realtime profile and recipe tabs survive scheduled and forced refreshes" ) {
+        override_option menu_scale( "FP3D_SURVIVAL_UI_SCALE", "100" );
+        fp3d_compositor::set_input_context( "REALTIME_PANEL" );
+        for( int page : { 1, 2 } ) {
+            auto panel = fp3d_modern_ui::open_realtime( you, here, page, std::nullopt );
+            for( int frame = 0; frame < 3; ++frame ) {
+                CAPTURE( page, frame );
+                ImGui_ImplSDLRenderer3_NewFrame();
+                ImGui_ImplSDL3_NewFrame();
+                ImGui::NewFrame();
+                if( frame ) {
+                    fp3d_modern_ui::update_realtime( *panel, false, true,
+                                                    frame == 2 ? std::optional<std::string>( "updated" ) : std::nullopt );
+                }
+                ImGui::LogToBuffer();
+                panel->draw();
+                const std::string captured = GImGui->LogBuffer.c_str();
+                ImGui::LogFinish();
+                ImGui::Render();
+                const char *expected = page == 1 ? fp3d_ui::text( "Hunger", "饥饿" ) :
+                                       fp3d_ui::text( "Favorites Only", "仅显示收藏" );
+                CHECK( captured.find( expected ) != std::string::npos );
+            }
+        }
+        CHECK( calendar::turn == time );
+        CHECK( you.get_moves() == moves );
+        CHECK( you.pos_abs() == position );
+        CHECK( rng_get_engine() == random );
+        return;
+    }
+    SECTION( "realtime 2D targeted pickup uses the regular survival layout" ) {
+        override_option menu_scale( "FP3D_SURVIVAL_UI_SCALE", "100" );
+        const tripoint_bub_ms cabinet = you.pos_bub( here ) + tripoint_rel_ms::east;
+        here.furn_set( cabinet, furn_str_id( "f_locker" ) );
+        auto panel = fp3d_modern_ui::open_realtime( you, here, -1, here.get_abs( cabinet ) );
+        fp3d_compositor::set_input_context( "REALTIME_PANEL" );
+        ImGui_ImplSDLRenderer3_NewFrame();
+        ImGui_ImplSDL3_NewFrame();
+        ImGui::NewFrame();
+        ImGui::LogToBuffer();
+        panel->draw();
+        const std::string captured = GImGui->LogBuffer.c_str();
+        ImGui::LogFinish();
+        ImGui::Render();
+        CHECK( captured.find( fp3d_ui::text( "Crafting", "制作" ) ) != std::string::npos );
+        CHECK( captured.find( fp3d_ui::text( "Nearby Items", "附近物品" ) ) != std::string::npos );
+        CHECK( captured.find( fp3d_ui::text( "Drag here to drop at your feet", "拖到这里放到脚下" ) ) !=
+               std::string::npos );
+        const ImU32 outline = ( fp3d_survival_style::accent & ~IM_COL32_A_MASK ) |
+                              ( 184u << IM_COL32_A_SHIFT );
+        bool found_outline = false;
+        for( const ImDrawList *list : ImGui::GetDrawData()->CmdLists ) {
+            for( const ImDrawVert &vertex : list->VtxBuffer ) {
+                found_outline |= vertex.col == outline;
+            }
+        }
+        CHECK( found_outline );
+        return;
+    }
     for( int page = 0; page < 9; ++page ) {
         CAPTURE( page );
         auto panel = fp3d_modern_ui::create( you, here, 100, false, page );
@@ -532,6 +742,15 @@ TEST_CASE( "modern_2d_survival_panel_renders_without_a_3d_scene", "[.modern_2d_p
         for( const bool chinese : { false, true, false } ) {
             set_language( chinese ? "zh_CN" : "en" );
             CHECK( fp3d_ui::uses_chinese() == chinese );
+            const auto &view = get_options().get_option( "FP3D_VIEW" );
+            CHECK( view.getMenuText() == ( chinese ? "画面模式" : "Render Mode" ) );
+            CHECK( view.getDefaultText().find( chinese ? "启动器默认" : "Launcher Default" ) !=
+                   std::string::npos );
+            const auto &zoom = get_options().get_option( "FP3D_SURVIVAL_UI_SCALE" );
+            CHECK( zoom.getMenuText() == ( chinese ? "生存菜单界面缩放" : "Survival Menu UI Scale" ) );
+            const auto &status = get_options().get_option( "FP3D_HUD_STATUS_VISIBLE" );
+            CHECK( status.getMenuText() == ( chinese ? "显示现代 UI：生存状态" :
+                                            "Show Modern HUD: Survival Status" ) );
             CHECK( std::string( fp3d_map::marker_color_name( 0 ) ) == ( chinese ? "金色" : "Gold" ) );
             for( const int page : { 0, 8 } ) {
                 auto panel = fp3d_modern_ui::create( you, here, 100, false, page );
@@ -557,6 +776,53 @@ TEST_CASE( "modern_2d_survival_panel_renders_without_a_3d_scene", "[.modern_2d_p
         }
     }
 #endif
+    SECTION( "recent kills shows per-save monster counts" ) {
+        auto &kills = const_cast<kill_tracker &>( g->get_kill_tracker() ).kills;
+        restore_on_out_of_scope restore_kills( kills );
+        kills.clear();
+        auto panel = fp3d_modern_ui::create( you, here, 100, false, 12 );
+        const auto draw_log = [&]() {
+            ImGui_ImplSDLRenderer3_NewFrame();
+            ImGui_ImplSDL3_NewFrame();
+            ImGui::NewFrame();
+            ImGui::LogToBuffer();
+            panel->draw();
+            const std::string captured = GImGui->LogBuffer.c_str();
+            ImGui::LogFinish();
+            ImGui::Render();
+            return captured;
+        };
+        draw_log();
+        const std::string tabs = draw_log();
+        CHECK( tabs.find( fp3d_ui::text( "Recent Kills", "最近击杀" ) ) != std::string::npos );
+        const std::string category_name = fp3d_ui::text( "/Bestiary Categories", "/图鉴分类" );
+        ImGuiWindow *categories = nullptr;
+        for( ImGuiWindow *candidate : GImGui->Windows ) {
+            if( candidate->Active && std::string( candidate->Name ).find( category_name ) !=
+                std::string::npos ) {
+                categories = candidate;
+                break;
+            }
+        }
+        REQUIRE( categories );
+        const ImVec2 position( categories->DC.CursorStartPos.x + 12,
+                              categories->DC.CursorStartPos.y + 6 );
+        for( int frame = 0; frame < 4; ++frame ) {
+            ImGui::GetIO().AddMousePosEvent( position.x, position.y );
+            ImGui::GetIO().AddMouseButtonEvent( 0, frame == 1 );
+            draw_log();
+        }
+        CHECK( draw_log().find( fp3d_ui::text( "No creature kills recorded in this save.",
+                                              "本存档还没有怪物击杀记录。" ) ) != std::string::npos );
+        kills[mtype_id( "mon_zombie" )] = 3;
+        kills[mtype_id( "mon_zombie_brute" )] = 2;
+        kills[mtype_id( "mon_zombie_hulk" )] = 0;
+        const std::string populated = draw_log();
+        CHECK( populated.find( fp3d_ui::text( "This save: 2 creature types, 5 total kills",
+                                             "本存档：2 种怪物，累计击杀 5 只" ) ) != std::string::npos );
+        CHECK( populated.find( fp3d_ui::text( "2 results", "筛选结果 2" ) ) != std::string::npos );
+        CHECK( calendar::turn == time );
+    }
     SECTION( "F7 render toggle preserves controls and camera" ) {
         override_option original_view( "FP3D_VIEW", "2d" );
         override_option options_keys( "FP3D_CONTROLS", "classic" );
@@ -582,6 +848,26 @@ TEST_CASE( "modern_2d_survival_panel_renders_without_a_3d_scene", "[.modern_2d_p
                 CHECK( get_option<std::string>( "FP3D_CONTROLS" ) == "classic" );
                 CHECK( get_option<std::string>( "FP3D_UI_STYLE" ) == style );
             }
+        }
+        CHECK( calendar::turn == time );
+    }
+    SECTION( "survival menu zoom is saved and restored" ) {
+        auto &manager = get_options();
+        const auto key = fp3d_survival_zoom::option;
+        const std::string initial = std::to_string( get_option<int>( key ) );
+        const on_out_of_scope restore( [&]() {
+            manager.get_option( key ).setValue( initial );
+            manager.save();
+        } );
+        for( int percent : fp3d_survival_zoom::percents ) {
+            manager.get_option( key ).setValue( std::to_string( percent ) );
+            REQUIRE( manager.save() );
+            manager.get_option( key ).setValue( percent == 100 ? "150" : "100" );
+            manager.load();
+            CHECK( fp3d_modern_ui::scale_percent() == percent );
+            auto panel = fp3d_modern_ui::create( you, here );
+            REQUIRE( panel );
+            CHECK( fp3d_modern_ui::scale_percent() == percent );
         }
         CHECK( calendar::turn == time );
     }

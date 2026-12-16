@@ -3,6 +3,7 @@
 #include "coordinates.h"
 #include "scent_block.h"
 #include "scent_map.h"
+#include "realtime_scent.h"
 
 scent_block::scent_block( const tripoint_bub_sm &sub, scent_map &scents )
 // NOLINTNEXTLINE(cata-use-named-point-constants)
@@ -27,18 +28,11 @@ void scent_block::commit_modifications()
             switch( assignment[x][y].mode ) {
                 case data_mode::NONE:
                     break;
-                case data_mode::SET: {
-                    tripoint_bub_ms p{ origin + tripoint( x, y, 0 ) };
-                    if( scents.inbounds( p ) ) {
-                        scents.set_unsafe( p, assignment[x][y].intensity );
-                    }
-                    break;
-                }
+                case data_mode::SET:
                 case data_mode::MAX: {
-                    tripoint_bub_ms p{ origin + tripoint( x, y, 0 ) };
-                    if( scents.inbounds( p ) ) {
-                        scents.set_unsafe( p, std::max( assignment[x][y].intensity, scents.get_unsafe( p ) ) );
-                    }
+                    const tripoint_bub_ms p{ origin + tripoint( x, y, 0 ) };
+                    realtime::apply_scent_field( scents, p, assignment[x][y].intensity,
+                                                 assignment[x][y].mode == data_mode::MAX );
                     break;
                 }
             }

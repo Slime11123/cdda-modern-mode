@@ -11,6 +11,7 @@
 #include "construction.h"
 #include "creature_tracker.h"
 #include "fp3d_inventory.h"
+#include "fp3d_interaction.h"
 #include "fp3d_input.h"
 #include "fp3d_map.h"
 #include "fp3d_snapshot.h"
@@ -21,12 +22,16 @@
 #include "calendar.h"
 #include "display.h"
 #include "debug.h"
+#include "field.h"
 #include "game.h"
+#include "gun_mode.h"
+#include "itype.h"
 #include "messages.h"
 #include "mission.h"
 #include "map.h"
 #include "monster.h"
 #include "npc.h"
+#include "realtime_player_simulation.h"
 #include "vehicle.h"
 #include "veh_type.h"
 #include "vpart_position.h"
@@ -45,7 +50,29 @@ namespace fp3d_hud
 namespace
 {
 bool show_navigation = true;
+std::optional<std::chrono::milliseconds> realtime_activity_time;
+int realtime_sleep_rate = 1;
 const json_character_flag flag_pain_immune( "PAIN_IMMUNE" );
+}
+
+std::string format_remaining( std::chrono::milliseconds duration )
+{
+    const auto ms = duration.count();
+    if( ms < 10000 ) {
+        const int tenths = ( ms + 99 ) / 100;
+        return string_format( fp3d_ui::text( "%d.%d s", "%d.%d 秒" ), tenths / 10, tenths % 10 );
+    }
+    const auto seconds = ( ms + 999 ) / 1000;
+    if( seconds < 60 ) {
+        return string_format( fp3d_ui::text( "%d s", "%d 秒" ), seconds );
+    }
+    return string_format( fp3d_ui::text( "%d min %02d s", "%d 分 %02d 秒" ), seconds / 60, seconds % 60 );
+}
+
+void set_realtime_activity_time( std::optional<std::chrono::milliseconds> remaining, int sleep_rate )
+{
+    realtime_activity_time = remaining;
+    realtime_sleep_rate = sleep_rate;
 }
 
 bool is_waiting( const avatar &you )
@@ -55,11 +82,94 @@ bool is_waiting( const avatar &you )
            id == "ACT_WAIT_NPC";
 }
 
+const char *personal_activity_title( const std::string &id, bool listening )
+{
+    if( id == "ACT_GENERIC_EOC" && listening ) {
+        return fp3d_ui::text( "Listening to music", "正在聆听演奏" );
+    }
+    if( id == "ACT_PHONE_RECOVERY_BASIC" || id == "ACT_PHONE_RECOVERY_ADVANCED" ) {
+        return fp3d_ui::text( "Recovering phones", "正在恢复手机" );
+    }
+    if( id == "ACT_SALINE_INFUSE" ) {
+        return fp3d_ui::text( "Infusing saline", "正在输注生理盐水" );
+    }
+    return nullptr;
+}
+
+std::optional<activity_view> room_activity_status( realtime::native_player_simulation &authority,
+        const avatar &viewer, map &here )
+{
+    // Project one real activity into each participant's HUD. Helpers never own a copy.
+    const avatar &worker = authority.work_owner( viewer );
+    auto view = activity_status( worker, here );
+    const auto status = authority.work_for( worker );
+    if( !view && status.work ) {
+        view = activity_view{ worker.activity.get_verb().translated(), "wristwatch", std::nullopt, {},
+                              realtime::can_cancel_activity_by_input( worker.activity ) };
+    }
+    if( !view ) {
+        return std::nullopt;
+    }
+    if( const char *title = personal_activity_title( status.activity, status.listening ) ) {
+        view->title = title;
+        view->icon = status.listening ? "acoustic_guitar" :
+                     status.activity == "ACT_SALINE_INFUSE" ? "saline_bag_250" : "smart_phone_locked";
+    }
+    if( const auto remaining = authority.remaining_for( worker ) ) {
+        view->remaining = format_remaining( *remaining );
+        // Single-move work has no intermediate move count. Use the room timer.
+        if( status.work && worker.activity.moves_total == 1 ) {
+            view->progress = std::clamp( 1.f - remaining->count() /
+                                         static_cast<float>( realtime::work_pace::minimum.count() ), 0.f, 1.f );
+        }
+    }
+    if( const auto progress = authority.liquid_progress( worker ) ) {
+        view->progress = *progress;
+    }
+    if( status.work && !view->progress ) {
+        const auto &act = worker.activity;
+        if( act.moves_total > 0 && act.moves_total < calendar::INDEFINITELY_LONG ) {
+            view->progress = std::clamp( 1.f - act.moves_left / static_cast<float>( act.moves_total ),
+                                         0.f, 1.f );
+        }
+    }
+    if( &worker != &viewer ) {
+        view->assisting = { worker.realtime_entity_id(), status.work };
+        view->can_cancel = true;
+        view->title = fp3d_ui::text( "Assisting ", "正在协助 " ) + view->title;
+    }
+    if( status.participants > 1 ) {
+        view->title += " ×" + std::to_string( status.participants );
+    }
+    return view;
+}
+
 std::optional<activity_view> activity_status( const avatar &you, map &here )
 {
     static const efftype_id sleeping( "sleep" );
+    const bool realtime = g && get_creature_tracker().continuous_projection();
     if( you.has_effect( sleeping ) ) {
-        return activity_view{ _( "Sleeping" ), "rollmat", std::nullopt, {}, false };
+        static const efftype_id narcosis( "narcosis" );
+        activity_view view{ _( "Sleeping" ), "rollmat", std::nullopt, {}, false };
+        if( realtime ) {
+            view.sleeping = true;
+            view.can_cancel = !you.has_effect( narcosis ) && you.get_effect_dur( sleeping ) > 0_turns &&
+                              realtime::can_cancel_activity_by_input( you.activity );
+            const player_activity &job = you.activity;
+            if( ( job.id().str() == "ACT_CBM_SURGERY" || job.id().str() == "ACT_OPERATION" ) &&
+                job.moves_total > 0 ) {
+                view.title = job.get_verb().translated();
+                if( realtime_activity_time && &you == &get_avatar() ) {
+                    view.remaining = format_remaining( *realtime_activity_time );
+                }
+                view.progress = std::clamp( 1.f - job.moves_left / static_cast<float>( job.moves_total ),
+                                            0.f, 1.f );
+            }
+            if( realtime_sleep_rate > 1 ) {
+                view.title += " ×" + std::to_string( realtime_sleep_rate );
+            }
+        }
+        return view;
     }
     const player_activity &act = you.activity;
     if( !act || ( act.moves_left <= 0 && act.id()->based_on() != based_on_type::NEITHER ) ) {
@@ -71,6 +181,7 @@ std::optional<activity_view> activity_status( const avatar &you, map &here )
                          act.get_progress_message( you );
     if( !message ) { return std::nullopt; }
     activity_view result{ *message, "wristwatch", std::nullopt, {},
+                          realtime ? realtime::can_cancel_activity_by_input( act ) :
                           act.is_interruptible() && act.is_interruptible_with_kb() };
     const auto counter_progress = [&]( int counter ) {
         result.progress = std::clamp( counter / 10000000.0f, 0.f, 1.f );
@@ -92,16 +203,42 @@ std::optional<activity_view> activity_status( const avatar &you, map &here )
                 counter_progress( partial->counter );
             }
         }
-    } else if( id != "ACT_TRY_SLEEP" && id != "ACT_WAIT_WEATHER" && id != "ACT_WAIT_STAMINA" &&
-               id != "ACT_WAIT_NPC" && act.id()->based_on() != based_on_type::NEITHER &&
+    } else if( realtime && id == "ACT_PULP" ) {
+        result.icon = "knife_butcher";
+        if( const auto *pulp = dynamic_cast<const pulp_activity_actor *>( act.get_actor() ) ) {
+            result.progress = pulp->estimated_work().second;
+        }
+    } else if( !( realtime && id == "ACT_STUDY_SPELL" && act.get_str_value( 0 ) == "gain_level" ) &&
+               id != "ACT_TRY_SLEEP" && id != "ACT_WAIT_WEATHER" && id != "ACT_WAIT_STAMINA" &&
+               ( id != "ACT_WAIT_NPC" || ( realtime && act.index > 0 && !act.str_values.empty() ) ) &&
+               ( act.id()->based_on() != based_on_type::NEITHER ||
+                       ( realtime && ( id == "ACT_REPAIR_ITEM" ||
+                                       ( ( id == "ACT_MOVE_LOOT" || id == "ACT_UNLOAD_LOOT" ||
+                                           id == "ACT_TIDY_UP" ) && act.get_str_value( 1 ) == "live_loot" ) ||
+                                       ( id == "ACT_FERTILIZE_PLOT" &&
+                                         act.get_str_value( 1 ) == "realtime_fertilize" ) ||
+                                       ( id == "ACT_ATM" && act.get_str_value( 0 ) == "realtime_atm" ) ||
+                                       ( id == "ACT_BASH" && act.get_str_value( 0 ) == "realtime_bash" ) ) ) ) &&
                act.moves_total > 0 && act.moves_total < calendar::INDEFINITELY_LONG ) {
         result.progress = std::clamp( 1.f - act.moves_left / static_cast<float>( act.moves_total ), 0.f, 1.f );
         const float moves_per_turn = act.id()->based_on() == based_on_type::TIME ? 100.f : you.get_speed();
         const float rate = moves_per_turn * you.exertion_adjusted_move_multiplier( act.exertion_level() );
-        if( rate >= 1.f ) {
+        if( !realtime && rate >= 1.f ) {
             const auto turns = static_cast<int>( std::ceil( act.moves_left / rate ) );
             result.remaining = to_string_clipped( time_duration::from_turns( turns ) );
         }
+    }
+    auto remaining = realtime_activity_time;
+    if( realtime && &you != &get_avatar() ) {
+        remaining.reset();
+        if( const auto *craft = dynamic_cast<const craft_activity_actor *>( act.get_actor() ) ) {
+            if( const auto seconds = craft->estimated_realtime_seconds( you ) ) {
+                remaining = std::chrono::seconds( *seconds );
+            }
+        }
+    }
+    if( realtime && remaining ) {
+        result.remaining = format_remaining( *remaining );
     }
     if( id == "ACT_READ" ) {
         result.icon = !act.targets.empty() && act.targets.front() ?
@@ -110,6 +247,13 @@ std::optional<activity_view> activity_status( const avatar &you, map &here )
         result.icon = "rollmat";
     } else if( id == "ACT_RELOAD" ) {
         result.icon = "9mm";
+    } else if( realtime && id == "ACT_START_ENGINES" ) {
+        result.icon = "wrench";
+    } else if( realtime && consume_activity_actor::is_realtime_consumption( act, you ) ) {
+        result.icon = act.str_values.back();
+    } else if( realtime && firstaid_activity_actor::is_realtime( act ) && !act.targets.empty() &&
+               act.targets.front() ) {
+        result.icon = act.targets.front()->typeId().str();
     } else if( id == "ACT_FIRSTAID" ) {
         result.icon = "bandages";
     } else if( id.compare( 0, 11, "ACT_BUTCHER" ) == 0 ) {
@@ -137,6 +281,18 @@ vehicle_view vehicle_status( const avatar &you, map &here, const vehicle &vehicl
     };
     result.speed = velocity( car->velocity );
     result.cruise = velocity( car->cruise_velocity );
+    if( car->autopilot_on && get_creature_tracker().continuous_projection() ) {
+        if( car->is_following ) {
+            result.status.emplace_back( car->velocity ?
+                                        fp3d_ui::text( "Autopilot · Following", "自动驾驶 · 跟随中" ) :
+                                        fp3d_ui::text( "Autopilot · Waiting to follow", "自动驾驶 · 等待跟随" ) );
+        } else if( car->is_patrolling ) {
+            result.status.emplace_back( fp3d_ui::text( "Autopilot · Patrolling", "自动驾驶 · 巡逻中" ) );
+        }
+        result.status.emplace_back( car->precollision_on ?
+                                    fp3d_ui::text( "Pre-collision system on", "预碰撞系统已开启" ) :
+                                    fp3d_ui::text( "Pre-collision system off", "预碰撞系统已关闭" ) );
+    }
     const auto max_speed = car->max_velocity( here, false );
     result.speed_fraction = max_speed > 0 ?
                             std::clamp( std::abs( car->velocity ) / static_cast<float>( max_speed ), 0.f, 1.f ) : 0.f;
@@ -232,6 +388,17 @@ std::string stamina_text( const avatar &you )
     return bar.first + std::string( std::max( 0, 5 - utf8_width( bar.first ) ), '.' );
 }
 
+void describe_tile( std::vector<data::message_entry> &lines, const ter_t &terrain,
+                    const furn_t *furniture )
+{
+    lines.push_back( { uppercase_first_letter( terrain.name() ), c_white } );
+    lines.push_back( { terrain.description.translated(), c_light_gray } );
+    if( furniture ) {
+        lines.push_back( { uppercase_first_letter( furniture->name() ), c_white } );
+        lines.push_back( { furniture->description.translated(), c_light_gray } );
+    }
+}
+
 std::vector<data::message_entry> inspect( const avatar &you, const map &here,
         const fp3d_targeting::target &target )
 {
@@ -260,7 +427,8 @@ std::vector<data::message_entry> inspect( const avatar &you, const map &here,
     // visibility test is the same light-ignoring native check the 3D snapshot
     // uses to decide that this actor is actually drawn, so the panel can never
     // describe a creature the view does not show, and never hides one it does.
-    const Creature *creature = get_creature_tracker().creature_at( position, true );
+    const Creature *creature = target.creature_entity_id ? fp3d_interaction::context_creature( target ) :
+                               get_creature_tracker().creature_at( position, true );
     bool described_creature = false;
     if( creature && !creature->is_avatar() && you.Creature::sees( here, *creature, true ) ) {
         described_creature = true;
@@ -324,13 +492,8 @@ std::vector<data::message_entry> inspect( const avatar &you, const map &here,
     if( !clearly_visible ) {
         return described_creature ? lines : std::vector<data::message_entry>{};
     }
-    lines.push_back( { uppercase_first_letter( here.tername( position ) ), c_white } );
-    lines.push_back( { here.ter( position ).obj().description.translated(), c_light_gray } );
-    if( here.has_furn( position ) ) {
-        const auto &furniture = here.furn( position ).obj();
-        lines.push_back( { uppercase_first_letter( furniture.name() ), c_white } );
-        lines.push_back( { furniture.description.translated(), c_light_gray } );
-    }
+    describe_tile( lines, here.ter( position ).obj(),
+                   here.has_furn( position ) ? &here.furn( position ).obj() : nullptr );
     lines.push_back( { string_format( _( "Concealment: %d%%" ), here.coverage( position ) ), c_light_gray } );
     if( std::string features = here.features( position ); !features.empty() ) {
         lines.push_back( { std::move( features ), c_light_gray } );
@@ -367,12 +530,96 @@ std::vector<data::message_entry> message_rows( const std::vector<data::message_e
     return result;
 }
 
-data capture( avatar &you )
+std::vector<std::string> warning_rows( const data &hud, int columns )
+{
+    std::vector<std::string> rows;
+    if( columns <= 0 ) {
+        return rows;
+    }
+    for( const std::string &warning : hud.warnings ) {
+        if( !rows.empty() && utf8_width( rows.back() ) + 3 + utf8_width( warning ) <= columns ) {
+            rows.back() += " | " + warning;
+        } else {
+            rows.push_back( utf8_truncate( warning, columns ) );
+        }
+    }
+    return rows;
+}
+
+static void capture_mission_markers( avatar &you, data &result )
+{
+    const tripoint_abs_omt player = you.pos_abs_omt();
+    for( const mission *task : you.get_active_missions() ) {
+        if( !task || !task->has_target() || task->get_target().is_invalid() ) {
+            continue;
+        }
+        const auto offset = task->get_target() - player;
+        const bool here = offset.x() == 0 && offset.y() == 0;
+        const float bearing = here ? 0.f : std::atan2( static_cast<float>( offset.x() ),
+                              static_cast<float>( -offset.y() ) ) * 180.f / 3.14159265f;
+        char icon = '!';
+        unsigned char red = 250;
+        unsigned char green = 204;
+        unsigned char blue = 88;
+        switch( task->get_type().goal ) {
+            case MGOAL_FIND_ITEM:
+            case MGOAL_FIND_ANY_ITEM:
+            case MGOAL_FIND_ITEM_GROUP:
+                icon = '+';
+                red = 115; green = 223; blue = 160;
+                break;
+            case MGOAL_FIND_NPC:
+            case MGOAL_TALK_TO_NPC:
+            case MGOAL_RECRUIT_NPC:
+            case MGOAL_RECRUIT_NPC_CLASS:
+            case MGOAL_FIND_MONSTER:
+                icon = '?';
+                red = 108; green = 191; blue = 255;
+                break;
+            case MGOAL_ASSASSINATE:
+            case MGOAL_KILL_MONSTER:
+            case MGOAL_KILL_MONSTERS:
+            case MGOAL_KILL_MONSTER_TYPE:
+            case MGOAL_KILL_MONSTER_SPEC:
+            case MGOAL_KILL_NEMESIS:
+                icon = 'X';
+                red = 250; green = 106; blue = 111;
+                break;
+            case MGOAL_COMPUTER_TOGGLE:
+                icon = '#';
+                red = 204; green = 139; blue = 255;
+                break;
+            default:
+                break;
+        }
+        result.map_markers.push_back( { bearing, square_dist( task->get_target().xy(), player.xy() ),
+                                        red, green, blue, icon, task == you.get_active_mission() } );
+    }
+    std::stable_sort( result.map_markers.begin(), result.map_markers.end(),
+    []( const data::map_marker &lhs, const data::map_marker &rhs ) {
+        if( lhs.tracked != rhs.tracked ) {
+            return lhs.tracked;
+        }
+        return lhs.distance < rhs.distance;
+    } );
+}
+
+static data capture_impl( avatar &you, bool remote )
 {
     data result;
+    const bool realtime = g && get_creature_tracker().continuous_projection();
     result.driving = vehicle_status( you, get_map() );
+    result.movement_mode = realtime && you.is_prone() ? fp3d_ui::text( "Prone", "卧倒" ) :
+                           you.is_running() ? fp3d_ui::text( "Running", "奔跑" ) :
+                           you.is_crouching() ? fp3d_ui::text( "Crouching", "蹲伏" ) :
+                           fp3d_ui::text( "Walking", "行走" );
     result.status = fp3d_ui::text( "Stamina ", "耐力 " ) + stamina_text( you ) + " | " +
-                    ( you.is_running() ? fp3d_ui::text( "Running", "奔跑" ) : you.is_crouching() ? fp3d_ui::text( "Crouching", "蹲姿" ) : fp3d_ui::text( "Walking", "行走" ) );
+                    result.movement_mode;
+    if( realtime ) {
+        result.nearby_sound = you.is_deaf() ? fp3d_ui::text( "Deaf", "失聪" ) :
+                              fp3d_ui::text( "Noise ", "音量 " ) + std::to_string( you.volume );
+        result.status += " | " + result.nearby_sound;
+    }
     result.day_time = fp3d_ui::text( "Day ", "第 " ) + std::to_string( to_days<int>( calendar::turn - calendar::turn_zero ) + 1 ) +
                       fp3d_ui::text( "  ", " 天  " ) + display::time_string( you );
     result.temperature = display::get_temp( you );
@@ -382,32 +629,69 @@ data capture( avatar &you )
         result.mission = fp3d_ui::text( "No active mission", "暂无活动任务" );
     }
     if( const auto weapon = you.get_wielded_item(); weapon && weapon->is_gun() ) {
-        result.status += fp3d_ui::text( " | Ammo ", " | 弹药 " ) + std::to_string( weapon->ammo_remaining() );
+        if( realtime ) {
+            const gun_mode mode = weapon->gun_current_mode();
+            if( mode ) {
+                result.weapon_status = mode.tname();
+                if( !mode.melee() && mode->ammo_required() > 0 ) {
+                    const int loaded = mode->ammo_remaining();
+                    const itype *ammo = mode->ammo_data();
+                    if( !ammo || !ammo->ammo ) {
+                        ammo = item::find_type( mode->ammo_default() );
+                    }
+                    const int capacity = ammo && ammo->ammo ? mode->ammo_capacity( ammo->ammo->type ) : 0;
+                    std::string count = std::to_string( loaded );
+                    if( capacity > 0 ) {
+                        count += "/" + std::to_string( capacity );
+                    }
+                    result.weapon_status = fp3d_ui::text( "Ammo ", "弹药 " ) + count + " · " +
+                                           result.weapon_status;
+                    result.weapon_empty = loaded < mode->ammo_required();
+                }
+            }
+        } else {
+            result.status += fp3d_ui::text( " | Ammo ", " | 弹药 " ) + std::to_string( weapon->ammo_remaining() );
+        }
     }
-    const auto &weariness = display::weariness_text_color( you );
-    result.status_entries.push_back( { fp3d_ui::text( "Weariness", "疲惫" ), weariness.first, weariness.second } );
-    const auto activity = display::activity_text_color( you );
-    result.status_entries.push_back( { fp3d_ui::text( "Activity", "活动" ), activity.first, activity.second } );
-    const auto weariness_progress = you.weariness_transition_progress();
-    const int weariness_percent = weariness_progress.second > 0 ? std::clamp( 100 -
-                                  weariness_progress.first * 100 / weariness_progress.second, 0, 100 ) : 0;
-    result.status_entries.push_back( { fp3d_ui::text( "Weariness Progress", "疲惫进程" ), debug_mode ? std::to_string( weariness_percent ) + "%" :
-                                      get_bar( weariness_percent, 100, 5, false ).first, c_yellow } );
-    const auto fatigue_penalty = display::weary_malus_text_color( you );
-    result.status_entries.push_back( { fp3d_ui::text( "Weariness Penalty", "疲惫惩罚" ), fatigue_penalty.first, fatigue_penalty.second } );
-    const auto pain = display::pain_text_color( you );
-    result.status_entries.push_back( { fp3d_ui::text( "Pain", "疼痛" ), pain.first.empty() ? fp3d_ui::text( "None", "无" ) : pain.first, pain.second } );
-    const auto thirst = display::thirst_text_color( you );
-    result.status_entries.push_back( { fp3d_ui::text( "Thirst", "口渴" ), thirst.first, thirst.second } );
-    const auto sleepiness = display::sleepiness_text_color( you );
-    result.status_entries.push_back( { fp3d_ui::text( "Sleepiness", "睡意" ), sleepiness.first.empty() ? fp3d_ui::text( "Alert", "清醒" ) : sleepiness.first,
-                                       sleepiness.second } );
-    const auto hunger = display::hunger_text_color( you );
-    result.status_entries.push_back( { fp3d_ui::text( "Hunger", "饥饿" ), hunger.first, hunger.second } );
+    if( realtime ) {
+        const int oxygen_max = you.get_oxygen_max();
+        if( oxygen_max > 0 && !you.can_recover_oxygen() && you.oxygen <= oxygen_max / 2 ) {
+            result.warnings.push_back( string_format( fp3d_ui::text( "Low oxygen %d%%", "缺氧 %d%%" ),
+                                       std::max( 0, you.oxygen ) * 100 / oxygen_max ) );
+        }
+        static const efftype_id bleeding( "bleed" );
+        if( you.has_effect( bleeding ) ) {
+            result.warnings.emplace_back( fp3d_ui::text( "Bleeding", "流血" ) );
+        }
+        if( const field_entry *field = remote ? nullptr : g->is_in_dangerous_field() ) {
+            result.warnings.push_back( string_format( fp3d_ui::text( "Hazard: %s", "危险环境：%s" ),
+                                       remove_color_tags( field->name() ) ) );
+        }
+        if( !remote && g->is_hostile_very_close() ) {
+            result.warnings.emplace_back( fp3d_ui::text( "Hostile nearby", "附近有敌对生物" ) );
+        }
+    }
+    const auto meter = [&]( const char *label, float fraction, unsigned int rgb ) {
+        fraction = std::clamp( fraction, 0.f, 1.f );
+        result.status_entries.push_back( { label,
+            std::to_string( static_cast<int>( fraction * 100.f + .5f ) ) + "%", fraction, rgb } );
+    };
+    meter( fp3d_ui::text( "Stamina", "耐力" ),
+           static_cast<float>( you.get_stamina() ) / std::max( 1, you.get_stamina_max() ), 0xf4cb4c );
+    meter( fp3d_ui::text( "Pain", "疼痛" ), you.get_perceived_pain() / 100.f, 0xec575b );
+    if( you.has_effect( efftype_id( "got_checked" ) ) && you.get_perceived_pain() > 0 ) {
+        result.status_entries.back().value = display::pain_text_color( you ).first;
+    }
+    // Read the instantaneous thirst, as the classic display does, so drinking
+    // gives immediate feedback. Clamp both reserves at their normal full value.
+    meter( fp3d_ui::text( "Hunger", "饥饿" ), 1.f - you.get_hunger() / 300.f, 0xf09443 );
+    meter( fp3d_ui::text( "Thirst", "口渴" ), 1.f - you.get_instant_thirst() / 520.f, 0x54a9f2 );
     const auto warmth = display::temp_text_color( you );
-    result.status_entries.push_back( { fp3d_ui::text( "Warmth", "保暖" ), warmth.first, warmth.second } );
-    const auto weight = display::weight_text_color( you );
-    result.status_entries.push_back( { fp3d_ui::text( "Weight", "重量" ), weight.first, weight.second } );
+    const int heat_step = warmth.second == c_blue ? 1 : warmth.second == c_cyan ? 2 :
+                          warmth.second == c_light_blue ? 3 : warmth.second == c_green ? 4 :
+                          warmth.second == c_yellow ? 5 : warmth.second == c_light_red ? 6 : 7;
+    result.status_entries.push_back( { fp3d_ui::text( "Warmth", "保暖" ), warmth.first,
+        heat_step / 7.f, heat_step < 4 ? 0x54a9f2u : heat_step == 4 ? 0x63c69au : 0xf09443u } );
     // Keep opposite limbs independent so damage to one side is never averaged away.
     for( const bodypart_str_id &id : { body_part_head, body_part_torso, body_part_arm_l,
                                      body_part_arm_r, body_part_leg_l, body_part_leg_r } ) {
@@ -431,11 +715,17 @@ data capture( avatar &you )
             result.effect_icons.push_back( { tile, state.disp_name() } );
         }
     }
-    result.slots = fp3d_inventory::slot_names( you );
-    result.hotbar_icons = fp3d_inventory::slot_icons( you );
+    if( !remote ) {
+        result.slots = fp3d_inventory::slot_names( you );
+        result.hotbar_icons = fp3d_inventory::slot_icons( you );
+    }
     if( const auto held = you.get_wielded_item() ) {
         result.held_item_icon = { held->typeId().str(),
                                  held->has_itype_variant() ? held->itype_variant().id : std::string() };
+    }
+    if( remote ) {
+        capture_mission_markers( you, result );
+        return result;
     }
     result.active_slot = fp3d_inventory::active_slot();
     for( const auto &message : Messages::recent_messages_with_color( 64 ) ) {
@@ -447,7 +737,7 @@ data capture( avatar &you )
     result.expanded.push_back( fp3d_ui::text( "Str ", "力量 " ) + std::to_string( you.get_str() ) + fp3d_ui::text( " Dex ", " 敏捷 " ) +
                                std::to_string( you.get_dex() ) +
                                fp3d_ui::text( " Int ", " 智力 " ) + std::to_string( you.get_int() ) + fp3d_ui::text( " Per ", " 感知 " ) + std::to_string( you.get_per() ) );
-    result.expanded.push_back( fp3d_ui::text( "Hunger ", "饥饿 " ) + hunger.first + fp3d_ui::text( " Thirst ", " 口渴 " ) + thirst.first );
+    result.expanded.push_back( fp3d_ui::text( "Hunger ", "饥饿 " ) + display::hunger_text_color( you ).first + fp3d_ui::text( " Thirst ", " 口渴 " ) + display::thirst_text_color( you ).first );
     for( const auto &part : you.get_all_body_parts() ) {
         const int maximum = you.get_part_hp_max( part );
         if( maximum > 0 ) {
@@ -468,6 +758,7 @@ data capture( avatar &you )
         }
     }
     if( show_navigation ) {
+        capture_mission_markers( you, result );
         const tripoint_abs_omt player = you.pos_abs_omt();
         for( const fp3d_map::compass_marker &marker : fp3d_map::compass_markers( player ) ) {
             const auto offset = marker.position - player;
@@ -482,6 +773,16 @@ data capture( avatar &you )
         }
     }
     return result;
+}
+
+data capture( avatar &you )
+{
+    return capture_impl( you, false );
+}
+
+data capture_peer( avatar &you )
+{
+    return capture_impl( you, true );
 }
 }
 #endif

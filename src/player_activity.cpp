@@ -4,6 +4,8 @@
 #include <memory>
 
 #include "activity_actor_definitions.h"
+#include "realtime_item_work.h"
+#include "fp3d_ui_language.h"
 #include "activity_handlers.h"
 #include "activity_type.h"
 #include "avatar.h"
@@ -12,6 +14,7 @@
 #include "character.h"
 #include "construction.h"
 #include "creature.h"
+#include "creature_tracker.h"
 #include "debug.h"
 #include "dialogue.h"
 #include "effect_on_condition.h"
@@ -19,10 +22,14 @@
 #include "event_bus.h"
 #include "field.h"
 #include "game.h"
+#include "gates.h"
 #include "item.h"
 #include "itype.h"
 #include "magic.h"
 #include "map.h"
+#include "mapdata.h"
+#include "npc.h"
+#include "npc_orders.h"
 #include "rng.h"
 #include "skill.h"
 #include "sounds.h"
@@ -106,6 +113,23 @@ void player_activity::synchronize_type_with_actor()
     }
 }
 
+bool player_activity::realtime_stationary() const
+{
+    return ( type.str() == "ACT_STUDY_SPELL" && get_str_value( 2 ) == "realtime_spell" ) ||
+           read_activity_actor::is_realtime( *this ) ||
+           realtime::file_work( *this ) ||
+           ( ( type.str() == "ACT_BINDER_COPY_RECIPE" || type.str() == "ACT_HAND_CRANK" ||
+               type.str() == "ACT_CRACKING" || type.str() == "ACT_EBOOKSAVE" ||
+               type.str() == "ACT_WASH" || type == ACT_HEATING || type.str() == "ACT_START_FIRE" ||
+               type.str() == "ACT_MEND_ITEM" || type.str() == "ACT_TREE_COMMUNION" ||
+               type.str() == "ACT_OUTFIT_SWAP" || type.str() == "ACT_HAIRCUT" ||
+               ( type.str() == "ACT_SHAVE" && get_str_value( 0 ) == "realtime_grooming" ) ||
+               ( type.str() == "ACT_DISASSEMBLE" && get_str_value( 0 ) == "realtime_single_disassembly" ) ||
+               type.str() == "ACT_FISH" || type.str() == "ACT_BIKERACK_RACKING" ||
+               type.str() == "ACT_BIKERACK_UNRACKING" || type.str() == "ACT_HOTWIRE_CAR" ) &&
+             get_creature_tracker().continuous_projection() );
+}
+
 bool player_activity::rooted() const
 {
     return type->rooted();
@@ -126,8 +150,26 @@ int player_activity::get_value( size_t index, int def ) const
     return index < values.size() ? values[index] : def;
 }
 
+bool player_activity::realtime_lesson() const
+{
+    return !str_values.empty() && str_values.front() == "realtime_lesson" &&
+           ( id().str() == "ACT_TRAIN" || id().str() == "ACT_TRAIN_TEACHER" );
+}
+
 bool player_activity::can_resume() const
 {
+    // A live build resumes from the map. Vehicle work requires fresh target
+    // and permission checks after cancellation, never an automatic restart.
+    // A cancelled meal abandons its serving and picker continuation. The
+    // next selection must validate a fresh location, even for identical food.
+    if( ( id() == ACT_BUILD || id() == ACT_VEHICLE || realtime_lesson() ||
+          activity_handlers::shared_game( *this ) ||
+          ( id().str() == "ACT_CONSUME" && ( get_str_value( 0 ) == "realtime_food" ||
+                  get_str_value( 0 ) == "realtime_map_drink" ) ) ||
+          ( realtime::is_loot_job( id() ) && get_str_value( 1 ) == "live_loot" ) ) &&
+        get_creature_tracker().continuous_projection() ) {
+        return false;
+    }
     return type->can_resume();
 }
 
@@ -147,9 +189,26 @@ std::optional<std::string> player_activity::get_progress_message( const avatar &
         return std::optional<std::string>();
     }
 
+    if( type.str() == "ACT_REALTIME_PROCESSOR" ) {
+        return fp3d_ui::text( "Loading or unloading the equipment", "正在装卸加工设备中的物品" );
+    }
+    if( type.str() == "ACT_REALTIME_MAPLE" ) {
+        if( get_str_value( 0 ) == "tap" ) {
+            return fp3d_ui::text( "Tapping the maple", "正在安装枫树采汁嘴" );
+        }
+        if( get_str_value( 0 ) == "remove" ) {
+            return fp3d_ui::text( "Removing the tap", "正在拆除采汁嘴" );
+        }
+        return fp3d_ui::text( "Handling the sap container", "正在装卸树汁容器" );
+    }
+    if( type.str() == "ACT_REALTIME_VAT" ) {
+        return get_str_value( 0 ) == "load" ?
+               fp3d_ui::text( "Loading the vat", "正在投料" ) :
+               fp3d_ui::text( "Finishing fermentation", "正在收取发酵产物" );
+    }
     if( type == ACT_AIM ||
         type == ACT_ARMOR_LAYERS ||
-        type == ACT_ATM ||
+        ( type == ACT_ATM && get_str_value( 0 ) != "realtime_atm" ) ||
         type == ACT_CONSUME_DRINK_MENU ||
         type == ACT_CONSUME_FOOD_MENU ||
         type == ACT_CONSUME_MEDS_MENU ||
@@ -177,7 +236,11 @@ std::optional<std::string> player_activity::get_progress_message( const avatar &
             }
         }
     } else if( moves_total > 0 ) {
-        if( type == ACT_HACKSAW ||
+        if( type == ACT_ATM ) {
+            const int percentage = static_cast<int>( ( moves_total - static_cast<std::int64_t>( moves_left ) ) *
+                                   100 / moves_total );
+            extra_info = string_format( "%d%%", percentage );
+        } else if( type == ACT_HACKSAW ||
             type == ACT_JACKHAMMER ||
             type == ACT_PICKAXE ||
             type == ACT_VEHICLE ||
@@ -204,7 +267,7 @@ std::optional<std::string> player_activity::get_progress_message( const avatar &
             }
         }
 
-        if( type == ACT_SPELLCASTING ) {
+        if( type == ACT_SPELLCASTING && spell_id( name ).is_valid() ) {
             const std::string spell_name = spell_id( name )->name.translated();
             extra_info = string_format( "%s …", spell_name );
         }
@@ -221,6 +284,10 @@ std::optional<std::string> player_activity::get_progress_message( const avatar &
 
 void player_activity::start_or_resume( Character &who, bool resuming )
 {
+    if( !resuming && realtime_work_id ) {
+        // A new assignment can be a copy of a still-active job.
+        realtime_work_id = 0;
+    }
     if( actor && !resuming ) {
         actor->start( *this, who );
     }
@@ -232,7 +299,12 @@ void player_activity::start_or_resume( Character &who, bool resuming )
     get_event_bus().send<event_type::character_starts_activity>( who.getID(), type, resuming );
 }
 
-void player_activity::do_turn( Character &you )
+int player_activity::minute_ticks() const
+{
+    return work_minutes >= 0 ? work_minutes : static_cast<int>( calendar::once_every( 1_minutes ) );
+}
+
+void player_activity::do_turn( Character &you, bool actor_controls_completion, int calendar_turns )
 {
     // Specifically call the do turn function for the cancellation activity early
     // This is because the game can get stuck trying to fuel a fire when it's not...
@@ -243,8 +315,18 @@ void player_activity::do_turn( Character &you )
     }
     // first to ensure sync with actor
     synchronize_type_with_actor();
+    if( you.is_avatar() && actor && get_creature_tracker().continuous_projection() ) {
+        if( auto *work = dynamic_cast<butchery_activity_actor *>( &*actor );
+            work && !work->prepare_realtime( *this, you ) ) {
+            you.cancel_activity();
+            return;
+        }
+    }
+    const bool stationary_tick = ( you.is_avatar() || read_activity_actor::is_realtime( *this ) ||
+                                 ( type.str() == "ACT_FISH" &&
+                                 get_str_value( 0 ) == "realtime_tool" ) ) && realtime_stationary();
     // Should happen before activity or it may fail due to 0 moves
-    if( *this && type->will_refuel_fires() && have_fire ) {
+    if( *this && !stationary_tick && calendar_turns == 0 && type->will_refuel_fires() && have_fire ) {
         have_fire = try_fuel_fire( *this, you );
     }
     if( calendar::once_every( 30_minutes ) ) {
@@ -253,7 +335,9 @@ void player_activity::do_turn( Character &you )
     }
     // Only do once every two minutes to loosely simulate consume times,
     // the exact amount of time is added correctly below, here we just want to prevent eating something every second
-    if( calendar::once_every( 2_minutes ) && *this && !you.is_npc() ) {
+    if( !stationary_tick && !actor_controls_completion && calendar_turns == 0 &&
+        calendar::once_every( 2_minutes ) && *this &&
+        !you.is_npc() ) {
         if( type->valid_auto_needs() && !you.has_effect( effect_nausea ) ) {
             if( you.stomach.contains() <= you.stomach.capacity( you ) / 4 && you.get_kcal_percent() < 0.95f &&
                 !no_food_nearby_for_auto_consume ) {
@@ -274,9 +358,13 @@ void player_activity::do_turn( Character &you )
             }
         }
     }
+    const int before_work = moves_left;
     const float activity_mult = you.exertion_adjusted_move_multiplier( exertion_level() );
     if( type->based_on() == based_on_type::TIME ) {
-        if( moves_left >= 100 ) {
+        if( calendar_turns > 0 ) {
+            moves_left = std::max( 0, moves_left - to_moves<int>( time_duration::from_turns( calendar_turns ) ) );
+            you.set_moves( 0 );
+        } else if( moves_left >= 100 ) {
             moves_left -= 100 * activity_mult;
             you.set_moves( 0 );
         } else {
@@ -323,8 +411,25 @@ void player_activity::do_turn( Character &you )
     if( actor ) {
         actor->do_turn( *this, you );
     } else {
-        // Use the legacy turn function
+        // Count complete minutes of actual work, including the last partial step.
+        // Both endpoints come from saved progress, so a reload needs no extra timer.
+        if( calendar_turns > 0 && you.is_avatar() && get_creature_tracker().continuous_projection() &&
+            type->based_on() == based_on_type::TIME && moves_total >= before_work &&
+            before_work >= moves_left && moves_left >= 0 ) {
+            const int minute = to_moves<int>( 1_minutes );
+            // Forest reports start a full minute after rooting, which can
+            // finish partway through a calendar minute or simulation step.
+            const int moves_per_turn = to_moves<int>( 1_turns );
+            int start = moves_total;
+            if( type.str() == "ACT_TREE_COMMUNION" && values.size() == 2 &&
+                values[1] >= 0 && values[1] <= moves_total / moves_per_turn ) {
+                start -= values[1] * moves_per_turn;
+            }
+            work_minutes = std::max( 0, start - moves_left ) / minute -
+                           std::max( 0, start - before_work ) / minute;
+        }
         type->call_do_turn( this, &you );
+        work_minutes = -1;
     }
 
     // Activities should never excessively drain stamina.
@@ -347,7 +452,7 @@ void player_activity::do_turn( Character &you )
         }
 
         auto_resume = true;
-        if( you.is_avatar() && !ignoreQuery ) {
+        if( you.is_avatar() && !ignoreQuery && !get_creature_tracker().continuous_projection() ) {
             uilist tired_query;
             tired_query.text = _( "You struggle to continue.  Keep trying?" );
             tired_query.addentry( 1, true, 'c', _( "Continue after a break." ) );
@@ -374,12 +479,13 @@ void player_activity::do_turn( Character &you )
         activity_handlers::clean_may_activity_occupancy_items_var_if_is_avatar_and_no_activity_now( you );
         return;
     }
-    if( *this && type->rooted() ) {
+    // The realtime simulation handles stationary effects once per action second.
+    if( *this && type->rooted() && !stationary_tick ) {
         you.rooted();
         you.pause();
     }
 
-    if( *this && moves_left <= 0 ) {
+    if( *this && moves_left <= 0 && !actor_controls_completion ) {
         // Note: For some activities "finish" is a misnomer; that's why we explicitly check if the
         // type is ACT_NULL below.
         if( !type->completion_EOC.is_null() ) {
@@ -391,8 +497,15 @@ void player_activity::do_turn( Character &you )
                 debugmsg( "Must use an activation eoc for player activities.  Otherwise, create a non-recurring effect_on_condition for this with its condition and effects, then have a recurring one queue it." );
             }
         }
+        if( get_creature_tracker().continuous_projection() && you.is_avatar() && &you != &get_avatar() &&
+            id().str() == "ACT_GENERIC_EOC" && get_str_value( 1 ) == "warehouse_directions" &&
+            moves_total == to_moves<int>( 10_minutes ) ) {
+            npc_orders::finish_warehouse_directions( static_cast<avatar &>( you ), index );
+        }
         get_event_bus().send<event_type::character_finished_activity>( you.getID(), type, false );
-        g->wait_popup_reset();
+        if( !get_creature_tracker().continuous_projection() || &you == &get_avatar() ) {
+            g->wait_popup_reset();
+        }
         if( actor ) {
             actor->finish( *this, you );
         } else {
@@ -417,14 +530,59 @@ void player_activity::do_turn( Character &you )
     activity_handlers::clean_may_activity_occupancy_items_var_if_is_avatar_and_no_activity_now( you );
 }
 
+// A guest can be checkpointed and detached before the next simulation step.
+// Release only the NPCs on this teacher's roster, even for parallel classes
+// on the same subject.
+static void release_lesson_npcs( const player_activity &lesson, const Character &who )
+{
+    const bool teaching = lesson.id().str() == "ACT_TRAIN_TEACHER";
+    npc *teacher = teaching ? nullptr : g->find_npc( character_id( lesson.index ) );
+    if( !teaching && ( !teacher || !teacher->has_player_activity() ) ) {
+        return;
+    }
+    const player_activity &course = teacher ? teacher->activity : lesson;
+    const int player = who.getID().get_value();
+    if( !course.realtime_lesson() || course.id().str() != "ACT_TRAIN_TEACHER" ||
+        course.index != lesson.index || course.name != lesson.name ||
+        ( teaching ? course.index != player :
+          std::find( course.values.begin(), course.values.end(), player ) == course.values.end() ) ) {
+        return;
+    }
+    for( const int id : course.values ) {
+        npc *student = g->find_npc( character_id( id ) );
+        if( student && student->has_player_activity() && student->activity.realtime_lesson() &&
+            student->activity.id().str() == "ACT_TRAIN" && student->activity.index == course.index &&
+            student->activity.name == course.name ) {
+            student->revert_after_activity();
+        }
+    }
+    if( teacher ) {
+        teacher->revert_after_activity();
+    }
+}
+
 void player_activity::canceled( Character &who )
 {
+    if( who.is_avatar() && activity_handlers::shared_game( *this ) ) {
+        activity_handlers::release_game_friends( *this );
+    }
+    if( id().str() == "ACT_OPERATION" && get_creature_tracker().continuous_projection() ) {
+        who.remove_effect( efftype_id( "under_operation" ) );
+    }
+    if( who.is_avatar() && realtime_lesson() && get_creature_tracker().continuous_projection() ) {
+        release_lesson_npcs( *this, who );
+        if( id().str() == "ACT_TRAIN_TEACHER" ) {
+            who.remove_effect( efftype_id( "asked_to_train" ) );
+        }
+    }
     if( *this && actor ) {
         actor->canceled( *this, who );
     }
     activity_handlers::clean_may_activity_occupancy_items_var( who );
     get_event_bus().send<event_type::character_finished_activity>( who.getID(), type, true );
-    g->wait_popup_reset();
+    if( !get_creature_tracker().continuous_projection() || &who == &get_avatar() ) {
+        g->wait_popup_reset();
+    }
 }
 
 float player_activity::exertion_level() const
@@ -450,7 +608,9 @@ bool player_activity::can_resume_with( const player_activity &other, const Chara
     // Should be used for relative positions
     // And to forbid resuming now-invalid crafting
 
-    if( !*this || !other || !type->can_resume() ) {
+    if( !*this || !other || !can_resume() ||
+        ( ( other.realtime_lesson() || activity_handlers::shared_game( other ) ) &&
+          get_creature_tracker().continuous_projection() ) ) {
         return false;
     }
 
@@ -458,9 +618,53 @@ bool player_activity::can_resume_with( const player_activity &other, const Chara
         return false;
     }
 
+    if( ( id().str() == "ACT_GAME" || id().str() == "ACT_GENERIC_GAME" || id().str() == "ACT_VIBE" ) &&
+        who.is_avatar() && get_creature_tracker().continuous_projection() &&
+        ( str_values != other.str_values || moves_total != other.moves_total ||
+          targets.size() != 1 || !targets.front() || targets != other.targets ) ) {
+        return false;
+    }
+
+    if( id().str() == "ACT_MEND_ITEM" && who.is_avatar() &&
+        get_creature_tracker().continuous_projection() &&
+        ( str_values != other.str_values || moves_total != other.moves_total ||
+          targets.size() != 1 || !targets.front() || targets != other.targets ||
+          ( !targets.front().held_by( who ) && placement != other.placement ) ) ) {
+        return false;
+    }
+
+    // A paused plot may have a different crop or belong to a different zone job.
+    if( ( id().str() == "ACT_PLANT_SEED" || id().str() == "ACT_HARVEST" ||
+          id().str() == "ACT_FERTILIZE_PLOT" ) && who.is_avatar() &&
+        get_creature_tracker().continuous_projection() &&
+        ( placement != other.placement || str_values != other.str_values || targets != other.targets ) ) {
+        return false;
+    }
+
     // if actor XOR other.actor then id() != other.id() so
     // we will correctly return false based on final return statement
     if( actor && other.actor ) {
+        // An incoming request uses current bubble coordinates. The paused
+        // job may have been started before the bubble shifted.
+        if( who.is_avatar() && get_creature_tracker().continuous_projection() ) {
+            const auto same_site = [&]( const tripoint_bub_ms &tile ) {
+                const map &here = get_map();
+                return here.inbounds( tile ) && placement == here.get_abs( tile ) &&
+                       here.ter( tile ).id().str() == get_str_value( 1 ) &&
+                       here.furn( tile ).id().str() == get_str_value( 2 );
+            };
+            if( id().str() == "ACT_CRACKING" ) {
+                const auto *safe = dynamic_cast<const safecracking_activity_actor *>( other.get_actor() );
+                return safe && get_str_value( 0 ) == "realtime_safe" && targets == other.targets &&
+                       same_site( safe->target_tile() );
+            }
+            if( id().str() == "ACT_OPEN_GATE" ) {
+                const auto *gate = dynamic_cast<const open_gate_activity_actor *>( other.get_actor() );
+                return gate && get_str_value( 0 ) == "realtime_gate" &&
+                       same_site( gate->target_tile() ) &&
+                       ( str_values.size() < 4 || str_values[3] == gates::gate_state( gate->target_tile() ) );
+            }
+        }
         return actor->can_resume_with( *other.actor, who );
     }
 

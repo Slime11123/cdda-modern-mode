@@ -45,6 +45,58 @@ TEST_CASE( "fp3d_modern_2d_interact_uses_the_current_binding_for_tap_and_hold", 
     CHECK( gesture.poll( 470 ).empty() );
 }
 
+TEST_CASE( "fp3d_realtime_interaction_uses_the_release_timestamp_on_slow_frames",
+           "[fp3d][input][realtime]" )
+{
+    const input_event key( 'e', input_event_t::keyboard_code );
+    for( const auto profile : { fp3d_input::mode::first_person_3d, fp3d_input::mode::modern_2d } ) {
+        fp3d_input::gestures input;
+        input.set_hold_delay( 250 );
+        for( const unsigned duration : { 249u, 250u, 500u } ) {
+            REQUIRE( input.event( key, true, 1000, profile ) );
+            const auto released = 1000 + duration;
+            const auto held = input.poll( released );
+            REQUIRE( input.event( key, false, released ) );
+            const auto tap = input.poll( released );
+            CHECK( held == ( duration >= 250 ? "FP3D_INTERACT_LONG" : "" ) );
+            CHECK( tap == ( duration < 250 ? "FP3D_INTERACT" : "" ) );
+            CHECK( input.poll( 2000 ).empty() );
+        }
+        // Movement keys can be released between the two E events in a
+        // single slow frame. Releasing E after pressing Shift still ends the
+        // original gesture, even when its modifiers changed.
+        const input_event movement( 'w', input_event_t::keyboard_code );
+        input_event shifted = key;
+        shifted.modifiers.emplace( keymod_t::shift );
+        for( const unsigned duration : { 249u, 250u } ) {
+            REQUIRE( input.event( key, true, 1700, profile ) );
+            CHECK( input.poll( 1800 ).empty() );
+            CHECK_FALSE( input.event( movement, false, 1800, profile ) );
+            REQUIRE( input.holding() );
+            const auto released = 1700 + duration;
+            CHECK( input.poll( released ) == ( duration == 250 ? "FP3D_INTERACT_LONG" : "" ) );
+            REQUIRE( input.event( shifted, false, released, profile ) );
+            CHECK( input.poll( released ) == ( duration == 249 ? "FP3D_INTERACT" : "" ) );
+            CHECK_FALSE( input.holding() );
+        }
+        // A long press on a site with no actions leaves the world input
+        // active. Its release must finish before capturing the next site.
+        REQUIRE( input.event( key, true, 2100, profile ) );
+        REQUIRE( input.poll( 2350 ) == "FP3D_INTERACT_LONG" );
+        REQUIRE( input.event( key, false, 2400 ) );
+        CHECK_FALSE( input.holding() );
+        CHECK( input.poll( 2400 ).empty() );
+        REQUIRE( input.event( key, true, 2401, profile ) );
+        REQUIRE( input.event( key, false, 2440 ) );
+        CHECK( input.poll( 2440 ) == "FP3D_INTERACT" );
+        CHECK( input.poll( 2440 ).empty() );
+        REQUIRE( input.event( key, true, 3000, profile ) );
+        input.cancel();
+        CHECK_FALSE( input.event( key, false, 3300 ) );
+        CHECK( input.poll( 3300 ).empty() );
+    }
+}
+
 TEST_CASE( "fp3d_hold_delay_changes_interaction_boundaries_while_preserving_attack_timing",
            "[fp3d][input]" )
 {

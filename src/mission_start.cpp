@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "avatar.h"
+#include "mission_player.h"
 #include "character.h"
 #include "computer.h"
 #include "coordinates.h"
@@ -63,7 +64,7 @@ void mission_start::kill_nemesis( mission * )
     // Pick an area for the nemesis to spawn
 
     // Force z = 0 for overmapbuffer::find_random. (spawning on a rooftop is valid!)
-    const tripoint_abs_omt center = { get_player_character().pos_abs_omt().xy(), 0 };
+    const tripoint_abs_omt center = { scoped_mission_player::get().pos_abs_omt().xy(), 0 };
     tripoint_abs_omt site = tripoint_abs_omt::invalid;
 
     static const std::array<float, 3> attempts_multipliers {1.0f, 1.5f, 2.f};
@@ -152,7 +153,7 @@ void mission_start::place_npc_software( mission *miss )
         debugmsg( "Couldn't find NPC!  %d", miss->npc_id.get_value() );
         return;
     }
-    get_player_character().i_add( item( itype_usb_drive, calendar::turn_zero ) );
+    scoped_mission_player::get().i_add( item( itype_usb_drive, calendar::turn_zero ) );
     add_msg( _( "%s gave you a USB drive." ), dev->get_name() );
 
     std::string type = "house";
@@ -242,7 +243,7 @@ void mission_start::place_deposit_box( mission *miss )
 
 void mission_start::find_safety( mission *miss )
 {
-    const tripoint_abs_omt place = get_player_character().pos_abs_omt();
+    const tripoint_abs_omt place = scoped_mission_player::get().pos_abs_omt();
     for( int radius = 0; radius <= 20; radius++ ) {
         for( int dist = 0 - radius; dist <= radius; dist++ ) {
             int offset = rng( 0, 3 ); // Randomizes the direction we check first
@@ -314,7 +315,7 @@ void mission_start::reveal_refugee_center( mission *miss )
     min_distance.min.dbl_val = 0;
     t.min_distance = min_distance;
 
-    dialogue d( get_talker_for( get_avatar() ), nullptr );
+    dialogue d( get_talker_for( scoped_mission_player::get() ), nullptr );
     std::optional<tripoint_abs_omt> target_pos = mission_util::assign_mission_target( t, d );
 
     if( !target_pos ) {
@@ -323,7 +324,7 @@ void mission_start::reveal_refugee_center( mission *miss )
     }
 
     const tripoint_abs_omt source_road = overmap_buffer.find_closest(
-            get_player_character().pos_abs_omt(), "road",
+            scoped_mission_player::get().pos_abs_omt(), "road",
             3, false );
     const tripoint_abs_omt dest_road = overmap_buffer.find_closest( *target_pos, "road", 3, false );
 
@@ -376,7 +377,7 @@ void static create_lab_consoles(
 
 void mission_start::create_lab_console( mission *miss )
 {
-    Character &player_character = get_player_character();
+    Character &player_character = scoped_mission_player::get();
     // Pick a lab that has spaces on z = -1: e.g., in hidden labs.
     tripoint_abs_omt loc = player_character.pos_abs_omt();
     loc.z() = -1;
@@ -395,7 +396,7 @@ void mission_start::create_lab_console( mission *miss )
 
 void mission_start::create_hidden_lab_console( mission *miss )
 {
-    Character &player_character = get_player_character();
+    Character &player_character = scoped_mission_player::get();
     // Pick a hidden lab entrance.
     tripoint_abs_omt loc = player_character.pos_abs_omt();
     loc.z() = -1;
@@ -416,7 +417,7 @@ void mission_start::create_hidden_lab_console( mission *miss )
 
 void mission_start::create_ice_lab_console( mission *miss )
 {
-    Character &player_character = get_player_character();
+    Character &player_character = scoped_mission_player::get();
     // Pick an ice lab with spaces on z = -4.
     tripoint_abs_omt loc = player_character.pos_abs_omt();
     loc.z() = -4;

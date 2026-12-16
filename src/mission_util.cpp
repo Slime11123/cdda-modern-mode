@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "avatar.h"
+#include "mission_player.h"
 #include "cata_assert.h"
 #include "character.h"
 #include "city.h"
@@ -38,7 +39,7 @@
 
 static tripoint_abs_omt reveal_destination( const std::string &type )
 {
-    const tripoint_abs_omt your_pos = get_player_character().pos_abs_omt();
+    const tripoint_abs_omt your_pos = scoped_mission_player::get().pos_abs_omt();
     const tripoint_abs_omt center_pos =
         overmap_buffer.find_random( your_pos, type, rng( 40, 80 ), false );
 
@@ -58,7 +59,7 @@ static void reveal_route( mission *miss, const tripoint_abs_omt &destination )
         return;
     }
 
-    const tripoint_abs_omt source = get_player_character().pos_abs_omt();
+    const tripoint_abs_omt source = scoped_mission_player::get().pos_abs_omt();
 
     const tripoint_abs_omt source_road = overmap_buffer.find_closest( source, "road", 3, false );
     const tripoint_abs_omt dest_road = overmap_buffer.find_closest( destination, "road", 3, false );
@@ -108,7 +109,7 @@ tripoint_abs_omt mission_util::reveal_om_ter( const std::string &omter, int reve
         bool must_see, int target_z )
 {
     // Missions are normally on z-level 0, but allow an optional argument.
-    tripoint_abs_omt loc = get_player_character().pos_abs_omt();
+    tripoint_abs_omt loc = scoped_mission_player::get().pos_abs_omt();
     loc.z() = target_z;
     const tripoint_abs_omt place = overmap_buffer.find_closest( loc, omter, 0, must_see );
     if( !place.is_invalid() && reveal_rad >= 0 ) {
@@ -136,7 +137,7 @@ static tripoint_abs_omt random_house_in_city( const city_reference &cref )
 
 tripoint_abs_omt mission_util::random_house_in_closest_city()
 {
-    Character &player_character = get_player_character();
+    Character &player_character = scoped_mission_player::get();
     const tripoint_abs_sm center = player_character.pos_abs_sm();
     const city_reference cref = overmap_buffer.closest_city( center );
     if( !cref ) {
@@ -275,7 +276,7 @@ static std::optional<tripoint_abs_omt> find_or_create_om_terrain(
 static tripoint_abs_omt get_mission_om_origin( const mission_target_params &params, dialogue &d )
 {
     // use the player or NPC's current position, adjust for the z value if any
-    tripoint_abs_omt origin_pos = get_player_character().pos_abs_omt();
+    tripoint_abs_omt origin_pos = scoped_mission_player::get().pos_abs_omt();
     if( !params.origin_u ) {
         npc *guy = nullptr;
 
@@ -361,7 +362,7 @@ tripoint_abs_omt mission_util::target_om_ter(
 tripoint_abs_omt mission_util::target_om_ter_random( const std::string &omter, int reveal_rad,
         mission *miss, bool must_see, int range, tripoint_abs_omt loc )
 {
-    Character &player_character = get_player_character();
+    Character &player_character = scoped_mission_player::get();
     if( loc.is_invalid() ) {
         loc = player_character.pos_abs_omt();
     }
@@ -479,7 +480,7 @@ void mission_util::set_assign_om_target( const JsonObject &jo,
     mission_target_params p = parse_mission_om_target( jo );
     auto mission_func = [p = std::move( p )]( mission * miss ) mutable {
         p.mission_pointer = miss;
-        dialogue d( get_talker_for( get_avatar() ), nullptr );
+        dialogue d( get_talker_for( scoped_mission_player::get() ), nullptr );
         assign_mission_target( p, d );
     };
     funcs.emplace_back( std::move( mission_func ) );
@@ -556,7 +557,7 @@ bool mission_type::parse_funcs( const JsonObject &jo, std::string_view src,
     talk_effects.load_effect( jo, "effect", src );
     phase_func = [ funcs, talk_effects ]( mission * miss ) {
         npc *beta_npc = g->find_npc( miss->get_npc_id() );
-        ::dialogue d( get_talker_for( get_avatar() ),
+        ::dialogue d( get_talker_for( scoped_mission_player::get() ),
                       beta_npc == nullptr ? nullptr : get_talker_for( beta_npc ) );
         for( const talk_effect_fun_t &effect : talk_effects.effects ) {
             effect( d );

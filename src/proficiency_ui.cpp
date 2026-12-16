@@ -9,6 +9,7 @@
 #include <utility>
 #include <vector>
 
+#include "fp3d_menu.h"
 #include "calendar.h"
 #include "cata_utility.h"
 #include "character.h"
@@ -361,7 +362,13 @@ void prof_window::run( std::optional<proficiency_id> default_selection )
     bool done = false;
     while( !done ) {
         ui_manager::redraw();
-        std::string action = ctxt.handle_input();
+        std::string action = fp3d_menu::read( ctxt, {
+            { {}, w_profs, [&]( int y ) {
+                if( y + top_prof < static_cast<int>( get_current_set().size() ) ) {
+                    sel_prof = y + top_prof;
+                }
+            }, {} },
+            { {}, w_details, {}, {} } } );
         std::vector<display_prof_deps *> &cur_set = get_current_set();
         if( navigate_ui_list( action, sel_prof, 10, cur_set.size(), true ) ) {
         } else if( filter_str.empty() && ( action == "LEFT" || action == "PREV_CATEGORY" ||

@@ -20,6 +20,7 @@
 #include <thread>
 #include <tuple>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 #include <zstd/zstd.h>
@@ -27,6 +28,7 @@
 #include "cata_utility.h"
 #include "fp3d_camera.h"
 #include "fp3d_horizons_budget.h"
+#include "fp3d_horizons_search.h"
 #include "fp3d_regression.h"
 #include "fp3d_snapshot.h"
 #include "json_loader.h"
@@ -866,11 +868,10 @@ void merge( std::vector<patch> &surfaces, bool horizontal )
                std::tuple( b.position.z(), b.type, b.provenance, std::string_view( b.material ),
                            std::string_view( b.roof ), b.height, cross( b ), extent( b ), axis( b ) );
     } );
-    std::vector<patch> merged;
-    merged.reserve( surfaces.size() );
+    auto out = surfaces.begin();
     for( auto &part : surfaces ) {
-        if( !merged.empty() ) {
-            auto &prev = merged.back();
+        if( out != surfaces.begin() ) {
+            auto &prev = *( out - 1 );
             auto &length = horizontal ? prev.width : prev.depth;
             if( part.type != surface::tower && same_surface( prev, part ) && cross( prev ) == cross( part ) &&
                 extent( prev ) == extent( part ) && axis( prev ) + length == axis( part ) ) {
@@ -878,9 +879,12 @@ void merge( std::vector<patch> &surfaces, bool horizontal )
                 continue;
             }
         }
-        merged.push_back( std::move( part ) );
+        if( &*out != &part ) {
+            *out = std::move( part );
+        }
+        ++out;
     }
-    surfaces = std::move( merged );
+    surfaces.erase( out, surfaces.end() );
 }
 
 std::vector<patch> assemble_node( request &input, int x, int y, int side, int lod )
@@ -1049,10 +1053,23 @@ std::shared_ptr<const region> build( request input, int lod, const std::atomic_u
             store_cache( file, *output );
         }
     }
-    for( const auto &part : output->patches ) {
+    if( output->patches.capacity() > 2 * output->patches.size() ) {
+        output->patches.shrink_to_fit();
+    }
+    output->bytes = sizeof( region ) + output->patches.capacity() * sizeof( patch );
+    std::unordered_set<std::string_view> seen;
+    for( size_t i = 0; i < output->patches.size(); ++i ) {
+        const auto &part = output->patches[i];
+        output->bytes += part.material.capacity() + part.roof.capacity();
+        const bool material = !part.material.empty() && seen.insert( part.material ).second;
+        const bool roof = !part.roof.empty() && seen.insert( part.roof ).second;
+        if( material || roof ) {
+            output->material_patches.push_back( i );
+        }
         output->height = std::max( output->height, part.position.z() * fp3d_camera::floor_height +
                                    std::max( part.height, fp3d_camera::floor_height ) );
     }
+    output->bytes += output->material_patches.capacity() * sizeof( size_t );
     return output;
 }
 
@@ -1198,6 +1215,9 @@ struct manager::state {
     clock::time_point ready_since{};
     far_frame_budget frame_budget;
     std::vector<visible_region> visible;
+    float visible_east = 0;
+    float visible_south = 0;
+    bool visibility_dirty = true;
     std::shared_ptr<const world_data> world;
     preview_cache previews;
     size_t bytes = 0;
@@ -1208,9 +1228,14 @@ struct manager::state {
     std::set<key> exposed;
     std::set<key> deferred;
     clock::time_point next_search{};
+    clock::time_point idle_until{};
+    float last_eye_height = 0;
+    float last_error_scale = 0;
+    bool last_hysteresis = false;
 
     void finish_transition( entry &area ) {
         if( area.transition ) {
+            visibility_dirty = true;
             bytes -= area.transition_bytes;
             --active_transitions;
             area.transition.reset();
@@ -1387,6 +1412,7 @@ bool manager::update( const tripoint_abs_ms &origin, const std::optional<terrain
     const key camera_region{ floor_div( static_cast<int>( std::floor( east ) ), region_side ),
                              floor_div( static_cast<int>( std::floor( south ) ), region_side ) };
     if( camera_region != s.camera_region || distance != s.previous_distance ) {
+        s.visibility_dirty = true;
         s.camera_region = camera_region;
         s.previous_distance = distance;
         s.deferred.clear();
@@ -1429,6 +1455,17 @@ bool manager::update( const tripoint_abs_ms &origin, const std::optional<terrain
     }
     s.near_terrain = near_terrain;
     const float error_scale = ( 1.6f - .28f * quality ) * 960.f / std::max( 360, viewport_height );
+    // A completed search remains valid until a near refresh expires or
+    // the inputs to visibility / desired_lod change. Keep the original
+    // 120 ms polling limit during movement.
+    if( s.next_search == clock::time_point{} || east != s.visible_east || south != s.visible_south ||
+        eye_height != s.last_eye_height || error_scale != s.last_error_scale ||
+        lod_hysteresis != s.last_hysteresis ) {
+        s.idle_until = {};
+    }
+    s.last_eye_height = eye_height;
+    s.last_error_scale = error_scale;
+    s.last_hysteresis = lod_hysteresis;
     const auto desired_lod = [&]( float range, int previous ) {
         return choose_lod( std::hypot( range, eye_height ) * error_scale, previous, lod_hysteresis );
     };
@@ -1469,18 +1506,16 @@ bool manager::update( const tripoint_abs_ms &origin, const std::optional<terrain
                     if( !entry.data || entry.data->lod != result->data->lod ||
                         entry.data->version != result->data->version ) {
                         constexpr size_t memory_limit = 128 * 1024 * 1024;
-                        size_t bytes = sizeof( region ) + result->data->patches.capacity() * sizeof( patch );
-                        for( const auto &p : result->data->patches ) {
-                            bytes += p.material.capacity() + p.roof.capacity();
-                        }
+                        const size_t bytes = result->data->bytes;
                         s.finish_transition( entry );
                         while( s.bytes + bytes - entry.bytes > memory_limit ) {
                             auto farthest = s.regions.end();
                             float farthest_distance = incoming_range;
                             for( auto it = s.regions.begin(); it != s.regions.end(); ++it ) {
-                                if( it->first != *s.pending && region_distance( it->first ) > farthest_distance ) {
+                                const float candidate_distance = region_distance( it->first );
+                                if( it->first != *s.pending && candidate_distance > farthest_distance ) {
                                     farthest = it;
-                                    farthest_distance = region_distance( it->first );
+                                    farthest_distance = candidate_distance;
                                 }
                             }
                             if( farthest == s.regions.end() ) {
@@ -1490,6 +1525,7 @@ bool manager::update( const tripoint_abs_ms &origin, const std::optional<terrain
                             s.finish_transition( farthest->second );
                             s.bytes -= farthest->second.bytes;
                             s.regions.erase( farthest );
+                            s.visibility_dirty = true;
                         }
                         if( s.bytes + bytes - entry.bytes <= memory_limit ) {
                             constexpr unsigned max_transitions = 4;
@@ -1523,47 +1559,64 @@ bool manager::update( const tripoint_abs_ms &origin, const std::optional<terrain
     if( s.capture && region_distance( s.capture->id ) > distance ) {
         s.capture.reset();
     }
-    if( !s.capture && !s.pending && now >= s.next_search ) {
+    if( !s.capture && !s.pending && now >= s.next_search && now >= s.idle_until ) {
+        auto next_refresh = now + std::chrono::seconds( 8 );
         const float angle = yaw * 3.14159265358979323846f / 180.f;
         const float forward_x = -std::sin( angle );
         const float forward_y = -std::cos( angle );
-        std::pair priority{ true, static_cast<float>( distance * 3 ) };
-        for( int y = floor_div( static_cast<int>( std::floor( south ) ) - distance, region_side );
-             y <= floor_div( static_cast<int>( std::ceil( south ) ) + distance, region_side ); ++y ) {
-            for( int x = floor_div( static_cast<int>( std::floor( east ) ) - distance, region_side );
-                 x <= floor_div( static_cast<int>( std::ceil( east ) ) + distance, region_side ); ++x ) {
-                const key candidate{ x, y };
-                const float range = region_distance( candidate );
-                if( range > distance || s.deferred.count( candidate ) ) {
-                    continue;
+        const int left = floor_div( static_cast<int>( std::floor( east ) ) - distance, region_side );
+        const int top = floor_div( static_cast<int>( std::floor( south ) ) - distance, region_side );
+        const int right = floor_div( static_cast<int>( std::ceil( east ) ) + distance, region_side );
+        const int bottom = floor_div( static_cast<int>( std::ceil( south ) ) + distance, region_side );
+        const auto score = [&]( const key &candidate, bool handoff ) -> std::optional<float> {
+            const float range = region_distance( candidate );
+            if( range > distance || s.deferred.count( candidate ) ) {
+                return std::nullopt;
+            }
+            const auto existing = s.regions.find( candidate );
+            if( !handoff && existing != s.regions.end() ) {
+                const auto &entry = existing->second;
+                if( range < region_side ) {
+                    next_refresh = std::min( next_refresh, entry.refresh );
                 }
-                const auto existing = s.regions.find( candidate );
-                const bool newly_exposed = s.exposed.count( candidate ) != 0;
-                if( !newly_exposed && existing != s.regions.end() && existing->second.transition &&
-                    animate_lod ) {
-                    continue;
-                }
-                if( !newly_exposed && existing != s.regions.end() &&
-                    desired_lod( range, existing->second.data->lod ) == existing->second.data->lod &&
-                    existing->second.refresh != clock::time_point{} &&
-                    ( range >= region_side || existing->second.refresh > now ) ) {
-                    continue;
-                }
-                const float dx = ( x + .5f ) * region_side - east;
-                const float dy = ( y + .5f ) * region_side - south;
-                const float score = range - .2f * ( dx * forward_x + dy * forward_y ) +
-                                    ( existing == s.regions.end() ? 0.f : region_side );
-                const std::pair rank{ !newly_exposed, score };
-                if( rank < priority ) {
-                    priority = rank;
-                    s.capture = request{ candidate, 0, {}, s.world, persistent, newly_exposed };
+                if( ( entry.transition && animate_lod ) ||
+                    ( entry.refresh != clock::time_point{} &&
+                      ( range >= region_side || entry.refresh > now ) &&
+                      desired_lod( range, entry.data->lod ) == entry.data->lod ) ) {
+                    return std::nullopt;
                 }
             }
+            const float dx = ( candidate.first + .5f ) * region_side - east;
+            const float dy = ( candidate.second + .5f ) * region_side - south;
+            return range - .2f * ( dx * forward_x + dy * forward_y ) +
+                   ( existing == s.regions.end() ? 0.f : region_side );
+        };
+        std::optional<key> best;
+        float priority = 0;
+        for( const auto &id : s.exposed ) {
+            if( id.first < left || id.first > right || id.second < top || id.second > bottom ) {
+                continue;
+            }
+            const auto value = score( id, true );
+            if( value && ( !best || std::tie( *value, id.second, id.first ) <
+                           std::tie( priority, best->second, best->first ) ) ) {
+                best = id;
+                priority = *value;
+            }
         }
-        if( s.capture ) {
-            s.exposed.erase( s.capture->id );
+        const bool handoff = best.has_value();
+        if( !handoff ) {
+            best = closest_request( camera_region.first, camera_region.second, region_side,
+                                    left, top, right, bottom, [&]( int x, int y ) {
+                return score( { x, y }, false );
+            } );
+        }
+        if( best ) {
+            s.capture = request{ *best, 0, {}, s.world, persistent, handoff };
+            s.exposed.erase( *best );
         } else {
             s.next_search = now + std::chrono::milliseconds( 120 );
+            s.idle_until = s.active_transitions ? now : next_refresh;
         }
     }
     const bool urgent_capture = s.capture &&
@@ -1601,9 +1654,18 @@ bool manager::update( const tripoint_abs_ms &origin, const std::optional<terrain
             s.capture.reset();
         }
     }
+    // Rotation only affects request priority and the renderer's frustum.
+    // Keep polling jobs above, but leave unchanged published slots alone.
+    if( !updated && !s.visibility_dirty && !s.active_transitions &&
+        east == s.visible_east && south == s.visible_south ) {
+        return false;
+    }
+    s.visible_east = east;
+    s.visible_south = south;
     auto next = s.regions.begin();
-    std::vector<visible_region> visible;
-    visible.reserve( s.regions.size() );
+    // Regions are iterated in stable key order. Reuse the published slots,
+    // avoiding shared_ptr churn when only the transition phase changes.
+    size_t visible_count = 0;
     while( next != s.regions.end() ) {
         const float range = region_distance( next->first );
         auto &entry = next->second;
@@ -1618,18 +1680,30 @@ bool manager::update( const tripoint_abs_ms &origin, const std::optional<terrain
         } else {
             if( range <= distance ) {
                 const auto step = entry.transition ? static_cast<unsigned>( elapsed / transition_step_time ) : 0u;
-                visible.push_back( { entry.data, entry.transition, step } );
+                if( visible_count == s.visible.size() ) {
+                    s.visible.push_back( { entry.data, entry.transition, step } );
+                    updated = true;
+                } else {
+                    auto &slot = s.visible[visible_count];
+                    if( slot.data != entry.data || slot.transition != entry.transition ) {
+                        slot = { entry.data, entry.transition, step };
+                        updated = true;
+                    } else {
+                        slot.step = step;
+                    }
+                }
+                ++visible_count;
             }
             ++next;
         }
     }
     // The atlas already contains both meshes. A phase change only changes
     // which geometry is drawn, so it does not invalidate material slots.
-    updated |= !std::equal( visible.begin(), visible.end(), s.visible.begin(), s.visible.end(),
-    []( const visible_region &a, const visible_region &b ) {
-        return a.data == b.data && a.transition == b.transition;
-    } );
-    s.visible = std::move( visible );
+    if( visible_count < s.visible.size() ) {
+        s.visible.resize( visible_count );
+        updated = true;
+    }
+    s.visibility_dirty = false;
     return updated;
 }
 } // namespace fp3d_horizons

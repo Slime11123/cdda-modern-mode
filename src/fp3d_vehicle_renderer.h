@@ -58,6 +58,25 @@ struct part_view {
     float visual_open_fraction = -1.f;
     bool enabled = false; // native enabled and available; render-only work animation
 };
+// A rigid rotation in scene axes (east, up, south) after the vehicle yaw.
+// The vertical components of the rotated east/south axes are sx and sz.
+struct body_grade {
+    float lift = 0.f;
+    float sx = 0.f;
+    float sz = 0.f;
+    float cosine = 1.f;
+
+    bool tilted() const {
+        return sx != 0.f || sz != 0.f;
+    }
+    std::array<float, 3> rotate( float x, float y, float z, bool inverse = false ) const {
+        const float rise = sx * x + sz * z;
+        const float correction = rise / ( 1.f + cosine ) + ( inverse ? -y : y );
+        return { x - sx * correction, cosine * y + ( inverse ? -rise : rise ), z - sz * correction };
+    }
+};
+body_grade fit_body_grade( const std::vector<std::array<float, 3>> &supports );
+
 struct vehicle_view {
     tripoint_abs_ms origin;
     std::string name;
@@ -70,6 +89,11 @@ struct vehicle_view {
     float steering_degrees = 0.f;
     bool engine_running = false;
     std::uintptr_t render_identity = 0; // opaque runtime key, never dereferenced
+    // Tile-centered renderer coordinates, relative to the native map origin.
+    std::array<float, 2> root_offset{};
+    bool continuous = false;
+    body_grade grade;
+    std::uint64_t realtime_entity_id = 0;
 };
 
 // Pure data operations are testable without GL and independently of pose.

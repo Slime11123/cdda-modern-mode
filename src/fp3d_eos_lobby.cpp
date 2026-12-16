@@ -1,0 +1,1018 @@
+#include "fp3d_eos_lobby.h"
+
+#include <algorithm>
+#include <cctype>
+#include <iterator>
+
+namespace fp3d_eos
+{
+namespace
+{
+lobby_view current;
+constexpr char alphabet[] = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
+}
+
+const lobby_view &view()
+{
+    return current;
+}
+
+std::string normalize_name( const std::string &name )
+{
+    const size_t first = name.find_first_not_of( " \t\r\n" );
+    if( first == std::string::npos ) {
+        return {};
+    }
+    const std::string trimmed = name.substr( first, name.find_last_not_of( " \t\r\n" ) - first + 1 );
+    if( trimmed.size() > 96 || std::any_of( trimmed.begin(), trimmed.end(), []( unsigned char ch ) {
+        return ch < 32 || ch == 127;
+    } ) ) {
+        return {};
+    }
+    return trimmed;
+}
+
+std::string normalize_code( const std::string &code )
+{
+    std::string result;
+    for( unsigned char ch : code ) {
+        if( ch == ' ' || ch == '-' ) {
+            continue;
+        }
+        const char upper = static_cast<char>( std::toupper( ch ) );
+        if( std::find( std::begin( alphabet ), std::end( alphabet ) - 1, upper ) ==
+            std::end( alphabet ) - 1 || result.size() == 10 ) {
+            return {};
+        }
+        result.push_back( upper );
+    }
+    return result.size() == 10 ? result : std::string();
+}
+}
+
+#if !defined(FP3D_EOS_SDK)
+namespace fp3d_eos
+{
+bool send_message( const std::string &, fp3d_net::kind, const std::string & ) { return false; }
+std::optional<fp3d_net::message> receive_message( const std::string & ) { return std::nullopt; }
+int latency_ms( const std::string & ) { return -1; }
+fp3d_net::traffic traffic_stats( const std::string & ) { return {}; }
+bool transport_open( const std::string & ) { return false; }
+void start() { current.error = issue::setup; }
+void tick() {}
+void stop() {}
+void create( const std::string & ) {}
+void join( const std::string &, const std::string & ) {}
+void choose_save( const std::string & ) {}
+void leave() {}
+}
+#endif
+
+// Only compile this implementation against Epic's official SDK headers.
+#if defined(FP3D_EOS_SDK)
+#include <SDL3/SDL.h>
+#include "fp3d_identity.h"
+#include <eos_sdk.h>
+#include <eos_lobby.h>
+#include <eos_p2p.h>
+#include <array>
+#include <map>
+#include <cstring>
+#if defined(FP3D_EOS_BUNDLED_SETTINGS)
+#include "fp3d_eos_settings.h"
+#endif
+
+#include <chrono>
+#include <cstdlib>
+#if defined(FP3D_EOS_TRACE_RESULTS)
+#include <cstdio>
+#include <cstring>
+#include <regex>
+#include <eos_logging.h>
+#endif
+#include <iterator>
+#include <random>
+#include <utility>
+
+namespace fp3d_eos
+{
+namespace
+{
+#define EOS_APIS(X) \
+    X(EOS_Initialize) X(EOS_Shutdown) X(EOS_Platform_Create) X(EOS_Platform_Release) \
+    X(EOS_Platform_Tick) X(EOS_Platform_GetConnectInterface) X(EOS_Platform_GetLobbyInterface) \
+    X(EOS_Connect_CreateDeviceId) X(EOS_Connect_Login) X(EOS_Connect_CreateUser) \
+    X(EOS_ProductUserId_ToString) X(EOS_Connect_GetLoginStatus) X(EOS_Lobby_CreateLobby) X(EOS_Lobby_DestroyLobby) \
+    X(EOS_Lobby_LeaveLobby) X(EOS_Lobby_CreateLobbySearch) X(EOS_LobbySearch_SetParameter) \
+    X(EOS_LobbySearch_Find) X(EOS_LobbySearch_GetSearchResultCount) \
+    X(EOS_LobbySearch_CopySearchResultByIndex) X(EOS_LobbySearch_Release) X(EOS_Lobby_JoinLobby) \
+    X(EOS_Lobby_CopyLobbyDetailsHandle) X(EOS_LobbyDetails_Release) \
+    X(EOS_LobbyDetails_GetLobbyOwner) X(EOS_LobbyDetails_GetMemberCount) \
+    X(EOS_LobbyDetails_GetMemberByIndex) X(EOS_LobbyDetails_CopyMemberAttributeByKey) \
+    X(EOS_LobbyDetails_CopyAttributeByKey) X(EOS_Lobby_Attribute_Release) \
+    X(EOS_Lobby_UpdateLobbyModification) X(EOS_LobbyModification_AddAttribute) \
+    X(EOS_LobbyModification_AddMemberAttribute) X(EOS_Lobby_UpdateLobby) \
+    X(EOS_Platform_GetP2PInterface) X(EOS_P2P_SendPacket) X(EOS_P2P_ReceivePacket) \
+    X(EOS_P2P_AcceptConnection) X(EOS_P2P_CloseConnection) X(EOS_LobbyModification_Release)
+
+struct sdk_api {
+#define DECLARE(fn) decltype( &::fn ) fn = nullptr;
+    EOS_APIS(DECLARE)
+#undef DECLARE
+    bool load( SDL_SharedObject *module ) {
+#define LOAD(fn) fn = reinterpret_cast<decltype( fn )>( SDL_LoadFunction( module, #fn ) ); if( !fn ) { return false; }
+        EOS_APIS(LOAD)
+#undef LOAD
+        return true;
+    }
+};
+#undef EOS_APIS
+
+using clock_type = std::chrono::steady_clock;
+using namespace std::chrono_literals;
+constexpr const char *code_key = "cdda_room_code";
+constexpr const char *save_key = "cdda_realtime_world";
+constexpr const char *name_key = "cdda_player_name";
+constexpr const char *connection_key = "cdda_connection_v3";
+
+constexpr uint8_t game_channel = 47;
+constexpr uint8_t probe_channel = 48;
+const EOS_P2P_SocketId game_socket{ EOS_P2P_SOCKETID_API_LATEST, "CDDAModernMP4" };
+
+struct game_peer {
+    std::string key;
+    std::string outgoing;
+    std::string incoming;
+    fp3d_net::channel channel;
+    std::string pending_packet;
+    std::chrono::steady_clock::time_point next_probe{};
+    std::uint32_t sent_probes = 0;
+    bool failed = false;
+};
+
+struct environment {
+    sdk_api api;
+    SDL_SharedObject *module = nullptr;
+    bool initialized = false;
+    EOS_HPlatform platform = nullptr;
+    EOS_HConnect connect = nullptr;
+    EOS_HLobby lobby = nullptr;
+    EOS_HP2P p2p = nullptr;
+    std::map<EOS_ProductUserId, game_peer> peers;
+
+    void disconnect( EOS_ProductUserId remote ) {
+        EOS_P2P_CloseConnectionOptions options{};
+        options.ApiVersion = EOS_P2P_CLOSECONNECTION_API_LATEST;
+        options.LocalUserId = local;
+        options.RemoteUserId = remote;
+        options.SocketId = &game_socket;
+        api.EOS_P2P_CloseConnection( p2p, &options );
+    }
+    void clear_peers() {
+        for( const auto &entry : peers ) {
+            disconnect( entry.first );
+        }
+        peers.clear();
+    }
+    EOS_ProductUserId local = nullptr;
+    EOS_ProductUserId owner = nullptr;
+    EOS_HLobbySearch search = nullptr;
+    std::string id;
+    std::string requested_code;
+    std::string name;
+    std::vector<EOS_ProductUserId> order;
+    clock_type::time_point next_refresh{};
+    clock_type::time_point connect_until{};
+    clock_type::time_point operation_until{};
+    bool close_requested = false;
+    int misses = 0;
+
+    void clear_search() {
+        if( search ) {
+            api.EOS_LobbySearch_Release( std::exchange( search, nullptr ) );
+        }
+    }
+    void clear_room() {
+        clear_peers();
+        id.clear();
+        order.clear();
+        owner = nullptr;
+        current.code.clear();
+        current.session_id.clear();
+        current.save_label.clear();
+        current.members.clear();
+        current.host = false;
+        close_requested = false;
+        misses = 0;
+    }
+    void release() {
+        clear_peers();
+        p2p = nullptr;
+        clear_search();
+        if( platform ) {
+            api.EOS_Platform_Release( std::exchange( platform, nullptr ) );
+        }
+        if( initialized ) {
+            api.EOS_Shutdown();
+            initialized = false;
+        }
+        if( module ) {
+            SDL_UnloadObject( std::exchange( module, nullptr ) );
+        }
+        connect = nullptr;
+        lobby = nullptr;
+        local = nullptr;
+        clear_room();
+        current.pending = false;
+    }
+    ~environment() {
+        release();
+    }
+} state;
+
+void report( EOS_EResult result )
+{
+#if defined(FP3D_EOS_TRACE_RESULTS)
+    std::printf( "Lobby operation result=%d\n", static_cast<int>( result ) );
+#endif
+    current.pending = false;
+    current.error = result == EOS_EResult::EOS_Success ? issue::none :
+                    result == EOS_EResult::EOS_NotFound ? issue::not_found :
+                    result == EOS_EResult::EOS_Lobby_TooManyPlayers ? issue::full : issue::service;
+}
+#if defined(FP3D_EOS_TRACE_RESULTS)
+void EOS_CALL trace_eos( const EOS_LogMessage *message )
+{
+    if( !message || !message->Message || !message->Category ) {
+        return;
+    }
+    if( std::strcmp( message->Category, "LogEOSMessaging" ) == 0 &&
+        static_cast<int>( message->Level ) <= 300 ) {
+        std::string safe = std::regex_replace( message->Message,
+                           std::regex( "(https?|wss)://([^/ ?]+)[^ ,]*" ), "$1://$2" );
+        safe = std::regex_replace( safe, std::regex( "[A-Za-z0-9_+=/-]{16,}" ), "[redacted]" );
+        std::fprintf( stderr, "EOS messaging: %s\n", safe.c_str() );
+    }
+    const char *keys[] = { "WebSocket", "websocket", "not permitted", "AccessDenied",
+                           "Timeout", "timed out", "libcurl", "connect", "Forbidden",
+                           "lobby", "Lobby", "HTTP", "heartbeat", "retry" };
+    for( const char *token : keys ) {
+        if( std::strstr( message->Message, token ) ) {
+            std::fprintf( stderr, "EOS diagnostic: category=%s kind=%s level=%d\n",
+                          message->Category, token, static_cast<int>( message->Level ) );
+            return;
+        }
+    }
+}
+#endif
+
+void begin_operation()
+{
+    current.pending = true;
+    current.error = issue::none;
+    state.operation_until = clock_type::now() + 15s;
+}
+void EOS_CALL probed( const EOS_LobbySearch_FindCallbackInfo *data )
+{
+    state.clear_search();
+    const bool available = data->ResultCode == EOS_EResult::EOS_Success || data->ResultCode == EOS_EResult::EOS_NotFound;
+    current.status = available ? connection::authenticated : connection::unavailable;
+    current.error = available ? issue::none : issue::service;
+}
+
+void connected( EOS_EResult result, EOS_ProductUserId local )
+{
+    state.local = result == EOS_EResult::EOS_Success ? local : nullptr;
+    if( !state.local ) {
+        current.status = connection::unavailable;
+        current.error = issue::service;
+        return;
+    }
+    EOS_Lobby_CreateLobbySearchOptions create{};
+    create.ApiVersion = EOS_LOBBY_CREATELOBBYSEARCH_API_LATEST;
+    create.MaxResults = 1;
+    auto search_result = state.api.EOS_Lobby_CreateLobbySearch( state.lobby, &create, &state.search );
+    if( search_result == EOS_EResult::EOS_Success ) {
+        EOS_Lobby_AttributeData probe{};
+        probe.ApiVersion = EOS_LOBBY_ATTRIBUTEDATA_API_LATEST;
+        probe.Key = code_key;
+        probe.ValueType = EOS_EAttributeType::EOS_AT_STRING;
+        probe.Value.AsUtf8 = "EOS-SERVICE-PROBE";
+        EOS_LobbySearch_SetParameterOptions filter{};
+        filter.ApiVersion = EOS_LOBBYSEARCH_SETPARAMETER_API_LATEST;
+        filter.Parameter = &probe;
+        filter.ComparisonOp = EOS_EComparisonOp::EOS_CO_EQUAL;
+        search_result = state.api.EOS_LobbySearch_SetParameter( state.search, &filter );
+    }
+    if( search_result != EOS_EResult::EOS_Success ) {
+        state.clear_search();
+        current.status = connection::unavailable;
+        current.error = issue::service;
+        return;
+    }
+    EOS_LobbySearch_FindOptions find{};
+    find.ApiVersion = EOS_LOBBYSEARCH_FIND_API_LATEST;
+    find.LocalUserId = state.local;
+    state.api.EOS_LobbySearch_Find( state.search, &find, nullptr, probed );
+}
+
+void EOS_CALL user_created( const EOS_Connect_CreateUserCallbackInfo *data )
+{
+    connected( data->ResultCode, data->LocalUserId );
+}
+void EOS_CALL signed_in( const EOS_Connect_LoginCallbackInfo *data )
+{
+    if( data->ResultCode != EOS_EResult::EOS_InvalidUser ) {
+        connected( data->ResultCode, data->LocalUserId );
+        return;
+    }
+    EOS_Connect_CreateUserOptions options{};
+    options.ApiVersion = EOS_CONNECT_CREATEUSER_API_LATEST;
+    options.ContinuanceToken = data->ContinuanceToken;
+    state.api.EOS_Connect_CreateUser( state.connect, &options, nullptr, user_created );
+}
+void login()
+{
+    EOS_Connect_Credentials credentials{};
+    credentials.ApiVersion = EOS_CONNECT_CREDENTIALS_API_LATEST;
+    credentials.Type = EOS_EExternalCredentialType::EOS_ECT_DEVICEID_ACCESS_TOKEN;
+    EOS_Connect_UserLoginInfo info{};
+    info.ApiVersion = EOS_CONNECT_USERLOGININFO_API_LATEST;
+    info.DisplayName = "CDDA Guest";
+    EOS_Connect_LoginOptions options{};
+    options.ApiVersion = EOS_CONNECT_LOGIN_API_LATEST;
+    options.Credentials = &credentials;
+    options.UserLoginInfo = &info;
+    state.api.EOS_Connect_Login( state.connect, &options, nullptr, signed_in );
+}
+void EOS_CALL device_ready( const EOS_Connect_CreateDeviceIdCallbackInfo *data )
+{
+    if( data->ResultCode == EOS_EResult::EOS_Success || data->ResultCode == EOS_EResult::EOS_DuplicateNotAllowed ) {
+        login();
+    } else {
+        connected( data->ResultCode, nullptr );
+    }
+}
+
+std::string attribute( EOS_HLobbyDetails details, const char *key, EOS_ProductUserId member = nullptr )
+{
+    EOS_Lobby_Attribute *value = nullptr;
+    EOS_EResult result;
+    if( member ) {
+        EOS_LobbyDetails_CopyMemberAttributeByKeyOptions options{};
+        options.ApiVersion = EOS_LOBBYDETAILS_COPYMEMBERATTRIBUTEBYKEY_API_LATEST;
+        options.TargetUserId = member;
+        options.AttrKey = key;
+        result = state.api.EOS_LobbyDetails_CopyMemberAttributeByKey( details, &options, &value );
+    } else {
+        EOS_LobbyDetails_CopyAttributeByKeyOptions options{};
+        options.ApiVersion = EOS_LOBBYDETAILS_COPYATTRIBUTEBYKEY_API_LATEST;
+        options.AttrKey = key;
+        result = state.api.EOS_LobbyDetails_CopyAttributeByKey( details, &options, &value );
+    }
+    std::string text;
+    if( result == EOS_EResult::EOS_Success && value ) {
+        if( value->Data && value->Data->ValueType == EOS_EAttributeType::EOS_AT_STRING && value->Data->Value.AsUtf8 ) {
+            text = value->Data->Value.AsUtf8;
+        }
+        state.api.EOS_Lobby_Attribute_Release( value );
+    }
+    return text;
+}
+
+member read_member( EOS_HLobbyDetails details, EOS_ProductUserId user )
+{
+    member result{ normalize_name( attribute( details, name_key, user ) ), user == state.owner,
+                   user == state.local };
+    // Only the SDK membership record identifies the player. Member attributes are self-reported.
+    char buffer[EOS_PRODUCTUSERID_MAX_LENGTH + 1] = {};
+    int32_t length = sizeof( buffer );
+    if( state.api.EOS_ProductUserId_ToString( user, buffer, &length ) == EOS_EResult::EOS_Success ) {
+        result.player_id = std::string( "eos:" ) + buffer;
+        const auto nonce = attribute( details, connection_key, user );
+        if( fp3d_identity::valid_uuid( nonce ) ) {
+            result.connection_id = result.player_id + "/" + nonce;
+        }
+    }
+    return result;
+}
+
+// Bind both lobby connection nonces to the SDK-authenticated sender. Only the
+// owner and the joining player communicate, never two non-owner members.
+void reconcile_peers()
+{
+    const auto self = std::find_if( current.members.begin(), current.members.end(),
+    []( const member &m ) { return m.self; } );
+    if( self == current.members.end() || self->connection_id.empty() ) {
+        state.clear_peers();
+        return;
+    }
+    std::map<EOS_ProductUserId, std::string> wanted;
+    for( size_t i = 0; i < current.members.size(); ++i ) {
+        const auto &m = current.members[i];
+        if( !m.self && ( current.host || m.host ) && !m.connection_id.empty() ) {
+            wanted.emplace( i ? state.order[i - 1] : state.owner, m.connection_id );
+        }
+    }
+    const auto prefix = [&]( const std::string &sender, const std::string &receiver ) {
+        return state.id + "\n" + sender.substr( sender.size() - 36 ) + receiver.substr( receiver.size() - 36 );
+    };
+    for( auto it = state.peers.begin(); it != state.peers.end(); ) {
+        auto remote = wanted.find( it->first );
+        if( remote == wanted.end() || remote->second != it->second.key ||
+            it->second.outgoing != prefix( self->connection_id, remote->second ) ) {
+            state.disconnect( it->first );
+            it = state.peers.erase( it );
+        } else {
+            ++it;
+        }
+    }
+    for( const auto &[id, key] : wanted ) {
+        if( state.peers.count( id ) ) {
+            continue;
+        }
+        const auto outgoing = prefix( self->connection_id, key );
+        if( outgoing.size() + 20 + fp3d_net::channel::fragment_bytes > EOS_P2P_MAX_PACKET_SIZE ) {
+            continue;
+        }
+        EOS_P2P_AcceptConnectionOptions options{};
+        options.ApiVersion = EOS_P2P_ACCEPTCONNECTION_API_LATEST;
+        options.LocalUserId = state.local;
+        options.RemoteUserId = id;
+        options.SocketId = &game_socket;
+        if( state.api.EOS_P2P_AcceptConnection( state.p2p, &options ) == EOS_EResult::EOS_Success ) {
+            auto &peer = state.peers[id];
+            peer.key = key;
+            peer.outgoing = outgoing;
+            peer.incoming = prefix( key, self->connection_id );
+        }
+    }
+}
+
+game_peer *lookup_peer( const std::string &key )
+{
+    for( auto &entry : state.peers ) {
+        if( entry.second.key == key && !entry.second.failed ) {
+            return &entry.second;
+        }
+    }
+    return nullptr;
+}
+
+void pump_peers()
+{
+    if( state.peers.empty() ) {
+        return;
+    }
+    EOS_P2P_ReceivePacketOptions rx{};
+    rx.ApiVersion = EOS_P2P_RECEIVEPACKET_API_LATEST;
+    rx.LocalUserId = state.local;
+    rx.MaxDataSizeBytes = EOS_P2P_MAX_PACKET_SIZE;
+    std::array<char, EOS_P2P_MAX_PACKET_SIZE> data;
+    for( const uint8_t requested : { game_channel, probe_channel } ) {
+        rx.RequestedChannel = &requested;
+        const int limit = requested == game_channel ? 64 : 16;
+        for( int i = 0; i < limit; ++i ) {
+            EOS_ProductUserId sender = nullptr;
+            EOS_P2P_SocketId socket{};
+            uint8_t channel = 0;
+            uint32_t n = 0;
+            if( state.api.EOS_P2P_ReceivePacket( state.p2p, &rx, &sender, &socket, &channel, data.data(),
+                                               &n ) != EOS_EResult::EOS_Success ) {
+                break;
+            }
+            const auto found = state.peers.find( sender );
+            if( found == state.peers.end() || found->second.failed || channel != requested ||
+                n > data.size() || std::strncmp( socket.SocketName, game_socket.SocketName,
+                                                 sizeof( socket.SocketName ) ) != 0 ) {
+                continue;
+            }
+            auto &peer = found->second;
+            const std::string_view bytes( data.data(), n );
+            if( bytes.substr( 0, peer.incoming.size() ) != peer.incoming ) {
+                continue;
+            }
+            const auto payload = bytes.substr( peer.incoming.size() );
+            if( requested == probe_channel ) {
+                peer.channel.record_probe( payload );
+            } else if( !peer.channel.accept( payload ) ) {
+                peer.failed = true;
+                state.disconnect( sender );
+            }
+        }
+    }
+    for( auto &[id, peer] : state.peers ) {
+        if( peer.failed ) {
+            continue;
+        }
+        if( !peer.channel.heartbeat() ) {
+            peer.failed = true;
+            state.disconnect( id );
+            continue;
+        }
+        EOS_P2P_SendPacketOptions tx{};
+        tx.ApiVersion = EOS_P2P_SENDPACKET_API_LATEST;
+        tx.LocalUserId = state.local;
+        tx.RemoteUserId = id;
+        tx.SocketId = &game_socket;
+        tx.Channel = game_channel;
+        tx.bAllowDelayedDelivery = EOS_TRUE;
+        tx.bDisableAutoAcceptConnection = EOS_TRUE;
+        tx.Reliability = EOS_EPacketReliability::EOS_PR_ReliableOrdered;
+        for( int i = 0; i < 8; ++i ) {
+            if( peer.pending_packet.empty() ) {
+                const auto packet = peer.channel.next_packet();
+                if( packet.empty() ) {
+                    break;
+                }
+                peer.pending_packet = peer.outgoing + packet;
+            }
+            tx.Data = peer.pending_packet.data();
+            tx.DataLengthBytes = static_cast<uint32_t>( peer.pending_packet.size() );
+            if( state.api.EOS_P2P_SendPacket( state.p2p, &tx ) != EOS_EResult::EOS_Success ) {
+                break;
+            }
+            peer.pending_packet.clear();
+        }
+        const auto now = std::chrono::steady_clock::now();
+        if( now < peer.next_probe || !peer.pending_packet.empty() ) {
+            continue;
+        }
+        peer.next_probe = now + std::chrono::milliseconds( 250 );
+        tx.Channel = probe_channel;
+        tx.bAllowDelayedDelivery = EOS_FALSE;
+        const auto send_probe = [&]( std::uint32_t sequence, bool report ) {
+            const auto bytes = peer.outgoing + fp3d_net::channel::probe( sequence, report );
+            tx.Reliability = report ? EOS_EPacketReliability::EOS_PR_ReliableOrdered :
+                             EOS_EPacketReliability::EOS_PR_UnreliableUnordered;
+            tx.Data = bytes.data();
+            tx.DataLengthBytes = static_cast<uint32_t>( bytes.size() );
+            return state.api.EOS_P2P_SendPacket( state.p2p, &tx ) == EOS_EResult::EOS_Success;
+        };
+        // A locally rejected send is not network loss.
+        if( send_probe( peer.sent_probes + 1, false ) && ++peer.sent_probes % 8 == 0 ) {
+            send_probe( peer.sent_probes, true );
+        }
+    }
+}
+
+void refresh_room()
+{
+    if( state.id.empty() || current.pending ) {
+        return;
+    }
+    EOS_Lobby_CopyLobbyDetailsHandleOptions copy{};
+    copy.ApiVersion = EOS_LOBBY_COPYLOBBYDETAILSHANDLE_API_LATEST;
+    copy.LocalUserId = state.local;
+    copy.LobbyId = state.id.c_str();
+    EOS_HLobbyDetails details = nullptr;
+    if( state.api.EOS_Lobby_CopyLobbyDetailsHandle( state.lobby, &copy, &details ) != EOS_EResult::EOS_Success ) {
+        if( ++state.misses >= 3 ) {
+            state.clear_room();
+            current.error = issue::closed;
+        }
+        return;
+    }
+    state.misses = 0;
+    EOS_LobbyDetails_GetLobbyOwnerOptions owner_options{};
+    owner_options.ApiVersion = EOS_LOBBYDETAILS_GETLOBBYOWNER_API_LATEST;
+    const EOS_ProductUserId owner = state.api.EOS_LobbyDetails_GetLobbyOwner( details, &owner_options );
+    if( !owner || ( state.owner && owner != state.owner ) ) {
+        state.api.EOS_LobbyDetails_Release( details );
+        state.clear_room();
+        current.error = issue::closed;
+        return;
+    }
+    state.owner = owner;
+    current.host = owner == state.local;
+    current.session_id = "eos:" + state.id;
+    const std::string selected = attribute( details, save_key );
+    current.save_label = selected.size() <= 192 ? selected : std::string();
+    EOS_LobbyDetails_GetMemberCountOptions count_options{};
+    count_options.ApiVersion = EOS_LOBBYDETAILS_GETMEMBERCOUNT_API_LATEST;
+    const auto count = state.api.EOS_LobbyDetails_GetMemberCount( details, &count_options );
+    std::vector<EOS_ProductUserId> seen;
+    for( uint32_t i = 0; i < count; ++i ) {
+        EOS_LobbyDetails_GetMemberByIndexOptions options{};
+        options.ApiVersion = EOS_LOBBYDETAILS_GETMEMBERBYINDEX_API_LATEST;
+        options.MemberIndex = i;
+        if( const auto id = state.api.EOS_LobbyDetails_GetMemberByIndex( details, &options ) ) {
+            seen.push_back( id );
+        }
+    }
+    if( std::find( seen.begin(), seen.end(), state.local ) == seen.end() ) {
+        state.api.EOS_LobbyDetails_Release( details );
+        state.clear_room();
+        current.error = issue::closed;
+        return;
+    }
+    state.order.erase( std::remove_if( state.order.begin(), state.order.end(), [&]( EOS_ProductUserId id ) {
+        return std::find( seen.begin(), seen.end(), id ) == seen.end();
+    } ), state.order.end() );
+    for( auto id : seen ) {
+        if( id != owner && std::find( state.order.begin(), state.order.end(), id ) == state.order.end() ) {
+            state.order.push_back( id );
+        }
+    }
+    current.members.clear();
+    current.members.push_back( read_member( details, owner ) );
+    for( auto id : state.order ) {
+        current.members.push_back( read_member( details, id ) );
+    }
+    reconcile_peers();
+    state.api.EOS_LobbyDetails_Release( details );
+}
+
+void EOS_CALL updated( const EOS_Lobby_UpdateLobbyCallbackInfo *data )
+{
+    report( data->ResultCode );
+    if( data->ResultCode == EOS_EResult::EOS_Success && !state.id.empty() ) {
+        current.status = connection::connected;
+    }
+    refresh_room();
+}
+void publish( const char *room_key, const std::string &text, bool include_name )
+{
+    EOS_Lobby_UpdateLobbyModificationOptions options{};
+    options.ApiVersion = EOS_LOBBY_UPDATELOBBYMODIFICATION_API_LATEST;
+    options.LocalUserId = state.local;
+    options.LobbyId = state.id.c_str();
+    EOS_HLobbyModification modification = nullptr;
+    auto result = state.api.EOS_Lobby_UpdateLobbyModification( state.lobby, &options, &modification );
+    if( result == EOS_EResult::EOS_Success ) {
+        if( room_key ) {
+            EOS_Lobby_AttributeData data{};
+            data.ApiVersion = EOS_LOBBY_ATTRIBUTEDATA_API_LATEST;
+            data.Key = room_key;
+            data.ValueType = EOS_EAttributeType::EOS_AT_STRING;
+            data.Value.AsUtf8 = text.c_str();
+            EOS_LobbyModification_AddAttributeOptions add{};
+            add.ApiVersion = EOS_LOBBYMODIFICATION_ADDATTRIBUTE_API_LATEST;
+            add.Attribute = &data;
+            add.Visibility = room_key == code_key ? EOS_ELobbyAttributeVisibility::EOS_LAT_PUBLIC : EOS_ELobbyAttributeVisibility::EOS_LAT_PRIVATE;
+            result = state.api.EOS_LobbyModification_AddAttribute( modification, &add );
+        }
+        if( include_name && result == EOS_EResult::EOS_Success ) {
+            EOS_Lobby_AttributeData data{};
+            data.ApiVersion = EOS_LOBBY_ATTRIBUTEDATA_API_LATEST;
+            data.Key = name_key;
+            data.ValueType = EOS_EAttributeType::EOS_AT_STRING;
+            data.Value.AsUtf8 = state.name.c_str();
+            EOS_LobbyModification_AddMemberAttributeOptions add{};
+            add.ApiVersion = EOS_LOBBYMODIFICATION_ADDMEMBERATTRIBUTE_API_LATEST;
+            add.Attribute = &data;
+            add.Visibility = EOS_ELobbyAttributeVisibility::EOS_LAT_PRIVATE;
+            result = state.api.EOS_LobbyModification_AddMemberAttribute( modification, &add );
+            if( result == EOS_EResult::EOS_Success ) {
+                const auto nonce = fp3d_identity::uuid();
+                data.Key = connection_key;
+                data.Value.AsUtf8 = nonce.c_str();
+                result = nonce.empty() ? EOS_EResult::EOS_UnexpectedError :
+                         state.api.EOS_LobbyModification_AddMemberAttribute( modification, &add );
+            }
+        }
+        if( result == EOS_EResult::EOS_Success ) {
+            begin_operation();
+            EOS_Lobby_UpdateLobbyOptions update{};
+            update.ApiVersion = EOS_LOBBY_UPDATELOBBY_API_LATEST;
+            update.LobbyModificationHandle = modification;
+            state.api.EOS_Lobby_UpdateLobby( state.lobby, &update, nullptr, updated );
+        }
+        state.api.EOS_LobbyModification_Release( modification );
+    }
+    if( result != EOS_EResult::EOS_Success ) {
+        report( result );
+    }
+}
+
+void EOS_CALL created( const EOS_Lobby_CreateLobbyCallbackInfo *data )
+{
+#if defined(FP3D_EOS_TRACE_RESULTS)
+    std::printf( "Create callback result=%d\n", static_cast<int>( data->ResultCode ) );
+#endif
+    report( data->ResultCode );
+    if( data->ResultCode == EOS_EResult::EOS_Success && data->LobbyId ) {
+        state.id = data->LobbyId;
+        state.owner = state.local;
+        current.host = true;
+        current.code = state.requested_code;
+        publish( code_key, state.requested_code, true );
+    }
+}
+void EOS_CALL joined( const EOS_Lobby_JoinLobbyCallbackInfo *data )
+{
+    report( data->ResultCode );
+    if( data->ResultCode == EOS_EResult::EOS_Success && data->LobbyId ) {
+        state.id = data->LobbyId;
+        current.code = state.requested_code;
+        publish( nullptr, {}, true );
+    }
+}
+void EOS_CALL found( const EOS_LobbySearch_FindCallbackInfo *data )
+{
+    EOS_LobbySearch_GetSearchResultCountOptions count{};
+    count.ApiVersion = EOS_LOBBYSEARCH_GETSEARCHRESULTCOUNT_API_LATEST;
+    EOS_HLobbyDetails details = nullptr;
+    auto result = data->ResultCode;
+    if( result == EOS_EResult::EOS_Success ) {
+        if( state.api.EOS_LobbySearch_GetSearchResultCount( state.search, &count ) == 1 ) {
+            EOS_LobbySearch_CopySearchResultByIndexOptions copy{};
+            copy.ApiVersion = EOS_LOBBYSEARCH_COPYSEARCHRESULTBYINDEX_API_LATEST;
+            result = state.api.EOS_LobbySearch_CopySearchResultByIndex( state.search, &copy, &details );
+        } else {
+            result = EOS_EResult::EOS_NotFound;
+        }
+    }
+    state.clear_search();
+    if( result != EOS_EResult::EOS_Success || !details ) {
+        report( result == EOS_EResult::EOS_Success ? EOS_EResult::EOS_NotFound : result );
+        return;
+    }
+    EOS_Lobby_JoinLobbyOptions options{};
+    options.ApiVersion = EOS_LOBBY_JOINLOBBY_API_LATEST;
+    options.LocalUserId = state.local;
+    options.LobbyDetailsHandle = details;
+    begin_operation();
+    state.api.EOS_Lobby_JoinLobby( state.lobby, &options, nullptr, joined );
+    state.api.EOS_LobbyDetails_Release( details );
+}
+void EOS_CALL destroyed( const EOS_Lobby_DestroyLobbyCallbackInfo *data )
+{
+    if( data->ResultCode == EOS_EResult::EOS_Success || data->ResultCode == EOS_EResult::EOS_NotFound ) {
+        state.clear_room();
+        report( EOS_EResult::EOS_Success );
+    } else {
+        state.close_requested = false;
+        report( data->ResultCode );
+    }
+}
+void EOS_CALL left( const EOS_Lobby_LeaveLobbyCallbackInfo *data )
+{
+    if( data->ResultCode == EOS_EResult::EOS_Success || data->ResultCode == EOS_EResult::EOS_NotFound ) {
+        state.clear_room();
+        report( EOS_EResult::EOS_Success );
+    } else {
+        state.close_requested = false;
+        report( data->ResultCode );
+    }
+}
+}
+
+bool send_message( const std::string &key, fp3d_net::kind type, const std::string &data )
+{
+    auto *peer = lookup_peer( key );
+    return peer && peer->channel.enqueue( type, data );
+}
+
+std::optional<fp3d_net::message> receive_message( const std::string &key )
+{
+    auto *peer = lookup_peer( key );
+    return peer ? peer->channel.receive() : std::nullopt;
+}
+
+fp3d_net::traffic traffic_stats( const std::string &key )
+{
+    const auto *link = lookup_peer( key );
+    return link ? link->channel.statistics() : fp3d_net::traffic{};
+}
+
+int latency_ms( const std::string &key )
+{
+    const auto *peer = lookup_peer( key );
+    return peer ? peer->channel.latency_ms() : -1;
+}
+
+bool transport_open( const std::string &key )
+{
+    return lookup_peer( key ) != nullptr;
+}
+
+void start()
+{
+    if( current.pending || !state.id.empty() || current.status == connection::connecting ||
+        ( current.status == connection::connected && current.error == issue::none ) ||
+        ( current.status == connection::authenticated && current.error == issue::none ) ) {
+        return;
+    }
+#if defined(FP3D_EOS_BUNDLED_SETTINGS)
+    const char *product = bundled_eos::product_id;
+    const char *sandbox = bundled_eos::sandbox_id;
+    const char *deployment = bundled_eos::deployment_id;
+    const char *client = bundled_eos::client_id;
+    const char *credential = bundled_eos::client_secret;
+#else
+    const char *product = std::getenv( "CDDA_EOS_PRODUCT_ID" );
+    const char *sandbox = std::getenv( "CDDA_EOS_SANDBOX_ID" );
+    const char *deployment = std::getenv( "CDDA_EOS_DEPLOYMENT_ID" );
+    const char *client = std::getenv( "CDDA_EOS_CLIENT_ID" );
+    const char *credential = std::getenv( "CDDA_EOS_CLIENT_SECRET" );
+#endif
+    if( !product || !*product || !sandbox || !*sandbox || !deployment || !*deployment ||
+        !client || !*client || !credential || !*credential ) {
+        current.error = issue::setup;
+        return;
+    }
+    if( !state.platform ) {
+        const char *base = SDL_GetBasePath();
+        if( !base ) {
+            current.error = issue::setup;
+            return;
+        }
+        const std::string path = std::string( base ) + "EOSSDK-Win64-Shipping.dll";
+        state.module = SDL_LoadObject( path.c_str() );
+        if( !state.module || !state.api.load( state.module ) ) {
+            state.release();
+            current.error = issue::setup;
+            return;
+        }
+        EOS_InitializeOptions initialize{};
+        initialize.ApiVersion = EOS_INITIALIZE_API_LATEST;
+        initialize.ProductName = "CDDA Modern Mode";
+        initialize.ProductVersion = "1.0";
+        if( state.api.EOS_Initialize( &initialize ) != EOS_EResult::EOS_Success ) {
+            state.release();
+            current.error = issue::service;
+            return;
+        }
+        state.initialized = true;
+#if defined(FP3D_EOS_TRACE_RESULTS)
+        const auto set_log = reinterpret_cast<decltype( &EOS_Logging_SetCallback )>(
+                             SDL_LoadFunction( state.module, "EOS_Logging_SetCallback" ) );
+        if( set_log ) {
+            set_log( trace_eos );
+        }
+#endif
+        EOS_Platform_Options options{};
+        options.ApiVersion = EOS_PLATFORM_OPTIONS_API_LATEST;
+        options.ProductId = product;
+        options.SandboxId = sandbox;
+        options.DeploymentId = deployment;
+        options.ClientCredentials.ClientId = client;
+        options.ClientCredentials.ClientSecret = credential;
+        options.Flags = EOS_PF_DISABLE_OVERLAY | EOS_PF_DISABLE_SOCIAL_OVERLAY;
+        state.platform = state.api.EOS_Platform_Create( &options );
+        if( !state.platform ) {
+            state.release();
+            current.error = issue::setup;
+            return;
+        }
+        state.connect = state.api.EOS_Platform_GetConnectInterface( state.platform );
+        state.lobby = state.api.EOS_Platform_GetLobbyInterface( state.platform );
+        state.p2p = state.api.EOS_Platform_GetP2PInterface( state.platform );
+        if( !state.connect || !state.lobby || !state.p2p ) {
+            state.release();
+            current.error = issue::setup;
+            return;
+        }
+    }
+    current.status = connection::connecting;
+    current.error = issue::none;
+    state.connect_until = clock_type::now() + 15s;
+    EOS_Connect_CreateDeviceIdOptions options{};
+    options.ApiVersion = EOS_CONNECT_CREATEDEVICEID_API_LATEST;
+    options.DeviceModel = "Windows PC";
+    state.api.EOS_Connect_CreateDeviceId( state.connect, &options, nullptr, device_ready );
+}
+
+void tick()
+{
+    if( !state.platform ) {
+        return;
+    }
+    state.api.EOS_Platform_Tick( state.platform );
+    const auto now = clock_type::now();
+    if( ( current.status == connection::connecting && now >= state.connect_until ) ||
+        ( current.pending && now >= state.operation_until ) ||
+        ( ( current.status == connection::authenticated || current.status == connection::connected ) &&
+          state.api.EOS_Connect_GetLoginStatus( state.connect, state.local ) != EOS_ELoginStatus::EOS_LS_LoggedIn ) ) {
+        const bool room_operation_timed_out = current.pending && now >= state.operation_until;
+        state.release();
+        current.status = connection::unavailable;
+        current.error = room_operation_timed_out ? issue::room_timeout : issue::service;
+        return;
+    }
+    if( state.close_requested && !current.pending && !state.id.empty() ) {
+        leave();
+    }
+    if( now >= state.next_refresh ) {
+        state.next_refresh = now + 400ms;
+        refresh_room();
+    }
+    pump_peers();
+}
+
+void create( const std::string &name )
+{
+    if( ( current.status != connection::connected && current.status != connection::authenticated ) ||
+        current.pending || !state.id.empty() ) {
+        return;
+    }
+    state.name = normalize_name( name );
+    if( state.name.empty() ) {
+        return;
+    }
+    std::random_device random;
+    std::uniform_int_distribution<size_t> letter( 0, sizeof( alphabet ) - 2 );
+    state.requested_code.clear();
+    for( int i = 0; i < 10; ++i ) {
+        state.requested_code.push_back( alphabet[letter( random )] );
+    }
+    begin_operation();
+    EOS_Lobby_CreateLobbyOptions options{};
+    options.ApiVersion = EOS_LOBBY_CREATELOBBY_API_LATEST;
+    options.LocalUserId = state.local;
+    options.MaxLobbyMembers = fp3d_net::max_members;
+    options.PermissionLevel = EOS_ELobbyPermissionLevel::EOS_LPL_PUBLICADVERTISED;
+    options.bDisableHostMigration = EOS_TRUE;
+    options.BucketId = "cdda-modern-lobby-v1";
+    state.api.EOS_Lobby_CreateLobby( state.lobby, &options, nullptr, created );
+}
+
+void join( const std::string &code, const std::string &name )
+{
+    if( ( current.status != connection::connected && current.status != connection::authenticated ) ||
+        current.pending || !state.id.empty() ) {
+        return;
+    }
+    state.requested_code = normalize_code( code );
+    state.name = normalize_name( name );
+    if( state.requested_code.empty() || state.name.empty() ) {
+        return;
+    }
+    EOS_Lobby_CreateLobbySearchOptions create{};
+    create.ApiVersion = EOS_LOBBY_CREATELOBBYSEARCH_API_LATEST;
+    create.MaxResults = 2;
+    auto result = state.api.EOS_Lobby_CreateLobbySearch( state.lobby, &create, &state.search );
+    if( result == EOS_EResult::EOS_Success ) {
+        EOS_Lobby_AttributeData data{};
+        data.ApiVersion = EOS_LOBBY_ATTRIBUTEDATA_API_LATEST;
+        data.Key = code_key;
+        data.ValueType = EOS_EAttributeType::EOS_AT_STRING;
+        data.Value.AsUtf8 = state.requested_code.c_str();
+        EOS_LobbySearch_SetParameterOptions filter{};
+        filter.ApiVersion = EOS_LOBBYSEARCH_SETPARAMETER_API_LATEST;
+        filter.Parameter = &data;
+        filter.ComparisonOp = EOS_EComparisonOp::EOS_CO_EQUAL;
+        result = state.api.EOS_LobbySearch_SetParameter( state.search, &filter );
+    }
+    if( result != EOS_EResult::EOS_Success ) {
+        state.clear_search();
+        report( result );
+        return;
+    }
+    begin_operation();
+    EOS_LobbySearch_FindOptions find{};
+    find.ApiVersion = EOS_LOBBYSEARCH_FIND_API_LATEST;
+    find.LocalUserId = state.local;
+    state.api.EOS_LobbySearch_Find( state.search, &find, nullptr, found );
+}
+
+void choose_save( const std::string &label )
+{
+    if( current.host && !current.pending && !state.id.empty() && label.size() <= 192 ) {
+        publish( save_key, label, false );
+    }
+}
+
+void leave()
+{
+    if( current.pending ) {
+        state.close_requested = true;
+        return;
+    }
+    if( state.id.empty() ) {
+        state.close_requested = false;
+        return;
+    }
+    state.close_requested = false;
+    begin_operation();
+    if( current.host ) {
+        EOS_Lobby_DestroyLobbyOptions options{};
+        options.ApiVersion = EOS_LOBBY_DESTROYLOBBY_API_LATEST;
+        options.LocalUserId = state.local;
+        options.LobbyId = state.id.c_str();
+        state.api.EOS_Lobby_DestroyLobby( state.lobby, &options, nullptr, destroyed );
+    } else {
+        EOS_Lobby_LeaveLobbyOptions options{};
+        options.ApiVersion = EOS_LOBBY_LEAVELOBBY_API_LATEST;
+        options.LocalUserId = state.local;
+        options.LobbyId = state.id.c_str();
+        state.api.EOS_Lobby_LeaveLobby( state.lobby, &options, nullptr, left );
+    }
+}
+
+void stop()
+{
+    leave();
+    const auto until = clock_type::now() + 350ms;
+    while( current.pending && clock_type::now() < until ) {
+        tick();
+        SDL_Delay( 8 );
+    }
+    if( current.pending || !state.id.empty() || current.status == connection::connecting ) {
+        state.release();
+        current = {};
+    }
+}
+}
+#endif

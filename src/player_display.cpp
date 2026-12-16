@@ -41,6 +41,7 @@
 #include "itype.h"
 #include "magic_enchantment.h"
 #include "mutation.h"
+#include "realtime_modal_input.h"
 #include "options.h"
 #include "output.h"
 #include "pimpl.h"
@@ -1348,11 +1349,14 @@ static bool handle_player_display_action( Character &you, unsigned int &line,
         info_line = 0;
         ui_info.invalidate_ui();
     } else if( action == "SELECT_TRAIT_VARIANT" ) {
-        if( curtab == player_display_tab::traits ) {
-            const mutation_variant *var = traitslist[line].trait->pick_variant_menu();
-            you.set_mut_variant( traitslist[line].trait, var );
-            const std::string &varid = var == nullptr ? "" : var->id;
-            traitslist[line].variant = varid;
+        if( curtab == player_display_tab::traits && line < traitslist.size() ) {
+            const trait_and_var before = traitslist[line];
+            const mutation_variant *var = before.trait->pick_variant_menu();
+            if( var && ( !realtime::live_menu_active() ||
+                         ( !realtime::modal_input_interrupted() && you.has_trait_variant( before ) ) ) ) {
+                you.set_mut_variant( before.trait, var );
+                traitslist[line].variant = var->id;
+            }
         }
     } else if( action == "QUIT" ) {
         done = true;
@@ -1438,6 +1442,9 @@ static bool handle_player_display_action( Character &you, unsigned int &line,
         ui_info.invalidate_ui();
     } else if( action == "MEDICAL_MENU" ) {
         you.disp_medical();
+        if( realtime::live_menu_active() && ( you.activity || realtime::modal_input_interrupted() ) ) {
+            done = true;
+        }
     } else if( action == "SELECT_STATS_TAB" ) {
         invalidate_tab( curtab );
         curtab = player_display_tab::stats;

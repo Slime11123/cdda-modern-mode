@@ -3,17 +3,25 @@
 #include "sdlsound.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
+#include <deque>
 #include <memory>
+#include <map>
 #include <type_traits>
 #include <unordered_map>
 
 #include "activity_type.h"
 #include "cached_options.h" // IWYU pragma: keep
 #include "calendar.h"
+#include "avatar.h"
 #include "character.h"
+#include "current_map.h"
+#include "realtime_hearing.h"
+#include "realtime_messages.h"
+#include "realtime_regions.h"
 #include "coordinates.h"
 #include "creature_tracker.h"
 #include "debug.h"
@@ -30,6 +38,7 @@
 #include "monster.h"
 #include "music.h"
 #include "npc.h"
+#include "npc_speech.h"
 #include "output.h"
 #include "overmapbuffer.h"
 #include "player_activity.h"
@@ -186,6 +195,7 @@ static const trait_id trait_HEAVYSLEEPER2( "HEAVYSLEEPER2" );
 struct monster_sound_event {
     int volume;
     bool provocative;
+    std::array<double, 2> offset{ 0.5, 0.5 };
 };
 
 struct sound_event {
@@ -197,6 +207,8 @@ struct sound_event {
     std::string id;
     std::string variant;
     std::string season;
+    std::optional<npc_speech::line> speech = std::nullopt;
+    std::array<double, 2> offset{ 0.5, 0.5 };
 };
 
 struct centroid {
@@ -207,6 +219,7 @@ struct centroid {
     float volume;
     float weight;
     bool provocative;
+    std::array<double, 2> offset{ 0.5, 0.5 };
 };
 
 namespace io
@@ -243,6 +256,171 @@ static std::vector<std::pair<tripoint_bub_ms, monster_sound_event>> recent_sound
 static std::vector<std::pair<tripoint_bub_ms, sound_event>> sounds_since_last_turn;
 // The sound events currently displayed to the player.
 static std::unordered_map<tripoint_bub_ms, sound_event> sound_markers;
+using marker_clock = std::chrono::steady_clock;
+struct timed_sound_marker {
+    tripoint_abs_ms position;
+    marker_clock::time_point expires;
+};
+using marker_map = std::unordered_map<tripoint_abs_ms, timed_sound_marker>;
+static marker_map realtime_markers;
+static std::map<character_id, marker_map> guest_markers;
+
+struct listener_audio {
+    marker_clock::time_point next_step{};
+    std::deque<std::pair<marker_clock::time_point, sounds::heard_effect>> queue;
+};
+static std::map<character_id, listener_audio> guest_audio;
+
+std::vector<sounds::heard_effect> sounds::pending_effects( const Character &listener )
+{
+    std::vector<heard_effect> result;
+    const auto it = guest_audio.find( listener.getID() );
+    if( it == guest_audio.end() ) {
+        return result;
+    }
+    auto &queue = it->second.queue;
+    const auto now = marker_clock::now();
+    while( !queue.empty() && queue.front().first <= now ) {
+        queue.pop_front();
+    }
+    for( const auto &event : queue ) {
+        result.push_back( event.second );
+    }
+    return result;
+}
+
+void sounds::consume_effects( const Character &listener, size_t count )
+{
+    const auto it = guest_audio.find( listener.getID() );
+    if( it != guest_audio.end() ) {
+        auto &queue = it->second.queue;
+        while( count > 0 && !queue.empty() ) {
+            queue.pop_front();
+            --count;
+        }
+    }
+}
+
+void sounds::heard_effect::play() const
+{
+#if defined(SDL_SOUND)
+    if( bearing >= 0 ) {
+        sfx::play_variant_sound( id, variant, season, indoors, night, volume,
+                                 units::from_degrees( bearing ), 0.8, 1.2 );
+    } else {
+        sfx::play_variant_sound( id, variant, season, indoors, night, volume );
+    }
+#endif
+}
+
+static void record_realtime_sound_marker( marker_map &markers, const tripoint_abs_ms &source,
+        const tripoint_abs_ms &reported )
+{
+    const auto now = marker_clock::now();
+    const auto duration = std::chrono::seconds( get_option<int>( "REALTIME_SOUND_MARKER_SECONDS" ) );
+    auto existing = markers.find( source );
+    if( existing != markers.end() ) {
+        if( existing->second.expires <= now ) {
+            existing->second.position = reported;
+        }
+        existing->second.expires = now + duration;
+        return;
+    }
+    constexpr size_t marker_limit = 128;
+    if( markers.size() >= marker_limit ) {
+        const auto oldest = std::min_element( markers.begin(),
+        markers.end(), []( const auto & a, const auto & b ) {
+            return a.second.expires < b.second.expires;
+        } );
+        markers.erase( oldest );
+    }
+    markers.emplace( source, timed_sound_marker{ reported, now + duration } );
+}
+static std::vector<npc_speech::line> heard_npc_speech;
+
+static std::map<character_id, std::vector<npc_speech::line>> guest_speech;
+
+static void remember_line( std::vector<npc_speech::line> &lines, npc_speech::line speech )
+{
+    if( speech.expires == std::chrono::steady_clock::time_point{} ) {
+        speech.expires = std::chrono::steady_clock::now() + std::chrono::seconds( 5 );
+    }
+    const auto previous = std::find_if( lines.begin(), lines.end(),
+    [&]( const npc_speech::line &heard ) {
+        return heard.speaker == speech.speaker;
+    } );
+    if( previous == lines.end() ) {
+        if( &lines != &heard_npc_speech && lines.size() >= 64 ) {
+            lines.erase( lines.begin() );
+        }
+        lines.push_back( std::move( speech ) );
+    } else {
+        *previous = std::move( speech );
+    }
+}
+
+void npc_speech::show_heard( line speech )
+{
+    remember_line( heard_npc_speech, std::move( speech ) );
+}
+
+void sounds::forget_listener( const Character &listener )
+{
+    guest_markers.erase( listener.getID() );
+    guest_audio.erase( listener.getID() );
+    guest_speech.erase( listener.getID() );
+}
+
+std::string npc_speech::heard_by( const Character &listener, const npc &speaker )
+{
+    const auto it = guest_speech.find( listener.getID() );
+    if( it == guest_speech.end() ) {
+        return {};
+    }
+    const auto now = std::chrono::steady_clock::now();
+    for( const auto &speech : it->second ) {
+        if( speech.speaker == speaker.getID() && now < speech.expires ) {
+            return speech.text;
+        }
+    }
+    return {};
+}
+
+void npc_speech::clear_heard()
+{
+    heard_npc_speech.clear();
+    guest_speech.clear();
+}
+
+bool npc_speech::expire()
+{
+    if( heard_npc_speech.empty() ) {
+        return false;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    const auto expired = std::remove_if( heard_npc_speech.begin(), heard_npc_speech.end(),
+    [now]( const line & speech ) {
+        return speech.expires <= now;
+    } );
+    const bool needs_redraw = expired != heard_npc_speech.end();
+    heard_npc_speech.erase( expired, heard_npc_speech.end() );
+    return needs_redraw;
+}
+
+const std::vector<npc_speech::line> &npc_speech::active()
+{
+    return heard_npc_speech;
+}
+
+tripoint_abs_ms npc_speech::line::position() const
+{
+    for( const npc &who : g->all_npcs() ) {
+        if( who.getID() == speaker ) {
+            return who.pos_abs();
+        }
+    }
+    return origin;
+}
 
 // This is an attempt to handle attenuation of sound for underground areas.
 // The main issue it addresses is that you can hear activity
@@ -250,7 +428,7 @@ static std::unordered_map<tripoint_bub_ms, sound_event> sound_markers;
 // My research indicates that attenuation through soil-like materials is as
 // high as 100x the attenuation through air, plus vertical distances are
 // roughly five times as large as horizontal ones.
-static int sound_distance( const tripoint_bub_ms &source, const tripoint_bub_ms &sink )
+static int vertical_sound_attenuation( const tripoint_bub_ms &source, const tripoint_bub_ms &sink )
 {
     const int lower_z = std::min( source.z(), sink.z() );
     const int upper_z = std::max( source.z(), sink.z() );
@@ -264,8 +442,57 @@ static int sound_distance( const tripoint_bub_ms &source, const tripoint_bub_ms 
         vertical_attenuation += ( underground_displacement - 1 ) * 20;
     }
     // Regardless of underground effects, scale the vertical distance by 5x.
-    vertical_attenuation *= 5;
-    return rl_dist( source.xy(), sink.xy() ) + vertical_attenuation;
+    return vertical_attenuation * 5;
+}
+
+static int sound_distance( const tripoint_bub_ms &source, const tripoint_bub_ms &sink )
+{
+    return rl_dist( source.xy(), sink.xy() ) + vertical_sound_attenuation( source, sink );
+}
+
+int sounds::realtime_sound_distance( const tripoint_bub_ms &source, const Creature &listener,
+                                     const map &here, double source_x, double source_y )
+{
+    const auto sink = listener.pos_bub( here );
+    if( source == sink ) {
+        return 0;
+    }
+    const auto &offset = listener.realtime_tile_position();
+    const double dx = std::abs( source.x() - sink.x() + source_x - offset[0] );
+    const double dy = std::abs( source.y() - sink.y() + source_y - offset[1] );
+    const int horizontal = static_cast<int>( trigdist ? std::hypot( dx, dy ) : std::max( dx, dy ) );
+    // Native hearing and marker error use integer distances. Zero is reserved for the source tile.
+    return std::max( 1, horizontal + vertical_sound_attenuation( source, sink ) );
+}
+
+static int distance_volume( int distance )
+{
+    return std::max( 0, static_cast<int>( -4.166666f * distance - 1 + 100 ) );
+}
+
+static int effect_volume( const tripoint_bub_ms &source, const std::array<double, 2> &offset )
+{
+    const Character &listener = get_player_character();
+    const int distance = get_creature_tracker().continuous_projection() ?
+                         sounds::realtime_sound_distance( source, listener, get_map(), offset[0], offset[1] ) :
+                         sound_distance( listener.pos_bub(), source );
+    return static_cast<int>( distance_volume( distance ) * g_sfx_volume_multiplier );
+}
+
+static units::angle effect_angle( const tripoint_bub_ms &source, const std::array<double, 2> &offset,
+                                  const Character &listener = get_player_character() )
+{
+    const auto pos = listener.pos_bub();
+    if( !get_creature_tracker().continuous_projection() || pos.xy() == source.xy() ) {
+        return coord_to_angle( pos, source ) + 90_degrees;
+    }
+    const auto &ear = listener.realtime_tile_position();
+    units::angle angle = units::atan2( source.y() - pos.y() + offset[1] - ear[1],
+                                       source.x() - pos.x() + offset[0] - ear[0] );
+    if( angle < 0_degrees ) {
+        angle += 360_degrees;
+    }
+    return angle + 90_degrees;
 }
 
 static std::string season_str( const season_type &season )
@@ -314,9 +541,22 @@ void sounds::ambient_sound( const tripoint_bub_ms &p, int vol, sound_t category,
     sound( p, vol, category, description, true );
 }
 
-void sounds::sound( const tripoint_bub_ms &p, int vol, sound_t category,
-                    const std::string &description,
-                    bool ambient, const std::string &id, const std::string &variant )
+// The queues outlive the swap_map used for a remote actor's action. Always
+// store real-time sources relative to the primary origin, including off-map
+// positions, and rebase once when a listener consumes them.
+static tripoint_bub_ms queued_source( const tripoint_bub_ms &p )
+{
+    if( get_creature_tracker().continuous_projection() && realtime::is_guest_region( get_map() ) ) {
+        return reality_bubble().get_bub( get_map().get_abs( p ) );
+    }
+    return p;
+}
+
+static void record_sound( const tripoint_bub_ms &p, int vol, sounds::sound_t category,
+                          const std::string &description, bool ambient, const std::string &id,
+                          const std::string &variant,
+                          std::optional<npc_speech::line> speech = std::nullopt,
+                          std::array<double, 2> offset = { 0.5, 0.5 } )
 {
     if( vol < 0 ) {
         // Bail out if no volume.
@@ -329,10 +569,27 @@ void sounds::sound( const tripoint_bub_ms &p, int vol, sound_t category,
     }
     const season_type seas = season_of_year( calendar::turn );
     const std::string seas_str = season_str( seas );
-    recent_sounds.emplace_back( p, monster_sound_event{ vol, is_provocative( category ) } );
-    sounds_since_last_turn.emplace_back( p,
+    const auto source = queued_source( p );
+    recent_sounds.emplace_back( source, monster_sound_event{ vol, is_provocative( category ), offset } );
+    sounds_since_last_turn.emplace_back( source,
                                          sound_event{ vol, category, description, ambient,
-                                                 false, id, variant, seas_str } );
+                                                 false, id, variant, seas_str, std::move( speech ), offset } );
+}
+
+void sounds::sound( const tripoint_bub_ms &p, int vol, sound_t category,
+                    const std::string &description,
+                    bool ambient, const std::string &id, const std::string &variant )
+{
+    record_sound( p, vol, category, description, ambient, id, variant );
+}
+
+void npc_speech::emit( const npc &speaker, int volume, sounds::sound_t category,
+                       const std::string &text, const std::string &description, const char *variant,
+                       bool ambient )
+{
+    record_sound( speaker.pos_bub(), volume, category, description, ambient, variant ? "speech" : "",
+                  variant ? variant : "default",
+                  line{ speaker.getID(), speaker.pos_abs(), text, {} }, speaker.realtime_tile_position() );
 }
 
 void sounds::sound( const tripoint_bub_ms &p, int vol, sound_t category,
@@ -342,13 +599,23 @@ void sounds::sound( const tripoint_bub_ms &p, int vol, sound_t category,
     sounds::sound( p, vol, category, description.translated(), ambient, id, variant );
 }
 
-void sounds::add_footstep( const tripoint_bub_ms &p, int volume, int, monster *,
+void sounds::movement_sound( const Creature &source, int volume, const std::string &description,
+                             bool ambient )
+{
+    record_sound( source.pos_bub(), volume, sound_t::movement, description, ambient, "none", "none",
+                  std::nullopt, source.realtime_tile_position() );
+}
+
+void sounds::add_footstep( const tripoint_bub_ms &p, int volume, int, monster *source,
                            const std::string &footstep )
 {
     const season_type seas = season_of_year( calendar::turn );
     const std::string seas_str = season_str( seas );
-    sounds_since_last_turn.emplace_back( p, sound_event { volume,
+    sounds_since_last_turn.emplace_back( queued_source( p ), sound_event { volume,
                                          sound_t::movement, footstep, false, true, "", "", seas_str} );
+    if( source ) {
+        sounds_since_last_turn.back().second.offset = source->realtime_tile_position();
+    }
 }
 
 template <typename C>
@@ -390,7 +657,7 @@ static std::vector<centroid> cluster_sounds(
             static_cast<float>( input_sounds[index].first.x() ), static_cast<float>( input_sounds[index].first.y() ),
             static_cast<float>( input_sounds[index].first.z() ),
             static_cast<float>( input_sounds[index].second.volume ), static_cast<float>( input_sounds[index].second.volume ),
-            input_sounds[index].second.provocative
+            input_sounds[index].second.provocative, input_sounds[index].second.offset
         } );
         vector_quick_remove( input_sounds, index );
     }
@@ -410,6 +677,14 @@ static std::vector<centroid> cluster_sounds(
         }
         const float volume_sum = static_cast<float>( sound_event_pair.second.volume ) +
                                  found_centroid->weight;
+        if( volume_sum == 0 ) {
+            found_centroid->provocative |= sound_event_pair.second.provocative;
+            continue;
+        }
+        for( size_t axis = 0; axis < 2; ++axis ) {
+            found_centroid->offset[axis] = ( found_centroid->offset[axis] * found_centroid->weight +
+                                             sound_event_pair.second.offset[axis] * sound_event_pair.second.volume ) / volume_sum;
+        }
         // Set the centroid location to the average of the two locations, weighted by volume.
         found_centroid->x = static_cast<float>( ( sound_event_pair.first.x() *
                                                 sound_event_pair.second.volume ) +
@@ -457,11 +732,8 @@ static int get_signal_for_hordes( const centroid &centr )
     return 0;
 }
 
-void sounds::process_sounds()
+static void process_clusters( map &here, const std::vector<centroid> &sound_clusters, bool realtime )
 {
-    map &here = get_map();
-
-    std::vector<centroid> sound_clusters = cluster_sounds( recent_sounds );
     const int weather_vol = get_weather().weather_id->sound_attn;
     for( const centroid &this_centroid : sound_clusters ) {
         // Since monsters don't go deaf ATM we can just use the weather modified volume
@@ -482,7 +754,10 @@ void sounds::process_sounds()
         // Alert all monsters (that can hear) to the sound.
         for( monster &critter : g->all_monsters() ) {
             // TODO: Generalize this to Creature::hear_sound
-            const int dist = sound_distance( source, critter.pos_bub() );
+            const int dist = realtime ? sounds::realtime_sound_distance( source, critter, here,
+                                        this_centroid.offset[0] + this_centroid.x - source.x(),
+                                        this_centroid.offset[1] + this_centroid.y - source.y() ) :
+                             sound_distance( source, critter.pos_bub() );
             if( vol * 2 > dist ) {
                 // Exclude monsters that certainly won't hear the sound
                 critter.hear_sound( source, vol, dist, this_centroid.provocative );
@@ -502,7 +777,53 @@ void sounds::process_sounds()
             }
         }
     }
+}
+
+void sounds::process_sounds()
+{
+    map &here = get_map();
+    const bool live = get_creature_tracker().continuous_projection();
+    if( !live ) {
+        process_clusters( here, cluster_sounds( recent_sounds ), false );
+        recent_sounds.clear();
+        return;
+    }
+    if( recent_sounds.empty() ) {
+        return;
+    }
+    // Pin the active windows while reactions enqueue sounds for the next tick.
+    // Keep the original clustering coordinates local to each window.
+    const auto regions = realtime::active_regions();
+    if( regions.empty() ) {
+        const auto clusters = cluster_sounds( recent_sounds );
+        recent_sounds.clear();
+        process_clusters( here, clusters, true );
+        return;
+    }
+    std::vector<decltype( recent_sounds )> queues( regions.size() + 1 );
+    for( auto &event : recent_sounds ) {
+        const auto absolute = here.get_abs( event.first );
+        size_t group = 0;
+        if( !here.inbounds( absolute ) ) {
+            for( size_t i = 0; i < regions.size(); ++i ) {
+                if( regions[i]->inbounds( absolute ) ) {
+                    group = i + 1;
+                    event.first = regions[i]->get_bub( absolute );
+                    break;
+                }
+            }
+        }
+        queues[group].push_back( std::move( event ) );
+    }
     recent_sounds.clear();
+    for( size_t i = 0; i < queues.size(); ++i ) {
+        if( queues[i].empty() ) {
+            continue;
+        }
+        map &area = i == 0 ? here : *regions[i - 1];
+        const swap_map context( area );
+        process_clusters( area, cluster_sounds( std::move( queues[i] ) ), true );
+    }
 }
 
 // skip some sounds to avoid message spam
@@ -555,21 +876,33 @@ static bool describe_sound( sounds::sound_t category, bool from_player_position 
     return true;
 }
 
-void sounds::process_sound_markers( Character *you )
+namespace sounds
+{
+using listener_events = std::vector<std::pair<tripoint_bub_ms, sound_event>>;
+
+static void deliver_sounds( Character *you, bool realtime, const listener_events &events )
 {
     const map &here = get_map();
+    const bool remote = realtime && you->is_avatar() && you != &get_avatar();
+    const bool translate = realtime && ::realtime::is_guest_region( here );
 
     bool is_deaf = you->is_deaf();
     const float volume_multiplier = you->hearing_ability();
     const int weather_vol = get_weather().weather_id->sound_attn;
     // NOLINTNEXTLINE(modernize-loop-convert)
-    for( std::size_t i = 0; i < sounds_since_last_turn.size(); i++ ) {
+    for( std::size_t i = 0; i < events.size(); i++ ) {
         // copy values instead of making references here to fix use-after-free error
         // sounds_since_last_turn may be inserted with new elements inside the loop
         // so the references may become invalid after the vector enlarged its internal buffer
-        const tripoint_bub_ms pos = tripoint_bub_ms( sounds_since_last_turn[i].first );
-        const sound_event sound = sounds_since_last_turn[i].second;
-        const int distance_to_sound = sound_distance( you->pos_bub(), pos );
+        const tripoint_bub_ms pos = translate ?
+                                    here.get_bub( reality_bubble().get_abs( events[i].first ) ) : events[i].first;
+        const sound_event sound = events[i].second;
+        if( realtime && sound.speech && sound.speech->speaker == you->getID() ) {
+            continue;
+        }
+        const int distance_to_sound = realtime ? realtime_sound_distance( pos, *you, here,
+                                      sound.offset[0], sound.offset[1] ) :
+                                      sound_distance( you->pos_bub(), pos );
         const int raw_volume = sound.volume;
 
         // The felt volume of a sound is not affected by negative multipliers, such as already
@@ -654,12 +987,23 @@ void sounds::process_sound_markers( Character *you )
             continue;
         }
 
-        if( sound.category == sound_t::music ) {
+        if( you->is_avatar() && sound.speech && !sound.speech->text.empty() ) {
+            if( remote ) {
+                if( sound.speech->text.size() <= 4096 ) {
+                    remember_line( guest_speech[you->getID()], *sound.speech );
+                }
+            } else {
+                npc_speech::show_heard( *sound.speech );
+            }
+        }
+
+        if( !remote && sound.category == sound_t::music ) {
             music::activate_music_id( music::music_id::sound );
         }
 
         // don't print our own noise or things without descriptions
-        if( !sound.ambient && ( pos != you->pos_bub() ) && !here.pl_sees( pos, distance_to_sound ) ) {
+        if( !realtime && !sound.ambient && ( pos != you->pos_bub() ) &&
+            !here.pl_sees( pos, distance_to_sound ) ) {
             if( uistate.distraction_noise &&
                 !you->activity.is_distraction_ignored( distraction_type::noise ) &&
                 !get_safemode().is_sound_safe( sound.description, distance_to_sound, you->controlling_vehicle ) ) {
@@ -708,20 +1052,54 @@ void sounds::process_sound_markers( Character *you )
             }
         }
 
-        const std::string &sfx_id = sound.id;
-        const std::string &sfx_variant = sound.variant;
-        const std::string &sfx_season = sound.season;
-        const bool indoors = !is_creature_outside( get_player_character() );
-        const bool night = is_night( calendar::turn );
-        if( !sfx_id.empty() ) {
-            sfx::play_variant_sound( sfx_id, sfx_variant, sfx_season, indoors, night,
-                                     sfx::get_heard_volume( pos ) );
+        if( !sound.id.empty() && sound.id != "none" ) {
+            const bool step = sound.id == "plmove" && sound.category == sound_t::movement;
+            const int volume = remote ? distance_volume( distance_to_sound ) :
+                               effect_volume( pos, sound.offset );
+            if( !remote || ( volume > 0 && sound.id.size() <= 128 && sound.variant.size() <= 256 ) ) {
+                const bool indoors = !is_creature_outside( *you );
+                const bool night = is_night( calendar::turn );
+                if( remote ) {
+                    auto &audio = guest_audio[you->getID()];
+                    const auto now = marker_clock::now();
+                    if( !step || now >= audio.next_step ) {
+                        int bearing = -1;
+                        if( step ) {
+                            audio.next_step = now + std::chrono::milliseconds( 400 );
+                            // Send a coarse bearing, never an unseen actor's coordinates.
+                            bearing = pos == you->pos_bub() ? 0 : static_cast<int>( std::lround(
+                                          to_degrees( effect_angle( pos, sound.offset, *you ) ) / 45 ) * 45 + 360 ) % 360;
+                        }
+                        if( audio.queue.size() >= 24 ) {
+                            audio.queue.pop_front();
+                        }
+                        audio.queue.emplace_back( now + std::chrono::milliseconds( 500 ),
+                                                  heard_effect{ sound.id, sound.variant, sound.season,
+                                                          indoors, night, volume, bearing } );
+                    }
+                } else if( step && realtime && !realtime::online_guests().empty() ) {
+                    const auto now = std::chrono::high_resolution_clock::now();
+                    if( volume > 0 && now - start_sfx_timestamp > std::chrono::milliseconds( 400 ) ) {
+                        const auto angle = pos == you->pos_bub() ? 0_degrees : effect_angle( pos, sound.offset );
+                        heard_effect{ sound.id, sound.variant, sound.season, indoors, night,
+                                      volume, ( static_cast<int>( to_degrees( angle ) ) + 360 ) % 360 }.play();
+                        start_sfx_timestamp = now;
+                    }
+                } else {
+                    sfx::play_variant_sound( sound.id, sound.variant, sound.season, indoors, night, volume );
+                }
+            }
         }
 
         // Place footstep markers.
-        if( pos == you->pos_bub() || ( you->sees( here, pos ) &&
-                                       ( sound.category != sound_t::sensory ) ) ) {
-            // If we are or can see the source, don't draw a marker, except for sonar etc
+        if( pos == you->pos_bub() ) {
+            continue;
+        }
+        if( ( realtime || sound.category != sound_t::sensory ) && you->sees( here, pos ) ) {
+            if( realtime ) {
+                auto &markers = remote ? guest_markers[you->getID()] : realtime_markers;
+                markers.erase( here.get_abs( pos ) );
+            }
             continue;
         }
 
@@ -766,24 +1144,140 @@ void sounds::process_sound_markers( Character *you )
 
         // Then place the sound marker in a random one.
         if( !unseen_points.empty() ) {
-            sound_markers.emplace( random_entry( unseen_points ), sound );
+            const tripoint_bub_ms reported = random_entry( unseen_points );
+            if( realtime ) {
+                auto &markers = remote ? guest_markers[you->getID()] : realtime_markers;
+                record_realtime_sound_marker( markers, here.get_abs( pos ), here.get_abs( reported ) );
+            } else {
+                sound_markers.emplace( reported, sound );
+            }
         }
     }
+}
+
+void process_sound_markers( Character *you, bool realtime )
+{
+    deliver_sounds( you, realtime, sounds_since_last_turn );
     if( you->is_avatar() ) {
         sounds_since_last_turn.clear();
     }
 }
+
+void process_realtime_listeners( game &owner, Character &player )
+{
+    if( sounds_since_last_turn.empty() ) {
+        return;
+    }
+    // Freeze this tick's batch. NPC replies belong to the next tick regardless
+    // of listener order, and only the avatar creates visible markers.
+    listener_events batch;
+    batch.swap( sounds_since_last_turn );
+    for( npc &person : owner.all_npcs() ) {
+        if( !person.is_dead_state() && !person.is_hallucination() ) {
+            if( !realtime::online_guests().empty() && !reality_bubble().inbounds( person.pos_abs() ) ) {
+                for( const auto &region : realtime::active_regions() ) {
+                    if( region->inbounds( person.pos_abs() ) ) {
+                        const swap_map context( *region );
+                        deliver_sounds( &person, true, batch );
+                        break;
+                    }
+                }
+            } else {
+                deliver_sounds( &person, true, batch );
+            }
+        }
+    }
+    if( !player.is_dead_state() ) {
+        deliver_sounds( &player, true, batch );
+    }
+    for( const auto &entry : realtime::online_guests() ) {
+        avatar &guest = *entry.second;
+        if( !guest.is_dead_state() ) {
+            const auto lease = realtime::region_for( reality_bubble(), guest.pos_abs() );
+            const swap_map context( lease ? *lease : reality_bubble() );
+            const realtime::scoped_player_messages messages( &guest );
+            deliver_sounds( &guest, true, batch );
+        }
+    }
+    if( sounds_since_last_turn.empty() ) {
+        batch.clear();
+        batch.swap( sounds_since_last_turn );
+    }
+}
+
+void shift_realtime_sounds( const point_rel_ms &shift )
+{
+    // The monster queue spans several ticks. HUD markers already use absolute positions.
+    const auto rebase = [&]( auto &events ) {
+        for( auto &event : events ) {
+            event.first -= tripoint_rel_ms( shift, 0 );
+        }
+        events.erase( std::remove_if( events.begin(), events.end(), []( const auto &event ) {
+            // A guest may still hear sounds outside the host window. These
+            // queues are drained on the next listener and monster ticks.
+            return realtime::online_guests().empty() && !get_map().inbounds( event.first );
+        } ), events.end() );
+    };
+    rebase( recent_sounds );
+    rebase( sounds_since_last_turn );
+}
+} // namespace sounds
 
 void sounds::reset_sounds()
 {
     recent_sounds.clear();
     sounds_since_last_turn.clear();
     sound_markers.clear();
+    clear_realtime_markers();
+    guest_audio.clear();
+    npc_speech::clear_heard();
 }
 
 void sounds::reset_markers()
 {
     sound_markers.clear();
+}
+
+void sounds::clear_realtime_markers()
+{
+    realtime_markers.clear();
+    guest_markers.clear();
+}
+
+std::vector<sounds::realtime_sound_marker> sounds::get_realtime_markers()
+{
+    if( realtime_markers.empty() ) {
+        return {};
+    }
+    return get_realtime_markers( get_player_character() );
+}
+
+std::vector<sounds::realtime_sound_marker> sounds::get_realtime_markers( const Character &viewer )
+{
+    auto &markers = &viewer == &get_player_character() ? realtime_markers : guest_markers[viewer.getID()];
+    const auto now = marker_clock::now();
+    constexpr auto fade = std::chrono::milliseconds( 600 );
+    std::vector<realtime_sound_marker> result;
+    if( markers.empty() ) {
+        return result;
+    }
+    const map &here = get_map();
+    result.reserve( markers.size() );
+    for( auto marker = markers.begin(); marker != markers.end(); ) {
+        const auto remaining = marker->second.expires - now;
+        const tripoint_bub_ms actual_source = here.get_bub( marker->first );
+        if( remaining <= marker_clock::duration::zero() ||
+            ( here.inbounds( actual_source ) && viewer.sees( here, actual_source ) ) ) {
+            marker = markers.erase( marker );
+            continue;
+        }
+        const float progress = std::min( 1.0f, std::chrono::duration<float>( remaining ).count() /
+                                         std::chrono::duration<float>( fade ).count() );
+        const float opacity = progress * progress * ( 3.0f - 2.0f * progress );
+        result.push_back( { marker->second.position, opacity } );
+        ++marker;
+    }
+    return result;
 }
 
 std::vector<tripoint_bub_ms> sounds::get_footstep_markers()
@@ -1051,14 +1545,25 @@ void sfx::do_vehicle_exterior_engine_sfx()
     unsigned char vol = 0;
     vehicle *veh = nullptr;
 
+    const bool live = get_creature_tracker().continuous_projection();
+    std::array<double, 2> engine_offset{ 0.5, 0.5 };
     for( wrapped_vehicle vehicle : vehs ) {
-        if( vehicle.v->vehicle_noise > 0 &&
-            vehicle.v->vehicle_noise -
-            sound_distance( player_character.pos_bub( here ), vehicle.v->pos_bub( here ) ) > noise_factor ) {
-
-            noise_factor = vehicle.v->vehicle_noise - sound_distance( player_character.pos_bub( here ),
-                           vehicle.v->pos_bub( here ) );
+        if( vehicle.v->vehicle_noise <= noise_factor ) {
+            continue;
+        }
+        std::array<double, 2> offset{ 0.5, 0.5 };
+        if( live && vehicle.v->realtime_pose ) {
+            const auto pose = realtime::ground_vehicle_pose( *vehicle.v );
+            const auto origin = vehicle.v->pos_abs();
+            offset = { pose.x - origin.x(), pose.y - origin.y() };
+        }
+        const auto pos = vehicle.v->pos_bub( here );
+        const int distance = live ? sounds::realtime_sound_distance( pos, player_character, here,
+                             offset[0], offset[1] ) : sound_distance( player_character.pos_bub( here ), pos );
+        if( vehicle.v->vehicle_noise - distance > noise_factor ) {
+            noise_factor = vehicle.v->vehicle_noise - distance;
             veh = vehicle.v;
+            engine_offset = offset;
         }
     }
     if( !noise_factor || !veh ) {
@@ -1096,7 +1601,7 @@ void sfx::do_vehicle_exterior_engine_sfx()
 
     if( is_channel_playing( ch ) ) {
         if( engine_external_id_and_variant == id_and_variant ) {
-            position_sound_channel( ch_int, to_degrees( get_heard_angle( veh->pos_bub( here ) ) ) );
+            position_sound_channel( ch_int, to_degrees( effect_angle( veh->pos_bub( here ), engine_offset ) ) );
             set_channel_volume( ch, vol );
             add_msg_debug( debugmode::DF_SOUND, "PLAYING exterior_engine_sound, vol: ex:%d true:%d", vol,
                            sound_channel_volume( ch_int, -1 ) );
@@ -1106,7 +1611,7 @@ void sfx::do_vehicle_exterior_engine_sfx()
             add_msg_debug( debugmode::DF_SOUND, "STOP exterior_engine_sound, change id/var" );
             play_ambient_variant_sound( id_and_variant.first, id_and_variant.second,
                                         seas_str, indoors, night, 128, ch, 0 );
-            position_sound_channel( ch_int, to_degrees( get_heard_angle( veh->pos_bub( here ) ) ) );
+            position_sound_channel( ch_int, to_degrees( effect_angle( veh->pos_bub( here ), engine_offset ) ) );
             set_channel_volume( ch, vol );
             add_msg_debug( debugmode::DF_SOUND, "START exterior_engine_sound %s %s vol: %d",
                            id_and_variant.first,
@@ -1117,7 +1622,7 @@ void sfx::do_vehicle_exterior_engine_sfx()
         play_ambient_variant_sound( id_and_variant.first, id_and_variant.second,
                                     seas_str, indoors, night, 128, ch, 0 );
         add_msg_debug( debugmode::DF_SOUND, "Vol: %d %d", vol, sound_channel_volume( ch_int, -1 ) );
-        position_sound_channel( ch_int, to_degrees( get_heard_angle( veh->pos_bub( here ) ) ) );
+        position_sound_channel( ch_int, to_degrees( effect_angle( veh->pos_bub( here ), engine_offset ) ) );
         add_msg_debug( debugmode::DF_SOUND, "Vol: %d %d", vol, sound_channel_volume( ch_int, -1 ) );
         set_channel_volume( ch, vol );
         add_msg_debug( debugmode::DF_SOUND, "START exterior_engine_sound NEW %s %s vol: ex:%d true:%d",
@@ -1728,10 +2233,133 @@ void sfx::remove_hearing_loss()
     do_ambient();
 }
 
-void sfx::do_footstep( const Character &ch )
+static std::string step_variant( const Character &ch, const std::string &seas_str, bool indoors,
+                                 bool night )
 {
     map &here = get_map();
+    const auto terrain = here.ter( ch.pos_bub() ).id();
+    static const std::set<ter_str_id> grass = {
+        ter_t_grass,
+        ter_t_shrub,
+        ter_t_shrub_peanut,
+        ter_t_shrub_peanut_harvested,
+        ter_t_shrub_blueberry,
+        ter_t_shrub_blueberry_harvested,
+        ter_t_shrub_strawberry,
+        ter_t_shrub_strawberry_harvested,
+        ter_t_shrub_blackberry,
+        ter_t_shrub_blackberry_harvested,
+        ter_t_shrub_huckleberry,
+        ter_t_shrub_huckleberry_harvested,
+        ter_t_shrub_raspberry,
+        ter_t_shrub_raspberry_harvested,
+        ter_t_shrub_grape,
+        ter_t_shrub_grape_harvested,
+        ter_t_shrub_rose,
+        ter_t_shrub_rose_harvested,
+        ter_t_shrub_hydrangea,
+        ter_t_shrub_hydrangea_harvested,
+        ter_t_shrub_lilac,
+        ter_t_shrub_lilac_harvested,
+        ter_t_underbrush,
+        ter_t_underbrush_harvested_spring,
+        ter_t_underbrush_harvested_summer,
+        ter_t_underbrush_harvested_autumn,
+        ter_t_underbrush_harvested_winter,
+        ter_t_moss,
+        ter_t_grass_white,
+        ter_t_grass_long,
+        ter_t_grass_tall,
+        ter_t_grass_dead,
+        ter_t_grass_golf,
+        ter_t_golf_hole,
+        ter_t_trunk,
+        ter_t_stump,
+    };
+    static const std::set<ter_str_id> dirt = {
+        ter_t_dirt,
+        ter_t_dirtmound,
+        ter_t_dirtmoundfloor,
+        ter_t_sand,
+        ter_t_clay,
+        ter_t_dirtfloor,
+        ter_t_palisade_gate_o,
+        ter_t_sandbox,
+        ter_t_claymound,
+        ter_t_sandmound,
+        ter_t_rootcellar,
+        ter_t_railroad_rubble,
+        ter_t_railroad_track,
+        ter_t_railroad_track_h,
+        ter_t_railroad_track_v,
+        ter_t_railroad_track_d,
+        ter_t_railroad_track_d1,
+        ter_t_railroad_track_d2,
+        ter_t_railroad_tie,
+        ter_t_railroad_tie_d,
+        ter_t_railroad_tie_h,
+        ter_t_railroad_tie_v,
+        ter_t_railroad_track_on_tie,
+        ter_t_railroad_track_h_on_tie,
+        ter_t_railroad_track_v_on_tie,
+        ter_t_railroad_track_d_on_tie,
+        ter_t_railroad_tie_d1,
+        ter_t_railroad_tie_d2,
+    };
+    static const std::set<ter_str_id> metal = {
+        ter_t_ov_smreb_cage,
+        ter_t_metal_floor,
+        ter_t_grate,
+        ter_t_bridge,
+        ter_t_elevator,
+        ter_t_guardrail_bg_dp,
+        ter_t_slide,
+        ter_t_conveyor,
+    };
+    static const std::set<ter_str_id> chain_fence = {
+        ter_t_chainfence,
+    };
 
+    auto veh_displayed_part = here.veh_at( ch.pos_bub() ).part_displayed();
+
+    if( !veh_displayed_part && ( terrain->has_flag( ter_furn_flag::TFLAG_DEEP_WATER ) ||
+                                 terrain->has_flag( ter_furn_flag::TFLAG_SHALLOW_WATER ) ) ) {
+        return "walk_water";
+    }
+    if( ch.is_barefoot() ) {
+        return "walk_barefoot";
+    }
+    if( veh_displayed_part ) {
+        const std::string &part_id = veh_displayed_part->part().info().id.str();
+        if( sfx::has_variant_sound( "plmove", part_id, seas_str, indoors, night ) ) {
+            return part_id;
+        } else if( veh_displayed_part->has_feature( VPFLAG_AISLE ) ) {
+            return "walk_tarmac";
+        } else {
+            return "clear_obstacle";
+        }
+    }
+    if( sfx::has_variant_sound( "plmove", terrain.str(), seas_str, indoors, night ) ) {
+        return terrain.str();
+    }
+    if( grass.count( terrain ) > 0 ) {
+        return "walk_grass";
+    }
+    if( dirt.count( terrain ) > 0 ) {
+        return "walk_dirt";
+    }
+    if( metal.count( terrain ) > 0 ) {
+        return "walk_metal";
+    }
+    if( chain_fence.count( terrain ) > 0 ) {
+        return "clear_obstacle";
+    }
+
+    return "walk_tarmac";
+}
+
+void sfx::do_footstep( const Character &ch )
+{
     if( test_mode ) {
         return;
     }
@@ -1739,153 +2367,20 @@ void sfx::do_footstep( const Character &ch )
     end_sfx_timestamp = std::chrono::high_resolution_clock::now();
     sfx_time = end_sfx_timestamp - start_sfx_timestamp;
     if( std::chrono::duration_cast<std::chrono::milliseconds> ( sfx_time ).count() > 400 ) {
-        int heard_volume = sfx::get_heard_volume( ch.pos_bub() );
+        int heard_volume = effect_volume( ch.pos_bub(), ch.realtime_tile_position() );
 
         if( heard_volume <= 0 ) {
             return;
         }
 
-        units::angle heard_angle = ch.is_npc() ? sfx::get_heard_angle( ch.pos_bub() ) : 0_degrees;
-        const auto terrain = here.ter( ch.pos_bub() ).id();
-        static const std::set<ter_str_id> grass = {
-            ter_t_grass,
-            ter_t_shrub,
-            ter_t_shrub_peanut,
-            ter_t_shrub_peanut_harvested,
-            ter_t_shrub_blueberry,
-            ter_t_shrub_blueberry_harvested,
-            ter_t_shrub_strawberry,
-            ter_t_shrub_strawberry_harvested,
-            ter_t_shrub_blackberry,
-            ter_t_shrub_blackberry_harvested,
-            ter_t_shrub_huckleberry,
-            ter_t_shrub_huckleberry_harvested,
-            ter_t_shrub_raspberry,
-            ter_t_shrub_raspberry_harvested,
-            ter_t_shrub_grape,
-            ter_t_shrub_grape_harvested,
-            ter_t_shrub_rose,
-            ter_t_shrub_rose_harvested,
-            ter_t_shrub_hydrangea,
-            ter_t_shrub_hydrangea_harvested,
-            ter_t_shrub_lilac,
-            ter_t_shrub_lilac_harvested,
-            ter_t_underbrush,
-            ter_t_underbrush_harvested_spring,
-            ter_t_underbrush_harvested_summer,
-            ter_t_underbrush_harvested_autumn,
-            ter_t_underbrush_harvested_winter,
-            ter_t_moss,
-            ter_t_grass_white,
-            ter_t_grass_long,
-            ter_t_grass_tall,
-            ter_t_grass_dead,
-            ter_t_grass_golf,
-            ter_t_golf_hole,
-            ter_t_trunk,
-            ter_t_stump,
-        };
-        static const std::set<ter_str_id> dirt = {
-            ter_t_dirt,
-            ter_t_dirtmound,
-            ter_t_dirtmoundfloor,
-            ter_t_sand,
-            ter_t_clay,
-            ter_t_dirtfloor,
-            ter_t_palisade_gate_o,
-            ter_t_sandbox,
-            ter_t_claymound,
-            ter_t_sandmound,
-            ter_t_rootcellar,
-            ter_t_railroad_rubble,
-            ter_t_railroad_track,
-            ter_t_railroad_track_h,
-            ter_t_railroad_track_v,
-            ter_t_railroad_track_d,
-            ter_t_railroad_track_d1,
-            ter_t_railroad_track_d2,
-            ter_t_railroad_tie,
-            ter_t_railroad_tie_d,
-            ter_t_railroad_tie_h,
-            ter_t_railroad_tie_v,
-            ter_t_railroad_track_on_tie,
-            ter_t_railroad_track_h_on_tie,
-            ter_t_railroad_track_v_on_tie,
-            ter_t_railroad_track_d_on_tie,
-            ter_t_railroad_tie_d1,
-            ter_t_railroad_tie_d2,
-        };
-        static const std::set<ter_str_id> metal = {
-            ter_t_ov_smreb_cage,
-            ter_t_metal_floor,
-            ter_t_grate,
-            ter_t_bridge,
-            ter_t_elevator,
-            ter_t_guardrail_bg_dp,
-            ter_t_slide,
-            ter_t_conveyor,
-        };
-        static const std::set<ter_str_id> chain_fence = {
-            ter_t_chainfence,
-        };
-
-        const auto play_plmove_sound_variant = [&]( const std::string & variant,
-                                               const std::string & season,
-                                               const std::optional<bool> &indoors,
-        const std::optional<bool> &night ) {
-            play_variant_sound( "plmove", variant, season, indoors, night,
-                                heard_volume, heard_angle, 0.8, 1.2 );
-            start_sfx_timestamp = std::chrono::high_resolution_clock::now();
-        };
-
-        auto veh_displayed_part = here.veh_at( ch.pos_bub() ).part_displayed();
-
-        const season_type seas = season_of_year( calendar::turn );
-        const std::string seas_str = season_str( seas );
+        units::angle heard_angle = &ch != &get_avatar() ?
+                                   effect_angle( ch.pos_bub(), ch.realtime_tile_position() ) : 0_degrees;
+        const auto season = season_str( season_of_year( calendar::turn ) );
         const bool indoors = !is_creature_outside( ch );
         const bool night = is_night( calendar::turn );
-        if( !veh_displayed_part && ( terrain->has_flag( ter_furn_flag::TFLAG_DEEP_WATER ) ||
-                                     terrain->has_flag( ter_furn_flag::TFLAG_SHALLOW_WATER ) ) ) {
-            play_plmove_sound_variant( "walk_water", seas_str, indoors, night );
-            return;
-        }
-        if( ch.is_barefoot() ) {
-            play_plmove_sound_variant( "walk_barefoot", seas_str, indoors, night );
-            return;
-        }
-        if( veh_displayed_part ) {
-            const std::string &part_id = veh_displayed_part->part().info().id.str();
-            if( has_variant_sound( "plmove", part_id, seas_str, indoors, night ) ) {
-                play_plmove_sound_variant( part_id, seas_str, indoors, night );
-            } else if( veh_displayed_part->has_feature( VPFLAG_AISLE ) ) {
-                play_plmove_sound_variant( "walk_tarmac", seas_str, indoors, night );
-            } else {
-                play_plmove_sound_variant( "clear_obstacle", seas_str, indoors, night );
-            }
-            return;
-        }
-        if( sfx::has_variant_sound( "plmove", terrain.str(), seas_str, indoors, night ) ) {
-            play_plmove_sound_variant( terrain.str(), seas_str, indoors, night );
-            return;
-        }
-        if( grass.count( terrain ) > 0 ) {
-            play_plmove_sound_variant( "walk_grass", seas_str, indoors, night );
-            return;
-        }
-        if( dirt.count( terrain ) > 0 ) {
-            play_plmove_sound_variant( "walk_dirt", seas_str, indoors, night );
-            return;
-        }
-        if( metal.count( terrain ) > 0 ) {
-            play_plmove_sound_variant( "walk_metal", seas_str, indoors, night );
-            return;
-        }
-        if( chain_fence.count( terrain ) > 0 ) {
-            play_plmove_sound_variant( "clear_obstacle", seas_str, indoors, night );
-            return;
-        }
-
-        play_plmove_sound_variant( "walk_tarmac", seas_str, indoors, night );
+        play_variant_sound( "plmove", step_variant( ch, season, indoors, night ), season,
+                            indoors, night, heard_volume, heard_angle, 0.8, 1.2 );
+        start_sfx_timestamp = std::chrono::high_resolution_clock::now();
     }
 }
 
@@ -2043,26 +2538,33 @@ void sfx::play_variant_sound( const std::string &, const std::string &, const st
 
 #endif // if defined(SDL_SOUND)
 
+void sounds::character_footstep( const Character &source, int volume,
+                                 const std::string &description, bool ambient )
+{
+#if defined(SDL_SOUND)
+    if( !realtime::online_guests().empty() ) {
+        // Defer playback until each listener's hearing and distance are known.
+        const auto variant = step_variant( source, season_str( season_of_year( calendar::turn ) ),
+                                          !is_creature_outside( source ), is_night( calendar::turn ) );
+        record_sound( source.pos_bub(), volume, sound_t::movement, description, ambient,
+                      "plmove", variant, std::nullopt, source.realtime_tile_position() );
+        return;
+    }
+#endif
+    movement_sound( source, volume, description, ambient );
+    sfx::do_footstep( source );
+}
+
 /** Functions from sfx that do not use the SDL_mixer API at all. They can be used in builds
   * without sound support. */
 /*@{*/
 int sfx::get_heard_volume( const tripoint_bub_ms &source )
 {
-    int distance = sound_distance( get_player_character().pos_bub(), source );
-    // fract = -100 / 24
-    const float fract = -4.166666f;
-    int heard_volume = fract * distance - 1 + 100;
-    if( heard_volume <= 0 ) {
-        heard_volume = 0;
-    }
-    heard_volume *= g_sfx_volume_multiplier;
-    return heard_volume;
+    return effect_volume( source, { 0.5, 0.5 } );
 }
 
 units::angle sfx::get_heard_angle( const tripoint_bub_ms &source )
 {
-    units::angle angle = coord_to_angle( get_player_character().pos_bub(), source ) + 90_degrees;
-    //add_msg(m_warning, "angle: %i", angle);
-    return angle;
+    return effect_angle( source, { 0.5, 0.5 } );
 }
 /*@}*/

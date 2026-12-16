@@ -1,6 +1,11 @@
 #include "fp3d_snapshot.h"
+#include "fp3d_peer_scene.h"
+#include "fp3d_peer_vehicles.h"
 #include "fp3d_scene.h"
 #include "fp3d_interaction.h"
+#if defined(_WIN32) && defined(TILES) && defined(ENABLE_FP3D)
+#include "fp3d_admission.h"
+#endif
 #include "fp3d_regression.h"
 
 #if defined(TILES) && defined(ENABLE_FP3D)
@@ -21,6 +26,7 @@
 #include "lightmap.h"
 #include "npc.h"
 #include "omdata.h"
+#include "overmap.h"
 #include "overmapbuffer.h"
 
 #include "game_constants.h"
@@ -28,6 +34,7 @@
 #include "avatar.h"
 #include "cata_tiles.h"
 #include "character.h"
+#include "character_id.h"
 #include "creature_tracker.h"
 #include "enums.h"
 #include "field.h"
@@ -35,6 +42,7 @@
 #include "effect.h"
 #include "fp3d_camera.h"
 #include "fp3d_cell_index.h"
+#include "fp3d_pit.h"
 #include "fp3d_ramp.h"
 #include "item.h"
 #include "item_location.h"
@@ -44,6 +52,8 @@
 #include "mapdata.h"
 #include "mapgen.h"
 #include "monster.h"
+#include "fp3d_zombie_speed.h"
+#include "tile_variation.h"
 #include "mtype.h"
 #include "mutation.h"
 #include "options.h"
@@ -53,6 +63,8 @@
 #include "type_id.h"
 #include "veh_type.h"
 #include "vehicle.h"
+#include "realtime_vehicle.h"
+#include "realtime_session.h"
 #include "vpart_position.h"
 #include "weather.h"
 #include "weather_gen.h"
@@ -95,6 +107,9 @@ bool has_ground_connections( const cell &tile )
     if( tile.kind != terrain_kind::floor || !tile.floor_present || tile.is_ramp ) {
         return false;
     }
+    if( fp3d_pit::open( tile.terrain ) ) {
+        return !tile.exterior_only;
+    }
     for( const std::string_view prefix : { "t_grass", "t_dirt", "t_sand", "t_clay", "t_moss", "t_gravel" } ) {
         if( tile.terrain.compare( 0, prefix.size(), prefix ) == 0 ) {
             return true;
@@ -111,11 +126,13 @@ void update_ground_connections( cell &tile, const Lookup &lookup )
     }
     tile.ground_connections = 0;
     const bool water = fp3d_scene::water_surface_offset( tile ) < 0.f;
+    const bool pit = fp3d_pit::open( tile.terrain );
     for( unsigned i = 0; i < ground_directions.size(); ++i ) {
         const auto *neighbour = lookup( tile.position + ground_directions[i] );
-        if( neighbour && neighbour->ground_connections >= 0 &&
-            ( neighbour->terrain == tile.terrain ||
-              ( water && fp3d_scene::water_surface_offset( *neighbour ) < 0.f ) ) ) {
+        if( neighbour && ( pit ? !neighbour->exterior_only && fp3d_pit::connects_art( neighbour->terrain ) :
+                           neighbour->ground_connections >= 0 &&
+                           ( neighbour->terrain == tile.terrain ||
+                             ( water && fp3d_scene::water_surface_offset( *neighbour ) < 0.f ) ) ) ) {
             tile.ground_connections |= 1 << i;
         }
     }
@@ -181,7 +198,7 @@ void connect_ground_terrain( scene_snapshot &scene )
     std::unordered_map<tripoint_abs_ms, const cell *> ground;
     for( auto &tile : scene.cells ) {
         tile.ground_connections = has_ground_connections( tile ) ? 0 : -1;
-        if( tile.ground_connections >= 0 ) {
+        if( tile.ground_connections >= 0 || fp3d_pit::connects_art( tile.terrain ) ) {
             ground.emplace( tile.position, &tile );
         }
     }
@@ -242,11 +259,17 @@ void reuse_geometry( scene_snapshot &scene, scene_snapshot *previous )
         } );
     };
     scene.geometry_generation = scene.render_generation;
+    if( !scene.terrain_layout_generation ) {
+        scene.terrain_layout_generation = scene.render_generation;
+    }
     if( previous && previous->geometry_generation &&
         scene.cells.size() == previous->cells.size() &&
         std::equal( scene.cells.begin(), scene.cells.end(), previous->cells.begin(), equal ) ) {
         scene.cells = std::move( previous->cells );
         scene.geometry_generation = previous->geometry_generation;
+        if( previous->terrain_layout_generation ) {
+            scene.terrain_layout_generation = previous->terrain_layout_generation;
+        }
     }
 }
 
@@ -441,9 +464,10 @@ float overmap_building_height( const tripoint_abs_omt &omt )
     // Overmap specials store each real upper storey at z=1,2,... and usually
     // place a separate roof over the last floor. The roof is not a storey.
     // Read existing overmap terrain only: no generation or unseen submaps.
+    const auto column = overmap_buffer.get_existing_om_global( omt.xy() );
     int storeys = 1;
-    for( int z = 1; z <= OVERMAP_HEIGHT; ++z ) {
-        const oter_id &upper = overmap_buffer.ter_existing( omt + tripoint_rel_omt( 0, 0, z ) );
+    for( int z = 1; column && z <= OVERMAP_HEIGHT; ++z ) {
+        const oter_id &upper = column.om->ter( tripoint_om_omt( column.local.xy(), z ) );
         if( upper == oter_id() ) {
             break;
         }
@@ -465,15 +489,70 @@ float overmap_building_height( const tripoint_abs_omt &omt )
     return storeys * fp3d_camera::floor_height;
 }
 
-void capture_landscape( scene_snapshot &scene )
+void capture_landscape( scene_snapshot &scene, scene_snapshot *previous )
 {
     // Existing overmap topology only: no map generation, entities, interiors,
     // exploration requirements or changes to the simulation's reality bubble.
-    if( !scene.sky.visible || scene.sky.daylight < .25f || scene.origin.z() < 0 ) {
+    // Both 3D distance modes keep their geometry through dusk. The renderer
+    // applies night lighting. Native visibility snapshots retain the daylight cutoff.
+    if( scene.player_blind || !scene.sky.visible || scene.origin.z() < 0 ||
+        ( !scene.camera_geometry && scene.sky.daylight < .25f ) ) {
         return;
     }
     constexpr int step = landscape_patch_size;
+    constexpr int omt_side = SEEX * 2;
+    constexpr int city_tiles = city_radius / omt_side;
+    constexpr int width = 2 * city_tiles + 1;
+    static_assert( landscape_radius + step + omt_side <= city_tiles * omt_side );
+    const auto city_origin = project_to<coords::omt>( scene.origin );
+    const auto northwest = city_origin + tripoint_rel_omt( -city_tiles, -city_tiles, -city_origin.z() );
+    if( previous ) {
+        scene.landscape_sources = std::move( previous->landscape_sources );
+        scene.landscape = std::move( previous->landscape );
+    }
+    auto &sources = scene.landscape_sources;
+    bool same = previous && previous->origin == scene.origin && sources.size() == width * width;
+    sources.resize( width * width );
+    // Resolve each intersecting overmap once per capture. Preserve the
+    // row-major source layout and compare exact IDs even on a stationary
+    // camera. An absent overmap must also clear any previous terrain.
+    const auto [parent, corner] = project_remain<coords::om>( northwest.xy() );
+    for( int y0 = 0, dy = 0; y0 < width; ++dy ) {
+        const int local_y = dy == 0 ? corner.y() : 0;
+        const int end_y = std::min( width, y0 + OMAPY - local_y );
+        for( int x0 = 0, dx = 0; x0 < width; ++dx ) {
+            const int local_x = dx == 0 ? corner.x() : 0;
+            const int end_x = std::min( width, x0 + OMAPX - local_x );
+            const overmap *om = overmap_buffer.get_existing( parent + point_rel_om( dx, dy ) );
+            for( int y = y0; y < end_y; ++y ) {
+                for( int x = x0; x < end_x; ++x ) {
+                    auto &source = sources[y * width + x];
+                    const auto live = om ? om->ter( tripoint_om_omt( local_x + x - x0, local_y + y - y0, 0 ) ) :
+                                      oter_id();
+                    if( source != live ) {
+                        source = live;
+                        same = false;
+                    }
+                }
+            }
+            x0 = end_x;
+        }
+        y0 = end_y;
+    }
+    if( same ) {
+        for( auto &patch : scene.landscape ) {
+            if( patch.building_height > 0 ) {
+                patch.building_height = overmap_building_height( project_to<coords::omt>( patch.position ) );
+            }
+        }
+        return;
+    }
+    scene.landscape.clear();
     scene.landscape.reserve( 1600 );
+    const auto terrain_at = [&]( const tripoint_abs_omt &omt ) {
+        const auto offset = omt - northwest;
+        return sources[offset.y() * width + offset.x()];
+    };
     const int first_x = scene.origin.x() - landscape_radius;
     const int first_y = scene.origin.y() - landscape_radius;
     const int left = scene.origin.x() - radius;
@@ -504,7 +583,7 @@ void capture_landscape( scene_snapshot &scene )
         for( int x = near_left; x < near_right; x += step ) {
             const tripoint_abs_ms position( x, y, 0 );
             const auto omt = project_to<coords::omt>( position + tripoint_rel_ms( step / 2, step / 2, 0 ) );
-            const auto &terrain = overmap_buffer.ter_existing( omt );
+            const auto &terrain = terrain_at( omt );
             if( terrain == oter_id() ) {
                 continue;
             }
@@ -533,10 +612,8 @@ void capture_landscape( scene_snapshot &scene )
     // Extend ground to the same range as the city silhouettes, using the
     // same overmap reads. Merge short runs of matching terrain to keep
     // instance counts and frustum bounds small; no distant trees or submaps.
-    const auto city_origin = project_to<coords::omt>( scene.origin );
-    constexpr int omt_side = SEEX * 2;
-    constexpr int city_tiles = city_radius / omt_side;
-    std::unordered_map<oter_id, bool> building_types;
+    // An empty material means this terrain has no facade.
+    std::unordered_map<oter_id, std::string> building_types;
     for( int dy = -city_tiles; dy <= city_tiles; ++dy ) {
         int run_left = 0;
         int run_right = 0;
@@ -570,21 +647,21 @@ void capture_landscape( scene_snapshot &scene )
             const auto position = project_to<coords::ms>( omt );
             const int x = position.x();
             const int y = position.y();
-            const auto &terrain = overmap_buffer.ter_existing( omt );
+            const auto &terrain = terrain_at( omt );
             if( terrain == oter_id() ) {
                 flush();
                 continue;
             }
             // Use the same building footprint on both sides of the ground LOD boundary.
             if( x >= right || x + omt_side <= left || y >= south || y + omt_side <= north ) {
-                const auto [entry, inserted] = building_types.try_emplace( terrain, false );
-                if( inserted ) {
-                    entry->second = overmap_building( terrain.obj() );
+                const auto [entry, inserted] = building_types.try_emplace( terrain );
+                if( inserted && overmap_building( terrain.obj() ) ) {
+                    entry->second = overmap_wall_material( terrain.obj() );
                 }
-                if( entry->second ) {
+                if( !entry->second.empty() ) {
                     scene.landscape.push_back( { position, {}, false, omt_side, omt_side,
                                                  overmap_building_height( omt ), false,
-                                                 overmap_wall_material( terrain.obj() ) } );
+                                                 entry->second } );
                 }
             }
             if( x >= near_left && x + omt_side <= near_right &&
@@ -608,6 +685,15 @@ void capture_landscape( scene_snapshot &scene )
 float plant_height( const std::string &id )
 {
     constexpr float hydrangea_height = 1.2f;
+    if( id == "f_decorative_tree" ) { return 1.95f; }
+    if( id == "f_mutant_tree_sprout" ) { return .19f; }
+    if( id == "f_plant_seed" ) { return .02f; } // Surface decal.
+    if( id == "t_tree_apple_vitrified" ) { return 4.6f; }
+    if( id == "t_bamboo" ) { return .24f; }
+    if( id == "t_bamboo_harvested" ) { return .14f; }
+    if( id == "t_bamboo_long" ) { return .72f; }
+    if( id == "t_bamboo_tall" ) { return 1.95f; }
+    if( id == "t_bamboo_dead" ) { return 1.48f; }
     if( id == "f_alien_tendril" ) { return 1.0f; }
     if( id == "f_alien_zapper" ) { return 0.85f; }
     if( id == "f_crystalline_flower" ) { return 0.55f; }
@@ -632,10 +718,13 @@ float plant_height( const std::string &id )
     if( id == "f_dirtmound_pile_seedling" ) { return 0.52f; }
     if( id == "f_dirtmound_pile_mature" ) { return 1.12f; }
     if( id == "f_dirtmound_pile_harvest" ) { return 1.12f; }
-    // Solid plant models own their silhouette; do not duplicate them as cards.
+    if( id == "f_fungal_clump" || id == "f_fungal_mass" || id == "f_fungal_tangle" ||
+        id == "t_fungus_colony" || id == "t_fungus_mound" ) { return .72f; }
+    if( id == "f_sojourners_palm" ) { return 2.1f; }
+    if( id == "f_wildpumpkin" || id == "f_wildsbeet" ) { return .43f; }
+    // Hedges are barriers. Potted foliage is attached at the soil surface.
     if( id == "f_hedge_short" || id == "f_hedge_tall" || id == "f_indoor_plant" ||
-        id == "f_indoor_plant_y" || id == "f_fungal_clump" || id == "f_fungal_mass" ||
-        id == "f_fungal_tangle" ) { return 0.f; }
+        id == "f_indoor_plant_y" ) { return 0.f; }
     // These native plants do not all carry the FLOWER or SHRUB flag.
     if( id == "f_brambles" ) {
         return 1.2f;
@@ -691,6 +780,10 @@ terrain_kind classify( const std::string &id )
         return terrain_kind::obstacle;
     }
     const ter_t &definition = terrain.obj();
+    // The vitrified apple tree lacks TREE. Its cutout owns the silhouette.
+    if( id == "t_tree_apple_vitrified" || id == "t_fungus_mound" || id == "t_fungus_colony" ) {
+        return terrain_kind::floor;
+    }
     if( id == "t_ladder_up" || id == "t_ladder_down" || id == "t_ladder_up_down" ) {
         return terrain_kind::ladder;
     }
@@ -719,7 +812,7 @@ terrain_kind classify( const std::string &id )
         return terrain_kind::damaged_door;
     }
     const bool door = definition.has_flag( ter_furn_flag::TFLAG_DOOR ) ||
-                      ( definition.movecost == 0 && door_id &&
+                      ( definition.movecost <= 0 && door_id &&
                         ( definition.has_flag( ter_furn_flag::TFLAG_LOCKED ) ||
                           definition.has_flag( ter_furn_flag::TFLAG_BARRICADABLE_DOOR ) ||
                           definition.has_flag( ter_furn_flag::TFLAG_BARRICADABLE_DOOR_REINFORCED ) ) );
@@ -770,11 +863,22 @@ float actor_scale( bool character )
     return static_cast<float>( percent ) / 100.f;
 }
 
-sprite describe_creature( const Creature &critter, const avatar &you, const map &here )
+sprite describe_creature( const Creature &critter, const avatar &you, const map &here,
+                          bool realtime )
 {
     sprite image;
     image.position = critter.pos_abs();
+    const auto position = here.get_bub( image.position );
+    if( here.inbounds( position ) ) {
+        image.elevation = fp3d_pit::surface_height( here.ter( position ).id().str() );
+    }
     image.is_avatar = &critter == &you;
+    if( realtime ) {
+        image.creature_entity_id = critter.realtime_entity_id();
+        const auto &offset = critter.realtime_tile_position();
+        image.realtime_offset = std::array<float, 2>{ static_cast<float>( offset[0] - 0.5 ),
+                                static_cast<float>( offset[1] - 0.5 ) };
+    }
     image.mirrored = !image.is_avatar && critter.facing == FacingDirection::LEFT;
     // Copy already-present native effect IDs once; never synthesize gameplay
     // statuses from damage or reveal unseen actor metadata.
@@ -801,6 +905,8 @@ sprite describe_creature( const Creature &critter, const avatar &you, const map 
     }
     std::vector<std::string> character_status_icons;
     if( const monster *mon = critter.as_monster() ) {
+        // Also identifies the visible actor for turn-based damage feedback.
+        image.monster_sprite_roll = tile_variation::monster_roll( mon );
         if( mon->has_flag( mon_flag_COPY_AVATAR_LOOK ) || mon->has_flag( mon_flag_COPY_SUMMONER_LOOK ) ) {
             // Do not expose the true species beneath an apparent copied form.
             // A neutral placeholder is conservative until that form is supported.
@@ -808,6 +914,7 @@ sprite describe_creature( const Creature &critter, const avatar &you, const map 
             image.height = 1.8f;
         } else {
             image.id = mon->type->id.str();
+            image.zombie_playback_rate = fp3d_creature_walk::playback_rate( *mon );
             if( const float height = fitted_monster_height( image.id ); height > 0.f ) {
                 image.height = height;
             }
@@ -819,13 +926,16 @@ sprite describe_creature( const Creature &critter, const avatar &you, const map 
         }
     } else if( const Character *character = critter.as_character() ) {
         image.kind = sprite_kind::character;
+        image.walk_actor = character->getID().get_value();
+        image.walk_eligible = !character->in_vehicle && !character->is_mounted() &&
+                              !character->in_sleep_state() && !character->is_dead_state();
         image.male = character->male;
         const auto overrides = character->get_functioning_mutations( true, false,
         []( const mutation_branch & mutation ) {
             return mutation.override_look.has_value();
         } );
         if( overrides.empty() ) {
-            image.id = image.is_avatar ? ( image.male ? "player_male" : "player_female" ) :
+            image.id = critter.is_avatar() ? ( image.male ? "player_male" : "player_female" ) :
                        ( image.male ? "npc_male" : "npc_female" );
             image.overlays = character->get_overlay_ids();
         } else {
@@ -972,30 +1082,40 @@ static bool native_tile_visible( const avatar &you, const map &here, const tripo
            visibility_type::CLEAR;
 }
 
+using creatures_by_tile = std::unordered_multimap<tripoint_bub_ms, const Creature *>;
+
+template<typename FurnitureLookup>
 void capture_sprites( scene_snapshot &scene, const avatar &you, const map &here,
-                      const tripoint_bub_ms &p, const Creature *critter, bool strict_visibility )
+                      const tripoint_bub_ms &p, const creatures_by_tile &creatures,
+                      bool strict_visibility, bool realtime, const FurnitureLookup &furniture_model )
 {
     const auto tile = here.maptile_at( p );
+    const auto [first, last] = creatures.equal_range( p );
     // Native light visibility computes the avatar's vision threshold (including
     // equipment and limb scores). Empty geometry must not pay that cost on
     // every step. Keep the exact check for every candidate entity/field/item.
-    if( !critter && tile.get_item_count() == 0 && tile.get_field().field_count() == 0 ) {
+    if( first == last && tile.get_item_count() == 0 && tile.get_field().field_count() == 0 ) {
         return;
     }
     // Creatures use the already-computed geometric visibility and native
     // concealment checks, not the overhead item/field light threshold.
-    if( critter && !critter->is_avatar() && you.Creature::sees( here, *critter, true ) ) {
-        sprite image = describe_creature( *critter, you, here );
-        if( !image.id.empty() ) {
-            scene.sprites.push_back( std::move( image ) );
+    const bool outside_view = you.outside_realtime_view( here.get_abs( p ) );
+    for( auto entry = first; entry != last; ++entry ) {
+        const Creature &critter = *entry->second;
+        if( you.Creature::sees( here, critter, true ) || ( outside_view && you.sees( here, critter ) ) ) {
+            sprite image = describe_creature( critter, you, here, realtime );
+            if( !image.id.empty() ) {
+                scene.sprites.push_back( std::move( image ) );
+            }
         }
     }
-    if( strict_visibility ) {
+    if( strict_visibility || outside_view ) {
         ++scene.entity_visibility_checks;
         if( !native_tile_visible( you, here, p ) ) {
             return;
         }
     }
+    const float ground_height = fp3d_pit::surface_height( here.ter( p ).id().str() );
     for( const auto &entry : tile.get_field() ) {
         const std::string &id = entry.first.id().str();
         const auto &definition = entry.first.obj();
@@ -1015,7 +1135,7 @@ void capture_sprites( scene_snapshot &scene, const avatar &you, const map &here,
             image.field_intensity = entry.second.get_field_intensity();
             image.field_emissive = entry.second.get_intensity_level().light_emitted > 0.f;
             image.height = ( cloud ? .95f : .75f ) + .15f * std::clamp( image.field_intensity, 1, 3 );
-            image.elevation = cloud ? .45f : 0.f;
+            image.elevation = ground_height + ( cloud ? .45f : 0.f );
             scene.sprites.push_back( std::move( image ) );
         }
     }
@@ -1032,8 +1152,9 @@ void capture_sprites( scene_snapshot &scene, const avatar &you, const map &here,
         }
         image.multiple_items = tile.get_item_count() > 1;
         image.height = .7f;
-        if( const auto furniture = fp3d_furniture::describe( here.furn( p ).id().str() ) ) {
-            image.elevation = fp3d_furniture::item_surface( furniture->shape );
+        image.elevation = ground_height;
+        if( const auto &furniture = furniture_model( here.furn( p ).id().str() ) ) {
+            image.elevation += fp3d_furniture::item_surface( furniture->shape );
             if( furniture->shape == fp3d_furniture::kind::udp_glass_cabinet ) {
                 // Fit the cutout inside the upper glass compartment at every
                 // camera pitch, including a fully camera-facing overhead quad.
@@ -1044,6 +1165,107 @@ void capture_sprites( scene_snapshot &scene, const avatar &you, const map &here,
     }
 }
 } // namespace
+
+void capture_vehicle_root( fp3d_vehicle::vehicle_view &view, const vehicle *veh, bool realtime )
+{
+    view.origin = veh->pos_abs();
+    view.realtime_entity_id = realtime ? veh->realtime_entity_id : 0;
+    view.name = veh->name;
+    view.angle_degrees = units::to_degrees( veh->pivot_rotation[0] );
+    if( realtime && ( veh->realtime_pose || veh->is_on_ramp ) ) {
+        const auto pose = ::realtime::ground_vehicle_pose( *veh );
+        view.continuous = true;
+        view.root_offset = { static_cast<float>( pose.x - view.origin.x() - 0.5 ),
+                             static_cast<float>( pose.y - view.origin.y() - 0.5 ) };
+        view.angle_degrees = static_cast<float>( pose.heading );
+    }
+    view.velocity_vmi = veh->velocity;
+    const float pending_turn = std::remainder( units::to_degrees( veh->turn_dir -
+                               veh->pivot_rotation[0] ), 360.0 );
+    // Once the body takes the new heading, native movement still decays last_turn.
+    view.steering_degrees = std::abs( pending_turn ) > .01f ? pending_turn :
+                            units::to_degrees( veh->last_turn );
+    view.engine_running = veh->engine_on;
+    view.render_identity = reinterpret_cast<std::uintptr_t>( veh );
+    view.pivot_x = veh->pivot_anchor[0].x();
+    view.pivot_y = veh->pivot_anchor[0].y();
+}
+
+fp3d_vehicle::part_view capture_vehicle_part( const vehicle_part &part, int index_part,
+        const tripoint_abs_ms &native_position )
+{
+    const vpart_info &info = part.info();
+    fp3d_vehicle::part_view item;
+    item.index = index_part;
+    item.mount_x = part.mount.x();
+    item.mount_y = part.mount.y();
+    item.native_position = native_position;
+    item.id = info.id.str();
+    item.variant = part.variant;
+    item.looks_like = info.looks_like;
+    item.broken = part.is_broken();
+    item.open = part.open;
+    item.enabled = part.enabled && part.is_available();
+    item.glazed_door = info.has_flag( VPFLAG_WINDOW );
+    item.health = static_cast<float>( part.health_percent() );
+    using role = fp3d_vehicle::role;
+    const auto name_has = [&]( const char *needle ) {
+        return item.id.find( needle ) != std::string::npos;
+    };
+    // A CDDA car DOOR also has WINDOW and BOARDABLE. The old
+    // priority built giant glass boxes instead of red car doors.
+    // Likewise, a CARGO/BOARDABLE trunk is *not* a seat!
+    // Animal harnesses use the native wheel flag for traction,
+    // but are not physical wheels in the 3D geometry.
+    if( item.id == "yoke_harness" ) {
+        item.kind = role::other;
+    } else if( info.has_flag( VPFLAG_WHEEL ) ) {
+        item.kind = role::wheel;
+    } else if( info.has_flag( VPFLAG_ROOF ) ) {
+        item.kind = role::roof;
+    } else if( info.has_flag( "CURTAIN" ) || item.id == "wing_mirror" ) {
+        item.kind = role::other;
+    } else if( info.has_flag( "DOOR" ) || info.has_flag( VPFLAG_OPENABLE ) ) {
+        // Opening tailgates and hatches are still movable doors.
+        item.kind = role::door;
+    } else if( name_has( "trunk" ) || name_has( "halfboard" ) ||
+               ( name_has( "board" ) && !name_has( "dashboard" ) ) || name_has( "hatch" ) ||
+               name_has( "hood" ) || name_has( "fender" ) ||
+               name_has( "quarterpanel" ) || name_has( "bumper" ) ||
+               name_has( "ram_" ) ) {
+        item.kind = role::body;
+    } else if( info.has_flag( VPFLAG_WINDOW ) ) {
+        item.kind = role::window;
+    } else if( info.has_flag( VPFLAG_ARMOR ) ) {
+        item.kind = role::armor;
+    } else if( info.has_flag( "SEAT" ) ) {
+        item.kind = role::seat;
+    } else if( info.has_flag( VPFLAG_ENGINE ) ) {
+        item.kind = role::engine;
+    } else if( ( part.is_light() && !name_has( "dashboard" ) ) ||
+               name_has( "headlight" ) || name_has( "taillight" ) ||
+               name_has( "brakelight" ) || name_has( "turn_signal" ) ) {
+        item.kind = role::light;
+    } else if( info.has_flag( VPFLAG_CARGO ) ) {
+        item.kind = role::cargo;
+    } else if( info.has_flag( "STRUCTURE" ) ||
+               info.location == "structure" ) {
+        item.kind = role::frame;
+    } else {
+        item.kind = role::other;
+    }
+    return item;
+}
+
+float peer_actor_scale( bool character )
+{
+    return actor_scale( character );
+}
+
+float vegetation_height( const std::string &id )
+{
+    return plant_height( id );
+}
 
 terrain_kind terrain_shape( const std::string &id )
 {
@@ -1133,7 +1355,8 @@ bool fence_connects( const std::string &a, const std::string &b )
         return id == "t_fence" || is_picket_gate( id );
     };
     const auto wire = []( const std::string &id ) {
-        return id == "t_fence_wire" || id == "t_fence_barbed" || id == "t_fence_post";
+        return id == "t_fence_wire" || id == "t_fence_barbed" || id == "t_fence_post" ||
+               id == "t_vitrified_fence_barbed" || id == "t_vitrified_fence_post";
     };
     const auto splitrail = [&]( const std::string &id ) {
         return starts( id, "t_splitrail_fence" ) || id == "t_wattle_fence";
@@ -1167,20 +1390,23 @@ bool is_chain_gate( const std::string &id )
 }
 
 std::vector<fp3d_furniture::part> glass_barrier_parts( bool railing,
-        const std::array<bool, 4> &neighbours, bool covered )
+        const std::array<bool, 4> &neighbours, bool covered, bool broken )
 {
     const float height = railing ? 1.10f : fp3d_camera::floor_height - ( covered ? .08f : 0.f );
     const float sill = railing ? .12f : .055f;
     constexpr float frame = .06f;
     constexpr float post = .085f;
     // Start each span at the post face so their caps never overlap.
-    constexpr float span = .5f - post / 2;
-    constexpr float center = .5f - span / 2;
+    const float span = broken ? .5f : .5f - post / 2;
+    const float center = .5f - span / 2;
     auto links = neighbours;
     if( std::none_of( links.begin(), links.end(), []( bool connected ) { return connected; } ) ) {
         links[1] = links[3] = true;
     }
-    std::vector<fp3d_furniture::part> parts{ { 0, 0, post, post, 0, height } };
+    std::vector<fp3d_furniture::part> parts;
+    if( !broken ) {
+        parts.push_back( { 0, 0, post, post, 0, height } );
+    }
     for( unsigned direction = 0; direction < links.size(); ++direction ) {
         if( !links[direction] ) {
             continue;
@@ -1189,8 +1415,10 @@ std::vector<fp3d_furniture::part> glass_barrier_parts( bool railing,
         const float offset = ( direction == 1 || direction == 2 ) ? center : -center;
         const float x = along_x ? offset : 0.f;
         const float z = along_x ? 0.f : offset;
-        parts.push_back( { x, z, along_x ? span : frame, along_x ? frame : span,
-                           height - frame, height } );
+        if( !broken ) {
+            parts.push_back( { x, z, along_x ? span : frame, along_x ? frame : span,
+                               height - frame, height } );
+        }
         parts.push_back( { x, z, along_x ? span : frame, along_x ? frame : span,
                            sill - .04f, sill } );
         parts.push_back( { x, z, along_x ? span : .012f, along_x ? .012f : span,
@@ -1589,12 +1817,13 @@ std::string closed_door_id( const std::string &id )
     return type->close.str();
 }
 
-fp3d_furniture::part swing_door_part( fp3d_furniture::part part, float inward )
+fp3d_furniture::part swing_door_part( fp3d_furniture::part part, float inward, bool right_hinge )
 {
-    constexpr float hinge = -.45f;
+    const float sign = right_hinge ? -1.f : 1.f;
+    const float hinge = sign * -.45f;
     const float x = part.x;
-    part.x = hinge - inward * part.z;
-    part.z = inward * ( x - hinge + .04f );
+    part.x = hinge - sign * inward * part.z;
+    part.z = inward * ( sign * ( x - hinge ) + .04f );
     std::swap( part.width, part.depth );
     return part;
 }
@@ -1706,8 +1935,8 @@ class memorized_reader
         bool resolved_ = false;
 };
 
-bool update_pointer_room( scene_snapshot &scene, const avatar &you, const map &here,
-                          std::optional<tripoint_abs_ms> target )
+static bool select_pointer_room( scene_snapshot &scene, const avatar &you, const map &here,
+                                 std::optional<tripoint_abs_ms> target, scene_snapshot *previous )
 {
     std::optional<cutaway_room> selected;
     const auto seed = target ? here.get_bub( *target ) : tripoint_bub_ms::zero;
@@ -1731,25 +1960,36 @@ bool update_pointer_room( scene_snapshot &scene, const avatar &you, const map &h
             return !here.is_outside( p ) && ter.movecost > 0 && here.has_floor( p ) ? 1 : 0;
         };
         const auto sample = [&]( const tripoint_abs_ms &anchor ) {
-            std::vector<unsigned char> topology;
-            topology.reserve( width * width );
+            std::array<unsigned char, width * width> topology;
+            size_t index = 0;
             const auto center = here.get_bub( anchor );
             for( int dy = -reach; dy <= reach; ++dy ) {
                 for( int dx = -reach; dx <= reach; ++dx ) {
-                    topology.push_back( topology_at( center + tripoint_rel_ms( dx, dy, 0 ) ) );
+                    topology[index++] = topology_at( center + tripoint_rel_ms( dx, dy, 0 ) );
                 }
             }
             return topology;
         };
-        const auto *cached = scene.pointer_room ? &*scene.pointer_room : nullptr;
+        auto &source = previous ? previous->pointer_room : scene.pointer_room;
+        const auto *cached = source ? &*source : nullptr;
         if( cached && cached->anchor.z() == seed.z() &&
             ( cached->anchor == *target || ( !cached->clipped &&
-              cached->interior.count( *target ) != 0 ) ) && sample( cached->anchor ) == cached->topology ) {
-            selected = *cached;
-        } else if( topology_at( seed ) == 1 ) {
+              cached->interior.count( *target ) != 0 ) ) ) {
+            const auto topology = sample( cached->anchor );
+            if( std::equal( topology.begin(), topology.end(), cached->topology.begin(),
+                            cached->topology.end() ) ) {
+                if( previous ) {
+                    scene.pointer_room = std::move( source );
+                    source.reset();
+                }
+                return false;
+            }
+        }
+        if( topology_at( seed ) == 1 ) {
             cutaway_room room;
             room.anchor = *target;
-            room.topology = sample( room.anchor );
+            const auto topology = sample( room.anchor );
+            room.topology.assign( topology.begin(), topology.end() );
             std::vector<unsigned char> visited( width * width, 0 );
             const auto local_index = [&]( const tripoint_bub_ms &p ) {
                 return ( p.y() - seed.y() + reach ) * width + p.x() - seed.x() + reach;
@@ -1797,6 +2037,12 @@ bool update_pointer_room( scene_snapshot &scene, const avatar &you, const map &h
                          ( selected && scene.pointer_room && selected->columns != scene.pointer_room->columns );
     scene.pointer_room = std::move( selected );
     return changed;
+}
+
+bool update_pointer_room( scene_snapshot &scene, const avatar &you, const map &here,
+                          std::optional<tripoint_abs_ms> target )
+{
+    return select_pointer_room( scene, you, here, target, nullptr );
 }
 
 // The terrain model can be open even when native movement treats the tile as
@@ -1902,6 +2148,56 @@ static std::unordered_set<tripoint_bub_ms> open_structure_tiles( const map &here
     return result;
 }
 
+// Read the same ramp profile as the terrain renderer, even where an overhead
+// cutaway has removed one of the two copies of the road from the snapshot.
+static float road_height( const map &here, const tripoint_abs_ms &native, int origin_z,
+                          double x, double y )
+{
+    const float base = ( native.z() - origin_z ) * fp3d_camera::floor_height;
+    const auto p = here.get_bub( native );
+    if( !here.inbounds( p ) ) {
+        return base;
+    }
+    const auto terrain = here.ter( p );
+    const auto &id = terrain.id().str();
+    const auto &def = terrain.obj();
+    if( !fp3d_ramp::paired( id ) && !def.has_flag( ter_furn_flag::TFLAG_RAMP ) &&
+        !def.has_flag( ter_furn_flag::TFLAG_RAMP_UP ) && !def.has_flag( ter_furn_flag::TFLAG_RAMP_DOWN ) ) {
+        return base;
+    }
+    struct ramp_tile {
+        tripoint_abs_ms position;
+        std::string terrain;
+        int ramp_delta;
+    };
+    const bool down = fp3d_ramp::downward( id ) || def.has_flag( ter_furn_flag::TFLAG_RAMP_DOWN );
+    const ramp_tile tile{ native, id, down ? -1 : 1 };
+    ramp_tile neighbor{};
+    const auto plane = fp3d_ramp::plane( tile, [&]( const tripoint_abs_ms &q ) -> const ramp_tile * {
+        const auto local = here.get_bub( q );
+        if( !here.inbounds( local ) ) {
+            return nullptr;
+        }
+        neighbor.terrain = here.ter( local ).id().str();
+        return &neighbor;
+    } );
+    return base + plane.height( static_cast<float>( x - native.x() - .5 ),
+                                static_cast<float>( y - native.y() - .5 ) );
+}
+
+static void project_cabin_point( const fp3d_vehicle::vehicle_view &car,
+                                 const tripoint_abs_ms &tile, std::array<float, 2> &offset,
+                                 float &height )
+{
+    const auto rel = tile - car.origin;
+    const float x = rel.x() + offset[0] - car.root_offset[0];
+    const float z = rel.y() + offset[1] - car.root_offset[1];
+    const auto projected = car.grade.rotate( x, height, z );
+    offset[0] += projected[0] - x;
+    offset[1] += projected[2] - z;
+    height = car.grade.lift + projected[1] - rel.z() * fp3d_camera::floor_height;
+}
+
 static scene_snapshot capture_impl( avatar &you, const map &here, int above, int below,
                                     bool cut_overhead, bool camera_geometry, scene_snapshot *previous = nullptr,
                                     bool reveal_visible_interiors = false )
@@ -1914,6 +2210,12 @@ static scene_snapshot capture_impl( avatar &you, const map &here, int above, int
     result.camera_geometry = camera_geometry;
     result.camera_cutaway = cut_overhead && camera_geometry;
     result.origin = you.pos_abs();
+    const bool realtime = g && get_creature_tracker().continuous_projection();
+    if( realtime ) {
+        const auto &fraction = you.realtime_tile_position();
+        result.player_offset = { static_cast<float>( fraction[0] - 0.5 ),
+                                 static_cast<float>( fraction[1] - 0.5 ) };
+    }
     result.player_crouching = you.is_crouching();
     result.player_underwater = you.is_underwater();
     const auto avatar_cell = you.pos_bub( here );
@@ -1950,7 +2252,30 @@ static scene_snapshot capture_impl( avatar &you, const map &here, int above, int
     // not necessarily the centre of a rotating 3D passenger seat. Publish
     // the exact native mount transformed by the same rigid vehicle root
     // used for drawing; only an actually boarded player receives this pose.
-    if( you.in_vehicle ) {
+    if( realtime && you.in_vehicle ) {
+        // A cabin walker can share a projected map cell with a different
+        // mount. Resolve the boarded part by passenger identity.
+        if( const vehicle *car = ::realtime::passenger_vehicle( here, you ) ) {
+            const int seat = ::realtime::passenger_seat( *car, you );
+            if( seat >= 0 ) {
+                const point_rel_ms mount = car->part( seat ).mount;
+                fp3d_camera::rider_pose rider;
+                rider.continuous = true;
+                result.rider_vehicle_id = car->realtime_entity_id;
+                rider.seated = car->part_with_feature( mount, "SEAT", true ) >= 0;
+                rider.world_x = result.origin.x() + static_cast<double>( result.player_offset[0] );
+                rider.world_y = result.origin.y() + static_cast<double>( result.player_offset[1] );
+                rider.eye = rider.seated ? 1.42f : 1.55f;
+                rider.vehicle_angle = static_cast<float>( ::realtime::ground_vehicle_pose( *car ).heading );
+                rider.mount_x = mount.x();
+                rider.mount_y = mount.y();
+                rider.storey = result.origin.z();
+                rider.driver = you.controlling_vehicle;
+                rider.moving = car->velocity != 0;
+                result.rider = rider;
+            }
+        }
+    } else if( you.in_vehicle ) {
         const optional_vpart_position vp = here.veh_at( you.pos_bub( here ) );
         if( vp && vp->part_with_feature( VPFLAG_BOARDABLE, true ) ) {
             const vehicle &car = vp->vehicle();
@@ -2048,6 +2373,12 @@ static scene_snapshot capture_impl( avatar &you, const map &here, int above, int
                                      phone ? "native:phone_active_light" :
                                      flashlight ? "native:flashlight_active_light" :
                                                   "native:player_active_light" } );
+            if( realtime ) {
+                auto &light = result.lights.back();
+                const auto eye = result.player_eye();
+                light.realtime_offset = std::array<float, 2>{ eye.x, eye.y };
+                light.elevation = eye.height - .18f;
+            }
         }
     }
     // The camera sees z-levels in world space, independent of 2D mode's
@@ -2158,7 +2489,11 @@ static scene_snapshot capture_impl( avatar &you, const map &here, int above, int
                     // Match apparent_light_helper's obstruction and aiming
                     // gates without calculating unused light quadrants for
                     // every opaque tile. 3D presentation is light-independent.
-                    const float visibility = distance > sight_range ? cache.camera_cache[x][y] :
+                    const auto &eye = you.realtime_tile_position();
+                    const double range = realtime && z == player.z() && p != player ?
+                                         std::hypot( x - player.x() + 0.5 - eye[0],
+                                                     y - player.y() + 0.5 - eye[1] ) : distance;
+                    const float visibility = range > sight_range ? cache.camera_cache[x][y] :
                                              std::max( cache.seen_cache[x][y], cache.camera_cache[x][y] );
                     if( clairvoyant || ( visibility > LIGHT_TRANSPARENCY_SOLID + .1f &&
                                          ( !aiming || !you.cant_see( p ) ) ) ) {
@@ -2267,6 +2602,7 @@ static scene_snapshot capture_impl( avatar &you, const map &here, int above, int
     // pointer or a vehicle_part reference in the published snapshot.
     // The get_vehicles() API is non-const in CDDA 0.I because it lazily
     // walks map caches. This call does not modify vehicle simulation state.
+    std::unordered_map<int, size_t> cabin_passengers;
     if( ( fresh || camera_geometry ) && !blind ) {
         std::unordered_set<const vehicle *> visited;
         for( const wrapped_vehicle &entry : const_cast<map &>( here ).get_vehicles() ) {
@@ -2278,15 +2614,7 @@ static scene_snapshot capture_impl( avatar &you, const map &here, int above, int
             fp3d_vehicle::vehicle_view view;
             // Keep candidates private until the powered grid is checked.
             std::vector<emitted_light> powered_fixtures;
-            view.origin = veh->pos_abs();
-            view.name = veh->name;
-            view.angle_degrees = units::to_degrees( veh->pivot_rotation[0] );
-            view.velocity_vmi = veh->velocity;
-            view.steering_degrees = units::to_degrees( veh->turn_dir ) - view.angle_degrees;
-            view.engine_running = veh->engine_on;
-            view.render_identity = reinterpret_cast<std::uintptr_t>( veh );
-            view.pivot_x = veh->pivot_anchor[0].x();
-            view.pivot_y = veh->pivot_anchor[0].y();
+            capture_vehicle_root( view, veh, realtime );
             // A complete car must be assembled from a complete local
             // geometry snapshot. Visibility can reject the far-side
             // fender *because the car itself blocks the 2D LOS*, leaving
@@ -2295,7 +2623,17 @@ static scene_snapshot capture_impl( avatar &you, const map &here, int above, int
             // visible mount; the camera path requires a mount in its loaded
             // grid. GL depth hides parts behind buildings and obstacles.
             bool any_part_visible = false;
-            for( int index_part = 0; index_part < veh->part_count(); ++index_part ) {
+            std::vector<std::array<float, 3>> supports;
+            bool elevated = false;
+            // Reuse capacity only. Every part (including its native index and
+            // damage state) is rebuilt even if vehicles changed order.
+            if( previous && result.vehicles.size() < previous->vehicles.size() ) {
+                view.parts.swap( previous->vehicles[result.vehicles.size()].parts );
+                view.parts.clear();
+            }
+            const int part_count = veh->part_count();
+            view.parts.reserve( part_count );
+            for( int index_part = 0; index_part < part_count; ++index_part ) {
                 const vehicle_part &part = veh->part( index_part );
                 if( part.removed || part.is_fake || part.hidden ) {
                     continue;
@@ -2306,99 +2644,59 @@ static scene_snapshot capture_impl( avatar &you, const map &here, int above, int
                 // unrounded mount, and includes *all* present components
                 // once any native vehicle mount is visible. The GL depth
                 // buffer occludes far-side panels behind real walls.
-                const tripoint_bub_ms p = here.get_bub( veh->mount_to_tripoint_abs( part.mount ) );
-                if( p.z() >= result.min_z && p.z() <= result.max_z &&
-                    p.x() >= first_x && p.x() < first_x + side &&
-                    p.y() >= first_y && p.y() < first_y + side &&
-                    here.inbounds( p ) && ( camera_geometry || ( perception[index( p )] & visible_bit ) ) ) {
-                    any_part_visible = true;
-                }
+                const auto native_position = view.continuous ? veh->abs_part_pos( part ) :
+                                             veh->mount_to_tripoint_abs( part.mount );
+                const tripoint_bub_ms p = here.get_bub( native_position );
+                const bool mount_visible = p.z() >= result.min_z && p.z() <= result.max_z &&
+                                           p.x() >= first_x && p.x() < first_x + side &&
+                                           p.y() >= first_y && p.y() < first_y + side && here.inbounds( p ) &&
+                                           ( camera_geometry || ( perception[index( p )] & visible_bit ) );
+                any_part_visible |= mount_visible;
                 const vpart_info &info = part.info();
+                if( view.continuous && info.location == "structure" ) {
+                    const auto center = ::realtime::mount_position( *veh, index_part );
+                    const float height = road_height( here, native_position, view.origin.z(), center.x, center.y );
+                    elevated |= height != 0.f;
+                    supports.push_back( { static_cast<float>( center.x - view.origin.x() - .5 ) - view.root_offset[0],
+                                          height, static_cast<float>( center.y - view.origin.y() - .5 ) - view.root_offset[1] } );
+                }
                 // Native lightmap uses vehicle::lights(): enabled, unbroken,
                 // available light parts only. Also require actual connected
                 // battery energy below before publishing a powered fixture.
-                const auto native_light_tile =
-                    here.get_bub( veh->mount_to_tripoint_abs( part.mount ) );
-                const bool light_visible = native_light_tile.z() >= result.min_z &&
-                                           native_light_tile.z() <= result.max_z &&
-                                           native_light_tile.x() >= first_x &&
-                                           native_light_tile.x() < first_x + side &&
-                                           native_light_tile.y() >= first_y &&
-                                           native_light_tile.y() < first_y + side &&
-                                           here.inbounds( native_light_tile ) &&
-                                           ( camera_geometry || ( perception[index( native_light_tile )] & visible_bit ) );
-                if( light_visible && part.enabled && part.is_available() &&
+                if( mount_visible && part.enabled && part.is_available() &&
                     part.is_light() && info.bonus > 0 ) {
                     const bool fixture = info.has_flag( VPFLAG_CIRCLE_LIGHT ) ||
                                          info.has_flag( VPFLAG_HALF_CIRCLE_LIGHT );
                     const float height = fixture ? 2.2f : 1.0f;
-                    powered_fixtures.push_back( { veh->mount_to_tripoint_abs( part.mount ),
+                    powered_fixtures.push_back( { native_position,
                                                   light_kind::fixture,
                                                   static_cast<float>( info.bonus ), height,
                                                   info.id.str() } );
+                    if( view.continuous ) {
+                        const auto center = ::realtime::mount_position( *veh, index_part );
+                        powered_fixtures.back().vehicle_id = view.realtime_entity_id;
+                        powered_fixtures.back().realtime_offset = std::array<float, 2>{
+                            static_cast<float>( center.x - native_position.x() - 0.5 ),
+                            static_cast<float>( center.y - native_position.y() - 0.5 )
+                        };
+                    }
                 }
-                fp3d_vehicle::part_view item;
-                item.index = index_part;
-                item.mount_x = part.mount.x();
-                item.mount_y = part.mount.y();
-                item.native_position = veh->mount_to_tripoint_abs( part.mount );
-                item.id = info.id.str();
-                item.variant = part.variant;
-                item.looks_like = info.looks_like;
-                item.broken = part.is_broken();
-                item.open = part.open;
-                item.enabled = part.enabled && part.is_available();
-                item.glazed_door = info.has_flag( VPFLAG_WINDOW );
-                item.health = static_cast<float>( part.health_percent() );
-                using role = fp3d_vehicle::role;
-                const auto name_has = [&]( const char *needle ) {
-                    return item.id.find( needle ) != std::string::npos;
-                };
-                // A CDDA car DOOR also has WINDOW and BOARDABLE. The old
-                // priority built giant glass boxes instead of red car doors.
-                // Likewise, a CARGO/BOARDABLE trunk is *not* a seat!
-                // Animal harnesses use the native wheel flag for traction,
-                // but are not physical wheels in the 3D geometry.
-                if( item.id == "yoke_harness" ) {
-                    item.kind = role::other;
-                } else if( info.has_flag( VPFLAG_WHEEL ) ) {
-                    item.kind = role::wheel;
-                } else if( info.has_flag( VPFLAG_ROOF ) ) {
-                    item.kind = role::roof;
-                } else if( info.has_flag( "CURTAIN" ) || item.id == "wing_mirror" ) {
-                    item.kind = role::other;
-                } else if( info.has_flag( "DOOR" ) || info.has_flag( VPFLAG_OPENABLE ) ) {
-                    // Opening tailgates and hatches are still movable doors.
-                    item.kind = role::door;
-                } else if( name_has( "trunk" ) || name_has( "halfboard" ) ||
-                           ( name_has( "board" ) && !name_has( "dashboard" ) ) || name_has( "hatch" ) ||
-                           name_has( "hood" ) || name_has( "fender" ) ||
-                           name_has( "quarterpanel" ) || name_has( "bumper" ) ||
-                           name_has( "ram_" ) ) {
-                    item.kind = role::body;
-                } else if( info.has_flag( VPFLAG_WINDOW ) ) {
-                    item.kind = role::window;
-                } else if( info.has_flag( VPFLAG_ARMOR ) ) {
-                    item.kind = role::armor;
-                } else if( info.has_flag( "SEAT" ) ) {
-                    item.kind = role::seat;
-                } else if( info.has_flag( VPFLAG_ENGINE ) ) {
-                    item.kind = role::engine;
-                } else if( ( part.is_light() && !name_has( "dashboard" ) ) ||
-                           name_has( "headlight" ) || name_has( "taillight" ) ||
-                           name_has( "brakelight" ) || name_has( "turn_signal" ) ) {
-                    item.kind = role::light;
-                } else if( info.has_flag( VPFLAG_CARGO ) ) {
-                    item.kind = role::cargo;
-                } else if( info.has_flag( "STRUCTURE" ) ||
-                           info.location == "structure" ) {
-                    item.kind = role::frame;
-                } else {
-                    item.kind = role::other;
-                }
-                view.parts.push_back( std::move( item ) );
+                view.parts.push_back( capture_vehicle_part( part, index_part, native_position ) );
             }
             if( any_part_visible && !view.parts.empty() ) {
+                if( elevated || ( view.continuous && view.realtime_entity_id ) ) {
+                    for( const int seat : veh->boarded_parts() ) {
+                        cabin_passengers[veh->part( seat ).passenger_id.get_value()] = result.vehicles.size();
+                    }
+                }
+                if( elevated ) {
+                    view.grade = fp3d_vehicle::fit_body_grade( supports );
+                    for( auto &light : powered_fixtures ) {
+                        if( light.realtime_offset ) {
+                            project_cabin_point( view, light.position, *light.realtime_offset, light.elevation );
+                        }
+                    }
+                }
                 // CDDA's energized distribution network includes vehicles
                 // connected through power cables. No charge = no glowing
                 // fixture, even if a switch was left in its ON position.
@@ -2424,7 +2722,7 @@ static scene_snapshot capture_impl( avatar &you, const map &here, int above, int
     };
     std::vector<unsigned char> air_has_creature( skip_uniform_air ?
             ( result.max_z - result.min_z + 1 ) * grid_size * grid_size : 0 );
-    std::unordered_map<tripoint_bub_ms, const Creature *> creatures;
+    creatures_by_tile creatures;
     if( fresh && g ) {
         // Native lookup scans NPCs. Do it at occupied positions, not 100k cells.
         const auto &tracker = get_creature_tracker();
@@ -2432,11 +2730,21 @@ static scene_snapshot capture_impl( avatar &you, const map &here, int above, int
             const auto p = critter.pos_bub( here );
             if( critter.is_avatar() || p.z() < result.min_z || p.z() > result.max_z ||
                 p.x() <= first_x || p.x() >= first_x + side - 1 ||
-                p.y() <= first_y || p.y() >= first_y + side - 1 || !here.inbounds( p ) ||
-                !( perception[index( p )] & visible_bit ) ) {
+                p.y() <= first_y || p.y() >= first_y + side - 1 || !here.inbounds( p ) ) {
                 continue;
             }
-            if( tracker.creature_at( p, true ) == &critter ) {
+            if( !( perception[index( p )] & visible_bit ) ) {
+                // Around a corner the actor can be visible before the cell
+                // center. Do not expose unrelated items or terrain in that cell.
+                if( realtime && !blind && p.z() == player.z() && you.sees( here, critter ) ) {
+                    sprite image = describe_creature( critter, you, here, true );
+                    if( !image.id.empty() ) {
+                        result.sprites.push_back( std::move( image ) );
+                    }
+                }
+                continue;
+            }
+            if( realtime || tracker.creature_at( p, true ) == &critter ) {
                 creatures.emplace( p, &critter );
                 if( skip_uniform_air ) {
                     air_has_creature[block_index( p.x() / SEEX, p.y() / SEEY, p.z() )] = 1;
@@ -2595,9 +2903,7 @@ static scene_snapshot capture_impl( avatar &you, const map &here, int above, int
                     const ter_id terrain = camera_submap ? camera_submap->get_ter( local ) : here.ter( p );
                     const ter_t &definition = terrain.obj();
                     if( native_visible ) {
-                        const auto creature = creatures.find( p );
-                        capture_sprites( result, you, here, p,
-                                         creature == creatures.end() ? nullptr : creature->second, cut_overhead );
+                        capture_sprites( result, you, here, p, creatures, cut_overhead, realtime, furniture_model );
                         if( p.z() == player.z() && square_dist( p, player ) <= 1 &&
                             ( !cut_overhead || native_tile_visible( you, here, p ) ) ) {
                             const fp3d_targeting::target target{ you.pos_abs(), here.get_abs( p ),
@@ -2607,6 +2913,11 @@ static scene_snapshot capture_impl( avatar &you, const map &here, int above, int
                                 return choice.visible && choice.enabled && ( choice.action != ACTION_NULL || choice.command );
                             } ) ) { result.interactable.push_back( target.position ); }
                         }
+                    }
+                    // An upper-storey window can face only open air. Check for
+                    // exterior sky before discarding cells with no floor.
+                    if( z == player.z() && !result.sky.visible && player.z() >= 0 && here.is_outside( p ) ) {
+                        result.sky.visible = true;
                     }
                     // Native is_open_air() is exactly this terrain flag. Test
                     // it before allocating cell strings for empty storeys.
@@ -2713,14 +3024,12 @@ static scene_snapshot capture_impl( avatar &you, const map &here, int above, int
                             return a.is_dangerous() != b.is_dangerous() ? !a.is_dangerous() : a.priority < b.priority;
                         } );
                     }
-                    if( z == player.z() && !result.sky.visible && player.z() >= 0 && here.is_outside( p ) ) {
-                        result.sky = fp3d_sky::sample( calendar::turn, true );
-                    }
                     if( result.weather.particles != fp3d_weather::precipitation::none && floor &&
                         base.kind == terrain_kind::floor && dx * dx + dy * dy <= 144 && here.is_outside( p ) ) {
                         result.weather.columns.push_back( absolute );
                     }
                     ++result.visible;
+                    cell *replacement = nullptr;
                     if( reuse_cells ) {
                         const size_t prefix = previous_cell;
                         // Both captures visit each storey in row order. Match
@@ -2753,7 +3062,11 @@ static scene_snapshot capture_impl( avatar &you, const map &here, int above, int
                             ++previous_cell;
                             continue;
                         }
-                        if( retaining ) {
+                        // A local edit need not relocate every unchanged cell.
+                        // Insertions and removals still use the ordered merge.
+                        if( retaining && prefix == previous_cell && old && old->position == absolute ) {
+                            replacement = old;
+                        } else if( retaining ) {
                             // Keep matching the overlapping suffix after the
                             // first change, moving owned cells into row order.
                             result.cells.reserve( previous->cells.size() );
@@ -2785,14 +3098,18 @@ static scene_snapshot capture_impl( avatar &you, const map &here, int above, int
                     tile.ground_fields = std::move( ground_fields );
                     tile.furniture = *projected_furniture;
                     tile.appliance = *appliance;
-                    result.cells.push_back( std::move( tile ) );
+                    if( replacement ) {
+                        *replacement = std::move( tile );
+                    } else {
+                        result.cells.push_back( std::move( tile ) );
+                    }
                     continue;
                 }
                 if( visible && p.z() == player.z() && !result.sky.visible && player.z() >= 0 && !blind &&
                     here.is_outside( p ) ) {
                     // Seen outdoors through a window/door also needs a sky
                     // backdrop. Known room ceilings/walls still occlude it.
-                    result.sky = fp3d_sky::sample( calendar::turn, true );
+                    result.sky.visible = true;
                 }
                 // Adjacent air is only used by unseen upper facade fallbacks.
                 // Visible/current/lower cells need none of these neighbour reads.
@@ -2935,9 +3252,7 @@ static scene_snapshot capture_impl( avatar &you, const map &here, int above, int
                     tile.terrain = here.ter( p ).id().str();
                     tile.known = knowledge::visible;
                     if( native_visible ) {
-                        const auto creature = creatures.find( p );
-                        capture_sprites( result, you, here, p,
-                                         creature == creatures.end() ? nullptr : creature->second, cut_overhead );
+                        capture_sprites( result, you, here, p, creatures, cut_overhead, realtime, furniture_model );
                         if( !tile.exterior_only && p.z() == player.z() && square_dist( p, player ) <= 1 &&
                             ( !cut_overhead || native_tile_visible( you, here, p ) ) ) {
                             const fp3d_targeting::target target{ you.pos_abs(), tile.position, fp3d_targeting::kind::terrain, tile.terrain };
@@ -3161,7 +3476,11 @@ static scene_snapshot capture_impl( avatar &you, const map &here, int above, int
         }
     }
     if( reuse_cells ) {
-        if( retaining && previous_cell == previous->cells.size() ) {
+        if( retaining && changed_cells.empty() && previous_cell == previous->cells.size() ) {
+            // The retained-cell scan proves identical ordered positions and
+            // stable physical inputs (water, roof/cutaway, terrain, etc.).
+            // The separate overhead visibility pass may still change known.
+            result.terrain_layout_generation = previous->terrain_layout_generation;
             result.cells = std::move( previous->cells );
             result.geometry_generation = previous->geometry_generation;
             // Keep the previous overhead mask in place until the fresh LOS
@@ -3292,10 +3611,60 @@ static scene_snapshot capture_impl( avatar &you, const map &here, int above, int
         // body and clothing overlays the 2D renderer uses, on the avatar's real
         // tile and storey. It is never a creature target and the first-person
         // drawer ignores it, so the avatar is never drawn twice.
-        result.sprites.push_back( describe_creature( you, you, here ) );
+        result.sprites.push_back( describe_creature( you, you, here, realtime ) );
+#if defined(_WIN32)
+        if( realtime ) {
+            for( const auto &remote : fp3d_multiplayer::admission_server::visible_guests() ) {
+                const avatar &guest = *remote.first;
+                const auto p = guest.pos_bub( here );
+                if( p.z() != avatar_cell.z() || !here.inbounds( p ) || !you.sees( here, guest ) ) {
+                    continue;
+                }
+                // Only the camera owner gets is_avatar. Remote characters keep
+                // the local tileset body and overlays even when VRM is enabled.
+                auto image = describe_creature( guest, you, here, true );
+                image.height = fp3d_multiplayer::player_sprite_height(
+                                   fp3d_multiplayer::peer_pose::posture( guest, here ) );
+                image.display_scale = 1.f;
+                result.sprites.push_back( std::move( image ) );
+            }
+        }
+#endif
     }
-    if( fresh && fp3d_horizons::selected_mode() == fp3d_horizons::mode::legacy ) {
-        capture_landscape( result );
+    if( !cabin_passengers.empty() ) {
+        for( auto &image : result.sprites ) {
+            if( image.kind != sprite_kind::character || !image.realtime_offset ) {
+                continue;
+            }
+            const auto seat = cabin_passengers.find( image.walk_actor );
+            if( seat == cabin_passengers.end() ) {
+                continue;
+            }
+            const auto &car = result.vehicles[seat->second];
+            image.passenger_vehicle_id = car.realtime_entity_id;
+            if( !car.grade.tilted() && car.grade.lift == 0.f ) {
+                continue;
+            }
+            image.elevation = 0.f;
+            project_cabin_point( car, image.position, *image.realtime_offset, image.elevation );
+            if( image.is_avatar && result.rider ) {
+                result.player_offset = *image.realtime_offset;
+                result.rider->world_x = result.origin.x() + static_cast<double>( result.player_offset[0] );
+                result.rider->world_y = result.origin.y() + static_cast<double>( result.player_offset[1] );
+                result.rider->eye += image.elevation;
+                result.rider->deck_elevation = image.elevation;
+                for( auto &light : result.lights ) {
+                    if( light.position == result.origin && light.realtime_offset &&
+                        light.source.compare( 0, 7, "native:" ) == 0 ) {
+                        light.realtime_offset = result.player_offset;
+                        light.elevation += image.elevation;
+                    }
+                }
+            }
+        }
+    }
+    if( ( fresh || camera_geometry ) && fp3d_horizons::selected_mode() == fp3d_horizons::mode::legacy ) {
+        capture_landscape( result, previous );
     }
     const auto finished = std::chrono::steady_clock::now();
     result.capture_ms = std::chrono::duration<double, std::milli>( finished - started ).count();
@@ -3375,6 +3744,17 @@ static scene_snapshot capture_impl( avatar &you, const map &here, int above, int
     }
     return result;
 }
+
+bool ensure_legacy_landscape( scene_snapshot &scene )
+{
+    // Even an empty overmap leaves a source grid. Don't rescan it every frame.
+    if( !scene.camera_geometry || !scene.landscape_sources.empty() || !scene.landscape.empty() ) {
+        return false;
+    }
+    capture_landscape( scene, nullptr );
+    return !scene.landscape.empty();
+}
+
 scene_snapshot capture( avatar &you, const map &here, int above, int below, bool cut_overhead )
 {
     return capture_impl( you, here, above, below, cut_overhead, false );
@@ -3396,9 +3776,13 @@ void apply_overhead_occlusion( scene_snapshot &scene, const avatar &you, const m
     static const bool legacy_overhead_los = std::getenv( "CDDA_FP3D_QA_LEGACY_OVERHEAD_LOS" );
     static const bool audit_overhead_los = std::getenv( "CDDA_FP3D_QA_AUDIT_OVERHEAD_LOS" );
     const bool local_los = !native_peek && !legacy_overhead_los;
-    const auto &transparency = here.access_cache( player.z() ).transparency_cache;
+    const bool realtime = g && get_creature_tracker().continuous_projection();
+    const auto &cache = here.access_cache( player.z() );
+    const auto &transparency = realtime ? cache.vision_transparency_cache : cache.transparency_cache;
+    const auto &vision = here.get_visibility_variables_cache();
     const point_abs_ms map_origin = here.get_abs( tripoint_bub_ms::zero ).xy();
     const auto from = player.xy();
+    const auto &eye = you.realtime_tile_position();
     unsigned audit_checked = 0;
     unsigned audit_mismatch = 0;
     scene.unknown.clear();
@@ -3416,10 +3800,13 @@ void apply_overhead_occlusion( scene_snapshot &scene, const avatar &you, const m
                 // All storeys in a column share this same-storey camera ray.
                 // Render-only bulk queries should not evict the native
                 // character/creature visibility cache on every player step.
-                clear = planar_visibility::clear_interior( from, p.xy(), 0, [&]( int x, int y ) {
+                const auto transparent = [&]( int x, int y ) {
                     return transparency[x][y] > LIGHT_TRANSPARENCY_SOLID;
-                } );
-                if( audit_overhead_los ) {
+                };
+                clear = realtime ? planar_visibility::clear_between( from.x() + eye[0], from.y() + eye[1],
+                        p.x() + 0.5, p.y() + 0.5, transparent ) :
+                        planar_visibility::clear_interior( from, p.xy(), 0, transparent );
+                if( audit_overhead_los && !realtime ) {
                     ++audit_checked;
                     audit_mismatch += ( clear != here.sees( player, tripoint_bub_ms( p.xy(), player.z() ), -1 ) );
                 }
@@ -3429,11 +3816,18 @@ void apply_overhead_occlusion( scene_snapshot &scene, const avatar &you, const m
                                               here.sees( player, target, -1 ) );
             }
         }
-        const auto known = clear ? knowledge::visible : knowledge::remembered;
+        bool visible = clear;
+        if( visible && you.outside_realtime_view( p.x() - from.x() + 0.5 - eye[0],
+                       p.y() - from.y() + 0.5 - eye[1] ) ) {
+            visible = here.get_cache_ref( p.z() ).camera_cache[p.x()][p.y()] > LIGHT_TRANSPARENCY_SOLID + .1f ||
+                      ( vision.u_clairvoyance > 0 && rl_dist( p, player ) <= vision.u_clairvoyance ) ||
+                      ( vision.clairvoyance_field && here.get_field( p, *vision.clairvoyance_field ) );
+        }
+        const auto known = visible ? knowledge::visible : knowledge::remembered;
         // Obstruction can change without a terrain edit or camera movement.
         if( tile.known != known ) { scene.geometry_generation = 0; }
         tile.known = known;
-        if( clear ) {
+        if( visible ) {
             ++scene.visible;
         } else {
             ++scene.remembered;
@@ -3459,8 +3853,7 @@ scene_snapshot capture_camera_reusing( avatar &you, const map &here, scene_snaps
                                        std::optional<tripoint_abs_ms> pointer_room )
 {
     auto scene = capture_impl( you, here, above, below, cut_overhead, true, previous, reveal_visible_interiors && native_peek );
-    if( previous ) { scene.pointer_room = previous->pointer_room; }
-    update_pointer_room( scene, you, here, pointer_room );
+    select_pointer_room( scene, you, here, pointer_room, previous );
     if( cut_overhead ) { apply_overhead_occlusion( scene, you, here, native_peek ); }
     return scene;
 }

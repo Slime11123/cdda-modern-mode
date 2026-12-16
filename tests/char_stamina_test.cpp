@@ -4,6 +4,9 @@
 #include "calendar.h"
 #include "cata_catch.h"
 #include "character.h"
+#include "cata_scope_helpers.h"
+#include "creature_tracker.h"
+#include "game.h"
 #include "item.h"
 #include "options.h"
 #include "player_helpers.h"
@@ -416,6 +419,59 @@ TEST_CASE( "burning_stamina_when_overburdened_may_cause_pain", "[stamina][burn][
             }
         }
     }
+}
+
+TEST_CASE( "realtime_player_stamina_recovers_at_four_times_classic_rate",
+           "[realtime_stamina_recovery]" )
+{
+    clear_avatar();
+    Character &player = get_player_character();
+    auto &tracker = get_creature_tracker();
+    const bool previous = tracker.continuous_projection();
+    on_out_of_scope restore( [&] { tracker.set_continuous_projection( previous ); } );
+    const int maximum = player.get_stamina_max();
+    const int initial = maximum / 3;
+    const auto recover = [&]( bool realtime ) {
+        tracker.set_continuous_projection( realtime );
+        player.set_stamina( initial );
+        player.update_stamina( 10 );
+        return player.get_stamina() - initial;
+    };
+    const int classic = recover( false );
+    REQUIRE( classic > 0 );
+    const int realtime = recover( true );
+    CHECK( realtime == Approx( 4.0 * classic ).margin( 3.0 ) );
+    CHECK( player.get_stamina_max() == maximum );
+    player.set_stamina( maximum - 1 );
+    player.update_stamina( 1 );
+    CHECK( player.get_stamina() == maximum );
+}
+
+TEST_CASE( "realtime_player_running_stamina_cost_is_reduced",
+           "[realtime_stamina_recovery][stamina][burn]" )
+{
+    clear_avatar();
+    Character &player = get_player_character();
+    auto &tracker = get_creature_tracker();
+    const bool previous = tracker.continuous_projection();
+    const move_mode_id previous_mode = player.current_movement_mode();
+    on_out_of_scope restore( [&] {
+        tracker.set_continuous_projection( previous );
+        player.set_movement_mode( previous_mode );
+    } );
+    const int full = player.get_stamina_max();
+    const auto burn = [&]( bool realtime, const move_mode_id &mode ) {
+        tracker.set_continuous_projection( realtime );
+        player.set_stamina( full );
+        player.set_movement_mode( mode );
+        player.burn_move_stamina( 500 );
+        return full - player.get_stamina();
+    };
+    const int classic_run = burn( false, move_mode_run );
+    const int classic_walk = burn( false, move_mode_walk );
+    REQUIRE( classic_run > classic_walk );
+    CHECK( burn( true, move_mode_run ) == Approx( 0.75 * classic_run ).margin( 1.0 ) );
+    CHECK( burn( true, move_mode_walk ) == classic_walk );
 }
 
 TEST_CASE( "stamina_regeneration_rate", "[stamina][update][regen]" )

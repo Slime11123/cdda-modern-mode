@@ -1,0 +1,131 @@
+{
+  "activity-sidearm.glb": {
+    "source": "Quaternius UAL 1 Standard",
+    "license": "CC0-1.0",
+    "sha256": "2147f54e04615ff9a748fb87c3ac8023075a8085894a2cf132a9c23d5b9ca9a3",
+    "clips": {
+      "Sidearm Idle": {
+        "sourceClip": "Pistol_Idle_Loop",
+        "loops": true,
+        "sourceRange": [
+          0.0,
+          1.6666666666666667
+        ],
+        "reversed": false,
+        "durationScale": 1.0,
+        "duration": 1.6666666666666667,
+        "sourceFile": "AnimationLibrary_Godot_Standard.glb"
+      }
+    }
+  },
+  "activity-long.glb": {
+    "source": "Mesh2Motion 342da14956893dab0d2a4687588c2ce09f423e01",
+    "license": "CC0-1.0",
+    "sha256": "aa33c2fcbe231ef00e266f2b89f19bf7500deeb3bbfb75183ac433ba368182ba",
+    "clips": {
+      "Long Idle": {
+        "sourceClip": "Rifle_Idle",
+        "loops": true,
+        "sourceRange": [
+          0.0,
+          1.9166666269302368
+        ],
+        "reversed": false,
+        "durationScale": 1.0,
+        "duration": 1.9166666269302368,
+        "sourceFile": "rifle-idle.glb"
+      },
+      "Long Fire": {
+        "sourceClip": "Rifle_Fire",
+        "loops": false,
+        "sourceRange": [
+          0.0,
+          1.2083333730697632
+        ],
+        "reversed": false,
+        "durationScale": 1.0,
+        "duration": 1.2083333730697632,
+        "sourceFile": "rifle-fire.glb"
+      },
+      "Long Reload": {
+        "sourceClip": "Rifle_Reload",
+        "loops": false,
+        "sourceRange": [
+          0.0,
+          2.7083332538604736
+        ],
+        "reversed": false,
+        "durationScale": 1.0,
+        "duration": 2.7083332538604736,
+        "sourceFile": "rifle-reload.glb"
+      },
+      "Long Aim": {
+        "sourceClip": "Rifle_Fire",
+        "loops": true,
+        "sourceRange": [
+          0.18,
+          0.23
+        ],
+        "reversed": false,
+        "durationScale": 20,
+        "duration": 1.0000000000000004,
+        "sourceFile": "rifle-fire.glb"
+      }
+    }
+  },
+  "activity-archery.glb": {
+    "source": "Quaternius UAL 2",
+    "license": "CC0-1.0",
+    "sha256": "c6b84a360699aa89bed57b042989c92fb03447d08d4d927a476dfb4d481c3d68",
+    "clips": {
+      "Bow Aim": {
+        "sourceClip": "Bow_Aim_Neutral",
+        "loops": true,
+        "sourceRange": [
+          0.0,
+          2.5
+        ],
+        "reversed": false,
+        "durationScale": 1.0,
+        "duration": 2.5,
+        "sourceFile": "ual2-api"
+      },
+      "Bow Release": {
+        "sourceClip": "Bow_Shoot",
+        "loops": false,
+        "sourceRange": [
+          0.0,
+          0.6666666666666666
+        ],
+        "reversed": false,
+        "durationScale": 1.0,
+        "duration": 0.6666666666666666,
+        "sourceFile": "ual2-api"
+      },
+      "Bow Ready": {
+        "sourceClip": "Bow_Notch",
+        "loops": false,
+        "sourceRange": [
+          0.0,
+          2.5
+        ],
+        "reversed": false,
+        "durationScale": 1.0,
+        "duration": 2.5,
+        "sourceFile": "ual2-api"
+      },
+      "Bow Low": {
+        "sourceClip": "Bow_Aim_Down",
+        "loops": true,
+        "sourceRange": [
+          0.0,
+          1.3333333333333333
+        ],
+        "reversed": false,
+        "durationScale": 1.0,
+        "duration": 1.3333333333333333,
+        "sourceFile": "ual2-api"
+      }
+    }
+  }
+}

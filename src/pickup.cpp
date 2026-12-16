@@ -15,6 +15,8 @@
 #include "auto_pickup.h"
 #include "character.h"
 #include "contents_change_handler.h"
+#include "creature_tracker.h"
+#include "realtime_item_work.h"
 #include "debug.h"
 #include "enums.h"
 #include "flexbuffer_json.h"
@@ -183,6 +185,7 @@ static bool pick_one_up( item_location &loc, int quantity, bool &got_water, bool
                          Pickup::pick_info &info, std::optional<Pickup::pickup_source> *first_success )
 {
     Character &player_character = get_player_character();
+    const bool realtime = get_creature_tracker().continuous_projection();
     bool picked_up = false;
     bool crushed = false;
     Pickup::pick_info pre_info( info );
@@ -204,6 +207,10 @@ static bool pick_one_up( item_location &loc, int quantity, bool &got_water, bool
     }
 
     if( !newit.is_owned_by( player_character, true ) ) {
+        if( realtime ) {
+            add_msg( m_info, _( "You can't pick up an item that belongs to someone else." ) );
+            return true;
+        }
         // Has the player given input on if stealing is ok?
         if( player_character.get_value( "THIEF_MODE" ).str() == "THIEF_ASK" ) {
             Pickup::query_thief();
@@ -222,6 +229,9 @@ static bool pick_one_up( item_location &loc, int quantity, bool &got_water, bool
     // Handle charges, quantity == 0 means move all
     if( quantity != 0 && newit.count_by_charges() ) {
         if( newit.charges > quantity ) {
+            if( realtime ) {
+                newit.realtime_item_id = 0;
+            }
             newit.charges = quantity;
         }
     }
@@ -230,7 +240,7 @@ static bool pick_one_up( item_location &loc, int quantity, bool &got_water, bool
     if( newit.is_frozen_liquid() ) {
         if( newit.has_flag( json_flag_SHREDDED ) ) {
             option = STASH;
-        } else {
+        } else if( !realtime ) {
             crushed = player_character.crush_frozen_liquid( newloc );
             if( crushed ) {
                 option = STASH;
@@ -238,13 +248,15 @@ static bool pick_one_up( item_location &loc, int quantity, bool &got_water, bool
             } else {
                 got_frozen_liquid = true;
             }
+        } else {
+            got_frozen_liquid = true;
         }
     } else if( newit.made_of_from_type( phase_id::LIQUID ) ) {
         got_water = true;
     } else if( newit.made_of_from_type( phase_id::GAS ) ) {
         got_gas = true;
-    } else if( newit.is_bucket_nonempty() ) {
-        if( !autopickup ) {
+    } else if( realtime::would_spill_on_stow( newit ) ) {
+        if( !autopickup && !realtime ) {
             const std::string &explain = string_format( _( "Can't stash %s while it's not empty" ),
                                          newit.display_name() );
             option = handle_problematic_pickup( newit, explain );
@@ -326,13 +338,15 @@ static bool pick_one_up( item_location &loc, int quantity, bool &got_water, bool
         }
         info.set_src( loc );
         info.total_bulk_volume += loc->volume( false, false, quantity );
-        if( !is_bulk_load( pre_info, info ) ) {
-            // Cost to take an item from a container or map
-            player_character.mod_moves( -loc.obtain_cost( player_character, quantity ) );
-        } else {
-            // Pure cost to handling item excluding overhead.
-            player_character.mod_moves( -std::max( player_character.item_handling_cost( *loc, true, 0, quantity,
-                                                   true ), 1 ) );
+        if( !realtime ) {
+            if( !is_bulk_load( pre_info, info ) ) {
+                // Cost to take an item from a container or map.
+                player_character.mod_moves( -loc.obtain_cost( player_character, quantity ) );
+            } else {
+                // Pure cost to handling item excluding overhead.
+                player_character.mod_moves( -std::max( player_character.item_handling_cost( *loc, true, 0, quantity,
+                                                       true ), 1 ) );
+            }
         }
         contents_change_handler handler;
         handler.unseal_pocket_containing( loc );
@@ -342,6 +356,9 @@ static bool pick_one_up( item_location &loc, int quantity, bool &got_water, bool
         // due to merging.
         if( orig_it.charges > newit.charges ) {
             orig_it.charges -= newit.charges;
+            if( realtime ) {
+                loc.on_contents_changed();
+            }
         } else {
             loc.remove_item();
         }
@@ -373,8 +390,35 @@ bool Pickup::do_pickup( std::vector<item_location> &targets, std::vector<int> &q
     // merge dropping items with the same name.
     PickupMap mapPickup;
 
+    const bool realtime = get_creature_tracker().continuous_projection();
+    const map &here = get_map();
+    if( realtime && quantities.size() != targets.size() ) {
+        return false;
+    }
     bool problem = false;
-    while( !problem && player_character.get_moves() >= 0 && !targets.empty() ) {
+    while( !problem && !targets.empty() && ( realtime || player_character.get_moves() >= 0 ) ) {
+        if( realtime && targets.back() ) {
+            const auto &source = targets.back();
+            if( quantities.back() < 0 || quantities.back() > source->count() ) {
+                add_msg( m_info, _( "The item is no longer available." ) );
+                problem = true;
+                break;
+            }
+            // Underfoot autopickup remains possible without examining a tile.
+            const bool underfoot = autopickup && source.where() == item_location::type::map &&
+                                   source.pos_abs() == player_character.pos_abs();
+            const auto feet = player_character.pos_bub( here );
+            const bool reachable = underfoot ? here.accessible_items( feet ) &&
+                                   here.could_see_items( feet, player_character ) :
+                                   realtime_transfer_reachable( source, player_character );
+            if( !reachable ) {
+                add_msg( m_info, source->is_owned_by( player_character, true ) ?
+                         _( "The item is out of reach." ) :
+                         _( "You can't pick up an item that belongs to someone else." ) );
+                problem = true;
+                break;
+            }
+        }
         item_location target = std::move( targets.back() );
         int quantity = quantities.back();
         // Whether we pick the item up or not, we're done trying to do so,
@@ -383,6 +427,11 @@ bool Pickup::do_pickup( std::vector<item_location> &targets, std::vector<int> &q
         quantities.pop_back();
 
         if( !target ) {
+            if( realtime ) {
+                add_msg( m_info, _( "The item is no longer available." ) );
+                problem = true;
+                break;
+            }
             debugmsg( "lost target item of ACT_PICKUP" );
             continue;
         }
@@ -420,6 +469,13 @@ void Pickup::autopickup( const tripoint_bub_ms &p )
 {
     map &local = get_map();
 
+    Character &player = get_player_character();
+    if( get_creature_tracker().continuous_projection() &&
+        ( !local.inbounds( p ) || !local.accessible_items( p ) ||
+          ( player.pos_bub( local ) != p && !player.sees( local, p ) ) ||
+          !local.could_see_items( p, player ) ) ) {
+        return;
+    }
     if( local.i_at( p ).empty() && !get_option<bool>( "AUTO_PICKUP_ADJACENT" ) ) {
         return;
     }
@@ -430,7 +486,6 @@ void Pickup::autopickup( const tripoint_bub_ms &p )
     for( item_stack::iterator it = mapitems.begin(); it != mapitems.end(); ++it ) {
         here.push_back( it );
     }
-    Character &player = get_player_character();
     // Recursively pick up adjacent items if that option is on.
     if( get_option<bool>( "AUTO_PICKUP_ADJACENT" ) && player.pos_bub() == p ) {
         //Autopickup adjacent

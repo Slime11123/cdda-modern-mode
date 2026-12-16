@@ -6,6 +6,7 @@
 #include "calendar.h"
 #include "coords_fwd.h"
 #include "messages.h"
+#include "realtime_messages.h"
 
 class Creature;
 class JsonObject;
@@ -47,7 +48,7 @@ bool Messages::has_debug_filter( debugmode::debug_filter )
 }
 void Messages::add_msg( std::string m )
 {
-    if( !m.empty() ) {
+    if( !m.empty() && !realtime::scoped_player_messages::redirect( m ) ) {
         messages.emplace_back( to_string_time_of_day( calendar::turn ), std::move( m ) );
     }
 }

@@ -19,6 +19,7 @@
 #include "inventory_ui.h" // auto inventory blocking
 #include "item_components.h"
 #include "item_contents.h"
+#include "item_location.h"
 #include "item_stack.h"
 #include "itype.h"
 #include "map.h"
@@ -30,6 +31,7 @@
 #include "pocket_type.h"
 #include "point.h"
 #include "proficiency.h"
+#include "realtime_npc_work.h"
 #include "rng.h"
 #include "translations.h"
 #include "type_id.h"
@@ -809,14 +811,67 @@ int inventory::worst_item_value( npc *p ) const
     return worst;
 }
 
+static bool sufficient_painkiller( const itype_id &type, int pain )
+{
+    return ( pain <= 35 && ( type == itype_aspirin || type == itype_acetaminophen ||
+                             type == itype_ibuprofen ) ) ||
+           ( pain >= 50 && type == itype_oxycodone ) ||
+           type == itype_tramadol || type == itype_codeine;
+}
+
+static int painkiller_difference( const itype_id &type, int pain )
+{
+    if( type == itype_aspirin || type == itype_acetaminophen || type == itype_ibuprofen ) {
+        return std::abs( pain - 15 );
+    } else if( type == itype_codeine ) {
+        return std::abs( pain - 30 );
+    } else if( type == itype_oxycodone ) {
+        return std::abs( pain - 60 );
+    } else if( type == itype_heroin ) {
+        return std::abs( pain - 100 );
+    } else if( type == itype_tramadol ) {
+        return std::abs( pain - 40 ) / 2; // Bonus since it's long-acting
+    }
+    return 9999;
+}
+
+item_location realtime::npc_painkiller( npc &who )
+{
+    // Preserve the two native decisions (whether to act, then which item
+    // to use), but limit both to the same set of accessible doses.
+    const int pain = who.get_pain();
+    // Most hurt NPCs have no suitable item. Avoid constructing a full
+    // location chain for every possession on each unsuccessful check.
+    const auto qualifies = [pain]( const item &it ) {
+        return it.is_medication() && sufficient_painkiller( it.typeId(), pain );
+    };
+    if( !who.has_item_with( qualifies ) ) {
+        return {};
+    }
+    bool sufficient = false;
+    int difference = 9999;
+    item_location best;
+    for( const item_location &loc : who.all_items_loc() ) {
+        if( !loc || !loc->is_medication() ) {
+            continue;
+        }
+        const int diff = painkiller_difference( loc->typeId(), pain );
+        if( diff == 9999 || !npc_consumable( who, loc ) || !who.will_eat( *loc, false ).success() ) {
+            continue;
+        }
+        sufficient |= sufficient_painkiller( loc->typeId(), pain );
+        if( diff < difference ) {
+            difference = diff;
+            best = loc;
+        }
+    }
+    return sufficient ? best : item_location();
+}
+
 bool inventory::has_enough_painkiller( int pain ) const
 {
     for( const auto &elem : items ) {
-        const item &it = elem.front();
-        if( ( pain <= 35 && ( it.typeId() == itype_aspirin  || it.typeId() == itype_acetaminophen ||
-                              it.typeId() == itype_ibuprofen ) ) ||
-            ( pain >= 50 && it.typeId() == itype_oxycodone ) ||
-            it.typeId() == itype_tramadol || it.typeId() == itype_codeine ) {
+        if( sufficient_painkiller( elem.front().typeId(), pain ) ) {
             return true;
         }
     }
@@ -828,20 +883,7 @@ item *inventory::most_appropriate_painkiller( int pain )
     int difference = 9999;
     item *ret = &null_item_reference();
     for( auto &elem : items ) {
-        int diff = 9999;
-        itype_id type = elem.front().typeId();
-        if( type == itype_aspirin || type == itype_acetaminophen || type == itype_ibuprofen ) {
-            diff = std::abs( pain - 15 );
-        } else if( type == itype_codeine ) {
-            diff = std::abs( pain - 30 );
-        } else if( type == itype_oxycodone ) {
-            diff = std::abs( pain - 60 );
-        } else if( type == itype_heroin ) {
-            diff = std::abs( pain - 100 );
-        } else if( type == itype_tramadol ) {
-            diff = std::abs( pain - 40 ) / 2; // Bonus since it's long-acting
-        }
-
+        const int diff = painkiller_difference( elem.front().typeId(), pain );
         if( diff < difference ) {
             difference = diff;
             ret = &elem.front();

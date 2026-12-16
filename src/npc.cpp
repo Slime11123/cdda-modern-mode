@@ -1,4 +1,5 @@
 #include "npc.h"
+#include "npc_orders.h"
 
 #include <algorithm>
 #include <climits>
@@ -40,6 +41,9 @@
 #include "flat_set.h"
 #include "flexbuffer_json.h"
 #include "game.h"
+#if defined(TILES) && defined(ENABLE_FP3D_PEER_IMPACTS)
+#include "fp3d_peer_impacts.h"
+#endif
 #include "game_constants.h"
 #include "game_inventory.h"
 #include "gates.h"
@@ -67,11 +71,17 @@
 #include "overmapbuffer.h"
 #include "pathfinding.h"
 #include "player_activity.h"
+#include "realtime_collision.h"
+#include "realtime_mount.h"
+#include "realtime_npc_work.h"
+#include "realtime_session.h"
+#include "realtime_vehicle.h"
 #include "ret_val.h"
 #include "rng.h"
 #include "shop_cons_rate.h"
 #include "skill.h"
 #include "sounds.h"
+#include "npc_speech.h"
 #include "stomach.h"
 #include "string_formatter.h"
 #include "talker.h"
@@ -1179,6 +1189,47 @@ void npc::spawn_at_precise( const tripoint_abs_ms &p )
 
 void npc::place_on_map( map *here )
 {
+    if( get_creature_tracker().continuous_projection() && realtime_entity_id() ) {
+        if( !here->inbounds( pos_abs() ) || is_mounted() ) {
+            return;
+        }
+        if( in_vehicle ) {
+            // Two different seats can project onto the same cell. The
+            // passenger ID on the part owns the seat, not the grid lookup.
+            if( vehicle *car = realtime::passenger_vehicle( *here, *this ) ) {
+                auto &part = car->part( realtime::passenger_seat( *car, *this ) );
+                if( part.is_available() ) {
+                    return;
+                }
+                part.remove_flag( vp_flag::passenger_flag );
+                part.passenger_id = character_id();
+                car->invalidate_mass();
+            }
+            in_vehicle = false;
+            controlling_vehicle = false;
+        }
+        const auto tile = pos_bub( *here );
+        const realtime::native_collision_map terrain( *here );
+        const auto clear = [&]( const tripoint_bub_ms &candidate, double x, double y ) {
+            return terrain.can_place_actor( get_creature_tracker(), here->get_abs( candidate ), x, y, this );
+        };
+        const auto &offset = realtime_tile_position();
+        if( clear( tile, offset[0], offset[1] ) ) {
+            return;
+        }
+        // The world may have changed while this NPC was outside the bubble.
+        // Prefer the current cell, then use the native nearest-first order.
+        for( const auto &p : closest_points_first( tile, 0, SEEX + 1 ) ) {
+            if( here->inbounds( p ) && clear( p, 0.5, 0.5 ) ) {
+                if( p != tile ) {
+                    setpos( *here, p );
+                }
+                set_realtime_tile_position( 0.5, 0.5 );
+                return;
+            }
+        }
+        return;
+    }
     if( g->is_empty( here, pos_abs() ) || is_mounted() ) {
         return;
     }
@@ -1406,8 +1457,15 @@ void npc::do_npc_read( bool ebook )
         return;
     }
 
-    book = book.obtain( *npc_character );
-    if( can_read( *book, fail_reasons ) ) {
+    if( get_creature_tracker().continuous_projection() ) {
+        // Electronic books must stay inside their original storage pocket.
+        if( !read_activity_actor::valid_realtime_source( *this, book, ereader ) ) {
+            return;
+        }
+    } else {
+        book = book.obtain( *npc_character );
+    }
+    if( book && can_read( *book, fail_reasons ) ) {
         add_msg_if_player_sees( pos_bub(), _( "%s starts reading." ), disp_name() );
 
         // NPCs can't read to other NPCs yet
@@ -1611,9 +1669,10 @@ void npc::form_opinion( const Character &you )
                    npc_attitude_id( attitude ) );
 }
 
-npc_opinion npc::get_opinion_values( const Character &you ) const
+static npc_opinion evaluate_opinion( const npc &person, const Character &you,
+                                      const npc_opinion &previous )
 {
-    npc_opinion npc_values = op_of_u;
+    npc_opinion npc_values = previous;
 
     const item_location weapon = you.get_wielded_item();
     // FEAR
@@ -1635,7 +1694,7 @@ npc_opinion npc::get_opinion_values( const Character &you ) const
     npc_values.fear += ( you.str_max / 4 ) - 2;
 
     // is your health low
-    for( const std::pair<const bodypart_str_id, bodypart> &elem : get_player_character().get_body() ) {
+    for( const std::pair<const bodypart_str_id, bodypart> &elem : you.get_body() ) {
         const int hp_max = elem.second.get_hp_max();
         const int hp_cur = elem.second.get_hp_cur();
         if( hp_cur <= hp_max / 2 ) {
@@ -1644,7 +1703,7 @@ npc_opinion npc::get_opinion_values( const Character &you ) const
     }
 
     // is my health low
-    for( const std::pair<const bodypart_str_id, bodypart> &elem : get_body() ) {
+    for( const std::pair<const bodypart_str_id, bodypart> &elem : person.get_body() ) {
         const int hp_max = elem.second.get_hp_max();
         const int hp_cur = elem.second.get_hp_cur();
         if( hp_cur <= hp_max / 2 ) {
@@ -1673,7 +1732,7 @@ npc_opinion npc::get_opinion_values( const Character &you ) const
     }
 
     // TRUST
-    if( op_of_u.fear > 0 ) {
+    if( previous.fear > 0 ) {
         npc_values.trust -= 3;
     } else {
         npc_values.trust += 1;
@@ -1699,20 +1758,30 @@ npc_opinion npc::get_opinion_values( const Character &you ) const
         npc_values.trust -= 1;
     }
 
-    if( op_of_u.trust > 0 ) {
+    if( previous.trust > 0 ) {
         // Trust is worth a lot right now
         npc_values.trust /= 2;
     }
 
     // VALUE
     npc_values.value = 0;
-    for( const std::pair<const bodypart_str_id, bodypart> &elem : get_body() ) {
+    for( const std::pair<const bodypart_str_id, bodypart> &elem : person.get_body() ) {
         if( elem.second.get_hp_cur() < elem.second.get_hp_max() * 0.8f ) {
             npc_values.value++;
         }
     }
 
     return npc_values;
+}
+
+npc_opinion npc::get_opinion_values( const Character &you ) const
+{
+    return evaluate_opinion( *this, you, op_of_u );
+}
+
+npc_opinion npc_orders::first_impression( const npc &person, const avatar &you )
+{
+    return evaluate_opinion( person, you, npc_opinion{} );
 }
 
 void npc::mutiny()
@@ -1918,15 +1987,13 @@ void npc::say( const std::string &line, const sounds::sound_t spriority ) const
 
     // Sound happens even if we can't hear it
     if( spriority == sounds::sound_t::order || spriority == sounds::sound_t::alert ) {
-        sounds::sound( pos_bub(), get_shout_volume(), spriority, sound, false, "speech",
-                       male ? "NPC_m" : "NPC_f" );
+        npc_speech::emit( *this, get_shout_volume(), spriority, formatted_line, sound,
+                          male ? "NPC_m" : "NPC_f" );
     } else {
         // Always shouting when in danger or short time since being in danger
-        sounds::sound( pos_bub(), danger_assessment() > NPC_DANGER_VERY_LOW ?
-                       get_shout_volume() : indoor_voice(),
-                       sounds::sound_t::speech,
-                       sound, false, "speech",
-                       male ? "NPC_m_loud" : "NPC_f_loud" );
+        npc_speech::emit( *this, danger_assessment() > NPC_DANGER_VERY_LOW ?
+                          get_shout_volume() : indoor_voice(), sounds::sound_t::speech,
+                          formatted_line, sound, male ? "NPC_m_loud" : "NPC_f_loud" );
     }
 }
 
@@ -2393,6 +2460,9 @@ item &npc::get_healing_item( healing_options try_to_fix, bool first_best )
 
 bool npc::has_painkiller()
 {
+    if( get_creature_tracker().continuous_projection() ) {
+        return static_cast<bool>( realtime::npc_painkiller( *this ) );
+    }
     return inv->has_enough_painkiller( get_pain() );
 }
 
@@ -2651,6 +2721,10 @@ void npc::npc_dismount()
         !mounted_creature->type->mech_weapon.is_empty() ) {
         get_wielded_item().remove_item();
     }
+    if( get_creature_tracker().continuous_projection() && mounted_creature->mounted_player == this ) {
+        mounted_creature->mounted_player = nullptr;
+        mounted_creature->mounted_player_id = character_id();
+    }
     mounted_creature->remove_effect( effect_ridden );
     mounted_creature->add_effect( effect_controlled, 5_turns );
     mounted_creature = nullptr;
@@ -2698,13 +2772,20 @@ bool npc::emergency( float danger ) const
 //Active npcs are the npcs near the player that are actively simulated.
 bool npc::is_active() const
 {
+    if( get_creature_tracker().continuous_projection() ) {
+        return !is_dead() && g->shared_from( *this ) != nullptr;
+    }
     return get_creature_tracker().creature_at<npc>( pos_bub() ) == this;
 }
 
 int npc::follow_distance() const
 {
-    Character &player_character = get_player_character();
     map &here = get_map();
+    const avatar *leader = npc_orders::leader( *this );
+    if( !leader || !here.inbounds( leader->pos_abs() ) ) {
+        return 2;
+    }
+    const Character &player_character = *leader;
     // HACK: If the player is standing on stairs, follow closely
     // This makes the stair hack less painful to use
     if( is_walking_with() &&
@@ -2819,6 +2900,11 @@ int npc::print_info( const catacurses::window &w, int line, int vLines, int colu
 }
 
 std::string npc::opinion_text() const
+{
+    return npc_orders::opinion_text( op_of_u );
+}
+
+std::string npc_orders::opinion_text( const npc_opinion &op_of_u )
 {
     std::string ret;
     std::string desc;
@@ -2993,7 +3079,7 @@ void npc::die( map *here, Creature *nkiller )
     // Need to unboard from vehicle before dying, otherwise
     // the vehicle code cannot find us
     if( in_vehicle ) {
-        here->unboard_vehicle( pos_bub( *here ), true );
+        here->unboard_passenger( *this, pos_bub( *here ), true );
     }
     if( is_mounted() ) {
         monster *critter = mounted_creature.get();
@@ -3014,6 +3100,9 @@ void npc::die( map *here, Creature *nkiller )
             my_fac = nullptr;
         }
     }
+#if defined(TILES) && defined(ENABLE_FP3D_PEER_IMPACTS)
+    fp3d_multiplayer::record_creature_impact( *this, 0, true );
+#endif
     dead = true;
     Character::die( here, nkiller );
 
@@ -3228,6 +3317,10 @@ void npc::add_new_mission( class mission *miss )
 
 void npc::on_unload()
 {
+    if( get_creature_tracker().continuous_projection() && is_travelling() ) {
+        // Local path coordinates belong to the window we are leaving.
+        path.clear();
+    }
 }
 
 // A throtled version of player::update_body since npc's don't need to-the-turn updates.
@@ -3237,6 +3330,52 @@ void npc::npc_update_body()
         update_body( last_updated, calendar::turn );
         last_updated = calendar::turn;
     }
+}
+
+void npc::resume_realtime_actions( std::chrono::milliseconds now )
+{
+    using namespace std::chrono_literals;
+    if( realtime_next_status <= 0ms || realtime_next_status - now > 1s ) {
+        realtime_next_status = now + 1s;
+        realtime_next_decision = now;
+        realtime_scheduled_work = activity_id::NULL_ID();
+        return;
+    }
+    if( realtime_next_decision < now ||
+        realtime_next_decision - now > std::chrono::milliseconds( INT_MAX ) ) {
+        realtime_next_decision = now;
+    }
+    if( realtime_next_decision == now || !has_player_activity() ||
+        realtime_scheduled_work != activity.id() ) {
+        realtime_scheduled_work = activity_id::NULL_ID();
+    }
+    if( realtime_next_status > now ) {
+        return;
+    }
+    const auto overdue = now - realtime_next_status;
+    realtime_next_status = now + 1s - overdue % 1s;
+    if( is_dead_state() || has_effect( effect_npc_suspend ) ) {
+        return;
+    }
+    // Keep the original fractional phase. As in on_load, collapse long absences
+    // into a duration adjustment and let normal processing handle expiration.
+    const auto skipped = time_duration::from_turns( static_cast<int>(
+                             std::min<std::int64_t>( overdue.count() / 1000, to_turns<int>( 2_days ) - 1 ) ) );
+    if( skipped > 0_turns ) {
+        static const json_character_flag freeze( "FREEZE_EFFECTS" );
+        const bool frozen = has_flag( freeze );
+        for( auto &group : *effects ) {
+            for( auto &entry : group.second ) {
+                effect &e = entry.second;
+                if( !e.is_permanent() && ( !frozen || e.has_flag( freeze ) ) && e.get_duration() > 0_turns ) {
+                    e.set_duration( std::max( 0_turns, e.get_duration() - skipped ) );
+                }
+            }
+        }
+    }
+    const int previous_moves = get_moves();
+    process_effects();
+    set_moves( previous_moves );
 }
 
 void npc::on_load( map *here )
@@ -3268,25 +3407,34 @@ void npc::on_load( map *here )
     // Cap at some reasonable number, say 2 days
     const time_duration dt = std::min( calendar::turn - last_updated, 2_days );
     // TODO: Sleeping, healing etc.
-    last_updated = calendar::turn;
     time_point cur = calendar::turn - dt;
     add_msg_debug( debugmode::DF_NPC, "on_load() by %s, %d turns", get_name(), to_turns<int>( dt ) );
-    // First update with 30 minute granularity, then 5 minutes, then turns
-    for( ; cur < calendar::turn - 30_minutes; cur += 30_minutes + 1_turns ) {
-        update_body( cur, cur + 30_minutes );
-        advance_effects( 30_minutes );
-        advance_focus( 30 );
-    }
-    for( ; cur < calendar::turn - 5_minutes; cur += 5_minutes + 1_turns ) {
-        update_body( cur, cur + 5_minutes );
-        advance_effects( 5_minutes );
-        advance_focus( 5 );
-    }
-    for( ; cur < calendar::turn; cur += 1_turns ) {
-        update_body( cur, cur + 1_turns );
-        process_effects();
-        if( ( cur - calendar::turn_zero ) % 1_minutes == 0_turns ) {
-            update_mental_focus();
+    const bool realtime = get_creature_tracker().continuous_projection();
+    if( realtime ) {
+        // Needs follow the calendar. The simulation restores status and decision
+        // deadlines separately when this NPC enters an active window.
+        if( dt > 0_turns ) {
+            update_body( cur, calendar::turn, 0 );
+        }
+    } else {
+        last_updated = calendar::turn;
+        // First update with 30 minute granularity, then 5 minutes, then turns
+        for( ; cur < calendar::turn - 30_minutes; cur += 30_minutes + 1_turns ) {
+            update_body( cur, cur + 30_minutes );
+            advance_effects( 30_minutes );
+            advance_focus( 30 );
+        }
+        for( ; cur < calendar::turn - 5_minutes; cur += 5_minutes + 1_turns ) {
+            update_body( cur, cur + 5_minutes );
+            advance_effects( 5_minutes );
+            advance_focus( 5 );
+        }
+        for( ; cur < calendar::turn; cur += 1_turns ) {
+            update_body( cur, cur + 1_turns );
+            process_effects();
+            if( ( cur - calendar::turn_zero ) % 1_minutes == 0_turns ) {
+                update_mental_focus();
+            }
         }
     }
 
@@ -3295,7 +3443,7 @@ void npc::on_load( map *here )
         // Otherwise NPCs try to eat rotten food and fail
         process_items( here );
         // give NPCs that are doing activities a pile of moves
-        if( has_destination() || activity ) {
+        if( !realtime && ( has_destination() || activity ) ) {
             mod_moves( to_moves<int>( dt ) );
         }
     }
@@ -3311,7 +3459,10 @@ void npc::on_load( map *here )
     } else if( has_effect( effect_bouldering ) ) {
         remove_effect( effect_bouldering );
     }
-    if( here->veh_at( pos_abs() ).part_with_feature( VPFLAG_BOARDABLE, true ) && !in_vehicle ) {
+    // A previously simulated pedestrian can share a projection cell with a
+    // seat. Loading the area must not silently board them or take the seat.
+    if( !in_vehicle && ( !get_creature_tracker().continuous_projection() || !realtime_entity_id() ) &&
+        here->veh_at( pos_abs() ).part_with_feature( VPFLAG_BOARDABLE, true ) ) {
         here->board_vehicle( pos_bub( *here ), this );
     }
     if( has_effect( effect_riding ) && !mounted_creature ) {
@@ -3356,15 +3507,26 @@ bool npc::dispose_item( item_location &&obj, const std::string & )
 void npc::process_turn()
 {
     Character::process_turn();
+    process_npc_periods( calendar::once_every( 1_minutes ), calendar::once_every( 1_hours ) );
+}
 
+void npc::process_realtime_npc_second( const time_point &previous )
+{
+    Character::process_realtime_second( previous );
+    process_npc_periods( calendar::periods_crossed( previous, calendar::turn, 1_minutes ) > 0,
+                         calendar::periods_crossed( previous, calendar::turn, 1_hours ) );
+}
+
+void npc::process_npc_periods( bool minute, int hours )
+{
     // NPCs shouldn't be using stamina, but if they have, set it back to max
     // If the stamina is higher than the max (Languorous), set it back to max
-    if( calendar::once_every( 1_minutes ) && get_stamina() != get_stamina_max() ) {
+    if( minute && get_stamina() != get_stamina_max() ) {
         set_stamina( get_stamina_max() );
     }
 
-    if( is_player_ally() && calendar::once_every( 1_hours ) &&
-        get_hunger() < 200 && get_thirst() < 100 && op_of_u.trust < 5 ) {
+    for( int i = 0; i < hours && is_player_ally() &&
+         get_hunger() < 200 && get_thirst() < 100 && op_of_u.trust < 5; ++i ) {
         // Friends who are well fed will like you more
         // 24 checks per day, best case chance at trust 0 is 1 in 48 for +1 trust per 2 days
         float trust_chance = 5 - op_of_u.trust;
@@ -3491,6 +3653,10 @@ std::function<bool( const tripoint_bub_ms & )> npc::get_path_avoid() const
             return true;
         }
         map &here = get_map();
+        if( is_mounted() && get_creature_tracker().continuous_projection() &&
+            ( realtime::mount_blocked( *this, here, p ) || !here.passable_through( p ) ) ) {
+            return true;
+        }
         if( rules.has_flag( ally_rule::avoid_doors ) && here.open_door( *this, p, true, true ) ) {
             return true;
         }
@@ -3619,6 +3785,11 @@ std::pair<std::string, nc_color> npc::hp_description() const
 void npc::set_companion_mission( const tripoint_abs_omt &omt_pos, const std::string &role_id,
                                  const mission_id &miss_id )
 {
+    realtime_camp_prepaid_kcal.reset();
+    if( g && get_creature_tracker().continuous_projection() ) {
+        comp_mission.destination.reset();
+        companion_mission_travel_time = 0_turns;
+    }
     comp_mission.position = omt_pos;
     comp_mission.miss_id = miss_id;
     comp_mission.role_id = role_id;
@@ -3627,14 +3798,16 @@ void npc::set_companion_mission( const tripoint_abs_omt &omt_pos, const std::str
 void npc::set_companion_mission( const tripoint_abs_omt &omt_pos, const std::string &role_id,
                                  const mission_id &miss_id, const tripoint_abs_omt &destination )
 {
-    comp_mission.position = omt_pos;
-    comp_mission.miss_id = miss_id;
-    comp_mission.role_id = role_id;
+    set_companion_mission( omt_pos, role_id, miss_id );
     comp_mission.destination = destination;
 }
 
 void npc::reset_companion_mission()
 {
+    realtime_camp_prepaid_kcal.reset();
+    if( g && get_creature_tracker().continuous_projection() ) {
+        companion_mission_travel_time = 0_turns;
+    }
     comp_mission.position = tripoint_abs_omt::invalid;
     reset_miss_id( comp_mission.miss_id );
     comp_mission.role_id.clear();
@@ -3650,6 +3823,12 @@ std::optional<tripoint_abs_omt> npc::get_mission_destination() const
     } else {
         return std::nullopt;
     }
+}
+
+bool npc::companion_return_due() const
+{
+    return companion_mission_time_ret < calendar::turn ||
+           ( companion_mission_time_ret == calendar::turn && get_creature_tracker().continuous_projection() );
 }
 
 bool npc::has_companion_mission() const

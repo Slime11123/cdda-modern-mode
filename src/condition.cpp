@@ -56,6 +56,7 @@
 #include "messages.h"
 #include "math_parser_diag_value.h"
 #include "mission.h"
+#include "mission_player.h"
 #include "mtype.h"
 #include "mutation.h"
 #include "npc.h"
@@ -710,7 +711,7 @@ conditional_t::func f_u_has_mission( const JsonObject &jo, std::string_view memb
 {
     str_or_var u_mission = get_str_or_var( jo.get_member( member ), member, true );
     return [u_mission]( const_dialogue const & d ) {
-        for( mission *miss_it : get_avatar().get_active_missions() ) {
+        for( mission *miss_it : scoped_mission_player::get().get_active_missions() ) {
             if( miss_it->mission_id() == mission_type_id( u_mission.evaluate( d ) ) ) {
                 return true;
             }
@@ -727,7 +728,7 @@ conditional_t::func f_u_monsters_in_direction( const JsonObject &jo,
         //This string_to_enum function is defined in widget.h. Should it be moved?
         const int card_dir = static_cast<int>( io::string_to_enum<cardinal_direction>( dir.evaluate(
                 d ) ) );
-        int monster_count = get_avatar().get_mon_visible().unique_mons[card_dir].size();
+        int monster_count = scoped_mission_player::get().get_mon_visible().unique_mons[card_dir].size();
         return monster_count > 0;
     };
 }
@@ -739,7 +740,7 @@ conditional_t::func f_u_safe_mode_trigger( const JsonObject &jo, std::string_vie
         //This string_to_enum function is defined in widget.h. Should it be moved?
         const int card_dir = static_cast<int>( io::string_to_enum<cardinal_direction>( dir.evaluate(
                 d ) ) );
-        return get_avatar().get_mon_visible().dangerous[card_dir];
+        return scoped_mission_player::get().get_mon_visible().dangerous[card_dir];
     };
 }
 
@@ -747,8 +748,8 @@ conditional_t::func f_u_profession( const JsonObject &jo, std::string_view membe
 {
     str_or_var u_profession = get_str_or_var( jo.get_member( member ), member, true );
     return [u_profession]( const_dialogue const & d ) {
-        const profession *prof = get_player_character().get_profession();
-        std::set<const profession *> hobbies = get_player_character().get_hobbies();
+        const profession *prof = scoped_mission_player::get().get_profession();
+        std::set<const profession *> hobbies = scoped_mission_player::get().get_hobbies();
         if( prof->get_profession_id() == profession_id( u_profession.evaluate( d ) ) ) {
             return true;
         } else if( profession_id( u_profession.evaluate( d ) )->is_hobby() ) {
@@ -1496,7 +1497,7 @@ conditional_t::func f_is_on_rails( bool is_npc )
 conditional_t::func f_is_avatar_passenger( bool is_npc )
 {
     return [is_npc]( const_dialogue const & d ) {
-        return d.const_actor( is_npc )->is_passenger( get_player_character() );
+        return d.const_actor( is_npc )->is_passenger( scoped_mission_player::get() );
     };
 }
 
@@ -1592,7 +1593,7 @@ conditional_t::func f_npc_following( bool is_npc )
 conditional_t::func f_npc_friend( bool is_npc )
 {
     return [is_npc]( const_dialogue const & d ) {
-        return d.const_actor( is_npc )->is_friendly( get_player_character() );
+        return d.const_actor( is_npc )->is_friendly( scoped_mission_player::get() );
     };
 }
 
@@ -1985,13 +1986,13 @@ conditional_t::func f_math( const JsonObject &jo, std::string_view member )
 conditional_t::func f_u_has_camp()
 {
     return []( const_dialogue const & ) {
-        for( const tripoint_abs_omt &camp_tripoint : get_player_character().camps ) {
+        for( const tripoint_abs_omt &camp_tripoint : scoped_mission_player::get().camps ) {
             std::optional<basecamp *> camp = overmap_buffer.find_camp( camp_tripoint.xy() );
             if( !camp ) {
                 continue;
             }
             basecamp *bcp = *camp;
-            if( bcp->get_owner() == get_player_character().get_faction()->id ) {
+            if( bcp->get_owner() == scoped_mission_player::get().get_faction()->id ) {
                 return true;
             }
         }
@@ -2037,7 +2038,7 @@ conditional_t::func f_u_know_recipe( const JsonObject &jo, std::string_view memb
     return [known_recipe_id]( const_dialogue const & d ) {
         const recipe &rep = recipe_id( known_recipe_id.evaluate( d ) ).obj();
         // should be a talker function but recipes aren't in Character:: yet
-        return get_player_character().knows_recipe( &rep );
+        return scoped_mission_player::get().knows_recipe( &rep );
     };
 }
 

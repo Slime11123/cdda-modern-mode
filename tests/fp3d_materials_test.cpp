@@ -6,21 +6,72 @@
 #include <chrono>
 #include <climits>
 #include <fstream>
+#include <thread>
 #include <utility>
 #include <vector>
 
 #include "cata_catch.h"
 #include "cata_scope_helpers.h"
 #include "cata_tiles.h"
+#include "fp3d_material_worker.h"
+#include "fp3d_model_profile.h"
+#include "fp3d_peer_scene.h"
 #include "fp3d_snapshot.h"
 #include "fp3d_geometry_curved.h"
 #include "fp3d_gpu_camera_math.h"
 #include "mapdata.h"
+#include "mtype.h"
 #include "options.h"
 #include "path_info.h"
 #include "rng.h"
 #include "sdltiles.h"
 #include "type_id.h"
+
+TEST_CASE( "fp3d_auxiliary_worker_owns_pixels_until_one_batch_is_consumed",
+           "[fp3d][materials][terrain_thread][nogame]" )
+{
+    using worker_type = fp3d_materials::auxiliary_worker;
+    worker_type worker;
+    const worker_type::batch input{ 41, { { 7, "t_wall", {} }, { 3, "t_metal_floor", {} } } };
+    std::vector<std::uint8_t> pixels( 2 * worker_type::tile_bytes, 255 );
+    for( size_t i = 0; i < pixels.size(); i += 4 ) {
+        pixels[i] = static_cast<std::uint8_t>( i / 4 );
+        pixels[i + 1] = i < worker_type::tile_bytes ? 0 : 128;
+    }
+    const auto original = pixels;
+    CHECK_FALSE( worker.submit( input, nullptr ) );
+    CHECK_FALSE( worker.submit( { 42, {} }, pixels.data() ) );
+    auto oversized = input;
+    oversized.tiles.push_back( input.tiles.front() );
+    CHECK_FALSE( worker.submit( oversized, pixels.data() ) );
+    for( int round = 0; round < 2; ++round ) {
+        pixels = original;
+        REQUIRE( worker.submit( input, pixels.data() ) );
+        std::fill( pixels.begin(), pixels.end(), 0 );
+        CHECK( worker.busy() );
+        CHECK_FALSE( worker.submit( input, pixels.data() ) );
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds( 3 );
+        auto ready = worker.take();
+        while( !ready && std::chrono::steady_clock::now() < deadline ) {
+            std::this_thread::sleep_for( std::chrono::milliseconds( 1 ) );
+            ready = worker.take();
+        }
+        REQUIRE( ready );
+        CHECK_FALSE( worker.busy() );
+        CHECK_FALSE( worker.take() );
+        CHECK( ready->revision == input.revision );
+        REQUIRE( ready->tiles.size() == input.tiles.size() );
+        for( size_t i = 0; i < input.tiles.size(); ++i ) {
+            const auto &tile = ready->tiles[i];
+            const auto expected = fp3d_material_aux::generate( input.tiles[i].key,
+                                  original.data() + i * worker_type::tile_bytes, 64, 64, 256 );
+            CHECK( tile.slot == input.tiles[i].slot );
+            CHECK( tile.key == input.tiles[i].key );
+            CHECK( tile.data.normal_rgba == expected.normal_rgba );
+            CHECK( tile.data.orm_rgba == expected.orm_rgba );
+        }
+    }
+}
 
 TEST_CASE( "fp3d_vehicle_paint_preserves_the_dominant_native_palette", "[fp3d][materials][vehicle]" )
 {
@@ -130,10 +181,12 @@ TEST_CASE( "fp3d_vehicle_roof_keeps_mixed_native_panel_colors", "[fp3d][material
         return std::abs( x ) < .51f && y > 1.10f && y < 1.12f &&
                z < -1.48f && vertex.color == body_color;
     } ) );
+    // The shared vehicle model hinges toward +X. Its handle starts on the
+    // rear edge (-X) and swings out to +X as the left door opens.
     const std::array<float, 4> handle_color{ .31f, .32f, .33f, 1.f };
     CHECK( std::any_of( mesh.vertices.begin(), mesh.vertices.end(), [&]( const auto &vertex ) {
         const auto [x, y, z] = vertex.position;
-        return x > .1f && x < .4f && y > .99f && y < 1.05f &&
+        return x > -.33f && x < -.13f && y > .99f && y < 1.05f &&
                z < -1.51f && vertex.color == handle_color;
     } ) );
     panel.open = true;
@@ -144,7 +197,7 @@ TEST_CASE( "fp3d_vehicle_roof_keeps_mixed_native_panel_colors", "[fp3d][material
     fp3d_vehicle::append_gpu_vehicle_geometry( scene, {}, {}, 640, 480, mesh, ranges );
     CHECK( std::any_of( mesh.vertices.begin(), mesh.vertices.end(), [&]( const auto &vertex ) {
         const auto [x, y, z] = vertex.position;
-        return x > -.40f && x < -.13f && y > .99f && y < 1.05f &&
+        return x > .30f && x < .42f && y > .99f && y < 1.05f &&
                z < -1.9f && vertex.color == handle_color;
     } ) );
     panel.open = false;
@@ -308,6 +361,53 @@ TEST_CASE( "fp3d_materials_resolve_sprite_variants_and_worn_layers", "[fp3d][mat
     CHECK_FALSE( fp3d_materials::resolve_overlay( set, true, "fp3d_missing_overlay", "" ) );
 }
 
+TEST_CASE( "fp3d_mod_creatures_resolve_active_tileset_without_registration",
+           "[fp3d][mod_creature_tiles]" )
+{
+    tileset set;
+    fp3d_snapshot::sprite image;
+    image.id = "mon_fp3d_custom_resource";
+    set.create_tile_type( "unknown", tile_type{} );
+    bool symbol = false;
+    CHECK_FALSE( fp3d_materials::resolve_sprite( set, image, SPRING, &symbol ) );
+    CHECK( symbol );
+    set.create_tile_type( "unknown_monster", tile_type{} );
+    CHECK_FALSE( fp3d_materials::resolve_sprite( set, image, SPRING, &symbol ) );
+    CHECK( symbol );
+    set.create_tile_type( image.id, tile_type{} );
+    set.create_tile_type( image.id + "_season_winter", tile_type{} );
+    CHECK( fp3d_materials::resolve_sprite( set, image, SPRING ) ==
+           set.find_tile_type( image.id ) );
+    CHECK( fp3d_materials::resolve_sprite( set, image, WINTER ) ==
+           set.find_tile_type( image.id + "_season_winter" ) );
+
+    image.id = "mon_zombie_soldier_lixa_police";
+    const mtype_id original( image.id );
+    REQUIRE( original.is_valid() );
+    REQUIRE( !original->species.empty() );
+    const std::string species = "unknown_monster_" + original->species.begin()->str();
+    set.create_tile_type( species, tile_type{} );
+    CHECK_FALSE( fp3d_materials::resolve_sprite( set, image, SPRING, &symbol ) );
+    CHECK( symbol );
+    const std::string glyph{ 'A', 'S', 'C', 'I', 'I', '_', original->sym.front(),
+                             static_cast<char>( -1 ), static_cast<char>( -1 ) };
+    set.create_tile_type( glyph, tile_type{} );
+    CHECK( fp3d_materials::resolve_sprite( set, image, SPRING, &symbol ) ==
+           set.find_tile_type( glyph ) );
+    CHECK( symbol );
+    set.create_tile_type( "mon_zombie_soldier", tile_type{} );
+    CHECK( fp3d_materials::resolve_sprite( set, image, SPRING, &symbol ) ==
+           set.find_tile_type( "mon_zombie_soldier" ) );
+    CHECK_FALSE( symbol );
+    set.create_tile_type( image.id, tile_type{} );
+    CHECK( fp3d_materials::resolve_sprite( set, image, SPRING ) ==
+           set.find_tile_type( image.id ) );
+
+    image.id = "fp3d_missing_held_item";
+    image.kind = fp3d_snapshot::sprite_kind::held_item;
+    CHECK_FALSE( fp3d_materials::resolve_sprite( set, image, SPRING ) );
+}
+
 TEST_CASE( "fp3d_materials_sprite_cache_keys_follow_appearance", "[fp3d][materials]" )
 {
     fp3d_snapshot::sprite image;
@@ -360,6 +460,10 @@ TEST_CASE( "fp3d_materials_atlas_preserves_renderer_without_native_gpu_interop",
     fp3d_snapshot::sprite absent_sprite;
     absent_sprite.id = "fp3d_unknown_monster";
     scene.sprites.push_back( absent_sprite );
+    fp3d_snapshot::sprite missing_zombie;
+    missing_zombie.id = "mon_zombie";
+    missing_zombie.mirrored = true;
+    scene.sprites.push_back( missing_zombie );
     fp3d_materials::prepare( scene );
     REQUIRE( fp3d_materials::ready() );
     CHECK( SDL_GetRenderTarget( renderer.get() ) == target.get() );
@@ -394,6 +498,18 @@ TEST_CASE( "fp3d_materials_atlas_preserves_renderer_without_native_gpu_interop",
     const auto sprite_uv = fp3d_materials::lookup_gpu( fp3d_materials::sprite_key( absent_sprite ) );
     REQUIRE( terrain_uv );
     REQUIRE( sprite_uv );
+    fp3d_materials::sprite_quad quad;
+    const auto *mask = fp3d_materials::sprite_alpha( missing_zombie, 0, &quad );
+    REQUIRE( mask );
+    CHECK( quad.symbol );
+    CHECK( std::any_of( mask->pixels.begin(), mask->pixels.end(), []( auto pixel ) {
+        return pixel != 0;
+    } ) );
+    CHECK_FALSE( mask->opaque( 0, 0 ) );
+    const auto *unknown_mask = fp3d_materials::sprite_alpha( absent_sprite, 0 );
+    REQUIRE( unknown_mask );
+    CHECK( mask->pixels != unknown_mask->pixels );
+    scene.sprites.pop_back();
     CHECK( fp3d_materials::gpu_rect_is_opaque( *terrain_uv ) );
     CHECK_FALSE( fp3d_materials::gpu_rect_is_opaque( *sprite_uv ) );
     CHECK_FALSE( fp3d_materials::gpu_rect_is_opaque( { 0.f, 0.f, .5f, .5f } ) );
@@ -435,6 +551,10 @@ TEST_CASE( "fp3d_materials_atlas_preserves_renderer_without_native_gpu_interop",
     fp3d_materials::cache_auxiliary_readback( full_revision, 1, pixels.data() );
     CHECK( fp3d_materials::auxiliary_tiles().empty() );
     const auto current_revision = fp3d_materials::revision();
+    const auto obsolete = fp3d_material_aux::generate( "t_metal_floor", pixels.data(), 64, 64, 256 );
+    fp3d_materials::publish_auxiliary( { full_revision, { { 1, unknown.terrain, obsolete } } } );
+    fp3d_materials::publish_auxiliary( { current_revision, { { 1, "t_metal_floor", obsolete } } } );
+    CHECK( fp3d_materials::auxiliary_tiles().empty() );
     fp3d_materials::cache_auxiliary_readback( current_revision, 1, pixels.data() );
     fp3d_materials::cache_auxiliary_readback( current_revision, 1, pixels.data() );
     REQUIRE( fp3d_materials::auxiliary_tiles().size() == 1 );
@@ -586,6 +706,326 @@ TEST_CASE( "fp3d_material_request_groups_preserve_distinct_recipes", "[fp3d][mat
     CHECK( fp3d_materials::lookup_gpu( "$plant:t_grass" ) );
 }
 
+// Requires the full gfx distribution. No display, GPU device or world is opened.
+TEST_CASE( "fp3d_native_scene_atlas_across_packs_and_seasons", "[.][fp3d][native_atlas]" )
+{
+    using namespace fp3d_materials;
+    SDL_Surface_Ptr surface( SDL_CreateSurface( 128, 128, SDL_PIXELFORMAT_RGBA32 ) );
+    REQUIRE( surface );
+    SDL_Renderer_Ptr renderer( SDL_CreateSoftwareRenderer( surface.get() ) );
+    REQUIRE( renderer );
+    tileset_cache cache;
+    GeometryRenderer_Ptr geometry = std::make_unique<DefaultGeometryRenderer>();
+    restore_on_out_of_scope restore_tiles( tilecontext );
+    restore_on_out_of_scope restore_names( TILESETS );
+    tilecontext = std::make_shared<cata_tiles>( renderer, geometry, cache );
+    on_out_of_scope cleanup( [] { release(); } );
+    const auto udp = PATH_INFO::user_gfx() / "MSX++UnDeadPeopleEdition";
+    if( std::filesystem::exists( ( udp / "tileset.txt" ).get_unrelative_path() ) ) {
+        TILESETS.insert_or_assign( "UNDEAD_PEOPLE_BASE", udp );
+    }
+    TILESETS.insert_or_assign( "UltimateCataclysm", PATH_INFO::gfxdir() / "UltimateCataclysm" );
+    TILESETS.insert_or_assign( "Alternative Ultica", PATH_INFO::gfxdir() / "Altica" );
+    TILESETS.insert_or_assign( "Chibi_Ultica", PATH_INFO::gfxdir() / "ChibiUltica" );
+    for( const std::string name : { "UNDEAD_PEOPLE_BASE", "UltimateCataclysm", "Alternative Ultica",
+                                   "Chibi_Ultica", "UNDEAD_PEOPLE_BASE" } ) {
+        CAPTURE( name );
+        if( !TILESETS.count( name ) ) { continue; }
+        const auto set = cache.load_tileset( name, renderer, false, false, false, true );
+        REQUIRE( set );
+        const auto before = revision();
+        set_tileset( set, renderer );
+        REQUIRE( revision() != before );
+        CHECK( atlas_slot_count() == 0 );
+        REQUIRE( fp3d_models::current() == fp3d_models::identify( name ) );
+        fp3d_snapshot::scene_snapshot scene;
+        for( int i = 0; i < static_cast<int>( furn_t::count() ); ++i ) {
+            const auto &id = furn_id( i ).id().str();
+            // Test-data fixtures, invisible map markers and gas emitters have no physical shell.
+            if( id.compare( 0, 5, "test_" ) == 0 || id == "f_mutcactus_test" ||
+                id == "f_fog" || id == "f_swamp_gas" ) { continue; }
+            const auto model = fp3d_furniture::describe( id );
+            if( id == "f_fake_bench_hands" || id == "f_fog_breather" ) {
+                CHECK_FALSE( model );
+                continue;
+            }
+            const float height = fp3d_snapshot::vegetation_height( id );
+            if( !model && !height && id != "f_lilypad" ) {
+                CAPTURE( id );
+                const bool placeholder = id.compare( 0, 9, "f_region_" ) == 0 ||
+                                         id == "f_null" || id == "f_absence" || id == "f_clear" ||
+                                         id == "f_no_item";
+                if( fp3d_models::family() ) { CHECK( placeholder ); }
+                continue;
+            }
+            auto &cell = scene.cells.emplace_back();
+            cell.terrain = "t_floor";
+            cell.furniture = model;
+            if( height > 0 || id == "f_lilypad" ) {
+                cell.vegetation = id;
+                cell.vegetation_height = height;
+                CHECK( ( !model || id.compare( 0, 12, "f_dirtmound_" ) == 0 ) );
+            }
+        }
+        for( int i = 0; i < static_cast<int>( ter_t::count() ); ++i ) {
+            const auto &id = ter_id( i ).id().str();
+            const float height = fp3d_snapshot::vegetation_height( id );
+            if( !height && !fp3d_furniture::world_prop( id ) ) { continue; }
+            auto &cell = scene.cells.emplace_back();
+            cell.terrain = id;
+            if( height > 0 ) {
+                cell.vegetation = id;
+                cell.vegetation_height = height;
+            }
+        }
+        REQUIRE( scene.cells.size() > 300 );
+        for( const auto when : { SPRING, SUMMER, AUTUMN, WINTER } ) {
+            CAPTURE( static_cast<int>( when ) );
+            scene.season = when;
+            prepare( scene );
+            REQUIRE( ready() );
+            REQUIRE( atlas_slot_count() < 1024 );
+            const auto open_box = fp3d_furniture::describe( "f_metal_crate_o" );
+            REQUIRE( open_box );
+            CHECK( open_box->shape == fp3d_furniture::kind::open_crate );
+            const auto &walls = fp3d_models::object_parts( open_box->shape, open_box->id );
+            for( const auto &piece : walls ) {
+                const bool lid = piece.bottom > .5f && piece.width > .5f && piece.depth > .5f;
+                CHECK_FALSE( lid );
+            }
+            // A loaded slot can still be the entire perspective drawing on
+            // every face. Check each actual part, including terrain props.
+            const auto check_parts = [&]( const std::string &id, fp3d_furniture::kind shape ) {
+                CAPTURE( id );
+                const auto &parts = fp3d_models::object_parts( shape, id );
+                const auto inside = []( const std::optional<uv_rect> &uv ) {
+                    return uv && uv->left >= 0 && uv->top >= 0 && uv->right < 1 && uv->bottom < 1 &&
+                           uv->left <= uv->right && uv->top <= uv->bottom &&
+                           int( uv->left * 32 ) == int( uv->right * 32 ) &&
+                           int( uv->top * 32 ) == int( uv->bottom * 32 );
+                };
+                const auto entire_sprite = []( const uv_rect &r ) {
+                    return ( r.right - r.left ) * 2048 == 59.f && ( r.bottom - r.top ) * 2048 == 59.f;
+                };
+                for( unsigned i = 0; i < parts.size(); ++i ) {
+                    CAPTURE( i );
+                    const auto f = lookup_furniture_gpu( id, i );
+                    const bool bounded = inside( f.top ) && inside( f.front ) && inside( f.side ) &&
+                                         ( !f.back || inside( f.back ) );
+                    REQUIRE( bounded );
+                    const bool wrapped = entire_sprite( *f.top ) && entire_sprite( *f.front ) &&
+                                         entire_sprite( *f.side );
+                    CHECK_FALSE( wrapped );
+                }
+            };
+            for( const auto &c : scene.cells ) {
+                if( c.furniture ) {
+                    check_parts( c.furniture->id, c.furniture->shape );
+                } else if( const auto *prop = fp3d_furniture::world_prop( c.terrain ) ) {
+                    check_parts( c.terrain, prop->shape );
+                }
+            }
+            if( fp3d_models::family() ) {
+                CHECK( lookup_horizons_gpu( "t_grass" ) );
+                CHECK_FALSE( lookup_gpu( "t_tree" ) );
+                CHECK_FALSE( lookup_gpu( "t_apiary" ) );
+                const auto lid = lookup_furniture_gpu( "f_chest", 9 ).top;
+                const auto latch = lookup_furniture_gpu( "f_chest", 3 ).front;
+                REQUIRE( lid );
+                REQUIRE( latch );
+                CHECK( lid->bottom < latch->top );
+                const auto locked = lookup_furniture_gpu( "f_safe_l", 2 );
+                const auto unlocked = lookup_furniture_gpu( "f_safe_c", 2 );
+                REQUIRE( locked.front );
+                REQUIRE( unlocked.front );
+                CHECK( locked.front->right - locked.front->left ==
+                       unlocked.front->right - unlocked.front->left );
+                CHECK( locked.front->bottom - locked.front->top ==
+                       unlocked.front->bottom - unlocked.front->top );
+                const auto green = lookup_furniture_gpu( "f_traffic_light", 2 ).front;
+                const auto amber = lookup_furniture_gpu( "f_traffic_light", 3 ).front;
+                const auto red = lookup_furniture_gpu( "f_traffic_light", 4 ).front;
+                REQUIRE( green );
+                REQUIRE( amber );
+                REQUIRE( red );
+                CHECK( red->bottom < amber->top );
+                CHECK( amber->bottom < green->top );
+            }
+            {
+                // The same bed sprite feeds up to three decks. Rails, posts
+                // and the two-level ladder must keep the frame material.
+                for( const char *id : { "f_bunkbed", "f_bunkbed_down", "f_triple_bunkbed" } ) {
+                    CAPTURE( id );
+                    const auto model = fp3d_furniture::describe( id );
+                    REQUIRE( model );
+                    REQUIRE( model->shape == fp3d_furniture::kind::bed );
+                    const auto &parts = fp3d_models::object_parts( model->shape, id );
+                    const bool triple = std::string_view( id ) == "f_triple_bunkbed";
+                    REQUIRE( parts.size() > ( triple ? 28u : 22u ) );
+                    CHECK( parts[17].width == fp3d_furniture::parts( model->shape )[1].width );
+                    CHECK( parts[17].bottom > parts[3].top );
+                    const auto frame = lookup_furniture_gpu( id, 0 ).top;
+                    REQUIRE( frame );
+                    for( unsigned i = 16; i < parts.size(); ++i ) {
+                        CAPTURE( i );
+                        const unsigned base = i < 20 ? i - 16 : triple && i >= 22 && i < 26 ? i - 22 : 0;
+                        const auto reference = lookup_furniture_gpu( id, base ).top;
+                        const auto actual = lookup_furniture_gpu( id, i ).top;
+                        REQUIRE( reference );
+                        REQUIRE( actual );
+                        CHECK( actual->top == reference->top );
+                        CHECK( actual->bottom == reference->bottom );
+                        CHECK( ( actual->top != frame->top ) == ( base != 0 ) );
+                    }
+                }
+            }
+            if( fp3d_models::family() ) {
+                for( const char *id : { "f_dresser", "f_counter", "f_filing_cabinet" } ) {
+                    CAPTURE( id );
+                    const bool dresser = std::string_view( id ) == "f_dresser";
+                    const unsigned end = std::string_view( id ) == "f_counter" ? 6 : 12;
+                    for( unsigned i = dresser ? 4 : 2; i < end; i += dresser ? 3 : 2 ) {
+                        CAPTURE( i );
+                        const auto slab = lookup_furniture_gpu( id, i ).front;
+                        const auto pull = lookup_furniture_gpu( id, i + 1 );
+                        REQUIRE( slab );
+                        REQUIRE( pull.front );
+                        REQUIRE( pull.side );
+                        CHECK( pull.front->top != slab->top );
+                        CHECK( pull.front->top == pull.side->top );
+                        if( dresser ) {
+                            // Both painted knobs lie outside the clean centre strip.
+                            const auto slot = lookup_gpu( "$furniture:f_dresser" );
+                            REQUIRE( slot );
+                            CHECK( slab->left > slot->left + ( slot->right - slot->left ) * .38f );
+                            CHECK( slab->right < slot->left + ( slot->right - slot->left ) * .62f );
+                        }
+                    }
+                }
+                const auto glass = lookup_furniture_gpu( "f_gas_oven_microwave_combo", 12 );
+                REQUIRE( glass.front );
+                REQUIRE( glass.side );
+                CHECK( glass.front->top > glass.side->bottom );
+                for( const char *id : { "f_console", "f_console_broken", "f_atm", "f_atm_off" } ) {
+                    CAPTURE( id );
+                    const auto screen = lookup_furniture_gpu( id, 3 );
+                    const auto housing = lookup_furniture_gpu( id, 2 );
+                    REQUIRE( screen.front );
+                    REQUIRE( screen.side );
+                    REQUIRE( housing.top );
+                    CHECK( screen.front->top > housing.top->bottom );
+                    CHECK( screen.front->top != screen.side->top );
+                }
+                for( const char *id : { "f_floor_mattress", "f_pinball_machine" } ) {
+                    CAPTURE( id );
+                    const auto main_top = lookup_furniture_gpu( id, 0 ).top;
+                    const auto detail = lookup_furniture_gpu( id, 1 ).top;
+                    REQUIRE( main_top );
+                    REQUIRE( detail );
+                    CHECK( detail->bottom - detail->top < main_top->bottom - main_top->top );
+                }
+                // In the 32px sink sprite the drain ends at row 17. Cabinet
+                // doors occupy rows 22-29. Both regions are opaque, so a simple
+                // alpha test cannot catch the bowl being pasted onto the doors.
+                for( const char *id : { "f_sink", "f_sink_gravity" } ) {
+                    CAPTURE( id );
+                    const auto slot = lookup_gpu( std::string( "$furniture:" ) + id );
+                    REQUIRE( slot );
+                    const auto body = lookup_furniture_gpu( id, 0 );
+                    REQUIRE( body.front );
+                    REQUIRE( body.top );
+                    REQUIRE( body.side );
+                    REQUIRE( body.back );
+                    const auto row = [&]( float v ) {
+                        return ( v - slot->top ) / ( slot->bottom - slot->top ) * 31.f;
+                    };
+                    CHECK( row( body.top->top ) >= 11.5f );
+                    CHECK( row( body.top->bottom ) < 18.f );
+                    CHECK( row( body.front->top ) >= 21.5f );
+                    CHECK( row( body.front->bottom ) < 30.f );
+                    CHECK( body.back->left == body.side->left );
+                    CHECK( body.side->right < body.front->right );
+                    const auto &parts = fp3d_models::object_parts( fp3d_furniture::kind::sink, id );
+                    REQUIRE( parts.size() >= 19 );
+                    CHECK( parts[17].round );
+                    CHECK( parts[17].width < .10f );
+                    const auto drain = lookup_furniture_gpu( id, 17 );
+                    REQUIRE( drain.top );
+                    CHECK( drain.top->left > body.top->right );
+                    for( unsigned i = 1; i <= 16; ++i ) {
+                        CAPTURE( i );
+                        const auto metal = lookup_furniture_gpu( id, i );
+                        REQUIRE( metal.top );
+                        REQUIRE( metal.side );
+                        REQUIRE( metal.front );
+                        CHECK( row( metal.top->bottom ) < 12.f );
+                        CHECK( metal.front->top == metal.top->top );
+                        CHECK( metal.side->left == metal.top->left );
+                        CHECK( parts[i].bottom >= parts[0].top );
+                    }
+                }
+            }
+            for( const auto &cell : scene.cells ) {
+                if( cell.furniture ) {
+                    const auto &id = cell.furniture->id;
+                    CAPTURE( id );
+                    if( fp3d_models::family() ) { CHECK( lookup_furniture_gpu( id, 0 ).side ); }
+                    if( id == "f_indoor_plant" || id == "f_indoor_plant_y" ||
+                        id == "f_planter_seedling" || id == "f_planter_mature" ||
+                        id == "f_planter_harvest" || id == "f_planter_unharvested_overgrown" ) {
+                        CHECK( lookup_horizons_gpu( "$plant:" + id ) );
+                    }
+                }
+                if( !cell.vegetation.empty() ) {
+                    CAPTURE( cell.vegetation );
+                    CHECK( lookup_horizons_gpu( "$plant:" + cell.vegetation ) );
+                }
+                if( fp3d_models::family() && fp3d_furniture::world_prop( cell.terrain ) ) {
+                    CAPTURE( cell.terrain );
+                    CHECK( lookup_furniture_gpu( cell.terrain, 0 ).side );
+                }
+            }
+            if( fp3d_models::family() ) {
+                for( const auto *id : { "f_oven", "f_washer", "f_dryer", "f_dishwasher",
+                                       "f_arcade_machine", "f_vending_c", "f_piano", "f_shower" } ) {
+                    CAPTURE( id );
+                    const unsigned panel = std::string_view( id ) == "f_shower" ? 0 : 1;
+                    const auto uv = lookup_furniture_gpu( id, panel );
+                    REQUIRE( uv.side );
+                    REQUIRE( uv.front );
+                    REQUIRE( uv.top );
+                    CHECK( ( uv.top->top != uv.side->top || uv.front->top != uv.side->top ) );
+                }
+            } else if( fp3d_models::undead() ) {
+                for( const char *id : { "f_chest", "f_foot_locker", "f_autoclave", "f_sample_freezer" } ) {
+                    CAPTURE( id );
+                    const auto f = lookup_furniture_gpu( id, 0 );
+                    REQUIRE( f.top );
+                    REQUIRE( f.front );
+                    REQUIRE( f.side );
+                    CHECK( f.top->bottom < f.front->top );
+                    CHECK( f.side->right - f.side->left < f.front->right - f.front->left );
+                }
+                const auto lamp = lookup_furniture_gpu( "f_traffic_light", 3 );
+                const auto pole = lookup_furniture_gpu( "f_traffic_light", 1 );
+                REQUIRE( lamp.front );
+                REQUIRE( pole.side );
+                CHECK( lamp.front->bottom < pole.side->top );
+                const auto books = lookup_furniture_gpu( "f_bookcase", 2 ).front;
+                REQUIRE( books );
+                for( unsigned i : { 0u, 1u, 3u, 4u, 5u } ) {
+                    CAPTURE( i );
+                    const auto edge = lookup_furniture_gpu( "f_bookcase", i );
+                    REQUIRE( edge.front );
+                    REQUIRE( edge.side );
+                    CHECK( edge.front->bottom < books->top );
+                    CHECK( edge.side->bottom < books->top );
+                }
+            }
+        }
+    }
+}
+
 TEST_CASE( "fp3d_material_requests_rebuild_profile", "[.][atlas_request_profile]" )
 {
     SDL_Surface_Ptr surface( CreateSurfaceWithFormat( 0, 128, 128, 32,
@@ -640,6 +1080,40 @@ TEST_CASE( "fp3d_material_requests_rebuild_profile", "[.][atlas_request_profile]
           << ", p95_ms=" << times[( times.size() * 95 - 1 ) / 100] );
 }
 
+
+TEST_CASE( "fp3d_static_monsters_keep_the_native_weighted_sprite", "[fp3d][monster_sprite_variant]" )
+{
+    const SDL_Renderer_Ptr renderer;
+    auto set = std::make_shared<tileset>();
+    tile_type zombie;
+    zombie.fg.add( { 900 }, 2 );
+    zombie.fg.add( { 901 }, 1 );
+    zombie.bg.add( { 910 }, 1 );
+    zombie.bg.add( { 911 }, 2 );
+    const tile_type &art = set->create_tile_type( "mon_zombie", std::move( zombie ) );
+    fp3d_materials::set_tileset( set, renderer );
+    on_out_of_scope cleanup( []() {
+        fp3d_materials::release();
+    } );
+    fp3d_snapshot::sprite actor;
+    actor.id = "mon_zombie";
+    actor.monster_sprite_roll = 0u;
+    CHECK( fp3d_materials::choose_sprites_at( art, *actor.monster_sprite_roll ).foreground == 900 );
+    const std::string first = fp3d_materials::sprite_key( actor );
+    actor.position = tripoint_abs_ms( 10, 20, 0 );
+    actor.mirrored = true;
+    CHECK( fp3d_materials::sprite_key( actor ) == first );
+    actor.monster_sprite_roll = 1u;
+    const std::string second = fp3d_materials::sprite_key( actor );
+    CHECK( second != first ); // Same foreground, different background.
+    actor.monster_sprite_roll = 2u;
+    CHECK( fp3d_materials::choose_sprites_at( art, *actor.monster_sprite_roll ).foreground == 901 );
+    const std::string third = fp3d_materials::sprite_key( actor );
+    CHECK( third != second );
+    actor.monster_sprite_roll = 5u;
+    CHECK( fp3d_materials::sprite_key( actor ) == third );
+}
+
 TEST_CASE( "fp3d_sprite_animation_follows_native_frame_weights", "[fp3d][materials][animation]" )
 {
     // The 2D renderer reads a tile's fg list with a tick counter, and each
@@ -679,7 +1153,7 @@ TEST_CASE( "fp3d_npc_body_size_ignores_wide_equipment_canvas", "[fp3d][materials
     REQUIRE( std::filesystem::create_directory( path ) );
     on_out_of_scope remove_fixture( [&] {
         TILESETS.erase( id );
-        for( const char *file : { "tileset.txt", "tile_config.json", "body.bmp", "gear.bmp" } ) {
+        for( const char *file : { "tileset.txt", "tile_config.json", "body.bmp", "gear.bmp", "arc.bmp" } ) {
             std::filesystem::remove( path / file );
         }
         std::filesystem::remove( path );
@@ -688,10 +1162,17 @@ TEST_CASE( "fp3d_npc_body_size_ignores_wide_equipment_canvas", "[fp3d][materials
     std::ofstream( path / "tile_config.json" ) << R"json({
       "tile_info": [{"width": 32, "height": 32, "iso": false, "pixelscale": 1}],
       "tiles-new": [
-        {"file": "body.bmp", "tiles": [{"id": ["npc_male", "unknown_terrain"], "fg": 0}]},
+        {"file": "body.bmp", "tiles": [{"id": ["npc_male", "unknown_terrain", "mon_fp3d_small"], "fg": 0}]},
         {"file": "gear.bmp", "sprite_width": 64, "sprite_height": 64,
          "sprite_offset_x": -12, "sprite_offset_y": -32,
-         "tiles": [{"id": "overlay_wielded_fp3d_test", "fg": 1}]}
+         "tiles": [{"id": "overlay_wielded_fp3d_test", "fg": 1}]},
+        {"file": "arc.bmp", "sprite_width": 64, "sprite_height": 64,
+         "sprite_offset_x": -16, "sprite_offset_y": -32,
+         "tiles": [{"id": ["mon_zombie_electric", "mon_zombie_static", "mon_skeleton_electric",
+                           "mon_zombie_plated", "mon_zombie_hulk", "mon_bear",
+                           "mon_zombie_brute_shocker", "mon_zombie_nullfield"], "fg": 2},
+                   {"id": "mon_fp3d_arcs", "animated": true,
+                    "fg": [{"weight": 2, "sprite": 2}, {"weight": 1, "sprite": 1}]}]}
       ]
     })json";
     const auto write_sprite = [&]( int size, const SDL_Rect &rect, const char *file ) {
@@ -703,6 +1184,7 @@ TEST_CASE( "fp3d_npc_body_size_ignores_wide_equipment_canvas", "[fp3d][materials
     };
     write_sprite( 32, { 9, 4, 14, 26 }, "body.bmp" );
     write_sprite( 64, { 49, 2, 4, 45 }, "gear.bmp" );
+    write_sprite( 64, { 25, 32, 14, 32 }, "arc.bmp" );
     SDL_Surface_Ptr screen( SDL_CreateSurface( 128, 128, SDL_PIXELFORMAT_RGBA32 ) );
     REQUIRE( screen );
     SDL_Renderer_Ptr renderer( SDL_CreateSoftwareRenderer( screen.get() ) );
@@ -755,6 +1237,41 @@ TEST_CASE( "fp3d_npc_body_size_ignores_wide_equipment_canvas", "[fp3d][materials
     const auto mirrored = sprite_billboard( equipped, uv );
     CHECK( mirrored.left == -facing.right );
     CHECK( mirrored.right == -facing.left );
+
+    for( const char *type : { "mon_zombie_electric", "mon_zombie_static", "mon_skeleton_electric",
+                              "mon_zombie_plated", "mon_zombie_hulk", "mon_bear",
+                              "mon_zombie_brute_shocker", "mon_zombie_nullfield" } ) {
+        CAPTURE( type );
+        fp3d_snapshot::sprite zombie;
+        zombie.kind = fp3d_snapshot::sprite_kind::monster;
+        zombie.id = type;
+        scene.sprites = { zombie };
+        prepare( scene );
+        const auto shocker = projected_body( zombie );
+        CHECK( shocker.first == Approx( body.first ).margin( .06f ) );
+        CHECK( shocker.second == Approx( 0.f ).margin( .06f ) );
+    }
+
+    fp3d_snapshot::sprite monster;
+    monster.kind = fp3d_snapshot::sprite_kind::monster;
+    monster.id = "mon_fp3d_small";
+    scene.sprites = { monster };
+    prepare( scene );
+    CHECK( projected_body( monster ).first < body.first * .94f );
+
+    monster.id = "mon_fp3d_arcs";
+    scene.sprites = { monster };
+    prepare( scene );
+    const auto frames = sprite_animation_gpu( monster );
+    REQUIRE( frames.size() == 2 );
+    REQUIRE( frames[0].uv );
+    REQUIRE( frames[1].uv );
+    const auto a = sprite_billboard( monster, frames[0].uv );
+    const auto b = sprite_billboard( monster, frames[1].uv );
+    CHECK( a.left == Approx( b.left ).margin( .001f ) );
+    CHECK( a.right == Approx( b.right ).margin( .001f ) );
+    CHECK( a.top == Approx( b.top ).margin( .001f ) );
+    CHECK( a.bottom == Approx( b.bottom ).margin( .001f ) );
 }
 
 TEST_CASE( "fp3d_sprite_animation_keeps_every_native_frame_in_the_atlas",
@@ -827,4 +1344,60 @@ TEST_CASE( "fp3d_sprite_animation_keeps_every_native_frame_in_the_atlas",
     REQUIRE( single.front().uv );
     CHECK( same( *at( 17000, 5 ), *single.front().uv ) );
 }
+
+TEST_CASE( "fp3d_sprite_atlas_growth_preserves_terrain_epoch",
+           "[fp3d][materials][atlas_terrain_epoch]" )
+{
+    SDL_Surface_Ptr surface( CreateSurfaceWithFormat( 0, 128, 128, 32, SDL_PIXELFORMAT_RGBA8888 ) );
+    REQUIRE( surface );
+    SDL_Renderer_Ptr renderer( SDL_CreateSoftwareRenderer( surface.get() ) );
+    REQUIRE( renderer );
+    auto set = std::make_shared<tileset>();
+    tile_type animated;
+    animated.animated = true;
+    animated.fg.add( { 0 }, 2 );
+    animated.fg.add( { 1 }, 3 );
+    set->create_tile_type( "mon_fp3d_animated", std::move( animated ) );
+    set->create_tile_type( "mon_fp3d_static", tile_type{} );
+    set->create_tile_type( "t_dirt", tile_type{} );
+    set->create_tile_type( "t_floor", tile_type{} );
+    fp3d_materials::set_tileset( set, renderer );
+    on_out_of_scope cleanup( []() { fp3d_materials::release(); } );
+    fp3d_snapshot::scene_snapshot scene;
+    scene.cells.emplace_back().terrain = "t_dirt";
+    fp3d_materials::prepare( scene );
+    const auto dirt = fp3d_materials::lookup_gpu( fp3d_materials::terrain_key( scene.cells.front() ) );
+    REQUIRE( dirt );
+    const auto terrain_count = fp3d_materials::terrain_atlas_slot_count();
+    const auto initial_slots = fp3d_materials::atlas_slot_count();
+    const auto revision = fp3d_materials::revision();
+
+    auto &actor = scene.sprites.emplace_back();
+    actor.kind = fp3d_snapshot::sprite_kind::monster;
+    actor.id = "mon_fp3d_animated";
+    actor.height = 1.8f;
+    fp3d_materials::prepare( scene );
+    CHECK( fp3d_materials::sprite_animation_gpu( actor ).size() == 2 );
+    CHECK( fp3d_materials::atlas_slot_count() == initial_slots + 3 );
+    CHECK( fp3d_materials::terrain_atlas_slot_count() == terrain_count );
+
+    actor.id = "mon_fp3d_static";
+    fp3d_materials::prepare( scene );
+    CHECK( fp3d_materials::atlas_slot_count() == initial_slots + 4 );
+    CHECK( fp3d_materials::terrain_atlas_slot_count() == terrain_count );
+    CHECK( fp3d_materials::revision() == revision );
+    const auto after = fp3d_materials::lookup_gpu( fp3d_materials::terrain_key( scene.cells.front() ) );
+    REQUIRE( after );
+    CHECK( std::tie( dirt->left, dirt->top, dirt->right, dirt->bottom ) ==
+           std::tie( after->left, after->top, after->right, after->bottom ) );
+
+    scene.cells.emplace_back().terrain = "t_floor";
+    fp3d_materials::prepare( scene );
+    CHECK( fp3d_materials::terrain_atlas_slot_count() > terrain_count );
+    CHECK( fp3d_materials::revision() == revision );
+    fp3d_materials::set_tileset( set, renderer );
+    CHECK( fp3d_materials::revision() != revision );
+    CHECK( fp3d_materials::terrain_atlas_slot_count() == 0 );
+}
+
 #endif

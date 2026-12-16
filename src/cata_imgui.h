@@ -26,11 +26,15 @@ struct point;
 struct ImVec2;
 struct ImVec4;
 struct ImDrawData;
+struct ImFont;
 class Font;
 class input_context;
 
 namespace cataimgui
 {
+#if defined(TILES) && defined(ENABLE_FP3D)
+ImFont *survival_font( int percent );
+#endif
 struct bounds {
     float x;
     float y;

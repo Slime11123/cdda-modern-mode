@@ -7,12 +7,14 @@
 #include <utility>
 #include <vector>
 
-#include "coords_fwd.h"
+#include "coordinates.h"
 #include "units_fwd.h"
 
 class Character;
 class Creature;
 class JsonObject;
+class game;
+class map;
 class item;
 class monster;
 class translation;
@@ -62,6 +64,11 @@ void sound( const tripoint_bub_ms &p, int vol, sound_t category, const translati
 /** Functions identical to sound(..., true). */
 void ambient_sound( const tripoint_bub_ms &p, int vol, sound_t category,
                     const std::string &description );
+/** Capture the source offset now, before the next movement step. */
+void movement_sound( const Creature &source, int volume, const std::string &description,
+                     bool ambient );
+int realtime_sound_distance( const tripoint_bub_ms &source, const Creature &listener,
+                             const map &here, double source_x = 0.5, double source_y = 0.5 );
 /** Creates a list of coordinates at which to draw footsteps. */
 void add_footstep( const tripoint_bub_ms &p, int volume, int distance, monster *source,
                    const std::string &footstep );
@@ -74,10 +81,18 @@ void reset_markers();
 // process_sounds() applies the sounds since the last turn to monster AI,
 void process_sounds();
 // process_sound_markers applies sound events to the player and records them for display.
-void process_sound_markers( Character *you );
+void process_sound_markers( Character *you, bool realtime = false );
+void process_realtime_listeners( game &owner, Character &player );
+void shift_realtime_sounds( const point_rel_ms &shift );
 
 // Return list of points that have sound events the player can hear.
 std::vector<tripoint_bub_ms> get_footstep_markers();
+struct realtime_sound_marker {
+    tripoint_abs_ms position;
+    float opacity;
+};
+std::vector<realtime_sound_marker> get_realtime_markers();
+void clear_realtime_markers();
 // Return list of all sounds and the list of sound cluster centroids.
 std::pair<std::vector<tripoint_bub_ms>, std::vector<tripoint_bub_ms>> get_monster_sounds();
 // retrieve the sound event(s?) at a location.

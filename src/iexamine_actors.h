@@ -62,7 +62,6 @@ class cardreader_examine_actor : public iexamine_actor
         std::string success_msg;
         std::string redundant_msg;
 
-        void consume_card( const std::vector<item_location> &cards ) const;
         std::vector<item_location> get_cards( Character &you, const tripoint_bub_ms &examp ) const;
         bool apply( const tripoint_bub_ms &examp ) const;
 
