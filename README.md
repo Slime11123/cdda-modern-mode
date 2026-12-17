@@ -8,6 +8,13 @@
 
 [简体中文](README.zh-CN.md) · [**Download for Windows**](https://github.com/Slime11123/cdda-modern-mode/releases/tag/a0.8.0) · [Report an issue](https://github.com/Slime11123/cdda-modern-mode/issues) · [Development notes](docs/DEVELOPMENT_STATUS.md)
 
+<p>
+  <a href="https://github.com/Slime11123"><img src="https://avatars.githubusercontent.com/u/129589841?v=4" alt="Slime11123" width="48" height="48" align="middle"></a>
+  &nbsp; <strong><a href="https://github.com/Slime11123">Slime11123</a></strong> · Creator and lead developer of Modern Mode
+</p>
+
+Modern Mode is a personal project I work on for fun in my spare time. There’s still a lot I’d like to improve, so thank you for your patience and for giving it a try! If you run into a problem or have an idea, I’d love to hear from you.
+
 ---
 
 ## a0.8.0 · Real-time worlds, multiplayer and NPC dialogue

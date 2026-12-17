@@ -8,6 +8,13 @@
 
 [English](README.md) · [**下载 Windows 游戏**](https://github.com/Slime11123/cdda-modern-mode/releases/tag/a0.8.0) · [提交问题反馈](https://github.com/Slime11123/cdda-modern-mode/issues) · [开发状态](docs/DEVELOPMENT_STATUS.md)
 
+<p>
+  <a href="https://github.com/Slime11123"><img src="https://avatars.githubusercontent.com/u/129589841?v=4" alt="Slime11123" width="48" height="48" align="middle"></a>
+  &nbsp; <strong><a href="https://github.com/Slime11123">Slime11123</a></strong> · Modern Mode 创建者与主要开发者
+</p>
+
+Modern Mode 是我在业余时间做着玩的个人项目。还有很多地方做得不够好，还请大家多多包容。谢谢你愿意来玩！如果遇到了问题，或是有什么好点子，也欢迎告诉我。
+
 ---
 
 ## a0.8.0 · 现代实时世界、多人联机与 NPC 对话
