@@ -2,7 +2,9 @@
 
 **An experimental first-person 3D and modern controls experience for Cataclysm: Dark Days Ahead.**
 
-> **AI-generated development:** This project was generated and developed with OpenAI GPT. It is an **unofficial, independent community project** based on CDDA **0.I-1 (Ito-1)**.
+> **Original game** · Whales created Cataclysm. The [CDDA contributors](UPSTREAM_AUTHORS.txt) developed [Cataclysm: Dark Days Ahead 0.I-1](https://github.com/CleverRaven/Cataclysm-DDA/tree/7b2efa5cea38e4d4d97dd0e63b28b9148623da59) ([CC BY-SA 3.0](https://creativecommons.org/licenses/by-sa/3.0/)). See the [original notices](UPSTREAM_LICENSE.txt).
+>
+> **Unofficial adaptation** · Slime11123 used OpenAI GPT to generate and develop Modern Mode changes, including 3D rendering, modern controls, real-time gameplay and multiplayer. [Changes and credits](docs/ATTRIBUTION.md)
 
 [简体中文](README.zh-CN.md) · [**Download for Windows**](https://github.com/Slime11123/cdda-modern-mode/releases/tag/a0.8.0) · [Report an issue](https://github.com/Slime11123/cdda-modern-mode/issues) · [Development notes](docs/DEVELOPMENT_STATUS.md)
 
@@ -123,7 +125,7 @@ CDDA is developed by its original community: [CleverRaven/Cataclysm-DDA](https:/
 
 If you quote, reuse, or adapt code developed for CDDA Modern Mode, please credit the project and include a link to this repository in your README, credits, or accompanying documentation. When practical, link to the specific file or commit you used so others can find the source.
 
-Suggested credit: **Source: [CDDA Modern Mode (Slime11123 and contributors)](https://github.com/Slime11123/cdda-modern-mode).**
+Suggested credit for the adaptation · [Cataclysm: Dark Days Ahead](https://github.com/CleverRaven/Cataclysm-DDA) by Whales and the [CDDA contributors](UPSTREAM_AUTHORS.txt), adapted by Slime11123 and contributors as [CDDA Modern Mode](https://github.com/Slime11123/cdda-modern-mode). [CC BY-SA 3.0](https://creativecommons.org/licenses/by-sa/3.0/) applies to the adapted CDDA material. See [separate notices](docs/ATTRIBUTION.md) for other components.
 
 Keep applicable copyright, license, and upstream CDDA attribution notices. If you distribute modified code, describe your changes and follow the license that applies to the files you used, including ShareAlike where applicable. This attribution guidance does not add restrictions beyond the applicable licenses.
 

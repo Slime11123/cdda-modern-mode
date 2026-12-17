@@ -1,0 +1,2805 @@
+Cataclysm: Dark Days Ahead (CDDA) 0.I-1
+Original Cataclysm by Whales. Dark Days Ahead by the CDDA contributors.
+https://github.com/CleverRaven/Cataclysm-DDA/tree/7b2efa5cea38e4d4d97dd0e63b28b9148623da59
+https://creativecommons.org/licenses/by-sa/3.0/
+
+This list includes names and handles from the author fields and Co-authored-by
+trailers of 122,604 commits through 0.I-1. The 2,788 entries include aliases
+and automated accounts. Email addresses are omitted, with the part before
+the @ used for address-only names. Two malformed duplicate names were cleaned up.
+See the Git history for individual changes, data/credits/ for additional credits
+and UPSTREAM_LICENSE.txt for the original notices. Some contributions appear
+only in file notices, translation records or the in-game credits.
+
+原作 Cataclysm 由 Whales 创作。CDDA 由下列贡献者及其他社区成员共同开发。
+名单来自 0.I-1 及以前的 Git 作者和共同作者记录，包含别名和自动化账号。
+更多署名见原版文件、翻译记录及游戏鸣谢。Modern Mode 的改动详见 docs/ATTRIBUTION.md。
+
+0be1isk
+1n17
+1skandar
+2birdie
+3l3m01
+50301a
+778wd
+790
+7erracotta
+81Denton
+8ctopus
+8street
+9600bauds
+993499094
+=
+[Break-Off]
+A. F.
+a666
+Aapo
+Aapo Rantalainen
+aapocalypseAArisen
+Aaron
+Aaron Chancey
+aaronstevenson408
+abaire
+Abalieno
+acao2017
+acbcodetribulations
+ACCount
+AccountAlias
+acepleiades
+acidia
+Acrepe
+actual-nh
+actually-a-cat
+actually-the-artificer
+Adam Chirnside
+Adam F. Wight
+Adam Long
+Adam Parkinson
+adamaxis
+adamchen151
+adamkad1
+Addison Schuhardt
+Aditya varma Uddaraju
+adlainewson
+admin
+adrianbcorman
+Adrián Cortés
+Adrián Cortés Espejo
+adudewithapipe
+Aeiouuu01234
+Aelund Nolen
+Aenye
+Aenyn
+Aeon Black
+Aerin
+Aerotinge
+aerrant
+aetherborne
+agaume
+AH1684
+Ahmed Charles
+AHolmen
+aierce
+Aimless-dude
+AirRice
+Aivean
+AJ
+AJ Heller
+Akhier
+akirashirosawa
+AkkoRishtar
+akozhevn
+akrieger
+AkrionXxarr
+al-025
+Alan Brady
+Alan Post
+alapazam
+Alasnuyo
+Alayn Arambula
+Albert Islamov
+Albert Kong
+AlbertNewton
+Alec White Valentine
+AlecWhite
+alef
+Aleksandr Eremin
+Aleksandr Folts
+Alex
+Alex Aubuchon
+Alex Blair
+Alex Casey
+Alex Mooney
+Alex Parent
+Alex Pogue
+Alex Unigovsky
+alex-gh
+Alexander "Alen" Resurreccion
+Alexander Epaneshnikov
+Alexander Krupka
+Alexander Morland
+Alexander Resurreccion
+Alexander Rowland
+Alexander Scherer
+Alexander Schnaidt
+Alexander Shnayderman
+Alexander Tesfamichael
+Alexander Uldall
+Alexander Voikov
+Alexander White
+alexander white
+alexanderkunz
+Alexandr Epaneshnikov
+Alexandreiah
+Alexey
+Alexey Kim
+Alexey Mostovoy
+Ali-Anomma
+Alice Morgan
+Alien_AV
+AlienZimogor
+AlisW02
+alkemann
+Allen Zheng
+Allergic2Bulletz
+Allison
+AllisonBW
+Alm999
+Aloxaf
+alp7292
+Alpha16
+Altair
+Alterforce
+Aluminumfoil
+ama0
+Amans Tofu
+aMegaSloth
+Amneiger
+Amnestasia
+Amoebka
+ampersand55
+AMurkin
+anabatic
+Anas Bakhsh
+AndClayton
+AnderHammer
+Andi
+Andi Shores
+andrei
+andrei8l
+andrejlevkovitch
+Andrew
+Andrew Adams
+Andrew Dionne
+Andrew Han
+Andrew Jones
+Andrew Krieger
+Andrew Rosa
+Andrew Smith
+Andrew Whatson
+Andrey Andreyevich Bienkowski
+Andrey Bienkowski
+Andrey Egoshin
+Andrey Kojevnikov
+Andrey Petrov
+Angela Graves
+angleKH
+angoddu
+AngryFerret
+angryisosceles
+Angular-Angel
+ANickelN
+Aniket Samant
+animethecat
+Anirudh "Luca" Katoch
+Anjelo
+anonchan
+anonym
+anoobindisguise
+AnotherSeawhite
+anothersimulacrum
+Anrock
+AnthonBerg
+Anthony
+Anticheese
+antigonemerlin
+antipin00
+Antistar
+Anton Amirian
+Anton Burmistrov
+Anton L
+Anton Simakov
+antonshevyrin
+Antti Riikonen
+Anuradha Dissanayake
+aoae23
+Aracken43
+araneyl
+Arcangelus
+arcke
+Arda Eren
+AreasAside
+ArgonMercury
+Aria Moradi
+Ariel Shaked
+arijust
+ArikVhedrovix
+arkiveDev
+ArkonRawl
+Arne Beer
+Arne Holmen
+arockperson
+arocoun
+Aronai Sieyes
+Arseny Tolmachev
+Artem Polishchuk
+artisauce
+Artur Kink
+artur-kink
+arxcdr
+arzhul
+Ashe Higgs
+AshenColors
+Ashes
+ashGlaw
+Ashley
+Ashutosh Dubey
+Askethil
+askethil
+Asmageddon
+aspolito
+Asshole Errant
+AsterAdelfa
+Aswin B
+atomicdryad
+AtomicFox556
+Atomikkrab
+Atsumari
+Atzerkins
+AudBobb
+audiencia-cereal
+Austin
+Austin McMillan
+Autoquark
+AutPhoenix
+Ava
+avaliente-bc
+AVE
+avianArsonist
+awesine
+Awkor
+Axema
+Axema Vales
+Axujen
+azraneth
+Azumgi
+B-Alderson
+b0bhat
+b0urgeoisie
+b3brodie
+BA
+baldamundo
+balinck
+Balthasar
+BalthazarArgall
+Bamboozled Zebra
+bananaPheasant
+bandti45
+Baoxu Shi
+baptiste
+Barhandar
+BarndoBoi
+Barry Gackle
+Barry Peddycord III
+barsoosayque
+Bartosz Nowak
+bateau-de-coal
+Bates Brodie
+BathBall
+Bdole1454
+BDR1985
+bdragon28
+bean-b
+Beatdotroot
+Bebelin
+beefoni
+Beha
+behemotl
+BeigeSand
+Bejofo
+belenos-
+Bella
+Ben Fox-Moore
+Ben Gray
+Bence
+Beneficial-Insurance
+benjamg
+Benjamin Holder
+Benjamin Jackson
+Benjamin Leskey
+Benjamin Mauer
+bennettallan
+Benny-Bear
+BevapDin
+bgrunge
+Bigredcomrade
+bilwis
+BimKirstie
+Binbag
+Binrui Dong
+BioHazardSuit
+bitstupser
+BjoHart
+Blaze-whatdoyoumeanitsalreadytaken
+bleaky
+blessedmulligan
+BlizzDA
+blockhead123
+bloodbowel
+blot-runner
+Blueflowers
+BlueyG
+BoatNectar
+bobhat
+Bobtron
+bombasticSlacks
+bombasticslacks
+Boondiggle-III
+Boonlike
+BorkBorkGoesTheCode
+borsek
+BoulderUpTheHill
+bountysource-support
+bowmaster93
+boyboytemp
+Brad Busse
+Bradley Richardson
+Brain-Overflow
+BrainDamage
+Brambor
+Brandon
+Brandon Bergren
+Brandon Kentel
+Brandon Kime
+brannamm
+Brennan
+Brennan Tekulve
+Brett
+Brett Atkins
+Brett Dong
+Brett Dong (BOT)
+Brett Olsen
+BrettDong
+brezerk
+Brian Ackermann
+Brian Crowder
+Brian Lefler
+Brian McDade
+Brian+Ackermann+OLD
+Brian-Otten
+briancmcdade
+BrianLefler
+BriscoLargg
+Brock
+brodbowl
+Broken-Admin
+Broken27
+BroseidonMOO
+Bruno Cristina
+Brys Sepulveda
+Brytenwalda
+BT-naH
+Bubbadoo
+budg3
+bug-sniper
+bug_sniper
+BuildTools
+BurnZeZ
+Business Rob
+C-LR
+c0
+c00ya
+c0712341
+c0bnut
+C0DEHERO
+c8060da
+Caden Depatie
+Cafe
+cafeoh
+CAHEK7
+cainiaowu
+cake-pie
+cakepie
+CalamityKing
+Caleneledh
+CalKerethi
+Calvin
+Calvin Burns
+Cam
+Cameron Currie
+canlo
+CansecoGPC
+capSAR273
+captainego
+CaptainMarvel
+captnblood
+carlarctg
+carmakazi
+carnie
+cass-wedson
+casswedson
+Cat09
+cataclysm
+Cataclysmo091
+Catacstone
+CatchScratch
+catdach
+cathalpern
+Catherine Halpern
+CatWithFourEyes
+Cavan Stone
+cavesnail
+cburns2017
+cddaDeoxy
+cellxiecao
+Centac
+Certified-Air-Breather
+cfraenken
+Chadwick Wingrave
+chaisawlajatang
+chaohedgehogs
+ChAoSDragon
+Chaosvolt
+chaosvolt
+Charles Engen
+Charlie Gardai
+Charlie Nolan (FunnyMan3595)
+Chase
+Chaz-Moth
+chazoshtare
+CHCOOH
+CheekyGoblin
+cherry-sodaa
+Chezzo
+chezzo
+chichit1044
+Chidukhul Tahar
+Chirynnn
+chrBrd
+chrimchim
+chris
+Chris Bradbury
+Chris Hunt
+Chris Magee
+Chris Mazzullo
+Chris Statzer
+Chris Vickio
+chrispikula
+Christian Bielert
+Christian Buskirk
+Christian Byrne
+Christian D. B.
+Christian Henz
+Christian Stadler
+ChristophZeh
+chromer41-1
+Chroniclerope
+chronicpayne
+Chuck
+ChucklesTheBeard
+ChunkOfMeat
+Ciac32
+cib
+Cimanyd0
+cincident
+CirnoNeBaka
+cirops
+cknight828
+Ckpyt
+Clarence "Sparr" Risher
+Clarence "sparr" Risher
+Clarence Risher
+Clark Pegg
+Clay Caviness
+Clayton
+CLIDragon
+Cliffs Dover
+Clione
+Clock
+clock
+ClockworkZombie
+Clyybber
+Coaxy
+Cobweb
+Code-Alpha777
+CodeBandit
+codemime
+codetriage-readme-bot
+ColdandDead
+Colin Davis
+Communist-Ham
+Competently-Incompetent
+compilatron
+Computer Engineer Man
+Computer-Engineer-Man
+Connor Martin
+connorpmartin
+Conor Futro
+Consoleable
+Coolthulhu
+COOLVAPE
+cootue
+CoreyHendrey
+CorvetBlyat
+cosmiccoincidence
+CosmicHitman
+Cosmitz
+Cosmo
+cosmo-naut
+Costin Olteanu
+CountAlex
+CountSerg
+cozardi
+CptBread
+CptFail92
+CptForesight
+crazykid080
+crazykiddeath
+Creidieki M. Crouch
+Crispy6
+crispymiller
+Croisis
+Crudbone
+crypticcollaborator
+cryptonaut
+cSep
+CSHague
+culithir
+cupnoodle
+curstwist
+Curtis Merrill
+CutenessOverloaded
+CV514
+CwasCard
+cxmuelle
+cybercapitalism
+Cyrano7
+CyrusJazzberry
+cz153
+CzBiX
+czyjanek
+D
+D Anzorge
+D Laboratory
+D Lue Choy
+DaAngus
+dabbolt
+Dacendeth
+Daemonkai
+daftfad
+Dakota
+DaliTimelord
+damalsk
+Damien Wilson
+Dan Henderson
+dan-netizen
+Dan1ss1mo
+Dana Holdampf
+Dane Enck
+DangerNoodle
+Dangernoodle
+dangernoodle
+Daniel
+Daniel Beck
+Daniel Brachmann
+Daniel Brooks
+Daniel Rempel
+Daniel Roethlisberger
+Daniel Vartanov
+danielkwinsor
+DanielPBak
+Danis
+DanmakuDan
+dannyisdude
+Danol Katunyutanunt
+DanteTorn
+Danylo Rybchynskyi
+Dark Daskin
+DarkDaskin
+DarklingWolf
+DarkRain
+darktoes
+Darkyhard
+Darth Servo
+Dave Apgar
+DavekDOS
+Davi
+Davi-DeGanne
+DaviBones
+David
+David Backeus
+David Brown
+David DeGanne
+David Fawcett
+David Griffin
+David Holmes
+David Kristoffersson
+David Seguin
+David William Bull
+David Wing
+DavidKeaton
+davidpwbrown
+Davis Bray
+Davis Broda
+daydreamer0000
+dchieh222
+ddsaw
+DeadArsenal
+deadcutlass2
+DeadLeaves
+Dee Anzorge
+Deep Velocity
+DefaultUserame
+Defraggler
+Dekker3D
+delari
+delarifert
+delebota
+Dellon Zerus
+Delta
+DeltaEpsilon7787
+DeltaPavonis
+Dem Avalon
+Dem4ply
+dem4ply
+DemAvalon
+Demoragon
+DeNarr
+Denica Bozhinova
+Denis Bernard
+Denis Solonkov
+Denis Volk
+Denton
+Deric Huynh
+DericHuynh
+Derik Baumgartner
+Derschlact
+descan
+Desrik
+desrik
+desu
+detahramet
+Devengel
+devgs
+DevianProdigy
+DevilStar
+dexterofcodex
+dgreenlee1
+Diabolus-Engi
+DialoMalison
+Dichards
+dikiy4eburator
+Dillon Matchett
+DillonSimeone
+Dimensiomancer
+Dinder
+Diogo Silva
+Dirkkun
+dissociativity
+Diva
+DLaboratory
+dlaboratory
+Dmitriy "Murphy" Balyunov
+Dmitriy "Murphy" Kubasov
+dmitry
+Dmitry Kargin
+Dmitry Serov
+dnworden
+dobbo151
+dobbry-vechur
+DobriniaMerk
+DoctorBoomstick
+DoctorGoat
+DoctorVanGogh
+Doitallornot123
+DonOfSandiego
+dorchadas
+Dots
+Dozed
+Dozed12
+Dpwb
+dpwb
+Dracace
+Drack820
+DracoGriffin
+Drafting-Goblin
+DragonWizard23
+Dragoonseal
+Draper, Daniel
+Draveurs
+DrEnzyme
+Drew4484
+Drewscriver
+drhead
+drjoms
+Dru
+dseguin
+DSeyka
+dszollosinagy
+ducanishah
+Duck
+Duck13Tales
+DukePaulAtreid3s
+dumb-kevin
+DungeonFacts
+dunstad
+Dustin Lacewell
+Dutchs
+DW
+Dylan Greer
+dynst
+Dyrewulfe
+DZiral
+Dziugaske
+EArias
+ebolite
+ebommar
+EchoMirage1
+echomirage1
+ecroffleps
+EddiTheBambi
+EditorRUS
+Edoardo Morandi
+Edwin Goh
+egomassive
+Egor Z
+EhNuhc
+ehughsbaird
+EI IKaO
+EI IKao
+Eila Attwood
+eilaattwood
+Eirenex
+eJ0opb
+ekaratzas
+Ekarus Ryndren
+EkarusRyndren
+ektoplazm
+El-Jekozo
+ElfLeaderMike
+Elgrosito
+EliadOArias
+Elijah
+Elizabeth Thorner
+Elmo Todurov
+elricsfate
+elsxf
+eltank
+Elyk-Zelts
+Emil Kosz
+Emil Milanov
+Emotions
+Empyrean-Heaven
+ena
+enaantd
+ennob
+Entity
+Entity-y
+Entott
+EnzoMonroe
+epebe
+epenalver
+ephemeralstoryteller
+EpicOrange
+Epictyphlosion
+ErdrickXLII
+ErgosphericMeasure
+Eric
+Eric Dostie
+Eric G
+Eric Hegnes
+eric limer
+Eric Marinier
+Eric Ng(ZwodahS)
+Eric Nguyen
+Eric Phetteplace
+Eric Pierce
+Eric Seto
+Erik Abair
+Erk
+ERROR_CODE
+ERROR_CODE 509
+Eryk
+Eryk Lepszy
+Eschar
+Esdian
+eso
+Esoop1
+esotericist
+Esther
+Et-Tu-Brute1234
+Etgfrog
+Ethan "Soron" Kaminski
+ethankaminski
+EtherealArcturus
+eturner
+Euan
+Evan Balster
+EvanBalster
+EvgenijM86
+evilexecutive
+EvilSpaceMantis
+Extension-Driver
+exuvo
+EyangKodok
+Ezra Shaw
+Ezrashaw
+f-rovers
+Faalagorn
+Fabian
+Fabiang120
+fae
+faefux
+fairchildbrunt
+fairyarmadillo
+falconne
+Fallout48
+FatigueDev
+FauxNight
+FayFlightee
+Fedosov Alexander
+FeepingCreature
+fenjo
+feo111
+Fer Zapata
+FeralFerret
+Fergus Dall
+Fernando C.V
+ferociousdork
+Ferride
+Ferrum-Vulpes
+Feu Mourek
+Feuerhai
+FickDiddler
+fiddlerwoaroof
+figment
+FinjyOpops
+Fira
+Firefox13
+Fireiy
+Firestorm01X2
+Fitz Elliott
+Fitzolir
+FlameStormer2000
+Flare
+flashing-blades
+flatwhatson
+flexoo
+Flitvious
+Florante Dela Cruz
+FlorinTeal
+floyza
+fluffe9911
+fluffy-heretic
+FluorideStare
+flybye3o6
+FlyingSpaceRhino
+fnord
+foldfree
+FONZ
+FoolsGold45
+FooterReal
+Forsari0
+Fosheze
+foulman
+Foxtrot_Uniform
+fragsnruins
+Francis Nguyen
+Francisco
+Francisco Machado
+Francisco Martínez
+Francisco Moreira
+frankastaire
+Franz Zapata
+Freckler
+free-coffee
+freezerbunny
+friendfrog
+Fris0uman
+Froffy025
+Frost-wood
+Frozen Tear
+FrozenSnowFox
+FryCarson
+fs0
+fuchs87
+FuelType-Memes
+FulcrumA
+fungamer2-2
+Funguss
+FunnyMan3595 (Charlie Nolan)
+furran
+furrycomunityaccount
+Further Reading
+G. E. Rygalenko
+Gabe-Lincoln
+Gabriel Pociecha
+Gabriel-SE
+gabu0
+GadekMaciej
+GahImHurt
+GalacticApple
+GalenEvil
+garnetgw
+Gatleos
+Gavin
+Gavin Downard
+gavin1337
+gcaliber
+GearheadLydia
+Gediminas Masaitis
+gediminas.masaitis
+Geeves
+gemsys
+GenericDwarf
+GennFaol
+George Karfakis
+George Kightly
+geskeca
+gettingusedto
+ggerganov
+GGgatherer
+ggLee
+ggttttggggtt
+Ghost
+GiM
+Giordano Abruzzese
+Giovanni Palmieri
+gisaku33
+githoneybadger
+github
+github-actions[bot]
+gkarfakis19
+glenmack
+glimpsebeyond
+GlitterLich
+GlyphGryph
+gmcnew
+gml2:electricboogaloo
+gmrtnz
+GodPhase777
+GOFLUMPYOURSELFPORCAY
+Gojapa
+Golfavel
+GoLoT
+gordallott
+GordanGeeko
+Gordon Watt
+Goron
+Gourmand is OP
+Gourmand-is-OP
+GrahammerTek
+GrandpuhTy
+graszka22
+grawprog
+Graywolfe813
+greattuna
+Greev
+Greg Beck
+Greg McNew
+Greg Stamper
+Gregor Anders
+Gregory Stamper
+Greiger
+Griffinhart
+Grimm Spector
+grimmspector
+Grisha
+grizzlyadamz
+Grnkchi
+Grubleafeater
+gruebite
+GrugTheCaveman
+GuardianDll
+Guilherme C. T
+Guilherme Janczak
+Guilherme Vale
+Guldane
+guralub
+GusMorphism
+gwyter
+Gáspár Márton
+H3LL-J3F3
+HadeanLake
+hagetawashi
+Hal Gentz
+halfahermit
+halosammy
+Hansendiet
+harakka
+harison86
+harperers
+Harrison Greenlee
+HarrsionG
+Harry
+haveric
+Hayden
+hbnix
+HeadsetRuler
+HeadstrongCatgirl
+Heema
+heema
+Hegamonia
+Hellcommander
+Henrik "Tivec" Bergvin
+Henrik Bergvin
+HenryAhnburger
+HenrySATX
+Herbert Jones
+Heruedhel
+hesu
+hexagon-recursion
+hexagonrecursion
+Hibou48888
+HiggsF
+Highmongrel
+Hillanoko
+HipAndroid
+Hiram Anderson
+Hirmuolio
+hirmuolio
+Hiroga
+Hisel
+hitbutton
+hjk321
+Holli
+Holli-Git
+Honcharuk
+HotCupOfJava
+Hourousha
+houssemferjaoui
+Huaji_Sama
+HughKatzenbach
+hurcan solter
+HuXTUS
+huxtus
+Hymore246
+Hyper-Jija
+hyper2snyper
+I-am-Erk
+i-am-erk
+i2amroy
+iamlcarus
+Ian David Garcia
+Ian Strachan
+Iaroslav Gridin
+ice-o-metric
+IcySlurpee
+IdleSol
+Ido Ariel
+Idontwantto giveyouaname
+Ids
+ifreund
+Igor Nabebin
+Igor Stepanenko
+igoreklim
+Ikko Eltociear Ashimine
+ildifa
+illi-kun
+ilovehans10
+Ilurker
+Ilya Agafonov
+Ilya Grigorev
+Ilya Margolin
+Ilysen
+ImportTaste
+IncoherentOrange
+IndecisionTree
+indigochill
+infectedmochi
+Inglonias
+inogenous
+Inshal240
+Insineer
+int_ua
+Invalidated-User
+iordanivanov
+IOSYN
+ipcyborg
+IpsumCapra
+Irets
+irisanuwu
+IronRex
+irwiss
+Isaac Freund
+Isaac Sloat
+IsaacSin
+isaacssv552
+Ishindri
+Ishta Tann
+ishtatann
+Isk1n
+isnaka
+ISuckM8
+Isylwin
+ituluwituluwzev
+Ivan Demchuk
+Ivan Shestakov
+Ivan Zaitsev
+Ivan Zaytsev
+Izicata
+j
+J.W. Jagersma
+Jacek Nakonieczny
+Jacek TeMPOraL Złydach
+Jack
+Jack Dodge
+Jackledead
+jackledead
+Jackody2
+jacobchess13
+Jak Wings
+jaked122
+JakeR
+Jakub Cieplinski
+Jalus Bilieyich
+James Christie
+James Conroy
+James Gangur
+James Gilles
+James Labayna
+James McMurray
+James Sanders
+jamesnfls
+Jamuro-g
+Jan Christian Kaessens
+Jared Miller
+Jarewill
+Jarrod Q
+Jason
+Jason Fields
+Jason Gilbert
+jason hoang
+Jason Jones
+jason.gilbert
+JasonNAwesome
+Jazz
+jbfink
+jbytheway
+jc6036
+jcd000
+JedrekD
+Jeffrey Whitridge
+Jehdin
+jenli669
+Jens Goldberg
+Jerald-of-Libya
+Jeremy
+Jeremy Apthorp
+Jeremy Osborne
+Jeremy Rose
+Jerimee
+Jerimee Richir
+JerreeLynn
+Jerry Lin
+jesper
+Jesse Calvert
+Jesse Hines
+jesseclvrt
+jetomit
+jharg42
+Jianxiang Wang (王健翔)
+Jim Huynh
+jim-huynh
+jimmydoh
+Jinseo Park
+jiornojiovanni
+jkoudys
+jkraybill
+jmattspartacus
+Joachim de Groot
+Joakim Kuxe Thorén
+Joan Cardona
+Jodi McJodson
+JodiJodington
+Joe
+JoeKlesczewski
+joemaro
+joeyb2000
+Johannes
+Johannes Graner
+John Brooks
+John Bytheway
+John Candlebury
+John Dvorak
+John Stoecker
+John Zambo
+John-Candlebury
+johnlebo
+JohnnyScatman
+johnrdconnolly
+Johnson
+JohnWildkins
+jokermatt999
+Jon Santmyer
+Jon Titor
+JonahDes
+Jonathan Frederick
+Jonathan Lane
+Jonathan Lochridge(High Tyrol)
+Jonathan Neidel
+Jonathan Ng
+JonathanLochridge
+jones
+joneskun
+Joni Turunen
+Jookia
+JornVernee
+Joseph Botosh
+Joseph C
+Joseph Carrington
+Joseph Chung
+Joseph Rafael Ferrer
+josephosss
+Josh Richey
+Josh Taylor
+Joshua
+Joshua Booth
+Joshua Chin
+Joshua Giles
+Joshua Hunter
+Joshua Koudys
+joshuagiles
+jove
+joveeater
+Jovus
+Jownky
+João Victor Santos Rodrigues
+Juha Remes
+Julia
+Julian Snitow
+Julius Mihkkal Lindi
+jumi
+JumiDeluxe
+jumjummju
+Juny Tse
+Jurek Skoczylas
+Just vev
+Justen Robertson
+Justice-
+Justin
+Justin Drury
+Justin L
+Justin Ly
+Justin Suess
+Justin Vitale
+juur
+JuVaPereira
+jwm00
+jwo7777777
+JXMss
+k4gi
+KA101
+Ka1saraz
+Kaelin Bougneit
+Kaelum
+KaenbyouA
+kaeroku
+Kaeteker
+Kaffo
+kagi
+Kai
+Kaidou Ban
+Kajetan Rzepecki
+Kalervo Kujala
+Kalrog
+KAmaia
+Kamayana
+Kamejeir
+KamikazieBoater
+kamikoto00
+Kamil Bartocha
+kanedb
+Kanexan
+Kantonine
+KarateSnoopy
+Karl Parakenings
+Karol Sobo
+Karol1223
+karols146
+Karthas077
+Kashafutdinov
+Kasper Rasmussen
+Kate
+Kate M
+KateLynn Pullen
+Katie M
+Katie McKean
+KayoKake
+Kaze
+kd8qdz
+keampe
+Keane
+Kefpull
+Keir Smith
+Keira Dueck
+Kelenius
+Kenan Mamedov
+Kenshkrix
+Ker-Nes
+KeremBaba
+Kettle
+Kevin C
+Kevin Giovinazzo
+Kevin Granade
+kevingranade
+keyspace
+Keyspace-1
+kf
+KheirFerrum
+KHeket
+kholat
+khudson13
+KiBoyPL
+kightlygeorge
+kijima
+Killa3999
+kilozombie
+Kilvoctu
+KingApep
+Kingdomoferusea
+KittyTac
+KittyTristy
+kiwiphoenix
+KKDavion
+Klemen Košir
+klintworthde
+klip
+KliPeH
+klorpa
+KM-Catman
+kmullinax
+KnightKiller
+KnightlyProphet
+Knightos
+KnightosMaster
+Knut Åge Hofseth
+Knut-Aage-Hofseth
+Kodi Arfer
+Kole6738
+kolsurma
+KonH
+Korbofaux
+KorGgenT
+Korhaka
+Korvyr
+Kosan Nicholas
+Kray4000
+KrazyTheFox
+krekeler0
+Kribylet
+Kristleifur Daðason
+Kromgart
+krulunio
+Krylov Viacheslav
+Kryptos
+Krzysztof Kwieciński
+kszabok
+KuhnChris
+Kurtis Vetter
+kurtisvetter
+KurzedMetal
+Kybe
+Kyle
+kyle
+Kyle Berezin
+Kyle Boyd
+Kyle Fawcett
+Kyle Johnson
+KymasTuran
+Kyratzes Talvadore
+KyunKitsune
+L-3-on
+Lady-Aranae
+LadyCatnip
+Lain-
+Lalo
+Lamandus
+Lance Finfrock
+LancePatchwork
+lancewf
+langp11
+Lap
+Larwck
+Larwick
+Lassi Nikko
+Laurence Darby
+LaVeyanFiend
+lazho
+LazyWizard
+lbnesquik
+lcarus
+LcsTen
+ldarby2
+Lead-Corgi
+Leandro Benedet Garcia
+Lee Martin
+Lee Reilly
+leemuar
+LegionnaireLenny
+Leland Clemmons
+leoCottret
+Leon Joe
+Leon Joe K
+Leonid Vasilev
+Leosky
+lethosor
+LetterShapedGlyphs
+lettucegoblin
+Leuten
+Lev Kropp
+Levi Ammundsen
+Levi Kendall
+Levitator
+levkropp
+LFKrause
+Li Chengyu
+lichengyu
+Light-Wave
+LightDimf
+LiGIAOTPA
+likowski1
+Lil Shining Man
+LilimDiam
+lin onetwo
+linuxlite
+LISPCoC
+lispcoc
+Little-119
+Livingstone
+Llama3013
+LohTek
+LokiChaos
+lomekragow
+loperiane
+lopho
+loporl
+LordBarkBread
+LordMadness
+LordSunder
+LordZanos
+Loregret
+Lorith
+LovamkicsiGazsi
+LovamKicsiGazsii
+Love
+Lovewyrm
+lscruz
+Luca
+Lucas A. Rosevear
+Lucas Aquino de Assis
+Lucas Hoage
+Lucas MR
+Lucas Walter
+lucasbrant
+LucasHoage
+lucasmr
+Lucian Poston
+Lucianna
+lugeha
+Luis Ressel
+Lukas
+Lukasz Dobrogowski
+Luke C. Ruppersburg, Jr
+Luke EATON
+Luke Eaton
+Lulu Yume
+Lumi Virtual
+Lupotech-CDDA
+LurchingOtter
+Lyco
+Lycowolf
+LyleSY
+Lym666XD
+Lyran Renegade
+Lys3rg1k
+m847
+Maari
+Maarifrah
+MacGyversMullet
+Mach Minotaur
+Machminotaur
+Maciek
+Maciek Kalisiak
+MacrosBlackD
+macrosblackd
+Maddremor
+Madnus
+Maeyanie
+mafagafo
+mafagafogigante
+Mage
+mage007
+magikmw
+MagratGarlick
+Maleclypse
+Maleclypyse
+malhawee
+Malkeus
+Malorn
+Malorn-Deslor
+Malte Tammena
+maltouzes
+mamiral
+MammaJamma88
+Man-animal
+mancelpage
+maniak1349
+Mar Wit
+Mara Luna Lilith Stelzner
+Marc
+Marc Chamberland
+MarcusAseth
+Marduk1682
+Maria
+marilynias
+marimarigi
+Mariusz Klinikowski
+Mariusz Nikow Klinikowski
+Mark 'Vinny' Vinicius
+Mark Langsdorf
+Mark Ponti
+Mark Schreiber
+Mark Slater
+Mark Vinny
+mark7
+Markik
+Marko-Temoc
+Markus Hauck
+markverb1
+Marloss
+MarlossCDDA
+marningmol
+Marrim
+Martin
+Martin Lange
+Martin Rivard
+Martin Vassor
+martinrhan
+Maryionet
+maseck
+masema
+Maskrow
+maspri
+Mateusz Marszałek
+Mathieu Dombrock
+Mathieu Quinette
+Matias Fito
+Matias Oksa
+matskuman5
+matt
+Matt Ammann
+Matt Hemsteger
+Matt K
+Matt Keller
+matt32106
+Mattamue
+mattbrk
+Matthew
+Matthew Ammann
+Matthew Cain
+Matthew Heine
+Matthew Pfeiffer
+Matthew S. Klosak
+Matthew Taylor
+mattkelr
+mauledbybears
+Mawranth
+Max
+Maxime Bouillot
+Maxin Cardamom
+maxmurder
+May
+Maya Granade
+Maykeye
+Maze-GitHub
+MBlueD
+mctynp
+md000
+Mdnthrvst
+mdtrooper
+Meandering Breviger
+Meandering_Breviger
+Mecares
+Mechanoid
+Medecube
+Meelock
+Megamimed
+MegasKomnenos
+MehMuffin
+Meladath
+meladath
+Menschheit
+Mer1ck
+Merikona
+Merrygin
+merrygin
+Metallumere
+Metallumere Redflesh Flowerreaper
+mGuv
+Michael
+Michael Carter
+Michael Creidieki Crouch
+Michael Davies
+Michael Gardner
+Michael Green
+Michael Hoffman
+Michael Macha
+Michael Moore
+Michael Remley
+Michał Walczak
+Middo
+mightyagrippa
+migo-chan[bot]
+Miguel de Dios
+Mihály Verhás
+Mik
+MikasaTanikawa
+Mike Bosse
+Mike Gogulski
+Mikenyes
+Mikhail Krutov
+MikkoMMM
+milk-geologist
+Milopetilo
+milopetilo
+Milos Rasic
+MilosRasic
+Miloš Rašić
+mina`kitty
+Mindrail (Paul)
+Minemoder234
+Miner239
+minimar
+miscr
+MisfitMaid
+Misimpa
+miso-nikomi-nasu
+misora31
+MisterFelixFox
+MisterFox
+misterprimus
+Misty De Meo
+Mitch
+Mitchell Matthews
+Mitsuhiro Nakamura
+MitztheKat
+mlange-42
+mmyjona
+MNG-cataclysm
+Mnkn10
+MoatBordered
+Moises Sanchez
+molkero
+Mom-Bun
+Monny
+Montimorency
+MoocowTG
+MoonClipper
+Mooses2k
+moosestrangler
+Morang
+Morat2255
+MorCel374
+mord0d
+Mordet
+Mormon Jesus
+MorphingE
+MorvarchPrincess
+Mothuwu
+Moumix3
+mount2010
+moxian
+mqrause
+Mr-Ouija
+MrDraMaster
+MrHomelessHobo
+MrHrulgin
+mrkybe
+mrpal
+MrSnowman
+MrWoot
+Mshock777
+MT-Arnoldussen
+Muffindrake
+Mugling
+mugling
+Muhammad Inshal Uddin
+multipiun
+munzaboss
+mx-moonling
+Mycus
+myermark
+Myf
+Mylie
+Myron
+Mysteriou85
+Mystic-Spider
+mythosmod
+n0pen
+Naadn
+Nabo92
+Nacarbac
+Nailed
+nameisnotdefined
+Nandorianen
+Nannaquin
+nanorumMETALLICUS
+NANOsoldierEnke
+Naros-
+Narwhal8
+NastyNate2612
+Nasuga
+Nate
+Nate Brune
+Nate Hayes
+Nathan
+Nathan Morley
+Nathan Naveen
+Nathan Swann
+natsirt721
+NaturesWitness
+Nbane522
+NBBloodhound
+nchavan70
+Neals
+Nebnis
+NeevAsteria
+neitsa
+Nerezza
+NEricN
+NerosShadow
+nesquik
+nethys
+NetSysFire
+NeviNovat
+new02DAY
+Newman101
+nexusmrsep
+Nhatorama
+Nicholas Connelly
+Nicholas De Nova
+Nicholas Rosswood
+NicholasDV
+Nick Greazaro
+Nick Johnstone
+Nick Owens
+Nick Taylor
+Nicola
+Nicolas Appriou
+Nicu Borta
+nieenden
+Night
+Night-Pryanik
+Night-Sky-To
+Niglow
+niglow
+Nihad2004
+Nijiru
+nikheizen
+Nikita Vanku
+nikitOS4323
+Nikolay Ekaterinin
+Nindows
+ninjagamer76
+Nioca
+Nirnael
+nkall
+Noah Snelson
+NoahGoldFox
+nobrakal
+nocico
+NoCreativeNames
+Noctifer-de-Mortem
+NoddingCrow
+nonymous
+Noodle
+nopen
+nopenoperson
+noppa354
+Norion
+Norman B. Lancaster
+Norman Rauschen
+nornagon
+Noroji
+NorseFTX
+Norwaivhi
+NotDucc
+NotFuji
+notquitethere
+NotSeawhite
+Nova
+Novacat
+np-vortex
+np4Huk
+nrfowler
+nshcat
+nsklaus
+Nullsrc
+Nulman
+Numbuh474
+Nyghtrid3r
+Nymall
+o175
+occulti
+Octav "Narc" Sandulescu
+Octav Sandulescu
+Oddbjørn Olsen
+OddSkollar
+Oddzball
+Ofek
+Ola Tuvesson
+Olanti
+olanti-p
+Olaroll
+olati-p
+OlderMoldberg
+OldFriendEr
+oldlaptop
+Oleg
+Oleg Antipin
+Oleksii Filonenko
+Oliver Jowett
+Olteanu Costin
+olteanu Costin
+omahs
+OmegaCenti
+OmniscientQ
+ongsiakomiguel
+ontoclasm
+onura46
+oosyrag
+Ordasto
+Oren Audeles
+OrenAudeles
+origamiwolf
+OromisElf
+orzogc
+osuphobia
+Oto
+OtpalTS
+OvenBaker
+Owen Diamond
+Owlblocks
+Owlfren
+Ozone
+OzoneH3
+P0T0S
+p4nc4k3z
+Paleiste
+PandaBlyat
+Pankaj Patil
+Papaya Plan
+Paperbell
+Paprika-H
+paroid01
+patq911
+Patrick Griffis
+Patrik Stridvall
+PatrikLundell
+patternoia
+Patternsheep
+Paul Bransford
+Paul Fenwick
+Paul Harvey
+Paul R
+Paulo Tozzo
+Pausbrak
+Pavel
+pawnishoovy
+pcnut
+Peak
+pehamm
+peperov
+PerfectlyInternal
+Perry
+Perry Fraser
+Perset
+personjerry
+pervertedPistachio
+pescepalla
+Pete
+Pete Goodfellow
+Peter Hamm
+Peter Lacey-Bordeaux
+Peter Tran
+Peter Wedder
+peter4370
+PeterJacobson337
+Petr Onderka
+pfj
+phaethonfire
+Phantom Voltage
+phantom-voltage
+phelieros
+phenomphear
+phi2dao
+phil
+Phil Rutschman
+Philipp Grosenick
+Photoloss
+Physics Enthusiast
+PiCroft
+Pieman492
+Pierre-David Belanger
+Pierre-David Bélanger
+Pierre-David Bélanger
+pimms
+Piotr S. Staszewski
+pipehat
+Pipeyume
+PiscotOficial
+pisskop
+pitrdevries
+placeholdertext
+PlasticPhoenix
+Playyne
+plazma-rush
+PltSgtMac
+PlutusPleion
+PNR1911
+poaw43
+Podesta
+poklj
+PolygonalPerson
+Poragon
+portajohn
+Positronic-Girl
+Pouar
+pr0digy1120
+Pr0man
+prajyot
+prharvey
+Priyansh Singh
+procrustesmethod
+Procyonae
+ProfitX10
+ProfoundDarkness
+ProgrammerForFun
+ProjectMithril
+PropaneSoup
+Proxima-b
+prutschman
+Pseudogeist
+pshepjr
+Psithief
+psuedolet
+Psychodata
+Pulkit Mittal
+Pupsi Mupsi
+Pupsi-Mupsi
+Putnam3145
+Pär Karlsson
+qriaa
+Qrox
+QuantumTangler
+QuartzMech
+Quietust
+Quinn Cypher
+QuintusAquila
+R. Stephens Summerlin
+r7st
+Rabbit
+Rabblerouser
+Rachel Bousfield
+RadaRadaRada
+radekrudak
+RadHazard
+Radiown
+Radosław Stanulewicz
+raeflondon
+Raf Geens
+RafeHaab
+Raiksler
+Rail Runner
+Rail-Runner
+railmonkey
+rainbowjose
+raithwind
+ralreegorganon
+Ram-Z
+Ramza13
+RamziDiehs
+RandDenner
+random-cdda-modder
+randomtyper
+RangerFromBaja
+Ranik
+Ranik-Ortega
+RanikOrtega
+Raphael Bosshard
+Raphael Sofaer
+RarkGrames
+Rasengetsu
+Rasmus
+Rasmus Eide
+Rat Bastard
+ratbag
+Rathner
+ratratrat
+Ratul Saha
+Raven2236
+Rawng
+Raymond Elias
+Rayvien
+rchliu
+rdittrich97
+Reaper
+Reaper-Of-Souls
+Reaper42
+Reclusive-reptile
+Red Shakespeare
+RedBloodCat
+reddragon7799
+redice99
+redpenguiney
+redrosedialtone
+RedShakespeare
+Redstonize
+Reed Murphy
+Reed Schrier
+reed501
+Regilith
+Regularitee
+Reiner Herrmann
+RelMayers
+Relyksboa
+remuluson2
+RenechCDDA
+Resok
+RetroStoat
+Retuza
+reusityback
+Reuvin
+Rewryte
+RexWolf163ru
+ReynTheLord
+rGhede
+Rhxydos
+Richard Blonski
+Richard Walmsley
+richardyangran
+Rick Luddy
+Rick Umali
+RickyVanz
+rimean-git
+RipleyTom
+Risuga
+Rivet
+Rivet-the-Zombie
+rivet-the-zombie
+RJ Costanzo
+rj8216
+Rjtheperson
+RoachLoach
+roaringjohn
+Rob Bolton
+Rob Goodberry
+Rob Kuijper
+Rob Palkowski
+Robert
+Robert Amour
+Robert Machmer
+Robert Maupin
+Robert O'Shea
+Robert Sørlie
+Robert T
+Robert Tisdale
+RobertoRobot
+RobertoVGoulart
+Robik81
+Robob27
+robob27
+Rocket-F-1024
+RocketPapaya413
+Rod Serling
+Rod99
+Rod995
+Rogal-Dorn
+Rogue Yun
+RogueNova1
+RogueYun
+rogueyun
+Rohan Hendrik Jotz-Lean
+rohanlean
+RojasRakes
+Roman Melnik
+Roman Prilipskii
+Romkuma
+romkuma
+Ronald Coppieters
+root
+Rorkh
+RosaEscura
+RosieMcCattail
+roushguy
+Rovalen
+Roy Berube
+Roy Jérémie
+RoyalFox
+RoyBerube
+rselias
+rsulli55
+rtisdale
+rtxyd
+rty275
+Ruminator24
+Ruslan Bekenev
+Ruslan K
+rusmal
+Russell Hampton
+RustyPotato
+Ryan
+ryan
+Ryan Aldrich
+Ryan Breuer
+Ryan Good
+Ryan Hanson
+Ryan McManaman
+Ryan Sullivant
+Ryan7251
+RyanMcManaman
+ryanufl
+Ryder Hansen
+ryvn
+Rémy Roy
+Rémy roy
+s
+s203258
+s7eampunk
+Sab Pyrope
+SabrinaMori
+sacrificerXY
+sadenar
+Sage Barton
+sagethor
+sah4001
+Saicchi
+Saint of Grey
+Saint-of-Grey
+SaintCirno9
+Sakuya
+Salganos
+saltmummy626
+Salty Panda
+Sam
+Sam Biggins
+Sam Hollyer
+SamGondra
+Samir Benmendil
+Samuel Berry
+Samuel Wilson
+SandNoodles
+SandwichPie
+sanfordmadness
+Santos
+SantosValourion
+SariusSkelrets
+satheon
+satheon49
+Sathra225
+saTo
+Saumya
+saurocyte
+SavageBishop
+Savidiy
+sayke
+scarf
+scarf005
+SchillingCodes
+Schmitz, Jascha
+schoolcf
+schraubchen
+Scischm
+Scorch-Mechanic
+Scott Carter
+ScottEllis1
+ScritchFox
+Scrivener07
+scrubs2009
+Sean "Chezzo" Osman
+Sean Albert Serpa
+Sean Crotty
+Sean Serpa
+SeanMirrsen
+SeanWiig
+Seb
+Sebastian
+Sebastian Lundgren
+Sebastian Willenbrink
+Secret-Cisco
+secretstamos
+SegaSaturnity
+Senarce
+SenpaiSlime
+Senrain
+sergeirocks100
+Sergey
+Sergey Alirzaev
+Sergey Lem
+Sergey Popov
+Sergio Duran
+Serhiy Zahoriya
+serv-inc
+Seth
+Seth Simon
+sethsimon
+SeventhSandwich
+ShadeOfDead
+Shadestyle
+shadowonwhite
+ShadowZero
+Shangxin-07
+sharpneli
+ShenMian
+Shewelest
+Shigeo
+Shimon Karpesh
+shimt
+Shinino
+ShnitzelX2
+Shoes01
+shoozzzh
+Shotgunface
+Shreyas
+Shug
+sick-trigger
+Siersha
+Silencess
+Silfurdreki
+silvadomi
+Simas Toleikis
+Simon Jansson
+SimplisticMind
+Sinistrem
+Sirbab
+SirHoder
+SirPendrak
+SirPiecemaker
+SittingDucken
+Siwen Yu
+Siyalatas
+SkelletStomper
+Skelly-Boi
+sketchywyvern
+Skidborg
+Skippy McSkip
+Skrassh
+SkuliAdams
+SkyBlueFlash
+Skyrunner
+skYYman
+Skyyrunner
+SlackingSleeper
+SleepyJoe2137
+slimeboy460
+Slimyreg
+slitherrr
+slugyslug
+Smissen
+Smolbird
+smolbird
+Snaaty
+sneeze-attack
+snipercup
+Soadreqm
+sodisappointing
+Sofistico
+Sohex
+Solar
+solerante
+solonkovda
+SolventMercury
+SomeDeadGuy
+SomeGuyIGues
+SomeName42
+Someoneman
+somepersondunno
+somerandomlogin
+Somus88
+Son Phan Trung
+sonphantrung
+sophia
+SorensonPA
+Soufian Salim
+soulclump
+SouP
+Soup-de-Loop
+Soupster89
+souricelle
+SourSlime
+Soy
+soychpapalus
+Soyweiser
+Spaceboi
+SpaceLatency
+spacenookie
+SpacePontifex
+SpasmodicReveler
+Spencer Baugh
+Spencer Michaels
+Spleen
+SpongeTheGlaive
+SqFKYo
+Squishums
+SrGnis
+ssorpg
+Stadler76
+Standing-Storm
+starpolemic
+StaticSifting
+Steffen
+Stephane Chauveau
+Stephen Jones
+Stephen Pittman
+steve
+Steve Brand
+Steven Casper
+Steven Noonan
+Steven Santana
+Steven Wu
+Stevensonz
+Stone94
+StrangerState
+strangie
+strategictraveler
+strategineer
+StraySilverFox
+Stretop
+StringhamEthan
+Stu33
+stuart
+stubkan
+Stéphane Travostino
+SuddenEyePuncture
+sulyi
+Sumguy62
+SunshineDistillery
+Supernoob0122
+SurFlurer
+Surflurer
+Surma
+Suseika
+Sutremaine
+Svatopluk1
+Sven "qoreQyaS" Grewe
+Sven Grewe
+Sven-Hendrik Haase
+SwagNaut
+Swatch
+swofle
+swolfsg
+Szara/ManOfHonor
+Szymon Drenda
+Sơn Phan Trung
+T. Carl Beery
+taatu
+TaiGambol
+taiyu
+Taku
+talktips
+tallhatguy
+talltitanicc
+Talvan
+Tamior
+Tamiore
+Tang Ke
+TannHaals
+Taraq
+tasetase
+tatref
+tcl
+Teacher-Tim
+teackot
+Tealc
+TealcOneill
+TechyBen
+Ted Wright
+teh-sam
+Tektolnes
+ten-10
+tenmillimaster
+TenthSpeedWriter
+Termineitor244
+Tero Laxström
+terribleperson
+Terrorforge
+Test-User9182
+Testudo-Cultu
+tex111
+Texafornian
+TGWeaver
+thaelina
+Tharn
+That1Git
+ThatIdiotMonro
+The Darkling Wolf
+the merchant
+The Shadow Ferret
+The Stick
+The SzQ
+the-unknownperson
+The13thRonin
+TheAthenaCabin0
+Theawesomeboophis
+TheDarklingWolf
+TheDarkMaster13
+TheDefend
+thefancyyeller
+TheFlame52
+TheFreckle
+TheFurTrapper
+TheGoatGod
+TheGrifter
+TheJinxleet
+TheKFB
+themaster567
+TheMasterGear
+TheMrMomo
+TheMurderUnicorn
+TheNineRings
+TheNotSoHuman
+TheOneTrueEagleShark
+ThePirate42
+ThePotatomancer
+TheRoyalAssassin
+TheSaddestGoomba
+TheSalamanderDJ
+TheShadowFerret
+thesharkdude
+TheTypoMaster
+Theundyingcode
+TheVagrantKnight
+theyareclose
+thickmilk
+ThinkInvisible
+Thomas
+Thomas Baugher
+Thomas Kirsten
+Thomas Wisneski
+thor-kiessling
+thorondir
+thquinn
+thunderwarrior
+Thuztor
+Thwap
+ti360gh
+Tiefoone
+Tim Leuenberger
+Tim Nordenfur
+Tim Pollard
+Timonkeyn
+Timothy M Pollard
+Timothy O'Reilly
+Timothy Strimple
+tinkerng
+tinukedaya
+Tiny Hippo
+TireExaminer
+Tivec
+tivec
+TJKing293
+TK
+tm
+TobalJackson
+TOC Generator
+Tolin Kalin
+Tom Quinn
+Tom Richardson
+Tomas Roberto Scheel
+Tomas Scheel
+Tomas Volka
+tomkuba
+Tommy
+Tomo
+Tonkatsu
+tonlage
+Tony
+Toothspit
+topherclay
+tornikeo
+Torres84f
+ToxiClay
+TR Staake
+TranquilMarmot
+Trapper John
+travis-racisz
+Tread4
+Treah
+Treah Blade
+Treahblade
+treahblade
+trinsic
+Trioct
+trioct
+triper-sk
+Tsu
+tsulh
+Tsunder
+tucker
+Tung Nguyen
+Turtlicious
+Tuğsan
+tvm
+Tykato
+Tyler Merta
+Tyler Reisinger
+Tyler Wood
+typeryougishiki
+U-LAPTOP-BJ9IBM1T\Surre
+U-N\N
+U-THEFACEBOOK\akrieger
+ubuntu
+UmbralReaper
+umsretuza
+Ungen11
+unikmhz
+Unknown
+unknown
+UnknownRori
+Ununsept117
+Uranoclaire
+UrbanCMC
+UrbanKeel
+UristMcSharkbait
+UriyaBA
+user
+ussdefiant
+ussdefiant60
+utunnels
+Uvi
+Uviray
+Uwuewsky
+uzername
+v-tl
+vache
+Valase
+Valentin
+Valery Silin
+Valiant
+ValidAQ
+Valuial
+VampyreLord
+Vamshi Krishna
+VanSHOE
+Varian
+VarrenKrytor
+Varun Ramesh
+Vasek Escaron Hodina
+vasekhodina
+Vaskritaya
+Vasyan
+Vasyan2006
+vasyan2006
+vbilty
+Vectis99
+Vegar Guldal
+Veid
+Velken
+Venera3
+venum4k
+venvenvenvenvenvenven
+Veraghin
+verate
+veryinky
+Veskaida
+vetal l
+VGCrow
+Vgoloshivskiy
+Victor Gomes
+Victoria Eastep
+victorknox
+Vidar Engh Skaugen
+Viktor Matthys
+VileReviled
+vilivi
+Vilmos Zsombor Tánczos
+vincent
+Violent Tormentor
+Violet Catanese
+vipches
+Viss Valdyr
+Vitaliy Andrianov
+Vitor HP Bittencourt
+VitreousEyes110
+Vlad
+Vladimir Kovalenko
+Vladimir Masarik
+Vladislav Chechyotkin
+Vladislav Shtepin
+Vladmirangel
+Vlasov Vitaly
+vmmmviii
+Void-Seeker
+Voker57
+VoleurVolant
+Volkov Sergey
+Vollch
+Vollinger
+vollinger
+voskhod
+Voskhod-1
+Voskhod-DDA
+Vostokapollo
+votagif
+vrs
+Vsevolod-Shustov
+vyrondrosos
+VZIKL
+Waladil
+wapcaplet
+Warriorcat49
+Water_Moon
+wave
+waveyl
+waxcatape
+Waylon Cude
+WeisserRitter
+Welp
+werty1124
+Whales
+whales
+Whaley
+WhaleYogurt
+whatdice
+WhiteCloud0123
+whjms
+widelec
+Willenbrink
+Williham Totland
+Williham Williham Totland
+Willow
+WillyGalleta
+Wind Shodow
+Winged
+WingedZed
+Wishbringer
+WizardOfOoo
+wladimir frank
+Woe
+wojciech krysiak
+Wokko1
+woodsnip
+work
+wormingdead
+WostK
+Wouter van Kesteren
+woutersparre
+WrenchInThePlan
+Wulfe813
+Wurf
+Wuzzy
+wwkk222208
+Wyattwashere
+Wyghab
+Wyrdean
+x-qq
+Xaleth
+xalgenos
+xanderrootslayer
+Xanmyral
+Xantrim
+Xaritscin
+xcdxbaxa9
+Xelat84
+Xenoamor
+Xenomedes
+Xenomedes of Gimhae
+Xenomorph-III
+Xerenogan
+xerenogan
+Xerxius
+Xhuis
+Xiao-Ping Huynh
+Xion350
+Xnfinity
+Xommers
+xottoplus
+Xpyder
+xuv
+xuvatilavv
+Xygen
+XygenSS
+Xyzarach
+y2s1982
+y2s82
+YakumoChen
+Yan
+Yan V
+Yangtse Su
+yanpisani
+Yaroslav
+Yclept Nemo
+Ygdrad
+Yinyang107
+ymber
+yobbobanana
+yoink
+Yoosuk Sim
+YoungBlood
+YoungBlood01
+Your Name
+Your Name Here
+YourCompanionCube
+yowshi
+yuganxia
+Yukari Yakumo
+YukariMindGap
+Yunatan
+yunatan
+YuriNikolai
+YuRukia
+YuukiZorah
+zach
+Zach Meyer
+Zach Morgan
+zach.johnson
+Zachary
+Zachary Johnson
+zachary-kaelan
+Zack
+Zack Hovatter
+Zack Shoylev
+zacklucky7
+zantanzuken
+Zanthra
+Zapafaz
+Zaraka
+Zaweri
+Zaweri Runewright
+ZehCastro
+Zephanos
+Zephyrflow
+zephyrflow
+ZephyrRivalry
+Zero
+zeroDivisible
+ZeroInternalReflection
+Zeropol
+zeropol
+Zetsukaze
+Zetsumei45
+zfullmer9
+Zhan Avesna
+Zhid13
+Zhilkin Serg
+ZhilkinSerg
+ZhilkinSergerg
+Zhilyaev
+ZigVert
+Zireael07
+zixq
+zj44
+Zlorthishen
+zngurj
+zombie-kitty
+zombiethoughts
+ZombieZilla
+Zoraman26
+Zorbeltuss
+zoshkalin
+zuhukanah
+Zukulini
+zwa73
+zwparchman
+Zyzarda
+Ákos Sülyi
+Álvaro
+Álvaro Muñoz
+Προσυεωεννιι
+Марк Хаос
+Тимур Кашафутдинов
+Գրիկոր Մ
+落子
+远方旅者
+闲者

@@ -14,9 +14,17 @@ CDDA's primary code/content license is Creative Commons Attribution-ShareAlike 3
 
 中文：本项目建立于 CDDA 官方 0.I-1 源码之上，保留原版来源及版权声明。原版主体采用 CC BY-SA 3.0，部分文件另有独立许可证，不能简单宣称所有内容都是本项目原创或都适用同一许可。
 
+### Contributors and source history / 贡献者与源码历史
+
+Whales created Cataclysm. See [individual CDDA author credits](../UPSTREAM_AUTHORS.txt), the [in-game credits](../data/credits/en.credits), the [original notices](../UPSTREAM_LICENSE.txt) and the [upstream history](https://github.com/CleverRaven/Cataclysm-DDA/commits/7b2efa5cea38e4d4d97dd0e63b28b9148623da59/).
+
+The restored branch starts from the original CDDA 0.I-1 history. [The first Modern Mode change](https://github.com/Slime11123/cdda-modern-mode/commit/b87d96f9d38e48f40703b02d69eea3c559f53a21) shows the difference from that release. Published tags through a0.8.0 keep their original hashes. [This commit map](HISTORY.tsv) pairs the old main commits with their restored equivalents. The file trees match at every pair. The original signature on 770d3bbe remains on the tagged commit only.
+
+原作由 Whales 创作。[上游作者名单](../UPSTREAM_AUTHORS.txt)和[游戏鸣谢](../data/credits/zh_CN.credits)记录了 CDDA 社区的贡献。恢复后的分支保留了官方 0.I-1 的提交历史。旧标签保持原样，可通过[提交对照表](HISTORY.tsv)查找对应的新提交。基于旧历史开发的分支请在新分支上移植自己的改动，避免合并整段旧历史。
+
 ## 2. Modern Mode modifications / 改造
 
-CDDA Modern Mode introduces experimental first-person 3D rendering, control and UI adaptations, and related tests and documentation. Existing CDDA code/content remains attributable to the original project and contributors. When distributing adaptations of CC BY-SA 3.0 material, retain attribution, identify modifications and comply with the applicable ShareAlike requirements. For files under other licenses, follow those licenses individually.
+Slime11123 and Modern Mode contributors adapted CDDA for 3D rendering, modern controls and UI, real-time play and multiplayer. The adaptation of CC BY-SA 3.0 material is shared under [CC BY-SA 3.0](https://creativecommons.org/licenses/by-sa/3.0/). Other components retain their own terms. Existing CDDA code/content remains attributable to the original project and contributors. When distributing adaptations of CC BY-SA 3.0 material, retain attribution, identify modifications and comply with the applicable ShareAlike requirements. For files under other licenses, follow those licenses individually.
 
 Do not remove upstream contributor credits or copyright headers. The project is unofficial and has no endorsement from the CDDA maintainers.
 
@@ -46,6 +54,7 @@ The player mesh simplifier uses [meshoptimizer 0.25](https://github.com/zeux/mes
 
 ## 5. Release checklist / 对外发布要求
 
+- Include UPSTREAM_AUTHORS.txt and UPSTREAM_LICENSE.txt at the package root, data/credits/, docs/UPSTREAM_README.md, docs/HISTORY.tsv and this file. Verify them in the extracted archive.
 - Keep all applicable `LICENSE*` files and upstream attribution when distributing source or binaries.
 - Explain that this is an unofficial CDDA 0.I-1-derived modification, and label the version and experimental status clearly.
 - Audit every included third-party tileset, shader, font, sound and binary dependency independently.

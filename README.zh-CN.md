@@ -2,7 +2,9 @@
 
 **让《大灾变：浩劫余生》（CDDA）拥有第一人称 3D 画面与现代化操作。**
 
-> **AI 生成项目声明：** 本项目由 OpenAI GPT 生成并协助开发，基于 CDDA 官方 **0.I-1（Ito-1）** 源码独立开发。项目性质：**非官方社区独立衍生项目**。
+> **原作署名**　Whales 创作了 Cataclysm。[CDDA 贡献者](UPSTREAM_AUTHORS.txt) 共同开发了[《大灾变：浩劫余生》0.I-1](https://github.com/CleverRaven/Cataclysm-DDA/tree/7b2efa5cea38e4d4d97dd0e63b28b9148623da59)。主体采用 [CC BY-SA 3.0](https://creativecommons.org/licenses/by-sa/3.0/)，另见[原版许可声明](UPSTREAM_LICENSE.txt)。
+>
+> **非官方改编**　Slime11123 使用 OpenAI GPT 生成代码并辅助开发 Modern Mode 的新增功能，包括 3D 渲染、现代操作、实时玩法和多人联机。[改动与署名](docs/ATTRIBUTION.md)
 
 [English](README.md) · [**下载 Windows 游戏**](https://github.com/Slime11123/cdda-modern-mode/releases/tag/a0.8.0) · [提交问题反馈](https://github.com/Slime11123/cdda-modern-mode/issues) · [开发状态](docs/DEVELOPMENT_STATUS.md)
 
@@ -123,7 +125,7 @@ CDDA 原始项目与贡献者见 [CleverRaven/Cataclysm-DDA](https://github.com/
 
 如果你引用、复用或改编 CDDA Modern Mode 的新增或修改代码，请在你的 README、鸣谢页或随附文档中注明来源，并附上本仓库链接。方便的话，也请链接到你使用的具体文件或提交，便于读者追溯。
 
-推荐署名：**源码来源：[CDDA Modern Mode（Slime11123 及项目贡献者）](https://github.com/Slime11123/cdda-modern-mode)。**
+推荐署名　[《大灾变：浩劫余生》](https://github.com/CleverRaven/Cataclysm-DDA)由 Whales 和 [CDDA 贡献者](UPSTREAM_AUTHORS.txt)共同创作，Slime11123 及其他项目贡献者将其改编为 [CDDA Modern Mode](https://github.com/Slime11123/cdda-modern-mode)。适用的 CDDA 改编内容按 [CC BY-SA 3.0](https://creativecommons.org/licenses/by-sa/3.0/) 共享，其他组件见[单独声明](docs/ATTRIBUTION.md)。
 
 请保留适用的版权、许可证及上游 CDDA 署名声明。发布修改后的代码时，请注明改动，并遵循相关文件适用的许可证，包括适用时的相同方式共享条款。本说明不增加许可证以外的限制。
 
