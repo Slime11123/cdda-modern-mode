@@ -32,6 +32,7 @@
 #include "sdltiles.h"
 #include "string_formatter.h"
 #include "ui_manager.h"
+#include "uilist.h"
 #include "zzip.h"
 
 extern std::unique_ptr<cataimgui::client> imclient;
@@ -184,9 +185,22 @@ class browser : public cataimgui::window
         std::vector<int> filtered;
         int selected = -1;
         std::optional<world_action> action;
+        bool choose_character = false;
 
         bool can_load() const {
             return selected >= 0 && entries[selected].save.has_value();
+        }
+
+        bool can_create() const {
+            return manage && selected >= 0 && entries[selected].world->world_saves.empty();
+        }
+
+        void confirm() {
+            if( can_create() ) {
+                choose_character = true;
+            } else if( can_load() ) {
+                action = world_action::load;
+            }
         }
 
         browser( const std::string &world, bool manage, const std::string &preferred_world ) :
@@ -494,22 +508,20 @@ class browser : public cataimgui::window
             } );
             ImGui::Text( fp3d_ui::text( "%d saves", "%d 个存档" ), save_count );
             ImGui::SameLine();
-            const bool create_character = manage && selected >= 0 &&
-                                          entries[selected].world->world_saves.empty();
-            const char *button = create_character ? fp3d_ui::text( "Create Character", "创建角色" ) :
+            const char *button = can_create() ? fp3d_ui::text( "Create Character", "创建角色" ) :
                                  manage ? fp3d_ui::text( "Enter Game [Enter]", "进入游戏 [Enter]" ) :
                                  fp3d_ui::text( "Load Save [Enter]", "读取存档 [Enter]" );
             const float button_width = ImGui::CalcTextSize( button ).x +
                                        ImGui::GetStyle().FramePadding.x * 2;
             ImGui::SetCursorPosX( std::max( ImGui::GetCursorPosX(),
                                            ImGui::GetWindowContentRegionMax().x - button_width ) );
-            ImGui::BeginDisabled( !create_character && !can_load() );
+            ImGui::BeginDisabled( !can_create() && !can_load() );
             ImGui::PushStyleColor( ImGuiCol_Button, panel_color( primary ) );
             ImGui::PushStyleColor( ImGuiCol_ButtonHovered, panel_color( primary_hover ) );
             ImGui::PushStyleColor( ImGuiCol_ButtonActive, panel_color( primary ) );
             ImGui::PushStyleColor( ImGuiCol_Border, panel_color( accent ) );
             if( ImGui::Button( button ) ) {
-                action = create_character ? world_action::create_character : world_action::load;
+                confirm();
             }
             ImGui::PopStyleColor( 4 );
             ImGui::EndDisabled();
@@ -550,6 +562,29 @@ void record()
     }
 }
 
+static std::optional<world_action> character_menu()
+{
+    uilist menu;
+    menu.title = fp3d_ui::text( "Create Character", "创建角色" );
+    menu.entries.emplace_back( 0, true, MENU_AUTOASSIGN, fp3d_ui::text( "New character", "新建角色" ) );
+    menu.entries.emplace_back( 1, true, MENU_AUTOASSIGN,
+                               fp3d_ui::text( "Load saved character", "读取保存角色" ) );
+    menu.entries.emplace_back( 2, true, MENU_AUTOASSIGN,
+                               fp3d_ui::text( "Random character", "随机角色" ) );
+    menu.entries.emplace_back( 3, true, 'q', fp3d_ui::text( "Back", "返回" ), c_yellow, c_yellow );
+    menu.query();
+    switch( menu.ret ) {
+        case 0:
+            return world_action::create_character;
+        case 1:
+            return world_action::load_template;
+        case 2:
+            return world_action::random_character;
+        default:
+            return std::nullopt;
+    }
+}
+
 static std::optional<world_selection> browse_impl( const std::string &world, bool manage,
         const std::string &preferred_world )
 {
@@ -560,10 +595,15 @@ static std::optional<world_selection> browse_impl( const std::string &world, boo
     while( panel.get_is_open() && !panel.action ) {
         ui_manager::redraw();
         if( panel.action || !panel.get_is_open() ) { break; }
+        if( panel.choose_character ) {
+            panel.choose_character = false;
+            panel.action = character_menu();
+            continue;
+        }
         const auto action = input.handle_input( 33 );
         if( action == "QUIT" ) { break; }
         if( !ImGui::GetIO().WantTextInput ) {
-            if( action == "CONFIRM" && panel.can_load() ) { panel.action = world_action::load; }
+            if( action == "CONFIRM" ) { panel.confirm(); }
             if( action == "UP" || action == "DOWN" ) { panel.move( action == "UP" ? -1 : 1 ); }
             if( action == "PAGE_UP" || action == "PAGE_DOWN" ) { panel.move( action == "PAGE_UP" ? -8 : 8 ); }
         }

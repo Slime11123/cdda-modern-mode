@@ -17,7 +17,7 @@ inline bool matches_save_mode( const std::optional<world_simulation_mode> filter
 }
 
 enum class world_action {
-    load, manage_world, create_character
+    load, manage_world, create_character, load_template, random_character
 };
 struct world_selection {
     world_action action;

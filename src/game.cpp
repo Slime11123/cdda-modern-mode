@@ -820,8 +820,7 @@ void game::reenter_fullscreen()
 bool modern_realtime_preview_available()
 {
 #if defined(TILES) && defined(ENABLE_FP3D)
-    const char *enabled = std::getenv( "CDDA_REALTIME_PREVIEW" );
-    return enabled && enabled[0] == '1' && enabled[1] == '\0';
+    return true;
 #else
     return false;
 #endif

@@ -20,7 +20,6 @@ def run_tank_case(executable: Path, compressed: bool) -> None:
 
 def run_phases(executable: Path, compressed: bool, keep: bool, fixture: str, phases: tuple) -> None:
     env = os.environ.copy()
-    env["CDDA_REALTIME_PREVIEW"] = "1"
     for key, value in (("CDDA_TEST_SOLO_KEEP", keep),
                        ("CDDA_TEST_SOLO_COMPRESSED", compressed)):
         if value:

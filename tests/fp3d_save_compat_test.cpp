@@ -49,6 +49,11 @@
 #include "zzip.h"
 #include "rng.h"
 
+TEST_CASE( "modern_realtime_worlds_are_playable_by_default", "[simulation_mode]" )
+{
+    CHECK( modern_realtime_preview_available() );
+}
+
 TEST_CASE( "load_world_filters_saves_by_simulation_mode", "[save_mode_filter]" )
 {
     using fp3d_save_preview::matches_save_mode;

@@ -2299,9 +2299,14 @@ bool main_menu::opening_screen()
                                     }
                                     break;
                                 case world_action::create_character:
-                                    sel2 = 0;
+                                case world_action::load_template:
+                                case world_action::random_character: {
+                                    restore_on_out_of_scope restore_selection( sel2 );
+                                    sel2 = chosen->action == world_action::load_template ? 1 :
+                                           chosen->action == world_action::random_character ? 2 : 0;
                                     start = new_character_tab( chosen->world );
                                     break;
+                                }
                             }
                             if( start ) {
                                 break;
@@ -2367,13 +2372,15 @@ bool main_menu::new_character_tab( const std::string &worldname )
             return false;
         }
         while( true ) {
-            uilist mmenu( _( "Choose a preset character template" ), {} );
+            uilist mmenu;
+            mmenu.text = _( "Choose a preset character template" );
             mmenu.border_color = c_white;
             int opt_val = 0;
             for( const std::string &tmpl : templates ) {
                 mmenu.entries.emplace_back( opt_val++, true, MENU_AUTOASSIGN, tmpl );
             }
-            mmenu.entries.emplace_back( opt_val, true, 'q', _( "<- Back to Main Menu" ), c_yellow, c_yellow );
+            mmenu.entries.emplace_back( opt_val, true, 'q', worldname.empty() ? _( "<- Back to Main Menu" ) :
+                                        fp3d_ui::text( "Back", "返回" ), c_yellow, c_yellow );
             mmenu.query();
             opt_val = mmenu.ret;
             if( opt_val < 0 || static_cast<size_t>( opt_val ) >= templates.size() ) {
@@ -2399,7 +2406,8 @@ bool main_menu::new_character_tab( const std::string &worldname )
                     world_generator->set_active_world( nullptr );
                 } );
                 g->gamemode = nullptr;
-                WORLD *world = world_generator->pick_world();
+                WORLD *world = worldname.empty() ? world_generator->pick_world() :
+                               world_generator->get_world( worldname );
                 if( !can_enter_world( world ) ) {
                     continue;
                 }
