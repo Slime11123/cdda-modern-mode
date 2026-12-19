@@ -135,26 +135,22 @@ void WORLD::refresh_character_saves()
     // Use exactly the suffix that game::load will open. In particular, never
     // offer an interrupted .sav.zzip.tmp compaction as a second character.
     std::string suffix = SAVE_EXTENSION;
-    if( live && has_compression_enabled() ) {
+    if( has_compression_enabled() ) {
         suffix += zzip_suffix;
     }
     world_saves.clear();
-    for( const cata_path &file : get_files_from_path( suffix, folder_path(), false, live ) ) {
+    for( const cata_path &file : get_files_from_path( suffix, folder_path(), false, true ) ) {
         const std::string name = file.get_unrelative_path().filename().u8string();
-        if( !live ) {
-            world_saves.push_back( save_t::from_base_path( name.substr( 0, name.find( SAVE_EXTENSION ) ) ) );
-            continue;
-        }
         if( name.size() <= suffix.size() ||
             !realtime::save_record_present( file.get_unrelative_path() ) ) {
             continue;
         }
         const std::string stem = name.substr( 0, name.size() - suffix.size() );
-        if( stem.front() != '#' || stem.size() == 1 ) {
+        if( stem == "#" || ( live && stem.front() != '#' ) ) {
             continue;
         }
         const save_t candidate = save_t::from_base_path( stem );
-        if( !candidate.decoded_name().empty() && candidate.base_path() == stem ) {
+        if( !candidate.decoded_name().empty() && ( !live || candidate.base_path() == stem ) ) {
             add_save( candidate );
         }
     }

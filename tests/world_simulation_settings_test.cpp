@@ -10754,12 +10754,39 @@ TEST_CASE( "multiplayer_save_recovers_interrupted_publication", "[world][realtim
         std::ifstream( file ) >> result;
         return result;
     };
-    std::ofstream( guest ) << "next";
-    std::ofstream( memory ) << "map";
     std::ofstream( master ) << "fresh";
-    std::ofstream( stage / "old-0" ) << "prior";
     std::ofstream( stage / "previous" ) << "original";
     std::ofstream( stage / "character" ) << "staged";
+    SECTION( "solo master and player recover as one generation" ) {
+        const bool committed = GENERATE( false, true );
+        const bool first_save = GENERATE( false, true );
+        const auto player = root / "solo.sav";
+        std::ofstream( journal ) << "MP1 .realtime-pending-123 1\nMASTER "
+                                 << !first_save << ' ' << ( first_save ? 0 : hash( "original" ) )
+                                 << ' ' << hash( "fresh" ) << '\n';
+        if( first_save ) {
+            REQUIRE( fs::remove( stage / "previous" ) );
+        } else {
+            std::ofstream( player ) << "old";
+        }
+        if( committed ) {
+            REQUIRE( rename_file( stage / "character", player ) );
+        }
+        REQUIRE( realtime::recover_multiplayer_save( root ) );
+        CHECK( fs::exists( master ) == ( committed || !first_save ) );
+        CHECK( fs::exists( player ) == ( committed || !first_save ) );
+        if( committed || !first_save ) {
+            CHECK( read( master ) == ( committed ? "fresh" : "original" ) );
+            CHECK( read( player ) == ( committed ? "staged" : "old" ) );
+        }
+        CHECK_FALSE( fs::exists( journal ) );
+        CHECK_FALSE( fs::exists( stage ) );
+        REQUIRE( realtime::recover_multiplayer_save( root ) );
+        return;
+    }
+    std::ofstream( guest ) << "next";
+    std::ofstream( memory ) << "map";
+    std::ofstream( stage / "old-0" ) << "prior";
     std::ofstream( journal ) << "MP1 .realtime-pending-123 3\n"
                              << "test.guest.json 1 " << hash( "prior" ) << " " << hash( "next" ) << "\n"
                              << "test.explored.json 0 0 " << hash( "map" ) << "\n"
@@ -10909,7 +10936,18 @@ TEST_CASE( "realtime_save_stages_both_records_and_rolls_back_a_failed_replacemen
         }
         REQUIRE( std::filesystem::create_directory( target ) );
         const auto folder = root / "multiplayer";
-        REQUIRE( std::filesystem::create_directory( folder ) );
+        REQUIRE( std::filesystem::is_directory( folder ) );
+        REQUIRE( std::filesystem::is_regular_file( folder / ".publish-lock" ) );
+        // An in-progress publication appearing after prepare must block solo too.
+        {
+            realtime::pending_game_save solo( path, compressed );
+            REQUIRE( solo.prepare( incomplete, incomplete ) );
+            const auto journal = folder / ".publishing";
+            std::ofstream( journal ) << "busy";
+            CHECK_FALSE( solo.commit() );
+            REQUIRE( std::filesystem::remove( journal ) );
+            REQUIRE( realtime::can_quickload( path, compressed ) );
+        }
         const auto guest = folder / "existing.guest.json";
         const auto map_memory = folder / "new.explored.json";
         std::ofstream( guest ) << "prior";

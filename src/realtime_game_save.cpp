@@ -404,7 +404,7 @@ bool recover_publication( const fs::path &world )
     std::string stage;
     size_t count = 0;
     const std::string prefix = ".realtime-pending-";
-    if( !( in >> version >> stage >> count ) || version != "MP1" || count < 2 || count > 4096 ||
+    if( !( in >> version >> stage >> count ) || version != "MP1" || count < 1 || count > 4096 ||
         stage.compare( 0, prefix.size(), prefix ) != 0 || stage.size() == prefix.size() ||
         stage.size() > 48 || stage.find_first_not_of( "0123456789", prefix.size() ) != std::string::npos ) {
         return false;
@@ -558,16 +558,16 @@ bool pending_game_save::commit()
     ready = false;
     const auto folder = master_path.parent_path() / "multiplayer";
     const auto marker = folder / ".publishing";
-    std::optional<publication_lock> guard;
+    // A solo save also replaces two live files. Share the host's publication
+    // lock and journal so recovery never exposes a new master with an old player.
     std::error_code error;
-    if( !records.empty() ) {
-        if( !fs::is_directory( fs::symlink_status( folder, error ) ) || error ) {
-            return false;
-        }
-        guard.emplace( folder );
-        if( !guard->locked() || fs::exists( marker, error ) || error ) {
-            return false;
-        }
+    fs::create_directory( folder, error );
+    if( error || !fs::is_directory( fs::symlink_status( folder, error ) ) || error ) {
+        return false;
+    }
+    const publication_lock guard( folder );
+    if( !guard.locked() || fs::exists( marker, error ) || error ) {
+        return false;
     }
     records.push_back( { master_path, directory / "master", directory / "previous" } );
     // Obtain every rollback copy before touching the first live file.
@@ -577,32 +577,28 @@ bool pending_game_save::commit()
             return false;
         }
     }
-    if( guard ) {
-        const auto intent = directory / "intent";
-        if( !write_record( intent, [&]( std::ostream &out ) {
-            out << "MP1 " << directory.filename().u8string() << ' ' << records.size() << '\n';
-            for( const auto &entry : records ) {
-                const auto before = entry.existed ? fingerprint( entry.previous ) : std::optional<std::uint64_t>( 0 );
-                const auto after = fingerprint( entry.staged );
-                if( !before || !after ) {
-                    out.setstate( std::ios::failbit );
-                    return;
-                }
-                out << ( entry.target == master_path ? "MASTER" : entry.target.filename().u8string() )
-                    << ' ' << entry.existed << ' ' << *before << ' ' << *after << '\n';
+    const auto intent = directory / "intent";
+    if( !write_record( intent, [&]( std::ostream &out ) {
+        out << "MP1 " << directory.filename().u8string() << ' ' << records.size() << '\n';
+        for( const auto &entry : records ) {
+            const auto before = entry.existed ? fingerprint( entry.previous ) : std::optional<std::uint64_t>( 0 );
+            const auto after = fingerprint( entry.staged );
+            if( !before || !after ) {
+                out.setstate( std::ios::failbit );
+                return;
             }
-        } ) || !rename_file( intent, marker ) ) {
-            return false;
+            out << ( entry.target == master_path ? "MASTER" : entry.target.filename().u8string() )
+                << ' ' << entry.existed << ' ' << *before << ' ' << *after << '\n';
         }
-        // From now on even exceptional exits must leave the rollback set intact.
-        keep_backup = true;
+    } ) || !rename_file( intent, marker ) ) {
+        return false;
     }
+    // From now on even exceptional exits must leave the rollback set intact.
+    keep_backup = true;
     const auto finish = [&]() {
-        if( guard ) {
-            keep_backup = !fs::remove( marker, error );
-            if( keep_backup ) {
-                DebugLog( D_WARNING, DC_ALL ) << "Retained multiplayer save journal " << marker.u8string();
-            }
+        keep_backup = !fs::remove( marker, error );
+        if( keep_backup ) {
+            DebugLog( D_WARNING, DC_ALL ) << "Retained realtime save journal " << marker.u8string();
         }
     };
     auto next = records.begin();

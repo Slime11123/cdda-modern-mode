@@ -40,7 +40,7 @@ static std::array<int, max_triggers> triggers_map = {0};
 static std::array<int, max_buttons> buttons_map = {0};
 
 struct task_t {
-    Uint32 when;
+    Uint64 when;
     int button;
     int counter;
     int state;
@@ -53,9 +53,10 @@ static constexpr int triggers_task_index = max_buttons + max_sticks;
 
 static std::array<task_t, max_tasks> all_tasks;
 
-static int repeat_delay = 400;
-static int repeat_interval = 200;
-static int diagonal_detect_delay = 250;
+// SDL3 input events and the scheduler use the same nanosecond clock.
+static constexpr Uint64 repeat_delay = SDL_MS_TO_NS( 400 );
+static constexpr Uint64 repeat_interval = SDL_MS_TO_NS( 200 );
+static constexpr Uint64 diagonal_detect_delay = SDL_MS_TO_NS( 250 );
 
 // SDL related stuff
 static SDL_TimerID timer_id;
@@ -63,16 +64,9 @@ static SDL_Gamepad *controller = nullptr;
 
 static Uint32 SDLCALL timer_func( void *, SDL_TimerID, Uint32 interval )
 {
-    SDL_Event event;
-    SDL_UserEvent userevent;
-
-    userevent.type = SDL_GAMEPAD_SCHEDULER;
-    userevent.code = 0;
-    userevent.data1 = nullptr;
-    userevent.data2 = nullptr;
-
-    event.type = SDL_GAMEPAD_SCHEDULER;
-    event.user = userevent;
+    SDL_Event event{};
+    event.user.type = SDL_GAMEPAD_SCHEDULER;
+    event.user.timestamp = SDL_GetTicksNS();
 
     SDL_PushEvent( &event );
     return interval;
@@ -161,7 +155,7 @@ static int one_of_two( const std::array<int, 2> &arr, int val )
     return -1;
 }
 
-static void schedule_task( task_t &task, Uint32 when, int button, int state )
+static void schedule_task( task_t &task, Uint64 when, int button, int state )
 {
     task.when = when;
     task.button = button;
@@ -179,7 +173,7 @@ static void send_input( int ibtn, input_event_t itype = input_event_t::gamepad )
     last_input = input_event( ibtn, itype );
 }
 
-static void dpad_changes( task_t &task, const std::array<int, 16> &m, Uint32 now, int old_state,
+static void dpad_changes( task_t &task, const std::array<int, 16> &m, Uint64 now, int old_state,
                           int new_state )
 {
     // get rid of unneeded bits
@@ -230,7 +224,7 @@ void handle_axis_event( SDL_Event &event )
 
     int axis = event.gaxis.axis;
     int value = event.gaxis.value;
-    Uint32 now = event.gaxis.timestamp;
+    const Uint64 now = event.gaxis.timestamp;
 
     // check triggers
     int idx = one_of_two( triggers_axis, axis );
@@ -294,7 +288,7 @@ void handle_button_event( SDL_Event &event )
         case SDL_EVENT_GAMEPAD_BUTTON_UP: {
             int button = event.gbutton.button;
             int state = event.gbutton.down;
-            Uint32 now = event.gbutton.timestamp;
+            const Uint64 now = event.gbutton.timestamp;
             task_t &task = all_tasks[button];
             if( state ) {
                 switch( button ) {
@@ -329,7 +323,7 @@ void handle_button_event( SDL_Event &event )
 
 void handle_scheduler_event( SDL_Event &event )
 {
-    Uint32 now = event.user.timestamp;
+    const Uint64 now = event.user.timestamp;
     for( gamepad::task_t &task : all_tasks ) {
         if( task.counter && task.when <= now ) {
             send_input( task.button );

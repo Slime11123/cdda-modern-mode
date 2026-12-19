@@ -1139,11 +1139,12 @@ bool avatar::create( character_type type, const std::string &tempname )
     tab_manager tabs( character_tabs, *this );
 
     const std::string point_pool = get_option<std::string>( "CHARACTER_POINT_POOLS" );
-    pool_type pool = pool_type::FREEFORM;
-    if( point_pool == "multi_pool" ) {
-        // if using legacy multipool only set it to that
-        pool = pool_type::MULTI_POOL;
-    }
+    const pool_type default_pool = point_pool == "multi_pool" ?
+                                   pool_type::MULTI_POOL : pool_type::FREEFORM;
+    pool_type pool = default_pool;
+#if defined(TILES) && defined(ENABLE_FP3D)
+    const bool joining = fp3d_multiplayer::session_phase() == fp3d_multiplayer::phase::creating_guest;
+#endif
 
     switch( type ) {
         case character_type::CUSTOM:
@@ -1167,6 +1168,17 @@ bool avatar::create( character_type type, const std::string &tempname )
                 return false;
             }
 
+#if defined(TILES) && defined(ENABLE_FP3D)
+            if( joining ) {
+                if( pool == pool_type::TRANSFER ) {
+                    popup( "%s", fp3d_ui::text(
+                               "Character transfer templates are not available for multiplayer guests.",
+                               "联机访客不能使用从存档导出的角色转移模板，请选择普通预设。" ) );
+                    return false;
+                }
+                pool = default_pool;
+            }
+#endif
             // We want to prevent recipes known by the template from being applied to the
             // new character. The recipe list will be rebuilt when entering the game.
             // Except if it is a character transfer template
@@ -1243,7 +1255,7 @@ bool avatar::create( character_type type, const std::string &tempname )
     }
 
 #if defined(TILES) && defined(ENABLE_FP3D)
-    if( fp3d_multiplayer::session_phase() == fp3d_multiplayer::phase::creating_guest ) {
+    if( joining ) {
         // Only the host rolls equipment, applies profession bonuses and initializes the avatar.
         return true;
     }

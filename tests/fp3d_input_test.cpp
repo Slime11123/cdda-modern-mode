@@ -15,7 +15,60 @@
 #include "options.h"
 #include "path_info.h"
 #include "realtime_session.h"
+#include "sdl_gamepad.h"
 #include "sdl_wrappers.h"
+
+TEST_CASE( "SDL3 gamepad input retains millisecond delays on the nanosecond event clock",
+           "[sdl_gamepad_timing][nogame]" )
+{
+    restore_on_out_of_scope restore_input( last_input );
+    // The synthetic sequence crosses 2^32 nanoseconds without a real controller or timer.
+    constexpr Uint64 start = SDL_MS_TO_NS( 4250 );
+    const auto tick = [&]( Uint64 elapsed_ms ) {
+        SDL_Event scheduler{};
+        scheduler.user.type = SDL_GAMEPAD_SCHEDULER;
+        scheduler.user.timestamp = start + SDL_MS_TO_NS( elapsed_ms );
+        last_input = input_event();
+        gamepad::handle_scheduler_event( scheduler );
+        return last_input.type == input_event_t::gamepad;
+    };
+
+    SECTION( "buttons wait 400 ms then repeat every 200 ms until released" ) {
+        SDL_Event press{};
+        press.gbutton.type = SDL_EVENT_GAMEPAD_BUTTON_DOWN;
+        press.gbutton.button = SDL_GAMEPAD_BUTTON_SOUTH;
+        press.gbutton.down = true;
+        press.gbutton.timestamp = start;
+        gamepad::handle_button_event( press );
+        CHECK( last_input.type == input_event_t::gamepad );
+        CHECK_FALSE( tick( 1 ) );
+        CHECK_FALSE( tick( 399 ) );
+        CHECK( tick( 400 ) );
+        CHECK_FALSE( tick( 599 ) );
+        CHECK( tick( 600 ) );
+        press.gbutton.type = SDL_EVENT_GAMEPAD_BUTTON_UP;
+        press.gbutton.down = false;
+        press.gbutton.timestamp = start + SDL_MS_TO_NS( 601 );
+        gamepad::handle_button_event( press );
+        CHECK_FALSE( tick( 800 ) );
+    }
+
+    SECTION( "a cardinal stick motion waits 250 ms before emitting input" ) {
+        SDL_Event axis{};
+        axis.gaxis.type = SDL_EVENT_GAMEPAD_AXIS_MOTION;
+        axis.gaxis.axis = SDL_GAMEPAD_AXIS_LEFTX;
+        axis.gaxis.value = 30000;
+        axis.gaxis.timestamp = start;
+        gamepad::handle_axis_event( axis );
+        CHECK_FALSE( tick( 1 ) );
+        CHECK_FALSE( tick( 249 ) );
+        CHECK( tick( 250 ) );
+        axis.gaxis.value = 0;
+        axis.gaxis.timestamp = start + SDL_MS_TO_NS( 251 );
+        gamepad::handle_axis_event( axis );
+        CHECK_FALSE( tick( 450 ) );
+    }
+}
 
 TEST_CASE( "realtime_input_wait_respects_render_and_simulation_deadlines",
            "[fp3d][frame_pacing][nogame]" )

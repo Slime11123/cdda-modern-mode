@@ -23,8 +23,8 @@ std::optional<std::string> startup_character_id( const worldfactory &worlds,
         const std::string &world_name, const std::string &requested = {} );
 // Never reuse an existing character's save slot when starting a new life.
 std::optional<std::string> new_character_save_id( const WORLD &world, const std::string &name );
-// At world discovery, resolve an interrupted multiplayer commit before
-// exposing either the guest roster or the native player archive.
+// At world discovery, resolve an interrupted solo or multiplayer realtime commit
+// before exposing the master, guest roster, or native player archive.
 bool recover_multiplayer_save( const std::filesystem::path &world );
 bool valid_character_record( const JsonObject &record );
 bool valid_master_record( const JsonObject &record );

@@ -121,6 +121,34 @@ static int getopt( main_menu_opts o )
     return static_cast<int>( o );
 }
 
+static std::vector<std::string> character_templates()
+{
+    std::vector<std::string> result;
+    for( std::string path : get_files_from_path( ".template", PATH_INFO::templatedir(), false,
+            true ) ) {
+        path.erase( path.size() - std::strlen( ".template" ) );
+        path.erase( 0, path.find_last_of( "\\/" ) + 1 );
+        result.push_back( path );
+    }
+    std::sort( result.begin(), result.end(), localized_compare );
+    return result;
+}
+
+static int choose_character_template( const std::vector<std::string> &templates,
+                                     const std::string &back )
+{
+    uilist menu;
+    menu.text = _( "Choose a preset character template" );
+    menu.border_color = c_white;
+    int index = 0;
+    for( const std::string &name : templates ) {
+        menu.entries.emplace_back( index++, true, MENU_AUTOASSIGN, name );
+    }
+    menu.entries.emplace_back( index, true, 'q', back, c_yellow, c_yellow );
+    menu.query();
+    return menu.ret;
+}
+
 #if defined(TILES) && defined(ENABLE_FP3D)
 extern std::unique_ptr<cataimgui::client> imclient;
 
@@ -229,7 +257,7 @@ class multiplayer_preview : public cataimgui::window
         }
 
         fp3d_multiplayer::admission_client join_flow;
-        bool create_guest = false;
+        std::optional<character_type> create_guest;
         std::string resume_guest;
         bool cancelled = false;
         std::optional<host_selection> launch;
@@ -663,7 +691,13 @@ class multiplayer_preview : public cataimgui::window
                 if( ImGui::Button( fp3d_ui::text( "Create new character", "创建新角色" ), ImVec2( -1.f, 0.f ) ) ) {
                     join_flow.error.clear();
                     join_flow.failed = false;
-                    create_guest = true;
+                    create_guest = character_type::CUSTOM;
+                }
+                if( ImGui::Button( fp3d_ui::text( "Use a preset character", "使用预设角色" ),
+                                   ImVec2( -1.f, 0.f ) ) ) {
+                    join_flow.error.clear();
+                    join_flow.failed = false;
+                    create_guest = character_type::TEMPLATE;
                 }
                 ImGui::BeginDisabled( join_flow.characters.empty() );
                 if( ImGui::Button( fp3d_ui::text( "Continue existing character", "继续已有角色" ),
@@ -932,7 +966,7 @@ static std::optional<host_selection> show_multiplayer_preview(
         }
         if( panel.create_guest || !panel.resume_guest.empty() ) {
             const on_out_of_scope show_panel( [&] {
-                panel.create_guest = false;
+                panel.create_guest.reset();
                 panel.resume_guest.clear();
             } );
             const std::string scratch = fp3d_identity::uuid();
@@ -956,6 +990,26 @@ static std::optional<host_selection> show_multiplayer_preview(
                 fp3d_multiplayer::guest_creation( false );
             } );
             try {
+                std::string template_name;
+                if( panel.create_guest == character_type::TEMPLATE ) {
+                    const auto templates = character_templates();
+                    if( templates.empty() ) {
+                        popup( fp3d_ui::text(
+                                   "No presets found. Save one in character creation or copy a .template file to:\n%s",
+                                   "没有找到预设。在创建角色时保存预设，或将 .template 文件复制到：\n%s" ),
+                               PATH_INFO::templatedir() );
+                        continue;
+                    }
+                    panel.join_flow.report_preparation( "creating" );
+                    const int selected = choose_character_template( templates,
+                                         fp3d_ui::text( "Back", "返回" ) );
+                    if( selected < 0 || static_cast<size_t>( selected ) >= templates.size() ||
+                        fp3d_multiplayer::view().code.empty() ) {
+                        continue;
+                    }
+                    template_name = templates[selected];
+                    panel.join_flow.report_preparation( "loading" );
+                }
                 {
                     // This path never calls game::load(), which normally closes
                     // the mod loading overlay. Also close it on setup failure.
@@ -971,7 +1025,8 @@ static std::optional<host_selection> show_multiplayer_preview(
                     panel.join_flow.enter( panel.resume_guest );
                 } else {
                     panel.join_flow.report_preparation( "creating" );
-                    if( get_avatar().create( character_type::CUSTOM ) ) {
+                    if( get_avatar().create( *panel.create_guest, template_name ) &&
+                        !fp3d_multiplayer::view().code.empty() ) {
                         panel.join_flow.draft = fp3d_multiplayer::guest_choices( get_avatar() );
                     }
                 }
@@ -1708,15 +1763,7 @@ void main_menu::display_text( const std::string &text, const std::string &title,
 
 void main_menu::load_char_templates()
 {
-    templates.clear();
-
-    for( std::string path : get_files_from_path( ".template", PATH_INFO::templatedir(), false,
-            true ) ) {
-        path.erase( path.find( ".template" ), std::string::npos );
-        path.erase( 0, path.find_last_of( "\\/" ) + 1 );
-        templates.push_back( path );
-    }
-    std::sort( templates.begin(), templates.end(), localized_compare );
+    templates = character_templates();
 }
 
 bool main_menu::start_native_demo_game( game &session )
@@ -2383,17 +2430,9 @@ bool main_menu::new_character_tab( const std::string &worldname )
             return false;
         }
         while( true ) {
-            uilist mmenu;
-            mmenu.text = _( "Choose a preset character template" );
-            mmenu.border_color = c_white;
-            int opt_val = 0;
-            for( const std::string &tmpl : templates ) {
-                mmenu.entries.emplace_back( opt_val++, true, MENU_AUTOASSIGN, tmpl );
-            }
-            mmenu.entries.emplace_back( opt_val, true, 'q', worldname.empty() ? _( "<- Back to Main Menu" ) :
-                                        fp3d_ui::text( "Back", "返回" ), c_yellow, c_yellow );
-            mmenu.query();
-            opt_val = mmenu.ret;
+            const int opt_val = choose_character_template( templates,
+                                worldname.empty() ? _( "<- Back to Main Menu" ) :
+                                fp3d_ui::text( "Back", "返回" ) );
             if( opt_val < 0 || static_cast<size_t>( opt_val ) >= templates.size() ) {
                 return false;
             }
