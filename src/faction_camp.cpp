@@ -642,19 +642,30 @@ static bool extract_and_check_orientation_flags( const recipe_id &recipe,
 }
 
 static std::optional<basecamp *> get_basecamp( npc &p,
-        std::string_view camp_type = "default" )
+        std::string_view camp_type = "default", avatar *founder = nullptr, const std::string &name = {} )
 {
     tripoint_abs_omt omt_pos = p.pos_abs_omt();
     std::optional<basecamp *> bcp = overmap_buffer.find_camp( omt_pos.xy() );
     if( bcp ) {
         return bcp;
     }
-    get_map().add_camp( omt_pos, "faction_camp" );
+    if( founder ) {
+        // map::add_camp records the camp on the primary avatar and migrates its submap.
+        // A guest owns their own known-camp list; the overmap camp is still shared.
+        overmap_buffer.add_camp( basecamp( name, omt_pos ) );
+    } else {
+        get_map().add_camp( omt_pos, "faction_camp" );
+    }
     bcp = overmap_buffer.find_camp( omt_pos.xy() );
     if( !bcp ) {
         return std::nullopt;
     }
     basecamp *temp_camp = *bcp;
+    if( founder ) {
+        founder->camps.insert( omt_pos );
+    } else {
+        temp_camp->query_new_name( true );
+    }
     temp_camp->set_owner( p.get_fac_id() );
     temp_camp->define_camp( omt_pos, camp_type );
     return temp_camp;
@@ -717,24 +728,31 @@ recipe_id base_camps::select_camp_option( const std::map<recipe_id, translation>
     return iter->first;
 }
 
-void talk_function::start_camp( npc &p )
+static auto camp_options( const npc &p )
 {
     const tripoint_abs_omt omt_pos = p.pos_abs_omt();
     const oter_id &omt_ref = overmap_buffer.ter( omt_pos );
     const std::optional<mapgen_arguments> *maybe_args = overmap_buffer.mapgen_args( omt_pos );
-    const auto &pos_camps = recipe_group::get_recipes_by_id( "all_faction_base_types", omt_ref,
-                            maybe_args );
-    if( pos_camps.empty() ) {
-        popup( _( "You cannot build a camp here." ) );
-        return;
-    }
-    const recipe_id camp_type = base_camps::select_camp_option( pos_camps,
-                                _( "Select a camp type:" ) );
-    if( !camp_type ) {
-        return;
-    }
+    return recipe_group::get_recipes_by_id( "all_faction_base_types", omt_ref, maybe_args );
+}
 
-    for( const auto &om_near : om_building_region( omt_pos, 3 ) ) {
+std::vector<std::pair<recipe_id, std::string>> talk_function::camp_types_here( const npc &builder )
+{
+    std::vector<std::pair<recipe_id, std::string>> result;
+    for( const auto &entry : camp_options( builder ) ) {
+        result.emplace_back( entry.first, entry.second.translated() );
+    }
+    return result;
+}
+
+static std::string establish_camp( npc &p, const recipe_id &camp_type, avatar *founder,
+                                   const std::string &name )
+{
+    const tripoint_abs_omt omt_pos = p.pos_abs_omt();
+    if( !camp_options( p ).count( camp_type ) || overmap_buffer.find_camp( omt_pos.xy() ) ) {
+        return _( "You cannot build a camp here." );
+    }
+    for( const auto &om_near : talk_function::om_building_region( omt_pos, 3 ) ) {
         const oter_id &om_type = oter_id( om_near.first );
         if( is_ot_match( "faction_base", om_type, ot_match_type::contains ) ) {
             tripoint_abs_omt const &building_omt_pos = om_near.second;
@@ -742,8 +760,7 @@ void talk_function::start_camp( npc &p )
             if( std::any_of( camps.cbegin(), camps.cend(), [&building_omt_pos]( const basecamp & camp ) {
             return camp.camp_omt_pos() == building_omt_pos;
             } ) ) {
-                popup( _( "You are too close to another camp!" ) );
-                return;
+                return _( "You are too close to another camp!" );
             }
         }
     }
@@ -751,15 +768,45 @@ void talk_function::start_camp( npc &p )
     const ret_val<void> has_vehicle_collision = run_mapgen_update_func( making.get_blueprint(),
             omt_pos, {} );
     if( !has_vehicle_collision.success() ) {
-        popup( _( "%1$s failed to start the %2$s basecamp, %3$s appliance/vehicle seems to be in the way." ),
-               p.disp_name(), making.get_blueprint().str(), has_vehicle_collision.str() );
-        return;
+        return string_format( _( "%1$s failed to start the %2$s basecamp, %3$s appliance/vehicle seems to be in the way." ),
+                              p.disp_name(), making.get_blueprint().str(), has_vehicle_collision.str() );
     }
-    std::optional<basecamp *> camp = get_basecamp( p, camp_type.str() );
+    std::optional<basecamp *> camp = get_basecamp( p, camp_type.str(), founder, name );
     if( camp.has_value() ) {
         for( int tab_num = base_camps::TAB_MAIN; tab_num <= base_camps::TAB_NW; tab_num++ ) {
             std::vector<ui_mission_id> temp;
             camp.value()->hidden_missions.push_back( temp );
+        }
+        return {};
+    }
+    return _( "You cannot build a camp here." );
+}
+
+std::string talk_function::found_named_camp( npc &p, avatar &founder, const recipe_id &type,
+        const std::string &name )
+{
+    if( name.empty() || name.size() > 100 || utf8_wrapper( name ).length() > 25 ||
+        name.find_first_not_of( " " ) == std::string::npos ||
+        std::any_of( name.begin(), name.end(), []( unsigned char c ) {
+            return c < 32 || c == 127 || c == '<' || c == '>';
+        } ) ) {
+        return _( "Enter a camp name (1 to 25 characters)." );
+    }
+    return establish_camp( p, type, &founder, name );
+}
+
+void talk_function::start_camp( npc &p )
+{
+    const auto options = camp_options( p );
+    if( options.empty() ) {
+        popup( _( "You cannot build a camp here." ) );
+        return;
+    }
+    const auto type = base_camps::select_camp_option( options, _( "Select a camp type:" ) );
+    if( type ) {
+        const auto error = establish_camp( p, type, nullptr, {} );
+        if( !error.empty() ) {
+            popup( "%s", error );
         }
     }
 }

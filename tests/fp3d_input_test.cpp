@@ -1,4 +1,5 @@
 #include "fp3d_input.h"
+#include "fp3d_guest.h"
 #include "modern_2d_camera.h"
 #if defined(TILES) && defined(ENABLE_FP3D)
 #include <filesystem>
@@ -17,6 +18,24 @@
 #include "realtime_session.h"
 #include "sdl_gamepad.h"
 #include "sdl_wrappers.h"
+
+TEST_CASE( "multiplayer_guest_escape_routes_to_overlay_work_or_pause", "[guest_escape][nogame]" )
+{
+    using namespace fp3d_multiplayer;
+    int cancel_checks = 0;
+    bool working = true;
+    const auto cancel = [&] {
+        ++cancel_checks;
+        return working;
+    };
+    CHECK( route_guest_escape( true, true, cancel ) == guest_escape::ignore );
+    CHECK( route_guest_escape( false, true, cancel ) == guest_escape::dismiss_overlay );
+    CHECK( cancel_checks == 0 );
+    CHECK( route_guest_escape( false, false, cancel ) == guest_escape::cancelled_work );
+    working = false;
+    CHECK( route_guest_escape( false, false, cancel ) == guest_escape::open_menu );
+    CHECK( cancel_checks == 2 );
+}
 
 TEST_CASE( "SDL3 gamepad input retains millisecond delays on the nanosecond event clock",
            "[sdl_gamepad_timing][nogame]" )
@@ -393,13 +412,37 @@ TEST_CASE( "fp3d_control_profiles_are_independent_and_rebindable", "[fp3d][input
         {"id":"MODERN_2D_RUN","category":"MODERN_2D","version":3,
         "bindings":[{"input_method":"keyboard_code","key":"x"}]},
         {"id":"FP3D_PANEL","category":"MODERN_2D","version":3,
-        "bindings":[{"input_method":"keyboard_code","key":"p"}]}])";
+        "bindings":[{"input_method":"keyboard_code","key":"p","mod":["ctrl"]}]},
+        {"id":"MODERN_2D_ZOOM_IN","category":"MODERN_2D","version":3,
+        "bindings":[{"input_method":"mouse","key":"SCROLL_DOWN"},{"input_method":"keyboard_code","key":"k"}]},
+        {"id":"MODERN_2D_ZOOM_OUT","category":"MODERN_2D","version":3,"bindings":[]}])";
     inp_mngr = input_manager();
     inp_mngr.init();
     CHECK( fp3d_input::resolve( fp3d_input::mode::modern_2d, w, 0 ).empty() );
     CHECK( fp3d_input::resolve( fp3d_input::mode::modern_2d,
                                 input_event( 'z', input_event_t::keyboard_code ), 0 ) ==
            action_ident( get_movement_action_from_delta( tripoint_rel_ms::north, iso_rotate::yes ) ) );
+    const auto key_p = []( int key ) { return key == SDLK_P; };
+    const auto key_tab = []( int key ) { return key == SDLK_TAB; };
+    CHECK( fp3d_input::match_peer_shortcut( "MODERN_2D", "FP3D_PANEL", SDL_KMOD_CTRL,
+                                            key_p ) == SDLK_P );
+    CHECK_FALSE( fp3d_input::match_peer_shortcut( "MODERN_2D", "FP3D_PANEL", SDL_KMOD_NONE,
+                                                  key_p ) );
+    CHECK_FALSE( fp3d_input::match_peer_shortcut( "MODERN_2D", "FP3D_PANEL", SDL_KMOD_NONE,
+                                                  key_tab ) );
+    const input_event scroll_down( MouseInput::ScrollWheelDown, input_event_t::mouse );
+    const input_event scroll_up( MouseInput::ScrollWheelUp, input_event_t::mouse );
+    CHECK( fp3d_input::resolve( fp3d_input::mode::modern_2d, scroll_down, 0 ) ==
+           action_ident( ACTION_ZOOM_IN ) );
+    CHECK( fp3d_input::resolve( fp3d_input::mode::modern_2d, scroll_up, 0 ).empty() );
+    CHECK( fp3d_input::match_peer_shortcut( "MODERN_2D", "MODERN_2D_ZOOM_IN", SDL_KMOD_NONE,
+    []( int key ) {
+        return key == SDLK_K;
+    } ) == SDLK_K );
+    CHECK( fp3d_input::match_peer_shortcut( "FP3D", "FP3D_PANEL", SDL_KMOD_NONE,
+                                            key_tab ) == SDLK_TAB );
+    CHECK( fp3d_input::match_peer_shortcut( "FP3D", "FP3D_RUN", SDL_KMOD_LSHIFT,
+                                            []( int key ) { return key == SDLK_LSHIFT; } ) == SDLK_LSHIFT );
     const auto new_north = []( int key ) { return key == SDLK_Z; };
     const auto old_north = []( int key ) { return key == SDLK_W; };
     CHECK( fp3d_input::resolve_realtime_movement( fp3d_input::mode::modern_2d, 0, new_north,
@@ -412,7 +455,8 @@ TEST_CASE( "fp3d_control_profiles_are_independent_and_rebindable", "[fp3d][input
     CHECK( inp_mngr.get_input_for_action( "wield", "DEFAULTMODE" ) == wield_keys );
     CHECK( fp3d_input::resolve( fp3d_input::mode::original_2d, r, 0 ).empty() );
     const input_event tab( SDLK_TAB, input_event_t::keyboard_code );
-    const input_event panel_key( 'p', input_event_t::keyboard_code );
+    input_event panel_key( 'p', input_event_t::keyboard_code );
+    panel_key.modifiers.insert( keymod_t::ctrl );
     CHECK( fp3d_input::resolve( fp3d_input::mode::modern_2d, panel_key, 0 ) == "FP3D_PANEL" );
     CHECK( fp3d_input::resolve( fp3d_input::mode::modern_2d, tab, 0 ).empty() );
     CHECK( fp3d_input::resolve( fp3d_input::mode::first_person_3d, tab, 0 ) == "FP3D_PANEL" );

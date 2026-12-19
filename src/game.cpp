@@ -7297,40 +7297,47 @@ void game::examine( const tripoint_bub_ms &examp, bool with_pickup )
 bool game::warn_player_maybe_anger_local_faction( bool really_bad_offense,
         bool asking_for_public_goods )
 {
-    Character &player_character = get_player_character();
+    faction *owner = local_faction_warning( get_player_character(), asking_for_public_goods );
+    if( !owner ) {
+        return true;
+    }
+    if( !query_yn(
+            _( "You're in the territory of %s, they probably won't appreciate your actions.  Continue anyway?" ),
+            owner->name ) ) {
+        return false;
+    }
+    record_local_faction_offense( *owner, really_bad_offense );
+    return true;
+}
+
+faction *game::local_faction_warning( Character &player_character, bool asking_for_public_goods )
+{
     std::optional<basecamp *> bcp = overmap_buffer.find_camp(
                                         player_character.pos_abs_omt().xy() );
     if( !bcp ) {
-        return true; // Nobody to piss off
+        return nullptr; // No local claim.
     }
     basecamp *actual_camp = *bcp;
     if( actual_camp->get_owner()->limited_area_claim &&
         player_character.pos_abs_omt() != actual_camp->camp_omt_pos() ) {
-        return true; // outside of claimed area
+        return nullptr; // Outside of claimed area.
     }
     if( actual_camp->allowed_access_by( player_character, asking_for_public_goods ) ) {
-        return true; // You're allowed to do this anyway
+        return nullptr; // Actor already has access.
     }
 
     // The threshold for guaranteed hostility. Don't bother query/modifying relationship if they already hate us
     // TODO: Make this magic number into a constant
-    if( actual_camp->get_owner()->likes_u < -10 ) {
-        return true;
-    }
+    return actual_camp->get_owner()->likes_u < -10 ? nullptr :
+           faction_manager_ptr->get( actual_camp->get_owner() );
+}
 
-    // Else there's a camp, and we're doing something we're not supposed to! Time to warn the player.
-    if( !query_yn(
-            _( "You're in the territory of %s, they probably won't appreciate your actions.  Continue anyway?" ),
-            actual_camp->get_owner()->name ) ) {
-        return false;
-    } else {
-        faction *owner_fac_pointer = g->faction_manager_ptr->get( actual_camp->get_owner() );
-        // really_bad_offense loses 20 points of fac rep, otherwise 5
-        owner_fac_pointer->likes_u -= really_bad_offense ? 20 : 5;
-        owner_fac_pointer->trusts_u -= really_bad_offense ? 20 : 5;
-        owner_fac_pointer->respects_u -= really_bad_offense ? 20 : 5;
-        return true;
-    }
+void game::record_local_faction_offense( faction &owner, bool severe )
+{
+    const int loss = severe ? 20 : 5;
+    owner.likes_u -= loss;
+    owner.trusts_u -= loss;
+    owner.respects_u -= loss;
 }
 
 void game::pickup()

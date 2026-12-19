@@ -378,8 +378,8 @@ class mission
                                               const character_id &new_char_id );
         /*@}*/
 
-        /** Assigns the mission to the player. */
-        void assign( avatar &u );
+        /** Assigns the mission to the player. A pre-resolved travel target replaces its start script. */
+        void assign( avatar &u, const std::optional<tripoint_abs_omt> &existing_target = std::nullopt );
 
         /** Called when the mission has failed, calls the mission fail callback. */
         void fail();

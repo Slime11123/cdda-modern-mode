@@ -121,6 +121,7 @@ class admission_client
             }
         }
         bool cancel_work() { return !admitted.id.empty() && world_view.cancel_work( connection ); }
+        void suspend_local_input() { world_view.suspend_local_input( connection ); }
         bool configure( WORLD &world );
         bool ready() const {
             return !world_id.empty();

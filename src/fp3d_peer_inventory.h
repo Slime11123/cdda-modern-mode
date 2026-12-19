@@ -6,6 +6,7 @@
 #include <set>
 #include "fp3d_map.h"
 #include "fp3d_crafting.h"
+#include "fp3d_construction.h"
 #include "sdl_wrappers.h"
 #include <memory>
 #include <optional>
@@ -25,7 +26,7 @@ struct peer_conversation;
 std::string trade_request( std::uint64_t revision, std::uint64_t step, int command, int token,
                            int count );
 std::string dialogue_request( std::uint64_t revision, std::uint64_t step, const std::string &action,
-                              int option = -1, int person = -1 );
+                              int option = -1, int person = -1, const std::string &camp_name = {} );
 
 // true if the viewer is offering to teach, false if learning from this NPC.
 using lesson_offers = std::map<int, std::map<std::string, bool>>;
@@ -33,10 +34,12 @@ struct animal_work_offer;
 struct vehicle_work_offer;
 struct camp_work_offer;
 struct processor_work_offer;
+struct craft_selection_offer;
 struct station_offer;
+struct implant_target_offer;
 int guest_autopickup( avatar &viewer, map &here );
 struct inventory_session {
-    std::map<tripoint_abs_ms, fp3d_inventory::pickup_site> placement_sites;
+    std::map<fp3d_inventory::pickup_source_key, fp3d_inventory::pickup_site> placement_sites;
     fp3d_reload_wheel::offer reload_offer;
     std::string reload_request;
     std::shared_ptr<animal_work_offer> animal;
@@ -55,6 +58,15 @@ struct inventory_session {
     std::shared_ptr<vehicle_work_offer> garage;
     std::uint64_t garage_revision = 0;
     std::string vehicle_work( avatar &viewer, map &here, const JsonObject &obj, bool start );
+    std::vector<fp3d_construction::project> build_catalogue;
+    std::vector<fp3d_construction::peer_site> build_sites;
+    std::uint64_t build_offer = 0, build_revision = 0, build_actor = 0;
+    int build_project = -1;
+    std::string preview_build( avatar &who, map &here, int project );
+    bool commit_build( avatar &who, map &here, const JsonObject &obj );
+    std::shared_ptr<craft_selection_offer> craft_offer;
+    std::string step_craft( avatar &viewer, map &here, const JsonObject &obj,
+                            bool answer, std::string &feedback );
     lesson_offers offered_lessons;
     std::set<int> offered_talk;
     std::shared_ptr<peer_conversation> conversation;
@@ -64,6 +76,8 @@ struct inventory_session {
                       std::chrono::milliseconds action_time );
     std::uint64_t revision = 0;
     std::vector<item_location> items;
+    std::map<unsigned, std::vector<item_location>> bionic_weapons;
+    std::shared_ptr<implant_target_offer> bionic_targets;
     using game_party = std::map<int, item_location>;
     using game_offers = std::map<int, game_party>;
     game_offers invitations;
@@ -240,6 +254,15 @@ struct inventory_snapshot {
         recipe_id selected;
         int batch = 1;
     } filters;
+    // A request selects a row from an authority-issued catalogue, then a site from that preview.
+    std::vector<fp3d_construction::project> build_catalogue;
+    bool build_catalogue_ready = false;
+    int build_project = -1;
+    std::uint64_t build_offer = 0;
+    std::vector<fp3d_construction::peer_site> build_sites;
+    std::string build_details;
+    void build_request( int project, int site = -1, const fp3d_construction::peer_decision &choice = {} );
+    bool read_build( const std::string &payload );
     bool catalogue_loaded = false;
     std::vector<fp3d_crafting::entry> recipes;
     std::set<recipe_id> favorites;
@@ -248,12 +271,19 @@ struct inventory_snapshot {
     std::vector<fp3d_crafting::detail_row> requirements;
     std::chrono::steady_clock::time_point next_preview{};
     std::chrono::steady_clock::time_point send_after{};
-    void recipe_request( const recipe_id &id, int count, bool start = false );
+    void recipe_request( const recipe_id &id, int count, bool start = false, bool repeat = false );
     bool read_recipe( const std::string &payload );
+    std::uint64_t craft_prompt_id = 0;
+    std::string craft_prompt_title;
+    std::vector<std::pair<std::string, std::string>> craft_prompt_rows;
+    std::chrono::steady_clock::time_point next_craft_request{};
+    bool read_craft_offer( const std::string &payload );
+    void answer_craft( int row );
     std::vector<std::string> portrait_layers;
     SDL_Texture_Ptr portrait_texture( const avatar &context ) const;
     std::vector<trait_id> functioning;
     std::set<trait_id> ready;
+    std::set<trait_id> needs_local_target;
     struct implant {
         bionic_id id;
         unsigned uid;
@@ -261,9 +291,16 @@ struct inventory_snapshot {
         bool enough;
         int fuel;
         bool direct;
+        bool socket = false;
+        bool has_weapon = false;
+        bool needs_free_hand = false;
+        std::vector<std::string> candidates{};
+        bool targeted = false;
         static implant capture( avatar &viewer, int index );
     };
     std::vector<implant> implants;
+    std::optional<unsigned> target_implant;
+    std::vector<std::string> target_sites;
     std::string power;
     std::string max_power;
     void ability( const std::string &verb, const std::string &id, unsigned uid, int value );
@@ -301,6 +338,16 @@ struct inventory_snapshot {
     fp3d_map::model map_window( const tripoint_abs_omt &center, int radius ) const;
     void note( const tripoint_abs_omt &position, const std::string &text );
     bool focused = false;
+    // Local view state: start with the nearby column, without locking to a tile.
+    bool nearby_pickup = false;
+    std::optional<fp3d_inventory::pickup_source_key> selected_source;
+    std::optional<fp3d_inventory::pickup_source_key> requested_source;
+    std::optional<fp3d_inventory::pickup_source_key> completed_source;
+    std::string mine_search;
+    std::string near_search;
+    int mine_category = 0;
+    int near_category = 0;
+    bool inherit_pickup_view( const inventory_snapshot &previous );
     // Local one-shot popup, bound to the item identity, not the current row number.
     std::uint64_t corpse_menu_item = 0;
     std::string keg_contents;
@@ -396,6 +443,8 @@ struct inventory_snapshot {
         struct pour_limit {
             int available;
             int amount;
+            int target = -1; // Only direct, visible item pockets can accept drops.
+            int pocket = -1;
         };
         std::vector<std::pair<std::string, pour_limit>> fill_targets{};
         std::vector<std::pair<std::string, pour_limit>> ground_targets{};
@@ -441,8 +490,10 @@ struct inventory_snapshot {
     bool apply_items( fp3d_inventory::model &shown, std::set<size_t> &selected );
     bool read( const std::string &payload );
     static std::string wash_label( int choice );
+    std::optional<size_t> pour_offer( size_t index, int target, int pocket ) const;
     void request( size_t index, const std::string &verb, int slot = -1, int pocket = -1,
-                  const std::vector<size_t> &selection = {}, int heat_output = -1 );
+                  const std::vector<size_t> &selection = {}, int heat_output = -1,
+                  int insert_quantity = 0, bool focus_source = false );
 };
 }
 namespace fp3d_modern_ui

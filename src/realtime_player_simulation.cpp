@@ -4227,9 +4227,11 @@ void native_player_simulation::update_guests( std::chrono::milliseconds elapsed,
                                order == planks_zone_activity.str();
             const auto selected = zoned && !body.activity.targets.empty() ?
                                   body.activity.targets.front() : item_location();
-            const bool picking = name == "ACT_LOCKPICK" && body.activity.targets.size() == 1 &&
-                                 body.activity.str_values.size() == 4 && body.activity.targets.front() &&
-                                 body.activity.targets.front()->is_owned_by( body, true );
+            const bool picking = name == "ACT_LOCKPICK" && body.activity.str_values.size() == 4 &&
+                                 ( ( body.activity.targets.size() == 1 && body.activity.targets.front() &&
+                                     body.activity.targets.front()->is_owned_by( body, true ) ) ||
+                                   ( body.activity.targets.empty() &&
+                                     body.activity.get_str_value( 3 ).compare( 0, 7, "bionic:" ) == 0 ) );
             const bool allowed = fishing || picking || name == "ACT_START_FIRE" || name == "ACT_PRYING" ||
                                  name == "ACT_CHOP_TREE" || name == "ACT_CHOP_PLANKS" ||
                                  name == "ACT_CHOP_LOGS" || name == "ACT_PICKAXE" ||
@@ -5325,6 +5327,7 @@ static std::optional<std::chrono::milliseconds> estimate_job_time(
         if( pc->id->time == 0 ) {
             return std::chrono::milliseconds::zero();
         }
+        const scoped_crafter worker( actor );
         const double progress = std::round( std::max( 1, actor.get_speed() ) * 10000000.0 /
                                            std::max( 100, pc->id->adjusted_time() ) );
         if( progress < 1 ) {

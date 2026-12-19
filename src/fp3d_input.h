@@ -3,6 +3,7 @@
 #define CATA_SRC_FP3D_INPUT_H
 #if defined(TILES) && defined(ENABLE_FP3D)
 #include <functional>
+#include <optional>
 #include <string>
 #include <memory>
 #include <deque>
@@ -65,6 +66,12 @@ realtime::movement_intent resolve_realtime_movement( mode controls, float headin
         const std::function<bool( int )> &key_held, bool run, bool crouch );
 realtime::movement_intent sample_realtime_movement( mode controls, float heading,
         bool run );
+// Guest play uses the same saved keyboard profiles as local real-time play.
+std::optional<int> match_peer_shortcut( const std::string &category, const std::string &action,
+        unsigned modifiers, const std::function<bool( int )> &pressed );
+std::optional<int> peer_shortcut_pressed( const std::string &category, const std::string &action );
+bool peer_key_down( int key );
+bool peer_key_released( int key );
 bool vehicle_controls();
 vehicle *vehicle_controls_at( const avatar &you, const map &here );
 std::unique_ptr<cataimgui::window> create_mode_settings( int &view, int &keys, int &style );

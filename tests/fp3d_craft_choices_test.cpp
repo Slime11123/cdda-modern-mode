@@ -1,16 +1,22 @@
 #if defined(_WIN32) && defined(TILES) && defined(ENABLE_FP3D)
 
+#include <algorithm>
+#include <chrono>
+#include <utility>
+
 #include "avatar.h"
 #include "cata_catch.h"
 #include "cata_scope_helpers.h"
 #include "craft_command.h"
 #include "creature_tracker.h"
 #include "fp3d_crafting.h"
+#include "fp3d_peer_inventory.h"
 #include "game.h"
 #include "inventory.h"
 #include "item.h"
 #include "map.h"
 #include "map_helpers.h"
+#include "map_selector.h"
 #include "options_helpers.h"
 #include "player_helpers.h"
 #include "realtime_craft_choices.h"
@@ -185,6 +191,154 @@ TEST_CASE( "live_craft_choice_preserves_sources_and_rejects_reordered_options", 
     CHECK( craft_choices::run( you, attempt, [&]( uilist & ) { return prompts++; } ) == !reorder );
     CHECK( prompts == 2 );
     CHECK( commits == ( reorder ? 0 : 1 ) );
+}
+
+TEST_CASE( "guest_native_craft_choices_commit_only_the_current_offer",
+           "[craft_choices][mp_craft_choices][direct_lobby]" )
+{
+    using namespace fp3d_multiplayer;
+    using namespace realtime;
+    using namespace std::chrono_literals;
+    restore_on_out_of_scope restore_calendar( calendar::turn );
+    on_out_of_scope restore_safe_mode( [] { g->set_safe_mode( SAFE_MODE_ON ); } );
+    clear_avatar();
+    clear_map();
+    clear_npcs();
+    set_time_to_day();
+    scoped_weather_override clear( WEATHER_CLEAR );
+    map &here = get_map();
+    auto &host = get_avatar();
+    const tripoint_bub_ms origin( 65, 65, 0 );
+    const auto supplies = origin + point::east;
+    host.setpos( here, origin + tripoint_rel_ms( 3, 0, 0 ) );
+    avatar guest, other;
+    const player_id guest_id{ 2 };
+    const player_id other_id{ 3 };
+    const recipe_id recipe( "string_36" );
+    const itype_id cord( "string_6" );
+    const itype_id thread( "thread" );
+    for( auto *actor : { &guest, &other } ) {
+        actor->set_body();
+        actor->normalize();
+        actor->learn_recipe( &*recipe );
+        actor->set_skill_level( skill_id( "tailor" ), 10 );
+    }
+    guest.setpos( here, origin );
+    other.setpos( here, supplies + point::east );
+    here.ter_set( origin, ter_str_id( "t_floor" ) );
+    here.ter_set( supplies, ter_str_id( "t_floor" ) );
+    const int cords = GENERATE( 6, 12 );
+    for( int i = 0; i < cords; ++i ) {
+        REQUIRE_FALSE( here.add_item( origin, item( cord ) ).is_null() );
+    }
+    REQUIRE_FALSE( here.add_item( supplies, item( thread, calendar::turn, 300 ) ).is_null() );
+    here.build_map_cache( 0, true );
+    here.update_visibility_cache( 0 );
+    native_player_simulation authority( *g, here, host, get_creature_tracker(), get_weather(),
+                                        get_timed_events(), get_scent(), player_id{ 1 }, 30 );
+    REQUIRE( authority.attach_guest( guest_id, guest, 0 ) );
+    on_out_of_scope drop_guest( [&] { authority.detach_guest( guest_id ); } );
+    REQUIRE( authority.attach_guest( other_id, other, 0 ) );
+    on_out_of_scope drop_other( [&] { authority.detach_guest( other_id ); } );
+    authority.set_room_work_clock( true );
+    inventory_session server;
+    inventory_snapshot client;
+    REQUIRE( client.read( server.handle( guest, here, "open" ) ) );
+    const auto request = []( inventory_session &session, avatar &who, map &where, const std::string &payload ) {
+        session.next_request = {};
+        return session.handle( who, where, payload );
+    };
+    const auto send = [&]() {
+        return request( server, guest, here, std::exchange( client.pending, {} ) );
+    };
+    const auto ground = [&]( const tripoint_bub_ms &tile, const itype_id &type ) {
+        int result = 0;
+        for( const auto &it : here.i_at( tile ) ) {
+            if( it.typeId() == type ) {
+                result += it.count();
+            }
+        }
+        return result;
+    };
+    client.recipe_request( recipe, 1, true, true );
+    REQUIRE( client.read_craft_offer( send() ) );
+    REQUIRE( client.craft_prompt_rows.size() == 2 );
+    const auto index = [&]( const itype_id &id ) {
+        const auto which = std::find_if( client.craft_prompt_rows.begin(), client.craft_prompt_rows.end(),
+        [&]( const auto &row ) { return row.first.find( item::nname( id ) ) != std::string::npos; } );
+        REQUIRE( which != client.craft_prompt_rows.end() );
+        return static_cast<int>( which - client.craft_prompt_rows.begin() );
+    };
+    CHECK_FALSE( guest.activity );
+    CHECK( ground( origin, cord ) == cords );
+    CHECK( ground( supplies, thread ) == 300 );
+    SECTION( "cancel does not use stock" ) {
+        client.answer_craft( -1 );
+        inventory_snapshot response;
+        REQUIRE( response.read( send() ) );
+        CHECK_FALSE( response.activity_started );
+        CHECK_FALSE( guest.activity );
+        CHECK( ground( origin, cord ) == cords );
+        CHECK( ground( supplies, thread ) == 300 );
+    }
+    SECTION( "other session cannot commit and an accepted offer cannot replay" ) {
+        inventory_session second;
+        inventory_snapshot remote;
+        REQUIRE( remote.read( second.handle( other, here, "open" ) ) );
+        remote.recipe_request( recipe, 1, true );
+        REQUIRE( remote.read_craft_offer( request( second, other, here, std::exchange( remote.pending, {} ) ) ) );
+        CHECK( remote.craft_prompt_id != client.craft_prompt_id );
+        client.answer_craft( index( thread ) );
+        inventory_snapshot denied;
+        REQUIRE( denied.read( request( second, other, here, client.pending ) ) );
+        CHECK_FALSE( denied.activity_started );
+        CHECK_FALSE( other.activity );
+        CHECK( ground( supplies, thread ) == 300 );
+        const std::string packet = client.pending;
+        inventory_snapshot accepted;
+        REQUIRE( accepted.read( send() ) );
+        REQUIRE( accepted.activity_started );
+        CHECK( ground( supplies, thread ) == 0 );
+        CHECK( ground( origin, cord ) == cords );
+        inventory_snapshot replay;
+        REQUIRE( replay.read( request( server, guest, here, packet ) ) );
+        CHECK_FALSE( replay.activity_started );
+        CHECK( ground( origin, cord ) == cords );
+    }
+    SECTION( "a second player takes the selected supply before commit" ) {
+        client.answer_craft( index( thread ) );
+        item_location stock( map_cursor( supplies ), &*here.i_at( supplies ).begin() );
+        REQUIRE( stock );
+        other.i_add( *stock );
+        stock.remove_item();
+        inventory_snapshot response;
+        REQUIRE( response.read( send() ) );
+        CHECK_FALSE( response.activity_started );
+        CHECK_FALSE( guest.activity );
+        CHECK( ground( origin, cord ) == cords );
+        CHECK( other.charges_of( thread ) == 300 );
+    }
+    SECTION( "repeat reuses the confirmed component and stops without substituting" ) {
+        client.answer_craft( index( cord ) );
+        inventory_snapshot response;
+        REQUIRE( response.read( send() ) );
+        REQUIRE( response.activity_started );
+        for( int i = 0; i < cords / 6; ++i ) {
+            REQUIRE( guest.activity.id() == activity_id( "ACT_CRAFT" ) );
+            REQUIRE( guest.activity.targets.size() == 1 );
+            item_location project = guest.activity.targets.front();
+            REQUIRE( project );
+            project->item_counter = 9999999;
+            for( int tick = 0; project && guest.activity && tick < 40; ++tick ) {
+                authority.step( 50ms, {} );
+            }
+            REQUIRE_FALSE( project );
+        }
+        CHECK_FALSE( guest.activity );
+        CHECK( ground( origin, cord ) == 0 );
+        CHECK( ground( supplies, thread ) == 300 );
+    }
+    CHECK_FALSE( host.activity );
 }
 
 #endif

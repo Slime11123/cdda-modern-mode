@@ -198,9 +198,7 @@ void basecamp::add_expansion( const std::string &bldg, const tripoint_abs_omt &n
 void basecamp::define_camp( const tripoint_abs_omt &p, std::string_view camp_type,
                             bool player_founded )
 {
-    if( player_founded ) {
-        query_new_name( true );
-    }
+    // The caller supplies the name locally or through the founding player's dialogue.
     omt_pos = p;
     const oter_id &omt_ref = overmap_buffer.ter( omt_pos );
     // purging the regions guarantees all entries will start with faction_base_

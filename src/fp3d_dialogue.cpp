@@ -242,6 +242,9 @@ void window::draw_controls()
     ImGui::EndDisabled();
     ImGui::Separator();
 
+    if( ask_camp_name ) {
+        ImGui::InputText( fp3d_ui::text( "Camp name", "营地名称" ), &camp_name );
+    }
     const float content_height = ImGui::GetContentRegionAvail().y;
     const bool narrow = ImGui::GetContentRegionAvail().x < 850 * scale;
     float footer_height = ( narrow ? 84 : 46 ) * scale;

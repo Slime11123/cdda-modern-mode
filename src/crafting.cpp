@@ -1936,7 +1936,7 @@ comp_selection<item_comp> Character::select_item_component( const std::vector<it
         return is_preferred_component( it ) && filter( it );
     };
 
-    Character &player_character = get_player_character();
+    Character &player_character = *this;
     std::vector<std::pair<item_comp, std::optional<nc_color>>> player_has;
     std::vector<std::pair<item_comp, std::optional<nc_color>>> map_has;
     std::vector<std::pair<item_comp, std::optional<nc_color>>> mixed;

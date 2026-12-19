@@ -27,6 +27,11 @@
 #include "bodypart.h"
 #include "calendar.h"
 #include "cata_utility.h"
+#include "cata_scope_helpers.h"
+#include "creature_tracker.h"
+#include "fp3d_targeted_bionic.h"
+#include "realtime_door_activity.h"
+#include "realtime_item_work.h"
 #include "character.h"
 #include "character_attire.h"
 #include "character_martial_arts.h"
@@ -54,6 +59,7 @@
 #include "inventory.h"
 #include "item.h"
 #include "item_location.h"
+#include "line.h"
 #include "itype.h"
 #include "json.h"
 #include "magic_enchantment.h"
@@ -725,9 +731,79 @@ void npc::check_or_use_weapon_cbm( const bionic_id &cbm_id )
 //
 // Well, because like diseases, which are also in a Big Switch, bionics don't
 // share functions....
+namespace
+{
+struct targeted_implant_click {
+    const avatar &actor;
+    const bionic &implant;
+    map &area;
+    tripoint_abs_ms target;
+};
+
+// A synchronous call may reuse the native activation bookkeeping, never the
+// host's modal. The target is usable only by this actor/implant/map combination.
+thread_local const targeted_implant_click *implant_click = nullptr;
+}
+
+bool realtime::targeted_implant( const bionic &bio )
+{
+    const auto &info = bio.info();
+    return ( bio.id == bio_lighter || bio.id == bio_lockpick ) && info.activated &&
+           !info.has_flag( json_flag_BIONIC_GUN ) && !info.has_flag( json_flag_BIONIC_WEAPON ) &&
+           !info.spell_on_activate && info.activated_eocs.empty() && info.processed_eocs.empty() &&
+           info.deactivated_eocs.empty() && !info.is_remote_fueled && info.fuel_opts.empty() &&
+           !info.has_flag( json_flag_BIONIC_TOGGLED ) && info.charge_time == 0_turns;
+}
+
+bool realtime::implant_targetable( const avatar &who, map &here, const bionic &bio,
+                                  const tripoint_abs_ms &target )
+{
+    if( !targeted_implant( bio ) || bio.powered || &who == &get_avatar() ||
+        !get_creature_tracker().continuous_projection() || who.is_dead_state() || who.is_blind() ||
+        who.in_sleep_state() || who.activity || who.in_vehicle || who.is_mounted() || who.is_underwater() ||
+        who.is_hauling() || target.z() != who.posz() ||
+        !here.inbounds( target ) || square_dist( who.pos_abs(), target ) != 1 ||
+        !can_reach_door( who, here, target ) ) {
+        return false;
+    }
+    const auto tile = here.get_bub( target );
+    if( here.veh_at( tile ) || get_creature_tracker().creature_at( target ) ||
+        get_avatar().pos_abs() == target ) {
+        return false;
+    }
+    if( bio.id == bio_lighter ) {
+        return !here.has_flag( ter_furn_flag::TFLAG_NO_FLOOR, tile ) &&
+               here.is_flammable( tile ) && !here.get_field( tile, fd_fire );
+    }
+    return here.has_flag_ter_or_furn( ter_furn_flag::TFLAG_PICKABLE, tile ) &&
+           ( here.has_furn( tile ) ? !here.furn( tile )->lockpick_result.is_null() :
+             !here.ter( tile )->lockpick_result.is_null() );
+}
+
+bool realtime::activate_targeted_implant( avatar &who, map &here, bionic &bio,
+        const tripoint_abs_ms &target )
+{
+    const auto own = who.find_bionic_by_uid( bio.get_uid() );
+    if( &get_map() != &here || implant_click || !own || *own != &bio ||
+        !implant_targetable( who, here, bio, target ) ) {
+        return false;
+    }
+    const targeted_implant_click click{ who, bio, here, target };
+    restore_on_out_of_scope restore( implant_click );
+    implant_click = &click;
+    return who.activate_bionic( bio );
+}
+
 bool Character::activate_bionic( bionic &bio, bool eff_only, bool *close_bionics_ui )
 {
     const bool mounted = is_mounted();
+    const auto *selection = implant_click && &implant_click->actor == this &&
+                            &implant_click->implant == &bio && &implant_click->area == &get_map() ?
+                            implant_click : nullptr;
+    if( ( bio.id == bio_lighter || bio.id == bio_lockpick ) && is_avatar() &&
+        this != &get_avatar() && !selection ) {
+        return false;
+    }
     if( bio.incapacitated_time > 0_turns ) {
         add_msg( m_info, _( "Your %s is shorting out and can't be activated." ),
                  bio.info().name );
@@ -862,7 +938,7 @@ bool Character::activate_bionic( bionic &bio, bool eff_only, bool *close_bionics
         get_wielded_item()->invlet = '#';
         weapon_bionic_uid = bio.get_uid();
     } else if( bio.id == bio_evap ) {
-        if( player_character.is_underwater() ) {
+        if( is_underwater() ) {
             add_msg_if_player( m_info,
                                _( "There's a lot of water around you already, no need to use your %s." ), bio.info().name );
             bio.powered = false;
@@ -872,7 +948,7 @@ bool Character::activate_bionic( bionic &bio, bool eff_only, bool *close_bionics
         add_msg_activate();
         const w_point weatherPoint = *get_weather().weather_precise;
         int humidity = get_local_humidity( weatherPoint.humidity, get_weather().weather_id,
-                                           g->is_sheltered( player_character.pos_bub() ) );
+                                           g->is_sheltered( pos_bub() ) );
         // thirst units = 5 mL
         int water_available = std::lround( humidity * 3.0 / 100.0 );
         if( water_available == 0 ) {
@@ -888,7 +964,8 @@ bool Character::activate_bionic( bionic &bio, bool eff_only, bool *close_bionics
     } else if( bio.id == bio_cqb ) {
         add_msg_activate();
         const avatar *you = as_avatar();
-        if( you && !martial_arts_data->pick_style( *you ) ) {
+        // Remote players select a style in their own martial arts panel.
+        if( you == &player_character && !martial_arts_data->pick_style( *you ) ) {
             bio.powered = false;
             add_msg_if_player( m_info, _( "You change your mind and turn it off." ) );
             return false;
@@ -926,10 +1003,19 @@ bool Character::activate_bionic( bionic &bio, bool eff_only, bool *close_bionics
         add_msg_activate();
         add_msg_if_player( m_info, _( "You can now run faster, assisted by joint servomotors." ) );
     } else if( bio.id == bio_lighter ) {
-        const std::optional<tripoint_bub_ms> pnt = choose_adjacent( _( "Start a fire where?" ) );
+        const std::optional<tripoint_bub_ms> pnt = selection ?
+                std::optional<tripoint_bub_ms>( here.get_bub( selection->target ) ) :
+                choose_adjacent( _( "Start a fire where?" ) );
         if( pnt && here.is_flammable( *pnt ) && !here.get_field( *pnt, fd_fire ) ) {
+            if( selection && !here.add_field( *pnt, fd_fire, 1 ) ) {
+                refund_power();
+                add_msg_if_player( m_info, _( "There's nothing to light there." ) );
+                return false;
+            }
             add_msg_activate();
-            here.add_field( *pnt, fd_fire, 1 );
+            if( !selection ) {
+                here.add_field( *pnt, fd_fire, 1 );
+            }
             if( has_trait( trait_PYROMANIA ) ) {
                 add_morale( morale_pyromania_startfire, 5, 10, 3_hours, 2_hours );
                 rem_morale( morale_pyromania_nofire );
@@ -1035,11 +1121,20 @@ bool Character::activate_bionic( bionic &bio, bool eff_only, bool *close_bionics
         if( !is_avatar() ) {
             return false;
         }
-        std::optional<tripoint_bub_ms> target = lockpick_activity_actor::select_location(
-                player_character );
+        const std::optional<tripoint_bub_ms> target = selection ?
+                std::optional<tripoint_bub_ms>( here.get_bub( selection->target ) ) :
+                lockpick_activity_actor::select_location( player_character );
         if( target.has_value() ) {
-            add_msg_activate();
             assign_activity( lockpick_activity_actor::use_bionic( here.get_abs( *target ) ) );
+            if( selection ) {
+                if( activity.id().str() != "ACT_LOCKPICK" || activity.str_values.size() != 4 ) {
+                    refund_power();
+                    return false;
+                }
+                activity.str_values[3] = "bionic:" + std::to_string( bio.get_uid() ) + ":" +
+                                         std::to_string( realtime::storage_revision( here, *target ) );
+            }
+            add_msg_activate();
             if( close_bionics_ui ) {
                 *close_bionics_ui = true;
             }
@@ -1067,7 +1162,7 @@ bool Character::activate_bionic( bionic &bio, bool eff_only, bool *close_bionics
         const oter_id &cur_om_ter = overmap_buffer.ter( pos_abs_omt() );
         /* cache g->get_temperature( player location ) since it is used twice. No reason to recalc */
         weather_manager &weather = get_weather();
-        const units::temperature player_local_temp = weather.get_temperature( player_character.pos_bub() );
+        const units::temperature player_local_temp = weather.get_temperature( pos_bub() );
         const int windpower = get_local_windpower( weather.windspeed + vehwindspeed,
                               cur_om_ter, pos_abs(), weather.winddirection, g->is_sheltered( pos_bub() ) );
         add_msg_if_player( m_info, _( "Temperature: %s." ), print_temperature( player_local_temp ) );
@@ -1075,7 +1170,7 @@ bool Character::activate_bionic( bionic &bio, bool eff_only, bool *close_bionics
         add_msg_if_player( m_info, _( "Relative Humidity: %s." ),
                            print_humidity(
                                get_local_humidity( weatherPoint.humidity, get_weather().weather_id,
-                                       g->is_sheltered( player_character.pos_bub() ) ) ) );
+                                       g->is_sheltered( pos_bub() ) ) ) );
         add_msg_if_player( m_info, _( "Pressure: %s." ),
                            print_pressure( static_cast<int>( weatherPoint.pressure ) ) );
         add_msg_if_player( m_info, _( "Wind Speed: %.1f %s." ),

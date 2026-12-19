@@ -12,12 +12,15 @@
 #include <functional>
 #include <limits>
 #include <list>
+#include <map>
+#include <sstream>
 #include <string>
 #include <utility>
 
 #include "activity_actor_definitions.h"
 #include "character.h"
 #include "crafting.h"
+#include "crafting_gui.h"
 #include "debug.h"
 #include "enum_conversions.h"
 #include "enum_traits.h"
@@ -32,6 +35,7 @@
 #include "item_pocket.h"
 #include "itype.h"
 #include "json.h"
+#include "json_loader.h"
 #include "line.h"
 #include "map.h"
 #include "map_iterator.h"
@@ -39,7 +43,10 @@
 #include "output.h"
 #include "pocket_type.h"
 #include "recipe.h"
+#include "recipe_dictionary.h"
 #include "requirements.h"
+#include "scoped_crafter.h"
+#include "scoped_rng.h"
 #include "translations.h"
 #include "type_id.h"
 #include "uistate.h"
@@ -123,35 +130,60 @@ namespace realtime
 {
 thread_local craft_choices *craft_choices::active = nullptr;
 
-craft_choices::craft_choices( const Character &actor ) : actor( actor ) {}
+craft_choices::craft_choices( const Character &actor, playback &history ) :
+    actor( actor ), history( history.history ) {}
 
 craft_choices *craft_choices::current( const Character &who )
 {
     return active && &active->actor == &who ? active : nullptr;
 }
 
+craft_choices::result craft_choices::step( const Character &actor, playback &history,
+        const std::function<bool()> &attempt, std::unique_ptr<uilist> &prompt )
+{
+    prompt.reset();
+    if( !history.history.empty() && history.history.back().answer < 0 ) {
+        return result::rejected;
+    }
+    craft_choices plan( actor, history );
+    {
+        restore_on_out_of_scope restore( active );
+        active = &plan;
+        if( attempt() ) {
+            return plan.complete() ? result::started : result::rejected;
+        }
+    }
+    prompt = std::move( plan.pending );
+    return prompt ? result::prompt : result::rejected;
+}
+
+bool craft_choices::answer( playback &history, int row )
+{
+    if( history.history.empty() || history.history.back().answer >= 0 || row < 0 ||
+        static_cast<size_t>( row ) >= history.history.back().rows.size() ) {
+        return false;
+    }
+    history.history.back().answer = row;
+    return true;
+}
+
 bool craft_choices::run( const Character &actor, const std::function<bool()> &attempt,
                          const std::function<int( uilist & )> &ask )
 {
-    craft_choices plan( actor );
+    playback history;
+    std::unique_ptr<uilist> prompt;
     for( ;; ) {
-        plan.cursor = 0;
-        {
-            restore_on_out_of_scope restore( active );
-            active = &plan;
-            if( attempt() ) {
-                return plan.complete();
-            }
+        switch( step( actor, history, attempt, prompt ) ) {
+            case result::started:
+                return true;
+            case result::rejected:
+                return false;
+            case result::prompt:
+                if( !answer( history, ask( *prompt ) ) ) {
+                    return false;
+                }
+                break;
         }
-        if( !plan.pending ) {
-            return false;
-        }
-        const int answer = ask( *plan.pending );
-        plan.pending.reset();
-        if( answer < 0 || static_cast<size_t>( answer ) >= plan.history.back().rows.size() ) {
-            return false;
-        }
-        plan.history.back().answer = answer;
     }
 }
 
@@ -161,7 +193,7 @@ int craft_choices::choose( uilist &menu, options rows )
         return -1;
     }
     if( cursor < history.size() ) {
-        const decision &old = history[cursor++];
+        const playback::decision &old = history[cursor++];
         return old.rows == rows ? old.answer : -1;
     }
     pending = std::make_unique<uilist>();
@@ -205,6 +237,11 @@ void craft_command::execute( bool only_cache_comps )
     const bool realtime = get_creature_tracker().continuous_projection();
     if( realtime && !rec->supports_realtime_crafting() ) {
         return;
+    }
+    const scoped_crafter actor_scope( *crafter );
+    std::optional<scoped_rng_restore> preview_rng;
+    if( realtime ) {
+        preview_rng.emplace();
     }
     bool need_selections = true;
     inventory map_inv;
@@ -323,9 +360,16 @@ void craft_command::execute( bool only_cache_comps )
         tool_selections.clear();
         return;
     }
+    preview_rng.reset();
     crafter->start_craft( *this, loc );
     crafter->last_batch = batch_size;
     crafter->lastrecipe = rec->ident();
+
+    // Guest recipes belong to their avatar, not to the host UI history.
+    // This also covers a remote activity restarting the next batch.
+    if( realtime && crafter->is_avatar() && crafter != &get_player_character() ) {
+        return;
+    }
 
     const auto iter = std::find( uistate.recent_recipes.begin(), uistate.recent_recipes.end(),
                                  rec->ident() );
@@ -549,13 +593,191 @@ std::function<bool( const item & )> craft_command::component_filter() const
     };
 }
 
+bool craft_command::repeat_realtime( Character &actor, const item &finished,
+                                    const std::optional<tripoint_bub_ms> &location )
+{
+    static const std::string selection_var = "fp3d_repeat_supplies";
+    const auto &rec = finished.get_making();
+    const int batch = finished.get_making_batch_size();
+    if( !rec.supports_realtime_crafting() || !finished.has_var( selection_var ) ||
+        batch < 1 || batch > 50 || actor.activity ) {
+        return false;
+    }
+    const scoped_crafter owner( actor );
+    craft_command fresh( &rec, batch, true, &actor, location );
+    fresh.flags = recipe_filter_flags::no_rotten | recipe_filter_flags::no_favorite;
+    try {
+        const auto obj = json_loader::from_string( finished.get_var( selection_var ) ).get_object();
+        if( !obj.read( "items", fresh.item_selections ) || !obj.read( "tools", fresh.tool_selections ) ) {
+            return false;
+        }
+    } catch( const std::exception & ) {
+        return false;
+    }
+    {
+        scoped_rng_restore restore;
+        actor.invalidate_crafting_inventory();
+        if( !actor.get_group_available_recipes().contains( &rec ) ||
+            !confirm_crafting_recipe( actor, rec, batch, false ) ) {
+            return false;
+        }
+        if( !actor.has_trait( trait_DEBUG_HS ) ) {
+            const auto &inv = actor.crafting_inventory();
+            const auto matches = []( const auto &requirements, const auto &picked ) {
+                return requirements.size() == picked.size() &&
+                       std::equal( requirements.begin(), requirements.end(), picked.begin(),
+                []( const auto &row, const auto &selected ) {
+                    return std::any_of( row.begin(), row.end(), [&]( const auto &choice ) {
+                        return choice.type == selected.comp.type && choice.count == selected.comp.count;
+                    } );
+                } );
+            };
+            const auto allowed = rec.deduped_requirements().feasible_alternatives(
+                                     inv, fresh.component_filter(), batch, craft_flags::none );
+            if( std::none_of( allowed.begin(), allowed.end(), [&]( const auto *req ) {
+                return matches( req->get_components(), fresh.item_selections ) &&
+                       matches( req->get_tools(), fresh.tool_selections );
+            } ) ) {
+                return false;
+            }
+        }
+    }
+    // Revalidation of source/charges and placement happen in start_craft.
+    // Never rerun the selector here: a vanished option must not switch the
+    // player to an ingredient or power source they did not confirm.
+    actor.start_craft( fresh, location );
+    return static_cast<bool>( actor.activity );
+}
+
+bool craft_command::realtime_stock_valid( const inventory &nearby ) const
+{
+    if( crafter->has_trait( trait_DEBUG_HS ) ) {
+        return true;
+    }
+    if( !check_item_components_missing( nearby ).empty() ) {
+        return false;
+    }
+    // The native deduplicated recipe plans make each material type unique.
+    // A tool (or its power supply) must remain usable after those materials are gone.
+    const auto spent = [&]( const itype_id &type ) {
+        return std::any_of( item_selections.begin(), item_selections.end(), [&]( const auto &sel ) {
+            return sel.comp.type == type;
+        } );
+    };
+    const auto available = [&]( const item &it ) {
+        return !spent( it.typeId() ) && it.is_owned_by( *crafter, true );
+    };
+    using charges = std::int64_t;
+    struct demand {
+        charges held = 0, near = 0, either = 0;
+    };
+    std::map<itype_id, demand> uses;
+    for( const auto &tool : tool_selections ) {
+        const auto &id = tool.comp.type;
+        if( id.is_null() || !id.is_valid() ) {
+            return false;
+        }
+        if( tool.comp.count <= 0 ) {
+            if( !crafter->has_amount( id, 1, false, available ) &&
+                nearby.amount_of( id, true, 1, available ) == 0 ) {
+                return false;
+            }
+            continue;
+        }
+        const charges count = static_cast<charges>( tool.comp.count ) * batch_size * id->charge_factor();
+        if( count <= 0 || count > INT_MAX ) {
+            return false;
+        }
+        auto &required = uses[id];
+        switch( tool.use_from ) {
+            case usage_from::player:
+                required.held += count;
+                break;
+            case usage_from::map:
+                required.near += count;
+                break;
+            case usage_from::both:
+                required.either += count;
+                break;
+            default:
+                return false;
+        }
+    }
+    if( uses.empty() ) {
+        return true;
+    }
+    const auto &all = crafter->crafting_inventory();
+    const auto own_charges = [&]( const read_only_visitable &inv, const itype_id &id ) {
+        charges total = 0;
+        inv.visit_items( [&]( const item *it, item * ) {
+            if( it->typeId() == id && available( *it ) && !it->is_broken() &&
+                !it->has_flag( flag_PSEUDO ) ) {
+                total += std::max( 0, it->count_by_charges() ? it->charges : it->ammo_remaining() );
+            }
+            return VisitResponse::NEXT;
+        } );
+        return total;
+    };
+    const auto capacity = [&]( const read_only_visitable &inv, const itype_id &id ) -> charges {
+        return inv.charges_of( id, INT_MAX, available );
+    };
+    // A UPS, a bionic power reserve, or a vehicle battery can be reported
+    // under many tool IDs. When no independent allocation is exposed by the
+    // native inventory, treat external supply as one shared pool. This is
+    // deliberately conservative for several distinct external supplies.
+    charges shared_use = 0;
+    charges shared_limit = INT_MAX;
+    const auto reserve = [&]( charges needed, charges supported ) {
+        if( needed > 0 ) {
+            shared_use += needed;
+            shared_limit = std::min( shared_limit, supported );
+        }
+    };
+    for( const auto &[id, need] : uses ) {
+        const charges held = capacity( *crafter, id );
+        const charges near = capacity( nearby, id );
+        const charges all_stock = capacity( all, id );
+        if( need.held > held || need.near > near || need.held + need.near + need.either > all_stock ) {
+            return false;
+        }
+        const charges private_held = std::min( held, own_charges( *crafter, id ) );
+        const charges private_near = std::min( near, own_charges( nearby, id ) );
+        const charges remaining_private = std::max<charges>( private_held - need.held, 0 ) +
+                                          std::max<charges>( private_near - need.near, 0 );
+        reserve( need.held - private_held, held - private_held );
+        reserve( need.near - private_near, near - private_near );
+        reserve( need.either - remaining_private,
+                 std::max<charges>( all_stock - private_held - private_near, 0 ) );
+    }
+    if( shared_use && std::any_of( item_selections.begin(), item_selections.end(), []( const auto &sel ) {
+        return sel.comp.type->has_flag( flag_IS_UPS );
+    } ) ) {
+        return false; // The same portable power source cannot also be consumed as a component.
+    }
+    return shared_use <= shared_limit;
+}
+
 item craft_command::create_in_progress_craft()
 {
     // Use up the components and tools
     item_components used;
     std::vector<item_comp> comps_used;
+    const bool realtime = get_creature_tracker().continuous_projection();
+    const auto save_repeat = [&]( item &project ) {
+        if( realtime && longcraft ) {
+            std::ostringstream buffer;
+            JsonOut out( buffer );
+            out.start_object();
+            out.member( "items", item_selections );
+            out.member( "tools", tool_selections );
+            out.end_object();
+            project.set_var( "fp3d_repeat_supplies", buffer.str() );
+        }
+    };
     if( crafter->has_trait( trait_DEBUG_HS ) ) {
-        return item( rec, batch_size, used, comps_used );
+        item project( rec, batch_size, used, comps_used );
+        save_repeat( project );
+        return project;
     }
 
     if( empty() ) {
@@ -566,8 +788,12 @@ item craft_command::create_in_progress_craft()
     inventory map_inv;
     map_inv.form_from_map( crafter->pos_bub(), PICKUP_RANGE, crafter );
 
-    if( !check_item_components_missing( map_inv ).empty() ) {
-        debugmsg( "Aborting crafting: couldn't find cached components" );
+    if( realtime ? !realtime_stock_valid( map_inv ) : !check_item_components_missing( map_inv ).empty() ) {
+        if( realtime ) {
+            crafter->add_msg_if_player( m_info, _( "The selected materials or tools are no longer available together." ) );
+        } else {
+            debugmsg( "Aborting crafting: couldn't find cached components" );
+        }
         return item();
     }
 
@@ -611,6 +837,7 @@ item craft_command::create_in_progress_craft()
 
     item new_craft( rec, batch_size, used, comps_used );
 
+    save_repeat( new_craft );
     new_craft.set_cached_tool_selections( tool_selections );
     new_craft.set_tools_to_continue( true );
     // Pass true to indicate that we are starting the craft and the remainder should be consumed as well

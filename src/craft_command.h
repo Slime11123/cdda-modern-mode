@@ -15,6 +15,7 @@
 class Character;
 class JsonObject;
 class JsonOut;
+class inventory;
 class item;
 class read_only_visitable;
 template<typename T> struct enum_traits;
@@ -80,6 +81,8 @@ class craft_command
          * Must be called after execute().
          */
         item create_in_progress_craft();
+        static bool repeat_realtime( Character &actor, const item &finished,
+                                     const std::optional<tripoint_bub_ms> &location );
 
         bool is_long() const {
             return longcraft;
@@ -119,6 +122,7 @@ class craft_command
         std::vector<comp_selection<tool_comp>> tool_selections;
 
         std::function<bool( const item & )> component_filter() const;
+        bool realtime_stock_valid( const inventory &nearby ) const;
 
         /** Checks if tools we selected in a previous call to execute() are still available. */
         std::vector<comp_selection<item_comp>> check_item_components_missing(

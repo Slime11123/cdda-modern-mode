@@ -20,6 +20,21 @@ class craft_choices
     public:
         using key = std::tuple<const requirement_data *, usage_from, std::string, int>;
         using options = std::vector<key>;
+        struct playback {
+            private:
+                friend class craft_choices;
+                struct decision {
+                    options rows;
+                    int answer;
+                };
+                std::vector<decision> history;
+        };
+        enum class result { rejected, prompt, started };
+        // A network prompt suspends only the value history. A new step creates
+        // a new draft against current world state rather than resuming a stack.
+        static result step( const Character &actor, playback &history,
+                            const std::function<bool()> &attempt, std::unique_ptr<uilist> &prompt );
+        static bool answer( playback &history, int row );
         static bool run( const Character &actor, const std::function<bool()> &attempt,
                          const std::function<int( uilist & )> &ask );
         static craft_choices *current( const Character &actor );
@@ -28,14 +43,10 @@ class craft_choices
         bool complete() const;
 
     private:
-        explicit craft_choices( const Character &actor );
+        craft_choices( const Character &actor, playback &history );
         const Character &actor;
+        std::vector<playback::decision> &history;
         static thread_local craft_choices *active;
-        struct decision {
-            options rows;
-            int answer;
-        };
-        std::vector<decision> history;
         size_t cursor = 0;
         std::unique_ptr<uilist> pending;
 };

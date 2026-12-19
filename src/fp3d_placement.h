@@ -19,7 +19,8 @@ struct placement_tile {
     bool cargo;
 };
 
-std::vector<placement_tile> placement_tiles( const avatar &who, map &here );
+std::vector<placement_tile> placement_tiles( const avatar &who, map &here,
+        bool inventory_sources = false );
 }
 
 namespace fp3d_compositor

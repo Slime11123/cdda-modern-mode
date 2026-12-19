@@ -69,8 +69,14 @@ static bool operate_bionic( avatar &you, const bionic_request &request, bool &cl
         }
         if( bio.has_weapon() ) {
             if( std::optional<item> weapon = bio.uninstall_weapon() ) {
-                you.i_add_or_drop( *weapon );
-                return true;
+                if( you.i_add_or_drop( *weapon ) ) {
+                    you.invalidate_crafting_inventory();
+                    return true;
+                }
+                // A full inventory and a blocked ground tile must not destroy
+                // the detached weapon.
+                bio.install_weapon( *weapon );
+                return false;
             }
             return false;
         }

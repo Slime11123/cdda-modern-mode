@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "coords_fwd.h"
+#include "type_id.h"
 
 template <typename E> struct enum_traits;
 
@@ -15,6 +16,7 @@ namespace catacurses
 class window;
 } // namespace catacurses
 class npc;
+class avatar;
 struct mission_entry;
 
 namespace base_camps
@@ -39,6 +41,9 @@ void basecamp_mission( npc & );
 
 /// Start a faction camp on the current OM tile
 void start_camp( npc & );
+std::vector<std::pair<recipe_id, std::string>> camp_types_here( const npc &builder );
+std::string found_named_camp( npc &builder, avatar &founder, const recipe_id &type,
+                             const std::string &name );
 
 void draw_camp_tabs( const catacurses::window &win, base_camps::tab_mode cur_tab,
                      const std::vector<std::vector<mission_entry>> &entries );

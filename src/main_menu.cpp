@@ -18,6 +18,7 @@
 #include <ostream>
 #include <string>
 #include <thread>
+#include <utility>
 
 #if defined(EMSCRIPTEN)
 #include <emscripten.h>
@@ -46,6 +47,8 @@
 #include "fp3d_modern_ui.h"
 #include "fp3d_room_chat.h"
 #include "fp3d_guest.h"
+#include "fp3d_input.h"
+#include "realtime_modal_input.h"
 #include <ctime>
 #include "fp3d_identity.h"
 #include "json.h"
@@ -207,20 +210,20 @@ class multiplayer_preview : public cataimgui::window
                 join_flow.cancel_reconnect();
                 return false;
             }
-            if( join_flow.world_view.death_tick ) {
-                return false;
-            }
-            if( join_flow.world_view.menu ) {
-                if( join_flow.world_view.inventory &&
-                    fp3d_modern_ui::close_realtime_popup( *join_flow.world_view.menu ) ) {
-                    return false;
+            if( !join_flow.admitted.id.empty() ) {
+                using fp3d_multiplayer::guest_escape;
+                auto &world = join_flow.world_view;
+                const auto route = fp3d_multiplayer::route_guest_escape( world.death_tick != 0 ||
+                                   fp3d_multiplayer::chat::typing(), static_cast<bool>( world.menu ),
+                [&] { return join_flow.cancel_work(); } );
+                if( route == guest_escape::dismiss_overlay ) {
+                    if( !world.inventory || !fp3d_modern_ui::close_realtime_popup( *world.menu ) ) {
+                        world.menu.reset();
+                        world.target.reset();
+                    }
+                } else if( route == guest_escape::open_menu ) {
+                    guest_pause_requested = true;
                 }
-                join_flow.world_view.menu.reset();
-                join_flow.world_view.target.reset();
-                return false;
-            }
-            // In the world Esc first dismisses a menu, then stops work or assistance.
-            if( join_flow.cancel_work() ) {
                 return false;
             }
             if( join_flow.choosing ) {
@@ -232,9 +235,6 @@ class multiplayer_preview : public cataimgui::window
                 if( !join_flow.draft.empty() ) {
                     join_flow.draft.clear();
                     return false;
-                }
-                if( !join_flow.admitted.id.empty() ) {
-                    fp3d_multiplayer::leave();
                 }
                 join_flow.choosing = false;
                 return false;
@@ -260,6 +260,8 @@ class multiplayer_preview : public cataimgui::window
         std::optional<character_type> create_guest;
         std::string resume_guest;
         bool cancelled = false;
+        bool guest_pause_requested = false;
+        bool guest_modal = false;
         std::optional<host_selection> launch;
 
         cataimgui::bounds get_bounds() override {
@@ -273,7 +275,9 @@ class multiplayer_preview : public cataimgui::window
                 return;
             }
             if( !join_flow.admitted.id.empty() ) {
-                join_flow.draw_world();
+                if( !guest_modal ) {
+                    join_flow.draw_world();
+                }
                 return;
             }
             ImGui::PushStyleVar( ImGuiStyleVar_WindowPadding, ImVec2( 16.f, 12.f ) );
@@ -918,6 +922,64 @@ class multiplayer_preview : public cataimgui::window
         }
 };
 
+static void show_guest_system_menu( multiplayer_preview &panel, bool settings_only )
+{
+    auto &guest = panel.join_flow;
+    const auto character = guest.admitted.id;
+    if( character.empty() ) {
+        return;
+    }
+    guest.suspend_local_input();
+    panel.guest_modal = true;
+    fp3d_compositor::set_peer_session( true, true );
+    const auto current = [&] {
+        return guest.admitted.id == character && !guest.world_view.death_tick;
+    };
+    realtime::modal_input_state modal;
+    modal.idle = [&] {
+        fp3d_multiplayer::tick();
+        guest.service();
+        return current();
+    };
+    auto previous = realtime::exchange_modal_input( std::move( modal ) );
+    const on_out_of_scope reset( [&] {
+        realtime::exchange_modal_input( std::move( previous ) );
+        panel.guest_modal = false;
+        fp3d_compositor::set_peer_session( !guest.admitted.id.empty(), guest.world_view.death_tick ||
+                                          guest.world_view.menu || guest.world_view.inventory );
+        ui_manager::invalidate_all_ui_adaptors();
+    } );
+    const auto backdrop = std::make_shared<int>( 0 );
+    fp3d_multiplayer::chat::block_input_while_open( backdrop );
+    const auto action = settings_only ? ACTION_KEYBINDINGS : fp3d_multiplayer::guest_main_menu();
+    if( !current() ) {
+        return;
+    }
+    switch( action ) {
+        case ACTION_KEYBINDINGS: {
+            auto bindings = get_default_mode_input_context();
+            fp3d_input::display_bindings( bindings );
+            break;
+        }
+        case ACTION_OPTIONS:
+            get_options().show( false );
+            break;
+        case ACTION_HELP:
+            get_help().display_help();
+            break;
+        case ACTION_MAIN_MENU:
+            if( query_yn( fp3d_ui::text( "Leave the multiplayer session?", "离开联机房间？" ) ) &&
+                current() ) {
+                fp3d_multiplayer::leave();
+                guest = {};
+                fp3d_multiplayer::chat::clear();
+            }
+            break;
+        default:
+            break;
+    }
+}
+
 static std::optional<host_selection> show_multiplayer_preview(
     const std::optional<host_selection> &previous )
 {
@@ -941,6 +1003,9 @@ static std::optional<host_selection> show_multiplayer_preview(
         fp3d_multiplayer::tick();
         const bool was_playing = !panel.join_flow.admitted.id.empty();
         panel.join_flow.service();
+        if( !was_playing && !panel.join_flow.admitted.id.empty() ) {
+            fp3d_compositor::apply_world_entry_preferences();
+        }
         const auto &view = panel.join_flow.world_view;
         if( view.requested_program && view.game_job && view.requested_program == view.program ) {
             fp3d_compositor::set_peer_session( true, true );
@@ -955,13 +1020,10 @@ static std::optional<host_selection> show_multiplayer_preview(
             ui_manager::invalidate_all_ui_adaptors();
         }
         {
-            // A lobby click may begin and end within a single 33 ms input poll.
-            // Preserve both edges without changing gameplay or character creation.
+            // Preserve a fast press/release between both lobby and guest frames.
             auto &trickle = ImGui::GetIO().ConfigInputTrickleEventQueue;
             restore_on_out_of_scope restore_trickle( trickle );
-            if( panel.join_flow.admitted.id.empty() ) {
-                trickle = true;
-            }
+            trickle = true;
             ui_manager::redraw();
         }
         if( panel.create_guest || !panel.resume_guest.empty() ) {
@@ -1027,7 +1089,10 @@ static std::optional<host_selection> show_multiplayer_preview(
                     panel.join_flow.report_preparation( "creating" );
                     if( get_avatar().create( *panel.create_guest, template_name ) &&
                         !fp3d_multiplayer::view().code.empty() ) {
-                        panel.join_flow.draft = fp3d_multiplayer::guest_choices( get_avatar() );
+                        const auto styles = fp3d_multiplayer::choose_guest_starting_styles( get_avatar() );
+                        if( !fp3d_multiplayer::view().code.empty() ) {
+                            panel.join_flow.draft = fp3d_multiplayer::guest_choices( get_avatar(), styles );
+                        }
                     }
                 }
             } catch( const std::exception &err ) {
@@ -1048,11 +1113,26 @@ static std::optional<host_selection> show_multiplayer_preview(
             break;
         }
         const bool playing = !panel.join_flow.admitted.id.empty();
+        const bool editing = ImGui::GetIO().WantTextInput ||
+                             ImGui::IsPopupOpen( nullptr, ImGuiPopupFlags_AnyPopupId );
         const auto action = input.handle_input( playing ? 12 : 33 );
-        // The save browser also binds Q and Space to QUIT. Once in the
-        // world those keys belong to gameplay and chat, including braking.
-        if( action == "QUIT" && ( !playing || input.get_raw_input().get_first_input() == KEY_ESCAPE ) &&
-            panel.back() ) {
+        if( playing ) {
+            const auto &event = input.get_raw_input();
+            if( event.type == input_event_t::keyboard_char || event.type == input_event_t::keyboard_code ) {
+                const int key = event.get_first_input();
+                const bool escape = key == KEY_ESCAPE || key == static_cast<int>( keycode::escape );
+                const bool settings = key == KEY_F( 5 ) || key == static_cast<int>( keycode::f5 );
+                if( escape && !editing && !fp3d_multiplayer::chat::typing() ) {
+                    panel.back();
+                    if( std::exchange( panel.guest_pause_requested, false ) ) {
+                        show_guest_system_menu( panel, false );
+                    }
+                } else if( settings && !editing && !panel.join_flow.world_view.death_tick &&
+                           !panel.join_flow.world_view.menu && !fp3d_multiplayer::chat::typing() ) {
+                    show_guest_system_menu( panel, true );
+                }
+            }
+        } else if( action == "QUIT" && panel.back() ) {
             break;
         }
     }

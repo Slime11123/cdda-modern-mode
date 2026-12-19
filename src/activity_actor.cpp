@@ -37,6 +37,7 @@
 #include "advanced_inv.h"
 #include "avatar.h"
 #include "avatar_action.h"
+#include "bionics.h"
 #include "bodypart.h"
 #include "butchery.h"
 #include "butchery_requirements.h"
@@ -2924,6 +2925,14 @@ void move_items_activity_actor::do_turn( player_activity &act, Character &who )
     // Resolve the validated batch before either the character or the cargo can move.
     const bool instant_transfer = strict_destination && who.is_avatar() &&
                                   get_creature_tracker().continuous_projection();
+#if defined(TILES) && defined(ENABLE_FP3D)
+    const bool from_icon = fp3d_inventory::recording_placement();
+    if( strict_destination && act.str_values.size() == 2 &&
+        act.str_values[1] == "fp3d_displayed_source" && !from_icon ) {
+        act.set_to_null();
+        return;
+    }
+#endif
     if( instant_transfer && ( target_items.size() != quantities.size() ||
                               !current_placement( act, who, here, dest, to_vehicle ) ) ) {
         who.add_msg_if_player( m_info, _( "You can't do that right now." ) );
@@ -2941,6 +2950,15 @@ void move_items_activity_actor::do_turn( player_activity &act, Character &who )
         target_items.pop_back();
         quantities.pop_back();
 
+#if defined(TILES) && defined(ENABLE_FP3D)
+        if( from_icon && ( !target || !target.held_by( who ) || who.is_worn( *target ) ||
+                           who.is_wielding( *target ) || quantity <= 0 || quantity > target->count() ||
+                           target->made_of( phase_id::LIQUID ) || realtime::would_spill_on_stow( *target ) ||
+                           !who.can_drop( *target ).success() ) ) {
+            who.add_msg_if_player( m_info, _( "The item is no longer available." ) );
+            continue;
+        }
+#endif
         if( instant_transfer && ( !realtime_transfer_reachable( target, who ) ||
                                   quantity <= 0 || quantity > target->count() ||
                                   realtime::would_spill_on_stow( *target ) || who.is_worn( *target ) ||
@@ -2984,6 +3002,7 @@ void move_items_activity_actor::do_turn( player_activity &act, Character &who )
                 continue;
             }
 #if defined(TILES) && defined(ENABLE_FP3D)
+            fp3d_inventory::record_placement( false );
             if( animate_placement && !placement ) {
                 placement = to_vehicle;
             }
@@ -3067,6 +3086,9 @@ void move_items_activity_actor::do_turn( player_activity &act, Character &who )
     }
 #endif
     if( target_items.empty() ) {
+#if defined(TILES) && defined(ENABLE_FP3D)
+        fp3d_inventory::record_placement( true );
+#endif
         // Nuke the current activity, leaving the backlog alone.
         act.set_to_null();
         if( hauling_mode ) {
@@ -3412,19 +3434,30 @@ bool lockpick_activity_actor::valid_realtime_lock( const player_activity &act, c
     if( target != act.placement || who.is_mounted() ) {
         return false;
     }
+    const auto tile = here.get_bub( target );
+    if( !here.inbounds( tile ) ) {
+        return false;
+    }
     if( lockpick ) {
         if( !*lockpick || act.targets.size() != 1 || act.targets.front() != *lockpick ||
             !lockpick->held_by( who ) || ( *lockpick )->is_broken() ||
             ( *lockpick )->typeId().str() != act.get_str_value( 3 ) ) {
             return false;
         }
-    } else if( !fake_lockpick || !who.has_bionic( bionic_id( "bio_lockpick" ) ) ||
-               !act.targets.empty() ) {
-        return false;
-    }
-    const auto tile = here.get_bub( target );
-    if( !here.inbounds( tile ) ) {
-        return false;
+    } else {
+        const auto implant = who.find_bionic_by_type( bionic_id( "bio_lockpick" ) );
+        if( !fake_lockpick || fake_lockpick->typeId() != itype_pseudo_bio_picklock ||
+            !implant || !act.targets.empty() ) {
+            return false;
+        }
+        // A guest's bound internal lockpick must still be the installed
+        // implant that started the activity (including after a save/rejoin).
+        const auto receipt = act.get_str_value( 3 );
+        if( !receipt.empty() && ( act.str_values.size() != 4 ||
+                                  receipt != "bionic:" + std::to_string( ( *implant )->get_uid() ) + ":" +
+                                  std::to_string( realtime::storage_revision( here, tile ) ) ) ) {
+            return false;
+        }
     }
     const auto veh = here.veh_at( tile );
     if( act.str_values.size() == 4 ) {
@@ -6597,7 +6630,6 @@ void craft_activity_actor::do_turn( player_activity &act, Character &crafter )
         // We need to cache this before we cancel the activity else we risk Use After Free
         const bool will_continue = is_long && !realtime;
         const bool repeat_live = is_long && realtime && crafter.is_avatar();
-        const auto batch = craft_copy.get_making_batch_size();
         const auto &finished_recipe = craft_copy.get_making();
         if( realtime ) {
             if( !realtime::finish_craft( crafter, craft_copy, location, craft_item ) ) {
@@ -6614,12 +6646,11 @@ void craft_activity_actor::do_turn( player_activity &act, Character &crafter )
         }
         if( repeat_live && !crafter.activity && !crafter.is_dead_state() &&
             !crafter.in_sleep_state() && !crafter.controlling_vehicle ) {
-            // Rebuild from the completed project, even after reloading a save.
-            // The previous command may belong to another recipe, and its
-            // inventory selections predate the current batch's consumption.
-            crafter.invalidate_crafting_inventory();
-            if( crafter.has_recipe( &finished_recipe ) && crafting_allowed( crafter, finished_recipe ) ) {
-                crafter.make_all_craft( finished_recipe.ident(), batch, location );
+            // Each batch uses the exact material and tool sources saved on the
+            // last paid project. Never silently choose a different alternative.
+            if( crafting_allowed( crafter, finished_recipe ) &&
+                !craft_command::repeat_realtime( crafter, craft_copy, location ) ) {
+                crafter.add_msg_if_player( m_info, _( "Repeat crafting stopped. Choose materials and tools again." ) );
             }
         } else if( will_continue ) {
             if( crafter.making_would_work( crafter.lastrecipe, craft_copy.get_making_batch_size() ) ) {

@@ -1515,6 +1515,11 @@ bool process_event( const SDL_Event &event )
         }
     }
     const bool keyboard_edge = event.type == SDL_EVENT_KEY_DOWN || event.type == SDL_EVENT_KEY_UP;
+    // Camera shortcuts above still belong to the compositor. Other guest
+    // keys must reach ImGui; local-world gestures cannot dispatch peer actions.
+    if( peer_session && !peer_modal && keyboard_edge ) {
+        return false;
+    }
     const bool driving = modern_2d && world_pointer_input() && keyboard_edge &&
                          fp3d_input::vehicle_controls();
     // Driving used to dispatch E directly, bypassing the hold gesture.
@@ -1653,6 +1658,11 @@ bool process_event( const SDL_Event &event )
         ( event.type == SDL_EVENT_MOUSE_BUTTON_DOWN || event.type == SDL_EVENT_MOUSE_BUTTON_UP ) &&
         event.button.button == SDL_BUTTON_RIGHT ) {
         update_pointer( event.button.x, event.button.y );
+        return false;
+    }
+    if( peer_session && !peer_modal && ( event.type == SDL_EVENT_MOUSE_BUTTON_DOWN ||
+                                        event.type == SDL_EVENT_MOUSE_BUTTON_UP ) &&
+        ( event.button.button == SDL_BUTTON_LEFT || event.button.button == SDL_BUTTON_RIGHT ) ) {
         return false;
     }
     if( captures_game_input() && ( event.type == SDL_EVENT_MOUSE_BUTTON_DOWN ||

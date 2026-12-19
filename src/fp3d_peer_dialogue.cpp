@@ -15,6 +15,7 @@
 #include "fp3d_peer_view.h"
 #include "fp3d_ui_language.h"
 #include "game.h"
+#include "faction_camp.h"
 #include "map.h"
 #include "input.h"
 #include "json.h"
@@ -356,6 +357,51 @@ bool supported( const talk_effect_t &effect, dialogue &d )
                    !speaker.activity && !speaker.has_effect( efftype_id( "currently_busy" ) );
         }
     }
+    if( !d.topic_stack.empty() && next == "TALK_DONE" &&
+        effect.get_consequence( d ) == dialogue_consequence::none ) {
+        const auto &topic = d.topic_stack.back().id;
+        const auto *customer = d.actor( false )->get_character();
+        // Orders are addressed only to this player's follower, not a
+        // stranger, someone else's follower, or a camp/mission worker.
+        if( customer && speaker.is_ally( *customer ) && !speaker.assigned_camp &&
+            !speaker.has_companion_mission() && !speaker.has_effect( efftype_id( "currently_busy" ) ) ) {
+            static const std::pair<talkfunction_ptr, const char *> jobs[] = {
+                { &talk_function::sort_loot, "ACT_MOVE_LOOT" },
+                { &talk_function::do_construction, "ACT_MULTIPLE_CONSTRUCTION" },
+                { &talk_function::do_mining, "ACT_MULTIPLE_MINE" },
+                { &talk_function::do_mopping, "ACT_MULTIPLE_MOP" },
+                { &talk_function::do_read_repeatedly, "ACT_MULTIPLE_READ" },
+                { &talk_function::do_chop_plank, "ACT_MULTIPLE_CHOP_PLANKS" },
+                { &talk_function::do_vehicle_deconstruct, "ACT_VEHICLE_DECONSTRUCTION" },
+                { &talk_function::do_vehicle_repair, "ACT_VEHICLE_REPAIR" },
+                { &talk_function::do_chop_trees, "ACT_MULTIPLE_CHOP_TREES" },
+                { &talk_function::do_fishing, "ACT_MULTIPLE_FISH" },
+                { &talk_function::do_farming, "ACT_MULTIPLE_FARM" },
+                { &talk_function::do_butcher, "ACT_MULTIPLE_BUTCHER" },
+                { &talk_function::do_disassembly, "ACT_MULTIPLE_DIS" }
+            };
+            if( topic == "TALK_ACTIVITIES" && effect.is_single_action( &talk_function::revert_activity ) ) {
+                // Native assignment enters NPCATT_ACTIVITY, so leader() no longer
+                // consults the saved binding. Only stop this guest's local orders.
+                const auto *leader = speaker.maybe_get_value( "mp_follow_player" );
+                return leader && customer->getID().is_valid() && leader->dbl() == customer->getID().get_value() &&
+                       speaker.has_activity() && speaker.activity &&
+                       std::any_of( std::begin( jobs ), std::end( jobs ), [&]( const auto &job ) {
+                    return speaker.activity.id().str() == job.second ||
+                           ( !speaker.backlog.empty() && speaker.backlog.front().id().str() == job.second );
+                } );
+            }
+            if( speaker.is_following() && npc_orders::leader( speaker ) == customer ) {
+                if( topic == "TALK_CAMP" && effect.is_single_action( &talk_function::start_camp ) ) {
+                    return !speaker.activity && !customer->activity && customer->pos_abs_omt() == speaker.pos_abs_omt();
+                }
+                if( topic == "TALK_ACTIVITIES" ) {
+                    return !speaker.activity && std::any_of( std::begin( jobs ), std::end( jobs ),
+                    [&]( const auto &job ) { return effect.is_single_action( job.first ); } );
+                }
+            }
+        }
+    }
     if( enlist && ( speaker.is_following() || speaker.is_player_ally() || speaker.is_enemy() ||
                     speaker.has_effect( efftype_id( "asked_to_follow" ) ) ) ) {
         return false;
@@ -430,6 +476,9 @@ struct peer_conversation {
     int quoted_price = 0;
     std::string quoted_class;
     int lesson_reward = -1;
+    std::optional<size_t> camp_reply;
+    std::optional<tripoint_abs_omt> camp_site;
+    std::vector<std::pair<recipe_id, std::string>> camp_types;
     std::optional<size_t> barber_reply;
     std::vector<realtime::grooming_option> styles;
     size_t style_offset = 0;
@@ -663,6 +712,29 @@ struct peer_conversation {
         }
         const std::string action = request.get_string( "action" );
         talk_topic next( "TALK_NONE" );
+        if( camp_reply ) {
+            const int index = request.get_int( "option", -1 );
+            if( action != "CONFIRM" || index < 1 || static_cast<size_t>( index ) > camp_types.size() ||
+                !enabled( d, *camp_reply ) || !camp_site || *camp_site != speaker->pos_abs_omt() ) {
+                return false;
+            }
+            auto &choice = d.responses[*camp_reply];
+            if( choice.condition && !choice.condition( d ) ) {
+                return false;
+            }
+            const auto error = talk_function::found_named_camp( *speaker, you, camp_types[index - 1].first,
+                               request.get_string( "camp_name", "" ) );
+            if( error.empty() ) {
+                return false;
+            }
+            history += error + "\n";
+            if( history.size() > 32768 ) {
+                return false;
+            }
+            ++step;
+            expires = clock_type::now() + std::chrono::seconds( 15 );
+            return true;
+        }
         if( barber_reply ) {
             return action == "CONFIRM" && select_style( you, request.get_int( "option" ) );
         }
@@ -698,6 +770,26 @@ struct peer_conversation {
                 return false;
             }
             history += std::string( _( "You" ) ) + "\n" + lines[n] + "\n";
+            if( choice.success.is_single_action( &talk_function::start_camp ) ) {
+                if( choice.trial.type != TALK_TRIAL_NONE ) {
+                    return false;
+                }
+                camp_types = talk_function::camp_types_here( *speaker );
+                if( camp_types.empty() || camp_types.size() > 127 ) {
+                    return false;
+                }
+                camp_reply = options[n];
+                camp_site = speaker->pos_abs_omt();
+                history += fp3d_ui::text( "Name your camp and select its type.", "输入营地名称，然后选择营地类型。" );
+                history += "\n";
+                lines = { fp3d_ui::text( "Cancel", "取消" ) };
+                for( const auto &type : camp_types ) {
+                    lines.push_back( type.second );
+                }
+                ++step;
+                expires = clock_type::now() + std::chrono::seconds( 15 );
+                return true;
+            }
             const auto haircut = choice.success.barber_service();
             if( haircut != barber_kind::none ) {
                 if( choice.trial.type != TALK_TRIAL_NONE ) {
@@ -877,6 +969,9 @@ struct peer_conversation {
         out.member( "name", speaker->disp_name() );
         out.member( "history", history );
         out.member( "lines", lines );
+        if( camp_reply ) {
+            out.member( "camp_name", true );
+        }
         if( deal ) {
             out.member( "trade" );
             deal->view.write( out );
@@ -976,7 +1071,7 @@ std::string trade_request( std::uint64_t revision, std::uint64_t step, int comma
 }
 
 std::string dialogue_request( std::uint64_t revision, std::uint64_t step, const std::string &action,
-                              int option, int person )
+                              int option, int person, const std::string &camp_name )
 {
     std::ostringstream buffer;
     JsonOut out( buffer );
@@ -986,6 +1081,9 @@ std::string dialogue_request( std::uint64_t revision, std::uint64_t step, const 
     out.member( "action", action );
     out.member( "option", option );
     out.member( "person", person );
+    if( !camp_name.empty() ) {
+        out.member( "camp_name", camp_name );
+    }
     out.end_object();
     return "talk:" + buffer.str();
 }

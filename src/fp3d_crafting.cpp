@@ -338,7 +338,7 @@ bool start( avatar &you, const recipe_id &id, int batch_size, std::string &error
             std::optional<tripoint_bub_ms> position, bool repeat )
 {
     error.clear();
-    if( you.is_dead_state() || you.activity || !id.is_valid() || batch_size < 1 || batch_size > 50 ||
+    if( you.is_dead_state() || you.in_sleep_state() || you.activity || !id.is_valid() || batch_size < 1 || batch_size > 50 ||
         id->obsolete || id->is_nested() ) {
         error = fp3d_ui::text( "The recipe, batch size, or character state is invalid. Refresh Crafting.", "配方、批量或人物状态无效，请刷新制作页。" );
         return false;
@@ -365,7 +365,10 @@ bool start( avatar &you, const recipe_id &id, int batch_size, std::string &error
         return true;
     };
     const auto origin = you.pos_abs();
-    const bool interactive = realtime && realtime::live_menu_active();
+    // A guest request can arrive while the host has its own live menu open.
+    // Never display the guest's ingredient dialog on the host's screen.
+    const bool interactive = realtime && !realtime::craft_choices::current( you ) &&
+                             &you == &get_avatar() && realtime::live_menu_active();
     const auto attempt = [&]() {
         if( you.is_dead_state() || you.activity || you.pos_abs() != origin ||
             ( interactive && realtime::modal_input_interrupted() ) || !eligible() ) {

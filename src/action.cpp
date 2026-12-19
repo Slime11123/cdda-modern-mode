@@ -1,5 +1,6 @@
 #include "action.h"
 #include "fp3d_menu.h"
+#include "fp3d_guest.h"
 #include "realtime_modal_input.h"
 
 #include <algorithm>
@@ -1137,7 +1138,7 @@ action_id realtime::show_action_categories( map &here )
     return action_menu( here, true );
 }
 
-action_id handle_main_menu()
+static action_id main_menu_for_player( bool remote_guest )
 {
     const input_context ctxt = get_default_mode_input_context();
     std::vector<uilist_entry> entries;
@@ -1151,6 +1152,9 @@ action_id handle_main_menu()
         }
     };
 
+    if( remote_guest ) {
+        entries.emplace_back( ACTION_NULL, true, std::nullopt, _( "Continue" ) );
+    }
     REGISTER_ACTION( ACTION_HELP );
 
     // The hotkey is reserved for the uilist keybindings menu
@@ -1158,17 +1162,22 @@ action_id handle_main_menu()
                           ctxt.get_action_name( action_ident( ACTION_KEYBINDINGS ) ) );
 
     REGISTER_ACTION( ACTION_OPTIONS );
-    REGISTER_ACTION( ACTION_TOGGLE_PANEL_ADM );
-    REGISTER_ACTION( ACTION_AUTOPICKUP );
-    REGISTER_ACTION( ACTION_AUTONOTES );
-    REGISTER_ACTION( ACTION_SAFEMODE );
-    REGISTER_ACTION( ACTION_DISTRACTION_MANAGER );
-    REGISTER_ACTION( ACTION_COLOR );
-    REGISTER_ACTION( ACTION_WORLD_MODS );
-    REGISTER_ACTION( ACTION_ACTIONMENU );
-    REGISTER_ACTION( ACTION_QUICKSAVE );
-    REGISTER_ACTION( ACTION_SAVE );
-    REGISTER_ACTION( ACTION_DEBUG, 'd' );
+    if( remote_guest ) {
+        entries.emplace_back( ACTION_MAIN_MENU, true, std::nullopt,
+                              _( "Leave Multiplayer" ) );
+    } else {
+        REGISTER_ACTION( ACTION_TOGGLE_PANEL_ADM );
+        REGISTER_ACTION( ACTION_AUTOPICKUP );
+        REGISTER_ACTION( ACTION_AUTONOTES );
+        REGISTER_ACTION( ACTION_SAFEMODE );
+        REGISTER_ACTION( ACTION_DISTRACTION_MANAGER );
+        REGISTER_ACTION( ACTION_COLOR );
+        REGISTER_ACTION( ACTION_WORLD_MODS );
+        REGISTER_ACTION( ACTION_ACTIONMENU );
+        REGISTER_ACTION( ACTION_QUICKSAVE );
+        REGISTER_ACTION( ACTION_SAVE );
+        REGISTER_ACTION( ACTION_DEBUG, 'd' );
+    }
 
     uilist smenu;
     smenu.settext( _( "MAIN MENU" ) );
@@ -1181,6 +1190,28 @@ action_id handle_main_menu()
     } else {
         return static_cast<action_id>( selection );
     }
+}
+
+action_id handle_main_menu()
+{
+    return main_menu_for_player( false );
+}
+
+fp3d_multiplayer::guest_escape fp3d_multiplayer::route_guest_escape( bool unavailable, bool overlay,
+        const std::function<bool()> &cancel_work )
+{
+    if( unavailable ) {
+        return guest_escape::ignore;
+    }
+    if( overlay ) {
+        return guest_escape::dismiss_overlay;
+    }
+    return cancel_work() ? guest_escape::cancelled_work : guest_escape::open_menu;
+}
+
+action_id fp3d_multiplayer::guest_main_menu()
+{
+    return main_menu_for_player( true );
 }
 
 std::optional<tripoint_rel_ms> choose_direction( const std::string &message,

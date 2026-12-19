@@ -3,8 +3,10 @@
 #define CATA_SRC_FP3D_INVENTORY_H
 #if defined(TILES) && defined(ENABLE_FP3D)
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 #include "action.h"
 #include "coordinates.h"
@@ -61,7 +63,8 @@ struct model {
 class pickup_site
 {
     public:
-        pickup_site( map &here, const tripoint_bub_ms &p );
+        pickup_site( map &here, const tripoint_bub_ms &p,
+                     std::optional<bool> cargo = std::nullopt );
         bool matches( const map &here ) const;
     private:
         tripoint_abs_ms position;
@@ -72,7 +75,20 @@ class pickup_site
         std::optional<safe_reference<item>> loose_container;
         std::uint64_t cargo_part = 0;
         bool has_cargo = false;
+        bool bind_cargo = true;
 };
+using pickup_source_key = std::pair<tripoint_abs_ms, bool>; // position and cargo (not ground)
+std::optional<size_t> pickup_source_group( const model &view, const pickup_source_key &source );
+struct placement_receipt {
+    pickup_source_key source;
+    pickup_site site;
+    bool moved = false;
+    bool completed = false;
+    std::optional<pickup_source_key> focus( const map &here, const model &view ) const;
+};
+// Only the move actor for this displayed source sets the ephemeral receipt.
+bool recording_placement();
+void record_placement( bool completed );
 bool storage_furniture( const map &here, const tripoint_bub_ms &p );
 struct slot_icon {
     std::string id;
@@ -112,6 +128,7 @@ struct operation {
     bool best_effort = false;
     bool strict_destination = false;
     bool repeat_crafting = false;
+    std::shared_ptr<placement_receipt> pickup_focus;
 };
 // Validate an in-cabin placement against the displayed destination before
 // translating it to the current native vehicle tile.

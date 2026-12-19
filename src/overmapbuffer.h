@@ -185,6 +185,10 @@ class overmapbuffer
         const oter_id &ter_existing( const tripoint_abs_omt &p );
         // Rendering-only lookup. It neither loads nor creates an overmap.
         const overmap *find_loaded( const point_abs_om &p ) const;
+        // Inspect already-loaded terrain only; never load, generate or reveal an overmap.
+        std::optional<tripoint_abs_omt> find_closest_loaded_special_tile(
+            const tripoint_abs_omt &origin, const oter_type_str_id &terrain,
+            const overmap_special_id &special, int min_distance, int max_distance ) const;
         void ter_set( const tripoint_abs_omt &p, const oter_id &id );
         std::optional<mapgen_arguments> *mapgen_args( const tripoint_abs_omt & );
         std::string *join_used_at( const std::pair<tripoint_abs_omt, cube_direction> & );

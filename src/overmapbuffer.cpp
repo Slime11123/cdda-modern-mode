@@ -864,6 +864,35 @@ const overmap *overmapbuffer::find_loaded( const point_abs_om &p ) const
     return found == overmaps.end() ? nullptr : found->second.get();
 }
 
+std::optional<tripoint_abs_omt> overmapbuffer::find_closest_loaded_special_tile(
+    const tripoint_abs_omt &origin, const oter_type_str_id &terrain,
+    const overmap_special_id &special, int min_distance, int max_distance ) const
+{
+    std::optional<tripoint_abs_omt> result;
+    std::tuple<int, int, int> best = { max_distance + 1, 0, 0 };
+    const point_abs_om center = project_to<coords::om>( origin.xy() );
+    for( const point_abs_om &p : closest_points_first( center, max_distance / OMAPX + 1 ) ) {
+        const overmap *loaded = find_loaded( p );
+        if( !loaded ) {
+            continue;
+        }
+        for( const auto &[local, placed_special] : loaded->overmap_special_placements ) {
+            if( placed_special != special || local.z() != origin.z() ||
+                loaded->ter( local )->get_type_id() != terrain ) {
+                continue;
+            }
+            const tripoint_abs_omt tile = project_combine( p, local );
+            const int distance = square_dist( origin.xy(), tile.xy() );
+            const std::tuple<int, int, int> rank = { distance, tile.x(), tile.y() };
+            if( distance >= min_distance && distance <= max_distance && rank < best ) {
+                best = rank;
+                result = tile;
+            }
+        }
+    }
+    return result;
+}
+
 void overmapbuffer::ter_set( const tripoint_abs_omt &p, const oter_id &id )
 {
     const overmap_with_local_coords om_loc = get_om_global( p );

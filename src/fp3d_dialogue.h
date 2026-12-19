@@ -24,6 +24,8 @@ class window : public cataimgui::window
         ~window() override;
         void set_responses( const std::vector<talk_data> &lines, const std::vector<bool> &enabled );
         void set_history( const std::string &history );
+        bool ask_camp_name = false;
+        std::string camp_name;
         void handle_action( std::string &action );
         void request_confirmation( const std::string &warning );
         std::optional<bool> take_confirmation();

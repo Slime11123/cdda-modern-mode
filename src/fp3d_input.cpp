@@ -55,6 +55,9 @@
 #include "sdl_wrappers.h"
 #include "sdltiles.h"
 
+// This is the same conversion the SDL backend uses when queuing an ImGui key.
+ImGuiKey ImGui_ImplSDL3_KeyEventToImGuiKey( SDL_Keycode keycode, SDL_Scancode scancode );
+
 namespace fp3d_input
 {
 namespace
@@ -500,6 +503,72 @@ realtime::movement_intent sample_realtime_movement( mode controls, float heading
     };
     return resolve_realtime_movement( controls, heading, key_held, run,
                                       ( modifiers & SDL_KMOD_CTRL ) != 0 );
+}
+
+std::optional<int> match_peer_shortcut( const std::string &category, const std::string &action,
+        unsigned modifiers, const std::function<bool( int )> &pressed )
+{
+    if( modifiers & SDL_KMOD_GUI ) {
+        return std::nullopt;
+    }
+    for( const input_event &binding : inp_mngr.get_input_for_action( action, category ) ) {
+        if( binding.type != input_event_t::keyboard_code || binding.sequence.size() != 1 ) {
+            continue;
+        }
+        const int key = binding.get_first_input();
+        // A modifier key can itself be bound (e.g. Left Shift for run).
+        auto mod = modifiers;
+        switch( key ) {
+            case SDLK_LSHIFT: mod &= ~SDL_KMOD_LSHIFT; break;
+            case SDLK_RSHIFT: mod &= ~SDL_KMOD_RSHIFT; break;
+            case SDLK_LCTRL: mod &= ~SDL_KMOD_LCTRL; break;
+            case SDLK_RCTRL: mod &= ~SDL_KMOD_RCTRL; break;
+            case SDLK_LALT: mod &= ~SDL_KMOD_LALT; break;
+            case SDLK_RALT: mod &= ~SDL_KMOD_RALT; break;
+        }
+        if( binding.modifiers.count( keymod_t::ctrl ) == static_cast<bool>( mod & SDL_KMOD_CTRL ) &&
+            binding.modifiers.count( keymod_t::shift ) == static_cast<bool>( mod & SDL_KMOD_SHIFT ) &&
+            binding.modifiers.count( keymod_t::alt ) == static_cast<bool>( mod & SDL_KMOD_ALT ) &&
+            pressed( key ) ) {
+            return key;
+        }
+    }
+    return std::nullopt;
+}
+
+static ImGuiKey peer_imgui_key( int key )
+{
+    const auto code = static_cast<SDL_Keycode>( key );
+    return ImGui_ImplSDL3_KeyEventToImGuiKey( code, SDL_GetScancodeFromKey( code, nullptr ) );
+}
+
+std::optional<int> peer_shortcut_pressed( const std::string &category, const std::string &action )
+{
+    // Match the modifiers in the same ImGui frame as the queued key press.
+    const unsigned modifiers =
+        ( ImGui::IsKeyDown( ImGuiKey_LeftCtrl ) ? SDL_KMOD_LCTRL : 0 ) |
+        ( ImGui::IsKeyDown( ImGuiKey_RightCtrl ) ? SDL_KMOD_RCTRL : 0 ) |
+        ( ImGui::IsKeyDown( ImGuiKey_LeftShift ) ? SDL_KMOD_LSHIFT : 0 ) |
+        ( ImGui::IsKeyDown( ImGuiKey_RightShift ) ? SDL_KMOD_RSHIFT : 0 ) |
+        ( ImGui::IsKeyDown( ImGuiKey_LeftAlt ) ? SDL_KMOD_LALT : 0 ) |
+        ( ImGui::IsKeyDown( ImGuiKey_RightAlt ) ? SDL_KMOD_RALT : 0 ) |
+        ( ImGui::GetIO().KeySuper ? SDL_KMOD_GUI : 0 );
+    return match_peer_shortcut( category, action, modifiers, []( int key ) {
+        const auto mapped = peer_imgui_key( key );
+        return mapped != ImGuiKey_None && ImGui::IsKeyPressed( mapped, false );
+    } );
+}
+
+bool peer_key_down( int key )
+{
+    const auto mapped = peer_imgui_key( key );
+    return mapped != ImGuiKey_None && ImGui::IsKeyDown( mapped );
+}
+
+bool peer_key_released( int key )
+{
+    const auto mapped = peer_imgui_key( key );
+    return mapped != ImGuiKey_None && ImGui::IsKeyReleased( mapped );
 }
 
 std::string resolve( mode controls, const input_event &event, float yaw, bool driving )

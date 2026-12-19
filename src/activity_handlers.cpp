@@ -3264,7 +3264,10 @@ void activity_handlers::build_do_turn( player_activity *act, Character *you )
     // Clamp to >= 100 to prevent division by 0 or int overflow on characters with high speed;
     const double base_total_moves = std::max( 100, built.time );
     // Current expected total moves, includes construction speed modifiers and assistants
-    const double cur_total_moves = std::max( 100, built.adjusted_time() );
+    const double cur_total_moves = [&] {
+        const scoped_crafter worker( live ? *you : get_player_character() );
+        return std::max( 100, built.adjusted_time() );
+    }();
     // Delta progress in moves adjusted for current crafting speed
     const double delta_progress = you->get_moves() * base_total_moves / cur_total_moves;
     // Current progress in moves

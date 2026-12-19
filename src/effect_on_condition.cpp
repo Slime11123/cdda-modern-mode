@@ -7,6 +7,7 @@
 #include <unordered_map>
 #include <ostream>
 #include <queue>
+#include <set>
 
 #include "avatar.h"
 #include "calendar.h"
@@ -81,6 +82,86 @@ namespace
 // Inspect the loaded definition, not the ID: mods can replace vanilla EOCs.
 // Math can ask for keyboard input. Accept only local progress counters and
 // simple thresholds, leaving execution to the normal dialogue interpreter.
+// This translation unit is shared by all tile builds. ENABLE_FP3D is
+// attached only to the FP3D sources, not to the common EOC loader.
+#if defined(TILES)
+std::set<effect_on_condition_id> verified_health_scripts;
+
+bool health_condition( const JsonObject &cond, unsigned depth = 0 )
+{
+    cond.allow_omitted_members();
+    if( cond.size() != 1 || depth > 3 ) {
+        return false;
+    }
+    if( cond.has_string( "u_has_effect" ) || cond.has_string( "u_has_bionics" ) ) {
+        return true;
+    }
+    if( cond.has_object( "not" ) ) {
+        return health_condition( cond.get_object( "not" ), depth + 1 );
+    }
+    if( !cond.has_array( "and" ) ) {
+        return false;
+    }
+    for( const JsonValue child : cond.get_array( "and" ) ) {
+        if( !child.test_object() || !health_condition( child.get_object(), depth + 1 ) ) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool health_steps( const JsonArray &steps, unsigned depth = 0 )
+{
+    if( depth > 2 || steps.size() > 32 ) {
+        return false;
+    }
+    for( const JsonValue value : steps ) {
+        if( !value.test_object() ) {
+            return false;
+        }
+        const auto step = value.get_object();
+        step.allow_omitted_members();
+        if( step.size() == 2 && step.has_string( "u_add_effect" ) && step.has_string( "duration" ) ) {
+            const auto id = step.get_string( "u_add_effect" );
+            if( ( id == "subaquatic_sonar" && step.get_string( "duration" ) == "PERMANENT" ) ||
+                ( id == "adrenaline" && step.get_string( "duration" ) == "150 s" ) ||
+                ( id == "meth" && step.get_string( "duration" ) == "200 s" ) ) {
+                continue;
+            }
+        }
+        if( step.size() == 1 && step.has_string( "u_lose_effect" ) ) {
+            continue;
+        }
+        if( step.size() == 1 && step.has_array( "u_lose_effect" ) ) {
+            const auto effects = step.get_array( "u_lose_effect" );
+            bool literal = effects.size() <= 64;
+            for( const JsonValue id : effects ) {
+                literal &= id.test_string();
+            }
+            if( literal ) {
+                continue;
+            }
+        }
+        if( step.size() == 1 && step.has_int( "turn_cost" ) && step.get_int( "turn_cost" ) == 1 ) {
+            continue;
+        }
+        if( step.size() == 1 && step.has_array( "math" ) ) {
+            const auto expr = step.get_array( "math" );
+            if( expr.size() == 1 && expr.has_string( 0 ) &&
+                ( expr.get_string( 0 ) == "u_val('pkill') = 0" || expr.get_string( 0 ) == "u_val('stim') = 0" ) ) {
+                continue;
+            }
+        }
+        if( step.size() == 2 && step.has_object( "if" ) && step.has_array( "then" ) &&
+            health_condition( step.get_object( "if" ) ) && health_steps( step.get_array( "then" ), depth + 1 ) ) {
+            continue;
+        }
+        return false;
+    }
+    return true;
+}
+#endif
+
 bool craft_expression( const JsonObject &obj, bool condition )
 {
     if( obj.size() != 1 || !obj.has_array( "math" ) ) {
@@ -203,6 +284,19 @@ void effect_on_condition::load( const JsonObject &jo, std::string_view src )
     if( type == eoc_type::EVENT ) {
         mandatory( jo, was_loaded, "required_event", required_event );
     }
+#if defined(TILES)
+    // IDs alone are insufficient: installed mods can replace either branch.
+    if( id.str() == "EOC_bio_blood_filter" || id.str() == "EOC_BIO_SONAR_activated" ||
+        id.str() == "EOC_BIO_SONAR_deactivated" ) {
+        verified_health_scripts.erase( id );
+        if( !was_loaded && !jo.has_member( "copy-from" ) && type == eoc_type::ACTIVATION &&
+            !global && !has_deactivate_condition && !has_false_effect &&
+            ( !has_condition || ( jo.has_object( "condition" ) && health_condition( jo.get_object( "condition" ) ) ) ) &&
+            jo.has_array( "effect" ) && health_steps( jo.get_array( "effect" ) ) ) {
+            verified_health_scripts.insert( id );
+        }
+    }
+#endif
     realtime_craft_compatible = type == eoc_type::ACTIVATION && !global && !was_loaded &&
                                 !jo.has_member( "copy-from" ) && !has_deactivate_condition && craft_activation( jo );
 }
@@ -609,8 +703,23 @@ const std::vector<effect_on_condition> &effect_on_conditions::get_all()
     return effect_on_condition_factory.get_all();
 }
 
+#if defined(TILES)
+namespace fp3d_abilities
+{
+bool peer_self_scripts( const std::vector<effect_on_condition_id> &effects )
+{
+    return std::all_of( effects.begin(), effects.end(), []( const effect_on_condition_id &id ) {
+        return id.is_valid() && verified_health_scripts.count( id );
+    } );
+}
+}
+#endif
+
 void effect_on_conditions::reset()
 {
+#if defined(TILES)
+    verified_health_scripts.clear();
+#endif
     effect_on_condition_factory.reset();
 }
 

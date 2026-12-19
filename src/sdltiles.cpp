@@ -5927,11 +5927,20 @@ static void CheckMessages( bool defer_panel_present = false
                 const bool text_field = realtime_panel_open && ImGui::GetIO().WantTextInput;
                 const bool popup_open = realtime_panel_open &&
                                         ImGui::IsPopupOpen( nullptr, ImGuiPopupFlags_AnyPopupId );
+                const auto control_mode = fp3d_compositor::controls();
+                const bool camera_relative = control_mode == fp3d_input::mode::first_person_3d ||
+                                             ( fp3d_compositor::view_3d() && !fp3d_compositor::overhead() );
+                const auto bindings = camera_relative ?
+                                      fp3d_input::context() : fp3d_input::modern_2d_context();
+                const auto key_event_bound = sdl_keysym_to_keycode_evt( ev.key );
+                if( key != SDLK_ESCAPE && !text_field && !popup_open &&
+                    ( bindings.input_to_action( key_event_bound ) == "FP3D_PANEL" ||
+                      ( control_mode == fp3d_input::mode::original_2d && key == SDLK_TAB &&
+                        key_event_bound.modifiers.empty() ) ) ) {
+                    realtime->panel_pressed = true;
+                    break;
+                }
                 if( !realtime_panel_open ) {
-                    const bool camera_relative = fp3d_compositor::controls() == fp3d_input::mode::first_person_3d ||
-                                                 ( fp3d_compositor::view_3d() && !fp3d_compositor::overhead() );
-                    const auto bindings = camera_relative ?
-                                          fp3d_input::context() : fp3d_input::modern_2d_context();
                     auto key_event = sdl_keysym_to_keycode_evt( ev.key );
                     const bool shift_key = key == SDLK_LSHIFT || key == SDLK_RSHIFT;
                     auto command = bindings.input_to_action( shift_key &&
@@ -5950,8 +5959,12 @@ static void CheckMessages( bool defer_panel_present = false
                             command = "FP3D_INTERACT";
                         }
                     }
-                    if( command == "FP3D_RELOAD" &&
-                        fp3d_compositor::controls() != fp3d_input::mode::original_2d ) {
+                    if( !fp3d_compositor::view_3d() && g &&
+                        ( command == "MODERN_2D_ZOOM_IN" || command == "MODERN_2D_ZOOM_OUT" ) ) {
+                        g->set_zoom( modern_2d_zoom_step( g->get_zoom(), command == "MODERN_2D_ZOOM_IN" ) );
+                        break;
+                    }
+                    if( command == "FP3D_RELOAD" && control_mode != fp3d_input::mode::original_2d ) {
                         realtime->reload_gesture.set_hold_delay( fp3d_input::world_gestures().hold_delay() );
                         realtime->reload_gesture.event( key_event, true,
                                 static_cast<unsigned>( SDL_NS_TO_MS( ev.key.timestamp ) ),
@@ -6039,13 +6052,11 @@ static void CheckMessages( bool defer_panel_present = false
                     }
                 }
                 if( key == SDLK_F5 || ( key == SDLK_ESCAPE && !popup_open ) ||
-                    ( key == SDLK_TAB && !text_field && !popup_open ) ||
                     ( key == SDLK_X && !text_field && !popup_open ) ||
                     ( !realtime_panel_open && ( key == SDLK_I || key == SDLK_M ||
                                                 key == SDLK_R || key == SDLK_PERIOD ) ) ) {
                     realtime->settings_pressed |= key == SDLK_F5;
                     realtime->system_menu_pressed |= key == SDLK_ESCAPE;
-                    realtime->panel_pressed |= key == SDLK_TAB;
                     realtime->inventory_pressed |= key == SDLK_I;
                     realtime->map_pressed |= key == SDLK_M;
                     realtime->cancel_pressed |= key == SDLK_X;

@@ -3,7 +3,10 @@
 #include "fp3d_peer_view.h"
 
 #if defined(TILES) && defined(ENABLE_FP3D)
+#include <atomic>
 #include <cmath>
+#include "realtime_craft_choices.h"
+#include "uilist.h"
 #include <algorithm>
 #include <sstream>
 #include <set>
@@ -31,6 +34,7 @@
 #include "character_martial_arts.h"
 #include "martialarts.h"
 #include "fp3d_abilities.h"
+#include "fp3d_targeted_bionic.h"
 #include "fp3d_admission.h"
 #include "cata_scope_helpers.h"
 #include "bodypart.h"
@@ -100,6 +104,23 @@ bool inventory_session::tank_offer::operator==( const tank_offer &rhs ) const
                                              b.str_values.begin() + 1, b.str_values.end() );
 }
 
+struct implant_target_offer {
+    struct site {
+        tripoint_abs_ms position;
+        ter_str_id terrain;
+        furn_str_id furniture;
+        std::uint64_t site_revision;
+        std::string label;
+    };
+    character_id owner;
+    std::uint64_t entity = 0;
+    std::uint64_t revision = 0;
+    unsigned uid = 0;
+    tripoint_abs_ms origin;
+    std::chrono::steady_clock::time_point expires;
+    std::vector<site> sites;
+};
+
 namespace
 {
 constexpr size_t max_tank_offers = 128;
@@ -139,21 +160,110 @@ bool direct_mutation( const avatar &viewer, const trait_id &id )
                                          viewer.in_vehicle || viewer.is_mounted() ) ) {
         return false;
     }
-    static const std::set<std::string> interactive = {
-        "BURROW", "BURROWLARGE", "ECHOLOCATION"
-    };
-    return id.is_valid() && id->activated && !id->transform &&
-           id->activated_eocs.empty() && id->deactivated_eocs.empty() &&
-           id->spawn_item.is_empty() && id->ranged_mutation.is_empty() && !interactive.count( id.str() );
+    if( !id.is_valid() || !id->activated || !id->deactivated_eocs.empty() ) {
+        return false;
+    }
+    if( id->transform && ( !id->transform->target.is_valid() ||
+        ( id->transform->active && !id->transform->target->processed_eocs.empty() ) ) ) {
+        return false;
+    }
+    if( viewer.has_active_mutation( id ) ) {
+        return true;
+    }
+    if( !id->activated_eocs.empty() || !id->processed_eocs.empty() ||
+        !id->ranged_mutation.is_empty() || id.str() == "BURROW" || id.str() == "BURROWLARGE" ) {
+        return false;
+    }
+    return true;
 }
 
-bool direct_power( const bionic_id &id )
+bool direct_power( const bionic &bio )
 {
-    static const std::set<std::string> direct = {
-        "bio_flashlight", "bio_night", "bio_infrared", "bio_cloak", "bio_scent_mask",
-        "bio_memory", "bio_speed", "bio_metabolics", "bio_heatsink", "bio_faraday"
-    };
-    return direct.count( id.str() );
+    const auto &data = bio.info();
+    if( !data.activated || !fp3d_abilities::peer_self_scripts( data.deactivated_eocs ) || data.id.str() == "bio_remote" ) {
+        return false;
+    }
+    if( bio.powered ) {
+        return true;
+    }
+    if( data.spell_on_activate || !fp3d_abilities::peer_self_scripts( data.activated_eocs ) || !data.processed_eocs.empty() ||
+        data.has_flag( json_character_flag( "BIONIC_GUN" ) ) ) {
+        return false;
+    }
+    if( data.has_flag( json_character_flag( "BIONIC_WEAPON" ) ) ) {
+        return bio.has_weapon();
+    }
+    // These native branches call a local targeting, analysis, vehicle or liquid
+    // menu, teleport the primary reality bubble, or apply primary-avatar immunity.
+    static const std::set<std::string> local = { "bio_lighter", "bio_emp",
+        "bio_water_extractor", "bio_lockpick", "bio_flashbang", "bio_shockwave", "bio_teleport" };
+    return !local.count( data.id.str() );
+}
+
+std::shared_ptr<implant_target_offer> offer_implant_sites( avatar &who, map &here, const bionic &bio,
+        std::uint64_t revision )
+{
+    if( !realtime::targeted_implant( bio ) || !who.getID().is_valid() || !who.realtime_entity_id() ||
+        realtime::guest_at( who.pos_abs() ) != &who || !who.enough_power_for( bio.id ) ||
+        bio.incapacitated_time > 0_turns ) {
+        return {};
+    }
+    auto offer = std::make_shared<implant_target_offer>();
+    offer->owner = who.getID();
+    offer->entity = who.realtime_entity_id();
+    offer->revision = revision;
+    offer->uid = bio.get_uid();
+    offer->origin = who.pos_abs();
+    offer->expires = std::chrono::steady_clock::now() + std::chrono::seconds( 15 );
+    for( const auto &tile : here.points_in_radius( who.pos_bub( here ), 1 ) ) {
+        const auto pos = here.get_abs( tile );
+        if( !realtime::implant_targetable( who, here, bio, pos ) || !guest_sees_tile( who, pos ) ||
+            realtime::guest_at( pos ) ) {
+            continue;
+        }
+        auto label = string_format( "%s (%+d, %+d)", here.name( tile ), pos.x() - offer->origin.x(),
+                                    pos.y() - offer->origin.y() );
+        if( label.size() <= 512 ) {
+            offer->sites.push_back( { pos, here.ter( tile ).id(), here.furn( tile ).id(),
+                                      realtime::storage_revision( here, tile ), std::move( label ) } );
+        }
+    }
+    return offer;
+}
+
+bool commit_implant_site( avatar &who, map &here, bionic &bio, const implant_target_offer &offer,
+                          int index )
+{
+    if( index < 0 || static_cast<size_t>( index ) >= offer.sites.size() ||
+        who.getID() != offer.owner || who.realtime_entity_id() != offer.entity ||
+        offer.uid != bio.get_uid() || who.pos_abs() != offer.origin ||
+        std::chrono::steady_clock::now() >= offer.expires ||
+        realtime::guest_at( who.pos_abs() ) != &who ) {
+        return false;
+    }
+    const auto &site = offer.sites[index];
+    if( !realtime::implant_targetable( who, here, bio, site.position ) ||
+        !guest_sees_tile( who, site.position ) || realtime::guest_at( site.position ) ) {
+        return false;
+    }
+    const auto tile = here.get_bub( site.position );
+    return here.ter( tile ).id() == site.terrain && here.furn( tile ).id() == site.furniture &&
+           realtime::storage_revision( here, tile ) == site.site_revision &&
+           realtime::activate_targeted_implant( who, here, bio, site.position );
+}
+
+bool bionic_needs_free_hand( const avatar &viewer, const bionic &bio )
+{
+    return !bio.powered && bio.info().has_flag( json_character_flag( "BIONIC_WEAPON" ) ) &&
+           viewer.is_armed();
+}
+
+bool can_slot_weapon( const avatar &viewer, const bionic &bio, const item_location &loc )
+{
+    return loc && !bio.powered && !bio.has_weapon() && bio.can_install_weapon( *loc ) &&
+           loc.held_by( viewer ) && loc->is_owned_by( viewer, true ) &&
+           !viewer.is_worn( *loc ) && !loc->has_flag( flag_NO_UNWIELD ) &&
+           realtime_transfer_reachable( loc, viewer );
 }
 
 std::string marker_key( const tripoint_abs_omt &p )
@@ -251,7 +361,17 @@ bool transfer( avatar &viewer, map &here, item_location loc, bool pickup, int qu
             return false;
         }
     } else {
-        if( !loc.held_by( viewer ) || viewer.is_worn( *loc ) || !viewer.can_drop( *loc ).success() ) {
+        const bool held = loc.held_by( viewer );
+        const auto source = loc.where_recursive();
+        // The ordinary drop verb remains carried-only. The separately authorized
+        // place verb can move an exposed item directly between nearby sources.
+        if( ( !held && ( !destination || ( source != item_location::type::map &&
+                                         source != item_location::type::vehicle ) ) ) ||
+            viewer.is_worn( *loc ) || !viewer.can_drop( *loc ).success() ) {
+            return false;
+        }
+        if( !held && !loc.has_parent() && loc.pos_abs() == destination->position &&
+            ( source == item_location::type::vehicle ) == destination->cargo ) {
             return false;
         }
         const auto tile = destination ? here.get_bub( destination->position ) : viewer.pos_bub( here );
@@ -260,7 +380,7 @@ bool transfer( avatar &viewer, map &here, item_location loc, bool pickup, int qu
             if( !cargo || !cargo->vehicle().add_item( here, cargo->part(), moved ) ) {
                 return false;
             }
-        } else if( !here.can_put_items( tile ) ||
+        } else if( !( destination ? here.can_put_items_ter_furn( tile ) : here.can_put_items( tile ) ) ||
                    here.add_item_or_charges( tile, moved, !destination ).is_null() ) {
             return false;
         }
@@ -1308,7 +1428,8 @@ static bool heat_selected( avatar &who, map &here, const std::vector<item_locati
 }
 
 bool apply( avatar &viewer, map &here, const JsonObject &obj, inventory_session &session,
-            std::string &feedback, std::string &description )
+            std::string &feedback, std::string &description,
+            std::optional<fp3d_inventory::pickup_source_key> &placement_focus )
 {
     const int index = obj.get_int( "index", -1 );
     const int quantity = obj.get_int( "quantity", 0 );
@@ -1534,11 +1655,13 @@ bool apply( avatar &viewer, map &here, const JsonObject &obj, inventory_session 
         return viewer.activity.id().str() == "ACT_OPERATION";
     }
     drop_locations work_batch;
-    if( verb == "wash" || verb == "batch_heat" || verb == "place" ) {
+    if( verb == "wash" || verb == "batch_heat" || verb == "place" ||
+        ( verb == "insert" && !batch.empty() ) ) {
         if( viewer.pos_abs() != session.menu_origin || viewer.is_mounted() ||
             batch.empty() || batch.size() > session.items.size() ||
             std::find( batch.begin(), batch.end(), index ) == batch.end() ||
-            ( verb != "place" && ( viewer.is_underwater() || !get_creature_tracker().continuous_projection() ) ) ) {
+            ( ( verb == "wash" || verb == "batch_heat" ) &&
+              ( viewer.is_underwater() || !get_creature_tracker().continuous_projection() ) ) ) {
             return false;
         }
         const auto stacks = obj.get_array( "stacks" );
@@ -1564,14 +1687,22 @@ bool apply( avatar &viewer, map &here, const JsonObject &obj, inventory_session 
             }
             work_batch.emplace_back( target, target->count() );
         }
-        for( const auto &entry : work_batch ) {
+        // Like local multi-insert, move a selected container and its contents
+        // once, not as separate stacks. Other verbs reject overlapping input.
+        const auto nested_in_selection = [&]( const drop_location &entry ) {
             auto parent = entry.first;
             while( parent.has_parent() ) {
                 parent = parent.parent_item();
                 if( !parent || unique.count( parent.get_item() ) ) {
-                    return false;
+                    return true;
                 }
             }
+            return false;
+        };
+        if( verb == "insert" ) {
+            work_batch.remove_if( nested_in_selection );
+        } else if( std::any_of( work_batch.begin(), work_batch.end(), nested_in_selection ) ) {
+            return false;
         }
     }
     if( verb == "place" ) {
@@ -1580,18 +1711,24 @@ bool apply( avatar &viewer, map &here, const JsonObject &obj, inventory_session 
             ( quantity && ( work_batch.size() != 1 || quantity > work_batch.front().second ) ) ) {
             return false;
         }
-        const auto site = session.placement_sites.find( position );
+        const fp3d_inventory::pickup_source_key target{ position, obj.get_bool( "cargo" ) };
+        const auto site = session.placement_sites.find( target );
         if( site == session.placement_sites.end() || !site->second.matches( here ) ||
             !guest_sees_tile( viewer, position ) ) {
             return false;
         }
-        const auto tiles = fp3d_inventory::placement_tiles( viewer, here );
+        const auto tiles = fp3d_inventory::placement_tiles( viewer, here, true );
         const auto target_tile = std::find_if( tiles.begin(), tiles.end(), [&]( const auto &tile ) {
-            return tile.position == position && tile.cargo == obj.get_bool( "cargo" );
+            return tile.position == target.first && tile.cargo == target.second;
         } );
+        const bool held = work_batch.front().first.held_by( viewer );
+        const bool focus = obj.get_bool( "focus_source", false );
+        if( focus && ( !held || !fp3d_inventory::pickup_source_group( current, target ) ) ) {
+            return false;
+        }
         if( target_tile == tiles.end() || std::any_of( work_batch.begin(), work_batch.end(),
         [&]( const auto &part ) {
-            return !part.first.held_by( viewer ) || viewer.is_worn( *part.first ) ||
+            return part.first.held_by( viewer ) != held || viewer.is_worn( *part.first ) ||
                    !part.first->is_owned_by( viewer, true ) || realtime::would_spill_on_stow( *part.first ) ||
                    part.first->made_of( phase_id::LIQUID ) || !viewer.can_drop( *part.first ).success();
         } ) ) {
@@ -1600,6 +1737,9 @@ bool apply( avatar &viewer, map &here, const JsonObject &obj, inventory_session 
         size_t moved = 0;
         for( const auto &part : work_batch ) {
             moved += transfer( viewer, here, part.first, false, quantity, false, &*target_tile );
+        }
+        if( moved && focus ) {
+            placement_focus = target;
         }
         if( moved && moved < work_batch.size() ) {
             feedback = string_format( fp3d_ui::text( "Placed %zu of %zu items.", "已放置 %zu / %zu 项。" ),
@@ -2172,30 +2312,56 @@ bool apply( avatar &viewer, map &here, const JsonObject &obj, inventory_session 
     using kind = fp3d_inventory::operation_kind;
     if( verb == "insert" ) {
         if( target < 0 || target == index || static_cast<size_t>( target ) >= session.items.size() ||
-            pocket < -1 || viewer.is_worn( *loc ) || loc->is_bucket_nonempty() ||
-            loc->made_of( phase_id::LIQUID ) ) {
+            pocket < -1 || quantity < 0 || ( batch.size() > 1 && quantity ) ) {
             return false;
         }
         const auto &dest = session.items[target];
         if( !dest || !dest->is_owned_by( viewer, true ) ||
             !fp3d_inventory::accessible( dest, viewer, here ) || !reachable_aboard( viewer, here, dest ) ||
-            ( !loc.held_by( viewer ) && dest.held_by( viewer ) && !viewer.can_pickWeight( *loc ) ) ) {
+            std::none_of( current.groups.begin(), current.groups.end(), [&]( const auto &group ) {
+                return group.pocket_index >= 0 && !group.sealed && group.container == dest &&
+                       ( pocket < 0 || pocket == group.pocket_index );
+            } ) ) {
             return false;
         }
+        if( batch.empty() ) {
+            work_batch.emplace_back( loc, loc->count() );
+        }
+        if( work_batch.empty() || ( quantity && quantity > work_batch.front().second ) ||
+            std::any_of( work_batch.begin(), work_batch.end(), []( const auto &part ) {
+                return part.first->made_of( phase_id::LIQUID );
+            } ) ) {
+            return false;
+        }
+        const auto size = work_batch.size();
+        size_t moved = 0;
         op.kind = kind::insert;
-        for( const auto &group : current.groups ) {
-            if( group.pocket_index < 0 || group.sealed || !group.container ||
-                &*group.container != &*dest || ( pocket >= 0 && pocket != group.pocket_index ) ) {
+        op.destination = dest;
+        op.destination_pocket = pocket;
+        for( const auto &[source, count] : work_batch ) {
+            // An earlier insertion may have exhausted space or invalidated a location.
+            if( !source || !fp3d_inventory::accessible( source, viewer, here ) ||
+                !realtime_transfer_reachable( source, viewer ) || !reachable_aboard( viewer, here, source ) ||
+                viewer.is_worn( *source ) || source->is_bucket_nonempty() ||
+                realtime::would_spill_on_stow( *source ) || source->count() != count ) {
                 continue;
             }
-            op.destination = group.container;
-            op.destination_pocket = group.pocket_index;
-            if( !fp3d_inventory::can_insert( op, viewer, here, feedback ) ) {
-                continue;
+            const int amount = quantity ? quantity : count;
+            if( !source.held_by( viewer ) && dest.held_by( viewer ) ) {
+                item portion( *source );
+                if( portion.count_by_charges() ) {
+                    portion.charges = amount;
+                }
+                if( !viewer.can_pickWeight( portion ) ) {
+                    feedback = fp3d_ui::text( "This item is too heavy to carry.",
+                                              "此物品太重，无法携带。" );
+                    continue;
+                }
             }
+            op.items = { { source, amount } };
             feedback.clear();
             if( !fp3d_inventory::execute( op, viewer, here, &feedback ) ) {
-                return false;
+                continue;
             }
             // Same one-item finish path as native_player_simulation::complete_instant_activity.
             const int moves = viewer.get_moves();
@@ -2203,9 +2369,20 @@ bool apply( avatar &viewer, map &here, const JsonObject &obj, inventory_session 
             viewer.set_moves( 0 );
             viewer.activity.moves_left = 0;
             viewer.activity.do_turn( viewer, false );
-            return !loc;
+            const int transferred = count - ( source ? source->count() : 0 );
+            if( transferred > 0 ) {
+                ++moved;
+                if( size == 1 && transferred < amount ) {
+                    feedback = string_format( fp3d_ui::text( "Moved %d of %d; the rest did not fit.",
+                                              "已移入 %d / %d，剩余物品放不下。" ), transferred, amount );
+                }
+            }
         }
-        return false;
+        if( moved && moved < size ) {
+            feedback = string_format( fp3d_ui::text( "Moved %zu of %zu selected stacks.",
+                                      "已移入 %zu / %zu 堆已选物品。" ), moved, size );
+        }
+        return moved != 0;
     }
     if( verb == "layer_inner" || verb == "layer_outer" || verb == "layer_sort" ||
         verb == "layer_show" || verb == "layer_hide" || verb == "layer_side" ) {
@@ -2271,7 +2448,7 @@ inventory_snapshot::implant inventory_snapshot::implant::capture( avatar &viewer
     const bionic &bio = viewer.bionic_at_index( index );
     return { bio.id, bio.get_uid(), bio.powered, viewer.enough_power_for( bio.id ),
              bio.is_safe_fuel_on() ? static_cast<int>( std::round( bio.get_safe_fuel_thresh() * 100 ) ) : -1,
-             direct_power( bio.id ) };
+             direct_power( bio ), bio.can_install_weapon(), bio.has_weapon(), bionic_needs_free_hand( viewer, bio ) };
 }
 
 void character_profile::write( JsonOut &out ) const
@@ -2413,6 +2590,297 @@ void inventory_session::append_markers( const avatar &viewer, fp3d_hud::data &hu
     hud.map_markers.resize( limit );
 }
 
+std::string inventory_session::preview_build( avatar &who, map &here, int project )
+{
+    std::ostringstream buffer;
+    JsonOut out( buffer );
+    out.start_object();
+    out.member( "revision", revision );
+    out.member( "project", project );
+    out.member( "offer", ++build_offer );
+    build_sites.clear();
+    build_project = project;
+    if( project == -1 ) {
+        build_catalogue = fp3d_construction::catalogue();
+        build_revision = revision;
+        build_actor = who.realtime_entity_id();
+        out.member( "catalogue" );
+        out.start_array();
+        for( const auto &entry : build_catalogue ) {
+            out.start_array();
+            out.write( entry.id.str() );
+            out.write( entry.name );
+            out.write( entry.category );
+            out.write( entry.tile );
+            out.end_array();
+        }
+        out.end_array();
+    } else if( project >= 0 && static_cast<size_t>( project ) < build_catalogue.size() &&
+               build_revision == revision && build_actor == who.realtime_entity_id() ) {
+        const auto &group = build_catalogue[project].id;
+        build_sites = fp3d_construction::nearby_sites( who, here, group );
+        out.member( "details", fp3d_construction::details( group, &who ) );
+        out.member( "sites" );
+        out.start_array();
+        for( const auto &row : build_sites ) {
+            out.start_object();
+            out.member( "label", row.label );
+            out.member( "progress", row.progress );
+            out.member( "warning", row.warning );
+            out.member( "vehicle", row.name_vehicle );
+            out.member( "facing", row.facing );
+            out.member( "rotate", row.rotate );
+            out.member( "wiring", row.wiring );
+            out.member( "options", row.labels );
+            out.end_object();
+        }
+        out.end_array();
+    }
+    out.end_object();
+    return "build:" + buffer.str();
+}
+
+bool inventory_session::commit_build( avatar &who, map &here, const JsonObject &obj )
+{
+    const int slot = obj.get_int( "site" );
+    if( build_revision != revision || build_actor != who.realtime_entity_id() ||
+        obj.get_member( "offer" ).get_uint64() != build_offer || obj.get_int( "project" ) != build_project ||
+        slot < 0 || static_cast<size_t>( slot ) >= build_sites.size() ) {
+        return false;
+    }
+    auto offered = std::move( build_sites );
+    ++build_offer;
+    fp3d_construction::peer_decision choice;
+    obj.read( "choices", choice.choices );
+    choice.degrees = obj.get_int( "degrees" );
+    choice.quarter_turns = obj.get_int( "turns" );
+    choice.vehicle_name = obj.get_string( "name" );
+    choice.include_wiring = obj.get_bool( "wiring" );
+    choice.confirmed = obj.get_bool( "confirmed" );
+    return fp3d_construction::build_at_offer( who, here, offered[slot], choice );
+}
+
+void inventory_snapshot::build_request( int project, int site, const fp3d_construction::peer_decision &choice )
+{
+    const auto now = std::chrono::steady_clock::now();
+    if( !pending.empty() || ( site < 0 && now < next_preview ) ) {
+        return;
+    }
+    // Match the transport timeout: a queued duplicate would replace an offer the player is choosing from.
+    next_preview = now + std::chrono::seconds( 2 );
+    std::ostringstream buffer;
+    JsonOut out( buffer );
+    out.start_object();
+    out.member( "verb", site < 0 ? "build_preview" : "build_at" );
+    out.member( "revision", revision );
+    out.member( "project", project );
+    if( site >= 0 ) {
+        out.member( "site", site );
+        out.member( "offer", build_offer );
+        out.member( "choices", choice.choices );
+        out.member( "degrees", choice.degrees );
+        out.member( "turns", choice.quarter_turns );
+        out.member( "name", choice.vehicle_name );
+        out.member( "wiring", choice.include_wiring );
+        out.member( "confirmed", choice.confirmed );
+    }
+    out.end_object();
+    pending = buffer.str();
+}
+
+bool inventory_snapshot::read_build( const std::string &payload )
+{
+    if( payload.compare( 0, 6, "build:" ) != 0 ) {
+        return false;
+    }
+    try {
+        const auto obj = json_loader::from_string( payload.substr( 6 ) ).get_object();
+        const auto offer = obj.get_member( "offer" ).get_uint64();
+        const int index = obj.get_int( "project" );
+        if( obj.get_member( "revision" ).get_uint64() != revision || offer <= build_offer ) {
+            return false;
+        }
+        if( index == -1 ) {
+            std::vector<fp3d_construction::project> projects;
+            for( const JsonArray row : obj.get_array( "catalogue" ) ) {
+                if( row.size() != 4 ) {
+                    return false;
+                }
+                projects.push_back( { construction_group_str_id( row.get_string( 0 ) ), row.get_string( 1 ),
+                                      row.get_string( 2 ), row.get_string( 3 ) } );
+            }
+            build_catalogue = std::move( projects );
+            build_catalogue_ready = true;
+            build_sites.clear();
+        } else {
+            if( index < 0 || static_cast<size_t>( index ) >= build_catalogue.size() ) {
+                return false;
+            }
+            const auto sites = obj.get_array( "sites" );
+            if( sites.size() > 8 ) {
+                return false;
+            }
+            std::vector<fp3d_construction::peer_site> fresh;
+            for( const JsonObject entry : sites ) {
+                auto &site = fresh.emplace_back();
+                site.label = entry.get_string( "label" );
+                site.progress = entry.get_int( "progress" );
+                site.warning = entry.get_string( "warning" );
+                site.name_vehicle = entry.get_bool( "vehicle" );
+                site.facing = entry.get_bool( "facing" );
+                site.rotate = entry.get_bool( "rotate" );
+                site.wiring = entry.get_bool( "wiring" );
+                entry.read( "options", site.labels );
+                if( std::any_of( site.labels.begin(), site.labels.end(), []( const auto &rows ) { return rows.empty(); } ) ) {
+                    return false;
+                }
+            }
+            build_details = obj.get_string( "details" );
+            build_sites = std::move( fresh );
+        }
+        build_project = index;
+        build_offer = offer;
+        next_preview = {};
+        return true;
+    } catch( const std::exception & ) {
+        return false;
+    }
+}
+
+struct craft_selection_offer {
+    const avatar *actor = nullptr;
+    const map *world = nullptr;
+    tripoint_abs_ms origin;
+    std::uint64_t identity = 0;
+    std::uint64_t revision = 0;
+    std::uint64_t serial = 0;
+    recipe_id recipe;
+    int batch = 1;
+    bool repeat = false;
+    std::chrono::steady_clock::time_point expires;
+    realtime::craft_choices::playback history;
+};
+
+std::string inventory_session::step_craft( avatar &viewer, map &here, const JsonObject &obj,
+        bool answer, std::string &feedback )
+{
+    const auto now = std::chrono::steady_clock::now();
+    if( !answer ) {
+        craft_offer = std::make_shared<craft_selection_offer>();
+        craft_offer->actor = &viewer;
+        craft_offer->world = &here;
+        craft_offer->origin = viewer.pos_abs();
+        craft_offer->identity = viewer.realtime_entity_id();
+        craft_offer->revision = revision;
+        craft_offer->recipe = recipe_id( obj.get_string( "id" ) );
+        craft_offer->batch = obj.get_int( "batch" );
+        craft_offer->repeat = obj.get_bool( "repeat", false );
+    } else if( !craft_offer || obj.get_member( "offer" ).get_uint64() != craft_offer->serial ) {
+        feedback = fp3d_ui::text( "That crafting choice is no longer available.", "该制作选项已失效。" );
+        return {};
+    }
+    auto &offer = *craft_offer;
+    if( offer.actor != &viewer || offer.world != &here || offer.origin != viewer.pos_abs() ||
+        offer.identity != viewer.realtime_entity_id() || offer.revision != revision ||
+        ( answer && now >= offer.expires ) ) {
+        feedback = fp3d_ui::text( "Crafting conditions changed. Choose the recipe again.", "制作条件已变化，请重新选择配方。" );
+        return {};
+    }
+    if( answer ) {
+        const int row = obj.get_int( "row" );
+        if( row == -1 ) {
+            feedback = fp3d_ui::text( "Crafting canceled.", "已取消制作。" );
+            return {};
+        }
+        if( !realtime::craft_choices::answer( offer.history, row ) ) {
+            feedback = fp3d_ui::text( "Invalid crafting selection.", "制作选择无效。" );
+            return {};
+        }
+        // An answer is never usable twice, even when the new draft fails.
+        offer.serial = 0;
+    }
+    restore_on_out_of_scope read( uistate.read_recipes );
+    restore_on_out_of_scope recent( uistate.recent_recipes );
+    std::unique_ptr<uilist> prompt;
+    const auto status = realtime::craft_choices::step( viewer, offer.history, [&] {
+        return fp3d_crafting::start( viewer, offer.recipe, offer.batch, feedback,
+                                     std::nullopt, offer.repeat );
+    }, prompt );
+    using result = realtime::craft_choices::result;
+    if( status == result::started ) {
+        feedback = fp3d_ui::text( "Crafting started.", "已开始制作。" );
+    } else if( status == result::prompt && prompt->entries.size() <= 128 ) {
+        static std::atomic<std::uint64_t> serial{ 0 };
+        offer.serial = serial.fetch_add( 1, std::memory_order_relaxed ) + 1;
+        offer.expires = now + std::chrono::seconds( 45 );
+        std::ostringstream buffer;
+        JsonOut out( buffer );
+        out.start_object();
+        out.member( "revision", revision );
+        out.member( "offer", offer.serial );
+        out.member( "title", prompt->title );
+        out.member( "rows" );
+        out.start_array();
+        for( const auto &entry : prompt->entries ) {
+            out.start_array();
+            out.write( entry.txt );
+            out.write( entry.desc );
+            out.end_array();
+        }
+        out.end_array();
+        out.end_object();
+        return "craft-choice:" + buffer.str();
+    }
+    return {};
+}
+
+void inventory_snapshot::answer_craft( int row )
+{
+    if( !craft_prompt_id || !pending.empty() || std::chrono::steady_clock::now() < next_craft_request ) {
+        return;
+    }
+    std::ostringstream buffer;
+    JsonOut out( buffer );
+    out.start_object();
+    out.member( "verb", "craft_choice" );
+    out.member( "revision", revision );
+    out.member( "offer", craft_prompt_id );
+    out.member( "row", row );
+    out.end_object();
+    pending = buffer.str();
+    next_craft_request = std::chrono::steady_clock::now() + std::chrono::seconds( 2 );
+}
+
+bool inventory_snapshot::read_craft_offer( const std::string &payload )
+{
+    if( payload.compare( 0, 13, "craft-choice:" ) != 0 ) {
+        return false;
+    }
+    try {
+        const auto obj = json_loader::from_string( payload.substr( 13 ) ).get_object();
+        const auto serial = obj.get_member( "offer" ).get_uint64();
+        const auto rows = obj.get_array( "rows" );
+        if( obj.get_member( "revision" ).get_uint64() != revision || serial <= craft_prompt_id ||
+            rows.size() < 2 || rows.size() > 128 ) {
+            return false;
+        }
+        std::vector<std::pair<std::string, std::string>> parsed;
+        for( const JsonArray row : rows ) {
+            if( row.size() != 2 ) {
+                return false;
+            }
+            parsed.emplace_back( row.get_string( 0 ), row.get_string( 1 ) );
+        }
+        craft_prompt_title = obj.get_string( "title" );
+        craft_prompt_rows = std::move( parsed );
+        craft_prompt_id = serial;
+        next_craft_request = {};
+        return true;
+    } catch( const std::exception & ) {
+        return false;
+    }
+}
+
 static std::string recipe_preview( avatar &viewer, const recipe_id &id, int batch,
                                    std::uint64_t revision )
 {
@@ -2450,10 +2918,10 @@ static std::string recipe_preview( avatar &viewer, const recipe_id &id, int batc
     return "recipe:" + buffer.str();
 }
 
-void inventory_snapshot::recipe_request( const recipe_id &id, int count, bool start )
+void inventory_snapshot::recipe_request( const recipe_id &id, int count, bool start, bool repeat )
 {
     const auto now = std::chrono::steady_clock::now();
-    if( !pending.empty() || ( !start && now < next_preview ) ) {
+    if( !pending.empty() || ( start ? now < next_craft_request : now < next_preview ) ) {
         return;
     }
     next_preview = now + std::chrono::milliseconds( 300 );
@@ -2462,6 +2930,10 @@ void inventory_snapshot::recipe_request( const recipe_id &id, int count, bool st
     out.start_object();
     out.member( "revision", revision );
     out.member( "verb", start ? "craft" : "recipe" );
+    if( start ) {
+        out.member( "repeat", repeat );
+        next_craft_request = now + std::chrono::seconds( 2 );
+    }
     out.member( "id", id.str() );
     out.member( "batch", count );
     out.end_object();
@@ -3106,15 +3578,18 @@ static void write_rows( JsonOut &out, std::ostringstream &buffer, avatar &viewer
                         inventory_session::cell_offers &cells, inventory_session::game_offers &invitations,
                         const std::optional<tripoint_abs_ms> &focus,
                         std::optional<inventory_session::keg_offer> &keg,
-                        std::map<tripoint_abs_ms, fp3d_inventory::pickup_site> &sites )
+                        std::map<fp3d_inventory::pickup_source_key, fp3d_inventory::pickup_site> &sites )
 {
+    std::vector<fp3d_inventory::placement_tile> placements;
     out.member( "placements" );
     out.start_array();
-    for( const auto &tile : fp3d_inventory::placement_tiles( viewer, here ) ) {
+    for( const auto &tile : fp3d_inventory::placement_tiles( viewer, here, true ) ) {
         if( !guest_sees_tile( viewer, tile.position ) ) {
             continue;
         }
-        sites.try_emplace( tile.position, here, here.get_bub( tile.position ) );
+        sites.try_emplace( fp3d_inventory::pickup_source_key{ tile.position, tile.cargo },
+                           here, here.get_bub( tile.position ), tile.cargo );
+        placements.push_back( tile );
         out.start_array();
         out.write( tile.position );
         out.write( tile.name );
@@ -3595,6 +4070,7 @@ static void write_rows( JsonOut &out, std::ostringstream &buffer, avatar &viewer
             int limit;
         };
         std::vector<ground_row> ground_rows;
+        std::vector<std::array<int, 4>> pour_drops;
         size_t ground_bytes = 0;
         out.member( "pours" );
         out.start_array();
@@ -3628,6 +4104,12 @@ static void write_rows( JsonOut &out, std::ostringstream &buffer, avatar &viewer
                         out.write( plan.available );
                         out.write( limit );
                         out.end_array();
+                        if( !plan.fixed_tank && !plan.map_target && plan.pocket >= 0 && plan.destination &&
+                            plan.destination->get_all_contained_pockets()[plan.pocket]->is_type( pocket_type::CONTAINER ) ) {
+                            pour_drops.push_back( { static_cast<int>( i ),
+                                                    static_cast<int>( pours[static_cast<int>( i )].size() ),
+                                                    ids.at( plan.destination.get_item() ), plan.pocket } );
+                        }
                     }
                     pours[static_cast<int>( i )].push_back( std::move( plan ) );
                     --left;
@@ -3647,6 +4129,9 @@ static void write_rows( JsonOut &out, std::ostringstream &buffer, avatar &viewer
                 out.end_array();
             }
             out.end_array();
+        }
+        if( !pour_drops.empty() ) {
+            out.member( "pour_drops", pour_drops );
         }
     }
     if( buffer.tellp() < 1500000 && std::any_of( items.begin(), items.end(), [&]( const auto &food ) {
@@ -3766,6 +4251,8 @@ static void write_rows( JsonOut &out, std::ostringstream &buffer, avatar &viewer
     // References use the filtered snapshot, never raw addresses or client locations.
     out.member( "groups" );
     out.start_array();
+    std::vector<std::pair<int, int>> placement_groups;
+    int group_index = 0;
     for( const auto &group : view.groups ) {
         int parent = -1;
         if( group.container ) {
@@ -3782,9 +4269,20 @@ static void write_rows( JsonOut &out, std::ostringstream &buffer, avatar &viewer
                 children.push_back( ids.at( &*loc ) );
             }
         }
-        if( group.nearby && parent < 0 && children.empty() ) {
+        const auto placement = group.nearby && parent < 0 && group.tile ?
+                               std::find_if( placements.begin(), placements.end(), [&]( const auto &tile ) {
+            return tile.position == *group.tile && tile.cargo == group.vehicle;
+        } ) : placements.end();
+        // An empty locker or cargo bay can still receive items. Omit the empty
+        // ground piles in the aggregate Ground tab, as before.
+        if( group.nearby && parent < 0 && children.empty() &&
+            ( placement == placements.end() || group.source_sprite.empty() ) ) {
             continue;
         }
+        if( placement != placements.end() ) {
+            placement_groups.emplace_back( group_index, placement - placements.begin() );
+        }
+        ++group_index;
         out.start_array();
         out.write( parent );
         out.write( group.pocket_index );
@@ -3799,6 +4297,9 @@ static void write_rows( JsonOut &out, std::ostringstream &buffer, avatar &viewer
         out.end_array();
     }
     out.end_array();
+    if( !placement_groups.empty() ) {
+        out.member( "placement_groups", placement_groups );
+    }
 }
 
 int guest_autopickup( avatar &viewer, map &here )
@@ -4507,6 +5008,24 @@ std::string inventory_session::handle( avatar &viewer, map &here, const std::str
         }
         end_talk();
     }
+    // Closing the crafting panel (including Escape) abandons its uncommitted quote.
+    if( payload.compare( 0, 13, "craft-cancel:" ) == 0 ) {
+        if( craft_offer && craft_offer->actor == &viewer && craft_offer->world == &here &&
+            payload == "craft-cancel:" + std::to_string( craft_offer->revision ) ) {
+            craft_offer.reset();
+        }
+        return {};
+    }
+    // The ability list can close before the normal inventory throttle expires.
+    // Only clear the offer which that menu actually received.
+    if( payload.compare( 0, 14, "bionic-cancel:" ) == 0 ) {
+        if( bionic_targets && bionic_targets->owner == viewer.getID() &&
+            bionic_targets->entity == viewer.realtime_entity_id() &&
+            payload == "bionic-cancel:" + std::to_string( bionic_targets->revision ) ) {
+            bionic_targets.reset();
+        }
+        return {};
+    }
     // A confirmation can follow the list immediately, before the normal
     // inventory throttle expires. Consume each offer at most once.
     if( payload.compare( 0, 5, "ammo:" ) == 0 ) {
@@ -4692,8 +5211,57 @@ std::string inventory_session::handle( avatar &viewer, map &here, const std::str
     const bool idle_before = !viewer.activity;
     std::string feedback;
     std::string description;
+    std::optional<fp3d_inventory::pickup_source_key> placement_focus;
+    std::shared_ptr<implant_target_offer> new_implant_targets;
     int selected_person = -1;
-    if( payload == "open" ) {
+    const bool quick_pickup = payload.compare( 0, 13, "quick_pickup:" ) == 0;
+    const bool nearby_pickup = payload.compare( 0, 14, "nearby_pickup:" ) == 0;
+    std::string pickup_reply;
+    if( quick_pickup || nearby_pickup ) {
+        const size_t start = quick_pickup ? 13 : 14;
+        if( payload.size() <= start || payload.size() - start > 20 ||
+            payload.find_first_not_of( "0123456789", start ) != std::string::npos ) {
+            return {};
+        }
+        pickup_reply = "nearby:" + payload.substr( start ) + ":";
+    }
+    if( quick_pickup ) {
+        if( viewer.activity || viewer.in_sleep_state() ) {
+            return pickup_reply + _( "You can't pick up anything right now." );
+        }
+        const auto nearby = fp3d_inventory::capture( viewer, here, std::nullopt, true );
+        item_location single;
+        bool multiple = false;
+        for( const auto &group : nearby.groups ) {
+            // Contents in a carried or nearby bag are not additional top-level items.
+            if( !group.nearby || !group.tile || group.container ) {
+                continue;
+            }
+            for( const size_t index : group.entries ) {
+                const auto &loc = nearby.entries[index].location;
+                if( !fp3d_inventory::accessible( loc, viewer, here ) ||
+                    !reachable_aboard( viewer, here, loc ) ) {
+                    continue;
+                }
+                if( single ) {
+                    multiple = true;
+                    break;
+                }
+                single = loc;
+            }
+            if( multiple ) {
+                break;
+            }
+        }
+        if( !single ) {
+            return pickup_reply + _( "There is nothing to pick up." );
+        }
+        if( !multiple ) {
+            return transfer( viewer, here, single, true, 0 ) ? pickup_reply :
+                   pickup_reply + _( "The item could not be picked up." );
+        }
+    }
+    if( payload == "open" || !pickup_reply.empty() ) {
         focus.reset();
     } else {
         try {
@@ -4717,30 +5285,64 @@ std::string inventory_session::handle( avatar &viewer, map &here, const std::str
             if( verb == "vehicle_jobs" || verb == "vehicle_job" ) {
                 return vehicle_work( viewer, here, obj, verb == "vehicle_job" );
             }
-            if( verb == "recipe" || verb == "craft" ) {
-                const recipe_id id( obj.get_string( "id" ) );
-                const int batch = obj.get_int( "batch" );
+            if( verb == "build_preview" || verb == "build_at" ) {
+                if( revision && obj.get_member( "revision" ).get_uint64() == revision &&
+                    !viewer.in_sleep_state() && get_creature_tracker().continuous_projection() ) {
+                    if( verb == "build_preview" ) {
+                        return preview_build( viewer, here, obj.get_int( "project" ) );
+                    }
+                    if( commit_build( viewer, here, obj ) ) {
+                        feedback = fp3d_ui::text( "Construction started.", "建造已开始。" );
+                    }
+                }
+                if( feedback.empty() ) {
+                    feedback = fp3d_ui::text( "Construction did not start. Refresh the site and requirements.",
+                                              "建造未开始，请刷新位置和需求。" );
+                }
+            } else if( verb == "recipe" || verb == "craft" || verb == "craft_choice" ) {
+                const int batch = verb == "craft_choice" ? 1 : obj.get_int( "batch" );
                 if( obj.get_member( "revision" ).get_uint64() != revision || !revision ||
                     batch < 1 || batch > 50 || viewer.in_sleep_state() ) {
                     feedback = fp3d_ui::text( "Refresh Crafting.", "请刷新制作页。" );
                 } else if( verb == "recipe" ) {
-                    return recipe_preview( viewer, id, batch, revision );
+                    craft_offer.reset();
+                    return recipe_preview( viewer, recipe_id( obj.get_string( "id" ) ), batch, revision );
                 } else if( get_creature_tracker().continuous_projection() ) {
-                    restore_on_out_of_scope read( uistate.read_recipes );
-                    restore_on_out_of_scope recent( uistate.recent_recipes );
-                    if( fp3d_crafting::start( viewer, id, batch, feedback ) ) {
-                        feedback = fp3d_ui::text( "Crafting started.", "已开始制作。" );
+                    const auto response = step_craft( viewer, here, obj, verb == "craft_choice", feedback );
+                    if( !response.empty() ) {
+                        return response;
                     }
                 } else {
                     feedback = fp3d_ui::text( "Realtime crafting unavailable.", "实时制作不可用。" );
                 }
-            } else if( verb == "mutation" || verb == "power" || verb == "fuel" ) {
+            } else if( verb == "bionic_targets" || verb == "bionic_target" ) {
+                const auto key = obj.get_member( "uid" ).get_uint64();
+                const int option = obj.get_int( "value" );
+                bool ok = false;
+                if( revision && obj.get_member( "revision" ).get_uint64() == revision &&
+                    key <= std::numeric_limits<unsigned>::max() ) {
+                    const auto bio = viewer.find_bionic_by_uid( static_cast<unsigned>( key ) );
+                    if( bio && ( *bio )->id.str() == obj.get_string( "id" ) ) {
+                        if( verb == "bionic_targets" ) {
+                            new_implant_targets = offer_implant_sites( viewer, here, **bio, revision + 1 );
+                            ok = static_cast<bool>( new_implant_targets );
+                        } else if( bionic_targets && bionic_targets->revision == revision &&
+                                   bionic_targets->uid == key ) {
+                            auto used = std::move( bionic_targets );
+                            ok = option == -1 || commit_implant_site( viewer, here, **bio, *used, option );
+                        }
+                    }
+                }
+                if( !ok ) {
+                    feedback = fp3d_ui::text( "Target unavailable. Choose again.", "目标已不可用，请重新选择。" );
+                }
+            } else if( verb == "mutation" || verb == "power" || verb == "fuel" || verb == "bionic_weapon" ) {
                 const auto id_text = obj.get_string( "id" );
                 const auto key = verb == "mutation" ? 0 : obj.get_member( "uid" ).get_uint64();
                 const int value = obj.get_int( "value" );
                 bool ok = false;
                 bool close = false;
-                if( obj.get_member( "revision" ).get_uint64() == revision && !viewer.activity &&
+                if( revision && obj.get_member( "revision" ).get_uint64() == revision && !viewer.activity &&
                     !viewer.in_sleep_state() ) {
                     if( verb == "mutation" ) {
                         const trait_id id( id_text );
@@ -4752,9 +5354,27 @@ std::string inventory_session::handle( avatar &viewer, map &here, const std::str
                             const auto installed = viewer.find_bionic_by_uid( uid );
                             const bool fuel = verb == "fuel";
                             using namespace fp3d_abilities;
-                            if( installed && ( *installed )->id.str() == id_text &&
-                                ( fuel ? value != 0 : direct_power( ( *installed )->id ) &&
-                                  value == !( *installed )->powered ) ) {
+                            if( installed && ( *installed )->id.str() == id_text && verb == "bionic_weapon" ) {
+                                bionic &bio = **installed;
+                                if( !bio.powered && bio.can_install_weapon() ) {
+                                    if( value == -1 && bio.has_weapon() ) {
+                                        ok = execute( viewer, bionic_request{ uid, bionic_control::weapon }, close );
+                                    } else {
+                                        const auto offer = bionic_weapons.find( uid );
+                                        if( value >= 0 && offer != bionic_weapons.end() &&
+                                            static_cast<size_t>( value ) < offer->second.size() ) {
+                                            item_location loc = offer->second[value];
+                                            if( can_slot_weapon( viewer, bio, loc ) && bio.install_weapon( *loc ) ) {
+                                                loc.remove_item();
+                                                viewer.invalidate_crafting_inventory();
+                                                ok = true;
+                                            }
+                                        }
+                                    }
+                                }
+                            } else if( installed && ( *installed )->id.str() == id_text &&
+                                ( fuel ? value != 0 : direct_power( **installed ) &&
+                                  !bionic_needs_free_hand( viewer, **installed ) && value == !( *installed )->powered ) ) {
                                 ok = execute( viewer, bionic_request{ uid, fuel ? bionic_control::fuel :
                                               bionic_control::power, value }, close );
                             }
@@ -4837,7 +5457,9 @@ std::string inventory_session::handle( avatar &viewer, map &here, const std::str
                                     !targets.empty() && npc_orders::issue( viewer, *targets.front(), order );
                 if( issued ) {
                     const auto spent = static_cast<std::int64_t>( before ) - viewer.get_moves();
-                    order_ready = action_time + realtime::interaction_delay( spent, speed );
+                    // A shouted squad order consumes one native turn even when
+                    // unrelated short activities are configured to finish instantly.
+                    order_ready = action_time + std::chrono::milliseconds( ( spent * 1000 + speed - 1 ) / speed );
                 } else if( action_time < order_ready ) {
                     feedback = fp3d_ui::text( "Still giving the last order.", "上一条指令还没喊完。" );
                 } else {
@@ -4853,7 +5475,8 @@ std::string inventory_session::handle( avatar &viewer, map &here, const std::str
                     } ) || !fp3d_journal::track( viewer, id ) ) {
                     feedback = fp3d_ui::text( "Mission no longer available.", "任务已不可用。" );
                 }
-            } else if( !apply( viewer, here, obj, *this, feedback, description ) && feedback.empty() ) {
+            } else if( !apply( viewer, here, obj, *this, feedback, description, placement_focus ) &&
+                       feedback.empty() ) {
                 feedback = fp3d_ui::text( "Item unavailable.", "物品当前不可用。" );
             }
         } catch( const std::exception & ) {
@@ -4867,6 +5490,7 @@ std::string inventory_session::handle( avatar &viewer, map &here, const std::str
     std::ostringstream buffer;
     JsonOut out( buffer );
     out.start_object();
+    craft_offer.reset();
     out.member( "revision", ++revision );
     character_profile profile;
     profile.capture( viewer );
@@ -4879,13 +5503,29 @@ std::string inventory_session::handle( avatar &viewer, map &here, const std::str
         if( profile.mutations.count( id ) ) {
             out.start_array();
             out.write( id.str() );
-            out.write( direct_mutation( viewer, id ) && fp3d_abilities::mutation_ready( viewer, id ) );
+            const bool direct = direct_mutation( viewer, id );
+            out.write( direct && fp3d_abilities::mutation_ready( viewer, id ) );
+            out.write( direct );
             out.end_array();
         }
     }
     out.end_array();
     out.member( "power", units::display( viewer.get_power_level() ) );
     out.member( "max_power", units::display( viewer.get_max_power_level() ) );
+    bionic_weapons.clear();
+    bionic_targets = std::move( new_implant_targets );
+    if( bionic_targets ) {
+        out.member( "bionic_sites" );
+        out.start_object();
+        out.member( "uid", bionic_targets->uid );
+        out.member( "rows" );
+        out.start_array();
+        for( const auto &entry : bionic_targets->sites ) {
+            out.write( entry.label );
+        }
+        out.end_array();
+        out.end_object();
+    }
     out.member( "implants" );
     out.start_array();
     for( int i = 0; i < viewer.num_bionics(); ++i ) {
@@ -4897,6 +5537,25 @@ std::string inventory_session::handle( avatar &viewer, map &here, const std::str
         out.write( row.enough );
         out.write( row.fuel );
         out.write( row.direct );
+        out.write( row.socket );
+        out.write( row.has_weapon );
+        out.write( row.needs_free_hand );
+        out.start_array();
+        if( row.socket && !row.powered && !row.has_weapon ) {
+            const bionic &bio = viewer.bionic_at_index( i );
+            auto &offers = bionic_weapons[row.uid];
+            for( const auto &loc : viewer.all_items_loc() ) {
+                if( can_slot_weapon( viewer, bio, loc ) && offers.size() < 128 ) {
+                    const std::string label = loc->tname();
+                    if( label.size() <= 512 ) {
+                        offers.push_back( loc );
+                        out.write( label );
+                    }
+                }
+            }
+        }
+        out.end_array();
+        out.write( realtime::targeted_implant( viewer.bionic_at_index( i ) ) );
         out.end_array();
     }
     out.end_array();
@@ -4941,6 +5600,9 @@ std::string inventory_session::handle( avatar &viewer, map &here, const std::str
         out.member( "activity_started", true );
     }
     out.member( "description", description );
+    if( placement_focus && fp3d_inventory::pickup_source_group( view, *placement_focus ) ) {
+        out.member( "placement_focus", *placement_focus );
+    }
     out.member( "focused", focus.has_value() );
     health_revision = 0;
     last_health.clear();
@@ -4954,7 +5616,7 @@ std::string inventory_session::handle( avatar &viewer, map &here, const std::str
                 outfits, pours, tanks, toolmods, lessons, robots, recovery, operations, cells, invitations, focus, keg, placement_sites );
     last_items = buffer.str().substr( start );
     out.end_object();
-    return buffer.str();
+    return pickup_reply + buffer.str();
 }
 
 bool inventory_snapshot::read_rows( const JsonObject &obj, const character_profile &body )
@@ -4963,7 +5625,7 @@ bool inventory_snapshot::read_rows( const JsonObject &obj, const character_profi
     if( obj.has_array( "placements" ) ) {
         for( const JsonArray row : obj.get_array( "placements" ) ) {
             tripoint_abs_ms position;
-            if( placements.size() >= 8 || row.size() != 4 || !row.read( 0, position ) ||
+            if( placements.size() >= 18 || row.size() != 4 || !row.read( 0, position ) ||
                 row.get_string( 1 ).size() > 4096 || row.get_int( 2 ) < 0 ) {
                 return false;
             }
@@ -5483,6 +6145,32 @@ bool inventory_snapshot::read_rows( const JsonObject &obj, const character_profi
             options.push_back( { label, { available, limit } } );
         }
     }
+    if( obj.has_member( "pour_drops" ) ) {
+        const auto links = obj.get_array( "pour_drops" );
+        if( links.size() > 2048 ) {
+            return false;
+        }
+        for( const JsonArray row : links ) {
+            if( row.size() != 4 ) {
+                return false;
+            }
+            const int src = row.get_int( 0 );
+            const int offer = row.get_int( 1 );
+            const int dst = row.get_int( 2 );
+            const int pocket = row.get_int( 3 );
+            if( src < 0 || static_cast<size_t>( src ) >= details.size() || offer < 0 ||
+                static_cast<size_t>( offer ) >= details[src].fill_targets.size() || dst < 0 ||
+                static_cast<size_t>( dst ) >= details.size() || dst == src || pocket < 0 ) {
+                return false;
+            }
+            auto &limit = details[src].fill_targets[offer].second;
+            if( limit.target >= 0 ) {
+                return false;
+            }
+            limit.target = dst;
+            limit.pocket = pocket;
+        }
+    }
     if( obj.has_member( "heaters" ) ) {
         for( const JsonArray row : obj.get_array( "heaters" ) ) {
             if( heaters.size() >= 128 || row.size() != 6 || row.get_string( 0 ).empty() ||
@@ -5613,7 +6301,67 @@ bool inventory_snapshot::read_rows( const JsonObject &obj, const character_profi
         }
         view.groups.push_back( std::move( group ) );
     }
-    return std::find( depth.begin(), depth.end(), -1 ) == depth.end();
+    if( obj.has_member( "placement_groups" ) ) {
+        const auto links = obj.get_array( "placement_groups" );
+        if( links.size() > placements.size() ) {
+            return false;
+        }
+        std::set<int> linked;
+        for( const JsonArray link : links ) {
+            if( link.size() != 2 ) {
+                return false;
+            }
+            const int group_index = link.get_int( 0 );
+            const int placement = link.get_int( 1 );
+            if( group_index < 0 || static_cast<size_t>( group_index ) >= view.groups.size() ||
+                placement < 0 || static_cast<size_t>( placement ) >= placements.size() ||
+                !linked.insert( placement ).second ) {
+                return false;
+            }
+            auto &group = view.groups[group_index];
+            if( !group.nearby || group.pocket_index >= 0 || group.tile ||
+                group.vehicle != placements[placement].cargo ) {
+                return false;
+            }
+            group.tile = placements[placement].position;
+        }
+    }
+    if( std::find( depth.begin(), depth.end(), -1 ) != depth.end() ) {
+        return false;
+    }
+    for( const auto &source : details ) {
+        for( const auto &offer : source.fill_targets ) {
+            const auto &limit = offer.second;
+            if( limit.target >= 0 && std::none_of( details[limit.target].pockets.begin(),
+            details[limit.target].pockets.end(), [&]( size_t group ) {
+                return view.groups[group].pocket_index == limit.pocket && !view.groups[group].sealed;
+            } ) ) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+std::optional<size_t> inventory_snapshot::pour_offer( size_t index, int target, int pocket ) const
+{
+    if( index >= details.size() || target < 0 || pocket < -1 ) {
+        return std::nullopt;
+    }
+    const auto &offers = details[index].fill_targets;
+    std::optional<size_t> chosen;
+    for( size_t i = 0; i < offers.size(); ++i ) {
+        if( offers[i].second.target == target &&
+            ( pocket < 0 || offers[i].second.pocket == pocket ) ) {
+            if( chosen ) {
+                // Like native pouring, a container with several valid
+                // pockets needs an explicitly selected pocket.
+                return std::nullopt;
+            }
+            chosen = i;
+        }
+    }
+    return chosen;
 }
 
 bool inventory_snapshot::read_health( const std::string &payload )
@@ -5820,6 +6568,9 @@ bool inventory_snapshot::read( const std::string &payload )
                 return false;
             }
             functioning.push_back( id );
+            if( row.size() > 2 && !row[2].get_bool() ) {
+                needs_local_target.insert( id );
+            }
             if( row[1].get_bool() ) {
                 ready.insert( id );
             }
@@ -5834,6 +6585,34 @@ bool inventory_snapshot::read( const std::string &payload )
             }
             implants.push_back( { id, static_cast<unsigned>( uid ), row[2].get_bool(), row[3].get_bool(),
                                   row.get_int( 4 ), row[5].get_bool() } );
+            if( row.size() > 6 ) {
+                auto &bio = implants.back();
+                if( ( row.size() != 10 && row.size() != 11 ) || row.get_array( 9 ).size() > 128 ||
+                    !row.read( 9, bio.candidates ) ) {
+                    return false;
+                }
+                bio.socket = row[6].get_bool();
+                bio.has_weapon = row[7].get_bool();
+                bio.needs_free_hand = row[8].get_bool();
+                bio.targeted = row.size() > 10 && row[10].get_bool();
+            }
+        }
+        target_implant.reset();
+        target_sites.clear();
+        if( obj.has_object( "bionic_sites" ) ) {
+            const auto offer = obj.get_object( "bionic_sites" );
+            const auto uid = offer.get_member( "uid" ).get_uint64();
+            if( uid > std::numeric_limits<unsigned>::max() ||
+                std::none_of( implants.begin(), implants.end(), [&]( const auto &bio ) {
+                    return bio.targeted && bio.uid == uid;
+                } ) || offer.get_array( "rows" ).size() > 8 ||
+                !offer.read( "rows", target_sites ) ||
+                std::any_of( target_sites.begin(), target_sites.end(), []( const auto &label ) {
+                    return label.empty() || label.size() > 512;
+                } ) ) {
+                return false;
+            }
+            target_implant = static_cast<unsigned>( uid );
         }
         style = matype_id( obj.get_string( "style" ) );
         hands_free = obj.get_bool( "hands" );
@@ -5895,10 +6674,39 @@ bool inventory_snapshot::read( const std::string &payload )
         if( !revision || !std::isfinite( weight ) || !std::isfinite( capacity ) ) {
             return false;
         }
-        return read_rows( obj, profile );
+        if( !read_rows( obj, profile ) ) {
+            return false;
+        }
+        if( obj.has_member( "placement_focus" ) ) {
+            fp3d_inventory::pickup_source_key target;
+            if( !obj.read( "placement_focus", target ) ||
+                !fp3d_inventory::pickup_source_group( view, target ) ) {
+                return false;
+            }
+            completed_source = target;
+        }
+        return true;
     } catch( const std::exception & ) {
         return false;
     }
+}
+
+bool inventory_snapshot::inherit_pickup_view( const inventory_snapshot &previous )
+{
+    mine_search = previous.mine_search;
+    near_search = previous.near_search;
+    mine_category = previous.mine_category;
+    near_category = previous.near_category;
+    const bool switched = completed_source && completed_source == previous.requested_source &&
+                          revision == previous.revision + 1 && previous.page == 0;
+    selected_source = switched ? completed_source : previous.selected_source;
+    if( selected_source && !fp3d_inventory::pickup_source_group( view, *selected_source ) ) {
+        selected_source.reset();
+    }
+    if( !switched || !selected_source ) {
+        completed_source.reset();
+    }
+    return completed_source.has_value();
 }
 
 fp3d_map::model inventory_snapshot::map_window( const tripoint_abs_omt &center, int radius ) const
@@ -6118,7 +6926,8 @@ void inventory_snapshot::drink_from_keg()
 }
 
 void inventory_snapshot::request( size_t index, const std::string &verb, int slot, int pocket,
-                                  const std::vector<size_t> &selection, int heat_output )
+                                  const std::vector<size_t> &selection, int heat_output, int insert_quantity,
+                                  bool focus_source )
 {
     if( !pending.empty() || index >= details.size() ) {
         return;
@@ -6137,8 +6946,12 @@ void inventory_snapshot::request( size_t index, const std::string &verb, int slo
         out.member( "position", placements[slot].position );
         out.member( "cargo", placements[slot].cargo );
         out.member( "quantity", pocket );
+        if( focus_source ) {
+            out.member( "focus_source", true );
+        }
     }
-    if( verb == "wash" || verb == "batch_heat" || verb == "place" ) {
+    if( verb == "wash" || verb == "batch_heat" || verb == "place" ||
+        ( verb == "insert" && ( insert_quantity || !selection.empty() ) ) ) {
         const auto batch = selection.empty() ? std::vector<size_t>{ index } : selection;
         if( batch.size() > 2048 ) {
             return;
@@ -6173,8 +6986,16 @@ void inventory_snapshot::request( size_t index, const std::string &verb, int slo
     } else if( verb == "program" || verb == "robot" || verb == "robot_mode" || verb == "recover" ) {
         out.member( "slot", slot );
     } else if( verb == "insert" ) {
+        if( slot < 0 || static_cast<size_t>( slot ) >= details.size() || slot == static_cast<int>( index ) ||
+            pocket < -1 || insert_quantity < 0 || insert_quantity > details[index].count ||
+            ( insert_quantity && selection.size() > 1 ) ) {
+            return;
+        }
         out.member( "target", slot );
         out.member( "pocket", pocket );
+        if( insert_quantity ) {
+            out.member( "quantity", insert_quantity );
+        }
     } else if( ( verb == "pickup" || verb == "drop" ) && slot > 0 ) {
         out.member( "quantity", slot );
     } else if( verb == "disassemble" ) {
@@ -6244,6 +7065,10 @@ void inventory_snapshot::request( size_t index, const std::string &verb, int slo
         out.member( "terrain", entry.source_terrain );
         out.member( "furniture", entry.source_furniture );
     } else if( verb == "pour" || verb == "pour_ground" || verb == "draw_tank" ) {
+        if( verb == "pour" && ( slot < 0 || static_cast<size_t>( slot ) >= details[index].fill_targets.size() ||
+                                pocket < 0 || pocket > details[index].fill_targets[slot].second.amount ) ) {
+            return;
+        }
         if( verb == "pour_ground" ) {
             if( slot < 0 || static_cast<size_t>( slot ) >= details[index].ground_targets.size() ) {
                 return;
@@ -6263,6 +7088,10 @@ void inventory_snapshot::request( size_t index, const std::string &verb, int slo
     }
     out.end_object();
     pending = buffer.str();
+    requested_source.reset();
+    if( verb == "place" && focus_source ) {
+        requested_source = fp3d_inventory::pickup_source_key{ placements[slot].position, placements[slot].cargo };
+    }
 }
 }
 #endif

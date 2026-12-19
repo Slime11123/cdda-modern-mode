@@ -5,6 +5,10 @@
 #include <chrono>
 #include <sstream>
 #include "avatar.h"
+#include "fp3d_peer_inventory.h"
+#include "fp3d_peer_view.h"
+#include "recipe.h"
+#include <utility>
 #include "calendar.h"
 #include "cata_catch.h"
 #include "cata_scope_helpers.h"
@@ -94,6 +98,265 @@ partial_con round_trip_site( const partial_con &site )
     return restored.partial_constructions.at( local );
 }
 } // namespace
+
+TEST_CASE( "guest_construction_offers_revalidate_site_and_resume_without_repaying",
+           "[fp3d][construction][direct_lobby][mp_guest_build]" )
+{
+    using namespace fp3d_multiplayer;
+    using namespace realtime;
+    prepare_table_site();
+    map &here = get_map();
+    avatar &host = get_avatar();
+    const auto origin = host.pos_bub( here );
+    host.setpos( here, origin + tripoint_rel_ms( 3, 0, 0 ) );
+    avatar guest;
+    guest.set_body();
+    guest.normalize();
+    guest.setpos( here, origin );
+    guest.set_skill_level( skill_id( "fabrication" ), 3 );
+    const auto north = origin + tripoint_rel_ms::north;
+    here.build_map_cache( 0, true );
+    here.update_visibility_cache( 0 );
+    native_player_simulation authority( *g, here, host, get_creature_tracker(), get_weather(),
+                                        get_timed_events(), get_scent(), player_id{ 1 }, 30 );
+    REQUIRE( authority.attach_guest( player_id{ 2 }, guest, 0 ) );
+    on_out_of_scope detach( [&] { authority.detach_guest( player_id{ 2 } ); } );
+    inventory_session server;
+    inventory_snapshot client;
+    REQUIRE( client.read( server.handle( guest, here, "open" ) ) );
+    const auto send = [&]() {
+        server.next_request = {};
+        return server.handle( guest, here, std::exchange( client.pending, {} ) );
+    };
+    client.build_request( -1 );
+    REQUIRE( client.read_build( send() ) );
+    const auto group = construction_str_id( "constr_table" )->group;
+    const auto found = std::find_if( client.build_catalogue.begin(), client.build_catalogue.end(),
+    [&]( const auto &p ) { return p.id == group; } );
+    REQUIRE( found != client.build_catalogue.end() );
+    const int project = static_cast<int>( found - client.build_catalogue.begin() );
+    const auto offer = [&]() {
+        client.next_preview = {};
+        client.build_request( project );
+        REQUIRE( client.read_build( send() ) );
+        auto row = std::find_if( server.build_sites.begin(), server.build_sites.end(),
+        [&]( const auto &site ) { return site.position == here.get_abs( north ); } );
+        REQUIRE( row != server.build_sites.end() );
+        return static_cast<int>( row - server.build_sites.begin() );
+    };
+    const auto receive_inventory = [&]( const std::string &response ) {
+        // Each full inventory packet replaces the previous panel in the real client.
+        client = inventory_snapshot{};
+        return client.read( response );
+    };
+    const int site = offer();
+    fp3d_construction::peer_decision choice;
+    choice.choices.resize( client.build_sites[site].labels.size(), 0 );
+    CHECK( amount( here.i_at( origin ), "nail" ) == 8 );
+    client.build_request( project, site, choice );
+    const std::string request = client.pending;
+    SECTION( "a changed tile cannot be acted on with the old offer" ) {
+        here.furn_set( north, furn_str_id( "f_table" ) );
+        REQUIRE( receive_inventory( send() ) );
+        CHECK_FALSE( guest.activity );
+        CHECK_FALSE( here.partial_con_at( north ) );
+        CHECK( amount( here.i_at( origin ), "nail" ) == 8 );
+    }
+    SECTION( "lost supplies cannot start work" ) {
+        here.i_clear( origin );
+        REQUIRE( receive_inventory( send() ) );
+        CHECK_FALSE( guest.activity );
+        CHECK_FALSE( here.partial_con_at( north ) );
+    }
+    SECTION( "a paid site resumes without new supplies" ) {
+        REQUIRE( receive_inventory( send() ) );
+        REQUIRE( guest.activity.id() == activity_id( "ACT_BUILD" ) );
+        REQUIRE( here.partial_con_at( north ) );
+        REQUIRE( amount( here.i_at( origin ), "nail" ) == 0 );
+        guest.cancel_activity();
+        server.next_request = {};
+        REQUIRE( receive_inventory( server.handle( guest, here, request ) ) );
+        CHECK_FALSE( guest.activity );
+        client.next_preview = {};
+        client.build_request( -1 );
+        REQUIRE( client.read_build( send() ) );
+        const int resume = offer();
+        REQUIRE( client.build_sites[resume].progress >= 0 );
+        client.build_request( project, resume );
+        REQUIRE( receive_inventory( send() ) );
+        CHECK( guest.activity.id() == activity_id( "ACT_BUILD" ) );
+        CHECK( amount( here.partial_con_at( north )->components, "nail" ) == 8 );
+    }
+    CHECK_FALSE( host.activity );
+}
+
+TEST_CASE( "guest_construction_aggregates_alternative_materials_before_consuming",
+           "[fp3d][construction][direct_lobby][mp_guest_build]" )
+{
+    using namespace fp3d_multiplayer;
+    using namespace realtime;
+    clear_avatar();
+    clear_map();
+    clear_npcs();
+    set_time_to_day();
+    scoped_weather_override weather_clear( WEATHER_CLEAR );
+    map &here = get_map();
+    avatar &host = get_avatar();
+    const tripoint_bub_ms origin( 65, 65, 0 );
+    const auto door = origin + tripoint_rel_ms::north;
+    const auto supplies = origin + tripoint_rel_ms::east;
+    host.setpos( here, origin + tripoint_rel_ms( 3, 0, 0 ) );
+    avatar guest;
+    guest.set_body();
+    guest.normalize();
+    guest.setpos( here, origin );
+    guest.set_skill_level( skill_id( "fabrication" ), 3 );
+    here.ter_set( door, ter_str_id( "t_door_o" ) );
+    here.ter_set( supplies, ter_str_id( "t_floor" ) );
+    for( int i = 0; i < 6; ++i ) {
+        here.add_item_or_charges( supplies, item( itype_id( "2x4" ) ) );
+    }
+    for( const char *id : { "wood_panel", "hinge", "hammer", "saw" } ) {
+        here.add_item_or_charges( supplies, item( itype_id( id ) ) );
+    }
+    item nails( itype_id( "nail" ) );
+    nails.charges = 48;
+    here.add_item_or_charges( supplies, nails );
+    here.build_map_cache( 0, true );
+    here.update_visibility_cache( 0 );
+    native_player_simulation authority( *g, here, host, get_creature_tracker(), get_weather(),
+                                        get_timed_events(), get_scent(), player_id{ 1 }, 30 );
+    REQUIRE( authority.attach_guest( player_id{ 2 }, guest, 0 ) );
+    on_out_of_scope detach( [&] { authority.detach_guest( player_id{ 2 } ); } );
+    inventory_session server;
+    inventory_snapshot client;
+    REQUIRE( client.read( server.handle( guest, here, "open" ) ) );
+    const auto send = [&]() {
+        server.next_request = {};
+        return server.handle( guest, here, std::exchange( client.pending, {} ) );
+    };
+    client.build_request( -1 );
+    REQUIRE( client.read_build( send() ) );
+    const auto group = construction_str_id( "constr_rdoor" )->group;
+    const auto found = std::find_if( client.build_catalogue.begin(), client.build_catalogue.end(),
+    [&]( const auto &row ) { return row.id == group; } );
+    REQUIRE( found != client.build_catalogue.end() );
+    const int project = static_cast<int>( found - client.build_catalogue.begin() );
+    client.build_request( project );
+    REQUIRE( client.read_build( send() ) );
+    REQUIRE( server.build_sites.size() == 1 );
+    const auto &offered = server.build_sites.front();
+    CHECK( offered.position == here.get_abs( door ) );
+    fp3d_construction::peer_decision choice;
+    choice.choices.resize( offered.keys.size(), 0 );
+    SECTION( "choosing boards twice is rejected without moving cargo or consuming anything" ) {
+        int board_rows = 0;
+        for( size_t i = 0; i < offered.keys.size(); ++i ) {
+            const auto &keys = offered.keys[i];
+            const auto plank = std::find( keys.begin(), keys.end(), "2x4:6" );
+            if( plank != keys.end() ) {
+                ++board_rows;
+                choice.choices[i] = static_cast<int>( plank - keys.begin() );
+            }
+        }
+        REQUIRE( board_rows == 2 );
+        client.build_request( project, 0, choice );
+        inventory_snapshot response;
+        REQUIRE( response.read( send() ) );
+        CHECK_FALSE( response.feedback.empty() );
+        CHECK_FALSE( guest.activity );
+        CHECK_FALSE( here.partial_con_at( door ) );
+        CHECK( amount( here.i_at( supplies ), "2x4" ) == 6 );
+        CHECK( amount( here.i_at( supplies ), "wood_panel" ) == 1 );
+        CHECK( amount( here.i_at( supplies ), "nail" ) == 48 );
+        CHECK( here.i_at( origin ).empty() );
+        CHECK( guest.amount_of( itype_id( "2x4" ) ) == 0 );
+    }
+    SECTION( "the panel alternative starts without requiring a second stack of boards" ) {
+        bool panel = false;
+        for( size_t i = 0; i < offered.keys.size(); ++i ) {
+            const auto &keys = offered.keys[i];
+            const auto alternative = std::find( keys.begin(), keys.end(), "wood_panel:1" );
+            if( alternative != keys.end() ) {
+                panel = true;
+                choice.choices[i] = static_cast<int>( alternative - keys.begin() );
+            }
+        }
+        REQUIRE( panel );
+        client.build_request( project, 0, choice );
+        inventory_snapshot response;
+        REQUIRE( response.read( send() ) );
+        REQUIRE( guest.activity.id() == activity_id( "ACT_BUILD" ) );
+        REQUIRE( here.partial_con_at( door ) );
+        CHECK( amount( here.partial_con_at( door )->components, "2x4" ) == 6 );
+        CHECK( amount( here.partial_con_at( door )->components, "wood_panel" ) == 1 );
+    }
+}
+
+TEST_CASE( "guest_repeat_crafting_stops_on_cancel_or_exhausted_supplies",
+           "[fp3d][crafting][direct_lobby][mp_guest_build]" )
+{
+    using namespace fp3d_multiplayer;
+    using namespace realtime;
+    using namespace std::chrono_literals;
+    clear_map();
+    clear_avatar();
+    clear_npcs();
+    set_time_to_day();
+    map &here = get_map();
+    avatar &host = get_avatar();
+    host.setpos( here, tripoint_bub_ms( 62, 60, 0 ) );
+    avatar guest;
+    guest.set_body();
+    guest.normalize();
+    const tripoint_bub_ms site( 63, 60, 0 );
+    guest.setpos( here, site );
+    const recipe_id id( "coin_wrapper" );
+    guest.learn_recipe( &*id );
+    guest.set_skill_level( skill_id( "fabrication" ), 10 );
+    for( int i = 0; i < 2; ++i ) {
+        here.add_item_or_charges( site, item( itype_id( "paper" ) ) );
+    }
+    here.build_map_cache( 0 );
+    here.update_visibility_cache( 0 );
+    native_player_simulation authority( *g, here, host, get_creature_tracker(), get_weather(),
+                                        get_timed_events(), get_scent(), player_id{ 1 }, 30 );
+    const player_id remote{ 2 };
+    REQUIRE( authority.attach_guest( remote, guest, 0 ) );
+    on_out_of_scope detach( [&] { authority.detach_guest( remote ); } );
+    authority.set_room_work_clock( true );
+    inventory_session server;
+    inventory_snapshot client;
+    REQUIRE( client.read( server.handle( guest, here, "open" ) ) );
+    server.next_request = {};
+    client.recipe_request( id, 1, true, true );
+    inventory_snapshot response;
+    REQUIRE( response.read( server.handle( guest, here, client.pending ) ) );
+    REQUIRE( guest.activity.id() == activity_id( "ACT_CRAFT" ) );
+    REQUIRE( guest.activity.targets.size() == 1 );
+    item_location first = guest.activity.targets.front();
+    REQUIRE( first );
+    for( int i = 0; i < 160 && first; ++i ) {
+        authority.step( 50ms, {} );
+    }
+    REQUIRE_FALSE( first );
+    REQUIRE( guest.activity.id() == activity_id( "ACT_CRAFT" ) );
+    SECTION( "cancel the second batch" ) {
+        peer_map controls;
+        REQUIRE( controls.interact( guest, R"({"sequence":1,"cancel":"ACT_CRAFT"})" ) );
+        authority.step( 50ms, {} );
+        CHECK_FALSE( guest.activity );
+        CHECK( guest.amount_of( id->result() ) + amount( here.i_at( site ), id->result().str() ) == 1 );
+    }
+    SECTION( "the second batch exhausts the paper" ) {
+        for( int i = 0; i < 160 && guest.activity; ++i ) {
+            authority.step( 50ms, {} );
+        }
+        CHECK_FALSE( guest.activity );
+        CHECK( guest.amount_of( id->result() ) + amount( here.i_at( site ), id->result().str() ) == 2 );
+    }
+    CHECK_FALSE( host.activity );
+}
 
 TEST_CASE( "live_blueprint_walk_and_paid_work_follow_the_selected_project",
            "[fp3d][construction][realtime_native][zones]" )

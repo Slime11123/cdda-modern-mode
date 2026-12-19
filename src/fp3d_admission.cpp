@@ -23,6 +23,7 @@
 #include "realtime_modal_input.h"
 #include "character_id.h"
 #include "fp3d_guest.h"
+#include "fp3d_ui_language.h"
 #include "cata_tiles.h"
 #include "sdltiles.h"
 #include "calendar.h"
@@ -32,6 +33,7 @@
 #include "fp3d_spawn.h"
 #include "fp3d_respawn.h"
 #include "profession.h"
+#include "scenario.h"
 #include <sstream>
 #include <utility>
 
@@ -1247,15 +1249,40 @@ std::string admission_server::admit( const std::string &key, const std::string &
         // Loading and character selection do not vote on world time.
         authority.set_guest_active( endpoint, false );
         restored_cabin = nullptr; // detach_guest now owns cleanup.
+        bool published = false;
         const on_out_of_scope rollback( [&] {
-            if( !guests.count( key ) ) {
+            if( !published ) {
                 authority.detach_guest( endpoint );
+                guests.erase( key );
             }
         } );
-        if( !save_guest( *guest ) ) {
+        // The normal realtime save stages both master and guest records.
+        // Include this provisional guest in that save, but do not acknowledge
+        // the admission until publication succeeds.
+        auto &entry = guests.try_emplace( key ).first->second;
+        entry = std::move( guest );
+        guest_starting_mission_notices starting_mission_notices;
+        if( creating ) {
+            const string_id<scenario> start( entry->scenario );
+            published = publish_guest_starting_missions( *entry->player, start.obj(), [&]( bool added ) {
+                return added ? g->save() : save_guest( *entry );
+            }, starting_mission_notices );
+        } else {
+            published = save_guest( *entry );
+        }
+        if( !published ) {
             return "save";
         }
-        guests.emplace( key, std::move( guest ) );
+        if( starting_mission_notices.needs_world_start ) {
+            realtime::queue_guest_notice( *entry->player, fp3d_ui::text(
+                "Some starting missions require generating a new world and were not assigned when joining this room.",
+                "部分开局任务需要生成新世界，加入此房间时未发放。" ) );
+        }
+        for( const std::string &name : starting_mission_notices.missing_sites ) {
+            realtime::queue_guest_notice( *entry->player, fp3d_ui::text(
+                "Starting mission not assigned (no matching site in the loaded area): ",
+                "已加载范围无匹配地点，未分配开局任务：" ) + name );
+        }
     }
     const auto &r = guests.at( key )->record;
     std::ostringstream buffer;

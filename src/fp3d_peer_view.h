@@ -123,6 +123,17 @@ struct peer_tile {
     }
 };
 using visible_map = std::map<std::pair<int, int>, peer_tile>;
+struct peer_storey_tile {
+    std::string terrain;
+    std::string furniture;
+    bool remembered = false;
+    bool covered = true;
+    bool operator==( const peer_storey_tile &other ) const {
+        return terrain == other.terrain && furniture == other.furniture &&
+               remembered == other.remembered && covered == other.covered;
+    }
+};
+using peer_storeys = std::map<tripoint_abs_ms, peer_storey_tile>;
 using visible_vehicles = std::map<std::uint64_t, std::shared_ptr<const fp3d_vehicle::vehicle_view>>;
 struct peer_map {
     std::optional<realtime::atm_funds> atm;
@@ -146,6 +157,10 @@ struct peer_map {
     void publish_payment( avatar &viewer, JsonOut &out );
     static std::map<std::string, int> aimed_options( const avatar &viewer );
     visible_map cells;
+    // Other floors are visual only: never use this for collision or interact requests.
+    peer_storeys storeys;
+    std::chrono::steady_clock::time_point next_storeys{};
+    peer_storeys capture_storeys( const avatar &viewer, const map &here ) const;
     visible_vehicles vehicles;
     visible_vehicles previous_vehicles;
     // Client-only artwork for partially occluded, stationary vehicles.
@@ -326,6 +341,10 @@ struct peer_view {
     void receive_talk( const std::string &payload );
     void service_talk( const std::string &connection );
     std::chrono::steady_clock::time_point inventory_deadline{};
+    int inventory_start_page = 0;
+    std::uint64_t pickup_request = 0;
+    void request_inventory( const std::string &connection, int page = 0 );
+    void request_pickup( const std::string &connection, bool browse );
     void receive_inventory( const std::string &payload );
     peer_map terrain;
     std::vector<peer_pose> players;
@@ -417,6 +436,10 @@ struct peer_view {
     std::optional<pointer_action> pressed_action;
     std::optional<std::chrono::steady_clock::time_point> secondary_press;
     std::optional<std::chrono::steady_clock::time_point> reload_started;
+    int reload_key = 0;
+    int interact_key = 0;
+    int preferred_stance = 0;
+    void suspend_local_input( const std::string &connection );
     std::string reload_request;
     std::vector<std::string> reload_labels;
     bool cycle_mode = false;
@@ -492,6 +515,8 @@ struct peer_view {
     std::string atm_caption;
     void receive_job_menu( const std::string &payload );
     std::shared_ptr<cataimgui::window> menu;
+    std::weak_ptr<cataimgui::window> quick_actions_menu;
+    bool quick_grab = false;
     std::shared_ptr<respawn_picker> respawning;
     std::uint64_t death_tick = 0;
     respawn_targets living;

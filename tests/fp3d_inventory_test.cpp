@@ -148,6 +148,474 @@ TEST_CASE( "guest_placement_binds_the_displayed_stack_and_diagonal_tile", "[fp3d
     CHECK( here.i_at( feet ).empty() );
 }
 
+TEST_CASE( "nearby_storage_transfer_targets_the_selected_empty_container",
+           "[fp3d][nearby_container_transfer]" )
+{
+    using namespace fp3d_multiplayer;
+    clear_avatar();
+    clear_map();
+    set_time_to_day();
+    auto &here = get_map();
+    const tripoint_bub_ms feet( 62, 60, 0 );
+    const auto source = feet + tripoint_rel_ms::west;
+    const auto destination = feet + tripoint_rel_ms::north;
+    here.furn_set( source, furn_str_id( "f_locker" ) );
+    here.furn_set( destination, furn_str_id( "f_locker" ) );
+    item rounds( itype_id( "9mm" ), calendar::turn, 10 );
+    rounds.realtime_item_id = 98124;
+    auto stack = here.add_item_or_charges_ret_loc( source, rounds );
+    REQUIRE( stack );
+    REQUIRE( here.i_at( destination ).empty() );
+
+    SECTION( "local inventory moves directly between the two containers in both world modes" ) {
+        const bool realtime = GENERATE( false, true );
+        CAPTURE( realtime );
+        auto &tracker = get_creature_tracker();
+        const bool previous = tracker.continuous_projection();
+        on_out_of_scope restore( [&] { tracker.set_continuous_projection( previous ); } );
+        tracker.set_continuous_projection( realtime );
+        auto &you = get_avatar();
+        you.setpos( here, feet );
+        here.build_map_cache( 0, true );
+        here.update_visibility_cache( 0 );
+        fp3d_inventory::operation move;
+        move.kind = fp3d_inventory::operation_kind::place;
+        move.destination_tile = here.get_abs( destination );
+        move.strict_destination = true;
+        move.items.emplace_back( stack, 3 );
+        REQUIRE( fp3d_inventory::execute( move, you, here ) );
+        process_activity( you );
+        REQUIRE( stack );
+        CHECK( stack->charges == 7 );
+        REQUIRE( here.i_at( destination ).size() == 1 );
+        CHECK( here.i_at( destination ).begin()->charges == 3 );
+        CHECK( here.i_at( feet ).empty() );
+    }
+
+    SECTION( "guest receives an empty target and can move source items without picking them up" ) {
+        auto &tracker = get_creature_tracker();
+        const bool previous = tracker.continuous_projection();
+        on_out_of_scope restore( [&] { tracker.set_continuous_projection( previous ); } );
+        tracker.set_continuous_projection( true );
+        avatar guest;
+        guest.set_body();
+        guest.normalize();
+        guest.setpos( here, feet );
+        here.build_map_cache( 0, true );
+        here.update_visibility_cache( 0 );
+        fp3d_inventory::hotbar bar;
+        const fp3d_inventory::scoped_hotbar use( bar );
+        inventory_session server;
+        inventory_snapshot menu;
+        REQUIRE( menu.read( server.handle( guest, here, "open" ) ) );
+        REQUIRE( menu.details.size() == 1 );
+        REQUIRE( menu.view.entries[0].nearby );
+        const auto target = std::find_if( menu.view.groups.begin(), menu.view.groups.end(),
+        [&]( const auto &group ) {
+            return group.tile == here.get_abs( destination ) && !group.vehicle;
+        } );
+        REQUIRE( target != menu.view.groups.end() );
+        REQUIRE( target->entries.empty() );
+        CHECK_FALSE( target->source_sprite.empty() );
+        const auto place = [&]( const tripoint_abs_ms &tile ) {
+            const auto offered = std::find_if( menu.placements.begin(), menu.placements.end(),
+            [&]( const auto &entry ) {
+                return entry.position == tile && !entry.cargo;
+            } );
+            REQUIRE( offered != menu.placements.end() );
+            menu.request( 0, "place", static_cast<int>( offered - menu.placements.begin() ), 3 );
+            REQUIRE_FALSE( menu.pending.empty() );
+        };
+        bool success = false;
+        SECTION( "empty target accepts part of the stack" ) {
+            place( *target->tile );
+            success = true;
+        }
+        SECTION( "replacement fixture cannot receive a stale drop" ) {
+            place( *target->tile );
+            here.furn_set( destination, furn_str_id( "f_null" ) );
+        }
+        SECTION( "source cannot be used as its own destination" ) {
+            place( here.get_abs( source ) );
+        }
+        server.next_request = {};
+        inventory_snapshot reply;
+        REQUIRE( reply.read( server.handle( guest, here, menu.pending ) ) );
+        INFO( reply.feedback );
+        CHECK( reply.feedback.empty() == success );
+        REQUIRE( stack );
+        CHECK( stack->charges == ( success ? 7 : 10 ) );
+        if( success ) {
+            REQUIRE( here.i_at( destination ).size() == 1 );
+            CHECK( here.i_at( destination ).begin()->charges == 3 );
+            CHECK( here.i_at( destination ).begin()->realtime_item_id != stack->realtime_item_id );
+        } else {
+            CHECK( here.i_at( destination ).empty() );
+        }
+        CHECK( here.i_at( feet ).empty() );
+    }
+}
+
+TEST_CASE( "backpack_icon_drop_focus_waits_for_a_completed_native_transfer",
+           "[fp3d][container_icon_drop]" )
+{
+    using namespace fp3d_inventory;
+    clear_avatar();
+    clear_map();
+    set_time_to_day();
+    auto &here = get_map();
+    auto &you = get_avatar();
+    const tripoint_bub_ms feet( 62, 60, 0 );
+    const auto destination = feet + tripoint_rel_ms::north;
+    here.furn_set( destination, furn_str_id( "f_locker" ) );
+    you.setpos( here, feet );
+    here.build_map_cache( 0, true );
+    here.update_visibility_cache( 0 );
+    const bool live = GENERATE( false, true );
+    auto &tracker = get_creature_tracker();
+    const bool previous = tracker.continuous_projection();
+    const on_out_of_scope restore( [&] { tracker.set_continuous_projection( previous ); } );
+    tracker.set_continuous_projection( live );
+
+    item backpack( itype_id( "backpack" ) );
+    REQUIRE( backpack.put_in( item( itype_id( "9mm" ), calendar::turn, 4 ),
+                              pocket_type::CONTAINER ).success() );
+    REQUIRE( you.wear_item( backpack, false ) );
+    const auto view = capture( you, here, std::nullopt, true );
+    const auto ammo = std::find_if( view.entries.begin(), view.entries.end(), []( const auto &entry ) {
+        return entry.location && entry.location->typeId() == itype_id( "9mm" );
+    } );
+    REQUIRE( ammo != view.entries.end() );
+    auto stack = ammo->location;
+    REQUIRE( stack.has_parent() );
+    REQUIRE( stack.held_by( you ) );
+    const pickup_source_key target{ here.get_abs( destination ), false };
+    const auto group = pickup_source_group( view, target );
+    REQUIRE( group );
+    CHECK( view.groups[*group].entries.empty() );
+
+    operation move;
+    move.kind = operation_kind::place;
+    move.destination_tile = target.first;
+    move.strict_destination = true;
+    move.items.emplace_back( stack, 1 );
+    move.pickup_focus = std::make_shared<placement_receipt>(
+                           placement_receipt{ target, pickup_site( here, destination, false ) } );
+    REQUIRE( execute( move, you, here ) );
+    CHECK_FALSE( move.pickup_focus->focus( here, view ) );
+
+    bool success = false;
+    SECTION( "moving from inside the worn backpack opens the exact destination" ) {
+        success = true;
+    }
+    SECTION( "cancel before any transfer" ) {
+        you.cancel_activity();
+    }
+    SECTION( "capacity rejection does not focus the container" ) {
+        const int volume = units::to_milliliter( here.max_volume( destination ) );
+        const auto filled = here.add_item_or_charges_ret_loc( destination,
+                            item( itype_id( "test_solid_1ml" ), calendar::turn, volume ), false );
+        REQUIRE( filled );
+        REQUIRE( here.free_volume( destination ) == 0_ml );
+    }
+    SECTION( "replacing even the same fixture before transfer invalidates its identity" ) {
+        here.furn_set( destination, furn_str_id( "f_null" ) );
+        here.furn_set( destination, furn_str_id( "f_locker" ) );
+    }
+    process_activity( you );
+    const auto after = capture( you, here, std::nullopt, true );
+    const auto focus = move.pickup_focus->focus( here, after );
+    CHECK( focus.has_value() == success );
+    REQUIRE( stack );
+    CHECK( stack->charges == ( success ? 3 : 4 ) );
+    CHECK( here.i_at( feet ).empty() );
+    if( success ) {
+        REQUIRE( focus );
+        CHECK( *focus == target );
+        REQUIRE( here.i_at( destination ).size() == 1 );
+        CHECK( here.i_at( destination ).begin()->charges == 1 );
+    }
+}
+
+TEST_CASE( "guest_backpack_icon_drop_restores_only_the_matching_confirmed_source",
+           "[fp3d][container_icon_drop]" )
+{
+    using namespace fp3d_inventory;
+    using namespace fp3d_multiplayer;
+    clear_avatar();
+    clear_map();
+    set_time_to_day();
+    auto &here = get_map();
+    auto &tracker = get_creature_tracker();
+    const bool previous = tracker.continuous_projection();
+    const on_out_of_scope restore( [&] { tracker.set_continuous_projection( previous ); } );
+    tracker.set_continuous_projection( true );
+    const tripoint_bub_ms feet( 62, 60, 0 );
+    const auto selected = feet + tripoint_rel_ms::west;
+    const auto destination = feet + tripoint_rel_ms::north;
+    here.furn_set( selected, furn_str_id( "f_locker" ) );
+    here.furn_set( destination, furn_str_id( "f_locker" ) );
+    avatar guest;
+    guest.set_body();
+    guest.normalize();
+    guest.setID( character_id( 98141 ) );
+    guest.setpos( here, feet );
+    item backpack( itype_id( "backpack" ) );
+    backpack.realtime_item_id = 98142;
+    item rounds( itype_id( "9mm" ), calendar::turn, 4 );
+    rounds.realtime_item_id = 98143;
+    REQUIRE( backpack.put_in( rounds, pocket_type::CONTAINER ).success() );
+    REQUIRE( guest.wear_item( backpack, false ) );
+    here.build_map_cache( 0, true );
+    here.update_visibility_cache( 0 );
+    inventory_session server;
+    inventory_snapshot before;
+    REQUIRE( before.read( server.handle( guest, here, "open" ) ) );
+    const pickup_source_key old{ here.get_abs( selected ), false };
+    const pickup_source_key target{ here.get_abs( destination ), false };
+    before.selected_source = old;
+    before.near_search = "remember my filter";
+    const auto target_group = pickup_source_group( before.view, target );
+    REQUIRE( target_group );
+    CHECK( before.view.groups[*target_group].entries.empty() );
+    const auto row = std::find_if( before.details.begin(), before.details.end(), []( const auto &detail ) {
+        return detail.id == 98143;
+    } );
+    REQUIRE( row != before.details.end() );
+    const auto from = row - before.details.begin();
+    CHECK_FALSE( before.view.entries[from].equipped );
+    CHECK_FALSE( before.view.entries[from].nearby );
+    const auto offer = std::find_if( before.placements.begin(), before.placements.end(),
+    [&]( const auto &tile ) { return tile.position == target.first && !tile.cargo; } );
+    REQUIRE( offer != before.placements.end() );
+    before.request( from, "place", offer - before.placements.begin(), 1, {}, -1, 0, true );
+    REQUIRE_FALSE( before.pending.empty() );
+    REQUIRE( before.requested_source == target );
+
+    bool moved = false;
+    bool switched = false;
+    SECTION( "positive response changes the right-hand source" ) {
+        moved = true;
+        switched = true;
+    }
+    SECTION( "full container leaves the old source and the backpack stack alone" ) {
+        const auto filled = here.add_item_or_charges_ret_loc( destination, item( itype_id( "test_solid_1ml" ),
+                            calendar::turn, units::to_milliliter( here.max_volume( destination ) ) ), false );
+        REQUIRE( filled );
+        REQUIRE( here.free_volume( destination ) == 0_ml );
+    }
+    SECTION( "manual selection after dropping cancels the pending auto-focus" ) {
+        before.requested_source.reset();
+        moved = true;
+    }
+    SECTION( "the removed fixture is never replaced by a ground-pile target" ) {
+        here.furn_set( destination, furn_str_id( "f_null" ) );
+    }
+    server.next_request = {};
+    inventory_snapshot reply;
+    REQUIRE( reply.read( server.handle( guest, here, before.pending ) ) );
+    CHECK( reply.completed_source.has_value() == moved );
+    std::reverse( reply.view.groups.begin(), reply.view.groups.end() );
+    CHECK( reply.inherit_pickup_view( before ) == switched );
+    CHECK( reply.selected_source == ( switched ? target : old ) );
+    CHECK( reply.near_search == "remember my filter" );
+    CHECK( guest.charges_of( itype_id( "9mm" ) ) == ( moved ? 3 : 4 ) );
+    CHECK( here.i_at( feet ).empty() );
+    if( switched ) {
+        const auto updated = pickup_source_group( reply.view, target );
+        REQUIRE( updated );
+        CHECK_FALSE( reply.view.groups[*updated].entries.empty() );
+    }
+}
+
+TEST_CASE( "guest_item_container_drop_respects_quantity_and_explicit_pocket",
+           "[fp3d][guest_item_drop]" )
+{
+    using namespace fp3d_multiplayer;
+    clear_avatar();
+    clear_map();
+    set_time_to_day();
+    auto &here = get_map();
+    auto &tracker = get_creature_tracker();
+    const bool previous = tracker.continuous_projection();
+    const on_out_of_scope restore( [&] { tracker.set_continuous_projection( previous ); } );
+    tracker.set_continuous_projection( true );
+    const tripoint_bub_ms feet( 62, 60, 0 );
+    avatar guest;
+    guest.set_body();
+    guest.normalize();
+    guest.setpos( here, feet );
+
+    const itype_id solid( "test_solid_1ml" );
+    auto first = here.add_item_or_charges_ret_loc( feet + point::west,
+                       item( solid, calendar::turn, 7 ) );
+    auto second = here.add_item_or_charges_ret_loc( feet + point::east,
+                        item( solid, calendar::turn, 5 ) );
+    REQUIRE( first );
+    REQUIRE( second );
+    first->realtime_item_id = 98131;
+    second->realtime_item_id = 98132;
+    item can( itype_id( "test_watertight_open_sealed_multipocket_container_2x250ml" ) );
+    can.realtime_item_id = 98133;
+    const bool held = GENERATE( false, true );
+    item_location destination;
+    if( held ) {
+        guest.set_wielded_item( can );
+        destination = guest.get_wielded_item();
+    } else {
+        destination = here.add_item_or_charges_ret_loc( feet + point::north, can );
+    }
+    REQUIRE( destination );
+    const auto pockets = destination->get_all_contained_pockets();
+    REQUIRE( pockets.size() == 2 );
+    here.build_map_cache( 0, true );
+    here.update_visibility_cache( 0 );
+    inventory_session server;
+    inventory_snapshot snapshot;
+    REQUIRE( snapshot.read( server.handle( guest, here, "open" ) ) );
+
+    const auto row_for = [&]( std::uint64_t id ) {
+        const auto row = std::find_if( snapshot.details.begin(), snapshot.details.end(),
+        [&]( const auto &entry ) { return entry.id == id; } );
+        REQUIRE( row != snapshot.details.end() );
+        return static_cast<size_t>( row - snapshot.details.begin() );
+    };
+    const auto src = row_for( first->realtime_item_id );
+    const auto other = row_for( second->realtime_item_id );
+    const auto target = static_cast<int>( row_for( destination->realtime_item_id ) );
+    int count = 0;
+    int first_left = 0;
+    int second_left = 5;
+    int prior_fill = 0;
+    SECTION( "normal drag moves one charge" ) {
+        snapshot.request( src, "insert", target, 1, { src }, -1, 1 );
+        count = 1;
+        first_left = 6;
+    }
+    SECTION( "Shift drag moves the entire stack" ) {
+        snapshot.request( src, "insert", target, 1, { src }, -1, 7 );
+        count = 7;
+    }
+    SECTION( "multi-select moves both stacks" ) {
+        snapshot.request( src, "insert", target, 1, { src, other } );
+        count = 12;
+        second_left = 0;
+    }
+    SECTION( "a nearly full pocket accepts only what fits and never overflows to its sibling" ) {
+        REQUIRE( pockets[1]->insert_item( item( solid, calendar::turn, 249 ) ).success() );
+        snapshot.request( src, "insert", target, 1, { src }, -1, 7 );
+        count = 1;
+        first_left = 6;
+        prior_fill = 249;
+    }
+    SECTION( "a stale source stack is not moved by its old row number" ) {
+        snapshot.request( src, "insert", target, 1, { src }, -1, 7 );
+        first->charges = 6;
+        first_left = 6;
+    }
+    REQUIRE_FALSE( snapshot.pending.empty() );
+    server.next_request = {};
+    inventory_snapshot reply;
+    REQUIRE( reply.read( server.handle( guest, here, snapshot.pending ) ) );
+    INFO( reply.feedback );
+    CHECK( reply.feedback.empty() == ( count && !prior_fill ) );
+    CHECK( ( first ? first->charges : 0 ) == first_left );
+    CHECK( ( second ? second->charges : 0 ) == second_left );
+    CHECK( pockets[0]->empty() );
+    CHECK( ( pockets[1]->empty() ? 0 : pockets[1]->front().charges ) == prior_fill + count );
+    CHECK_FALSE( guest.activity );
+}
+
+TEST_CASE( "guest_liquid_drag_offer_binds_the_explicit_destination_pocket",
+           "[fp3d][guest_item_drop]" )
+{
+    using namespace fp3d_multiplayer;
+    using namespace realtime;
+    using namespace std::chrono_literals;
+    restore_on_out_of_scope restore_calendar( calendar::turn );
+    const on_out_of_scope safe( [] { g->set_safe_mode( SAFE_MODE_ON ); } );
+    clear_avatar();
+    clear_map();
+    set_time_to_day();
+    auto &here = get_map();
+    auto &host = get_avatar();
+    const tripoint_bub_ms feet( 62, 60, 0 );
+    host.setpos( here, feet + point::west );
+    avatar guest;
+    guest.set_body();
+    guest.normalize();
+    guest.setID( character_id( 81994 ) );
+    guest.setpos( here, feet );
+    const itype_id liquid( "test_liquid_1ml" );
+    item jug( itype_id( "jug_plastic" ) );
+    REQUIRE( jug.put_in( item( liquid, calendar::turn, 8 ), pocket_type::CONTAINER ).success() );
+    guest.set_wielded_item( jug );
+    auto source = pour_source( guest.get_wielded_item() );
+    REQUIRE( source );
+    source->realtime_item_id = 98141;
+
+    item can( itype_id( "test_watertight_open_sealed_multipocket_container_2x250ml" ) );
+    can.realtime_item_id = 98142;
+    auto destination = here.add_item_or_charges_ret_loc( feet + point::east, can );
+    REQUIRE( destination );
+    const auto pockets = destination->get_all_contained_pockets();
+    REQUIRE( pockets.size() == 2 );
+    here.build_map_cache( 0, true );
+    here.update_visibility_cache( 0 );
+    native_player_simulation sim( *g, here, host, get_creature_tracker(), get_weather(),
+                                  get_timed_events(), get_scent(), player_id{ 1 }, 30 );
+    const player_id remote{ 2 };
+    REQUIRE( sim.attach_guest( remote, guest, 0 ) );
+    const on_out_of_scope leave( [&] { sim.detach_guest( remote ); } );
+    inventory_session server;
+    inventory_snapshot snapshot;
+    REQUIRE( snapshot.read( server.handle( guest, here, "open" ) ) );
+    const auto row_for = [&]( std::uint64_t id ) {
+        const auto row = std::find_if( snapshot.details.begin(), snapshot.details.end(),
+        [&]( const auto &entry ) { return entry.id == id; } );
+        REQUIRE( row != snapshot.details.end() );
+        return static_cast<size_t>( row - snapshot.details.begin() );
+    };
+    const auto src = row_for( source->realtime_item_id );
+    const auto dst = static_cast<int>( row_for( destination->realtime_item_id ) );
+    CHECK_FALSE( snapshot.pour_offer( src, dst, -1 ) );
+    const auto a = snapshot.pour_offer( src, dst, 0 );
+    const auto b = snapshot.pour_offer( src, dst, 1 );
+    REQUIRE( a );
+    REQUIRE( b );
+    CHECK( a != b );
+    CHECK( snapshot.details[src].fill_targets[*b].second.amount >= 3 );
+    snapshot.request( src, "pour", static_cast<int>( *b ), 3 );
+    REQUIRE_FALSE( snapshot.pending.empty() );
+    bool valid = true;
+    SECTION( "specified quantity reaches only the explicit pocket" ) {
+    }
+    SECTION( "a seal change after selection rejects the old offer" ) {
+        REQUIRE( pockets[1]->insert_item( item( liquid, calendar::turn, 1 ) ).success() );
+        REQUIRE( pockets[1]->seal() );
+        valid = false;
+    }
+    server.next_request = {};
+    inventory_snapshot reply;
+    REQUIRE( reply.read( server.handle( guest, here, snapshot.pending ) ) );
+    if( valid ) {
+        REQUIRE( is_container_pour( guest.activity ) );
+        for( int i = 0; i < 41 && guest.activity; ++i ) {
+            sim.step( 50ms, {} );
+        }
+        CHECK_FALSE( guest.activity );
+        REQUIRE_FALSE( pockets[1]->empty() );
+        CHECK( pockets[1]->front().charges == 3 );
+    } else {
+        CHECK_FALSE( guest.activity );
+        CHECK_FALSE( reply.feedback.empty() );
+        CHECK( pockets[1]->front().charges == 1 );
+    }
+    CHECK( pockets[0]->empty() );
+    REQUIRE( source );
+    CHECK( source->charges == ( valid ? 5 : 8 ) );
+}
+
 TEST_CASE( "live_liquid_menu_keeps_ground_separate_from_storage",
            "[fp3d][inventory][realtime_native]" )
 {
@@ -2167,4 +2635,64 @@ TEST_CASE( "fp3d_precise_pocket_keeps_partial_charges_and_revalidates_target",
         CHECK( you.activity.is_null() );
     }
 }
+
+
+TEST_CASE( "multiplayer_quick_pickup_distinguishes_zero_one_and_multiple_items",
+           "[fp3d][inventory][guest_quick_pickup]" )
+{
+    clear_avatar();
+    clear_map();
+    set_time_to_day();
+    avatar guest;
+    guest.set_body();
+    guest.normalize();
+    map &here = get_map();
+    const tripoint_bub_ms feet( 65, 65, 0 );
+    const tripoint_bub_ms next( 66, 65, 0 );
+    guest.setpos( here, feet );
+    REQUIRE( guest.wear_item( item( itype_id( "backpack" ) ), false ) );
+    fp3d_inventory::hotbar bar;
+    const fp3d_inventory::scoped_hotbar use( bar );
+    here.build_map_cache( 0, true );
+    here.update_visibility_cache( 0 );
+    fp3d_multiplayer::inventory_session server;
+    const auto ask = [&]( const std::string &request ) {
+        server.next_request = {};
+        return server.handle( guest, here, request );
+    };
+
+    REQUIRE( here.add_item_or_charges_ret_loc( tripoint_bub_ms( 69, 65, 0 ),
+             item( itype_id( "rock" ) ) ) );
+    CHECK( ask( "quick_pickup:1" ) == "nearby:1:" + std::string( _( "There is nothing to pick up." ) ) );
+    CHECK( server.revision == 0 );
+    CHECK( ask( "quick_pickup:not-a-serial" ).empty() );
+
+    item bag( itype_id( "backpack" ) );
+    REQUIRE( bag.put_in( item( itype_id( "rock" ) ), pocket_type::CONTAINER ).success() );
+    const auto ground_bag = here.add_item_or_charges_ret_loc( feet, bag );
+    REQUIRE( ground_bag );
+    // The item inside the bag must not turn a single pickup into multiple items.
+    const auto offered = ask( "nearby_pickup:2" );
+    REQUIRE( offered.compare( 0, 9, "nearby:2:" ) == 0 );
+    fp3d_multiplayer::inventory_snapshot browse;
+    REQUIRE( browse.read( offered.substr( 9 ) ) );
+    CHECK( ground_bag );
+    CHECK( ask( "quick_pickup:3" ) == "nearby:3:" );
+    CHECK_FALSE( ground_bag );
+
+    const auto first = here.add_item_or_charges_ret_loc( feet, item( itype_id( "rock" ) ) );
+    const auto second = here.add_item_or_charges_ret_loc( next, item( itype_id( "rock" ) ) );
+    REQUIRE( first );
+    REQUIRE( second );
+    const auto response = ask( "quick_pickup:4" );
+    REQUIRE( response.compare( 0, 9, "nearby:4:" ) == 0 );
+    fp3d_multiplayer::inventory_snapshot panel;
+    REQUIRE( panel.read( response.substr( 9 ) ) );
+    CHECK( first );
+    CHECK( second );
+    CHECK( std::count_if( panel.view.entries.begin(), panel.view.entries.end(), []( const auto &entry ) {
+        return entry.nearby;
+    } ) == 2 );
+}
+
 #endif

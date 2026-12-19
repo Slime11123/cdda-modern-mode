@@ -6,7 +6,7 @@
 >
 > **Unofficial adaptation** · Slime11123 used OpenAI GPT to generate and develop Modern Mode changes, including 3D rendering, modern controls, real-time gameplay and multiplayer. [Changes and credits](docs/ATTRIBUTION.md)
 
-[简体中文](README.zh-CN.md) · [**Download for Windows**](https://github.com/Slime11123/cdda-modern-mode/releases/tag/a0.8.2-r1) · [Report an issue](https://github.com/Slime11123/cdda-modern-mode/issues) · [Development notes](docs/DEVELOPMENT_STATUS.md)
+[简体中文](README.zh-CN.md) · [**Download for Windows**](https://github.com/Slime11123/cdda-modern-mode/releases/tag/a0.8.3) · [Report an issue](https://github.com/Slime11123/cdda-modern-mode/issues) · [Development notes](docs/DEVELOPMENT_STATUS.md)
 
 <p>
   <a href="https://github.com/Slime11123"><img src="https://avatars.githubusercontent.com/u/129589841?v=4" alt="Slime11123" width="48" height="48" align="middle"></a>
@@ -16,6 +16,12 @@
 Modern Mode is a personal project I work on for fun in my spare time. There’s still a lot I’d like to improve, so thank you for your patience and for giving it a try! If you run into a problem or have an idea, I’d love to hear from you.
 
 ---
+
+## a0.8.3 · Multiplayer guest controls and interactions
+
+Guests can use their own bindings, open the pause menu with Esc, drag items between nearby containers, choose crafting alternatives, and start or resume construction. This release also expands supported opening missions, companion orders, targeted bionics, and visible storeys in 3D.
+
+[Download the Windows x64 Iris ZIP](https://github.com/Slime11123/cdda-modern-mode/releases/download/a0.8.3/CDDA-Modern-Mode-a0.8.3-Windows-x64-Iris.zip) · [a0.8.3 release notes](docs/RELEASE_NOTES_a0.8.3.md)
 
 ## a0.8.2 · Custom HUD, real-time settings and multiplayer interactions
 
@@ -33,7 +39,7 @@ New installs start in **2D with modern controls**. Press **F5**, select **3D** a
 
 > Experimental Windows x64 build. Rooms allow 10 players including the host. Four players have been tested on one PC. Separate devices and full rooms remain unverified. EOS room codes are disabled in this package. Direct traffic is unencrypted. Play with trusted peers.
 
-[Download for Windows x64](https://github.com/Slime11123/cdda-modern-mode/releases/download/a0.8.2-r1/CDDA-Modern-Mode-a0.8.2-r1-Windows-x64-Iris.zip) · [Release notes](docs/RELEASE_NOTES_a0.8.2.md) · [Multiplayer guide](doc/MULTIPLAYER_PROVIDERS.md)
+[Download for Windows x64](https://github.com/Slime11123/cdda-modern-mode/releases/tag/a0.8.2-r1) · [Release notes](docs/RELEASE_NOTES_a0.8.2.md) · [Multiplayer guide](doc/MULTIPLAYER_PROVIDERS.md)
 
 ## Earlier release · Alpha 0.7.0 · 3D characters and Advanced Horizons
 

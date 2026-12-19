@@ -80,6 +80,7 @@ class creature_tracker;
 class current_map;
 class eoc_events;
 class event_bus;
+class faction;
 class faction_manager;
 class field_entry;
 class item;
@@ -985,6 +986,9 @@ class game
         */
         bool warn_player_maybe_anger_local_faction( bool really_bad_offense = false,
                 bool asking_for_public_goods = false );
+        // Read-only authorization query for confirmations answered on a remote player's screen.
+        faction *local_faction_warning( Character &actor, bool public_goods = false );
+        static void record_local_faction_offense( faction &owner, bool severe );
         int grabbed_furn_move_time( const tripoint_rel_ms &dp );
         bool grabbed_furn_move( const tripoint_rel_ms &dp, bool already_pulled = false );
 

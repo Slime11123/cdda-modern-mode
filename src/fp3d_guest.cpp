@@ -11,15 +11,142 @@
 #include "game.h"
 #include "game_constants.h"
 #include "json.h"
+#include "mission.h"
+#include "mission_player.h"
 #include "mutation.h"
+#include "omdata.h"
 #include "options.h"
+#include "overmapbuffer.h"
 #include "profession.h"
 #include "scenario.h"
 #include "skill.h"
 
 namespace fp3d_multiplayer
 {
-std::string guest_choices( const avatar &who )
+namespace
+{
+struct starting_travel_mission {
+    mission_type_id mission_id;
+    oter_type_str_id terrain;
+    overmap_special_id special;
+    int min_distance;
+};
+
+// These stock starts only point at an existing destination; their original
+// MGOAL_GO_TO_TYPE can be completed without a vehicle, loot, or a new encounter.
+// Do not run the JSON start callback, even for these allowlisted missions.
+const starting_travel_mission *guest_travel_mission( const mission_type &type )
+{
+    static const starting_travel_mission travel_missions[] = {
+        { mission_type_id( "MISSION_LAST_DELIVERY" ), oter_type_str_id( "mansion_c3" ),
+          overmap_special_id( "Mansion_Road" ), 0 },
+        { mission_type_id( "MISSION_HELICOPTER_REFUEL" ), oter_type_str_id( "s_air_hangars" ),
+          overmap_special_id( "o_airport" ), 0 },
+        { mission_type_id( "MISSION_HELICOPTER_CRASH" ), oter_type_str_id( "helipad_nw" ),
+          overmap_special_id( "military helipad" ), 25 }
+    };
+    for( const starting_travel_mission &entry : travel_missions ) {
+        if( entry.mission_id == type.id && type.goal == MGOAL_GO_TO_TYPE &&
+            entry.terrain == type.target_id ) {
+            return &entry;
+        }
+    }
+    return nullptr;
+}
+} // namespace
+
+bool publish_guest_starting_missions( avatar &who, const scenario &start,
+                                      const std::function<bool( bool added )> &publish,
+                                      guest_starting_mission_notices &notices )
+{
+    notices = {};
+    std::set<mission_type_id> seen;
+    for( const auto &missions : { who.get_active_missions(), who.get_completed_missions(),
+                                  who.get_failed_missions() } ) {
+        for( const mission *existing : missions ) {
+            if( existing ) {
+                seen.insert( existing->mission_id() );
+            }
+        }
+    }
+    struct starting_mission {
+        mission_type_id id;
+        std::optional<tripoint_abs_omt> target;
+    };
+    std::vector<starting_mission> eligible;
+    const auto consider = [&]( const std::vector<mission_type_id> &types ) {
+        for( const auto &id : types ) {
+            if( !seen.insert( id ).second ) {
+                continue;
+            }
+            const mission_type *type = !id.is_null() && id.is_valid() ? mission_type::get( id ) : nullptr;
+            const starting_travel_mission *travel = type ? guest_travel_mission( *type ) : nullptr;
+            if( travel ) {
+                const tripoint_abs_omt origin( who.pos_abs_omt().xy(), 0 );
+                const auto target = overmap_buffer.find_closest_loaded_special_tile( origin,
+                                    travel->terrain, travel->special, travel->min_distance, OMAPX * 5 );
+                if( target ) {
+                    eligible.push_back( { id, target } );
+                } else {
+                    notices.missing_sites.push_back( type->tname() );
+                }
+                continue;
+            }
+            using start_handler = void ( * )( mission * );
+            const auto *handler = type ? type->start.target<start_handler>() : nullptr;
+            if( handler && *handler == &mission_start::standard ) {
+                eligible.push_back( { id, std::nullopt } );
+            } else {
+                // World-generation scripts, spawns and other arbitrary start code are not guest-safe.
+                notices.needs_world_start = true;
+            }
+        }
+    };
+    consider( start.missions() );
+    consider( who.prof->missions() );
+    for( const profession *hobby : who.hobbies ) {
+        consider( hobby->missions() );
+    }
+    if( eligible.empty() ) {
+        return publish( false );
+    }
+
+    std::vector<mission *> assigned;
+    assigned.reserve( eligible.size() );
+    mission *tracked = who.get_active_mission();
+    bool published = false;
+    const on_out_of_scope rollback( [&] {
+        if( published ) {
+            return;
+        }
+        for( auto i = assigned.rbegin(); i != assigned.rend(); ++i ) {
+            const auto active = who.get_active_missions();
+            if( std::find( active.begin(), active.end(), *i ) != active.end() ) {
+                who.remove_active_mission( **i );
+            } else {
+                ( *i )->remove_active_world_mission( **i );
+            }
+        }
+        if( tracked ) {
+            who.set_active_mission( *tracked );
+        }
+    } );
+    {
+        const scoped_mission_player actor( who );
+        const scenario *previous = get_scenario();
+        const on_out_of_scope restore( [previous] { set_scenario( previous ); } );
+        set_scenario( &start );
+        for( const starting_mission &planned : eligible ) {
+            mission *entry = mission::reserve_new( planned.id, character_id() );
+            assigned.push_back( entry );
+            entry->assign( who, planned.target );
+        }
+    }
+    published = publish( true );
+    return published;
+}
+
+std::string guest_choices( const avatar &who, const std::vector<matype_id> &styles )
 {
     std::ostringstream buffer;
     JsonOut out( buffer );
@@ -35,6 +162,9 @@ std::string guest_choices( const avatar &who )
     out.member( "dex", who.dex_max );
     out.member( "int", who.int_max );
     out.member( "per", who.per_max );
+    if( !styles.empty() ) {
+        out.member( "starting_styles", styles );
+    }
     out.member( "hobbies" );
     out.start_array();
     for( const profession *h : who.hobbies ) {
@@ -168,9 +298,22 @@ std::unique_ptr<avatar> create_guest_avatar( const JsonObject &obj, const tripoi
         who->set_skill_level( id, level );
         who->set_knowledge_level( id, level );
     }
+    std::optional<std::vector<matype_id>> styles;
+    if( obj.has_member( "starting_styles" ) ) {
+        if( !obj.has_array( "starting_styles" ) ) {
+            return nullptr;
+        }
+        styles.emplace();
+        for( const std::string id : obj.get_array( "starting_styles" ) ) {
+            styles->emplace_back( id );
+            if( !styles->back().is_valid() ) {
+                return nullptr;
+            }
+        }
+    }
     who->setID( g->assign_npc_id() );
     who->setpos( pos, false );
-    if( !finish_guest( *who, outfit ) ) {
+    if( !finish_guest( *who, outfit, styles ) ) {
         return nullptr;
     }
     return who;

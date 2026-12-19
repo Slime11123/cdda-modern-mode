@@ -6,7 +6,7 @@
 >
 > **非官方改编**　Slime11123 使用 OpenAI GPT 生成代码并辅助开发 Modern Mode 的新增功能，包括 3D 渲染、现代操作、实时玩法和多人联机。[改动与署名](docs/ATTRIBUTION.md)
 
-[English](README.md) · [**下载 Windows 游戏**](https://github.com/Slime11123/cdda-modern-mode/releases/tag/a0.8.2-r1) · [提交问题反馈](https://github.com/Slime11123/cdda-modern-mode/issues) · [开发状态](docs/DEVELOPMENT_STATUS.md)
+[English](README.md) · [**下载 Windows 游戏**](https://github.com/Slime11123/cdda-modern-mode/releases/tag/a0.8.3) · [提交问题反馈](https://github.com/Slime11123/cdda-modern-mode/issues) · [开发状态](docs/DEVELOPMENT_STATUS.md)
 
 <p>
   <a href="https://github.com/Slime11123"><img src="https://avatars.githubusercontent.com/u/129589841?v=4" alt="Slime11123" width="48" height="48" align="middle"></a>
@@ -16,6 +16,12 @@
 Modern Mode 是我在业余时间做着玩的个人项目。还有很多地方做得不够好，还请大家多多包容。谢谢你愿意来玩！如果遇到了问题，或是有什么好点子，也欢迎告诉我。
 
 ---
+
+## a0.8.3 · 联机访客操作与玩法补全
+
+访客可以使用自己的键位、按 Esc 打开暂停菜单、在附近容器之间拖移物品、手选制作替代材料，并可开工或续建。本版也补齐了部分开局任务、随从指令、指定目标的义体操作和 3D 楼层显示。
+
+[下载内含 Iris 的 Windows x64 ZIP](https://github.com/Slime11123/cdda-modern-mode/releases/download/a0.8.3/CDDA-Modern-Mode-a0.8.3-Windows-x64-Iris.zip) · [a0.8.3 更新日志](docs/RELEASE_NOTES_a0.8.3.md)
 
 ## a0.8.2 · 自定义 HUD、实时世界设置与联机交互
 
@@ -33,7 +39,7 @@ Modern Mode 是我在业余时间做着玩的个人项目。还有很多地方�
 
 > Windows x64 实验版。房间上限含房主共 10 人，已有同机四人测试记录。跨设备和十人满房尚未验证。此包未启用 EOS 房间码。直连数据未加密，请只和可信玩家联机。
 
-[下载 Windows x64 玩家包](https://github.com/Slime11123/cdda-modern-mode/releases/download/a0.8.2-r1/CDDA-Modern-Mode-a0.8.2-r1-Windows-x64-Iris.zip) · [详细更新日志](docs/RELEASE_NOTES_a0.8.2.md) · [联机指南](doc/MULTIPLAYER_PROVIDERS.md)
+[下载 Windows x64 玩家包](https://github.com/Slime11123/cdda-modern-mode/releases/tag/a0.8.2-r1) · [详细更新日志](docs/RELEASE_NOTES_a0.8.2.md) · [联机指南](doc/MULTIPLAYER_PROVIDERS.md)
 
 ## 在第一人称世界中体验 CDDA
 

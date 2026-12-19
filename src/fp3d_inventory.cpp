@@ -389,7 +389,7 @@ static bool sees_nearby_items( const avatar &you, const map &here, const tripoin
     return p == from || here.sees( from, p, 1 );
 }
 
-std::vector<placement_tile> placement_tiles( const avatar &who, map &here )
+std::vector<placement_tile> placement_tiles( const avatar &who, map &here, bool inventory_sources )
 {
     std::vector<placement_tile> result;
     if( who.is_blind() || who.is_dead_state() || who.in_sleep_state() ) {
@@ -397,19 +397,24 @@ std::vector<placement_tile> placement_tiles( const avatar &who, map &here )
     }
     const auto origin = who.pos_bub( here );
     for( const auto &tile : here.points_in_radius( origin, 1 ) ) {
-        if( tile == origin || tile.z() != origin.z() || !here.inbounds( tile ) ||
+        if( ( tile == origin && !inventory_sources ) || tile.z() != origin.z() || !here.inbounds( tile ) ||
             !sees_nearby_items( who, here, tile ) || !here.accessible_items( tile ) ||
             !here.could_see_items( tile, who ) ) {
             continue;
         }
         const auto cargo = here.veh_at( tile ).cargo();
-        if( cargo && !cargo->part().is_broken() && !cargo->part().is_cleaner_on() ) {
-            if( !who.in_vehicle || &cargo->vehicle() == realtime::passenger_vehicle( here, who ) ) {
-                result.push_back( { here.get_abs( tile ), cargo->info().name(),
-                                    static_cast<int>( cargo->items().size() ), true } );
-            }
-        } else if( !who.in_vehicle && here.can_put_items_ter_furn( tile ) &&
-                   here.has_floor( tile ) && !here.has_flag( ter_furn_flag::TFLAG_DESTROY_ITEM, tile ) ) {
+        const bool cargo_available = cargo && !cargo->part().is_broken() && !cargo->part().is_cleaner_on();
+        if( cargo_available &&
+            ( !who.in_vehicle || &cargo->vehicle() == realtime::passenger_vehicle( here, who ) ) ) {
+            result.push_back( { here.get_abs( tile ), cargo->info().name(),
+                                static_cast<int>( cargo->items().size() ), true } );
+        }
+        const bool fixture = inventory_sources &&
+                             ( storage_furniture( here, tile ) ||
+                               ( !here.has_furn( tile ) && realtime::fixed_pickup_storage( here, tile ) ) );
+        if( ( fixture || ( !cargo_available && tile != origin ) ) && !who.in_vehicle &&
+            here.can_put_items_ter_furn( tile ) && here.has_floor( tile ) &&
+            !here.has_flag( ter_furn_flag::TFLAG_DESTROY_ITEM, tile ) ) {
             result.push_back( { here.get_abs( tile ), remove_color_tags( here.name( tile ) ),
                                 static_cast<int>( here.i_at( tile ).size() ), false } );
         }
@@ -576,19 +581,31 @@ std::vector<use_option> use_options( const item_location &location, const avatar
     return result;
 }
 
-pickup_site::pickup_site( map &here, const tripoint_bub_ms &p ) :
-    position( here.get_abs( p ) ), terrain( here.ter( p ) ), furniture( here.furn( p ) )
+static std::uint64_t pickup_storage_revision( const map &here, const tripoint_bub_ms &p,
+        bool track_classic )
 {
-    if( const auto cargo = here.veh_at( p ).cargo(); cargo && !cargo->part().is_cleaner_on() ) {
+    if( track_classic ) {
+        const auto square = here.maptile_at( p );
+        return square.wrapped_submap()->watch_storage( square.pos() );
+    }
+    return realtime::storage_revision( here, p );
+}
+
+pickup_site::pickup_site( map &here, const tripoint_bub_ms &p, std::optional<bool> cargo ) :
+    position( here.get_abs( p ) ), terrain( here.ter( p ) ), furniture( here.furn( p ) ),
+    bind_cargo( cargo.value_or( true ) )
+{
+    if( const auto bay = here.veh_at( p ).cargo();
+        bind_cargo && bay && !bay->part().is_cleaner_on() ) {
         has_cargo = true;
-        vehicle &car = cargo->vehicle();
-        if( realtime::ensure_part_identity( car, cargo->part_index() ) ) {
+        vehicle &car = bay->vehicle();
+        if( realtime::ensure_part_identity( car, bay->part_index() ) ) {
             chassis = car.get_safe_reference();
-            cargo_part = cargo->part().realtime_part_id;
+            cargo_part = bay->part().realtime_part_id;
         }
         return;
     }
-    revision = realtime::storage_revision( here, p );
+    revision = pickup_storage_revision( here, p, !bind_cargo );
     if( !here.has_furn( p ) && !realtime::fixed_pickup_storage( here, p ) &&
         here.maptile_at( p ).get_item_count() > 0 ) {
         // Bind the same top item that the 3D snapshot displays, even on a pile.
@@ -604,7 +621,8 @@ bool pickup_site::matches( const map &here ) const
 {
     const auto p = here.get_bub( position );
     if( !here.inbounds( p ) || here.ter( p ) != terrain || here.furn( p ) != furniture ||
-        !here.accessible_items( p ) || ( !has_cargo && revision != realtime::storage_revision( here, p ) ) ) {
+        !here.accessible_items( p ) ||
+        ( !has_cargo && revision != pickup_storage_revision( here, p, !bind_cargo ) ) ) {
         return false;
     }
     if( loose_container ) {
@@ -614,12 +632,82 @@ bool pickup_site::matches( const map &here ) const
             return false;
         }
     }
+    if( !bind_cargo ) {
+        return true;
+    }
     const auto cargo = here.veh_at( p ).cargo();
     if( !cargo || cargo->part().is_cleaner_on() ) {
         return !has_cargo;
     }
     return has_cargo && chassis && chassis.get() == &cargo->vehicle() &&
            cargo_part == cargo->part().realtime_part_id;
+}
+
+std::optional<size_t> pickup_source_group( const model &view, const pickup_source_key &source )
+{
+    const auto found = std::find_if( view.groups.begin(), view.groups.end(), [&]( const group &entry ) {
+        return entry.nearby && entry.pocket_index < 0 && !entry.source_sprite.empty() &&
+               entry.tile == source.first && entry.vehicle == source.second;
+    } );
+    return found == view.groups.end() ? std::nullopt :
+           std::optional<size_t>( found - view.groups.begin() );
+}
+
+std::optional<pickup_source_key> placement_receipt::focus( const map &here, const model &view ) const
+{
+    return completed && moved && site.matches( here ) && pickup_source_group( view, source ) ?
+           std::optional<pickup_source_key>( source ) : std::nullopt;
+}
+
+namespace
+{
+thread_local placement_receipt *active_placement = nullptr;
+
+class container_icon_move : public move_items_activity_actor
+{
+    public:
+        container_icon_move( std::vector<item_location> items, std::vector<int> quantities,
+                             bool cargo, tripoint_rel_ms offset,
+                             const std::shared_ptr<placement_receipt> &receipt ) :
+            move_items_activity_actor( std::move( items ), std::move( quantities ), cargo, offset ),
+            receipt( receipt ), offset( offset ) {}
+
+        void do_turn( player_activity &act, Character &who ) override {
+            if( !receipt->site.matches( get_map() ) ||
+                receipt->source.first != who.pos_abs() + offset ) {
+                who.add_msg_if_player( m_info, _( "The destination container is no longer available." ) );
+                act.set_to_null();
+                return;
+            }
+            const auto previous = std::exchange( active_placement, receipt.get() );
+            const on_out_of_scope restore( [previous] { active_placement = previous; } );
+            move_items_activity_actor::do_turn( act, who );
+        }
+
+        std::unique_ptr<activity_actor> clone() const override {
+            return std::make_unique<container_icon_move>( *this );
+        }
+
+    private:
+        std::shared_ptr<placement_receipt> receipt;
+        tripoint_rel_ms offset;
+};
+} // namespace
+
+bool recording_placement()
+{
+    return active_placement != nullptr;
+}
+
+void record_placement( bool completed )
+{
+    if( active_placement ) {
+        if( completed ) {
+            active_placement->completed = true;
+        } else {
+            active_placement->moved = true;
+        }
+    }
 }
 
 bool follow_cabin_cargo( operation &action, const realtime::cabin_cargo &cargo,
@@ -1333,6 +1421,11 @@ bool execute( const operation &action, avatar &you, map &here, std::string *erro
                 return fail( fp3d_ui::text( "That destination is out of reach. Choose another one.", "目的地无法触及，请重新选择。" ) );
             }
             const auto target = here.get_bub( *action.destination_tile );
+            if( action.pickup_focus &&
+                ( action.pickup_focus->source != pickup_source_key{ *action.destination_tile, action.to_vehicle } ||
+                  !action.pickup_focus->site.matches( here ) ) ) {
+                return fail( _( "The destination container is no longer available." ) );
+            }
             if( target.z() != you.posz() || !here.inbounds( target ) ||
                 square_dist( target, you.pos_bub( here ) ) > 1 ||
                 ( !you.sees( here, target ) && !realtime::can_inspect_dim_storage( you, here, target ) ) ||
@@ -1355,7 +1448,8 @@ bool execute( const operation &action, avatar &you, map &here, std::string *erro
                 }
             }
             const bool directly_equipped = own && ( you.is_worn( *loc ) || loc == you.get_wielded_item() );
-            if( own && !action.best_effort && ( !action.strict_destination || directly_equipped ) ) {
+            if( own && !action.pickup_focus && !action.best_effort &&
+                ( !action.strict_destination || directly_equipped ) ) {
                 // Native drop handles worn layers, capacity, spill prompts and cost.
                 you.drop( action.items, target );
                 clear_slots_for( action.items );
@@ -1395,10 +1489,20 @@ bool execute( const operation &action, avatar &you, map &here, std::string *erro
                       !realtime::ensure_part_identity( cargo->vehicle(), cargo->part_index() ) ) ) {
                     return fail( fp3d_ui::text( "The cargo bay is no longer available.", "货舱已不可用。" ) );
                 }
-                you.assign_activity( move_items_activity_actor( std::move( items ), std::move( quantities ),
-                                     action.to_vehicle, target - you.pos_bub( here ) ) );
+                if( action.pickup_focus ) {
+                    you.assign_activity( container_icon_move( std::move( items ), std::move( quantities ),
+                                         action.to_vehicle, target - you.pos_bub( here ), action.pickup_focus ) );
+                } else {
+                    you.assign_activity( move_items_activity_actor( std::move( items ), std::move( quantities ),
+                                         action.to_vehicle, target - you.pos_bub( here ) ) );
+                }
                 if( strict ) {
                     you.activity.str_values = { "fp3d_keep_unmoved_items" };
+                    if( action.pickup_focus && !live ) {
+                        // The classic activity cannot restore a transient storage object
+                        // after a load, so it must not fall back to a relative tile.
+                        you.activity.str_values.emplace_back( "fp3d_displayed_source" );
+                    }
                 }
                 if( live ) {
                     // A delayed or restored activity must not redirect a drop to

@@ -3141,6 +3141,19 @@ void Character::conduct_blood_analysis()
         colors.emplace_back( elem.first->get_rating() == m_good ? c_green : c_red );
     }
 
+    if( is_avatar() && this != &get_avatar() ) {
+        // A remote avatar has no local curses window. Send the same results
+        // privately through the actor-scoped message stream.
+        add_msg_if_player( m_info, _( "Blood Test Results" ) );
+        if( effect_descriptions.empty() ) {
+            add_msg_if_player( m_info, _( "No effects." ) );
+        } else {
+            for( const auto &line : effect_descriptions ) {
+                add_msg_if_player( m_info, "%s", line );
+            }
+        }
+        return;
+    }
     const int win_w = 46;
     size_t win_h = 0;
     catacurses::window w;

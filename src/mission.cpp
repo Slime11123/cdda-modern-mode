@@ -153,7 +153,8 @@ std::vector<mission *> mission::get_all_active()
 void mission::remove_active_world_mission( mission &cur_mission )
 {
     for( auto iter = world_missions.begin(); iter != world_missions.end(); iter++ ) {
-        if( iter->second.get_id() == cur_mission.get_id() && iter->second.in_progress() ) {
+        if( iter->second.get_id() == cur_mission.get_id() &&
+            ( iter->second.in_progress() || iter->second.status == mission_status::yet_to_start ) ) {
             world_missions.erase( iter );
             break;
         }
@@ -351,8 +352,13 @@ mission *mission::reserve_random( const mission_origin origin, const tripoint_ab
     return mission::reserve_new( type, npc_id );
 }
 
-void mission::assign( avatar &u )
+void mission::assign( avatar &u, const std::optional<tripoint_abs_omt> &existing_target )
 {
+    if( existing_target && ( type->goal != MGOAL_GO_TO_TYPE || existing_target->is_invalid() ||
+                             status != mission_status::yet_to_start ) ) {
+        debugmsg( "tried to assign an invalid pre-resolved travel target to mission %d", uid );
+        return;
+    }
     if( player_id == u.getID() ) {
         debugmsg( "strange: player is already assigned to mission %d", uid );
         return;
@@ -379,7 +385,11 @@ void mission::assign( avatar &u )
         } else {
             deadline = calendar::turn_zero;
         }
-        type->start( this );
+        if( existing_target ) {
+            set_target( *existing_target );
+        } else {
+            type->start( this );
+        }
         status = mission_status::in_progress;
     }
 }

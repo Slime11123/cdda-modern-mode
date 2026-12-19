@@ -146,8 +146,7 @@ float player_sprite_height( int posture )
 std::vector<fp3d_iris::block_light_source> peer_sky_exposure(
     const fp3d_snapshot::scene_snapshot &scene )
 {
-    // The peer has one floor of host-provided roof data. Cutting the roof
-    // away for the overhead camera must not let sunlight into the room.
+    // Cutting the verified roof away must not let sunlight into the room.
     std::vector<fp3d_iris::block_light_source> exposed;
     for( const auto &tile : scene.cells ) {
         if( tile.known == fp3d_snapshot::knowledge::visible && !tile.exterior_only &&
@@ -189,21 +188,21 @@ fp3d_snapshot::scene_snapshot capture_peer_scene( const peer_view &view,
         }
     }
     std::unordered_map<std::string, cell> definitions;
-    scene.cells.reserve( terrain.cells.size() );
-    for( const auto &[xy, source] : terrain.cells ) {
-        auto [it, fresh] = definitions.try_emplace( source.first );
+    scene.cells.reserve( terrain.cells.size() + terrain.storeys.size() );
+    const auto artwork = [&]( const std::string &id ) -> const cell & {
+        auto [it, fresh] = definitions.try_emplace( id );
         if( fresh ) {
-            const ter_str_id id( source.first );
-            if( id.is_valid() ) {
+            const ter_str_id terrain_id( id );
+            if( terrain_id.is_valid() ) {
                 cell &base = it->second;
-                base.terrain = source.first;
+                base.terrain = id;
                 base.kind = terrain_shape( base.terrain );
-                base.water = terrain_water( *id );
+                base.water = terrain_water( *terrain_id );
                 base.open_air = base.terrain == "t_open_air";
-                base.floor_present = !id->has_flag( ter_furn_flag::TFLAG_NO_FLOOR ) &&
-                                     !id->has_flag( ter_furn_flag::TFLAG_NO_FLOOR_WATER );
-                base.goes_up = id->has_flag( ter_furn_flag::TFLAG_GOES_UP );
-                base.goes_down = id->has_flag( ter_furn_flag::TFLAG_GOES_DOWN );
+                base.floor_present = !terrain_id->has_flag( ter_furn_flag::TFLAG_NO_FLOOR ) &&
+                                     !terrain_id->has_flag( ter_furn_flag::TFLAG_NO_FLOOR_WATER );
+                base.goes_up = terrain_id->has_flag( ter_furn_flag::TFLAG_GOES_UP );
+                base.goes_down = terrain_id->has_flag( ter_furn_flag::TFLAG_GOES_DOWN );
                 base.vegetation_height = vegetation_height( base.terrain );
                 if( base.vegetation_height > 0 ) {
                     base.vegetation = base.terrain;
@@ -211,10 +210,14 @@ fp3d_snapshot::scene_snapshot capture_peer_scene( const peer_view &view,
                 }
             }
         }
-        if( it->second.terrain.empty() ) {
+        return it->second;
+    };
+    for( const auto &[xy, source] : terrain.cells ) {
+        const auto &art = artwork( source.first );
+        if( art.terrain.empty() ) {
             continue;
         }
-        auto &tile = scene.cells.emplace_back( it->second );
+        auto &tile = scene.cells.emplace_back( art );
         tile.position = tripoint_abs_ms( xy.first, xy.second, terrain.z );
         if( !source.second.empty() ) {
             tile.furniture = fp3d_furniture::describe( source.second );
@@ -259,6 +262,37 @@ fp3d_snapshot::scene_snapshot capture_peer_scene( const peer_view &view,
         if( light > 0 ) {
             scene.lights.push_back( { tile.position, light_kind::fixture, static_cast<float>( light ),
                                       1.2f, tile.terrain } );
+        }
+    }
+    for( const auto &[pos, source] : terrain.storeys ) {
+        // Match the current-floor cutaway: do not replace the roof already
+        // hidden there with an actual upper-floor slab over the same column.
+        if( overhead && pos.z() > terrain.z ) {
+            const auto floor = terrain.cells.find( { pos.x(), pos.y() } );
+            if( floor != terrain.cells.end() && !floor->second.remembered ) {
+                continue;
+            }
+        }
+        const auto &art = artwork( source.terrain );
+        if( art.terrain.empty() ) {
+            continue;
+        }
+        auto &tile = scene.cells.emplace_back( art );
+        tile.position = pos;
+        tile.exterior_only = true; // geometry, not a new pick or action target
+        tile.known = source.remembered ? knowledge::remembered : knowledge::visible;
+        if( !source.furniture.empty() ) {
+            tile.furniture = fp3d_furniture::describe( source.furniture );
+        }
+        // No synthetic roof on an unobserved adjacent cell.
+        tile.ceiling_present = !source.remembered && source.covered &&
+                               !terrain.storeys.count( pos + tripoint_rel_ms::above );
+        scene.min_z = std::min( scene.min_z, pos.z() );
+        scene.max_z = std::max( scene.max_z, pos.z() );
+        if( source.remembered ) {
+            ++scene.remembered;
+        } else {
+            ++scene.visible;
         }
     }
     connect_ground_terrain( scene );

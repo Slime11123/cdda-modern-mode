@@ -796,6 +796,56 @@ static matype_id choose_ma_style( const character_type type, const std::vector<m
     }
 }
 
+// Keep the choice order and quotas identical for local creation, the guest UI,
+// and host validation. Backgrounds grant their martial arts via base traits.
+template<typename Pick>
+static bool grant_starting_styles( const avatar &who, character_martial_arts &arts, Pick pick,
+                                   bool stable_order = false )
+{
+    for( const matype_id &ma : who.prof->ma_known() ) {
+        if( !arts.has_martialart( ma ) ) {
+            arts.add_martialart( ma );
+        }
+    }
+
+    const auto choose = [&]( const std::vector<matype_id> &offered, int count ) {
+        for( int i = 0; i < count; ++i ) {
+            std::vector<matype_id> remaining;
+            for( const matype_id &ma : offered ) {
+                if( !arts.has_martialart( ma ) ) {
+                    remaining.push_back( ma );
+                }
+            }
+            if( remaining.empty() ) {
+                break;
+            }
+            const std::optional<matype_id> selected = pick( remaining );
+            if( !selected || std::find( remaining.begin(), remaining.end(), *selected ) == remaining.end() ) {
+                return false;
+            }
+            arts.add_martialart( *selected );
+        }
+        return true;
+    };
+    if( !choose( who.prof->ma_choices(), who.prof->ma_choice_amount ) ) {
+        return false;
+    }
+    auto traits = who.get_base_traits();
+    if( stable_order ) {
+        // A guest draft may reconstruct traits in a different order on the host.
+        std::sort( traits.begin(), traits.end(), trait_id::LexCmp{} );
+    }
+    for( const trait_id &trait : traits ) {
+        if( !choose( trait->initial_ma_styles, 1 ) ) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static void initialize_avatar( avatar &who, character_type type,
+                               const character_martial_arts *starting_styles );
+
 void Character::randomize( const bool random_scenario, bool play_now )
 {
     const int max_trait_points = get_option<int>( "MAX_TRAIT_POINTS" );
@@ -1273,7 +1323,21 @@ bool fp3d_multiplayer::guest_outfit()
     return outfit;
 }
 
-bool fp3d_multiplayer::finish_guest( avatar &who, bool selected_outfit )
+std::vector<matype_id> fp3d_multiplayer::choose_guest_starting_styles( const avatar &who )
+{
+    // Templates are not a source of previously learned styles.
+    character_martial_arts fresh;
+    std::vector<matype_id> choices;
+    grant_starting_styles( who, fresh, [&]( const std::vector<matype_id> &eligible ) {
+        const matype_id selected = choose_ma_style( character_type::CUSTOM, eligible, who );
+        choices.push_back( selected );
+        return selected;
+    }, true );
+    return choices;
+}
+
+bool fp3d_multiplayer::finish_guest( avatar &who, bool selected_outfit,
+                                     const std::optional<std::vector<matype_id>> &choices )
 {
     if( get_option<std::string>( "CHARACTER_POINT_POOLS" ) == "multi_pool" ) {
         const multi_pool points( who );
@@ -1281,10 +1345,25 @@ bool fp3d_multiplayer::finish_guest( avatar &who, bool selected_outfit )
             return false;
         }
     }
+    std::optional<character_martial_arts> starting_styles;
+    if( choices ) {
+        starting_styles.emplace();
+        auto next = choices->begin();
+        const bool valid = grant_starting_styles( who, *starting_styles,
+        [&]( const std::vector<matype_id> & ) -> std::optional<matype_id> {
+            if( next == choices->end() ) {
+                return std::nullopt;
+            }
+            return *next++;
+        }, true );
+        if( !valid || next != choices->end() ) {
+            return false;
+        }
+    }
     const bool previous = outfit;
     const on_out_of_scope restore( [previous] { outfit = previous; } );
     outfit = selected_outfit;
-    who.initialize( character_type::NOW );
+    initialize_avatar( who, character_type::NOW, starting_styles ? &*starting_styles : nullptr );
     who.add_profession_items();
     who.migrate_items_to_storage( true );
     who.set_moves( 0 );
@@ -1449,48 +1528,20 @@ void Character::initialize( bool learn_recipes )
     recalc_speed_bonus();
 }
 
-void avatar::initialize( character_type type )
+static void initialize_avatar( avatar &who, character_type type,
+                               const character_martial_arts *starting_styles )
 {
-    this->as_character()->initialize();
-
-    for( const matype_id &ma : prof->ma_known() ) {
-        if( !martial_arts_data->has_martialart( ma ) ) {
-            martial_arts_data->add_martialart( ma );
-        }
-    }
-
-    if( !prof->ma_choices().empty() ) {
-        for( int i = 0; i < prof->ma_choice_amount; i++ ) {
-            std::vector<matype_id> styles;
-            for( const matype_id &ma : prof->ma_choices() ) {
-                if( !martial_arts_data->has_martialart( ma ) ) {
-                    styles.push_back( ma );
-                }
-            }
-            if( !styles.empty() ) {
-                const matype_id ma_type = choose_ma_style( type, styles, *this );
-                martial_arts_data->add_martialart( ma_type );
-            } else {
-                break;
-            }
-        }
-    }
-
-    for( const trait_id &t : get_base_traits() ) {
-        std::vector<matype_id> styles;
-        for( const matype_id &s : t->initial_ma_styles ) {
-            if( !martial_arts_data->has_martialart( s ) ) {
-                styles.push_back( s );
-            }
-        }
-        if( !styles.empty() ) {
-            const matype_id ma_type = choose_ma_style( type, styles, *this );
-            martial_arts_data->add_martialart( ma_type );
-        }
+    who.Character::initialize();
+    if( starting_styles ) {
+        *who.martial_arts_data = *starting_styles;
+    } else {
+        grant_starting_styles( who, *who.martial_arts_data, [&]( const std::vector<matype_id> &eligible ) {
+            return choose_ma_style( type, eligible, who );
+        } );
     }
 
     // Select a random known style
-    std::vector<matype_id> selectable_styles = martial_arts_data->get_known_styles( false );
+    std::vector<matype_id> selectable_styles = who.martial_arts_data->get_known_styles( false );
     if( !selectable_styles.empty() ) {
         std::vector<matype_id>::iterator it_max_priority = std::max_element( selectable_styles.begin(),
         selectable_styles.end(), []( const matype_id & a, const matype_id & b ) {
@@ -1502,25 +1553,30 @@ void avatar::initialize( character_type type )
             return style->priority != max_priority;
         } ), selectable_styles.end() );
     }
-    martial_arts_data->set_style( random_entry( selectable_styles, style_none ) );
+    who.martial_arts_data->set_style( random_entry( selectable_styles, style_none ) );
 
-    for( const mtype_id &elem : prof->pets() ) {
-        starting_pets.push_back( elem );
+    for( const mtype_id &elem : who.prof->pets() ) {
+        who.starting_pets.push_back( elem );
     }
 
     if( get_scenario()->vehicle() != vproto_id::NULL_ID() ) {
-        starting_vehicle = get_scenario()->vehicle();
+        who.starting_vehicle = get_scenario()->vehicle();
     } else {
-        starting_vehicle = prof->vehicle();
+        who.starting_vehicle = who.prof->vehicle();
     }
 
-    prof->learn_spells( *this );
+    who.prof->learn_spells( who );
 
     // Also learn spells from hobbies
-    for( const profession *profession : hobbies ) {
-        profession->learn_spells( *this );
+    for( const profession *profession : who.hobbies ) {
+        profession->learn_spells( who );
     }
 
+}
+
+void avatar::initialize( character_type type )
+{
+    initialize_avatar( *this, type, nullptr );
 }
 
 static void draw_points( const catacurses::window &w, pool_type pool, const avatar &u,

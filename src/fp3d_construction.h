@@ -25,6 +25,25 @@ struct project {
     std::string category;
     std::string tile;
 };
+// The authority retains identities and the exact map state. Only translated labels, offsets,
+// and row indices leave it; a peer never supplies terrain, construction, or component ids.
+struct peer_site {
+    tripoint_abs_ms origin, position;
+    construction_str_id stage;
+    std::string terrain, furniture;
+    int progress = -1;
+    std::string label, warning, faction;
+    bool name_vehicle = false, facing = false, rotate = false, wiring = false;
+    std::vector<std::vector<std::string>> labels, keys;
+};
+struct peer_decision {
+    std::vector<int> choices;
+    int degrees = 0, quarter_turns = 0;
+    std::string vehicle_name;
+    bool include_wiring = false, confirmed = false;
+};
+std::vector<peer_site> nearby_sites( avatar &who, map &here, const construction_group_str_id &group );
+bool build_at_offer( avatar &who, map &here, const peer_site &offer, const peer_decision &decision );
 std::vector<project> catalogue();
 // Optional crafter adds native material/tool/knowledge checks, before choosing a site.
 std::string details( const construction_group_str_id &group, avatar *crafter = nullptr );
