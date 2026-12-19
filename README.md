@@ -6,7 +6,7 @@
 >
 > **Unofficial adaptation** · Slime11123 used OpenAI GPT to generate and develop Modern Mode changes, including 3D rendering, modern controls, real-time gameplay and multiplayer. [Changes and credits](docs/ATTRIBUTION.md)
 
-[简体中文](README.zh-CN.md) · [**Download for Windows**](https://github.com/Slime11123/cdda-modern-mode/releases/tag/a0.8.2) · [Report an issue](https://github.com/Slime11123/cdda-modern-mode/issues) · [Development notes](docs/DEVELOPMENT_STATUS.md)
+[简体中文](README.zh-CN.md) · [**Download for Windows**](https://github.com/Slime11123/cdda-modern-mode/releases/tag/a0.8.2-r1) · [Report an issue](https://github.com/Slime11123/cdda-modern-mode/issues) · [Development notes](docs/DEVELOPMENT_STATUS.md)
 
 <p>
   <a href="https://github.com/Slime11123"><img src="https://avatars.githubusercontent.com/u/129589841?v=4" alt="Slime11123" width="48" height="48" align="middle"></a>
@@ -33,7 +33,7 @@ New installs start in **2D with modern controls**. Press **F5**, select **3D** a
 
 > Experimental Windows x64 build. Rooms allow 10 players including the host. Four players have been tested on one PC. Separate devices and full rooms remain unverified. EOS room codes are disabled in this package. Direct traffic is unencrypted. Play with trusted peers.
 
-[Download for Windows x64](https://github.com/Slime11123/cdda-modern-mode/releases/download/a0.8.2/CDDA-Modern-Mode-a0.8.2-Windows-x64.zip) · [Release notes](docs/RELEASE_NOTES_a0.8.2.md) · [Multiplayer guide](doc/MULTIPLAYER_PROVIDERS.md)
+[Download for Windows x64](https://github.com/Slime11123/cdda-modern-mode/releases/download/a0.8.2-r1/CDDA-Modern-Mode-a0.8.2-r1-Windows-x64-Iris.zip) · [Release notes](docs/RELEASE_NOTES_a0.8.2.md) · [Multiplayer guide](doc/MULTIPLAYER_PROVIDERS.md)
 
 ## Earlier release · Alpha 0.7.0 · 3D characters and Advanced Horizons
 
@@ -88,7 +88,7 @@ Alpha 0.6.1 is skipped. Read the [full Alpha 0.6.2 release notes](docs/RELEASE_N
 ## Download and install (Windows x64)
 
 1. Open [GitHub Releases](https://github.com/Slime11123/cdda-modern-mode/releases) and download the newest **Windows-x64 ZIP**.
-2. **Extract the complete ZIP** to a new writable folder. Keep the included DLLs and `data/`, `gfx/`, `lang/`, `playeranimations/`, `playermodels/` directories together. For external shaders, extract `Iris-Tools.zip` into the game folder so `iris/` sits beside the EXE.
+2. **Extract the complete ZIP** to a new writable folder. Keep the included DLLs and `data/`, `gfx/`, `lang/`, `playeranimations/`, `playermodels/` directories together. Keep the included `iris/` directory beside the EXE. Select an installed shader pack in F5 to compile it automatically.
 3. **Double-click `cataclysm-tiles.exe`**.
 4. Press **F5** (or **F6** in 2D) to change 2D/3D, graphics, controls and HUD. In the 3D world **F6** switches camera views. Back up your `user/` saves and settings before upgrading.
 
