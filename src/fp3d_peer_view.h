@@ -16,7 +16,7 @@
 #include <vector>
 #include <tuple>
 
-namespace realtime { class native_player_simulation; class pending_game_save; struct spell_offer; }
+namespace realtime { class native_player_simulation; class pending_game_save; struct spell_offer; enum class spell_refusal; }
 class cata_path;
 class JsonOut;
 class field;
@@ -106,6 +106,8 @@ struct peer_tile {
     // Host only. A distant item is visible, but grants no pickup token.
     safe_reference<class item> visible_top = {};
     class item *capture_items( map_stack &stack );
+    bool shows_corpse() const;
+    bool is_atm() const;
     bool operator==( const peer_tile &other ) const {
         return first == other.first && second == other.second && item == other.item &&
                token == other.token && door == other.door && vehicle == other.vehicle &&
@@ -125,6 +127,14 @@ using visible_vehicles = std::map<std::uint64_t, std::shared_ptr<const fp3d_vehi
 struct peer_map {
     std::optional<realtime::atm_funds> atm;
     std::uint64_t atm_revision = 0;
+    struct atm_trip {
+        tripoint_abs_ms site;
+        std::uint64_t fixture;
+        std::uint64_t arrived = 0;
+    };
+    std::shared_ptr<atm_trip> visiting_atm;
+    std::uint64_t atm_arrival_for( const avatar &viewer, const map &here ) const;
+    std::uint64_t atm_ready = 0;
     vehicle_session cabin;
     std::vector<std::string> field_tools;
     std::vector<std::pair<std::uint64_t, std::string>> fire_tinder;
@@ -132,6 +142,7 @@ struct peer_map {
     // Only the owner receives learned spell ids and ranges at the current level.
     std::map<std::string, int> aimed_spells;
     std::shared_ptr<const realtime::spell_offer> payment;
+    realtime::spell_refusal payment_warning{};
     void publish_payment( avatar &viewer, JsonOut &out );
     static std::map<std::string, int> aimed_options( const avatar &viewer );
     visible_map cells;
@@ -239,6 +250,7 @@ struct creature_pose : peer_pose {
     bool speaking = false;
     bool at_camp = false;
     bool on_assignment = false;
+    bool actor_only = false; // Exact sight authorized this sprite, not its terrain.
     struct special_state {
         int cooldown;
         bool enabled;
@@ -324,6 +336,7 @@ struct peer_view {
     std::chrono::steady_clock::time_point creature_time{};
     bool apply_creatures( const std::string &payload );
     std::pair<double, double> creature_position( const creature_pose &actor, double age ) const;
+    bool creature_sprite_visible( const creature_pose &actor ) const;
     struct combat_text {
         std::uint64_t entity;
         int damage;
@@ -397,6 +410,7 @@ struct peer_view {
     bool primary_capture = false;
     struct pointer_action {
         double bearing = 0;
+        std::uint64_t melee_target = 0;
         std::optional<tripoint_abs_ms> aim;
         std::optional<float> pitch;
     };
@@ -424,7 +438,11 @@ struct peer_view {
         bool distant;
         bool wheel = false;
         std::uint64_t entity = 0;
+        bool banking = false;
     };
+    std::optional<std::pair<std::uint64_t, action_target>> pending_atm;
+    std::optional<action_target> take_atm_arrival();
+    void open_atm();
     struct tile_press {
         tripoint_abs_ms position;
         std::uint64_t revision;
@@ -459,7 +477,10 @@ struct peer_view {
     std::vector<std::pair<std::string, std::string>> spell_rows;
     std::uint64_t spell_entity = 0;
     bool spell_ground = false;
+    enum class spell_menu_state { none, occupied, ready, expired };
+    spell_menu_state aimed_menu = spell_menu_state::none;
     std::uint64_t collect_aimed_spells( const action_target &at );
+    void refresh_aimed_spells( const action_target &at );
     struct pump_row {
         std::string label;
         std::string refund;
@@ -539,7 +560,7 @@ struct peer_view {
     std::uint64_t reliable_barrier = 0;
     std::uint64_t input_ack = 0;
     std::chrono::steady_clock::time_point last_input_sent{};
-    std::string last_held;
+    std::optional<fp3d_net::held_motion> last_held;
     std::optional<fp3d_net::held_motion> sampled;
     std::chrono::steady_clock::time_point sampled_at{};
     bool flush_motion( const std::string &connection );
@@ -551,6 +572,7 @@ struct peer_view {
     std::uint64_t sequence = 0;
     std::uint64_t action_sequence = 0;
     std::uint64_t pending_pickup = 0;
+    std::uint64_t pending_corpse_menu = 0;
     std::chrono::steady_clock::time_point next_input{};
     bool apply_terrain( const std::string &payload, bool full );
     bool apply_poses( const std::string &payload );

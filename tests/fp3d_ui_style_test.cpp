@@ -22,6 +22,7 @@
 #include "fp3d_survival_transparency.h"
 #include "fp3d_survival_zoom.h"
 #include "options_helpers.h"
+#include "output.h"
 #include "path_info.h"
 #include "sdl_wrappers.h"
 #include "sdl_geometry.h"
@@ -33,6 +34,8 @@
 #include "fp3d_realtime_range.h"
 #include "color.h"
 #include "fp3d_modern_ui.h"
+#include "fp3d_placement.h"
+#include "fp3d_peer_scene.h"
 #include "game.h"
 #include "kill_tracker.h"
 #include "imgui/imgui.h"
@@ -577,6 +580,109 @@ TEST_CASE( "modern_2d_survival_panel_renders_without_a_3d_scene", "[.modern_2d_p
         CHECK( popup_opacity( value ) > window_opacity( value ) );
     }
     CHECK( window_opacity( maximum + 1 ) == window_opacity( maximum ) );
+    SECTION( "placement returns to the same inventory and camera" ) {
+        override_option scale( "FP3D_SURVIVAL_UI_SCALE", "100" );
+        set_time_to_day();
+        restore_on_out_of_scope restore_primary( closetilecontext );
+        closetilecontext = tilecontext;
+        tilecontext->load_tileset( "UltimateCataclysm", false, false, false );
+        REQUIRE( tilecontext->is_valid() );
+        you.set_wielded_item( item( itype_id( "rock" ) ) );
+        here.build_map_cache( you.posz(), true );
+        here.update_visibility_cache( you.posz() );
+        REQUIRE_FALSE( fp3d_inventory::placement_tiles( you, here ).empty() );
+        const auto destination = you.pos_bub( here ) + point( 1, -1 );
+        const auto absolute = here.get_abs( destination );
+        fp3d_compositor::set_viewport( 0, 0, 1280, 720, 1280, 720 );
+        restore_on_out_of_scope restore_posx( POSX );
+        restore_on_out_of_scope restore_posy( POSY );
+        POSX = 12;
+        POSY = 9;
+        std::multimap<point, formatted_text> strings;
+        color_block_overlay_container blocks;
+        tilecontext->draw( point::zero, you.pos_bub( here ), 1280, 720, strings, blocks );
+        for( const std::string mode : { "2d", "first_person", "third_person", "overhead" } ) {
+            CAPTURE( mode );
+            fp3d_compositor::restore_view_mode( mode );
+            fp3d_compositor::apply_modes( mode != "2d", true );
+            REQUIRE( fp3d_compositor::view_3d() == ( mode != "2d" ) );
+            fp3d_compositor::set_input_context( "REALTIME_PANEL" );
+            const auto camera = fp3d_compositor::preferred_camera();
+            auto panel = fp3d_modern_ui::open_realtime( you, here, 0 );
+            const auto draw = [&]() {
+                ImGui_ImplSDLRenderer3_NewFrame();
+                ImGui_ImplSDL3_NewFrame();
+                ImGui::NewFrame();
+                ImGui::LogToBuffer();
+                panel->draw();
+                const std::string captured = GImGui->LogBuffer.c_str();
+                ImGui::LogFinish();
+                ImGui::Render();
+                return captured;
+            };
+            const char *label = fp3d_ui::text( "Place nearby", "放到周围" );
+            draw();
+            REQUIRE( draw().find( label ) != std::string::npos );
+            ImGuiWindow *gear = nullptr;
+            const std::string equipment = fp3d_ui::text( "/Equipment", "/装备" );
+            for( ImGuiWindow *child : GImGui->Windows ) {
+                if( child->Active && std::string( child->Name ).find( equipment ) != std::string::npos ) {
+                    gear = child;
+                    break;
+                }
+            }
+            REQUIRE( gear );
+            const auto row = gear->GetID( static_cast<const void *>( &*you.get_wielded_item() ) );
+            ImGui::ActivateItemByID( ImHashStr( "##item", 0, row ) );
+            draw();
+            ImGui::ActivateItemByID( gear->ParentWindow->GetID( label ) );
+            draw();
+            CHECK( draw().find( label ) == std::string::npos );
+            CHECK( fp3d_compositor::overhead() == ( mode != "2d" ) );
+            CHECK( fp3d_compositor::preferred_camera() == camera );
+            REQUIRE( fp3d_modern_ui::close_realtime_popup( *panel ) );
+            CHECK( draw().find( label ) != std::string::npos );
+            CHECK( fp3d_compositor::preferred_camera() == camera );
+            CHECK( panel->get_is_open() );
+            CHECK_FALSE( fp3d_modern_ui::take_realtime_operation( *panel ) );
+            CHECK( you.get_wielded_item() );
+            // The selection survives cancellation. Click the same diagonal in the actual viewport.
+            ImGui::ActivateItemByID( gear->ParentWindow->GetID( label ) );
+            draw();
+            ImVec2 cursor;
+            if( mode == "2d" ) {
+                const auto top = tilecontext->player_to_screen( destination.xy() );
+                cursor = ImVec2( top.x + tilecontext->get_tile_width() / 2,
+                                 top.y + tilecontext->get_tile_height() / 2 );
+            } else {
+                fp3d_compositor::publish_camera( you, here, true );
+                for( int i = 0; i < 40 && !fp3d_compositor::placement_view_ready(); ++i ) {
+                    fp3d_compositor::compose();
+                    fp3d_compositor::gpu_world_qa_after_present( SDL_RenderPresent( renderer.get() ) );
+                    REQUIRE( SDL_WaitForGPUIdle( SDL_GetGPURendererDevice( renderer.get() ) ) );
+                    SDL_Delay( 20 );
+                }
+                REQUIRE( fp3d_compositor::placement_view_ready() );
+                const auto xy = fp3d_compositor::project_world( absolute.x() + .5, absolute.y() + .5,
+                                absolute.z(), .04f );
+                REQUIRE( xy );
+                cursor = ImVec2( xy->first, xy->second );
+            }
+            ImGui::GetIO().AddMousePosEvent( cursor.x, cursor.y );
+            draw();
+            ImGui::GetIO().AddMouseButtonEvent( 0, true );
+            draw();
+            ImGui::GetIO().AddMouseButtonEvent( 0, false );
+            draw();
+            const auto result = fp3d_modern_ui::take_realtime_operation( *panel );
+            REQUIRE( result );
+            const auto &move = std::get<fp3d_inventory::operation>( *result );
+            CHECK( move.kind == fp3d_inventory::operation_kind::place );
+            CHECK( move.destination_tile == absolute );
+            CHECK( fp3d_compositor::preferred_camera() == camera );
+        }
+        return;
+    }
     SECTION( "realtime 3D locker interaction keeps compact pickup across refreshes" ) {
         override_option render_mode( "FP3D_VIEW", "3d" );
         override_option menu_scale( "FP3D_SURVIVAL_UI_SCALE", "100" );

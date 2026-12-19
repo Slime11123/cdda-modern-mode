@@ -21,6 +21,7 @@
 #include "activity_handlers.h"
 #include "avatar.h"
 #include "calendar.h"
+#include "realtime_work_display.h"
 #include "cata_scope_helpers.h"
 #include "cata_utility.h"
 #include "catacharset.h"
@@ -393,7 +394,9 @@ bool veh_interact::format_reqs( std::string &msg, const requirement_data &reqs,
     bool ok = reqs.can_make_with_inventory( inv, is_crafting_component, 1, craft_flags::none, false );
 
     msg += _( "<color_white>Time required:</color>\n" );
-    msg += "> " + to_string_approx( time ) + "\n";
+    msg += "> " + ( realtime::show_work_time() ?
+                    realtime::work_time_text( to_moves<std::int64_t>( time ), player_character.get_speed(), false ) :
+                    to_string_approx( time ) ) + "\n";
 
     msg += _( "<color_white>Skills required:</color>\n" );
     for( const auto &e : skills ) {

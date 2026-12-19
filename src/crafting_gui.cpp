@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "calendar.h"
+#include "realtime_work_display.h"
 #include "cata_utility.h"
 #include "catacharset.h"
 #include "character.h"
@@ -465,10 +466,8 @@ static std::vector<std::string> recipe_info(
     oss << cata_fail_chance_string( recp, guy ) << "\n";
 
     if( !recp.is_nested() ) {
-        const int expected_turns = guy.expected_time_to_craft( recp, batch_size )
-                                   / to_moves<int>( 1_turns );
         oss << string_format( _( "Time to complete: <color_cyan>%s</color>\n" ),
-                              to_string( time_duration::from_turns( expected_turns ) ) );
+                              realtime::craft_time_text( guy, recp, batch_size ) );
 
     }
 

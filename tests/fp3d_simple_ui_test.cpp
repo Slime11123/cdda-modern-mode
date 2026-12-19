@@ -4,6 +4,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <memory>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -23,6 +24,9 @@
 #include "json_loader.h"
 #include "path_info.h"
 #include "fp3d_peer_inventory.h"
+#include "fp3d_peer_scene.h"
+#include "fp3d_placement.h"
+#include "fp3d_hud_layout.h"
 #include "fp3d_realtime_sct.h"
 #include "fp3d_hit_marker.h"
 #include "fp3d_realtime_2d_pose.h"
@@ -738,6 +742,278 @@ TEST_CASE( "fp3d_ability_controls_use_character_state_and_reject_unavailable_req
     CHECK( you.martial_arts_data->selected_style() == karate );
     REQUIRE( fp3d_abilities::execute( you, true, close ) );
     CHECK( you.martial_arts_data->keep_hands_free );
+}
+
+TEST_CASE( "modern_hud_layout_drags_and_restores_each_widget_independently", "[modern_hud_layout]" )
+{
+    using namespace fp3d_hud_layout;
+    const rect large{ 10, 20, 1600, 900 };
+    const rect small{ 24, 35, 900, 540 };
+    const rect default_box{ 46, 82, 250, 95 };
+    layout saved_layout;
+    for( int i = 0; i < panel_count; ++i ) {
+        const auto id = static_cast<panel>( i );
+        REQUIRE( fp3d_hud_layout::label( id )[0] );
+        CHECK_FALSE( saved_layout.custom( id ) );
+        CHECK( saved_layout.place( id, default_box, large ).x == default_box.x );
+        CHECK( saved_layout.place( id, default_box, large ).y == default_box.y );
+    }
+
+    layout draft = saved_layout;
+    draft.move( panel::target, default_box, large, 1400, -15 );
+    const auto clamped = draft.place( panel::target, default_box, large );
+    CHECK( clamped.x == large.x + large.w - default_box.w );
+    CHECK( clamped.y == large.y );
+    CHECK_FALSE( saved_layout.custom( panel::target ) ); // Cancel discards only the draft.
+    CHECK_FALSE( draft.custom( panel::mission ) );
+    draft.move( panel::chat, default_box, large, large.x + ( large.w - default_box.w ) / 2,
+                large.y + ( large.h - default_box.h ) / 2 );
+    draft.move( panel::hotbar, default_box, large, large.x, large.y + large.h - default_box.h );
+    draft.set_scale( panel::target, 150 );
+    CHECK( draft.scale( panel::target ) == 150 );
+    CHECK( draft.scale( panel::mission ) == saved_layout.scale( panel::mission ) );
+    CHECK( saved_layout.sizes[static_cast<int>( panel::target )] == 0 );
+    draft.set_scale( panel::target, 151 );
+    CHECK( draft.scale( panel::target ) == 150 );
+    std::stringstream profile;
+    draft.write( profile );
+    layout reloaded;
+    REQUIRE( reloaded.read( profile ) );
+    CHECK( reloaded.custom( panel::target ) );
+    CHECK( reloaded.custom( panel::chat ) );
+    CHECK( reloaded.custom( panel::hotbar ) );
+    CHECK_FALSE( reloaded.custom( panel::mission ) );
+    CHECK( reloaded.scale( panel::target ) == 150 );
+    auto reset_positions = reloaded;
+    reset_positions.positions = {};
+    CHECK_FALSE( reset_positions.custom( panel::target ) );
+    CHECK( reset_positions.scale( panel::target ) == 150 );
+    std::stringstream old_profile( R"({"version":1,"positions":[["teammate",0,1],["chat",0.5,0.5]]})" );
+    layout migrated;
+    REQUIRE( migrated.read( old_profile ) );
+    CHECK( migrated.custom( panel::chat ) );
+    CHECK( std::count_if( migrated.positions.begin(), migrated.positions.end(),
+    []( const auto &position ) { return position.has_value(); } ) == 1 );
+    std::stringstream migrated_profile;
+    migrated.write( migrated_profile );
+    CHECK( migrated_profile.str().find( "teammate" ) == std::string::npos );
+    const auto moved = reloaded.place( panel::chat, default_box, small );
+    CHECK( moved.x == small.x + ( small.w - default_box.w ) / 2 );
+    CHECK( moved.y == small.y + ( small.h - default_box.h ) / 2 );
+    auto right_edge = reloaded.place( panel::hotbar, default_box, small );
+    CHECK( right_edge.x == small.x );
+    CHECK( right_edge.y == small.y + small.h - default_box.h );
+
+    // Changing the physical size of a panel keeps the saved position relative.
+    const rect larger_box{ default_box.x, default_box.y, 320, 155 };
+    right_edge = reloaded.place( panel::hotbar, larger_box, small );
+    CHECK( right_edge.y == small.y + small.h - larger_box.h );
+    std::stringstream defaults;
+    layout{}.write( defaults );
+    REQUIRE( reloaded.read( defaults ) );
+    CHECK_FALSE( reloaded.custom( panel::target ) );
+    CHECK_FALSE( reloaded.custom( panel::chat ) );
+    CHECK_FALSE( reloaded.custom( panel::hotbar ) );
+    CHECK( reloaded.place( panel::target, default_box, large ).x == default_box.x );
+}
+
+TEST_CASE( "modern_hud_live_preview_draws_all_panels_on_white", "[.][modern_hud_preview]" )
+{
+    using namespace fp3d_hud_layout;
+    catacurses::init_interface();
+    on_out_of_scope close_sdl( [] { catacurses::endwin(); } );
+    const auto &renderer = get_sdl_renderer();
+    REQUIRE( renderer );
+    layout draft;
+    const auto initial = render_preview( draft );
+    REQUIRE( initial.texture );
+    REQUIRE( initial.widgets.size() == panel_count );
+    static_assert( panel_count == 16 ); // Teammate tracking stays world-relative.
+    const auto find_widget = []( const preview &view, panel id ) -> const fp3d_hud_layout::widget * {
+        const auto found = std::find_if( view.widgets.begin(), view.widgets.end(),
+        [id]( const auto &entry ) { return entry.id == id; } );
+        return found == view.widgets.end() ? nullptr : &*found;
+    };
+    for( const auto &baseline : initial.widgets ) {
+        layout scaled;
+        const rect box = baseline.bounds;
+        const auto *right_clicked = widget_at( initial, box.x + box.w / 2, box.y + box.h / 2 );
+        // Use an isolated panel when checking that right-click resolves the topmost panel.
+        if( baseline.id == panel::target ) {
+            REQUIRE( right_clicked );
+            REQUIRE( right_clicked->id == panel::target );
+            scaled.set_scale( right_clicked->id, 50 );
+        } else {
+            scaled.set_scale( baseline.id, 50 );
+        }
+        const auto changed = render_preview( scaled );
+        const auto *resized = find_widget( changed, baseline.id );
+        REQUIRE( resized );
+        CAPTURE( fp3d_hud_layout::label( baseline.id ) );
+        CHECK( resized->bounds.w < box.w );
+        CHECK( resized->bounds.h < box.h );
+        if( baseline.id != panel::minimap ) {
+            CHECK( find_widget( changed, panel::minimap )->bounds.w ==
+                   find_widget( initial, panel::minimap )->bounds.w );
+        }
+    }
+    for( int i = 0; i < panel_count; ++i ) {
+        const auto id = static_cast<panel>( i );
+        CAPTURE( fp3d_hud_layout::label( id ) );
+        REQUIRE( std::count_if( initial.widgets.begin(), initial.widgets.end(),
+        [id]( const auto &entry ) { return entry.id == id && entry.bounds.w > 0 && entry.bounds.h > 0; } ) == 1 );
+    }
+    const auto old = std::find_if( initial.widgets.begin(), initial.widgets.end(),
+    []( const auto &entry ) { return entry.id == panel::target; } );
+    REQUIRE( old != initial.widgets.end() );
+    draft.set_scale( panel::target, 50 );
+    const auto resized_preview = render_preview( draft );
+    const auto *resized_target = find_widget( resized_preview, panel::target );
+    REQUIRE( resized_target );
+    draft.move( panel::target, resized_target->bounds, initial.area, 1160, 350 );
+    const auto updated = render_preview( draft );
+    const auto moved = std::find_if( updated.widgets.begin(), updated.widgets.end(),
+    []( const auto &entry ) { return entry.id == panel::target; } );
+    REQUIRE( moved != updated.widgets.end() );
+    CHECK( moved->bounds.x == 1160 );
+    CHECK( moved->bounds.y == 350 );
+    CHECK( old->bounds.x != moved->bounds.x );
+    REQUIRE( SDL_SetRenderTarget( renderer.get(), updated.texture ) );
+    const SDL_Surface_Ptr surface( SDL_RenderReadPixels( renderer.get(), nullptr ) );
+    REQUIRE( SDL_SetRenderTarget( renderer.get(), nullptr ) );
+    REQUIRE( surface );
+    Uint8 red, green, blue, alpha;
+    REQUIRE( SDL_ReadSurfacePixel( surface.get(), 0, 0, &red, &green, &blue, &alpha ) );
+    CHECK( red == 255 );
+    CHECK( green == 255 );
+    CHECK( blue == 255 );
+    if( const char *path = std::getenv( "CDDA_FP3D_QA_HUD_PREVIEW_BMP" ) ) {
+        CHECK( SDL_SaveBMP( surface.get(), path ) );
+        const auto sandbox = std::filesystem::path( path ).parent_path();
+        const auto profile = sandbox / "layout-profile";
+        const auto empty_profile = sandbox / "empty-profile";
+        std::filesystem::create_directories( profile );
+        std::filesystem::create_directories( empty_profile );
+        const auto original = PATH_INFO::config_dir();
+        on_out_of_scope restore_path( [&] { PATH_INFO::set_config_dir( original ); } );
+        PATH_INFO::set_config_dir( profile.generic_string() + "/" );
+        REQUIRE( fp3d_hud_layout::save( draft ) );
+        PATH_INFO::set_config_dir( empty_profile.generic_string() + "/" );
+        CHECK_FALSE( saved().custom( panel::target ) );
+        PATH_INFO::set_config_dir( profile.generic_string() + "/" );
+        REQUIRE( saved().custom( panel::target ) );
+        CHECK( saved().place( panel::target, moved->bounds, initial.area ).x == moved->bounds.x );
+        CHECK( saved().scale( panel::target ) == 50 );
+        auto cancelled = saved();
+        cancelled.set_scale( panel::target, 175 );
+        CHECK( saved().scale( panel::target ) == 50 );
+        REQUIRE( fp3d_hud_layout::save( {} ) );
+        PATH_INFO::set_config_dir( empty_profile.generic_string() + "/" );
+        CHECK_FALSE( saved().custom( panel::target ) );
+        PATH_INFO::set_config_dir( profile.generic_string() + "/" );
+        CHECK_FALSE( saved().custom( panel::target ) );
+    }
+}
+
+TEST_CASE( "placement_picker_receives_buttons_without_an_imgui_window",
+           "[.][placement_picker_input]" )
+{
+    const int mode = GENERATE( 0, 1, 2, 3, 4 );
+    const int session = GENERATE( 0, 1, 2 );
+    CAPTURE( mode, session );
+    REQUIRE( fp3d_compositor::requested() );
+    REQUIRE( SDL_InitSubSystem( SDL_INIT_VIDEO ) );
+    on_out_of_scope quit_video( [] { SDL_QuitSubSystem( SDL_INIT_VIDEO ); } );
+    const bool three_d = mode >= 2;
+    if( three_d ) {
+        SDL_SetHintWithPriority( SDL_HINT_GPU_DRIVER, "direct3d12", SDL_HINT_OVERRIDE );
+    }
+    SDL_Window_Ptr window( SDL_CreateWindow( "Placement input", 320, 240, SDL_WINDOW_HIDDEN ) );
+    REQUIRE( window );
+    SDL_Renderer_Ptr renderer( SDL_CreateRenderer( window.get(), three_d ? "gpu" : "software" ) );
+    REQUIRE( renderer );
+    GeometryRenderer_Ptr geometry = std::make_unique<DefaultGeometryRenderer>();
+    auto client = std::make_unique<cataimgui::client>( renderer, window, geometry );
+    on_out_of_scope cleanup( [&] {
+        fp3d_compositor::set_placement_picker( false );
+        fp3d_compositor::set_peer_session( false, false );
+        fp3d_compositor::release();
+        ImGui_ImplSDLRenderer3_Shutdown();
+        client.reset();
+        ImGui::DestroyContext();
+    } );
+    auto &io = ImGui::GetIO();
+    io.DisplaySize = ImVec2( 320, 240 );
+    REQUIRE( io.Fonts->AddFontDefault() );
+    fp3d_compositor::attach( renderer.get(), window.get() );
+    fp3d_compositor::set_input_context( "DEFAULTMODE" );
+    fp3d_compositor::apply_modes( three_d, mode != 0 );
+    REQUIRE( fp3d_compositor::view_3d() == three_d );
+    if( three_d ) {
+        fp3d_compositor::set_camera_mode( mode == 2 ? fp3d_camera::view_mode::first_person :
+                                        mode == 3 ? fp3d_camera::view_mode::third_person :
+                                        fp3d_camera::view_mode::overhead );
+    }
+    if( session == 2 ) {
+        fp3d_compositor::set_peer_session( true, true );
+    }
+    fp3d_compositor::set_input_context( session == 0 ? "FP3D_PANEL" : "REALTIME_PANEL" );
+    const auto begin_frame = [] {
+        ImGui_ImplSDLRenderer3_NewFrame();
+        ImGui::NewFrame();
+    };
+    begin_frame();
+    ImGui::GetForegroundDrawList()->AddRect( ImVec2( 50, 50 ), ImVec2( 80, 80 ), IM_COL32_WHITE );
+    ImGui::EndFrame();
+    REQUIRE_FALSE( client->any_window_shown() );
+    const SDL_WindowID id = SDL_GetWindowID( window.get() );
+    SDL_Event event{};
+    event.type = SDL_EVENT_MOUSE_BUTTON_DOWN;
+    event.button.button = SDL_BUTTON_LEFT;
+    event.button.windowID = id;
+    CHECK_FALSE( fp3d_compositor::placement_input_owns( event, id ) );
+
+    fp3d_compositor::set_placement_picker( true );
+    CHECK( fp3d_compositor::placement_input_owns( event, id ) );
+    CHECK_FALSE( fp3d_compositor::placement_input_owns( event, id + 1 ) );
+    for( const Uint8 button : { SDL_BUTTON_LEFT, SDL_BUTTON_RIGHT } ) {
+        const int imgui_button = button == SDL_BUTTON_LEFT ? ImGuiMouseButton_Left :
+                                 ImGuiMouseButton_Right;
+        SDL_Event motion{};
+        motion.type = SDL_EVENT_MOUSE_MOTION;
+        motion.motion.windowID = id;
+        motion.motion.x = motion.motion.y = 65;
+        REQUIRE( fp3d_compositor::placement_input_owns( motion, id ) );
+        client->process_input( &motion );
+        event.type = SDL_EVENT_MOUSE_BUTTON_DOWN;
+        event.button.button = button;
+        REQUIRE( fp3d_compositor::placement_input_owns( event, id ) );
+        client->process_input( &event );
+        begin_frame();
+        CHECK( ImGui::IsMouseClicked( imgui_button ) );
+        CHECK( ImGui::GetMousePos().x == 65 );
+        CHECK( ImGui::GetMousePos().y == 65 );
+        ImGui::EndFrame();
+        event.type = SDL_EVENT_MOUSE_BUTTON_UP;
+        REQUIRE( fp3d_compositor::placement_input_owns( event, id ) );
+        client->process_input( &event );
+        begin_frame();
+        CHECK( ImGui::IsMouseReleased( imgui_button ) );
+        ImGui::EndFrame();
+    }
+    SDL_Event escape{};
+    escape.type = SDL_EVENT_KEY_DOWN;
+    escape.key.key = SDLK_ESCAPE;
+    escape.key.scancode = SDL_SCANCODE_ESCAPE;
+    escape.key.windowID = id;
+    REQUIRE( fp3d_compositor::placement_input_owns( escape, id ) );
+    client->process_input( &escape );
+    begin_frame();
+    CHECK( ImGui::IsKeyPressed( ImGuiKey_Escape, false ) );
+    ImGui::EndFrame();
+    fp3d_compositor::set_placement_picker( false );
+    CHECK_FALSE( fp3d_compositor::placement_input_owns( event, id ) );
+    CHECK_FALSE( fp3d_compositor::placement_input_owns( escape, id ) );
 }
 
 TEST_CASE( "modern_2d_mouse_redraws_do_not_stain_the_retained_world", "[.][menu_hover_redraw]" )

@@ -609,9 +609,18 @@ void MonsterGroupManager::check_group_definitions()
     }
 }
 
-const mtype_id &MonsterGroupManager::GetRandomMonsterFromGroup( const mongroup_id &group )
+static const mtype_id &draw_group_monster( const mongroup_id &group, size_t remaining )
 {
-    int spawn_chance = rng( 1, group->event_adjusted_freq_total() );
+    // A chain cannot visit more distinct groups than the registry contains.
+    // Reject broken subgroups and empty seasonal tables before rolling.
+    if( !remaining || !MonsterGroupManager::isValidMonsterGroup( group ) ) {
+        return mtype_id::NULL_ID();
+    }
+    const int total = group->event_adjusted_freq_total();
+    if( total <= 0 ) {
+        return group->defaultMonster;
+    }
+    int spawn_chance = rng( 1, total );
     std::string opt = get_option<std::string>( "EVENT_SPAWNS" );
     const bool can_spawn_events = opt == "monsters" || opt == "both";
     for( const MonsterGroupEntry &monster_type : group->monsters ) {
@@ -621,7 +630,7 @@ const mtype_id &MonsterGroupManager::GetRandomMonsterFromGroup( const mongroup_i
         }
         if( monster_type.frequency >= spawn_chance ) {
             if( monster_type.is_group() ) {
-                return GetRandomMonsterFromGroup( monster_type.group );
+                return draw_group_monster( monster_type.group, remaining - 1 );
             }
             return monster_type.mtype;
         } else {
@@ -630,4 +639,9 @@ const mtype_id &MonsterGroupManager::GetRandomMonsterFromGroup( const mongroup_i
     }
 
     return group->defaultMonster;
+}
+
+const mtype_id &MonsterGroupManager::GetRandomMonsterFromGroup( const mongroup_id &group )
+{
+    return draw_group_monster( group, monsterGroupMap.size() );
 }

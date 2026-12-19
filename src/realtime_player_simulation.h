@@ -97,7 +97,8 @@ class native_player_simulation : public simulation
         using tile_work = std::function<bool( avatar &, map &, const tripoint_bub_ms & )>;
         bool guest_approach_tile( avatar &body, map &area, const tripoint_abs_ms &target,
                                   tile_work start = {}, std::uint64_t pickup_sequence = 0,
-                                  safe_reference<item> top = {}, tile_work check_vehicle = {} );
+                                  safe_reference<item> top = {}, tile_work check_vehicle = {},
+                                  bool corpse_menu = false );
         bool guest_board( avatar &body, map &area, const tripoint_abs_ms &target,
                           std::uint64_t car, std::uint64_t part );
         struct pickup_request {
@@ -154,7 +155,7 @@ class native_player_simulation : public simulation
                                       bool charge_native_moves = false );
         void cancel_local_interaction();
         // Settle native actions that need input between simulation steps.
-        void settle_interaction_moves( int moves_before );
+        void settle_interaction_moves( int moves_before, bool scale_work = true );
         bool start_cabin_travel( const cabin_destination &destination );
         void start_local_walk( const tripoint_abs_ms &target );
         void start_local_travel( const tripoint_abs_ms &target, int reach = 0 );
@@ -250,8 +251,8 @@ class native_player_simulation : public simulation
                               std::chrono::milliseconds work_elapsed,
                               std::chrono::milliseconds elapsed );
         void complete_instant_activity();
-        std::chrono::milliseconds update_melee( avatar &attacker, map &area, entity_id source,
-                const combat_intent &input );
+        std::optional<std::chrono::milliseconds> update_melee( avatar &attacker, map &area,
+                entity_id source, const combat_intent &input );
         void update_ranged( avatar &attacker, map &area, entity_id source, combat_state &state,
                             const combat_intent &input, const item_location &weapon,
                             std::chrono::milliseconds elapsed );
@@ -336,6 +337,8 @@ class native_player_simulation : public simulation
                 tile_work start = {};
                 // Optional read-only check for a specific parked vehicle part.
                 tile_work check_vehicle = {};
+                // Lower corpses can change while the visible top item stays put.
+                std::vector<safe_reference<item>> corpses = {};
             };
             std::optional<tile_trip> approach = std::nullopt;
             std::optional<tile_trip> pickup_arrival = std::nullopt;

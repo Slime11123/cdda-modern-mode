@@ -30,6 +30,7 @@
 #include "bodypart.h"
 #include "cached_options.h"
 #include "calendar.h"
+#include "realtime_work_display.h"
 #include "cata_assert.h"
 #include "cata_utility.h"
 #include "catacharset.h"
@@ -8876,8 +8877,9 @@ static bool heat_items( Character *p, item *it, bool liquid_items, bool solid_it
             if( helper_count > 0 ) {
                 required.time *= 1.0f - helper_count / 10.0f;
             }
-            const std::string time = colorize( to_string( game_menus::inv::work_duration(
-                                                   *p, ACT_HEATING, required.time ), true ), c_light_gray );
+            const std::string time = colorize( realtime::show_work_time() ?
+                                               realtime::work_time_text( required.time ) :
+                                               to_string( time_duration::from_moves( required.time ), true ), c_light_gray );
             auto to_string = []( int val ) -> std::string {
                 if( val == INT_MAX )
                 {
@@ -9175,8 +9177,10 @@ std::optional<int> iuse::wash_items( Character *p, bool soft_items, bool hard_it
         washing_requirements required = washing_requirements_for_volume( total_volume );
         static const activity_id wash( "ACT_WASH" );
         const int moves = required.time * ( 1.0f - preview_helpers / 10.0f );
-        const std::string time = colorize( to_string( game_menus::inv::work_duration( *p, wash, moves ),
-                                           true ), c_light_gray );
+        const auto speed = p->get_speed() * p->exertion_adjusted_move_multiplier( wash->exertion_level() );
+        const std::string time = colorize( realtime::show_work_time() ?
+                                           realtime::work_time_text( moves, speed, false ) :
+                                           to_string( time_duration::from_moves( moves ), true ), c_light_gray );
         auto to_string = []( int val ) -> std::string {
             if( val == INT_MAX )
             {

@@ -224,6 +224,7 @@ class gunmod_remove_activity_actor : public activity_actor
         }
 
         static bool gunmod_unload( Character &who, item &gunmod );
+        bool valid_realtime_target( const Character &who ) const;
         static void gunmod_remove( Character &who, item &gun, item &mod );
 
         void serialize( JsonOut &jsout ) const override;
@@ -1251,7 +1252,7 @@ class craft_activity_actor : public activity_actor
             return std::make_unique<craft_activity_actor>( *this );
         }
 
-        std::optional<int> estimated_realtime_seconds( const Character &crafter ) const;
+        std::optional<double> estimated_realtime_seconds( const Character &crafter ) const;
         std::string get_progress_message( const player_activity & ) const override;
 
         float exertion_level() const override;

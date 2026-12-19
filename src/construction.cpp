@@ -20,6 +20,7 @@
 #include "avatar.h"
 #include "build_reqs.h"
 #include "calendar.h"
+#include "realtime_work_display.h"
 #include "cata_scope_helpers.h"
 #include "cata_utility.h"
 #include "character.h"
@@ -3159,8 +3160,11 @@ int construction::adjusted_time() const
 
 std::string construction::get_time_string() const
 {
-    const time_duration turns = time_duration::from_moves( adjusted_time() );
-    return _( "Time to complete: " ) + colorize( to_string( turns ), color_data );
+    const int moves = adjusted_time();
+    const auto duration = realtime::show_work_time() ?
+                          realtime::work_time_text( moves, std::max( 1, get_player_character().get_speed() ) ) :
+                          to_string( time_duration::from_moves( moves ) );
+    return _( "Time to complete: " ) + colorize( duration, color_data );
 }
 
 std::vector<std::string> construction::get_folded_time_string( int width ) const

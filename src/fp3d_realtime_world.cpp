@@ -299,7 +299,10 @@ std::string execute_panel_operation( const fp3d_modern_ui::realtime_operation &o
                 return fp3d_ui::text( "Only accessible items that won't spill can be moved.",
                                        "只能移动有权取用且不会洒出的物品。" );
             }
-            if( actor.is_worn( *part.first ) || part.first == actor.get_wielded_item() ) {
+            const bool single_held_drop = items.strict_destination && items.items.size() == 1 &&
+                                          actor.can_drop( *part.first ).success();
+            if( actor.is_worn( *part.first ) ||
+                ( part.first == actor.get_wielded_item() && !single_held_drop ) ) {
                 return fp3d_ui::text( "Stow equipped items before moving them.",
                                        "请先将装备收进背包再移动。" );
             }
@@ -695,6 +698,10 @@ bool game::run_realtime_world( int day_minutes )
         // Both the main loop and live menus advance this scheduler.
         const bool sampling = fp3d_regression::sampling_realtime_frames();
         authority.set_step_sampler( sampling ? &fp3d_regression::stage_sample : nullptr );
+        if( elapsed >= scheduler.time_until_step() && admissions.initialized() &&
+            fp3d_multiplayer::session_phase() == fp3d_multiplayer::phase::hosting ) {
+            admissions.collect_motion();
+        }
         const auto update = scheduler.advance( session, elapsed, false );
         if( sampling ) {
             fp3d_regression::realtime_frame_finished( update, authority.active_monster_count(),
@@ -942,7 +949,7 @@ bool game::run_realtime_world( int day_minutes )
         }, [&] {
             return u.pos_abs() == origin && authority.can_start_interaction();
         } );
-        authority.settle_interaction_moves( before );
+        authority.settle_interaction_moves( before, false );
     };
     const auto open_dialogue = [&]( character_id id ) {
         npc *person = fp3d_journal::realtime_dialogue_target( u, m, id.get_value() );
@@ -2022,7 +2029,7 @@ bool game::run_realtime_world( int day_minutes )
             if( valid() ) {
                 const int before = u.get_moves();
                 run_live_menu( [&] { u.dismount(); }, valid );
-                authority.settle_interaction_moves( before );
+                authority.settle_interaction_moves( before, false );
             }
         }
         if( native_action ) {
@@ -2119,6 +2126,8 @@ bool game::run_realtime_world( int day_minutes )
                         }
                     }, still_reachable, !is_reload_menu( action ) );
                     if( previous_level != u.posz() || ( !was_mounted && u.is_mounted() ) ) {
+                        authority.settle_interaction_moves( before, false );
+                    } else if( u.get_moves() < before && !u.activity ) {
                         authority.settle_interaction_moves( before );
                     }
                 } else if( interaction->storage ) {

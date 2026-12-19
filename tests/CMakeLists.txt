@@ -5,7 +5,9 @@ if (BUILD_TESTING)
             ${CMAKE_SOURCE_DIR}/tests/*.cpp)
     file(GLOB FP3D_TEST_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/fp3d_*_test.cpp)
     if (ENABLE_FP3D)
-        set_source_files_properties(${FP3D_TEST_SOURCES} PROPERTIES COMPILE_DEFINITIONS ENABLE_FP3D)
+        # The tile helper also tests realtime sprite picking in an FP3D build.
+        set_source_files_properties(${FP3D_TEST_SOURCES} connect_rotate_test.cpp
+                                    PROPERTIES COMPILE_DEFINITIONS ENABLE_FP3D)
     else()
         list(REMOVE_ITEM CATACLYSM_DDA_TEST_SOURCES ${FP3D_TEST_SOURCES})
     endif()

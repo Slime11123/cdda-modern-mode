@@ -3757,8 +3757,7 @@ static bool needs_spell_payment( const spell &sp )
 
 static bool supported_peer_spell( const spell &sp )
 {
-    return !sp.has_flag( spell_flag::RANDOM_TARGET ) && sp.id()->additional_spells.empty() &&
-           sp.get_failure_eoc_ids().empty();
+    return sp.id()->additional_spells.empty() && sp.get_failure_eoc_ids().empty();
 }
 
 bool realtime::peer_support_spell( const spell &sp )
@@ -3767,29 +3766,45 @@ bool realtime::peer_support_spell( const spell &sp )
     return effect == "recover_energy" || effect == "morale" || effect == "remove_effect";
 }
 
-static bool deterministic_spell_area( const spell &sp )
+static bool supported_peer_area( const spell &sp )
 {
-    return supported_peer_spell( sp ) && !sp.has_flag( spell_flag::RANDOM_AOE ) &&
-           !sp.has_flag( spell_flag::SWAP_POS );
+    return supported_peer_spell( sp ) && !sp.has_flag( spell_flag::SWAP_POS );
 }
 
-bool realtime::peer_ground_spell( const spell &sp )
+static bool peer_ground_effect( const spell &sp )
 {
-    if( !sp.is_valid_target( spell_target::ground ) || !deterministic_spell_area( sp ) ) {
+    if( !sp.is_valid_target( spell_target::ground ) || !supported_peer_area( sp ) ) {
         return false;
     }
     const auto &effect = sp.id()->effect_name;
     return effect == "attack" || effect == "morale" || effect == "remove_effect" ||
            ( effect == "summon" && sp.shape() == spell_shape::blast &&
-             !sp.has_flag( spell_flag::SPAWN_GROUP ) && mtype_id( sp.effect_data() ).is_valid() );
+             ( sp.has_flag( spell_flag::SPAWN_GROUP ) ?
+               MonsterGroupManager::isValidMonsterGroup( mongroup_id( sp.effect_data() ) ) :
+               mtype_id( sp.effect_data() ).is_valid() ) );
+}
+
+static bool peer_target_effect( const spell &sp )
+{
+    return peer_ground_effect( sp ) ||
+           ( ( sp.is_valid_target( spell_target::hostile ) || sp.is_valid_target( spell_target::ally ) ) &&
+             ( realtime::peer_support_spell( sp ) || sp.id()->effect_name == "attack" ) &&
+             supported_peer_area( sp ) );
+}
+
+bool realtime::peer_ground_spell( const spell &sp )
+{
+    return !sp.has_flag( spell_flag::RANDOM_TARGET ) && peer_ground_effect( sp );
 }
 
 bool realtime::peer_aimed_spell( const spell &sp )
 {
-    return peer_ground_spell( sp ) ||
-           ( ( sp.is_valid_target( spell_target::hostile ) || sp.is_valid_target( spell_target::ally ) ) &&
-             ( peer_support_spell( sp ) || sp.id()->effect_name == "attack" ) &&
-             deterministic_spell_area( sp ) );
+    return !sp.has_flag( spell_flag::RANDOM_TARGET ) && peer_target_effect( sp );
+}
+
+bool realtime::peer_random_spell( const spell &sp )
+{
+    return sp.has_flag( spell_flag::RANDOM_TARGET ) && peer_target_effect( sp );
 }
 
 static std::string spell_ground_key( const map &here, const tripoint_bub_ms &tile )
@@ -3805,18 +3820,13 @@ static bool peer_spell_area_valid( Character &who, const spell &sp, const tripoi
         return true; // Native recovery affects the selected character only.
     }
     map &here = get_map();
-    const bool summon = sp.id()->effect_name == "summon";
-    const auto area = calculate_spell_effect_area( sp, tile, who );
+    auto area = calculate_spell_effect_area( sp, tile, who );
     if( area.empty() || !area.count( tile ) ) {
         return false;
     }
-    if( summon ) {
-        // Match the native placement check without spawning an entity before payment.
-        if( area.size() != 1 || here.veh_at( tile ) ) {
-            return false;
-        }
-        const monster candidate{ mtype_id( sp.effect_data() ) };
-        return candidate.will_move_to( tile ) && candidate.know_danger_at( tile );
+    if( sp.id()->effect_name == "summon" ) {
+        filter_peer_summon_sites( sp, tile, area );
+        return !area.empty();
     }
     for( const auto &p : area ) {
         if( !here.inbounds( p ) || p.z() != tile.z() ) {
@@ -3831,31 +3841,25 @@ static bool peer_spell_area_valid( Character &who, const spell &sp, const tripoi
     return true;
 }
 
-// The third field is assigned by the simulation, never read from a client activity.
-// A newcomer on the original tile must not inherit the cast.
-static bool aimed_target_valid( Character &who, const player_activity &job, const spell &sp )
+// Fixed casts keep their original binding. Random casts have no binding
+// and apply the same checks to the actual occupant at the end of the timer.
+static bool peer_target_valid( Character &who, const spell &sp, const tripoint_bub_ms &tile,
+                               const std::string *binding, bool check_area )
 {
-    if( job.coords.size() != 1 || job.coords.front().z() != who.posz() || who.is_blind() ||
-        ( realtime::guest_at( who.pos_abs() ) != &who &&
-          ( &get_avatar() != &who || !realtime::guest_at( job.coords.front() ) ) ) ||
-        !realtime::peer_aimed_spell( sp ) ) {
-        return false;
-    }
     auto &here = get_map();
-    const auto tile = here.get_bub( job.coords.front() );
     if( !here.inbounds( tile ) || !sp.is_target_in_range( who, tile ) ||
         !realtime::sees_tile( who, here, tile ) ) {
         return false;
     }
     const auto *other = get_creature_tracker().creature_at( tile );
-    const bool check_area = job.moves_left == job.moves_total || job.moves_left == 0;
     if( !other ) {
-        return realtime::peer_ground_spell( sp ) && !here.veh_at( tile ) &&
-               job.str_values[2] == spell_ground_key( here, tile ) &&
+        return peer_ground_effect( sp ) && !here.veh_at( tile ) &&
+               ( !binding || *binding == spell_ground_key( here, tile ) ) &&
                sp.is_valid_target( who, tile ) && ( !check_area || peer_spell_area_valid( who, sp, tile ) );
     }
-    if( other == &who || other->is_dead_state() || other->is_hallucination() ||
-        !other->realtime_entity_id() || job.str_values[2] != std::to_string( other->realtime_entity_id() ) ||
+    if( sp.id()->effect_name == "summon" || other == &who || other->is_dead_state() ||
+        other->is_hallucination() ||
+        !other->realtime_entity_id() || ( binding && *binding != std::to_string( other->realtime_entity_id() ) ) ||
         !who.sees( here, *other ) || !sp.is_valid_target( who, tile ) ) {
         return false;
     }
@@ -3868,6 +3872,43 @@ static bool aimed_target_valid( Character &who, const player_activity &job, cons
         return false;
     }
     return !check_area || peer_spell_area_valid( who, sp, tile );
+}
+
+// The third field is assigned by the simulation, never read from a client activity.
+// A newcomer on the original tile must not inherit the cast.
+static bool aimed_target_valid( Character &who, const player_activity &job, const spell &sp )
+{
+    if( job.coords.size() != 1 || job.coords.front().z() != who.posz() || who.is_blind() ||
+        ( realtime::guest_at( who.pos_abs() ) != &who &&
+          ( &get_avatar() != &who || !realtime::guest_at( job.coords.front() ) ) ) ||
+        !realtime::peer_aimed_spell( sp ) ) {
+        return false;
+    }
+    // A random footprint only exists at commitment. Polling an activity or
+    // refreshing its payment offer must never roll another radius.
+    const bool check_area = !sp.has_flag( spell_flag::RANDOM_AOE ) &&
+                            ( job.moves_left == job.moves_total || job.moves_left == 0 );
+    return peer_target_valid( who, sp, get_map().get_bub( job.coords.front() ), &job.str_values[2],
+                              check_area );
+}
+
+static std::optional<tripoint_bub_ms> peer_random_target( Character &who, const spell &sp )
+{
+    if( !who.is_blind() ) {
+        const auto area = random_spell_targets( sp, who, who.pos_bub() );
+        // A random permutation gives each eligible target an equal chance
+        // without computing the footprint for every tile in an open field.
+        std::vector<tripoint_bub_ms> candidates( area.begin(), area.end() );
+        std::shuffle( candidates.begin(), candidates.end(), rng_get_engine() );
+        for( const auto &tile : candidates ) {
+            if( tile.z() == who.posz() && peer_target_valid( who, sp, tile, nullptr, true ) ) {
+                return tile;
+            }
+        }
+    }
+    who.add_msg_if_player( game_message_params{ m_bad, gmf_bypass_cooldown },
+                           _( "You can't find a suitable target." ) );
+    return std::nullopt;
 }
 
 bool realtime::valid_spell_cast( Character &who, const player_activity &job )
@@ -3939,22 +3980,27 @@ bool realtime::start_spell_cast( Character &who, player_activity job )
 
 bool realtime::peer_self_spell( const spell &sp )
 {
-    return sp.is_valid_target( spell_target::self ) && supported_peer_spell( sp ) &&
+    return !sp.has_flag( spell_flag::RANDOM_TARGET ) &&
+           sp.is_valid_target( spell_target::self ) && supported_peer_spell( sp ) &&
            ( peer_support_spell( sp ) || sp.id()->effect_name == "pain_split" );
 }
 
 bool realtime::valid_peer_cast( Character &who, const player_activity &job )
 {
     if( !valid_spell_cast( who, job ) || !job.targets.empty() || job.values.front() != -1 ||
-        job.coords.size() != 1 || who.in_vehicle ||
-        who.is_mounted() || who.is_underwater() || who.is_hauling() ) {
+        who.in_vehicle || who.is_mounted() || who.is_underwater() || who.is_hauling() ) {
         return false;
     }
     const spell &sp = who.magic->get_spell( spell_id( job.name ) );
-    return sp.can_cast( who ) && who.magic->has_enough_energy( who, sp ) &&
-           ( job.str_values.size() == 3 ||
-             ( job.coords.front() == who.pos_abs() && peer_self_spell( sp ) &&
-               sp.is_valid_target( who, who.pos_bub() ) ) );
+    if( !sp.can_cast( who ) || !who.magic->has_enough_energy( who, sp ) ) {
+        return false;
+    }
+    if( job.coords.empty() ) {
+        return !who.is_blind() && guest_at( who.pos_abs() ) == &who && peer_random_spell( sp );
+    }
+    return job.str_values.size() == 3 ||
+           ( job.coords.front() == who.pos_abs() && peer_self_spell( sp ) &&
+             sp.is_valid_target( who, who.pos_bub() ) );
 }
 
 bool realtime::spell_cast_ready( const player_activity &job )
@@ -3964,33 +4010,213 @@ bool realtime::spell_cast_ready( const player_activity &job )
 
 namespace
 {
+// A cable is bound to an installed socket, not to whatever vehicle occupies
+// that tile when the player eventually replies. Keep all identifiers local.
+bool inspect_spell_circuit( const Character &who, const item &tool, realtime::spell_circuit &grid )
+{
+    if( !veh_utils::valid_power_link( who, tool ) ) {
+        return false;
+    }
+    const auto &end = tool.link();
+    grid.socket = { end.realtime_chassis, end.realtime_socket };
+    // A relay without a battery still controls access to the power source.
+    // Validate both ends so a severed cable cannot create a one-way network
+    // in which two tools would see different subsets of the same batteries.
+    using part_id = realtime::spell_circuit::part;
+    using span = std::pair<tripoint_abs_ms, tripoint_abs_ms>;
+    struct cable_end {
+        part_id part;
+        tripoint_abs_ms origin;
+        tripoint_abs_ms destination;
+    };
+    std::map<span, cable_end> ends;
+    std::map<vpart_reference, float> batteries;
+    for( const auto &[car, loss] : end.t_veh->search_connected_vehicles( get_map() ) ) {
+        if( !car->realtime_entity_id || car->is_locked || !car->is_owned_by( who, true ) ||
+            !realtime::vehicle_stationary_for_work( *car ) || !std::isfinite( loss ) || loss < 0 ) {
+            return false;
+        }
+        std::vector<int> parts;
+        for( const int index : car->loose_parts ) {
+            if( car->part( index ).info().has_flag( VPFLAG_POWER_TRANSFER ) ) {
+                parts.push_back( index );
+            }
+        }
+        const auto cable_count = parts.size();
+        for( const int index : car->batteries ) {
+            if( !car->part( index ).is_fake ) {
+                parts.push_back( index );
+            }
+        }
+        if( !realtime::ensure_part_identities( *car, parts ) ) {
+            return false;
+        }
+        for( size_t i = 0; i < parts.size(); ++i ) {
+            const auto &part = car->part( parts[i] );
+            if( !part.is_available() ) {
+                return false;
+            }
+            const part_id key{ car->realtime_entity_id, part.realtime_part_id };
+            if( i < cable_count ) {
+                const span cable{ car->pos_abs() + car->coord_translate( part.mount ), part.target.first };
+                const cable_end terminal{ key, car->pos_abs(), part.target.second };
+                if( !ends.emplace( cable, terminal ).second ) {
+                    return false;
+                }
+                continue;
+            }
+            if( part.ammo_capacity( ammo_battery ) <= 0 || !grid.batteries.emplace( key, loss ).second ) {
+                return false;
+            }
+            batteries.emplace( vpart_reference( *car, parts[i] ), loss );
+            grid.charge += part.ammo_remaining();
+        }
+    }
+    for( const auto &[cable, terminal] : ends ) {
+        const auto peer = ends.find( { cable.second, cable.first } );
+        if( peer == ends.end() || peer->second.origin != terminal.destination ||
+            peer->second.part.first == terminal.part.first ||
+            !grid.cables.emplace( terminal.part, peer->second.part ).second ) {
+            return false;
+        }
+    }
+    if( grid.charge <= 0 ) {
+        return false;
+    }
+    grid.loss = veh_utils::weighted_power_loss( batteries );
+    return std::isfinite( grid.loss ) && grid.loss >= 0 && grid.loss < 1;
+}
+
+// Reserve before consuming anything. A spell can require multiple tools that
+// share one battery, or draw its own cost from the same bionic power supply.
+struct spell_power_budget {
+    units::energy bionic;
+    units::energy batteries;
+    std::unordered_set<const item *> counted;
+    std::unordered_map<item *, int> remaining;
+    std::map<realtime::spell_circuit::part, std::int64_t> reserved;
+    std::vector<std::pair<item_location, int>> draws;
+
+    explicit spell_power_budget( const Character &who ) :
+        bionic( who.get_power_level() ), batteries( 0_kJ ) {}
+
+    bool reserve( const realtime::spell_option &row, int need ) {
+        // Match item::ammo_consume: cable first, then internal charges,
+        // followed by adapters. Do not count shared power once per tool.
+        item_location ups_tool;
+        item_location bionic_tool;
+        for( size_t i = 0; i < row.sources.size(); ++i ) {
+            item_location loc = row.sources[i];
+            if( !loc ) {
+                return false;
+            }
+            if( row.ups && loc->has_flag( flag_IS_UPS ) && counted.insert( loc.get_item() ).second ) {
+                batteries += units::from_kilojoule( static_cast<std::int64_t>( loc->ammo_remaining() ) );
+            }
+            if( loc->typeId().str() != row.id ) {
+                continue;
+            }
+            if( loc->has_flag( flag_USES_NEARBY_AMMO ) ) {
+                return false; // This tool uses nearby materials before external power.
+            }
+            if( const auto it = row.circuits.find( i ); it != row.circuits.end() ) {
+                const auto &grid = it->second;
+                // All sockets on the same grid see the same batteries. Budget
+                // for the largest possible native rounding loss per discharge.
+                std::int64_t used = 0;
+                for( const auto &cell : grid.batteries ) {
+                    used = std::max( used, reserved[cell.first] );
+                }
+                const auto capacity = std::max<std::int64_t>( 0, grid.charge - used );
+                const int take = static_cast<int>( std::min<double>( need, capacity / ( 1 + grid.loss ) ) );
+                if( take > 0 ) {
+                    const auto debit = take + static_cast<std::int64_t>( std::ceil( take * grid.loss ) );
+                    for( const auto &cell : grid.batteries ) {
+                        reserved[cell.first] = used + debit;
+                    }
+                    draws.emplace_back( loc, take );
+                    need -= take;
+                }
+                if( !need ) {
+                    return true;
+                }
+            }
+            if( loc->has_flag( flag_USE_UPS ) ) {
+                ups_tool = loc;
+            }
+            if( loc->has_flag( flag_USES_BIONIC_POWER ) ) {
+                bionic_tool = loc;
+            }
+            int &left = remaining.try_emplace( loc.get_item(), loc->ammo_remaining() ).first->second;
+            const int take = std::min( left, need );
+            if( take > 0 ) {
+                draws.emplace_back( loc, take );
+                left -= take;
+                need -= take;
+            }
+            if( !need ) {
+                return true;
+            }
+        }
+        // An UPS adapter and a bionic adapter can be on different copies of
+        // the same tool. Charge each through the matching original device.
+        if( ups_tool ) {
+            // Match Character::consume_ups, which draws bionic energy first.
+            const auto available = batteries + ( row.ups_from_bionics ? bionic : 0_kJ );
+            const int take = std::min( need, static_cast<int>( units::to_kilojoule( available ) ) );
+            if( take > 0 ) {
+                auto cost = units::from_kilojoule( static_cast<std::int64_t>( take ) );
+                if( row.ups_from_bionics ) {
+                    const auto draw = std::min( cost, bionic );
+                    cost -= draw;
+                    bionic -= draw;
+                }
+                batteries -= cost;
+                draws.emplace_back( ups_tool, take );
+                need -= take;
+            }
+        }
+        if( need > 0 ) {
+            const auto cost = units::from_kilojoule( static_cast<std::int64_t>( need ) );
+            if( !bionic_tool || cost > bionic ) {
+                return false;
+            }
+            bionic -= cost;
+            draws.emplace_back( bionic_tool, need );
+        }
+        return true;
+    }
+};
+
 struct peer_payment {
     std::optional<bodypart_id> part;
     int cost = 0;
     int failure_cost = 0;
     std::vector<size_t> items;
     std::vector<size_t> tools;
+    std::set<size_t> powered;
+    std::vector<std::pair<item_location, int>> draws;
 };
 } // namespace
 
 static void resolve_spell_cast( player_activity *act, Character *you, const peer_payment *paid );
 
-static void finish_live_cast( Character &who, const peer_payment *paid )
+static bool finish_live_cast( Character &who, const peer_payment *paid )
 {
     using namespace realtime;
     if( !spell_cast_ready( who.activity ) || !get_creature_tracker().continuous_projection() ) {
-        return;
+        return false;
     }
     if( !valid_spell_cast( who, who.activity ) || modal_input_interrupted() ) {
         who.cancel_activity();
-        return;
+        return false;
     }
     // Even while the host has a live menu open, a remote cast must wait
     // for the owning peer to reply. A reply is never saved on the activity.
     if( !paid && guest_at( who.pos_abs() ) == &who &&
         ( who.activity.values.front() != -1 ||
           needs_spell_payment( who.magic->get_spell( spell_id( who.activity.name ) ) ) ) ) {
-        return;
+        return false;
     }
     if( !paid && !live_menu_active() ) {
         // A headless caller may resolve an automatic or preselected target.
@@ -4005,7 +4231,7 @@ static void finish_live_cast( Character &who, const peer_payment *paid )
             ( pending.values[2] && preview.energy_source() == magic_energy_type::hp ) ||
             ( pending.coords.empty() && preview.range( who ) > 0 &&
               !preview.is_valid_target( spell_target::none ) && !preview.has_flag( spell_flag::RANDOM_TARGET ) ) ) {
-            return;
+            return false;
         }
     }
     // Claim exactly once, before a nested input loop can advance another tick.
@@ -4021,9 +4247,10 @@ static void finish_live_cast( Character &who, const peer_payment *paid )
     // is a completed attempt, while backing out of a picker is a cancellation.
     if( job.is_null() ) {
         get_event_bus().send<event_type::character_finished_activity>( who.getID(), ACT_SPELLCASTING, false );
-    } else {
-        job.canceled( who );
+        return true;
     }
+    job.canceled( who );
+    return false;
 }
 
 void realtime::finish_spell_cast( Character &who )
@@ -4156,8 +4383,11 @@ struct cast_payment {
                 return false;
             }
         }
-        for( const auto &group : chosen_tools ) {
-            tools.push_back( choose_tool( group.front() ) );
+        for( size_t i = 0; i < chosen_tools.size(); ++i ) {
+            if( paid && paid->powered.count( i ) ) {
+                continue; // Already bound to specific tools by the server.
+            }
+            tools.push_back( choose_tool( chosen_tools[i].front() ) );
             if( tools.back().use_from == usage_from::cancel ) {
                 return false;
             }
@@ -4231,14 +4461,24 @@ std::shared_ptr<const realtime::spell_offer> realtime::offer_spell_payment( Char
                             continue;
                         }
                         if( !realtime_transfer_reachable( loc, who, 0 ) ||
-                            ( tool && ( loc->is_broken() || loc->has_link_data() ||
-                                        loc->has_flag( flag_USE_UPS ) || loc->has_flag( flag_USES_BIONIC_POWER ) ) ) ) {
+                            ( tool && loc->is_broken() ) ) {
+                            row.sources.clear();
+                            break;
+                        }
+                        if( tool && loc->has_link_data() && entry.count > 0 &&
+                            ( !loc.held_by( who ) ||
+                              !inspect_spell_circuit( who, *loc, row.circuits[row.sources.size()] ) ) ) {
                             row.sources.clear();
                             break;
                         }
                         row.sources.push_back( loc );
                         if( tool && entry.count > 0 ) {
                             available += loc->ammo_remaining( &who );
+                            row.ups |= loc->has_flag( flag_USE_UPS );
+                            row.bionic |= loc->has_flag( flag_USES_BIONIC_POWER );
+                            for( item *mod : loc->toolmods() ) {
+                                row.sources.emplace_back( loc, mod );
+                            }
                             if( item *battery = loc->magazine_current() ) {
                                 row.sources.emplace_back( loc, battery );
                             }
@@ -4249,9 +4489,40 @@ std::shared_ptr<const realtime::spell_offer> realtime::offer_spell_payment( Char
                     const auto amount = static_cast<std::int64_t>( entry.count );
                     const auto required = tool ? ( amount > 0 ? amount *
                                                   item::find_type( entry.type )->charge_factor() : 1 ) : std::abs( amount );
-                    if( !row.sources.empty() && available >= required ) {
-                        alternatives.options.push_back( std::move( row ) );
+                    if( row.powered() ) {
+                        if( use != usage_from::player || row.sources.empty() ||
+                            required <= 0 || required > std::numeric_limits<int>::max() ) {
+                            continue;
+                        }
+                        if( row.ups ) {
+                            row.ups_from_bionics = who.has_active_bionic( bionic_id( "bio_ups" ) );
+                            for( item_location supply : locations ) {
+                                if( !supply || !supply.held_by( who ) || !supply->has_flag( flag_IS_UPS ) ) {
+                                    continue;
+                                }
+                                if( !realtime_transfer_reachable( supply, who, 0 ) || supply->is_broken() ||
+                                    supply->has_link_data() ) {
+                                    row.sources.clear();
+                                    break;
+                                }
+                                row.ups_from_bionics |= supply->has_flag( flag_USES_BIONIC_POWER );
+                                row.sources.push_back( supply );
+                                if( item *battery = supply->magazine_current() ) {
+                                    row.sources.emplace_back( supply, battery );
+                                }
+                                for( item *mod : supply->toolmods() ) {
+                                    row.sources.emplace_back( supply, mod );
+                                }
+                            }
+                        }
+                        spell_power_budget power( who );
+                        if( !power.reserve( row, static_cast<int>( required ) ) ) {
+                            continue;
+                        }
+                    } else if( row.sources.empty() || available < required ) {
+                        continue;
                     }
+                    alternatives.options.push_back( std::move( row ) );
                 }
                 offer->groups.push_back( std::move( alternatives ) );
             }
@@ -4273,8 +4544,11 @@ std::shared_ptr<const realtime::spell_offer> realtime::offer_spell_payment( Char
 }
 
 bool realtime::answer_spell_payment( Character &who, const spell_offer &offer,
-                                     const std::vector<int> &answers )
+                                     const std::vector<int> &answers, spell_refusal *reason )
 {
+    if( reason ) {
+        *reason = spell_refusal::none;
+    }
     if( !offer.assignment || offer.assignment != who.activity.realtime_work_id ||
         offer.owner != who.realtime_entity_id() || offer.name != who.activity.name ||
         !spell_cast_ready( who.activity ) || guest_at( who.pos_abs() ) != &who ) {
@@ -4287,28 +4561,41 @@ bool realtime::answer_spell_payment( Character &who, const spell_offer &offer,
     if( answers.size() != offer.groups.size() ) {
         return false;
     }
+    // Invalid indices must not cancel the job or generate a notice, even
+    // if a different selection has become unavailable in the meantime.
+    for( size_t i = 0; i < answers.size(); ++i ) {
+        if( answers[i] < 1 || static_cast<size_t>( answers[i] ) > offer.groups[i].options.size() ) {
+            return false;
+        }
+    }
+    const auto reject = [&]( spell_refusal why ) {
+        if( reason ) {
+            *reason = why;
+        }
+        who.cancel_activity();
+        return false;
+    };
     const scoped_crafter crafter( who );
     who.invalidate_crafting_inventory();
     const auto now = offer_spell_payment( who );
     if( !now || now->groups.size() != answers.size() ) {
-        who.cancel_activity();
-        return false;
+        return reject( spell_refusal::changed );
     }
     peer_payment paid;
+    spell_power_budget power( who );
     for( size_t i = 0; i < answers.size(); ++i ) {
         const auto &group = offer.groups[i];
-        if( answers[i] < 1 || static_cast<size_t>( answers[i] ) > group.options.size() ) {
-            return false;
-        }
         const auto &row = group.options[answers[i] - 1];
         const auto &current = now->groups[i];
-        if( current.kind != group.kind ||
-            std::none_of( current.options.begin(), current.options.end(), [&]( const spell_option &fresh ) {
+        const auto match = std::find_if( current.options.begin(), current.options.end(),
+        [&]( const spell_option &fresh ) {
             return fresh.id == row.id && fresh.count == row.count && fresh.detail == row.detail &&
-                   fresh.alternative == row.alternative && fresh.sources == row.sources;
-        } ) ) {
-            who.cancel_activity();
-            return false;
+                   fresh.alternative == row.alternative && fresh.sources == row.sources &&
+                   fresh.ups == row.ups && fresh.bionic == row.bionic &&
+                   fresh.ups_from_bionics == row.ups_from_bionics && fresh.circuits == row.circuits;
+        } );
+        if( current.kind != group.kind || match == current.options.end() ) {
+            return reject( spell_refusal::changed );
         }
         if( group.kind == "hp" ) {
             paid.part = bodypart_str_id( row.id ).id();
@@ -4317,11 +4604,31 @@ bool realtime::answer_spell_payment( Character &who, const spell_offer &offer,
         } else if( group.kind == "item" ) {
             paid.items.push_back( row.alternative );
         } else {
+            if( row.powered() ) {
+                const int need = row.count * item::find_type( itype_id( row.id ) )->charge_factor();
+                if( !power.reserve( *match, need ) ) {
+                    return reject( spell_refusal::tools );
+                }
+                paid.powered.insert( paid.tools.size() );
+            }
             paid.tools.push_back( row.alternative );
         }
     }
-    finish_live_cast( who, &paid );
-    return !spell_cast_ready( who.activity );
+    if( !power.draws.empty() ) {
+        const auto &casting = who.magic->get_spell( spell_id( offer.name ) );
+        if( casting.energy_source() == magic_energy_type::bionic &&
+            units::to_kilojoule( power.bionic ) < casting.energy_cost( who ) ) {
+            return reject( spell_refusal::bionic );
+        }
+        paid.draws = std::move( power.draws );
+    }
+    if( !finish_live_cast( who, &paid ) ) {
+        if( reason ) {
+            *reason = spell_refusal::changed;
+        }
+        return false;
+    }
+    return true;
 }
 
 void activity_handlers::spellcasting_finish( player_activity *act, Character *you )
@@ -4381,9 +4688,29 @@ static void resolve_spell_cast( player_activity *act, Character *you, const peer
         you->add_msg_if_player( m_info, _( "You cannot cast spells at this moment." ) );
         return;
     }
-    // choose target for spell before continuing
-    const std::optional<tripoint_bub_ms> target = act->coords.empty() ? spell_being_cast.select_target(
-                you ) : get_map().get_bub( act->coords.front() );
+    const bool guest_cast = live && realtime::guest_at( you->pos_abs() ) == you;
+    if( guest_cast && !realtime::valid_peer_cast( *you, *act ) ) {
+        return;
+    }
+    const bool room_cast = live && ( guest_cast ||
+                                      ( you == &get_avatar() && !realtime::online_guests().empty() ) );
+    const bool room_random = room_cast && act->coords.empty() &&
+                             realtime::peer_random_spell( spell_being_cast );
+    const bool roll_area = room_cast && spell_being_cast.has_flag( spell_flag::RANDOM_AOE ) &&
+                           ( room_random || realtime::peer_aimed_spell( spell_being_cast ) );
+    if( roll_area ) {
+        // Only modify the detached cast. Candidate selection, friendly-fire
+        // checks and native effects must see exactly the same radius.
+        temp_spell = spell_being_cast.with_rolled_aoe( *you );
+    }
+    std::optional<tripoint_bub_ms> target;
+    if( room_random ) {
+        target = peer_random_target( *you, spell_being_cast );
+    } else if( act->coords.empty() ) {
+        target = spell_being_cast.select_target( you );
+    } else {
+        target = get_map().get_bub( act->coords.front() );
+    }
     if( live ) {
         if( !target || !can_finish() || !get_map().inbounds( *target ) ) {
             return;
@@ -4403,14 +4730,31 @@ static void resolve_spell_cast( player_activity *act, Character *you, const peer
         }
         // Admission owns remote avatars for this non-interactive step. Never
         // carry the exception over a component or payment picker.
-        const bool bound_guest = remote_target && act->str_values.size() == 3 &&
-                                 ( paid || !needs_spell_payment( spell_being_cast ) ) &&
-                                 realtime::valid_peer_cast( *you, *act );
+        const bool bound_guest = remote_target && ( paid || !needs_spell_payment( spell_being_cast ) ) &&
+                                 ( room_random || ( act->str_values.size() == 3 &&
+                                                    realtime::valid_peer_cast( *you, *act ) ) );
         if( ( occupant && occupant != you && !keep_target && !bound_guest ) ||
             !payment.prepare( *you, spell_being_cast, act->values[2] != 0, paid ) || !can_finish() ||
             get_map().get_abs( *target ) != position ||
             get_creature_tracker().creature_at( *target ) != occupant ||
-            ( keep_target && keep_target->is_dead_state() ) ) {
+            ( keep_target && keep_target->is_dead_state() ) ||
+            ( room_random && ( you->is_blind() ||
+                               !peer_target_valid( *you, spell_being_cast, *target, nullptr, true ) ) ) ) {
+            return;
+        }
+        // Host targeting and payment may have yielded to other players. Use the
+        // same placement filter again after the picker and before spending anything.
+        const bool room_summon = room_cast && spell_being_cast.id()->effect_name == "summon" &&
+                                 realtime::peer_ground_spell( spell_being_cast );
+        if( !room_random && ( roll_area || room_summon ) &&
+            !peer_spell_area_valid( *you, spell_being_cast, *target ) ) {
+            you->add_msg_if_player( m_info, _( "You cannot cast spells at this moment." ) );
+            return;
+        }
+        if( ( room_summon || ( room_random && spell_being_cast.id()->effect_name == "summon" ) ) &&
+            spell_being_cast.has_flag( spell_flag::SPAWN_GROUP ) &&
+            !temp_spell.prepare_group_summons( *you, *target ) ) {
+            you->add_msg_if_player( m_info, _( "You can't find a suitable target." ) );
             return;
         }
         const bool targeted = !act->coords.empty() || spell_being_cast.has_flag( spell_flag::RANDOM_TARGET ) ||
@@ -4474,6 +4818,13 @@ static void resolve_spell_cast( player_activity *act, Character *you, const peer
             // this is here now so that the spell first consume its components then casts its effects, necessary to cast
             // spells with the components in hand.
             if( live ) {
+                // Spend from the original tools before consuming any material
+                // that might contain a supply. No picker or network wait here.
+                if( paid ) {
+                    for( auto [loc, count] : paid->draws ) {
+                        loc->ammo_consume( count, get_map(), you->pos_bub(), you );
+                    }
+                }
                 // Remote spell requirements come from the caster and their tile.
                 // Never reach farther for a replacement during consumption.
                 for( const auto &component : payment.items ) {

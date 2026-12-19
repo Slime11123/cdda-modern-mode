@@ -12,6 +12,7 @@
 #include "auto_pickup.h"
 #include "avatar.h"
 #include "avatar_action.h"
+#include "ballistics.h"
 #include "bionics.h"
 #include "calendar.h"
 #include "cata_catch.h"
@@ -22,6 +23,7 @@
 #include "zzip.h"
 #include "clzones.h"
 #include "craft_command.h"
+#include "realtime_work_display.h"
 #include "creature_tracker.h"
 #include "debug.h"
 #include "dispersion.h"
@@ -55,6 +57,7 @@
 #include "overmapbuffer.h"
 #include "path_info.h"
 #include "player_helpers.h"
+#include "projectile.h"
 #include "magic.h"
 #include "realtime_atm.h"
 #include "realtime_device_work.h"
@@ -1569,7 +1572,7 @@ TEST_CASE( "realtime_folded_bicycle_keeps_one_source_until_commit",
 }
 
 TEST_CASE( "realtime_solo_work_uses_real_seconds_without_a_room",
-           "[simulation_mode][realtime_native][realtime_single_work]" )
+           "[simulation_mode][realtime_native][realtime_single_work][interaction_scale]" )
 {
     using namespace realtime;
     restore_on_out_of_scope restore_calendar( calendar::turn );
@@ -1586,9 +1589,14 @@ TEST_CASE( "realtime_solo_work_uses_real_seconds_without_a_room",
     // Without real-time projection, the turn-based menu still shows game time.
     REQUIRE_FALSE( get_creature_tracker().continuous_projection() );
     CHECK( game_menus::inv::work_duration( you, job, to_moves<int>( 1_minutes ) ) == 1_minutes );
+    CHECK_FALSE( realtime::show_work_time() );
     native_player_simulation authority( *g, here, you, get_creature_tracker(), get_weather(),
                                         get_timed_events(), get_scent(), player_id{ 1 }, minutes );
     authority.set_room_work_clock( true );
+    REQUIRE( realtime::show_work_time() );
+    CHECK( realtime::work_time_text( 199 ) == realtime::real_seconds( 0ms ) );
+    CHECK( realtime::work_time_text( 200 ) == realtime::real_seconds( 2s ) );
+    CHECK( realtime::work_time_text( 90000 ).find( "90" ) != std::string::npos );
     const auto check_work = [&]( time_duration original, std::chrono::seconds expected ) {
         CAPTURE( minutes, expected.count() );
         const int cost = to_moves<int>( original );
@@ -1605,9 +1613,56 @@ TEST_CASE( "realtime_solo_work_uses_real_seconds_without_a_room",
         REQUIRE_FALSE( you.activity );
         CHECK_FALSE( authority.estimated_activity_time() );
     };
+    for( const int moves : { 1, 100, 101, 199 } ) {
+        CAPTURE( moves );
+        you.assign_activity( job, moves );
+        CHECK( authority.estimated_activity_time() == 0ms );
+        CHECK( game_menus::inv::work_duration( you, job, moves ) == 0_seconds );
+        authority.step( 50ms, {} );
+        REQUIRE_FALSE( you.activity );
+    }
+    check_work( 2_seconds, 2s );
     check_work( 10_seconds, 2s );
     check_work( 1_minutes, 6s );
     check_work( 10_minutes, 60s );
+    WORLD custom( "work speed" );
+    custom.load_options( json_loader::from_string( R"([
+        {"name":"WORLD_SIMULATION_MODE","value":"modern_realtime"},
+        {"name":"REALTIME_INTERACTION_RATE","value":"25"}
+    ])" ).get_array() );
+    restore_on_out_of_scope restore_world( world_generator->active_world );
+    world_generator->active_world = &custom;
+    check_work( 10_minutes, 24s );
+    CHECK( realtime::work_time_text( 6000 ).find( "2.4" ) != std::string::npos );
+    const auto before = you.get_moves();
+    you.mod_moves( -you.get_speed() );
+    authority.settle_interaction_moves( before );
+    REQUIRE( authority.can_start_interaction() );
+    you.mod_moves( -3 * you.get_speed() );
+    authority.settle_interaction_moves( before, false );
+    authority.step( 50ms, {} );
+    authority.step( 50ms, {} );
+    REQUIRE_FALSE( authority.can_start_interaction() );
+    authority.step( 50ms, {} );
+    REQUIRE( authority.can_start_interaction() );
+    you.mod_moves( -60 * you.get_speed() );
+    authority.settle_interaction_moves( before );
+    for( int i = 0; i < 48; ++i ) {
+        REQUIRE_FALSE( authority.can_start_interaction() );
+        authority.step( 50ms, {} );
+    }
+    REQUIRE( authority.can_start_interaction() );
+    you.assign_activity( activity_id( "ACT_ADD_VARIABLE_COMPLETE" ), 199 );
+    authority.step( 50ms, {} );
+    REQUIRE_FALSE( you.activity );
+    CHECK( you.get_value( "activitiy_incrementer" ) == 1 );
+    you.assign_activity( activity_id( "ACT_ADD_VARIABLE_DURING" ), 6000 );
+    for( int i = 0; i < 48; ++i ) {
+        REQUIRE( you.activity );
+        authority.step( 50ms, {} );
+    }
+    REQUIRE_FALSE( you.activity );
+    CHECK( you.get_value( "activitiy_incrementer" ) == 61 );
 }
 
 TEST_CASE( "realtime_legacy_data_delay_resumes_without_starting_a_device_operation",
@@ -10972,6 +11027,20 @@ TEST_CASE( "modern_world_settings_round_trip_and_guard_classic_setup",
     CHECK( reloaded.simulation_settings().day_minutes == 50 );
     CHECK( reloaded.WORLD_OPTIONS.count( "WORLD_SIMULATION_MODE" ) == 0 );
     CHECK( reloaded.WORLD_OPTIONS.count( "REALTIME_DAY_MINUTES" ) == 0 );
+    CHECK( reloaded.simulation_settings().interaction_rate == 10 );
+    auto settings = reloaded.simulation_settings();
+    settings.interaction_rate = 101;
+    CHECK_FALSE( reloaded.update_realtime_settings( settings ) );
+    settings.interaction_rate = 100;
+    settings.day_minutes = 45;
+    settings.keep_inventory_on_death = true;
+    REQUIRE( reloaded.update_realtime_settings( settings ) );
+    WORLD edited( world->world_name );
+    REQUIRE( edited.load_options() );
+    CHECK( edited.simulation_settings().interaction_rate == 100 );
+    CHECK( edited.simulation_settings().day_minutes == 45 );
+    CHECK( edited.simulation_settings().keep_inventory_on_death );
+    CHECK( edited.WORLD_OPTIONS.count( "REALTIME_INTERACTION_RATE" ) == 0 );
 
     if( !modern_realtime_preview_available() ) {
         WORLD *const previous = world_generator->active_world;
@@ -10988,10 +11057,12 @@ TEST_CASE( "modern_world_invalid_day_length_uses_default", "[world][simulation_m
     WORLD world( "World simulation settings" );
     world.load_options( json_loader::from_string( R"([
         {"name":"WORLD_SIMULATION_MODE","value":"modern_realtime"},
-        {"name":"REALTIME_DAY_MINUTES","value":"30.5"}
+        {"name":"REALTIME_DAY_MINUTES","value":"30.5"},
+        {"name":"REALTIME_INTERACTION_RATE","value":"0"}
     ])" ).get_array() );
     CHECK( world.simulation_settings().mode == world_simulation_mode::modern_realtime );
     CHECK( world.simulation_settings().day_minutes == 50 );
+    CHECK( world.simulation_settings().interaction_rate == 10 );
 }
 
 TEST_CASE( "classic_realtime_turn_timeout_keeps_the_original_move_scale",
@@ -12044,6 +12115,74 @@ TEST_CASE( "a_realtime_firearm_aims_fires_and_lowers_without_an_aim_activity", "
     command.combat.primary_pressed = false;
     step();
     CHECK_FALSE( authority.aim_steadiness() );
+}
+
+TEST_CASE( "realtime_auto_fire_continues_after_a_zero_length_projectile",
+           "[realtime_ranged][realtime_auto_fire]" )
+{
+    using namespace realtime;
+    restore_on_out_of_scope restore_calendar( calendar::turn );
+    on_out_of_scope restore_safe_mode( []() { g->set_safe_mode( SAFE_MODE_ON ); } );
+    clear_map();
+    clear_avatar();
+    set_time_to_day();
+    map &here = get_map();
+    avatar &you = get_avatar();
+    const tripoint_bub_ms start( 65, 65, 0 );
+    you.setpos( here, start );
+    item rifle( itype_id( "scar_l" ) );
+    rifle.ammo_set( itype_id( "556" ), 15 );
+    you.set_wielded_item( rifle );
+    item_location gun = you.get_wielded_item();
+    REQUIRE( gun->ammo_remaining() == 15 );
+    REQUIRE( gun->gun_get_mode_id().str() == "DEFAULT" );
+    here.build_map_cache( 0, true );
+    constexpr player_id player{ 1 };
+    native_player_simulation authority( *g, here, you, get_creature_tracker(), get_weather(),
+                                        get_timed_events(), get_scent(), player, 30 );
+    local_transport transport;
+    game_session session( authority, transport );
+    player_command command;
+    const auto origin = authority.player_position();
+    command.combat.aim_point = origin;
+    command.combat.aim_held = true;
+    command.combat.cycle_fire_mode = true;
+    const auto step = [&] {
+        ++command.sequence;
+        REQUIRE( session.submit( player, command ) );
+        session.step( 50ms );
+    };
+    step();
+    REQUIRE( gun->gun_get_mode_id().str() == "AUTO" );
+    command.combat.cycle_fire_mode = false;
+    command.combat.primary_held = true;
+    step();
+    CHECK( you.fire_gun( here, start, 1, *gun ) == 0 );
+    CHECK( gun->ammo_remaining() == 15 );
+
+    // Native projectile effects can also resolve to a single projected tile.
+    dealt_projectile_attack attack;
+    const int hp = you.get_hp();
+    CHECK( capture_debugmsg_during( [&] {
+        projectile_attack( attack, projectile(), &here, start, start, dispersion_sources(), &you );
+    } ).empty() );
+    CHECK( attack.end_point == start );
+    CHECK( attack.last_hit_critter == nullptr );
+    CHECK( attack.missed_by == 1.0 );
+    CHECK( you.get_hp() == hp );
+
+    const auto tick = authority.time().tick.value;
+    command.combat.aim_point = world_position{ origin.x + 5, origin.y, origin.z };
+    for( int frame = 0; frame < 20; ++frame ) {
+        step();
+    }
+    CHECK( authority.time().tick.value > tick );
+    CHECK( gun->ammo_remaining() < 14 );
+    const int remaining = gun->ammo_remaining();
+    command.combat.primary_held = false;
+    step();
+    session.step( 500ms );
+    CHECK( gun->ammo_remaining() == remaining );
 }
 
 TEST_CASE( "realtime_sounds_reach_npcs_and_player_once", "[simulation_mode][realtime_native][sound]" )

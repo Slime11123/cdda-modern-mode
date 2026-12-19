@@ -30,6 +30,7 @@
 #include "pimpl.h"
 #include "pocket_type.h"
 #include "point.h"
+#include "scoped_crafter.h"
 #include "stomach.h"
 #include "submap.h"
 #include "temp_crafting_inventory.h"
@@ -853,14 +854,13 @@ static int charges_of_internal( const T &self, const M &main, const itype_id &id
         return e->is_container() ? VisitResponse::NEXT : VisitResponse::SKIP;
     } );
 
-    if( found_tool_with_UPS && qty < limit && get_player_character().has_active_bionic( bio_ups ) ) {
-        qty = sum_no_wrap( qty, static_cast<int>( units::to_kilojoule(
-                               get_player_character().get_power_level() ) ) );
-    }
-
-    if( found_bionic_tool ) {
-        qty = sum_no_wrap( qty, static_cast<int>( units::to_kilojoule(
-                               get_player_character().get_power_level() ) ) );
+    if( qty < limit && ( found_bionic_tool || found_tool_with_UPS ) ) {
+        // A temporary crafting inventory has no owner. Use the character whose
+        // requirements are being checked, and count a shared bionic pool once.
+        const Character &owner = scoped_crafter::get();
+        if( found_bionic_tool || owner.has_active_bionic( bio_ups ) ) {
+            qty = sum_no_wrap( qty, static_cast<int>( units::to_kilojoule( owner.get_power_level() ) ) );
+        }
     }
 
     if( qty < limit && found_tool_with_UPS ) {
@@ -934,6 +934,14 @@ int inventory::charges_of( const itype_id &what, int limit,
         return 0;
     }
 
+    // A separate lookup per copy counts the same supply repeatedly and
+    // reports UPS usage before seeing another copy with a bionic adapter.
+    if( iter->second.size() > 1 && std::any_of( iter->second.begin(), iter->second.end(),
+    []( const item *it ) {
+        return it->has_flag( flag_USE_UPS ) || it->has_flag( flag_USES_BIONIC_POWER );
+    } ) ) {
+        return charges_of_internal( *this, *this, what, limit, filter, visitor, in_tools );
+    }
     int res = 0;
     for( const item *it : iter->second ) {
         res = sum_no_wrap( res, charges_of_internal( *it, *this, what, limit, filter, visitor, in_tools ) );
@@ -957,6 +965,7 @@ int Character::charges_of( const itype_id &what, int limit,
         }
         return std::min( ups_power, limit );
     }
+    const scoped_crafter owner( *this );
     return charges_of_internal( *this, *this, what, limit, filter, visitor, in_tools );
 }
 

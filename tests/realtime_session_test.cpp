@@ -822,7 +822,16 @@ TEST_CASE( "realtime_checkpoint_restores_clock_phase_and_entity_ids", "[realtime
     JsonOut json( out );
     saved.serialize( json );
     const JsonObject data = json_loader::from_string( out.str() ).get_object();
-    CHECK_FALSE( save_checkpoint::load( data, 30 ) );
+    CHECK_FALSE( save_checkpoint::load( data, 0 ) );
+    const auto changed = save_checkpoint::load( data, 30 );
+    REQUIRE( changed );
+    CHECK( changed->day_minutes == 30 );
+    CHECK( changed->simulation.valid_clock( 30 ) );
+    CHECK( changed->simulation.clock.action_time == saved.simulation.clock.action_time );
+    CHECK( changed->simulation.clock.tick.value == saved.simulation.clock.tick.value );
+    CHECK( changed->simulation.last_entity == saved.simulation.last_entity );
+    CHECK( changed->simulation.clock.calendar_elapsed.count() * 30 + changed->simulation.calendar_remainder ==
+           saved.simulation.clock.calendar_elapsed.count() * day_minutes + saved.simulation.calendar_remainder );
     const auto restored = save_checkpoint::load( data, day_minutes );
     REQUIRE( restored );
     CHECK( restored->activity == saved.activity );

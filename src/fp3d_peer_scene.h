@@ -1,9 +1,12 @@
 #pragma once
 
+#include <cstdint>
 #include <optional>
 #include <utility>
 #include <string>
 #include <vector>
+
+#include "coords_fwd.h"
 
 namespace fp3d_iris
 {
@@ -36,7 +39,9 @@ namespace fp3d_compositor
 {
 void set_peer_session( bool joined, bool blocked );
 bool peer_world();
+bool host_has_sprite( std::uint64_t entity, const tripoint_abs_ms &position );
 bool present_peer_scene( const fp3d_multiplayer::peer_view &view,
                          const std::vector<fp3d_multiplayer::peer_pose> &display );
+std::optional<std::pair<int, int>> project_world( double x, double y, int z, float height );
 std::optional<std::pair<int, int>> project_peer( double x, double y, int z, float height );
 }

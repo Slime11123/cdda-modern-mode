@@ -1,6 +1,9 @@
 #include "fp3d_ui_language.h"
+#include "realtime_work_display.h"
 #include "fp3d_modern_ui.h"
 #include "fp3d_peer_inventory.h"
+#include "fp3d_peer_scene.h"
+#include "fp3d_placement.h"
 #include "auto_pickup.h"
 #include "iuse_software.h"
 #include "fp3d_room_chat.h"
@@ -286,6 +289,14 @@ class panel : public cataimgui::window
         unsigned icon_revision = fp3d_materials::revision();
         SDL_Texture_Ptr background;
         std::set<size_t> selected;
+        struct placement_request {
+            std::vector<size_t> rows;
+            int quantity = 0;
+            std::string label;
+            tripoint_abs_ms origin;
+            std::map<tripoint_abs_ms, fp3d_inventory::pickup_site> sites;
+        };
+        std::optional<placement_request> placing;
         std::uint64_t seen_health = 0;
         struct pickup_source {
             std::string name;
@@ -471,11 +482,13 @@ class panel : public cataimgui::window
             action.to_vehicle = vehicle;
             action.destination_pocket = pocket_index;
             action.strict_destination = strict_destination;
-            if( selected.count( index ) && ( kind == fp3d_inventory::operation_kind::pickup ||
+            if( selected.count( index ) && !( placing && selected.size() == 1 ) &&
+                ( kind == fp3d_inventory::operation_kind::pickup ||
                                              kind == fp3d_inventory::operation_kind::drop || kind == fp3d_inventory::operation_kind::insert ||
                                              kind == fp3d_inventory::operation_kind::place ) ) {
                 for( size_t id : selected ) {
-                    if( ( kind == fp3d_inventory::operation_kind::pickup && !view.entries[id].nearby ) ||
+                    if( view.entries[id].corpse_busy ||
+                        ( kind == fp3d_inventory::operation_kind::pickup && !view.entries[id].nearby ) ||
                         ( kind == fp3d_inventory::operation_kind::drop && view.entries[id].nearby ) ) {
                         continue;
                     }
@@ -782,7 +795,13 @@ class panel : public cataimgui::window
                 }
                 clicked = false;
             }
-            if( ImGui::IsItemClicked( ImGuiMouseButton_Right ) ) {
+            const bool open_corpse = remote && remote->id && peer->corpse_menu_item == remote->id &&
+                                     entry.nearby && remote->sprite == "corpse";
+            if( open_corpse ) {
+                peer->corpse_menu_item = 0;
+                ImGui::SetScrollHereY();
+            }
+            if( open_corpse || ImGui::IsItemClicked( ImGuiMouseButton_Right ) ) {
                 ImGui::OpenPopup( fp3d_ui::text( "Actions", "操作" ) );
             }
             const bool arrow = parent && ImGui::GetMousePos().x <= min.x + 23 * scale;
@@ -827,7 +846,9 @@ class panel : public cataimgui::window
                             ImVec2( icon_x, icon_y ), ImVec2( icon_x + icon_size, icon_y + icon_size ) );
                 }
                 std::string suffix;
-                if( count > 1 ) {
+                if( entry.corpse_busy ) {
+                    suffix = fp3d_ui::text( " (In progress)", "（处理中）" );
+                } else if( count > 1 ) {
                     suffix = " × " + std::to_string( count );
                 }
                 tree_row_label( min, max, icon_x + icon_size + 5 * scale, middle, remote ? entry.name : equipment_name( *loc ),
@@ -844,7 +865,8 @@ class panel : public cataimgui::window
                 ImGui::Text( fp3d_ui::text( "Quantity %d / Damage level %d", "数量 %d / 损坏等级 %d" ), count, remote ? remote->damage : loc->damage_level() );
                 ImGui::EndTooltip();
             }
-            if( !( drawing_inventory_rows && marquee_origin ) && ImGui::BeginDragDropSource() ) {
+            if( !entry.corpse_busy && !( drawing_inventory_rows && marquee_origin ) &&
+                ImGui::BeginDragDropSource() ) {
                 ImGui::SetDragDropPayload( "FP3D_ITEM", &index, sizeof( index ) );
                 if( selected.count( index ) && selected.size() > 1 ) {
                     ImGui::Text( fp3d_ui::text( "%zu items selected", "已选 %zu 件物品" ), selected.size() );
@@ -865,6 +887,13 @@ class panel : public cataimgui::window
                 ImGui::Separator();
                 if( ImGui::MenuItem( fp3d_ui::text( "View full details", "查看完整详情" ) ) ) {
                     inspect();
+                }
+                if( entry.corpse_busy ) {
+                    ImGui::TextDisabled( "%s", fp3d_ui::text( "Someone is working on this corpse.",
+                                         "这具尸体正在处理中。" ) );
+                    ImGui::EndPopup();
+                    ImGui::PopID();
+                    return;
                 }
                 if( ImGui::IsWindowAppearing() ) {
                     popup_quantity = 1;
@@ -979,6 +1008,10 @@ class panel : public cataimgui::window
                 }
                 if( !liquid && ( remote ? !entry.nearby && !remote->worn : loc.held_by( you ) ) && ImGui::MenuItem( fp3d_ui::text( "Drop at your feet", "放到脚下" ) ) ) {
                     submit( kind::drop, index, {}, popup_quantity );
+                }
+                if( !liquid && !entry.nearby && !cabin_cargo && uses_survival_layout() &&
+                    ImGui::MenuItem( fp3d_ui::text( "Place nearby...", "放到周围…" ) ) ) {
+                    begin_placement( index, popup_quantity );
                 }
                 if( !liquid && ( remote || you.can_wield( *loc ).success() ) && ImGui::MenuItem( fp3d_ui::text( "Wield", "持握" ) ) ) {
                     submit( kind::wield, index );
@@ -1109,7 +1142,7 @@ class panel : public cataimgui::window
                                     if( spell.known ) {
                                         for( const int duration : { 30, 60, 120, 240, 480, 0 } ) {
                                             const std::string label = duration ?
-                                                                      std::to_string( duration ) + fp3d_ui::text( " minutes", " 分钟" ) :
+                                                                      realtime::work_time_text( duration * 6000LL ) :
                                                                       fp3d_ui::text( "Until next level", "直到法术升级" );
                                             if( ImGui::MenuItem( label.c_str() ) ) {
                                                 peer->request( index, "spell", row, duration );
@@ -1476,7 +1509,7 @@ class panel : public cataimgui::window
                         ImGui::EndMenu();
                     }
                     if( ( remote->actions & detail::pulp ) &&
-                        ImGui::MenuItem( fp3d_ui::text( "Pulp", "捣碎" ) ) ) {
+                        ImGui::MenuItem( fp3d_ui::text( "Pulp corpse", "砸碎尸体" ) ) ) {
                         peer->request( index, "pulp" );
                     }
                     if( ( remote->actions & detail::butcher_mask ) &&
@@ -2615,6 +2648,12 @@ class panel : public cataimgui::window
                 for( size_t i = 0; i < indices.size(); ++i ) {
                 item_card( indices[i], 0, true, i + 1 < indices.size() );
                 }
+                if( indices.empty() ) {
+                    ImGui::TextDisabled( fp3d_ui::text( "No matching items", "没有匹配物品" ) );
+                }
+                indices.erase( std::remove_if( indices.begin(), indices.end(), [&]( size_t i ) {
+                    return view.entries[i].corpse_busy;
+                } ), indices.end() );
                 if( nearby && !indices.empty() && yellow_small_button( fp3d_ui::text( "Pick up all items in this group", "拿取本组全部物品" ) ) ) {
                     if( peer ) {
                         peer->pickup_many( indices );
@@ -2629,9 +2668,6 @@ class panel : public cataimgui::window
                         }
                         result = std::move( action );
                     }
-                }
-                if( indices.empty() ) {
-                    ImGui::TextDisabled( fp3d_ui::text( "No matching items", "没有匹配物品" ) );
                 }
                 // Include the header, item grid and remaining space in its last row.
                 const ImVec2 group_max( group_min.x + group_width,
@@ -2651,12 +2687,12 @@ class panel : public cataimgui::window
             end_inventory_selection( list_top );
             if( pickup ) {
                 const auto chosen = std::find_if( selected.begin(), selected.end(), [&]( size_t index ) {
-                    return view.entries[index].nearby;
+                    return view.entries[index].nearby && !view.entries[index].corpse_busy;
                 } );
                 std::vector<size_t> indices;
                 if( peer ) {
                     for( const auto id : selected ) {
-                        if( view.entries[id].nearby ) {
+                        if( view.entries[id].nearby && !view.entries[id].corpse_busy ) {
                             indices.push_back( id );
                         }
                     }
@@ -2712,6 +2748,174 @@ class panel : public cataimgui::window
             }
             if( !any ) {
                 ImGui::TextDisabled( "%s", fp3d_ui::text( "Nothing available", "暂无可用物品" ) );
+            }
+        }
+
+        void cancel_placement() {
+            if( placing ) {
+                placing.reset();
+                fp3d_compositor::set_placement_picker( false );
+            }
+        }
+
+        void begin_placement( size_t index, int quantity = 0 ) {
+            using detail = fp3d_multiplayer::inventory_snapshot::detail;
+            placement_request request;
+            if( selected.count( index ) && selected.size() > 1 ) {
+                request.rows.assign( selected.begin(), selected.end() );
+            } else {
+                request.rows.push_back( index );
+                request.quantity = quantity;
+            }
+            for( const size_t row : request.rows ) {
+                const auto &entry = view.entries[row];
+                const auto &loc = entry.location;
+                if( entry.nearby || ( peer ? ( peer->details[row].actions & detail::liquid ) != 0 :
+                                      !loc || !loc.held_by( you ) || loc->made_of( phase_id::LIQUID ) ) ) {
+                    action_message = fp3d_ui::text( "Select solid items you are carrying.", "请选择随身携带的固体物品。" );
+                    return;
+                }
+                if( live_world && ( peer ? peer->details[row].worn : you.is_worn( *loc ) ) ) {
+                    action_message = fp3d_ui::text( "Take off worn items before placing them.", "请先脱下穿戴中的物品。" );
+                    return;
+                }
+            }
+            const auto targets = peer ? peer->placements : fp3d_inventory::placement_tiles( you, here );
+            if( targets.empty() ) {
+                action_message = fp3d_ui::text( "No adjacent tile is available.", "周围没有可放置的地块。" );
+                return;
+            }
+            if( !peer ) {
+                request.origin = you.pos_abs();
+                for( const auto &tile : targets ) {
+                    request.sites.try_emplace( tile.position, here, here.get_bub( tile.position ) );
+                }
+            }
+            if( request.rows.size() == 1 ) {
+                const int count = quantity ? quantity : peer ? peer->details[index].count :
+                                  view.entries[index].location->count();
+                request.quantity = count;
+                request.label = remove_color_tags( view.entries[index].name ) + " × " + std::to_string( count );
+            } else {
+                request.label = string_format( fp3d_ui::text( "%zu selected items", "已选 %zu 项" ), request.rows.size() );
+            }
+            placing = std::move( request );
+            action_message.clear();
+            fp3d_compositor::set_placement_picker( true );
+        }
+
+        // Draw and hit-test the same four corners, including rotated and isometric views.
+        using tile_quad = std::array<ImVec2, 4>;
+        std::optional<tile_quad> placement_quad( const tripoint_abs_ms &p ) const {
+            if( fp3d_compositor::view_3d() ) {
+                if( !fp3d_compositor::placement_view_ready() ) {
+                    return std::nullopt;
+                }
+                tile_quad corners;
+                for( int i = 0; i < 4; ++i ) {
+                    const auto xy = fp3d_compositor::project_world( p.x() + ( i == 1 || i == 2 ),
+                                    p.y() + ( i >= 2 ), p.z(), .04f );
+                    if( !xy ) {
+                        return std::nullopt;
+                    }
+                    corners[i] = ImVec2( xy->first, xy->second );
+                }
+                return corners;
+            }
+            float x, y, w, h;
+            if( peer ) {
+                const auto center = ImGui::GetMainViewport()->GetCenter();
+                w = h = peer->map_tile_size;
+                x = center.x + static_cast<float>( p.x() - peer->map_eye_x ) * w;
+                y = center.y + static_cast<float>( p.y() - peer->map_eye_y ) * h;
+            } else if( tilecontext && tilecontext->is_valid() ) {
+                const point top = tilecontext->player_to_screen( here.get_bub( p ).xy() );
+                x = top.x;
+                y = top.y;
+                w = tilecontext->get_tile_width();
+                h = tilecontext->get_tile_height();
+                if( tilecontext->is_isometric() ) {
+                    return tile_quad{ ImVec2( x + w / 2, y + h - w / 2 ), ImVec2( x + w, y + h - w / 4 ),
+                                      ImVec2( x + w / 2, y + h ), ImVec2( x, y + h - w / 4 ) };
+                }
+            } else {
+                return std::nullopt;
+            }
+            if( w <= 0 || h <= 0 ) {
+                return std::nullopt;
+            }
+            return tile_quad{ ImVec2( x, y ), ImVec2( x + w, y ), ImVec2( x + w, y + h ), ImVec2( x, y + h ) };
+        }
+
+        void draw_placement() {
+            if( ImGui::IsMouseClicked( ImGuiMouseButton_Right ) ||
+                ImGui::IsKeyPressed( ImGuiKey_Escape, false ) ||
+                ImGui::IsKeyPressed( ImGuiKey_Tab, false ) ) {
+                cancel_placement();
+                return;
+            }
+            const auto targets = peer ? peer->placements : fp3d_inventory::placement_tiles( you, here );
+            if( targets.empty() || ( !peer && placing->origin != you.pos_abs() ) || activity_pending ) {
+                cancel_placement();
+                action_message = fp3d_ui::text( "Position changed. Choose again.", "位置已变化，请重新选择。" );
+                return;
+            }
+            const auto mouse = ImGui::GetMousePos();
+            auto *draw = ImGui::GetForegroundDrawList();
+            std::optional<size_t> hovered;
+            for( size_t i = 0; i < targets.size(); ++i ) {
+                const auto &tile = targets[i];
+                if( !peer ) {
+                    const auto site = placing->sites.find( tile.position );
+                    if( site == placing->sites.end() || !site->second.matches( here ) ) {
+                        continue;
+                    }
+                }
+                const auto quad = placement_quad( tile.position );
+                if( !quad ) {
+                    continue;
+                }
+                const auto &q = *quad;
+                const bool hit = ImTriangleContainsPoint( q[0], q[1], q[2], mouse ) ||
+                                 ImTriangleContainsPoint( q[0], q[2], q[3], mouse );
+                const ImU32 color = hit ? IM_COL32( 255, 211, 68, 255 ) :
+                                    tile.cargo ? IM_COL32( 76, 187, 255, 255 ) : IM_COL32( 68, 239, 127, 255 );
+                draw->AddConvexPolyFilled( q.data(), 4, ( color & 0xffffff ) | ( hit ? 0x91000000 : 0x58000000 ) );
+                draw->AddPolyline( q.data(), 4, IM_COL32( 0, 0, 0, 185 ), ImDrawFlags_Closed, 4.f );
+                draw->AddPolyline( q.data(), 4, color, ImDrawFlags_Closed, hit ? 3.f : 1.6f );
+                if( hit ) {
+                    hovered = i;
+                }
+            }
+            const std::string hint = fp3d_ui::text( "Left click to place   /   Right click or Esc to cancel",
+                                     "左键放置   /   右键或 Esc 取消" );
+            std::string title = placing->label;
+            if( hovered ) {
+                const auto &tile = targets[*hovered];
+                title += "   ·   " + tile.name + string_format( fp3d_ui::text( " (%d stacks)", "（已有 %d 堆）" ), tile.stacks );
+            }
+            const auto *vp = ImGui::GetMainViewport();
+            const float pad = 10.f;
+            const float line = ImGui::GetTextLineHeightWithSpacing();
+            const float width = std::min( vp->Size.x - 4 * pad, std::max( ImGui::CalcTextSize( title.c_str() ).x,
+                                         ImGui::CalcTextSize( hint.c_str() ).x ) );
+            const ImVec2 at( vp->GetCenter().x - width / 2, vp->Pos.y + 2 * pad );
+            draw->AddRectFilled( ImVec2( at.x - pad, at.y - pad ), ImVec2( at.x + width + pad,
+                                 at.y + line * 2 + pad ), IM_COL32( 13, 20, 24, 235 ), 5 );
+            draw->PushClipRect( at, ImVec2( at.x + width + 1, at.y + line * 2 ) );
+            draw->AddText( at, IM_COL32( 255, 218, 112, 255 ), title.c_str() );
+            draw->AddText( ImVec2( at.x, at.y + line ), IM_COL32_WHITE, hint.c_str() );
+            draw->PopClipRect();
+            if( hovered && ImGui::IsMouseClicked( ImGuiMouseButton_Left ) ) {
+                const auto &tile = targets[*hovered];
+                if( peer ) {
+                    peer->request( placing->rows.front(), "place", static_cast<int>( *hovered ),
+                                   placing->quantity, placing->rows );
+                } else {
+                    submit( fp3d_inventory::operation_kind::place, placing->rows.front(), {},
+                            placing->quantity, tile.position, tile.cargo, -1, true );
+                }
+                cancel_placement();
             }
         }
 
@@ -2790,6 +2994,18 @@ class panel : public cataimgui::window
             if( survival_layout || !pickup_target ) {
                 yellow_button( fp3d_ui::text( "Drag here to drop at your feet", "拖到这里放到脚下" ) );
                 target( fp3d_inventory::operation_kind::drop );
+                if( survival_layout && !cabin_cargo ) {
+                    ImGui::SameLine();
+                    ImGui::BeginDisabled( selected.empty() );
+                    if( yellow_button( fp3d_ui::text( "Place nearby", "放到周围" ) ) && !selected.empty() ) {
+                        begin_placement( *selected.begin() );
+                    }
+                    ImGui::EndDisabled();
+                    if( ImGui::IsItemHovered( ImGuiHoveredFlags_AllowWhenDisabled ) ) {
+                        ImGui::SetTooltip( "%s", fp3d_ui::text( "Select carried items, then click an adjacent tile.",
+                                           "选择随身物品后，点击周围八格中的一个落点。" ) );
+                    }
+                }
             }
         }
 
@@ -5608,6 +5824,17 @@ class panel : public cataimgui::window
                 effects = peer->profile.effects;
                 needs = peer->profile.needs;
             }
+            if( placing && peer && peer->refreshed ) {
+                const auto &next = *peer->refreshed;
+                const bool changed = std::any_of( placing->rows.begin(), placing->rows.end(), [&]( size_t i ) {
+                    return i >= next.details.size() || peer->details[i].id != next.details[i].id ||
+                           peer->details[i].count != next.details[i].count || next.view.entries[i].nearby;
+                } );
+                if( changed ) {
+                    cancel_placement();
+                    action_message = fp3d_ui::text( "Items changed. Choose again.", "物品已变化，请重新选择。" );
+                }
+            }
             if( peer && peer->apply_items( view, selected ) ) {
                 // The native drag payload holds a row index, not an item ID.
                 if( const auto *drag = ImGui::GetDragDropPayload();
@@ -5620,6 +5847,10 @@ class panel : public cataimgui::window
                 marquee_base.clear();
                 marquee_selection.clear();
                 refresh_pickup_sources();
+            }
+            if( placing ) {
+                draw_placement();
+                return;
             }
             const bool live_pickup_background = pickup_mode ||
                                                 ( !crafting_position && remembered_page == 0 && pickup_source_index != 0 );
@@ -5772,6 +6003,7 @@ class panel : public cataimgui::window
         }
         bool waiting() const { return activity_pending; }
         ~panel() override {
+            cancel_placement();
             fp3d_compositor::set_pickup_highlight( std::nullopt );
         }
         void set_crafting_position( std::optional<tripoint_abs_ms> position ) {
@@ -5805,6 +6037,10 @@ class panel : public cataimgui::window
             }
         }
         bool close_live_popup() {
+            if( placing ) {
+                cancel_placement();
+                return true;
+            }
             if( details_open ) {
                 details_open = false;
                 return true;
@@ -5931,6 +6167,7 @@ class panel : public cataimgui::window
                                std::any_of( view.entries.begin(), view.entries.end(),
             []( const auto &entry ) { return !entry.location; } );
             if( feedback || finished || stale ) {
+                cancel_placement();
                 if( feedback ) {
                     action_message = std::move( *feedback );
                     journal_loaded = false;
@@ -5948,7 +6185,7 @@ class panel : public cataimgui::window
                 marquee_selection.clear();
                 refresh_items();
             } else if( refresh ) {
-                if( remembered_page == 0 && !busy && selected.empty() &&
+                if( remembered_page == 0 && !busy && !placing && selected.empty() &&
                     !ImGui::GetDragDropPayload() && !ImGui::IsMouseDown( ImGuiMouseButton_Left ) &&
                     !ImGui::IsPopupOpen( nullptr, ImGuiPopupFlags_AnyPopupId ) ) {
                     refresh_items();
@@ -6081,9 +6318,7 @@ class panel : public cataimgui::window
                     ( tab_pressed && !ImGui::GetIO().WantTextInput ) ||
                     ( !ImGui::GetIO().WantTextInput &&
                       profile.input_to_action( context.get_raw_input() ) == "FP3D_PANEL" ) ) {
-                    if( details_open ) {
-                        details_open = false;
-                    } else if( !ImGui::IsPopupOpen( nullptr, ImGuiPopupFlags_AnyPopupId ) ) {
+                    if( !close_live_popup() && !ImGui::IsPopupOpen( nullptr, ImGuiPopupFlags_AnyPopupId ) ) {
                         is_open = false;
                     }
                 }
@@ -6150,7 +6385,8 @@ std::unique_ptr<cataimgui::window> open_realtime( avatar &you, map &here, int pa
 
 bool close_realtime_popup( cataimgui::window &menu )
 {
-    return static_cast<panel &>( menu ).close_live_popup();
+    auto *inventory = dynamic_cast<panel *>( &menu );
+    return inventory && inventory->close_live_popup();
 }
 
 std::optional<realtime_operation> take_realtime_operation( cataimgui::window &menu )

@@ -23,6 +23,7 @@
 #include "fp3d_camera.h"
 #include "fp3d_compositor.h"
 #include "fp3d_hud.h"
+#include "fp3d_hud_layout.h"
 #include "fp3d_iris_pack.h"
 #include "fp3d_performance.h"
 #include "fp3d_shaderpacks.h"
@@ -813,6 +814,13 @@ class mode_settings : public cataimgui::window
             "FP3D_VIEW", "FP3D_CONTROLS", "FP3D_UI_STYLE"
         };
         int page = 0;
+        std::optional<fp3d_hud_layout::layout> hud_layout_draft;
+        std::optional<fp3d_hud_layout::panel> selected_panel;
+        std::optional<fp3d_hud_layout::widget> dragging_panel;
+        ImVec2 drag_offset{};
+        bool place_selected_panel = false;
+        bool hud_layout_save_failed = false;
+        std::optional<fp3d_hud_layout::panel> size_panel;
 
 #if defined(_WIN32)
         static constexpr int api_page = 8;
@@ -1770,7 +1778,161 @@ class mode_settings : public cataimgui::window
             }
         }
 
+        void close_hud_layout() {
+            hud_layout_draft.reset();
+            size_panel.reset();
+            selected_panel.reset();
+            dragging_panel.reset();
+            place_selected_panel = false;
+            hud_layout_save_failed = false;
+            focus_window = true;
+        }
+
+        void draw_hud_layout() {
+            using namespace fp3d_hud_layout;
+            const auto *viewport = ImGui::GetMainViewport();
+            ImGui::SetNextWindowPos( viewport->Pos );
+            ImGui::SetNextWindowSize( viewport->Size );
+            ImGui::PushStyleColor( ImGuiCol_WindowBg, ImVec4( 1.f, 1.f, 1.f, 1.f ) );
+            ImGui::PushStyleColor( ImGuiCol_PopupBg, ImVec4( .96f, .97f, .99f, 1.f ) );
+            ImGui::PushStyleColor( ImGuiCol_Text, ImVec4( .12f, .14f, .17f, 1.f ) );
+            ImGui::PushStyleColor( ImGuiCol_Button, ImVec4( .79f, .86f, .93f, 1.f ) );
+            ImGui::PushStyleColor( ImGuiCol_FrameBg, ImVec4( .82f, .87f, .92f, 1.f ) );
+            if( ImGui::Begin( "##modern_hud_position_editor", nullptr,
+                              ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
+                              ImGuiWindowFlags_NoSavedSettings ) ) {
+                ImGui::TextUnformatted( fp3d_ui::text( "Edit UI Positions", "编辑 UI 位置" ) );
+                ImGui::SameLine();
+                if( ImGui::Button( fp3d_ui::text( "Save", "保存" ) ) ) {
+                    if( fp3d_hud_layout::save( *hud_layout_draft ) ) {
+                        close_hud_layout();
+                        ui_manager::invalidate_all_ui_adaptors();
+                    } else {
+                        hud_layout_save_failed = true;
+                    }
+                }
+                ImGui::SameLine();
+                if( ImGui::Button( fp3d_ui::text( "Restore Defaults", "恢复默认位置" ) ) &&
+                    hud_layout_draft ) {
+                    hud_layout_draft->positions = {};
+                    selected_panel.reset();
+                    dragging_panel.reset();
+                    place_selected_panel = false;
+                }
+                ImGui::SameLine();
+                if( ImGui::Button( fp3d_ui::text( "Cancel", "取消" ) ) && hud_layout_draft ) {
+                    close_hud_layout();
+                }
+                if( hud_layout_draft ) {
+                    if( hud_layout_save_failed ) {
+                        ImGui::TextUnformatted( fp3d_ui::text( "Could not save UI positions.",
+                                                              "无法保存 UI 位置。" ) );
+                    }
+                    ImGui::SetNextItemWidth( 180.f );
+                    if( ImGui::BeginCombo( "##choose_hud_panel", selected_panel ? fp3d_hud_layout::label( *selected_panel ) :
+                                           fp3d_ui::text( "Choose a panel", "选择面板" ) ) ) {
+                        for( int i = 0; i < panel_count; ++i ) {
+                            const auto id = static_cast<panel>( i );
+                            if( ImGui::Selectable( fp3d_hud_layout::label( id ), selected_panel == id ) ) {
+                                selected_panel = id;
+                                place_selected_panel = true;
+                            }
+                        }
+                        ImGui::EndCombo();
+                    }
+                    ImGui::SameLine();
+                    ImGui::TextWrapped( "%s", place_selected_panel ?
+                                        fp3d_ui::text( "Click the canvas to move the selected panel.",
+                                                "在画布上点击，移动选中的面板。" ) :
+                                        fp3d_ui::text( "Drag to move; right-click to resize. Save to apply.",
+                                                "拖动移动，右键调整大小，保存后生效。" ) );
+                    const auto canvas = render_preview( *hud_layout_draft );
+                    if( canvas.texture ) {
+                        const ImVec2 available = ImGui::GetContentRegionAvail();
+                        const float scale = std::min( available.x / canvas.area.w, available.y / canvas.area.h );
+                        if( scale > 0.f ) {
+                            ImGui::SetCursorPosX( ImGui::GetCursorPosX() +
+                                                 ( available.x - canvas.area.w * scale ) / 2.f );
+                            const ImVec2 origin = ImGui::GetCursorScreenPos();
+                            ImGui::Image( ( ImTextureID )( intptr_t )canvas.texture,
+                                          ImVec2( canvas.area.w * scale, canvas.area.h * scale ) );
+                            const ImVec2 cursor = ImGui::GetMousePos();
+                            const int x = static_cast<int>( ( cursor.x - origin.x ) / scale );
+                            const int y = static_cast<int>( ( cursor.y - origin.y ) / scale );
+                            if( ImGui::IsItemHovered() && ImGui::IsMouseClicked( ImGuiMouseButton_Left ) ) {
+                                for( auto it = canvas.widgets.rbegin(); it != canvas.widgets.rend(); ++it ) {
+                                    if( place_selected_panel ? selected_panel == it->id :
+                                        it->bounds.contains( x, y ) ) {
+                                        dragging_panel = *it;
+                                        selected_panel = it->id;
+                                        drag_offset = place_selected_panel ?
+                                                      ImVec2( it->bounds.w / 2.f, it->bounds.h / 2.f ) :
+                                                      ImVec2( x - it->bounds.x, y - it->bounds.y );
+                                        if( place_selected_panel ) {
+                                            hud_layout_draft->move( it->id, it->bounds, canvas.area,
+                                                                    x - drag_offset.x, y - drag_offset.y );
+                                        }
+                                        place_selected_panel = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            if( ImGui::IsItemHovered() && ImGui::IsMouseClicked( ImGuiMouseButton_Right ) ) {
+                                if( const auto *widget = widget_at( canvas, x, y ) ) {
+                                    size_panel = selected_panel = widget->id;
+                                    dragging_panel.reset();
+                                    place_selected_panel = false;
+                                    ImGui::OpenPopup( "##hud_component_size" );
+                                }
+                            }
+                            if( dragging_panel && ImGui::IsMouseDragging( ImGuiMouseButton_Left ) ) {
+                                hud_layout_draft->move( dragging_panel->id, dragging_panel->bounds, canvas.area,
+                                                        x - drag_offset.x, y - drag_offset.y );
+                            }
+                            if( !ImGui::IsMouseDown( ImGuiMouseButton_Left ) ) {
+                                dragging_panel.reset();
+                            }
+                            for( const auto &widget : canvas.widgets ) {
+                                if( selected_panel == widget.id ) {
+                                    const auto &box = widget.bounds;
+                                    ImGui::GetWindowDrawList()->AddRect(
+                                        ImVec2( origin.x + box.x * scale, origin.y + box.y * scale ),
+                                        ImVec2( origin.x + ( box.x + box.w ) * scale,
+                                                origin.y + ( box.y + box.h ) * scale ),
+                                        IM_COL32( 24, 133, 255, 255 ), 0.f, 0, 2.f );
+                                }
+                            }
+                        }
+                        if( size_panel && ImGui::BeginPopup( "##hud_component_size" ) ) {
+                            const panel id = *size_panel;
+                            ImGui::Text( "%s: %s", fp3d_hud_layout::label( id ), fp3d_ui::text( "Size", "大小" ) );
+                            ImGui::Separator();
+                            const int current = hud_layout_draft->scale( id );
+                            for( int size = 25; size <= 200; size += 25 ) {
+                                const std::string name = std::to_string( size ) + "%";
+                                if( ImGui::Selectable( name.c_str(), current == size ) ) {
+                                    hud_layout_draft->set_scale( id, size );
+                                }
+                                if( current == size ) {
+                                    ImGui::SetItemDefaultFocus();
+                                }
+                            }
+                            ImGui::EndPopup();
+                        }
+                    } else {
+                        ImGui::TextUnformatted( fp3d_ui::text( "Preview could not be rendered.",
+                                                              "无法绘制预览。" ) );
+                    }
+                }
+            }
+            ImGui::End();
+            ImGui::PopStyleColor( 5 );
+        }
+
         void draw_hud_page() {
+            if( ImGui::Button( fp3d_ui::text( "Edit UI Positions", "编辑 UI 位置" ), ImVec2( -1, 0 ) ) ) {
+                hud_layout_draft = fp3d_hud_layout::saved();
+            }
             using namespace fp3d_survival_transparency;
             int transparency = get_option<int>( option );
             ImGui::TextUnformatted( fp3d_ui::text( "Survival Menu Background Transparency", "生存菜单背景透明度" ) );
@@ -1789,7 +1951,9 @@ class mode_settings : public cataimgui::window
             ImGui::Separator();
             for( const auto &panel : fp3d_hud::panel_settings ) {
                 ImGui::PushID( panel.option );
-                int step = get_option<int>( panel.option ) / 25;
+                const auto id = fp3d_hud_layout::panel_for_scale_option( panel.option );
+                const auto &saved_layout = fp3d_hud_layout::saved();
+                int step = ( id ? saved_layout.scale( *id ) : get_option<int>( panel.option ) ) / 25;
                 const std::string format = std::to_string( step * 25 ) + "%%";
                 ImGui::TextUnformatted( panel.localized_label() );
                 ImGui::SameLine();
@@ -1801,12 +1965,23 @@ class mode_settings : public cataimgui::window
                 ImGui::SetNextItemWidth( -1 );
                 if( ImGui::SliderInt( "##hud_size", &step, 1, 8, format.c_str(),
                                      ImGuiSliderFlags_NoInput | ImGuiSliderFlags_AlwaysClamp ) ) {
-                    get_options().get_option( panel.option ).setValue( std::to_string( step * 25 ) );
-                    get_options().save();
+                    if( id && saved_layout.sizes[static_cast<int>( *id )] ) {
+                        auto draft = saved_layout;
+                        draft.set_scale( *id, step * 25 );
+                        fp3d_hud_layout::save( draft );
+                    } else {
+                        get_options().get_option( panel.option ).setValue( std::to_string( step * 25 ) );
+                        get_options().save();
+                    }
                 }
                 ImGui::PopID();
             }
             if( ImGui::Button( fp3d_ui::text( "Reset Scale", "恢复默认大小" ) ) ) {
+                auto draft = fp3d_hud_layout::saved();
+                if( draft.sizes != decltype( draft.sizes ){} ) {
+                    draft.sizes = {};
+                    fp3d_hud_layout::save( draft );
+                }
                 for( const auto &panel : fp3d_hud::panel_settings ) {
                     auto &option = get_options().get_option( panel.option );
                     option.setValue( option.getDefaultValue() );
@@ -2292,6 +2467,10 @@ class mode_settings : public cataimgui::window
 
         void draw() override {
             if( is_open ) {
+                if( hud_layout_draft ) {
+                    draw_hud_layout();
+                    return;
+                }
                 ImGui::SetNextWindowBgAlpha( .95f );
                 if( focus_window ) {
                     ImGui::SetNextWindowFocus();
@@ -2336,7 +2515,11 @@ class mode_settings : public cataimgui::window
                     const bool editing = ImGui::IsPopupOpen( nullptr, ImGuiPopupFlags_AnyPopupId ) ||
                                          ImGui::GetIO().WantTextInput;
                     const auto action = input.handle_input( 16 );
-                    if( action == "QUIT" && !editing ) {
+                    if( hud_layout_draft ) {
+                        if( action == "QUIT" && !editing ) {
+                            close_hud_layout();
+                        }
+                    } else if( action == "QUIT" && !editing ) {
                         finish( cancel );
                     } else if( action == "CONFIRM" && !editing && !ImGui::GetIO().NavActive ) {
                         apply_mode_settings();

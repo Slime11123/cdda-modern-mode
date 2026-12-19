@@ -13,6 +13,7 @@
 #include "avatar.h"
 #include "butchery_requirements.h"
 #include "calendar.h"
+#include "realtime_work_display.h"
 #include "cata_utility.h"
 #include "character.h"
 #include "creature_tracker.h"
@@ -1278,6 +1279,7 @@ std::optional<butcher_type> butcher_submenu( const std::vector<map_stack::iterat
     constexpr int num_butcher_types = static_cast<int>( butcher_type::NUM_TYPES );
 
     std::array<time_duration, num_butcher_types> cut_times;
+    std::array<int, num_butcher_types> cut_moves;
     std::array<bool, num_butcher_types> has_started;
     for( int bt_i = 0; bt_i < num_butcher_types; bt_i++ ) {
         const butcher_type bt = static_cast<butcher_type>( bt_i );
@@ -1301,8 +1303,13 @@ std::optional<butcher_type> butcher_submenu( const std::vector<map_stack::iterat
             }
         }
         cut_times[bt_i] = time_duration::from_moves( time_to_cut );
+        cut_moves[bt_i] = time_to_cut;
     }
     auto cut_time = [&]( butcher_type bt ) {
+        if( realtime::show_work_time() ) {
+            return realtime::work_time_text( cut_moves[static_cast<int>( bt )],
+                                             player_character.get_speed(), false );
+        }
         return to_string_clipped( cut_times[static_cast<int>( bt )] );
     };
     auto progress_str = [&]( butcher_type bt ) {

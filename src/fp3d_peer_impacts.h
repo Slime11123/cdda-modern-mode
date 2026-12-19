@@ -1,5 +1,7 @@
 #pragma once
 
+#include <chrono>
+#include <deque>
 #include <string>
 #include <vector>
 #include "coordinates.h"
@@ -19,5 +21,14 @@ void record_projectile( const std::vector<tripoint_abs_ms> &path, fp3d_projectil
 void share_combat_text( const Creature &source, const Creature &target, int damage,
                         game_message_type quality, const std::string &part, bool host_native );
 
-void record_creature_impact( const Creature &target, int damage, bool died = false );
+struct host_impact {
+    tripoint_abs_ms position;
+    int damage;
+    int hp;
+    int maximum;
+    std::chrono::steady_clock::time_point time;
+};
+const std::deque<host_impact> &host_impacts( std::chrono::steady_clock::time_point now );
+void record_creature_impact( const Creature &target, int damage, bool died = false,
+                             const Creature *source = nullptr );
 }

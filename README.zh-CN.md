@@ -6,7 +6,7 @@
 >
 > **非官方改编**　Slime11123 使用 OpenAI GPT 生成代码并辅助开发 Modern Mode 的新增功能，包括 3D 渲染、现代操作、实时玩法和多人联机。[改动与署名](docs/ATTRIBUTION.md)
 
-[English](README.md) · [**下载 Windows 游戏**](https://github.com/Slime11123/cdda-modern-mode/releases/tag/a0.8.1) · [提交问题反馈](https://github.com/Slime11123/cdda-modern-mode/issues) · [开发状态](docs/DEVELOPMENT_STATUS.md)
+[English](README.md) · [**下载 Windows 游戏**](https://github.com/Slime11123/cdda-modern-mode/releases/tag/a0.8.2) · [提交问题反馈](https://github.com/Slime11123/cdda-modern-mode/issues) · [开发状态](docs/DEVELOPMENT_STATUS.md)
 
 <p>
   <a href="https://github.com/Slime11123"><img src="https://avatars.githubusercontent.com/u/129589841?v=4" alt="Slime11123" width="48" height="48" align="middle"></a>
@@ -17,9 +17,9 @@ Modern Mode 是我在业余时间做着玩的个人项目。还有很多地方�
 
 ---
 
-## a0.8.1 · 修复现代实时世界无法进入的问题
+## a0.8.2 · 自定义 HUD、实时世界设置与联机交互
 
-修复了 a0.8.0 直接启动游戏后，在创建角色或读档时提示「此版本暂时无法游玩现代实时世界」的问题。打开「读取世界」，选中无角色的世界，点击「创建角色」可选择「新建角色」「读取保存角色」「随机角色」或「返回」。读取保存角色会使用已保存的角色模板。
+在 **F5 → HUD** 中拖动面板并调整大小，在生存菜单选择周围八格放置物品。已有实时世界也能调整互动时间倍率、一天时长和死亡不掉落。联机队友可以走到 ATM 和健身器材前操作，个人提示和受击反馈按玩家分别发送。
 
 全新安装默认使用 **2D 画面和现代键位**。按 **F5**，将画面模式改为 **3D** 并应用。已有设置会保留。
 
@@ -33,7 +33,7 @@ Modern Mode 是我在业余时间做着玩的个人项目。还有很多地方�
 
 > Windows x64 实验版。房间上限含房主共 10 人，已有同机四人测试记录。跨设备和十人满房尚未验证。此包未启用 EOS 房间码。直连数据未加密，请只和可信玩家联机。
 
-[下载 Windows x64 玩家包](https://github.com/Slime11123/cdda-modern-mode/releases/download/a0.8.1/CDDA-Modern-Mode-a0.8.1-Windows-x64.zip) · [详细更新日志](docs/RELEASE_NOTES_a0.8.1.md) · [联机指南](doc/MULTIPLAYER_PROVIDERS.md)
+[下载 Windows x64 玩家包](https://github.com/Slime11123/cdda-modern-mode/releases/download/a0.8.2/CDDA-Modern-Mode-a0.8.2-Windows-x64.zip) · [详细更新日志](docs/RELEASE_NOTES_a0.8.2.md) · [联机指南](doc/MULTIPLAYER_PROVIDERS.md)
 
 ## 在第一人称世界中体验 CDDA
 
@@ -88,7 +88,7 @@ Modern Mode 是我在业余时间做着玩的个人项目。还有很多地方�
 ## Windows x64 下载与安装
 
 1. 前往 [GitHub Releases 下载页面](https://github.com/Slime11123/cdda-modern-mode/releases)，选择最新版带 **Windows-x64** 名称的 ZIP。
-2. 将 ZIP **完整解压**到可写入的新文件夹，保留全部 DLL 以及 `data/`、`gfx/`、`lang/`、`playeranimations/`、`playermodels/`、`iris/` 目录。
+2. 将 ZIP **完整解压**到可写入的新文件夹，保留全部 DLL 以及 `data/`、`gfx/`、`lang/`、`playeranimations/`、`playermodels/` 目录。使用外部光影时，将 `Iris-Tools.zip` 解压到游戏根目录，确保 `iris/` 与 EXE 同级。
 3. **直接双击 `cataclysm-tiles.exe`**，即可启动游戏。
 4. 按 **F5**（2D 中也可按 F6）更改 2D/3D、控制方式、HUD 和光影质量。3D 世界中 **F6** 切换视角。升级前备份旧版 `user/` 存档与设置。
 

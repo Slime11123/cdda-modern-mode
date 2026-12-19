@@ -254,9 +254,22 @@ void projectile_attack( dealt_projectile_attack &attack, const projectile &proj_
 {
     const bool do_animation = get_option<bool>( "ANIMATION_PROJECTILES" );
 
-    double range = rl_dist( source, target_arg );
-
     creature_tracker &creatures = get_creature_tracker();
+    attack.proj = proj_arg;
+    attack.last_hit_critter = nullptr;
+    attack.dealt_dam = dealt_damage_instance();
+    attack.end_point = source;
+    // Distinct continuous positions may project to one tile. There is no
+    // trajectory to roll, and a modal debug prompt would stop the live world.
+    if( source == target_arg ) {
+        attack.missed_by = 1.0;
+        if( !creatures.continuous_projection() ) {
+            debugmsg( "Projectile_attack targeted own square." );
+        }
+        return;
+    }
+
+    double range = rl_dist( source, target_arg );
     const bool continuous_fx = creatures.continuous_projection() && here == &reality_bubble();
     Creature *target_critter = creatures.creature_at( target_arg );
     double target_size;
@@ -286,17 +299,7 @@ void projectile_attack( dealt_projectile_attack &attack, const projectile &proj_
 
     // TODO: move to-hit roll back in here
 
-    attack.proj = proj_arg;
-    attack.last_hit_critter = nullptr;
-    attack.dealt_dam = dealt_damage_instance();
-    attack.end_point = source;
     attack.missed_by = aim.missed_by;
-
-    // No suicidal shots
-    if( source == target_arg ) {
-        debugmsg( "Projectile_attack targeted own square." );
-        return;
-    }
 
     projectile &proj = attack.proj;
     const auto &proj_effects = proj.proj_effects;

@@ -1493,7 +1493,12 @@ void Character::react_to_felt_pain( int intensity )
         return;
     }
     if( uistate.distraction_pain && is_avatar() && intensity >= 2 ) {
-        g->cancel_activity_or_ignore_query( distraction_type::pain, _( "Ouch, something hurts!" ) );
+        if( this == &get_avatar() ) {
+            const realtime::scoped_player_messages personal( this );
+            g->cancel_activity_or_ignore_query( distraction_type::pain, _( "Ouch, something hurts!" ) );
+        } else {
+            add_msg_if_player( m_warning, _( "Ouch, something hurts!" ) );
+        }
     }
     // Only a large pain burst will actually wake people while sleeping.
     if( has_effect( effect_sleep ) && get_effect( effect_sleep ).get_duration() > 0_turns &&
@@ -8508,7 +8513,7 @@ void Character::apply_damage( Creature *source, bodypart_id hurt, int dam,
     mod_part_hp_cur( part_to_damage, - dam_to_bodypart );
 #if defined(TILES) && defined(ENABLE_FP3D_PEER_IMPACTS)
     if( is_npc() && dam_to_bodypart > 0 ) {
-        fp3d_multiplayer::record_creature_impact( *this, dam_to_bodypart );
+        fp3d_multiplayer::record_creature_impact( *this, dam_to_bodypart, false, source );
     }
 #endif
     if( dam_to_bodypart > 0 && activity.realtime_lesson() && get_creature_tracker().continuous_projection() ) {
@@ -8798,16 +8803,23 @@ void Character::on_hurt( Creature *source, bool disturb /*= true*/ )
         if( !is_npc() && !has_effect( effect_narcosis ) &&
             ( uistate.distraction_attack ||
               ( is_avatar() && get_creature_tracker().continuous_projection() ) ) ) {
-            if( source != nullptr ) {
-                if( sees( here, *source ) ) {
-                    g->cancel_activity_or_ignore_query( distraction_type::attacked,
-                                                        string_format( _( "You were attacked by %s!" ), source->disp_name() ) );
-                } else {
-                    g->cancel_activity_or_ignore_query( distraction_type::attacked,
-                                                        _( "You were attacked by something you can't see!" ) );
+            const std::string warning = !source ? _( "You were hurt!" ) :
+                                        sees( here, *source ) ?
+                                        string_format( _( "You were attacked by %s!" ), source->disp_name() ) :
+                                        _( "You were attacked by something you can't see!" );
+            if( is_avatar() && this != &get_avatar() ) {
+                // Do not call host UI shortcuts, even while stopping the guest's route.
+                const realtime::scoped_player_messages personal( this );
+                add_msg_if_player( m_warning, warning );
+                if( has_destination() ) {
+                    clear_destination();
+                }
+                if( activity ) {
+                    cancel_activity();
                 }
             } else {
-                g->cancel_activity_or_ignore_query( distraction_type::attacked, _( "You were hurt!" ) );
+                const realtime::scoped_player_messages personal( this );
+                g->cancel_activity_or_ignore_query( distraction_type::attacked, warning );
             }
         }
     }
@@ -9344,7 +9356,9 @@ void Character::cancel_activity()
         activity.allow_distractions();
         backlog.push_front( activity );
     }
-    sfx::end_activity_sounds(); // kill activity sounds when canceled
+    if( !is_avatar() || this == &get_avatar() ) {
+        sfx::end_activity_sounds(); // The local audio stream does not belong to a guest.
+    }
     activity = player_activity();
 }
 
@@ -11773,6 +11787,13 @@ bool realtime::sees_tile( const Character &viewer, const map &area, const tripoi
     }
     const int range = std::max( 1, viewer.sight_range( area.ambient_light_at( tile ) ) );
     return area.sees( from, tile, range );
+}
+
+bool realtime::sees_creature_sprite( const Character &viewer, const map &area, const Creature &actor )
+{
+    return get_creature_tracker().continuous_projection() && !viewer.is_blind() &&
+           !actor.is_dead_state() && actor.posz() == viewer.posz() &&
+           area.inbounds( actor.pos_bub( area ) ) && viewer.sees( area, actor );
 }
 
 bool Character::sees( const map &here, const tripoint_bub_ms &t, bool, int ) const

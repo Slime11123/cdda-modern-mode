@@ -8,6 +8,7 @@
 #include "avatar.h"
 #include "cata_utility.h"
 #include "calendar.h"
+#include "realtime_work_display.h"
 #include "crafting.h"
 #include "color.h"
 #include "crafting_gui.h"
@@ -185,8 +186,8 @@ std::string make_details( const recipe_id &id, const avatar &crafter, int batch_
     }
     scoped_rng_restore restore_rng;
     std::string result = ( batch_size == 1 ? fp3d_ui::text( "Single Batch", "单批" ) : std::to_string( batch_size ) + fp3d_ui::text( " batches", "批" ) ) +
-                         std::string( fp3d_ui::text( "Estimated time: ", "预计耗时：" ) ) + to_string( time_duration::from_moves(
-                                 crafter.expected_time_to_craft( *id, batch_size ) ) ) + "\n";
+                         std::string( fp3d_ui::text( "Estimated time: ", "预计耗时：" ) ) +
+                         realtime::craft_time_text( crafter, *id, batch_size ) + "\n";
     for( const auto &skill : id->required_skills ) {
         result += fp3d_ui::text( "Required skills: ", "所需技能：" ) + skill.first->name() + " " + std::to_string( skill.second ) + "\n";
     }

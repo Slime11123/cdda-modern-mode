@@ -121,6 +121,8 @@ struct combat_intent {
     bool cycle_fire_mode = false;
     // Present only for a local 3D first-/third-person aiming camera.
     std::optional<double> aim_camera_pitch_degrees;
+    // A sprite click must never silently retarget to another nearby monster.
+    entity_id melee_target;
 };
 
 struct player_command {

@@ -134,6 +134,56 @@ void movement_mesh( int variant, int frame, bool mirror, bool atlas, Emit emit,
     constexpr float push[] = { 1, .75f, .5f, .25f, 0, -.25f, -.5f, -.75f,
                                -1, -.92f, -.7f, -.38f, 0, .38f, .7f, .92f };
     const auto raised = [&]( int n ) { return std::max( 0.f, -wave[n] ); };
+    if( ultica && zombie_dog( p.id ) ) {
+        // Forepaws catch the body, then hind paws drive it forward.
+        // Extended and gathered suspension occur between contacts.
+        constexpr int reach[] = { 5, 3, 1, -1, -3, -5, -6, -6, -5, -4, -2, 0, 2, 4, 5, 6 };
+        constexpr int lift[] = { 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 5, 4, 3, 3, 2, 1 };
+        constexpr int spine[] = { 0, 1, 1, 0, 0, -1, -1, 0 };
+        const int bob_y = spine[frame % 8];
+        const auto &rig = ultica_poses[variant - first_ultica];
+        // The Chibi brute's near paw passes underneath the open jaw.
+        const bool under_jaw = rig.silhouette == 0x81112c3fu;
+        int edge = 0;
+        for( int j = 0; j < rig.count; ++j ) {
+            const auto &paw = rig.feet[j];
+            // Keep hanging jaws, exposed viscera and tails with the torso.
+            // The hulking dog's translucent ground shadow sits between its legs.
+            const bool shadow = rig.silhouette == 0x37fd5e9eu && j == 1;
+            // Omit the Chibi ground shading between paws from the limb mesh.
+            if( j == 0 || ( !under_jaw && rig.silhouette != 0xddcd5537u ) ) {
+                piece( edge, p.hip, paw.left, H, 0, shadow ? 0 : bob_y );
+            }
+            edge = paw.right;
+            const bool hind = j < rig.count / 2;
+            const bool far = rig.count == 4 && j % 2 == 1;
+            const int n = ( frame + ( hind ? 8 : 0 ) + ( far ? 2 : 0 ) ) % 16;
+            const int length = paw.sole - p.hip;
+            const int limit = rig.reach_limit ? rig.reach_limit : 9;
+            const int stride = std::clamp( px( length * .8f ), 3, limit );
+            const int dx = px( stride * reach[n] / 6.f );
+            const int up = std::max( -bob_y, px( length * lift[n] * .09f ) );
+            // Follow the hip at the top and keep the foot intact at the bottom.
+            const int bands = std::min( 5, length );
+            for( int k = 0; k < bands; ++k ) {
+                const float f = static_cast<float>( k ) / std::max( 1, bands - 1 );
+                const int top = p.hip + length * k / bands;
+                const int bottom = p.hip + length * ( k + 1 ) / bands + ( k + 1 < bands ? 1 : 0 );
+                const int bend = px( ( hind ? -1.f : 1.f ) * up * f * ( 1 - f ) );
+                const int right = under_jaw && !hind && top >= 26 ? 27 : paw.right;
+                piece( paw.left, top, right, bottom, px( dx * f ) + bend,
+                       px( std::min( 0, bob_y ) * ( 1 - f ) - up * f ) );
+            }
+        }
+        if( under_jaw ) {
+            piece( edge, p.hip, W, 26, 0, bob_y );
+            piece( 27, 26, W, H, 0, bob_y );
+        } else {
+            piece( edge, p.hip, W, H, 0, bob_y );
+        }
+        piece( 0, 0, W, p.hip, 0, bob_y );
+        return;
+    }
     if( ultica && p.hip ) {
         const auto &rig = ultica_poses[variant - first_ultica];
         const bool four = p.motion == gait::trot || p.motion == gait::scuttle;

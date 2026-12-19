@@ -1,4 +1,7 @@
 #include "fp3d_inventory.h"
+#include "fp3d_placement.h"
+#include "fp3d_hotbar.h"
+#include "fp3d_peer_inventory.h"
 #include "fp3d_ui_language.h"
 #include "realtime_item_work.h"
 #include "fp3d_hud.h"
@@ -38,6 +41,112 @@
 #include "vpart_position.h"
 #include "units.h"
 #include "weather.h"
+
+TEST_CASE( "survival_placement_reaches_each_neighbor_without_touching_the_center",
+           "[fp3d][place_nearby]" )
+{
+    clear_avatar();
+    clear_map();
+    set_time_to_day();
+    avatar &you = get_avatar();
+    map &here = get_map();
+    const tripoint_bub_ms feet( 65, 65, 0 );
+    you.setpos( here, feet );
+    REQUIRE( you.wear_item( item( itype_id( "backpack" ) ), false ) );
+    here.build_map_cache( 0, true );
+    here.update_visibility_cache( 0 );
+    const auto tiles = fp3d_inventory::placement_tiles( you, here );
+    REQUIRE( tiles.size() == 8 );
+    for( const auto &tile : tiles ) {
+        const auto p = here.get_bub( tile.position );
+        REQUIRE( p != feet );
+        REQUIRE( p.z() == feet.z() );
+        CHECK_FALSE( tile.cargo );
+        REQUIRE( here.i_at( p ).empty() );
+        const auto stone = you.i_add( item( itype_id( "rock" ) ) );
+        REQUIRE( stone );
+        fp3d_inventory::operation move;
+        move.kind = fp3d_inventory::operation_kind::place;
+        move.destination_tile = tile.position;
+        move.strict_destination = true;
+        move.items.emplace_back( stone, 1 );
+        REQUIRE( fp3d_inventory::execute( move, you, here ) );
+        process_activity( you );
+        CHECK( here.i_at( p ).size() == 1 );
+        CHECK( here.i_at( feet ).empty() );
+    }
+    const auto wall = feet + tripoint_rel_ms::north;
+    here.ter_set( wall, ter_str_id( "t_wall" ) );
+    here.build_map_cache( 0, true );
+    here.update_visibility_cache( 0 );
+    const auto updated = fp3d_inventory::placement_tiles( you, here );
+    CHECK( std::none_of( updated.begin(), updated.end(), [&]( const auto &tile ) {
+        return tile.position == here.get_abs( wall );
+    } ) );
+}
+
+TEST_CASE( "guest_placement_binds_the_displayed_stack_and_diagonal_tile", "[fp3d][place_nearby]" )
+{
+    using namespace fp3d_multiplayer;
+    clear_avatar();
+    clear_map();
+    set_time_to_day();
+    auto &here = get_map();
+    const tripoint_bub_ms feet( 62, 60, 0 );
+    const auto diagonal = feet + point( 1, -1 );
+    avatar guest;
+    guest.set_body();
+    guest.normalize();
+    guest.setpos( here, feet );
+    item rounds( itype_id( "9mm" ), calendar::turn, 10 );
+    // The admission server assigns persistent IDs in a live room.
+    rounds.realtime_item_id = 98123;
+    guest.set_wielded_item( rounds );
+    here.build_map_cache( 0, true );
+    here.update_visibility_cache( 0 );
+    fp3d_inventory::hotbar bar;
+    const fp3d_inventory::scoped_hotbar use( bar );
+    inventory_session server;
+    inventory_snapshot menu;
+    REQUIRE( menu.read( server.handle( guest, here, "open" ) ) );
+    REQUIRE( menu.details.size() == 1 );
+    const auto found = std::find_if( menu.placements.begin(), menu.placements.end(),
+    [&]( const auto &tile ) { return tile.position == here.get_abs( diagonal ); } );
+    REQUIRE( found != menu.placements.end() );
+    menu.request( 0, "place", static_cast<int>( found - menu.placements.begin() ), 3 );
+    REQUIRE_FALSE( menu.pending.empty() );
+    bool success = false;
+    SECTION( "partial stack and replay" ) {
+        success = true;
+    }
+    SECTION( "tile replaced" ) {
+        here.ter_set( diagonal, ter_str_id( "t_wall" ) );
+    }
+    SECTION( "guest moved while choosing" ) {
+        guest.setpos( here, feet + tripoint_rel_ms::east );
+    }
+    SECTION( "stack changed while choosing" ) {
+        guest.get_wielded_item()->realtime_item_id++;
+    }
+    server.next_request = {};
+    inventory_snapshot reply;
+    REQUIRE( reply.read( server.handle( guest, here, menu.pending ) ) );
+    INFO( reply.feedback );
+    CHECK( reply.feedback.empty() == success );
+    if( success ) {
+        REQUIRE( here.i_at( diagonal ).size() == 1 );
+        CHECK( here.i_at( diagonal ).begin()->charges == 3 );
+        server.next_request = {};
+        inventory_snapshot replay;
+        REQUIRE( replay.read( server.handle( guest, here, menu.pending ) ) );
+        CHECK_FALSE( replay.feedback.empty() );
+    } else {
+        CHECK( here.i_at( diagonal ).empty() );
+    }
+    REQUIRE( guest.get_wielded_item() );
+    CHECK( guest.get_wielded_item()->charges == ( success ? 7 : 10 ) );
+    CHECK( here.i_at( feet ).empty() );
+}
 
 TEST_CASE( "live_liquid_menu_keeps_ground_separate_from_storage",
            "[fp3d][inventory][realtime_native]" )
@@ -1591,6 +1700,76 @@ TEST_CASE( "fp3d_batch_vehicle_transfer_does_not_drop_items_that_cannot_fit",
     CHECK( here.i_at( destination ).empty() );
     REQUIRE( cargo->items().size() == 1 );
     CHECK( cargo->items().begin()->typeId() == itype_id( "bandages" ) );
+}
+
+TEST_CASE( "live_corpse_loot_expands_in_solo_and_guest_inventory",
+           "[fp3d][inventory][corpse_loot]" )
+{
+    clear_avatar();
+    clear_map();
+    set_time_to_day();
+    auto &tracker = get_creature_tracker();
+    const bool previous = tracker.continuous_projection();
+    tracker.set_continuous_projection( true );
+    on_out_of_scope restore( [&] { tracker.set_continuous_projection( previous ); } );
+    auto &here = get_map();
+    auto &you = get_avatar();
+    const tripoint_bub_ms feet( 65, 65, 0 );
+    you.setpos( here, feet );
+    here.build_map_cache( 0, true );
+    here.update_visibility_cache( 0 );
+    auto body = item::make_corpse( mtype_id( "mon_zombie" ), calendar::turn );
+    const itype_id loot_type( "rock" );
+    const itype_id dissection_type( "2x4" );
+    body.force_insert_item( item( loot_type ), pocket_type::CONTAINER );
+    body.force_insert_item( item( dissection_type ), pocket_type::CORPSE );
+    auto &corpse = here.add_item_or_charges( feet, body );
+    item_location owner( map_cursor( feet ), &corpse );
+    const auto loot = corpse.all_items_top( pocket_type::CONTAINER );
+    const auto dissection = corpse.all_items_top( pocket_type::CORPSE );
+    REQUIRE( loot.size() == 1 );
+    REQUIRE( dissection.size() == 1 );
+    CHECK( fp3d_inventory::accessible( item_location( owner, loot.front() ), you, here ) );
+    CHECK_FALSE( realtime::open_storage_root( item_location( owner, dissection.front() ) ) );
+    CHECK( realtime::insertion_pocket( you, owner, item( loot_type ), -1 ) == -1 );
+    const auto tile = here.get_abs( feet );
+    for( const bool pickup : { false, true } ) {
+        CAPTURE( pickup );
+        const auto view = fp3d_inventory::capture( you, here,
+                          pickup ? std::optional<tripoint_abs_ms>( tile ) : std::nullopt, pickup );
+        const auto pocket = std::find_if( view.groups.begin(), view.groups.end(),
+        [&]( const auto &group ) { return group.container == owner; } );
+        REQUIRE( pocket != view.groups.end() );
+        REQUIRE( pocket->entries.size() == 1 );
+        CHECK( view.entries[pocket->entries.front()].location->typeId() == loot_type );
+    }
+
+    using namespace fp3d_multiplayer;
+    avatar guest;
+    guest.set_body();
+    guest.normalize();
+    guest.setpos( here, feet );
+    fp3d_inventory::hotbar bar;
+    const fp3d_inventory::scoped_hotbar use( bar );
+    for( const bool pickup : { false, true } ) {
+        CAPTURE( pickup );
+        inventory_session server;
+        const std::string request = pickup ?
+                                    "{\"verb\":\"browse\",\"x\":" + std::to_string( tile.x() ) +
+                                    ",\"y\":" + std::to_string( tile.y() ) +
+                                    ",\"z\":" + std::to_string( tile.z() ) + "}" : "open";
+        inventory_snapshot menu;
+        REQUIRE( menu.read( server.handle( guest, here, request ) ) );
+        const auto remote = std::find_if( menu.details.begin(), menu.details.end(),
+        []( const auto &detail ) { return detail.sprite == "corpse"; } );
+        REQUIRE( remote != menu.details.end() );
+        REQUIRE( remote->pockets.size() == 1 );
+        const auto &pocket = menu.view.groups[remote->pockets.front()];
+        REQUIRE( pocket.entries.size() == 1 );
+        REQUIRE( server.items.at( pocket.entries.front() ) );
+        CHECK( server.items.at( pocket.entries.front() )->typeId() == loot_type );
+        CHECK( fp3d_inventory::accessible( server.items.at( pocket.entries.front() ), guest, here ) );
+    }
 }
 
 TEST_CASE( "realtime_inventory_insertion_obeys_open_pockets_and_live_counts",

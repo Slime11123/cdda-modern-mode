@@ -48,6 +48,7 @@
 #include "realtime_regions.h"
 #include "realtime_corpse_work.h"
 #include "realtime_scent.h"
+#include "realtime_spell_cast.h"
 #include "npc_speech.h"
 #include "realtime_hearing.h"
 #include "realtime_messages.h"
@@ -154,6 +155,7 @@ std::string room_rules( const WORLD &world )
             return {};
         }
         field( std::to_string( sim.day_minutes ) );
+        field( std::to_string( sim.interaction_rate ) );
         field( sim.keep_inventory_on_death ? "retain" : "drop" );
         for( const auto &entry : room_options( world ) ) {
             field( entry.first );
@@ -216,6 +218,7 @@ std::string character_list( const WORLD &world, const std::string &owner, const 
     };
     option( "WORLD_SIMULATION_MODE", "modern_realtime" );
     option( "REALTIME_DAY_MINUTES", std::to_string( world.simulation_settings().day_minutes ) );
+    option( "REALTIME_INTERACTION_RATE", std::to_string( world.simulation_settings().interaction_rate ) );
     option( "MULTIPLAYER_KEEP_INVENTORY", world.simulation_settings().keep_inventory_on_death ? "true" : "false" );
     for( const auto &entry : room_options( world ) ) {
         option( entry.first, entry.second );
@@ -310,7 +313,7 @@ struct admission_server::active_guest {
     bool resend_creatures = false;
     peer_map terrain;
     std::map<std::uint64_t, player_outfit> outfits;
-    std::deque<std::string> notices;
+
     std::uint64_t audio_sequence = 0;
     std::optional<peer_environment> environment;
     clock_type::time_point next_hud{};
@@ -392,16 +395,21 @@ void admission_server::publish( active_guest &viewer, const std::string &key )
             send_message( key, kind::inventory, closed );
         }
     };
-    if( now < viewer.next_poses || !tilecontext ) {
+    const auto tick = authority.time().tick.value;
+    const bool hybrid = fp3d_lan::hybrid( key );
+    // A wall-clock deadline can fall just after a simulation step. Don't
+    // skip that tick or consume the next tick's slot on a redraw.
+    const bool fresh_motion = hybrid && tick > viewer.fast_tick;
+    if( !tilecontext || ( !fresh_motion && now < viewer.next_poses ) ) {
         publish_map();
         return;
     }
-    const auto period = std::chrono::milliseconds( 50 );
-    viewer.next_poses = viewer.next_poses + period <= now ? now + period : viewer.next_poses + period;
-    const auto tick = authority.time().tick.value;
-    const bool hybrid = fp3d_lan::hybrid( key );
+    if( now >= viewer.next_poses ) {
+        const auto period = std::chrono::milliseconds( 50 );
+        viewer.next_poses = viewer.next_poses + period <= now ? now + period : viewer.next_poses + period;
+    }
     auto cars = chassis_motion( *viewer.player, area, viewer.terrain );
-    if( hybrid && tick > viewer.fast_tick ) {
+    if( fresh_motion ) {
         using namespace fp3d_net;
         const auto link = fp3d_lan::traffic_stats( key );
         const bool pressure = link.loss >= 5 || link.jitter > 35 || link.tcp_pending > 65536;
@@ -515,7 +523,8 @@ void admission_server::publish( active_guest &viewer, const std::string &key )
     }
     // Send transforms for known entities before building/compressing a map update.
     publish_map();
-    if( hybrid && !viewer.resend_creatures && viewer.notices.empty() &&
+    if( hybrid && !viewer.resend_creatures && !realtime::guest_notice( *viewer.player ) &&
+        viewer.terrain.payment_warning == realtime::spell_refusal::none &&
         now < viewer.next_hud && now < viewer.next_reliable &&
         viewer.player->is_dead_state() == ( viewer.death_tick != 0 ) ) {
         return;
@@ -788,20 +797,14 @@ void admission_server::publish( active_guest &viewer, const std::string &key )
         }
     }
     out.end_array();
-    bool notice = false;
-    if( !viewer.notices.empty() ) {
-        std::ostringstream encoded;
-        JsonOut value( encoded );
-        value.write( viewer.notices.front() );
-        // Respect the control channel's 16 KiB limit, including JSON escaping.
-        if( encoded.tellp() > 15000 ) {
-            viewer.notices.pop_front();
-        } else if( static_cast<std::streamoff>( buffer.tellp() ) +
-                   static_cast<std::streamoff>( encoded.tellp() ) + 32 < 16384 ) {
-            out.member( "notice", viewer.notices.front() );
-            notice = true;
-        }
+    // One pending result per caster. Clear it only after reliable enqueue.
+    using realtime::spell_refusal;
+    const auto refusal = viewer.terrain.payment_warning;
+    if( refusal != spell_refusal::none ) {
+        out.member( "spell_refusal", refusal == spell_refusal::tools ? "tools" :
+                    refusal == spell_refusal::bionic ? "bionic" : "changed" );
     }
+
     const auto effects = sounds::pending_effects( *viewer.player );
     if( !effects.empty() ) {
         out.member( "audio_seq", viewer.audio_sequence + 1 );
@@ -820,14 +823,16 @@ void admission_server::publish( active_guest &viewer, const std::string &key )
         }
         out.end_array();
     }
+    const bool notice = write_guest_notice( out, *viewer.player, static_cast<size_t>( buffer.tellp() ) );
     out.end_object();
     if( send_message( key, kind::poses, buffer.str() ) ) {
+        viewer.terrain.payment_warning = spell_refusal::none;
         if( !effects.empty() ) {
             ++viewer.audio_sequence;
             sounds::consume_effects( *viewer.player, effects.size() );
         }
         if( notice ) {
-            viewer.notices.pop_front();
+            realtime::consume_guest_notice( *viewer.player );
         }
         viewer.environment = std::move( next_environment );
         viewer.outfits = std::move( visible_outfits );
@@ -1056,22 +1061,36 @@ bool admission_server::save_guest( active_guest &guest, realtime::pending_game_s
            guest.terrain.save_memory( dir, r.id, pending );
 }
 
-bool admission_server::notify_event( const avatar *target, const std::string &message )
+bool write_guest_notice( JsonOut &out, const avatar &recipient, size_t packet_size )
+{
+    const auto *notice = realtime::guest_notice( recipient );
+    if( !notice ) {
+        return false;
+    }
+    if( notice->size() > 15000 ) {
+        // Do not let an invalid notice block this recipient's queue.
+        realtime::consume_guest_notice( recipient );
+        return false;
+    }
+    std::ostringstream encoded;
+    JsonOut value( encoded );
+    value.write( *notice );
+    // Use the ordered poses stream's actual limit, not the generic control packet limit.
+    if( packet_size + static_cast<size_t>( encoded.tellp() ) + 32 > fp3d_net::channel::poses_payload_limit ) {
+        return false;
+    }
+    out.member( "notice", *notice );
+    return true;
+}
+
+bool admission_server::broadcast_event( const std::string &message )
 {
     if( !running_server || session_phase() != phase::hosting ) {
         return false;
     }
-    // A global event belongs to everyone. A personal warning must not leak
-    // another character's situation into the rest of the group's logs.
-    for( auto &entry : running_server->guests ) {
-        auto &guest = *entry.second;
-        if( !target || guest.player.get() == target ) {
-            auto &queue = guest.notices;
-            if( queue.size() == 64 ) {
-                queue.pop_front();
-            }
-            queue.push_back( message );
-        }
+    // Only callers with an explicit public event use this path.
+    for( const auto &entry : running_server->guests ) {
+        realtime::queue_guest_notice( *entry.second->player, message );
     }
     return true;
 }
@@ -1337,6 +1356,42 @@ void admission_server::publish_roster()
     }
 }
 
+// Sample only the newest held intent just before the fixed step consumes
+// commands. Reliable actions stay in service(), in order and on the game thread.
+void admission_server::collect_motion()
+{
+    const auto tick = authority.time().tick.value;
+    for( const auto &[key, active] : guests ) {
+        auto &guest = *active;
+        if( guest.leaving || guest.player->is_dead_state() || !transport_open( key ) ) {
+            continue;
+        }
+        const auto packet = fp3d_lan::receive_fast( key );
+        if( !packet || packet->type != fp3d_net::fast_kind::input ||
+            packet->tick > tick || tick - packet->tick > 16 ) {
+            continue;
+        }
+        const auto held = fp3d_net::decode_input( packet->bytes );
+        if( !held || held->version > authority.state_version() ) {
+            continue;
+        }
+        realtime::player_command command;
+        command.sequence = held->sequence;
+        command.observed_tick.value = packet->tick;
+        command.observed_version = held->version;
+        command.movement.x = held->x;
+        command.movement.y = held->y;
+        command.movement.stance = static_cast<realtime::movement_stance>( held->stance );
+        command.movement.brake = held->brake && guest.player->controlling_vehicle;
+        command.movement.heading_degrees = held->camera;
+        command.view_heading_degrees = std::remainder(
+            std::atan2( held->y, held->x ) * 57.295779513 + held->camera, 360. );
+        if( session.submit( guest.endpoint, command ) ) {
+            authority.set_guest_active( guest.endpoint, true );
+        }
+    }
+}
+
 void admission_server::service()
 {
     if( !initialized() || !view().host || !world_generator->active_world ) {
@@ -1402,34 +1457,6 @@ void admission_server::service()
             }
             const auto request = receive_message( key );
             if( !request ) {
-                // Keep TCP edges in order. The UDP decoder has no action, item,
-                // position or combat fields and feeds the same authority as TCP.
-                if( active != guests.end() && !active->second->player->is_dead_state() ) {
-                    auto &guest = *active->second;
-                    const auto packet = fp3d_lan::receive_fast( key );
-                    if( packet && packet->type == fp3d_net::fast_kind::input ) {
-                        const auto held = fp3d_net::decode_input( packet->bytes );
-                        const auto tick = authority.time().tick.value;
-                        if( held && packet->tick <= tick && tick - packet->tick <= 16 &&
-                            held->version <= authority.state_version() ) {
-                            realtime::player_command command;
-                            command.sequence = held->sequence;
-                            command.observed_tick.value = packet->tick;
-                            command.observed_version = held->version;
-                            command.movement.x = held->x;
-                            command.movement.y = held->y;
-                            command.movement.stance = static_cast<realtime::movement_stance>( held->stance );
-                            command.movement.brake = held->brake && guest.player->controlling_vehicle;
-                            command.movement.heading_degrees = held->camera;
-                            command.view_heading_degrees = std::remainder(
-                                std::atan2( held->y, held->x ) * 57.295779513 + held->camera, 360. );
-                            if( session.submit( guest.endpoint, command ) ) {
-                                guest.next_command = now + std::chrono::milliseconds( 10 );
-                                authority.set_guest_active( guest.endpoint, true );
-                            }
-                        }
-                    }
-                }
                 break;
             }
             if( request->type == kind::roster && !guests.count( key ) ) {
@@ -1560,6 +1587,16 @@ void admission_server::service()
                             command.combat.primary_pressed = primary[1].get_bool();
                             command.combat.primary_held = primary[2].get_bool();
                             command.view_heading_degrees = bearing;
+                        }
+                        if( obj.has_member( "melee_target" ) ) {
+                            const auto id = obj.get_member( "melee_target" ).get_uint64();
+                            if( obj.has_member( "aim" ) || ( !command.combat.primary_pressed &&
+                                !command.combat.primary_held ) || !id ||
+                                guest.sent_creatures.z != guest.player->posz() ||
+                                !guest.sent_creatures.positions.count( id ) ) {
+                                continue;
+                            }
+                            command.combat.melee_target.value = id;
                         }
                         command.combat.cycle_fire_mode = obj.get_bool( "cycle_mode", false );
                         if( obj.has_member( "aim" ) ) {

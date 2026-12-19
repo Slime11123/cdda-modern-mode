@@ -4,8 +4,10 @@
 #include <memory>
 
 #include "activity_actor_definitions.h"
+#include "realtime_corpse_work.h"
 #include "realtime_item_work.h"
 #include "fp3d_ui_language.h"
+#include "fp3d_workout.h"
 #include "activity_handlers.h"
 #include "activity_type.h"
 #include "avatar.h"
@@ -287,6 +289,18 @@ void player_activity::start_or_resume( Character &who, bool resuming )
     if( !resuming && realtime_work_id ) {
         // A new assignment can be a copy of a still-active job.
         realtime_work_id = 0;
+    }
+    // Native selections can outlive the menu that listed the corpse. Refuse
+    // a late reservation before the next guest tick sees a competing worker.
+    if( actor && who.is_avatar() && get_creature_tracker().continuous_projection() ) {
+        if( const auto *job = dynamic_cast<const butchery_activity_actor *>( get_actor() ) ) {
+            const auto *target = job->current_corpse();
+            if( target && *target && realtime::corpse_in_use( **target, &who ) ) {
+                who.add_msg_if_player( m_info, _( "The item is no longer available." ) );
+                set_to_null();
+                return;
+            }
+        }
     }
     if( actor && !resuming ) {
         actor->start( *this, who );
@@ -612,6 +626,13 @@ bool player_activity::can_resume_with( const player_activity &other, const Chara
         ( ( other.realtime_lesson() || activity_handlers::shared_game( other ) ) &&
           get_creature_tracker().continuous_projection() ) ) {
         return false;
+    }
+
+    // A new workout actor defaults to light until start() reads the menu
+    // choice. Compare that choice before the generic activity-id check.
+    if( other.id() == ACT_WORKOUT_LIGHT && other.get_str_value( 0 ) == "peer_workout_choice" &&
+        who.is_avatar() && get_creature_tracker().continuous_projection() ) {
+        return fp3d_workout::can_resume( *this, other, who );
     }
 
     if( id() != other.id() ) {

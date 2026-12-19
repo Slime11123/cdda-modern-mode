@@ -1,5 +1,6 @@
 #include "fp3d_ui_language.h"
 #include "fp3d_hotbar.h"
+#include "fp3d_placement.h"
 #include "fp3d_crafting.h"
 #if defined(TILES) && defined(ENABLE_FP3D)
 #include <algorithm>
@@ -10,6 +11,7 @@
 #include <utility>
 #include "activity_actor_definitions.h"
 #include "creature_tracker.h"
+#include "realtime_corpse_work.h"
 #include "realtime_item_work.h"
 #include "realtime_maple.h"
 #include "realtime_sight.h"
@@ -387,6 +389,34 @@ static bool sees_nearby_items( const avatar &you, const map &here, const tripoin
     return p == from || here.sees( from, p, 1 );
 }
 
+std::vector<placement_tile> placement_tiles( const avatar &who, map &here )
+{
+    std::vector<placement_tile> result;
+    if( who.is_blind() || who.is_dead_state() || who.in_sleep_state() ) {
+        return result;
+    }
+    const auto origin = who.pos_bub( here );
+    for( const auto &tile : here.points_in_radius( origin, 1 ) ) {
+        if( tile == origin || tile.z() != origin.z() || !here.inbounds( tile ) ||
+            !sees_nearby_items( who, here, tile ) || !here.accessible_items( tile ) ||
+            !here.could_see_items( tile, who ) ) {
+            continue;
+        }
+        const auto cargo = here.veh_at( tile ).cargo();
+        if( cargo && !cargo->part().is_broken() && !cargo->part().is_cleaner_on() ) {
+            if( !who.in_vehicle || &cargo->vehicle() == realtime::passenger_vehicle( here, who ) ) {
+                result.push_back( { here.get_abs( tile ), cargo->info().name(),
+                                    static_cast<int>( cargo->items().size() ), true } );
+            }
+        } else if( !who.in_vehicle && here.can_put_items_ter_furn( tile ) &&
+                   here.has_floor( tile ) && !here.has_flag( ter_furn_flag::TFLAG_DESTROY_ITEM, tile ) ) {
+            result.push_back( { here.get_abs( tile ), remove_color_tags( here.name( tile ) ),
+                                static_cast<int>( here.i_at( tile ).size() ), false } );
+        }
+    }
+    return result;
+}
+
 static item_location visible_pour_source( const model &view, const item_location &selected )
 {
     const auto source = realtime::pour_source( selected );
@@ -467,6 +497,15 @@ std::vector<std::pair<std::string, realtime::liquid_pour>> pour_options(
 }
 
 bool accessible( const item_location &location, const avatar &you, const map &here )
+{
+    // Recheck at execution time, including requests made from a stale menu.
+    // The worker must still be able to validate their own activity target.
+    return inspectable( location, you, here ) &&
+           !( location->is_corpse() && get_creature_tracker().continuous_projection() &&
+              realtime::corpse_in_use( *location, &you ) );
+}
+
+bool inspectable( const item_location &location, const avatar &you, const map &here )
 {
     if( !location || you.is_dead_state() ) {
         return false;
@@ -625,7 +664,8 @@ model capture( avatar &you, map &here, std::optional<tripoint_abs_ms> nearby_tar
         result.groups[group_index].entries.push_back( result.entries.size() );
         result.entries.push_back( { loc, remove_color_tags( object.tname() ), result.groups[group_index].name, near, equipped, category,
                                     units::to_milliliter( object.volume() ) / 1000.0f,
-                                    units::to_gram( object.weight() ) / 1000.0f } );
+                                    units::to_gram( object.weight() ) / 1000.0f,
+                                    live && near && object.is_corpse() && realtime::corpse_in_use( object ) } );
         int number = 0;
         int pocket_index = -1;
         for( item_pocket *pocket : object.get_all_contained_pockets() ) {
@@ -633,7 +673,7 @@ model capture( avatar &you, map &here, std::optional<tripoint_abs_ms> nearby_tar
             if( !pocket->is_type( pocket_type::CONTAINER ) ) {
                 continue;
             }
-            if( ( live && pocket->is_forbidden() ) ||
+            if( ( live && pocket->is_forbidden() && !realtime::is_corpse_loot_pocket( object, *pocket ) ) ||
                 ( near && ( pocket->sealed() || ( !pickup_view && !nearby_target && !pocket->transparent() ) ) ) ) {
                 // Keep the same number as the seal menu even when earlier pockets are hidden.
                 if( live ) {

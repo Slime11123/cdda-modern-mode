@@ -16,6 +16,7 @@
 #include "character.h"
 #include "contents_change_handler.h"
 #include "creature_tracker.h"
+#include "realtime_corpse_work.h"
 #include "realtime_item_work.h"
 #include "debug.h"
 #include "enums.h"
@@ -192,6 +193,10 @@ static bool pick_one_up( item_location &loc, int quantity, bool &got_water, bool
 
     pickup_answer option = CANCEL;
 
+    // A teammate can start work between selection and this pickup tick.
+    if( realtime && loc->is_corpse() && realtime::corpse_in_use( *loc ) ) {
+        return true;
+    }
     // We already checked in do_pickup if this was a nullptr
     // Make copies so the original remains untouched if we bail out
     item_location newloc = loc;

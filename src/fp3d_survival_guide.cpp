@@ -541,8 +541,8 @@ void show( std::vector<chapter> chapters, bool first_visit )
                 "<color_yellow>Classic turn-based</color>\nTime advances when you take an action that costs time, such as moving, waiting, or using an item. Standing still without issuing a command gives you time to plan.",
                 "<color_yellow>原版回合制</color>\n移动、等待、使用物品等耗时行动会推进游戏时间。停在原地不下指令，可以先观察和规划。" ),
             fp3d_ui::text(
-                "<color_yellow>Modern Real-Time</color>\nWhile active play is running, time and nearby creatures keep moving even if you stand still. In solo and multiplayer, work such as reading and crafting takes one tenth of its normal duration, with a minimum of 2 real seconds. Day length does not affect these timers.",
-                "<color_yellow>现代实时制</color>\n正常游玩时，即使角色停在原地，时间也会继续走，附近生物仍会行动。单人和联机时，阅读、制作等工作用时缩短为原来的十分之一，最少需要现实 2 秒，不受游戏日长度影响。" ),
+                "<color_yellow>Modern Real-Time</color>\nTime and creatures keep moving while you stand still. Solo and multiplayer work uses the world's interaction speed (default 10×). Tasks under 2 seconds finish immediately. All other tasks take at least 2 real seconds regardless of day length.",
+                "<color_yellow>现代实时制</color>\n即使角色停在原地，时间也会继续走，附近生物仍会行动。单人和联机的互动与工作使用世界倍率（默认 10 倍）。原耗时不足 2 秒的动作即时完成，其余至少用现实 2 秒。耗时以现实秒显示，不受游戏日长度影响。" ),
             fp3d_ui::text(
                 "<color_yellow>Death in solo Modern Real-Time</color>\nYour world and character save are kept. Choose Respawn to return with the same character, or New character to start a separate survivor in this world. You can also save and return to the main menu, then load the original character to choose again. Keep inventory on death lets the original survivor retain equipment and carried items. When off, look for them in the corpse. A new survivor starts with their own gear.",
                 "<color_yellow>单人现代实时制下的死亡</color>\n死亡后会保留世界和角色存档。选择「复活」继续使用原角色，或选「新建角色」在同一世界另建幸存者。也可以保存后返回主菜单，下次载入原角色时再选。开启「死亡不掉落」后，原角色复活时保留装备和随身物品。关闭时可回到遗体处找回物品。新角色使用自己的初始装备。" ),

@@ -13,6 +13,7 @@
 #include "fp3d_reload_ring.h"
 #include "fp3d_realtime_range.h"
 #include "fp3d_realtime_2d_pose.h"
+#include "realtime_sight.h"
 #include "fp3d_admission.h"
 #include "fp3d_peer_inventory.h"
 #include "fp3d_multiplayer.h"
@@ -177,6 +178,13 @@ std::string get_ascii_tile_id( const uint32_t sym, const int FG, const int BG )
     return std::string( { 'A', 'S', 'C', 'I', 'I', '_', static_cast<char>( sym ),
                           static_cast<char>( FG ), static_cast<char>( BG )
                         } );
+}
+
+int ascii_foreground( const nc_color col )
+{
+    // Same palette and bold mapping as wattron in cursesport.cpp.
+    const auto &pair = cata_cursesport::colorpairs[col.to_color_pair_index()];
+    return pair.FG + ( col.is_bold() ? 8 : 0 );
 }
 
 pixel_minimap_mode pixel_minimap_mode_from_string( const std::string &mode )
@@ -2154,20 +2162,33 @@ void cata_tiles::draw( const point &dest, const tripoint_bub_ms &center, int wid
     }
     const auto draw_creatures = [&]( tile_render_info &p, lit_level ll,
     const std::array<bool, 5> &invisible ) {
+        const bool vision_only = std::holds_alternative<tile_render_info::vision_effect>( p.var );
         bool drawn = false;
         if( !drawing_realtime_creatures || monster_override.count( p.com.pos ) != 0 ) {
-            drawn = draw_critter_at( p.com.pos, ll, p.com.height_3d, invisible, false );
+            if( !vision_only ) {
+                drawn = draw_critter_at( p.com.pos, ll, p.com.height_3d, invisible, false );
+            }
         } else if( const auto it = realtime_creatures.find( p.com.pos ); it != realtime_creatures.end() ) {
             const int ground_height = p.com.height_3d;
             for( const Creature *critter : it->second ) {
                 int sprite_height = ground_height;
-                if( draw_critter_sprite( p.com.pos, ll, sprite_height, invisible, critter, true ) ) {
+                auto actor_visibility = invisible;
+                lit_level actor_light = ll;
+                if( invisible[0] && realtime::sees_creature_sprite( you, here, *critter ) ) {
+                    // Like 3D, show a creature seen at its exact position, not the hidden floor.
+                    actor_visibility[0] = false;
+                    actor_light = lit_level::LOW;
+                } else if( vision_only ) {
+                    continue;
+                }
+                if( draw_critter_sprite( p.com.pos, actor_light, sprite_height, actor_visibility, critter,
+                                         true ) ) {
                     p.com.height_3d = std::max( p.com.height_3d, sprite_height );
                     drawn = true;
                 }
             }
         }
-        if( !drawn && do_draw_shadow && here.dont_draw_lower_floor( p.com.pos ) ) {
+        if( !vision_only && !drawn && do_draw_shadow && here.dont_draw_lower_floor( p.com.pos ) ) {
             draw_critter_above( p.com.pos, ll, p.com.height_3d, invisible );
         }
     };
@@ -2207,6 +2228,8 @@ void cata_tiles::draw( const point &dest, const tripoint_bub_ms &center, int wid
                         var = std::get_if<tile_render_info::vision_effect>( &p.var ) ) {
                         if( f == &cata_tiles::draw_terrain ) {
                             apply_vision_effects( p.com.pos, var->vis, p.com.height_3d );
+                        } else if( drawing_realtime_creatures && f == &cata_tiles::draw_critter_at ) {
+                            draw_creatures( p, lit_level::LOW, { true, true, true, true, true } );
                         }
                     } else if( const tile_render_info::sprite * const
                                var = std::get_if<tile_render_info::sprite>( &p.var ) ) {
@@ -2259,6 +2282,8 @@ void cata_tiles::draw( const point &dest, const tripoint_bub_ms &center, int wid
                     const auto *sprite = std::get_if<tile_render_info::sprite>( &p.var );
                     if( sprite ) {
                         draw_creatures( p, sprite->ll, sprite->invisible );
+                    } else {
+                        draw_creatures( p, lit_level::LOW, { true, true, true, true, true } );
                     }
                 }
             }
@@ -2574,6 +2599,14 @@ static point realtime_sprite_pixel( const point &cursor )
     // Camera pan is already baked into the drawn rectangles. Only undo display scaling.
     const int scale = std::max( 1, get_scaling_factor() );
     return point( divide_round_down( cursor.x, scale ), divide_round_down( cursor.y, scale ) );
+}
+
+bool cata_tiles::has_realtime_sprite( uint64_t entity, const tripoint_abs_ms &position ) const
+{
+    return entity && std::any_of( monster_sprites.begin(), monster_sprites.end(),
+    [&]( const monster_sprite_hit &sprite ) {
+        return sprite.entity_id == entity && sprite.position == position;
+    } );
 }
 
 std::vector<std::pair<tripoint_abs_ms, uint64_t>> cata_tiles::realtime_sprite_hits(
@@ -3581,13 +3614,7 @@ bool cata_tiles::draw_from_id_string_internal( const std::string &id, TILE_CATEG
         }
 
         if( sym != 0 && sym < 256 ) {
-            // see cursesport.cpp, function wattron
-            const int pairNumber = col.to_color_pair_index();
-            const cata_cursesport::pairs &colorpair = cata_cursesport::colorpairs[pairNumber];
-            // What about isBlink?
-            const bool isBold = col.is_bold();
-            const int FG = colorpair.FG + ( isBold ? 8 : 0 );
-            std::string generic_id = get_ascii_tile_id( sym, FG, -1 );
+            std::string generic_id = get_ascii_tile_id( sym, ascii_foreground( col ), -1 );
 
             // do not rotate fallback tiles!
             if( sym != LINE_XOXO_C && sym != LINE_OXOX_C ) {
@@ -5251,7 +5278,7 @@ bool cata_tiles::draw_critter_sprite( const tripoint_bub_ms &p, lit_level ll, in
                     if( animate_creature_steps && !collecting_3d_overlays ) {
                         const tile_type *direct = tileset_ptr->find_tile_type( chosen_id );
                         if( direct && !direct->fg.empty() ) {
-                            zombie_profile = fp3d_creature_walk::is_ultica( tileset_ptr->get_tileset_id() ) ?
+                            zombie_profile = fp3d_creature_walk::uses_silhouette( tileset_ptr->get_tileset_id(), chosen_id ) ?
                                              fp3d_creature_walk::ultica_species( chosen_id ) :
                                              fp3d_creature_walk::movement_profile( chosen_id );
                         }
@@ -5561,14 +5588,38 @@ SDL_Texture_Ptr fp3d_multiplayer::inventory_snapshot::portrait_texture( const av
     return fp3d_materials::character_icon( context );
 }
 
-void cata_tiles::draw_peer_tile( ImDrawList &list, const std::string &id, float x, float y,
-                                 float size, bool left, lit_level light, bool night_vision ) const
+bool cata_tiles::draw_peer_tile( ImDrawList &list, const std::string &id, float x, float y,
+                                 float size, bool left, lit_level light, bool night_vision,
+                                 const ImVec2 *cursor, TILE_CATEGORY category ) const
 {
     if( !tileset_ptr ) {
-        return;
+        return false;
     }
     // Use the same variant chain and looks_like fallback as native map tiles.
     auto found = [&] {
+        if( category == TILE_CATEGORY::MONSTER ) {
+            // Modded monsters need not have a mon_ prefix. Keep symbol art
+            // in the same draw and alpha-picking path as regular sprites.
+            if( auto art = find_tile_looks_like( id, category, "" ) ) {
+                return art;
+            }
+            const mtype_id type( id );
+            if( type.is_valid() ) {
+                const auto sym = UTF8_getch( type->sym );
+                if( sym != 0 && sym < 256 ) {
+                    for( const int fg : { ascii_foreground( type->color ), -1 } ) {
+                        if( auto glyph = find_tile_with_season( get_ascii_tile_id( sym, fg, -1 ) ) ) {
+                            left = false;
+                            return glyph;
+                        }
+                    }
+                }
+            }
+            if( auto unknown = find_tile_with_season( "unknown_monster" ) ) {
+                return unknown;
+            }
+            return find_tile_with_season( "unknown" );
+        }
         if( string_starts_with( id, "vp_" ) ) {
             const auto split = id.find( vehicles::variant_separator );
             return find_tile_looks_like( id.substr( 0, split ), TILE_CATEGORY::VEHICLE_PART,
@@ -5586,10 +5637,11 @@ void cata_tiles::draw_peer_tile( ImDrawList &list, const std::string &id, float 
         return find_tile_with_season( id );
     }();
     if( !found ) {
-        return;
+        return false;
     }
     const auto &tile = found->tile();
     const float scale = size / std::max( 1, tileset_ptr->get_tile_width() );
+    bool hit = false;
     const auto layer = [&]( const weighted_int_list<std::vector<int>> &images ) {
         const auto *indices = images.pick( 0 );
         const auto *sprite = indices && !indices->empty() ?
@@ -5606,11 +5658,21 @@ void cata_tiles::draw_peer_tile( ImDrawList &list, const std::string &id, float 
         const ImVec2 start( x + tile.offset.x * scale, y + tile.offset.y * scale );
         const ImVec2 end( start.x + r.w * tile.pixelscale * scale,
                           start.y + r.h * tile.pixelscale * scale );
+        if( cursor && cursor->x >= start.x && cursor->x < end.x &&
+            cursor->y >= start.y && cursor->y < end.y ) {
+            const float sx = ( cursor->x - start.x ) / ( end.x - start.x );
+            const float sy = ( cursor->y - start.y ) / ( end.y - start.y );
+            // Shaded/night variants share the original sprite's alpha mask.
+            const texture *art = tileset_ptr->get_tile( indices->front() );
+            const float flipped = std::min( 1.f - sx, std::nextafter( 1.f, 0.f ) );
+            hit = hit || ( art && art->opaque( left ? flipped : sx, sy ) );
+        }
         list.AddImage( reinterpret_cast<ImTextureID>( tex ), start, end,
                        ImVec2( left ? u2 : u, v ), ImVec2( left ? u : u2, v2 ) );
     };
     layer( tile.bg );
     layer( tile.fg );
+    return hit;
 }
 #endif
 

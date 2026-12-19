@@ -88,6 +88,7 @@ struct WORLD {
 
         bool save() const;
         const world_simulation_settings &simulation_settings() const;
+        bool update_realtime_settings( const world_simulation_settings &settings );
         bool configure_realtime_room( realtime::room_config &room ) const;
 
         void load_options( const JsonArray &options_json );
@@ -102,6 +103,7 @@ struct WORLD {
 
     private:
         friend class worldfactory;
+        bool save_options() const;
         world_simulation_settings simulation;
 };
 

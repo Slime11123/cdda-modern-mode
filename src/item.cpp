@@ -30,6 +30,7 @@
 #include "bodypart.h"
 #include "cached_options.h"
 #include "calendar.h"
+#include "realtime_work_display.h"
 #include "cata_assert.h"
 #include "cata_utility.h"
 #include "character.h"
@@ -2647,6 +2648,8 @@ void item::med_info( const item *med_item, std::vector<iteminfo> &info, const it
 
     if( parts->test( iteminfo_parts::MED_CONSUME_TIME ) ) {
         info.emplace_back( "MED", _( "Consume time: " ),
+                           realtime::show_work_time() ? realtime::work_time_text(
+                               to_moves<std::int64_t>( player_character.get_consume_time( *med_item ) ) ) :
                            to_string( player_character.get_consume_time( *med_item ) ) );
     }
 
@@ -2743,6 +2746,8 @@ void item::food_info( const item *food_item, std::vector<iteminfo> &info,
 
     if( parts->test( iteminfo_parts::FOOD_CONSUME_TIME ) ) {
         info.emplace_back( "FOOD", _( "Consume time: " ),
+                           realtime::show_work_time() ? realtime::work_time_text(
+                               to_moves<std::int64_t>( player_character.get_consume_time( *food_item ) ) ) :
                            to_string( player_character.get_consume_time( *food_item ) ) );
     }
 
@@ -4623,7 +4628,13 @@ void item::book_info( std::vector<iteminfo> &info, const iteminfo_query *parts, 
                                _( "Reading this book affects your morale by <num>" ),
                                iteminfo::show_plus, player_character.book_fun_for( *this, player_character ) );
         }
-        if( parts->test( iteminfo_parts::BOOK_TIMEPERCHAPTER ) ) {
+        if( parts->test( iteminfo_parts::BOOK_TIMEPERCHAPTER ) && realtime::show_work_time() ) {
+            const auto label = realtime::work_time_text( to_moves<std::int64_t>( book.time ),
+                               player_character.get_speed(), false );
+            info.emplace_back( "BOOK", string_format( type->use_methods.count( "MA_MANUAL" ) ?
+                               _( "A training session with this book takes %s." ) :
+                               _( "A chapter of this book takes %s to read." ), label ) );
+        } else if( parts->test( iteminfo_parts::BOOK_TIMEPERCHAPTER ) ) {
             std::string fmt = n_gettext(
                                   "A chapter of this book takes <num> <info>minute to "
                                   "read</info>.",
@@ -5259,8 +5270,10 @@ void item::disassembly_info( std::vector<iteminfo> &info, const iteminfo_query *
                         recipe_dictionary::get_uncraft( typeId() );
     const requirement_data &req = dis.disassembly_requirements();
     if( !req.is_empty() ) {
-        const std::string approx_time = to_string_approx( dis.time_to_craft( get_player_character(),
-                                        recipe_time_flag::ignore_proficiencies ) );
+        const auto cost = dis.time_to_craft_moves( get_player_character(), recipe_time_flag::ignore_proficiencies );
+        const std::string approx_time = realtime::show_work_time() ?
+                                        realtime::work_time_text( cost, get_player_character().get_speed() ) :
+                                        to_string_approx( time_duration::from_moves( cost ) );
 
         const requirement_data::alter_item_comp_vector &comps_list = req.get_components();
         const std::string comps_str = enumerate_as_string( comps_list,

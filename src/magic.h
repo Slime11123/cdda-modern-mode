@@ -4,6 +4,7 @@
 
 #include <functional>
 #include <map>
+#include <memory>
 #include <optional>
 #include <queue>
 #include <set>
@@ -464,6 +465,10 @@ class spell
         float temp_cast_time_multiplyer = 1; // NOLINT(cata-serialize)
         float temp_spell_cost_multiplyer = 1; // NOLINT(cata-serialize)
         float temp_aoe_multiplyer = 1; // NOLINT(cata-serialize)
+        // Only a resolving cast holds a roll. Never persist it in the spellbook.
+        std::optional<int> cast_aoe; // NOLINT(cata-serialize)
+        using summon_sites = std::map<tripoint_bub_ms, mtype_id>;
+        std::shared_ptr<const summon_sites> cast_summons; // NOLINT(cata-serialize)
         float temp_range_multiplyer = 1; // NOLINT(cata-serialize)
         float temp_duration_multiplyer = 1; // NOLINT(cata-serialize)
         int temp_difficulty_adjustment = 0; // NOLINT(cata-serialize)
@@ -540,6 +545,10 @@ class spell
         std::optional<tripoint_bub_ms> select_target( Creature *source );
         // how big is the spell's radius
         int aoe( const Creature &caster ) const;
+        spell with_rolled_aoe( const Creature &caster ) const;
+        // Resolve group members only on the detached, payable cast.
+        bool prepare_group_summons( const Creature &caster, const tripoint_bub_ms &target );
+        const mtype_id *planned_summon( const tripoint_bub_ms &pos ) const;
         std::set<tripoint_bub_ms> effect_area( const spell_effect::override_parameters &params,
                                                const tripoint_bub_ms &source, const tripoint_bub_ms &target ) const;
         std::set<tripoint_bub_ms> effect_area( const tripoint_bub_ms &source, const tripoint_bub_ms &target,

@@ -544,6 +544,7 @@ combat_intent local_simulation::take_combat_input( player_id player )
         // then fall back to the latest held state (which may already be up).
         pending.aim_held = pressed->second.aim_held;
         pending.aim_point = pressed->second.aim_point;
+        pending.melee_target = pressed->second.melee_target;
         pending.heading_degrees = pressed->second.heading_degrees;
         pending.aim_camera_pitch_degrees = pressed->second.aim_camera_pitch_degrees;
         pending_primary.erase( pressed );

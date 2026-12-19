@@ -38,6 +38,7 @@
 #include "realtime_modal_input.h"
 #include "talker_topic.h"
 #include "realtime_spell_study.h"
+#include "realtime_work_display.h"
 #include "realtime_spell_cast.h"
 #include "damage.h"
 #include "debug.h"
@@ -2891,12 +2892,15 @@ static std::optional<int> select_spell_study( Character *p, const std::vector<st
     study_spell.values = { 0, 0, 0 };
     if( knows_spell ) {
         study_spell.str_values[1] = "study";
+        const auto study_label = [live]( time_duration length, const std::string &normal ) {
+            return live ? realtime::work_time_text( to_moves<int>( length ) ) : normal;
+        };
         const int study_time = uilist( _( "Spend how long studying?" ), {
-            { to_moves<int>( 30_minutes ), true, -1, _( "30 minutes" ) },
-            { to_moves<int>( 1_hours ), true, -1, _( "1 hour" ) },
-            { to_moves<int>( 2_hours ), true, -1, _( "2 hours" ) },
-            { to_moves<int>( 4_hours ), true, -1, _( "4 hours" ) },
-            { to_moves<int>( 8_hours ), true, -1, _( "8 hours" ) },
+            { to_moves<int>( 30_minutes ), true, -1, study_label( 30_minutes, _( "30 minutes" ) ) },
+            { to_moves<int>( 1_hours ), true, -1, study_label( 1_hours, _( "1 hour" ) ) },
+            { to_moves<int>( 2_hours ), true, -1, study_label( 2_hours, _( "2 hours" ) ) },
+            { to_moves<int>( 4_hours ), true, -1, study_label( 4_hours, _( "4 hours" ) ) },
+            { to_moves<int>( 8_hours ), true, -1, study_label( 8_hours, _( "8 hours" ) ) },
             { 10100, true, -1, _( "Until you gain a spell level" ) }
         } );
         if( study_time <= 0 || !available() || !p->magic->knows_spell( spells[action] ) ) {

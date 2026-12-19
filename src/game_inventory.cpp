@@ -56,6 +56,9 @@
 #include "pocket_type.h"
 #include "point.h"
 #include "realtime_cooperation.h"
+#include "worldfactory.h"
+#include "realtime_work_display.h"
+#include "fp3d_ui_language.h"
 #include "realtime_modal_input.h"
 #include "recipe.h"
 #include "recipe_dictionary.h"
@@ -640,8 +643,11 @@ class disassemble_inventory_preset : public inventory_selector_preset
             }, _( "YIELD" ) );
 
             append_cell( [ this ]( const item_location & loc ) {
-                return to_string_clipped( get_recipe( loc ).time_to_craft( get_player_character(),
-                                          recipe_time_flag::ignore_proficiencies ) );
+                const auto duration = get_recipe( loc ).time_to_craft( get_player_character(),
+                                      recipe_time_flag::ignore_proficiencies );
+                return realtime::show_work_time() ? realtime::work_time_text(
+                           to_moves<std::int64_t>( duration ), get_player_character().get_speed() ) :
+                       to_string_clipped( duration );
             }, _( "TIME" ) );
         }
 
@@ -757,6 +763,9 @@ class comestible_inventory_preset : public inventory_selector_preset
             Character &player_character = get_player_character();
             append_cell( [&player_character]( const item_location & loc ) {
                 time_duration time = player_character.get_consume_time( *loc );
+                if( realtime::show_work_time() ) {
+                    return realtime::work_time_text( to_moves<std::int64_t>( time ) );
+                }
                 return string_format( "%s", to_string( time, true ) );
             }, _( "CONSUME TIME" ) );
 
@@ -1484,7 +1493,9 @@ class read_inventory_preset: public pickup_inventory_preset
                 const int actual_turns = to_turns<int>( you.time_to_read( *loc, *reader ) );
                 // Theoretical reading time (in turns) based on the reader speed. Free of penalties.
                 const int normal_turns = to_turns<int>( get_book( loc ).time ) * reader->read_speed() / 100 ;
-                std::string duration = to_string_approx( time_duration::from_turns( actual_turns ), false );
+                const auto duration = realtime::show_work_time() ?
+                                      realtime::work_time_text( actual_turns * 100LL, you.get_speed(), false ) :
+                                      to_string_approx( time_duration::from_turns( actual_turns ), false );
 
                 if( actual_turns > normal_turns ) { // Longer - complicated stuff.
                     return string_format( "<color_light_red>%s</color>", duration );
@@ -1639,6 +1650,66 @@ item_location game_menus::inv::ebookread( Character &you, item_location &ereader
     return location;
 }
 
+bool realtime::show_work_time()
+{
+    return get_creature_tracker().continuous_projection();
+}
+
+std::string realtime::real_seconds( std::chrono::milliseconds time )
+{
+    if( time.count() <= 0 ) {
+        return fp3d_ui::text( "Instant (0 real seconds)", "即时（现实 0 秒）" );
+    }
+    const auto tenths = 1 + ( time.count() - 1 ) / 100;
+    std::string value = std::to_string( tenths / 10 );
+    if( tenths % 10 ) {
+        value += "." + std::to_string( tenths % 10 );
+    }
+    return string_format( fp3d_ui::text( "%s real seconds", "现实 %s 秒" ), value );
+}
+
+std::string realtime::operation_time_text( std::int64_t moves )
+{
+    if( !show_work_time() ) {
+        return to_string( time_duration::from_moves( moves ) );
+    }
+    const int minutes = world_generator && world_generator->active_world ?
+                        world_generator->active_world->simulation_settings().day_minutes :
+                        world_simulation_settings::default_day_minutes;
+    const auto seconds = ( std::max<std::int64_t>( 0, moves ) + 99 ) / 100;
+    const auto scale = world_simulation_settings::minutes_per_game_day;
+    const auto normal = std::chrono::milliseconds( ( seconds * 1000 * minutes + scale - 1 ) / scale );
+    return string_format( fp3d_ui::text( "%s at normal speed", "常速下%s" ), real_seconds( normal ) );
+}
+
+static std::chrono::milliseconds preview_work( std::int64_t moves, double speed, bool whole_turns )
+{
+    using namespace std::chrono;
+    if( moves <= 0 || speed <= 0 ) {
+        return milliseconds::zero();
+    }
+    auto cost = ceil<milliseconds>( duration<double>( moves / speed ) );
+    if( whole_turns && cost >= realtime::work_pace::minimum ) {
+        cost = ceil<seconds>( cost );
+    }
+    return realtime::work_pace{}.remaining( 0, cost, 1 );
+}
+
+std::string realtime::work_time_text( std::int64_t moves, double speed, bool whole_turns )
+{
+    return real_seconds( preview_work( moves, speed, whole_turns ) );
+}
+
+std::string realtime::craft_time_text( const Character &who, const recipe &rec, int batch )
+{
+    const auto moves = who.expected_time_to_craft( rec, batch );
+    if( !show_work_time() ) {
+        return to_string( time_duration::from_moves( moves ) );
+    }
+    const int speed = who.get_speed() * who.exertion_adjusted_move_multiplier( rec.exertion_level() );
+    return work_time_text( moves, std::max( 1, speed ) );
+}
+
 time_duration game_menus::inv::work_duration( const Character &who, const activity_id &activity,
         int moves )
 {
@@ -1647,10 +1718,7 @@ time_duration game_menus::inv::work_duration( const Character &who, const activi
         const double rate = timed ? 100.0 : std::max( 1, who.get_speed() ) *
                             who.exertion_adjusted_move_multiplier( activity->exertion_level() );
         if( rate > 0.0 ) {
-            using ms = std::chrono::milliseconds;
-            const ms work( static_cast<ms::rep>( timed ?
-                           std::ceil( moves / 100.0 ) * 1000 : std::ceil( moves * 1000.0 / rate ) ) );
-            const auto real = realtime::work_pace{}.remaining( 0, work, 1 );
+            const auto real = preview_work( moves, rate, timed );
             return time_duration::from_seconds( std::chrono::ceil<std::chrono::seconds>( real ).count() );
         }
     }
@@ -1692,16 +1760,17 @@ drop_locations game_menus::inv::ebooksave( Character &who, item_location &ereade
         const int required_charges = ereader ?
                                      ebooksave_activity_actor::required_charges( books, ereader ) : 0;
         static const activity_id scan( "ACT_EBOOKSAVE" );
-        const time_duration required_time = work_duration( who, scan,
-                                            to_moves<int>( ebooksave_activity_actor::required_time( books ) ) );
+        const auto required_time = ebooksave_activity_actor::required_time( books );
         auto int_to_str = []( int val ) -> std::string {
             return string_format( "%d", val );
         };
         const std::string charges = string_join( display_stat( "", required_charges,
                                     available_charges,
                                     int_to_str ), "" );
-        const std::string time = colorize( to_string( required_time, true ),
-                                           c_light_gray );
+        const auto rate = who.get_speed() * who.exertion_adjusted_move_multiplier( scan->exertion_level() );
+        const std::string time = colorize( realtime::show_work_time() ?
+                                           realtime::work_time_text( to_moves<std::int64_t>( required_time ), rate, false ) :
+                                           to_string( required_time, true ), c_light_gray );
         using stats = inventory_selector::stats;
         return stats{{
                 {{ _( "Charges" ), charges }},
@@ -1871,8 +1940,9 @@ drop_locations game_menus::inv::efile_select( Character &who, item_location &use
         const std::string time_label = !edevice_slow_transfer ?
                                        _( "Estimated time:" ) :
                                        colorize( _( "Estimated time (slow!):" ), c_yellow );
-        const std::string time = colorize( to_string( required_time, true ),
-                                           c_light_gray );
+        const std::string time = colorize( realtime::show_work_time() ?
+                                           realtime::work_time_text( to_moves<std::int64_t>( required_time ) ) :
+                                           to_string( required_time, true ), c_light_gray );
         return inventory_selector::stats{ {
                 {{ _( "Processed / Available Memory: " ), ememory }},
                 {{ _( "Charges" ), charges }},
@@ -2253,8 +2323,10 @@ class salvage_inventory_preset: public inventory_selector_preset
             actor( actor ) {
 
             append_cell( [ actor ]( const item_location & loc ) {
-                return to_string_clipped( time_duration::from_turns( actor->time_to_cut_up(
-                                              *loc.get_item() ) / 100 ) );
+                const int moves = actor->time_to_cut_up( *loc.get_item() );
+                return realtime::show_work_time() ?
+                       realtime::work_time_text( moves, get_player_character().get_speed(), false ) :
+                       to_string_clipped( time_duration::from_turns( moves / 100 ) );
             }, _( "TIME" ) );
         }
 
@@ -2869,7 +2941,7 @@ class bionic_install_preset: public inventory_selector_preset
         std::string get_operation_duration( const item_location &loc ) {
             const int difficulty = loc.get_item()->type->bionic->difficulty;
             // 20 minutes per bionic difficulty.
-            return to_string( time_duration::from_minutes( difficulty * 20 ) );
+            return realtime::operation_time_text( to_moves<std::int64_t>( difficulty * 20_minutes ) );
         }
 
         // Failure chance for bionic install. Combines multiple other functions together.
@@ -2957,7 +3029,7 @@ class bionic_install_surgeon_preset : public inventory_selector_preset
         std::string get_operation_duration( const item_location &loc ) {
             const int difficulty = loc.get_item()->type->bionic->difficulty;
             // 20 minutes per bionic difficulty.
-            return to_string( time_duration::from_minutes( difficulty * 20 ) );
+            return realtime::operation_time_text( to_moves<std::int64_t>( difficulty * 20_minutes ) );
         }
 
         // Failure chance for bionic install. Combines multiple other functions together.
@@ -3097,8 +3169,18 @@ class select_ammo_inventory_preset : public inventory_selector_preset
 
             append_cell( [&you, &target]( const item_location & loc ) {
                 item::reload_option opt( &you, target, loc );
-                return std::to_string( opt.moves() );
-            }, _( "MOVES" ) );
+                const int moves = opt.moves();
+                if( !realtime::show_work_time() ) {
+                    return std::to_string( moves );
+                }
+                const auto speed = std::max( 1, you.get_speed() );
+                if( reload_activity_actor( std::move( opt ) ).is_ammunition_reload() ) {
+                    const auto work = std::chrono::ceil<std::chrono::milliseconds>(
+                                          std::chrono::duration<double>( moves / static_cast<double>( speed ) ) );
+                    return realtime::real_seconds( realtime::work_pace{}.remaining( 0, work, 1, { 10, false } ) );
+                }
+                return realtime::work_time_text( moves, speed, false );
+            }, realtime::show_work_time() ? _( "TIME" ) : _( "MOVES" ) );
 
             append_cell( []( const item_location & loc ) {
                 const itype *ammo = loc->is_ammo_container() ? loc->first_ammo().ammo_data() :

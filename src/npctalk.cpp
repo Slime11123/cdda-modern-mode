@@ -58,6 +58,7 @@
 #include "fp3d_multiplayer.h"
 #include "fp3d_ui_language.h"
 #include "realtime_cooperation.h"
+#include "realtime_work_display.h"
 #endif
 #include "effect_on_condition.h"
 #include "enum_conversions.h"
@@ -3102,15 +3103,14 @@ talk_data talk_response::create_option_line( dialogue &d, const input_event &hot
     // Room services run on the same clock as the HUD. Keep the original
     // translated reply and its control prefix intact for the dialogue history.
     if( trial.type == TALK_TRIAL_NONE && !ignore_conditionals &&
-        ( fp3d_multiplayer::session_phase() == fp3d_multiplayer::phase::hosting ||
+        ( get_creature_tracker().continuous_projection() ||
+          fp3d_multiplayer::session_phase() == fp3d_multiplayer::phase::hosting ||
           &scoped_mission_player::get() != &get_avatar() ) ) {
         const time_duration duration = success.service_duration();
         if( duration > 0_seconds ) {
             const auto nominal = std::chrono::seconds( to_seconds<int>( duration ) );
             const auto real = realtime::work_pace{}.remaining( 0, nominal, 1 );
-            const int seconds = std::chrono::ceil<std::chrono::seconds>( real ).count();
-            ftext = string_format( fp3d_ui::text( "[%d real seconds] %s", "[现实 %d 秒] %s" ),
-                                   seconds, ftext );
+            ftext = "[" + realtime::real_seconds( real ) + "] " + ftext;
         }
     }
 #endif
@@ -5863,12 +5863,19 @@ talk_effect_fun_t::func f_message( const JsonObject &jo, std::string_view member
         // Informational EOCs must not stop a running multiplayer world.
         // Keep actual interrupt choices on the original path.
         if( !popup_w_interrupt_query_msg &&
-            fp3d_multiplayer::admission_server::notify_event(
-                global ? nullptr : target->as_avatar(), translated_message ) ) {
-            if( global || target == &get_player_character() ) {
-                target->add_msg_if_player( type, translated_message );
+            fp3d_multiplayer::session_phase() == fp3d_multiplayer::phase::hosting ) {
+            if( global ) {
+                if( fp3d_multiplayer::admission_server::broadcast_event( translated_message ) ) {
+                    get_avatar().add_msg_if_player( type, translated_message );
+                    return;
+                }
+            } else {
+                // An NPC/missing player is not a request to broadcast private text.
+                if( target->as_avatar() ) {
+                    target->add_msg_if_player( type, translated_message );
+                }
+                return;
             }
-            return;
         }
 #endif
         if( popup_msg ) {

@@ -21,6 +21,7 @@
 #if defined(TILES) && defined(ENABLE_FP3D)
 #include "cata_scope_helpers.h"
 #include "fp3d_compositor.h"
+#include "fp3d_placement.h"
 #include "fp3d_aiming.h"
 #include "fp3d_simple_ui.h"
 #include "fp3d_menu.h"
@@ -790,9 +791,15 @@ void cataimgui::client::process_input( void *input )
     // Menus may close on press. Still deliver the later release so both ImGui
     // and SDL's backend drop held-button/capture state before the next menu.
     const bool releasing_mouse = evt->type == SDL_EVENT_MOUSE_BUTTON_UP;
-    if( any_window_shown() || releasing_mouse ) {
+#if defined(TILES) && defined(ENABLE_FP3D)
+    // The placement picker intentionally has no ImGui window behind its foreground drawing.
+    const bool placement = fp3d_compositor::placement_input_active();
+#else
+    const bool placement = false;
+#endif
+    if( any_window_shown() || releasing_mouse || placement ) {
         bool no_mouse = ImGui::GetIO().ConfigFlags & ImGuiConfigFlags_NoMouse;
-        if( no_mouse && !releasing_mouse ) {
+        if( no_mouse && !releasing_mouse && !placement ) {
             switch( evt->type ) {
                 case SDL_EVENT_MOUSE_MOTION:
                 case SDL_EVENT_MOUSE_WHEEL:

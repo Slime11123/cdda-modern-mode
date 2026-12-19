@@ -60,17 +60,12 @@ static bool original_socket( const avatar &viewer, const item &cord )
 {
     const auto &end = cord.link();
     auto *car = end.t_veh.get();
-    if( !car || !end.realtime_chassis || !end.realtime_socket ||
-        car->realtime_entity_id != end.realtime_chassis || car->is_locked ||
-        !car->is_owned_by( viewer, true ) || !realtime::vehicle_stationary_for_work( *car ) ||
-        car->pos_abs() != end.t_abs_pos || car->pos_abs().z() != viewer.posz() ||
-        !get_map().inbounds( end.t_abs_pos ) ) {
+    if( !car ) {
         return false;
     }
     const int index = cord.link_has_state( link_state::vehicle_tow ) ? tow_point( *car, end.t_mount ) :
                       car->avail_linkable_part( end.t_mount, end.target == link_state::vehicle_port );
-    return index >= 0 && car->part( index ).realtime_part_id == end.realtime_socket &&
-           !car->part( index ).removed && get_map().inbounds( car->abs_part_pos( car->part( index ) ) );
+    return veh_utils::original_link_part( viewer, cord, index );
 }
 
 cable_action peer_cable_action( const avatar &viewer, const item_location &loc )

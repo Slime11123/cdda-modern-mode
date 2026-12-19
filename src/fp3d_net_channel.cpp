@@ -18,7 +18,8 @@ constexpr size_t control_bytes = 16384;
 // Keep them on the same ordered stream as the subsequent position-only updates.
 size_t payload_limit( kind type, bool large )
 {
-    return large ? channel::max_bytes : type == kind::poses ? 160 * 1024 : control_bytes;
+    return large ? channel::max_bytes :
+           type == kind::poses ? channel::poses_payload_limit : control_bytes;
 }
 
 bool supported( kind type )

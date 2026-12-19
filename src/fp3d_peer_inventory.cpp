@@ -14,6 +14,7 @@
 #include "cata_tiles.h"
 #include "sdltiles.h"
 #include "bionics.h"
+#include "realtime_cooperation.h"
 #include "realtime_door_activity.h"
 #include "requirements.h"
 #include "inventory.h"
@@ -229,7 +230,7 @@ bool reachable_aboard( const avatar &viewer, map &here, item_location loc )
 }
 
 bool transfer( avatar &viewer, map &here, item_location loc, bool pickup, int quantity,
-               bool allow_wield = true )
+               bool allow_wield = true, const fp3d_inventory::placement_tile *destination = nullptr )
 {
     if( !loc || !fp3d_inventory::accessible( loc, viewer, here ) ||
         !reachable_aboard( viewer, here, loc ) ||
@@ -249,10 +250,20 @@ bool transfer( avatar &viewer, map &here, item_location loc, bool pickup, int qu
             !viewer.can_pickWeight( moved ) || !viewer.try_add( moved, nullptr, nullptr, allow_wield ) ) {
             return false;
         }
-    } else if( !loc.held_by( viewer ) || viewer.is_worn( *loc ) ||
-               !viewer.can_drop( *loc ).success() || !here.can_put_items( viewer.pos_bub( here ) ) ||
-               here.add_item_or_charges( viewer.pos_bub( here ), moved ).is_null() ) {
-        return false;
+    } else {
+        if( !loc.held_by( viewer ) || viewer.is_worn( *loc ) || !viewer.can_drop( *loc ).success() ) {
+            return false;
+        }
+        const auto tile = destination ? here.get_bub( destination->position ) : viewer.pos_bub( here );
+        if( destination && destination->cargo ) {
+            const auto cargo = here.veh_at( tile ).cargo();
+            if( !cargo || !cargo->vehicle().add_item( here, cargo->part(), moved ) ) {
+                return false;
+            }
+        } else if( !here.can_put_items( tile ) ||
+                   here.add_item_or_charges( tile, moved, !destination ).is_null() ) {
+            return false;
+        }
     }
     if( partial ) {
         loc->mod_charges( -quantity );
@@ -1394,7 +1405,9 @@ bool apply( avatar &viewer, map &here, const JsonObject &obj, inventory_session 
         return false;
     }
     loc = match->location;
-    if( !fp3d_inventory::accessible( loc, viewer, here ) || !reachable_aboard( viewer, here, loc ) ) {
+    const bool allowed = verb == "inspect" ? fp3d_inventory::inspectable( loc, viewer, here ) :
+                         fp3d_inventory::accessible( loc, viewer, here );
+    if( !allowed || !reachable_aboard( viewer, here, loc ) ) {
         return false;
     }
     if( verb == "pickup_rule" ) {
@@ -1521,11 +1534,11 @@ bool apply( avatar &viewer, map &here, const JsonObject &obj, inventory_session 
         return viewer.activity.id().str() == "ACT_OPERATION";
     }
     drop_locations work_batch;
-    if( verb == "wash" || verb == "batch_heat" ) {
-        if( viewer.pos_abs() != session.menu_origin || viewer.is_underwater() || viewer.is_mounted() ||
+    if( verb == "wash" || verb == "batch_heat" || verb == "place" ) {
+        if( viewer.pos_abs() != session.menu_origin || viewer.is_mounted() ||
             batch.empty() || batch.size() > session.items.size() ||
             std::find( batch.begin(), batch.end(), index ) == batch.end() ||
-            !get_creature_tracker().continuous_projection() ) {
+            ( verb != "place" && ( viewer.is_underwater() || !get_creature_tracker().continuous_projection() ) ) ) {
             return false;
         }
         const auto stacks = obj.get_array( "stacks" );
@@ -1560,6 +1573,39 @@ bool apply( avatar &viewer, map &here, const JsonObject &obj, inventory_session 
                 }
             }
         }
+    }
+    if( verb == "place" ) {
+        tripoint_abs_ms position;
+        if( !obj.read( "position", position ) || quantity < 0 ||
+            ( quantity && ( work_batch.size() != 1 || quantity > work_batch.front().second ) ) ) {
+            return false;
+        }
+        const auto site = session.placement_sites.find( position );
+        if( site == session.placement_sites.end() || !site->second.matches( here ) ||
+            !guest_sees_tile( viewer, position ) ) {
+            return false;
+        }
+        const auto tiles = fp3d_inventory::placement_tiles( viewer, here );
+        const auto target_tile = std::find_if( tiles.begin(), tiles.end(), [&]( const auto &tile ) {
+            return tile.position == position && tile.cargo == obj.get_bool( "cargo" );
+        } );
+        if( target_tile == tiles.end() || std::any_of( work_batch.begin(), work_batch.end(),
+        [&]( const auto &part ) {
+            return !part.first.held_by( viewer ) || viewer.is_worn( *part.first ) ||
+                   !part.first->is_owned_by( viewer, true ) || realtime::would_spill_on_stow( *part.first ) ||
+                   part.first->made_of( phase_id::LIQUID ) || !viewer.can_drop( *part.first ).success();
+        } ) ) {
+            return false;
+        }
+        size_t moved = 0;
+        for( const auto &part : work_batch ) {
+            moved += transfer( viewer, here, part.first, false, quantity, false, &*target_tile );
+        }
+        if( moved && moved < work_batch.size() ) {
+            feedback = string_format( fp3d_ui::text( "Placed %zu of %zu items.", "已放置 %zu / %zu 项。" ),
+                                      moved, work_batch.size() );
+        }
+        return moved != 0;
     }
     if( verb == "batch_heat" ) {
         const int dest = obj.get_int( "output", -1 );
@@ -3059,8 +3105,24 @@ static void write_rows( JsonOut &out, std::ostringstream &buffer, avatar &viewer
                         inventory_session::operation_offers &operations,
                         inventory_session::cell_offers &cells, inventory_session::game_offers &invitations,
                         const std::optional<tripoint_abs_ms> &focus,
-                        std::optional<inventory_session::keg_offer> &keg )
+                        std::optional<inventory_session::keg_offer> &keg,
+                        std::map<tripoint_abs_ms, fp3d_inventory::pickup_site> &sites )
 {
+    out.member( "placements" );
+    out.start_array();
+    for( const auto &tile : fp3d_inventory::placement_tiles( viewer, here ) ) {
+        if( !guest_sees_tile( viewer, tile.position ) ) {
+            continue;
+        }
+        sites.try_emplace( tile.position, here, here.get_bub( tile.position ) );
+        out.start_array();
+        out.write( tile.position );
+        out.write( tile.name );
+        out.write( tile.stacks );
+        out.write( tile.cargo );
+        out.end_array();
+    }
+    out.end_array();
     const auto layers = viewer.top_items_loc();
     outfits.clear();
     styles.clear();
@@ -3069,9 +3131,10 @@ static void write_rows( JsonOut &out, std::ostringstream &buffer, avatar &viewer
     std::map<const item *, int> ids;
     std::vector<int> lights;
     std::vector<std::pair<int, int>> disassembly_steps;
+    std::vector<int> busy_corpses;
     for( const auto &entry : view.entries ) {
         auto loc = entry.location;
-        if( !loc || ( entry.nearby && !fp3d_inventory::accessible( loc, viewer, here ) ) ) {
+        if( !loc || ( entry.nearby && !fp3d_inventory::inspectable( loc, viewer, here ) ) ) {
             continue;
         }
         if( items.size() >= 2048 || buffer.tellp() > 1500000 ) {
@@ -3079,6 +3142,9 @@ static void write_rows( JsonOut &out, std::ostringstream &buffer, avatar &viewer
         }
         if( !admission_server::identify_item( *loc ) ) {
             continue;
+        }
+        if( entry.corpse_busy ) {
+            busy_corpses.push_back( static_cast<int>( items.size() ) );
         }
         ids.emplace( &*loc, static_cast<int>( items.size() ) );
         if( !entry.nearby && light_switch( viewer, here, loc ) ) {
@@ -3292,7 +3358,8 @@ static void write_rows( JsonOut &out, std::ostringstream &buffer, avatar &viewer
         if( cable == cable_action::disconnect || cable == cable_action::loose_end ) {
             disconnect.push_back( static_cast<int>( i ) );
         }
-        if( haulable_at_feet( viewer, items[i] ) ) {
+        if( haulable_at_feet( viewer, items[i] ) &&
+            !std::binary_search( busy_corpses.begin(), busy_corpses.end(), static_cast<int>( i ) ) ) {
             haulable.push_back( static_cast<int>( i ) );
         }
         if( needs_thaw( *items[i] ) ) {
@@ -3372,6 +3439,9 @@ static void write_rows( JsonOut &out, std::ostringstream &buffer, avatar &viewer
     }
     if( !portable.empty() ) {
         out.member( "portable", portable );
+    }
+    if( !busy_corpses.empty() ) {
+        out.member( "busy_corpses", busy_corpses );
     }
     if( !haulable.empty() ) {
         out.member( "haulable", haulable );
@@ -4532,10 +4602,11 @@ std::string inventory_session::handle( avatar &viewer, map &here, const std::str
         operation_offers current_operations;
         cell_offers current_cells;
         game_offers current_invitations;
+        decltype( placement_sites ) current_sites;
         write_rows( out, buffer, viewer, here, view, current, item_parts, current_styles, current_fixes,
                     current_documents, current_outfits, current_pours, current_tanks, current_toolmods,
                     current_lessons, current_robots,
-                    current_recovery, current_operations, current_cells, current_invitations, focus, current_keg );
+                    current_recovery, current_operations, current_cells, current_invitations, focus, current_keg, current_sites );
         const auto rows = buffer.str().substr( start );
         if( rows != last_items || current_styles != styles || current_fixes != fixes ||
             current_operations != operations || current_cells != cells || current_invitations != invitations ||
@@ -4561,6 +4632,7 @@ std::string inventory_session::handle( avatar &viewer, map &here, const std::str
             documents = std::move( current_documents );
             fixes = std::move( current_fixes );
             styles = std::move( current_styles );
+            placement_sites = std::move( current_sites );
             ++item_revision;
             last_items = rows;
             items = std::move( current );
@@ -4765,7 +4837,7 @@ std::string inventory_session::handle( avatar &viewer, map &here, const std::str
                                     !targets.empty() && npc_orders::issue( viewer, *targets.front(), order );
                 if( issued ) {
                     const auto spent = static_cast<std::int64_t>( before ) - viewer.get_moves();
-                    order_ready = action_time + std::chrono::milliseconds( 1000 * spent / speed );
+                    order_ready = action_time + realtime::interaction_delay( spent, speed );
                 } else if( action_time < order_ready ) {
                     feedback = fp3d_ui::text( "Still giving the last order.", "上一条指令还没喊完。" );
                 } else {
@@ -4877,8 +4949,9 @@ std::string inventory_session::handle( avatar &viewer, map &here, const std::str
     const auto start = buffer.tellp();
     menu_origin = viewer.pos_abs();
     worn_layers = viewer.top_items_loc();
+    placement_sites.clear();
     write_rows( out, buffer, viewer, here, view, items, item_parts, styles, fixes, documents,
-                outfits, pours, tanks, toolmods, lessons, robots, recovery, operations, cells, invitations, focus, keg );
+                outfits, pours, tanks, toolmods, lessons, robots, recovery, operations, cells, invitations, focus, keg, placement_sites );
     last_items = buffer.str().substr( start );
     out.end_object();
     return buffer.str();
@@ -4886,6 +4959,17 @@ std::string inventory_session::handle( avatar &viewer, map &here, const std::str
 
 bool inventory_snapshot::read_rows( const JsonObject &obj, const character_profile &body )
 {
+    placements.clear();
+    if( obj.has_array( "placements" ) ) {
+        for( const JsonArray row : obj.get_array( "placements" ) ) {
+            tripoint_abs_ms position;
+            if( placements.size() >= 8 || row.size() != 4 || !row.read( 0, position ) ||
+                row.get_string( 1 ).size() > 4096 || row.get_int( 2 ) < 0 ) {
+                return false;
+            }
+            placements.push_back( { position, row.get_string( 1 ), row.get_int( 2 ), row[3].get_bool() } );
+        }
+    }
     std::set<std::uint64_t> seen;
     for( const JsonArray row : obj.get_array( "items" ) ) {
         if( ( row.size() != 15 && ( row.size() < 24 || row.size() > 28 ) ) || details.size() >= 2048 || row.get_string( 0 ).size() > 4096 ||
@@ -5156,6 +5240,21 @@ bool inventory_snapshot::read_rows( const JsonObject &obj, const character_profi
                 return false;
             }
             details[index].haulable = true;
+        }
+    }
+    if( obj.has_member( "busy_corpses" ) ) {
+        const auto rows = obj.get_array( "busy_corpses" );
+        if( rows.size() > details.size() ) {
+            return false;
+        }
+        for( const int index : rows ) {
+            if( index < 0 || static_cast<size_t>( index ) >= details.size() ||
+                !view.entries[index].nearby || view.entries[index].corpse_busy ||
+                details[index].sprite != "corpse" || details[index].haulable ||
+                ( details[index].actions & ( detail::butcher_mask | detail::pulp ) ) ) {
+                return false;
+            }
+            view.entries[index].corpse_busy = true;
         }
     }
     keg_empty = obj.get_bool( "keg_empty", false );
@@ -5581,6 +5680,7 @@ bool inventory_snapshot::apply_items( fp3d_inventory::model &shown, std::set<siz
         }
     }
     selected.clear();
+    placements = std::move( refreshed->placements );
     details = std::move( refreshed->details );
     keg_contents = std::move( refreshed->keg_contents );
     keg_drinkable = refreshed->keg_drinkable;
@@ -6030,7 +6130,15 @@ void inventory_snapshot::request( size_t index, const std::string &verb, int slo
     out.member( "item_revision", item_revision );
     out.member( "index", static_cast<int>( index ) );
     out.member( "verb", verb );
-    if( verb == "wash" || verb == "batch_heat" ) {
+    if( verb == "place" ) {
+        if( slot < 0 || static_cast<size_t>( slot ) >= placements.size() ) {
+            return;
+        }
+        out.member( "position", placements[slot].position );
+        out.member( "cargo", placements[slot].cargo );
+        out.member( "quantity", pocket );
+    }
+    if( verb == "wash" || verb == "batch_heat" || verb == "place" ) {
         const auto batch = selection.empty() ? std::vector<size_t>{ index } : selection;
         if( batch.size() > 2048 ) {
             return;

@@ -36,6 +36,7 @@
 #include "item_pocket.h"
 #include "realtime_session.h"
 #include "realtime_regions.h"
+#include "realtime_vehicle.h"
 #include "cuboid_rectangle.h"
 #include "damage.h"
 #include "debug.h"
@@ -6068,8 +6069,49 @@ std::map<vpart_reference, float> vehicle::search_connected_batteries( map &here 
     return result;
 }
 
+bool veh_utils::original_link_part( const Character &viewer, const item &cord, int index )
+{
+    if( !cord.has_link_data() || index < 0 ) {
+        return false;
+    }
+    const auto &end = cord.link();
+    auto *car = end.t_veh.get();
+    if( !car || index >= car->part_count() || !end.realtime_chassis || !end.realtime_socket ||
+        car->realtime_entity_id != end.realtime_chassis || car->is_locked ||
+        !car->is_owned_by( viewer, true ) || !realtime::vehicle_stationary_for_work( *car ) ||
+        car->pos_abs() != end.t_abs_pos || car->pos_abs().z() != viewer.posz() ||
+        !get_map().inbounds( end.t_abs_pos ) ) {
+        return false;
+    }
+    const auto &part = car->part( index );
+    return part.realtime_part_id == end.realtime_socket && !part.removed &&
+           get_map().inbounds( car->abs_part_pos( part ) );
+}
+
+bool veh_utils::valid_power_link( const Character &viewer, const item &tool )
+{
+    if( !tool.can_link_up() || tool.link_length() < 0 || tool.has_flag( flag_CABLE_SPOOL ) ||
+        !tool.is_owned_by( viewer, true ) ) {
+        return false;
+    }
+    const auto &end = tool.link();
+    if( !end.t_veh || end.source != link_state::no_link ||
+        ( end.target != link_state::vehicle_port && end.target != link_state::vehicle_battery ) ) {
+        return false;
+    }
+    const auto &car = *end.t_veh;
+    const int index = car.avail_linkable_part( end.t_mount, end.target == link_state::vehicle_port );
+    if( !original_link_part( viewer, tool, index ) ) {
+        return false;
+    }
+    const auto &socket = car.part( index );
+    return socket.is_available() && end.last_processed > socket.last_disconnected &&
+           rl_dist( viewer.pos_abs(), car.abs_part_pos( socket ) ) <= end.max_length &&
+           tool.ammo_remaining_linked( get_map() ) > tool.ammo_remaining();
+}
+
 // helper method to calculate power loss weighted by capacity
-static double weighted_power_loss( const std::map<vpart_reference, float> &batteries )
+double veh_utils::weighted_power_loss( const std::map<vpart_reference, float> &batteries )
 {
     double res = 0.0; // sum of power losses
     int64_t total_capacity = 0; // sum of capacity of all batteries
@@ -6155,7 +6197,7 @@ int vehicle::charge_battery( map &here, int amount, bool apply_loss )
     if( batteries.empty() ) {
         return amount;
     }
-    const double loss = apply_loss ? weighted_power_loss( batteries ) : 0.0;
+    const double loss = apply_loss ? veh_utils::weighted_power_loss( batteries ) : 0.0;
     int64_t total_charge = 0; // sum of current charge of all batteries
     int64_t total_capacity = 0; // sum of capacity of all batteries
     for( const std::pair<const vpart_reference, float> &pair : batteries ) {
@@ -6191,7 +6233,7 @@ static int discharge_network( const std::map<vpart_reference, float> &batteries,
     if( batteries.empty() ) {
         return amount;
     }
-    const double loss = apply_loss ? weighted_power_loss( batteries ) : 0.0;
+    const double loss = apply_loss ? veh_utils::weighted_power_loss( batteries ) : 0.0;
     int64_t total_charge = 0; // sum of current charge of all batteries
     int64_t total_capacity = 0; // sum of capacity of all batteries
     for( const std::pair<const vpart_reference, float> &pair : batteries ) {

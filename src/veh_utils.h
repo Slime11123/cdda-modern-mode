@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <functional>
+#include <map>
 #include <optional>
 #include <string>
 #include <vector>
@@ -20,11 +21,17 @@ class map;
 class player_activity;
 class vehicle;
 class vpart_info;
+class vpart_reference;
 struct uilist_entry;
 struct vehicle_part;
 
 namespace veh_utils
 {
+// Verify the original multiplayer connection, including the installed part.
+bool original_link_part( const Character &viewer, const item &cord, int index );
+bool valid_power_link( const Character &viewer, const item &tool );
+// Same loss factor used by discharge_battery. Requires nonzero total capacity.
+double weighted_power_loss( const std::map<vpart_reference, float> &batteries );
 /** Calculates xp for interacting with given part. */
 int calc_xp_gain( const vpart_info &vp, const skill_id &sk, const Character &who );
 /**

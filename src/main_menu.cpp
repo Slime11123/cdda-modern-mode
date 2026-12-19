@@ -43,6 +43,7 @@
 #include "fp3d_multiplayer.h"
 #include "fp3d_admission.h"
 #include "fp3d_peer_scene.h"
+#include "fp3d_modern_ui.h"
 #include "fp3d_room_chat.h"
 #include "fp3d_guest.h"
 #include <ctime>
@@ -182,6 +183,10 @@ class multiplayer_preview : public cataimgui::window
                 return false;
             }
             if( join_flow.world_view.menu ) {
+                if( join_flow.world_view.inventory &&
+                    fp3d_modern_ui::close_realtime_popup( *join_flow.world_view.menu ) ) {
+                    return false;
+                }
                 join_flow.world_view.menu.reset();
                 join_flow.world_view.target.reset();
                 return false;
@@ -2114,7 +2119,7 @@ bool main_menu::opening_screen()
         } else if( action == "CONFIRM" ) {
 #if defined(TILES) && defined(ENABLE_FP3D)
             // Restore vanilla black backgrounds while a sub-screen is open.
-            // The sandbox worker keeps running; only its UI backdrop is hidden.
+            // Short sub-screens keep the worker. Multiplayer manages its lifetime below.
             set_main_menu_demo_active( false );
             on_out_of_scope restore_backdrop( []() {
                 set_main_menu_demo_active( true );
@@ -2169,6 +2174,9 @@ bool main_menu::opening_screen()
             switch( selected_page ) {
 #if defined(TILES) && defined(ENABLE_FP3D)
                 case main_menu_opts::MULTIPLAYER: {
+                    // Guests play inside the lobby loop and never reach the normal
+                    // title-screen teardown until they leave the room.
+                    stop_native_menu_demo();
                     g->gamemode = nullptr;
                     fp3d_lan::set_identity_directory( PATH_INFO::config_dir_path().get_unrelative_path() );
                     fp3d_multiplayer::start();
@@ -2185,6 +2193,9 @@ bool main_menu::opening_screen()
                             break;
                         }
                         previous = std::move( choice );
+                    }
+                    if( !start ) {
+                        start_native_menu_demo();
                     }
                     break;
                 }
@@ -2294,7 +2305,7 @@ bool main_menu::opening_screen()
                                     break;
                                 case world_action::manage_world:
                                     world_tab( chosen->world );
-                                    if( !world_generator->get_world( preferred_world ) ) {
+                                    if( !world_generator->has_world( preferred_world ) ) {
                                         preferred_world.clear();
                                     }
                                     break;
@@ -2636,7 +2647,7 @@ void main_menu::world_tab( const std::string &worldname )
         return;
     }
 
-    if( !world_generator->get_world( worldname ) ) {
+    if( !world_generator->has_world( worldname ) ) {
         return;
     }
     uilist mmenu( string_format( _( "Manage world \"%s\"" ), worldname ), {} );
@@ -2648,11 +2659,58 @@ void main_menu::world_tab( const std::string &worldname )
                                     remove_color_tags( shortcut_text( c_white, it ) ) );
         ++opt_val;
     }
+    WORLD *const managed = world_generator->get_world( worldname );
+    const int edit_realtime = opt_val++;
+    if( managed->simulation_settings().mode == world_simulation_mode::modern_realtime ) {
+        mmenu.entries.emplace_back( edit_realtime, true, 'e',
+                                    fp3d_ui::text( "Realtime settings", "调整现代实时设置" ) );
+    }
     mmenu.entries.emplace_back( opt_val, true, 'q',
                                 vertical_main_menu() ? _( "Back" ) : _( "<- Back to Main Menu" ),
                                 c_yellow, c_yellow );
     mmenu.query();
     opt_val = mmenu.ret;
+    if( opt_val == edit_realtime ) {
+        auto settings = managed->simulation_settings();
+        int selected = 0;
+        while( true ) {
+            uilist options( fp3d_ui::text( "Realtime settings", "现代实时设置" ), {} );
+            options.selected = selected;
+            options.addentry( 0, true, 'i', string_format( fp3d_ui::text(
+                              "Interaction speed  %d×", "互动时间缩减倍率  %d×" ), settings.interaction_rate ) );
+            options.addentry( 1, true, 't', string_format( fp3d_ui::text(
+                              "Real minutes per game day  %d", "游戏一天对应的现实分钟数  %d" ), settings.day_minutes ) );
+            options.addentry( 2, true, 'k', string_format( fp3d_ui::text(
+                              "Keep inventory on death  %s", "死亡不掉落  %s" ),
+                              settings.keep_inventory_on_death ? _( "On" ) : _( "Off" ) ) );
+            options.addentry( 3, true, 's', fp3d_ui::text( "Save", "保存设置" ) );
+            options.addentry( 4, true, 'q', _( "Cancel" ) );
+            options.query();
+            selected = options.ret;
+            if( selected == 0 || selected == 1 ) {
+                int &value = selected == 0 ? settings.interaction_rate : settings.day_minutes;
+                const int maximum = selected == 0 ? world_simulation_settings::max_interaction_rate :
+                                    world_simulation_settings::max_day_minutes;
+                int input = value;
+                if( query_int( input, true, selected == 0 ?
+                               fp3d_ui::text( "Interaction speed (1–%d). Under 2s is instant, otherwise at least 2s.",
+                                              "互动时间缩减倍率（1–%d）。原本不足 2 秒即时完成，其余至少用现实 2 秒。" ) :
+                               fp3d_ui::text( "Real minutes per game day (1–%d)", "游戏一天对应的现实分钟数（1–%d）" ), maximum ) ) {
+                    if( input >= 1 && input <= maximum ) {
+                        value = input;
+                    } else {
+                        popup( fp3d_ui::text( "Enter a number from 1 to %d.", "请输入1到%d之间的数字。" ), maximum );
+                    }
+                }
+            } else if( selected == 2 ) {
+                settings.keep_inventory_on_death = !settings.keep_inventory_on_death;
+            } else if( selected == 3 && !managed->update_realtime_settings( settings ) ) {
+                popup( fp3d_ui::text( "Could not save world settings.", "无法保存世界设置。" ) );
+            } else {
+                return;
+            }
+        }
+    }
     if( opt_val < 0 || static_cast<size_t>( opt_val ) >= vWorldSubItems.size() ) {
         return;
     }

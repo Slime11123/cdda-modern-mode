@@ -46,6 +46,17 @@
     "energy_source": "MANA"
   },
   {
+    "id": "test_spell_random_peer",
+    "type": "SPELL",
+    "copy-from": "test_spell_pew",
+    "name": "Random spark",
+    "valid_targets": [ "hostile", "ally" ],
+    "flags": [ "RANDOM_TARGET", "RANDOM_CRITTER", "NO_PROJECTILE", "NO_HANDS", "NO_LEGS" ],
+    "min_range": 6,
+    "max_range": 6,
+    "range_increment": 0
+  },
+  {
     "type": "ter_furn_transform",
     "id": "test_lava_terrain",
     "terrain": [ { "result": "t_lava", "valid_flags": [ "DIGGABLE" ] } ]
@@ -139,6 +150,35 @@
     "energy_source": "HP"
   },
   {
+    "type": "requirement",
+    "id": "test_peer_power_tools",
+    "components": [ [ [ "rock", 1 ] ] ],
+    "tools": [ [ [ "soldering_iron", 5 ] ], [ [ "flashlight", 4 ] ] ]
+  },
+  {
+    "id": "test_peer_power",
+    "type": "SPELL",
+    "copy-from": "test_spell_kiss",
+    "name": "Test personal tool power",
+    "components": "test_peer_power_tools",
+    "flags": [ "NO_FAIL", "NO_HANDS" ],
+    "base_energy_cost": 5,
+    "energy_source": "BIONIC"
+  },
+  {
+    "type": "requirement",
+    "id": "test_peer_circuit_tools",
+    "components": [ [ [ "rock", 1 ] ] ],
+    "tools": [ [ [ "forge", 5 ] ], [ [ "vac_mold", 4 ] ] ]
+  },
+  {
+    "id": "test_peer_circuit",
+    "type": "SPELL",
+    "copy-from": "test_peer_power",
+    "name": "Test linked tools",
+    "components": "test_peer_circuit_tools"
+  },
+  {
     "id": "test_peer_area",
     "type": "SPELL",
     "copy-from": "test_spell_pew",
@@ -146,6 +186,31 @@
     "valid_targets": [ "ground", "hostile", "ally" ],
     "flags": [ "NO_FAIL", "NO_EXPLOSION_SFX" ],
     "min_aoe": 2,
+    "max_aoe": 2
+  },
+  {
+    "id": "test_peer_roll",
+    "type": "SPELL",
+    "copy-from": "test_peer_area",
+    "name": "Test variable radius",
+    "flags": [ "RANDOM_AOE", "NO_FAIL", "NO_EXPLOSION_SFX" ],
+    "min_aoe": 1,
+    "max_aoe": 2
+  },
+  {
+    "id": "test_peer_roll_cost",
+    "type": "SPELL",
+    "copy-from": "test_peer_roll",
+    "name": "Test variable radius payment",
+    "components": "test_peer_cast_materials"
+  },
+  {
+    "id": "test_peer_roll_target",
+    "type": "SPELL",
+    "copy-from": "test_spell_random_peer",
+    "name": "Test variable radius and target",
+    "flags": [ "RANDOM_AOE", "RANDOM_TARGET", "RANDOM_CRITTER", "NO_PROJECTILE", "NO_HANDS", "NO_LEGS", "NO_FAIL", "NO_EXPLOSION_SFX" ],
+    "min_aoe": 1,
     "max_aoe": 2
   },
   {
@@ -230,6 +295,58 @@
     "base_casting_time": 100,
     "base_energy_cost": 100,
     "energy_source": "MANA"
+  },
+  {
+    "id": "test_peer_summon_area",
+    "type": "SPELL",
+    "copy-from": "test_spell_tp_mummy",
+    "name": "Test selected summoning area",
+    "flags": [ "PERMANENT", "NO_FAIL", "NO_EXPLOSION_SFX" ],
+    "min_damage": 3,
+    "max_damage": 3,
+    "damage_increment": 0,
+    "min_aoe": 1,
+    "max_aoe": 1
+  },
+  {
+    "id": "test_peer_summon_roll",
+    "type": "SPELL",
+    "copy-from": "test_peer_summon_area",
+    "name": "Test variable summoning area",
+    "flags": [ "PERMANENT", "RANDOM_AOE", "NO_FAIL", "NO_EXPLOSION_SFX" ],
+    "min_damage": 40,
+    "max_damage": 40,
+    "max_aoe": 2
+  },
+  {
+    "id": "test_mon_mummy_blue",
+    "type": "MONSTER",
+    "copy-from": "test_mon_mummy",
+    "name": { "str": "blue toilet paper mummy", "str_pl": "blue toilet paper mummies" },
+    "color": "blue",
+    "symbol": "B"
+  },
+  {
+    "id": "test_peer_summon_mixed",
+    "type": "SPELL",
+    "copy-from": "test_peer_summon_roll",
+    "name": "Test mixed group summoning",
+    "effect_str": "test_peer_summon_group",
+    "flags": [ "PERMANENT", "RANDOM_AOE", "SPAWN_GROUP", "NO_FAIL", "NO_EXPLOSION_SFX" ]
+  },
+  {
+    "id": "test_peer_summon_mixed_cost",
+    "type": "SPELL",
+    "copy-from": "test_peer_summon_mixed",
+    "name": "Test mixed group summoning payment",
+    "components": "test_peer_cast_materials"
+  },
+  {
+    "id": "test_peer_summon_cost",
+    "type": "SPELL",
+    "copy-from": "test_peer_summon_roll",
+    "name": "Test variable summoning area payment",
+    "components": "test_peer_cast_materials"
   },
   {
     "id": "test_spell_tp_ghost",

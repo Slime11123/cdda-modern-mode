@@ -10,6 +10,7 @@
 #include <memory>
 #include <optional>
 #include "fp3d_inventory.h"
+#include "fp3d_placement.h"
 #include "fp3d_reload_wheel.h"
 #include "realtime_item_work.h"
 #include "fp3d_hud.h"
@@ -35,6 +36,7 @@ struct processor_work_offer;
 struct station_offer;
 int guest_autopickup( avatar &viewer, map &here );
 struct inventory_session {
+    std::map<tripoint_abs_ms, fp3d_inventory::pickup_site> placement_sites;
     fp3d_reload_wheel::offer reload_offer;
     std::string reload_request;
     std::shared_ptr<animal_work_offer> animal;
@@ -221,6 +223,11 @@ struct character_profile {
 };
 
 struct inventory_snapshot {
+    std::vector<fp3d_inventory::placement_tile> placements;
+    // The guest map has its own interpolated viewport.
+    float map_tile_size = 0;
+    double map_eye_x = 0;
+    double map_eye_y = 0;
     character_profile profile;
     std::chrono::steady_clock::time_point next_health{};
     std::uint64_t health_revision = 0;
@@ -294,6 +301,8 @@ struct inventory_snapshot {
     fp3d_map::model map_window( const tripoint_abs_omt &center, int radius ) const;
     void note( const tripoint_abs_omt &position, const std::string &text );
     bool focused = false;
+    // Local one-shot popup, bound to the item identity, not the current row number.
+    std::uint64_t corpse_menu_item = 0;
     std::string keg_contents;
     bool keg_drinkable = false;
     bool keg_empty = false;

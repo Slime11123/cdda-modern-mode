@@ -1,4 +1,5 @@
 #include "magic.h"
+#include "magic_spell_effect_helpers.h"
 #include "realtime_spell_study.h"
 
 #include <algorithm>
@@ -973,8 +974,20 @@ int spell::min_leveled_aoe( const Creature &caster ) const
             type->aoe_increment.evaluate( d ) );
 }
 
+spell spell::with_rolled_aoe( const Creature &caster ) const
+{
+    spell result = *this;
+    if( has_flag( spell_flag::RANDOM_AOE ) ) {
+        result.cast_aoe = aoe( caster );
+    }
+    return result;
+}
+
 int spell::aoe( const Creature &caster ) const
 {
+    if( cast_aoe ) {
+        return *cast_aoe;
+    }
     const_dialogue d( get_const_talker_for( caster ), nullptr );
     const int leveled_aoe = min_leveled_aoe( caster );
     int return_value;
@@ -1008,7 +1021,7 @@ bool spell::in_aoe( const tripoint_bub_ms &source, const tripoint_bub_ms &target
                     const Creature &caster ) const
 {
     const_dialogue d( get_const_talker_for( caster ), nullptr );
-    if( has_flag( spell_flag::RANDOM_AOE ) ) {
+    if( !cast_aoe && has_flag( spell_flag::RANDOM_AOE ) ) {
         return rl_dist( source, target ) <= type->max_aoe.evaluate( d );
     } else {
         return rl_dist( source, target ) <= aoe( caster );
@@ -2362,22 +2375,29 @@ void spell::cast_extra_spell_effects( Creature &source, const tripoint_bub_ms &t
     }
 }
 
-std::optional<tripoint_bub_ms> spell::random_valid_target( const Creature &caster,
-        const tripoint_bub_ms &caster_pos ) const
+std::set<tripoint_bub_ms> random_spell_targets( const spell &sp, const Creature &caster,
+        const tripoint_bub_ms &caster_pos )
 {
-    const bool ignore_ground = has_flag( spell_flag::RANDOM_CRITTER );
+    const bool ignore_ground = sp.has_flag( spell_flag::RANDOM_CRITTER );
     std::set<tripoint_bub_ms> valid_area;
-    spell_effect::override_parameters blast_params( *this, caster );
+    spell_effect::override_parameters blast_params( sp, caster );
     // we want to pick a random target within range, not aoe
-    blast_params.aoe_radius = range( caster );
+    blast_params.aoe_radius = sp.range( caster );
     creature_tracker &creatures = get_creature_tracker();
     for( const tripoint_bub_ms &target : spell_effect::spell_effect_blast(
              blast_params, caster_pos, caster_pos ) ) {
-        if( target != caster_pos && is_valid_target( caster, target ) &&
+        if( target != caster_pos && sp.is_valid_target( caster, target ) &&
             ( !ignore_ground || creatures.creature_at<Creature>( target ) ) ) {
             valid_area.emplace( target );
         }
     }
+    return valid_area;
+}
+
+std::optional<tripoint_bub_ms> spell::random_valid_target( const Creature &caster,
+        const tripoint_bub_ms &caster_pos ) const
+{
+    const auto valid_area = random_spell_targets( *this, caster, caster_pos );
     if( valid_area.empty() ) {
         return std::nullopt;
     }

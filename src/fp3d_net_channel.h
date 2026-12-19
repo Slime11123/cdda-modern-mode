@@ -53,11 +53,15 @@ class channel
     public:
         using clock = std::chrono::steady_clock;
         static constexpr size_t fragment_bytes = 896;
+        static constexpr size_t poses_payload_limit = 160 * 1024;
         static constexpr size_t max_bytes = 2 * 1024 * 1024;
         bool enqueue( kind type, const std::string &data );
         std::string next_packet();
         bool accept( std::string_view packet );
         std::optional<message> receive();
+        bool has_received() const {
+            return !received.empty();
+        }
         bool heartbeat();
         // Optional provider diagnostics. These never advance ordered delivery,
         // refresh the heartbeat timeout or deliver gameplay commands.

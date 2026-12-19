@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include "world_simulation_settings.h"
 
 namespace realtime
 {
@@ -22,26 +23,38 @@ struct work_status {
     bool listening = false;
 };
 
+struct work_timing {
+    int rate = interaction_rate();
+    bool instant_short = true;
+};
+
 // The lower bound belongs to the assignment, not each click, swing or helper.
 struct work_pace {
     using ms = std::chrono::milliseconds;
     static constexpr ms minimum{ 2000 };
-    static constexpr int rate = 10;
     std::uint64_t assignment = 0;
     ms age{};
     ms paid{};
     ms nominal{};
 
-    ms advance( std::uint64_t work, ms delta, int participants, ms duration ) {
+    ms advance( std::uint64_t work, ms delta, int participants, ms duration,
+                work_timing timing = {} ) {
         if( assignment != work ) {
             *this = work_pace{};
             assignment = work;
         }
         if( nominal.count() == 0 && duration.count() > 0 ) {
             nominal = paid + duration;
+            // Classify the full assignment once. A long job's final seconds
+            // must never become a new instant action.
+            if( timing.instant_short && age == ms::zero() && nominal < minimum ) {
+                age = minimum;
+                paid = nominal;
+                return nominal;
+            }
         }
         age += delta;
-        ms budget = delta * ( rate * participants );
+        ms budget = delta * ( timing.rate * participants );
         if( age < minimum && nominal.count() > 0 ) {
             // Divide the available budget across the whole minimum interval.
             // Never round up to a final move before the two-second boundary.
@@ -54,13 +67,24 @@ struct work_pace {
         return budget;
     }
 
-    ms remaining( std::uint64_t work, ms duration, int participants ) const {
-        const int speed = rate * participants;
+    ms remaining( std::uint64_t work, ms duration, int participants,
+                  work_timing timing = {} ) const {
+        if( timing.instant_short && duration < minimum &&
+            ( !work || assignment != work || age == ms::zero() ) ) {
+            return ms::zero();
+        }
+        const int speed = timing.rate * participants;
         const ms scaled( ( duration.count() + speed - 1 ) / speed );
         const ms floor = minimum - ( work && assignment == work ? age : ms::zero() );
         return scaled > floor ? scaled : floor;
     }
 };
+
+inline std::chrono::milliseconds interaction_delay( std::int64_t moves, int speed )
+{
+    const auto cost = std::chrono::milliseconds( ( moves * 1000 + speed - 1 ) / speed );
+    return work_pace{}.remaining( 0, cost, 1 );
+}
 
 // An activity definition can override the default for its family.
 std::optional<bool> assistance_override( const std::string &activity );

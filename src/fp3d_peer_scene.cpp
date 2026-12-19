@@ -333,12 +333,12 @@ fp3d_snapshot::scene_snapshot capture_peer_scene( const peer_view &view,
     if( std::chrono::steady_clock::now() - view.creature_time < std::chrono::seconds( 1 ) ) {
         for( const auto &[id, pose] : view.creatures ) {
             const auto *floor = at( tile_of( pose ) );
-            if( !floor || pose.layers.empty() ) {
+            if( !view.creature_sprite_visible( pose ) || pose.layers.empty() ) {
                 continue;
             }
             auto &image = scene.sprites.emplace_back();
             place_actor( image, pose );
-            image.elevation = fp3d_pit::surface_height( floor->first );
+            image.elevation = floor ? fp3d_pit::surface_height( floor->first ) : 0.f;
             image.id = pose.layers.front();
             image.display_scale = peer_actor_scale( !pose.stance.empty() );
             if( !pose.stance.empty() ) {

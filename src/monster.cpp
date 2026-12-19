@@ -24,6 +24,7 @@
 #include "coordinates.h"
 #include "creature_tracker.h"
 #include "realtime_collision.h"
+#include "realtime_messages.h"
 #include "cursesdef.h"
 #include "damage.h"
 #include "debug.h"
@@ -2155,6 +2156,11 @@ bool monster::melee_attack( Creature &target, float accuracy )
         return false;
     }
 
+    // The avatar taking the hit owns the second-person messages, not the host.
+    std::optional<realtime::scoped_player_messages> personal;
+    if( Character *victim = target.as_character(); victim && victim->is_avatar() ) {
+        personal.emplace( victim );
+    }
     const int monster_hit_roll = melee::melee_hit_range( accuracy );
     int hitspread = target.deal_melee_attack( this, monster_hit_roll );
     if( type->melee_dice == 0 ) {
@@ -2173,9 +2179,10 @@ bool monster::melee_attack( Creature &target, float accuracy )
         add_effect( effect_run, 4_turns );
     }
 
-    const bool u_see_me = player_character.sees( here, *this );
-    const bool u_see_my_spot = player_character.sees( here, this->pos_bub( here ) );
-    const bool u_see_target = player_character.sees( here, target );
+    const Character &observer = target.is_avatar() ? *target.as_character() : player_character;
+    const bool u_see_me = observer.sees( here, *this );
+    const bool u_see_my_spot = observer.sees( here, this->pos_bub( here ) );
+    const bool u_see_target = observer.sees( here, target );
 
     damage_instance damage = !is_hallucination() ? type->melee_damage : damage_instance();
     if( !is_hallucination() && type->melee_dice > 0 ) {
@@ -2217,11 +2224,13 @@ bool monster::melee_attack( Creature &target, float accuracy )
         // Hallucinations always produce messages but never actually deal damage
         if( u_see_my_spot ) {
             if( target.is_avatar() ) {
-                sfx::play_variant_sound( "melee_attack", "monster_melee_hit",
-                                         sfx::get_heard_volume( target.pos_bub() ) );
-                // don't make a pain yelp if our limb is a bionic
-                if( !dealt_dam.bp_hit->has_flag( json_flag_BIONIC_LIMB ) ) {
-                    sfx::do_player_death_hurt( dynamic_cast<Character &>( target ), false );
+                if( &target == &player_character ) {
+                    sfx::play_variant_sound( "melee_attack", "monster_melee_hit",
+                                             sfx::get_heard_volume( target.pos_bub() ) );
+                    // A guest hit must not trigger the host's personal pain audio.
+                    if( !dealt_dam.bp_hit->has_flag( json_flag_BIONIC_LIMB ) ) {
+                        sfx::do_player_death_hurt( player_character, false );
+                    }
                 }
                 //~ 1$s is attacker name, 2$s is bodypart name in accusative.
                 add_msg( m_bad, _( "%1$s hits your %2$s." ), u_see_me ? disp_name( false, true ) : _( "Something" ),
@@ -2420,7 +2429,7 @@ void monster::apply_damage( Creature *source, bodypart_id /*bp*/, int dam,
     hp -= dam;
 #if defined(TILES) && defined(ENABLE_FP3D_PEER_IMPACTS)
     if( dam > 0 ) {
-        fp3d_multiplayer::record_creature_impact( *this, dam );
+        fp3d_multiplayer::record_creature_impact( *this, dam, false, source );
     }
 #endif
     if( dam > 0 && hp > 0 && source && source->is_avatar() ) {

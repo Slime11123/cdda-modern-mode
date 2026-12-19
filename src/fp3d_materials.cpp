@@ -812,7 +812,7 @@ int zombie_walk_variant( const fp3d_snapshot::sprite &image )
     if( !direct || direct->fg.empty() ) {
         return 0;
     }
-    if( fp3d_creature_walk::is_ultica( selected->get_tileset_id() ) ) {
+    if( fp3d_creature_walk::uses_silhouette( selected->get_tileset_id(), image.id ) ) {
         const tile_type *tile = resolve_sprite( *selected, image, season );
         if( !tile || tile->animated ) {
             return 0;

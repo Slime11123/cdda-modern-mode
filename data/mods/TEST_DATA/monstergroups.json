@@ -1,5 +1,15 @@
 [
   {
+    "id": "test_peer_summon_subgroup",
+    "type": "monstergroup",
+    "monsters": [ { "monster": "test_mon_mummy_blue", "weight": 1 } ]
+  },
+  {
+    "id": "test_peer_summon_group",
+    "type": "monstergroup",
+    "monsters": [ { "monster": "test_mon_mummy", "weight": 1 }, { "group": "test_peer_summon_subgroup", "weight": 1 } ]
+  },
+  {
     "id": "test_event_mongroup",
     "type": "monstergroup",
     "monsters": [

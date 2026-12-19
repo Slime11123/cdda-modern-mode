@@ -133,6 +133,7 @@ class tile_lookup_res
 };
 
 struct ImDrawList;
+struct ImVec2;
 
 class texture
 {
@@ -496,6 +497,7 @@ class cata_tiles
 #if defined(ENABLE_FP3D)
         // Front to back, no live pointers leave the renderer.
         std::vector<std::pair<tripoint_abs_ms, uint64_t>> realtime_sprite_hits( const point &cursor ) const;
+        bool has_realtime_sprite( uint64_t entity, const tripoint_abs_ms &position ) const;
         std::optional<tripoint_abs_ms> monster_at_pixel( const point &pixel ) const;
         bool update_monster_hover( const point &pixel );
         bool sprite_walk_redraw_due( uint64_t now ) const;
@@ -534,8 +536,11 @@ class cata_tiles
 
         /** Draw a live paper-doll using the currently loaded player sprite and appearance overlays. */
 #if defined(ENABLE_FP3D)
-        void draw_peer_tile( ImDrawList &list, const std::string &id, float x, float y,
-                             float size, bool left, lit_level light, bool night_vision ) const;
+        // Optionally hit-test the exact layers drawn, including sprite offsets and flips.
+        bool draw_peer_tile( ImDrawList &list, const std::string &id, float x, float y,
+                             float size, bool left, lit_level light, bool night_vision,
+                             const ImVec2 *cursor = nullptr,
+                             TILE_CATEGORY category = TILE_CATEGORY::NONE ) const;
         std::vector<std::string> peer_layers( const Character &who );
 #endif
         // Resolve logical appearance layers against this renderer's active tileset.

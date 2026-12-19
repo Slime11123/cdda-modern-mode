@@ -16,6 +16,7 @@
 #include <cmath>
 #include <future>
 #include <memory>
+#include <mutex>
 #include <thread>
 #include <charconv>
 #include <chrono>
@@ -146,6 +147,12 @@ using fallback = fp3d_net::traffic::fallback;
 udp_options options;
 SOCKET realtime_fd = INVALID_SOCKET;
 struct fast_link {
+    // Populated once by the game thread before registration. The reader
+    // never accesses lobby members, game objects or our signing credential.
+    std::string connection, sender, incoming_prefix;
+    bool hosting = false;
+    std::mutex lock;
+    clock::time_point input_arrival{};
     sockaddr_in target{};
     std::uint64_t sent = 0, received = 0, echoed = 0;
     std::array<clock::time_point, 256> times{};
@@ -170,7 +177,7 @@ struct fast_link {
     }
 };
 struct peer {
-    fast_link fast;
+    std::shared_ptr<fast_link> fast = std::make_shared<fast_link>();
     SOCKET socket = INVALID_SOCKET;
     std::string in;
     std::string out;
@@ -363,9 +370,10 @@ static void sample_tcp( peer &p )
 bool send_fragments( peer &p )
 {
     sample_tcp( p );
-    auto &f = p.fast;
+    auto &f = *p.fast;
     const auto now = clock::now();
     if( now - f.sample >= 1s ) {
+        std::lock_guard<std::mutex> guard( f.lock );
         const double sec = std::chrono::duration<double>( now - f.sample ).count();
         f.up_rate = static_cast<int>( ( f.up + f.tcp_up - f.old_up ) / sec );
         f.down_rate = static_cast<int>( ( f.down + f.tcp_down - f.old_down ) / sec );
@@ -441,7 +449,7 @@ bool exchange( peer &p, bool *orderly_close = nullptr )
     if( !p.out.empty() ) {
         const int n = send( p.socket, p.out.data(), static_cast<int>( p.out.size() ), 0 );
         if( n > 0 ) {
-            p.fast.tcp_up += n;
+            p.fast->tcp_up += n;
             p.out.erase( 0, n );
         } else if( n == 0 || !blocked() ) {
             return false;
@@ -454,7 +462,7 @@ bool exchange( peer &p, bool *orderly_close = nullptr )
     }
     const int n = recv( p.socket, buf, static_cast<int>( limit - p.in.size() ), 0 );
     if( n > 0 ) {
-        p.fast.tcp_down += n;
+        p.fast->tcp_down += n;
         p.in.append( buf, n );
         return p.in.size() <= limit;
     }
@@ -807,7 +815,7 @@ std::uint64_t read_number( std::string_view in, size_t at, int count = 8 )
 
 bool transmit( peer &p, fast_kind type, std::uint64_t tick, const std::string &data )
 {
-    auto &f = p.fast;
+    auto &f = *p.fast;
     if( realtime_fd == INVALID_SOCKET || !f.target.sin_port || !f.target.sin_addr.s_addr ||
         data.size() > fp3d_net::fast_limit || p.connection.size() != 36 ) {
         return false;
@@ -842,9 +850,9 @@ bool transmit( peer &p, fast_kind type, std::uint64_t tick, const std::string &d
     return true;
 }
 
-void ingest( peer &p, std::string_view wire, const sockaddr_in &from )
+void ingest( fast_link &f, std::string_view wire, const sockaddr_in &from, clock::time_point arrival )
 {
-    auto &f = p.fast;
+    std::unique_lock<std::mutex> guard( f.lock );
     const auto seq = read_number( wire, 39 );
     const auto tick = read_number( wire, 47 );
     const auto echo = read_number( wire, 55 );
@@ -856,10 +864,13 @@ void ingest( peer &p, std::string_view wire, const sockaddr_in &from )
                                f.history.test( f.received - seq ) ) ) ||
         echo > f.sent || data.size() > fp3d_net::fast_limit ||
         ( type == fast_kind::pulse ? !data.empty() :
-          data.empty() || ( state.host ? type != fast_kind::input :
+          data.empty() || ( f.hosting ? type != fast_kind::input :
                             type < fast_kind::players || type > fast_kind::vehicles ) ) ) {
         return;
     }
+    // Only this reader advances the receive window. Let the game send
+    // and drain the previous sample during the relatively costly verify.
+    guard.unlock();
     constexpr char hex[] = "0123456789abcdef";
     std::string sig;
     sig.reserve( 128 );
@@ -867,9 +878,10 @@ void ingest( peer &p, std::string_view wire, const sockaddr_in &from )
         sig.push_back( hex[b >> 4] );
         sig.push_back( hex[b & 15] );
     }
-    if( !fp3d_identity::verify( p.player, transcript( p, std::string( body ), !state.host ), sig ) ) {
+    if( !fp3d_identity::verify( f.sender, f.incoming_prefix + std::string( body ), sig ) ) {
         return;
     }
+    guard.lock();
     f.down += wire.size();
     if( delayed ) {
         // A verified late datagram fills a loss gap, but never moves the endpoint,
@@ -877,8 +889,8 @@ void ingest( peer &p, std::string_view wire, const sockaddr_in &from )
         f.history.set( f.received - seq );
         return;
     }
-    const auto now = clock::now();
-    if( state.host ) {
+    const auto now = arrival;
+    if( f.hosting ) {
         // Never redirect to an unsigned sender. Permit fresh signed NAT rebinding.
         if( f.target.sin_port != from.sin_port || f.target.sin_addr.s_addr != from.sin_addr.s_addr ) {
             f.confirmed = {};
@@ -914,10 +926,121 @@ void ingest( peer &p, std::string_view wire, const sockaddr_in &from )
         } ), f.inbox.end() );
     }
     if( f.inbox.size() >= 32 ) {
-        f.inbox.pop_front();
+        // Preserve the latest player correction and input acknowledgement
+        // when a slow frame accumulates several batches of creature poses.
+        const auto discard = std::find_if( f.inbox.begin(), f.inbox.end(), []( const auto &msg ) {
+            return msg.type != fast_kind::players;
+        } );
+        if( discard != f.inbox.end() ) {
+            f.inbox.erase( discard );
+        } else {
+            return;
+        }
+    }
+    if( type == fast_kind::input ) {
+        f.input_arrival = arrival;
     }
     f.inbox.push_back( { type, tick, std::string( data ) } );
 }
+
+// One blocking socket wait per room, independent of rendering and map
+// generation. Weak slots cannot deliver a late packet to a replacement peer.
+class udp_reader
+{
+    public:
+        ~udp_reader() {
+            stop();
+        }
+
+        void stop() {
+            stopping = true;
+            if( worker.joinable() ) {
+                worker.join();
+            }
+            slots = {};
+        }
+
+        void attach( size_t index, peer &p ) {
+            auto &f = *p.fast;
+            if( !f.connection.empty() ) {
+                return;
+            }
+            f.hosting = state.host;
+            f.connection = p.connection;
+            f.sender = p.player;
+            f.incoming_prefix = ( state.host ? "guest:" : "host:" ) + state.session_id +
+                                p.connection + p.nonce;
+            std::lock_guard<std::mutex> guard( registry );
+            slots[index] = p.fast;
+        }
+
+        bool start() {
+            if( worker.joinable() ) {
+                return true;
+            }
+            stopping = false;
+            try {
+                worker = std::thread( &udp_reader::run, this, realtime_fd );
+            } catch( const std::system_error & ) {
+                return false;
+            }
+            return true;
+        }
+
+    private:
+        std::array<std::weak_ptr<fast_link>, capacity> slots;
+        std::mutex registry;
+        std::atomic<bool> stopping{ false };
+        std::thread worker;
+
+        std::shared_ptr<fast_link> lookup( std::string_view key ) {
+            std::lock_guard<std::mutex> guard( registry );
+            for( const auto &slot : slots ) {
+                if( auto link = slot.lock(); link && link->connection == key ) {
+                    return link;
+                }
+            }
+            return {};
+        }
+
+        void run( SOCKET fd ) {
+            std::array<char, fp3d_net::datagram_limit + 1> bytes;
+            while( !stopping ) {
+                fd_set readable;
+                FD_ZERO( &readable );
+                FD_SET( fd, &readable );
+                timeval timeout{ 0, 20000 };
+                const int ready = select( 0, &readable, nullptr, nullptr, &timeout );
+                if( ready == SOCKET_ERROR ) {
+                    std::this_thread::sleep_for( 10ms );
+                }
+                if( ready <= 0 ) {
+                    continue;
+                }
+                for( int i = 0; i < 32 && !stopping; ++i ) {
+                    sockaddr_in from{};
+                    int len = sizeof( from );
+                    const int n = recvfrom( fd, bytes.data(), static_cast<int>( bytes.size() ), 0,
+                                            reinterpret_cast<sockaddr *>( &from ), &len );
+                    if( n < 0 ) {
+                        break;
+                    }
+                    const auto arrival = clock::now();
+                    if( static_cast<size_t>( n ) < prefix + proof_bytes || static_cast<size_t>( n ) >= bytes.size() ) {
+                        continue;
+                    }
+                    const std::string_view packet( bytes.data(), n );
+                    if( packet.substr( 0, 3 ) == "DU1" ) {
+                        if( auto link = lookup( packet.substr( 3, 36 ) ) ) {
+                            ingest( *link, packet, from, arrival );
+                        }
+                    }
+                }
+            }
+        }
+};
+
+udp_reader reader;
 
 void fast_tick()
 {
@@ -925,10 +1048,11 @@ void fast_tick()
         return;
     }
     if( udp_dns && udp_dns->done ) {
-        host.fast.target.sin_family = AF_INET;
-        host.fast.target.sin_port = htons( options.port );
-        host.fast.target.sin_addr = udp_dns->address;
-        if( !host.fast.target.sin_addr.s_addr ) {
+        std::lock_guard<std::mutex> guard( host.fast->lock );
+        host.fast->target.sin_family = AF_INET;
+        host.fast->target.sin_port = htons( options.port );
+        host.fast->target.sin_addr = udp_dns->address;
+        if( !host.fast->target.sin_addr.s_addr ) {
             unavailable = fallback::dns;
         }
         udp_dns.reset();
@@ -936,43 +1060,19 @@ void fast_tick()
     if( state.pending || state.code.empty() ) {
         return;
     }
-    std::array<char, fp3d_net::datagram_limit + 1> bytes;
     const auto start = clock::now();
-    for( int i = 0; i < 32 && clock::now() - start < 2ms; ++i ) {
-        sockaddr_in from{};
-        int len = sizeof( from );
-        const int n = recvfrom( realtime_fd, bytes.data(), static_cast<int>( bytes.size() ), 0,
-                                reinterpret_cast<sockaddr *>( &from ), &len );
-        if( n < 0 ) {
-            if( WSAGetLastError() == WSAEMSGSIZE ) {
-                continue;
-            }
-            break;
-        }
-        if( static_cast<size_t>( n ) < prefix + proof_bytes || static_cast<size_t>( n ) >= bytes.size() ) {
-            continue;
-        }
-        const std::string_view packet( bytes.data(), n );
-        if( packet.substr( 0, 3 ) != "DU1" ) {
-            continue;
-        }
-        const auto key = packet.substr( 3, 36 );
-        if( state.host ) {
-            for( auto &p : guests ) {
-                if( !p.name.empty() && p.connection == key ) {
-                    ingest( p, packet, from );
-                    break;
-                }
-            }
-        } else if( host.connection == key ) {
-            ingest( host, packet, from );
-        }
-    }
-    const auto service = [start]( peer &p ) {
-        auto &f = p.fast;
+    const auto service = [start]( peer &p, size_t index ) {
         if( p.name.empty() ) {
             return;
         }
+        if( !reader.start() ) {
+            unavailable = fallback::unavailable;
+            close_socket( realtime_fd );
+            return;
+        }
+        reader.attach( index, p );
+        auto &f = *p.fast;
+        std::lock_guard<std::mutex> guard( f.lock );
         if( !f.active() ) {
             f.inbox.clear();
         }
@@ -982,11 +1082,11 @@ void fast_tick()
         }
     };
     if( state.host ) {
-        for( auto &p : guests ) {
-            service( p );
+        for( size_t i = 0; i < guests.size() && realtime_fd != INVALID_SOCKET; ++i ) {
+            service( guests[i], i );
         }
     } else {
-        service( host );
+        service( host, 0 );
     }
 }
 
@@ -1006,13 +1106,21 @@ void configure( const udp_options &settings )
 bool hybrid( const std::string &connection )
 {
     const auto *p = find_peer( connection );
-    return p && p->fast.active();
+    if( !p ) {
+        return false;
+    }
+    std::lock_guard<std::mutex> guard( p->fast->lock );
+    return p->fast->active();
 }
 
 bool send_fast( const std::string &connection, fast_kind type, std::uint64_t tick, const std::string &data )
 {
     auto *p = find_peer( connection );
-    return p && p->fast.active() && !data.empty() &&
+    if( !p ) {
+        return false;
+    }
+    std::lock_guard<std::mutex> guard( p->fast->lock );
+    return p->fast->active() && !data.empty() &&
            ( state.host ? type >= fast_kind::players && type <= fast_kind::vehicles :
              type == fast_kind::input ) && transmit( *p, type, tick, data );
 }
@@ -1020,11 +1128,23 @@ bool send_fast( const std::string &connection, fast_kind type, std::uint64_t tic
 std::optional<fp3d_net::fast_message> receive_fast( const std::string &connection )
 {
     auto *p = find_peer( connection );
-    if( !p || !p->fast.active() || p->fast.inbox.empty() ) {
+    if( !p ) {
         return {};
     }
-    auto next = std::move( p->fast.inbox.front() );
-    p->fast.inbox.pop_front();
+    // A higher UDP sequence must never overtake a queued reliable edge.
+    if( state.host && p->channel.has_received() ) {
+        return {};
+    }
+    auto &f = *p->fast;
+    std::lock_guard<std::mutex> guard( f.lock );
+    if( !f.active() || f.inbox.empty() ) {
+        return {};
+    }
+    auto next = std::move( f.inbox.front() );
+    f.inbox.pop_front();
+    if( next.type == fast_kind::input && clock::now() - f.input_arrival >= 400ms ) {
+        return {};
+    }
     return next;
 }
 
@@ -1034,8 +1154,11 @@ bool send_message( const std::string &connection, fp3d_net::kind type, const std
     if( !p || !p->channel.enqueue( type, data ) ) {
         return false;
     }
-    if( type == fp3d_net::kind::poses && !p->fast.active() ) {
-        ++p->fast.frames;
+    if( type == fp3d_net::kind::poses ) {
+        std::lock_guard<std::mutex> guard( p->fast->lock );
+        if( !p->fast->active() ) {
+            ++p->fast->frames;
+        }
     }
     return true;
 }
@@ -1044,8 +1167,11 @@ std::optional<fp3d_net::message> receive_message( const std::string &connection 
 {
     peer *p = find_peer( connection );
     auto result = p ? p->channel.receive() : std::nullopt;
-    if( result && result->type == fp3d_net::kind::poses && !p->fast.active() ) {
-        ++p->fast.frames;
+    if( result && result->type == fp3d_net::kind::poses ) {
+        std::lock_guard<std::mutex> guard( p->fast->lock );
+        if( !p->fast->active() ) {
+            ++p->fast->frames;
+        }
     }
     return result;
 }
@@ -1057,7 +1183,8 @@ fp3d_net::traffic traffic_stats( const std::string &connection )
         return {};
     }
     auto data = link->channel.statistics();
-    const auto &f = link->fast;
+    std::lock_guard<std::mutex> guard( link->fast->lock );
+    const auto &f = *link->fast;
     data.hybrid = f.active();
     data.reason = data.hybrid ? fallback::none : unavailable != fallback::none ? unavailable :
                   ( f.sent < 6 && !state.host ) ? fallback::probing : fallback::timeout;
@@ -1082,7 +1209,11 @@ fp3d_net::traffic traffic_stats( const std::string &connection )
 int latency_ms( const std::string &connection )
 {
     peer *p = find_peer( connection );
-    return p && p->fast.active() ? p->fast.rtt : p ? p->channel.latency_ms() : -1;
+    if( !p ) {
+        return -1;
+    }
+    std::lock_guard<std::mutex> guard( p->fast->lock );
+    return p->fast->active() ? p->fast->rtt : p->channel.latency_ms();
 }
 
 const lobby_view &view() { return state; }
@@ -1231,6 +1362,7 @@ static void finish_room()
 
 void reset()
 {
+    reader.stop();
     if( state.host ) {
         finish_room();
     }

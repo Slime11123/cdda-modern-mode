@@ -2,10 +2,16 @@
 
 #include <string>
 
+class avatar;
 class Character;
 
 namespace realtime
 {
+// Only an attached guest has a channel. Notices are discarded when that body leaves.
+void queue_guest_notice( const avatar &recipient, const std::string &text );
+const std::string *guest_notice( const avatar &recipient );
+void consume_guest_notice( const avatar &recipient );
+
 // Native actions can call add_msg() deep inside callbacks. Bind those calls
 // to the acting player without changing the local avatar or the game map.
 class scoped_player_messages

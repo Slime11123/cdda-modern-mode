@@ -1036,6 +1036,11 @@ int Character::fire_gun( map &here, const tripoint_bub_ms &target, int shots, it
         debugmsg( "%s tried to fire non-gun (%s).", get_name(), gun.tname() );
         return 0;
     }
+    // Recheck at discharge for native shooters sharing a projected tile.
+    // Reject before spending ammo, making noise or starting a firing animation.
+    if( target == pos_bub( here ) && get_creature_tracker().continuous_projection() ) {
+        return 0;
+    }
     if( gun.has_flag( flag_CHOKE ) && !gun.ammo_effects().count( ammo_effect_SHOT ) ) {
         add_msg_if_player( _( "A shotgun equipped with choke cannot fire slugs." ) );
         return 0;

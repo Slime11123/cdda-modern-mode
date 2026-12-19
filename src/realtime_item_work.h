@@ -16,6 +16,7 @@ class avatar;
 class Character;
 class map;
 class item;
+class item_pocket;
 class repair_item_actor;
 class player_activity;
 class vehicle;
@@ -118,6 +119,7 @@ std::vector<liquid_pour> nearby_tank_pours( const Character &who, map &here,
 bool would_spill_on_stow( const item &object );
 // Resolve the actual parent chain again after a live inventory refresh.
 item_location open_storage_root( item_location location );
+bool is_corpse_loot_pocket( const item &owner, const item_pocket &pocket );
 // A negative request selects an open direct pocket. A negative result means none fits.
 int insertion_pocket( const Character &who, item_location container, const item &source,
                       int requested );

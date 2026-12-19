@@ -20,6 +20,7 @@
 
 #include "action.h"
 #include "activity_actor_definitions.h"
+#include "realtime_corpse_work.h"
 #include "realtime_item_work.h"
 #include "realtime_npc_work.h"
 #include "realtime_workbench.h"
@@ -75,6 +76,7 @@
 #include "game.h"
 #include "realtime_furniture.h"
 #include "fp3d_ui_language.h"
+#include "fp3d_workout.h"
 #include "game_constants.h"
 #include "gates.h"
 #include "gun_mode.h"
@@ -801,6 +803,12 @@ void gunmod_remove_activity_actor::start( player_activity &act, Character & )
 {
     act.moves_total = moves_total;
     act.moves_left = moves_total;
+}
+
+bool gunmod_remove_activity_actor::valid_realtime_target( const Character &who ) const
+{
+    return gun && gun.held_by( who ) && gunmod_idx >= 0 &&
+           static_cast<size_t>( gunmod_idx ) < gun->gunmods().size();
 }
 
 void gunmod_remove_activity_actor::finish( player_activity &act, Character &who )
@@ -2835,7 +2843,8 @@ void move_items_activity_actor::advance_haul( player_activity &act, Character &w
             const swap_map context( *departure );
             return source && source.where() == item_location::type::map && quantities.back() == 0 &&
                    source.pos_abs() == act.coords.front() && source->made_of_from_type( phase_id::SOLID ) &&
-                   source->is_owned_by( who, true ) && departure->accessible_items( origin );
+                   source->is_owned_by( who, true ) && departure->accessible_items( origin ) &&
+                   !( source->is_corpse() && realtime::corpse_in_use( *source ) );
         }();
         if( !accessible ) {
             stop();
@@ -2945,7 +2954,9 @@ void move_items_activity_actor::do_turn( player_activity &act, Character &who )
         }
 
         // Check that we can pick it up.
-        if( !target->made_of_from_type( phase_id::SOLID ) ) {
+        if( !target->made_of_from_type( phase_id::SOLID ) ||
+            ( target->is_corpse() && get_creature_tracker().continuous_projection() &&
+              realtime::corpse_in_use( *target ) ) ) {
             continue;
         }
         if( strict_destination ) {
@@ -6661,15 +6672,14 @@ void craft_activity_actor::canceled( player_activity &/*act*/, Character &/*who*
     }
 }
 
-std::optional<int> craft_activity_actor::estimated_realtime_seconds( const Character &crafter ) const
+std::optional<double> craft_activity_actor::estimated_realtime_seconds( const Character &crafter ) const
 {
     if( !craft_item || !craft_item->is_craft() ) {
         return std::nullopt;
     }
     double total_moves = cached_cur_total_moves;
     if( total_moves <= 0 ) {
-        // A room needs the initial duration before the first paid turn so that
-        // even a one-turn recipe observes the minimum wall time.
+        // The initial duration decides whether this is a short interaction.
         const auto &craft = *craft_item;
         const auto location = craft_item.where() == item_location::type::character ?
                               std::optional<tripoint_bub_ms>() : std::optional<tripoint_bub_ms>(
@@ -6690,7 +6700,7 @@ std::optional<int> craft_activity_actor::estimated_realtime_seconds( const Chara
     if( per_second < 1 ) {
         return std::nullopt;
     }
-    return static_cast<int>( std::ceil( ( 10000000.0 - craft_item->item_counter ) / per_second ) );
+    return ( 10000000.0 - craft_item->item_counter ) / per_second;
 }
 
 std::string craft_activity_actor::get_progress_message( const player_activity & ) const
@@ -6735,25 +6745,16 @@ std::unique_ptr<activity_actor> craft_activity_actor::deserialize( JsonValue &js
     return actor.clone();
 }
 
-void workout_activity_actor::start( player_activity &act, Character &who )
+static std::string workout_refusal( const Character &who, const tripoint_bub_ms &location )
 {
     if( who.get_sleepiness() > sleepiness_levels::DEAD_TIRED ) {
-        who.add_msg_if_player( _( "You are too tired to exercise." ) );
-        act_id = activity_id::NULL_ID();
-        act.set_to_null();
-        return;
+        return _( "You are too tired to exercise." );
     }
     if( who.get_thirst() > 240 ) {
-        who.add_msg_if_player( _( "You are too dehydrated to exercise." ) );
-        act_id = activity_id::NULL_ID();
-        act.set_to_null();
-        return;
+        return _( "You are too dehydrated to exercise." );
     }
     if( who.is_armed() ) {
-        who.add_msg_if_player( _( "Empty your hands first." ) );
-        act_id = activity_id::NULL_ID();
-        act.set_to_null();
-        return;
+        return _( "Empty your hands first." );
     }
     map &here = get_map();
     // free training requires all limbs intact, but specialized workout machines
@@ -6764,36 +6765,61 @@ void workout_activity_actor::start( player_activity &act, Character &who )
 
     if( hand_equipment && ( who.is_limb_broken( body_part_arm_l ) ||
                             who.is_limb_broken( body_part_arm_r ) ) ) {
-        who.add_msg_if_player( _( "You cannot train here with a broken arm." ) );
-        act_id = activity_id::NULL_ID();
-        act.set_to_null();
-        return;
+        return _( "You cannot train here with a broken arm." );
     }
     if( leg_equipment && ( who.is_limb_broken( body_part_leg_l ) ||
                            who.is_limb_broken( body_part_leg_r ) ) ) {
-        who.add_msg_if_player( _( "You cannot train here with a broken leg." ) );
-        act_id = activity_id::NULL_ID();
-        act.set_to_null();
-        return;
+        return _( "You cannot train here with a broken leg." );
     }
     if( !hand_equipment && !leg_equipment &&
         ( who.is_limb_broken( body_part_arm_l ) ||
           who.is_limb_broken( body_part_arm_r ) ||
           who.is_limb_broken( body_part_leg_l ) ||
           who.is_limb_broken( body_part_leg_r ) ) ) {
-        who.add_msg_if_player( _( "You cannot train freely with a broken limb." ) );
+        return _( "You cannot train freely with a broken limb." );
+    }
+    return {};
+}
+
+bool fp3d_workout::can_resume( const player_activity &paused, const player_activity &request,
+                               const Character &who )
+{
+    if( request.values.size() != 2 || !valid_choice( request.values[0], request.values[1] ) ||
+        paused.get_str_value( 0 ) != "realtime_workout" || paused.placement != request.placement ||
+        paused.moves_total != to_moves<int>( request.values[1] * 1_seconds ) ) {
+        return false;
+    }
+    const activity_id *const levels[] = { &ACT_WORKOUT_LIGHT, &ACT_WORKOUT_MODERATE,
+                                         &ACT_WORKOUT_ACTIVE, &ACT_WORKOUT_HARD };
+    const auto *previous = dynamic_cast<const workout_activity_actor *>( paused.get_actor() );
+    const auto *next = dynamic_cast<const workout_activity_actor *>( request.get_actor() );
+    const map &here = get_map();
+    const auto spot = here.get_bub( request.placement );
+    // Reuse the native location and ten-minute check after checking both
+    // concrete actor types. Resuming skips start(), including its limb checks.
+    return previous && next && paused.id() == *levels[request.values[0] - 1] &&
+           previous->can_resume_with_internal( *next, who ) && here.inbounds( spot ) &&
+           here.furn( spot ).id().str() == paused.get_str_value( 1 ) &&
+           workout_refusal( who, spot ).empty();
+}
+
+void workout_activity_actor::start( player_activity &act, Character &who )
+{
+    const std::string refusal = workout_refusal( who, location );
+    if( !refusal.empty() ) {
+        who.add_msg_if_player( "%s", refusal );
         act_id = activity_id::NULL_ID();
         act.set_to_null();
         return;
     }
+    map &here = get_map();
     const bool realtime = who.is_avatar() && get_creature_tracker().continuous_projection();
     const bool remote = realtime && &who != &get_avatar();
     int intensity = 0;
     int seconds = 0;
     if( remote ) {
         if( act.get_str_value( 0 ) != "peer_workout_choice" || act.values.size() != 2 ||
-            act.values[0] < 1 || act.values[0] > 4 ||
-            ( act.values[1] != 30 && act.values[1] != 60 && act.values[1] != 120 ) ) {
+            !fp3d_workout::valid_choice( act.values[0], act.values[1] ) ) {
             act.set_to_null();
             return;
         }
@@ -6844,9 +6870,10 @@ void workout_activity_actor::start( player_activity &act, Character &who )
         if( !remote ) {
             uilist length_menu;
             length_menu.title = fp3d_ui::text( "Workout duration (real time)", "健身时长（现实时间）" );
-            length_menu.addentry( 30, true, '1', fp3d_ui::text( "30 seconds", "30 秒" ) );
-            length_menu.addentry( 60, true, '2', fp3d_ui::text( "1 minute", "1 分钟" ) );
-            length_menu.addentry( 120, true, '3', fp3d_ui::text( "2 minutes", "2 分钟" ) );
+            int hotkey = '1';
+            for( const auto &option : fp3d_workout::durations() ) {
+                length_menu.addentry( option.seconds, true, hotkey++, option.label() );
+            }
             length_menu.query();
             if( length_menu.ret <= 0 ) {
                 act.set_to_null();
@@ -8094,6 +8121,13 @@ static ret_val<void> try_insert( item_location &holster, drop_location &holstere
     return ret;
 }
 
+bool realtime::is_corpse_loot_pocket( const item &owner, const item_pocket &pocket )
+{
+    // The normal corpse pocket holds loot and is forbidden as a storage destination.
+    // The separate CORPSE pocket holds items that can only be recovered by dissecting.
+    return owner.is_corpse() && pocket.is_type( pocket_type::CONTAINER );
+}
+
 item_location realtime::open_storage_root( item_location location )
 {
     // has_parent() is also false for a deleted parent. A stale child must
@@ -8104,7 +8138,12 @@ item_location realtime::open_storage_root( item_location location )
             return {};
         }
         const item_pocket *pocket = parent->contained_where( *location );
-        if( !pocket || pocket->sealed() || pocket->is_forbidden() ) {
+        if( !pocket || pocket->sealed() ) {
+            return {};
+        }
+        const bool corpse_loot = is_corpse_loot_pocket( *parent, *pocket );
+        if( pocket->is_type( pocket_type::CORPSE ) || ( pocket->is_forbidden() && !corpse_loot ) ||
+            ( corpse_loot && corpse_in_use( *parent ) ) ) {
             return {};
         }
         location = std::move( parent );
@@ -9195,7 +9234,7 @@ std::optional<double> disassemble_activity_actor::estimated_work_seconds( const 
     if( per_second < 1.0 ) {
         return std::nullopt;
     }
-    return std::ceil( std::max( 0, 10000000 - target->item_counter ) / per_second );
+    return std::max( 0, 10000000 - target->item_counter ) / per_second;
 }
 
 void disassemble_activity_actor::do_turn( player_activity &act, Character &who )
@@ -12996,6 +13035,25 @@ std::unique_ptr<activity_actor> wash_activity_actor::deserialize( JsonValue &jsi
     return actor.clone();
 }
 
+// Native pulping can select a whole tile. Publish just the current corpse
+// like a guest's single-item job, without claiming the rest of the pile.
+static void select_pulp_target( player_activity &act, Character &you,
+                                std::vector<item_location> &corpses )
+{
+    if( &you != &get_avatar() || !get_creature_tracker().continuous_projection() ) {
+        return;
+    }
+    while( !corpses.empty() && ( !corpses.back() ||
+                                 realtime::corpse_in_use( *corpses.back(), &you ) ) ) {
+        corpses.pop_back();
+    }
+    if( corpses.empty() ) {
+        act.targets.clear();
+    } else if( act.targets.empty() || act.targets.front() != corpses.back() ) {
+        act.targets = { corpses.back() };
+    }
+}
+
 void pulp_activity_actor::start( player_activity &act, Character &you )
 {
     // indefinitely long so activity won't end until we pulp all the corpses
@@ -13022,7 +13080,20 @@ void pulp_activity_actor::start( player_activity &act, Character &you )
             }
         }
     }
+    const bool had_targets = !corpses.empty();
+    select_pulp_target( act, you, corpses );
+    if( had_targets && corpses.empty() ) {
+        you.add_msg_if_player( m_info, _( "The item is no longer available." ) );
+        act.set_to_null();
+        return;
+    }
     pd = g->calculate_character_ability_to_pulp( you );
+    // The HUD and the room clock query the budget before the first pulse.
+    // Only estimate duration here. Eligibility and side effects stay in can_pulp.
+    if( you.is_avatar() && get_creature_tracker().continuous_projection() && !corpses.empty() &&
+        corpses.back() && corpses.back()->is_corpse() && corpses.back()->get_mtype() ) {
+        pd.time_to_pulp = g->calculate_pulpability( you, *corpses.back()->get_mtype(), pd ).time_to_pulp;
+    }
 }
 
 std::pair<int, float> pulp_activity_actor::estimated_work() const
@@ -13046,30 +13117,28 @@ void pulp_activity_actor::do_turn( player_activity &act, Character &you )
 {
     map &here = get_map();
 
-    // inverse loop, so we can pop the last element cheaply
-    for( int i = corpses.size() - 1; i >= 0; --i ) {
-        item *corpse = corpses[i].get_item();
+    // A teammate may have started work since this pile was selected.
+    while( !corpses.empty() ) {
+        select_pulp_target( act, you, corpses );
+        if( corpses.empty() ) {
+            break;
+        }
+        item *corpse = corpses.back().get_item();
         if( corpse != nullptr && corpse->damage() < corpse->max_damage() ) {
-            bool can_pulp = punch_corpse_once( *corpse, you, corpses[i].pos_bub( here ), here );
+            bool can_pulp = punch_corpse_once( *corpse, you, corpses.back().pos_bub( here ), here );
             if( !can_pulp ) {
                 ++unpulped_corpses_qty;
                 corpses.pop_back();
                 continue;
             }
             return; // pulp at most one corpse per turn
-        } else {
-            corpses.pop_back();
-            if( !corpses.empty() ) {
-                continue;
-            }
         }
+        corpses.pop_back();
     }
 
     // If nothing to pulp, stop the activity.
-    if( corpses.empty() ) {
-        act.moves_total = 0;
-        act.moves_left = 0;
-    }
+    act.moves_total = 0;
+    act.moves_left = 0;
 }
 
 bool pulp_activity_actor::can_pulp( item &corpse, Character &you )
@@ -13293,6 +13362,7 @@ void pulp_activity_actor::serialize( JsonOut &jsout ) const
     jsout.member( "num_corpses", num_corpses );
     jsout.member( "corpses", corpses );
     jsout.member( "nominal_pulp_power", pd.nominal_pulp_power );
+    jsout.member( "time_to_pulp", pd.time_to_pulp );
     jsout.member( "pulp_power", pd.pulp_power );
     jsout.member( "pulp_effort", pd.pulp_effort );
     jsout.member( "mess_radius", pd.mess_radius );
@@ -13323,6 +13393,7 @@ std::unique_ptr<activity_actor> pulp_activity_actor::deserialize( JsonValue &jsi
     data.read( "num_corpses", actor.num_corpses );
     data.read( "corpses", actor.corpses );
     data.read( "pulp_power", actor.pd.pulp_power );
+    actor.pd.time_to_pulp = data.get_int( "time_to_pulp", 0 );
     // Backward compatibility introduced 2025-04-09
     if( !data.read( "nominal_pulp_power", actor.pd.nominal_pulp_power ) ) {
         actor.pd.nominal_pulp_power = actor.pd.pulp_power;
@@ -13495,6 +13566,10 @@ void butchery_activity_actor::do_turn( player_activity &act, Character &you )
         }
         destroy_the_carcass( work, you );
         bd.pop_back();
+        // Queued targets are not reserved until their turn.
+        while( !bd.empty() && bd.back().corpse && realtime::corpse_in_use( *bd.back().corpse, &you ) ) {
+            bd.pop_back();
+        }
         if( !bd.empty() ) {
             act.moves_total = 0;
             act.moves_left = calendar::INDEFINITELY_LONG;

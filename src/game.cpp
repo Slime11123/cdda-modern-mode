@@ -228,6 +228,7 @@
 #include "translation.h"
 #include "translation_cache.h"
 #include "translations.h"
+#include "realtime_work_display.h"
 #include "trap.h"
 #include "uilist.h"
 #include "ui_extended_description.h"
@@ -10636,8 +10637,10 @@ static void add_salvagables( uilist &menu,
             //~ Name and number of items listed for cutting up
             const std::string &msg = string_format( pgettext( "butchery menu", "Cut up %s (%d)" ),
                                                     it.tname(), stack.second );
-            menu.addentry_col( menu_index++, true, hotkey, msg,
-                               to_string_clipped( time_duration::from_turns( salvage_iuse.time_to_cut_up( it ) / 100 ) ) );
+            const auto moves = salvage_iuse.time_to_cut_up( it );
+            menu.addentry_col( menu_index++, true, hotkey, msg, realtime::show_work_time() ?
+                               realtime::work_time_text( moves, get_player_character().get_speed(), false ) :
+                               to_string_clipped( time_duration::from_turns( moves / 100 ) ) );
             hotkey = std::nullopt;
         }
     }
@@ -10662,9 +10665,11 @@ static void add_disassemblables( uilist &menu,
             } else {
                 uncraft_recipe = recipe_dictionary::get_uncraft( it.typeId() );
             }
-            menu.addentry_col( menu_index++, true, hotkey, msg,
-                               to_string_clipped( uncraft_recipe.time_to_craft( get_player_character(),
-                                                  recipe_time_flag::ignore_proficiencies ) ) );
+            const auto duration = uncraft_recipe.time_to_craft( get_player_character(),
+                                  recipe_time_flag::ignore_proficiencies );
+            menu.addentry_col( menu_index++, true, hotkey, msg, realtime::show_work_time() ?
+                               realtime::work_time_text( to_moves<std::int64_t>( duration ),
+                                       get_player_character().get_speed() ) : to_string_clipped( duration ) );
             hotkey = std::nullopt;
         }
     }
@@ -10862,8 +10867,12 @@ void game::butcher( std::optional<tripoint_bub_ms> corpse_target )
             }
 
             kmenu.addentry_col( MULTIDISASSEMBLE_ONE, true, 'D', _( "Disassemble everything once" ),
+                                realtime::show_work_time() ? realtime::work_time_text(
+                                    time_to_disassemble_once, get_player_character().get_speed() ) :
                                 to_string_clipped( time_duration::from_moves( time_to_disassemble_once ) ) );
             kmenu.addentry_col( MULTIDISASSEMBLE_ALL, true, 'd', _( "Disassemble everything recursively" ),
+                                realtime::show_work_time() ? realtime::work_time_text(
+                                    time_to_disassemble_recursive, get_player_character().get_speed() ) :
                                 to_string_clipped( time_duration::from_moves( time_to_disassemble_recursive ) ) );
         }
         if( salvage_iuse && salvageables.size() > 1 ) {
@@ -10873,6 +10882,8 @@ void game::butcher( std::optional<tripoint_bub_ms> corpse_target )
             }
 
             kmenu.addentry_col( MULTISALVAGE, true, 'z', _( "Cut up everything" ),
+                                realtime::show_work_time() ? realtime::work_time_text(
+                                    time_to_salvage, get_player_character().get_speed(), false ) :
                                 to_string_clipped( time_duration::from_moves( time_to_salvage ) ) );
         }
 
@@ -15346,11 +15357,13 @@ pulp_data game::calculate_character_ability_to_pulp( const Character &you )
 
     // bash is good, but the rest physical damages can be useful also
     damage_instance di;
-    u.roll_damage( damage_cut, false, di, true, pair_bash.second, attack_vector_id::NULL_ID(),
-                   sub_bodypart_str_id::NULL_ID(), 1.f );
+    const Character &worker = you.is_avatar() && get_creature_tracker().continuous_projection() ?
+                              you : static_cast<const Character &>( u );
+    worker.roll_damage( damage_cut, false, di, true, pair_bash.second, attack_vector_id::NULL_ID(),
+                        sub_bodypart_str_id::NULL_ID(), 1.f );
 
-    u.roll_damage( damage_stab, false, di, true, pair_bash.second, attack_vector_id::NULL_ID(),
-                   sub_bodypart_str_id::NULL_ID(), 1.f );
+    worker.roll_damage( damage_stab, false, di, true, pair_bash.second, attack_vector_id::NULL_ID(),
+                        sub_bodypart_str_id::NULL_ID(), 1.f );
 
     for( const damage_unit &du : di ) {
         // potentially move it to json, if someone find necrotic mace +3 should pulp faster for some reason

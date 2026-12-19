@@ -6,7 +6,7 @@
 >
 > **Unofficial adaptation** · Slime11123 used OpenAI GPT to generate and develop Modern Mode changes, including 3D rendering, modern controls, real-time gameplay and multiplayer. [Changes and credits](docs/ATTRIBUTION.md)
 
-[简体中文](README.zh-CN.md) · [**Download for Windows**](https://github.com/Slime11123/cdda-modern-mode/releases/tag/a0.8.1) · [Report an issue](https://github.com/Slime11123/cdda-modern-mode/issues) · [Development notes](docs/DEVELOPMENT_STATUS.md)
+[简体中文](README.zh-CN.md) · [**Download for Windows**](https://github.com/Slime11123/cdda-modern-mode/releases/tag/a0.8.2) · [Report an issue](https://github.com/Slime11123/cdda-modern-mode/issues) · [Development notes](docs/DEVELOPMENT_STATUS.md)
 
 <p>
   <a href="https://github.com/Slime11123"><img src="https://avatars.githubusercontent.com/u/129589841?v=4" alt="Slime11123" width="48" height="48" align="middle"></a>
@@ -17,9 +17,9 @@ Modern Mode is a personal project I work on for fun in my spare time. There’s 
 
 ---
 
-## a0.8.1 · Modern real-time worlds open again
+## a0.8.2 · Custom HUD, real-time settings and multiplayer interactions
 
-The a0.8.0 Windows build could block character creation and loading in modern real-time worlds when launched directly. In **Load World**, select an empty world and click **Create Character** to customize a new character, load a saved template, preview a random character or go back.
+Move and resize HUD panels under **F5 → HUD**, place items on adjacent tiles and adjust interaction speed in existing real-time worlds. Guests can walk up to ATMs and exercise equipment. Personal feedback now goes to the intended player.
 
 New installs start in **2D with modern controls**. Press **F5**, select **3D** and apply. Existing preferences are preserved.
 
@@ -33,7 +33,7 @@ New installs start in **2D with modern controls**. Press **F5**, select **3D** a
 
 > Experimental Windows x64 build. Rooms allow 10 players including the host. Four players have been tested on one PC. Separate devices and full rooms remain unverified. EOS room codes are disabled in this package. Direct traffic is unencrypted. Play with trusted peers.
 
-[Download for Windows x64](https://github.com/Slime11123/cdda-modern-mode/releases/download/a0.8.1/CDDA-Modern-Mode-a0.8.1-Windows-x64.zip) · [Release notes](docs/RELEASE_NOTES_a0.8.1.md) · [Multiplayer guide](doc/MULTIPLAYER_PROVIDERS.md)
+[Download for Windows x64](https://github.com/Slime11123/cdda-modern-mode/releases/download/a0.8.2/CDDA-Modern-Mode-a0.8.2-Windows-x64.zip) · [Release notes](docs/RELEASE_NOTES_a0.8.2.md) · [Multiplayer guide](doc/MULTIPLAYER_PROVIDERS.md)
 
 ## Earlier release · Alpha 0.7.0 · 3D characters and Advanced Horizons
 
@@ -88,7 +88,7 @@ Alpha 0.6.1 is skipped. Read the [full Alpha 0.6.2 release notes](docs/RELEASE_N
 ## Download and install (Windows x64)
 
 1. Open [GitHub Releases](https://github.com/Slime11123/cdda-modern-mode/releases) and download the newest **Windows-x64 ZIP**.
-2. **Extract the complete ZIP** to a new writable folder. Keep the included DLLs and `data/`, `gfx/`, `lang/`, `playeranimations/`, `playermodels/` and `iris/` directories together.
+2. **Extract the complete ZIP** to a new writable folder. Keep the included DLLs and `data/`, `gfx/`, `lang/`, `playeranimations/`, `playermodels/` directories together. For external shaders, extract `Iris-Tools.zip` into the game folder so `iris/` sits beside the EXE.
 3. **Double-click `cataclysm-tiles.exe`**.
 4. Press **F5** (or **F6** in 2D) to change 2D/3D, graphics, controls and HUD. In the 3D world **F6** switches camera views. Back up your `user/` saves and settings before upgrading.
 

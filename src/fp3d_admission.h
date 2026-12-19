@@ -20,12 +20,16 @@ class game_session;
 class room_item_index;
 }
 struct WORLD;
+class JsonOut;
 
 namespace fp3d_multiplayer
 {
 // Fingerprint the gameplay files and serializable world options. Local
 // rendering, language and input settings never enter this value.
 std::string room_rules( const WORLD &world );
+
+// Append a queued notice for exactly this packet's recipient. Consume it only after send succeeds.
+bool write_guest_notice( JsonOut &out, const avatar &recipient, size_t packet_size );
 
 class admission_server
 {
@@ -35,7 +39,7 @@ class admission_server
         static void mark_memory_saved();
         static bool prepare_item_save();
         static bool identify_item( item &object );
-        static bool notify_event( const avatar *target, const std::string &message );
+        static bool broadcast_event( const std::string &message );
         static std::vector<std::pair<const avatar *, std::string>> visible_guests();
         static std::string player_label( const avatar &who, const std::string &name );
         static std::optional<fp3d_hud::activity_view> local_activity();
@@ -50,6 +54,7 @@ class admission_server
         }
         void initialize( const realtime::world_snapshot &snapshot );
         std::optional<bool> checkpoint_changes( bool host_watching );
+        void collect_motion();
         void service();
     private:
         struct active_guest;

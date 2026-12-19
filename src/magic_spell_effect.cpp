@@ -57,6 +57,8 @@
 #include "pimpl.h"
 #include "point.h"
 #include "projectile.h"
+#include "realtime_regions.h"
+#include "realtime_spell_cast.h"
 #include "ret_val.h"
 #include "rng.h"
 #include "string_formatter.h"
@@ -476,11 +478,76 @@ std::set<tripoint_bub_ms> calculate_spell_effect_area( const spell &sp,
     return targets;
 }
 
+static bool available_summon_site( const tripoint_bub_ms &p, const tripoint_bub_ms &target )
+{
+    const auto &here = get_map();
+    return p.z() == target.z() && here.inbounds( p ) && !here.veh_at( p ) &&
+           !get_creature_tracker().creature_at( p, true );
+}
+
+static bool can_place_summon( const monster &candidate, const tripoint_bub_ms &p )
+{
+    return candidate.will_move_to( p ) && candidate.know_danger_at( p );
+}
+
+bool spell::prepare_group_summons( const Creature &caster, const tripoint_bub_ms &target )
+{
+    const mongroup_id group( effect_data() );
+    auto sites = std::make_shared<summon_sites>();
+    for( const auto &p : calculate_spell_effect_area( *this, target, caster ) ) {
+        if( !available_summon_site( p, target ) ) {
+            continue;
+        }
+        const auto &id = MonsterGroupManager::GetRandomMonsterFromGroup( group );
+        if( !id.is_null() && id.is_valid() && can_place_summon( monster( id ), p ) ) {
+            sites->emplace( p, id );
+        }
+    }
+    cast_summons = std::move( sites );
+    return !cast_summons->empty();
+}
+
+const mtype_id *spell::planned_summon( const tripoint_bub_ms &pos ) const
+{
+    if( !cast_summons ) {
+        return nullptr;
+    }
+    const auto it = cast_summons->find( pos );
+    return it == cast_summons->end() ? &mtype_id::NULL_ID() : &it->second;
+}
+
+void filter_peer_summon_sites( const spell &sp, const tripoint_bub_ms &target,
+                               std::set<tripoint_bub_ms> &area )
+{
+    // Previews must not roll new monsters. After payment, even a newly
+    // vacant tile must have its own approved type from before payment.
+    std::optional<monster> concrete;
+    if( !sp.has_flag( spell_flag::SPAWN_GROUP ) ) {
+        concrete.emplace( mtype_id( sp.effect_data() ) );
+    }
+    for( auto it = area.begin(); it != area.end(); ) {
+        const auto &p = *it;
+        const auto *planned = sp.planned_summon( p );
+        if( !available_summon_site( p, target ) ||
+            ( concrete && !can_place_summon( *concrete, p ) ) ||
+            ( planned && ( planned->is_null() || !can_place_summon( monster( *planned ), p ) ) ) ) {
+            it = area.erase( it );
+        } else {
+            ++it;
+        }
+    }
+}
+
 static std::set<tripoint_bub_ms> spell_effect_area( const spell &sp, const tripoint_bub_ms &target,
         const Creature &caster )
 {
     // calculate spell's effect area
     std::set<tripoint_bub_ms> targets = calculate_spell_effect_area( sp, target, caster );
+    if( sp.id()->effect_name == "summon" && caster.is_avatar() &&
+        get_creature_tracker().continuous_projection() && !realtime::online_guests().empty() &&
+        ( realtime::peer_ground_spell( sp ) || realtime::peer_random_spell( sp ) ) ) {
+        filter_peer_summon_sites( sp, target, targets );
+    }
     if( !sp.has_flag( spell_flag::NO_EXPLOSION_SFX ) ) {
         // Draw the explosion
         std::map<tripoint_bub_ms, nc_color> explosion_colors;
@@ -1316,15 +1383,13 @@ static bool is_summon_friendly( const spell &sp )
 static bool add_summoned_mon( const tripoint_bub_ms &pos, const time_duration &time,
                               const spell &sp, Creature &caster )
 {
-    std::string monster_id = sp.effect_data();
-
-    // Spawn a monster from a group, or a specific monster ID
-    if( sp.has_flag( spell_flag::SPAWN_GROUP ) ) {
-        const mongroup_id group_id( sp.effect_data() );
-        monster_id = MonsterGroupManager::GetRandomMonsterFromGroup( group_id ).str();
+    const auto *planned = sp.planned_summon( pos );
+    const mtype_id mon_id = planned ? *planned : sp.has_flag( spell_flag::SPAWN_GROUP ) ?
+                             MonsterGroupManager::GetRandomMonsterFromGroup( mongroup_id( sp.effect_data() ) ) :
+                             mtype_id( sp.effect_data() );
+    if( mon_id.is_null() || !mon_id.is_valid() ) {
+        return false;
     }
-
-    const mtype_id mon_id( monster_id );
     monster *const mon_ptr = g->place_critter_at( mon_id, pos );
 
     if( !mon_ptr ) {

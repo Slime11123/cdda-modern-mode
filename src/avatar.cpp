@@ -19,6 +19,7 @@
 #include "avatar_action.h"
 #include "bodypart.h"
 #include "calendar.h"
+#include "realtime_work_display.h"
 #include "cata_assert.h"
 #include "cata_utility.h"
 #include "catacharset.h"
@@ -808,10 +809,12 @@ void avatar::identify( const item &item )
         add_msg( m_info, _( "It would be easier to master if you'd have skill expertise in %s." ),
                  style_to_learn->primary_skill->name() );
         add_msg( m_info, _( "A training session with this book takes %s." ),
-                 to_string_clipped( reading->time ) );
+                 realtime::show_work_time() ? realtime::work_time_text(
+                     to_moves<std::int64_t>( reading->time ), get_speed(), false ) : to_string_clipped( reading->time ) );
     } else {
         add_msg( m_info, _( "A chapter of this book takes %s to read." ),
-                 to_string_clipped( reading->time ) );
+                 realtime::show_work_time() ? realtime::work_time_text(
+                     to_moves<std::int64_t>( reading->time ), get_speed(), false ) : to_string_clipped( reading->time ) );
     }
 
     std::vector<std::string> crafting_recipes;

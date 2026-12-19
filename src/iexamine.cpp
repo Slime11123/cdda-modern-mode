@@ -85,6 +85,7 @@
 #include "player_activity.h"
 #include "point.h"
 #include "realtime_atm.h"
+#include "realtime_work_display.h"
 #include "realtime_climbing.h"
 #include "realtime_device_work.h"
 #include "realtime_door_activity.h"
@@ -7102,7 +7103,7 @@ void iexamine::autodoc( Character &you, const tripoint_bub_ms &examp )
         }
     } else if( patient.activity.id() == ACT_OPERATION ) {
         popup( _( "Operation underway.  Please wait until the end of the current procedure.  Estimated time remaining: %s." ),
-               to_string( time_duration::from_moves( patient.activity.moves_left ) ) );
+               realtime::operation_time_text( patient.activity.moves_left ) );
         you.add_msg_if_player( m_info, _( "The Autodoc is working on %s." ), patient.disp_name() );
         return;
     }

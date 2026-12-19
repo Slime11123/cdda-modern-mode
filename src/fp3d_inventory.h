@@ -34,6 +34,7 @@ struct entry {
     int category = 0;
     float volume_l = 0;
     float weight_kg = 0;
+    bool corpse_busy = false;
 };
 struct group {
     std::string name;
@@ -80,6 +81,8 @@ struct slot_icon {
 model capture( avatar &you, map &here,
                std::optional<tripoint_abs_ms> nearby_target = std::nullopt,
                bool pickup_view = false, bool cargo_only = false );
+// Read-only details remain available while another survivor works on the corpse.
+bool inspectable( const item_location &location, const avatar &you, const map &here );
 bool accessible( const item_location &location, const avatar &you, const map &here );
 std::vector<std::pair<std::string, realtime::liquid_pour>> pour_options(
     avatar &you, map &here, const model &view, const item_location &selected, size_t limit = SIZE_MAX );

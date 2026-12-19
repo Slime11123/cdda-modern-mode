@@ -10,9 +10,18 @@
 class Creature;
 class spell;
 
+// Native candidates before the final random draw. Multiplayer additionally
+// checks visibility and party safety before committing to a target.
+std::set<tripoint_bub_ms> random_spell_targets( const spell &sp, const Creature &caster,
+        const tripoint_bub_ms &caster_pos );
+
 // spells do not reduce in damage the further away from the epicenter the targets are
 // rather they do their full damage in the entire area of effect
 std::set<tripoint_bub_ms> calculate_spell_effect_area( const spell &sp,
         const tripoint_bub_ms &target, const Creature &caster );
+
+// Group previews check occupancy only. The resolving cast also checks the rolled type.
+void filter_peer_summon_sites( const spell &sp, const tripoint_bub_ms &target,
+                               std::set<tripoint_bub_ms> &area );
 
 #endif // CATA_SRC_MAGIC_SPELL_EFFECT_HELPERS_H

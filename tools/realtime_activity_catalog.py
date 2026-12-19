@@ -2,6 +2,7 @@
 
 import json
 import re
+from collections import Counter
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -24,7 +25,8 @@ routes = {
     "专项执行（磨坊、烟熏架、炭窑与晾谷架装卸）": "REALTIME_PROCESSOR",
     "专项执行（枫树采汁嘴与收集容器装卸）": "REALTIME_MAPLE",
     "专项执行（发酵桶与堆肥罐投料、完成与中断）": "REALTIME_VAT",
-    "直接执行": "PICKUP DROP STASH WIELD WEAR INSERT_ITEM TOOLMOD_ADD REALTIME_DOOR",
+    "直接执行": "PICKUP DROP STASH WIELD WEAR INSERT_ITEM REALTIME_DOOR",
+    "工具改装与枪械配件装卸": "TOOLMOD_ADD GUNMOD_ADD GUNMOD_REMOVE",
     "指定转移即时执行，地面拖运逐件计时": "MOVE_ITEMS",
     "通用执行（日历）": "WAIT WAIT_WEATHER",
     "通用执行（固定工时）": "WAIT_NPC SOCIALIZE START_ENGINES MEASURE",
@@ -45,8 +47,9 @@ routes = {
     "actor（整套换装）": "OUTFIT_SWAP",
     "actor（限实时入口）": "READ FIRSTAID CONSUME",
     "actor（多设备浏览与导入、浏览后移动、单目标导出、逐个删除）": "E_FILE",
-    "actor（现实秒）": "WORKOUT_LIGHT WORKOUT_MODERATE WORKOUT_ACTIVE WORKOUT_HARD",
-    "专项执行": "BUILD VEHICLE",
+    "健身（四档强度，所选时长按倍率换算）": "WORKOUT_LIGHT WORKOUT_MODERATE WORKOUT_ACTIVE WORKOUT_HARD",
+    "建造（按蓝图、工具和已完工比例结算）": "BUILD",
+    "车辆作业（安装、拆卸及维修等）": "VEHICLE",
     "专项执行（手动选料、工作台、连续制作、液体分装、完工后按份分装到多个车辆储罐、随机副产物、容量不足后恢复、编织与发声练习完成事件）": "CRAFT",
     "专项执行（师生共享工时）": "TRAIN TRAIN_TEACHER",
     "按角色行动时间施法，模拟步外选择目标和支付资源": "SPELLCASTING",
@@ -73,7 +76,7 @@ routes = {
     "actor（车辆接线）": "HOTWIRE_CAR",
     "立即执行（读档清理）": "MIGRATION_CANCEL",
     "按活动分钟结算（休闲）": "GAME GENERIC_GAME VIBE",
-    "按日历扎根和逐分钟探索": "TREE_COMMUNION",
+    "扎根计工时，后续探索按日历": "TREE_COMMUNION",
     "actor（批量拆解回收）": "LONGSALVAGE",
     "actor（清洁区单点）": "MOP",
     "原版选点与连续寻路（清洁区）": "MULTIPLE_MOP",
@@ -103,31 +106,144 @@ routes = {
     "专项执行（2D 同层地面自动驾驶）": "AUTODRIVE",
     "专项执行（连续滑翔与逐层下降）": "GLIDE",
     "按日历推进手术并在中点结算": "OPERATION",
-    "需专门适配": "AIM",
+    "瞄准走实时战斗输入，原版活动无独立实时入口": "AIM MORTAR_AIMING",
 }
 
 
+def timing(key, route):
+    if route.startswith("仅 NPC"):
+        return "NPC 专用"
+    if key in {"ACT_WAIT", "ACT_WAIT_WEATHER", "ACT_WAIT_STAMINA", "ACT_TRY_SLEEP",
+               "ACT_OPERATION", "ACT_CBM_SURGERY"}:
+        return "睡眠、麻醉或等待"
+    if key in {"ACT_AIM", "ACT_MORTAR_AIMING", "ACT_PULL_CREATURE", "ACT_SPELLCASTING"}:
+        return "战斗"
+    if key in {"ACT_AUTODRIVE", "ACT_TRAVELLING", "ACT_GLIDE"}:
+        return "移动"
+    if key in {"ACT_RELOAD", "ACT_TREE_COMMUNION", "ACT_MOVE_ITEMS"}:
+        return "分阶段或按目标"
+    if route.startswith(("直接执行", "立即执行")):
+        return "即时"
+    if route.startswith(("实时界面", "原版选点")) or key in {"ACT_MODERN_2D_INTERACT", "ACT_FETCH_REQUIRED"}:
+        return "界面或任务调度"
+    return "互动与工作"
+
+
+def definitions():
+    counts = Counter()
+    for folder in ("json", "mods"):
+        for path in sorted((ROOT / "data" / folder).rglob("*.json")):
+            raw = path.read_bytes()
+            if folder == "mods" and b'activity_type' not in raw:
+                continue
+            rows = json.loads(raw)
+            for row in rows if isinstance(rows, list) else [rows]:
+                if not isinstance(row, dict):
+                    continue
+                kind = row.get("type")
+                if kind == "activity_type":
+                    yield path, row
+                elif folder == "json" and kind in ("recipe", "uncraft", "construction"):
+                    counts[kind] += 1
+                if folder == "json" and "use_action" in row:
+                    counts["use_action"] += 1
+    for name, count in sorted(counts.items()):
+        yield None, (name, count)
+
+
+def move_sites():
+    # These are source references, including non-player code and refunds.
+    pattern = re.compile(r"\b(?:mod_moves|set_moves)\s*\(")
+    for file in sorted((ROOT / "src").glob("*.cpp")):
+        lines = file.read_text(encoding="utf-8").splitlines()
+        sites = [str(i) for i, line in enumerate(lines, 1)
+                 if pattern.search(line.split("//", 1)[0])]
+        if sites:
+            yield file.name, sites
+
+
 def main():
-    data = json.loads((ROOT / "data/json/player_activities.json").read_text(encoding="utf-8"))
+    data, mods, counts = [], [], {}
+    for path, record in definitions():
+        if path is None:
+            counts[record[0]] = record[1]
+        elif path.is_relative_to(ROOT / "data/mods"):
+            mods.append((path.relative_to(ROOT / "data/mods"), record))
+        else:
+            data.append(record)
     actors = registry("activity_actor.cpp", "deserialize_functions")
     turns = registry("activity_handlers.cpp", "do_turn_functions")
     finishes = registry("activity_handlers.cpp", "finish_functions")
     paths = {"ACT_" + key: route for route, keys in routes.items() for key in keys.split()}
-    print("# P32 原版活动调度清单\n")
-    print(f"共 {len(data)} 项。由 tools/realtime_activity_catalog.py 读取 JSON 和 C++ 注册表生成。")
-    print("执行路径按 realtime_player_simulation.cpp、fp3d_realtime_world.cpp 和 npcmove.cpp 人工标注，仅表示已有活动能否推进。")
-    print("入口、读档、完成和中断均待实测。未支持指该活动 ID 未接入玩家调度，")
-    print("同类操作可能已有独立实时实现，例如驾驶、行走、穿戴和瞄准。")
-    print("需专门适配的条目也未计为完成。未扫描 Mod 自定义活动。\n")
-    print("| 活动 | based_on | 注册的原生 actor 或回调 | 实时调度（默认玩家） |")
-    print("|---|---|---|---|")
+    missing = {a["id"] for a in data} - paths.keys()
+    if missing:
+        raise ValueError(f"请核对新增活动的实际执行路径 {sorted(missing)}")
+    totals = Counter(timing(a["id"], paths[a["id"]]) for a in data)
+    print("# CDDA 现代实时制互动耗时清单\n")
+    print("## 结算规则\n")
+    print("单人和联机均使用世界倍率，默认 10 倍，可选 1–100 倍。按角色速度、工具和现场条件计算原工时。"
+          "原工时不足 2 现实秒可在首个模拟步结算，达到 2 现实秒的工作按原工时除以倍率，最低 2 现实秒。"
+          "可协作的任务继续计入帮手。已开工任务的最后两秒不会重新判定为短动作。\n")
+    print("开关门、拾取、放下及指定转移沿用即时操作。拖运按搬运工时，枪械弹药装填走战斗节奏，"
+          "设备换电池走互动工时。等待 NPC 提供理发等服务属于互动。地形砸击属于工作。"
+          "普通移动、战斗、睡眠和等待维持原节奏，麻醉患者跟随睡眠日历。机器无人值守的运行时间不变。\n")
+    print("## 耗时示例（单人，无助手，单位为现实秒）\n")
+    print("游戏内一天对应的现实分钟数不参与互动换算。菜单预估与工作倒计时按现实秒显示，"
+          "有小数时向上显示到十分之一秒。任务暂停、中断或协作人数变化可能改变实际完成时间。\n")
+    print("| 原工时 | 1 倍 | 10 倍 | 100 倍 |\n|---|---|---|---|")
+    for seconds in (1.99, 2, 10, 30, 60, 600, 3600):
+        cells = ["即时" if seconds < 2 else f"{max(2, seconds / rate):g} 秒" for rate in (1, 10, 100)]
+        print(f"| {seconds} 秒 | " + " | ".join(cells) + " |")
+    print(f"\n## 原版及本分支的 {len(data)} 个活动定义\n")
+    print("、".join(f"{key} {n} 项" for key, n in totals.items()) + "。\n")
+    print(f"原版数据还有 {counts['recipe']} 条配方、{counts['uncraft']} 条拆解定义、"
+          f"{counts['construction']} 条建造定义、{counts['use_action']} 条含 use_action 的定义。"
+          "这些是原始数据条数，包含继承和抽象定义，不能与活动数相加。具体时长随角色、批量和环境变化。\n")
+    print("| 活动 | 计时类别 | 原生依据 | 实时执行路径 | 原生处理器 |")
+    print("|---|---|---|---|---|")
     for act in data:
         key = act["id"]
         names = [reg[key] for reg in (actors, turns, finishes) if key in reg]
         names.extend(act[k] for k in ("do_turn_eoc", "completion_eoc") if k in act)
         handlers = ", ".join(names)
-        default = "需专门适配" if key.startswith("ACT_MULTIPLE_") else "未支持"
-        print(f"| {key} | {act.get('based_on', '默认')} | {handlers or '—'} | {paths.get(key, default)} |")
+        route = paths[key]
+        print(f"| {key} | {timing(key, route)} | {act.get('based_on', 'speed')} | {route} | {handlers or '—'} |")
+    print(f"\n## 随附模组中的 {len(mods)} 条活动定义（{len({a['id'] for _, a in mods})} 个不同 ID）\n")
+    print("单独列出，含测试数据和不同模组的同名定义。实际启用内容由世界模组决定。"
+          "无原生处理器的纯 JSON 时间任务按倍率推进，每轮回调逐工作秒执行，完成回调只结算一次。\n")
+    print("| 来源 | 活动 | 原生依据 | 每轮回调 | 完成回调 |\n|---|---|---|---|---|")
+    for path, act in mods:
+        print(f"| {path.as_posix()} | {act['id']} | {act.get('based_on', 'speed')} | "
+              f"{act.get('do_turn_eoc', '—')} | {act.get('completion_eoc', '—')} |")
+    actions = re.findall(r"^\s*ACTION_(\w+)", (ROOT / "src/action.h").read_text(encoding="utf-8"), re.M)
+    print(f"\n## 输入入口核查（{len(actions)} 个 ACTION 枚举，含界面及调试项）\n")
+    print("每个输入可能打开界面、选择目标或创建多个活动。下面按入口列出，实际扣时按上表的活动或直接行动点计算。\n")
+    groups = {
+        "门与物品转移": "OPEN CLOSE PICKUP PICKUP_ALL DROP DIR_DROP INSERT_ITEM GRAB HAUL HAUL_TOGGLE",
+        "环境、设备与交互": "EXAMINE EXAMINE_AND_PICKUP CHAT SMASH ZONES LOOT USE USE_WIELDED BIONICS MUTATIONS ITEMACTION",
+        "装备与个人活动": "WEAR TAKE_OFF EAT OPEN_CONSUME READ WIELD SORT_ARMOR WORKOUT",
+        "生产及加工": "BUTCHER CRAFT RECRAFT LONGCRAFT CONSTRUCT DISASSEMBLE MEND",
+        "装卸（按目标区分）": "RELOAD_ITEM RELOAD_WEAPON RELOAD_WIELDED UNLOAD UNLOAD_CONTAINER",
+        "移动及驾驶": "CYCLE_MOVE CYCLE_MOVE_REVERSE RESET_MOVE TOGGLE_RUN TOGGLE_CROUCH TOGGLE_PRONE OPEN_MOVEMENT CONTROL_VEHICLE",
+        "战斗": "FIRE FIRE_BURST AUTOATTACK CAST_SPELL RECAST_SPELL THROW THROW_WIELDED SELECT_FIRE_MODE SELECT_DEFAULT_AMMO PICK_STYLE",
+        "睡眠和等待": "SLEEP WAIT PAUSE TIMEOUT",
+    }
+    seen = set()
+    for group, names in groups.items():
+        keys = [a for a in actions if a in names.split() or (group == "移动及驾驶" and a.startswith("MOVE_"))]
+        seen.update(keys)
+        print(f"- {group}（{len(keys)}） " + "、".join(keys))
+    print("- 其余输入及菜单 " + "、".join(a for a in actions if a not in seen))
+    sites = list(move_sites())
+    print("\n## 不建立活动的操作与行动点核查索引\n")
+    print("直接扣行动点的互动由 settle_interaction_moves 结算，联机队友指令按 interaction_delay 换算。"
+          "界面选择本身不计时，选定后提交的工作按实际活动处理。跑步、驾驶、近战、射击和瞄准有独立时钟。\n")
+    print(f"源码中 {len(sites)} 个 cpp 文件共 {sum(len(lines) for _, lines in sites)} 行出现 mod_moves 或 set_moves。"
+          "下表供查漏，含 NPC、怪物、回合制、返还行动点和函数定义。行数不能当作玩家动作数。"
+          "本清单为静态扫描和调度分类，没有逐项实机验证。运行 tools/realtime_activity_catalog.py 可重新生成。\n")
+    print("| src 文件 | 行号 |\n|---|---|")
+    for file, lines in sites:
+        print(f"| {file} | {', '.join(lines)} |")
 
 
 if __name__ == "__main__":

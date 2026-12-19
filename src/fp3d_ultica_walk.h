@@ -34,6 +34,16 @@ inline bool is_ultica( std::string_view pack )
     return pack == "UltimateCataclysm" || pack == "Alternative Ultica" || pack == "Chibi_Ultica";
 }
 
+inline bool zombie_dog( std::string_view id )
+{
+    return id.substr( 0, 14 ) == "mon_dog_zombie" || id.substr( 0, 14 ) == "mon_zombie_dog";
+}
+
+inline bool uses_silhouette( std::string_view pack, std::string_view id )
+{
+    return is_ultica( pack ) || ( pack == "UNDEAD_PEOPLE_BASE" && zombie_dog( id ) );
+}
+
 inline int ultica_species( std::string_view id )
 {
     const auto it = std::lower_bound( std::begin( ultica_poses ), std::end( ultica_poses ), id,

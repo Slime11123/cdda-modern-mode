@@ -153,7 +153,7 @@ std::optional<realtime::save_checkpoint> realtime::save_checkpoint::load( const 
     int version = 0;
     int stored_day_minutes = 0;
     if( !data.read( "version", version, false ) || version != 1 ||
-        !data.read( "day_minutes", stored_day_minutes, false ) || stored_day_minutes != day_minutes ||
+        !data.read( "day_minutes", stored_day_minutes, false ) ||
         day_minutes < world_simulation_settings::min_day_minutes ||
         day_minutes > world_simulation_settings::max_day_minutes ) {
         return std::nullopt;
@@ -173,10 +173,20 @@ std::optional<realtime::save_checkpoint> realtime::save_checkpoint::load( const 
     simulation.clock.action_time = std::chrono::milliseconds( action_ms );
     simulation.clock.calendar_elapsed = std::chrono::milliseconds( calendar_ms );
     constexpr std::uint64_t max_counter = std::numeric_limits<std::int64_t>::max();
-    if( !simulation.valid_clock( day_minutes ) ||
+    if( !simulation.valid_clock( stored_day_minutes ) ||
         simulation.version < simulation.clock.tick.value || simulation.version > max_counter ||
         simulation.last_entity > max_counter ) {
         return std::nullopt;
+    }
+    if( stored_day_minutes != day_minutes ) {
+        // The calendar date is stored independently. Rebase the fractional
+        // simulation clock while preserving ticks, action time and sleep credit.
+        const auto numerator = calendar_ms * stored_day_minutes + simulation.calendar_remainder;
+        simulation.clock.calendar_elapsed = std::chrono::milliseconds( numerator / day_minutes );
+        simulation.calendar_remainder = static_cast<int>( numerator % day_minutes );
+        if( !simulation.valid_clock( day_minutes ) ) {
+            return std::nullopt;
+        }
     }
     int body_turn = 0;
     if( data.read( "last_body_turn", body_turn, false ) ) {

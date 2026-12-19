@@ -20,6 +20,7 @@
 #include "item_location.h"
 #include "lightmap.h"
 #include "calendar.h"
+#include "realtime_work_display.h"
 #include "display.h"
 #include "debug.h"
 #include "field.h"
@@ -57,16 +58,7 @@ const json_character_flag flag_pain_immune( "PAIN_IMMUNE" );
 
 std::string format_remaining( std::chrono::milliseconds duration )
 {
-    const auto ms = duration.count();
-    if( ms < 10000 ) {
-        const int tenths = ( ms + 99 ) / 100;
-        return string_format( fp3d_ui::text( "%d.%d s", "%d.%d 秒" ), tenths / 10, tenths % 10 );
-    }
-    const auto seconds = ( ms + 999 ) / 1000;
-    if( seconds < 60 ) {
-        return string_format( fp3d_ui::text( "%d s", "%d 秒" ), seconds );
-    }
-    return string_format( fp3d_ui::text( "%d min %02d s", "%d 分 %02d 秒" ), seconds / 60, seconds % 60 );
+    return realtime::real_seconds( duration );
 }
 
 void set_realtime_activity_time( std::optional<std::chrono::milliseconds> remaining, int sleep_rate )
@@ -206,7 +198,11 @@ std::optional<activity_view> activity_status( const avatar &you, map &here )
     } else if( realtime && id == "ACT_PULP" ) {
         result.icon = "knife_butcher";
         if( const auto *pulp = dynamic_cast<const pulp_activity_actor *>( act.get_actor() ) ) {
+            // Pulping has an indefinite move budget. Its generic activity text
+            // stays at 0% even when the work estimate has nearly finished.
             result.progress = pulp->estimated_work().second;
+            result.title = string_format( _( "%s: %s" ), act.get_verb().translated(),
+                                          string_format( "%d%%", static_cast<int>( *result.progress * 100 ) ) );
         }
     } else if( !( realtime && id == "ACT_STUDY_SPELL" && act.get_str_value( 0 ) == "gain_level" ) &&
                id != "ACT_TRY_SLEEP" && id != "ACT_WAIT_WEATHER" && id != "ACT_WAIT_STAMINA" &&
@@ -233,7 +229,9 @@ std::optional<activity_view> activity_status( const avatar &you, map &here )
         remaining.reset();
         if( const auto *craft = dynamic_cast<const craft_activity_actor *>( act.get_actor() ) ) {
             if( const auto seconds = craft->estimated_realtime_seconds( you ) ) {
-                remaining = std::chrono::seconds( *seconds );
+                const auto work = std::chrono::ceil<std::chrono::milliseconds>(
+                                      std::chrono::duration<double>( *seconds ) );
+                remaining = realtime::work_pace{}.remaining( 0, work, 1 );
             }
         }
     }

@@ -56,6 +56,7 @@ std::unique_ptr<worldfactory> world_generator;
 static const int max_worldname_len = 32;
 static constexpr std::string_view world_mode_key = "WORLD_SIMULATION_MODE";
 static constexpr std::string_view day_minutes_key = "REALTIME_DAY_MINUTES";
+static constexpr std::string_view interaction_rate_key = "REALTIME_INTERACTION_RATE";
 static constexpr std::string_view keep_inventory_key = "MULTIPLAYER_KEEP_INVENTORY";
 
 save_t::save_t( const std::string &name ): name( name ) {}
@@ -107,6 +108,7 @@ void WORLD::COPY_WORLD( const WORLD *world_to_copy )
 {
     world_name = world_to_copy->world_name + "_copy";
     WORLD_OPTIONS = world_to_copy->WORLD_OPTIONS;
+    simulation = world_to_copy->simulation;
     active_mod_order = world_to_copy->active_mod_order;
 }
 
@@ -161,6 +163,31 @@ void WORLD::refresh_character_saves()
 const world_simulation_settings &WORLD::simulation_settings() const
 {
     return simulation;
+}
+
+int realtime::interaction_rate()
+{
+    return world_generator && world_generator->active_world ?
+           world_generator->active_world->simulation_settings().interaction_rate :
+           world_simulation_settings::default_interaction_rate;
+}
+
+bool WORLD::update_realtime_settings( const world_simulation_settings &settings )
+{
+    if( simulation.mode != world_simulation_mode::modern_realtime || settings.mode != simulation.mode ||
+        settings.day_minutes < world_simulation_settings::min_day_minutes ||
+        settings.day_minutes > world_simulation_settings::max_day_minutes ||
+        settings.interaction_rate < 1 ||
+        settings.interaction_rate > world_simulation_settings::max_interaction_rate ) {
+        return false;
+    }
+    const auto previous = simulation;
+    simulation = settings;
+    if( !save_options() ) {
+        simulation = previous;
+        return false;
+    }
+    return true;
 }
 
 bool WORLD::configure_realtime_room( realtime::room_config &room ) const
@@ -391,12 +418,18 @@ bool WORLD::save() const
         return false;
     }
 
-    if( !save_timestamp() ) {
+    if( !save_timestamp() || !save_options() ) {
         return false;
     }
 
+    world_generator->get_mod_manager().save_mods_list( this );
+    return true;
+}
+
+bool WORLD::save_options() const
+{
     const cata_path savefile = folder_path() / PATH_INFO::worldoptions();
-    const bool saved = write_to_file( savefile, [&]( std::ostream & fout ) {
+    return write_to_file( savefile, [&]( std::ostream & fout ) {
         JsonOut jout( fout );
 
         jout.start_array();
@@ -409,6 +442,10 @@ bool WORLD::save() const
             jout.start_object();
             jout.member( "name", day_minutes_key );
             jout.member( "value", std::to_string( simulation.day_minutes ) );
+            jout.end_object();
+            jout.start_object();
+            jout.member( "name", interaction_rate_key );
+            jout.member( "value", std::to_string( simulation.interaction_rate ) );
             jout.end_object();
             jout.start_object();
             jout.member( "name", keep_inventory_key );
@@ -432,12 +469,6 @@ bool WORLD::save() const
 
         jout.end_array();
     }, _( "world data" ) );
-    if( !saved ) {
-        return false;
-    }
-
-    world_generator->get_mod_manager().save_mods_list( this );
-    return true;
 }
 
 void worldfactory::init()
@@ -1585,6 +1616,7 @@ enum class wg_focus_kind {
     world_option,
     simulation_mode,
     day_minutes,
+    interaction_rate,
     keep_inventory,
     button
 };
@@ -1827,6 +1859,15 @@ int worldfactory::show_worldgen_basic( WORLD *world )
                 day_row.height = 2;
                 day_row.kind = wg_focus_kind::day_minutes;
                 L.rows.emplace_back( std::move( day_row ) );
+                wg_row rate_row;
+                rate_row.label = fp3d_ui::text( "Interaction speed", "互动时间缩减倍率" );
+                rate_row.value = std::to_string( world->simulation.interaction_rate ) + "×";
+                rate_row.desc = foldstring( fp3d_ui::text(
+                    "Work time in real seconds. Under 2 seconds is instant. Otherwise at least 2 real seconds.",
+                    "原耗时除以倍率，按现实秒计。原本不足 2 秒即时完成，其余至少用现实 2 秒。单人和联机均生效。" ), left_text_w );
+                rate_row.height = static_cast<int>( rate_row.desc.size() ) + 2;
+                rate_row.kind = wg_focus_kind::interaction_rate;
+                L.rows.emplace_back( std::move( rate_row ) );
                 wg_row keep_row;
                 keep_row.label = fp3d_ui::text( "Keep inventory on death", "死亡不掉落" );
                 keep_row.value = world->simulation.keep_inventory_on_death ? _( "On" ) : _( "Off" );
@@ -2196,6 +2237,10 @@ int worldfactory::show_worldgen_basic( WORLD *world )
             case wg_focus_kind::keep_inventory:
                 world->simulation.keep_inventory_on_death = !world->simulation.keep_inventory_on_death;
                 break;
+            case wg_focus_kind::interaction_rate:
+                world->simulation.interaction_rate = std::clamp( world->simulation.interaction_rate + delta,
+                        1, world_simulation_settings::max_interaction_rate );
+                break;
             case wg_focus_kind::day_minutes:
                 world->simulation.day_minutes = std::clamp( world->simulation.day_minutes + delta,
                                                 world_simulation_settings::min_day_minutes,
@@ -2343,6 +2388,7 @@ int worldfactory::show_worldgen_basic( WORLD *world )
                 case wg_focus_kind::world_option:
                 case wg_focus_kind::simulation_mode:
                 case wg_focus_kind::day_minutes:
+                case wg_focus_kind::interaction_rate:
                 case wg_focus_kind::keep_inventory:
                     change_setting( sel_kind, sel_index, 1 );
                     break;
@@ -2625,6 +2671,16 @@ void WORLD::load_options( const JsonArray &options_json )
         }
         if( key == keep_inventory_key ) {
             settings.keep_inventory_on_death = stored == "true";
+            continue;
+        }
+        if( key == interaction_rate_key ) {
+            int rate = 0;
+            const char *end = stored.data() + stored.size();
+            const auto parsed = std::from_chars( stored.data(), end, rate );
+            if( parsed.ec == std::errc{} && parsed.ptr == end && rate >= 1 &&
+                rate <= world_simulation_settings::max_interaction_rate ) {
+                settings.interaction_rate = rate;
+            }
             continue;
         }
         if( key == day_minutes_key ) {
