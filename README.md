@@ -19,7 +19,7 @@ Modern Mode is a personal project I work on for fun in my spare time. There’s 
 
 ## a0.8.2 · Custom HUD, real-time settings and multiplayer interactions
 
-Move and resize HUD panels under **F5 → HUD**, place items on adjacent tiles and adjust interaction speed in existing real-time worlds. Guests can walk up to ATMs and exercise equipment. Personal feedback now goes to the intended player.
+Move and resize HUD panels under **F5 → Interface**, place items on adjacent tiles and adjust interaction speed in existing real-time worlds. Guests can walk up to ATMs and exercise equipment. Personal feedback now goes to the intended player.
 
 New installs start in **2D with modern controls**. Press **F5**, select **3D** and apply. Existing preferences are preserved.
 
