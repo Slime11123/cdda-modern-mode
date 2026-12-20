@@ -37,6 +37,7 @@ struct target {
     int vehicle_mount_y = 0;
     std::optional<std::array<float, 2>> creature_offset = std::nullopt;
     std::uint64_t creature_entity_id = 0;
+    std::uint64_t vehicle_entity_id = 0;
 };
 // Snapshot-only ray selection. Interactions default to six tiles; shooting
 // may query further up to the native weapon's range.

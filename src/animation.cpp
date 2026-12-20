@@ -34,6 +34,7 @@
 #include "popup.h"
 #include "string_formatter.h"
 #include "tile_variation.h"
+#include "fp3d_player_hit.h"
 #include "translations.h"
 #include "type_id.h"
 #include "ui_manager.h"
@@ -667,6 +668,7 @@ void game::queue_realtime_projectile( std::vector<tripoint_abs_ms> path, char bu
 
 void game::clear_realtime_combat_effects()
 {
+    fp3d_player_hit::flashes.clear();
     realtime_effects.clear();
     realtime_explosions.clear();
 #if defined(TILES)
@@ -928,6 +930,12 @@ void game::draw_hit_player( const Character &p, const int dam )
                               : p.male ? npc_male : npc_female;
 
     if( get_creature_tracker().continuous_projection() ) {
+#if defined(ENABLE_FP3D)
+        if( use_tiles && p.is_avatar() && p.realtime_entity_id() ) {
+            fp3d_player_hit::start( p.realtime_entity_id() );
+            return;
+        }
+#endif
         queue_realtime_hit( p.pos_abs(), type );
         return;
     }

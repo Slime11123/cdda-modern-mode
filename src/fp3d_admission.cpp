@@ -766,6 +766,7 @@ void admission_server::publish( active_guest &viewer, const std::string &key )
         out.member( "z", pos.z() );
         out.member( "left", who.facing == FacingDirection::LEFT );
         out.member( "posture", peer_pose::posture( who, area ) );
+        out.member( "map_color", string_from_color( who.symbol_color() ) );
         const auto job = authority.work_for( who );
         if( !job.activity.empty() ) {
             out.member( "job", job.activity );
@@ -1842,9 +1843,10 @@ bool rejoin_target::matches( method selected, const lobby_view &lobby ) const
     } );
 }
 
-bool rejoin_target::offered( const std::string &id, const std::vector<character_record> &list ) const
+bool rejoin_target::offered( const std::string &id, const std::vector<character_record> &list,
+                             const std::vector<mod_id> &order ) const
 {
-    return world == id && !world.empty() && !character.empty() &&
+    return !mods.empty() && mods == order && world == id && !world.empty() && !character.empty() &&
            std::count_if( list.begin(), list.end(), [&]( const auto &row ) {
         return row.id == character;
     } ) == 1;
@@ -1857,7 +1859,8 @@ void admission_client::remember_room()
     []( const auto &member ) { return member.self; } );
     if( self != room.members.end() && !self->name.empty() && !verified_rules.empty() ) {
         resume = rejoin_target{ selected_method(), room.code, room.session_id, room.members.front().player_id,
-                                self->player_id, self->name, admitted.world, admitted.id, verified_rules };
+                                self->player_id, self->name, admitted.world, admitted.id, verified_rules,
+                                world_view.room_mods };
     }
 }
 
@@ -1933,7 +1936,7 @@ bool admission_client::retry_transport()
         retry_at = now + std::chrono::seconds( 1 );
         if( !choosing ) {
             request();
-        } else if( resume->offered( world_id, characters ) && verified_rules == resume->rules ) {
+        } else if( resume->offered( world_id, characters, world_view.room_mods ) && verified_rules == resume->rules ) {
             enter( resume->character );
         } else {
             cancel_reconnect();
@@ -2080,7 +2083,8 @@ void admission_client::service()
                 }
                 verified_rules.clear();
                 if( rejoining ) {
-                    if( !resume || !matching_rules( obj, resume->rules ) ) {
+                    if( !resume || !matching_rules( obj, resume->rules ) ||
+                        !obj.read( "mods", world_view.room_mods ) || world_view.room_mods != resume->mods ) {
                         failed = true;
                         return;
                     }
@@ -2137,6 +2141,7 @@ bool admission_client::request()
 bool admission_client::configure( WORLD &world )
 {
     verified_rules.clear();
+    world_view.room_mods.clear();
     if( !choosing || settings.empty() ) {
         return false;
     }
@@ -2161,6 +2166,7 @@ bool admission_client::configure( WORLD &world )
             return false;
         }
         verified_rules = digest;
+        world_view.room_mods = world.active_mod_order;
         return true;
     } catch( const std::exception & ) {
         return false;

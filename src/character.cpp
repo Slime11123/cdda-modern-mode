@@ -6314,7 +6314,7 @@ bool Character::pour_into( item_location &container, item &liquid, bool ignore_s
         add_msg_if_player( _( "There's some left over!" ) );
     }
 
-    get_avatar().invalidate_weight_carried_cache();
+    invalidate_weight_carried_cache();
 
     return true;
 }
@@ -8640,11 +8640,13 @@ dealt_damage_instance Character::deal_damage( Creature *source, bodypart_id bp,
         fp3d_multiplayer::share_combat_text( *source, *this, dam, m_bad, bp.id().str(), true );
     }
 #endif
-    // TODO: Pre or post blit hit tile onto "this"'s location here
-    if( dam > 0 && get_player_view().sees( here, pos ) ) {
+    // A realtime player can feel a hit even in darkness or before visibility updates.
+    const bool visible_hit = dam > 0 && get_player_view().sees( here, pos );
+    if( visible_hit || ( dam > 0 && this == &get_avatar() &&
+                         get_creature_tracker().continuous_projection() ) ) {
         g->draw_hit_player( *this, dam );
 
-        if( is_avatar() && source ) {
+        if( visible_hit && is_avatar() && source ) {
             const tripoint_bub_ms source_pos = source->pos_bub( here );
 
             //monster hits player melee

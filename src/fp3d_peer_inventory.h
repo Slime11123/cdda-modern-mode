@@ -6,6 +6,7 @@
 #include <map>
 #include <set>
 #include "fp3d_map.h"
+#include "pixel_minimap.h"
 #include "fp3d_crafting.h"
 #include "fp3d_construction.h"
 #include "sdl_wrappers.h"
@@ -91,9 +92,13 @@ struct faction_records {
 };
 
 struct inspection_pages;
+struct deployment_offer;
+struct repair_offer;
 struct inventory_session {
     std::shared_ptr<inspection_pages> inspection;
     item_location offered_relic;
+    std::map<std::string, std::shared_ptr<deployment_offer>> deployments;
+    std::shared_ptr<repair_offer> repairs;
     bool shared_map = false;
     std::optional<tripoint_abs_omt> last_sight;
     int last_range = -1;
@@ -174,9 +179,18 @@ struct inventory_session {
     using container_offers = std::map<int, container_offer>;
     container_offers containers;
     std::vector<size_t> item_offsets;
+    // Only stacks offered to this observer can be carried to another page.
+    std::map<std::uint64_t, item_location> page_selection;
     size_t next_offset = 0;
     std::vector<item_location> items;
-    std::map<unsigned, std::vector<item_location>> bionic_weapons;
+    struct weapon_page {
+        unsigned uid = 0;
+        std::uint64_t entity = 0;
+        int page = 0;
+        bool more = false;
+        std::vector<std::pair<std::uint64_t, item_location>> rows;
+    };
+    std::optional<weapon_page> bionic_weapons;
     std::shared_ptr<implant_target_offer> bionic_targets;
     using game_party = std::map<int, item_location>;
     using game_offers = std::map<int, game_party>;
@@ -370,6 +384,8 @@ enum class panel_action {
 
 struct inventory_snapshot {
     action_id local_menu = ACTION_NULL;
+    action_id focus_setting = ACTION_NULL;
+    std::vector<mod_id> room_mods;
     std::optional<panel_action> activity_choice;
     std::string activity_error;
     std::vector<fp3d_inventory::placement_tile> placements;
@@ -398,9 +414,7 @@ struct inventory_snapshot {
     std::vector<std::pair<std::string, int>> morale_rows;
     int morale_level = 0;
     // Derived locally from already authorized tiles, never from the host's minimap.
-    std::array<unsigned char, 65 * 39> minimap{};
-    std::array<nc_color, 65 * 39> minimap_colors{};
-    bool minimap_nv = false;
+    observed_minimap minimap;
     std::map<std::string, int> kills;
     std::vector<std::string> zone_names;
     std::vector<std::string> faction_names;
@@ -444,11 +458,23 @@ struct inventory_snapshot {
         std::vector<std::string> candidates{};
         bool targeted = false;
         int spell_cost_kj = 0;
+        bool paged_weapons = false;
+        int weapon_page = -1;
+        bool more_weapons = false;
+        std::vector<std::uint64_t> weapon_ids{};
         static implant capture( avatar &viewer, int index );
     };
     std::vector<implant> implants;
     std::optional<unsigned> target_implant;
     std::vector<std::string> target_sites;
+    struct extraction_page {
+        int page = 0;
+        bool more = false;
+        int available = 0;
+        int selected = 0;
+        std::string source;
+    };
+    std::optional<extraction_page> extraction;
     std::string power;
     std::string max_power;
     void ability( const std::string &verb, const std::string &id, unsigned uid, int value );
@@ -749,7 +775,8 @@ struct inventory_snapshot {
     double capacity = 0;
     int item_page = 0;
     bool more_items = false;
-    void turn_page( bool forward );
+    std::set<size_t> page_selection;
+    void turn_page( bool forward, const std::set<size_t> &selected = {} );
     void collect_batch( size_t index, const std::vector<realtime::craft_tank_choice> &choices );
     std::string stamina;
     std::string feedback;
@@ -762,6 +789,25 @@ struct inventory_snapshot {
     std::optional<size_t> open_documents;
     std::optional<size_t> use_index;
     std::vector<fp3d_inventory::use_option> use_choices;
+    struct repair_menu {
+        struct choice {
+            std::uint64_t kit;
+            std::uint64_t target;
+            std::string name;
+            bool repeat;
+            bool materials;
+        };
+        int page = 0;
+        bool more = false;
+        bool from_tool = false;
+        std::vector<choice> rows;
+    };
+    std::optional<repair_menu> repair_picker;
+    struct deploy_menu {
+        bool heading = false;
+        std::vector<std::pair<std::string, int>> sites;
+    };
+    std::map<std::string, deploy_menu> deployments;
     std::uint64_t revision = 0;
     std::string pending;
     std::uint64_t item_revision = 0;
@@ -781,5 +827,6 @@ struct inventory_snapshot {
 namespace fp3d_modern_ui
 {
 std::unique_ptr<cataimgui::window> open_peer_inventory(
-    const std::shared_ptr<fp3d_multiplayer::inventory_snapshot> &snapshot );
+    const std::shared_ptr<fp3d_multiplayer::inventory_snapshot> &snapshot,
+    const SDL_Renderer_Ptr *renderer = nullptr );
 }

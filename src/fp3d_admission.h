@@ -96,8 +96,10 @@ struct rejoin_target {
     std::string world;
     std::string character;
     std::string rules;
+    std::vector<mod_id> mods{};
     bool matches( method selected, const lobby_view &lobby ) const;
-    bool offered( const std::string &id, const std::vector<character_record> &list ) const;
+    bool offered( const std::string &id, const std::vector<character_record> &list,
+                  const std::vector<mod_id> &order ) const;
 };
 
 class admission_client
@@ -123,6 +125,9 @@ class admission_client
         }
         bool cancel_work() { return !admitted.id.empty() && world_view.cancel_work( connection ); }
         void suspend_local_input() { world_view.suspend_local_input( connection ); }
+        void open_guest_page( action_id action ) {
+            world_view.request_inventory( connection, 7, action );
+        }
         bool configure( WORLD &world );
         bool ready() const {
             return !world_id.empty();

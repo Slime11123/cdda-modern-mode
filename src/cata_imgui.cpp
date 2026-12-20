@@ -376,6 +376,8 @@ static void AddGlyphRangesMisc( UNUSED ImFontGlyphRangesBuilder *b )
     // NOLINTNEXTLINE(modernize-avoid-c-arrays)
     static ImWchar superscripts[] = { 0x00B9, 0x00B9, 0x00B2, 0x00B3, 0x2070, 0x208E, 0x0000 };
     b->AddRanges( &superscripts[0] );
+    // Native item and vehicle degradation indicators, including scaled HUD fonts.
+    b->AddText( "\u2581\u2583\u2585\u2587\u2588" );
 }
 
 

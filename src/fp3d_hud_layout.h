@@ -4,6 +4,7 @@
 #include <iosfwd>
 #include <optional>
 #include <vector>
+#include "fp3d_hud.h"
 
 struct SDL_Texture;
 
@@ -48,4 +49,8 @@ const widget *widget_at( const preview &canvas, int x, int y );
 const layout &saved();
 bool save( const layout &draft );
 preview render_preview( const layout &draft );
+#if defined(TILES) && defined(ENABLE_FP3D)
+std::vector<fp3d_hud::data::message_entry> inspection_rows(
+    const std::vector<fp3d_hud::data::message_entry> &details, int columns, int max_rows );
+#endif
 }

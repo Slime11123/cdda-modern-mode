@@ -4,6 +4,9 @@
 
 #include <map>
 #include <memory>
+#include <vector>
+
+#include "color.h"
 
 #include "coordinates.h"
 #include "point.h"
@@ -23,7 +26,25 @@ enum class pixel_minimap_mode : int {
     dots
 };
 
+struct observed_minimap {
+    struct cell {
+        point offset;
+        nc_color color;
+        bool low = false;
+        bool remembered = false;
+    };
+    struct beacon {
+        point offset;
+        nc_color color;
+        bool hostile = false;
+    };
+    std::vector<cell> tiles;
+    std::vector<beacon> actors;
+    bool night_vision = false;
+};
+
 struct pixel_minimap_settings {
+    static pixel_minimap_settings from_options();
     pixel_minimap_mode mode = pixel_minimap_mode::solid;
     int brightness = 100;
     int beacon_size = 2;
@@ -44,12 +65,18 @@ class pixel_minimap
         void draw( const SDL_Rect &screen_rect, const tripoint_bub_ms &center,
                    SDL_Texture *output = nullptr );
 
+        // Draw only the remote observer's samples. Never access the local
+        // map, its caches, or its creatures while rendering this frame.
+        void draw_observed( const SDL_Rect &area, const observed_minimap &frame, SDL_Texture *output );
+
     private:
         struct submap_cache;
 
         submap_cache &get_cache_at( const tripoint_abs_sm &abs_sm_pos );
 
-        void set_screen_rect( const SDL_Rect &screen_rect );
+        void set_screen_rect( const SDL_Rect &screen_rect, bool use_cache = true );
+        void blit( SDL_Texture *output );
+        point beacon_extent() const;
         void reset();
 
         void draw_beacon( const SDL_Rect &rect, const SDL_Color &color );

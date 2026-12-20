@@ -24,6 +24,7 @@
 #include "fp3d_gpu_timestamps.h"
 #include "fp3d_materials.h"
 #include "fp3d_monster_hit.h"
+#include "fp3d_player_hit.h"
 #include "fp3d_horizons.h"
 #include "fp3d_gpu_textured.h"
 #include "fp3d_gpu_sky.h"
@@ -5082,9 +5083,11 @@ inline std::optional<prepared_world> prepare( const fp3d_snapshot::scene_snapsho
     }
     std::unordered_set<tripoint_abs_ms> storage_items;
     std::unordered_map<std::string, Uint32> stone_meshes;
-    fp3d_monster_hit::begin_frame( fp3d_monster_hit::clock::now() );
+    const auto hit_time = fp3d_monster_hit::clock::now();
+    fp3d_monster_hit::begin_frame( hit_time );
     const auto &hits = fp3d_monster_hit::active;
-    const auto hit_icon = hits.empty() ? std::nullopt : fp3d_materials::lookup_gpu( "$status:animation_hit" );
+    const auto hit_icon = hits.empty() && fp3d_player_hit::flashes.empty() ? std::nullopt :
+                          fp3d_materials::lookup_gpu( "$status:animation_hit" );
     const auto draw_world_sprite = [&]( const fp3d_snapshot::sprite &image, bool highlighted,
                                         bool hit_only = false ) {
         using sprite_kind = fp3d_snapshot::sprite_kind;
@@ -5211,12 +5214,15 @@ inline std::optional<prepared_world> prepare( const fp3d_snapshot::scene_snapsho
             sorted_blends.push_back( { blend_depth( instance, 0.f ), { index, sprite_count( index ), first, 1 } } );
             sorted_blends.back().draw.material_class = fp3d_iris::material_class::translucent;
         };
-        if( struck && hit_icon ) {
+        const bool player_struck = image.kind == sprite_kind::character &&
+                                   fp3d_player_hit::active( image.creature_entity_id, hit_time );
+        if( ( struck || player_struck ) && hit_icon ) {
             // Use the body's plane, including the tilted overhead billboard. A small
             // offset along its normal keeps the hit clear of the body's depth.
             const float rise = ( height - fp3d_geometry::billboard_lift ) * .5f;
             const float extent = height * .36f;
-            constexpr float bias = .012f;
+            // Clear the depth of the mesh torso as well as flat sprite layers.
+            const float bias = vrm_avatar ? .45f : .012f;
             fp3d_gpu::mesh_instance impact;
             impact.offset = { visual_x - bias * right[2] * up[1],
                               base + bias * ( right[2] * up[0] - right[0] * up[2] ),

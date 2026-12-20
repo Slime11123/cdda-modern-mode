@@ -1164,6 +1164,11 @@ static action_id main_menu_for_player( bool remote_guest )
 
     REGISTER_ACTION( ACTION_OPTIONS );
     if( remote_guest ) {
+        REGISTER_ACTION( ACTION_AUTOPICKUP );
+        REGISTER_ACTION( ACTION_AUTONOTES );
+        REGISTER_ACTION( ACTION_COLOR );
+        REGISTER_ACTION( ACTION_WORLD_MODS );
+        REGISTER_ACTION( ACTION_ACTIONMENU );
         entries.emplace_back( ACTION_MAIN_MENU, true, std::nullopt,
                               _( "Leave Multiplayer" ) );
     } else {

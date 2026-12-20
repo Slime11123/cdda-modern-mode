@@ -63,6 +63,7 @@
 #include "worldfactory.h"
 #include "fp3d_map.h"
 #include "fp3d_quick_menu.h"
+#include "fp3d_nearby.h"
 #include "fp3d_reload_wheel.h"
 #include "fp3d_regression.h"
 #include "fp3d_ui_language.h"
@@ -1290,7 +1291,13 @@ bool game::run_realtime_world( int day_minutes )
         if( tile_menu && !moving ) {
             tile_wheel_movement_ready = true;
         }
-        if( tile_menu && moving && input.focused && !ImGui::GetIO().WantTextInput &&
+        // Arrow keys browse the list even with classic movement bindings.
+        const bool browsing = dynamic_cast<fp3d_nearby::live_list *>( tile_menu.get() ) != nullptr;
+        if( browsing && input.system_menu_pressed && !input.window_close ) {
+            close_tile_menu();
+            input.system_menu_pressed = false;
+        }
+        if( tile_menu && !browsing && moving && input.focused && !ImGui::GetIO().WantTextInput &&
             ( !tile_wheel_camera || tile_wheel_movement_ready ) ) {
             close_tile_menu();
         }
@@ -1374,6 +1381,14 @@ bool game::run_realtime_world( int day_minutes )
             }
             previous_frame = wall_clock::now();
             continue;
+        }
+        if( input.nearby_pressed && !panel && !tile_menu && input.focused && uquit != QUIT_WATCH &&
+            !fp3d_multiplayer::chat::typing() && !ImGui::GetIO().WantTextInput ) {
+            tile_menu = std::make_unique<fp3d_nearby::live_list>();
+            tile_wheel_restore_no_mouse = ( ImGui::GetIO().ConfigFlags & ImGuiConfigFlags_NoMouse ) != 0;
+            ImGui::GetIO().ConfigFlags &= ~ImGuiConfigFlags_NoMouse;
+            fp3d_compositor::set_input_context( "REALTIME_PANEL" );
+            publish_presentation( false );
         }
         if( !panel && !tile_menu && input.focused && uquit != QUIT_WATCH &&
             ( input.panel_pressed || input.inventory_pressed || input.map_pressed || input.pickup_pressed ) ) {
@@ -1507,7 +1522,21 @@ bool game::run_realtime_world( int day_minutes )
         command.observed_tick = authority.time().tick;
         command.observed_version = authority.state_version();
         command.combat.cancel_pressed = input.cancel_pressed;
-        if( tile_menu && tile_wheel_camera ) {
+        if( auto *list = dynamic_cast<fp3d_nearby::live_list *>( tile_menu.get() ) ) {
+            if( !list->get_is_open() || input.cancel_pressed || u.is_dead_state() ) {
+                close_tile_menu();
+            } else {
+                // Do not enter the blocking turn-based list while the world is ticking.
+                std::vector<fp3d_nearby::entry> rows;
+                for( const Creature *who : u.get_visible_creatures( MAX_VIEW_DISTANCE ) ) {
+                    const auto attitude = Creature::get_attitude_ui_data( who->attitude_to( u ) ).first.translated();
+                    rows.push_back( { who->realtime_entity_id(), remove_color_tags( who->disp_name() ),
+                                      fp3d_nearby::local_position( who->pos_bub( m ), who->realtime_tile_position() ),
+                                      who->get_hp(), who->get_hp_max(), attitude } );
+                }
+                list->update( std::move( rows ) );
+            }
+        } else if( tile_menu && tile_wheel_camera ) {
             // Stay in the outer scheduler, render and network loops while
             // choosing. In particular, no generic UILIST transition/readback.
             command.movement.brake = u.controlling_vehicle && movement.brake &&

@@ -4,6 +4,7 @@
 #include <chrono>
 #include <deque>
 #include "fp3d_fast.h"
+#include "type_id.h"
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -18,6 +19,7 @@
 #include <tuple>
 
 namespace realtime { class native_player_simulation; class pending_game_save; struct spell_offer; enum class spell_refusal; }
+enum action_id : int;
 class cata_path;
 class JsonOut;
 class field;
@@ -25,6 +27,7 @@ class map;
 class map_stack;
 class vpart_position;
 namespace fp3d_vehicle { struct vehicle_view; }
+namespace fp3d_targeting { struct target; }
 #include "safe_reference.h"
 #include "realtime_cooperation.h"
 #include "fp3d_hud.h"
@@ -241,6 +244,7 @@ struct peer_pose {
     int mount_x = 0;
     int mount_y = 0;
     realtime::work_status job = {};
+    std::optional<nc_color> map_color;
     std::uint64_t position_tick = 0;
     std::uint64_t cabin_tick = 0;
     std::optional<std::array<double, 2>> cabin_offset = {};
@@ -310,6 +314,7 @@ struct combat_caption {
     int maximum;
     game_message_type quality;
     std::string part;
+    std::uint64_t player = 0;
 };
 struct creature_frame {
     std::vector<combat_caption> captions;
@@ -358,8 +363,11 @@ struct peer_view {
     void service_talk( const std::string &connection );
     std::chrono::steady_clock::time_point inventory_deadline{};
     int inventory_start_page = 0;
+    action_id inventory_start_action{};
+    // The temporary guest WORLD is destroyed before the first playable frame.
+    std::vector<mod_id> room_mods;
     std::uint64_t pickup_request = 0;
-    void request_inventory( const std::string &connection, int page = 0 );
+    void request_inventory( const std::string &connection, int page = 0, action_id action = {} );
     void request_pickup( const std::string &connection, bool browse );
     void receive_inventory( const std::string &payload );
     peer_map terrain;
@@ -421,7 +429,7 @@ struct peer_view {
     std::string look_request();
     void receive_look( const std::string &payload );
     void inspect_tile( const std::optional<tripoint_abs_ms> &position, bool perspective,
-                       std::uint64_t entity = 0 );
+                       std::uint64_t entity = 0, const fp3d_targeting::target *picked = nullptr );
     std::vector<std::pair<std::string, std::string>> history;
     void log_event( fp3d_hud::data &data, const std::string &text, nc_color color );
     std::optional<fp3d_hud::activity_view> work;

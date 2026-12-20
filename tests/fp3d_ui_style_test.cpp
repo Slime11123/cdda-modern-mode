@@ -2,6 +2,7 @@
 #include "fp3d_aiming.h"
 
 #if defined(TILES) && defined(ENABLE_FP3D)
+#include "fp3d_panel_input.h"
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -9,6 +10,7 @@
 #include "cata_catch.h"
 #include "cata_scope_helpers.h"
 #include "cata_tiles.h"
+#include "worldfactory.h"
 #include "omdata.h"
 #include "overmap.h"
 #include "overmapbuffer.h"
@@ -26,6 +28,8 @@
 #include "path_info.h"
 #include "sdl_wrappers.h"
 #include "sdl_geometry.h"
+#include "map_scale_constants.h"
+#include "sdl_utils.h"
 #include "avatar.h"
 #include "calendar.h"
 #include "cata_imgui.h"
@@ -37,6 +41,12 @@
 #include "fp3d_placement.h"
 #include "fp3d_peer_scene.h"
 #include "fp3d_peer_inventory.h"
+#include "fp3d_peer_view.h"
+#include "fp3d_targeting.h"
+#include "fp3d_hud_layout.h"
+#include "catacharset.h"
+#include "veh_type.h"
+#include "fp3d_input.h"
 #include "game.h"
 #include "kill_tracker.h"
 #include "imgui/imgui.h"
@@ -335,6 +345,14 @@ TEST_CASE( "fp3d_ui_style_is_independent_of_view_and_controls", "[.fp3d_ui_style
         }
         fp3d_compositor::cycle_mode();
     }
+    const auto check_inventory = []( bool modern_ui ) {
+        std::string action = action_ident( ACTION_INVENTORY );
+        fp3d_input::route_world_inventory( action );
+        CHECK( action == ( modern_ui ? fp3d_input::inventory_panel : action_ident( ACTION_INVENTORY ) ) );
+        std::string compare = action_ident( ACTION_COMPARE );
+        fp3d_input::route_world_inventory( compare );
+        CHECK( compare == action_ident( ACTION_COMPARE ) );
+    };
     for( const bool three_d : { false, true } ) {
         for( const bool modern : { false, true } ) {
             for( const std::string style : { "classic", "hud" } ) {
@@ -347,11 +365,13 @@ TEST_CASE( "fp3d_ui_style_is_independent_of_view_and_controls", "[.fp3d_ui_style
                 CHECK( fp3d_compositor::active() == three_d );
                 CHECK( fp3d_compositor::controls() == expected );
                 CHECK( fp3d_compositor::uses_hud() == ( style == "hud" ) );
+                check_inventory( style == "hud" );
                 if( three_d ) {
                     const std::string saved = fp3d_compositor::saved_view_mode();
                     fp3d_compositor::restore_view_mode( "first_person" );
                     CHECK_FALSE( fp3d_compositor::has_time_controls() );
                     fp3d_compositor::restore_view_mode( "overhead" );
+                    check_inventory( style == "hud" );
                     CHECK( fp3d_compositor::has_time_controls() == ( modern && style == "hud" ) );
                     fp3d_compositor::restore_view_mode( saved );
                 } else {
@@ -512,8 +532,211 @@ TEST_CASE( "The Q wheel never lightens the world behind it", "[.][fp3d][wheel_ex
     CHECK_FALSE( fp3d_compositor::needs_separate_ui_overlay() );
 }
 
-TEST_CASE( "guest_sidebar_draws_received_widgets_and_respects_the_map_toggle",
-           "[mp_sidebar_render]" )
+TEST_CASE( "inspection_clipping_keeps_the_target_move_cost_and_lighting",
+           "[mp_eye][mp_hud_rows]" )
+{
+    using fp3d_hud_layout::inspection_rows;
+    using entry = fp3d_hud::data::message_entry;
+    const std::vector<entry> details = {
+        { "<color_red>Seat</color>", c_light_red },
+        { "Long description spread across multiple lines with extra words", c_white },
+        { "Move cost: 150", c_light_gray },
+        { "光照：昏暗，远处的灯光不足以看清周围的事物。", c_yellow }
+    };
+    const auto narrow = inspection_rows( details, 16, 4 );
+    REQUIRE( narrow.size() == 4 );
+    CHECK( narrow[0].text == "Seat" );
+    CHECK( narrow[0].color == c_light_red );
+    CHECK( narrow[1].text.find( "…" ) != std::string::npos );
+    CHECK( narrow[2].text == "Move cost: 150" );
+    CHECK( narrow[3].text.find( "光照" ) == 0 );
+    CHECK( narrow[3].color == c_yellow );
+    for( const auto &row : narrow ) {
+        CHECK( utf8_width( row.text ) <= 16 );
+    }
+    const auto tiny = inspection_rows( details, 1, 1 );
+    REQUIRE( tiny.size() == 1 );
+    CHECK( tiny.front().text == "…" );
+    CHECK( inspection_rows( details, 0, 4 ).empty() );
+    CHECK( inspection_rows( details, 16, 0 ).empty() );
+    const auto wide = inspection_rows( details, 128, 14 );
+    REQUIRE( wide.size() == details.size() );
+    CHECK( wide.back().text == details.back().text );
+}
+
+TEST_CASE( "guest_inspection_follows_the_drawn_component_even_on_the_same_vehicle_tile",
+           "[mp_eye][mp_part_pick]" )
+{
+    using fp3d_vehicle::role;
+    using namespace fp3d_multiplayer;
+    fp3d_snapshot::scene_snapshot scene;
+    scene.origin = tripoint_abs_ms( 64, 64, 0 );
+    auto &ground = scene.cells.emplace_back();
+    ground.position = scene.origin;
+    ground.terrain = "t_pavement";
+    auto &car = scene.vehicles.emplace_back();
+    car.origin = scene.origin;
+    car.realtime_entity_id = 561;
+    for( const auto kind : { role::frame, role::seat, role::roof } ) {
+        auto &part = car.parts.emplace_back();
+        part.index = static_cast<int>( car.parts.size() ) - 1;
+        part.kind = kind;
+        part.native_position = scene.origin;
+        part.id = kind == role::roof ? "roof" : kind == role::seat ? "seat" : "frame";
+        part.broken = kind == role::seat;
+    }
+    peer_view view;
+    auto &self = view.players.emplace_back();
+    self.x = 64.5;
+    self.y = 63.5;
+    self.z = view.terrain.z = 0;
+    view.terrain.version = 10;
+    auto &cell = view.terrain.cells[{ 64, 64 }];
+    cell.changed_at = 8;
+    cell.first = ground.terrain;
+    cell.vehicle = "vp_roof";
+    cell.sprite_vehicle = car.realtime_entity_id;
+    cell.inspection_text = "Default roof";
+    view.terrain.vehicles[car.realtime_entity_id] = std::make_shared<fp3d_vehicle::vehicle_view>( car );
+    const fp3d_camera::offset eye{ 0, 0, 10 };
+    const auto roof = fp3d_targeting::ray( scene, 0, 90, eye, 20, 0, 0, 1, true, true, 1.f );
+    const auto seat = fp3d_targeting::cutaway_tile_target( scene, scene.origin );
+    REQUIRE( roof );
+    REQUIRE( seat );
+    REQUIRE( roof->vehicle_entity_id == car.realtime_entity_id );
+    REQUIRE( seat->vehicle_entity_id == car.realtime_entity_id );
+    REQUIRE( roof->id == "roof" );
+    REQUIRE( seat->id == "seat" );
+    for( const auto *hit : { &*roof, &*seat, &*roof } ) {
+        view.inspect_tile( scene.origin, false, 0, hit );
+        REQUIRE( view.inspection );
+        REQUIRE_FALSE( view.inspection->lines.empty() );
+        CHECK( view.inspection->lines.front().text == vpart_id( hit->id )->name() );
+        CHECK( view.inspection->lines.front().color == ( hit == &*seat ? c_light_red : c_white ) );
+        CHECK( view.inspection->icon == "vp_" + hit->id );
+    }
+    view.inspect_tile( scene.origin, false );
+    REQUIRE( view.inspection );
+    CHECK( view.inspection->lines.front().text == "Default roof" );
+    for( int variant = 0; variant < 5; ++variant ) {
+        auto stale = *seat;
+        switch( variant ) {
+            case 0: ++stale.vehicle_entity_id; break;
+            case 1: ++stale.vehicle_part; break;
+            case 2: ++stale.vehicle_mount_x; break;
+            case 3: stale.vehicle_origin.reset(); break;
+            case 4: stale.id = "roof"; break;
+        }
+        view.inspect_tile( scene.origin, true, 0, &stale );
+        CHECK_FALSE( view.inspection );
+    }
+    cell.remembered = true;
+    view.inspect_tile( scene.origin, false, 0, &*seat );
+    CHECK_FALSE( view.inspection );
+}
+
+TEST_CASE( "guest_minimap_projects_authorized_samples_with_native_settings", "[mp_minimap]" )
+{
+    constexpr int side = 2 * MAX_VIEW_DISTANCE + 1;
+    constexpr SDL_Rect area{ 0, 0, side * 5, side * 3 };
+    SDL_Surface_Ptr surface( SDL_CreateSurface( area.w, area.h, SDL_PIXELFORMAT_RGBA8888 ) );
+    REQUIRE( surface );
+    SDL_Renderer_Ptr renderer( SDL_CreateSoftwareRenderer( surface.get() ) );
+    REQUIRE( renderer );
+    restore_on_out_of_scope palette( windowsPalette );
+    restore_on_out_of_scope colors( get_all_colors() );
+    color_loader<SDL_Color>().load( windowsPalette );
+    init_colors();
+    GeometryRenderer_Ptr geometry = std::make_unique<DefaultGeometryRenderer>();
+    pixel_minimap map( renderer, geometry );
+    SDL_Texture_Ptr target( SDL_CreateTexture( renderer.get(), SDL_PIXELFORMAT_ARGB8888,
+                            SDL_TEXTUREACCESS_TARGET, area.w, area.h ) );
+    REQUIRE( target );
+    observed_minimap data;
+    data.tiles.push_back( { point::zero, c_white } );
+    pixel_minimap_settings settings;
+    settings.square_pixels = false;
+    const auto draw = [&]() {
+        map.set_settings( settings );
+        map.draw_observed( area, data, target.get() );
+        REQUIRE( SDL_GetRenderTarget( renderer.get() ) == nullptr );
+        REQUIRE( SDL_SetRenderTarget( renderer.get(), target.get() ) );
+        SDL_Surface_Ptr pixels( SDL_RenderReadPixels( renderer.get(), nullptr ) );
+        REQUIRE( SDL_SetRenderTarget( renderer.get(), nullptr ) );
+        REQUIRE( pixels );
+        return pixels;
+    };
+    const auto sample = []( const SDL_Surface_Ptr &pixels, int x, int y ) {
+        SDL_Color color{};
+        REQUIRE( SDL_ReadSurfacePixel( pixels.get(), x, y, &color.r, &color.g, &color.b, &color.a ) );
+        return static_cast<int>( color.r ) * 65536 + color.g * 256 + color.b;
+    };
+    const auto count = [&]( const SDL_Surface_Ptr &pixels ) {
+        const int cx = area.w / 2;
+        const int cy = area.h / 2;
+        const int blank = sample( pixels, 1, 1 );
+        int marked = 0;
+        for( int y = cy - 8; y <= cy + 8; ++y ) {
+            for( int x = cx - 8; x <= cx + 8; ++x ) {
+                marked += sample( pixels, x, y ) != blank;
+            }
+        }
+        return marked;
+    };
+    CHECK( count( draw() ) == 15 );
+    const auto center_color = [&]() {
+        return sample( draw(), area.w / 2, area.h / 2 );
+    };
+    data.tiles.front().color = c_green;
+    const int bright = center_color();
+    data.tiles.front().low = true;
+    const int dim = center_color();
+    CHECK( dim != bright );
+    data.night_vision = true;
+    CHECK( center_color() != dim );
+    data.night_vision = false;
+    data.tiles.front().low = false;
+    settings.brightness = 50;
+    CHECK( center_color() != bright );
+    settings.brightness = 100;
+    data.tiles.front().color = c_white;
+    settings.mode = pixel_minimap_mode::squares;
+    CHECK( count( draw() ) == 8 );
+    settings.mode = pixel_minimap_mode::dots;
+    CHECK( count( draw() ) == 1 );
+    settings.mode = pixel_minimap_mode::solid;
+    settings.square_pixels = true;
+    CHECK( count( draw() ) == 9 );
+    settings.scale_to_fit = true;
+    map.set_type( pixel_minimap_type::iso );
+    CHECK( count( draw() ) > 0 );
+    data.tiles.clear();
+    CHECK( count( draw() ) == 0 );
+    data.actors.push_back( { point::zero, c_yellow } );
+    settings.beacon_size = 1;
+    const int small = count( draw() );
+    REQUIRE( small > 0 );
+    settings.beacon_size = 4;
+    CHECK( count( draw() ) > small );
+    map.set_type( pixel_minimap_type::ortho );
+    settings.scale_to_fit = false;
+    data.actors.front().color = c_white;
+    const int steady = center_color();
+    settings.beacon_blink_interval = 1;
+    CHECK( center_color() == steady );
+    data.actors.front().hostile = true;
+    bool pulsed = false;
+    for( int i = 0; i < 12 && !pulsed; ++i ) {
+        pulsed = center_color() != steady;
+        if( !pulsed ) {
+            SDL_Delay( 10 );
+        }
+    }
+    CHECK( pulsed );
+}
+
+TEST_CASE( "guest_survival_panel_renders_and_routes_live_menu_actions",
+           "[mp_sidebar_render][mp_menu_render]" )
 {
     SDL_Surface_Ptr surface( SDL_CreateSurface( 1280, 900, SDL_PIXELFORMAT_RGBA8888 ) );
     REQUIRE( surface );
@@ -538,20 +761,14 @@ TEST_CASE( "guest_sidebar_draws_received_widgets_and_respects_the_map_toggle",
     REQUIRE( io.Fonts->AddFontFromFileTTF( "data/font/unifont.ttf", 18, nullptr,
              io.Fonts->GetGlyphRangesChineseFull() ) );
     auto snapshot = std::make_shared<fp3d_multiplayer::inventory_snapshot>();
-    snapshot->page = 8;
-    snapshot->profile.sidebar_name = "Guest layout";
-    snapshot->profile.sidebar_rows = { "<color_green>Equipped hammer</color>", "Guest compass" };
-    snapshot->sidebar.mission = "Guest mission";
-    snapshot->sidebar.slots = { "Guest slot" };
-    snapshot->profile.sidebar_map = true;
-    snapshot->minimap[19 * 65 + 32] = 5;
-    snapshot->minimap_colors[19 * 65 + 32] = c_white;
-    auto panel = fp3d_modern_ui::open_peer_inventory( snapshot );
+    using namespace fp3d_multiplayer;
+    peer_view view;
+    view.inventory = snapshot;
     const auto draw = [&]() {
         ImGui_ImplSDLRenderer3_NewFrame();
         ImGui::NewFrame();
         ImGui::LogToBuffer();
-        panel->draw();
+        view.menu->draw();
         const std::string captured = GImGui->LogBuffer.c_str();
         ImGui::LogFinish();
         ImGui::Render();
@@ -560,24 +777,368 @@ TEST_CASE( "guest_sidebar_draws_received_widgets_and_respects_the_map_toggle",
         SDL_RenderPresent( renderer.get() );
         return captured;
     };
-    draw();
-    const std::string enabled = draw();
-    CHECK( enabled.find( "Guest layout" ) != std::string::npos );
-    CHECK( enabled.find( "Equipped hammer" ) < enabled.find( "Guest compass" ) );
-    CHECK( enabled.find( "Guest compass" ) != std::string::npos );
-    CHECK( enabled.find( "Guest mission" ) != std::string::npos );
-    CHECK( enabled.find( "Guest slot" ) != std::string::npos );
-    const int vertices = ImGui::GetDrawData()->TotalVtxCount;
-    if( const char *path = std::getenv( "CDDA_GUEST_SIDEBAR_BMP" ) ) {
-        CHECK( SDL_SaveBMP( surface.get(), path ) );
+    SECTION( "sidebar widgets and map visibility refresh without reopening" ) {
+        snapshot->page = 8;
+        snapshot->profile.sidebar_name = "Guest layout";
+        snapshot->profile.sidebar_rows = { "<color_green>Equipped hammer</color>", "Guest compass" };
+        snapshot->sidebar.mission = "Guest mission";
+        snapshot->sidebar.slots = { "Guest slot" };
+        snapshot->profile.sidebar_map = true;
+        snapshot->minimap.actors.push_back( { point::zero, c_white } );
+        snapshot->minimap.tiles.push_back( { point::east, c_green } );
+        view.menu = fp3d_modern_ui::open_peer_inventory( snapshot, &renderer );
+        draw();
+        const std::string enabled = draw();
+        CHECK( enabled.find( "Guest layout" ) != std::string::npos );
+        CHECK( enabled.find( "Equipped hammer" ) < enabled.find( "Guest compass" ) );
+        CHECK( enabled.find( "Guest compass" ) != std::string::npos );
+        CHECK( enabled.find( "Guest mission" ) != std::string::npos );
+        CHECK( enabled.find( "Guest slot" ) != std::string::npos );
+        CHECK( enabled.find( "Pixel Minimap" ) != std::string::npos );
+        if( const char *path = std::getenv( "CDDA_GUEST_SIDEBAR_BMP" ) ) {
+            CHECK( SDL_SaveBMP( surface.get(), path ) );
+        }
+        snapshot->profile.sidebar_map = false;
+        snapshot->profile.sidebar_rows = { "New equipment" };
+        ++snapshot->health_revision;
+        const std::string disabled = draw();
+        CHECK( disabled.find( "Equipped hammer" ) == std::string::npos );
+        CHECK( disabled.find( "New equipment" ) != std::string::npos );
+        CHECK( disabled.find( "Pixel Minimap" ) == std::string::npos );
     }
-    snapshot->profile.sidebar_map = false;
-    snapshot->profile.sidebar_rows = { "New equipment" };
-    ++snapshot->health_revision;
-    const std::string disabled = draw();
-    CHECK( disabled.find( "Equipped hammer" ) == std::string::npos );
-    CHECK( disabled.find( "New equipment" ) != std::string::npos );
-    CHECK( ImGui::GetDrawData()->TotalVtxCount + 65 * 39 * 4 <= vertices );
+    SECTION( "Escape shortcuts expand only the requested personal settings" ) {
+        const int target = GENERATE( 0, 1, 2 );
+        CAPTURE( target );
+        snapshot->page = 7;
+        snapshot->more_section = 3;
+        snapshot->focus_setting = target == 0 ? ACTION_AUTOPICKUP : target == 1 ? ACTION_COLOR : ACTION_AUTONOTES;
+        view.menu = fp3d_modern_ui::open_peer_inventory( snapshot, &renderer );
+        draw();
+        const auto settings = draw();
+        CHECK( snapshot->focus_setting == ACTION_NULL );
+        CHECK( ( settings.find( "Enable for this character" ) != std::string::npos ) == ( target == 0 ) );
+        CHECK( ( settings.find( "Base color theme" ) != std::string::npos ) == ( target == 1 ) );
+        CHECK( settings.find( "Mark known stair connections" ) != std::string::npos );
+        CHECK( snapshot->local_menu == ACTION_NULL );
+        CHECK( snapshot->pending.empty() );
+    }
+    SECTION( "the Use Item repair chooser addresses a target outside the inventory page" ) {
+        snapshot->revision = 47;
+        snapshot->use_index = 0;
+        snapshot->sidebar.slots.resize( 8 );
+        auto &group = snapshot->view.groups.emplace_back();
+        group.entries.push_back( 0 );
+        group.name = "Held";
+        snapshot->view.entries.push_back( { {}, "Held kit", group.name, false } );
+        auto &kit = snapshot->details.emplace_back();
+        kit.id = 9111;
+        kit.sprite = "tailors_kit";
+        kit.count = 1;
+        snapshot->use_choices.push_back( { "repair", "Repair item", {}, true, false } );
+        auto &picker = snapshot->repair_picker.emplace();
+        picker.page = 1;
+        picker.from_tool = true;
+        picker.rows.push_back( { 9111, 9456, "Damaged ball", false, true } );
+        picker.rows.push_back( { 9111, 9457, "Damaged gloves", true, false } );
+        view.menu = fp3d_modern_ui::open_peer_inventory( snapshot, &renderer );
+        draw();
+        draw();
+        auto *modal = ImGui::FindWindowByName( "Use Item" );
+        REQUIRE( modal );
+        REQUIRE( modal->Active );
+        ImGui::ActivateItemByID( ImHashStr( "##use_choices", 0, modal->GetID( 0 ) ) );
+        draw();
+        const auto choices = draw();
+        REQUIRE( choices.find( "Damaged ball" ) != std::string::npos );
+        CHECK( choices.find( "missing materials" ) != std::string::npos );
+        CHECK( choices.find( "Previous page" ) != std::string::npos );
+        ImGuiWindow *combo = nullptr;
+        for( auto *window : GImGui->Windows ) {
+            if( window->Active && std::string_view( window->Name ).find( "##Combo_" ) == 0 ) {
+                combo = window;
+            }
+        }
+        REQUIRE( combo );
+        ImGui::ActivateItemByID( ImHashStr( "Damaged ball", 0, combo->GetID( 0 ) ) );
+        draw();
+        CAPTURE( snapshot->pending );
+        CHECK( snapshot->pending.find( "repair_once" ) != std::string::npos );
+        CHECK( snapshot->pending.find( "\"kit\":9111" ) != std::string::npos );
+        CHECK( snapshot->pending.find( "\"garment\":9456" ) != std::string::npos );
+        CHECK( snapshot->pending.find( "\"page\":1" ) != std::string::npos );
+    }
+    SECTION( "guest implant pickers send the displayed socket and selection" ) {
+        const bool extract = GENERATE( true, false );
+        CAPTURE( extract );
+        snapshot->revision = 45;
+        snapshot->page = 10;
+        snapshot->sidebar.slots.resize( 8 );
+        const bionic_id id( extract ? "bio_water_extractor" : "bio_blade" );
+        snapshot->implants.push_back( { id, 23, false, true, -1, false } );
+        auto &bio = snapshot->implants.back();
+        if( extract ) {
+            bio.targeted = true;
+            snapshot->target_implant = bio.uid;
+            auto &picker = snapshot->extraction.emplace();
+            picker.available = 6;
+            picker.selected = 1;
+            picker.more = true;
+            picker.source = "Test corpse";
+            snapshot->target_sites = { "[x] Test bottle" };
+        } else {
+            bio.socket = true;
+            bio.paged_weapons = true;
+            bio.weapon_page = 4;
+            bio.candidates = { "Spare blade", "Chosen blade" };
+            bio.weapon_ids = { 8601, 8602 };
+        }
+        view.menu = fp3d_modern_ui::open_peer_inventory( snapshot, &renderer );
+        draw();
+        const auto initial = draw();
+        CAPTURE( initial );
+        ImGuiWindow *panel = nullptr;
+        for( auto *window : GImGui->Windows ) {
+            if( window->Active && std::string_view( window->Name ).find( "Ability Actions" ) != std::string_view::npos ) {
+                panel = window;
+                break;
+            }
+        }
+        REQUIRE( panel );
+        const auto scope = panel->GetID( 23 );
+        if( extract ) {
+            REQUIRE( initial.find( "Test corpse" ) != std::string::npos );
+            REQUIRE( initial.find( "[x] Test bottle" ) != std::string::npos );
+            ImGui::ActivateItemByID( ImHashStr( "Next page", 0, scope ) );
+            draw();
+            CHECK( snapshot->pending.find( "bionic_water_page" ) != std::string::npos );
+            snapshot->pending.clear();
+            ImGui::ActivateItemByID( ImHashStr( "Extract water", 0, scope ) );
+            draw();
+            CHECK( snapshot->pending.find( "bionic_fill" ) != std::string::npos );
+        } else {
+            REQUIRE( initial.find( "Page 5" ) != std::string::npos );
+            ImGui::ActivateItemByID( ImHashStr( "##implant_weapon", 0, scope ) );
+            draw();
+            REQUIRE( draw().find( "Chosen blade" ) != std::string::npos );
+            ImGuiWindow *combo = nullptr;
+            for( auto *window : GImGui->Windows ) {
+                if( window->Active && std::string_view( window->Name ).find( "##Combo_" ) == 0 ) {
+                    combo = window;
+                }
+            }
+            REQUIRE( combo );
+            ImGui::ActivateItemByID( ImHashStr( "Chosen blade", 0, combo->GetID( "8602" ) ) );
+            draw();
+            CHECK( snapshot->pending.find( "bionic_weapon" ) != std::string::npos );
+            CHECK( snapshot->pending.find( "\"page\":4" ) != std::string::npos );
+            CHECK( snapshot->pending.find( "\"weapon\":8602" ) != std::string::npos );
+        }
+        CHECK( snapshot->pending.find( "\"uid\":23" ) != std::string::npos );
+        CHECK( snapshot->pending.find( "\"revision\":45" ) != std::string::npos );
+    }
+    SECTION( "Use opens a guest chooser and sends only the selected item and row" ) {
+        const bool deploy = GENERATE( true, false );
+        CAPTURE( deploy );
+        snapshot->revision = 42;
+        snapshot->use_index = 0;
+        snapshot->sidebar.slots.resize( 8 );
+        auto &group = snapshot->view.groups.emplace_back();
+        group.entries.push_back( 0 );
+        group.name = "Held";
+        snapshot->view.entries.push_back( { {}, "Selected kit", group.name, false } );
+        auto &kit = snapshot->details.emplace_back();
+        kit.id = 8123;
+        kit.sprite = deploy ? "apartment_fridge" : "tent_kit";
+        kit.count = 1;
+        const std::string command = deploy ? "deploy_appliance" : "pitch";
+        snapshot->use_choices.push_back( { command, "Choose site", {}, true, false } );
+        if( deploy ) {
+            snapshot->deployments[command].sites = { { "East", 0 }, { "South", 0 } };
+        } else {
+            kit.tent_directions.labels = std::make_shared<std::vector<std::string>>(
+                                                std::initializer_list<std::string>{ "East", "South" } );
+        }
+        view.menu = fp3d_modern_ui::open_peer_inventory( snapshot );
+        draw();
+        const auto initial = draw();
+        REQUIRE( initial.find( "Selected kit" ) != std::string::npos );
+        auto *modal = ImGui::FindWindowByName( "Use Item" );
+        REQUIRE( modal );
+        REQUIRE( modal->Active );
+        ImGui::ActivateItemByID( ImHashStr( deploy ? "##deploy" : "##use_choices", 0, modal->GetID( 0 ) ) );
+        draw();
+        const auto choices = draw();
+        REQUIRE( choices.find( "South" ) != std::string::npos );
+        REQUIRE( snapshot->pending.empty() );
+        ImGuiWindow *combo = nullptr;
+        for( auto *window : GImGui->Windows ) {
+            if( window->Active && std::string_view( window->Name ).find( "##Combo_" ) == 0 ) {
+                combo = window;
+            }
+        }
+        REQUIRE( combo );
+        ImGui::ActivateItemByID( deploy ? ImHashStr( "South", 0, combo->GetID( 1 ) ) : combo->GetID( "South" ) );
+        draw();
+        CAPTURE( snapshot->pending );
+        CHECK( snapshot->pending.find( command ) != std::string::npos );
+        CHECK( snapshot->pending.find( "\"slot\":1" ) != std::string::npos );
+        if( deploy ) {
+            CHECK( snapshot->pending.find( "8123" ) != std::string::npos );
+        }
+    }
+    SECTION( "reopening cargo restores selection before the next page request" ) {
+        snapshot->revision = 42;
+        snapshot->item_page = 1;
+        snapshot->more_items = true;
+        snapshot->page_selection = { 0, 1 };
+        snapshot->sidebar.slots.resize( 8 );
+        auto &cargo = snapshot->view.groups.emplace_back();
+        cargo.name = "Guest cargo";
+        cargo.nearby = true;
+        cargo.vehicle = true;
+        cargo.tile = tripoint_abs_ms( 25, 17, 0 );
+        cargo.source_sprite = "vp_cargo_space";
+        snapshot->selected_source = fp3d_inventory::pickup_source_key{ *cargo.tile, true };
+        for( size_t row = 0; row < 2; ++row ) {
+            cargo.entries.push_back( row );
+            snapshot->view.entries.push_back( { {}, "rock", cargo.name, true } );
+            auto &item = snapshot->details.emplace_back();
+            item.id = row + 423;
+            item.sprite = "rock";
+            item.count = 1;
+        }
+        view.menu = fp3d_modern_ui::open_peer_inventory( snapshot );
+        draw();
+        REQUIRE( draw().find( "2 selected" ) != std::string::npos );
+        ImGuiWindow *panel = nullptr;
+        for( auto *child : GImGui->Windows ) {
+            if( child->Active && std::string_view( child->Name ).find( "Survival Menu##" ) == 0 &&
+                !child->ParentWindow ) {
+                panel = child;
+                break;
+            }
+        }
+        REQUIRE( panel );
+        ImGui::ActivateItemByID( panel->GetID( "Next page" ) );
+        draw();
+        CHECK( snapshot->pending.find( "inventory_page" ) != std::string::npos );
+        CHECK( snapshot->pending.find( "indices" ) != std::string::npos );
+        snapshot->pending.clear();
+        ImGui::ActivateItemByID( panel->GetID( "Clear selection" ) );
+        draw();
+        CHECK( draw().find( "2 selected" ) == std::string::npos );
+        ImGui::ActivateItemByID( panel->GetID( "Previous page" ) );
+        draw();
+        CHECK( snapshot->pending.find( "inventory_page" ) != std::string::npos );
+        CHECK( snapshot->pending.find( "indices" ) == std::string::npos );
+    }
+    SECTION( "More menu" ) {
+        snapshot->page = 7;
+        snapshot->revision = 55;
+        snapshot->history.emplace_back( "Today", "Observer message" );
+        snapshot->faction_names.emplace_back( "Observer faction" );
+        view.menu = fp3d_modern_ui::open_peer_inventory( snapshot );
+        draw();
+        const auto window = []( std::string_view name ) -> ImGuiWindow * {
+            for( auto *child : GImGui->Windows ) {
+                if( child->Active && std::string_view( child->Name ).find( name ) != std::string_view::npos ) {
+                    return child;
+                }
+            }
+            return nullptr;
+        };
+        auto *categories = window( "/More Categories_" );
+        auto *content = window( "/More Content_" );
+        REQUIRE( categories );
+        REQUIRE( content );
+        const auto activate = [&]( ImGuiWindow *parent, const char *label ) {
+            CAPTURE( label );
+            ImGui::ActivateItemByID( parent->GetID( label ) );
+            draw();
+            return draw();
+        };
+        SECTION( "category mouse click and settings dispatch stay local" ) {
+            // Once admission has finished the temporary guest world no longer exists.
+            REQUIRE( world_generator );
+            restore_on_out_of_scope active_world( world_generator->active_world );
+            world_generator->active_world = nullptr;
+            snapshot->room_mods = { mod_id( "dda" ), mod_id( "test_data" ) };
+            const ImVec2 start = categories->DC.CursorStartPos;
+            io.AddMousePosEvent( start.x + 10, start.y + 3 * ( categories->CalcFontSize() +
+                                 ImGui::GetStyle().ItemSpacing.y ) + 8 );
+            draw();
+            io.AddMouseButtonEvent( 0, true );
+            draw();
+            io.AddMouseButtonEvent( 0, false );
+            draw();
+            REQUIRE( snapshot->more_section == 3 );
+            const auto settings = draw();
+            CHECK( settings.find( "Auto Pickup Rules" ) != std::string::npos );
+            CHECK( settings.find( "Auto Note Rules" ) != std::string::npos );
+            CHECK( settings.find( "Color Settings" ) != std::string::npos );
+            CHECK( settings.find( "Active World Mods" ) != std::string::npos );
+            for( const auto &[label, action] : std::vector<std::pair<const char *, action_id>>{
+                     { "2D / 3D Keybindings", ACTION_KEYBINDINGS }, { "Game Settings", ACTION_OPTIONS },
+                     { "Browse active mods", ACTION_WORLD_MODS }, { "Help", ACTION_HELP }
+                 } ) {
+                CAPTURE( label );
+                activate( content, label );
+                CHECK( std::exchange( snapshot->local_menu, ACTION_NULL ) == action );
+                CHECK( snapshot->pending.empty() );
+            }
+            auto &gestures = fp3d_input::world_gestures();
+            restore_on_out_of_scope saved( gestures );
+            gestures.set_hold_delay( 800 );
+            activate( content, "Reset to 250 ms" );
+            CHECK( gestures.hold_delay() == 250 );
+            CHECK( snapshot->pending.empty() );
+            activate( content, "Mark known stair connections" );
+            CHECK( snapshot->pending.find( "note_rule" ) != std::string::npos );
+            CHECK( snapshot->pending.find( "@stairs" ) != std::string::npos );
+        }
+        SECTION( "activity controls resolve the current seat when driving" ) {
+            const auto text = activate( categories, "Vehicles and Activities" );
+            REQUIRE( snapshot->more_section == 2 );
+            CHECK( text.find( "Recast Last Spell" ) != std::string::npos );
+            auto &self = view.players.emplace_back();
+            self.flags = peer_pose::driving;
+            self.x = 4.5;
+            self.y = 2.5;
+            self.z = view.terrain.z = 0;
+            view.terrain.version = 33;
+            auto &seat = view.terrain.cells[{ 4, 2 }];
+            seat.changed_at = 30;
+            seat.controls = 876;
+            activate( content, "Sleep" );
+            REQUIRE( snapshot->activity_choice == panel_action::sleep );
+            view.service_menu( "" );
+            REQUIRE( view.inventory == snapshot );
+            CHECK_FALSE( snapshot->activity_error.empty() );
+            activate( content, "Vehicle Controls" );
+            REQUIRE( snapshot->activity_choice == panel_action::controls );
+            view.service_menu( "" );
+            REQUIRE( view.target );
+            CHECK( view.target->controls == 876 );
+            CHECK( view.target->revision == 33 );
+            CHECK_FALSE( view.inventory );
+            REQUIRE( view.menu );
+            CHECK( draw().find( "Take or release the controls" ) != std::string::npos );
+        }
+        SECTION( "zones, activity list, diary and messages route to guest data" ) {
+            CHECK( draw().find( "Observer message" ) != std::string::npos );
+            CHECK( activate( categories, "Zones and Factions" ).find( "Observer faction" ) !=
+                   std::string::npos );
+            REQUIRE( snapshot->more_section == 1 );
+            activate( categories, "Vehicles and Activities" );
+            REQUIRE( snapshot->more_section == 2 );
+            CHECK( activate( content, "Action List" ).find( "Movement and work" ) != std::string::npos );
+            REQUIRE( snapshot->more_section == 6 );
+            activate( content, "Personal diary" );
+            CHECK( snapshot->more_section == 5 );
+            CHECK( snapshot->pending.find( "diary:" ) == 0 );
+            CHECK( snapshot->pending.find( "read" ) != std::string::npos );
+        }
+    }
 }
 
 TEST_CASE( "modern_2d_survival_panel_renders_without_a_3d_scene", "[.modern_2d_panel]" )

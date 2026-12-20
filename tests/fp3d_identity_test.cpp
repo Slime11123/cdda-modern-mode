@@ -126,6 +126,7 @@
 
 #include "fp3d_hit_layout.h"
 #include "fp3d_peer_view.h"
+#include "fp3d_player_hit.h"
 #include "fp3d_input.h"
 #include "fp3d_respawn.h"
 #include "fp3d_item_registry.h"
@@ -162,7 +163,7 @@ TEST_CASE( "rejoin_only_resumes_the_original_room_and_character", "[direct_lobby
     using namespace fp3d_multiplayer;
     const auto provider = GENERATE( method::lan, method::ip, method::eos );
     const rejoin_target target{ provider, "endpoint", "session", "host", "owner", "nickname",
-                                "world", "character", "rules" };
+                                "world", "character", "rules", { mod_id( "dda" ), mod_id( "test_data" ) } };
     lobby_view lobby;
     lobby.code = target.code;
     lobby.session_id = target.session;
@@ -185,12 +186,14 @@ TEST_CASE( "rejoin_only_resumes_the_original_room_and_character", "[direct_lobby
     character_record own;
     own.id = target.character;
     own.awaiting_respawn = true;
-    CHECK( target.offered( target.world, { own } ) );
-    CHECK_FALSE( target.offered( target.world, { own, own } ) );
-    CHECK_FALSE( target.offered( "other", { own } ) );
-    CHECK_FALSE( target.offered( target.world, {} ) );
+    CHECK( target.offered( target.world, { own }, target.mods ) );
+    CHECK_FALSE( target.offered( target.world, { own }, {} ) );
+    CHECK_FALSE( target.offered( target.world, { own }, { target.mods[1], target.mods[0] } ) );
+    CHECK_FALSE( target.offered( target.world, { own, own }, target.mods ) );
+    CHECK_FALSE( target.offered( "other", { own }, target.mods ) );
+    CHECK_FALSE( target.offered( target.world, {}, target.mods ) );
     own.id = "new";
-    CHECK_FALSE( target.offered( target.world, { own } ) );
+    CHECK_FALSE( target.offered( target.world, { own }, target.mods ) );
 }
 
 TEST_CASE( "guest_vehicle_and_rider_share_the_pose_clock", "[direct_lobby][mp_car]" )
@@ -1251,6 +1254,9 @@ TEST_CASE( "multiplayer_3d_vehicle_parts_are_visible_delta_and_local",
     cells.at( alias ).sprite_vehicle = 123;
     send( cars );
     CHECK( peer.terrain.cells.at( alias ).sprite_vehicle == 123 );
+    REQUIRE( peer.terrain.vehicles.count( 123 ) );
+    CHECK( peer.terrain.vehicles.at( 123 )->realtime_entity_id == 123 );
+    CHECK( peer.terrain.vehicles.at( 123 )->name.empty() );
     CHECK( peer.terrain.cells.at( alias ).vehicle == "vp_frame" );
     const auto &first = *cars.at( 123 );
     // A rounded grid alias may describe more than one physical mount.
@@ -10046,8 +10052,8 @@ TEST_CASE( "guest_inventory_repairs_one_carried_target", "[mp_job][mp_repair]" )
         kit.remove_item();
         kit = here.add_item_or_charges_ret_loc( tile, copy );
         REQUIRE( kit );
-        kit->realtime_item_id = 66702;
     }
+    kit->realtime_item_id = 66702;
     const std::string type = mend ? "gloves_leather" : "test_baseball";
     auto ball = guest.i_add( item( itype_id( type ) ) );
     REQUIRE( ball );
@@ -10071,6 +10077,26 @@ TEST_CASE( "guest_inventory_repairs_one_carried_target", "[mp_job][mp_repair]" )
     CHECK( panel.details[found->repair_tool].sprite == "tailors_kit" );
     const int index = static_cast<int>( found - panel.details.begin() );
     CHECK( found->repeat_mending == mend );
+    const bool from_tool = GENERATE( false, true );
+    CAPTURE( from_tool );
+    if( from_tool ) {
+        const auto tool = found->repair_tool;
+        REQUIRE( panel.details[tool].id == 66702 );
+        panel.request( tool, "use_options" );
+        server.next_request = {};
+        inventory_snapshot uses;
+        REQUIRE( uses.read( server.handle( guest, here, panel.pending ) ) );
+        REQUIRE( uses.use_index == tool );
+        REQUIRE( uses.details[index].repair_tool == tool );
+        REQUIRE( std::any_of( uses.use_choices.begin(), uses.use_choices.end(),
+        []( const auto &choice ) { return choice.enabled && choice.method == "repair"; } ) );
+        uses.request( index, "repair", tool );
+        server.next_request = {};
+        REQUIRE_FALSE( server.handle( guest, here, uses.pending ).empty() );
+        REQUIRE( guest.activity.id() == activity_id( "ACT_REPAIR_ITEM" ) );
+        CHECK_FALSE( host.activity );
+        return;
+    }
     if( mend ) {
         REQUIRE( panel.view.entries[found->repair_tool].nearby );
         panel.request( index, "confirm_mending", found->repair_tool );
@@ -18062,6 +18088,15 @@ TEST_CASE( "guest_meals_and_reading_use_the_guest_clock_and_inventory",
         auto found = std::find_if( client.details.begin(), client.details.end(),
         [&]( const auto &row ) { return row.sprite == type; } );
         REQUIRE( found != client.details.end() );
+        client.request( found - client.details.begin(), "use_options" );
+        server.next_request = {};
+        inventory_snapshot uses;
+        REQUIRE( uses.read( server.handle( guest, here, client.pending ) ) );
+        REQUIRE( uses.use_index == static_cast<size_t>( found - client.details.begin() ) );
+        REQUIRE( std::any_of( uses.use_choices.begin(), uses.use_choices.end(),
+        []( const auto &choice ) { return choice.enabled && choice.method == "treat"; } ) );
+        client = std::move( uses );
+        found = client.details.begin() + *client.use_index;
         const auto &eligible = found->treatment;
         REQUIRE( std::find( eligible.begin(), eligible.end(), arm.id() ) != eligible.end() );
         const auto &parts = client.profile.parts;
@@ -18706,6 +18741,9 @@ TEST_CASE( "guest_workbench_binds_once_to_the_visible_mount",
         CHECK( obj.get_int( "my" ) == 0 );
         const auto frame = components.get_array( 0 );
         REQUIRE( frame.size() == 10 );
+        const auto status = obj.get_array( "part_status" );
+        REQUIRE( status.size() == components.size() );
+        CHECK( status.get_array( 0 ).get_string( 0 ) == car->part( 0 ).name() );
         CHECK( frame.get_string( 3 ) == "frame_wood_light" );
         CHECK( frame.get_int( 5 ) == car->part( 0 ).hp() );
         CHECK( frame.get_int( 8 ) == 0 );
@@ -24621,6 +24659,31 @@ TEST_CASE( "multiplayer_damage_labels_separate_adjacent_targets", "[mp_view][mp_
     CHECK( crowded.place( first, size, tiny ) == point::zero );
 }
 
+TEST_CASE( "realtime_solo_player_hit_follows_the_avatar", "[player_hit_flash]" )
+{
+    using namespace realtime;
+    clear_map();
+    clear_avatar();
+    auto &here = get_map();
+    auto &who = get_avatar();
+    who.setpos( here, tripoint_bub_ms( 65, 65, 0 ) );
+    native_player_simulation sim( *g, here, who, get_creature_tracker(), get_weather(),
+                                  get_timed_events(), get_scent(), player_id{ 1 }, 30 );
+    auto &enemy = spawn_test_monster( "mon_zombie", who.pos_bub() + point::east );
+    restore_on_out_of_scope restore_tiles( use_tiles );
+    restore_on_out_of_scope restore_test( test_mode );
+    use_tiles = true;
+    test_mode = false;
+    const auto id = who.realtime_entity_id();
+    REQUIRE( id != 0 );
+    CHECK_FALSE( fp3d_player_hit::active( id ) );
+    who.deal_damage( &enemy, bodypart_id( "torso" ), damage_instance( damage_type_id( "pure" ), 4 ) );
+    REQUIRE( fp3d_player_hit::active( id ) );
+    CHECK_FALSE( fp3d_player_hit::active( enemy.realtime_entity_id() ) );
+    CHECK_FALSE( fp3d_player_hit::active( id, fp3d_player_hit::clock::now() + fp3d_player_hit::duration ) );
+    SCT.vSCT.clear();
+}
+
 TEST_CASE( "multiplayer_native_combat_text_is_shared_once_per_witness", "[mp_view][mp_combat][mp_sct]" )
 {
     using namespace fp3d_multiplayer;
@@ -24686,12 +24749,24 @@ TEST_CASE( "multiplayer_native_combat_text_is_shared_once_per_witness", "[mp_vie
         CHECK( first.captions.front().position == actor.pos_abs().xy().raw() );
         CHECK( first.captions.front().damage == 4 );
         CHECK( first.captions.front().quality == m_bad );
+        const auto target = actor.realtime_entity_id();
+        REQUIRE( target != 0 );
+        CHECK( first.captions.front().player == target );
         const auto wire = first.encode( base );
+        client.players.emplace_back().id = observer.realtime_entity_id();
+        client.players.emplace_back().id = target;
+        second.players.emplace_back().id = guest.realtime_entity_id();
+        fp3d_player_hit::flashes.clear();
         {
             restore_on_out_of_scope restore_test( test_mode );
             test_mode = false;
             REQUIRE( client.apply_creatures( wire ) );
+            CHECK( fp3d_player_hit::active( target ) );
+            CHECK_FALSE( fp3d_player_hit::active( observer.realtime_entity_id() ) );
+            fp3d_player_hit::flashes.clear();
             REQUIRE( second.apply_creatures( own.encode( other ) ) );
+            CHECK( fp3d_player_hit::active( guest.realtime_entity_id() ) == !from_host );
+            fp3d_player_hit::flashes.clear();
         }
         REQUIRE( SCT.vSCT.size() == 2 );
         REQUIRE( client.captions.vSCT.size() == 2 );

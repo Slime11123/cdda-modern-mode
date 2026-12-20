@@ -5117,6 +5117,27 @@ TEST_CASE( "fp3d_monster_hit_uses_tileset_and_follows_only_the_struck_actor",
     REQUIRE( icon );
     CHECK( impact.uv_rect[0] == icon->left );
     CHECK( impact.uv_rect[1] == icon->top );
+    if( realtime ) {
+        active.clear();
+        auto &player = scene.sprites.back();
+        player.kind = fp3d_snapshot::sprite_kind::character;
+        player.id = "player_male";
+        player.is_avatar = overhead;
+        on_out_of_scope clear_hits( [] { fp3d_player_hit::flashes.clear(); } );
+        fp3d_player_hit::start( 102, now + duration );
+        CHECK_FALSE( fp3d_player_hit::active( 102, now + duration * 2 ) );
+        const auto struck = draw();
+        REQUIRE( struck );
+        REQUIRE( struck->badge_count == 1 );
+        const auto &badge = struck->instances.at( struck->batches.at( struck->badge_end - 1 ).first_instance );
+        CHECK( badge.uv_rect == impact.uv_rect );
+        player.creature_entity_id = 103;
+        const auto other = draw();
+        REQUIRE( other );
+        CHECK( other->badge_count == 0 );
+        player = scene.sprites.front();
+        player.creature_entity_id = 102;
+    }
     start( target, scene, true, now + duration * 3 );
     begin_frame( now + duration * 3 );
     scene.sprites.clear();

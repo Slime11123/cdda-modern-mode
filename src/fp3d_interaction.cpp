@@ -13,6 +13,7 @@
 #include "sdltiles.h"
 #include "creature_tracker.h"
 #include "fp3d_input.h"
+#include "fp3d_panel_input.h"
 #include "fp3d_inventory.h"
 #include "fp3d_realtime_approach.h"
 #include "fp3d_journal.h"
@@ -1850,10 +1851,14 @@ std::optional<request> resolve( const std::string &command,
         fp3d_inventory::stage( std::move( *operation ) );
         return request{ ACTION_ITEMACTION, std::nullopt, false };
     }
-    if( command == "FP3D_PANEL" || command == "FP3D_PICKUP_LONG" || command == "FP3D_MAP" ) {
+    if( command == "FP3D_PANEL" || command == fp3d_input::inventory_panel ||
+        command == "FP3D_PICKUP_LONG" || command == "FP3D_MAP" ) {
+        // Match live hosts and peers. Inventory starts on page zero, while
+        // the general panel shortcut restores the previously selected page.
+        const int page = command == "FP3D_MAP" ? 4 : command == fp3d_input::inventory_panel ? 0 : -1;
         auto operation = fp3d_modern_ui::show( you, here, command == "FP3D_PICKUP_LONG",
-                                               command == "FP3D_MAP" ? 4 : -1, std::nullopt,
-                                               std::nullopt, command == "FP3D_PANEL" );
+                                               page, std::nullopt, std::nullopt,
+                                               command == "FP3D_PANEL" || command == fp3d_input::inventory_panel );
         if( !operation ) {
             return std::nullopt;
         }

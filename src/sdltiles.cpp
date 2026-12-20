@@ -41,6 +41,7 @@
 #include "fp3d_interaction.h"
 #include "modern_2d_camera.h"
 #include "fp3d_materials.h"
+#include "fp3d_player_hit.h"
 #include "mod_tileset.h"
 #include "fp3d_snapshot.h"
 #include "fp3d_entry.h"
@@ -2049,6 +2050,22 @@ static void draw_fp3d_hud( const fp3d_multiplayer::peer_view *peer,
         status_icons_load_attempted = false;
         icon_revision = fp3d_materials::revision();
     }
+    if( !preview && realtime && fp3d_compositor::view_3d() && !fp3d_compositor::overhead() ) {
+        const auto self = peer ? ( peer->players.empty() ? 0 : peer->players.front().id ) :
+                          get_avatar().realtime_entity_id();
+        if( fp3d_player_hit::active( self ) ) {
+            auto icon = effect_icons.find( "animation_hit" );
+            if( icon == effect_icons.end() ) {
+                icon = effect_icons.emplace( "animation_hit", fp3d_materials::tileset_icon( "animation_hit" ) ).first;
+            }
+            if( icon->second ) {
+                const int size = std::clamp( area[3] / 10, 32, 128 );
+                const SDL_Rect dest{ area[0] + ( area[2] - size ) / 2, area[1] + area[3] / 2 + size / 3,
+                                     size, size };
+                RenderTexturePixels( renderer.get(), icon->second.get(), nullptr, &dest );
+            }
+        }
+    }
     const bool was_clipped = SDL_RenderClipEnabled( renderer.get() );
     SDL_Rect previous_clip;
     SDL_GetRenderClipRect( renderer.get(), &previous_clip );
@@ -3082,22 +3099,7 @@ static void draw_fp3d_hud( const fp3d_multiplayer::peer_view *peer,
                                   std::max( 1, font->height / 2 ) );
     if( visible_panel( "FP3D_HUD_TARGET_VISIBLE" ) && !details.empty() &&
         columns > 0 && max_rows > 0 ) {
-        std::vector<fp3d_hud::data::message_entry> rows;
-        for( const auto &detail : details ) {
-            for( std::string &line : foldstring( remove_color_tags( detail.text ), columns ) ) {
-                if( !line.empty() ) {
-                    rows.push_back( { std::move( line ), detail.color } );
-                }
-            }
-        }
-        if( rows.size() > static_cast<size_t>( max_rows ) ) {
-            // Leave room for movement cost and lighting when descriptions are long.
-            const int tail = std::min( 2, max_rows - 1 );
-            const int head = max_rows - tail;
-            rows.erase( rows.begin() + head, rows.end() - tail );
-            auto &last_description = rows[head - 1].text;
-            last_description = utf8_truncate( last_description, columns - 1 ) + "…";
-        }
+        const auto rows = fp3d_hud_layout::inspection_rows( details, columns, max_rows );
         SDL_Rect look_box{ time_box.x, look_y, time_box.w,
                            static_cast<int>( rows.size() ) * font->height + 2 * pad };
         const point look_size = fit_panel( panel_size( look_box.w, look_box.h, panel::target ),
@@ -6042,6 +6044,8 @@ static void CheckMessages( bool defer_panel_present = false
                     world_bindings.register_action( sleep );
                     world_bindings.register_action( zones );
                     world_bindings.register_action( loot );
+                    const std::string nearby = action_ident( ACTION_LIST_ITEMS );
+                    world_bindings.register_action( nearby );
                     const std::string quicksave = action_ident( ACTION_QUICKSAVE );
                     const std::string quickload = action_ident( ACTION_QUICKLOAD );
                     world_bindings.register_action( quicksave );
@@ -6056,6 +6060,10 @@ static void CheckMessages( bool defer_panel_present = false
                     if( command == "FP3D_PICKUP" ||
                         world_action == pickup ) {
                         realtime->pickup_pressed = true;
+                        break;
+                    }
+                    if( world_action == nearby ) {
+                        realtime->nearby_pressed = true;
                         break;
                     }
                     if( world_action == zones || world_action == loot ) {
@@ -6706,6 +6714,11 @@ static void CheckMessages( bool defer_panel_present = false
                 quit = true;
                 break;
         }
+        // ImGui needs separate frames for press and release, even on a fast click.
+        if( ( ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN || ev.type == SDL_EVENT_MOUSE_BUTTON_UP ) &&
+            ev.button.button == SDL_BUTTON_LEFT && ui_adaptor::has_imgui() ) {
+            break;
+        }
         // Deliver a wait or toggle before later events can replace it.
         if( modern_single_press || ( text_refresh && !is_repeat ) ) {
             break;
@@ -6783,6 +6796,7 @@ void poll_realtime_frame_input( realtime_frame_input &input, bool panel_open, bo
     input.sleep_pressed = false;
     input.zones_pressed = false;
     input.loot_pressed = false;
+    input.nearby_pressed = false;
     input.map_pressed = false;
     input.wait_pressed = false;
     input.run_pressed = false;

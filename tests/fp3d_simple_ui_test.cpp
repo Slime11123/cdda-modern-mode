@@ -15,12 +15,14 @@
 #include "cata_scope_helpers.h"
 #include "color_loader.h"
 #include "fp3d_simple_ui.h"
+#include "fp3d_nearby.h"
 #include "fp3d_vehicle_workbench.h"
 #include "fp3d_gun_bench.h"
 #include "fp3d_gun_slots.h"
 #include "fp3d_survival_style.h"
 #include "fp3d_ui_language.h"
 #include "vehicle.h"
+#include "veh_type.h"
 #include "fp3d_abilities.h"
 #include "fp3d_modern_ui.h"
 #include "fp3d_inventory.h"
@@ -552,6 +554,99 @@ TEST_CASE( "gun bench selects a carried part and confirms only on Done", "[.][gu
     CHECK_FALSE( you.activity );
 }
 
+TEST_CASE( "nearby_sidebar_keeps_the_selected_creature_in_view", "[fp3d][nearby_sidebar]" )
+{
+    using namespace fp3d_nearby;
+    for( const int width : { 640, 960, 1920, 3440 } ) {
+        for( const int x : { 10, width / 2, width - 10 } ) {
+            const location at{ tripoint::zero, point( x, 100 ) };
+            const auto dock = sidebar( width, 24, &at );
+            CHECK( dock.width <= width * .44f );
+            CHECK( ( x < dock.x || x >= dock.x + dock.width ) );
+        }
+    }
+
+    auto *previous = ImGui::GetCurrentContext();
+    auto *context = ImGui::CreateContext();
+    ImGui::SetCurrentContext( context );
+    on_out_of_scope cleanup( [&]() {
+        ImGui::DestroyContext( context );
+        ImGui::SetCurrentContext( previous );
+    } );
+    auto &io = ImGui::GetIO();
+    io.IniFilename = nullptr;
+    io.DisplaySize = { 960, 540 };
+    io.Fonts->AddFontDefault();
+    REQUIRE( io.Fonts->Build() );
+    live_list list;
+    entry west{ 11, "West", { tripoint( -1, 0, 0 ), point( 150, 250 ) }, 5, 10, "" };
+    entry east{ 12, "East", { tripoint( 2, 0, 0 ), point( 890, 250 ) }, 8, 10, "" };
+    const auto frame = [&]( std::vector<entry> rows, bool left ) {
+        list.update( std::move( rows ) );
+        ImGui::NewFrame();
+        list.draw();
+        const auto *window = ImGui::FindWindowByName( ( "##nearby_live##" + std::to_string( uint64_t( &list ) ) ).c_str() );
+        REQUIRE( window );
+        CHECK( ( window->Pos.x == 0 ) == left );
+        CHECK( window->Size.x < io.DisplaySize.x / 2 );
+        CHECK( ImGui::GetBackgroundDrawList()->VtxBuffer.empty() );
+        ImGui::Render();
+    };
+    frame( { west, east }, false );
+    io.AddKeyEvent( ImGuiKey_DownArrow, true );
+    frame( { west, east }, true );
+    io.AddKeyEvent( ImGuiKey_DownArrow, false );
+    west.position.delta.x = -5;
+    frame( { west, east }, true );
+    east.position.pixel.reset();
+    frame( { west, east }, false );
+    frame( { west }, false );
+    frame( {}, false );
+}
+
+TEST_CASE( "workbench_reports_leaking_tank_and_battery", "[fp3d][garage_status]" )
+{
+    vehicle car( vproto_id( "car" ) );
+    vehicle_workbench view;
+    int tank = -1;
+    int battery = -1;
+    for( int i = 0; i < car.part_count(); ++i ) {
+        auto &part = car.part( i );
+        if( part.is_tank() || part.is_battery() ) {
+            car.set_hp( part, part.info().durability / 2, false );
+            REQUIRE( part.is_leaking() );
+            if( part.is_tank() ) {
+                tank = i;
+            } else {
+                battery = i;
+            }
+        }
+    }
+    REQUIRE( tank >= 0 );
+    REQUIRE( battery >= 0 );
+    REQUIRE( car.part( tank ).ammo_set( itype_id( "gasoline" ), 1000 ) > 0 );
+    REQUIRE( car.part( battery ).ammo_set( itype_id( "battery" ), 100 ) == 100 );
+    view.read_vehicle( get_map(), car );
+    REQUIRE_FALSE( view.summary.empty() );
+    int checked = 0;
+    for( const auto &p : view.parts ) {
+        if( p.index == tank || p.index == battery ) {
+            CHECK( p.label == car.part( p.index ).name() );
+            CHECK( p.detail.find( "<color_red>*</color>" ) != std::string::npos );
+            CHECK( p.detail.find( p.index == tank ? "L" : "%" ) != std::string::npos );
+            ++checked;
+        }
+    }
+    CHECK( checked == 2 );
+    car.set_hp( car.part( tank ), car.part( tank ).info().durability, false );
+    view.read_vehicle( get_map(), car );
+    for( const auto &p : view.parts ) {
+        if( p.index == tank ) {
+            CHECK( p.detail.find( "<color_red>*</color>" ) == std::string::npos );
+        }
+    }
+}
+
 TEST_CASE( "workbench_draws_car_tiles_and_routes_mouse_to_mount", "[.][garage_ui]" )
 {
     SDL_Surface_Ptr surface( SDL_CreateSurface( 960, 600, SDL_PIXELFORMAT_RGBA32 ) );
@@ -576,11 +671,27 @@ TEST_CASE( "workbench_draws_car_tiles_and_routes_mouse_to_mount", "[.][garage_ui
     auto &io = ImGui::GetIO();
     io.IniFilename = nullptr;
     io.DisplaySize = ImVec2( 960, 600 );
-    REQUIRE( io.Fonts->AddFontFromFileTTF( "data/font/unifont.ttf", 16.f, nullptr,
-                                          io.Fonts->GetGlyphRangesChineseFull() ) );
+    ImFontGlyphRangesBuilder glyphs;
+    glyphs.AddRanges( io.Fonts->GetGlyphRangesChineseFull() );
+    glyphs.AddText( "\u2581\u2583\u2585\u2587\u2588" );
+    ImVector<ImWchar> ranges;
+    glyphs.BuildRanges( &ranges );
+    REQUIRE( io.Fonts->AddFontFromFileTTF( "data/font/unifont.ttf", 16.f, nullptr, ranges.Data ) );
+    restore_on_out_of_scope palette( windowsPalette );
+    restore_on_out_of_scope colors( get_all_colors() );
+    color_loader<SDL_Color>().load( windowsPalette );
+    init_colors();
+    REQUIRE( fp3d_simple_ui::text_color( c_red ).w > 0.f );
     vehicle car( vproto_id( "car" ) );
+    for( int i = 0; i < car.part_count(); ++i ) {
+        auto &part = car.part( i );
+        if( part.is_tank() || part.is_battery() ) {
+            car.set_hp( part, part.info().durability / 2, false );
+            part.ammo_set( itype_id( part.is_tank() ? "gasoline" : "battery" ), 1000 );
+        }
+    }
     vehicle_workbench view;
-    view.read_vehicle( car );
+    view.read_vehicle( get_map(), car );
     REQUIRE( view.parts.size() > 10 );
     view.reveal = false;
     int picked = -2;
@@ -620,11 +731,13 @@ TEST_CASE( "workbench_draws_car_tiles_and_routes_mouse_to_mount", "[.][garage_ui
     CHECK( picked == -1 );
     io.AddMouseButtonEvent( 0, false );
     frame();
-    io.AddMousePosEvent( 480, 50 );
+    // The fixed power summary occupies one line above the component list.
+    io.AddMousePosEvent( 480, 50 + ImGui::GetTextLineHeightWithSpacing() );
     io.AddMouseButtonEvent( 1, true );
     frame();
     REQUIRE( picked >= 0 );
     CHECK( view.cursor == car.part( picked ).mount.raw() );
+    CHECK( car.part( picked ).is_leaking() );
     CHECK( actions > 0 );
     CHECK( menu_part == picked );
 }

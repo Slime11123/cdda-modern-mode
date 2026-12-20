@@ -8,6 +8,7 @@
 #include "fp3d_door_activity.h"
 #include "fp3d_input.h"
 #include "fp3d_interaction.h"
+#include "fp3d_panel_input.h"
 #include "fp3d_melee_activity.h"
 #if defined(TILES)
 #include "cata_imgui.h"
@@ -4102,6 +4103,9 @@ bool game::handle_action()
     } else {
         // No auto-move, ask player for input
         ctxt = get_player_input( action );
+#if defined(ENABLE_FP3D)
+        fp3d_input::route_world_inventory( action );
+#endif
     }
 
 #if defined(ENABLE_FP3D)
@@ -4269,7 +4273,8 @@ bool game::handle_action()
         targeted_melee = intent->targeted_melee;
     } else if( select_overhead_direction || action.compare( 0, 5, "FP3D_" ) == 0 ) {
         if( !fp3d_compositor::turn_based() &&
-            !( ( action == "FP3D_PANEL" || action == "FP3D_ACTIONS" ) &&
+            !( ( action == "FP3D_PANEL" || action == fp3d_input::inventory_panel ||
+                 action == "FP3D_ACTIONS" ) &&
                fp3d_compositor::survival_menu_available() ) ) {
             return false;
         }

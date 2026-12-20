@@ -5,6 +5,7 @@
 #include "tile_variation.h"
 #if defined(ENABLE_FP3D)
 #include "fp3d_materials.h"
+#include "fp3d_player_hit.h"
 #include "fp3d_pixel_effects.h"
 #include "fp3d_creature_motion.h"
 #include "fp3d_zombie_speed.h"
@@ -294,6 +295,11 @@ void cata_tiles::on_options_changed()
 {
     memory_map_mode = get_option <std::string>( "MEMORY_MAP_MODE" );
 
+    minimap->set_settings( pixel_minimap_settings::from_options() );
+}
+
+pixel_minimap_settings pixel_minimap_settings::from_options()
+{
     pixel_minimap_settings settings;
 
     settings.mode =
@@ -304,7 +310,7 @@ void cata_tiles::on_options_changed()
     settings.square_pixels = get_option<bool>( "PIXEL_MINIMAP_RATIO" );
     settings.scale_to_fit = get_option<bool>( "PIXEL_MINIMAP_SCALE_TO_FIT" );
 
-    minimap->set_settings( settings );
+    return settings;
 }
 
 void tileset::clear()
@@ -5903,6 +5909,12 @@ void cata_tiles::draw_entity_with_overlays( const Character &ch, const tripoint_
             height_3d = std::max( height_3d, overlay_height_3d );
         }
     }
+#if defined(ENABLE_FP3D)
+    if( ch.is_avatar() && !fp3d_compositor::view_3d() && get_creature_tracker().continuous_projection() &&
+        fp3d_player_hit::active( ch.realtime_entity_id() ) ) {
+        draw_from_id_string( "animation_hit", p, 0, 0, lit_level::LIT, false );
+    }
+#endif
 }
 
 void cata_tiles::draw_entity_with_overlays( const monster &mon, const tripoint_bub_ms &p,

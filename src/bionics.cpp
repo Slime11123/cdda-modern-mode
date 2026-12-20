@@ -742,6 +742,8 @@ struct targeted_implant_click {
     const bionic &implant;
     map &area;
     tripoint_abs_ms target;
+    item *corpse = nullptr;
+    std::vector<item_location> *containers = nullptr;
 };
 
 // A synchronous call may reuse the native activation bookkeeping, never the
@@ -756,6 +758,15 @@ const bionic *realtime::casting_implant( const Character &who, const tripoint_ab
            &implant_click->implant : nullptr;
 }
 
+static bool plain_targeted_implant( const bionic_data &info )
+{
+    return info.activated &&
+           !info.has_flag( json_flag_BIONIC_GUN ) && !info.has_flag( json_flag_BIONIC_WEAPON ) &&
+           info.activated_eocs.empty() && info.processed_eocs.empty() &&
+           info.deactivated_eocs.empty() && !info.is_remote_fueled && info.fuel_opts.empty() &&
+           !info.has_flag( json_flag_BIONIC_TOGGLED ) && info.charge_time == 0_turns;
+}
+
 bool realtime::targeted_implant( const bionic &bio )
 {
     const auto &info = bio.info();
@@ -763,11 +774,58 @@ bool realtime::targeted_implant( const bionic &bio )
                            info.spell_on_activate && info.spell_on_activate->id.str() == "bio_taser_spell" &&
                            info.spell_on_activate->id.is_valid() && info.power_activate == 0_kJ :
                            !info.spell_on_activate && ( bio.id == bio_lighter || bio.id == bio_lockpick || bio.id == bio_emp );
-    return supported && info.activated &&
-           !info.has_flag( json_flag_BIONIC_GUN ) && !info.has_flag( json_flag_BIONIC_WEAPON ) &&
-           info.activated_eocs.empty() && info.processed_eocs.empty() &&
-           info.deactivated_eocs.empty() && !info.is_remote_fueled && info.fuel_opts.empty() &&
-           !info.has_flag( json_flag_BIONIC_TOGGLED ) && info.charge_time == 0_turns;
+    return supported && plain_targeted_implant( info );
+}
+
+bool realtime::water_extractor( const bionic &bio )
+{
+    return bio.id == bio_water_extractor && !bio.info().spell_on_activate &&
+           plain_targeted_implant( bio.info() );
+}
+
+int realtime::extractable_water( const item &corpse )
+{
+    static const units::volume volume_per_water_charge = 500_ml;
+    return corpse.is_corpse() ? corpse.get_var( "remaining_water", corpse.volume() / volume_per_water_charge ) : 0;
+}
+
+int realtime::water_capacity( const avatar &who, const item_location &loc, const item &corpse )
+{
+    if( !loc || !loc->is_watertight_container() || loc->any_pockets_sealed() || loc->is_broken() ||
+        !realtime_transfer_reachable( loc, who ) ) {
+        return 0;
+    }
+    // Pocket capacity is capped by the supplied stack, just as in pour_into.
+    item water( itype_water_clean, calendar::turn, extractable_water( corpse ) );
+    water.set_item_temperature( corpse.temperature );
+    const int amount = loc->get_remaining_capacity_for_liquid( water, who );
+    return loc->all_pockets_rigid() ? amount :
+           std::min( amount, loc.max_charges_by_parent_recursive( water ).value() );
+}
+
+bool realtime::activate_water_extractor( avatar &who, map &here, bionic &bio, item_location corpse,
+                                        std::vector<item_location> &containers )
+{
+    const auto own = who.find_bionic_by_uid( bio.get_uid() );
+    if( &get_map() != &here || implant_click || !own || *own != &bio || !water_extractor( bio ) ||
+        &who == &get_avatar() || !get_creature_tracker().continuous_projection() ||
+        who.is_dead_state() || who.is_blind() || who.in_sleep_state() || who.activity ||
+        who.is_underwater() || who.in_vehicle || who.is_mounted() || !corpse ||
+        corpse.where() != item_location::type::map || corpse.pos_abs() != who.pos_abs() ||
+        !realtime_transfer_reachable( corpse, who ) || extractable_water( *corpse ) <= 0 ||
+        containers.empty() ) {
+        return false;
+    }
+    std::set<const item *> seen;
+    for( const auto &loc : containers ) {
+        if( water_capacity( who, loc, *corpse ) <= 0 || !seen.insert( loc.get_item() ).second ) {
+            return false;
+        }
+    }
+    const targeted_implant_click click{ who, bio, here, who.pos_abs(), corpse.get_item(), &containers };
+    restore_on_out_of_scope restore( implant_click );
+    implant_click = &click;
+    return who.activate_bionic( bio );
 }
 
 bool realtime::implant_spell_targetable( const avatar &who, map &here, const bionic &bio,
@@ -866,7 +924,8 @@ bool Character::activate_bionic( bionic &bio, bool eff_only, bool *close_bionics
     const auto *selection = implant_click && &implant_click->actor == this &&
                             &implant_click->implant == &bio && &implant_click->area == &get_map() ?
                             implant_click : nullptr;
-    if( ( bio.id == bio_lighter || bio.id == bio_lockpick || bio.id == bio_emp || bio.id == bio_taser ) && is_avatar() &&
+    if( ( bio.id == bio_lighter || bio.id == bio_lockpick || bio.id == bio_emp ||
+          bio.id == bio_taser || bio.id == bio_water_extractor ) && is_avatar() &&
         this != &get_avatar() && !selection ) {
         return false;
     }
@@ -1120,13 +1179,38 @@ bool Character::activate_bionic( bionic &bio, bool eff_only, bool *close_bionics
             refund_power();
             return false;
         }
+    } else if( bio.id == bio_water_extractor && selection ) {
+        if( !selection->corpse || !selection->containers ) {
+            refund_power();
+            return false;
+        }
+        item &corpse = *selection->corpse;
+        const int available = realtime::extractable_water( corpse );
+        item water( itype_water_clean, calendar::turn, available );
+        water.set_item_temperature( corpse.temperature );
+        for( auto &loc : *selection->containers ) {
+            if( water.charges <= 0 ) {
+                break;
+            }
+            const int before = water.charges;
+            if( pour_into( loc, water, true, true ) && water.charges < before ) {
+                loc.make_active();
+                mod_moves( -100 );
+            }
+        }
+        if( water.charges == available ) {
+            refund_power();
+            return false;
+        }
+        corpse.set_var( "remaining_water", water.charges );
+        invalidate_crafting_inventory();
+        add_msg_activate();
     } else if( bio.id == bio_water_extractor ) {
         bool no_target = true;
         bool extracted = false;
         for( item &it : here.i_at( pos_bub() ) ) {
-            static const units::volume volume_per_water_charge = 500_ml;
             if( it.is_corpse() ) {
-                const int avail = it.get_var( "remaining_water", it.volume() / volume_per_water_charge );
+                const int avail = realtime::extractable_water( it );
                 if( avail > 0 ) {
                     no_target = false;
                     if( query_yn( _( "Extract water from the %s" ),

@@ -1,6 +1,7 @@
 #include "iuse_actor.h"
 #include "realtime_item_work.h"
 #include "realtime_tent.h"
+#include "realtime_deployment.h"
 
 #include <imgui/imgui.h>
 #include <algorithm>
@@ -1245,6 +1246,121 @@ void deploy_furn_actor::load( const JsonObject &obj, const std::string & )
 }
 
 
+int realtime::deployment_fall( map &here, const tripoint_bub_ms &pnt )
+{
+    tripoint_bub_ms where = pnt;
+    tripoint_bub_ms below = pnt + tripoint::below;
+    while( here.valid_move( where, below, false, true ) ) {
+        where += tripoint::below;
+        below += tripoint::below;
+    }
+
+    const int height = pnt.z() - where.z();
+    return height > 1 && here.has_flag_ter_or_furn( ter_furn_flag::TFLAG_NO_FLOOR, pnt ) ? height : 0;
+}
+
+static ret_val<tripoint_bub_ms> prepare_deploy_square( Character *p, item &it, map *here,
+        const tripoint_bub_ms &pnt )
+{
+    optional_vpart_position veh_there = here->veh_at( pnt );
+    if( veh_there.has_value() ) {
+        // TODO: check for protrusion+short furniture, wheels+tiny furniture, NOCOLLIDE flag, etc.
+        // and/or integrate furniture deployment with construction (which already seems to perform these checks sometimes?)
+        return ret_val<tripoint_bub_ms>::make_failure( pnt,
+                _( "The space under %s is too cramped to deploy a %s in." ),
+                veh_there.value().vehicle().disp_name(), it.tname() );
+    }
+
+    // For example: dirt = 2, long grass = 3
+    if( here->move_cost( pnt ) != 2 && here->move_cost( pnt ) != 3 ) {
+        return ret_val<tripoint_bub_ms>::make_failure( pnt, _( "You can't deploy a %s there." ),
+                it.tname() );
+    }
+
+    if( here->has_furn( pnt ) ) {
+        return ret_val<tripoint_bub_ms>::make_failure( pnt,
+                _( "The %s at that location is blocking the %s." ),
+                here->furnname( pnt ), it.tname() );
+    }
+
+    if( here->has_items( pnt ) ) {
+        // Check that there are no other people's belongings in the place where the furniture is placed.
+        // Avoid easy theft of NPC items (e.g. carton theft).
+        for( item &i : here->i_at( pnt ) ) {
+            if( !i.is_owned_by( *p, true ) ) {
+                return ret_val<tripoint_bub_ms>::make_failure( pnt,
+                        _( "You can't deploy the %s on other people's belongings!" ), it.tname() );
+            }
+        }
+
+        // Check that there is no liquid on the floor.
+        // If there is, it needs to be mopped dry with a mop.
+        if( here->terrain_moppable( pnt ) ) {
+            if( p->crafting_inventory().has_quality( qual_MOP ) ) {
+                here->mop_spills( pnt );
+                p->add_msg_if_player( m_info, _( "You mopped up the spill with a nearby mop when deploying a %s." ),
+                                      it.tname() );
+                p->mod_moves( -to_moves<int>( 15_seconds ) );
+            } else {
+                return ret_val<tripoint_bub_ms>::make_failure( pnt,
+                        _( "You need a mop to clean up liquids before deploying the %s." ), it.tname() );
+            }
+        }
+    }
+
+    return ret_val<tripoint_bub_ms>::make_success( pnt );
+}
+
+bool realtime::deployment_needs_heading( const item_location &source )
+{
+    const auto *use = source ? source->type->get_use( "deploy_appliance" ) : nullptr;
+    const auto *actor = use ? dynamic_cast<const deploy_appliance_actor *>( use->get_actor_ptr() ) : nullptr;
+    return actor && vpart_appliance_from_item( actor->appliance_base )->has_flag( "HALF_CIRCLE_LIGHT" );
+}
+
+bool realtime::deploy_selected( Character &who, map &here, item_location source,
+                                const std::string &method, const tripoint_bub_ms &target,
+                                int confirmed_fall, std::optional<int> heading, std::string &feedback )
+{
+    if( !source || who.is_mounted() || who.in_vehicle || who.is_dead_state() || who.in_sleep_state() ||
+        !here.inbounds( target ) || target.z() != who.posz() ||
+        square_dist( target, who.pos_bub( here ) ) != 1 || here.partial_con_at( target ) ||
+        get_creature_tracker().creature_at( target ) || deployment_fall( here, target ) != confirmed_fall ||
+        !source->is_owned_by( who, true ) || source->is_broken() ) {
+        return false;
+    }
+    const auto *use = source->type->get_use( method );
+    if( !use || !use->can_call( who, *source, source.pos_bub( here ) ).success() ||
+        !source->ammo_sufficient( &who, method ) ) {
+        return false;
+    }
+    const auto *furn = method == "deploy_furn" ?
+                       dynamic_cast<const deploy_furn_actor *>( use->get_actor_ptr() ) : nullptr;
+    const auto *device = method == "deploy_appliance" ?
+                         dynamic_cast<const deploy_appliance_actor *>( use->get_actor_ptr() ) : nullptr;
+    if( ( !furn && !device ) || heading.has_value() != ( device && deployment_needs_heading( source ) ) ||
+        ( heading && ( *heading < 0 || *heading >= 360 ) ) ) {
+        return false;
+    }
+    who.invalidate_crafting_inventory();
+    const auto suitable = prepare_deploy_square( &who, *source, &here, target );
+    if( !suitable.success() ) {
+        feedback = suitable.str();
+        return false;
+    }
+    if( furn ) {
+        here.furn_set( target, furn->furn_type, false, false, true );
+    }
+    source->spill_contents( &here, target );
+    if( device && !place_appliance( here, target, vpart_appliance_from_item( device->appliance_base ),
+                                    who, *source, heading ) ) {
+        return false;
+    }
+    source.remove_item();
+    who.mod_moves( -to_moves<int>( 2_seconds ) );
+    return true;
+}
+
 static ret_val<tripoint_bub_ms> check_deploy_square( Character *p, item &it,
         map *here, const tripoint_bub_ms &pos, const vpart_id *appliance = nullptr,
         std::optional<int> *facing = nullptr )
@@ -1282,17 +1398,10 @@ static ret_val<tripoint_bub_ms> check_deploy_square( Character *p, item &it,
                 _( "You attempt to become one with the %s.  It doesn't work." ), it.tname() );
     }
 
-    tripoint_bub_ms where = pnt;
     const auto terrain = here->ter( pnt );
     const auto furniture = here->furn( pnt );
-    tripoint_bub_ms below = pnt + tripoint::below;
-    while( here->valid_move( where, below, false, true ) ) {
-        where += tripoint::below;
-        below += tripoint::below;
-    }
-
-    const int height = pnt.z() - where.z();
-    if( height > 1 && here->has_flag_ter_or_furn( ter_furn_flag::TFLAG_NO_FLOOR, pnt ) ) {
+    const int height = realtime::deployment_fall( *here, pnt );
+    if( height ) {
         if( !query_yn(
                 _( "Deploying %s there will make it fall down %i stories.  Do you still want to deploy it?" ),
                 it.tname(), height ) ) {
@@ -1310,53 +1419,7 @@ static ret_val<tripoint_bub_ms> check_deploy_square( Character *p, item &it,
             return ret_val<tripoint_bub_ms>::make_failure( pos );
         }
     }
-    optional_vpart_position veh_there = here->veh_at( pnt );
-    if( veh_there.has_value() ) {
-        // TODO: check for protrusion+short furniture, wheels+tiny furniture, NOCOLLIDE flag, etc.
-        // and/or integrate furniture deployment with construction (which already seems to perform these checks sometimes?)
-        return ret_val<tripoint_bub_ms>::make_failure( pos,
-                _( "The space under %s is too cramped to deploy a %s in." ),
-                veh_there.value().vehicle().disp_name(), it.tname() );
-    }
-
-    // For example: dirt = 2, long grass = 3
-    if( here->move_cost( pnt ) != 2 && here->move_cost( pnt ) != 3 ) {
-        return ret_val<tripoint_bub_ms>::make_failure( pos, _( "You can't deploy a %s there." ),
-                it.tname() );
-    }
-
-    if( here->has_furn( pnt ) ) {
-        return ret_val<tripoint_bub_ms>::make_failure( pos,
-                _( "The %s at that location is blocking the %s." ),
-                here->furnname( pnt ), it.tname() );
-    }
-
-    if( here->has_items( pnt ) ) {
-        // Check that there are no other people's belongings in the place where the furniture is placed.
-        // Avoid easy theft of NPC items (e.g. carton theft).
-        for( item &i : here->i_at( pnt ) ) {
-            if( !i.is_owned_by( *p, true ) ) {
-                return ret_val<tripoint_bub_ms>::make_failure( pos,
-                        _( "You can't deploy the %s on other people's belongings!" ), it.tname() );
-            }
-        }
-
-        // Check that there is no liquid on the floor.
-        // If there is, it needs to be mopped dry with a mop.
-        if( here->terrain_moppable( pnt ) ) {
-            if( get_avatar().crafting_inventory().has_quality( qual_MOP ) ) {
-                here->mop_spills( pnt );
-                p->add_msg_if_player( m_info, _( "You mopped up the spill with a nearby mop when deploying a %s." ),
-                                      it.tname() );
-                p->mod_moves( -to_moves<int>( 15_seconds ) );
-            } else {
-                return ret_val<tripoint_bub_ms>::make_failure( pos,
-                        _( "You need a mop to clean up liquids before deploying the %s." ), it.tname() );
-            }
-        }
-    }
-
-    return ret_val<tripoint_bub_ms>::make_success( pnt );
+    return prepare_deploy_square( p, it, here, pnt );
 }
 
 std::optional<int> deploy_furn_actor::use( Character *p, item &it,

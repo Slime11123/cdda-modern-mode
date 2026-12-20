@@ -92,6 +92,7 @@
 #include "realtime_device_work.h"
 #include "realtime_regions.h"
 #include "realtime_tent.h"
+#include "realtime_deployment.h"
 #include "realtime_toolmod.h"
 #include "realtime_spell_study.h"
 #include "magic.h"
@@ -175,6 +176,57 @@ bool inventory_session::tank_offer::operator==( const tank_offer &rhs ) const
                                              b.str_values.begin() + 1, b.str_values.end() );
 }
 
+struct deployment_offer {
+    struct site {
+        tripoint_abs_ms position;
+        fp3d_inventory::pickup_site ground;
+        int fall;
+        std::string label;
+    };
+    character_id owner;
+    std::uint64_t entity = 0;
+    tripoint_abs_ms origin;
+    tripoint_abs_ms source_position;
+    itype_id source_type;
+    item_location source;
+    bool heading = false;
+    std::vector<site> sites;
+};
+
+struct repair_offer {
+    struct pair {
+        item_location tool;
+        item_location target;
+        std::uint64_t tool_id;
+        std::uint64_t target_id;
+        std::string method;
+        std::string name;
+        int damage;
+        bool repeat;
+        bool materials;
+    };
+    item_location source;
+    bool from_tool = false;
+    int page = 0;
+    bool more = false;
+    std::vector<pair> rows;
+};
+
+struct extraction_picker {
+    struct choice {
+        item_location loc;
+        std::uint64_t id;
+        tripoint_abs_ms pos;
+        int amount;
+        std::string label;
+    };
+    std::optional<choice> corpse;
+    std::vector<choice> selected;
+    std::vector<choice> rows;
+    int page = 0;
+    bool more = false;
+};
+
 struct implant_target_offer {
     struct site {
         tripoint_abs_ms position;
@@ -190,6 +242,7 @@ struct implant_target_offer {
     unsigned uid = 0;
     tripoint_abs_ms origin;
     std::chrono::steady_clock::time_point expires;
+    std::optional<extraction_picker> water;
     std::vector<site> sites;
 };
 
@@ -275,10 +328,140 @@ bool direct_power( const avatar &viewer, const bionic &bio )
     return !local.count( data.id.str() );
 }
 
-std::shared_ptr<implant_target_offer> offer_implant_sites( avatar &who, map &here, const bionic &bio,
+constexpr size_t extraction_page_size = 24;
+
+static bool valid_extraction( avatar &who, map &here, bionic &bio, const implant_target_offer &offer )
+{
+    if( !realtime::water_extractor( bio ) || !offer.water || !who.enough_power_for( bio.id ) ||
+        who.getID() != offer.owner || who.realtime_entity_id() != offer.entity ||
+        offer.uid != bio.get_uid() || who.pos_abs() != offer.origin ||
+        std::chrono::steady_clock::now() >= offer.expires || bio.powered ||
+        bio.incapacitated_time > 0_turns || realtime::guest_at( who.pos_abs() ) != &who ||
+        who.in_vehicle || who.is_mounted() || who.is_blind() || who.is_underwater() ||
+        who.activity || who.in_sleep_state() || !guest_sees_tile( who, offer.origin ) ) {
+        return false;
+    }
+    const auto &picker = *offer.water;
+    if( !picker.corpse ) {
+        return picker.selected.empty();
+    }
+    const auto &source = *picker.corpse;
+    if( !source.loc || source.loc.where() != item_location::type::map ||
+        source.loc.pos_abs() != offer.origin || source.loc->realtime_item_id != source.id ||
+        !fp3d_inventory::accessible( source.loc, who, here ) || !realtime_transfer_reachable( source.loc, who ) ||
+        realtime::extractable_water( *source.loc ) != source.amount ) {
+        return false;
+    }
+    return std::all_of( picker.selected.begin(), picker.selected.end(), [&]( const auto &dest ) {
+        return dest.loc && dest.loc.pos_abs() == dest.pos && dest.loc->realtime_item_id == dest.id &&
+               !source.loc.eventually_contains( dest.loc ) &&
+               realtime::water_capacity( who, dest.loc, *source.loc ) == dest.amount;
+    } );
+}
+
+static bool refresh_extraction( avatar &who, map &here, bionic &bio, implant_target_offer &offer )
+{
+    if( !valid_extraction( who, here, bio, offer ) ) {
+        return false;
+    }
+    auto &picker = *offer.water;
+    picker.rows.clear();
+    picker.more = false;
+    size_t skip = static_cast<size_t>( picker.page ) * extraction_page_size;
+    auto view = fp3d_inventory::capture( who, here );
+    for( auto &entry : view.entries ) {
+        auto &loc = entry.location;
+        if( !loc || !fp3d_inventory::accessible( loc, who, here ) ) {
+            continue;
+        }
+        int amount = 0;
+        if( picker.corpse ) {
+            if( !loc->is_watertight_container() || picker.corpse->loc.eventually_contains( loc ) ) {
+                continue;
+            }
+            amount = realtime::water_capacity( who, loc, *picker.corpse->loc );
+        } else if( loc.where() == item_location::type::map && loc.pos_abs() == who.pos_abs() &&
+                   loc->is_corpse() && realtime_transfer_reachable( loc, who ) ) {
+            amount = realtime::extractable_water( *loc );
+        }
+        if( amount <= 0 || !admission_server::identify_item( *loc ) || !loc->realtime_item_id ) {
+            continue;
+        }
+        if( skip ) {
+            --skip;
+            continue;
+        }
+        if( picker.rows.size() == extraction_page_size ) {
+            picker.more = true;
+            break;
+        }
+        const bool marked = std::any_of( picker.selected.begin(), picker.selected.end(),
+        [&]( const auto &dest ) {
+            return dest.id == loc->realtime_item_id;
+        } );
+        auto label = string_format( "%s%s · %d", picker.corpse ? ( marked ? "[x] " : "[ ] " ) : "",
+                                    utf8_wrapper( entry.name ).substr( 0, 98 ).str(), amount );
+        if( picker.corpse ) {
+            const auto offset = loc.pos_abs() - who.pos_abs();
+            label += loc.held_by( who ) ? fp3d_ui::text( " (carried)", "（随身）" ) :
+                     string_format( " (%+d,%+d)", offset.x(), offset.y() );
+        }
+        picker.rows.push_back( { loc, loc->realtime_item_id, loc.pos_abs(), amount, std::move( label ) } );
+    }
+    return true;
+}
+
+static bool choose_extraction( avatar &who, map &here, bionic &bio, implant_target_offer &offer,
+                               const std::string &verb, int option )
+{
+    if( !valid_extraction( who, here, bio, offer ) ) {
+        return false;
+    }
+    auto &picker = *offer.water;
+    if( verb == "bionic_fill" ) {
+        if( !picker.corpse || picker.selected.empty() ) {
+            return false;
+        }
+        std::vector<item_location> containers;
+        for( const auto &dest : picker.selected ) {
+            containers.push_back( dest.loc );
+        }
+        return realtime::activate_water_extractor( who, here, bio, picker.corpse->loc, containers );
+    }
+    if( verb == "bionic_water_page" ) {
+        if( ( option == 1 && picker.more ) || ( option == -1 && picker.page > 0 ) ) {
+            picker.page += option;
+        } else {
+            return false;
+        }
+    } else if( option >= 0 && static_cast<size_t>( option ) < picker.rows.size() ) {
+        const auto &picked = picker.rows[option];
+        if( !picker.corpse ) {
+            picker.corpse = picked;
+            picker.page = 0;
+        } else {
+            auto it = std::find_if( picker.selected.begin(), picker.selected.end(), [&]( const auto &dest ) {
+                return dest.id == picked.id;
+            } );
+            if( it == picker.selected.end() ) {
+                picker.selected.push_back( picked );
+            } else {
+                picker.selected.erase( it );
+            }
+        }
+    } else {
+        return false;
+    }
+    ++offer.revision;
+    offer.expires = std::chrono::steady_clock::now() + std::chrono::seconds( 60 );
+    return refresh_extraction( who, here, bio, offer );
+}
+
+std::shared_ptr<implant_target_offer> offer_implant_sites( avatar &who, map &here, bionic &bio,
         std::uint64_t revision )
 {
-    if( !realtime::targeted_implant( bio ) || !who.getID().is_valid() || !who.realtime_entity_id() ||
+    if( ( !realtime::targeted_implant( bio ) && !realtime::water_extractor( bio ) ) ||
+         !who.getID().is_valid() || !who.realtime_entity_id() ||
         realtime::guest_at( who.pos_abs() ) != &who || !who.enough_power_for( bio.id ) ||
         bio.incapacitated_time > 0_turns ) {
         return {};
@@ -290,6 +473,11 @@ std::shared_ptr<implant_target_offer> offer_implant_sites( avatar &who, map &her
     offer->uid = bio.get_uid();
     offer->origin = who.pos_abs();
     offer->expires = std::chrono::steady_clock::now() + std::chrono::seconds( 15 );
+    if( realtime::water_extractor( bio ) ) {
+        offer->water.emplace();
+        offer->expires = std::chrono::steady_clock::now() + std::chrono::seconds( 60 );
+        return refresh_extraction( who, here, bio, *offer ) ? offer : nullptr;
+    }
     for( const auto &tile : here.points_in_radius( who.pos_bub( here ), 1 ) ) {
         const auto pos = here.get_abs( tile );
         if( !realtime::implant_targetable( who, here, bio, pos ) || !guest_sees_tile( who, pos ) ||
@@ -1205,6 +1393,69 @@ static int corpse_actions( avatar &viewer, const item_location &loc )
            ( realtime::butchery_options( viewer, *loc ) * detail::butcher );
 }
 
+static std::shared_ptr<deployment_offer> offer_deployment( avatar &who, map &here,
+        const item_location &source, const std::string &method )
+{
+    if( !get_creature_tracker().continuous_projection() || who.in_vehicle || who.is_mounted() ||
+        realtime::guest_at( who.pos_abs() ) != &who || !source || !source->is_owned_by( who, true ) ||
+        !realtime_transfer_reachable( source, who ) ) {
+        return {};
+    }
+    fp3d_inventory::operation action;
+    action.kind = fp3d_inventory::operation_kind::use;
+    action.items.emplace_back( source, 1 );
+    action.use_method = method;
+    if( !fp3d_inventory::is_deployment( action ) ) {
+        return {};
+    }
+    auto offer = std::make_shared<deployment_offer>();
+    offer->owner = who.getID();
+    offer->entity = who.realtime_entity_id();
+    offer->origin = who.pos_abs();
+    offer->source = source;
+    offer->source_position = source.pos_abs();
+    offer->source_type = source->typeId();
+    offer->heading = method == "deploy_appliance" && realtime::deployment_needs_heading( source );
+    for( const auto &tile : here.points_in_radius( who.pos_bub( here ), 1 ) ) {
+        const auto pos = here.get_abs( tile );
+        // Like the host, deploy nearby floor items in place. Carried items
+        // and those underfoot use the adjacent-tile picker.
+        if( !here.inbounds( tile ) || pos == who.pos_abs() || pos.z() != who.posz() ||
+            ( source.pos_abs() != who.pos_abs() && source.pos_abs() != pos ) ||
+            !guest_sees_tile( who, pos ) ) {
+            continue;
+        }
+        const auto label = string_format( "%s (%+d, %+d)", direction_name( direction_from( ( pos - offer->origin ).xy().raw() ) ),
+                                          pos.x() - offer->origin.x(), pos.y() - offer->origin.y() );
+        offer->sites.push_back( { pos, fp3d_inventory::pickup_site( here, tile, false ),
+                                  realtime::deployment_fall( here, tile ), label } );
+    }
+    return offer->sites.empty() ? nullptr : offer;
+}
+
+static bool deploy_item( avatar &who, map &here, const item_location &loc,
+                         const deployment_offer &offer, const std::string &method, int slot,
+                         int fall, int heading, std::string &feedback )
+{
+    if( !get_creature_tracker().continuous_projection() || slot < 0 ||
+        static_cast<size_t>( slot ) >= offer.sites.size() || offer.owner != who.getID() ||
+        offer.entity != who.realtime_entity_id() || offer.origin != who.pos_abs() ||
+        realtime::guest_at( who.pos_abs() ) != &who || loc != offer.source ||
+        loc.pos_abs() != offer.source_position || loc->typeId() != offer.source_type ||
+        !realtime_transfer_reachable( loc, who ) ||
+        ( offer.heading ? heading < 0 || heading >= 360 : heading != -1 ) ) {
+        return false;
+    }
+    const auto &site = offer.sites[slot];
+    if( fall != site.fall || !here.inbounds( site.position ) || !guest_sees_tile( who, site.position ) ||
+        !site.ground.matches( here ) || realtime::guest_at( site.position ) ||
+        here.veh_at( here.get_bub( site.position ) ) ) {
+        return false;
+    }
+    return realtime::deploy_selected( who, here, loc, method, here.get_bub( site.position ), fall,
+                                      offer.heading ? std::optional<int>( heading ) : std::nullopt, feedback );
+}
+
 static bool tent_kit( const avatar &viewer, const item_location &loc )
 {
     return loc && loc->type->can_use( "deploy_tent" ) && !loc->is_broken() &&
@@ -1352,7 +1603,7 @@ static int wash_choices( avatar &who, const washing_requirements &req )
 
 // The client chooses two rows, never an action id, cost or skill.
 static const repair_item_actor *repair_method( avatar &viewer, const item_location &kit,
-        const item_location &target, bool materials )
+        const item_location &target, bool materials, const std::string *action = nullptr )
 {
     if( !kit || !target || &*kit == &*target || !target.held_by( viewer ) ||
         ( !kit.held_by( viewer ) && ( !target->is_armor() || viewer.in_vehicle ||
@@ -1363,6 +1614,10 @@ static const repair_item_actor *repair_method( avatar &viewer, const item_locati
         return nullptr;
     }
     for( const auto &entry : kit->type->use_methods ) {
+        if( action && ( entry.first != *action || !entry.second.can_call( viewer, *kit, kit.pos_bub( get_map() ) ).success() ||
+                       !kit->ammo_sufficient( &viewer, entry.first ) ) ) {
+            continue;
+        }
         const auto *method = dynamic_cast<const repair_item_actor *>( entry.second.get_actor_ptr() );
         if( method && method->can_use_tool( viewer, *kit, false ) &&
             method->can_repair_target( viewer, *target, false, materials ) ) {
@@ -1377,6 +1632,71 @@ static bool repeat_mending( const avatar &viewer, const item_location &target,
 {
     return target && target->is_armor() && target->damage() > target->degradation() &&
            method.repair_chance( viewer, *target, repair_item_actor::RT_REPAIR ).first > 0;
+}
+
+static bool begin_repair( avatar &viewer, const repair_item_actor &method, const item_location &kit,
+                          const item_location &loc, bool repeat )
+{
+    realtime::start_single_repair( viewer, method, kit, loc );
+    if( viewer.activity.id() == activity_id( "ACT_REPAIR_ITEM" ) ) {
+        if( repeat ) {
+            viewer.activity.str_values.resize( 2 );
+            viewer.activity.str_values.emplace_back( "repeat_mending" );
+        }
+        if( kit.where() == item_location::type::map ) {
+            viewer.activity.coords = { kit.pos_abs() };
+        }
+    }
+    return viewer.activity.id() == activity_id( "ACT_REPAIR_ITEM" );
+}
+
+constexpr size_t repair_page_length = 32;
+
+static std::shared_ptr<repair_offer> offer_repairs( avatar &viewer, map &here,
+        const fp3d_inventory::model &view, const item_location &source, bool from_tool, int page )
+{
+    const scoped_rng_restore preserve;
+    auto result = std::make_shared<repair_offer>();
+    result->source = source;
+    result->from_tool = from_tool;
+    result->page = page;
+    size_t skip = static_cast<size_t>( page ) * repair_page_length;
+    for( const auto &entry : view.entries ) {
+        auto tool = from_tool ? source : entry.location;
+        auto target = from_tool ? entry.location : source;
+        if( !tool || !target || target->damage() <= 0 || !target.held_by( viewer ) ||
+            tool->type->use_methods.empty() || !reachable_aboard( viewer, here, tool ) ||
+            !fp3d_inventory::accessible( tool, viewer, here ) ) {
+            continue;
+        }
+        for( const auto &[action, use] : tool->type->use_methods ) {
+            const auto *method = dynamic_cast<const repair_item_actor *>( use.get_actor_ptr() );
+            if( !method || !repair_method( viewer, tool, target, false, &action ) ||
+                !admission_server::identify_item( *tool ) || !tool->realtime_item_id ||
+                !admission_server::identify_item( *target ) || !target->realtime_item_id ) {
+                continue;
+            }
+            if( skip ) {
+                --skip;
+                continue;
+            }
+            if( result->rows.size() == repair_page_length ) {
+                result->more = true;
+                return result;
+            }
+            auto name = entry.name + " · " + remove_color_tags( use.get_name() );
+            if( !from_tool && entry.nearby ) {
+                name += fp3d_ui::text( " (nearby)", "（附近）" );
+            }
+            if( name.size() > 512 ) {
+                name = utf8_wrapper( name ).substr( 0, 127 ).str() + "…";
+            }
+            result->rows.push_back( { tool, target, tool->realtime_item_id, target->realtime_item_id,
+                                       action, name, target->damage(), repeat_mending( viewer, target, *method ),
+                                       method->can_repair_target( viewer, *target, false, true ) } );
+        }
+    }
+    return result;
 }
 
 static const flag_id hidden_layer( "HIDDEN" );
@@ -1949,7 +2269,7 @@ static bool valid_bench( avatar &viewer, map &here, const inventory_session &ses
 
 bool apply( avatar &viewer, map &here, const JsonObject &obj, inventory_session &session,
             std::string &feedback, std::string &description, std::uint64_t &use_item,
-            std::optional<fp3d_inventory::pickup_source_key> &placement_focus )
+            std::optional<fp3d_inventory::pickup_source_key> &placement_focus, int &turn )
 {
     const int index = obj.get_int( "index", -1 );
     const int quantity = obj.get_int( "quantity", 0 );
@@ -1988,20 +2308,30 @@ bool apply( avatar &viewer, map &here, const JsonObject &obj, inventory_session 
         return pickup_setting( viewer, session, obj, slot );
     }
     if( verb == "inventory_page" ) {
+        if( session.panel_actor != viewer.getID().get_value() ||
+            !( ( slot == 1 && session.next_offset ) || ( slot == -1 && !session.item_offsets.empty() ) ) ) {
+            return false;
+        }
+        std::map<std::uint64_t, item_location> keep;
+        for( int row : batch ) {
+            if( row < 0 || static_cast<size_t>( row ) >= session.items.size() ) {
+                return false;
+            }
+            const auto &source = session.items[row];
+            if( !source || !source->realtime_item_id ||
+                !keep.emplace( source->realtime_item_id, source ).second ) {
+                return false;
+            }
+        }
+        session.page_selection = std::move( keep );
+        // Commit the turn only after recapturing the destination and its enclosing pockets.
+        turn = slot;
         session.action_source = item_location();
         session.study_page = 0;
         session.pour_page = 0;
         session.document_reader = item_location();
         session.document_page = 0;
-        if( slot == 1 && session.next_offset ) {
-            session.item_offsets.push_back( session.next_offset );
-            return true;
-        }
-        if( slot == -1 && !session.item_offsets.empty() ) {
-            session.item_offsets.pop_back();
-            return true;
-        }
-        return false;
+        return true;
     }
     if( verb != "inspect" && ( viewer.activity || viewer.is_mounted() || viewer.controlling_vehicle ) ) {
         return false;
@@ -2149,13 +2479,70 @@ bool apply( avatar &viewer, map &here, const JsonObject &obj, inventory_session 
     if( !loc->is_owned_by( viewer, true ) ) {
         return false;
     }
+    if( verb == "repair_tools" || verb == "repair_page" || verb == "repair_once" || verb == "repair_repeat" ) {
+        if( !get_creature_tracker().continuous_projection() || session.panel_actor != viewer.getID().get_value() ||
+            !loc->realtime_item_id || obj.get_member( "item" ).get_uint64() != loc->realtime_item_id ||
+            viewer.pos_abs() != session.menu_origin ) {
+            return false;
+        }
+        if( verb == "repair_tools" ) {
+            if( !loc.held_by( viewer ) || loc->damage() <= 0 || loc->is_craft() ) {
+                return false;
+            }
+            session.repairs = offer_repairs( viewer, here, current, loc, false, 0 );
+            use_item = loc->realtime_item_id;
+            return true;
+        }
+        auto old = std::move( session.repairs );
+        if( !old || old->source != loc || obj.get_int( "page" ) != old->page ) {
+            return false;
+        }
+        if( verb == "repair_page" ) {
+            if( !( ( slot == 1 && old->more ) || ( slot == -1 && old->page > 0 ) ) ) {
+                return false;
+            }
+            session.repairs = offer_repairs( viewer, here, current, loc, old->from_tool, old->page + slot );
+            use_item = loc->realtime_item_id;
+            return true;
+        }
+        if( slot < 0 || static_cast<size_t>( slot ) >= old->rows.size() ) {
+            return false;
+        }
+        const auto &row = old->rows[slot];
+        const bool repeat = verb == "repair_repeat";
+        if( !row.tool || !row.target || row.tool->realtime_item_id != row.tool_id ||
+            row.target->realtime_item_id != row.target_id || row.target->damage() != row.damage ||
+            row.tool_id != obj.get_member( "kit" ).get_uint64() ||
+            row.target_id != obj.get_member( "garment" ).get_uint64() ||
+            !row.materials || ( repeat && !row.repeat ) ||
+            !fp3d_inventory::accessible( row.tool, viewer, here ) ||
+            !fp3d_inventory::accessible( row.target, viewer, here ) ||
+            !reachable_aboard( viewer, here, row.tool ) ) {
+            return false;
+        }
+        const auto *method = repair_method( viewer, row.tool, row.target, true, &row.method );
+        return method && ( !repeat || repeat_mending( viewer, row.target, *method ) ) &&
+               begin_repair( viewer, *method, row.tool, row.target, repeat );
+    }
+    if( verb == "deploy_furn" || verb == "deploy_appliance" ) {
+        const auto found = session.deployments.find( verb );
+        return found != session.deployments.end() && session.panel_actor == viewer.getID().get_value() &&
+               loc->realtime_item_id && obj.get_member( "item" ).get_uint64() == loc->realtime_item_id &&
+               obj.get_string( "from" ) == loc->typeId().str() &&
+               deploy_item( viewer, here, loc, *found->second, verb, slot, obj.get_int( "fall" ),
+                            obj.get_int( "heading" ), feedback );
+    }
     if( verb == "use_options" || verb == "mechanical_switch" || verb == "activate_relic" ) {
         if( !loc->realtime_item_id || obj.get_member( "item" ).get_uint64() != loc->realtime_item_id ||
             obj.get_string( "from" ) != loc->typeId().str() ) {
             return false;
         }
         if( verb == "use_options" ) {
+            session.repairs.reset();
             use_item = loc->realtime_item_id;
+            session.action_source = loc;
+            session.study_page = 0;
+            session.pour_page = 0;
             return true;
         }
         if( verb == "activate_relic" ) {
@@ -2550,17 +2937,7 @@ bool apply( avatar &viewer, map &here, const JsonObject &obj, inventory_session 
                                      kit->realtime_item_id != obj.get_member( "kit" ).get_uint64() ) ) ) {
             return false;
         }
-        realtime::start_single_repair( viewer, *method, kit, loc );
-        if( viewer.activity.id() == activity_id( "ACT_REPAIR_ITEM" ) ) {
-            if( repeat ) {
-                viewer.activity.str_values.resize( 2 );
-                viewer.activity.str_values.emplace_back( "repeat_mending" );
-            }
-            if( kit.where() == item_location::type::map ) {
-                viewer.activity.coords = { kit.pos_abs() };
-            }
-        }
-        return viewer.activity.id() == activity_id( "ACT_REPAIR_ITEM" );
+        return begin_repair( viewer, *method, kit, loc, repeat );
     }
     for( const auto &cmd : zone_commands ) {
         if( verb != cmd.verb ) {
@@ -3169,7 +3546,7 @@ inventory_snapshot::implant inventory_snapshot::implant::capture( avatar &viewer
     return { bio.id, bio.get_uid(), bio.powered, enough,
              bio.is_safe_fuel_on() ? static_cast<int>( std::round( bio.get_safe_fuel_thresh() * 100 ) ) : -1,
              direct_power( viewer, bio ), bio.can_install_weapon(), bio.has_weapon(), bionic_needs_free_hand( viewer, bio ),
-             {}, realtime::targeted_implant( bio ), cost };
+             {}, realtime::targeted_implant( bio ) || realtime::water_extractor( bio ), cost };
 }
 
 void character_profile::write( JsonOut &out ) const
@@ -4570,7 +4947,8 @@ static void write_rows( JsonOut &out, std::ostringstream &buffer, avatar &viewer
                         inventory_session::cell_offers &cells, inventory_session::game_offers &invitations,
                         const std::optional<tripoint_abs_ms> &focus,
                         std::optional<inventory_session::keg_offer> &keg,
-                        std::map<fp3d_inventory::pickup_source_key, fp3d_inventory::pickup_site> &sites )
+                        std::map<fp3d_inventory::pickup_source_key, fp3d_inventory::pickup_site> &sites,
+                        int turn = 0 )
 {
     std::vector<fp3d_inventory::placement_tile> placements;
     out.member( "placements" );
@@ -4599,40 +4977,91 @@ static void write_rows( JsonOut &out, std::ostringstream &buffer, avatar &viewer
     std::vector<int> lights;
     std::vector<std::pair<int, int>> disassembly_steps;
     std::vector<int> busy_corpses;
-    // capture() orders children immediately after their owner. Repeat only the
-    // enclosing chain on a page break so a split pocket remains reachable.
+    // Keep selected stacks on screen with their pocket chains. Use the current
+    // observer's capture, never a copied row or an index from a previous page.
     auto &offsets = session.item_offsets;
     while( !offsets.empty() && offsets.back() >= view.entries.size() ) {
         offsets.pop_back();
     }
-    const size_t begin = offsets.empty() ? 0 : offsets.back();
-    std::set<const item *> parents;
-    if( begin ) {
-        auto owner = view.entries[begin].location;
-        while( owner && owner.has_parent() ) {
-            owner = owner.parent_item();
-            if( owner ) {
-                parents.insert( owner.get_item() );
+    std::set<const item *> required;
+    const auto include_chain = [&]( item_location loc ) {
+        std::vector<const item *> added;
+        while( loc && required.insert( loc.get_item() ).second ) {
+            added.push_back( loc.get_item() );
+            if( required.size() > 2048 ) {
+                for( const auto *it : added ) {
+                    required.erase( it );
+                }
+                return false;
+            }
+            if( !loc.has_parent() ) {
+                break;
+            }
+            loc = loc.parent_item();
+        }
+        return true;
+    };
+    bool selection_full = false;
+    std::set<const item *> selected;
+    if( !session.page_selection.empty() ) {
+        for( const auto &entry : view.entries ) {
+            const auto &loc = entry.location;
+            if( !loc ) {
+                continue;
+            }
+            const auto kept = session.page_selection.find( loc->realtime_item_id );
+            if( kept != session.page_selection.end() && kept->second == loc &&
+                ( !entry.nearby || fp3d_inventory::inspectable( loc, viewer, here ) ) ) {
+                if( include_chain( loc ) ) {
+                    selected.insert( loc.get_item() );
+                } else {
+                    selection_full = true;
+                }
             }
         }
     }
+    if( turn && !selection_full && ( turn > 0 || !offsets.empty() ) ) {
+        const size_t target = turn > 0 ? session.next_offset :
+                              offsets.size() > 1 ? offsets[offsets.size() - 2] : 0;
+        if( target < view.entries.size() ) {
+            if( required.size() >= 2048 || !include_chain( view.entries[target].location ) ) {
+                selection_full = true;
+            } else if( turn > 0 ) {
+                offsets.push_back( target );
+            } else {
+                offsets.pop_back();
+            }
+        }
+    }
+    const size_t begin = offsets.empty() ? 0 : offsets.back();
+    if( begin && !include_chain( view.entries[begin].location ) ) {
+        selection_full = true;
+    }
+    std::vector<size_t> selected_rows;
     const auto row_start = buffer.tellp();
     session.next_offset = 0;
     for( size_t row = 0; row < view.entries.size(); ++row ) {
         const auto &entry = view.entries[row];
         auto loc = entry.location;
-        if( row < begin && ( !loc || !parents.count( loc.get_item() ) ) ) {
+        const bool keep = loc && required.erase( loc.get_item() );
+        if( !keep && ( row < begin || session.next_offset ) ) {
             continue;
         }
         if( !loc || ( entry.nearby && !fp3d_inventory::inspectable( loc, viewer, here ) ) ) {
             continue;
         }
-        if( row > begin && ( items.size() >= 2048 || buffer.tellp() - row_start > 1000000 ) ) {
+        if( !keep && ( items.size() + required.size() >= 2048 || buffer.tellp() - row_start > 1000000 ) ) {
             session.next_offset = row;
-            break;
+            if( required.empty() ) {
+                break;
+            }
+            continue;
         }
         if( !admission_server::identify_item( *loc ) ) {
             continue;
+        }
+        if( selected.count( loc.get_item() ) ) {
+            selected_rows.push_back( items.size() );
         }
         if( entry.corpse_busy ) {
             busy_corpses.push_back( static_cast<int>( items.size() ) );
@@ -4730,6 +5159,12 @@ static void write_rows( JsonOut &out, std::ostringstream &buffer, avatar &viewer
     }
     out.end_array();
     out.member( "stamina", fp3d_hud::stamina_text( viewer ) );
+    if( !selected_rows.empty() ) {
+        out.member( "page_selection", selected_rows );
+    }
+    if( selection_full ) {
+        out.member( "selection_full", true );
+    }
     out.member( "item_page", offsets.size() );
     out.member( "more_items", session.next_offset != 0 );
     write_item_choices( out, viewer, here, items, containers );
@@ -5428,6 +5863,11 @@ static void write_rows( JsonOut &out, std::ostringstream &buffer, avatar &viewer
         out.end_array();
     }
     if( !kits.empty() ) {
+        // Give the tool whose Use menu is open priority over another copy.
+        const auto requested = std::find( kits.begin(), kits.end(), static_cast<int>( first ) );
+        if( requested != kits.end() ) {
+            std::rotate( kits.begin(), requested, requested + 1 );
+        }
         out.member( "repairs" );
         out.start_array();
         for( size_t i = 0; i < items.size(); ++i ) {
@@ -6416,10 +6856,66 @@ std::string inventory_session::animal_work( avatar &viewer, map &here, const Jso
     return response.str();
 }
 
-// Health refreshes update readiness without rebinding an open weapon or target picker.
-static void write_abilities( JsonOut &out, avatar &viewer, const character_profile &profile,
-                             std::map<unsigned, std::vector<item_location>> *weapons )
+// A single open socket owns the current page. Rebuild it on health refreshes
+// and bind each request to the exact displayed item, even if a row moves.
+constexpr size_t weapons_per_page = 32;
+
+static void write_weapon_page( JsonOut &out, avatar &viewer,
+                               std::optional<inventory_session::weapon_page> &picker )
 {
+    out.member( "weapon_pages", true );
+    if( !picker ) {
+        return;
+    }
+    const auto installed = viewer.find_bionic_by_uid( picker->uid );
+    if( !installed || ( *installed )->powered || ( *installed )->has_weapon() ||
+        !( *installed )->can_install_weapon() || picker->entity != viewer.realtime_entity_id() ) {
+        picker.reset();
+        return;
+    }
+    auto &page = *picker;
+    page.rows.clear();
+    page.more = false;
+    size_t skip = static_cast<size_t>( page.page ) * weapons_per_page;
+    for( auto loc : viewer.all_items_loc() ) {
+        if( !can_slot_weapon( viewer, **installed, loc ) ) {
+            continue;
+        }
+        if( !admission_server::identify_item( *loc ) || !loc->realtime_item_id ) {
+            continue;
+        }
+        if( skip > 0 ) {
+            --skip;
+            continue;
+        }
+        if( page.rows.size() == weapons_per_page ) {
+            page.more = true;
+            break;
+        }
+        page.rows.emplace_back( loc->realtime_item_id, loc );
+    }
+    out.member( "weapon_page" );
+    out.start_object();
+    out.member( "uid", page.uid );
+    out.member( "page", page.page );
+    out.member( "more", page.more );
+    out.member( "rows" );
+    out.start_array();
+    for( const auto &entry : page.rows ) {
+        const std::string name = entry.second->tname();
+        out.start_array();
+        out.write( entry.first );
+        out.write( name.size() <= 512 ? name : utf8_wrapper( name ).substr( 0, 127 ).str() + "…" );
+        out.end_array();
+    }
+    out.end_array();
+    out.end_object();
+}
+
+static void write_abilities( JsonOut &out, avatar &viewer, const character_profile &profile,
+                             std::optional<inventory_session::weapon_page> &picker )
+{
+    write_weapon_page( out, viewer, picker );
     out.member( "functioning" );
     out.start_array();
     for( const auto &id : viewer.get_functioning_mutations( false, true ) ) {
@@ -6453,19 +6949,6 @@ static void write_abilities( JsonOut &out, avatar &viewer, const character_profi
         out.write( row.has_weapon );
         out.write( row.needs_free_hand );
         out.start_array();
-        if( weapons && row.socket && !row.powered && !row.has_weapon ) {
-            const bionic &bio = viewer.bionic_at_index( i );
-            auto &offers = ( *weapons )[row.uid];
-            for( const auto &loc : viewer.all_items_loc() ) {
-                if( can_slot_weapon( viewer, bio, loc ) && offers.size() < 128 ) {
-                    const std::string label = loc->tname();
-                    if( label.size() <= 512 ) {
-                        offers.push_back( loc );
-                        out.write( label );
-                    }
-                }
-            }
-        }
         out.end_array();
         out.write( row.targeted );
         if( row.spell_cost_kj > 0 ) {
@@ -7687,7 +8170,8 @@ std::string inventory_session::handle( avatar &viewer, map &here, const std::str
         return "journal:" + buffer.str();
     }
     if( payload.compare( 0, 7, "health:" ) == 0 ) {
-        if( !revision || now < next_health || payload.size() > 27 || viewer.is_dead_state() ) {
+        if( !revision || panel_actor != viewer.getID().get_value() || now < next_health ||
+            payload.size() > 27 || viewer.is_dead_state() ) {
             return {};
         }
         next_health = now + std::chrono::milliseconds( 225 );
@@ -7702,7 +8186,10 @@ std::string inventory_session::handle( avatar &viewer, map &here, const std::str
         out.start_object();
         out.member( "revision", revision );
         profile.write( out );
-        write_abilities( out, viewer, profile, nullptr );
+        write_abilities( out, viewer, profile, bionic_weapons );
+        out.member( "slots", fp3d_inventory::slot_names( viewer ) );
+        out.member( "portrait", tilecontext ? tilecontext->peer_layers( viewer ) :
+                    std::vector<std::string>{ viewer.male ? "player_male" : "player_female" } );
         out.member( "morale_level", viewer.get_morale_level() );
         out.member( "morale_rows", viewer.morale->contributions() );
         if( last_health != buffer.str() ) {
@@ -7865,7 +8352,9 @@ std::string inventory_session::handle( avatar &viewer, map &here, const std::str
         }
         return {};
     }
-    if( now < next_request || payload.size() > 12288 || viewer.is_dead_state() ) {
+    // A full selection includes up to 2048 row numbers and matching
+    // [persistent id, count] pairs. Keep the smaller limit on other verbs.
+    if( now < next_request || payload.size() > 96 * 1024 || viewer.is_dead_state() ) {
         return {};
     }
     next_request = now + std::chrono::milliseconds( 120 );
@@ -7893,11 +8382,14 @@ std::string inventory_session::handle( avatar &viewer, map &here, const std::str
         return result.str();
     }
     const bool idle_before = !viewer.activity;
+    bool page_turn = false;
+    int turn = 0;
     std::optional<zone_editor> preview_zone;
     std::string feedback;
     std::string description;
     std::uint64_t use_item = 0;
     std::optional<fp3d_inventory::pickup_source_key> placement_focus;
+    std::optional<weapon_page> next_weapons;
     std::shared_ptr<implant_target_offer> new_implant_targets;
     int selected_person = -1;
     const bool quick_pickup = payload.compare( 0, 13, "quick_pickup:" ) == 0;
@@ -7965,6 +8457,13 @@ std::string inventory_session::handle( avatar &viewer, map &here, const std::str
             // reading the remaining verb-specific fields.
             obj.allow_omitted_members();
             const auto verb = obj.get_string( "verb" );
+            if( payload.size() > 12288 &&
+                ( ( verb != "wash" && verb != "batch_heat" && verb != "place" && verb != "insert" ) ||
+                  !obj.has_array( "indices" ) || !obj.has_array( "stacks" ) ||
+                  obj.get_array( "indices" ).size() > 2048 || obj.get_array( "stacks" ).size() > 2048 ) ) {
+                return {};
+            }
+            page_turn = verb == "inventory_page";
             if( verb == "animal_jobs" || verb == "animal_job" ) {
                 return animal_work( viewer, here, obj, verb == "animal_job" );
             }
@@ -8023,7 +8522,33 @@ std::string inventory_session::handle( avatar &viewer, map &here, const std::str
                 } else {
                     feedback = fp3d_ui::text( "Realtime crafting unavailable.", "实时制作不可用。" );
                 }
-            } else if( verb == "bionic_targets" || verb == "bionic_target" ) {
+            } else if( verb == "bionic_weapons" ) {
+                const auto key = obj.get_member( "uid" ).get_uint64();
+                const int page = obj.get_int( "value" );
+                bool ok = false;
+                if( revision && panel_actor == viewer.getID().get_value() &&
+                    obj.get_member( "revision" ).get_uint64() == revision && !viewer.activity &&
+                    !viewer.in_sleep_state() && key <= std::numeric_limits<unsigned>::max() ) {
+                    const unsigned uid = static_cast<unsigned>( key );
+                    const auto installed = viewer.find_bionic_by_uid( uid );
+                    const bool current = bionic_weapons && bionic_weapons->uid == uid &&
+                                         bionic_weapons->entity == viewer.realtime_entity_id();
+                    if( installed && ( *installed )->id.str() == obj.get_string( "id" ) &&
+                        !( *installed )->powered && !( *installed )->has_weapon() &&
+                        ( *installed )->can_install_weapon() ) {
+                        ok = page == 0 || ( current && ( page == -1 ||
+                             page == bionic_weapons->page - 1 ||
+                             ( bionic_weapons->more && page == bionic_weapons->page + 1 ) ) );
+                        if( ok && page >= 0 ) {
+                            next_weapons = weapon_page{ uid, viewer.realtime_entity_id(), page, false, {} };
+                        }
+                    }
+                }
+                if( !ok ) {
+                    feedback = fp3d_ui::text( "Weapon list unavailable.", "武器列表已失效。" );
+                }
+            } else if( verb == "bionic_targets" || verb == "bionic_target" ||
+                       verb == "bionic_water_page" || verb == "bionic_fill" ) {
                 const auto key = obj.get_member( "uid" ).get_uint64();
                 const int option = obj.get_int( "value" );
                 bool ok = false;
@@ -8037,7 +8562,16 @@ std::string inventory_session::handle( avatar &viewer, map &here, const std::str
                         } else if( bionic_targets && bionic_targets->revision == revision &&
                                    bionic_targets->uid == key ) {
                             auto used = std::move( bionic_targets );
-                            ok = option == -1 || commit_implant_site( viewer, here, **bio, *used, option );
+                            if( verb == "bionic_target" && option == -1 ) {
+                                ok = true;
+                            } else if( used->water ) {
+                                ok = choose_extraction( viewer, here, **bio, *used, verb, option );
+                                if( ok && verb != "bionic_fill" ) {
+                                    new_implant_targets = std::move( used );
+                                }
+                            } else if( verb == "bionic_target" ) {
+                                ok = commit_implant_site( viewer, here, **bio, *used, option );
+                            }
                         }
                     }
                 }
@@ -8050,7 +8584,8 @@ std::string inventory_session::handle( avatar &viewer, map &here, const std::str
                 const int value = obj.get_int( "value" );
                 bool ok = false;
                 bool close = false;
-                if( revision && obj.get_member( "revision" ).get_uint64() == revision && !viewer.activity &&
+                if( revision && panel_actor == viewer.getID().get_value() &&
+                    obj.get_member( "revision" ).get_uint64() == revision && !viewer.activity &&
                     !viewer.in_sleep_state() ) {
                     if( verb == "mutation" ) {
                         const trait_id id( id_text );
@@ -8067,16 +8602,17 @@ std::string inventory_session::handle( avatar &viewer, map &here, const std::str
                                 if( !bio.powered && bio.can_install_weapon() ) {
                                     if( value == -1 && bio.has_weapon() ) {
                                         ok = execute( viewer, bionic_request{ uid, bionic_control::weapon }, close );
-                                    } else {
-                                        const auto offer = bionic_weapons.find( uid );
-                                        if( value >= 0 && offer != bionic_weapons.end() &&
-                                            static_cast<size_t>( value ) < offer->second.size() ) {
-                                            item_location loc = offer->second[value];
-                                            if( can_slot_weapon( viewer, bio, loc ) && bio.install_weapon( *loc ) ) {
-                                                loc.remove_item();
-                                                viewer.invalidate_crafting_inventory();
-                                                ok = true;
-                                            }
+                                    } else if( value >= 0 && bionic_weapons && bionic_weapons->uid == uid &&
+                                               bionic_weapons->entity == viewer.realtime_entity_id() &&
+                                               static_cast<size_t>( value ) < bionic_weapons->rows.size() &&
+                                               obj.get_int( "page", -1 ) == bionic_weapons->page ) {
+                                        auto &[id, loc] = bionic_weapons->rows[value];
+                                        if( obj.has_member( "weapon" ) && obj.get_member( "weapon" ).get_uint64() == id &&
+                                            can_slot_weapon( viewer, bio, loc ) && loc->realtime_item_id == id &&
+                                            bio.install_weapon( *loc ) ) {
+                                            loc.remove_item();
+                                            viewer.invalidate_crafting_inventory();
+                                            ok = true;
                                         }
                                     }
                                 }
@@ -8212,13 +8748,16 @@ std::string inventory_session::handle( avatar &viewer, map &here, const std::str
                     } ) || !fp3d_journal::track( viewer, id ) ) {
                     feedback = fp3d_ui::text( "Mission no longer available.", "任务已不可用。" );
                 }
-            } else if( !apply( viewer, here, obj, *this, feedback, description, use_item, placement_focus ) &&
+            } else if( !apply( viewer, here, obj, *this, feedback, description, use_item, placement_focus, turn ) &&
                        feedback.empty() ) {
                 feedback = fp3d_ui::text( "Item unavailable.", "物品当前不可用。" );
             }
         } catch( const std::exception & ) {
             return {};
         }
+    }
+    if( !page_turn || panel_actor != viewer.getID().get_value() ) {
+        page_selection.clear();
     }
     // A nested item removal can invalidate the local avatar's cache only.
     viewer.invalidate_weight_carried_cache();
@@ -8270,21 +8809,36 @@ std::string inventory_session::handle( avatar &viewer, map &here, const std::str
     out.member( "morale_rows", viewer.morale->contributions() );
     out.member( "portrait", tilecontext ? tilecontext->peer_layers( viewer ) :
                 std::vector<std::string>{ viewer.male ? "player_male" : "player_female" } );
-    bionic_weapons.clear();
+    bionic_weapons = std::move( next_weapons );
     bionic_targets = std::move( new_implant_targets );
     if( bionic_targets ) {
         out.member( "bionic_sites" );
         out.start_object();
         out.member( "uid", bionic_targets->uid );
+        if( bionic_targets->water ) {
+            const auto &picker = *bionic_targets->water;
+            out.member( "page", picker.page );
+            out.member( "more", picker.more );
+            out.member( "selected", picker.selected.size() );
+            out.member( "available", picker.corpse ? picker.corpse->amount : 0 );
+            if( picker.corpse ) {
+                out.member( "source", picker.corpse->label );
+            }
+        }
         out.member( "rows" );
         out.start_array();
+        if( bionic_targets->water ) {
+            for( const auto &entry : bionic_targets->water->rows ) {
+                out.write( entry.label );
+            }
+        }
         for( const auto &entry : bionic_targets->sites ) {
             out.write( entry.label );
         }
         out.end_array();
         out.end_object();
     }
-    write_abilities( out, viewer, profile, &bionic_weapons );
+    write_abilities( out, viewer, profile, bionic_weapons );
     const auto player = viewer.pos_abs_omt();
     out.member( "player", player );
     const auto destination = viewer.omt_path.empty() ? viewer.get_active_mission_target() :
@@ -8333,7 +8887,7 @@ std::string inventory_session::handle( avatar &viewer, map &here, const std::str
     placement_sites.clear();
     write_rows( out, buffer, viewer, here, *this, containers, view, items, item_parts, styles, fixes, documents,
                 outfits, pours, tanks, toolmods, gunmods, lessons, robots, recovery, operations, cells,
-                invitations, focus, keg, placement_sites );
+                invitations, focus, keg, placement_sites, turn );
     last_items = buffer.str().substr( start );
     if( open_controller ) {
         const auto controller = std::find( items.begin(), items.end(), open_controller );
@@ -8354,6 +8908,10 @@ std::string inventory_session::handle( avatar &viewer, map &here, const std::str
     }
     // Only evaluate the native action list when this viewer asks for it.
     offered_relic = item_location();
+    deployments.clear();
+    if( !use_item ) {
+        repairs.reset();
+    }
     if( use_item ) {
         const auto found = std::find_if( items.begin(), items.end(), [&]( const auto &loc ) {
             return loc && loc->realtime_item_id == use_item;
@@ -8363,11 +8921,66 @@ std::string inventory_session::handle( avatar &viewer, map &here, const std::str
             out.member( "use_item", use_item );
             out.member( "use_choices" );
             out.start_array();
-            const auto options = fp3d_inventory::use_options( loc, viewer, here, true );
+            const bool choose_tool = repairs && repairs->source == loc && !repairs->from_tool;
+            if( choose_tool ) {
+                out.start_array();
+                out.write( repairs->rows.empty() && !repairs->page ? "" : "repair" );
+                out.write( fp3d_ui::text( "Choose repair tool", "选择修理工具" ) );
+                out.write( repairs->rows.empty() ? fp3d_ui::text( "No compatible tools on this page.", "本页没有兼容的工具。" ) :
+                           fp3d_ui::text( "Choose a tool and method.", "选择工具和修理方式。" ) );
+                out.end_array();
+            }
+            const auto options = choose_tool ? std::vector<fp3d_inventory::use_option>() :
+                                 fp3d_inventory::use_options( loc, viewer, here, true );
+            bool listed_repair = false;
             for( const auto &option : options ) {
                 std::string command;
                 std::string hint = remove_color_tags( option.description );
-                if( option.relic && option.enabled ) {
+                const bool deploy = option.method == "deploy_furn" || option.method == "deploy_appliance";
+                const bool spell_book = !option.relic && ( option.method == "learn_spell" ||
+                                        ( option.method.empty() && loc->type->can_use( "learn_spell" ) ) );
+                const auto *use = option.method.empty() ? nullptr : loc->type->get_use( option.method );
+                const bool repair = use && dynamic_cast<const repair_item_actor *>( use->get_actor_ptr() );
+                const bool picker = option.method == "heal" || option.method == "deploy_tent" ||
+                                    spell_book || option.method == fp3d_inventory::mend_from_inventory;
+                if( repair ) {
+                    if( listed_repair ) {
+                        continue;
+                    }
+                    if( !repairs || repairs->source != loc ) {
+                        repairs = offer_repairs( viewer, here, view, loc, true, 0 );
+                    }
+                    if( !repairs->rows.empty() || repairs->page ) {
+                        command = "repair";
+                        hint = fp3d_ui::text( "Choose an item and repair method.", "选择物品和修理方式。" );
+                    } else if( option.enabled || hint.empty() ) {
+                        hint = fp3d_ui::text( "No repairable item is available.", "没有可修理的物品。" );
+                    }
+                    listed_repair = true;
+                } else if( picker ) {
+                    const int row = static_cast<int>( found - items.begin() );
+                    if( option.enabled && option.method == "heal" &&
+                        !firstaid_activity_actor::realtime_parts( viewer, loc ).empty() ) {
+                        command = "treat";
+                    } else if( option.enabled && option.method == "deploy_tent" && tent_kit( viewer, loc ) ) {
+                        command = "pitch";
+                    } else if( option.enabled && spell_book && lessons.count( row ) ) {
+                        command = "spell";
+                    } else if( option.enabled && option.method == fp3d_inventory::mend_from_inventory &&
+                               fixes.count( row ) ) {
+                        command = "mend";
+                    } else if( option.enabled || hint.empty() ) {
+                        hint = fp3d_ui::text( "No valid choice is available right now.", "当前没有可用选项。" );
+                    }
+                } else if( deploy ) {
+                    if( auto offer = option.enabled ? offer_deployment( viewer, here, loc, option.method ) : nullptr ) {
+                        deployments[option.method] = std::move( offer );
+                        command = option.method;
+                    } else if( option.enabled || hint.empty() ) {
+                        hint = fp3d_ui::text( "No visible deployment site is available from here.",
+                                              "当前位置没有可见的部署地点。" );
+                    }
+                } else if( option.relic && option.enabled ) {
                     hint = relic_problem( viewer, here, loc );
                     if( hint.empty() ) {
                         command = "activate_relic";
@@ -8401,18 +9014,51 @@ std::string inventory_session::handle( avatar &viewer, map &here, const std::str
                 }
                 const bool blocked_light = !option.enabled && option.method == "transform" &&
                                            light_switch_target( viewer, loc );
-                if( command.empty() && !( !hint.empty() && ( option.relic || blocked_light ) ) ) {
+                if( command.empty() && !( !hint.empty() && ( option.relic || blocked_light || deploy || picker || repair ) ) ) {
                     // Keep specific reasons for supported actions. Never advertise
                     // classic-only actions without a realtime authority route.
                     continue;
                 }
                 out.start_array();
                 out.write( command );
-                out.write( remove_color_tags( option.name ) );
+                out.write( repair ? fp3d_ui::text( "Repair item", "修理物品" ) : remove_color_tags( option.name ) );
                 out.write( hint );
+                if( const auto it = deployments.find( command ); it != deployments.end() ) {
+                    out.write( it->second->heading );
+                    out.start_array();
+                    for( const auto &site : it->second->sites ) {
+                        out.start_array();
+                        out.write( site.label );
+                        out.write( site.fall );
+                        out.end_array();
+                    }
+                    out.end_array();
+                }
                 out.end_array();
             }
             out.end_array();
+            if( repairs && repairs->source == loc ) {
+                out.member( "repair_picker" );
+                out.start_object();
+                out.member( "page", repairs->page );
+                out.member( "more", repairs->more );
+                out.member( "from_tool", repairs->from_tool );
+                out.member( "rows" );
+                out.start_array();
+                for( const auto &row : repairs->rows ) {
+                    out.start_array();
+                    out.write( row.tool_id );
+                    out.write( row.target_id );
+                    out.write( row.name );
+                    out.write( row.repeat );
+                    out.write( row.materials );
+                    out.end_array();
+                }
+                out.end_array();
+                out.end_object();
+            } else {
+                repairs.reset();
+            }
         }
     }
     out.end_object();
@@ -8421,6 +9067,10 @@ std::string inventory_session::handle( avatar &viewer, map &here, const std::str
 
 bool inventory_snapshot::read_rows( const JsonObject &obj, const character_profile &body )
 {
+    if( obj.get_bool( "selection_full", false ) ) {
+        feedback = fp3d_ui::text( "Selection fills the page. Deselect some items before turning.",
+                                  "选中物品及其外层容器已占满整页，请先取消部分选择再翻页。" );
+    }
     item_page = obj.get_int( "item_page", 0 );
     more_items = obj.get_bool( "more_items", false );
     if( item_page < 0 || item_page > 1000000 ) {
@@ -8501,6 +9151,15 @@ bool inventory_snapshot::read_rows( const JsonObject &obj, const character_profi
                 return false;
             }
             details.back().coverage[id.str()] = coverage.get_int( 1 );
+        }
+    }
+    page_selection.clear();
+    if( obj.has_member( "page_selection" ) ) {
+        for( int row : obj.get_array( "page_selection" ) ) {
+            if( row < 0 || static_cast<size_t>( row ) >= details.size() ||
+                !details[row].id || !page_selection.insert( row ).second ) {
+                return false;
+            }
         }
     }
     if( obj.has_array( "craft_tanks" ) ) {
@@ -9477,6 +10136,7 @@ static bool read_abilities( const JsonObject &obj, const character_profile &prof
             dest.ready.insert( id );
         }
     }
+    const bool paged_weapons = obj.get_bool( "weapon_pages", false );
     dest.power = obj.get_string( "power" );
     dest.max_power = obj.get_string( "max_power" );
     for( const JsonArray row : obj.get_array( "implants" ) ) {
@@ -9493,11 +10153,40 @@ static bool read_abilities( const JsonObject &obj, const character_profile &prof
                 !row.read( 9, bio.candidates ) ) {
                 return false;
             }
+            bio.paged_weapons = paged_weapons;
             bio.socket = row[6].get_bool();
             bio.has_weapon = row[7].get_bool();
             bio.needs_free_hand = row[8].get_bool();
             bio.targeted = row.size() > 10 && row[10].get_bool();
             bio.spell_cost_kj = row.size() > 11 ? row.get_int( 11 ) : 0;
+        }
+    }
+    if( obj.has_object( "weapon_page" ) ) {
+        const auto page = obj.get_object( "weapon_page" );
+        const auto uid = page.get_member( "uid" ).get_uint64();
+        const auto found = std::find_if( dest.implants.begin(), dest.implants.end(), [&]( const auto &entry ) {
+            return entry.uid == uid;
+        } );
+        if( found == dest.implants.end() || !found->paged_weapons || !found->socket ||
+            found->powered || found->has_weapon || !found->candidates.empty() ) {
+            return false;
+        }
+        found->weapon_page = page.get_int( "page" );
+        found->more_weapons = page.get_bool( "more" );
+        const JsonArray rows = page.get_array( "rows" );
+        if( found->weapon_page < 0 || found->weapon_page == std::numeric_limits<int>::max() ||
+            rows.size() > weapons_per_page || ( found->more_weapons && rows.size() != weapons_per_page ) ) {
+            return false;
+        }
+        std::set<std::uint64_t> seen;
+        for( const JsonArray row : rows ) {
+            const auto id = row[0].get_uint64();
+            const auto label = row.get_string( 1 );
+            if( row.size() != 2 || !id || !seen.insert( id ).second || label.empty() || label.size() > 512 ) {
+                return false;
+            }
+            found->weapon_ids.push_back( id );
+            found->candidates.push_back( label );
         }
     }
     dest.style = matype_id( obj.get_string( "style" ) );
@@ -9511,6 +10200,14 @@ static bool read_abilities( const JsonObject &obj, const character_profile &prof
     return true;
 }
 
+static bool read_portrait( const JsonObject &obj, std::vector<std::string> &layers )
+{
+    return obj.read( "portrait", layers ) && !layers.empty() && layers.size() <= 64 &&
+           std::none_of( layers.begin(), layers.end(), []( const auto &layer ) {
+        return layer.empty() || layer.size() > 256;
+    } );
+}
+
 bool inventory_snapshot::read_health( const std::string &payload )
 {
     try {
@@ -9518,6 +10215,12 @@ bool inventory_snapshot::read_health( const std::string &payload )
         const auto update = obj.get_member( "health_revision" ).get_uint64();
         if( obj.get_member( "revision" ).get_uint64() != revision || update <= health_revision ) {
             obj.allow_omitted_members();
+            return false;
+        }
+        std::vector<std::string> slots;
+        std::vector<std::string> portrait;
+        if( ( obj.has_member( "slots" ) && ( !obj.read( "slots", slots ) || slots.size() != 8 ) ) ||
+            ( obj.has_member( "portrait" ) && !read_portrait( obj, portrait ) ) ) {
             return false;
         }
         character_profile fresh;
@@ -9554,7 +10257,8 @@ bool inventory_snapshot::read_health( const std::string &payload )
                     const auto old = std::find_if( implants.begin(), implants.end(), [&]( const auto &entry ) {
                         return bio.uid == entry.uid && bio.id == entry.id;
                     } );
-                    if( old != implants.end() && bio.socket && !bio.powered && !bio.has_weapon ) {
+                    if( !bio.paged_weapons && old != implants.end() && bio.socket &&
+                        !bio.powered && !bio.has_weapon ) {
                         bio.candidates = std::move( old->candidates );
                     }
                 }
@@ -9572,6 +10276,12 @@ bool inventory_snapshot::read_health( const std::string &payload )
                     return !fresh.mutations.count( id );
                 } ), functioning.end() );
             }
+        }
+        if( !slots.empty() ) {
+            sidebar.slots = std::move( slots );
+        }
+        if( !portrait.empty() ) {
+            portrait_layers = std::move( portrait );
         }
         profile = std::move( fresh );
         health_revision = update;
@@ -9619,6 +10329,7 @@ bool inventory_snapshot::apply_items( fp3d_inventory::model &shown, std::set<siz
         }
     }
     selected.clear();
+    feedback = std::move( refreshed->feedback );
     item_page = refreshed->item_page;
     more_items = refreshed->more_items;
     if( !refreshed->stamina.empty() ) {
@@ -9789,11 +10500,7 @@ bool inventory_snapshot::read( const std::string &payload )
             !profile.read( obj.get_object( "profile" ) ) ) {
             return false;
         }
-        if( !obj.read( "portrait", portrait_layers ) || portrait_layers.empty() ||
-            portrait_layers.size() > 64 || std::any_of( portrait_layers.begin(), portrait_layers.end(),
-        []( const auto &layer ) {
-            return layer.empty() || layer.size() > 256;
-        } ) ) {
+        if( !read_portrait( obj, portrait_layers ) ) {
             return false;
         }
         if( !read_abilities( obj, profile, *this ) ) {
@@ -9801,13 +10508,29 @@ bool inventory_snapshot::read( const std::string &payload )
         }
         target_implant.reset();
         target_sites.clear();
+        extraction.reset();
         if( obj.has_object( "bionic_sites" ) ) {
             const auto offer = obj.get_object( "bionic_sites" );
             const auto uid = offer.get_member( "uid" ).get_uint64();
+            if( offer.has_member( "page" ) ) {
+                auto &picker = extraction.emplace();
+                picker.page = offer.get_int( "page" );
+                picker.more = offer.get_bool( "more" );
+                picker.selected = offer.get_int( "selected" );
+                picker.available = offer.get_int( "available" );
+                picker.source = offer.get_string( "source", "" );
+                if( picker.page < 0 || picker.page == std::numeric_limits<int>::max() ||
+                    picker.selected < 0 || picker.available < 0 || picker.source.size() > 512 ||
+                    ( picker.available == 0 ) != picker.source.empty() ||
+                    ( !picker.available && picker.selected ) ) {
+                    return false;
+                }
+            }
             if( uid > std::numeric_limits<unsigned>::max() ||
                 std::none_of( implants.begin(), implants.end(), [&]( const auto &bio ) {
-                    return bio.targeted && bio.uid == uid;
-                } ) || offer.get_array( "rows" ).size() > 8 ||
+                    return bio.targeted && bio.uid == uid &&
+                           ( bio.id.str() == "bio_water_extractor" ) == extraction.has_value();
+                } ) || offer.get_array( "rows" ).size() > ( extraction ? extraction_page_size : 8 ) ||
                 !offer.read( "rows", target_sites ) ||
                 std::any_of( target_sites.begin(), target_sites.end(), []( const auto &label ) {
                     return label.empty() || label.size() > 512;
@@ -9948,6 +10671,8 @@ bool inventory_snapshot::read( const std::string &payload )
         }
         use_index.reset();
         use_choices.clear();
+        repair_picker.reset();
+        deployments.clear();
         if( obj.has_member( "use_item" ) ) {
             const auto id = obj.get_member( "use_item" ).get_uint64();
             const auto found = std::find_if( details.begin(), details.end(), [&]( const auto &row ) {
@@ -9958,15 +10683,69 @@ bool inventory_snapshot::read( const std::string &payload )
                 return false;
             }
             use_index = found - details.begin();
+            if( obj.has_object( "repair_picker" ) ) {
+                auto &menu = repair_picker.emplace();
+                const auto picker = obj.get_object( "repair_picker" );
+                menu.page = picker.get_int( "page" );
+                menu.more = picker.get_bool( "more" );
+                menu.from_tool = picker.get_bool( "from_tool" );
+                const auto choices = picker.get_array( "rows" );
+                if( menu.page < 0 || menu.page == std::numeric_limits<int>::max() ||
+                    choices.size() > repair_page_length || ( menu.more && choices.size() != repair_page_length ) ) {
+                    return false;
+                }
+                for( const JsonArray choice : choices ) {
+                    const auto kit = choice[0].get_uint64();
+                    const auto target = choice[1].get_uint64();
+                    const auto name = choice.get_string( 2 );
+                    if( choice.size() != 5 || !kit || !target || kit == target ||
+                        ( menu.from_tool ? kit : target ) != id || name.empty() || name.size() > 512 ) {
+                        return false;
+                    }
+                    menu.rows.push_back( { kit, target, name, choice[3].get_bool(), choice[4].get_bool() } );
+                }
+            }
             for( const JsonArray row : rows ) {
-                if( row.size() != 3 ) {
+                if( row.size() != 3 && row.size() != 5 ) {
                     return false;
                 }
                 const auto cmd = row.get_string( 0 );
-                if( !cmd.empty() && cmd != "switch_light" && cmd != "mechanical_switch" &&
+                const bool deploy = cmd == "deploy_furn" || cmd == "deploy_appliance";
+                if( deploy != ( row.size() == 5 ) ) {
+                    return false;
+                }
+                if( deploy ) {
+                    const auto sites = row.get_array( 4 );
+                    if( sites.size() == 0 || sites.size() > 8 || deployments.count( cmd ) ) {
+                        return false;
+                    }
+                    auto &menu = deployments[cmd];
+                    menu.heading = row[3].get_bool();
+                    if( menu.heading && cmd != "deploy_appliance" ) {
+                        return false;
+                    }
+                    for( const JsonArray site : sites ) {
+                        if( site.size() != 2 || site.get_string( 0 ).size() > 512 ||
+                            site.get_int( 1 ) < 0 || site.get_int( 1 ) > OVERMAP_DEPTH + OVERMAP_HEIGHT ) {
+                            return false;
+                        }
+                        menu.sites.emplace_back( site.get_string( 0 ), site.get_int( 1 ) );
+                    }
+                }
+                if( !deploy && !cmd.empty() && cmd != "switch_light" && cmd != "mechanical_switch" &&
                     cmd != "hand_crank" && cmd != "meditate" && cmd != "outfit" && cmd != "read" &&
                     cmd != "consume" && cmd != "activate_relic" && cmd != "document_page" &&
-                    cmd != "robot_page" ) {
+                    cmd != "treat" && cmd != "pitch" && cmd != "spell" && cmd != "mend" &&
+                    cmd != "repair" && cmd != "robot_page" ) {
+                    return false;
+                }
+                if( ( cmd == "treat" && found->treatment.empty() ) ||
+                    ( cmd == "mend" && found->fixes.empty() ) ||
+                    ( cmd == "pitch" && found->tent_directions.empty() ) ||
+                    ( cmd == "spell" && found->spells.empty() ) ||
+                    ( cmd == "repair" && !repair_picker && std::none_of( details.begin(), details.end(), [&]( const detail &target ) {
+                        return target.repair_tool == static_cast<int>( *use_index );
+                    } ) ) ) {
                     return false;
                 }
                 use_choices.push_back( { cmd, row.get_string( 1 ), row.get_string( 2 ), !cmd.empty(), false } );
@@ -10058,6 +10837,21 @@ void inventory_snapshot::ability( const std::string &verb, const std::string &id
     out.member( "id", id );
     if( verb != "mutation" ) {
         out.member( "uid", uid );
+    }
+    if( verb == "bionic_weapon" && value >= 0 ) {
+        const auto found = std::find_if( implants.begin(), implants.end(), [&]( const auto &entry ) {
+            return entry.uid == uid && entry.id.str() == id;
+        } );
+        if( found == implants.end() || static_cast<size_t>( value ) >= found->candidates.size() ) {
+            return;
+        }
+        if( found->paged_weapons ) {
+            if( static_cast<size_t>( value ) >= found->weapon_ids.size() ) {
+                return;
+            }
+            out.member( "page", found->weapon_page );
+            out.member( "weapon", found->weapon_ids[value] );
+        }
     }
     out.member( "value", value );
     out.end_object();
@@ -10357,7 +11151,7 @@ void inventory_snapshot::turn_description( bool forward )
     pending = buffer.str();
 }
 
-void inventory_snapshot::turn_page( bool forward )
+void inventory_snapshot::turn_page( bool forward, const std::set<size_t> &selected )
 {
     if( !pending.empty() || ( forward ? !more_items : item_page == 0 ) ) {
         return;
@@ -10368,6 +11162,12 @@ void inventory_snapshot::turn_page( bool forward )
     out.member( "revision", revision );
     out.member( "item_revision", item_revision );
     out.member( "verb", "inventory_page" );
+    if( !selected.empty() ) {
+        if( *selected.rbegin() >= details.size() ) {
+            return;
+        }
+        out.member( "indices", selected );
+    }
     out.member( "slot", forward ? 1 : -1 );
     out.end_object();
     pending = buffer.str();
@@ -10449,6 +11249,33 @@ void inventory_snapshot::request( size_t index, const std::string &verb, int slo
     } else if( verb == "disassemble" || verb == "bench_resume" ) {
         out.member( "shown", details[index].count );
         out.member( "quantity", slot == -1 ? 0 : slot );
+    } else if( verb == "repair_tools" || verb == "repair_page" || verb == "repair_once" || verb == "repair_repeat" ) {
+        if( !details[index].id ) {
+            return;
+        }
+        out.member( "item", details[index].id );
+        if( verb != "repair_tools" ) {
+            if( !repair_picker || use_index != index ) {
+                return;
+            }
+            out.member( "slot", slot );
+            out.member( "page", repair_picker->page );
+            if( verb == "repair_page" ) {
+                if( !( ( slot == 1 && repair_picker->more ) || ( slot == -1 && repair_picker->page > 0 ) ) ) {
+                    return;
+                }
+            } else {
+                if( slot < 0 || static_cast<size_t>( slot ) >= repair_picker->rows.size() ) {
+                    return;
+                }
+                const auto &row = repair_picker->rows[slot];
+                if( !row.materials || ( verb == "repair_repeat" && !row.repeat ) ) {
+                    return;
+                }
+                out.member( "kit", row.kit );
+                out.member( "garment", row.target );
+            }
+        }
     } else if( verb == "confirm_mending" ) {
         if( slot != details[index].repair_tool || !details[index].repeat_mending ||
             slot < 0 || static_cast<size_t>( slot ) >= details.size() ) {
@@ -10457,6 +11284,18 @@ void inventory_snapshot::request( size_t index, const std::string &verb, int slo
         out.member( "slot", slot );
         out.member( "garment", details[index].id );
         out.member( "kit", details[slot].id );
+    } else if( verb == "deploy_furn" || verb == "deploy_appliance" ) {
+        const auto found = deployments.find( verb );
+        if( use_index != index || found == deployments.end() || slot < 0 ||
+            static_cast<size_t>( slot ) >= found->second.sites.size() ||
+            ( found->second.heading ? pocket < 0 || pocket >= 360 : pocket != -1 ) ) {
+            return;
+        }
+        out.member( "item", details[index].id );
+        out.member( "from", details[index].sprite );
+        out.member( "slot", slot );
+        out.member( "fall", found->second.sites[slot].second );
+        out.member( "heading", pocket );
     } else if( verb == "use_options" || verb == "mechanical_switch" || verb == "activate_relic" ) {
         out.member( "item", details[index].id );
         out.member( "from", details[index].sprite );

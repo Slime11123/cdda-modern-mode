@@ -91,6 +91,7 @@ struct realtime_frame_input {
     bool sleep_pressed = false;
     bool zones_pressed = false;
     bool loot_pressed = false;
+    bool nearby_pressed = false;
     bool map_pressed = false;
     bool wait_pressed = false;
     bool run_pressed = false;

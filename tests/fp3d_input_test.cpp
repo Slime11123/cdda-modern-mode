@@ -342,6 +342,18 @@ TEST_CASE( "fp3d_three_modes_keep_2d_movement_independent", "[fp3d][input]" )
     CHECK( fp3d_input::next_mode( mode::modern_2d ) == mode::first_person_3d );
     CHECK( fp3d_input::next_mode( mode::first_person_3d ) == mode::original_2d );
     auto original = get_default_mode_input_context();
+    const input_event nearby( { keymod_t::shift }, SDLK_V, input_event_t::keyboard_code );
+    CHECK( original.input_to_action( nearby ) == action_ident( ACTION_LIST_ITEMS ) );
+    CHECK( fp3d_input::match_peer_shortcut( "DEFAULTMODE", action_ident( ACTION_LIST_ITEMS ),
+                                            SDL_KMOD_LSHIFT, []( int key ) { return key == SDLK_V; } ) == SDLK_V );
+    const input_event inventory( SDLK_I, input_event_t::keyboard_code );
+    CHECK( original.input_to_action( inventory ) == action_ident( ACTION_INVENTORY ) );
+    CHECK( fp3d_input::match_peer_shortcut( "DEFAULTMODE", action_ident( ACTION_INVENTORY ),
+                                            SDL_KMOD_NONE, []( int key ) { return key == SDLK_I; } ) == SDLK_I );
+    for( const auto profile : { mode::original_2d, mode::modern_2d, mode::first_person_3d } ) {
+        CHECK( fp3d_input::resolve( profile, inventory, 0 ).empty() );
+        CHECK( fp3d_input::resolve( profile, inventory, 0, true ).empty() );
+    }
     const auto original_w = original.input_to_action( input_event( 'w', input_event_t::keyboard_code ) );
     const input_event tab( SDLK_TAB, input_event_t::keyboard_code );
     CHECK( fp3d_input::resolve( mode::modern_2d, tab, 0 ) == "FP3D_PANEL" );

@@ -970,6 +970,19 @@ static void show_guest_system_menu( multiplayer_preview &panel, action_id reques
         case ACTION_HELP:
             get_help().display_help();
             break;
+        case ACTION_WORLD_MODS:
+            if( world_generator && !guest.world_view.room_mods.empty() ) {
+                // Processing the modal can disconnect the guest and reset the session.
+                const auto mods = guest.world_view.room_mods;
+                world_generator->show_active_world_mods( mods );
+            }
+            break;
+        case ACTION_AUTOPICKUP:
+        case ACTION_AUTONOTES:
+        case ACTION_COLOR:
+        case ACTION_ACTIONMENU:
+            guest.open_guest_page( action );
+            break;
         case ACTION_MAIN_MENU:
             if( query_yn( fp3d_ui::text( "Leave the multiplayer session?", "离开联机房间？" ) ) &&
                 current() ) {
@@ -1124,7 +1137,8 @@ static std::optional<host_selection> show_multiplayer_preview(
             if( !world.death_tick && world.menu && world.inventory &&
                 world.inventory->local_menu != ACTION_NULL ) {
                 const auto requested = std::exchange( world.inventory->local_menu, ACTION_NULL );
-                if( requested == ACTION_KEYBINDINGS || requested == ACTION_OPTIONS || requested == ACTION_HELP ) {
+                if( requested == ACTION_KEYBINDINGS || requested == ACTION_OPTIONS || requested == ACTION_HELP ||
+                    requested == ACTION_WORLD_MODS ) {
                     world.menu.reset();
                     world.target.reset();
                     show_guest_system_menu( panel, requested );

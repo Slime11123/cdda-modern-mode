@@ -1,4 +1,6 @@
 #include "fp3d_menu.h"
+#include "fp3d_row_text.h"
+#include "fp3d_nearby.h"
 
 #if defined(TILES) && defined(ENABLE_FP3D)
 #include <algorithm>
@@ -143,9 +145,12 @@ bool matches( const std::string &s, std::initializer_list<const char *> list )
     return std::find( list.begin(), list.end(), s ) != list.end();
 }
 
+} // namespace
+
 // Keep colored spans on one baseline. Text layout must not enlarge a clipped
 // row or move the next item's hit box.
-void draw_row_text( const std::string &value, const nc_color &base, ImVec2 pos, float space )
+void draw_row_text( const std::string &value, const nc_color &base, ImVec2 pos, float space,
+                    bool lift_dark )
 {
     const float width = ImGui::CalcTextSize( remove_color_tags( value ).c_str() ).x;
     const float scale = std::clamp( space / std::max( 1.f, width ), .8f, 1.f );
@@ -168,7 +173,7 @@ void draw_row_text( const std::string &value, const nc_color &base, ImVec2 pos, 
         }
         ImVec4 rgb = fp3d_simple_ui::text_color( colors.back() );
         // Raise dark inventory tones while retaining their original hue.
-        const float lift = std::max( 0.f, .57f - ( rgb.x * .3f + rgb.y * .6f + rgb.z * .1f ) );
+        const float lift = std::max( 0.f, ( lift_dark ? .57f : 0.f ) - ( rgb.x * .3f + rgb.y * .6f + rgb.z * .1f ) );
         rgb.x = std::min( 1.f, rgb.x + lift );
         rgb.y = std::min( 1.f, rgb.y + lift );
         rgb.z = std::min( 1.f, rgb.z + lift );
@@ -178,6 +183,8 @@ void draw_row_text( const std::string &value, const nc_color &base, ImVec2 pos, 
     }
 }
 
+namespace
+{
 void draw_cells( const cata_cursesport::curseline &line, int skip, float pitch, ImVec2 pos )
 {
     ImDrawList *draw = ImGui::GetWindowDrawList();
@@ -563,15 +570,26 @@ struct controls::state {
             icons.clear();
             revision = fp3d_materials::revision();
         }
-        if( full ) {
+        const bool nearby = full && matches( category, { "LIST_ITEMS", "LIST_MONSTERS" } );
+        const auto &target = fp3d_nearby::selection;
+        const auto dock = fp3d_nearby::sidebar( size.x, h, target ? &*target : nullptr );
+        if( nearby && target ) {
+            fp3d_nearby::mark( *target, dock );
+        }
+        if( full && !nearby ) {
             ImGui::GetBackgroundDrawList()->AddRectFilled( ImVec2( 0, 0 ), size, IM_COL32( 12, 11, 10, 255 ) );
         }
         const float compact = ( primary.size() + 1 ) * ( h * 8 + gap ) + 28;
         const float w = full ? size.x * .98f : std::min( size.x * .95f, compact );
-        ImGui::SetNextWindowPos( ImVec2( size.x * .5f, full ? size.y * .5f : size.y - 8 ),
-                                full ? ImGuiCond_Always : ImGuiCond_FirstUseEver,
-                                ImVec2( .5f, full ? .5f : 1.f ) );
-        ImGui::SetNextWindowSize( ImVec2( w, full ? size.y * .97f : bar + 24 ) );
+        if( nearby ) {
+            ImGui::SetNextWindowPos( { dock.x, 0 } );
+            ImGui::SetNextWindowSize( { dock.width, size.y } );
+        } else {
+            ImGui::SetNextWindowPos( ImVec2( size.x * .5f, full ? size.y * .5f : size.y - 8 ),
+                                    full ? ImGuiCond_Always : ImGuiCond_FirstUseEver,
+                                    ImVec2( .5f, full ? .5f : 1.f ) );
+            ImGui::SetNextWindowSize( ImVec2( w, full ? size.y * .97f : bar + 24 ) );
+        }
         ImGui::SetNextWindowBgAlpha( 1.f );
         const int flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoNavInputs |
                           ImGuiWindowFlags_NoSavedSettings | ( full ? ImGuiWindowFlags_NoMove : 0 );
@@ -585,13 +603,14 @@ struct controls::state {
             if( full ) {
                 ImGui::Separator();
                 const int count = static_cast<int>( data->panes.size() );
-                const float pw = ( aw + gap ) / count - gap;
+                const float pw = nearby ? aw : ( aw + gap ) / count - gap;
+                const float list_height = ImGui::GetContentRegionAvail().y * .58f;
                 for( int i = 0; i < count; ++i ) {
-                    if( i ) {
+                    if( i && !nearby ) {
                         ImGui::SameLine();
                     }
                     ImGui::PushID( i );
-                    if( ImGui::BeginChild( "pane", ImVec2( pw, 0 ), true ) ) {
+                    if( ImGui::BeginChild( "pane", ImVec2( pw, nearby && i == 0 ? list_height : 0 ), true ) ) {
                         draw_pane( i );
                     }
                     ImGui::EndChild();

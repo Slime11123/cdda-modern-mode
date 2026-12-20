@@ -942,7 +942,7 @@ std::string inventory_session::vehicle_work( avatar &viewer, map &here, const Js
         const auto vp = here.veh_at( site );
         const auto &car = vp->vehicle();
         vehicle_workbench view;
-        view.read_vehicle( car );
+        view.read_vehicle( here, car );
         if( view.parts.size() <= 4096 ) {
             out.member( "car", car.name );
             out.member( "mx", vp->mount_pos().x() );
@@ -965,6 +965,18 @@ std::string inventory_session::vehicle_work( avatar &viewer, map &here, const Js
                 out.write( p.open );
                 out.write( reach ? pos.x() - site.x() : 99 );
                 out.write( reach ? pos.y() - site.y() : 99 );
+                out.end_array();
+            }
+            out.end_array();
+            // Keep the ten component fields intact for older clients.
+            out.member( "summary", view.summary );
+            out.member( "part_status" );
+            out.start_array();
+            for( const auto &p : view.parts ) {
+                out.start_array();
+                out.write( p.label );
+                out.write( p.detail );
+                out.write( p.leaking );
                 out.end_array();
             }
             out.end_array();

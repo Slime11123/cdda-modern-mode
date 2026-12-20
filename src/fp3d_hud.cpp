@@ -488,6 +488,7 @@ std::vector<data::message_entry> inspect( const avatar &you, const map &here,
                target.vehicle_origin && target.vehicle_part >= 0 ) {
         const auto vp = here.veh_at( position );
         if( vp && vp->vehicle().pos_abs() == *target.vehicle_origin &&
+            ( !target.vehicle_entity_id || target.vehicle_entity_id == vp->vehicle().realtime_entity_id ) &&
             target.vehicle_part < vp->vehicle().part_count() ) {
             const vehicle_part &part = vp->vehicle().part( target.vehicle_part );
             if( !part.removed && !part.is_fake && !part.hidden &&

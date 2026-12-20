@@ -455,7 +455,7 @@ shared_ptr_fast<ui_adaptor> veh_interact::create_or_get_ui_adaptor( map &here )
         current_ui->mark_resize();
 #if defined(TILES) && defined(ENABLE_FP3D)
         std::shared_ptr<cataimgui::window> panel;
-        if( fp3d_simple_ui::active() ) {
+        if( !simple_legacy && fp3d_simple_ui::active() ) {
             workbench = std::make_shared<vehicle_workbench>();
             panel = fp3d_simple_ui::create_panel( "车辆工作台",
             [this, &here]( cataimgui::window & window ) {
@@ -684,7 +684,7 @@ void veh_interact::draw_simple_vehicle( map &here, cataimgui::window &panel )
         ImGui::EndChild();
     } else {
         auto &view = *workbench;
-        view.read_vehicle( *veh );
+        view.read_vehicle( here, *veh );
         if( view.cursor != ( -dd ).raw() ) {
             view.cursor = ( -dd ).raw();
             view.selected = -1;
@@ -796,8 +796,12 @@ void veh_interact::do_main_loop( map &here )
             simple_requested_move.reset();
             move_cursor( here, direction );
         } else if( action == "FP3D_FULL_VEHICLE" ) {
+            // redraw() targets the top adaptor. Retire the hidden ImGui panel
+            // so cursor moves redraw the native vehicle grid and parts list.
             simple_legacy = true;
-            current_ui->mark_resize();
+            current_ui.reset();
+            main_context.reset_timeout();
+            current_ui = create_or_get_ui_adaptor( here );
         } else if( const std::optional<tripoint_rel_ms> vec = main_context.get_direction_rel_ms( action ) ) {
             move_cursor( here, vec->xy() );
         } else if( action == "QUIT" ) {

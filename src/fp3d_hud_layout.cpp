@@ -8,6 +8,8 @@
 #include <string_view>
 
 #include "cata_utility.h"
+#include "catacharset.h"
+#include "output.h"
 #include "fp3d_ui_language.h"
 #include "json.h"
 #include "json_loader.h"
@@ -16,6 +18,57 @@
 
 namespace fp3d_hud_layout
 {
+
+std::vector<fp3d_hud::data::message_entry> inspection_rows(
+    const std::vector<fp3d_hud::data::message_entry> &details, int columns, int max_rows )
+{
+    std::vector<fp3d_hud::data::message_entry> rows;
+    if( columns < 1 || max_rows < 1 ) {
+        return rows;
+    }
+    std::vector<size_t> starts;
+    for( const auto &detail : details ) {
+        const size_t first = rows.size();
+        for( auto &line : foldstring( remove_color_tags( detail.text ), columns ) ) {
+            if( !line.empty() ) {
+                rows.push_back( { std::move( line ), detail.color } );
+            }
+        }
+        if( rows.size() != first ) {
+            starts.push_back( first );
+        }
+    }
+    if( rows.size() <= static_cast<size_t>( max_rows ) ) {
+        return rows;
+    }
+    // The final two fields are movement cost and light. A long translated
+    // lighting label must not consume both slots and displace movement cost.
+    const size_t budget = static_cast<size_t>( max_rows );
+    const size_t tail = std::min<size_t>( { 2, starts.size() - 1, budget - 1 } );
+    size_t written = 0;
+    const auto append = [&]( size_t first, size_t end, size_t reserve ) {
+        while( first < end && written < budget - reserve ) {
+            if( first != written ) {
+                rows[written] = std::move( rows[first] );
+            }
+            ++first;
+            ++written;
+        }
+        if( first < end ) {
+            auto &text = rows[written - 1].text;
+            text = utf8_wrapper( text ).substr_display( 0, columns - 1 ).str() + "…";
+        }
+    };
+    const size_t first_tail = starts.size() - tail;
+    starts.push_back( rows.size() );
+    append( 0, starts[first_tail], tail );
+    for( size_t i = first_tail; i + 1 < starts.size(); ++i ) {
+        append( starts[i], starts[i + 1], starts.size() - i - 2 );
+    }
+    rows.resize( written );
+    return rows;
+}
+
 namespace
 {
 struct name {

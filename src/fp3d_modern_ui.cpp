@@ -522,7 +522,10 @@ class panel : public cataimgui::window
         double next_observation = 0;
         SDL_Texture_Ptr overmap_image;
         SDL_Texture_Ptr sidebar_minimap;
-        bool sidebar_minimap_ready = false;
+        const SDL_Renderer_Ptr *panel_renderer = nullptr;
+        GeometryRenderer_Ptr sidebar_geometry;
+        std::unique_ptr<pixel_minimap> observed_map;
+        std::chrono::steady_clock::time_point redraw_minimap{};
         unsigned overmap_icons_revision = 0;
         tripoint_abs_omt map_center;
         std::optional<tripoint_abs_omt> map_selection;
@@ -616,6 +619,7 @@ class panel : public cataimgui::window
         bool details_open = false;
         bool open_use = false;
         item_location use_item;
+        int deployment_heading = 0;
         std::vector<fp3d_inventory::use_option> item_uses;
         bool open_details = false;
         bool scroll_details_to_top = false;
@@ -1663,13 +1667,7 @@ class panel : public cataimgui::window
                     }
                     if( !remote->treatment.empty() &&
                         ImGui::BeginMenu( fp3d_ui::text( "Treat body part", "选择治疗部位" ) ) ) {
-                        const auto &parts = peer->profile.parts;
-                        for( const auto &part : remote->treatment ) {
-                            const auto found = std::find( parts.begin(), parts.end(), part );
-                            if( found != parts.end() && ImGui::MenuItem( body_part_name( part ).c_str() ) ) {
-                                peer->request( index, "treat", static_cast<int>( found - parts.begin() ) );
-                            }
-                        }
+                        peer_treat_choices( index );
                         ImGui::EndMenu();
                     }
                     if( ( remote->actions & ( detail::skim | detail::read ) ) &&
@@ -1753,47 +1751,7 @@ class panel : public cataimgui::window
                     }
                     if( ( !remote->spells.empty() || remote->study_page ) &&
                         ImGui::BeginMenu( fp3d_ui::text( "Study a spell", "研习法术" ) ) ) {
-                        if( remote->study_page || remote->more_study ) {
-                            ImGui::TextDisabled( fp3d_ui::text( "Page %d", "第 %d 页" ), remote->study_page + 1 );
-                            if( ImGui::MenuItem( fp3d_ui::text( "Previous", "上一页" ), nullptr, false,
-                                                 remote->study_page > 0 ) ) {
-                                peer->request( index, "action_page", -1 );
-                            }
-                            if( ImGui::MenuItem( fp3d_ui::text( "Next", "下一页" ), nullptr, false,
-                                                 remote->more_study ) ) {
-                                peer->request( index, "action_page", 1 );
-                            }
-                        }
-                        for( size_t i = 0; i < remote->spells.size(); ++i ) {
-                            const int row = static_cast<int>( i );
-                            const auto &spell = remote->spells[i];
-                            ImGui::PushID( row );
-                            if( spell.known || !spell.consent.empty() ) {
-                                if( ImGui::BeginMenu( spell.title.c_str() ) ) {
-                                    if( spell.known ) {
-                                        for( const int duration : { 30, 60, 120, 240, 480, 0 } ) {
-                                            const std::string label = duration ?
-                                                                      realtime::work_time_text( duration * 6000LL ) :
-                                                                      fp3d_ui::text( "Until next level", "直到法术升级" );
-                                            if( ImGui::MenuItem( label.c_str() ) ) {
-                                                peer->request( index, "spell", row, duration );
-                                            }
-                                        }
-                                    } else {
-                                        ImGui::PushTextWrapPos( ImGui::GetFontSize() * 24 );
-                                        ImGui::TextUnformatted( spell.consent.c_str() );
-                                        ImGui::PopTextWrapPos();
-                                        if( ImGui::MenuItem( fp3d_ui::text( "Accept class and learn", "接受职业变更并学习" ) ) ) {
-                                            peer->request( index, "accept_spell_class", row, 0 );
-                                        }
-                                    }
-                                    ImGui::EndMenu();
-                                }
-                            } else if( ImGui::MenuItem( spell.title.c_str() ) ) {
-                                peer->request( index, "spell", row, 0 );
-                            }
-                            ImGui::PopID();
-                        }
+                        peer_spell_choices( index );
                         ImGui::EndMenu();
                     }
                     draw_peer_gunmod_options( index );
@@ -1922,6 +1880,10 @@ class panel : public cataimgui::window
                         }
                         ImGui::EndMenu();
                     }
+                    if( remote->durability_damage > 0 && remote->id && !view.entries[index].nearby &&
+                        ImGui::MenuItem( fp3d_ui::text( "Choose repair tool...", "选择修理工具…" ) ) ) {
+                        peer->request( index, "repair_tools" );
+                    }
                     if( remote->repair_tool >= 0 && static_cast<size_t>( remote->repair_tool ) < view.entries.size() &&
                         ImGui::BeginMenu( fp3d_ui::text( "Repair once", "修理一次" ) ) ) {
                         const int kit = remote->repair_tool;
@@ -2049,11 +2011,7 @@ class panel : public cataimgui::window
                     }
                     if( !remote->tent_directions.empty() &&
                         ImGui::BeginMenu( fp3d_ui::text( "Pitch tent", "搭建帐篷" ) ) ) {
-                        for( size_t i = 0; i < remote->tent_directions.size(); ++i ) {
-                            if( ImGui::MenuItem( remote->tent_directions[i].c_str() ) ) {
-                                peer->request( index, "pitch", static_cast<int>( i ) );
-                            }
-                        }
+                        peer_pitch_choices( index );
                         ImGui::EndMenu();
                     }
                     if( ( remote->actions & detail::outfit ) &&
@@ -2089,13 +2047,7 @@ class panel : public cataimgui::window
                         ImGui::EndMenu();
                     }
                     if( !remote->fixes.empty() && ImGui::BeginMenu( fp3d_ui::text( "Mend fault", "排除故障" ) ) ) {
-                        for( size_t i = 0; i < remote->fixes.size(); ++i ) {
-                            ImGui::PushID( static_cast<int>( i ) );
-                            if( ImGui::MenuItem( remote->fixes[i].c_str() ) ) {
-                                peer->request( index, "mend", static_cast<int>( i ) );
-                            }
-                            ImGui::PopID();
-                        }
+                        peer_mend_choices( index );
                         ImGui::EndMenu();
                     }
                     if( !remote->styles.empty() && ImGui::BeginMenu( remote->beard ?
@@ -3550,7 +3502,7 @@ class panel : public cataimgui::window
             if( peer && ( peer->item_page > 0 || peer->more_items ) ) {
                 ImGui::BeginDisabled( peer->item_page == 0 || !peer->pending.empty() );
                 if( ImGui::Button( fp3d_ui::text( "Previous page", "上一页" ) ) ) {
-                    peer->turn_page( false );
+                    peer->turn_page( false, selected );
                 }
                 ImGui::EndDisabled();
                 ImGui::SameLine();
@@ -3558,10 +3510,17 @@ class panel : public cataimgui::window
                 ImGui::SameLine();
                 ImGui::BeginDisabled( !peer->more_items || !peer->pending.empty() );
                 if( ImGui::Button( fp3d_ui::text( "Next page", "下一页" ) ) ) {
-                    peer->turn_page( true );
+                    peer->turn_page( true, selected );
                 }
                 ImGui::EndDisabled();
-                if( search ) {
+                if( !selected.empty() ) {
+                    ImGui::SameLine();
+                    ImGui::Text( fp3d_ui::text( "%zu selected", "已选 %zu 项" ), selected.size() );
+                    ImGui::SameLine();
+                    if( ImGui::SmallButton( fp3d_ui::text( "Clear selection", "清空选择" ) ) ) {
+                        selected.clear();
+                    }
+                } else if( search ) {
                     ImGui::SameLine();
                     ImGui::TextDisabled( "%s", fp3d_ui::text( "Search applies to this page.", "搜索范围为当前页。" ) );
                 }
@@ -5271,9 +5230,14 @@ class panel : public cataimgui::window
                 }
             }
         }
+        std::vector<std::string> displayed_portrait;
         void portrait() {
             const unsigned revision = fp3d_materials::revision();
-            if( !portrait_checked || revision != portrait_revision ) {
+            if( !portrait_checked || revision != portrait_revision ||
+                ( peer && displayed_portrait != peer->portrait_layers ) ) {
+                if( peer ) {
+                    displayed_portrait = peer->portrait_layers;
+                }
                 const scoped_rng_restore preserve;
                 character_portrait = peer ? peer->portrait_texture( you ) :
                                      fp3d_materials::character_icon( you );
@@ -5754,7 +5718,9 @@ class panel : public cataimgui::window
                                          units::display( info.power_activate ).c_str() );
                         }
                         ImGui::BeginDisabled( !bio.enough );
-                        if( yellow_button( fp3d_ui::text( "Choose nearby target...", "选择附近目标…" ) ) ) {
+                        const bool water = bio.id.str() == "bio_water_extractor";
+                        if( yellow_button( water ? fp3d_ui::text( "Choose corpse...", "选择遗体…" ) :
+                                           fp3d_ui::text( "Choose nearby target...", "选择附近目标…" ) ) ) {
                             peer->ability( "bionic_targets", bio.id.str(), bio.uid, 0 );
                         }
                         ImGui::EndDisabled();
@@ -5762,7 +5728,33 @@ class panel : public cataimgui::window
                             ImGui::TextDisabled( "%s", fp3d_ui::text( "Not enough power.", "电量不足。" ) );
                         }
                         if( peer->target_implant == bio.uid ) {
-                            if( peer->target_sites.empty() ) {
+                            if( peer->extraction ) {
+                                const auto &picker = *peer->extraction;
+                                if( picker.available ) {
+                                    ImGui::TextWrapped( fp3d_ui::text( "Source: %s", "来源：%s" ), picker.source.c_str() );
+                                    ImGui::TextWrapped( fp3d_ui::text( "Select containers in fill order. Capacity in charges. Selected: %d",
+                                                                     "按顺序勾选容器，容量以份计。已选 %d 个" ), picker.selected );
+                                    ImGui::BeginDisabled( !picker.selected || !bio.enough );
+                                    if( yellow_button( fp3d_ui::text( "Extract water", "提取净水" ) ) ) {
+                                        peer->ability( "bionic_fill", bio.id.str(), bio.uid, 0 );
+                                    }
+                                    ImGui::EndDisabled();
+                                } else {
+                                    ImGui::TextWrapped( "%s", fp3d_ui::text( "Choose a corpse here. Water in charges.",
+                                                        "选择脚下的遗体，余水以份计。" ) );
+                                }
+                                if( picker.page > 0 && ImGui::Button( fp3d_ui::text( "Previous page", "上一页" ) ) ) {
+                                    peer->ability( "bionic_water_page", bio.id.str(), bio.uid, -1 );
+                                }
+                                if( picker.more && ImGui::Button( fp3d_ui::text( "Next page", "下一页" ) ) ) {
+                                    peer->ability( "bionic_water_page", bio.id.str(), bio.uid, 1 );
+                                }
+                                if( peer->target_sites.empty() ) {
+                                    ImGui::TextDisabled( "%s", picker.available ?
+                                        fp3d_ui::text( "No suitable containers on this page.", "本页没有可用的容器。" ) :
+                                        fp3d_ui::text( "No suitable corpses on this page.", "本页没有可取水的遗体。" ) );
+                                }
+                            } else if( peer->target_sites.empty() ) {
                                 ImGui::TextDisabled( "%s", fp3d_ui::text( "No valid nearby targets.", "附近没有可用目标。" ) );
                             }
                             for( size_t j = 0; j < peer->target_sites.size(); ++j ) {
@@ -5806,20 +5798,48 @@ class panel : public cataimgui::window
                     }
                     if( bio.socket && !bio.powered ) {
                         if( peer && !bio.has_weapon ) {
-                            ImGui::BeginDisabled( bio.candidates.empty() );
-                            if( ImGui::BeginCombo( "##implant_weapon", fp3d_ui::text( "Equip Weapon", "安装武器" ) ) ) {
-                                for( size_t j = 0; j < bio.candidates.size(); ++j ) {
-                                    ImGui::PushID( static_cast<int>( j ) );
-                                    if( ImGui::Selectable( bio.candidates[j].c_str() ) ) {
-                                        peer->ability( "bionic_weapon", bio.id.str(), bio.uid, static_cast<int>( j ) );
-                                    }
-                                    ImGui::PopID();
+                            if( bio.paged_weapons && bio.weapon_page < 0 ) {
+                                if( yellow_button( fp3d_ui::text( "Equip Weapon", "安装武器" ) ) ) {
+                                    peer->ability( "bionic_weapons", bio.id.str(), bio.uid, 0 );
                                 }
-                                ImGui::EndCombo();
-                            }
-                            ImGui::EndDisabled();
-                            if( bio.candidates.empty() ) {
-                                ImGui::TextDisabled( "%s", fp3d_ui::text( "No compatible weapon carried.", "未携带兼容武器。" ) );
+                            } else {
+                                if( bio.paged_weapons ) {
+                                    const auto request_page = [&]( int page ) {
+                                        peer->ability( "bionic_weapons", bio.id.str(), bio.uid, page );
+                                    };
+                                    if( bio.weapon_page > 0 ) {
+                                        if( ImGui::Button( fp3d_ui::text( "Previous page", "上一页" ) ) ) {
+                                            request_page( bio.weapon_page - 1 );
+                                        }
+                                        ImGui::SameLine();
+                                    }
+                                    ImGui::Text( fp3d_ui::text( "Page %d", "第 %d 页" ), bio.weapon_page + 1 );
+                                    if( bio.more_weapons ) {
+                                        ImGui::SameLine();
+                                        if( ImGui::Button( fp3d_ui::text( "Next page", "下一页" ) ) ) {
+                                            request_page( bio.weapon_page + 1 );
+                                        }
+                                    }
+                                    ImGui::SameLine();
+                                    if( ImGui::Button( fp3d_ui::text( "Cancel", "取消" ) ) ) {
+                                        request_page( -1 );
+                                    }
+                                }
+                                if( bio.candidates.empty() ) {
+                                    ImGui::TextDisabled( "%s", bio.weapon_page > 0 ?
+                                                         fp3d_ui::text( "Page empty.", "本页已空。" ) :
+                                                         fp3d_ui::text( "No compatible weapon carried.", "未携带兼容武器。" ) );
+                                } else if( ImGui::BeginCombo( "##implant_weapon", fp3d_ui::text( "Equip Weapon", "安装武器" ) ) ) {
+                                    for( size_t j = 0; j < bio.candidates.size(); ++j ) {
+                                        // A refresh between mouse down and release must not select a replacement.
+                                        ImGui::PushID( std::to_string( bio.paged_weapons ? bio.weapon_ids[j] : j ).c_str() );
+                                        if( ImGui::Selectable( bio.candidates[j].c_str() ) ) {
+                                            peer->ability( "bionic_weapon", bio.id.str(), bio.uid, static_cast<int>( j ) );
+                                        }
+                                        ImGui::PopID();
+                                    }
+                                    ImGui::EndCombo();
+                                }
                             }
                         } else if( yellow_button( bio.has_weapon ? fp3d_ui::text( "Unequip Weapon", "卸下武器" ) :
                                                   fp3d_ui::text( "Equip Weapon", "安装武器" ) ) ) {
@@ -6839,8 +6859,20 @@ class panel : public cataimgui::window
                     ImGui::Separator();
                     compatible( ACTION_OPTIONS, fp3d_ui::text( "Game Settings", "游戏设置" ) );
                     if( peer ) {
+                        const auto focus = std::exchange( peer->focus_setting, ACTION_NULL );
+                        if( focus == ACTION_AUTOPICKUP ) {
+                            ImGui::SetScrollHereY( 0.f );
+                            ImGui::SetNextItemOpen( true );
+                        }
                         guest_pickup_rules();
+                        if( focus == ACTION_AUTONOTES ) {
+                            ImGui::SetScrollHereY( 0.f );
+                        }
                         guest_note_rules();
+                        if( focus == ACTION_COLOR ) {
+                            ImGui::SetScrollHereY( 0.f );
+                            ImGui::SetNextItemOpen( true );
+                        }
                     } else {
                         compatible( ACTION_AUTOPICKUP, fp3d_ui::text( "Auto Pickup Rules", "自动拾取规则" ) );
                         compatible( ACTION_AUTONOTES, fp3d_ui::text( "Auto Note Rules", "自动标记规则" ) );
@@ -6853,13 +6885,14 @@ class panel : public cataimgui::window
                     } else {
                         compatible( ACTION_COLOR, fp3d_ui::text( "Color Settings", "颜色设置" ) );
                     }
-                    if( peer && world_generator && world_generator->active_world ) {
+                    if( peer && !peer->room_mods.empty() ) {
                         palette::title( fp3d_ui::text( "Active World Mods", "当前世界模组" ) );
-                        for( const auto &id : world_generator->active_world->active_mod_order ) {
+                        for( const auto &id : peer->room_mods ) {
                             ImGui::TextWrapped( "%s", id.is_valid() ? id->name().c_str() : id.str().c_str() );
                         }
                     }
-                    compatible( ACTION_WORLD_MODS, fp3d_ui::text( "Active World Mods", "当前世界模组" ) );
+                    compatible( ACTION_WORLD_MODS, peer ? fp3d_ui::text( "Browse active mods", "浏览当前模组" ) :
+                                fp3d_ui::text( "Active World Mods", "当前世界模组" ) );
                     compatible( ACTION_HELP, fp3d_ui::text( "Help", "帮助" ) );
                 }
             }
@@ -7079,52 +7112,35 @@ class panel : public cataimgui::window
             for( size_t i = 0; i < hud.slots.size(); ++i ) {
                 ImGui::TextWrapped( "%d  %s", static_cast<int>( i + 1 ), hud.slots[i].c_str() );
             }
-            if( peer && ( show_minimap || layout.sidebar_name.empty() ) && peer->minimap[19 * 65 + 32] ) {
-                ImGui::Separator();
-                palette::title( fp3d_ui::text( "Pixel Minimap", "像素小地图" ) );
-                const float step = std::min( 5 * scale, ImGui::GetContentRegionAvail().x / 65 );
-                const auto origin = ImGui::GetCursorScreenPos();
-                const int brightness = get_option<int>( "PIXEL_MINIMAP_BRIGHTNESS" );
-                const auto pixel = [&]( size_t i ) -> ImU32 {
-                    const auto kind = peer->minimap[i];
-                    if( !kind ) {
-                        return IM_COL32( 18, 20, 23, 255 );
-                    }
-                    auto color = curses_color_to_SDL( peer->minimap_colors[i] );
-                    if( kind == 1 ) {
-                        color = color_pixel_darken( color_pixel_grayscale( color ) );
-                    } else if( kind == 2 || kind == 3 ) {
-                        if( peer->minimap_nv ) {
-                            color = kind == 3 ? color_pixel_nightvision( color ) : color_pixel_overexposed( color );
-                        } else if( kind == 3 ) {
-                            color = color_pixel_grayscale( color );
-                        }
-                        color = adjust_color_brightness( color, brightness );
-                    }
-                    return IM_COL32( color.r, color.g, color.b, 255 );
-                };
-                for( int y = 0; y < 39; ++y ) {
-                    for( int x = 0; x < 65; ++x ) {
-                        ImGui::GetWindowDrawList()->AddRectFilled(
-                            ImVec2( origin.x + x * step, origin.y + y * step ),
-                            ImVec2( origin.x + ( x + 1 ) * step, origin.y + ( y + 1 ) * step ),
-                            pixel( y * 65 + x ) );
-                    }
-                }
-                ImGui::Dummy( ImVec2( 65 * step, 39 * step ) );
-            }
-            if( !peer && show_minimap && tilecontext ) {
+            const bool show_map = peer ? ( show_minimap || layout.sidebar_name.empty() ) &&
+                                  !peer->minimap.actors.empty() : show_minimap && tilecontext;
+            const auto &renderer = panel_renderer ? *panel_renderer : get_sdl_renderer();
+            if( show_map && renderer ) {
                 constexpr int map_width = 320;
                 constexpr int map_height = 192;
                 if( !sidebar_minimap ) {
-                    sidebar_minimap = CreateTexture( get_sdl_renderer(), SDL_PIXELFORMAT_ARGB8888,
+                    sidebar_minimap = CreateTexture( renderer, SDL_PIXELFORMAT_ARGB8888,
                                                      SDL_TEXTUREACCESS_TARGET, map_width, map_height );
                 }
                 if( sidebar_minimap ) {
-                    if( !sidebar_minimap_ready ) {
-                        tilecontext->draw_minimap( point::zero, you.pos_bub( here ),
-                                                   map_width, map_height, sidebar_minimap.get() );
-                        sidebar_minimap_ready = true;
+                    // Redraw for both live motion and the native hostile beacon pulse.
+                    const auto now = std::chrono::steady_clock::now();
+                    if( now >= redraw_minimap ) {
+                        redraw_minimap = now + std::chrono::milliseconds( 80 );
+                        if( peer ) {
+                            if( !observed_map ) {
+                                sidebar_geometry = std::make_unique<DefaultGeometryRenderer>();
+                                observed_map = std::make_unique<pixel_minimap>( renderer, sidebar_geometry );
+                                observed_map->set_settings( pixel_minimap_settings::from_options() );
+                            }
+                            observed_map->set_type( tilecontext && tilecontext->is_isometric() ?
+                                                    pixel_minimap_type::iso : pixel_minimap_type::ortho );
+                            observed_map->draw_observed( { 0, 0, map_width, map_height }, peer->minimap,
+                                                         sidebar_minimap.get() );
+                        } else {
+                            tilecontext->draw_minimap( point::zero, you.pos_bub( here ),
+                                                       map_width, map_height, sidebar_minimap.get() );
+                        }
                     }
                     ImGui::Separator();
                     palette::title( fp3d_ui::text( "Pixel Minimap", "像素小地图" ) );
@@ -7202,7 +7218,8 @@ class panel : public cataimgui::window
 
         void compatible( action_id action, const char *label ) {
             if( peer ) {
-                if( ( action == ACTION_KEYBINDINGS || action == ACTION_OPTIONS || action == ACTION_HELP ) &&
+                if( ( action == ACTION_KEYBINDINGS || action == ACTION_OPTIONS || action == ACTION_HELP ||
+                      ( action == ACTION_WORLD_MODS && !peer->room_mods.empty() ) ) &&
                     yellow_button( label ) ) {
                     peer->local_menu = action;
                 }
@@ -7621,7 +7638,73 @@ class panel : public cataimgui::window
                         ImGui::PushID( static_cast<int>( i ) );
                         ImGui::BeginDisabled( !option.enabled );
                         if( peer_use ) {
-                            if( yellow_button( option.name.c_str(), ImVec2( -1, 38 * scale ) ) ) {
+                            const auto index = *peer->use_index;
+                            if( option.method == "treat" || option.method == "pitch" ||
+                                option.method == "spell" || option.method == "mend" ||
+                                option.method == "repair" ) {
+                                ImGui::SetNextItemWidth( -1 );
+                                if( ImGui::BeginCombo( "##use_choices", option.name.c_str() ) ) {
+                                    if( option.method == "treat" ) {
+                                        peer_treat_choices( index );
+                                    } else if( option.method == "pitch" ) {
+                                        peer_pitch_choices( index );
+                                    } else if( option.method == "spell" ) {
+                                        peer_spell_choices( index );
+                                    } else if( option.method == "repair" && peer->repair_picker ) {
+                                        peer_repair_choices( index );
+                                    } else if( option.method == "repair" ) {
+                                        for( size_t n = 0; n < peer->details.size(); ++n ) {
+                                            if( peer->details[n].repair_tool == static_cast<int>( index ) ) {
+                                                ImGui::PushID( static_cast<int>( n ) );
+                                                if( ImGui::Selectable( view.entries[n].name.c_str() ) ) {
+                                                    peer->request( n, "repair", static_cast<int>( index ) );
+                                                }
+                                                ImGui::PopID();
+                                            }
+                                        }
+                                    } else {
+                                        peer_mend_choices( index );
+                                    }
+                                    ImGui::EndCombo();
+                                }
+                                if( !peer->pending.empty() ) {
+                                    ImGui::CloseCurrentPopup();
+                                }
+                            } else if( const auto it = peer->deployments.find( option.method ); it != peer->deployments.end() ) {
+                                ImGui::SetNextItemWidth( -1 );
+                                if( ImGui::BeginCombo( "##deploy", option.name.c_str() ) ) {
+                                    const auto &menu = it->second;
+                                    if( menu.heading ) {
+                                        ImGui::TextUnformatted( fp3d_ui::text( "Light angle clockwise from east",
+                                                                                 "灯光角度（自东顺时针）" ) );
+                                        ImGui::SetNextItemWidth( -1 );
+                                        ImGui::SliderInt( "##heading", &deployment_heading, 0, 359 );
+                                    }
+                                    for( size_t n = 0; n < menu.sites.size(); ++n ) {
+                                        const auto &[label, fall] = menu.sites[n];
+                                        ImGui::PushID( static_cast<int>( n ) );
+                                        bool selected_site = false;
+                                        if( fall > 0 ) {
+                                            if( ImGui::BeginMenu( label.c_str() ) ) {
+                                                ImGui::Text( fp3d_ui::text( "It will fall %d storeys.", "物品将坠落 %d 层。" ), fall );
+                                                selected_site = ImGui::MenuItem( fp3d_ui::text( "Deploy anyway", "确认部署" ) );
+                                                ImGui::EndMenu();
+                                            }
+                                        } else {
+                                            selected_site = ImGui::Selectable( label.c_str() );
+                                        }
+                                        if( selected_site ) {
+                                            peer->request( *peer->use_index, option.method, static_cast<int>( n ),
+                                                           menu.heading ? deployment_heading : -1 );
+                                        }
+                                        ImGui::PopID();
+                                    }
+                                    ImGui::EndCombo();
+                                }
+                                if( !peer->pending.empty() ) {
+                                    ImGui::CloseCurrentPopup();
+                                }
+                            } else if( yellow_button( option.name.c_str(), ImVec2( -1, 38 * scale ) ) ) {
                                 const bool browse = option.method == "document_page" || option.method == "robot_page";
                                 peer->request( *peer->use_index, option.method, browse ? 0 : -1 );
                                 ImGui::CloseCurrentPopup();
@@ -7767,6 +7850,9 @@ class panel : public cataimgui::window
             if( peer && !bench.active && !ImGui::IsMouseDown( ImGuiMouseButton_Left ) &&
                 !ImGui::IsPopupOpen( nullptr, ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel ) &&
                 !ImGui::IsDragDropActive() && peer->apply_items( view, selected ) ) {
+                if( !peer->feedback.empty() ) {
+                    action_message = peer->feedback;
+                }
                 double_click_row.reset();
                 marquee.reset();
                 marquee_origin.reset();
@@ -7868,7 +7954,8 @@ class panel : public cataimgui::window
                int initial_page, item_location initial_use = {},
                std::optional<tripoint_abs_ms> pickup_position = std::nullopt,
                std::shared_ptr<fp3d_multiplayer::inventory_snapshot> remote = {},
-               bool cargo_only = false, bool realtime_panel = false ) :
+               bool cargo_only = false, bool realtime_panel = false,
+               const SDL_Renderer_Ptr *renderer = nullptr ) :
             cataimgui::window( fp3d_ui::text( "Survival Menu", "生存面板" ),
                            ImGuiWindowFlags_NoTitleBar ),
             you( player ), here( current_map ),
@@ -7879,6 +7966,7 @@ class panel : public cataimgui::window
             cabin_cargo( cargo_only ),
             live_world( realtime_panel ),
             background( peer || live_world ? nullptr : fp3d_compositor::copy_view() ) {
+            panel_renderer = renderer;
             // Keep ImGui popup windows above their parent panel.
             force_to_back = true;
             use_default_theme = false;
@@ -7898,6 +7986,8 @@ class panel : public cataimgui::window
                 if( peer->selected_source ) {
                     show_pickup_source( *peer->selected_source, peer->completed_source.has_value() );
                 }
+                // Source changes normally clear selection. Page turns restore it afterwards.
+                selected = std::move( peer->page_selection );
                 action_message = peer->feedback;
                 details_text = std::move( peer->description );
                 open_details = !details_text.empty();
@@ -8023,6 +8113,117 @@ class panel : public cataimgui::window
                 }
             }
             bench.open();
+        }
+
+        void peer_treat_choices( size_t index ) {
+            const auto *remote = &peer->details[index];
+            const auto &parts = peer->profile.parts;
+            for( const auto &part : remote->treatment ) {
+                const auto found = std::find( parts.begin(), parts.end(), part );
+                if( found != parts.end() && ImGui::MenuItem( body_part_name( part ).c_str() ) ) {
+                    peer->request( index, "treat", static_cast<int>( found - parts.begin() ) );
+                }
+            }
+        }
+
+        void peer_pitch_choices( size_t index ) {
+            const auto *remote = &peer->details[index];
+            for( size_t i = 0; i < remote->tent_directions.size(); ++i ) {
+                if( ImGui::MenuItem( remote->tent_directions[i].c_str() ) ) {
+                    peer->request( index, "pitch", static_cast<int>( i ) );
+                }
+            }
+        }
+
+        void peer_spell_choices( size_t index ) {
+            const auto *remote = &peer->details[index];
+            if( remote->study_page || remote->more_study ) {
+                ImGui::TextDisabled( fp3d_ui::text( "Page %d", "第 %d 页" ), remote->study_page + 1 );
+                if( ImGui::MenuItem( fp3d_ui::text( "Previous", "上一页" ), nullptr, false,
+                                     remote->study_page > 0 ) ) {
+                    peer->request( index, "action_page", -1 );
+                }
+                if( ImGui::MenuItem( fp3d_ui::text( "Next", "下一页" ), nullptr, false,
+                                     remote->more_study ) ) {
+                    peer->request( index, "action_page", 1 );
+                }
+            }
+            for( size_t i = 0; i < remote->spells.size(); ++i ) {
+                const int row = static_cast<int>( i );
+                const auto &spell = remote->spells[i];
+                ImGui::PushID( row );
+                if( spell.known || !spell.consent.empty() ) {
+                    if( ImGui::BeginMenu( spell.title.c_str() ) ) {
+                        if( spell.known ) {
+                            for( const int duration : { 30, 60, 120, 240, 480, 0 } ) {
+                                const std::string label = duration ?
+                                                          realtime::work_time_text( duration * 6000LL ) :
+                                                          fp3d_ui::text( "Until next level", "直到法术升级" );
+                                if( ImGui::MenuItem( label.c_str() ) ) {
+                                    peer->request( index, "spell", row, duration );
+                                }
+                            }
+                        } else {
+                            ImGui::PushTextWrapPos( ImGui::GetFontSize() * 24 );
+                            ImGui::TextUnformatted( spell.consent.c_str() );
+                            ImGui::PopTextWrapPos();
+                            if( ImGui::MenuItem( fp3d_ui::text( "Accept class and learn", "接受职业变更并学习" ) ) ) {
+                                peer->request( index, "accept_spell_class", row, 0 );
+                            }
+                        }
+                        ImGui::EndMenu();
+                    }
+                } else if( ImGui::MenuItem( spell.title.c_str() ) ) {
+                    peer->request( index, "spell", row, 0 );
+                }
+                ImGui::PopID();
+            }
+        }
+
+        void peer_repair_choices( size_t index ) {
+            const auto &menu = *peer->repair_picker;
+            ImGui::TextDisabled( fp3d_ui::text( "Page %d", "第 %d 页" ), menu.page + 1 );
+            if( menu.page && ImGui::Selectable( fp3d_ui::text( "Previous page", "上一页" ) ) ) {
+                peer->request( index, "repair_page", -1 );
+            }
+            if( menu.more && ImGui::Selectable( fp3d_ui::text( "Next page", "下一页" ) ) ) {
+                peer->request( index, "repair_page", 1 );
+            }
+            for( size_t n = 0; n < menu.rows.size(); ++n ) {
+                const auto &row = menu.rows[n];
+                ImGui::PushID( static_cast<int>( n ) );
+                if( !row.materials ) {
+                    ImGui::TextDisabled( fp3d_ui::text( "%s (missing materials)", "%s（材料不足）" ), row.name.c_str() );
+                } else if( row.repeat ) {
+                    if( ImGui::BeginMenu( row.name.c_str() ) ) {
+                        if( ImGui::MenuItem( fp3d_ui::text( "Repair once", "修理一次" ) ) ) {
+                            peer->request( index, "repair_once", static_cast<int>( n ) );
+                        }
+                        ImGui::Separator();
+                        ImGui::TextWrapped( "%s", fp3d_ui::text(
+                            "Each attempt can use materials or damage the clothing. Stop when mended or after damage.",
+                            "每次尝试都可能消耗材料或损坏衣物。修好或进一步损坏时停止。" ) );
+                        if( ImGui::MenuItem( fp3d_ui::text( "Confirm repeated mending", "确认连续修补" ) ) ) {
+                            peer->request( index, "repair_repeat", static_cast<int>( n ) );
+                        }
+                        ImGui::EndMenu();
+                    }
+                } else if( ImGui::Selectable( row.name.c_str() ) ) {
+                    peer->request( index, "repair_once", static_cast<int>( n ) );
+                }
+                ImGui::PopID();
+            }
+        }
+
+        void peer_mend_choices( size_t index ) {
+            const auto *remote = &peer->details[index];
+            for( size_t i = 0; i < remote->fixes.size(); ++i ) {
+                ImGui::PushID( static_cast<int>( i ) );
+                if( ImGui::MenuItem( remote->fixes[i].c_str() ) ) {
+                    peer->request( index, "mend", static_cast<int>( i ) );
+                }
+                ImGui::PopID();
+            }
         }
 
         bool draw_peer_gunmod_options( size_t index ) {
@@ -8490,10 +8691,10 @@ std::unique_ptr<cataimgui::window> create( avatar &you, map &here, int scale_per
 }
 
 std::unique_ptr<cataimgui::window> open_peer_inventory(
-    const std::shared_ptr<fp3d_multiplayer::inventory_snapshot> &snapshot )
+    const std::shared_ptr<fp3d_multiplayer::inventory_snapshot> &snapshot, const SDL_Renderer_Ptr *renderer )
 {
     auto menu = std::make_unique<panel>( get_avatar(), get_map(), false, 0, item_location(),
-                                        std::nullopt, snapshot );
+                                        std::nullopt, snapshot, false, false, renderer );
     menu->open_live_world();
     return menu;
 }

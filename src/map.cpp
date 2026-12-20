@@ -3817,12 +3817,15 @@ bool map::mop_spills( const tripoint_bub_ms &p )
 
     if( !has_flag( ter_furn_flag::TFLAG_LIQUIDCONT, p ) ) {
         map_stack items = i_at( p );
-        auto new_end = std::remove_if( items.begin(), items.end(), []( const item & it ) {
-            return it.made_of( phase_id::LIQUID );
-        } );
-        retval = new_end != items.end();
-        while( new_end != items.end() ) {
-            new_end = items.erase( new_end );
+        // Compacting the stack moves unrelated objects into the spill's slot
+        // and invalidates live item_locations, including the kit being deployed.
+        for( auto it = items.begin(); it != items.end(); ) {
+            if( it->made_of( phase_id::LIQUID ) ) {
+                it = items.erase( it );
+                retval = true;
+            } else {
+                ++it;
+            }
         }
     }
 

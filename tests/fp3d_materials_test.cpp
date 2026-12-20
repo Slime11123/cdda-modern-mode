@@ -1153,7 +1153,8 @@ TEST_CASE( "fp3d_npc_body_size_ignores_wide_equipment_canvas", "[fp3d][materials
     REQUIRE( std::filesystem::create_directory( path ) );
     on_out_of_scope remove_fixture( [&] {
         TILESETS.erase( id );
-        for( const char *file : { "tileset.txt", "tile_config.json", "body.bmp", "gear.bmp", "arc.bmp" } ) {
+        for( const char *file : { "tileset.txt", "tile_config.json", "body.bmp", "gear.bmp", "arc.bmp",
+                                  "shadow.bmp", "baked.bmp" } ) {
             std::filesystem::remove( path / file );
         }
         std::filesystem::remove( path );
@@ -1172,7 +1173,11 @@ TEST_CASE( "fp3d_npc_body_size_ignores_wide_equipment_canvas", "[fp3d][materials
                            "mon_zombie_plated", "mon_zombie_hulk", "mon_bear",
                            "mon_zombie_brute_shocker", "mon_zombie_nullfield"], "fg": 2},
                    {"id": "mon_fp3d_arcs", "animated": true,
-                    "fg": [{"weight": 2, "sprite": 2}, {"weight": 1, "sprite": 1}]}]}
+                    "fg": [{"weight": 2, "sprite": 2}, {"weight": 1, "sprite": 1}]}]},
+        {"file": "shadow.bmp", "tiles": [
+          {"id": ["mon_fp3d_shadow", "mon_mi_go", "fp3d_shadow_item"], "fg": 0, "bg": 3}
+        ]},
+        {"file": "baked.bmp", "tiles": [{"id": "mon_fp3d_baked", "fg": 4}]}
       ]
     })json";
     const auto write_sprite = [&]( int size, const SDL_Rect &rect, const char *file ) {
@@ -1185,6 +1190,17 @@ TEST_CASE( "fp3d_npc_body_size_ignores_wide_equipment_canvas", "[fp3d][materials
     write_sprite( 32, { 9, 4, 14, 26 }, "body.bmp" );
     write_sprite( 64, { 49, 2, 4, 45 }, "gear.bmp" );
     write_sprite( 64, { 25, 32, 14, 32 }, "arc.bmp" );
+    SDL_Surface_Ptr shadow( SDL_CreateSurface( 32, 32, SDL_PIXELFORMAT_RGBA32 ) );
+    REQUIRE( shadow );
+    const SDL_Rect footprint{ 1, 25, 30, 5 };
+    REQUIRE( SDL_FillSurfaceRect( shadow.get(), nullptr, 0 ) );
+    REQUIRE( SDL_FillSurfaceRect( shadow.get(), &footprint,
+                                 SDL_MapSurfaceRGBA( shadow.get(), 0, 0, 0, 115 ) ) );
+    REQUIRE( SDL_SaveBMP( shadow.get(), ( path / "shadow.bmp" ).string().c_str() ) );
+    const SDL_Rect torso{ 9, 4, 14, 26 };
+    REQUIRE( SDL_FillSurfaceRect( shadow.get(), &torso,
+                                 SDL_MapSurfaceRGBA( shadow.get(), 0, 0, 0, 255 ) ) );
+    REQUIRE( SDL_SaveBMP( shadow.get(), ( path / "baked.bmp" ).string().c_str() ) );
     SDL_Surface_Ptr screen( SDL_CreateSurface( 128, 128, SDL_PIXELFORMAT_RGBA32 ) );
     REQUIRE( screen );
     SDL_Renderer_Ptr renderer( SDL_CreateSoftwareRenderer( screen.get() ) );
@@ -1258,6 +1274,35 @@ TEST_CASE( "fp3d_npc_body_size_ignores_wide_equipment_canvas", "[fp3d][materials
     scene.sprites = { monster };
     prepare( scene );
     CHECK( projected_body( monster ).first < body.first * .94f );
+
+    SECTION( "Only monster footprints disappear from the atlas and picking mask" ) {
+        fp3d_models::active.store( fp3d_models::pack::undead );
+        const auto *clean = sprite_alpha( monster, 0 );
+        REQUIRE( clean );
+        const auto original = clean->pixels;
+        monster.id = "mon_fp3d_shadow";
+        auto item = monster;
+        item.id = "fp3d_shadow_item";
+        item.kind = fp3d_snapshot::sprite_kind::item;
+        auto fitted = monster;
+        fitted.id = "mon_mi_go";
+        auto baked = monster;
+        baked.id = "mon_fp3d_baked";
+        scene.sprites = { monster, item, fitted, baked };
+        prepare( scene );
+        const auto *body_mask = sprite_alpha( monster, 0 );
+        const auto *item_mask = sprite_alpha( item, 0 );
+        REQUIRE( body_mask );
+        REQUIRE( item_mask );
+        CHECK( ( body_mask->pixels == original ) );
+        CHECK( item_mask->opaque( 8, 52 ) );
+        const auto *baked_mask = sprite_alpha( baked, 0 );
+        REQUIRE( baked_mask );
+        CHECK_FALSE( baked_mask->opaque( 8, 52 ) );
+        CHECK( baked_mask->opaque( 32, 52 ) );
+        const auto quad = sprite_billboard( fitted, sprite_frame_uv( fitted, 0, 0 ) );
+        CHECK( quad.right - quad.left < .65f * ( quad.top - quad.bottom ) );
+    }
 
     monster.id = "mon_fp3d_arcs";
     scene.sprites = { monster };

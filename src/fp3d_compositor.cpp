@@ -2120,12 +2120,14 @@ std::optional<fp3d_targeting::target> overhead_context_target()
     if( !position ) {
         return std::nullopt;
     }
-    if( peer_session ) {
-        return fp3d_targeting::cutaway_tile_target( *latest_scene, *position );
-    }
+    // Keep the actual ray hit for both observers. The cutaway fallback can
+    // choose a different component (for example the seat below an opaque roof).
     auto picked = interaction_target();
     if( picked && picked->position == *position ) {
         return picked;
+    }
+    if( peer_session ) {
+        return fp3d_targeting::cutaway_tile_target( *latest_scene, *position );
     }
     const auto frame = targeting_view();
     if( frame && frame->structure_opacity < 1.f ) {
@@ -2609,6 +2611,7 @@ const std::vector<fp3d_hud::data::message_entry> &target_details( std::string *i
         target->position != previous->position || target->type != previous->type ||
         target->creature_entity_id != previous->creature_entity_id ||
         target->id != previous->id || target->vehicle_part != previous->vehicle_part ||
+        target->vehicle_entity_id != previous->vehicle_entity_id ||
         target->vehicle_origin != previous->vehicle_origin ) {
         lines = fp3d_hud::inspect( get_avatar(), get_map(), *target );
         sprite.clear();

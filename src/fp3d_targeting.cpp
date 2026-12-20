@@ -640,6 +640,7 @@ std::optional<target> ray( const fp3d_snapshot::scene_snapshot &scene, float yaw
             }
             result = target{ scene.origin, part.native_position, kind::vehicle, part.id,
                              outline, part.index, car.origin, part.mount_x, part.mount_y };
+            result->vehicle_entity_id = car.realtime_entity_id;
         }
     }
     float nearest_sprite = reach + .001f;
@@ -836,16 +837,14 @@ std::optional<target> cutaway_tile_target( const fp3d_snapshot::scene_snapshot &
             }
         }
     }
-    if( best_part && best_rank > 0 ) {
-        return target{ scene.origin, position, kind::vehicle, best_part->id, std::nullopt,
+    if( best_part && ( best_rank > 0 || !item ) ) {
+        target result{ scene.origin, position, kind::vehicle, best_part->id, std::nullopt,
                        best_part->index, best_car->origin, best_part->mount_x, best_part->mount_y };
+        result.vehicle_entity_id = best_car->realtime_entity_id;
+        return result;
     }
     if( item ) {
         return item;
-    }
-    if( best_part ) {
-        return target{ scene.origin, position, kind::vehicle, best_part->id, std::nullopt,
-                       best_part->index, best_car->origin, best_part->mount_x, best_part->mount_y };
     }
     return target{ scene.origin, position, kind::terrain, tile->terrain };
 }

@@ -105,6 +105,40 @@ SDL_Color get_map_color_at( const tripoint_bub_ms &p )
     return curses_color_to_SDL( here.ter( p )->color() );
 }
 
+void beacon_pulse( const pixel_minimap_settings &settings, int &flicker, int &mixture )
+{
+    //handles the enemy faction red highlights
+    //this value should be divisible by 200
+    const int indicator_length = settings.beacon_blink_interval * 200; //default is 2000 ms, 2 seconds
+
+    flicker = 100;
+    mixture = 0;
+
+    if( indicator_length > 0 ) {
+        const float t = get_animation_phase( 2 * indicator_length );
+        const float s = std::sin( 2 * M_PI * t );
+
+        flicker = lerp_clamped( 25, 100, std::abs( s ) );
+        mixture = lerp_clamped( 0, 100, std::max( s, 0.0f ) );
+    }
+}
+
+SDL_Color hostile_color( SDL_Color color, int flicker, int mixture )
+{
+    const SDL_Color red_pixel{ 0xff, 0, 0, 0xff };
+    return adjust_color_brightness( mix_colors( color, red_pixel, mixture ), flicker );
+}
+
+SDL_Color lit_pixel( SDL_Color color, bool low, bool nv, int brightness )
+{
+    if( nv ) {
+        color = low ? color_pixel_nightvision( color ) : color_pixel_overexposed( color );
+    } else if( low ) {
+        color = color_pixel_grayscale( color );
+    }
+    return adjust_color_brightness( color, brightness );
+}
+
 SDL_Color get_critter_color( Creature *critter, int flicker, int mixture )
 {
     SDL_Color result = curses_color_to_SDL( critter->symbol_color() );
@@ -114,8 +148,7 @@ SDL_Color get_critter_color( Creature *critter, int flicker, int mixture )
         const monster_attitude matt = m->attitude( &get_player_character() );
 
         if( MATT_ATTACK == matt || MATT_FOLLOW == matt ) {
-            const SDL_Color red_pixel = SDL_Color{ 0xFF, 0x0, 0x0, 0xFF };
-            result = adjust_color_brightness( mix_colors( result, red_pixel, mixture ), flicker );
+            result = hostile_color( result, flicker, mixture );
         }
     }
 
@@ -364,20 +397,8 @@ void pixel_minimap::update_cache_at( const tripoint_bub_sm &sm_pos )
                 // TODO: Map memory?
                 color = { Uint8( pixel_minimap_r ), Uint8( pixel_minimap_g ), Uint8( pixel_minimap_b ), Uint8( pixel_minimap_a ) };
             } else {
-                color = get_map_color_at( p );
-
-                //color terrain according to lighting conditions
-                if( nv_goggle ) {
-                    if( lighting == lit_level::LOW ) {
-                        color = color_pixel_nightvision( color );
-                    } else if( lighting != lit_level::DARK && lighting != lit_level::BLANK ) {
-                        color = color_pixel_overexposed( color );
-                    }
-                } else if( lighting == lit_level::LOW ) {
-                    color = color_pixel_grayscale( color );
-                }
-
-                color = adjust_color_brightness( color, settings.brightness );
+                color = lit_pixel( get_map_color_at( p ), lighting == lit_level::LOW, nv_goggle,
+                                   settings.brightness );
             }
 
             SDL_Color &current_color = cache_item.color_at( { x, y } );
@@ -425,9 +446,9 @@ void pixel_minimap::process_cache( const tripoint_bub_ms &center )
     flush_cache_updates();
 }
 
-void pixel_minimap::set_screen_rect( const SDL_Rect &screen_rect )
+void pixel_minimap::set_screen_rect( const SDL_Rect &screen_rect, bool use_cache )
 {
-    if( this->screen_rect == screen_rect && main_tex && tex_pool && projector ) {
+    if( this->screen_rect == screen_rect && main_tex && ( !use_cache || tex_pool ) && projector ) {
         return;
     }
 
@@ -466,6 +487,10 @@ void pixel_minimap::set_screen_rect( const SDL_Rect &screen_rect )
     }
 
     cache.clear();
+    if( !use_cache ) {
+        tex_pool.reset();
+        return;
+    }
 
     const point chunk_size = projector->get_tiles_size( { SEEX, SEEY } );
 
@@ -494,7 +519,11 @@ void pixel_minimap::render( const tripoint_bub_ms &center, SDL_Texture *output )
 
     render_cache( center );
     render_critters( center );
+    blit( output );
+}
 
+void pixel_minimap::blit( SDL_Texture *output )
+{
     if( output ) {
         if( SDL_SetRenderTarget( renderer.get(), output ) ) {
             SetRenderDrawColor( renderer, pixel_minimap_r, pixel_minimap_g, pixel_minimap_b,
@@ -552,33 +581,62 @@ void pixel_minimap::render_cache( const tripoint_bub_ms &center )
     }
 }
 
+point pixel_minimap::beacon_extent() const
+{
+    return {
+        std::max<int>( projector->get_tile_size().x *settings.beacon_size / 2, 2 ),
+        std::max<int>( projector->get_tile_size().y *settings.beacon_size / 2, 2 )
+    };
+}
+
+void pixel_minimap::draw_observed( const SDL_Rect &area, const observed_minimap &frame,
+                                   SDL_Texture *output )
+{
+    if( !renderer || !output || drawing || area.w <= 0 || area.h <= 0 ) {
+        return;
+    }
+    restore_on_out_of_scope restore_drawing( drawing );
+    drawing = true;
+    SDL_Texture *const previous_target = SDL_GetRenderTarget( renderer.get() );
+    set_screen_rect( area, false );
+    if( !main_tex || !SDL_SetRenderTarget( renderer.get(), main_tex.get() ) ) {
+        return;
+    }
+    SetRenderDrawColor( renderer, pixel_minimap_r, pixel_minimap_g, pixel_minimap_b, pixel_minimap_a );
+    RenderClear( renderer );
+    const point center( total_tiles_count.x / 2, total_tiles_count.y / 2 );
+    for( const auto &tile : frame.tiles ) {
+        const point pos = projector->get_tile_pos( center + tile.offset, total_tiles_count );
+        const SDL_Color base = curses_color_to_SDL( tile.color );
+        const SDL_Color color = tile.remembered ? color_pixel_darken( color_pixel_grayscale( base ) ) :
+                                lit_pixel( base, tile.low, frame.night_vision, settings.brightness );
+        geometry->rect( renderer, pos, pixel_size.x, pixel_size.y, color );
+    }
+    int flicker, mixture;
+    beacon_pulse( settings, flicker, mixture );
+    const point size = beacon_extent();
+    for( const auto &actor : frame.actors ) {
+        const point pos = projector->get_tile_pos( center + actor.offset, total_tiles_count );
+        const SDL_Color color = curses_color_to_SDL( actor.color );
+        draw_beacon( { pos.x, pos.y, size.x, size.y },
+                     actor.hostile ? hostile_color( color, flicker, mixture ) : color );
+    }
+    blit( output );
+    SDL_SetRenderTarget( renderer.get(), previous_target );
+}
+
 void pixel_minimap::render_critters( const tripoint_bub_ms &center )
 {
     const map &m = get_map();
 
-    //handles the enemy faction red highlights
-    //this value should be divisible by 200
-    const int indicator_length = settings.beacon_blink_interval * 200; //default is 2000 ms, 2 seconds
-
-    int flicker = 100;
-    int mixture = 0;
-
-    if( indicator_length > 0 ) {
-        const float t = get_animation_phase( 2 * indicator_length );
-        const float s = std::sin( 2 * M_PI * t );
-
-        flicker = lerp_clamped( 25, 100, std::abs( s ) );
-        mixture = lerp_clamped( 0, 100, std::max( s, 0.0f ) );
-    }
+    int flicker, mixture;
+    beacon_pulse( settings, flicker, mixture );
 
     const level_cache &access_cache = m.access_cache( center.z() );
 
     const point_rel_ms start( center.x() - total_tiles_count.x / 2,
                               center.y() - total_tiles_count.y / 2 );
-    const point beacon_size = {
-        std::max<int>( projector->get_tile_size().x *settings.beacon_size / 2, 2 ),
-        std::max<int>( projector->get_tile_size().y *settings.beacon_size / 2, 2 )
-    };
+    const point beacon_size = beacon_extent();
 
     creature_tracker &creatures = get_creature_tracker();
     for( int y = 0; y < total_tiles_count.y; y++ ) {

@@ -454,6 +454,7 @@ bool read_vehicles( const JsonObject &obj, int level, const visible_map &cells, 
         }
         auto car = std::make_shared<vehicle_view>();
         car->render_identity = id;
+        car->realtime_entity_id = id;
         car->origin = tripoint_abs_ms( row.get_int( 1 ), row.get_int( 2 ), level );
         car->angle_degrees = row.get_float( 3 );
         car->pivot_x = row.get_int( 4 );

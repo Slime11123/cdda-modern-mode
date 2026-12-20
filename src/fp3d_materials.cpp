@@ -271,6 +271,64 @@ bool paint_trimmed( SDL_Renderer *renderer, const SDL_Rect &slot, Uint8 *pixels,
     return painted;
 }
 
+using slot_pixels = std::array<Uint8, slot_size * slot_size * 4>;
+
+void replace_slot( SDL_Renderer *renderer, const SDL_Rect &slot, slot_pixels &rgba )
+{
+    SDL_Surface_Ptr surface( CreateSurfaceFromPixels( rgba.data(), slot_size, slot_size, 32,
+                             slot_size * 4, SDL_PIXELFORMAT_RGBA32 ) );
+    SDL_Texture_Ptr clean( surface ? SDL_CreateTextureFromSurface( renderer, surface.get() ) : nullptr );
+    if( clean ) {
+        SDL_SetTextureBlendMode( clean.get(), SDL_BLENDMODE_NONE );
+        RenderTexturePixels( renderer, clean.get(), nullptr, &slot );
+    }
+}
+
+bool remove_monster_shadow( slot_pixels &rgba )
+{
+    // Some packs bake a translucent footprint into the foreground. Require
+    // a solid body and a horizontal patch below it, not just antialiased edges.
+    int top = slot_size;
+    int bottom = -1;
+    for( int i = 0; i < slot_size * slot_size; ++i ) {
+        if( rgba[i * 4 + 3] >= 224 ) {
+            top = std::min( top, i / slot_size );
+            bottom = i / slot_size;
+        }
+    }
+    if( bottom < top ) {
+        return false;
+    }
+    const auto shadow = []( const Uint8 *p ) {
+        // Atlas RGB is premultiplied by alpha on the transparent target.
+        const auto [lo, hi] = std::minmax( { p[0], p[1], p[2] } );
+        return p[3] > 0 && p[3] <= 192 && hi * 255 <= 52 * p[3] + 255 &&
+               ( hi - lo ) * 255 <= 8 * p[3] + 255;
+    };
+    int first = slot_size;
+    int last = -1;
+    for( int y = ( top + bottom ) / 2; y < slot_size; ++y ) {
+        int run = 0;
+        for( int x = 0; x < slot_size; ++x ) {
+            run = shadow( &rgba[( y * slot_size + x ) * 4] ) ? run + 1 : 0;
+            if( run >= 4 ) {
+                first = std::min( first, y );
+                last = y;
+                break;
+            }
+        }
+    }
+    for( int y = first; y <= last; ++y ) {
+        for( int x = 0; x < slot_size; ++x ) {
+            auto *p = &rgba[( y * slot_size + x ) * 4];
+            if( shadow( p ) ) {
+                std::fill_n( p, 4, 0 );
+            }
+        }
+    }
+    return last >= first;
+}
+
 void remove_baked_tree_shadow( SDL_Renderer *renderer, const SDL_Rect &slot, bool young )
 {
     std::array<Uint8, slot_size * slot_size * 4> rgba{};
@@ -293,13 +351,7 @@ void remove_baked_tree_shadow( SDL_Renderer *renderer, const SDL_Rect &slot, boo
         }
     }
     if( changed ) {
-        SDL_Surface_Ptr surface( CreateSurfaceFromPixels( rgba.data(), slot_size, slot_size, 32,
-                                 slot_size * 4, SDL_PIXELFORMAT_RGBA32 ) );
-        SDL_Texture_Ptr clean( surface ? SDL_CreateTextureFromSurface( renderer, surface.get() ) : nullptr );
-        if( clean ) {
-            SDL_SetTextureBlendMode( clean.get(), SDL_BLENDMODE_NONE );
-            RenderTexturePixels( renderer, clean.get(), nullptr, &slot );
-        }
+        replace_slot( renderer, slot, rgba );
     }
 }
 
@@ -441,7 +493,12 @@ bool paint_sprite( const fp3d_snapshot::sprite &image, const SDL_Rect &slot,
         // tiles and keep their existing stable pick.
         const auto sprites = art_roll ? choose_sprites_at( tile, *art_roll ) :
                              choose_sprites( tile, seed );
-        const int background = image.kind == fp3d_snapshot::sprite_kind::held_item &&
+        // These packs use a separate ground shadow behind the monster body.
+        // Keep background-only art, overlays and other packs' coloured bases.
+        const bool monster_shadow = image.kind == fp3d_snapshot::sprite_kind::monster &&
+                                    layers.empty() && !( symbol && *symbol ) &&
+                                    ( fp3d_models::undead() || fp3d_models::family() );
+        const int background = ( image.kind == fp3d_snapshot::sprite_kind::held_item || monster_shadow ) &&
                                sprites.foreground >= 0 ? -1 : sprites.background;
         for( bool foreground : { false, true } ) {
             const int index = foreground ? sprites.foreground : background;
@@ -2272,7 +2329,9 @@ void prepare( const fp3d_snapshot::scene_snapshot &scene, const fp3d_snapshot::c
             std::array<Uint8, slot_size * slot_size * 4> pixels{};
             if( ReadRenderPixels( renderer, &slot, SDL_PIXELFORMAT_RGBA32,
                                       pixels.data(), slot_size * 4 ) == 0 ) {
-                if( potted_crop && fp3d_models::family() ) {
+                if( fit_monster ) {
+                    remove_monster_shadow( pixels );
+                } else if( potted_crop && fp3d_models::family() ) {
                     // The bloom is above row 15. Below it the stem overlaps
                     // the terracotta rim, so remove only pot and shadow pixels.
                     for( int y = 2; y < slot_size - 2; ++y ) {
@@ -2390,6 +2449,10 @@ void prepare( const fp3d_snapshot::scene_snapshot &scene, const fp3d_snapshot::c
             // Hover/picking only use this CPU bitmask; no per-frame readback.
             std::array<Uint8, slot_size * slot_size * 4> rgba{};
             if( ReadRenderPixels( renderer, &slot, SDL_PIXELFORMAT_RGBA32, rgba.data(), slot_size * 4 ) == 0 ) {
+                if( !fit_monster && !symbol && entry.image->kind == fp3d_snapshot::sprite_kind::monster &&
+                    remove_monster_shadow( rgba ) ) {
+                    replace_slot( renderer, slot, rgba );
+                }
                 sprite_alpha_mask mask;
                 const int inset = actor_body || symbol ? static_cast<int>( material_inset ) : 0;
                 const int span = slot_size - 2 * inset;

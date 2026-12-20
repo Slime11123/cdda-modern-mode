@@ -1,4 +1,5 @@
 #include "fp3d_menu.h"
+#include "fp3d_nearby.h"
 #include "game.h"
 #include "realtime_furniture.h"
 #include "realtime_fling.h"
@@ -9732,7 +9733,6 @@ game::vmenu_ret game::list_items( const std::vector<map_item_stack> &item_list )
 
         int iStartPos = 0;
         if( ground_items.empty() ) {
-            wnoutrefresh( w_items_border );
             mvwprintz( w_items, point( 2, 10 ), c_white, _( "You don't see any items around you!" ) );
         } else {
             werase( w_items );
@@ -9846,7 +9846,6 @@ game::vmenu_ret game::list_items( const std::vector<map_item_stack> &item_list )
                 draw_item_info( w_item_info, dummy );
             }
             draw_scrollbar( w_items_border, iActive, iMaxRows, iItemNum, point::south );
-            wnoutrefresh( w_items_border );
         }
 
         const bool bDrawLeft = ground_items.empty() || filtered_items.empty() || !activeItem;
@@ -9863,8 +9862,11 @@ game::vmenu_ret game::list_items( const std::vector<map_item_stack> &item_list )
             ui.set_cursor( w_items, point( 1, iActive - iStartPos ) );
         }
 
-        wnoutrefresh( w_items );
-        wnoutrefresh( w_item_info );
+        if( !fp3d_menu::enabled() ) {
+            wnoutrefresh( w_items_border );
+            wnoutrefresh( w_items );
+            wnoutrefresh( w_item_info );
+        }
     } );
 
     std::optional<tripoint_bub_ms> trail_start;
@@ -10169,6 +10171,12 @@ game::vmenu_ret game::list_items( const std::vector<map_item_stack> &item_list )
 
         ui_manager::redraw();
 
+#if defined(TILES) && defined(ENABLE_FP3D)
+        restore_on_out_of_scope restore_selection( fp3d_nearby::selection );
+        if( fp3d_menu::enabled() && trail_end ) {
+            fp3d_nearby::selection = fp3d_nearby::local_position( *trail_end );
+        }
+#endif
         action = fp3d_menu::read( ctxt, {
             { {}, w_items, [&]( int y ) {
                 const int i = y + first_visible_item;
@@ -10449,10 +10457,14 @@ game::vmenu_ret game::list_monsters( const std::vector<Creature *> &monster_list
                                 point::south );
             }
 
-            wnoutrefresh( w_monsters_border );
-            wnoutrefresh( w_monster_info_border );
-            wnoutrefresh( w_monsters );
-            wnoutrefresh( w_monster_info );
+            // The modern sidebar reads the cells directly. Do not leave a
+            // second native panel on the terrain when it changes sides.
+            if( !fp3d_menu::enabled() ) {
+                wnoutrefresh( w_monsters_border );
+                wnoutrefresh( w_monster_info_border );
+                wnoutrefresh( w_monsters );
+                wnoutrefresh( w_monster_info );
+            }
         }
     } );
 
@@ -10526,6 +10538,12 @@ game::vmenu_ret game::list_monsters( const std::vector<Creature *> &monster_list
 
         ui_manager::redraw();
 
+#if defined(TILES) && defined(ENABLE_FP3D)
+        restore_on_out_of_scope restore_selection( fp3d_nearby::selection );
+        if( fp3d_menu::enabled() && trail_end ) {
+            fp3d_nearby::selection = fp3d_nearby::local_position( *trail_end );
+        }
+#endif
         action = fp3d_menu::read( ctxt, {
             { {}, w_monsters, [&]( int y ) {
                 if( y < static_cast<int>( visible_creatures.size() ) && visible_creatures[y] >= 0 ) {

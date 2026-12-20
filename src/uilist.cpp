@@ -1168,6 +1168,13 @@ shared_ptr_fast<uilist_impl> uilist::query( bool loop, int timeout,
 
     input_context ctxt = create_main_input_context();
 
+    // SELECT fires on release. Wake on press too so ImGui can arm the close button.
+    const bool track_close = loop && allow_cancel && !title.empty() &&
+                             !ctxt.is_registered_action( "CLICK_AND_DRAG" );
+    if( track_close ) {
+        ctxt.register_action( "CLICK_AND_DRAG" );
+    }
+
     shared_ptr_fast<uilist_impl> ui = create_or_get_ui();
 
 #if defined(__ANDROID__)
@@ -1182,20 +1189,26 @@ shared_ptr_fast<uilist_impl> uilist::query( bool loop, int timeout,
     do {
         ui_manager::redraw();
 
+        // ImGui can close the window during redraw, before the next blocking input.
         const bool button = ui->has_button_action();
-        ret_act = button ? ui->get_button_action() : ctxt.handle_input( timeout );
-        if( allow_cancel && realtime::modal_input_interrupted() ) {
+        if( ui->get_is_open() ) {
+            ret_act = button ? ui->get_button_action() : ctxt.handle_input( timeout );
+        }
+        const bool closed = !ui->get_is_open();
+        // The caller may retain this UI for another query. Mandatory lists stay open.
+        if( closed ) {
+            ui->is_open = true;
+        }
+        if( allow_cancel && ( closed || realtime::modal_input_interrupted() ) ) {
             clicked = false;
             ret_evt = input_event();
             ret_act = "UILIST.QUIT";
             ret = UILIST_CANCEL;
             break;
         }
-#if defined(TILES) && defined(ENABLE_FP3D)
-        if( fp3d_simple_ui::active() && allow_cancel && !ui->get_is_open() ) {
-            ret_act = "UILIST.QUIT";
+        if( closed || ( track_close && ret_act == "CLICK_AND_DRAG" ) ) {
+            continue;
         }
-#endif
         input_event event = button ? input_event() : ctxt.get_raw_input();
         if( button ) {
             event.text = ret_act;

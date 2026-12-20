@@ -15,6 +15,7 @@
 #include "fp3d_construction.h"
 #if defined(TILES) && defined(ENABLE_FP3D)
 #include <algorithm>
+#include <cstdlib>
 #include <sstream>
 #include "json.h"
 #include "json_loader.h"
@@ -1032,6 +1033,525 @@ TEST_CASE( "guest_color_edits_keep_other_mappings_and_can_restore_defaults", "[f
     CHECK( fp3d_ui::read_colors( palette ) == choices );
 }
 
+// With CDDA_GUEST_SETTINGS_PHASE=write and then read, the two phases can also
+// run in separate processes against one disposable --user-dir.
+TEST_CASE( "guest_settings_survive_reopening_character_and_local_palette_files",
+           "[mp_settings_files][guest_parity]" )
+{
+    using namespace fp3d_multiplayer;
+    const char *phase_env = std::getenv( "CDDA_GUEST_SETTINGS_PHASE" );
+    const std::string phase = phase_env ? phase_env : "";
+    REQUIRE( ( phase.empty() || phase == "write" || phase == "read" ) );
+    const std::string world = phase.empty() ? fp3d_identity::uuid() : "fc58726c-4102-4368-b143-319a17467fd7";
+    const auto dir = PATH_INFO::user_dir_path() / ( "qa-personal-settings-" + world );
+    const auto folder = dir.get_unrelative_path();
+    const auto file = dir / "custom_colors.json";
+    const std::string owner = "test:settings";
+    const fp3d_ui::color_overrides colors = { { "c_green", { "c_red", "c_blue" } } };
+    clear_map();
+    clear_avatar();
+    clear_npcs();
+    auto &host = get_avatar();
+    auto &here = get_map();
+    auto &tracker = get_creature_tracker();
+    const bool previous = tracker.continuous_projection();
+    tracker.set_continuous_projection( true );
+    bool created = false;
+    const on_out_of_scope cleanup( [&] {
+        tracker.set_continuous_projection( previous );
+        if( phase.empty() && created ) {
+            std::error_code ec;
+            std::filesystem::remove_all( folder, ec );
+        }
+    } );
+    if( phase != "read" ) {
+        created = std::filesystem::create_directory( folder );
+        REQUIRE( created );
+        avatar guest;
+        clear_character( guest );
+        guest.setID( character_id( 75381 ) );
+        guest.setpos( here, tripoint_bub_ms( 62, 60, 0 ) );
+        guest.name = "Settings test";
+        inventory_session server;
+        inventory_snapshot menu;
+        REQUIRE( menu.read( server.handle( guest, here, "open" ) ) );
+        const auto save = [&]() {
+            REQUIRE_FALSE( menu.pending.empty() );
+            server.next_request = {};
+            inventory_snapshot next;
+            REQUIRE( next.read( server.handle( guest, here, menu.pending ) ) );
+            REQUIRE( next.feedback.empty() );
+            menu = std::move( next );
+        };
+        menu.pickup_weight = 37;
+        menu.pickup_volume = 41;
+        menu.pickup_setting( 20 );
+        save();
+        menu.pickup_draft = "app*";
+        menu.pickup_setting( 16 );
+        save();
+        menu.pickup_draft = "apple";
+        menu.pickup_setting( 17 );
+        save();
+        menu.pickup_setting( 33, -1 );
+        save();
+        menu.set_note_rule( "@stairs", 1 );
+        save();
+        menu.set_note_rule( "", 1 );
+        save();
+        REQUIRE( guest.prof );
+        character_record record;
+        record.world = world;
+        record.native_id = guest.getID().get_value();
+        record.owner = owner;
+        record.name = guest.name;
+        record.profession = guest.prof->ident().str();
+        REQUIRE( store_character( dir, record, &guest, scenario::generic()->ident().str() ) );
+        color_manager palette;
+        palette.load_default();
+        REQUIRE( fp3d_ui::save_colors( palette, file, colors ) );
+    }
+    if( phase != "write" ) {
+        REQUIRE( guest_characters( dir, world, "test:other" ).empty() );
+        const auto saved = guest_characters( dir, world, owner );
+        REQUIRE( saved.size() == 1 );
+        avatar loaded;
+        std::string sc;
+        REQUIRE( restore_guest( dir, saved.front(), loaded, sc ) );
+        REQUIRE( loaded.getID() == character_id( 75381 ) );
+        inventory_session session;
+        inventory_snapshot reopened;
+        REQUIRE( reopened.read( session.handle( loaded, here, "open" ) ) );
+        CHECK( reopened.pickup_weight == 37 );
+        CHECK( reopened.pickup_volume == 41 );
+        CHECK( reopened.pickup_patterns == std::vector<std::string>{ "-apple", "+app*" } );
+        CHECK( reopened.auto_notes );
+        CHECK( reopened.stair_notes );
+        color_manager palette;
+        palette.load_default();
+        palette.load_custom( file );
+        CHECK( fp3d_ui::read_colors( palette ) == colors );
+        CHECK( palette.get( def_c_green ) == palette.get( def_c_red ) );
+    }
+    CHECK_FALSE( host.maybe_get_value( "mp_pickup_patterns" ) );
+    CHECK_FALSE( host.maybe_get_value( "fp3d_auto_stairs" ) );
+    CHECK_FALSE( host.maybe_get_value( "fp3d_auto_extras" ) );
+}
+
+TEST_CASE( "guest_can_choose_a_repair_tool_and_garment_across_inventory_pages",
+           "[mp_repair_pages][mp_repair]" )
+{
+    using namespace fp3d_multiplayer;
+    using namespace realtime;
+    clear_map();
+    clear_avatar();
+    clear_npcs();
+    set_time_to_day();
+    map &here = get_map();
+    auto &host = get_avatar();
+    const tripoint_bub_ms origin( 65, 65, 0 );
+    host.setpos( here, origin + tripoint::west );
+    avatar guest;
+    clear_character( guest );
+    guest.setID( character_id( 75374 ) );
+    guest.setpos( here, origin );
+    guest.set_skill_level( skill_id( "tailor" ), 10 );
+    guest.recalc_sight_limits();
+    item bag( itype_id( "debug_backpack" ) );
+    for( int i = 0; i < 35; ++i ) {
+        item gloves( itype_id( "gloves_leather" ) );
+        gloves.set_damage( 3000 );
+        gloves.set_var( "item_label", "Gloves" + std::to_string( i ) );
+        bag.force_insert_item( gloves, pocket_type::CONTAINER );
+    }
+    REQUIRE( guest.wear_item( bag, false ) );
+    auto thread = here.add_item_or_charges_ret_loc( origin, item( itype_id( "thread" ), calendar::turn, 400 ) );
+    guest.set_wielded_item( item( itype_id( "tailors_kit" ) ) );
+    auto held = guest.get_wielded_item();
+    REQUIRE( held->reload( guest, thread, 400 ) );
+    const int charges = held->ammo_remaining();
+    std::uint64_t serial = 121001;
+    for( auto loc : guest.all_items_loc() ) {
+        loc->realtime_item_id = serial++;
+    }
+    for( int i = 0; i < 10; ++i ) {
+        here.add_item( origin, item( itype_id( "leather" ) ) ).realtime_item_id = serial++;
+    }
+    for( int i = 0; i < 2050; ++i ) {
+        item stone( itype_id( "rock" ) );
+        stone.set_var( "item_note", std::to_string( i ) );
+        here.add_item( origin + point( i % 3 - 1, ( i / 3 ) % 3 - 1 ), stone ).realtime_item_id = serial++;
+    }
+    auto second = here.add_item_or_charges_ret_loc( origin + tripoint_rel_ms( 1, 1, 0 ), item( *held ) );
+    REQUIRE( second );
+    second->realtime_item_id = serial++;
+    second->set_var( "item_label", "Other kit" );
+    here.build_map_cache( 0, true );
+    here.update_visibility_cache( 0 );
+    native_player_simulation sim( *g, here, host, get_creature_tracker(), get_weather(),
+                                  get_timed_events(), get_scent(), player_id{ 1 }, 30 );
+    REQUIRE( sim.attach_guest( player_id{ 2 }, guest, 0 ) );
+    inventory_session server;
+    inventory_snapshot menu;
+    REQUIRE( menu.read( server.handle( guest, here, "open" ) ) );
+    const auto submit = [&]() {
+        REQUIRE_FALSE( menu.pending.empty() );
+        server.next_request = {};
+        inventory_snapshot next;
+        REQUIRE( next.read( server.handle( guest, here, menu.pending ) ) );
+        menu = std::move( next );
+    };
+    REQUIRE( menu.more_items );
+    const auto locate = [&]( std::uint64_t key ) {
+        const auto found = std::find_if( menu.details.begin(), menu.details.end(), [&]( const auto &entry ) {
+            return entry.id == key;
+        } );
+        return static_cast<size_t>( found - menu.details.begin() );
+    };
+    REQUIRE( locate( second->realtime_item_id ) == menu.details.size() );
+    const auto glove = std::find_if( menu.details.begin(), menu.details.end(), []( const auto &entry ) {
+        return entry.sprite == "gloves_leather";
+    } );
+    REQUIRE( glove != menu.details.end() );
+    const auto garment_id = glove->id;
+    menu.request( locate( garment_id ), "repair_tools" );
+    submit();
+    REQUIRE( menu.repair_picker );
+    CHECK_FALSE( menu.repair_picker->from_tool );
+    REQUIRE( menu.repair_picker->rows.size() >= 2 );
+    const auto &tools = menu.repair_picker->rows;
+    const auto other = std::find_if( tools.begin(), tools.end(), [&]( const auto &row ) {
+        return row.kit == second->realtime_item_id && row.target == garment_id;
+    } );
+    REQUIRE( other != tools.end() );
+    REQUIRE( other->repeat );
+    REQUIRE( other->materials );
+    const int row = static_cast<int>( other - tools.begin() );
+    menu.request( locate( garment_id ), "repair_repeat", row );
+    REQUIRE_FALSE( menu.pending.empty() );
+    const auto pos = menu.pending.find( std::to_string( second->realtime_item_id ) );
+    REQUIRE( pos != std::string::npos );
+    menu.pending.replace( pos, std::to_string( second->realtime_item_id ).size(),
+                          std::to_string( held->realtime_item_id ) );
+    submit();
+    CHECK_FALSE( guest.activity );
+    CHECK( held->ammo_remaining() == charges );
+    menu.turn_page( true, {} );
+    submit();
+    const auto tool = locate( second->realtime_item_id );
+    REQUIRE( tool < menu.details.size() );
+    REQUIRE( locate( garment_id ) == menu.details.size() );
+    menu.request( tool, "use_options" );
+    submit();
+    REQUIRE( menu.repair_picker );
+    REQUIRE( menu.repair_picker->from_tool );
+    REQUIRE( menu.repair_picker->more );
+    REQUIRE( menu.use_index );
+    REQUIRE( std::any_of( menu.use_choices.begin(), menu.use_choices.end(), []( const auto &entry ) {
+        return entry.method == "repair" && entry.enabled;
+    } ) );
+    menu.request( *menu.use_index, "repair_page", 1 );
+    submit();
+    REQUIRE( menu.repair_picker );
+    REQUIRE( menu.repair_picker->page == 1 );
+    REQUIRE_FALSE( menu.repair_picker->rows.empty() );
+    const auto pick = menu.repair_picker->rows.back();
+    REQUIRE( pick.repeat );
+    REQUIRE( pick.materials );
+    REQUIRE( menu.use_index );
+    menu.request( *menu.use_index, "repair_repeat", menu.repair_picker->rows.size() - 1 );
+    submit();
+    REQUIRE( guest.activity.id() == activity_id( "ACT_REPAIR_ITEM" ) );
+    REQUIRE( guest.activity.targets.size() == 2 );
+    REQUIRE( guest.activity.targets.front() == second );
+    CHECK( guest.activity.targets.back()->realtime_item_id == pick.target );
+    CHECK( guest.activity.get_str_value( 2 ) == "repeat_mending" );
+    REQUIRE( guest.activity.coords.size() == 1 );
+    CHECK( guest.activity.coords.front() == second.pos_abs() );
+    CHECK( held->ammo_remaining() == charges );
+    CHECK_FALSE( host.activity );
+    guest.cancel_activity();
+}
+
+TEST_CASE( "guest_water_extraction_binds_source_and_all_selected_vessels",
+           "[mp_extract][mp_bionic_target]" )
+{
+    using namespace fp3d_multiplayer;
+    using namespace realtime;
+    clear_map();
+    clear_avatar();
+    clear_npcs();
+    set_time_to_day();
+    auto &here = get_map();
+    auto &host = get_avatar();
+    host.setpos( here, tripoint_bub_ms( 60, 65, 0 ) );
+    const auto power = host.get_power_level();
+    const auto host_moves = host.get_moves();
+    const bionic_id extractor( "bio_water_extractor" );
+    const tripoint_bub_ms origin( 65, 65, 0 );
+    avatar guest;
+    clear_character( guest );
+    guest.setID( character_id( 75372 ) );
+    guest.setpos( here, origin );
+    guest.add_bionic( bionic_id( "bio_power_storage" ) );
+    guest.add_bionic( extractor );
+    guest.set_power_level( guest.get_max_power_level() );
+    guest.recalc_sight_limits();
+    bionic &bio = guest.bionic_at_index( guest.num_bionics() - 1 );
+    REQUIRE( bio.id == extractor );
+    REQUIRE( guest.enough_power_for( extractor ) );
+    const auto initial = guest.get_power_level();
+    item pack( itype_id( "debug_backpack" ) );
+    for( int i = 0; i < 25; ++i ) {
+        item bottle( itype_id( "bottle_plastic" ) );
+        bottle.set_var( "item_label", "Bottle" + std::to_string( i ) );
+        pack.force_insert_item( bottle, pocket_type::CONTAINER );
+    }
+    REQUIRE( guest.wear_item( pack, false ) );
+    std::uint64_t id = 31000;
+    for( auto loc : guest.all_items_loc() ) {
+        loc->realtime_item_id = id++;
+    }
+    auto body = item::make_corpse( mtype_id( "mon_zombie" ), calendar::turn );
+    body.set_item_temperature( units::from_celsius( 22 ) );
+    body.set_var( "remaining_water", 5 );
+    auto corpse = here.add_item_or_charges_ret_loc( origin, body );
+    REQUIRE( corpse );
+    corpse->realtime_item_id = id++;
+    auto nearby = here.add_item_or_charges_ret_loc( origin + tripoint_rel_ms::east,
+                  item( itype_id( "bottle_plastic" ) ) );
+    REQUIRE( nearby );
+    nearby->realtime_item_id = id++;
+    nearby->set_var( "item_label", "East vessel" );
+    here.build_map_cache( 0, true );
+    here.update_visibility_cache( 0 );
+    native_player_simulation sim( *g, here, host, get_creature_tracker(), get_weather(),
+                                  get_timed_events(), get_scent(), player_id{ 1 }, 30 );
+    REQUIRE( sim.attach_guest( player_id{ 2 }, guest, 0 ) );
+    CHECK_FALSE( guest.activate_bionic( bio ) );
+    inventory_session server;
+    inventory_snapshot menu;
+    REQUIRE( menu.read( server.handle( guest, here, "open" ) ) );
+    const auto send = [&]( const std::string &verb, int value ) {
+        server.next_request = {};
+        menu.ability( verb, extractor.str(), bio.get_uid(), value );
+        const auto request = menu.pending;
+        REQUIRE_FALSE( request.empty() );
+        inventory_snapshot reply;
+        REQUIRE( reply.read( server.handle( guest, here, request ) ) );
+        menu = std::move( reply );
+        return request;
+    };
+    send( "bionic_targets", 0 );
+    REQUIRE( menu.extraction );
+    REQUIRE( menu.target_sites.size() == 1 );
+    send( "bionic_target", 0 );
+    REQUIRE( menu.extraction );
+    CHECK( menu.extraction->available == 5 );
+    REQUIRE( menu.extraction->more );
+    REQUIRE( menu.target_sites.size() == 24 );
+    // The debug pack is also watertight. Select a bottle by its displayed label.
+    const auto choose = [&]( const std::string &label ) {
+        const auto entry = std::find_if( menu.target_sites.begin(), menu.target_sites.end(),
+        [&]( const auto &name ) {
+            return name.find( "[ ] " + label ) == 0 || name.find( "[x] " + label ) == 0;
+        } );
+        CAPTURE( menu.target_sites );
+        REQUIRE( entry != menu.target_sites.end() );
+        REQUIRE( entry->find( " · 2 " ) != std::string::npos );
+        send( "bionic_target", static_cast<int>( entry - menu.target_sites.begin() ) );
+    };
+    const auto first_page = menu.target_sites;
+    CAPTURE( first_page );
+    choose( "Bottle" );
+    REQUIRE( menu.extraction );
+    REQUIRE( menu.extraction->selected == 1 );
+    send( "bionic_water_page", 1 );
+    REQUIRE( menu.extraction );
+    REQUIRE( menu.target_sites.size() == 3 );
+    CHECK( menu.extraction->selected == 1 );
+    choose( "East vessel" );
+    REQUIRE( menu.extraction );
+    REQUIRE( menu.extraction->selected == 2 );
+    const auto count_water = [&]() {
+        int count = 0;
+        for( auto loc : guest.all_items_loc() ) {
+            if( loc->typeId() == itype_id( "water_clean" ) ) {
+                count += loc->charges;
+            }
+        }
+        return count;
+    };
+    const int before = guest.get_moves();
+    SECTION( "two containers share one activation and a replay cannot extract twice" ) {
+        const auto request = send( "bionic_fill", 0 );
+        CHECK_FALSE( menu.extraction );
+        CHECK( count_water() == 2 );
+        REQUIRE( nearby->all_items_top().size() == 1 );
+        CHECK( nearby->all_items_top().front()->charges == 2 );
+        CHECK( corpse->get_var( "remaining_water", 0 ) == 1 );
+        CHECK( guest.get_power_level() == initial - extractor->power_activate );
+        CHECK( guest.get_moves() == before - 200 );
+        server.next_request = {};
+        server.handle( guest, here, request );
+        CHECK( guest.get_power_level() == initial - extractor->power_activate );
+        CHECK( corpse->get_var( "remaining_water", 0 ) == 1 );
+    }
+    SECTION( "a full second container rejects the entire stale selection" ) {
+        item water( itype_id( "water_clean" ), calendar::turn, 2 );
+        water.set_item_temperature( units::from_celsius( 22 ) );
+        REQUIRE( nearby->put_in( water, pocket_type::CONTAINER ).success() );
+        send( "bionic_fill", 0 );
+        CHECK( count_water() == 0 );
+        CHECK( corpse->get_var( "remaining_water", 0 ) == 5 );
+        CHECK( guest.get_power_level() == initial );
+        CHECK( guest.get_moves() == before );
+    }
+    SECTION( "remaining water changed" ) {
+        corpse->set_var( "remaining_water", 3 );
+        send( "bionic_fill", 0 );
+        CHECK( count_water() == 0 );
+        CHECK( corpse->get_var( "remaining_water", 0 ) == 3 );
+        CHECK( guest.get_power_level() == initial );
+    }
+    SECTION( "removed and replaced corpse" ) {
+        corpse.remove_item();
+        auto other = here.add_item_or_charges_ret_loc( origin, body );
+        REQUIRE( other );
+        other->realtime_item_id = id++;
+        send( "bionic_fill", 0 );
+        CHECK( count_water() == 0 );
+        CHECK( other->get_var( "remaining_water", 0 ) == 5 );
+        CHECK( guest.get_power_level() == initial );
+    }
+    SECTION( "deselect and cancel" ) {
+        choose( "East vessel" );
+        REQUIRE( menu.extraction );
+        CHECK( menu.extraction->selected == 1 );
+        send( "bionic_water_page", -1 );
+        REQUIRE( menu.extraction );
+        CHECK( menu.extraction->page == 0 );
+        send( "bionic_target", -1 );
+        CHECK_FALSE( menu.extraction );
+        CHECK( count_water() == 0 );
+        CHECK( guest.get_power_level() == initial );
+    }
+    CHECK( host.get_power_level() == power );
+    CHECK( host.get_moves() == host_moves );
+}
+
+TEST_CASE( "guest_implant_weapon_picker_binds_refreshes_to_actual_compatible_items",
+           "[mp_weapon_pages][mp_health]" )
+{
+    using namespace fp3d_multiplayer;
+    using namespace realtime;
+    clear_map();
+    clear_avatar();
+    clear_npcs();
+    auto &here = get_map();
+    auto &host = get_avatar();
+    host.setpos( here, tripoint_bub_ms( 60, 65, 0 ) );
+    const bionic_id blade( "bio_blade" );
+    auto &flags = const_cast<item::FlagsSetType &>( blade->installable_weapon_flags );
+    restore_on_out_of_scope restore_flags( flags );
+    const flag_id compatible( "DURABLE_MELEE" );
+    flags = { compatible };
+    avatar guest;
+    clear_character( guest );
+    guest.setID( character_id( 75371 ) );
+    guest.setpos( here, tripoint_bub_ms( 65, 65, 0 ) );
+    guest.add_bionic( blade );
+    bionic &socket = guest.bionic_at_index( guest.num_bionics() - 1 );
+    socket.set_weapon( item() );
+    const unsigned uid = socket.get_uid();
+    item bag( itype_id( "debug_backpack" ) );
+    for( int i = 0; i < 132; ++i ) {
+        item part( itype_id( "rock" ) );
+        part.set_flag( compatible );
+        part.set_var( "mp_serial", std::to_string( i ) );
+        bag.force_insert_item( part, pocket_type::CONTAINER );
+    }
+    REQUIRE( guest.wear_item( bag, false ) );
+    std::uint64_t id = 8100000000000000000ULL;
+    for( auto loc : guest.all_items_loc() ) {
+        loc->realtime_item_id = id++;
+    }
+    native_player_simulation sim( *g, here, host, get_creature_tracker(), get_weather(),
+                                  get_timed_events(), get_scent(), player_id{ 1 }, 30 );
+    REQUIRE( sim.attach_guest( player_id{ 2 }, guest, 0 ) );
+    inventory_session server;
+    inventory_snapshot menu;
+    REQUIRE( menu.read( server.handle( guest, here, "open" ) ) );
+    REQUIRE_FALSE( menu.implants.empty() );
+    REQUIRE( menu.implants.back().paged_weapons );
+    CHECK( menu.implants.back().weapon_page == -1 );
+    const auto send = [&]( const std::string &payload ) {
+        server.next_request = {};
+        inventory_snapshot next;
+        REQUIRE( next.read( server.handle( guest, here, payload ) ) );
+        menu = std::move( next );
+        REQUIRE_FALSE( menu.implants.empty() );
+        REQUIRE( menu.implants.back().uid == uid );
+    };
+    const auto page = [&]( int number ) {
+        menu.ability( "bionic_weapons", blade.str(), uid, number );
+        send( menu.pending );
+        REQUIRE( menu.implants.back().weapon_page == number );
+    };
+    std::set<std::uint64_t> offered;
+    for( int i = 0; i <= 4; ++i ) {
+        page( i );
+        const auto &row = menu.implants.back();
+        CHECK( row.more_weapons == ( i < 4 ) );
+        REQUIRE( row.candidates.size() == row.weapon_ids.size() );
+        for( const auto key : row.weapon_ids ) {
+            CHECK( offered.insert( key ).second );
+        }
+    }
+    REQUIRE( offered.size() == 132 );
+    page( 3 );
+    page( 4 );
+    REQUIRE( server.bionic_weapons );
+    REQUIRE( server.bionic_weapons->rows.size() == 4 );
+    const auto old = menu.implants.back().weapon_ids.front();
+    menu.ability( "bionic_weapon", blade.str(), uid, 0 );
+    const auto stale = menu.pending;
+    server.bionic_weapons->rows.front().second.remove_item();
+    std::string label;
+    for( int i = 0; i < 192; ++i ) {
+        label += "武";
+    }
+    server.bionic_weapons->rows[1].second->set_var( "item_label", label );
+    REQUIRE( server.bionic_weapons->rows[1].second->tname().size() > 512 );
+    REQUIRE( server.handle( host, here, "health:0" ).empty() );
+    const auto update = server.handle( guest, here, "health:0" );
+    REQUIRE( menu.read_health( update ) );
+    REQUIRE( menu.implants.back().weapon_ids.size() == 3 );
+    CHECK( menu.implants.back().weapon_ids.front() != old );
+    CHECK( menu.implants.back().candidates.front().size() <= 512 );
+    CHECK_FALSE( menu.read_health( update ) );
+    send( stale );
+    CHECK_FALSE( socket.has_weapon() );
+    page( 0 );
+    page( -1 );
+    CHECK_FALSE( server.bionic_weapons );
+    page( 0 );
+    REQUIRE( server.bionic_weapons );
+    REQUIRE_FALSE( server.bionic_weapons->rows.empty() );
+    auto &selected = server.bionic_weapons->rows.front().second;
+    const auto expected = selected->get_var( "mp_serial" );
+    REQUIRE_FALSE( expected.empty() );
+    menu.ability( "bionic_weapon", blade.str(), uid, 0 );
+    const auto request = menu.pending;
+    send( request );
+    REQUIRE( socket.has_weapon() );
+    CHECK( socket.get_weapon().get_var( "mp_serial" ) == expected );
+    CHECK_FALSE( server.bionic_weapons );
+    send( request );
+    CHECK( socket.get_weapon().get_var( "mp_serial" ) == expected );
+    CHECK( host.num_bionics() == 0 );
+}
+
 TEST_CASE( "guest_sidebar_uses_the_enabled_layout_and_the_observers_own_values",
            "[mp_sidebar][mp_health]" )
 {
@@ -1061,6 +1581,8 @@ TEST_CASE( "guest_sidebar_uses_the_enabled_layout_and_the_observers_own_values",
     native_player_simulation sim( *g, here, host, get_creature_tracker(), get_weather(),
                                   get_timed_events(), get_scent(), player_id{ 1 }, 30 );
     REQUIRE( sim.attach_guest( player_id{ 2 }, guest, 0 ) );
+    fp3d_inventory::hotbar guest_bar;
+    const fp3d_inventory::scoped_hotbar use_bar( guest_bar );
     auto &manager = panel_manager::get_manager();
     restore_on_out_of_scope saved_manager( manager );
     manager.init();
@@ -1138,6 +1660,27 @@ TEST_CASE( "guest_sidebar_uses_the_enabled_layout_and_the_observers_own_values",
         REQUIRE( menu.read_health( server.handle( guest, here, "health:2" ) ) );
         CHECK( menu.profile.widgets.at( "compass_E_danger_layout" ) != east );
     }
+    SECTION( "sidebar slot names and portrait follow only newer character revisions" ) {
+        const auto original = menu.portrait_layers;
+        REQUIRE_FALSE( original.empty() );
+        REQUIRE( menu.sidebar.slots.size() == 8 );
+        const auto empty = menu.sidebar.slots[3];
+        fp3d_inventory::assign_slot( 3, guest.get_wielded_item() );
+        guest.male = !guest.male;
+        server.next_health = {};
+        const auto equipped = server.handle( guest, here, "health:1" );
+        REQUIRE( menu.read_health( equipped ) );
+        CHECK( menu.sidebar.slots[3].find( "hammer" ) != std::string::npos );
+        CHECK( menu.sidebar.slots[3].find( "crowbar" ) == std::string::npos );
+        CHECK( menu.portrait_layers != original );
+        fp3d_inventory::clear_slots();
+        guest.male = !guest.male;
+        server.next_health = {};
+        REQUIRE( menu.read_health( server.handle( guest, here, "health:2" ) ) );
+        CHECK_FALSE( menu.read_health( equipped ) );
+        CHECK( menu.sidebar.slots[3] == empty );
+        CHECK( menu.portrait_layers == original );
+    }
     SECTION( "map uses only permitted cells and never restores the host cache" ) {
         peer_view client;
         client.players.emplace_back();
@@ -1156,18 +1699,62 @@ TEST_CASE( "guest_sidebar_uses_the_enabled_layout_and_the_observers_own_values",
         auto &hidden = client.creatures[1];
         hidden.x = 3;
         hidden.layers = { "mon_zombie" };
+        auto &teammate = client.players.emplace_back();
+        teammate.x = 2;
+        teammate.map_color = c_magenta;
+        client.players.emplace_back().x = 3; // Memory cannot reveal a player.
+        auto &edge = client.terrain.cells[{ 42, 26 }];
+        edge.first = "t_grass";
+        auto &silhouette = client.creatures[3];
+        silhouette.actor_only = true;
+        silhouette.x = 5;
+        silhouette.layers = { "mon_zombie" };
+        auto &visible = client.creatures[2];
+        visible.x = 42;
+        visible.y = 26;
+        visible.layers = { "mon_zombie" };
+        visible.behavior = MATT_ATTACK;
+        for( const auto start : { ACTION_AUTOPICKUP, ACTION_AUTONOTES, ACTION_COLOR, ACTION_ACTIONMENU } ) {
+            peer_view opened;
+            opened.inventory_deadline = std::chrono::steady_clock::now() + 2s;
+            opened.room_mods = { mod_id( "dda" ), mod_id( "test_data" ) };
+            opened.inventory_start_page = 7;
+            opened.inventory_start_action = start;
+            opened.receive_inventory( packet );
+            REQUIRE( opened.inventory );
+            CHECK( opened.inventory->page == 7 );
+            CHECK( opened.inventory->room_mods == opened.room_mods );
+            CHECK( opened.inventory->more_section == ( start == ACTION_ACTIONMENU ? 6 : 3 ) );
+            CHECK( opened.inventory->focus_setting == ( start == ACTION_ACTIONMENU ? ACTION_NULL : start ) );
+            CHECK( opened.inventory_start_action == ACTION_NULL );
+            CHECK( opened.inventory->pending.empty() );
+        }
         client.inventory_deadline = std::chrono::steady_clock::now() + 2s;
         client.receive_inventory( packet );
         REQUIRE( client.inventory );
         const auto &view = *client.inventory;
-        const int center = 19 * 65 + 32;
-        CHECK( view.minimap_nv );
-        CHECK( view.minimap[center] == 5 );
-        CHECK( view.minimap[center + 1] == 3 );
-        CHECK( view.minimap_colors[center + 1] == ter_str_id( "t_floor" )->color() );
-        CHECK( view.minimap_colors[center + 2] == furn_str_id( "f_workbench" )->color() );
-        CHECK( view.minimap[center + 3] == 1 );
-        CHECK( view.minimap[center + 4] == 0 );
+        const auto &frame = view.minimap;
+        CHECK( frame.night_vision );
+        REQUIRE( frame.actors.size() == 3 );
+        CHECK( frame.actors[1].offset == point( 2, 0 ) );
+        CHECK( frame.actors[1].color == c_magenta );
+        CHECK( frame.actors.front().offset == point::zero );
+        CHECK_FALSE( frame.actors.front().hostile );
+        CHECK( frame.actors.back().offset == point( 42, 26 ) );
+        CHECK( frame.actors.back().hostile );
+        REQUIRE( frame.tiles.size() == 4 );
+        const auto cell = [&]( int x ) -> const observed_minimap::cell & {
+            const auto found = std::find_if( frame.tiles.begin(), frame.tiles.end(), [x]( const auto &tile ) {
+                return tile.offset.x == x;
+            } );
+            REQUIRE( found != frame.tiles.end() );
+            return *found;
+        };
+        CHECK( cell( 1 ).low );
+        CHECK( cell( 1 ).color == ter_str_id( "t_floor" )->color() );
+        CHECK( cell( 2 ).color == furn_str_id( "f_workbench" )->color() );
+        CHECK( cell( 3 ).remembered );
+        CHECK( cell( 42 ).offset.y == 26 );
     }
 }
 
@@ -1510,7 +2097,16 @@ TEST_CASE( "guest_expands_late_item_choices_without_retargeting_another_stack",
         CHECK_FALSE( to.details[src].deferred_actions );
     };
     inventory_snapshot full;
-    expand( preview, full, 0 );
+    if( mode == 2 && GENERATE( true, false ) ) {
+        preview.request( src, "use_options" );
+        server.next_request = {};
+        REQUIRE( full.read( server.handle( guest, here, preview.pending ) ) );
+        REQUIRE( full.use_index == src );
+        REQUIRE( std::any_of( full.use_choices.begin(), full.use_choices.end(),
+        []( const auto &choice ) { return choice.enabled && choice.method == "spell"; } ) );
+    } else {
+        expand( preview, full, 0 );
+    }
     const auto &row = full.details[src];
     inventory_snapshot last;
     if( mode == 0 ) {
@@ -1709,10 +2305,11 @@ TEST_CASE( "guest_item_menus_keep_late_kits_bound_to_their_own_actions", "[mp_it
         auto kit = here.add_item_or_charges_ret_loc( origin, supply );
         REQUIRE( kit );
         kit->realtime_item_id = 89400;
-        int id = 89401;
-        for( auto loc : guest.all_items_loc() ) {
-            loc->realtime_item_id = id++;
-        }
+    }
+    // This simulation has no admission server to allocate the normal room item IDs.
+    int id = 89401;
+    for( auto loc : guest.all_items_loc() ) {
+        loc->realtime_item_id = id++;
     }
     here.build_map_cache( 0, true );
     here.update_visibility_cache( 0 );
@@ -1747,6 +2344,18 @@ TEST_CASE( "guest_item_menus_keep_late_kits_bound_to_their_own_actions", "[mp_it
         ++count;
     }
     REQUIRE( count == total );
+    if( mode == 1 || mode == 2 ) {
+        REQUIRE( panel.details[target].id != 0 );
+        panel.request( target, "use_options" );
+        server.next_request = {};
+        inventory_snapshot options;
+        REQUIRE( options.read( server.handle( guest, here, panel.pending ) ) );
+        REQUIRE( options.use_index == target );
+        REQUIRE( std::any_of( options.use_choices.begin(), options.use_choices.end(), [&]( const auto &choice ) {
+            return choice.enabled && choice.method == ( mode == 1 ? "mend" : "pitch" );
+        } ) );
+        panel = std::move( options );
+    }
     auto selected = server.items[target];
     REQUIRE( selected );
     const bool removed = GENERATE( false, true );
@@ -3298,6 +3907,112 @@ TEST_CASE( "guest_inventory_uses_the_observers_knowledge_and_preserves_pocket_da
         CHECK_FALSE( rejected.feedback.empty() );
         CHECK_FALSE( guest.get_wielded_item() );
     }
+    SECTION( "page turns keep the exact selected stacks and permit one combined pickup" ) {
+        guest.setID( character_id( 76018 ) );
+        item bag( itype_id( "backpack" ) );
+        bag.realtime_item_id = 91000;
+        REQUIRE( guest.wear_item( bag, false ) );
+        const auto origin = guest.pos_bub( here );
+        for( int i = 0; i < 2055; ++i ) {
+            item rock( itype_id( "rock" ) );
+            rock.set_var( "item_note", std::to_string( i ) );
+            here.add_item( origin + point( i % 3 - 1, ( i / 3 ) % 3 - 1 ), rock ).realtime_item_id = 92000 + i;
+        }
+        here.build_map_cache( 0, true );
+        here.update_visibility_cache( 0 );
+        REQUIRE( menu.read( server.handle( guest, here, "open" ) ) );
+        REQUIRE( menu.more_items );
+        const auto first = menu.details.back().id;
+        const auto other = menu.details[10].id;
+        REQUIRE( first >= 92000 );
+        REQUIRE( other >= 92000 );
+        const auto turn = [&]( inventory_snapshot &from, inventory_snapshot &to, bool forward,
+                               const std::set<size_t> &selection ) {
+            from.turn_page( forward, selection );
+            REQUIRE_FALSE( from.pending.empty() );
+            server.next_request = {};
+            REQUIRE( to.read( server.handle( guest, here, from.pending ) ) );
+            CHECK( to.feedback.empty() );
+            std::set<std::uint64_t> kept;
+            for( const auto index : to.page_selection ) {
+                kept.insert( to.details.at( index ).id );
+            }
+            return kept;
+        };
+        SECTION( "a full selection stays on this page until cleared" ) {
+            REQUIRE( menu.details.size() == 2048 );
+            std::set<size_t> all;
+            for( size_t i = 0; i < menu.details.size(); ++i ) {
+                all.insert( i );
+            }
+            menu.turn_page( true, all );
+            server.next_request = {};
+            inventory_snapshot full;
+            REQUIRE( full.read( server.handle( guest, here, menu.pending ) ) );
+            CHECK_FALSE( full.feedback.empty() );
+            CHECK( full.page_selection == all );
+            CHECK( full.item_page == 0 );
+            REQUIRE( full.more_items );
+            inventory_snapshot cleared;
+            CHECK( turn( full, cleared, true, {} ).empty() );
+            CHECK( cleared.item_page == 1 );
+            CHECK_FALSE( cleared.more_items );
+        }
+        SECTION( "keep individual choices across forward and backward turns" ) {
+            inventory_snapshot second;
+            const auto kept = turn( menu, second, true, { 10, menu.details.size() - 1 } );
+            CHECK( kept == std::set<std::uint64_t>{ first, other } );
+            REQUIRE( second.item_page == 1 );
+            REQUIRE_FALSE( second.more_items );
+            const auto last = second.details.back().id;
+            REQUIRE_FALSE( kept.count( last ) );
+            std::set<size_t> chosen{ second.details.size() - 1 };
+            for( const auto i : second.page_selection ) {
+                if( second.details[i].id == first ) {
+                    chosen.insert( i );
+                }
+            }
+            inventory_snapshot back;
+            CHECK( turn( second, back, false, chosen ) == std::set<std::uint64_t>{ first, last } );
+            CHECK( back.item_page == 0 );
+            CHECK( back.details.size() <= 2048 );
+            REQUIRE( back.page_selection.size() == 2 );
+            SECTION( "a refresh must not select a replacement or resurrect the deselected row" ) {
+                const auto removed = *back.page_selection.begin();
+                const auto remaining = back.details[*back.page_selection.rbegin()].id;
+                auto loc = server.items.at( removed );
+                const auto tile = loc.pos_bub( here );
+                loc.remove_item();
+                here.add_item( tile, item( itype_id( "rock" ) ) ).realtime_item_id = 99999;
+                server.next_items = {};
+                REQUIRE( back.read_items( server.handle( guest, here, "items:0" ) ) );
+                auto selected = back.page_selection;
+                fp3d_inventory::model shown;
+                REQUIRE( back.apply_items( shown, selected ) );
+                REQUIRE( selected.size() == 1 );
+                CHECK( back.details[*selected.begin()].id == remaining );
+                inventory_snapshot cleared;
+                CHECK( turn( back, cleared, true, {} ).empty() );
+                CHECK( server.page_selection.empty() );
+            }
+            SECTION( "the authority handles both pages in a single pickup" ) {
+                back.pickup_many( std::vector<size_t>( back.page_selection.begin(), back.page_selection.end() ) );
+                server.next_request = {};
+                inventory_snapshot done;
+                REQUIRE( done.read( server.handle( guest, here, back.pending ) ) );
+                CHECK( done.feedback.empty() );
+                CHECK( done.page_selection.empty() );
+                std::set<std::uint64_t> moved;
+                for( const auto &loc : guest.all_items_loc() ) {
+                    if( loc->typeId() == itype_id( "rock" ) ) {
+                        moved.insert( loc->realtime_item_id );
+                    }
+                }
+                CHECK( moved == std::set<std::uint64_t>{ first, last } );
+                CHECK_FALSE( host.get_wielded_item() );
+            }
+        }
+    }
     SECTION( "opening and unloading keep the chosen pocket and quantity" ) {
         item can( itype_id( "test_watertight_open_sealed_multipocket_container_2x250ml" ) );
         auto pockets = can.get_all_contained_pockets();
@@ -3584,6 +4299,166 @@ TEST_CASE( "guest_fixture_actions_bind_the_room_player_and_original_site",
         sim.step( std::chrono::milliseconds( 50 ), {} );
         CHECK( guest.posz() == 1 );
     }
+}
+
+TEST_CASE( "guest_deployment_uses_the_offered_item_and_visible_site", "[mp_deploy]" )
+{
+    using namespace fp3d_multiplayer;
+    clear_avatar();
+    clear_map();
+    set_time_to_day();
+    auto &here = get_map();
+    avatar guest;
+    clear_character( guest );
+    guest.setID( character_id( 76020 ) );
+    const tripoint_bub_ms feet( 62, 60, 0 );
+    const auto east = feet + point::east;
+    guest.setpos( here, feet );
+    guest.recalc_sight_limits();
+    auto &host = get_avatar();
+    host.setpos( here, feet + point( -4, 3 ) );
+    realtime::native_player_simulation sim( *g, here, host, get_creature_tracker(), get_weather(),
+                                            get_timed_events(), get_scent(), realtime::player_id{ 1 }, 30 );
+    REQUIRE( sim.attach_guest( realtime::player_id{ 2 }, guest, 0 ) );
+    fp3d_inventory::hotbar bar;
+    const fp3d_inventory::scoped_hotbar use( bar );
+    const int scenario = GENERATE( 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 );
+    CAPTURE( scenario );
+    const bool appliance = scenario == 1 || scenario == 2;
+    const bool ground = scenario == 2 || scenario == 10;
+    const bool spill = scenario >= 8;
+    if( spill ) {
+        auto &water = here.add_item( east, item( itype_id( "water" ), calendar::turn, 4 ) );
+        water.set_item_temperature( units::from_kelvin( 295 ) );
+        REQUIRE( here.terrain_moppable( east ) );
+        if( scenario == 8 ) {
+            host.set_wielded_item( item( itype_id( "mop" ) ) );
+        } else {
+            here.add_item( feet, item( itype_id( "mop" ) ) );
+        }
+    }
+    const itype_id type( appliance ? "apartment_fridge" : "432gal_drum_rubber" );
+    const std::string method = appliance ? "deploy_appliance" : "deploy_furn";
+    item kit( type );
+    kit.realtime_item_id = 99710;
+    if( ground ) {
+        here.add_item( east, kit ).realtime_item_id = kit.realtime_item_id;
+    } else {
+        guest.set_wielded_item( kit );
+    }
+    here.build_map_cache( 0, true );
+    here.update_visibility_cache( 0 );
+    inventory_session server;
+    inventory_snapshot panel;
+    REQUIRE( panel.read( server.handle( guest, here, "open" ) ) );
+    const auto row = std::find_if( panel.details.begin(), panel.details.end(), [&]( const auto &entry ) {
+        return entry.sprite == type.str();
+    } );
+    REQUIRE( row != panel.details.end() );
+    const auto index = static_cast<size_t>( row - panel.details.begin() );
+    panel.request( index, "use_options" );
+    inventory_snapshot options;
+    server.next_request = {};
+    REQUIRE( options.read( server.handle( guest, here, panel.pending ) ) );
+    REQUIRE( options.feedback.empty() );
+    REQUIRE( options.use_index == index );
+    REQUIRE( options.deployments.count( method ) );
+    auto &menu = options.deployments.at( method );
+    REQUIRE( menu.sites.size() == ( ground ? 1 : 8 ) );
+    const auto it = std::find_if( menu.sites.begin(), menu.sites.end(), []( const auto &entry ) {
+        return entry.first.find( "(+1, +0)" ) != std::string::npos;
+    } );
+    REQUIRE( it != menu.sites.end() );
+    const auto slot = static_cast<int>( it - menu.sites.begin() );
+    if( scenario == 3 ) {
+        here.ter_set( east, ter_str_id( "t_dirt" ) == here.ter( east ).id() ?
+                      ter_str_id( "t_floor" ) : ter_str_id( "t_dirt" ) );
+    } else if( scenario == 4 ) {
+        guest.setpos( here, feet + point::south );
+    } else if( scenario == 5 ) {
+        guest.set_wielded_item( item( type ) );
+        guest.get_wielded_item()->realtime_item_id = 99711;
+    } else if( scenario == 6 ) {
+        it->second = 2;
+    } else if( scenario == 7 ) {
+        host.setpos( here, east );
+    }
+    options.request( index, method, slot );
+    REQUIRE_FALSE( options.pending.empty() );
+    const int before = guest.get_moves();
+    const int host_moves = host.get_moves();
+    inventory_snapshot result;
+    server.next_request = {};
+    REQUIRE( result.read( server.handle( guest, here, options.pending ) ) );
+    const bool placed = scenario < 3 || scenario >= 9;
+    CAPTURE( result.feedback );
+    CHECK( result.feedback.empty() == placed );
+    CHECK( guest.get_moves() == before - ( placed ? to_moves<int>( spill ? 17_seconds : 2_seconds ) : 0 ) );
+    CHECK( host.get_moves() == host_moves );
+    CHECK( static_cast<bool>( host.get_wielded_item() ) == ( scenario == 8 ) );
+    CHECK( static_cast<bool>( guest.get_wielded_item() ) == !placed );
+    CHECK( here.i_at( east ).empty() == ( scenario != 8 ) );
+    CHECK( here.veh_at( east ).has_value() == ( placed && appliance ) );
+    CHECK( ( here.furn( east ).id() == furn_str_id( "f_432gal_drum_rubber" ) ) ==
+           ( placed && !appliance ) );
+    CHECK( result.deployments.empty() );
+}
+
+TEST_CASE( "guest_large_selection_keeps_all_stack_checks_beyond_a_short_command",
+           "[mp_page_selection][place_nearby]" )
+{
+    using namespace fp3d_multiplayer;
+    clear_avatar();
+    clear_map();
+    set_time_to_day();
+    auto &here = get_map();
+    avatar guest;
+    clear_character( guest );
+    guest.setID( character_id( 76019 ) );
+    const tripoint_bub_ms feet( 62, 60, 0 );
+    const auto end = feet + point::east;
+    guest.setpos( here, feet );
+    guest.recalc_sight_limits();
+    auto &host = get_avatar();
+    host.setpos( here, feet + point( -4, 3 ) );
+    realtime::native_player_simulation sim( *g, here, host, get_creature_tracker(), get_weather(),
+                                            get_timed_events(), get_scent(), realtime::player_id{ 1 }, 30 );
+    REQUIRE( sim.attach_guest( realtime::player_id{ 2 }, guest, 0 ) );
+    fp3d_inventory::hotbar bar;
+    const fp3d_inventory::scoped_hotbar use( bar );
+    constexpr int count = 480;
+    for( int i = 0; i < count; ++i ) {
+        item stone( itype_id( "rock" ) );
+        stone.set_var( "item_note", std::to_string( i ) );
+        here.add_item( feet, stone ).realtime_item_id = 1000000000000000000ULL + i;
+    }
+    here.build_map_cache( 0, true );
+    here.update_visibility_cache( 0 );
+    inventory_session server;
+    inventory_snapshot panel;
+    REQUIRE( panel.read( server.handle( guest, here, "open" ) ) );
+    REQUIRE( panel.details.size() == count );
+    REQUIRE( guest_sees_tile( guest, here.get_abs( end ) ) );
+    REQUIRE( realtime_transfer_reachable( server.items.front(), guest ) );
+    const auto target = std::find_if( panel.placements.begin(), panel.placements.end(),
+    [&]( const auto &tile ) { return tile.position == here.get_abs( end ) && !tile.cargo; } );
+    REQUIRE( target != panel.placements.end() );
+    std::vector<size_t> rows;
+    for( size_t i = 0; i < panel.details.size(); ++i ) {
+        rows.push_back( i );
+    }
+    const bool stale = GENERATE( true, false );
+    if( stale ) {
+        ++panel.details.back().id;
+    }
+    panel.request( 0, "place", target - panel.placements.begin(), 0, rows );
+    REQUIRE( panel.pending.size() > 12288 );
+    server.next_request = {};
+    inventory_snapshot result;
+    REQUIRE( result.read( server.handle( guest, here, panel.pending ) ) );
+    CHECK( result.feedback.empty() == !stale );
+    CHECK( here.i_at( feet ).size() == ( stale ? count : 0 ) );
+    CHECK( here.i_at( end ).size() == ( stale ? 0 : count ) );
 }
 
 TEST_CASE( "guest_placement_binds_the_displayed_stack_and_diagonal_tile", "[fp3d][place_nearby]" )
