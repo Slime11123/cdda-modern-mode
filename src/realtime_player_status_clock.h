@@ -8,8 +8,26 @@
 
 #include "calendar.h"
 
+class Character;
+class Creature;
+
 namespace realtime
 {
+// Accumulated per avatar, including partial recovery intervals across saves and rate changes.
+inline constexpr char health_seconds_key[] = "realtime_health_seconds";
+std::int64_t health_seconds( const Character &who );
+void decay_drug_modifiers( Character &who, int ticks );
+void check_drug_overdose( Character &who );
+
+// Only set while the authority processes one active player for one second. Other
+// creatures, instant applications and classic turns keep their native clocks.
+struct player_effect_step {
+    const Creature *player = nullptr;
+    int rate = 1;
+    std::int64_t end = 0;
+};
+inline thread_local player_effect_step active_effect_step;
+
 // 50-minute-day balance for metabolism. Never use the current world's day length.
 inline constexpr std::int64_t status_time_num = 144;
 inline constexpr std::int64_t status_time_den = 5;

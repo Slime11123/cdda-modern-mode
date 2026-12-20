@@ -21,6 +21,7 @@
 #include "calendar.h"
 #include "cata_utility.h"
 #include "character.h"
+#include "realtime_player_status_clock.h"
 #include "character_attire.h"
 #include "color.h"
 #include "coordinates.h"
@@ -420,7 +421,9 @@ void suffer::from_addictions( Character &you )
             }
             cur_addiction.run_effect( you );
         }
-        cur_addiction.sated -= 1_turns;
+        // Speed the withdrawal clock, never repeat the random symptom rolls.
+        const auto &step = realtime::active_effect_step;
+        cur_addiction.sated -= time_duration::from_turns( step.player == &you ? step.rate : 1 );
         // Higher intensity addictions heal faster
         if( cur_addiction.sated - 10_minutes * cur_addiction.intensity < timer ) {
             if( cur_addiction.intensity <= 2 ) {

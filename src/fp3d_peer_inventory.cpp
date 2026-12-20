@@ -1,4 +1,6 @@
 #include "fp3d_peer_inventory.h"
+#include "fp3d_gun_slots.h"
+#include "fp3d_job_page.h"
 #include "scoped_crafter.h"
 #include "fp3d_peer_view.h"
 
@@ -11,9 +13,19 @@
 #include <sstream>
 #include <set>
 #include "activity_actor_definitions.h"
+#include "diary.h"
+#include "cata_path.h"
+#include "cata_utility.h"
+#include "filesystem.h"
+#include "fp3d_guest_diary.h"
+#include "path_info.h"
 #include "item_contents.h"
 #include "item_tname.h"
 #include "avatar.h"
+#include "avatar_action.h"
+#include "realtime_messages.h"
+#include "realtime_spell_cast.h"
+#include "relic.h"
 #include "cata_tiles.h"
 #include "sdltiles.h"
 #include "bionics.h"
@@ -23,10 +35,15 @@
 #include "inventory.h"
 #include "auto_pickup.h"
 #include "clzones.h"
+#include "catacharset.h"
+#include "construction.h"
+#include "construction_group.h"
+#include "item_group.h"
 #include "options.h"
 #include "flag.h"
 #include "fault.h"
 #include "recipe.h"
+#include "morale.h"
 #include "recipe_dictionary.h"
 #include "creature_tracker.h"
 #include "uistate.h"
@@ -40,22 +57,31 @@
 #include "bodypart.h"
 #include "mutation.h"
 #include "realtime_processor.h"
+#include "realtime_maple.h"
+#include "realtime_vat.h"
+#include "realtime_workbench.h"
+#include "realtime_vending.h"
+#include "realtime_elevator.h"
 #include "realtime_pull.h"
 #include "mission.h"
 #include "game.h"
 #include "basecamp.h"
 #include "faction.h"
+#include "faction_reports.h"
+#include "localized_comparator.h"
 #include "iexamine.h"
 #include "monster.h"
 #include "monexamine.h"
 #include "mtype.h"
 #include "npc.h"
 #include "npctalk.h"
+#include "text_snippets.h"
 #include "skill.h"
 #include "realtime_collision.h"
 #include "fp3d_hud.h"
 #include "fp3d_ui_language.h"
 #include "item.h"
+#include "kill_tracker.h"
 #include "item_pocket.h"
 #include "realtime_corpse_work.h"
 #include "realtime_grooming.h"
@@ -72,11 +98,15 @@
 #include "iuse_actor.h"
 #include "iuse_software.h"
 #include "iuse.h"
-#include "iteminfo_query.h"
+#include "item_info_viewer.h"
 #include "output.h"
 #include "omdata.h"
 #include "overmap.h"
 #include "overmapbuffer.h"
+#include "overmap_vertical_notes.h"
+#include "overmap_sight.h"
+#include "map_extras.h"
+#include "color.h"
 #include "map_scale_constants.h"
 #include "scoped_rng.h"
 #include "rng.h"
@@ -93,6 +123,47 @@
 
 namespace fp3d_multiplayer
 {
+// Keep one immutable inspection per open panel. Dynamic item text may
+// change while reading, so a second render cannot supply the next slice.
+struct inspection_pages {
+    static constexpr size_t bytes = 24576;
+    item_location source;
+    character_id viewer;
+    std::string text;
+    std::vector<size_t> starts = { 0 };
+    int page = 0;
+
+    inspection_pages( const item_location &loc, const avatar &who, std::string body ) :
+        source( loc ), viewer( who.getID() ), text( std::move( body ) ) {
+        while( text.size() - starts.back() > bytes ) {
+            size_t end = starts.back() + bytes;
+            // Prefer complete lines. A single inscription may exceed a page.
+            size_t split = end;
+            while( split > end - bytes / 2 && text[split - 1] != '\n' ) {
+                --split;
+            }
+            if( text[split - 1] == '\n' ) {
+                end = split;
+            } else {
+                while( end > starts.back() && ( static_cast<unsigned char>( text[end] ) & 0xc0 ) == 0x80 ) {
+                    --end;
+                }
+                if( end == starts.back() ) {
+                    // Malformed input must not stall the splitter.
+                    end += bytes;
+                }
+            }
+            starts.push_back( end );
+        }
+    }
+
+    std::string read() const {
+        const size_t start = starts[page];
+        const size_t next = static_cast<size_t>( page ) + 1;
+        return text.substr( start, ( next < starts.size() ? starts[next] : text.size() ) - start );
+    }
+};
+
 bool inventory_session::tank_offer::operator==( const tank_offer &rhs ) const
 {
     // The first string holds a serialized sample. Temperature and rot may
@@ -110,6 +181,7 @@ struct implant_target_offer {
         ter_str_id terrain;
         furn_str_id furniture;
         std::uint64_t site_revision;
+        std::uint64_t occupant;
         std::string label;
     };
     character_id owner;
@@ -177,7 +249,7 @@ bool direct_mutation( const avatar &viewer, const trait_id &id )
     return true;
 }
 
-bool direct_power( const bionic &bio )
+bool direct_power( const avatar &viewer, const bionic &bio )
 {
     const auto &data = bio.info();
     if( !data.activated || !fp3d_abilities::peer_self_scripts( data.deactivated_eocs ) || data.id.str() == "bio_remote" ) {
@@ -193,10 +265,13 @@ bool direct_power( const bionic &bio )
     if( data.has_flag( json_character_flag( "BIONIC_WEAPON" ) ) ) {
         return bio.has_weapon();
     }
-    // These native branches call a local targeting, analysis, vehicle or liquid
-    // menu, teleport the primary reality bubble, or apply primary-avatar immunity.
+    if( data.id.str() == "bio_teleport" ) {
+        return !viewer.in_vehicle && !viewer.is_mounted() && !viewer.is_hauling() &&
+               viewer.get_grab_type() == object_type::NONE;
+    }
+    // These branches require their own targeting or liquid selection UI.
     static const std::set<std::string> local = { "bio_lighter", "bio_emp",
-        "bio_water_extractor", "bio_lockpick", "bio_flashbang", "bio_shockwave", "bio_teleport" };
+        "bio_water_extractor", "bio_lockpick" };
     return !local.count( data.id.str() );
 }
 
@@ -221,11 +296,14 @@ std::shared_ptr<implant_target_offer> offer_implant_sites( avatar &who, map &her
             realtime::guest_at( pos ) ) {
             continue;
         }
-        auto label = string_format( "%s (%+d, %+d)", here.name( tile ), pos.x() - offer->origin.x(),
+        const auto *occupant = get_creature_tracker().creature_at( pos );
+        const auto name = occupant ? occupant->disp_name() : here.name( tile );
+        auto label = string_format( "%s (%+d, %+d)", name, pos.x() - offer->origin.x(),
                                     pos.y() - offer->origin.y() );
         if( label.size() <= 512 ) {
             offer->sites.push_back( { pos, here.ter( tile ).id(), here.furn( tile ).id(),
-                                      realtime::storage_revision( here, tile ), std::move( label ) } );
+                                      realtime::storage_revision( here, tile ), occupant ? occupant->realtime_entity_id() : 0,
+                                      std::move( label ) } );
         }
     }
     return offer;
@@ -247,7 +325,9 @@ bool commit_implant_site( avatar &who, map &here, bionic &bio, const implant_tar
         return false;
     }
     const auto tile = here.get_bub( site.position );
-    return here.ter( tile ).id() == site.terrain && here.furn( tile ).id() == site.furniture &&
+    const auto *occupant = get_creature_tracker().creature_at( site.position );
+    return ( occupant ? occupant->realtime_entity_id() : 0 ) == site.occupant &&
+           here.ter( tile ).id() == site.terrain && here.furn( tile ).id() == site.furniture &&
            realtime::storage_revision( here, tile ) == site.site_revision &&
            realtime::activate_targeted_implant( who, here, bio, site.position );
 }
@@ -272,6 +352,199 @@ std::string marker_key( const tripoint_abs_omt &p )
            std::to_string( p.y() ) + "_" + std::to_string( p.z() );
 }
 
+} // namespace
+
+void inventory_session::join_survey( const std::set<tripoint_abs_omt> &surveyed )
+{
+    shared_map = true;
+    // Migrate older personal maps on first admission. Never create a region
+    // merely because a coordinate was present in a character's memory file.
+    for( const auto &pos : surveyed ) {
+        if( overmap_buffer.ter_existing( pos ) != oter_id() ) {
+            overmap_buffer.set_seen( pos, om_vision_level::full );
+        }
+    }
+}
+
+void inventory_session::share_sight( avatar &viewer )
+{
+    if( !shared_map || viewer.is_dead_state() || viewer.in_sleep_state() || viewer.is_blind() ) {
+        return;
+    }
+    const auto origin = viewer.pos_abs_omt();
+    const int range = viewer.overmap_modified_sight_range( g->light_level( viewer.posz() ) );
+    if( origin != last_sight || range != last_range ) {
+        if( last_sight && last_sight->z() != origin.z() && viewer.maybe_get_value( "fp3d_auto_stairs" ) ) {
+            mark_vertical_connections( origin, last_sight->z(), [&]( const tripoint_abs_omt &pos ) {
+                return markers.count( pos ) || viewer.maybe_get_value( marker_key( pos ) );
+            }, [&]( const tripoint_abs_omt &pos, const std::string &note ) {
+                viewer.set_value( marker_key( pos ), note );
+                markers[pos] = fp3d_map::marker_color( note );
+            } );
+        }
+        reveal_overmap_sight( origin, range );
+        last_sight = origin;
+        last_range = range;
+    }
+}
+
+static om_vision_level map_vision( bool shared, const std::set<tripoint_abs_omt> &surveyed,
+                                   const tripoint_abs_omt &pos )
+{
+    if( surveyed.count( pos ) ) {
+        return om_vision_level::full;
+    }
+    return shared ? overmap_buffer.seen( pos ) : om_vision_level::unseen;
+}
+
+static std::string extra_key( const tripoint_abs_omt &pos )
+{
+    return "fp3d_found_extra_" + pos.to_string_writable();
+}
+
+static int rule_color( const avatar &viewer, const map_extra_id &id )
+{
+    if( const auto *value = viewer.maybe_get_value( "fp3d_extra_rule_" + id.str() ) ) {
+        return std::clamp( static_cast<int>( value->dbl() ), -1, fp3d_map::marker_palette_size - 1 );
+    }
+    return fp3d_map::marker_color_index( get_note_string_from_color( id->color ) + ";X:" );
+}
+
+static std::string rule_symbol( const avatar &viewer, const map_extra_id &id )
+{
+    const auto *saved = viewer.maybe_get_value( "fp3d_extra_symbol_" + id.str() );
+    const std::string glyph = saved ? saved->str() : id->get_symbol();
+    return fp3d_map::valid_marker_symbol( glyph ) ? glyph : "X";
+}
+
+static std::string personal_note( const inventory_session &session, const avatar &viewer,
+                                  const tripoint_abs_omt &pos )
+{
+    if( const auto *note = viewer.maybe_get_value( marker_key( pos ) ) ) {
+        return note->str();
+    }
+    const auto found = session.discoveries.find( pos );
+    if( found == session.discoveries.end() || !viewer.maybe_get_value( "fp3d_auto_extras" ) ||
+        viewer.maybe_get_value( "fp3d_hide_" + extra_key( pos ) ) ) {
+        return {};
+    }
+    const auto &id = found->second;
+    const int tint = rule_color( viewer, id );
+    if( tint < 0 ) {
+        return {};
+    }
+    std::string text = fp3d_map::format_marker( remove_color_tags( id->name() + " · " + id->description() ), tint );
+    text.replace( text.find( "X:" ), 1, rule_symbol( viewer, id ) );
+    if( text.size() > 512 ) {
+        size_t end = 509;
+        while( ( static_cast<unsigned char>( text[end] ) & 0xc0 ) == 0x80 ) {
+            --end;
+        }
+        text.resize( end );
+        text += "...";
+    }
+    return text;
+}
+
+static void refresh_marker( inventory_session &session, const avatar &viewer, const tripoint_abs_omt &pos )
+{
+    const auto note = personal_note( session, viewer, pos );
+    if( note.empty() ) {
+        session.markers.erase( pos );
+    } else {
+        session.markers[pos] = fp3d_map::marker_color( note );
+    }
+}
+
+void inventory_session::discover_extra( avatar &viewer, const tripoint_abs_omt &pos )
+{
+    // This hook only receives live visible tiles, never map-book reveals or teammates' memories.
+    if( shared_map && overmap_buffer.ter_existing( pos ) != oter_id() ) {
+        overmap_buffer.set_seen( pos, om_vision_level::full );
+    }
+    const auto &id = overmap_buffer.extra( pos );
+    if( id.is_valid() && !id.is_null() && id->autonote && !discoveries.count( pos ) ) {
+        discoveries.emplace( pos, id );
+        viewer.set_value( extra_key( pos ), id.str() );
+        refresh_marker( *this, viewer, pos );
+    }
+}
+
+void inventory_snapshot::set_note_rule( const std::string &id, int color,
+                                        const std::optional<std::string> &symbol )
+{
+    if( !pending.empty() || ( !id.empty() && id != "@stairs" && !note_rules.count( id ) ) ) {
+        return;
+    }
+    std::ostringstream buffer;
+    JsonOut out( buffer );
+    out.start_object();
+    out.member( "verb", "note_rule" );
+    if( symbol ) {
+        out.member( "symbol", *symbol );
+    }
+    out.member( "revision", revision );
+    out.member( "id", id );
+    out.member( "color", color );
+    out.end_object();
+    pending = buffer.str();
+}
+
+static bool change_note_rule( inventory_session &session, avatar &viewer, const JsonObject &obj )
+{
+    const auto id = obj.get_string( "id" );
+    const int tint = obj.get_int( "color" );
+    if( !session.revision || obj.get_member( "revision" ).get_uint64() != session.revision ||
+        session.panel_actor != viewer.getID().get_value() ) {
+        return false;
+    }
+    if( id == "@stairs" ) {
+        if( tint == 1 ) {
+            viewer.set_value( "fp3d_auto_stairs", "1" );
+        } else if( tint == 0 ) {
+            viewer.remove_value( "fp3d_auto_stairs" );
+        } else {
+            return false;
+        }
+        return true;
+    }
+    if( id.empty() ) {
+        if( tint == 1 ) {
+            viewer.set_value( "fp3d_auto_extras", "1" );
+        } else if( tint == 0 ) {
+            viewer.remove_value( "fp3d_auto_extras" );
+        } else {
+            return false;
+        }
+    } else {
+        if( tint < -1 || tint >= fp3d_map::marker_palette_size ||
+            std::none_of( session.discoveries.begin(), session.discoveries.end(), [&]( const auto &entry ) {
+                return entry.second.str() == id;
+            } ) ) {
+            return false;
+        }
+        if( obj.has_member( "symbol" ) ) {
+            const auto glyph = obj.get_string( "symbol" );
+            if( glyph.empty() ) {
+                viewer.remove_value( "fp3d_extra_symbol_" + id );
+            } else if( fp3d_map::valid_marker_symbol( glyph ) ) {
+                viewer.set_value( "fp3d_extra_symbol_" + id, glyph );
+            } else {
+                return false;
+            }
+        }
+        viewer.set_value( "fp3d_extra_rule_" + id, tint );
+    }
+    for( const auto &[pos, type] : session.discoveries ) {
+        if( id.empty() || type.str() == id ) {
+            refresh_marker( session, viewer, pos );
+        }
+    }
+    return true;
+}
+
+namespace
+{
 static bool atlas_bounds( const tripoint_abs_omt &center, int radius )
 {
     return center.x() >= -10000000 && center.x() <= 10000000 &&
@@ -287,31 +560,41 @@ static int atlas_count( int radius )
 
 // The cursor counts visited squares, including unknown ones. Empty regions
 // require a single reply and never cause an overmap to be generated.
-static void write_atlas( JsonOut &out, const avatar &viewer,
+static void write_atlas( JsonOut &out, const inventory_session &session, const avatar &viewer,
                          const std::set<tripoint_abs_omt> &surveyed,
                          const tripoint_abs_omt &center, int radius, int offset )
 {
     const int width = 2 * radius + 1;
     int rows = 0;
     size_t bytes = 0;
+    const std::set<tripoint_abs_omt> route( viewer.omt_path.begin(), viewer.omt_path.end() );
+    if( session.shared_map ) {
+        out.member( "survey", overmap_sight_revision() );
+    }
     out.member( "atlas" );
     out.start_array();
     while( offset < atlas_count( radius ) && rows < 512 && bytes < 48000 ) {
         const auto p = center + tripoint_rel_omt( offset % width - radius, offset / width - radius, 0 );
         ++offset;
-        if( !surveyed.count( p ) ) {
+        const auto vision = map_vision( session.shared_map, surveyed, p );
+        if( vision == om_vision_level::unseen ) {
             continue;
         }
         const auto terrain = overmap_buffer.ter_existing( p );
         if( terrain == oter_id() ) {
             continue;
         }
-        const auto *marker = viewer.maybe_get_value( marker_key( p ) );
-        const std::string note = marker ? marker->str() : std::string();
+        const std::string note = personal_note( session, viewer, p );
         out.start_array();
         out.write( p );
         out.write( terrain.id().str() );
         out.write( note );
+        if( vision != om_vision_level::full ) {
+            out.write( route.count( p ) != 0 );
+            out.write( static_cast<int>( vision ) );
+        } else if( route.count( p ) ) {
+            out.write( true );
+        }
         out.end_array();
         bytes += 48 + terrain.id().str().size() + note.size() * 6;
         ++rows;
@@ -363,6 +646,26 @@ bool transfer( avatar &viewer, map &here, item_location loc, bool pickup, int qu
     } else {
         const bool held = loc.held_by( viewer );
         const auto source = loc.where_recursive();
+        if( held && !destination && viewer.is_worn( *loc ) ) {
+            const auto feet = viewer.pos_bub( here );
+            if( partial || !viewer.can_takeoff( *loc ).success() || !viewer.can_drop( *loc ).success() ||
+                !here.can_put_items( feet ) || !here.can_put_items_ter_furn( feet ) ) {
+                return false;
+            }
+            // Use the native takeoff hooks and keep the contents together.
+            // A takeoff effect can consume the item before it reaches the list.
+            std::list<item> removed;
+            if( !viewer.takeoff( loc, &removed ) ) {
+                return false;
+            }
+            for( auto &piece : removed ) {
+                if( here.add_item_or_charges( feet, piece ).is_null() ) {
+                    viewer.i_add_or_drop( piece );
+                }
+            }
+            viewer.invalidate_weight_carried_cache();
+            return true;
+        }
         // The ordinary drop verb remains carried-only. The separately authorized
         // place verb can move an exposed item directly between nearby sources.
         if( ( !held && ( !destination || ( source != item_location::type::map &&
@@ -476,8 +779,10 @@ static std::optional<inventory_session::keg_offer> focused_keg( avatar &viewer, 
         return std::nullopt;
     }
     const auto tile = here.get_bub( *focus );
-    if( here.veh_at( tile ) || !here.furn( tile )->has_examine( iexamine::keg ) ||
-        here.furn( tile )->keg_capacity <= 0_ml || !here.accessible_items( tile ) ) {
+    const bool barrel = here.furn( tile )->has_examine( iexamine::keg ) &&
+                        here.furn( tile )->keg_capacity > 0_ml && here.accessible_items( tile );
+    if( here.veh_at( tile ) || ( !barrel && ( here.i_at( tile ).size() != 1 ||
+            !realtime::vat_allows_draw( here, tile, here.i_at( tile ).only_item() ) ) ) ) {
         return std::nullopt;
     }
     const auto fixture = here.ter( tile ).id().str() + "/" + realtime::storage_fixture_key( here, tile );
@@ -517,13 +822,14 @@ static int draw_supply( avatar &viewer, map &here, const std::optional<tripoint_
         return 0;
     }
     const auto tile = here.get_bub( *focus );
-    if( here.veh_at( tile ) || !here.accessible_items( tile ) ) {
+    if( here.veh_at( tile ) || ( !here.accessible_items( tile ) &&
+                                 ( !keg || !keg->liquid || !realtime::vat_allows_draw( here, tile, *keg->liquid ) ) ) ) {
         return 0;
     }
     liquid_dest_opt target;
     target.dest_opt = LD_ITEM;
     target.item_loc = container;
-    if( here.furn( tile )->has_examine( iexamine::keg ) ) {
+    if( keg || here.furn( tile )->has_examine( iexamine::keg ) ) {
         return keg && keg->liquid ?
                realtime::prepare_map_transfer( draft, viewer, here, tile, *keg->liquid, target ) : 0;
     }
@@ -677,7 +983,7 @@ static bool accepts_cell( const avatar &viewer, const item_location &target, con
 
 // Only expose a reversible battery light. Neither the use method nor the
 // destination type comes from the peer.
-static const iuse_transform *light_switch( const avatar &viewer, map &here, const item_location &loc )
+static const iuse_transform *light_switch_target( const avatar &viewer, const item_location &loc )
 {
     static const ammotype battery( "battery" );
     if( !loc || !loc->realtime_item_id || !loc->is_tool() || loc->is_gun() || loc->is_broken() ||
@@ -701,12 +1007,41 @@ static const iuse_transform *light_switch( const avatar &viewer, map &here, cons
         return nullptr;
     }
     const auto *back = simple_switch( *next->target );
-    if( !back || back->target != loc->typeId() || back->active != loc->active ||
-        !loc->ammo_sufficient( &viewer, "transform" ) ||
-        !next->can_use( viewer, *loc, &here, loc.pos_bub( here ) ).success() ) {
+    return back && back->target == loc->typeId() && back->active == loc->active ? next : nullptr;
+}
+
+static const iuse_transform *light_switch( const avatar &viewer, map &here, const item_location &loc )
+{
+    const auto *next = light_switch_target( viewer, loc );
+    return next && loc->ammo_sufficient( &viewer, "transform" ) &&
+           next->can_use( viewer, *loc, &here, loc.pos_bub( here ) ).success() ? next : nullptr;
+}
+
+// Wielded, reversible mechanical transformations (e.g. telescoping batons).
+// Do not resize items inside pockets or invoke delayed or powered actors.
+static const iuse_transform *mechanical_switch( const avatar &viewer, map &here,
+        const item_location &loc )
+{
+    if( !loc || !loc->realtime_item_id || loc->active || loc->is_broken() || loc->is_armor() ||
+        !viewer.is_wielding( *loc ) || !loc->is_owned_by( viewer, true ) || !loc->empty() ) {
         return nullptr;
     }
-    return next;
+    const auto plain = []( const itype &type ) -> const iuse_transform * {
+        const auto *method = type.get_use( "transform" );
+        const auto *actor = method ? method->get_actor_ptr() : nullptr;
+        if( !actor || typeid( *actor ) != typeid( iuse_transform ) || type.tool || type.gun ||
+            type.armor || type.comestible || type.count_by_charges() ) {
+            return nullptr;
+        }
+        const auto *act = static_cast<const iuse_transform *>( actor );
+        return !act->active && act->target_group.is_empty() && act->container.is_empty() &&
+               !act->need_fire && act->target_timer == 0_seconds && act->ammo_qty < 0 &&
+               act->random_ammo_qty.empty() && act->target.is_valid() && act->target != type.id ? act : nullptr;
+    };
+    const auto *next = plain( *loc->type );
+    const auto *back = next ? plain( *next->target ) : nullptr;
+    return back && back->target == loc->typeId() &&
+           next->can_use( viewer, *loc, &here, loc.pos_bub( here ) ).success() ? next : nullptr;
 }
 
 static bool crank_charger( const avatar &viewer, const item_location &loc )
@@ -719,6 +1054,38 @@ static bool crank_charger( const avatar &viewer, const item_location &loc )
     const item *cell = loc->magazine_current();
     return cell && cell->has_flag( flag_RECHARGE ) &&
            loc->ammo_remaining() < loc->ammo_capacity( battery );
+}
+
+// Native activation casts every effect at the item's location. Validate the
+// entire sequence before spending any charges or running the first effect.
+static std::string relic_problem( avatar &viewer, map &here, const item_location &loc )
+{
+    if( !loc || !loc->has_relic_activation() || !loc.held_by( viewer ) ||
+        loc.pos_abs() != viewer.pos_abs() || &here != &get_map() ||
+        realtime::guest_at( viewer.pos_abs() ) != &viewer ||
+        get_creature_tracker().creature_at<Character>( viewer.pos_bub( here ) ) != &viewer ) {
+        return fp3d_ui::text( "Carry the relic before activating it.", "请先随身携带这件遗物。" );
+    }
+    if( loc->is_broken() || ( loc->is_tool() && !loc->type->has_use() ) ||
+        viewer.has_effect( efftype_id( "incorporeal" ) ) ||
+        ( loc->is_comestible() && loc->is_frozen_liquid() ) ||
+        ( loc->wetness && loc->has_flag( flag_WATER_BREAK_ACTIVE ) ) ||
+        ( loc.has_parent() && loc.parent_pocket() && loc.parent_pocket()->will_spill() ) ) {
+        return fp3d_ui::text( "The relic cannot be used in its current state.", "遗物当前状态无法使用。" );
+    }
+    const relic &artifact = *loc->relic_data;
+    if( artifact.charges_per_use() > artifact.charges() ) {
+        return fp3d_ui::text( "Not enough relic charges.", "遗物充能不足。" );
+    }
+    const scoped_rng_restore preserve;
+    for( const fake_spell &entry : artifact.activation_effects() ) {
+        if( !entry.id.is_valid() || !realtime::peer_self_spell( spell( entry.id ) ) ||
+            entry.get_spell( viewer, entry.level ).aoe( viewer ) > 0 ) {
+            return fp3d_ui::text( "This relic has an effect that needs separate targeting or scripting.",
+                                  "这件遗物含有需要单独选取目标或执行特殊脚本的效果。" );
+        }
+    }
+    return {};
 }
 
 static bool meditation_item( const avatar &viewer, const item_location &loc )
@@ -1086,7 +1453,8 @@ static bool can_scan( const avatar &viewer, const item_location &reader, const i
 
 static void binder_options( avatar &who, const item_location &binder,
                             std::vector<inventory_session::document_offer> &options,
-                            std::vector<std::string> &labels )
+                            std::vector<std::string> &labels, size_t limit,
+                            const std::optional<recipe_id> &only = std::nullopt )
 {
     using copy = bookbinder_copy_activity_actor;
     if( !binder->type->get_use( "BINDER_ADD_RECIPE" ) || who.is_underwater() || who.is_mounted() ||
@@ -1103,6 +1471,9 @@ static void binder_options( avatar &who, const item_location &binder,
     const auto saved = binder->get_saved_recipes();
     const auto recipes = who.get_recipes_from_books( inv );
     for( const recipe *r : recipes ) {
+        if( only && r->ident() != *only ) {
+            continue;
+        }
         const int pages = copy::pages_for_recipe( *r );
         if( saved.count( r->ident() ) || binder->remaining_ammo_capacity() < pages ||
             !who.has_charges( itype_id( "paper" ), pages ) ) {
@@ -1139,7 +1510,7 @@ static void binder_options( avatar &who, const item_location &binder,
                 labels.push_back( remove_color_tags( label ) );
                 options.push_back( choice );
             }
-            if( options.size() >= 64 ) {
+            if( options.size() >= limit ) {
                 return;
             }
         }
@@ -1154,6 +1525,28 @@ static bool readable_ebook( const avatar &viewer, const item_location &reader,
            !book->type->can_use( "learn_spell" ) && book.parent_item() == storage &&
            efile_activity_actor::edevice_has_use( reader.get_item() ) &&
            read_activity_actor::valid_realtime_source( viewer, book, reader );
+}
+
+// Only individual files with the same operation and endpoint can be combined.
+// Scanning has a single endpoint (the reader) and one source per book.
+static std::vector<int> document_groups( const std::vector<inventory_session::document_offer> &rows )
+{
+    std::vector<int> groups( rows.size() );
+    for( size_t i = 0; i < rows.size(); ++i ) {
+        const auto &row = rows[i];
+        if( row.recipe || !row.batch.empty() || row.action == EF_READ || row.action == EF_BROWSE ||
+            !row.other || ( row.action && !row.file ) ) {
+            continue;
+        }
+        groups[i] = static_cast<int>( i + 1 );
+        for( size_t j = 0; j < i; ++j ) {
+            if( groups[j] && row.action == rows[j].action && ( !row.action || row.other == rows[j].other ) ) {
+                groups[i] = groups[j];
+                break;
+            }
+        }
+    }
+    return groups;
 }
 
 static bool start_document( avatar &viewer, const item_location &reader,
@@ -1172,7 +1565,7 @@ static bool start_document( avatar &viewer, const item_location &reader,
         viewer.invalidate_crafting_inventory();
         std::vector<inventory_session::document_offer> current;
         std::vector<std::string> labels;
-        binder_options( viewer, reader, current, labels );
+        binder_options( viewer, reader, current, labels, std::numeric_limits<size_t>::max(), offer.recipe );
         if( std::find( current.begin(), current.end(), offer ) == current.end() ) {
             return false;
         }
@@ -1261,9 +1654,11 @@ static int food_kind( avatar &who, map &here, const item_location &food )
 // Offer the same heat actions as the local item menu. Bind tools by their
 // persistent identities so losing power cannot silently switch fuel sources.
 static std::vector<heat_offer> kitchen( avatar &who, map &here,
-                                       const std::vector<item_location> &items )
+                                       const std::vector<item_location> &items, int page, bool &more )
 {
+    more = false;
     std::vector<heat_offer> result;
+    size_t skip = static_cast<size_t>( page ) * inventory_snapshot::heater_page_size;
     if( who.is_underwater() || who.is_mounted() || who.activity ||
         !get_creature_tracker().continuous_projection() ) {
         return result;
@@ -1310,7 +1705,7 @@ static std::vector<heat_offer> kitchen( avatar &who, map &here,
         }
     }
     const auto add = [&]( const item_location &vessel, int kinds, heater source ) {
-        if( result.size() >= 128 || !kinds ) {
+        if( more || !kinds ) {
             return;
         }
         std::string key = vessel ? std::to_string( vessel->realtime_item_id ) : "direct";
@@ -1331,6 +1726,14 @@ static std::vector<heat_offer> kitchen( avatar &who, map &here,
         const int capacity = vessel && vessel->has_pocket_type( pocket_type::CONTAINER ) ?
                              units::to_milliliter( vessel->max_containable_volume() ) : 0;
         if( label.size() <= 1024 && key.size() <= 512 ) {
+            if( skip ) {
+                --skip;
+                return;
+            }
+            if( result.size() == inventory_snapshot::heater_page_size ) {
+                more = true;
+                return;
+            }
             result.push_back( { { key, label, kinds, capacity, source.heating_effect, source.available_heater },
                                 std::move( source ), vessel } );
         }
@@ -1341,7 +1744,10 @@ static std::vector<heat_offer> kitchen( avatar &who, map &here,
         }
     }
     for( const auto &vessel : items ) {
-        if( !vessel || result.size() >= 128 || vessel->is_broken() ||
+        if( more ) {
+            break;
+        }
+        if( !vessel || vessel->is_broken() ||
             !heating_kinds( *vessel ) || !vessel->container_type_pockets_empty() ||
             !realtime_transfer_reachable( vessel, who ) || !reachable_aboard( who, here, vessel ) ) {
             continue;
@@ -1356,6 +1762,42 @@ static std::vector<heat_offer> kitchen( avatar &who, map &here,
         }
     }
     return result;
+}
+
+static void write_heaters( JsonOut &out, const std::vector<heat_offer> &offers, bool more )
+{
+    out.member( "more_heaters", more );
+    out.member( "heaters" );
+    out.start_array();
+    for( const auto &offer : offers ) {
+        const auto &row = offer.option;
+        out.start_array();
+        out.write( row.key );
+        out.write( row.label );
+        out.write( row.kinds );
+        out.write( row.capacity_ml );
+        out.write( row.cost_per_use );
+        out.write( row.remaining );
+        out.end_array();
+    }
+    out.end_array();
+}
+
+static bool read_heater_rows( const JsonObject &obj,
+                              std::vector<inventory_snapshot::heating_option> &rows )
+{
+    for( const JsonArray row : obj.get_array( "heaters" ) ) {
+        if( rows.size() >= inventory_snapshot::heater_page_size || row.size() != 6 ||
+            row.get_string( 0 ).empty() || row.get_string( 0 ).size() > 512 ||
+            row.get_string( 1 ).empty() || row.get_string( 1 ).size() > 1024 ||
+            row.get_int( 2 ) < 1 || row.get_int( 2 ) > 3 || row.get_int( 3 ) < 0 ||
+            row.get_int( 4 ) < 0 || row.get_int( 5 ) < row.get_int( 4 ) ) {
+            return false;
+        }
+        rows.push_back( { row.get_string( 0 ), row.get_string( 1 ), row.get_int( 2 ),
+                          row.get_int( 3 ), row.get_int( 4 ), row.get_int( 5 ) } );
+    }
+    return true;
 }
 
 static int hot_capacity( avatar &who, map &here, const item_location &food,
@@ -1379,9 +1821,13 @@ static int hot_capacity( avatar &who, map &here, const item_location &food,
 
 static bool heat_selected( avatar &who, map &here, const std::vector<item_location> &items,
                            const drop_locations &foods, const std::string &key, int cost,
-                           const item_location &output )
+                           const item_location &output, int page )
 {
-    const auto choices = kitchen( who, here, items );
+    if( page < 0 ) {
+        return false;
+    }
+    bool more = false;
+    const auto choices = kitchen( who, here, items, page, more );
     const auto offer = std::find_if( choices.begin(), choices.end(), [&]( const auto &row ) {
         return row.option.key == key;
     } );
@@ -1427,8 +1873,82 @@ static bool heat_selected( avatar &who, map &here, const std::vector<item_locati
     return heat_activity_actor::start_realtime_batch( who, foods, req, offer->source, offer->vessel, outputs );
 }
 
+static bool pickup_setting( avatar &viewer, inventory_session &session, const JsonObject &obj,
+                            int slot, const item_location &loc = {} )
+{
+    using rules = auto_pickup::guest_rules;
+    rules policy( viewer );
+    constexpr size_t limit = inventory_snapshot::pickup_page_size;
+    if( !get_creature_tracker().continuous_projection() || obj.get_int( "flags" ) != policy.flags ||
+        obj.get_int( "page", 0 ) != static_cast<int>( session.pickup_page ) ) {
+        return false;
+    }
+    const size_t first = session.pickup_page * limit;
+    if( slot == 18 || slot == 19 ) {
+        if( slot == 18 && first > 0 ) {
+            --session.pickup_page;
+        } else if( slot == 19 && first + limit < policy.patterns.size() ) {
+            ++session.pickup_page;
+        } else {
+            return false;
+        }
+        return true;
+    }
+    if( slot == 0 ) {
+        if( !loc || !loc->realtime_item_id ||
+            obj.get_member( "item" ).get_uint64() != loc->realtime_item_id ||
+            obj.get_bool( "included" ) != policy.includes( *loc ) ) {
+            return false;
+        }
+        const bool add = !policy.includes( *loc );
+        rules::set_item( viewer, *loc, add );
+        if( add ) {
+            policy.flags |= rules::enabled;
+        }
+    } else if( slot == rules::enabled || slot == rules::adjacent ||
+               slot == rules::owned || slot == rules::safe ) {
+        policy.flags ^= slot;
+    } else if( slot == 16 || slot == 17 ) {
+        if( !policy.append( ( slot == 16 ? "+" : "-" ) + obj.get_string( "pattern" ) ) ) {
+            return false;
+        }
+        session.pickup_page = ( policy.patterns.size() - 1 ) / limit;
+        if( slot == 16 ) {
+            policy.flags |= rules::enabled;
+        }
+    } else if( slot == 20 ) {
+        policy.weight = std::clamp( obj.get_int( "max_weight" ), 0, 100 );
+        policy.volume = std::clamp( obj.get_int( "max_volume" ), 0, 100 );
+    } else if( slot >= 32 && slot < 32 + inventory_snapshot::pickup_page_size ) {
+        const size_t pos = first + ( slot - 32 );
+        if( pos >= policy.patterns.size() || obj.get_string( "pattern" ) != policy.patterns[pos] ) {
+            return false;
+        }
+        const int move = obj.get_int( "move", 0 );
+        if( move == 0 ) {
+            policy.patterns.erase( policy.patterns.begin() + pos );
+        } else if( ( move == -1 && pos > 0 ) || ( move == 1 && pos + 1 < policy.patterns.size() ) ) {
+            const size_t other = move < 0 ? pos - 1 : pos + 1;
+            std::swap( policy.patterns[pos], policy.patterns[other] );
+            session.pickup_page = other / limit;
+        } else {
+            return false;
+        }
+    } else {
+        return false;
+    }
+    policy.save( viewer );
+    return true;
+}
+
+static bool valid_bench( avatar &viewer, map &here, const inventory_session &session )
+{
+    return !session.workbench.empty() && session.focus && here.inbounds( *session.focus ) &&
+           session.workbench == realtime::workbench_key( viewer, here, here.get_bub( *session.focus ) );
+}
+
 bool apply( avatar &viewer, map &here, const JsonObject &obj, inventory_session &session,
-            std::string &feedback, std::string &description,
+            std::string &feedback, std::string &description, std::uint64_t &use_item,
             std::optional<fp3d_inventory::pickup_source_key> &placement_focus )
 {
     const int index = obj.get_int( "index", -1 );
@@ -1446,9 +1966,44 @@ bool apply( avatar &viewer, map &here, const JsonObject &obj, inventory_session 
     const auto item_revision = obj.has_member( "item_revision" ) ?
                                obj.get_member( "item_revision" ).get_uint64() : 0;
     if( obj.get_member( "revision" ).get_uint64() != session.revision ||
-        item_revision != session.item_revision ||
-        viewer.activity ||
-        viewer.in_sleep_state() || viewer.is_dead_state() || viewer.is_mounted() || viewer.controlling_vehicle ) {
+        viewer.in_sleep_state() || viewer.is_dead_state() ) {
+        return false;
+    }
+    if( verb == "inspect_page" ) {
+        const auto &book = session.inspection;
+        if( !book || book->viewer != viewer.getID() || ( slot != -1 && slot != 1 ) ||
+            book->page + slot < 0 || static_cast<size_t>( book->page + slot ) >= book->starts.size() ||
+            !fp3d_inventory::inspectable( book->source, viewer, here ) ||
+            !reachable_aboard( viewer, here, book->source ) ) {
+            return false;
+        }
+        book->page += slot;
+        description = book->read();
+        return true;
+    }
+    if( item_revision != session.item_revision ) {
+        return false;
+    }
+    if( verb == "pickup_setting" ) {
+        return pickup_setting( viewer, session, obj, slot );
+    }
+    if( verb == "inventory_page" ) {
+        session.action_source = item_location();
+        session.study_page = 0;
+        session.pour_page = 0;
+        session.document_reader = item_location();
+        session.document_page = 0;
+        if( slot == 1 && session.next_offset ) {
+            session.item_offsets.push_back( session.next_offset );
+            return true;
+        }
+        if( slot == -1 && !session.item_offsets.empty() ) {
+            session.item_offsets.pop_back();
+            return true;
+        }
+        return false;
+    }
+    if( verb != "inspect" && ( viewer.activity || viewer.is_mounted() || viewer.controlling_vehicle ) ) {
         return false;
     }
     if( verb == "drink_keg" ) {
@@ -1456,6 +2011,21 @@ bool apply( avatar &viewer, map &here, const JsonObject &obj, inventory_session 
         return viewer.pos_abs() == session.menu_origin && keg && keg == session.keg &&
                can_drink_from_keg( *keg ) &&
                realtime::start_map_drink( viewer, here, here.get_bub( *session.focus ), keg->liquid );
+    }
+    if( verb == "pack_bench" ) {
+        if( !valid_bench( viewer, here, session ) || viewer.pos_abs() != session.menu_origin ) {
+            return false;
+        }
+        const auto tile = here.get_bub( *session.focus );
+        const auto id = here.furn( tile )->deployed_item;
+        if( here.veh_at( tile ) || !item::type_is_defined( id ) ||
+            here.add_item_or_charges( tile, item( id, calendar::turn ) ).is_null() ) {
+            return false;
+        }
+        here.furn_set( tile, furn_str_id::NULL_ID() );
+        session.workbench.clear();
+        feedback = fp3d_ui::text( "Workbench taken down.", "已收起工作台。" );
+        return true;
     }
     if( verb == "pickup_many" || verb == "haul_many" ) {
         if( batch.empty() || batch.size() > 2048 ) {
@@ -1531,64 +2101,123 @@ bool apply( avatar &viewer, map &here, const JsonObject &obj, inventory_session 
     if( !allowed || !reachable_aboard( viewer, here, loc ) ) {
         return false;
     }
-    if( verb == "pickup_rule" ) {
-        using rules = auto_pickup::guest_rules;
-        rules policy( viewer );
-        if( !get_creature_tracker().continuous_projection() || !loc->realtime_item_id ||
-            obj.get_member( "item" ).get_uint64() != loc->realtime_item_id ||
-            obj.get_int( "flags" ) != policy.flags ||
-            obj.get_bool( "included" ) != policy.includes( *loc ) ) {
+    if( verb == "action_page" || verb == "pour_page" ) {
+        const bool liquid = verb == "pour_page";
+        int &page = liquid ? session.pour_page : session.study_page;
+        const bool more = liquid ? session.more_pours : session.more_study;
+        if( session.panel_actor != viewer.getID().get_value() || slot < -1 || slot > 1 ||
+            !loc->realtime_item_id || obj.get_member( "item" ).get_uint64() != loc->realtime_item_id ||
+            ( slot == 0 ? liquid || !session.deferred_actions.count( index ) :
+              loc != session.action_source || ( slot > 0 ? !more : page <= 0 ) ) ) {
             return false;
         }
+        session.action_source = loc;
         if( slot == 0 ) {
-            const bool add = !policy.includes( *loc );
-            rules::set_item( viewer, *loc, add );
-            if( add ) {
-                policy.flags |= rules::enabled;
-            }
-        } else if( slot == rules::enabled || slot == rules::adjacent ||
-                   slot == rules::owned || slot == rules::safe ) {
-            policy.flags ^= slot;
-        } else if( slot == 16 || slot == 17 ) {
-            const std::string rule = obj.get_string( "pattern" );
-            if( !policy.append( ( slot == 16 ? "+" : "-" ) + rule ) ) {
-                return false;
-            }
-            if( slot == 16 ) {
-                policy.flags |= rules::enabled;
-            }
-        } else if( slot >= 32 && slot - 32 < static_cast<int>( policy.patterns.size() ) ) {
-            if( obj.get_string( "pattern" ) != policy.patterns[slot - 32] ) {
-                return false;
-            }
-            policy.patterns.erase( policy.patterns.begin() + ( slot - 32 ) );
+            session.study_page = 0;
+            session.pour_page = 0;
         } else {
-            return false;
+            page += slot;
         }
-        policy.weight = std::clamp( obj.get_int( "max_weight", 0 ), 0, 100 );
-        policy.volume = std::clamp( obj.get_int( "max_volume", 0 ), 0, 100 );
-        policy.save( viewer );
+        session.reopen_actions = true;
         return true;
     }
+    if( verb == "bench_resume" ) {
+        if( !valid_bench( viewer, here, session ) ||
+            !realtime::workbench_project( viewer, here, here.get_bub( *session.focus ), loc ) ) {
+            return false;
+        }
+        return loc->typeId() == itype_id( "disassembly" ) ?
+               start_disassembly( viewer, here, loc, 0, shown_count ) :
+               viewer.has_recipe( &loc->get_making() ) && fp3d_crafting::resume( viewer, loc );
+    }
+    if( verb == "pickup_rule" ) {
+        return pickup_setting( viewer, session, obj, slot, loc );
+    }
     if( verb == "inspect" ) {
-        // The default DESCRIPTION query can execute a snippet on the local avatar.
-        // Limit remote inspection to native read-only fields and the type description.
-        using part = iteminfo_parts;
-        static const iteminfo_query fields( std::vector<part>{
-            part::BASE_CATEGORY, part::BASE_MOD_SRC, part::BASE_VOLUME, part::BASE_WEIGHT,
-            part::BASE_LENGTH, part::BASE_EMEMORY, part::BASE_MATERIAL, part::BASE_AMOUNT,
-            part::ARMOR_LAYER, part::ARMOR_WARMTH, part::ARMOR_COVERAGE, part::ARMOR_MATERIALS,
-            part::CONTAINER_DETAILS, part::TOOL_CHARGES, part::TOOL_CAPACITY,
-            part::QUALITIES, part::DESCRIPTION_FLAGS, part::DESCRIPTION_CONDUCTIVITY
-        } );
+        // Only the explicit, validated inspection consumes the first-read effect.
+        // Rendering the list, previews and follow-up pages remains side-effect free.
+        SNIPPET.examine( viewer, loc->snip_id );
         const scoped_rng_restore preserve;
-        std::vector<iteminfo> info;
-        description = remove_color_tags( loc->tname() + "\n" + loc->type->description.translated() +
-                                         "\n" + loc->info( info, &fields, 1 ) );
+        description = remove_color_tags( preview_item_info( *loc, viewer ) );
+        session.inspection.reset();
+        if( description.size() > inspection_pages::bytes ) {
+            session.inspection = std::make_shared<inspection_pages>( loc, viewer, std::move( description ) );
+            description = session.inspection->read();
+        }
         return true;
     }
     if( !loc->is_owned_by( viewer, true ) ) {
         return false;
+    }
+    if( verb == "use_options" || verb == "mechanical_switch" || verb == "activate_relic" ) {
+        if( !loc->realtime_item_id || obj.get_member( "item" ).get_uint64() != loc->realtime_item_id ||
+            obj.get_string( "from" ) != loc->typeId().str() ) {
+            return false;
+        }
+        if( verb == "use_options" ) {
+            use_item = loc->realtime_item_id;
+            return true;
+        }
+        if( verb == "activate_relic" ) {
+            if( session.offered_relic != loc || !relic_problem( viewer, here, loc ).empty() ) {
+                return false;
+            }
+            session.offered_relic = item_location();
+            const realtime::scoped_player_messages messages( &viewer );
+            avatar_action::use_item( viewer, loc, {}, true );
+            return true;
+        }
+        const auto *next = mechanical_switch( viewer, here, loc );
+        if( !next || !loc->ammo_sufficient( &viewer, "transform" ) ) {
+            return false;
+        }
+        viewer.invoke_item( &*loc, "transform", loc.pos_bub( here ) );
+        return loc && loc->typeId() == next->target;
+    }
+    if( verb == "unseal" || verb == "unload_solids" ) {
+        const auto found = session.containers.find( index );
+        if( found == session.containers.end() || viewer.pos_abs() != session.menu_origin ||
+            obj.get_member( "item" ).get_uint64() != loc->realtime_item_id ) {
+            return false;
+        }
+        const auto &offer = found->second;
+        if( verb == "unseal" ) {
+            for( const auto &choice : offer.seals.options ) {
+                if( choice.number == slot && choice.container == loc ) {
+                    return realtime::open_container_seal( viewer, choice );
+                }
+            }
+            return false;
+        }
+        if( !offer.unload || offer.unload->targets.front() != loc || slot < -1 ) {
+            return false;
+        }
+        if( slot >= 0 ) {
+            const auto stack = offer.unload->for_stack( slot, quantity );
+            return stack && realtime::start_container_unload( viewer, *stack );
+        }
+        if( pocket > 0 ) {
+            const auto part = offer.unload->for_pocket( pocket );
+            return part && realtime::start_container_unload( viewer, *part );
+        }
+        return pocket == 0 && realtime::start_container_unload( viewer, *offer.unload );
+    }
+    if( verb == "load_into" ) {
+        if( slot < 0 || static_cast<size_t>( slot ) >= session.items.size() ||
+            obj.get_member( "item" ).get_uint64() != loc->realtime_item_id ) {
+            return false;
+        }
+        const auto &dest = session.items[slot];
+        if( !dest || !dest.held_by( viewer ) || !dest->is_owned_by( viewer, true ) ||
+            obj.get_member( "device" ).get_uint64() != dest->realtime_item_id ) {
+            return false;
+        }
+        fp3d_inventory::operation action;
+        action.kind = fp3d_inventory::operation_kind::use;
+        action.items.emplace_back( loc, 1 );
+        action.destination = dest;
+        action.use_method = fp3d_inventory::reload_from_inventory;
+        return fp3d_inventory::start_realtime_inventory_reload( action, viewer, here );
     }
     if( verb == "switch_light" ) {
         const auto *next = light_switch( viewer, here, loc );
@@ -1765,8 +2394,12 @@ bool apply( avatar &viewer, map &here, const JsonObject &obj, inventory_session 
                 return false;
             }
         }
+        const int page = obj.get_int( "heater_page", 0 );
+        if( page != 0 && page != session.last_heater_page ) {
+            return false;
+        }
         return heat_selected( viewer, here, session.items, work_batch, obj.get_string( "heater" ),
-                              obj.get_int( "energy" ), output );
+                              obj.get_int( "energy" ), output, page );
     }
     if( verb == "draw_tank" ) {
         const auto found = session.tanks.find( index );
@@ -1824,6 +2457,26 @@ bool apply( avatar &viewer, map &here, const JsonObject &obj, inventory_session 
         }
         plan.requested = quantity;
         return realtime::start_liquid_pour( viewer, plan );
+    }
+    const bool install_gunmod = verb == "gunmod" || verb == "permanent_gunmod";
+    if( install_gunmod ) {
+        if( !get_creature_tracker().continuous_projection() || viewer.pos_abs() != session.menu_origin ||
+            session.panel_actor != viewer.getID().get_value() || slot < 0 ||
+            static_cast<size_t>( slot ) >= session.items.size() ) {
+            return false;
+        }
+        const auto offered = session.gunmods.find( { index, slot } );
+        const auto &base = session.items[slot];
+        return offered != session.gunmods.end() &&
+               offered->second.permanent == ( verb == "permanent_gunmod" ) &&
+               base && base->realtime_item_id && loc->realtime_item_id &&
+               obj.has_member( "item" ) && obj.has_member( "device" ) &&
+               obj.get_member( "item" ).get_uint64() == loc->realtime_item_id &&
+               obj.get_member( "device" ).get_uint64() == base->realtime_item_id &&
+               fp3d_inventory::accessible( base, viewer, here ) &&
+               std::any_of( current.entries.begin(), current.entries.end(), [&]( const auto &entry ) {
+            return entry.location == base;
+        } ) && realtime::start_gunmod( viewer, base, loc, pocket, offered->second );
     }
     const bool install = verb == "toolmod" || verb == "permanent_toolmod";
     const bool repeat = verb == "confirm_mending";
@@ -1937,6 +2590,15 @@ bool apply( avatar &viewer, map &here, const JsonObject &obj, inventory_session 
         return ( slot == 0 || slot == 1 ) &&
                std::find( batch.phones.begin(), batch.phones.end(), loc ) != batch.phones.end() &&
                realtime::start_recovery( viewer, batch, slot == 1 );
+    }
+    if( verb == "robot_page" ) {
+        if( !available_controller( viewer, loc ) || slot < -1 || slot > 1 ||
+            ( slot == 1 && !session.more_robots ) || ( slot < 0 && session.robot_page == 0 ) ) {
+            return false;
+        }
+        session.robot_page = slot == 0 ? 0 : session.robot_page + slot;
+        session.open_controller = loc;
+        return true;
     }
     if( verb == "robot_mode" ) {
         if( !get_creature_tracker().continuous_projection() || ( slot != 0 && slot != 1 ) ||
@@ -2182,6 +2844,23 @@ bool apply( avatar &viewer, map &here, const JsonObject &obj, inventory_session 
         }
         return realtime::start_spell_study( viewer, job, pick.source, device, pick.required_class );
     }
+    if( verb == "document_page" ) {
+        if( !carried_document( viewer, loc ) ||
+            ( !loc->type->get_use( "BINDER_ADD_RECIPE" ) &&
+              !( loc->is_estorage() && ( loc->type->get_use( "EBOOKSAVE" ) ||
+                                          efile_activity_actor::edevice_has_use( loc.get_item() ) ) ) ) ) {
+            return false;
+        }
+        const int page = session.document_reader == loc ? session.document_page : 0;
+        if( slot < -1 || slot > 1 || ( slot < 0 && page == 0 ) ||
+            ( slot > 0 && !session.more_documents.count( index ) ) ) {
+            return false;
+        }
+        session.document_reader = loc;
+        session.document_page = slot == 0 ? 0 : page + slot;
+        session.open_documents = true;
+        return true;
+    }
     if( verb == "document" || verb == "erase_file" ) {
         const auto offered = session.documents.find( index );
         if( offered == session.documents.end() || slot < 0 ||
@@ -2192,10 +2871,38 @@ bool apply( avatar &viewer, map &here, const JsonObject &obj, inventory_session 
         if( ( choice.action == EF_WIPE ) != ( verb == "erase_file" ) ) {
             return false;
         }
-        return choice.other && fp3d_inventory::accessible( choice.other, viewer, here ) &&
-               std::any_of( current.entries.begin(), current.entries.end(), [&]( const auto &entry ) {
-            return entry.location && entry.location == choice.other;
-        } ) && start_document( viewer, loc, choice );
+        const auto available = [&]( const item_location &other ) {
+            return other && fp3d_inventory::accessible( other, viewer, here ) &&
+                   std::any_of( current.entries.begin(), current.entries.end(), [&]( const auto &entry ) {
+                return entry.location && entry.location == other;
+            } );
+        };
+        if( !available( choice.other ) ) {
+            return false;
+        }
+        if( batch.empty() ) {
+            return start_document( viewer, loc, choice );
+        }
+        const auto groups = document_groups( offered->second );
+        if( !groups[slot] || batch.size() > 64 || std::find( batch.begin(), batch.end(), slot ) == batch.end() ) {
+            return false;
+        }
+        auto selected = choice;
+        std::set<const item *> seen;
+        std::set<itype_id> scans;
+        for( int n : batch ) {
+            if( n < 0 || static_cast<size_t>( n ) >= groups.size() || groups[n] != groups[slot] ) {
+                return false;
+            }
+            const auto &row = offered->second[n];
+            const auto &source = row.action ? row.file : row.other;
+            if( !available( row.other ) || !source || !seen.insert( &*source ).second ||
+                ( !row.action && !scans.insert( source->typeId() ).second ) ) {
+                return false;
+            }
+            selected.batch.push_back( source );
+        }
+        return start_document( viewer, loc, selected );
     }
     if( verb == "mend" ) {
         const auto offer = session.fixes.find( index );
@@ -2293,6 +3000,15 @@ bool apply( avatar &viewer, map &here, const JsonObject &obj, inventory_session 
             return false;
         }
         return viewer.read( loc, {}, verb == "study" );
+    }
+    if( verb == "collect_batch" ) {
+        const auto key = obj.get_string( "tanks" );
+        if( key.rfind( realtime::craft_tank_prefix, 0 ) != 0 ||
+            obj.get_member( "item" ).get_uint64() != loc->realtime_item_id ||
+            !loc->is_craft() || loc->item_counter != 10000000 || viewer.pos_abs() != session.menu_origin ) {
+            return false;
+        }
+        return fp3d_crafting::resume( viewer, loc, key );
     }
     if( verb == "resume" ) {
         return fp3d_crafting::resume( viewer, loc );
@@ -2446,9 +3162,14 @@ bool apply( avatar &viewer, map &here, const JsonObject &obj, inventory_session 
 inventory_snapshot::implant inventory_snapshot::implant::capture( avatar &viewer, int index )
 {
     const bionic &bio = viewer.bionic_at_index( index );
-    return { bio.id, bio.get_uid(), bio.powered, viewer.enough_power_for( bio.id ),
+    const int cost = realtime::targeted_implant( bio ) && bio.info().spell_on_activate ?
+                     bio.info().spell_on_activate->get_spell( viewer ).energy_cost( viewer ) : 0;
+    const bool enough = viewer.enough_power_for( bio.id ) &&
+                        viewer.get_power_level() >= units::from_kilojoule( static_cast<std::int64_t>( cost ) );
+    return { bio.id, bio.get_uid(), bio.powered, enough,
              bio.is_safe_fuel_on() ? static_cast<int>( std::round( bio.get_safe_fuel_thresh() * 100 ) ) : -1,
-             direct_power( bio ), bio.can_install_weapon(), bio.has_weapon(), bionic_needs_free_hand( viewer, bio ) };
+             direct_power( viewer, bio ), bio.can_install_weapon(), bio.has_weapon(), bionic_needs_free_hand( viewer, bio ),
+             {}, realtime::targeted_implant( bio ), cost };
 }
 
 void character_profile::write( JsonOut &out ) const
@@ -2468,6 +3189,11 @@ void character_profile::write( JsonOut &out ) const
     out.member( "effects", effects );
     out.member( "effect_parts", effect_parts );
     out.member( "widgets", widgets );
+    if( !sidebar_name.empty() ) {
+        out.member( "sidebar_name", sidebar_name );
+        out.member( "sidebar_rows", sidebar_rows );
+        out.member( "sidebar_map", sidebar_map );
+    }
     out.member( "parts" );
     out.start_array();
     for( const auto &part : parts ) {
@@ -2524,6 +3250,21 @@ bool character_profile::read( const JsonObject &obj )
         widgets.size() > 64 || name.size() > 512 || job.size() > 512 ) {
         return false;
     }
+    if( obj.has_member( "sidebar_name" ) ) {
+        sidebar_name = obj.get_string( "sidebar_name" );
+        sidebar_map = obj.get_bool( "sidebar_map" );
+        if( sidebar_name.empty() || sidebar_name.size() > 4096 ||
+            !obj.read( "sidebar_rows", sidebar_rows ) || sidebar_rows.size() > 4096 ) {
+            return false;
+        }
+        size_t remaining = 256 * 1024;
+        for( const auto &row : sidebar_rows ) {
+            if( row.size() > remaining ) {
+                return false;
+            }
+            remaining -= row.size();
+        }
+    }
     for( const JsonArray row : obj.get_array( "parts" ) ) {
         const bodypart_str_id id( row.get_string( 0 ) );
         if( !id.is_valid() || body.count( id.id() ) || parts.size() >= 128 ) {
@@ -2558,12 +3299,33 @@ bool character_profile::read( const JsonObject &obj )
     return true;
 }
 
-void inventory_session::restore_markers( const avatar &viewer, const std::set<tripoint_abs_omt> &surveyed )
+void inventory_session::restore_markers( avatar &viewer, const std::set<tripoint_abs_omt> &surveyed )
 {
     markers.clear();
+    discoveries.clear();
     for( const auto &pos : surveyed ) {
-        if( const auto *note = viewer.maybe_get_value( marker_key( pos ) ) ) {
-            markers[pos] = fp3d_map::marker_color( note->str() );
+        if( const auto *extra = viewer.maybe_get_value( extra_key( pos ) ) ) {
+            const map_extra_id id( extra->str() );
+            if( id.is_valid() && !id.is_null() && id->autonote ) {
+                discoveries.emplace( pos, id );
+                refresh_marker( *this, viewer, pos );
+            }
+        }
+    }
+    // A private note may be on a tile first explored by another member.
+    const std::string prefix = "fp3d_private_note_";
+    for( const auto &[key, value] : viewer.get_values() ) {
+        if( key.compare( 0, prefix.size(), prefix ) != 0 ) {
+            continue;
+        }
+        std::istringstream input( key.substr( prefix.size() ) );
+        int x, y, z;
+        char a, b;
+        if( input >> x >> a >> y >> b >> z && a == '_' && b == '_' && input.eof() ) {
+            const tripoint_abs_omt pos( x, y, z );
+            if( atlas_bounds( pos, 4 ) && map_vision( shared_map, surveyed, pos ) != om_vision_level::unseen ) {
+                markers[pos] = fp3d_map::marker_color( value.str() );
+            }
         }
     }
 }
@@ -2620,6 +3382,18 @@ std::string inventory_session::preview_build( avatar &who, map &here, int projec
         const auto &group = build_catalogue[project].id;
         build_sites = fp3d_construction::nearby_sites( who, here, group );
         out.member( "details", fp3d_construction::details( group, &who ) );
+        out.member( "requirements" );
+        out.start_array();
+        for( const auto &row : fp3d_construction::details_with_icons( group, who ) ) {
+            out.start_array();
+            out.write( row.text );
+            for( const auto &piece : row.alternatives ) {
+                out.write( piece.text );
+                out.write( piece.icon.str() );
+            }
+            out.end_array();
+        }
+        out.end_array();
         out.member( "sites" );
         out.start_array();
         for( const auto &row : build_sites ) {
@@ -2735,7 +3509,21 @@ bool inventory_snapshot::read_build( const std::string &payload )
                     return false;
                 }
             }
+            std::vector<fp3d_crafting::detail_row> lines;
+            if( obj.has_array( "requirements" ) ) {
+                for( const JsonArray row : obj.get_array( "requirements" ) ) {
+                    if( row.size() % 2 != 1 ) {
+                        return false;
+                    }
+                    fp3d_crafting::detail_row line{ row.get_string( 0 ), {} };
+                    for( size_t i = 1; i < row.size(); i += 2 ) {
+                        line.alternatives.push_back( { row.get_string( i ), itype_id( row.get_string( i + 1 ) ) } );
+                    }
+                    lines.push_back( std::move( line ) );
+                }
+            }
             build_details = obj.get_string( "details" );
+            build_requirements = std::move( lines );
             build_sites = std::move( fresh );
         }
         build_project = index;
@@ -2757,6 +3545,7 @@ struct craft_selection_offer {
     recipe_id recipe;
     int batch = 1;
     bool repeat = false;
+    bool recraft = false;
     std::chrono::steady_clock::time_point expires;
     realtime::craft_choices::playback history;
 };
@@ -2775,6 +3564,7 @@ std::string inventory_session::step_craft( avatar &viewer, map &here, const Json
         craft_offer->recipe = recipe_id( obj.get_string( "id" ) );
         craft_offer->batch = obj.get_int( "batch" );
         craft_offer->repeat = obj.get_bool( "repeat", false );
+        craft_offer->recraft = obj.get_bool( "recraft", false );
     } else if( !craft_offer || obj.get_member( "offer" ).get_uint64() != craft_offer->serial ) {
         feedback = fp3d_ui::text( "That crafting choice is no longer available.", "该制作选项已失效。" );
         return {};
@@ -2802,9 +3592,22 @@ std::string inventory_session::step_craft( avatar &viewer, map &here, const Json
     restore_on_out_of_scope read( uistate.read_recipes );
     restore_on_out_of_scope recent( uistate.recent_recipes );
     std::unique_ptr<uilist> prompt;
+    std::optional<tripoint_bub_ms> bench;
+    if( !workbench.empty() ) {
+        if( !valid_bench( viewer, here, *this ) ) {
+            feedback = fp3d_ui::text( "Workbench changed. Select it again.", "工作台已变化，请重新选择。" );
+            return {};
+        }
+        bench = here.get_bub( *focus );
+    }
+    if( offer.recraft && ( !bench || offer.repeat || offer.recipe != viewer.lastrecipe ||
+                            offer.batch != viewer.last_batch ) ) {
+        feedback = fp3d_ui::text( "Last recipe changed. Reopen the workbench.", "上次制作的配方已变化，请重新打开工作台。" );
+        return {};
+    }
     const auto status = realtime::craft_choices::step( viewer, offer.history, [&] {
         return fp3d_crafting::start( viewer, offer.recipe, offer.batch, feedback,
-                                     std::nullopt, offer.repeat );
+                                     bench, offer.repeat, offer.recraft );
     }, prompt );
     using result = realtime::craft_choices::result;
     if( status == result::started ) {
@@ -2899,6 +3702,9 @@ static std::string recipe_preview( avatar &viewer, const recipe_id &id, int batc
             out.start_array();
             out.write( entry.id.str() );
             out.write( entry.difficulty );
+            if( viewer.maybe_get_value( "fp3d_favorite_" + entry.id.str() ) ) {
+                out.write( true );
+            }
             out.end_array();
         }
     } else if( id.is_valid() && !id->obsolete && !id->is_nested() &&
@@ -2918,10 +3724,11 @@ static std::string recipe_preview( avatar &viewer, const recipe_id &id, int batc
     return "recipe:" + buffer.str();
 }
 
-void inventory_snapshot::recipe_request( const recipe_id &id, int count, bool start, bool repeat )
+void inventory_snapshot::recipe_request( const recipe_id &id, int count, bool start, bool repeat,
+                                         std::optional<bool> favorite )
 {
     const auto now = std::chrono::steady_clock::now();
-    if( !pending.empty() || ( start ? now < next_craft_request : now < next_preview ) ) {
+    if( !pending.empty() || ( !favorite && ( start ? now < next_craft_request : now < next_preview ) ) ) {
         return;
     }
     next_preview = now + std::chrono::milliseconds( 300 );
@@ -2930,6 +3737,9 @@ void inventory_snapshot::recipe_request( const recipe_id &id, int count, bool st
     out.start_object();
     out.member( "revision", revision );
     out.member( "verb", start ? "craft" : "recipe" );
+    if( favorite ) {
+        out.member( "favorite", *favorite );
+    }
     if( start ) {
         out.member( "repeat", repeat );
         next_craft_request = now + std::chrono::seconds( 2 );
@@ -2955,13 +3765,18 @@ bool inventory_snapshot::read_recipe( const std::string &payload )
         }
         if( id.str().empty() ) {
             std::vector<fp3d_crafting::entry> entries;
+            std::set<recipe_id> marked;
             for( const JsonArray row : rows ) {
                 const recipe_id key( row.get_string( 0 ) );
                 if( !key.is_valid() || key->obsolete || key->is_nested() ) {
                     continue;
                 }
+                if( row.size() == 3 && row[2].get_bool() ) {
+                    marked.insert( key );
+                }
                 entries.push_back( fp3d_crafting::describe( key, row.get_int( 1 ) ) );
             }
+            favorites = std::move( marked );
             recipes = std::move( entries );
             catalogue_loaded = true;
         } else {
@@ -3258,16 +4073,19 @@ bool inventory_snapshot::read_people( const std::string &payload )
 }
 
 static void write_spell_options( JsonOut &out, avatar &viewer, const std::vector<item_location> &items,
-                                 inventory_session::study_offers &lessons )
+                                 inventory_session::study_offers &lessons, inventory_session &session,
+                                 const std::vector<size_t> &order, size_t first )
 {
     lessons.clear();
+    session.more_study = false;
     if( viewer.is_underwater() || viewer.in_sleep_state() ) {
         return;
     }
     size_t count = 0;
     out.member( "spells" );
     out.start_array();
-    for( size_t i = 0; i < items.size() && count < 64; ++i ) {
+    for( const size_t i : order ) {
+        size_t skip = i == first ? static_cast<size_t>( session.study_page ) * 64 : 0;
         auto loc = items[i];
         if( !carried_document( viewer, loc ) ) {
             continue;
@@ -3282,7 +4100,7 @@ static void write_spell_options( JsonOut &out, avatar &viewer, const std::vector
             }
             for( const auto &name : teacher->spells ) {
                 const spell_id id( name );
-                if( count >= 64 || !id.is_valid() ) {
+                if( !id.is_valid() ) {
                     continue;
                 }
                 const bool known = viewer.magic->knows_spell( id );
@@ -3308,6 +4126,18 @@ static void write_spell_options( JsonOut &out, avatar &viewer, const std::vector
                 if( title.empty() || title.size() > 1024 || consent.size() > 4096 ) {
                     continue;
                 }
+                if( skip ) {
+                    --skip;
+                    continue;
+                }
+                if( count == 64 ) {
+                    if( i == first ) {
+                        session.more_study = true;
+                    } else {
+                        session.deferred_actions.insert( static_cast<int>( i ) );
+                    }
+                    break;
+                }
                 lessons[static_cast<int>( i )].push_back( { book, name, required, known } );
                 out.start_array();
                 out.write( static_cast<int>( i ) );
@@ -3323,7 +4153,7 @@ static void write_spell_options( JsonOut &out, avatar &viewer, const std::vector
         }
         if( loc->is_estorage() ) {
             for( item *file : loc->efiles() ) {
-                if( count >= 64 ) {
+                if( i == first ? session.more_study : session.deferred_actions.count( static_cast<int>( i ) ) ) {
                     break;
                 }
                 if( file->type->get_use( "learn_spell" ) ) {
@@ -3336,9 +4166,12 @@ static void write_spell_options( JsonOut &out, avatar &viewer, const std::vector
 }
 
 static void write_documents( JsonOut &out, avatar &viewer, const std::vector<item_location> &items,
-                             inventory_session::document_offers &offers )
+                             inventory_session::document_offers &offers, inventory_session &session )
 {
     offers.clear();
+    session.more_documents.clear();
+    constexpr size_t page_size = 64;
+    std::map<int, std::vector<int>> pages;
     std::vector<item_location> sources;
     // A device's usual inventory name includes its contents. File rows already
     // show the selected title, and can refer to several cards of the same model.
@@ -3370,7 +4203,19 @@ static void write_documents( JsonOut &out, avatar &viewer, const std::vector<ite
     std::map<int, std::vector<std::string>> ebook_labels;
     out.member( "documents" );
     out.start_array();
-    for( size_t i = 0; i < items.size() && offers.size() < 16; ++i ) {
+    // Prioritize a reader explicitly opened by the viewer. Other devices
+    // beyond the preview budget remain selectable on demand.
+    std::vector<size_t> order;
+    const auto selected = std::find( items.begin(), items.end(), session.document_reader );
+    if( selected != items.end() ) {
+        order.push_back( selected - items.begin() );
+    }
+    for( size_t i = 0; i < items.size(); ++i ) {
+        if( items[i] != session.document_reader ) {
+            order.push_back( i );
+        }
+    }
+    for( const size_t i : order ) {
         const auto &reader = items[i];
         const bool binder = reader->type->get_use( "BINDER_ADD_RECIPE" );
         if( ( !binder && ( !reader->is_estorage() ||
@@ -3379,16 +4224,41 @@ static void write_documents( JsonOut &out, avatar &viewer, const std::vector<ite
             !carried_document( viewer, reader ) ) {
             continue;
         }
+        const int index = static_cast<int>( i );
+        if( offers.size() >= 16 ) {
+            pages[index] = { -1, 0 };
+            continue;
+        }
+        const bool active = session.document_reader == reader;
+        const int page = active ? session.document_page : 0;
+        const size_t offset = static_cast<size_t>( page ) * page_size;
+        bool more = false;
+        size_t n = 0;
         std::vector<inventory_session::document_offer> options;
         std::vector<std::string> labels;
         const auto add = [&]( const inventory_session::document_offer &choice, const std::string &label ) {
-            if( label.size() <= 1024 && options.size() < 64 ) {
-                options.push_back( choice );
-                labels.push_back( remove_color_tags( label ) );
+            if( label.size() > 1024 || n++ < offset ) {
+                return;
             }
+            if( labels.size() == page_size ) {
+                more = true;
+                return;
+            }
+            options.push_back( choice );
+            labels.push_back( remove_color_tags( label ) );
         };
         if( binder ) {
-            binder_options( viewer, reader, options, labels );
+            std::vector<inventory_session::document_offer> recipes;
+            std::vector<std::string> names;
+            binder_options( viewer, reader, recipes, names, offset + page_size + 1 );
+            for( size_t k = offset; k < recipes.size(); ++k ) {
+                if( labels.size() == page_size ) {
+                    more = true;
+                    break;
+                }
+                options.push_back( std::move( recipes[k] ) );
+                labels.push_back( std::move( names[k] ) );
+            }
         }
         if( !binder && reader->type->get_use( "EBOOKSAVE" ) ) {
             std::set<itype_id> types;
@@ -3411,7 +4281,7 @@ static void write_documents( JsonOut &out, avatar &viewer, const std::vector<ite
             }
         }
         for( const auto &other : sources ) {
-            if( binder || options.size() >= 64 ) {
+            if( binder || more ) {
                 break;
             }
             if( !other->is_estorage() ) {
@@ -3452,7 +4322,7 @@ static void write_documents( JsonOut &out, avatar &viewer, const std::vector<ite
                     }
                 }
                 for( item *entry : files ) {
-                    if( options.size() >= 64 ) {
+                    if( more ) {
                         break;
                     }
                     if( !entry->is_owned_by( viewer, true ) ) {
@@ -3481,7 +4351,8 @@ static void write_documents( JsonOut &out, avatar &viewer, const std::vector<ite
         }
         // Keep destructive choices out of the ordinary document list on older clients.
         if( !binder ) {
-            const size_t limit = options.size() + 64;
+            size_t skipped = 0;
+            const size_t limit = options.size() + page_size + 1;
             for( auto device : sources ) {
                 if( !device->is_estorage() || !device->is_browsed() || options.size() >= limit ) {
                     continue;
@@ -3494,21 +4365,27 @@ static void write_documents( JsonOut &out, avatar &viewer, const std::vector<ite
                     if( entry->is_owned_by( viewer, true ) &&
                         realtime::device_job_available( viewer, { reader, { device }, EF_WIPE, { file } } ) ) {
                         const auto name = device_name( device ) + " / " + remove_color_tags( entry->tname() );
-                        if( name.size() <= 1024 ) {
+                        if( name.size() <= 1024 && skipped++ >= offset ) {
                             options.push_back( { EF_WIPE, device, file } );
                             erase_labels[static_cast<int>( i )].push_back( name );
                         }
                     }
                 }
             }
+            if( options.size() == limit ) {
+                more = true;
+                options.pop_back();
+                erase_labels[index].pop_back();
+            }
         }
         // Append books after both legacy ranges so a full library cannot displace
         // transfer actions or change the erase slots on older clients.
         if( !binder && reader->is_browsed() && efile_activity_actor::edevice_has_use( reader.get_item() ) ) {
-            const size_t limit = options.size() + 64;
+            size_t skipped = 0;
+            const size_t limit = options.size() + page_size + 1;
             const auto add_book = [&]( const inventory_session::document_offer &choice,
                                       const std::string &label ) {
-                if( options.size() < limit && label.size() <= 1024 ) {
+                if( options.size() < limit && label.size() <= 1024 && skipped++ >= offset ) {
                     options.push_back( choice );
                     ebook_labels[static_cast<int>( i )].push_back( remove_color_tags( label ) );
                 }
@@ -3543,6 +4420,17 @@ static void write_documents( JsonOut &out, avatar &viewer, const std::vector<ite
                     }
                 }
             }
+            if( options.size() == limit ) {
+                more = true;
+                options.pop_back();
+                ebook_labels[index].pop_back();
+            }
+        }
+        if( more ) {
+            session.more_documents.insert( index );
+        }
+        if( active || more ) {
+            pages[index] = { page, more ? 1 : 0 };
         }
         if( !options.empty() ) {
             offers.emplace( static_cast<int>( i ), std::move( options ) );
@@ -3562,9 +4450,112 @@ static void write_documents( JsonOut &out, avatar &viewer, const std::vector<ite
     };
     write_labels( "erase_files", erase_labels );
     write_labels( "ebooks", ebook_labels );
+    std::map<int, std::vector<int>> groups;
+    for( const auto &[index, options] : offers ) {
+        groups.emplace( index, document_groups( options ) );
+    }
+    write_labels( "document_groups", groups );
+    write_labels( "document_pages", pages );
+}
+
+static void write_item_choices( JsonOut &out, avatar &viewer, map &here,
+                                const std::vector<item_location> &items,
+                                inventory_session::container_offers &containers )
+{
+    containers.clear();
+    std::map<const item *, int> indices;
+    for( size_t i = 0; i < items.size(); ++i ) {
+        indices.emplace( items[i].get_item(), static_cast<int>( i ) );
+    }
+    out.member( "craft_tanks" );
+    out.start_array();
+    for( size_t i = 0; i < items.size(); ++i ) {
+        const auto &loc = items[i];
+        if( !loc->is_craft() || loc->item_counter != 10000000 ||
+            !loc->has_var( "realtime_craft_output" ) || !fp3d_inventory::accessible( loc, viewer, here ) ) {
+            continue;
+        }
+        for( const auto &choice : realtime::craft_tank_choices( viewer, *loc ) ) {
+            out.start_array();
+            out.write( i );
+            out.write( choice.key );
+            out.write( choice.label );
+            out.write( choice.tank );
+            out.write( choice.liquid );
+            out.write( choice.available );
+            out.write( choice.capacity );
+            out.end_array();
+        }
+    }
+    out.end_array();
+    out.member( "item_choices" );
+    out.start_array();
+    size_t reload_budget = 2048;
+    for( size_t i = 0; i < items.size(); ++i ) {
+        const auto &loc = items[i];
+        const bool worn = viewer.is_worn( *loc );
+        const int permissions = ( viewer.can_wield( *loc ).success() ? 1 : 0 ) |
+                                ( !worn && loc->is_armor() && viewer.can_wear( *loc ).success() ? 2 : 0 ) |
+                                ( worn && viewer.can_takeoff( *loc ).success() ? 4 : 0 );
+        out.start_array();
+        out.write( permissions );
+        auto segments = tname::default_tname;
+        segments.reset( tname::segments::DURABILITY );
+        out.start_array();
+        out.write( remove_color_tags( loc->tname( 1, segments ) ) );
+        out.write( loc->damage_indicator() + loc->degradation_symbol() );
+        out.end_array();
+        out.start_array();
+        if( reload_budget && ( loc->is_ammo() || loc->is_magazine() ) ) {
+            for( const auto &dest : fp3d_inventory::realtime_reload_targets( loc, viewer, here ) ) {
+                const auto target = indices.find( dest.get_item() );
+                if( target != indices.end() ) {
+                    out.write( target->second );
+                    if( --reload_budget == 0 ) {
+                        break;
+                    }
+                }
+            }
+        }
+        out.end_array();
+        if( get_creature_tracker().continuous_projection() && loc->is_container() &&
+            !loc->empty() && loc->is_owned_by( viewer, true ) && reachable_aboard( viewer, here, loc ) &&
+            fp3d_inventory::accessible( loc, viewer, here ) ) {
+            auto seals = realtime::plan_open_seals( viewer, loc );
+            auto unload = realtime::plan_container_unload( viewer, loc );
+            if( unload || seals.needs_upright || !seals.options.empty() ) {
+                out.write( seals.pocket_count );
+                out.write( seals.needs_upright );
+                out.start_array();
+                // Never disclose what is inside an opaque sealed pocket.
+                for( const auto &seal : seals.options ) {
+                    out.write( seal.number );
+                }
+                out.end_array();
+                out.start_array();
+                if( unload ) {
+                    for( size_t row = 0; row < unload->counts.size(); ++row ) {
+                        const auto &stack = unload->targets[row + 1];
+                        out.start_array();
+                        out.write( unload->pocket_numbers[row] );
+                        out.write( unload->counts[row] );
+                        out.write( stack->count_by_charges() && stack->empty() );
+                        out.write( remove_color_tags( stack->tname() ) );
+                        out.end_array();
+                    }
+                }
+                out.end_array();
+                containers.emplace( static_cast<int>( i ), inventory_session::container_offer{
+                    std::move( seals ), std::move( unload ) } );
+            }
+        }
+        out.end_array();
+    }
+    out.end_array();
 }
 
 static void write_rows( JsonOut &out, std::ostringstream &buffer, avatar &viewer, map &here,
+                        inventory_session &session, inventory_session::container_offers &containers,
                         const fp3d_inventory::model &view, std::vector<item_location> &items,
                         const std::vector<bodypart_id> &parts, inventory_session::grooming_offers &styles,
                         inventory_session::mend_offers &fixes,
@@ -3572,6 +4563,7 @@ static void write_rows( JsonOut &out, std::ostringstream &buffer, avatar &viewer
                         inventory_session::outfit_offers &outfits,
                         inventory_session::pour_offers &pours, inventory_session::tank_offers &tanks,
                         inventory_session::toolmod_offers &toolmods,
+                        inventory_session::gunmod_offers &gunmods,
                         inventory_session::study_offers &lessons,
                         inventory_session::robot_offers &robots, realtime::phone_batch &recovery,
                         inventory_session::operation_offers &operations,
@@ -3607,12 +4599,36 @@ static void write_rows( JsonOut &out, std::ostringstream &buffer, avatar &viewer
     std::vector<int> lights;
     std::vector<std::pair<int, int>> disassembly_steps;
     std::vector<int> busy_corpses;
-    for( const auto &entry : view.entries ) {
+    // capture() orders children immediately after their owner. Repeat only the
+    // enclosing chain on a page break so a split pocket remains reachable.
+    auto &offsets = session.item_offsets;
+    while( !offsets.empty() && offsets.back() >= view.entries.size() ) {
+        offsets.pop_back();
+    }
+    const size_t begin = offsets.empty() ? 0 : offsets.back();
+    std::set<const item *> parents;
+    if( begin ) {
+        auto owner = view.entries[begin].location;
+        while( owner && owner.has_parent() ) {
+            owner = owner.parent_item();
+            if( owner ) {
+                parents.insert( owner.get_item() );
+            }
+        }
+    }
+    const auto row_start = buffer.tellp();
+    session.next_offset = 0;
+    for( size_t row = 0; row < view.entries.size(); ++row ) {
+        const auto &entry = view.entries[row];
         auto loc = entry.location;
+        if( row < begin && ( !loc || !parents.count( loc.get_item() ) ) ) {
+            continue;
+        }
         if( !loc || ( entry.nearby && !fp3d_inventory::inspectable( loc, viewer, here ) ) ) {
             continue;
         }
-        if( items.size() >= 2048 || buffer.tellp() > 1500000 ) {
+        if( row > begin && ( items.size() >= 2048 || buffer.tellp() - row_start > 1000000 ) ) {
+            session.next_offset = row;
             break;
         }
         if( !admission_server::identify_item( *loc ) ) {
@@ -3713,6 +4729,10 @@ static void write_rows( JsonOut &out, std::ostringstream &buffer, avatar &viewer
         out.end_array();
     }
     out.end_array();
+    out.member( "stamina", fp3d_hud::stamina_text( viewer ) );
+    out.member( "item_page", offsets.size() );
+    out.member( "more_items", session.next_offset != 0 );
+    write_item_choices( out, viewer, here, items, containers );
     keg = focused_keg( viewer, here, focus );
     if( keg && !keg->liquid ) {
         out.member( "keg_empty", true );
@@ -3751,13 +4771,53 @@ static void write_rows( JsonOut &out, std::ostringstream &buffer, avatar &viewer
     if( !disassembly_steps.empty() ) {
         out.member( "disassembly_steps", disassembly_steps );
     }
+    if( valid_bench( viewer, here, session ) ) {
+        const auto tile = here.get_bub( *focus );
+        out.member( "bench" );
+        out.start_object();
+        out.member( "name", here.name( tile ) );
+        out.member( "portable", !here.veh_at( tile ) &&
+                    item::type_is_defined( here.furn( tile )->deployed_item ) );
+        if( !viewer.lastrecipe.str().empty() && viewer.lastrecipe.is_valid() &&
+            viewer.last_batch > 0 && viewer.last_batch <= 50 ) {
+            out.member( "last", viewer.lastrecipe.str() );
+            out.member( "batch", viewer.last_batch );
+        }
+        out.member( "projects" );
+        out.start_array();
+        for( size_t i = 0; i < items.size(); ++i ) {
+            if( realtime::workbench_project( viewer, here, tile, items[i] ) ) {
+                out.write( i );
+            }
+        }
+        out.end_array();
+        out.end_object();
+    }
     write_tank_supplies( out, viewer, here, focus, items, tanks );
+    // Keep item indices stable, but spend each preview budget on the requested source first.
+    session.deferred_actions.clear();
+    session.more_pours = false;
+    const auto active = std::find( items.begin(), items.end(), session.action_source );
+    const size_t first = active - items.begin();
+    std::vector<size_t> order;
+    if( first < items.size() ) {
+        order.push_back( first );
+    }
+    for( size_t i = 0; i < items.size(); ++i ) {
+        if( first != i ) {
+            order.push_back( i );
+        }
+    }
     cells.clear();
-    for( size_t src = 0; src < items.size() && cells.size() < 2048; ++src ) {
+    for( const size_t src : order ) {
         if( !loose_cell( viewer, items[src] ) ) {
             continue;
         }
-        for( size_t dst = 0; dst < items.size() && cells.size() < 2048; ++dst ) {
+        for( size_t dst = 0; dst < items.size(); ++dst ) {
+            if( cells.size() >= 2048 ) {
+                session.deferred_actions.insert( static_cast<int>( src ) );
+                break;
+            }
             if( accepts_cell( viewer, items[dst], *items[src] ) ) {
                 cells.emplace( static_cast<int>( src ), static_cast<int>( dst ) );
             }
@@ -3777,7 +4837,7 @@ static void write_rows( JsonOut &out, std::ostringstream &buffer, avatar &viewer
     operations.clear();
     out.member( "operations" );
     out.start_array();
-    for( size_t i = 0; i < items.size() && operations.size() < 64; ++i ) {
+    for( size_t i = 0; i < items.size(); ++i ) {
         if( const auto plan = operation_for( viewer, here, items[i], items ) ) {
             operations.emplace( static_cast<int>( i ), *plan );
             out.start_array();
@@ -3874,7 +4934,21 @@ static void write_rows( JsonOut &out, std::ostringstream &buffer, avatar &viewer
     }
     const auto_pickup::guest_rules policy( viewer );
     out.member( "pickup_flags", policy.flags );
-    out.member( "pickup_patterns", policy.patterns );
+    constexpr size_t rule_count = inventory_snapshot::pickup_page_size;
+    session.pickup_page = std::min( session.pickup_page, policy.patterns.empty() ? size_t( 0 ) :
+                                    ( policy.patterns.size() - 1 ) / rule_count );
+    const size_t first_rule = session.pickup_page * rule_count;
+    const size_t end_rule = std::min( first_rule + rule_count, policy.patterns.size() );
+    out.member( "pickup_page", session.pickup_page );
+    out.member( "pickup_more", end_rule < policy.patterns.size() );
+    out.member( "pickup_weight", policy.weight );
+    out.member( "pickup_volume", policy.volume );
+    out.member( "pickup_patterns" );
+    out.start_array();
+    for( size_t i = first_rule; i < end_rule; ++i ) {
+        out.write( policy.patterns[i] );
+    }
+    out.end_array();
     out.member( "pickup_rules" );
     out.start_array();
     for( size_t i = 0; i < items.size(); ++i ) {
@@ -3884,14 +4958,17 @@ static void write_rows( JsonOut &out, std::ostringstream &buffer, avatar &viewer
     }
     out.end_array();
     robots = {};
+    session.more_robots = false;
     if( !controllers.empty() && get_creature_tracker().continuous_projection() ) {
         out.member( "controllers", controllers );
         robots.groups[0] = friendly_robots( here, true );
         robots.groups[1] = friendly_robots( here, false );
         out.member( "passive_group", robots.groups[0].size() );
         out.member( "active_group", robots.groups[1].size() );
+        out.member( "robot_page", session.robot_page );
         out.member( "robots" );
         out.start_array();
+        size_t skip = static_cast<size_t>( session.robot_page ) * 64;
         for( const monster &bot : g->all_monsters() ) {
             if( !iuse::robotcontrol_can_target( &viewer, bot ) ) {
                 continue;
@@ -3901,13 +4978,19 @@ static void write_rows( JsonOut &out, std::ostringstream &buffer, avatar &viewer
             if( label.empty() || label.size() > 512 ) {
                 continue;
             }
-            robots.targets.emplace_back( bot.realtime_entity_id(), bot.type->id );
-            out.write( label );
+            if( skip > 0 ) {
+                --skip;
+                continue;
+            }
             if( robots.targets.size() == 64 ) {
+                session.more_robots = true;
                 break;
             }
+            robots.targets.emplace_back( bot.realtime_entity_id(), bot.type->id );
+            out.write( label );
         }
         out.end_array();
+        out.member( "more_robots", session.more_robots );
     }
     if( !play_with.empty() ) {
         out.member( "play_with", play_with );
@@ -3923,8 +5006,11 @@ static void write_rows( JsonOut &out, std::ostringstream &buffer, avatar &viewer
     }
     pours.clear();
     toolmods.clear();
+    gunmods.clear();
     std::vector<int> mods;
     std::vector<int> tools;
+    std::vector<int> weapon_mods;
+    std::vector<int> weapons;
     int pack = -1;
     for( size_t i = 0; i < items.size(); ++i ) {
         const auto &it = items[i];
@@ -3950,6 +5036,13 @@ static void write_rows( JsonOut &out, std::ostringstream &buffer, avatar &viewer
         if( it->is_tool() && !it->is_gun() ) {
             tools.push_back( static_cast<int>( i ) );
         }
+        if( it->realtime_item_id ) {
+            if( it->is_gunmod() ) {
+                weapon_mods.push_back( static_cast<int>( i ) );
+            } else if( it->is_gun() ) {
+                weapons.push_back( static_cast<int>( i ) );
+            }
+        }
         if( it->type->get_use( "HEATPACK" ) && pack < 0 ) {
             pack = static_cast<int>( i );
         }
@@ -3957,9 +5050,14 @@ static void write_rows( JsonOut &out, std::ostringstream &buffer, avatar &viewer
     if( !mods.empty() && !tools.empty() && !viewer.is_underwater() ) {
         out.member( "toolmods" );
         out.start_array();
+        const auto requested = std::find( mods.begin(), mods.end(), static_cast<int>( first ) );
+        if( requested != mods.end() ) {
+            std::rotate( mods.begin(), requested, requested + 1 );
+        }
         for( const int src : mods ) {
             for( const int dst : tools ) {
                 if( toolmods.size() >= 2048 ) {
+                    session.deferred_actions.insert( src );
                     break;
                 }
                 if( realtime::toolmod_available( viewer, items[dst], items[src] ) ) {
@@ -3975,65 +5073,146 @@ static void write_rows( JsonOut &out, std::ostringstream &buffer, avatar &viewer
         }
         out.end_array();
     }
-    write_spell_options( out, viewer, items, lessons );
-    write_documents( out, viewer, items, documents );
+    if( !weapons.empty() ) {
+        out.member( "gun_stats" );
+        out.start_array();
+        for( const int index : weapons ) {
+            const auto stats = fp3d_gun_stats::capture( *items[index], viewer );
+            out.start_array();
+            out.write( index );
+            out.write( stats.condition );
+            out.write( stats.damage );
+            out.write( stats.range );
+            out.write( stats.dispersion );
+            out.write( stats.sights );
+            out.write( stats.recoil );
+            out.write( stats.noise );
+            out.write( stats.grams );
+            out.write( stats.rounds );
+            out.write( stats.capacity );
+            out.write( stats.ammo );
+            out.end_array();
+        }
+        out.end_array();
+        out.member( "gun_slots" );
+        out.start_array();
+        for( const int index : weapons ) {
+            const auto slots = fp3d_gun_slots( *items[index] );
+            if( slots.empty() || slots.size() > 128 ) {
+                continue;
+            }
+            out.start_array();
+            out.write( index );
+            for( const auto &[mount, installed] : slots ) {
+                out.write( mount );
+                out.write( installed );
+            }
+            out.end_array();
+        }
+        out.end_array();
+    }
+    if( !weapon_mods.empty() && !weapons.empty() && !viewer.is_underwater() ) {
+        const auto requested = std::find( weapon_mods.begin(), weapon_mods.end(), static_cast<int>( first ) );
+        if( requested != weapon_mods.end() ) {
+            std::rotate( weapon_mods.begin(), requested, requested + 1 );
+        }
+        out.member( "gunmods" );
+        out.start_array();
+        for( const int src : weapon_mods ) {
+            for( const int dst : weapons ) {
+                if( gunmods.size() >= 512 ) {
+                    session.deferred_actions.insert( src );
+                    break;
+                }
+                if( const auto offer = realtime::offer_gunmod( viewer, items[dst], items[src] ) ) {
+                    gunmods.emplace( std::make_pair( src, dst ), *offer );
+                    out.start_array();
+                    out.write( src );
+                    out.write( dst );
+                    out.write( offer->permanent );
+                    for( int i = 0; i < realtime::gunmod_offer::methods; ++i ) {
+                        out.write( offer->chance[i] );
+                        out.write( offer->risk[i] );
+                    }
+                    out.end_array();
+                }
+            }
+        }
+        out.end_array();
+    }
+    write_spell_options( out, viewer, items, lessons, session, order, first );
+    if( first < items.size() && ( session.study_page || session.more_study ) ) {
+        out.member( "study_source", static_cast<int>( first ) );
+        out.member( "study_page", session.study_page );
+        out.member( "more_study", session.more_study );
+    }
+    write_documents( out, viewer, items, documents, session );
+    // A row may reference an earlier row in the same category. This keeps a
+    // full pack of identical tools compact without skipping the later tools.
+    using label_index = std::map<std::vector<std::string>, int>;
+    const auto write_labels = [&]( label_index &known, int row, const std::vector<std::string> &labels ) {
+        const auto [it, fresh] = known.emplace( labels, row );
+        if( fresh ) {
+            out.write( labels );
+        } else {
+            out.write( it->second );
+        }
+    };
     out.member( "tents" );
     out.start_array();
-    size_t tents = 0;
-    for( size_t i = 0; i < items.size() && tents < 64; ++i ) {
-        if( tent_kit( viewer, items[i] ) ) {
-            out.start_array();
-            out.write( static_cast<int>( i ) );
-            out.write( std::vector<std::string>{
-                fp3d_ui::text( "North", "北" ), fp3d_ui::text( "Northeast", "东北" ),
-                fp3d_ui::text( "East", "东" ), fp3d_ui::text( "Southeast", "东南" ),
-                fp3d_ui::text( "South", "南" ), fp3d_ui::text( "Southwest", "西南" ),
-                fp3d_ui::text( "West", "西" ), fp3d_ui::text( "Northwest", "西北" )
-            } );
-            out.end_array();
-            ++tents;
-        }
-    }
-    out.end_array();
+    label_index tent_labels;
+    const std::vector<std::string> directions{
+        fp3d_ui::text( "North", "北" ), fp3d_ui::text( "Northeast", "东北" ),
+        fp3d_ui::text( "East", "东" ), fp3d_ui::text( "Southeast", "东南" ),
+        fp3d_ui::text( "South", "南" ), fp3d_ui::text( "Southwest", "西南" ),
+        fp3d_ui::text( "West", "西" ), fp3d_ui::text( "Northwest", "西北" )
+    };
     fixes.clear();
-    for( size_t i = 0; i < items.size() && fixes.size() < 64; ++i ) {
+    for( size_t i = 0; i < items.size(); ++i ) {
         const auto &loc = items[i];
+        const int index = static_cast<int>( i );
+        if( tent_kit( viewer, loc ) ) {
+            out.start_array();
+            out.write( index );
+            write_labels( tent_labels, index, directions );
+            out.end_array();
+        }
         if( loc->faults.empty() || !loc.held_by( viewer ) || !loc->is_owned_by( viewer, true ) ) {
             continue;
         }
         for( const fault_id &fault : loc->faults ) {
             for( const fault_fix_id &fix : fault->get_fixes() ) {
-                auto &options = fixes[static_cast<int>( i )];
-                if( options.size() < 32 ) {
-                    options.emplace_back( fault, fix );
-                }
+                fixes[index].emplace_back( fault, fix );
             }
         }
     }
+    out.end_array();
     if( !fixes.empty() ) {
+        label_index known;
         out.member( "mending" );
         out.start_array();
         for( const auto &[index, options] : fixes ) {
+            std::vector<std::string> labels;
+            for( const auto &choice : options ) {
+                labels.push_back( choice.second->name.translated() );
+            }
             out.start_array();
             out.write( index );
-            out.start_array();
-            for( const auto &choice : options ) {
-                out.write( choice.second->name.translated() );
-            }
-            out.end_array();
+            write_labels( known, index, labels );
             out.end_array();
         }
         out.end_array();
     }
     bool writing = false;
-    for( size_t i = 0; i < items.size() && styles.size() < 16; ++i ) {
+    std::array<label_index, 2> style_labels;
+    for( size_t i = 0; i < items.size(); ++i ) {
         const auto &loc = items[i];
         if( !loc.held_by( viewer ) || !loc->type->get_use( "effect_on_conditions" ) ) {
             continue;
         }
         for( const bool beard : { false, true } ) {
             const auto options = realtime::grooming_options( viewer, loc, beard );
-            if( options.empty() || options.size() > 128 ) {
+            if( options.empty() ) {
                 continue;
             }
             if( !writing ) {
@@ -4041,17 +5220,18 @@ static void write_rows( JsonOut &out, std::ostringstream &buffer, avatar &viewer
                 out.start_array();
                 writing = true;
             }
-            auto &offer = styles[static_cast<int>( i )];
+            const int index = static_cast<int>( i );
+            auto &offer = styles[index];
             offer.beard = beard;
-            out.start_array();
-            out.write( static_cast<int>( i ) );
-            out.write( beard );
-            out.start_array();
+            std::vector<std::string> labels;
             for( const auto &choice : options ) {
-                out.write( choice.label );
+                labels.push_back( choice.label );
                 offer.keys.push_back( choice.key );
             }
-            out.end_array();
+            out.start_array();
+            out.write( index );
+            out.write( beard );
+            write_labels( style_labels[beard], index, labels );
             out.end_array();
             break;
         }
@@ -4075,24 +5255,46 @@ static void write_rows( JsonOut &out, std::ostringstream &buffer, avatar &viewer
         out.member( "pours" );
         out.start_array();
         size_t left = 2048;
-        for( size_t i = 0; i < items.size() && left && buffer.tellp() < 1600000; ++i ) {
+        constexpr size_t pour_page_size = 128;
+        for( const size_t i : order ) {
             const auto source = realtime::pour_source( items[i] );
             if( !source || !ids.count( source.get_item() ) || !reachable_aboard( viewer, here, source ) ) {
                 continue;
             }
-            auto choices = fp3d_inventory::pour_options( viewer, here, view, items[i], left );
+            const bool requested = i == first;
+            if( !requested && ( !left || static_cast<size_t>( buffer.tellp() ) + ground_bytes >= 1600000 ) ) {
+                session.deferred_actions.insert( static_cast<int>( i ) );
+                continue;
+            }
+            size_t skip = requested ? static_cast<size_t>( session.pour_page ) * pour_page_size : 0;
+            size_t used = 0;
+            auto choices = fp3d_inventory::pour_options( viewer, here, view, items[i],
+                           requested ? SIZE_MAX : left + 1 );
+            if( !requested && choices.size() > left ) {
+                session.deferred_actions.insert( static_cast<int>( i ) );
+            }
             std::vector<std::pair<std::string, realtime::liquid_pour>> ground;
             fp3d_inventory::append_map_pours( viewer, here, view, items[i], choices, ground );
             for( auto *list : { &choices, &ground } ) {
                 for( auto &[label, plan] : *list ) {
-                    if( !left || static_cast<size_t>( buffer.tellp() ) + ground_bytes >= 1600000 ) {
-                        break;
-                    }
                     if( label.size() > 1024 || ( plan.map_target ?
                         !guest_sees_tile( viewer, *plan.map_target ) :
                         !plan.fixed_tank && !ids.count( plan.destination.get_item() ) ) ) {
                         continue;
                     }
+                    if( skip ) {
+                        --skip;
+                        continue;
+                    }
+                    if( requested && used >= pour_page_size ) {
+                        session.more_pours = true;
+                        break;
+                    }
+                    if( !requested && ( !left || static_cast<size_t>( buffer.tellp() ) + ground_bytes >= 1600000 ) ) {
+                        session.deferred_actions.insert( static_cast<int>( i ) );
+                        break;
+                    }
+                    ++used;
                     const int limit = std::min( plan.amount, plan.available );
                     if( list == &ground ) {
                         ground_bytes += label.size() + 64;
@@ -4134,29 +5336,22 @@ static void write_rows( JsonOut &out, std::ostringstream &buffer, avatar &viewer
             out.member( "pour_drops", pour_drops );
         }
     }
-    if( buffer.tellp() < 1500000 && std::any_of( items.begin(), items.end(), [&]( const auto &food ) {
-    return food_kind( viewer, here, food ) != 0;
+    if( first < items.size() && ( session.pour_page || session.more_pours ) ) {
+        out.member( "pour_source", static_cast<int>( first ) );
+        out.member( "pour_page", session.pour_page );
+        out.member( "more_pours", session.more_pours );
+    }
+    if( std::any_of( items.begin(), items.end(), [&]( const auto &food ) {
+        return food_kind( viewer, here, food ) != 0;
     } ) ) {
-        const auto offers = kitchen( viewer, here, items );
+        bool more = false;
+        const auto offers = kitchen( viewer, here, items, 0, more );
         if( !offers.empty() ) {
-            out.member( "heaters" );
-            out.start_array();
-            for( const auto &offer : offers ) {
-                const auto &row = offer.option;
-                out.start_array();
-                out.write( row.key );
-                out.write( row.label );
-                out.write( row.kinds );
-                out.write( row.capacity_ml );
-                out.write( row.cost_per_use );
-                out.write( row.remaining );
-                out.end_array();
-            }
-            out.end_array();
+            write_heaters( out, offers, more );
             out.member( "foods" );
             out.start_array();
             std::vector<std::array<int, 3>> outputs;
-            for( size_t i = 0; i < items.size(); ++i ) {
+            for( const size_t i : order ) {
                 const auto &food = items[i];
                 const int kind = food_kind( viewer, here, food );
                 if( !kind ) {
@@ -4175,7 +5370,11 @@ static void write_rows( JsonOut &out, std::ostringstream &buffer, avatar &viewer
                 out.write( food->has_own_flag( flag_FROZEN ) && !food->has_own_flag( flag_EATEN_COLD ) );
                 out.end_array();
                 if( kind == 2 ) {
-                    for( size_t j = 0; j < items.size() && outputs.size() < 512; ++j ) {
+                    for( size_t j = 0; j < items.size(); ++j ) {
+                        if( outputs.size() >= ( first < items.size() ? 2048u : 512u ) ) {
+                            session.deferred_actions.insert( static_cast<int>( i ) );
+                            break;
+                        }
                         const int capacity = hot_capacity( viewer, here, food, items[j] );
                         if( capacity > 0 ) {
                             outputs.push_back( { static_cast<int>( i ), static_cast<int>( j ), capacity } );
@@ -4188,6 +5387,9 @@ static void write_rows( JsonOut &out, std::ostringstream &buffer, avatar &viewer
                 out.member( "heat_outputs", outputs );
             }
         }
+    }
+    if( !session.deferred_actions.empty() ) {
+        out.member( "deferred_actions", session.deferred_actions );
     }
     if( !cleaners.empty() || pack >= 0 ) {
         out.member( "care" );
@@ -4294,6 +5496,9 @@ static void write_rows( JsonOut &out, std::ostringstream &buffer, avatar &viewer
         out.write( children );
         out.write( group.source_sprite );
         out.write( group.vehicle );
+        out.write( group.capacity_kg );
+        out.write( group.used_kg );
+        out.write( group.max_length_cm );
         out.end_array();
     }
     out.end_array();
@@ -4471,7 +5676,14 @@ struct processor_work_offer {
         std::string op;
         source material;
         source tinder;
+        int option = 0;
     };
+    item_location tap;
+    item_location vessel;
+    std::optional<realtime::vending_session> shop;
+    std::optional<realtime::elevator_session> lift;
+    map *area = nullptr;
+    avatar *customer = nullptr;
     std::uint64_t owner = 0;
     player_activity batch;
     std::vector<choice> rows;
@@ -4516,12 +5728,53 @@ std::string inventory_session::processor_work( avatar &viewer, map &here, const 
             const auto tile = here.get_bub( offer->batch.placement );
             const auto &op = row.op;
             auto &loc = row.material.loc;
+            if( op == "buy" ) {
+                return qty == 1 && offer->shop && offer->area == &here &&
+                       offer->customer == &viewer && offer->shop->buy( row.option );
+            }
+            if( op == "floor" ) {
+                return qty == 1 && offer->lift && offer->area == &here &&
+                       offer->customer == &viewer && offer->lift->travel( row.option );
+            }
+            if( op == "vat" || op == "vat_seal" ) {
+                return qty <= row.option && realtime::start_vat_load( viewer, here, tile, loc, qty,
+                        op == "vat_seal" );
+            }
+            if( op == "tap" || op == "hang" || op == "untap" || op == "take_vessel" ) {
+                using action = realtime::maple_action;
+                const auto mode = op == "tap" ? action::tap : op == "hang" ? action::hang :
+                                  op == "untap" ? action::remove : action::take;
+                const auto &tap = mode == action::tap ? loc : offer->tap;
+                const auto &vessel = mode == action::hang ? loc : mode == action::tap ?
+                                     row.tinder.loc : offer->vessel;
+                return qty == 1 && realtime::start_maple_work( viewer, here, tile, mode, tap, vessel );
+            }
             if( op == "load" || op == "fuel" ) {
                 return qty <= row.material.count && realtime::transfer_processor( viewer, here, tile,
                        op == "load" ? processor_action::load : processor_action::fuel, { { loc, qty } } );
             }
             if( qty != 1 ) {
                 return false;
+            }
+            if( op == "seal" ) {
+                return realtime::seal_vat( viewer, here, tile );
+            }
+            if( op == "harvest" ) {
+                return realtime::start_vat_finish( viewer, here, tile );
+            }
+            if( op == "gas" ) {
+                return realtime::collect_digester_gas( viewer, here, tile );
+            }
+            if( op == "dry" ) {
+                return realtime::prepare_stook( viewer, here, tile );
+            }
+            if( op == "grain" && here.furn( tile )->has_examine( iexamine::stook_full ) &&
+                realtime::stook_remaining( here, tile ) <= 0_turns ) {
+                iexamine::stook_full( viewer, tile );
+                return true;
+            }
+            if( op == "mill" ) {
+                return realtime::start_mill( here, tile );
             }
             if( op == "unload" || op == "rake" ) {
                 return realtime::transfer_processor( viewer, here, tile,
@@ -4547,11 +5800,12 @@ std::string inventory_session::processor_work( avatar &viewer, map &here, const 
         processor = std::make_shared<processor_work_offer>();
         processor->owner = viewer.realtime_entity_id();
         out.member( "offer", ++processor_revision );
+        job_page window( obj );
         out.member( "rows" );
         out.start_array();
         const auto add = [&]( const std::string &op, const item_location &loc = {},
                               const item_location &tinder = {}, int minutes = 0 ) {
-            if( processor->rows.size() >= 96 ) {
+            if( !window.take() ) {
                 return;
             }
             processor->rows.push_back( { op, source( loc, viewer ), source( tinder, viewer ) } );
@@ -4569,14 +5823,181 @@ std::string inventory_session::processor_work( avatar &viewer, map &here, const 
             }
             const auto tile = here.get_bub( site );
             const auto kind = realtime::heat_processor_at( here.furn( tile ) );
-            if( kind == heat_processor::none || here.i_at( tile ).size() > 1024 ) {
+            if( here.i_at( tile ).size() > 1024 ) {
                 return;
             }
             realtime::bind_processor( processor->batch, here, tile );
             if( !realtime::processor_unchanged( processor->batch, viewer, here ) ) {
                 return;
             }
-            if( kind == heat_processor::firing ) {
+            const auto &fixture = here.furn( tile );
+            const auto &surface = here.has_furn( tile ) ?
+                                  static_cast<const map_data_common_t &>( fixture.obj() ) :
+                                  static_cast<const map_data_common_t &>( here.ter( tile ).obj() );
+            const auto extra = [&]( const std::string &op, const std::string &label,
+                                    const item_location &material = {}, int option = 0,
+                                    const item_location &second = {} ) {
+                if( label.empty() || label.size() > 1024 || !window.take() ) {
+                    return;
+                }
+                processor->rows.push_back( { op, source( material, viewer ), source( second, viewer ), option } );
+                out.start_array();
+                out.write( op == "info" ? "info" : "work" );
+                out.write( label );
+                out.write( op == "vat" || op == "vat_seal" ? option : 1 );
+                out.end_array();
+            };
+            processor->area = &here;
+            processor->customer = &viewer;
+            if( surface.has_examine( iexamine::vending ) ) {
+                auto shop = realtime::vending_session::open( viewer, here, site );
+                if( shop ) {
+                    processor->shop.emplace( std::move( *shop ) );
+                    auto &sales = *processor->shop;
+                    for( size_t i = 0; i < sales.size(); ++i ) {
+                        const auto &it = sales.preview( i );
+                        extra( sales.money() >= it.price( false ) ? "buy" : "info",
+                               string_format( fp3d_ui::text( "Buy %s · %s (balance %s)", "购买 %s · %s（余额 %s）" ),
+                                              remove_color_tags( it.tname() ), format_money( it.price( false ) ),
+                                              format_money( sales.money() ) ), {}, static_cast<int>( i ) );
+                    }
+                }
+                return;
+            }
+            if( surface.has_examine( iexamine::elevator ) ) {
+                auto lift = realtime::elevator_session::open( viewer, here, site );
+                if( lift ) {
+                    processor->lift.emplace( std::move( *lift ) );
+                    for( int z = -OVERMAP_DEPTH; z <= OVERMAP_HEIGHT; ++z ) {
+                        if( z != viewer.posz() && processor->lift->serves( z ) ) {
+                            extra( "floor", string_format( fp3d_ui::text( "Go to level %d", "前往楼层 %d" ), z ), {}, z );
+                        }
+                    }
+                }
+                return;
+            }
+            const bool vat_open = surface.has_examine( iexamine::compost_empty ) ||
+                                  surface.has_examine( iexamine::fvat_empty );
+            if( vat_open ) {
+                if( !here.i_at( tile ).empty() ) {
+                    extra( "seal", fp3d_ui::text( "Seal and start fermentation", "封存并开始发酵" ) );
+                }
+                for( const auto &it : viewer.all_items_loc() ) {
+                    const int limit = realtime::vat_load_limit( viewer, here, tile, it );
+                    if( limit > 0 ) {
+                        const auto title = remove_color_tags( it->tname() ) + " ×" + std::to_string( limit );
+                        extra( "vat", fp3d_ui::text( "Add ", "投料 " ) + title, it, limit );
+                        extra( "vat_seal", fp3d_ui::text( "Add and seal ", "投料并封存 " ) + title, it, limit );
+                    }
+                }
+                return;
+            }
+            if( surface.has_examine( iexamine::compost_full ) || surface.has_examine( iexamine::fvat_full ) ) {
+                const int remaining = realtime::vat_minutes_remaining( viewer, here, tile );
+                if( remaining == 0 ) {
+                    extra( "harvest", fp3d_ui::text( "Finish fermentation", "收取发酵产物" ) );
+                } else if( remaining > 0 ) {
+                    extra( "info", string_format( fp3d_ui::text( "Fermentation · %d min left", "发酵剩余 %d 游戏分钟" ),
+                                                 remaining ) );
+                    if( surface.has_examine( iexamine::compost_full ) &&
+                        realtime::digester_days_ready( *here.i_at( tile ).begin() ) > 0 ) {
+                        extra( "gas", fp3d_ui::text( "Gather biogas", "收集沼气" ) );
+                    }
+                }
+                return;
+            }
+            const bool tree = surface.has_examine( iexamine::tree_maple );
+            const bool tapped = surface.has_examine( iexamine::tree_maple_tapped );
+            const bool stook = surface.has_examine( iexamine::stook_empty );
+            const bool mill = surface.has_examine( iexamine::quern_examine );
+            if( surface.has_examine( iexamine::stook_full ) ) {
+                const auto left = realtime::stook_remaining( here, tile );
+                if( left > 0_turns ) {
+                    extra( "info", fp3d_ui::text( "Drying · ", "晾晒中 · " ) + to_string_clipped( left ) );
+                } else {
+                    extra( "grain", fp3d_ui::text( "Collect grain", "收取谷物" ) );
+                }
+                return;
+            }
+            if( tree || tapped || stook || mill ) {
+                std::vector<item_location> supplies = viewer.all_items_loc();
+                for( const auto &p : here.points_in_radius( viewer.pos_bub( here ), 1 ) ) {
+                    if( p != tile && guest_sees_tile( viewer, here.get_abs( p ) ) ) {
+                        for( item &it : here.i_at( p ) ) {
+                            supplies.emplace_back( map_cursor( p ), &it );
+                        }
+                    }
+                }
+                if( tree || tapped ) {
+                    if( tapped ) {
+                        auto *tap = realtime::maple_tap_at( here, tile );
+                        if( !tap ) {
+                            return;
+                        }
+                        processor->tap = item_location( map_cursor( tile ), tap );
+                        for( item &it : here.i_at( tile ) ) {
+                            if( it.will_spill() || it.is_watertight_container() ) {
+                                processor->vessel = item_location( map_cursor( tile ), &it );
+                                break;
+                            }
+                        }
+                        extra( "untap", fp3d_ui::text( "Remove tap", "拆除采汁嘴" ) );
+                        if( processor->vessel ) {
+                            extra( "take_vessel", fp3d_ui::text( "Remove container", "取下收集容器" ) );
+                            return;
+                        }
+                    }
+                    const item sap( itype_id( "maple_sap" ), calendar::turn_zero );
+                    std::vector<item_location> taps;
+                    std::vector<item_location> pots;
+                    for( const auto &it : supplies ) {
+                        if( !it || viewer.is_worn( *it ) || !it->is_owned_by( viewer, true ) ||
+                            !realtime_transfer_reachable( it, viewer, 1 ) ) {
+                            continue;
+                        }
+                        if( tree && it->get_quality_nonrecursive( quality_id( "TREE_TAP" ) ) > 0 ) {
+                            taps.push_back( it );
+                        }
+                        if( it->get_remaining_capacity_for_liquid( sap, true ) > 0 ) {
+                            pots.push_back( it );
+                        }
+                    }
+                    for( const auto &tap : taps ) {
+                        const auto label = fp3d_ui::text( "Tap with ", "安装采汁嘴 " ) + remove_color_tags( tap->tname() );
+                        extra( "tap", label, tap );
+                        for( const auto &pot : pots ) {
+                            extra( "tap", label + " + " + remove_color_tags( pot->tname() ), tap, 0, pot );
+                        }
+                    }
+                    if( tapped ) {
+                        for( const auto &pot : pots ) {
+                            extra( "hang", fp3d_ui::text( "Hang ", "挂上容器 " ) + remove_color_tags( pot->tname() ), pot );
+                        }
+                    }
+                    return;
+                }
+                if( mill && ( fixture.id().str() == "f_wind_mill_active" ||
+                              fixture.id().str() == "f_water_mill_active" ) ) {
+                    extra( "stop", fp3d_ui::text( "Stop mill", "停止磨坊" ) );
+                    return;
+                }
+                if( !here.i_at( tile ).empty() ) {
+                    extra( stook ? "dry" : "mill", stook ? fp3d_ui::text( "Dry grain", "晾晒谷物" ) :
+                           fp3d_ui::text( "Start mill", "启动磨坊" ) );
+                    add( "unload" );
+                }
+                for( const auto &it : supplies ) {
+                    if( it && !viewer.is_worn( *it ) && realtime_transfer_reachable( it, viewer, 1 ) &&
+                        ( stook ? realtime::stook_input( *it ) : realtime::mill_lot( *it ) > 0 && !it->rotten() ) ) {
+                        add( "load", it );
+                    }
+                }
+                return;
+            }
+            if( kind == heat_processor::none && !realtime::firing( fixture ) ) {
+                return;
+            }
+            if( realtime::firing( fixture ) ) {
                 const int seconds = to_seconds<int>( realtime::firing_remaining( here, tile ) );
                 add( seconds > 0 ? "wait" : "open", {}, {}, ( seconds + 59 ) / 60 );
                 return;
@@ -4646,6 +6067,7 @@ std::string inventory_session::processor_work( avatar &viewer, map &here, const 
         };
         list();
         out.end_array();
+        window.write( out );
     }
     out.end_object();
     return response.str();
@@ -4776,10 +6198,11 @@ std::string inventory_session::camp_work( avatar &viewer, map &here, const JsonO
         bulletin = std::make_shared<camp_work_offer>();
         auto &offer = *bulletin;
         out.member( "offer", ++board_revision );
+        job_page window( obj );
         out.member( "rows" );
         out.start_array();
         const auto add = [&]( const std::string &op, const std::string &name, int argument, bool enabled ) {
-            if( offer.rows.size() >= 96 || name.size() > 512 ) {
+            if( name.size() > 512 || !window.take() ) {
                 return;
             }
             offer.rows.push_back( { op, argument, enabled } );
@@ -4829,6 +6252,7 @@ std::string inventory_session::camp_work( avatar &viewer, map &here, const JsonO
             }
         }
         out.end_array();
+        window.write( out );
     }
     out.end_object();
     return response.str();
@@ -4927,12 +6351,13 @@ std::string inventory_session::animal_work( avatar &viewer, map &here, const Jso
     } else {
         animal = std::make_shared<animal_work_offer>();
         out.member( "offer", ++animal_revision );
+        job_page window( obj );
         out.member( "rows" );
         out.start_array();
         const auto add = [&]( const std::string &op, const std::string &name, bool enabled,
                               item_location loc = item_location() ) {
-            if( animal->rows.size() >= 96 || name.size() > 512 ||
-                ( loc && !admission_server::identify_item( *loc ) ) ) {
+            if( name.size() > 512 ||
+                ( loc && !admission_server::identify_item( *loc ) ) || !window.take() ) {
                 return;
             }
             animal->rows.push_back( { op, loc, loc ? loc->realtime_item_id : 0, loc ? loc->count() : 0 } );
@@ -4985,15 +6410,1156 @@ std::string inventory_session::animal_work( avatar &viewer, map &here, const Jso
             }
         }
         out.end_array();
+        window.write( out, entity );
     }
     out.end_object();
     return response.str();
+}
+
+// Health refreshes update readiness without rebinding an open weapon or target picker.
+static void write_abilities( JsonOut &out, avatar &viewer, const character_profile &profile,
+                             std::map<unsigned, std::vector<item_location>> *weapons )
+{
+    out.member( "functioning" );
+    out.start_array();
+    for( const auto &id : viewer.get_functioning_mutations( false, true ) ) {
+        if( profile.mutations.count( id ) ) {
+            out.start_array();
+            out.write( id.str() );
+            const bool direct = direct_mutation( viewer, id );
+            const bool digging = ( id.str() == "BURROW" || id.str() == "BURROWLARGE" ) &&
+                                 !viewer.is_mounted() && !viewer.in_vehicle && !viewer.activity &&
+                                 !viewer.in_sleep_state() && !viewer.is_underwater();
+            out.write( ( direct || digging ) && fp3d_abilities::mutation_ready( viewer, id ) );
+            out.write( direct );
+            out.end_array();
+        }
+    }
+    out.end_array();
+    out.member( "power", units::display( viewer.get_power_level() ) );
+    out.member( "max_power", units::display( viewer.get_max_power_level() ) );
+    out.member( "implants" );
+    out.start_array();
+    for( int i = 0; i < viewer.num_bionics(); ++i ) {
+        const auto row = inventory_snapshot::implant::capture( viewer, i );
+        out.start_array();
+        out.write( row.id.str() );
+        out.write( row.uid );
+        out.write( row.powered );
+        out.write( row.enough );
+        out.write( row.fuel );
+        out.write( row.direct );
+        out.write( row.socket );
+        out.write( row.has_weapon );
+        out.write( row.needs_free_hand );
+        out.start_array();
+        if( weapons && row.socket && !row.powered && !row.has_weapon ) {
+            const bionic &bio = viewer.bionic_at_index( i );
+            auto &offers = ( *weapons )[row.uid];
+            for( const auto &loc : viewer.all_items_loc() ) {
+                if( can_slot_weapon( viewer, bio, loc ) && offers.size() < 128 ) {
+                    const std::string label = loc->tname();
+                    if( label.size() <= 512 ) {
+                        offers.push_back( loc );
+                        out.write( label );
+                    }
+                }
+            }
+        }
+        out.end_array();
+        out.write( row.targeted );
+        if( row.spell_cost_kj > 0 ) {
+            out.write( row.spell_cost_kj );
+        }
+        out.end_array();
+    }
+    out.end_array();
+    out.member( "style", viewer.martial_arts_data->selected_style().str() );
+    out.member( "hands", viewer.martial_arts_data->keep_hands_free );
+    out.member( "styles", fp3d_abilities::available_styles( viewer ) );
+}
+
+// Expansion belongs to the viewer, including for containers shared on the ground.
+// Keep a bounded, most-recently-edited list so discarded bags do not grow a save indefinitely.
+static constexpr size_t max_tree_entries = 256;
+
+static std::string tree_key( std::uint64_t id, int pocket )
+{
+    return std::to_string( id ) + "/" + std::to_string( pocket );
+}
+
+static tree_preferences saved_tree( const avatar &viewer )
+{
+    tree_preferences result;
+    if( const auto *saved = viewer.maybe_get_value( "fp3d_guest_tree" ) ) {
+        try {
+            if( !json_loader::from_string( saved->str() ).read( result ) || result.size() > max_tree_entries ) {
+                return {};
+            }
+        } catch( const JsonError & ) {
+            return {};
+        }
+    }
+    return result;
+}
+
+static void remember_tree( tree_preferences &entries, const std::string &key, bool open )
+{
+    entries.erase( std::remove_if( entries.begin(), entries.end(), [&]( const auto &entry ) {
+        return entry.first == key;
+    } ), entries.end() );
+    if( entries.size() >= max_tree_entries ) {
+        entries.erase( entries.begin() );
+    }
+    entries.emplace_back( key, open );
+}
+
+bool inventory_snapshot::expanded( std::uint64_t id, int pocket, bool fallback ) const
+{
+    const std::string key = tree_key( id, pocket );
+    for( const auto &entry : tree ) {
+        if( entry.first == key ) {
+            return entry.second;
+        }
+    }
+    return fallback;
+}
+
+void inventory_snapshot::expand( std::uint64_t id, int pocket, bool open )
+{
+    remember_tree( tree, tree_key( id, pocket ), open );
+    std::ostringstream buffer;
+    JsonOut out( buffer );
+    out.start_object();
+    out.member( "revision", revision );
+    out.member( "id", id );
+    out.member( "pocket", pocket );
+    out.member( "open", open );
+    out.end_object();
+    tree_pending = "tree:" + buffer.str();
+}
+
+static void save_tree( const inventory_session &session, avatar &viewer, map &here, const JsonObject &obj )
+{
+    obj.allow_omitted_members();
+    if( obj.get_member( "revision" ).get_uint64() != session.revision ) {
+        return;
+    }
+    const auto id = obj.get_member( "id" ).get_uint64();
+    const int pocket = obj.get_int( "pocket" );
+    if( pocket < -1 || ( !id && pocket != -1 ) ) {
+        return;
+    }
+    if( id ) {
+        const auto found = std::find_if( session.items.begin(), session.items.end(), [&]( const auto &loc ) {
+            return loc && loc->realtime_item_id == id;
+        } );
+        if( found == session.items.end() || !fp3d_inventory::inspectable( *found, viewer, here ) ||
+            pocket >= static_cast<int>( ( *found )->get_all_contained_pockets().size() ) ) {
+            return;
+        }
+    }
+    auto prefs = saved_tree( viewer );
+    remember_tree( prefs, tree_key( id, pocket ), obj.get_bool( "open" ) );
+    std::ostringstream buffer;
+    JsonOut out( buffer );
+    out.write( prefs );
+    viewer.set_value( "fp3d_guest_tree", buffer.str() );
+}
+
+void zone_editor::settings::write( JsonOut &out ) const
+{
+    out.member( "options" );
+    out.start_object();
+    out.member( "selection", selection );
+    out.member( "ignore", ignore );
+    out.member( "mods", mods );
+    out.member( "molle", molle );
+    out.member( "sparse", sparse );
+    out.member( "threshold", threshold );
+    out.member( "always", always );
+    out.end_object();
+}
+
+bool zone_editor::settings::read( const JsonObject &obj )
+{
+    selection = obj.get_string( "selection" );
+    ignore = obj.get_bool( "ignore" );
+    mods = obj.get_bool( "mods" );
+    molle = obj.get_bool( "molle" );
+    sparse = obj.get_bool( "sparse" );
+    threshold = obj.get_int( "threshold" );
+    always = obj.get_bool( "always" );
+    return threshold > 0 && selection.size() <= 1024 &&
+           std::none_of( selection.begin(), selection.end(), []( unsigned char ch ) {
+        return ch < 32 || ch == 127;
+    } );
+}
+
+// Keep this on the authority. Names and bounds alone don't distinguish a
+// reassigned farm plot, a different blueprint or changes to an unload rule.
+static std::string zone_stamp( const zone_data &zone )
+{
+    std::ostringstream buffer;
+    JsonOut out( buffer );
+    out.start_object();
+    out.member( "invert", zone.get_invert() );
+    out.member( "temporary", zone.get_temporarily_disabled() );
+    if( zone.has_options() ) {
+        zone.get_options().serialize( out );
+    }
+    out.end_object();
+    return buffer.str();
+}
+
+static std::map<std::string, std::string> zone_seeds( avatar &viewer, map &here )
+{
+    auto seeds = viewer.cache_get_items_with( "is_seed", &item::is_seed );
+    const auto &world = zone_manager::get_manager();
+    const auto view = world.guest_loot_view( viewer, viewer.pos_abs() );
+    const auto &zones = view ? *view : world;
+    const auto storage = zones.get_near( zone_type_id( "LOOT_SEEDS" ), viewer.pos_abs(),
+                                         MAX_VIEW_DISTANCE, nullptr, viewer.get_faction()->id );
+    for( const auto &pos : storage ) {
+        if( !here.inbounds( pos ) || !guest_sees_tile( viewer, pos ) ) {
+            continue;
+        }
+        const auto tile = here.get_bub( pos );
+        if( !here.sees_some_items( tile, viewer ) || !here.accessible_items( tile ) ) {
+            continue;
+        }
+        for( item &it : here.i_at( tile ) ) {
+            if( it.is_seed() ) {
+                seeds.push_back( &it );
+            }
+        }
+    }
+    std::map<std::string, std::string> result;
+    for( const auto &[id, name, count] : iexamine::get_seed_entries( seeds ) ) {
+        result.emplace( id.str(), remove_color_tags( name ) + " × " + std::to_string( count ) );
+    }
+    return result;
+}
+
+static zone_editor::settings read_zone_settings( const zone_options &options )
+{
+    zone_editor::settings result;
+    if( const auto *plot = dynamic_cast<const plot_options *>( &options ) ) {
+        result.selection = plot->get_seed().str();
+    } else if( const auto *plan = dynamic_cast<const blueprint_options *>( &options ) ) {
+        const auto id = plan->get_index();
+        if( id.is_valid() ) {
+            result.selection = id->group.str();
+        }
+    } else if( const auto *loot = dynamic_cast<const loot_options *>( &options ) ) {
+        result.selection = loot->get_mark();
+    } else if( const auto *unload = dynamic_cast<const unload_options *>( &options ) ) {
+        result.mods = unload->unload_mods();
+        result.molle = unload->unload_molle();
+        result.sparse = unload->unload_sparse_only();
+        result.threshold = std::max( 1, unload->unload_sparse_threshold() );
+        result.always = unload->unload_always();
+    } else if( const auto *sorting = dynamic_cast<const ignorable_options *>( &options ) ) {
+        result.ignore = sorting->get_ignore_contents();
+    }
+    return result;
+}
+
+// Only validated settings are applied. The peer never supplies an inventory
+// pointer, a construction index, a crop marker or a serialized zone_data.
+static shared_ptr_fast<zone_options> configured_zone( const zone_type_id &type, const JsonObject &obj,
+        const zone_editor &preview, const zone_data *existing, avatar &viewer, map &here )
+{
+    auto options = zone_options::create( type );
+    if( !options->has_options() ) {
+        return options;
+    }
+    zone_editor::settings choice;
+    if( !obj.has_object( "options" ) || !choice.read( obj.get_object( "options" ) ) ) {
+        return nullptr;
+    }
+    const auto &value = choice.selection;
+    if( auto *plot = dynamic_cast<plot_options *>( options.get() ) ) {
+        if( !value.empty() ) {
+            const bool keeping = existing && existing->get_type() == type &&
+                                 preview.options.selection == value;
+            if( !keeping && ( !preview.seeds.count( value ) || !zone_seeds( viewer, here ).count( value ) ) ) {
+                return nullptr;
+            }
+            if( !plot->set_seed( itype_id( value ) ) ) {
+                return nullptr;
+            }
+        }
+    } else if( auto *plan = dynamic_cast<blueprint_options *>( options.get() ) ) {
+        const construction_group_str_id group( value );
+        const auto &projects = get_constructions();
+        if( !group.is_valid() || std::none_of( projects.begin(), projects.end(), [&]( const auto &entry ) {
+            return entry.group == group && entry.on_display;
+        } ) ) {
+            return nullptr;
+        }
+        // As in construction_menu( true ), begin at the first stage of
+        // the chosen group and follow its chain to the final construction.
+        const auto first = std::find_if( projects.begin(), projects.end(), [&]( const auto &entry ) {
+            return entry.group == group;
+        } );
+        std::set<construction_id> seen;
+        const auto final = plan->get_final_construction( projects, first->id, seen );
+        return make_shared_fast<blueprint_options>( final->post_terrain, group, final );
+    } else if( auto *filter = dynamic_cast<loot_options *>( options.get() ) ) {
+        if( utf8_wrapper( value ).length() > 256 ||
+            ( type.str() == "LOOT_ITEM_GROUP" && !item_group::group_is_defined( item_group_id( value ) ) ) ) {
+            return nullptr;
+        }
+        filter->set_mark( value );
+    } else if( auto *unload = dynamic_cast<unload_options *>( options.get() ) ) {
+        unload->configure( choice.mods, choice.molle, choice.sparse, choice.threshold, choice.always );
+        if( existing && existing->get_type() == type ) {
+            unload->set_mark( dynamic_cast<const unload_options &>( existing->get_options() ).get_mark() );
+        }
+    } else if( auto *sorting = dynamic_cast<ignorable_options *>( options.get() ) ) {
+        sorting->set_ignore_contents( choice.ignore );
+    } else {
+        return nullptr;
+    }
+    return options;
+}
+
+static std::optional<zone_editor::cargo_id> zone_cargo( const avatar &viewer, map &here,
+        const tripoint_abs_ms &pos, const zone_data *existing = nullptr )
+{
+    if( !viewer.get_faction() || pos.z() != viewer.posz() || !here.inbounds( pos ) ||
+        square_dist( pos, viewer.pos_abs() ) > zone_editor::radius || !guest_sees_tile( viewer, pos ) ) {
+        return std::nullopt;
+    }
+    const auto cargo = here.veh_at( here.get_bub( pos ) ).cargo();
+    if( !cargo || cargo->part().is_broken() || cargo->part().is_cleaner_on() ) {
+        return std::nullopt;
+    }
+    auto &car = cargo->vehicle();
+    if( !car.realtime_entity_id || car.is_locked || car.is_moving() ||
+        car.get_owner() != viewer.get_faction()->id ||
+        !realtime::ensure_part_identity( car, cargo->part_index() ) ) {
+        return std::nullopt;
+    }
+    if( existing ) {
+        const auto range = car.loot_zones.equal_range( cargo->mount_pos() );
+        if( std::none_of( range.first, range.second, [&]( const auto &entry ) {
+            return &entry.second == existing;
+        } ) ) {
+            return std::nullopt;
+        }
+    }
+    return zone_editor::cargo_id{ car.realtime_entity_id, cargo->part().realtime_part_id };
+}
+
+// Combine references to shared world zones with the requesting character's
+// private copy. Never edit or publish another avatar's relative zones.
+static std::vector<zone_manager::ref_zone_data> panel_zones( avatar &viewer,
+        std::vector<zone_data> &personal )
+{
+    const auto team = viewer.get_faction()->id;
+    auto zones = zone_manager::get_manager().get_zones( team );
+    zones.erase( std::remove_if( zones.begin(), zones.end(), []( const zone_data &zone ) {
+        return zone.get_is_personal();
+    } ), zones.end() );
+    for( auto &entry : personal ) {
+        if( entry.get_faction() == team ) {
+            zones.emplace_back( entry );
+        }
+    }
+    return zones;
+}
+
+void inventory_session::capture_zones( avatar &viewer )
+{
+    decltype( shared_zones ) offered;
+    std::vector<std::string> zones;
+    std::vector<std::string> factions;
+    faction_records learned;
+    decltype( camp_sites ) sites;
+    for( const snippet_id &id : viewer.get_snippets() ) {
+        const auto title = SNIPPET.get_name_by_id( id );
+        if( title && !title->empty() && SNIPPET.get_snippet_by_id( id ) ) {
+            learned.lore.emplace_back( id.str() );
+        }
+    }
+    for( const auto &id : viewer.get_known_monsters() ) {
+        if( !id.is_null() && id.is_valid() ) {
+            learned.sightings.emplace_back( id.str() );
+        }
+    }
+    if( viewer.get_faction() ) {
+        for( const auto &id : g->get_follower_list() ) {
+            npc *person = g->find_npc( id );
+            if( !person ) {
+                continue;
+            }
+            std::string report;
+            const int mode = follower_contact( viewer, *person, get_map(), &report );
+            if( !report.empty() ) {
+                learned.followers.emplace_back( id.get_value(), std::array<std::string, 2>{
+                    person->get_name(), std::move( report )
+                } );
+                if( mode && !npc_orders::speaking( *person ) ) {
+                    learned.contacts.insert( id.get_value() );
+                }
+            }
+        }
+        for( const auto &pos : viewer.camps ) {
+            const auto found = overmap_buffer.find_camp( pos.xy() );
+            if( !found || ( *found )->camp_omt_pos() != pos ||
+                ( *found )->get_owner() != viewer.get_faction()->id ) {
+                continue;
+            }
+            auto &camp = **found;
+            std::string status;
+            for( const auto &line : faction_reports::camp( camp, viewer ) ) {
+                if( !status.empty() ) {
+                    status += "\n";
+                }
+                status += remove_color_tags( line.second );
+            }
+            learned.camps.push_back( { pos.to_string(), camp.camp_name(), std::move( status ) } );
+            sites.emplace_back( pos, camp.get_owner() );
+        }
+        auto personal = zone_manager::guest_personal_zones( viewer, viewer.pos_abs() );
+        for( const zone_data &zone : panel_zones( viewer, personal ) ) {
+            if( zone.get_type().is_valid() ) {
+                const auto cargo = zone.get_is_vehicle() ?
+                                   zone_cargo( viewer, get_map(), zone.get_start_point(), &zone ) : std::nullopt;
+                if( !zone.get_is_vehicle() || cargo ) {
+                    const int row = static_cast<int>( zones.size() );
+                    offered.emplace( row, zone_offer{ zone.get_faction(), zone.get_type(), zone.get_name(),
+                                     zone.get_start_point(), zone.get_end_point(), zone.get_enabled(), zone_stamp( zone ),
+                                     cargo, zone.get_is_personal() } );
+                }
+                zones.push_back( ( zone.get_enabled() ? "[+] " : "[-] " ) + zone.get_name() +
+                                 " · " + zone.get_type()->name() );
+                if( zone.get_is_vehicle() ) {
+                    zones.back() += fp3d_ui::text( " (vehicle)", "（车载）" );
+                } else if( zone.get_is_personal() ) {
+                    zones.back() += fp3d_ui::text( " (personal)", "（个人）" );
+                }
+                if( zone.has_options() ) {
+                    for( const auto &[title, value] : zone.get_options().get_descriptions() ) {
+                        zones.back() += "\n" + remove_color_tags( title + value );
+                    }
+                }
+            }
+        }
+        for( const auto &entry : g->faction_manager_ptr->all() ) {
+            if( entry.second.known_by_u || entry.first == viewer.get_faction()->id ) {
+                const auto &fac = entry.second;
+                std::string report = fac.name;
+                if( entry.first != viewer.get_faction()->id ) {
+                    report += "\n" + string_format( _( "Attitude to you:           %s" ),
+                                                    fac_ranking_text( fac.likes_u ) );
+                }
+                if( const auto description = fac.describe(); !description.empty() ) {
+                    report += "\n" + remove_color_tags( description );
+                }
+                factions.push_back( std::move( report ) );
+            }
+        }
+    }
+    if( shared_zones != offered || zone_names != zones || faction_names != factions ||
+        !( records == learned ) || camp_sites != sites ) {
+        records = std::move( learned );
+        camp_sites = std::move( sites );
+        shared_zones = std::move( offered );
+        zone_names = std::move( zones );
+        faction_names = std::move( factions );
+        ++zone_revision;
+    }
+}
+
+void inventory_session::write_zones( JsonOut &out ) const
+{
+    out.member( "zone_revision", zone_revision );
+    out.member( "faction_zones", zone_names );
+    out.member( "editable_zones" );
+    out.start_array();
+    for( const auto &entry : shared_zones ) {
+        out.write( entry.first );
+    }
+    out.end_array();
+    out.member( "faction_names", faction_names );
+    out.member( "known_camps", records.camps );
+    out.member( "lore", records.lore );
+    out.member( "sightings", records.sightings );
+    out.member( "faction_followers", records.followers );
+    out.member( "faction_contacts", records.contacts );
+}
+
+bool faction_records::read( const JsonObject &obj )
+{
+    *this = {};
+    if( ( obj.has_member( "known_camps" ) && !obj.read( "known_camps", camps ) ) ||
+        ( obj.has_member( "lore" ) && !obj.read( "lore", lore ) ) ||
+        ( obj.has_member( "sightings" ) && !obj.read( "sightings", sightings ) ) ||
+        ( obj.has_member( "faction_followers" ) && !obj.read( "faction_followers", followers ) ) ||
+        ( obj.has_member( "faction_contacts" ) && !obj.read( "faction_contacts", contacts ) ) ) {
+        return false;
+    }
+    // Sort in the display language, even if the server uses a different locale.
+    const auto by_title = []( auto &ids, const auto &title ) {
+        std::map<std::string, std::string> titles;
+        for( const auto &id : ids ) {
+            titles.emplace( id, title( id ) );
+        }
+        std::stable_sort( ids.begin(), ids.end(), [&]( const auto &a, const auto &b ) {
+            return localized_compare( titles.at( a ), titles.at( b ) );
+        } );
+    };
+    by_title( lore, []( const std::string &key ) {
+        const auto title = SNIPPET.get_name_by_id( snippet_id( key ) );
+        return title ? title->translated() : key;
+    } );
+    by_title( sightings, []( const std::string &key ) {
+        const mtype_id id( key );
+        return id.is_valid() ? id->nname() : key;
+    } );
+    return true;
+}
+
+bool inventory_snapshot::read_zones( const std::string &payload )
+{
+    if( editing_zone || !pending.empty() ) {
+        return false;
+    }
+    try {
+        const auto obj = json_loader::from_string( payload.substr( 6 ) ).get_object();
+        obj.allow_omitted_members();
+        const auto update = obj.get_member( "zone_revision" ).get_uint64();
+        decltype( zone_names ) zones;
+        decltype( editable_zones ) editable;
+        decltype( faction_names ) factions;
+        faction_records learned;
+        if( obj.get_member( "revision" ).get_uint64() != revision || update <= zone_revision ||
+            !obj.read( "faction_zones", zones ) || !obj.read( "editable_zones", editable ) ||
+            !obj.read( "faction_names", factions ) || !learned.read( obj ) ||
+            ( !editable.empty() && ( *editable.begin() < 0 ||
+              static_cast<size_t>( *editable.rbegin() ) >= zones.size() ) ) ) {
+            return false;
+        }
+        zone_names = std::move( zones );
+        editable_zones = std::move( editable );
+        faction_names = std::move( factions );
+        records = std::move( learned );
+        zone_revision = update;
+        return true;
+    } catch( const std::exception & ) {
+        return false;
+    }
+}
+
+void inventory_snapshot::rename_camp( int index, const std::string &name )
+{
+    if( !pending.empty() || index < 0 || static_cast<size_t>( index ) >= records.camps.size() ||
+        !faction_reports::valid_camp_name( name ) ) {
+        return;
+    }
+    std::ostringstream buffer;
+    JsonOut out( buffer );
+    out.start_object();
+    out.member( "revision", revision );
+    out.member( "zone_revision", zone_revision );
+    out.member( "verb", "rename_camp" );
+    out.member( "index", index );
+    out.member( "name", name );
+    out.end_object();
+    pending = buffer.str();
+}
+
+static bool rename_known_camp( const inventory_session &session, avatar &viewer, const JsonObject &obj )
+{
+    const int index = obj.get_int( "index" );
+    const auto name = obj.get_string( "name" );
+    if( !session.revision || session.panel_actor != viewer.getID().get_value() ||
+        viewer.is_dead_state() || viewer.in_sleep_state() || !viewer.get_faction() ||
+        session.revision != obj.get_member( "revision" ).get_uint64() ||
+        session.zone_revision != obj.get_member( "zone_revision" ).get_uint64() ||
+        index < 0 || static_cast<size_t>( index ) >= session.camp_sites.size() ||
+        !faction_reports::valid_camp_name( name ) ) {
+        return false;
+    }
+    const auto &[site, owner] = session.camp_sites[index];
+    if( !viewer.camps.count( site ) || viewer.get_faction()->id != owner ) {
+        return false;
+    }
+    const auto found = overmap_buffer.find_camp( site.xy() );
+    if( !found || ( *found )->camp_omt_pos() != site || ( *found )->get_owner() != owner ||
+        ( *found )->camp_name() != session.records.camps[index][1] ) {
+        return false;
+    }
+    ( *found )->set_name( name );
+    return true;
+}
+
+void inventory_snapshot::toggle_zone( int index )
+{
+    if( !pending.empty() || !editable_zones.count( index ) ) {
+        return;
+    }
+    std::ostringstream buffer;
+    JsonOut out( buffer );
+    out.start_object();
+    out.member( "revision", revision );
+    out.member( "zone_revision", zone_revision );
+    out.member( "verb", "toggle_zone" );
+    out.member( "index", index );
+    out.end_object();
+    pending = buffer.str();
+}
+
+void inventory_snapshot::edit_zone( int index, bool personal )
+{
+    if( !pending.empty() || ( index != -1 && !editable_zones.count( index ) ) ) {
+        return;
+    }
+    std::ostringstream buffer;
+    JsonOut out( buffer );
+    out.start_object();
+    out.member( "revision", revision );
+    out.member( "zone_revision", zone_revision );
+    out.member( "verb", "zone_edit" );
+    out.member( "personal", personal );
+    out.member( "index", index );
+    out.end_object();
+    pending = buffer.str();
+}
+
+void inventory_snapshot::save_zone( bool remove )
+{
+    if( !pending.empty() || !editing_zone || ( remove && editing_zone->index < 0 ) ) {
+        return;
+    }
+    std::ostringstream buffer;
+    JsonOut out( buffer );
+    out.start_object();
+    out.member( "revision", revision );
+    out.member( "zone_revision", zone_revision );
+    out.member( "verb", remove ? "zone_remove" : "zone_save" );
+    out.member( "index", editing_zone->index );
+    out.member( "name", editing_zone->name );
+    out.member( "type", editing_zone->type );
+    out.member( "bounds", editing_zone->bounds );
+    editing_zone->options.write( out );
+    out.member( "vehicle_bound", editing_zone->vehicle_bound );
+    out.end_object();
+    pending = buffer.str();
+}
+
+static bool safe_zone( const zone_data &zone )
+{
+    return !zone.get_is_displayed() &&
+           !zone.get_temporarily_disabled() && !zone.get_type()->hidden;
+}
+
+static bool zone_mask_allows( const std::string &mask, const std::array<int, 4> &rect,
+                              bool vehicle_bound )
+{
+    constexpr int r = zone_editor::radius;
+    constexpr int w = zone_editor::width;
+    if( rect[0] < -r || rect[1] < -r || rect[2] > r || rect[3] > r ||
+        rect[0] > rect[2] || rect[1] > rect[3] || mask.size() != w * w ) {
+        return false;
+    }
+    if( vehicle_bound ) {
+        return rect[0] == rect[2] && rect[1] == rect[3] &&
+               mask[( rect[1] + r ) * w + rect[0] + r] == 'V';
+    }
+    for( int y = rect[1]; y <= rect[3]; ++y ) {
+        for( int x = rect[0]; x <= rect[2]; ++x ) {
+            if( mask[( y + r ) * w + x + r] != '.' ) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+static void zone_cells( const avatar &viewer, map &here, zone_editor &preview )
+{
+    constexpr int r = zone_editor::radius;
+    for( int y = -r; y <= r; ++y ) {
+        for( int x = -r; x <= r; ++x ) {
+            const auto pos = viewer.pos_abs() + point( x, y );
+            if( !here.inbounds( pos ) || !guest_sees_tile( viewer, pos ) ) {
+                preview.mask += '#';
+            } else if( !here.veh_at( here.get_bub( pos ) ) ) {
+                preview.mask += '.';
+            } else if( const auto cargo = zone_cargo( viewer, here, pos ) ) {
+                preview.cargo.emplace( static_cast<int>( preview.mask.size() ), *cargo );
+                preview.mask += 'V';
+            } else {
+                preview.mask += '#';
+            }
+        }
+    }
+}
+
+static bool edit_shared_zone( inventory_session &session, avatar &viewer, map &here,
+                              const JsonObject &obj, const std::string &verb,
+                              std::optional<zone_editor> &preview )
+{
+    const int index = obj.get_int( "index" );
+    if( !session.revision || session.revision != obj.get_member( "revision" ).get_uint64() ||
+        session.panel_actor != viewer.getID().get_value() || !viewer.get_faction() ||
+        ( obj.has_member( "zone_revision" ) ? obj.get_member( "zone_revision" ).get_uint64() : 0 ) !=
+        session.zone_revision || viewer.in_sleep_state() || index < -1 ) {
+        return false;
+    }
+    auto &manager = zone_manager::get_manager();
+    const auto faction = viewer.get_faction()->id;
+    auto personal = zone_manager::guest_personal_zones( viewer, viewer.pos_abs() );
+    const auto zones = panel_zones( viewer, personal );
+    zone_data *match = nullptr;
+    if( index >= 0 ) {
+        const auto offered = session.shared_zones.find( index );
+        if( offered == session.shared_zones.end() || offered->second.faction != faction ) {
+            return false;
+        }
+        const auto &expected = offered->second;
+        int row = 0;
+        for( zone_data &zone : zones ) {
+            if( !zone.get_type().is_valid() ) {
+                continue;
+            }
+            if( zone.get_is_personal() == expected.personal &&
+                zone.get_is_vehicle() == expected.cargo.has_value() && zone.get_type() == expected.type &&
+                zone.get_name() == expected.name && zone.get_start_point() == expected.start &&
+                zone.get_end_point() == expected.end && zone.get_enabled() == expected.enabled &&
+                zone_stamp( zone ) == expected.options &&
+                ( !expected.cargo || zone_cargo( viewer, here, expected.start, &zone ) == expected.cargo ) ) {
+                if( row != index || match ) {
+                    return false;
+                }
+                match = &zone;
+            }
+            ++row;
+        }
+        if( !match ) {
+            return false;
+        }
+        if( verb == "toggle_zone" ) {
+            match->set_enabled( !expected.enabled );
+            if( expected.personal ) {
+                return zone_manager::store_personal_zones( viewer, personal );
+            }
+            if( expected.cargo ) {
+                manager.cache_vzones( &here );
+            } else {
+                manager.cache_data( false );
+            }
+            return true;
+        }
+        if( !safe_zone( *match ) ) {
+            return false;
+        }
+    }
+    const auto origin = viewer.pos_abs();
+    if( session.menu_origin != origin || viewer.is_blind() || viewer.activity ) {
+        return false;
+    }
+    zone_editor current;
+    current.index = index;
+    current.personal = match ? match->get_is_personal() : verb == "zone_edit" ?
+                       obj.get_bool( "personal", false ) : session.editing_zone && session.editing_zone->personal;
+    if( current.personal ) {
+        // Offsets move with the player. No world information is needed for this grid.
+        current.mask.assign( zone_editor::width * zone_editor::width, '.' );
+    } else {
+        zone_cells( viewer, here, current );
+    }
+    current.vehicle_bound = match && match->get_is_vehicle();
+    if( match ) {
+        const auto a = match->get_start_point() - origin;
+        const auto b = match->get_end_point() - origin;
+        current.bounds = { a.x(), a.y(), b.x(), b.y() };
+        if( a.z() || b.z() || !zone_mask_allows( current.mask, current.bounds, current.vehicle_bound ) ) {
+            return false;
+        }
+        current.name = match->get_name();
+        current.type = match->get_type().str();
+        current.options = read_zone_settings( match->get_options() );
+    }
+    if( verb == "zone_edit" ) {
+        if( !current.personal ) {
+            current.seeds = zone_seeds( viewer, here );
+        }
+        if( match && current.type == "FARM_PLOT" && !current.options.selection.empty() ) {
+            const itype_id seed( current.options.selection );
+            if( seed.is_valid() ) {
+                current.seeds.emplace( seed.str(), item::nname( seed ) );
+            }
+        }
+        preview = std::move( current );
+        return true;
+    }
+    if( !session.editing_zone || session.editing_zone->index != index ||
+        session.editing_zone->personal != current.personal ) {
+        return false;
+    }
+    if( verb == "zone_remove" ) {
+        if( current.personal && match ) {
+            const auto found = std::find_if( personal.begin(), personal.end(), [&]( const zone_data &entry ) {
+                return &entry == match;
+            } );
+            if( found == personal.end() ) {
+                return false;
+            }
+            personal.erase( found );
+            return zone_manager::store_personal_zones( viewer, personal );
+        }
+        if( !match || !manager.remove( *match ) ) {
+            return false;
+        }
+        manager.cache_data( false );
+        return true;
+    }
+    std::array<int, 4> bounds{};
+    const auto name = obj.get_string( "name" );
+    const zone_type_id type( obj.get_string( "type" ) );
+    const bool vehicle_bound = obj.get_bool( "vehicle_bound", false );
+    if( verb != "zone_save" || !obj.read( "bounds", bounds ) ||
+        ( match && current.vehicle_bound != vehicle_bound ) ||
+        !zone_mask_allows( session.editing_zone->mask, bounds, vehicle_bound ) ||
+        !zone_mask_allows( current.mask, bounds, vehicle_bound ) ||
+        name.size() > 96 || name.find_first_not_of( ' ' ) == std::string::npos ||
+        std::any_of( name.begin(), name.end(), []( unsigned char c ) {
+            return c < 32 || c == 127 || c == '<' || c == '>';
+        } ) || !type.is_valid() || type->hidden || !manager.has_type( type ) ||
+        ( current.personal && ( vehicle_bound || !type->can_be_personal ) ) ) {
+        return false;
+    }
+    if( vehicle_bound ) {
+        const int cell = ( bounds[1] + zone_editor::radius ) * zone_editor::width + bounds[0] + zone_editor::radius;
+        const auto offered = session.editing_zone->cargo.find( cell );
+        const auto live = current.cargo.find( cell );
+        if( offered == session.editing_zone->cargo.end() || live == current.cargo.end() ||
+            offered->second != live->second || ( match && bounds != current.bounds ) ||
+            type.str() == "FARM_PLOT" || type.str() == "CONSTRUCTION_BLUEPRINT" ) {
+            return false;
+        }
+    }
+    const auto options = configured_zone( type, obj, *session.editing_zone, match, viewer, here );
+    if( !options ) {
+        return false;
+    }
+    const auto start = origin + point( bounds[0], bounds[1] );
+    const auto end = origin + point( bounds[2], bounds[3] );
+    for( const zone_data &zone : zones ) {
+        if( &zone != match && current.personal == zone.get_is_personal() && zone.get_type() == type &&
+            zone.get_start_point() == start && zone.get_end_point() == end ) {
+            return false;
+        }
+    }
+    if( current.personal ) {
+        zone_data changed( name, type, faction, match && match->get_invert(),
+                           !match || match->get_enabled(), start - origin, end - origin, options );
+        changed.update_cached_shift( origin );
+        if( match ) {
+            *match = std::move( changed );
+        } else {
+            personal.push_back( std::move( changed ) );
+        }
+        return zone_manager::store_personal_zones( viewer, personal );
+    }
+    if( match ) {
+        // Keep ordering, inversion and enabled state on an edit.
+        manager.zone_edited( *match );
+        *match = zone_data( name, type, faction, match->get_invert(), match->get_enabled(), start, end, options );
+        if( vehicle_bound ) {
+            match->set_is_vehicle( true );
+            manager.cache_vzones( &here );
+        } else {
+            manager.cache_data( false );
+        }
+    } else {
+        if( zones.size() >= 1024 ) {
+            return false;
+        }
+        manager.add( name, type, faction, false, true, start, end, options, true, &here );
+    }
+    return true;
+}
+
+void guest_diary_export::start( const inventory_snapshot &panel, clock::time_point now )
+{
+    if( !panel.diary_entry || panel.diary_entry->count <= 0 || !panel.pending.empty() ) {
+        return;
+    }
+    *this = {};
+    version = panel.diary_entry->version;
+    count = panel.diary_entry->count;
+    next = now + std::chrono::milliseconds( 120 );
+}
+
+void guest_diary_export::update( inventory_snapshot &panel, clock::time_point now )
+{
+    if( !active() ) {
+        return;
+    }
+    if( !sequence ) {
+        if( now >= next && panel.pending.empty() ) {
+            panel.request_diary( "read", page );
+            sequence = panel.diary_request;
+            next = now + std::chrono::seconds( 5 );
+        }
+        return;
+    }
+    if( panel.diary_received != sequence ) {
+        if( now >= next ) {
+            status = fp3d_ui::text( "Diary export timed out.", "日记导出超时。" );
+            count = 0;
+        }
+        return;
+    }
+    const auto &entry = panel.diary_entry;
+    if( !panel.diary_error.empty() || !entry || entry->version != version ||
+        entry->count != count || entry->index != page ) {
+        status = fp3d_ui::text( "Diary changed. Reload before exporting.", "日记已变化，请重新读取后导出。" );
+        count = 0;
+        return;
+    }
+    contents += remove_color_tags( entry->heading ) + "\n\n";
+    for( const auto &line : entry->changes ) {
+        contents += remove_color_tags( line ) + "\n";
+    }
+    contents += entry->text + "\n\n\n";
+    if( contents.size() > 16 * 1024 * 1024 ) {
+        status = fp3d_ui::text( "Diary export is too large.", "日记导出内容过大。" );
+        count = 0;
+    } else if( ++page == count ) {
+        finish();
+        count = 0;
+        contents.clear();
+    } else {
+        sequence = 0;
+        next = now + std::chrono::milliseconds( 120 );
+    }
+}
+
+void guest_diary_export::finish()
+{
+    const auto dir = PATH_INFO::user_dir_path() / "diaries";
+    const auto stamp = std::chrono::duration_cast<std::chrono::milliseconds>(
+                           std::chrono::system_clock::now().time_since_epoch() ).count();
+    const auto path = dir / ( "guest-diary-" + std::to_string( stamp ) + ".txt" );
+    if( !assure_dir_exist( dir ) || file_exist( path ) ||
+        !write_to_file( path, [&]( std::ostream &output ) {
+            output << contents;
+        }, nullptr ) ) {
+        status = fp3d_ui::text( "Could not save diary.", "日记保存失败。" );
+        return;
+    }
+    saved_path = path.generic_u8string();
+    status = string_format( fp3d_ui::text( "Saved to %s", "已保存到 %s" ), saved_path );
+}
+
+// Guest diaries travel with the character. Never load or store the host's diary file.
+static std::string diary_reply( avatar &viewer, const JsonObject &request, std::uint64_t revision )
+{
+    request.allow_omitted_members();
+    if( request.get_member( "revision" ).get_uint64() != revision ) {
+        return {};
+    }
+    const std::string op = request.get_string( "op" );
+    const int index = request.get_int( "index" );
+    const auto sequence = request.get_member( "sequence" ).get_uint64();
+    const bool append = op == "new";
+    const bool reading = op == "read";
+    if( !sequence || ( !append && !reading && op != "edit" && op != "delete" ) ) {
+        return {};
+    }
+    std::ostringstream buffer;
+    JsonOut out( buffer );
+    out.start_object();
+    out.member( "revision", revision );
+    out.member( "sequence", sequence );
+    const auto fail = [&]( const std::string &message ) {
+        out.member( "error", message );
+        out.end_object();
+        return "diary:" + buffer.str();
+    };
+
+    diary book;
+    std::uint64_t version = 0;
+    if( const auto *saved = viewer.maybe_get_value( "fp3d_guest_diary" ) ) {
+        const auto data = json_loader::from_string( saved->str() );
+        const auto object = data.get_object();
+        object.allow_omitted_members();
+        version = object.get_member( "version" ).get_uint64();
+        const auto contents = object.get_member( "book" );
+        book.deserialize( contents );
+        const auto fields = contents.get_object();
+        fields.allow_omitted_members();
+        if( book.page_count() != fields.get_array( "pages" ).size() ) {
+            return fail( fp3d_ui::text( "Diary could not be loaded.", "无法读取日记，原记录已保留。" ) );
+        }
+    }
+    if( ( !reading && request.get_member( "version" ).get_uint64() != version ) ||
+        index < -1 || ( index == -1 && !reading && !append ) || ( append && index != -1 ) ||
+        index >= static_cast<int>( book.page_count() ) ) {
+        return fail( fp3d_ui::text( "Diary changed. Reload before editing.", "日记已变化，请重新读取后编辑。" ) );
+    }
+    if( append ) {
+        book.new_page( viewer );
+    }
+    book.set_opened_page( index );
+    if( !reading ) {
+        if( op == "delete" ) {
+            book.delete_page();
+        } else {
+            const std::string text = request.get_string( "text" );
+            if( text.size() > 8192 || text.find( '\0' ) != std::string::npos ) {
+                return fail( fp3d_ui::text( "Entry exceeds the limit.", "日记内容超出限制。" ) );
+            }
+            book.set_page_text( text );
+        }
+        std::ostringstream storage;
+        JsonOut save( storage );
+        save.start_object();
+        save.member( "version", ++version );
+        save.member( "book" );
+        save.start_object();
+        book.serialize( save );
+        save.end_object();
+        save.end_object();
+        if( storage.tellp() > 1024 * 1024 ) {
+            return fail( fp3d_ui::text( "Diary full. Shorten or delete an entry.", "日记已满，请缩短内容或删除旧记录。" ) );
+        }
+        viewer.set_value( "fp3d_guest_diary", storage.str() );
+    }
+    out.member( "version", version );
+    out.member( "index", book.get_opened_page_num() );
+    out.member( "count", static_cast<int>( book.page_count() ) );
+    out.member( "heading", book.get_head_text() );
+    out.member( "text", book.get_page_text() );
+    out.member( "changes", book.get_change_list() );
+    out.end_object();
+    return "diary:" + buffer.str();
+}
+
+void inventory_snapshot::request_diary( const std::string &op, int index, const std::string &text )
+{
+    if( !pending.empty() || ( !diary_entry && op != "read" ) ) {
+        return;
+    }
+    std::ostringstream buffer;
+    JsonOut out( buffer );
+    out.start_object();
+    out.member( "revision", revision );
+    out.member( "sequence", ++diary_request );
+    out.member( "op", op );
+    out.member( "index", index );
+    out.member( "version", diary_entry ? diary_entry->version : 0 );
+    out.member( "text", text );
+    out.end_object();
+    if( text.size() > 8192 || buffer.tellp() > 12282 ) {
+        diary_error = fp3d_ui::text( "Entry too long. Shorten it and retry.", "内容过长，请缩短后重试。" );
+        return;
+    }
+    diary_error.clear();
+    pending = "diary:" + buffer.str();
+}
+
+bool inventory_snapshot::read_diary( const std::string &payload )
+{
+    if( payload.compare( 0, 6, "diary:" ) != 0 || payload.size() > 1024 * 1024 ) {
+        return false;
+    }
+    try {
+        const auto obj = json_loader::from_string( payload.substr( 6 ) ).get_object();
+        obj.allow_omitted_members();
+        if( !diary_request || diary_received == diary_request ||
+            obj.get_member( "revision" ).get_uint64() != revision ||
+            obj.get_member( "sequence" ).get_uint64() != diary_request ) {
+            return false;
+        }
+        diary_error = obj.get_string( "error", "" );
+        if( diary_error.empty() ) {
+            diary_view entry;
+            entry.index = obj.get_int( "index" );
+            entry.count = obj.get_int( "count" );
+            entry.version = obj.get_member( "version" ).get_uint64();
+            entry.heading = obj.get_string( "heading" );
+            entry.text = obj.get_string( "text" );
+            if( entry.count < 0 || entry.index < -1 || entry.index >= entry.count ||
+                ( entry.index == -1 ) != ( entry.count == 0 ) || entry.text.size() > 8192 ||
+                !obj.read( "changes", entry.changes ) ) {
+                return false;
+            }
+            diary_entry = std::move( entry );
+        }
+        diary_received = diary_request;
+        return true;
+    } catch( const std::exception & ) {
+        return false;
+    }
+}
+
+static void write_missions( JsonOut &out, const fp3d_journal::model &journal )
+{
+    out.member( "missions" );
+    out.start_array();
+    for( const auto &entry : journal.missions ) {
+        out.start_array();
+        out.write( entry.id );
+        out.write( entry.state );
+        out.write( entry.tracked );
+        out.write( entry.name );
+        out.write( entry.description );
+        out.write( entry.destination );
+        out.write( entry.deadline );
+        out.end_array();
+    }
+    out.end_array();
+}
+
+static bool read_missions( const JsonObject &obj, fp3d_journal::model &journal )
+{
+    for( const JsonArray row : obj.get_array( "missions" ) ) {
+        if( row.size() != 7 || journal.missions.size() >= 4096 || row.get_int( 1 ) < 0 ||
+            row.get_int( 1 ) > 2 ) {
+            return false;
+        }
+        journal.missions.push_back( { row.get_int( 0 ), row.get_int( 1 ), row[2].get_bool(),
+                                      row.get_string( 3 ), row.get_string( 4 ),
+                                      row.get_string( 5 ), row.get_string( 6 ) } );
+    }
+    return true;
+}
+
+bool inventory_snapshot::read_journal( const std::string &payload )
+{
+    try {
+        const auto obj = json_loader::from_string( payload.substr( 8 ) ).get_object();
+        // An obsolete packet is discarded before parsing its possibly large lists.
+        obj.allow_omitted_members();
+        const auto update = obj.get_member( "journal_revision" ).get_uint64();
+        fp3d_journal::model fresh;
+        decltype( kills ) counts;
+        if( obj.get_member( "revision" ).get_uint64() != revision || update <= journal_revision ||
+            !read_missions( obj, fresh ) || !obj.read( "guest_kills", counts ) ) {
+            return false;
+        }
+        journal.missions = std::move( fresh.missions );
+        kills = std::move( counts );
+        journal_revision = update;
+        return true;
+    } catch( const std::exception & ) {
+        return false;
+    }
 }
 
 std::string inventory_session::handle( avatar &viewer, map &here, const std::string &payload,
         const std::set<tripoint_abs_omt> &surveyed, std::chrono::milliseconds action_time )
 {
     const scoped_crafter crafter( viewer );
+    const scoped_item_viewer names( viewer );
     const auto now = std::chrono::steady_clock::now();
     if( payload.compare( 0, 5, "talk:" ) == 0 ) {
         if( payload.size() > 1024 || now < next_request ) {
@@ -5053,8 +7619,11 @@ std::string inventory_session::handle( avatar &viewer, map &here, const std::str
             tripoint_abs_omt center;
             const int radius = request.get_int( "radius" );
             const int offset = request.get_int( "offset" );
-            if( request.get_member( "revision" ).get_uint64() != revision ||
-                !request.read( "center", center ) || !atlas_bounds( center, radius ) ||
+            // An inventory refresh can supersede a map request in flight. Consume all
+            // four fields before rejecting it so the JSON reader sees no unread data.
+            const auto requested_revision = request.get_member( "revision" ).get_uint64();
+            if( !request.read( "center", center ) || requested_revision != revision ||
+                !atlas_bounds( center, radius ) ||
                 offset < 0 || offset >= atlas_count( radius ) ) {
                 return {};
             }
@@ -5066,12 +7635,56 @@ std::string inventory_session::handle( avatar &viewer, map &here, const std::str
             out.member( "center", center );
             out.member( "radius", radius );
             out.member( "offset", offset );
-            write_atlas( out, viewer, surveyed, center, radius, offset );
+            write_atlas( out, *this, viewer, surveyed, center, radius, offset );
             out.end_object();
             return buffer.str();
         } catch( const std::exception & ) {
             return {};
         }
+    }
+    if( payload.compare( 0, 6, "zones:" ) == 0 ) {
+        if( !revision || now < next_zones || payload.size() > 47 || viewer.is_dead_state() ||
+            panel_actor != viewer.getID().get_value() ) {
+            return {};
+        }
+        const auto prefix = "zones:" + std::to_string( revision ) + ":";
+        if( payload.compare( 0, prefix.size(), prefix ) != 0 ) {
+            return {};
+        }
+        next_zones = now + std::chrono::milliseconds( 400 );
+        capture_zones( viewer );
+        if( payload == prefix + std::to_string( zone_revision ) ) {
+            return {};
+        }
+        std::ostringstream buffer;
+        JsonOut out( buffer );
+        out.start_object();
+        out.member( "revision", revision );
+        write_zones( out );
+        out.end_object();
+        return "zones:" + buffer.str();
+    }
+    if( payload.compare( 0, 8, "journal:" ) == 0 ) {
+        if( !revision || now < next_journal || payload.size() > 28 || viewer.is_dead_state() ||
+            panel_actor != viewer.getID().get_value() ) {
+            return {};
+        }
+        next_journal = now + std::chrono::milliseconds( 400 );
+        std::ostringstream buffer;
+        JsonOut out( buffer );
+        out.start_object();
+        out.member( "revision", revision );
+        write_missions( out, fp3d_journal::capture( viewer, here, false ) );
+        out.member( "guest_kills", kill_tracker( viewer ).kills );
+        if( last_journal != buffer.str() ) {
+            last_journal = buffer.str();
+            ++journal_revision;
+        } else if( payload == "journal:" + std::to_string( journal_revision ) ) {
+            return {};
+        }
+        out.member( "journal_revision", journal_revision );
+        out.end_object();
+        return "journal:" + buffer.str();
     }
     if( payload.compare( 0, 7, "health:" ) == 0 ) {
         if( !revision || now < next_health || payload.size() > 27 || viewer.is_dead_state() ) {
@@ -5079,12 +7692,19 @@ std::string inventory_session::handle( avatar &viewer, map &here, const std::str
         }
         next_health = now + std::chrono::milliseconds( 225 );
         character_profile profile;
-        profile.capture( viewer, true );
+        profile.capture( viewer );
+        // Localized names and descriptions already belong to the opening revision.
+        for( auto &skill : profile.skills ) {
+            skill.description.clear();
+        }
         std::ostringstream buffer;
         JsonOut out( buffer );
         out.start_object();
         out.member( "revision", revision );
         profile.write( out );
+        write_abilities( out, viewer, profile, nullptr );
+        out.member( "morale_level", viewer.get_morale_level() );
+        out.member( "morale_rows", viewer.morale->contributions() );
         if( last_health != buffer.str() ) {
             last_health = buffer.str();
             ++health_revision;
@@ -5094,6 +7714,45 @@ std::string inventory_session::handle( avatar &viewer, map &here, const std::str
         out.member( "health_revision", health_revision );
         out.end_object();
         return "health:" + buffer.str();
+    }
+    if( payload.compare( 0, 8, "kitchen:" ) == 0 ) {
+        if( !revision || panel_actor != viewer.getID().get_value() || viewer.is_dead_state() ||
+            payload.size() > 256 || now < next_heaters ) {
+            return {};
+        }
+        try {
+            const auto obj = json_loader::from_string( payload.substr( 8 ) ).get_object();
+            obj.allow_omitted_members();
+            const int page = obj.get_int( "page" );
+            if( obj.get_member( "revision" ).get_uint64() != revision || page < 0 ) {
+                return {};
+            }
+            const bool current = obj.get_member( "items" ).get_uint64() == item_revision;
+            // Only walk adjacent pages. A lost response may be requested again.
+            if( current && page > 1 && std::abs( page - last_heater_page ) > 1 ) {
+                return {};
+            }
+            next_heaters = now + std::chrono::milliseconds( 80 );
+            std::ostringstream buffer;
+            JsonOut out( buffer );
+            out.start_object();
+            out.member( "revision", revision );
+            out.member( "items", item_revision );
+            out.member( "sequence", obj.get_member( "sequence" ).get_uint64() );
+            out.member( "page", page );
+            if( current ) {
+                bool more = false;
+                const auto offers = kitchen( viewer, here, items, page, more );
+                write_heaters( out, offers, more );
+                if( !offers.empty() ) {
+                    last_heater_page = page;
+                }
+            }
+            out.end_object();
+            return "kitchen:" + buffer.str();
+        } catch( const JsonError & ) {
+            return {};
+        }
     }
     if( payload.compare( 0, 6, "items:" ) == 0 ) {
         if( !revision || now < next_items || payload.size() > 26 || viewer.is_dead_state() ) {
@@ -5115,6 +7774,7 @@ std::string inventory_session::handle( avatar &viewer, map &here, const std::str
         tank_offers current_tanks;
         std::optional<keg_offer> current_keg;
         toolmod_offers current_toolmods;
+        gunmod_offers current_gunmods;
         study_offers current_lessons;
         robot_offers current_robots;
         realtime::phone_batch current_recovery;
@@ -5122,16 +7782,17 @@ std::string inventory_session::handle( avatar &viewer, map &here, const std::str
         cell_offers current_cells;
         game_offers current_invitations;
         decltype( placement_sites ) current_sites;
-        write_rows( out, buffer, viewer, here, view, current, item_parts, current_styles, current_fixes,
+        inventory_session::container_offers current_containers;
+        write_rows( out, buffer, viewer, here, *this, current_containers, view, current, item_parts, current_styles, current_fixes,
                     current_documents, current_outfits, current_pours, current_tanks, current_toolmods,
-                    current_lessons, current_robots,
+                    current_gunmods, current_lessons, current_robots,
                     current_recovery, current_operations, current_cells, current_invitations, focus, current_keg, current_sites );
         const auto rows = buffer.str().substr( start );
         if( rows != last_items || current_styles != styles || current_fixes != fixes ||
             current_operations != operations || current_cells != cells || current_invitations != invitations ||
             current_documents != documents || current_outfits != outfits || current_pours != pours ||
             !( current_keg == keg ) || current_tanks != tanks || current_toolmods != toolmods ||
-            current_lessons != lessons || current_robots != robots ||
+            current_gunmods != gunmods || current_lessons != lessons || current_robots != robots ||
             current_recovery.phones != recovery.phones || current_recovery.laptops != recovery.laptops ||
             current_recovery.program != recovery.program ||
             menu_origin != viewer.pos_abs() ) {
@@ -5142,10 +7803,12 @@ std::string inventory_session::handle( avatar &viewer, map &here, const std::str
             tanks = std::move( current_tanks );
             keg = std::move( current_keg );
             toolmods = std::move( current_toolmods );
+            gunmods = std::move( current_gunmods );
             lessons = std::move( current_lessons );
             robots = std::move( current_robots );
             recovery = std::move( current_recovery );
             operations = std::move( current_operations );
+            containers = std::move( current_containers );
             cells = std::move( current_cells );
             invitations = std::move( current_invitations );
             documents = std::move( current_documents );
@@ -5153,6 +7816,7 @@ std::string inventory_session::handle( avatar &viewer, map &here, const std::str
             styles = std::move( current_styles );
             placement_sites = std::move( current_sites );
             ++item_revision;
+            last_heater_page = 0;
             last_items = rows;
             items = std::move( current );
         } else if( payload == "items:" + std::to_string( item_revision ) ) {
@@ -5180,6 +7844,26 @@ std::string inventory_session::handle( avatar &viewer, map &here, const std::str
         }
         last_people = buffer.str();
         return "people:" + last_people;
+    }
+    const bool diary_action = payload.compare( 0, 6, "diary:" ) == 0;
+    if( diary_action || payload.compare( 0, 5, "tree:" ) == 0 ) {
+        if( !revision || panel_actor != viewer.getID().get_value() || viewer.is_dead_state() ||
+            payload.size() > ( diary_action ? 12288u : 256u ) ) {
+            return {};
+        }
+        try {
+            if( diary_action ) {
+                if( now < next_diary ) {
+                    return {};
+                }
+                next_diary = now + std::chrono::milliseconds( 80 );
+                return diary_reply( viewer, json_loader::from_string( payload.substr( 6 ) ).get_object(), revision );
+            }
+            save_tree( *this, viewer, here, json_loader::from_string( payload.substr( 5 ) ).get_object() );
+        } catch( const std::exception & ) {
+            return {};
+        }
+        return {};
     }
     if( now < next_request || payload.size() > 12288 || viewer.is_dead_state() ) {
         return {};
@@ -5209,8 +7893,10 @@ std::string inventory_session::handle( avatar &viewer, map &here, const std::str
         return result.str();
     }
     const bool idle_before = !viewer.activity;
+    std::optional<zone_editor> preview_zone;
     std::string feedback;
     std::string description;
+    std::uint64_t use_item = 0;
     std::optional<fp3d_inventory::pickup_source_key> placement_focus;
     std::shared_ptr<implant_target_offer> new_implant_targets;
     int selected_person = -1;
@@ -5262,6 +7948,15 @@ std::string inventory_session::handle( avatar &viewer, map &here, const std::str
         }
     }
     if( payload == "open" || !pickup_reply.empty() ) {
+        item_offsets.clear();
+        robot_page = 0;
+        pickup_page = 0;
+        action_source = item_location();
+        study_page = 0;
+        pour_page = 0;
+        document_reader = item_location();
+        document_page = 0;
+        workbench.clear();
         focus.reset();
     } else {
         try {
@@ -5306,7 +8001,20 @@ std::string inventory_session::handle( avatar &viewer, map &here, const std::str
                     feedback = fp3d_ui::text( "Refresh Crafting.", "请刷新制作页。" );
                 } else if( verb == "recipe" ) {
                     craft_offer.reset();
-                    return recipe_preview( viewer, recipe_id( obj.get_string( "id" ) ), batch, revision );
+                    const recipe_id key( obj.get_string( "id" ) );
+                    if( obj.has_member( "favorite" ) ) {
+                        if( key.is_valid() && !key->obsolete && !key->is_nested() &&
+                            viewer.get_group_available_recipes().contains( &*key ) ) {
+                            const std::string flag = "fp3d_favorite_" + key.str();
+                            if( obj.get_bool( "favorite" ) ) {
+                                viewer.set_value( flag, "1" );
+                            } else {
+                                viewer.remove_value( flag );
+                            }
+                        }
+                        return recipe_preview( viewer, recipe_id( "" ), 1, revision );
+                    }
+                    return recipe_preview( viewer, key, batch, revision );
                 } else if( get_creature_tracker().continuous_projection() ) {
                     const auto response = step_craft( viewer, here, obj, verb == "craft_choice", feedback );
                     if( !response.empty() ) {
@@ -5373,7 +8081,7 @@ std::string inventory_session::handle( avatar &viewer, map &here, const std::str
                                     }
                                 }
                             } else if( installed && ( *installed )->id.str() == id_text &&
-                                ( fuel ? value != 0 : direct_power( **installed ) &&
+                                ( fuel ? value != 0 : direct_power( viewer, **installed ) &&
                                   !bionic_needs_free_hand( viewer, **installed ) && value == !( *installed )->powered ) ) {
                                 ok = execute( viewer, bionic_request{ uid, fuel ? bionic_control::fuel :
                                               bionic_control::power, value }, close );
@@ -5393,14 +8101,22 @@ std::string inventory_session::handle( avatar &viewer, map &here, const std::str
                     viewer.in_sleep_state() || !fp3d_abilities::execute( viewer, request, close ) ) {
                     feedback = fp3d_ui::text( "Ability unavailable.", "当前无法使用该能力。" );
                 }
+            } else if( verb == "note_rule" ) {
+                if( !change_note_rule( *this, viewer, obj ) ) {
+                    feedback = fp3d_ui::text( "Note rule unavailable.", "无法修改此标记规则。" );
+                }
             } else if( verb == "note" ) {
                 const tripoint_abs_omt tile( obj.get_int( "x" ), obj.get_int( "y" ), obj.get_int( "z" ) );
                 const auto text = obj.get_string( "text" );
                 if( obj.get_member( "revision" ).get_uint64() != revision ||
-                    !surveyed.count( tile ) || text.size() > 512 || text.find( '\0' ) != std::string::npos ) {
+                    !atlas_bounds( tile, 4 ) || map_vision( shared_map, surveyed, tile ) == om_vision_level::unseen ||
+                    text.size() > 512 || text.find( '\0' ) != std::string::npos ) {
                     feedback = fp3d_ui::text( "Marker not saved.", "标记未保存。" );
                 } else if( text.empty() ) {
                     viewer.remove_value( marker_key( tile ) );
+                    if( discoveries.count( tile ) ) {
+                        viewer.set_value( "fp3d_hide_" + extra_key( tile ), "1" );
+                    }
                     markers.erase( tile );
                 } else {
                     viewer.set_value( marker_key( tile ), text );
@@ -5413,6 +8129,14 @@ std::string inventory_session::handle( avatar &viewer, map &here, const std::str
                     std::abs( static_cast<long long>( tile.y() ) - pos.y() ) > 1 ) {
                     return {};
                 }
+                const bool use_bench = obj.get_bool( "workbench", false );
+                const auto key = use_bench && here.inbounds( tile ) ?
+                                 realtime::workbench_key( viewer, here, here.get_bub( tile ) ) : std::string();
+                if( use_bench && key.empty() ) {
+                    return {};
+                }
+                item_offsets.clear();
+                workbench = key;
                 focus = tile;
             } else if( verb == "companion" ) {
                 const auto entity = obj.get_member( "entity" ).get_uint64();
@@ -5425,6 +8149,8 @@ std::string inventory_session::handle( avatar &viewer, map &here, const std::str
                     return {};
                 }
                 selected_person = visible.front()->getID().get_value();
+                item_offsets.clear();
+                workbench.clear();
                 focus.reset();
             } else if( verb == "lesson" ) {
                 if( !start_lesson( viewer, here, obj, *this ) ) {
@@ -5466,6 +8192,17 @@ std::string inventory_session::handle( avatar &viewer, map &here, const std::str
                     feedback = fp3d_ui::text( "Order unavailable. Check the updated companion list.",
                                               "指令已不可用，请查看更新后的队友列表。" );
                 }
+            } else if( verb == "rename_camp" ) {
+                if( !rename_known_camp( *this, viewer, obj ) ) {
+                    feedback = fp3d_ui::text( "Camp or name unavailable. Check the updated list.",
+                                              "营地或名称不可用，请查看更新后的营地列表。" );
+                }
+            } else if( verb == "toggle_zone" || verb == "zone_edit" ||
+                       verb == "zone_save" || verb == "zone_remove" ) {
+                if( !edit_shared_zone( *this, viewer, here, obj, verb, preview_zone ) ) {
+                    feedback = fp3d_ui::text( "Zone unavailable. Check the nearby area and its settings again.",
+                                              "区域已变化或选项不可用，请重新检查附近可见范围与区域设置。" );
+                }
             } else if( obj.get_string( "verb" ) == "track" ) {
                 const int id = obj.get_int( "mission" );
                 const auto &active = viewer.get_active_missions();
@@ -5475,7 +8212,7 @@ std::string inventory_session::handle( avatar &viewer, map &here, const std::str
                     } ) || !fp3d_journal::track( viewer, id ) ) {
                     feedback = fp3d_ui::text( "Mission no longer available.", "任务已不可用。" );
                 }
-            } else if( !apply( viewer, here, obj, *this, feedback, description, placement_focus ) &&
+            } else if( !apply( viewer, here, obj, *this, feedback, description, use_item, placement_focus ) &&
                        feedback.empty() ) {
                 feedback = fp3d_ui::text( "Item unavailable.", "物品当前不可用。" );
             }
@@ -5495,23 +8232,44 @@ std::string inventory_session::handle( avatar &viewer, map &here, const std::str
     character_profile profile;
     profile.capture( viewer );
     profile.write( out );
-    out.member( "portrait", tilecontext ? tilecontext->peer_layers( viewer ) :
-                std::vector<std::string>{ viewer.male ? "player_male" : "player_female" } );
-    out.member( "functioning" );
-    out.start_array();
-    for( const auto &id : viewer.get_functioning_mutations( false, true ) ) {
-        if( profile.mutations.count( id ) ) {
-            out.start_array();
-            out.write( id.str() );
-            const bool direct = direct_mutation( viewer, id );
-            out.write( direct && fp3d_abilities::mutation_ready( viewer, id ) );
-            out.write( direct );
-            out.end_array();
+    out.member( "guest_kills", kill_tracker( viewer ).kills );
+    panel_actor = viewer.getID().get_value();
+    out.member( "tree", saved_tree( viewer ) );
+    editing_zone = std::move( preview_zone );
+    if( editing_zone ) {
+        out.member( "zone_editor" );
+        out.start_object();
+        out.member( "index", editing_zone->index );
+        out.member( "name", editing_zone->name );
+        out.member( "type", editing_zone->type );
+        out.member( "mask", editing_zone->mask );
+        out.member( "bounds", editing_zone->bounds );
+        out.member( "personal", editing_zone->personal );
+        out.member( "seeds", editing_zone->seeds );
+        out.member( "vehicle_bound", editing_zone->vehicle_bound );
+        editing_zone->options.write( out );
+        out.end_object();
+    }
+    capture_zones( viewer );
+    zone_revision = 0;
+    write_zones( out );
+    std::map<std::string, int> rules;
+    std::map<std::string, std::string> symbols;
+    for( const auto &entry : discoveries ) {
+        const auto &id = entry.second;
+        if( !rules.count( id.str() ) ) {
+            rules.emplace( id.str(), rule_color( viewer, id ) );
+            symbols.emplace( id.str(), rule_symbol( viewer, id ) );
         }
     }
-    out.end_array();
-    out.member( "power", units::display( viewer.get_power_level() ) );
-    out.member( "max_power", units::display( viewer.get_max_power_level() ) );
+    out.member( "auto_notes", viewer.maybe_get_value( "fp3d_auto_extras" ) != nullptr );
+    out.member( "stair_notes", viewer.maybe_get_value( "fp3d_auto_stairs" ) != nullptr );
+    out.member( "note_symbols", symbols );
+    out.member( "note_rules", rules );
+    out.member( "morale_level", viewer.get_morale_level() );
+    out.member( "morale_rows", viewer.morale->contributions() );
+    out.member( "portrait", tilecontext ? tilecontext->peer_layers( viewer ) :
+                std::vector<std::string>{ viewer.male ? "player_male" : "player_female" } );
     bionic_weapons.clear();
     bionic_targets = std::move( new_implant_targets );
     if( bionic_targets ) {
@@ -5526,80 +8284,40 @@ std::string inventory_session::handle( avatar &viewer, map &here, const std::str
         out.end_array();
         out.end_object();
     }
-    out.member( "implants" );
-    out.start_array();
-    for( int i = 0; i < viewer.num_bionics(); ++i ) {
-        const auto row = inventory_snapshot::implant::capture( viewer, i );
-        out.start_array();
-        out.write( row.id.str() );
-        out.write( row.uid );
-        out.write( row.powered );
-        out.write( row.enough );
-        out.write( row.fuel );
-        out.write( row.direct );
-        out.write( row.socket );
-        out.write( row.has_weapon );
-        out.write( row.needs_free_hand );
-        out.start_array();
-        if( row.socket && !row.powered && !row.has_weapon ) {
-            const bionic &bio = viewer.bionic_at_index( i );
-            auto &offers = bionic_weapons[row.uid];
-            for( const auto &loc : viewer.all_items_loc() ) {
-                if( can_slot_weapon( viewer, bio, loc ) && offers.size() < 128 ) {
-                    const std::string label = loc->tname();
-                    if( label.size() <= 512 ) {
-                        offers.push_back( loc );
-                        out.write( label );
-                    }
-                }
-            }
-        }
-        out.end_array();
-        out.write( realtime::targeted_implant( viewer.bionic_at_index( i ) ) );
-        out.end_array();
-    }
-    out.end_array();
-    out.member( "style", viewer.martial_arts_data->selected_style().str() );
-    out.member( "hands", viewer.martial_arts_data->keep_hands_free );
-    out.member( "styles", fp3d_abilities::available_styles( viewer ) );
+    write_abilities( out, viewer, profile, &bionic_weapons );
     const auto player = viewer.pos_abs_omt();
     out.member( "player", player );
-    const auto destination = viewer.get_active_mission_target();
+    const auto destination = viewer.omt_path.empty() ? viewer.get_active_mission_target() :
+                             viewer.omt_path.front();
     if( !destination.is_invalid() ) {
         out.member( "objective", destination );
     }
     // Keep a small initial window; panning requests only the visible region.
-    write_atlas( out, viewer, surveyed, player, 4, 0 );
+    write_atlas( out, *this, viewer, surveyed, player, 4, 0 );
     const auto journal = fp3d_journal::capture( viewer, here );
     write_people( out, viewer, journal.people, *this );
     last_people.clear();
     if( selected_person > 0 ) {
         out.member( "selected_person", selected_person );
     }
-    out.member( "missions" );
-    out.start_array();
-    for( const auto &entry : journal.missions ) {
-        out.start_array();
-        out.write( entry.id );
-        out.write( entry.state );
-        out.write( entry.tracked );
-        out.write( entry.name );
-        out.write( entry.description );
-        out.write( entry.destination );
-        out.write( entry.deadline );
-        out.end_array();
-    }
-    out.end_array();
+    write_missions( out, journal );
+    journal_revision = 0;
+    last_journal.clear();
     out.member( "slots", fp3d_inventory::slot_names( viewer ) );
     out.member( "weight", units::to_gram( viewer.weight_carried() ) / 1000.0 );
     out.member( "capacity", units::to_gram( viewer.weight_capacity() ) / 1000.0 );
-    out.member( "stamina", fp3d_hud::stamina_text( viewer ) );
     out.member( "feedback", feedback );
     if( idle_before && viewer.activity &&
         ( peer_activity_visible( viewer.activity.id().str() ) || valid_peer_link( viewer ) ) ) {
         out.member( "activity_started", true );
     }
     out.member( "description", description );
+    if( description.empty() ) {
+        inspection.reset();
+    } else if( inspection ) {
+        out.member( "description_page", inspection->page );
+        out.member( "description_pages", inspection->starts.size() );
+    }
     if( placement_focus && fp3d_inventory::pickup_source_group( view, *placement_focus ) ) {
         out.member( "placement_focus", *placement_focus );
     }
@@ -5607,20 +8325,107 @@ std::string inventory_session::handle( avatar &viewer, map &here, const std::str
     health_revision = 0;
     last_health.clear();
     item_revision = 0;
+    last_heater_page = 0;
     item_parts = profile.parts;
     const auto start = buffer.tellp();
     menu_origin = viewer.pos_abs();
     worn_layers = viewer.top_items_loc();
     placement_sites.clear();
-    write_rows( out, buffer, viewer, here, view, items, item_parts, styles, fixes, documents,
-                outfits, pours, tanks, toolmods, lessons, robots, recovery, operations, cells, invitations, focus, keg, placement_sites );
+    write_rows( out, buffer, viewer, here, *this, containers, view, items, item_parts, styles, fixes, documents,
+                outfits, pours, tanks, toolmods, gunmods, lessons, robots, recovery, operations, cells,
+                invitations, focus, keg, placement_sites );
     last_items = buffer.str().substr( start );
+    if( open_controller ) {
+        const auto controller = std::find( items.begin(), items.end(), open_controller );
+        if( controller != items.end() && available_controller( viewer, *controller ) ) {
+            out.member( "open_controller", static_cast<int>( controller - items.begin() ) );
+        }
+        open_controller = item_location();
+    }
+    if( std::exchange( reopen_actions, false ) && action_source &&
+        std::find( items.begin(), items.end(), action_source ) != items.end() ) {
+        out.member( "reopen_actions", action_source->realtime_item_id );
+    }
+    if( std::exchange( open_documents, false ) ) {
+        const auto reader = std::find( items.begin(), items.end(), document_reader );
+        if( reader != items.end() ) {
+            out.member( "open_documents", static_cast<int>( reader - items.begin() ) );
+        }
+    }
+    // Only evaluate the native action list when this viewer asks for it.
+    offered_relic = item_location();
+    if( use_item ) {
+        const auto found = std::find_if( items.begin(), items.end(), [&]( const auto &loc ) {
+            return loc && loc->realtime_item_id == use_item;
+        } );
+        if( found != items.end() ) {
+            const auto &loc = *found;
+            out.member( "use_item", use_item );
+            out.member( "use_choices" );
+            out.start_array();
+            const auto options = fp3d_inventory::use_options( loc, viewer, here, true );
+            for( const auto &option : options ) {
+                std::string command;
+                std::string hint = remove_color_tags( option.description );
+                if( option.relic && option.enabled ) {
+                    hint = relic_problem( viewer, here, loc );
+                    if( hint.empty() ) {
+                        command = "activate_relic";
+                        offered_relic = loc;
+                    }
+                } else if( option.enabled ) {
+                    if( option.method == "transform" && light_switch( viewer, here, loc ) ) {
+                        command = "switch_light";
+                    } else if( option.method == "transform" && mechanical_switch( viewer, here, loc ) ) {
+                        command = "mechanical_switch";
+                    } else if( option.method == "HAND_CRANK" && crank_charger( viewer, loc ) ) {
+                        command = "hand_crank";
+                    } else if( option.method == "MEDITATE" && meditation_item( viewer, loc ) ) {
+                        command = "meditate";
+                    } else if( option.method == "ROBOTCONTROL" && available_controller( viewer, loc ) ) {
+                        command = "robot_page";
+                    } else if( ( option.method == "E_FILE_DEVICE" || option.method == "EBOOKSAVE" ||
+                                 option.method == "BINDER_ADD_RECIPE" ) && carried_document( viewer, loc ) ) {
+                        command = "document_page";
+                    } else if( option.method == "CHANGE_OUTFIT" && outfits.count( found - items.begin() ) ) {
+                        command = "outfit";
+                    } else if( option.method.empty() ) {
+                        using detail = inventory_snapshot::detail;
+                        const int actions = item_actions( viewer, *loc, &items );
+                        if( actions & ( detail::skim | detail::read ) ) {
+                            command = "read";
+                        } else if( actions & ( detail::food | detail::drink | detail::dose ) ) {
+                            command = "consume";
+                        }
+                    }
+                }
+                const bool blocked_light = !option.enabled && option.method == "transform" &&
+                                           light_switch_target( viewer, loc );
+                if( command.empty() && !( !hint.empty() && ( option.relic || blocked_light ) ) ) {
+                    // Keep specific reasons for supported actions. Never advertise
+                    // classic-only actions without a realtime authority route.
+                    continue;
+                }
+                out.start_array();
+                out.write( command );
+                out.write( remove_color_tags( option.name ) );
+                out.write( hint );
+                out.end_array();
+            }
+            out.end_array();
+        }
+    }
     out.end_object();
     return pickup_reply + buffer.str();
 }
 
 bool inventory_snapshot::read_rows( const JsonObject &obj, const character_profile &body )
 {
+    item_page = obj.get_int( "item_page", 0 );
+    more_items = obj.get_bool( "more_items", false );
+    if( item_page < 0 || item_page > 1000000 ) {
+        return false;
+    }
     placements.clear();
     if( obj.has_array( "placements" ) ) {
         for( const JsonArray row : obj.get_array( "placements" ) ) {
@@ -5698,6 +8503,72 @@ bool inventory_snapshot::read_rows( const JsonObject &obj, const character_profi
             details.back().coverage[id.str()] = coverage.get_int( 1 );
         }
     }
+    if( obj.has_array( "craft_tanks" ) ) {
+        for( const JsonArray row : obj.get_array( "craft_tanks" ) ) {
+            if( row.size() != 7 || row.get_int( 0 ) < 0 ||
+                static_cast<size_t>( row.get_int( 0 ) ) >= details.size() ||
+                row.get_string( 1 ).size() > 4096 || row.get_string( 2 ).size() > 4096 ||
+                row.get_string( 3 ).size() > 4096 || row.get_string( 4 ).size() > 4096 ||
+                row.get_int( 5 ) < 0 || row.get_int( 6 ) < 0 ) {
+                return false;
+            }
+            details[row.get_int( 0 )].craft_tanks.push_back( { row.get_string( 1 ), row.get_string( 2 ),
+                    row.get_string( 3 ), row.get_string( 4 ), row.get_int( 5 ), row.get_int( 6 ), 0 } );
+        }
+    }
+    if( obj.has_array( "item_choices" ) ) {
+        const auto choices = obj.get_array( "item_choices" );
+        if( choices.size() != details.size() ) {
+            return false;
+        }
+        size_t index = 0;
+        size_t reload_count = 0;
+        for( const JsonArray row : choices ) {
+            if( row.size() != 3 && row.size() != 7 ) {
+                return false;
+            }
+            auto &entry = details[index++];
+            entry.permissions = row.get_int( 0 );
+            const auto label = row.get_array( 1 );
+            if( label.size() != 2 || label.get_string( 0 ).size() > 4096 ) {
+                return false;
+            }
+            entry.label = label.get_string( 0 );
+            entry.condition = label.get_string( 1 );
+            if( entry.permissions < 0 || entry.permissions > 7 || entry.condition.size() > 256 ) {
+                return false;
+            }
+            for( const int id : row.get_array( 2 ) ) {
+                if( ++reload_count > 2048 || id < 0 || static_cast<size_t>( id ) >= details.size() ) {
+                    return false;
+                }
+                entry.reload_targets.push_back( id );
+            }
+            if( row.size() == 3 ) {
+                continue;
+            }
+            entry.seal_pockets = row.get_int( 3 );
+            entry.needs_upright = row[4].get_bool();
+            if( entry.seal_pockets < 0 || entry.seal_pockets > 8192 ) {
+                return false;
+            }
+            for( const int number : row.get_array( 5 ) ) {
+                if( number <= 0 || number > entry.seal_pockets ||
+                    ( !entry.seals.empty() && entry.seals.back() >= number ) ) {
+                    return false;
+                }
+                entry.seals.push_back( number );
+            }
+            for( const JsonArray stack : row.get_array( 6 ) ) {
+                if( stack.size() != 4 || stack.get_int( 0 ) <= 0 || stack.get_int( 1 ) <= 0 ||
+                    stack.get_string( 3 ).size() > 4096 ) {
+                    return false;
+                }
+                entry.solids.push_back( { stack.get_int( 0 ), stack.get_int( 1 ),
+                                         stack[2].get_bool(), stack.get_string( 3 ) } );
+            }
+        }
+    }
     const auto read_options = [&]( const std::string &name, auto field, size_t limit, size_t count ) {
         if( !obj.has_member( name ) ) {
             return true;
@@ -5725,34 +8596,126 @@ bool inventory_snapshot::read_rows( const JsonObject &obj, const character_profi
         }
         return true;
     };
-    if( !read_options( "mending", &detail::fixes, 64, 32 ) ||
+    const auto read_menus = [&]( const std::string &name, detail::menu_labels detail::*field ) {
+        if( !obj.has_member( name ) ) {
+            return true;
+        }
+        const bool grooming = field == &detail::styles;
+        const auto list = obj.get_array( name );
+        if( list.size() > details.size() ) {
+            return false;
+        }
+        for( const JsonArray row : list ) {
+            if( row.size() != ( grooming ? 3u : 2u ) ) {
+                return false;
+            }
+            const int index = row.get_int( 0 );
+            if( index < 0 || static_cast<size_t>( index ) >= details.size() ||
+                view.entries[index].nearby || !( details[index].*field ).empty() ) {
+                return false;
+            }
+            if( grooming ) {
+                details[index].beard = row[1].get_bool();
+            }
+            auto &menu = details[index].*field;
+            const auto value = row[grooming ? 2 : 1];
+            if( value.test_int() ) {
+                const int source = value.get_int();
+                if( source < 0 || source >= index || ( details[source].*field ).empty() ||
+                    ( grooming && details[index].beard != details[source].beard ) ) {
+                    return false;
+                }
+                menu = details[source].*field;
+            } else {
+                const auto labels = value.get_array();
+                if( labels.size() == 0 || ( field == &detail::tent_directions && labels.size() != 8 ) ) {
+                    return false;
+                }
+                auto strings = std::make_shared<std::vector<std::string>>();
+                for( const std::string label : labels ) {
+                    if( label.empty() || label.size() > 1024 ) {
+                        return false;
+                    }
+                    strings->push_back( label );
+                }
+                menu.labels = std::move( strings );
+            }
+        }
+        return true;
+    };
+    if( !read_menus( "tents", &detail::tent_directions ) ||
+        !read_menus( "grooming", &detail::styles ) ||
+        !read_menus( "mending", &detail::fixes ) ||
         !read_options( "documents", &detail::documents, 16, 64 ) ||
         !read_options( "erase_files", &detail::erase_files, 16, 64 ) ||
-        !read_options( "ebooks", &detail::ebooks, 16, 64 ) ||
-        !read_options( "tents", &detail::tent_directions, 64, 8 ) ) {
+        !read_options( "ebooks", &detail::ebooks, 16, 64 ) ) {
         return false;
     }
-    if( obj.has_member( "grooming" ) ) {
-        const auto list = obj.get_array( "grooming" );
+    bench.reset();
+    if( obj.has_object( "bench" ) ) {
+        const auto data = obj.get_object( "bench" );
+        bench.emplace();
+        bench->name = data.get_string( "name" );
+        bench->portable = data.get_bool( "portable" );
+        bench->batch = data.get_int( "batch", 0 );
+        if( data.has_string( "last" ) ) {
+            bench->last = recipe_id( data.get_string( "last" ) );
+            if( !bench->last.is_valid() || bench->batch < 1 || bench->batch > 50 ) {
+                return false;
+            }
+        } else if( bench->batch != 0 ) {
+            return false;
+        }
+        if( bench->name.size() > 4096 || !data.read( "projects", bench->projects ) ||
+            bench->projects.size() > details.size() ) {
+            return false;
+        }
+        for( const size_t i : bench->projects ) {
+            if( i >= details.size() || !details[i].craft ) {
+                return false;
+            }
+        }
+    }
+    if( obj.has_array( "document_pages" ) ) {
+        const auto list = obj.get_array( "document_pages" );
+        if( list.size() > details.size() ) {
+            return false;
+        }
+        for( const JsonArray row : list ) {
+            const int idx = row.size() == 2 ? row.get_int( 0 ) : -1;
+            if( idx < 0 || static_cast<size_t>( idx ) >= details.size() || view.entries[idx].nearby ) {
+                return false;
+            }
+            const auto data = row.get_array( 1 );
+            if( data.size() != 2 || data.get_int( 0 ) < -1 || data.get_int( 0 ) == std::numeric_limits<int>::max() ) {
+                return false;
+            }
+            details[idx].document_page = data.get_int( 0 );
+            details[idx].more_documents = data.get_int( 1 ) != 0;
+        }
+    }
+    if( obj.has_member( "document_groups" ) ) {
+        const auto list = obj.get_array( "document_groups" );
         if( list.size() > 16 ) {
             return false;
         }
         for( const JsonArray row : list ) {
-            if( row.size() != 3 ) {
+            const int idx = row.size() == 2 ? row.get_int( 0 ) : -1;
+            if( idx < 0 || static_cast<size_t>( idx ) >= details.size() ) {
                 return false;
             }
-            const int idx = row.get_int( 0 );
-            const auto labels = row[2].get_array();
-            if( idx < 0 || static_cast<size_t>( idx ) >= details.size() || view.entries[idx].nearby ||
-                !details[idx].styles.empty() || labels.size() == 0 || labels.size() > 128 ) {
+            auto &d = details[idx];
+            const auto groups = row[1].get_array();
+            if( !d.document_groups.empty() || groups.size() != d.documents.size() + d.erase_files.size() +
+                d.ebooks.size() ) {
                 return false;
             }
-            details[idx].beard = row[1].get_bool();
-            for( const std::string label : labels ) {
-                if( label.empty() || label.size() > 1024 ) {
+            for( const JsonValue value : groups ) {
+                const int group = value.get_int();
+                if( group < 0 || static_cast<size_t>( group ) > groups.size() ) {
                     return false;
                 }
-                details[idx].styles.push_back( label );
+                d.document_groups.push_back( group );
             }
         }
     }
@@ -5788,17 +8751,23 @@ bool inventory_snapshot::read_rows( const JsonObject &obj, const character_profi
         }
     }
     pickup_flags = obj.get_int( "pickup_flags", 0 );
+    pickup_page = obj.get_int( "pickup_page", 0 );
+    more_pickup_rules = obj.get_bool( "pickup_more", false );
+    pickup_weight = obj.get_int( "pickup_weight", 0 );
+    pickup_volume = obj.get_int( "pickup_volume", 0 );
     pickup_patterns.clear();
     if( obj.has_member( "pickup_patterns" ) ) {
         for( const std::string rule : obj.get_array( "pickup_patterns" ) ) {
-            if( pickup_patterns.size() >= 32 || rule.size() < 2 || rule.size() > 121 ||
+            if( pickup_patterns.size() >= pickup_page_size || rule.size() < 2 || rule.size() > 121 ||
                 ( rule.front() != '+' && rule.front() != '-' ) ) {
                 return false;
             }
             pickup_patterns.push_back( rule );
         }
     }
-    if( pickup_flags < 0 || pickup_flags > 15 ) {
+    if( pickup_flags < 0 || pickup_flags > 15 || pickup_page < 0 ||
+        ( more_pickup_rules && pickup_patterns.size() != pickup_page_size ) ||
+        pickup_weight < 0 || pickup_weight > 100 || pickup_volume < 0 || pickup_volume > 100 ) {
         return false;
     }
     if( obj.has_member( "pickup_rules" ) ) {
@@ -5810,6 +8779,11 @@ bool inventory_snapshot::read_rows( const JsonObject &obj, const character_profi
         }
     }
     robots.clear();
+    robot_page = obj.get_int( "robot_page", 0 );
+    more_robots = obj.get_bool( "more_robots", false );
+    if( robot_page < 0 || robot_page > std::numeric_limits<int>::max() / 64 ) {
+        return false;
+    }
     robot_groups = {};
     if( obj.has_member( "controllers" ) || obj.has_member( "robots" ) ) {
         robot_groups = { obj.get_int( "passive_group", 0 ), obj.get_int( "active_group", 0 ) };
@@ -6045,7 +9019,7 @@ bool inventory_snapshot::read_rows( const JsonObject &obj, const character_profi
     }
     if( obj.has_member( "operations" ) ) {
         const auto rows = obj.get_array( "operations" );
-        if( rows.size() > 64 ) {
+        if( rows.size() > details.size() ) {
             return false;
         }
         for( const JsonArray row : rows ) {
@@ -6071,6 +9045,16 @@ bool inventory_snapshot::read_rows( const JsonObject &obj, const character_profi
                 entry.implant_losses.push_back( trait );
             }
         }
+    }
+    if( obj.has_member( "study_source" ) ) {
+        const int index = obj.get_int( "study_source" );
+        const int page = obj.get_int( "study_page" );
+        if( index < 0 || static_cast<size_t>( index ) >= details.size() || page < 0 ||
+            page > std::numeric_limits<int>::max() / 64 ) {
+            return false;
+        }
+        details[index].study_page = page;
+        details[index].more_study = obj.get_bool( "more_study" );
     }
     if( obj.has_member( "spells" ) ) {
         const auto rows = obj.get_array( "spells" );
@@ -6114,6 +9098,101 @@ bool inventory_snapshot::read_rows( const JsonObject &obj, const character_profi
             }
             options.emplace_back( dst, permanent );
         }
+    }
+    if( obj.has_member( "gun_stats" ) ) {
+        const auto rows = obj.get_array( "gun_stats" );
+        if( rows.size() > details.size() ) {
+            return false;
+        }
+        for( const JsonArray row : rows ) {
+            if( row.size() != 12 ) {
+                return false;
+            }
+            const int index = row.get_int( 0 );
+            if( index < 0 || static_cast<size_t>( index ) >= details.size() ||
+                details[index].gun_stats.valid ) {
+                return false;
+            }
+            auto &stats = details[index].gun_stats;
+            stats = { true, row.get_int( 1 ), row.get_int( 2 ), row.get_int( 3 ), row.get_int( 4 ),
+                      row.get_int( 5 ), row.get_int( 6 ), row.get_int( 7 ), row.get_int( 8 ),
+                      row.get_int( 9 ), row.get_int( 10 ), row.get_string( 11 ) };
+            if( stats.condition < 0 || stats.condition > 100 || stats.ammo.size() > 256 ||
+                ( !stats.ammo.empty() && !itype_id( stats.ammo ).is_valid() ) ) {
+                return false;
+            }
+        }
+    }
+    if( obj.has_member( "gun_slots" ) ) {
+        const auto rows = obj.get_array( "gun_slots" );
+        if( rows.size() > details.size() ) {
+            return false;
+        }
+        for( const JsonArray row : rows ) {
+            if( row.size() < 3 || row.size() > 257 || row.size() % 2 == 0 ) {
+                return false;
+            }
+            const int index = row.get_int( 0 );
+            if( index < 0 || static_cast<size_t>( index ) >= details.size() ||
+                !details[index].gun_slots.empty() ) {
+                return false;
+            }
+            for( size_t i = 1; i < row.size(); i += 2 ) {
+                const auto mount = row.get_string( i );
+                const auto installed = row.get_string( i + 1 );
+                if( mount.empty() || mount.size() > 128 || installed.size() > 256 ||
+                    ( !installed.empty() && !itype_id( installed ).is_valid() ) ) {
+                    return false;
+                }
+                details[index].gun_slots.emplace_back( mount, installed );
+            }
+        }
+    }
+    if( obj.has_member( "gunmods" ) ) {
+        const auto rows = obj.get_array( "gunmods" );
+        if( rows.size() > 512 ) {
+            return false;
+        }
+        for( const JsonArray row : rows ) {
+            realtime::gunmod_offer offer;
+            if( row.size() != 3 + 2 * realtime::gunmod_offer::methods ) {
+                return false;
+            }
+            const int src = row.get_int( 0 );
+            const int dst = row.get_int( 1 );
+            offer.permanent = row[2].get_bool();
+            if( src < 0 || dst < 0 || src == dst || static_cast<size_t>( src ) >= details.size() ||
+                static_cast<size_t>( dst ) >= details.size() ) {
+                return false;
+            }
+            auto &options = details[src].compatible_guns;
+            if( !options.empty() && ( options.back().first >= dst ||
+                                     options.back().second.permanent != offer.permanent ) ) {
+                return false;
+            }
+            for( int i = 0; i < realtime::gunmod_offer::methods; ++i ) {
+                offer.chance[i] = row.get_int( 3 + 2 * i );
+                offer.risk[i] = row.get_int( 4 + 2 * i );
+                if( offer.chance[i] < -1 || offer.chance[i] > 100 || offer.risk[i] < -1 ||
+                    offer.risk[i] > 100 || ( offer.chance[i] == -1 ) != ( offer.risk[i] == -1 ) ) {
+                    return false;
+                }
+            }
+            if( offer.chance[0] < 0 ) {
+                return false;
+            }
+            options.emplace_back( dst, offer );
+        }
+    }
+    if( obj.has_member( "pour_source" ) ) {
+        const int index = obj.get_int( "pour_source" );
+        const int page = obj.get_int( "pour_page" );
+        if( index < 0 || static_cast<size_t>( index ) >= details.size() || page < 0 ||
+            page > std::numeric_limits<int>::max() / 128 ) {
+            return false;
+        }
+        details[index].pour_page = page;
+        details[index].more_pours = obj.get_bool( "more_pours" );
     }
     size_t pour_budget = 2048;
     for( const bool ground : { false, true } ) {
@@ -6172,16 +9251,12 @@ bool inventory_snapshot::read_rows( const JsonObject &obj, const character_profi
         }
     }
     if( obj.has_member( "heaters" ) ) {
-        for( const JsonArray row : obj.get_array( "heaters" ) ) {
-            if( heaters.size() >= 128 || row.size() != 6 || row.get_string( 0 ).empty() ||
-                row.get_string( 0 ).size() > 512 || row.get_string( 1 ).size() > 1024 ||
-                row.get_int( 2 ) < 1 || row.get_int( 2 ) > 3 || row.get_int( 3 ) < 0 ||
-                row.get_int( 4 ) < 0 || row.get_int( 5 ) < row.get_int( 4 ) ) {
-                return false;
-            }
-            heaters.push_back( { row.get_string( 0 ), row.get_string( 1 ), row.get_int( 2 ),
-                                 row.get_int( 3 ), row.get_int( 4 ), row.get_int( 5 ) } );
+        if( !read_heater_rows( obj, heaters ) ) {
+            return false;
         }
+        more_heaters = obj.get_bool( "more_heaters", false );
+        heater_page = 0;
+        requested_heater_page = -1;
         for( const JsonArray row : obj.get_array( "foods" ) ) {
             if( row.size() != 5 ) {
                 return false;
@@ -6199,7 +9274,7 @@ bool inventory_snapshot::read_rows( const JsonObject &obj, const character_profi
         }
         if( obj.has_member( "heat_outputs" ) ) {
             const auto outputs = obj.get_array( "heat_outputs" );
-            if( outputs.size() > 512 ) {
+            if( outputs.size() > 2048 ) {
                 return false;
             }
             for( const JsonArray row : outputs ) {
@@ -6216,6 +9291,19 @@ bool inventory_snapshot::read_rows( const JsonObject &obj, const character_profi
                 }
                 details[i].heat_outputs.emplace_back( dest, amount );
             }
+        }
+    }
+    if( obj.has_member( "deferred_actions" ) ) {
+        const auto list = obj.get_array( "deferred_actions" );
+        if( list.size() > details.size() ) {
+            return false;
+        }
+        for( const int index : list ) {
+            if( index < 0 || static_cast<size_t>( index ) >= details.size() ||
+                details[index].deferred_actions || !details[index].id ) {
+                return false;
+            }
+            details[index].deferred_actions = true;
         }
     }
     if( obj.has_member( "care" ) ) {
@@ -6262,7 +9350,7 @@ bool inventory_snapshot::read_rows( const JsonObject &obj, const character_profi
     // and one owner per item before the recursive ImGui tree is drawn.
     std::vector<int> depth( details.size(), -1 );
     for( const JsonArray row : obj.get_array( "groups" ) ) {
-        if( row.size() != 10 || view.groups.size() >= 8192 ) {
+        if( ( row.size() != 10 && row.size() != 13 ) || view.groups.size() >= 8192 ) {
             return false;
         }
         const int owner = row.get_int( 0 );
@@ -6275,6 +9363,15 @@ bool inventory_snapshot::read_rows( const JsonObject &obj, const character_profi
         group.sealed = row[6].get_bool();
         group.source_sprite = row.get_string( 8 );
         group.vehicle = row[9].get_bool();
+        if( row.size() == 13 ) {
+            group.capacity_kg = row.get_float( 10 );
+            group.used_kg = row.get_float( 11 );
+            group.max_length_cm = row.get_float( 12 );
+            if( !std::isfinite( group.capacity_kg ) || !std::isfinite( group.used_kg ) ||
+                !std::isfinite( group.max_length_cm ) ) {
+                return false;
+            }
+        }
         if( group.source_sprite.size() > 256 ) {
             return false;
         }
@@ -6364,6 +9461,56 @@ std::optional<size_t> inventory_snapshot::pour_offer( size_t index, int target, 
     return chosen;
 }
 
+static bool read_abilities( const JsonObject &obj, const character_profile &profile,
+                            inventory_snapshot &dest )
+{
+    for( const JsonArray row : obj.get_array( "functioning" ) ) {
+        const trait_id id( row.get_string( 0 ) );
+        if( !profile.mutations.count( id ) || dest.functioning.size() >= profile.traits.size() ) {
+            return false;
+        }
+        dest.functioning.push_back( id );
+        if( row.size() > 2 && !row[2].get_bool() ) {
+            dest.needs_local_target.insert( id );
+        }
+        if( row[1].get_bool() ) {
+            dest.ready.insert( id );
+        }
+    }
+    dest.power = obj.get_string( "power" );
+    dest.max_power = obj.get_string( "max_power" );
+    for( const JsonArray row : obj.get_array( "implants" ) ) {
+        const bionic_id id( row.get_string( 0 ) );
+        const auto uid = row[1].get_uint64();
+        if( !id.is_valid() || uid > std::numeric_limits<unsigned>::max() || dest.implants.size() >= 1024 ) {
+            return false;
+        }
+        dest.implants.push_back( { id, static_cast<unsigned>( uid ), row[2].get_bool(), row[3].get_bool(),
+                              row.get_int( 4 ), row[5].get_bool() } );
+        if( row.size() > 6 ) {
+            auto &bio = dest.implants.back();
+            if( ( row.size() < 10 || row.size() > 12 ) || row.get_array( 9 ).size() > 128 ||
+                !row.read( 9, bio.candidates ) ) {
+                return false;
+            }
+            bio.socket = row[6].get_bool();
+            bio.has_weapon = row[7].get_bool();
+            bio.needs_free_hand = row[8].get_bool();
+            bio.targeted = row.size() > 10 && row[10].get_bool();
+            bio.spell_cost_kj = row.size() > 11 ? row.get_int( 11 ) : 0;
+        }
+    }
+    dest.style = matype_id( obj.get_string( "style" ) );
+    dest.hands_free = obj.get_bool( "hands" );
+    if( !dest.style.is_valid() || !obj.read( "styles", dest.styles ) || dest.styles.size() > 1024 ||
+        std::any_of( dest.styles.begin(), dest.styles.end(), []( const auto &id ) {
+            return !id.is_valid();
+        } ) ) {
+        return false;
+    }
+    return true;
+}
+
 bool inventory_snapshot::read_health( const std::string &payload )
 {
     try {
@@ -6377,12 +9524,55 @@ bool inventory_snapshot::read_health( const std::string &payload )
         if( !fresh.read( obj.get_object( "profile" ) ) ) {
             return false;
         }
-        // Preserve the static parts of the inspected character sheet.
-        fresh.skills = std::move( profile.skills );
-        fresh.traits = std::move( profile.traits );
-        fresh.starting = std::move( profile.starting );
-        fresh.mutations = std::move( profile.mutations );
-        fresh.active = std::move( profile.active );
+        if( fresh.skills.empty() ) {
+            // Older hosts send only health changes.
+            fresh.skills = std::move( profile.skills );
+            fresh.traits = std::move( profile.traits );
+            fresh.starting = std::move( profile.starting );
+            fresh.mutations = std::move( profile.mutations );
+            fresh.active = std::move( profile.active );
+        } else {
+            if( fresh.skills.size() != profile.skills.size() ) {
+                return false;
+            }
+            for( size_t i = 0; i < fresh.skills.size(); ++i ) {
+                if( fresh.skills[i].name != profile.skills[i].name ) {
+                    return false;
+                }
+                fresh.skills[i].description = profile.skills[i].description;
+            }
+            if( obj.has_member( "morale_rows" ) && !obj.read( "morale_rows", morale_rows ) ) {
+                return false;
+            }
+            morale_level = obj.get_int( "morale_level", morale_level );
+            if( obj.has_array( "functioning" ) ) {
+                inventory_snapshot live;
+                if( !read_abilities( obj, fresh, live ) ) {
+                    return false;
+                }
+                for( auto &bio : live.implants ) {
+                    const auto old = std::find_if( implants.begin(), implants.end(), [&]( const auto &entry ) {
+                        return bio.uid == entry.uid && bio.id == entry.id;
+                    } );
+                    if( old != implants.end() && bio.socket && !bio.powered && !bio.has_weapon ) {
+                        bio.candidates = std::move( old->candidates );
+                    }
+                }
+                functioning = std::move( live.functioning );
+                needs_local_target = std::move( live.needs_local_target );
+                ready = std::move( live.ready );
+                implants = std::move( live.implants );
+                power = std::move( live.power );
+                max_power = std::move( live.max_power );
+                styles = std::move( live.styles );
+                style = live.style;
+                hands_free = live.hands_free;
+            } else {
+                functioning.erase( std::remove_if( functioning.begin(), functioning.end(), [&]( const trait_id &id ) {
+                    return !fresh.mutations.count( id );
+                } ), functioning.end() );
+            }
+        }
         profile = std::move( fresh );
         health_revision = update;
         return true;
@@ -6403,6 +9593,7 @@ bool inventory_snapshot::read_items( const std::string &payload )
         }
         auto fresh = std::make_shared<inventory_snapshot>();
         fresh->item_revision = update;
+        fresh->stamina = obj.get_string( "stamina", "" );
         fresh->weight = obj.get_float( "weight" );
         fresh->capacity = obj.get_float( "capacity" );
         if( !std::isfinite( fresh->weight ) || !std::isfinite( fresh->capacity ) ||
@@ -6428,6 +9619,11 @@ bool inventory_snapshot::apply_items( fp3d_inventory::model &shown, std::set<siz
         }
     }
     selected.clear();
+    item_page = refreshed->item_page;
+    more_items = refreshed->more_items;
+    if( !refreshed->stamina.empty() ) {
+        stamina = std::move( refreshed->stamina );
+    }
     placements = std::move( refreshed->placements );
     details = std::move( refreshed->details );
     keg_contents = std::move( refreshed->keg_contents );
@@ -6435,9 +9631,19 @@ bool inventory_snapshot::apply_items( fp3d_inventory::model &shown, std::set<siz
     keg_empty = refreshed->keg_empty;
     robots = std::move( refreshed->robots );
     robot_groups = refreshed->robot_groups;
+    bench = std::move( refreshed->bench );
+    robot_page = refreshed->robot_page;
+    more_robots = refreshed->more_robots;
     pickup_flags = refreshed->pickup_flags;
+    pickup_page = refreshed->pickup_page;
+    more_pickup_rules = refreshed->more_pickup_rules;
+    pickup_weight = refreshed->pickup_weight;
+    pickup_volume = refreshed->pickup_volume;
     pickup_patterns = std::move( refreshed->pickup_patterns );
     heaters = std::move( refreshed->heaters );
+    heater_page = refreshed->heater_page;
+    more_heaters = refreshed->more_heaters;
+    requested_heater_page = -1;
     shown = std::move( refreshed->view );
     weight = refreshed->weight;
     capacity = refreshed->capacity;
@@ -6461,9 +9667,11 @@ static bool read_atlas_rows( const JsonObject &obj, inventory_snapshot &target,
     const int width = radius * 2 + 1;
     decltype( target.atlas ) atlas;
     decltype( target.terrain_ids ) terrain_ids;
+    decltype( target.atlas_vision ) vision_levels;
+    const auto survey = obj.has_member( "survey" ) ? obj.get_member( "survey" ).get_uint64() : 0;
     for( const JsonArray row : obj.get_array( "atlas" ) ) {
         fp3d_map::cell cell;
-        if( row.size() != 3 || atlas.size() >= 512 || !row.read( 0, cell.position ) ||
+        if( ( row.size() < 3 || row.size() > 5 ) || atlas.size() >= 512 || !row.read( 0, cell.position ) ||
             !atlas_bounds( cell.position, radius ) || cell.position.z() != center.z() || row.get_string( 2 ).size() > 512 ) {
             return false;
         }
@@ -6478,11 +9686,18 @@ static bool read_atlas_rows( const JsonObject &obj, inventory_snapshot &target,
             return false;
         }
         terrain_ids.emplace( cell.position, terrain.id() );
+        const int level = row.size() == 5 ? row.get_int( 4 ) : static_cast<int>( om_vision_level::full );
+        if( level <= 0 || level >= static_cast<int>( om_vision_level::last ) ) {
+            return false;
+        }
+        const auto vision = static_cast<om_vision_level>( level );
+        vision_levels.emplace( cell.position, level );
         cell.known = cell.editable = true;
-        cell.name = remove_color_tags( terrain->get_name( om_vision_level::full ) );
-        cell.symbol = terrain->get_symbol( om_vision_level::full );
-        cell.tileset_id = terrain->get_tileset_id( om_vision_level::full );
-        cell.color = terrain->get_color( om_vision_level::full );
+        cell.name = remove_color_tags( terrain->get_name( vision ) );
+        cell.symbol = terrain->get_symbol( vision );
+        cell.tileset_id = terrain->get_tileset_id( vision );
+        cell.color = terrain->get_color( vision );
+        cell.route = row.size() >= 4 && row[3].get_bool();
         cell.note_text = row.get_string( 2 );
         cell.note = fp3d_map::marker_label( cell.note_text );
         if( !atlas.emplace( cell.position, cell ).second ) {
@@ -6491,9 +9706,23 @@ static bool read_atlas_rows( const JsonObject &obj, inventory_snapshot &target,
     }
     // Validate the whole batch before dropping the previous window.
     if( begin == 0 ) {
-        target.atlas.clear();
-        target.terrain_ids.clear();
+        target.atlas_version = survey;
+        if( !target.refreshing_atlas ) {
+            target.atlas.clear();
+            target.terrain_ids.clear();
+            target.atlas_vision.clear();
+        }
     }
+    // Keep the rest of a large window visible while its new pages arrive.
+    if( target.refreshing_atlas ) {
+        for( int i = begin; i < end; ++i ) {
+            const auto pos = center + tripoint_rel_omt( i % width - radius, i / width - radius, 0 );
+            target.atlas.erase( pos );
+            target.terrain_ids.erase( pos );
+            target.atlas_vision.erase( pos );
+        }
+    }
+    target.atlas_vision.merge( vision_levels );
     target.atlas.merge( atlas );
     target.terrain_ids.merge( terrain_ids );
     return true;
@@ -6508,9 +9737,14 @@ std::string inventory_snapshot::atlas_request()
         atlas_center = map_center;
         atlas_radius = map_radius;
         atlas_offset = 0;
+        refreshing_atlas = false;
     }
     if( atlas_offset >= atlas_count( atlas_radius ) ) {
-        return {};
+        if( latest_survey <= atlas_version ) {
+            return {};
+        }
+        refreshing_atlas = true;
+        atlas_offset = 0;
     }
     std::ostringstream buffer;
     buffer << "atlas:";
@@ -6562,40 +9796,8 @@ bool inventory_snapshot::read( const std::string &payload )
         } ) ) {
             return false;
         }
-        for( const JsonArray row : obj.get_array( "functioning" ) ) {
-            const trait_id id( row.get_string( 0 ) );
-            if( !profile.mutations.count( id ) || functioning.size() >= profile.traits.size() ) {
-                return false;
-            }
-            functioning.push_back( id );
-            if( row.size() > 2 && !row[2].get_bool() ) {
-                needs_local_target.insert( id );
-            }
-            if( row[1].get_bool() ) {
-                ready.insert( id );
-            }
-        }
-        power = obj.get_string( "power" );
-        max_power = obj.get_string( "max_power" );
-        for( const JsonArray row : obj.get_array( "implants" ) ) {
-            const bionic_id id( row.get_string( 0 ) );
-            const auto uid = row[1].get_uint64();
-            if( !id.is_valid() || uid > std::numeric_limits<unsigned>::max() || implants.size() >= 1024 ) {
-                return false;
-            }
-            implants.push_back( { id, static_cast<unsigned>( uid ), row[2].get_bool(), row[3].get_bool(),
-                                  row.get_int( 4 ), row[5].get_bool() } );
-            if( row.size() > 6 ) {
-                auto &bio = implants.back();
-                if( ( row.size() != 10 && row.size() != 11 ) || row.get_array( 9 ).size() > 128 ||
-                    !row.read( 9, bio.candidates ) ) {
-                    return false;
-                }
-                bio.socket = row[6].get_bool();
-                bio.has_weapon = row[7].get_bool();
-                bio.needs_free_hand = row[8].get_bool();
-                bio.targeted = row.size() > 10 && row[10].get_bool();
-            }
+        if( !read_abilities( obj, profile, *this ) ) {
+            return false;
         }
         target_implant.reset();
         target_sites.clear();
@@ -6613,14 +9815,6 @@ bool inventory_snapshot::read( const std::string &payload )
                 return false;
             }
             target_implant = static_cast<unsigned>( uid );
-        }
-        style = matype_id( obj.get_string( "style" ) );
-        hands_free = obj.get_bool( "hands" );
-        if( !style.is_valid() || !obj.read( "styles", styles ) || styles.size() > 1024 ||
-            std::any_of( styles.begin(), styles.end(), []( const auto &id ) {
-                return !id.is_valid();
-            } ) ) {
-            return false;
         }
         const auto valid = []( const tripoint_abs_omt &p ) {
             return p.x() >= -10000000 && p.x() <= 10000000 && p.y() >= -10000000 &&
@@ -6652,22 +9846,73 @@ bool inventory_snapshot::read( const std::string &payload )
         [&]( const auto &entry ) { return entry.id == selected_person; } ) ) {
             return false;
         }
-        for( const JsonArray row : obj.get_array( "missions" ) ) {
-            if( row.size() != 7 || journal.missions.size() >= 4096 || row.get_int( 1 ) < 0 ||
-                row.get_int( 1 ) > 2 ) {
-                return false;
-            }
-            journal.missions.push_back( { row.get_int( 0 ), row.get_int( 1 ), row[2].get_bool(),
-                                          row.get_string( 3 ), row.get_string( 4 ),
-                                          row.get_string( 5 ), row.get_string( 6 ) } );
+        if( !read_missions( obj, journal ) ) {
+            return false;
         }
         weight = obj.get_float( "weight" );
         capacity = obj.get_float( "capacity" );
         stamina = obj.get_string( "stamina" );
+        if( ( obj.has_member( "guest_kills" ) && !obj.read( "guest_kills", kills ) ) ||
+            ( obj.has_member( "note_rules" ) && !obj.read( "note_rules", note_rules ) ) ||
+            ( obj.has_member( "tree" ) && ( !obj.read( "tree", tree ) || tree.size() > max_tree_entries ) ) ||
+            ( obj.has_member( "editable_zones" ) && !obj.read( "editable_zones", editable_zones ) ) ||
+            ( obj.has_member( "faction_zones" ) && !obj.read( "faction_zones", zone_names ) ) ||
+            ( obj.has_member( "faction_names" ) && !obj.read( "faction_names", faction_names ) ) ||
+            !records.read( obj ) ) {
+            return false;
+        }
+        zone_revision = obj.has_member( "zone_revision" ) ? obj.get_member( "zone_revision" ).get_uint64() : 0;
+        editing_zone.reset();
+        if( obj.has_object( "zone_editor" ) ) {
+            const auto edit = obj.get_object( "zone_editor" );
+            zone_editor entry;
+            entry.index = edit.get_int( "index" );
+            entry.name = edit.get_string( "name" );
+            entry.type = edit.get_string( "type" );
+            entry.mask = edit.get_string( "mask" );
+            entry.vehicle_bound = edit.get_bool( "vehicle_bound", false );
+            entry.personal = edit.get_bool( "personal", false );
+            if( ( edit.has_member( "seeds" ) && !edit.read( "seeds", entry.seeds ) ) ||
+                ( edit.has_member( "options" ) && !entry.options.read( edit.get_object( "options" ) ) ) ) {
+                return false;
+            }
+            if( entry.index < -1 || ( entry.index >= 0 && !editable_zones.count( entry.index ) ) ||
+                entry.mask.size() != zone_editor::width * zone_editor::width || !edit.read( "bounds", entry.bounds ) ||
+                ( entry.index >= 0 && ( !zone_type_id( entry.type ).is_valid() ||
+                                        !zone_mask_allows( entry.mask, entry.bounds, entry.vehicle_bound ) ) ) ) {
+                return false;
+            }
+            editing_zone = std::move( entry );
+        }
+        auto_notes = obj.get_bool( "auto_notes", false );
+        stair_notes = obj.get_bool( "stair_notes", false );
+        note_symbols.clear();
+        if( obj.has_member( "note_symbols" ) && !obj.read( "note_symbols", note_symbols ) ) {
+            return false;
+        }
+        for( const auto &[id, glyph] : note_symbols ) {
+            if( !note_rules.count( id ) || !fp3d_map::valid_marker_symbol( glyph ) ) {
+                return false;
+            }
+        }
+        symbol_edits = note_symbols;
+        for( const auto &[id, tint] : note_rules ) {
+            if( !map_extra_id( id ).is_valid() || tint < -1 || tint >= fp3d_map::marker_palette_size ) {
+                return false;
+            }
+        }
+        morale_level = obj.get_int( "morale_level", 0 );
+        morale_rows.clear();
+        if( obj.has_member( "morale_rows" ) && !obj.read( "morale_rows", morale_rows ) ) {
+            return false;
+        }
         feedback = obj.get_string( "feedback" );
         activity_started = obj.get_bool( "activity_started", false );
         description = obj.get_string( "description" );
-        if( description.size() > 262144 ) {
+        description_page = obj.get_int( "description_page", 0 );
+        description_pages = obj.get_int( "description_pages", 1 );
+        if( description.size() > 262144 || description_page < 0 || description_page >= description_pages ||
+            ( description_pages > 1 && description.empty() ) ) {
             return false;
         }
         focused = obj.get_bool( "focused" );
@@ -6676,6 +9921,56 @@ bool inventory_snapshot::read( const std::string &payload )
         }
         if( !read_rows( obj, profile ) ) {
             return false;
+        }
+        open_controller.reset();
+        if( obj.has_int( "open_controller" ) ) {
+            const int index = obj.get_int( "open_controller" );
+            if( index < 0 || static_cast<size_t>( index ) >= details.size() || !details[index].controller ) {
+                return false;
+            }
+            open_controller = index;
+        }
+        if( obj.has_member( "reopen_actions" ) ) {
+            reopen_actions = obj.get_member( "reopen_actions" ).get_uint64();
+            if( !reopen_actions || std::none_of( details.begin(), details.end(), [&]( const auto &row ) {
+                return row.id == reopen_actions;
+            } ) ) {
+                return false;
+            }
+        }
+        open_documents.reset();
+        if( obj.has_int( "open_documents" ) ) {
+            const int reader = obj.get_int( "open_documents" );
+            if( reader < 0 || static_cast<size_t>( reader ) >= details.size() || view.entries[reader].nearby ) {
+                return false;
+            }
+            open_documents = reader;
+        }
+        use_index.reset();
+        use_choices.clear();
+        if( obj.has_member( "use_item" ) ) {
+            const auto id = obj.get_member( "use_item" ).get_uint64();
+            const auto found = std::find_if( details.begin(), details.end(), [&]( const auto &row ) {
+                return row.id == id;
+            } );
+            const auto rows = obj.get_array( "use_choices" );
+            if( !id || found == details.end() || rows.size() > 256 ) {
+                return false;
+            }
+            use_index = found - details.begin();
+            for( const JsonArray row : rows ) {
+                if( row.size() != 3 ) {
+                    return false;
+                }
+                const auto cmd = row.get_string( 0 );
+                if( !cmd.empty() && cmd != "switch_light" && cmd != "mechanical_switch" &&
+                    cmd != "hand_crank" && cmd != "meditate" && cmd != "outfit" && cmd != "read" &&
+                    cmd != "consume" && cmd != "activate_relic" && cmd != "document_page" &&
+                    cmd != "robot_page" ) {
+                    return false;
+                }
+                use_choices.push_back( { cmd, row.get_string( 1 ), row.get_string( 2 ), !cmd.empty(), false } );
+            }
         }
         if( obj.has_member( "placement_focus" ) ) {
             fp3d_inventory::pickup_source_key target;
@@ -6869,6 +10164,56 @@ void inventory_snapshot::track( int id )
     pending = buffer.str();
 }
 
+void inventory_snapshot::turn_heaters( int direction )
+{
+    if( !pending.empty() || ( direction != 1 && direction != -1 ) ||
+        ( direction == 1 ? !more_heaters : heater_page == 0 ) ) {
+        return;
+    }
+    requested_heater_page = heater_page + direction;
+    std::ostringstream buffer;
+    JsonOut out( buffer );
+    out.start_object();
+    out.member( "revision", revision );
+    out.member( "items", item_revision );
+    out.member( "sequence", ++heater_request );
+    out.member( "page", requested_heater_page );
+    out.end_object();
+    pending = "kitchen:" + buffer.str();
+}
+
+bool inventory_snapshot::read_heaters( const std::string &payload )
+{
+    if( requested_heater_page < 0 || payload.compare( 0, 8, "kitchen:" ) != 0 ) {
+        return false;
+    }
+    try {
+        const auto obj = json_loader::from_string( payload.substr( 8 ) ).get_object();
+        obj.allow_omitted_members();
+        if( obj.get_member( "revision" ).get_uint64() != revision ||
+            obj.get_member( "sequence" ).get_uint64() != heater_request ||
+            obj.get_int( "page" ) != requested_heater_page ) {
+            return false;
+        }
+        std::vector<heating_option> rows;
+        if( obj.get_member( "items" ).get_uint64() != item_revision ||
+            !read_heater_rows( obj, rows ) || rows.empty() ) {
+            next_items = {};
+            feedback = fp3d_ui::text( "Heating options changed. Reopen the menu.",
+                                      "加热选项已变化，请重新打开菜单。" );
+        } else {
+            more_heaters = obj.get_bool( "more_heaters" );
+            heaters = std::move( rows );
+            heater_page = requested_heater_page;
+        }
+        requested_heater_page = -1;
+        send_after = std::chrono::steady_clock::now() + std::chrono::milliseconds( 85 );
+        return true;
+    } catch( const JsonError & ) {
+        return false;
+    }
+}
+
 int inventory_snapshot::heat_cost( size_t source, const std::vector<size_t> &selection,
                                    int quantity ) const
 {
@@ -6925,6 +10270,109 @@ void inventory_snapshot::drink_from_keg()
     pending = buffer.str();
 }
 
+void inventory_snapshot::collect_batch( size_t index,
+                                        const std::vector<realtime::craft_tank_choice> &choices )
+{
+    if( !pending.empty() || index >= details.size() ) {
+        return;
+    }
+    const auto key = realtime::craft_tank_request( choices );
+    if( key.empty() ) {
+        return;
+    }
+    std::ostringstream buffer;
+    JsonOut out( buffer );
+    out.start_object();
+    out.member( "revision", revision );
+    out.member( "item_revision", item_revision );
+    out.member( "index", index );
+    out.member( "item", details[index].id );
+    out.member( "verb", "collect_batch" );
+    out.member( "tanks", key );
+    out.end_object();
+    pending = buffer.str();
+}
+
+void inventory_snapshot::pickup_setting( int slot, int move )
+{
+    if( !pending.empty() || !slot || ( slot >= 32 &&
+        static_cast<size_t>( slot - 32 ) >= pickup_patterns.size() ) ) {
+        return;
+    }
+    std::ostringstream buffer;
+    JsonOut out( buffer );
+    out.start_object();
+    out.member( "revision", revision );
+    out.member( "item_revision", item_revision );
+    out.member( "verb", "pickup_setting" );
+    out.member( "flags", pickup_flags );
+    out.member( "page", pickup_page );
+    out.member( "slot", slot );
+    if( slot == 16 || slot == 17 ) {
+        out.member( "pattern", pickup_draft );
+    } else if( slot == 20 ) {
+        out.member( "max_weight", pickup_weight );
+        out.member( "max_volume", pickup_volume );
+    } else if( slot >= 32 ) {
+        out.member( "pattern", pickup_patterns[slot - 32] );
+        out.member( "move", move );
+    }
+    out.end_object();
+    pending = buffer.str();
+}
+
+void inventory_snapshot::bench_request( bool pack )
+{
+    if( !bench || !pending.empty() || ( pack ? !bench->portable : !bench->batch ) ) {
+        return;
+    }
+    std::ostringstream buffer;
+    JsonOut out( buffer );
+    out.start_object();
+    out.member( "revision", revision );
+    out.member( "item_revision", item_revision );
+    out.member( "verb", pack ? "pack_bench" : "craft" );
+    if( !pack ) {
+        out.member( "recraft", true );
+        out.member( "id", bench->last.str() );
+        out.member( "batch", bench->batch );
+    }
+    out.end_object();
+    pending = buffer.str();
+}
+
+void inventory_snapshot::turn_description( bool forward )
+{
+    if( !pending.empty() || !revision ||
+        ( forward ? description_page + 1 >= description_pages : description_page <= 0 ) ) {
+        return;
+    }
+    std::ostringstream buffer;
+    JsonOut out( buffer );
+    out.start_object();
+    out.member( "revision", revision );
+    out.member( "verb", "inspect_page" );
+    out.member( "slot", forward ? 1 : -1 );
+    out.end_object();
+    pending = buffer.str();
+}
+
+void inventory_snapshot::turn_page( bool forward )
+{
+    if( !pending.empty() || ( forward ? !more_items : item_page == 0 ) ) {
+        return;
+    }
+    std::ostringstream buffer;
+    JsonOut out( buffer );
+    out.start_object();
+    out.member( "revision", revision );
+    out.member( "item_revision", item_revision );
+    out.member( "verb", "inventory_page" );
+    out.member( "slot", forward ? 1 : -1 );
+    out.end_object();
+    pending = buffer.str();
+}
+
 void inventory_snapshot::request( size_t index, const std::string &verb, int slot, int pocket,
                                   const std::vector<size_t> &selection, int heat_output, int insert_quantity,
                                   bool focus_source )
@@ -6976,14 +10424,14 @@ void inventory_snapshot::request( size_t index, const std::string &verb, int slo
         out.member( "item", details[index].id );
         out.member( "included", details[index].automatic );
         out.member( "flags", pickup_flags );
+        out.member( "page", pickup_page );
         if( slot == 16 || slot == 17 ) {
             out.member( "pattern", pickup_draft );
         } else if( slot >= 32 && slot - 32 < static_cast<int>( pickup_patterns.size() ) ) {
             out.member( "pattern", pickup_patterns[slot - 32] );
         }
-        out.member( "max_weight", get_option<int>( "AUTO_PICKUP_WEIGHT_LIMIT" ) );
-        out.member( "max_volume", get_option<int>( "AUTO_PICKUP_VOLUME_LIMIT" ) );
-    } else if( verb == "program" || verb == "robot" || verb == "robot_mode" || verb == "recover" ) {
+    } else if( verb == "program" || verb == "robot" || verb == "robot_page" ||
+               verb == "robot_mode" || verb == "recover" ) {
         out.member( "slot", slot );
     } else if( verb == "insert" ) {
         if( slot < 0 || static_cast<size_t>( slot ) >= details.size() || slot == static_cast<int>( index ) ||
@@ -6998,7 +10446,7 @@ void inventory_snapshot::request( size_t index, const std::string &verb, int slo
         }
     } else if( ( verb == "pickup" || verb == "drop" ) && slot > 0 ) {
         out.member( "quantity", slot );
-    } else if( verb == "disassemble" ) {
+    } else if( verb == "disassemble" || verb == "bench_resume" ) {
         out.member( "shown", details[index].count );
         out.member( "quantity", slot == -1 ? 0 : slot );
     } else if( verb == "confirm_mending" ) {
@@ -7009,10 +10457,24 @@ void inventory_snapshot::request( size_t index, const std::string &verb, int slo
         out.member( "slot", slot );
         out.member( "garment", details[index].id );
         out.member( "kit", details[slot].id );
+    } else if( verb == "use_options" || verb == "mechanical_switch" || verb == "activate_relic" ) {
+        out.member( "item", details[index].id );
+        out.member( "from", details[index].sprite );
     } else if( verb == "switch_light" ) {
         out.member( "item", details[index].id );
         out.member( "on", !details[index].active );
         out.member( "from", details[index].sprite );
+    } else if( verb == "unseal" || verb == "unload_solids" || verb == "load_into" ) {
+        out.member( "item", details[index].id );
+        out.member( "slot", slot );
+        if( verb == "unload_solids" ) {
+            out.member( slot < 0 ? "pocket" : "quantity", pocket );
+        } else if( verb == "load_into" ) {
+            if( slot < 0 || static_cast<size_t>( slot ) >= details.size() ) {
+                return;
+            }
+            out.member( "device", details[slot].id );
+        }
     } else if( verb == "insert_cell" ) {
         if( slot < 0 || static_cast<size_t>( slot ) >= details.size() ) {
             return;
@@ -7020,6 +10482,9 @@ void inventory_snapshot::request( size_t index, const std::string &verb, int slo
         out.member( "slot", slot );
         out.member( "cell", details[index].id );
         out.member( "device", details[slot].id );
+    } else if( verb == "action_page" || verb == "pour_page" ) {
+        out.member( "item", details[index].id );
+        out.member( "slot", slot );
     } else if( verb == "confirm_implant" ) {
         out.member( "module", details[index].id );
         out.member( "slot", details[index].implant_risk );
@@ -7052,6 +10517,7 @@ void inventory_snapshot::request( size_t index, const std::string &verb, int slo
             return;
         }
         out.member( "heater", heaters[slot].key );
+        out.member( "heater_page", heater_page );
         out.member( "energy", cost );
     } else if( verb == "draw_supply" ) {
         const auto &entry = details[index];
@@ -7080,11 +10546,31 @@ void inventory_snapshot::request( size_t index, const std::string &verb, int slo
     } else if( verb == "wash" ) {
         out.member( "slot", slot );
         out.member( "supply", pocket );
+    } else if( verb == "gunmod" || verb == "permanent_gunmod" ) {
+        const auto &offers = details[index].compatible_guns;
+        const auto offer = std::find_if( offers.begin(), offers.end(), [&]( const auto &value ) {
+            return value.first == slot;
+        } );
+        if( offer == offers.end() || pocket < 0 || pocket >= realtime::gunmod_offer::methods ||
+            offer->second.chance[pocket] < 0 || offer->second.permanent != ( verb == "permanent_gunmod" ) ) {
+            return;
+        }
+        if( static_cast<size_t>( slot ) >= details.size() || !details[index].id ||
+            !details[slot].id ) {
+            return;
+        }
+        out.member( "item", details[index].id );
+        out.member( "device", details[slot].id );
+        out.member( "slot", slot );
+        out.member( "pocket", pocket );
     } else if( verb == "bind" || verb == "treat" || verb == "repair" || verb == "heat_pack" ||
                verb == "toolmod" || verb == "permanent_toolmod" ||
                verb == "groom" || verb == "mend" ||
-               verb == "document" || verb == "erase_file" || verb == "pitch" ) {
-        out.member( "slot", slot );
+               verb == "document" || verb == "erase_file" || verb == "document_page" || verb == "pitch" ) {
+        out.member( "slot", verb == "document_page" && details[index].document_page == -1 ? 0 : slot );
+        if( ( verb == "document" || verb == "erase_file" ) && !selection.empty() ) {
+            out.member( "indices", selection );
+        }
     }
     out.end_object();
     pending = buffer.str();

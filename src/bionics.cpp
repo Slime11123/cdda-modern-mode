@@ -30,6 +30,8 @@
 #include "cata_scope_helpers.h"
 #include "creature_tracker.h"
 #include "fp3d_targeted_bionic.h"
+#include "magic.h"
+#include "realtime_spell_cast.h"
 #include "realtime_door_activity.h"
 #include "realtime_item_work.h"
 #include "character.h"
@@ -70,6 +72,7 @@
 #include "material.h"
 #include "messages.h"
 #include "monster.h"
+#include "mtype.h"
 #include "mutation.h"
 #include "npc.h"
 #include "options.h"
@@ -125,6 +128,7 @@ static const bionic_id bio_radscrubber( "bio_radscrubber" );
 static const bionic_id bio_remote( "bio_remote" );
 static const bionic_id bio_resonator( "bio_resonator" );
 static const bionic_id bio_shockwave( "bio_shockwave" );
+static const bionic_id bio_taser( "bio_taser" );
 static const bionic_id bio_teleport( "bio_teleport" );
 static const bionic_id bio_torsionratchet( "bio_torsionratchet" );
 static const bionic_id bio_water_extractor( "bio_water_extractor" );
@@ -745,14 +749,49 @@ struct targeted_implant_click {
 thread_local const targeted_implant_click *implant_click = nullptr;
 }
 
+const bionic *realtime::casting_implant( const Character &who, const tripoint_abs_ms &target )
+{
+    return implant_click && &implant_click->actor == &who && &implant_click->area == &get_map() &&
+           implant_click->target == target && implant_click->implant.id == bio_taser ?
+           &implant_click->implant : nullptr;
+}
+
 bool realtime::targeted_implant( const bionic &bio )
 {
     const auto &info = bio.info();
-    return ( bio.id == bio_lighter || bio.id == bio_lockpick ) && info.activated &&
+    const bool supported = bio.id == bio_taser ?
+                           info.spell_on_activate && info.spell_on_activate->id.str() == "bio_taser_spell" &&
+                           info.spell_on_activate->id.is_valid() && info.power_activate == 0_kJ :
+                           !info.spell_on_activate && ( bio.id == bio_lighter || bio.id == bio_lockpick || bio.id == bio_emp );
+    return supported && info.activated &&
            !info.has_flag( json_flag_BIONIC_GUN ) && !info.has_flag( json_flag_BIONIC_WEAPON ) &&
-           !info.spell_on_activate && info.activated_eocs.empty() && info.processed_eocs.empty() &&
+           info.activated_eocs.empty() && info.processed_eocs.empty() &&
            info.deactivated_eocs.empty() && !info.is_remote_fueled && info.fuel_opts.empty() &&
            !info.has_flag( json_flag_BIONIC_TOGGLED ) && info.charge_time == 0_turns;
+}
+
+bool realtime::implant_spell_targetable( const avatar &who, map &here, const bionic &bio,
+        const tripoint_abs_ms &target )
+{
+    if( bio.id != bio_taser || !targeted_implant( bio ) || bio.incapacitated_time > 0_turns ||
+        bio.powered || target.z() != who.posz() || !here.inbounds( target ) ||
+        square_dist( who.pos_abs(), target ) != 1 || !can_reach_door( who, here, target ) ||
+        here.veh_at( here.get_bub( target ) ) || get_creature_tracker().creature_at<Character>( target ) ) {
+        return false;
+    }
+    const auto *mon = get_creature_tracker().creature_at<monster>( target );
+    if( !mon || mon->is_dead_state() || mon->is_hallucination() ||
+        !mon->realtime_entity_id() || !who.sees( here, *mon ) ) {
+        return false;
+    }
+    const spell sp = bio.info().spell_on_activate->get_spell( who );
+    const auto tile = here.get_bub( target );
+    return sp.energy_source() == magic_energy_type::bionic && sp.id()->effect_name == "attack" &&
+           sp.no_hands() && !sp.has_components() && !sp.has_flag( spell_flag::SWAP_POS ) &&
+           !sp.has_flag( spell_flag::RANDOM_AOE ) && sp.aoe( who ) == 0 &&
+           !sp.is_valid_target( spell_target::ground ) && peer_aimed_spell( sp ) &&
+           sp.can_cast( who ) && who.magic->has_enough_energy( who, sp ) &&
+           sp.is_target_in_range( who, tile ) && sp.is_valid_target( who, tile );
 }
 
 bool realtime::implant_targetable( const avatar &who, map &here, const bionic &bio,
@@ -767,8 +806,35 @@ bool realtime::implant_targetable( const avatar &who, map &here, const bionic &b
         return false;
     }
     const auto tile = here.get_bub( target );
-    if( here.veh_at( tile ) || get_creature_tracker().creature_at( target ) ||
-        get_avatar().pos_abs() == target ) {
+    if( here.veh_at( tile ) || get_avatar().pos_abs() == target ) {
+        return false;
+    }
+    if( bio.id == bio_taser ) {
+        return implant_spell_targetable( who, here, bio, target );
+    }
+    const auto *occupant = get_creature_tracker().creature_at( target );
+    if( bio.id == bio_emp ) {
+        if( occupant ) {
+            const auto *mon = occupant->as_monster();
+            return mon && !mon->is_dead_state() && !mon->is_hallucination() &&
+                   mon->realtime_entity_id() && who.sees( here, *mon ) &&
+                   ( mon->has_flag( mon_flag_ELECTRONIC ) || mon->has_flag( mon_flag_ELECTRIC_FIELD ) );
+        }
+        const auto &type = here.ter( tile ).id();
+        if( here.has_flag( ter_furn_flag::TFLAG_CONSOLE, tile ) || type.str() == "t_card_science" ||
+            type.str() == "t_card_military" || type.str() == "t_card_industrial" ) {
+            return true;
+        }
+        if( here.sees_some_items( tile, who ) && here.accessible_items( tile ) ) {
+            for( const item &it : here.i_at( tile ) ) {
+                if( it.has_flag( flag_ELECTRONIC ) && !it.is_broken() ) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+    if( occupant ) {
         return false;
     }
     if( bio.id == bio_lighter ) {
@@ -800,7 +866,7 @@ bool Character::activate_bionic( bionic &bio, bool eff_only, bool *close_bionics
     const auto *selection = implant_click && &implant_click->actor == this &&
                             &implant_click->implant == &bio && &implant_click->area == &get_map() ?
                             implant_click : nullptr;
-    if( ( bio.id == bio_lighter || bio.id == bio_lockpick ) && is_avatar() &&
+    if( ( bio.id == bio_lighter || bio.id == bio_lockpick || bio.id == bio_emp || bio.id == bio_taser ) && is_avatar() &&
         this != &get_avatar() && !selection ) {
         return false;
     }
@@ -827,7 +893,12 @@ bool Character::activate_bionic( bionic &bio, bool eff_only, bool *close_bionics
             return false;
         }
 
-        if( !bio.activate_spell( *this ) ) {
+        if( selection && bio.id == bio_taser ) {
+            spell sp = bio.info().spell_on_activate->get_spell( *this );
+            if( !cast_spell( sp, true, get_map().get_bub( selection->target ) ) ) {
+                return false;
+            }
+        } else if( !bio.activate_spell( *this ) ) {
             // the spell this bionic uses was unable to be cast
             return false;
         }
@@ -1038,8 +1109,10 @@ bool Character::activate_bionic( bionic &bio, bool eff_only, bool *close_bionics
             set_rad( 0 );
         }
     } else if( bio.id == bio_emp ) {
-        if( const std::optional<tripoint_bub_ms> pnt = choose_adjacent(
-                    _( "Create an EMP where?" ) ) ) {
+        const std::optional<tripoint_bub_ms> pnt = selection ?
+                std::optional<tripoint_bub_ms>( here.get_bub( selection->target ) ) :
+                choose_adjacent( _( "Create an EMP where?" ) );
+        if( pnt ) {
             add_msg_activate();
             explosion_handler::emp_blast( *pnt );
             mod_moves( -100 );
@@ -1144,11 +1217,11 @@ bool Character::activate_bionic( bionic &bio, bool eff_only, bool *close_bionics
         }
     } else if( bio.id == bio_flashbang ) {
         add_msg_activate();
-        explosion_handler::flashbang( pos_bub(), true );
+        explosion_handler::flashbang( pos_bub(), this );
         mod_moves( -100 );
     } else if( bio.id == bio_shockwave ) {
         add_msg_activate();
-        explosion_handler::shockwave( pos_bub(), 3, 4, 2, 8, true );
+        explosion_handler::shockwave( pos_bub(), 3, 4, 2, 8, this );
         add_msg_if_player( m_neutral, _( "You unleash a powerful shockwave!" ) );
         mod_moves( -100 );
     } else if( bio.id == bio_meteorologist ) {

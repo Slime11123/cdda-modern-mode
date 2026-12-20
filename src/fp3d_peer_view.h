@@ -9,6 +9,7 @@
 #include <memory>
 #include <optional>
 #include "realtime_atm.h"
+#include "realtime_monster_tether.h"
 #include "realtime_vehicle.h"
 #include <set>
 #include <string>
@@ -71,6 +72,7 @@ struct peer_tile {
     std::string field_id = {};
     int intensity = 0;
     bool cargo = false;
+    bool vehicle_bench = false;
     // Host-only identity for a distant cargo offer. The client sees only availability.
     std::uint64_t cargo_part = 0;
     std::uint64_t controls = 0;
@@ -97,10 +99,13 @@ struct peer_tile {
     // Keep the tile interaction even when the continuous body covers a
     // different grid square after rotation.
     std::uint64_t sprite_vehicle = 0;
+    // Observer-specific labels. Never carried into terrain memory.
+    std::string inspection_text = {};
+    std::string writing = {}; // Visible signs and graffiti, filtered by the host for this viewer.
     void capture_vehicle_door( const vpart_position &vp, bool outside );
     void capture_parked_access( map &here, const avatar &viewer, const vpart_position &vp );
     bool operate_vehicle_door( avatar &viewer, map &here, const vpart_position &vp ) const;
-    void capture_surface( map &here, const tripoint_bub_ms &tile );
+    void capture_surface( map &here, const tripoint_bub_ms &tile, const avatar &viewer );
     void capture_appliance( const vpart_position &mount, std::pair<int, int> power );
     void capture_fields( const field &effects );
     // Host only. A distant item is visible, but grants no pickup token.
@@ -111,9 +116,11 @@ struct peer_tile {
     bool operator==( const peer_tile &other ) const {
         return first == other.first && second == other.second && item == other.item &&
                token == other.token && door == other.door && vehicle == other.vehicle &&
-               sprite_vehicle == other.sprite_vehicle &&
+               sprite_vehicle == other.sprite_vehicle && inspection_text == other.inspection_text &&
+               writing == other.writing &&
                rotation == other.rotation && remembered == other.remembered &&
                trap_id == other.trap_id && field_id == other.field_id && intensity == other.intensity && cargo == other.cargo &&
+               vehicle_bench == other.vehicle_bench &&
                controls == other.controls && other_fields == other.other_fields &&
                chassis == other.chassis && seat == other.seat && exit_seat == other.exit_seat &&
                door_part == other.door_part && cargo_part == other.cargo_part &&
@@ -135,7 +142,10 @@ struct peer_storey_tile {
 };
 using peer_storeys = std::map<tripoint_abs_ms, peer_storey_tile>;
 using visible_vehicles = std::map<std::uint64_t, std::shared_ptr<const fp3d_vehicle::vehicle_view>>;
+struct inventory_session;
 struct peer_map {
+    std::chrono::steady_clock::time_point next_look{};
+    std::string look( avatar &viewer, map &here, const std::string &request );
     std::optional<realtime::atm_funds> atm;
     std::uint64_t atm_revision = 0;
     struct atm_trip {
@@ -150,6 +160,7 @@ struct peer_map {
     std::vector<std::string> field_tools;
     std::vector<std::pair<std::uint64_t, std::string>> fire_tinder;
     std::vector<std::string> self_spells;
+    std::string last_spell;
     // Only the owner receives learned spell ids and ranges at the current level.
     std::map<std::string, int> aimed_spells;
     std::shared_ptr<const realtime::spell_offer> payment;
@@ -191,7 +202,8 @@ struct peer_map {
     bool current_target( const std::pair<int, int> &key, std::uint64_t revision ) const;
     bool apply( const std::string &payload, bool full );
     void write_cells( JsonOut &out, visible_map &next, bool full ) const;
-    bool publish( avatar &viewer, const std::string &connection, std::uint64_t tick );
+    bool publish( avatar &viewer, const std::string &connection, std::uint64_t tick,
+                  inventory_session *panel = nullptr );
 };
 
 bool guest_sees( const avatar &viewer, const avatar &other );
@@ -249,6 +261,7 @@ struct creature_pose : peer_pose {
         bool left;
     };
     std::optional<transform> reliable_position;
+    std::optional<realtime::monster_tether_ref> tether;
     std::uint64_t motion_tick = 0;
     std::string speech;
     int health = 0;
@@ -257,6 +270,8 @@ struct creature_pose : peer_pose {
     std::string stance;
     std::vector<std::string> effects;
     std::string attitude;
+    std::string display_name;
+    int behavior = -1;
     std::string activity;
     bool pet = false;
     bool serviceable = false;
@@ -333,6 +348,7 @@ extern thread_local int rendering_season;
 
 std::string browse_request( const tripoint_abs_ms &tile );
 struct inventory_snapshot;
+enum class panel_action;
 struct peer_talk_ui;
 struct peer_view {
     std::optional<peer_environment> environment;
@@ -356,6 +372,8 @@ struct peer_view {
     bool apply_creatures( const std::string &payload );
     std::pair<double, double> creature_position( const creature_pose &actor, double age ) const;
     bool creature_sprite_visible( const creature_pose &actor ) const;
+    std::vector<realtime::monster_tether_line> monster_tethers( const std::vector<peer_pose> &display,
+            std::chrono::steady_clock::time_point now ) const;
     struct combat_text {
         std::uint64_t entity;
         int damage;
@@ -396,7 +414,14 @@ struct peer_view {
         std::vector<fp3d_hud::data::message_entry> lines = {};
     };
     std::optional<tile_inspection> inspection;
-    void inspect_tile( const std::optional<tripoint_abs_ms> &position, bool perspective );
+    std::optional<tripoint_abs_ms> look_target;
+    std::chrono::steady_clock::time_point next_look{}, look_expiry{};
+    std::uint64_t look_serial = 0, accepted_look = 0, look_version = 0;
+    std::vector<fp3d_hud::data::message_entry> look_lines;
+    std::string look_request();
+    void receive_look( const std::string &payload );
+    void inspect_tile( const std::optional<tripoint_abs_ms> &position, bool perspective,
+                       std::uint64_t entity = 0 );
     std::vector<std::pair<std::string, std::string>> history;
     void log_event( fp3d_hud::data &data, const std::string &text, nc_color color );
     std::optional<fp3d_hud::activity_view> work;
@@ -466,6 +491,7 @@ struct peer_view {
     std::optional<std::pair<std::uint64_t, action_target>> pending_atm;
     std::optional<action_target> take_atm_arrival();
     void open_atm();
+    bool open_writing( const action_target &at );
     struct tile_press {
         tripoint_abs_ms position;
         std::uint64_t revision;
@@ -504,6 +530,7 @@ struct peer_view {
     spell_menu_state aimed_menu = spell_menu_state::none;
     std::uint64_t collect_aimed_spells( const action_target &at );
     void refresh_aimed_spells( const action_target &at );
+    std::optional<size_t> recast_row() const;
     struct pump_row {
         std::string label;
         std::string refund;
@@ -517,6 +544,11 @@ struct peer_view {
     std::shared_ptr<cataimgui::window> menu;
     std::weak_ptr<cataimgui::window> quick_actions_menu;
     bool quick_grab = false;
+    std::optional<panel_action> quick_spell;
+    std::optional<action_target> activity_target( panel_action action, point anchor ) const;
+    void open_quick_actions();
+    bool open_spell_list( bool recast );
+    void open_wait_menu();
     std::shared_ptr<respawn_picker> respawning;
     std::uint64_t death_tick = 0;
     respawn_targets living;
@@ -602,5 +634,6 @@ struct peer_view {
     bool apply_terrain( const std::string &payload, bool full );
     bool apply_poses( const std::string &payload );
     void draw( const std::string &connection );
+    dashboard_interact_press dashboard_press;
 };
 }

@@ -8,6 +8,7 @@
 #include <iosfwd>
 #include <map>
 #include <memory>
+#include <set>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -58,6 +59,13 @@ auto_pickup::player_settings &get_auto_pickup()
     return single_instance;
 }
 
+static bool valid_pickup_pattern( const std::string &pattern )
+{
+    return pattern.size() >= 2 && pattern.size() <= 121 &&
+           ( pattern.front() == '+' || pattern.front() == '-' ) &&
+           std::none_of( pattern.begin(), pattern.end(), []( unsigned char ch ) { return ch < 32; } );
+}
+
 guest_rules::guest_rules( const Character &who ) : owner( who )
 {
     if( const auto *value = owner.maybe_get_value( "mp_pickup_flags" ) ) {
@@ -70,17 +78,18 @@ guest_rules::guest_rules( const Character &who ) : owner( who )
         volume = std::clamp( static_cast<int>( value->dbl() ), 0, 100 );
     }
     if( const auto *value = owner.maybe_get_value( "mp_pickup_patterns" ) ) {
+        std::set<std::string> seen;
         for( const auto &entry : string_split( value->str(), '\n' ) ) {
-            append( entry );
+            if( valid_pickup_pattern( entry ) && seen.insert( entry ).second ) {
+                patterns.push_back( entry );
+            }
         }
     }
 }
 
 bool guest_rules::append( const std::string &pattern )
 {
-    if( patterns.size() >= 32 || pattern.size() < 2 || pattern.size() > 121 ||
-        ( pattern.front() != '+' && pattern.front() != '-' ) ||
-        std::any_of( pattern.begin(), pattern.end(), []( unsigned char ch ) { return ch < 32; } ) ||
+    if( !valid_pickup_pattern( pattern ) ||
         std::find( patterns.begin(), patterns.end(), pattern ) != patterns.end() ) {
         return false;
     }

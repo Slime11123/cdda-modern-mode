@@ -186,6 +186,7 @@ struct peer {
     std::string connection;
     std::string nonce;
     bool rejecting = false;
+    bool kicking = false;
     std::uint64_t sequence = 0;
     clock::time_point deadline;
     fp3d_net::channel channel;
@@ -444,7 +445,7 @@ peer *find_peer( const std::string &connection )
     return nullptr;
 }
 
-bool exchange( peer &p, bool *orderly_close = nullptr )
+bool exchange( peer &p )
 {
     if( !p.out.empty() ) {
         const int n = send( p.socket, p.out.data(), static_cast<int>( p.out.size() ), 0 );
@@ -465,9 +466,6 @@ bool exchange( peer &p, bool *orderly_close = nullptr )
         p.fast->tcp_down += n;
         p.in.append( buf, n );
         return p.in.size() <= limit;
-    }
-    if( orderly_close && n == 0 ) {
-        *orderly_close = true;
     }
     return n == SOCKET_ERROR && blocked();
 }
@@ -741,6 +739,11 @@ void announce()
             close_peer( guest );
         }
     }
+}
+
+std::string kick_frame( const peer &client )
+{
+    return "CDDA-KICK-3\t" + state.session_id + "\t" + client.connection;
 }
 
 std::string closing_frame( const peer &client )
@@ -1360,6 +1363,28 @@ static void finish_room()
     }
 }
 
+bool kick( const std::string &connection )
+{
+    peer *guest = state.host ? find_peer( connection ) : nullptr;
+    if( !guest ) {
+        return false;
+    }
+    const auto body = kick_frame( *guest );
+    const auto proof = local.sign( guest->nonce + "\n" + body );
+    if( proof.empty() ) {
+        return false;
+    }
+    // Revoke access immediately. Finish any partially sent line before the
+    // signed terminal notice so the client won't mistake this for a timeout.
+    guest->out += body + "\t" + proof + "\n";
+    guest->kicking = true;
+    guest->name.clear();
+    guest->player.clear();
+    guest->deadline = clock::now() + 2s;
+    announce();
+    return true;
+}
+
 void reset()
 {
     reader.stop();
@@ -1537,6 +1562,15 @@ void tick()
             if( guest.socket == INVALID_SOCKET ) {
                 continue;
             }
+            if( guest.kicking ) {
+                // Drain incoming bytes without dispatching commands while the
+                // final notice is in flight. The guest closes after receipt.
+                guest.in.clear();
+                if( clock::now() >= guest.deadline || !exchange( guest ) ) {
+                    close_peer( guest );
+                }
+                continue;
+            }
             if( ( !guest.name.empty() && !send_fragments( guest ) ) ||
                 !exchange( guest ) || ( guest.name.empty() && clock::now() > guest.deadline ) ) {
                 changed |= !guest.name.empty();
@@ -1591,9 +1625,10 @@ void tick()
             }
             joining = false;
         }
-        bool orderly_close = false;
-        if( ( !state.pending && !send_fragments( host ) ) || !exchange( host, &orderly_close ) ) {
-            drop( state.pending ? issue::not_found : orderly_close ? issue::closed : issue::room_timeout );
+        if( ( !state.pending && !send_fragments( host ) ) || !exchange( host ) ) {
+            // A relay can send FIN while the room is still open. Only the
+            // signed close notice below should stop an admitted guest from rejoining.
+            drop( state.pending ? issue::not_found : issue::room_timeout );
             return;
         }
         std::string msg;
@@ -1601,6 +1636,11 @@ void tick()
             if( state.pending && !host.player.empty() &&
                 signed_notice( msg, conflict_frame( host ) ) ) {
                 drop( issue::identity_in_use );
+                return;
+            }
+            if( !state.pending && msg.compare( 0, 12, "CDDA-KICK-3\t" ) == 0 &&
+                signed_notice( msg, kick_frame( host ) ) ) {
+                drop( issue::kicked );
                 return;
             }
             if( !state.pending && msg.compare( 0, 13, "CDDA-CLOSE-3\t" ) == 0 &&
@@ -1630,6 +1670,7 @@ bool hybrid( const std::string & ) { return false; }
 bool send_fast( const std::string &, fp3d_net::fast_kind, std::uint64_t, const std::string & ) { return false; }
 std::optional<fp3d_net::fast_message> receive_fast( const std::string & ) { return {}; }
 void set_identity_directory( const std::filesystem::path & ) {}
+bool kick( const std::string & ) { return false; }
 void reset() {}
 bool send_message( const std::string &, fp3d_net::kind, const std::string & ) { return false; }
 std::optional<fp3d_net::message> receive_message( const std::string & ) { return std::nullopt; }

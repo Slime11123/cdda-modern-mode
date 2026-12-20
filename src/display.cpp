@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "avatar.h"
+#include "mission_player.h"
 #include "basecamp.h"
 #include "bodygraph.h"
 #include "calendar.h"
@@ -1180,7 +1181,7 @@ std::string display::colorized_overmap_text( const avatar &u, const int width, c
     const tripoint_abs_omt &center_xyz = u.pos_abs_omt();
     const tripoint_abs_omt &mission_xyz = u.get_active_mission_target();
     // Retrieve cached string instead of constantly rebuilding it
-    if( disp_om_cache.is_valid_for( center_xyz, mission_xyz, width ) ) {
+    if( &u == &get_avatar() && disp_om_cache.is_valid_for( center_xyz, mission_xyz, width ) ) {
         return disp_om_cache.get_val();
     }
 
@@ -1224,7 +1225,9 @@ std::string display::colorized_overmap_text( const avatar &u, const int width, c
     }
 
     // Rebuild the cache so we can reuse it if nothing changes
-    disp_om_cache.rebuild( center_xyz, mission_xyz, width, overmap_text );
+    if( &u == &get_avatar() ) {
+        disp_om_cache.rebuild( center_xyz, mission_xyz, width, overmap_text );
+    }
 
     return overmap_text;
 }
@@ -1311,7 +1314,7 @@ point display::mission_arrow_offset( const avatar &you, int width, int height )
 static std::string get_compass_for_direction( const cardinal_direction dir, int max_width )
 {
     const int d = static_cast<int>( dir );
-    const monster_visible_info &mon_visible = get_avatar().get_mon_visible();
+    const monster_visible_info &mon_visible = scoped_mission_player::get().get_mon_visible();
     std::vector<std::pair<std::string, nc_color>> syms;
     for( npc *n : mon_visible.unique_types[d] ) {
         switch( n->get_attitude() ) {
@@ -1351,7 +1354,7 @@ std::string display::colorized_compass_text( const cardinal_direction dir, int w
 
 std::string display::colorized_compass_legend_text( int width, int max_height, int &height )
 {
-    const monster_visible_info &mon_visible = get_avatar().get_mon_visible();
+    const monster_visible_info &mon_visible = scoped_mission_player::get().get_mon_visible();
     std::vector<std::string> names;
     for( const std::vector<npc *> &nv : mon_visible.unique_types ) {
         for( const npc *n : nv ) {

@@ -1260,6 +1260,19 @@ bool npc::is_safe() const
     return ai_cache.total_danger <= 0;
 }
 
+// A quest giver can approach a guest without becoming that player's follower.
+static avatar *conversation_target( const npc &person )
+{
+    if( person.get_attitude() == NPCATT_TALK ) {
+        if( const auto *id = person.maybe_get_value( "mp_mission_talk" ) ) {
+            const auto &guests = realtime::online_guests();
+            const auto found = guests.find( static_cast<int>( id->dbl() ) );
+            return found == guests.end() ? nullptr : found->second;
+        }
+    }
+    return npc_orders::leader( person );
+}
+
 void npc::regen_ai_cache()
 {
     map &here = get_map();
@@ -1330,10 +1343,21 @@ void npc::regen_ai_cache()
     } else if( old_assessment <= 0.0f && ai_cache.danger_assessment > NPC_DANGER_VERY_LOW ) {
         warn_about( "general_danger" );
     }
-    // Non-allied NPCs with a completed mission should move to the player
+    // Revalidate the recipient each turn. A disconnect or a dropped quest
+    // item must also cancel a previously chosen guest destination.
+    avatar *recipient = nullptr;
     if( !is_player_ally() && !is_stationary( true ) ) {
-        Character &player_character = get_player_character();
         for( ::mission *miss : chatbin.missions_assigned ) {
+            const character_id owner = miss->get_assigned_player_id();
+            avatar *candidate = &get_avatar();
+            if( owner != candidate->getID() ) {
+                const auto &guests = realtime::online_guests();
+                const auto found = guests.find( owner.get_value() );
+                if( found == guests.end() || found->second->is_dead_state() ) {
+                    continue;
+                }
+                candidate = found->second;
+            }
             if( miss->is_complete( getID() ) ) {
                 // unless the player found an item and already told the NPC he wanted to keep it
                 const mission_goal &mgoal = miss->get_type().goal;
@@ -1342,13 +1366,33 @@ void npc::regen_ai_cache()
                     has_effect( effect_npc_player_still_looking ) ) {
                     continue;
                 }
-                if( pos_abs_omt() != player_character.pos_abs_omt() ) {
-                    goal = player_character.pos_abs_omt();
-                }
-                set_attitude( NPCATT_TALK );
+                recipient = candidate;
                 break;
             }
         }
+    }
+    if( maybe_get_value( "mp_mission_talk" ) &&
+        ( !recipient || conversation_target( *this ) != recipient ) ) {
+        remove_value( "mp_mission_talk" );
+        // Opening dialogue has already reset the attitude to neutral.
+        if( attitude == NPCATT_TALK || attitude == NPCATT_NULL ) {
+            set_attitude( NPCATT_NULL );
+            path.clear();
+            omt_path.clear();
+            goal = no_goal_point;
+        }
+    }
+    if( recipient ) {
+        if( recipient != &get_avatar() && !maybe_get_value( "mp_mission_talk" ) ) {
+            set_value( "mp_mission_talk", static_cast<double>( recipient->getID().get_value() ) );
+            path.clear();
+            omt_path.clear();
+            goal = no_goal_point;
+        }
+        if( pos_abs_omt() != recipient->pos_abs_omt() ) {
+            goal = recipient->pos_abs_omt();
+        }
+        set_attitude( NPCATT_TALK );
     }
 }
 
@@ -1503,7 +1547,7 @@ void npc::move()
         action = npc_goto_to_this_pos;
     }
 
-    avatar *leader = npc_orders::leader( *this );
+    avatar *leader = conversation_target( *this );
     if( leader && !here.inbounds( leader->pos_abs() ) ) {
         leader = nullptr;
     }
@@ -1648,7 +1692,7 @@ void npc::execute_action( npc_action action )
 
     map &here = get_map();
     avatar *target_player = action == npc_follow_player || action == npc_follow_embarked ?
-                            npc_orders::leader( *this ) : &get_avatar();
+                            conversation_target( *this ) : &get_avatar();
     if( !target_player || ( ( action == npc_follow_player || action == npc_follow_embarked ) &&
                             !here.inbounds( target_player->pos_abs() ) ) ) {
         path.clear();
@@ -1995,7 +2039,8 @@ void npc::execute_action( npc_action action )
 
         break;
         case npc_talk_to_player:
-            if( !get_creature_tracker().continuous_projection() ) {
+            if( !get_creature_tracker().continuous_projection() &&
+                conversation_target( *this ) == &get_avatar() ) {
                 get_avatar().talk_to( get_talker_for( this ) );
             }
             set_moves( 0 );
@@ -2692,13 +2737,14 @@ npc_action npc::address_player()
     const map &here = get_map();
 
     Character &player_character = get_player_character();
+    avatar *contact = attitude == NPCATT_TALK ? conversation_target( *this ) : &get_avatar();
     if( ( attitude == NPCATT_TALK || attitude == NPCATT_RECOVER_GOODS ) &&
-        sees( here, player_character ) ) {
-        if( player_character.in_sleep_state() ) {
+        contact && here.inbounds( contact->pos_abs() ) && sees( here, *contact ) ) {
+        if( contact->in_sleep_state() ) {
             // Leave sleeping characters alone.
             return npc_undecided;
         }
-        if( rl_dist( pos_abs(), player_character.pos_abs() ) <= 6 ) {
+        if( rl_dist( pos_abs(), contact->pos_abs() ) <= 6 ) {
             return npc_talk_to_player;    // Close enough to talk to you
         } else {
             if( one_in( 10 ) ) {

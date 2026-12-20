@@ -49,6 +49,7 @@
 #include "enum_conversions.h"
 #include "enums.h"
 #include "explosion.h"
+#include "realtime_regions.h"
 #include "field_type.h"
 #include "flag.h"
 #include "flexbuffer_json.h"
@@ -62,6 +63,7 @@
 #include "item_contents.h"
 #include "item_group.h"
 #include "item_location.h"
+#include "item_info_viewer.h"
 #include "item_pocket.h"
 #include "itype.h"
 #include "magic.h"
@@ -777,16 +779,18 @@ std::optional<int> explosion_iuse::use( Character *p, item &it, const tripoint_b
 std::optional<int> explosion_iuse::use( Character *p, item &it, map *here,
                                         const tripoint_bub_ms &pos ) const
 {
-    if( explosion.power >= 0.0f ) {
-        Character *source = p;
-        if( it.has_var( "last_act_by_char_id" ) ) {
-            character_id thrower( it.get_var( "last_act_by_char_id", 0 ) );
-            if( thrower == get_player_character().getID() ) {
-                source = &get_player_character();
-            } else {
-                source = g->find_npc( thrower );
-            }
+    Character *source = p;
+    if( it.has_var( "last_act_by_char_id" ) ) {
+        const character_id thrower( it.get_var( "last_act_by_char_id", 0 ) );
+        if( thrower == get_player_character().getID() ) {
+            source = &get_player_character();
+        } else if( auto *guest = realtime::remote_passenger( thrower ) ) {
+            source = guest;
+        } else {
+            source = g->find_npc( thrower );
         }
+    }
+    if( explosion.power >= 0.0f ) {
         explosion_handler::explosion( source, here, pos, explosion );
     }
 
@@ -798,7 +802,7 @@ std::optional<int> explosion_iuse::use( Character *p, item &it, map *here,
     }
     if( do_flashbang ) {
         // TODO: Use map aware 'flashbang' operation when available.
-        explosion_handler::flashbang( pos, flashbang_player_immune );
+        explosion_handler::flashbang( pos, flashbang_player_immune ? source : nullptr );
     }
     if( fields_radius >= 0 && fields_type.id() ) {
         std::vector<tripoint_bub_ms> gas_sources = points_for_gas_cloud( here, pos, fields_radius );
@@ -883,7 +887,7 @@ void consume_drug_iuse::info( const item &, std::vector<iteminfo> &dump ) const
 {
     const std::string vits = enumerate_as_string( vitamins.begin(), vitamins.end(),
     []( const decltype( vitamins )::value_type & v ) {
-        const time_duration rate = get_player_character().vitamin_rate( v.first );
+        const time_duration rate = item_info_viewer().vitamin_rate( v.first );
         if( rate <= 0_turns ) {
             return std::string();
         }
@@ -2781,7 +2785,7 @@ void learn_spell_actor::info( const item &, std::vector<iteminfo> &dump ) const
     }
     dump.emplace_back( "DESCRIPTION", message );
     dump.emplace_back( "DESCRIPTION", _( "Spells Contained:" ) );
-    avatar &pc = get_avatar();
+    avatar &pc = item_info_viewer();
     for( const std::string &sp_id_str : spells ) {
         const spell_id sp_id( sp_id_str );
         std::string spell_text = sp_id->name.translated();
@@ -4348,7 +4352,7 @@ void heal_actor::info( const item &, std::vector<iteminfo> &dump ) const
         dump.emplace_back( "HEAL", _( "<bold>Healing effects</bold> " ) );
     }
 
-    Character &player_character = get_player_character();
+    Character &player_character = item_info_viewer();
     if( head_power > 0 || torso_power > 0 || limb_power > 0 ) {
         dump.emplace_back( "HEAL", _( "Base healing: " ) );
         dump.emplace_back( "HEAL_BASE", _( "Head: " ), "", iteminfo::no_newline, head_power );
@@ -4386,7 +4390,7 @@ void heal_actor::info( const item &, std::vector<iteminfo> &dump ) const
         dump.emplace_back( "HEAL", _( "Effect on bleeding: " ), texitify_bandage_power( bleed ) );
         if( g != nullptr ) {
             dump.emplace_back( "HEAL", _( "Actual effect on bleeding: " ),
-                               texitify_healing_power( get_stopbleed_level( get_player_character() ) ) );
+                               texitify_healing_power( get_stopbleed_level( item_info_viewer() ) ) );
         }
     }
     if( bite > 0.0f || infect > 0.0f ) {

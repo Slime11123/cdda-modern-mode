@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "activity_actor_definitions.h"
+#include "addiction.h"
 #include "auto_pickup.h"
 #include "avatar.h"
 #include "avatar_action.h"
@@ -276,6 +277,245 @@ TEST_CASE( "realtime_crops_grow_without_reloading_the_map", "[realtime_native][c
         calendar::turn += calendar::season_length();
         here.process_realtime_crops( start );
         CHECK( here.ter( plot ) == ter_id( "t_tree_apple" ) );
+    }
+}
+
+TEST_CASE( "realtime_health_timers_follow_interaction_rate", "[realtime_native][realtime_status]" )
+{
+    using namespace realtime;
+    const int rate = GENERATE( 1, 10, 100 );
+    const int day = GENERATE( 30, 1440 );
+    restore_on_out_of_scope restore_calendar( calendar::turn );
+    clear_map();
+    clear_avatar();
+    map &here = get_map();
+    avatar &host = get_avatar();
+    host.setpos( here, tripoint_bub_ms( 60, 60, 0 ) );
+    avatar guest;
+    guest.set_body();
+    guest.normalize();
+    guest.setpos( here, tripoint_bub_ms( 63, 63, 0 ) );
+    WORLD custom( "health timers" );
+    custom.load_options( json_loader::from_string( R"([
+        {"name":"WORLD_SIMULATION_MODE","value":"modern_realtime"},
+        {"name":"REALTIME_INTERACTION_RATE","value":")" + std::to_string( rate ) + R"("}
+    ])" ).get_array() );
+    restore_on_out_of_scope restore_world( world_generator->active_world );
+    world_generator->active_world = &custom;
+    REQUIRE( interaction_rate() == rate );
+    const efftype_id poison( "foodpoison" ), stun( "stunned" );
+    const efftype_id medicine( rate == 100 ? "strong_antibiotic" : "antibiotic" );
+    const efftype_id wound( "bite" ), recovery( "recover" );
+    const bodypart_id chest( "torso" );
+    const auto elapsed = time_duration::from_turns( rate );
+    {
+        native_player_simulation sim( *g, here, host, get_creature_tracker(), get_weather(),
+                                      get_timed_events(), get_scent(), player_id{ 1 }, day );
+        REQUIRE( sim.attach_guest( player_id{ 2 }, guest, 0 ) );
+        for( avatar *who : { &host, &guest } ) {
+            who->add_effect( poison, 1_hours );
+            who->add_effect( medicine, 1_hours );
+            who->add_effect( stun, 10_turns );
+            who->add_effect( recovery, elapsed );
+            who->add_effect( wound, 5_turns, chest, true );
+        }
+        for( int i = 0; i < 19; ++i ) {
+            sim.step( 50ms, {} );
+        }
+        CHECK( host.get_effect_dur( poison ) == 1_hours );
+        CHECK( guest.has_effect( recovery ) );
+        sim.step( 50ms, {} );
+        for( avatar *who : { &host, &guest } ) {
+            CHECK( who->get_effect_dur( poison ) == 1_hours - elapsed );
+            CHECK( who->get_effect_dur( medicine ) == 1_hours - elapsed );
+            CHECK_FALSE( who->has_effect( recovery ) );
+            CHECK( who->get_effect_dur( stun ) == 9_turns );
+            if( rate == 100 ) {
+                CHECK_FALSE( who->has_effect( wound, chest ) );
+            } else {
+                CHECK( who->get_effect_dur( wound, chest ) == 5_turns + time_duration::from_turns( rate / 8 ) );
+            }
+        }
+        sim.detach_guest( player_id{ 2 } );
+    }
+    host.process_turn();
+    CHECK( host.get_effect_dur( poison ) == 1_hours - elapsed - 1_turns );
+}
+
+TEST_CASE( "realtime_prolonged_effects_and_recovery_follow_active_rate",
+           "[realtime_native][realtime_status]" )
+{
+    using namespace realtime;
+    const bool multiplayer = GENERATE( false, true );
+    const int day = GENERATE( 1, 1440 );
+    restore_on_out_of_scope restore_calendar( calendar::turn );
+    clear_map();
+    clear_avatar();
+    map &here = get_map();
+    avatar &host = get_avatar();
+    host.setpos( here, tripoint_bub_ms( 60, 60, 0 ) );
+    avatar guest;
+    guest.set_body();
+    guest.normalize();
+    guest.setpos( here, tripoint_bub_ms( 63, 63, 0 ) );
+    WORLD custom( "medical clock" );
+    const auto rate = [&]( int speed ) {
+        custom.load_options( json_loader::from_string( R"([
+            {"name":"WORLD_SIMULATION_MODE","value":"modern_realtime"},
+            {"name":"REALTIME_INTERACTION_RATE","value":")" + std::to_string( speed ) + R"("}
+        ])" ).get_array() );
+        REQUIRE( interaction_rate() == speed );
+    };
+    restore_on_out_of_scope restore_world( world_generator->active_world );
+    world_generator->active_world = &custom;
+    rate( 100 );
+    native_player_simulation sim( *g, here, host, get_creature_tracker(), get_weather(),
+                                  get_timed_events(), get_scent(), player_id{ 1 }, day );
+    std::vector<avatar *> players{ &host };
+    if( multiplayer ) {
+        REQUIRE( sim.attach_guest( player_id{ 2 }, guest, 0 ) );
+        players.push_back( &guest );
+    }
+    const auto advance = [&]( int seconds ) {
+        for( int i = 0; i < seconds * 20; ++i ) {
+            sim.step( 50ms, {} );
+        }
+    };
+    const efftype_id blind( "blind" ), deaf( "deaf" ), serum( "regen_serum_main" );
+    const efftype_id crash( "regen_serum_crash_fatigue" );
+    const vitamin_id blood( "blood" ), redcells( "redcells" );
+    SECTION( "long sensory loss keeps its rate until expiry, a new flash does not" ) {
+        for( avatar *who : players ) {
+            who->add_effect( blind, 150_seconds );
+            who->add_effect( deaf, 20_seconds );
+            who->add_effect( efftype_id( "hallu" ), 17293_seconds );
+            who->add_effect( efftype_id( "nightmares" ), 18_hours );
+            who->add_effect( efftype_id( "shakes" ), 1_hours );
+        }
+        advance( 1 );
+        for( avatar *who : players ) {
+            CHECK( who->get_effect_dur( blind ) == 50_seconds );
+            CHECK( who->get_effect_dur( deaf ) == 19_seconds );
+            CHECK( who->has_effect( efftype_id( "visuals" ) ) );
+            CHECK( who->get_effect_dur( efftype_id( "nightmares" ) ) == 18_hours - 100_seconds );
+            CHECK( who->get_effect_dur( efftype_id( "shakes" ) ) == 1_hours - 100_seconds );
+        }
+        advance( 1 );
+        for( avatar *who : players ) {
+            CHECK_FALSE( who->has_effect( blind ) );
+            who->add_effect( blind, 10_seconds );
+        }
+        advance( 1 );
+        for( avatar *who : players ) {
+            CHECK( who->get_effect_dur( blind ) == 9_seconds );
+        }
+    }
+    SECTION( "serum callback and effect end together even across calendar jumps" ) {
+        for( avatar *who : players ) {
+            who->add_effect( serum, 150_seconds );
+            who->queued_effect_on_conditions.push( { effect_on_condition_id( "EOC_APPLY_REGEN_SERUM_CRASH" ),
+                                                    calendar::turn + 150_seconds, {} } );
+        }
+        advance( 1 );
+        for( avatar *who : players ) {
+            CHECK( who->get_effect_dur( serum ) == 50_seconds );
+            CHECK_FALSE( who->has_effect( crash ) );
+        }
+        advance( 1 );
+        for( avatar *who : players ) {
+            CHECK_FALSE( who->has_effect( serum ) );
+            CHECK( who->has_effect( crash ) );
+        }
+    }
+    SECTION( "medical recovery is independent of calendar days and preserved across rate changes" ) {
+        restore_on_out_of_scope restore_addictions( host.addictions );
+        const vitamin_id drug( "vit_bloodthinner" );
+        const bodypart_id chest( "torso" );
+        const efftype_id dressing( "bandaged" );
+        for( avatar *who : players ) {
+            who->vitamin_set( drug, 8 );
+            who->add_effect( dressing, 1_hours, chest );
+            who->set_pain( 100 );
+            who->set_painkiller( 10 );
+            who->set_stim( 10 );
+            who->vitamin_set( blood, -1000 );
+            who->vitamin_set( redcells, -1000 );
+            who->addictions.emplace_back( addiction_id( "nicotine" ), 1 );
+            who->add_effect( efftype_id( "hay_fever" ), 300_seconds );
+        }
+        advance( 2 );
+        rate( 25 );
+        advance( 3 );
+        for( avatar *who : players ) {
+            CHECK( who->get_painkiller() == 10 );
+            CHECK( who->get_stim() == 10 );
+            CHECK( who->has_effect( dressing, chest ) );
+            CHECK( who->vitamin_get( drug ) == 6 );
+            CHECK( who->get_effect_dur( efftype_id( "hay_fever" ) ) == 25_seconds );
+        }
+        advance( 1 );
+        for( avatar *who : players ) {
+            CHECK_FALSE( who->has_effect( efftype_id( "hay_fever" ) ) );
+            CHECK( who->get_pain() < 100 );
+            CHECK( who->get_painkiller() == 9 );
+            CHECK( who->get_stim() == 9 );
+            // On a full-health limb the native healing pass removes the dressing.
+            CHECK_FALSE( who->has_effect( dressing, chest ) );
+            CHECK( who->vitamin_get( drug ) == 5 );
+            CHECK( who->vitamin_get( blood ) == -950 );
+            CHECK( who->vitamin_get( redcells ) == -975 );
+            REQUIRE_FALSE( who->addictions.empty() );
+            CHECK( who->addictions.back().sated == 55_minutes );
+        }
+    }
+    if( multiplayer ) {
+        sim.detach_guest( player_id{ 2 } );
+    }
+}
+
+TEST_CASE( "realtime_orphan_grabs_clear_on_idle_or_movement", "[realtime_native][realtime_status]" )
+{
+    using namespace realtime;
+    const bool multiplayer = GENERATE( false, true );
+    const bool moving = GENERATE( false, true );
+    restore_on_out_of_scope restore_calendar( calendar::turn );
+    clear_map();
+    clear_avatar();
+    map &here = get_map();
+    avatar &host = get_avatar();
+    host.setpos( here, tripoint_bub_ms( 60, 60, 0 ) );
+    avatar guest;
+    guest.set_body();
+    guest.normalize();
+    guest.setpos( here, tripoint_bub_ms( 63, 63, 0 ) );
+    native_player_simulation sim( *g, here, host, get_creature_tracker(), get_weather(),
+                                  get_timed_events(), get_scent(), player_id{ 1 }, 50 );
+    std::vector<avatar *> players{ &host };
+    if( multiplayer ) {
+        REQUIRE( sim.attach_guest( player_id{ 2 }, guest, 0 ) );
+        players.push_back( &guest );
+    }
+    const efftype_id grabbed( "grabbed" );
+    for( avatar *who : players ) {
+        who->add_effect( grabbed, 1_days, bodypart_id( "arm_l" ), true, 30 );
+        who->add_effect( grabbed, 1_days, bodypart_id( "torso" ), true, 20 );
+        REQUIRE( who->has_effect( grabbed ) );
+    }
+    if( moving ) {
+        player_command cmd;
+        cmd.sequence = 1;
+        cmd.movement.x = 1;
+        sim.step( 50ms, { { player_id{ 1 }, cmd }, { player_id{ 2 }, cmd } } );
+    } else {
+        for( int i = 0; i < 20; ++i ) {
+            sim.step( 50ms, {} );
+        }
+    }
+    for( avatar *who : players ) {
+        CHECK_FALSE( who->has_effect( grabbed ) );
+    }
+    if( multiplayer ) {
+        sim.detach_guest( player_id{ 2 } );
     }
 }
 
@@ -7622,8 +7862,9 @@ TEST_CASE( "modern_player_needs_use_active_time_at_any_world_day_length",
     }
     CHECK( calendar::turn > before );
     CHECK( you.get_thirst() < 100 );
-    CHECK( you.get_pain() < 100 );
-    CHECK( you.get_painkiller() == 9 );
+    // Metabolism has crossed 5 minutes. Medical recovery at 10x has not.
+    CHECK( you.get_pain() == 100 );
+    CHECK( you.get_painkiller() == 10 );
     CHECK( you.get_stored_kcal() < initial_calories );
     CHECK( you.stomach.time_since_ate() == 28_seconds );
 }
@@ -10188,6 +10429,41 @@ TEST_CASE( "realtime_monster_steers_toward_subtile_player_position",
     CHECK( zombie.pos_bub( here ).x() < zombie_start.x() );
     CHECK( zombie.pos_bub( here ).y() == zombie_start.y() );
     CHECK( zombie.realtime_tile_position()[1] > 0.5 );
+}
+
+TEST_CASE( "realtime_monster_checks_a_downspout_before_starting_a_stride",
+           "[simulation_mode][realtime_native]" )
+{
+    clear_map();
+    clear_avatar();
+    map &here = get_map();
+    const tripoint_bub_ms origin( 65, 65, 0 );
+    const auto target = origin + tripoint_rel_ms::east;
+    get_avatar().setpos( here, target );
+    monster &zombie = spawn_test_monster( "mon_zombie_hazmat", origin );
+    // Keep the hostile target selected without attacking it or bashing the obstacle.
+    zombie.add_effect( efftype_id( "pacified" ), 1_minutes );
+    zombie.set_dest( get_avatar().pos_abs() );
+    std::optional<tripoint_bub_ms> step;
+    const auto walk = [&]( const tripoint_bub_ms &tile, float ) {
+        step = tile;
+        return zombie.calc_movecost( here, origin, tile ) > 0;
+    };
+    here.ter_set( target, ter_str_id( "t_gutter_downspout" ) );
+    REQUIRE_FALSE( zombie.can_move_to( target ) );
+    zombie.set_moves( zombie.get_speed() );
+    CHECK( capture_debugmsg_during( [&] {
+        zombie.move_with_destination( walk );
+    } ).empty() );
+    CHECK_FALSE( step );
+    CHECK( zombie.pos_bub( here ) == origin );
+
+    here.ter_set( target, ter_str_id( "t_grass" ) );
+    REQUIRE( zombie.can_move_to( target ) );
+    zombie.set_moves( zombie.get_speed() );
+    zombie.move_with_destination( walk );
+    REQUIRE( step );
+    CHECK( *step == target );
 }
 
 TEST_CASE( "realtime_monster_stumbles_use_the_continuous_step_callback",
@@ -14024,6 +14300,10 @@ TEST_CASE( "automatic_turrets_hold_fire_for_nonhostile_npcs",
                                             get_timed_events(), get_scent(), player, 50 );
         local_transport transport;
         game_session session( authority, transport );
+        // Only the test moves the bystander between the two one-second firing
+        // windows. A guard may otherwise decide to chase the zombie.
+        bystander.realtime_next_status = authority.time().action_time + 1s;
+        bystander.realtime_next_decision = authority.time().action_time + 3s;
         for( int step = 0; step < 20; ++step ) {
             session.step( 50ms );
         }

@@ -37,6 +37,80 @@ TEST_CASE( "multiplayer_guest_escape_routes_to_overlay_work_or_pause", "[guest_e
     CHECK( cancel_checks == 2 );
 }
 
+TEST_CASE( "a global language binding cannot steal a physical or synthetic click",
+           "[input_language_click]" )
+{
+    const std::string language_action = "toggle_language_to_en";
+    const input_event left_down( MouseInput::LeftButtonPressed, input_event_t::mouse );
+    const input_event left_up( MouseInput::LeftButtonReleased, input_event_t::mouse );
+    const input_event keyboard( SDLK_F11, input_event_t::keyboard_code );
+    const input_event character_key( 'L', input_event_t::keyboard_char );
+    const input_event gamepad_key( JOY_7, input_event_t::gamepad );
+    input_event ui_callback;
+    ui_callback.type = input_event_t::error;
+    ui_callback.text = language_action;
+
+    // Load an old-style conflicting user binding through the real input loader
+    // using the test suite's isolated user directory.
+    const auto preferences = PATH_INFO::user_keybindings().get_unrelative_path();
+    REQUIRE_FALSE( preferences.parent_path().empty() );
+    const bool existed = std::filesystem::exists( preferences );
+    std::ifstream previous( preferences, std::ios::binary );
+    const std::string previous_text( ( std::istreambuf_iterator<char>( previous ) ),
+                                     std::istreambuf_iterator<char>() );
+    previous.close();
+    on_out_of_scope restore_preferences( [&] {
+        if( existed ) {
+            std::ofstream( preferences, std::ios::binary ) << previous_text;
+        } else {
+            std::filesystem::remove( preferences );
+        }
+    } );
+    restore_on_out_of_scope restore_manager( inp_mngr );
+    std::filesystem::create_directories( preferences.parent_path() );
+    {
+        std::ofstream fixture( preferences );
+        REQUIRE( fixture.is_open() );
+        fixture << R"([
+            {"id":"toggle_language_to_en","category":"default","version":2,"bindings":[
+              {"input_method":"mouse","key":"MOUSE_LEFT_PRESSED"},
+              {"input_method":"mouse","key":"MOUSE_LEFT"},
+              {"input_method":"keyboard_code","key":"F11"},
+              {"input_method":"keyboard_char","key":"L"},
+              {"input_method":"gamepad","key":"JOY_7"}]},
+            {"id":"SELECT","category":"default","version":2,"bindings":[
+              {"input_method":"mouse","key":"MOUSE_LEFT"}]},
+            {"id":"FP3D_ATTACK","category":"FP3D","version":2,"bindings":[
+              {"input_method":"mouse","key":"MOUSE_LEFT_PRESSED"}]}
+        ])";
+    }
+    inp_mngr = input_manager();
+    inp_mngr.init();
+    CHECK( inp_mngr.get_input_for_action( language_action ) ==
+           std::vector<input_event>{ left_down, left_up, keyboard, character_key, gamepad_key } );
+
+    for( const char *name : { "DEFAULTMODE", "MODERN_2D", "FP3D", "SAVE_BROWSER" } ) {
+        CAPTURE( name );
+        input_context ctxt( name );
+        ctxt.register_action( "SELECT" );
+        CHECK( ctxt.input_to_action( left_up ) == "SELECT" );
+        CHECK( ctxt.input_to_action( left_down ) == "ERROR" );
+        CHECK( ctxt.input_to_action( ui_callback ) == "ERROR" );
+        CHECK( ctxt.input_to_action( keyboard ) == language_action );
+        CHECK( ctxt.input_to_action( character_key ) == language_action );
+        CHECK( ctxt.input_to_action( gamepad_key ) == language_action );
+        input_event select_callback = ui_callback;
+        select_callback.text = "SELECT";
+        CHECK( ctxt.input_to_action( select_callback ) == "SELECT" );
+    }
+
+    CHECK( fp3d_input::context().input_to_action( left_down ) == "FP3D_ATTACK" );
+    fp3d_input::gestures gestures;
+    CHECK( gestures.mouse_button( SDL_BUTTON_LEFT, true, 1 ) );
+    CHECK( gestures.poll( 1 ) == "FP3D_ATTACK" );
+    CHECK( gestures.mouse_button( SDL_BUTTON_LEFT, false, 2 ) );
+}
+
 TEST_CASE( "SDL3 gamepad input retains millisecond delays on the nanosecond event clock",
            "[sdl_gamepad_timing][nogame]" )
 {
@@ -351,6 +425,24 @@ TEST_CASE( "modern_2d_wheel_zooms_only_in_the_modern_profile", "[fp3d][modern_2d
         CHECK( gameplay.is_registered_action( action ) );
         CHECK( gameplay.input_to_action( wheel ) != action );
     }
+}
+
+TEST_CASE( "classic gameplay bindings list native actions separately from both modern editors",
+           "[fp3d][input][realtime_classic_bindings]" )
+{
+    auto classic = get_default_mode_input_context();
+    auto modern2d = fp3d_input::modern_2d_context();
+    auto modern3d = fp3d_input::context();
+    for( const std::string action : { "UP", "open", "wield", "HELP_KEYBINDINGS" } ) {
+        CAPTURE( action );
+        CHECK( classic.is_registered_action( action ) );
+    }
+    CHECK_FALSE( classic.is_registered_action( "MODERN_2D_NORTH" ) );
+    CHECK_FALSE( classic.is_registered_action( "FP3D_FORWARD" ) );
+    CHECK( modern2d.is_registered_action( "MODERN_2D_NORTH" ) );
+    CHECK_FALSE( modern2d.is_registered_action( "wield" ) );
+    CHECK( modern3d.is_registered_action( "FP3D_FORWARD" ) );
+    CHECK_FALSE( modern3d.is_registered_action( "wield" ) );
 }
 
 TEST_CASE( "fp3d_control_profiles_are_independent_and_rebindable", "[fp3d][input]" )

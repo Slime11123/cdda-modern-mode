@@ -29,7 +29,16 @@
 #include "coordinates.h"
 #include "creature.h"
 #include "creature_tracker.h"
+#include "avatar.h"
+#include "realtime_regions.h"
 #include "realtime_collision.h"
+#include "realtime_monster_motion.h"
+#include "realtime_monster_scope.h"
+#if defined(TILES) && defined(ENABLE_FP3D)
+#include "fp3d_peer_impacts.h"
+#include "fp3d_projectile_fx.h"
+#endif
+#include "realtime_sight.h"
 #include "damage.h"
 #include "debug.h"
 #include "dispersion.h"
@@ -303,6 +312,14 @@ static bool sting_shoot( monster *z, Creature *target, damage_instance &dam, flo
         }
         return false;
     }
+}
+
+static bool native_skill( const monster &z, const std::string &name,
+                          realtime::audited_monster_effect effect )
+{
+    return get_creature_tracker().continuous_projection() && !z.is_hallucination() &&
+           z.type->special_attacks.count( name ) && realtime::original_attack_template( name ) &&
+           realtime::original_monster_effect( *z.type, effect );
 }
 
 bool mattack::none( monster * )
@@ -661,6 +678,12 @@ bool mattack::shriek_stun( monster *z )
         if( target == nullptr ) {
             continue;
         }
+#if defined(TILES) && defined(ENABLE_FP3D)
+        if( native_skill( *z, "SHRIEK_STUN", realtime::audited_monster_effect::shock ) ) {
+            fp3d_multiplayer::render_native_strike( get_map(), z->pos_bub(), target->pos_bub(),
+                    fp3d_projectile_fx::kind::surge );
+        }
+#endif
         if( one_in( dist / 2 ) && !target->is_immune_effect( effect_deaf ) ) {
             target->add_effect( effect_dazed, rng( 1_minutes, 2_minutes ), false, rng( 1, ( 15 - dist ) / 3 ) );
         }
@@ -720,6 +743,11 @@ bool mattack::acid( monster *z )
     proj.range = 10;
     proj.proj_effects.insert( ammo_effect_NO_OVERSHOOT );
     dealt_projectile_attack dealt;
+#if defined(TILES) && defined(ENABLE_FP3D)
+    const fp3d_projectile_fx::scoped_shot visual( z,
+            native_skill( *z, "ACID", realtime::audited_monster_effect::splash ) ?
+            std::make_optional( fp3d_projectile_fx::kind::death_splash ) : std::nullopt );
+#endif
     projectile_attack( dealt, proj, z->pos_bub(), target->pos_bub(),
                        dispersion_sources{ 5400 }, z );
     const tripoint_bub_ms &hitp = dealt.end_point ;
@@ -762,6 +790,12 @@ bool mattack::acid_barf( monster *z )
 
     z->mod_moves( -to_moves<int>( 1_seconds ) * 0.8 );
     // Make sure it happens before uncanny dodge
+#if defined(TILES) && defined(ENABLE_FP3D)
+    if( native_skill( *z, "ACID_BARF", realtime::audited_monster_effect::splash ) ) {
+        fp3d_multiplayer::render_native_strike( get_map(), z->pos_bub(), target->pos_bub(),
+                fp3d_projectile_fx::kind::death_splash );
+    }
+#endif
     here.add_field( target->pos_bub(), fd_acid, 1 );
 
     bodypart_id hit = target->get_random_body_part();
@@ -998,6 +1032,12 @@ bool mattack::boomer( monster *z )
     if( u_see ) {
         add_msg( m_warning, _( "The %s spews bile!" ), z->name() );
     }
+#if defined(TILES) && defined(ENABLE_FP3D)
+    if( native_skill( *z, "BOOMER", realtime::audited_monster_effect::splash ) ) {
+        fp3d_multiplayer::render_native_strike( get_map(), z->pos_bub(), target->pos_bub(),
+                fp3d_projectile_fx::kind::death_splash, &line );
+    }
+#endif
     for( tripoint_bub_ms &i : line ) {
         here.add_field( i, fd_bile, 1.0f );
         // If bile hit a solid tile, return.
@@ -1041,6 +1081,12 @@ bool mattack::boomer_glow( monster *z )
     if( u_see ) {
         add_msg( m_warning, _( "The %s spews bile!" ), z->name() );
     }
+#if defined(TILES) && defined(ENABLE_FP3D)
+    if( native_skill( *z, "BOOMER_GLOW", realtime::audited_monster_effect::splash ) ) {
+        fp3d_multiplayer::render_native_strike( get_map(), z->pos_bub(), target->pos_bub(),
+                fp3d_projectile_fx::kind::death_splash, &line );
+    }
+#endif
     for( tripoint_bub_ms &i : line ) {
         here.add_field( i, fd_bile, 1 );
         if( here.impassable( i ) ) {
@@ -1495,6 +1541,12 @@ bool mattack::vine( monster *z )
     for( const tripoint_bub_ms &dest : here.points_in_radius( z->pos_bub(), 1 ) ) {
         Creature *critter = creatures.creature_at( dest );
         if( critter != nullptr && z->attitude_to( *critter ) == Creature::Attitude::HOSTILE ) {
+#if defined(TILES) && defined(ENABLE_FP3D)
+            if( native_skill( *z, "VINE", realtime::audited_monster_effect::lash ) ) {
+                fp3d_multiplayer::render_native_strike( get_map(), z->pos_bub(), critter->pos_bub(),
+                        fp3d_projectile_fx::kind::lash );
+            }
+#endif
             if( critter->uncanny_dodge() ) {
                 return true;
             }
@@ -1560,6 +1612,11 @@ bool mattack::spit_sap( monster *z )
     proj.proj_effects.insert( ammo_effect_APPLY_SAP );
     proj.impact.add_damage( damage_acid, rng( 5, 10 ) );
     dealt_projectile_attack atk;
+#if defined(TILES) && defined(ENABLE_FP3D)
+    const fp3d_projectile_fx::scoped_shot visual( z,
+            native_skill( *z, "SPIT_SAP", realtime::audited_monster_effect::sap ) ?
+            std::make_optional( fp3d_projectile_fx::kind::sap ) : std::nullopt );
+#endif
     projectile_attack( atk, proj, z->pos_bub(), target->pos_bub(), dispersion_sources{ 150 }, z );
 
     return true;
@@ -1896,11 +1953,28 @@ bool mattack::fungus_growth( monster *z )
     return false;
 }
 
+static Character &fungal_target( monster &source, const std::string &skill )
+{
+    Character *chosen = &get_player_character();
+    if( native_skill( source, skill, realtime::audited_monster_effect::fling ) ) {
+        for( const auto &entry : realtime::online_guests() ) {
+            avatar *guest = entry.second;
+            if( guest && !guest->is_dead_state() && guest->posz() == source.posz() &&
+                get_map().inbounds( guest->pos_abs() ) &&
+                ( chosen->is_dead_state() || chosen->posz() != source.posz() ||
+                  rl_dist( source.pos_abs(), guest->pos_abs() ) < rl_dist( source.pos_abs(), chosen->pos_abs() ) ) ) {
+                chosen = guest;
+            }
+        }
+    }
+    return *chosen;
+}
+
 bool mattack::fungus_sprout( monster *z )
 {
     // To avoid map shift weirdness
     bool push_player = false;
-    Character &player_character = get_player_character();
+    Character &player_character = fungal_target( *z, "FUNGUS_SPROUT" );
     for( const tripoint_bub_ms &dest : get_map().points_in_radius( z->pos_bub(), 1 ) ) {
         if( player_character.pos_bub() == dest ) {
             push_player = true;
@@ -1912,7 +1986,7 @@ bool mattack::fungus_sprout( monster *z )
 
     if( push_player ) {
         const units::angle angle = coord_to_angle( z->pos_bub(), player_character.pos_bub() );
-        add_msg( m_bad, _( "You're shoved away as a fungal wall grows!" ) );
+        player_character.add_msg_if_player( m_bad, _( "You're shoved away as a fungal wall grows!" ) );
         g->fling_creature( &player_character, angle, rng( 10, 50 ) );
     }
 
@@ -1992,7 +2066,7 @@ static bool fungus_fortify_impl( monster *z, Character &player_character,
         }
     }
     if( push_player ) {
-        add_msg( m_bad, _( "You're shoved away as a fungal hedgerow grows!" ) );
+        player_character.add_msg_if_player( m_bad, _( "You're shoved away as a fungal hedgerow grows!" ) );
         g->fling_creature( &player_character, coord_to_angle( z->pos_bub(), player_character.pos_bub() ),
                            rng( 10,
                                 50 ) );
@@ -2065,7 +2139,7 @@ static bool fungus_fortify_impl( monster *z, Character &player_character,
 
 bool mattack::fungus_fortify( monster *z )
 {
-    return fungus_fortify_impl( z, get_player_character(), std::nullopt );
+    return fungus_fortify_impl( z, fungal_target( *z, "FUNGUS_FORTIFY" ), std::nullopt );
 }
 
 bool mattack::fungal_trail( monster *z )
@@ -2819,6 +2893,12 @@ bool mattack::tazer( monster *z )
         return false;
     }
 
+#if defined(TILES) && defined(ENABLE_FP3D)
+    if( native_skill( *z, "TAZER", realtime::audited_monster_effect::shock ) ) {
+        fp3d_multiplayer::render_native_strike( get_map(), z->pos_bub(), target->pos_bub(),
+                fp3d_projectile_fx::kind::surge );
+    }
+#endif
     taze( z, target );
     return true;
 }
@@ -3427,8 +3507,19 @@ bool mattack::lunge( monster *z )
             if( dist > 4 || !z->sees( here, *target ) ) {
                 return false;
             }
-            z->mod_moves( z->get_speed() * 2.0 );
-            if( seen ) {
+            const auto attack = z->type->special_attacks.find( "LUNGE" );
+            const bool continuous = get_creature_tracker().continuous_projection() &&
+                                    attack != z->type->special_attacks.end() &&
+                                    realtime::original_monster_attack( *z, *attack->second,
+                                            realtime::audited_monster_effect::lunge );
+            if( continuous ) {
+                if( !realtime::begin_native_lunge( *z, *target ) ) {
+                    return false;
+                }
+            } else {
+                z->mod_moves( z->get_speed() * 2.0 );
+            }
+            if( seen && ( !continuous || get_player_view().sees( here, *target ) ) ) {
                 add_msg( _( "The %1$s lunges for %2$s!" ), z->name(), target->disp_name() );
             }
             return true;
@@ -3446,11 +3537,16 @@ bool mattack::lunge( monster *z )
 
     bodypart_id hit = target->get_random_body_part();
     damage_instance dam_inst = damage_instance( damage_bash, rng( 3, 7 ) );
+    const Character *const recipient = target->as_character();
+    const bool hide_source = recipient && recipient->is_avatar() &&
+                             get_creature_tracker().continuous_projection() &&
+                             !realtime::sees_creature_sprite( *recipient, here, *z );
+    const std::string name = hide_source ? _( "Something" ) : z->name();
 
     // Can we dodge the attack? Uses player dodge function % chance (melee.cpp)
     if( target->dodge_check( z, hit, dam_inst ) ) {
         target->add_msg_player_or_npc( _( "The %1$s lunges at you, but you sidestep it!" ),
-                                       _( "The %1$s lunges at <npcname>, but they sidestep it!" ), z->name() );
+                                       _( "The %1$s lunges at <npcname>, but they sidestep it!" ), name );
         target->on_dodge( z, z->type->melee_skill );
         return true;
     }
@@ -3463,11 +3559,11 @@ bool mattack::lunge( monster *z )
         target->add_msg_player_or_npc( msg_type,
                                        _( "The %1$s lunges at your %2$s, battering it for %3$d damage!" ),
                                        _( "The %1$s lunges at <npcname>'s %2$s, battering it for %3$d damage!" ),
-                                       z->name(), body_part_name( hit ), dam );
+                                       name, body_part_name( hit ), dam );
     } else {
         target->add_msg_player_or_npc( _( "The %1$s lunges at your %2$s, but your armor prevents injury!" ),
                                        _( "The %1$s lunges at <npcname>'s %2$s, but their armor prevents injury!" ),
-                                       z->name(),
+                                       name,
                                        body_part_name_accusative( hit ) );
     }
     if( one_in( 6 ) ) {
@@ -4147,6 +4243,12 @@ bool mattack::flesh_tendril( monster *z )
 
     if( distance_to_target <= 1 ) {
         if( one_in( 8 ) ) {
+#if defined(TILES) && defined(ENABLE_FP3D)
+            if( native_skill( *z, "FLESH_TENDRIL", realtime::audited_monster_effect::lash ) ) {
+                fp3d_multiplayer::render_native_strike( get_map(), z->pos_bub(), target->pos_bub(),
+                        fp3d_projectile_fx::kind::lash );
+            }
+#endif
             g->fling_creature( target, coord_to_angle( z->pos_bub(), target->pos_bub() ),
                                z->type->melee_sides * z->type->melee_dice * 3 );
         } else {
@@ -4329,6 +4431,12 @@ bool mattack::bio_op_impale( monster *z )
         return false;
     }
 
+#if defined(TILES) && defined(ENABLE_FP3D)
+    if( native_skill( *z, "BIO_OP_IMPALE", realtime::audited_monster_effect::impale ) ) {
+        fp3d_multiplayer::render_native_strike( get_map(), z->pos_bub(), target->pos_bub(),
+                fp3d_projectile_fx::kind::spike );
+    }
+#endif
     const bool seen = get_player_view().sees( here, *z );
     Character *foe = dynamic_cast< Character * >( target );
     if( seen ) {

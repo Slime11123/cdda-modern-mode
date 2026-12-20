@@ -28,6 +28,7 @@
 #include "npc.h"
 #include "output.h"
 #include "profession.h"
+#include "realtime_spell_cast.h"
 #include "scenario.h"
 #include "string_formatter.h"
 #include "talker.h"
@@ -161,6 +162,76 @@ bool health_steps( const JsonArray &steps, unsigned depth = 0 )
     return true;
 }
 #endif
+
+// A script ID is not a permission. Verify the loaded failure definition,
+// including its condition, before a remote cast may enter the interpreter.
+std::set<effect_on_condition_id> verified_spell_failures;
+
+bool local_failure_condition( const JsonObject &test, unsigned depth = 0 )
+{
+    test.allow_omitted_members();
+    if( depth > 3 || test.size() != 1 ) {
+        return false;
+    }
+    if( test.has_string( "u_has_trait" ) || test.has_string( "u_has_flag" ) ||
+        test.has_string( "u_has_effect" ) ) {
+        return true;
+    }
+    if( test.has_object( "not" ) ) {
+        return local_failure_condition( test.get_object( "not" ), depth + 1 );
+    }
+    if( test.has_array( "and" ) ) {
+        const auto terms = test.get_array( "and" );
+        if( terms.size() > 8 ) {
+            return false;
+        }
+        for( const JsonValue term : terms ) {
+            if( !term.test_object() || !local_failure_condition( term.get_object(), depth + 1 ) ) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if( !test.has_object( "x_in_y_chance" ) ) {
+        return false;
+    }
+    const auto chance = test.get_object( "x_in_y_chance" );
+    chance.allow_omitted_members();
+    if( chance.size() != 2 || !chance.has_int( "x" ) || chance.get_int( "x" ) != 1 ||
+        !chance.has_object( "y" ) ) {
+        return false;
+    }
+    const auto denominator = chance.get_object( "y" );
+    denominator.allow_omitted_members();
+    if( denominator.size() != 1 || !denominator.has_array( "math" ) ) {
+        return false;
+    }
+    const auto expression = denominator.get_array( "math" );
+    return expression.size() == 1 && expression.has_string( 0 ) &&
+           expression.get_string( 0 ) == "10 - u_vitamin('vitamin_afs_maintained_powers')";
+}
+
+bool local_failure_steps( const JsonArray &steps )
+{
+    if( steps.size() != 1 || !steps.has_object( 0 ) ) {
+        return false;
+    }
+    const auto step = steps.get_object( 0 );
+    step.allow_omitted_members();
+    if( step.size() != 1 ) {
+        return false;
+    }
+    if( step.has_string( "u_lose_effect" ) ) {
+        return true;
+    }
+    if( !step.has_array( "math" ) ) {
+        return false;
+    }
+    const auto math = step.get_array( "math" );
+    return math.size() == 3 && math.has_string( 0 ) && math.has_string( 1 ) && math.has_string( 2 ) &&
+           math.get_string( 0 ) == "u_pain()" && math.get_string( 1 ) == "+=" &&
+           math.get_string( 2 ) == "rand(2)";
+}
 
 bool craft_expression( const JsonObject &obj, bool condition )
 {
@@ -297,6 +368,14 @@ void effect_on_condition::load( const JsonObject &jo, std::string_view src )
         }
     }
 #endif
+    verified_spell_failures.erase( id );
+    if( type == eoc_type::ACTIVATION && !global && !was_loaded && !jo.has_member( "copy-from" ) &&
+        !has_deactivate_condition && !has_false_effect && jo.has_array( "effect" ) &&
+        local_failure_steps( jo.get_array( "effect" ) ) &&
+        ( !has_condition || ( jo.has_object( "condition" ) &&
+                               local_failure_condition( jo.get_object( "condition" ) ) ) ) ) {
+        verified_spell_failures.insert( id );
+    }
     realtime_craft_compatible = type == eoc_type::ACTIVATION && !global && !was_loaded &&
                                 !jo.has_member( "copy-from" ) && !has_deactivate_condition && craft_activation( jo );
 }
@@ -715,8 +794,17 @@ bool peer_self_scripts( const std::vector<effect_on_condition_id> &effects )
 }
 #endif
 
+bool realtime::peer_failure_scripts( const std::vector<effect_on_condition_id> &effects )
+{
+    return effects.size() <= 32 && std::all_of( effects.begin(), effects.end(),
+    []( const effect_on_condition_id &id ) {
+        return id.is_valid() && verified_spell_failures.count( id );
+    } );
+}
+
 void effect_on_conditions::reset()
 {
+    verified_spell_failures.clear();
 #if defined(TILES)
     verified_health_scripts.clear();
 #endif

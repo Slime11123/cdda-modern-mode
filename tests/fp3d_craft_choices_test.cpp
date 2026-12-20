@@ -223,6 +223,8 @@ TEST_CASE( "guest_native_craft_choices_commit_only_the_current_offer",
         actor->learn_recipe( &*recipe );
         actor->set_skill_level( skill_id( "tailor" ), 10 );
     }
+    guest.setID( character_id( 75361 ) );
+    other.setID( character_id( 75362 ) );
     guest.setpos( here, origin );
     other.setpos( here, supplies + point::east );
     here.ter_set( origin, ter_str_id( "t_floor" ) );
@@ -272,6 +274,94 @@ TEST_CASE( "guest_native_craft_choices_commit_only_the_current_offer",
     CHECK_FALSE( guest.activity );
     CHECK( ground( origin, cord ) == cords );
     CHECK( ground( supplies, thread ) == 300 );
+    SECTION( "the workbench remembers only this actor's recipe and binds projects to the fixture" ) {
+        const auto tile = origin + point::south;
+        const auto pos = here.get_abs( tile );
+        const furn_str_id table( "f_tourist_table" );
+        here.ter_set( tile, ter_str_id( "t_floor" ) );
+        here.furn_set( tile, table );
+        here.build_map_cache( 0, true );
+        here.update_visibility_cache( 0 );
+        const auto browse = R"({"verb":"browse","workbench":true,"x":)" + std::to_string( pos.x() ) +
+                            R"(,"y":)" + std::to_string( pos.y() ) + R"(,"z":0})";
+        const auto read = [&]( const std::string &payload ) {
+            inventory_snapshot menu;
+            REQUIRE( menu.read( request( server, guest, here, payload ) ) );
+            return menu;
+        };
+        const auto host_recipe = host.lastrecipe;
+        auto bench = read( browse );
+        REQUIRE( bench.bench );
+        REQUIRE( bench.bench->portable );
+        REQUIRE_FALSE( bench.bench->batch );
+        if( cords == 6 ) {
+            bench.bench_request( true );
+            REQUIRE_FALSE( bench.pending.empty() );
+            here.furn_set( tile, furn_str_id::NULL_ID() );
+            here.furn_set( tile, table );
+            CHECK_FALSE( read( bench.pending ).feedback.empty() );
+            CHECK( here.furn( tile ).id() == table );
+            bench = read( browse );
+            bench.bench_request( true );
+            REQUIRE_FALSE( read( bench.pending ).bench );
+            CHECK_FALSE( here.has_furn( tile ) );
+            CHECK( ground( tile, itype_id( "tourist_table" ) ) == 1 );
+            CHECK_FALSE( read( bench.pending ).feedback.empty() );
+            CHECK( ground( tile, itype_id( "tourist_table" ) ) == 1 );
+        } else {
+            bench.recipe_request( recipe, 1, true );
+            REQUIRE( bench.read_craft_offer( request( server, guest, here, std::exchange( bench.pending, {} ) ) ) );
+            bench.answer_craft( index( cord ) );
+            const auto started = read( bench.pending );
+            REQUIRE( guest.activity.id() == activity_id( "ACT_CRAFT" ) );
+            REQUIRE( started.bench );
+            CHECK( started.bench->last == recipe );
+            CHECK( started.bench->batch == 1 );
+            CHECK( ground( origin, cord ) == 6 );
+            guest.cancel_activity();
+            bench = read( browse );
+            REQUIRE( bench.bench );
+            REQUIRE( bench.bench->projects.size() == 1 );
+            const auto project = bench.bench->projects.front();
+            REQUIRE( server.items[project].pos_abs() == pos );
+            other.setpos( here, tile + point::east );
+            other.recalc_sight_limits();
+            here.build_map_cache( 0, true );
+            here.update_visibility_cache( 0 );
+            inventory_session rival;
+            inventory_snapshot rival_bench;
+            REQUIRE( rival_bench.read( request( rival, other, here, browse ) ) );
+            REQUIRE( rival_bench.bench );
+            REQUIRE( rival_bench.bench->projects.size() == 1 );
+            rival_bench.request( rival_bench.bench->projects.front(), "bench_resume" );
+            bench.request( project, "bench_resume" );
+            REQUIRE( read( bench.pending ).feedback.empty() );
+            REQUIRE( guest.activity.id() == activity_id( "ACT_CRAFT" ) );
+            inventory_snapshot blocked;
+            REQUIRE( blocked.read( request( rival, other, here, rival_bench.pending ) ) );
+            REQUIRE_FALSE( blocked.feedback.empty() );
+            CHECK_FALSE( other.activity );
+            CHECK( guest.activity.id() == activity_id( "ACT_CRAFT" ) );
+            other.setpos( here, supplies + point::east );
+            guest.cancel_activity();
+            bench = read( browse );
+            bench.bench_request( false );
+            REQUIRE_FALSE( bench.pending.empty() );
+            const auto restarted = read( bench.pending );
+            INFO( restarted.feedback );
+            REQUIRE( restarted.activity_started );
+            REQUIRE( guest.activity.id() == activity_id( "ACT_CRAFT" ) );
+            CHECK( ground( origin, cord ) == 0 );
+            CHECK( ground( supplies, thread ) == 300 );
+            CHECK( guest.activity.targets.front().pos_abs() == pos );
+            guest.cancel_activity();
+            CHECK_FALSE( read( bench.pending ).feedback.empty() );
+            CHECK_FALSE( guest.activity );
+        }
+        CHECK( host.lastrecipe == host_recipe );
+        CHECK_FALSE( host.activity );
+        CHECK_FALSE( other.activity );
+    }
     SECTION( "cancel does not use stock" ) {
         client.answer_craft( -1 );
         inventory_snapshot response;

@@ -89,6 +89,15 @@ class keybindings_ui : public cataimgui::window
 };
 
 static const std::string default_context_id( "default" );
+static const std::string language_toggle_action( "toggle_language_to_en" );
+
+static bool accepts_action_input( const std::string &action, input_event_t type )
+{
+    // This global action is present in every context. An old mouse binding must
+    // not steal a click from a map, menu, or other control.
+    return action != language_toggle_action || type == input_event_t::keyboard_char ||
+           type == input_event_t::keyboard_code || type == input_event_t::gamepad;
+}
 
 template <class T1, class T2>
 struct ContainsPredicate {
@@ -105,6 +114,9 @@ struct ContainsPredicate {
 bool input_context::action_uses_input( const std::string &action_id,
                                        const input_event &event ) const
 {
+    if( !accepts_action_input( action_id, event.type ) ) {
+        return false;
+    }
     const auto &events = inp_mngr.get_action_attributes( action_id, category ).input_events;
     return std::find( events.begin(), events.end(), event ) != events.end();
 }
@@ -204,19 +216,14 @@ const std::string &input_context::input_to_action( const input_event &inp ) cons
 {
 #if defined(TILES) && defined(ENABLE_FP3D)
     // Buttons can invoke registered callback actions even without a key binding.
-    if( inp.type == input_event_t::error && !inp.text.empty() && is_registered_action( inp.text ) ) {
+    if( inp.type == input_event_t::error && !inp.text.empty() && is_registered_action( inp.text ) &&
+        accepts_action_input( inp.text, inp.type ) ) {
         return inp.text;
     }
 #endif
-    for( const std::string &elem : registered_actions ) {
-        const std::string &action = elem;
-        const std::vector<input_event> &check_inp = inp_mngr.get_input_for_action( action, category );
-
-        // Does this action have our queried input event in its keybindings?
-        for( const input_event &check_inp_i : check_inp ) {
-            if( check_inp_i == inp ) {
-                return action;
-            }
+    for( const std::string &action : registered_actions ) {
+        if( action_uses_input( action, inp ) ) {
+            return action;
         }
     }
 #if defined(ENABLE_FP3D)
@@ -706,8 +713,8 @@ const std::string &input_context::handle_input( const int timeout )
 
         const std::string &action = input_to_action( next_action );
 
-        //Special global key to toggle language to english and back
-        if( action == "toggle_language_to_en" ) {
+        // Only a real keyboard or gamepad binding may change the global language.
+        if( action == language_toggle_action && accepts_action_input( action, next_action.type ) && g ) {
             g->toggle_language_to_en();
             ui_manager::invalidate_all_ui_adaptors();
             ui_manager::redraw_invalidated();
@@ -1184,6 +1191,12 @@ bool input_context::action_add( const std::string &name, const std::string &acti
                                   .allow_anykey( true )
                                   .query()
                                   .evt;
+
+    if( !accepts_action_input( action_id, new_event.type ) ) {
+        popup_getkey( fp3d_ui::text( "The language shortcut requires a keyboard or gamepad button.",
+                                   "语言切换快捷键只能使用键盘或手柄按键。" ) );
+        return false;
+    }
 
     if( action_uses_input( action_id, new_event )
         // Allow adding keys already used globally to local bindings

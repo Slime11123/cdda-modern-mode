@@ -16,6 +16,7 @@
 #include "fp3d_body_figure.h"
 #include "fp3d_status_icons.h"
 #include "fp3d_realtime_2d_pose.h"
+#include "fp3d_ultica_walk.h"
 #include "fp3d_main_menu_buttons.h"
 #include "fp3d_menu_prewarm.h"
 #include "fp3d_compositor.h"
@@ -486,10 +487,13 @@ static void WinCreate()
     // Common flags used for fulscreen and for windowed
     SDL_WindowFlags window_flags = 0;
 #if defined(_WIN32) && defined(ENABLE_FP3D)
+    const bool demo_window = std::getenv( "CDDA_NATIVE_MENU_DEMO" ) != nullptr;
     if( const char *hidden = std::getenv( "CDDA_FP3D_QA_HIDDEN_TITLE" );
-        hidden && std::strcmp( hidden, "1" ) == 0 ) {
+        demo_window || ( hidden && std::strcmp( hidden, "1" ) == 0 ) ) {
         window_flags |= SDL_WINDOW_HIDDEN;
     }
+#else
+    constexpr bool demo_window = false;
 #endif
     WindowWidth = TERMINAL_WIDTH * fontwidth * scaling_factor;
     WindowHeight = TERMINAL_HEIGHT * fontheight * scaling_factor;
@@ -497,7 +501,9 @@ static void WinCreate()
 
 #if !defined(__ANDROID__) && !defined(EMSCRIPTEN)
     const auto fullscreen_mode = get_option<std::string>( "FULLSCREEN" );
-    if( fullscreen_mode == "fullscreen" ) {
+    if( demo_window ) {
+        fullscreen = false;
+    } else if( fullscreen_mode == "fullscreen" ) {
         fullscreen = true;
         // It still minimizes, but the screen size is not set to 0 to cause
         // division by zero
@@ -572,7 +578,7 @@ static void WinCreate()
     throwErrorIf( format == SDL_PIXELFORMAT_UNKNOWN, "SDL_GetWindowPixelFormat failed" );
     std::string renderer_name;
 #if defined(_WIN32)
-    // The isolated title demo uses SDL's headless video driver, which has no GPU window.
+    // Only the dummy driver lacks a native window for GPU acceleration.
     const bool use_gpu_renderer = SDL_strcmp( SDL_GetCurrentVideoDriver(), "dummy" ) != 0;
     bool software_renderer = !use_gpu_renderer;
     if( use_gpu_renderer ) {
@@ -598,7 +604,7 @@ static void WinCreate()
 
         renderer.reset( SDL_CreateRenderer( ::window.get(),
                                            renderer_name.c_str() ) );
-        if( use_gpu_renderer ) {
+        if( use_gpu_renderer && !demo_window ) {
             throwErrorIf( !renderer || !SDL_GetGPURendererDevice( renderer.get() ),
                           "SDL3 GPU renderer initialization failed" );
         }
@@ -619,7 +625,7 @@ static void WinCreate()
                           "Failed to initialize accelerated renderer, falling back to software rendering" ) ) {
             software_renderer = true;
         } else if( !SetupRenderTarget() ) {
-            throwErrorIf( use_gpu_renderer, "SDL3 GPU display target initialization failed" );
+            throwErrorIf( use_gpu_renderer && !demo_window, "SDL3 GPU display target initialization failed" );
             dbg( D_ERROR ) <<
                            "Failed to initialize display buffer under accelerated rendering, falling back to software rendering.";
             software_renderer = true;
@@ -836,6 +842,16 @@ static void refresh_display_impl( [[maybe_unused]] bool realtime_frame )
     }
 
 #if defined(ENABLE_FP3D)
+    if( menu_demo_worker_mode ) {
+        // The worker schedules terrain draws itself. No swapchain present,
+        // gameplay FPS limiter or vsync wait is needed for this target.
+        needupdate = false;
+        lastupdate = SDL_GetTicks();
+        // The worker captures the terrain before the normal compose pass.
+        fp3d_compositor::draw_tile_tracers();
+        menu_record_worker_frame();
+        return;
+    }
     refresh_renderer_vsync();
     const int fps_limit = get_option<int>( "FP3D_FPS_LIMIT" );
     const Uint64 now_ns = SDL_GetTicksNS();
@@ -879,10 +895,6 @@ static void refresh_display_impl( [[maybe_unused]] bool realtime_frame )
     lastupdate = SDL_GetTicks();
 #if defined(ENABLE_FP3D)
     fp3d_regression::turn_probe display_probe( "display_prepare" );
-#endif
-    // The isolated demonstration process streams native CDDA tile frames.
-#if defined(ENABLE_FP3D)
-    menu_demo_publish_worker_frame();
 #endif
     // Select default target (the window), copy rendered buffer
     // there, present it, select the buffer as target again.
@@ -1238,6 +1250,7 @@ static std::optional<std::pair<tripoint_abs_omt, std::string>> get_mission_arrow
 // The guest does not have a local world. Scope all terrain and neighbour
 // queries to the surveyed cells while the native map texture is drawn.
 static thread_local const std::map<tripoint_abs_omt, oter_id> *peer_terrain = nullptr;
+static thread_local const std::map<tripoint_abs_omt, int> *peer_vision = nullptr;
 
 SDL_Texture_Ptr fp3d_multiplayer::inventory_snapshot::map_texture(
     const tripoint_abs_omt &center, int radius ) const
@@ -1246,6 +1259,8 @@ SDL_Texture_Ptr fp3d_multiplayer::inventory_snapshot::map_texture(
         return {};
     }
     restore_on_out_of_scope reset( peer_terrain );
+    restore_on_out_of_scope reset_vision( peer_vision );
+    peer_vision = &atlas_vision;
     peer_terrain = &terrain_ids;
     return overmap_tilecontext->overmap_texture( center, radius );
 }
@@ -1323,7 +1338,9 @@ std::pair<std::string, bool> cata_tiles::get_omt_id_rotation_and_subtile(
     }
 
 #if defined(ENABLE_FP3D)
-    const auto vision = peer_terrain ? om_vision_level::full : overmap_buffer.seen( omp );
+    const auto vision = peer_vision ? ( peer_vision->count( omp ) ?
+                        static_cast<om_vision_level>( peer_vision->at( omp ) ) : om_vision_level::full ) :
+                        overmap_buffer.seen( omp );
 #else
     const auto vision = overmap_buffer.seen( omp );
 #endif
@@ -6998,9 +7015,18 @@ void catacurses::init_interface()
     }
 #if defined(ENABLE_FP3D)
     if( std::getenv( "CDDA_NATIVE_MENU_DEMO" ) ) {
-        if( const char *id = std::getenv( "CDDA_NATIVE_MENU_TILESET" ); id && *id ) {
-            get_options().get_option( "TILES" ).setValue( id );
+        // A compatible pack is needed for the native creature walk rigs.
+        // This runs only in the child process, before the renderer loads the tiles.
+        const char *id = std::getenv( "CDDA_NATIVE_MENU_TILESET" );
+        const char *fallback = "UltimateCataclysm";
+        const char *chosen = id && ( std::string_view( id ) == "UNDEAD_PEOPLE_BASE" ||
+                                     fp3d_creature_walk::is_ultica( id ) ) ? id : fallback;
+        get_options().get_option( "TILES" ).setValue( chosen );
+        if( get_option<std::string>( "TILES" ) != chosen ) {
+            get_options().get_option( "TILES" ).setValue( fallback );
         }
+        get_options().get_option( "USE_TILES" ).setValue( "true" );
+        use_tiles = true;
         use_far_tiles = false;
     }
 #endif
@@ -7321,6 +7347,15 @@ input_event input_manager::get_input_event( const keyboard_mode preferred_keyboa
             if( last_input.type != input_event_t::error ) {
                 break;
             }
+#if defined(_WIN32) && defined(ENABLE_FP3D)
+            // Wake just the title's idle wait when a complete new frame is
+            // available. Input still has priority and other menus keep their timeout.
+            if( title_link_input && main_menu_demo_active &&
+                fp3d_menu::new_shared_frame( menu_shm_peek_seq(), menu_shm_last_seq ) ) {
+                last_input.type = input_event_t::timeout;
+                break;
+            }
+#endif
             SDL_Delay( 1 );
             timedout = endtime >= starttime + inputdelay;
             if( timedout ) {

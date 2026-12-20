@@ -11,12 +11,29 @@
 #include "cata_catch.h"
 #include "cata_scope_helpers.h"
 #include "fp3d_input.h"
+#include "fp3d_wheel_label.h"
 #include "fp3d_ui_language.h"
 #include "game.h"
 #include "input_context.h"
 #include "input.h"
 #include "rng.h"
 #include "path_info.h"
+
+TEST_CASE( "Wheel labels shrink by whole glyphs even when no text fits", "[fp3d][wheel]" )
+{
+    using fp3d_quick_menu::fit_wheel_label;
+    const auto fits = []( const std::string &label ) {
+        return utf8_width( label ) <= 9;
+    };
+    CHECK( fit_wheel_label( "车辆操作：检查 / 维修 / 拆卸 / 加油", false, fits ) == "车辆操作…" );
+    CHECK( fit_wheel_label( "开门", false, fits ) == "开门" );
+    CHECK( fit_wheel_label( "车辆零件 ×12", true, fits ) == "车辆… ×12" );
+    int calls = 0;
+    CHECK( fit_wheel_label( "A ×123", true, [&]( const std::string & ) {
+        return ++calls > 2;
+    } ) == "… ×123" );
+    CHECK( calls == 2 );
+}
 
 TEST_CASE( "fp3d_wheel_hit_regions_match_clockwise_screen_directions", "[fp3d][wheel]" )
 {

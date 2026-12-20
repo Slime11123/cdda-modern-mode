@@ -5,6 +5,15 @@
 #include "avatar.h"
 #include "calendar.h"
 #include "creature_tracker.h"
+#include "dialogue.h"
+#include "dialogue_helpers.h"
+#include "faction.h"
+#include "scoped_rng.h"
+#include "string_formatter.h"
+#include "talker.h"
+#include "translations.h"
+#include "units.h"
+#include "units_utility.h"
 #include "game.h"
 #include "map.h"
 #include "messages.h"
@@ -56,9 +65,14 @@ npc *visible_person( const avatar &you, const map &here, int npc_id,
            you.sees( here, *person ) ? person : nullptr;
 }
 }
-model capture( const avatar &you, map &here )
+model capture( const avatar &you, map &here, bool include_people )
 {
     model result;
+    const scoped_rng_restore preserve;
+    const auto origin = you.pos_abs_omt();
+    const auto duration = [&]( const time_duration &time ) {
+        return you.has_watch() ? to_string( time ) : to_string_approx( time );
+    };
     const auto append = [&]( const std::vector<mission *> &missions, int state ) {
         for( const mission *entry : missions ) {
             if( !entry ) {
@@ -69,12 +83,49 @@ model capture( const avatar &you, map &here )
             row.state = state;
             row.tracked = entry == you.get_active_mission();
             row.name = remove_color_tags( entry->name() );
-            row.description = remove_color_tags( entry->get_description() );
+            std::string description = entry->get_description();
+            if( description.find( "<reward_count:" ) != std::string::npos ) {
+                const const_dialogue d( get_const_talker_for( you ), nullptr );
+                for( const auto &reward : entry->get_likely_rewards() ) {
+                    const auto token = "<reward_count:" + reward.second.evaluate( d ) + ">";
+                    description = string_replace( description, token, string_format( "%g", reward.first.evaluate( d ) ) );
+                }
+            }
+            if( description.find( '<' ) != std::string::npos ) {
+                parse_tags( description, you, you );
+            }
+            if( state == 0 ) {
+                if( const auto progress = entry->kill_progress( you ) ) {
+                    if( !description.empty() ) {
+                        description += "\n";
+                    }
+                    description += string_format( fp3d_ui::text( "Kills: %d/%d", "击杀进度：%d/%d" ),
+                                                  progress->first, progress->second );
+                }
+            }
+            row.description = remove_color_tags( description );
+            if( entry->get_npc_id().is_valid() ) {
+                if( const auto *giver = g->find_npc( entry->get_npc_id() ) ) {
+                    std::string source = string_format( _( "Given by: %s" ), giver->disp_name() );
+                    if( const auto *faction = giver->get_faction() ) {
+                        source += "\n" + string_format( _( "Faction: %s" ), faction->name );
+                    }
+                    // A mission is not live tracking permission for its giver.
+                    if( visible_person( you, here, entry->get_npc_id().get_value(), std::nullopt ) ) {
+                        source += "\n" + string_format( _( "Map location: %s" ), giver->pos_abs_omt().to_string() );
+                    }
+                    row.description = remove_color_tags( source ) + "\n\n" + row.description;
+                }
+            }
             if( entry->has_target() ) {
                 const auto target = entry->get_target();
-                row.destination = fp3d_ui::text( "Destination: ", "目的地距离 " ) + std::to_string( square_dist( target.xy(),
-                                  you.pos_abs_omt().xy() ) ) +
-                                  fp3d_ui::text( " overmap tiles / Level difference: ", " 个大地图格 / 楼层差 " ) + std::to_string( target.z() - you.posz() );
+                const int distance = rl_dist( origin, target );
+                row.destination = string_format( _( "Target: %s" ), target.to_string() ) + "\n" +
+                                  string_format( _( "You:    %s" ), origin.to_string() ) + "\n" +
+                                  string_format( _( "Distance: %1$s tiles (%2$s)" ), distance,
+                                                 length_to_string_approx( distance * 24_meter ) ) +
+                                  fp3d_ui::text( " / Level difference: ", " / 楼层差 " ) +
+                                  std::to_string( target.z() - you.posz() );
             } else {
                 row.destination = fp3d_ui::text( "No destination set", "目的地尚未确定" );
             }
@@ -82,10 +133,14 @@ model capture( const avatar &you, map &here )
                 // The native mission stores its completion or failure time in the deadline field.
                 row.deadline = ( state == 1 ? fp3d_ui::text( "Completed: ", "完成时间：" ) :
                                  fp3d_ui::text( "Failed at: ", "失败时间：" ) ) + to_string( entry->get_deadline() );
+                if( calendar::turn >= entry->get_deadline() ) {
+                    row.deadline += "\n" + string_format( _( "%s ago" ), duration( calendar::turn - entry->get_deadline() ) );
+                }
             } else if( state == 0 && entry->has_deadline() ) {
-                row.deadline = entry->get_deadline() > calendar::turn ?
-                               fp3d_ui::text( "Time remaining: ", "剩余时间：" ) + to_string_clipped( entry->get_deadline() - calendar::turn ) :
-                               fp3d_ui::text( "Deadline reached", "已到截止时间" );
+                row.deadline = string_format( _( "Deadline: %s" ), to_string( entry->get_deadline() ) ) + "\n";
+                row.deadline += entry->get_deadline() > calendar::turn ?
+                                string_format( _( "Time remaining: %s" ), duration( entry->get_deadline() - calendar::turn ) ) :
+                                fp3d_ui::text( "Deadline reached", "已到截止时间" );
             }
             result.missions.push_back( std::move( row ) );
         }
@@ -93,7 +148,9 @@ model capture( const avatar &you, map &here )
     append( you.get_active_missions(), 0 );
     append( you.get_completed_missions(), 1 );
     append( you.get_failed_missions(), 2 );
-    result.people = capture_people( you, here );
+    if( include_people ) {
+        result.people = capture_people( you, here );
+    }
     return result;
 }
 

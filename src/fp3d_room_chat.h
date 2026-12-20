@@ -5,9 +5,15 @@
 #include <string>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <vector>
 
 union SDL_Event;
+
+namespace fp3d_eos
+{
+struct lobby_view;
+}
 
 namespace fp3d_multiplayer::chat
 {
@@ -38,6 +44,17 @@ struct line {
     std::string text;
 };
 
+// Resolved at submission against the host's own lobby. A later occupant of
+// the same nickname must never inherit an outstanding command.
+struct host_command {
+    bool kick = false;
+    std::string source;
+    std::string destination;
+    std::string error;
+};
+std::optional<host_command> parse_command( const std::string &text, const fp3d_eos::lobby_view &room );
+std::optional<host_command> take_command();
+void notice( const std::string &text );
 bool valid_text( const std::string &text );
 bool active();
 std::string bubble( std::uint64_t entity );

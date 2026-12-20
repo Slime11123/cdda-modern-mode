@@ -36,6 +36,8 @@
 #include "overmapbuffer.h"
 #include "pimpl.h"
 #include "rng.h"
+#include "realtime_player_status_clock.h"
+#include "world_simulation_settings.h"
 #include "stomach.h"
 #include "string_formatter.h"
 #include "translation.h"
@@ -233,6 +235,12 @@ static int ticks_between( const time_point &from, const time_point &to,
             ( from ) / to_turns<int>( tick_length ) );
 }
 
+std::int64_t realtime::health_seconds( const Character &who )
+{
+    const diag_value *value = who.maybe_get_value( health_seconds_key );
+    return value ? static_cast<std::int64_t>( value->dbl() ) : 0;
+}
+
 void Character::update_body( const time_point &from, const time_point &to,
                              std::optional<int> action_seconds, std::optional<time_point> status_from )
 {
@@ -254,14 +262,24 @@ void Character::update_body( const time_point &from, const time_point &to,
         return action_seconds ? calendar::periods_crossed( from, to, interval ) > 0 :
                calendar::once_every( interval );
     };
+    // Preserve partial health intervals through saves and live rate changes.
+    const bool health_clock = action_seconds && status_from && stomach.status_time() && is_avatar();
+    const std::int64_t health_before = health_clock ? realtime::health_seconds( *this ) : 0;
+    const std::int64_t health_after = health_clock ?
+                                      health_before + std::int64_t( recovery_turns ) * realtime::interaction_rate() : 0;
+    const auto health_ticks = [&]( time_duration period ) {
+        const auto seconds = to_turns<std::int64_t>( period );
+        return static_cast<int>( health_after / seconds - health_before / seconds );
+    };
+    if( health_clock ) {
+        set_value( realtime::health_seconds_key, static_cast<double>( health_after ) );
+    }
     if( status_from && stomach.status_time() ) {
         const time_point status_to = *stomach.status_time();
         update_stomach( *status_from, status_to );
         calendar::for_each_boundary( *status_from, status_to, 5_minutes, [&]( const time_point &boundary ) {
             if( !is_dead_state() ) {
                 check_nutrition_extremes_at( boundary );
-                decay_painkiller( 1 );
-                recover_pain( 1 );
             }
         } );
     } else {
@@ -284,19 +302,28 @@ void Character::update_body( const time_point &from, const time_point &to,
         if( action_seconds ) {
             calendar::for_each_boundary( from, to, 5_minutes, [&]( const time_point &boundary ) {
                 if( !is_dead_state() ) {
-                    check_needs_extremes_at( boundary, !status_from );
-                    update_needs_at( 1, boundary, !status_from );
+                    check_needs_extremes_at( boundary, !health_clock );
+                    update_needs_at( 1, boundary, !health_clock );
                 }
             } );
         } else {
             check_needs_extremes();
             update_needs( five_mins );
         }
-        regen( five_mins, !status_from );
-        // Note: mend ticks once per 5 minutes, but wants rate in TURNS, not 5 minute intervals
-        // TODO: change @ref mend to take time_duration
-        mend( five_mins * to_turns<int>( 5_minutes ) );
+        if( !health_clock ) {
+            regen( five_mins );
+            mend( five_mins * to_turns<int>( 5_minutes ) );
+        }
         activity_history.reset_activity_level();
+    }
+    for( int ticks = health_ticks( 5_minutes ); ticks > 0 && !is_dead_state(); --ticks ) {
+        realtime::check_drug_overdose( *this );
+        if( is_dead_state() ) {
+            break;
+        }
+        realtime::decay_drug_modifiers( *this, 1 );
+        regen( 1 );
+        mend( to_turns<int>( 5_minutes ) );
     }
     bool was_sleeping = get_value( "was_sleeping" ).str() == "true";
     if( in_sleep_state() && was_sleeping ) {
@@ -362,15 +389,18 @@ void Character::update_body( const time_point &from, const time_point &to,
             continue;
         }
 
+        static const vitamin_id redcells( "redcells" );
+        const bool medical = health_clock && ( v.first == vitamin_blood || v.first == redcells ||
+                                              v.first->type() == vitamin_type::DRUG );
         if( rate > 0_turns ) {
-            int qty = ticks_between( from, to, rate );
+            int qty = medical ? health_ticks( rate ) : ticks_between( from, to, rate );
             if( qty > 0 ) {
                 vitamin_mod( v.first, 0 - qty );
             }
 
         } else if( rate < 0_turns ) {
             // mutations can result in vitamins being generated (but never accumulated)
-            int qty = ticks_between( from, to, -rate );
+            int qty = medical ? health_ticks( -rate ) : ticks_between( from, to, -rate );
             if( qty > 0 ) {
                 vitamin_mod( v.first, qty );
             }

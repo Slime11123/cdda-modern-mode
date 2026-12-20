@@ -5892,9 +5892,19 @@ std::string realtime::disassembly_cargo_site( const Character &who, const item_l
         return {};
     }
     const auto *cursor = loc.veh_cursor();
-    if( !cursor || cursor->veh.is_locked || !vehicle_stationary_for_work( cursor->veh ) ||
-        ( who.in_vehicle && passenger_vehicle( get_map(), who ) != &cursor->veh ) ||
+    map &here = get_map();
+    if( !cursor || cursor->veh.is_locked ||
+        ( who.in_vehicle && passenger_vehicle( here, who ) != &cursor->veh ) ||
         !ensure_part_identity( cursor->veh, cursor->part ) ) {
+        return {};
+    }
+    // Only a seated passenger may keep working on an existing project at the
+    // same moving workbench. Loose cargo and roadside workers still require a stop.
+    if( !vehicle_stationary_for_work( cursor->veh ) &&
+        ( !who.in_vehicle || cursor->veh.vertical_velocity || cursor->veh.is_falling ||
+          cursor->veh.is_flying_in_air() || loc->typeId() != itype_disassembly ||
+          !workbench_project( who, here, loc.pos_bub( here ), loc ) ||
+          !bind_cabin_cargo( here, who, loc.pos_bub( here ) ) ) ) {
         return {};
     }
     return container_work_site( who, loc );
@@ -9225,6 +9235,13 @@ void disassemble_activity_actor::start( player_activity &act, Character &who )
         act.set_to_null();
         return;
     }
+    const bool live = who.is_avatar() && get_creature_tracker().continuous_projection() &&
+                      act.get_str_value( 0 ) == "realtime_single_disassembly";
+    if( !act.targets.back() || ( live && act.targets.back()->typeId() == itype_disassembly &&
+                                 act.targets.back()->has_var( "activity_var" ) ) ) {
+        act.set_to_null();
+        return;
+    }
     if( act.targets.back()->typeId() == itype_disassembly ) {
         act.position = act.targets.back()->get_making_batch_size();
     }
@@ -9236,6 +9253,16 @@ void disassemble_activity_actor::start( player_activity &act, Character &who )
         return;
     }
 
+    if( live && realtime::workbench_project( who, get_map(), target.pos_bub( get_map() ), target ) ) {
+        const auto site = realtime::container_work_site( who, target );
+        if( site.empty() ) {
+            act.set_to_null();
+            return;
+        }
+        // Slots 0-2 identify the disassembly mode and optional cargo mount.
+        act.str_values.resize( 4 );
+        act.str_values[3] = site;
+    }
     // Mark the item, not available for other characters
     target->set_var( "activity_var", who.name );
 
@@ -9280,6 +9307,10 @@ void disassemble_activity_actor::do_turn( player_activity &act, Character &who )
     if( who.is_avatar() && get_creature_tracker().continuous_projection() &&
         act.get_str_value( 0 ) == "realtime_single_disassembly" &&
         ( target.pos_abs().z() != who.posz() || square_dist( target.pos_abs(), who.pos_abs() ) > 1 ||
+          target->get_var( "activity_var" ) != who.name ||
+          ( !act.get_str_value( 3 ).empty() &&
+            ( who.controlling_vehicle || !realtime::workbench_project( who, here, target.pos_bub( here ), target ) ||
+              realtime::container_work_site( who, target ) != act.get_str_value( 3 ) ) ) ||
           !who.can_disassemble( *target, who.crafting_inventory() ).success() ) ) {
         who.cancel_activity();
         return;

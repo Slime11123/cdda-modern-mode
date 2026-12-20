@@ -33,6 +33,7 @@
 #include "point.h"
 #include "popup.h"
 #include "string_formatter.h"
+#include "tile_variation.h"
 #include "translations.h"
 #include "type_id.h"
 #include "ui_manager.h"
@@ -610,7 +611,11 @@ void draw_native_menu_combat_effects()
            menu_bullets.front().start + menu_bullet_frame_time <= now ) {
         menu_bullets.pop_front();
     }
-    tilecontext->void_bullet();
+    // The realtime pass may already have submitted an arrow or a stream.
+    // Do not erase it just because the older animation queue is empty.
+    if( !get_creature_tracker().continuous_projection() ) {
+        tilecontext->void_bullet();
+    }
     if( !menu_bullets.empty() && menu_bullets.front().start <= now ) {
         const auto &sample = menu_bullets.front();
         tilecontext->init_draw_bullet( sample.pos, sample.tile );
@@ -630,6 +635,7 @@ struct realtime_effect {
     char glyph;
     std::chrono::steady_clock::time_point start;
     std::chrono::milliseconds frame_time;
+    unsigned hit_sprite_seed = 0;
 };
 
 std::vector<realtime_effect> realtime_effects;
@@ -643,10 +649,11 @@ void append_realtime_effect( realtime_effect effect )
     realtime_effects.emplace_back( std::move( effect ) );
 }
 
-void queue_realtime_hit( const tripoint_abs_ms &position, const std::string &tile )
+void queue_realtime_hit( const tripoint_abs_ms &position, const std::string &tile,
+                         unsigned seed = 0 )
 {
     append_realtime_effect( { { position }, tile, '*', std::chrono::steady_clock::now(),
-                              std::chrono::milliseconds( 90 ) } );
+                              std::chrono::milliseconds( 90 ), seed } );
 }
 } // namespace
 
@@ -727,7 +734,7 @@ void game::draw_realtime_combat_effects( const map &here )
 #if defined(TILES)
             if( use_tiles && tilecontext ) {
                 if( !effect->hit_tile.empty() ) {
-                    tilecontext->init_draw_hit( pos, effect->hit_tile );
+                    tilecontext->init_draw_hit( pos, effect->hit_tile, effect->hit_sprite_seed );
                 } else {
                     tilecontext->init_draw_bullet( pos, effect->glyph == '#' ?
                                                    "animation_bullet_flame" : "animation_bullet_normal" );
@@ -856,7 +863,7 @@ void game::draw_hit_mon( const tripoint_bub_ms &p, const monster &m, const bool 
     }
 
     if( get_creature_tracker().continuous_projection() ) {
-        queue_realtime_hit( get_map().get_abs( p ), m.type->id.str() );
+        queue_realtime_hit( get_map().get_abs( p ), m.type->id.str(), tile_variation::monster_seed( m ) );
         return;
     }
     if( !use_tiles ) {
@@ -882,7 +889,7 @@ void game::draw_hit_mon( const tripoint_bub_ms &p, const monster &m, const bool 
 void game::draw_hit_mon( const tripoint_bub_ms &p, const monster &m, const bool dead )
 {
     if( get_creature_tracker().continuous_projection() ) {
-        queue_realtime_hit( get_map().get_abs( p ), m.type->id.str() );
+        queue_realtime_hit( get_map().get_abs( p ), m.type->id.str(), tile_variation::monster_seed( m ) );
         return;
     }
     draw_hit_mon_curses( p, m, u, dead );

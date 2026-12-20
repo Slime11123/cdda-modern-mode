@@ -11,17 +11,69 @@
 
 #include "fp3d_gpu_camera_math.h"
 
+class Creature;
 namespace fp3d_projectile_fx
 {
-enum class kind : unsigned { bullet, arrow, thrown, stream };
+enum class kind : unsigned { bullet, arrow, thrown, stream, npc_bullet, death_splash, death_fragment,
+                             lash, spike, surge, debris, stone, sap, impact
+                           };
+class scoped_shot
+{
+    public:
+        inline static thread_local const Creature *shooter = nullptr;
+        inline static thread_local std::optional<kind> effect;
+        scoped_shot( const Creature *actor, std::optional<kind> type ) :
+            old_actor( shooter ), old_type( effect ) {
+            shooter = actor;
+            effect = type;
+        }
+        ~scoped_shot() {
+            shooter = old_actor;
+            effect = old_type;
+        }
+    private:
+        const Creature *old_actor;
+        std::optional<kind> old_type;
+};
+constexpr bool monster_trace( kind type )
+{
+    return type >= kind::death_splash && type <= kind::impact;
+}
+constexpr bool valid_trace_kind( int type )
+{
+    return ( type >= 0 && type <= static_cast<int>( kind::stream ) ) ||
+           ( type >= static_cast<int>( kind::death_splash ) && type <= static_cast<int>( kind::impact ) );
+}
+
+// NPC fire needs a visible streak even in the eye and shoulder cameras.
+// Keep the local player's existing close-camera effect.
+constexpr bool uses_tracer( kind type, bool top_down )
+{
+    return type == kind::npc_bullet || ( top_down && ( type == kind::bullet || monster_trace( type ) ) );
+}
+
 using position = std::array<float, 3>;
 using point4 = std::array<float, 4>;
+
+constexpr point4 trace_color( kind type )
+{
+    switch( type ) {
+        case kind::death_splash: return { .35f, .92f, .31f, 1.f };
+        case kind::lash: return { .94f, .28f, .37f, 1.f };
+        case kind::spike: return { 1.f, .88f, .63f, 1.f };
+        case kind::surge: return { .44f, .84f, 1.f, 1.f };
+        case kind::debris: return { .78f, .53f, .29f, 1.f };
+        case kind::stone: return { .72f, .68f, .61f, 1.f };
+        case kind::sap: return { 1.f, .73f, .24f, 1.f };
+        default: return { 1.f, .78f, .88f, 1.f };
+    }
+}
 
 struct segment {
     point4 head;
     point4 tail;
     point4 color;
-    point4 shape; // Half-width in pixels, shape index, opacity, overhead tracer flag.
+    point4 shape; // Half-width in pixels, shape index, opacity, enhanced tracer flag.
 };
 
 constexpr unsigned limit = 12;
@@ -50,9 +102,13 @@ struct tracer_frame {
     float opacity;
 };
 
-inline tracer_frame tracer_at( std::uint64_t elapsed )
+inline tracer_frame tracer_at( std::uint64_t elapsed, kind type = kind::bullet )
 {
     const float t = std::min( 1.f, elapsed / static_cast<float>( tracer_ms ) );
+    if( type == kind::lash || type == kind::spike || type == kind::impact ) {
+        return { std::clamp( std::min( .14f + 2.4f * t, 2.f - 2.f * t ), 0.f, 1.f ),
+                 0.f, std::min( 1.f, 5.f * ( 1.f - t ) ) };
+    }
     const float head = std::min( 1.f, .13f + 1.12f * t );
     return { head, std::max( .024f, head - .58f ), std::min( 1.f, 4.f * ( 1.f - t ) ) };
 }
@@ -76,7 +132,7 @@ void visible_runs( const Path &path, Visible visible, Draw draw )
 // Offset perpendicular to the projected line, including for vertical shots.
 template<typename Draw>
 void tracer_strips( float x, float y, float tx, float ty, float tile_size,
-                    const tracer_frame &frame, Draw draw )
+                    const tracer_frame &frame, Draw draw, kind type = kind::bullet )
 {
     const float dx = tx - x;
     const float dy = ty - y;
@@ -92,6 +148,15 @@ void tracer_strips( float x, float y, float tx, float ty, float tile_size,
         draw( vertex( frame.tail, low ), vertex( frame.head, low ), vertex( frame.head, high ),
               vertex( frame.tail, high ), g, b, static_cast<int>( a * frame.opacity ) );
     };
+    if( monster_trace( type ) ) {
+        const auto color = trace_color( type );
+        const int green = color[1] * 255;
+        const int blue = color[2] * 255;
+        strip( -3.7f, -1.9f, green, blue, 60 );
+        strip( -1.9f, 1.9f, green, blue, 235 );
+        strip( 1.9f, 3.7f, green, blue, 60 );
+        return;
+    }
     strip( -6.5f, -3.5f, 165, 38, 36 );
     strip( -3.5f, -1.5f, 165, 38, 136 );
     strip( -1.5f, 1.5f, 245, 196, 252 );
@@ -101,7 +166,7 @@ void tracer_strips( float x, float y, float tx, float ty, float tile_size,
 
 inline unsigned duration( kind type, std::size_t steps, bool overhead = false )
 {
-    if( overhead && type == kind::bullet ) {
+    if( monster_trace( type ) || uses_tracer( type, overhead ) ) {
         return tracer_ms;
     }
     return type == kind::bullet ? 90 + 4 * std::min<std::size_t>( steps, 25 ) :
@@ -123,8 +188,8 @@ inline std::optional<segment> sample( const std::vector<position> &path,
     const float head_t = std::min( 1.f, .12f + time );
     const float tail_tiles = type == kind::bullet ? 2.2f : type == kind::arrow ? .85f : .48f;
     const float tail_t = std::max( .025f, head_t - tail_tiles / ( path.size() - 1 ) );
-    const bool tracer = overhead && type == kind::bullet;
-    const auto frame = tracer_at( elapsed );
+    const bool tracer = monster_trace( type ) || uses_tracer( type, overhead );
+    const auto frame = tracer_at( elapsed, type );
     const auto straight = [&]( float t ) {
         position result{};
         for( unsigned i = 0; i < result.size(); ++i ) {
@@ -147,6 +212,11 @@ inline std::optional<segment> sample( const std::vector<position> &path,
         for( unsigned i = 0; i < near.size(); ++i ) {
             near[i] = near[i] + ( far[i] - near[i] ) * fraction;
         }
+    }
+    if( monster_trace( type ) ) {
+        const bool wide = type == kind::death_splash || type == kind::lash || type == kind::impact;
+        return segment{ head, tail, trace_color( type ),
+                        { wide ? 3.7f : 2.2f, 3.f, frame.opacity, 0.f } };
     }
     if( tracer ) {
         return segment{ head, tail, { 1.f, .647f, .149f, 1.f }, { 6.5f, 0.f, frame.opacity, 1.f } };

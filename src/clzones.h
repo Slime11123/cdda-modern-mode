@@ -23,6 +23,7 @@
 #include "translation.h"
 #include "type_id.h"
 
+class Character;
 class JsonObject;
 class JsonOut;
 class JsonValue;
@@ -143,6 +144,8 @@ class plot_options : public zone_options, public mark_option
         itype_id get_seed() const {
             return seed;
         }
+        // Resolve the map marker from the seed definition on the authority.
+        bool set_seed( const itype_id &selected );
 
         bool has_options() const override {
             return true;
@@ -212,7 +215,7 @@ class blueprint_options : public zone_options, public mark_option
 class ignorable_options : public zone_options
 {
     private:
-        bool ignore_contents;
+        bool ignore_contents = false;
 
         enum query_ignorable_result {
             canceled,
@@ -223,6 +226,9 @@ class ignorable_options : public zone_options
         query_ignorable_result query_ignorable();
 
     public:
+        void set_ignore_contents( bool value ) {
+            ignore_contents = value;
+        }
         bool get_ignore_contents() const {
             return ignore_contents;
         }
@@ -283,11 +289,11 @@ class unload_options : public zone_options, public mark_option
     private:
         // what to unload
         std::string mark;
-        bool mods;
-        bool molle;
-        bool sparse_only;
+        bool mods = false;
+        bool molle = false;
+        bool sparse_only = false;
         int sparse_threshold = 20;
-        bool always_unload;
+        bool always_unload = false;
 
         enum query_unload_result {
             canceled,
@@ -300,6 +306,15 @@ class unload_options : public zone_options, public mark_option
     public:
         std::string get_mark() const override {
             return mark;
+        }
+
+        void configure( bool detach_mods, bool detach_pouches, bool limit_stacks,
+                        int threshold, bool force ) {
+            mods = detach_mods;
+            molle = detach_pouches;
+            sparse_only = limit_stacks;
+            sparse_threshold = threshold;
+            always_unload = force;
         }
 
         bool unload_mods() const {
@@ -353,7 +368,7 @@ class zone_data
         bool invert;
         bool enabled;
         // if the zone has been turned off for an action
-        bool temporarily_disabled; // NOLINT(cata-serialize)
+        bool temporarily_disabled = false; // NOLINT(cata-serialize)
         bool is_vehicle;
         tripoint_abs_ms start;
         tripoint_abs_ms end;
@@ -586,6 +601,12 @@ class zone_manager
         }
 
         void clear();
+
+        // Guest personal zones live in the character save, never the host's zone file.
+        static std::vector<zone_data> guest_personal_zones( const Character &who, const tripoint_abs_ms &anchor );
+        static bool store_personal_zones( Character &who, const std::vector<zone_data> &entries );
+        std::unique_ptr<zone_manager> guest_loot_view( const Character &who,
+                const tripoint_abs_ms &anchor ) const;
 
         // For addition of regular and vehicle zones
         void add( const std::string &name, const zone_type_id &type, const faction_id &faction,

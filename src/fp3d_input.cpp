@@ -25,6 +25,7 @@
 #include "fp3d_hud.h"
 #include "fp3d_hud_layout.h"
 #include "fp3d_iris_pack.h"
+#include "fp3d_menu_demo.h"
 #include "fp3d_performance.h"
 #include "fp3d_shaderpacks.h"
 #include "fp3d_simple_ui.h"
@@ -2101,6 +2102,15 @@ class mode_settings : public cataimgui::window
         }
 
         void draw_game_page() {
+            const auto &background = get_options().get_option( fp3d_menu::background_option );
+            if( draw_option_checkbox( background.getMenuText().c_str(), fp3d_menu::background_option ) ) {
+                get_options().save();
+                if( !get_option<bool>( fp3d_menu::background_option ) ) {
+                    stop_native_menu_demo();
+                }
+            }
+            ImGui::TextWrapped( "%s", background.getTooltip().c_str() );
+            ImGui::Separator();
             fp3d_simple_ui::accent_text( fp3d_ui::text( "2D Pixel Effects", "2D 像素效果" ) );
             bool changed = false;
             for( const char *id : { "FP3D_2D_WEATHER", "FP3D_2D_LIGHTNING",

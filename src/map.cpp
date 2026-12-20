@@ -4413,7 +4413,14 @@ void map::bash_ter_furn( const tripoint_bub_ms &p, bash_params &params, bool rep
         }
     }
 
-    if( !tent ) {
+    // The isolated title camera never picks up rubble. Large collapses can
+    // spend seconds routing thousands of drops away from full item stacks.
+#if defined(TILES) && defined(ENABLE_FP3D)
+    const bool spawn_debris = !tent && !is_native_menu_demo_worker();
+#else
+    const bool spawn_debris = !tent;
+#endif
+    if( spawn_debris ) {
         spawn_items( p, item_group::items_from( bash->drop_group, calendar::turn ) );
     }
     //regenerates roofs for tiles that should be walkable from above

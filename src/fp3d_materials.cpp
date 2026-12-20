@@ -25,6 +25,7 @@
 #include <SDL3/SDL_gpu.h>
 #include "fp3d_geometry_curved.h"
 #include "fp3d_snapshot.h"
+#include "fp3d_gun_bench.h"
 #include "fp3d_scene.h"
 #include "hash_utils.h"
 #include "mapdata.h"
@@ -535,7 +536,8 @@ bool paint_sprite( const fp3d_snapshot::sprite &image, const SDL_Rect &slot,
                                     static_cast<int>( origin_y + entry.y * scale ),
                                     std::max( 1, static_cast<int>( entry.width * scale ) ),
                                     std::max( 1, static_cast<int>( entry.height * scale ) ) };
-        if( body && body_layer == i && image.kind == fp3d_snapshot::sprite_kind::character ) {
+        if( body && body_layer == i && ( image.kind == fp3d_snapshot::sprite_kind::character ||
+                                        image.kind == fp3d_snapshot::sprite_kind::held_item ) ) {
             const auto [w, h] = entry.source->dimension();
             const auto bounds = actor_bounds( *entry.source );
             if( bounds.w > 0 && bounds.h > 0 ) {
@@ -930,7 +932,8 @@ SDL_Texture_Ptr character_icon( const Character &character )
     return icon;
 }
 
-SDL_Texture_Ptr item_icon( const fp3d_snapshot::sprite &image, bool placeholder )
+static SDL_Texture_Ptr render_item_icon( const fp3d_snapshot::sprite &image, bool placeholder,
+        std::optional<uv_rect> *bounds )
 {
     if( !selected || !renderer_owner || !*renderer_owner ) {
         return {};
@@ -948,7 +951,7 @@ SDL_Texture_Ptr item_icon( const fp3d_snapshot::sprite &image, bool placeholder 
     SDL_SetRenderClipRect( renderer, nullptr );
     SDL_SetRenderDrawColor( renderer, 0, 0, 0, 0 );
     SDL_RenderClear( renderer );
-    if( !paint_sprite( image, SDL_Rect{ 0, 0, slot_size, slot_size } ) ) {
+    if( !paint_sprite( image, SDL_Rect{ 0, 0, slot_size, slot_size }, false, 0, bounds ) ) {
         if( !placeholder ) {
             return {};
         }
@@ -960,6 +963,31 @@ SDL_Texture_Ptr item_icon( const fp3d_snapshot::sprite &image, bool placeholder 
     SDL_FlushRenderer( renderer );
     return icon;
 }
+
+SDL_Texture_Ptr item_icon( const fp3d_snapshot::sprite &image, bool placeholder )
+{
+    return render_item_icon( image, placeholder, nullptr );
+}
+
+gun_bench_image bench_icon( const std::string &id, const std::string &variant )
+{
+    fp3d_snapshot::sprite image;
+    image.kind = fp3d_snapshot::sprite_kind::held_item;
+    image.id = id;
+    image.variant = variant;
+    gun_bench_image result;
+    std::optional<uv_rect> bounds;
+    result.art = render_item_icon( image, false, &bounds );
+    if( bounds ) {
+        constexpr float factor = static_cast<float>( atlas_size ) / slot_size;
+        result.first = { bounds->left * factor, bounds->top * factor };
+        result.last = { bounds->right * factor, bounds->bottom * factor };
+    }
+    return result;
+}
+
+static SDL_Texture_Ptr make_icon( const tile_type *tile, const std::string &name,
+                                  bool vehicle_tile = false );
 
 SDL_Texture_Ptr tileset_icon( const std::string &id )
 {
@@ -976,6 +1004,12 @@ SDL_Texture_Ptr tileset_icon( const std::string &id )
                           season ) ) {
         tile = &found->tile();
     }
+    return make_icon( tile, name );
+}
+
+static SDL_Texture_Ptr make_icon( const tile_type *tile, const std::string &name,
+                                  bool vehicle_tile )
+{
     if( !tile ) {
         return {};
     }
@@ -994,8 +1028,27 @@ SDL_Texture_Ptr tileset_icon( const std::string &id )
     SDL_RenderClear( renderer );
     const auto sprites = choose_sprites( *tile, name );
     const SDL_Rect dest{ 0, 0, slot_size, slot_size };
-    const bool painted_bg = paint( sprites.background, dest );
-    const bool painted_fg = paint( sprites.foreground, dest );
+    const auto layer = [&]( int index ) {
+        if( !vehicle_tile ) {
+            return paint( index, dest );
+        }
+        // Adjacent mounts must meet at native tile boundaries. Oversized art
+        // (e.g. a 32x64 sprite with y offset -32) is clipped to its footprint.
+        const texture *sprite = index < 0 ? nullptr : selected->get_tile( index );
+        if( !sprite ) {
+            return false;
+        }
+        const auto [w, h] = sprite->dimension();
+        const float sx = static_cast<float>( slot_size ) / std::max( 1, selected->get_tile_width() );
+        const float sy = static_cast<float>( slot_size ) / std::max( 1, selected->get_tile_height() );
+        const SDL_Rect rect{ static_cast<int>( tile->offset.x * sx ),
+                             static_cast<int>( tile->offset.y * sy ),
+                             static_cast<int>( w * tile->pixelscale * sx ),
+                             static_cast<int>( h * tile->pixelscale * sy ) };
+        return paint( index, rect, nullptr, 0, true );
+    };
+    const bool painted_bg = layer( sprites.background );
+    const bool painted_fg = layer( sprites.foreground );
     if( !painted_bg && !painted_fg ) {
         return {};
     }
@@ -1075,6 +1128,16 @@ static std::optional<tile_lookup_res> resolve_vehicle_art( const fp3d_vehicle::p
         }
     }
     return std::nullopt;
+}
+
+SDL_Texture_Ptr vehicle_icon( const fp3d_vehicle::part_view &part )
+{
+    if( selected && renderer_owner && *renderer_owner ) {
+        if( auto tile = resolve_vehicle_art( part ) ) {
+            return make_icon( &tile->tile(), tile->id(), true );
+        }
+    }
+    return {};
 }
 
 std::string ground_field_key( const fp3d_snapshot::ground_field &field )

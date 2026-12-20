@@ -49,7 +49,15 @@
 #include "point.h"
 #include "rng.h"
 #include "scent_map.h"
+#include "realtime_monster_motion.h"
+#include "realtime_monster_scope.h"
+#if defined(TILES) && defined(ENABLE_FP3D)
+#include "fp3d_peer_impacts.h"
+#include "fp3d_projectile_fx.h"
+#endif
+#include "realtime_fling.h"
 #include "realtime_scent.h"
+#include "realtime_vehicle.h"
 #include "sounds.h"
 #include "string_formatter.h"
 #include "tileray.h"
@@ -881,6 +889,10 @@ void monster::move_with_destination(
     const std::function<bool( const tripoint_bub_ms &, float )> &walk, bool idle_wander )
 {
     map &here = get_map();
+    const bool audited_shove = walk && has_flag( mon_flag_PUSH_VEH ) &&
+                               realtime::original_monster_effect( *type, realtime::audited_monster_effect::push_vehicle );
+    const bool audited_crowd = walk && has_flag( mon_flag_PUSH_MON ) &&
+                               realtime::original_monster_effect( *type, realtime::audited_monster_effect::crowd_push );
 
     add_msg_debug( debugmode::DF_MONMOVE, "Monster %s starting monmove::move, remaining moves %d",
                    name(), moves );
@@ -1299,8 +1311,11 @@ void monster::move_with_destination(
                 continue;
             }
 
-            // Try to shove vehicle out of the way
-            shove_vehicle( destination, tripoint_bub_ms( candidate ) );
+            // In classic mode keep native grid preselection behavior. The
+            // realtime resolver applies one physical impulse to the chosen obstacle.
+            if( !audited_shove ) {
+                shove_vehicle( destination, tripoint_bub_ms( candidate ) );
+            }
             // Bail out if we can't move there and we can't bash.
             if( !pathed && !can_move_to( candidate ) ) {
                 if( !can_bash || has_flag( json_flag_CANNOT_ATTACK ) ) {
@@ -1344,6 +1359,11 @@ void monster::move_with_destination(
     if( moved ) { // Actual effects of moving to the square we've chosen
         const tripoint_bub_ms local_next_step = here.get_bub( next_step );
         const auto take_step = [&]() {
+            // A target for attacking or bashing may still be impassable. The
+            // continuous walk callback calculates cost before move_to can check it.
+            if( walk && !can_move_to( local_next_step ) ) {
+                return false;
+            }
             const float stagger = get_stagger_adjust( pos_bub(), destination, local_next_step );
             return walk ? walk( local_next_step, stagger ) : move_to( local_next_step, false, false, stagger );
         };
@@ -1352,9 +1372,12 @@ void monster::move_with_destination(
               attack_at( local_next_step ) ) ||
             ( !pacified && can_open_doors &&
               here.open_door( *this, local_next_step, !here.is_outside( pos_bub() ) ) ) ||
+            ( !pacified && audited_shove && here.veh_at( local_next_step ).obstacle_at_part() &&
+              shove_vehicle( destination, local_next_step ) ) ||
             ( !pacified && bash_at( local_next_step ) ) ||
-            // Continuous actors resolve crowd contact while taking the step.
-            ( !pacified && !walk && push_to( local_next_step, 0, 0 ) ) || take_step();
+            // The native stability roll owns the shove; realtime queues the
+            // displaced monster and leaves all other bodies in place.
+            ( !pacified && ( !walk || audited_crowd ) && push_to( local_next_step, 0, 0 ) ) || take_step();
 
         if( !did_something ) {
             mod_moves( -get_speed() ); // If we don't do this, we'll get infinite loops.
@@ -1869,7 +1892,63 @@ bool monster::bash_at( const tripoint_bub_ms &p )
         }
     }
 
-    int bashskill = group_bash_skill( p );
+    static const mon_flag_id destroys( "DESTROYS" );
+    static const mon_flag_id bores( "BORES" );
+    const int bashskill = group_bash_skill( p );
+    using effect = realtime::audited_monster_effect;
+    if( get_creature_tracker().continuous_projection() && !is_hallucination() &&
+        ( ( ( type->has_flag( destroys ) || type->has_flag( bores ) ) &&
+            realtime::original_monster_effect( *type, effect::heavy_bash ) ) ||
+          ( has_flag( mon_flag_GROUP_BASH ) && bashskill > bash_skill() &&
+            realtime::original_monster_effect( *type, effect::group_bash ) ) ) &&
+        here.impassable( p ) && here.is_bashable_ter( p ) && !here.is_bashable_furn( p ) &&
+        !here.veh_at( p ).obstacle_at_part() ) {
+        auto *queue = realtime::fling_queue::active();
+        const auto id = realtime_entity_id();
+        const auto site = here.get_abs( p );
+        const ter_id expected = here.ter( p );
+        if( queue && id ) {
+            if( !queue->launch_ground( id, pos_abs(), .45,
+            [site, expected]( Creature &body, double progress ) {
+                if( progress < 1 ) {
+                    return false;
+                }
+                map &area = get_map();
+                monster *const attacker = body.as_monster();
+                // Moves were spent when winding up. Only incapacitation cancels
+                // the committed blow, even if its move balance is still negative.
+                if( !attacker || attacker->is_dead_state() || attacker->is_hallucination() ||
+                    attacker->has_effect( effect_stunned ) || attacker->has_effect( effect_psi_stunned ) ||
+                    attacker->has_effect( effect_downed ) || attacker->has_effect( efftype_id( "webbed" ) ) ||
+                    body.posz() != site.z() ||
+                    rl_dist( body.pos_abs(), site ) > 1 || !area.inbounds( site ) ) {
+                    return true;
+                }
+                const auto pos = area.get_bub( site );
+                if( area.ter( pos ) == expected && area.impassable( pos ) &&
+                    area.is_bashable_ter( pos ) && !area.is_bashable_furn( pos ) &&
+                    !area.veh_at( pos ).obstacle_at_part() ) {
+                    // Recompute the native strength at impact, including only
+                    // current helpers. No increased damage and no second bash.
+                    area.bash( pos, attacker->group_bash_skill( pos ) );
+#if defined(TILES) && defined(ENABLE_FP3D)
+                    using fx = fp3d_projectile_fx::kind;
+                    fp3d_multiplayer::render_native_strike( area, body.pos_bub(), pos, fx::impact );
+                    if( area.ter( pos ) != expected ) {
+                        const bool metal = expected.id().str().find( "metal" ) != std::string::npos;
+                        fp3d_multiplayer::render_native_strike( area, pos, body.pos_bub(),
+                                metal ? fx::death_fragment : fx::debris );
+                    }
+#endif
+                }
+                return true;
+            } ) ) {
+                return false;
+            }
+            mod_moves( -get_speed() );
+            return true;
+        }
+    }
     here.bash( p, bashskill );
     mod_moves( -get_speed() );
     return true;
@@ -2309,6 +2388,54 @@ bool monster::push_to( const tripoint_bub_ms &p, const int boost, const size_t d
     const int movecost_attacker = std::max( movecost_from, 200 - 10 * ( attack - defend ) );
     const tripoint_rel_ms dir = p - pos_bub();
 
+    if( creatures.continuous_projection() ) {
+        if( depth != 0 || dir.z() != 0 ||
+            !realtime::original_monster_effect( *type, realtime::audited_monster_effect::crowd_push ) ) {
+            return false;
+        }
+        bool queued = realtime::begin_crowd_displacement( *critter, dir, movecost_from / 100 + 1 );
+        if( !queued && critter->has_flag( mon_flag_PUSH_MON ) && !critter->has_effect( effect_pushed ) &&
+            !critter->has_flag( json_flag_CANNOT_ATTACK ) &&
+            realtime::original_monster_effect( *critter->type, realtime::audited_monster_effect::crowd_push ) ) {
+            const auto next = p + dir;
+            monster *const tail = here.inbounds( next ) ? creatures.creature_at<monster>( next ) : nullptr;
+            if( tail && tail != this && tail != critter && !tail->is_hallucination() &&
+                !tail->movement_impaired() && critter->can_move_to( next ) ) {
+                const int margin = critter->stability_roll() + attack - defend -
+                                   std::max( 0, here.move_cost( next ) - 2 ) - tail->stability_roll();
+                if( margin >= 0 ) {
+                    const auto beyond = next + dir;
+                    monster *third = here.inbounds( beyond ) ? creatures.creature_at<monster>( beyond ) : nullptr;
+                    // Native push_to permits depths 0, 1 and 2 only.
+                    if( third && ( third == this || third == critter || third == tail ||
+                                   third->is_hallucination() || third->movement_impaired() ||
+                                   !tail->has_flag( mon_flag_PUSH_MON ) || tail->has_effect( effect_pushed ) ||
+                                   tail->has_flag( json_flag_CANNOT_ATTACK ) ||
+                                   !realtime::original_monster_effect( *tail->type, realtime::audited_monster_effect::crowd_push ) ||
+                                   !tail->can_move_to( beyond ) || third->stability_roll() >
+                                   tail->stability_roll() + margin - std::max( 0, here.move_cost( beyond ) - 2 ) ) ) {
+                        return false;
+                    }
+                    queued = realtime::begin_crowd_chain( *critter, *tail, dir,
+                             here.move_cost( third ? beyond : next ) / 2 + 1, third );
+                    if( queued ) {
+                        critter->add_effect( effect_pushed, 1_turns );
+                        critter->mod_moves( -50 * here.move_cost( next ) );
+                        if( third ) {
+                            tail->add_effect( effect_pushed, 1_turns );
+                            tail->mod_moves( -50 * here.move_cost( beyond ) );
+                        }
+                    }
+                }
+            }
+        }
+        if( !queued ) {
+            return false;
+        }
+        add_effect( effect_pushed, 1_turns );
+        mod_moves( -movecost_attacker );
+        return true;
+    }
     // Mark self as pushed to simplify recursive pushing
     add_effect( effect_pushed, 1_turns );
 
@@ -2614,7 +2741,7 @@ int monster::turns_to_reach( const point_bub_ms &p )
     return static_cast<int>( turns + .9 ); // Halve (to get turns) and round up
 }
 
-void monster::shove_vehicle( const tripoint_bub_ms &remote_destination,
+bool monster::shove_vehicle( const tripoint_bub_ms &remote_destination,
                              const tripoint_bub_ms &nearby_destination )
 {
     map &here = get_map();
@@ -2663,6 +2790,19 @@ void monster::shove_vehicle( const tripoint_bub_ms &remote_destination,
                     break;
             }
             if( shove_velocity > 0 ) {
+                const bool continuous = get_creature_tracker().continuous_projection() &&
+                                        nearby_destination.z() == posz() &&
+                                        realtime::original_monster_effect( *type, realtime::audited_monster_effect::push_vehicle ) &&
+                                        realtime::supports_continuous_ground_motion( veh );
+                point_rel_ms relative = ( remote_destination - nearby_destination ).xy();
+                if( continuous && relative == point_rel_ms::zero ) {
+                    relative = ( nearby_destination - pos_bub( here ) ).xy();
+                }
+                if( continuous && ( relative == point_rel_ms::zero ||
+                                    std::abs( veh.velocity ) >= shove_velocity ||
+                                    ( veh.skidding && veh.velocity != 0 ) ) ) {
+                    return false;
+                }
                 //~ %1$s - monster name, %2$s - vehicle name
                 add_msg_if_player_sees( this->pos_bub(), m_bad, _( "%1$s shoves %2$s out of their way!" ),
                                         this->disp_name(),
@@ -2676,15 +2816,31 @@ void monster::shove_vehicle( const tripoint_bub_ms &remote_destination,
                         clamp( destination_delta.z(), -1, 1 ) );
                 veh.skidding = true;
                 veh.velocity = shove_velocity;
-                if( shove_destination != tripoint_rel_ms::zero ) {
+                if( continuous ) {
+                    // The existing server chassis solver owns collision and
+                    // carries seated riders with the rigid body. Avoid the old
+                    // extra whole-tile move before its first collision pass.
+                    veh.realtime_pose = realtime::ground_vehicle_pose( veh );
+                    veh.realtime_pose->speed = shove_velocity;
+                    const auto arm = ( nearby_destination - veh.pos_bub( here ) ).xy() -
+                                     veh.rotated_center_of_mass( here );
+                    realtime::set_shove_turn( veh, ( arm.x() * relative.y() - arm.y() * relative.x() ) /
+                                              std::hypot( relative.x(), relative.y() ) );
+#if defined(TILES) && defined(ENABLE_FP3D)
+                    fp3d_multiplayer::render_native_strike( here, pos_bub(), nearby_destination,
+                            fp3d_projectile_fx::kind::impact );
+#endif
+                } else if( shove_destination != tripoint_rel_ms::zero ) {
                     if( shove_destination.z() != 0 ) {
                         veh.vertical_velocity = shove_destination.z() < 0 ? -shove_velocity : +shove_velocity;
                     }
                     here.move_vehicle( veh, shove_destination, veh.face );
                 }
-                veh.move = tileray( destination_delta.xy() );
+                veh.move = tileray( continuous ? relative : destination_delta.xy() );
                 veh.smash( here, shove_damage_min, shove_damage_max, 0.10F );
+                return true;
             }
         }
     }
+    return false;
 }

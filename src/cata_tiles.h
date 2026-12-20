@@ -540,7 +540,7 @@ class cata_tiles
         bool draw_peer_tile( ImDrawList &list, const std::string &id, float x, float y,
                              float size, bool left, lit_level light, bool night_vision,
                              const ImVec2 *cursor = nullptr,
-                             TILE_CATEGORY category = TILE_CATEGORY::NONE ) const;
+                             TILE_CATEGORY category = TILE_CATEGORY::NONE, uint64_t entity_id = 0 ) const;
         std::vector<std::string> peer_layers( const Character &who );
 #endif
         // Resolve logical appearance layers against this renderer's active tileset.
@@ -739,7 +739,7 @@ class cata_tiles
         void draw_bullet_frame();
         void void_bullet();
 
-        void init_draw_hit( const tripoint_bub_ms &p, std::string name );
+        void init_draw_hit( const tripoint_bub_ms &p, std::string name, unsigned seed = 0 );
         void draw_hit_frame();
         void void_hit();
 
@@ -976,6 +976,7 @@ class cata_tiles
 
         tripoint_bub_ms hit_pos;
         std::string hit_entity_id;
+        unsigned hit_sprite_seed = 0;
 
         tripoint_bub_ms line_pos;
         bool is_target_line = false;

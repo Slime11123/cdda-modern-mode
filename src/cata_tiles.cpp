@@ -1,4 +1,6 @@
 #if defined(TILES)
+#include "fp3d_fling.h"
+#include "realtime_fling.h"
 #include "cata_tiles.h"
 #include "tile_variation.h"
 #if defined(ENABLE_FP3D)
@@ -577,7 +579,14 @@ void tileset_cache::loader::copy_surface_to_texture( const SDL_Surface_Ptr &surf
 
     std::shared_ptr<sprite_alpha_mask> alpha;
 #if defined(ENABLE_FP3D)
-    if( &target == &ts.tile_values && !native_menu_tile_loader() ) {
+    const bool title_worker = native_menu_tile_loader();
+    // Game atlases keep their existing masks. Only in the private title worker,
+    // opt a compatible pack back into masks so its rigs can match silhouettes.
+    const std::string title_pack = title_worker ? get_option<std::string>( "TILES" ) : std::string{};
+    const bool title_creature_masks = title_worker &&
+                                      ( title_pack == "UNDEAD_PEOPLE_BASE" ||
+                                        fp3d_creature_walk::is_ultica( title_pack ) );
+    if( &target == &ts.tile_values && ( !title_worker || title_creature_masks ) ) {
         alpha = std::make_shared<sprite_alpha_mask>();
         alpha->width = surf->w;
         alpha->height = surf->h;
@@ -1650,17 +1659,19 @@ void cata_tiles::draw( const point &dest, const tripoint_bub_ms &center, int wid
 #else
     constexpr bool skip_covered_map = false;
     constexpr bool drawing_realtime_creatures = false;
+    constexpr bool title_demo = false;
 #endif
 #if defined(ENABLE_FP3D)
+    const bool title_demo = is_native_menu_demo_worker();
     animate_sprite_steps = !skip_covered_map && !fp3d_compositor::view_3d() &&
-                           !is_native_menu_demo_worker() && get_option<bool>( fp3d_sprite_walk::option );
+                           ( title_demo || get_option<bool>( fp3d_sprite_walk::option ) );
     if( animate_sprite_steps ) {
         sprite_steps.begin_frame();
     } else {
         sprite_steps.reset();
     }
     animate_creature_steps = !skip_covered_map && !fp3d_compositor::view_3d() &&
-                             !is_native_menu_demo_worker() && get_option<bool>( "FP3D_CREATURE_ANIMATION" ) &&
+                             ( title_demo || get_option<bool>( "FP3D_CREATURE_ANIMATION" ) ) &&
                              tileset_ptr && ( tileset_ptr->get_tileset_id() == "UNDEAD_PEOPLE_BASE" ||
                                               fp3d_creature_walk::is_ultica( tileset_ptr->get_tileset_id() ) );
     if( !animate_creature_steps ) {
@@ -2195,8 +2206,8 @@ void cata_tiles::draw( const point &dest, const tripoint_bub_ms &center, int wid
 
 #if defined(ENABLE_FP3D)
     std::optional<pixel_water> water;
-    if( !skip_covered_map && !fp3d_compositor::view_3d() && !is_native_menu_demo_worker() &&
-        get_option<bool>( "FP3D_2D_WATER" ) && !you.is_underwater() && tileset_ptr ) {
+    if( !skip_covered_map && !fp3d_compositor::view_3d() &&
+        ( title_demo || get_option<bool>( "FP3D_2D_WATER" ) ) && !you.is_underwater() && tileset_ptr ) {
         water.emplace( *tileset_ptr, tile_width, tile_height, is_isometric() );
     }
 #endif
@@ -2295,9 +2306,10 @@ void cata_tiles::draw( const point &dest, const tripoint_bub_ms &center, int wid
 #if defined(ENABLE_FP3D)
     next_water_frame = water ? water->next_frame() : 0;
     next_weather_frame = 0;
-    if( !skip_covered_map && !fp3d_compositor::view_3d() && !is_native_menu_demo_worker() ) {
+    if( !skip_covered_map && !fp3d_compositor::view_3d() ) {
         static fp3d_pixel_effects::storm_clock storm;
-        fp3d_pixel_effects::frame effects( tile_width, tile_height, is_isometric(), center.z(), storm );
+        fp3d_pixel_effects::frame effects( tile_width, tile_height, is_isometric(), center.z(), storm,
+                                          title_demo );
         if( effects.replaces_animation() && do_draw_weather ) {
             void_weather();
         }
@@ -2366,8 +2378,9 @@ void cata_tiles::draw( const point &dest, const tripoint_bub_ms &center, int wid
     void_draw_below_override();
     void_monster_override();
 
-    //Memorize everything the character just saw even if it wasn't displayed.
-    for( int mem_y = min_visible.y; mem_y <= max_visible.y; mem_y++ ) {
+    // The omniscient title camera never revisits offscreen tiles through player
+    // memory. Keep normal on-screen drawing, but skip the second 121x121 pass.
+    for( int mem_y = min_visible.y; !title_demo && mem_y <= max_visible.y; mem_y++ ) {
         for( int mem_x = min_visible.x; mem_x <= max_visible.x; mem_x++ ) {
             const point colrow = player_to_tile( { mem_x, mem_y } );
             if( !skip_covered_map && is_isometric() && top_any_tile_range.contains( colrow ) ) {
@@ -3737,16 +3750,26 @@ bool cata_tiles::draw_from_id_string_internal( const std::string &id, TILE_CATEG
         case TILE_CATEGORY::ITEM:
         case TILE_CATEGORY::TRAP:
         case TILE_CATEGORY::BULLET:
-        case TILE_CATEGORY::HIT_ENTITY:
             // TODO: come up with ways to make random sprites consistent for these types
+            break;
+        case TILE_CATEGORY::HIT_ENTITY:
+            seed = hit_sprite_seed;
             break;
         case TILE_CATEGORY::WEATHER:
             seed = rng_bits(); // Doesn't need to be deterministic
             break;
         case TILE_CATEGORY::MONSTER:
-            // FIXME: add persistent id to Creature type, instead of using monster pointer address
+#if defined(ENABLE_FP3D)
+            // Several realtime bodies may share this tile. Use the one being drawn.
+            if( drawing_monster ) {
+                seed = tile_variation::monster_seed( *drawing_monster );
+                break;
+            }
+#endif
             if( monster_override.find( tripoint_bub_ms( pos ) ) == monster_override.end() ) {
-                seed = reinterpret_cast<uintptr_t>( creatures.creature_at<monster>( pos ) );
+                if( const monster *mon = creatures.creature_at<monster>( pos ) ) {
+                    seed = tile_variation::monster_seed( *mon );
+                }
             }
             break;
         default:
@@ -5152,6 +5175,8 @@ bool cata_tiles::draw_critter_sprite( const tripoint_bub_ms &p, lit_level ll, in
     Creature::Attitude attitude;
     Character &you = get_player_character();
 #if defined(ENABLE_FP3D)
+    const float lift = realtime && pcritter ?
+                       fp3d_fling::sprite_scale * realtime::fling_queue::height( pcritter->realtime_entity_id() ) : 0.f;
     if( realtime && pcritter ) {
         const auto offset = fp3d_realtime_2d_pose::offset( *pcritter );
         float x = static_cast<float>( offset[0] - 0.5 );
@@ -5161,6 +5186,7 @@ bool cata_tiles::draw_critter_sprite( const tripoint_bub_ms &p, lit_level ll, in
             x = std::round( ( offset[0] - 0.5 ) * tile_width ) / tile_width;
             y = std::round( ( offset[1] - 0.5 ) * tile_height ) / tile_height;
         }
+        y -= lift;
         drawing_character_step = { x, y, 0.f, 0.f, x != 0.f || y != 0.f };
     }
     on_out_of_scope reset_realtime_pose( [&]() {
@@ -5208,10 +5234,10 @@ bool cata_tiles::draw_critter_sprite( const tripoint_bub_ms &p, lit_level ll, in
 #if defined(ENABLE_FP3D)
         const auto draw_contact_shadow = [&]() {
             if( !collecting_3d_overlays && !fp3d_compositor::view_3d() && !is_isometric() &&
-                !invisible[0] && !is_native_menu_demo_worker() && tile_width >= 16 &&
-                get_option<bool>( "FP3D_2D_LIGHTING" ) ) {
+                !invisible[0] && tile_width >= 16 &&
+                ( is_native_menu_demo_worker() || get_option<bool>( "FP3D_2D_LIGHTING" ) ) ) {
                 const point offset( std::lround( drawing_character_step.x * tile_width ),
-                                    std::lround( drawing_character_step.y * tile_height ) );
+                                    std::lround( ( drawing_character_step.y + lift ) * tile_height ) );
                 fp3d_pixel_effects::contact_shadow( renderer.get(), player_to_screen( p.xy() ) + offset,
                                                    tile_width, tile_height );
             }
@@ -5317,7 +5343,7 @@ bool cata_tiles::draw_critter_sprite( const tripoint_bub_ms &p, lit_level ll, in
 #if defined(ENABLE_FP3D)
             if( animate_sprite_steps ) {
                 const auto step = sprite_steps.update( pl->getID().get_value(), pl->pos_abs(),
-                                         sprite_walk_frame, !pl->in_vehicle && !pl->is_mounted() &&
+                                         sprite_walk_frame, lift == 0.f && !pl->in_vehicle && !pl->is_mounted() &&
                                          !pl->in_sleep_state() && !pl->is_dead_state() );
                 if( realtime ) {
                     drawing_character_step.sway = step.sway;
@@ -5590,7 +5616,7 @@ SDL_Texture_Ptr fp3d_multiplayer::inventory_snapshot::portrait_texture( const av
 
 bool cata_tiles::draw_peer_tile( ImDrawList &list, const std::string &id, float x, float y,
                                  float size, bool left, lit_level light, bool night_vision,
-                                 const ImVec2 *cursor, TILE_CATEGORY category ) const
+                                 const ImVec2 *cursor, TILE_CATEGORY category, uint64_t entity_id ) const
 {
     if( !tileset_ptr ) {
         return false;
@@ -5642,8 +5668,10 @@ bool cata_tiles::draw_peer_tile( ImDrawList &list, const std::string &id, float 
     const auto &tile = found->tile();
     const float scale = size / std::max( 1, tileset_ptr->get_tile_width() );
     bool hit = false;
+    const unsigned roll = category == TILE_CATEGORY::MONSTER && entity_id && !tile.animated ?
+                          tile_variation::mix_seed( tile_variation::entity_seed( entity_id ) ) : 0;
     const auto layer = [&]( const weighted_int_list<std::vector<int>> &images ) {
-        const auto *indices = images.pick( 0 );
+        const auto *indices = images.pick( roll );
         const auto *sprite = indices && !indices->empty() ?
                              lit_sprite( *tileset_ptr, indices->front(), light, night_vision ) : nullptr;
         if( !sprite || !sprite->sdl_texture_ptr ) {
@@ -5968,11 +5996,12 @@ void cata_tiles::init_draw_bullet( const tripoint_bub_ms &p, std::string name )
     bul_pos = p;
     bul_id = std::move( name );
 }
-void cata_tiles::init_draw_hit( const tripoint_bub_ms &p, std::string name )
+void cata_tiles::init_draw_hit( const tripoint_bub_ms &p, std::string name, unsigned seed )
 {
     do_draw_hit = true;
     hit_pos = p;
     hit_entity_id = std::move( name );
+    hit_sprite_seed = seed;
 }
 void cata_tiles::init_draw_line( const tripoint_bub_ms &p, std::vector<tripoint_bub_ms> trajectory,
                                  std::string name, bool target_line )

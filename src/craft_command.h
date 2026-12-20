@@ -88,6 +88,10 @@ class craft_command
             return longcraft;
         }
 
+        bool matches( const Character &actor, const recipe &making, int count ) const {
+            return rec == &making && crafter == &actor && batch_size == count;
+        }
+
         bool has_cached_selections() const {
             return !item_selections.empty() || !tool_selections.empty();
         }

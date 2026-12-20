@@ -5,10 +5,20 @@
 // for *this* startup. A created texture, an existing process, a mapped section
 // or a frame file on disk is never enough on its own.
 #include "fp3d_menu_startup.h"
+#include "fp3d_menu_preload.h"
 
+#include <cstdlib>
 #include <string>
 
 #include "cata_catch.h"
+#include "cata_scope_helpers.h"
+#include "popup.h"
+#if defined(TILES) && defined(ENABLE_FP3D)
+#include "fp3d_menu_demo.h"
+#include "options.h"
+#include "options_helpers.h"
+#include "sdltiles.h"
+#endif
 
 namespace
 {
@@ -32,6 +42,67 @@ fp3d_menu::frame_report good_frame( long seq = 1, int width = 1280, int height =
 }
 
 } // namespace
+
+#if defined(_WIN32) && defined(TILES) && defined(ENABLE_FP3D)
+TEST_CASE( "title background defaults on but can skip worker startup", "[fp3d_menu_startup]" )
+{
+    const auto key = fp3d_menu::background_option;
+    CHECK( get_options().get_option( key ).getDefaultValue() == "true" );
+    const override_option disabled( key, "false" );
+    REQUIRE_FALSE( get_option<bool>( key ) );
+    CHECK_FALSE( start_native_menu_demo() );
+    CHECK_FALSE( native_menu_demo_status().worker_running );
+    CHECK_FALSE( native_menu_demo_status().session_active );
+}
+
+TEST_CASE( "title demo dismisses realtime event popups without input", "[fp3d_menu_startup]" )
+{
+    const char *prior = std::getenv( "CDDA_NATIVE_MENU_DEMO" );
+    const std::string previous = prior ? prior : "";
+    const on_out_of_scope restore( [&]() {
+        _putenv_s( "CDDA_NATIVE_MENU_DEMO", previous.c_str() );
+    } );
+    REQUIRE( _putenv_s( "CDDA_NATIVE_MENU_DEMO", "1" ) == 0 );
+
+    query_popup event;
+    event.context( "POPUP_WAIT" ).allow_cancel( true );
+    const auto result = event.query_once();
+    CHECK_FALSE( result.wait_input );
+    CHECK( result.action == "QUIT" );
+}
+#endif
+
+TEST_CASE( "title only wakes for a newly published complete frame", "[fp3d_menu_startup]" )
+{
+    CHECK_FALSE( fp3d_menu::new_shared_frame( 0, 0 ) );
+    CHECK_FALSE( fp3d_menu::new_shared_frame( 1, 0 ) );
+    CHECK( fp3d_menu::new_shared_frame( 2, 0 ) );
+    CHECK_FALSE( fp3d_menu::new_shared_frame( 2, 2 ) );
+    CHECK_FALSE( fp3d_menu::new_shared_frame( 3, 2 ) );
+    CHECK( fp3d_menu::new_shared_frame( 6, 2 ) );
+}
+
+TEST_CASE( "title demo preloads the next bubble even on slow frames", "[fp3d_menu_startup]" )
+{
+    using preload = fp3d_menu::scene_preload;
+    CHECK( preload::first == -3 );
+    CHECK( preload::last == 2 );
+    CHECK_FALSE( preload::due( 0, 0 ) );
+    for( unsigned frame_ms : { 25u, 70u, 180u } ) {
+        int completed = 0;
+        bool resolved = false;
+        for( unsigned elapsed = 0; elapsed < 10000; elapsed += frame_ms ) {
+            if( preload::due( elapsed, completed ) ) {
+                if( resolved ) {
+                    ++completed;
+                }
+                resolved = true;
+            }
+        }
+        CHECK( completed == 36 );
+        CHECK_FALSE( preload::due( 10000, completed ) );
+    }
+}
 
 TEST_CASE( "menu demo gate stays closed before any session", "[fp3d_menu_startup]" )
 {

@@ -26,6 +26,7 @@
 #include "vpart_position.h"
 
 class Character;
+struct vehicle_workbench;
 class inventory;
 class map;
 class time_duration;
@@ -124,6 +125,8 @@ class veh_interact
 
         std::weak_ptr<cataimgui::window> simple_window;
         bool simple_legacy = false;
+        std::shared_ptr<vehicle_workbench> workbench;
+        int simple_target = -1;
         int *simple_part_selection = nullptr;
         bool simple_can_confirm = false;
         bool simple_reveal_selection = true;

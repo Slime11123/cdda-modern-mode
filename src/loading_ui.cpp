@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <string>
 #include <utility>
 #include <vector>
@@ -81,9 +82,10 @@ bool skip_hint_enabled = false;
 bool can_show_loading_ui()
 {
 #if defined(TILES)
-    // The isolated title demo uses SDL's dummy driver and has no visible window.
+    // The title worker has no visible loading screen, even with a GPU window.
     const char *video_driver = SDL_GetCurrentVideoDriver();
-    if( video_driver && SDL_strcmp( video_driver, "dummy" ) == 0 ) {
+    if( std::getenv( "CDDA_NATIVE_MENU_DEMO" ) ||
+        ( video_driver && SDL_strcmp( video_driver, "dummy" ) == 0 ) ) {
         return false;
     }
 #endif

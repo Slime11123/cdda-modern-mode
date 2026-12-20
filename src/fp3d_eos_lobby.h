@@ -6,7 +6,7 @@
 namespace fp3d_eos
 {
 enum class connection { unavailable, connecting, authenticated, connected };
-enum class issue { none, setup, service, room_timeout, not_found, full, closed, identity_in_use };
+enum class issue { none, setup, service, room_timeout, not_found, full, closed, identity_in_use, kicked };
 struct member {
     std::string name;
     bool host = false;
@@ -39,5 +39,6 @@ void stop();
 void create( const std::string &name );
 void join( const std::string &code, const std::string &name );
 void choose_save( const std::string &display_label );
+bool kick( const std::string &connection );
 void leave();
 }

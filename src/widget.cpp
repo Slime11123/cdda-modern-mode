@@ -8,6 +8,7 @@
 #include <numeric>
 
 #include "avatar.h"
+#include "mission_player.h"
 #include "cata_utility.h"
 #include "catacharset.h"
 #include "character.h"
@@ -337,7 +338,7 @@ void widget_clause::load( const JsonObject &jo )
 
 bool widget_clause::meets_condition( const std::string &opt_var ) const
 {
-    dialogue d( get_talker_for( get_avatar() ), nullptr );
+    dialogue d( get_talker_for( scoped_mission_player::get() ), nullptr );
     d.reason = opt_var; // TODO: remove since it's replaced by context var
     write_var_value( var_type::context, "widget", &d, opt_var );
     return !has_condition || condition( d );
@@ -1526,7 +1527,7 @@ std::string widget::text_cond( bool no_join, int width )
     for( const widget_clause *wp : wplist ) {
         std::string txt = wp->text.translated();
         if( wp->should_parse_tags ) {
-            parse_tags( txt, get_player_character(), get_player_character() );
+            parse_tags( txt, scoped_mission_player::get(), scoped_mission_player::get() );
         }
         txt = wp->color == c_unset ? txt : colorize(
                   txt, wp->color );
@@ -1580,7 +1581,7 @@ std::string widget::sym_text_cond( bool no_join, int width )
         std::string s = wp->color == c_unset ? wp->sym : colorize( wp->sym, wp->color );
         std::string txt_str = wp->text.translated();
         if( wp->should_parse_tags ) {
-            parse_tags( txt_str, get_player_character(), get_player_character() );
+            parse_tags( txt_str, scoped_mission_player::get(), scoped_mission_player::get() );
         }
         std::string txt = string_format( "%s %s", s, txt_str );
         strings.emplace_back( txt );

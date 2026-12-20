@@ -71,6 +71,7 @@ class admission_server
         bool save_guest( active_guest &guest, realtime::pending_game_save *pending = nullptr );
         void publish( active_guest &viewer, const std::string &key );
         void publish_roster();
+        void run_host_commands();
         std::map<std::string, int> marker_colors;
         std::chrono::steady_clock::time_point next_roster{};
         std::vector<std::string> join_order;

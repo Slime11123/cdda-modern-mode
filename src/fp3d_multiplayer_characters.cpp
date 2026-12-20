@@ -160,6 +160,10 @@ bool restore_guest( const cata_path &dir, const character_record &record, avatar
                     w.read( "partial_ms", saved.partial_ms, false ) && w.read( "credit", saved.credit, false ) ) {
                     *work = saved;
                 }
+            } else if( obj.has_string( "loot_walk" ) && !existing->awaiting_respawn && !existing->seat &&
+                       !guest.activity && !guest.in_vehicle ) {
+                work->character = existing->native_id;
+                work->loot_walk = obj.get_string( "loot_walk" );
             } else if( obj.has_member( "walking_to" ) && !existing->awaiting_respawn && !existing->seat ) {
                 tripoint_abs_omt destination;
                 if( obj.read( "walking_to", destination, false ) && !destination.is_invalid() &&
@@ -268,9 +272,13 @@ bool store_character( const cata_path &world_dir, character_record &record,
                 out.member( "partial_ms", work->partial_ms );
                 out.member( "credit", work->credit );
                 out.end_object();
-            } else if( work && work->walking_to && work->character == r.native_id &&
-                       !r.awaiting_respawn && !r.seat && !guest->activity && !guest->in_vehicle ) {
-                out.member( "walking_to", *work->walking_to );
+            } else if( work && work->character == r.native_id && !r.awaiting_respawn &&
+                       !r.seat && !guest->activity && !guest->in_vehicle ) {
+                if( work->walking_to ) {
+                    out.member( "walking_to", *work->walking_to );
+                } else if( !work->loot_walk.empty() ) {
+                    out.member( "loot_walk", work->loot_walk );
+                }
             }
             if( bar ) {
                 const fp3d_inventory::scoped_hotbar use( *bar );

@@ -18,6 +18,7 @@
 #include "effect.h"
 #include "fp3d_hotbar.h"
 #include "fp3d_peer_inventory.h"
+#include "overmap_sight.h"
 #include "fp3d_peer_vehicles.h"
 #include "iuse_software.h"
 #include "realtime_modal_input.h"
@@ -391,7 +392,8 @@ void admission_server::publish( active_guest &viewer, const std::string &key )
         if( !map_due ) {
             return;
         }
-        viewer.terrain.publish( *viewer.player, key, authority.time().tick.value );
+        viewer.inventory.share_sight( *viewer.player );
+        viewer.terrain.publish( *viewer.player, key, authority.time().tick.value, &viewer.inventory );
         const auto closed = viewer.inventory.check_talk( *viewer.player, area );
         if( !closed.empty() ) {
             send_message( key, kind::inventory, closed );
@@ -613,6 +615,7 @@ void admission_server::publish( active_guest &viewer, const std::string &key )
         viewer.inventory.append_markers( *viewer.player, hud );
         out.member( "hud" );
         out.start_object();
+        out.member( "survey", overmap_sight_revision() );
         out.member( "ping", latency_ms( key ) );
         viewer.terrain.cabin.publish( *viewer.player, area, out, hud );
         out.member( "time", hud.day_time );
@@ -891,12 +894,95 @@ bool admission_server::try_respawn( std::uint64_t endpoint, std::uint64_t near )
     return true;
 }
 
+void admission_server::run_host_commands()
+{
+    if( !initialized() || session_phase() != phase::hosting || !view().host ) {
+        return;
+    }
+    // Run at a frame boundary, outside SDL input, network iteration and
+    // nested menus. All targets are bound to the original connection nonce.
+    while( const auto command = chat::take_command() ) {
+        const auto &room = view();
+        const auto member_for = [&]( const std::string &key ) {
+            return std::find_if( room.members.begin(), room.members.end(), [&]( const auto &member ) {
+                return !key.empty() && member.connection_id == key;
+            } );
+        };
+        const auto from = member_for( command->source );
+        const auto to = member_for( command->destination );
+        if( !room.host || from == room.members.end() || to == room.members.end() || from == to ) {
+            chat::notice( fp3d_ui::text( "Player disconnected.", "玩家已离线。" ) );
+            continue;
+        }
+        const auto &key = command->destination;
+        const std::string name = to->name;
+        if( command->kick ) {
+            // The transport may immediately invalidate both roster iterators.
+            if( !from->host || !from->self || to->host || to->self ||
+                !( is_direct() ? fp3d_lan::kick( key ) : fp3d_eos::kick( key ) ) ) {
+                chat::notice( fp3d_ui::text( "Unable to kick ", "无法踢出 " ) + name );
+                continue;
+            }
+            if( !transport_open( key ) ) {
+                const auto entry = guests.find( key );
+                if( entry != guests.end() ) {
+                    entry->second->leaving = true;
+                    authority.set_guest_active( entry->second->endpoint, false );
+                }
+            }
+            // Departures follow the normal save-before-detach path. EOS
+            // completes asynchronously and is observed in service().
+            chat::notice( fp3d_ui::text( "Kick requested for ", "已请求踢出 " ) + name );
+            next_roster = {};
+            continue;
+        }
+        const auto endpoint = [&]( const fp3d_eos::member &member ) -> realtime::player_id {
+            if( member.host && member.self ) {
+                return realtime::player_id{ 1 };
+            }
+            const auto it = guests.find( member.connection_id );
+            if( it == guests.end() || it->second->leaving || !transport_open( member.connection_id ) ) {
+                return {};
+            }
+            return it->second->endpoint;
+        };
+        const auto source = endpoint( *from );
+        const auto destination = endpoint( *to );
+        if( !source.value || !destination.value ) {
+            chat::notice( fp3d_ui::text( "Both players must be in the game.", "双方都需要已进入游戏。" ) );
+            continue;
+        }
+        if( !authority.teleport_player( source, destination ) ) {
+            chat::notice( fp3d_ui::text( "Cannot teleport. Check for a safe tile, death, sleep, work, hauling or riding.",
+                                        "无法传送。请检查附近是否有安全空地、双方是否存活，以及被传送者是否在睡眠、工作、拖拽或乘骑。" ) );
+            continue;
+        }
+        for( auto &[connection, guest] : guests ) {
+            guest->next_poses = {};
+            guest->next_reliable = {};
+            guest->next_creatures = {};
+            guest->resend_creatures = true;
+            guest->last_players.clear();
+            if( guest->endpoint == source ) {
+                guest->terrain.force_full = true;
+                guest->environment.reset();
+                guest->next_map = {};
+                guest->next_hud = {};
+            }
+        }
+        next_roster = {};
+        chat::notice( from->name + fp3d_ui::text( " teleported near ", " 已传送到 " ) + name +
+                      fp3d_ui::text( ".", " 附近。" ) );
+    }
+}
+
 std::optional<bool> admission_server::checkpoint_changes( bool host_watching )
 {
     if( session_phase() != phase::hosting || !world_generator->active_world ||
         clock_type::now() < retry_checkpoint ) {
         return std::nullopt;
     }
+    run_host_commands();
     const bool keep = world_generator->active_world->simulation_settings().keep_inventory_on_death;
     const auto settle = [&]( avatar &who, map &area ) {
         if( who.is_dead_state() && !awaiting_respawn( who ) && settle_death( who, area, keep ) ) {
@@ -933,6 +1019,7 @@ std::optional<bool> admission_server::checkpoint_changes( bool host_watching )
                     fresh.health_revision = panel.health_revision;
                     fresh.order_revision = panel.order_revision;
                     panel = std::move( fresh );
+                    panel.join_survey( guest.terrain.surveyed );
                     panel.restore_markers( *guest.player, guest.terrain.surveyed );
                 }
             }
@@ -1193,7 +1280,6 @@ std::string admission_server::admit( const std::string &key, const std::string &
                 !guest->terrain.load_memory( dir, r.id ) ) {
                 return "character";
             }
-            guest->inventory.restore_markers( *guest->player, guest->terrain.surveyed );
             const auto pos = guest->player->pos_abs();
             if( pos.x() != std::floor( r.x ) || pos.y() != std::floor( r.y ) || pos.z() != r.z ) {
                 return "character";
@@ -1243,7 +1329,7 @@ std::string admission_server::admit( const std::string &key, const std::string &
         const realtime::player_id endpoint{ next_endpoint++ };
         guest->endpoint = endpoint;
         if( !authority.attach_guest( endpoint, *guest->player, r.heading, r.awaiting_respawn,
-                                    { &guest->terrain.surveyed, &guest->terrain.memory_dirty }, &work ) ) {
+                                    { &guest->terrain.surveyed, &guest->terrain.memory_dirty, true }, &work ) ) {
             return "occupied";
         }
         // Loading and character selection do not vote on world time.
@@ -1273,6 +1359,8 @@ std::string admission_server::admit( const std::string &key, const std::string &
         if( !published ) {
             return "save";
         }
+        entry->inventory.join_survey( entry->terrain.surveyed );
+        entry->inventory.restore_markers( *entry->player, entry->terrain.surveyed );
         if( starting_mission_notices.needs_world_start ) {
             realtime::queue_guest_notice( *entry->player, fp3d_ui::text(
                 "Some starting missions require generating a new world and were not assigned when joining this room.",
@@ -1525,6 +1613,13 @@ void admission_server::service()
                 map &area = authority.guest_map( guest.endpoint );
                 const swap_map context( area );
                 const fp3d_inventory::scoped_hotbar use( guest.bar );
+                if( request->payload.compare( 0, 5, "look:" ) == 0 ) {
+                    const auto details = guest.terrain.look( *guest.player, area, request->payload );
+                    if( !details.empty() ) {
+                        send_message( key, kind::inventory, details );
+                    }
+                    continue;
+                }
                 const auto result = guest.inventory.handle( *guest.player, area, request->payload,
                                     guest.terrain.surveyed, authority.time().action_time );
                 if( !result.empty() ) {
@@ -1779,7 +1874,8 @@ void admission_client::lost_transport()
 {
     const auto &room = view();
     const bool transient = room.error == issue::room_timeout ||
-                           ( !room.host && !room.code.empty() && room.error != issue::closed );
+                           ( !room.host && !room.code.empty() && room.error != issue::closed &&
+                             room.error != issue::kicked );
     auto target = std::move( resume );
     const auto until = rejoining ? retry_until : clock_type::now() + std::chrono::seconds( 30 );
     // Only completed lines survive an automatic reconnect. Keep them off the
@@ -1802,7 +1898,7 @@ bool admission_client::retry_transport()
 {
     const auto now = clock_type::now();
     const auto &room = view();
-    if( room.error == issue::closed ) {
+    if( room.error == issue::closed || room.error == issue::kicked ) {
         // Keep the provider's closure message visible in the lobby.
         *this = {};
         return false;

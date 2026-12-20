@@ -11,10 +11,11 @@
 class game::realtime_world_session
 {
     public:
-        realtime_world_session( game &owner, realtime::player_id player, int day_minutes ) :
+        realtime_world_session( game &owner, realtime::player_id player, int day_minutes,
+                                bool resume_checkpoint = true ) :
             authority( owner, owner.m, owner.u, *owner.critter_tracker, owner.weather,
                        owner.timed_events, owner.scent, player, day_minutes,
-                       owner.realtime_checkpoint ? &*owner.realtime_checkpoint : nullptr ),
+                       resume_checkpoint && owner.realtime_checkpoint ? &*owner.realtime_checkpoint : nullptr ),
             restore_authority( owner.realtime_authority ) {
             authority.set_room_work_clock( true );
             owner.realtime_authority = &authority;

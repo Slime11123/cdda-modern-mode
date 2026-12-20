@@ -8,6 +8,9 @@ class Creature;
 
 namespace realtime
 {
+// The loaded map covering a spectator's sight radius, without loading new regions.
+map *active_view_map( const tripoint_abs_ms &eye );
+
 // A remote avatar cannot use the primary avatar's cached field of view.
 bool sees_tile( const Character &viewer, const map &area, const tripoint_bub_ms &tile );
 // An exact visible creature does not authorize revealing the terrain under it.

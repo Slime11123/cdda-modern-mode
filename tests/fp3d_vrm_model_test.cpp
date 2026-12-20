@@ -1286,6 +1286,47 @@ TEST_CASE( "VRM gameplay playback follows only completed steps and holds the dea
     CHECK( playback.update( 4000, input, library ).sample.time == 2.f );
 }
 
+TEST_CASE( "respawn releases only the revived player's held 3D death pose",
+           "[fp3d][vrm][realtime_respawn_pose]" )
+{
+    using namespace fp3d_vrm;
+    retargeted_animations library;
+    for( auto &clip : library.clips ) {
+        clip.duration = 1.f;
+    }
+    player_playback local, other;
+    locomotion_input motion, peer;
+    int resets = 0;
+    const auto reset = [&] {
+        ++resets;
+        local = player_playback{};
+    };
+    for( std::uint64_t start : { 100u, 2000u } ) {
+        motion.death = start;
+        motion.step = successful_step{ start, player_action::run };
+        REQUIRE( local.update( start, motion, library ).sample.action == player_action::death );
+        if( !peer.death ) {
+            peer.death = start;
+            REQUIRE( other.update( start, peer, library ).sample.action == player_action::death );
+        }
+        const auto end = local.update( start + 1100, motion, library );
+        REQUIRE( end.sample.action == player_action::death );
+        CHECK( end.sample.time == 1.f );
+
+        const int before = resets;
+        motion.finish_death( reset );
+        CHECK( resets == before + 1 );
+        CHECK_FALSE( motion.death );
+        CHECK_FALSE( motion.step );
+        CHECK( local.update( start + 1110, motion, library ).sample.action == player_action::idle );
+        motion.step = successful_step{ start + 1120, player_action::walk };
+        motion.finish_death( reset ); // Duplicate confirmation must not interrupt new input.
+        CHECK( resets == before + 1 );
+        CHECK( local.update( start + 1120, motion, library ).sample.action == player_action::walk );
+        CHECK( other.update( start + 1120, peer, library ).sample.action == player_action::death );
+    }
+}
+
 TEST_CASE( "Overhead attacks face the world target even after a delayed first frame",
            "[fp3d][vrm][overhead_melee_facing]" )
 {

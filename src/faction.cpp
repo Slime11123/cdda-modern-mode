@@ -1,5 +1,6 @@
 #include "fp3d_menu.h"
 #include "faction.h"
+#include "faction_reports.h"
 
 #include <algorithm>
 #include <bitset>
@@ -601,31 +602,35 @@ bool string_id<faction>::is_valid() const
     return g->faction_manager_ptr->get( *this, false ) != nullptr;
 }
 
+std::vector<std::pair<nc_color, std::string>> faction_reports::camp(
+    const basecamp &site, Character &viewer )
+{
+    std::vector<std::pair<nc_color, std::string>> lines;
+    const auto pos = site.camp_omt_pos();
+    if( pos != viewer.pos_abs_omt() ) {
+        lines.emplace_back( c_light_gray, _( "Direction: to the " ) +
+                            direction_name( direction_from( viewer.pos_abs_omt(), pos ) ) );
+    }
+    lines.emplace_back( c_white, string_format( _( "Location: %s" ), pos.to_string() ) );
+    if( faction *team = viewer.get_faction() ) {
+        lines.emplace_back( team->food_supply_color(), string_format( _( "Food Supply: %s %d kilocalories" ),
+                            team->food_supply_text(), team->food_supply().kcal() ) );
+        const auto vitamins = team->vitamin_stores( vitamin_type::VITAMIN );
+        lines.emplace_back( vitamins.first, _( "Worst vitamin:" ) + vitamins.second );
+        const auto toxins = team->vitamin_stores( vitamin_type::TOXIN );
+        lines.emplace_back( toxins.first, _( "Worst toxin:" ) + toxins.second );
+    }
+    lines.emplace_back( c_white, _( "Next Upgrade: " ) + site.next_upgrade( base_camps::base_dir, 1 ) );
+    return lines;
+}
+
 void basecamp::faction_display( const catacurses::window &fac_w, const int width ) const
 {
     int y = 2;
-    const nc_color col = c_white;
-    Character &player_character = get_player_character();
-    const tripoint_abs_omt player_abspos = player_character.pos_abs_omt();
-    tripoint_abs_omt camp_pos = camp_omt_pos();
-    std::string direction = direction_name( direction_from( player_abspos, camp_pos ) );
     mvwprintz( fac_w, point( width, ++y ), c_light_gray, _( "Press enter to rename this camp" ) );
-    if( direction != "center" ) {
-        mvwprintz( fac_w, point( width, ++y ), c_light_gray, _( "Direction: to the " ) + direction );
+    for( const auto &line : faction_reports::camp( *this, get_player_character() ) ) {
+        mvwprintz( fac_w, point( width, ++y ), line.first, line.second );
     }
-    mvwprintz( fac_w, point( width, ++y ), col, _( "Location: %s" ), camp_pos.to_string() );
-    faction *yours = player_character.get_faction();
-    std::string food_text = string_format( _( "Food Supply: %s %d kilocalories" ),
-                                           yours->food_supply_text(), yours->food_supply().kcal() );
-    nc_color food_col = yours->food_supply_color();
-    mvwprintz( fac_w, point( width, ++y ), food_col, food_text );
-    std::pair<nc_color, std::string> vitamins = yours->vitamin_stores( vitamin_type::VITAMIN );
-    mvwprintz( fac_w, point( width, ++y ), vitamins.first, _( "Worst vitamin:" ) + vitamins.second );
-    std::pair<nc_color, std::string> toxins = yours->vitamin_stores( vitamin_type::TOXIN );
-    mvwprintz( fac_w, point( width, ++y ), toxins.first, _( "Worst toxin:" ) + toxins.second );
-    std::string bldg = next_upgrade( base_camps::base_dir, 1 );
-    std::string bldg_full = _( "Next Upgrade: " ) + bldg;
-    mvwprintz( fac_w, point( width, ++y ), col, bldg_full );
 }
 
 void faction::faction_display( const catacurses::window &fac_w, const int width ) const
@@ -656,81 +661,17 @@ std::string npc::get_current_status() const
     }
 }
 
-int npc::faction_display( const catacurses::window &fac_w, const int width ) const
+int faction_reports::contact( const npc &person, const Character &player_character, bool nearby,
+                              std::string &can_see, nc_color &see_color )
 {
-    const map &here = get_map();
-
     int retval = 0;
-    int y = 2;
-    const nc_color col = c_white;
-    Character &player_character = get_player_character();
-    const tripoint_abs_omt player_abspos = player_character.pos_abs_omt();
-
-    //get NPC followers, status, direction, location, needs, weapon, etc.
-    mvwprintz( fac_w, point( width, ++y ), c_light_gray, _( "Press enter to talk to this follower " ) );
-    std::string mission_string;
-    if( has_companion_mission() ) {
-        std::string dest_string;
-        std::optional<tripoint_abs_omt> dest = get_mission_destination();
-        if( dest ) {
-            basecamp *dest_camp;
-            std::optional<basecamp *> temp_camp = overmap_buffer.find_camp( dest->xy() );
-            if( temp_camp ) {
-                dest_camp = *temp_camp;
-                dest_string = _( "traveling to: " ) + dest_camp->camp_name();
-            } else {
-                dest_string = string_format( _( "traveling to: %s" ), dest->to_string() );
-            }
-            mission_string = _( "Current Mission: " ) + dest_string;
-        } else {
-            npc_companion_mission c_mission = get_companion_mission();
-            mission_string = _( "Current Mission: " ) + action_of( c_mission.miss_id.id );
-        }
-        fold_and_print( fac_w, point( width, ++y ), getmaxx( fac_w ) - width - 2, col, mission_string );
-
-        // Determine remaining time in mission, and display it
-        std::string mission_eta;
-        if( companion_return_due() ) {
-            mission_eta = _( "JOB COMPLETED" );
-        } else {
-            mission_eta = _( "ETA: " ) + to_string( companion_mission_time_ret - calendar::turn );
-        }
-        fold_and_print( fac_w, point( width, ++y ), getmaxx( fac_w ) - width - 2, col, mission_eta );
-    }
-
-    tripoint_abs_omt guy_abspos = pos_abs_omt();
-    basecamp *temp_camp = nullptr;
-    if( assigned_camp ) {
-        std::optional<basecamp *> bcp = overmap_buffer.find_camp( ( *assigned_camp ).xy() );
-        if( bcp ) {
-            temp_camp = *bcp;
-        }
-    }
-    const bool is_stationed = assigned_camp && temp_camp;
-    std::string direction = direction_name( direction_from( player_abspos, guy_abspos ) );
-    if( direction != "center" ) {
-        mvwprintz( fac_w, point( width, ++y ), col, _( "Direction: to the " ) + direction );
-    } else {
-        mvwprintz( fac_w, point( width, ++y ), col, _( "Direction: Nearby" ) );
-    }
-    if( is_stationed ) {
-        mvwprintz( fac_w, point( width, ++y ), col, _( "Location: %s, at camp: %s" ),
-                   guy_abspos.to_string(), temp_camp->camp_name() );
-    } else {
-        mvwprintz( fac_w, point( width, ++y ), col, _( "Location: %s" ), guy_abspos.to_string() );
-    }
-    std::string can_see;
-    nc_color see_color;
-
     bool u_has_radio = player_character.cache_has_item_with_flag( json_flag_TWO_WAY_RADIO, true );
-    bool guy_has_radio = cache_has_item_with_flag( json_flag_TWO_WAY_RADIO, true );
+    bool guy_has_radio = person.cache_has_item_with_flag( json_flag_TWO_WAY_RADIO, true );
     // is the NPC even in the same area as the player?
-    if( rl_dist( player_abspos, pos_abs_omt() ) > 3 ||
-        ( rl_dist( player_character.pos_abs(), pos_abs() ) > SEEX * 2 ||
-          !player_character.sees( here, pos_bub( here ) ) ) ) {
+    if( !nearby ) {
         if( u_has_radio && guy_has_radio ) {
-            if( !( player_character.posz() >= 0 && posz() >= 0 ) &&
-                !( player_character.posz() == posz() ) ) {
+            if( !( player_character.posz() >= 0 && person.posz() >= 0 ) &&
+                !( player_character.posz() == person.posz() ) ) {
                 //Early exit
                 can_see = _( "Not within radio range" );
                 see_color = c_light_red;
@@ -738,9 +679,9 @@ int npc::faction_display( const catacurses::window &fac_w, const int width ) con
                 // TODO: better range calculation than just elevation.
                 const int base_range = 200;
                 float send_elev_boost = ( 1 + ( player_character.posz() * 0.1 ) );
-                float recv_elev_boost = ( 1 + ( posz() * 0.1 ) );
+                float recv_elev_boost = ( 1 + ( person.posz() * 0.1 ) );
                 if( ( square_dist( player_character.pos_abs_sm(),
-                                   pos_abs_sm() ) <= base_range * send_elev_boost * recv_elev_boost ) ) {
+                                   person.pos_abs_sm() ) <= base_range * send_elev_boost * recv_elev_boost ) ) {
                     //Direct radio contact, both of their elevation are in effect
                     retval = 2;
                     can_see = _( "Within radio range" );
@@ -754,7 +695,7 @@ int npc::faction_display( const catacurses::window &fac_w, const int width ) con
                     const std::vector<camp_reference> &camps_near_player = overmap_buffer.get_camps_near(
                                 player_character.pos_abs_sm(), send_range * radio_tower_boost );
                     const std::vector<camp_reference> &camps_near_npc = overmap_buffer.get_camps_near(
-                                pos_abs_sm(), recv_range * radio_tower_boost );
+                                person.pos_abs_sm(), recv_range * radio_tower_boost );
                     bool camp_to_npc = false;
                     bool camp_to_camp = false;
                     for( const camp_reference &i : camps_near_player ) {
@@ -762,7 +703,7 @@ int npc::faction_display( const catacurses::window &fac_w, const int width ) con
                             continue;
                         }
                         if( camp_to_camp ||
-                            square_dist( i.abs_sm_pos, pos_abs_sm() ) <= recv_range * radio_tower_boost ) {
+                            square_dist( i.abs_sm_pos, person.pos_abs_sm() ) <= recv_range * radio_tower_boost ) {
                             //one radio tower relay
                             camp_to_npc = true;
                             break;
@@ -802,42 +743,107 @@ int npc::faction_display( const catacurses::window &fac_w, const int width ) con
         can_see = _( "Within interaction range" );
         see_color = c_light_green;
     }
+    return retval;
+}
+
+int faction_reports::follower( const npc &person, const Character &player_character, bool nearby,
+                               std::vector<std::pair<nc_color, std::string>> &lines )
+{
+    int retval = 0;
+    const nc_color col = c_white;
+    const tripoint_abs_omt player_abspos = player_character.pos_abs_omt();
+
+    std::string mission_string;
+    if( person.has_companion_mission() ) {
+        std::string dest_string;
+        std::optional<tripoint_abs_omt> dest = person.get_mission_destination();
+        if( dest ) {
+            basecamp *dest_camp;
+            std::optional<basecamp *> temp_camp = overmap_buffer.find_camp( dest->xy() );
+            if( temp_camp ) {
+                dest_camp = *temp_camp;
+                dest_string = _( "traveling to: " ) + dest_camp->camp_name();
+            } else {
+                dest_string = string_format( _( "traveling to: %s" ), dest->to_string() );
+            }
+            mission_string = _( "Current Mission: " ) + dest_string;
+        } else {
+            npc_companion_mission c_mission = person.get_companion_mission();
+            mission_string = _( "Current Mission: " ) + action_of( c_mission.miss_id.id );
+        }
+        lines.emplace_back( col, mission_string );
+
+        // Determine remaining time in mission, and display it
+        std::string mission_eta;
+        if( person.companion_return_due() ) {
+            mission_eta = _( "JOB COMPLETED" );
+        } else {
+            mission_eta = _( "ETA: " ) + to_string( person.companion_mission_time_ret - calendar::turn );
+        }
+        lines.emplace_back( col, mission_eta );
+    }
+
+    tripoint_abs_omt guy_abspos = person.pos_abs_omt();
+    basecamp *temp_camp = nullptr;
+    if( person.assigned_camp && ( &player_character == &get_avatar() ||
+        player_character.camps.count( *person.assigned_camp ) ) ) {
+        std::optional<basecamp *> bcp = overmap_buffer.find_camp( ( *person.assigned_camp ).xy() );
+        if( bcp ) {
+            temp_camp = *bcp;
+        }
+    }
+    const bool is_stationed = person.assigned_camp && temp_camp;
+    std::string direction = direction_name( direction_from( player_abspos, guy_abspos ) );
+    if( direction != "center" ) {
+        lines.emplace_back( col, _( "Direction: to the " ) + direction );
+    } else {
+        lines.emplace_back( col, _( "Direction: Nearby" ) );
+    }
+    if( is_stationed ) {
+        lines.emplace_back( col, string_format( _( "Location: %s, at camp: %s" ),
+                            guy_abspos.to_string(), temp_camp->camp_name() ) );
+    } else {
+        lines.emplace_back( col, string_format( _( "Location: %s" ), guy_abspos.to_string() ) );
+    }
+    std::string can_see;
+    nc_color see_color;
+
+    retval = faction_reports::contact( person, player_character, nearby, can_see, see_color );
     // TODO: NPCS on mission contactable same as traveling
-    if( has_companion_mission() ) {
-        can_see = _( "Press enter to recall from their mission." );
+    if( person.has_companion_mission() ) {
+        can_see = &player_character == &get_avatar() ? _( "Press enter to recall from their mission." ) :
+                  _( "On mission" );
         see_color = c_light_red;
     }
-    mvwprintz( fac_w, point( width, ++y ), see_color, "%s", can_see );
+    lines.emplace_back( see_color, can_see );
     nc_color status_col = col;
-    if( current_target() != nullptr ) {
+    if( person.current_target() != nullptr ) {
         status_col = c_light_red;
     }
-    mvwprintz( fac_w, point( width, ++y ), status_col, _( "Status: " ) + get_current_status() );
-    if( is_stationed && has_job() ) {
-        mvwprintz( fac_w, point( width, ++y ), col, _( "Working at camp" ) );
+    lines.emplace_back( status_col, _( "Status: " ) + person.get_current_status() );
+    if( is_stationed && person.has_job() ) {
+        lines.emplace_back( col, _( "Working at camp" ) );
     } else if( is_stationed ) {
-        mvwprintz( fac_w, point( width, ++y ), col, _( "Idling at camp" ) );
+        lines.emplace_back( col, _( "Idling at camp" ) );
     }
 
-    const std::pair <std::string, nc_color> condition = hp_description();
-    mvwprintz( fac_w, point( width, ++y ), condition.second, _( "Condition: " ) + condition.first );
-    const std::pair <std::string, nc_color> hunger_pair = display::hunger_text_color( *this );
-    const std::pair <std::string, nc_color> thirst_pair = display::thirst_text_color( *this );
-    const std::pair <std::string, nc_color> sleepiness_pair = display::sleepiness_text_color( *this );
+    const std::pair <std::string, nc_color> condition = person.hp_description();
+    lines.emplace_back( condition.second, _( "Condition: " ) + condition.first );
+    const std::pair <std::string, nc_color> hunger_pair = display::hunger_text_color( person );
+    const std::pair <std::string, nc_color> thirst_pair = display::thirst_text_color( person );
+    const std::pair <std::string, nc_color> sleepiness_pair = display::sleepiness_text_color( person );
     const std::string nominal = pgettext( "needs", "Nominal" );
-    mvwprintz( fac_w, point( width, ++y ), hunger_pair.second,
+    lines.emplace_back( hunger_pair.second,
                _( "Hunger: " ) + ( hunger_pair.first.empty() ? nominal : hunger_pair.first ) );
-    mvwprintz( fac_w, point( width, ++y ), thirst_pair.second,
+    lines.emplace_back( thirst_pair.second,
                _( "Thirst: " ) + ( thirst_pair.first.empty() ? nominal : thirst_pair.first ) );
-    mvwprintz( fac_w, point( width, ++y ), sleepiness_pair.second,
+    lines.emplace_back( sleepiness_pair.second,
                _( "Sleepiness: " ) + ( sleepiness_pair.first.empty() ? nominal : sleepiness_pair.first ) );
-    int lines = fold_and_print( fac_w, point( width, ++y ), getmaxx( fac_w ) - width - 2, c_white,
-                                _( "Wielding: " ) + weapname_simple() );
-    y += lines;
+    lines.emplace_back( col, _( "Wielding: " ) + person.weapname_simple() );
 
     const auto skillslist = Skill::get_skills_sorted_by( [&]( const Skill & a, const Skill & b ) {
-        const int level_a = get_skill_level( a.ident() );
-        const int level_b = get_skill_level( b.ident() );
+        const int level_a = person.get_skill_level( a.ident() );
+        const int level_b = person.get_skill_level( b.ident() );
         return localized_compare( std::make_pair( -level_a, a.name() ),
                                   std::make_pair( -level_b, b.name() ) );
     } );
@@ -846,19 +852,38 @@ int npc::faction_display( const catacurses::window &fac_w, const int width ) con
     for( size_t i = 0; i < skillslist.size() && count < 3; i++ ) {
         if( !skillslist[ i ]->is_combat_skill() ) {
             std::string skill_str = string_format( "%s: %d", skillslist[i]->name(),
-                                                   static_cast<int>( get_skill_level( skillslist[i]->ident() ) ) );
+                                                   static_cast<int>( person.get_skill_level( skillslist[i]->ident() ) ) );
             skill_strs.push_back( skill_str );
             count += 1;
         }
     }
     std::string best_three_noncombat = _( "Best other skills: " );
     std::string best_skill_text = string_format( _( "Best combat skill: %s: %d" ),
-                                  best_combat_skill( combat_skills::NO_GENERAL ).first.obj().name(),
-                                  best_combat_skill( combat_skills::NO_GENERAL ).second );
-    mvwprintz( fac_w, point( width, ++y ), col, best_skill_text );
-    mvwprintz( fac_w, point( width, ++y ), col, best_three_noncombat + skill_strs[0] );
-    mvwprintz( fac_w, point( width + utf8_width( best_three_noncombat ), ++y ), col, skill_strs[1] );
-    mvwprintz( fac_w, point( width + utf8_width( best_three_noncombat ), ++y ), col, skill_strs[2] );
+                                  person.best_combat_skill( combat_skills::NO_GENERAL ).first.obj().name(),
+                                  person.best_combat_skill( combat_skills::NO_GENERAL ).second );
+    lines.emplace_back( col, best_skill_text );
+    for( size_t i = 0; i < skill_strs.size(); ++i ) {
+        lines.emplace_back( col, ( i == 0 ? best_three_noncombat :
+                                  std::string( utf8_width( best_three_noncombat ), ' ' ) ) + skill_strs[i] );
+    }
+    return retval;
+}
+
+int npc::faction_display( const catacurses::window &fac_w, const int width ) const
+{
+    const auto &here = get_map();
+    Character &viewer = get_player_character();
+    const bool nearby = rl_dist( viewer.pos_abs_omt(), pos_abs_omt() ) <= 3 &&
+                        rl_dist( viewer.pos_abs(), pos_abs() ) <= SEEX * 2 &&
+                        viewer.sees( here, pos_bub( here ) );
+    std::vector<std::pair<nc_color, std::string>> lines;
+    const int retval = faction_reports::follower( *this, viewer, nearby, lines );
+    int y = 3;
+    mvwprintz( fac_w, point( width, y ), c_light_gray, _( "Press enter to talk to this follower " ) );
+    for( const auto &line : lines ) {
+        y += fold_and_print( fac_w, point( width, y + 1 ), getmaxx( fac_w ) - width - 2,
+                             line.first, "%s", line.second );
+    }
     return retval;
 }
 

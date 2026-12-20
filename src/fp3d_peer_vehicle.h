@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -36,6 +37,56 @@ struct vehicle_dashboard {
     std::vector<vehicle_device> devices;
 
     bool read( const JsonObject &hud, fp3d_hud::data &data );
+};
+
+// The dashboard binds a press to exactly the occupied station/version. A
+// tap still asks the host for the control action, while a hold only opens UI.
+class dashboard_interact_press
+{
+    public:
+        using clock = std::chrono::steady_clock;
+        enum class result { none, control, devices };
+        result update( const vehicle_dashboard &dash, int camera, bool ready, bool pressed,
+                       bool held, bool released, clock::time_point now, std::chrono::milliseconds delay ) {
+            if( !ready || !dash.vehicle_id ) {
+                reset();
+                return result::none;
+            }
+            if( pressed && !pending ) {
+                pending = press{ dash.vehicle_id, dash.revision, camera, now };
+            }
+            if( !pending || pending->vehicle != dash.vehicle_id ||
+                pending->revision != dash.revision || pending->camera != camera ) {
+                reset();
+                return result::none;
+            }
+            // Release also covers events delivered together in one slow frame.
+            if( released || held ) {
+                if( now - pending->started >= delay ) {
+                    reset();
+                    return result::devices;
+                }
+                if( released ) {
+                    reset();
+                    return result::control;
+                }
+            } else {
+                reset();
+            }
+            return result::none;
+        }
+
+        void reset() {
+            pending.reset();
+        }
+    private:
+        struct press {
+            std::uint64_t vehicle;
+            std::uint64_t revision;
+            int camera;
+            clock::time_point started;
+        };
+        std::optional<press> pending;
 };
 
 enum class cable_action { none, connect, disconnect, loose_end };

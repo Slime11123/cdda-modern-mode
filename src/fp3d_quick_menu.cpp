@@ -10,7 +10,7 @@
 #include <vector>
 #include <utility>
 #include "cata_imgui.h"
-#include "catacharset.h"
+#include "fp3d_wheel_label.h"
 #include "cata_scope_helpers.h"
 #include "fp3d_compositor.h"
 #include "fp3d_input.h"
@@ -198,18 +198,12 @@ class wheel : public cataimgui::window
                 // the quantity when a long name needs an ellipsis.
                 const float wrap = icon ? std::max( 1.f, std::min( width, radius * step * .9f ) - leading ) : width;
                 const float label_font = icon ? std::min( font, wrap / 4.6f ) : font;
-                std::string label = options[index].label;
-                const auto split = icon ? label.rfind( " ×" ) : std::string::npos;
-                const std::string suffix = split == std::string::npos ? "" : label.substr( split );
-                std::string name = label.substr( 0, split );
-                const auto measure = [&]() {
-                    return ImGui::GetFont()->CalcTextSizeA( label_font, FLT_MAX, wrap, label.c_str() );
-                };
-                while( !name.empty() && measure().y > label_font * 2.1f ) {
-                    name = utf8_truncate( name, utf8_width( name ) - 1 );
-                    label = name + "…" + suffix;
-                }
-                const auto extent = measure();
+                ImVec2 extent;
+                const std::string label = fit_wheel_label( options[index].label, icon != nullptr,
+                [&]( const std::string &candidate ) {
+                    extent = ImGui::GetFont()->CalcTextSizeA( label_font, FLT_MAX, wrap, candidate.c_str() );
+                    return extent.y <= label_font * 2.1f;
+                } );
                 const float x = center.x + std::cos( angle ) * radius - ( leading + extent.x ) / 2;
                 const float y = center.y + std::sin( angle ) * radius;
                 if( icon ) {

@@ -256,6 +256,15 @@ std::string execute_panel_operation( const fp3d_modern_ui::realtime_operation &o
         return fp3d_abilities::execute( actor, *ability, close ) ? std::string() :
                fp3d_ui::text( "This ability is no longer available.", "该能力当前不可用。" );
     }
+    if( const auto *install = std::get_if<fp3d_modern_ui::gunmod_install>( &operation ) ) {
+        if( fp3d_inventory::accessible( install->mod, actor, here ) &&
+            fp3d_inventory::accessible( install->gun, actor, here ) &&
+            realtime::start_gunmod( actor, install->gun, install->mod, install->method, install->shown ) ) {
+            return {};
+        }
+        return fp3d_ui::text( "The selected modification can no longer be installed.",
+                              "\u9009\u4e2d\u7684\u914d\u4ef6\u73b0\u5728\u65e0\u6cd5\u5b89\u88c5\u3002" );
+    }
     if( const auto *aid = std::get_if<fp3d_modern_ui::self_treatment>( &operation ) ) {
         return firstaid_activity_actor::start_realtime( actor, aid->supply, aid->part ) ?
                std::string() : fp3d_ui::text( "You can no longer apply this treatment.", "当前无法继续治疗该部位。" );
@@ -556,6 +565,9 @@ bool game::run_realtime_world( int day_minutes )
     std::vector<std::string> tile_menu_labels;
     point tile_menu_anchor;
     std::unique_ptr<cataimgui::window> tile_menu;
+    std::optional<int> tile_wheel_camera;
+    bool tile_wheel_movement_ready = false;
+    bool tile_wheel_restore_no_mouse = false;
     std::optional<fp3d_targeting::target> tile_menu_target;
     std::optional<character_id> tile_menu_person;
     std::optional<realtime::cabin_destination> tile_menu_cabin;
@@ -565,9 +577,6 @@ bool game::run_realtime_world( int day_minutes )
     std::optional<fp3d_interaction::target_binding> menu_binding;
     std::optional<fp3d_inventory::pickup_site> menu_storage;
     std::optional<tile_interaction> native_action;
-    std::optional<tile_interaction> wheel_choice;
-    std::optional<realtime::cabin_cargo> wheel_cargo;
-    std::optional<realtime::cabin_destination> wheel_cabin;
     shared_ptr_fast<monster> pending_dismount;
     std::optional<action_id> native_panel_action;
     std::vector<fp3d_interaction::vehicle_panel_target> panel_stations;
@@ -770,6 +779,11 @@ bool game::run_realtime_world( int day_minutes )
             tile_menu.reset();
             tile_menu_labels.clear();
             tile_menu_targets.clear();
+            tile_wheel_camera.reset();
+            tile_wheel_movement_ready = false;
+            if( std::exchange( tile_wheel_restore_no_mouse, false ) ) {
+                ImGui::GetIO().ConfigFlags |= ImGuiConfigFlags_NoMouse;
+            }
             tile_menu_target.reset();
             tile_assist.reset();
             menu_binding.reset();
@@ -981,6 +995,37 @@ bool game::run_realtime_world( int day_minutes )
     };
     const auto current_target = [&]( const tile_interaction &interaction ) {
         return fp3d_interaction::current_target( interaction, *this, u, m );
+    };
+    const auto refresh_mount_hit = [&]( fp3d_targeting::target &hit,
+                                        const std::optional<realtime::cabin_cargo> &cargo,
+                                        const std::optional<realtime::cabin_destination> &cabin,
+                                        const std::optional<fp3d_inventory::pickup_site> &site ) {
+        // A cargo bay and a walkable mount may share a tile. Bind the exact
+        // selected part, even while the chassis moves.
+        if( cargo ) {
+            const auto current = cargo->resolve( m, u );
+            if( !current || hit.vehicle_mount_x != cargo->mount.x() ||
+                hit.vehicle_mount_y != cargo->mount.y() ) {
+                return false;
+            }
+            hit.position = *current;
+            hit.vehicle_origin = cargo->chassis->pos_abs();
+        } else if( cabin ) {
+            const int seat = cabin->resolve( m, u );
+            if( seat < 0 ) {
+                return false;
+            }
+            const auto current = cabin->chassis->abs_part_pos( seat );
+            if( site && ( !site->matches( m ) || current != hit.position ) ) {
+                return false;
+            }
+            hit.position = current;
+            hit.vehicle_origin = cabin->chassis->pos_abs();
+        } else {
+            return false;
+        }
+        hit.origin = u.pos_abs();
+        return fp3d_interaction::context_target_valid( hit, u, m );
     };
     const auto capture_stations = [&]( action_id action ) {
         return action == ACTION_CONTROL_VEHICLE ? fp3d_interaction::vehicle_panels( u, m ) :
@@ -1197,33 +1242,6 @@ bool game::run_realtime_world( int day_minutes )
                 }
             }
         }
-        const auto refresh_mount_hit = [&]( fp3d_targeting::target &hit ) {
-            // A cargo bay and a walkable mount can share the same tile. Keep
-            // each command bound to its own part, even as the chassis moves.
-            if( pressed_cargo ) {
-                const auto current = pressed_cargo->resolve( m, u );
-                if( !current || hit.vehicle_mount_x != pressed_cargo->mount.x() ||
-                    hit.vehicle_mount_y != pressed_cargo->mount.y() ) {
-                    return false;
-                }
-                hit.position = *current;
-                hit.vehicle_origin = pressed_cargo->chassis->pos_abs();
-            } else if( pressed_cabin ) {
-                const int seat = pressed_cabin->resolve( m, u );
-                if( seat < 0 ) {
-                    return false;
-                }
-                hit.position = pressed_cabin->chassis->abs_part_pos( seat );
-                hit.vehicle_origin = pressed_cabin->chassis->pos_abs();
-                if( pressed_site && ( !pressed_site->matches( m ) || hit.position != pressed_target->position ) ) {
-                    return false;
-                }
-            } else {
-                return false;
-            }
-            hit.origin = u.pos_abs();
-            return fp3d_interaction::context_target_valid( hit, u, m );
-        };
         const auto interact_target = [&]( bool &sprite_hit ) -> std::optional<fp3d_targeting::target> {
             if( !fp3d_compositor::view_3d() ) {
                 const auto targets = fp3d_interaction::pointer_targets( u, m, nullptr, &sprite_hit );
@@ -1235,7 +1253,7 @@ bool game::run_realtime_world( int day_minutes )
             }
             auto target = *pressed_target;
             if( pressed_cargo || pressed_cabin ) {
-                if( !refresh_mount_hit( target ) ) {
+                if( !refresh_mount_hit( target, pressed_cargo, pressed_cabin, pressed_site ) ) {
                     return std::nullopt;
                 }
             } else if( ( pressed_site && !pressed_site->matches( m ) ) ||
@@ -1248,9 +1266,6 @@ bool game::run_realtime_world( int day_minutes )
         if( !input.focused && previously_focused ) {
             single_pickup.reset();
             pending_drive.reset();
-            wheel_choice.reset();
-            wheel_cargo.reset();
-            wheel_cabin.reset();
             transport.receive_commands();
             authority.cancel_local_interaction();
             authority.cancel_local_travel();
@@ -1269,7 +1284,14 @@ bool game::run_realtime_world( int day_minutes )
                 close_panel();
             }
         }
-        if( tile_menu && moving && input.focused && !ImGui::GetIO().WantTextInput ) {
+        if( tile_wheel_camera && *tile_wheel_camera != camera_mode() ) {
+            close_tile_menu();
+        }
+        if( tile_menu && !moving ) {
+            tile_wheel_movement_ready = true;
+        }
+        if( tile_menu && moving && input.focused && !ImGui::GetIO().WantTextInput &&
+            ( !tile_wheel_camera || tile_wheel_movement_ready ) ) {
             close_tile_menu();
         }
         const bool working = u.activity && u.activity.id() != reload_activity;
@@ -1335,7 +1357,7 @@ bool game::run_realtime_world( int day_minutes )
                 if( selected == ACTION_SAVE && hosting ) {
                     save_and_exit();
                 } else if( selected == ACTION_KEYBINDINGS ) {
-                    input_context bindings( "DEFAULTMODE", keyboard_mode::keycode );
+                    auto bindings = get_default_mode_input_context();
                     fp3d_input::display_bindings( bindings );
                 } else if( selected != ACTION_NULL && selected != ACTION_ACTIONMENU ) {
                     do_regular_action( selected, u, std::nullopt );
@@ -1485,7 +1507,47 @@ bool game::run_realtime_world( int day_minutes )
         command.observed_tick = authority.time().tick;
         command.observed_version = authority.state_version();
         command.combat.cancel_pressed = input.cancel_pressed;
-        if( tile_menu && tile_assist ) {
+        if( tile_menu && tile_wheel_camera ) {
+            // Stay in the outer scheduler, render and network loops while
+            // choosing. In particular, no generic UILIST transition/readback.
+            command.movement.brake = u.controlling_vehicle && movement.brake &&
+                                     !ImGui::GetIO().WantTextInput;
+            const auto choice = fp3d_quick_menu::context_choice( *tile_menu );
+            const bool available = input.focused && !input.cancel_pressed &&
+                                   authority.can_start_interaction() && !u.is_dead_state();
+            if( tile_assist ) {
+                const auto offer = *tile_assist;
+                const bool valid = available && authority.can_assist( u, offer.target );
+                if( choice || !tile_menu->get_is_open() || !valid ) {
+                    close_tile_menu();
+                }
+                if( valid && choice && choice->enabled ) {
+                    authority.assist( u, offer.target, offer.stop );
+                }
+            } else {
+                auto target = *tile_menu_target;
+                const bool valid = available && ( tile_menu_cargo || tile_menu_cabin ?
+                                   refresh_mount_hit( target, tile_menu_cargo, tile_menu_cabin, menu_storage ) :
+                                   ( !menu_storage || menu_storage->matches( m ) ) &&
+                                   ( !menu_binding || menu_binding->matches( m, target, {} ) ) &&
+                                   fp3d_interaction::context_target_valid( target, u, m ) );
+                if( valid && choice && choice->enabled ) {
+                    if( tile_menu_cabin && tile_command( *choice ) == "REALTIME_CABIN_WALK" ) {
+                        stage_cabin_walk( command, *tile_menu_cabin );
+                    } else if( tile_menu_cargo && tile_command( *choice ) == "REALTIME_CABIN_CARGO" ) {
+                        stage_cargo( command, *tile_menu_cargo );
+                    } else {
+                        const tile_interaction selection{ target, *choice, tile_menu_person, false,
+                                                         menu_storage, menu_binding };
+                        stage_tile_action( command, selection, vertical_approach( u, target, *choice ),
+                                           vehicle_controls );
+                    }
+                }
+                if( choice || !tile_menu->get_is_open() || !valid ) {
+                    close_tile_menu();
+                }
+            }
+        } else if( tile_menu && tile_assist ) {
             const auto choice = fp3d_quick_menu::take_dropdown_choice( *tile_menu );
             const auto offer = *tile_assist;
             if( choice || !tile_menu->get_is_open() || !authority.can_assist( u, offer.target ) ) {
@@ -1549,22 +1611,6 @@ bool game::run_realtime_world( int day_minutes )
                         request.first.apply_driving_action( actor, here, request.second );
                     }
                 } );
-            }
-        } else if( wheel_cabin && input.focused ) {
-            const auto destination = std::exchange( wheel_cabin, std::nullopt );
-            if( !input.cancel_pressed && !panel ) {
-                stage_cabin_walk( command, *destination );
-            }
-        } else if( wheel_cargo && input.focused ) {
-            const auto cargo = std::exchange( wheel_cargo, std::nullopt );
-            if( !input.cancel_pressed && !panel ) {
-                stage_cargo( command, *cargo );
-            }
-        } else if( wheel_choice && input.focused ) {
-            const auto chosen = std::exchange( wheel_choice, std::nullopt );
-            if( !input.cancel_pressed && !panel ) {
-                stage_tile_action( command, *chosen, vertical_approach( u, chosen->target, chosen->action ),
-                                   vehicle_controls );
             }
         } else if( single_pickup && input.focused ) {
             auto operation = std::exchange( single_pickup, std::nullopt );
@@ -1898,9 +1944,6 @@ bool game::run_realtime_world( int day_minutes )
                 native_action.reset();
                 pending_cargo.reset();
                 wheel_target.reset();
-                wheel_choice.reset();
-                wheel_cargo.reset();
-                wheel_cabin.reset();
                 pending_dismount.reset();
                 native_panel_action.reset();
                 pending_drive.reset();
@@ -2251,7 +2294,7 @@ bool game::run_realtime_world( int day_minutes )
                 publish_presentation( false );
                 fp3d_compositor::set_input_context( "UILIST" );
                 if( *action == ACTION_KEYBINDINGS ) {
-                    input_context bindings( "DEFAULTMODE", keyboard_mode::keycode );
+                    auto bindings = get_default_mode_input_context();
                     fp3d_input::display_bindings( bindings );
                 } else {
                     do_regular_action( *action, u, std::nullopt );
@@ -2359,42 +2402,43 @@ bool game::run_realtime_world( int day_minutes )
                 }
             }
         }
-        if( assist_wheel && input.focused && !panel && !tile_menu && uquit == QUIT_NO &&
-            !interrupted_this_frame ) {
-            const auto offer = *assist_wheel;
-            const auto valid = [&]() {
-                return authority.can_assist( u, offer.target );
-            };
-            if( valid() ) {
-                const auto choice = run_live_menu( [&] {
-                    return fp3d_quick_menu::show_context( { fp3d_quick_menu::assist_entry( offer.stop ) },
-                            fp3d_ui::text( "Target Actions", "目标操作" ) );
-                }, valid );
-                if( choice && valid() && !realtime_interaction_interrupted ) {
-                    authority.assist( u, offer.target, offer.stop );
-                }
+        const auto open_hold_wheel = [&]( const std::vector<fp3d_quick_menu::entry> &entries ) {
+            if( !fp3d_compositor::survival_menu_available() ) {
+                return false;
             }
+            input.interact_gesture.cancel();
+            fp3d_input::world_gestures().cancel();
+            auto &io = ImGui::GetIO();
+            tile_wheel_restore_no_mouse = ( io.ConfigFlags & ImGuiConfigFlags_NoMouse ) != 0;
+            io.ConfigFlags &= ~ImGuiConfigFlags_NoMouse;
+            io.ClearInputMouse();
+            tile_menu = fp3d_quick_menu::create_context( entries,
+                        fp3d_ui::text( "Target Actions", "\u76ee\u6807\u64cd\u4f5c" ),
+                        fp3d_modern_ui::scale_percent() );
+            tile_wheel_camera = camera_mode();
+            tile_wheel_movement_ready = !moving;
+            fp3d_compositor::set_input_context( fp3d_compositor::view_3d() ? "FP3D_WHEEL" :
+                                               "MODERN_2D_CONTEXT" );
+            publish_presentation( false );
+            invalidate_main_ui_adaptor();
+            return true;
+        };
+        if( assist_wheel && input.focused && !panel && !tile_menu && uquit == QUIT_NO &&
+            !interrupted_this_frame && authority.can_assist( u, assist_wheel->target ) &&
+            open_hold_wheel( { fp3d_quick_menu::assist_entry( assist_wheel->stop ) } ) ) {
+            tile_assist = assist_wheel;
         }
         if( wheel_target && input.focused && !panel && !tile_menu && uquit == QUIT_NO &&
             authority.can_start_interaction() && !interrupted_this_frame ) {
             auto target = *wheel_target;
             // A passenger's destination or cargo follows its mount for the whole gesture.
-            const bool refreshed = ( pressed_cargo || pressed_cabin ) ? refresh_mount_hit( target ) :
+            const bool refreshed = ( pressed_cargo || pressed_cabin ) ?
+                                   refresh_mount_hit( target, pressed_cargo, pressed_cabin, pressed_site ) :
                                    !fp3d_compositor::view_3d() || target.origin == u.pos_abs() ||
                                    fp3d_interaction::refresh_realtime_fixture( target, u, m );
-            const auto valid = [&] {
-                if( !refreshed || !authority.can_start_interaction() ) {
-                    return false;
-                }
-                if( pressed_cargo || pressed_cabin ) {
-                    auto live = target;
-                    return refresh_mount_hit( live );
-                }
-                return ( !pressed_site || pressed_site->matches( m ) ) &&
-                       ( !pressed_binding || pressed_binding->matches( m, target, {} ) ) &&
-                       fp3d_interaction::context_target_valid( target, u, m );
-            };
-            if( valid() ) {
+            if( refreshed && ( !pressed_site || pressed_site->matches( m ) ) &&
+                ( !pressed_binding || pressed_binding->matches( m, target, {} ) ) &&
+                fp3d_interaction::context_target_valid( target, u, m ) ) {
                 const auto binding = pressed_binding ? *pressed_binding :
                                      fp3d_interaction::target_binding( m, target );
                 auto entries = realtime_tile_entries( u, m, target, vehicle_controls );
@@ -2406,26 +2450,31 @@ bool game::run_realtime_world( int day_minutes )
                 } ), entries.end() );
                 fp3d_interaction::add_cabin_actions( entries, m, u, target.position, pressed_cabin,
                                                     pressed_cargo );
-                const auto person = tile_npc( target );
                 if( std::none_of( entries.begin(), entries.end(), []( const auto &entry ) {
                     return entry.visible && entry.enabled;
                 } ) ) {
-                    add_msg( m_info, fp3d_ui::text( "No actions within reach.", "当前距离内没有可用操作。" ) );
+                    add_msg( m_info, fp3d_ui::text( "No actions within reach.",
+                                                   "\u5f53\u524d\u8303\u56f4\u5185\u6ca1\u6709\u53ef\u7528\u64cd\u4f5c\u3002" ) );
                 } else {
-                    const auto choice = run_live_menu( [&] {
-                        return fp3d_quick_menu::show_context( entries,
-                                fp3d_ui::text( "Target Actions", "目标操作" ) );
-                    }, valid );
-                    if( choice && choice->enabled && valid() && !realtime_interaction_interrupted ) {
-                        // Revalidate the choice again inside the next authority step.
-                        if( pressed_cabin && tile_command( *choice ) == "REALTIME_CABIN_WALK" ) {
-                            wheel_cabin = pressed_cabin;
-                        } else if( pressed_cargo && tile_command( *choice ) == "REALTIME_CABIN_CARGO" ) {
-                            wheel_cargo = pressed_cargo;
-                        } else {
-                            // Other actions retain the original world target.
-                            wheel_choice = tile_interaction{ target, *choice, person, false, pressed_site, binding };
+                    // Some transient entry labels (e.g. creature/item info)
+                    // belong to collectors. The frame-owned menu retains them.
+                    tile_menu_labels.clear();
+                    tile_menu_labels.reserve( 2 * entries.size() );
+                    for( auto &entry : entries ) {
+                        if( entry.label ) {
+                            entry.label = tile_menu_labels.emplace_back( entry.label ).c_str();
                         }
+                        if( entry.description ) {
+                            entry.description = tile_menu_labels.emplace_back( entry.description ).c_str();
+                        }
+                    }
+                    if( open_hold_wheel( entries ) ) {
+                        tile_menu_target = target;
+                        tile_menu_person = tile_npc( target );
+                        tile_menu_cabin = pressed_cabin;
+                        tile_menu_cargo = pressed_cargo;
+                        menu_storage = pressed_site;
+                        menu_binding = binding;
                     }
                 }
             } else if( pressed_site || pressed_cargo || pressed_cabin ) {
@@ -2467,6 +2516,10 @@ bool game::run_realtime_world( int day_minutes )
                     request_pickup();
                 } else if( selected == ACTION_MAP ) {
                     open_panel( 4 );
+                } else if( selected == ACTION_USE || selected == ACTION_INVENTORY ) {
+                    // Both actions need a chosen item. Do not open the
+                    // classic activator from a live solo or host world.
+                    open_panel( 0 );
                 } else if( selected == ACTION_TOGGLE_RUN && !u.in_vehicle ) {
                     running = !running && ( u.is_mounted() || u.can_run() );
                 } else if( selected == ACTION_RELOAD_WIELDED || realtime::native_menu_action( selected ) ||

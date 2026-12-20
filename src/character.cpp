@@ -30,6 +30,8 @@ bool menu_demo_spectator_visibility();
 #include "realtime_toolmod.h"
 #include "realtime_item_work.h"
 #include "realtime_player_status_clock.h"
+#include "world_simulation_settings.h"
+#include "cata_scope_helpers.h"
 #include "addiction.h"
 #include "anatomy.h"
 #include "avatar.h"
@@ -2484,8 +2486,47 @@ void Character::process_turn()
     process_turn_impl( true, calendar::turn );
 }
 
+// Keep serum callbacks in the normal, serialized EOC queue. Rebase their
+// remaining delays once per active second, before the native EOC pass.
+static void advance_serum_events( Character &who, const time_point &previous, int rate )
+{
+    static const efftype_id serum( "regen_serum_main" );
+    if( !who.has_effect( serum ) ) {
+        return;
+    }
+    queued_eocs &pending = who.queued_effect_on_conditions;
+    bool changed = false;
+    for( queued_eoc &event : pending.list ) {
+        const std::string &id = event.eoc.str();
+        time_duration left;
+        if( id == "EOC_APPLY_REGEN_SERUM_CRASH" ) {
+            left = who.get_effect_dur( serum );
+        } else if( id == "EOC_REGEN_SERUM_PAIN_SPIKE" || id == "EOC_REGEN_SERUM_MUT_REJECTION" ) {
+            left = event.time - previous;
+        } else {
+            continue;
+        }
+        const time_point due = calendar::turn + std::max( 0_turns, left - time_duration::from_turns( rate ) );
+        changed |= due != event.time;
+        event.time = due;
+    }
+    if( changed ) {
+        // Retiming elements invalidates the priority ordering, not the list iterators.
+        pending.queue = {};
+        for( auto it = pending.list.begin(); it != pending.list.end(); ++it ) {
+            pending.queue.push( it );
+        }
+    }
+}
+
 void Character::process_realtime_second( const time_point &previous )
 {
+    restore_on_out_of_scope restore( realtime::active_effect_step );
+    if( is_avatar() && stomach.status_time() ) {
+        const int rate = realtime::interaction_rate();
+        realtime::active_effect_step = { this, rate, realtime::health_seconds( *this ) };
+        advance_serum_events( *this, previous, rate );
+    }
     process_turn_impl( false, previous );
 }
 
@@ -2520,7 +2561,6 @@ void Character::process_turn_impl( bool replenish_moves, const time_point &previ
     reset_bonuses();
 
     process_effects();
-
     process_damage_over_time();
 
     // Call this in case any effects have changed our stats
@@ -5253,7 +5293,6 @@ void Character::update_needs( int rate_multiplier )
 void Character::update_needs_at( int rate_multiplier, const time_point &boundary,
                                  bool include_painkiller )
 {
-    const int current_stim = get_stim();
     // Hunger, thirst, & sleepiness up every 5 minutes
     effect &sleep = get_effect( effect_sleep );
     // No food/thirst/sleepiness clock at all
@@ -5350,34 +5389,39 @@ void Character::update_needs_at( int rate_multiplier, const time_point &boundary
         }
     }
 
-    if( current_stim < 0 ) {
-        set_stim( std::min( current_stim + rate_multiplier, 0 ) );
-    } else if( current_stim > 0 ) {
-        set_stim( std::max( current_stim - rate_multiplier, 0 ) );
-    }
-
     if( include_painkiller ) {
-        decay_painkiller( rate_multiplier );
+        realtime::decay_drug_modifiers( *this, rate_multiplier );
+    }
+}
+
+void realtime::decay_drug_modifiers( Character &who, int rate_multiplier )
+{
+    const int current_stim = who.get_stim();
+    if( current_stim < 0 ) {
+        who.set_stim( std::min( current_stim + rate_multiplier, 0 ) );
+    } else if( current_stim > 0 ) {
+        who.set_stim( std::max( current_stim - rate_multiplier, 0 ) );
     }
 
-    if( get_bp_effect_mod() > 0 ) {
-        modify_bp_effect_mod( -std::min( get_bp_effect_mod(), rate_multiplier ) );
-    } else if( get_bp_effect_mod() < 0 ) {
-        modify_bp_effect_mod( std::min( -get_bp_effect_mod(), rate_multiplier ) );
+    who.decay_painkiller( rate_multiplier );
+
+    if( who.get_bp_effect_mod() > 0 ) {
+        who.modify_bp_effect_mod( -std::min( who.get_bp_effect_mod(), rate_multiplier ) );
+    } else if( who.get_bp_effect_mod() < 0 ) {
+        who.modify_bp_effect_mod( std::min( -who.get_bp_effect_mod(), rate_multiplier ) );
     }
 
-    if( get_heartrate_effect_mod() > 0 ) {
-        modify_heartrate_effect_mod( -std::min( get_heartrate_effect_mod(), rate_multiplier ) );
-    } else if( get_heartrate_effect_mod() < 0 ) {
-        modify_heartrate_effect_mod( std::min( -get_heartrate_effect_mod(), rate_multiplier ) );
+    if( who.get_heartrate_effect_mod() > 0 ) {
+        who.modify_heartrate_effect_mod( -std::min( who.get_heartrate_effect_mod(), rate_multiplier ) );
+    } else if( who.get_heartrate_effect_mod() < 0 ) {
+        who.modify_heartrate_effect_mod( std::min( -who.get_heartrate_effect_mod(), rate_multiplier ) );
     }
 
-    if( get_respiration_effect_mod() > 0 ) {
-        modify_respiration_effect_mod( -std::min( get_respiration_effect_mod(), rate_multiplier ) );
-    } else if( get_respiration_effect_mod() < 0 ) {
-        modify_respiration_effect_mod( std::min( -get_respiration_effect_mod(), rate_multiplier ) );
+    if( who.get_respiration_effect_mod() > 0 ) {
+        who.modify_respiration_effect_mod( -std::min( who.get_respiration_effect_mod(), rate_multiplier ) );
+    } else if( who.get_respiration_effect_mod() < 0 ) {
+        who.modify_respiration_effect_mod( std::min( -who.get_respiration_effect_mod(), rate_multiplier ) );
     }
-
 }
 
 needs_rates Character::calc_needs_rates() const
@@ -5565,50 +5609,54 @@ void Character::check_nutrition_extremes_at( const time_point &boundary )
 
 }
 
+void realtime::check_drug_overdose( Character &who )
+{
+    // Check if we've overdosed... in any deadly way.
+    if( who.get_stim() > 250 ) {
+        who.add_msg_player_or_npc( m_bad,
+                                   _( "You have a sudden heart attack!" ),
+                                   _( "<npcname> has a sudden heart attack!" ) );
+        get_event_bus().send<event_type::dies_from_drug_overdose>( who.getID(), efftype_id() );
+        who.set_part_hp_cur( body_part_torso, 0 );
+    } else if( who.get_stim() < -200 || who.get_painkiller() > 240 ) {
+        who.add_msg_player_or_npc( m_bad,
+                                   _( "Your breathing stops completely." ),
+                                   _( "<npcname>'s breathing stops completely." ) );
+        get_event_bus().send<event_type::dies_from_drug_overdose>( who.getID(), efftype_id() );
+        who.set_part_hp_cur( body_part_torso, 0 );
+    } else if( who.has_effect( effect_jetinjector ) && who.get_effect_dur( effect_jetinjector ) > 40_minutes ) {
+        if( !who.has_flag( json_flag_PAIN_IMMUNE ) ) {
+            who.add_msg_player_or_npc( m_bad,
+                                       _( "Your heart spasms painfully and stops." ),
+                                       _( "<npcname>'s heart spasms painfully and stops." ) );
+        } else {
+            who.add_msg_player_or_npc( _( "Your heart spasms and stops." ),
+                                       _( "<npcname>'s heart spasms and stops." ) );
+        }
+        get_event_bus().send<event_type::dies_from_drug_overdose>( who.getID(), effect_jetinjector );
+        who.set_part_hp_cur( body_part_torso, 0 );
+    } else if( who.get_effect_dur( effect_adrenaline ) > 50_minutes ) {
+        who.add_msg_player_or_npc( m_bad,
+                                   _( "Your heart spasms and stops." ),
+                                   _( "<npcname>'s heart spasms and stops." ) );
+        get_event_bus().send<event_type::dies_from_drug_overdose>( who.getID(), effect_adrenaline );
+        who.set_part_hp_cur( body_part_torso, 0 );
+    } else if( who.get_effect_int( effect_drunk ) > 4 ) {
+        who.add_msg_player_or_npc( m_bad,
+                                   _( "Your breathing slows down to a stop." ),
+                                   _( "<npcname>'s breathing slows down to a stop." ) );
+        get_event_bus().send<event_type::dies_from_drug_overdose>( who.getID(), effect_drunk );
+        who.set_part_hp_cur( body_part_torso, 0 );
+    }
+}
+
 void Character::check_needs_extremes_at( const time_point &boundary, bool check_nutrition )
 {
     const auto due = [&]( const time_duration &period ) {
         return ( boundary - calendar::turn_zero ) % period == 0_turns;
     };
-    // Check if we've overdosed... in any deadly way.
-    if( get_stim() > 250 ) {
-        add_msg_player_or_npc( m_bad,
-                               _( "You have a sudden heart attack!" ),
-                               _( "<npcname> has a sudden heart attack!" ) );
-        get_event_bus().send<event_type::dies_from_drug_overdose>( getID(), efftype_id() );
-        set_part_hp_cur( body_part_torso, 0 );
-    } else if( get_stim() < -200 || get_painkiller() > 240 ) {
-        add_msg_player_or_npc( m_bad,
-                               _( "Your breathing stops completely." ),
-                               _( "<npcname>'s breathing stops completely." ) );
-        get_event_bus().send<event_type::dies_from_drug_overdose>( getID(), efftype_id() );
-        set_part_hp_cur( body_part_torso, 0 );
-    } else if( has_effect( effect_jetinjector ) && get_effect_dur( effect_jetinjector ) > 40_minutes ) {
-        if( !has_flag( json_flag_PAIN_IMMUNE ) ) {
-            add_msg_player_or_npc( m_bad,
-                                   _( "Your heart spasms painfully and stops." ),
-                                   _( "<npcname>'s heart spasms painfully and stops." ) );
-        } else {
-            add_msg_player_or_npc( _( "Your heart spasms and stops." ),
-                                   _( "<npcname>'s heart spasms and stops." ) );
-        }
-        get_event_bus().send<event_type::dies_from_drug_overdose>( getID(), effect_jetinjector );
-        set_part_hp_cur( body_part_torso, 0 );
-    } else if( get_effect_dur( effect_adrenaline ) > 50_minutes ) {
-        add_msg_player_or_npc( m_bad,
-                               _( "Your heart spasms and stops." ),
-                               _( "<npcname>'s heart spasms and stops." ) );
-        get_event_bus().send<event_type::dies_from_drug_overdose>( getID(), effect_adrenaline );
-        set_part_hp_cur( body_part_torso, 0 );
-    } else if( get_effect_int( effect_drunk ) > 4 ) {
-        add_msg_player_or_npc( m_bad,
-                               _( "Your breathing slows down to a stop." ),
-                               _( "<npcname>'s breathing slows down to a stop." ) );
-        get_event_bus().send<event_type::dies_from_drug_overdose>( getID(), effect_drunk );
-        set_part_hp_cur( body_part_torso, 0 );
-    }
-
     if( check_nutrition ) {
+        realtime::check_drug_overdose( *this );
         check_nutrition_extremes_at( boundary );
     }
     // Check if we're falling asleep, unless we're sleeping
@@ -11200,7 +11248,13 @@ void Character::process_one_effect( effect &it, bool is_new )
     int dex = get_dex_bonus();
     int intl = get_int_bonus();
     int per = get_per_bonus();
-    hardcoded_effects( it );
+    if( is_new && realtime::active_effect_step.player == this ) {
+        restore_on_out_of_scope restore( realtime::active_effect_step );
+        realtime::active_effect_step = {};
+        hardcoded_effects( it );
+    } else {
+        hardcoded_effects( it );
+    }
     str_bonus_hardcoded += get_str_bonus() - str;
     dex_bonus_hardcoded += get_dex_bonus() - dex;
     int_bonus_hardcoded += get_int_bonus() - intl;

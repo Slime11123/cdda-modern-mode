@@ -2946,11 +2946,20 @@ const activity_id ACT_UNLOAD_LOOT( "ACT_UNLOAD_LOOT" );
 // walking. Only the current route is transient. Never resume by stack index.
 enum loot_phase : int { scan_loot, collect_loot, unpack_loot, deliver_loot };
 
+// A personal zone is relative to the actor at the start of the order.
+// Keep that origin with the activity while walking and across a reconnect.
+static tripoint_abs_ms loot_origin( const player_activity &job, const Character &who )
+{
+    return job.values.size() == 3 ? tripoint_abs_ms( job.values[0], job.values[1], job.values[2] ) :
+           who.pos_abs();
+}
+
 struct loot_task {
     Character &who;
     map &here;
     player_activity &job;
-    zone_manager &zones = zone_manager::get_manager();
+    std::unique_ptr<zone_manager> view = zone_manager::get_manager().guest_loot_view( who, loot_origin( job, who ) );
+    zone_manager &zones = view ? *view : zone_manager::get_manager();
     const faction_id fac = _fac_id( who );
     std::optional<bool> personal;
     const bool tidy = job.id() == ACT_TIDY_UP;
@@ -3252,24 +3261,32 @@ bool realtime::valid_loot_walk( const player_activity &job, Character &who, map 
     }
     const auto &loc = job.targets.front();
     const auto &site = job.index == deliver_loot ? job.placement : job.coords.back();
-    const auto &zones = zone_manager::get_manager();
+    const auto &world_zones = zone_manager::get_manager();
+    const auto view = world_zones.guest_loot_view( who, loot_origin( job, who ) );
+    const auto &zones = view ? *view : world_zones;
     const auto fac = _fac_id( who );
+    const auto in_scope = [&]( const zone_type_id &type, const tripoint_abs_ms &p ) {
+        const std::optional<bool> personal = job.str_values[0] == "personal" ? std::optional<bool>( true ) :
+                                             job.str_values[0] == "static" ? std::optional<bool>( false ) :
+                                             std::nullopt;
+        return zones.loot_zone_accepts( p, type, fac, personal, loc.get_item() );
+    };
     if( !here.inbounds( site ) || site.z() != who.posz() || here.dangerous_field_at( here.get_bub( site ) ) ||
         !loc->is_owned_by( who, true ) || loc->typeId().str() != job.str_values[4] ) {
         return false;
     }
     if( job.index == deliver_loot ) {
-        return loc.held_by( who ) && zones.has( zone_type_id( job.str_values[5] ), site, fac );
+        return loc.held_by( who ) && in_scope( zone_type_id( job.str_values[5] ), site );
     }
     if( loc.pos_abs() != site || loc.held_by( who ) ) {
         return false;
     }
     if( job.index == unpack_loot ) {
-        return zones.has( zone_type_UNLOAD_ALL, site, fac ) || zones.has( zone_type_STRIP_CORPSES, site, fac );
+        return in_scope( zone_type_UNLOAD_ALL, site ) || in_scope( zone_type_STRIP_CORPSES, site );
     }
     return job.index == collect_loot && ( job.id() == ACT_TIDY_UP ||
-                                          zones.has( zone_type_LOOT_UNSORTED, site, fac ) ) &&
-           zones.has( zone_type_id( job.str_values[5] ), job.placement, fac );
+                                          in_scope( zone_type_LOOT_UNSORTED, site ) ) &&
+           in_scope( zone_type_id( job.str_values[5] ), job.placement );
 }
 
 std::optional<tripoint_abs_ms> realtime::advance_loot_job( game &owner, Character &who, map &here,
@@ -3277,10 +3294,14 @@ std::optional<tripoint_abs_ms> realtime::advance_loot_job( game &owner, Characte
 {
     auto &job = who.activity;
     const auto scope = job.get_str_value( 0 );
-    loot_task task( owner, who, here );
     if( here.check_vehicle_zones( who.posz() ) ) {
-        task.zones.cache_vzones( &here );
+        zone_manager::get_manager().cache_vzones( &here );
     }
+    if( who.is_avatar() && &who != &get_avatar() && job.get_str_value( 1 ) != "live_loot" ) {
+        const auto origin = who.pos_abs();
+        job.values = { origin.x(), origin.y(), origin.z() };
+    }
+    loot_task task( owner, who, here );
     if( job.get_str_value( 1 ) != "live_loot" ) {
         job.index = scan_loot;
         job.str_values = { scope, "live_loot" };

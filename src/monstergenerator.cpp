@@ -26,6 +26,7 @@
 #include "item_group.h"
 #include "magic.h"
 #include "mattack_actors.h"
+#include "realtime_monster_scope.h"
 #include "monattack.h"
 #include "mondefense.h"
 #include "mongroup.h"
@@ -214,6 +215,7 @@ void MonsterGenerator::reset()
     hallucination_monsters.clear();
 
     attack_map.clear();
+    realtime::reset_attack_template_sources();
     // Hardcode attacks need to be re-added here
     // TODO: Move initialization from constructor to init()
     init_attack();
@@ -1523,7 +1525,9 @@ void mattack_actor::load( const JsonObject &jo, const std::string &src )
 
 void MonsterGenerator::load_monster_attack( const JsonObject &jo, const std::string &src )
 {
-    add_attack( create_actor( jo, src ) );
+    const auto attack = create_actor( jo, src );
+    realtime::note_attack_template_source( attack->id, src );
+    add_attack( attack );
 }
 
 void mtype::add_special_attack( const JsonObject &obj, const std::string &src )

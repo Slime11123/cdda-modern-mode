@@ -13,6 +13,7 @@
 #include <functional>
 #include <limits>
 #include <memory>
+#include <sstream>
 #include <string_view>
 #include <thread>
 #include <unordered_map>
@@ -39,9 +40,12 @@
 #include "creature_tracker.h"
 #include "realtime_vehicle.h"
 #include "fp3d_materials.h"
+#include "fp3d_peer_scene.h"
+#include "fp3d_peer_view.h"
 #include "fp3d_scene.h"
 #include "item.h"
 #include "item_location.h"
+#include "json.h"
 #include "json_loader.h"
 #include "level_cache.h"
 #include "map.h"
@@ -59,6 +63,7 @@
 #include "player_helpers.h"
 #include "rng.h"
 #include "submap.h"
+#include "tile_variation.h"
 #include "type_id.h"
 #include "veh_type.h"
 #include "vehicle.h"
@@ -1924,6 +1929,66 @@ TEST_CASE( "fp3d_fences_reach_adjacent_tiles_at_corners_and_gates", "[fp3d][geom
     CHECK( gate[0].x == Approx( -.45f ) );
     CHECK( gate[1].x == Approx( .45f ) );
     CHECK( gate.back().z > .4f );
+}
+
+TEST_CASE( "realtime_zombie_art_follows_each_body_across_shared_tiles_and_reload",
+           "[fp3d][monster_sprite_variant]" )
+{
+    prepare_scene();
+    auto &you = get_avatar();
+    auto &here = get_map();
+    auto &tracker = get_creature_tracker();
+    const bool previous = tracker.continuous_projection();
+    const auto tile = you.pos_bub( here ) + tripoint_rel_ms::east;
+    const auto other = tile + tripoint_rel_ms::south;
+    monster &a = spawn_test_monster( "mon_zombie", tile, false );
+    monster &b = spawn_test_monster( "mon_zombie", other, false );
+    tracker.set_continuous_projection( true );
+    on_out_of_scope cleanup( [&] {
+        b.setpos( here, other );
+        tracker.set_continuous_projection( previous );
+    } );
+    a.set_realtime_entity_id( 42 );
+    b.set_realtime_entity_id( ( std::uint64_t{ 1 } << 32 ) + 42 );
+    const auto first = tile_variation::monster_roll( &a );
+    const auto second = tile_variation::monster_roll( &b );
+    REQUIRE( first != second );
+    const auto check_bodies = [&]( const fp3d_snapshot::scene_snapshot &scene ) {
+        for( const monster *body : { &a, &b } ) {
+            const auto it = std::find_if( scene.sprites.begin(), scene.sprites.end(), [&]( const auto &s ) {
+                return s.creature_entity_id == body->realtime_entity_id();
+            } );
+            REQUIRE( it != scene.sprites.end() );
+            CHECK( it->monster_sprite_roll == ( body == &a ? first : second ) );
+        }
+    };
+    b.setpos( here, tile );
+    a.set_realtime_tile_position( .25, .5 );
+    b.set_realtime_tile_position( .75, .5 );
+    refresh_vision( here, tile.z() );
+    check_bodies( fp3d_snapshot::capture( you, here, 0, 0 ) );
+
+    fp3d_multiplayer::peer_view peer;
+    for( const monster *body : { &a, &b } ) {
+        auto &pose = peer.creatures[body->realtime_entity_id()];
+        pose.id = body->realtime_entity_id();
+        pose.layers = { "mon_zombie" };
+        pose.actor_only = true;
+    }
+    peer.creature_time = std::chrono::steady_clock::now();
+    check_bodies( fp3d_multiplayer::capture_peer_scene( peer, { fp3d_multiplayer::peer_pose{} }, true ) );
+
+    b.setpos( here, other );
+    b.facing = FacingDirection::LEFT;
+    refresh_vision( here, tile.z() );
+    check_bodies( fp3d_snapshot::capture( you, here, 0, 0 ) );
+    std::ostringstream saved;
+    JsonOut out( saved );
+    b.serialize( out );
+    monster restored;
+    restored.deserialize( json_loader::from_string( saved.str() ).get_object() );
+    REQUIRE( restored.realtime_entity_id() == b.realtime_entity_id() );
+    CHECK( tile_variation::monster_roll( &restored ) == second );
 }
 
 TEST_CASE( "fp3d_winged_zombie_and_mi_go_have_intended_display_heights", "[fp3d][geometry]" )

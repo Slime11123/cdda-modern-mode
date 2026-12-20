@@ -45,7 +45,7 @@ struct model {
     std::vector<mission_entry> missions;
     std::vector<person_entry> people;
 };
-model capture( const avatar &you, map &here );
+model capture( const avatar &you, map &here, bool include_people = true );
 std::vector<person_entry> capture_people( const avatar &you, const map &here );
 bool track( avatar &you, int mission_id );
 bool issue_order( avatar &you, const map &here, int npc_id,

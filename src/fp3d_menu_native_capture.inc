@@ -5,8 +5,10 @@
 // save, HUD, handcrafted vehicles, stitched tiles, or user-world recording.
 #include <cstring>
 #include <fstream>
+#include <iostream>
 
 #include "fp3d_menu_startup.h"
+#include "fp3d_menu_demo.h"
 
 // Defined at the bottom of this file; declared here so the worker launch path
 // can scrub a previous session's frames before it starts a new one.
@@ -17,8 +19,6 @@ namespace {
 // Store full-detail, aspect-preserving map frames as PNG.  The original
 // 720x405 BMP path shrank tiles before enlarging them again.
 constexpr Uint32 menu_frame_interval = 25;
-// Worker-only capture buffers: reuse while the canvas dimensions are stable.
-// Function scope keeps these resources out of the ordinary game renderer.
 // Hard ceiling for one streamed frame. Beyond this the PNG cost outweighs
 // any visible gain on a title screen backdrop.
 constexpr int menu_canvas_max_width = 1920;
@@ -48,7 +48,6 @@ int menu_canvas_width = 0;
 int menu_canvas_height = 0;
 SDL_Rect menu_terrain_rect = { 0, 0, 0, 0 };
 bool menu_terrain_drawn = false;
-Uint32 menu_last_capture = 0;
 Uint32 menu_last_play = 0;
 // Liveness of the frame channel: when the worker stops publishing (crashed or
 // blocked inside a modal prompt) the title must recover instead of freezing.
@@ -219,10 +218,8 @@ void menu_record_worker_frame()
         return;
     }
     menu_demo_terrain_updated = false;
-    Uint32 now = SDL_GetTicks();
-    if( now - menu_last_capture < menu_frame_interval ) {
-        return;
-    }
+    // The draw loop already throttles frame starts. Throttling completions
+    // again drops an entire frame whenever rendering gets slightly faster.
     int dw = 0, dh = 0;
     QueryTexturePixels( display_buffer.get(), nullptr, nullptr, &dw, &dh );
     SDL_Rect from = menu_terrain_rect;
@@ -270,41 +267,26 @@ void menu_record_worker_frame()
     if( frame_width < 100 || frame_height < 100 ) {
         return;
     }
-    static SDL_Texture_Ptr output;
-    static SDL_Surface_Ptr surface;
-    static int capture_width = 0;
-    static int capture_height = 0;
-    if( !output || !surface || capture_width != frame_width || capture_height != frame_height ) {
-        output.reset( SDL_CreateTexture( renderer.get(), SDL_PIXELFORMAT_ARGB8888,
-                                        SDL_TEXTUREACCESS_TARGET, frame_width, frame_height ) );
-        surface.reset( CreateSurfaceWithFormat( 0, frame_width, frame_height, 32,
-                                               SDL_PIXELFORMAT_ARGB8888 ) );
-        if( !output || !surface ) {
+    // Read the crop directly from the terrain target. SDL already returns an
+    // owned surface, normally in the exact format of the shared frame.
+    SDL_Surface_Ptr surface;
+    menu_on_target( display_buffer.get(), [&]() {
+        surface.reset( SDL_RenderReadPixels( renderer.get(), &from ) );
+    } );
+    if( !surface || surface->w != frame_width || surface->h != frame_height ) {
+        return;
+    }
+    if( surface->format != SDL_PIXELFORMAT_ARGB8888 ) {
+        surface.reset( SDL_ConvertSurface( surface.get(), SDL_PIXELFORMAT_ARGB8888 ) );
+        if( !surface ) {
             return;
         }
-        capture_width = frame_width;
-        capture_height = frame_height;
-    }
-    SDL_SetTextureScaleMode( display_buffer.get(), SDL_SCALEMODE_NEAREST );
-    bool success = false;
-    menu_on_target( output.get(), [&]() {
-        // The crop covers the complete target, so clearing it first is redundant.
-        SDL_Rect dest = { 0, 0, frame_width, frame_height };
-        if( RenderTexturePixels( renderer.get(), display_buffer.get(), &from, &dest ) == 0 ) {
-            success = ReadRenderPixels( renderer.get(), nullptr,
-                                           SDL_PIXELFORMAT_ARGB8888, surface->pixels,
-                                           surface->pitch ) == 0;
-        }
-    } );
-    if( !success ) {
-        return;
     }
 #if defined(_WIN32)
     // Publish through shared memory when possible: the PNG path below costs an
     // order of magnitude more and is only kept as a fallback.
     if( menu_publish_shared_frame( surface.get(), frame_width, frame_height ) ) {
         ++menu_worker_frame_id;
-        menu_last_capture = now;
         return;
     }
 #endif
@@ -323,7 +305,6 @@ void menu_record_worker_frame()
     std::filesystem::rename( tmp, dst, ec );
     if( !ec ) {
         ++menu_worker_frame_id;
-        menu_last_capture = now;
     }
 }
 //! Starts one isolated worker. Returns true when a new frame session was opened,
@@ -477,6 +458,9 @@ void menu_worker_watchdog()
     // The session is over; a frame of the next worker must pass the gate again.
     menu_readiness.end_session();
     fp3d_menu::timeline_mark( stalled ? "demo_worker_stalled" : "demo_worker_exited" );
+    if( exited ) {
+        fp3d_menu::timeline_mark( "demo_exit_code_" + std::to_string( code ) );
+    }
     // Relaunching immediately would spin if the worker keeps failing (a broken
     // sandbox, a bad tileset). Failures therefore degrade to a static title,
     // and a retry is only attempted after a cool-down.
@@ -566,7 +550,7 @@ bool menu_try_shared_frame()
     }
     const volatile LONG *seq = reinterpret_cast<const volatile LONG *>( menu_shm_read_base );
     const long before = *seq;
-    if( before == 0 || ( before & 1 ) != 0 || before == menu_shm_last_seq ) {
+    if( !fp3d_menu::new_shared_frame( before, menu_shm_last_seq ) ) {
         return false;
     }
     const int width = *reinterpret_cast<const int *>( menu_shm_read_base + 4 );
@@ -687,6 +671,9 @@ void menu_load_next_frame()
  */
 void menu_poll_frame()
 {
+    if( !get_option<bool>( fp3d_menu::background_option ) ) {
+        return;
+    }
     const Uint32 tick = SDL_GetTicks();
     if( tick == menu_last_poll_tick ) {
         return;
@@ -737,8 +724,14 @@ bool menu_draw_live_texture( SDL_Texture *live, int width, int height )
     {
         static Uint32 last_trace_ms = 0;
         static size_t draw_count = 0;
+        static size_t unique_frames = 0;
+        static long previous_seq = 0;
         static long first_seq = -1;
         ++draw_count;
+        if( previous_seq != menu_shm_last_seq ) {
+            ++unique_frames;
+            previous_seq = menu_shm_last_seq;
+        }
         if( first_seq < 0 ) {
             first_seq = menu_shm_last_seq;
         }
@@ -747,7 +740,7 @@ bool menu_draw_live_texture( SDL_Texture *live, int width, int height )
             last_trace_ms = now_ms;
             std::ofstream tr( menu_frames_path() / "parent_draw.txt" );
             tr << "draws=" << draw_count << " seq=" << menu_shm_last_seq
-               << " first_seq=" << first_seq << " t=" << now_ms << "\n";
+               << " first_seq=" << first_seq << " t=" << now_ms << " unique=" << unique_frames << "\n";
             tr << std::endl;
         }
     }
@@ -814,7 +807,6 @@ void set_menu_demo_terrain_bounds( const SDL_Rect &rect )
     menu_terrain_rect = rect;
     menu_demo_terrain_updated = true;
 }
-void menu_demo_publish_worker_frame() { menu_record_worker_frame(); }
 bool menu_demo_spectator_visibility()
 {
     // Only the isolated demonstration world renders omnisciently; normal play
@@ -841,6 +833,7 @@ void set_native_menu_frame_hook( std::function<void()> hook )
 {
     if( !hook && menu_demo_worker_mode ) {
         clear_native_menu_combat_effects();
+        fp3d_compositor::clear_tile_tracers();
     }
     menu_frame_hook = std::move( hook );
 }
@@ -860,6 +853,13 @@ void set_native_menu_capture_pan( float x, float y )
 }
 bool start_native_menu_demo()
 {
+    // Covers prewarming, returning from gameplay, and watchdog restarts.
+    if( !get_option<bool>( fp3d_menu::background_option ) ) {
+        if( menu_worker_started ) {
+            stop_native_menu_demo();
+        }
+        return false;
+    }
 #if defined(_WIN32)
     return menu_start_isolated_worker();
 #else
@@ -919,7 +919,7 @@ void set_native_menu_worker_output( const std::string &output )
     menu_demo_worker_mode = true;
     menu_worker_output = output;
     menu_worker_frame_id = 0;
-    menu_last_capture = 0;
+    std::cerr << "[menu] renderer=" << SDL_GetRendererName( renderer.get() ) << std::endl;
 }
 void set_native_menu_canvas( int width, int height )
 {

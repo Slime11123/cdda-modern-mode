@@ -8,6 +8,7 @@
 #include <utility>
 #include "calendar.h"
 #include "overmap_ui.h"
+#include "catacharset.h"
 #include "avatar.h"
 #include "game.h"
 #include "game_constants.h"
@@ -123,6 +124,31 @@ marker_tint marker_color( std::string_view note )
 {
     return colors[marker_color_index( note )].tint;
 }
+bool valid_marker_symbol( const std::string &symbol )
+{
+    return !symbol.empty() && symbol.size() <= 4 && symbol != ":" && symbol != ";" &&
+           static_cast<unsigned char>( symbol.front() ) > 32 && utf8_width( symbol ) > 0 &&
+           utf32_to_utf8( UTF8_getch( symbol ) ) == symbol;
+}
+
+std::string marker_symbol( std::string_view note )
+{
+    const size_t prefix = std::get<2>( overmap_ui::get_note_display_info( note ) );
+    // The native note parser returns a single byte. Recover the whole glyph.
+    const size_t colon = note.substr( 0, prefix ).find( ':' );
+    if( colon != std::string_view::npos && colon > 0 ) {
+        size_t begin = colon - 1;
+        while( begin > 0 && ( static_cast<unsigned char>( note[begin] ) & 0xc0 ) == 0x80 ) {
+            --begin;
+        }
+        const std::string glyph( note.substr( begin, colon - begin ) );
+        if( valid_marker_symbol( glyph ) ) {
+            return glyph;
+        }
+    }
+    return "X";
+}
+
 std::string marker_label( std::string_view note )
 {
     const auto parsed = overmap_ui::get_note_display_info( note );

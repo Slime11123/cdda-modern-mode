@@ -1,6 +1,8 @@
 #include "mattack_actors.h"
 
 #include <algorithm>
+#include <cmath>
+#include <chrono>
 #include <functional>
 #include <iterator>
 #include <limits>
@@ -38,6 +40,7 @@
 #include "map_iterator.h"
 #include "map_scale_constants.h"
 #include "mapdata.h"
+#include "memory_fast.h"
 #include "messages.h"
 #include "monster.h"
 #include "mtype.h"
@@ -47,6 +50,18 @@
 #include "pocket_type.h"
 #include "point.h"
 #include "projectile.h"
+#include "realtime_collision.h"
+#include "realtime_fling.h"
+#include "realtime_monster_motion.h"
+#include "realtime_monster_scope.h"
+#if defined(TILES) && defined(ENABLE_FP3D)
+#include "fp3d_peer_impacts.h"
+#include "fp3d_projectile_fx.h"
+#endif
+#include "realtime_monster_tether.h"
+#include "realtime_regions.h"
+#include "realtime_session.h"
+#include "realtime_sight.h"
 #include "ret_val.h"
 #include "rng.h"
 #include "sounds.h"
@@ -127,6 +142,111 @@ void leap_actor::load_internal( const JsonObject &obj, const std::string & )
 std::unique_ptr<mattack_actor> leap_actor::clone() const
 {
     return std::make_unique<leap_actor>( *this );
+}
+
+namespace
+{
+bool begin_realtime_leap( monster &source, const tripoint_abs_ms &destination );
+
+constexpr bool is_base_source( std::string_view id )
+{
+    return id == "dda" || id == "core";
+}
+
+template<typename Entries>
+bool has_only_base_origins( const Entries &sources )
+{
+    return !sources.empty() && std::all_of( sources.begin(), sources.end(), []( const auto &source ) {
+        return is_base_source( source.second.str() );
+    } );
+}
+
+struct catalog_scope_row {
+    std::string_view id;
+    std::uint32_t effects;
+};
+constexpr catalog_scope_row catalog_scope[] = {
+#include "realtime_monster_catalog.inc"
+};
+
+std::set<std::string, std::less<>> third_party_templates;
+thread_local const monster *active_original_death = nullptr;
+
+bool original_spell_descendant( const spell_id &root, const spell_id &wanted, int depth )
+{
+    if( depth > 12 || !root.is_valid() || !has_only_base_origins( root.obj().src ) ) {
+        return false;
+    }
+    if( root == wanted ) {
+        return true;
+    }
+    return std::any_of( root.obj().additional_spells.begin(), root.obj().additional_spells.end(),
+    [&]( const fake_spell &extra ) { return original_spell_descendant( extra.id, wanted, depth + 1 ); } );
+}
+
+} // namespace
+
+bool realtime::original_monster_effect( const mtype &type, audited_monster_effect effect )
+{
+    const std::string_view id = type.id.str();
+    const auto *row = std::lower_bound( std::begin( catalog_scope ), std::end( catalog_scope ), id,
+    []( const catalog_scope_row &known, std::string_view wanted ) { return known.id < wanted; } );
+    return row != std::end( catalog_scope ) && row->id == id &&
+           ( row->effects & static_cast<std::uint32_t>( effect ) ) && has_only_base_origins( type.src );
+}
+
+bool realtime::original_attack_template( std::string_view id )
+{
+    return third_party_templates.find( id ) == third_party_templates.end();
+}
+
+void realtime::note_attack_template_source( std::string_view id, std::string_view source )
+{
+    if( !is_base_source( source ) ) {
+        third_party_templates.emplace( id );
+    }
+}
+
+void realtime::reset_attack_template_sources()
+{
+    third_party_templates.clear();
+}
+
+bool realtime::original_monster_attack( const monster &source, const mattack_actor &attack,
+                                       audited_monster_effect effect )
+{
+    const auto entry = source.type->special_attacks.find( attack.id );
+    return !source.is_hallucination() && entry != source.type->special_attacks.end() &&
+           entry->second.get() == &attack &&
+           original_attack_template( attack.id ) && original_monster_effect( *source.type, effect );
+}
+
+realtime::scoped_native_monster_death::scoped_native_monster_death( const monster &source )
+    : previous( active_original_death )
+{
+    active_original_death = &source;
+}
+
+realtime::scoped_native_monster_death::~scoped_native_monster_death()
+{
+    active_original_death = previous;
+}
+
+bool realtime::original_monster_death_spell( const Creature &caster, const spell_type &cast,
+        audited_monster_effect effect )
+{
+    const monster *const source = caster.as_monster();
+    if( !source || source != active_original_death || source->is_hallucination() ||
+        !source->is_dead_state() || !source->type->mdeath_effect.has_effect ||
+        !original_monster_effect( *source->type, effect ) || !has_only_base_origins( cast.src ) ) {
+        return false;
+    }
+    if( effect == audited_monster_effect::death_blast ? cast.effect_name != "explosion" :
+        ( effect != audited_monster_effect::splash && effect != audited_monster_effect::shock ) ||
+        cast.effect_name != "attack" || !cast.field ) {
+        return false;
+    }
+    return original_spell_descendant( source->type->mdeath_effect.sp.id, cast.id, 0 );
 }
 
 bool leap_actor::call( monster &z ) const
@@ -244,12 +364,24 @@ bool leap_actor::call( monster &z ) const
         return false;    // Nowhere to leap!
     }
 
-    z.mod_moves( -move_cost );
     viewer &player_view = get_player_view();
     const tripoint_bub_ms chosen = random_entry( options );
     bool seen = player_view.sees( here, z ); // We can see them jump...
-    z.setpos( here, chosen );
-    seen |= player_view.sees( here, z ); // ... or we can see them land
+    // Native selection above already honored terrain and hazard exceptions.
+    // Even a water leap must still sweep against solid walls and other bodies.
+    const bool phased_leap = z.posz() == chosen.z() &&
+                             get_creature_tracker().continuous_projection() &&
+                             realtime::original_monster_attack( z, *this, realtime::audited_monster_effect::leap );
+    if( phased_leap ) {
+        if( !begin_realtime_leap( z, here.get_abs( chosen ) ) ) {
+            return false;
+        }
+        z.mod_moves( -move_cost );
+    } else {
+        z.mod_moves( -move_cost );
+        z.setpos( here, chosen );
+        seen |= player_view.sees( here, z ); // ... or we can see them land
+    }
     if( seen && get_option<bool>( "LOG_MONSTER_MOVEMENT" ) ) {
         add_msg( message, z.name() );
     }
@@ -328,6 +460,14 @@ bool mon_spellcasting_actor::call( monster &mon ) const
 
     avatar fake_player;
     mon.mod_moves( -spell_instance.casting_time( fake_player, true ) );
+#if defined(TILES) && defined(ENABLE_FP3D)
+    const bool arc = ( id == "shock_cone" || id == "shock_blast" ) &&
+                     get_creature_tracker().continuous_projection() && !mon.is_hallucination() &&
+                     spell_instance.id().str() == id && has_only_base_origins( spell_instance.id().obj().src ) &&
+                     realtime::original_monster_attack( mon, *this, realtime::audited_monster_effect::shock );
+    const fp3d_projectile_fx::scoped_shot visual( &mon,
+            arc ? std::make_optional( fp3d_projectile_fx::kind::surge ) : std::nullopt );
+#endif
     spell_instance.cast_all_effects( mon, target );
 
     return true;
@@ -471,22 +611,735 @@ Creature *melee_actor::find_target( monster &z ) const
     return target;
 }
 
+namespace
+{
+
+realtime::world_position pull_position( const Creature &who )
+{
+    const auto &offset = who.realtime_tile_position();
+    return { who.pos_abs().x() + offset[0], who.pos_abs().y() + offset[1], who.posz() };
+}
+
+struct motion_tether {
+    weak_ptr_fast<monster> source;
+    std::uint64_t target;
+    realtime::fling_queue *owner;
+    std::chrono::steady_clock::time_point cast;
+    bool tongue;
+    bool extends;
+};
+
+thread_local std::vector<std::weak_ptr<motion_tether>> motion_tethers;
+
+std::shared_ptr<motion_tether> stage_tether( monster &source, Creature &target, bool extends )
+{
+    motion_tethers.erase( std::remove_if( motion_tethers.begin(), motion_tethers.end(),
+    []( const auto &slot ) { return slot.expired(); } ), motion_tethers.end() );
+    auto link = std::make_shared<motion_tether>( motion_tether{
+        get_creature_tracker().shared_monster( source ), target.realtime_entity_id(),
+        realtime::fling_queue::active(), std::chrono::steady_clock::now(),
+        source.type->bodytype == "frog", extends
+    } );
+    motion_tethers.push_back( link );
+    return link;
+}
+
+const Character *tether_victim( std::uint64_t id )
+{
+    const avatar &local = get_avatar();
+    if( local.realtime_entity_id() == id ) {
+        return &local;
+    }
+    for( const auto &entry : realtime::online_guests() ) {
+        if( entry.second->realtime_entity_id() == id ) {
+            return entry.second;
+        }
+    }
+    return nullptr;
+}
+
+std::optional<realtime::monster_tether_ref> authorize_tether( const motion_tether &link,
+        const Character &viewer, const map &area, const monster &source )
+{
+    const Character *const target = tether_victim( link.target );
+    if( link.owner != realtime::fling_queue::active() || !target || target->is_dead_state() ||
+        viewer.is_dead_state() || source.is_dead_state() || viewer.posz() != source.posz() ||
+        viewer.posz() != target->posz() || !area.inbounds( source.pos_abs() ) ||
+        !area.inbounds( target->pos_abs() ) ||
+        !realtime::sees_creature_sprite( viewer, area, source ) ||
+        ( &viewer != target && !realtime::sees_creature_sprite( viewer, area, *target ) ) ) {
+        return std::nullopt;
+    }
+    const auto from = pull_position( source );
+    const auto to = pull_position( *target );
+    const double length = std::hypot( to.x - from.x, to.y - from.y );
+    if( length < .05 || length > 12 ||
+        !realtime::has_clear_segment( from, to, realtime::native_collision_map( area ) ) ) {
+        return std::nullopt;
+    }
+    // Test the actual straight rendered chord, not some alternate FOV ray.
+    // Do not reveal unseen terrain or either endpoint through a visible stretch.
+    const int slices = static_cast<int>( std::ceil( length * 5 ) );
+    for( int i = 0; i <= slices; ++i ) {
+        const double t = i / static_cast<double>( slices );
+        const tripoint_abs_ms cell( static_cast<int>( std::floor( from.x + ( to.x - from.x ) * t ) ),
+                                   static_cast<int>( std::floor( from.y + ( to.y - from.y ) * t ) ), from.z );
+        if( !realtime::sees_tile( viewer, area, area.get_bub( cell ) ) ) {
+            return std::nullopt;
+        }
+    }
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                             std::chrono::steady_clock::now() - link.cast ).count();
+    return realtime::monster_tether_ref{ link.target,
+                                         link.extends ? static_cast<int>( std::clamp<std::int64_t>( elapsed, 5, 100 ) ) : 100,
+                                         link.tongue };
+}
+
+double pull_fraction( const Creature &victim, const map &here,
+                      realtime::world_position from, realtime::world_position to,
+                      const Creature *companion = nullptr, const Creature *second = nullptr )
+{
+    // Include centers in adjacent cells: an occupant can straddle a tile boundary.
+    const int left = static_cast<int>( std::floor( std::min( from.x, to.x ) ) ) - 1;
+    const int right = static_cast<int>( std::floor( std::max( from.x, to.x ) ) ) + 1;
+    const int top = static_cast<int>( std::floor( std::min( from.y, to.y ) ) ) - 1;
+    const int bottom = static_cast<int>( std::floor( std::max( from.y, to.y ) ) ) + 1;
+    std::vector<realtime::world_position> peers;
+    std::vector<Creature *> occupants;
+    for( int x = left; x <= right; ++x ) {
+        for( int y = top; y <= bottom; ++y ) {
+            get_creature_tracker().projected_occupants( tripoint_abs_ms( x, y, from.z ), occupants );
+            for( const Creature *other : occupants ) {
+                // The point lookup can return just one remote avatar. Include
+                // every actual guest below, rather than counting that one twice.
+                if( other != &victim && other != companion && other != second &&
+                    ( !other->is_avatar() || other == &get_avatar() ) ) {
+                    peers.push_back( pull_position( *other ) );
+                }
+            }
+        }
+    }
+    for( const auto &entry : realtime::online_guests() ) {
+        const avatar *const other = entry.second;
+        if( other == &victim || other == companion || other->is_dead_state() ) {
+            continue;
+        }
+        const auto pos = other->pos_abs();
+        if( pos.z() == from.z && pos.x() >= left && pos.x() <= right && pos.y() >= top && pos.y() <= bottom ) {
+            peers.push_back( pull_position( *other ) );
+        }
+    }
+    return realtime::ground_travel_fraction( from, to, realtime::native_collision_map( here ), peers );
+}
+
+bool begin_realtime_leap( monster &source, const tripoint_abs_ms &destination )
+{
+    auto *queue = realtime::fling_queue::active();
+    const auto id = source.realtime_entity_id();
+    if( !queue || !id || queue->contains( id ) || source.posz() != destination.z() ) {
+        return false;
+    }
+    const auto start = pull_position( source );
+    const realtime::world_position end{ destination.x() + .5, destination.y() + .5,
+                                        destination.z() };
+    const double dx = end.x - start.x;
+    const double dy = end.y - start.y;
+    const double span = std::hypot( dx, dy );
+    if( span <= 1e-6 ) {
+        return false;
+    }
+    queue->launch( id, source.pos_abs(), static_cast<int>( std::ceil( span ) ),
+    [start, dx, dy]( Creature &actor, double progress ) {
+        map &area = get_map();
+        if( actor.posz() != start.z || !area.inbounds( actor.pos_abs() ) ) {
+            return true;
+        }
+        const auto from = pull_position( actor );
+        const realtime::world_position to{ start.x + dx * progress, start.y + dy * progress, start.z };
+        const double fraction = pull_fraction( actor, area, from, to );
+        const double x = from.x + ( to.x - from.x ) * fraction;
+        const double y = from.y + ( to.y - from.y ) * fraction;
+        const tripoint_abs_ms tile( static_cast<int>( std::floor( x ) ),
+                                   static_cast<int>( std::floor( y ) ), start.z );
+        if( actor.pos_abs() != tile ) {
+            actor.setpos( area, area.get_bub( tile ), false );
+        }
+        if( actor.pos_abs() == tile ) {
+            actor.set_realtime_tile_position( x - tile.x(), y - tile.y() );
+        }
+        if( fraction < 1.0 || progress >= 1.0 || actor.pos_abs() != tile ) {
+            actor.gravity_check();
+            return true;
+        }
+        return false;
+    } );
+    return true;
+}
+
+void place_pulled_actor( Creature &victim, Character &body, map &here,
+                         realtime::world_position next )
+{
+    const tripoint_abs_ms tile( static_cast<int>( std::floor( next.x ) ),
+                               static_cast<int>( std::floor( next.y ) ), next.z );
+    if( tile != victim.pos_abs() ) {
+        if( body.in_vehicle ) {
+            here.unboard_passenger( body, victim.pos_bub( here ) );
+        }
+        tripoint_bub_ms destination = here.get_bub( tile );
+        // A joined avatar is not the avatar which update_map repositions.
+        if( &victim == &get_avatar() &&
+            ( destination.x() < HALF_MAPSIZE_X || destination.y() < HALF_MAPSIZE_Y ||
+              destination.x() >= HALF_MAPSIZE_X + SEEX || destination.y() >= HALF_MAPSIZE_Y + SEEY ) ) {
+            g->update_map( destination.x(), destination.y() );
+        } else {
+            victim.setpos( here, destination, false );
+        }
+    }
+    if( victim.pos_abs() == tile ) {
+        victim.set_realtime_tile_position( next.x - tile.x(), next.y - tile.y() );
+    }
+}
+
+void finish_pulled_actor( Creature &target, Character &body, map &area )
+{
+    if( !area.inbounds( target.pos_abs() ) ) {
+        return;
+    }
+    const tripoint_bub_ms now = target.pos_bub( area );
+    if( !body.in_vehicle && area.veh_at( now ).part_with_feature( VPFLAG_BOARDABLE, true ) ) {
+        area.board_vehicle( now, &body );
+    }
+    target.gravity_check();
+    area.creature_on_trap( target );
+}
+
+bool begin_monster_pull( monster &source, Creature &victim, double distance, const bodypart_id &limb )
+{
+    auto *queue = realtime::fling_queue::active();
+    auto &creatures = get_creature_tracker();
+    const weak_ptr_fast<monster> weak_source = creatures.shared_monster( source );
+    if( !queue || !victim.realtime_entity_id() || weak_source.expired() ||
+        source.posz() != victim.posz() ) {
+        return false;
+    }
+    const auto visual = stage_tether( source, victim, true );
+    return queue->launch_ground( victim.realtime_entity_id(), victim.pos_abs(), distance,
+    [visual, weak_source, distance, limb, last = 0.0, moved = false]( Creature &target,
+    double progress ) mutable {
+        ( void )visual; // The visual reference may never outlive this actual pull.
+        map &area = get_map();
+        Character *const body = target.as_character();
+        const auto attacker = weak_source.lock();
+        const auto finish = [&]() {
+            if( moved && body ) {
+                finish_pulled_actor( target, *body, area );
+            }
+            return true;
+        };
+        if( !body || !attacker || !get_creature_tracker().is_projected_monster_at(
+                attacker->pos_abs(), attacker.get() ) || !area.inbounds( attacker->pos_abs() ) ||
+            !area.inbounds( target.pos_abs() ) || target.posz() != attacker->posz() ||
+            body->is_mounted() || !attacker->is_grabbing( limb.id() ) ||
+            !target.has_effect_with_flag( json_flag_GRAB, limb ) ) {
+            return finish();
+        }
+        const double stride = ( progress - last ) * distance;
+        last = progress;
+        if( stride <= 0 ) {
+            return false;
+        }
+        // During take-up no position changes. Once taut, follow the actual
+        // attacker, never a client prediction or a stale map-window coordinate.
+        const auto from = pull_position( target );
+        const auto toward = pull_position( *attacker );
+        const double dx = toward.x - from.x;
+        const double dy = toward.y - from.y;
+        const double span = std::hypot( dx, dy );
+        if( span <= 1e-6 ) {
+            return finish();
+        }
+        const double ratio = std::min( 1.0, stride / span );
+        const realtime::world_position endpoint{ from.x + dx * ratio, from.y + dy * ratio, from.z };
+        const double fraction = pull_fraction( target, area, from, endpoint );
+        if( fraction > 0 ) {
+            place_pulled_actor( target, *body, area,
+                                { from.x + dx * ratio * fraction, from.y + dy * ratio * fraction, from.z } );
+            moved = true;
+        }
+        return fraction < 1.0 || ratio == 1.0 || progress >= 1.0 ? finish() : false;
+    } );
+}
+
+// Re-evaluate the native neighboring tiles at each bend, never at each
+// render frame. The follower takes the previous leg of the leader's path.
+static std::optional<point_rel_ms> drag_step( monster &source, Creature &victim,
+        const tripoint_rel_ms &delta, int deviation )
+{
+    map &area = get_map();
+    const auto source_tile = source.pos_bub( area );
+    const auto target_tile = victim.pos_bub( area );
+    const auto opposite = source_tile + delta;
+    const auto from = pull_position( source );
+    const auto other = pull_position( victim );
+    const realtime::world_position other_end{ other.x + delta.x(), other.y + delta.y(), other.z };
+    if( pull_fraction( victim, area, other, other_end, &source ) < 1 ) {
+        return std::nullopt;
+    }
+    std::vector<point_rel_ms> candidates;
+    for( const tripoint_bub_ms &candidate : area.points_in_radius( opposite, deviation ) ) {
+        const tripoint_rel_ms step = candidate - source_tile;
+        if( candidate == target_tile || step.z() != 0 || step.xy() == point_rel_ms::zero ||
+            std::abs( step.x() ) > 1 || std::abs( step.y() ) > 1 ||
+            !source.can_move_to( candidate ) ) {
+            continue;
+        }
+        const realtime::world_position end{ from.x + step.x(), from.y + step.y(), from.z };
+        if( pull_fraction( source, area, from, end, &victim ) == 1 &&
+            realtime::paired_ground_fraction( from, end, other, other_end ) == 1 ) {
+            candidates.push_back( step.xy() );
+        }
+    }
+    if( candidates.empty() ) {
+        return std::nullopt;
+    }
+    return random_entry( candidates );
+}
+
+bool begin_monster_drag( monster &source, Creature &victim, int distance, int deviation,
+                         const bodypart_id &limb, int break_every, float cost )
+{
+    auto *queue = realtime::fling_queue::active();
+    const auto source_id = source.realtime_entity_id();
+    const auto target_id = victim.realtime_entity_id();
+    const auto delta = source.pos_abs() - victim.pos_abs();
+    const weak_ptr_fast<monster> weak_source = get_creature_tracker().shared_monster( source );
+    if( !queue || !source_id || !target_id || queue->contains( source_id ) || queue->contains( target_id ) ||
+        weak_source.expired() || delta.z() != 0 || ( delta.x() == 0 && delta.y() == 0 ) ||
+        std::abs( delta.x() ) > 1 || std::abs( delta.y() ) > 1 ) {
+        return false;
+    }
+
+    point_rel_ms source_direction = delta.xy();
+    if( deviation > 0 ) {
+        const auto step = drag_step( source, victim, delta, deviation );
+        if( !step ) {
+            return false;
+        }
+        source_direction = *step;
+    }
+
+    // Keep the source in the same native pose scheduler while its target owns
+    // both displacement legs. No pending AI stride may move it a second time.
+    const auto lease = std::make_shared<bool>( true );
+    const std::weak_ptr<bool> live = lease;
+    if( !queue->launch_ground( source_id, source.pos_abs(), distance,
+    [live]( Creature &, double ) { return live.expired(); }, true ) ) {
+        return false;
+    }
+    const auto visual = stage_tether( source, victim, false );
+    return queue->launch_ground( target_id, victim.pos_abs(), distance,
+    [lease, visual, weak_source, source_id, follow = delta.xy(), source_direction, deviation, distance, limb, break_every, cost,
+     last = 0.0, leg = 0.0, steps = 0, moved = false]( Creature &target, double progress ) mutable {
+        // The shared lease and render link end with this actual displacement.
+        ( void )lease;
+        ( void )visual;
+        map &area = get_map();
+        Character *const body = target.as_character();
+        const auto attacker = weak_source.lock();
+        const auto finish = [&]() {
+            if( moved && body ) {
+                finish_pulled_actor( target, *body, area );
+            }
+            return true;
+        };
+        if( !body || !attacker || attacker->realtime_entity_id() != source_id ||
+            !get_creature_tracker().is_projected_monster_at( attacker->pos_abs(), attacker.get() ) ||
+            !area.inbounds( attacker->pos_abs() ) || !area.inbounds( target.pos_abs() ) ||
+            target.posz() != attacker->posz() || body->is_mounted() ||
+            !attacker->is_grabbing( limb.id() ) || !target.has_effect_with_flag( json_flag_GRAB, limb ) ) {
+            return finish();
+        }
+        // Cap integration legs so each crossing retains its native move cost
+        // and independent break-grab check even after a long frame.
+        double remaining = ( progress - last ) * distance;
+        last = progress;
+        while( remaining > 1e-6 ) {
+            if( leg >= 1.0 - 1e-7 ) {
+                leg = 0;
+                follow = source_direction;
+                if( deviation > 0 ) {
+                    const auto step = drag_step( *attacker, target,
+                                      tripoint_rel_ms( follow.x(), follow.y(), 0 ), deviation );
+                    if( !step ) {
+                        return finish();
+                    }
+                    source_direction = *step;
+                }
+            }
+            const double stride = std::min( { .25, remaining, 1.0 - leg } );
+            leg += stride;
+            const tripoint_abs_ms old_mon = attacker->pos_abs();
+            auto *active_queue = realtime::fling_queue::active();
+            if( !active_queue || !active_queue->move_ground_anchor( source_id, old_mon, old_mon ) ) {
+                return finish();
+            }
+            const auto start_mon = pull_position( *attacker );
+            const auto start_target = pull_position( target );
+            const double target_dx = follow.x() * stride;
+            const double target_dy = follow.y() * stride;
+            const double source_dx = source_direction.x() * stride;
+            const double source_dy = source_direction.y() * stride;
+            const realtime::world_position end_mon{ start_mon.x + source_dx, start_mon.y + source_dy, start_mon.z };
+            const realtime::world_position end_target{ start_target.x + target_dx, start_target.y + target_dy,
+                                                       start_target.z };
+            const double fraction = std::min( {
+                pull_fraction( *attacker, area, start_mon, end_mon, &target ),
+                pull_fraction( target, area, start_target, end_target, attacker.get() ),
+                realtime::paired_ground_fraction( start_mon, end_mon, start_target, end_target )
+            } );
+            if( fraction <= 0 ) {
+                return finish();
+            }
+            const double mx = start_mon.x + source_dx * fraction;
+            const double my = start_mon.y + source_dy * fraction;
+            const tripoint_abs_ms next_mon( static_cast<int>( std::floor( mx ) ),
+                                            static_cast<int>( std::floor( my ) ), start_mon.z );
+            if( next_mon == attacker->pos_abs() ) {
+                attacker->set_realtime_tile_position( mx - next_mon.x(), my - next_mon.y() );
+            } else if( !attacker->move_to( area.get_bub( next_mon ), false, false, cost, true,
+                                          std::array<double, 2>{ mx - next_mon.x(), my - next_mon.y() } ) ||
+                       attacker->pos_abs() != next_mon || attacker->is_dead() ) {
+                return finish();
+            }
+
+            if( !active_queue->move_ground_anchor( source_id, old_mon, next_mon ) ) {
+                return finish();
+            }
+            const tripoint_abs_ms old_target = target.pos_abs();
+            place_pulled_actor( target, *body, area,
+                                { start_target.x + target_dx * fraction, start_target.y + target_dy * fraction,
+                                  start_target.z } );
+            if( !moved ) {
+                const std::string name = realtime::sees_creature_sprite( *body, area, *attacker ) ?
+                                         attacker->name() : _( "Something" );
+                target.add_msg_player_or_npc( m_bad, _( "You are dragged behind the %s!" ),
+                                              _( "<npcname> gets dragged behind the %s!" ), name );
+                moved = true;
+            }
+            if( old_target != target.pos_abs() ) {
+                ++steps;
+                if( break_every > 0 && steps % break_every == 0 ) {
+                    if( body->try_remove_grab() ) {
+                        return finish();
+                    }
+                    target.set_moves( 0 );
+                }
+            }
+            if( fraction < 1.0 ) {
+                return finish();
+            }
+            remaining -= stride;
+        }
+        return progress >= 1.0 ? finish() : false;
+    } );
+}
+
+} // namespace
+
+std::optional<realtime::monster_tether_ref> realtime::seen_monster_tether( const Character &viewer,
+        const map &area, const monster &source )
+{
+    for( auto it = motion_tethers.rbegin(); it != motion_tethers.rend(); ++it ) {
+        if( auto link = it->lock(); link && link->source.lock().get() == &source ) {
+            return authorize_tether( *link, viewer, area, source );
+        }
+    }
+    return std::nullopt;
+}
+
+std::vector<realtime::monster_tether_line> realtime::seen_monster_tethers( const Character &viewer,
+        const map &area )
+{
+    std::vector<monster_tether_line> result;
+    for( auto it = motion_tethers.rbegin(); it != motion_tethers.rend() && result.size() < monster_tether_limit; ++it ) {
+        const auto link = it->lock();
+        const auto source = link ? link->source.lock() : nullptr;
+        if( !source ) {
+            continue;
+        }
+        if( const auto note = authorize_tether( *link, viewer, area, *source ) ) {
+            const auto a = pull_position( *source );
+            const auto b = pull_position( *tether_victim( note->target ) );
+            const double t = note->extension / 100.0;
+            result.push_back( { a.x, a.y, a.x + ( b.x - a.x ) * t, a.y + ( b.y - a.y ) * t,
+                                a.z, note->tongue } );
+        }
+    }
+    return result;
+}
+
+bool realtime::begin_native_lunge( monster &source, const Creature &target )
+{
+    map &area = get_map();
+    if( source.posz() != target.posz() || !area.inbounds( target.pos_abs() ) ) {
+        return false;
+    }
+    const auto path = area.find_clear_path( source.pos_bub( area ), target.pos_bub( area ) );
+    const auto origin = pull_position( source );
+    for( int i = lunge_approach_steps( static_cast<int>( path.size() ) ); i > 0; --i ) {
+        const auto &candidate = path[i - 1];
+        if( candidate == target.pos_bub( area ) || !source.can_move_to( candidate ) ||
+            !g->is_empty( candidate ) ) {
+            continue;
+        }
+        const auto tile = area.get_abs( candidate );
+        const world_position end{ tile.x() + .5, tile.y() + .5, tile.z() };
+        if( pull_fraction( source, area, origin, end ) == 1 ) {
+            return begin_realtime_leap( source, tile );
+        }
+    }
+    return false;
+}
+
+bool realtime::begin_crowd_displacement( monster &victim, const tripoint_rel_ms &direction,
+                                        int knockdown_turns )
+{
+    auto *queue = fling_queue::active();
+    const auto id = victim.realtime_entity_id();
+    if( !queue || !id || queue->contains( id ) || direction.z() != 0 ||
+        std::abs( direction.x() ) > 1 || std::abs( direction.y() ) > 1 ||
+        direction.xy() == point_rel_ms::zero || victim.has_flag( mon_flag_IMMOBILE ) ) {
+        return false;
+    }
+    const auto start = pull_position( victim );
+    const world_position end{ start.x + direction.x(), start.y + direction.y(), start.z };
+    // Only start a shove if there is room to give, not another packed victim
+    // behind it. The continuous sweep also tests nearby players and vehicles.
+    if( pull_fraction( victim, get_map(), start, end ) < .5 ) {
+        return false;
+    }
+    return queue->launch_ground( id, victim.pos_abs(), 1.0,
+    [start, direction, knockdown_turns]( Creature &body, double progress ) {
+        map &area = get_map();
+        if( body.posz() != start.z || !area.inbounds( body.pos_abs() ) ||
+            body.has_flag( mon_flag_IMMOBILE ) ) {
+            return true;
+        }
+        const auto from = pull_position( body );
+        const world_position next{ start.x + direction.x() * progress,
+                                    start.y + direction.y() * progress, start.z };
+        const double fraction = pull_fraction( body, area, from, next );
+        const double x = from.x + ( next.x - from.x ) * fraction;
+        const double y = from.y + ( next.y - from.y ) * fraction;
+        const tripoint_abs_ms tile( static_cast<int>( std::floor( x ) ),
+                                   static_cast<int>( std::floor( y ) ), start.z );
+        if( body.pos_abs() != tile ) {
+            body.setpos( area, area.get_bub( tile ), false );
+        }
+        if( body.pos_abs() == tile ) {
+            body.set_realtime_tile_position( x - tile.x(), y - tile.y() );
+        }
+        if( fraction < 1.0 || progress >= 1.0 || body.pos_abs() != tile ) {
+            if( std::hypot( x - start.x, y - start.y ) >= .5 ) {
+                body.add_effect( efftype_id( "downed" ), time_duration::from_turns( knockdown_turns ) );
+                body.gravity_check();
+            }
+            return true;
+        }
+        return false;
+    } );
+}
+
+bool realtime::begin_crowd_chain( monster &front, monster &tail, const tripoint_rel_ms &direction,
+                                  int tail_knockdown_turns, monster *third )
+{
+    auto *queue = fling_queue::active();
+    if( !queue || direction.z() != 0 || direction.xy() == point_rel_ms::zero ||
+        std::abs( direction.x() ) > 1 || std::abs( direction.y() ) > 1 ) {
+        return false;
+    }
+    using group = std::array<Creature *, 3>;
+    const group members{ &front, &tail, third };
+    const int count = third ? 3 : 2;
+    std::array<weak_ptr_fast<monster>, 3> refs;
+    std::array<std::uint64_t, 3> ids{};
+    for( int i = 0; i < count; ++i ) {
+        monster &body = *members[i]->as_monster();
+        ids[i] = body.realtime_entity_id();
+        refs[i] = get_creature_tracker().shared_monster( body );
+        if( !ids[i] || refs[i].expired() || queue->contains( ids[i] ) || body.is_dead_state() ||
+            body.is_hallucination() || body.has_flag( mon_flag_IMMOBILE ) ||
+            ( i && body.pos_abs() != members[i - 1]->pos_abs() + direction ) ||
+            std::find( ids.begin(), ids.begin() + i, ids[i] ) != ids.begin() + i ) {
+            return false;
+        }
+    }
+    const auto sweep = [count, direction]( const group &bodies, double stride ) {
+        double fraction = 1.0;
+        std::array<world_position, 3> from{}, to{};
+        for( int i = 0; i < count; ++i ) {
+            from[i] = pull_position( *bodies[i] );
+            to[i] = { from[i].x + direction.x() * stride, from[i].y + direction.y() * stride, from[i].z };
+            fraction = std::min( fraction, pull_fraction( *bodies[i], get_map(), from[i], to[i],
+                                 bodies[( i + 1 ) % 3], bodies[( i + 2 ) % 3] ) );
+            for( int j = 0; j < i; ++j ) {
+                fraction = std::min( fraction, paired_ground_fraction( from[i], to[i], from[j], to[j] ) );
+            }
+        }
+        return fraction;
+    };
+    if( sweep( members, 1.0 ) < .5 ) {
+        return false;
+    }
+    const auto lease = std::make_shared<bool>( true );
+    const std::weak_ptr<bool> live = lease;
+    for( int i = 1; i < count; ++i ) {
+        if( !queue->launch_ground( ids[i], members[i]->pos_abs(), 1.0,
+        [live]( Creature &, double ) { return live.expired(); }, true ) ) {
+            return false;
+        }
+    }
+    return queue->launch_ground( ids[0], front.pos_abs(), 1.0,
+    [lease, refs, ids, count, sweep, tail_knockdown_turns, direction, previous = 0.0,
+     distance = 0.0]( Creature &first, double progress ) mutable {
+        ( void )lease;
+        auto *motion = fling_queue::active();
+        const auto middle = refs[1].lock();
+        const auto end = refs[2].lock();
+        const group bodies{ &first, middle.get(), end.get() };
+        map &area = get_map();
+        const auto finish = [&]() {
+            for( int i = 0; i < count; ++i ) {
+                if( distance > 0 && bodies[i] && !bodies[i]->is_dead_state() ) {
+                    if( distance >= .5 && i == count - 1 ) {
+                        bodies[i]->add_effect( efftype_id( "downed" ), time_duration::from_turns( tail_knockdown_turns ) );
+                    }
+                    bodies[i]->gravity_check();
+                }
+            }
+            return true;
+        };
+        for( int i = 0; i < count; ++i ) {
+            Creature *body = bodies[i];
+            if( !motion || !body || body->is_dead_state() || body->realtime_entity_id() != ids[i] ||
+                body->posz() != first.posz() || !area.inbounds( body->pos_abs() ) ||
+                !get_creature_tracker().is_projected_monster_at( body->pos_abs(), body->as_monster() ) ||
+                ( i && !motion->move_ground_anchor( ids[i], body->pos_abs(), body->pos_abs() ) ) ) {
+                return finish();
+            }
+        }
+        const double stride = progress - previous;
+        previous = progress;
+        if( stride <= 0 ) {
+            return false;
+        }
+        const double f = sweep( bodies, stride );
+        if( f <= 0.0 ) {
+            return finish();
+        }
+        for( int i = count - 1; i >= 0; --i ) {
+            Creature &body = *bodies[i];
+            const auto old = body.pos_abs();
+            const auto from = pull_position( body );
+            const double x = from.x + direction.x() * stride * f;
+            const double y = from.y + direction.y() * stride * f;
+            const tripoint_abs_ms tile( static_cast<int>( std::floor( x ) ),
+                                       static_cast<int>( std::floor( y ) ), from.z );
+            if( old != tile ) {
+                body.setpos( area, area.get_bub( tile ), false );
+            }
+            if( body.pos_abs() != tile || ( i && !motion->move_ground_anchor( ids[i], old, tile ) ) ) {
+                return finish();
+            }
+            body.set_realtime_tile_position( x - tile.x(), y - tile.y() );
+        }
+        distance += stride * f;
+        return f < 1.0 || progress >= 1.0 ? finish() : false;
+    } );
+}
+
+bool realtime::begin_death_blast_recoil( Creature &victim, const tripoint_abs_ms &origin, float force )
+{
+    auto *queue = fling_queue::active();
+    const auto id = victim.realtime_entity_id();
+    const Character *const character = victim.as_character();
+    if( !queue || !id || queue->contains( id ) || !std::isfinite( force ) || force < 10.0f ||
+        victim.is_dead_state() || victim.is_hallucination() || victim.posz() != origin.z() ||
+        victim.pos_abs() == origin || victim.has_flag( json_flag_CANNOT_MOVE ) ||
+        victim.has_flag( mon_flag_IMMOBILE ) || victim.has_effect_with_flag( json_flag_GRAB ) ||
+        ( character && ( character->in_vehicle || character->is_mounted() ) ) ) {
+        return false;
+    }
+    const auto start = pull_position( victim );
+    const double dx = start.x - ( origin.x() + .5 );
+    const double dy = start.y - ( origin.y() + .5 );
+    const double distance = std::min( 3.0, force / 35.0 );
+    const double scale = distance / std::hypot( dx, dy );
+    return queue->launch_ground( id, victim.pos_abs(), distance,
+    [start, vx = dx * scale, vy = dy * scale, moved = false]( Creature &body, double progress ) mutable {
+        map &area = get_map();
+        Character *const rider = body.as_character();
+        if( !area.inbounds( body.pos_abs() ) || body.posz() != start.z ||
+            ( rider && ( rider->in_vehicle || rider->is_mounted() ) ) ||
+            body.has_effect_with_flag( json_flag_GRAB ) ) {
+            return true;
+        }
+        const auto from = pull_position( body );
+        const world_position to{ start.x + vx * progress, start.y + vy * progress, start.z };
+        const double f = pull_fraction( body, area, from, to );
+        const world_position next{ from.x + ( to.x - from.x ) * f,
+                                    from.y + ( to.y - from.y ) * f, from.z };
+        if( !( next == from ) ) {
+            moved = true;
+            if( rider ) {
+                place_pulled_actor( body, *rider, area, next );
+            } else {
+                const tripoint_abs_ms tile( static_cast<int>( std::floor( next.x ) ),
+                                            static_cast<int>( std::floor( next.y ) ), next.z );
+                if( body.pos_abs() != tile ) {
+                    body.setpos( area, area.get_bub( tile ), false );
+                }
+                if( body.pos_abs() == tile ) {
+                    body.set_realtime_tile_position( next.x - tile.x(), next.y - tile.y() );
+                }
+            }
+        }
+        if( f < 1.0 || progress >= 1.0 ) {
+            if( moved && area.inbounds( body.pos_abs() ) ) {
+                body.gravity_check();
+                area.creature_on_trap( body );
+            }
+            return true;
+        }
+        return false;
+    } );
+}
+
 int melee_actor::do_grab( monster &z, Creature *target, bodypart_id bp_id ) const
 {
     map &here = get_map();
-    tripoint_bub_ms monster_pos = z.pos_bub( here );
-    // Note that target has the 'aliases' of foe and zz
-    tripoint_bub_ms target_pos = target->pos_bub( here );
-
-    // Something went wrong
     if( !target ) {
         return -1;
     }
+    tripoint_bub_ms monster_pos = z.pos_bub( here );
+    // Note that target has the 'aliases' of foe and zz
+    tripoint_bub_ms target_pos = target->pos_bub( here );
     // Handle some messaging in-grab
     game_message_type msg_type = target->is_avatar() ? m_warning : m_info;
-    const std::string mon_name = get_player_character().sees( here, monster_pos ) ?
-                                 z.disp_name( false, true ) : _( "Something" );
+    const bool realtime_avatar = get_creature_tracker().continuous_projection() && target->is_avatar();
     Character *foe = target->as_character();
+    const bool seen_by_recipient = realtime_avatar && foe ? realtime::sees_creature_sprite( *foe, here, z ) :
+                                   get_player_character().sees( here, monster_pos );
+    const std::string mon_name = seen_by_recipient ? z.disp_name( false, true ) : _( "Something" );
+    const bool audited_pull = realtime_avatar && grab_data.pull_chance > 0 &&
+                              realtime::original_monster_attack( z, *this, realtime::audited_monster_effect::pull );
+    const bool audited_drag = realtime_avatar && grab_data.drag_distance > 0 &&
+                              realtime::original_monster_attack( z, *this, realtime::audited_monster_effect::drag );
+    if( ( audited_pull || audited_drag ) && foe &&
+        ( foe->is_mounted() || ( realtime::fling_queue::active() &&
+                                realtime::fling_queue::active()->contains( target->realtime_entity_id() ) ) ) ) {
+        return 0;
+    }
 
     int eff_grab_strength = grab_data.grab_strength == -1 ? z.get_grab_strength() :
                             grab_data.grab_strength;
@@ -513,12 +1366,14 @@ int melee_actor::do_grab( monster &z, Creature *target, bodypart_id bp_id ) cons
                     z.mod_moves( -move_cost * 2 );
                     foe->add_msg_player_or_npc( msg_type, _( "%1s tries to drag you, but is stopped by your %2s!" ),
                                                 _( "%1s tries to drag <npcname>, but is stopped by their %2s!" ),
-                                                z.disp_name( false, true ), vp_seatbelt->part().name( false ) );
+                                                realtime_avatar ? mon_name : z.disp_name( false, true ),
+                                                vp_seatbelt->part().name( false ) );
                     add_msg_debug( debugmode::DF_MATTACK, "Target on vehicle part with seatbelt, attack failed" );
                     return 0;
                 } else {
                     foe->add_msg_player_or_npc( msg_type, _( "%1s tears you out of your %2s!" ),
-                                                _( "%1s tears <npcname> out of their %2s!" ), z.disp_name( false, true ),
+                                                _( "%1s tears <npcname> out of their %2s!" ),
+                                                realtime_avatar ? mon_name : z.disp_name( false, true ),
                                                 vp_seatbelt->part().name( false ) );
                     vp_seatbelt->vehicle().mod_hp( vp_seatbelt->part(), -2 );
                     add_msg_debug( debugmode::DF_MATTACK,
@@ -535,6 +1390,17 @@ int melee_actor::do_grab( monster &z, Creature *target, bodypart_id bp_id ) cons
     if( grab_data.pull_chance > -1 && x_in_y( grab_data.pull_chance, 100 ) ) {
         add_msg_debug( debugmode::DF_MATTACK, "Pull chance roll succeeded" );
 
+        if( audited_pull && grab_data.grab_effect != effect_null && grab_data.drag_distance == 0 ) {
+            const double travel = std::min<double>( range, rl_dist( monster_pos, target_pos ) + 1 );
+            if( !begin_monster_pull( z, *target, travel, bp_id ) ) {
+                return 0;
+            }
+            z.add_grab( bp_id.id() );
+            target->add_effect( grab_data.grab_effect, 1_days, bp_id, true, eff_grab_strength );
+            target->add_msg_player_or_npc( msg_type, grab_data.pull_msg_u, grab_data.pull_msg_npc,
+                                           mon_name, target->disp_name() );
+            return 1;
+        }
         int pull_range = std::min( range, rl_dist( monster_pos, target_pos ) + 1 );
         tripoint_bub_ms pt = target_pos;
         while( pull_range > 0 ) {
@@ -556,7 +1422,7 @@ int melee_actor::do_grab( monster &z, Creature *target, bodypart_id bp_id ) cons
                     here.unboard_passenger( *foe, target_pos );
                 }
 
-                if( foe->is_avatar() && ( pt.x() < HALF_MAPSIZE_X || pt.y() < HALF_MAPSIZE_Y ||
+                if( foe == &get_avatar() && ( pt.x() < HALF_MAPSIZE_X || pt.y() < HALF_MAPSIZE_Y ||
                                           pt.x() >= HALF_MAPSIZE_X + SEEX || pt.y() >= HALF_MAPSIZE_Y + SEEY ) ) {
                     const tripoint_abs_ms pt_abs = here.get_abs(
                                                        pt ); // Could have used the result from update_map to shift the value instead.
@@ -597,6 +1463,30 @@ int melee_actor::do_grab( monster &z, Creature *target, bodypart_id bp_id ) cons
         // We failed the pull chance roll, return false to select a different attack
         add_msg_debug( debugmode::DF_MATTACK, "Pull chance roll failed.", grab_data.pull_chance );
         return -1;
+    }
+
+    if( audited_drag &&
+        grab_data.pull_chance < 0 ) {
+        std::optional<bodypart_id> limb;
+        if( grab_data.grab_effect != effect_null ) {
+            limb = bp_id;
+        } else {
+            for( const effect &eff : target->get_effects_with_flag( json_flag_GRAB ) ) {
+                if( z.is_grabbing( eff.get_bp().id() ) ) {
+                    limb = eff.get_bp();
+                    break;
+                }
+            }
+        }
+        if( !limb || !begin_monster_drag( z, *target, grab_data.drag_distance, grab_data.drag_deviation,
+                                        *limb, grab_data.drag_grab_break_distance, grab_data.drag_movecost_mod ) ) {
+            return 0;
+        }
+        if( grab_data.grab_effect != effect_null ) {
+            z.add_grab( limb->id() );
+            target->add_effect( grab_data.grab_effect, 1_days, *limb, true, eff_grab_strength );
+        }
+        return 1;
     }
 
     if( grab_data.grab_effect != effect_null ) {
@@ -648,14 +1538,19 @@ int melee_actor::do_grab( monster &z, Creature *target, bodypart_id bp_id ) cons
                 if( !g->is_empty( zpt ) ) { //Cancel the grab if the space is occupied by something
                     return 0;
                 }
-                if( target->is_avatar() && ( zpt.x() < HALF_MAPSIZE_X ||
-                                             zpt.y() < HALF_MAPSIZE_Y ||
-                                             zpt.x() >= HALF_MAPSIZE_X + SEEX || zpt.y() >= HALF_MAPSIZE_Y + SEEY ) ) {
+                if( target == &get_avatar() && ( zpt.x() < HALF_MAPSIZE_X ||
+                                                 zpt.y() < HALF_MAPSIZE_Y ||
+                                                 zpt.x() >= HALF_MAPSIZE_X + SEEX ||
+                                                 zpt.y() >= HALF_MAPSIZE_Y + SEEY ) ) {
+                    const tripoint_abs_ms previous_monster = here.get_abs( zpt );
+                    // update_map changes the local player, so unboard at the old tile first.
+                    if( foe && foe->in_vehicle ) {
+                        here.unboard_passenger( *foe, target_pos );
+                    }
                     g->update_map( zpt.x(), zpt.y() );
-                    // update_map invalidates bubble positions on a shift. Refetch invalidated positions.
-                    monster_pos = z.pos_bub();
+                    monster_pos = z.pos_bub( here );
                     target_pos = target->pos_bub( here );
-                    zpt = target_pos;
+                    zpt = here.get_bub( previous_monster );
                 }
                 if( foe != nullptr ) {
                     if( foe->in_vehicle ) {
@@ -671,7 +1566,8 @@ int melee_actor::do_grab( monster &z, Creature *target, bodypart_id bp_id ) cons
                     target_pos = zpt;
                 }
                 target->add_msg_player_or_npc( m_bad, _( "You are dragged behind the %s!" ),
-                                               _( "<npcname> gets dragged behind the %s!" ), z.name() );
+                                               _( "<npcname> gets dragged behind the %s!" ),
+                                               realtime_avatar ? mon_name : z.name() );
                 if( animate ) {
                     g->invalidate_main_ui_adaptor();
                     inp_mngr.pump_events();
@@ -680,7 +1576,8 @@ int melee_actor::do_grab( monster &z, Creature *target, bodypart_id bp_id ) cons
                 }
             } else {
                 target->add_msg_player_or_npc( m_good, _( "You resist the %s as it tries to drag you!" ),
-                                               _( "<npcname> resist the %s as it tries to drag them!" ), z.name() );
+                                               _( "<npcname> resist the %s as it tries to drag them!" ),
+                                               realtime_avatar ? mon_name : z.name() );
                 return 0;
             }
             distance--;
@@ -718,8 +1615,38 @@ bool melee_actor::call( monster &z ) const
 
     z.mod_moves( -move_cost );
 
-    const std::string mon_name = get_player_character().sees( here, z.pos_bub( here ) ) ?
-                                 z.disp_name( false, true ) : _( "Something" );
+#if defined(TILES) && defined(ENABLE_FP3D)
+    if( get_creature_tracker().continuous_projection() && !z.is_hallucination() ) {
+        using effect = realtime::audited_monster_effect;
+        using fx = fp3d_projectile_fx::kind;
+        const auto strike = [&]( effect tag, fx visual ) {
+            if( realtime::original_monster_attack( z, *this, tag ) ) {
+                fp3d_multiplayer::render_native_strike( here, z.pos_bub(), target->pos_bub(), visual );
+            }
+        };
+        if( id == "tentacle" || id == "barbed_tentacle" || id == "long_barbed_tentacle" ||
+            id == "longswipe" || id == "stretch_attack" || id == "stretch_bite" ||
+            id == "nether_cucumber_lash" || id == "lash_bash_attack" ) {
+            strike( effect::lash, fx::lash );
+        } else if( id == "impale" || id == "dermatik_impale" || id == "mutant_antler" ||
+                   id == "wicked_impale" ) {
+            strike( effect::impale, fx::spike );
+        } else if( id == "slam" || id == "teke_push" ) {
+            strike( effect::slam, fx::impact );
+        } else if( id == "mutant_spinneret" ) {
+            strike( effect::sap, fx::spike );
+        } else if( id == "acid_slash" ) {
+            strike( effect::splash, fx::death_splash );
+        }
+    }
+#endif
+
+    const Character *const recipient = target->as_character();
+    const bool own_view = recipient && recipient->is_avatar() &&
+                          get_creature_tracker().continuous_projection();
+    const bool seen_by_recipient = own_view ? realtime::sees_creature_sprite( *recipient, here, z ) :
+                                  get_player_character().sees( here, z.pos_bub( here ) );
+    const std::string mon_name = seen_by_recipient ? z.disp_name( false, true ) : _( "Something" );
 
     // Add always-applied self effects
     for( const mon_effect_data &eff : self_effects_always ) {
@@ -757,7 +1684,7 @@ bool melee_actor::call( monster &z ) const
                                  sfx::get_heard_angle( z.pos_bub() ) );
         target->add_msg_player_or_npc( msg_type, miss_msg_u,
                                        get_option<bool>( "LOG_MONSTER_ATTACK_MONSTER" ) ? miss_msg_npc : translation(),
-                                       z.name(), body_part_name_accusative( bp_id ) );
+                                       own_view ? mon_name : z.name(), body_part_name_accusative( bp_id ) );
         return true;
     }
 
@@ -814,7 +1741,7 @@ bool melee_actor::call( monster &z ) const
                     target->add_msg_player_or_npc( msg_type,
                                                    _( "%1s tries to drag you, but something holds you in place!" ),
                                                    _( "%1s tries to drag <npcname>, but something holds them in place!" ),
-                                                   z.disp_name( false, true ) );
+                                                   own_view ? mon_name : z.disp_name( false, true ) );
                     return true;
 
                 } else {
@@ -918,8 +1845,18 @@ bool melee_actor::call( monster &z ) const
     }
     if( throw_strength > 0 && !( target->has_flag( mon_flag_IMMOBILE ) ||
                                  target->has_effect_with_flag( json_flag_CANNOT_MOVE ) ) ) {
-        if( g->fling_creature( target, coord_to_angle( z.pos_bub(), target->pos_bub() ),
-                               throw_strength ) ) {
+        units::angle direction = coord_to_angle( z.pos_bub(), target->pos_bub() );
+        if( get_creature_tracker().continuous_projection() ) {
+            // The attacker and victim can even share a projected tile.
+            const auto delta = target->pos_abs() - z.pos_abs();
+            const auto &from = z.realtime_tile_position();
+            const auto &to = target->realtime_tile_position();
+            direction = units::atan2( delta.y() + to[1] - from[1], delta.x() + to[0] - from[0] );
+            if( direction < 0_degrees ) {
+                direction += 2_pi_radians;
+            }
+        }
+        if( g->fling_creature( target, direction, throw_strength ) ) {
             target->add_msg_player_or_npc( msg_type, throw_msg_u,
                                            get_option<bool>( "LOG_MONSTER_ATTACK_MONSTER" ) ? throw_msg_npc : translation(),
                                            mon_name );
@@ -1325,6 +2262,21 @@ bool gun_actor::shoot( monster &z, const tripoint_bub_ms &target, const gun_mode
                    gun.gun_skill().c_str(), static_cast<int>( tmp.get_skill_level( throwing ? skill_throw :
                            skill_gun ) ) );
 
+#if defined(TILES) && defined(ENABLE_FP3D)
+    std::optional<fp3d_projectile_fx::kind> trace;
+    if( get_creature_tracker().continuous_projection() && !z.is_hallucination() ) {
+        if( ( gun_type.str() == "feral_human_thrown_rock" || ammo_type.str() == "bone_dart" ||
+              ammo_type.str() == "rock" ) &&
+            realtime::original_monster_attack( z, *this, realtime::audited_monster_effect::thrown ) ) {
+            trace = fp3d_projectile_fx::kind::stone;
+        } else if( ( gun_type.str() == "acid_spit" || gun_type.str() == "acid_sniper" ||
+                     gun_type.str() == "acid_spray" ) &&
+                   realtime::original_monster_attack( z, *this, realtime::audited_monster_effect::splash ) ) {
+            trace = fp3d_projectile_fx::kind::death_splash;
+        }
+    }
+    const fp3d_projectile_fx::scoped_shot visual( &tmp, trace );
+#endif
     if( throwing ) {
         tmp.throw_item( target, item( ammo, calendar::turn, 1 ) );
         z.ammo[ammo_type]--;

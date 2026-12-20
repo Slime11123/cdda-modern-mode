@@ -2,6 +2,8 @@
 #ifndef CATA_SRC_REALTIME_COLLISION_H
 #define CATA_SRC_REALTIME_COLLISION_H
 
+#include <vector>
+
 #include "coords_fwd.h"
 
 class map;
@@ -38,6 +40,12 @@ class native_collision_map : public collision_map
         const map &here;
 };
 
+// Conservative stops on contact, with no slide or obstacle damage.
+double ground_travel_fraction( world_position from, world_position to,
+                               const collision_map &terrain, const std::vector<world_position> &other_actors );
+// Two actors taking a synchronized step may turn, but never pass through each other.
+double paired_ground_fraction( world_position first, world_position first_end,
+                               world_position second, world_position second_end );
 bool has_clear_segment( world_position from, world_position to, const collision_map &terrain );
 bool within_creature_reach( const Creature &actor, const Creature &target, const map &here,
                             double range = 1.5 );

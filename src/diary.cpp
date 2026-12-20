@@ -85,7 +85,6 @@ void diary::add_to_change_list( const std::string &entry, const std::string &des
 
 void diary::spell_changes()
 {
-    avatar *u = &get_avatar();
     diary_page *currpage = get_page_ptr();
     diary_page *prevpage = get_page_ptr( -1 );
     if( currpage == nullptr ) {
@@ -95,7 +94,7 @@ void diary::spell_changes()
         if( !currpage->known_spells.empty() ) {
             add_to_change_list( _( "Known spells:" ) );
             for( const std::pair<const string_id<spell_type>, int> &elem : currpage->known_spells ) {
-                const spell s = u->magic->get_spell( elem.first );
+                const spell s( elem.first );
                 add_to_change_list( string_format( _( "%s: %d" ), s.name(), elem.second ), s.description() );
             }
             add_to_change_list( " " );
@@ -111,7 +110,7 @@ void diary::spell_changes()
                             add_to_change_list( _( "Improved/new spells: " ) );
                             flag = false;
                         }
-                        const spell s = u->magic->get_spell( elem.first );
+                        const spell s( elem.first );
                         add_to_change_list( string_format( _( "%s: %d -> %d" ), s.name(), prevlvl, elem.second ),
                                             s.description() );
                     }
@@ -120,7 +119,7 @@ void diary::spell_changes()
                         add_to_change_list( _( "Improved/new spells: " ) );
                         flag = false;
                     }
-                    const spell s = u->magic->get_spell( elem.first );
+                    const spell s( elem.first );
                     add_to_change_list( string_format( _( "%s: %d" ), s.name(), elem.second ), s.description() );
                 }
             }
@@ -624,12 +623,24 @@ void diary::set_page_text( std::string text )
 
 void diary::new_page()
 {
+    new_page( get_avatar() );
+}
+
+void diary::new_page( avatar &who )
+{
     std::unique_ptr<diary_page> page( new diary_page() );
     page -> m_text = std::string();
     page -> turn = calendar::turn;
-    page -> kills = g ->get_kill_tracker().kills;
-    page -> npc_kills = g->get_kill_tracker().npc_kills;
-    avatar *u = &get_avatar();
+    avatar *u = &who;
+    owner = who.name;
+    if( u == &get_avatar() ) {
+        page->kills = g->get_kill_tracker().kills;
+        page->npc_kills = g->get_kill_tracker().npc_kills;
+    } else {
+        kill_tracker records( who );
+        page->kills = std::move( records.kills );
+        page->npc_kills = std::move( records.npc_kills );
+    }
     page -> time_acc = u->has_watch() ? time_accuracy::FULL :
                        is_creature_outside( *u ) ? time_accuracy::PARTIAL : time_accuracy::NONE;
     page -> mission_completed = mission::to_uid_vector( u->get_completed_missions() );
@@ -661,7 +672,7 @@ void diary::new_page()
 
 void diary::delete_page()
 {
-    if( opened_page < static_cast<int>( pages.size() ) ) {
+    if( opened_page >= 0 && opened_page < static_cast<int>( pages.size() ) ) {
         pages.erase( pages.begin() + opened_page );
         set_opened_page( opened_page - 1 );
     }

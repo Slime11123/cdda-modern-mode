@@ -34,6 +34,10 @@
 #include "explosion.h"
 #include "field.h"
 #include "field_type.h"
+#if defined(TILES) && defined(ENABLE_FP3D)
+#include "fp3d_peer_impacts.h"
+#include "fp3d_projectile_fx.h"
+#endif
 #include "fungal_effects.h"
 #include "game.h"
 #include "item.h"
@@ -57,6 +61,7 @@
 #include "pimpl.h"
 #include "point.h"
 #include "projectile.h"
+#include "realtime_monster_scope.h"
 #include "realtime_regions.h"
 #include "realtime_spell_cast.h"
 #include "ret_val.h"
@@ -183,18 +188,24 @@ void spell_effect::short_range_teleport( const spell &sp, Creature &caster,
     teleport::teleport_creature( caster, min_distance, max_distance, safe, false );
 }
 
-static void swap_pos( Creature &caster, const tripoint_bub_ms &target )
+static void swap_pos( Creature &caster, const tripoint_bub_ms &target, const Creature *original )
 {
     map &here = get_map();
 
     Creature *const critter = get_creature_tracker().creature_at<Creature>( target );
+    if( !critter || critter != original || critter == &caster || critter->is_dead_state() ||
+        caster.is_dead_state() ) {
+        return;
+    }
     critter->setpos( caster.pos_abs() );
     caster.setpos( here, target );
 
     //update map in case a monster swapped positions with the player
     Character &you = get_player_character();
-    here.vertical_shift( you.posz() );
-    g->update_map( you );
+    if( &caster == &you || critter == &you ) {
+        here.vertical_shift( you.posz() );
+        g->update_map( you );
+    }
 }
 
 void spell_effect::pain_split( const spell &sp, Creature &caster, const tripoint_bub_ms & )
@@ -591,12 +602,41 @@ static void damage_targets( const spell &sp, Creature &caster,
 {
     map &here = get_map();
     creature_tracker &creatures = get_creature_tracker();
+#if defined(TILES) && defined(ENABLE_FP3D)
+    std::optional<field_type_id> spray_field;
+    const auto &cast = sp.id().obj();
+    if( creatures.continuous_projection() &&
+        realtime::original_monster_death_spell( caster, cast, realtime::audited_monster_effect::splash ) &&
+        cast.field && ( cast.field->str() == "fd_bile" || cast.field->str() == "fd_acid" ||
+                        cast.field->str() == "fd_sludge" ) ) {
+        spray_field = cast.field;
+    }
+    using shot = fp3d_projectile_fx::scoped_shot;
+    const bool electric = creatures.continuous_projection() && cast.field &&
+                          cast.field->str() == "fd_electricity" &&
+                          ( ( shot::shooter == &caster && shot::effect == fp3d_projectile_fx::kind::surge &&
+                              ( sp.id().str() == "shock_blast" || sp.id().str() == "shock_cone" ) ) ||
+                            realtime::original_monster_death_spell( caster, cast, realtime::audited_monster_effect::shock ) );
+    if( electric ) {
+        spray_field = cast.field;
+    }
+    const auto spray_origin = caster.pos_bub( here );
+    std::vector<tripoint_bub_ms> spray_tiles;
+#endif
     for( const tripoint_bub_ms &target : targets ) {
         if( !sp.is_valid_target( caster, target ) ) {
             continue;
         }
         sp.make_sound( target, caster );
+#if defined(TILES) && defined(ENABLE_FP3D)
+        const int before = spray_field ? here.get_field_intensity( target, *spray_field ) : 0;
+#endif
         sp.create_field( target, caster );
+#if defined(TILES) && defined(ENABLE_FP3D)
+        if( spray_field && here.get_field_intensity( target, *spray_field ) > before ) {
+            spray_tiles.push_back( target );
+        }
+#endif
         if( sp.has_flag( spell_flag::IGNITE_FLAMMABLE ) && here.is_flammable( target ) ) {
             here.add_field( target, fd_fire, 1, 10_minutes );
 
@@ -732,14 +772,22 @@ static void damage_targets( const spell &sp, Creature &caster,
             cr->add_damage_over_time( sp.damage_over_time( { bodypart_str_id::NULL_ID().id() }, caster ) );
         }
     }
+#if defined(TILES) && defined(ENABLE_FP3D)
+    if( !spray_tiles.empty() ) {
+        fp3d_multiplayer::render_native_monster_burst( here, spray_origin, spray_tiles,
+                electric ? fp3d_projectile_fx::kind::surge : fp3d_projectile_fx::kind::death_splash );
+    }
+#endif
 }
 
 void spell_effect::attack( const spell &sp, Creature &caster, const tripoint_bub_ms &epicenter )
 {
     const std::set<tripoint_bub_ms> area = spell_effect_area( sp, epicenter, caster );
+    const Creature *const original = sp.has_flag( spell_flag::SWAP_POS ) ?
+                                     get_creature_tracker().creature_at( epicenter ) : nullptr;
     damage_targets( sp, caster, area );
-    if( sp.has_flag( spell_flag::SWAP_POS ) ) {
-        swap_pos( caster, epicenter );
+    if( original ) {
+        swap_pos( caster, epicenter, original );
     }
     const double bash_scaling = sp.bash_scaling( caster );
     if( bash_scaling > 0 ) {
@@ -1527,14 +1575,21 @@ void spell_effect::pull_to_caster( const spell &sp, Creature &caster,
 
 void spell_effect::explosion( const spell &sp, Creature &caster, const tripoint_bub_ms &target )
 {
-    explosion_handler::explosion( &caster, target, sp.damage( caster ), sp.aoe( caster ) / 10.0,
-                                  true );
+    if( get_creature_tracker().continuous_projection() &&
+        realtime::original_monster_death_spell( caster, sp.id().obj(),
+                realtime::audited_monster_effect::death_blast ) ) {
+        explosion_handler::audited_monster_death_explosion( caster, target, sp.damage( caster ),
+                sp.aoe( caster ) / 10.0 );
+    } else {
+        explosion_handler::explosion( &caster, target, sp.damage( caster ), sp.aoe( caster ) / 10.0,
+                                      true );
+    }
 }
 
 void spell_effect::flashbang( const spell &sp, Creature &caster, const tripoint_bub_ms &target )
 {
     explosion_handler::flashbang( target, caster.is_avatar() &&
-                                  !sp.is_valid_target( spell_target::self ) );
+                                  !sp.is_valid_target( spell_target::self ) ? &caster : nullptr );
 }
 
 void spell_effect::mod_moves( const spell &sp, Creature &caster, const tripoint_bub_ms &target )
@@ -1694,7 +1749,10 @@ void spell_effect::guilt( const spell &sp, Creature &caster, const tripoint_bub_
         }
         // there used to be a MAX_GUILT_DISTANCE here, but the spell's range will do this instead.
         monster &z = *caster.as_monster();
-        const int kill_count = g->get_kill_tracker().guilt_kill_count( z.type->id );
+        avatar *player = guilt_target->as_avatar();
+        const int kill_count = player && player != &get_avatar() ?
+                               kill_tracker( *player ).guilt_kill_count( z.type->id ) :
+                               g->get_kill_tracker().guilt_kill_count( z.type->id );
         // this is when the player stops caring altogether.
         const int max_kills = sp.damage( caster );
         // this determines how strong the morale penalty will be

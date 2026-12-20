@@ -38,6 +38,7 @@
 #include "messages.h"
 #include "mongroup.h"
 #include "player_activity.h"
+#include "realtime_player_status_clock.h"
 #include "point.h"
 #include "ret_val.h"
 #include "rng.h"
@@ -208,11 +209,9 @@ static void eff_fun_fungus( Character &u, effect &it )
 
     // clock the progress
     // hard reverse the clock if you resist fungus
-    if( resists ) {
-        it.mod_duration( -5_turns );
-    } else {
-        it.mod_duration( 1_turns );
-    }
+    const auto &step = realtime::active_effect_step;
+    const int rate = step.player == &u ? step.rate : 1;
+    it.mod_duration( ( resists ? -5_turns : 1_turns ) * rate );
 
     switch( intense ) {
         case 1:
@@ -414,10 +413,17 @@ static void eff_fun_hallu( Character &u, effect &it )
     constexpr int peakTime = static_cast<int>( maxDuration * 0.8 );
     constexpr int comedownTime = static_cast<int>( maxDuration * 0.3 );
     const int dur = to_turns<int>( it.get_duration() );
+    // The native pass observes the remaining duration before decay. Include
+    // the first second of this step, leaving the endpoint to the next pass.
+    const auto &step = realtime::active_effect_step;
+    const int ticks = step.player == &u && !it.is_permanent() ? step.rate : 1;
+    const auto crosses = [dur, ticks]( int mark ) {
+        return dur >= mark && dur - ticks < mark;
+    };
     // Baseline
-    if( dur == noticeTime ) {
+    if( crosses( noticeTime ) ) {
         u.add_msg_if_player( m_warning, _( "You feel a little strange." ) );
-    } else if( dur == comeupTime ) {
+    } else if( crosses( comeupTime ) ) {
         // Coming up
         if( one_in( 2 ) ) {
             u.add_msg_if_player( m_warning, _( "The world takes on a dreamlike quality." ) );
@@ -428,7 +434,7 @@ static void eff_fun_hallu( Character &u, effect &it )
         } else {
             u.add_msg_if_player( m_warning, _( "Something feels very, very wrong." ) );
         }
-    } else if( dur > peakTime && dur < comeupTime ) {
+    } else if( dur > peakTime && dur < comeupTime && !crosses( peakTime ) ) {
         if( u.stomach.contains() > 0_ml && ( one_in( 1200 ) || x_in_y( u.vomit_mod(), 300 ) ) ) {
             u.add_msg_if_player( m_bad, _( "You feel sick to your stomach." ) );
             u.mod_hunger( -2 );
@@ -455,11 +461,11 @@ static void eff_fun_hallu( Character &u, effect &it )
                            false, "speech",
                            loudness < 15 ? ( u.male ? "NPC_m" : "NPC_f" ) : ( u.male ? "NPC_m_loud" : "NPC_f_loud" ) );
         }
-    } else if( dur == peakTime ) {
+    } else if( crosses( peakTime ) ) {
         // Visuals start
         u.add_msg_if_player( m_bad, _( "Fractal patterns dance across your vision." ) );
-        u.add_effect( effect_visuals, time_duration::from_turns( peakTime - comedownTime ) );
-    } else if( dur > comedownTime && dur < peakTime ) {
+        u.add_effect( effect_visuals, time_duration::from_turns( dur - comedownTime ) );
+    } else if( dur > comedownTime && dur < peakTime && !crosses( comedownTime ) ) {
         // Full symptoms
         u.mod_per_bonus( -2 );
         u.mod_int_bonus( -1 );
@@ -469,7 +475,7 @@ static void eff_fun_hallu( Character &u, effect &it )
         if( u.is_avatar() && one_in( 50 ) ) {
             g->spawn_hallucination( u.pos_bub() + tripoint( rng( -10, 10 ), rng( -10, 10 ), 0 ) );
         }
-    } else if( dur == comedownTime ) {
+    } else if( crosses( comedownTime ) ) {
         if( one_in( 42 ) ) {
             u.add_msg_if_player( _( "Everything looks SO boring now." ) );
         } else {
@@ -814,15 +820,32 @@ static void eff_fun_datura( Character &u, effect &it )
     }
 }
 
+// Blood production, its water cost and the iron deficiency penalty must
+// count the same intervals. Other symptoms still roll once per native pass.
+static int blood_recovery_ticks( const Character &who, const vitamin_id &vit )
+{
+    const time_duration period = -who.vitamin_rate( vit );
+    if( period <= 0_turns ) {
+        return 0;
+    }
+    const auto &step = realtime::active_effect_step;
+    if( step.player != &who ) {
+        return calendar::once_every( period ) ? 1 : 0;
+    }
+    const auto interval = to_turns<std::int64_t>( period );
+    return static_cast<int>( step.end / interval - ( step.end - step.rate ) / interval );
+}
+
 static void eff_fun_hypovolemia( Character &u, effect &it )
 {
     // hypovolemia and dehydration are closely related so it will pull water
     // from your system to replenish blood quantity
     int intense = it.get_intensity();
 
-    if( calendar::once_every( -u.vitamin_rate( vitamin_blood ) ) && one_in( 5 ) &&
-        u.get_thirst() <= 240 ) {
-        u.mod_thirst( rng( 0, intense ) );
+    for( int i = blood_recovery_ticks( u, vitamin_blood ); i > 0; --i ) {
+        if( one_in( 5 ) && u.get_thirst() <= 240 ) {
+            u.mod_thirst( rng( 0, intense ) );
+        }
     }
     // bleed out lambda
     auto bleed_out = [&] {
@@ -1442,11 +1465,14 @@ void Character::hardcoded_effects( effect &it )
         }
     } else if( id == effect_anemia ) {
         // effects: reduces effective redcells regen and depletes redcells at high intensity
-        if( calendar::once_every( vitamin_rate( vitamin_redcells ) ) ) {
+        for( int i = blood_recovery_ticks( *this, vitamin_redcells ); i > 0; --i ) {
             vitamin_mod( vitamin_redcells, -rng( 0, intense ) );
         }
-    } else if( id == effect_bite ) {
-        bool recovered = false;
+    } else if( id == effect_bite || id == effect_infected ) {
+        const bool bitten = id == effect_bite;
+        const auto &step = realtime::active_effect_step;
+        const int turns = step.player == this ? step.rate : 1;
+        const auto end = step.player == this ? step.end : to_turn<std::int64_t>( calendar::turn );
         /* Recovery chances, use binomial distributions if balancing here. Healing in the bite
          * stage provides additional benefits, so both the bite stage chance of healing and
          * the cumulative chances for spontaneous healing are both given.
@@ -1470,105 +1496,63 @@ void Character::hardcoded_effects( effect &it )
          *    0 health - 63.2%
          *  200 health - 65.6%
          */
-        if( dur % 10_turns == 0_turns )  {
-            int recover_factor = 100;
-            if( has_effect( effect_recover ) ) {
-                recover_factor -= get_effect_dur( effect_recover ) / 1_hours;
+        // These are elapsed-time counters, not countdowns. Visit every
+        // recovery check and antibiotic interval even at 100x. Stop at the
+        // first transition so the native effect queue sees it exactly once.
+        for( int remaining = turns - 1; remaining >= 0; --remaining ) {
+            const time_duration age = it.get_duration();
+            if( age % 10_turns == 0_turns ) {
+                const int denominator = bitten ? 648000 : 5184000;
+                int recover_factor = 100;
+                if( has_effect( effect_recover ) ) {
+                    recover_factor -= get_effect_dur( effect_recover ) / 1_hours;
+                }
+                if( has_trait( trait_INFRESIST ) ) {
+                    recover_factor += 200;
+                }
+                if( has_effect( effect_panacea ) ) {
+                    recover_factor = denominator;
+                } else if( has_effect( effect_strong_antibiotic ) ) {
+                    recover_factor += 400;
+                } else if( has_effect( effect_antibiotic ) ) {
+                    recover_factor += 200;
+                } else if( has_effect( effect_weak_antibiotic ) ) {
+                    recover_factor += 100;
+                }
+                recover_factor += get_lifestyle() / 10;
+                if( x_in_y( recover_factor, denominator ) ) {
+                    //~ %s is bodypart name.
+                    add_msg_if_player( m_good, _( "Your %s wound begins to feel better!" ),
+                                       body_part_name_accusative( bp ) );
+                    if( !bitten ) {
+                        schedule_effect( effect_recover, 4 * age );
+                    }
+                    it.set_duration( 0_turns );
+                    break;
+                }
             }
-            if( has_trait( trait_INFRESIST ) ) {
-                recover_factor += 200;
-            }
-            if( has_effect( effect_panacea ) ) {
-                recover_factor = 648000; //panacea is a guaranteed cure
-            } else if( has_effect( effect_strong_antibiotic ) ) {
-                recover_factor += 400;
-            } else if( has_effect( effect_antibiotic ) ) {
-                recover_factor += 200;
-            } else if( has_effect( effect_weak_antibiotic ) ) {
-                recover_factor += 100;
-            }
-            recover_factor += get_lifestyle() / 10;
-
-            if( x_in_y( recover_factor, 648000 ) ) {
-                //~ %s is bodypart name.
-                add_msg_if_player( m_good, _( "Your %s wound begins to feel better!" ),
-                                   body_part_name( bp ) );
-                // Set ourselves up for removal
-                it.set_duration( 0_turns );
-                recovered = true;
-            }
-        }
-        if( !recovered ) {
-            // Move up to infection
-            if( dur > 6_hours ) {
+            if( bitten && age > 6_hours ) {
                 schedule_effect( effect_infected, 1_turns, bp, true );
-                // Set ourselves up for removal
                 it.set_duration( 0_turns );
-            } else if( has_effect( effect_strong_antibiotic ) ) {
-                it.mod_duration( -1_turns ); //strong antibiotic reverses!
-            } else if( has_effect( effect_antibiotic ) ) {
-                if( calendar::once_every( 8_turns ) ) {
-                    it.mod_duration( 1_turns ); //normal antibiotic slows down progression by a factor of 8
-                }
-            } else if( has_effect( effect_weak_antibiotic ) ) {
-                if( calendar::once_every( 2_turns ) ) {
-                    it.mod_duration( 1_turns ); //weak antibiotic slows down by half
-                }
-            } else {
-                it.mod_duration( 1_turns );
+                break;
             }
-        }
-    } else if( id == effect_infected ) {
-        bool recovered = false;
-        // Recovery chance, use binomial distributions if balancing here.
-        // See "bite" for balancing notes on this.
-        if( dur % 10_turns == 0_turns )  {
-            int recover_factor = 100;
-            if( has_effect( effect_recover ) ) {
-                recover_factor -= get_effect_dur( effect_recover ) / 1_hours;
-            }
-            if( has_trait( trait_INFRESIST ) ) {
-                recover_factor += 200;
-            }
-            if( has_effect( effect_panacea ) ) {
-                recover_factor = 5184000;
-            } else if( has_effect( effect_strong_antibiotic ) ) {
-                recover_factor += 400;
-            } else if( has_effect( effect_antibiotic ) ) {
-                recover_factor += 200;
-            } else if( has_effect( effect_weak_antibiotic ) ) {
-                recover_factor += 100;
-            }
-            recover_factor += get_lifestyle() / 10;
-
-            if( x_in_y( recover_factor, 5184000 ) ) {
-                //~ %s is bodypart name.
-                add_msg_if_player( m_good, _( "Your %s wound begins to feel better!" ),
-                                   body_part_name( bp ) );
-                schedule_effect( effect_recover, 4 * dur );
-                // Set ourselves up for removal
-                it.set_duration( 0_turns );
-                recovered = true;
-            }
-        }
-        if( !recovered ) {
-            // Death happens
-            if( dur > 1_days ) {
+            if( !bitten && age > 1_days ) {
                 add_msg_if_player( m_bad, _( "You succumb to the infection." ) );
                 get_event_bus().send<event_type::dies_of_infection>( getID() );
                 set_all_parts_hp_cur( 0 );
-            } else if( has_effect( effect_strong_antibiotic ) ) {
+                break;
+            }
+            if( has_effect( effect_strong_antibiotic ) ) {
                 it.mod_duration( -1_turns );
-            } else if( has_effect( effect_antibiotic ) ) {
-                if( calendar::once_every( 8_turns ) ) {
-                    it.mod_duration( 1_turns );
-                }
-            } else if( has_effect( effect_weak_antibiotic ) ) {
-                if( calendar::once_every( 2_turns ) ) {
-                    it.mod_duration( 1_turns );
+                if( it.get_duration() <= 0_turns ) {
+                    break;
                 }
             } else {
-                it.mod_duration( 1_turns );
+                const int interval = has_effect( effect_antibiotic ) ? 8 :
+                                     has_effect( effect_weak_antibiotic ) ? 2 : 1;
+                if( ( end - remaining ) % interval == 0 ) {
+                    it.mod_duration( 1_turns );
+                }
             }
         }
     } else if( id == effect_lying_down ) {

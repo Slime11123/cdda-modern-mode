@@ -3,6 +3,7 @@
 #if defined(TILES) && defined(ENABLE_FP3D)
 #include "fp3d_hud.h"
 #include "fp3d_menu_startup.h"
+#include "fp3d_menu_demo.h"
 #include "fp3d_performance.h"
 #include "fp3d_vrm_catalog.h"
 #include "fp3d_survival_transparency.h"
@@ -2189,6 +2190,10 @@ void options_manager::add_options_interface()
              modern_option_text( "Supported in native 3D and compatible shader packs. Falls back to native resolution when unavailable.", "支持原生 3D 和已适配的光影包。不兼容时自动回到原生分辨率。" ),
         { { "off", modern_option_text( "Off", "关闭" ) }, { "fsr2", modern_option_text( "FSR 2 Quality", "FSR 2 质量" ) },
           { "fsr3", modern_option_text( "FSR 3.1 Quality (Upscaling Only)", "FSR 3.1 质量（仅超分）" ) } }, "off" );
+        add( fp3d_menu::background_option, page_id,
+             modern_option_text( "Enable Animated Main Menu Background", "开启主界面动态背景" ),
+             modern_option_text( "Run live scenes behind the main menu. Turn off to stop the background simulation.",
+                                 "在主界面播放实时场景。关闭后停止后台模拟，减少资源占用。" ), true );
         add( "FP3D_2D_WEATHER", page_id, modern_option_text( "Pixel Weather", "像素天气" ),
              modern_option_text( "Show sunshine, clouds, rain splashes, drifting snow, fog and storm effects.",
                                  "晴光、云影、雨滴与水花、飘雪、雾气和各类风暴。" ), false );

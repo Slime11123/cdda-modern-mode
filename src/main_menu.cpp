@@ -39,10 +39,12 @@
 #include "fp3d_compositor.h"
 #if defined(TILES) && defined(ENABLE_FP3D)
 #include "fp3d_menu_startup.h"
+#include "fp3d_menu_demo.h"
 #include "fp3d_main_menu_buttons.h"
 #include "fp3d_save_preview.h"
 #include "fp3d_multiplayer.h"
 #include "fp3d_admission.h"
+#include "fp3d_peer_inventory.h"
 #include "fp3d_peer_scene.h"
 #include "fp3d_modern_ui.h"
 #include "fp3d_room_chat.h"
@@ -620,6 +622,7 @@ class multiplayer_preview : public cataimgui::window
                                    "连不上房间，请检查 IP、端口及房主防火墙。" ) :
                     fp3d_ui::text( "Room not found. Check the code.", "找不到房间，请核对房间码。" );
                 case issue::full: return fp3d_ui::text( "This room is full.", "房间已满。" );
+                case issue::kicked: return fp3d_ui::text( "The host kicked you from the room.", "你已被房主踢出房间。" );
                 case issue::closed: return fp3d_ui::text( "The room has closed.", "房间已关闭。" );
                 case issue::service: return fp3d_multiplayer::is_direct() ?
                     fp3d_ui::text( "Direct connection failed. Check whether the requested port is available.",
@@ -922,7 +925,7 @@ class multiplayer_preview : public cataimgui::window
         }
 };
 
-static void show_guest_system_menu( multiplayer_preview &panel, bool settings_only )
+static void show_guest_system_menu( multiplayer_preview &panel, action_id requested = ACTION_NULL )
 {
     auto &guest = panel.join_flow;
     const auto character = guest.admitted.id;
@@ -951,7 +954,7 @@ static void show_guest_system_menu( multiplayer_preview &panel, bool settings_on
     } );
     const auto backdrop = std::make_shared<int>( 0 );
     fp3d_multiplayer::chat::block_input_while_open( backdrop );
-    const auto action = settings_only ? ACTION_KEYBINDINGS : fp3d_multiplayer::guest_main_menu();
+    const auto action = requested == ACTION_NULL ? fp3d_multiplayer::guest_main_menu() : requested;
     if( !current() ) {
         return;
     }
@@ -1117,6 +1120,17 @@ static std::optional<host_selection> show_multiplayer_preview(
                              ImGui::IsPopupOpen( nullptr, ImGuiPopupFlags_AnyPopupId );
         const auto action = input.handle_input( playing ? 12 : 33 );
         if( playing ) {
+            auto &world = panel.join_flow.world_view;
+            if( !world.death_tick && world.menu && world.inventory &&
+                world.inventory->local_menu != ACTION_NULL ) {
+                const auto requested = std::exchange( world.inventory->local_menu, ACTION_NULL );
+                if( requested == ACTION_KEYBINDINGS || requested == ACTION_OPTIONS || requested == ACTION_HELP ) {
+                    world.menu.reset();
+                    world.target.reset();
+                    show_guest_system_menu( panel, requested );
+                    continue;
+                }
+            }
             const auto &event = input.get_raw_input();
             if( event.type == input_event_t::keyboard_char || event.type == input_event_t::keyboard_code ) {
                 const int key = event.get_first_input();
@@ -1125,11 +1139,11 @@ static std::optional<host_selection> show_multiplayer_preview(
                 if( escape && !editing && !fp3d_multiplayer::chat::typing() ) {
                     panel.back();
                     if( std::exchange( panel.guest_pause_requested, false ) ) {
-                        show_guest_system_menu( panel, false );
+                        show_guest_system_menu( panel );
                     }
                 } else if( settings && !editing && !panel.join_flow.world_view.death_tick &&
                            !panel.join_flow.world_view.menu && !fp3d_multiplayer::chat::typing() ) {
-                    show_guest_system_menu( panel, true );
+                    show_guest_system_menu( panel, ACTION_KEYBINDINGS );
                 }
             }
         } else if( action == "QUIT" && panel.back() ) {
@@ -1983,6 +1997,9 @@ bool main_menu::opening_screen()
         set_main_menu_demo_active( false );
         on_out_of_scope restore_title( [&]() {
             fp3d_compositor::set_input_context( "MAIN_MENU" );
+            if( backdrop ) {
+                start_native_menu_demo();
+            }
             set_main_menu_demo_active( backdrop );
             init_strings();
             init_windows();
@@ -2021,8 +2038,9 @@ bool main_menu::opening_screen()
         if( return_to_lobby ) {
             sel1 = getopt( main_menu_opts::MULTIPLAYER );
         }
+        const bool live_background = is_main_menu_demo_active() && get_option<bool>( fp3d_menu::background_option );
         std::string action = return_to_lobby ? "CONFIRM" : sliding ? ctxt.handle_input( 16 ) :
-                             ( is_main_menu_demo_active() || fp3d_multiplayer::view().status != fp3d_multiplayer::connection::unavailable ) ?
+                             ( live_background || fp3d_multiplayer::view().status != fp3d_multiplayer::connection::unavailable ) ?
                              ctxt.handle_input( 33 ) : ctxt.handle_input();
         fp3d_menu::set_title_link_input( false );
 #else
@@ -2383,10 +2401,12 @@ bool main_menu::opening_screen()
                     if( sel2 == 0 ) {        /// Options
 #if defined(TILES) && defined(ENABLE_FP3D)
                         const std::string previous_tileset = get_option<std::string>( "TILES" );
+                        const bool previous_background = get_option<bool>( fp3d_menu::background_option );
 #endif
                         get_options().show( false );
 #if defined(TILES) && defined(ENABLE_FP3D)
-                        if( get_option<std::string>( "TILES" ) != previous_tileset ) {
+                        if( get_option<std::string>( "TILES" ) != previous_tileset ||
+                            get_option<bool>( fp3d_menu::background_option ) != previous_background ) {
                             stop_native_menu_demo();
                             start_native_menu_demo();
                         }
@@ -2812,8 +2832,8 @@ void main_menu::world_tab( const std::string &worldname )
                                     world_simulation_settings::max_day_minutes;
                 int input = value;
                 if( query_int( input, true, selected == 0 ?
-                               fp3d_ui::text( "Interaction speed (1–%d). Under 2s is instant, otherwise at least 2s.",
-                                              "互动时间缩减倍率（1–%d）。原本不足 2 秒即时完成，其余至少用现实 2 秒。" ) :
+                               fp3d_ui::text( "Interaction speed (1–%d). Scales illness, healing, pain relief, withdrawal, medicine and prolonged effects. Jobs under 2s are instant, others take at least 2s.",
+                                              "互动时间缩减倍率（1–%d）。按现实秒缩短疾病、中毒、药效、戒断和长时状态，调节缓痛与伤口恢复速度。互动原本不足 2 秒即时完成，其余至少用现实 2 秒。" ) :
                                fp3d_ui::text( "Real minutes per game day (1–%d)", "游戏一天对应的现实分钟数（1–%d）" ), maximum ) ) {
                     if( input >= 1 && input <= maximum ) {
                         value = input;

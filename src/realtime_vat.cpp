@@ -257,6 +257,28 @@ bool vat_allows_draw( const map &here, const tripoint_bub_ms &tile, const item &
     return open && open->accepts( stack );
 }
 
+int vat_load_limit( const Character &who, map &here, const tripoint_bub_ms &tile,
+                    const item_location &source )
+{
+    const auto *v = lookup( here, tile, false );
+    if( !v || !reachable( who, here, tile ) ) {
+        return 0;
+    }
+    const auto *stored = ingredient( who, here, tile, *v );
+    return !stored && !here.i_at( tile ).empty() ? 0 : load_limit( who, *v, source, stored );
+}
+
+int vat_minutes_remaining( const Character &who, map &here, const tripoint_bub_ms &tile )
+{
+    const auto *v = lookup( here, tile, true );
+    const auto *batch = v ? ingredient( who, here, tile, *v ) : nullptr;
+    if( !batch ) {
+        return -1;
+    }
+    const auto remaining = v->duration( *batch ) - batch->age();
+    return remaining <= 0_turns ? 0 : 1 + to_minutes<int>( remaining - 1_turns );
+}
+
 bool start_vat_load( Character &who, map &here, const tripoint_bub_ms &tile,
                      const item_location &source, int amount, bool seal )
 {

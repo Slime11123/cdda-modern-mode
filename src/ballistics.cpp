@@ -315,15 +315,15 @@ void projectile_attack( dealt_projectile_attack &attack, const projectile &proj_
     // A guest may be simulated on a different map from the host. Send absolute
     // paths independently of the host's camera and animation preferences.
     const bool share_visual = !realtime::online_guests().empty();
-    const bool top_down = do_animation && use_tiles && !menu_demo_spectator_visibility() &&
-                          ( !fp3d_compositor::view_3d() || fp3d_compositor::overhead() );
+    const bool tile_fx = do_animation && use_tiles;
+    const bool top_down = !fp3d_compositor::view_3d() || fp3d_compositor::overhead();
     const bool use_world_fx = do_animation && ( continuous_fx || ( origin && origin->is_avatar() ) ) &&
                               here == &reality_bubble() &&
                               fp3d_compositor::world_projectile_animations( continuous_fx );
     auto visual_kind = stream ? fp3d_projectile_fx::kind::stream :
                        proj_arg.speed < 200 ? fp3d_projectile_fx::kind::thrown :
                        fp3d_projectile_fx::kind::bullet;
-    if( ( top_down || use_world_fx || share_visual ) && !stream && proj_arg.speed >= 200 ) {
+    if( ( tile_fx || use_world_fx || share_visual ) && !stream && proj_arg.speed >= 200 ) {
         // Use the item that actually produced this native attack (also
         // covers crossbows that are not kept in the wielded slot).
         const auto *weapon = wp_attack.weapon;
@@ -334,7 +334,16 @@ void projectile_attack( dealt_projectile_attack &attack, const projectile &proj_
             }
         }
     }
-    const bool tracer = top_down && visual_kind == fp3d_projectile_fx::kind::bullet;
+    // Classify after ammo detection, before local settings gate playback.
+    // A host with animations disabled must still forward NPC shots to peers.
+    if( visual_kind == fp3d_projectile_fx::kind::bullet && origin && origin->is_npc() ) {
+        visual_kind = fp3d_projectile_fx::kind::npc_bullet;
+    }
+    if( creatures.continuous_projection() && origin && origin == fp3d_projectile_fx::scoped_shot::shooter &&
+        fp3d_projectile_fx::scoped_shot::effect ) {
+        visual_kind = *fp3d_projectile_fx::scoped_shot::effect;
+    }
+    const bool tracer = tile_fx && fp3d_projectile_fx::uses_tracer( visual_kind, top_down );
 #else
     constexpr bool tracer = false;
     constexpr bool use_world_fx = false;

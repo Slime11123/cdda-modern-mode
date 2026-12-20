@@ -178,6 +178,12 @@ bool teleport::teleport_to_point( Creature &critter, tripoint_bub_ms target, boo
     Character *const p = critter.as_character();
     const bool c_is_u = p != nullptr && p->is_avatar();
     map &here = get_map();
+    // The local avatar alone owns place_player and the main reality bubble.
+    // Long-distance guest transfers are managed by the room simulation.
+    const bool remote = c_is_u && p != &get_player_character();
+    if( remote && !here.inbounds( target ) ) {
+        return false;
+    }
     tripoint_abs_ms abs_ms( here.get_abs( target ) );
     if( abs_ms.z() > OVERMAP_HEIGHT || abs_ms.z() < -OVERMAP_DEPTH ) {
         debugmsg( "%s cannot teleport to point %s: too high or too deep.", critter.get_name(),
@@ -370,7 +376,7 @@ bool teleport::teleport_to_point( Creature &critter, tripoint_bub_ms target, boo
     if( p && add_teleglow ) {
         p->add_effect( effect_teleglow, 30_minutes );
     }
-    if( c_is_u ) {
+    if( c_is_u && !remote ) {
         g->place_player( p->pos_bub() );
         g->update_map( *p );
     }

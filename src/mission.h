@@ -352,6 +352,9 @@ class mission
         character_id get_npc_id() const;
         const talk_effect_fun_t::likely_rewards_t &get_likely_rewards() const;
         bool has_generic_rewards() const;
+        // Counted hunts use the saved mission step for guests and the native tracker for the host.
+        void record_guest_kill( const avatar &owner, const mtype_id &victim );
+        std::optional<std::pair<int, int>> kill_progress( const avatar &owner ) const;
         void register_kill_needed() {
             monster_kill_goal++;
         };

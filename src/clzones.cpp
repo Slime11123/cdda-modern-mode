@@ -4,6 +4,7 @@
 #include <climits>
 #include <functional>
 #include <iosfwd>
+#include <sstream>
 #include <iterator>
 #include <string>
 #include <tuple>
@@ -28,6 +29,8 @@
 #include "item_search.h"
 #include "itype.h"
 #include "json.h"
+#include "json_loader.h"
+#include "math_parser_diag_value.h"
 #include "localized_comparator.h"
 #include "make_static.h"
 #include "map.h"
@@ -98,6 +101,7 @@ zone_manager::zone_manager()
 
 void zone_manager::clear()
 {
+    num_personal_zones = 0;
     zones.clear();
     added_vzones.clear();
     changed_vzones.clear();
@@ -137,6 +141,85 @@ template<>
 bool string_id<zone_type>::is_valid() const
 {
     return zone_type_factory.is_valid( *this );
+}
+
+static const std::string guest_zones_key = "fp3d_personal_zones";
+
+static bool valid_personal_zone( const zone_data &zone )
+{
+    if( !zone.get_is_personal() || zone.get_is_vehicle() || zone.get_is_displayed() ||
+        zone.get_faction() != your_fac || !zone.get_type().is_valid() || zone.get_type()->hidden ||
+        !zone.get_type()->can_be_personal || zone.get_temporarily_disabled() ) {
+        return false;
+    }
+    zone_data relative = zone;
+    relative.update_cached_shift( tripoint_abs_ms::zero );
+    const auto a = relative.get_start_point();
+    const auto b = relative.get_end_point();
+    return !a.z() && !b.z() && a.x() <= b.x() && a.y() <= b.y() &&
+           a.x() >= -MAX_VIEW_DISTANCE && b.x() <= MAX_VIEW_DISTANCE &&
+           a.y() >= -MAX_VIEW_DISTANCE && b.y() <= MAX_VIEW_DISTANCE;
+}
+
+std::vector<zone_data> zone_manager::guest_personal_zones( const Character &who,
+        const tripoint_abs_ms &anchor )
+{
+    std::vector<zone_data> result;
+    const auto *data = who.maybe_get_value( guest_zones_key );
+    if( !data || !who.is_avatar() || &who == &get_avatar() ) {
+        return result;
+    }
+    try {
+        const auto list = json_loader::from_string( data->str() ).get_array();
+        for( const JsonValue value : list ) {
+            zone_data zone;
+            zone.deserialize( value.get_object() );
+            if( valid_personal_zone( zone ) ) {
+                zone.update_cached_shift( anchor );
+                result.push_back( std::move( zone ) );
+            }
+        }
+    } catch( const std::exception & ) {
+        return {};
+    }
+    return result;
+}
+
+bool zone_manager::store_personal_zones( Character &who, const std::vector<zone_data> &entries )
+{
+    if( !who.is_avatar() || &who == &get_avatar() ||
+        !std::all_of( entries.begin(), entries.end(), valid_personal_zone ) ) {
+        return false;
+    }
+    if( entries.empty() ) {
+        who.remove_value( guest_zones_key );
+    } else {
+        std::ostringstream buffer;
+        JsonOut out( buffer );
+        out.write( entries );
+        who.set_value( guest_zones_key, buffer.str() );
+    }
+    return true;
+}
+
+std::unique_ptr<zone_manager> zone_manager::guest_loot_view( const Character &who,
+        const tripoint_abs_ms &anchor ) const
+{
+    if( !who.is_avatar() || &who == &get_avatar() ||
+        ( !has_personal_zones() && !who.maybe_get_value( guest_zones_key ) ) ) {
+        return nullptr;
+    }
+    auto view = std::make_unique<zone_manager>();
+    view->zones = guest_personal_zones( who, anchor );
+    view->num_personal_zones = static_cast<int>( view->zones.size() );
+    for( const auto &entry : zones ) {
+        if( !entry.get_is_personal() ) {
+            view->zones.push_back( entry );
+        }
+    }
+    view->cache_data( false );
+    view->vzone_cache = vzone_cache;
+    return view;
 }
 
 const std::vector<zone_type> &zone_type::get_all()
@@ -297,6 +380,23 @@ unload_options::query_unload_result unload_options::query_unload()
     return changed;
 }
 
+bool plot_options::set_seed( const itype_id &selected )
+{
+    itype_id fruit;
+    if( !selected.is_empty() ) {
+        if( !selected.is_valid() || !selected->seed ) {
+            return false;
+        }
+        fruit = selected->seed->fruit_id;
+    }
+    if( seed == selected && mark == fruit ) {
+        return false;
+    }
+    seed = selected;
+    mark = fruit;
+    return true;
+}
+
 plot_options::query_seed_result plot_options::query_seed()
 {
     Character &player_character = get_player_character();
@@ -320,36 +420,12 @@ plot_options::query_seed_result plot_options::query_seed()
     int seed_index = iexamine::query_seed( seed_entries );
 
     if( seed_index > 0 && seed_index < static_cast<int>( seed_entries.size() ) ) {
-        const auto &seed_entry = seed_entries[seed_index];
-        const itype_id &new_seed = std::get<0>( seed_entry );
-        itype_id new_mark;
-
-        item it = item( new_seed );
-        if( it.is_seed() ) {
-            new_mark = it.type->seed->fruit_id;
-        } else {
-            new_mark = seed;
-        }
-
-        if( new_seed != seed || new_mark != mark ) {
-            seed = new_seed;
-            mark = new_mark;
-            return changed;
-        } else {
-            return successful;
-        }
-    } else if( seed_index == 0 ) {
-        // No seeds
-        if( !seed.is_empty() || !mark.is_empty() ) {
-            seed = itype_id();
-            mark = itype_id();
-            return changed;
-        } else {
-            return successful;
-        }
-    } else {
-        return canceled;
+        return set_seed( std::get<0>( seed_entries[seed_index] ) ) ? changed : successful;
     }
+    if( seed_index == 0 ) {
+        return set_seed( itype_id() ) ? changed : successful;
+    }
+    return canceled;
 }
 
 bool blueprint_options::query_at_creation()

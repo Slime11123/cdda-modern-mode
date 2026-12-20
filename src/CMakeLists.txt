@@ -22,7 +22,7 @@ if (ENABLE_FP3D)
     set_source_files_properties(flexbuffer_cache.cpp PROPERTIES COMPILE_DEFINITIONS ENABLE_FP3D)
     # Vehicle submenus, the action wheel and map driving restrictions use
     # the same camera and live menu services as handle_action.cpp.
-    set_source_files_properties(vehicle_use.cpp action.cpp overmap_ui.cpp
+    set_source_files_properties(vehicle_use.cpp realtime_vehicle.cpp action.cpp overmap_ui.cpp
         PROPERTIES COMPILE_DEFINITIONS ENABLE_FP3D)
     # Route remote action messages and spatial events through the hosting session.
     set_source_files_properties(realtime_player_simulation.cpp timed_event.cpp mission.cpp

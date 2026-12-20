@@ -1,3 +1,5 @@
+#include "fp3d_fling.h"
+#include "realtime_fling.h"
 #include "fp3d_ui_language.h"
 #include "fp3d_modern_ui.h"
 #include "fp3d_aiming.h"
@@ -17,6 +19,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iostream>
 #include <map>
 #include <vector>
 #include <optional>
@@ -101,6 +104,7 @@ bool modern_2d = false;
 int parked_2d_zoom = DEFAULT_TILESET_ZOOM;
 bool in_world = false;
 bool peer_session = false;
+std::vector<realtime::monster_tether_line> peer_monster_tethers;
 std::optional<Uint64> peer_secondary_start;
 bool peer_secondary_short = false;
 bool peer_modal = false;
@@ -513,6 +517,27 @@ void reset_pointer_room()
     }
 }
 
+static float player_lift()
+{
+    if( peer_session ) {
+        const float height = fp3d_fling::lift( peer_posture );
+        const auto *view = fp3d_multiplayer::peer_view::presented;
+        if( height && view && latest_scene ) {
+            const auto &p = latest_scene->origin;
+            const auto tile = view->terrain.cells.find( { p.x(), p.y() } );
+            return fp3d_fling::clearance( height, tile != view->terrain.cells.end() && tile->second.covered );
+        }
+        return height;
+    }
+    if( g && realtime_player_position ) {
+        const avatar &who = get_avatar();
+        if( const float height = realtime::fling_queue::height( who.realtime_entity_id() ) ) {
+            return fp3d_fling::clearance( height, !get_map().is_outside( who.pos_bub() ) );
+        }
+    }
+    return 0.f;
+}
+
 // One camera pose for the world FBO, reticle ray and target details.
 fp3d_camera::offset visual_camera( unsigned now )
 {
@@ -538,7 +563,7 @@ fp3d_camera::offset visual_camera( unsigned now )
             result.y = static_cast<float>( y - latest_scene->origin.y() - 0.5 );
         }
     }
-    result.height = latest_scene->submerged_eye_height.value_or( result.height + crouch_eye_offset );
+    result.height = latest_scene->submerged_eye_height.value_or( result.height + crouch_eye_offset + player_lift() );
     return result;
 }
 
@@ -817,7 +842,7 @@ fp3d_camera::pose target_camera_pose( unsigned now )
         const float aspect = texture_width / static_cast<float>( std::max( 1, texture_height ) );
         return fp3d_camera::orbit_pose( { yaw, 84.f, std::max( 4.5f, aspect * 2.8f ) },
                                         follow.x, follow.y,
-                                        latest_scene->rider ? latest_scene->rider->deck_elevation : 0.f );
+                                        latest_scene->rider ? latest_scene->rider->deck_elevation : player_lift() * .35f );
     }
     if( const auto qa = vehicle_qa_camera() ) {
         return *qa;
@@ -895,7 +920,7 @@ fp3d_camera::pose target_camera_pose( unsigned now )
     return fp3d_camera::orbit_pose( orbit_camera,
                                   follow.x + ( pan.x * std::cos( angle ) - pan.y * std::sin( angle ) ) * scale,
                                   follow.y + ( pan.x * std::sin( angle ) + pan.y * std::cos( angle ) ) * scale,
-                                  latest_scene->rider ? latest_scene->rider->deck_elevation : 0.f );
+                                  latest_scene->rider ? latest_scene->rider->deck_elevation : player_lift() * .35f );
 }
 
 static float death_ease( float v )
@@ -1704,29 +1729,33 @@ bool world_projectile_animations( bool continuous )
 void queue_world_projectile( std::vector<tripoint_abs_ms> path, fp3d_projectile_fx::kind type,
                              bool continuous )
 {
-    const bool tracer = type == fp3d_projectile_fx::kind::bullet && ( !view_3d() || overhead() );
+    const bool tracer = fp3d_projectile_fx::uses_tracer( type, !view_3d() || overhead() );
     if( path.size() < 2 || ( !tracer && !world_projectile_animations( continuous ) ) ) {
         return;
     }
-    const auto start = continuous ? std::optional<Uint64>( SDL_GetTicks() ) : std::nullopt;
+    // A busy simulation step must not use up the title tracer's lifetime
+    // before it can be captured. Begin that clock on its first draw.
+    const bool demo = is_native_menu_demo_worker();
+    const auto start = continuous && !demo ? std::optional<Uint64>( SDL_GetTicks() ) : std::nullopt;
     const auto enqueue = [&]( std::vector<tripoint_abs_ms> run ) {
         if( world_projectiles.size() == fp3d_projectile_fx::limit ) {
             world_projectiles.erase( world_projectiles.begin() );
         }
         world_projectiles.push_back( { std::move( run ), type, start } );
     };
-    if( !tracer || peer_session ) {
+    if( ( !tracer && !fp3d_projectile_fx::monster_trace( type ) ) || peer_session ) {
         // The server already split guest paths according to the guest's vision.
         enqueue( std::move( path ) );
         return;
     }
-    if( !g || test_mode || !in_world || get_avatar().is_blind() ) {
+    if( !g || test_mode || ( !demo && ( !in_world || get_avatar().is_blind() ) ) ) {
         return;
     }
     map &here = reality_bubble();
     const auto &viewer = get_avatar();
     fp3d_projectile_fx::visible_runs( path, [&]( const tripoint_abs_ms &p ) {
-        return p.z() == viewer.pos_abs().z() && here.inbounds( p ) && viewer.sees( here, here.get_bub( p ) );
+        return p.z() == viewer.pos_abs().z() && here.inbounds( p ) &&
+               ( demo || viewer.sees( here, here.get_bub( p ) ) );
     }, [&]( size_t first, size_t last ) {
         enqueue( { path.begin() + first, path.begin() + last + 1 } );
     } );
@@ -2994,10 +3023,11 @@ bool present_peer_scene( const fp3d_multiplayer::peer_view &view,
     static std::uint64_t actor_revision = 0;
     static bool cut = false;
     const auto &self = display.front();
+    peer_monster_tethers = view.monster_tethers( display, std::chrono::steady_clock::now() );
     using pose = fp3d_multiplayer::peer_pose;
     peer_posture = self.flags;
     std::array<float, 2> direction{};
-    if( !view.previous.empty() && view.previous.front().id == self.id &&
+    if( !( self.flags & fp3d_fling::mask ) && !view.previous.empty() && view.previous.front().id == self.id &&
         view.previous.front().z == self.z ) {
         const float dx = view.players.front().x - view.previous.front().x;
         const float dy = view.players.front().y - view.previous.front().y;
@@ -3516,7 +3546,11 @@ static unsigned framegen_interval()
 static void prepare_world_projectiles( fp3d_gpu_world_qa::prepared_world &world,
                                        const tripoint_abs_ms &origin )
 {
-    if( world_projectiles.empty() ) {
+    const auto links = peer_session ? peer_monster_tethers :
+                       g && in_world && get_creature_tracker().continuous_projection() ?
+                       realtime::seen_monster_tethers( get_avatar(), reality_bubble() ) :
+                       std::vector<realtime::monster_tether_line>{};
+    if( world_projectiles.empty() && links.empty() ) {
         return;
     }
     const auto now = SDL_GetTicks();
@@ -3541,11 +3575,11 @@ static void prepare_world_projectiles( fp3d_gpu_world_qa::prepared_world &world,
         const auto span = std::hypot( static_cast<float>( d.x() ), static_cast<float>( d.y() ) );
         // Start just to the right of the player's eye line so point-blank
         // shots are visible instead of collapsing into the crosshair.
-        if( span > 0.f && !world.overhead ) {
-            points.front()[0] -= ( d.y() * .16f - d.x() * .21f ) / span;
-            points.front()[2] += ( d.x() * .16f + d.y() * .21f ) / span;
-        }
-        if( !world.overhead ) {
+        if( !world.overhead && it->type != fp3d_projectile_fx::kind::npc_bullet ) {
+            if( span > 0.f ) {
+                points.front()[0] -= ( d.y() * .16f - d.x() * .21f ) / span;
+                points.front()[2] += ( d.x() * .16f + d.y() * .21f ) / span;
+            }
             points.front()[1] += .17f;
         }
         if( const auto visual = fp3d_projectile_fx::sample( points, world.camera, it->type, elapsed,
@@ -3553,6 +3587,34 @@ static void prepare_world_projectiles( fp3d_gpu_world_qa::prepared_world &world,
             world.projectiles.segments[world.projectile_count++] = *visual;
         }
         ++it;
+    }
+    for( const auto &link : links ) {
+        if( world.projectile_count >= fp3d_projectile_fx::limit ) {
+            break;
+        }
+        const auto x = [&]( double value ) { return static_cast<float>( value - origin.x() - .5 ); };
+        const auto y = [&]( double value ) { return static_cast<float>( value - origin.y() - .5 ); };
+        const float height = ( link.z - origin.z() ) * fp3d_camera::floor_height + 1.10f;
+        auto tail = world.camera.transform( x( link.from_x ), height, y( link.from_y ) );
+        auto head = world.camera.transform( x( link.to_x ), height - .20f, y( link.to_y ) );
+        constexpr float minimum_w = .08f;
+        if( head[3] < minimum_w && tail[3] < minimum_w ) {
+            continue;
+        }
+        if( head[3] < minimum_w || tail[3] < minimum_w ) {
+            auto &near = head[3] < minimum_w ? head : tail;
+            const auto &far = head[3] < minimum_w ? tail : head;
+            const float t = ( minimum_w - near[3] ) / ( far[3] - near[3] );
+            for( unsigned i = 0; i < near.size(); ++i ) {
+                near[i] += ( far[i] - near[i] ) * t;
+            }
+        }
+        const auto color = link.tongue ? fp3d_projectile_fx::point4{ .9f, .34f, .57f, 1.f } :
+                           fp3d_projectile_fx::point4{ .60f, .26f, .37f, 1.f };
+        // The projection is clipped at the camera and depth-tested by the
+        // existing world-line pass; unlike gun tracers it spans both anchors.
+        world.projectiles.segments[world.projectile_count++] =
+            fp3d_projectile_fx::segment{ head, tail, color, { 4.2f, 4.f, .94f, 0.f } };
     }
 }
 
@@ -3636,7 +3698,11 @@ static void prepare_gpu_world( const fp3d_snapshot::scene_snapshot &scene,
     const auto *iris = gpu_live_world ? &fp3d_shaderpacks::poll_iris_compilation() : nullptr;
     const bool iris_ready = iris && !iris->running && iris->diagnostics.empty() && !iris->stages.empty();
     const bool clear_glass = iris && fp3d_shaderpacks::selected() != "off";
-    player_motion.crouching = peer_session ? scene.player_crouching : g && get_avatar().is_crouching();
+    static const efftype_id downed( "downed" );
+    player_motion.crouching = peer_session ? scene.player_crouching :
+                              g && ( get_avatar().is_crouching() ||
+                                     ( get_creature_tracker().continuous_projection() &&
+                                       get_avatar().has_effect( downed ) ) );
     const bool third_body = frame_tick && !overhead && ( death_camera || third_person_view ||
                             ( transition_third && camera_transition.active( *frame_tick ) ) );
     const auto body_eye = third_body ? visual_camera( *frame_tick ) : fp3d_camera::offset{};
@@ -4254,7 +4320,8 @@ void publish_camera( avatar &you, const map &here, bool cut_overhead )
         !queued_walk_center && !pointer_room && !latest_scene->pointer_room &&
         latest_scene->camera_geometry && latest_scene->camera_cutaway == cut_overhead &&
         latest_scene->origin == you.pos_abs() && !you.is_blind() &&
-        latest_scene->player_crouching == you.is_crouching() &&
+        latest_scene->player_crouching == ( you.is_crouching() ||
+                ( get_creature_tracker().continuous_projection() && you.has_effect( efftype_id( "downed" ) ) ) ) &&
         latest_scene->player_underwater == you.is_underwater() ) {
         return;
     }
@@ -4593,8 +4660,11 @@ void notify_player_death()
 void cancel_player_death()
 {
     death_camera.reset();
-    player_motion.death.reset();
-    player_motion.step.reset();
+    player_motion.finish_death( [] {
+        if( gpu_live_world ) {
+            gpu_live_world->reset_player_playback();
+        }
+    } );
     if( g ) {
         g->invalidate_main_ui_adaptor();
     }
@@ -6369,13 +6439,18 @@ unsigned presentation_interval( unsigned fallback )
     return interval && gpu_live_world->framegen_available() ? interval : fallback;
 }
 
-static void draw_tile_tracers()
+void clear_tile_tracers()
 {
-    if( world_projectiles.empty() || view_3d() || peer_session ) {
+    world_projectiles.clear();
+}
+
+void draw_tile_tracers()
+{
+    if( view_3d() || peer_session ) {
         return;
     }
     SDL_Renderer *target = get_sdl_renderer().get();
-    if( !in_world || !tilecontext || !g || !target || !use_tiles ) {
+    if( ( !in_world && !is_native_menu_demo_worker() ) || !tilecontext || !g || !target || !use_tiles ) {
         world_projectiles.clear();
         return;
     }
@@ -6387,14 +6462,20 @@ static void draw_tile_tracers()
         return tilecontext->player_to_screen( here.get_bub( p ).xy() ) +
                point( w / 2, tilecontext->is_isometric() ? h - w / 4 : h / 2 );
     };
+    const auto links = in_world && get_creature_tracker().continuous_projection() ?
+                       realtime::seen_monster_tethers( get_avatar(), here ) :
+                       std::vector<realtime::monster_tether_line>{};
+    if( world_projectiles.empty() && links.empty() ) {
+        return;
+    }
     std::vector<SDL_Vertex> vertices;
     std::vector<int> indices;
-    vertices.reserve( world_projectiles.size() * 20 );
+    vertices.reserve( world_projectiles.size() * 20 + links.size() * 4 );
     indices.reserve( world_projectiles.size() * 30 );
-    const auto strip = [&]( const auto &a, const auto &b, const auto &c, const auto &d,
-                            int green, int blue, int alpha ) {
-        const SDL_FColor tail{ 1.f, green / 255.f, blue / 255.f, 0.f };
-        const SDL_FColor head{ 1.f, green / 255.f, blue / 255.f, alpha / 255.f };
+    const auto tracer_strip = [&]( const auto &a, const auto &b, const auto &c, const auto &d,
+                                   int green, int blue, int alpha, float red ) {
+        const SDL_FColor tail{ red, green / 255.f, blue / 255.f, 0.f };
+        const SDL_FColor head{ red, green / 255.f, blue / 255.f, alpha / 255.f };
         const int i = vertices.size();
         vertices.push_back( { { a[0], a[1] }, tail, {} } );
         vertices.push_back( { { b[0], b[1] }, head, {} } );
@@ -6407,16 +6488,58 @@ static void draw_tile_tracers()
             it->animation_start = now;
         }
         const auto elapsed = now - *it->animation_start;
-        if( elapsed >= fp3d_projectile_fx::tracer_ms || it->type != fp3d_projectile_fx::kind::bullet ||
+        if( elapsed >= fp3d_projectile_fx::tracer_ms || !fp3d_projectile_fx::uses_tracer( it->type, true ) ||
             it->path.front().z() != g->ter_view_p.z() ) {
             it = world_projectiles.erase( it );
             continue;
         }
         const point from = center( it->path.front() );
         const point to = center( it->path.back() );
+        if( elapsed == 0 && it->type == fp3d_projectile_fx::kind::npc_bullet &&
+            is_native_menu_demo_worker() && env_enabled( "CDDA_FP3D_QA_MENU_TRACERS" ) ) {
+            std::cerr << "[menu] NPC tracer " << from.x << " " << from.y << " "
+                      << to.x << " " << to.y << std::endl;
+        }
+        const float red = fp3d_projectile_fx::trace_color( it->type )[0];
+        const auto strip = [&]( const auto &a, const auto &b, const auto &c, const auto &d,
+                                int green, int blue, int alpha ) {
+            tracer_strip( a, b, c, d, green, blue, alpha, red );
+        };
         fp3d_projectile_fx::tracer_strips( from.x, from.y, to.x, to.y, w,
-                                         fp3d_projectile_fx::tracer_at( elapsed ), strip );
+                                         fp3d_projectile_fx::tracer_at( elapsed, it->type ), strip, it->type );
         ++it;
+    }
+    for( const auto &link : links ) {
+        if( link.z != g->ter_view_p.z() ) {
+            continue;
+        }
+        const auto project = [&]( double x, double y ) {
+            const auto ix = static_cast<int>( std::floor( x ) );
+            const auto iy = static_cast<int>( std::floor( y ) );
+            const tripoint_abs_ms tile( ix, iy, link.z );
+            const point c = center( tile );
+            const point u = center( tile + point::east ) - c;
+            const point v = center( tile + point::south ) - c;
+            return SDL_FPoint{ static_cast<float>( c.x + ( x - ix - .5 ) * u.x + ( y - iy - .5 ) * v.x ),
+                               static_cast<float>( c.y + ( x - ix - .5 ) * u.y + ( y - iy - .5 ) * v.y ) };
+        };
+        const auto a = project( link.from_x, link.from_y );
+        const auto b = project( link.to_x, link.to_y );
+        const float span = std::hypot( b.x - a.x, b.y - a.y );
+        if( span < .1f ) {
+            continue;
+        }
+        const float half_width = std::clamp( w * .038f, 1.0f, 3.5f ) / span;
+        const float ox = ( a.y - b.y ) * half_width;
+        const float oy = ( b.x - a.x ) * half_width;
+        const SDL_FColor color = link.tongue ? SDL_FColor{ .91f, .45f, .63f, .90f } :
+                                 SDL_FColor{ .64f, .35f, .46f, .88f };
+        const int i = vertices.size();
+        vertices.push_back( { { a.x + ox, a.y + oy }, color, {} } );
+        vertices.push_back( { { a.x - ox, a.y - oy }, color, {} } );
+        vertices.push_back( { { b.x - ox, b.y - oy }, color, {} } );
+        vertices.push_back( { { b.x + ox, b.y + oy }, color, {} } );
+        indices.insert( indices.end(), { i, i + 1, i + 2, i, i + 2, i + 3 } );
     }
     if( indices.empty() ) {
         return;

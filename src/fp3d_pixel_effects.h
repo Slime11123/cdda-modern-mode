@@ -85,13 +85,13 @@ inline void contact_shadow( SDL_Renderer *renderer, point pos, int w, int h )
 class frame
 {
     public:
-        frame( int w, int h, bool iso, int z, storm_clock &clock ) :
+        frame( int w, int h, bool iso, int z, storm_clock &clock, bool title_demo ) :
             width( w ), height( h ), isometric( iso ), now( SDL_GetTicks() ) {
-            lighting = get_option<bool>( "FP3D_2D_LIGHTING" );
-            const bool tint = z >= 0 && get_option<bool>( "FP3D_2D_TIME_TINT" );
-            const bool animate = z >= 0 && get_option<bool>( "ANIMATIONS" );
-            const bool weather_fx = animate && get_option<bool>( "FP3D_2D_WEATHER" );
-            const bool lightning = animate && get_option<bool>( "FP3D_2D_LIGHTNING" );
+            lighting = title_demo || get_option<bool>( "FP3D_2D_LIGHTING" );
+            const bool tint = z >= 0 && ( title_demo || get_option<bool>( "FP3D_2D_TIME_TINT" ) );
+            const bool animate = z >= 0 && ( title_demo || get_option<bool>( "ANIMATIONS" ) );
+            const bool weather_fx = animate && ( title_demo || get_option<bool>( "FP3D_2D_WEATHER" ) );
+            const bool lightning = animate && ( title_demo || get_option<bool>( "FP3D_2D_LIGHTNING" ) );
             const auto &weather = get_weather();
             bool storm = false;
             if( ( weather_fx || lightning || lighting ) && z >= 0 && weather.weather_id.is_valid() ) {

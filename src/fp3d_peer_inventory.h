@@ -2,6 +2,7 @@
 
 #include <chrono>
 #include <array>
+#include "color.h"
 #include <map>
 #include <set>
 #include "fp3d_map.h"
@@ -14,6 +15,9 @@
 #include "fp3d_placement.h"
 #include "fp3d_reload_wheel.h"
 #include "realtime_item_work.h"
+#include "realtime_gunmod.h"
+#include "fp3d_gun_stats.h"
+#include "realtime_craft_output.h"
 #include "fp3d_hud.h"
 #include "fp3d_journal.h"
 
@@ -23,6 +27,7 @@ namespace cataimgui { class window; }
 namespace fp3d_multiplayer
 {
 struct peer_conversation;
+int follower_contact( const avatar &viewer, const npc &person, const map &here, std::string *description = nullptr );
 std::string trade_request( std::uint64_t revision, std::uint64_t step, int command, int token,
                            int count );
 std::string dialogue_request( std::uint64_t revision, std::uint64_t step, const std::string &action,
@@ -38,7 +43,93 @@ struct craft_selection_offer;
 struct station_offer;
 struct implant_target_offer;
 int guest_autopickup( avatar &viewer, map &here );
+using tree_preferences = std::vector<std::pair<std::string, bool>>;
+
+struct zone_editor {
+    static constexpr int radius = 6;
+    static constexpr int width = radius * 2 + 1;
+    int index = -1;
+    std::string name;
+    std::string type;
+    std::string mask;
+    std::array<int, 4> bounds{};
+    std::map<std::string, std::string> seeds;
+    std::string search;
+    bool vehicle_bound = false;
+    bool personal = false;
+    // Only the authority retains chassis and part identities for cargo cells.
+    using cargo_id = std::pair<std::uint64_t, std::uint64_t>;
+    std::map<int, cargo_id> cargo;
+    struct settings {
+        std::string selection;
+        bool ignore = false;
+        bool mods = false;
+        bool molle = false;
+        bool sparse = false;
+        bool always = false;
+        int threshold = 20;
+        void write( JsonOut &out ) const;
+        bool read( const JsonObject &obj );
+    } options;
+};
+
+// Only IDs of personally learned lore and sightings cross the wire. The local
+// data files provide translated texts and creature descriptions on demand.
+struct faction_records {
+    // Location, name and status. Names need not be unique.
+    std::vector<std::array<std::string, 3>> camps;
+    std::vector<std::string> lore;
+    std::vector<std::string> sightings;
+    std::vector<std::pair<int, std::array<std::string, 2>>> followers;
+    std::set<int> contacts;
+
+    bool read( const JsonObject &obj );
+    bool operator==( const faction_records &rhs ) const {
+        return camps == rhs.camps && lore == rhs.lore && sightings == rhs.sightings &&
+               followers == rhs.followers && contacts == rhs.contacts;
+    }
+};
+
+struct inspection_pages;
 struct inventory_session {
+    std::shared_ptr<inspection_pages> inspection;
+    item_location offered_relic;
+    bool shared_map = false;
+    std::optional<tripoint_abs_omt> last_sight;
+    int last_range = -1;
+    void join_survey( const std::set<tripoint_abs_omt> &surveyed );
+    void share_sight( avatar &viewer );
+    std::map<tripoint_abs_omt, map_extra_id> discoveries;
+    void discover_extra( avatar &viewer, const tripoint_abs_omt &p );
+    std::optional<zone_editor> editing_zone;
+    int panel_actor = -1;
+    struct zone_offer {
+        faction_id faction;
+        zone_type_id type;
+        std::string name;
+        tripoint_abs_ms start;
+        tripoint_abs_ms end;
+        bool enabled;
+        std::string options;
+        std::optional<zone_editor::cargo_id> cargo;
+        bool personal;
+
+        bool operator==( const zone_offer &rhs ) const {
+            return faction == rhs.faction && type == rhs.type && name == rhs.name &&
+                   start == rhs.start && end == rhs.end && enabled == rhs.enabled &&
+                   options == rhs.options && cargo == rhs.cargo && personal == rhs.personal;
+        }
+    };
+    std::map<int, zone_offer> shared_zones;
+    std::vector<std::pair<tripoint_abs_omt, faction_id>> camp_sites;
+    std::vector<std::string> zone_names;
+    std::vector<std::string> faction_names;
+    faction_records records;
+    std::uint64_t zone_revision = 0;
+    std::chrono::steady_clock::time_point next_zones{};
+    void capture_zones( avatar &viewer );
+    void write_zones( JsonOut &out ) const;
+    std::chrono::steady_clock::time_point next_diary{};
     std::map<fp3d_inventory::pickup_source_key, fp3d_inventory::pickup_site> placement_sites;
     fp3d_reload_wheel::offer reload_offer;
     std::string reload_request;
@@ -75,6 +166,15 @@ struct inventory_session {
     std::string talk( avatar &you, map &here, const std::string &payload,
                       std::chrono::milliseconds action_time );
     std::uint64_t revision = 0;
+    // Bind the choices to the original stacks until the next accepted revision.
+    struct container_offer {
+        realtime::seal_choices seals;
+        std::optional<realtime::container_unload> unload;
+    };
+    using container_offers = std::map<int, container_offer>;
+    container_offers containers;
+    std::vector<size_t> item_offsets;
+    size_t next_offset = 0;
     std::vector<item_location> items;
     std::map<unsigned, std::vector<item_location>> bionic_weapons;
     std::shared_ptr<implant_target_offer> bionic_targets;
@@ -132,6 +232,20 @@ struct inventory_session {
     };
     using document_offers = std::map<int, std::vector<document_offer>>;
     document_offers documents;
+    // Large candidate sets are previews. Expand one source before scanning the others.
+    item_location action_source;
+    std::set<int> deferred_actions;
+    bool reopen_actions = false;
+    int study_page = 0;
+    bool more_study = false;
+    int pour_page = 0;
+    bool more_pours = false;
+    int last_heater_page = 0;
+    std::chrono::steady_clock::time_point next_heaters{};
+    item_location document_reader;
+    int document_page = 0;
+    std::set<int> more_documents;
+    bool open_documents = false;
     using outfit_offers = std::map<int, std::vector<item_location>>;
     outfit_offers outfits;
     struct keg_offer {
@@ -154,6 +268,7 @@ struct inventory_session {
     tank_offers tanks;
     using toolmod_offers = std::map<std::pair<int, int>, bool>;
     toolmod_offers toolmods;
+    using gunmod_offers = std::map<std::pair<int, int>, realtime::gunmod_offer>;
     struct study_offer {
         item_location source;
         std::string spell;
@@ -175,6 +290,9 @@ struct inventory_session {
         }
     };
     robot_offers robots;
+    int robot_page = 0;
+    bool more_robots = false;
+    item_location open_controller;
     realtime::phone_batch recovery;
     std::vector<item_location> worn_layers;
     std::chrono::steady_clock::time_point next_health{};
@@ -186,15 +304,21 @@ struct inventory_session {
     std::chrono::steady_clock::time_point next_people{};
     std::uint64_t order_revision = 0;
     std::string last_people;
+    std::chrono::steady_clock::time_point next_journal{};
+    std::uint64_t journal_revision = 0;
+    std::string last_journal;
     std::optional<tripoint_abs_ms> focus;
+    std::string workbench;
+    size_t pickup_page = 0;
     std::optional<tripoint_abs_ms> menu_origin;
     std::map<tripoint_abs_omt, fp3d_map::marker_tint> markers;
-    void restore_markers( const avatar &viewer, const std::set<tripoint_abs_omt> &surveyed );
+    void restore_markers( avatar &viewer, const std::set<tripoint_abs_omt> &surveyed );
     void append_markers( const avatar &viewer, fp3d_hud::data &hud ) const;
     std::chrono::steady_clock::time_point next_request{};
     std::string handle( avatar &viewer, map &here, const std::string &payload,
                         const std::set<tripoint_abs_omt> &surveyed = {},
                         std::chrono::milliseconds action_time = {} );
+    gunmod_offers gunmods;
 };
 
 struct character_profile {
@@ -231,12 +355,23 @@ struct character_profile {
     std::map<trait_id, std::pair<std::string, std::string>> mutations;
     std::map<trait_id, bool> active;
     std::map<std::string, std::string> widgets;
+    std::string sidebar_name;
+    std::vector<std::string> sidebar_rows;
+    bool sidebar_map = false;
+    void capture_sidebar( avatar &viewer );
     void capture( avatar &you, bool health_only = false );
     void write( JsonOut &out ) const;
     bool read( const JsonObject &obj );
 };
 
+enum class panel_action {
+    controls, wait, sleep, self_spell, aim_spell, recast, quick, feet, run, grab, reload, pickup
+};
+
 struct inventory_snapshot {
+    action_id local_menu = ACTION_NULL;
+    std::optional<panel_action> activity_choice;
+    std::string activity_error;
     std::vector<fp3d_inventory::placement_tile> placements;
     // The guest map has its own interpolated viewport.
     float map_tile_size = 0;
@@ -260,7 +395,18 @@ struct inventory_snapshot {
     int build_project = -1;
     std::uint64_t build_offer = 0;
     std::vector<fp3d_construction::peer_site> build_sites;
+    std::vector<std::pair<std::string, int>> morale_rows;
+    int morale_level = 0;
+    // Derived locally from already authorized tiles, never from the host's minimap.
+    std::array<unsigned char, 65 * 39> minimap{};
+    std::array<nc_color, 65 * 39> minimap_colors{};
+    bool minimap_nv = false;
+    std::map<std::string, int> kills;
+    std::vector<std::string> zone_names;
+    std::vector<std::string> faction_names;
+    faction_records records;
     std::string build_details;
+    std::vector<fp3d_crafting::detail_row> build_requirements;
     void build_request( int project, int site = -1, const fp3d_construction::peer_decision &choice = {} );
     bool read_build( const std::string &payload );
     bool catalogue_loaded = false;
@@ -271,7 +417,8 @@ struct inventory_snapshot {
     std::vector<fp3d_crafting::detail_row> requirements;
     std::chrono::steady_clock::time_point next_preview{};
     std::chrono::steady_clock::time_point send_after{};
-    void recipe_request( const recipe_id &id, int count, bool start = false, bool repeat = false );
+    void recipe_request( const recipe_id &id, int count, bool start = false, bool repeat = false,
+                         std::optional<bool> favorite = std::nullopt );
     bool read_recipe( const std::string &payload );
     std::uint64_t craft_prompt_id = 0;
     std::string craft_prompt_title;
@@ -296,6 +443,7 @@ struct inventory_snapshot {
         bool needs_free_hand = false;
         std::vector<std::string> candidates{};
         bool targeted = false;
+        int spell_cost_kj = 0;
         static implant capture( avatar &viewer, int index );
     };
     std::vector<implant> implants;
@@ -314,7 +462,60 @@ struct inventory_snapshot {
     std::chrono::steady_clock::time_point next_people{};
     std::uint64_t order_revision = 0;
     bool read_people( const std::string &payload );
+    std::chrono::steady_clock::time_point next_journal{};
+    std::uint64_t journal_revision = 0;
+    bool shows_journal() const {
+        return page == 5 || page == 12;
+    }
+    bool shows_items() const {
+        return page == 0 || page == 1 || ( page == 2 && bench ) ||
+               ( page == 7 && ( more_section == 2 || more_section == 6 ) );
+    }
+    bool read_journal( const std::string &payload );
     int page = 0;
+    int more_section = 0;
+    bool shows_health() const {
+        return page == 1 || ( page >= 7 && page <= 11 );
+    }
+    tree_preferences tree;
+    std::string tree_pending;
+    bool expanded( std::uint64_t id, int pocket, bool fallback ) const;
+    void expand( std::uint64_t id, int pocket, bool open );
+    std::set<int> editable_zones;
+    std::uint64_t zone_revision = 0;
+    std::chrono::steady_clock::time_point next_zones{};
+    bool shows_zones() const {
+        return page == 7 && more_section == 1 && !editing_zone;
+    }
+    bool read_zones( const std::string &payload );
+    void toggle_zone( int index );
+    std::optional<zone_editor> editing_zone;
+    void edit_zone( int index, bool personal = false );
+    void rename_camp( int index, const std::string &name );
+    std::map<std::string, std::string> camp_drafts;
+    void save_zone( bool remove = false );
+    bool auto_notes = false;
+    bool stair_notes = false;
+    std::map<std::string, std::string> note_symbols;
+    std::map<std::string, std::string> symbol_edits;
+    std::map<std::string, int> note_rules;
+    void set_note_rule( const std::string &id, int color,
+                        const std::optional<std::string> &symbol = std::nullopt );
+
+    struct diary_view {
+        int index = -1;
+        int count = 0;
+        std::uint64_t version = 0;
+        std::string heading;
+        std::string text;
+        std::vector<std::string> changes;
+    };
+    std::optional<diary_view> diary_entry;
+    std::uint64_t diary_received = 0;
+    std::uint64_t diary_request = 0;
+    std::string diary_error;
+    void request_diary( const std::string &op, int index, const std::string &text = {} );
+    bool read_diary( const std::string &payload );
     tripoint_abs_omt player;
     std::optional<tripoint_abs_omt> objective;
     std::map<tripoint_abs_omt, fp3d_map::cell> atlas;
@@ -332,6 +533,10 @@ struct inventory_snapshot {
     int atlas_radius = 0;
     int atlas_offset = 0;
     bool atlas_dirty = false;
+    bool refreshing_atlas = false;
+    std::uint64_t atlas_version = 0;
+    std::uint64_t latest_survey = 0;
+    std::map<tripoint_abs_omt, int> atlas_vision;
     std::chrono::steady_clock::time_point next_atlas{};
     std::string atlas_request();
     bool read_atlas( const std::string &payload );
@@ -349,6 +554,7 @@ struct inventory_snapshot {
     int near_category = 0;
     bool inherit_pickup_view( const inventory_snapshot &previous );
     // Local one-shot popup, bound to the item identity, not the current row number.
+    std::uint64_t reopen_actions = 0;
     std::uint64_t corpse_menu_item = 0;
     std::string keg_contents;
     bool keg_drinkable = false;
@@ -363,6 +569,12 @@ struct inventory_snapshot {
     fp3d_hud::data sidebar;
     std::vector<std::pair<std::string, std::string>> history;
     void update_sidebar( const fp3d_hud::data &hud );
+    struct unload_stack {
+        int pocket;
+        int count;
+        bool split;
+        std::string name;
+    };
     struct detail {
         std::string sprite;
         std::string variant;
@@ -374,6 +586,17 @@ struct inventory_snapshot {
         std::map<std::string, int> coverage;
         std::vector<size_t> pockets;
         std::uint64_t id = 0;
+        int seal_pockets = 0;
+        bool needs_upright = false;
+        std::vector<int> seals{};
+        std::vector<unload_stack> solids{};
+        std::string condition{};
+        std::string label{};
+        std::vector<realtime::craft_tank_choice> craft_tanks{};
+        std::vector<int> document_groups{};
+        int document_page = 0;
+        bool more_documents = false;
+        int permissions = 7;
         int durability_damage = 0;
         int charges = 0;
         int ammo = 0;
@@ -400,8 +623,18 @@ struct inventory_snapshot {
         std::vector<std::string> implant_losses{};
         int actions = 0;
         std::vector<std::pair<int, bool>> compatible_tools{};
+        std::vector<std::pair<int, realtime::gunmod_offer>> compatible_guns{};
+        fp3d_gun_stats gun_stats{};
+        // One entry per physical mount. An empty item id denotes a free slot.
+        std::vector<std::pair<std::string, std::string>> gun_slots{};
         bool switch_light = false;
         int disassembly_step = 1;
+        std::vector<int> reload_targets{};
+        bool deferred_actions = false;
+        int study_page = 0;
+        bool more_study = false;
+        int pour_page = 0;
+        bool more_pours = false;
         std::vector<int> cell_targets{};
         struct study_option {
             std::string title;
@@ -430,8 +663,22 @@ struct inventory_snapshot {
         int wash_tool = -1;
         int wash_options = 0;
         bool beard = false;
-        std::vector<std::string> styles{};
-        std::vector<std::string> fixes{};
+        // Repeated kits share display strings. The authority still binds each
+        // command to the specific item's live location and option keys.
+        struct menu_labels {
+            std::shared_ptr<const std::vector<std::string>> labels;
+            size_t size() const {
+                return labels ? labels->size() : 0;
+            }
+            bool empty() const {
+                return size() == 0;
+            }
+            const std::string &operator[]( size_t index ) const {
+                return labels->at( index );
+            }
+        };
+        menu_labels styles{};
+        menu_labels fixes{};
         std::vector<std::string> documents{};
         std::vector<std::string> erase_files{};
         std::vector<std::string> ebooks{};
@@ -439,7 +686,7 @@ struct inventory_snapshot {
         int ebook_slot( size_t i ) const {
             return static_cast<int>( documents.size() + erase_files.size() + i );
         }
-        std::vector<std::string> tent_directions{};
+        menu_labels tent_directions{};
         struct pour_limit {
             int available;
             int amount;
@@ -464,22 +711,57 @@ struct inventory_snapshot {
         int cost_per_use;
         int remaining;
     };
+    static constexpr size_t heater_page_size = 128;
     std::vector<heating_option> heaters;
+    int heater_page = 0;
+    bool more_heaters = false;
+    std::uint64_t heater_request = 0;
+    int requested_heater_page = -1;
+    void turn_heaters( int direction );
+    bool read_heaters( const std::string &payload );
     int heat_cost( size_t source, const std::vector<size_t> &selection, int quantity = 0 ) const;
+    struct bench_info {
+        std::string name;
+        bool portable = false;
+        recipe_id last;
+        int batch = 0;
+        std::vector<size_t> projects;
+    };
+    std::optional<bench_info> bench;
+    void bench_request( bool pack );
     std::vector<detail> details;
     int pickup_flags = 0;
+    static constexpr int pickup_page_size = 32;
     std::vector<std::string> pickup_patterns;
+    int pickup_page = 0;
+    bool more_pickup_rules = false;
+    int pickup_weight = 0;
+    int pickup_volume = 0;
+    void pickup_setting( int slot, int move = 0 );
     std::string pickup_draft;
     std::vector<std::string> robots;
     std::array<int, 2> robot_groups{};
+    int robot_page = 0;
+    bool more_robots = false;
+    std::optional<size_t> open_controller;
     fp3d_inventory::model view;
     double weight = 0;
     double capacity = 0;
+    int item_page = 0;
+    bool more_items = false;
+    void turn_page( bool forward );
+    void collect_batch( size_t index, const std::vector<realtime::craft_tank_choice> &choices );
     std::string stamina;
     std::string feedback;
     int requested_program = 0;
     bool activity_started = false;
     std::string description;
+    int description_page = 0;
+    int description_pages = 1;
+    void turn_description( bool forward );
+    std::optional<size_t> open_documents;
+    std::optional<size_t> use_index;
+    std::vector<fp3d_inventory::use_option> use_choices;
     std::uint64_t revision = 0;
     std::string pending;
     std::uint64_t item_revision = 0;

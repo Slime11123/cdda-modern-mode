@@ -72,6 +72,7 @@
 #if defined(TILES) && defined(ENABLE_FP3D)
 #include "cata_imgui.h"
 #include "fp3d_simple_ui.h"
+#include "fp3d_vehicle_workbench.h"
 #include "input_popup.h"
 #endif
 #include "ui_manager.h"
@@ -455,6 +456,7 @@ shared_ptr_fast<ui_adaptor> veh_interact::create_or_get_ui_adaptor( map &here )
 #if defined(TILES) && defined(ENABLE_FP3D)
         std::shared_ptr<cataimgui::window> panel;
         if( fp3d_simple_ui::active() ) {
+            workbench = std::make_shared<vehicle_workbench>();
             panel = fp3d_simple_ui::create_panel( "车辆工作台",
             [this, &here]( cataimgui::window & window ) {
                 draw_simple_vehicle( here, window );
@@ -559,6 +561,9 @@ std::string veh_interact::read_vehicle_action()
         if( simple_requested_move ) {
             return "FP3D_MOUNT_SELECTION";
         }
+        if( workbench && !workbench->action.empty() ) {
+            return std::exchange( workbench->action, {} );
+        }
         if( window->has_button_action() ) {
             return window->get_button_action();
         }
@@ -593,14 +598,27 @@ void veh_interact::draw_simple_vehicle( map &here, cataimgui::window &panel )
     if( title ) {
         cataimgui::draw_colored_text( *title, c_white, ImGui::GetContentRegionAvail().x );
     }
-    ImGui::Text( "安装位置 (%d, %d)", -dd.x(), -dd.y() );
+    if( !choosing_part ) {
+        ImGui::SameLine();
+        cataimgui::draw_colored_text( total_durability_text, total_durability_color,
+                                      ImGui::GetContentRegionAvail().x );
+        ImGui::Text( "重量 %.0f %s    位置 (%d, %d)", convert_weight( veh->total_mass( here ) ),
+                     weight_units(), -dd.x(), -dd.y() );
+        ImGui::SameLine();
+        ImGui::TextDisabled( "左键定位  /  右键作业" );
+        if( msg ) {
+            cataimgui::draw_colored_text( *msg, c_white, ImGui::GetContentRegionAvail().x );
+        }
+    } else {
+        ImGui::Text( "安装位置 (%d, %d)", -dd.x(), -dd.y() );
+    }
     ImGui::Separator();
 
     const float footer = ImGui::GetFrameHeightWithSpacing() * 2.f;
     const float height = std::max( 80.f, ImGui::GetContentRegionAvail().y - footer );
     const float left_width = ImGui::GetContentRegionAvail().x * .43f;
-    ImGui::BeginChild( "车辆选取", ImVec2( left_width, height ), true );
     if( choosing_part ) {
+        ImGui::BeginChild( "车辆选取", ImVec2( left_width, height ), true );
         if( install_info ) {
             ImGui::TextWrapped( "%s", install_info->tab_list[install_info->tab].name().c_str() );
             panel.action_button( "PREV_TAB", "上一分类" );
@@ -653,83 +671,67 @@ void veh_interact::draw_simple_vehicle( map &here, cataimgui::window &panel )
             }
         }
         simple_reveal_selection = false;
+        ImGui::EndChild();
+        ImGui::SameLine();
+        ImGui::BeginChild( "车辆详情", ImVec2( 0, height ), true );
+        if( simple_detail_scroll ) {
+            ImGui::SetScrollY( ImGui::GetScrollY() + simple_detail_scroll * ImGui::GetWindowHeight() );
+            simple_detail_scroll = 0;
+        }
+        if( msg ) {
+            cataimgui::draw_colored_text( *msg, c_white, ImGui::GetContentRegionAvail().x );
+        }
+        ImGui::EndChild();
     } else {
-        ImGui::TextWrapped( "点选车辆格或相邻空格。方向键也可移动选点。" );
-        const float cell = ImGui::GetFrameHeight();
-        const float spacing = 2.f;
-        const int radius = std::clamp( ( static_cast<int>( ImGui::GetContentRegionAvail().x /
-                                        ( cell + spacing ) ) - 1 ) / 2, 1, 6 );
-        std::set<point> occupied;
-        for( const int index : veh->all_parts_at_location( "structure" ) ) {
-            occupied.insert( ( veh->part( index ).mount + dd ).rotate( 3 ).raw() );
+        auto &view = *workbench;
+        view.read_vehicle( *veh );
+        if( view.cursor != ( -dd ).raw() ) {
+            view.cursor = ( -dd ).raw();
+            view.selected = -1;
+            view.reveal = true;
         }
-        ImGui::PushStyleVar( ImGuiStyleVar_ItemSpacing, ImVec2( spacing, spacing ) );
-        for( int y = -4; y <= 4; ++y ) {
-            for( int x = -radius; x <= radius; ++x ) {
-                if( x > -radius ) {
-                    ImGui::SameLine();
-                }
-                const point cell_position( x, y );
-                ImGui::PushID( ( y + 4 ) * ( radius * 2 + 1 ) + x + radius );
-                const bool current = cell_position == point::zero;
-                if( current ) {
-                    ImGui::PushStyleColor( ImGuiCol_Button, ImGui::GetStyleColorVec4( ImGuiCol_HeaderActive ) );
-                }
-                const char *symbol = occupied.count( cell_position ) ? "+" : ".";
-                if( ImGui::Button( symbol, ImVec2( cell, cell ) ) && !current ) {
-                    simple_requested_move = point_rel_ms( cell_position );
-                }
-                if( current ) {
-                    ImGui::PopStyleColor();
-                }
-                ImGui::PopID();
+        view.draw( height, true, [&]( point mount, int ) {
+            const auto delta = ( point_rel_ms( mount ) + dd ).rotate( 3 );
+            if( delta != point_rel_ms::zero ) {
+                simple_requested_move = delta;
             }
-        }
-        ImGui::PopStyleVar();
-    }
-    ImGui::EndChild();
-
-    ImGui::SameLine();
-    ImGui::BeginChild( "车辆详情", ImVec2( 0, height ), true );
-    if( simple_detail_scroll ) {
-        ImGui::SetScrollY( ImGui::GetScrollY() + simple_detail_scroll * ImGui::GetWindowHeight() );
-        simple_detail_scroll = 0;
-    }
-    const float width = ImGui::GetContentRegionAvail().x;
-    if( msg ) {
-        cataimgui::draw_colored_text( *msg, c_white, width );
-    }
-    if( !choosing_part ) {
-        cataimgui::draw_colored_text( "车况：" + total_durability_text, total_durability_color, width );
-        ImGui::Text( "重量 %.0f %s", convert_weight( veh->total_mass( here ) ), weight_units() );
-        ImGui::Separator();
-        fp3d_simple_ui::accent_text( "当前位置的零件" );
-        if( parts_here.empty() ) {
-            ImGui::TextDisabled( "当前格没有零件。" );
-        }
-        for( const int index : parts_here ) {
-            const vehicle_part &part = veh->part( index );
-            // Keep colored damage/degradation symbols and strip their
-            // formatting tags in the rendered vehicle-workbench details.
-            cataimgui::draw_colored_text(
-                string_format( "%s  %d/%d", part.name().c_str(), part.hp(),
-                               part.info().durability ), c_white, width );
-        }
-        ImGui::Separator();
-        fp3d_simple_ui::accent_text( "车辆主要设备" );
-        for( const part_option &option : overview_opts ) {
-            const vehicle_part &part = *option.part;
-            if( part.ammo_current().is_null() ) {
-                cataimgui::draw_colored_text( part.name(), c_white, width );
-            } else {
-                cataimgui::draw_colored_text(
-                    string_format( "%s · %s × %d", part.name().c_str(),
-                                   item::nname( part.ammo_current() ).c_str(),
-                                   part.ammo_remaining() ), c_white, width );
+        }, [&]( int id ) {
+            const auto offer = [&]( const char *label, const char *op ) {
+                if( ImGui::MenuItem( label ) ) {
+                    simple_target = id;
+                    view.action = op;
+                }
+            };
+            if( id < 0 ) {
+                offer( "在此安装…", "INSTALL" );
+                if( cpart >= 0 && veh->part( cpart ).info().variants.size() > 1 ) {
+                    offer( "更换外观…", "CHANGE_SHAPE" );
+                }
+                if( !parts_here.empty() ) {
+                    offer( "格子标签", "RELABEL" );
+                }
+                return;
             }
-        }
+            const auto &part = veh->part( id );
+            if( part.is_broken() || part.is_repairable() ) {
+                offer( "修理…", "REPAIR" );
+            }
+            if( !part.faults().empty() ) {
+                offer( "排除故障…", "MEND" );
+            }
+            if( !part.ammo_current().is_null() ) {
+                ImGui::TextDisabled( "%s × %d", item::nname( part.ammo_current() ).c_str(), part.ammo_remaining() );
+            }
+            if( part.can_reload() ) {
+                offer( "补充…", "REFILL" );
+            }
+            if( part.is_tank() && !part.get_base().empty() &&
+                part.get_base().only_item().made_of( phase_id::LIQUID ) ) {
+                offer( "抽取液体…", "SIPHON" );
+            }
+            offer( "拆除…", "REMOVE" );
+        } );
     }
-    ImGui::EndChild();
 
     if( choosing_part ) {
         ImGui::BeginDisabled( !simple_can_confirm );
@@ -780,6 +782,7 @@ void veh_interact::do_main_loop( map &here )
     shared_ptr_fast<ui_adaptor> current_ui = create_or_get_ui_adaptor( here );
 
     while( !finish && !realtime::modal_input_interrupted() ) {
+        simple_target = -1;
         calc_overview( here );
         ui_manager::redraw();
         const int description_scroll_lines = catacurses::getmaxy( w_parts ) - 4;
@@ -1462,6 +1465,12 @@ void veh_interact::do_repair( map &here )
     shared_ptr_fast<ui_adaptor> current_ui = create_or_get_ui_adaptor( here );
 
     int pos = 0;
+    for( size_t i = 0; i < need_repair.size(); ++i ) {
+        if( parts_here[need_repair[i]] == simple_target ) {
+            pos = i;
+            break;
+        }
+    }
 
     restore_on_out_of_scope prev_hilight_part( highlight_part );
     restore_on_out_of_scope previous_selection( simple_part_selection );
@@ -1994,6 +2003,9 @@ void veh_interact::overview( map &here,
                     description += "\n" + *msg;
                 }
             }
+            if( option.selectable && veh->index_of_part( option.part ) == simple_target ) {
+                choices.selected = index;
+            }
             has_choice |= option.selectable;
         }
         if( !has_choice ) {
@@ -2209,7 +2221,8 @@ void veh_interact::do_remove( map &here )
     avatar &player_character = get_avatar();
     int pos = 0;
     for( size_t i = 0; i < parts_here.size(); i++ ) {
-        if( can_remove_part( here, parts_here[ i ], player_character ) ) {
+        if( simple_target >= 0 ? parts_here[i] == simple_target :
+            can_remove_part( here, parts_here[i], player_character ) ) {
             pos = i;
             break;
         }

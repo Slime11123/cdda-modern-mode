@@ -64,6 +64,7 @@ void stop() {}
 void create( const std::string & ) {}
 void join( const std::string &, const std::string & ) {}
 void choose_save( const std::string & ) {}
+bool kick( const std::string & ) { return false; }
 void leave() {}
 }
 #endif
@@ -72,6 +73,8 @@ void leave() {}
 #if defined(FP3D_EOS_SDK)
 #include <SDL3/SDL.h>
 #include "fp3d_identity.h"
+#include "fp3d_room_chat.h"
+#include "fp3d_ui_language.h"
 #include <eos_sdk.h>
 #include <eos_lobby.h>
 #include <eos_p2p.h>
@@ -103,7 +106,7 @@ namespace
     X(EOS_Platform_Tick) X(EOS_Platform_GetConnectInterface) X(EOS_Platform_GetLobbyInterface) \
     X(EOS_Connect_CreateDeviceId) X(EOS_Connect_Login) X(EOS_Connect_CreateUser) \
     X(EOS_ProductUserId_ToString) X(EOS_Connect_GetLoginStatus) X(EOS_Lobby_CreateLobby) X(EOS_Lobby_DestroyLobby) \
-    X(EOS_Lobby_LeaveLobby) X(EOS_Lobby_CreateLobbySearch) X(EOS_LobbySearch_SetParameter) \
+    X(EOS_Lobby_KickMember) X(EOS_Lobby_LeaveLobby) X(EOS_Lobby_CreateLobbySearch) X(EOS_LobbySearch_SetParameter) \
     X(EOS_LobbySearch_Find) X(EOS_LobbySearch_GetSearchResultCount) \
     X(EOS_LobbySearch_CopySearchResultByIndex) X(EOS_LobbySearch_Release) X(EOS_Lobby_JoinLobby) \
     X(EOS_Lobby_CopyLobbyDetailsHandle) X(EOS_LobbyDetails_Release) \
@@ -603,7 +606,7 @@ void refresh_room()
     if( std::find( seen.begin(), seen.end(), state.local ) == seen.end() ) {
         state.api.EOS_LobbyDetails_Release( details );
         state.clear_room();
-        current.error = issue::closed;
+        current.error = issue::kicked;
         return;
     }
     state.order.erase( std::remove_if( state.order.begin(), state.order.end(), [&]( EOS_ProductUserId id ) {
@@ -736,6 +739,16 @@ void EOS_CALL found( const EOS_LobbySearch_FindCallbackInfo *data )
     state.api.EOS_Lobby_JoinLobby( state.lobby, &options, nullptr, joined );
     state.api.EOS_LobbyDetails_Release( details );
 }
+void EOS_CALL kicked( const EOS_Lobby_KickMemberCallbackInfo *data )
+{
+    if( current.host && data->LobbyId && state.id == data->LobbyId ) {
+        state.next_refresh = {};
+        if( data->ResultCode != EOS_EResult::EOS_Success ) {
+            fp3d_multiplayer::chat::notice( fp3d_ui::text( "Kick failed.", "踢出玩家失败。" ) );
+        }
+    }
+}
+
 void EOS_CALL destroyed( const EOS_Lobby_DestroyLobbyCallbackInfo *data )
 {
     if( data->ResultCode == EOS_EResult::EOS_Success || data->ResultCode == EOS_EResult::EOS_NotFound ) {
@@ -780,6 +793,25 @@ int latency_ms( const std::string &key )
 {
     const auto *peer = lookup_peer( key );
     return peer ? peer->channel.latency_ms() : -1;
+}
+
+bool kick( const std::string &connection )
+{
+    if( !current.host || state.local != state.owner || state.id.empty() || connection.empty() ) {
+        return false;
+    }
+    for( const auto &[user, peer] : state.peers ) {
+        if( peer.key == connection && user != state.local ) {
+            EOS_Lobby_KickMemberOptions options{};
+            options.ApiVersion = EOS_LOBBY_KICKMEMBER_API_LATEST;
+            options.LobbyId = state.id.c_str();
+            options.LocalUserId = state.local;
+            options.TargetUserId = user;
+            state.api.EOS_Lobby_KickMember( state.lobby, &options, nullptr, kicked );
+            return true;
+        }
+    }
+    return false;
 }
 
 bool transport_open( const std::string &key )

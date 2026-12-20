@@ -473,6 +473,22 @@ int player_morale::get_total_positive_value() const
     return std::sqrt( sum );
 }
 
+std::vector<std::pair<std::string, int>> player_morale::contributions() const
+{
+    std::vector<std::pair<std::string, int>> result;
+    const morale_mult mult = get_temper_mult();
+    for( const auto &point : points ) {
+        const int value = point.get_net_bonus( mult );
+        if( value != 0 ) {
+            result.emplace_back( point.get_name(), value );
+        }
+    }
+    std::stable_sort( result.begin(), result.end(), []( const auto &left, const auto &right ) {
+        return left.second > right.second;
+    } );
+    return result;
+}
+
 int player_morale::get_level() const
 {
     if( !level_is_valid ) {

@@ -99,6 +99,76 @@ partial_con round_trip_site( const partial_con &site )
 }
 } // namespace
 
+TEST_CASE( "guest_burrowing_uses_the_wearers_digging_quality_for_both_pits",
+           "[mp_guest_build][mp_burrow]" )
+{
+    using namespace fp3d_multiplayer;
+    using namespace realtime;
+    clear_avatar();
+    clear_map();
+    clear_npcs();
+    set_time_to_day();
+    map &here = get_map();
+    avatar &host = get_avatar();
+    const tripoint_bub_ms origin( 65, 65, 0 );
+    host.setpos( here, origin + tripoint_rel_ms( 4, 0, 0 ) );
+    avatar guest;
+    guest.set_body();
+    guest.normalize();
+    guest.setpos( here, origin );
+    const trait_id mutation( GENERATE( "BURROW", "BURROWLARGE" ) );
+    guest.set_mutation( mutation );
+    const bool deep = GENERATE( false, true );
+    const auto north = origin + tripoint_rel_ms::north;
+    here.ter_set( north, ter_str_id( deep ? "t_pit_shallow" : "t_dirt" ) );
+    here.build_map_cache( 0, true );
+    here.update_visibility_cache( 0 );
+    native_player_simulation authority( *g, here, host, get_creature_tracker(), get_weather(),
+                                        get_timed_events(), get_scent(), player_id{ 1 }, 30 );
+    REQUIRE( authority.attach_guest( player_id{ 2 }, guest, 0 ) );
+    inventory_session server;
+    inventory_snapshot client;
+    REQUIRE( client.read( server.handle( guest, here, "open" ) ) );
+    REQUIRE( client.ready.count( mutation ) == 1 );
+    const auto send = [&]() {
+        server.next_request = {};
+        return server.handle( guest, here, std::exchange( client.pending, {} ) );
+    };
+    client.build_request( -1 );
+    REQUIRE( client.read_build( send() ) );
+    const auto group = construction_str_id( deep ? "constr_pit" : "constr_pit_shallow" )->group;
+    auto found = std::find_if( client.build_catalogue.begin(), client.build_catalogue.end(),
+    [&]( const auto &entry ) { return entry.id == group; } );
+    REQUIRE( found != client.build_catalogue.end() );
+    const int project = static_cast<int>( found - client.build_catalogue.begin() );
+    client.next_preview = {};
+    client.build_request( project );
+    REQUIRE( client.read_build( send() ) );
+    auto site = std::find_if( server.build_sites.begin(), server.build_sites.end(),
+    [&]( const auto &row ) { return row.position == here.get_abs( north ); } );
+    REQUIRE( site != server.build_sites.end() );
+    fp3d_construction::peer_decision choice;
+    choice.confirmed = true;
+    choice.choices.resize( site->keys.size(), 0 );
+    client.build_request( project, static_cast<int>( site - server.build_sites.begin() ), choice );
+    const bool lost = GENERATE( false, true );
+    if( lost ) {
+        guest.unset_mutation( mutation );
+        host.set_mutation( mutation );
+    }
+    inventory_snapshot result;
+    REQUIRE( result.read( send() ) );
+    CHECK( ( guest.activity.id() == activity_id( "ACT_BUILD" ) ) == !lost );
+    CHECK( static_cast<bool>( here.partial_con_at( north ) ) == !lost );
+    CHECK_FALSE( host.activity );
+    if( guest.activity ) {
+        guest.cancel_activity();
+    }
+    if( lost ) {
+        host.unset_mutation( mutation );
+    }
+}
+
 TEST_CASE( "guest_construction_offers_revalidate_site_and_resume_without_repaying",
            "[fp3d][construction][direct_lobby][mp_guest_build]" )
 {

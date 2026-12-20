@@ -112,6 +112,7 @@ SDL_Texture_Ptr item_icon( const fp3d_snapshot::sprite &image, bool placeholder 
 // Draw a small genuine tile from whichever tileset the native renderer loaded.
 // Unlike item_icon this has no fake/magenta placeholder on absent art.
 SDL_Texture_Ptr tileset_icon( const std::string &id );
+SDL_Texture_Ptr vehicle_icon( const fp3d_vehicle::part_view &part );
 unsigned revision();
 std::size_t atlas_slot_count();
 std::size_t terrain_atlas_slot_count();

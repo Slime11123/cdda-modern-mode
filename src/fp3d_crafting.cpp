@@ -23,10 +23,10 @@
 #include "output.h"
 #include "recipe.h"
 #include "activity_actor_definitions.h"
-#include "fp3d_admission.h"
+#include "realtime_regions.h"
 #include "game.h"
 #include "npc.h"
-#include "crafting.h"
+#include "craft_command.h"
 #include "recipe_dictionary.h"
 #include "realtime_craft_choices.h"
 #include "realtime_craft_output.h"
@@ -311,8 +311,8 @@ bool resume( avatar &actor, item_location target, const std::string &tank_key )
             return false;
         }
     }
-    for( const auto &guest : fp3d_multiplayer::admission_server::visible_guests() ) {
-        if( busy( *guest.first ) ) {
+    for( const auto &guest : realtime::online_guests() ) {
+        if( busy( *guest.second ) ) {
             return false;
         }
     }
@@ -335,7 +335,7 @@ bool resume( avatar &actor, item_location target, const std::string &tank_key )
 }
 
 bool start( avatar &you, const recipe_id &id, int batch_size, std::string &error,
-            std::optional<tripoint_bub_ms> position, bool repeat )
+            std::optional<tripoint_bub_ms> position, bool repeat, bool recraft )
 {
     error.clear();
     if( you.is_dead_state() || you.in_sleep_state() || you.activity || !id.is_valid() || batch_size < 1 || batch_size > 50 ||
@@ -375,7 +375,15 @@ bool start( avatar &you, const recipe_id &id, int batch_size, std::string &error
             return false;
         }
         uistate.read_recipes.insert( id );
-        if( realtime && repeat ) {
+        if( realtime && recraft && you.last_craft->matches( you, *id, batch_size ) ) {
+            // Preserve cached components only for this exact character and recipe.
+            // A copy keeps an interrupted selection from mutating the last command.
+            craft_command draft = *you.last_craft;
+            draft.execute( position );
+            if( you.activity ) {
+                *you.last_craft = std::move( draft );
+            }
+        } else if( realtime && repeat ) {
             you.make_all_craft( id, batch_size, position );
         } else {
             you.make_craft( id, batch_size, position );

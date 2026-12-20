@@ -32,6 +32,7 @@
 #include "calendar.h"
 #include "realtime_work_display.h"
 #include "cata_assert.h"
+#include "cata_scope_helpers.h"
 #include "cata_utility.h"
 #include "character.h"
 #include "character_id.h"
@@ -69,6 +70,7 @@
 #include "item_category.h"
 #include "item_factory.h"
 #include "item_group.h"
+#include "item_info_viewer.h"
 #include "item_tname.h"
 #include "iteminfo_query.h"
 #include "itype.h"
@@ -1948,6 +1950,31 @@ static int get_ranged_pierce( const common_ranged_data &ranged )
     return ranged.damage.damage_units.front().res_pen;
 }
 
+// Native info callbacks (including use actions and names of contents) have
+// no viewer parameter. Limit the override to this synchronous preview.
+static thread_local avatar *preview_viewer = nullptr;
+
+scoped_item_viewer::scoped_item_viewer( avatar &viewer ) : previous( preview_viewer )
+{
+    preview_viewer = &viewer;
+}
+
+scoped_item_viewer::~scoped_item_viewer()
+{
+    preview_viewer = previous;
+}
+
+avatar &item_info_viewer()
+{
+    return preview_viewer ? *preview_viewer : get_avatar();
+}
+
+std::string preview_item_info( const item &object, avatar &viewer )
+{
+    const scoped_item_viewer scope( viewer );
+    return object.info( true );
+}
+
 // Generates a long-form description of the freshness of the given rottable food item.
 // NB: Doesn't check for non-rottable!
 static std::string get_freshness_description( const item &food_item )
@@ -1965,7 +1992,7 @@ static std::string get_freshness_description( const item &food_item )
         time_left = shelf_life;
     }
 
-    Character &player_character = get_player_character();
+    Character &player_character = item_info_viewer();
     if( food_item.is_fresh() ) {
         // Fresh food is assumed to be obviously so regardless of skill.
         if( player_character.can_estimate_rot() ) {
@@ -2433,18 +2460,8 @@ void item::basic_info( std::vector<iteminfo> &info, const iteminfo_query *parts,
             // Just use the dynamic description
             info.emplace_back( "DESCRIPTION", snippet.value().translated() );
 
-            // only ever do the effect for a snippet the first time you see it
-            if( !get_avatar().has_seen_snippet( snip_id ) ) {
-                // Have looked at the item so call the on examine EOC for the snippet
-                const std::optional<talk_effect_t> examine_effect = SNIPPET.get_EOC_by_id( snip_id );
-                if( examine_effect.has_value() ) {
-                    // activate the effect
-                    dialogue d( get_talker_for( get_avatar() ), nullptr );
-                    examine_effect.value().apply( d );
-                }
-
-                //note that you have seen the snippet
-                get_avatar().add_snippet( snip_id );
+            if( !preview_viewer ) {
+                SNIPPET.examine( get_avatar(), snip_id );
             }
         } else if( idescription != item_vars.end() ) {
             info.emplace_back( "DESCRIPTION", idescription->second.str() );
@@ -2482,7 +2499,7 @@ void item::basic_info( std::vector<iteminfo> &info, const iteminfo_query *parts,
             for( const item *mod : gunmods() ) {
                 min_str += mod->type->gunmod->min_str_required_mod_if_prone;
             }
-            if( min_str != 0 && !get_player_character().is_prone() ) {
+            if( min_str != 0 && !item_info_viewer().is_prone() ) {
                 req.push_back( string_format( "%s %d (%d %s)", _( "strength" ), get_min_str(),
                                               get_min_str() + min_str, _( "if prone" ) ) );
             } else {
@@ -2625,7 +2642,7 @@ void item::med_info( const item *med_item, std::vector<iteminfo> &info, const it
         info.emplace_back( "MED", _( "Quench: " ), med_com->quench );
     }
 
-    Character &player_character = get_player_character();
+    Character &player_character = item_info_viewer();
     if( med_item->get_comestible_fun() != 0 && parts->test( iteminfo_parts::MED_JOY ) ) {
         info.emplace_back( "MED", _( "Enjoyability: " ),
                            player_character.fun_for( *med_item ).first );
@@ -2673,7 +2690,7 @@ void item::food_info( const item *food_item, std::vector<iteminfo> &info,
     nutrients min_nutr;
     nutrients max_nutr;
 
-    Character &player_character = get_player_character();
+    Character &player_character = item_info_viewer();
     std::string recipe_exemplar = get_var( "recipe_exemplar", std::string{} );
     if( recipe_exemplar.empty() ) {
         min_nutr = max_nutr = player_character.compute_effective_nutrients( *food_item );
@@ -2856,7 +2873,7 @@ void item::food_info( const item *food_item, std::vector<iteminfo> &info,
 void item::rot_info( const item *const food_item, std::vector<iteminfo> &info,
                      const iteminfo_query *const parts, const int /*batch*/, const bool /*debug*/ ) const
 {
-    Character &player_character = get_player_character();
+    Character &player_character = item_info_viewer();
 
     if( food_item->goes_bad() && parts->test( iteminfo_parts::FOOD_ROT ) ) {
         const std::string rot_time = to_string_clipped( food_item->get_shelf_life() );
@@ -3263,7 +3280,7 @@ void item::gun_info( const item *mod, std::vector<iteminfo> &info, const iteminf
         }
     }
 
-    avatar &player_character = get_avatar();
+    avatar &player_character = item_info_viewer();
     int max_gun_range = loaded_mod->gun_range( &player_character );
     if( max_gun_range > 0 && parts->test( iteminfo_parts::GUN_MAX_RANGE ) ) {
         info.emplace_back( "GUN", _( "Maximum range: " ), "<num>", iteminfo::no_flags,
@@ -3718,7 +3735,7 @@ void item::gunmod_info( std::vector<iteminfo> &info, const iteminfo_query *parts
 static bool armor_encumb_header_info( const item &it, std::vector<iteminfo> &info )
 {
     std::string format;
-    Character &player_character = get_player_character();
+    Character &player_character = item_info_viewer();
     const bool sizing_matters = it.get_sizing( player_character ) != item::sizing::ignore;
 
     if( it.has_flag( flag_FIT ) ) {
@@ -3791,7 +3808,7 @@ bool item::armor_full_protection_info( std::vector<iteminfo> &info,
         }
         //right now all eligible gunmods (shoulder_strap, belt_clip) have the is_armor flag and use the torso
         info.emplace_back( "ARMOR", _( "Torso:" ) + space, "",
-                           iteminfo::no_flags | iteminfo::lower_is_better, get_avg_encumber( get_avatar() ) );
+                           iteminfo::no_flags | iteminfo::lower_is_better, get_avg_encumber( item_info_viewer() ) );
 
         //~ Limb-specific coverage (for guns strapped to torso)
         info.emplace_back( "DESCRIPTION", _( "<bold>Torso coverage</bold>:" ) );
@@ -4210,7 +4227,7 @@ void item::armor_info( std::vector<iteminfo> &info, const iteminfo_query *parts,
 
     if( parts->test( iteminfo_parts::ARMOR_ENCUMBRANCE ) && covers_anything ) {
         std::map<armor_encumb_data, std::vector<bodypart_id>> limb_groups;
-        const Character &c = get_player_character();
+        const Character &c = item_info_viewer();
 
         armor_encumb_header_info( *this, info );
         for( const bodypart_str_id &bp : get_covered_body_parts() ) {
@@ -4383,7 +4400,7 @@ void item::armor_info( std::vector<iteminfo> &info, const iteminfo_query *parts,
             }
             return colorize( sym, clr );
         };
-        std::vector<std::string> bg_lines = get_bodygraph_lines( get_player_character(), bg_cb,
+        std::vector<std::string> bg_lines = get_bodygraph_lines( item_info_viewer(), bg_cb,
                                             bodygraph_full_body_iteminfo );
         for( const std::string &line : bg_lines ) {
             info.emplace_back( "ARMOR", line, iteminfo::is_art );
@@ -4408,7 +4425,7 @@ void item::armor_fit_info( std::vector<iteminfo> &info, const iteminfo_query *pa
         return;
     }
 
-    Character &player_character = get_player_character();
+    Character &player_character = item_info_viewer();
     const sizing sizing_level = get_sizing( player_character );
 
     if( parts->test( iteminfo_parts::DESCRIPTION_FLAGS_FITS ) ) {
@@ -4562,7 +4579,7 @@ void item::book_info( std::vector<iteminfo> &info, const iteminfo_query *parts, 
 
     insert_separation_line( info );
     const islot_book &book = *type->book;
-    avatar &player_character = get_avatar();
+    avatar &player_character = item_info_viewer();
     // Some things about a book you CAN tell by it's cover.
     if( !book.skill && !type->can_use( "MA_MANUAL" ) && parts->test( iteminfo_parts::BOOK_SUMMARY ) &&
         player_character.studied_all_recipes( *type ) ) {
@@ -4768,7 +4785,7 @@ void item::battery_info( std::vector<iteminfo> &info, const iteminfo_query * /*p
 void item::tool_info( std::vector<iteminfo> &info, const iteminfo_query *parts, int /*batch*/,
                       bool /*debug*/ ) const
 {
-    avatar &player_character = get_avatar();
+    avatar &player_character = item_info_viewer();
 
     if( !is_tool() ) {
         return;
@@ -5270,9 +5287,9 @@ void item::disassembly_info( std::vector<iteminfo> &info, const iteminfo_query *
                         recipe_dictionary::get_uncraft( typeId() );
     const requirement_data &req = dis.disassembly_requirements();
     if( !req.is_empty() ) {
-        const auto cost = dis.time_to_craft_moves( get_player_character(), recipe_time_flag::ignore_proficiencies );
+        const auto cost = dis.time_to_craft_moves( item_info_viewer(), recipe_time_flag::ignore_proficiencies );
         const std::string approx_time = realtime::show_work_time() ?
-                                        realtime::work_time_text( cost, get_player_character().get_speed() ) :
+                                        realtime::work_time_text( cost, item_info_viewer().get_speed() ) :
                                         to_string_approx( time_duration::from_moves( cost ) );
 
         const requirement_data::alter_item_comp_vector &comps_list = req.get_components();
@@ -5350,7 +5367,7 @@ void item::qualities_info( std::vector<iteminfo> &info, const iteminfo_query *pa
         // List them, and show whether there is enough charge to use those qualities.
         if( !type->charged_qualities.empty() && type->charges_to_use() > 0 ) {
             // Use ammo_sufficient() with player character to include bionic/UPS power
-            if( ammo_sufficient( &get_player_character() ) ) {
+            if( ammo_sufficient( &item_info_viewer() ) ) {
                 info.emplace_back( "QUALITIES", "", _( "<good>Has enough charges</good> for qualities:" ) );
             } else {
                 info.emplace_back( "QUALITIES", "",
@@ -5496,7 +5513,7 @@ void item::melee_combat_info( std::vector<iteminfo> &info, const iteminfo_query 
         }
     }
 
-    Character &player_character = get_player_character();
+    Character &player_character = item_info_viewer();
     if( parts->test( iteminfo_parts::BASE_DAMAGE ) ) {
         insert_separation_line( info );
         std::string sep;
@@ -5527,7 +5544,7 @@ void item::melee_combat_info( std::vector<iteminfo> &info, const iteminfo_query 
         }
 
         if( base_dps || base_dpstam ) {
-            dps_data = dps( true, false );
+            dps_data = dps( true, false, player_character );
         }
 
         if( base_tohit ) {
@@ -5877,6 +5894,10 @@ static time_point cache_valid_turn;
 
 static bool can_craft_recipe( const recipe *r, const inventory &crafting_inv )
 {
+    // The turn cache belongs to the local avatar's crafting inventory.
+    if( preview_viewer ) {
+        return r->deduped_requirements().can_make_with_inventory( crafting_inv, r->get_component_filter() );
+    }
     if( cache_valid_turn != calendar::turn ) {
         cache_valid_turn = calendar::turn;
         can_craft_recipe_cache.clear();
@@ -5896,7 +5917,7 @@ void item::final_info( std::vector<iteminfo> &info, const iteminfo_query *parts,
         return;
     }
 
-    avatar &player_character = get_avatar();
+    avatar &player_character = item_info_viewer();
 
     if( has_flag( flag_LEAK_DAM ) && has_flag( flag_RADIOACTIVE ) && damage() > 0
         && parts->test( iteminfo_parts::DESCRIPTION_RADIOACTIVITY_DAMAGED ) ) {
@@ -7021,7 +7042,7 @@ std::string item::display_name( unsigned int quantity ) const
             sidetxt = string_format( " (%s)", _( "right" ) );
             break;
     }
-    avatar &player_character = get_avatar();
+    avatar &player_character = item_info_viewer();
     int amount = 0;
     int max_amount = 0;
     bool show_amt = false;

@@ -224,6 +224,9 @@ class relic
         int max_charges() const;
 
         bool has_activation() const;
+        const std::vector<fake_spell> &activation_effects() const {
+            return active_effects;
+        }
         // has a recharge type (which needs to be actively processed)
         bool has_recharge() const;
 

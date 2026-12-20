@@ -70,9 +70,11 @@ struct queued_explosion {
     const Creature *source;
     const tripoint_abs_ms pos;
     const explosion_data data;
+    const bool audited_monster_death;
 
-    queued_explosion( const Creature *source, const tripoint_abs_ms &pos, const explosion_data &data )
-        : source( source ), pos( pos ), data( data ) {}
+    queued_explosion( const Creature *source, const tripoint_abs_ms &pos, const explosion_data &data,
+                      bool audited_monster_death = false )
+        : source( source ), pos( pos ), data( data ), audited_monster_death( audited_monster_death ) {}
 };
 inline std::vector<queued_explosion> _explosions;
 
@@ -92,11 +94,14 @@ bool explosion_processing_active();
 void explosion( const Creature *source, const tripoint_bub_ms &p, const explosion_data &ex );
 void explosion( const Creature *source, map *here, const tripoint_bub_ms &p,
                 const explosion_data &ex );
+// Reserved for a scope-verified native monster death spell at its actual blast dispatch.
+void audited_monster_death_explosion( const Creature &source, const tripoint_bub_ms &p,
+                                      float power, float factor );
 void _make_explosion( map *m, const Creature *source, const tripoint_bub_ms &p,
-                      const explosion_data &ex );
+                      const explosion_data &ex, bool audited_death = false );
 
 /** Triggers a flashbang explosion at p. */
-void flashbang( const tripoint_bub_ms &p, bool player_immune = false );
+void flashbang( const tripoint_bub_ms &p, const Creature *immune = nullptr );
 /** Triggers a resonance cascade at p. */
 void resonance_cascade( const tripoint_bub_ms &p );
 /** Triggers a scrambler blast at p. */
@@ -105,9 +110,9 @@ void scrambler_blast( const tripoint_bub_ms &p );
 void emp_blast( const tripoint_bub_ms &p );
 // shockwave applies knockback to all targets within radius of p
 // parameters force, stun, and dam_mult are passed to knockback()
-// ignore_player determines if player is affected, useful for bionic, etc.
+// Bionics exempt their user. Other players in range are affected normally.
 void shockwave( const tripoint_bub_ms &p, int radius, int force, int stun, int dam_mult,
-                bool ignore_player );
+                const Creature *immune );
 
 void draw_explosion( const tripoint_bub_ms &p, int radius, const nc_color &col );
 void draw_custom_explosion( const std::map<tripoint_bub_ms, nc_color> &area,

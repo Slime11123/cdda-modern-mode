@@ -2856,8 +2856,17 @@ void parse_tags( std::string &phrase, const_talker const &u, const_talker const 
             }
             phrase.replace( fa, l, time_survived );
         } else if( tag.find( "<total_kills>" ) == 0 ) {
-            const std::string total_kills = std::to_string( g->get_kill_tracker().monster_kill_count() );
-            phrase.replace( fa, l, total_kills );
+            const Character *actor = u.get_const_character();
+            int total;
+            if( actor && actor->as_avatar() && actor != &get_avatar() ) {
+                const auto &guests = realtime::online_guests();
+                const auto guest = guests.find( actor->getID().get_value() );
+                total = guest != guests.end() && guest->second == actor ?
+                        kill_tracker( *guest->second ).monster_kill_count() : 0;
+            } else {
+                total = g->get_kill_tracker().monster_kill_count();
+            }
+            phrase.replace( fa, l, std::to_string( total ) );
         } else if( !tag.empty() ) {
             debugmsg( "Bad tag.  '%s' (%d - %d)", tag.c_str(), fa, fb );
             phrase.replace( fa, fb - fa + 1, "????" );

@@ -34,6 +34,7 @@ bool firing( const furn_id &fixture );
 time_duration firing_remaining( map &here, const tripoint_bub_ms &tile );
 bool finish_firing( map &here, const tripoint_bub_ms &tile );
 int mill_lot( const item &it );
+bool start_mill( map &here, const tripoint_bub_ms &tile );
 bool stop_processor( map &here, const tripoint_bub_ms &tile );
 bool process_timer( map &here, const tripoint_bub_ms &tile, item &timer );
 } // namespace realtime

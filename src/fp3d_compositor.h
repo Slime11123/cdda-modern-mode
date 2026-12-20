@@ -53,6 +53,8 @@ const std::vector<map_overlay> &map_overlays();
 bool requested();
 bool view_3d();
 bool world_projectile_animations( bool continuous = false );
+void draw_tile_tracers();
+void clear_tile_tracers();
 void queue_world_projectile( std::vector<tripoint_abs_ms> path, fp3d_projectile_fx::kind type,
                              bool continuous = false );
 bool default_view_3d();

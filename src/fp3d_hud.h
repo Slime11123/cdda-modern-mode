@@ -137,6 +137,9 @@ data capture_peer( avatar &you );
 std::vector<std::string> warning_rows( const data &hud, int columns );
 std::vector<data::message_entry> message_rows( const std::vector<data::message_entry> &messages,
         int columns, int rows );
+std::string area_name( const tripoint_abs_ms &position );
+void describe_environment( std::vector<data::message_entry> &lines, const map &here,
+                           const tripoint_bub_ms &position );
 void describe_tile( std::vector<data::message_entry> &lines, const ter_t &terrain,
                     const furn_t *furniture );
 std::vector<data::message_entry> inspect( const avatar &you, const map &here,

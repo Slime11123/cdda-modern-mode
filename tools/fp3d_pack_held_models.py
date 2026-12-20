@@ -55,6 +55,40 @@ def split_animation(verts, indices, parts):
     return out, order
 
 
+def compact_held_geometry(verts, indices):
+    """Compact packed HPM1 without moving vertices or resampling their attributes."""
+    # Keep one copy of *every* distinct packed record, not just indexed
+    # vertices. The loader derives support-hand placement and moving-part
+    # bounds from the vertex array, including samples on degenerate faces.
+    # First occurrence order preserves the body / moving / recessed ranges.
+    packed = bytearray()
+    seen = {}
+    old_to_new = []
+    positions = []
+    for start in range(0, len(verts), 16):
+        record = bytes(verts[start:start + 16])
+        if record not in seen:
+            seen[record] = len(positions)
+            positions.append(struct.unpack_from("<3h", record) + (record[15],))
+            packed.extend(record)
+        old_to_new.append(seen[record])
+
+    kept = []
+    for offset in range(0, len(indices), 3):
+        a, b, c = (old_to_new[i] for i in indices[offset:offset + 3])
+        x, y, z = positions[a], positions[b], positions[c]
+        # Equal quantized positions AND equal group get exactly the same
+        # pose, clip and raster coordinates. Distinct collinear points can
+        # round differently after transforms; keep even these, and all
+        # arbitrarily skinny faces, rather than accepting a pixel error.
+        if x == y or x == z or y == z:
+            continue
+        kept.extend((a, b, c))
+    if not kept:
+        raise ValueError("Refusing to emit an empty held mesh")
+    return packed, kept
+
+
 def bake(path, parts):
     raw = path.read_bytes()
     length = struct.unpack_from("<I", raw, 12)[0]
@@ -93,6 +127,7 @@ def bake(path, parts):
                                           *(round(x*32767/norm) for x in normal),*shade))
             indices.extend(start+i for i, in values(part["indices"]))
     verts, indices = split_animation(verts, indices, parts)
+    verts, indices = compact_held_geometry(verts, indices)
     assert max(indices)<len(verts)//16<=65535
     return struct.pack("<II",len(verts)//16,len(indices))+verts+struct.pack("<%dH"%len(indices),*indices)
 

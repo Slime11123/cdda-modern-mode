@@ -9,6 +9,7 @@
 #include "event_subscriber.h"
 #include "type_id.h"
 
+class avatar;
 class JsonObject;
 class JsonOut;
 
@@ -18,6 +19,8 @@ class kill_tracker : public event_subscriber
         friend class diary;
     public:
         kill_tracker() = default;
+        /** Read a guest's persistent records without subscribing to the event bus. */
+        explicit kill_tracker( avatar &guest );
         void reset( const std::map<mtype_id, int> &kills,
                     const std::vector<std::string> &npc_kills );
         /** Returns the number of kills of the given mon_id by the player. */

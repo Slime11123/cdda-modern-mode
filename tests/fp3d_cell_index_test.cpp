@@ -10060,6 +10060,16 @@ TEST_CASE( "World projectile visuals advance along the native path and respect d
     REQUIRE( arrow );
     const auto overhead = sample( path, camera, fp3d_projectile_fx::kind::bullet, 136, true );
     REQUIRE( overhead );
+    const auto npc_shot = sample( path, camera, fp3d_projectile_fx::kind::npc_bullet, 136 );
+    REQUIRE( npc_shot );
+    CHECK( npc_shot->shape == overhead->shape );
+    CHECK( npc_shot->head == overhead->head );
+    CHECK( npc_shot->tail == overhead->tail );
+    CHECK( bullet->shape[3] == 0.f );
+    for( bool top_down : { false, true } ) {
+        CHECK( duration( fp3d_projectile_fx::kind::npc_bullet, 2, top_down ) == tracer_ms );
+        CHECK_FALSE( sample( path, camera, fp3d_projectile_fx::kind::npc_bullet, tracer_ms, top_down ) );
+    }
     CHECK( overhead->shape[3] == 1.f );
     CHECK( overhead->head[0] == Approx( .266f ) );
     CHECK( overhead->head[1] == Approx( .038f ) );
@@ -10145,6 +10155,8 @@ TEST_CASE( "World projectile visuals advance along the native path and respect d
         SDL_UnmapGPUTransferBuffer( device.get(), readback );
         return result;
     };
+    CHECK( color_sum( *npc_shot, 1.f ) > 1000u );
+    CHECK( color_sum( *npc_shot, .2f ) == 0u );
     CHECK( color_sum( *overhead, 1.f ) > 1000u );
     CHECK( color_sum( *overhead, .2f ) == 0u );
     CHECK( color_sum( *bullet, 1.f ) > 1000u );

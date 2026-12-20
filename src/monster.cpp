@@ -1,4 +1,5 @@
 #include "monster.h"
+#include "monster_attitude_ui.h"
 
 #include <limits>
 
@@ -25,6 +26,7 @@
 #include "creature_tracker.h"
 #include "realtime_collision.h"
 #include "realtime_messages.h"
+#include "realtime_monster_scope.h"
 #include "cursesdef.h"
 #include "damage.h"
 #include "debug.h"
@@ -787,7 +789,12 @@ void monster::get_HP_Bar( nc_color &color, std::string &text ) const
 
 std::pair<std::string, nc_color> monster::get_attitude() const
 {
-    const auto att = attitude_names.at( attitude( &get_player_character() ) );
+    return monster_attitude_display( attitude( &get_player_character() ) );
+}
+
+std::pair<std::string, nc_color> monster_attitude_display( monster_attitude behavior )
+{
+    const auto &att = attitude_names.at( behavior );
     return {
         _( att.first ),
         all_colors.get( att.second )
@@ -3163,6 +3170,8 @@ void monster::die( map *here, Creature *nkiller )
     add_msg_if_player_sees( *this, m_good, type->mdeath_effect.death_message.translated(), name() );
 
     if( type->mdeath_effect.has_effect ) {
+        //Only this entry originates the audited native death spell.
+        const realtime::scoped_native_monster_death death_scope( *this );
         //Not a hallucination, go process the death effects.
         spell death_spell = type->mdeath_effect.sp.get_spell( *this );
         if( killer != nullptr && !type->mdeath_effect.sp.self &&

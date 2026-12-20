@@ -6,6 +6,7 @@
 #include <limits>
 #include "cata_catch.h"
 #include "cata_scope_helpers.h"
+#include "fp3d_peer_vehicle.h"
 #include "input.h"
 #include "path_info.h"
 
@@ -94,6 +95,63 @@ TEST_CASE( "fp3d_realtime_interaction_uses_the_release_timestamp_on_slow_frames"
         input.cancel();
         CHECK_FALSE( input.event( key, false, 3300 ) );
         CHECK( input.poll( 3300 ).empty() );
+    }
+}
+
+TEST_CASE( "peer dashboard separates taking control and holding for devices",
+           "[fp3d_vehicle_interact][nogame]" )
+{
+    using namespace std::chrono_literals;
+    using fp3d_multiplayer::dashboard_interact_press;
+    using fp3d_multiplayer::vehicle_dashboard;
+    using result = dashboard_interact_press::result;
+    dashboard_interact_press input;
+    vehicle_dashboard dashboard;
+    dashboard.vehicle_id = 58;
+    dashboard.revision = 12;
+    auto now = dashboard_interact_press::clock::time_point{};
+    const auto poll = [&]( bool ready, bool press, bool held, bool release, int camera = 0 ) {
+        return input.update( dashboard, camera, ready, press, held, release, now, 250ms );
+    };
+
+    SECTION( "a tap sends one control request on release, not on key down" ) {
+        CHECK( poll( true, true, true, false ) == result::none );
+        now += 100ms;
+        CHECK( poll( true, false, false, true ) == result::control );
+        CHECK( poll( true, false, false, true ) == result::none );
+    }
+    SECTION( "a hold has one local device menu and never sends a control request" ) {
+        CHECK( poll( true, true, true, false ) == result::none );
+        now += 249ms;
+        CHECK( poll( true, true, true, false ) == result::none );
+        now += 1ms;
+        CHECK( poll( true, false, true, false ) == result::devices );
+        now += 500ms;
+        CHECK( poll( true, false, true, false ) == result::none );
+        CHECK( poll( true, false, false, true ) == result::none );
+        CHECK( poll( true, true, true, false ) == result::none );
+        CHECK( poll( true, false, false, true ) == result::control );
+    }
+    SECTION( "a late release is still a hold without an extra control request" ) {
+        CHECK( poll( true, true, true, false ) == result::none );
+        now += 250ms;
+        CHECK( poll( true, false, false, true ) == result::devices );
+        CHECK( poll( true, false, false, true ) == result::none );
+    }
+    SECTION( "loss of input, station, or camera cancels the original press" ) {
+        CHECK( poll( true, true, true, false ) == result::none );
+        CHECK( poll( false, false, true, false ) == result::none );
+        CHECK( poll( true, false, false, true ) == result::none );
+        CHECK( poll( true, true, true, false ) == result::none );
+        ++dashboard.revision;
+        CHECK( poll( true, false, false, true ) == result::none );
+        CHECK( poll( true, true, true, false ) == result::none );
+        ++dashboard.vehicle_id;
+        CHECK( poll( true, false, false, true ) == result::none );
+        CHECK( poll( true, true, true, false ) == result::none );
+        CHECK( poll( true, false, false, true, 1 ) == result::none );
+        dashboard.vehicle_id = 0;
+        CHECK( poll( true, true, true, false ) == result::none );
     }
 }
 

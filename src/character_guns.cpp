@@ -23,6 +23,7 @@
 #include "map.h"
 #include "map_selector.h"
 #include "player_activity.h"
+#include "realtime_gunmod.h"
 #include "ret_val.h"
 #include "string_formatter.h"
 #include "translations.h"
@@ -163,6 +164,85 @@ std::pair<int, int> Character::gunmod_installation_odds( const item_location &gu
     risk = ( 100 - roll ) * ( ( 10.0 - std::min( gun->type->gun->durability, 9 ) ) / 10.0 );
 
     return std::make_pair( roll, risk );
+}
+
+namespace
+{
+bool owned_gunmod_pair( const Character &who, const item_location &gun,
+                        const item_location &mod )
+{
+    return gun && mod && gun != mod && gun.held_by( who ) && mod.held_by( who ) &&
+           gun->is_owned_by( who, true ) && mod->is_owned_by( who, true ) &&
+           gun->is_gun() && !gun->is_gunmod() && mod->is_gunmod() &&
+           !gun.eventually_contains( mod ) && !mod.eventually_contains( gun ) &&
+           gun->is_gunmod_compatible( *mod ).success();
+}
+} // namespace
+
+std::optional<realtime::gunmod_offer> realtime::offer_gunmod( const Character &who,
+        const item_location &gun, const item_location &mod )
+{
+    if( !owned_gunmod_pair( who, gun, mod ) || who.is_dead_state() || who.in_sleep_state() ||
+        who.is_underwater() || who.is_mounted() || who.controlling_vehicle ||
+        ( !who.has_trait( trait_DEBUG_HS ) && !who.meets_requirements( *mod, *gun ) ) ) {
+        return std::nullopt;
+    }
+    gunmod_offer result;
+    result.permanent = mod->is_irremovable();
+    const auto [roll, risk] = who.gunmod_installation_odds( gun, *mod );
+    result.chance[0] = roll;
+    result.risk[0] = risk;
+    if( roll < 100 ) {
+        if( who.has_charges( itype_small_repairkit, 100 ) ) {
+            result.chance[1] = std::min( 100, roll * 2 );
+            result.risk[1] = risk / 2;
+        }
+        if( who.has_charges( itype_large_repairkit, 25 ) ) {
+            result.chance[2] = std::min( 100, roll * 3 );
+            result.risk[2] = 0;
+        }
+    }
+    return result;
+}
+
+bool realtime::start_gunmod( Character &who, const item_location &gun, const item_location &mod,
+                            int method, const gunmod_offer &shown )
+{
+    const auto live = offer_gunmod( who, gun, mod );
+    if( who.activity || !live || method < 0 || method >= gunmod_offer::methods ||
+        shown.permanent != live->permanent || shown.chance[method] < 0 || live->chance[method] < 0 ||
+        live->chance[method] < shown.chance[method] || live->risk[method] > shown.risk[method] ||
+        ( !who.has_trait( trait_DEBUG_HS ) && !who.can_use( *mod, *gun ) ) ) {
+        return false;
+    }
+    const std::string kit = method == 1 ? itype_small_repairkit.str() :
+                            method == 2 ? itype_large_repairkit.str() : std::string();
+    const int charges = method == 1 ? 100 : method == 2 ? 25 : 0;
+    const int moves = who.has_trait( trait_DEBUG_HS ) ? 0 : to_moves<int>(
+                          mod->type->gunmod->install_time );
+    // Use both specific carried objects. Do not call the classic modal
+    // chooser or substitute another same-type item during a server tick.
+    player_activity job( gunmod_add_activity_actor( moves, kit ) );
+    job.targets = { gun, mod };
+    job.values = { 0, live->chance[method], live->risk[method], charges };
+    who.assign_activity( job );
+    return who.activity.id().str() == "ACT_GUNMOD_ADD";
+}
+
+bool realtime::valid_gunmod_installation( const Character &who, const player_activity &job )
+{
+    if( !dynamic_cast<const gunmod_add_activity_actor *>( job.get_actor() ) ||
+        job.targets.size() != 2 || job.values.size() != 4 ||
+        !owned_gunmod_pair( who, job.targets[0], job.targets[1] ) ) {
+        return false;
+    }
+    // A saved/mutating inventory must not silently supply missing charges.
+    // Validate the original activity payload before the native finish runs.
+    const int charges = job.values[3];
+    const itype_id kit( job.name );
+    return ( charges == 0 && job.name.empty() ) ||
+           ( ( ( kit == itype_small_repairkit && charges == 100 ) ||
+               ( kit == itype_large_repairkit && charges == 25 ) ) && who.has_charges( kit, charges ) );
 }
 
 void Character::gunmod_add( item &gun, item &mod )

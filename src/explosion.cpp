@@ -16,6 +16,7 @@
 #include <utility>
 #include <vector>
 
+#include "avatar.h"
 #include "bodypart.h"
 #include "calendar.h"
 #include "cata_utility.h"
@@ -54,7 +55,15 @@
 #include "options.h"
 #include "point.h"
 #include "projectile.h"
+#include "realtime_messages.h"
+#include "realtime_monster_motion.h"
+#include "realtime_regions.h"
 #include "rng.h"
+#if defined(TILES) && defined(ENABLE_FP3D)
+#include "fp3d_peer_impacts.h"
+#include "fp3d_projectile_fx.h"
+#include "sdltiles.h"
+#endif
 #include "shadowcasting.h"
 #include "sounds.h"
 #include "translations.h"
@@ -183,7 +192,7 @@ float gurney_spherical( const double charge, const double mass )
 
 // (C1001) Compiler Internal Error on Visual Studio 2015 with Update 2
 static void do_blast( map *m, const Creature *source, const tripoint_bub_ms &p, const float power,
-                      const float distance_factor, const bool fire )
+                      const float distance_factor, const bool fire, bool audited_death )
 {
     const float tile_dist = 1.0f;
     const float diag_dist = trigdist ? M_SQRT2 * tile_dist : 1.0f * tile_dist;
@@ -197,6 +206,10 @@ static void do_blast( map *m, const Creature *source, const tripoint_bub_ms &p, 
     static constexpr std::array<int, 10> z_offset = { 0, 0,  0, 0,  0,  0,  0, 0, 1, -1 };
     const size_t max_index = 10;
 
+#if defined(TILES) && defined(ENABLE_FP3D)
+    const bool render_death_debris = audited_death && get_creature_tracker().continuous_projection();
+    std::vector<tripoint_bub_ms> broken_sites;
+#endif
     m->bash( p, fire ? power : ( 2 * power ), true, false, false );
 
     std::priority_queue< std::pair<float, tripoint_bub_ms>, std::vector< std::pair<float, tripoint_bub_ms> >, pair_greater_cmp_first >
@@ -256,7 +269,18 @@ static void do_blast( map *m, const Creature *source, const tripoint_bub_ms &p, 
                                          force / 2;
                 if( z_offset[i] == 0 ) {
                     // Horizontal - no floor bashing
+#if defined(TILES) && defined(ENABLE_FP3D)
+                    const bool watch = render_death_debris && dest.z() == p.z();
+                    const ter_id old_terrain = watch ? m->ter( dest ) : ter_id{};
+                    const furn_id old_furniture = watch ? m->furn( dest ) : furn_id{};
+#endif
                     m->bash( dest, bash_force, true, false, false, nullptr, false );
+#if defined(TILES) && defined(ENABLE_FP3D)
+                    if( watch && ( old_terrain != m->ter( dest ) ||
+                                   old_furniture != m->furn( dest ) ) ) {
+                        broken_sites.push_back( dest );
+                    }
+#endif
                 } else if( z_offset[i] > 0 ) {
                     // Should actually bash through the floor first, but that's not really possible yet
                     m->bash( dest, bash_force, true, false, true, nullptr, false );
@@ -323,8 +347,18 @@ static void do_blast( map *m, const Creature *source, const tripoint_bub_ms &p, 
         draw_custom_explosion( explosion_colors );
     }
 
+#if defined(TILES) && defined(ENABLE_FP3D)
+    if( !broken_sites.empty() ) {
+        const std::vector<tripoint_bub_ms> actual_tiles( closed.begin(), closed.end() );
+        fp3d_multiplayer::render_native_monster_burst( *m, p, actual_tiles,
+                fp3d_projectile_fx::kind::death_fragment, &broken_sites );
+    }
+#endif
+
     creature_tracker &creatures = get_creature_tracker();
     Creature *mutable_source = source == nullptr ? nullptr : creatures.creature_at( source->pos_abs() );
+    const bool monster_death_wave = audited_death && creatures.continuous_projection();
+    const tripoint_abs_ms origin = m->get_abs( p );
     for( const tripoint_bub_ms &pt : closed ) {
         const float force = power * std::pow( distance_factor, dist_map.at( pt ) );
         if( force < 1.0f ) {
@@ -366,6 +400,9 @@ static void do_blast( map *m, const Creature *source, const tripoint_bub_ms &p, 
             const int actual_dmg = rng_float( dmg * 2, dmg * 3 );
             critter->apply_damage( mutable_source, bodypart_id( "torso" ), actual_dmg );
             critter->check_dead_state( m );
+            if( monster_death_wave && actual_dmg > 0 ) {
+                realtime::begin_death_blast_recoil( *critter, origin, force );
+            }
             add_msg_debug( debugmode::DF_EXPLOSION, "Blast hits %s for %d damage", critter->disp_name(),
                            actual_dmg );
             continue;
@@ -395,6 +432,7 @@ static void do_blast( map *m, const Creature *source, const tripoint_bub_ms &p, 
             }
         };
 
+        bool hurt = false;
         for( const blastable_part &blp : blast_parts ) {
             const int part_dam = rng( force * blp.low_mul, force * blp.high_mul );
             const std::string hit_part_name = body_part_name_accusative( blp.bp );
@@ -406,8 +444,12 @@ static void do_blast( map *m, const Creature *source, const tripoint_bub_ms &p, 
             add_msg_debug( debugmode::DF_EXPLOSION, "%s for %d raw, %d actual", hit_part_name, part_dam,
                            res_dmg );
             if( res_dmg > 0 ) {
+                hurt = true;
                 pl->add_msg_if_player( m_bad, _( "Your %s is hit for %d damage!" ), hit_part_name, res_dmg );
             }
+        }
+        if( monster_death_wave && hurt ) {
+            realtime::begin_death_blast_recoil( *pl, origin, force );
         }
     }
 }
@@ -544,8 +586,18 @@ void explosion( const Creature *source, map *here, const tripoint_bub_ms &p,
     _explosions.emplace_back( source, here->get_abs( p ), ex );
 }
 
+void audited_monster_death_explosion( const Creature &source, const tripoint_bub_ms &p,
+                                      float power, float factor )
+{
+    explosion_data data;
+    data.power = power;
+    data.distance_factor = factor;
+    data.fire = true;
+    _explosions.emplace_back( &source, get_map().get_abs( p ), data, true );
+}
+
 void _make_explosion( map *m, const Creature *source, const tripoint_bub_ms &p,
-                      const explosion_data &ex )
+                      const explosion_data &ex, bool audited_death )
 {
     map &bubble_map = reality_bubble();
 
@@ -572,13 +624,19 @@ void _make_explosion( map *m, const Creature *source, const tripoint_bub_ms &p,
     } else if( ex.distance_factor > 0.0f && ex.power > 0.0f ) {
         // Power rescaled to mean grams of TNT equivalent, this scales it roughly back to where
         // it was before until we re-do blasting power to be based on TNT-equivalent directly.
-        do_blast( m, source, p, ex.power / 15.0, ex.distance_factor, ex.fire );
+        do_blast( m, source, p, ex.power / 15.0, ex.distance_factor, ex.fire, audited_death );
     }
 
     const shrapnel_data &shr = ex.shrapnel;
     if( shr.casing_mass > 0 ) {
         std::vector<tripoint_bub_ms> shrapnel_locations = shrapnel( m, source, p, ex.power, shr.casing_mass,
                 shr.fragment_mass );
+#if defined(TILES) && defined(ENABLE_FP3D)
+        if( audited_death ) {
+            fp3d_multiplayer::render_native_monster_burst( *m, p, shrapnel_locations,
+                    fp3d_projectile_fx::kind::death_fragment );
+        }
+#endif
 
         // If explosion drops shrapnel...
         if( shr.recovery > 0 && !shr.drop.is_null() ) {
@@ -604,18 +662,23 @@ void _make_explosion( map *m, const Creature *source, const tripoint_bub_ms &p,
     }
 }
 
-void flashbang( const tripoint_bub_ms &p, bool player_immune )
+void flashbang( const tripoint_bub_ms &p, const Creature *immune )
 {
     draw_explosion( p, 8, c_white );
-    Character &player_character = get_player_character();
-    int dist = rl_dist( player_character.pos_bub(), p );
     map &here = get_map();
-    if( dist <= 8 && !player_immune ) {
+    const auto flash_player = [&]( Character &player_character ) {
+        const auto tile = player_character.pos_bub( here );
+        const int dist = rl_dist( tile, p );
+        if( &player_character == immune || player_character.is_dead_state() ||
+            dist > 8 || !here.inbounds( tile ) ) {
+            return;
+        }
+        const realtime::scoped_player_messages personal( &player_character );
         if( !player_character.has_flag( STATIC( json_character_flag( "IMMUNE_HEARING_DAMAGE" ) ) ) &&
             !player_character.is_wearing( itype_rm13_armor_on ) ) {
             player_character.add_effect( effect_deaf, time_duration::from_turns( 40 - dist * 4 ) );
         }
-        if( here.sees( player_character.pos_bub(), p, 8 ) ) {
+        if( here.sees( tile, p, 8 ) ) {
             int flash_mod = 0;
             if( player_character.has_trait( trait_PER_SLIME ) ) {
                 if( one_in( 2 ) ) {
@@ -633,13 +696,17 @@ void flashbang( const tripoint_bub_ms &p, bool player_immune )
             player_character.add_env_effect( effect_blind, bodypart_id( "eyes" ), ( 12 - flash_mod - dist ) / 2,
                                              time_duration::from_turns( 10 - dist ) );
         }
+    };
+    flash_player( get_player_character() );
+    for( const auto &guest : realtime::online_guests() ) {
+        flash_player( *guest.second );
     }
     for( monster &critter : g->all_monsters() ) {
         if( critter.type->in_species( species_ROBOT ) ) {
             continue;
         }
         // TODO: can the following code be called for all types of creatures
-        dist = rl_dist( critter.pos_bub(), p );
+        const int dist = rl_dist( critter.pos_bub(), p );
         if( dist <= 8 ) {
             if( dist <= 4 ) {
                 critter.add_effect( effect_stunned, time_duration::from_turns( 10 - dist ) );
@@ -657,7 +724,7 @@ void flashbang( const tripoint_bub_ms &p, bool player_immune )
 }
 
 void shockwave( const tripoint_bub_ms &p, int radius, int force, int stun, int dam_mult,
-                bool ignore_player )
+                const Creature *immune )
 {
     draw_explosion( p, radius, c_blue );
 
@@ -675,7 +742,7 @@ void shockwave( const tripoint_bub_ms &p, int radius, int force, int stun, int d
     }
     // TODO: combine the two loops and the case for avatar using all_creatures()
     for( npc &guy : g->all_npcs() ) {
-        if( guy.posz() != p.z() ) {
+        if( &guy == immune || guy.posz() != p.z() ) {
             continue;
         }
         if( rl_dist( guy.pos_bub(), p ) <= radius ) {
@@ -683,12 +750,20 @@ void shockwave( const tripoint_bub_ms &p, int radius, int force, int stun, int d
             g->knockback( p, guy.pos_bub(), force, stun, dam_mult );
         }
     }
-    Character &player_character = get_player_character();
-    if( rl_dist( player_character.pos_bub(), p ) <= radius && !ignore_player &&
-        ( !player_character.has_trait( trait_LEG_TENT_BRACE ) ||
-          !player_character.is_barefoot() ) ) {
+    const auto knock_player = [&]( Character &player ) {
+        const auto tile = player.pos_bub( get_map() );
+        if( &player == immune || player.is_dead_state() || tile == p || tile.z() != p.z() ||
+            !get_map().inbounds( tile ) || rl_dist( tile, p ) > radius ||
+            ( player.has_trait( trait_LEG_TENT_BRACE ) && player.is_barefoot() ) ) {
+            return;
+        }
+        const realtime::scoped_player_messages personal( &player );
         add_msg( m_bad, _( "You're caught in the shockwave!" ) );
-        g->knockback( p, player_character.pos_bub(), force, stun, dam_mult );
+        g->knockback( p, tile, force, stun, dam_mult );
+    };
+    knock_player( get_player_character() );
+    for( const auto &guest : realtime::online_guests() ) {
+        knock_player( *guest.second );
     }
 }
 
@@ -975,6 +1050,12 @@ void process_explosions()
 
         if( bubble_pos.x() - safe_range < 0 || bubble_pos.x() + safe_range > MAPSIZE_X ||
             bubble_pos.y() - safe_range < 0 || bubble_pos.y() + safe_range > MAPSIZE_Y ) {
+#if defined(TILES) && defined(ENABLE_FP3D)
+            // The title camera never follows a blast into a second map.
+            if( is_native_menu_demo_worker() ) {
+                continue;
+            }
+#endif
             map m;
             const tripoint_abs_sm origo( project_to<coords::sm>( ex.pos ) - point_rel_sm{ HALF_MAPSIZE, HALF_MAPSIZE} );
             // Create a map centered around the explosion point to allow an explosion with a radius of up to 5 submaps
@@ -987,10 +1068,11 @@ void process_explosions()
             m.spawn_monsters( true, true );
             g->load_npcs( &m );
             process_explosions_in_progress = false;
-            _make_explosion( &m, ex.source, m.get_bub( ex.pos ), ex.data );
+            _make_explosion( &m, ex.source, m.get_bub( ex.pos ), ex.data, ex.audited_monster_death );
             m.process_falling();
         } else {
-            _make_explosion( bubble_map, ex.source, bubble_map->get_bub( ex.pos ), ex.data );
+            _make_explosion( bubble_map, ex.source, bubble_map->get_bub( ex.pos ), ex.data,
+                             ex.audited_monster_death );
         }
     }
 }

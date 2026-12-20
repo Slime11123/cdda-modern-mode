@@ -17,6 +17,8 @@
 class JsonOut;
 class JsonValue;
 
+class avatar;
+
 namespace catacurses
 {
 class window;
@@ -105,13 +107,14 @@ class diary
         void deserialize( const JsonValue &jsin );
         void serialize( JsonOut &jsout );
 
-    private:
-        /*Uses editor window class to edit the text.*/
-        void edit_page_ui( const std::function<catacurses::window()> &create_window );
+        size_t page_count() const {
+            return pages.size();
+        }
         /*set page to be be shown in ui*/
         int set_opened_page( int pagenum );
         /*create a new page and adds current character progression*/
         void new_page();
+        void new_page( avatar &who );
         /*set page text*/
         void set_page_text( std::string text );
         /*delite current page*/
@@ -126,12 +129,13 @@ class diary
         /*returns a map corresponding to the change_list with descriptions*/
         std::map<int, std::string> get_desc_map();
 
-        /*returns pointer to current page*/
-        diary_page *get_page_ptr( int offset = 0 );
         /*returns the text of opened page*/
         std::string get_page_text();
         /*returns text for head of page*/
         std::string get_head_text();
+    private:
+        void edit_page_ui( const std::function<catacurses::window()> &create_window );
+        diary_page *get_page_ptr( int offset = 0 );
         /*the following methods are used to fill the change_list and desc_map in comparison to the previous page*/
         void skill_changes();
         void kill_changes();

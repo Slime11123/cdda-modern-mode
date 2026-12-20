@@ -7,6 +7,7 @@
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -17,6 +18,8 @@
 class JsonArray;
 class JsonObject;
 class cata_path;
+
+class avatar;
 
 class snippet_library
 {
@@ -59,6 +62,7 @@ class snippet_library
         * is no snippet with such id.
         */
         std::optional<talk_effect_t> get_EOC_by_id( const snippet_id &id ) const;
+        void examine( avatar &reader, const snippet_id &id ) const;
         /**
         * Returns the name connected with the snippet referenced by the id, or std::nullopt if there
         * is no snippet with such id.
@@ -128,6 +132,7 @@ class snippet_library
         // front facing name
         std::unordered_map<snippet_id, translation> name_by_id;
         std::unordered_map<snippet_id, talk_effect_t> EOC_by_id;
+        std::unordered_set<snippet_id> reader_only_effects;
 
         struct weighted_id {
             // Accumulated weight that increases in the direction of the vector, used for randomization

@@ -41,6 +41,16 @@ struct locomotion_input {
     std::optional<std::uint64_t> death;
     bool crouching = false;
     activity_input activities;
+
+    // A death pose holds its last frame until the simulation confirms a new life.
+    // Clear this actor's queued motions and its renderer together, once per death.
+    template<typename ResetPlayback>
+    void finish_death( ResetPlayback reset_playback ) {
+        if( death ) {
+            *this = {};
+            reset_playback();
+        }
+    }
 };
 
 inline bool recent_player_step( const std::optional<successful_step> &step, const std::uint64_t now )

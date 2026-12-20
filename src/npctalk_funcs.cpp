@@ -456,6 +456,13 @@ void talk_function::goto_location( npc &p )
 
 void talk_function::assign_guard( npc &p )
 {
+    // Retain the caller for their faction report without changing guard AI.
+    if( const auto *leader = p.maybe_get_value( "mp_follow_player" ) ) {
+        const double id = leader->dbl();
+        p.set_value( "mp_guard_player", id );
+    } else if( !p.is_guarding() ) {
+        p.remove_value( "mp_guard_player" );
+    }
     p.remove_value( "mp_follow_player" );
     if( !p.is_player_ally() ) {
         p.set_mission( NPC_MISSION_GUARD );
@@ -502,6 +509,7 @@ void talk_function::assign_camp( npc &p )
 
 void talk_function::stop_guard( npc &p )
 {
+    p.remove_value( "mp_guard_player" );
     p.remove_value( "mp_follow_player" );
     if( !p.is_player_ally() ) {
         p.set_attitude( NPCATT_NULL );
@@ -940,6 +948,7 @@ void talk_function::drop_items_in_place( npc &p )
 
 static void bind_follower( npc &person, const avatar &leader )
 {
+    person.remove_value( "mp_guard_player" );
     if( &leader == &get_avatar() ) {
         person.remove_value( "mp_follow_player" );
     } else {

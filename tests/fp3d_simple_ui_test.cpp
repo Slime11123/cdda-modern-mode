@@ -15,6 +15,12 @@
 #include "cata_scope_helpers.h"
 #include "color_loader.h"
 #include "fp3d_simple_ui.h"
+#include "fp3d_vehicle_workbench.h"
+#include "fp3d_gun_bench.h"
+#include "fp3d_gun_slots.h"
+#include "fp3d_survival_style.h"
+#include "fp3d_ui_language.h"
+#include "vehicle.h"
 #include "fp3d_abilities.h"
 #include "fp3d_modern_ui.h"
 #include "fp3d_inventory.h"
@@ -416,6 +422,211 @@ TEST_CASE( "modern_reload_wheel_requires_a_current_carried_choice", "[fp3d_reloa
         server.handle( you, here, pick );
         CHECK_FALSE( you.activity );
     }
+}
+
+TEST_CASE( "gun bench selects a carried part and confirms only on Done", "[.][gun_bench_ui]" )
+{
+    const auto previous = TranslationManager::GetInstance().GetCurrentLanguage();
+    on_out_of_scope restore_language( [&]() { set_language( previous ); } );
+    set_language( "zh_CN" );
+    clear_map();
+    clear_avatar();
+    avatar &you = get_avatar();
+    you.set_skill_level( skill_id( "gun" ), 7 );
+    you.set_skill_level( skill_id( "rifle" ), 7 );
+    REQUIRE( you.wear_item( item( itype_id( "debug_backpack" ) ), false ) );
+    you.set_wielded_item( item( itype_id( "ak47" ) ) );
+    auto gun = you.get_wielded_item();
+    for( const char *id : { "sights_mount", "rail_mount", "rail_laser_sight" } ) {
+        item part{ itype_id( id ) };
+        REQUIRE( gun->is_gunmod_compatible( part ).success() );
+        REQUIRE( gun->put_in( part, pocket_type::MOD ).success() );
+    }
+    SDL_Surface_Ptr surface( SDL_CreateSurface( 1440, 900, SDL_PIXELFORMAT_RGBA32 ) );
+    REQUIRE( surface );
+    SDL_Renderer_Ptr renderer( SDL_CreateSoftwareRenderer( surface.get() ) );
+    REQUIRE( renderer );
+    tileset_cache cache;
+    GeometryRenderer_Ptr geometry = std::make_unique<DefaultGeometryRenderer>();
+    restore_on_out_of_scope restore_tiles( tilecontext );
+    tilecontext = std::make_shared<cata_tiles>( renderer, geometry, cache );
+    restore_on_out_of_scope restore_names( TILESETS );
+    TILESETS.insert_or_assign( "UltimateCataclysm", PATH_INFO::gfxdir() / "UltimateCataclysm" );
+    const auto tiles = cache.load_tileset( "UltimateCataclysm", renderer, false, false, false, true );
+    REQUIRE( tiles );
+    fp3d_materials::set_tileset( tiles, renderer );
+    on_out_of_scope release( [] { fp3d_materials::release(); } );
+
+    ImGui::CreateContext();
+    on_out_of_scope destroy( [] { ImGui::DestroyContext(); } );
+    REQUIRE( ImGui_ImplSDLRenderer3_Init( renderer.get() ) );
+    on_out_of_scope shutdown( [] { ImGui_ImplSDLRenderer3_Shutdown(); } );
+    auto &io = ImGui::GetIO();
+    io.IniFilename = nullptr;
+    io.DisplaySize = ImVec2( 1440, 900 );
+    const auto font = std::getenv( "CDDA_BENCH_TEST_FONT" );
+    REQUIRE( io.Fonts->AddFontFromFileTTF( font ? font : "data/font/unifont.ttf", 21.f, nullptr,
+                                          io.Fonts->GetGlyphRangesChineseFull() ) );
+    gun->ammo_set( gun->ammo_default(), 20 );
+    REQUIRE( gun->ammo_remaining() == 20 );
+    fp3d_gun_bench bench;
+    bench.stats = fp3d_gun_stats::capture( *gun, you );
+    CHECK( bench.stats.rounds == 20 );
+    CHECK( bench.stats.range > 0 );
+    CHECK( bench.stats.damage > 0 );
+    bench.slots = fp3d_gun_slots( *gun );
+    bench.name = gun->tname();
+    bench.type = gun->typeId().str();
+    for( const char *id : { "red_dot_sight", "holo_sight", "rifle_scope", "acog_scope" } ) {
+        auto loc = you.i_add( item( itype_id( id ) ) );
+        REQUIRE( loc );
+        if( const auto offer = realtime::offer_gunmod( you, gun, loc ) ) {
+            bench.choices.push_back( { loc->type->gunmod->location.str(), loc->tname(), id, "", *offer, loc } );
+        }
+    }
+    REQUIRE( bench.choices.size() >= 2 );
+    bench.open();
+    const auto it = std::find_if( bench.slots.begin(), bench.slots.end(), []( const auto &slot ) {
+        return slot.first == "sights";
+    } );
+    REQUIRE( it != bench.slots.end() );
+    const int index = std::distance( bench.slots.begin(), it );
+    const auto frame = [&]() {
+        SDL_SetRenderDrawColor( renderer.get(), 17, 20, 25, 255 );
+        SDL_RenderClear( renderer.get() );
+        ImGui_ImplSDLRenderer3_NewFrame();
+        ImGui::NewFrame();
+        const auto render_bench = [&]() {
+            const fp3d_survival_style::scoped_theme theme( 1 );
+            ImGui::SetNextWindowPos( { 0, 0 } );
+            ImGui::SetNextWindowSize( io.DisplaySize );
+            ImGui::PushStyleVar( ImGuiStyleVar_WindowPadding, { 14, 12 } );
+            ImGui::PushStyleVar( ImGuiStyleVar_FramePadding, { 7, 5 } );
+            ImGui::PushStyleVar( ImGuiStyleVar_ItemSpacing, { 8, 6 } );
+            ImGui::Begin( "bench", nullptr, ImGuiWindowFlags_NoTitleBar );
+            const bool submit = bench.draw( false );
+            ImGui::End();
+            ImGui::PopStyleVar( 3 );
+            return submit;
+        };
+        const bool submit = render_bench();
+        ImGui::Render();
+        ImGui_ImplSDLRenderer3_RenderDrawData( ImGui::GetDrawData(), renderer.get() );
+        SDL_RenderPresent( renderer.get() );
+        return submit;
+    };
+    const auto click = [&]( float x, float y ) {
+        io.AddMousePosEvent( x, y );
+        io.AddMouseButtonEvent( 0, true );
+        CHECK_FALSE( frame() );
+        io.AddMouseButtonEvent( 0, false );
+        return frame();
+    };
+    frame();
+    frame();
+    const int columns = ( bench.slots.size() + 1 - index % 2 ) / 2;
+    const float canvas = 1412 - 13 * 21 - 8;
+    const float x = 1426 - canvas * .5f + canvas * .96f * ( ( index / 2 + .5f ) / columns - .5f );
+    CHECK_FALSE( click( x, index % 2 ? 715 : 135 ) );
+    frame();
+    auto &popups = ImGui::GetCurrentContext()->OpenPopupStack;
+    REQUIRE_FALSE( popups.empty() );
+    auto pos = popups.back().Window->Pos;
+    if( const auto path = std::getenv( "CDDA_BENCH_MENU_BMP" ) ) {
+        CHECK( SDL_SaveBMP( surface.get(), path ) );
+    }
+    CHECK_FALSE( click( pos.x + 55, pos.y + 58 ) );
+    frame();
+    REQUIRE( bench.selected >= 0 );
+    CHECK( bench.mount == index );
+    CHECK_FALSE( you.activity );
+    if( const auto path = std::getenv( "CDDA_BENCH_SCREEN_BMP" ) ) {
+        CHECK( SDL_SaveBMP( surface.get(), path ) );
+    }
+    CHECK( click( 1360, 845 ) );
+    CHECK_FALSE( bench.active );
+    bench.open();
+    frame();
+    CHECK_FALSE( click( 32, 29 ) );
+    CHECK_FALSE( bench.active );
+    CHECK_FALSE( you.activity );
+}
+
+TEST_CASE( "workbench_draws_car_tiles_and_routes_mouse_to_mount", "[.][garage_ui]" )
+{
+    SDL_Surface_Ptr surface( SDL_CreateSurface( 960, 600, SDL_PIXELFORMAT_RGBA32 ) );
+    REQUIRE( surface );
+    SDL_Renderer_Ptr renderer( SDL_CreateSoftwareRenderer( surface.get() ) );
+    REQUIRE( renderer );
+    tileset_cache cache;
+    GeometryRenderer_Ptr geometry = std::make_unique<DefaultGeometryRenderer>();
+    restore_on_out_of_scope restore_tiles( tilecontext );
+    tilecontext = std::make_shared<cata_tiles>( renderer, geometry, cache );
+    restore_on_out_of_scope restore_names( TILESETS );
+    TILESETS.insert_or_assign( "UltimateCataclysm", PATH_INFO::gfxdir() / "UltimateCataclysm" );
+    const auto tiles = cache.load_tileset( "UltimateCataclysm", renderer, false, false, false, true );
+    REQUIRE( tiles );
+    fp3d_materials::set_tileset( tiles, renderer );
+    on_out_of_scope release( [] { fp3d_materials::release(); } );
+
+    ImGui::CreateContext();
+    on_out_of_scope destroy( [] { ImGui::DestroyContext(); } );
+    REQUIRE( ImGui_ImplSDLRenderer3_Init( renderer.get() ) );
+    on_out_of_scope shutdown( [] { ImGui_ImplSDLRenderer3_Shutdown(); } );
+    auto &io = ImGui::GetIO();
+    io.IniFilename = nullptr;
+    io.DisplaySize = ImVec2( 960, 600 );
+    REQUIRE( io.Fonts->AddFontFromFileTTF( "data/font/unifont.ttf", 16.f, nullptr,
+                                          io.Fonts->GetGlyphRangesChineseFull() ) );
+    vehicle car( vproto_id( "car" ) );
+    vehicle_workbench view;
+    view.read_vehicle( car );
+    REQUIRE( view.parts.size() > 10 );
+    view.reveal = false;
+    int picked = -2;
+    int actions = 0;
+    int menu_part = -1;
+    auto frame = [&]() {
+        ImGui_ImplSDLRenderer3_NewFrame();
+        ImGui::NewFrame();
+        ImGui::SetNextWindowPos( { 0, 0 } );
+        ImGui::SetNextWindowSize( io.DisplaySize );
+        ImGui::Begin( "workbench", nullptr, ImGuiWindowFlags_NoTitleBar );
+        view.draw( 560, true, [&]( point, int id ) {
+            picked = id;
+        }, [&]( int id ) {
+            ++actions;
+            if( id >= 0 ) {
+                menu_part = id;
+            }
+            ImGui::MenuItem( "Test" );
+        } );
+        ImGui::End();
+        ImGui::Render();
+        ImGui_ImplSDLRenderer3_RenderDrawData( ImGui::GetDrawData(), renderer.get() );
+        SDL_RenderPresent( renderer.get() );
+    };
+    frame();
+    frame();
+    CHECK( std::count_if( view.icons.begin(), view.icons.end(), []( const auto &it ) {
+        return !!it.second;
+    } ) >= 3 );
+    if( const auto *path = std::getenv( "CDDA_WORKBENCH_QA_BMP" ) ) {
+        CHECK( SDL_SaveBMP( surface.get(), path ) );
+    }
+    io.AddMousePosEvent( 200, 290 );
+    io.AddMouseButtonEvent( 0, true );
+    frame();
+    CHECK( picked == -1 );
+    io.AddMouseButtonEvent( 0, false );
+    frame();
+    io.AddMousePosEvent( 480, 50 );
+    io.AddMouseButtonEvent( 1, true );
+    frame();
+    REQUIRE( picked >= 0 );
+    CHECK( view.cursor == car.part( picked ).mount.raw() );
+    CHECK( actions > 0 );
+    CHECK( menu_part == picked );
 }
 
 // Needs the full graphics distribution. Render the actual wheel without a window.

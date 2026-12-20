@@ -36,6 +36,7 @@
 #include "map.h"
 #include "map_iterator.h"
 #include "monster.h"
+#include "mtype.h"
 #include "npc.h"
 #include "npc_orders.h"
 #include "omdata.h"
@@ -371,13 +372,17 @@ void mission::assign( avatar &u, const std::optional<tripoint_abs_omt> &existing
     const mission_context context( u );
     player_id = u.getID();
     u.on_mission_assignment( *this );
-    if( status == mission_status::yet_to_start ) {
-        const kill_tracker &kills = g->get_kill_tracker();
-        if( type->goal == MGOAL_KILL_MONSTER_TYPE && monster_type != mtype_id::NULL_ID() ) {
-            kill_count_to_reach = kills.kill_count( monster_type ) + monster_kill_goal;
-        } else if( type->goal == MGOAL_KILL_MONSTER_SPEC ) {
-            kill_count_to_reach = kills.kill_count( monster_species ) + monster_kill_goal;
+    if( type->goal == MGOAL_KILL_MONSTER_TYPE || type->goal == MGOAL_KILL_MONSTER_SPEC ) {
+        // Also reset on reassignment after another character's death.
+        step = 0;
+        kill_count_to_reach = monster_kill_goal;
+        if( &u == &get_avatar() ) {
+            const kill_tracker &kills = g->get_kill_tracker();
+            kill_count_to_reach += type->goal == MGOAL_KILL_MONSTER_TYPE ?
+                                   kills.kill_count( monster_type ) : kills.kill_count( monster_species );
         }
+    }
+    if( status == mission_status::yet_to_start ) {
         dialogue d( get_talker_for( u ), get_talker_for( g->find_npc( npc_id ) ) );
         time_duration deadline_as_var = type->deadline.evaluate( d );
         if( deadline_as_var != 0_turns ) {
@@ -542,6 +547,36 @@ void mission::wrap_up()
     type->end( this );
 }
 
+void mission::record_guest_kill( const avatar &owner, const mtype_id &victim )
+{
+    if( &owner == &get_avatar() || player_id != owner.getID() || !in_progress() ||
+        step >= monster_kill_goal ) {
+        return;
+    }
+    if( ( type->goal == MGOAL_KILL_MONSTER_TYPE && monster_type == victim ) ||
+        ( type->goal == MGOAL_KILL_MONSTER_SPEC && victim->in_species( monster_species ) ) ) {
+        ++step;
+    }
+}
+
+std::optional<std::pair<int, int>> mission::kill_progress( const avatar &owner ) const
+{
+    if( player_id != owner.getID() || monster_kill_goal <= 0 ||
+        ( type->goal != MGOAL_KILL_MONSTER_TYPE && type->goal != MGOAL_KILL_MONSTER_SPEC ) ) {
+        return std::nullopt;
+    }
+    // Older guest saves only stored a host-relative threshold. No individual
+    // progress can be recovered from it. Their unused step starts at zero.
+    int done = step;
+    if( &owner == &get_avatar() ) {
+        const kill_tracker &kills = g->get_kill_tracker();
+        const int count = type->goal == MGOAL_KILL_MONSTER_TYPE ?
+                          kills.kill_count( monster_type ) : kills.kill_count( monster_species );
+        done = count - ( kill_count_to_reach - monster_kill_goal );
+    }
+    return std::make_pair( std::clamp( done, 0, monster_kill_goal ), monster_kill_goal );
+}
+
 bool mission::is_complete( const character_id &_npc_id ) const
 {
     if( status == mission_status::success ) {
@@ -687,10 +722,10 @@ bool mission::is_complete( const character_id &_npc_id ) const
             return step >= 1;
 
         case MGOAL_KILL_MONSTER_TYPE:
-            return g->get_kill_tracker().kill_count( monster_type ) >= kill_count_to_reach;
-
-        case MGOAL_KILL_MONSTER_SPEC:
-            return g->get_kill_tracker().kill_count( monster_species ) >= kill_count_to_reach;
+        case MGOAL_KILL_MONSTER_SPEC: {
+            const auto progress = kill_progress( player_character );
+            return progress && progress->first >= progress->second;
+        }
 
         case MGOAL_CONDITION: {
             std::unique_ptr<talker> beta;

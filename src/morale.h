@@ -6,6 +6,7 @@
 #include <functional>
 #include <map>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "calendar.h"
@@ -55,6 +56,8 @@ class player_morale
         /**calculates the percentage contribution for each morale point*/
         void calculate_percentage();
 
+        // Read-only breakdown for an observer's character panel.
+        std::vector<std::pair<std::string, int>> contributions() const;
         int get_total_positive_value() const;
         int get_total_negative_value() const;
 

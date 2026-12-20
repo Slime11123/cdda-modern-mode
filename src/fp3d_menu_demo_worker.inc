@@ -1,13 +1,25 @@
 // Dedicated, isolated menu-demo process. The main menu never invokes
-// map::generate, game::start_game or do_turn in the user's game process.
-// All of these are native CDDA routines operating inside --userdir's
-// private menu-demo-sandbox, with AUTOSAVE disabled and no gameplay save.
+// map generation or advances a world in the user's game process.
+// A private Modern realtime world runs inside --userdir's menu-demo-sandbox,
+// with player input and autosaves disabled.
 #if defined(TILES) && defined(ENABLE_FP3D)
 #include "calendar.h"
+#include "cata_scope_helpers.h"
 #include "creature_tracker.h"
 #include "current_map.h"
 #include "cursesport.h"
+#include "fp3d_menu_demo.h"
+#include "fp3d_menu_preload.h"
+#include "fp3d_realtime_2d_pose.h"
+#include "json_loader.h"
+#include "level_cache.h"
 #include "mapbuffer.h"
+#include "mtype.h"
+#include "realtime_scheduler.h"
+#include "realtime_session.h"
+#include "realtime_world_session.h"
+#include "safe_reference.h"
+#include "weather.h"
 
 #include <algorithm>
 #include <array>
@@ -19,15 +31,14 @@ namespace
 {
 // Display each regular scene for ten real seconds, independently of world turns.
 constexpr Uint32 menu_demo_scene_duration_ms = 10000;
-constexpr int menu_demo_qa_scene_turns = 96;
-// Native CDDA turn cadence for the simulated scenes.
-constexpr int menu_demo_turn_ms = 150;
-// The driving shot advances one map square per step.
+constexpr int menu_demo_qa_director_steps = 96;
+// Scene choreography runs on its own wall clock, not the simulation clock.
+constexpr int menu_demo_director_ms = 150;
+// Limit the length of the driving shot and seed the car's initial speed.
 constexpr int menu_demo_drive_steps = 64;
 constexpr int menu_demo_drive_step_ms = 180;
 constexpr int menu_demo_stat_every = 12;
-// Match the native capture channel's 40 FPS ceiling. World turns keep their
-// independent cadence and native animation callbacks can still publish frames.
+// Pace frame starts at 40 FPS; simulation runs independently at 20 Hz.
 constexpr Uint32 menu_demo_draw_interval = 25;
 // Keep the cached street shot first, then alternate old and new scenes so
 // even a short visit to the title screen shows the additional content.
@@ -66,8 +77,8 @@ std::string menu_demo_vehicle_report( map &here, const tripoint_bub_ms &anchor )
 }
 } // namespace
 
-int run_fp3d_native_menu_worker( const std::string &frame_output, const std::string &tileset,
-                                 int canvas_width, int canvas_height )
+static int run_fp3d_native_menu_worker( const std::string &frame_output, int canvas_width,
+                                        int canvas_height )
 {
     std::filesystem::path sandbox( PATH_INFO::user_dir() );
     sandbox = sandbox.lexically_normal();
@@ -87,16 +98,12 @@ int run_fp3d_native_menu_worker( const std::string &frame_output, const std::str
         };
         trace( "worker_initialize" );
         std::filesystem::create_directories( frame_output );
-        if( !tileset.empty() ) {
-            get_options().get_option( "TILES" ).setValue( tileset );
-        }
         get_options().get_option( "AUTOSAVE" ).setValue( "false" );
-        // Native CDDA real-time turns, no user input or scripted sprite movement.
-        get_options().get_option( "TURN_DURATION" ).setValue( "0.12" );
         // The demonstration must never be interrupted by safety prompts.
         get_options().get_option( "SAFEMODE" ).setValue( "false" );
         get_options().get_option( "AUTOSAFEMODE" ).setValue( "false" );
         get_options().get_option( "SOUND_ENABLED" ).setValue( "false" );
+        get_options().get_option( "ANIMATION_PROJECTILES" ).setValue( "true" );
         // This sandbox loads only the bundled base game. Keep data finalization,
         // but leave the separate consistency check to normal world loading.
         get_options().get_option( "SKIP_VERIFICATION" ).setValue( "true" );
@@ -107,11 +114,12 @@ int run_fp3d_native_menu_worker( const std::string &frame_output, const std::str
         // This is a private, native save of the first live demonstration scene,
         // never a player save or recorded frame. Publish the commit marker only
         // after a complete checkpoint. A killed worker cannot mark a partial save valid.
-        const std::string cache_world = "NativeMenuDemoCacheV1";
+        // Separate the Modern world and marker schema from the previous Classic cache.
+        const std::string cache_world = "ModernMenuDemoCacheV2";
         const auto cache_dir = std::filesystem::path( PATH_INFO::savedir() ) / cache_world;
-        const auto cache_owner = cache_dir / "menu-cache-owner-v1";
-        const auto cache_marker = cache_dir / "menu-cache-ready-v1";
-        const auto cache_tmp = cache_dir / "menu-cache-ready-v1.tmp";
+        const auto cache_owner = cache_dir / "menu-cache-owner-v2";
+        const auto cache_marker = cache_dir / "menu-cache-ready-v2";
+        const auto cache_tmp = cache_dir / "menu-cache-ready-v2.tmp";
         std::error_code cache_ec;
         bool cache_enabled = !qa_skylight_scene;
         bool restored = false;
@@ -127,9 +135,11 @@ int run_fp3d_native_menu_worker( const std::string &frame_output, const std::str
                 std::ifstream marker( cache_marker );
                 std::string version;
                 std::getline( marker, version );
+                const WORLD *cached = world_generator->get_world( cache_world );
                 restored = version == getVersionString() &&
                            static_cast<bool>( marker >> base_x >> base_y >> base_z ) &&
-                           !world_generator->get_world( cache_world )->world_saves.empty();
+                           cached->simulation_settings().mode == world_simulation_mode::modern_realtime &&
+                           !cached->world_saves.empty();
                 if( !restored ) {
                     world_generator->delete_world( cache_world, true );
                 }
@@ -152,7 +162,7 @@ int run_fp3d_native_menu_worker( const std::string &frame_output, const std::str
         } else {
             std::vector<mod_id> mods = { mod_id( "dda" ) };
             WORLD *demo_world = world_generator->make_new_world(
-                                    cache_enabled ? cache_world : "NativeMenuDemo", mods );
+                                    cache_enabled ? cache_world : "ModernMenuDemo", mods );
             if( !demo_world ) {
                 std::cerr << "Menu-demo world creation failed\n";
                 return 75;
@@ -161,6 +171,12 @@ int run_fp3d_native_menu_worker( const std::string &frame_output, const std::str
                 std::ofstream owner( cache_owner );
                 owner << "isolated title demo\n";
                 cache_enabled = static_cast<bool>( owner );
+            }
+            demo_world->load_options( json_loader::from_string(
+                                          R"([{"name":"WORLD_SIMULATION_MODE","value":"modern_realtime"}])" ).get_array() );
+            if( !demo_world->save() ) {
+                std::cerr << "Modern menu-demo world options could not be saved\n";
+                return 75;
             }
             world_generator->set_active_world( demo_world );
             g->setup();
@@ -177,6 +193,11 @@ int run_fp3d_native_menu_worker( const std::string &frame_output, const std::str
             base_z = base.z();
             trace( "demo_cache_miss" );
         }
+        const int demo_day_minutes = world_generator->active_world->simulation_settings().day_minutes;
+        // The private worker initializes weather per scene in place of the
+        // interactive Modern startup. Leave the map-initialization phase now.
+        g->new_game = false;
+        trace( "modern_realtime_world_ready" );
         fp3d_menu::timeline_mark( "demo_world_started" );
         // The title camera is not a real survivor. Keep it safe so game-over
         // prompts cannot interrupt the isolated automated demonstration.
@@ -198,16 +219,16 @@ int run_fp3d_native_menu_worker( const std::string &frame_output, const std::str
         menu_clear_worker_frames( frame_output );
         trace( "started_world" );
 
-        // Enlarge the hidden demo window so its native terrain viewport is at
-        // least the requested canvas. The extra margin absorbs the sidebar and
-        // the message log, and the centre crop removes them again.
+        // The hidden window has no sidebar. Keep just the overscan used for
+        // sub-tile camera motion, rounding up to complete terminal cells.
         {
             const int want_w = canvas_width > 0 ? canvas_width : 1280;
             const int want_h = canvas_height > 0 ? canvas_height : 720;
             const int cell_w = std::max( 1, fontwidth );
             const int cell_h = std::max( 1, fontheight );
-            const int want_cells_w = want_w / cell_w + 64;
-            const int want_cells_h = want_h / cell_h + 4;
+            constexpr int overscan = 48;
+            const int want_cells_w = ( want_w + 2 * overscan + cell_w - 1 ) / cell_w;
+            const int want_cells_h = ( want_h + 2 * overscan + cell_h - 1 ) / cell_h;
             resize_term( want_cells_w, want_cells_h );
             std::ostringstream os;
             os << "canvas_request=" << want_w << "x" << want_h
@@ -232,8 +253,8 @@ int run_fp3d_native_menu_worker( const std::string &frame_output, const std::str
         }
 
         // Each scene is a different part of the sandbox's *real* overmap.
-        // Spawn via vanilla vehicle, NPC and monster APIs, then advance turns
-        // with the normal do_turn() logic. No invented paper-doll or car model.
+        // Spawn native vehicles, NPCs and monsters, then advance them with the
+        // same fixed-step authority as a normal Modern world.
         const mtype_id zombie( "mon_zombie" );
         // Fixed reference point: every scene is placed relative to this, never to
         // the avatar (whose position is what the scenes keep changing), so the
@@ -244,6 +265,11 @@ int run_fp3d_native_menu_worker( const std::string &frame_output, const std::str
             return scene == 0 && !qa_skylight_scene ? scene_base : tripoint_abs_omt(
                 scene_base.x() + ( ( scene * 47 ) % 121 ) - 60,
                 scene_base.y() + ( ( scene * 89 ) % 121 ) - 60, 0 );
+        };
+        const auto scene_time = [&]( int scene ) {
+            const int kind = menu_demo_kind( scene, qa_skylight_scene );
+            return calendar::turn - time_past_midnight( calendar::turn ) +
+                   ( kind == 4 || kind == 8 ? 22_hours : 12_hours );
         };
         struct scene_location {
             tripoint_abs_omt position;
@@ -310,6 +336,10 @@ int run_fp3d_native_menu_worker( const std::string &frame_output, const std::str
             // Consume the already resolved location from the previous shot.
             // The first cached scene is already at its exact native position.
             scene_location selected{ actor.pos_abs_omt() };
+            // Activate the map at the same time used to generate it. Otherwise
+            // items can age several simulated minutes before the first frame.
+            calendar::turn = scene_time( scene );
+            set_native_menu_night( kind == 4 || kind == 8 );
             if( !( restored && scene == 0 ) ) {
                 selected = next_location ? *next_location : choose_location( scene );
                 g->place_player_overmap( selected.position );
@@ -324,17 +354,18 @@ int run_fp3d_native_menu_worker( const std::string &frame_output, const std::str
                 trace( "scene_town_center_or_road" );
             }
             map &here = get_map();
-            // Nothing from the previous scene may leak into this one: whatever
-            // monsters and NPC spawns are left inside the bubble are dropped here,
-            // before this scene creates its own cast.
+            // Keep the native horde on the camera floor. A laboratory can
+            // otherwise start hundreds of underground AI turns for a surface shot.
             {
-                int leftover = 0;
+                std::vector<const monster *> off_floor;
                 for( monster &mon : g->all_monsters() ) {
-                    static_cast<void>( mon );
-                    ++leftover;
+                    if( mon.posz() != actor.posz() ) {
+                        off_floor.push_back( &mon );
+                    }
                 }
-                // Deliberately NOT clearing monsters: this area was just generated,
-                // so its own horde is part of the new scene, not a leftover.
+                for( const monster *mon : off_floor ) {
+                    g->remove_zombie( *mon );
+                }
                 std::vector<character_id> strays;
                 for( npc &who : g->all_npcs() ) {
                     strays.push_back( who.getID() );
@@ -342,18 +373,9 @@ int run_fp3d_native_menu_worker( const std::string &frame_output, const std::str
                 for( const character_id &stray : strays ) {
                     g->remove_npc( stray );
                 }
-                trace( "scene_" + std::to_string( scene ) + "_fresh_cleared_" +
-                       std::to_string( leftover ) + "_npcs_" +
+                trace( "scene_" + std::to_string( scene ) + "_off_floor_removed_" +
+                       std::to_string( off_floor.size() ) + "_npcs_" +
                        std::to_string( strays.size() ) );
-            }
-            // Each scene owns the time of day it wants: noon by default, and the
-            // night scene below switches to 22:00 so the street lamps do the work.
-            {
-                const time_duration past_midnight = time_past_midnight( calendar::turn );
-                const bool want_night = kind == 4 || kind == 8;
-                calendar::turn = calendar::turn - past_midnight +
-                                 ( want_night ? 22_hours : 12_hours );
-                set_native_menu_night( want_night );
             }
             // Action anchor. The spectator avatar stands here (it is never
             // drawn); every scene prop is spawned around this point so the
@@ -504,6 +526,8 @@ int run_fp3d_native_menu_worker( const std::string &frame_output, const std::str
                 focus_vehicle->precalc_mounts( 1, focus_vehicle->face.dir(), point_rel_ms::zero );
                 focus_vehicle->engine_on = true;
                 focus_vehicle->velocity = mps_to_vmiph( 1000.0 / menu_demo_drive_step_ms );
+                focus_vehicle->cruise_velocity = focus_vehicle->velocity;
+                focus_vehicle->realtime_pose = realtime::ground_vehicle_pose( *focus_vehicle );
                 actor.setpos( here, start + drive_camera_offset );
                 const character_id driver = seat_demo_driver( focus_vehicle );
                 trace( "scene_" + std::to_string( scene ) + "_driver_seated_" +
@@ -703,19 +727,61 @@ int run_fp3d_native_menu_worker( const std::string &frame_output, const std::str
             }
 
 
-            trace( "scene_" + std::to_string( scene ) + "_enter_turn_loop" );
+            // Early random encounters check u_near_om_location within 30 OMT.
+            // Near a boundary that can generate an entire overmap mid-pan.
+            // Its width exceeds the query diameter, so the corners cover it.
+            if( scene == 0 && !qa_skylight_scene ) {
+                constexpr int radius = 30;
+                const auto origin_omt = actor.pos_abs_omt();
+                for( const int dx : { -radius, radius } ) {
+                    for( const int dy : { -radius, radius } ) {
+                        ( void )overmap_buffer.ter( origin_omt + point( dx, dy ) );
+                    }
+                }
+            }
+
+            // Preview a storm at the lake. This weather belongs to the private scene.
+            weather_manager &demo_weather = get_weather();
+            demo_weather.weather_override = kind == 11 ? weather_type_id( "thunder" ) : WEATHER_NULL;
+            demo_weather.nextweather = calendar::turn;
+
+            // A scene cut owns its camera, cast and calendar, not a previous
+            // actor's pending input or fractional clock.
+            game::realtime_world_session world_session( *g, realtime::player_id{ 1 }, demo_day_minutes, false );
+            realtime::local_transport transport;
+            realtime::game_session session( world_session.authority, transport );
+            realtime::fixed_step_scheduler scheduler;
+            using wall_clock = std::chrono::steady_clock;
+            const auto capture_poses = [&]( bool contiguous ) {
+                fp3d_realtime_2d_pose::capture( g->all_creatures(), contiguous );
+                for( const int z : { actor.posz(), actor.posz() - 1, actor.posz() + 1 } ) {
+                    if( !here.inbounds_z( z ) ) {
+                        continue;
+                    }
+                    for( const vehicle *car : here.get_cache_ref( z ).vehicle_list ) {
+                        if( z == actor.posz() || car->is_on_ramp ) {
+                            fp3d_realtime_2d_pose::capture_vehicle( *car );
+                        }
+                    }
+                }
+            };
+            capture_poses( false );
+            const on_out_of_scope clear_poses( [] { fp3d_realtime_2d_pose::clear(); } );
+            const bool driving_scene = focus_vehicle != nullptr;
+            const safe_reference<vehicle> tracked_car = driving_scene ? focus_vehicle->get_safe_reference() :
+                                                        safe_reference<vehicle>{};
+            const restore_on_out_of_scope<safe_reference<vehicle>> restore_cruise( fp3d_menu::cruise_vehicle );
+            fp3d_menu::cruise_vehicle = tracked_car;
+            trace( "scene_" + std::to_string( scene ) + "_enter_modern_loop" );
             int step = 0;
             int preload_quad = 0;
-            Uint32 last_preload_tick = 0;
-            // Driving retains its map-boundary safety limit. The skylight QA
-            // fixture keeps its original turn budget.
-            const int scene_turns = focus_vehicle ? menu_demo_drive_steps : menu_demo_qa_scene_turns;
+            const int scene_turns = driving_scene ? menu_demo_drive_steps : menu_demo_qa_director_steps;
             std::optional<Uint32> scene_shown_at;
-            const int turn_ms = focus_vehicle ? menu_demo_drive_step_ms : menu_demo_turn_ms;
-            bool scene_done = false;
+            const int turn_ms = driving_scene ? menu_demo_drive_step_ms : menu_demo_director_ms;
             const tripoint_bub_ms base = actor.pos_bub();
             Uint32 last_turn_tick = SDL_GetTicks();
             Uint32 last_draw_tick = last_turn_tick - menu_demo_draw_interval;
+            auto previous_frame = wall_clock::now();
 
             // ---- camera -------------------------------------------------------------
             // Sample the wall-clock camera and crop before each native terrain draw,
@@ -752,16 +818,44 @@ int run_fp3d_native_menu_worker( const std::string &frame_output, const std::str
                        ( cam_along_x ? "x" : "y" ) + "_clear_" +
                        std::to_string( std::max( clear_x, clear_y ) ) );
             }
+            // A hidden spectator gives street zombies nothing to chase. Their
+            // normal idle wait can outlast the entire shot. Give nearby idle
+            // walkers a direction along the road, including on cache restore.
+            const auto wander_street = [&]() {
+                if( kind != 0 && kind != 4 ) {
+                    return;
+                }
+                for( monster &mon : g->all_monsters() ) {
+                    const auto pos = mon.pos_bub( here );
+                    if( pos.z() != stage.z() || rl_dist( pos, stage ) > 18 ||
+                        mon.type->id != zombie || mon.friendly != 0 || !mon.is_wandering() ||
+                        ( mon.wandf > 0 && mon.wander_pos != mon.pos_abs() ) ) {
+                        continue;
+                    }
+                    const int dx = pos.x() - stage.x();
+                    const int dy = pos.y() - stage.y();
+                    const int along = ( cam_along_x ? dx : dy ) < 0 ? 12 : -12;
+                    const int lane = std::clamp( cam_along_x ? dy : dx, -3, 3 );
+                    const point offset = cam_along_x ? point( along, lane ) : point( lane, along );
+                    mon.wander_to( here.get_abs( stage + offset ), 16 );
+                }
+            };
+            wander_street();
             auto cam_tick = [&]() {
                 const Uint32 now = SDL_GetTicks();
                 const float dt = std::clamp(
                                      static_cast<float>( now - last_cam_hook ) / 1000.0f, 0.0f, 0.25f );
                 last_cam_hook = now;
-                if( focus_vehicle ) {
-                    const tripoint_bub_ms car_pos = focus_vehicle->pos_bub( here );
+                if( tracked_car ) {
+                    const auto car_pos = tracked_car->pos_bub( here );
+                    const auto absolute = tracked_car->pos_abs();
+                    const auto pose = fp3d_realtime_2d_pose::rendered_vehicle( *tracked_car );
                     const float follow = std::min( 1.0f, dt * 2.2f );
-                    cam_x += ( static_cast<float>( car_pos.x() ) - cam_x ) * follow;
-                    cam_y = static_cast<float>( base.y() );
+                    const float target_x = car_pos.x() + static_cast<float>( pose.x - absolute.x() - 0.5 );
+                    const float target_y = car_pos.y() + drive_camera_offset.y +
+                                           static_cast<float>( pose.y - absolute.y() - 0.5 );
+                    cam_x += ( target_x - cam_x ) * follow;
+                    cam_y += ( target_y - cam_y ) * follow;
                 } else {
                     // Bounded glide along the street: a sinusoid on the wall clock, so
                     // the speed is constant no matter how slow a world turn is.
@@ -788,22 +882,57 @@ int run_fp3d_native_menu_worker( const std::string &frame_output, const std::str
                 set_native_menu_capture_pan( cam_pan_x, cam_pan_y );
             };
             set_native_menu_frame_hook( cam_tick );
+            const on_out_of_scope clear_camera( [] { set_native_menu_frame_hook( nullptr ); } );
 
-            while( !scene_done && ( !( focus_vehicle || qa_skylight_scene ) ||
-                                    step < scene_turns ) ) {
+            while( ( !( driving_scene || qa_skylight_scene ) || step < scene_turns ) &&
+                   !actor.is_dead_state() ) {
                 Uint32 now = SDL_GetTicks();
                 if( !qa_skylight_scene && scene_shown_at &&
                     now - *scene_shown_at >= menu_demo_scene_duration_ms ) {
                     break;
                 }
+                const auto simulation_start = wall_clock::now();
+                const realtime::frame_update update = scheduler.advance( session, simulation_start - previous_frame,
+                                                      false );
+                previous_frame = simulation_start;
+                if( update.steps > 0 ) {
+                    // The private loopback has no client event consumer.
+                    ( void )session.receive_events();
+                    if( driving_scene ) {
+                        if( !tracked_car ) {
+                            break;
+                        }
+                        const tripoint_bub_ms pivot = tracked_car->pos_bub( here ) + drive_camera_offset;
+                        if( !here.inbounds( pivot ) ) {
+                            break;
+                        }
+                        if( pivot != actor.pos_bub( here ) ) {
+                            actor.setpos( here, pivot );
+                        }
+                    }
+                    capture_poses( update.steps == 1 );
+                }
+                fp3d_realtime_2d_pose::fraction = scheduler.presentation_fraction();
+                const auto simulation_end = wall_clock::now();
+
                 // The native draw hook samples the camera and crop together.
 
                 // ---- draw + publish -------------------------------------------------------
                 const auto prof_draw_start = std::chrono::steady_clock::now();
                 auto prof_render_end = prof_draw_start;
                 auto prof_publish_end = prof_draw_start;
-                if( now - last_draw_tick >= menu_demo_draw_interval ) {
+                const bool draw_frame = now - last_draw_tick >= menu_demo_draw_interval;
+                if( draw_frame ) {
                     last_draw_tick = now;
+                    // Service the hidden native window without routing input
+                    // into the spectator's simulation.
+                    SDL_Event event;
+                    while( SDL_PollEvent( &event ) ) {
+                        if( event.type == SDL_EVENT_QUIT ) {
+                            trace( "worker_quit_event" );
+                            return 0;
+                        }
+                    }
                     ui_manager::invalidate_all_ui_adaptors();
                     ui_manager::redraw();
                     prof_render_end = std::chrono::steady_clock::now();
@@ -814,7 +943,7 @@ int run_fp3d_native_menu_worker( const std::string &frame_output, const std::str
                         trace( "scene_" + std::to_string( scene ) + "_display_begin" );
                     }
                 }
-                // Include the actual rendering time in the independent turn clock.
+                // Include render time in the director and the next simulation update.
                 now = SDL_GetTicks();
 
                 if( scene == 0 && checkpoint_pending ) {
@@ -835,10 +964,11 @@ int run_fp3d_native_menu_worker( const std::string &frame_output, const std::str
                         }
                     }
                     last_turn_tick = SDL_GetTicks();
+                    previous_frame = wall_clock::now();
                     continue;
                 }
 
-                // ---- world turn on its own cadence ---------------------------------------
+                // ---- scene director on its own cadence ---------------------------------------
                 if( !qa_skylight_scene && scene_shown_at &&
                     now - *scene_shown_at >= menu_demo_scene_duration_ms ) {
                     break;
@@ -876,25 +1006,8 @@ int run_fp3d_native_menu_worker( const std::string &frame_output, const std::str
                         }
                     }
 
-                    const auto prof_turn_start = std::chrono::steady_clock::now();
-                    bool quit_now = false;
-                    if( focus_vehicle ) {
-                        // Move the native vehicle and its passenger together. The title
-                        // shot has a fixed path and needs no AI or traffic simulation.
-                        const tripoint_rel_ms east( 1, 0, 0 );
-                        const tripoint_bub_ms next = focus_vehicle->pos_bub( here ) + east;
-                        if( !here.displace_vehicle( *focus_vehicle, east ) ||
-                            focus_vehicle->pos_bub( here ) != next ) {
-                            trace( "scene_" + std::to_string( scene ) + "_drive_move_failed" );
-                            break;
-                        }
-                        actor.setpos( here, next + drive_camera_offset );
-                    } else {
-                        actor.set_moves( 0 );
-                        quit_now = do_turn();
-                    }
-                    const auto prof_turn_end = std::chrono::steady_clock::now();
                     if( ( step % 20 ) == 0 ) {
+                        wander_street();
                         std::ostringstream prof;
                         prof << "[PROF] render="
                              << std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -902,23 +1015,19 @@ int run_fp3d_native_menu_worker( const std::string &frame_output, const std::str
                              << "ms publish="
                              << std::chrono::duration_cast<std::chrono::milliseconds>(
                                  prof_publish_end - prof_render_end ).count()
-                             << "ms turn="
+                             << "ms simulation="
                              << std::chrono::duration_cast<std::chrono::milliseconds>(
-                                 prof_turn_end - prof_turn_start ).count()
+                                 simulation_end - simulation_start ).count()
                              << "ms";
                         std::cerr << prof.str() << std::endl;
                     }
-                    if( quit_now ) {
-                        trace( "scene_" + std::to_string( scene ) + "_game_turn_end" );
-                        scene_done = true;
-                    }
-
                     if( ( step % menu_demo_stat_every ) == 0 ||
                         step == scene_turns ) {
                         int mons = 0;
                         int npcs = 0;
                         int monhp = 0;
                         int mind = -1;
+                        std::ostringstream street_positions;
                         for( npc &guy : g->all_npcs() ) {
                             ( void )guy;
                             ++npcs;
@@ -926,6 +1035,11 @@ int run_fp3d_native_menu_worker( const std::string &frame_output, const std::str
                         for( monster &mon : g->all_monsters() ) {
                             ++mons;
                             monhp += mon.get_hp();
+                            if( ( kind == 0 || kind == 4 ) && mon.type->id == zombie &&
+                                rl_dist( mon.pos_bub( here ), stage ) <= 18 ) {
+                                const auto pos = mon.pos_bub( here );
+                                street_positions << ' ' << pos.x() << ',' << pos.y();
+                            }
                             for( npc &guy : g->all_npcs() ) {
                                 const int d = rl_dist( mon.pos_bub(), guy.pos_bub() );
                                 if( mind < 0 || d < mind ) {
@@ -939,10 +1053,13 @@ int run_fp3d_native_menu_worker( const std::string &frame_output, const std::str
                            << " mons=" << mons << " monhp=" << monhp
                            << " npcs=" << npcs << " mind=" << mind
                            << " veh=" << menu_demo_vehicle_report( here, stage );
-                        if( focus_vehicle != nullptr ) {
-                            const tripoint_bub_ms car_pos = focus_vehicle->pos_bub( here );
+                        if( kind == 0 || kind == 4 ) {
+                            os << " street=" << street_positions.str();
+                        }
+                        if( tracked_car ) {
+                            const tripoint_bub_ms car_pos = tracked_car->pos_bub( here );
                             os << " drive_pos=" << car_pos.x() << "," << car_pos.y()
-                               << " face=" << std::lround( to_degrees( focus_vehicle->face.dir() ) );
+                               << " face=" << std::lround( to_degrees( tracked_car->face.dir() ) );
                         }
                         std::cerr << os.str() << std::endl;
                     }
@@ -952,19 +1069,16 @@ int run_fp3d_native_menu_worker( const std::string &frame_output, const std::str
                 // simulation turns and after the first scene has been shown.
                 // Mapgen owns global map state: use the native scoped map swap,
                 // never a racing background thread. Do not touch the active bubble.
-                const Uint32 preload_now = SDL_GetTicks();
-                if( !qa_skylight_scene && step >= 2 && preload_quad < 49 &&
-                    preload_now - last_preload_tick >= 180 &&
-                    preload_now - last_turn_tick + 40 < static_cast<Uint32>( turn_ms ) &&
-                    preload_now - last_draw_tick < menu_demo_draw_interval ) {
-                    last_preload_tick = preload_now;
+                using preload = fp3d_menu::scene_preload;
+                if( !qa_skylight_scene && draw_frame && scene_shown_at &&
+                    preload::due( now - *scene_shown_at, preload_quad ) ) {
                     if( !next_location ) {
                         next_location = choose_location( scene + 1 );
                         trace( "scene_" + std::to_string( scene + 1 ) + "_preload_begin" );
                     } else {
                         const auto center = next_location->position;
-                        const tripoint_abs_omt candidate( center.x() + preload_quad % 7 - 3,
-                                                          center.y() + preload_quad / 7 - 3, center.z() );
+                        const auto candidate = center + point( preload::first + preload_quad / preload::width,
+                                                               preload::first + preload_quad % preload::width );
                         ++preload_quad;
                         const auto current = actor.pos_abs_omt();
                         if( ( std::abs( candidate.x() - current.x() ) > 5 ||
@@ -973,16 +1087,19 @@ int run_fp3d_native_menu_worker( const std::string &frame_output, const std::str
                             smallmap upcoming;
                             swap_map swap( *upcoming.cast_to_map() );
                             upcoming.main_cleanup_override( false );
+                            // map::saven stamps the global turn, independent of
+                            // the argument passed to generate().
+                            const restore_on_out_of_scope<time_point> restore_time( calendar::turn );
+                            calendar::turn = scene_time( scene + 1 );
                             upcoming.generate( candidate, calendar::turn, true );
                         }
-                        if( preload_quad == 49 ) {
+                        if( preload_quad == preload::count ) {
                             trace( "scene_" + std::to_string( scene + 1 ) + "_preload_done" );
                         }
                     }
                 }
 
-                // Sleep only until the nearest render/turn deadline, with a short
-                // cap so the preload scheduler and native event handling stay responsive.
+                // Sleep only until the next draw, director, or simulation deadline.
                 const Uint32 idle_now = SDL_GetTicks();
                 const Uint32 draw_elapsed = idle_now - last_draw_tick;
                 const Uint32 turn_elapsed = idle_now - last_turn_tick;
@@ -990,11 +1107,16 @@ int run_fp3d_native_menu_worker( const std::string &frame_output, const std::str
                                          menu_demo_draw_interval - draw_elapsed : 0;
                 const Uint32 turn_wait = turn_elapsed < static_cast<Uint32>( turn_ms ) ?
                                          static_cast<Uint32>( turn_ms ) - turn_elapsed : 0;
-                SDL_Delay( std::max<Uint32>( 1, std::min<Uint32>( 8,
-                                           std::min( draw_wait, turn_wait ) ) ) );
+                const auto simulation_wait = std::chrono::ceil<std::chrono::milliseconds>(
+                                                 scheduler.time_until_step() - ( wall_clock::now() - previous_frame ) );
+                const Uint32 sim_wait = static_cast<Uint32>(
+                                            std::clamp<std::int64_t>( simulation_wait.count(), 0, 8 ) );
+                const Uint32 wait_ms = std::min( { draw_wait, turn_wait, sim_wait } );
+                if( wait_ms > 0 ) {
+                    SDL_Delay( wait_ms );
+                }
             }
-            set_native_menu_frame_hook( nullptr );
-            if( focus_vehicle ) {
+            if( driving_scene ) {
                 actor.setpos( here, stage );
             }
             if( scene_shown_at ) {

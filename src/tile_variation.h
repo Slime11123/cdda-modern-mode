@@ -4,7 +4,7 @@
 
 #include <cstdint>
 
-class monster;
+#include "monster.h"
 
 // A shared weighted sprite roll for the native and 3D renderers.
 namespace tile_variation
@@ -35,9 +35,22 @@ inline unsigned mix_seed( unsigned seed )
     return c;
 }
 
+// Realtime IDs survive save/load and are shared with peers. Only actors
+// without an ID (e.g. turn-based monsters) still use their local address.
+inline unsigned entity_seed( std::uint64_t id )
+{
+    return static_cast<unsigned>( id ^ ( id >> 32 ) );
+}
+
+inline unsigned monster_seed( const monster &mon )
+{
+    const auto id = mon.realtime_entity_id();
+    return id ? entity_seed( id ) : static_cast<unsigned>( reinterpret_cast<std::uintptr_t>( &mon ) );
+}
+
 inline unsigned monster_roll( const monster *mon )
 {
-    return mix_seed( static_cast<unsigned>( reinterpret_cast<std::uintptr_t>( mon ) ) );
+    return mix_seed( monster_seed( *mon ) );
 }
 } // namespace tile_variation
 

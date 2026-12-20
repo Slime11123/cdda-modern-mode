@@ -5,6 +5,7 @@
 #include "fp3d_abilities.h"
 #include "fp3d_inventory.h"
 #include "realtime_item_work.h"
+#include "realtime_gunmod.h"
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -39,10 +40,16 @@ struct study_book {
     item_location device;
     bool until_level;
 };
+struct gunmod_install {
+    item_location mod;
+    item_location gun;
+    int method;
+    realtime::gunmod_offer shown;
+};
 using realtime_operation = std::variant<fp3d_inventory::operation, map_note_edit, map_travel,
       recipe_favorite, fp3d_abilities::ability_request, self_treatment, study_book, browse_device,
       realtime::container_unload, realtime::liquid_pour, realtime::open_seal,
-      realtime::device_job>;
+      realtime::device_job, gunmod_install>;
 std::unique_ptr<cataimgui::window> create( avatar &you, map &here, int scale_percent = 0,
         bool nearby = false, int initial_page = -1, item_location initial_use = {},
         std::optional<tripoint_abs_ms> pickup_target = std::nullopt,

@@ -35,6 +35,7 @@ std::vector<discovered_room> rooms();
 void set_scanning( bool enabled );
 void refresh_scan();
 void set_identity_directory( const std::filesystem::path &directory );
+bool kick( const std::string &connection );
 void reset();
 void tick();
 bool send_message( const std::string &connection, fp3d_net::kind type, const std::string &data );

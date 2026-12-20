@@ -1,5 +1,6 @@
 #include "creature.h"
 #include "realtime_pull.h"
+#include "realtime_player_status_clock.h"
 #include "realtime_regions.h"
 
 #include <algorithm>
@@ -14,6 +15,7 @@
 #include <string>
 #include <tuple>
 #include <unordered_map>
+#include <unordered_set>
 
 #include "anatomy.h"
 #include "avatar.h"
@@ -77,6 +79,7 @@
 #include "translation.h"
 #include "translations.h"
 #include "units.h"
+#include "math_parser_diag_value.h"
 #include "value_ptr.h"
 #include "vehicle.h"
 #include "vpart_position.h"
@@ -1989,6 +1992,10 @@ void Creature::add_effect( const effect_source &source, const efftype_id &eff_id
     if( !found ) {
         // If we don't already have it then add a new one
 
+        if( is_avatar() && ( eff_id == effect_blind || eff_id.str() == "blind_no_msg" ||
+                             eff_id.str() == "deaf" ) ) {
+            remove_value( "realtime_long_" + eff_id.str() + "_" + bp.id().str() );
+        }
         // Now we can make the new effect for application
         effect e( effect_source( source ), &type, dur, bp.id(), permanent, intensity, calendar::turn );
         // Bound to max duration
@@ -2256,6 +2263,49 @@ int Creature::get_effect_int( const efftype_id &eff_id, const bodypart_id &bp ) 
 
     return 0;
 }
+// Scale persistent health timers, never transient combat effects, continually
+// refreshed environmental indicators, or the separate sleep/surgery clocks.
+static bool uses_health_timer( Creature &who, const effect &e )
+{
+    static const std::unordered_set<std::string> timers = {
+        "adrenaline", "adrenaline_mycus", "jetinjector", "stimpack", "shakes", "formication",
+        "hay_fever", "nightmares", "disrupted_sleep", "mutation_internal_damage",
+        "social_satisfied", "social_dissatisfied", "asocial_satisfied", "asocial_dissatisfied",
+        "hallu", "visuals", "datura", "hallucinogenic_acid_light", "hallucinogenic_acid_heavy",
+        "smoke_eyes", "smoke_lungs", "teargas", "tpollen", "relax_gas", "boomered",
+        "bile_stink", "bile_irritant", "skunk_spray", "skunk_spray_neutralizer", "migo_atmosphere",
+        "regen_serum_main", "regen_serum_crash_cardio", "regen_serum_crash_fatigue",
+        "foodpoison", "poison", "badpoison", "paralyzepoison", "venom_dmg", "venom_weaken",
+        "venom_blind", "venom_pain", "nausea", "prophylactic_antivenom", "tummy_tablet",
+        "bandaged", "disinfected", "recover", "weak_antibiotic", "antibiotic", "strong_antibiotic",
+        "weak_antibiotic_visible", "antibiotic_visible", "strong_antibiotic_visible", "panacea",
+        "pre_common_cold", "common_cold", "common_cold_immunity", "pre_flu", "flu", "flushot",
+        "fake_common_cold", "fake_flu", "took_flumed", "cough_suppress", "antifungal", "spores",
+        "conjunctivitis", "steroid_eye", "took_antihistamine", "took_antiasthmatic", "asthma",
+        "tetanus", "rat_bite_fever", "cureall", "iodine", "pblue", "anticoagulant",
+        "nsaid_eff", "pkill1_generic", "pkill1_nsaid", "pkill1_acetaminophen", "pkill2",
+        "pkill3", "pkill_l", "pkill_wintergreen", "pkill_wintergreen_oil", "opiate_eff",
+        "took_xanax", "took_xanax_visible", "took_prozac", "took_prozac_bad", "took_prozac_visible",
+        "took_thorazine", "took_thorazine_bad", "took_thorazine_visible", "betablock", "valium",
+        "took_anticonvulsant_visible", "melatonin", "high", "weed_high", "drunk", "meth", "cig"
+    };
+    const std::string &id = e.get_id().str();
+    if( id == "blind" || id == "blind_no_msg" || id == "deaf" ) {
+        // Flashbangs last at most one minute. Remember longer exposures through
+        // their final minute, including a save/load, until this instance ends.
+        const std::string key = "realtime_long_" + id + "_" + e.get_bp().id().str();
+        if( who.maybe_get_value( key ) ) {
+            return true;
+        }
+        if( e.get_duration() > 1_minutes ) {
+            who.set_value( key, 1 );
+            return true;
+        }
+        return false;
+    }
+    return timers.count( id ) != 0;
+}
+
 void Creature::process_effects()
 {
     map &here = get_map();
@@ -2282,7 +2332,28 @@ void Creature::process_effects()
             effect &e = _it.second;
             const int prev_int = e.get_intensity();
             // Run decay effects, marking effects for removal as necessary.
-            e.decay( rem_ids, rem_bps, calendar::turn, is_avatar(), *effects );
+            const auto &step = realtime::active_effect_step;
+            if( step.player == this && !e.is_permanent() && uses_health_timer( *this, e ) ) {
+                // Only advance the timer. Replaying process_effects would also
+                // multiply damage, stat bonuses, item processing and kill rolls.
+                const int interval = e.get_int_decay_tick();
+                const size_t before = rem_ids.size();
+                if( interval == 0 && step.rate > 1 ) {
+                    e.mod_duration( -std::min( e.get_duration(), time_duration::from_turns( step.rate - 1 ) ),
+                                    true );
+                }
+                const int ticks = interval == 0 ? 1 : step.rate;
+                for( int i = ticks - 1; i >= 0 && rem_ids.size() == before; --i ) {
+                    const int phase = interval == 0 ? 0 : static_cast<int>( ( step.end - i ) % interval );
+                    e.decay( rem_ids, rem_bps, time_point::from_turn( phase ), true, *effects );
+                }
+                if( e.get_duration() <= 0_turns && rem_ids.size() == before ) {
+                    rem_ids.push_back( e.get_id() );
+                    rem_bps.push_back( e.get_bp() );
+                }
+            } else {
+                e.decay( rem_ids, rem_bps, calendar::turn, is_avatar(), *effects );
+            }
 
             if( e.get_intensity() != prev_int && e.get_duration() > 0_turns ) {
                 on_effect_int_change( e.get_id(), e.get_intensity(), e.get_bp() );

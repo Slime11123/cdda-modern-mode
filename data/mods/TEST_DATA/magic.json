@@ -46,6 +46,13 @@
     "energy_source": "MANA"
   },
   {
+    "id": "test_peer_transposition",
+    "type": "SPELL",
+    "copy-from": "test_spell_pew",
+    "name": "Test transposition",
+    "flags": [ "VERBAL", "SOMATIC", "NO_LEGS", "NO_PROJECTILE", "SWAP_POS" ]
+  },
+  {
     "id": "test_spell_random_peer",
     "type": "SPELL",
     "copy-from": "test_spell_pew",
@@ -122,6 +129,72 @@
     "base_casting_time": 100,
     "base_energy_cost": 50,
     "energy_source": "MANA"
+  },
+  {
+    "id": "test_peer_local_failure",
+    "type": "effect_on_condition",
+    "effect": [ { "u_lose_effect": "teleglow" } ]
+  },
+  {
+    "id": "test_peer_shared_failure",
+    "type": "effect_on_condition",
+    "effect": [ { "math": [ "global_peer_failure = 1" ] } ]
+  },
+  {
+    "id": "test_peer_self_magic",
+    "type": "magic_type",
+    "failure_cost_percent": 1,
+    "failure_eocs": [ "test_peer_local_failure" ]
+  },
+  {
+    "id": "test_peer_world_magic",
+    "type": "magic_type",
+    "failure_eocs": [ "test_peer_shared_failure" ]
+  },
+  {
+    "id": "test_peer_failed_recovery",
+    "type": "SPELL",
+    "copy-from": "test_spell_kiss",
+    "name": "Test recovery failure",
+    "difficulty": 50,
+    "magic_type": "test_peer_self_magic"
+  },
+  {
+    "id": "test_peer_failed_world_change",
+    "type": "SPELL",
+    "copy-from": "test_spell_kiss",
+    "name": "Test unsupported failure",
+    "magic_type": "test_peer_world_magic"
+  },
+  {
+    "id": "test_peer_double_recovery",
+    "type": "SPELL",
+    "copy-from": "test_spell_kiss",
+    "name": "Test caster recovery",
+    "flags": [ "NO_FAIL" ],
+    "extra_effects": [ { "id": "test_spell_kiss", "hit_self": true } ]
+  },
+  {
+    "id": "test_peer_triple_recovery",
+    "type": "SPELL",
+    "copy-from": "test_spell_kiss",
+    "name": "Test nested caster recovery",
+    "flags": [ "NO_FAIL" ],
+    "extra_effects": [ { "id": "test_peer_double_recovery", "hit_self": true } ]
+  },
+  {
+    "id": "test_peer_unsafe_nested_recovery",
+    "type": "SPELL",
+    "copy-from": "test_spell_kiss",
+    "name": "Test nested recovery with unbound leaf",
+    "extra_effects": [ { "id": "test_peer_untargeted_extra", "hit_self": true } ]
+  },
+  {
+    "id": "test_peer_untargeted_extra",
+    "type": "SPELL",
+    "copy-from": "test_spell_kiss",
+    "name": "Test extra effect without caster binding",
+    "extra_effects": [ { "id": "test_spell_kiss" } ]
   },
   {
     "id": "test_peer_restore",

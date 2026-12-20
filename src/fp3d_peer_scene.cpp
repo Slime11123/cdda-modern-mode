@@ -1,3 +1,4 @@
+#include "fp3d_fling.h"
 #include "fp3d_peer_scene.h"
 
 #include <algorithm>
@@ -12,6 +13,7 @@
 #include "fp3d_pit.h"
 #include "fp3d_snapshot.h"
 #include "mapdata.h"
+#include "tile_variation.h"
 #include "weather_type.h"
 
 namespace fp3d_multiplayer
@@ -124,6 +126,16 @@ bool update_peer_offsets( fp3d_snapshot::scene_snapshot &scene, const peer_view 
         }
         for( const auto &pose : display ) {
             if( pose.id == image.creature_entity_id && pose.z == image.position.z() ) {
+                // A fast pose can arrive between two reliable scene snapshots.
+                const auto floor = view.terrain.cells.find( { image.position.x(), image.position.y() } );
+                const float base = floor != view.terrain.cells.end() ?
+                                   fp3d_pit::surface_height( floor->second.first ) : 0.f;
+                const float elevation = base + fp3d_fling::clearance( fp3d_fling::lift( pose.flags ),
+                                        floor != view.terrain.cells.end() && floor->second.covered );
+                if( !pose.chassis && image.elevation != elevation ) {
+                    image.elevation = elevation;
+                    changed = true;
+                }
                 update( pose.x, pose.y );
                 break;
             }
@@ -344,7 +356,8 @@ fp3d_snapshot::scene_snapshot capture_peer_scene( const peer_view &view,
         place_actor( image, pose );
         image.kind = sprite_kind::character;
         image.is_avatar = local;
-        image.elevation = floor ? fp3d_pit::surface_height( floor->first ) : 0.f;
+        image.elevation = ( floor ? fp3d_pit::surface_height( floor->first ) : 0.f ) +
+                          fp3d_fling::clearance( fp3d_fling::lift( pose.flags ), floor && floor->covered );
         if( pose.outfit ) {
             image.id = pose.outfit->base;
             image.male = pose.outfit->male;
@@ -356,7 +369,7 @@ fp3d_snapshot::scene_snapshot capture_peer_scene( const peer_view &view,
         if( pose.id <= std::numeric_limits<int>::max() ) {
             image.walk_actor = static_cast<int>( pose.id );
         }
-        image.walk_eligible = !( pose.flags & ( peer_pose::passenger | peer_pose::driving |
+        image.walk_eligible = !( pose.flags & ( fp3d_fling::mask | peer_pose::passenger | peer_pose::driving |
                                                peer_pose::sleeping | peer_pose::dead | peer_pose::swimming |
                                                peer_pose::prone ) );
         image.height = player_sprite_height( pose.flags );
@@ -372,7 +385,8 @@ fp3d_snapshot::scene_snapshot capture_peer_scene( const peer_view &view,
             }
             auto &image = scene.sprites.emplace_back();
             place_actor( image, pose );
-            image.elevation = floor ? fp3d_pit::surface_height( floor->first ) : 0.f;
+            image.elevation = ( floor ? fp3d_pit::surface_height( floor->first ) : 0.f ) +
+                          fp3d_fling::clearance( fp3d_fling::lift( pose.flags ), floor && floor->covered );
             image.id = pose.layers.front();
             image.display_scale = peer_actor_scale( !pose.stance.empty() );
             if( !pose.stance.empty() ) {
@@ -385,11 +399,14 @@ fp3d_snapshot::scene_snapshot capture_peer_scene( const peer_view &view,
                 if( id <= std::numeric_limits<int>::max() ) {
                     image.walk_actor = static_cast<int>( id );
                 }
-                image.walk_eligible = !( pose.flags & ( peer_pose::passenger | peer_pose::driving |
+                image.walk_eligible = !( pose.flags & ( fp3d_fling::mask | peer_pose::passenger | peer_pose::driving |
                                                         peer_pose::sleeping | peer_pose::dead | peer_pose::swimming |
                                                         peer_pose::prone ) );
-            } else if( const float height = fitted_monster_height( image.id ); height > 0.f ) {
-                image.height = height;
+            } else {
+                image.monster_sprite_roll = tile_variation::mix_seed( tile_variation::entity_seed( pose.id ) );
+                if( const float height = fitted_monster_height( image.id ); height > 0.f ) {
+                    image.height = height;
+                }
             }
             for( const auto &effect : pose.effects ) {
                 if( effect == "bleed" ) {

@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdlib>
 #include <memory>
 #include <utility>
 
@@ -336,11 +337,15 @@ void query_popup::invalidate_ui() const
 
 query_popup::result query_popup::query_once()
 {
-
     if( !anykey && !cancel && options.empty() ) {
         return { false, "ERROR", {} };
     }
 
+    // Realtime world events can open a popup even for the title's spectator.
+    // The isolated worker has no input device to dismiss it.
+    if( std::getenv( "CDDA_NATIVE_MENU_DEMO" ) ) {
+        return { false, "QUIT", {} };
+    }
     if( test_mode ) {
         return { false, "ERROR", {} };
     }

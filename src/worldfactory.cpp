@@ -1859,8 +1859,11 @@ int worldfactory::show_worldgen_basic( WORLD *world )
                 rate_row.label = fp3d_ui::text( "Interaction speed", "互动时间缩减倍率" );
                 rate_row.value = std::to_string( world->simulation.interaction_rate ) + "×";
                 rate_row.desc = foldstring( fp3d_ui::text(
-                    "Work time in real seconds. Under 2 seconds is instant. Otherwise at least 2 real seconds.",
-                    "原耗时除以倍率，按现实秒计。原本不足 2 秒即时完成，其余至少用现实 2 秒。单人和联机均生效。" ), left_text_w );
+                    "Scales work, illness, poisoning, drug effects, withdrawal, healing, pain relief and prolonged effects. "
+                    "Jobs under 2 seconds are instant, others take at least 2 seconds. "
+                    "Brief combat control and sleep are unchanged.",
+                    "单人和联机均生效。每现实秒按倍率推进疾病、中毒、药效、戒断、缓痛、伤口愈合、血液恢复及长时状态。互动耗时除以倍率，"
+                    "原本不足 2 秒的互动即时完成，其余至少用现实 2 秒。短时战斗控制和睡眠不受影响。" ), left_text_w );
                 rate_row.height = static_cast<int>( rate_row.desc.size() ) + 2;
                 rate_row.kind = wg_focus_kind::interaction_rate;
                 L.rows.emplace_back( std::move( rate_row ) );

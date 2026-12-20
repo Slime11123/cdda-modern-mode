@@ -40,6 +40,7 @@
 #include "debug.h"
 #include "enums.h"
 #include "faction.h"
+#include "faction_reports.h"
 #include "flag.h"
 #include "game.h"
 #include "game_constants.h"
@@ -782,14 +783,19 @@ static std::string establish_camp( npc &p, const recipe_id &camp_type, avatar *f
     return _( "You cannot build a camp here." );
 }
 
+bool faction_reports::valid_camp_name( const std::string &name )
+{
+    return !name.empty() && name.size() <= 100 && utf8_wrapper( name ).length() <= 25 &&
+           name.find_first_not_of( " " ) != std::string::npos &&
+           std::none_of( name.begin(), name.end(), []( unsigned char c ) {
+        return c < 32 || c == 127 || c == '<' || c == '>';
+    } );
+}
+
 std::string talk_function::found_named_camp( npc &p, avatar &founder, const recipe_id &type,
         const std::string &name )
 {
-    if( name.empty() || name.size() > 100 || utf8_wrapper( name ).length() > 25 ||
-        name.find_first_not_of( " " ) == std::string::npos ||
-        std::any_of( name.begin(), name.end(), []( unsigned char c ) {
-            return c < 32 || c == 127 || c == '<' || c == '>';
-        } ) ) {
+    if( !faction_reports::valid_camp_name( name ) ) {
         return _( "Enter a camp name (1 to 25 characters)." );
     }
     return establish_camp( p, type, &founder, name );

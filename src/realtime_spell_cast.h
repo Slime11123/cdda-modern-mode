@@ -72,6 +72,7 @@ std::shared_ptr<const spell_offer> offer_spell_payment( Character &who );
 enum class spell_refusal { none, changed, tools, bionic };
 bool answer_spell_payment( Character &who, const spell_offer &offer,
                            const std::vector<int> &answers, spell_refusal *reason = nullptr );
+bool peer_failure_scripts( const std::vector<effect_on_condition_id> &effects );
 bool peer_self_spell( const spell &sp );
 bool peer_random_spell( const spell &sp );
 bool peer_aimed_spell( const spell &sp );

@@ -15,6 +15,7 @@
 #include "realtime_robot.h"
 #include "realtime_npc_work.h"
 #include "realtime_toolmod.h"
+#include "realtime_gunmod.h"
 #include "realtime_regions.h"
 #include "realtime_messages.h"
 #if defined(TILES) && defined(ENABLE_FP3D)
@@ -27,6 +28,7 @@
 #include <cmath>
 #include <iterator>
 #include <limits>
+#include <sstream>
 #include <stdexcept>
 #include <utility>
 
@@ -66,6 +68,8 @@
 #include "gun_mode.h"
 #include "item.h"
 #include "item_location.h"
+#include "json.h"
+#include "json_loader.h"
 #include "itype.h"
 #include "level_cache.h"
 #include "lightmap.h"
@@ -92,6 +96,7 @@
 #include "realtime_spell_cast.h"
 #include "realtime_pull.h"
 #include "realtime_processor.h"
+#include "realtime_vat.h"
 #include "realtime_bash.h"
 #include "realtime_collision.h"
 #include "realtime_door_activity.h"
@@ -115,6 +120,12 @@
 
 namespace realtime
 {
+bool guest_survey::knows( const tripoint_abs_omt &p ) const
+{
+    return known && ( known->count( p ) ||
+                      ( shared && overmap_buffer.seen( p ) != om_vision_level::unseen ) );
+}
+
 
 namespace
 {
@@ -124,6 +135,7 @@ const move_mode_id run_mode( "run" );
 const move_mode_id crouch_mode( "crouch" );
 const move_mode_id prone_mode( "prone" );
 const json_character_flag cannot_move( "CANNOT_MOVE" );
+const flag_id grab_effect( "GRAB" );
 const json_character_flag no_scent( "NO_SCENT" );
 const json_character_flag waterwalking( "WATERWALKING" );
 const json_character_flag nyctophobia( "NYCTOPHOBIA" );
@@ -663,11 +675,7 @@ bool valid_gunmod_work( const avatar &who )
     if( const auto *removal = dynamic_cast<const gunmod_remove_activity_actor *>( job.get_actor() ) ) {
         return removal->valid_realtime_target( who );
     }
-    return dynamic_cast<const gunmod_add_activity_actor *>( job.get_actor() ) &&
-           job.targets.size() == 2 && job.values.size() == 4 &&
-           job.targets[0] && job.targets[0].held_by( who ) &&
-           job.targets[1] && job.targets[1].held_by( who ) &&
-           job.targets[0]->is_gunmod_compatible( *job.targets[1] ).success();
+    return valid_gunmod_installation( who, job );
 }
 
 bool personal_work_activity( const activity_id &id )
@@ -1435,6 +1443,19 @@ bool covers_view( const map &area, const tripoint_abs_ms &p )
 }
 }
 
+map *active_view_map( const tripoint_abs_ms &eye )
+{
+    if( covers_view( reality_bubble(), eye ) ) {
+        return &reality_bubble();
+    }
+    for( const auto &area : active_windows ) {
+        if( covers_view( *area, eye ) ) {
+            return area.get();
+        }
+    }
+    return nullptr;
+}
+
 bool guest_watches_spawn( const tripoint_abs_ms &pos )
 {
     for( const auto &entry : online_guests() ) {
@@ -1446,16 +1467,9 @@ bool guest_watches_spawn( const tripoint_abs_ms &pos )
         }
         // A candidate in the shared fringe may lie on the host's map even
         // when the observer is entirely outside it. Trace in the eye's map.
-        map *view = &reality_bubble();
-        if( !covers_view( *view, eye ) ) {
-            const auto found = std::find_if( active_windows.begin(), active_windows.end(),
-            [&]( const auto &area ) {
-                return covers_view( *area, eye );
-            } );
-            if( found == active_windows.end() ) {
-                continue;
-            }
-            view = found->get();
+        map *view = active_view_map( eye );
+        if( !view ) {
+            continue;
         }
         const swap_map context( *view );
         const auto tile = view->get_bub( pos );
@@ -1683,6 +1697,28 @@ void native_player_simulation::refresh_helpers()
     }
 }
 
+bool fling_queue::advance( std::uint64_t id, Creature &who, const tripoint_abs_ms &tile,
+                           std::chrono::milliseconds dt )
+{
+    auto it = flights.find( id );
+    if( it == flights.end() ) {
+        return false;
+    }
+    // Resolve only against a currently enrolled actor in its own map window.
+    // Extract first: traps and impacts may themselves launch another flight.
+    auto node = flights.extract( it );
+    auto &f = node.mapped();
+    if( who.is_dead_state() || f.tile != tile ) {
+        return false;
+    }
+    if( !f.move( who, f.path.advance( dt ) ) && !who.is_dead_state() ) {
+        f.tile = who.pos_abs();
+        f.tick = tick;
+        flights.insert( std::move( node ) );
+    }
+    return true;
+}
+
 std::vector<game_event> native_player_simulation::step( std::chrono::milliseconds elapsed,
         const std::vector<command_envelope> &commands )
 {
@@ -1703,6 +1739,7 @@ std::vector<game_event> native_player_simulation::step( std::chrono::millisecond
     };
     mark();
     actor_pose_changed = false;
+    flings.begin_step();
     monster_windows next;
     for( const auto &[endpoint, remote] : guests ) {
         guest_map( endpoint );
@@ -1739,7 +1776,12 @@ std::vector<game_event> native_player_simulation::step( std::chrono::millisecond
     const bool servicing_robot = actor.activity.id() == robot_service;
     const auto player_work = work_budget( actor, here, local_pace, elapsed, work_elapsed,
                                           craft_elapsed, activity_move_credit, work_id );
-    update_activity( input, game_elapsed, player_work, room_clock ? player_work : elapsed );
+    if( flings.contains( actor_id.value ) ) {
+        cancel_local_interaction();
+        cancel_local_travel();
+    } else {
+        update_activity( input, game_elapsed, player_work, room_clock ? player_work : elapsed );
+    }
     if( servicing_robot && actor.activity.id() != robot_service ) {
         // Deactivation removes a living monster from the tracker. Retire its
         // motion and collision body before player movement or AI can run.
@@ -1764,7 +1806,16 @@ std::vector<game_event> native_player_simulation::step( std::chrono::millisecond
     const auto previous_tile = actor.pos_abs();
     vehicle *const driven = vehicle_controls_2d && !actor.is_dead_state() ?
                             driven_vehicle( here, actor ) : nullptr;
-    update_player( elapsed, driven );
+    const bool launched = flings.advance( actor_id.value, actor, actor.pos_abs(), elapsed );
+    if( launched ) {
+        local_combat.lower();
+        walk_direction = {};
+        core.set_position( actor_id, saved_position( actor ) );
+        actor_pose_changed = true;
+        here.invalidate_visibility_cache();
+    } else {
+        update_player( elapsed, driven );
+    }
     // A guest driver can move the local passenger inside the same map tile.
     // Commit the local step before the chassis projects all of its riders.
     save_position( actor, player_position() );
@@ -1808,7 +1859,9 @@ std::vector<game_event> native_player_simulation::step( std::chrono::millisecond
         actor.realtime_tile_position() != previous_fraction ) {
         here.invalidate_visibility_cache();
     }
-    update_combat( actor, here, actor_id, local_combat, input, elapsed, activity_move_credit >= 0 );
+    if( !launched ) {
+        update_combat( actor, here, actor_id, local_combat, input, elapsed, activity_move_credit >= 0 );
+    }
     mark();
     const auto monster_time = core.time().action_time;
     for( auto &entry : monsters ) {
@@ -1817,7 +1870,7 @@ std::vector<game_event> native_player_simulation::step( std::chrono::millisecond
         const bool resting = motion.idle_until && !motion.destination &&
                              monster_time < *motion.idle_until && monster_time < who.realtime_next_status &&
                              who.wandf <= 0 && who.get_hp() >= motion.idle_hp;
-        if( resting && monster_time < motion.next_idle_probe ) {
+        if( resting && monster_time < motion.next_idle_probe && !flings.contains( motion.id.value ) ) {
             continue;
         }
         update_monster( motion, elapsed );
@@ -2100,8 +2153,31 @@ map &native_player_simulation::guest_map( player_id endpoint )
 }
 
 #if defined(TILES) && defined(ENABLE_FP3D)
+bool native_player_simulation::teleport_player( player_id endpoint, player_id destination )
+{
+    if( endpoint == destination ) {
+        return false;
+    }
+    const auto target = guests.find( destination );
+    if( !( destination == player ) && ( target == guests.end() || !target->second.active ) ) {
+        return false;
+    }
+    const avatar &other = destination == player ? actor : *target->second.body;
+    if( other.is_dead_state() ) {
+        return false;
+    }
+    const auto center = other.pos_abs();
+    return relocate_player( endpoint, center, respawn_search::exact, true );
+}
+
 bool native_player_simulation::respawn_player( player_id endpoint, const tripoint_abs_ms &target,
         respawn_search search )
+{
+    return relocate_player( endpoint, target, search, false );
+}
+
+bool native_player_simulation::relocate_player( player_id endpoint, const tripoint_abs_ms &target,
+        respawn_search search, bool teleport )
 {
     const bool local = endpoint == player;
     // Both solo and hosted world sessions use the same work clock. Only the
@@ -2114,7 +2190,15 @@ bool native_player_simulation::respawn_player( player_id endpoint, const tripoin
         return false;
     }
     avatar &body = local ? actor : *it->second.body;
-    if( !body.is_dead_state() || !fp3d_multiplayer::awaiting_respawn( body ) ) {
+    if( teleport ) {
+        // Never move a mounted pair, an active job, or a vehicle by silently
+        // changing only the avatar's coordinates.
+        if( ( !local && !it->second.active ) || body.is_dead_state() || body.in_sleep_state() ||
+            body.activity || body.is_mounted() || body.in_vehicle || body.controlling_vehicle ||
+            body.is_hauling() || body.get_grab_type() != object_type::NONE ) {
+            return false;
+        }
+    } else if( !body.is_dead_state() || !fp3d_multiplayer::awaiting_respawn( body ) ) {
         return false;
     }
     auto lease = region_for( here, target );
@@ -2131,7 +2215,7 @@ bool native_player_simulation::respawn_player( player_id endpoint, const tripoin
         const auto allowed = [&]( const tripoint_abs_ms &p ) {
             return fp3d_multiplayer::safe_spawn( p, occupied );
         };
-        if( search == respawn_search::near_solo_origin ) {
+        if( teleport || search == respawn_search::near_solo_origin ) {
             return fp3d_multiplayer::nearest_spawn( target, allowed );
         }
         if( allowed( target ) ) {
@@ -2207,6 +2291,17 @@ bool native_player_simulation::respawn_player( player_id endpoint, const tripoin
     const swap_map context( area );
     actor_pose_changed = true;
     area.invalidate_visibility_cache();
+    if( teleport ) {
+        // Keep health, effects, equipment and identity. Only the old position,
+        // queued movement and invalidated grabs belong to the departure tile.
+        leave_work( body );
+        body.clear_destination();
+        body.set_underwater( false );
+        if( body.has_effect_with_flag( grab_effect ) ) {
+            body.try_remove_grab( true );
+        }
+        return true;
+    }
     return fp3d_multiplayer::recover_for_respawn( body );
 }
 #endif
@@ -2220,6 +2315,21 @@ guest_work_checkpoint native_player_simulation::guest_work( player_id endpoint )
     const auto &remote = it->second;
     const avatar &body = *remote.body;
     const auto &job = body.activity;
+    if( remote.loot && !job && !body.in_vehicle && !body.is_dead_state() && body.getID().is_valid() ) {
+        map &area = remote.region ? *remote.region : here;
+        const swap_map context( area );
+        if( valid_loot_walk( *remote.loot, *remote.body, area ) &&
+            remote.loot->targets.front()->realtime_item_id ) {
+            std::ostringstream stream;
+            JsonOut out( stream );
+            remote.loot->serialize( out );
+            guest_work_checkpoint saved;
+            saved.character = body.getID().get_value();
+            saved.loot_walk = stream.str();
+            return saved;
+        }
+        return {};
+    }
     if( remote.walking_to && !job && !body.in_vehicle && !body.is_dead_state() &&
         body.getID().is_valid() ) {
         guest_work_checkpoint saved;
@@ -2249,6 +2359,38 @@ static bool same_saved_job( const avatar &guest, const guest_work_checkpoint &sa
            saved.paid_ms >= 0 && saved.paid_ms <= saved.age_ms * world_simulation_settings::max_interaction_rate * 256 &&
            saved.partial_ms >= 0 && saved.partial_ms < 1000 &&
            saved.credit >= 0 && saved.credit < moves_per_turn * activity_units_per_move;
+}
+
+static std::shared_ptr<player_activity> restore_loot_walk( const std::string &saved,
+        avatar &body, map &area )
+{
+    const swap_map context( area );
+    try {
+        const auto obj = json_loader::from_string( saved ).get_object();
+        obj.allow_omitted_members();
+        if( !is_loot_job( activity_id( obj.get_string( "type" ) ) ) || !obj.has_null( "actor" ) ) {
+            return {};
+        }
+        const auto targets = obj.get_array( "targets" );
+        if( targets.size() != 1 ) {
+            return {};
+        }
+        const auto target = targets.get_object( 0 );
+        target.allow_omitted_members(); // Full item location is read by player_activity below.
+        std::uint64_t identity = 0;
+        if( !target.read( "realtime_item_id", identity, false ) || !identity ) {
+            return {};
+        }
+        auto job = std::make_shared<player_activity>();
+        job->deserialize( obj );
+        if( valid_loot_walk( *job, body, area ) && job->targets.front()->realtime_item_id == identity ) {
+            job->realtime_work_id = 0;
+            return job;
+        }
+    } catch( const JsonError & ) {
+        // An unreadable continuation must not prevent the character from rejoining.
+    }
+    return {};
 }
 
 bool native_player_simulation::attach_guest( player_id endpoint, avatar &guest, double heading,
@@ -2300,8 +2442,12 @@ bool native_player_simulation::attach_guest( player_id endpoint, avatar &guest, 
                saved_work->walking_to && guest.getID().is_valid() &&
                saved_work->character == guest.getID().get_value() && !guest.activity && !guest.in_vehicle &&
                !saved_work->walking_to->is_invalid() && saved_work->walking_to->z() == guest.posz() &&
-               survey.known && survey.known->count( *saved_work->walking_to ) ) {
+               survey.knows( *saved_work->walking_to ) ) {
         remote.walking_to = saved_work->walking_to;
+    } else if( room_clock && !waiting_for_respawn && saved_work && !saved_work->assignment &&
+               !saved_work->walking_to && !saved_work->loot_walk.empty() && guest.getID().is_valid() &&
+               saved_work->character == guest.getID().get_value() && !guest.activity && !guest.in_vehicle ) {
+        remote.loot = restore_loot_walk( saved_work->loot_walk, guest, area );
     }
     actor_pose_changed = true;
     return true;
@@ -2516,7 +2662,7 @@ bool native_player_simulation::guest_overmap_walk( avatar &body,
     const auto source = car ? car->pos_abs_omt() : body.pos_abs_omt();
     const auto known = remote.survey.known;
     if( !known || destination->is_invalid() || *destination == source ||
-        destination->z() != source.z() || !known->count( *destination ) ||
+        destination->z() != source.z() || !remote.survey.knows( *destination ) ||
         !get_map().inbounds( body.pos_abs() ) || body.is_underwater() ) {
         return false;
     }
@@ -2528,7 +2674,7 @@ bool native_player_simulation::guest_overmap_walk( avatar &body,
         if( pos == source ) {
             return pf::omt_score( 0, false );
         }
-        if( pos.z() != source.z() || !known->count( pos ) ) {
+        if( pos.z() != source.z() || !remote.survey.knows( pos ) ) {
             return pf::omt_score::rejected;
         }
         const auto &terrain = overmap_buffer.ter_existing( pos );
@@ -2606,7 +2752,7 @@ bool native_player_simulation::plan_guest_segment( guest_actor &remote, map &are
             return true;
         }
         if( !remote.trip.empty() && project_to<coords::omt>( abs ) != source &&
-            !remote.survey.known->count( project_to<coords::omt>( abs ) ) ) {
+            !remote.survey.knows( project_to<coords::omt>( abs ) ) ) {
             return true;
         }
         return collision.blocks_actor( abs.x(), abs.y(), abs.z() ) &&
@@ -3273,13 +3419,15 @@ static void advance_liquid_job( avatar &actor, std::chrono::milliseconds elapsed
             if( !supply && targets.size() == 2 && targets.back() &&
                 targets.back().where() == item_location::type::map ) {
                 if( actor.activity.get_str_value( 1 ) == measured_map_tag ) {
-                    // Kegs are sealed to ordinary pickup. Native transfer still
+                    // Kegs and vats are sealed to ordinary pickup. Native transfer still
                     // checks the saved fixture, stack identity, owner and range.
                     map &area = get_map();
                     const auto tile = targets.back().pos_bub( area );
                     map_source = area.inbounds( tile ) && !actor.is_blind() && !actor.is_hauling() &&
-                                 !area.veh_at( tile ) && area.furn( tile )->keg_capacity > 0_ml &&
-                                 area.i_at( tile ).size() == 1 && sees_tile( actor, area, tile );
+                                 !area.veh_at( tile ) && area.i_at( tile ).size() == 1 &&
+                                 ( area.furn( tile )->keg_capacity > 0_ml ||
+                                   vat_allows_draw( area, tile, *targets.back() ) ) &&
+                                 sees_tile( actor, area, tile );
                 } else {
                     map_source = realtime_transfer_reachable( targets.back(), actor );
                 }
@@ -3523,6 +3671,17 @@ static bool valid_communion( const avatar &actor, map &here )
             !overmap_buffer.ter( actor.pos_abs_omt() ).obj().is_wooded() );
 }
 
+static bool guest_step_allowed( avatar &body, std::chrono::milliseconds now,
+                                std::chrono::milliseconds &ready )
+{
+    if( body.move_effects( false ) ) {
+        return true;
+    }
+    // As for the host, a failed escape costs a base action, not a render frame.
+    ready = now + std::chrono::milliseconds( 100000 / std::max( 1, body.get_speed() ) );
+    return false;
+}
+
 void native_player_simulation::update_guests( std::chrono::milliseconds elapsed,
         std::chrono::milliseconds base_work_elapsed,
         std::chrono::milliseconds game_elapsed )
@@ -3545,6 +3704,14 @@ void native_player_simulation::update_guests( std::chrono::milliseconds elapsed,
         const auto input = core.player_input( endpoint );
         // Consume even while busy so a click cannot fire after waking or a job.
         const auto combat = core.take_combat_input( endpoint );
+        if( flings.advance( remote.entity.value, body, body.pos_abs(), elapsed ) ) {
+            remote.stop_travel();
+            remote.action.lower();
+            core.set_position( remote.entity, saved_position( body ) );
+            actor_pose_changed = true;
+            area.invalidate_visibility_cache();
+            continue;
+        }
         if( !input || !input->connected || !combat.aim_held || body.activity || body.in_vehicle ||
             body.is_mounted() || body.is_dead_state() || body.in_sleep_state() ||
             !area.inbounds( body.pos_abs() ) ) {
@@ -3610,7 +3777,8 @@ void native_player_simulation::update_guests( std::chrono::milliseconds elapsed,
                 remote.stop_travel();
             }
         }
-        if( ( remote.boarding || remote.walking_to || !remote.route.empty() || !remote.trip.empty() ) &&
+        if( ( remote.boarding || remote.walking_to || remote.loot ||
+              !remote.route.empty() || !remote.trip.empty() ) &&
             ( !input || !input->connected || combat.cancel_pressed || input->movement.x ||
             input->movement.y || ( ( body.activity || body.is_hauling() ) && !hauling_to_stairs ) ||
             ( body.in_vehicle && !remote.boarding ) || body.is_mounted() ||
@@ -3714,6 +3882,20 @@ void native_player_simulation::update_guests( std::chrono::milliseconds elapsed,
             if( combat.cancel_pressed || !fp3d_multiplayer::valid_peer_link( body ) ) {
                 body.cancel_activity();
                 remote.work_credit = 0;
+            }
+            continue;
+        }
+        if( body.activity.id() == unload_container_activity ||
+            body.activity.id().str() == "ACT_REALTIME_MAPLE" || body.activity.id().str() == "ACT_REALTIME_VAT" ) {
+            // Maple and vat handlers validate the site, tools and inputs both
+            // during work and at completion. Unloading spends character moves.
+            const bool unloading = body.activity.id() == unload_container_activity;
+            remote.work_time = {};
+            if( combat.cancel_pressed || ( unloading && !valid_container_unload( body, body.activity ) ) ) {
+                body.cancel_activity();
+                remote.work_credit = 0;
+            } else {
+                advance_actor_job( body, work_elapsed, remote.work_credit, !unloading, false, false );
             }
             continue;
         }
@@ -4426,7 +4608,8 @@ void native_player_simulation::update_guests( std::chrono::milliseconds elapsed,
                   disassembly_cargo_site( body, job->target ) != site ) ||
                 ( body.activity.get_str_value( 1 ) != "realtime_peer_disassembly" &&
                   body.activity.get_str_value( 1 ) != disassembly_zone_activity.str() ) ||
-                job->target.pos_abs() != body.activity.placement ||
+                // The cargo site above binds a riding passenger to the same vehicle and part.
+                ( site.empty() && job->target.pos_abs() != body.activity.placement ) ||
                 !job->target->is_craft() || job->target->typeId() != itype_id( "disassembly" ) ||
                 job->target->get_var( "activity_var" ) != body.name ||
                 job->target->get_making_batch_size() != body.activity.position ||
@@ -4473,7 +4656,7 @@ void native_player_simulation::update_guests( std::chrono::milliseconds elapsed,
         if( !( saved_position( body ) == core.position_of( remote.entity ).value() ) ) {
             core.set_position( remote.entity, saved_position( body ) );
         }
-        // A timeout can precede the departure save. Keep only the confirmed destination.
+        // Keep a confirmed destination or load through a timeout before the departure save.
         if( core.time().action_time - remote.last_input > std::chrono::milliseconds( 400 ) ) {
             remote.pause_travel();
             remote.action.lower();
@@ -4492,6 +4675,12 @@ void native_player_simulation::update_guests( std::chrono::milliseconds elapsed,
         double mx = intent.x;
         double my = intent.y;
         double norm = std::hypot( mx, my );
+        if( remote.loot && remote.route.empty() && fresh_input && remote.sequence ) {
+            // Revalidate storage and plan a new route before moving again.
+            body.activity = std::move( *remote.loot );
+            remote.loot.reset();
+            continue;
+        }
         if( remote.walking_to && remote.route.empty() && remote.trip.empty() &&
             fresh_input && remote.sequence ) {
             // Recheck exploration and the current map after a stall or a new connection.
@@ -4500,7 +4689,7 @@ void native_player_simulation::update_guests( std::chrono::milliseconds elapsed,
             remote.walking_to.reset();
             if( goal != body.pos_abs_omt() ) {
                 guest_overmap_walk( body, goal );
-            } else if( remote.survey.known && remote.survey.known->count( goal ) && !body.is_underwater() ) {
+            } else if( remote.survey.knows( goal ) && !body.is_underwater() ) {
                 if( square_dist( body.pos_abs(), midpoint( project_bounds<coords::ms>( goal ) ) ) <= 2 ) {
                     add_msg( m_info, _( "You have reached your destination." ) );
                 } else {
@@ -4620,7 +4809,8 @@ void native_player_simulation::update_guests( std::chrono::milliseconds elapsed,
             }
             vehicle *car = passenger_vehicle( area, body );
             if( !car || !norm || body.activity || body.is_mounted() || body.has_flag( cannot_move ) ||
-                core.time().action_time < remote.move_ready ) {
+                core.time().action_time < remote.move_ready ||
+                !guest_step_allowed( body, core.time().action_time, remote.move_ready ) ) {
                 continue;
             }
             const int seat = passenger_seat( *car, body );
@@ -4692,6 +4882,9 @@ void native_player_simulation::update_guests( std::chrono::milliseconds elapsed,
                 continue;
             }
             norm = std::hypot( dx, dy );
+        } else if( !guest_step_allowed( body, core.time().action_time, remote.move_ready ) ) {
+            remote.stop_travel();
+            continue;
         }
         if( norm < 1e-7 ) {
             continue;
@@ -5582,6 +5775,26 @@ time_duration native_player_simulation::update_clocks(
 
 void native_player_simulation::update_environment( const time_point &status_from )
 {
+    // A realtime idle second has no native pause action. Check for orphaned
+    // grabs even when busy, but only spend stamina on a real idle attempt.
+    const auto check_grabs = [&]( avatar &body, player_id id, std::chrono::milliseconds &ready ) {
+        if( body.is_mounted() || !body.has_effect_with_flag( grab_effect ) ) {
+            return;
+        }
+        const auto input = core.player_input( id );
+        const auto now = core.time().action_time;
+        if( input && input->connected && !body.activity && !body.in_sleep_state() &&
+            !body.has_flag( cannot_move ) && now >= ready &&
+            input->movement.x == 0 && input->movement.y == 0 &&
+            !input->combat.primary_pressed && !input->combat.primary_held && !input->combat.aim_held ) {
+            body.wait_effects();
+            if( body.has_effect_with_flag( grab_effect ) ) {
+                ready = now + std::chrono::milliseconds( 100000 / std::max( 1, body.get_speed() ) );
+            }
+        } else {
+            body.try_remove_grab( true );
+        }
+    };
     // Explicit timers compare against the world calendar. Native field,
     // item, and status passes also contain per-invocation work, so sample them
     // on the action clock with the original one-second cadence.
@@ -5630,6 +5843,7 @@ void native_player_simulation::update_environment( const time_point &status_from
             body.update_body( last_body_calendar, calendar::turn, static_cast<int>( turns.count() ),
                               status_from );
             area.creature_in_field( body );
+            check_grabs( body, endpoint, remote.move_ready );
             body.process_realtime_second( last_body_calendar );
             player_exposure( body, last_body_calendar );
             body.update_bodytemp( status_from );
@@ -5644,6 +5858,7 @@ void native_player_simulation::update_environment( const time_point &status_from
         }
     }
     if( !actor.is_dead_state() ) {
+        check_grabs( actor, player, next_escape_attempt );
         actor.process_realtime_second( last_body_calendar );
     }
     if( actor.activity.realtime_stationary() && !actor.is_dead_state() &&
@@ -5955,6 +6170,12 @@ void native_player_simulation::update_npcs( std::chrono::milliseconds elapsed,
         }
         const swap_map context( *local );
         npc_timing &timing = entry->second;
+        if( flings.advance( timing.id.value, person, person.pos_abs(), elapsed ) ) {
+            timing.destination.reset();
+            core.set_position( timing.id, saved_position( person ) );
+            actor_pose_changed = true;
+            continue;
+        }
         const int previous_moves = person.get_moves();
         const bool operating = person.activity.id() == operation_activity;
         const bool recovering = !person.activity && person.has_effect( narcosis ) &&
@@ -8334,6 +8555,12 @@ void native_player_simulation::update_monster( monster_motion &motion,
     }
     map &area = *local;
     const swap_map context( area );
+    if( flings.advance( motion.id.value, who, who.pos_abs(), elapsed ) ) {
+        motion.destination.reset();
+        core.set_position( motion.id, saved_position( who ) );
+        actor_pose_changed = true;
+        return;
+    }
     if( who.is_dead() ) {
         motion.destination.reset();
         return;

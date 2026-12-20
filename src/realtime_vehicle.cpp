@@ -1,4 +1,8 @@
 #include "realtime_vehicle.h"
+#include "realtime_monster_motion.h"
+#if defined(TILES) && defined(ENABLE_FP3D)
+#include "fp3d_menu_demo.h"
+#endif
 #include "realtime_collision.h"
 #include "realtime_elevator.h"
 #include "trap.h"
@@ -2985,6 +2989,41 @@ static drive_state plan_drive_step( map &here, vehicle &veh, auto_driver &driver
     return drive_state::moving;
 }
 
+// Short-lived authority state. A removed chassis cannot transfer its impulse
+// to another vehicle with the same address or persistent ID.
+struct shove_turn {
+    safe_reference<vehicle> chassis;
+    double degrees;
+};
+static std::vector<shove_turn> shove_turns;
+
+void set_shove_turn( vehicle &veh, double lever )
+{
+    shove_turns.erase( std::remove_if( shove_turns.begin(), shove_turns.end(),
+    [&]( const shove_turn &entry ) {
+        return !entry.chassis || entry.chassis.get() == &veh || !entry.chassis->skidding;
+    } ), shove_turns.end() );
+    if( lever != 0 && std::isfinite( lever ) ) {
+        shove_turns.push_back( { veh.get_safe_reference(), std::clamp( lever * 4.0, -12.0, 12.0 ) } );
+    }
+}
+
+static double take_shove_turn( vehicle &veh, double distance )
+{
+    for( auto it = shove_turns.begin(); it != shove_turns.end(); ++it ) {
+        if( it->chassis.get() == &veh ) {
+            const double limit = std::abs( distance ) * 8.0;
+            const double step = std::clamp( it->degrees, -limit, limit );
+            it->degrees -= step;
+            if( !veh.skidding || distance == 0 || it->degrees == 0 ) {
+                shove_turns.erase( it );
+            }
+            return veh.skidding ? step : 0.0;
+        }
+    }
+    return 0.0;
+}
+
 static bool step_ground_vehicle( map &here, vehicle &veh, movement_intent input,
                                  std::chrono::milliseconds elapsed, bool driver_ready,
                                  auto_driver *automatic = nullptr )
@@ -3074,8 +3113,16 @@ static bool step_ground_vehicle( map &here, vehicle &veh, movement_intent input,
         }
     }
     const auto pull = tow_pull( here, veh, dt );
-    const bool driving = driver_ready && veh.engine_on && !veh.skidding && !pull;
-    const bool cruise = driving && !automatic && veh.realtime_cruise_controls && veh.cruise_velocity;
+    // The spectator is not the driver, so its staged car arrives through
+    // the coasting path. Use the same powered cruise and collision physics.
+#if defined(TILES) && defined(ENABLE_FP3D)
+    const bool demo_cruise = fp3d_menu::cruise_vehicle.get() == &veh;
+#else
+    constexpr bool demo_cruise = false;
+#endif
+    const bool driving = ( driver_ready || demo_cruise ) && veh.engine_on && !veh.skidding && !pull;
+    const bool cruise = driving && !automatic && ( veh.realtime_cruise_controls || demo_cruise ) &&
+                        veh.cruise_velocity;
     const double target = cruise ? static_cast<double>( veh.cruise_velocity ) : 0.0;
     const int throttle = cruise ? ( target > 0.0 ? 1 : -1 ) : driving ? -input.y : 0;
     const double acceleration = throttle && veh.valid_wheel_config( here ) ?
@@ -3119,6 +3166,9 @@ static bool step_ground_vehicle( map &here, vehicle &veh, movement_intent input,
     const double distance = pose.speed * tiles_per_second_per_velocity * dt;
     double turn = driving ? input.x * distance * 8.0 *
                   std::clamp( veh.steering_effectiveness( here ), 0.0f, 1.0f ) : 0.0;
+    if( !shove_turns.empty() ) {
+        turn += take_shove_turn( veh, pull ? 0.0 : distance );
+    }
     if( pull ) {
         const double limit = std::abs( distance ) * 8.0;
         turn = pull->sideways ? 0.0 : std::clamp( std::remainder( pull->heading - pose.heading, 360.0 ),
@@ -3180,6 +3230,7 @@ static bool step_ground_vehicle( map &here, vehicle &veh, movement_intent input,
         if( automatic && !automatic->you ) {
             automatic->state = drive_state::blocked;
         }
+        take_shove_turn( veh, 0.0 );
         resolve_contact( here, veh, *contact );
         if( veh.realtime_pose ) {
             veh.realtime_pose->speed = veh.velocity;

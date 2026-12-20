@@ -61,6 +61,8 @@
 #include "overmap_noise.h"
 #include "overmap_types.h"
 #include "overmapbuffer.h"
+#include "overmap_sight.h"
+#include <atomic>
 #include "path_info.h"
 #include "regional_settings.h"
 #include "rng.h"
@@ -3266,6 +3268,13 @@ std::vector<oter_id> overmap::predecessors( const tripoint_om_omt &p )
     return it->second;
 }
 
+static std::atomic<std::uint64_t> sight_revision{ 1 };
+
+std::uint64_t overmap_sight_revision()
+{
+    return sight_revision.load( std::memory_order_relaxed );
+}
+
 void overmap::set_seen( const tripoint_om_omt &p, om_vision_level val, bool force )
 {
     if( !inbounds( p ) ) {
@@ -3277,8 +3286,10 @@ void overmap::set_seen( const tripoint_om_omt &p, om_vision_level val, bool forc
     }
 
     layer[p.z() + OVERMAP_DEPTH].visible[p.xy()] = val;
+    sight_revision.fetch_add( 1, std::memory_order_relaxed );
 
-    if( val > om_vision_level::details ) {
+    // A teammate improving the view must not replace an existing handwritten note.
+    if( val > om_vision_level::details && !has_note( p ) ) {
         add_extra_note( p );
     }
 }

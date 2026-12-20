@@ -47,7 +47,8 @@ void append_tool_and_component_rows( std::vector<detail_row> &rows,
                                     bool restrict_volume );
 bool resume( avatar &actor, item_location target, const std::string &tank_key = {} );
 bool start( avatar &you, const recipe_id &id, int batch_size, std::string &error,
-            std::optional<tripoint_bub_ms> position = std::nullopt, bool repeat = false );
+            std::optional<tripoint_bub_ms> position = std::nullopt, bool repeat = false,
+            bool recraft = false );
 }
 #endif
 #endif

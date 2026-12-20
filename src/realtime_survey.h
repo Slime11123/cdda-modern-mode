@@ -13,6 +13,8 @@ namespace realtime
 struct guest_survey {
     std::set<tripoint_abs_omt> *known = nullptr;
     bool *dirty = nullptr;
+    bool shared = false;
+    bool knows( const tripoint_abs_omt &p ) const;
 };
 
 // Native activity callbacks receive a character but no exploration context.

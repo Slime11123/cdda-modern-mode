@@ -1,6 +1,7 @@
 #include "fp3d_menu.h"
 #include "game.h"
 #include "realtime_furniture.h"
+#include "realtime_fling.h"
 #include "fp3d_save_preview.h"
 #include "fp3d_ui_language.h"
 #if defined(TILES) && defined(ENABLE_FP3D)
@@ -188,6 +189,8 @@
 #include "overmap.h"
 #include "overmap_ui.h"
 #include "overmapbuffer.h"
+#include "overmap_vertical_notes.h"
+#include "overmap_sight.h"
 #include "panels.h"
 #include "past_achievements_info.h"
 #include "path_info.h"
@@ -203,6 +206,7 @@
 #include "realtime_player_simulation.h"
 #include "realtime_game_save.h"
 #include "realtime_item_work.h"
+#include "realtime_messages.h"
 #include "realtime_regions.h"
 #include "realtime_climbing.h"
 #include "realtime_weather.h"
@@ -4602,7 +4606,7 @@ shared_ptr_fast<ui_adaptor> game::create_or_get_main_ui_adaptor()
             int sidebar_left = panel_manager::get_manager().get_width_left();
             int sidebar_right = panel_manager::get_manager().get_width_right();
 #if defined(ENABLE_FP3D)
-            if( fp3d_compositor::uses_hud() ) {
+            if( fp3d_compositor::uses_hud() || is_native_menu_demo_worker() ) {
                 sidebar_left = 0;
                 sidebar_right = 0;
             }
@@ -4928,6 +4932,12 @@ void game::draw( ui_adaptor &ui )
     }
     wnoutrefresh( w_terrain );
 
+#if defined(TILES) && defined(ENABLE_FP3D)
+    // Only the terrain rectangle is streamed to the title screen.
+    if( is_native_menu_demo_worker() ) {
+        return;
+    }
+#endif
     draw_panels( true );
 
     // Ensure that the cursor lands on the character when everything is drawn.
@@ -5846,20 +5856,26 @@ void game::knockback( std::vector<tripoint_bub_ms> &traj, int stun, int dam_mult
             }
             targ->setpos( here, traj[i] );
         }
-    } else if( pos == tp ) {
+    } else if( avatar *const victim = creatures.creature_at<avatar>( tp ) ) {
+        const realtime::scoped_player_messages personal( victim );
         if( stun > 0 ) {
-            u.add_effect( effect_stunned, 1_turns * stun );
+            victim->add_effect( effect_stunned, 1_turns * stun );
             add_msg( m_bad, n_gettext( "You were stunned for %d turn!",
                                        "You were stunned for %d turns!",
                                        stun ),
                      stun );
         }
+        // A moving seat owns its rider's position. Do not detach the body
+        // from a realtime vehicle or a mount with a bare setpos().
+        if( !realtime::online_guests().empty() && ( victim->in_vehicle || victim->is_mounted() ) ) {
+            return;
+        }
         for( size_t i = 1; i < traj.size(); i++ ) {
             if( here.impassable( traj[i] ) ) { // oops, we hit a wall!
-                u.setpos( here, traj[i - 1] );
+                victim->setpos( here, traj[i - 1] );
                 force_remaining = traj.size() - i;
                 if( stun != 0 ) {
-                    if( u.has_effect( effect_stunned ) ) {
+                    if( victim->has_effect( effect_stunned ) ) {
                         add_msg( m_bad, n_gettext( "You were stunned AGAIN for %d turn!",
                                                    "You were stunned AGAIN for %d turns!",
                                                    force_remaining ),
@@ -5870,7 +5886,7 @@ void game::knockback( std::vector<tripoint_bub_ms> &traj, int stun, int dam_mult
                                                    force_remaining ),
                                  force_remaining );
                     }
-                    u.add_effect( effect_stunned, 1_turns * force_remaining );
+                    victim->add_effect( effect_stunned, 1_turns * force_remaining );
                     std::array<bodypart_id, 8> bps = {{
                             bodypart_id( "head" ),
                             bodypart_id( "arm_l" ), bodypart_id( "arm_r" ),
@@ -5881,18 +5897,18 @@ void game::knockback( std::vector<tripoint_bub_ms> &traj, int stun, int dam_mult
                     };
                     for( const bodypart_id &bp : bps ) {
                         if( one_in( 2 ) ) {
-                            u.deal_damage( nullptr, bp, damage_instance( damage_bash, force_remaining * dam_mult ) );
+                            victim->deal_damage( nullptr, bp, damage_instance( damage_bash, force_remaining * dam_mult ) );
                         }
                     }
-                    u.check_dead_state( &here );
+                    victim->check_dead_state( &here );
                 }
                 here.bash( traj[i], 2 * dam_mult * force_remaining );
                 break;
             } else if( creatures.creature_at( traj[i] ) ) {
-                u.setpos( here, traj[i - 1] );
+                victim->setpos( here, traj[i - 1] );
                 force_remaining = traj.size() - i;
                 if( stun != 0 ) {
-                    if( u.has_effect( effect_stunned ) ) {
+                    if( victim->has_effect( effect_stunned ) ) {
                         add_msg( m_bad, n_gettext( "You were stunned AGAIN for %d turn!",
                                                    "You were stunned AGAIN for %d turns!",
                                                    force_remaining ),
@@ -5903,7 +5919,7 @@ void game::knockback( std::vector<tripoint_bub_ms> &traj, int stun, int dam_mult
                                                    force_remaining ),
                                  force_remaining );
                     }
-                    u.add_effect( effect_stunned, 1_turns * force_remaining );
+                    victim->add_effect( effect_stunned, 1_turns * force_remaining );
                 }
                 traj.erase( traj.begin(), traj.begin() + i );
                 if( creatures.creature_at<monster>( traj.front() ) ) {
@@ -5918,10 +5934,10 @@ void game::knockback( std::vector<tripoint_bub_ms> &traj, int stun, int dam_mult
                 knockback( traj, stun, dam_mult );
                 break;
             }
-            if( here.has_flag( ter_furn_flag::TFLAG_LIQUID, pos ) && force_remaining == 0 ) {
-                avatar_action::swim( here, u, pos );
+            if( here.has_flag( ter_furn_flag::TFLAG_LIQUID, tp ) && force_remaining == 0 ) {
+                avatar_action::swim( here, *victim, tp );
             } else {
-                u.setpos( here,  traj[i] );
+                victim->setpos( here,  traj[i] );
             }
         }
     }
@@ -13074,9 +13090,6 @@ void game::water_affect_items( Character &ch ) const
 bool game::fling_creature( Creature *c, const units::angle &dir, float flvel, bool controlled,
                            bool intentional )
 {
-    map &here = get_map();
-    tripoint_bub_ms pos = c->pos_bub( here );
-
     if( c == nullptr ) {
         debugmsg( "game::fling_creature invoked on null target" );
         return false;
@@ -13110,12 +13123,6 @@ bool game::fling_creature( Creature *c, const units::angle &dir, float flvel, bo
         }
     }
 
-    bool thru = true;
-    const bool is_u = c == &u;
-    // Don't animate critters getting bashed if animations are off
-    const bool animate = !get_creature_tracker().continuous_projection() &&
-                         ( is_u || get_option<bool>( "ANIMATIONS" ) );
-
     Character *you = dynamic_cast<Character *>( c );
 
     // at this point we should check if knockback immune
@@ -13134,129 +13141,182 @@ bool game::fling_creature( Creature *c, const units::angle &dir, float flvel, bo
         flvel *= 1 - knockback_resist;
     }
 
-    tileray tdir( dir );
-    int range = flvel / 10;
-    tripoint_bub_ms pt = pos;
-    creature_tracker &creatures = get_creature_tracker();
-    while( range > 0 ) {
-        c->underwater = false;
-        // TODO: Check whenever it is actually in the viewport
-        // or maybe even just redraw the changed tiles
-        bool seen = is_u || u.sees( here, *c ); // To avoid redrawing when not seen
-        tdir.advance();
-        pt.x() = pos.x() + tdir.dx();
-        pt.y() = pos.y() + tdir.dy();
-        float force = 0.0f;
+    const int total = static_cast<int>( flvel / 10 );
+    auto *queue = realtime::fling_queue::active();
+    const bool realtime_flight = queue && total > 0 && !intentional && c->realtime_entity_id() &&
+                                 get_creature_tracker().continuous_projection();
+    auto resolve = [this, tdir = tileray( dir ), crossed = 0, total, flvel, controlled,
+                    realtime_flight, origin = c->realtime_tile_position()]( Creature &target,
+                            double progress ) mutable {
+        Creature *c = &target;
+        Character *you = c->as_character();
+        map &here = get_map();
+        tripoint_bub_ms pos = c->pos_bub( here );
+        const bool is_u = c == &u;
+        const bool animate = !get_creature_tracker().continuous_projection() &&
+                             ( is_u || get_option<bool>( "ANIMATIONS" ) );
+        bool thru = true;
+        tripoint_bub_ms pt = pos;
+        creature_tracker &creatures = get_creature_tracker();
+        const double travel = progress * total;
+        const int goal = static_cast<int>( travel + .5 );
+        while( crossed < goal ) {
+            c->underwater = false;
+            // TODO: Check whenever it is actually in the viewport
+            // or maybe even just redraw the changed tiles
+            bool seen = animate && ( is_u || u.sees( here, *c ) ); // To avoid redrawing when not seen
+            tdir.advance();
+            pt.x() = pos.x() + tdir.dx();
+            pt.y() = pos.y() + tdir.dy();
+            float force = 0.0f;
 
-        if( monster *const mon_ptr = creatures.creature_at<monster>( pt ) ) {
-            monster &critter = *mon_ptr;
-            // Approximate critter's "stopping power" with its max hp
-            force = std::min<float>( 1.5f * critter.type->hp, flvel );
-            const int damage = rng( force, force * 2.0f ) / 6;
-            c->impact( damage, pt );
-            // Multiply zed damage by 6 because no body parts
-            const int zed_damage = std::max( 0,
-                                             ( damage - critter.get_armor_type( damage_bash, bodypart_id( "torso" ) ) ) * 6 );
-            // TODO: Pass the "flinger" here - it's not the flung critter that deals damage
-            critter.apply_damage( c, bodypart_id( "torso" ), zed_damage );
-            critter.check_dead_state( &here );
-            if( !critter.is_dead() ) {
+            if( realtime_flight && !here.inbounds( pt ) ) {
                 thru = false;
+                break;
             }
-        } else if( here.impassable( pt ) ) {
-            if( !here.veh_at( pt ).obstacle_at_part() ) {
-                force = std::min<float>( here.bash_strength( pt ), flvel );
-            } else {
-                // No good way of limiting force here
-                // Keep it 1 less than maximum to make the impact hurt
-                // but to keep the target flying after it
-                force = flvel - 1;
-            }
-            const int damage = rng( force, force * 2.0f ) / 9;
-            c->impact( damage, pt );
-            if( here.is_bashable( pt ) ) {
-                // Only go through if we successfully make the tile passable
-                here.bash( pt, flvel );
-                thru = here.passable( pt );
-            } else {
-                thru = false;
-            }
-        }
-
-        // If the critter dies during flinging, moving it around causes debugmsgs
-        if( c->is_dead_state() ) {
-            return true;
-        }
-
-        flvel -= force;
-        if( thru ) {
-            if( you != nullptr ) {
-                if( you->in_vehicle ) {
-                    here.unboard_passenger( *you, you->pos_bub( here ) );
+            if( monster *const mon_ptr = creatures.creature_at<monster>( pt ) ) {
+                monster &critter = *mon_ptr;
+                // Approximate critter's "stopping power" with its max hp
+                force = std::min<float>( 1.5f * critter.type->hp, flvel );
+                const int damage = rng( force, force * 2.0f ) / 6;
+                c->impact( damage, pt );
+                // Multiply zed damage by 6 because no body parts
+                const int zed_damage = std::max( 0,
+                                                 ( damage - critter.get_armor_type( damage_bash, bodypart_id( "torso" ) ) ) * 6 );
+                // TODO: Pass the "flinger" here - it's not the flung critter that deals damage
+                critter.apply_damage( c, bodypart_id( "torso" ), zed_damage );
+                critter.check_dead_state( &here );
+                if( !critter.is_dead() ) {
+                    thru = false;
                 }
-                // If we're flinging the player around, make sure the map stays centered on them.
-                if( is_u ) {
-                    update_map( pt.x(), pt.y() );
-                    // update_map invalidates all bubble coordinates if it shifts the map.
-                    pos = c->pos_bub( here );
+            } else if( here.impassable( pt ) ) {
+                if( !here.veh_at( pt ).obstacle_at_part() ) {
+                    force = std::min<float>( here.bash_strength( pt ), flvel );
                 } else {
-                    you->setpos( here, pt );
+                    // No good way of limiting force here
+                    // Keep it 1 less than maximum to make the impact hurt
+                    // but to keep the target flying after it
+                    force = flvel - 1;
                 }
-            } else if( !creatures.creature_at( pt ) ) {
-                // Dying monster doesn't always leave an empty tile (blob spawning etc.)
-                // Just don't setpos if it happens - next iteration will do so
-                // or the monster will stop a tile before the unpassable one
-                c->setpos( here, pt );
+                const int damage = rng( force, force * 2.0f ) / 9;
+                c->impact( damage, pt );
+                if( here.is_bashable( pt ) ) {
+                    // Only go through if we successfully make the tile passable
+                    here.bash( pt, flvel );
+                    thru = here.passable( pt );
+                } else {
+                    thru = false;
+                }
             }
-        } else {
-            // Don't zero flvel - count this as slamming both the obstacle and the ground
-            // although at lower velocity
-            break;
-        }
-        range--;
-        if( animate && ( seen || u.sees( here,  *c ) ) ) {
-            invalidate_main_ui_adaptor();
-            inp_mngr.pump_events();
-            ui_manager::redraw_invalidated();
-            refresh_display();
-        }
-    }
 
-    // Fall down to the ground - always on the last reached tile
-    if( !here.has_flag( ter_furn_flag::TFLAG_SWIMMABLE, pos ) ) {
-        // Didn't smash into a wall or a floor so only take the fall damage
-        if( thru && here.is_open_air( pos ) ) {
-            here.creature_on_trap( *c, false );
-        } else {
-            // Fall on ground
-            int force = rng( flvel, flvel * 2 ) / 9;
-            if( controlled ) {
-                force = std::max( force / 2 - 5, 0 );
+            // If the critter dies during flinging, moving it around causes debugmsgs
+            if( c->is_dead_state() ) {
+                return true;
             }
-            if( force > 0 ) {
-                int dmg = c->impact( force, pos );
-                // TODO: Make landing damage the floor
-                here.bash( pos, dmg / 4, false, false, false );
-            }
-            // Always apply traps to creature i.e. bear traps, tele traps etc.
-            here.creature_on_trap( *c, false );
-        }
-    } else {
-        c->underwater = true;
 
-        if( you != nullptr ) {
-            water_affect_items( *you );
-        }
-
-        if( is_u ) {
-            if( controlled ) {
-                add_msg( _( "You dive into water." ) );
+            flvel -= force;
+            if( thru ) {
+                if( you != nullptr ) {
+                    if( you->in_vehicle ) {
+                        here.unboard_passenger( *you, you->pos_bub( here ) );
+                    }
+                    // If we're flinging the player around, make sure the map stays centered on them.
+                    if( is_u ) {
+                        update_map( pt.x(), pt.y() );
+                        // update_map invalidates all bubble coordinates if it shifts the map.
+                        pos = c->pos_bub( here );
+                    } else {
+                        you->setpos( here, pt );
+                    }
+                } else if( !creatures.creature_at( pt ) ) {
+                    // Dying monster doesn't always leave an empty tile (blob spawning etc.)
+                    // Just don't setpos if it happens - next iteration will do so
+                    // or the monster will stop a tile before the unpassable one
+                    c->setpos( here, pt );
+                }
             } else {
-                add_msg( m_warning, _( "You fall into water." ) );
+                // Don't zero flvel - count this as slamming both the obstacle and the ground
+                // although at lower velocity
+                break;
+            }
+            ++crossed;
+            if( realtime_flight ) {
+                pos = c->pos_bub( here );
+                if( pos != pt ) {
+                    thru = false;
+                    break;
+                }
+            }
+            if( animate && ( seen || u.sees( here,  *c ) ) ) {
+                invalidate_main_ui_adaptor();
+                inp_mngr.pump_events();
+                ui_manager::redraw_invalidated();
+                refresh_display();
             }
         }
+
+        if( realtime_flight ) {
+            if( thru && progress < 1.0 ) {
+                // Stay on the current side of the tile boundary until collision
+                // resolution succeeds. Preserve the launcher's sub-tile offset.
+                tileray segment = tdir;
+                const double fraction = travel - crossed;
+                if( fraction >= 0 ) {
+                    segment.advance();
+                }
+                const auto offset = [&]( int delta, double initial ) {
+                    const double start = crossed == 0 ? ( initial - .5 ) * ( 1 - travel ) : 0;
+                    return std::clamp( .5 + fraction * delta + start, .0001, .9999 );
+                };
+                c->set_realtime_tile_position( offset( segment.dx(), origin[0] ),
+                                               offset( segment.dy(), origin[1] ) );
+                return false;
+            }
+            pos = c->pos_bub( here );
+            c->set_realtime_tile_position( .5, .5 );
+        }
+
+        // Fall down to the ground - always on the last reached tile
+        if( !here.has_flag( ter_furn_flag::TFLAG_SWIMMABLE, pos ) ) {
+            // Didn't smash into a wall or a floor so only take the fall damage
+            if( thru && here.is_open_air( pos ) ) {
+                here.creature_on_trap( *c, false );
+            } else {
+                // Fall on ground
+                int force = rng( flvel, flvel * 2 ) / 9;
+                if( controlled ) {
+                    force = std::max( force / 2 - 5, 0 );
+                }
+                if( force > 0 ) {
+                    int dmg = c->impact( force, pos );
+                    // TODO: Make landing damage the floor
+                    here.bash( pos, dmg / 4, false, false, false );
+                }
+                // Always apply traps to creature i.e. bear traps, tele traps etc.
+                here.creature_on_trap( *c, false );
+            }
+        } else {
+            c->underwater = true;
+
+            if( you != nullptr ) {
+                water_affect_items( *you );
+            }
+
+            if( is_u ) {
+                if( controlled ) {
+                    add_msg( _( "You dive into water." ) );
+                } else {
+                    add_msg( m_warning, _( "You fall into water." ) );
+                }
+            }
+        }
+        return true;
+    };
+    if( realtime_flight ) {
+        queue->launch( c->realtime_entity_id(), c->pos_abs(), total, std::move( resolve ) );
+        return true;
     }
-    return true;
+    return resolve( *c, 1.0 );
 }
 
 std::optional<tripoint_bub_ms> game::point_selection_menu( const std::vector<tripoint_bub_ms> &pts,
@@ -14083,17 +14143,29 @@ void game::vertical_notes( int z_before, int z_after )
                   z_before, z_after );
         return;
     }
-    // Figure out where we know there are up/down connectors
-    // Fill in all the tiles we know about (e.g. subway stations)
+    mark_vertical_connections( tripoint_abs_omt( u.pos_abs_omt().xy(), z_after ), z_before,
+    []( const tripoint_abs_omt &pos ) {
+        return overmap_buffer.has_note( pos );
+    }, []( const tripoint_abs_omt &pos, const std::string &text ) {
+        overmap_buffer.add_note( pos, text );
+    } );
+}
+
+void mark_vertical_connections( const tripoint_abs_omt &destination, int z_before,
+        const std::function<bool( const tripoint_abs_omt & )> &has_note,
+        const std::function<void( const tripoint_abs_omt &, const std::string & )> &add_note )
+{
+    const int z_after = destination.z();
+    // Fill in known up/down connectors (e.g. subway stations).
     static const int REVEAL_RADIUS = 40;
-    for( const tripoint_abs_omt &p : points_in_radius( u.pos_abs_omt(), REVEAL_RADIUS ) ) {
+    for( const tripoint_abs_omt &p : points_in_radius( destination, REVEAL_RADIUS ) ) {
         const tripoint_abs_omt cursp_before( p.xy(), z_before );
         const tripoint_abs_omt cursp_after( p.xy(), z_after );
 
         if( overmap_buffer.seen( cursp_before ) == om_vision_level::unseen ) {
             continue;
         }
-        if( overmap_buffer.has_note( cursp_after ) ) {
+        if( has_note( cursp_after ) ) {
             // Already has a note -> never add an AUTO-note
             continue;
         }
@@ -14102,11 +14174,11 @@ void game::vertical_notes( int z_before, int z_after )
         if( z_after > z_before && ter->has_flag( oter_flags::known_up ) &&
             !ter2->has_flag( oter_flags::known_down ) ) {
             overmap_buffer.set_seen( cursp_after, om_vision_level::full );
-            overmap_buffer.add_note( cursp_after, string_format( ">:W;%s", _( "AUTO: goes down" ) ) );
+            add_note( cursp_after, string_format( ">:W;%s", _( "AUTO: goes down" ) ) );
         } else if( z_after < z_before && ter->has_flag( oter_flags::known_down ) &&
                    !ter2->has_flag( oter_flags::known_up ) ) {
             overmap_buffer.set_seen( cursp_after, om_vision_level::full );
-            overmap_buffer.add_note( cursp_after, string_format( "<:W;%s", _( "AUTO: goes up" ) ) );
+            add_note( cursp_after, string_format( "<:W;%s", _( "AUTO: goes up" ) ) );
         }
     }
 }
@@ -14222,8 +14294,11 @@ point_rel_sm game::update_map( int &x, int &y, bool z_level_changed )
 
 void game::update_overmap_seen()
 {
-    const tripoint_abs_omt ompos = u.pos_abs_omt();
-    const int dist = u.overmap_modified_sight_range( light_level( u.posz() ) );
+    reveal_overmap_sight( u.pos_abs_omt(), u.overmap_modified_sight_range( light_level( u.posz() ) ) );
+}
+
+void reveal_overmap_sight( const tripoint_abs_omt &ompos, int dist )
+{
     const int dist_squared = dist * dist;
     // We can always see where we're standing
     overmap_buffer.set_seen( ompos, om_vision_level::full );

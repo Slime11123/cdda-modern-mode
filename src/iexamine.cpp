@@ -7606,6 +7606,18 @@ bool realtime::stop_processor( map &here, const tripoint_bub_ms &tile )
     return true;
 }
 
+bool realtime::start_mill( map &here, const tripoint_bub_ms &tile )
+{
+    const auto &fixture = here.furn( tile );
+    if( fixture == furn_f_water_mill && here.is_water_shallow_current( tile ) ) {
+        return start_processor( here, tile, furn_f_water_mill_active, itype_fake_milling_item, 0 );
+    }
+    if( fixture == furn_f_wind_mill && !g->is_sheltered( &here, tile ) ) {
+        return start_processor( here, tile, furn_f_wind_mill_active, itype_fake_milling_item, 0 );
+    }
+    return false;
+}
+
 static void mill_activate( Character &you, const tripoint_bub_ms &examp )
 {
     map &here = get_map();

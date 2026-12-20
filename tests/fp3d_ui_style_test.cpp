@@ -36,6 +36,7 @@
 #include "fp3d_modern_ui.h"
 #include "fp3d_placement.h"
 #include "fp3d_peer_scene.h"
+#include "fp3d_peer_inventory.h"
 #include "game.h"
 #include "kill_tracker.h"
 #include "imgui/imgui.h"
@@ -509,6 +510,74 @@ TEST_CASE( "The Q wheel never lightens the world behind it", "[.][fp3d][wheel_ex
     CHECK( fp3d_compositor::needs_separate_ui_overlay() );
     wheel.reset();
     CHECK_FALSE( fp3d_compositor::needs_separate_ui_overlay() );
+}
+
+TEST_CASE( "guest_sidebar_draws_received_widgets_and_respects_the_map_toggle",
+           "[mp_sidebar_render]" )
+{
+    SDL_Surface_Ptr surface( SDL_CreateSurface( 1280, 900, SDL_PIXELFORMAT_RGBA8888 ) );
+    REQUIRE( surface );
+    SDL_Renderer_Ptr renderer( SDL_CreateSoftwareRenderer( surface.get() ) );
+    REQUIRE( renderer );
+    restore_on_out_of_scope palette( windowsPalette );
+    restore_on_out_of_scope colors( get_all_colors() );
+    color_loader<SDL_Color>().load( windowsPalette );
+    init_colors();
+    ImGuiContext *previous = ImGui::GetCurrentContext();
+    auto *context = ImGui::CreateContext();
+    ImGui::SetCurrentContext( context );
+    on_out_of_scope cleanup( [previous]() {
+        ImGui::DestroyContext();
+        ImGui::SetCurrentContext( previous );
+    } );
+    REQUIRE( ImGui_ImplSDLRenderer3_Init( renderer.get() ) );
+    on_out_of_scope shutdown( []() { ImGui_ImplSDLRenderer3_Shutdown(); } );
+    auto &io = ImGui::GetIO();
+    io.IniFilename = nullptr;
+    io.DisplaySize = ImVec2( 1280, 900 );
+    REQUIRE( io.Fonts->AddFontFromFileTTF( "data/font/unifont.ttf", 18, nullptr,
+             io.Fonts->GetGlyphRangesChineseFull() ) );
+    auto snapshot = std::make_shared<fp3d_multiplayer::inventory_snapshot>();
+    snapshot->page = 8;
+    snapshot->profile.sidebar_name = "Guest layout";
+    snapshot->profile.sidebar_rows = { "<color_green>Equipped hammer</color>", "Guest compass" };
+    snapshot->sidebar.mission = "Guest mission";
+    snapshot->sidebar.slots = { "Guest slot" };
+    snapshot->profile.sidebar_map = true;
+    snapshot->minimap[19 * 65 + 32] = 5;
+    snapshot->minimap_colors[19 * 65 + 32] = c_white;
+    auto panel = fp3d_modern_ui::open_peer_inventory( snapshot );
+    const auto draw = [&]() {
+        ImGui_ImplSDLRenderer3_NewFrame();
+        ImGui::NewFrame();
+        ImGui::LogToBuffer();
+        panel->draw();
+        const std::string captured = GImGui->LogBuffer.c_str();
+        ImGui::LogFinish();
+        ImGui::Render();
+        SDL_RenderClear( renderer.get() );
+        ImGui_ImplSDLRenderer3_RenderDrawData( ImGui::GetDrawData(), renderer.get() );
+        SDL_RenderPresent( renderer.get() );
+        return captured;
+    };
+    draw();
+    const std::string enabled = draw();
+    CHECK( enabled.find( "Guest layout" ) != std::string::npos );
+    CHECK( enabled.find( "Equipped hammer" ) < enabled.find( "Guest compass" ) );
+    CHECK( enabled.find( "Guest compass" ) != std::string::npos );
+    CHECK( enabled.find( "Guest mission" ) != std::string::npos );
+    CHECK( enabled.find( "Guest slot" ) != std::string::npos );
+    const int vertices = ImGui::GetDrawData()->TotalVtxCount;
+    if( const char *path = std::getenv( "CDDA_GUEST_SIDEBAR_BMP" ) ) {
+        CHECK( SDL_SaveBMP( surface.get(), path ) );
+    }
+    snapshot->profile.sidebar_map = false;
+    snapshot->profile.sidebar_rows = { "New equipment" };
+    ++snapshot->health_revision;
+    const std::string disabled = draw();
+    CHECK( disabled.find( "Equipped hammer" ) == std::string::npos );
+    CHECK( disabled.find( "New equipment" ) != std::string::npos );
+    CHECK( ImGui::GetDrawData()->TotalVtxCount + 65 * 39 * 4 <= vertices );
 }
 
 TEST_CASE( "modern_2d_survival_panel_renders_without_a_3d_scene", "[.modern_2d_panel]" )

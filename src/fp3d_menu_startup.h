@@ -20,6 +20,13 @@ namespace fp3d_menu
 //! Override the tileset search path before initializing the isolated worker's options.
 void set_worker_user_gfx( const std::string &path );
 
+// Both the idle wakeup and the texture upload must ignore a writer's odd
+// sequence, the initial empty mapping, and a frame already on screen.
+constexpr bool new_shared_frame( long seq, long displayed )
+{
+    return seq > 0 && ( seq & 1 ) == 0 && seq != displayed;
+}
+
 enum class demo_state {
     idle,        //!< No session has been started yet.
     starting,    //!< Session running, no usable frame yet.

@@ -24,6 +24,7 @@
 #include "item.h"
 #include "item_category.h"
 #include "item_contents.h"
+#include "item_info_viewer.h"
 #include "item_pocket.h"
 #include "itype.h"
 #include "mutation.h"
@@ -310,10 +311,10 @@ std::string food_traits( item const &it, unsigned int /* quantity */,
 {
     if( it.is_food() ) {
         if( it.has_flag( flag_HIDDEN_POISON ) &&
-            get_avatar().get_greater_skill_or_knowledge_level( skill_survival ) >= 3 ) {
+            item_info_viewer().get_greater_skill_or_knowledge_level( skill_survival ) >= 3 ) {
             return _( " (poisonous)" );
         } else if( it.has_flag( flag_HIDDEN_HALLU ) &&
-                   get_avatar().get_greater_skill_or_knowledge_level( skill_survival ) >= 5 ) {
+                   item_info_viewer().get_greater_skill_or_knowledge_level( skill_survival ) >= 5 ) {
             return _( " (hallucinogenic)" );
         }
     }
@@ -327,7 +328,7 @@ std::string location_hint( item const &it, unsigned int /* quantity */,
         tripoint_abs_omt loc( coords::project_to<coords::omt>(
                                   it.get_var( "spawn_location", tripoint_abs_ms::zero ) ) );
         tripoint_abs_omt player_loc( coords::project_to<coords::omt>(
-                                         get_avatar().pos_abs() ) );
+                                         item_info_viewer().pos_abs() ) );
         int dist = rl_dist( player_loc, loc );
         if( dist < 1 ) {
             return _( " (from here)" );
@@ -404,7 +405,7 @@ std::string temperature( item const &it, unsigned int /* quantity */,
 std::string clothing_size( item const &it, unsigned int /* quantity */,
                            segment_bitset const &/* segments */ )
 {
-    const item::sizing sizing_level = it.get_sizing( get_avatar() );
+    const item::sizing sizing_level = it.get_sizing( item_info_viewer() );
 
     if( sizing_level == item::sizing::human_sized_small_char ) {
         return _( " (too big)" );
@@ -489,7 +490,7 @@ std::string vars( item const &it, unsigned int /* quantity */,
         }
     }
 
-    if( it.already_used_by_player( get_avatar() ) ) {
+    if( it.already_used_by_player( item_info_viewer() ) ) {
         ret += _( " (used)" );
     }
     if( it.has_flag( flag_IS_UPS ) && it.get_var( "cable" ) == "plugged_in" ) {
@@ -625,7 +626,7 @@ std::string category( item const &it, unsigned int quantity,
                       segment_bitset const &segments )
 {
     nc_color const &color = segments[tname::segments::FOOD_PERISHABLE] && it.is_food()
-                            ? it.color_in_inventory( &get_avatar() )
+                            ? it.color_in_inventory( &item_info_viewer() )
                             : c_magenta;
     return colorize( it.get_category_of_contents().name_noun( quantity ), color );
 }

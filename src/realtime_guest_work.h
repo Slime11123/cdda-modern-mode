@@ -22,8 +22,10 @@ struct guest_work_checkpoint {
     int paid_ms = 0;
     int partial_ms = 0;
     std::int64_t credit = 0;
-    // Only a confirmed overmap walk can resume. Never persist held input or local waypoints.
+    // Resume confirmed destinations or the exact pending load, never keys or waypoints.
     std::optional<tripoint_abs_omt> walking_to = std::nullopt;
+    // Item locations can only be resolved after attaching the owner in the correct region.
+    std::string loot_walk = {};
 };
 }
 

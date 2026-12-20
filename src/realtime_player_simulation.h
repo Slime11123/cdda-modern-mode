@@ -20,6 +20,7 @@
 #include "monattack.h"
 #include "realtime_cooperation.h"
 #include "realtime_guest_work.h"
+#include "realtime_fling.h"
 #include "realtime_session.h"
 #include "realtime_survey.h"
 #include "realtime_vehicle.h"
@@ -78,6 +79,7 @@ class native_player_simulation : public simulation
         save_checkpoint checkpoint() const;
         save_checkpoint prepare_save();
         world_position player_position() const;
+        bool teleport_player( player_id endpoint, player_id destination );
         bool respawn_player( player_id endpoint, const tripoint_abs_ms &target,
                              respawn_search search = respawn_search::exact );
         bool attach_guest( player_id endpoint, avatar &guest, double heading,
@@ -179,6 +181,8 @@ class native_player_simulation : public simulation
         void answer_water_request( const tripoint_abs_ms &target, bool accepted );
 
     private:
+        bool relocate_player( player_id endpoint, const tripoint_abs_ms &target, respawn_search search,
+                              bool teleport );
         struct monster_motion {
             shared_ptr_fast<monster> actor;
             entity_id id;
@@ -352,10 +356,10 @@ class native_player_simulation : public simulation
                 approach.reset();
                 pickup_arrival.reset();
                 zone.reset();
-                loot.reset();
             }
             void stop_travel() {
                 pause_travel();
+                loot.reset();
                 walking_to.reset();
             }
         };
@@ -369,6 +373,7 @@ class native_player_simulation : public simulation
         std::chrono::seconds last_body_action{ 0 };
         using monster_motions = std::map<entity_id, monster_motion>;
         // Set by the same comparisons that publish world-space changes.
+        fling_queue flings;
         bool actor_pose_changed = true;
         monster_motions monsters;
         std::uint64_t monster_scan = 0;

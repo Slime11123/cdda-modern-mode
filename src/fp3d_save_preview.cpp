@@ -397,7 +397,32 @@ class browser : public cataimgui::window
             ImGui::SetNextItemWidth( -1 );
             if( ImGui::InputTextWithHint( "##save-search", fp3d_ui::text( "Search saves or worlds", "搜索存档名 / 世界名" ), &search ) ) { refilter(); }
             ImGui::Spacing();
-            const float footer = ImGui::GetFrameHeightWithSpacing() + 8;
+            const char *back_label = fp3d_ui::text( "Back [Esc]", "返回 [Esc]" );
+            const char *manage_label = fp3d_ui::text( "Manage World...", "管理世界…" );
+            const char *enter_label = fp3d_ui::text( "Enter Game [Enter]", "进入游戏 [Enter]" );
+            const char *create_label = fp3d_ui::text( "Create Character", "创建角色" );
+            const int save_count = std::count_if( filtered.begin(), filtered.end(), [&]( int i ) {
+                return entries[i].save.has_value();
+            } );
+            const std::string count_label = string_format( fp3d_ui::text( "%d saves", "%d 个存档" ),
+                                            save_count );
+            const ImGuiStyle &footer_style = ImGui::GetStyle();
+            const auto button_width = [&]( const char *label ) {
+                return ImGui::CalcTextSize( label ).x + footer_style.FramePadding.x * 2.f;
+            };
+            const float manage_width = button_width( manage_label );
+            const float button_gap = footer_style.ItemSpacing.x;
+            const bool show_manage = manage && selected >= 0;
+            // Leave room for either primary label if the selection changes this frame.
+            const float action_pair_width = manage_width + button_gap +
+                                           std::max( button_width( enter_label ), button_width( create_label ) );
+            const float footer_width = button_width( back_label ) + ImGui::CalcTextSize( count_label.c_str() ).x +
+                                       action_pair_width + button_gap * 2.f;
+            const float available_width = ImGui::GetContentRegionAvail().x;
+            const bool wrap_footer = show_manage && available_width < footer_width;
+            const bool stack_actions = show_manage && available_width < action_pair_width;
+            const float footer_rows = 1.f + ( wrap_footer ? 1.f : 0.f ) + ( stack_actions ? 1.f : 0.f );
+            const float footer = ImGui::GetFrameHeightWithSpacing() * footer_rows + 8.f;
             const float height = std::max( 1.f, ImGui::GetContentRegionAvail().y - footer );
             const float left = ImGui::GetContentRegionAvail().x * .38f;
             const ImVec2 top = ImGui::GetCursorScreenPos();
@@ -454,9 +479,6 @@ class browser : public cataimgui::window
                 const auto &e = entries[selected];
                 ImGui::TextWrapped( fp3d_ui::text( "World: %s", "世界：%s" ),
                                     e.world->world_name.c_str() );
-                if( manage && ImGui::Button( fp3d_ui::text( "Manage World...", "管理世界…" ) ) ) {
-                    action = world_action::manage_world;
-                }
             };
             if( !can_load() && selected >= 0 ) {
                 draw_world();
@@ -501,20 +523,30 @@ class browser : public cataimgui::window
             }
             ImGui::EndChild();
             ImGui::Separator();
-            if( ImGui::Button( fp3d_ui::text( "Back [Esc]", "返回 [Esc]" ) ) ) { is_open = false; }
+            if( ImGui::Button( back_label ) ) { is_open = false; }
             ImGui::SameLine();
-            const int save_count = std::count_if( filtered.begin(), filtered.end(), [&]( int i ) {
-                return entries[i].save.has_value();
-            } );
-            ImGui::Text( fp3d_ui::text( "%d saves", "%d 个存档" ), save_count );
-            ImGui::SameLine();
-            const char *button = can_create() ? fp3d_ui::text( "Create Character", "创建角色" ) :
-                                 manage ? fp3d_ui::text( "Enter Game [Enter]", "进入游戏 [Enter]" ) :
+            ImGui::TextUnformatted( count_label.c_str() );
+            if( !wrap_footer ) {
+                ImGui::SameLine();
+            }
+            const char *button = can_create() ? create_label :
+                                 manage ? enter_label :
                                  fp3d_ui::text( "Load Save [Enter]", "读取存档 [Enter]" );
-            const float button_width = ImGui::CalcTextSize( button ).x +
-                                       ImGui::GetStyle().FramePadding.x * 2;
-            ImGui::SetCursorPosX( std::max( ImGui::GetCursorPosX(),
-                                           ImGui::GetWindowContentRegionMax().x - button_width ) );
+            const auto align_right = []( float width ) {
+                ImGui::SetCursorPosX( std::max( ImGui::GetCursorPosX(),
+                                               ImGui::GetWindowContentRegionMax().x - width ) );
+            };
+            const float primary_width = button_width( button );
+            if( show_manage ) {
+                align_right( manage_width + ( stack_actions ? 0.f : button_gap + primary_width ) );
+                if( ImGui::Button( manage_label ) ) {
+                    action = world_action::manage_world;
+                }
+                if( !stack_actions ) {
+                    ImGui::SameLine();
+                }
+            }
+            align_right( primary_width );
             ImGui::BeginDisabled( !can_create() && !can_load() );
             ImGui::PushStyleColor( ImGuiCol_Button, panel_color( primary ) );
             ImGui::PushStyleColor( ImGuiCol_ButtonHovered, panel_color( primary_hover ) );

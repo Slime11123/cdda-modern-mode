@@ -46,6 +46,7 @@
 #include "player_activity.h"
 #include "player_helpers.h"
 #include "point.h"
+#include "realtime_spell_cast.h"
 #include "rng.h"
 #include "talker.h"
 #include "timed_event.h"
@@ -644,6 +645,20 @@ TEST_CASE( "EOC_math_proficiency", "[eoc][math_parser]" )
     CHECK( globvars.get_global_value( "key_permille_50_turn" ) == 4320 );
     CHECK( globvars.get_global_value( "key_time_left_50" ) == 50 );
     CHECK( globvars.get_global_value( "key_time_left_50_turn" ) == 86350 );
+}
+
+// Run with --mods aftershock_exoplanet to exercise the actual mod definition.
+TEST_CASE( "guest_aftershock_psionics_check_the_loaded_failure_condition", "[.][mp_aftershock]" )
+{
+    const spell_id id( "afs_telekinetic_hammer" );
+    REQUIRE( id.is_valid() );
+    const spell hammer( id );
+    const auto failures = hammer.get_failure_eoc_ids();
+    REQUIRE( failures.size() == 1 );
+    CHECK( failures.front().str() == "EOC_AFS_PSI_CHANNEL_FAILURE" );
+    CHECK( realtime::peer_failure_scripts( failures ) );
+    CHECK( realtime::peer_aimed_spell( hammer ) );
+    CHECK( realtime::peer_ground_spell( hammer ) );
 }
 
 TEST_CASE( "EOC_math_spell", "[eoc][math_parser]" )

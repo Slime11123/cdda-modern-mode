@@ -284,7 +284,7 @@ class monster : public Creature
         bool in_melee_range( const Creature &target ) const;
         void resume_realtime_actions( std::chrono::milliseconds now );
         void footsteps( const tripoint_bub_ms &p ); // noise made by movement
-        void shove_vehicle( const tripoint_bub_ms &remote_destination,
+        bool shove_vehicle( const tripoint_bub_ms &remote_destination,
                             const tripoint_bub_ms &nearby_destination ); // shove vehicles out of the way
 
         // check if the given square could drown a drownable monster

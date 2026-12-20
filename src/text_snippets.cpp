@@ -6,7 +6,9 @@
 #include <random>
 #include <utility>
 
+#include "avatar.h"
 #include "cata_utility.h"
+#include "talker.h"
 #include "debug.h"
 #include "flexbuffer_json.h"
 #include "generic_factory.h"
@@ -78,6 +80,27 @@ void snippet_library::add_snippet_from_json( const std::string &category, const 
         snippets_by_id[id] = text;
         if( jo.has_member( "effect_on_examine" ) ) {
             EOC_by_id[id] = talk_effect_t( jo, "effect_on_examine", src );
+            // Only literal writes to the reader's own dialogue variables are
+            // safe in a guest preview. Never run arbitrary world or UI effects.
+            if( jo.has_array( "effect_on_examine" ) ) {
+                bool local = true;
+                for( const JsonValue value : jo.get_array( "effect_on_examine" ) ) {
+                    if( !value.test_object() ) {
+                        local = false;
+                        break;
+                    }
+                    const auto effect = value.get_object();
+                    effect.allow_omitted_members();
+                    if( effect.size() != 2 || !effect.has_string( "u_add_var" ) ||
+                        !effect.has_string( "value" ) ) {
+                        local = false;
+                        break;
+                    }
+                }
+                if( local ) {
+                    reader_only_effects.insert( id );
+                }
+            }
         }
         translation name;
         optional( jo, false, "name", name );
@@ -184,6 +207,9 @@ void snippet_library::clear_snippets()
     hash_to_id_migration = std::nullopt;
     snippets_by_category.clear();
     snippets_by_id.clear();
+    EOC_by_id.clear();
+    reader_only_effects.clear();
+    name_by_id.clear();
     // Needed by world creation etc
     reload_names( PATH_INFO::names() );
 }
@@ -200,6 +226,21 @@ std::optional<translation> snippet_library::get_snippet_by_id( const snippet_id 
         return std::nullopt;
     }
     return it->second;
+}
+
+void snippet_library::examine( avatar &reader, const snippet_id &id ) const
+{
+    if( !snippets_by_id.count( id ) || reader.has_seen_snippet( id ) ) {
+        return;
+    }
+    if( auto effect = get_EOC_by_id( id ) ) {
+        if( &reader != &get_avatar() && !reader_only_effects.count( id ) ) {
+            return;
+        }
+        dialogue d( get_talker_for( reader ), nullptr );
+        effect->apply( d );
+    }
+    reader.add_snippet( id );
 }
 
 std::optional<talk_effect_t> snippet_library::get_EOC_by_id( const snippet_id &id ) const

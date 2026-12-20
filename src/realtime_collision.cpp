@@ -118,6 +118,64 @@ bool has_clear_segment( world_position from, world_position to, const collision_
     return true;
 }
 
+double ground_travel_fraction( world_position from, world_position to,
+                               const collision_map &terrain, const std::vector<world_position> &other_actors )
+{
+    if( from.z != to.z ) {
+        return 0;
+    }
+    const double dx = to.x - from.x;
+    const double dy = to.y - from.y;
+    const double extent = std::max( std::abs( dx ), std::abs( dy ) );
+    if( extent == 0 ) {
+        return 1;
+    }
+    if( !std::isfinite( dx ) || !std::isfinite( dy ) || extent > max_actor_step ) {
+        return 0;
+    }
+    const int left = static_cast<int>( std::floor( std::min( from.x, to.x ) - actor_half_width ) );
+    const int right = static_cast<int>( std::floor( std::max( from.x, to.x ) + actor_half_width ) );
+    const int top = static_cast<int>( std::floor( std::min( from.y, to.y ) - actor_half_width ) );
+    const int bottom = static_cast<int>( std::floor( std::max( from.y, to.y ) + actor_half_width ) );
+    contact hit;
+    for( int x = left; x <= right; ++x ) {
+        for( int y = top; y <= bottom; ++y ) {
+            if( terrain.blocks_actor( x, y, from.z ) ) {
+                test_obstacle( hit, from, dx, dy, x, y, x + 1.0, y + 1.0, actor_half_width );
+            }
+        }
+    }
+    for( const world_position &other : other_actors ) {
+        if( other.z == from.z ) {
+            test_obstacle( hit, from, dx, dy, other.x - actor_half_width, other.y - actor_half_width,
+                           other.x + actor_half_width, other.y + actor_half_width, actor_half_width );
+        }
+    }
+    return hit.blocks_x || hit.blocks_y ? std::max( 0.0, hit.time - contact_margin / extent ) : 1.0;
+}
+
+double paired_ground_fraction( world_position first, world_position first_end,
+                               world_position second, world_position second_end )
+{
+    if( first.z != first_end.z || second.z != second_end.z ) {
+        return 0;
+    }
+    if( first.z != second.z ) {
+        return 1;
+    }
+    const world_position relative{ first.x - second.x, first.y - second.y, first.z };
+    const double dx = ( first_end.x - second_end.x ) - relative.x;
+    const double dy = ( first_end.y - second_end.y ) - relative.y;
+    const double extent = std::max( std::abs( dx ), std::abs( dy ) );
+    if( extent < contact_margin ) {
+        return 1;
+    }
+    contact hit;
+    test_obstacle( hit, relative, dx, dy, -actor_half_width, -actor_half_width,
+                   actor_half_width, actor_half_width, actor_half_width );
+    return hit.blocks_x || hit.blocks_y ? std::max( 0.0, hit.time - contact_margin / extent ) : 1.0;
+}
+
 bool actor_intercepts_segment( world_position from, world_position to, world_position other )
 {
     if( from.z != to.z || other.z != from.z ) {

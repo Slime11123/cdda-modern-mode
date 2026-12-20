@@ -173,9 +173,12 @@ std::string guest_choices( const avatar &who, const std::vector<matype_id> &styl
     out.end_array();
     out.member( "traits" );
     out.start_array();
-    const auto base = who.get_base_traits();
+    // toggle_trait_deps stores scenario mutations (e.g. Experiment's FANGS)
+    // outside the base traits. Send the selectable mutations too, leaving
+    // their automatic prerequisites for the host to regenerate.
     for( const auto &entry : who.get_mutations_variants( true, true ) ) {
-        if( std::find( base.begin(), base.end(), entry.trait ) != base.end() ) {
+        if( who.has_base_trait( entry.trait ) ||
+            ( !entry.trait->startingtrait && get_scenario()->traitquery( entry.trait ) ) ) {
             out.start_object();
             out.member( "id", entry.trait );
             out.member( "variant", entry.variant );

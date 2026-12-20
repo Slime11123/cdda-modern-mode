@@ -42,6 +42,7 @@ struct room_chat {
     };
     std::map<std::string, speaker> peers;
     std::deque<std::string> history;
+    std::deque<host_command> commands;
     std::vector<line> wrapped;
     int columns = 0;
     int visible = 5;
@@ -349,12 +350,117 @@ void observe_life( const std::string &owner, const std::string &nickname, bool d
     }
 }
 
+static std::string command_verb( const std::string &text )
+{
+    const size_t first = text.find_first_not_of( ' ' );
+    if( first == std::string::npos || text[first] != '/' ) {
+        return {};
+    }
+    const auto verb = text.substr( first, text.find( ' ', first ) - first );
+    return verb == "/tp" || verb == "/kick" ? verb : std::string();
+}
+
+std::optional<host_command> parse_command( const std::string &text, const fp3d_eos::lobby_view &room )
+{
+    const auto verb = command_verb( text );
+    if( verb.empty() ) {
+        return std::nullopt;
+    }
+    host_command result;
+    result.kick = verb == "/kick";
+    if( !room.host || room.members.empty() || !room.members.front().host ||
+        !room.members.front().self ) {
+        result.error = fp3d_ui::text( "Only the host can use this command.", "仅房主可使用此指令。" );
+        return result;
+    }
+    const auto args = text.substr( text.find_first_not_of( ' ' ) + verb.size() );
+    if( args.find_first_not_of( ' ' ) == std::string::npos ) {
+        result.error = result.kick ? fp3d_ui::text( "Usage: /kick name", "用法：/kick 玩家名" ) :
+                       fp3d_ui::text( "Usage: /tp [from] to", "用法：/tp 玩家名 或 /tp 玩家名A 玩家名B" );
+        return result;
+    }
+    // Try whole nicknames before assuming a space separates two players.
+    // Ambiguity (including duplicate nicknames) must never select a player.
+    const auto matches = []( const std::string &arg, const std::string &name ) {
+        const size_t first = arg.find_first_not_of( ' ' );
+        if( first == std::string::npos || name.empty() ) {
+            return false;
+        }
+        const auto value = arg.substr( first, arg.find_last_not_of( ' ' ) - first + 1 );
+        return value == name || value == "\"" + name + "\"";
+    };
+    using member = fp3d_eos::member;
+    std::vector<std::pair<const member *, const member *>> choices;
+    for( const auto &to : room.members ) {
+        if( matches( args, to.name ) ) {
+            choices.emplace_back( &room.members.front(), &to );
+        }
+    }
+    if( !result.kick ) {
+        for( size_t i = 1; i < args.size(); ++i ) {
+            if( args[i] != ' ' || args[i - 1] == ' ' ) {
+                continue;
+            }
+            for( const auto &from : room.members ) {
+                if( matches( args.substr( 0, i ), from.name ) ) {
+                    for( const auto &to : room.members ) {
+                        if( matches( args.substr( i + 1 ), to.name ) ) {
+                            choices.emplace_back( &from, &to );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if( choices.empty() ) {
+        result.error = fp3d_ui::text( "Player not found. Check the room nickname.", "未找到玩家，请核对联机昵称。" );
+    } else if( choices.size() != 1 ) {
+        result.error = fp3d_ui::text( "Ambiguous names. Quote names with spaces or use distinct nicknames.",
+                                      "昵称有歧义。含空格的名字请加英文双引号，重名请先改名。" );
+    } else {
+        const auto [from, to] = choices.front();
+        if( result.kick && ( to->host || to->self ) ) {
+            result.error = fp3d_ui::text( "You cannot kick the host.", "不能踢出房主。" );
+        } else if( from == to ) {
+            result.error = fp3d_ui::text( "Choose two different players.", "不能传送到自己身边。" );
+        } else if( from->connection_id.empty() || to->connection_id.empty() ) {
+            result.error = fp3d_ui::text( "Player is not connected.", "玩家尚未连接。" );
+        } else {
+            result.source = from->connection_id;
+            result.destination = to->connection_id;
+        }
+    }
+    return result;
+}
+
+void notice( const std::string &text )
+{
+    if( active() ) {
+        append( "", fp3d_ui::text( "System", "系统" ), text );
+    }
+}
+
+std::optional<host_command> take_command()
+{
+    if( state.commands.empty() || !state.host.empty() ) {
+        return std::nullopt;
+    }
+    auto command = std::move( state.commands.front() );
+    state.commands.pop_front();
+    return command;
+}
+
 void accept( const std::string &connection, const std::string &payload )
 {
     if( !active() || payload.size() > 2048 ) {
         return;
     }
     if( state.host.empty() ) {
+        // Incoming packets are chat only. Never feed them to host dispatch,
+        // even if an older client sends a command verb as ordinary chat.
+        if( !command_verb( payload ).empty() ) {
+            return;
+        }
         auto it = state.peers.find( connection );
         const auto now = clock_type::now();
         if( it != state.peers.end() && now >= it->second.ready && valid_text( payload ) ) {
@@ -422,7 +528,17 @@ bool input( const SDL_Event &event )
             if( !valid_text( state.draft ) || now < state.next_send ) {
                 return true;
             }
-            if( state.host.empty() ) {
+            if( auto command = parse_command( state.draft, view() ) ) {
+                if( !state.host.empty() || session_phase() != phase::hosting ) {
+                    notice( fp3d_ui::text( "Only the host can use this command.", "仅房主可使用此指令。" ) );
+                } else if( !command->error.empty() ) {
+                    notice( command->error );
+                } else if( state.commands.size() < 8 ) {
+                    state.commands.push_back( std::move( *command ) );
+                } else {
+                    notice( fp3d_ui::text( "Please wait for pending commands.", "请等待上一批指令执行完毕。" ) );
+                }
+            } else if( state.host.empty() ) {
                 broadcast( host_identity().name, state.draft, get_avatar().realtime_entity_id() );
             } else if( !send_message( state.host, fp3d_net::kind::chat, state.draft ) ) {
                 return true;

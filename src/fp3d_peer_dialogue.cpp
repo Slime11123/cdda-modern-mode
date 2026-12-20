@@ -11,6 +11,7 @@
 #include "dialogue.h"
 #include "dialogue_win.h"
 #include "fp3d_peer_inventory.h"
+#include "fp3d_dialogue_pages.h"
 #include "fp3d_peer_trade.h"
 #include "fp3d_peer_view.h"
 #include "fp3d_ui_language.h"
@@ -28,6 +29,8 @@
 #include "mission_player.h"
 #include "npc.h"
 #include "npc_orders.h"
+#include "faction_reports.h"
+#include "overmapbuffer.h"
 #include "npc_customer.h"
 #include "realtime_grooming.h"
 #include "npctalk.h"
@@ -40,6 +43,40 @@
 
 namespace fp3d_multiplayer
 {
+int follower_contact( const avatar &viewer, const npc &person, const map &here, std::string *description )
+{
+    const auto *owner = person.maybe_get_value( "mp_follow_player" );
+    if( !owner && person.is_guarding() ) {
+        owner = person.maybe_get_value( "mp_guard_player" );
+    }
+    if( !viewer.getID().is_valid() || !owner || owner->dbl() != viewer.getID().get_value() ||
+        person.is_hallucination() || person.is_dead_state() || !person.is_player_ally() ||
+        viewer.is_dead_state() || !viewer.get_faction() ) {
+        return 0;
+    }
+    const bool nearby = here.inbounds( person.pos_abs() ) &&
+                        rl_dist( viewer.pos_abs_omt(), person.pos_abs_omt() ) <= 3 &&
+                        rl_dist( viewer.pos_abs(), person.pos_abs() ) <= SEEX * 2 &&
+                        guest_sees_tile( viewer, person.pos_abs() ) && viewer.sees( here, person );
+    int mode;
+    if( description ) {
+        std::vector<std::pair<nc_color, std::string>> lines;
+        mode = faction_reports::follower( person, viewer, nearby, lines );
+        for( const auto &line : lines ) {
+            if( !description->empty() ) {
+                *description += "\n";
+            }
+            *description += remove_color_tags( line.second );
+        }
+    } else {
+        std::string label;
+        nc_color color;
+        mode = faction_reports::contact( person, viewer, nearby, label, color );
+    }
+    return viewer.in_sleep_state() || person.has_companion_mission() ||
+           !realtime::npc_available_for_dialogue( person ) ? 0 : mode;
+}
+
 namespace
 {
 using clock_type = std::chrono::steady_clock;
@@ -435,9 +472,27 @@ bool supported( const talk_effect_t &effect, dialogue &d )
            peer_topic_supported( d.actor( true )->get_npc()->get_specified_talk_topic( next ) );
 }
 
-bool enabled( dialogue &d, size_t i )
+bool enabled( dialogue &d, size_t i, bool remote_contact = false )
 {
     const talk_response &reply = d.responses[i];
+    if( remote_contact ) {
+        // Radio and distant speech must not enable trades, treatment or physical handovers.
+        const auto &effect = reply.success;
+        const auto &next = effect.next_topic.id;
+        npc &person = *d.actor( true )->get_npc();
+        if( reply.ignore_conditionals || reply.trial.type != TALK_TRIAL_NONE || reply.mission_selected ||
+            ( d.response_condition_exists[i] && !d.response_condition_eval[i] ) ||
+            effect.get_consequence( d ) != dialogue_consequence::none ) {
+            return false;
+        }
+        if( effect.is_single_action( &talk_function::assign_guard ) ) {
+            return next == "TALK_DONE" && person.is_following() && !person.assigned_camp &&
+                   !person.activity && npc_orders::leader( person ) == d.actor( false )->get_character();
+        }
+        return effect.effects.empty() && next != "TALK_MIND_CONTROL" && next != "TALK_SHOUT" &&
+               next.compare( 0, 10, "TALK_TRAIN" ) != 0 && next != "TALK_ALLY_DEBUG" &&
+               peer_topic_supported( person.get_specified_talk_topic( next ) );
+    }
     return !reply.ignore_conditionals &&
            ( !reply.mission_selected || belongs( *d.actor( true )->get_npc(), d.actor( false )->getID(),
                    reply.mission_selected ) ) &&
@@ -451,6 +506,7 @@ struct peer_conversation {
     shared_ptr_fast<npc> speaker;
     npc_orders::conversation claim;
     dialogue d;
+    int contact = 0;
     int health;
     int speaker_health;
     clock_type::time_point expires;
@@ -468,6 +524,7 @@ struct peer_conversation {
         return ids;
     }
     std::vector<std::string> lines;
+    response_page page_rows;
     std::string history;
     int selected = -1;
     std::optional<peer_trade> deal;
@@ -491,7 +548,10 @@ struct peer_conversation {
 
     bool valid( const avatar &you, const map &here ) const {
         return clock_type::now() < expires && d.actor( false )->get_character() == &you &&
-               available( you, *speaker, here ) && you.get_hp() >= health &&
+               ( contact ? g->get_follower_list().count( speaker->getID() ) &&
+                 g->find_npc( speaker->getID() ) == speaker.get() &&
+                 follower_contact( you, *speaker, here ) == contact :
+                 available( you, *speaker, here ) ) && you.get_hp() >= health &&
                speaker->get_hp() >= speaker_health;
     }
 
@@ -528,6 +588,11 @@ struct peer_conversation {
             return false;
         }
         context use( *this, you );
+        if( contact ) {
+            d.by_radio = contact == 2;
+            d.add_topic( d.by_radio ? speaker->chatbin.talk_radio : speaker->chatbin.talk_friend );
+            return show( you );
+        }
         other.check_missions();
         talk_effect_t::update_missions( d );
         for( const std::string &topic : other.get_topics_for( you, false ) ) {
@@ -620,8 +685,9 @@ struct peer_conversation {
         options.clear();
         patients.clear();
         lines.clear();
-        for( size_t i = 0; i < d.responses.size() && lines.size() < 128; ++i ) {
-            if( enabled( d, i ) ) {
+        page_rows = {};
+        for( size_t i = 0; i < d.responses.size(); ++i ) {
+            if( enabled( d, i, contact != 0 ) ) {
                 const auto &reply = d.responses[i];
                 if( reply.success.next_topic.id == "TALK_TRAIN_START" ) {
                     if( !tuition( lesson_subject( reply ), *speaker, you ) ) {
@@ -654,6 +720,7 @@ struct peer_conversation {
             return false;
         }
         const bool free_cut = d.responses[*barber_reply].success.barber_service() == barber_kind::reward_hair;
+        page_rows = {};
         lines = { free_cut ? fp3d_ui::text( "Cancel and keep your free haircut", "取消，保留免费理发" ) :
                   fp3d_ui::text( "Cancel without paying", "取消，不付款" ) };
         if( style_offset > 0 ) {
@@ -711,9 +778,21 @@ struct peer_conversation {
             return false;
         }
         const std::string action = request.get_string( "action" );
+        if( contact && action != "CONFIRM" ) {
+            return false;
+        }
         talk_topic next( "TALK_NONE" );
+        int selected_row = response_page::invalid;
+        if( action == "CONFIRM" && !deal && !barber_reply ) {
+            selected_row = page_rows.select( lines.size(), request.get_int( "option", -1 ) );
+            if( selected_row == response_page::moved ) {
+                ++step;
+                expires = clock_type::now() + std::chrono::seconds( 15 );
+                return true;
+            }
+        }
         if( camp_reply ) {
-            const int index = request.get_int( "option", -1 );
+            const int index = selected_row;
             if( action != "CONFIRM" || index < 1 || static_cast<size_t>( index ) > camp_types.size() ||
                 !enabled( d, *camp_reply ) || !camp_site || *camp_site != speaker->pos_abs_omt() ) {
                 return false;
@@ -760,8 +839,8 @@ struct peer_conversation {
             after_trade.reset();
             talk_effect_t::update_missions( d );
         } else if( action == "CONFIRM" ) {
-            const int n = request.get_int( "option" );
-            if( n < 0 || static_cast<size_t>( n ) >= options.size() || !enabled( d, options[n] ) ) {
+            const int n = selected_row;
+            if( n < 0 || static_cast<size_t>( n ) >= options.size() || !enabled( d, options[n], contact != 0 ) ) {
                 return false;
             }
             auto &choice = d.responses[options[n]];
@@ -775,13 +854,14 @@ struct peer_conversation {
                     return false;
                 }
                 camp_types = talk_function::camp_types_here( *speaker );
-                if( camp_types.empty() || camp_types.size() > 127 ) {
+                if( camp_types.empty() ) {
                     return false;
                 }
                 camp_reply = options[n];
                 camp_site = speaker->pos_abs_omt();
                 history += fp3d_ui::text( "Name your camp and select its type.", "输入营地名称，然后选择营地类型。" );
                 history += "\n";
+                page_rows = {};
                 lines = { fp3d_ui::text( "Cancel", "取消" ) };
                 for( const auto &type : camp_types ) {
                     lines.push_back( type.second );
@@ -968,7 +1048,7 @@ struct peer_conversation {
         out.member( "entity", speaker->realtime_entity_id() );
         out.member( "name", speaker->disp_name() );
         out.member( "history", history );
-        out.member( "lines", lines );
+        out.member( "lines", page_rows.display( lines ) );
         if( camp_reply ) {
             out.member( "camp_name", true );
         }
@@ -987,6 +1067,7 @@ std::string inventory_session::end_talk()
     // The next request retrieves authoritative inventories after a transfer.
     next_request = {};
     offered_talk.clear();
+    records.contacts.clear();
     return "talk:end:" + std::to_string( revision++ );
 }
 
@@ -1007,27 +1088,46 @@ std::string inventory_session::talk( avatar &you, map &here, const std::string &
         const auto step = obj.get_member( "step" ).get_uint64();
         const auto action = obj.get_string( "action" );
         if( !conversation ) {
-            if( action != "start" || step || action_time < order_ready ) {
+            const bool contact = action == "contact";
+            if( ( contact ? step != zone_revision : action != "start" || step ) ||
+                action_time < order_ready || panel_actor != you.getID().get_value() ) {
                 return end_talk();
             }
             const int id = obj.get_int( "person" );
-            npc *person = fp3d_journal::realtime_dialogue_target( you, here, id );
-            if( !person || !offered_talk.count( id ) || npc_orders::speaking( *person ) ||
-                !available( you, *person, here ) ) {
-                return end_talk();
+            shared_ptr_fast<npc> keep;
+            int mode = 0;
+            if( contact ) {
+                if( !records.contacts.count( id ) || !g->get_follower_list().count( character_id( id ) ) ) {
+                    return end_talk();
+                }
+                keep = overmap_buffer.find_npc( character_id( id ) );
+                if( !keep || npc_orders::speaking( *keep ) ||
+                    !( mode = follower_contact( you, *keep, here ) ) ) {
+                    return end_talk();
+                }
+                if( mode == 1 && available( you, *keep, here ) ) {
+                    mode = 0;
+                }
+            } else {
+                npc *person = fp3d_journal::realtime_dialogue_target( you, here, id );
+                if( !person || !offered_talk.count( id ) || npc_orders::speaking( *person ) ||
+                    !available( you, *person, here ) ) {
+                    return end_talk();
+                }
+                keep = g->shared_from( *person );
             }
-            auto keep = g->shared_from( *person );
             if( !keep ) {
                 return end_talk();
             }
             conversation = std::make_shared<peer_conversation>( std::move( keep ), you );
+            conversation->contact = mode;
             if( !conversation->start( you ) ) {
                 return end_talk();
             }
             order_ready = action_time + std::chrono::seconds( 1 );
         } else if( !conversation->valid( you, here ) || action == "QUIT" ) {
             return end_talk();
-        } else if( step == conversation->step ) {
+        } else if( step == conversation->step && action != "contact" ) {
             if( action == "keep" ) {
                 conversation->expires = clock_type::now() + std::chrono::seconds( 15 );
                 return {};

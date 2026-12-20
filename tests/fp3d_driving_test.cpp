@@ -2,11 +2,13 @@
 #if defined(TILES) && defined(ENABLE_FP3D)
 #include "action.h"
 #include "fp3d_hud.h"
+#include "fp3d_menu_demo.h"
 #include "fp3d_vehicle_panel.h"
 #include "creature_tracker.h"
 #include "realtime_modal_input.h"
 #include "realtime_session.h"
 #include "realtime_vehicle.h"
+#include "realtime_monster_motion.h"
 #include <algorithm>
 #include <cstdlib>
 #include <fstream>
@@ -24,6 +26,73 @@
 #include "rng.h"
 #include "vehicle.h"
 #include "vpart_range.h"
+
+TEST_CASE( "native_shove_rotates_only_an_off_center_skid", "[monster_motion][realtime_vehicle]" )
+{
+    using namespace std::chrono_literals;
+    clear_avatar();
+    clear_map();
+    clear_vehicles();
+    auto &tracker = get_creature_tracker();
+    const bool previous = tracker.continuous_projection();
+    tracker.set_continuous_projection( true );
+    const on_out_of_scope reset( [&] {
+        clear_vehicles();
+        tracker.set_continuous_projection( previous );
+    } );
+    map &here = get_map();
+    vehicle *car = here.add_vehicle( vproto_id( "car" ), tripoint_bub_ms( 45, 65, 0 ),
+                                     0_degrees, 100, 0 );
+    REQUIRE( car );
+    car->skidding = true;
+    car->velocity = 1200;
+    car->move = car->face;
+    car->realtime_pose = realtime::ground_vehicle_pose( *car );
+    const double lever = GENERATE( -4.0, 0.0, 4.0 );
+    realtime::set_shove_turn( *car, lever );
+    for( int i = 0; i < 8; ++i ) {
+        realtime::step_coasting_vehicles( here, nullptr, 50ms );
+    }
+    REQUIRE( car->realtime_pose );
+    const double angle = car->realtime_pose->heading;
+    CHECK( std::abs( angle ) <= 12.001 );
+    CHECK( ( lever == 0 ? angle == 0 : angle * lever > 0 ) );
+}
+
+TEST_CASE( "only the title camera car maintains its speed without player input", "[fp3d_menu_startup][realtime_vehicle]" )
+{
+    using namespace std::chrono_literals;
+    clear_avatar();
+    clear_map();
+    clear_vehicles();
+    auto &tracker = get_creature_tracker();
+    const bool previous = tracker.continuous_projection();
+    tracker.set_continuous_projection( true );
+    const on_out_of_scope reset( [&] {
+        clear_vehicles();
+        tracker.set_continuous_projection( previous );
+    } );
+    map &here = get_map();
+    vehicle *car = here.add_vehicle( vproto_id( "car" ), tripoint_bub_ms( 45, 65, 0 ),
+                                     0_degrees, 100, 0 );
+    REQUIRE( car );
+    car->engine_on = true;
+    car->velocity = car->cruise_velocity = 1200;
+    car->realtime_pose = realtime::ground_vehicle_pose( *car );
+    const double start = car->realtime_pose->x;
+    {
+        const restore_on_out_of_scope<safe_reference<vehicle>> restore( fp3d_menu::cruise_vehicle );
+        fp3d_menu::cruise_vehicle = car->get_safe_reference();
+        for( int step = 0; step < 40; ++step ) {
+            realtime::step_coasting_vehicles( here, nullptr, 50ms );
+        }
+        REQUIRE( car->realtime_pose );
+        CHECK( car->realtime_pose->x > start + 9 );
+        CHECK( car->realtime_pose->speed == 1200 );
+    }
+    realtime::step_coasting_vehicles( here, nullptr, 50ms );
+    CHECK( car->velocity < 1200 );
+}
 
 TEST_CASE( "fp3d_driver_station_and_control_are_independent", "[fp3d][driver_hud]" )
 {

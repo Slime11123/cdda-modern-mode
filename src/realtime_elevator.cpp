@@ -54,7 +54,7 @@ bool elevator_session::intact( const stop &floor ) const
 bool elevator_session::available() const
 {
     const auto from = stops.find( origin.z() );
-    return from != stops.end() && &area == &get_map() && &passenger == &get_avatar() &&
+    return from != stops.end() && &area == &get_map() &&
            get_creature_tracker().continuous_projection() && passenger.pos_abs() == origin &&
            !passenger.activity && !passenger.is_dead_state() && !passenger.in_sleep_state() &&
            !passenger.is_mounted() && !passenger.in_vehicle &&
@@ -202,6 +202,14 @@ bool elevator_session::travel( int z )
         }
     }
 
+    // A guest must be registered in this projection. Never move the contents
+    // of the platform alone when its passenger moved to another region.
+    if( std::none_of( moves.begin(), moves.end(), [&]( const auto &move ) {
+    return move.who == &passenger;
+    } ) ) {
+        return false;
+    }
+
     // Separate stacks can be rolled back without touching pre-existing charges.
     struct transfer {
         tripoint_bub_ms source;
@@ -255,10 +263,13 @@ bool elevator_session::travel( int z )
         move.who->setpos( move.target, false );
         move.who->set_realtime_tile_position( move.offset[0], move.offset[1] );
     }
-    g->vertical_shift( z );
-    g->update_map( passenger, true );
+    // Only the primary avatar owns the camera and the global map origin.
+    if( &passenger == &get_avatar() ) {
+        g->vertical_shift( z );
+        g->update_map( passenger, true );
+        cata_event_dispatch::avatar_moves( origin, passenger, area );
+    }
     area.invalidate_visibility_cache();
-    cata_event_dispatch::avatar_moves( origin, passenger, area );
     return true;
 }
 } // namespace realtime

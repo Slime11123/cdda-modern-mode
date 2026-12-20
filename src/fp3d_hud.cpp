@@ -397,6 +397,35 @@ void describe_tile( std::vector<data::message_entry> &lines, const ter_t &terrai
     }
 }
 
+std::string area_name( const tripoint_abs_ms &position )
+{
+    const auto area_position = coords::project_to<coords::omt>( position );
+    std::string area = uppercase_first_letter( overmap_buffer.ter( area_position )->get_name(
+                           overmap_buffer.seen( area_position ) ) );
+    if( const timed_event *event = get_timed_events().get( timed_event_type::OVERRIDE_PLACE ) ) {
+        area = event->string_id;
+    }
+    return area;
+}
+
+void describe_environment( std::vector<data::message_entry> &lines, const map &here,
+                           const tripoint_bub_ms &position )
+{
+    lines.push_back( { string_format( _( "Concealment: %d%%" ), here.coverage( position ) ), c_light_gray } );
+    if( std::string features = here.features( position ); !features.empty() ) {
+        lines.push_back( { std::move( features ), c_light_gray } );
+    }
+    if( here.impassable( position ) ) {
+        lines.push_back( { _( "Impassable" ), c_light_red } );
+    } else {
+        lines.push_back( { string_format( _( "Move cost: %d" ), here.move_cost( position ) * 50 ),
+                           c_light_gray } );
+    }
+    const auto light = get_light_level( std::max( 1.0,
+                                        LIGHT_AMBIENT_LIT - here.ambient_light_at( position ) + 1.0 ) );
+    lines.push_back( { _( "Lighting: " ) + light.first, light.second } );
+}
+
 std::vector<data::message_entry> inspect( const avatar &you, const map &here,
         const fp3d_targeting::target &target )
 {
@@ -411,12 +440,7 @@ std::vector<data::message_entry> inspect( const avatar &you, const map &here,
         here.get_visibility( here.apparent_light_at( position, visibility ),
                              visibility ) == visibility_type::CLEAR;
 
-    const auto area_position = coords::project_to<coords::omt>( target.position );
-    std::string area = uppercase_first_letter( overmap_buffer.ter( area_position )->get_name(
-                           overmap_buffer.seen( area_position ) ) );
-    if( const timed_event *event = get_timed_events().get( timed_event_type::OVERRIDE_PLACE ) ) {
-        area = event->string_id;
-    }
+    const auto area = area_name( target.position );
     std::vector<data::message_entry> lines{ { area, c_yellow } };
     // A visible creature standing on the inspected tile is the primary subject,
     // whether the pick landed on the actor itself or on the tile under it. Its
@@ -492,19 +516,7 @@ std::vector<data::message_entry> inspect( const avatar &you, const map &here,
     }
     describe_tile( lines, here.ter( position ).obj(),
                    here.has_furn( position ) ? &here.furn( position ).obj() : nullptr );
-    lines.push_back( { string_format( _( "Concealment: %d%%" ), here.coverage( position ) ), c_light_gray } );
-    if( std::string features = here.features( position ); !features.empty() ) {
-        lines.push_back( { std::move( features ), c_light_gray } );
-    }
-    if( here.impassable( position ) ) {
-        lines.push_back( { _( "Impassable" ), c_light_red } );
-    } else {
-        lines.push_back( { string_format( _( "Move cost: %d" ), here.move_cost( position ) * 50 ),
-                           c_light_gray } );
-    }
-    const auto light = get_light_level( std::max( 1.0,
-                                        LIGHT_AMBIENT_LIT - here.ambient_light_at( position ) + 1.0 ) );
-    lines.push_back( { _( "Lighting: " ) + light.first, light.second } );
+    describe_environment( lines, here, position );
     return lines;
 }
 

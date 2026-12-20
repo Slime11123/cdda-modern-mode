@@ -1,4 +1,5 @@
 #include "fp3d_peer_vehicle.h"
+#include "fp3d_vehicle_workbench.h"
 
 #include <algorithm>
 #include <cmath>
@@ -8,6 +9,7 @@
 #include "avatar.h"
 #include "creature_tracker.h"
 #include "fp3d_peer_inventory.h"
+#include "fp3d_job_page.h"
 #include "fp3d_peer_view.h"
 #include "inventory.h"
 #include "flag.h"
@@ -773,6 +775,7 @@ std::string inventory_session::vehicle_work( avatar &viewer, map &here, const Js
     }
     const tripoint_abs_ms site( obj.get_int( "x" ), obj.get_int( "y" ), obj.get_int( "z" ) );
     garage = std::make_shared<vehicle_work_offer>();
+    job_page window( obj );
     out.member( "offer", ++garage_revision );
     out.member( "rows" );
     out.start_array();
@@ -790,7 +793,9 @@ std::string inventory_session::vehicle_work( avatar &viewer, map &here, const Js
             }
         }
     }
-    if( !viewer.activity && access_work_site( viewer, here, site ) ) {
+    const bool available = garage->arcade.empty() && !viewer.activity &&
+                           access_work_site( viewer, here, site );
+    if( available ) {
         const auto vp = here.veh_at( site );
         auto &car = vp->vehicle();
         const auto mount = vp->mount_pos();
@@ -798,7 +803,7 @@ std::string inventory_session::vehicle_work( avatar &viewer, map &here, const Js
         const auto &inv = viewer.crafting_inventory();
         if( car.is_foldable() ) {
             player_activity fold( activity_id( "ACT_VEHICLE_FOLD" ), to_moves<int>( car.folding_time() ) );
-            if( realtime::bind_fold_work( viewer, here, car, fold ) ) {
+            if( realtime::bind_fold_work( viewer, here, car, fold ) && window.take() ) {
                 garage->site = site;
                 garage->jobs.emplace_back( std::move( fold ) );
                 out.start_array();
@@ -811,14 +816,14 @@ std::string inventory_session::vehicle_work( avatar &viewer, map &here, const Js
         const auto rack = vp->avail_part_with_feature( "BIKE_RACK_VEH" );
         if( rack && &here == &get_map() ) {
             const auto offer_rack = [&]( player_activity job, const std::string &name, vehicle *load ) {
-                if( garage->jobs.size() >= 96 || name.empty() || name.size() > 512 ) {
+                if( window.full() || name.empty() || name.size() > 512 ) {
                     return;
                 }
                 job.placement = site;
                 if( load ) {
                     job.coords = { load->abs_part_pos( load->part( 0 ) ) };
                 }
-                if( !check_peer_vehicle_job( viewer, here, job, true ) ) {
+                if( !check_peer_vehicle_job( viewer, here, job, true ) || !window.take() ) {
                     return;
                 }
                 out.start_array();
@@ -851,7 +856,7 @@ std::string inventory_session::vehicle_work( avatar &viewer, map &here, const Js
         }
         const auto add = [&]( char op, int idx, const vpart_info &info, time_duration duration,
                               const point_rel_ms &where ) {
-            if( garage->jobs.size() >= 96 || duration < 0_seconds ) {
+            if( window.full() || duration < 0_seconds ) {
                 return;
             }
             if( viewer.has_trait( trait_id( "DEBUG_HS" ) ) ) {
@@ -864,7 +869,7 @@ std::string inventory_session::vehicle_work( avatar &viewer, map &here, const Js
                 job.values.push_back( 0 );
             }
             if( !realtime::bind_vehicle_work( viewer, here, car, job ) || job.placement != site ||
-                !check_peer_vehicle_job( viewer, here, job, false ) ) {
+                !check_peer_vehicle_job( viewer, here, job, false ) || !window.take() ) {
                 return;
             }
             const bool enabled = check_peer_vehicle_job( viewer, here, job, true );
@@ -933,6 +938,46 @@ std::string inventory_session::vehicle_work( avatar &viewer, map &here, const Js
         }
     }
     out.end_array();
+    if( available && obj.get_bool( "workbench", false ) ) {
+        const auto vp = here.veh_at( site );
+        const auto &car = vp->vehicle();
+        vehicle_workbench view;
+        view.read_vehicle( car );
+        if( view.parts.size() <= 4096 ) {
+            out.member( "car", car.name );
+            out.member( "mx", vp->mount_pos().x() );
+            out.member( "my", vp->mount_pos().y() );
+            out.member( "components" );
+            out.start_array();
+            for( const auto &p : view.parts ) {
+                const auto pos = here.get_abs( car.bub_part_pos( here, p.index ) );
+                const auto cell = here.inbounds( pos ) ? here.veh_at( pos ) : optional_vpart_position( std::nullopt );
+                const bool reach = cell && &cell->vehicle() == &car && cell->mount_pos().raw() == p.mount &&
+                                   square_dist( viewer.pos_abs(), pos ) <= 1 && guest_sees_tile( viewer, pos );
+                out.start_array();
+                out.write( p.index );
+                out.write( p.mount.x );
+                out.write( p.mount.y );
+                out.write( p.type );
+                out.write( p.variant );
+                out.write( p.hp );
+                out.write( p.broken );
+                out.write( p.open );
+                out.write( reach ? pos.x() - site.x() : 99 );
+                out.write( reach ? pos.y() - site.y() : 99 );
+                out.end_array();
+            }
+            out.end_array();
+            out.member( "targets" );
+            out.start_array();
+            for( const auto &job : garage->jobs ) {
+                out.write( job.id() == activity_id( "ACT_VEHICLE" ) && job.values.size() >= 7 &&
+                           ( job.index == 'r' || job.index == 'o' ) ? job.values[6] : -1 );
+            }
+            out.end_array();
+        }
+    }
+    window.write( out );
     out.end_object();
     return response.str();
 }

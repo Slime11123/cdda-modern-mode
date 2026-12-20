@@ -7,6 +7,7 @@
 #include "realtime_survey.h"
 #include "realtime_spell_study.h"
 #include "realtime_spell_cast.h"
+#include "fp3d_targeted_bionic.h"
 #include "scoped_crafter.h"
 #include "realtime_sight.h"
 #include "magic_spell_effect_helpers.h"
@@ -3668,6 +3669,9 @@ static void reveal_tree_communion( player_activity *act, Character *you )
                 continue;
             }
             memory.known->insert( p );
+            if( memory.shared ) {
+                overmap_buffer.set_seen( p, om_vision_level::full );
+            }
             changed = true;
         }
         if( changed ) {
@@ -3758,9 +3762,35 @@ static bool needs_spell_payment( const spell &sp )
                                       !sp.components().get_tools().empty() ) );
 }
 
+// Validate the entire tree before charging the player. Every secondary
+// effect must be bound to the caster. Bound depth and total work separately
+// so cycles and repeated branches cannot expand indefinitely.
+static bool peer_spell_tree( const spell &sp, int depth, int &remaining )
+{
+    if( depth > 16 || remaining-- <= 0 || !realtime::peer_failure_scripts( sp.get_failure_eoc_ids() ) ||
+        sp.has_flag( spell_flag::WONDER ) ||
+        ( sp.has_flag( spell_flag::SWAP_POS ) && ( depth || sp.id()->effect_name != "attack" ||
+          sp.has_flag( spell_flag::RANDOM_TARGET ) ) ) ) {
+        return false;
+    }
+    for( const fake_spell &extra : sp.id()->additional_spells ) {
+        if( !extra.self || !extra.id.is_valid() ||
+            ( extra.id->effect_name != "recover_energy" && extra.id->effect_name != "pain_split" ) ) {
+            return false;
+        }
+        const spell child( extra.id );
+        if( !child.is_valid_target( spell_target::self ) || child.has_flag( spell_flag::RANDOM_TARGET ) ||
+            !peer_spell_tree( child, depth + 1, remaining ) ) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static bool supported_peer_spell( const spell &sp )
 {
-    return sp.id()->additional_spells.empty() && sp.get_failure_eoc_ids().empty();
+    int remaining = 128;
+    return peer_spell_tree( sp, 0, remaining );
 }
 
 bool realtime::peer_support_spell( const spell &sp )
@@ -3769,14 +3799,10 @@ bool realtime::peer_support_spell( const spell &sp )
     return effect == "recover_energy" || effect == "morale" || effect == "remove_effect";
 }
 
-static bool supported_peer_area( const spell &sp )
-{
-    return supported_peer_spell( sp ) && !sp.has_flag( spell_flag::SWAP_POS );
-}
-
 static bool peer_ground_effect( const spell &sp )
 {
-    if( !sp.is_valid_target( spell_target::ground ) || !supported_peer_area( sp ) ) {
+    if( !sp.is_valid_target( spell_target::ground ) || sp.has_flag( spell_flag::SWAP_POS ) ||
+        !supported_peer_spell( sp ) ) {
         return false;
     }
     const auto &effect = sp.id()->effect_name;
@@ -3792,7 +3818,7 @@ static bool peer_target_effect( const spell &sp )
     return peer_ground_effect( sp ) ||
            ( ( sp.is_valid_target( spell_target::hostile ) || sp.is_valid_target( spell_target::ally ) ) &&
              ( realtime::peer_support_spell( sp ) || sp.id()->effect_name == "attack" ) &&
-             supported_peer_area( sp ) );
+             supported_peer_spell( sp ) );
 }
 
 bool realtime::peer_ground_spell( const spell &sp )
@@ -3866,6 +3892,24 @@ static bool peer_target_valid( Character &who, const spell &sp, const tripoint_b
         !who.sees( here, *other ) || !sp.is_valid_target( who, tile ) ) {
         return false;
     }
+    if( sp.has_flag( spell_flag::SWAP_POS ) ) {
+        const auto origin = who.pos_bub( here );
+        // Do not displace another player, detach a passenger or swap into a
+        // different creature sharing a projected tile. Recheck again at payment.
+        const auto &guests = realtime::online_guests();
+        if( !other->is_monster() || !who.as_avatar() ||
+            get_creature_tracker().creature_at<npc>( origin ) ||
+            std::any_of( guests.begin(), guests.end(), [&]( const auto &entry ) {
+                return entry.second && entry.second != &who && entry.second->pos_abs() == who.pos_abs();
+            } ) ||
+            who.as_avatar()->get_grab_type() != object_type::NONE ||
+            here.veh_at( tile ) || here.veh_at( origin ) || !here.passable( tile ) ||
+            !here.passable( origin ) || get_creature_tracker().creature_at( origin ) != &who ||
+            get_creature_tracker().creature_at<Character>( tile ) ||
+            other->has_effect( efftype_id( "ridden" ) ) || other->has_effect( efftype_id( "harnessed" ) ) ) {
+            return false;
+        }
+    }
     if( other->is_avatar() && ( !sp.is_valid_target( spell_target::ally ) ||
                                 !realtime::peer_support_spell( sp ) ) ) {
         return false;
@@ -3929,6 +3973,26 @@ bool realtime::valid_spell_cast( Character &who, const player_activity &job )
     if( id.is_null() || !id.is_valid() ) {
         return false;
     }
+    if( job.str_values.size() == 3 && job.values[0] >= 0 ) {
+        // A guest cannot turn a detached spell into a learned one. The server
+        // binds it to the actual implant, including across the work timer.
+        if( !job.targets.empty() || job.values[1] != 0 || job.values[2] != 1 ||
+            job.coords.size() != 1 || guest_at( who.pos_abs() ) != &who ) {
+            return false;
+        }
+        for( int i = 0; i < who.num_bionics(); ++i ) {
+            const bionic &bio = who.bionic_at_index( i );
+            if( job.str_values[1] != std::to_string( bio.get_uid() ) ) {
+                continue;
+            }
+            if( !implant_spell_targetable( *who.as_avatar(), get_map(), bio, job.coords.front() ) ) {
+                return false;
+            }
+            const spell sp = bio.info().spell_on_activate->get_spell( who );
+            return sp.id() == id && sp.get_level() == job.values[0] && aimed_target_valid( who, job, sp );
+        }
+        return false;
+    }
     if( job.str_values.size() == 3 ) {
         return job.targets.empty() && job.str_values[1].empty() && job.values[0] == -1 &&
                job.values[1] == 0 && job.values[2] == 1 && who.magic->knows_spell( id ) &&
@@ -3962,6 +4026,9 @@ bool realtime::start_spell_cast( Character &who, player_activity job )
                        std::string() : job.targets.front()->typeId().str() };
     if( job.coords.size() == 1 && job.coords.front() != job.placement &&
         ( guest_at( job.placement ) == &who || guest_at( job.coords.front() ) ) ) {
+        if( const bionic *source = casting_implant( who, job.coords.front() ) ) {
+            job.str_values[1] = std::to_string( source->get_uid() );
+        }
         const auto *target = get_creature_tracker().creature_at( job.coords.front() );
         if( target ) {
             job.str_values.push_back( std::to_string( target->realtime_entity_id() ) );
@@ -3990,9 +4057,12 @@ bool realtime::peer_self_spell( const spell &sp )
 
 bool realtime::valid_peer_cast( Character &who, const player_activity &job )
 {
-    if( !valid_spell_cast( who, job ) || !job.targets.empty() || job.values.front() != -1 ||
+    if( !valid_spell_cast( who, job ) || !job.targets.empty() ||
         who.in_vehicle || who.is_mounted() || who.is_underwater() || who.is_hauling() ) {
         return false;
+    }
+    if( job.values.front() >= 0 ) {
+        return job.str_values.size() == 3; // Validated implant cast above.
     }
     const spell &sp = who.magic->get_spell( spell_id( job.name ) );
     if( !sp.can_cast( who ) || !who.magic->has_enough_energy( who, sp ) ) {
@@ -4217,7 +4287,7 @@ static bool finish_live_cast( Character &who, const peer_payment *paid )
     // Even while the host has a live menu open, a remote cast must wait
     // for the owning peer to reply. A reply is never saved on the activity.
     if( !paid && guest_at( who.pos_abs() ) == &who &&
-        ( who.activity.values.front() != -1 ||
+        ( who.activity.values.front() != -1 ? !valid_peer_cast( who, who.activity ) :
           needs_spell_payment( who.magic->get_spell( spell_id( who.activity.name ) ) ) ) ) {
         return false;
     }
@@ -4416,7 +4486,8 @@ std::shared_ptr<const realtime::spell_offer> realtime::offer_spell_payment( Char
 {
     const scoped_crafter crafter( who );
     const auto &job = who.activity;
-    if( !spell_cast_ready( job ) || !job.realtime_work_id || guest_at( who.pos_abs() ) != &who ||
+    if( !spell_cast_ready( job ) || !job.realtime_work_id || job.values.empty() || job.values.front() != -1 ||
+        guest_at( who.pos_abs() ) != &who ||
         !valid_peer_cast( who, job ) ) {
         return {};
     }

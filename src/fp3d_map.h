@@ -65,6 +65,8 @@ constexpr int marker_palette_size = 8;
 const char *marker_color_name( int index );
 marker_tint marker_color( std::string_view note );
 int marker_color_index( std::string_view note );
+bool valid_marker_symbol( const std::string &symbol );
+std::string marker_symbol( std::string_view note );
 std::string marker_label( std::string_view note );
 std::string format_marker( const std::string &label, int color_index );
 std::vector<compass_marker> compass_markers( const tripoint_abs_omt &player );

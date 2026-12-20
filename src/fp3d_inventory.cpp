@@ -29,6 +29,7 @@
 #include "vehicle_selector.h"
 #include "vpart_position.h"
 #include "item.h"
+#include "item_info_viewer.h"
 #include "item_pocket.h"
 #include "json.h"
 #include "line.h"
@@ -567,6 +568,11 @@ std::vector<use_option> use_options( const item_location &location, const avatar
         result.push_back( { {}, object.is_book() ? fp3d_ui::text( "Read", "阅读" ) : object.is_medication() ? fp3d_ui::text( "Use Medication", "使用药品" ) : fp3d_ui::text( "Eat / Drink", "食用 / 饮用" ), {}, true, false } );
     } else {
         for( const auto &method : object.type->use_methods ) {
+            // Modern realtime has a dedicated two-item, authority-checked
+            // picker. The classic action opens nested native dialogs.
+            if( realtime && method.first == "GUNMOD_ATTACH" ) {
+                continue;
+            }
             const auto status = method.second.can_call( you, object, location.pos_bub( here ) );
             const bool powered = object.ammo_sufficient( &you, method.first );
             result.push_back( { method.first, method.second.get_name(), status.success() ?
@@ -737,6 +743,7 @@ bool storage_furniture( const map &here, const tripoint_bub_ms &p )
 model capture( avatar &you, map &here, std::optional<tripoint_abs_ms> nearby_target, bool pickup_view,
                bool cargo_only )
 {
+    const scoped_item_viewer names( you );
     model result;
     const bool live = get_creature_tracker().continuous_projection();
     std::function<void( item_location, size_t, bool )> append;

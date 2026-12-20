@@ -158,7 +158,7 @@ std::optional<motion_batch> decode_motion( fast_kind type, std::string_view data
             }
         }
         if( !m.id || std::abs( m.x ) >= 1e9 || std::abs( m.y ) >= 1e9 ||
-            std::abs( m.z ) > 32 || std::abs( m.heading ) > 180 || m.posture > 2047 ||
+            std::abs( m.z ) > 32 || std::abs( m.heading ) > 180 ||
             std::abs( m.pivot_x ) > 512 || std::abs( m.pivot_y ) > 512 ) {
             return {};
         }

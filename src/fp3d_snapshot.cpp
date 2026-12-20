@@ -1,3 +1,5 @@
+#include "fp3d_fling.h"
+#include "realtime_fling.h"
 #include "fp3d_snapshot.h"
 #include "fp3d_peer_scene.h"
 #include "fp3d_peer_vehicles.h"
@@ -875,6 +877,9 @@ sprite describe_creature( const Creature &critter, const avatar &you, const map 
     image.is_avatar = &critter == &you;
     if( realtime ) {
         image.creature_entity_id = critter.realtime_entity_id();
+        if( const float lift = realtime::fling_queue::height( image.creature_entity_id ) ) {
+            image.elevation += fp3d_fling::clearance( lift, here.inbounds( position ) && !here.is_outside( position ) );
+        }
         const auto &offset = critter.realtime_tile_position();
         image.realtime_offset = std::array<float, 2>{ static_cast<float>( offset[0] - 0.5 ),
                                 static_cast<float>( offset[1] - 0.5 ) };
@@ -927,7 +932,11 @@ sprite describe_creature( const Creature &critter, const avatar &you, const map 
     } else if( const Character *character = critter.as_character() ) {
         image.kind = sprite_kind::character;
         image.walk_actor = character->getID().get_value();
-        image.walk_eligible = !character->in_vehicle && !character->is_mounted() &&
+        static const efftype_id downed( "downed" );
+        image.walk_eligible = !realtime::fling_queue::height( image.creature_entity_id ) &&
+                              !realtime::fling_queue::moves_on_ground( image.creature_entity_id ) &&
+                              ( !realtime || !character->has_effect( downed ) ) &&
+                              !character->in_vehicle && !character->is_mounted() &&
                               !character->in_sleep_state() && !character->is_dead_state();
         image.male = character->male;
         const auto overrides = character->get_functioning_mutations( true, false,
@@ -2216,7 +2225,8 @@ static scene_snapshot capture_impl( avatar &you, const map &here, int above, int
         result.player_offset = { static_cast<float>( fraction[0] - 0.5 ),
                                  static_cast<float>( fraction[1] - 0.5 ) };
     }
-    result.player_crouching = you.is_crouching();
+    static const efftype_id downed( "downed" );
+    result.player_crouching = you.is_crouching() || ( realtime && you.has_effect( downed ) );
     result.player_underwater = you.is_underwater();
     const auto avatar_cell = you.pos_bub( here );
     if( here.inbounds( avatar_cell ) ) {
