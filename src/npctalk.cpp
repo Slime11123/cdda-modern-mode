@@ -1239,10 +1239,8 @@ static void apply_follower_order( avatar &you, npc &person, npc_orders::kind ord
     if( order == npc_orders::kind::guard ) {
         talk_function::assign_guard( person );
     } else {
+        scoped_mission_player leader( realtime::remote_passenger( you.getID() ) == &you ? you : get_avatar() );
         talk_function::stop_guard( person );
-        if( person.is_following() && realtime::remote_passenger( you.getID() ) == &you ) {
-            person.set_value( "mp_follow_player", static_cast<double>( you.getID().get_value() ) );
-        }
     }
 }
 
@@ -4561,14 +4559,6 @@ talk_effect_fun_t::func f_add_debt( const JsonObject &jo, std::string_view membe
             }
         }
         d.actor( true )->add_debt( debt );
-    };
-}
-
-talk_effect_fun_t::func f_npc_rules_menu()
-{
-    return []( dialogue const & d ) {
-        follower_rules_ui new_ui;
-        new_ui.draw_follower_rules_ui( d.actor( true )->get_npc() );
     };
 }
 
@@ -8854,7 +8844,7 @@ void talk_effect_t::parse_string_effect( const std::string &effect_id, const Jso
         return;
     }
     if( effect_id == "npc_rules_menu" ) {
-        set_effect( talk_effect_fun_t( talk_effect_fun::f_npc_rules_menu() ) );
+        set_effect( &follower_rules_ui::open );
         return;
     }
     jo.throw_error_at( effect_id, "unknown effect string" );

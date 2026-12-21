@@ -3,21 +3,44 @@
 #include <SDL3/SDL.h>
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <filesystem>
+#include <iostream>
 #include <string>
 #include <thread>
 
 #include "avatar.h"
 #include "cata_catch.h"
 #include "cata_scope_helpers.h"
+#include "cata_tiles.h"
+#include "cata_imgui.h"
+#include "color.h"
+#include "imgui/imgui_internal.h"
+#include "imgui/imgui_impl_sdlrenderer3.h"
+#include "sdl_geometry.h"
+#include "sdltiles.h"
 #include "creature_tracker.h"
 #include "current_map.h"
 #include "fp3d_admission.h"
+#include "fp3d_peer_inventory.h"
+#include "flag.h"
+#include "imgui/imgui.h"
+#include "item.h"
+#include "json_loader.h"
+#include "mapdata.h"
+#include "mod_manager.h"
+#include "overmap.h"
+#include "overmapbuffer.h"
+#include "profession.h"
+#include "scenario.h"
+#include "worldfactory.h"
 #include "fp3d_fast.h"
 #include "fp3d_fling.h"
 #include "fp3d_peer_view.h"
 #include "fp3d_peer_scene.h"
+#include "fp3d_hud_layout.h"
+#include "catacharset.h"
 #include "fp3d_snapshot.h"
 #include "units.h"
 #include "fp3d_room_chat.h"
@@ -32,6 +55,8 @@
 #include "realtime_player_simulation.h"
 #include "realtime_regions.h"
 #include "realtime_session.h"
+#include "realtime_vehicle.h"
+#include "vehicle.h"
 #include "scent_map.h"
 #include "timed_event.h"
 #include "weather.h"
@@ -355,6 +380,427 @@ TEST_CASE( "room_teleport_moves_only_the_source_and_preserves_life", "[mp_comman
     }
     sim.detach_guest( b );
     sim.detach_guest( a );
+}
+
+// Opt-in. Run two isolated user directories on the same loopback port.
+// Only the host creates a fixture. All guest observations cross the real wire.
+TEST_CASE( "guest_room_admission_and_personal_menus", "[.mp_admission_loopback]" )
+{
+    using namespace fp3d_multiplayer;
+    using namespace std::chrono_literals;
+    using test_clock = std::chrono::steady_clock;
+    REQUIRE( std::getenv( "CDDA_ROOM_TEST_ROLE" ) );
+    REQUIRE( std::getenv( "CDDA_ROOM_TEST_PORT" ) );
+    const std::string role = std::getenv( "CDDA_ROOM_TEST_ROLE" );
+    const std::string port = std::getenv( "CDDA_ROOM_TEST_PORT" );
+    const std::string warning = "北面危险！100%\nKeep out.";
+    REQUIRE( SDL_InitSubSystem( SDL_INIT_VIDEO ) );
+    const on_out_of_scope quit_video( [] { SDL_QuitSubSystem( SDL_INIT_VIDEO ); } );
+    SDL_Window_Ptr window( SDL_CreateWindow( "Guest room QA", 1280, 720, SDL_WINDOW_HIDDEN ) );
+    REQUIRE( window );
+    SDL_Renderer_Ptr renderer( SDL_CreateRenderer( window.get(), "software" ) );
+    REQUIRE( renderer );
+    GeometryRenderer_Ptr geometry = std::make_unique<DefaultGeometryRenderer>();
+    tileset_cache cache;
+    restore_on_out_of_scope restore_tiles( tilecontext );
+    tilecontext = std::make_shared<cata_tiles>( renderer, geometry, cache );
+    tilecontext->load_tileset( "retrodays", false, true, false, false );
+    const std::vector<mod_id> mods{ mod_id( "dda" ), mod_id( "test_data" ) };
+    const tripoint_rel_omt away( 31, 0, 0 );
+    select_method( method::ip );
+    fp3d_lan::configure( { false, 0, {} } );
+    fp3d_lan::set_identity_directory( PATH_INFO::user_dir_path().get_unrelative_path() );
+    const on_out_of_scope cleanup( [] { fp3d_multiplayer::stop(); } );
+    const auto wait_for = [&]( const auto &ready, auto timeout ) {
+        const auto until = test_clock::now() + timeout;
+        while( test_clock::now() < until ) {
+            fp3d_multiplayer::tick();
+            if( ready() ) {
+                return true;
+            }
+            std::this_thread::sleep_for( 10ms );
+        }
+        return false;
+    };
+    if( role == "host" ) {
+        REQUIRE( world_generator->active_world );
+        WORLD &world = *world_generator->active_world;
+        restore_on_out_of_scope restore_options( world.WORLD_OPTIONS );
+        restore_on_out_of_scope restore_mods( world.active_mod_order );
+        world.active_mod_order = mods;
+        world.load_options( json_loader::from_string( R"([
+            {"name":"WORLD_SIMULATION_MODE","value":"modern_realtime"},
+            {"name":"REALTIME_DAY_MINUTES","value":"50"}
+        ])" ).get_array() );
+        REQUIRE_FALSE( room_rules( world ).empty() );
+        fp3d_lan::create( "Host", static_cast<std::uint16_t>( std::stoi( port ) ), false, true );
+        REQUIRE( view().host );
+        REQUIRE( begin_loading( world.folder_path().get_unrelative_path() ) );
+        finish_loading( true );
+        clear_map();
+        clear_avatar();
+        clear_npcs();
+        set_time_to_day();
+        auto &area = get_map();
+        auto &host = get_avatar();
+        host.setpos( area, tripoint_bub_ms( 65, 65, 0 ) );
+        const tripoint_bub_ms sign( 67, 65, 0 );
+        area.furn_set( sign, furn_str_id( "f_sign_warning" ).id() );
+        area.set_signage( sign, warning );
+        const tripoint_bub_ms animal( 69, 63, 0 );
+        auto &cat = spawn_test_monster( "mon_cat", animal );
+        cat.nickname = "小灯 QA";
+        cat.friendly = -1;
+        cat.add_effect( efftype_id( "tied" ), 1_days );
+        cat.set_hp( std::max( 1, cat.get_hp_max() / 2 ) );
+        area.add_item( animal, item( itype_id( "rock" ) ) );
+        area.add_item( animal, item( itype_id( "hammer" ) ) );
+        area.add_item( tripoint_bub_ms( 69, 64, 0 ), item( itype_id( "saw" ) ) );
+        auto *car = area.add_vehicle( vproto_id( "none" ), host.pos_bub( area ), 0_degrees, 0, 0, false );
+        REQUIRE( car );
+        const on_out_of_scope remove_car( [&] {
+            if( host.in_vehicle ) {
+                area.unboard_passenger( host, host.pos_bub( area ) );
+            }
+            area.destroy_vehicle( car );
+        } );
+        int passenger = -1;
+        for( const point_rel_ms mount : { point_rel_ms::zero, point_rel_ms( 1, 0 ) } ) {
+            REQUIRE( car->install_part( area, mount, vpart_id( "frame" ) ) >= 0 );
+            passenger = car->install_part( area, mount, vpart_id( "seat" ) );
+            REQUIRE( passenger >= 0 );
+            REQUIRE( car->install_part( area, mount, vpart_id( "controls" ) ) >= 0 );
+        }
+        const point_rel_ms bench( 1, 1 );
+        REQUIRE( car->install_part( area, bench, vpart_id( "frame" ) ) >= 0 );
+        REQUIRE( car->install_part( area, bench, vpart_id( "veh_table" ) ) >= 0 );
+        car->is_locked = false;
+        car->engine_on = true;
+        area.rebuild_vehicle_level_caches();
+        area.build_map_cache( 0, true );
+        realtime::native_player_simulation sim( *g, area, host, get_creature_tracker(), get_weather(),
+                get_timed_events(), get_scent(), realtime::player_id{ 1 }, 50 );
+        realtime::local_transport transport;
+        realtime::game_session session( sim, transport );
+        admission_server server( sim, session );
+        sim.step( 50ms, {} );
+        server.initialize( sim.snapshot( realtime::player_id{ 1 }, {} ) );
+        REQUIRE( server.initialized() );
+        area.board_vehicle( host.pos_bub( area ), &host );
+        REQUIRE( host.in_vehicle );
+        host.controlling_vehicle = true;
+        REQUIRE( car->get_driver( area ) == &host );
+        REQUIRE( car->realtime_entity_id );
+        REQUIRE( realtime::ensure_part_identity( *car, passenger ) );
+        std::cout << "loopback host ready" << std::endl;
+        REQUIRE( wait_for( [] { return view().members.size() == 2; }, 75s ) );
+        REQUIRE_FALSE( view().members.back().host );
+        avatar guest;
+        clear_character( guest );
+        guest.setID( character_id( 75382 ) );
+        guest.name = "Reader";
+        guest.setpos( area, tripoint_bub_ms( 66, 65, 0 ) );
+        guest.set_skill_level( skill_id( "survival" ), 5 );
+        guest.set_knowledge_level( skill_id( "survival" ), 5 );
+        item apple( itype_id( "apple" ) );
+        apple.set_flag( flag_id( "HIDDEN_POISON" ) );
+        guest.set_wielded_item( apple );
+        const auto explored = guest.pos_abs_omt() + away;
+        overmap_buffer.ter( explored );
+        overmap_buffer.set_seen( explored, om_vision_level::full );
+        character_record record;
+        record.world = world_id();
+        record.owner = view().members.back().player_id;
+        record.native_id = guest.getID().get_value();
+        record.name = guest.name;
+        record.profession = guest.prof->ident().str();
+        record.x = guest.pos_abs().x() + 0.5;
+        record.y = guest.pos_abs().y() + 0.5;
+        record.z = guest.posz();
+        guest.in_vehicle = true;
+        record.seat = realtime::saved_seat{ car->realtime_entity_id,
+                       car->part( passenger ).realtime_part_id, 0, 0 };
+        REQUIRE( store_character( world.folder_path(), record, &guest, scenario::generic()->ident().str() ) );
+        auto step = test_clock::now();
+        bool complete = false;
+        bool released = false;
+        bool guest_drove = false;
+        REQUIRE( wait_for( [&] {
+            server.collect_motion();
+            if( test_clock::now() >= step ) {
+                sim.step( 50ms, {} );
+                step = test_clock::now() + 50ms;
+            }
+            server.service();
+            if( const auto *driver = car->get_driver( area ); driver && driver != &host ) {
+                guest_drove = released && driver->getID() == guest.getID();
+            }
+            for( const auto &line : chat::lines( 120 ) ) {
+                if( !released && line.text.find( "release-station" ) != std::string::npos ) {
+                    if( car->get_driver( area ) == &host ) {
+                        host.controlling_vehicle = false;
+                        released = true;
+                    }
+                }
+                if( line.text.find( "verified-room-menu" ) != std::string::npos ) {
+                    complete = true;
+                }
+            }
+            return complete || view().members.size() != 2;
+        }, 65s ) );
+        REQUIRE( complete );
+        CHECK( released );
+        CHECK( guest_drove );
+        CHECK_FALSE( car->get_driver( area ) );
+        CHECK( car->boarded_parts().size() == 2 );
+        CHECK_FALSE( host.get_wielded_item() );
+        CHECK_FALSE( host.maybe_get_value( "fp3d_auto_stairs" ) );
+        return;
+    }
+
+    REQUIRE( role == "guest" );
+    ImGuiContext *previous = ImGui::GetCurrentContext();
+    ImGuiContext *context = ImGui::CreateContext();
+    ImGui::SetCurrentContext( context );
+    const on_out_of_scope restore_context( [&] {
+        ImGui::DestroyContext( context );
+        ImGui::SetCurrentContext( previous );
+    } );
+    ImGui::GetIO().IniFilename = nullptr;
+    ImGui::GetIO().DisplaySize = { 1280.f, 720.f };
+    restore_on_out_of_scope palette( windowsPalette );
+    restore_on_out_of_scope colors( get_all_colors() );
+    color_loader<SDL_Color>().load( windowsPalette );
+    init_colors();
+    REQUIRE( ImGui_ImplSDLRenderer3_Init( renderer.get() ) );
+    const on_out_of_scope shutdown( [] { ImGui_ImplSDLRenderer3_Shutdown(); } );
+    REQUIRE( ImGui::GetIO().Fonts->AddFontFromFileTTF( "data/font/unifont.ttf", 18, nullptr,
+             ImGui::GetIO().Fonts->GetGlyphRangesChineseFull() ) );
+    admission_client client;
+    auto &screen = client.world_view;
+    const auto draw = [&]() {
+        ImGui_ImplSDLRenderer3_NewFrame();
+        ImGui::NewFrame();
+        ImGui::LogToBuffer();
+        screen.menu->draw();
+        const std::string captured = GImGui->LogBuffer.c_str();
+        ImGui::LogFinish();
+        ImGui::Render();
+        SDL_RenderClear( renderer.get() );
+        ImGui_ImplSDLRenderer3_RenderDrawData( ImGui::GetDrawData(), renderer.get() );
+        SDL_RenderPresent( renderer.get() );
+        return captured;
+    };
+    fp3d_multiplayer::join( "127.0.0.1:" + port, "Guest" );
+    const auto receive = [&]( const auto &ready ) {
+        const bool arrived = wait_for( [&] {
+            client.service();
+            return ready() || client.failed || !client.error.empty();
+        }, 15s );
+        CAPTURE( client.error, client.failed, client.waiting, static_cast<int>( view().error ),
+                 screen.players.size(), screen.terrain.cells.size(), screen.inventory != nullptr );
+        REQUIRE( arrived );
+        REQUIRE( ready() );
+    };
+    receive( [&] { return client.ready(); } );
+    REQUIRE( client.request() );
+    receive( [&] { return client.choosing; } );
+    REQUIRE( client.characters.size() == 1 );
+    REQUIRE( client.characters.front().name == "Reader" );
+    {
+        WORLD temporary( "guest-test" );
+        REQUIRE( client.configure( temporary ) );
+        REQUIRE( temporary.active_mod_order == mods );
+    }
+    restore_on_out_of_scope restore_world( world_generator->active_world );
+    world_generator->active_world = nullptr;
+    std::this_thread::sleep_for( 300ms );
+    REQUIRE( client.enter( client.characters.front().id ) );
+    receive( [&] { return !client.admitted.id.empty(); } );
+    receive( [&] { return !screen.players.empty() && !screen.terrain.cells.empty(); } );
+    const auto writing = std::find_if( screen.terrain.cells.begin(), screen.terrain.cells.end(),
+    [&]( const auto &cell ) { return cell.second.writing.find( warning ) != std::string::npos; } );
+    REQUIRE( writing != screen.terrain.cells.end() );
+    screen.inspect_tile( tripoint_abs_ms( writing->first.first, writing->first.second, 0 ), true );
+    REQUIRE( screen.inspection );
+    REQUIRE_FALSE( screen.inspection->lines.empty() );
+    CHECK( screen.inspection->lines.front().text.find( warning ) != std::string::npos );
+    const auto key = view().members.front().connection_id;
+    const auto pet = [&] {
+        return std::find_if( screen.creatures.begin(), screen.creatures.end(),
+        []( const auto &row ) { return row.second.display_name == "小灯 QA"; } );
+    };
+    receive( [&] { return pet() != screen.creatures.end(); } );
+    const auto cat = *pet();
+    REQUIRE( cat.second.health > 0 );
+    CHECK( cat.second.health < cat.second.max_health );
+    const tripoint_abs_ms paws( static_cast<int>( std::floor( cat.second.x ) ),
+                                static_cast<int>( std::floor( cat.second.y ) ), 0 );
+    screen.inspect_tile( paws, false, cat.first );
+    REQUIRE( screen.inspection );
+    REQUIRE( screen.inspection->lines.size() >= 5 );
+    CHECK( screen.inspection->lines.front().text.find( "小灯 QA" ) != std::string::npos );
+    CHECK( screen.inspection->icon == "mon_cat" );
+    CHECK( std::any_of( screen.inspection->lines.begin(), screen.inspection->lines.end(),
+    []( const auto &row ) { return row.text.find( "hammer" ) != std::string::npos &&
+                                  row.text.find( "+1" ) != std::string::npos; } ) );
+    const auto saw = paws + tripoint_rel_ms( 0, 1, 0 );
+    screen.inspect_tile( saw, false );
+    REQUIRE( screen.inspection );
+    REQUIRE( screen.inspection->icon == "saw" );
+    const auto look = screen.look_request();
+    REQUIRE_FALSE( look.empty() );
+    REQUIRE( send_message( key, fp3d_net::kind::inventory, look ) );
+    // Exercise the same hover refresh and request throttle used by the live client.
+    const auto got_look = wait_for( [&] {
+        client.service();
+        screen.inspect_tile( saw, false );
+        if( screen.inspection && screen.look_version == screen.inspection->revision &&
+            !screen.look_lines.empty() && screen.accepted_look == screen.look_serial ) {
+            return true;
+        }
+        if( const auto refresh = screen.look_request(); !refresh.empty() ) {
+            REQUIRE( send_message( key, fp3d_net::kind::inventory, refresh ) );
+        }
+        return false;
+    }, 5s );
+    CAPTURE( client.error, client.failed, screen.look_serial, screen.accepted_look );
+    REQUIRE( got_look );
+    REQUIRE( screen.inspection );
+    REQUIRE( screen.look_lines.size() >= 4 );
+    CHECK_FALSE( screen.look_lines.front().text.empty() );
+    const auto rows = fp3d_hud_layout::inspection_rows( screen.inspection->lines, 12, 3 );
+    REQUIRE( rows.size() == 3 );
+    CHECK( rows.front().text.find( "saw" ) != std::string::npos );
+    CHECK( rows[1].text.find( "Move cost" ) != std::string::npos );
+    CHECK( rows.back().text.find( "Lighting" ) != std::string::npos );
+    for( const auto &row : rows ) {
+        CHECK( utf8_width( row.text ) <= 12 );
+    }
+    client.open_guest_page( ACTION_AUTOPICKUP );
+    receive( [&] { return screen.inventory && screen.menu; } );
+    auto &panel = screen.inventory;
+    REQUIRE( panel->room_mods == mods );
+    REQUIRE( panel->page == 7 );
+    REQUIRE( panel->focus_setting == ACTION_AUTOPICKUP );
+    draw();
+    REQUIRE( draw().find( "Enable for this character" ) != std::string::npos );
+    // The open window owns the display rows. The request uses the retained item metadata.
+    REQUIRE( panel->details.size() == 1 );
+    REQUIRE( panel->details.front().sprite == "apple" );
+    auto revision = panel->revision;
+    panel->set_note_rule( "@stairs", 1 );
+    receive( [&] { return panel && panel->revision > revision; } );
+    REQUIRE( panel->stair_notes );
+    revision = panel->revision;
+    panel->page = 0;
+    panel->request( 0, "inspect" );
+    receive( [&] { return panel && panel->revision > revision; } );
+    REQUIRE( panel->feedback.empty() );
+    draw();
+    {
+        const auto contents = draw();
+        CAPTURE( contents );
+        REQUIRE( contents.find( "poisonous" ) != std::string::npos );
+        CHECK( contents.find( "Calories" ) != std::string::npos );
+    }
+    CHECK( panel->room_mods == mods );
+    panel->page = 4;
+    const auto explored = panel->player + away;
+    panel->map_center = explored;
+    panel->map_radius = 4;
+    receive( [&] { return panel && panel->atlas_vision.count( explored ); } );
+    CHECK( panel->atlas_vision.at( explored ) == static_cast<int>( om_vision_level::full ) );
+    const auto chassis = screen.dashboard.vehicle_id;
+    REQUIRE( chassis );
+    REQUIRE( panel->aboard );
+    REQUIRE_FALSE( panel->driver_vehicle );
+    const auto table = [&] {
+        return std::find_if( screen.terrain.cells.begin(), screen.terrain.cells.end(),
+        []( const auto &cell ) { return cell.second.vehicle_bench; } );
+    };
+    REQUIRE( table() != screen.terrain.cells.end() );
+    const auto site = table()->first;
+    const auto click_first = [&]( const std::string &caption ) {
+        REQUIRE( screen.menu );
+        draw();
+        REQUIRE( draw().find( caption ) != std::string::npos );
+        ImGuiWindow *window = nullptr;
+        for( auto *candidate : GImGui->Windows ) {
+            if( candidate->Active && std::string( candidate->Name ).find( "Tile Actions##" ) == 0 ) {
+                window = candidate;
+                break;
+            }
+        }
+        REQUIRE( window );
+        const auto first = window->DC.CursorStartPos;
+        ImGui::GetIO().AddMousePosEvent( first.x + 15, first.y + 12 );
+        draw();
+        ImGui::GetIO().AddMouseButtonEvent( 0, true );
+        draw();
+        ImGui::GetIO().AddMouseButtonEvent( 0, false );
+        draw();
+        client.service();
+    };
+    const auto operate = [&]( const std::string &caption ) {
+        panel->page = 7;
+        panel->more_section = 2;
+        panel->activity_choice = panel_action::controls;
+        client.service();
+        REQUIRE( screen.device_menu );
+        click_first( caption );
+        REQUIRE_FALSE( screen.device_menu );
+        REQUIRE_FALSE( screen.inventory );
+    };
+    auto dash = screen.dashboard.revision;
+    operate( "Take control" );
+    receive( [&] { return screen.dashboard.revision > dash; } );
+    CHECK_FALSE( screen.dashboard.controls );
+    REQUIRE( send_message( key, fp3d_net::kind::chat, "release-station" ) );
+    std::this_thread::sleep_for( 320ms );
+    client.open_guest_page( ACTION_AUTOPICKUP );
+    receive( [&] { return screen.inventory && screen.menu; } );
+    operate( "Take control" );
+    receive( [&] { return screen.dashboard.controls && table() == screen.terrain.cells.end(); } );
+    CHECK( screen.dashboard.vehicle_id == chassis );
+    std::this_thread::sleep_for( 320ms );
+    client.open_guest_page( ACTION_AUTOPICKUP );
+    receive( [&] { return screen.inventory && screen.menu; } );
+    CHECK( panel->driver_vehicle == chassis );
+    operate( "Let go of controls" );
+    receive( [&] { return !screen.dashboard.controls && table() != screen.terrain.cells.end(); } );
+    CHECK( screen.dashboard.vehicle_id == chassis );
+    CHECK( screen.players.front().flags & peer_pose::passenger );
+    CHECK( table()->first == site );
+    // A seated right-click must use the same station as the action list, even when parked.
+    const auto seat_control = [&]( const std::string &caption ) {
+        std::this_thread::sleep_for( 320ms );
+        const auto seat = std::find_if( screen.terrain.cells.begin(), screen.terrain.cells.end(),
+        [&]( const auto &cell ) { return cell.second.controls == chassis; } );
+        REQUIRE( seat != screen.terrain.cells.end() );
+        screen.target = peer_view::action_target{ seat->first.first, seat->first.second, 450, 340,
+                        0, 0, screen.terrain.version, false, chassis, false };
+        client.service();
+        click_first( caption );
+        REQUIRE_FALSE( screen.target );
+    };
+    seat_control( "Take control" );
+    receive( [&] { return screen.dashboard.controls && table() == screen.terrain.cells.end(); } );
+    seat_control( "Let go of controls" );
+    receive( [&] { return !screen.dashboard.controls && table() != screen.terrain.cells.end(); } );
+    REQUIRE( screen.dashboard.vehicle_id == chassis );
+    CHECK( screen.players.front().flags & peer_pose::passenger );
+    std::this_thread::sleep_for( 160ms );
+    screen.target = peer_view::action_target{ site.first, site.second, 450, 340, 0, 0,
+                    screen.terrain.version, false, 0, false };
+    client.service();
+    click_first( "Craft at vehicle workbench" );
+    REQUIRE_FALSE( screen.target );
+    receive( [&] { return panel && panel->bench; } );
+    CHECK( panel->page == 2 );
+    CHECK_FALSE( panel->bench->portable );
+    REQUIRE( send_message( key, fp3d_net::kind::chat, "verified-room-menu" ) );
+    REQUIRE( wait_for( [] { return view().error == issue::closed; }, 10s ) );
 }
 
 // Opt-in integration test. Start host, removed and observer with distinct

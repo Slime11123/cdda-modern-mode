@@ -1,3 +1,4 @@
+#include "weapon_mode.h"
 #include "monster.h"
 #include "monster_attitude_ui.h"
 
@@ -25,6 +26,8 @@
 #include "coordinates.h"
 #include "creature_tracker.h"
 #include "realtime_collision.h"
+#include "realtime_creature_progress.h"
+#include "realtime_grab.h"
 #include "realtime_messages.h"
 #include "realtime_monster_scope.h"
 #include "cursesdef.h"
@@ -2169,6 +2172,7 @@ bool monster::melee_attack( Creature &target, float accuracy )
         personal.emplace( victim );
     }
     const int monster_hit_roll = melee::melee_hit_range( accuracy );
+    realtime::creature_progress::decision::record( *this );
     int hitspread = target.deal_melee_attack( this, monster_hit_roll );
     if( type->melee_dice == 0 ) {
         // We don't hit, so just return
@@ -2539,6 +2543,9 @@ bool monster::move_effects( bool )
         return false;
     }
     if( has_effect( effect_downed ) ) {
+        if( weapon_mode::timed( *this, "downed" ) ) {
+            return false;
+        }
         if( rng( 0, 40 ) > type->melee_dice * type->melee_sides * 1.5 ) {
             if( u_see_me && get_option<bool>( "LOG_MONSTER_MOVE_EFFECTS" ) ) {
                 add_msg( _( "The %s struggles to stand." ), name() );
@@ -2799,6 +2806,7 @@ void monster::add_grab( bodypart_str_id bp )
 
 void monster::remove_grab( bodypart_str_id bp )
 {
+    remove_value( realtime::grip_key( bp ) );
     grabbed_limbs.erase( bp );
     if( grabbed_limbs.empty() ) {
         add_effect( effect_grabbing, 1_days, true, 1 );
@@ -3137,7 +3145,7 @@ void monster::die( map *here, Creature *nkiller )
             }
             // Iterate through all your grabs to figure out which one this critter held
             for( const effect &grab : you->get_effects_with_flag( json_flag_GRAB ) ) {
-                if( is_grabbing( grab.get_bp().id() ) ) {
+                if( realtime::holds_limb( *this, *you, grab.get_bp().id() ) ) {
                     const effect_type effid = *grab.get_effect_type();
                     you->remove_effect( effid.id, grab.get_bp() );
                 }

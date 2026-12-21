@@ -21,6 +21,7 @@
 #include "fp3d_survival_style.h"
 #include "fp3d_ui_language.h"
 #include "fp3d_map.h"
+#include "fp3d_map_zoom.h"
 #include "fp3d_survival_transparency.h"
 #include "fp3d_survival_zoom.h"
 #include "options_helpers.h"
@@ -171,6 +172,57 @@ TEST_CASE( "survival_weight_progress_clamps_and_warns", "[fp3d][survival_weight]
     CHECK( carried_weight( 0, 0 ).tint == muted );
     CHECK( carried_weight( 1, 0 ).fill == 1.f );
     CHECK( carried_weight( 1, 0 ).tint == danger );
+}
+
+TEST_CASE( "survival_map_wheel_only_changes_the_hovered_canvas", "[survival_map_zoom]" )
+{
+    ImGuiContext *previous = ImGui::GetCurrentContext();
+    ImGuiContext *context = ImGui::CreateContext();
+    ImGui::SetCurrentContext( context );
+    on_out_of_scope restore_context( [&] {
+        ImGui::DestroyContext( context );
+        ImGui::SetCurrentContext( previous );
+    } );
+    ImGuiIO &io = ImGui::GetIO();
+    io.IniFilename = nullptr;
+    io.DisplaySize = { 400.f, 300.f };
+    io.Fonts->AddFontDefault();
+    unsigned char *pixels;
+    int width;
+    int height;
+    io.Fonts->GetTexDataAsRGBA32( &pixels, &width, &height );
+    io.ConfigInputTrickleEventQueue = false;
+    int radius = 32;
+    const auto frame = [&]( float x, float wheel ) {
+        io.AddMousePosEvent( x, 80.f );
+        io.AddMouseWheelEvent( 0.f, wheel );
+        ImGui::NewFrame();
+        ImGui::SetNextWindowPos( { 0.f, 0.f } );
+        ImGui::SetNextWindowSize( io.DisplaySize );
+        ImGui::Begin( "Map", nullptr, ImGuiWindowFlags_NoTitleBar );
+        ImGui::SetCursorScreenPos( { 100.f, 40.f } );
+        ImGui::InvisibleButton( "##map_cells", { 200.f, 200.f } );
+        const bool changed = fp3d_map::zoom_canvas( radius );
+        ImGui::End();
+        ImGui::EndFrame();
+        return changed;
+    };
+    frame( 150, 0 );
+    CHECK_FALSE( frame( 50, 1 ) );
+    CHECK( radius == 32 );
+    for( const int expected : { 18, 12, 8 } ) {
+        CHECK( frame( 150, 1 ) );
+        CHECK( radius == expected );
+    }
+    CHECK_FALSE( frame( 150, 1 ) );
+    CHECK( frame( 150, -.5f ) );
+    CHECK( radius == 12 );
+    CHECK( frame( 150, -2 ) );
+    CHECK( radius == 32 );
+    CHECK_FALSE( frame( 150, -1 ) );
+    io.AddMouseButtonEvent( ImGuiMouseButton_Left, true );
+    CHECK_FALSE( frame( 150, 1 ) );
+    CHECK( radius == 32 );
 }
 
 TEST_CASE( "survival_map_uses_native_overmap_tiles_without_changing_renderer_or_world",
@@ -365,13 +417,13 @@ TEST_CASE( "fp3d_ui_style_is_independent_of_view_and_controls", "[.fp3d_ui_style
                 CHECK( fp3d_compositor::active() == three_d );
                 CHECK( fp3d_compositor::controls() == expected );
                 CHECK( fp3d_compositor::uses_hud() == ( style == "hud" ) );
-                check_inventory( style == "hud" );
+                check_inventory( true );
                 if( three_d ) {
                     const std::string saved = fp3d_compositor::saved_view_mode();
                     fp3d_compositor::restore_view_mode( "first_person" );
                     CHECK_FALSE( fp3d_compositor::has_time_controls() );
                     fp3d_compositor::restore_view_mode( "overhead" );
-                    check_inventory( style == "hud" );
+                    check_inventory( true );
                     CHECK( fp3d_compositor::has_time_controls() == ( modern && style == "hud" ) );
                     fp3d_compositor::restore_view_mode( saved );
                 } else {
@@ -389,6 +441,23 @@ TEST_CASE( "fp3d_ui_style_is_independent_of_view_and_controls", "[.fp3d_ui_style
             }
         }
     }
+    // A guest returns from the settings dialog through the session overlay.
+    // Re-entering the world must keep both choices, including mixed profiles.
+    for( const bool three_d : { false, true } ) {
+        for( const bool modern : { true, false, true } ) {
+            for( const std::string style : { "hud", "classic", "hud" } ) {
+                override_option option( "FP3D_UI_STYLE", style );
+                fp3d_compositor::set_peer_session( true, true );
+                fp3d_compositor::apply_modes( three_d, modern );
+                fp3d_compositor::set_peer_session( true, false );
+                CHECK( fp3d_compositor::uses_hud() == ( style == "hud" ) );
+                CHECK( fp3d_compositor::view_3d() == three_d );
+                CHECK( ( fp3d_compositor::controls() == fp3d_input::mode::original_2d ) == !modern );
+            }
+        }
+    }
+    fp3d_compositor::set_peer_session( false, false );
+    fp3d_compositor::set_input_context( "DEFAULTMODE" );
     fp3d_compositor::add_map_overlay( { tripoint_abs_ms::zero, "footstep", 0, {} } );
     REQUIRE_FALSE( fp3d_compositor::map_overlays().empty() );
     fp3d_compositor::set_input_context( "MAIN_MENU" );
@@ -777,6 +846,120 @@ TEST_CASE( "guest_survival_panel_renders_and_routes_live_menu_actions",
         SDL_RenderPresent( renderer.get() );
         return captured;
     };
+    SECTION( "cable paging retains its own invocation until the new page arrives" ) {
+        view.inventory.reset();
+        auto &offer = view.selection_offer;
+        offer.assignment = 19;
+        offer.cable = true;
+        offer.link_more = true;
+        offer.options.emplace_back( 1, "Original lead" );
+        view.service_menu( "" );
+        REQUIRE( view.menu );
+        draw();
+        const auto first = draw();
+        REQUIRE( first.find( "Next page" ) != std::string::npos );
+        REQUIRE( first.find( "Original lead" ) != std::string::npos );
+        ImGuiWindow *window = nullptr;
+        for( auto *candidate : GImGui->Windows ) {
+            if( candidate->Active && std::string_view( candidate->Name ).find( "Tile Actions##" ) == 0 ) {
+                window = candidate;
+                break;
+            }
+        }
+        REQUIRE( window );
+        ImGui::ActivateItemByID( ImHashStr( "Next page", 0, window->GetID( 1 ) ) );
+        draw();
+        view.service_menu( "" );
+        REQUIRE_FALSE( view.menu );
+        REQUIRE( view.selection_menu );
+        CHECK_FALSE( view.selection_answered );
+        view.service_menu( "" );
+        CHECK_FALSE( view.menu );
+        offer.link_more = false;
+        offer.link_first = vehicle_session::link_page_size;
+        offer.options = { { offer.link_first + 1, "Last lead" } };
+        view.service_menu( "" );
+        REQUIRE( view.menu );
+        draw();
+        const auto last = draw();
+        CHECK( last.find( "Last lead" ) != std::string::npos );
+        CHECK( last.find( "Original lead" ) == std::string::npos );
+        CHECK( last.find( "Previous page" ) != std::string::npos );
+        CHECK( last.find( "Next page" ) == std::string::npos );
+        offer = {};
+        view.service_menu( "" );
+        CHECK_FALSE( view.menu );
+        CHECK_FALSE( view.selection_menu );
+    }
+    SECTION( "inventory shortcut shows only the backpack" ) {
+        snapshot->use_menu.backpack_only = true;
+        view.menu = fp3d_modern_ui::open_peer_inventory( snapshot, &renderer );
+        draw();
+        const auto page = draw();
+        CHECK( page.find( "Character Equipment" ) != std::string::npos );
+        CHECK( page.find( "Drop Items" ) != std::string::npos );
+        CHECK( page.find( "Crafting" ) == std::string::npos );
+        CHECK( page.find( "Missions" ) == std::string::npos );
+    }
+    SECTION( "guest drop picker keeps checks across category and container views" ) {
+        snapshot->use_menu.active = true;
+        snapshot->use_menu.dropping = true;
+        snapshot->view.entries.resize( 2 );
+        snapshot->details.resize( 2 );
+        snapshot->view.groups.resize( 1 );
+        snapshot->view.groups.front().name = "Carried";
+        snapshot->view.groups.front().entries = { 0, 1 };
+        snapshot->view.entries[1].nearby = true;
+        snapshot->details[0].sprite = "rock";
+        snapshot->details[0].id = 72;
+        snapshot->details[0].count = 1;
+        snapshot->page_selection.insert( 0 );
+        view.menu = fp3d_modern_ui::open_peer_inventory( snapshot, &renderer );
+        draw();
+        const auto tree = draw();
+        CHECK( tree.find( "Confirm drop" ) != std::string::npos );
+        CHECK( tree.find( "1 selected" ) != std::string::npos );
+        CHECK( tree.find( "Carried" ) != std::string::npos );
+        snapshot->use_menu.containers = false;
+        const auto categories = draw();
+        CHECK( categories.find( "1 selected" ) != std::string::npos );
+        CHECK( categories.find( "Carried" ) == std::string::npos );
+    }
+    SECTION( "guest map wheel updates the requested atlas without moving the selection" ) {
+        snapshot->page = 4;
+        snapshot->revision = 1;
+        snapshot->map_radius = 12;
+        snapshot->player = tripoint_abs_omt( 21, 32, 0 );
+        view.menu = fp3d_modern_ui::open_peer_inventory( snapshot, &renderer );
+        draw();
+        draw();
+        REQUIRE( snapshot->map_center == snapshot->player );
+        const auto selection = snapshot->map_selection;
+        ImGuiWindow *canvas = nullptr;
+        for( auto *child : GImGui->Windows ) {
+            if( child->Active && std::string_view( child->Name ).find(
+                    fp3d_ui::text( "/Map View", "/地图画布" ) ) != std::string_view::npos ) {
+                canvas = child;
+                break;
+            }
+        }
+        REQUIRE( canvas );
+        const ImVec2 center = canvas->InnerRect.GetCenter();
+        io.AddMousePosEvent( center.x, center.y );
+        draw();
+        io.AddMouseWheelEvent( 0.f, 1.f );
+        draw();
+        CHECK( snapshot->map_radius == 8 );
+        CHECK_FALSE( snapshot->atlas_request().empty() );
+        CHECK( snapshot->atlas_radius == 8 );
+        io.AddMouseWheelEvent( 0.f, -1.f );
+        draw();
+        CHECK( snapshot->map_radius == 12 );
+        CHECK_FALSE( snapshot->atlas_request().empty() );
+        CHECK( snapshot->atlas_radius == 12 );
+        CHECK( snapshot->map_center == snapshot->player );
+        CHECK( snapshot->map_selection == selection );
+    }
     SECTION( "sidebar widgets and map visibility refresh without reopening" ) {
         snapshot->page = 8;
         snapshot->profile.sidebar_name = "Guest layout";
@@ -805,6 +988,42 @@ TEST_CASE( "guest_survival_panel_renders_and_routes_live_menu_actions",
         CHECK( disabled.find( "Equipped hammer" ) == std::string::npos );
         CHECK( disabled.find( "New equipment" ) != std::string::npos );
         CHECK( disabled.find( "Pixel Minimap" ) == std::string::npos );
+    }
+    SECTION( "follower route preview belongs only to the current reply" ) {
+        snapshot->revision = 31;
+        view.menu = fp3d_modern_ui::open_peer_inventory( snapshot, &renderer );
+        draw();
+        view.receive_talk( R"(talk:{"revision":31,"step":3,"entity":5,"name":"Scout","history":"ETA",
+                        "lines":["Cancel","Confirm route"],"travel_route":[[9,7,0],[8,7,0],[7,7,0]]})" );
+        REQUIRE( view.talking );
+        draw();
+        const auto shown = draw();
+        CHECK( shown.find( "Follower route" ) != std::string::npos );
+        CHECK( shown.find( "(7,7,0)" ) != std::string::npos );
+        // Reply captions use AddText, so click the second row instead of searching ImGui's log.
+        ImGuiWindow *replies = nullptr;
+        for( auto *child : GImGui->Windows ) {
+            if( child->Active && std::string_view( child->Name ).find( "/Reply Options_" ) != std::string_view::npos ) {
+                replies = child;
+            }
+        }
+        REQUIRE( replies );
+        const auto start = replies->DC.CursorStartPos;
+        io.AddMousePosEvent( start.x + 16, start.y + 62 );
+        draw();
+        io.AddMouseButtonEvent( 0, true );
+        draw();
+        io.AddMouseButtonEvent( 0, false );
+        draw();
+        auto *dialogue = dynamic_cast<fp3d_dialogue::window *>( view.menu.get() );
+        REQUIRE( dialogue );
+        std::string action;
+        dialogue->handle_action( action );
+        CHECK( action == "CONFIRM" );
+        CHECK_FALSE( snapshot->map_center );
+        view.receive_talk( R"(talk:{"revision":31,"step":4,"entity":5,"name":"Scout",
+                        "history":"On the way","lines":["OK"]})" );
+        CHECK( draw().find( "Follower route" ) == std::string::npos );
     }
     SECTION( "Escape shortcuts expand only the requested personal settings" ) {
         const int target = GENERATE( 0, 1, 2 );
@@ -1096,7 +1315,26 @@ TEST_CASE( "guest_survival_panel_renders_and_routes_live_menu_actions",
             CHECK( snapshot->pending.find( "note_rule" ) != std::string::npos );
             CHECK( snapshot->pending.find( "@stairs" ) != std::string::npos );
         }
-        SECTION( "activity controls resolve the current seat when driving" ) {
+        SECTION( "a seated driver uses the dashboard and discards a stale menu" ) {
+            activate( categories, "Vehicles and Activities" );
+            auto &self = view.players.emplace_back();
+            self.flags = peer_pose::driving;
+            self.chassis = view.dashboard.vehicle_id = 876;
+            view.dashboard.controls = true;
+            view.dashboard.revision = 52;
+            activate( content, "Vehicle Controls" );
+            view.service_menu( "" );
+            REQUIRE( view.device_menu );
+            CHECK_FALSE( view.target );
+            CHECK_FALSE( view.inventory );
+            REQUIRE( view.menu );
+            CHECK( draw().find( "Let go of controls" ) != std::string::npos );
+            ++view.dashboard.revision;
+            view.service_menu( "" );
+            CHECK_FALSE( view.device_menu );
+            CHECK_FALSE( view.menu );
+        }
+        SECTION( "missing dashboard cannot turn a seated action into a boarding request" ) {
             const auto text = activate( categories, "Vehicles and Activities" );
             REQUIRE( snapshot->more_section == 2 );
             CHECK( text.find( "Recast Last Spell" ) != std::string::npos );
@@ -1116,6 +1354,12 @@ TEST_CASE( "guest_survival_panel_renders_and_routes_live_menu_actions",
             CHECK_FALSE( snapshot->activity_error.empty() );
             activate( content, "Vehicle Controls" );
             REQUIRE( snapshot->activity_choice == panel_action::controls );
+            view.service_menu( "" );
+            CHECK_FALSE( view.target );
+            REQUIRE( view.inventory == snapshot );
+            CHECK_FALSE( snapshot->activity_error.empty() );
+            self.flags = 0;
+            activate( content, "Vehicle Controls" );
             view.service_menu( "" );
             REQUIRE( view.target );
             CHECK( view.target->controls == 876 );
@@ -1210,6 +1454,26 @@ TEST_CASE( "modern_2d_survival_panel_renders_without_a_3d_scene", "[.modern_2d_p
         CHECK( popup_opacity( value ) > window_opacity( value ) );
     }
     CHECK( window_opacity( maximum + 1 ) == window_opacity( maximum ) );
+    SECTION( "survival map wheel reaches the canvas in every camera mode" ) {
+        fp3d_compositor::set_viewport( 0, 0, 1280, 720, 1280, 720 );
+        for( const std::string mode : { "2d", "first_person", "third_person", "overhead" } ) {
+            CAPTURE( mode );
+            fp3d_compositor::restore_view_mode( mode == "2d" ? "first_person" : mode );
+            fp3d_compositor::apply_modes( mode != "2d", true );
+            for( const char *category : { "FP3D_PANEL", "REALTIME_PANEL" } ) {
+                CAPTURE( category );
+                fp3d_compositor::set_input_context( category );
+                SDL_Event event{};
+                event.type = SDL_EVENT_MOUSE_WHEEL;
+                event.wheel.windowID = SDL_GetWindowID( window.get() );
+                event.wheel.mouse_x = 640;
+                event.wheel.mouse_y = 360;
+                event.wheel.y = 1;
+                CHECK_FALSE( fp3d_compositor::process_event( event ) );
+            }
+        }
+        return;
+    }
     SECTION( "placement returns to the same inventory and camera" ) {
         override_option scale( "FP3D_SURVIVAL_UI_SCALE", "100" );
         set_time_to_day();

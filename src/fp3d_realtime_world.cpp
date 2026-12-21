@@ -1,5 +1,6 @@
 #if defined(TILES) && defined(ENABLE_FP3D)
 
+#include "weapon_guard.h"
 #include "game.h"
 
 #include <algorithm>
@@ -31,6 +32,7 @@
 #include "crafting.h"
 #include "creature_tracker.h"
 #include "realtime_item_work.h"
+#include "fp3d_drink.h"
 #include "realtime_craft_output.h"
 #include "mutation.h"
 #include "options.h"
@@ -51,6 +53,7 @@
 #include "fp3d_realtime_approach.h"
 #include "fp3d_journal.h"
 #include "fp3d_modern_ui.h"
+#include "fp3d_use_menu.h"
 #include "fp3d_multiplayer.h"
 #include "effect_on_condition.h"
 #include "fp3d_room_chat.h"
@@ -337,6 +340,11 @@ std::string execute_panel_operation( const fp3d_modern_ui::realtime_operation &o
             return _( "The item is no longer available." );
         }
         item_location target = items.items.front().first;
+        if( items.use_method == fp3d_inventory::drink_contents ) {
+            std::string feedback;
+            fp3d_inventory::execute( items, actor, here, &feedback );
+            return feedback;
+        }
         if( items.use_method.rfind( realtime::craft_tank_prefix, 0 ) == 0 ) {
             if( !items.activate_relic && fp3d_inventory::accessible( target, actor, here ) &&
                 fp3d_crafting::resume( actor, target, items.use_method ) ) {
@@ -405,6 +413,10 @@ realtime::combat_intent sample_combat( avatar &actor, const map &here,
     command.heading_degrees = fp3d_compositor::movement_heading();
     command.primary_held = input.primary_held;
     command.primary_pressed = input.primary_pressed;
+    if( weapon_mode::defense_selected( actor ) ) {
+        command.primary_pressed = false;
+        return command;
+    }
     command.reload_pressed = input.reload_pressed;
     command.cancel_pressed = input.cancel_pressed;
     command.cycle_fire_mode = input.cycle_fire_mode;
@@ -1366,6 +1378,7 @@ bool game::run_realtime_world( int day_minutes )
                 } else if( selected == ACTION_KEYBINDINGS ) {
                     auto bindings = get_default_mode_input_context();
                     fp3d_input::display_bindings( bindings );
+                    idle_snapshots = {};
                 } else if( selected != ACTION_NULL && selected != ACTION_ACTIONMENU ) {
                     do_regular_action( selected, u, std::nullopt );
                 }
@@ -1382,7 +1395,32 @@ bool game::run_realtime_world( int day_minutes )
             previous_frame = wall_clock::now();
             continue;
         }
-        if( input.nearby_pressed && !panel && !tile_menu && input.focused && uquit != QUIT_WATCH &&
+        // Settings apply to the local player only. Native menus must still be
+        // staged at the simulation boundary, just like actions from the wheel.
+        const bool modern_ui = fp3d_compositor::uses_hud();
+        if( !panel && !tile_menu && input.focused && uquit != QUIT_WATCH &&
+            !fp3d_multiplayer::chat::typing() && !ImGui::GetIO().WantTextInput ) {
+            if( input.classic_action == ACTION_LOOK && ( u.activity || authority.local_travel_active() ) ) {
+                input.cancel_pressed = true;
+            } else if( input.classic_action == ACTION_USE && modern_ui ) {
+                open_panel( fp3d_modern_ui::use_item_page );
+            } else if( input.classic_action ) {
+                shortcut = input.classic_action;
+            } else if( !modern_ui ) {
+                if( input.inventory_pressed || input.panel_pressed ) {
+                    shortcut = ACTION_INVENTORY;
+                } else if( input.drop_pressed ) {
+                    shortcut = ACTION_DROP;
+                } else if( input.map_pressed ) {
+                    shortcut = ACTION_MAP;
+                } else if( input.pickup_pressed ) {
+                    shortcut = ACTION_PICKUP;
+                } else if( input.nearby_pressed ) {
+                    shortcut = ACTION_LIST_ITEMS;
+                }
+            }
+        }
+        if( modern_ui && input.nearby_pressed && !panel && !tile_menu && input.focused && uquit != QUIT_WATCH &&
             !fp3d_multiplayer::chat::typing() && !ImGui::GetIO().WantTextInput ) {
             tile_menu = std::make_unique<fp3d_nearby::live_list>();
             tile_wheel_restore_no_mouse = ( ImGui::GetIO().ConfigFlags & ImGuiConfigFlags_NoMouse ) != 0;
@@ -1390,12 +1428,13 @@ bool game::run_realtime_world( int day_minutes )
             fp3d_compositor::set_input_context( "REALTIME_PANEL" );
             publish_presentation( false );
         }
-        if( !panel && !tile_menu && input.focused && uquit != QUIT_WATCH &&
-            ( input.panel_pressed || input.inventory_pressed || input.map_pressed || input.pickup_pressed ) ) {
+        if( modern_ui && !panel && !tile_menu && input.focused && uquit != QUIT_WATCH &&
+            ( input.panel_pressed || input.inventory_pressed || input.drop_pressed || input.map_pressed || input.pickup_pressed ) ) {
             if( input.pickup_pressed ) {
                 request_pickup();
             } else {
-                const int page = input.map_pressed ? 4 : input.inventory_pressed ? 0 : -1;
+                const int page = input.map_pressed ? 4 : input.inventory_pressed ? fp3d_modern_ui::backpack_page :
+                                 input.drop_pressed ? fp3d_modern_ui::drop_item_page : -1;
                 open_panel( page );
             }
         }
@@ -2311,7 +2350,7 @@ bool game::run_realtime_world( int day_minutes )
             close_panel();
             if( *action == ACTION_ACTIONMENU ) {
                 categories_requested = true;
-            } else if( *action == ACTION_PICKUP ) {
+            } else if( *action == ACTION_PICKUP && fp3d_compositor::uses_hud() ) {
                 request_pickup();
             } else if( *action == ACTION_CONTROL_VEHICLE ) {
                 authority.cancel_local_travel();
@@ -2325,6 +2364,7 @@ bool game::run_realtime_world( int day_minutes )
                 if( *action == ACTION_KEYBINDINGS ) {
                     auto bindings = get_default_mode_input_context();
                     fp3d_input::display_bindings( bindings );
+                    idle_snapshots = {};
                 } else {
                     do_regular_action( *action, u, std::nullopt );
                 }
@@ -2332,7 +2372,9 @@ bool game::run_realtime_world( int day_minutes )
                 input = {};
                 fp3d_compositor::set_input_context( "DEFAULTMODE" );
             } else if( authority.can_start_interaction() ) {
-                if( *action == ACTION_EAT ) {
+                if( *action == ACTION_LOOK ) {
+                    run_live_menu( [&] { look_around(); }, no_target, false );
+                } else if( *action == ACTION_EAT ) {
                     // Request only the picker here. Native eat_here can transform
                     // a grazing tile before the consumption actor accepts it.
                     u.assign_activity( activity_id( "ACT_EAT_MENU" ) );
@@ -2525,7 +2567,11 @@ bool game::run_realtime_world( int day_minutes )
                 if( tile_command( *choice ) == "FP3D_PICKUP_LONG" || choice->action == ACTION_PICKUP ) {
                     request_pickup();
                 } else if( tile_command( *choice ) == "FP3D_PANEL" ) {
-                    open_panel( -1 );
+                    if( fp3d_compositor::uses_hud() ) {
+                        open_panel( -1 );
+                    } else {
+                        shortcut = ACTION_INVENTORY;
+                    }
                 } else if( choice->action == ACTION_ACTIONMENU ) {
                     categories_requested = true;
                 } else if( choice->action != ACTION_NULL ) {
@@ -2541,14 +2587,17 @@ bool game::run_realtime_world( int day_minutes )
                 return realtime::show_action_categories( m );
             }, no_target );
             if( !realtime_interaction_interrupted ) {
-                if( selected == ACTION_PICKUP ) {
+                if( !fp3d_compositor::uses_hud() &&
+                    ( selected == ACTION_PICKUP || selected == ACTION_MAP || selected == ACTION_USE ||
+                      selected == ACTION_INVENTORY || selected == ACTION_DROP ) ) {
+                    shortcut = selected;
+                } else if( selected == ACTION_PICKUP ) {
                     request_pickup();
                 } else if( selected == ACTION_MAP ) {
                     open_panel( 4 );
-                } else if( selected == ACTION_USE || selected == ACTION_INVENTORY ) {
-                    // Both actions need a chosen item. Do not open the
-                    // classic activator from a live solo or host world.
-                    open_panel( 0 );
+                } else if( selected == ACTION_USE || selected == ACTION_INVENTORY || selected == ACTION_DROP ) {
+                    open_panel( selected == ACTION_USE ? fp3d_modern_ui::use_item_page :
+                                selected == ACTION_DROP ? fp3d_modern_ui::drop_item_page : fp3d_modern_ui::backpack_page );
                 } else if( selected == ACTION_TOGGLE_RUN && !u.in_vehicle ) {
                     running = !running && ( u.is_mounted() || u.can_run() );
                 } else if( selected == ACTION_RELOAD_WIELDED || realtime::native_menu_action( selected ) ||

@@ -59,6 +59,57 @@ static std::map<aim_rule, std::string> aim_rule_map = {
     {aim_rule::STRICTLY_PRECISE, "<ally_rule_aim_strictly_precise>" },
 };
 
+void follower_rules_ui::open( npc &guy )
+{
+    follower_rules_ui window;
+    window.draw_follower_rules_ui( &guy );
+}
+
+static void toggle_rule( npc_follower_rules &rules, ally_rule key )
+{
+    const bool enabled = !rules.has_flag( key );
+    rules.toggle_flag( key );
+    rules.toggle_specific_override_state( key, enabled );
+}
+
+static void default_rule( npc_follower_rules &rules, ally_rule key )
+{
+    rules.clear_flag( key );
+    rules.clear_override( key );
+}
+
+// Keep the same switches, snippets and values as the native rule window.
+// Only the server holds actions. Clients select a row in one revision.
+std::vector<follower_rule_choice> follower_rules_ui::choices( const npc &guy )
+{
+    std::vector<follower_rule_choice> result;
+    for( const auto &entry : ally_rule_strs ) {
+        const auto key = entry.second.rule;
+        const bool on = guy.rules.has_flag( key );
+        const auto &text = on ? entry.second.rule_true_text : entry.second.rule_false_text;
+        result.push_back( { ( on ? "[x] " : "[ ] " ) + text, [key]( npc_follower_rules &r ) {
+            toggle_rule( r, key );
+        } } );
+        result.push_back( { std::string( _( "Default" ) ) + " · " + text, [key]( npc_follower_rules &r ) {
+            default_rule( r, key );
+        } } );
+    }
+    const auto group = [&]( const std::string &label, const auto &values, auto member ) {
+        for( const auto &entry : values ) {
+            const auto value = entry.first;
+            result.push_back( { ( guy.rules.*member == value ? "(*) " : "( ) " ) + label + " " + entry.second,
+            [member, value]( npc_follower_rules &r ) { r.*member = value; } } );
+        }
+    };
+    group( _( "Engagement rules:" ), engagement_rules, &npc_follower_rules::engagement );
+    group( _( "Aiming rules:" ), aim_rule_map, &npc_follower_rules::aim );
+    if( !guy.get_bionics().empty() ) {
+        group( _( "CBM recharging rules:" ), recharge_map, &npc_follower_rules::cbm_recharge );
+        group( _( "CBM reserve rules" ), reserve_map, &npc_follower_rules::cbm_reserve );
+    }
+    return result;
+}
+
 void follower_rules_ui::draw_follower_rules_ui( npc *guy )
 {
     input_context ctxt;
@@ -299,8 +350,7 @@ void follower_rules_ui_impl::checkbox( int rule_number, const T &this_rule,
         rule_enabled = !rule_enabled;
     }
     if( changed ) {
-        guy->rules.toggle_flag( this_rule.rule );
-        guy->rules.toggle_specific_override_state( this_rule.rule, rule_enabled );
+        toggle_rule( guy->rules, this_rule.rule );
     }
     ImGui::SameLine();
     auto label = _( "Default" );
@@ -308,8 +358,7 @@ void follower_rules_ui_impl::checkbox( int rule_number, const T &this_rule,
              ImGui::GetStyle().WindowPadding.x - ImGui::CalcTextSize( label, nullptr, true ).x;
     ImGui::SetCursorPosX( x );
     if( ImGui::Button( label ) ) {
-        guy->rules.clear_flag( this_rule.rule );
-        guy->rules.clear_override( this_rule.rule );
+        default_rule( guy->rules, this_rule.rule );
     }
     ImGui::PopID();
 }

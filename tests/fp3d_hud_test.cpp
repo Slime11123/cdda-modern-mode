@@ -1,3 +1,4 @@
+#include "weapon_guard.h"
 #include "fp3d_hud.h"
 
 #if defined(TILES) && defined(ENABLE_FP3D)
@@ -602,6 +603,379 @@ TEST_CASE( "fp3d_reticle_renders_four_inward_moving_colored_corners", "[fp3d][ai
             previous = top;
         } else {
             CHECK( top > previous );
+        }
+    }
+}
+#endif
+
+#if defined(TILES) && defined(ENABLE_FP3D)
+#include "weapon_mode.h"
+#include "character_martial_arts.h"
+#include "fp3d_peer_inventory.h"
+#include "martialarts.h"
+#include "monster.h"
+#include "item_location.h"
+
+TEST_CASE( "weapon_mode_styles_validate_local_and_guest_choices", "[fp3d][weapon_mode]" )
+{
+    clear_avatar();
+    avatar &who = get_avatar();
+    auto &ma = *who.martial_arts_data;
+    on_out_of_scope reset( [&]() {
+        weapon_mode::clear_guards();
+        clear_avatar();
+    } );
+    fp3d_multiplayer::inventory_session server;
+    const auto offered = [&]( const std::string &id, bool passive = false ) {
+        for( bool realtime : { false, true } ) {
+            const auto choices = weapon_mode::options( who, realtime );
+            if( std::none_of( choices.begin(), choices.end(), [&]( const auto &o ) {
+                return o.id == id && o.passive == passive;
+            } ) ) {
+                return false;
+            }
+        }
+        return true;
+    };
+    ma.set_style( matype_id( "style_boxing" ), true );
+    who.set_skill_level( skill_id( "unarmed" ), 0 );
+    CHECK( offered( "tec_boxing_cross" ) );
+    CHECK_FALSE( offered( "tec_boxing_upper" ) );
+    CHECK_FALSE( weapon_mode::select( who, "", "tec_boxing_upper" ) );
+    who.set_skill_level( skill_id( "unarmed" ), 6 );
+    CHECK( offered( "tec_boxing_upper" ) );
+    CHECK_FALSE( offered( "tec_boxing_counter" ) );
+    ma.ma_ondodge_effects( who );
+    CHECK( offered( "tec_boxing_counter" ) );
+    ma.clear_all_effects( who );
+    CHECK_FALSE( offered( "tec_boxing_counter" ) );
+    server.handle( who, get_map(), "mode::tec_boxing_upper" );
+    CHECK( fp3d_hud::capture_peer( who ).weapon_mode == "tec_boxing_upper" );
+    ma.set_style( matype_id( "style_brawling" ), true );
+    CHECK( weapon_mode::selected( who ).empty() );
+    CHECK( offered( "tec_brawl_feint_unarmed", true ) );
+    CHECK( offered( "tec_brawl_break_unarmed", true ) );
+    CHECK_FALSE( weapon_mode::select( who, "", "tec_brawl_break_unarmed" ) );
+    REQUIRE( weapon_mode::select( who, "", "tec_brawl_trip" ) );
+    server.handle( who, get_map(), "mode::tec_boxing_upper" );
+    CHECK( weapon_mode::selected( who ) == "tec_brawl_trip" );
+    who.set_wielded_item( item( itype_id( "i_staff" ) ) );
+    CHECK( weapon_mode::selected( who ).empty() );
+    CHECK_FALSE( offered( "tec_brawl_trip" ) );
+    who.set_skill_level( skill_id( "melee" ), 6 );
+    ma.set_style( matype_id( "style_bojutsu" ), true );
+    CHECK( offered( "SWEEP" ) );
+    CHECK( offered( "WBLOCK_2" ) );
+    CHECK( offered( "tec_bojutsu_thrust" ) );
+    CHECK( offered( "tec_bojutsu_frontstrike", true ) );
+    CHECK( offered( "tec_bojutsu_kneestrike", true ) );
+    server.handle( who, get_map(), "mode:i_staff:tec_bojutsu_thrust" );
+    CHECK( weapon_mode::selected( who ) == "tec_bojutsu_thrust" );
+    CHECK_FALSE( weapon_mode::select( who, "i_staff", "tec_bojutsu_frontstrike" ) );
+    REQUIRE( weapon_mode::select( who, "i_staff", "WBLOCK_2" ) );
+    weapon_mode::hold( who, true );
+    CHECK( weapon_mode::guarding( who ) );
+    weapon_mode::hold( who, false );
+    who.set_wielded_item( item( itype_id( "fire_ax" ) ) );
+    CHECK_FALSE( offered( "tec_bojutsu_thrust" ) );
+    CHECK_FALSE( weapon_mode::select( who, "fire_ax", "tec_bojutsu_thrust" ) );
+    CHECK_FALSE( offered( "SWEEP" ) );
+    ma.reset_style();
+    CHECK( offered( "SWEEP" ) );
+}
+
+TEST_CASE( "weapon_mode_guest_styles_are_independent_of_host", "[fp3d][weapon_mode]" )
+{
+    clear_avatar();
+    on_out_of_scope reset( []() {
+        clear_avatar();
+    } );
+    avatar &host = get_avatar();
+    host.set_wielded_item( item( itype_id( "fire_ax" ) ) );
+    host.set_skill_level( skill_id( "melee" ), 4 );
+    REQUIRE( weapon_mode::select( host, "fire_ax", "SWEEP" ) );
+    avatar guest;
+    guest.set_body();
+    guest.normalize();
+    guest.setID( character_id( 88724 ) );
+    guest.setpos( get_map(), tripoint_bub_ms( 65, 65, 0 ) );
+    guest.martial_arts_data->set_style( matype_id( "style_boxing" ), true );
+    guest.set_skill_level( skill_id( "unarmed" ), 4 );
+    fp3d_multiplayer::inventory_session server;
+    server.handle( guest, get_map(), "mode::tec_boxing_upper" );
+    CHECK( fp3d_hud::capture_peer( guest ).weapon_mode == "tec_boxing_upper" );
+    const auto choices = weapon_mode::options( guest, true );
+    CHECK( std::any_of( choices.begin(), choices.end(), []( const auto &o ) {
+        return o.id == "tec_boxing_upper" && o.detail.find( "2" ) != std::string::npos;
+    } ) );
+    server.handle( guest, get_map(), "mode:fire_ax:SWEEP" );
+    CHECK( weapon_mode::selected( guest ) == "tec_boxing_upper" );
+    guest.martial_arts_data->reset_style();
+    server.handle( guest, get_map(), "mode::tec_boxing_upper" );
+    CHECK( fp3d_hud::capture_peer( guest ).weapon_mode.empty() );
+    CHECK( weapon_mode::options( guest, true ).empty() );
+    CHECK( weapon_mode::selected( host ) == "SWEEP" );
+}
+
+TEST_CASE( "weapon_mode_guard_performs_native_staff_counter", "[fp3d][weapon_mode]" )
+{
+    clear_avatar();
+    clear_map();
+    auto &tracker = get_creature_tracker();
+    const bool old = tracker.continuous_projection();
+    on_out_of_scope reset( [&]() {
+        weapon_mode::clear_guards();
+        tracker.set_continuous_projection( old );
+        clear_map();
+        clear_avatar();
+    } );
+    avatar &who = get_avatar();
+    who.set_wielded_item( item( itype_id( "i_staff" ) ) );
+    who.martial_arts_data->set_style( matype_id( "style_bojutsu" ), true );
+    who.set_skill_level( skill_id( "melee" ), 6 );
+    REQUIRE( weapon_mode::select( who, "i_staff", "WBLOCK_2" ) );
+    for( bool realtime : { false, true } ) {
+        tracker.set_continuous_projection( realtime );
+        monster &source = spawn_test_monster( "mon_zombie", who.pos_bub() +
+                                              ( realtime ? tripoint::west : tripoint::east ) );
+        who.blocks_left = 0;
+        who.set_moves( 500 );
+        who.set_stamina( who.get_stamina_max() );
+        weapon_mode::hold( who, true );
+        bodypart_id bp = bodypart_str_id( "torso" ).id();
+        damage_instance hit( damage_type_id( "bash" ), 20 );
+        REQUIRE( who.block_hit( &source, bp, hit ) );
+        CHECK( hit.total_damage() < 20 );
+        CHECK( who.get_moves() < 500 );
+        weapon_mode::hold( who, false );
+    }
+}
+
+TEST_CASE( "weapon_mode_style_unarmed_duration", "[fp3d][weapon_mode]" )
+{
+    clear_avatar();
+    auto &tracker = get_creature_tracker();
+    const bool old = tracker.continuous_projection();
+    on_out_of_scope reset( [&]() {
+        tracker.set_continuous_projection( old );
+        clear_avatar();
+    } );
+    avatar &who = get_avatar();
+    who.martial_arts_data->set_style( matype_id( "style_ninjutsu" ), true );
+    who.set_skill_level( skill_id( "unarmed" ), 6 );
+    REQUIRE( weapon_mode::select( who, "", "tec_ninjutsu_takedown" ) );
+    const efftype_id down( "downed" );
+    for( bool realtime : { false, true } ) {
+        tracker.set_continuous_projection( realtime );
+        monster zed( mtype_id( "mon_zombie" ) );
+        damage_instance damage( damage_type_id( "bash" ), 12 );
+        int cost = 150;
+        auto empty = who.get_wielded_item();
+        who.perform_technique( matec_id( weapon_mode::selected( who ) ).obj(), zed, damage, cost, empty );
+        REQUIRE( zed.has_effect( down ) );
+        CHECK( weapon_mode::timed( zed, "downed" ) == realtime );
+        if( realtime ) {
+            CHECK( zed.get_effect_dur( down ) == 4_turns );
+            weapon_mode::advance( zed, std::chrono::milliseconds( 3999 ) );
+            CHECK( zed.has_effect( down ) );
+            weapon_mode::advance( zed, std::chrono::milliseconds( 1 ) );
+            CHECK_FALSE( zed.has_effect( down ) );
+        } else {
+            CHECK( zed.get_effect_dur( down ) >= 1_turns );
+            CHECK( zed.get_effect_dur( down ) <= 2_turns );
+        }
+    }
+}
+
+TEST_CASE( "weapon_mode_held_guard_blocks_repeatedly_and_releases", "[fp3d][weapon_mode]" )
+{
+    clear_avatar();
+    auto &who = get_avatar();
+    auto &tracker = get_creature_tracker();
+    const bool old = tracker.continuous_projection();
+    on_out_of_scope reset( [&]() {
+        weapon_mode::clear_guards();
+        tracker.set_continuous_projection( old );
+        clear_avatar();
+    } );
+    monster source( mtype_id( "mon_zombie" ) );
+    who.set_skill_level( skill_id( "melee" ), 0 );
+    fp3d_multiplayer::inventory_session server;
+    for( bool realtime : { false, true } ) {
+        tracker.set_continuous_projection( realtime );
+        for( const auto &entry : std::vector<std::pair<std::string, std::string>>{
+                 { "fire_ax", "WBLOCK_1" }, { "cudgel", "WBLOCK_2" }, { "testflames", "WBLOCK_3" } } ) {
+            CAPTURE( entry.first, realtime );
+            who.set_wielded_item( item( itype_id( entry.first ) ) );
+            server.handle( who, get_map(), "mode:" + entry.first + ":" + entry.second );
+            REQUIRE( weapon_mode::defense_selected( who ) );
+            who.blocks_left = 0;
+            REQUIRE_FALSE( weapon_mode::guarding( who ) );
+            weapon_mode::hold( who, true );
+            REQUIRE( weapon_mode::guarding( who ) );
+            for( int i = 0; i < 3; ++i ) {
+                bodypart_id bp = bodypart_str_id( "torso" ).id();
+                damage_instance hit( damage_type_id( "bash" ), 20 );
+                CHECK( who.block_hit( &source, bp, hit ) );
+                CHECK( hit.total_damage() < 20 );
+                CHECK( who.blocks_left == 0 );
+            }
+            weapon_mode::hold( who, false );
+            CHECK_FALSE( weapon_mode::guarding( who ) );
+            bodypart_id bp = bodypart_str_id( "torso" ).id();
+            damage_instance hit( damage_type_id( "bash" ), 20 );
+            CHECK_FALSE( who.block_hit( &source, bp, hit ) );
+            CHECK( hit.total_damage() == 20 );
+            weapon_mode::hold( who, true );
+            REQUIRE( weapon_mode::select( who, entry.first, "" ) );
+            CHECK_FALSE( weapon_mode::guarding( who ) );
+            weapon_mode::hold( who, true );
+            CHECK_FALSE( weapon_mode::guarding( who ) );
+        }
+    }
+}
+
+TEST_CASE( "weapon_mode_inventory_and_authority", "[fp3d][weapon_mode]" )
+{
+    clear_avatar();
+    avatar &who = get_avatar();
+    who.set_wielded_item( item( itype_id( "fire_ax" ) ) );
+    const auto held = who.get_wielded_item();
+    REQUIRE( held );
+    who.set_skill_level( skill_id( "melee" ), 0 );
+    CHECK_FALSE( weapon_mode::select( who, "fire_ax", "SWEEP" ) );
+    who.set_skill_level( skill_id( "melee" ), 3 );
+    const int before = who.get_moves();
+    fp3d_multiplayer::inventory_session server;
+    server.handle( who, get_map(), "mode:fire_ax:SWEEP" );
+    CHECK( weapon_mode::selected( who, *held ) == "SWEEP" );
+    CHECK( fp3d_hud::capture_peer( who ).weapon_mode == "SWEEP" );
+    for( const char *payload : { "mode:bat:BRUTAL", "mode:fire_ax:WBLOCK_2", "mode:fire_ax:RAPID",
+                                 "mode:fire_ax:bogus", "mode:fire_ax:BRUTAL:SWEEP" } ) {
+        server.handle( who, get_map(), payload );
+        CHECK( weapon_mode::selected( who, *held ) == "SWEEP" );
+    }
+    server.handle( who, get_map(), "mode:fire_ax:" );
+    CHECK( weapon_mode::selected( who, *held ).empty() );
+    CHECK( who.get_moves() == before );
+    REQUIRE( weapon_mode::select( who, "fire_ax", "BRUTAL" ) );
+    who.set_wielded_item( item( itype_id( "bat" ) ) );
+    CHECK( weapon_mode::selected( who, *who.get_wielded_item() ).empty() );
+    CHECK_FALSE( weapon_mode::select( who, "fire_ax", "SWEEP" ) );
+    clear_avatar();
+}
+
+TEST_CASE( "weapon_mode_wheel_filters_and_units", "[fp3d][weapon_mode]" )
+{
+    CHECK( weapon_mode::options( "rock", false ).empty() );
+    for( bool realtime : { false, true } ) {
+        const auto axe = weapon_mode::options( "fire_ax", realtime );
+        REQUIRE( axe.size() == 4 );
+        CHECK( axe.front().id.empty() );
+        for( const auto &entry : axe ) {
+            CHECK_FALSE( entry.passive );
+            if( entry.id == "SWEEP" ) {
+                CHECK( entry.detail.find( realtime ? "4 " : "1–2 " ) != std::string::npos );
+            }
+            if( entry.id == "BRUTAL" ) {
+                CHECK( entry.detail.find( realtime ? "2 " : "1 " ) != std::string::npos );
+            }
+        }
+        const auto wood = weapon_mode::options( "sword_wood", realtime );
+        REQUIRE( wood.size() == 2 );
+        CHECK_FALSE( wood.back().passive );
+        CHECK( weapon_mode::defensive( wood.back().id ) );
+    }
+}
+
+TEST_CASE( "weapon_mode_fire_axe_respects_native_requirements", "[fp3d][weapon_mode]" )
+{
+    clear_map();
+    clear_avatar();
+    avatar &who = get_avatar();
+    who.set_wielded_item( item( itype_id( "fire_ax" ) ) );
+    const auto held = who.get_wielded_item();
+    monster &zed = spawn_test_monster( "mon_zombie", who.pos_bub() + tripoint::east );
+    const matec_id sweep( "SWEEP" );
+    const matec_id brutal( "BRUTAL" );
+    who.set_skill_level( skill_id( "melee" ), 0 );
+    CHECK_FALSE( who.evaluate_technique( sweep, zed, held, false ) );
+    who.set_skill_level( skill_id( "melee" ), 3 );
+    CHECK( who.evaluate_technique( sweep, zed, held, false ).has_value() );
+    CHECK_FALSE( who.evaluate_technique( sweep, zed, held, true ) );
+    CHECK_FALSE( who.evaluate_technique( brutal, zed, held, false ) );
+    CHECK( who.evaluate_technique( brutal, zed, held, true ).has_value() );
+    clear_map();
+    clear_avatar();
+}
+
+TEST_CASE( "weapon_mode_realtime_stun_and_disarm", "[fp3d][weapon_mode]" )
+{
+    clear_avatar();
+    auto &tracker = get_creature_tracker();
+    const bool old = tracker.continuous_projection();
+    on_out_of_scope reset( [&]() {
+        tracker.set_continuous_projection( old );
+        clear_avatar();
+    } );
+    tracker.set_continuous_projection( true );
+    avatar &who = get_avatar();
+    who.set_skill_level( skill_id( "melee" ), 4 );
+    const auto check = [&]( const char *weapon, const char *tech, const char *effect_name, int seconds ) {
+        who.set_wielded_item( item( itype_id( weapon ) ) );
+        auto held = who.get_wielded_item();
+        REQUIRE( weapon_mode::select( who, weapon, tech ) );
+        monster zed( mtype_id( "mon_zombie" ) );
+        damage_instance damage( damage_type_id( "bash" ), 12 );
+        int cost = 150;
+        auto technique = matec_id( tech ).obj();
+        technique.knockback_dist = 0;
+        const efftype_id id( effect_name );
+        who.perform_technique( technique, zed, damage, cost, held );
+        REQUIRE( zed.get_effect_dur( id ) == time_duration::from_turns( seconds ) );
+        weapon_mode::advance( zed, std::chrono::milliseconds( seconds * 1000 - 50 ) );
+        CHECK( zed.has_effect( id ) );
+        weapon_mode::advance( zed, std::chrono::milliseconds( 50 ) );
+        CHECK_FALSE( zed.has_effect( id ) );
+    };
+    check( "fire_ax", "BRUTAL", "stunned", 2 );
+    check( "chain", "WRAP", "stunned", 4 );
+    check( "art_trident", "DEF_DISARM", "disarmed", 800 );
+}
+
+TEST_CASE( "weapon_mode_sweep_uses_only_one_clock", "[fp3d][weapon_mode]" )
+{
+    clear_avatar();
+    auto &tracker = get_creature_tracker();
+    const bool old = tracker.continuous_projection();
+    on_out_of_scope reset( [&]() {
+        tracker.set_continuous_projection( old );
+        clear_avatar();
+    } );
+    avatar &who = get_avatar();
+    who.set_wielded_item( item( itype_id( "fire_ax" ) ) );
+    auto held = who.get_wielded_item();
+    const efftype_id down( "downed" );
+    for( bool realtime : { false, true } ) {
+        tracker.set_continuous_projection( realtime );
+        monster zed( mtype_id( "mon_zombie" ) );
+        damage_instance damage( damage_type_id( "bash" ), 12 );
+        int cost = 150;
+        who.perform_technique( matec_id( "SWEEP" ).obj(), zed, damage, cost, held );
+        REQUIRE( zed.has_effect( down ) );
+        if( !realtime ) {
+            CHECK( zed.get_effect_dur( down ) >= 1_turns );
+            CHECK( zed.get_effect_dur( down ) <= 2_turns );
+            CHECK_FALSE( weapon_mode::timed( zed, "downed" ) );
+        } else {
+            REQUIRE( zed.get_effect_dur( down ) == 4_turns );
+            zed.Creature::process_effects();
+            CHECK( zed.get_effect_dur( down ) == 4_turns );
+            weapon_mode::advance( zed, std::chrono::milliseconds( 3950 ) );
+            CHECK( zed.has_effect( down ) );
+            weapon_mode::advance( zed, std::chrono::milliseconds( 50 ) );
+            CHECK_FALSE( zed.has_effect( down ) );
+            CHECK_FALSE( weapon_mode::timed( zed, "downed" ) );
         }
     }
 }

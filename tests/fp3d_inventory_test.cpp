@@ -1,4 +1,7 @@
 #include "fp3d_inventory.h"
+#include "fp3d_drink.h"
+#include "realtime_creature_progress.h"
+#include "fp3d_attack_bar.h"
 #include "fp3d_placement.h"
 #include "fp3d_hotbar.h"
 #include "fp3d_peer_inventory.h"
@@ -38,6 +41,7 @@
 #include "calendar.h"
 #include "character_martial_arts.h"
 #include "mission.h"
+#include "mission_companion.h"
 #include "relic.h"
 #include "magic.h"
 #include "cata_scope_helpers.h"
@@ -64,7 +68,9 @@
 #include "event.h"
 #include "event_bus.h"
 #include "npc.h"
+#include "skill.h"
 #include "npc_orders.h"
+#include "realtime_messages.h"
 #include "output.h"
 #include "overmapbuffer.h"
 #include "overmap.h"
@@ -88,6 +94,291 @@
 #include "vpart_position.h"
 #include "units.h"
 #include "weather.h"
+
+TEST_CASE( "realtime_walking_and_waiting_do_not_publish_action_bars", "[creature_bar]" )
+{
+    using namespace realtime;
+    using namespace std::chrono_literals;
+    clear_map();
+    clear_avatar();
+    clear_npcs();
+    set_time_to_day();
+    map &here = get_map();
+    avatar &host = get_avatar();
+    host.setpos( here, tripoint_bub_ms( 65, 65, 0 ) );
+    auto &zombie = spawn_test_monster( "mon_zombie", tripoint_bub_ms( 70, 65, 0 ) );
+    zombie.realtime_next_decision = 250ms;
+    host.recalc_sight_limits();
+    here.build_map_cache( 0, true );
+    here.update_visibility_cache( 0 );
+    native_player_simulation sim( *g, here, host, get_creature_tracker(), get_weather(),
+                                  get_timed_events(), get_scent(), player_id{ 1 }, 30 );
+    const auto start = zombie.pos_abs();
+    for( int tick = 1; tick <= 40; ++tick ) {
+        sim.step( 50ms, {} );
+        CHECK_FALSE( creature_progress::get( zombie.realtime_entity_id() ) );
+    }
+    CHECK( zombie.pos_abs() != start );
+}
+
+TEST_CASE( "realtime_creature_progress_reaches_the_observer", "[creature_bar]" )
+{
+    using namespace realtime;
+    using namespace fp3d_multiplayer;
+    using namespace std::chrono_literals;
+    clear_map();
+    clear_avatar();
+    clear_npcs();
+    set_time_to_day();
+    map &here = get_map();
+    avatar &host = get_avatar();
+    host.setpos( here, tripoint_bub_ms( 65, 65, 0 ) );
+    auto &zombie = spawn_test_monster( "mon_zombie", tripoint_bub_ms( 66, 65, 0 ) );
+    host.recalc_sight_limits();
+    here.build_map_cache( 0, true );
+    here.update_visibility_cache( 0 );
+    native_player_simulation sim( *g, here, host, get_creature_tracker(), get_weather(),
+                                  get_timed_events(), get_scent(), player_id{ 1 }, 30 );
+    peer_view client;
+    creature_frame previous;
+    for( int tick = 1; tick <= 40; ++tick ) {
+        sim.step( 50ms, {} );
+        const auto id = zombie.realtime_entity_id();
+        const auto local = creature_progress::get( id );
+        if( !local ) {
+            continue;
+        }
+        const auto frame = creature_frame::capture( host, tick );
+        REQUIRE( client.apply_creatures( frame.encode( previous ) ) );
+        REQUIRE( client.creatures.count( id ) );
+        const auto remote = client.creatures.at( id ).action_progress;
+        REQUIRE( remote );
+        CHECK( std::abs( *remote - *local ) <= .0051f );
+        if( previous.tick ) {
+            CHECK( frame.rows.at( id ) != previous.rows.at( id ) );
+            creature_progress::begin_step( zombie.realtime_next_decision );
+            const auto idle = creature_frame::capture( host, tick + 1 );
+            REQUIRE( client.apply_creatures( idle.encode( frame ) ) );
+            CHECK_FALSE( client.creatures.at( id ).action_progress );
+            return;
+        }
+        previous = frame;
+    }
+    FAIL( "No two active simulation steps were observed" );
+}
+
+TEST_CASE( "ordinary_melee_telegraphs_before_resolving_for_each_player", "[creature_bar]" )
+{
+    using namespace realtime;
+    using namespace fp3d_multiplayer;
+    using namespace std::chrono_literals;
+    const int mode = GENERATE( 0, 1, 2 );
+    const bool retreat = GENERATE( false, true );
+    CAPTURE( mode, retreat );
+    clear_map();
+    clear_avatar();
+    clear_npcs();
+    set_time_to_day();
+    map &here = get_map();
+    avatar &host = get_avatar();
+    avatar guest;
+    guest.set_body();
+    guest.normalize();
+    guest.setID( character_id( 87352 ) );
+    guest.name = "Observer";
+    host.setpos( here, tripoint_bub_ms( mode == 2 ? 61 : 65, 65, 0 ) );
+    guest.setpos( here, tripoint_bub_ms( mode == 2 ? 65 : 61, 65, 0 ) );
+    auto &zombie = spawn_test_monster( "mon_zombie", tripoint_bub_ms( 66, 65, 0 ) );
+    for( const auto &entry : zombie.type->special_attacks ) {
+        zombie.disable_special( entry.first );
+    }
+    host.recalc_sight_limits();
+    guest.recalc_sight_limits();
+    here.build_map_cache( 0, true );
+    here.update_visibility_cache( 0 );
+    native_player_simulation sim( *g, here, host, get_creature_tracker(), get_weather(),
+                                  get_timed_events(), get_scent(), player_id{ 1 }, 30 );
+    if( mode ) {
+        REQUIRE( sim.attach_guest( player_id{ 2 }, guest, 0 ) );
+    }
+    on_out_of_scope detach( [&] {
+        if( mode ) {
+            sim.detach_guest( player_id{ 2 } );
+        }
+    } );
+    peer_view client;
+    creature_frame previous;
+    bool started = false;
+    const efftype_id attempted( "hit_by_player" );
+    for( int tick = 1; tick <= 60; ++tick ) {
+        player_command cmd;
+        cmd.sequence = tick;
+        cmd.movement.x = started && retreat ? -1 : 0;
+        sim.step( 50ms, { { player_id{ mode == 2 ? 2u : 1u }, cmd } } );
+        const auto id = zombie.realtime_entity_id();
+        const bool winding = creature_progress::winding_up( id );
+        if( !started && !winding ) {
+            continue;
+        }
+        if( mode ) {
+            const auto frame = creature_frame::capture( guest, tick );
+            REQUIRE( client.apply_creatures( frame.encode( previous ) ) );
+            REQUIRE( client.creatures.count( id ) );
+            CHECK( client.creatures.at( id ).melee_windup == winding );
+            REQUIRE( client.creatures.at( id ).action_progress );
+            previous = frame;
+        }
+        if( winding ) {
+            started = true;
+            CHECK_FALSE( zombie.has_effect( attempted ) );
+        } else {
+            CHECK( creature_progress::get( id ).has_value() );
+            CHECK( zombie.has_effect( attempted ) == !retreat );
+            return;
+        }
+    }
+    FAIL( "Expected windup followed by recovery" );
+}
+
+TEST_CASE( "creature_action_bar_tracks_elapsed_cost_and_blue_pixels", "[creature_bar]" )
+{
+    using namespace std::chrono_literals;
+    namespace progress = realtime::creature_progress;
+    on_out_of_scope clear( [] { progress::actions.clear(); } );
+    progress::cooldown( 1, 100ms, 1100ms );
+    CHECK( progress::get( 1 ) == 0.f );
+    progress::begin_step( 600ms );
+    REQUIRE( progress::get( 1 ) == .5f );
+    SDL_Surface *surface = SDL_CreateSurface( 120, 80, SDL_PIXELFORMAT_RGBA32 );
+    REQUIRE( surface );
+    on_out_of_scope release( [&] { SDL_DestroySurface( surface ); } );
+    SDL_Renderer *renderer = SDL_CreateSoftwareRenderer( surface );
+    REQUIRE( renderer );
+    on_out_of_scope close( [&] { SDL_DestroyRenderer( renderer ); } );
+    fp3d_attack_bar::draw( renderer, { 0, 0, 120, 80 }, 60, 40, 64, progress::get( 1 ) );
+    SDL_RenderPresent( renderer );
+    Uint8 r, g, b, a;
+    REQUIRE( SDL_ReadSurfacePixel( surface, 50, 49, &r, &g, &b, &a ) );
+    CHECK( r == 57 );
+    CHECK( g == 160 );
+    CHECK( b == 255 );
+    REQUIRE( SDL_ReadSurfacePixel( surface, 70, 49, &r, &g, &b, &a ) );
+    CHECK( b == 42 );
+    fp3d_attack_bar::draw( renderer, { 0, 0, 120, 80 }, 60, 40, 64, .5f, true );
+    SDL_RenderPresent( renderer );
+    REQUIRE( SDL_ReadSurfacePixel( surface, 50, 49, &r, &g, &b, &a ) );
+    CHECK( r == 255 );
+    CHECK( g == 184 );
+    REQUIRE( SDL_ReadSurfacePixel( surface, 68, 49, &r, &g, &b, &a ) );
+    CHECK( r == 246 );
+    CHECK( g == 55 );
+    progress::begin_step( 1100ms );
+    CHECK_FALSE( progress::get( 1 ) );
+}
+
+TEST_CASE( "drink_from_a_sealed_can_without_wielding_it", "[fp3d_drink]" )
+{
+    using namespace realtime;
+    using namespace fp3d_multiplayer;
+    using namespace std::chrono_literals;
+    clear_map();
+    clear_avatar();
+    clear_npcs();
+    set_time_to_day();
+    auto &here = get_map();
+    auto &host = get_avatar();
+    host.setpos( here, tripoint_bub_ms( 63, 65, 0 ) );
+    avatar guest;
+    guest.set_body();
+    guest.normalize();
+    guest.setID( character_id( 87352 ) );
+    guest.name = "Drinker";
+    guest.setpos( here, tripoint_bub_ms( 64, 65, 0 ) );
+    const int mode = GENERATE( 0, 1, 2 );
+    const std::string kind = GENERATE( "beer", "cola" );
+    CAPTURE( mode, kind );
+    avatar &who = mode == 2 ? guest : host;
+    REQUIRE( who.wear_item( item( itype_id( "backpack" ) ), false ) );
+    who.set_wielded_item( item( itype_id( "baton" ) ) );
+    const auto hand = who.get_wielded_item();
+    item liquid( itype_id( kind ), calendar::turn, 1 );
+    liquid.set_item_temperature( units::from_kelvin( 295 ) );
+    item vessel( itype_id( "can_drink" ) );
+    REQUIRE( vessel.put_in( liquid, pocket_type::CONTAINER ).success() );
+    REQUIRE( vessel.get_all_contained_pockets().front()->seal() );
+    auto can = who.i_add( vessel );
+    REQUIRE( can );
+    REQUIRE( can.has_parent() );
+    can->realtime_item_id = 87353;
+    here.build_map_cache( 0, true );
+    here.update_visibility_cache( 0 );
+    std::optional<native_player_simulation> sim;
+    const player_id remote{ 2 };
+    if( mode ) {
+        sim.emplace( *g, here, host, get_creature_tracker(), get_weather(),
+                     get_timed_events(), get_scent(), player_id{ 1 }, 30 );
+    }
+    if( mode == 2 ) {
+        REQUIRE( sim->attach_guest( remote, guest, 0 ) );
+    }
+    on_out_of_scope detach( [&] {
+        if( mode == 2 ) {
+            sim->detach_guest( remote );
+        }
+    } );
+    REQUIRE( fp3d_inventory::contained_drink( can, who ) );
+    REQUIRE( can->any_pockets_sealed() );
+    const auto options = fp3d_inventory::use_options( can, who, here, mode != 0 );
+    REQUIRE( std::any_of( options.begin(), options.end(), []( const auto &o ) {
+        return o.enabled && o.method == fp3d_inventory::drink_contents;
+    } ) );
+    if( mode == 2 ) {
+        inventory_session server;
+        inventory_snapshot panel;
+        REQUIRE( panel.read( server.handle( guest, here, "open" ) ) );
+        auto row = std::find_if( panel.details.begin(), panel.details.end(), []( const auto &d ) {
+            return d.sprite == "can_drink";
+        } );
+        REQUIRE( row != panel.details.end() );
+        REQUIRE( ( row->actions & inventory_snapshot::detail::drink ) != 0 );
+        panel.request( row - panel.details.begin(), "consume" );
+        server.next_request = {};
+        inventory_snapshot reply;
+        REQUIRE( reply.read( server.handle( guest, here, panel.pending ) ) );
+        REQUIRE( reply.activity_started );
+    } else {
+        fp3d_inventory::operation action;
+        action.kind = fp3d_inventory::operation_kind::use;
+        action.items.emplace_back( can, 1 );
+        action.use_method = fp3d_inventory::drink_contents;
+        REQUIRE( fp3d_inventory::execute( action, who, here ) );
+    }
+    REQUIRE( who.activity.id() == activity_id( "ACT_CONSUME" ) );
+    REQUIRE( can->any_pockets_sealed() );
+    SECTION( "cancel leaves the original seal and serving intact" ) {
+        who.cancel_activity();
+        CHECK( can->any_pockets_sealed() );
+        CHECK( can->only_item().charges == 1 );
+    }
+    SECTION( "finish leaves an empty can and applies the native effect" ) {
+        if( mode == 2 ) {
+            for( int i = 0; i < 200 && who.activity; ++i ) {
+                sim->step( 50ms, {} );
+            }
+        } else {
+            who.activity.moves_left = 0;
+            who.activity.do_turn( who );
+        }
+        REQUIRE( can );
+        CHECK( can->empty() );
+        CHECK_FALSE( can->any_pockets_sealed() );
+        CHECK( who.has_effect( efftype_id( "drunk" ) ) == ( kind == "beer" ) );
+        if( mode == 2 ) {
+            CHECK_FALSE( host.has_effect( efftype_id( "drunk" ) ) );
+        }
+    }
+    CHECK( who.get_wielded_item() == hand );
+}
 
 TEST_CASE( "guest_mission_giver_approaches_and_rewards_the_actual_assignee",
            "[mp_mission][mp_turnin]" )
@@ -1323,6 +1614,17 @@ TEST_CASE( "guest_water_extraction_binds_source_and_all_selected_vessels",
     REQUIRE( nearby );
     nearby->realtime_item_id = id++;
     nearby->set_var( "item_label", "East vessel" );
+    auto *car = here.add_vehicle( vproto_id( "none" ), origin + tripoint_rel_ms::west, 0_degrees, 0, 0, false );
+    REQUIRE( car );
+    const on_out_of_scope cleanup( [&] { here.destroy_vehicle( car ); } );
+    REQUIRE( car->install_part( here, point_rel_ms::zero, vpart_id( "frame" ) ) >= 0 );
+    const int tank = car->install_part( here, point_rel_ms::zero, vpart_id( "tank_test" ) );
+    REQUIRE( tank >= 0 );
+    car->is_locked = false;
+    const auto keg = origin + tripoint_rel_ms::north;
+    const auto ground = origin + tripoint_rel_ms::south;
+    here.furn_set( keg, furn_str_id( "f_wood_keg" ) );
+    here.rebuild_vehicle_level_caches();
     here.build_map_cache( 0, true );
     here.update_visibility_cache( 0 );
     native_player_simulation sim( *g, here, host, get_creature_tracker(), get_weather(),
@@ -1368,7 +1670,7 @@ TEST_CASE( "guest_water_extraction_binds_source_and_all_selected_vessels",
     REQUIRE( menu.extraction->selected == 1 );
     send( "bionic_water_page", 1 );
     REQUIRE( menu.extraction );
-    REQUIRE( menu.target_sites.size() == 3 );
+    REQUIRE( menu.target_sites.size() > 3 );
     CHECK( menu.extraction->selected == 1 );
     choose( "East vessel" );
     REQUIRE( menu.extraction );
@@ -1383,6 +1685,71 @@ TEST_CASE( "guest_water_extraction_binds_source_and_all_selected_vessels",
         return count;
     };
     const int before = guest.get_moves();
+    const auto choose_site = [&]( const std::string &label ) {
+        CAPTURE( menu.target_sites, label );
+        const auto found = std::find_if( menu.target_sites.begin(), menu.target_sites.end(),
+        [&]( const auto &row ) { return row.find( label ) != std::string::npos; } );
+        REQUIRE( found != menu.target_sites.end() );
+        send( "bionic_target", static_cast<int>( found - menu.target_sites.begin() ) );
+        REQUIRE( menu.extraction );
+        REQUIRE( menu.extraction->selected == 3 );
+    };
+    SECTION( "the mounted tank receives only the remainder after both bottles" ) {
+        choose_site( "Vehicle tank" );
+        SECTION( "an unlocked stationary tank is charged the native refill cost" ) {
+            const auto request = send( "bionic_fill", 0 );
+            CHECK( count_water() == 2 );
+            CHECK( car->part( tank ).ammo_remaining() == 1 );
+            CHECK( car->part( tank ).ammo_current() == itype_id( "water_clean" ) );
+            CHECK( corpse->get_var( "remaining_water", -1 ) == 0 );
+            CHECK( guest.get_power_level() == initial - extractor->power_activate );
+            CHECK( guest.get_moves() == before - 1200 );
+            server.next_request = {};
+            server.handle( guest, here, request );
+            CHECK( car->part( tank ).ammo_remaining() == 1 );
+            CHECK( guest.get_power_level() == initial - extractor->power_activate );
+        }
+        SECTION( "locking the vehicle invalidates the entire selection" ) {
+            car->is_locked = true;
+            send( "bionic_fill", 0 );
+            CHECK( count_water() == 0 );
+            CHECK( car->part( tank ).ammo_remaining() == 0 );
+            CHECK( guest.get_power_level() == initial );
+            CHECK( guest.get_moves() == before );
+        }
+        SECTION( "a changed tank level invalidates the offer even with room left" ) {
+            REQUIRE( car->part( tank ).ammo_set( itype_id( "water_clean" ), 1 ) == 1 );
+            send( "bionic_fill", 0 );
+            CHECK( count_water() == 0 );
+            CHECK( guest.get_power_level() == initial );
+            CHECK( corpse->get_var( "remaining_water", -1 ) == 5 );
+        }
+    }
+    SECTION( "a fixed keg or a chosen ground tile receives the remaining charge" ) {
+        const bool use_keg = GENERATE( true, false );
+        const auto tile = use_keg ? keg : ground;
+        choose_site( use_keg ? "Keg" : "Pour on ground · 5 (+0,+1)" );
+        SECTION( "transfer to the chosen square" ) {
+            send( "bionic_fill", 0 );
+            auto stack = here.i_at( tile );
+            REQUIRE( stack.size() == 1 );
+            CHECK( stack.only_item().typeId() == itype_id( "water_clean" ) );
+            CHECK( stack.only_item().charges == 1 );
+            CHECK( count_water() == 2 );
+            CHECK( guest.get_moves() == before - 300 );
+            CHECK( guest.get_power_level() == initial - extractor->power_activate );
+            CHECK( corpse->get_var( "remaining_water", -1 ) == 0 );
+        }
+        SECTION( "a replaced fixture invalidates all destinations before activation" ) {
+            here.furn_set( tile, use_keg ? furn_str_id( "f_null" ) : furn_str_id( "f_wood_keg" ) );
+            send( "bionic_fill", 0 );
+            CHECK( count_water() == 0 );
+            CHECK( here.i_at( tile ).empty() );
+            CHECK( guest.get_moves() == before );
+            CHECK( guest.get_power_level() == initial );
+            CHECK( corpse->get_var( "remaining_water", -1 ) == 5 );
+        }
+    }
     SECTION( "two containers share one activation and a replay cannot extract twice" ) {
         const auto request = send( "bionic_fill", 0 );
         CHECK_FALSE( menu.extraction );
@@ -2383,7 +2750,7 @@ TEST_CASE( "guest_item_menus_keep_late_kits_bound_to_their_own_actions", "[mp_it
 }
 
 TEST_CASE( "guest_faction_contact_requires_the_saved_leader_and_a_live_channel",
-           "[mp_records][mp_npc][mp_contact]" )
+           "[mp_records][mp_npc][mp_contact][mp_follower_trip]" )
 {
     using namespace fp3d_multiplayer;
     using namespace realtime;
@@ -2401,9 +2768,10 @@ TEST_CASE( "guest_faction_contact_requires_the_saved_leader_and_a_live_channel",
     guest.name = "Scout";
     guest.setpos( here, tripoint_bub_ms( 65, 65, 0 ) );
     guest.recalc_sight_limits();
-    const bool radio = GENERATE( false, true );
-    CAPTURE( radio );
-    npc &person = spawn_npc( point_bub_ms( radio ? 96 : 70, 65 ), "test_talker" );
+    const int range = GENERATE( 1, 5, 31 );
+    const bool radio = range == 31;
+    CAPTURE( range );
+    npc &person = spawn_npc( point_bub_ms( 65 + range, 65 ), "test_talker" );
     const auto id = person.getID();
     const on_out_of_scope cleanup( [&] {
         g->remove_npc_follower( id );
@@ -2413,6 +2781,7 @@ TEST_CASE( "guest_faction_contact_requires_the_saved_leader_and_a_live_channel",
     person.set_attitude( NPCATT_FOLLOW );
     person.chatbin.talk_friend = "TALK_FRIEND";
     person.chatbin.talk_radio = "TALK_RADIO";
+    person.chatbin.talk_friend_guard = "TALK_FRIEND_GUARD";
     person.set_skill_level( skill_id( "fabrication" ), 10 );
     g->add_npc_follower( id );
     item radio_set( itype_id( "two_way_radio" ) );
@@ -2450,11 +2819,146 @@ TEST_CASE( "guest_faction_contact_requires_the_saved_leader_and_a_live_channel",
         REQUIRE( menu.read_zones( poll() ) );
     }
     REQUIRE( menu.records.contacts.count( id.get_value() ) == 1 );
+    auto call_time = 2s;
     const auto call = [&]( std::uint64_t step, const std::string &action, int option = -1 ) {
         server.next_request = {};
         return server.handle( guest, here, dialogue_request( menu.revision, step, action,
-                              option, id.get_value() ), {}, 2s );
+                              option, id.get_value() ), {}, call_time );
     };
+    const auto choose = [&]( const std::string &wire, const std::string &text ) {
+        CAPTURE( wire, text );
+        REQUIRE( wire.find( "talk:{" ) == 0 );
+        const auto response = json_loader::from_string( wire.substr( 5 ) ).get_object();
+        response.allow_omitted_members();
+        const auto rows = response.get_string_array( "lines" );
+        const auto found = std::find_if( rows.begin(), rows.end(), [&]( const std::string &line ) {
+            return line.find( text ) != std::string::npos;
+        } );
+        REQUIRE( found != rows.end() );
+        return static_cast<int>( found - rows.begin() );
+    };
+    if( !radio ) {
+        SECTION( "spoken orders let the same leader post and recall a guard" ) {
+            const std::string suffix = GENERATE( "", "_Luo", "_Liam" );
+            CAPTURE( suffix );
+            person.chatbin.talk_friend = "TALK_FRIEND" + suffix;
+            person.chatbin.talk_friend_guard = "TALK_FRIEND_GUARD" + suffix;
+            const auto start = call( menu.zone_revision, "contact" );
+            const auto orders = call( 1, "CONFIRM", choose( start, "something I want you to do" ) );
+            const auto posted = call( 2, "CONFIRM", choose( orders, "Guard this position" ) );
+            REQUIRE( person.is_guarding() );
+            REQUIRE_FALSE( person.maybe_get_value( "mp_follow_player" ) );
+            REQUIRE( person.maybe_get_value( "mp_guard_player" ) );
+            CHECK( person.get_value( "mp_guard_player" ).dbl() == guest.getID().get_value() );
+            const int recall = choose( posted, "come with me" );
+            SECTION( "recall stays bound to the guest and a replay is inert" ) {
+                const auto following = call( 3, "CONFIRM", recall );
+                REQUIRE( following.find( "talk:{" ) == 0 );
+                CHECK( person.is_following() );
+                CHECK( npc_orders::leader( person ) == &guest );
+                CHECK_FALSE( person.maybe_get_value( "mp_guard_player" ) );
+                call( 3, "CONFIRM", recall );
+                CHECK( npc_orders::leader( person ) == &guest );
+            }
+            SECTION( "the same order is available after reopening contact" ) {
+                CHECK( call( 3, "QUIT" ).find( "talk:end:" ) == 0 );
+                call_time += 2s;
+                inventory_snapshot fresh;
+                REQUIRE( fresh.read( server.handle( guest, here, "open", {}, call_time ) ) );
+                menu = std::move( fresh );
+                REQUIRE( menu.records.contacts.count( id.get_value() ) == 1 );
+                const auto contact = call( menu.zone_revision, "contact" );
+                CHECK( call( 1, "CONFIRM", choose( contact, "come with me" ) ).find( "talk:{" ) == 0 );
+                CHECK( npc_orders::leader( person ) == &guest );
+            }
+            SECTION( "a camp assignment invalidates the offered recall" ) {
+                person.assigned_camp = person.pos_abs_omt();
+                CHECK( call( 3, "CONFIRM", recall ).find( "talk:end:" ) == 0 );
+                CHECK( person.is_guarding() );
+                CHECK( person.assigned_camp.has_value() );
+            }
+            SECTION( "an active companion mission cannot be cancelled by an old recall" ) {
+                mission_id job;
+                job.id = Camp_Collect_Firewood;
+                person.set_companion_mission( person.pos_abs_omt(), "FACTION_CAMP", job );
+                CHECK( call( 3, "CONFIRM", recall ).find( "talk:end:" ) == 0 );
+                CHECK( person.has_companion_mission() );
+                CHECK( person.is_guarding() );
+                person.reset_companion_mission();
+            }
+            SECTION( "a reassigned guard cannot be recalled through the old contact" ) {
+                person.set_value( "mp_guard_player", static_cast<double>( host.getID().get_value() ) );
+                CHECK( call( 3, "CONFIRM", recall ).find( "talk:end:" ) == 0 );
+                CHECK( person.is_guarding() );
+            }
+        }
+    }
+    SECTION( "abilities show the contacted follower's real skills without a host window" ) {
+        const auto start = call( menu.zone_revision, "contact" );
+        const auto panel = call( 1, "CONFIRM", choose( start, "about your abilities" ) );
+        CHECK( panel.find( "Encumbrance" ) != std::string::npos );
+        const auto skill = skill_id( "fabrication" )->name();
+        const int row = choose( panel, skill + "  10/" );
+        const auto entry = call( 2, "CONFIRM", row );
+        REQUIRE( entry.find( "talk:{" ) == 0 );
+        const auto data = json_loader::from_string( entry.substr( 5 ) ).get_object();
+        data.allow_omitted_members();
+        CHECK( data.get_string( "history" ).find( skill ) != std::string::npos );
+        const auto back = call( 3, "CONFIRM", choose( entry, "Back" ) );
+        CHECK( choose( back, "about your abilities" ) >= 0 );
+        CHECK( npc_orders::leader( person ) == &guest );
+    }
+    SECTION( "only the current leader can edit live rules and stale clicks do nothing" ) {
+        const auto start = call( menu.zone_revision, "contact" );
+        const auto panel = call( 1, "CONFIRM", choose( start, "work together" ) );
+        const int guns = choose( panel, "ranged weapons" );
+        const bool was_on = person.rules.has_flag( ally_rule::use_guns );
+        CHECK( panel.find( "recharge power CBMs" ) == std::string::npos );
+        SECTION( "toggle, aim, engage, then close without applying the same click twice" ) {
+            const auto updated = call( 2, "CONFIRM", guns );
+            REQUIRE( updated.find( "talk:{" ) == 0 );
+            CHECK( person.rules.has_flag( ally_rule::use_guns ) != was_on );
+            call( 2, "CONFIRM", guns );
+            CHECK( person.rules.has_flag( ally_rule::use_guns ) != was_on );
+            const auto aimed = call( 3, "CONFIRM", choose( updated, "not bother to aim" ) );
+            CHECK( person.rules.aim == aim_rule::SPRAY );
+            const auto passive = call( 4, "CONFIRM", choose( aimed, "unless their life depends on it" ) );
+            CHECK( person.rules.engagement == combat_engagement::NONE );
+            const auto back = call( 5, "CONFIRM", choose( passive, "Back" ) );
+            CHECK( choose( back, "work together" ) >= 0 );
+            CHECK( npc_orders::leader( person ) == &guest );
+        }
+        SECTION( "a concurrent rules change invalidates the page" ) {
+            person.rules.aim = aim_rule::STRICTLY_PRECISE;
+            CHECK( call( 2, "CONFIRM", guns ).find( "talk:end:" ) == 0 );
+            CHECK( person.rules.has_flag( ally_rule::use_guns ) == was_on );
+            CHECK( person.rules.aim == aim_rule::STRICTLY_PRECISE );
+        }
+        SECTION( "losing the leader binding invalidates the page even face to face" ) {
+            person.remove_value( "mp_follow_player" );
+            CHECK( call( 2, "CONFIRM", guns ).find( "talk:end:" ) == 0 );
+            CHECK( person.rules.has_flag( ally_rule::use_guns ) == was_on );
+        }
+        SECTION( "reset requires separate confirmation" ) {
+            const auto changed = call( 2, "CONFIRM", choose( panel, "not bother to aim" ) );
+            const auto confirm = call( 3, "CONFIRM", choose( changed, "Default ALL" ) );
+            CHECK( person.rules.aim == aim_rule::SPRAY );
+            const auto cancelled = call( 4, "CONFIRM", choose( confirm, "Cancel" ) );
+            CHECK( person.rules.aim == aim_rule::SPRAY );
+            const auto again = call( 5, "CONFIRM", choose( cancelled, "Default ALL" ) );
+            CHECK( call( 6, "CONFIRM", choose( again, "Default ALL" ) ).find( "talk:{" ) == 0 );
+            CHECK( person.rules.aim == npc_follower_rules().aim );
+        }
+    }
+    SECTION( "implanted allies expose both CBM rule groups" ) {
+        person.add_bionic( bionic_id( "bio_power_storage" ) );
+        const auto start = call( menu.zone_revision, "contact" );
+        const auto panel = call( 1, "CONFIRM", choose( start, "work together" ) );
+        const auto updated = call( 2, "CONFIRM", choose( panel, "90% of total power" ) );
+        CHECK( person.rules.cbm_recharge == cbm_recharge_rule::CBM_RECHARGE_ALL );
+        CHECK( call( 3, "CONFIRM", choose( updated, "reserve 100%" ) ).find( "talk:{" ) == 0 );
+        CHECK( person.rules.cbm_reserve == cbm_reserve_rule::CBM_RESERVE_ALL );
+    }
     SECTION( "another leader invalidates an offered contact" ) {
         person.remove_value( "mp_follow_player" );
         CHECK( call( menu.zone_revision, "contact" ).find( "talk:end:" ) == 0 );
@@ -2474,6 +2978,131 @@ TEST_CASE( "guest_faction_contact_requires_the_saved_leader_and_a_live_channel",
         CHECK( call( 1, "keep" ).find( "talk:end:" ) == 0 );
         CHECK( person.is_following() );
         CHECK_FALSE( npc_orders::speaking( person ) );
+    }
+    SECTION( "travel previews stay personal until a matching order is confirmed" ) {
+        const auto from = person.pos_abs_omt();
+        const auto goal = from + point( 2, 0 );
+        const auto middle = from + point( 1, 0 );
+        const auto camp_pos = from + point( 0, 1 );
+        const auto before = overmap_buffer.ter( goal );
+        const auto old_middle = overmap_buffer.ter( middle );
+        const auto old_camp = overmap_buffer.ter( camp_pos );
+        const auto sight = overmap_buffer.seen( camp_pos );
+        const auto cell = overmap_buffer.get_existing_om_global( camp_pos );
+        REQUIRE( cell.om );
+        REQUIRE_FALSE( overmap_buffer.find_camp( camp_pos.xy() ) );
+        basecamp camp( "Scout station", camp_pos );
+        camp.set_owner( guest.get_faction()->id );
+        overmap_buffer.add_camp( camp );
+        const on_out_of_scope reset( [&] {
+            if( const auto found = overmap_buffer.find_camp( camp_pos.xy() ) ) {
+                basecamp copy = **found;
+                overmap_buffer.remove_camp( copy );
+            }
+            overmap_buffer.ter_set( goal, before );
+            overmap_buffer.ter_set( middle, old_middle );
+            overmap_buffer.ter_set( camp_pos, old_camp );
+            cell.om->set_seen( cell.local, sight, true );
+        } );
+        for( const auto &tile : { goal, middle, camp_pos } ) {
+            overmap_buffer.ter_set( tile, oter_str_id( "road_nesw" ).id() );
+        }
+        overmap_buffer.set_seen( camp_pos, om_vision_level::full );
+        guest.camps.insert( camp_pos );
+        guest.omt_path = { goal, middle };
+        const auto start = call( menu.zone_revision, "contact" );
+        const auto choices = call( 1, "CONFIRM", choose( start, "Please go to this location" ) );
+        if( radio ) {
+            CHECK( choose( choices, "My current location" ) > 0 );
+        }
+        const int destination = choose( choices, "My destination" );
+        const int station = choose( choices, "Scout station" );
+        const auto previous_goal = person.goal;
+        const auto previous_path = person.omt_path;
+        const auto unchanged = [&] {
+            CHECK( person.goal == previous_goal );
+            CHECK( person.omt_path == previous_path );
+            CHECK( person.is_following() );
+        };
+        SECTION( "owner confirms a route only after seeing the estimate" ) {
+            const auto preview = call( 2, "CONFIRM", destination );
+            CHECK( preview.find( "Tiles to travel" ) != std::string::npos );
+            const auto quote = json_loader::from_string( preview.substr( 5 ) ).get_object();
+            quote.allow_omitted_members();
+            std::vector<tripoint_abs_omt> route;
+            REQUIRE( quote.read( "travel_route", route ) );
+            REQUIRE( route.size() >= 2 );
+            CHECK( route.front() == goal );
+            CHECK( route.back() == from );
+            inventory_snapshot preview_map;
+            preview_map.revision = menu.revision;
+            preview_map.map_center = from;
+            preview_map.map_radius = 4;
+            const auto atlas = server.handle( guest, here, preview_map.atlas_request(), { from }, 2s );
+            REQUIRE( preview_map.read_atlas( atlas ) );
+            CHECK( preview_map.atlas.count( from ) );
+            CHECK_FALSE( preview_map.atlas.count( goal ) );
+            unchanged();
+            const auto answer = call( 3, "CONFIRM", choose( preview, "Confirm route" ) );
+            CAPTURE( answer );
+            CHECK( ( answer.find( "ten-four" ) != std::string::npos ) == radio );
+            REQUIRE( person.is_travelling() );
+            REQUIRE_FALSE( person.omt_path.empty() );
+            CHECK( person.goal == goal );
+            CHECK( person.omt_path.front() == goal );
+            CHECK( person.maybe_get_value( "mp_follow_player" ) );
+            CHECK( call( 3, "CONFIRM", 1 ) == answer );
+            CHECK( person.is_travelling() );
+            call( 4, "QUIT" );
+            std::string report;
+            follower_contact( guest, person, here, &report );
+            CHECK_FALSE( report.empty() );
+            std::string unrelated;
+            CHECK( follower_contact( host, person, here, &unrelated ) == 0 );
+            CHECK( unrelated.empty() );
+            if( radio ) {
+                person.setpos( here, tripoint_bub_ms( 114, 65, 0 ) );
+                person.goal = person.pos_abs_omt();
+                // Earlier inventory and conversation messages share this queue.
+                // Check that none of them reported a premature arrival.
+                while( const auto *notice = realtime::guest_notice( guest ) ) {
+                    CAPTURE( *notice );
+                    REQUIRE( notice->find( "arrived" ) == std::string::npos );
+                    realtime::consume_guest_notice( guest );
+                }
+                person.reach_omt_destination();
+                REQUIRE( person.is_guarding() );
+                REQUIRE( realtime::guest_notice( guest ) );
+                CHECK( realtime::guest_notice( guest )->find( "arrived" ) != std::string::npos );
+                CHECK_FALSE( realtime::guest_notice( host ) );
+                realtime::consume_guest_notice( guest );
+            }
+        }
+        SECTION( "a different active destination is never substituted" ) {
+            const auto preview = call( 2, "CONFIRM", destination );
+            guest.omt_path = { middle };
+            CHECK( call( 3, "CONFIRM", choose( preview, "Confirm route" ) ).find( "talk:end:" ) == 0 );
+            unchanged();
+        }
+        SECTION( "the follower must still belong to this player" ) {
+            const auto preview = call( 2, "CONFIRM", destination );
+            person.remove_value( "mp_follow_player" );
+            CHECK( call( 3, "CONFIRM", choose( preview, "Confirm route" ) ).find( "talk:end:" ) == 0 );
+            unchanged();
+        }
+        SECTION( "camp ownership and knowledge are rechecked" ) {
+            const auto preview = call( 2, "CONFIRM", station );
+            const auto found = overmap_buffer.find_camp( camp_pos.xy() );
+            REQUIRE( found );
+            ( *found )->set_owner( faction_id( "no_faction" ) );
+            CHECK( call( 3, "CONFIRM", choose( preview, "Confirm route" ) ).find( "talk:end:" ) == 0 );
+            unchanged();
+        }
+        SECTION( "cancel never changes the NPC's original route" ) {
+            const auto preview = call( 2, "CONFIRM", station );
+            CHECK( call( 3, "CONFIRM", choose( preview, "Cancel" ) ).find( "talk:end:" ) == 0 );
+            unchanged();
+        }
     }
     if( radio ) {
         SECTION( "a remote guard order keeps the caller's faction report" ) {
@@ -4174,6 +4803,35 @@ TEST_CASE( "guest_fixture_actions_bind_the_room_player_and_original_site",
         REQUIRE( here.i_at( tile ).size() == 1 );
         CHECK( here.i_at( tile ).only_item().charges == 1 );
     }
+    SECTION( "dropping a bag and its contents moves the whole tree once" ) {
+        item bag( itype_id( "backpack" ) );
+        REQUIRE( bag.put_in( item( itype_id( "rock" ) ), pocket_type::CONTAINER ).success() );
+        REQUIRE( guest.wear_item( bag, false ) );
+        guest.set_wielded_item( item( itype_id( "hammer" ) ) );
+        // The isolated session has no admission server to assign stack identities.
+        std::uint64_t id = 91000;
+        for( auto &entry : fp3d_inventory::capture( guest, here, std::nullopt, true ).entries ) {
+            if( !entry.nearby ) {
+                entry.location->realtime_item_id = ++id;
+            }
+        }
+        inventory_snapshot menu;
+        REQUIRE( menu.read( controls.handle( guest, here, "open" ) ) );
+        REQUIRE( menu.details.size() == 3 );
+        const bool stale = GENERATE( false, true );
+        if( stale ) {
+            ++menu.details[2].id;
+        }
+        menu.request( 0, "drop_many", -1, -1, { 0, 1, 2 } );
+        controls.next_request = {};
+        inventory_snapshot after;
+        REQUIRE( after.read( controls.handle( guest, here, menu.pending ) ) );
+        CAPTURE( menu.pending, after.feedback );
+        CHECK( after.feedback.empty() == !stale );
+        CHECK( guest.is_wearing( itype_id( "backpack" ) ) == stale );
+        CHECK( static_cast<bool>( guest.get_wielded_item() ) == stale );
+        CHECK( here.i_at( origin ).size() == ( stale ? 0 : 2 ) );
+    }
     SECTION( "drop worn equipment preserves the contents and cannot be replayed" ) {
         item bag( itype_id( "backpack" ) );
         REQUIRE( bag.put_in( item( itype_id( "rock" ) ), pocket_type::CONTAINER ).success() );
@@ -4311,22 +4969,38 @@ TEST_CASE( "guest_deployment_uses_the_offered_item_and_visible_site", "[mp_deplo
     avatar guest;
     clear_character( guest );
     guest.setID( character_id( 76020 ) );
-    const tripoint_bub_ms feet( 62, 60, 0 );
+    const int scenario = GENERATE( 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13 );
+    CAPTURE( scenario );
+    const bool ledge = scenario >= 11;
+    const tripoint_bub_ms feet( 62, 60, ledge ? 2 : 0 );
     const auto east = feet + point::east;
+    const auto middle = east + tripoint::below;
+    const auto landing = middle + tripoint::below;
+    const on_out_of_scope restore_ledge( [&] {
+        if( ledge ) {
+            here.ter_set( feet, ter_str_id( "t_open_air" ) );
+            here.ter_set( middle, ter_str_id( "t_open_air" ) );
+            here.furn_set( east, furn_str_id::NULL_ID() );
+            here.furn_set( landing, furn_str_id::NULL_ID() );
+        }
+    } );
+    if( ledge ) {
+        here.ter_set( feet, ter_str_id( "t_floor" ) );
+        REQUIRE( here.is_open_air( east ) );
+        REQUIRE( here.is_open_air( middle ) );
+    }
     guest.setpos( here, feet );
     guest.recalc_sight_limits();
     auto &host = get_avatar();
-    host.setpos( here, feet + point( -4, 3 ) );
+    host.setpos( here, tripoint_bub_ms( 58, 63, 0 ) );
     realtime::native_player_simulation sim( *g, here, host, get_creature_tracker(), get_weather(),
                                             get_timed_events(), get_scent(), realtime::player_id{ 1 }, 30 );
     REQUIRE( sim.attach_guest( realtime::player_id{ 2 }, guest, 0 ) );
     fp3d_inventory::hotbar bar;
     const fp3d_inventory::scoped_hotbar use( bar );
-    const int scenario = GENERATE( 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 );
-    CAPTURE( scenario );
     const bool appliance = scenario == 1 || scenario == 2;
     const bool ground = scenario == 2 || scenario == 10;
-    const bool spill = scenario >= 8;
+    const bool spill = scenario >= 8 && !ledge;
     if( spill ) {
         auto &water = here.add_item( east, item( itype_id( "water" ), calendar::turn, 4 ) );
         water.set_item_temperature( units::from_kelvin( 295 ) );
@@ -4346,8 +5020,8 @@ TEST_CASE( "guest_deployment_uses_the_offered_item_and_visible_site", "[mp_deplo
     } else {
         guest.set_wielded_item( kit );
     }
-    here.build_map_cache( 0, true );
-    here.update_visibility_cache( 0 );
+    here.build_map_cache( feet.z(), true );
+    here.update_visibility_cache( feet.z() );
     inventory_session server;
     inventory_snapshot panel;
     REQUIRE( panel.read( server.handle( guest, here, "open" ) ) );
@@ -4370,7 +5044,14 @@ TEST_CASE( "guest_deployment_uses_the_offered_item_and_visible_site", "[mp_deplo
     } );
     REQUIRE( it != menu.sites.end() );
     const auto slot = static_cast<int>( it - menu.sites.begin() );
-    if( scenario == 3 ) {
+    REQUIRE( it->second == ( ledge ? 2 : 0 ) );
+    if( scenario == 12 ) {
+        // The selected cell is unchanged, but a new floor now interrupts the fall.
+        here.ter_set( middle, ter_str_id( "t_floor" ) );
+        here.build_map_cache( feet.z(), true );
+    } else if( scenario == 13 ) {
+        it->second = 0;
+    } else if( scenario == 3 ) {
         here.ter_set( east, ter_str_id( "t_dirt" ) == here.ter( east ).id() ?
                       ter_str_id( "t_floor" ) : ter_str_id( "t_dirt" ) );
     } else if( scenario == 4 ) {
@@ -4390,7 +5071,7 @@ TEST_CASE( "guest_deployment_uses_the_offered_item_and_visible_site", "[mp_deplo
     inventory_snapshot result;
     server.next_request = {};
     REQUIRE( result.read( server.handle( guest, here, options.pending ) ) );
-    const bool placed = scenario < 3 || scenario >= 9;
+    const bool placed = scenario < 3 || ( scenario >= 9 && scenario <= 11 );
     CAPTURE( result.feedback );
     CHECK( result.feedback.empty() == placed );
     CHECK( guest.get_moves() == before - ( placed ? to_moves<int>( spill ? 17_seconds : 2_seconds ) : 0 ) );
@@ -4402,6 +5083,13 @@ TEST_CASE( "guest_deployment_uses_the_offered_item_and_visible_site", "[mp_deplo
     CHECK( ( here.furn( east ).id() == furn_str_id( "f_432gal_drum_rubber" ) ) ==
            ( placed && !appliance ) );
     CHECK( result.deployments.empty() );
+    if( ledge ) {
+        CHECK_FALSE( here.has_furn( landing ) );
+        here.process_falling();
+        CHECK_FALSE( here.has_furn( east ) );
+        CHECK_FALSE( here.has_furn( middle ) );
+        CHECK( ( here.furn( landing ).id() == furn_str_id( "f_432gal_drum_rubber" ) ) == placed );
+    }
 }
 
 TEST_CASE( "guest_large_selection_keeps_all_stack_checks_beyond_a_short_command",

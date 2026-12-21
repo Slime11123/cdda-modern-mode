@@ -1,3 +1,4 @@
+#include "weapon_mode.h"
 #include <algorithm>
 #include <functional>
 #include <memory>
@@ -23,6 +24,7 @@
 #include "martialarts.h"
 #include "messages.h"
 #include "monster.h"
+#include "realtime_grab.h"
 #include "mtype.h"
 #include "output.h"
 #include "pimpl.h"
@@ -71,6 +73,9 @@ bool Character::can_escape_trap( int difficulty, bool manip = false ) const
 
 void Character::try_remove_downed()
 {
+    if( weapon_mode::timed( *this, "downed" ) ) {
+        return;
+    }
 
     /** @EFFECT_DEX increases chance to stand up when knocked down */
     /** @EFFECT_ARM_STR increases chance to stand up when knocked down, slightly */
@@ -234,7 +239,7 @@ bool Character::try_remove_grab( bool attacking )
             monster *grabber = nullptr;
             for( const tripoint_bub_ms loc : surrounding ) {
                 monster *mon = creatures.creature_at<monster>( loc );
-                if( mon && mon->is_grabbing( eff.get_bp().id() ) ) {
+                if( mon && realtime::holds_limb( *mon, *this, eff.get_bp().id() ) ) {
                     add_msg_debug( debugmode::DF_MATTACK, "Grabber %s found", mon->name() );
                     grabber = mon;
                     break;

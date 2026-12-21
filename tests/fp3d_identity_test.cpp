@@ -1167,6 +1167,13 @@ TEST_CASE( "multiplayer_visible_map_delta_and_recovery", "[direct_lobby][mp_view
     CHECK( view.selection_offer.assignment == 29 );
     REQUIRE( view.selection_offer.options.size() == 1 );
     CHECK( view.selection_offer.options.front().first == 1 );
+    REQUIRE( view.apply_poses( packet( R"([],"link_job":29,"link_first":64,"link_more":false,"link_options":[[65,"wire",0,0]])" ) ) );
+    CHECK( view.selection_offer.link_first == 64 );
+    CHECK_FALSE( view.selection_offer.link_more );
+    CHECK( view.selection_offer.options.front().first == 65 );
+    CHECK_FALSE( view.apply_poses( packet( R"([],"link_job":29,"link_first":64,"link_more":false,"link_options":[[1,"old",0,0]])" ) ) );
+    CHECK_FALSE( view.apply_poses( packet( R"([],"link_job":29,"link_first":32,"link_more":true,"link_options":[])" ) ) );
+    CHECK( view.selection_offer.link_first == 64 );
     REQUIRE( view.apply_poses( packet( R"([],"work":["ACT_GAME","playing",0.3,"50",true],"game_job":45,"program":3)" ) ) );
     CHECK( view.program == 3 );
     REQUIRE( view.game_job == 45 );
@@ -6775,7 +6782,8 @@ TEST_CASE( "guest_cable_extensions_move_once_and_only_when_they_fit", "[mp_job][
     const player_id remote{ 2 };
     REQUIRE( sim.attach_guest( remote, guest, 0 ) );
     const on_out_of_scope leave( [&] { sim.detach_guest( remote ); } );
-    vehicle_session session;
+    peer_map controls;
+    auto &session = controls.cabin;
     inventory_session server;
     using kind = vehicle_session::socket::kind;
     const auto open = [&]( kind action ) {
@@ -6800,6 +6808,60 @@ TEST_CASE( "guest_cable_extensions_move_once_and_only_when_they_fit", "[mp_job][
         REQUIRE( row != session.sockets.end() );
         return static_cast<std::uint64_t>( row - session.sockets.begin() + 1 );
     };
+    SECTION( "pages retain the item identity past the original socket limit" ) {
+        REQUIRE( guest.wear_item( item( itype_id( "debug_backpack" ) ), false ) );
+        for( int n = 0; n < 68; ++n ) {
+            auto segment = guest.i_add( item( itype_id( "extension_cable" ) ) );
+            REQUIRE( segment );
+            segment->realtime_item_id = 82000 + n;
+        }
+        open( kind::extend );
+        REQUIRE( session.sockets.size() == 69 );
+        const auto job = guest.activity.realtime_work_id;
+        const auto page = [&]( size_t start, size_t count, bool more ) {
+            std::ostringstream text;
+            JsonOut writer( text );
+            writer.start_object();
+            session.publish_links( guest, here, writer );
+            writer.end_object();
+            const auto obj = json_loader::from_string( text.str() ).get_object();
+            CHECK( obj.get_member( "link_job" ).get_uint64() == job );
+            CHECK( obj.get_member( "link_first" ).get_uint64() == start );
+            CHECK( obj.get_bool( "link_more" ) == more );
+            const auto rows = obj.get_array( "link_options" );
+            REQUIRE( rows.size() == count );
+            CHECK( rows.get_array( 0 )[0].get_uint64() == start + 1 );
+        };
+        int sequence = 0;
+        const auto move = [&]( int from, bool next ) {
+            const auto request = R"({"sequence":)" + std::to_string( ++sequence ) +
+                                 R"(,"assignment":)" + std::to_string( job ) +
+                                 R"(,"link_from":)" + std::to_string( from ) +
+                                 R"(,"link_next":)" + ( next ? "true}" : "false}" );
+            return controls.interact( guest, request, nullptr, nullptr, &sim );
+        };
+        page( 0, 32, true );
+        CHECK_FALSE( move( 0, false ) );
+        REQUIRE( move( 0, true ) );
+        CHECK_FALSE( move( 0, true ) );
+        page( 32, 32, true );
+        REQUIRE( move( 32, false ) );
+        page( 0, 32, true );
+        REQUIRE( move( 0, true ) );
+        REQUIRE( move( 32, true ) );
+        page( 64, 5, false );
+        CHECK_FALSE( move( 64, true ) );
+        CHECK_FALSE( session.connect( guest, here, 1 ) );
+        REQUIRE( guest.activity.realtime_work_id == job );
+        CHECK( cord->cables().empty() );
+        const auto selected = session.sockets.back().part;
+        REQUIRE( session.connect( guest, here, 69 ) );
+        REQUIRE( cord->cables().size() == 1 );
+        CHECK( cord->cables().front()->realtime_item_id == selected );
+        CHECK_FALSE( session.connect( guest, here, 69 ) );
+        CHECK_FALSE( move( 64, false ) );
+        return;
+    }
     const auto choice = open( kind::extend );
     SECTION( "same type replacement" ) {
         extra->realtime_item_id = 81952;
@@ -17137,12 +17199,43 @@ TEST_CASE( "guest_inspection_rechecks_distant_light_and_movement_on_the_authorit
     fp3d_hud::describe_environment( expected, here, tile );
     REQUIRE( expected.size() >= 3 );
     const auto &rows = ui.inspection->lines;
-    REQUIRE( rows.size() >= expected.size() );
+    REQUIRE( rows.size() > expected.size() );
+    CHECK( rows[rows.size() - expected.size() - 1].text == fp3d_hud::area_name( pos ) );
     for( size_t i = 0; i < expected.size(); ++i ) {
         CHECK( rows[rows.size() - expected.size() + i].text == expected[i].text );
     }
+    // A cached inspection must not be reused when only the creature remains visible.
+    auto &sprite = ui.creatures[47];
+    sprite.actor_only = true;
+    sprite.layers = { "mon_cat" };
+    sprite.x = pos.x() + 0.5;
+    sprite.y = pos.y() + 0.5;
+    sprite.z = pos.z();
+    ui.creature_time = std::chrono::steady_clock::now();
+    ui.inspect_tile( pos, true, 47 );
+    REQUIRE( ui.inspection );
+    CHECK_FALSE( ui.inspection->revision );
+    ui.next_look = {};
+    CHECK( ui.look_request().empty() );
+    CHECK( std::none_of( ui.inspection->lines.begin(), ui.inspection->lines.end(),
+    [&]( const auto &line ) { return line.text == fp3d_hud::area_name( pos ) ||
+                                    line.text == expected.back().text; } ) );
+    ui.creatures.clear();
+    ui.inspect_tile( pos, true );
+    const auto pending = ui.look_request();
+    REQUIRE_FALSE( pending.empty() );
+    terrain.next_look = {};
+    const auto delayed = terrain.look( viewer, here, pending );
+    REQUIRE_FALSE( delayed.empty() );
+    const auto accepted = ui.accepted_look;
     terrain.next_look = {};
     cell.changed_at = 8;
+    // The old reply arrives after a terrain delta and before the next request.
+    ui.inspect_tile( pos, true );
+    REQUIRE( ui.inspection );
+    REQUIRE( ui.inspection->revision == 8 );
+    ui.receive_inventory( delayed );
+    CHECK( ui.accepted_look == accepted );
     CHECK( terrain.look( viewer, here, query ).empty() );
     ui.next_look = {};
     ui.inspect_tile( pos, true );
@@ -21078,6 +21171,50 @@ TEST_CASE( "room_toolmod_uses_the_offered_pair_and_work_clock", "[mp_job][mp_too
             CHECK_FALSE( guest.activity );
             CHECK( tool->toolmods().size() == 1 );
         }
+    }
+}
+
+TEST_CASE( "modern_inventory_local_disassembly_and_wielded_use", "[modern_inventory_actions]" )
+{
+    using namespace realtime;
+    clear_map();
+    clear_avatar();
+    clear_npcs();
+    set_time_to_day();
+    auto &here = get_map();
+    auto &who = get_avatar();
+    who.setpos( here, tripoint_bub_ms( 64, 65, 0 ) );
+    here.build_map_cache( 0, true );
+    here.update_visibility_cache( 0 );
+    const bool live = GENERATE( false, true );
+    std::optional<native_player_simulation> sim;
+    if( live ) {
+        sim.emplace( *g, here, who, get_creature_tracker(), get_weather(),
+                     get_timed_events(), get_scent(), player_id{ 1 }, 30 );
+    }
+    fp3d_inventory::operation action;
+    std::string error;
+    SECTION( "disassemble the selected bundle" ) {
+        const override_option silent( "QUERY_DISASSEMBLE", "false" );
+        REQUIRE( who.wear_item( item( itype_id( "debug_backpack" ) ), false ) );
+        REQUIRE( who.i_add( item( itype_id( "test_multitool" ) ) ) );
+        auto bundle = who.i_add( item( itype_id( "test_rag_bundle" ) ) );
+        REQUIRE( bundle );
+        action.kind = fp3d_inventory::operation_kind::disassemble;
+        action.items.emplace_back( bundle, 1 );
+        const bool started = fp3d_inventory::execute( action, who, here, &error );
+        CAPTURE( live, error );
+        REQUIRE( started );
+        CHECK( dynamic_cast<const disassemble_activity_actor *>( who.activity.get_actor() ) != nullptr );
+    }
+    SECTION( "use the wielded baton" ) {
+        who.set_wielded_item( item( itype_id( "baton" ) ) );
+        action.kind = fp3d_inventory::operation_kind::use;
+        action.items.emplace_back( who.get_wielded_item(), 1 );
+        action.use_method = "transform";
+        REQUIRE( fp3d_inventory::is_realtime_native_use( action ) );
+        REQUIRE( fp3d_inventory::execute( action, who, here, &error ) );
+        CHECK( who.get_wielded_item()->typeId() == itype_id( "baton-extended" ) );
     }
 }
 

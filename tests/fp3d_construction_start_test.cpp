@@ -1303,6 +1303,102 @@ TEST_CASE( "live_appliance_installation_commits_once_on_a_clear_site",
     }
 }
 
+TEST_CASE( "guest_builds_a_directed_floodlight_with_an_explicit_world_heading",
+           "[mp_guest_build][mp_directed_lamp]" )
+{
+    using namespace fp3d_multiplayer;
+    using namespace realtime;
+    using namespace std::chrono_literals;
+    restore_on_out_of_scope restore_calendar( calendar::turn );
+    prepare_table_site();
+    auto &here = get_map();
+    auto &host = get_avatar();
+    const auto origin = host.pos_bub( here );
+    const auto tile = origin + tripoint_rel_ms::north;
+    host.setpos( here, origin + tripoint_rel_ms( 3, 0, 0 ) );
+    avatar guest;
+    clear_character( guest );
+    guest.setID( character_id( 76021 ) );
+    guest.setpos( here, origin );
+    guest.recalc_sight_limits();
+    const itype_id lamp( "standing_directed_floodlight" );
+    const construction_str_id stage( "app_standing_directed_floodlight" );
+    here.i_clear( origin );
+    here.add_item_or_charges( origin, item( lamp ) );
+    here.build_map_cache( 0, true );
+    here.update_visibility_cache( 0 );
+    native_player_simulation authority( *g, here, host, get_creature_tracker(), get_weather(),
+                                        get_timed_events(), get_scent(), player_id{ 1 }, 30 );
+    REQUIRE( authority.attach_guest( player_id{ 2 }, guest, 0 ) );
+    on_out_of_scope detach( [&] { authority.detach_guest( player_id{ 2 } ); } );
+    inventory_session server;
+    const int angle = GENERATE( -1, 0, 317, 359, 360 );
+    CAPTURE( angle );
+    const auto submit = [&]( bool resume ) {
+        inventory_snapshot panel;
+        server.next_request = {};
+        REQUIRE( panel.read( server.handle( guest, here, "open" ) ) );
+        const auto send = [&]() {
+            server.next_request = {};
+            return server.handle( guest, here, std::exchange( panel.pending, {} ) );
+        };
+        panel.build_request( -1 );
+        REQUIRE( panel.read_build( send() ) );
+        const auto found = std::find_if( panel.build_catalogue.begin(), panel.build_catalogue.end(),
+        [&]( const auto &p ) { return p.id == stage->group; } );
+        REQUIRE( found != panel.build_catalogue.end() );
+        const int project = static_cast<int>( found - panel.build_catalogue.begin() );
+        panel.build_request( project );
+        REQUIRE( panel.read_build( send() ) );
+        const auto site = std::find_if( server.build_sites.begin(), server.build_sites.end(),
+        [&]( const auto &entry ) { return entry.position == here.get_abs( tile ); } );
+        REQUIRE( site != server.build_sites.end() );
+        const int index = static_cast<int>( site - server.build_sites.begin() );
+        const auto &choice = panel.build_sites.at( index );
+        CHECK( choice.facing == !resume );
+        CHECK( ( choice.progress >= 0 ) == resume );
+        fp3d_construction::peer_decision decision;
+        decision.choices.resize( choice.labels.size(), 0 );
+        decision.degrees = resume ? 90 : angle;
+        decision.confirmed = true;
+        panel.build_request( project, index, decision );
+        inventory_snapshot result;
+        REQUIRE( result.read( send() ) );
+        CHECK_FALSE( host.activity );
+    };
+    submit( false );
+    if( angle < 0 || angle >= 360 ) {
+        CHECK_FALSE( guest.activity );
+        CHECK_FALSE( here.partial_con_at( tile ) );
+        CHECK( amount( here.i_at( origin ), lamp.str() ) == 1 );
+        return;
+    }
+    REQUIRE( guest.activity.id() == activity_id( "ACT_BUILD" ) );
+    REQUIRE( here.partial_con_at( tile ) );
+    REQUIRE( here.partial_con_at( tile )->appliance_degrees == angle );
+    CHECK( amount( here.i_at( origin ), lamp.str() ) == 0 );
+    guest.cancel_activity();
+    authority.step( 50ms, {} );
+    REQUIRE( here.partial_con_at( tile ) );
+    const auto restored = round_trip_site( *here.partial_con_at( tile ) );
+    here.partial_con_remove( tile );
+    here.partial_con_set( tile, restored );
+    submit( true );
+    REQUIRE( guest.activity.id() == activity_id( "ACT_BUILD" ) );
+    REQUIRE( here.partial_con_at( tile ) );
+    CHECK( amount( here.partial_con_at( tile )->components, lamp.str() ) == 1 );
+    CHECK( here.partial_con_at( tile )->appliance_degrees == angle );
+    here.partial_con_at( tile )->counter = 9999999;
+    authority.step( 50ms, {} );
+    CHECK_FALSE( here.partial_con_at( tile ) );
+    const auto mounted = here.veh_at( tile );
+    REQUIRE( mounted );
+    const vehicle &grid = mounted->vehicle();
+    CHECK( grid.part( mounted->part_index() ).info().id == vpart_id( "ap_standing_directed_floodlight" ) );
+    const auto heading = normalize( grid.face.dir() + grid.part( mounted->part_index() ).direction );
+    CHECK( units::to_degrees( heading ) == Approx( angle ) );
+}
+
 TEST_CASE( "live_floodlight_keeps_world_heading_through_save_and_resume",
            "[fp3d][construction][realtime_native][appliance]" )
 {

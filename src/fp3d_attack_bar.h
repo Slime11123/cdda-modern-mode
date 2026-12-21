@@ -43,7 +43,7 @@ inline void draw_monster( SDL_Renderer *renderer, const SDL_FRect &view, float x
 }
 
 inline void draw( SDL_Renderer *renderer, const SDL_FRect &view, float x, float y, float scale,
-                  const std::optional<float> &amount = progress )
+                  const std::optional<float> &amount = progress, bool windup = false )
 {
     if( !amount ) {
         return;
@@ -59,7 +59,16 @@ inline void draw( SDL_Renderer *renderer, const SDL_FRect &view, float x, float 
     SDL_GetRenderDrawColor( renderer, &r, &g, &b, &a );
     SDL_SetRenderDrawColor( renderer, 19, 28, 42, 255 );
     SDL_RenderFillRect( renderer, &track );
-    if( *amount > 0.f ) {
+    if( windup ) {
+        const float split = ( width - 2.f ) * .6f;
+        const SDL_FRect ready{ track.x + 1.f, track.y + 1.f, split - 1.f, height - 2.f };
+        const SDL_FRect strike{ track.x + 1.f + split, track.y + 1.f,
+                                ( width - 2.f - split ) * *amount, height - 2.f };
+        SDL_SetRenderDrawColor( renderer, 255, 184, 62, 255 );
+        SDL_RenderFillRect( renderer, &ready );
+        SDL_SetRenderDrawColor( renderer, 246, 55, 85, 255 );
+        SDL_RenderFillRect( renderer, &strike );
+    } else if( *amount > 0.f ) {
         const SDL_FRect fill{ track.x + 1.f, track.y + 1.f, ( width - 2.f ) * *amount,
                               height - 2.f };
         SDL_SetRenderDrawColor( renderer, 57, 160, 255, 255 );

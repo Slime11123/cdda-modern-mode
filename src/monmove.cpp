@@ -49,6 +49,7 @@
 #include "point.h"
 #include "rng.h"
 #include "scent_map.h"
+#include "realtime_creature_progress.h"
 #include "realtime_monster_motion.h"
 #include "realtime_monster_scope.h"
 #if defined(TILES) && defined(ENABLE_FP3D)
@@ -923,6 +924,7 @@ void monster::move_with_destination(
     const bool used_goal = attack != type->special_attacks.end() &&
                            ( !walk || special_available( action ) ) && attack->second->call( *this );
     if( used_goal ) {
+        realtime::creature_progress::decision::record( *this );
         if( special_attacks.count( action ) != 0 ) {
             reset_special( action );
         }
@@ -968,6 +970,7 @@ void monster::move_with_destination(
                     continue;
                 }
 
+                realtime::creature_progress::decision::record( *this );
                 // `special_attacks` might have changed at this point. Sadly `reset_special`
                 // doesn't check the attack name, so we need to do it here.
                 if( special_attacks.count( special_name ) == 0 ) {
@@ -1945,11 +1948,13 @@ bool monster::bash_at( const tripoint_bub_ms &p )
             } ) ) {
                 return false;
             }
+            realtime::creature_progress::decision::record( *this );
             mod_moves( -get_speed() );
             return true;
         }
     }
     here.bash( p, bashskill );
+    realtime::creature_progress::decision::record( *this );
     mod_moves( -get_speed() );
     return true;
 }
@@ -2016,6 +2021,14 @@ int monster::group_bash_skill( const tripoint_bub_ms &target )
 bool monster::attack_at( const tripoint_bub_ms &p )
 {
     const map &here = get_map();
+    const auto swing = [&]( Creature &victim ) {
+        if( victim.realtime_entity_id() && get_creature_tracker().continuous_projection() &&
+            realtime::creature_progress::decision::prepare( *this, victim ) ) {
+            mod_moves( -type->attack_cost );
+            return true;
+        }
+        return melee_attack( victim );
+    };
 
     if( has_flag( mon_flag_PACIFIST ) || has_flag( json_flag_CANNOT_ATTACK ) ) {
         return false;
@@ -2033,7 +2046,7 @@ bool monster::attack_at( const tripoint_bub_ms &p )
         if( npc *person = target->as_npc(); person && type->melee_dice > 0 ) {
             person->on_attacked( *this );
         }
-        return melee_attack( *target );
+        return swing( *target );
     }
     const bool sees_player = sees( here, player_character );
     // Targeting player location
@@ -2043,7 +2056,7 @@ bool monster::attack_at( const tripoint_bub_ms &p )
             return false;
         }
         if( sees_player ) {
-            return melee_attack( player_character );
+            return swing( player_character );
         } else {
             // Creature stumbles into a player it cannot see, briefly becoming aware of their location
             return stumble_invis( player_character );
@@ -2071,7 +2084,7 @@ bool monster::attack_at( const tripoint_bub_ms &p )
             if( creatures.continuous_projection() && p.z() == posz() && !in_melee_range( mon ) ) {
                 return false;
             }
-            return melee_attack( mon );
+            return swing( mon );
         }
 
         return false;
@@ -2087,7 +2100,7 @@ bool monster::attack_at( const tripoint_bub_ms &p )
         // way. This is consistent with how it worked previously, but
         // later on not hitting allied NPCs would be cool.
         guy->on_attacked( *this ); // allow NPC hallucination to be one shot by monsters
-        return melee_attack( *guy );
+        return swing( *guy );
     }
 
     // Attack last known position despite empty
@@ -2432,6 +2445,7 @@ bool monster::push_to( const tripoint_bub_ms &p, const int boost, const size_t d
         if( !queued ) {
             return false;
         }
+        realtime::creature_progress::decision::record( *this );
         add_effect( effect_pushed, 1_turns );
         mod_moves( -movecost_attacker );
         return true;

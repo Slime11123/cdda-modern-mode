@@ -192,6 +192,13 @@ class native_player_simulation : public simulation
             std::optional<std::chrono::milliseconds> idle_until;
             std::chrono::milliseconds next_idle_probe{ 0 };
             int idle_hp = 0;
+            struct swing {
+                std::uint64_t target;
+                double dx;
+                double dy;
+                std::chrono::milliseconds recovery;
+            };
+            std::optional<swing> pending_melee;
             bool awaiting_rider = false;
         };
 

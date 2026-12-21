@@ -26,6 +26,7 @@
 #include "fp3d_simple_ui.h"
 #include "fp3d_menu.h"
 #include "fp3d_survival_zoom.h"
+#include "imgui_font_bounds.h"
 #endif
 
 static ImGuiKey cata_key_to_imgui( int cata_key );
@@ -490,6 +491,7 @@ void prepare_survival_font( SDL_Renderer *renderer )
     atlas->SetTexID( reinterpret_cast<ImTextureID>( texture.get() ) );
     atlas->ClearTexData();
     ImFont *font = atlas->Fonts[0];
+    cataimgui::fit_cjk_to_line( *font );
     font->SetFallbackStrSizeCallback( GetFallbackStrWidth );
     font->SetFallbackCharSizeCallback( GetFallbackCharWidth );
     font->SetRenderFallbackCharCallback( CanRenderFallbackChar );
@@ -554,6 +556,9 @@ void cataimgui::client::load_fonts( UNUSED const Font_Ptr &gui_font,
         survival_zoom_fonts.ranges.assign( ranges.begin(), ranges.end() );
 #endif
         for( ImFont *font : io.Fonts->Fonts ) {
+#if defined(TILES) && defined(ENABLE_FP3D)
+            cataimgui::fit_cjk_to_line( *font );
+#endif
             font->SetFallbackStrSizeCallback( GetFallbackStrWidth );
             font->SetFallbackCharSizeCallback( GetFallbackCharWidth );
             font->SetRenderFallbackCharCallback( CanRenderFallbackChar );

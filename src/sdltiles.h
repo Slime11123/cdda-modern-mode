@@ -69,7 +69,9 @@ bool save_screenshot( const std::string &file_path );
 void draw_realtime_sound_marker( const point &anchor, const SDL_Rect &clip, int floor_delta,
                                  float opacity );
 #if defined(ENABLE_FP3D)
+enum action_id : int;
 struct realtime_frame_input {
+    std::optional<action_id> classic_action;
     bool focused = false;
     bool primary_held = false;
     bool primary_pressed = false;
@@ -86,6 +88,7 @@ struct realtime_frame_input {
     bool quickload_pressed = false;
     bool panel_pressed = false;
     bool inventory_pressed = false;
+    bool drop_pressed = false;
     bool pickup_pressed = false;
     bool actions_pressed = false;
     bool sleep_pressed = false;

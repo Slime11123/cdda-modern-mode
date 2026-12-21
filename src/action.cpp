@@ -1088,7 +1088,7 @@ static action_id action_menu( map &here, bool live )
                 }
                 const action_id action = static_cast<action_id>( entry.retval );
                 return action != ACTION_PICKUP && action != ACTION_MAP && action != ACTION_TOGGLE_RUN &&
-                       action != ACTION_USE && action != ACTION_RELOAD_WIELDED &&
+                       action != ACTION_USE && action != ACTION_DROP && action != ACTION_RELOAD_WIELDED &&
                        !realtime::native_menu_action( action ) &&
                        !realtime::settings_menu_action( action );
             } ), entries.end() );

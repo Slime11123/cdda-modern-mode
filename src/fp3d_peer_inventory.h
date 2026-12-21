@@ -6,6 +6,7 @@
 #include <map>
 #include <set>
 #include "fp3d_map.h"
+#include "fp3d_use_menu.h"
 #include "pixel_minimap.h"
 #include "fp3d_crafting.h"
 #include "fp3d_construction.h"
@@ -555,6 +556,7 @@ struct inventory_snapshot {
     std::optional<tripoint_abs_omt> map_center;
     std::optional<tripoint_abs_omt> map_selection;
     int map_radius = 12;
+    fp3d_modern_ui::use_browser use_menu;
     std::optional<tripoint_abs_omt> atlas_center;
     int atlas_radius = 0;
     int atlas_offset = 0;
@@ -617,6 +619,7 @@ struct inventory_snapshot {
         std::vector<int> seals{};
         std::vector<unload_stack> solids{};
         std::string condition{};
+        bool activatable = false;
         std::string label{};
         std::vector<realtime::craft_tank_choice> craft_tanks{};
         std::vector<int> document_groups{};

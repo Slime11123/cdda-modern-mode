@@ -121,6 +121,7 @@ struct data {
     std::vector<fp3d_inventory::slot_icon> hotbar_icons;
     // Independent of the selected shortcut: the actual native wielded item.
     fp3d_inventory::slot_icon held_item_icon;
+    std::string weapon_mode;
     std::vector<message_entry> messages;
     std::vector<status_entry> status_entries;
     struct effect_icon {

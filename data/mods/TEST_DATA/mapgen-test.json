@@ -37,6 +37,15 @@
   },
   {
     "type": "mapgen",
+    "nested_mapgen_id": "test_dismantle_rubble",
+    "object": {
+      "mapgensize": [ 1, 1 ],
+      "flags": [ "ALLOW_TERRAIN_UNDER_OTHER_DATA", "DISMANTLE_FURNITURE_BEFORE_PLACING_TERRAIN" ],
+      "place_terrain": [ { "ter": "t_dirt", "x": 0, "y": 0 } ]
+    }
+  },
+  {
+    "type": "mapgen",
     "nested_mapgen_id": "mapgen_test_nested",
     "object": { "mapgensize": [ 2, 2 ], "terrain": { " ": "t_region_groundcover" }, "furniture": { " ": "f_armchair" } }
   },

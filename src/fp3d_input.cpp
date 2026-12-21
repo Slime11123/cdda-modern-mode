@@ -466,7 +466,8 @@ realtime::movement_intent resolve_realtime_movement( mode controls, float headin
         const std::function<bool( int )> &key_held, bool run, bool crouch )
 {
     const bool camera_relative = controls == mode::first_person_3d;
-    const std::string binding_context = camera_relative ? "FP3D" : "MODERN_2D";
+    const bool classic = controls == mode::original_2d;
+    const std::string binding_context = classic ? "DEFAULTMODE" : camera_relative ? "FP3D" : "MODERN_2D";
     const auto held = [&]( const char *action ) {
         // Continuous controls use physical keys independently of text input mode.
         const auto &bound = inp_mngr.get_input_for_action( action, binding_context );
@@ -475,6 +476,16 @@ realtime::movement_intent resolve_realtime_movement( mode controls, float headin
                    key.modifiers.empty() && key_held( key.get_first_input() );
         } );
     };
+    if( classic ) {
+        const bool nw = held( "LEFTUP" );
+        const bool ne = held( "RIGHTUP" );
+        const bool sw = held( "LEFTDOWN" );
+        const bool se = held( "RIGHTDOWN" );
+        return { ( held( "RIGHT" ) || ne || se ) - ( held( "LEFT" ) || nw || sw ),
+                 ( held( "DOWN" ) || sw || se ) - ( held( "UP" ) || nw || ne ),
+                 run ? realtime::movement_stance::run : realtime::movement_stance::walk,
+                 0.0, key_held( SDLK_SPACE ) };
+    }
     const bool forward = held( camera_relative ? "FP3D_FORWARD" : "MODERN_2D_NORTH" );
     const bool back = held( camera_relative ? "FP3D_BACKWARD" : "MODERN_2D_SOUTH" );
     const bool left = held( camera_relative ? "FP3D_LEFT" : "MODERN_2D_WEST" );
@@ -493,6 +504,7 @@ realtime::movement_intent sample_realtime_movement( mode controls, float heading
 {
     const SDL_Keymod modifiers = SDL_GetModState();
     if( SDL_GetKeyboardFocus() == nullptr ||
+        ( controls == mode::original_2d && ( modifiers & ( SDL_KMOD_SHIFT | SDL_KMOD_CTRL ) ) ) ||
         ( modifiers & ( SDL_KMOD_ALT | SDL_KMOD_GUI ) ) != 0 ) {
         return {};
     }

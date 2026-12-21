@@ -255,13 +255,22 @@ void window::draw_controls()
 #endif
     const float history_height = std::max( 60 * scale, std::min( content_height * .38f,
                                  content_height - footer_height - 180 * scale ) );
-    ImGui::BeginChild( fp3d_ui::text( "Conversation History", "交谈记录" ), ImVec2( 0, history_height ), true );
+    const float history_width = route_preview ? ImGui::GetContentRegionAvail().x * .44f : 0;
+    ImGui::BeginChild( fp3d_ui::text( "Conversation History", "交谈记录" ),
+                       ImVec2( history_width, history_height ), true );
     ImGui::TextWrapped( "%s", transcript.c_str() );
     if( reset_scroll || scroll_to_history || ImGui::IsWindowAppearing() ) {
         ImGui::SetScrollHereY( 1 );
     }
     scroll_to_history = false;
     ImGui::EndChild();
+    if( route_preview ) {
+        ImGui::SameLine();
+        if( ImGui::BeginChild( "##follower_route", ImVec2( 0, history_height ), true ) ) {
+            route_preview();
+        }
+        ImGui::EndChild();
+    }
 
     ImGui::TextColored( gold, fp3d_ui::text( "Your Reply", "你的回复" ) );
     ImGui::BeginChild( fp3d_ui::text( "Reply Options", "回复选项" ), ImVec2( 0, -footer_height ), true );

@@ -1,6 +1,13 @@
 #include <string>
 
+#include "avatar.h"
 #include "cata_catch.h"
+#include "coordinates.h"
+#include "item.h"
+#include "map.h"
+#include "map_helpers.h"
+#include "mapgen_helpers.h"
+#include "player_helpers.h"
 #include "type_id.h"
 
 static const oter_str_id oter_sewer_es( "sewer_es" );
@@ -14,6 +21,26 @@ static const oter_str_id oter_sewer_ns( "sewer_ns" );
 static const oter_str_id oter_sewer_nsw( "sewer_nsw" );
 static const oter_str_id oter_sewer_sw( "sewer_sw" );
 static const oter_str_id oter_sewer_wn( "sewer_wn" );
+
+TEST_CASE( "mapgen_dismantles_loose_rubble_without_erasing_items", "[mapgen][crater]" )
+{
+    clear_map();
+    clear_avatar();
+    map &here = get_map();
+    const tripoint_abs_omt omt = project_to<coords::omt>( get_avatar().pos_abs() );
+    const tripoint_bub_ms p = here.get_bub( project_to<coords::ms>( omt ) );
+    here.ter_set( p, ter_str_id( "t_grass" ) );
+    here.add_item_or_charges( p, item( itype_id( "rock" ) ) );
+    here.furn_set( p, furn_str_id( "f_rubble" ) );
+    REQUIRE( here.has_furn( p ) );
+    REQUIRE( here.i_at( p ).size() == 1 );
+
+    manual_nested_mapgen( omt, nested_mapgen_id( "test_dismantle_rubble" ) );
+    CHECK( here.ter( p ) == ter_str_id( "t_dirt" ) );
+    CHECK_FALSE( here.has_furn( p ) );
+    REQUIRE( here.i_at( p ).size() == 1 );
+    CHECK( here.i_at( p ).begin()->typeId() == itype_id( "rock" ) );
+}
 
 static bool connects_to( const oter_id &there, int dir )
 {

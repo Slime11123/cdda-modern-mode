@@ -106,7 +106,10 @@ std::vector<std::pair<std::string, realtime::liquid_pour>> pour_options(
 void append_map_pours( avatar &you, map &here, const model &view, const item_location &selected,
                        std::vector<std::pair<std::string, realtime::liquid_pour>> &containers,
                        std::vector<std::pair<std::string, realtime::liquid_pour>> &ground );
-enum class operation_kind { pickup, drop, wield, wear, takeoff, use, insert, place, native, follower_order, squad_order, craft, completed };
+enum class operation_kind { pickup, drop, wield, wear, takeoff, use, insert, place, native, follower_order, squad_order, craft, completed, disassemble };
+bool can_start_disassembly( const item &object );
+bool start_disassembly( avatar &viewer, map &here, const item_location &loc,
+                        int requested, int shown );
 struct operation {
     operation_kind kind = operation_kind::pickup;
     drop_locations items;

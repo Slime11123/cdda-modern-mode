@@ -1,3 +1,5 @@
+#include "weapon_guard.h"
+#include "weapon_mode.h"
 #include "realtime_player_simulation.h"
 
 #include <deque>
@@ -8,6 +10,8 @@
 #include "realtime_sight.h"
 #include "realtime_furniture.h"
 #include "realtime_attack_progress.h"
+#include "realtime_creature_progress.h"
+#include "realtime_grab.h"
 #include "realtime_approach.h"
 #include "realtime_device_work.h"
 #include "realtime_grooming.h"
@@ -120,6 +124,8 @@
 
 namespace realtime
 {
+thread_local std::unordered_map<std::uint64_t, creature_progress::sample> creature_progress::actions;
+
 bool guest_survey::knows( const tripoint_abs_omt &p ) const
 {
     return known && ( known->count( p ) ||
@@ -752,10 +758,43 @@ bool advance_stride( avatar &who, double traveled, int cost, bool mounted,
     return true;
 }
 
+// Keep all native movement checks (traps, knockdown, webs, etc.). For a
+// grabbed player, check only for orphan grips here. Escape rolls are timed
+// by check_grabs, never by the number of input samples.
+bool player_move_effects( avatar &body )
+{
+    return body.move_effects( !body.is_mounted() && body.has_effect_with_flag( grab_effect ) );
+}
+
+double grip_speed( const Character &body )
+{
+    if( !body.is_avatar() || body.is_mounted() || !body.has_effect_with_flag( grab_effect ) ) {
+        return 1.0;
+    }
+    const auto grips = body.get_effects_with_flag( grab_effect );
+    map &area = get_map();
+    creature_tracker &tracker = get_creature_tracker();
+    int holders = 0;
+    // Count each nearby attacker once, even if it holds several limbs.
+    for( const auto &pos : area.points_in_radius( body.pos_bub( area ), 1, 0 ) ) {
+        monster *source = tracker.creature_at<monster>( pos );
+        if( !source || source->is_dead() || source->grabbed_limbs.empty() ) {
+            continue;
+        }
+        for( const effect &grip : grips ) {
+            if( holds_limb( *source, body, grip.get_bp().id() ) ) {
+                ++holders;
+                break;
+            }
+        }
+    }
+    return holders > 0 ? 0.25 / holders : 1.0;
+}
+
 double human_travel_speed( const Character &who, int native_cost )
 {
     const double stride = human_stride_multiplier * ( who.is_running() ? human_sprint_multiplier : 1.0 );
-    return stride * std::max( 1, who.get_speed() ) / std::max( 1, native_cost );
+    return grip_speed( who ) * stride * std::max( 1, who.get_speed() ) / std::max( 1, native_cost );
 }
 
 bool is_instant_activity( const player_activity &activity )
@@ -1389,6 +1428,8 @@ static void reconcile_windows( game &owner, monster_windows next )
 
 native_player_simulation::~native_player_simulation()
 {
+    weapon_mode::clear_guards();
+    creature_progress::actions.clear();
     reconcile_windows( owner, {} );
     for( const auto &entry : guests ) {
         forget_body( entry.second.body );
@@ -1770,7 +1811,37 @@ std::vector<game_event> native_player_simulation::step( std::chrono::millisecond
     sync_npcs();
     mark();
     refresh_helpers();
-    const combat_intent input = core.take_combat_input( player );
+    // Advance before resolving this step's attacks, so new hits receive the full duration.
+    weapon_mode::advance( actor, elapsed );
+    for( auto &entry : guests ) {
+        if( entry.second.active ) {
+            weapon_mode::advance( *entry.second.body, elapsed );
+        }
+    }
+    for( auto &entry : monsters ) {
+        weapon_mode::advance( *entry.second.actor, elapsed );
+    }
+    for( npc &person : owner.all_npcs() ) {
+        weapon_mode::advance( person, elapsed );
+    }
+    // Bind all seats before any of them can deal damage. Use the last held
+    // state, never a buffered click, and drop guards for disconnected seats.
+    weapon_mode::clear_guards();
+    for( auto &[endpoint, remote] : guests ) {
+        if( remote.active ) {
+            const auto state = core.player_input( endpoint );
+            if( state && state->combat.primary_held &&
+                ( state->acknowledged_sequence != remote.sequence ||
+                  core.time().action_time - remote.last_input <= std::chrono::milliseconds( 400 ) ) ) {
+                weapon_mode::hold( *remote.body, true );
+            }
+        }
+    }
+    combat_intent input = core.take_combat_input( player );
+    if( weapon_mode::defense_selected( actor ) ) {
+        weapon_mode::hold( actor, input.primary_held );
+        input.primary_held = input.primary_pressed = false;
+    }
     const auto work_elapsed = work_clock::elapsed( previous_action_time, core.time().action_time );
     bind_work( actor.activity, work_id, activity_move_credit, craft_elapsed );
     const bool servicing_robot = actor.activity.id() == robot_service;
@@ -1864,6 +1935,7 @@ std::vector<game_event> native_player_simulation::step( std::chrono::millisecond
     }
     mark();
     const auto monster_time = core.time().action_time;
+    creature_progress::begin_step( monster_time );
     for( auto &entry : monsters ) {
         monster_motion &motion = entry.second;
         monster &who = *motion.actor;
@@ -3674,7 +3746,7 @@ static bool valid_communion( const avatar &actor, map &here )
 static bool guest_step_allowed( avatar &body, std::chrono::milliseconds now,
                                 std::chrono::milliseconds &ready )
 {
-    if( body.move_effects( false ) ) {
+    if( player_move_effects( body ) ) {
         return true;
     }
     // As for the host, a failed escape costs a base action, not a render frame.
@@ -3703,7 +3775,10 @@ void native_player_simulation::update_guests( std::chrono::milliseconds elapsed,
                                                remote.work_time, remote.work_credit, remote.work_id );
         const auto input = core.player_input( endpoint );
         // Consume even while busy so a click cannot fire after waking or a job.
-        const auto combat = core.take_combat_input( endpoint );
+        auto combat = core.take_combat_input( endpoint );
+        if( weapon_mode::defense_selected( body ) ) {
+            combat.primary_held = combat.primary_pressed = false;
+        }
         if( flings.advance( remote.entity.value, body, body.pos_abs(), elapsed ) ) {
             remote.stop_travel();
             remote.action.lower();
@@ -5785,11 +5860,11 @@ void native_player_simulation::update_environment( const time_point &status_from
         const auto now = core.time().action_time;
         if( input && input->connected && !body.activity && !body.in_sleep_state() &&
             !body.has_flag( cannot_move ) && now >= ready &&
-            input->movement.x == 0 && input->movement.y == 0 &&
             !input->combat.primary_pressed && !input->combat.primary_held && !input->combat.aim_held ) {
-            body.wait_effects();
-            if( body.has_effect_with_flag( grab_effect ) ) {
-                ready = now + std::chrono::milliseconds( 100000 / std::max( 1, body.get_speed() ) );
+            if( input->movement.x || input->movement.y ) {
+                body.try_remove_grab( false );
+            } else {
+                body.wait_effects();
             }
         } else {
             body.try_remove_grab( true );
@@ -6265,6 +6340,7 @@ void native_player_simulation::update_npcs( std::chrono::milliseconds elapsed,
         // Let native NPC AI pick one action and use its move cost to schedule the next.
         const int speed = std::max( 1, person.get_speed() );
         person.set_moves( speed );
+        const creature_progress::decision observed( person );
         const auto decision = person.choose_realtime_action();
         const auto &walk = decision.walk;
         person.realtime_scheduled_work = walk ? activity_id::NULL_ID() : decision.work;
@@ -6293,6 +6369,7 @@ void native_player_simulation::update_npcs( std::chrono::milliseconds elapsed,
                 }
                 step.part_id = veh->part( target ).realtime_part_id;
             }
+            creature_progress::actions.erase( timing.id.value );
             timing.destination = step;
             timing.walking_attitude = person.get_attitude();
             person.realtime_next_decision = now;
@@ -6308,6 +6385,9 @@ void native_player_simulation::update_npcs( std::chrono::milliseconds elapsed,
                                        to_seconds<std::int64_t>( *decision.consumption ) ), 1 ) :
                                std::chrono::milliseconds( static_cast<int>( std::ceil( 1000.0 * spent / speed ) ) );
             person.realtime_next_decision = std::max( person.realtime_next_decision, now - elapsed ) + delay;
+            if( observed.completed() && !decision.consumption && decision.work.is_null() ) {
+                creature_progress::cooldown( timing.id.value, now, person.realtime_next_decision );
+            }
             if( !person.realtime_scheduled_work.is_null() ) {
                 advance_npc_work( person, work_elapsed );
             }
@@ -7487,7 +7567,7 @@ void native_player_simulation::update_player( std::chrono::milliseconds elapsed,
                               std::chrono::milliseconds( 100000 / std::max( 1, mount->get_speed() ) );
         return;
     }
-    if( !actor.move_effects( false ) ) {
+    if( !player_move_effects( actor ) ) {
         cancel_local_travel();
         // A failed escape consumes a base action's time.
         next_escape_attempt = core.time().action_time + std::chrono::milliseconds( 100000 / speed );
@@ -7508,7 +7588,7 @@ void native_player_simulation::update_player( std::chrono::milliseconds elapsed,
     const int land_cost = mount ? actor.mounted_move_cost( base_cost, false ) :
                           actor.run_cost( base_cost, false );
     const int movement_cost = std::max( 1, swimming ? std::min( actor.swim_speed(), 200 ) : land_cost );
-    const double travel_speed = swimming ? human_stride_multiplier * speed / movement_cost :
+    const double travel_speed = swimming ? grip_speed( actor ) * human_stride_multiplier * speed / movement_cost :
                                 human_travel_speed( actor, movement_cost );
     const double seconds = std::chrono::duration<double>( elapsed ).count();
     const double distance = std::min( { 0.5, waypoint_distance,
@@ -8258,6 +8338,10 @@ void native_player_simulation::combat_state::lower()
 void native_player_simulation::update_combat( avatar &attacker, map &area, entity_id source,
         combat_state &state, const combat_intent &input, std::chrono::milliseconds elapsed, bool ready )
 {
+    if( weapon_mode::defense_selected( attacker ) ) {
+        state.lower();
+        return;
+    }
     const bool able = ready && !attacker.is_dead_state() && !attacker.in_sleep_state() &&
                       !attacker.activity && !attacker.in_vehicle && !attacker.is_mounted();
     item_location weapon = attacker.get_wielded_item();
@@ -8555,7 +8639,14 @@ void native_player_simulation::update_monster( monster_motion &motion,
     }
     map &area = *local;
     const swap_map context( area );
+    const auto interrupt_swing = [&] {
+        if( motion.pending_melee ) {
+            motion.pending_melee.reset();
+            creature_progress::actions.erase( motion.id.value );
+        }
+    };
     if( flings.advance( motion.id.value, who, who.pos_abs(), elapsed ) ) {
+        interrupt_swing();
         motion.destination.reset();
         core.set_position( motion.id, saved_position( who ) );
         actor_pose_changed = true;
@@ -8583,8 +8674,53 @@ void native_player_simulation::update_monster( monster_motion &motion,
     } );
     if( who.is_dead() || motion.awaiting_rider || who.has_effect( ridden ) ||
         who.has_effect( controlled ) || being_serviced ) {
+        interrupt_swing();
         motion.destination.reset();
         motion.idle_until.reset();
+        return;
+    }
+
+    if( motion.pending_melee ) {
+        static const efftype_id stunned( "stunned" );
+        static const efftype_id downed( "downed" );
+        if( who.has_effect( stunned ) || who.has_effect( downed ) ) {
+            interrupt_swing();
+            return;
+        }
+        if( now < who.realtime_next_decision ) {
+            return;
+        }
+        const auto swing = *motion.pending_melee;
+        motion.pending_melee.reset();
+        // Resolve the original entity, never a replacement standing in its tile.
+        // Both a dodge and a hit spend the same recovery time.
+        who.realtime_next_decision = now + swing.recovery;
+        creature_progress::cooldown( motion.id.value, now, who.realtime_next_decision );
+        const auto position = core.position_of( entity_id{ swing.target } );
+        if( !position ) {
+            return;
+        }
+        std::vector<Creature *> occupants;
+        creatures.projected_occupants( containing_tile( *position ), occupants );
+        for( Creature *victim : occupants ) {
+            if( victim->realtime_entity_id() != swing.target || victim->is_dead_state() ||
+                who.attitude_to( *victim ) == Creature::Attitude::FRIENDLY ) {
+                continue;
+            }
+            const auto origin = saved_position( who );
+            const auto aim = saved_position( *victim );
+            const double dx = aim.x - origin.x;
+            const double dy = aim.y - origin.y;
+            // A 90-degree arc fixed at the start of the tell.
+            if( dx * swing.dx + dy * swing.dy >= std::abs( dx * swing.dy - dy * swing.dx ) &&
+                who.in_melee_range( *victim ) ) {
+                const int previous = who.get_moves();
+                who.set_moves( std::max( 1, who.get_speed() ) );
+                who.melee_attack( *victim );
+                who.set_moves( previous );
+            }
+            break;
+        }
         return;
     }
 
@@ -8668,6 +8804,7 @@ void native_player_simulation::update_monster( monster_motion &motion,
         if( idle_step ) {
             start_idle_wait();
         }
+        const creature_progress::decision observed( who );
         who.move_with_destination( [&]( const tripoint_bub_ms &tile, float ) {
             const int cost = who.calc_movecost( area, who.pos_bub( area ), tile );
             if( cost <= 0 ) {
@@ -8697,11 +8834,29 @@ void native_player_simulation::update_monster( monster_motion &motion,
             return true;
         }, idle_step );
         const int spent = std::max( 0, speed - who.get_moves() );
+        if( Creature *target = observed.target() ) {
+            const auto origin = saved_position( who );
+            const auto aim = saved_position( *target );
+            const auto total = std::chrono::milliseconds( std::max<long long>( 2,
+                               ( 1000LL * std::max( 25, spent ) + speed - 1 ) / speed ) );
+            const auto windup = std::max( 1ms, total * 2 / 5 );
+            motion.pending_melee = monster_motion::swing{ target->realtime_entity_id(),
+                                   aim.x - origin.x, aim.y - origin.y, total - windup };
+            motion.destination.reset();
+            motion.idle_until.reset();
+            who.realtime_next_decision = now + windup;
+            creature_progress::actions[motion.id.value] = { now, who.realtime_next_decision, 0.f, true };
+            who.process_triggers();
+            return;
+        }
         const double wait_moves = motion.destination && motion.destination->z != start_tile.z() ?
                                   std::max( static_cast<double>( spent ), motion.movement_cost ) :
                                   motion.destination ? spent : std::max( 25, spent );
         who.realtime_next_decision = now + std::chrono::milliseconds(
                                    static_cast<int>( std::ceil( 1000.0 * wait_moves / speed ) ) );
+        if( observed.completed() && spent > 0 && !motion.destination ) {
+            creature_progress::cooldown( motion.id.value, now, who.realtime_next_decision );
+        }
         who.process_triggers();
         if( who.pos_abs() != start_tile || who.is_dead() ) {
             core.set_position( motion.id, saved_position( who ) );

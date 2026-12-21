@@ -13,6 +13,7 @@
 #include "cata_scope_helpers.h"
 #include "fp3d_input.h"
 #include "fp3d_attack_bar.h"
+#include "realtime_creature_progress.h"
 #include "fp3d_reload_ring.h"
 #include "fp3d_realtime_range.h"
 #include "fp3d_realtime_2d_pose.h"
@@ -2711,17 +2712,30 @@ bool cata_tiles::monster_health_redraw_due() const
 void cata_tiles::draw_monster_health_bars()
 {
     monster_health_redraw_at.reset();
-    if( monster_sprites.empty() || fp3d_compositor::view_3d() ||
-        fp3d_compositor::controls() != fp3d_input::mode::modern_2d || is_native_menu_demo_worker() ) {
+    if( monster_sprites.empty() || fp3d_compositor::view_3d() || is_native_menu_demo_worker() ) {
+        return;
+    }
+    const bool live = get_creature_tracker().continuous_projection();
+    const bool show_health = fp3d_compositor::controls() == fp3d_input::mode::modern_2d;
+    if( !live && !show_health ) {
         return;
     }
 
     const auto now = std::chrono::steady_clock::now();
     std::unordered_set<const monster *> drawn;
+    std::unordered_set<std::uint64_t> bars;
+    const SDL_FRect view{ static_cast<float>( monster_viewport.x ), static_cast<float>( monster_viewport.y ),
+                          static_cast<float>( monster_viewport.w ), static_cast<float>( monster_viewport.h ) };
     const int width = std::clamp( tile_width * 3 / 4, 5, 120 );
     const int height = std::clamp( tile_height / 8, 3, 12 );
     for( const monster_sprite_hit &hit : monster_sprites ) {
-        if( !hit.identity ) {
+        if( live && hit.entity_id && bars.insert( hit.entity_id ).second ) {
+            fp3d_attack_bar::draw( renderer.get(), view, hit.rect.x + hit.rect.w * .5f,
+                                   hit.rect.y + hit.rect.h, tile_width,
+                                   realtime::creature_progress::get( hit.entity_id ),
+                                   realtime::creature_progress::winding_up( hit.entity_id ) );
+        }
+        if( !show_health || !hit.identity ) {
             continue;
         }
         // This list was populated during this very redraw, only for monsters in vision.

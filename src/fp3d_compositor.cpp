@@ -1,9 +1,11 @@
+#include "weapon_mode.h"
 #include "fp3d_fling.h"
 #include "realtime_fling.h"
 #include "fp3d_ui_language.h"
 #include "fp3d_modern_ui.h"
 #include "fp3d_aiming.h"
 #include "fp3d_compositor.h"
+#include "fp3d_text_input.h"
 #include "fp3d_walk_redraw.h"
 #include "fp3d_performance.h"
 #include "modern_2d_camera.h"
@@ -41,6 +43,7 @@
 #include "debug.h"
 #include "game.h"
 #include "fp3d_attack_bar.h"
+#include "realtime_creature_progress.h"
 #include "fp3d_reload_ring.h"
 #include "fp3d_realtime_range.h"
 #include "fp3d_realtime_scene_motion.h"
@@ -1107,7 +1110,7 @@ void sync_mouse()
 {
     // The overhead camera needs a free, visible cursor; only the first-person
     // camera owns relative mouse capture.
-    const bool capture = !realtime_panel_input && !preloading_iris && !curtain_peek &&
+    const bool capture = !weapon_mode::wheel_open && !realtime_panel_input && !preloading_iris && !curtain_peek &&
                          available && enabled && draw_permitted &&
                          latest_scene && window && !overhead_view && !reticle_aim_menu &&
                          SDL_GetKeyboardFocus() == window;
@@ -1122,7 +1125,7 @@ void sync_mouse()
         SDL_SetWindowRelativeMouseMode( window, false );
         DebugLog( D_WARNING, D_MAIN ) << "fp3d: mouse capture failed; keeping original 2D";
     }
-    if( ( overhead_view || reticle_aim_menu ) && enabled && !SDL_CursorVisible() ) {
+    if( ( overhead_view || reticle_aim_menu || weapon_mode::wheel_open ) && enabled && !SDL_CursorVisible() ) {
         SDL_ShowCursor();
     }
 }
@@ -1324,6 +1327,11 @@ bool process_event( const SDL_Event &event )
     if( !requested() ) {
         return false;
     }
+    // Realtime panels keep the world visible. Pass wheel events through to
+    // ImGui before the overhead or third-person camera can consume them.
+    if( event.type == SDL_EVENT_MOUSE_WHEEL && ( panel_input || peer_modal ) ) {
+        return false;
+    }
     if( event.type == SDL_EVENT_WINDOW_FOCUS_LOST ) {
         fp3d_input::world_gestures().cancel();
         peer_secondary_start.reset();
@@ -1518,8 +1526,7 @@ bool process_event( const SDL_Event &event )
                 }
                 return true;
             }
-            camera_drag.move( cursor );
-            const bool click = camera_drag.release();
+            const bool click = camera_drag.release_at( cursor );
             if( overhead_world ) {
                 reset_pointer_room();
                 input_context world( "DEFAULTMODE", keyboard_mode::keycode );
@@ -1700,6 +1707,14 @@ bool process_event( const SDL_Event &event )
     }
     return false;
 }
+
+#if defined(_WIN32)
+bool native_editor_active()
+{
+    return active_input_category == "STRING_INPUT" || active_input_category == "STRING_EDITOR" ||
+           active_input_category == "HELP_KEYBINDINGS";
+}
+#endif
 
 bool menu_text_input()
 {
@@ -2898,6 +2913,9 @@ void set_input_context( const std::string &input_category )
     }
     dialogue_input = category == "DIALOGUE_CHOOSE_RESPONSE";
     world_input = category == "DEFAULTMODE";
+    if( !world_input && !( peer_session && !peer_modal ) ) {
+        weapon_mode::wheel_open = false;
+    }
     construction_input = category == "FP3D_BUILD";
     if( !world_input ) {
         highlight_keys.clear();
@@ -2997,6 +3015,10 @@ void set_peer_session( bool joined, bool blocked )
     const bool leaving = peer_session && !joined;
     if( peer_session != joined ) {
         world_projectiles.clear();
+    }
+    if( peer_session != joined || blocked ) {
+        weapon_mode::peer_request.clear();
+        weapon_mode::wheel_open = false;
     }
     peer_session = joined;
     peer_modal = joined && blocked;
@@ -4850,6 +4872,21 @@ bool tick()
         }
     }
     if( now - last_pan >= 16 ) {
+        // The realtime loop can present several frames between motion events.
+        // Sample the free cursor while held, without synthesizing a gameplay click.
+        if( camera_drag.holding() && overhead() && ( peer_session || realtime_player_position ) ) {
+            if( !world_pointer_input() || peer_modal || fp3d_multiplayer::chat::typing() ) {
+                camera_drag.cancel();
+                peer_secondary_start.reset();
+            } else {
+                float x = 0;
+                float y = 0;
+                if( SDL_GetMouseState( &x, &y ) & SDL_BUTTON_RMASK ) {
+                    camera_drag.move( point( x, y ) );
+                    update_pointer( x, y );
+                }
+            }
+        }
         const bool panning = overhead() && world_input && active() && right_camera_dragging();
         const auto area = viewport_pixels();
         const point size( std::max( 2, area[2] ), std::max( 2, area[3] ) );
@@ -4870,7 +4907,9 @@ bool tick()
                 target = latest_scene->origin + tripoint_rel_ms(
                              static_cast<int>( std::floor( ( *floor )[0] + .5f ) ),
                              static_cast<int>( std::floor( ( *floor )[1] + .5f ) ), 0 );
-                if( g ) {
+                if( peer_session ) {
+                    drag_look = fp3d_vrm::vec2{ ( *floor )[0], ( *floor )[1] };
+                } else if( g ) {
                     const auto from_player = latest_scene->origin - get_avatar().pos_abs();
                     drag_look = fp3d_vrm::vec2{ static_cast<float>( from_player.x() ) + ( *floor )[0],
                                                static_cast<float>( from_player.y() ) + ( *floor )[1] };
@@ -4887,7 +4926,7 @@ bool tick()
         }
         if( target != pointer_room ) {
             pointer_room = target;
-            if( latest_scene && g && fp3d_snapshot::update_pointer_room(
+            if( !peer_session && latest_scene && g && fp3d_snapshot::update_pointer_room(
                     *latest_scene, get_avatar(), get_map(), target ) ) {
                 // Camera-only changes must not invalidate the native terrain UI:
                 // that calls prepare_view/capture on the entire loaded map.
@@ -5051,42 +5090,54 @@ static void draw_monster_bars( const gpu_view_state &frame, const SDL_FRect &vie
     const fp3d_camera::frustum camera( frame.camera.yaw, frame.camera.pitch, frame.aspect );
     std::vector<Creature *> occupants;
     for( const auto &image : latest_scene->sprites ) {
-        if( image.kind != fp3d_snapshot::sprite_kind::monster || !image.realtime_offset ||
-            !image.creature_entity_id ) {
+        if( ( image.kind != fp3d_snapshot::sprite_kind::monster &&
+              image.kind != fp3d_snapshot::sprite_kind::character ) ||
+            !image.realtime_offset || !image.creature_entity_id ) {
             continue;
         }
         int hp = 0;
         int maximum = 0;
+        std::optional<float> action;
+        bool windup = false;
         if( peer_session ) {
 #if defined(_WIN32)
             const auto *peer = fp3d_multiplayer::peer_view::presented;
-            if( !peer || std::none_of( peer->hits.begin(), peer->hits.end(), [&]( const auto &hit ) {
-                return hit.entity == image.creature_entity_id && hit.damage > 0 &&
-                       now - hit.time < std::chrono::seconds( 3 );
-            } ) ) {
+            if( !peer || now - peer->creature_time > std::chrono::seconds( 1 ) ) {
                 continue;
             }
             const auto it = peer->creatures.find( image.creature_entity_id );
-            if( it == peer->creatures.end() ) {
+            if( it == peer->creatures.end() || it->second.health <= 0 ||
+                !peer->creature_sprite_visible( it->second ) ) {
                 continue;
             }
-            hp = it->second.health;
-            maximum = it->second.max_health;
+            action = it->second.action_progress;
+            windup = it->second.melee_windup;
+            if( image.kind == fp3d_snapshot::sprite_kind::monster &&
+                std::any_of( peer->hits.begin(), peer->hits.end(), [&]( const auto &hit ) {
+                return hit.entity == image.creature_entity_id && hit.damage > 0 &&
+                       now - hit.time < std::chrono::seconds( 3 );
+            } ) ) {
+                hp = it->second.health;
+                maximum = it->second.max_health;
+            }
 #endif
         } else {
-            // Several moving actors can share a tile. Match the visible sprite by identity.
             get_creature_tracker().projected_occupants( image.position, occupants );
             for( const Creature *who : occupants ) {
-                const auto *mon = who->as_monster();
-                if( mon && mon->realtime_entity_id() == image.creature_entity_id &&
-                    mon->player_hit_bar_until() > now && !mon->is_dead_state() ) {
+                if( who->realtime_entity_id() != image.creature_entity_id || who->is_dead_state() ||
+                    who->is_avatar() ) {
+                    continue;
+                }
+                action = realtime::creature_progress::get( image.creature_entity_id );
+                windup = realtime::creature_progress::winding_up( image.creature_entity_id );
+                if( const auto *mon = who->as_monster(); mon && mon->player_hit_bar_until() > now ) {
                     hp = mon->get_hp();
                     maximum = mon->get_hp_max();
-                    break;
                 }
+                break;
             }
         }
-        if( hp <= 0 || maximum <= 0 ) {
+        if( hp <= 0 && !action ) {
             continue;
         }
         const auto delta = image.position - frame.origin;
@@ -5099,10 +5150,19 @@ static void draw_monster_bars( const gpu_view_state &frame, const SDL_FRect &vie
                           ( frame.overhead ? camera.up_y() : 1.f ) * rise,
                           delta.y() + offset[1] + ( frame.overhead ? camera.up_z() * rise : 0.f ) );
         if( head ) {
-            fp3d_attack_bar::draw_monster( renderer, view, view.x + ( 1.f + ( *head )[0] ) * .5f * view.w,
-                                           view.y + ( 1.f - ( *head )[1] ) * .5f * view.h,
-                                           view.w / ( 2.f * fp3d_camera::horizontal_tangent() * ( *head )[2] ),
-                                           hp, maximum );
+            const float screen_x = view.x + ( 1.f + ( *head )[0] ) * .5f * view.w;
+            const float screen_y = view.y + ( 1.f - ( *head )[1] ) * .5f * view.h;
+            const float scale = view.w / ( 2.f * fp3d_camera::horizontal_tangent() * ( *head )[2] );
+            fp3d_attack_bar::draw_monster( renderer, view, screen_x, screen_y, scale, hp, maximum );
+            if( action ) {
+                const auto foot = fp3d_camera::project( frame.camera, frame.aspect,
+                                  delta.x() + offset[0], delta.z() * fp3d_camera::floor_height +
+                                  image.elevation + lift, delta.y() + offset[1] );
+                if( foot ) {
+                    fp3d_attack_bar::draw( renderer, view, view.x + ( 1.f + ( *foot )[0] ) * .5f * view.w,
+                                           view.y + ( 1.f - ( *foot )[1] ) * .5f * view.h, scale, action, windup );
+                }
+            }
         }
     }
 }
@@ -7068,4 +7128,17 @@ std::optional<tripoint_abs_ms> pick( const point &mouse )
 }
 }
 } // namespace fp3d_compositor
+
+void weapon_mode::show( bool open )
+{
+    wheel_open = open;
+    fp3d_compositor::sync_mouse();
+}
+
+bool weapon_mode::input_allowed()
+{
+    using namespace fp3d_compositor;
+    return ( peer_session ? !peer_modal : world_input ) && !panel_input && !aiming_input &&
+           !quick_wheel_input && !context_dropdown && !curtain_peek && !reticle_aim_menu;
+}
 #endif

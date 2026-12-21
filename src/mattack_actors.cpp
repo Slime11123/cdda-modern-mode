@@ -52,6 +52,7 @@
 #include "projectile.h"
 #include "realtime_collision.h"
 #include "realtime_fling.h"
+#include "realtime_grab.h"
 #include "realtime_monster_motion.h"
 #include "realtime_monster_scope.h"
 #if defined(TILES) && defined(ENABLE_FP3D)
@@ -839,7 +840,7 @@ bool begin_monster_pull( monster &source, Creature &victim, double distance, con
         if( !body || !attacker || !get_creature_tracker().is_projected_monster_at(
                 attacker->pos_abs(), attacker.get() ) || !area.inbounds( attacker->pos_abs() ) ||
             !area.inbounds( target.pos_abs() ) || target.posz() != attacker->posz() ||
-            body->is_mounted() || !attacker->is_grabbing( limb.id() ) ||
+            body->is_mounted() || !realtime::holds_limb( *attacker, target, limb.id() ) ||
             !target.has_effect_with_flag( json_flag_GRAB, limb ) ) {
             return finish();
         }
@@ -956,7 +957,7 @@ bool begin_monster_drag( monster &source, Creature &victim, int distance, int de
             !get_creature_tracker().is_projected_monster_at( attacker->pos_abs(), attacker.get() ) ||
             !area.inbounds( attacker->pos_abs() ) || !area.inbounds( target.pos_abs() ) ||
             target.posz() != attacker->posz() || body->is_mounted() ||
-            !attacker->is_grabbing( limb.id() ) || !target.has_effect_with_flag( json_flag_GRAB, limb ) ) {
+            !realtime::holds_limb( *attacker, target, limb.id() ) || !target.has_effect_with_flag( json_flag_GRAB, limb ) ) {
             return finish();
         }
         // Cap integration legs so each crossing retains its native move cost
@@ -1395,7 +1396,7 @@ int melee_actor::do_grab( monster &z, Creature *target, bodypart_id bp_id ) cons
             if( !begin_monster_pull( z, *target, travel, bp_id ) ) {
                 return 0;
             }
-            z.add_grab( bp_id.id() );
+            realtime::add_grip( z, *target, bp_id.id() );
             target->add_effect( grab_data.grab_effect, 1_days, bp_id, true, eff_grab_strength );
             target->add_msg_player_or_npc( msg_type, grab_data.pull_msg_u, grab_data.pull_msg_npc,
                                            mon_name, target->disp_name() );
@@ -1472,7 +1473,7 @@ int melee_actor::do_grab( monster &z, Creature *target, bodypart_id bp_id ) cons
             limb = bp_id;
         } else {
             for( const effect &eff : target->get_effects_with_flag( json_flag_GRAB ) ) {
-                if( z.is_grabbing( eff.get_bp().id() ) ) {
+                if( realtime::holds_limb( z, *target, eff.get_bp().id() ) ) {
                     limb = eff.get_bp();
                     break;
                 }
@@ -1483,7 +1484,7 @@ int melee_actor::do_grab( monster &z, Creature *target, bodypart_id bp_id ) cons
             return 0;
         }
         if( grab_data.grab_effect != effect_null ) {
-            z.add_grab( limb->id() );
+            realtime::add_grip( z, *target, limb->id() );
             target->add_effect( grab_data.grab_effect, 1_days, *limb, true, eff_grab_strength );
         }
         return 1;
@@ -1491,7 +1492,7 @@ int melee_actor::do_grab( monster &z, Creature *target, bodypart_id bp_id ) cons
 
     if( grab_data.grab_effect != effect_null ) {
         if( foe ) {
-            z.add_grab( bp_id.id() );
+            realtime::add_grip( z, *target, bp_id.id() );
             add_msg_debug( debugmode::DF_MATTACK, "Added grabbing on %s",
                            bp_id->name );
             // Add grabbed - permanent, removal handled in try_remove_grab on move/wait
@@ -1724,7 +1725,7 @@ bool melee_actor::call( monster &z ) const
                     monster *mon = creatures.creature_at<monster>( loc );
                     if( mon && mon->has_effect_with_flag( json_flag_GRAB_FILTER ) && mon->attack_target() == target ) {
                         if( target->is_monster() || ( !target->is_monster() &&
-                                                      mon->is_grabbing( eff.get_bp().id() ) ) ) {
+                                                      realtime::holds_limb( *mon, *target, eff.get_bp().id() ) ) ) {
                             grabber = mon;
                             break;
                         }

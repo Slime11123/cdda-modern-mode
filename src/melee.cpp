@@ -1,3 +1,7 @@
+#include "weapon_guard.h"
+#include "weapon_mode.h"
+#include "fp3d_ui_language.h"
+#include "math_parser_diag_value.h"
 #include "melee.h"
 
 #include <algorithm>
@@ -60,6 +64,7 @@
 #include "messages.h"
 #include "monattack.h"
 #include "monster.h"
+#include "realtime_grab.h"
 #include "mtype.h"
 #include "mutation.h"
 #include "npc.h"
@@ -197,6 +202,274 @@ static std::string melee_message( const ma_technique &tec, Character &p,
  *   player's dodge_roll().  This handles weapon bonuses, weapon-specific
  *   skills.
  */
+
+namespace weapon_mode
+{
+static constexpr const char *mode_key = "modern_weapon_mode";
+static constexpr const char *weapon_key = "modern_mode_weapon";
+
+static bool attack( const matec_id &id )
+{
+    return id.is_valid() && !id->dummy && !id->defensive && !id->dodge_counter &&
+           !id->block_counter && !id->miss_recovery && !id->grab_break;
+}
+
+static bool allowed( const Character &who, const matec_id &id )
+{
+    const auto held = who.used_weapon();
+    if( held && held->type->techniques.count( id ) ) {
+        return defensive( id.str() ) || ( attack( id ) && id->is_valid_character( who ) );
+    }
+    return who.martial_arts_data->selected_style()->techniques.count( id ) &&
+           attack( id ) && id->is_valid_character( who );
+}
+
+std::string selected( const Character &who )
+{
+    const auto *value = who.maybe_get_value( mode_key );
+    if( !value || !value->is_str() || value->str().empty() ) {
+        return {};
+    }
+    const auto held = who.get_wielded_item();
+    const auto *key = who.maybe_get_value( weapon_key );
+    if( key && key->is_str() && key->str() == ( held ? held->typeId().str() : "" ) &&
+        allowed( who, matec_id( value->str() ) ) ) {
+        return value->str();
+    }
+    return {};
+}
+
+std::string selected( const Character &who, const item &weapon )
+{
+    const auto held = who.get_wielded_item();
+    return held && &*held == &weapon ? selected( who ) : std::string();
+}
+
+bool select( Character &who, const std::string &weapon, const std::string &id )
+{
+    const auto held = who.get_wielded_item();
+    if( ( held ? held->typeId().str() : "" ) != weapon ||
+        ( !id.empty() && !allowed( who, matec_id( id ) ) ) ) {
+        return false;
+    }
+    hold( who, false );
+    who.set_value( weapon_key, weapon );
+    who.set_value( mode_key, id );
+    return true;
+}
+
+// A button press belongs to a live actor and the exact item being held.
+// Never serialize physical input or carry it over to another weapon.
+static thread_local std::map<const Character *, safe_reference<item>> guards;
+
+bool defense_selected( const Character &who )
+{
+    const auto held = who.get_wielded_item();
+    return held && defensive( selected( who, *held ) );
+}
+
+bool guarding( const Character &who )
+{
+    const auto it = guards.find( &who );
+    if( it == guards.end() || !it->second ) {
+        return false;
+    }
+    const auto held = who.get_wielded_item();
+    return held && &*held == it->second.get() && defensive( selected( who, *held ) );
+}
+
+void hold( Character &who, bool down )
+{
+    if( down && who.is_avatar() && defense_selected( who ) && !who.is_dead_state() &&
+        !who.activity && !who.in_sleep_state() ) {
+        guards[&who] = who.get_wielded_item()->get_safe_reference();
+    } else {
+        guards.erase( &who );
+    }
+}
+
+void clear_guards()
+{
+    guards.clear();
+}
+
+static void append_options( std::vector<option> &result, const std::set<matec_id> &ids,
+                            bool realtime, const Character *owner, bool style = false )
+{
+    using fp3d_ui::text;
+    for( const matec_id &id : ids ) {
+        if( !id.is_valid() || ( owner && !defensive( id.str() ) && !id->is_valid_character( *owner ) ) ||
+            std::any_of( result.begin(), result.end(), [&]( const option &o ) {
+                return o.id == id.str();
+            } ) ) {
+            continue;
+        }
+        if( result.empty() ) {
+            result.push_back( { "", text( "Normal", "普攻" ), text( "Standard attack", "普通攻击" ), false } );
+        }
+        std::string detail;
+        const auto add = [&]( const std::string &part ) {
+            if( !detail.empty() ) {
+                detail += " · ";
+            }
+            detail += part;
+        };
+        const auto duration = [&]( int turns ) {
+            return realtime ? std::to_string( turns * 2 ) + text( " s", " 秒" ) :
+                   ( turns > 1 ? "1–" : "" ) + std::to_string( turns ) + text( " turn(s)", " 回合" );
+        };
+        if( style ) {
+            add( owner->martial_arts_data->selected_style()->name.translated() );
+        }
+        if( id->down_dur ) {
+            add( text( "Knockdown ", "击倒 " ) + duration( id->down_dur ) );
+        }
+        if( id->stun_dur ) {
+            add( text( "Stun ", "击晕 " ) + duration( id->stun_dur ) );
+        }
+        if( id->knockback_dist ) {
+            add( text( "Push ", "击退 " ) + std::to_string( id->knockback_dist ) + text( " tiles", " 格" ) );
+        }
+        if( id->disarms ) {
+            add( text( "Disarm", "缴械" ) );
+        }
+        for( const auto &eff : id->tech_effects ) {
+            if( eff.id.str() == "disarmed" || eff.id.str() == "maimed_arm" ) {
+                const std::string effect = eff.id.str() == "maimed_arm" ?
+                                           text( "Broken arm ", "断臂 " ) : "";
+                add( text( "On damage ", "造成伤害后 " ) + effect + std::to_string( eff.duration *
+                     ( realtime ? 2 : 1 ) ) + text( realtime ? " s" : " turns", realtime ? " 秒" : " 回合" ) );
+            }
+        }
+        if( id->take_weapon ) {
+            add( text( "Take weapon", "夺取武器" ) );
+        }
+        if( id->side_switch ) {
+            add( text( "Swap positions", "换位" ) );
+        }
+        if( !id->aoe.empty() ) {
+            add( text( "Area attack", "范围攻击" ) );
+        }
+        if( !id->description.empty() && ( style || detail.empty() ) ) {
+            add( id->description.translated() );
+        }
+        if( style && !id->crit_ok && !id->crit_tec && attack( id ) ) {
+            add( text( "Non-crit", "仅非暴击" ) );
+        }
+        if( id->crit_tec && !id->crit_ok ) {
+            add( text( "Crit", "暴击" ) );
+        }
+        if( id->wall_adjacent ) {
+            add( text( "Near wall", "需靠墙" ) );
+        }
+        if( id->reach_tec ) {
+            add( text( "Reach only", "仅长距攻击" ) );
+        }
+        if( id->needs_ammo ) {
+            add( text( "Ammo", "需弹药" ) );
+        }
+        for( const auto &skill : id->reqs.min_skill ) {
+            if( skill.first == skill_melee || skill.first == skill_unarmed ) {
+                add( ( skill.first == skill_melee ? text( "Melee ", "近战 " ) :
+                       text( "Unarmed ", "徒手 " ) ) + std::to_string( skill.second ) );
+            }
+        }
+        if( defensive( id.str() ) ) {
+            add( text( "Hold left mouse to guard", "按住鼠标左键持续防御" ) );
+        }
+        std::string label = id->name.translated();
+        if( style && id->block_counter ) {
+            label = text( "Counter: ", "格挡反击·" ) + label;
+        } else if( style && attack( id ) ) {
+            label = text( "MA ", "武·" ) + label;
+        }
+        result.push_back( { id.str(), label, detail, !attack( id ) && !defensive( id.str() ) } );
+    }
+}
+
+std::vector<option> options( const std::string &weapon, bool realtime )
+{
+    std::vector<option> result;
+    const itype_id type( weapon );
+    if( !weapon.empty() && type.is_valid() ) {
+        append_options( result, type->techniques, realtime, nullptr );
+    }
+    return result;
+}
+
+std::vector<option> options( const Character &who, bool realtime )
+{
+    const auto held = who.used_weapon();
+    std::vector<option> result;
+    if( held ) {
+        append_options( result, held->type->techniques, realtime, &who );
+    }
+    append_options( result, who.martial_arts_data->selected_style()->techniques, realtime, &who, true );
+    return result;
+}
+
+static const std::string *timer_key( const std::string &id )
+{
+    static const std::string stun = "modern_stun_ms", down = "modern_down_ms",
+                             disarm = "modern_disarm_ms", arm = "modern_maimed_arm_ms";
+    return id == "stunned" ? &stun : id == "downed" ? &down : id == "disarmed" ? &disarm :
+           id == "maimed_arm" ? &arm : nullptr;
+}
+
+bool timed( const Creature &target, const std::string &id )
+{
+    const auto *key = timer_key( id );
+    return key && target.maybe_get_value( *key ) && get_creature_tracker().continuous_projection();
+}
+
+void forget( Creature &target, const std::string &id )
+{
+    if( const auto *key = timer_key( id ) ) {
+        target.remove_value( *key );
+    }
+}
+
+static void apply( Creature &target, const efftype_id &id, int turns )
+{
+    const auto *key = timer_key( id.str() );
+    if( !key || turns <= 0 ) {
+        return;
+    }
+    const auto duration = time_duration::from_turns( turns * 2 );
+    const auto previous = target.get_effect_dur( id );
+    target.add_effect( id, duration );
+    if( target.has_effect( id ) && !target.get_effect( id ).is_permanent() ) {
+        const auto remaining = std::max( previous, duration );
+        target.get_effect( id ).set_duration( remaining );
+        target.set_value( *key, 1000.0 * to_turns<int>( remaining ) );
+    }
+}
+
+void advance( Creature &target, std::chrono::milliseconds elapsed )
+{
+    static const efftype_id disarmed( "disarmed" ), arm( "maimed_arm" );
+    for( const auto *id : { &effect_downed, &effect_stunned, &disarmed, &arm } ) {
+        if( !target.has_effect( *id ) ) {
+            continue;
+        }
+        const auto &key = *timer_key( id->str() );
+        const auto *v = target.maybe_get_value( key );
+        if( !v || !v->is_dbl() ) {
+            continue;
+        }
+        const double left = v->dbl() - elapsed.count();
+        if( target.get_effect( *id ).is_permanent() ) {
+            target.remove_value( key );
+        } else if( left <= 0 ) {
+            target.remove_effect( *id );
+        } else {
+            target.set_value( key, left );
+            target.get_effect( *id ).set_duration( time_duration::from_turns(
+                    static_cast<int>( std::ceil( left / 1000.0 ) ) ) );
+        }
+    }
+}
+} // namespace weapon_mode
 
 item_location Character::used_weapon() const
 {
@@ -569,7 +842,8 @@ static bool can_begin_melee( Character &who )
 bool Character::melee_attack( Creature &t, bool allow_special, const matec_id &force_technique,
                               bool allow_unarmed, int forced_movecost )
 {
-    if( !can_begin_melee( *this ) || !is_adjacent( &t, true ) ) {
+    if( ( is_avatar() && weapon_mode::guarding( *this ) && force_technique.str().empty() ) ||
+        !can_begin_melee( *this ) || !is_adjacent( &t, true ) ) {
         return false;
     }
 
@@ -582,7 +856,7 @@ bool Character::melee_attack( Creature &t, bool allow_special, const matec_id &f
 
 bool Character::melee_attack_continuous( Creature &target, bool extended_reach )
 {
-    if( !can_begin_melee( *this ) ) {
+    if( weapon_mode::defense_selected( *this ) || !can_begin_melee( *this ) ) {
         return false;
     }
     recoil = MAX_RECOIL;
@@ -794,7 +1068,27 @@ bool Character::melee_attack_abstract( Creature &t, bool allow_special,
             attack = std::make_tuple( force_technique, attack_vector_id::NULL_ID(),
                                       sub_bodypart_str_id::NULL_ID() );
         } else if( allow_special ) {
-            attack = pick_technique( t, cur_weapon, critical_hit, false, false );
+            if( is_avatar() && cur_weapon == used_weapon() ) {
+                const std::string mode = weapon_mode::selected( *this );
+                const auto chosen = mode.empty() ? std::nullopt :
+                                    evaluate_technique( matec_id( mode ), t, cur_weapon, critical_hit,
+                                            false, false );
+                if( chosen ) {
+                    attack = *chosen;
+                } else {
+                    // Normal and failed selections keep native limb vectors, never roll
+                    // a different style or weapon special in place of the selected move.
+                    const auto &style = martial_arts_data->selected_style()->techniques;
+                    std::vector<matec_id> excluded( style.begin(), style.end() );
+                    if( cur_weapon ) {
+                        const auto &ids = cur_weapon->type->techniques;
+                        excluded.insert( excluded.end(), ids.begin(), ids.end() );
+                    }
+                    attack = pick_technique( t, cur_weapon, critical_hit, false, false, excluded );
+                }
+            } else {
+                attack = pick_technique( t, cur_weapon, critical_hit, false, false );
+            }
         } else {
             attack = std::make_tuple( tec_none, attack_vector_id::NULL_ID(), sub_bodypart_str_id::NULL_ID() );
         }
@@ -1819,13 +2113,21 @@ void Character::perform_technique( const ma_technique &technique, Creature &t,
     // Flat movecosts scale with repeating techs
     move_cost += technique.move_cost_penalty( *this ) * rep;
 
+    const bool fixed_control = is_avatar() && get_creature_tracker().continuous_projection() &&
+                               ( ( cur_weapon && cur_weapon->type->techniques.count( technique.id ) ) ||
+                                 martial_arts_data->selected_style()->techniques.count( technique.id ) );
     // Add effects for each repeat of the tech
     for( int i = 0; i < rep; i++ ) {
         for( const tech_effect_data &eff : technique.tech_effects ) {
             // Add the tech's effects if it rolls the chance and either did damage or ignores it
             if( x_in_y( eff.chance, 100 ) && ( di.total_damage() != 0 || !eff.on_damage ) ) {
                 if( eff.req_flag == json_flag_NULL || has_flag( eff.req_flag ) ) {
-                    t.add_effect( eff.id, time_duration::from_turns( eff.duration ), eff.permanent );
+                    if( fixed_control && !eff.permanent && ( eff.id.str() == "disarmed" ||
+                            eff.id.str() == "maimed_arm" ) ) {
+                        weapon_mode::apply( t, eff.id, eff.duration );
+                    } else {
+                        t.add_effect( eff.id, time_duration::from_turns( eff.duration ), eff.permanent );
+                    }
                     add_msg_if_player( m_good, _( eff.message ), t.disp_name() );
                 }
             }
@@ -1833,7 +2135,11 @@ void Character::perform_technique( const ma_technique &technique, Creature &t,
 
         if( technique.down_dur > 0 ) {
             if( t.get_throw_resist() == 0 ) {
-                t.add_effect( effect_downed, rng( 1_turns, time_duration::from_turns( technique.down_dur ) ) );
+                if( fixed_control ) {
+                    weapon_mode::apply( t, effect_downed, technique.down_dur );
+                } else {
+                    t.add_effect( effect_downed, rng( 1_turns, time_duration::from_turns( technique.down_dur ) ) );
+                }
                 damage_unit &bash = get_damage_unit( di.damage_units, damage_bash );
                 if( bash.amount > 0 ) {
                     bash.amount += 3;
@@ -1842,7 +2148,11 @@ void Character::perform_technique( const ma_technique &technique, Creature &t,
         }
 
         if( technique.stun_dur > 0 ) {
-            t.add_effect( effect_stunned, rng( 1_turns, time_duration::from_turns( technique.stun_dur ) ) );
+            if( fixed_control ) {
+                weapon_mode::apply( t, effect_stunned, technique.stun_dur );
+            } else {
+                t.add_effect( effect_stunned, rng( 1_turns, time_duration::from_turns( technique.stun_dur ) ) );
+            }
         }
 
         for( const effect_on_condition_id &eoc : technique.eocs ) {
@@ -1940,7 +2250,7 @@ void Character::perform_technique( const ma_technique &technique, Creature &t,
             for( const effect &eff : get_effects_with_flag( json_flag_GRAB ) ) {
                 if( t.is_monster() ) {
                     monster *m = t.as_monster();
-                    if( m->is_grabbing( eff.get_bp().id() ) ) {
+                    if( realtime::holds_limb( *m, *this, eff.get_bp().id() ) ) {
                         m->remove_grab( eff.get_bp().id() );
                         const std::string released_body_part_name = eff.get_bp()->name.translated();
                         remove_effect( eff.get_id(), eff.get_bp() );
@@ -2030,6 +2340,9 @@ item_location Character::best_shield()
 {
     // Note: wielded weapon, not one used for attacks
     int best_value = melee::blocking_ability( weapon );
+    if( is_avatar() && best_value > 2 && !weapon_mode::guarding( *this ) ) {
+        best_value = 0;
+    }
     // "BLOCK_WHILE_WORN" without a blocking tech need to be worn for the bonus
     best_value = best_value == 2 ? 0 : best_value;
     item_location best = best_value > 0 ? get_wielded_item() : item_location();
@@ -2054,37 +2367,40 @@ bool Character::block_hit( Creature *source, bodypart_id &bp_hit, damage_instanc
     // these fire even if the attack is blocked (you still got hit)
     martial_arts_data->ma_ongethit_effects( *this );
 
-    if( blocks_left < 1 ) {
+    const bool guarding = weapon_mode::guarding( *this );
+    if( !guarding && blocks_left < 1 ) {
         return false;
     }
 
     // Melee skill and reaction score governs if you can react in time
     // Skill of 5 without relevant encumbrance guarantees a block attempt
     float melee_skill = has_active_bionic( bio_cqb ) ? 5 : get_skill_level( skill_melee );
-    if( !x_in_y( melee_skill * 20.0 * get_limb_score( limb_score_reaction ), 100 ) ) {
+    if( !guarding && !x_in_y( melee_skill * 20.0 * get_limb_score( limb_score_reaction ), 100 ) ) {
         add_msg_debug( debugmode::DF_MELEE, "Block roll failed" );
         return false;
     }
 
-    blocks_left--;
+    if( !guarding ) {
+        blocks_left--;
+    }
 
     // This bonus absorbs damage from incoming attacks before they land,
     // but it still counts as a block even if it absorbs all the damage.
     float total_phys_block = mabuff_block_bonus();
 
     // Extract this to make it easier to implement shields/multiwield later
-    item_location shield = best_shield();
+    item_location shield = guarding ? get_wielded_item() : best_shield();
 
     // Check if we are going to block with an item. This could
     // be worn equipment with the BLOCK_WHILE_WORN flag.
     const bool has_shield = !!shield;
-    bool worn_shield = has_shield && shield->has_flag( flag_BLOCK_WHILE_WORN );
+    bool worn_shield = !guarding && has_shield && shield->has_flag( flag_BLOCK_WHILE_WORN );
 
     bool conductive_shield = false;
     bool unarmed = !is_armed();
-    bool force_unarmed = martial_arts_data->is_force_unarmed();
-    bool allow_weapon_blocking = martial_arts_data->can_weapon_block();
-    bool armed_body_block = weapon.has_flag( flag_ALLOWS_BODY_BLOCK );
+    bool force_unarmed = !guarding && martial_arts_data->is_force_unarmed();
+    bool allow_weapon_blocking = guarding || martial_arts_data->can_weapon_block();
+    bool armed_body_block = !guarding && weapon.has_flag( flag_ALLOWS_BODY_BLOCK );
 
     // boolean check if blocking is being done with unarmed or not
     const bool item_blocking = allow_weapon_blocking && has_shield && !unarmed && !armed_body_block;
@@ -2248,6 +2564,10 @@ bool Character::block_hit( Creature *source, bodypart_id &bp_hit, damage_instanc
     // fire martial arts block-triggered effects
     martial_arts_data->ma_onblock_effects( *this );
 
+    // Environmental hits have no attacker to counter.
+    if( !source ) {
+        return true;
+    }
     // Check if we have any block counters
     matec_id tec = std::get<0>( pick_technique( *source, shield, false, false, true ) );
 

@@ -12,6 +12,43 @@
 #include "sdl_geometry.h"
 #include "sdl_wrappers.h"
 #include "sdltiles.h"
+#include "font_loader.h"
+#include "imgui_font_bounds.h"
+
+TEST_CASE( "merged_chinese_glyphs_fit_the_first_visible_imgui_line", "[fp3d][font]" )
+{
+    const int height = GENERATE( 16, 20, 24, 30, 36 );
+    ImFontAtlas atlas;
+    ImFontGlyphRangesBuilder builder;
+    builder.AddText( "Agy选择两个物品来比较费利克斯凡伦丁奥克兰读取世界，。" );
+    ImVector<ImWchar> ranges;
+    builder.BuildRanges( &ranges );
+    ImFontConfig cfg;
+    cfg.FontBuilderFlags = ImGuiFreeTypeBuilderFlags_Bitmap;
+    ImFont *font = atlas.AddFontFromFileTTF( "data/font/Terminus.ttf", height, &cfg, ranges.Data );
+    REQUIRE( font );
+    cfg.MergeMode = true;
+    cfg.FontBuilderFlags = 0;
+    REQUIRE( atlas.AddFontFromFileTTF( "data/font/unifont.ttf", height, &cfg, ranges.Data ) );
+    REQUIRE( atlas.Build() );
+    const auto before = font->Glyphs;
+    cataimgui::fit_cjk_to_line( *font );
+    for( int i = 0; i < font->Glyphs.Size; ++i ) {
+        const auto &g = font->Glyphs[i];
+        const auto &old = before[i];
+        const unsigned cp = g.Codepoint;
+        CAPTURE( height, cp, old.Y0, old.Y1 );
+        CHECK( g.AdvanceX == old.AdvanceX );
+        if( cp < 128 ) {
+            CHECK( g.Y0 == old.Y0 );
+            CHECK( g.Y1 == old.Y1 );
+        } else if( cp >= 0x3000 && cp <= 0x9fff ) {
+            CHECK( g.Y0 >= 0 );
+            CHECK( g.Y1 <= height );
+            CHECK( g.Y1 - g.Y0 == std::min( old.Y1 - old.Y0, static_cast<float>( height ) ) );
+        }
+    }
+}
 
 TEST_CASE( "fp3d_font_keeps_complete_wide_and_tall_glyphs", "[fp3d][font]" )
 {

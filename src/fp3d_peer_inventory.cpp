@@ -1,3 +1,4 @@
+#include "weapon_mode.h"
 #include "fp3d_peer_inventory.h"
 #include "fp3d_gun_slots.h"
 #include "fp3d_job_page.h"
@@ -86,6 +87,7 @@
 #include "realtime_corpse_work.h"
 #include "realtime_grooming.h"
 #include "realtime_item_work.h"
+#include "fp3d_drink.h"
 #include "handle_liquid.h"
 #include "mapdata.h"
 #include "realtime_robot.h"
@@ -219,6 +221,10 @@ struct extraction_picker {
         tripoint_abs_ms pos;
         int amount;
         std::string label;
+        std::optional<realtime::liquid_pour> site;
+        bool same_target( const choice &other ) const {
+            return site ? other.site && *site == *other.site : !other.site && id == other.id;
+        }
     };
     std::optional<choice> corpse;
     std::vector<choice> selected;
@@ -352,7 +358,12 @@ static bool valid_extraction( avatar &who, map &here, bionic &bio, const implant
         realtime::extractable_water( *source.loc ) != source.amount ) {
         return false;
     }
+    const auto sites = realtime::water_extraction_sites( who, here, *source.loc );
     return std::all_of( picker.selected.begin(), picker.selected.end(), [&]( const auto &dest ) {
+        if( dest.site ) {
+            return guest_sees_tile( who, dest.pos ) &&
+                   std::find( sites.begin(), sites.end(), *dest.site ) != sites.end();
+        }
         return dest.loc && dest.loc.pos_abs() == dest.pos && dest.loc->realtime_item_id == dest.id &&
                !source.loc.eventually_contains( dest.loc ) &&
                realtime::water_capacity( who, dest.loc, *source.loc ) == dest.amount;
@@ -397,7 +408,7 @@ static bool refresh_extraction( avatar &who, map &here, bionic &bio, implant_tar
         }
         const bool marked = std::any_of( picker.selected.begin(), picker.selected.end(),
         [&]( const auto &dest ) {
-            return dest.id == loc->realtime_item_id;
+            return !dest.site && dest.id == loc->realtime_item_id;
         } );
         auto label = string_format( "%s%s · %d", picker.corpse ? ( marked ? "[x] " : "[ ] " ) : "",
                                     utf8_wrapper( entry.name ).substr( 0, 98 ).str(), amount );
@@ -406,7 +417,33 @@ static bool refresh_extraction( avatar &who, map &here, bionic &bio, implant_tar
             label += loc.held_by( who ) ? fp3d_ui::text( " (carried)", "（随身）" ) :
                      string_format( " (%+d,%+d)", offset.x(), offset.y() );
         }
-        picker.rows.push_back( { loc, loc->realtime_item_id, loc.pos_abs(), amount, std::move( label ) } );
+        picker.rows.push_back( { loc, loc->realtime_item_id, loc.pos_abs(), amount, std::move( label ), {} } );
+    }
+    if( picker.corpse && !picker.more ) {
+        for( auto &plan : realtime::water_extraction_sites( who, here, *picker.corpse->loc ) ) {
+            const auto pos = plan.map_target ? *plan.map_target : plan.destination.pos_abs();
+            if( !guest_sees_tile( who, pos ) ) {
+                continue;
+            }
+            if( skip ) {
+                --skip;
+                continue;
+            }
+            if( picker.rows.size() == extraction_page_size ) {
+                picker.more = true;
+                break;
+            }
+            const auto offset = pos - who.pos_abs();
+            const char *type = plan.fixed_tank ? fp3d_ui::text( "Vehicle tank", "车载储液罐" ) :
+                               plan.destination_type == "keg" ? fp3d_ui::text( "Keg", "固定酒桶" ) :
+                               fp3d_ui::text( "Pour on ground", "倒在地上" );
+            extraction_picker::choice row{ {}, 0, pos, plan.amount, {}, std::move( plan ) };
+            const bool marked = std::any_of( picker.selected.begin(), picker.selected.end(),
+            [&]( const auto &dest ) { return dest.same_target( row ); } );
+            row.label = string_format( "%s %s · %d (%+d,%+d)", marked ? "[x]" : "[ ]", type,
+                                       row.amount, offset.x(), offset.y() );
+            picker.rows.push_back( std::move( row ) );
+        }
     }
     return true;
 }
@@ -422,9 +459,15 @@ static bool choose_extraction( avatar &who, map &here, bionic &bio, implant_targ
         if( !picker.corpse || picker.selected.empty() ) {
             return false;
         }
-        std::vector<item_location> containers;
+        std::vector<realtime::liquid_pour> containers;
         for( const auto &dest : picker.selected ) {
-            containers.push_back( dest.loc );
+            if( dest.site ) {
+                containers.push_back( *dest.site );
+            } else {
+                auto &plan = containers.emplace_back();
+                plan.destination = dest.loc;
+                plan.amount = dest.amount;
+            }
         }
         return realtime::activate_water_extractor( who, here, bio, picker.corpse->loc, containers );
     }
@@ -441,7 +484,7 @@ static bool choose_extraction( avatar &who, map &here, bionic &bio, implant_targ
             picker.page = 0;
         } else {
             auto it = std::find_if( picker.selected.begin(), picker.selected.end(), [&]( const auto &dest ) {
-                return dest.id == picked.id;
+                return dest.same_target( picked );
             } );
             if( it == picker.selected.end() ) {
                 picker.selected.push_back( picked );
@@ -1471,71 +1514,6 @@ static bool can_unfold( const avatar &viewer, const item_location &loc )
            ( loc.held_by( viewer ) || loc.where() == item_location::type::map );
 }
 
-static bool can_start_disassembly( const item &object )
-{
-    if( object.is_favorite || object.has_var( "activity_var" ) || !object.is_disassemblable() ||
-        object.active || !object.get_var( "contained_name" ).empty() ) {
-        return false;
-    }
-    if( object.typeId() == itype_id( "disassembly" ) ) {
-        return object.is_craft() && object.components.size() == 1 &&
-               recipe_dictionary::get_uncraft( object.components.begin()->first );
-    }
-    return object.empty() && ( !object.count_by_charges() || object.charges > 0 );
-}
-
-static bool start_disassembly( avatar &viewer, map &here, const item_location &loc,
-                               int requested, int shown )
-{
-    const bool cargo = loc.where() == item_location::type::vehicle;
-    const auto site = cargo ? realtime::disassembly_cargo_site( viewer, loc ) : std::string();
-    if( !get_creature_tracker().continuous_projection() ||
-        !can_start_disassembly( *loc ) || viewer.is_worn( *loc ) ||
-        !realtime_transfer_reachable( loc, viewer ) ||
-        ( cargo ? site.empty() : ( viewer.in_vehicle || !here.can_put_items( loc.pos_bub( here ) ) ) ) ) {
-        return false;
-    }
-    const bool resume = loc->typeId() == itype_id( "disassembly" );
-    if( !cargo && loc.where() != item_location::type::map && ( resume || !loc.held_by( viewer ) ) ) {
-        return false;
-    }
-    if( shown != loc->count() || requested < 0 || requested > shown || ( resume && requested ) ) {
-        return false;
-    }
-    const int qty = resume ? loc->get_making_batch_size() : requested ? requested : shown;
-    viewer.invalidate_crafting_inventory();
-    if( !resume && qty < shown ) {
-        if( !loc->count_by_charges() || qty % realtime::disassembly_step( *loc ) != 0 ) {
-            return false;
-        }
-        item portion( *loc );
-        portion.charges = qty;
-        if( !viewer.can_disassemble( portion, viewer.crafting_inventory() ).success() ) {
-            return false;
-        }
-    } else if( !viewer.can_disassemble( *loc, viewer.crafting_inventory() ).success() ) {
-        return false;
-    }
-    const recipe &r = resume ? loc->get_making() : recipe_dictionary::get_uncraft( loc->typeId() );
-    const int64_t cost = r.time_to_craft_moves( viewer, recipe_time_flag::ignore_proficiencies );
-    if( qty < 1 || cost < 0 || cost > std::numeric_limits<int>::max() / qty ) {
-        return false;
-    }
-    // Reuse the native non-interactive placement and tool choices. Never
-    // open a selection dialog on the host for another player's work.
-    player_activity job( disassemble_activity_actor( static_cast<int>( cost * qty ) ) );
-    job.targets.push_back( loc );
-    job.placement = loc.pos_abs();
-    job.position = qty;
-    job.index = 0;
-    job.str_values = { "realtime_single_disassembly", "realtime_peer_disassembly" };
-    if( cargo ) {
-        job.str_values.push_back( site );
-    }
-    viewer.assign_activity( job );
-    return viewer.activity.id() == job.id();
-}
-
 static bool needs_thaw( const item &food )
 {
     return food.is_food() && food.has_own_flag( flag_FROZEN ) &&
@@ -2457,7 +2435,7 @@ bool apply( avatar &viewer, map &here, const JsonObject &obj, inventory_session 
             return false;
         }
         return loc->typeId() == itype_id( "disassembly" ) ?
-               start_disassembly( viewer, here, loc, 0, shown_count ) :
+               fp3d_inventory::start_disassembly( viewer, here, loc, 0, shown_count ) :
                viewer.has_recipe( &loc->get_making() ) && fp3d_crafting::resume( viewer, loc );
     }
     if( verb == "pickup_rule" ) {
@@ -2671,13 +2649,17 @@ bool apply( avatar &viewer, map &here, const JsonObject &obj, inventory_session 
         return viewer.activity.id().str() == "ACT_OPERATION";
     }
     drop_locations work_batch;
-    if( verb == "wash" || verb == "batch_heat" || verb == "place" ||
+    if( verb == "wash" || verb == "batch_heat" || verb == "place" || verb == "drop_many" ||
         ( verb == "insert" && !batch.empty() ) ) {
         if( viewer.pos_abs() != session.menu_origin || viewer.is_mounted() ||
             batch.empty() || batch.size() > session.items.size() ||
             std::find( batch.begin(), batch.end(), index ) == batch.end() ||
             ( ( verb == "wash" || verb == "batch_heat" ) &&
               ( viewer.is_underwater() || !get_creature_tracker().continuous_projection() ) ) ) {
+            return false;
+        }
+        std::vector<int> amounts;
+        if( verb == "drop_many" && ( !obj.read( "amounts", amounts ) || amounts.size() != batch.size() ) ) {
             return false;
         }
         const auto stacks = obj.get_array( "stacks" );
@@ -2701,7 +2683,11 @@ bool apply( avatar &viewer, map &here, const JsonObject &obj, inventory_session 
                 } ) ) {
                 return false;
             }
-            work_batch.emplace_back( target, target->count() );
+            const int amount = amounts.empty() ? target->count() : amounts[i];
+            if( amount <= 0 || amount > target->count() ) {
+                return false;
+            }
+            work_batch.emplace_back( target, amount );
         }
         // Like local multi-insert, move a selected container and its contents
         // once, not as separate stacks. Other verbs reject overlapping input.
@@ -2715,11 +2701,30 @@ bool apply( avatar &viewer, map &here, const JsonObject &obj, inventory_session 
             }
             return false;
         };
-        if( verb == "insert" ) {
+        if( verb == "insert" || verb == "drop_many" ) {
             work_batch.remove_if( nested_in_selection );
         } else if( std::any_of( work_batch.begin(), work_batch.end(), nested_in_selection ) ) {
             return false;
         }
+    }
+    if( verb == "drop_many" ) {
+        if( work_batch.empty() || std::any_of( work_batch.begin(), work_batch.end(),
+        [&]( const drop_location &part ) {
+            return !part.first.held_by( viewer ) || !viewer.can_drop( *part.first ).success();
+        } ) ) {
+            return false;
+        }
+        size_t moved = 0;
+        for( const auto &part : work_batch ) {
+            if( transfer( viewer, here, part.first, false, part.second ) ) {
+                ++moved;
+            }
+        }
+        if( moved != work_batch.size() ) {
+            feedback = string_format( fp3d_ui::text( "Dropped %zu / %zu", "已放下 %zu / %zu" ),
+                                      moved, work_batch.size() );
+        }
+        return moved != 0;
     }
     if( verb == "place" ) {
         tripoint_abs_ms position;
@@ -3353,7 +3358,7 @@ bool apply( avatar &viewer, map &here, const JsonObject &obj, inventory_session 
                vehicle_unfolding_activity_actor::start_realtime( viewer, loc );
     }
     if( verb == "disassemble" ) {
-        return start_disassembly( viewer, here, loc, quantity, shown_count );
+        return fp3d_inventory::start_disassembly( viewer, here, loc, quantity, shown_count );
     }
     if( verb == "treat" ) {
         return slot >= 0 && static_cast<size_t>( slot ) < session.item_parts.size() &&
@@ -3366,6 +3371,10 @@ bool apply( avatar &viewer, map &here, const JsonObject &obj, inventory_session 
         }
         const int actions = item_actions( viewer, *loc, &session.items );
         if( verb == "consume" ) {
+            if( const auto drink = fp3d_inventory::contained_drink( loc, viewer ) ) {
+                consume_activity_actor::start_realtime_consumption( viewer, drink );
+                return consume_activity_actor::is_realtime_consumption( viewer.activity, viewer );
+            }
             if( !( actions & ( detail::food | detail::drink | detail::dose ) ) ) {
                 return false;
             }
@@ -4977,6 +4986,7 @@ static void write_rows( JsonOut &out, std::ostringstream &buffer, avatar &viewer
     std::vector<int> lights;
     std::vector<std::pair<int, int>> disassembly_steps;
     std::vector<int> busy_corpses;
+    std::vector<int> activatable_rows;
     // Keep selected stacks on screen with their pocket chains. Use the current
     // observer's capture, never a copied row or an index from a previous page.
     auto &offsets = session.item_offsets;
@@ -5074,6 +5084,9 @@ static void write_rows( JsonOut &out, std::ostringstream &buffer, avatar &viewer
             outfits.emplace( static_cast<int>( items.size() ), std::move( *layers ) );
         }
         items.push_back( loc );
+        if( loc->type->has_use() || loc->has_relic_activation() ) {
+            activatable_rows.push_back( static_cast<int>( items.size() - 1 ) );
+        }
         out.start_array();
         out.write( entry.name );
         out.write( entry.group );
@@ -5112,13 +5125,15 @@ static void write_rows( JsonOut &out, std::ostringstream &buffer, avatar &viewer
         out.write( loc->get_relative_rot() );
         out.write( loc->get_owner().str() );
         out.write( loc->active );
-        const bool disassemble = !viewer.is_worn( *loc ) && can_start_disassembly( *loc ) &&
+        const bool disassemble = !viewer.is_worn( *loc ) && fp3d_inventory::can_start_disassembly( *loc ) &&
                                  ( loc.where() == item_location::type::vehicle ?
                                    !realtime::disassembly_cargo_site( viewer, loc ).empty() :
                                    !viewer.in_vehicle && ( loc.where() == item_location::type::map ||
                                            ( loc.held_by( viewer ) && loc->typeId() != itype_id( "disassembly" ) ) ) );
         const int actions = loc->is_owned_by( viewer, true ) && reachable_aboard( viewer, here, loc ) &&
-                            fp3d_inventory::accessible( loc, viewer, here ) ? item_actions( viewer, *loc ) : 0;
+                            fp3d_inventory::accessible( loc, viewer, here ) ?
+                            ( fp3d_inventory::contained_drink( loc, viewer ) ?
+                              inventory_snapshot::detail::drink : item_actions( viewer, *loc ) ) : 0;
         if( disassemble ) {
             const int step = realtime::disassembly_step( *loc );
             if( step > 1 ) {
@@ -5158,6 +5173,7 @@ static void write_rows( JsonOut &out, std::ostringstream &buffer, avatar &viewer
         out.end_array();
     }
     out.end_array();
+    out.member( "activatable_rows", activatable_rows );
     out.member( "stamina", fp3d_hud::stamina_text( viewer ) );
     if( !selected_rows.empty() ) {
         out.member( "page_selection", selected_rows );
@@ -8044,6 +8060,13 @@ std::string inventory_session::handle( avatar &viewer, map &here, const std::str
     const scoped_crafter crafter( viewer );
     const scoped_item_viewer names( viewer );
     const auto now = std::chrono::steady_clock::now();
+    if( payload.compare( 0, 5, "mode:" ) == 0 ) {
+        const auto split = payload.find( ':', 5 );
+        if( !viewer.is_dead_state() && payload.size() <= 256 && split != std::string::npos ) {
+            weapon_mode::select( viewer, payload.substr( 5, split - 5 ), payload.substr( split + 1 ) );
+        }
+        return {};
+    }
     if( payload.compare( 0, 5, "talk:" ) == 0 ) {
         if( payload.size() > 1024 || now < next_request ) {
             return {};
@@ -8051,7 +8074,8 @@ std::string inventory_session::handle( avatar &viewer, map &here, const std::str
         next_request = now + std::chrono::milliseconds( 100 );
         return talk( viewer, here, payload, action_time );
     }
-    if( conversation ) {
+    // A route preview may browse the same read-only survey during a conversation.
+    if( conversation && payload.compare( 0, 6, "atlas:" ) != 0 ) {
         if( payload != "open" ) {
             return {};
         }
@@ -8987,7 +9011,9 @@ std::string inventory_session::handle( avatar &viewer, map &here, const std::str
                         offered_relic = loc;
                     }
                 } else if( option.enabled ) {
-                    if( option.method == "transform" && light_switch( viewer, here, loc ) ) {
+                    if( option.method == fp3d_inventory::drink_contents ) {
+                        command = "consume";
+                    } else if( option.method == "transform" && light_switch( viewer, here, loc ) ) {
                         command = "switch_light";
                     } else if( option.method == "transform" && mechanical_switch( viewer, here, loc ) ) {
                         command = "mechanical_switch";
@@ -9002,7 +9028,8 @@ std::string inventory_session::handle( avatar &viewer, map &here, const std::str
                         command = "document_page";
                     } else if( option.method == "CHANGE_OUTFIT" && outfits.count( found - items.begin() ) ) {
                         command = "outfit";
-                    } else if( option.method.empty() ) {
+                    } else if( option.method.empty() || consume_activity_actor::supports_realtime_consumption(
+                                   *loc, option.method ) ) {
                         using detail = inventory_snapshot::detail;
                         const int actions = item_actions( viewer, *loc, &items );
                         if( actions & ( detail::skim | detail::read ) ) {
@@ -9151,6 +9178,21 @@ bool inventory_snapshot::read_rows( const JsonObject &obj, const character_profi
                 return false;
             }
             details.back().coverage[id.str()] = coverage.get_int( 1 );
+        }
+    }
+    if( obj.has_array( "activatable_rows" ) ) {
+        for( int index : obj.get_array( "activatable_rows" ) ) {
+            if( index < 0 || static_cast<size_t>( index ) >= details.size() ||
+                details[index].activatable ) {
+                return false;
+            }
+            details[index].activatable = true;
+        }
+    } else {
+        // Older hosts send only the visible type. The host still checks every request.
+        for( auto &row : details ) {
+            const itype_id type( row.sprite );
+            row.activatable = type.is_valid() && type->has_use();
         }
     }
     page_selection.clear();
@@ -11198,13 +11240,24 @@ void inventory_snapshot::request( size_t index, const std::string &verb, int slo
             out.member( "focus_source", true );
         }
     }
-    if( verb == "wash" || verb == "batch_heat" || verb == "place" ||
+    if( verb == "wash" || verb == "batch_heat" || verb == "place" || verb == "drop_many" ||
         ( verb == "insert" && ( insert_quantity || !selection.empty() ) ) ) {
         const auto batch = selection.empty() ? std::vector<size_t>{ index } : selection;
         if( batch.size() > 2048 ) {
             return;
         }
         out.member( "indices", batch );
+        if( verb == "drop_many" ) {
+            std::vector<int> amounts;
+            for( size_t i : batch ) {
+                if( i >= details.size() ) {
+                    return;
+                }
+                auto amount = use_menu.quantities.find( i );
+                amounts.push_back( amount == use_menu.quantities.end() ? details[i].count : amount->second );
+            }
+            out.member( "amounts", amounts );
+        }
         out.member( "stacks" );
         out.start_array();
         for( size_t i : batch ) {

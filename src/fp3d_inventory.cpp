@@ -13,11 +13,14 @@
 #include "creature_tracker.h"
 #include "realtime_corpse_work.h"
 #include "realtime_item_work.h"
+#include "fp3d_drink.h"
 #include "realtime_maple.h"
 #include "realtime_sight.h"
 #include "avatar.h"
 #include "cata_scope_helpers.h"
 #include "ret_val.h"
+#include "recipe.h"
+#include "recipe_dictionary.h"
 #include "fault.h"
 #include "fp3d_journal.h"
 #include "fp3d_reload_wheel.h"
@@ -546,6 +549,28 @@ bool inspectable( const item_location &location, const avatar &you, const map &h
            here.accessible_items( p ) && here.could_see_items( p, you );
 }
 
+item_location contained_drink( item_location vessel, const avatar &who )
+{
+    if( !vessel || !vessel->is_watertight_container() || vessel->num_item_stacks() != 1 ||
+        !vessel->is_owned_by( who, true ) ) {
+        return {};
+    }
+    item &drink = vessel->only_item();
+    if( !drink.is_food() || drink.get_comestible()->comesttype != "DRINK" ||
+        !drink.made_of( phase_id::LIQUID ) || drink.count() <= 0 || !drink.is_owned_by( who, true ) ||
+        !consume_activity_actor::supports_realtime_consumption( drink ) ) {
+        return {};
+    }
+    item_location source( vessel, &drink );
+    const item_pocket *pocket = source.parent_pocket();
+    if( !pocket || !pocket->is_type( pocket_type::CONTAINER ) || !pocket->watertight() ||
+        pocket->is_forbidden() || ( pocket->will_spill_if_unsealed() && drink.count() > 1 &&
+                                   vessel.where() != item_location::type::map && !who.is_wielding( *vessel ) ) ) {
+        return {};
+    }
+    return source;
+}
+
 std::vector<use_option> use_options( const item_location &location, const avatar &you, const map &here,
                                      bool realtime )
 {
@@ -553,6 +578,10 @@ std::vector<use_option> use_options( const item_location &location, const avatar
     std::vector<use_option> result;
     if( !accessible( location, you, here ) ) { return result; }
     const item &object = *location;
+    if( const auto drink = contained_drink( location, you ) ) {
+        result.push_back( { drink_contents, string_format( fp3d_ui::text( "Drink one serving of %s",
+                            "直接饮用一份%s" ), remove_color_tags( drink->tname() ) ), {}, true, false } );
+    }
     if( realtime && has_mendable_fault( object ) ) {
         result.push_back( { mend_from_inventory, fp3d_ui::text( "Mend fault", "修复故障" ),
                             fp3d_ui::text( "Choose a fault to mend.", "选择要修复的故障。" ),
@@ -1249,6 +1278,74 @@ bool can_insert( const operation &action, avatar &you, const map &here, std::str
     return true;
 }
 
+bool can_start_disassembly( const item &object )
+{
+    if( object.is_favorite || object.has_var( "activity_var" ) || !object.is_disassemblable() ||
+        object.active || !object.get_var( "contained_name" ).empty() ) {
+        return false;
+    }
+    if( object.typeId() == itype_id( "disassembly" ) ) {
+        return object.is_craft() && object.components.size() == 1 &&
+               recipe_dictionary::get_uncraft( object.components.begin()->first );
+    }
+    return object.empty() && ( !object.count_by_charges() || object.charges > 0 );
+}
+
+bool start_disassembly( avatar &viewer, map &here, const item_location &loc,
+                        int requested, int shown )
+{
+    if( !loc || viewer.activity || !loc->is_owned_by( viewer, true ) ) {
+        return false;
+    }
+    const bool cargo = loc.where() == item_location::type::vehicle;
+    const auto site = cargo ? realtime::disassembly_cargo_site( viewer, loc ) : std::string();
+    if( !get_creature_tracker().continuous_projection() ||
+        !can_start_disassembly( *loc ) || viewer.is_worn( *loc ) ||
+        !realtime_transfer_reachable( loc, viewer ) ||
+        ( cargo ? site.empty() : ( viewer.in_vehicle || !here.can_put_items( loc.pos_bub( here ) ) ) ) ) {
+        return false;
+    }
+    const bool resume = loc->typeId() == itype_id( "disassembly" );
+    if( !cargo && loc.where() != item_location::type::map && ( resume || !loc.held_by( viewer ) ) ) {
+        return false;
+    }
+    if( shown != loc->count() || requested < 0 || requested > shown || ( resume && requested ) ) {
+        return false;
+    }
+    const int qty = resume ? loc->get_making_batch_size() : requested ? requested : shown;
+    viewer.invalidate_crafting_inventory();
+    if( !resume && qty < shown ) {
+        if( !loc->count_by_charges() || qty % realtime::disassembly_step( *loc ) != 0 ) {
+            return false;
+        }
+        item portion( *loc );
+        portion.charges = qty;
+        if( !viewer.can_disassemble( portion, viewer.crafting_inventory() ).success() ) {
+            return false;
+        }
+    } else if( !viewer.can_disassemble( *loc, viewer.crafting_inventory() ).success() ) {
+        return false;
+    }
+    const recipe &r = resume ? loc->get_making() : recipe_dictionary::get_uncraft( loc->typeId() );
+    const int64_t cost = r.time_to_craft_moves( viewer, recipe_time_flag::ignore_proficiencies );
+    if( qty < 1 || cost < 0 || cost > std::numeric_limits<int>::max() / qty ) {
+        return false;
+    }
+    // Reuse the native non-interactive placement and tool choices. Never
+    // open a selection dialog on the host for another player's work.
+    player_activity job( disassemble_activity_actor( static_cast<int>( cost * qty ) ) );
+    job.targets.push_back( loc );
+    job.placement = loc.pos_abs();
+    job.position = qty;
+    job.index = 0;
+    job.str_values = { "realtime_single_disassembly", "realtime_peer_disassembly" };
+    if( cargo ) {
+        job.str_values.push_back( site );
+    }
+    viewer.assign_activity( job );
+    return viewer.activity.id() == job.id();
+}
+
 bool execute( const operation &action, avatar &you, map &here, std::string *error )
 {
     const auto fail = [&]( const std::string &message ) {
@@ -1385,6 +1482,21 @@ bool execute( const operation &action, avatar &you, map &here, std::string *erro
     }
     auto loc = action.items.front().first;
     switch( action.kind ) {
+        case operation_kind::disassemble: {
+            if( action.items.size() != 1 || !loc->is_disassemblable() ) {
+                return fail( fp3d_ui::text( "Select one disassemblable item.", "请选择一件可拆解的物品。" ) );
+            }
+            if( !get_creature_tracker().continuous_projection() ) {
+                return you.disassemble( loc );
+            }
+            const int quantity = action.items.front().second;
+            if( start_disassembly( you, here, loc, quantity == loc->count() ? 0 : quantity, loc->count() ) ) {
+                return true;
+            }
+            const auto check = you.can_disassemble( *loc, you.crafting_inventory() );
+            return fail( check.success() ? fp3d_ui::text( "Cannot disassemble here. Check the item and your current activity.",
+                         "当前无法拆解，请检查物品状态、位置和正在进行的活动。" ) : check.str() );
+        }
         case operation_kind::pickup:
             you.pick_up( action.items );
             return true;
@@ -1552,6 +1664,18 @@ bool execute( const operation &action, avatar &you, map &here, std::string *erro
         case operation_kind::takeoff:
             return loc.held_by( you ) && you.takeoff( loc );
         case operation_kind::use: {
+            if( action.use_method == drink_contents && !action.activate_relic && action.items.size() == 1 ) {
+                const auto drink = contained_drink( loc, you );
+                if( !drink ) {
+                    return fail( fp3d_ui::text( "The drink is no longer available.", "饮料已不可用。" ) );
+                }
+                if( get_creature_tracker().continuous_projection() ) {
+                    consume_activity_actor::start_realtime_consumption( you, drink );
+                    return consume_activity_actor::is_realtime_consumption( you.activity, you );
+                }
+                you.assign_activity( consume_activity_actor( drink ) );
+                return true;
+            }
             if( action.use_method == mend_from_inventory ) {
                 if( !get_creature_tracker().continuous_projection() || !is_single_repair( action ) ||
                     you.activity || you.in_vehicle || you.is_mounted() || !realtime_transfer_reachable( loc, you ) ) {

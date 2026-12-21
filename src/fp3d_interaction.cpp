@@ -18,6 +18,7 @@
 #include "fp3d_realtime_approach.h"
 #include "fp3d_journal.h"
 #include "fp3d_modern_ui.h"
+#include "fp3d_use_menu.h"
 #include "fp3d_compositor.h"
 #include "fp3d_player_actions.h"
 #include "fp3d_quick_menu.h"
@@ -1855,7 +1856,8 @@ std::optional<request> resolve( const std::string &command,
         command == "FP3D_PICKUP_LONG" || command == "FP3D_MAP" ) {
         // Match live hosts and peers. Inventory starts on page zero, while
         // the general panel shortcut restores the previously selected page.
-        const int page = command == "FP3D_MAP" ? 4 : command == fp3d_input::inventory_panel ? 0 : -1;
+        const int page = command == "FP3D_MAP" ? 4 : command == fp3d_input::inventory_panel ?
+                         fp3d_modern_ui::backpack_page : -1;
         auto operation = fp3d_modern_ui::show( you, here, command == "FP3D_PICKUP_LONG",
                                                page, std::nullopt, std::nullopt,
                                                command == "FP3D_PANEL" || command == fp3d_input::inventory_panel );
@@ -1889,8 +1891,9 @@ std::optional<request> resolve( const std::string &command,
         return request{ ACTION_ITEMACTION, std::nullopt, false };
     }
     if( command == "FP3D_AIM" ) {
-        // Keep the saved right-mouse binding, but route to the native action
-        // dispatcher's immediate first-person shot, never the 2D aim UI.
+        // In turn-based first- and third-person views, ACTION_FIRE starts reticle
+        // aiming for a wielded gun. Once aiming, RMB steadies the aim, LMB fires,
+        // and MMB opens the aiming method wheel.
         return request{ ACTION_FIRE, std::nullopt, false };
     }
     if( ( command == "FP3D_INTERACT" || command == "FP3D_INTERACT_LONG" ) &&

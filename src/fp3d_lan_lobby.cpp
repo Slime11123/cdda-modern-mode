@@ -1414,7 +1414,7 @@ void reset()
     local_addresses.clear();
 }
 
-void create( const std::string &nickname, std::uint16_t port, bool advertise )
+void create( const std::string &nickname, std::uint16_t port, bool advertise, bool loopback_only )
 {
     reset();
     const auto name = normalize_name( nickname );
@@ -1430,6 +1430,9 @@ void create( const std::string &nickname, std::uint16_t port, bool advertise )
     sockaddr_in address{};
     address.sin_family = AF_INET;
     address.sin_port = htons( port );
+    if( loopback_only ) {
+        address.sin_addr.s_addr = htonl( INADDR_LOOPBACK );
+    }
     if( listener == INVALID_SOCKET || !nonblocking( listener ) ||
         setsockopt( listener, SOL_SOCKET, SO_EXCLUSIVEADDRUSE,
                     reinterpret_cast<const char *>( &exclusive ), sizeof( exclusive ) ) != 0 ||
@@ -1680,7 +1683,7 @@ void tick() {}
 std::vector<discovered_room> rooms() { return {}; }
 void set_scanning( bool ) {}
 void refresh_scan() {}
-void create( const std::string &, std::uint16_t, bool ) {}
+void create( const std::string &, std::uint16_t, bool, bool ) {}
 void join( const std::string &, const std::string & ) {}
 void choose_save( const std::string & ) {}
 #endif

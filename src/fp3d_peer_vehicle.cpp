@@ -304,6 +304,7 @@ void vehicle_session::publish_links( const avatar &viewer, map &area, JsonOut &o
     // part at the same mount must not inherit a pending selection.
     if( link_assignment != viewer.activity.realtime_work_id ) {
         link_assignment = viewer.activity.realtime_work_id;
+        link_first = 0;
         sockets.clear();
         const auto *method = cable_method( loc );
         for( const auto &tile : area.points_in_radius( viewer.pos_bub( area ), 1 ) ) {
@@ -319,7 +320,7 @@ void vehicle_session::publish_links( const avatar &viewer, map &area, JsonOut &o
                                    fp3d_ui::text( "Remove cable extensions", "拆下延长线" ) } );
             }
             for( const item *extra : viewer.cache_get_items_with( flag_CABLE_SPOOL ) ) {
-                if( sockets.size() < 48 && extension_fits( viewer, *loc, *extra ) ) {
+                if( extension_fits( viewer, *loc, *extra ) ) {
                     sockets.push_back( { viewer.pos_abs(), point_rel_ms::zero, 0, extra->realtime_item_id,
                                        terminal::extend, fp3d_ui::text( "Extend with ", "加接 " ) +
                                        remove_color_tags( extra->tname() ) } );
@@ -336,7 +337,7 @@ void vehicle_session::publish_links( const avatar &viewer, map &area, JsonOut &o
             }
             const bool solar = kind == terminal::solar;
             for( const item *device : viewer.cache_get_items_with( solar ? flag_SOLARPACK_ON : flag_IS_UPS ) ) {
-                if( sockets.size() < 64 && can_plug_in( viewer, *loc, *device, solar ) ) {
+                if( can_plug_in( viewer, *loc, *device, solar ) ) {
                     sockets.push_back( { viewer.pos_abs(), point_rel_ms::zero, 0, device->realtime_item_id,
                                        kind, remove_color_tags( device->tname() ) } );
                 }
@@ -344,9 +345,12 @@ void vehicle_session::publish_links( const avatar &viewer, map &area, JsonOut &o
         }
     }
     out.member( "link_job", link_assignment );
+    const size_t end = std::min( link_first + link_page_size, sockets.size() );
+    out.member( "link_first", link_first );
+    out.member( "link_more", end < sockets.size() );
     out.member( "link_options" );
     out.start_array();
-    for( size_t i = 0; i < sockets.size(); ++i ) {
+    for( size_t i = link_first; i < end; ++i ) {
         const auto &row = sockets[i];
         const auto offset = row.position - viewer.pos_abs();
         out.start_array();
@@ -364,15 +368,29 @@ void vehicle_session::publish_links( const avatar &viewer, map &area, JsonOut &o
     out.end_array();
 }
 
+bool vehicle_session::turn_link_page( const avatar &viewer, std::uint64_t from, bool forward )
+{
+    if( !link_assignment || viewer.activity.realtime_work_id != link_assignment ||
+        from != link_first || !valid_peer_link( viewer ) ||
+        ( forward ? link_first + link_page_size >= sockets.size() : link_first == 0 ) ) {
+        return false;
+    }
+    link_first = forward ? link_first + link_page_size : link_first - link_page_size;
+    return true;
+}
+
 bool vehicle_session::connect( avatar &viewer, map &area, std::uint64_t choice )
 {
-    if( !link_assignment || viewer.activity.realtime_work_id != link_assignment ) {
+    // A delayed click on an old page cannot consume or cancel the current invocation.
+    if( !link_assignment || viewer.activity.realtime_work_id != link_assignment ||
+        ( choice && ( choice <= link_first || choice > link_first + link_page_size ||
+                      choice > sockets.size() ) ) ) {
         return false;
     }
     auto loc = link_source( viewer );
     link_assignment = 0;
     viewer.cancel_activity();
-    if( !choice || !loc || choice > sockets.size() ) {
+    if( !choice || !loc ) {
         return !choice;
     }
     const auto &row = sockets[choice - 1];

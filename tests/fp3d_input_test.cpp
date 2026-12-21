@@ -18,6 +18,33 @@
 #include "realtime_session.h"
 #include "sdl_gamepad.h"
 #include "sdl_wrappers.h"
+#if defined(_WIN32)
+#include "fp3d_text_input.h"
+
+TEST_CASE( "Chinese shortcuts bypass composition while editors accept IME commits",
+           "[fp3d][input][ime][nogame]" )
+{
+    using namespace fp3d_text_input;
+    CHECK( select_route( false, true, true, true ) == route::physical );
+    CHECK( select_route( false, false, false, true ) == route::physical );
+    CHECK( select_route( false, false, true, true ) == route::shortcut );
+    CHECK( select_route( false, false, true, false ) == route::text );
+    CHECK( select_route( true, true, false, true ) == route::text );
+    CHECK( select_route( true, false, true, true ) == route::text );
+
+    SDL_KeyboardEvent key{};
+    key.key = SDLK_KP_7;
+    key.mod = SDL_KMOD_NUM;
+    CHECK( shortcut_char( key ) == '7' );
+    key.mod = SDL_KMOD_NONE;
+    CHECK( shortcut_char( key ) == 0 );
+    key.key = SDLK_KP_PLUS;
+    CHECK( shortcut_char( key ) == '+' );
+    key.mod = SDL_KMOD_CTRL;
+    CHECK( shortcut_char( key ) == 0 );
+}
+#endif
+
 
 TEST_CASE( "multiplayer_guest_escape_routes_to_overlay_work_or_pause", "[guest_escape][nogame]" )
 {
@@ -309,6 +336,18 @@ TEST_CASE( "realtime_movement_reads_physical_bindings_in_character_input_mode",
     REQUIRE_FALSE( is_keycode_mode_supported() );
 
     const auto diagonal = []( int key ) { return key == SDLK_W || key == SDLK_D; };
+    const auto classic = []( int pressed ) {
+        return fp3d_input::resolve_realtime_movement( mode::original_2d, 90,
+        [pressed]( int key ) { return pressed == key; }, false, false );
+    };
+    CHECK( classic( SDLK_W ).y == 0 );
+    CHECK( classic( SDLK_D ).x == 0 );
+    CHECK( classic( SDLK_UP ).y == -1 );
+    CHECK( classic( SDLK_9 ).x == 1 );
+    CHECK( classic( SDLK_9 ).y == -1 );
+    CHECK( classic( SDLK_KP_1 ).x == -1 );
+    CHECK( classic( SDLK_KP_1 ).y == 1 );
+    CHECK( classic( SDLK_RIGHT ).heading_degrees == 0 );
     const auto walking = fp3d_input::resolve_realtime_movement( mode::modern_2d, 90, diagonal, false,
                          false );
     CHECK( walking.x == 1 );

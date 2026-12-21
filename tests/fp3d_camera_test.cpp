@@ -291,6 +291,38 @@ TEST_CASE( "right_camera_hold_and_drag_are_distinct_from_context_clicks",
     CHECK_FALSE( drag.dragging( 2400 ) );
 }
 
+TEST_CASE( "realtime_right_drag_pans_then_returns_without_a_secondary_click", "[fp3d][camera][edge_pan]" )
+{
+    const point size( 1280, 720 );
+    const point center = size / 2;
+    right_camera_drag drag;
+    modern_2d_camera pan;
+    drag.begin( center, 1000 );
+    CHECK( drag.holding() );
+    CHECK( drag.release_at( center + point( 5, 0 ) ) );
+    drag.begin( center, 1200 );
+    CHECK_FALSE( drag.release_at( point( 1200, 360 ) ) );
+    for( const point edge : { point( 8, 360 ), point( 1272, 360 ), point( 640, 8 ), point( 640, 712 ) } ) {
+        drag.begin( center, 2000 );
+        drag.move( edge );
+        REQUIRE( drag.dragging( 2180 ) );
+        for( int i = 0; i < 60; ++i ) {
+            pan.update( true, edge, size, .016f );
+        }
+        const point offset = pan.pixels();
+        CHECK( ( edge.x - center.x ) * offset.x + ( edge.y - center.y ) * offset.y > 0 );
+        CHECK_FALSE( drag.release_at( center ) );
+        CHECK_FALSE( drag.holding() );
+        for( int i = 0; i < 100; ++i ) {
+            pan.update( true, center, size, .016f );
+        }
+        CHECK( pan.pixels() == point::zero );
+    }
+    drag.begin( center, 3000 );
+    drag.cancel();
+    CHECK_FALSE( drag.release_at( center ) );
+}
+
 TEST_CASE( "modern_2d_edge_camera_peeks_and_returns_without_grid_steps", "[fp3d][camera][edge_pan]" )
 {
     modern_2d_camera camera;

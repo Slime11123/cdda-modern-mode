@@ -15,7 +15,7 @@ inline constexpr char inventory_panel[] = "FP3D_INVENTORY";
 // still explicitly select ACTION_INVENTORY for the classic inventory.
 inline void route_world_inventory( std::string &action )
 {
-    if( action == action_ident( ACTION_INVENTORY ) && fp3d_compositor::uses_hud() &&
+    if( action == action_ident( ACTION_INVENTORY ) &&
         fp3d_compositor::survival_menu_available() ) {
         action = inventory_panel;
     }

@@ -5241,6 +5241,12 @@ bool consume_activity_actor::supports_realtime_consumption( const item &target,
         return false;
     }
     const auto &use = *uses.begin();
+    // The three native alcohol effects only modify the drinker and consume
+    // one charge. They never open a target picker or a confirmation dialog.
+    if( target.is_food() && target.get_comestible()->comesttype == "DRINK" &&
+        ( use.first == "ALCOHOL_WEAK" || use.first == "ALCOHOL" || use.first == "ALCOHOL_STRONG" ) ) {
+        return true;
+    }
     if( use.first == "consume_drug" ) {
         const auto *drug = dynamic_cast<const consume_drug_iuse *>( use.second.get_actor_ptr() );
         // Tool-dependent doses are validated and bound by start_realtime_consumption.
@@ -5408,8 +5414,19 @@ static bool consumable_available( const Character &who, const item_location &foo
     // Native consume opens the immediate wrapper on success. Do not open outer
     // containers or trigger a spill dialog while the simulation is stepping.
     const auto *pocket = food.parent_pocket();
-    return pocket && !pocket->will_spill_if_unsealed() &&
-           realtime_transfer_reachable( food.parent_item(), who );
+    const item_location wrapper = food.parent_item();
+    if( !pocket || pocket->is_forbidden() || !realtime_transfer_reachable( wrapper, who ) ) {
+        return false;
+    }
+    if( !pocket->will_spill_if_unsealed() ) {
+        return true;
+    }
+    // consume() removes the last serving before handling the opened pocket.
+    // A partially full, open vessel must remain upright throughout the job.
+    return who.is_avatar() && food->is_food() && food->made_of( phase_id::LIQUID ) &&
+           food->get_comestible()->comesttype == "DRINK" && pocket->watertight() &&
+           ( ( food->count() == 1 && pocket->size() == 1 ) ||
+             wrapper.where() == item_location::type::map || who.is_wielding( *wrapper ) );
 }
 
 bool realtime::npc_consumable( const npc &who, const item_location &source )

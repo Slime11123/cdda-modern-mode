@@ -77,6 +77,9 @@
 #include "mtype.h"
 #include "npc.h"
 #include "npc_orders.h"
+#include "faction_reports.h"
+#include "realtime_creature_progress.h"
+#include "realtime_messages.h"
 #include "npc_attack.h"
 #include "fp3d_npc_dialogue.h"
 #include "npc_opinion.h"
@@ -1707,6 +1710,7 @@ void npc::execute_action( npc_action action )
                 break;
             }
             ai_cache.current_attack->use( *this, ai_cache.current_attack_evaluation.target() );
+            realtime::creature_progress::decision::record( *this );
             ai_cache.current_attack.reset();
             ai_cache.current_attack_evaluation = npc_attack_rating{};
             break;
@@ -1721,6 +1725,7 @@ void npc::execute_action( npc_action action )
                 debugmsg( "NPC tried to reload without weapon" );
             }
             do_reload( get_wielded_item() );
+            realtime::creature_progress::decision::record( *this );
         }
         break;
 
@@ -1821,6 +1826,7 @@ void npc::execute_action( npc_action action )
                 activate_bionic_by_id( bio_hydraulics );
             }
             reach_attack( tar );
+            realtime::creature_progress::decision::record( *this );
             break;
         case npc_melee:
             update_path( tar );
@@ -1832,6 +1838,7 @@ void npc::execute_action( npc_action action )
                         activate_bionic_by_id( bio_hydraulics );
                     }
                     melee_attack( *cur, true );
+                    realtime::creature_progress::decision::record( *this );
                 }
             } else {
                 look_for_player( player_character );
@@ -1856,6 +1863,7 @@ void npc::execute_action( npc_action action )
                 pretend_fire( this, mode.qty, *mode );
             } else {
                 fire_gun( here, tar, mode.qty, *mode );
+                realtime::creature_progress::decision::record( *this );
                 // "discard" the fake bio weapon after shooting it
                 if( is_using_bionic_weapon() ) {
                     discharge_cbm_weapon();
@@ -5166,7 +5174,21 @@ void npc::reach_omt_destination()
         if( is_player_ally() ) {
             Character &player_character = get_player_character();
             talk_function::assign_guard( *this );
-            if( rl_dist( player_character.pos_bub(), pos_bub() ) > SEEX * 2 ) {
+            // assign_guard transfers the expedition's leader to the guard record.
+            // An offline leader does not redirect the report to the local avatar.
+            if( const auto *owner = maybe_get_value( "mp_guard_player" ) ) {
+                const auto &guests = realtime::online_guests();
+                const auto found = guests.find( static_cast<int>( owner->dbl() ) );
+                if( found != guests.end() && !found->second->is_dead_state() &&
+                    rl_dist( found->second->pos_abs(), pos_abs() ) > SEEX * 2 ) {
+                    std::string label;
+                    nc_color color;
+                    if( faction_reports::contact( *this, *found->second, false, label, color ) == 2 ) {
+                        realtime::queue_guest_notice( *found->second, string_format(
+                            _( "From your two-way radio you hear %s reporting in, 'I've arrived, boss!'" ), disp_name() ) );
+                    }
+                }
+            } else if( rl_dist( player_character.pos_bub(), pos_bub() ) > SEEX * 2 ) {
                 if( player_character.cache_has_item_with_flag( flag_TWO_WAY_RADIO, true ) &&
                     cache_has_item_with_flag( flag_TWO_WAY_RADIO, true ) ) {
                     add_msg_if_player_sees( pos_bub(), m_info, _( "From your two-way radio you hear %s reporting in, "

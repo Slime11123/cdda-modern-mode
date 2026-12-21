@@ -497,6 +497,31 @@ static std::string pour_destination_site( const Character &who, const item_locat
            dest.pos_abs().to_string() + "/" + realtime::tank_site( veh );
 }
 
+static std::vector<item_location> nearby_tank_bases( const Character &who, map &here )
+{
+    std::vector<item_location> result;
+    // A long vehicle can cover several adjacent tiles. Scan its parts once,
+    // only when the context menu opens, and only bind tanks within reach.
+    std::set<vehicle *> visited;
+    for( const auto &tile : here.points_in_radius( who.pos_bub( here ), 1, 0 ) ) {
+        vehicle *veh = veh_pointer_or_null( here.veh_at( tile ) );
+        if( !veh || !visited.insert( veh ).second || !veh->realtime_entity_id ||
+            !realtime::vehicle_stationary_for_work( *veh ) || veh->is_locked || !veh->is_owned_by( who, true ) ) {
+            continue;
+        }
+        for( int i = 0; i < veh->part_count(); ++i ) {
+            const auto &part = veh->part( i );
+            if( part.removed || part.is_fake || !part.is_tank() || !part.is_available() ||
+                square_dist( who.pos_abs(), veh->abs_part_pos( i ) ) > 1 ||
+                !realtime::ensure_part_identity( *veh, i ) ) {
+                continue;
+            }
+            result.push_back( veh->part_base( i ) );
+        }
+    }
+    return result;
+}
+
 std::vector<realtime::liquid_pour> realtime::nearby_tank_pours( const Character &who, map &here,
         const item_location &source )
 {
@@ -504,26 +529,10 @@ std::vector<realtime::liquid_pour> realtime::nearby_tank_pours( const Character 
     if( !source || !get_creature_tracker().continuous_projection() || !who.is_avatar() ) {
         return result;
     }
-    // A long vehicle can cover several adjacent tiles. Scan its parts once,
-    // only when the context menu opens, and only bind tanks within reach.
-    std::set<vehicle *> visited;
-    for( const auto &tile : here.points_in_radius( who.pos_bub( here ), 1, 0 ) ) {
-        vehicle *veh = veh_pointer_or_null( here.veh_at( tile ) );
-        if( !veh || !visited.insert( veh ).second || !veh->realtime_entity_id ||
-            !vehicle_stationary_for_work( *veh ) || veh->is_locked || !veh->is_owned_by( who, true ) ) {
-            continue;
-        }
-        for( int i = 0; i < veh->part_count(); ++i ) {
-            const auto &part = veh->part( i );
-            if( part.removed || part.is_fake || !part.is_tank() || !part.is_available() ||
-                square_dist( who.pos_abs(), veh->abs_part_pos( i ) ) > 1 ||
-                !ensure_part_identity( *veh, i ) ) {
-                continue;
-            }
-            auto plan = plan_liquid_pour( who, source, veh->part_base( i ) );
-            if( plan && plan->fixed_tank ) {
-                result.push_back( std::move( *plan ) );
-            }
+    for( auto &tank : nearby_tank_bases( who, here ) ) {
+        auto plan = plan_liquid_pour( who, source, tank );
+        if( plan && plan->fixed_tank ) {
+            result.push_back( std::move( *plan ) );
         }
     }
     return result;
@@ -560,13 +569,14 @@ std::optional<realtime::liquid_pour> realtime::prepare_pour_source( const Charac
     return plan;
 }
 
-std::optional<realtime::liquid_pour> realtime::plan_map_pour( const Character &who, map &here,
-        item_location source, const tripoint_abs_ms &target )
+static std::optional<realtime::liquid_pour> plan_map_destination( const Character &who, map &here,
+        const item &liquid, const tripoint_abs_ms &target, realtime::liquid_pour plan )
 {
+    using namespace realtime;
     if( !get_creature_tracker().continuous_projection() || !who.is_avatar() || who.is_dead_state() ||
         who.in_sleep_state() || who.is_blind() || who.is_underwater() || who.is_mounted() ||
         who.controlling_vehicle || target.z() != who.posz() || !here.inbounds( target ) ||
-        square_dist( target, who.pos_abs() ) > 1 || !source || !source.has_parent() ) {
+        square_dist( target, who.pos_abs() ) > 1 ) {
         return std::nullopt;
     }
     if( who.in_vehicle ) {
@@ -579,12 +589,8 @@ std::optional<realtime::liquid_pour> realtime::plan_map_pour( const Character &w
     if( here.veh_at( tile ) || ( who.pos_abs() != target && !who.sees( here, tile ) ) ||
         here.has_flag( ter_furn_flag::TFLAG_DESTROY_ITEM, tile ) ||
         here.has_flag( ter_furn_flag::TFLAG_SWIMMABLE, tile ) ||
-        source->has_infinite_charges() || source->has_flag( flag_NO_DROP ) ||
-        item_is_blacklisted( source->typeId() ) ) {
-        return std::nullopt;
-    }
-    auto plan = prepare_pour_source( who, source );
-    if( !plan ) {
+        liquid.has_infinite_charges() || liquid.has_flag( flag_NO_DROP ) ||
+        item_is_blacklisted( liquid.typeId() ) ) {
         return std::nullopt;
     }
     auto space = here.furn( tile )->keg_capacity;
@@ -592,49 +598,50 @@ std::optional<realtime::liquid_pour> realtime::plan_map_pour( const Character &w
         auto stack = here.i_at( tile );
         if( !stack.empty() ) {
             item &contents = *stack.begin();
-            if( stack.size() != 1 || contents.typeId() != source->typeId() ||
+            if( stack.size() != 1 || contents.typeId() != liquid.typeId() ||
                 !contents.made_of( phase_id::LIQUID ) || !contents.is_owned_by( who, true ) ||
                 contents.charges <= 0 || contents.has_infinite_charges() ) {
                 return std::nullopt;
             }
-            plan->existing = item_location( map_cursor( tile ), &contents );
-            plan->stored = contents.charges;
+            plan.existing = item_location( map_cursor( tile ), &contents );
+            plan.stored = contents.charges;
             space -= contents.volume();
         }
-        plan->destination_type = "keg";
+        plan.destination_type = "keg";
     } else {
         // A custom drop action may consume the liquid without placing a stack.
         // Do not retry such an effect on every work second.
         if( !here.can_put_items_ter_furn( tile ) || here.impassable( tile ) ||
             here.has_flag( ter_furn_flag::TFLAG_LIQUIDCONT, tile ) ||
-            here.has_flag( ter_furn_flag::TFLAG_NO_FLOOR, tile ) || source->type->drop_action ) {
+            here.has_flag( ter_furn_flag::TFLAG_NO_FLOOR, tile ) || liquid.type->drop_action ) {
             return std::nullopt;
         }
         space = here.free_volume( tile );
-        plan->destination_type = "ground";
+        plan.destination_type = "ground";
     }
-    plan->amount = space > 0_ml ? std::min( plan->available, source->charges_per_volume( space, true ) ) : 0;
-    if( plan->amount <= 0 ) {
+    plan.amount = space > 0_ml ? std::min( plan.available, liquid.charges_per_volume( space, true ) ) : 0;
+    if( plan.amount <= 0 ) {
         return std::nullopt;
     }
-    plan->map_target = target;
-    plan->destination_site = here.ter( tile ).id().str() + "/" + storage_fixture_key( here, tile );
+    plan.map_target = target;
+    plan.destination_site = here.ter( tile ).id().str() + "/" + storage_fixture_key( here, tile );
     return plan;
 }
 
-std::optional<realtime::liquid_pour> realtime::plan_liquid_pour( const Character &who,
-        item_location source, item_location destination, int pocket )
+std::optional<realtime::liquid_pour> realtime::plan_map_pour( const Character &who, map &here,
+        item_location source, const tripoint_abs_ms &target )
 {
-    if( pocket < -1 || !destination || !destination->is_watertight_container() ) {
+    if( !source || !source.has_parent() ) {
         return std::nullopt;
     }
-    auto prepared = prepare_pour_source( who, source );
-    if( !prepared || destination.eventually_contains( source ) ||
-        ( source.has_parent() && source.parent_item().eventually_contains( destination ) ) ) {
-        return std::nullopt;
-    }
-    liquid_pour &plan = *prepared;
-    plan.destination_site = pour_destination_site( who, destination, *source, plan.fixed_tank );
+    auto plan = prepare_pour_source( who, source );
+    return plan ? plan_map_destination( who, here, *source, target, std::move( *plan ) ) : std::nullopt;
+}
+
+static std::optional<realtime::liquid_pour> plan_container_destination( const Character &who,
+        const item &liquid, item_location destination, int pocket, realtime::liquid_pour plan )
+{
+    plan.destination_site = pour_destination_site( who, destination, liquid, plan.fixed_tank );
     if( plan.destination_site.empty() ) {
         return std::nullopt;
     }
@@ -646,14 +653,14 @@ std::optional<realtime::liquid_pour> realtime::plan_liquid_pour( const Character
         if( ( pocket >= 0 && static_cast<int>( i ) != pocket ) || to.is_forbidden() ||
             to.sealed() || !to.can_contain_liquid( upright ) ||
             ( !to.empty() && ( to.size() != 1 || !to.front().made_of( phase_id::LIQUID ) ||
-                               to.front().typeId() != source->typeId() || !to.front().is_owned_by( who, true ) ) ) ) {
+                               to.front().typeId() != liquid.typeId() || !to.front().is_owned_by( who, true ) ) ) ) {
             continue;
         }
-        int amount = to.remaining_capacity_for_item( *source );
+        int amount = to.remaining_capacity_for_item( liquid );
         if( destination.has_parent() ) {
-            amount = std::min( amount, destination.max_charges_by_parent_recursive( *source ).value() );
+            amount = std::min( amount, destination.max_charges_by_parent_recursive( liquid ).value() );
         } else if( !plan.fixed_tank && !to.rigid() && !destination.held_by( who ) ) {
-            amount = std::min( amount, source->charges_per_volume( destination.volume_capacity(), true ) );
+            amount = std::min( amount, liquid.charges_per_volume( destination.volume_capacity(), true ) );
         }
         if( amount <= 0 ) {
             continue;
@@ -674,7 +681,86 @@ std::optional<realtime::liquid_pour> realtime::plan_liquid_pour( const Character
     }
     plan.destination = destination;
     plan.destination_type = destination->typeId().str();
-    return prepared;
+    return plan;
+}
+
+std::optional<realtime::liquid_pour> realtime::plan_liquid_pour( const Character &who,
+        item_location source, item_location destination, int pocket )
+{
+    if( pocket < -1 || !destination || !destination->is_watertight_container() ) {
+        return std::nullopt;
+    }
+    auto prepared = prepare_pour_source( who, source );
+    if( !prepared || destination.eventually_contains( source ) ||
+        ( source.has_parent() && source.parent_item().eventually_contains( destination ) ) ) {
+        return std::nullopt;
+    }
+    return plan_container_destination( who, *source, destination, pocket, std::move( *prepared ) );
+}
+
+std::vector<realtime::liquid_pour> realtime::extraction_sites( const avatar &who, map &here,
+        const item &water )
+{
+    std::vector<liquid_pour> result;
+    if( !water.made_of( phase_id::LIQUID ) || water.charges <= 0 ||
+        !get_creature_tracker().continuous_projection() ) {
+        return result;
+    }
+    liquid_pour seed;
+    seed.available = water.charges;
+    seed.liquid_type = water.typeId().str();
+    for( auto &tank : nearby_tank_bases( who, here ) ) {
+        if( !tank || !tank->is_watertight_container() ) {
+            continue;
+        }
+        auto plan = plan_container_destination( who, water, tank, -1, seed );
+        if( plan && plan->fixed_tank ) {
+            result.push_back( std::move( *plan ) );
+        }
+    }
+    for( const auto &tile : here.points_in_radius( who.pos_bub( here ), 1, 0 ) ) {
+        auto plan = plan_map_destination( who, here, water, here.get_abs( tile ), seed );
+        if( plan ) {
+            result.push_back( std::move( *plan ) );
+        }
+    }
+    return result;
+}
+
+int realtime::pour_extracted_water( Character &who, map &here, const liquid_pour &plan, item &water )
+{
+    if( plan.amount <= 0 || water.charges <= 0 || plan.liquid_type != water.typeId().str() ) {
+        return 0;
+    }
+    const int count = std::min( plan.amount, water.charges );
+    item portion = water;
+    portion.charges = count;
+    if( plan.fixed_tank ) {
+        const auto *cursor = plan.destination ? plan.destination.veh_cursor() : nullptr;
+        if( !cursor || !who.pour_into( vpart_reference( cursor->veh, cursor->part ), portion ) ) {
+            return 0;
+        }
+    } else if( plan.map_target ) {
+        const auto tile = here.get_bub( *plan.map_target );
+        if( plan.destination_type == "keg" ) {
+            if( !iexamine::pour_into_keg( tile, portion, true ) ) {
+                return 0;
+            }
+        } else {
+            if( here.add_item_or_charges( tile, portion, false ).is_null() ) {
+                return 0;
+            }
+#if defined(TILES) && defined(ENABLE_FP3D)
+            fp3d_compositor::player_water_poured( portion, tile );
+#endif
+            portion.charges = 0;
+        }
+    } else {
+        return 0;
+    }
+    const int transferred = count - portion.charges;
+    water.charges -= transferred;
+    return transferred;
 }
 
 void realtime::finish_drained_liquid_source( map &here, const tripoint_bub_ms &source_pos,

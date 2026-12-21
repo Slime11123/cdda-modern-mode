@@ -48,6 +48,7 @@
 #include "mod_manager.h"
 #include "options.h"
 #include "realtime_session.h"
+#include "weapon_mode.h"
 #include "realtime_regions.h"
 #include "realtime_corpse_work.h"
 #include "realtime_scent.h"
@@ -702,6 +703,20 @@ void admission_server::publish( active_guest &viewer, const std::string &key )
         }
         out.end_array();
         out.member( "held", hud.held_item_icon.id );
+        out.member( "weapon_mode", hud.weapon_mode );
+        // A lobby guest has no finalized world item factory. Send display data,
+        // never trust the guest's labels or a menu index for combat resolution.
+        out.member( "weapon_choices" );
+        out.start_array();
+        for( const auto &entry : weapon_mode::options( *viewer.player, true ) ) {
+            out.start_array();
+            out.write( entry.id );
+            out.write( entry.label );
+            out.write( entry.detail );
+            out.write( entry.passive ? 1 : 0 );
+            out.end_array();
+        }
+        out.end_array();
         out.member( "variant", hud.held_item_icon.variant );
         out.member( "active", fp3d_inventory::active_slot() );
         out.member( "bar" );

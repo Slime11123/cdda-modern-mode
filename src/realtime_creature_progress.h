@@ -1,0 +1,101 @@
+#pragma once
+#ifndef CATA_SRC_REALTIME_CREATURE_PROGRESS_H
+#define CATA_SRC_REALTIME_CREATURE_PROGRESS_H
+
+#include <algorithm>
+#include <chrono>
+#include <cstdint>
+#include <optional>
+#include <unordered_map>
+
+class Creature;
+
+namespace realtime::creature_progress
+{
+// Observe only the actor making this decision. Reactions by other creatures
+// and turn-based actions must not start a recovery bar.
+class decision
+{
+    private:
+        static inline thread_local decision *current = nullptr;
+        decision *previous = current;
+        const Creature *actor;
+        bool performed = false;
+        Creature *pending = nullptr;
+
+    public:
+        explicit decision( const Creature &who ) : actor( &who ) {
+            current = this;
+        }
+        decision( const decision & ) = delete;
+        decision &operator=( const decision & ) = delete;
+        ~decision() {
+            current = previous;
+        }
+        static void record( const Creature &who ) {
+            if( current && current->actor == &who ) {
+                current->performed = true;
+            }
+        }
+        static bool prepare( const Creature &who, Creature &target ) {
+            if( !current || current->actor != &who || current->performed ) {
+                return false;
+            }
+            current->pending = &target;
+            return true;
+        }
+        Creature *target() const {
+            return pending;
+        }
+        bool completed() const {
+            return performed;
+        }
+};
+
+struct sample {
+    std::chrono::milliseconds started{};
+    std::chrono::milliseconds ready{};
+    float fraction = 0;
+    bool windup = false;
+};
+extern thread_local std::unordered_map<std::uint64_t, sample> actions;
+
+inline void cooldown( std::uint64_t id, std::chrono::milliseconds now,
+                      std::chrono::milliseconds ready )
+{
+    if( id && ready > now ) {
+        actions[id] = { now, ready, 0.f };
+    }
+}
+
+// A scheduler deadline alone (waiting, pathfinding, walking) cannot create a bar.
+inline void begin_step( std::chrono::milliseconds now )
+{
+    for( auto it = actions.begin(); it != actions.end(); ) {
+        sample &s = it->second;
+        if( now >= s.ready || now < s.started ) {
+            it = actions.erase( it );
+        } else {
+            s.fraction = static_cast<float>( ( now - s.started ).count() ) /
+                         ( s.ready - s.started ).count();
+            ++it;
+        }
+    }
+}
+
+inline bool winding_up( std::uint64_t id )
+{
+    const auto found = actions.find( id );
+    return found != actions.end() && found->second.windup;
+}
+
+inline std::optional<float> get( std::uint64_t id )
+{
+    const auto found = actions.find( id );
+    if( found == actions.end() ) {
+        return std::nullopt;
+    }
+    return found->second.fraction;
+}
+}
+#endif

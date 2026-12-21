@@ -1,4 +1,8 @@
 #include "game_inventory.h"
+#if defined(TILES) && defined(ENABLE_FP3D)
+#include "fp3d_compositor.h"
+#include "fp3d_use_menu.h"
+#endif
 #include "fp3d_menu.h"
 
 #include <imgui/imgui.h>
@@ -1236,6 +1240,16 @@ class activatable_inventory_preset : public pickup_inventory_preset
 
 item_location game_menus::inv::use()
 {
+#if defined(TILES) && defined(ENABLE_FP3D)
+    if( fp3d_compositor::survival_menu_available() ) {
+        avatar &you = get_avatar();
+        you.inv->restack( you );
+        const activatable_inventory_preset preset;
+        return fp3d_modern_ui::choose_use_item( [&]( const item_location &loc ) {
+            return preset.get_denial( loc );
+        } );
+    }
+#endif
     return inv_internal( get_avatar(), activatable_inventory_preset(),
                          _( "Use item" ), 1,
                          _( "You don't have any items you can use." ) );
@@ -2529,6 +2543,13 @@ drop_locations game_menus::inv::multidrop( Character &you )
                  location.get_item()->has_flag( flag_SHREDDED ) );
     } );
 
+#if defined(TILES) && defined(ENABLE_FP3D)
+    if( &you == &get_avatar() && fp3d_compositor::survival_menu_available() ) {
+        return fp3d_modern_ui::choose_drop_items( [&]( const item_location &loc ) {
+            return preset.is_shown( loc );
+        } );
+    }
+#endif
     inventory_drop_selector inv_s( you, preset );
 
     inv_s.add_character_items( you );

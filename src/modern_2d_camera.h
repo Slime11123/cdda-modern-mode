@@ -33,12 +33,22 @@ class right_camera_drag
             held = true;
             moved = false;
         }
+        bool holding() const {
+            return held;
+        }
         void move( point cursor ) {
+            if( !held ) {
+                return;
+            }
             moved = moved || std::abs( cursor.x - start.x ) >= 6 ||
                     std::abs( cursor.y - start.y ) >= 6;
         }
         bool dragging( uint64_t now ) const {
             return held && moved && now - started >= 180;
+        }
+        bool release_at( point cursor ) {
+            move( cursor );
+            return release();
         }
         bool release() {
             const bool click = held && !moved;

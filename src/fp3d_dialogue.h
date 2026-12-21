@@ -2,6 +2,7 @@
 #ifndef CATA_SRC_FP3D_DIALOGUE_H
 #define CATA_SRC_FP3D_DIALOGUE_H
 #if defined(TILES) && defined(ENABLE_FP3D)
+#include <functional>
 #include <optional>
 #include <string>
 #include <vector>
@@ -24,6 +25,7 @@ class window : public cataimgui::window
         ~window() override;
         void set_responses( const std::vector<talk_data> &lines, const std::vector<bool> &enabled );
         void set_history( const std::string &history );
+        std::function<void()> route_preview;
         bool ask_camp_name = false;
         std::string camp_name;
         void handle_action( std::string &action );

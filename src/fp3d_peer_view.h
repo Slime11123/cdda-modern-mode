@@ -4,6 +4,7 @@
 #include <chrono>
 #include <deque>
 #include "fp3d_fast.h"
+#include "modern_2d_camera.h"
 #include "type_id.h"
 #include <cstdint>
 #include <map>
@@ -31,6 +32,7 @@ namespace fp3d_targeting { struct target; }
 #include "safe_reference.h"
 #include "realtime_cooperation.h"
 #include "fp3d_hud.h"
+#include "weapon_mode.h"
 #include "fp3d_peer_vehicle.h"
 #include "fp3d_peer_impacts.h"
 #include "fp3d_realtime_sct.h"
@@ -271,6 +273,8 @@ struct creature_pose : peer_pose {
     int health = 0;
     int max_health = 0;
     int speed = 0;
+    std::optional<float> action_progress;
+    bool melee_windup = false;
     std::string stance;
     std::vector<std::string> effects;
     std::string attitude;
@@ -410,6 +414,7 @@ struct peer_view {
     float attack_scale = 0;
     void add_hit( std::uint64_t entity, int damage, int hp, int maximum );
     fp3d_hud::data hud;
+    std::vector<weapon_mode::option> weapon_choices;
     struct tile_inspection {
         tripoint_abs_ms position;
         int distance;
@@ -451,6 +456,9 @@ struct peer_view {
         std::vector<int> answers;
         std::uint64_t assignment = 0;
         bool cable = false;
+        std::uint64_t link_first = 0;
+        bool link_more = false;
+        std::chrono::steady_clock::time_point link_wait_until{};
         std::vector<std::pair<std::uint64_t, std::string>> options;
         std::string reply( std::uint64_t sequence, std::uint64_t selected ) const;
     };
@@ -468,6 +476,8 @@ struct peer_view {
     };
     std::optional<pointer_action> pressed_action;
     std::optional<std::chrono::steady_clock::time_point> secondary_press;
+    right_camera_drag map_drag;
+    modern_2d_camera map_pan;
     std::optional<std::chrono::steady_clock::time_point> reload_started;
     int reload_key = 0;
     int interact_key = 0;

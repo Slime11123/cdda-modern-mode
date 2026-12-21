@@ -743,7 +743,7 @@ struct targeted_implant_click {
     map &area;
     tripoint_abs_ms target;
     item *corpse = nullptr;
-    std::vector<item_location> *containers = nullptr;
+    std::vector<realtime::liquid_pour> *containers = nullptr;
 };
 
 // A synchronous call may reuse the native activation bookkeeping, never the
@@ -803,8 +803,16 @@ int realtime::water_capacity( const avatar &who, const item_location &loc, const
            std::min( amount, loc.max_charges_by_parent_recursive( water ).value() );
 }
 
+std::vector<realtime::liquid_pour> realtime::water_extraction_sites( const avatar &who, map &here,
+        const item &corpse )
+{
+    item water( itype_water_clean, calendar::turn, extractable_water( corpse ) );
+    water.set_item_temperature( corpse.temperature );
+    return extraction_sites( who, here, water );
+}
+
 bool realtime::activate_water_extractor( avatar &who, map &here, bionic &bio, item_location corpse,
-                                        std::vector<item_location> &containers )
+                                        std::vector<liquid_pour> &containers )
 {
     const auto own = who.find_bionic_by_uid( bio.get_uid() );
     if( &get_map() != &here || implant_click || !own || *own != &bio || !water_extractor( bio ) ||
@@ -816,9 +824,19 @@ bool realtime::activate_water_extractor( avatar &who, map &here, bionic &bio, it
         containers.empty() ) {
         return false;
     }
+    const auto sites = water_extraction_sites( who, here, *corpse );
     std::set<const item *> seen;
-    for( const auto &loc : containers ) {
-        if( water_capacity( who, loc, *corpse ) <= 0 || !seen.insert( loc.get_item() ).second ) {
+    std::set<tripoint_abs_ms> tiles;
+    for( const auto &plan : containers ) {
+        if( plan.map_target || plan.fixed_tank ) {
+            if( std::find( sites.begin(), sites.end(), plan ) == sites.end() ) {
+                return false;
+            }
+        } else if( plan.amount <= 0 || water_capacity( who, plan.destination, *corpse ) != plan.amount ) {
+            return false;
+        }
+        if( plan.map_target ? !tiles.insert( *plan.map_target ).second :
+            !plan.destination || !seen.insert( plan.destination.get_item() ).second ) {
             return false;
         }
     }
@@ -1188,10 +1206,17 @@ bool Character::activate_bionic( bionic &bio, bool eff_only, bool *close_bionics
         const int available = realtime::extractable_water( corpse );
         item water( itype_water_clean, calendar::turn, available );
         water.set_item_temperature( corpse.temperature );
-        for( auto &loc : *selection->containers ) {
+        for( auto &plan : *selection->containers ) {
             if( water.charges <= 0 ) {
                 break;
             }
+            if( plan.map_target || plan.fixed_tank ) {
+                if( realtime::pour_extracted_water( *this, here, plan, water ) > 0 ) {
+                    mod_moves( plan.fixed_tank ? -1000 : -100 );
+                }
+                continue;
+            }
+            auto &loc = plan.destination;
             const int before = water.charges;
             if( pour_into( loc, water, true, true ) && water.charges < before ) {
                 loc.make_active();

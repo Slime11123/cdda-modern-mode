@@ -1,3 +1,5 @@
+#include "weapon_mode.h"
+#include "effect.h"
 #include "fp3d_ui_language.h"
 #include "fp3d_hud.h"
 #if defined(TILES) && defined(ENABLE_FP3D)
@@ -723,13 +725,20 @@ static data capture_impl( avatar &you, bool remote )
         const std::string tile = "overlay_effect_" + id;
         if( std::none_of( result.effect_icons.begin(), result.effect_icons.end(),
             [&]( const data::effect_icon & entry ) { return entry.tile_id == tile; } ) ) {
-            result.effect_icons.push_back( { tile, state.disp_name() } );
+            std::string label = state.disp_name();
+            if( ( id == "stunned" || id == "downed" || id == "disarmed" || id == "maimed_arm" ) &&
+                !state.is_permanent() && ( !realtime || weapon_mode::timed( you, id ) ) ) {
+                label += " " + std::to_string( to_turns<int>( state.get_duration() ) ) +
+                         ( realtime ? fp3d_ui::text( "s", "秒" ) : fp3d_ui::text( "t", "回合" ) );
+            }
+            result.effect_icons.push_back( { tile, label } );
         }
     }
     if( !remote ) {
         result.slots = fp3d_inventory::slot_names( you );
         result.hotbar_icons = fp3d_inventory::slot_icons( you );
     }
+    result.weapon_mode = weapon_mode::selected( you );
     if( const auto held = you.get_wielded_item() ) {
         result.held_item_icon = { held->typeId().str(),
                                  held->has_itype_variant() ? held->itype_variant().id : std::string() };

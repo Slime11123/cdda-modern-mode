@@ -8,6 +8,11 @@
 #include <vector>
 
 #include "avatar.h"
+#include "basecamp.h"
+#include "faction.h"
+#include "game_constants.h"
+#include "overmap.h"
+#include "rng.h"
 #include "dialogue.h"
 #include "dialogue_win.h"
 #include "fp3d_peer_inventory.h"
@@ -34,6 +39,11 @@
 #include "npc_customer.h"
 #include "realtime_grooming.h"
 #include "npctalk.h"
+#include "npctalk_rules.h"
+#include "bionics.h"
+#include "bodypart.h"
+#include "effect.h"
+#include "scoped_rng.h"
 #include "npctrade_utils.h"
 #include "output.h"
 #include "realtime_collision.h"
@@ -475,6 +485,57 @@ bool supported( const talk_effect_t &effect, dialogue &d )
 bool enabled( dialogue &d, size_t i, bool remote_contact = false )
 {
     const talk_response &reply = d.responses[i];
+    const bool guard = reply.success.is_single_action( &talk_function::assign_guard );
+    const bool recall = reply.success.is_single_action( &talk_function::stop_guard );
+    const bool rules = reply.success.is_single_action( &follower_rules_ui::open );
+    if( guard || recall || rules || reply.success.is_single_action( &talk_function::reveal_stats ) ) {
+        auto &person = *d.actor( true )->get_npc();
+        const auto *player = d.actor( false )->get_character();
+        const auto &next = person.get_specified_talk_topic( reply.success.next_topic.id );
+        if( !player || !player->getID().is_valid() || d.topic_stack.empty() ||
+            reply.ignore_conditionals || reply.trial.type != TALK_TRIAL_NONE || reply.mission_selected ||
+            ( d.response_condition_exists[i] && !d.response_condition_eval[i] ) ||
+            reply.success.get_consequence( d ) != dialogue_consequence::none ||
+            !peer_topic_supported( next ) || !person.is_player_ally() || person.assigned_camp ||
+            person.has_companion_mission() || person.companion_mission_role_id == "FACTION_CAMP" ||
+            person.activity ||
+            person.has_effect( efftype_id( "currently_busy" ) ) ) {
+            return false;
+        }
+        const auto &from = d.topic_stack.back().id;
+        if( guard ) {
+            return person.is_following() && npc_orders::leader( person ) == player &&
+                   ( d.by_radio ? from == person.chatbin.talk_radio && next == "TALK_DONE" :
+                     next == person.chatbin.talk_friend_guard );
+        }
+        if( recall && ( d.by_radio || from != person.chatbin.talk_friend_guard ||
+                        next != person.chatbin.talk_friend ) ) {
+            return false;
+        }
+        if( rules && next != "TALK_DONE" ) {
+            return false;
+        }
+        if( !recall && person.is_following() ) {
+            return npc_orders::leader( person ) == player;
+        }
+        const auto *owner = person.maybe_get_value( "mp_guard_player" );
+        return person.mission == NPC_MISSION_GUARD_ALLY && owner &&
+               owner->dbl() == player->getID().get_value();
+    }
+    if( reply.success.is_single_action( &talk_function::goto_location ) ) {
+        const auto &person = *d.actor( true )->get_npc();
+        const auto *player = d.actor( false )->get_character();
+        const auto &next = reply.success.next_topic.id;
+        return player && !d.topic_stack.empty() && reply.trial.type == TALK_TRIAL_NONE &&
+               !reply.ignore_conditionals && !reply.mission_selected &&
+               ( !d.response_condition_exists[i] || d.response_condition_eval[i] ) &&
+               reply.success.get_consequence( d ) == dialogue_consequence::none &&
+               next == ( d.by_radio ? "TALK_GOTO_LOCATION_RADIO" : "TALK_GOTO_LOCATION" ) &&
+               peer_topic_supported( next ) && person.is_following() && !person.assigned_camp &&
+               !person.activity && !person.has_companion_mission() &&
+               !person.has_effect( efftype_id( "currently_busy" ) ) &&
+               npc_orders::leader( person ) == player;
+    }
     if( remote_contact ) {
         // Radio and distant speech must not enable trades, treatment or physical handovers.
         const auto &effect = reply.success;
@@ -484,10 +545,6 @@ bool enabled( dialogue &d, size_t i, bool remote_contact = false )
             ( d.response_condition_exists[i] && !d.response_condition_eval[i] ) ||
             effect.get_consequence( d ) != dialogue_consequence::none ) {
             return false;
-        }
-        if( effect.is_single_action( &talk_function::assign_guard ) ) {
-            return next == "TALK_DONE" && person.is_following() && !person.assigned_camp &&
-                   !person.activity && npc_orders::leader( person ) == d.actor( false )->get_character();
         }
         return effect.effects.empty() && next != "TALK_MIND_CONTROL" && next != "TALK_SHOUT" &&
                next.compare( 0, 10, "TALK_TRAIN" ) != 0 && next != "TALK_ALLY_DEBUG" &&
@@ -501,6 +558,61 @@ bool enabled( dialogue &d, size_t i, bool remote_contact = false )
            ( reply.trial.type == TALK_TRIAL_NONE || supported( reply.failure, d ) );
 }
 }
+
+// A dialogue page reads the speaker directly. Never call the native player
+// display, which takes over the local input loop and allows customization.
+struct follower_details {
+    std::string overview;
+    std::vector<std::pair<std::string, std::string>> entries;
+
+    explicit follower_details( const npc &person ) {
+        const scoped_rng_restore restore;
+        const auto stat = [&]( const char *label, int value, int base ) {
+            overview += string_format( "%s %d/%d   ", label, value, base );
+        };
+        stat( _( "Strength" ), person.get_str(), person.get_str_base() );
+        stat( _( "Dexterity" ), person.get_dex(), person.get_dex_base() );
+        stat( _( "Intelligence" ), person.get_int(), person.get_int_base() );
+        stat( _( "Perception" ), person.get_per(), person.get_per_base() );
+        overview += string_format( "\n%s %d   %s %d\n", _( "Speed" ), person.get_speed(),
+                                   _( "Pain" ), person.get_perceived_pain() );
+        for( const auto &part : person.get_all_body_parts() ) {
+            overview += string_format( "%s  %d/%d   %s %d\n", body_part_name( part ),
+                                       person.get_part_hp_cur( part ), person.get_part_hp_max( part ),
+                                       _( "Encumbrance" ), person.encumb( part ) );
+        }
+        const auto levels = person.get_all_skills();
+        for( const Skill &skill : Skill::skills ) {
+            if( skill.is_contextual_skill() ) {
+                continue;
+            }
+            const auto &level = levels.get_skill_level_object( skill.ident() );
+            const auto name = string_format( "%s · %s  %d/%d  (%d%%)", _( "Skills" ), skill.name(),
+                                             level.level(), level.knowledgeLevel(), level.exercise() );
+            entries.emplace_back( name, skill.description() );
+        }
+        std::sort( entries.begin(), entries.end() );
+        for( const auto &id : person.get_mutations( false ) ) {
+            entries.emplace_back( string_format( "%s · %s", _( "Traits" ), person.mutation_name( id ) ),
+                                  person.mutation_desc( id ) );
+        }
+        for( const auto &ref : person.get_effects() ) {
+            const auto &status = ref.get();
+            if( !status.disp_name().empty() ) {
+                entries.emplace_back( string_format( "%s · %s", _( "Effects" ), status.disp_name() ),
+                                      status.disp_desc() );
+            }
+        }
+        for( const auto &id : person.get_bionics() ) {
+            entries.emplace_back( string_format( "%s · %s", _( "Bionics" ), id->name.translated() ),
+                                  id->description.translated() );
+        }
+        for( const auto &prof : person.display_proficiencies() ) {
+            entries.emplace_back( string_format( "%s · %s  %.2f%%", _( "Proficiencies" ), prof.id->name(),
+                                                  prof.known ? 100.0 : prof.practice * 100.0 ), prof.id->description() );
+        }
+    }
+};
 
 struct peer_conversation {
     shared_ptr_fast<npc> speaker;
@@ -533,6 +645,208 @@ struct peer_conversation {
     int quoted_price = 0;
     std::string quoted_class;
     int lesson_reward = -1;
+    struct travel_choice {
+        enum class source { camp, current, destination };
+        source kind;
+        tripoint_abs_omt position;
+        std::string label;
+        bool operator==( const travel_choice &other ) const {
+            return kind == other.kind && position == other.position && label == other.label;
+        }
+    };
+    struct travel_order {
+        size_t reply;
+        tripoint_abs_omt from;
+        std::vector<travel_choice> choices;
+        std::optional<travel_choice> selected;
+        std::vector<tripoint_abs_omt> route;
+    };
+    std::optional<travel_order> travel;
+    struct companion_page {
+        size_t reply = 0;
+        std::vector<std::string> original;
+        std::optional<follower_details> details;
+        std::vector<follower_rule_choice> switches;
+        std::string version;
+        std::string description;
+        bool confirm_reset = false;
+    };
+    std::optional<companion_page> companion;
+
+    std::string rules_version() const {
+        std::ostringstream buffer;
+        JsonOut json( buffer );
+        speaker->rules.serialize( json );
+        return ( speaker->get_bionics().empty() ? "basic" : "cbm" ) + buffer.str();
+    }
+
+    void show_rules( avatar &you ) {
+        auto &panel = *companion;
+        panel.version = rules_version();
+        panel.switches = follower_rules_ui::choices( *speaker );
+        panel.description = _( "Rules for your follower" );
+        lines = { _( "Back" ), _( "Default ALL" ) };
+        const scoped_rng_restore restore;
+        for( const auto &choice : panel.switches ) {
+            std::string line = choice.label;
+            parse_tags( line, you, *speaker, d );
+            lines.push_back( remove_color_tags( line ) );
+        }
+    }
+
+    bool advance_companion() {
+        ++step;
+        expires = clock_type::now() + std::chrono::seconds( 15 );
+        return true;
+    }
+
+    bool open_companion( avatar &you, size_t reply, bool rules ) {
+        auto &panel = companion.emplace();
+        panel.reply = reply;
+        panel.original = std::move( lines );
+        page_rows = {};
+        if( rules ) {
+            show_rules( you );
+        } else {
+            auto &details = panel.details.emplace( *speaker );
+            panel.description = details.overview;
+            lines = { _( "Back" ) };
+            for( const auto &entry : details.entries ) {
+                lines.push_back( remove_color_tags( entry.first ) );
+            }
+        }
+        return advance_companion();
+    }
+
+    bool select_companion( avatar &you, int row ) {
+        auto &panel = *companion;
+        if( row < 0 || static_cast<size_t>( row ) >= lines.size() ||
+            !enabled( d, panel.reply, contact != 0 ) ) {
+            return false;
+        }
+        const auto &choice = d.responses[panel.reply];
+        if( choice.condition && !choice.condition( d ) ) {
+            return false;
+        }
+        if( row == 0 && !panel.confirm_reset ) {
+            lines = std::move( panel.original );
+            companion.reset();
+            page_rows = {};
+        } else if( panel.details ) {
+            panel.description = lines[row] + "\n" + remove_color_tags( panel.details->entries[row - 1].second );
+        } else {
+            if( rules_version() != panel.version ) {
+                return false;
+            }
+            if( panel.confirm_reset ) {
+                if( row == 1 ) {
+                    speaker->rules = npc_follower_rules();
+                }
+                panel.confirm_reset = false;
+                show_rules( you );
+            } else if( row == 1 ) {
+                panel.confirm_reset = true;
+                panel.description = fp3d_ui::text( "Reset all rules and the pickup whitelist for this follower?",
+                                                   "重置这名随从的所有规则和拾取白名单？" );
+                lines = { _( "Cancel" ), _( "Default ALL" ) };
+            } else {
+                panel.switches[row - 2].apply( speaker->rules );
+                show_rules( you );
+            }
+            page_rows = {};
+        }
+        return advance_companion();
+    }
+
+
+    std::vector<travel_choice> destinations( const avatar &you ) const {
+        std::vector<travel_choice> result;
+        const auto from = speaker->pos_abs_omt();
+        const auto add = [&]( travel_choice::source kind, const tripoint_abs_omt &pos,
+                              const std::string &label ) {
+            if( pos != from && !pos.is_invalid() && pos != tripoint_abs_omt::zero ) {
+                result.push_back( { kind, pos, label + "  " + pos.to_string() } );
+            }
+        };
+        for( const auto &pos : you.camps ) {
+            if( overmap_buffer.seen( pos ) == om_vision_level::unseen ) {
+                continue;
+            }
+            const auto camp = overmap_buffer.find_camp( pos.xy() );
+            if( camp && ( *camp )->camp_omt_pos() == pos && you.get_faction() &&
+                ( *camp )->get_owner() == you.get_faction()->id ) {
+                add( travel_choice::source::camp, pos, ( *camp )->camp_name() );
+            }
+        }
+        add( travel_choice::source::current, you.pos_abs_omt(), _( "My current location" ) );
+        if( !you.omt_path.empty() ) {
+            add( travel_choice::source::destination, you.omt_path.front(), _( "My destination" ) );
+        }
+        return result;
+    }
+
+    bool travel_page( const std::string &message ) {
+        history += message + "\n";
+        if( history.size() > 32768 ) {
+            return false;
+        }
+        page_rows = {};
+        ++step;
+        expires = clock_type::now() + std::chrono::seconds( 15 );
+        return true;
+    }
+
+    bool select_travel( avatar &you, int row ) {
+        auto &order = *travel;
+        if( row <= 0 || order.from != speaker->pos_abs_omt() ||
+            !enabled( d, order.reply, contact != 0 ) ) {
+            return false;
+        }
+        const auto &reply = d.responses[order.reply];
+        if( reply.condition && !reply.condition( d ) ) {
+            return false;
+        }
+        const auto fresh = destinations( you );
+        if( !order.selected ) {
+            if( static_cast<size_t>( row ) > order.choices.size() ) {
+                return false;
+            }
+            order.selected = order.choices[row - 1];
+        } else if( row != 1 || order.route.empty() ) {
+            return false;
+        }
+        if( std::find( fresh.begin(), fresh.end(), *order.selected ) == fresh.end() ) {
+            return false;
+        }
+        const auto &goal = order.selected->position;
+        auto path = overmap_buffer.get_travel_path( order.from, goal,
+                    overmap_path_params::for_npc() ).points;
+        if( path.empty() ) {
+            lines = { _( "Cancel" ) };
+            return travel_page( string_format( _( "That is not a valid destination for %s." ),
+                                               speaker->disp_name() ) );
+        }
+        if( order.route.empty() ) {
+            order.route = std::move( path );
+            const int tiles = static_cast<int>( order.route.size() );
+            const auto eta = time_between_npc_OM_moves * tiles * rng_float( 0.8, 1.2 );
+            lines = { _( "Cancel" ), fp3d_ui::text( "Confirm route", "确认路线" ) };
+            return travel_page( order.selected->label + "\n" + string_format(
+                                    _( "Estimated time to arrival: %1$s  \nTiles to travel: %2$s  \nIs this path and destination acceptable?" ),
+                                    to_string_approx( eta ), tiles ) );
+        }
+        if( order.route != path ) {
+            return false;
+        }
+        speaker->goal = goal;
+        speaker->omt_path = std::move( path );
+        talk_function::begin_travel( *speaker );
+        const auto next = reply.success.next_topic;
+        travel.reset();
+        d.add_topic( next );
+        return show( you );
+    }
+
     std::optional<size_t> camp_reply;
     std::optional<tripoint_abs_omt> camp_site;
     std::vector<std::pair<recipe_id, std::string>> camp_types;
@@ -590,7 +904,8 @@ struct peer_conversation {
         context use( *this, you );
         if( contact ) {
             d.by_radio = contact == 2;
-            d.add_topic( d.by_radio ? speaker->chatbin.talk_radio : speaker->chatbin.talk_friend );
+            d.add_topic( d.by_radio ? speaker->chatbin.talk_radio :
+                         speaker->is_guarding() ? speaker->chatbin.talk_friend_guard : speaker->chatbin.talk_friend );
             return show( you );
         }
         other.check_missions();
@@ -791,6 +1106,12 @@ struct peer_conversation {
                 return true;
             }
         }
+        if( companion ) {
+            return action == "CONFIRM" && select_companion( you, selected_row );
+        }
+        if( travel ) {
+            return action == "CONFIRM" && select_travel( you, selected_row );
+        }
         if( camp_reply ) {
             const int index = selected_row;
             if( action != "CONFIRM" || index < 1 || static_cast<size_t>( index ) > camp_types.size() ||
@@ -849,6 +1170,20 @@ struct peer_conversation {
                 return false;
             }
             history += std::string( _( "You" ) ) + "\n" + lines[n] + "\n";
+            const bool rules = choice.success.is_single_action( &follower_rules_ui::open );
+            if( rules || choice.success.is_single_action( &talk_function::reveal_stats ) ) {
+                return open_companion( you, options[n], rules );
+            }
+            if( choice.success.is_single_action( &talk_function::goto_location ) ) {
+                travel = travel_order{ options[n], speaker->pos_abs_omt(), destinations( you ), {}, {} };
+                lines = { _( "Cancel" ) };
+                for( const auto &entry : travel->choices ) {
+                    lines.push_back( entry.label );
+                }
+                return travel_page( travel->choices.empty() ?
+                                    fp3d_ui::text( "No other destinations.", "暂无其他可选目的地。" ) :
+                                    _( "Select a destination" ) );
+            }
             if( choice.success.is_single_action( &talk_function::start_camp ) ) {
                 if( choice.trial.type != TALK_TRIAL_NONE ) {
                     return false;
@@ -1047,8 +1382,11 @@ struct peer_conversation {
         out.member( "step", step );
         out.member( "entity", speaker->realtime_entity_id() );
         out.member( "name", speaker->disp_name() );
-        out.member( "history", history );
+        out.member( "history", companion ? speaker->disp_name() + "\n" + companion->description : history );
         out.member( "lines", page_rows.display( lines ) );
+        if( travel && !travel->route.empty() ) {
+            out.member( "travel_route", travel->route );
+        }
         if( camp_reply ) {
             out.member( "camp_name", true );
         }

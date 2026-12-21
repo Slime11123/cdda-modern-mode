@@ -448,6 +448,11 @@ void talk_function::goto_location( npc &p )
         p.omt_path.clear();
         return;
     }
+    begin_travel( p );
+}
+
+void talk_function::begin_travel( npc &p )
+{
     p.set_mission( NPC_MISSION_TRAVELLING );
     p.chatbin.first_topic = p.chatbin.talk_friend_guard;
     p.guard_pos = std::nullopt;
@@ -507,17 +512,29 @@ void talk_function::assign_camp( npc &p )
     }
 }
 
+static void bind_follower( npc &person, const avatar &leader )
+{
+    person.remove_value( "mp_guard_player" );
+    if( &leader == &get_avatar() ) {
+        person.remove_value( "mp_follow_player" );
+    } else {
+        person.set_value( "mp_follow_player", static_cast<double>( leader.getID().get_value() ) );
+    }
+}
+
 void talk_function::stop_guard( npc &p )
 {
-    p.remove_value( "mp_guard_player" );
-    p.remove_value( "mp_follow_player" );
     if( !p.is_player_ally() ) {
+        p.remove_value( "mp_guard_player" );
+        p.remove_value( "mp_follow_player" );
         p.set_attitude( NPCATT_NULL );
         p.set_mission( NPC_MISSION_NULL );
         return;
     }
+    avatar &leader = scoped_mission_player::get();
+    bind_follower( p, leader );
     p.set_attitude( NPCATT_FOLLOW );
-    add_msg( _( "%s begins to follow you." ), p.get_name() );
+    leader.add_msg_if_player( _( "%s begins to follow you." ), p.get_name() );
     p.set_mission( NPC_MISSION_NULL );
     if( p.has_companion_mission() ) {
         p.reset_companion_mission();
@@ -943,16 +960,6 @@ void talk_function::drop_items_in_place( npc &p )
         p.say( "<acknowledged>" );
     } else {
         p.say( _( "I don't have anything to drop off." ) );
-    }
-}
-
-static void bind_follower( npc &person, const avatar &leader )
-{
-    person.remove_value( "mp_guard_player" );
-    if( &leader == &get_avatar() ) {
-        person.remove_value( "mp_follow_player" );
-    } else {
-        person.set_value( "mp_follow_player", static_cast<double>( leader.getID().get_value() ) );
     }
 }
 

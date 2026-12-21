@@ -3383,6 +3383,7 @@ bool game::do_regular_action( action_id &act, avatar &player_character,
             if( quick_pickup && mouse_target ) {
                 fp3d_interaction::quick_pickup( player_character, here, *mouse_target, targeted_pickup );
             } else if( act == ACTION_PICKUP && !mouse_target &&
+                       ( !get_creature_tracker().continuous_projection() || fp3d_compositor::uses_hud() ) &&
                        ( fp3d_compositor::modern_2d_input() || fp3d_compositor::overhead() ) ) {
                 if( const auto operation = fp3d_modern_ui::show( player_character, here, true );
                     operation && operation->kind != fp3d_inventory::operation_kind::completed ) {

@@ -3,6 +3,8 @@
 #define CATA_SRC_NPCTALK_RULES_H
 
 #include <algorithm>
+#include <functional>
+#include <vector>
 #include <map>
 #include <string>
 
@@ -14,11 +16,19 @@
 class input_context;
 class npc;
 struct input_event;
+struct npc_follower_rules;
+
+struct follower_rule_choice {
+    std::string label;
+    std::function<void( npc_follower_rules & )> apply;
+};
 
 class follower_rules_ui
 {
         friend class follower_rules_ui_impl;
     public:
+        static void open( npc &guy );
+        static std::vector<follower_rule_choice> choices( const npc &guy );
         void draw_follower_rules_ui( npc *guy );
 };
 

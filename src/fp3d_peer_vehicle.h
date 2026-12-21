@@ -1,6 +1,7 @@
 #pragma once
 
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -103,8 +104,11 @@ struct vehicle_session {
         kind terminal;
         std::string name;
     };
+    static constexpr std::size_t link_page_size = 32;
     std::uint64_t link_assignment = 0;
+    std::size_t link_first = 0;
     std::vector<socket> sockets;
+    bool turn_link_page( const avatar &viewer, std::uint64_t from, bool forward );
     void publish_links( const avatar &viewer, map &area, JsonOut &out );
     bool connect( avatar &viewer, map &area, std::uint64_t choice );
     vehicle_dashboard current;

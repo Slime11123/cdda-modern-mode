@@ -1,3 +1,5 @@
+#include "weapon_guard.h"
+#include "weapon_mode.h"
 #include "cursesdef.h" // IWYU pragma: associated
 #include "sdltiles.h" // IWYU pragma: associated
 
@@ -20,6 +22,7 @@
 #include "fp3d_main_menu_buttons.h"
 #include "fp3d_menu_prewarm.h"
 #include "fp3d_compositor.h"
+#include "fp3d_text_input.h"
 #include "fp3d_hud_layout.h"
 #include "fp3d_placement.h"
 #include "fp3d_peer_scene.h"
@@ -46,7 +49,6 @@
 #include "fp3d_snapshot.h"
 #include "fp3d_entry.h"
 #include "fp3d_vrm_catalog.h"
-#include "modern_2d_camera.h"
 void draw_native_menu_combat_effects();
 #endif
 
@@ -127,9 +129,16 @@ std::unique_ptr<cataimgui::client> imclient;
 
 #if defined(ENABLE_FP3D)
 static modern_2d_camera edge_camera;
+static right_camera_drag realtime_map_drag;
+
+static bool realtime_map_input()
+{
+    return !fp3d_compositor::view_3d() && fp3d_compositor::world_pointer_input() &&
+           get_creature_tracker().continuous_projection();
+}
 static point modern_2d_pan()
 {
-    point pan = g && g->get_zoom() > 4 && ( fp3d_compositor::modern_2d_input() ||
+    point pan = g && g->get_zoom() > 4 && ( fp3d_compositor::modern_2d_input() || realtime_map_input() ||
                                           fp3d_compositor::modern_2d_overlay_open() ) ?
                 edge_camera.pixels() : point::zero;
     if( g && use_tiles && tilecontext &&
@@ -1767,6 +1776,9 @@ struct fp3d_hud_hitbox {
 };
 static std::vector<fp3d_hud_hitbox> fp3d_hud_hitboxes;
 
+static bool handle_fp3d_hud_mouse( const SDL_Event &event );
+#include "weapon_mode_wheel.inc"
+
 void fp3d_multiplayer::peer_view::queue_hud_below_menu()
 {
     // The 2D map is itself an ImGui draw list. Insert the native HUD after
@@ -2007,7 +2019,30 @@ static void draw_fp3d_hud( const fp3d_multiplayer::peer_view *peer,
     if( !font ) { return; }
     const bool realtime = peer || ( g && get_creature_tracker().continuous_projection() );
     if( !peer && ( ( realtime && fp3d_compositor::panel_input_active() ) ||
-                   fp3d_compositor::hud_lines().empty() ) ) { return; }
+                   fp3d_compositor::hud_lines().empty() ) ) {
+        // Classic 2D has no floating hotbar. Keep the same selector at the lower map edge.
+        if( !preview && g && !fp3d_compositor::uses_hud() && weapon_mode::input_allowed() &&
+            !fp3d_multiplayer::peer_view::presented && !main_menu_demo_active ) {
+            auto area = fp3d_compositor::viewport_pixels();
+            if( area[2] <= 0 || area[3] <= 0 ) {
+                area = {};
+                SDL_GetCurrentRenderOutputSize( renderer.get(), &area[2], &area[3] );
+            }
+            const SDL_Rect view{ area[0], area[1], area[2], area[3] };
+            const auto held = get_avatar().get_wielded_item();
+            SDL_BlendMode old_blend;
+            SDL_GetRenderDrawBlendMode( renderer.get(), &old_blend );
+            Uint8 red, green, blue, alpha;
+            SDL_GetRenderDrawColor( renderer.get(), &red, &green, &blue, &alpha );
+            SDL_SetRenderDrawBlendMode( renderer.get(), SDL_BLENDMODE_BLEND );
+            weapon_wheel.draw( view, { view.x, view.y + view.h, view.w, 0 },
+                               held ? held->typeId().str() : "",
+                               weapon_mode::selected( get_avatar() ), nullptr, realtime );
+            SDL_SetRenderDrawColor( renderer.get(), red, green, blue, alpha );
+            SDL_SetRenderDrawBlendMode( renderer.get(), old_blend );
+        }
+        return;
+    }
     const auto &hud = peer ? peer->hud : fp3d_compositor::hud_data();
     auto area = fp3d_compositor::viewport_pixels();
     if( preview ) {
@@ -2170,6 +2205,73 @@ static void draw_fp3d_hud( const fp3d_multiplayer::peer_view *peer,
                 }
             }
         }
+    }
+
+    if( peer && !preview && !fp3d_compositor::uses_hud() ) {
+        // Guests have no local avatar. Only draw the observer's replicated data.
+        const int width = std::min( 44 * font->width, area[2] / 3 );
+        const int columns = std::max( 1, width / font->width - 2 );
+        SDL_Rect box{ get_option<std::string>( "SIDEBAR_POSITION" ) == "left" ?
+                      area[0] : area[0] + area[2] - width, area[1], width, area[3] };
+        fp3d_hud_hitboxes.push_back( { box, std::nullopt, false } );
+        SDL_SetRenderClipRect( renderer.get(), &box );
+        SDL_SetRenderDrawColor( renderer.get(), 0, 0, 0, 255 );
+        RenderFillRectPixels( renderer.get(), &box );
+        int y = box.y + font->height / 2;
+        const auto line = [&]( const std::string &text, nc_color color ) {
+            if( text.empty() || y + font->height > box.y + box.h ) {
+                return;
+            }
+            const auto &pair = cata_cursesport::colorpairs[color.to_color_pair_index()];
+            const int fg = ( pair.FG ? pair.FG : pair.BG ) +
+                           ( color.is_bold() ? color_loader<SDL_Color>::COLOR_NAMES_COUNT / 2 : 0 );
+            draw_string( *font, renderer, geometry, utf8_truncate( text, columns ),
+                         point( box.x + font->width, y ), fg );
+            y += font->height;
+        };
+        line( hud.day_time, c_white );
+        line( hud.temperature, c_light_gray );
+        line( hud.movement_mode, c_light_green );
+        line( hud.weapon_status, hud.weapon_empty ? c_light_red : c_white );
+        for( const auto &part : hud.body_regions ) {
+            line( part.label + "  " + std::to_string( part.current ) + "/" +
+                  std::to_string( part.maximum ), part.color );
+        }
+        line( hud.status, c_light_gray );
+        for( const auto &entry : hud.status_entries ) {
+            line( entry.label + "  " + entry.value, c_light_gray );
+        }
+        for( const auto &warning : fp3d_hud::warning_rows( hud, columns ) ) {
+            line( warning, c_light_red );
+        }
+        if( peer->work ) {
+            line( remove_color_tags( peer->work->title ) + " " + peer->work->remaining, c_yellow );
+        }
+        if( hud.driving ) {
+            for( const auto &status : hud.driving->status ) {
+                line( status, c_light_green );
+            }
+        }
+        line( hud.mission, c_yellow );
+        if( peer->inspection && !peer->menu ) {
+            for( const auto &detail : peer->inspection->lines ) {
+                if( y + 4 * font->height > box.y + box.h ) {
+                    break;
+                }
+                line( detail.text, detail.color );
+            }
+        }
+        y += font->height / 2;
+        const int rows = ( box.y + box.h - y ) / font->height;
+        if( rows > 0 ) {
+            for( const auto &msg : fp3d_hud::message_rows( hud.messages, columns, rows ) ) {
+                line( msg.text, msg.color );
+            }
+        }
+        SDL_SetRenderClipRect( renderer.get(), was_clipped ? &previous_clip : nullptr );
+        SDL_SetRenderDrawColor( renderer.get(), r, green, b, a );
+        SDL_SetRenderDrawBlendMode( renderer.get(), blend );
+        return;
     }
 
     const int pad = std::max( 6, font->width / 2 );
@@ -2456,7 +2558,8 @@ static void draw_fp3d_hud( const fp3d_multiplayer::peer_view *peer,
                 icon = effect_icons.emplace( effect.tile_id,
                                             fp3d_materials::tileset_icon( effect.tile_id ) ).first;
             }
-            if( !icon->second && !preview ) {
+            if( !icon->second && !preview && effect.tile_id != "overlay_effect_stunned" &&
+                effect.tile_id != "overlay_effect_downed" && effect.tile_id != "overlay_effect_disarmed" ) {
                 continue;
             }
             const int size = std::min( 22, effect_row_height - 2 );
@@ -2596,6 +2699,7 @@ static void draw_fp3d_hud( const fp3d_multiplayer::peer_view *peer,
 
         end_panel();
     }
+    SDL_Rect weapon_anchor = hotbar_dest;
     if( visible_panel( "FP3D_HUD_HOTBAR_VISIBLE" ) ) {
         // Index -1 is display-only and independently placed from the shortcut row.
         const int held_width = hotbar_dest.w * slot_size / hotbar_total_width;
@@ -2625,6 +2729,9 @@ static void draw_fp3d_hud( const fp3d_multiplayer::peer_view *peer,
                                        hotbar_dest.w - row_offset, hotbar_dest.h } );
             }
             const bool held = i == -1;
+            if( !held ) {
+                weapon_anchor = panel_destination;
+            }
             SDL_Rect slot{ hotbar_x + ( held ? 0 : slot_size + held_gap + i * ( slot_size + slot_gap ) ),
                            hotbar_y, slot_size, slot_size };
             const bool active_slot = !held && i == hud.active_slot;
@@ -3107,10 +3214,19 @@ static void draw_fp3d_hud( const fp3d_multiplayer::peer_view *peer,
         const SDL_Rect look_dest{ area[0] + ( area[2] - look_size.x ) / 2,
                                  look_top, look_size.x, look_size.y };
         begin_panel( panel::target, look_box, look_dest, true );
-        SDL_SetRenderDrawColor( renderer.get(), 8, 12, 16, 195 );
+        // Match the modern panel surfaces used by the lower HUD controls.
+        // Inspection text keeps its original nc_color below.
+        SDL_SetRenderDrawColor( renderer.get(), world_panel_style::surface.r,
+                                world_panel_style::surface.g, world_panel_style::surface.b, 242 );
         RenderFillRectPixels( renderer.get(), &look_box );
-        SDL_SetRenderDrawColor( renderer.get(), 255, 220, 80, 225 );
+        SDL_SetRenderDrawColor( renderer.get(), world_panel_style::divider.r,
+                                world_panel_style::divider.g, world_panel_style::divider.b, 240 );
         RenderRectPixels( renderer.get(), &look_box );
+        const SDL_Rect inset{ look_box.x + 1, look_box.y + 1,
+                              std::max( 0, look_box.w - 2 ), std::max( 0, font->height - 2 ) };
+        SDL_SetRenderDrawColor( renderer.get(), world_panel_style::primary.r,
+                                world_panel_style::primary.g, world_panel_style::primary.b, 220 );
+        RenderFillRectPixels( renderer.get(), &inset );
         if( target_icon ) {
             const SDL_Rect portrait{ look_box.x + look_box.w - portrait_size - pad,
                                      look_box.y + pad, portrait_size, portrait_size };
@@ -3127,6 +3243,11 @@ static void draw_fp3d_hud( const fp3d_multiplayer::peer_view *peer,
             row_y += font->height;
         }
         end_panel();
+    }
+    if( !preview && ( peer || !fp3d_multiplayer::peer_view::presented ) &&
+        visible_panel( "FP3D_HUD_HOTBAR_VISIBLE" ) ) {
+        weapon_wheel.draw( clip, weapon_anchor, hud.held_item_icon.id, hud.weapon_mode,
+                           peer, realtime );
     }
     if( !preview && fp3d_multiplayer::chat::active() ) {
         draw_team_markers( clip, std::min( status_dest.y, log_dest.y ), visible_players,
@@ -5391,11 +5512,17 @@ static void CheckMessages( bool defer_panel_present = false
         fp3d_multiplayer::tick();
     }
     // Animate while waiting for input, without submitting a game action.
+    if( !realtime || realtime_panel_open || !realtime_map_input() || fp3d_multiplayer::chat::typing() ) {
+        realtime_map_drag.cancel();
+    }
     static Uint32 last_edge_frame = SDL_GetTicks();
     const Uint32 edge_now = SDL_GetTicks();
     if( edge_now - last_edge_frame >= 16 ) {
         point mouse;
         MousePositionPixels( &mouse.x, &mouse.y );
+        if( realtime_map_drag.holding() ) {
+            realtime_map_drag.move( mouse );
+        }
         bool changed = false;
         if( fp3d_compositor::modern_2d_overlay_open() ) {
             // Keep the clicked tile under its cursor menu; moving through menu
@@ -5412,9 +5539,11 @@ static void CheckMessages( bool defer_panel_present = false
             mouse -= point( terrain->pos.x * fontwidth, terrain->pos.y * fontheight );
             const point size( TERRAIN_WINDOW_TERM_WIDTH * fontwidth,
                               TERRAIN_WINDOW_TERM_HEIGHT * fontheight );
-            changed = edge_camera.update( fp3d_compositor::modern_2d_input() &&
-                                          SDL_GetMouseFocus() == window.get() && g->get_zoom() > 4,
-                                          fp3d_compositor::right_camera_dragging() ? mouse : size / 2, size,
+            const bool map_input = realtime ? realtime_map_input() : fp3d_compositor::modern_2d_input();
+            const bool dragging = realtime ? realtime_map_drag.dragging( SDL_GetTicks() ) :
+                                  fp3d_compositor::right_camera_dragging();
+            changed = edge_camera.update( map_input && SDL_GetMouseFocus() == window.get() && g->get_zoom() > 4,
+                                          dragging ? mouse : size / 2, size,
                                           ( edge_now - last_edge_frame ) / 1000.0f );
         } else {
             changed = edge_camera.update( false, point::zero, point::zero, 0 );
@@ -5430,6 +5559,24 @@ static void CheckMessages( bool defer_panel_present = false
             }
         }
     }
+#if defined(_WIN32)
+    // Decide once per poll, after rendering has updated the focused ImGui field.
+    // Starting and immediately stopping the IME every frame interrupts composition.
+    using fp3d_text_input::route;
+    const bool editor = fp3d_multiplayer::chat::typing() ||
+                        ( ImGui::GetCurrentContext() && ImGui::GetIO().WantTextInput ) ||
+                        ( !realtime && fp3d_compositor::native_editor_active() );
+    const bool capture = realtime || fp3d_compositor::captures_game_input() ||
+                         fp3d_compositor::modern_2d_input();
+    const bool chinese = PRIMARYLANGID( LOWORD( GetKeyboardLayout( 0 ) ) ) == LANG_CHINESE;
+    const route keyboard_route = fp3d_text_input::select_route( editor, capture,
+                                 fp3d_preferred_text_input, chinese );
+    if( keyboard_route == route::text ) {
+        StartTextInput();
+    } else if( SDL_TextInputActive( window.get() ) || !window_focus ) {
+        StopTextInput();
+    }
+#else
     if( fp3d_compositor::requested() ) {
         if( fp3d_compositor::menu_text_input() || fp3d_multiplayer::chat::typing() ) {
             StartTextInput();
@@ -5440,6 +5587,7 @@ static void CheckMessages( bool defer_panel_present = false
             StartTextInput();
         }
     }
+#endif
 #endif
     SDL_Event ev;
     bool quit = false;
@@ -5759,8 +5907,25 @@ static void CheckMessages( bool defer_panel_present = false
     bool render_target_reset = false;
     using cata::options::mouse;
 
+    const auto use_character_input = [&]() {
+#if defined(_WIN32) && defined(ENABLE_FP3D)
+        return keyboard_route != route::physical;
+#elif defined(__ANDROID__) || ( defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE == 1 )
+        return true;
+#else
+        return SDL_TextInputActive( window.get() );
+#endif
+    };
+
     while( SDL_PollEvent( &ev ) ) {
         bool modern_single_press = false;
+#if defined(_WIN32) && defined(ENABLE_FP3D)
+        // Ignore queued preedit/commit events left over from a closed field.
+        if( ( ev.type == SDL_EVENT_TEXT_EDITING || ev.type == SDL_EVENT_TEXT_INPUT ) &&
+            !SDL_TextInputActive( window.get() ) ) {
+            continue;
+        }
+#endif
 #if defined(ENABLE_FP3D)
         // The tile picker draws on the foreground layer, outside the survival
         // window. Give it first refusal before HUD, camera and world controls.
@@ -5782,7 +5947,7 @@ static void CheckMessages( bool defer_panel_present = false
             imclient->process_input( &ev );
         }
 #if defined(ENABLE_FP3D)
-        if( fp3d_multiplayer::chat::active() && ( fp3d_multiplayer::chat::typing() ||
+        if( !weapon_mode::wheel_open && fp3d_multiplayer::chat::active() && ( fp3d_multiplayer::chat::typing() ||
                 ( realtime && !realtime_panel_open ) ||
                 fp3d_multiplayer::session_phase() == fp3d_multiplayer::phase::lobby ) &&
             fp3d_multiplayer::chat::input( ev ) ) {
@@ -5796,6 +5961,14 @@ static void CheckMessages( bool defer_panel_present = false
                 realtime->primary_held = false;
                 realtime->aim_held = false;
                 realtime->primary_pressed = false;
+                realtime->aim_pressed_at.reset();
+            }
+            needupdate = true;
+            continue;
+        }
+        if( !realtime_panel_open && weapon_wheel.handle( ev ) ) {
+            if( realtime ) {
+                realtime->primary_pressed = realtime->primary_held = realtime->aim_held = false;
                 realtime->aim_pressed_at.reset();
             }
             needupdate = true;
@@ -5842,6 +6015,7 @@ static void CheckMessages( bool defer_panel_present = false
                 realtime->aim_held = false;
                 realtime->aim_pressed_at.reset();
                 realtime->tile_menu_click.reset();
+                realtime_map_drag.cancel();
                 realtime->reload_pressed = false;
                 realtime->cancel_pressed = false;
                 realtime->cycle_fire_mode = false;
@@ -5855,6 +6029,7 @@ static void CheckMessages( bool defer_panel_present = false
                 realtime->reload_long = false;
                 realtime->interact_long = false;
                 realtime->pickup_pressed = false;
+                realtime->classic_action.reset();
                 realtime->actions_pressed = false;
                 realtime->sleep_pressed = false;
                 realtime->zones_pressed = false;
@@ -5867,13 +6042,19 @@ static void CheckMessages( bool defer_panel_present = false
                          ev.window.windowID == SDL_GetWindowID( window.get() ) ) ) {
                 realtime->window_close = true;
                 continue;
+            } else if( !realtime_panel_open && ev.type == SDL_EVENT_MOUSE_MOTION &&
+                       ev.motion.windowID == SDL_GetWindowID( window.get() ) &&
+                       ( ev.motion.state & SDL_BUTTON_RMASK ) && !fp3d_compositor::view_3d() ) {
+                realtime_map_drag.move( point( ev.motion.x, ev.motion.y ) );
             } else if( !realtime_panel_open && ev.type == SDL_EVENT_MOUSE_WHEEL &&
                        ev.wheel.windowID == SDL_GetWindowID( window.get() ) &&
                        ev.wheel.y != 0 && mouse.enabled && g && !fp3d_compositor::view_3d() ) {
                 const bool scroll_up = ( ev.wheel.y > 0 ) != ( ev.wheel.direction == SDL_MOUSEWHEEL_FLIPPED );
                 const input_event scroll( scroll_up ? MouseInput::ScrollWheelUp : MouseInput::ScrollWheelDown,
                                           input_event_t::mouse );
-                const std::string action = fp3d_input::resolve( fp3d_input::mode::modern_2d, scroll, 0.f, false );
+                const std::string action = fp3d_compositor::controls() == fp3d_input::mode::original_2d ?
+                                           get_default_mode_input_context().input_to_action( scroll ) :
+                                           fp3d_input::resolve( fp3d_input::mode::modern_2d, scroll, 0.f, false );
                 const bool zoom_in = action == action_ident( ACTION_ZOOM_IN );
                 if( zoom_in || action == action_ident( ACTION_ZOOM_OUT ) ) {
                     g->set_zoom( modern_2d_zoom_step( g->get_zoom(), zoom_in ) );
@@ -5911,10 +6092,18 @@ static void CheckMessages( bool defer_panel_present = false
                                     fp3d_compositor::take_secondary_select_target();
                                 }
                             }
-                        } else if( in_2d && !on_hud &&
-                                   ( ( down && !realtime_right_button_aims ) || quick_aim_click ) ) {
-                            realtime->tile_menu_click = point( static_cast<int>( ev.button.x ),
-                                                               static_cast<int>( ev.button.y ) );
+                        } else if( in_2d && !on_hud ) {
+                            // Keep weapon aim on the physical button. Only a stationary
+                            // click may open a menu, after the gesture has finished.
+                            const point cursor( ev.button.x, ev.button.y );
+                            if( down ) {
+                                realtime_map_drag.begin( cursor, SDL_GetTicks() );
+                            } else {
+                                if( realtime_map_drag.release_at( cursor ) &&
+                                    ( !realtime_right_button_aims || quick_aim_click ) ) {
+                                    realtime->tile_menu_click = cursor;
+                                }
+                            }
                         }
                         if( ( in_2d || overhead ) && realtime->aim_held && !realtime->primary_held ) {
                             realtime->aim_pressed_at = ev.button.timestamp;
@@ -5947,27 +6136,26 @@ static void CheckMessages( bool defer_panel_present = false
                 const bool popup_open = realtime_panel_open &&
                                         ImGui::IsPopupOpen( nullptr, ImGuiPopupFlags_AnyPopupId );
                 const auto control_mode = fp3d_compositor::controls();
+                const bool classic = control_mode == fp3d_input::mode::original_2d;
                 const bool camera_relative = control_mode == fp3d_input::mode::first_person_3d ||
                                              ( fp3d_compositor::view_3d() && !fp3d_compositor::overhead() );
                 const auto bindings = camera_relative ?
                                       fp3d_input::context() : fp3d_input::modern_2d_context();
                 const auto key_event_bound = sdl_keysym_to_keycode_evt( ev.key );
                 if( key != SDLK_ESCAPE && !text_field && !popup_open &&
-                    ( bindings.input_to_action( key_event_bound ) == "FP3D_PANEL" ||
-                      ( control_mode == fp3d_input::mode::original_2d && key == SDLK_TAB &&
-                        key_event_bound.modifiers.empty() ) ) ) {
+                    !classic && bindings.input_to_action( key_event_bound ) == "FP3D_PANEL" ) {
                     realtime->panel_pressed = true;
                     break;
                 }
                 if( !realtime_panel_open ) {
                     auto key_event = sdl_keysym_to_keycode_evt( ev.key );
                     const bool shift_key = key == SDLK_LSHIFT || key == SDLK_RSHIFT;
-                    auto command = bindings.input_to_action( shift_key &&
+                    auto command = classic ? std::string( "ERROR" ) : bindings.input_to_action( shift_key &&
                                    !( ev.key.mod & ( SDL_KMOD_CTRL | SDL_KMOD_ALT | SDL_KMOD_GUI ) ) ?
                                    input_event( key, input_event_t::keyboard_code ) : key_event );
                     // Holding the run key must not hide the displayed 3D interact
                     // binding. An explicit modified shortcut always wins.
-                    if( command == "ERROR" && fp3d_compositor::view_3d() && !shift_key &&
+                    if( !classic && command == "ERROR" && fp3d_compositor::view_3d() && !shift_key &&
                         ( ev.key.mod & SDL_KMOD_LSHIFT ) &&
                         !( ev.key.mod & ( SDL_KMOD_CTRL | SDL_KMOD_ALT | SDL_KMOD_GUI | SDL_KMOD_RSHIFT ) ) &&
                         bindings.input_to_action( input_event( SDLK_LSHIFT, input_event_t::keyboard_code ) ) ==
@@ -6003,7 +6191,7 @@ static void CheckMessages( bool defer_panel_present = false
                         realtime->prone_pressed = command == "FP3D_PRONE";
                         break;
                     }
-                    const auto hotbar = camera_relative ? command :
+                    const auto hotbar = classic || camera_relative ? command :
                                         fp3d_input::context().input_to_action( key_event );
                     if( hotbar == "FP3D_SLOT_NEXT" || hotbar == "FP3D_SLOT_PREV" ) {
                         realtime->hotbar_slot = hotbar == "FP3D_SLOT_NEXT" ? 8 : 9;
@@ -6039,6 +6227,8 @@ static void CheckMessages( bool defer_panel_present = false
                     const std::string pickup = action_ident( ACTION_PICKUP );
                     const std::string sleep = action_ident( ACTION_SLEEP );
                     world_bindings.register_action( pickup );
+                    world_bindings.register_action( action_ident( ACTION_INVENTORY ) );
+                    world_bindings.register_action( action_ident( ACTION_DROP ) );
                     const std::string zones = action_ident( ACTION_ZONES );
                     const std::string loot = action_ident( ACTION_LOOT );
                     world_bindings.register_action( sleep );
@@ -6050,11 +6240,34 @@ static void CheckMessages( bool defer_panel_present = false
                     const std::string quickload = action_ident( ACTION_QUICKLOAD );
                     world_bindings.register_action( quicksave );
                     world_bindings.register_action( quickload );
+                    if( classic ) {
+                        // Only dispatch actions supported by the live simulation.
+                        for( const action_id id : { ACTION_USE, ACTION_MAP, ACTION_PAUSE, ACTION_TOGGLE_RUN,
+                                ACTION_ACTIONMENU, ACTION_RELOAD_WIELDED, ACTION_RELOAD_WEAPON,
+                                ACTION_RELOAD_ITEM, ACTION_WIELD, ACTION_WEAR, ACTION_TAKE_OFF,
+                                ACTION_EXAMINE, ACTION_LOOK, ACTION_OPEN, ACTION_CLOSE, ACTION_GRAB,
+                                ACTION_CRAFT, ACTION_CONSTRUCT, ACTION_COMPARE, ACTION_CHAT,
+                                ACTION_USE_WIELDED, ACTION_READ, ACTION_EAT, ACTION_OPEN_CONSUME,
+                                ACTION_SORT_ARMOR, ACTION_MISSIONS, ACTION_MESSAGES, ACTION_MORALE,
+                                ACTION_MEDICAL, ACTION_BODYSTATUS, ACTION_PL_INFO, ACTION_DIARY,
+                                ACTION_FACTIONS, ACTION_BIONICS, ACTION_MUTATIONS, ACTION_CONTROL_VEHICLE,
+                                ACTION_WAIT, ACTION_DISASSEMBLE, ACTION_MEND, ACTION_MOVE_UP, ACTION_MOVE_DOWN,
+                                ACTION_ZOOM_IN, ACTION_ZOOM_OUT, ACTION_HELP } ) {
+                            world_bindings.register_action( action_ident( id ) );
+                        }
+                    }
                     const auto &world_action = world_bindings.input_to_action( key_event );
                     if( ( world_action == quicksave || world_action == quickload ) &&
                         key != SDLK_F5 && key != SDLK_ESCAPE ) {
                         realtime->quicksave_pressed = world_action == quicksave;
                         realtime->quickload_pressed = world_action == quickload;
+                        break;
+                    }
+                    if( world_action == action_ident( ACTION_INVENTORY ) ||
+                        ( world_action == action_ident( ACTION_DROP ) &&
+                          ( fp3d_compositor::controls() == fp3d_input::mode::original_2d || key != SDLK_D ) ) ) {
+                        realtime->inventory_pressed = world_action == action_ident( ACTION_INVENTORY );
+                        realtime->drop_pressed = !realtime->inventory_pressed;
                         break;
                     }
                     if( command == "FP3D_PICKUP" ||
@@ -6075,10 +6288,27 @@ static void CheckMessages( bool defer_panel_present = false
                         realtime->sleep_pressed = true;
                         break;
                     }
+                    if( classic && world_action != "ERROR" && key != SDLK_F5 && key != SDLK_ESCAPE ) {
+                        const action_id id = look_up_action( world_action );
+                        switch( id ) {
+                            case ACTION_MAP: realtime->map_pressed = true; break;
+                            case ACTION_TOGGLE_RUN: realtime->run_pressed = true; break;
+                            case ACTION_ACTIONMENU: realtime->actions_pressed = true; break;
+                            case ACTION_RELOAD_WIELDED: realtime->reload_pressed = true; break;
+                            case ACTION_ZOOM_IN:
+                            case ACTION_ZOOM_OUT:
+                                if( g && !fp3d_compositor::view_3d() ) {
+                                    g->set_zoom( modern_2d_zoom_step( g->get_zoom(), id == ACTION_ZOOM_IN ) );
+                                }
+                                break;
+                            default: realtime->classic_action = id; break;
+                        }
+                        break;
+                    }
                 }
                 if( key == SDLK_F5 || ( key == SDLK_ESCAPE && !popup_open ) ||
                     ( key == SDLK_X && !text_field && !popup_open ) ||
-                    ( !realtime_panel_open && ( key == SDLK_I || key == SDLK_M ||
+                    ( !classic && !realtime_panel_open && ( key == SDLK_I || key == SDLK_M ||
                                                 key == SDLK_R || key == SDLK_PERIOD ) ) ) {
                     realtime->settings_pressed |= key == SDLK_F5;
                     realtime->system_menu_pressed |= key == SDLK_ESCAPE;
@@ -6214,14 +6444,16 @@ static void CheckMessages( bool defer_panel_present = false
                 if( get_option<std::string>( "HIDE_CURSOR" ) != "show" && SDL_CursorVisible() ) {
                     SDL_HideCursor();
                 }
-                keyboard_mode mode = keyboard_mode::keychar;
-#if !defined(__ANDROID__) && !(defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE == 1)
-                if( !SDL_TextInputActive( window.get() ) ) {
-                    mode = keyboard_mode::keycode;
-                }
+                if( use_character_input() ) {
+                    int lc = sdl_keysym_to_curses( ev.key );
+#if defined(_WIN32) && defined(ENABLE_FP3D)
+                    if( lc == 0 && keyboard_route == route::shortcut ) {
+                        lc = fp3d_text_input::shortcut_char( ev.key );
+                        if( lc > 0 ) {
+                            text_refresh = true;
+                        }
+                    }
 #endif
-                if( mode == keyboard_mode::keychar ) {
-                    const int lc = sdl_keysym_to_curses( ev.key );
                     if( lc <= 0 ) {
                         // a key we don't know in curses and won't handle.
                         break;
@@ -6229,6 +6461,11 @@ static void CheckMessages( bool defer_panel_present = false
                         // key was handled
                     } else {
                         last_input = input_event( lc, input_event_t::keyboard_char );
+#if defined(_WIN32) && defined(ENABLE_FP3D)
+                        if( keyboard_route == route::shortcut && lc >= ' ' && lc <= '~' ) {
+                            last_input.text = static_cast<char>( lc );
+                        }
+#endif
 #if defined(__ANDROID__)
                         if( !android_is_hardware_keyboard_available() ) {
                             if( !is_string_input( touch_input_context ) && !touch_input_context.allow_text_entry ) {
@@ -6292,14 +6529,8 @@ static void CheckMessages( bool defer_panel_present = false
                     ac_back_down_time = 0;
                 }
 #endif
-                keyboard_mode mode = keyboard_mode::keychar;
-#if !defined(__ANDROID__) && !(defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE == 1)
-                if( !SDL_TextInputActive( window.get() ) ) {
-                    mode = keyboard_mode::keycode;
-                }
-#endif
                 is_repeat = ev.key.repeat;
-                if( mode == keyboard_mode::keychar ) {
+                if( use_character_input() ) {
                     if( ev.key.key == SDLK_LALT || ev.key.key == SDLK_RALT ) {
                         int code = end_alt_code();
                         if( code ) {
@@ -6790,7 +7021,9 @@ void poll_realtime_frame_input( realtime_frame_input &input, bool panel_open, bo
     input.quicksave_pressed = false;
     input.quickload_pressed = false;
     input.panel_pressed = false;
+    input.classic_action.reset();
     input.inventory_pressed = false;
+    input.drop_pressed = false;
     input.pickup_pressed = false;
     input.actions_pressed = false;
     input.sleep_pressed = false;
@@ -6818,6 +7051,9 @@ void poll_realtime_frame_input( realtime_frame_input &input, bool panel_open, bo
     const auto camera = fp3d_compositor::preferred_camera();
     CheckMessages( true, &input, panel_open, right_button_aims );
     if( was_3d != fp3d_compositor::view_3d() || camera != fp3d_compositor::preferred_camera() ) {
+        realtime_map_drag.cancel();
+        input.aim_held = false;
+        input.aim_pressed_at.reset();
         // A held key belongs to the camera that received the press.
         input.interact_gesture.cancel();
         input.reload_gesture.cancel();
@@ -7299,6 +7535,7 @@ input_event input_manager::get_input_event( const keyboard_mode preferred_keyboa
     }
 
 #if !defined(__ANDROID__) && !(defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE == 1)
+#if !defined(_WIN32) || !defined(ENABLE_FP3D)
     if( actual_keyboard_mode( preferred_keyboard_mode ) == keyboard_mode::keychar
 #if defined(ENABLE_FP3D)
         || fp3d_compositor::menu_text_input()
@@ -7308,6 +7545,7 @@ input_event input_manager::get_input_event( const keyboard_mode preferred_keyboa
     } else {
         StopTextInput();
     }
+#endif
 #else
     // TODO: support keycode mode if hardware keyboard is connected?
     ( void ) preferred_keyboard_mode;

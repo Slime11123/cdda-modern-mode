@@ -3715,6 +3715,10 @@ class jmapgen_terrain : public jmapgen_piece_with_has_vehicle_collision
                                 dat.m.furn_set( p, furn_bash->furn_set );
                             }
                             dat.m.spawn_items( p, item_group::items_from( furn_bash->drop_group, calendar::turn ) );
+                        } else if( f.has_flag( ter_furn_flag::TFLAG_RUBBLE ) ) {
+                            // Overlapping crater layers can leave loose rubble with no
+                            // dismantle or bash result. Clear only the pile, keeping its items.
+                            dat.m.furn_clear( p );
                         } else {
                             break;
                         }

@@ -70,6 +70,7 @@ void do_farming( npc & );
 void do_butcher( npc & );
 void revert_activity( npc & );
 void goto_location( npc & );
+void begin_travel( npc & );
 void assign_base( npc & );
 void assign_guard( npc & );
 void assign_camp( npc & );

@@ -1,3 +1,4 @@
+#include "weapon_mode.h"
 #include "creature.h"
 #include "realtime_pull.h"
 #include "realtime_player_status_clock.h"
@@ -2111,6 +2112,7 @@ bool Creature::remove_effect( const efftype_id &eff_id, const bodypart_id &bp )
 
     // bp_null means remove all of a given effect id
     if( bp == bodypart_str_id::NULL_ID() ) {
+        weapon_mode::forget( *this, eff_id.str() );
         for( auto &it : ( *effects )[eff_id] ) {
             on_effect_int_change( eff_id, 0, it.first );
         }
@@ -2333,6 +2335,10 @@ void Creature::process_effects()
             const int prev_int = e.get_intensity();
             // Run decay effects, marking effects for removal as necessary.
             const auto &step = realtime::active_effect_step;
+            if( weapon_mode::timed( *this, e.get_id().str() ) && e.get_bp() == bodypart_str_id::NULL_ID().id() ) {
+                // The simulation advances these effects at its fixed step, including partial seconds.
+                continue;
+            }
             if( step.player == this && !e.is_permanent() && uses_health_timer( *this, e ) ) {
                 // Only advance the timer. Replaying process_effects would also
                 // multiply damage, stat bonuses, item processing and kill rolls.

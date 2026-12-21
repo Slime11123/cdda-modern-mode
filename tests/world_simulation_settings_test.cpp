@@ -61,7 +61,10 @@
 #include "projectile.h"
 #include "magic.h"
 #include "realtime_atm.h"
+#include "realtime_creature_progress.h"
 #include "realtime_device_work.h"
+#include "realtime_fling.h"
+#include "realtime_grab.h"
 #include "dialogue.h"
 #include "realtime_game_save.h"
 #include "realtime_grooming.h"
@@ -468,6 +471,168 @@ TEST_CASE( "realtime_prolonged_effects_and_recovery_follow_active_rate",
             CHECK( who->addictions.back().sated == 55_minutes );
         }
     }
+    if( multiplayer ) {
+        sim.detach_guest( player_id{ 2 } );
+    }
+}
+
+TEST_CASE( "realtime_grab_slowdown_allows_host_and_guest_to_walk", "[realtime_status][grab_slow]" )
+{
+    using namespace realtime;
+    const bool multiplayer = GENERATE( false, true );
+    restore_on_out_of_scope restore_calendar( calendar::turn );
+    clear_map();
+    clear_avatar();
+    clear_npcs();
+    map &here = get_map();
+    avatar &host = get_avatar();
+    host.setpos( here, tripoint_bub_ms( 60, 60, 0 ) );
+    avatar guest;
+    guest.set_body();
+    guest.normalize();
+    guest.setpos( here, tripoint_bub_ms( 64, 64, 0 ) );
+    const bodypart_str_id limb( "arm_l" );
+    const efftype_id grabbed( "grabbed" );
+    std::vector<avatar *> players{ &host };
+    if( multiplayer ) {
+        players.push_back( &guest );
+    }
+    for( avatar *body : players ) {
+        monster &zed = spawn_test_monster( "mon_zombie", body->pos_bub( here ) + point::north );
+        zed.add_grab( limb );
+        zed.realtime_next_status = 1000ms;
+        zed.realtime_next_decision = 10s;
+        body->add_effect( grabbed, 1_days, limb.id(), true, 100 );
+    }
+    native_player_simulation sim( *g, here, host, get_creature_tracker(), get_weather(),
+                                  get_timed_events(), get_scent(), player_id{ 1 }, 50 );
+    if( multiplayer ) {
+        REQUIRE( sim.attach_guest( player_id{ 2 }, guest, 0 ) );
+    }
+    const auto x = []( avatar &body ) {
+        return body.pos_abs().x() + body.realtime_tile_position()[0];
+    };
+    std::vector<double> start;
+    for( avatar *body : players ) {
+        start.push_back( x( *body ) );
+    }
+    const auto step = [&]( int sequence ) {
+        player_command cmd;
+        cmd.sequence = sequence;
+        cmd.movement.x = 1;
+        std::vector<command_envelope> commands{ { player_id{ 1 }, cmd } };
+        if( multiplayer ) {
+            commands.push_back( { player_id{ 2 }, cmd } );
+        }
+        sim.step( 50ms, commands );
+    };
+    step( 1 );
+    std::vector<double> held;
+    for( avatar *body : players ) {
+        REQUIRE( body->has_effect( grabbed ) );
+        held.push_back( x( *body ) );
+        body->remove_effect( grabbed );
+    }
+    step( 2 );
+    for( size_t i = 0; i < players.size(); ++i ) {
+        CAPTURE( i, multiplayer );
+        const double slow = held[i] - start[i];
+        const double free = x( *players[i] ) - held[i];
+        CHECK( slow > 0 );
+        CHECK( free > 0 );
+        CHECK( slow == Approx( free * .25 ).margin( .001 ) );
+    }
+    if( multiplayer ) {
+        sim.detach_guest( player_id{ 2 } );
+    }
+}
+
+TEST_CASE( "realtime_grip_speed_counts_distinct_attackers_per_player", "[realtime_status][grab_slow]" )
+{
+    using namespace realtime;
+    const bool multiplayer = GENERATE( false, true );
+    restore_on_out_of_scope restore_calendar( calendar::turn );
+    clear_map();
+    clear_avatar();
+    clear_npcs();
+    map &here = get_map();
+    avatar &host = get_avatar();
+    host.setpos( here, tripoint_bub_ms( 60, 60, 0 ) );
+    avatar guest;
+    guest.set_body();
+    guest.normalize();
+    guest.setpos( here, tripoint_bub_ms( 60, 62, 0 ) );
+    const auto spawn = [&]( int x, int y ) -> monster & {
+        monster &zed = spawn_test_monster( "mon_zombie", tripoint_bub_ms( x, y, 0 ) );
+        zed.realtime_next_status = 1000ms;
+        zed.realtime_next_decision = 10s;
+        return zed;
+    };
+    // Both middle zombies are adjacent to both players and hold the same
+    // limb on different victims. In solo play the second is just a bystander.
+    monster &first = spawn( 60, 61 );
+    monster &other = spawn( 59, 61 );
+    monster &second = spawn( 60, 59 );
+    monster &third = spawn( 59, 59 );
+    native_player_simulation sim( *g, here, host, get_creature_tracker(), get_weather(),
+                                  get_timed_events(), get_scent(), player_id{ 1 }, 50 );
+    if( multiplayer ) {
+        REQUIRE( sim.attach_guest( player_id{ 2 }, guest, 0 ) );
+    }
+    const efftype_id grabbed( "grabbed" );
+    const auto hold = [&]( monster &zed, avatar &body, const char *part ) {
+        const bodypart_str_id limb( part );
+        add_grip( zed, body, limb );
+        body.add_effect( grabbed, 1_days, limb.id(), true, 30 );
+    };
+    const auto x = []( const avatar &body ) {
+        return body.pos_abs().x() + body.realtime_tile_position()[0];
+    };
+    int seq = 0;
+    const auto walk = [&]() {
+        const double a = x( host );
+        const double b = x( guest );
+        player_command cmd;
+        cmd.sequence = ++seq;
+        cmd.movement.x = 1;
+        std::vector<command_envelope> commands{ { player_id{ 1 }, cmd } };
+        if( multiplayer ) {
+            commands.push_back( { player_id{ 2 }, cmd } );
+        }
+        sim.step( 50ms, commands );
+        return std::make_pair( x( host ) - a, x( guest ) - b );
+    };
+    const auto free = walk();
+    REQUIRE( free.first > 0 );
+    REQUIRE_FALSE( host.has_effect( grabbed ) );
+    if( multiplayer ) {
+        REQUIRE( free.second > 0 );
+        REQUIRE_FALSE( guest.has_effect( grabbed ) );
+        hold( other, guest, "arm_l" );
+        REQUIRE( holds_limb( other, guest, bodypart_str_id( "arm_l" ) ) );
+        REQUIRE_FALSE( holds_limb( other, host, bodypart_str_id( "arm_l" ) ) );
+    }
+    hold( first, host, "arm_l" );
+    const auto check_speed = [&]( int count ) {
+        CAPTURE( multiplayer, count );
+        const auto delta = walk();
+        CHECK( delta.first > 0 );
+        CHECK( delta.first == Approx( free.first * ( count ? .25 / count : 1.0 ) ).margin( .001 ) );
+        if( multiplayer ) {
+            CHECK( delta.second == Approx( free.second * .25 ).margin( .001 ) );
+        }
+    };
+    check_speed( 1 );
+    hold( first, host, "arm_r" );
+    check_speed( 1 );
+    hold( second, host, "torso" );
+    check_speed( 2 );
+    hold( third, host, "head" );
+    check_speed( 3 );
+    third.remove_grab( bodypart_str_id( "head" ) );
+    check_speed( 2 );
+    host.remove_effect( grabbed );
+    check_speed( 0 );
     if( multiplayer ) {
         sim.detach_guest( player_id{ 2 } );
     }
@@ -10585,12 +10750,22 @@ TEST_CASE( "realtime_zombies_use_bounded_strides_in_a_crowd",
     for( int i = 0; i < 40; ++i ) {
         const world_position rear_before = position( rear );
         const world_position front_before = position( front );
+        const bool pushed = fling_queue::moves_on_ground( front.realtime_entity_id() );
         session.step( 50ms );
         const world_position rear_after = position( rear );
         const world_position front_after = position( front );
         CAPTURE( i, rear.pos_abs(), front.pos_abs() );
         CHECK( std::hypot( rear_after.x - rear_before.x, rear_after.y - rear_before.y ) < 0.08 * 1.95 );
-        CHECK( std::hypot( front_after.x - front_before.x, front_after.y - front_before.y ) < 0.05 * 1.95 );
+        const double distance = std::hypot( front_after.x - front_before.x, front_after.y - front_before.y );
+        if( pushed ) {
+            // The hulk paid for the shove. The victim follows a one-tile ground
+            // trajectory (at most .346 tiles per axis per 50 ms), not a stride.
+            CHECK( distance <= .5 );
+            CHECK( creature_progress::get( rear.realtime_entity_id() ).has_value() );
+            CHECK_FALSE( creature_progress::get( front.realtime_entity_id() ) );
+        } else {
+            CHECK( distance < 0.05 * 1.95 );
+        }
     }
     CHECK( position( rear ).x < rear_start.x );
     CHECK( position( front ).x < front_start.x );

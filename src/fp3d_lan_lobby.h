@@ -42,7 +42,7 @@ bool send_message( const std::string &connection, fp3d_net::kind type, const std
 std::optional<fp3d_net::message> receive_message( const std::string &connection );
 int latency_ms( const std::string &connection );
 fp3d_net::traffic traffic_stats( const std::string &connection );
-void create( const std::string &name, std::uint16_t port, bool advertise );
+void create( const std::string &name, std::uint16_t port, bool advertise, bool loopback_only = false );
 void join( const std::string &address, const std::string &name );
 void choose_save( const std::string &label );
 std::string addresses();
