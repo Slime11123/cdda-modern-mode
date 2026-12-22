@@ -14,6 +14,12 @@
 #include "dialogue.h"
 #include "fp3d_compositor.h"
 #include "fp3d_dialogue.h"
+#include "fp3d_peer_inventory.h"
+#include "creature_tracker.h"
+#include "realtime_player_simulation.h"
+#include "realtime_messages.h"
+#include "scent_map.h"
+#include "timed_event.h"
 #include "fp3d_input.h"
 #include "fp3d_ui_language.h"
 #include "game.h"
@@ -471,6 +477,154 @@ TEST_CASE( "fp3d_npc_dialogue_loopback", "[.fp3d_npc_dialogue]" )
     CHECK_FALSE( log.entries[5].tokens.total );
     CHECK( log.entries[7].kind == request_kind::npc_chatter );
     CHECK( log.entries[8].tokens.total == 40 );
+}
+
+TEST_CASE( "fp3d_realtime_npc_dialogue_loopback", "[.fp3d_npc_dialogue]" )
+{
+    using namespace std::chrono_literals;
+    using namespace fp3d_npc_dialogue;
+    const char *endpoint = std::getenv( "CDDA_NPC_DIALOGUE_TEST_URL" );
+    REQUIRE( endpoint );
+    REQUIRE( std::string( endpoint ).rfind( "http://127.0.0.1:", 0 ) == 0 );
+    clear_avatar();
+    clear_map();
+    clear_npcs();
+    restore_on_out_of_scope restore_turn( calendar::turn );
+    set_time_to_day();
+    const scoped_weather_override clear_weather( WEATHER_CLEAR );
+    get_weather().update_weather();
+    const auto original = fp3d_ai_api::current();
+    const on_out_of_scope cleanup( [&]() {
+        fp3d_npc_dialogue::reset();
+        fp3d_ai_api::save( original );
+        clear_avatar();
+        clear_npcs();
+    } );
+    fp3d_npc_dialogue::reset();
+    fp3d_ai_api::settings config;
+    REQUIRE( config.guest_dialogue );
+    config.base_url = endpoint;
+    config.api_key = "npc-dialogue-test";
+    config.model = "fixture";
+    config.dialogue_enabled = true;
+    config.ambient_per_minute = 10;
+    config.radius = 8;
+    config.context &= ~( 1 << fp3d_ai_api::weather );
+    config.system_prompt = "NPC AI integration fixture.";
+    REQUIRE( fp3d_ai_api::save( config ) );
+    map &area = get_map();
+    avatar &host = get_avatar();
+    host.setpos( area, tripoint_bub_ms( 60, 60, 0 ) );
+    avatar guest;
+    guest.set_body();
+    guest.normalize();
+    guest.setID( character_id( 76231 ) );
+    guest.name = "Partner";
+    guest.recalc_sight_limits();
+    guest.setpos( area, tripoint_bub_ms( 80, 60, 0 ) );
+    npc &person = spawn_npc( point_bub_ms( 81, 60 ), "test_talker" );
+    clear_character( person );
+    person.setpos( area, tripoint_bub_ms( 81, 60, 0 ) );
+    person.set_attitude( NPCATT_NULL );
+    person.chatbin.first_topic = "TALK_STRANGER_NEUTRAL";
+    area.build_map_cache( 0, true );
+    area.update_visibility_cache( 0 );
+    const auto wait_for_line = [&]() {
+        const auto until = std::chrono::steady_clock::now() + 6s;
+        while( std::chrono::steady_clock::now() < until ) {
+            if( on_realtime() ) {
+                return true;
+            }
+            std::this_thread::sleep_for( 40ms );
+        }
+        return false;
+    };
+    SECTION( "single player runs the ambient scheduler" ) {
+        host.setpos( area, tripoint_bub_ms( 80, 60, 0 ) );
+        REQUIRE( wait_for_line() );
+        REQUIRE( npc_speech::active().size() == 1 );
+        CHECK( npc_speech::active().front().text == "It's quiet here." );
+    }
+    SECTION( "multiplayer" ) {
+        realtime::native_player_simulation sim( *g, area, host, get_creature_tracker(), get_weather(),
+                                                get_timed_events(), get_scent(), realtime::player_id{ 1 }, 30 );
+        REQUIRE( sim.attach_guest( realtime::player_id{ 2 }, guest, 0 ) );
+        sim.step( 50ms, {} );
+        SECTION( "guest ambient line outside host hearing" ) {
+            REQUIRE( wait_for_line() );
+            CHECK( npc_speech::heard_by( guest, person ) == "It's quiet here." );
+            CHECK( npc_speech::active().empty() );
+        }
+        SECTION( "host still hears local NPCs when guest AI is disabled" ) {
+            config.guest_dialogue = false;
+            REQUIRE( fp3d_ai_api::save( config ) );
+            npc &local = spawn_npc( point_bub_ms( 61, 60 ), "test_talker" );
+            local.set_attitude( NPCATT_NULL );
+            area.build_map_cache( 0, true );
+            REQUIRE( wait_for_line() );
+            REQUIRE( npc_speech::active().size() == 1 );
+            CHECK( npc_speech::active().front().speaker == local.getID() );
+            CHECK( npc_speech::heard_by( guest, person ).empty() );
+        }
+        SECTION( "concurrent players have independent requests and revocable permissions" ) {
+            npc &local = spawn_npc( point_bub_ms( 61, 60 ), "test_talker" );
+            local.set_attitude( NPCATT_NULL );
+            area.build_map_cache( 0, true );
+            auto remote = ask( person, "Guest test", guest );
+            auto own = ask( local, "Host test" );
+            REQUIRE( remote );
+            REQUIRE( own );
+            REQUIRE( remote->response.wait_for( 5s ) == std::future_status::ready );
+            REQUIRE( own->response.wait_for( 5s ) == std::future_status::ready );
+            config.guest_dialogue = false;
+            REQUIRE( fp3d_ai_api::save( config ) );
+            dialogue guest_chat( get_talker_for( guest ), get_talker_for( person ) );
+            dialogue host_chat( get_talker_for( host ), get_talker_for( local ) );
+            const auto rejected = poll( *remote, guest_chat, person );
+            const auto accepted = poll( *own, host_chat, local );
+            REQUIRE( rejected );
+            CHECK( rejected->text.empty() );
+            REQUIRE( accepted );
+            CHECK( accepted->text == "Hello host." );
+            CHECK( npc_speech::heard_by( guest, person ).empty() );
+        }
+        SECTION( "host authorizes and answers guest dialogue" ) {
+            fp3d_multiplayer::inventory_session server;
+            fp3d_multiplayer::inventory_snapshot client;
+            REQUIRE( client.read( server.handle( guest, area, "open" ) ) );
+            const auto send = [&]( int step, const std::string &action ) {
+                server.next_request = {};
+                return server.handle( guest, area, fp3d_multiplayer::dialogue_request(
+                                          client.revision, step, action, -1, person.getID().get_value(), "Guest test" ) );
+            };
+            const auto page = send( 0, "start" );
+            INFO( page );
+            REQUIRE( page.find( "talk:{" ) == 0 );
+            CHECK( page.find( "npc-dialogue-test" ) == std::string::npos );
+            CHECK( page.find( endpoint ) == std::string::npos );
+            const auto waiting = send( 1, "AI_FREE_DIALOGUE" );
+            INFO( waiting );
+            REQUIRE( waiting.find( "waiting" ) != std::string::npos );
+            std::string result;
+            const auto until = std::chrono::steady_clock::now() + 5s;
+            while( result.empty() && std::chrono::steady_clock::now() < until ) {
+                const realtime::scoped_player_messages scope( &guest );
+                result = server.check_talk( guest, area );
+                std::this_thread::sleep_for( 20ms );
+            }
+            INFO( result );
+            REQUIRE( result.find( "Hello partner." ) != std::string::npos );
+            CHECK( npc_speech::heard_by( guest, person ) == "Hello partner." );
+            CHECK( npc_speech::active().empty() );
+            config.guest_dialogue = false;
+            REQUIRE( fp3d_ai_api::save( config ) );
+            REQUIRE_FALSE( fp3d_ai_api::load()->guest_dialogue );
+            CHECK_FALSE( guest_enabled() );
+            CHECK( player_enabled() );
+            CHECK( send( 3, "AI_FREE_DIALOGUE" ).find( "failed" ) != std::string::npos );
+            CHECK_FALSE( ask( person, "Guest test", guest ) );
+        }
+    }
 }
 
 TEST_CASE( "fp3d_npc_dialogue_input", "[.fp3d_npc_dialogue]" )

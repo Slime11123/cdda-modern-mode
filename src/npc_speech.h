@@ -30,6 +30,7 @@ struct line {
 void emit( const npc &speaker, int volume, sounds::sound_t category, const std::string &text,
            const std::string &description, const char *variant = nullptr, bool ambient = false );
 void show_heard( line speech );
+void show_heard( const Character &listener, line speech );
 std::string heard_by( const Character &listener, const npc &speaker );
 void clear_heard();
 bool expire();

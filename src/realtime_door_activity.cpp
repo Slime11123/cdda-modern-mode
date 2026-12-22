@@ -285,7 +285,8 @@ const activity_id &door_activity_id()
     return id;
 }
 
-void start_door_interaction( Character &who, map &here, const tripoint_abs_ms &target )
+void start_door_interaction( Character &who, map &here, const tripoint_abs_ms &target,
+                             std::optional<bool> opening )
 {
     if( who.activity || !can_reach_door( who, here, target ) ) {
         who.add_msg_if_player( m_info, _( "You can't operate that door right now." ) );
@@ -297,7 +298,8 @@ void start_door_interaction( Character &who, map &here, const tripoint_abs_ms &t
     action.terrain = here.ter( local ).id();
     action.furniture = here.furn( local ).id();
     action.revision = storage_revision( here, local );
-    action.opening = action.terrain->open || action.furniture->open;
+    // Only automatic travel and quick interaction infer the default direction.
+    action.opening = opening.value_or( action.terrain->open || action.furniture->open );
     who.assign_activity( action );
 }
 

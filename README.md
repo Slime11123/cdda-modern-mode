@@ -6,7 +6,7 @@
 >
 > **Unofficial adaptation** · Slime11123 used OpenAI GPT to generate and develop Modern Mode changes, including 3D rendering, modern controls, real-time gameplay and multiplayer. [Changes and credits](docs/ATTRIBUTION.md)
 
-[简体中文](README.zh-CN.md) · [**Download for Windows**](https://github.com/Slime11123/cdda-modern-mode/releases/tag/a0.8.6) · [Report an issue](https://github.com/Slime11123/cdda-modern-mode/issues) · [Development notes](docs/DEVELOPMENT_STATUS.md)
+[简体中文](README.zh-CN.md) · [**Download for Windows**](https://github.com/Slime11123/cdda-modern-mode/releases/tag/a0.8.7) · [Report an issue](https://github.com/Slime11123/cdda-modern-mode/issues) · [Development notes](docs/DEVELOPMENT_STATUS.md)
 
 <p>
   <a href="https://github.com/Slime11123"><img src="https://avatars.githubusercontent.com/u/129589841?v=4" alt="Slime11123" width="48" height="48" align="middle"></a>
@@ -16,6 +16,14 @@
 Modern Mode is a personal project I work on for fun in my spare time. There’s still a lot I’d like to improve, so thank you for your patience and for giving it a try! If you run into a problem or have an idea, I’d love to hear from you.
 
 ---
+
+## a0.8.7 · Reach weapons, curtain peeking and multiplayer NPC dialogue
+
+- **Reach weapons** — In real time, left-click for a close attack or hold right mouse and tap or hold left mouse to thrust. In turn-based first- and third-person views, right-click to aim, left-click to thrust, and right-click again or press Esc to cancel. The reticle indicates range and obstructions. Hit feedback goes to the attacker.
+
+The host pays for AI requests. Guest dialogue and the game context selected by the host go to the host’s API provider. Under **F5 → API Settings**, disable “Multiplayer: allow AI dialogue near guests” to turn off guest free dialogue and limit autonomous chatter to the host’s area. Standard NPC dialogue remains available.
+
+[Download Windows x64 with Iris](https://github.com/Slime11123/cdda-modern-mode/releases/download/a0.8.7/CDDA-Modern-Mode-a0.8.7-Windows-x64-Iris.zip) · [Changes / 更新日志](docs/RELEASE_NOTES_a0.8.7.md)
 
 ## a0.8.6 · Melee wheel, attack warnings and inventory controls
 

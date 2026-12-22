@@ -36,6 +36,9 @@ struct sample_layer {
     std::array<float, page_cells> transparency{};
     std::array<bool, page_cells> floors{};
     std::array<ter_id, page_cells> terrain{};
+    std::array<furn_id, page_cells> furniture{};
+    std::array<bool, page_cells> outside{};
+    bool dirty_outside = false;
     bool loaded = false;
     bool uniform = true;
     ter_id uniform_terrain;
@@ -73,6 +76,13 @@ struct sky_sampling_cache::impl {
     std::array<const level_cache *, native_levels> levels{};
     std::array<bool, native_levels> dirty{};
     sky_sampling_stats stats;
+    scene_sky_inputs inputs;
+    unsigned geometry = 0;
+    std::optional<tripoint_abs_sm> map_origin;
+    bool blind = false;
+    bool camera = false;
+    int lowest = 0;
+    std::uint64_t inputs_revision = 0;
 
     sampled_page &page_at( const tripoint_bub_ms &p ) {
         const int x = p.x() / SEEX;
@@ -113,6 +123,7 @@ struct sky_sampling_cache::impl {
         const ter_id first = sub ? sub->get_ter( point_sm_ms::zero ) : ter_id{};
         bool same = saved.revision && saved.loaded == ( sub != nullptr ) && saved.uniform == uniform &&
                     saved.dirty == dirty[slot] && saved.dirty_floor == native.floor_cache_dirty;
+        same = same && saved.dirty_outside == native.outside_cache_dirty;
         if( uniform ) {
             same = same && saved.uniform_terrain == first;
         }
@@ -124,10 +135,14 @@ struct sky_sampling_cache::impl {
                                 native.transparency_cache[page.x + x].data() + page.y,
                                 SEEY * sizeof( float ) ) == 0 &&
                    std::equal( saved.floors.begin() + row, saved.floors.begin() + row + SEEY,
-                               native.floor_cache[page.x + x].begin() + page.y );
+                               native.floor_cache[page.x + x].begin() + page.y ) &&
+                   std::equal( saved.outside.begin() + row, saved.outside.begin() + row + SEEY,
+                               native.outside_cache[page.x + x].begin() + page.y );
             if( same && !uniform ) {
                 for( int y = 0; same && y < SEEY; ++y ) {
-                    same = saved.terrain[row + y] == sub->get_ter( point_sm_ms( x, y ) );
+                    const point_sm_ms local( x, y );
+                    same = saved.terrain[row + y] == sub->get_ter( local ) &&
+                           saved.furniture[row + y] == sub->get_furn( local );
                 }
             }
         }
@@ -137,6 +152,7 @@ struct sky_sampling_cache::impl {
             saved.uniform_terrain = first;
             saved.dirty = dirty[slot];
             saved.dirty_floor = native.floor_cache_dirty;
+            saved.dirty_outside = native.outside_cache_dirty;
             saved.revision = ++revision;
             for( int x = 0; x < SEEX; ++x ) {
                 const size_t row = x * SEEY;
@@ -144,9 +160,13 @@ struct sky_sampling_cache::impl {
                              saved.transparency.begin() + row );
                 std::copy_n( native.floor_cache[page.x + x].data() + page.y, SEEY,
                              saved.floors.begin() + row );
+                std::copy_n( native.outside_cache[page.x + x].data() + page.y, SEEY,
+                             saved.outside.begin() + row );
                 if( !uniform ) {
                     for( int y = 0; y < SEEY; ++y ) {
-                        saved.terrain[row + y] = sub->get_ter( point_sm_ms( x, y ) );
+                        const point_sm_ms local( x, y );
+                        saved.terrain[row + y] = sub->get_ter( local );
+                        saved.furniture[row + y] = sub->get_furn( local );
                     }
                 }
             }
@@ -181,6 +201,48 @@ void sky_sampling_cache::begin_frame( const map &here )
             ++it;
         }
     }
+}
+
+const scene_sky_inputs &sky_sampling_cache::sample_scene(
+    const fp3d_snapshot::scene_snapshot &scene, const map &here )
+{
+    auto &d = *data_;
+    const int old_side = d.side;
+    begin_frame( here );
+    const bool retained = scene.geometry_generation && scene.geometry_generation == d.geometry &&
+                          d.map_origin == here.get_abs_sub() && d.side == old_side &&
+                          d.blind == scene.player_blind && d.camera == scene.camera_geometry;
+    if( !retained ) {
+        d.lowest = OVERMAP_HEIGHT;
+        for( const auto &tile : scene.cells ) {
+            d.lowest = std::min( d.lowest, tile.position.z() - 1 );
+        }
+        d.lowest = std::max( d.lowest, -OVERMAP_DEPTH );
+    }
+    // Air reaches one level below a slab. Validate all potential source and
+    // roof pages, including previously rejected opaque or dirty cells. Actor
+    // motion alone cannot change these world-coordinate inputs.
+    if( here.supports_zlevels() ) {
+        for( int x = 0; x < d.side; ++x ) {
+            for( int y = 0; y < d.side; ++y ) {
+                auto &page = d.page_at( tripoint_bub_ms( x * SEEX, y * SEEY, 0 ) );
+                for( int z = d.lowest; z <= OVERMAP_HEIGHT; ++z ) {
+                    d.layer_at( page, z );
+                }
+            }
+        }
+    }
+    d.inputs.reused = retained && here.supports_zlevels() && d.inputs_revision == d.revision;
+    if( !d.inputs.reused ) {
+        d.inputs.receiver_air = capture_receiver_air( scene, here, this );
+        d.inputs.exposed = capture_sky_exposure( scene, here, d.inputs.receiver_air, this );
+        d.geometry = here.supports_zlevels() ? scene.geometry_generation : 0;
+        d.map_origin = here.get_abs_sub();
+        d.blind = scene.player_blind;
+        d.camera = scene.camera_geometry;
+        d.inputs_revision = d.revision;
+    }
+    return d.inputs;
 }
 
 bool sky_sampling_cache::active_for( const map &here ) const

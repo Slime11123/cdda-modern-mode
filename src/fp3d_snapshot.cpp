@@ -112,6 +112,9 @@ bool has_ground_connections( const cell &tile )
     if( fp3d_pit::open( tile.terrain ) ) {
         return !tile.exterior_only;
     }
+    if( tile.terrain == "t_metal_floor" || tile.terrain == "t_grate" ) {
+        return true;
+    }
     for( const std::string_view prefix : { "t_grass", "t_dirt", "t_sand", "t_clay", "t_moss", "t_gravel" } ) {
         if( tile.terrain.compare( 0, prefix.size(), prefix ) == 0 ) {
             return true;
@@ -2412,6 +2415,7 @@ static scene_snapshot capture_impl( avatar &you, const map &here, int above, int
     const int side = camera_geometry ? here.getmapsize() * SEEX + 2 : radius * 2 + 3;
     constexpr unsigned char visible_bit = 1;
     constexpr unsigned char air_bit = 2;
+    constexpr unsigned char creature_bit = 4;
     const int first_x = camera_geometry ? -1 : player.x() - radius - 1;
     const int first_y = camera_geometry ? -1 : player.y() - radius - 1;
     if( camera_geometry ) {
@@ -2479,10 +2483,13 @@ static scene_snapshot capture_impl( avatar &you, const map &here, int above, int
                                     camera_geometry ? player.x() + radius + 1 : first_x + side );
         const int end_y = std::min( here.getmapsize() * SEEY,
                                     camera_geometry ? player.y() + radius + 1 : first_y + side );
+        // Native sight planes are contiguous along Y. This pass only writes
+        // independent mask bytes, so traversal need not follow emission order.
+        const auto &eye = you.realtime_tile_position();
         for( int z = result.min_z; z <= result.max_z; ++z ) {
             const auto &cache = here.access_cache( z );
-            for( int y = min_y; y < end_y; ++y ) {
-                for( int x = min_x; x < end_x; ++x ) {
+            for( int x = min_x; x < end_x; ++x ) {
+                for( int y = min_y; y < end_y; ++y ) {
                     if( !clairvoyance && cache.seen_cache[x][y] <= LIGHT_TRANSPARENCY_SOLID + .1f &&
                         cache.camera_cache[x][y] <= LIGHT_TRANSPARENCY_SOLID + .1f ) {
                         continue;
@@ -2499,7 +2506,6 @@ static scene_snapshot capture_impl( avatar &you, const map &here, int above, int
                     // Match apparent_light_helper's obstruction and aiming
                     // gates without calculating unused light quadrants for
                     // every opaque tile. 3D presentation is light-independent.
-                    const auto &eye = you.realtime_tile_position();
                     const double range = realtime && z == player.z() && p != player ?
                                          std::hypot( x - player.x() + 0.5 - eye[0],
                                                      y - player.y() + 0.5 - eye[1] ) : distance;
@@ -2507,7 +2513,10 @@ static scene_snapshot capture_impl( avatar &you, const map &here, int above, int
                                              std::max( cache.seen_cache[x][y], cache.camera_cache[x][y] );
                     if( clairvoyant || ( visibility > LIGHT_TRANSPARENCY_SOLID + .1f &&
                                          ( !aiming || !you.cant_see( p ) ) ) ) {
-                        perception[index( p )] = visible_bit | ( here.is_open_air( p ) ? air_bit : 0 );
+                        // Only the native memory path consults neighboring air
+                        // bits. The camera reads the terrain flag from its submap.
+                        perception[index( p )] = visible_bit |
+                                                 ( !camera_geometry && here.is_open_air( p ) ? air_bit : 0 );
                     }
                 }
             }
@@ -2756,6 +2765,7 @@ static scene_snapshot capture_impl( avatar &you, const map &here, int above, int
             }
             if( realtime || tracker.creature_at( p, true ) == &critter ) {
                 creatures.emplace( p, &critter );
+                perception[index( p )] |= creature_bit;
                 if( skip_uniform_air ) {
                     air_has_creature[block_index( p.x() / SEEX, p.y() / SEEY, p.z() )] = 1;
                 }
@@ -2833,7 +2843,12 @@ static scene_snapshot capture_impl( avatar &you, const map &here, int above, int
     memorized_reader memorized( you );
     // Definition templates live for one capture only. All map contents and
     // fields are still read this turn; no door/edit invalidation is required.
+    // Ordinals stay valid when an insertion moves the retained vector.
+    size_t camera_cell_count = 0;
+    std::vector<size_t> connection_cells;
+    bool reset_visibility = false;
     struct camera_template {
+        bool needs_connections = false;
         cell base;
         int fixture_light = 0;
         bool furniture_light = false;
@@ -2913,7 +2928,12 @@ static scene_snapshot capture_impl( avatar &you, const map &here, int above, int
                     const ter_id terrain = camera_submap ? camera_submap->get_ter( local ) : here.ter( p );
                     const ter_t &definition = terrain.obj();
                     if( native_visible ) {
-                        capture_sprites( result, you, here, p, creatures, cut_overhead, realtime, furniture_model );
+                        // Avoid another map lookup and creature hash probe on empty cells.
+                        if( !camera_submap || ( perception[index( p )] & creature_bit ) ||
+                            !camera_submap->get_items( local ).empty() ||
+                            camera_submap->get_field( local ).field_count() ) {
+                            capture_sprites( result, you, here, p, creatures, cut_overhead, realtime, furniture_model );
+                        }
                         if( p.z() == player.z() && square_dist( p, player ) <= 1 &&
                             ( !cut_overhead || native_tile_visible( you, here, p ) ) ) {
                             const fp3d_targeting::target target{ you.pos_abs(), here.get_abs( p ),
@@ -2977,10 +2997,16 @@ static scene_snapshot capture_impl( avatar &you, const map &here, int above, int
                                 base.vegetation = furn;
                                 base.vegetation_height = height;
                             }
+                            cached.needs_connections = fp3d_scene::wooden_wall( base ) ||
+                                                       base.terrain == "t_gutter" || base.terrain == "t_gutter_drop";
                             base.furniture = furniture_model( furn );
                             if( base.furniture ) { base.furniture_turns = here.furniture_turns( p ); }
                         }
                     }
+                    if( recent_template->needs_connections ) {
+                        connection_cells.push_back( camera_cell_count );
+                    }
+                    ++camera_cell_count;
                     const cell &base = recent_template->base;
                     const auto *projected_furniture = &base.furniture;
                     const std::string *appliance = &base.appliance;
@@ -3069,6 +3095,7 @@ static scene_snapshot capture_impl( avatar &you, const map &here, int above, int
                             std::equal( ground_fields.begin(), ground_fields.end(), old->ground_fields.begin(),
                             []( const ground_field &a, const ground_field &b ) { return a.id == b.id && a.intensity == b.intensity; } );
                         if( retaining && same && prefix == previous_cell ) {
+                            reset_visibility |= old->known != knowledge::visible;
                             ++previous_cell;
                             continue;
                         }
@@ -3495,9 +3522,9 @@ static scene_snapshot capture_impl( avatar &you, const map &here, int above, int
             result.geometry_generation = previous->geometry_generation;
             // Keep the previous overhead mask in place until the fresh LOS
             // pass can compare it directly. First person uses the live grid.
-            if( !cut_overhead ) {
+            if( !cut_overhead && reset_visibility ) {
+                result.geometry_generation = 0;
                 for( auto &tile : result.cells ) {
-                    if( tile.known != knowledge::visible ) { result.geometry_generation = 0; }
                     tile.known = knowledge::visible;
                 }
             }
@@ -3571,11 +3598,8 @@ static scene_snapshot capture_impl( avatar &you, const map &here, int above, int
         }
     }
     const bool retained_overhead_mask = cut_overhead && result.geometry_generation;
-    for( auto &tile : result.cells ) {
-        if( tile.kind == terrain_kind::wall &&
-            ( tile.terrain == "t_wall_wood" || tile.terrain.compare( 0, 12, "t_wall_wood_" ) == 0 ||
-              tile.terrain == "t_wall_log" || tile.terrain.compare( 0, 11, "t_wall_log_" ) == 0 ||
-              tile.terrain.compare( 0, 12, "t_wood_wall_" ) == 0 ) ) {
+    const auto refresh_connections = [&]( cell &tile ) {
+        if( fp3d_scene::wooden_wall( tile ) ) {
             const auto old_art = tile.wood_wall_tile;
             if( ( retained_overhead_mask || tile.known == knowledge::visible ) &&
                 here.inbounds( here.get_bub( tile.position ) ) ) {
@@ -3593,7 +3617,7 @@ static scene_snapshot capture_impl( avatar &you, const map &here, int above, int
             }
             if( tile.wood_wall_tile != old_art ) { result.geometry_generation = 0; }
         }
-        if( tile.terrain != "t_gutter" && tile.terrain != "t_gutter_drop" ) { continue; }
+        if( tile.terrain != "t_gutter" && tile.terrain != "t_gutter_drop" ) { return; }
         // Native 2D gutter connections: south/east/west/north bits.
         const auto p = here.get_bub( tile.position );
         const std::array<tripoint_rel_ms, 4> dirs{ tripoint_rel_ms::south,
@@ -3614,6 +3638,11 @@ static scene_snapshot capture_impl( avatar &you, const map &here, int above, int
         }
         // Boundary neighbors can change without changing any captured cell.
         if( tile.roof_connections != old_connections ) { result.geometry_generation = 0; }
+    };
+    if( camera_geometry ) {
+        for( size_t i : connection_cells ) { refresh_connections( result.cells[i] ); }
+    } else {
+        for( auto &tile : result.cells ) { refresh_connections( tile ); }
     }
     const auto detail_finished = std::chrono::steady_clock::now();
     if( !blind ) {

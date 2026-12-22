@@ -17,6 +17,7 @@ struct option {
     std::string label;
     std::string detail;
     bool passive;
+    bool locked = false; // Temporary style condition, visible but not selectable.
 };
 std::vector<option> options( const std::string &weapon, bool realtime );
 std::vector<option> options( const Character &who, bool realtime );

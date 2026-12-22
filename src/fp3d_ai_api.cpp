@@ -241,7 +241,7 @@ bool settings::configured() const
 bool settings::operator==( const settings &other ) const
 {
     const auto fields = []( const settings &s ) {
-        return std::tie( s.base_url, s.api_key, s.model, s.dialogue_enabled, s.ambient_chat,
+        return std::tie( s.base_url, s.api_key, s.model, s.dialogue_enabled, s.ambient_chat, s.guest_dialogue,
                          s.player_chat, s.social_effects, s.vanilla_chatter, s.pause_during_activities,
                          s.max_npcs, s.radius, s.cooldown_turns, s.ambient_per_minute, s.context,
                          s.system_prompt );
@@ -267,6 +267,7 @@ std::optional<settings> load()
             config.model = json.get_string( "model", "" );
             config.dialogue_enabled = json.get_bool( "dialogue_enabled", config.dialogue_enabled );
             config.ambient_chat = json.get_bool( "ambient_chat", config.ambient_chat );
+            config.guest_dialogue = json.get_bool( "guest_dialogue", config.guest_dialogue );
             config.player_chat = json.get_bool( "player_chat", config.player_chat );
             config.social_effects = json.get_bool( "social_effects", config.social_effects );
             config.vanilla_chatter = json.get_bool( "vanilla_chatter", config.vanilla_chatter );
@@ -298,6 +299,7 @@ bool save( const settings &config )
     json.member( "model", config.model );
     json.member( "dialogue_enabled", config.dialogue_enabled );
     json.member( "ambient_chat", config.ambient_chat );
+    json.member( "guest_dialogue", config.guest_dialogue );
     json.member( "player_chat", config.player_chat );
     json.member( "social_effects", config.social_effects );
     json.member( "vanilla_chatter", config.vanilla_chatter );

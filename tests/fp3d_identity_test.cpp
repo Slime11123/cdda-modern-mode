@@ -19,6 +19,8 @@
 #include "fp3d_snapshot.h"
 #include "fp3d_iris_block_light.h"
 #include "fp3d_peer_scene.h"
+#include "fp3d_scene.h"
+#include "cata_tiles.h"
 #include "realtime_sight.h"
 #include "realtime_workbench.h"
 #include "level_cache.h"
@@ -127,6 +129,7 @@
 #include "fp3d_hit_layout.h"
 #include "fp3d_peer_view.h"
 #include "fp3d_player_hit.h"
+#include "fp3d_hit_marker.h"
 #include "fp3d_input.h"
 #include "fp3d_respawn.h"
 #include "fp3d_item_registry.h"
@@ -1128,6 +1131,12 @@ TEST_CASE( "multiplayer_visible_map_delta_and_recovery", "[direct_lobby][mp_view
     REQUIRE( view.living.size() == 1 );
     CHECK( view.living.front().first == 3 );
     CHECK( view.living.front().second == "Ally" );
+    REQUIRE( view.respawning );
+    view.respawning->waiting_until = std::chrono::steady_clock::now() + std::chrono::seconds( 3 );
+    REQUIRE( view.apply_poses( std::string( R"({"death_tick":1,"respawn_failed":true,"respawn_replies":1,)" ) +
+                               R"("respawn_targets":[{"id":3,"name":"Ally"}],)" + ( poses + 1 ) ) );
+    CHECK( view.respawning->waiting_until == std::chrono::steady_clock::time_point{} );
+    CHECK( view.respawn_failed );
     CHECK_FALSE( view.apply_poses( std::string( R"({"death_tick":9999,"respawn_failed":false,)" ) +
                                    R"("respawn_targets":[],)" + ( poses + 1 ) ) );
     CHECK( view.death_tick == 1 );
@@ -3311,6 +3320,61 @@ TEST_CASE( "guest_work_zones_bind_the_project_and_release_incomplete_work", "[mp
         }
     }
     CHECK_FALSE( guest.activity );
+}
+
+TEST_CASE( "guest_confirms_moving_deep_water_on_the_host", "[mp_swim][swimming]" )
+{
+    using namespace realtime;
+    using namespace std::chrono_literals;
+    clear_avatar();
+    clear_map();
+    set_time_to_day();
+    auto &here = get_map();
+    auto &host = get_avatar();
+    const tripoint_bub_ms bank( 65, 65, 0 );
+    const auto river = bank + tripoint::east;
+    here.ter_set( river, ter_id( "t_water_moving_dp" ) );
+    host.setpos( here, bank + tripoint::north );
+    avatar guest;
+    guest.set_body();
+    guest.normalize();
+    guest.setID( character_id( 81001 ) );
+    guest.setpos( here, bank );
+    here.build_map_cache( 0, true );
+    native_player_simulation sim( *g, here, host, get_creature_tracker(), get_weather(),
+                                  get_timed_events(), get_scent(), player_id{ 1 }, 30 );
+    const player_id remote{ 2 };
+    REQUIRE( sim.attach_guest( remote, guest, 0 ) );
+    const on_out_of_scope cleanup( [&] { sim.detach_guest( remote ); } );
+    player_command move;
+    move.movement.x = 1;
+    const auto step = [&] {
+        ++move.sequence;
+        sim.step( 50ms, { { remote, move } } );
+    };
+    for( int i = 0; i < 25 && !sim.guest_water_request( remote ); ++i ) {
+        step();
+    }
+    const auto serial = sim.guest_water_request( remote );
+    REQUIRE( serial != 0 );
+    REQUIRE( guest.pos_bub( here ) == bank );
+    CHECK_FALSE( sim.take_water_request() );
+    sim.answer_guest_water( remote, serial + 1, true );
+    step();
+    CHECK( guest.pos_bub( here ) == bank );
+    const bool accept = GENERATE( false, true );
+    sim.answer_guest_water( remote, serial, accept );
+    step();
+    CHECK_FALSE( sim.guest_water_request( remote ) );
+    CHECK( guest.pos_bub( here ) == ( accept ? river : bank ) );
+    CHECK( host.pos_bub( here ) == bank + tripoint::north );
+    if( accept ) {
+        for( int i = 0; i < 45 && guest.pos_bub( here ) == river; ++i ) {
+            step();
+        }
+        CHECK( guest.pos_bub( here ) == river + tripoint::east );
+        CHECK_FALSE( guest.is_underwater() );
+    }
 }
 
 TEST_CASE( "guest_auto_pickup_uses_the_walkers_own_rules", "[mp_job][mp_loot][mp_auto]" )
@@ -13261,7 +13325,7 @@ TEST_CASE( "multiplayer_pickup_respects_quantity_and_selection", "[direct_lobby]
     item stack( itype_id( "rock" ) );
     stack.charges = 5;
     REQUIRE( stack.count() == 5 );
-    here.add_item_or_charges( tile, stack );
+    here.add_item_or_charges( tile, stack ).realtime_item_id = 7100001;
     inventory_session server;
     const auto send = [&]( const std::string &payload ) {
         inventory_snapshot reply;
@@ -13271,6 +13335,27 @@ TEST_CASE( "multiplayer_pickup_respects_quantity_and_selection", "[direct_lobby]
     };
     auto ground = send( "open" );
     REQUIRE( ground.details.size() == 2 );
+    // A live refresh can reorder rows, but it must never substitute another object.
+    if( GENERATE( true, false ) ) {
+        const bool removed = GENERATE( true, false );
+        const bool batch = GENERATE( true, false );
+        if( batch ) {
+            ground.pickup_many( { 1 } );
+        } else {
+            ground.request( 1, "pickup", 2 );
+        }
+        if( removed ) {
+            here.i_clear( tile );
+        }
+        here.add_item_or_charges( tile, item( itype_id( "apple" ) ) ).realtime_item_id = 7100002;
+        REQUIRE_FALSE( server.handle( guest, here, "items:0" ).empty() );
+        REQUIRE( server.item_revision > 0 );
+        const auto result = send( ground.pending );
+        CHECK( result.feedback.empty() == !removed );
+        CHECK( guest.amount_of( itype_id( "apple" ) ) == 0 );
+        CHECK( here.i_at( tile ).size() == ( removed || batch ? 1 : 2 ) );
+        return;
+    }
     ground.request( 1, "inspect" );
     auto inspected = send( ground.pending );
     CHECK_FALSE( inspected.description.empty() );
@@ -18034,6 +18119,303 @@ TEST_CASE( "multiplayer_downspout_uses_the_guest_and_requires_a_free_ledge",
     CHECK( host.pos_abs() == host_pos );
     CHECK( host.get_stamina() == stamina );
     sim.detach_guest( remote );
+}
+
+TEST_CASE( "guest_checks_self_connections_across_loaded_map_definitions", "[mp_region][peer_connections]" )
+{
+    using namespace fp3d_multiplayer;
+    visible_map next;
+    const int terrains = static_cast<int>( ter_t::count() );
+    const int furniture = static_cast<int>( furn_t::count() );
+    for( int i = 1; i < terrains + furniture; ++i ) {
+        if( i == terrains ) {
+            continue; // f_null
+        }
+        auto &tile = next[{ 0, 2 * i }];
+        tile.first = i < terrains ? ter_id( i ).id().str() : "t_floor";
+        if( i > terrains ) {
+            tile.second = furn_id( i - terrains ).id().str();
+        }
+        next[{ 1, 2 * i }] = tile;
+    }
+    peer_map server;
+    peer_map client;
+    std::ostringstream data;
+    JsonOut out( data );
+    out.start_object();
+    out.member( "base", 0 );
+    out.member( "version", 1 );
+    out.member( "z", 0 );
+    server.write_cells( out, next, true );
+    out.end_object();
+    REQUIRE( client.apply( data.str(), true ) );
+    REQUIRE( client.cells.size() == next.size() );
+    for( const auto &[pos, cell] : client.cells ) {
+        CAPTURE( cell.first, cell.second );
+        const int bit = pos.first == 0 ? 2 : 4;
+        const auto &t = ter_str_id( cell.first ).obj();
+        const bool terrain_links = t.connect_to_groups.none() || t.in_connect_groups( t.connect_to_groups );
+        CHECK( cell.terrain_connections == ( terrain_links ? bit : 0 ) );
+        if( !cell.second.empty() ) {
+            const auto &f = furn_str_id( cell.second ).obj();
+            const bool links = f.connect_to_groups.any() ? f.in_connect_groups( f.connect_to_groups ) :
+                               !f.has_flag( ter_furn_flag::TFLAG_NO_SELF_CONNECT ) &&
+                               !f.has_flag( ter_furn_flag::TFLAG_ALIGN_WORKBENCH );
+            CHECK( cell.furniture_connections == ( links ? bit : 0 ) );
+        }
+    }
+}
+
+TEST_CASE( "guest_matches_native_terrain_and_furniture_groups", "[mp_region][peer_connections]" )
+{
+    using namespace fp3d_multiplayer;
+    clear_map();
+    clear_avatar();
+    map &here = get_map();
+    const tripoint_bub_ms p( 60, 60, 0 );
+    const std::array<point, 4> dirs{ point::south, point::east, point::west, point::north };
+    const ter_str_id door( "t_door_c" );
+    const furn_str_id gate( "f_counter_gate_c" );
+    for( int mask = 0; mask < 16; ++mask ) {
+        CAPTURE( mask );
+        std::map<tripoint_bub_ms, ter_id> ground;
+        std::map<tripoint_bub_ms, furn_id> fixtures;
+        std::ostringstream packet;
+        packet << R"({"base":0,"version":1,"z":0,"cells":[[0,0,"t_door_c","f_counter_gate_c"])";
+        for( int i = 0; i < 4; ++i ) {
+            const bool linked = mask & ( 1 << i );
+            const std::string t = linked ? ( i % 2 ? "t_wall" : "t_window" ) : "t_floor";
+            const std::string f = linked ? "f_counter" : "f_table";
+            ground[p + dirs[i]] = ter_str_id( t ).id();
+            fixtures[p + dirs[i]] = furn_str_id( f ).id();
+            packet << ",[" << dirs[i].x << "," << dirs[i].y << R"(,")" << t << R"(",")" << f << R"("])";
+        }
+        packet << "]}";
+        peer_map client;
+        REQUIRE( client.apply( packet.str(), true ) );
+        const auto &cell = client.cells.at( { 0, 0 } );
+        const int tm = here.get_known_connections( p, door->connect_to_groups, ground );
+        const int fm = here.get_known_connections_f( p, gate->connect_to_groups, fixtures );
+        CHECK( tm == mask );
+        CHECK( fm == mask );
+        CHECK( cell.terrain_connections == tm );
+        CHECK( cell.furniture_connections == fm );
+        int rotation = 0;
+        int subtile = 0;
+        cata_tiles::get_rotation_and_subtile( tm, here.get_known_rotates_to( p, door->rotate_to_groups,
+                                             ground ), rotation, subtile );
+        CHECK( cell.terrain_rotation == rotation );
+        cata_tiles::get_rotation_and_subtile( fm, here.get_known_rotates_to_f( p, gate->rotate_to_groups,
+                                             ground, fixtures ), rotation, subtile );
+        CHECK( cell.furniture_rotation == rotation );
+    }
+}
+
+TEST_CASE( "guest_updates_adjacent_art_on_delta_and_removal", "[mp_region][peer_connections]" )
+{
+    using namespace fp3d_multiplayer;
+    peer_view view;
+    auto &m = view.terrain;
+    REQUIRE( m.apply( R"({"base":0,"version":1,"z":0,"cells":[
+        [0,0,"t_floor","f_table","",0,0,"",0,false,"tr_pit","fd_acid",1],
+        [1,0,"t_floor","f_table","",0,0,"",0,false,"tr_pit","fd_fire",1,false,0,[["fd_acid",2]]],
+        [2,0,"t_floor","f_table","",0,0,"",0,true],
+        [0,1,"t_floor","f_chair"],[1,1,"t_floor","f_chair"],
+        [3,0,"t_gutter",""],[4,0,"t_gutter_drop",""],[5,0,"t_railing",""],
+        [0,3,"t_wall_wood",""],[1,3,"t_window",""],[2,3,"t_wall_wood",""]
+    ]})", true ) );
+    CHECK( m.cells.at( { 1, 0 } ).furniture_connections == 6 );
+    CHECK( m.cells.at( { 0, 1 } ).furniture_connections == 0 );
+    CHECK( m.overlay_connections( { 0, 0 }, "fd_acid", true ) == 2 );
+    CHECK( m.overlay_connections( { 1, 0 }, "fd_acid", true ) == 4 );
+    CHECK( m.overlay_connections( { 0, 0 }, "tr_pit", false ) == 2 );
+    peer_pose self;
+    self.id = 1;
+    self.layers = { "player_male" };
+    for( bool overhead : { false, true } ) {
+        const auto scene = capture_peer_scene( view, { self }, overhead );
+        int checked = 0;
+        for( const auto &tile : scene.cells ) {
+            if( tile.terrain == "t_gutter_drop" ) {
+                CHECK( tile.roof_connections == 6 );
+                ++checked;
+            } else if( tile.terrain == "t_wall_wood" ) {
+                CHECK( tile.wood_wall_tile.first >= 0 );
+                CHECK( tile.wood_wall_tile.second == m.cells.at( { tile.position.x(), 3 } ).terrain_rotation );
+                ++checked;
+            }
+        }
+        CHECK( checked == 3 );
+    }
+    REQUIRE( m.apply( R"({"base":1,"version":2,"z":0,"cells":[[1,0]]})", false ) );
+    CHECK( m.cells.at( { 0, 0 } ).furniture_connections == 0 );
+    CHECK( m.cells.at( { 2, 0 } ).furniture_connections == 0 );
+    CHECK( m.overlay_connections( { 0, 0 }, "fd_acid", true ) == 0 );
+    CHECK( m.overlay_connections( { 0, 0 }, "tr_pit", false ) == 0 );
+    REQUIRE( m.apply( R"({"base":2,"version":3,"z":0,"cells":[[1,0,"t_floor","f_table"]]})", false ) );
+    CHECK( m.cells.at( { 0, 0 } ).furniture_connections == 2 );
+    CHECK( m.cells.at( { 2, 0 } ).furniture_connections == 4 );
+}
+
+TEST_CASE( "guest_sewer_art_tracks_neighbours_and_up_only_landings", "[mp_region][sewer_art]" )
+{
+    using namespace fp3d_multiplayer;
+    peer_view view;
+    auto &terrain = view.terrain;
+    REQUIRE( terrain.apply( R"({"base":0,"version":1,"z":-1,"cells":[
+        [0,0,"t_sewage",""],[0,1,"t_sewage",""],[1,0,"t_sewage",""],
+        [-1,0,"t_sewage",""],[0,-1,"t_sewage",""],[2,0,"t_ladder_up",""],
+        [3,0,"t_manhole",""],[4,0,"t_stairs_up",""],[5,0,"t_stairs_down",""],
+        [6,0,"t_metal_floor",""],[7,0,"t_metal_floor",""],[8,0,"t_ladder_up_down",""]
+    ],"stairs":[[2,0,1],[3,0,2],[4,0,1],[5,0,2],[8,0,3]]})", true ) );
+    CHECK( terrain.cells.at( { 0, 0 } ).terrain_connections == 15 );
+    CHECK( terrain.cells.at( { 1, 0 } ).terrain_connections == 4 );
+    REQUIRE( terrain.apply( R"({"base":1,"version":2,"z":-1,"cells":[[0,-1],[-1,0,"t_soil",""]]})",
+                            false ) );
+    CHECK( terrain.cells.at( { 0, 0 } ).terrain_connections == 3 );
+    CHECK( terrain.cells.at( { -1, 0 } ).terrain_connections == 0 );
+    peer_pose self;
+    self.id = 1;
+    self.z = -1;
+    self.x = 2.5;
+    self.y = .5;
+    self.layers = { "player_male" };
+    for( bool overhead : { false, true } ) {
+        const auto scene = capture_peer_scene( view, { self }, overhead );
+        REQUIRE( scene.cells.size() == terrain.cells.size() );
+        for( const auto &tile : scene.cells ) {
+            CAPTURE( tile.terrain, overhead );
+            if( tile.terrain == "t_ladder_up" || tile.terrain == "t_stairs_up" ) {
+                CHECK( fp3d_scene::has_landing_floor( tile ) );
+            } else if( tile.goes_down ) {
+                CHECK_FALSE( fp3d_scene::has_landing_floor( tile ) );
+            } else if( tile.position == tripoint_abs_ms( 0, 0, -1 ) ) {
+                REQUIRE( tile.water );
+                CHECK( tile.water->sewage );
+                CHECK( tile.ground_connections == 3 );
+            } else if( tile.terrain == "t_metal_floor" ) {
+                CHECK( tile.ground_connections == ( tile.position.x() == 6 ? 2 : 4 ) );
+            }
+        }
+    }
+    REQUIRE( terrain.apply( R"({"base":0,"version":3,"z":0,"cells":[[0,0,"t_manhole",""]]})", true ) );
+    CHECK( terrain.cells.at( { 0, 0 } ).terrain_connections == 0 );
+}
+
+TEST_CASE( "guest_stair_buttons_follow_host_surface_updates", "[stairs][mp_region]" )
+{
+    using namespace fp3d_multiplayer;
+    clear_map();
+    clear_avatar();
+    auto &here = get_map();
+    const tripoint_bub_ms p( 60, 60, 0 );
+    peer_map server;
+    peer_map client;
+    const auto update = [&]( const std::string &id, bool up, bool down ) {
+        visible_map next;
+        auto &tile = next[{ 60, 60 }];
+        here.ter_set( p, ter_id( id ) );
+        tile.first = id;
+        tile.capture_surface( here, p, get_avatar() );
+        std::ostringstream data;
+        JsonOut out( data );
+        out.start_object();
+        out.member( "base", server.version );
+        out.member( "version", server.version + 1 );
+        out.member( "z", 0 );
+        server.write_cells( out, next, !server.version );
+        out.end_object();
+        REQUIRE( client.apply( data.str(), !server.version ) );
+        auto received = client.cells.at( { 60, 60 } );
+        CHECK( received.stair_directions == tile.stair_directions );
+        received.first = "t_floor"; // Guest catalog lacks the host's transition flags.
+        CHECK( received.offers_stairs( 1 ) == up );
+        CHECK( received.offers_stairs( -1 ) == down );
+        received.remembered = true;
+        CHECK_FALSE( received.offers_stairs( 1 ) );
+        CHECK_FALSE( received.offers_stairs( -1 ) );
+        server.cells = std::move( next );
+        ++server.version;
+    };
+    update( "t_manhole_cover", false, false );
+    update( "t_manhole", false, true );
+    update( "t_ladder_up", true, false );
+    update( "t_stairs_down", false, true );
+    update( "t_stairs_up", true, false );
+    update( "t_ladder_up_down", true, true );
+    update( "t_floor", false, false );
+}
+
+TEST_CASE( "guest_uses_offset_subway_stairs_independently_of_host", "[direct_lobby][mp_region][stairs]" )
+{
+    using namespace realtime;
+    using namespace std::chrono_literals;
+    clear_map();
+    clear_avatar();
+    clear_npcs();
+    auto &primary = get_map();
+    auto &host = get_avatar();
+    const auto base = project_to<coords::ms>( project_to<coords::omt>(
+                          primary.get_abs( tripoint_bub_ms( 60, 60, 0 ) ) ) );
+    const bool sewer = GENERATE( false, true );
+    CAPTURE( sewer );
+    // West-facing entrance and the two unrotated underground stair banks.
+    const auto top = base + tripoint( 20, 7, 0 );
+    const auto bottom = sewer ? top + tripoint::below : base + tripoint( 17, 20, -1 );
+    const auto other = base + tripoint( 6, 20, -1 );
+    host.setpos( primary, primary.get_bub( base + tripoint( 6, 19, 0 ) ) );
+    const auto host_pos = host.pos_abs();
+    const auto origin = primary.get_abs_sub();
+    const std::string entrance = sewer ? "t_manhole" : "t_stairs_down";
+    primary.ter_set( primary.get_bub( top ), ter_id( entrance ) );
+    primary.ter_set( primary.get_bub( bottom ), ter_id( sewer ? "t_ladder_up" : "t_stairs_up" ) );
+    primary.ter_set( primary.get_bub( other ), ter_id( "t_stairs_up" ) );
+    REQUIRE( g->find_stairs( primary, -1, primary.get_bub( top ) ) == primary.get_bub( bottom ) );
+    avatar guest;
+    guest.set_body();
+    guest.normalize();
+    guest.setpos( primary, primary.get_bub( top ) );
+    native_player_simulation sim( *g, primary, host, get_creature_tracker(), get_weather(),
+                                  get_timed_events(), get_scent(), player_id{ 1 }, 30 );
+    const player_id remote{ 2 };
+    REQUIRE( sim.attach_guest( remote, guest, 0 ) );
+    fp3d_multiplayer::peer_map view;
+    view.version = 1;
+    view.z = top.z();
+    auto &cell = view.cells[{ top.x(), top.y() }];
+    cell.first = entrance;
+    cell.changed_at = 1;
+    std::ostringstream buffer;
+    JsonOut out( buffer );
+    out.start_object();
+    out.member( "x", top.x() );
+    out.member( "y", top.y() );
+    out.member( "token", 0 );
+    out.member( "sequence", 1 );
+    out.member( "version", 1 );
+    out.member( "stairs", -1 );
+    out.end_object();
+    int direction = 0;
+    std::optional<tripoint_abs_ms> walk;
+    REQUIRE( view.interact( guest, buffer.str(), &direction, &walk, &sim ) );
+    REQUIRE_FALSE( walk );
+    REQUIRE( sim.guest_stairs( remote, direction ) );
+    CHECK( guest.pos_abs() == bottom );
+    CHECK( sim.guest_map( remote ).get_abs_sub().z() == -1 );
+    CHECK_FALSE( fp3d_multiplayer::guest_sees( guest, host ) );
+    for( int i = 0; i < 30; ++i ) {
+        sim.step( 50ms, {} );
+    }
+    if( sewer ) {
+        primary.ter_set( primary.get_bub( top ), ter_id( "t_manhole_cover" ) );
+    }
+    REQUIRE( sim.guest_stairs( remote, 1 ) );
+    CHECK( guest.pos_abs() == top );
+    CHECK( primary.ter( primary.get_bub( top ) ) == ter_id( entrance ) );
+    CHECK( host.pos_abs() == host_pos );
+    CHECK( primary.get_abs_sub() == origin );
+    sim.detach_guest( remote );
+    clear_map();
 }
 
 TEST_CASE( "multiplayer_stairs_do_not_shift_the_host", "[direct_lobby][mp_region]" )
@@ -25077,6 +25459,34 @@ TEST_CASE( "multiplayer_projectiles_reach_visible_peers_once", "[mp_view][mp_com
         CHECK( own.projectiles.front().type == fx::lash );
         CHECK( client.hits.empty() );
     }
+    SECTION( "host and guest thrusts are delivered once to each visible peer" ) {
+        const override_option silent( "ANIMATION_PROJECTILES", "false" );
+        const player_id sender{ from_host ? 1u : 2u };
+        avatar &attacker = from_host ? host : guest;
+        attacker.set_wielded_item( item( itype_id( "spear_wood" ) ) );
+        player_command cmd;
+        cmd.sequence = 1;
+        cmd.combat.aim_held = true;
+        cmd.combat.primary_pressed = true;
+        cmd.combat.heading_degrees = 90;
+        sim.step( 50ms, { { sender, cmd } } );
+        REQUIRE( sim.reach_feedback( sender ).strike );
+        REQUIRE( attacker.get_wielded_item() );
+        CHECK( attacker.get_wielded_item()->typeId() == itype_id( "spear_wood" ) );
+        const auto frame = creature_frame::capture( observer, 2, &base );
+        peer_view client;
+        REQUIRE( client.apply_creatures( base.encode( {} ) ) );
+        REQUIRE( client.apply_creatures( frame.encode( base ) ) );
+        REQUIRE( client.projectiles.size() == 1 );
+        CHECK( client.projectiles.front().type == fp3d_projectile_fx::kind::spike );
+        CHECK( client.projectiles.front().path.front() == first );
+        CHECK( client.projectiles.front().path.back() == first + tripoint_rel_ms( 2, 0, 0 ) );
+        CHECK_FALSE( client.apply_creatures( frame.encode( base ) ) );
+        CHECK( client.projectiles.size() == 1 );
+        const auto own = creature_frame::capture( guest, 2, &other );
+        REQUIRE( own.projectiles.size() == 1 );
+        CHECK( own.projectiles.front().path == client.projectiles.front().path );
+    }
     SECTION( "native shot with no target creature" ) {
         const player_id sender{ from_host ? 1u : 2u };
         avatar &shooter = from_host ? host : guest;
@@ -25196,6 +25606,232 @@ TEST_CASE( "multiplayer_projectiles_reach_visible_peers_once", "[mp_view][mp_com
         CHECK( client.creature_tick == 1 );
         CHECK( client.projectiles.empty() );
     }
+}
+
+TEST_CASE( "reach_weapon_uses_the_same_attack_for_solo_host_and_guest",
+           "[realtime_melee_reach][mp_combat]" )
+{
+    using namespace realtime;
+    using namespace std::chrono_literals;
+    using modern_reach::cue;
+    const int role = GENERATE( 0, 1, 2 );
+    CAPTURE( role );
+    clear_map();
+    clear_avatar();
+    set_time_to_day();
+    map &here = get_map();
+    avatar &host = get_avatar();
+    const tripoint_bub_ms site( 65, 65, 0 );
+    avatar guest;
+    guest.set_body();
+    guest.normalize();
+    host.setpos( here, role == 2 ? site + point( -5, 0 ) : site );
+    guest.setpos( here, role == 2 ? site : site + point( -5, 0 ) );
+    avatar &who = role == 2 ? guest : host;
+    who.set_wielded_item( item( itype_id( "spear_steel" ) ) );
+    who.recalc_sight_limits();
+    const player_id local{ 1 }, remote{ 2 };
+    const player_id endpoint = role == 2 ? remote : local;
+    const player_id other = role == 2 ? local : remote;
+    const int distance = GENERATE( 2, 3 );
+    CAPTURE( distance );
+    monster &enemy = spawn_test_monster( "mon_zombie", site + point( 0, -distance ) );
+    enemy.set_moves( -10000 );
+    enemy.add_effect( efftype_id( "tied" ), 5_minutes );
+    here.build_map_cache( 0, true );
+    native_player_simulation sim( *g, here, host, get_creature_tracker(), get_weather(),
+                                  get_timed_events(), get_scent(), local, 30 );
+    if( role ) {
+        REQUIRE( sim.attach_guest( remote, guest, 0 ) );
+    }
+    player_command cmd;
+    cmd.sequence = 1;
+    cmd.combat.heading_degrees = 0;
+    cmd.combat.aim_held = true;
+    const auto progress = [&]() {
+        return role == 2 ? sim.guest_attack_progress( remote ) : sim.local_attack_progress();
+    };
+    sim.step( 50ms, { { endpoint, cmd } } );
+    REQUIRE( who.sees( here, enemy ) );
+    CHECK_FALSE( progress() );
+    CHECK( sim.reach_feedback( endpoint ).status == ( distance == 2 ? cue::ready : cue::distant ) );
+    CHECK( sim.reach_feedback( other ).status == cue::off );
+    CHECK_FALSE( sim.reach_feedback( endpoint ).strike );
+    who.recoil = 0;
+    ++cmd.sequence;
+    cmd.combat.primary_pressed = true;
+    SECTION( "a normal swing cannot hit two tiles away" ) {
+        cmd.combat.aim_held = false;
+        sim.step( 50ms, { { endpoint, cmd } } );
+        CHECK( who.recoil == 0 );
+        CHECK( sim.reach_feedback( endpoint ).status == cue::off );
+        CHECK_FALSE( sim.reach_feedback( endpoint ).strike );
+    }
+    SECTION( "a thrust consumes the attack even when it misses" ) {
+        player_command release;
+        release.sequence = cmd.sequence + 1;
+        sim.step( 50ms, { { endpoint, cmd }, { endpoint, release } } );
+        CHECK( ( who.recoil > 0 ) == ( distance == 2 ) );
+        REQUIRE( progress() );
+        const auto strike = sim.reach_feedback( endpoint ).strike;
+        REQUIRE( strike );
+        CHECK_FALSE( sim.reach_feedback( other ).strike );
+        sim.step( 50ms, {} );
+        CHECK( sim.reach_feedback( endpoint ).status == cue::off );
+        cmd.sequence += 2;
+        sim.step( 50ms, { { endpoint, cmd } } );
+        CHECK( sim.reach_feedback( endpoint ).strike == strike );
+    }
+    SECTION( "held thrusts repeat after cooldown and stop on release" ) {
+        cmd.combat.primary_held = true;
+        cmd.combat.heading_degrees = 90;
+        sim.step( 50ms, { { endpoint, cmd } } );
+        const auto first = sim.reach_feedback( endpoint ).strike;
+        REQUIRE( first );
+        cmd.combat.primary_pressed = false;
+        int ticks = 0;
+        while( sim.reach_feedback( endpoint ).strike == first && ++ticks < 100 ) {
+            ++cmd.sequence;
+            sim.step( 50ms, { { endpoint, cmd } } );
+        }
+        REQUIRE( ticks > 1 );
+        const auto second = sim.reach_feedback( endpoint ).strike;
+        REQUIRE( second > first );
+        cmd.combat.primary_held = false;
+        cmd.combat.aim_held = false;
+        for( int i = 0; i <= ticks + 2; ++i ) {
+            ++cmd.sequence;
+            sim.step( 50ms, { { endpoint, cmd } } );
+        }
+        CHECK( sim.reach_feedback( endpoint ).strike == second );
+        CHECK( sim.reach_feedback( endpoint ).status == cue::off );
+    }
+    SECTION( "looking straight up does not stab a monster on the floor" ) {
+        cmd.combat.aim_camera_pitch_degrees = -75.;
+        sim.step( 50ms, { { endpoint, cmd } } );
+        CHECK( sim.reach_feedback( endpoint ).status == cue::empty );
+        CHECK( who.recoil == 0 );
+        CHECK( progress() );
+    }
+    SECTION( "turning away misses" ) {
+        cmd.combat.heading_degrees = 30;
+        sim.step( 50ms, { { endpoint, cmd } } );
+        CHECK( sim.reach_feedback( endpoint ).status == cue::empty );
+        CHECK( who.recoil == 0 );
+        CHECK( progress() );
+    }
+    SECTION( "a wall blocks the attack from the character" ) {
+        here.ter_set( site + point::north, ter_id( "t_wall" ) );
+        here.build_map_cache( 0, true );
+        sim.step( 50ms, { { endpoint, cmd } } );
+        CHECK( sim.reach_feedback( endpoint ).status == cue::blocked );
+        CHECK( who.recoil == 0 );
+    }
+    if( role ) {
+        sim.detach_guest( remote );
+    }
+}
+
+TEST_CASE( "3d_attack_contacts_belong_only_to_the_attacker", "[fp3d_hit_marker][mp_combat]" )
+{
+    using namespace realtime;
+    const int role = GENERATE( 0, 1, 2 );
+    CAPTURE( role );
+    clear_map();
+    clear_avatar();
+    set_time_to_day();
+    auto &here = get_map();
+    auto &host = get_avatar();
+    const tripoint_bub_ms site( 65, 65, 0 );
+    avatar guest;
+    guest.set_body();
+    guest.normalize();
+    guest.setID( character_id( 81331 ) );
+    host.setpos( here, role == 2 ? site + point::south : site );
+    guest.setpos( here, role == 2 ? site : site + point::south );
+    avatar &actor = role == 2 ? guest : host;
+    auto &target = spawn_test_monster( "mon_zombie", site + point::east );
+    native_player_simulation sim( *g, here, host, get_creature_tracker(), get_weather(),
+                                  get_timed_events(), get_scent(), player_id{ 1 }, 30 );
+    if( role ) {
+        REQUIRE( sim.attach_guest( player_id{ 2 }, guest, 0 ) );
+    }
+    restore_on_out_of_scope restore_flash( fp3d_hit_marker::pending );
+    fp3d_hit_marker::pending = false;
+    dealt_projectile_attack shot{};
+    shot.proj.speed = 100;
+    shot.proj.impact = damage_instance( damage_type_id( "pure" ), 8 );
+    target.deal_projectile_attack( &here, &actor, shot, 1.2, false );
+    record_attack_contact( &actor, actor );
+    record_attack_contact( &target, actor );
+    CHECK_FALSE( fp3d_hit_marker::pending );
+    CHECK_FALSE( guest_hit_pending( guest ) );
+
+    SECTION( "confirmed shot" ) {
+        target.deal_projectile_attack( &here, &actor, shot, .55, false );
+        REQUIRE( shot.last_hit_critter == &target );
+    }
+    SECTION( "connected melee hit fully absorbed" ) {
+        dealt_damage_instance dealt;
+        target.deal_melee_hit( &actor, 5, false, damage_instance(), dealt, weakpoint_attack() );
+        CHECK( dealt.total_damage() == 0 );
+    }
+    SECTION( "projectile contact with no HP loss" ) {
+        shot.proj.impact = damage_instance( damage_type_id( "bash" ), 0 );
+        target.deal_projectile_attack( &here, &actor, shot, .55, false );
+        REQUIRE( shot.last_hit_critter == &target );
+    }
+    SECTION( "direct damage from other attacks" ) {
+        target.apply_damage( &actor, bodypart_id( "torso" ), 2 );
+    }
+    CHECK( fp3d_hit_marker::pending == ( role != 2 ) );
+    CHECK( guest_hit_pending( guest ) == ( role == 2 ) );
+    if( role ) {
+        consume_guest_hit( guest );
+        CHECK_FALSE( guest_hit_pending( guest ) );
+        record_attack_contact( &guest, target );
+        REQUIRE( guest_hit_pending( guest ) );
+        sim.detach_guest( player_id{ 2 } );
+        CHECK_FALSE( guest_hit_pending( guest ) );
+    }
+}
+
+TEST_CASE( "guest_hit_confirmation_is_consumed_once_per_reliable_sequence",
+           "[fp3d_hit_marker][mp_combat]" )
+{
+    fp3d_multiplayer::peer_view view;
+    restore_on_out_of_scope restore_flash( fp3d_hit_marker::pending );
+    fp3d_hit_marker::pending = false;
+    const auto packet = []( int tick, int seq ) {
+        return std::string( R"({"tick":)" ) + std::to_string( tick ) +
+               R"(,"hit_seq":)" + std::to_string( seq ) +
+               R"(,"version":49,"players":[{"id":3,"x":1.25,"y":-0.5,"z":0,"name":"QA","left":false,"layers":["player_male"]}]})";
+    };
+    REQUIRE( view.apply_poses( packet( 42, 1 ) ) );
+    CHECK( fp3d_hit_marker::pending );
+    fp3d_hit_marker::pending = false;
+    REQUIRE( view.apply_poses( packet( 42, 1 ) ) );
+    REQUIRE( view.apply_poses( packet( 43, 0 ) ) );
+    CHECK_FALSE( view.apply_poses( packet( 41, 2 ) ) );
+    CHECK_FALSE( fp3d_hit_marker::pending );
+    REQUIRE( view.apply_poses( packet( 44, 2 ) ) );
+    CHECK( fp3d_hit_marker::pending );
+}
+
+TEST_CASE( "guest_receives_reach_hud_and_clears_it_on_weapon_change", "[realtime_melee_reach]" )
+{
+    fp3d_multiplayer::peer_view view;
+    const auto poses = R"({"tick":42,"version":49,"players":[{"id":3,"x":1.25,"y":-0.5,"z":0,"name":"QA","left":false,"layers":["player_male"]}]})";
+    REQUIRE( view.apply_poses( std::string( R"({"aim_range":3,"reach_weapon":"pike","reach_cue":2,"reach_strike":25,)" ) +
+                               ( poses + 1 ) ) );
+    CHECK( view.reach_weapon == "pike" );
+    CHECK( view.reach.status == modern_reach::cue::ready );
+    CHECK( view.reach.strike == 25 );
+    CHECK_FALSE( view.apply_poses( std::string( R"({"reach_cue":99,)" ) + ( poses + 1 ) ) );
+    CHECK( view.reach_weapon == "pike" );
+    REQUIRE( view.apply_poses( poses ) );
+    CHECK( view.reach_weapon.empty() );
+    CHECK( view.reach.status == modern_reach::cue::off );
 }
 
 TEST_CASE( "remote_primary_input_uses_native_melee_with_an_independent_deadline",

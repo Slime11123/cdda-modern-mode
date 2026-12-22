@@ -12,7 +12,7 @@ namespace fp3d_hud_layout
 {
 enum class panel {
     minimap, health, effects, compass, time, mission, status, log, hotbar, held,
-    target, activity, vehicle, chat, latency, interaction, count
+    target, activity, vehicle, chat, latency, interaction, attack_mode, player_marker, count
 };
 inline constexpr int panel_count = static_cast<int>( panel::count );
 
@@ -23,7 +23,12 @@ struct rect {
 struct anchor {
     float x, y;
 };
+inline bool movable( panel id )
+{
+    return id != panel::player_marker;
+}
 struct layout {
+    bool show_player_markers = true;
     std::array<std::optional<anchor>, panel_count> positions{};
     std::array<int, panel_count> sizes{};
     int scale( panel id ) const;

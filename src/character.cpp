@@ -35,6 +35,7 @@ bool menu_demo_spectator_visibility();
 #include "addiction.h"
 #include "anatomy.h"
 #include "avatar.h"
+#include "fp3d_curtain_sight.h"
 #include "avatar_action.h"
 #include "bionics.h"
 #include "cached_options.h"
@@ -11847,7 +11848,7 @@ npc_attitude Character::get_attitude() const
 
 bool realtime::sees_tile( const Character &viewer, const map &area, const tripoint_bub_ms &tile )
 {
-    const auto from = viewer.pos_bub( area );
+    const auto from = area.get_bub( fp3d_curtain::eye( viewer, viewer.pos_abs() ) );
     if( tile.z() != from.z() || !area.inbounds( tile ) || !area.inbounds( from ) ) {
         return false;
     }

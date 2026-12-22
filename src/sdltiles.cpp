@@ -975,8 +975,14 @@ static void refresh_display_impl( [[maybe_unused]] bool realtime_frame )
     fp3d_compositor::draw_context_highlights();
     const auto marker_now = SDL_GetTicks();
     const bool overhead_pointer = fp3d_compositor::overhead() || fp3d_compositor::modern_2d_world();
+    if( !fp3d_compositor::view_3d() ) {
+        fp3d_hit_marker::begin_frame( false, marker_now );
+    } else if( fp3d_compositor::overhead() && !fp3d_compositor::peer_world() &&
+               fp3d_compositor::world_pointer_input() ) {
+        fp3d_hit_marker::begin_frame( true, marker_now );
+    }
     if( ( realtime_pointer_reticle || ( overhead_pointer && fp3d_hit_marker::opacity( marker_now ) > 0.f ) ) &&
-        fp3d_compositor::world_pointer_input() &&
+        !fp3d_compositor::peer_world() && fp3d_compositor::world_pointer_input() &&
         ( !fp3d_compositor::view_3d() || fp3d_compositor::overhead() ) ) {
         const auto bounds = fp3d_compositor::viewport_pixels();
         const SDL_Rect clip{ bounds[0], bounds[1], bounds[2], bounds[3] };
@@ -988,7 +994,9 @@ static void refresh_display_impl( [[maybe_unused]] bool realtime_frame )
         SDL_RenderCoordinatesFromWindow( renderer.get(), x, y, &x, &y );
         if( x >= view.x && y >= view.y && x < view.x + view.w && y < view.y + view.h ) {
             SDL_SetRenderClipRect( renderer.get(), &clip );
-            if( realtime_pointer_reticle ) {
+            const bool replace_pointer = fp3d_compositor::overhead() &&
+                                         fp3d_hit_marker::opacity( marker_now ) > 0.f;
+            if( realtime_pointer_reticle && !replace_pointer ) {
                 fp3d_aim_reticle::draw( renderer.get(), view, realtime_pointer_reticle, SDL_FPoint{ x, y } );
             }
             if( fp3d_realtime_range::radius > 0 && font ) {
@@ -1882,30 +1890,48 @@ static void draw_realtime_panel_warnings()
     }
 }
 
+template<typename BeginMarker, typename EndMarker>
 static void draw_team_markers( const SDL_Rect &clip, int bottom,
                                const std::set<std::uint64_t> &visible, const SDL_Rect &latency,
-                               const SDL_Rect &chat_box )
+                               const SDL_Rect &chat_box, int percent, const fp3d_hud_layout::preview *preview,
+                               BeginMarker begin_marker, EndMarker end_marker )
 {
     using namespace fp3d_multiplayer;
     const int h = font->height;
     const int pad = std::max( 3, h / 5 );
-    const int height = 4 * h + 4 * pad;
+    const auto scaled = [percent]( int size ) {
+        return std::max( 1, ( size * percent + 50 ) / 100 );
+    };
+    const int source_height = 4 * h + 4 * pad;
+    const int height = scaled( source_height );
     if( clip.w < 8 * font->width || bottom - clip.y < height + 2 * pad ) {
         return;
     }
-    const bool three_d = fp3d_compositor::view_3d();
+    const bool three_d = !preview && fp3d_compositor::view_3d();
     const float angle = three_d ? fp3d_compositor::movement_heading() : 0.f;
     const int cx = clip.x + clip.w / 2;
     const int cy = clip.y + clip.h / 2;
     // Use final scaled panel bounds, including the activity and vehicle rows.
     // Marker placement must not add mouse hitboxes over the game world.
     std::vector<SDL_Rect> placed{ latency, chat_box };
-    for( const auto &panel : fp3d_hud_hitboxes ) {
-        if( !panel.command ) {
-            placed.push_back( panel.bounds );
+    if( preview ) {
+        for( const auto &widget : preview->widgets ) {
+            const auto &r = widget.bounds;
+            placed.push_back( { r.x, r.y, r.w, r.h } );
+        }
+    } else {
+        for( const auto &panel : fp3d_hud_hitboxes ) {
+            if( !panel.command ) {
+                placed.push_back( panel.bounds );
+            }
         }
     }
-    for( const auto &row : chat::players() ) {
+    std::vector<chat::player_row> sample;
+    if( preview ) {
+        sample.push_back( { fp3d_ui::text( "Player", "玩家" ), false, false, chat::presence::online,
+                            0, 0xbaf456, 1, 30.f, -10.f } );
+    }
+    for( const auto &row : preview ? sample : chat::players() ) {
         if( !row.trackable() || ( three_d ? fp3d_compositor::player_on_screen( row.entity ) :
                                   visible.count( row.entity ) != 0 ) ) {
             continue;
@@ -1914,7 +1940,11 @@ static void draw_team_markers( const SDL_Rect &clip, int bottom,
         if( !dir[0] && !dir[1] ) {
             continue;
         }
-        const int cols = std::min( 16, ( clip.w - 4 * pad ) / font->width );
+        const int cols = std::min( 16, ( ( clip.w - 2 * pad ) * 100 / std::max( 100, percent )
+                                        - 2 * pad ) / font->width );
+        if( cols < 4 ) {
+            continue;
+        }
         const auto name = utf8_truncate( row.name, cols );
         const auto distance = std::hypot( row.east, row.south );
         auto range = string_format( fp3d_ui::text( "%.1f tiles", "%.1f 格" ), distance );
@@ -1922,7 +1952,8 @@ static void draw_team_markers( const SDL_Rect &clip, int bottom,
             range += std::string( row.floors > 0 ? " ↑" : " ↓" ) + std::to_string( std::abs( row.floors ) );
         }
         range = utf8_truncate( range, cols );
-        const int width = 2 * pad + std::max( 4, std::max( utf8_width( name ), utf8_width( range ) ) ) * font->width;
+        const int source_width = 2 * pad + std::max( 4, std::max( utf8_width( name ), utf8_width( range ) ) ) * font->width;
+        const int width = scaled( source_width );
         const int left = clip.x + pad, right = clip.x + clip.w - pad - width;
         const int top = clip.y + pad, low = bottom - pad - height;
         if( left > right || top > low ) {
@@ -1976,7 +2007,11 @@ static void draw_team_markers( const SDL_Rect &clip, int bottom,
             }
         }
         placed.push_back( box );
-
+        const SDL_Rect destination = box;
+        if( percent != 100 ) {
+            box = { clip.x, clip.y, source_width, source_height };
+        }
+        begin_marker( box, destination );
         SDL_SetRenderDrawColor( renderer.get(), 8, 12, 16, 155 );
         RenderFillRectPixels( renderer.get(), &box );
         const int x = box.x + box.w / 2;
@@ -1985,7 +2020,7 @@ static void draw_team_markers( const SDL_Rect &clip, int bottom,
                          point( x - utf8_width( text ) * font->width / 2, y ), 15 );
         };
         line( name, box.y + pad );
-        line( range, box.y + height - h - pad );
+        line( range, box.y + source_height - h - pad );
         const int radius = std::max( 3, h * 2 / 5 );
         const int center = box.y + pad * 2 + h + h / 2;
         SDL_SetRenderDrawColor( renderer.get(), row.color >> 16, ( row.color >> 8 ) & 255, row.color & 255, 255 );
@@ -2006,6 +2041,7 @@ static void draw_team_markers( const SDL_Rect &clip, int bottom,
         stroke( -1.f, 0.f );
         stroke( 0.f, 0.66f );
         stroke( 0.f, -0.66f );
+        end_marker();
     }
 }
 
@@ -2035,7 +2071,7 @@ static void draw_fp3d_hud( const fp3d_multiplayer::peer_view *peer,
             Uint8 red, green, blue, alpha;
             SDL_GetRenderDrawColor( renderer.get(), &red, &green, &blue, &alpha );
             SDL_SetRenderDrawBlendMode( renderer.get(), SDL_BLENDMODE_BLEND );
-            weapon_wheel.draw( view, { view.x, view.y + view.h, view.w, 0 },
+            weapon_wheel.draw( view, {},
                                held ? held->typeId().str() : "",
                                weapon_mode::selected( get_avatar() ), nullptr, realtime );
             SDL_SetRenderDrawColor( renderer.get(), red, green, blue, alpha );
@@ -2141,13 +2177,32 @@ static void draw_fp3d_hud( const fp3d_multiplayer::peer_view *peer,
     };
     if( peer ) {
         const auto now = std::chrono::steady_clock::now();
-        if( peer->aim_anchor && peer->steadiness ) {
-            const SDL_FRect frame{ 0, 0, static_cast<float>( area[2] ), static_cast<float>( area[3] ) };
-            fp3d_aim_reticle::draw( renderer.get(), frame, peer->steadiness,
+        // Peer scenes skip the local hand/reticle pass. Use the same HUD
+        // surface and aim anchor as the guest's reticle, even after release.
+        const SDL_FRect frame{ 0, 0, static_cast<float>( area[2] ), static_cast<float>( area[3] ) };
+        const auto marker_now = SDL_GetTicks();
+        const bool live_3d = !preview && fp3d_compositor::peer_world() && !peer->death_tick;
+        if( live_3d ) {
+            fp3d_hit_marker::begin_frame( true, marker_now );
+        }
+        if( live_3d && fp3d_hit_marker::opacity( marker_now ) > 0.f ) {
+            float x = frame.w * .5f;
+            float y = frame.h * .5f;
+            if( fp3d_compositor::overhead() ) {
+                if( peer->aim_anchor ) {
+                    x = peer->aim_anchor->first;
+                    y = peer->aim_anchor->second;
+                } else {
+                    SDL_GetMouseState( &x, &y );
+                    SDL_RenderCoordinatesFromWindow( renderer.get(), x, y, &x, &y );
+                }
+            }
+            fp3d_hit_marker::draw( renderer.get(), frame, x, y, marker_now );
+        } else if( peer->aim_anchor && ( peer->steadiness || modern_reach::active() ) ) {
+            fp3d_aim_reticle::draw( renderer.get(), frame, modern_reach::active() ? 1.f : peer->steadiness,
                                     SDL_FPoint{ peer->aim_anchor->first, peer->aim_anchor->second } );
         }
         if( peer->attack_anchor && peer->attack_progress ) {
-            const SDL_FRect frame{ 0, 0, static_cast<float>( area[2] ), static_cast<float>( area[3] ) };
             fp3d_attack_bar::draw( renderer.get(), frame, peer->attack_anchor->first,
                                    peer->attack_anchor->second, peer->attack_scale, peer->attack_progress );
         }
@@ -2269,6 +2324,10 @@ static void draw_fp3d_hud( const fp3d_multiplayer::peer_view *peer,
             }
         }
         SDL_SetRenderClipRect( renderer.get(), was_clipped ? &previous_clip : nullptr );
+        // Match the classic local lower-left fallback, avoiding the text sidebar.
+        const int map_x = box.x == area[0] ? box.x + box.w : area[0];
+        const SDL_Rect map_view{ map_x, area[1], area[2] - box.w, area[3] };
+        weapon_wheel.draw( map_view, {}, hud.held_item_icon.id, hud.weapon_mode, peer, realtime );
         SDL_SetRenderDrawColor( renderer.get(), r, green, b, a );
         SDL_SetRenderDrawBlendMode( renderer.get(), blend );
         return;
@@ -2556,13 +2615,13 @@ static void draw_fp3d_hud( const fp3d_multiplayer::peer_view *peer,
             auto icon = effect_icons.find( effect.tile_id );
             if( icon == effect_icons.end() ) {
                 icon = effect_icons.emplace( effect.tile_id,
-                                            fp3d_materials::tileset_icon( effect.tile_id ) ).first;
+                                            fp3d_materials::hud_effect_icon( effect.tile_id ) ).first;
             }
             if( !icon->second && !preview && effect.tile_id != "overlay_effect_stunned" &&
                 effect.tile_id != "overlay_effect_downed" && effect.tile_id != "overlay_effect_disarmed" ) {
                 continue;
             }
-            const int size = std::min( 22, effect_row_height - 2 );
+            const int size = std::min( font->height, std::max( 0, mini - 2 * pad ) );
             const SDL_Rect dest{ map_box.x + pad, effect_y, size, size };
             if( icon->second ) {
                 RenderTexturePixels( renderer.get(), icon->second.get(), nullptr, &dest );
@@ -2700,6 +2759,7 @@ static void draw_fp3d_hud( const fp3d_multiplayer::peer_view *peer,
         end_panel();
     }
     SDL_Rect weapon_anchor = hotbar_dest;
+    SDL_Rect held_rect{};
     if( visible_panel( "FP3D_HUD_HOTBAR_VISIBLE" ) ) {
         // Index -1 is display-only and independently placed from the shortcut row.
         const int held_width = hotbar_dest.w * slot_size / hotbar_total_width;
@@ -2729,7 +2789,9 @@ static void draw_fp3d_hud( const fp3d_multiplayer::peer_view *peer,
                                        hotbar_dest.w - row_offset, hotbar_dest.h } );
             }
             const bool held = i == -1;
-            if( !held ) {
+            if( held && split ) {
+                held_rect = panel_destination;
+            } else if( !held ) {
                 weapon_anchor = panel_destination;
             }
             SDL_Rect slot{ hotbar_x + ( held ? 0 : slot_size + held_gap + i * ( slot_size + slot_gap ) ),
@@ -2812,7 +2874,7 @@ static void draw_fp3d_hud( const fp3d_multiplayer::peer_view *peer,
         for( const auto &entry : hud.status_entries ) {
             label_columns = std::max( label_columns, utf8_width( entry.label ) );
         }
-        const int bar_x = label_x + ( label_columns + 1 ) * font->width;
+        const int bar_x = label_x + std::max( font->height, label_columns * font->width ) + font->width;
         const int right = status_box.x + status_box.w - pad;
         const int bar_h = std::max( 2, font->height / 3 );
         const int available = std::max( 0, right - bar_x );
@@ -3244,14 +3306,44 @@ static void draw_fp3d_hud( const fp3d_multiplayer::peer_view *peer,
         }
         end_panel();
     }
-    if( !preview && ( peer || !fp3d_multiplayer::peer_view::presented ) &&
+    if( ( peer || !fp3d_multiplayer::peer_view::presented ) &&
         visible_panel( "FP3D_HUD_HOTBAR_VISIBLE" ) ) {
-        weapon_wheel.draw( clip, weapon_anchor, hud.held_item_icon.id, hud.weapon_mode,
-                           peer, realtime );
+        if( weapon_mode::held_borders_hotbar( held_rect, weapon_anchor,
+                std::max( held_gap, hotbar_dest.w * held_gap / hotbar_total_width ) + 2 ) ) {
+            weapon_anchor.w += weapon_anchor.x - held_rect.x;
+            weapon_anchor.x = held_rect.x;
+        }
+        // Never replace the live wheel's choices or press state with preview data.
+        weapon_wheel_state sample_wheel;
+        auto &wheel = preview ? sample_wheel : weapon_wheel;
+        wheel.draw( clip, weapon_anchor, hud.held_item_icon.id, hud.weapon_mode,
+                    peer, realtime, preview != nullptr, positions.custom( panel::attack_mode ),
+        [&]( const SDL_Rect &badge ) {
+            SDL_Rect dest = component_rect( panel::attack_mode, badge );
+            if( !positions.custom( panel::attack_mode ) ) {
+                const int gap = 6;
+                const int left = weapon_anchor.x - gap - dest.w;
+                if( left >= clip.x + gap ) {
+                    dest.x = left;
+                    dest.y = std::clamp( weapon_anchor.y + ( weapon_anchor.h - dest.h ) / 2,
+                                         clip.y, clip.y + clip.h - dest.h );
+                } else {
+                    dest.x = std::clamp( weapon_anchor.x, clip.x, clip.x + clip.w - dest.w );
+                    const int above = weapon_anchor.y - gap - dest.h;
+                    dest.y = above >= clip.y ? above :
+                             std::min( weapon_anchor.y + weapon_anchor.h + gap, clip.y + clip.h - dest.h );
+                }
+            }
+            begin_panel( panel::attack_mode, badge, dest, false, false );
+        }, end_panel );
     }
-    if( !preview && fp3d_multiplayer::chat::active() ) {
+    // Keep a sample available in the editor even when gameplay markers are hidden.
+    if( preview || ( positions.show_player_markers && fp3d_multiplayer::chat::active() ) ) {
         draw_team_markers( clip, std::min( status_dest.y, log_dest.y ), visible_players,
-                           latency_bounds, chat_bounds );
+                           latency_bounds, chat_bounds, positions.scale( panel::player_marker ), preview,
+        [&]( const SDL_Rect &source, const SDL_Rect &destination ) {
+            begin_panel( panel::player_marker, source, destination, false, false );
+        }, end_panel );
     }
     SDL_SetRenderClipRect( renderer.get(), was_clipped ? &previous_clip : nullptr );
     SDL_SetRenderDrawColor( renderer.get(), r, green, b, a );
@@ -3281,6 +3373,10 @@ fp3d_hud_layout::preview fp3d_hud_layout::render_preview( const layout &draft )
         auto &hud = peer.hud;
         const auto text = fp3d_ui::text;
         peer.ping = 35;
+        peer.weapon_choices = {
+            { "", text( "Normal", "普攻" ), "", false },
+            { "SWEEP", text( "Sweep", "横扫攻击" ), "", false }
+        };
         peer.inspection.emplace();
         peer.inspection->icon = "t_floor";
         peer.inspection->prompt = text( "E: Interact", "E：交互" );
@@ -5540,7 +5636,7 @@ static void CheckMessages( bool defer_panel_present = false
             const point size( TERRAIN_WINDOW_TERM_WIDTH * fontwidth,
                               TERRAIN_WINDOW_TERM_HEIGHT * fontheight );
             const bool map_input = realtime ? realtime_map_input() : fp3d_compositor::modern_2d_input();
-            const bool dragging = realtime ? realtime_map_drag.dragging( SDL_GetTicks() ) :
+            const bool dragging = realtime ? !modern_reach::active() && realtime_map_drag.dragging( SDL_GetTicks() ) :
                                   fp3d_compositor::right_camera_dragging();
             changed = edge_camera.update( map_input && SDL_GetMouseFocus() == window.get() && g->get_zoom() > 4,
                                           dragging ? mouse : size / 2, size,
@@ -6069,6 +6165,7 @@ static void CheckMessages( bool defer_panel_present = false
                     if( ev.button.button == SDL_BUTTON_LEFT ) {
                         realtime->primary_held = down && !on_hud;
                         realtime->primary_pressed |= realtime->primary_held;
+                        realtime->primary_with_aim |= realtime->primary_held && realtime->aim_held;
                         if( realtime->primary_held ) {
                             realtime->aim_pressed_at.reset();
                         }
@@ -7010,6 +7107,7 @@ static void CheckMessages( bool defer_panel_present = false
 void poll_realtime_frame_input( realtime_frame_input &input, bool panel_open, bool right_button_aims )
 {
     input.primary_pressed = false;
+    input.primary_with_aim = false;
     input.reload_pressed = false;
     input.reload_long = false;
     if( panel_open || fp3d_compositor::controls() == fp3d_input::mode::original_2d ) {

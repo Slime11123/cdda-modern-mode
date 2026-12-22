@@ -393,6 +393,22 @@ inline const char *default_window_surround( const fp3d_snapshot::cell &tile )
 {
     return tile.terrain.compare( 0, 12, "t_vitrified_" ) == 0 ? "t_vitrified_wall" : "t_wall";
 }
+inline bool wooden_wall( const fp3d_snapshot::cell &tile )
+{
+    return tile.kind == fp3d_snapshot::terrain_kind::wall &&
+        ( tile.terrain == "t_wall_wood" || tile.terrain.compare( 0, 12, "t_wall_wood_" ) == 0 ||
+          tile.terrain == "t_wall_log" || tile.terrain.compare( 0, 11, "t_wall_log_" ) == 0 ||
+          tile.terrain.compare( 0, 12, "t_wood_wall_" ) == 0 );
+}
+
+// An up-only landing has a solid floor. Leave actual shafts open.
+inline bool has_landing_floor( const fp3d_snapshot::cell &tile )
+{
+    return tile.floor_present && !tile.open_air && !tile.goes_down &&
+           ( !tile.goes_up || tile.kind == fp3d_snapshot::terrain_kind::ladder ||
+             tile.terrain.find( "stairs" ) != std::string::npos );
+}
+
 inline bool stair_flight_visible( const fp3d_snapshot::cell &tile, const fp3d_snapshot::cell *above )
 {
     return tile.kind != fp3d_snapshot::terrain_kind::ladder && tile.goes_up &&

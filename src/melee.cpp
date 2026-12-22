@@ -298,11 +298,27 @@ static void append_options( std::vector<option> &result, const std::set<matec_id
 {
     using fp3d_ui::text;
     for( const matec_id &id : ids ) {
-        if( !id.is_valid() || ( owner && !defensive( id.str() ) && !id->is_valid_character( *owner ) ) ||
+        if( !id.is_valid() ||
             std::any_of( result.begin(), result.end(), [&]( const option &o ) {
                 return o.id == id.str();
             } ) ) {
             continue;
+        }
+        bool locked = false;
+        if( owner && !defensive( id.str() ) && !id->is_valid_character( *owner ) ) {
+            if( !style || !attack( id ) || id->reqs.buff_requirements_satisfied( *owner ) ) {
+                continue;
+            }
+            // Preview conditional moves without relaxing skill, weapon or combat checks.
+            auto base = id->reqs;
+            base.req_buffs_all.clear();
+            base.req_buffs_any.clear();
+            base.forbid_buffs_all.clear();
+            base.forbid_buffs_any.clear();
+            if( !base.is_valid_character( *owner ) ) {
+                continue;
+            }
+            locked = true;
         }
         if( result.empty() ) {
             result.push_back( { "", text( "Normal", "普攻" ), text( "Standard attack", "普通攻击" ), false } );
@@ -318,6 +334,21 @@ static void append_options( std::vector<option> &result, const std::set<matec_id
             return realtime ? std::to_string( turns * 2 ) + text( " s", " 秒" ) :
                    ( turns > 1 ? "1–" : "" ) + std::to_string( turns ) + text( " turn(s)", " 回合" );
         };
+        if( locked ) {
+            const auto &req = id->reqs;
+            for( const auto &buff : req.req_buffs_all ) {
+                if( !owner->has_mabuff( buff ) ) {
+                    if( buff.str() == "buff_boxing_ondodge" ) {
+                        add( text( "Requires a successful dodge", "需先成功闪避" ) );
+                    } else {
+                        add( text( "Requires ", "需要状态·" ) + buff->name.translated() );
+                    }
+                }
+            }
+            if( detail.empty() ) {
+                add( text( "Style condition unmet", "武术状态未满足" ) );
+            }
+        }
         if( style ) {
             add( owner->martial_arts_data->selected_style()->name.translated() );
         }
@@ -383,7 +414,7 @@ static void append_options( std::vector<option> &result, const std::set<matec_id
         } else if( style && attack( id ) ) {
             label = text( "MA ", "武·" ) + label;
         }
-        result.push_back( { id.str(), label, detail, !attack( id ) && !defensive( id.str() ) } );
+        result.push_back( { id.str(), label, detail, !attack( id ) && !defensive( id.str() ), locked } );
     }
 }
 
@@ -404,7 +435,16 @@ std::vector<option> options( const Character &who, bool realtime )
     if( held ) {
         append_options( result, held->type->techniques, realtime, &who );
     }
+    const size_t first_style = std::max<size_t>( 1, result.size() );
     append_options( result, who.martial_arts_data->selected_style()->techniques, realtime, &who, true );
+    if( result.size() > first_style ) {
+        // Keep the same slots as short-lived counter opportunities come and go.
+        std::stable_partition( result.begin() + first_style, result.end(), []( const option &o ) {
+            const auto &req = matec_id( o.id )->reqs;
+            return req.req_buffs_all.empty() && req.req_buffs_any.empty() &&
+                   req.forbid_buffs_all.empty() && req.forbid_buffs_any.empty();
+        } );
+    }
     return result;
 }
 

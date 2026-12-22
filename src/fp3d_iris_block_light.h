@@ -85,6 +85,12 @@ struct sky_sampling_stats {
     std::size_t rebuilt_air_samples = 0;
 };
 
+struct scene_sky_inputs {
+    block_light_topology receiver_air;
+    std::vector<block_light_source> exposed;
+    bool reused = false;
+};
+
 class sky_sampling_cache
 {
     public:
@@ -92,6 +98,8 @@ class sky_sampling_cache
         ~sky_sampling_cache();
         void reset();
         void begin_frame( const map &here );
+        // Starts a new sampling frame and validates native inputs before reuse.
+        const scene_sky_inputs &sample_scene( const fp3d_snapshot::scene_snapshot &scene, const map &here );
         bool active_for( const map &here ) const;
         const sky_sampling_stats &stats() const;
         int sky_at( const tripoint_bub_ms &p );
@@ -159,7 +167,7 @@ class scene_light_cache
         // Inputs and retained outputs are in world coordinates, never camera-relative.
         const scene_light_levels &update( const fp3d_snapshot::scene_snapshot &scene,
                                          float full_level_emission,
-                                         block_light_topology receiver_air,
+                                         const block_light_topology &receiver_air,
                                          std::vector<block_light_source> exposed );
         const scene_light_levels &lights() const {
             return lights_;

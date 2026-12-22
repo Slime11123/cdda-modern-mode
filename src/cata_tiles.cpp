@@ -2730,7 +2730,7 @@ void cata_tiles::draw_monster_health_bars()
     const int height = std::clamp( tile_height / 8, 3, 12 );
     for( const monster_sprite_hit &hit : monster_sprites ) {
         if( live && hit.entity_id && bars.insert( hit.entity_id ).second ) {
-            fp3d_attack_bar::draw( renderer.get(), view, hit.rect.x + hit.rect.w * .5f,
+            fp3d_attack_bar::draw_creature( renderer.get(), view, hit.rect.x + hit.rect.w * .5f,
                                    hit.rect.y + hit.rect.h, tile_width,
                                    realtime::creature_progress::get( hit.entity_id ),
                                    realtime::creature_progress::winding_up( hit.entity_id ) );
@@ -5636,7 +5636,8 @@ SDL_Texture_Ptr fp3d_multiplayer::inventory_snapshot::portrait_texture( const av
 
 bool cata_tiles::draw_peer_tile( ImDrawList &list, const std::string &id, float x, float y,
                                  float size, bool left, lit_level light, bool night_vision,
-                                 const ImVec2 *cursor, TILE_CATEGORY category, uint64_t entity_id ) const
+                                 const ImVec2 *cursor, TILE_CATEGORY category, uint64_t entity_id,
+                                 int connections, int rotation_override ) const
 {
     if( !tileset_ptr ) {
         return false;
@@ -5671,8 +5672,11 @@ bool cata_tiles::draw_peer_tile( ImDrawList &list, const std::string &id, float 
             return find_tile_looks_like( id.substr( 0, split ), TILE_CATEGORY::VEHICLE_PART,
                                          split == std::string::npos ? "" : id.substr( split + 1 ) );
         }
-        if( string_starts_with( id, "t_" ) ) {
+        if( category == TILE_CATEGORY::TERRAIN || string_starts_with( id, "t_" ) ) {
             return find_tile_looks_like( id, TILE_CATEGORY::TERRAIN, "" );
+        }
+        if( category == TILE_CATEGORY::FIELD || category == TILE_CATEGORY::FURNITURE ) {
+            return find_tile_looks_like( id, category, "" );
         }
         if( string_starts_with( id, "f_" ) ) {
             return find_tile_looks_like( id, TILE_CATEGORY::FURNITURE, "" );
@@ -5685,15 +5689,41 @@ bool cata_tiles::draw_peer_tile( ImDrawList &list, const std::string &id, float 
     if( !found ) {
         return false;
     }
+    int rotation = 0;
+    if( connections >= 0 ) {
+        int subtile = 0;
+        int turns = 0;
+        const bool overlay = category == TILE_CATEGORY::FIELD || category == TILE_CATEGORY::TRAP;
+        get_rotation_and_subtile( connections & 15, overlay ? 0 : CHAR_MAX, turns, subtile );
+        rotation = rotation_override >= 0 ? rotation_override : turns;
+        const auto &key = multitile_keys[subtile];
+        const auto &available = found->tile().available_subtiles;
+        if( found->tile().multitile &&
+            std::find( available.begin(), available.end(), key ) != available.end() ) {
+            if( auto connected = find_tile_with_season( found->id() + "_" + key ) ) {
+                found = connected;
+            }
+        }
+    }
     const auto &tile = found->tile();
+    if( !tile.rotates ) {
+        rotation = 0;
+    }
     const float scale = size / std::max( 1, tileset_ptr->get_tile_width() );
     bool hit = false;
     const unsigned roll = category == TILE_CATEGORY::MONSTER && entity_id && !tile.animated ?
                           tile_variation::mix_seed( tile_variation::entity_seed( entity_id ) ) : 0;
-    const auto layer = [&]( const weighted_int_list<std::vector<int>> &images ) {
+    const auto layer = [&]( const weighted_int_list<std::vector<int>> &images, bool foreground ) {
         const auto *indices = images.pick( roll );
-        const auto *sprite = indices && !indices->empty() ?
-                             lit_sprite( *tileset_ptr, indices->front(), light, night_vision ) : nullptr;
+        if( !indices || indices->empty() ) {
+            return;
+        }
+        const int index = ( *indices )[rotation % indices->size()];
+        const auto *sprite = lit_sprite( *tileset_ptr, index, light, night_vision );
+        // A partially populated light atlas may have an empty slot at a valid index.
+        if( !sprite || !sprite->sdl_texture_ptr ) {
+            sprite = tileset_ptr->get_tile( index );
+        }
         if( !sprite || !sprite->sdl_texture_ptr ) {
             return;
         }
@@ -5711,15 +5741,25 @@ bool cata_tiles::draw_peer_tile( ImDrawList &list, const std::string &id, float 
             const float sx = ( cursor->x - start.x ) / ( end.x - start.x );
             const float sy = ( cursor->y - start.y ) / ( end.y - start.y );
             // Shaded/night variants share the original sprite's alpha mask.
-            const texture *art = tileset_ptr->get_tile( indices->front() );
+            const texture *art = tileset_ptr->get_tile( index );
             const float flipped = std::min( 1.f - sx, std::nextafter( 1.f, 0.f ) );
             hit = hit || ( art && art->opaque( left ? flipped : sx, sy ) );
         }
+        const int begin = list.VtxBuffer.Size;
         list.AddImage( reinterpret_cast<ImTextureID>( tex ), start, end,
                        ImVec2( left ? u2 : u, v ), ImVec2( left ? u : u2, v2 ) );
+        const int turns = rotation % 4;
+        if( foreground && turns && indices->size() == 1 && !is_isometric() ) {
+            for( int i = begin; i < list.VtxBuffer.Size; ++i ) {
+                auto &p = list.VtxBuffer[i].pos;
+                for( int n = 0; n < turns; ++n ) {
+                    p = ImVec2( x + p.y - y, y + size - ( p.x - x ) );
+                }
+            }
+        }
     };
-    layer( tile.bg );
-    layer( tile.fg );
+    layer( tile.bg, false );
+    layer( tile.fg, true );
     return hit;
 }
 #endif
@@ -6938,39 +6978,41 @@ void cata_tiles::get_tile_values_with_ter(
             }
         }
 
-        switch( val ) {
-            case 4:    // south wall
-            case 14:   // north opening T
-                rotation = 2;
-                break;
-            case 2:    // east wall
-            case 6:    // southeast corner
-            case 5:    // E/W corridor
-            case 7:    // east opening T
-                rotation = 1;
-                break;
-            case 8:    // west wall
-            case 12:   // southwest corner
-            case 13:   // west opening T
-                rotation = 3;
-                break;
-            case 0:    // no walls
-            case 1:    // north wall
-            case 3:    // northeast corner
-            case 9:    // northwest corner
-            case 10:   // N/S corridor
-            case 11:   // south opening T
-            case 15:   // surrounded
-            default:   // just in case
-                rotation = rotate_to_group.none() ? 0 : 15;
-                break;
-        }
-
-        //
-        if( use_furniture ) {
-            rotation = ( rotation + 2 ) % 4;
-        }
+        rotation = furniture_alignment( val, use_furniture, rotate_to_group.any() );
     }
+}
+
+int cata_tiles::furniture_alignment( int val, bool use_furniture, bool has_rotate_group )
+{
+    int rotation = 0;
+    switch( val ) {
+        case 4:    // south wall
+        case 14:   // north opening T
+            rotation = 2;
+            break;
+        case 2:    // east wall
+        case 6:    // southeast corner
+        case 5:    // E/W corridor
+        case 7:    // east opening T
+            rotation = 1;
+            break;
+        case 8:    // west wall
+        case 12:   // southwest corner
+        case 13:   // west opening T
+            rotation = 3;
+            break;
+        case 0:    // no walls
+        case 1:    // north wall
+        case 3:    // northeast corner
+        case 9:    // northwest corner
+        case 10:   // N/S corridor
+        case 11:   // south opening T
+        case 15:   // surrounded
+        default:   // just in case
+            rotation = has_rotate_group ? 15 : 0;
+            break;
+    }
+    return use_furniture ? ( rotation + 2 ) % 4 : rotation;
 }
 
 void cata_tiles::do_tile_loading_report()

@@ -6,7 +6,7 @@
 >
 > **非官方改编**　Slime11123 使用 OpenAI GPT 生成代码并辅助开发 Modern Mode 的新增功能，包括 3D 渲染、现代操作、实时玩法和多人联机。[改动与署名](docs/ATTRIBUTION.md)
 
-[English](README.md) · [**下载 Windows 游戏**](https://github.com/Slime11123/cdda-modern-mode/releases/tag/a0.8.6) · [提交问题反馈](https://github.com/Slime11123/cdda-modern-mode/issues) · [开发状态](docs/DEVELOPMENT_STATUS.md)
+[English](README.md) · [**下载 Windows 游戏**](https://github.com/Slime11123/cdda-modern-mode/releases/tag/a0.8.7) · [提交问题反馈](https://github.com/Slime11123/cdda-modern-mode/issues) · [开发状态](docs/DEVELOPMENT_STATUS.md)
 
 <p>
   <a href="https://github.com/Slime11123"><img src="https://avatars.githubusercontent.com/u/129589841?v=4" alt="Slime11123" width="48" height="48" align="middle"></a>
@@ -16,6 +16,14 @@
 Modern Mode 是我在业余时间做着玩的个人项目。还有很多地方做得不够好，还请大家多多包容。谢谢你愿意来玩！如果遇到了问题，或是有什么好点子，也欢迎告诉我。
 
 ---
+
+## a0.8.7 · 长柄武器、窗帘窥视与联机 NPC 对话
+
+- **长柄武器**　实时制下，单击左键近战，按住右键架起武器后点按或按住左键突刺。回合制第一、第三人称下，右键瞄准，左键突刺，再按右键或 Esc 取消瞄准。准星会提示目标过远或路径受阻，命中反馈只发给攻击者。
+
+联机 AI 对话使用房主的 API，消耗房主的额度。访客输入的对话和房主勾选的游戏信息会发给房主的服务商。房主可在 **F5 → API 设置** 关闭「多人模式下允许其他玩家附近的 NPC 进行 AI 对话」。此时访客不能使用 AI 自由对话，NPC 自主聊天仅限房主附近。原版对话仍可使用。
+
+[下载 Windows x64 玩家包（内置 Iris）](https://github.com/Slime11123/cdda-modern-mode/releases/download/a0.8.7/CDDA-Modern-Mode-a0.8.7-Windows-x64-Iris.zip) · [Changes / 更新日志](docs/RELEASE_NOTES_a0.8.7.md)
 
 ## a0.8.6 · 近战轮盘、攻击预警与背包操作
 

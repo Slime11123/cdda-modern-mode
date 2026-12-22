@@ -5,6 +5,7 @@
 #include <cmath>
 #include <vector>
 #include <unordered_map>
+#include "fp3d_cell_index.h"
 #include "fp3d_camera.h"
 #include "fp3d_model_profile.h"
 #include "fp3d_materials.h"
@@ -155,25 +156,84 @@ std::optional<target> ray( const fp3d_snapshot::scene_snapshot &scene, float yaw
     const float high_y = std::max( eye[1], far[1] ) + 1.5f;
     const float low_z = std::min( eye[2], far[2] ) - fp3d_camera::floor_height;
     const float high_z = std::max( eye[2], far[2] ) + fp3d_camera::floor_height;
-    for( const auto &tile : scene.cells ) {
-        if( ( current_storey_only && tile.position.z() != scene.origin.z() ) ||
-            fp3d_snapshot::hidden_by_cutaway( scene, tile ) ) { continue; }
-        const auto p = tile.position - scene.origin;
-        const float height = p.z() * fp3d_camera::floor_height;
-        if( p.x() >= low_x && p.x() <= high_x && p.y() >= low_y && p.y() <= high_y &&
-            height + fp3d_camera::floor_height >= low_z && height <= high_z ) {
-            local.push_back( &tile );
+    // Published geometry outlives many camera poses. Store only ordinals so
+    // each ray still uses the current cutaway, contents and entity positions.
+    // Unpublished snapshots have no identity guarantee and rebuild each time.
+    struct pick_grid {
+        struct row {
+            size_t begin;
+            size_t end;
+            int y;
+            int z;
+        };
+        unsigned geometry = 0;
+        size_t count = 0;
+        const fp3d_snapshot::cell *allocation = nullptr;
+        fp3d_cell_index cells;
+        std::unordered_map<size_t, std::vector<size_t>> duplicates;
+        std::vector<row> rows;
+    };
+    static thread_local pick_grid grid;
+    if( !scene.render_generation || !scene.geometry_generation ||
+        grid.geometry != scene.geometry_generation || grid.count != scene.cells.size() ||
+        grid.allocation != scene.cells.data() ) {
+        grid.allocation = scene.cells.data();
+        grid.geometry = scene.render_generation ? scene.geometry_generation : 0;
+        grid.count = scene.cells.size();
+        grid.rows.clear();
+        grid.cells.rebuild( scene.cells );
+        grid.duplicates.clear();
+        for( size_t i = 0; i < grid.count; ++i ) {
+            const auto &p = scene.cells[i].position;
+            if( grid.rows.empty() || grid.rows.back().y != p.y() || grid.rows.back().z != p.z() ) {
+                grid.rows.push_back( { i, i, p.y(), p.z() } );
+            }
+            ++grid.rows.back().end;
+            const auto first = grid.cells.ordinal( p );
+            if( first && *first != i ) {
+                grid.duplicates[*first].push_back( i );
+            }
         }
     }
-    std::unordered_map<tripoint_abs_ms, const fp3d_snapshot::cell *> indexed;
-    indexed.reserve( scene.cells.size() );
-    for( const auto &tile : scene.cells ) {
-        if( fp3d_snapshot::hidden_by_cutaway( scene, tile ) ) { continue; }
-        indexed.emplace( tile.position, &tile );
+    // Runs preserve publication order, including sparse or unsorted peer
+    // scenes. Equal-depth surfaces therefore keep the original tie break.
+    for( const auto &row : grid.rows ) {
+        if( current_storey_only && row.z != scene.origin.z() ) {
+            continue;
+        }
+        const float y = row.y - scene.origin.y();
+        const float height = ( row.z - scene.origin.z() ) * fp3d_camera::floor_height;
+        if( y < low_y || y > high_y || height + fp3d_camera::floor_height < low_z || height > high_z ) {
+            continue;
+        }
+        for( size_t i = row.begin; i < row.end; ++i ) {
+            const auto &tile = scene.cells[i];
+            const float x = tile.position.x() - scene.origin.x();
+            if( x >= low_x && x <= high_x && !fp3d_snapshot::hidden_by_cutaway( scene, tile ) ) {
+                local.push_back( &tile );
+            }
+        }
     }
-    const auto cell_at = [&]( const tripoint_abs_ms & p ) -> const fp3d_snapshot::cell * {
-        const auto it = indexed.find( p );
-        return it == indexed.end() ? nullptr : it->second;
+    const auto cell_at = [&]( const tripoint_abs_ms &p ) -> const fp3d_snapshot::cell * {
+        const auto i = grid.cells.ordinal( p );
+        if( !i ) {
+            return nullptr;
+        }
+        const auto &tile = scene.cells[*i];
+        if( !fp3d_snapshot::hidden_by_cutaway( scene, tile ) ) {
+            return &tile;
+        }
+        // Only a later duplicate could replace a masked first entry.
+        const auto extra = grid.duplicates.find( *i );
+        if( extra != grid.duplicates.end() ) {
+            for( size_t j : extra->second ) {
+                const auto &other = scene.cells[j];
+                if( !fp3d_snapshot::hidden_by_cutaway( scene, other ) ) {
+                    return &other;
+                }
+            }
+        }
+        return nullptr;
     };
     const auto monster_walls = camera_facing_sprites ?
                                fp3d_scene::monster_cutaway_walls( scene, offset, cell_at ) :

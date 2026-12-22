@@ -406,27 +406,35 @@ struct prepared_world {
     bool overhead = true;
 };
 
-inline SDL_FRect hand_sprite_rect( float width, float height, float strike )
+inline SDL_FRect hand_sprite_rect( float width, float height, float strike, bool thrust = false )
 {
+    if( thrust ) {
+        const float size = height * ( .52f - .12f * strike );
+        return { width * ( .64f - .09f * strike ) - size * .5f,
+                 height * ( .72f - .15f * strike ) - size * .5f, size, size };
+    }
     const float size = height * .525f * ( 1.f - .22f * strike );
     return { width * ( .81f - .16f * strike ) - size / 2,
              height * ( .86f - .25f * strike ) - size / 2, size, size };
 }
 
-inline float hand_sprite_angle( float strike )
+inline float hand_sprite_angle( float strike, bool thrust = false )
 {
+    if( thrust ) {
+        return 5.f - 7.f * strike;
+    }
     return 20.f + 65.f * strike;
 }
 
 inline void prepare_iris_hand( prepared_world &world, const fp3d_snapshot::sprite &item,
-                               const fp3d_camera::pose &pose, float strike )
+                               const fp3d_camera::pose &pose, float strike, bool thrust = false )
 {
     const auto uv = fp3d_materials::lookup_gpu( fp3d_materials::sprite_key( item ) );
     if( !uv ) {
         return;
     }
-    const auto rect = hand_sprite_rect( world.width, world.height, strike );
-    const float angle = hand_sprite_angle( strike ) * .01745329252f;
+    const auto rect = hand_sprite_rect( world.width, world.height, strike, thrust );
+    const float angle = hand_sprite_angle( strike, thrust ) * .01745329252f;
     const float c = std::cos( angle );
     const float s = std::sin( angle );
     const auto &clip = world.camera.elements;
@@ -722,6 +730,7 @@ class terrain_index
             if( !scene.geometry_generation || geometry_generation_ != scene.geometry_generation ||
                 allocation_ != scene.cells.data() || cell_count_ != scene.cells.size() ||
                 landscape_ != landscape ) {
+                draw_inputs.clear();
                 if( landscape_ == landscape && matching_layout( scene ) ) {
                     refresh_layout_contents( scene, landscape );
                 } else {
@@ -787,6 +796,15 @@ class terrain_index
                 static_draw_models.size() > max_models ) {
                 clear_static_draws();
                 static_draw_layout_ = layout;
+            }
+            if( draw_inputs.empty() ) {
+                draw_inputs.reserve( cell_count_ );
+                for( size_t i = 0; i < cell_count_; ++i ) {
+                    const auto &tile = allocation_[i];
+                    draw_inputs.push_back( { tile.position, tile.vegetation_height,
+                                            tile.kind == fp3d_snapshot::terrain_kind::wall,
+                                            bool( tile.furniture ), plain_cells[i] } );
+                }
             }
             static_draw_bindings.assign( static_draw_models.size(), nullptr );
             return true;
@@ -905,6 +923,16 @@ class terrain_index
         std::vector<chunk> chunks;
         std::vector<chunk_span> chunk_spans;
         std::vector<bool> plain_cells;
+        // Only these inputs are needed on a draw-list hit. Keep them contiguous
+        // so frustum and exception checks don't touch the much larger cells.
+        struct draw_input {
+            tripoint_abs_ms position;
+            float vegetation_height;
+            bool wall;
+            bool furniture;
+            bool plain;
+        };
+        std::vector<draw_input> draw_inputs;
         // A floor entry supplies artwork to neighbouring walls. A wall entry
         // caches its floor choice when the camera can see all four neighbours.
         std::vector<const wall_floor_art *> wall_floor_cells;
@@ -2598,10 +2626,10 @@ inline std::optional<prepared_world> prepare( const fp3d_snapshot::scene_snapsho
         return id == "t_metal_floor_no_roof" || id == "t_floor_metal_gangway";
     };
     const model_key shadow_slab{ shape::floor, 0.f, 0.f, -.08f };
-    const auto tile_in_view = [&]( const fp3d_snapshot::cell &tile, const tripoint_rel_ms &rel ) {
+    const auto tile_in_view = [&]( float vegetation_height, const tripoint_rel_ms &rel ) {
         const float center = rel.z() * fp3d_camera::floor_height + fp3d_camera::floor_height * .5f;
         const float radius = std::max( fp3d_terrain_worker::minimum_cell_radius,
-                                       tile.vegetation_height + .5f );
+                                       vegetation_height + .5f );
         return world_view.contains( rel.x() - pose.eye.x, center - pose.eye.height,
                                     rel.y() - pose.eye.y, radius ) ||
                in_shadow_range( rel.x(), center, rel.y(), radius );
@@ -2619,7 +2647,7 @@ inline std::optional<prepared_world> prepare( const fp3d_snapshot::scene_snapsho
         const bool memory = tile.known == fp3d_snapshot::knowledge::remembered;
         const float tint = memory ? ( rel.z() < 0 ? .60f : occluded_terrain_tint ) : visible_terrain_tint;
         const float storey = rel.z() * fp3d_camera::floor_height + ( preview ? .025f : 0.f );
-        if( include_landscape && !fully_in_view && !preview && !tile_in_view( tile, rel ) ) {
+        if( include_landscape && !fully_in_view && !preview && !tile_in_view( tile.vegetation_height, rel ) ) {
             return;
         }
         if( !preview && overhead && fp3d_snapshot::hidden_by_cutaway( scene, tile ) ) {
@@ -3449,8 +3477,8 @@ inline std::optional<prepared_world> prepare( const fp3d_snapshot::scene_snapsho
         } else if( ( preview || !vehicle_roofs.floors.count( tile.position ) ) &&
                    ( include_landscape || ( rel.z() == 0 && !memory ) ) &&
                    ( tile.kind == kind::floor || ( include_landscape &&
-                     ( tile.kind == kind::ladder || tile.kind == kind::downspout ) ) ) && tile.floor_present &&
-                   !tile.open_air && !tile.goes_up && !tile.goes_down &&
+                     ( tile.kind == kind::ladder || tile.kind == kind::downspout ) ) ) &&
+                   fp3d_scene::has_landing_floor( tile ) &&
                    !tile.exterior_only && tile.terrain.compare( 0, 9, "t_treetop" ) != 0 &&
                    water_height == 0 &&
                    !fp3d_snapshot::is_glass_roof( tile.terrain ) ) {
@@ -3490,6 +3518,10 @@ inline std::optional<prepared_world> prepare( const fp3d_snapshot::scene_snapsho
         const auto floor_material_key = [&]() -> const std::string & {
             static const std::string metal = "t_metal_floor_no_roof";
             static const std::string dirt = "t_dirt";
+            if( tile.kind == kind::ladder ) {
+                static const std::string concrete = "t_concrete";
+                return concrete;
+            }
             if( fp3d_models::family() && tile.terrain == tile.vegetation &&
                 tile.terrain.compare( 0, 7, "t_grass" ) == 0 ) {
                 static const std::string grass = "t_grass";
@@ -3934,13 +3966,18 @@ inline std::optional<prepared_world> prepare( const fp3d_snapshot::scene_snapsho
     const auto gather_static_tile = [&]( size_t i, terrain_index::chunk &chunk,
                                       tripoint_rel_ms static_shift, bool inside ) {
         const auto &tile = scene.cells[i];
-        const bool plain = !terrain.plain_cells.empty() && terrain.plain_cells[i];
-        if( !use_static_draws || ( !plain && !tile.furniture ) ) {
-            gather_tile( tile, false, &chunk, plain, inside );
+        if( !use_static_draws ) {
+            gather_tile( tile, false, &chunk, !terrain.plain_cells.empty() && terrain.plain_cells[i], inside );
             return;
         }
-        const auto rel = tile.position - scene.origin;
-        if( !inside && !tile_in_view( tile, rel ) ) {
+        const auto &input = terrain.draw_inputs[i];
+        const bool plain = input.plain;
+        if( !plain && !input.furniture ) {
+            gather_tile( tile, false, &chunk, false, inside );
+            return;
+        }
+        const auto rel = input.position - scene.origin;
+        if( !inside && !tile_in_view( input.vegetation_height, rel ) ) {
             return;
         }
         auto *page = terrain.draw_page( chunk );
@@ -3961,23 +3998,20 @@ inline std::optional<prepared_world> prepare( const fp3d_snapshot::scene_snapsho
         // vehicle silhouettes, even when the terrain allocation is unchanged.
         if( entry.status == state::dynamic ||
             ( overhead && scene.camera_cutaway &&
-              ( rel.z() > 0 || ( rel.z() == 0 && terrain.cells.get( tile.position + tripoint_rel_ms::above ) ) ) ) ||
-            ( overhead && tile.kind == kind::wall && scene.pointer_room ) ||
-            ( tile.kind == kind::wall && !monster_walls.empty() && monster_walls.count( tile.position ) ) ||
-            ( pickup && pickup->type == pickup_kind::furniture && pickup->tile == tile.position ) ||
+              ( rel.z() > 0 || ( rel.z() == 0 && terrain.cells.get( input.position + tripoint_rel_ms::above ) ) ) ) ||
+            ( overhead && input.wall && scene.pointer_room ) ||
+            ( input.wall && !monster_walls.empty() && monster_walls.count( input.position ) ) ||
+            ( pickup && pickup->type == pickup_kind::furniture && pickup->tile == input.position ) ||
             ( !vehicle_roofs.floors.empty() &&
-              ( vehicle_roofs.floors.count( tile.position ) ||
-                ( tile.kind == kind::wall && vehicle_roofs.floors.count(
-                      tile.position + tripoint_rel_ms::above ) ) ) ) ) {
+              ( vehicle_roofs.floors.count( input.position ) ||
+                ( input.wall && vehicle_roofs.floors.count(
+                      input.position + tripoint_rel_ms::above ) ) ) ) ) {
             gather_tile( tile, false, &chunk, plain, true );
             return;
         }
         if( entry.status == state::cached ) {
             for( size_t j = entry.first; j < entry.first + entry.count; ++j ) {
                 const auto &draw = page->records[j];
-                auto instance = draw.instance;
-                instance.offset[0] += static_shift.x();
-                instance.offset[2] += static_shift.y();
                 auto *group = [&]() {
                     const auto id = wet_pavement ? draw.wet_model : draw.dry_model;
                     const auto &model = *terrain.static_draw_models[id];
@@ -3992,7 +4026,10 @@ inline std::optional<prepared_world> prepare( const fp3d_snapshot::scene_snapsho
                         return binding;
                     }
                     if( allow_wall_directions && model.wall_camera_safe ) {
-                        const auto mask = camera_wall_mask( model, instance );
+                        auto facing_instance = draw.instance;
+                        facing_instance.offset[0] += static_shift.x();
+                        facing_instance.offset[2] += static_shift.y();
+                        const auto mask = camera_wall_mask( model, facing_instance );
                         if( mask != model.wall_hidden_sides ) {
                             auto facing = model;
                             facing.wall_hidden_sides = mask;
@@ -4002,7 +4039,9 @@ inline std::optional<prepared_world> prepare( const fp3d_snapshot::scene_snapsho
                     }
                     return group_for( terrain.static_draw_bindings[id], model );
                 }();
-                group->push_back( instance );
+                auto &instance = group->emplace_back( draw.instance );
+                instance.offset[0] += static_shift.x();
+                instance.offset[2] += static_shift.y();
             }
             result.floor_count += entry.floors;
             result.wall_count += entry.walls;

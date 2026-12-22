@@ -1,5 +1,8 @@
 #if defined(TILES) && defined(ENABLE_FP3D)
 
+#include "modern_throw.h"
+#include "modern_reach.h"
+#include "fp3d_reach.h"
 #include "weapon_guard.h"
 #include "game.h"
 
@@ -55,6 +58,7 @@
 #include "fp3d_modern_ui.h"
 #include "fp3d_use_menu.h"
 #include "fp3d_multiplayer.h"
+#include "fp3d_npc_dialogue.h"
 #include "effect_on_condition.h"
 #include "fp3d_room_chat.h"
 #include "fp3d_admission.h"
@@ -421,16 +425,38 @@ realtime::combat_intent sample_combat( avatar &actor, const map &here,
     command.cancel_pressed = input.cancel_pressed;
     command.cycle_fire_mode = input.cycle_fire_mode;
     const gun_mode mode = input.aim_held ? ranged_mode( actor ) : gun_mode();
-    command.aim_held = static_cast<bool>( mode );
+    const auto held = actor.get_wielded_item();
+    const bool throwing = modern_reach::throw_on_aim( actor, held );
+    // A short secondary click opens the tile menu. Wait until that
+    // gesture is resolved before arming a throwable or bracing a spear.
+    const bool pending_click = input.aim_pressed_at && !input.primary_pressed &&
+                               SDL_GetTicksNS() - *input.aim_pressed_at <= SDL_MS_TO_NS( 180 );
+    const bool braced = ( input.aim_held || ( input.primary_pressed && input.primary_with_aim ) ) &&
+                         !pending_click && modern_reach::range( actor, held );
+    command.aim_held = braced || mode || ( throwing && input.aim_held && !pending_click );
     if( !command.aim_held && !command.primary_held && !command.primary_pressed ) {
         return command;
     }
 
     std::optional<tripoint_abs_ms> tile;
     const bool pointer_view = !fp3d_compositor::view_3d() || fp3d_compositor::overhead();
+    std::array<double, 2> fraction{ .5, .5 };
+    if( braced ) {
+        const auto hit = fp3d_compositor::view_3d() ? fp3d_compositor::interaction_target() :
+                         fp3d_compositor::cursor_context_target();
+        if( hit && hit->type == fp3d_targeting::kind::creature && hit->position.z() == origin.z ) {
+            command.heading_degrees = modern_reach::bearing( *hit, origin.x, origin.y );
+            command.aim_point = realtime::world_position{ hit->position.x() + .5, hit->position.y() + .5, origin.z };
+            return command;
+        }
+    }
     if( pointer_view ) {
         if( fp3d_compositor::view_3d() ) {
             tile = fp3d_compositor::pointer_tile();
+        } else if( braced ) {
+            if( const auto local = modern_2d_pointer_hit( fraction, nullptr ) ) {
+                tile = here.get_abs( *local );
+            }
         } else if( const auto local = modern_2d_pointer_tile() ) {
             tile = here.get_abs( *local );
         }
@@ -438,12 +464,15 @@ realtime::combat_intent sample_combat( avatar &actor, const map &here,
             command.primary_held = false;
             command.primary_pressed = false;
         }
+    } else if( braced ) {
+        command.aim_camera_pitch_degrees = fp3d_compositor::aim_camera_pitch();
     } else if( command.aim_held ) {
         command.aim_camera_pitch_degrees = fp3d_compositor::aim_camera_pitch();
-        tile = fp3d_compositor::firing_target( mode->gun_range( &actor ) );
+        tile = fp3d_compositor::firing_target( throwing ? actor.throw_range( *held ) :
+                mode->gun_range( &actor ) );
     }
     if( tile ) {
-        command.aim_point = realtime::world_position{ tile->x() + 0.5, tile->y() + 0.5, tile->z() };
+        command.aim_point = realtime::world_position{ tile->x() + fraction[0], tile->y() + fraction[1], tile->z() };
         if( pointer_view ) {
             constexpr double degrees_per_radian = 180.0 / 3.14159265358979323846;
             command.heading_degrees = std::atan2( command.aim_point->x - origin.x,
@@ -535,7 +564,7 @@ bool game::run_realtime_world( int day_minutes )
                                                        "无法放置遗体，已保留随身物品。" ) );
                     fp3d_multiplayer::settle_death( u, m, true );
                 }
-                solo_checkpoint_due.emplace();
+                solo_checkpoint_due = std::chrono::steady_clock::now() + std::chrono::seconds( 3 );
             }
             return false;
         }
@@ -626,6 +655,8 @@ bool game::run_realtime_world( int day_minutes )
     on_out_of_scope clear_presentation( [] {
         SCT.vSCT.clear();
         fp3d_compositor::clear_realtime_player_position();
+        modern_throw::preview_range = 0;
+        modern_reach::reticle = modern_reach::cue::off;
         fp3d_attack_bar::progress.reset();
         fp3d_reload_ring::progress.reset();
         fp3d_realtime_range::radius = 0;
@@ -657,17 +688,30 @@ bool game::run_realtime_world( int day_minutes )
         fp3d_compositor::set_realtime_player_position( position.x, position.y, position.z, direction,
                 u.is_running(), u.is_crouching() );
     };
+    std::uint64_t last_thrust = 0;
     const auto publish_presentation = [&]( bool weapon_raised, bool advanced = false ) {
         if( !advanced ) {
             camera_from = camera_to = player_point();
         }
         publish_camera( advanced );
-        const auto steadiness = weapon_raised ? authority.aim_steadiness() : std::nullopt;
+        const auto reach = authority.reach_feedback( local_player );
+        modern_reach::reticle = weapon_raised ? reach.status : modern_reach::cue::off;
+        if( reach.strike != last_thrust ) {
+            last_thrust = reach.strike;
+            if( last_thrust ) {
+                modern_reach::play_thrust();
+            }
+        }
+        const auto steadiness = modern_reach::active() ? std::optional<float>( 1.f ) :
+                                weapon_raised ? authority.aim_steadiness() : std::nullopt;
         fp3d_hud::set_realtime_activity_time( authority.estimated_activity_time(), authority.sleep_rate() );
         fp3d_attack_bar::progress = authority.local_attack_progress();
         if( fp3d_compositor::view_3d() ) {
             const auto interaction = authority.interaction_progress();
-            if( interaction && ( !fp3d_attack_bar::progress || *interaction < 1.f ) ) {
+            const auto held = u.get_wielded_item();
+            const bool burning = held && held->active && held->has_var( "modern_fuse_turns" ) &&
+                                 held->countdown_point > calendar::turn && held->countdown_point != calendar::turn_max;
+            if( !burning && interaction && ( !fp3d_attack_bar::progress || *interaction < 1.f ) ) {
                 fp3d_attack_bar::progress = interaction;
             }
         }
@@ -679,9 +723,10 @@ bool game::run_realtime_world( int day_minutes )
         set_realtime_pointer_reticle( steadiness );
         const bool overhead = !fp3d_compositor::view_3d() || fp3d_compositor::overhead();
         const gun_mode mode = weapon_raised && overhead ? ranged_mode( u ) : gun_mode();
+        const int radius = modern_reach::active() ? modern_reach::range( u, u.get_wielded_item() ) :
+                           mode ? mode->gun_range( &u ) : modern_throw::preview_range;
         fp3d_realtime_range::radius = fp3d_realtime_range::visible_radius(
-                                         weapon_raised, overhead, static_cast<bool>( mode ),
-                                         mode ? mode->gun_range( &u ) : 0 );
+                                         weapon_raised, overhead, radius > 0, radius );
     };
     fp3d_compositor::set_input_context( "DEFAULTMODE" );
     fp3d_compositor::set_realtime_scene_time( authority.time().tick.value, 1.0, true );
@@ -760,6 +805,11 @@ bool game::run_realtime_world( int day_minutes )
             }
             admissions.service();
         }
+#if defined(_WIN32)
+        if( fp3d_npc_dialogue::on_realtime() ) {
+            invalidate_main_ui_adaptor();
+        }
+#endif
         if( !fp3d_compositor::view_3d() ) {
             if( update.steps > 0 || reset_motion ) {
                 capture_2d( !reset_motion );
@@ -1120,7 +1170,8 @@ bool game::run_realtime_world( int day_minutes )
             const auto tile = here.get_bub( target->position );
             if( ( selected->action == ACTION_OPEN || selected->action == ACTION_CLOSE ) &&
                 !here.veh_at( tile ) ) {
-                realtime::start_door_interaction( actor, here, target->position );
+                realtime::start_door_interaction( actor, here, target->position,
+                                                  selected->action == ACTION_OPEN );
             } else if( selected->action == ACTION_CONTROL_VEHICLE ) {
                 realtime::interact_with_vehicle_controls( actor, here, target->position );
             } else if( kind == "FP3D_PULP" ) {
@@ -1159,7 +1210,11 @@ bool game::run_realtime_world( int day_minutes )
         const bool previously_focused = input.focused;
         const bool was_holding_interact = input.interact_gesture.holding();
         poll_realtime_frame_input( input, panel || tile_menu || respawn.panel,
-                                   static_cast<bool>( ranged_mode( u ) ) );
+                                   ranged_mode( u ) || modern_throw::ready( u.get_wielded_item() ) ||
+                                   modern_reach::range( u, u.get_wielded_item() ) );
+        const auto throwable = u.get_wielded_item();
+        const bool can_throw = modern_reach::throw_on_aim( u, throwable );
+        modern_throw::preview_range = can_throw && input.aim_held ? u.throw_range( *throwable ) : 0;
         if( uquit == QUIT_WATCH && !input.window_close ) {
             close_panel();
             close_tile_menu();
@@ -1191,7 +1246,7 @@ bool game::run_realtime_world( int day_minutes )
                         respawn_failed = !authority.respawn_player( local_player,
                                          solo_origin.value_or( entry_position ), realtime::respawn_search::near_solo_origin );
                         if( !respawn_failed ) {
-                            solo_checkpoint_due.emplace();
+                            solo_checkpoint_due = wall_clock::now() + std::chrono::seconds( 1 );
                         }
                     }
                     if( !respawn_failed ) {
@@ -1763,7 +1818,9 @@ bool game::run_realtime_world( int day_minutes )
                         }
                     } else {
                         panel_feedback = execute_panel_operation( operation, actor, here );
-                        if( actor.activity.id().str() == "ACT_PULL_CREATURE" ) {
+                        if( ( items && items->kind == fp3d_inventory::operation_kind::wield &&
+                              modern_throw::ready( actor.get_wielded_item() ) && panel_feedback->empty() ) ||
+                            actor.activity.id().str() == "ACT_PULL_CREATURE" ) {
                             close_panel();
                         }
                     }
@@ -2072,7 +2129,7 @@ bool game::run_realtime_world( int day_minutes )
             if( *checkpoint ) {
                 solo_checkpoint_due.reset();
             } else {
-                solo_checkpoint_due = wall_clock::now() + std::chrono::seconds( 3 );
+                solo_checkpoint_due = std::chrono::steady_clock::now() + std::chrono::seconds( 3 );
                 add_msg( m_bad, fp3d_ui::text( "Saving failed. Retrying in three seconds.",
                                               "保存失败，三秒后自动重试。" ) );
             }
@@ -2235,7 +2292,7 @@ bool game::run_realtime_world( int day_minutes )
                             do_regular_action( action, u, reach == 0 ? std::nullopt :
                                                std::optional<tripoint_bub_ms>( tile ) );
                         }
-                    }, still_reachable, !is_reload_menu( action ) );
+                    }, still_reachable, action != ACTION_PEEK && !is_reload_menu( action ) );
                     if( previous_level != u.posz() || ( !was_mounted && u.is_mounted() ) ) {
                         authority.settle_interaction_moves( before, false );
                     } else if( u.get_moves() < before && !u.activity ) {

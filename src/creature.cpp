@@ -20,6 +20,7 @@
 
 #include "anatomy.h"
 #include "avatar.h"
+#include "fp3d_curtain_sight.h"
 #include "body_part_set.h"
 #include "calendar.h"
 #include "cata_assert.h"
@@ -46,6 +47,7 @@
 #include "game.h"
 #if defined(TILES) && defined(ENABLE_FP3D_PEER_IMPACTS)
 #include "fp3d_peer_impacts.h"
+#include "realtime_messages.h"
 #endif
 #include "game_constants.h"
 #include "item.h"
@@ -569,7 +571,7 @@ bool Creature::sees( const map &here, const Creature &critter, bool ignore_light
 {
     const Character *ch = critter.as_character();
 
-    const tripoint_bub_ms pos = pos_bub( here );
+    const tripoint_bub_ms pos = here.get_bub( fp3d_curtain::eye( *this, pos_abs() ) );
     const tripoint_bub_ms critter_pos = critter.pos_bub( here );
 
     // Creatures always see themselves (simplifies drawing).
@@ -1126,6 +1128,12 @@ void Creature::deal_melee_hit( Creature *source, int hit_spread, bool critical_h
     on_hit( &here, source, bp_hit ); // trigger on-gethit events
     dam.onhit_effects( source, this ); // on-hit effects for inflicted damage types
     dealt_dam = deal_damage( source, bp_hit, d, attack_copy );
+#if defined(TILES) && defined(ENABLE_FP3D_PEER_IMPACTS)
+    // Positive monster/NPC damage is already reported by record_creature_impact.
+    if( is_avatar() || dealt_dam.total_damage() == 0 ) {
+        realtime::record_attack_contact( source, *this );
+    }
+#endif
     dealt_dam.bp_hit = bp_hit;
 }
 
@@ -1553,6 +1561,9 @@ void Creature::deal_projectile_attack( map *here, Creature *source, dealt_projec
     int total_dam = dealt_dam.total_damage();
 
 #if defined(TILES) && defined(ENABLE_FP3D_PEER_IMPACTS)
+    if( is_avatar() || total_dam == 0 ) {
+        realtime::record_attack_contact( source, *this );
+    }
     if( source && source->is_avatar() && !is_avatar() && total_dam > 0 ) {
         fp3d_multiplayer::share_combat_text( *source, *this, total_dam,
                                             hit_selection.message.empty() ? m_neutral : hit_selection.gmtSCTcolor,

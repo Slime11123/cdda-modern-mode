@@ -7,6 +7,9 @@
 #include <limits>
 #include <unordered_map>
 
+#include <climits>
+#include "cata_tiles.h"
+#include "fp3d_scene.h"
 #include "field_type.h"
 #include "fp3d_iris_block_light.h"
 #include "fp3d_peer_view.h"
@@ -182,6 +185,13 @@ fp3d_snapshot::scene_snapshot capture_peer_scene( const peer_view &view,
     scene.min_z = scene.max_z = terrain.z;
     scene.player_crouching = display.front().flags & ( peer_pose::crouching | peer_pose::prone );
     scene.player_night_vision = terrain.night_vision ? 1.f : 0.f;
+    if( !view.reach_weapon.empty() ) {
+        scene.held_item_type = view.reach_weapon;
+        auto &held = scene.held_item.emplace();
+        held.kind = sprite_kind::held_item;
+        held.position = scene.origin;
+        held.id = view.reach_weapon;
+    }
     const auto at = [&]( const tripoint_abs_ms &p ) -> const peer_tile * {
         const auto found = terrain.cells.find( { p.x(), p.y() } );
         return p.z() == terrain.z && found != terrain.cells.end() && !found->second.remembered ?
@@ -231,6 +241,10 @@ fp3d_snapshot::scene_snapshot capture_peer_scene( const peer_view &view,
         }
         auto &tile = scene.cells.emplace_back( art );
         tile.position = tripoint_abs_ms( xy.first, xy.second, terrain.z );
+        if( source.stair_directions ) {
+            tile.goes_up = ( source.stair_directions & 1 ) != 0;
+            tile.goes_down = ( source.stair_directions & 2 ) != 0;
+        }
         if( !source.second.empty() ) {
             tile.furniture = fp3d_furniture::describe( source.second );
             const auto height = vegetation_height( source.second );
@@ -305,6 +319,59 @@ fp3d_snapshot::scene_snapshot capture_peer_scene( const peer_view &view,
             ++scene.remembered;
         } else {
             ++scene.visible;
+        }
+    }
+    // Match the native snapshot using only same-storey cells delivered to this observer.
+    const auto terrain_at = [&]( const tripoint_abs_ms &p ) -> std::string_view {
+        if( p.z() == terrain.z ) {
+            const auto it = terrain.cells.find( { p.x(), p.y() } );
+            if( it != terrain.cells.end() ) {
+                return it->second.first;
+            }
+        } else {
+            const auto it = terrain.storeys.find( p );
+            if( it != terrain.storeys.end() ) {
+                return it->second.terrain;
+            }
+        }
+        return {};
+    };
+    for( auto &tile : scene.cells ) {
+        const bool gutter = tile.terrain == "t_gutter" || tile.terrain == "t_gutter_drop";
+        if( !gutter && !fp3d_scene::wooden_wall( tile ) ) {
+            continue;
+        }
+        const auto &def = ter_str_id( tile.terrain ).obj();
+        int mask = 0;
+        int targets = def.rotate_to_groups.any() ? 0 : CHAR_MAX;
+        const std::array<tripoint_rel_ms, 4> dirs{ tripoint_rel_ms::south, tripoint_rel_ms::east,
+            tripoint_rel_ms::west, tripoint_rel_ms::north };
+        for( size_t i = 0; i < dirs.size(); ++i ) {
+            const auto id = terrain_at( tile.position + dirs[i] );
+            if( id.empty() ) {
+                continue;
+            }
+            if( gutter ) {
+                if( id == "t_gutter" || id == "t_gutter_drop" || id == "t_railing" ) {
+                    mask |= 1 << i;
+                }
+            } else {
+                const ter_str_id other( id );
+                if( other.is_valid() ) {
+                    if( other->in_connect_groups( def.connect_to_groups ) ) {
+                        mask |= 1 << i;
+                    }
+                    if( other->in_connect_groups( def.rotate_to_groups ) ) {
+                        targets |= 1 << i;
+                    }
+                }
+            }
+        }
+        if( gutter ) {
+            tile.roof_connections = mask;
+        } else {
+            cata_tiles::get_rotation_and_subtile( mask, targets, tile.wood_wall_tile.second,
+                                                 tile.wood_wall_tile.first );
         }
     }
     connect_ground_terrain( scene );

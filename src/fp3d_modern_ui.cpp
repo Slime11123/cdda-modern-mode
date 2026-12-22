@@ -1,3 +1,4 @@
+#include "modern_throw.h"
 #include "fp3d_ui_language.h"
 #include "fp3d_color_settings.h"
 #include "cata_path.h"
@@ -1559,12 +1560,74 @@ class panel : public cataimgui::window
                 }
                 const bool wielded = remote ? entry.equipped && !remote->worn :
                                      loc == you.get_wielded_item();
-                if( wielded && ImGui::MenuItem( fp3d_ui::text( "Use wielded item", "使用手上物品" ),
-                                                nullptr, false, !activity_pending && ( !remote || remote->id ) ) ) {
-                    open_item_uses( index );
-                }
                 const bool resume = remote ? remote->sprite == "disassembly" :
                                     loc->typeId() == itype_id( "disassembly" );
+                // The main-hand card has the same context actions as a carried item.
+                // Guests ask the host for the selected item's current use methods.
+                const auto use_label = fp3d_ui::text( "Use", "使用" );
+                if( remote ) {
+                    if( ImGui::MenuItem( use_label, nullptr, false, !activity_pending && remote->id ) ) {
+                        open_item_uses( index );
+                    }
+                } else if( !resume && !( live_world && loc->is_craft() ) &&
+                           ImGui::BeginMenu( use_label, !activity_pending ) ) {
+                    const auto options = menu_use_options( loc );
+                    const auto reload_targets = fp3d_inventory::realtime_reload_targets( loc, you, here );
+                    for( size_t i = 0; i < options.size(); ++i ) {
+                        const auto &option = options[i];
+                        ImGui::PushID( static_cast<int>( i ) );
+                        if( ImGui::MenuItem( option.name.c_str(), nullptr, false,
+                                             option.enabled ) ) {
+                            if( live_world && ( option.method == "heal" || option.method == "E_FILE_DEVICE" ) ) {
+                                use_item = loc;
+                                item_uses = { option };
+                                open_use = true;
+                            } else {
+                                fp3d_inventory::operation action;
+                                action.kind = kind::use;
+                                action.items.emplace_back( loc, 1 );
+                                action.use_method = option.method;
+                                action.activate_relic = option.relic;
+                                result = std::move( action );
+                                if( !live_world ) {
+                                    is_open = false;
+                                }
+                            }
+                        }
+                        if( ImGui::IsItemHovered( ImGuiHoveredFlags_AllowWhenDisabled ) ) {
+                            const std::string description = remove_color_tags( option.description );
+                            if( !description.empty() ) {
+                                ImGui::SetTooltip( "%s", description.c_str() );
+                            }
+                        }
+                        ImGui::PopID();
+                    }
+                    for( size_t i = 0; i < reload_targets.size(); ++i ) {
+                        const auto &destination = reload_targets[i];
+                        const std::string label = string_format(
+                            fp3d_ui::text( "Load into %s", "装入%s" ), remove_color_tags( destination->tname() ) );
+                        ImGui::PushID( static_cast<int>( options.size() + i ) );
+                        if( ImGui::MenuItem( label.c_str() ) ) {
+                            fp3d_inventory::operation action;
+                            action.kind = kind::use;
+                            action.items.emplace_back( loc, 1 );
+                            action.destination = destination;
+                            action.use_method = fp3d_inventory::reload_from_inventory;
+                            result = std::move( action );
+                            if( !live_world ) {
+                                is_open = false;
+                            }
+                        }
+                        ImGui::PopID();
+                    }
+                    if( options.empty() && reload_targets.empty() ) {
+                        ImGui::TextDisabled( "%s", loc->is_ammo() || loc->is_magazine() ?
+                                             fp3d_ui::text( "No compatible carried item can be loaded.",
+                                                            "身上没有可装填的兼容物品。" ) :
+                                             fp3d_ui::text( "No available uses.", "没有可用用途。" ) );
+                    }
+                    ImGui::EndMenu();
+                }
                 if( remote ? ( remote->actions & detail::disassemble ) != 0 : loc->is_disassemblable() ) {
                     const char *label = resume ? fp3d_ui::text( "Resume disassembly", "继续拆解" ) :
                                         fp3d_ui::text( "Disassemble", "拆解" );
@@ -1658,7 +1721,9 @@ class panel : public cataimgui::window
                     ImGui::MenuItem( fp3d_ui::text( "Place nearby...", "放到周围…" ) ) ) {
                     begin_placement( index, popup_quantity );
                 }
-                if( !liquid && ( remote ? ( remote->permissions & 1 ) != 0 : you.can_wield( *loc ).success() ) && ImGui::MenuItem( fp3d_ui::text( "Wield", "持握" ) ) ) {
+                if( !wielded && !liquid && ( remote ? ( remote->permissions & 1 ) != 0 :
+                                             you.can_wield( *loc ).success() ) &&
+                    ImGui::MenuItem( fp3d_ui::text( "Wield", "持握" ) ) ) {
                     submit( kind::wield, index );
                 }
                 if( ( remote ? remote->armor && !remote->worn && ( remote->permissions & 2 ) :
@@ -1731,10 +1796,6 @@ class panel : public cataimgui::window
                     }
                 }
                 if( remote ) {
-                    if( !wielded && remote->id && ImGui::MenuItem( fp3d_ui::text( "Use...", "使用…" ), nullptr,
-                                                      false, !activity_pending ) ) {
-                        peer->request( index, "use_options" );
-                    }
                     peer_container_actions( index, *remote );
                     if( !popup_craft_tanks.empty() ) {
                         draw_craft_tanks( index, {}, !activity_pending );
@@ -1794,7 +1855,7 @@ class panel : public cataimgui::window
                     draw_pours( remote->fill_targets, [&]( size_t row ) {
                         peer->request( index, "pour", static_cast<int>( row ), popup_pour_quantity );
                     } );
-                    if( !remote->reload_targets.empty() && ImGui::BeginMenu( fp3d_ui::text( "Use", "使用" ) ) ) {
+                    if( !remote->reload_targets.empty() && ImGui::BeginMenu( fp3d_ui::text( "Load into", "装入" ) ) ) {
                         for( const int device : remote->reload_targets ) {
                             const auto label = string_format( fp3d_ui::text( "Load into %s", "装入%s" ),
                                                               view.entries[device].name );
@@ -2355,65 +2416,6 @@ class panel : public cataimgui::window
                     if( popup_owner == loc && loc->item_counter == 10000000 &&
                         loc->has_var( "realtime_craft_output" ) ) {
                         draw_craft_tanks( index, loc, !activity_pending );
-                    }
-                } else {
-                    if( !wielded && !resume && ImGui::BeginMenu( fp3d_ui::text( "Use", "使用" ), !activity_pending ) ) {
-                        const auto options = menu_use_options( loc );
-                        const auto reload_targets = fp3d_inventory::realtime_reload_targets( loc, you, here );
-                        for( size_t i = 0; i < options.size(); ++i ) {
-                            const auto &option = options[i];
-                            ImGui::PushID( static_cast<int>( i ) );
-                            if( ImGui::MenuItem( option.name.c_str(), nullptr, false,
-                                                 option.enabled ) ) {
-                                if( live_world && ( option.method == "heal" || option.method == "E_FILE_DEVICE" ) ) {
-                                    use_item = loc;
-                                    item_uses = { option };
-                                    open_use = true;
-                                } else {
-                                    fp3d_inventory::operation action;
-                                    action.kind = kind::use;
-                                    action.items.emplace_back( loc, 1 );
-                                    action.use_method = option.method;
-                                    action.activate_relic = option.relic;
-                                    result = std::move( action );
-                                    if( !live_world ) {
-                                        is_open = false;
-                                    }
-                                }
-                            }
-                            if( ImGui::IsItemHovered( ImGuiHoveredFlags_AllowWhenDisabled ) ) {
-                                const std::string description = remove_color_tags( option.description );
-                                if( !description.empty() ) {
-                                    ImGui::SetTooltip( "%s", description.c_str() );
-                                }
-                            }
-                            ImGui::PopID();
-                        }
-                        for( size_t i = 0; i < reload_targets.size(); ++i ) {
-                            const auto &destination = reload_targets[i];
-                            const std::string label = string_format(
-                                fp3d_ui::text( "Load into %s", "装入%s" ), remove_color_tags( destination->tname() ) );
-                            ImGui::PushID( static_cast<int>( options.size() + i ) );
-                            if( ImGui::MenuItem( label.c_str() ) ) {
-                                fp3d_inventory::operation action;
-                                action.kind = kind::use;
-                                action.items.emplace_back( loc, 1 );
-                                action.destination = destination;
-                                action.use_method = fp3d_inventory::reload_from_inventory;
-                                result = std::move( action );
-                                if( !live_world ) {
-                                    is_open = false;
-                                }
-                            }
-                            ImGui::PopID();
-                        }
-                        if( options.empty() && reload_targets.empty() ) {
-                            ImGui::TextDisabled( "%s", loc->is_ammo() || loc->is_magazine() ?
-                                                 fp3d_ui::text( "No compatible carried item can be loaded.",
-                                                                "身上没有可装填的兼容物品。" ) :
-                                                 fp3d_ui::text( "No available uses.", "没有可用用途。" ) );
-                        }
-                        ImGui::EndMenu();
                     }
                 }
                 ImGui::EndPopup();
@@ -8762,7 +8764,8 @@ class panel : public cataimgui::window
                 return options;
             }
             options.erase( std::remove_if( options.begin(), options.end(), [&]( const auto &option ) {
-                if( loc == you.get_wielded_item() ) {
+                if( loc == you.get_wielded_item() || ( option.method == "transform" &&
+                    loc.held_by( you ) && modern_throw::ready( loc ) ) ) {
                     // The authority executes native use methods inside run_live_menu.
                     return false;
                 }
@@ -8844,6 +8847,7 @@ class panel : public cataimgui::window
                               fp3d_inventory::is_single_repair( *request ) ||
                               ( fp3d_inventory::is_realtime_native_use( *request ) &&
                                 ( request->use_method == "CHANGE_OUTFIT" ||
+                                  modern_throw::ready( request->items.front().first ) ||
                                   request->items.front().first == you.get_wielded_item() ) ) ) ) {
                 is_open = true;
                 return realtime_operation{ std::move( *request ) };
@@ -9053,6 +9057,11 @@ class panel : public cataimgui::window
                     std::string error;
                     if( fp3d_inventory::execute( *result, you, here, &error ) ) {
                         direct_action_completed = true;
+                        if( result->kind == fp3d_inventory::operation_kind::wield &&
+                            modern_throw::ready( you.get_wielded_item() ) ) {
+                            result.reset();
+                            break;
+                        }
                         if( result->kind == fp3d_inventory::operation_kind::craft ) {
                             recipes_loaded = false;
                         }

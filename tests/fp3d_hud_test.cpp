@@ -610,11 +610,96 @@ TEST_CASE( "fp3d_reticle_renders_four_inward_moving_colored_corners", "[fp3d][ai
 
 #if defined(TILES) && defined(ENABLE_FP3D)
 #include "weapon_mode.h"
+#include "weapon_mode_wheel_layout.h"
 #include "character_martial_arts.h"
 #include "fp3d_peer_inventory.h"
 #include "martialarts.h"
 #include "monster.h"
 #include "item_location.h"
+
+TEST_CASE( "weapon_mode_pages_keep_normal_and_cover_every_slot", "[fp3d][weapon_mode]" )
+{
+    for( int total = 2; total <= 32; ++total ) {
+        weapon_mode::wheel_pages pages{ total };
+        int next = 1;
+        for( int p = 0; p < pages.count(); ++p ) {
+            REQUIRE( pages.page == p );
+            REQUIRE( pages.index( 0 ) == 0 );
+            REQUIRE( pages.slots() <= 4 );
+            REQUIRE( pages.index( pages.slots() ) == -1 );
+            for( int slot = 1; slot < pages.slots(); ++slot ) {
+                REQUIRE( pages.index( slot ) == next );
+                weapon_mode::wheel_pages reopened{ total };
+                reopened.open( next );
+                REQUIRE( reopened.page == p );
+                REQUIRE( reopened.preview( next ) == next );
+                ++next;
+            }
+            pages.turn( 1 );
+        }
+        CHECK( next == total );
+        CHECK( pages.page == 0 );
+        pages.turn( -1 );
+        CHECK( pages.page == pages.count() - 1 );
+    }
+}
+
+TEST_CASE( "weapon_mode_second_page_boxing_local_host_and_guest", "[fp3d][weapon_mode]" )
+{
+    clear_avatar();
+    on_out_of_scope reset( []() {
+        clear_avatar();
+    } );
+    avatar &host = get_avatar();
+    avatar guest;
+    guest.set_body();
+    guest.normalize();
+    guest.setID( character_id( 88725 ) );
+    guest.setpos( get_map(), tripoint_bub_ms( 65, 65, 0 ) );
+    fp3d_multiplayer::inventory_session server;
+    for( avatar *who : { &host, &guest } ) {
+        who->martial_arts_data->set_style( matype_id( "style_boxing" ), true );
+        who->set_skill_level( skill_id( "unarmed" ), 5 );
+        const auto choices = weapon_mode::options( *who, true );
+        REQUIRE( choices.size() == 5 );
+        weapon_mode::wheel_pages pages{ static_cast<int>( choices.size() ) };
+        REQUIRE( pages.count() == 2 );
+        REQUIRE( pages.hit( 0, 0, 200 ) == weapon_mode::wheel_pages::center_button );
+        CHECK( pages.hit( 130, 0, 200 ) == 1 );
+        CHECK( pages.hit( 0, 130, 200 ) == 2 );
+        CHECK( pages.hit( -130, 0, 200 ) == 3 );
+        pages.turn( 1 );
+        CHECK( pages.hit( 0, -130, 200 ) == 0 );
+        CHECK( pages.hit( 0, 300, 200 ) == -1 );
+        const int index = pages.hit( 0, 130, 200 );
+        REQUIRE( index == 4 );
+        const auto &counter = choices[index];
+        REQUIRE( counter.id == "tec_boxing_counter" );
+        REQUIRE( counter.locked );
+        CHECK_FALSE( weapon_mode::select( *who, "", counter.id ) );
+        if( who == &host ) {
+            const auto classic = weapon_mode::options( *who, false );
+            REQUIRE( classic.size() == choices.size() );
+            CHECK( classic[index].id == counter.id );
+            CHECK( classic[index].locked );
+        }
+        who->martial_arts_data->ma_ondodge_effects( *who );
+        const auto ready = weapon_mode::options( *who, true );
+        REQUIRE( ready.size() == choices.size() );
+        REQUIRE( ready[index].id == counter.id );
+        CHECK_FALSE( ready[index].locked );
+        if( who == &host ) {
+            REQUIRE( weapon_mode::select( host, "", counter.id ) );
+            CHECK( weapon_mode::selected( guest ).empty() );
+        } else {
+            server.handle( guest, get_map(), "mode::" + counter.id );
+        }
+        CHECK( fp3d_hud::capture_peer( *who ).weapon_mode == counter.id );
+    }
+    server.handle( guest, get_map(), "mode::" );
+    CHECK( weapon_mode::selected( guest ).empty() );
+    CHECK( weapon_mode::selected( host ) == "tec_boxing_counter" );
+}
 
 TEST_CASE( "weapon_mode_styles_validate_local_and_guest_choices", "[fp3d][weapon_mode]" )
 {
@@ -630,7 +715,7 @@ TEST_CASE( "weapon_mode_styles_validate_local_and_guest_choices", "[fp3d][weapon
         for( bool realtime : { false, true } ) {
             const auto choices = weapon_mode::options( who, realtime );
             if( std::none_of( choices.begin(), choices.end(), [&]( const auto &o ) {
-                return o.id == id && o.passive == passive;
+                return o.id == id && o.passive == passive && !o.locked;
             } ) ) {
                 return false;
             }

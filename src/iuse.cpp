@@ -1,4 +1,5 @@
 #include "iuse.h"
+#include "realtime_fuse.h"
 
 #include <algorithm>
 #include <array>
@@ -3604,11 +3605,9 @@ std::optional<int> iuse::c4( Character *p, item *it, const tripoint_bub_ms & )
     p->add_msg_if_player( n_gettext( "You set the timer to %d second.",
                                      "You set the timer to %d seconds.", time ), time );
     it->convert( itype_c4armed );
+    // Conversion already started the default timer for non-player users.
     if( got_value ) {
-        it->countdown_point = calendar::turn + time_duration::from_seconds( time );
-    } else {
-        // Uses value from the converted type (e.g. currently hardcoded c4armed)
-        it->countdown_point = calendar::turn + it->type->countdown_interval;
+        realtime_fuse::start( *it, time_duration::from_seconds( time ), true );
     }
     it->active = true;
     return 1;
@@ -3683,7 +3682,7 @@ std::optional<int> iuse::molotov_lit( Character *p, item *it, const tripoint_bub
     return 0;
 }
 
-std::optional<int> iuse::firecracker_pack( Character *p, item *it, const tripoint_bub_ms & )
+std::optional<int> iuse::firecracker_pack( Character *p, item *it, const tripoint_bub_ms &pos )
 {
     if( p->cant_do_underwater() ) {
         return std::nullopt;
@@ -3694,7 +3693,10 @@ std::optional<int> iuse::firecracker_pack( Character *p, item *it, const tripoin
     }
     p->add_msg_if_player( _( "You light the pack of firecrackers." ) );
     it->convert( itype_firecracker_pack_act, p );
-    it->countdown_point = calendar::turn + 27_seconds;
+    realtime_fuse::start( *it, 27_seconds, true );
+    if( it->has_var( "pack_remaining" ) ) {
+        sounds::sound( pos, 0, sounds::sound_t::alarm, _( "ssss…" ), true, "misc", "lit_fuse" );
+    }
     it->set_age( 0_turns );
     it->active = true;
     return 0; // don't use any charges at all. it has became a new item
@@ -3702,6 +3704,21 @@ std::optional<int> iuse::firecracker_pack( Character *p, item *it, const tripoin
 
 std::optional<int> iuse::firecracker_pack_act( Character *, item *it, const tripoint_bub_ms &pos )
 {
+    if( it->has_var( "pack_remaining" ) ) {
+        if( calendar::turn < it->countdown_point ) {
+            return 0;
+        }
+        const int remaining = it->get_var( "pack_remaining", 0 );
+        const int burst = std::min( remaining, rng( 4, 6 ) );
+        for( int i = 0; i < burst; ++i ) {
+            sounds::sound( pos, 20, sounds::sound_t::combat, _( "Bang!" ), false, "explosion", "small" );
+        }
+        it->set_var( "pack_remaining", remaining - burst );
+        if( remaining > burst ) {
+            realtime_fuse::start( *it, 1_seconds, true );
+        }
+        return 0;
+    }
     // Two seconds of lit fuse burning
     // Followed by random number of explosions (4-6) per turn until 25 epxlosions have happened
     // Finally item despawns since countdown has ended
@@ -3731,7 +3748,7 @@ std::optional<int> iuse::firecracker( Character *p, item *it, const tripoint_bub
     }
     p->add_msg_if_player( _( "You light the firecracker." ) );
     it->convert( itype_firecracker_act, p );
-    it->countdown_point = calendar::turn + 2_seconds;
+    realtime_fuse::start( *it, 2_seconds, true );
     it->active = true;
     return 1;
 }
@@ -3748,7 +3765,7 @@ std::optional<int> iuse::mininuke( Character *p, item *it, const tripoint_bub_ms
                           to_string( time_duration::from_turns( time ) ) );
     get_event_bus().send<event_type::activates_mininuke>( p->getID() );
     it->convert( itype_mininuke_act, p );
-    it->countdown_point = calendar::turn + time_duration::from_seconds( time );
+    realtime_fuse::start( *it, time_duration::from_seconds( time ), true );
     it->active = true;
     return 1;
 }

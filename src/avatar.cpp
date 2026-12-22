@@ -1,4 +1,5 @@
 #include "avatar.h"
+#include "fp3d_curtain_sight.h"
 
 #include <algorithm>
 #include <array>
@@ -1280,7 +1281,7 @@ bool avatar::set_realtime_view_heading( std::optional<int> degrees )
 
 bool avatar::outside_realtime_view( double dx, double dy ) const
 {
-    if( !realtime_view_heading ) {
+    if( fp3d_curtain::observing( *this ) || !realtime_view_heading ) {
         return false;
     }
     constexpr double near_radius = 1.5;

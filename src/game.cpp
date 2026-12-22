@@ -14,6 +14,8 @@
 
 #if defined(ENABLE_FP3D)
 #include "fp3d_compositor.h"
+#include "fp3d_curtain.h"
+#include "fp3d_interaction.h"
 #include "fp3d_regression.h"
 #include "fp3d_walk_redraw.h"
 #include "fp3d_snapshot.h"
@@ -69,6 +71,7 @@
 #include "auto_note.h"
 #include "auto_pickup.h"
 #include "avatar.h"
+#include "fp3d_curtain_sight.h"
 #include "avatar_action.h"
 #include "basecamp.h"
 #include "bionics.h"
@@ -7429,6 +7432,45 @@ void game::peek( const tripoint_bub_ms &p )
 {
     map &here = get_map();
 
+#if defined(TILES) && defined(ENABLE_FP3D)
+    if( fp3d_compositor::survival_menu_available() &&
+        fp3d_interaction::can_peek_window( u, here, p ) ) {
+        const auto body = u.pos_abs();
+        const auto site = here.get_abs( p );
+        if( square_dist( body, site ) != 1 || u.is_blind() ) {
+            return;
+        }
+        u.mod_moves( -u.get_speed() * 2 );
+        const auto offset = u.view_offset;
+        const on_out_of_scope restore( [&] {
+            u.view_offset = offset;
+            here.invalidate_map_cache( u.posz() );
+            here.invalidate_visibility_cache();
+            here.build_map_cache( u.posz() );
+            invalidate_main_ui_adaptor();
+        } );
+        fp3d_curtain::panel peek_panel( site, body );
+        input_context ctxt( "LOOK" );
+        ctxt.register_action( "QUIT" );
+        ctxt.register_action( "MOUSE_MOVE" );
+        while( peek_panel.get_is_open() && !u.is_dead_state() && !u.is_blind() &&
+               u.pos_abs() == body && fp3d_interaction::can_peek_window( u, here, here.get_bub( site ) ) ) {
+            {
+                const fp3d_curtain::sight eye( u, site );
+                u.view_offset = site - body;
+                here.build_map_cache( u.posz() );
+                here.update_visibility_cache( u.posz() );
+                invalidate_main_ui_adaptor();
+                ui_manager::redraw();
+                u.view_offset = offset;
+            }
+            if( ctxt.handle_input( 20 ) == "QUIT" || realtime::modal_input_interrupted() ) {
+                break;
+            }
+        }
+        return;
+    }
+#endif
     u.mod_moves( -u.get_speed() * 2 );
     tripoint_bub_ms prev = u.pos_bub();
     u.setpos( here, p, false );
@@ -13942,16 +13984,18 @@ std::optional<tripoint_bub_ms> game::find_stairs( const map &mp, int z_after,
                                         z_after ) ) );
     tripoint_bub_ms omtile_align_end( omtile_align_start + point( omtilesz, omtilesz ) );
 
-    if( !mp.is_open_air( u.pos_bub( mp ) ) ) {
+    // A guest's destination window only contains the landing storey.
+    // The caller has already checked the stairs in the departure window.
+    if( !mp.inbounds( pos ) || !mp.is_open_air( pos ) ) {
         for( const tripoint_bub_ms &dest : mp.points_in_rectangle( omtile_align_start,
                 omtile_align_end ) ) {
-            if( rl_dist( u.pos_bub( mp ), dest ) <= best &&
+            if( rl_dist( pos, dest ) <= best &&
                 ( ( going_down_1 && mp.has_flag( ter_furn_flag::TFLAG_GOES_UP, dest ) ) ||
                   ( going_up_1 && ( mp.has_flag( ter_furn_flag::TFLAG_GOES_DOWN, dest ) ||
                                     mp.ter( dest ) == ter_t_manhole_cover ) ) ||
                   ( ( movez == 2 || movez == -2 ) && mp.ter( dest ) == ter_t_elevator ) ) ) {
                 stairs.emplace( dest );
-                best = rl_dist( u.pos_bub( mp ), dest );
+                best = rl_dist( pos, dest );
             }
         }
     }

@@ -1,3 +1,4 @@
+#include "realtime_fuse.h"
 #include "iuse_actor.h"
 #include "realtime_item_work.h"
 #include "realtime_tent.h"
@@ -413,7 +414,8 @@ void iuse_transform::do_transform( Character *p, item &it, const std::string &va
     }
 
     if( target_timer > 0_seconds ) {
-        obj->countdown_point = calendar::turn + target_timer;
+        realtime_fuse::start( *obj, target_timer, obj_copy.has_flag( flag_BOMB ) ||
+                              obj_copy.has_flag( flag_id( "GRENADE" ) ) );
     }
     obj->active = active || obj->has_temperature() || target_timer > 0_seconds;
     if( p && p->is_worn( *obj ) ) {

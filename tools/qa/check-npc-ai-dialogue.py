@@ -69,6 +69,10 @@ class DialogueFixture(BaseHTTPRequestHandler):
         assert "temperature_celsius" in scene["npc"]
         assert "weather" not in scene["npc"], "weather opted out"
         utterance = scene["player_utterance"]
+        if utterance == "Host test":
+            return json.dumps({"intent": "chat", "text": "Hello host."})
+        if utterance == "Guest test":
+            return json.dumps({"intent": "chat", "text": "Hello partner."})
         if utterance == "Could I have some water?":
             assert scene["can_remember"] is True
             assert "own_long_term_memories" not in scene
@@ -111,15 +115,27 @@ def main():
         try:
             env = dict(os.environ, CDDA_FP3D="1",
                        CDDA_NPC_DIALOGUE_TEST_URL=f"http://127.0.0.1:{server.server_port}/v1")
-            with TemporaryDirectory(prefix="cdda-npc-dialogue-", dir=source) as test_user:
-                user_dir = Path(test_user)
-                for subdir in ("config", "save", "templates"):
-                    (user_dir / subdir).mkdir()
-                return subprocess.run(
-                    [str(args.test_exe.resolve()), f"--user-dir={user_dir.name}/", "--rng-seed=20261207",
-                     "fp3d_npc_dialogue_loopback,fp3d_npc_dialogue_input"],
-                    cwd=source, env=env, timeout=75, check=False,
-                ).returncode
+            # Run each world in a fresh process. The classic fixture deliberately
+            # makes an NPC hostile and checks process-wide API request totals.
+            for suite in ("fp3d_npc_dialogue_loopback,fp3d_npc_dialogue_input",
+                          "fp3d_realtime_npc_dialogue_loopback"):
+                with TemporaryDirectory(prefix="cdda-npc-dialogue-", dir=source) as test_user:
+                    user_dir = Path(test_user)
+                    for subdir in ("config", "save", "templates"):
+                        (user_dir / subdir).mkdir()
+                    report = user_dir / "result.txt"
+                    result = subprocess.run(
+                        [str(args.test_exe.resolve()), f"--user-dir={user_dir.name}/", "--rng-seed=20261207",
+                         "--out", str(report),
+                         suite],
+                        cwd=source, env=env, timeout=100, check=False,
+                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                    )
+                    if report.exists():
+                        print(report.read_text(encoding="utf-8", errors="replace"))
+                    if result.returncode:
+                        return result.returncode
+            return 0
         finally:
             server.shutdown()
             worker.join()

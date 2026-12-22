@@ -1,4 +1,5 @@
 #pragma once
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -26,6 +27,8 @@ struct respawn_choice {
 struct respawn_picker {
     respawn_targets displayed;
     std::shared_ptr<cataimgui::window> panel;
+    std::chrono::steady_clock::time_point waiting_until{};
+    std::uint64_t replies = 0;
     bool nearby = false;
     bool unavailable = false;
     std::optional<respawn_choice> poll( const respawn_targets &players, bool failed,

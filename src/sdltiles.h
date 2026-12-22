@@ -75,6 +75,7 @@ struct realtime_frame_input {
     bool focused = false;
     bool primary_held = false;
     bool primary_pressed = false;
+    bool primary_with_aim = false;
     bool aim_held = false;
     std::optional<std::uint64_t> aim_pressed_at;
     std::optional<point> tile_menu_click;

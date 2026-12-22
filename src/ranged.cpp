@@ -1,3 +1,5 @@
+#include "modern_throw.h"
+
 #include "ranged.h"
 
 #include <algorithm>
@@ -92,8 +94,10 @@
 #if defined(TILES) && defined(ENABLE_FP3D)
 #include "cata_imgui.h"
 #include "fp3d_aim_reticle.h"
+#include "fp3d_reach.h"
 #include "fp3d_hit_marker.h"
 #include "fp3d_aiming.h"
+#include "fp3d_ui_language.h"
 #include "fp3d_compositor.h"
 #include "fp3d_materials.h"
 #include "fp3d_player_actions.h"
@@ -1148,7 +1152,9 @@ int Character::fire_gun( map &here, const tripoint_bub_ms &target, int shots, it
         }
 
 #if defined(TILES) && defined(ENABLE_FP3D)
-        if( is_avatar() && std::any_of( shot.targets_hit.begin(), shot.targets_hit.end(),
+        // Keep the existing 2D gun marker. 3D contacts are routed per attacker.
+        if( this == &get_avatar() && !fp3d_compositor::view_3d() &&
+            std::any_of( shot.targets_hit.begin(), shot.targets_hit.end(),
         []( const auto & entry ) { return entry.first && entry.second.first > 0; } ) ) {
             fp3d_hit_marker::confirm( true, 1, SDL_GetTicks() );
         }
@@ -2750,15 +2756,21 @@ target_handler::trajectory target_ui::run()
 
     ui_adaptor ui;
 #if defined(TILES) && defined(ENABLE_FP3D)
-    modern_aim = mode == TargetMode::Fire && fp3d_compositor::survival_menu_available() &&
+    const bool reach_view = mode == TargetMode::Reach && relevant && !relevant->is_gun() &&
+                            fp3d_compositor::view_3d() && !fp3d_compositor::overhead();
+    modern_aim = ( reach_view || mode == TargetMode::Fire || ( mode == TargetMode::Throw &&
+                 fp3d_compositor::view_3d() && !fp3d_compositor::overhead() ) ) && fp3d_compositor::survival_menu_available() &&
                  ( fp3d_compositor::view_3d() || fp3d_compositor::modern_2d_world() );
     reticle_aim = modern_aim && fp3d_compositor::view_3d() &&
                   fp3d_compositor::preferred_camera() != fp3d_camera::view_mode::overhead;
     if( reticle_aim ) {
+        modern_throw::preview_range = mode == TargetMode::Throw ? range : 0;
         snap_to_target = false;
     }
     on_out_of_scope end_modern_aim( [this]() {
         if( modern_aim ) {
+            modern_throw::preview_range = 0;
+            modern_reach::reticle = modern_reach::cue::off;
             fp3d_compositor::aiming::set_active( false );
             g->invalidate_main_ui_adaptor();
         }
@@ -2791,7 +2803,15 @@ target_handler::trajectory target_ui::run()
     if( modern_aim ) {
         ui.on_redraw( [&]( const ui_adaptor &current ) {
             if( current.is_on_top ) {
-                draw_modern_aim();
+                if( mode == TargetMode::Reach ) {
+                    ImGui::GetForegroundDrawList()->AddText( ImVec2( 24, 48 ), IM_COL32( 255, 205, 83, 255 ),
+                            fp3d_ui::text( "LMB Thrust   RMB / Esc Cancel", "左键突刺   右键 / Esc 取消" ) );
+                } else if( mode == TargetMode::Throw ) {
+                    ImGui::GetForegroundDrawList()->AddText( ImVec2( 24, 48 ), IM_COL32( 255, 205, 83, 255 ),
+                            fp3d_ui::text( "LMB Throw   Esc Cancel", "左键投掷   Esc 取消" ) );
+                } else {
+                    draw_modern_aim();
+                }
             }
         } );
     }
@@ -2825,7 +2845,11 @@ target_handler::trajectory target_ui::run()
     src = you->pos_bub();
     update_target_list();
 
-    if( mode == TargetMode::Reach && targets.empty() ) {
+    if( mode == TargetMode::Reach && targets.empty()
+#if defined(TILES) && defined(ENABLE_FP3D)
+        && !reticle_aim
+#endif
+    ) {
         add_msg( m_info, _( "No hostile creature in reach." ) );
         traj.clear();
         return traj; // nothing to attack.
@@ -2855,11 +2879,19 @@ target_handler::trajectory target_ui::run()
         initial_dst = choose_initial_target();
     }
 #if defined(TILES) && defined(ENABLE_FP3D)
+    // Resolve the actual sprite before the native grid cursor clamps a
+    // distant selection to the weapon's last reachable square.
+    const auto reach_pick = [&]() -> std::optional<tripoint_abs_ms> {
+        const auto hit = fp3d_compositor::interaction_target();
+        modern_reach::reticle = modern_reach::check_target( *you, here, range, hit );
+        return modern_reach::reticle == modern_reach::cue::ready ?
+               std::optional<tripoint_abs_ms>( hit->position ) : std::nullopt;
+    };
     if( reticle_aim ) {
         snap_to_target = false;
         shifting_view = false;
         set_view_offset( tripoint_rel_ms::zero );
-        const auto target = fp3d_compositor::firing_target( range );
+        const auto target = reach_view ? reach_pick() : fp3d_compositor::firing_target( range );
         initial_dst = target ? here.get_bub( *target ) : src;
     }
 #endif
@@ -2908,7 +2940,7 @@ target_handler::trajectory target_ui::run()
         if( modern_aim && !fp3d_compositor::aiming::active() ) {
             fp3d_compositor::set_input_context( "TARGET" );
         }
-        if( reticle_aim ) {
+        if( reticle_aim && mode == TargetMode::Fire ) {
             // Use current recoil including the cost of looking off the previous
             // target. A selected aim method alone does not advance the reticle.
             std::optional<float> steadiness;
@@ -2968,13 +3000,28 @@ target_handler::trajectory target_ui::run()
 
 #if defined(TILES) && defined(ENABLE_FP3D)
         if( reticle_aim ) {
+            if( reach_view && action == "AIM" ) {
+                action = "QUIT";
+            }
+            if( mode == TargetMode::Throw || reach_view ) {
+                if( fp3d_compositor::aiming::menu_open() ) {
+                    fp3d_compositor::aiming::set_menu_open( false );
+                }
+                if( action != "FIRE" && action != "QUIT" ) {
+                    if( reach_view ) {
+                        const auto picked = reach_pick();
+                        set_cursor_pos( picked ? here.get_bub( *picked ) : src );
+                    }
+                    continue;
+                }
+            }
             if( fp3d_compositor::aiming::menu_open() ) {
                 if( action == "QUIT" ) {
                     fp3d_compositor::aiming::set_menu_open( false );
                 }
                 continue;
             }
-            const auto target = fp3d_compositor::firing_target( range );
+            const auto target = reach_view ? reach_pick() : fp3d_compositor::firing_target( range );
             set_cursor_pos( target ? here.get_bub( *target ) : src );
             update_status();
             // Never use the native grid cursor or snap-to-target in a reticle view.
@@ -3049,7 +3096,7 @@ target_handler::trajectory target_ui::run()
                 continue;
             }
 #if defined(TILES) && defined(ENABLE_FP3D)
-            if( reticle_aim ) {
+            if( reticle_aim && mode == TargetMode::Fire ) {
                 apply_aim_turning_penalty();
             }
 #endif

@@ -11,6 +11,7 @@
 #include "fp3d_input.h"
 #include "fp3d_materials.h"
 #include "fp3d_npc_dialogue.h"
+#include "fp3d_multiplayer.h"
 #include "fp3d_snapshot.h"
 #include "imgui/imgui.h"
 #include "imgui/imgui_stdlib.h"
@@ -134,9 +135,13 @@ void window::handle_action( std::string &action )
 }
 
 #if defined(_WIN32)
-void window::enable_free_dialogue()
+void window::enable_free_dialogue( bool enabled )
 {
-    free_dialogue = true;
+    free_dialogue = enabled;
+    if( !enabled ) {
+        editing_free_text = false;
+        free_state = free_status::idle;
+    }
 }
 
 const std::string &window::free_input() const
@@ -330,6 +335,13 @@ void window::draw_controls()
                                  ImGui::GetTime() - free_sent_at );
         } else if( draft.size() > fp3d_npc_dialogue::max_input_bytes ) {
             ImGui::TextDisabled( "%s", fp3d_ui::text( "Shorten your message.", "请缩短这句话。" ) );
+        } else if( const auto &room = fp3d_multiplayer::view();
+                   room.status == fp3d_multiplayer::connection::connected && !room.host ) {
+            ImGui::TextDisabled( "%s", free_state == free_status::failed ?
+                                 fp3d_ui::text( "No reply. Retry or ask the host to check API settings.",
+                                         "未收到回复。请重试或让房主检查 API 设置。" ) :
+                                 fp3d_ui::text( "Free dialogue uses the host's API.",
+                                         "自由对话会将输入发送给房主的 API 服务商。" ) );
         } else if( free_state == free_status::failed ) {
             ImGui::TextDisabled( "%s", fp3d_ui::text( "No reply. Check the API settings or try again.",
                                  "未收到回复。请检查 API 设置或重试。" ) );

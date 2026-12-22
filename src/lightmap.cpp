@@ -381,7 +381,8 @@ void map::build_sunlight_cache( int pzlev )
             const auto &this_transparency_cache = map_cache.transparency_cache;
             fully_inside = true; // recalculate
 
-            for( int x = 0; x < MAPSIZE_X; ++x ) {
+            // Once both flags are false the remaining tiles cannot change them.
+            for( int x = 0; x < MAPSIZE_X && ( fully_outside || fully_inside ); ++x ) {
                 for( int y = 0; y < MAPSIZE_Y; ++y ) {
                     // && semantics below is important, we want to skip the evaluation if possible, do not replace with &=
 
@@ -423,7 +424,26 @@ void map::build_sunlight_cache( int pzlev )
         // Fall back to minimal light level if we don't find anything.
         std::fill_n( &lm[0][0], MAPSIZE_X * MAPSIZE_Y, four_quadrants( inside_light_level ) );
 
+        // A complete row of floors blocks the center and its north/south
+        // neighbors. With both adjacent rows sealed too, the initial indoor
+        // fill is already final. Retain exact quadrant order near openings.
+        const auto sealed = [&]( int x ) {
+            if( x < 0 || x >= MAPSIZE_X ) {
+                return true;
+            }
+            const auto &row = prev_floor_cache[x];
+            return std::find( row.begin(), row.end(), false ) == row.end();
+        };
+        bool left_sealed = true;
+        bool center_sealed = sealed( 0 );
         for( int x = 0; x < MAPSIZE_X; ++x ) {
+            const bool right_sealed = sealed( x + 1 );
+            const bool blocked = left_sealed && center_sealed && right_sealed;
+            left_sealed = center_sealed;
+            center_sealed = right_sealed;
+            if( blocked ) {
+                continue;
+            }
             for( int y = 0; y < MAPSIZE_Y; ++y ) {
                 // Check center, then four adjacent cardinals.
                 for( int i = 0; i < 5; ++i ) {
@@ -435,6 +455,10 @@ void map::build_sunlight_cache( int pzlev )
                         continue;
                     }
 
+                    // Solid floors block this ray independently of weather or light.
+                    if( prev_floor_cache[prev.x][prev.y] ) {
+                        continue;
+                    }
                     float prev_light_max;
                     float prev_transparency = prev_transparency_cache[prev.x][prev.y];
                     // This is pretty gross, this cancels out the per-tile transparency effect
@@ -444,7 +468,6 @@ void map::build_sunlight_cache( int pzlev )
                     }
 
                     if( prev_transparency > LIGHT_TRANSPARENCY_SOLID &&
-                        !prev_floor_cache[prev.x][prev.y] &&
                         ( prev_light_max = prev_lm[prev.x][prev.y].max() ) > 0.0 ) {
                         const float light_level = clamp( prev_light_max * LIGHT_TRANSPARENCY_OPEN_AIR / prev_transparency,
                                                          inside_light_level, prev_light_max );
@@ -518,6 +541,13 @@ void map::generate_lightmap( const int zlev )
     }
 
     std::vector<std::pair<tripoint_bub_ms, float>> lm_override;
+    // Fully indoor levels have no outside neighbor to project through an
+    // opening. Check the actual cache including vehicle and map edits.
+    bool has_outside = zlev >= 0;
+    for( int x = 0; !has_outside && x < MAPSIZE_X; ++x ) {
+        const auto &row = outside_cache[x];
+        has_outside = std::find( row.begin(), row.end(), true ) != row.end();
+    }
     // Traverse the submaps in order
     for( int smx = 0; smx < my_MAPSIZE; ++smx ) {
         for( int smy = 0; smy < my_MAPSIZE; ++smy ) {
@@ -527,12 +557,20 @@ void map::generate_lightmap( const int zlev )
                 continue;
             }
 
+            // Uniform submaps have no fields or items and only null furniture.
+            // Preserve all emitter and override processing on populated blocks.
+            if( !has_outside && cur_submap->is_uniform() &&
+                cur_submap->get_ter( point_sm_ms::zero )->light_emitted <= 0 &&
+                cur_submap->get_furn( point_sm_ms::zero )->light_emitted <= 0 ) {
+                continue;
+            }
             for( int sx = 0; sx < SEEX; ++sx ) {
                 for( int sy = 0; sy < SEEY; ++sy ) {
                     const point_bub_ms p2( sx + smx * SEEX, sy + smy * SEEY );
                     const tripoint_bub_ms p( p2, zlev );
                     // Project light into any openings into buildings.
-                    if( !outside_cache[p.x()][p.y()] || ( !top_floor && prev_floor_cache[p.x()][p.y()] ) ) {
+                    if( has_outside && ( !outside_cache[p.x()][p.y()] ||
+                                          ( !top_floor && prev_floor_cache[p.x()][p.y()] ) ) ) {
                         // Apply light sources for external/internal divide
                         for( int i = 0; i < 4; ++i ) {
                             point_bub_ms neighbour = p.xy() + point( dir_x[i], dir_y[i] );

@@ -540,7 +540,8 @@ class cata_tiles
         bool draw_peer_tile( ImDrawList &list, const std::string &id, float x, float y,
                              float size, bool left, lit_level light, bool night_vision,
                              const ImVec2 *cursor = nullptr,
-                             TILE_CATEGORY category = TILE_CATEGORY::NONE, uint64_t entity_id = 0 ) const;
+                             TILE_CATEGORY category = TILE_CATEGORY::NONE, uint64_t entity_id = 0,
+                             int connections = -1, int rotation_override = -1 ) const;
         std::vector<std::string> peer_layers( const Character &who );
 #endif
         // Resolve logical appearance layers against this renderer's active tileset.
@@ -725,6 +726,7 @@ class cata_tiles
         bool draw_item_highlight( const tripoint_bub_ms &pos, int &height_3d );
 
     public:
+        static int furniture_alignment( int walls, bool workbench, bool has_rotate_group );
         static void get_rotation_and_subtile( char val, char rot_to, int &rota, int &subtile );
         // Animation layers
         void init_explosion( const tripoint_bub_ms &p, int radius );

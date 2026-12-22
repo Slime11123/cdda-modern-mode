@@ -22,6 +22,7 @@
 #include "realtime_guest_work.h"
 #include "realtime_fling.h"
 #include "realtime_session.h"
+#include "reach_feedback.h"
 #include "realtime_survey.h"
 #include "realtime_vehicle.h"
 #include "safe_reference.h"
@@ -116,6 +117,7 @@ class native_player_simulation : public simulation
         std::optional<float> local_attack_progress() const;
         std::optional<float> interaction_progress() const;
         std::optional<float> guest_attack_progress( player_id endpoint ) const;
+        modern_reach::feedback reach_feedback( player_id endpoint ) const;
         std::optional<std::chrono::milliseconds> estimated_activity_time() const;
         std::optional<std::chrono::milliseconds> guest_activity_time( player_id endpoint );
         work_status work_for( const avatar &who ) const;
@@ -177,6 +179,8 @@ class native_player_simulation : public simulation
         };
         std::optional<encounter_request> current_encounter() const;
         bool answer_encounter( std::uint64_t sequence, mattack::response answer );
+        std::uint64_t guest_water_request( player_id endpoint ) const;
+        void answer_guest_water( player_id endpoint, std::uint64_t serial, bool accept );
         std::optional<tripoint_abs_ms> take_water_request();
         void answer_water_request( const tripoint_abs_ms &target, bool accepted );
 
@@ -246,6 +250,7 @@ class native_player_simulation : public simulation
         void advance_npc_work( npc &person, std::chrono::milliseconds elapsed );
         void advance_npc_walk( npc &person, npc_timing &timing, std::chrono::milliseconds elapsed );
         struct combat_state {
+            std::optional<float> fuse_progress( const avatar &who ) const;
             std::chrono::milliseconds next_attack{};
             std::optional<std::chrono::milliseconds> attack_started;
             item_location raised_weapon;
@@ -253,6 +258,7 @@ class native_player_simulation : public simulation
             double aim_moves = 0.0;
             std::optional<std::array<double, 2>> last_aim_camera;
             int pending_shots = 0;
+            modern_reach::feedback reach;
             void lower();
         };
         void update_combat( avatar &attacker, map &area, entity_id source, combat_state &state,
@@ -263,7 +269,7 @@ class native_player_simulation : public simulation
                               std::chrono::milliseconds elapsed );
         void complete_instant_activity();
         std::optional<std::chrono::milliseconds> update_melee( avatar &attacker, map &area,
-                entity_id source, const combat_intent &input );
+                entity_id source, const combat_intent &input, combat_state &state, bool swing );
         void update_ranged( avatar &attacker, map &area, entity_id source, combat_state &state,
                             const combat_intent &input, const item_location &weapon,
                             std::chrono::milliseconds elapsed );
@@ -324,6 +330,14 @@ class native_player_simulation : public simulation
             std::int64_t work_credit = 0;
             std::uint64_t work_id = 0;
             work_pace pace = {};
+            struct swim_prompt {
+                std::optional<tripoint_abs_ms> target = {};
+                tripoint_abs_ms origin = {};
+                std::uint64_t serial = 0;
+                std::chrono::milliseconds until{};
+                bool accepted = false;
+                bool declined = false;
+            } water = {};
             double stride = 0;
             double effort = 0;
             std::deque<tripoint_abs_ms> route = {};

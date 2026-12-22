@@ -4,9 +4,15 @@
 
 class avatar;
 class Character;
+class Creature;
 
 namespace realtime
 {
+// Coalesce pellets and simultaneous contacts into one flash for the attacker.
+void record_attack_contact( const Creature *source, const Creature &target );
+bool guest_hit_pending( const avatar &recipient );
+void consume_guest_hit( const avatar &recipient );
+
 // Only an attached guest has a channel. Notices are discarded when that body leaves.
 void queue_guest_notice( const avatar &recipient, const std::string &text );
 const std::string *guest_notice( const avatar &recipient );

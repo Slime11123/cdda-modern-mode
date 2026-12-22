@@ -92,14 +92,16 @@ constexpr std::array<name, panel_count> names = {{
         { "vehicle", "Driving Info", "驾驶信息" },
         { "chat", "Multiplayer Chat", "联机聊天" },
         { "latency", "Network Latency", "网络延迟" },
-        { "interaction", "Interaction Hint", "交互提示" }
+        { "interaction", "Interaction Hint", "交互提示" },
+        { "attack_mode", "Attack Mode", "攻击模式" },
+        { "player_marker", "Other Player Markers", "其他玩家标志" }
     }};
 constexpr std::array<const char *, panel_count> scale_options = {{
     "FP3D_HUD_MAP_SCALE", "FP3D_HUD_BODY_SCALE", "FP3D_HUD_EFFECTS_SCALE",
     "FP3D_HUD_COMPASS_SCALE", "FP3D_HUD_TIME_SCALE", "FP3D_HUD_MISSION_SCALE",
     "FP3D_HUD_STATUS_SCALE", "FP3D_HUD_LOG_SCALE", "FP3D_HUD_HOTBAR_SCALE",
     "FP3D_HUD_HOTBAR_SCALE", "FP3D_HUD_TARGET_SCALE", "FP3D_HUD_ACTIVITY_SCALE",
-    "FP3D_HUD_VEHICLE_SCALE", nullptr, nullptr, nullptr
+    "FP3D_HUD_VEHICLE_SCALE", nullptr, nullptr, nullptr, nullptr, nullptr
 }};
 bool valid_scale( int percent )
 {
@@ -159,12 +161,13 @@ bool rect::contains( int px, int py ) const
 
 bool layout::custom( panel id ) const
 {
-    return positions[static_cast<int>( id )].has_value();
+    return movable( id ) && positions[static_cast<int>( id )].has_value();
 }
 
 rect layout::place( panel id, rect fallback, rect area ) const
 {
-    if( const auto &value = positions[static_cast<int>( id )] ) {
+    if( custom( id ) ) {
+        const auto &value = positions[static_cast<int>( id )];
         fallback.x = area.x + static_cast<int>( std::lround( value->x *
                      std::max( 0, area.w - fallback.w ) ) );
         fallback.y = area.y + static_cast<int>( std::lround( value->y *
@@ -175,6 +178,9 @@ rect layout::place( panel id, rect fallback, rect area ) const
 
 void layout::move( panel id, rect box, rect area, int x, int y )
 {
+    if( !movable( id ) ) {
+        return;
+    }
     const auto axis = []( int pixel, int start, int available ) {
         return available > 0 ? std::clamp( static_cast<float>( pixel - start ) / available,
                                            0.f, 1.f ) : 0.f;
@@ -188,10 +194,11 @@ void layout::write( std::ostream &stream ) const
     JsonOut out( stream );
     out.start_object();
     out.member( "version", 1 );
+    out.member( "show_player_markers", show_player_markers );
     out.member( "positions" );
     out.start_array();
     for( int i = 0; i < panel_count; ++i ) {
-        if( positions[i] ) {
+        if( custom( static_cast<panel>( i ) ) ) {
             out.start_array();
             out.write( names[i].id );
             out.write( positions[i]->x );
@@ -224,6 +231,7 @@ bool layout::read( std::istream &stream )
             return false;
         }
         layout next;
+        next.show_player_markers = object.get_bool( "show_player_markers", true );
         for( const JsonArray row : object.get_array( "positions" ) ) {
             if( row.size() != 3 ) {
                 return false;
@@ -233,7 +241,8 @@ bool layout::read( std::istream &stream )
             [&]( const auto &entry ) { return id == entry.id; } );
             const float x = row.get_float( 1 );
             const float y = row.get_float( 2 );
-            if( found != names.end() && std::isfinite( x ) && std::isfinite( y ) &&
+            if( found != names.end() && movable( static_cast<panel>( found - names.begin() ) ) &&
+                std::isfinite( x ) && std::isfinite( y ) &&
                 x >= 0.f && x <= 1.f && y >= 0.f && y <= 1.f ) {
                 next.positions[found - names.begin()] = anchor{ x, y };
             }

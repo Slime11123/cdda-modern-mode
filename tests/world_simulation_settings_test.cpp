@@ -39,6 +39,7 @@
 #include "item_components.h"
 #include "json.h"
 #include "json_loader.h"
+#include "realtime_fuse.h"
 #include "item_location.h"
 #include "item_contents.h"
 #include "item_pocket.h"
@@ -7498,6 +7499,99 @@ TEST_CASE( "realtime_haul_follows_committed_tile_crossings", "[realtime_native][
     CHECK( you.get_moves() == 125 );
 }
 
+TEST_CASE( "realtime_foot_ramps_cross_both_ways", "[realtime_native][foot_ramp]" )
+{
+    using namespace realtime;
+    restore_on_out_of_scope restore_calendar( calendar::turn );
+    clear_avatar();
+    clear_map();
+    set_time_to_day();
+    auto &here = get_map();
+    auto &host = get_avatar();
+    const int role = GENERATE( 0, 1, 2 ); // solo, host with guest, guest
+    const std::string prefix = GENERATE( "t_ramp_", "t_sidewalk_ramp_", "t_earth_ramp_",
+                                        "t_concrete_ramp_", "t_railroad_ramp_" );
+    CAPTURE( role, prefix );
+    const tripoint_bub_ms low( 65, 65, 0 );
+    const auto high = low + tripoint::east;
+    const auto top = high + tripoint::above;
+    const auto start = here.get_abs( low );
+    const auto landing = here.get_abs( top );
+    const auto other = low + tripoint::north * 3;
+    const auto spectator = here.get_abs( other );
+    const on_out_of_scope reset( [&] {
+        if( here.get_abs_sub().z() != 0 ) {
+            g->vertical_shift( 0 );
+        }
+        host.setpos( here, low );
+        g->set_safe_mode( SAFE_MODE_ON );
+    } );
+    here.ter_set( low, ter_str_id( prefix + "up_low" ) );
+    here.ter_set( high, ter_str_id( prefix + "up_high" ) );
+    here.ter_set( low + tripoint::above, ter_str_id( prefix + "down_low" ) );
+    here.ter_set( top, ter_str_id( prefix + "down_high" ) );
+    here.ter_set( top + tripoint::east, ter_id( "t_pavement" ) );
+    host.setpos( here, role == 2 ? other : low );
+    avatar guest;
+    guest.set_body();
+    guest.normalize();
+    guest.setID( character_id( 82132 ) );
+    guest.setpos( here, role == 2 ? low : other );
+    here.build_map_cache( 0, true );
+    here.build_map_cache( 1, true );
+    native_player_simulation sim( *g, here, host, get_creature_tracker(), get_weather(),
+                                  get_timed_events(), get_scent(), player_id{ 1 }, 30 );
+    const player_id remote{ 2 };
+    if( role ) {
+        REQUIRE( sim.attach_guest( remote, guest, 0 ) );
+    }
+    const on_out_of_scope detach( [&] {
+        if( role ) {
+            sim.detach_guest( remote );
+        }
+    } );
+    avatar &walker = role == 2 ? guest : host;
+    player_command move;
+    const auto walk = [&]( int dx, tripoint_abs_ms goal ) {
+        move.movement.x = dx;
+        for( int i = 0; i < 25 && walker.pos_abs() != goal; ++i ) {
+            ++move.sequence;
+            sim.step( 50ms, { { role == 2 ? remote : player_id{ 1 }, move } } );
+        }
+    };
+    SECTION( "bridge deck and return" ) {
+        walk( 1, landing );
+        REQUIRE( walker.pos_abs() == landing );
+        CHECK( here.get_abs_sub().z() == ( role == 2 ? 0 : 1 ) );
+        if( role ) {
+            CHECK( ( role == 2 ? host : guest ).pos_abs() == spectator );
+            CHECK( sim.guest_map( remote ).get_abs_sub().z() == guest.posz() );
+        }
+        walk( 1, landing + tripoint::east );
+        REQUIRE( walker.pos_abs() == landing + tripoint::east );
+        walk( -1, start );
+        CHECK( walker.pos_abs() == start );
+        CHECK( here.get_abs_sub().z() == 0 );
+    }
+    SECTION( "another player occupies the landing" ) {
+        avatar blocker;
+        blocker.set_body();
+        blocker.normalize();
+        blocker.setID( character_id( 82133 ) );
+        blocker.setpos( here, top );
+        REQUIRE( sim.attach_guest( player_id{ 3 }, blocker, 0 ) );
+        const on_out_of_scope release( [&] { sim.detach_guest( player_id{ 3 } ); } );
+        walk( 1, landing );
+        CHECK( walker.pos_abs() == start );
+        CHECK( blocker.pos_abs() == landing );
+    }
+    SECTION( "solid landing blocks the crossing" ) {
+        here.ter_set( top, ter_id( "t_wall" ) );
+        walk( 1, landing );
+        CHECK( walker.pos_abs() == start );
+    }
+}
+
 TEST_CASE( "realtime_water_entry_requires_a_choice_before_swimming", "[realtime_native][swimming]" )
 {
     using namespace realtime;
@@ -12543,6 +12637,179 @@ TEST_CASE( "realtime_ranged_skill_increases_aim_progress_and_accuracy",
     CHECK( trained[0] > novice[0] );
     CHECK( trained[1] < novice[1] );
     CHECK( trained[2] < novice[2] );
+}
+
+TEST_CASE( "explosive_timer_sources_share_realtime_seconds", "[modern_throw]" )
+{
+    restore_on_out_of_scope restore_calendar( calendar::turn );
+    WORLD custom( "fuse sources" );
+    restore_on_out_of_scope restore_world( world_generator->active_world );
+    world_generator->active_world = &custom;
+    const int minutes = GENERATE( 0, 1, 30, 50, 1440 );
+    CAPTURE( minutes );
+    if( minutes ) {
+        custom.load_options( json_loader::from_string( R"([
+            {"name":"WORLD_SIMULATION_MODE","value":"modern_realtime"},
+            {"name":"REALTIME_DAY_MINUTES","value":")" + std::to_string( minutes ) + R"("}
+        ])" ).get_array() );
+    }
+    const auto expected = [&]( int seconds ) {
+        return time_duration::from_turns( minutes ? ( seconds * 1440 + minutes - 1 ) / minutes : seconds );
+    };
+    item c4( itype_id( "c4" ) );
+    c4.convert( itype_id( "c4armed" ) );
+    CHECK( c4.countdown_point - calendar::turn == expected( 6 ) );
+    realtime_fuse::start( c4, 17_seconds, true );
+    CHECK( c4.countdown_point - calendar::turn == expected( 17 ) );
+    item grenade( itype_id( "grenade_act" ) );
+    CHECK( grenade.countdown_point - calendar::turn == expected( 5 ) );
+    item flare( itype_id( "sigflare_lit" ) );
+    CHECK( flare.countdown_point - calendar::turn == 60_seconds );
+    for( const auto &id : { "mininuke_act", "flashbang_act", "grenade_emp_act", "pipebomb_act",
+                            "grenade_inc_act", "firecracker_act" } ) {
+        CAPTURE( id );
+        item obj{ itype_id( id ) };
+        obj.active = true;
+        realtime_fuse::start( obj, 7_seconds );
+        CHECK( obj.countdown_point - calendar::turn == expected( 7 ) );
+        const auto deadline = obj.countdown_point;
+        calendar::turn += 1_seconds;
+        std::ostringstream data;
+        JsonOut writer( data );
+        obj.serialize( writer );
+        item loaded;
+        loaded.deserialize( json_loader::from_string( data.str() ).get_object() );
+        CHECK( loaded.countdown_point == deadline );
+    }
+    item legacy( itype_id( "c4armed" ) );
+    legacy.active = true;
+    legacy.erase_var( "modern_fuse_turns" );
+    legacy.countdown_point = calendar::turn + 4_seconds;
+    realtime_fuse::restore( legacy );
+    realtime_fuse::restore( legacy );
+    CHECK( legacy.countdown_point - calendar::turn == expected( 4 ) );
+    if( minutes ) {
+        item pack( itype_id( "firecracker_pack_act" ) );
+        realtime_fuse::start( pack, 27_seconds, true );
+        pack.active = true;
+        CHECK( pack.countdown_point - calendar::turn == expected( 2 ) );
+        calendar::turn += expected( 2 ) - 1_seconds;
+        const auto pos = get_avatar().pos_bub( get_map() );
+        CHECK_FALSE( pack.process( get_map(), nullptr, pos ) );
+        CHECK( pack.get_var( "pack_remaining", 0 ) == 25 );
+        calendar::turn += 1_seconds;
+        CHECK_FALSE( pack.process( get_map(), nullptr, pos ) );
+        const int after = pack.get_var( "pack_remaining", 0 );
+        CHECK( after < 25 );
+        CHECK_FALSE( pack.process( get_map(), nullptr, pos ) );
+        CHECK( pack.get_var( "pack_remaining", 0 ) == after );
+        bool finished = false;
+        for( int batch = 0; batch < 7 && !finished; ++batch ) {
+            calendar::turn += expected( 1 );
+            finished = pack.process( get_map(), nullptr, pos );
+        }
+        CHECK( finished );
+        CHECK( pack.get_var( "pack_remaining", -1 ) == 0 );
+    }
+}
+
+TEST_CASE( "throwable_fuse_survives_authoritative_throw", "[modern_throw]" )
+{
+    using namespace realtime;
+    restore_on_out_of_scope restore_calendar( calendar::turn );
+    on_out_of_scope restore_safe_mode( []() { g->set_safe_mode( SAFE_MODE_ON ); } );
+    clear_map();
+    clear_avatar();
+    set_time_to_day();
+    scoped_weather_override clear_weather( WEATHER_CLEAR );
+    map &here = get_map();
+    avatar &host = get_avatar();
+    const tripoint_bub_ms start( 65, 65, 0 );
+    host.setpos( here, start );
+    WORLD custom( "throw timers" );
+    restore_on_out_of_scope restore_world( world_generator->active_world );
+    world_generator->active_world = &custom;
+    const int role = GENERATE( 0, 1, 2, 3 );
+    CAPTURE( role );
+    if( role != 0 ) {
+        custom.load_options( json_loader::from_string( R"([
+            {"name":"WORLD_SIMULATION_MODE","value":"modern_realtime"},
+            {"name":"REALTIME_DAY_MINUTES","value":"30"}
+        ])" ).get_array() );
+    }
+    avatar guest;
+    guest.set_body();
+    guest.normalize();
+    guest.setID( character_id( 81523 ) );
+    guest.setpos( here, start + point( 0, 4 ) );
+    here.build_map_cache( 0, true );
+    avatar &who = role == 3 ? guest : host;
+    const bool dynamite = role == 1 && GENERATE( false, true );
+    if( dynamite ) {
+        who.wear_item( item( itype_id( "backpack" ) ) );
+        item lighter( itype_id( "lighter" ) );
+        lighter.ammo_set( itype_id( "butane" ), 6 );
+        REQUIRE( who.i_add( lighter ) );
+    }
+    who.set_wielded_item( item( itype_id( dynamite ? "dynamite" : "grenade" ) ) );
+    if( role == 0 ) {
+        who.invoke_item( &*who.get_wielded_item(), "transform", who.pos_bub( here ) );
+        REQUIRE( who.get_wielded_item() );
+        CHECK( who.get_wielded_item()->countdown_point - calendar::turn == 5_seconds );
+        return;
+    }
+    native_player_simulation sim( *g, here, host, get_creature_tracker(), get_weather(),
+                                  get_timed_events(), get_scent(), player_id{ 1 }, 30 );
+    if( role >= 2 ) {
+        REQUIRE( sim.attach_guest( player_id{ 2 }, guest, 0 ) );
+    }
+    const player_id sender{ role == 3 ? 2u : 1u };
+    const auto bar = [&] {
+        return role == 3 ? sim.guest_attack_progress( sender ) : sim.local_attack_progress();
+    };
+    CHECK_FALSE( bar() );
+    const auto origin = who.pos_abs();
+    player_command command;
+    command.sequence = 1;
+    command.combat.aim_held = true;
+    command.combat.aim_point = world_position{ origin.x() + 4.5, origin.y() + .5, origin.z() };
+    sim.step( 50ms, { { sender, command } } );
+    const auto reticle = [&] {
+        return role == 3 ? sim.guest_steadiness( sender ) : sim.aim_steadiness();
+    };
+    REQUIRE( reticle() );
+    REQUIRE( who.get_wielded_item() );
+    const itype_id active_id( dynamite ? "dynamite_act" : "grenade_act" );
+    REQUIRE( who.get_wielded_item()->typeId() == active_id );
+    const auto deadline = who.get_wielded_item()->countdown_point;
+    CHECK( deadline - calendar::turn == ( dynamite ? 960_seconds : 240_seconds ) );
+    REQUIRE( bar() );
+    const float first = *bar();
+    ++command.sequence;
+    command.combat.aim_held = false;
+    sim.step( 50ms, { { sender, command } } );
+    CHECK_FALSE( reticle() );
+    REQUIRE( who.get_wielded_item() );
+    REQUIRE( bar() );
+    CHECK( *bar() < first );
+    CHECK( who.get_wielded_item()->countdown_point == deadline );
+    ++command.sequence;
+    command.combat.aim_held = true;
+    command.combat.primary_pressed = true;
+    sim.step( 50ms, { { sender, command } } );
+    CHECK_FALSE( reticle() );
+    REQUIRE_FALSE( who.get_wielded_item() );
+    CHECK_FALSE( bar() );
+    int landed = 0;
+    for( const auto &pos : here.points_in_radius( who.pos_bub( here ), 12 ) ) {
+        for( const item &it : here.i_at( pos ) ) {
+            if( it.typeId() == active_id ) {
+                ++landed;
+                CHECK( it.countdown_point == deadline );
+            }
+        }
+    }
+    CHECK( landed == 1 );
 }
 
 TEST_CASE( "a_realtime_firearm_aims_fires_and_lowers_without_an_aim_activity", "[realtime_ranged]" )

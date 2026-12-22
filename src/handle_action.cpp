@@ -1,3 +1,5 @@
+#include "modern_throw.h"
+#include "modern_reach.h"
 #include "game.h" // IWYU pragma: associated
 #if defined(ENABLE_FP3D)
 #include "cata_scope_helpers.h"
@@ -10,6 +12,7 @@
 #include "fp3d_interaction.h"
 #include "fp3d_panel_input.h"
 #include "fp3d_melee_activity.h"
+#include "fp3d_reach.h"
 #if defined(TILES)
 #include "cata_imgui.h"
 #include "fp3d_hud.h"
@@ -2117,7 +2120,15 @@ static void reach_attack( avatar &you )
     }
 
     if( !traj.empty() ) {
+#if defined(TILES) && defined(ENABLE_FP3D)
+        const int before = you.get_moves();
+#endif
         you.reach_attack( traj.back() );
+#if defined(TILES) && defined(ENABLE_FP3D)
+        if( you.get_moves() < before && fp3d_compositor::view_3d() && !fp3d_compositor::overhead() ) {
+            modern_reach::play_thrust();
+        }
+#endif
     }
     g->reenter_fullscreen();
 }
@@ -3561,11 +3572,18 @@ bool game::do_regular_action( action_id &act, avatar &player_character,
 
         case ACTION_FIRE:
 #if defined(ENABLE_FP3D)
+            if( ( fp3d_compositor::view_3d() || fp3d_compositor::modern_2d_world() ) &&
+                modern_reach::throw_on_aim( player_character, player_character.get_wielded_item() ) ) {
+                avatar_action::plthrow_wielded( player_character );
+                break;
+            }
             if( fp3d_compositor::controls() == fp3d_input::mode::first_person_3d &&
                 !fp3d_compositor::overhead() ) {
                 const item_location weapon = player_character.get_wielded_item();
-                if( weapon && weapon->is_gun() && !weapon->is_gunmod() &&
-                    weapon->gun_current_mode() && !weapon->gun_current_mode().melee() ) {
+                if( modern_reach::range( player_character, weapon ) ) {
+                    fire();
+                } else if( weapon && weapon->is_gun() && !weapon->is_gunmod() &&
+                           weapon->gun_current_mode() && !weapon->gun_current_mode().melee() ) {
                     fire( fp3d_compositor::firing_target( weapon->gun_current_mode()->gun_range() ) );
                 } else {
                     fp3d_interaction::fire( player_character, here );
@@ -4447,8 +4465,13 @@ bool game::handle_action()
                 }
             } else if( act == ACTION_SEC_SELECT ) {
 #if defined(ENABLE_FP3D)
-                if( fp3d_compositor::controls() == fp3d_input::mode::modern_2d ||
-                    fp3d_compositor::overhead() ) {
+                if( ( fp3d_compositor::modern_2d_world() || fp3d_compositor::overhead() ) &&
+                    modern_reach::throw_on_aim( player_character, player_character.get_wielded_item() ) ) {
+                    act = ACTION_THROW_WIELDED;
+                    player_character.clear_destination();
+                    destination_preview.clear();
+                } else if( fp3d_compositor::controls() == fp3d_input::mode::modern_2d ||
+                           fp3d_compositor::overhead() ) {
                     if( !context_target ) {
                         context_target = fp3d_interaction::tile_target( *mouse_target, player_character, here );
                     }

@@ -59,6 +59,7 @@ class admission_server
     private:
         struct active_guest;
         bool life_changed = false;
+        std::chrono::steady_clock::time_point life_save_due{};
         std::optional<tripoint_abs_ms> respawn_origin;
         bool legacy_start = false;
         bool ensure_item_index();

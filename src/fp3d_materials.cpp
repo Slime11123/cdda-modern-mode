@@ -228,7 +228,7 @@ bool paint( int index, const SDL_Rect &slot, bool *opaque = nullptr, double angl
 }
 
 bool paint_trimmed( SDL_Renderer *renderer, const SDL_Rect &slot, Uint8 *pixels, int width,
-                    int height, bool ground_aligned = false, float *aspect = nullptr )
+                    int height, bool ground_aligned = false, float *aspect = nullptr, int inset = 2 )
 {
     int left = width;
     int top = height;
@@ -258,11 +258,12 @@ bool paint_trimmed( SDL_Renderer *renderer, const SDL_Rect &slot, Uint8 *pixels,
     SDL_SetRenderDrawColor( renderer, 0, 0, 0, 0 );
     RenderFillRectPixels( renderer, &slot );
     const SDL_Rect source{ left, top, right - left + 1, bottom - top + 1 };
-    const float scale = ( slot_size - 4.f ) / std::max( source.w, source.h );
+    const int span = slot_size - 2 * inset;
+    const float scale = static_cast<float>( span ) / std::max( source.w, source.h );
     // Fitted actors use the whole slot. Their billboard restores this aspect.
-    const int w = aspect ? slot_size - 4 : std::max( 1, static_cast<int>( source.w * scale ) );
-    const int h = aspect ? slot_size - 4 : std::max( 1, static_cast<int>( source.h * scale ) );
-    const int y = ground_aligned ? slot_size - 2 - h : ( slot_size - h ) / 2;
+    const int w = aspect ? span : std::max( 1, static_cast<int>( source.w * scale ) );
+    const int h = aspect ? span : std::max( 1, static_cast<int>( source.h * scale ) );
+    const int y = ground_aligned ? slot_size - inset - h : ( slot_size - h ) / 2;
     const SDL_Rect dest{ slot.x + ( slot_size - w ) / 2, slot.y + y, w, h };
     const bool painted = RenderTexturePixels( renderer, cropped.get(), &source, &dest ) == 0;
     if( painted && aspect ) {
@@ -355,13 +356,23 @@ void remove_baked_tree_shadow( SDL_Renderer *renderer, const SDL_Rect &slot, boo
     }
 }
 
-bool paint_native_badge( int index, const SDL_Rect &slot )
+bool paint_native_badge( int index, const SDL_Rect &slot, int inset = 2, int background = -1 )
 {
     const texture *sprite = index < 0 ? nullptr : selected->get_tile( index );
     if( !sprite ) {
         return false;
     }
-    const auto [width, height] = sprite->dimension();
+    const auto [fg_w, fg_h] = sprite->dimension();
+    const texture *back = background >= 0 ? selected->get_tile( background ) : nullptr;
+    const auto [bg_w, bg_h] = back ? back->dimension() : sprite->dimension();
+    if( fg_w <= 0 || fg_h <= 0 || bg_w <= 0 || bg_h <= 0 ) {
+        return false;
+    }
+    // Normal tile icons fit each layer into the same square. Preserve their
+    // relative placement even when a pack mixes wide and tall source tiles.
+    const bool mixed = back && ( fg_w != bg_w || fg_h != bg_h );
+    const int width = mixed ? std::max( { fg_w, fg_h, bg_w, bg_h } ) : fg_w;
+    const int height = mixed ? width : fg_h;
     SDL_Renderer *renderer = renderer_owner->get();
     SDL_Texture_Ptr native( SDL_CreateTexture( renderer, SDL_PIXELFORMAT_RGBA32,
                             SDL_TEXTUREACCESS_TARGET, width, height ) );
@@ -382,13 +393,19 @@ bool paint_native_badge( int index, const SDL_Rect &slot )
         const SDL_Rect full{ 0, 0, width, height };
         // A badge may occupy only three source pixels, including a one-pixel
         // stroke. Crop at native resolution before downscaling that canvas.
-        if( !SDL_RenderClear( renderer ) ||
-            sprite->render_copy_ex( *renderer_owner, &full, 0, nullptr, SDL_FLIP_NONE ) != 0 ||
+        const auto draw = [&]( const texture & art, int w, int h ) {
+            const int dest_w = mixed ? std::max( 1, width * w / std::max( w, h ) ) : width;
+            const int dest_h = mixed ? std::max( 1, height * h / std::max( w, h ) ) : height;
+            const SDL_Rect dest{ ( width - dest_w ) / 2, ( height - dest_h ) / 2, dest_w, dest_h };
+            return art.render_copy_ex( *renderer_owner, &dest, 0, nullptr, SDL_FLIP_NONE ) == 0;
+        };
+        if( !SDL_RenderClear( renderer ) || ( back && !draw( *back, bg_w, bg_h ) ) ||
+            !draw( *sprite, fg_w, fg_h ) ||
             ReadRenderPixels( renderer, &full, SDL_PIXELFORMAT_RGBA32, rgba.data(), width * 4 ) != 0 ) {
             return false;
         }
     }
-    return paint_trimmed( renderer, slot, rgba.data(), width, height );
+    return paint_trimmed( renderer, slot, rgba.data(), width, height, false, nullptr, inset );
 }
 
 // Use the alpha mask already loaded for picking, without a GPU readback.
@@ -1044,7 +1061,7 @@ gun_bench_image bench_icon( const std::string &id, const std::string &variant )
 }
 
 static SDL_Texture_Ptr make_icon( const tile_type *tile, const std::string &name,
-                                  bool vehicle_tile = false );
+                                  bool vehicle_tile = false, bool fit_effect = false );
 
 SDL_Texture_Ptr tileset_icon( const std::string &id )
 {
@@ -1064,8 +1081,20 @@ SDL_Texture_Ptr tileset_icon( const std::string &id )
     return make_icon( tile, name );
 }
 
+SDL_Texture_Ptr hud_effect_icon( const std::string &id )
+{
+    if( !selected || !renderer_owner || !*renderer_owner ) {
+        return {};
+    }
+    auto found = selected->find_tile_type_by_season( id, season );
+    if( !found ) {
+        return {};
+    }
+    return make_icon( &found->tile(), id, false, true );
+}
+
 static SDL_Texture_Ptr make_icon( const tile_type *tile, const std::string &name,
-                                  bool vehicle_tile )
+                                  bool vehicle_tile, bool fit_effect )
 {
     if( !tile ) {
         return {};
@@ -1104,10 +1133,17 @@ static SDL_Texture_Ptr make_icon( const tile_type *tile, const std::string &name
                              static_cast<int>( h * tile->pixelscale * sy ) };
         return paint( index, rect, nullptr, 0, true );
     };
-    const bool painted_bg = layer( sprites.background );
-    const bool painted_fg = layer( sprites.foreground );
-    if( !painted_bg && !painted_fg ) {
-        return {};
+    const bool fitted = fit_effect && ( sprites.foreground >= 0 ?
+                                        paint_native_badge( sprites.foreground, dest, 0, sprites.background ) :
+                                        paint_native_badge( sprites.background, dest, 0 ) );
+    if( !fitted ) {
+        const bool painted_bg = layer( sprites.background );
+        const bool painted_fg = layer( sprites.foreground );
+        if( !painted_bg && !painted_fg ) {
+            return {};
+        }
+    } else {
+        SDL_SetTextureScaleMode( icon.get(), SDL_SCALEMODE_NEAREST );
     }
     SDL_SetTextureBlendMode( icon.get(), SDL_BLENDMODE_BLEND );
     SDL_FlushRenderer( renderer );
@@ -1487,13 +1523,16 @@ struct material_cell_equal {
 };
 } // namespace
 
-void prepare( const fp3d_snapshot::scene_snapshot &scene, const fp3d_snapshot::cell *preview,
-              const fp3d_snapshot::sprite *pickup_item, bool iris_glass, bool iris_opaque,
-              bool iris_water_bed,
-              const std::vector<fp3d_horizons::visible_region> &horizons )
+static bool prepare_impl( const fp3d_snapshot::scene_snapshot &scene, const fp3d_snapshot::cell *preview,
+                          const fp3d_snapshot::sprite *pickup_item, bool iris_glass, bool iris_opaque,
+                          bool iris_water_bed,
+                          const std::vector<fp3d_horizons::visible_region> &horizons, bool resident_only )
 {
     if( !selected || !renderer_owner || !*renderer_owner || failed ) {
-        return;
+        return false;
+    }
+    if( resident_only && ( !atlas || season != scene.season ) ) {
+        return false;
     }
     if( season != scene.season ) {
         ++material_revision;
@@ -1806,6 +1845,9 @@ void prepare( const fp3d_snapshot::scene_snapshot &scene, const fp3d_snapshot::c
                 part.id == "plow" || part.id.find( "reaper" ) == 0 ||
                 part.id.find( "seed_drill" ) == 0 || part.id == "yoke_harness" ||
                 part.id == "tank_medium" || part.id.find( "wheel_mount" ) == 0 ) {
+                if( resident_only && !vehicle_colors.count( key ) ) {
+                    return false;
+                }
                 auto [color, inserted] = vehicle_colors.try_emplace( key );
                 if( inserted ) {
                     if( auto tile = resolve_vehicle_art( part ) ) {
@@ -1837,6 +1879,9 @@ void prepare( const fp3d_snapshot::scene_snapshot &scene, const fp3d_snapshot::c
     };
     const auto missing_priority = std::count_if( pending.begin(), pending.end(),
                                   [&]( const request &entry ) { return !resident( entry ); } );
+    if( resident_only && missing_priority ) {
+        return false;
+    }
     // Reclaim old entries when the current models cannot fit. Geometry using
     // the old UVs is invalidated before the reused slots are drawn again.
     if( slots.size() + missing_priority > max_slots ) {
@@ -2028,8 +2073,8 @@ void prepare( const fp3d_snapshot::scene_snapshot &scene, const fp3d_snapshot::c
             animation_aliases.emplace_back( base, std::move( first ) );
         }
     }
-    if( pending.empty() ) {
-        return;
+    if( resident_only || pending.empty() ) {
+        return pending.empty();
     }
     SDL_Renderer *renderer = renderer_owner->get();
     saved_renderer_state saved( renderer );
@@ -2039,14 +2084,14 @@ void prepare( const fp3d_snapshot::scene_snapshot &scene, const fp3d_snapshot::c
         if( !atlas ) {
             failed = true;
             DebugLog( D_WARNING, D_MAIN ) << "fp3d: material atlas unavailable: " << SDL_GetError();
-            return;
+            return false;
         }
         SDL_SetTextureBlendMode( atlas.get(), SDL_BLENDMODE_NONE );
         SDL_SetTextureScaleMode( atlas.get(), SDL_SCALEMODE_NEAREST );
     }
     if( !SDL_SetRenderTarget( renderer, atlas.get() ) ) {
         failed = true;
-        return;
+        return false;
     }
     SetLogicalRenderSize( renderer, 0, 0 );
     SetIntegerRenderScale( renderer, false );
@@ -2494,6 +2539,23 @@ void prepare( const fp3d_snapshot::scene_snapshot &scene, const fp3d_snapshot::c
     SDL_FlushRenderer( renderer );
     DebugLog( D_INFO, D_MAIN ) << "fp3d: material atlas slots=" << slots.size()
                                << ", added=" << pending.size() << ", missing=" << missing;
+    return true;
+}
+
+void prepare( const fp3d_snapshot::scene_snapshot &scene, const fp3d_snapshot::cell *preview,
+              const fp3d_snapshot::sprite *pickup_item, bool iris_glass, bool iris_opaque,
+              bool iris_water_bed,
+              const std::vector<fp3d_horizons::visible_region> &horizons )
+{
+    prepare_impl( scene, preview, pickup_item, iris_glass, iris_opaque, iris_water_bed, horizons, false );
+}
+
+bool scene_materials_resident( const fp3d_snapshot::scene_snapshot &scene,
+                               const std::vector<fp3d_horizons::visible_region> &horizons )
+{
+    // Only native requests here. The world builder separately validates the
+    // active pack's white, glass and water slots before reusing materials.
+    return prepare_impl( scene, nullptr, nullptr, false, false, false, horizons, true );
 }
 
 std::optional<std::array<float, 3>> vehicle_body_color( const std::string &key )

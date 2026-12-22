@@ -12,11 +12,28 @@ namespace fp3d_hit_marker
 {
 inline constexpr std::uint64_t duration_ms = 175;
 inline std::optional<std::uint64_t> last_hit;
+inline bool pending = false;
+
+inline void reset()
+{
+    pending = false;
+    last_hit.reset();
+}
 
 inline void confirm( bool local_player, unsigned int creature_hits, std::uint64_t now )
 {
     if( local_player && creature_hits > 0 ) {
         last_hit = now;
+    }
+}
+
+// Combat and turn processing may take longer than the entire flash. Start
+// its clock on presentation, once, even if several pellets connected.
+inline void begin_frame( bool three_d, std::uint64_t now )
+{
+    if( pending ) {
+        confirm( three_d, 1, now );
+        pending = false;
     }
 }
 

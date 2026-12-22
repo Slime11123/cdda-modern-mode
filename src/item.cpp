@@ -1,4 +1,6 @@
 #include "item.h"
+#include "realtime_fuse.h"
+#include "worldfactory.h"
 
 #include <algorithm>
 #include <array>
@@ -321,13 +323,58 @@ item::item() : bday( calendar::start_of_cataclysm )
     select_itype_variant();
 }
 
+static bool has_explosive_timer( const item &object )
+{
+    const auto &action = object.type->countdown_action;
+    return object.has_flag( flag_BOMB ) || object.has_flag( flag_id( "GRENADE" ) ) ||
+           ( action && ( dynamic_cast<const explosion_iuse *>( action.get_actor_ptr() ) ||
+                         action.get_type() == "GRENADE_INC_ACT" || action.get_type() == "GRANADE_ACT" ) ) ||
+           object.typeId().str() == "firecracker_act" || object.typeId().str() == "firecracker_pack_act";
+}
+
+void realtime_fuse::start( item &object, time_duration duration, bool explosive )
+{
+    const WORLD *world = world_generator ? world_generator->active_world : nullptr;
+    if( duration <= 0_seconds || !world ||
+        world->simulation_settings().mode != world_simulation_mode::modern_realtime ||
+        ( !explosive && !has_explosive_timer( object ) ) ) {
+        object.countdown_point = calendar::turn + duration;
+        return;
+    }
+    // Legacy packs encoded two seconds of fuse and 25 individual bangs in a
+    // single countdown. Keep the number of bangs independent of the day rate.
+    if( object.typeId().str() == "firecracker_pack_act" && !object.has_var( "pack_remaining" ) ) {
+        const int ticks = to_turns<int>( duration );
+        object.set_var( "pack_remaining", std::min( 25, ticks ) );
+        duration = ticks >= 27 ? 2_seconds : 1_seconds;
+    }
+    const int minutes = std::max( 1, world->simulation_settings().day_minutes );
+    const int64_t seconds = to_seconds<int64_t>( duration );
+    const int64_t scaled = ( seconds * world_simulation_settings::minutes_per_game_day + minutes - 1 ) /
+                           minutes;
+    // Player-entered timers can exceed the calendar. Reserve turn_max for inactive items.
+    const int64_t room = to_turn<int64_t>( calendar::turn_max ) - to_turn<int64_t>( calendar::turn ) - 1;
+    const int turns = static_cast<int>( std::min( { scaled, room, to_turn<int64_t>( calendar::turn_max ) } ) );
+    object.countdown_point = calendar::turn + time_duration::from_turns( turns );
+    object.set_var( "modern_fuse_turns", turns );
+    object.set_var( "modern_fuse_seconds", static_cast<int>( seconds ) );
+}
+
+void realtime_fuse::restore( item &object )
+{
+    if( object.active && object.countdown_point != calendar::turn_max &&
+        object.countdown_point > calendar::turn && !object.has_var( "modern_fuse_turns" ) ) {
+        start( object, object.countdown_point - calendar::turn );
+    }
+}
+
 item::item( const itype *type, time_point turn, int qty ) : type( type ), bday( turn )
 {
     contents = item_contents( type->pockets );
-    if( type->countdown_interval > 0_seconds ) {
-        countdown_point = calendar::turn + type->countdown_interval;
-    }
     item_vars = type->item_variables;
+    if( type->countdown_interval > 0_seconds ) {
+        realtime_fuse::start( *this, type->countdown_interval );
+    }
 
     update_prefix_suffix_flags();
     if( has_flag( flag_CORPSE ) ) {
@@ -685,7 +732,7 @@ item &item::convert( const itype_id &new_type, Character *carrier )
     }
 
     if( temp.type->countdown_interval > 0_seconds ) {
-        countdown_point = calendar::turn + type->countdown_interval;
+        realtime_fuse::start( *this, type->countdown_interval );
         active = true;
     }
     if( carrier && carrier->has_item( *this ) ) {
@@ -2562,8 +2609,12 @@ void item::debug_info( std::vector<iteminfo> &info, const iteminfo_query *parts,
             info.emplace_back( "BASE", _( "counter: " ), "", iteminfo::lower_is_better,
                                item_counter );
             if( countdown_point != calendar::turn_max ) {
-                info.emplace_back( "BASE", _( "countdown: " ), "", iteminfo::lower_is_better,
-                                   to_seconds<int>( countdown_point - calendar::turn ) );
+                const int left = to_seconds<int>( countdown_point - calendar::turn );
+                const int turns = get_var( "modern_fuse_turns", 0 );
+                const int seconds = get_var( "modern_fuse_seconds", 0 );
+                const int remaining = turns > 0 && seconds > 0 ?
+                                      static_cast<int>( std::ceil( left * static_cast<double>( seconds ) / turns ) ) : left;
+                info.emplace_back( "BASE", _( "countdown: " ), "", iteminfo::lower_is_better, remaining );
             }
 
             const std::string tags_listed = enumerate_as_string( item_tags,
@@ -15086,6 +15137,11 @@ bool item::process_internal( map &here, Character *carrier, const tripoint_bub_m
             item_counter--;
         }
 
+        if( calendar::turn >= countdown_point && typeId().str() == "firecracker_pack_act" &&
+            has_var( "pack_remaining" ) ) {
+            // The tick action schedules another batch if any crackers remain.
+            iuse::firecracker_pack_act( carrier, this, pos );
+        }
         if( calendar::turn >= countdown_point ) {
             active = false;
             if( type->countdown_action ) {

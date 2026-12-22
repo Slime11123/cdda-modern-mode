@@ -33,7 +33,7 @@ class window : public cataimgui::window
         std::optional<bool> take_confirmation();
         void draw() override;
 #if defined(_WIN32)
-        void enable_free_dialogue();
+        void enable_free_dialogue( bool enabled = true );
         const std::string &free_input() const;
         void free_dialogue_pending();
         void free_dialogue_result( bool success );

@@ -970,8 +970,8 @@ inline SDL_Rect source_rect( int row )
 
 inline SDL_Rect destination_rect( const SDL_Rect &column )
 {
-    // Leave a gap between rows even when the HUD uses a small font.
-    const int size = std::min( column.w, std::max( 1, column.h * 11 / 12 ) );
+    // One icon occupies one font cell in height, before the entire HUD is scaled.
+    const int size = std::min( column.w, column.h );
     return SDL_Rect{ column.x + ( column.w - size ) / 2, column.y + ( column.h - size ) / 2,
                      size, size };
 }

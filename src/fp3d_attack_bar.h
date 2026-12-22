@@ -42,14 +42,35 @@ inline void draw_monster( SDL_Renderer *renderer, const SDL_FRect &view, float x
     SDL_SetRenderDrawColor( renderer, old.r, old.g, old.b, old.a );
 }
 
+// Shared by the SDL world views and the guest's ImGui map.
+struct warning_bar {
+    float width;
+    float height;
+    float fill;
+    SDL_Color color;
+};
+
+inline std::optional<warning_bar> warning( float scale, const std::optional<float> &amount,
+        bool windup )
+{
+    if( !windup || !amount ) {
+        return std::nullopt;
+    }
+    const float width = std::clamp( scale * .58f, 16.f, 56.f );
+    const float height = std::clamp( scale * .07f, 4.f, 6.f );
+    const float fraction = std::clamp( *amount, 0.f, 1.f );
+    return warning_bar{ width, height, std::max( 2.f, ( width - 2.f ) * fraction ),
+                        fraction >= .7f ? SDL_Color{ 246, 55, 85, 255 } : SDL_Color{ 255, 184, 62, 255 } };
+}
+
 inline void draw( SDL_Renderer *renderer, const SDL_FRect &view, float x, float y, float scale,
-                  const std::optional<float> &amount = progress, bool windup = false )
+                  const std::optional<float> &amount = progress, const warning_bar *alert = nullptr )
 {
     if( !amount ) {
         return;
     }
-    const float width = std::clamp( scale * .72f, 18.f, 76.f );
-    const float height = std::clamp( scale * .095f, 4.f, 8.f );
+    const float width = alert ? alert->width : std::clamp( scale * .72f, 18.f, 76.f );
+    const float height = alert ? alert->height : std::clamp( scale * .095f, 4.f, 8.f );
     const SDL_FRect track{ x - width * .5f, y + height, width, height };
     if( track.x < view.x || track.y < view.y || track.x + track.w > view.x + view.w ||
         track.y + track.h > view.y + view.h ) {
@@ -59,22 +80,22 @@ inline void draw( SDL_Renderer *renderer, const SDL_FRect &view, float x, float 
     SDL_GetRenderDrawColor( renderer, &r, &g, &b, &a );
     SDL_SetRenderDrawColor( renderer, 19, 28, 42, 255 );
     SDL_RenderFillRect( renderer, &track );
-    if( windup ) {
-        const float split = ( width - 2.f ) * .6f;
-        const SDL_FRect ready{ track.x + 1.f, track.y + 1.f, split - 1.f, height - 2.f };
-        const SDL_FRect strike{ track.x + 1.f + split, track.y + 1.f,
-                                ( width - 2.f - split ) * *amount, height - 2.f };
-        SDL_SetRenderDrawColor( renderer, 255, 184, 62, 255 );
-        SDL_RenderFillRect( renderer, &ready );
-        SDL_SetRenderDrawColor( renderer, 246, 55, 85, 255 );
-        SDL_RenderFillRect( renderer, &strike );
-    } else if( *amount > 0.f ) {
-        const SDL_FRect fill{ track.x + 1.f, track.y + 1.f, ( width - 2.f ) * *amount,
-                              height - 2.f };
-        SDL_SetRenderDrawColor( renderer, 57, 160, 255, 255 );
+    if( alert || *amount > 0.f ) {
+        const SDL_FRect fill{ track.x + 1.f, track.y + 1.f,
+                              alert ? alert->fill : ( width - 2.f ) * *amount, height - 2.f };
+        const SDL_Color color = alert ? alert->color : SDL_Color{ 57, 160, 255, 255 };
+        SDL_SetRenderDrawColor( renderer, color.r, color.g, color.b, color.a );
         SDL_RenderFillRect( renderer, &fill );
     }
     SDL_SetRenderDrawColor( renderer, r, g, b, a );
+}
+
+inline void draw_creature( SDL_Renderer *renderer, const SDL_FRect &view, float x, float y,
+                           float scale, const std::optional<float> &amount, bool windup )
+{
+    if( const auto alert = warning( scale, amount, windup ) ) {
+        draw( renderer, view, x, y, scale, amount, &*alert );
+    }
 }
 
 } // namespace fp3d_attack_bar

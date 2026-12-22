@@ -2,6 +2,7 @@
 // functions are serialization functions.  This allows IWYU to check the
 // includes in such headers.
 
+#include "realtime_fuse.h"
 #include "enums.h" // IWYU pragma: associated
 #include "npc_favor.h" // IWYU pragma: associated
 
@@ -3282,6 +3283,8 @@ void item::io( Archive &archive )
         charges = 0;
         item_counter = 0;
     }
+
+    realtime_fuse::restore( *this );
 
     if( charges != 0 && !type->can_have_charges() ) {
         // Types that are known to have charges, but should not have them.

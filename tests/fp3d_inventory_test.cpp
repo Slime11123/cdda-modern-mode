@@ -225,9 +225,14 @@ TEST_CASE( "ordinary_melee_telegraphs_before_resolving_for_each_player", "[creat
             REQUIRE( client.apply_creatures( frame.encode( previous ) ) );
             REQUIRE( client.creatures.count( id ) );
             CHECK( client.creatures.at( id ).melee_windup == winding );
-            REQUIRE( client.creatures.at( id ).action_progress );
+            const auto &remote = client.creatures.at( id );
+            REQUIRE( remote.action_progress );
+            CHECK( fp3d_attack_bar::warning( 64, remote.action_progress,
+                                             remote.melee_windup ).has_value() == winding );
             previous = frame;
         }
+        CHECK( fp3d_attack_bar::warning( 64, creature_progress::get( id ),
+                                         winding ).has_value() == winding );
         if( winding ) {
             started = true;
             CHECK_FALSE( zombie.has_effect( attempted ) );
@@ -264,12 +269,22 @@ TEST_CASE( "creature_action_bar_tracks_elapsed_cost_and_blue_pixels", "[creature
     CHECK( b == 255 );
     REQUIRE( SDL_ReadSurfacePixel( surface, 70, 49, &r, &g, &b, &a ) );
     CHECK( b == 42 );
-    fp3d_attack_bar::draw( renderer, { 0, 0, 120, 80 }, 60, 40, 64, .5f, true );
+    SDL_SetRenderDrawColor( renderer, 0, 0, 0, 255 );
+    SDL_RenderClear( renderer );
+    fp3d_attack_bar::draw_creature( renderer, { 0, 0, 120, 80 }, 60, 40, 64, .5f, false );
     SDL_RenderPresent( renderer );
-    REQUIRE( SDL_ReadSurfacePixel( surface, 50, 49, &r, &g, &b, &a ) );
+    REQUIRE( SDL_ReadSurfacePixel( surface, 50, 46, &r, &g, &b, &a ) );
+    CHECK( b == 0 );
+    fp3d_attack_bar::draw_creature( renderer, { 0, 0, 120, 80 }, 60, 40, 64, .5f, true );
+    SDL_RenderPresent( renderer );
+    REQUIRE( SDL_ReadSurfacePixel( surface, 50, 46, &r, &g, &b, &a ) );
     CHECK( r == 255 );
     CHECK( g == 184 );
-    REQUIRE( SDL_ReadSurfacePixel( surface, 68, 49, &r, &g, &b, &a ) );
+    REQUIRE( SDL_ReadSurfacePixel( surface, 68, 46, &r, &g, &b, &a ) );
+    CHECK( b == 42 );
+    fp3d_attack_bar::draw_creature( renderer, { 0, 0, 120, 80 }, 60, 40, 64, .9f, true );
+    SDL_RenderPresent( renderer );
+    REQUIRE( SDL_ReadSurfacePixel( surface, 68, 46, &r, &g, &b, &a ) );
     CHECK( r == 246 );
     CHECK( g == 55 );
     progress::begin_step( 1100ms );
@@ -2911,8 +2926,9 @@ TEST_CASE( "guest_faction_contact_requires_the_saved_leader_and_a_live_channel",
     SECTION( "only the current leader can edit live rules and stale clicks do nothing" ) {
         const auto start = call( menu.zone_revision, "contact" );
         const auto panel = call( 1, "CONFIRM", choose( start, "work together" ) );
-        const int guns = choose( panel, "ranged weapons" );
         const bool was_on = person.rules.has_flag( ally_rule::use_guns );
+        // The silencer rule also contains "ranged weapons" and may appear first.
+        const int guns = choose( panel, was_on ? "will use ranged weapons" : "will not use ranged weapons" );
         CHECK( panel.find( "recharge power CBMs" ) == std::string::npos );
         SECTION( "toggle, aim, engage, then close without applying the same click twice" ) {
             const auto updated = call( 2, "CONFIRM", guns );
@@ -3533,6 +3549,66 @@ TEST_CASE( "guest_special_zone_editor_round_trips_native_options", "[mp_zone][mp
     }
 }
 
+TEST_CASE( "wielded_dynamite_use_from_inventory", "[modern_inventory_actions][held_use]" )
+{
+    using namespace fp3d_multiplayer;
+    clear_avatar();
+    clear_map();
+    set_time_to_day();
+    auto &here = get_map();
+    auto &host = get_avatar();
+    avatar guest;
+    clear_character( guest );
+    guest.setID( character_id( 73149 ) );
+    guest.setpos( here, tripoint_bub_ms( 62, 60, 0 ) );
+    const bool remote = GENERATE( false, true );
+    avatar &who = remote ? guest : host;
+    REQUIRE( who.wear_item( item( itype_id( "backpack" ) ), false ) );
+    item lighter( itype_id( "lighter" ) );
+    lighter.ammo_set( itype_id( "butane" ), 6 );
+    REQUIRE( who.i_add( lighter ) );
+    who.set_wielded_item( item( itype_id( "dynamite" ) ) );
+    auto held = who.get_wielded_item();
+    held->realtime_item_id = 73150;
+    if( remote ) {
+        inventory_session server;
+        const auto send = [&]( const std::string &request ) {
+            inventory_snapshot result;
+            server.next_request = {};
+            REQUIRE( result.read( server.handle( guest, here, request ) ) );
+            return result;
+        };
+        auto menu = send( "open" );
+        const auto row = std::find_if( menu.details.begin(), menu.details.end(),
+        []( const auto &entry ) { return entry.id == 73150; } );
+        REQUIRE( row != menu.details.end() );
+        const size_t index = row - menu.details.begin();
+        REQUIRE( menu.view.entries[index].equipped );
+        menu.request( index, "use_options" );
+        auto choices = send( menu.pending );
+        REQUIRE( choices.use_index );
+        REQUIRE( choices.use_choices.size() == 1 );
+        const auto &option = choices.use_choices.front();
+        REQUIRE( option.enabled );
+        REQUIRE( option.method == "mechanical_switch" );
+        choices.request( *choices.use_index, option.method );
+        CHECK( send( choices.pending ).feedback.empty() );
+        CHECK_FALSE( host.get_wielded_item() );
+    } else {
+        const auto options = fp3d_inventory::use_options( held, who, here, true );
+        REQUIRE( options.size() == 1 );
+        REQUIRE( options.front().enabled );
+        fp3d_inventory::operation action;
+        action.kind = fp3d_inventory::operation_kind::use;
+        action.items.emplace_back( held, 1 );
+        action.use_method = options.front().method;
+        REQUIRE( fp3d_inventory::execute( action, who, here ) );
+    }
+    REQUIRE( who.get_wielded_item() );
+    CHECK( who.get_wielded_item()->typeId() == itype_id( "dynamite_act" ) );
+    who.remove_weapon();
+}
+
 TEST_CASE( "guest_inventory_uses_the_observers_knowledge_and_preserves_pocket_data",
            "[fp3d][mp_inspect][guest_parity]" )
 {
@@ -4024,6 +4100,14 @@ TEST_CASE( "guest_inventory_uses_the_observers_knowledge_and_preserves_pocket_da
         live.map_center = p;
         live.map_radius = 4;
         REQUIRE( live.atlas_request().empty() );
+        live.map_center = p + tripoint_rel_omt( 1, 0, 0 );
+        const auto pan = live.atlas_request();
+        REQUIRE( pan.find( "overlap" ) != std::string::npos );
+        const auto strip = server.handle( guest, here, pan );
+        REQUIRE( live.read_atlas( strip ) );
+        CHECK( live.atlas.count( p ) );
+        CHECK( live.atlas_request().empty() );
+        server.next_atlas = {};
 
         inventory_session second;
         second.join_survey( { q } );

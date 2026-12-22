@@ -18,6 +18,7 @@
 #include <windows.h>
 #include <shellapi.h>
 #include "fp3d_ai_api.h"
+#include "fp3d_multiplayer.h"
 #include "fp3d_npc_dialogue.h"
 #endif
 #include "fp3d_camera.h"
@@ -438,7 +439,7 @@ input_context context()
              std::pair{ "FP3D_INTERACT", fp3d_ui::text( "3D: Interact / Hold for Context Actions", "3D 交互 / 长按情境操作" ) },
              std::pair{ "FP3D_PICKUP", fp3d_ui::text( "3D: Pick Up / Hold to Browse Nearby Items", "3D 拾取 / 长按附近物品" ) },
              std::pair{ "FP3D_ATTACK", fp3d_ui::text( "3D: Melee / Smash at Crosshair (Hold to Repeat)", "3D 准星近战 / 砸击（可按住）" ) },
-             std::pair{ "FP3D_AIM", fp3d_ui::text( "3D: Quick Fire at Crosshair", "3D 右键准星即时射击" ) },
+             std::pair{ "FP3D_AIM", fp3d_ui::text( "3D: Aim / Reach Attack", "3D 瞄准 / 延伸攻击" ) },
              std::pair{ "FP3D_PANEL", fp3d_ui::text( "3D: Survival Menu", "3D 综合生存面板" ) },
              std::pair{ "FP3D_FIRE_MODE", fp3d_ui::text( "Switch Firing Mode", "切换射击模式" ) },
              std::pair{ "FP3D_RELOAD", fp3d_ui::text( "3D: Reload / Hold to Select Ammo", "3D 换弹 / 长按选择弹药" ) },
@@ -999,6 +1000,16 @@ class mode_settings : public cataimgui::window
 
 #if defined(_WIN32)
         void draw_api_page() {
+            ImGui::TextWrapped( "%s", fp3d_ui::text(
+                "Multiplayer NPC dialogue uses only the host's API and credits. Guest messages and enabled game context are sent to the host's provider.",
+                "多人模式的 NPC AI 对话只调用房主的 API，消耗房主的额度。访客输入的对话和房主勾选的游戏信息会发送给房主的 API 服务商。" ) );
+            const auto &room = fp3d_multiplayer::view();
+            if( room.status == fp3d_multiplayer::connection::connected && !room.host ) {
+                ImGui::TextWrapped( "%s", fp3d_ui::text(
+                    "The host sets permissions for NPCs near guests. Your local API is not used in this room.",
+                    "访客附近的 NPC 能否进行 AI 对话由房主设置。本房间不会调用你的本地 API。" ) );
+                return;
+            }
             if( !api_loaded ) {
                 const auto config = fp3d_ai_api::load();
                 api_load_failed = !config;
@@ -1066,6 +1077,12 @@ class mode_settings : public cataimgui::window
             ImGui::TextUnformatted( fp3d_ui::text( "NPC AI Dialogue", "NPC AI 对话" ) );
             changed |= ImGui::Checkbox( fp3d_ui::text( "Enable NPC AI dialogue", "启用 NPC AI 对话" ),
                                         &api_draft.dialogue_enabled );
+            changed |= ImGui::Checkbox( fp3d_ui::text( "Multiplayer: allow AI dialogue near guests",
+                                        "多人模式下允许其他玩家附近的 NPC 进行 AI 对话" ),
+                                        &api_draft.guest_dialogue );
+            ImGui::TextWrapped( "%s", fp3d_ui::text(
+                "Host setting. Turn off to limit autonomous chatter to the host's area and disable guest free dialogue. Normal NPC dialogue stays available.",
+                "由房主设置。关闭后仅房主附近的 NPC 会自主闲聊，访客不能使用 AI 自由对话。原版对话不受影响。" ) );
             changed |= ImGui::Checkbox( fp3d_ui::text( "Nearby NPC conversations", "附近 NPC 自主聊天" ),
                                         &api_draft.ambient_chat );
             changed |= ImGui::Checkbox( fp3d_ui::text( "Player free dialogue", "玩家自由对话" ),
@@ -1917,13 +1934,21 @@ class mode_settings : public cataimgui::window
                             const auto id = static_cast<panel>( i );
                             if( ImGui::Selectable( fp3d_hud_layout::label( id ), selected_panel == id ) ) {
                                 selected_panel = id;
-                                place_selected_panel = true;
+                                place_selected_panel = movable( id );
+                                dragging_panel.reset();
                             }
                         }
                         ImGui::EndCombo();
                     }
                     ImGui::SameLine();
-                    ImGui::TextWrapped( "%s", place_selected_panel ?
+                    if( selected_panel == panel::player_marker ) {
+                        ImGui::Checkbox( fp3d_ui::text( "Show##marker", "显示##marker" ),
+                                         &hud_layout_draft->show_player_markers );
+                        ImGui::SameLine();
+                    }
+                    ImGui::TextWrapped( "%s", selected_panel == panel::player_marker ?
+                                        fp3d_ui::text( "Tracks player direction. Right-click to resize.",
+                                                "自动跟随玩家方位，右键调整大小。" ) : place_selected_panel ?
                                         fp3d_ui::text( "Click the canvas to move the selected panel.",
                                                 "在画布上点击，移动选中的面板。" ) :
                                         fp3d_ui::text( "Drag to move; right-click to resize. Save to apply.",
@@ -1945,6 +1970,12 @@ class mode_settings : public cataimgui::window
                                 for( auto it = canvas.widgets.rbegin(); it != canvas.widgets.rend(); ++it ) {
                                     if( place_selected_panel ? selected_panel == it->id :
                                         it->bounds.contains( x, y ) ) {
+                                        if( !movable( it->id ) ) {
+                                            selected_panel = it->id;
+                                            dragging_panel.reset();
+                                            place_selected_panel = false;
+                                            break;
+                                        }
                                         dragging_panel = *it;
                                         selected_panel = it->id;
                                         drag_offset = place_selected_panel ?
@@ -1989,6 +2020,9 @@ class mode_settings : public cataimgui::window
                             const panel id = *size_panel;
                             ImGui::Text( "%s: %s", fp3d_hud_layout::label( id ), fp3d_ui::text( "Size", "大小" ) );
                             ImGui::Separator();
+                            if( id == panel::player_marker ) {
+                                ImGui::Checkbox( fp3d_ui::text( "Show", "显示" ), &hud_layout_draft->show_player_markers );
+                            }
                             const int current = hud_layout_draft->scale( id );
                             for( int size = 25; size <= 200; size += 25 ) {
                                 const std::string name = std::to_string( size ) + "%";
@@ -2031,6 +2065,22 @@ class mode_settings : public cataimgui::window
             ImGui::TextUnformatted( fp3d_ui::text( "Modern UI Scale", "现代 UI 大小" ) );
             ImGui::TextWrapped( "%s", fp3d_ui::text( "Scale each panel, including text and icons, from 25% to 200% in 25% steps. Settings are saved automatically.", "各面板独立缩放（含文字和图标），每档 25%，范围 25%～200%。修改自动保存，重新打开游戏后仍然生效。" ) );
             ImGui::Separator();
+            {
+                using namespace fp3d_hud_layout;
+                auto draft = fp3d_hud_layout::saved();
+                int step = draft.scale( panel::player_marker ) / 25;
+                const std::string format = std::to_string( step * 25 ) + "%%";
+                ImGui::TextUnformatted( fp3d_hud_layout::label( panel::player_marker ) );
+                ImGui::SameLine();
+                const bool changed = ImGui::Checkbox( fp3d_ui::text( "Show##markers", "显示##markers" ),
+                                                      &draft.show_player_markers );
+                ImGui::SetNextItemWidth( -1 );
+                if( ImGui::SliderInt( "##marker_scale", &step, 1, 8, format.c_str(),
+                                      ImGuiSliderFlags_NoInput | ImGuiSliderFlags_AlwaysClamp ) || changed ) {
+                    draft.set_scale( panel::player_marker, step * 25 );
+                    fp3d_hud_layout::save( draft );
+                }
+            }
             for( const auto &panel : fp3d_hud::panel_settings ) {
                 ImGui::PushID( panel.option );
                 const auto id = fp3d_hud_layout::panel_for_scale_option( panel.option );
@@ -2072,6 +2122,11 @@ class mode_settings : public cataimgui::window
             }
             ImGui::SameLine();
             if( ImGui::Button( fp3d_ui::text( "Reset Visibility", "恢复默认显示" ) ) ) {
+                auto draft = fp3d_hud_layout::saved();
+                if( !draft.show_player_markers ) {
+                    draft.show_player_markers = true;
+                    fp3d_hud_layout::save( draft );
+                }
                 for( const auto &panel : fp3d_hud::panel_settings ) {
                     auto &option = get_options().get_option( panel.visibility_option );
                     option.setValue( option.getDefaultValue() );

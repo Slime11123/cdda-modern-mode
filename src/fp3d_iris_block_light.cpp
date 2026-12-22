@@ -337,7 +337,7 @@ scene_light_levels propagate_scene_lights( const fp3d_snapshot::scene_snapshot &
 }
 
 const scene_light_levels &scene_light_cache::update( const fp3d_snapshot::scene_snapshot &scene,
-        float full_level_emission, block_light_topology receiver_air,
+        float full_level_emission, const block_light_topology &receiver_air,
         std::vector<block_light_source> exposed )
 {
     const auto sources = scene_block_sources( scene, full_level_emission );
@@ -373,7 +373,7 @@ const scene_light_levels &scene_light_cache::update( const fp3d_snapshot::scene_
     geometry_generation_ = scene.geometry_generation;
     if( geometry_generation_ ) {
         if( !reuse_grid ) {
-            receiver_air_ = std::move( receiver_air );
+            receiver_air_ = receiver_air;
         }
         if( !reuse_block ) {
             block_inputs_ = sources;

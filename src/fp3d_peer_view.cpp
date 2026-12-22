@@ -1,6 +1,10 @@
+#include "modern_throw.h"
+#include "fp3d_reach.h"
+#include "fp3d_realtime_range.h"
 #include "weapon_guard.h"
 #include "weapon_mode.h"
 #include "fp3d_fling.h"
+#include "fp3d_attack_bar.h"
 #include "realtime_fling.h"
 #include "fp3d_peer_view.h"
 #include "realtime_creature_progress.h"
@@ -18,6 +22,8 @@
 #include "fp3d_projectile_fx.h"
 #include "fp3d_monster_hit.h"
 #include "fp3d_player_hit.h"
+#include "fp3d_hit_marker.h"
+#include "realtime_messages.h"
 #include "tile_variation.h"
 #include "realtime_regions.h"
 #include <deque>
@@ -43,6 +49,7 @@
 #include "cached_options.h"
 #include "options.h"
 #include "cata_tiles.h"
+#include <climits>
 #include "cata_scope_helpers.h"
 #include "fp3d_multiplayer.h"
 #include "fp3d_room_chat.h"
@@ -50,6 +57,10 @@
 #include "modern_2d_camera.h"
 #include "output.h"
 #include "fp3d_quick_menu.h"
+#include "fp3d_window_actions.h"
+#include "fp3d_curtain.h"
+#include "fp3d_curtain_sight.h"
+#include "fp3d_interaction.h"
 #include "fp3d_nearby.h"
 #include "fp3d_reload_wheel.h"
 #include "fp3d_modern_ui.h"
@@ -398,6 +409,16 @@ item *peer_tile::capture_items( map_stack &stack )
     return &top;
 }
 
+// The wire value is the default interaction. A visible domestic window
+// also supports closing its curtains, without changing the wire format.
+static bool offers_curtain_close( const peer_tile &cell )
+{
+    const ter_str_id terrain( cell.first );
+    return cell.door == 1 && !cell.remembered && cell.second.empty() &&
+           cell.vehicle.empty() && terrain.is_valid() &&
+           fp3d_window_actions::changes_curtains( terrain.obj(), false );
+}
+
 void peer_tile::capture_vehicle_door( const vpart_position &vp, bool outside )
 {
     auto &car = vp.vehicle();
@@ -468,6 +489,8 @@ static constexpr size_t max_writing_bytes = 8192;
 
 void peer_tile::capture_surface( map &here, const tripoint_bub_ms &tile, const avatar &viewer )
 {
+    stair_directions = ( here.has_flag( ter_furn_flag::TFLAG_GOES_UP, tile ) ? 1 : 0 ) |
+                       ( here.has_flag( ter_furn_flag::TFLAG_GOES_DOWN, tile ) ? 2 : 0 );
     unfinished = here.partial_con_at( tile ) != nullptr;
     writing.clear();
     graffiti.clear();
@@ -551,6 +574,7 @@ void peer_map::write_cells( JsonOut &out, visible_map &next, bool full ) const
     std::vector<const visible_map::value_type *> surfaces;
     std::vector<const visible_map::value_type *> stacks, seats;
     std::vector<std::pair<int, int>> benches;
+    std::vector<std::array<int, 3>> stairs;
     for( auto &entry : next ) {
         auto &[pos, layers] = entry;
         const auto previous = cells.find( pos );
@@ -562,6 +586,9 @@ void peer_map::write_cells( JsonOut &out, visible_map &next, bool full ) const
         layers.changed_at = version + 1;
         if( !full && previous != cells.end() && layers.grid ) {
             retain_power_revision( layers, previous->second );
+        }
+        if( layers.stair_directions && !layers.remembered ) {
+            stairs.push_back( { pos.first, pos.second, layers.stair_directions } );
         }
         if( layers.vehicle_bench ) {
             benches.push_back( pos );
@@ -633,6 +660,9 @@ void peer_map::write_cells( JsonOut &out, visible_map &next, bool full ) const
         }
     }
     out.end_array();
+    if( !stairs.empty() ) {
+        out.member( "stairs", stairs );
+    }
     if( !benches.empty() ) {
         out.member( "benches", benches );
     }
@@ -754,12 +784,18 @@ static std::vector<std::string> field_items( const avatar &viewer )
 
 enum class field_job { none, plant, till, fish, mine, drill, logs, saw, cut, torch, fire, tree, planks, pry, pick_lock, panel };
 
-static bool offers_stairs( const peer_tile &cell, int direction )
+bool peer_tile::offers_stairs( int direction ) const
 {
-    const ter_str_id terrain( cell.first );
-    return !cell.remembered && cell.vehicle.empty() && terrain.is_valid() &&
-           terrain->has_flag( direction > 0 ? ter_furn_flag::TFLAG_GOES_UP :
-                              ter_furn_flag::TFLAG_GOES_DOWN );
+    if( remembered || !vehicle.empty() || chassis || ( direction != 1 && direction != -1 ) ) {
+        return false;
+    }
+    if( stair_directions ) {
+        return ( stair_directions & ( direction > 0 ? 1 : 2 ) ) != 0;
+    }
+    // Older hosts only provide terrain IDs.
+    const ter_str_id terrain( first );
+    return terrain.is_valid() && terrain->has_flag( direction > 0 ? ter_furn_flag::TFLAG_GOES_UP :
+            ter_furn_flag::TFLAG_GOES_DOWN );
 }
 
 static field_job field_operation( const peer_tile &cell, const itype_id &type )
@@ -1239,6 +1275,22 @@ peer_storeys peer_map::capture_storeys( const avatar &viewer, const map &here ) 
     return result;
 }
 
+bool peer_map::validate_peek( const avatar &viewer, const map &here )
+{
+    if( !peek_window ) {
+        return false;
+    }
+    if( viewer.pos_abs() != peek_body || viewer.is_dead_state() || viewer.is_blind() ||
+        viewer.in_sleep_state() || viewer.activity || viewer.in_vehicle || viewer.is_mounted() ||
+        square_dist( peek_body, *peek_window ) != 1 ||
+        !fp3d_interaction::can_peek_window( viewer, here, here.get_bub( *peek_window ) ) ) {
+        peek_window.reset();
+        peek_sequence = 0;
+        return false;
+    }
+    return true;
+}
+
 bool peer_map::publish( avatar &viewer, const std::string &connection, std::uint64_t tick,
                         inventory_session *panel )
 {
@@ -1246,6 +1298,10 @@ bool peer_map::publish( avatar &viewer, const std::string &connection, std::uint
     const auto center = viewer.pos_bub( here );
     if( !here.inbounds( center ) ) {
         return false;
+    }
+    std::optional<fp3d_curtain::sight> eye;
+    if( validate_peek( viewer, here ) ) {
+        eye.emplace( viewer, *peek_window );
     }
     const bool full = force_full || !version || z != center.z();
     visible_map next;
@@ -1456,7 +1512,9 @@ bool peer_map::publish( avatar &viewer, const std::string &connection, std::uint
     if( visiting_atm && !arrival && ( visiting_atm->arrived || visiting_atm.use_count() == 1 ) ) {
         visiting_atm.reset();
     }
-    if( !arrival && !full && goggles == night_vision && illumination.empty() && observed == sightings &&
+    const bool inside = !here.is_outside( center ) && !viewer.is_blind() && !viewer.is_mounted();
+    if( published_peek == peek_sequence && inside == peek_inside && !arrival && !full &&
+        goggles == night_vision && illumination.empty() && observed == sightings &&
         cars == vehicles && tools == field_tools && tinder == fire_tinder &&
         spells == self_spells && aimed == aimed_spells && last == last_spell &&
         funds == atm && next == cells && vertical == storeys ) {
@@ -1472,6 +1530,10 @@ bool peer_map::publish( avatar &viewer, const std::string &connection, std::uint
     out.member( "base", full ? 0 : version );
     out.member( "version", version + 1 );
     out.member( "z", center.z() );
+    out.member( "peek_inside", inside );
+    if( peek_sequence || published_peek ) {
+        out.member( "peek", peek_sequence );
+    }
     if( tick && ( !cars.empty() || !vehicles.empty() ) ) {
         out.member( "vehicle_tick", tick );
     }
@@ -1556,6 +1618,8 @@ bool peer_map::publish( avatar &viewer, const std::string &connection, std::uint
     }
     schedule_storeys();
     ++version;
+    peek_inside = inside;
+    published_peek = peek_sequence;
     force_full = false;
     night_vision = goggles;
     if( update_atm ) {
@@ -1946,6 +2010,15 @@ bool peer_map::interact( avatar &viewer, const std::string &payload, int *stairs
             }
             return authority->finish_pull( viewer, get_map(), realtime::entity_id{ selected } );
         }
+        if( obj.has_member( "stop_peek" ) ) {
+            if( seq <= last_action || obj.get_member( "stop_peek" ).get_uint64() != peek_sequence ) {
+                return false;
+            }
+            last_action = seq;
+            peek_sequence = 0;
+            peek_window.reset();
+            return true;
+        }
         if( obj.get_bool( "stop_travel", false ) ) {
             if( !authority || seq <= last_action ) {
                 return false;
@@ -2050,6 +2123,18 @@ bool peer_map::interact( avatar &viewer, const std::string &payload, int *stairs
         if( !here.inbounds( tile ) ) {
             obj.allow_omitted_members();
             return false;
+        }
+        if( obj.has_member( "peek" ) ) {
+            if( !obj.get_bool( "peek" ) || token || cell.remembered || viewer.is_blind() ||
+                square_dist( viewer.pos_abs(), target ) != 1 || !visible( viewer, tile ) ||
+                here.ter( tile ).id().str() != cell.first ||
+                !fp3d_interaction::can_peek_window( viewer, here, tile ) ) {
+                return false;
+            }
+            peek_window = target;
+            peek_body = viewer.pos_abs();
+            peek_sequence = seq;
+            return true;
         }
         if( obj.has_member( "approach_atm" ) ) {
             if( !obj.get_bool( "approach_atm" ) || !authority || token || !cell.is_atm() ||
@@ -2504,16 +2589,27 @@ bool peer_map::interact( avatar &viewer, const std::string &payload, int *stairs
             return authority->guest_approach_tile( viewer, here, target, {}, seq, cell.visible_top,
                                                    {}, corpse_menu );
         }
+        std::optional<bool> opening;
         if( obj.has_member( "approach_door" ) ) {
             const int operation = obj.get_int( "approach_door" );
-            if( !authority || token || cell.remembered || cell.door != operation ||
+            if( !authority || token || cell.remembered ||
+                ( cell.door != operation && !( operation == 2 && offers_curtain_close( cell ) ) ) ||
                 ( operation != 1 && operation != 2 ) || !guest_sees_tile( viewer, target ) ||
                 here.ter( tile ).id().str() != cell.first ||
                 ( here.has_furn( tile ) ? here.furn( tile ).id().str() : "" ) != cell.second ) {
                 return false;
             }
+            opening = operation == 1;
             if( square_dist( target, viewer.pos_abs() ) > 1 ) {
-                return authority->guest_approach_tile( viewer, here, target );
+                return authority->guest_approach_tile( viewer, here, target,
+                [opening]( avatar &body, map &area, const tripoint_bub_ms &pos ) {
+                    realtime::start_door_interaction( body, area, area.get_abs( pos ), opening );
+                    if( body.activity.id() != realtime::door_activity_id() ) {
+                        return false;
+                    }
+                    body.activity.do_turn( body, false );
+                    return true;
+                } );
             }
         }
         const bool site = obj.get_bool( "site", false );
@@ -2575,7 +2671,7 @@ bool peer_map::interact( avatar &viewer, const std::string &payload, int *stairs
             if( !cell.door ) {
                 return false;
             }
-            realtime::start_door_interaction( viewer, here, target );
+            realtime::start_door_interaction( viewer, here, target, opening );
             if( viewer.activity.id() != realtime::door_activity_id() ) {
                 return false;
             }
@@ -2624,6 +2720,106 @@ bool peer_map::interact( avatar &viewer, const std::string &payload, int *stairs
     return false;
 }
 
+// Native connection bits are S,E,W,N. Furniture alignment uses N,E,S,W.
+static constexpr std::array<std::pair<int, int>, 4> peer_offsets{ {
+        { 0, 1 }, { 1, 0 }, { -1, 0 }, { 0, -1 }
+    } };
+
+static void connect_peer_cell( const visible_map &cells, const std::pair<int, int> &pos,
+                               peer_tile &cell )
+{
+    const ter_str_id tid( cell.first );
+    const furn_str_id fid( cell.second );
+    const ter_t *ter = tid.is_valid() ? &tid.obj() : nullptr;
+    const furn_t *furn = !cell.second.empty() && fid.is_valid() ? &fid.obj() : nullptr;
+    const auto has = []( const ter_t *t, const furn_t *f, ter_furn_flag flag ) {
+        return ( t && t->has_flag( flag ) ) || ( f && f->has_flag( flag ) );
+    };
+    const bool grouped = furn && furn->connect_to_groups.any();
+    const bool align = furn && !grouped && has( ter, furn, ter_furn_flag::TFLAG_ALIGN_WORKBENCH );
+    const bool self = !align && !has( ter, furn, ter_furn_flag::TFLAG_NO_SELF_CONNECT );
+    int walls = 0;
+    int benches = 0;
+    int terrain_targets = ter && ter->rotate_to_groups.any() ? 0 : CHAR_MAX;
+    int furniture_targets = furn && furn->rotate_to_groups.any() ? 0 : CHAR_MAX;
+    cell.terrain_connections = 0;
+    cell.furniture_connections = 0;
+    for( size_t i = 0; i < peer_offsets.size(); ++i ) {
+        const auto [dx, dy] = peer_offsets[i];
+        const auto it = cells.find( { pos.first + dx, pos.second + dy } );
+        if( it == cells.end() ) {
+            continue;
+        }
+        const auto &other = it->second;
+        const int bit = 1 << i;
+        const ter_str_id neighbour( other.first );
+        const ter_t *t = neighbour.is_valid() ? &neighbour.obj() : nullptr;
+        if( ter && ter->connect_to_groups.any() ? t && t->in_connect_groups( ter->connect_to_groups ) :
+            other.first == cell.first ) {
+            cell.terrain_connections |= bit;
+        }
+        if( t && ter && t->in_connect_groups( ter->rotate_to_groups ) ) {
+            terrain_targets |= bit;
+        }
+        if( !furn ) {
+            continue;
+        }
+        const furn_str_id adjacent( other.second );
+        const furn_t *f = !other.second.empty() && adjacent.is_valid() ? &adjacent.obj() : nullptr;
+        if( grouped ? f && f->in_connect_groups( furn->connect_to_groups ) :
+            self && other.second == cell.second ) {
+            cell.furniture_connections |= bit;
+        }
+        if( ( t && t->in_connect_groups( furn->rotate_to_groups ) ) ||
+            ( f && f->in_connect_groups( furn->rotate_to_groups ) ) ) {
+            furniture_targets |= bit;
+        }
+        if( !grouped ) {
+            static constexpr std::array<int, 4> alignment_bits{ 4, 2, 8, 1 };
+            if( align && f && f->workbench ) {
+                benches |= alignment_bits[i];
+            }
+            if( has( t, f, ter_furn_flag::TFLAG_WALL ) || has( t, f, ter_furn_flag::TFLAG_WINDOW ) ||
+                has( t, f, ter_furn_flag::TFLAG_DOOR ) ) {
+                walls |= alignment_bits[i];
+            }
+        }
+    }
+    int rotation = 0;
+    int subtile = 0;
+    cata_tiles::get_rotation_and_subtile( cell.terrain_connections, terrain_targets, rotation, subtile );
+    cell.terrain_rotation = rotation;
+    if( furn ) {
+        cata_tiles::get_rotation_and_subtile( cell.furniture_connections, furniture_targets, rotation, subtile );
+        if( !grouped && !cell.furniture_connections &&
+            ( furniture_targets == 0 || furniture_targets == CHAR_MAX ) ) {
+            rotation = cata_tiles::furniture_alignment( benches ? benches : walls, benches != 0,
+                       furn->rotate_to_groups.any() );
+        }
+        cell.furniture_rotation = rotation;
+    }
+}
+
+int peer_map::overlay_connections( const std::pair<int, int> &pos, const std::string &id,
+                                   bool field ) const
+{
+    int mask = 0;
+    for( size_t i = 0; i < peer_offsets.size(); ++i ) {
+        const auto [dx, dy] = peer_offsets[i];
+        const auto it = cells.find( { pos.first + dx, pos.second + dy } );
+        if( it == cells.end() || it->second.remembered ) {
+            continue;
+        }
+        const auto &other = it->second;
+        if( field ? other.field_id == id || std::any_of( other.other_fields.begin(),
+            other.other_fields.end(), [&]( const auto &entry ) { return entry.first == id; } ) :
+            other.trap_id == id ) {
+            mask |= 1 << i;
+        }
+    }
+    return mask;
+}
+
 bool peer_map::apply( const std::string &payload, bool full )
 {
     try {
@@ -2634,6 +2830,8 @@ bool peer_map::apply( const std::string &payload, bool full )
                                    obj.get_member( "vehicle_tick" ).get_uint64() : 0;
         const auto level = obj.get_int( "z" );
         const auto rows = obj.get_array( "cells" );
+        const bool inside = obj.get_bool( "peek_inside", false );
+        const auto peek = obj.has_member( "peek" ) ? obj.get_member( "peek" ).get_uint64() : 0;
         if( observed_tick && observed_tick < vehicle_tick ) {
             obj.allow_omitted_members();
             return false;
@@ -2674,6 +2872,7 @@ bool peer_map::apply( const std::string &payload, bool full )
         }
         visible_map next = full ? visible_map{} : cells;
         std::vector<std::pair<int, int>> grid_updates;
+        std::vector<std::pair<int, int>> terrain_changes;
         for( const JsonArray row : rows ) {
             if( ( row.size() < 13 || row.size() > 18 ) && row.size() != 10 && row.size() != 7 &&
                 row.size() != 4 &&
@@ -2683,6 +2882,9 @@ bool peer_map::apply( const std::string &payload, bool full )
             const auto pos = std::make_pair( row.get_int( 0 ), row.get_int( 1 ) );
             if( !valid_coordinate( pos.first ) || !valid_coordinate( pos.second ) ) {
                 return false;
+            }
+            if( !full ) {
+                terrain_changes.push_back( pos );
             }
             if( row.size() == 2 ) {
                 next.erase( pos );
@@ -2810,6 +3012,24 @@ bool peer_map::apply( const std::string &payload, bool full )
         }
         if( next.size() > max_tiles ) {
             return false;
+        }
+        if( obj.has_member( "stairs" ) ) {
+            const auto stairs = obj.get_array( "stairs" );
+            if( stairs.size() > next.size() ) {
+                return false;
+            }
+            for( const JsonArray row : stairs ) {
+                if( row.size() != 3 ) {
+                    return false;
+                }
+                auto it = next.find( { row.get_int( 0 ), row.get_int( 1 ) } );
+                const int mask = row.get_int( 2 );
+                if( it == next.end() || it->second.stair_directions || it->second.remembered ||
+                    it->second.changed_at != revision || mask < 1 || mask > 3 ) {
+                    return false;
+                }
+                it->second.stair_directions = mask;
+            }
         }
         if( obj.has_member( "benches" ) ) {
             const auto benches = obj.get_array( "benches" );
@@ -3045,6 +3265,25 @@ bool peer_map::apply( const std::string &payload, bool full )
                 retain_power_revision( updated->second, previous->second );
             }
         }
+        // Use only the delivered floor, including remembered neighbours. On a delta
+        // both sides of an edge need updating, even when one cell disappeared.
+        const auto connect = [&]( visible_map::iterator it ) {
+            if( it != next.end() ) {
+                connect_peer_cell( next, it->first, it->second );
+            }
+        };
+        if( full || terrain_changes.size() * 5 >= next.size() ) {
+            for( auto it = next.begin(); it != next.end(); ++it ) {
+                connect( it );
+            }
+        } else {
+            for( const auto &[x, y] : terrain_changes ) {
+                connect( next.find( { x, y } ) );
+                for( const auto &[dx, dy] : peer_offsets ) {
+                    connect( next.find( { x + dx, y + dy } ) );
+                }
+            }
+        }
         night_vision = obj.get_bool( "nv", !full && night_vision );
         if( full || obj.has_member( "atm" ) ) {
             atm = funds;
@@ -3074,6 +3313,8 @@ bool peer_map::apply( const std::string &payload, bool full )
         storeys = std::move( vertical );
         z = level;
         version = revision;
+        peek_inside = inside;
+        published_peek = peek;
         return true;
     } catch( const std::exception & ) {
         return false;
@@ -3326,6 +3567,9 @@ const std::deque<host_impact> &host_impacts( std::chrono::steady_clock::time_poi
 
 void record_creature_impact( const Creature &target, int damage, bool died, const Creature *source )
 {
+    if( damage > 0 ) {
+        realtime::record_attack_contact( source, target );
+    }
     // Local feedback also applies in solo and turn-based games.
     if( damage > 0 && fp3d_compositor::view_3d() ) {
         if( const monster *mon = target.as_monster() ) {
@@ -4597,6 +4841,11 @@ bool peer_view::apply_poses( const std::string &payload )
                 return false;
             }
         }
+        const auto hit = obj.has_member( "hit_seq" ) ? obj.get_member( "hit_seq" ).get_uint64() : 0;
+        const auto next_water = obj.has_member( "water_prompt" ) ?
+                                obj.get_member( "water_prompt" ).get_uint64() : 0;
+        const auto replies = obj.has_member( "respawn_replies" ) ?
+                             obj.get_member( "respawn_replies" ).get_uint64() : 0;
         std::uint64_t next_death = 0;
         respawn_targets candidates;
         const bool use_room_start = obj.get_bool( "room_start", false );
@@ -4620,6 +4869,16 @@ bool peer_view::apply_poses( const std::string &payload )
             }
         }
         const int next_range = obj.get_int( "aim_range", 0 );
+        const auto next_weapon = obj.get_string( "reach_weapon", "" );
+        const int next_cue = obj.get_int( "reach_cue", 0 );
+        const auto next_strike = obj.has_member( "reach_strike" ) ?
+                                 obj.get_member( "reach_strike" ).get_uint64() : 0;
+        if( next_weapon.size() > 256 || ( !next_weapon.empty() && next_range < 2 ) ||
+            next_cue < 0 || next_cue > static_cast<int>( modern_reach::cue::blocked ) ||
+            ( next_weapon.empty() && ( next_cue || next_strike ) ) ) {
+            obj.allow_omitted_members();
+            return false;
+        }
         std::optional<float> next_steadiness;
         if( obj.has_member( "steadiness" ) ) {
             next_steadiness = obj.get_float( "steadiness" );
@@ -4840,8 +5099,12 @@ bool peer_view::apply_poses( const std::string &payload )
                         row.get_string( 1 ).size() > 512 || row.get_string( 2 ).size() > 2048 ) {
                         return false;
                     }
+                    const int state = row.get_int( 3 );
+                    if( state < 0 || state > 2 ) {
+                        return false;
+                    }
                     next_choices.push_back( { row.get_string( 0 ), row.get_string( 1 ),
-                                              row.get_string( 2 ), row.get_int( 3 ) != 0 } );
+                                              row.get_string( 2 ), state == 1, state == 2 } );
                 }
             }
             data.held_item_icon = { wire.get_string( "held" ), wire.get_string( "variant" ) };
@@ -5133,10 +5396,33 @@ bool peer_view::apply_poses( const std::string &payload )
             primary_capture = false;
             death_tick = next_death;
         }
+        water_prompt = next_death ? 0 : next_water;
+        if( next_death ) {
+            if( !respawning ) {
+                respawning = std::make_shared<respawn_picker>();
+            }
+            if( respawning->replies != replies ) {
+                respawning->waiting_until = {};
+                respawning->replies = replies;
+            }
+        }
         respawn_failed = failed;
         room_start = use_room_start;
         living = std::move( candidates );
+        const bool next_throwing = obj.get_bool( "throwing", false );
+        const bool next_armed = obj.get_bool( "armed_throw", false );
+        if( next_throwing && ( !throwing || ( next_armed && !armed_throw ) ) && inventory && menu ) {
+            menu.reset();
+        }
+        armed_throw = next_armed;
+        throwing = next_throwing;
         aim_range = next_range;
+        if( next_strike && next_strike > reach.strike && next_strike + 5 >= next_tick &&
+            !next_death && !menu && !inventory ) {
+            modern_reach::play_thrust();
+        }
+        reach_weapon = next_weapon;
+        reach = { static_cast<modern_reach::cue>( next_cue ), next_strike };
         steadiness = next_steadiness;
         const auto arrival = std::chrono::steady_clock::now();
         const double interval = std::chrono::duration<double>( arrival - pose_time ).count();
@@ -5181,6 +5467,12 @@ bool peer_view::apply_poses( const std::string &payload )
         }
         version = next_version;
         tick = next_tick;
+        if( hit > hit_sequence ) {
+            hit_sequence = hit;
+            if( !next_death && !inventory && !menu ) {
+                fp3d_hit_marker::pending = true;
+            }
+        }
         if( audio > audio_sequence ) {
             audio_sequence = audio;
             for( const auto &effect : effects ) {
@@ -5394,6 +5686,15 @@ void peer_view::receive_talk( const std::string &payload )
                 talking->window->route_preview = [route] { route->draw(); };
             }
             talking->window->ask_camp_name = obj.get_bool( "camp_name", false );
+#if defined(_WIN32)
+            talking->window->enable_free_dialogue( obj.get_bool( "ai_enabled", false ) );
+            const auto state = obj.get_string( "ai_state", "" );
+            if( state == "waiting" ) {
+                talking->window->free_dialogue_pending();
+            } else if( state == "answered" || state == "failed" ) {
+                talking->window->free_dialogue_result( state == "answered" );
+            }
+#endif
             talking->window->set_history( history );
             talking->window->set_responses( lines, std::vector<bool>( lines.size(), true ) );
         }
@@ -5459,6 +5760,12 @@ void peer_view::service_talk( const std::string &connection )
             panel.pending = trade_request( inventory->revision, panel.step,
                                            static_cast<int>( choice.command ), choice.token, choice.count );
         }
+#if defined(_WIN32)
+    } else if( action == "AI_FREE_DIALOGUE" && panel.window ) {
+        panel.pending = dialogue_request( inventory->revision, panel.step, action, -1, -1,
+                                          panel.window->free_input() );
+        panel.window->free_dialogue_pending();
+#endif
     } else if( action == "CONFIRM" || action == "QUIT" || action == "CHECK_OPINION" ||
         action == "LOOK_AT" || action == "ASSESS_PERSONALITY" || action == "SIZE_UP_STATS" ||
         action == "YELL" ) {
@@ -6560,10 +6867,10 @@ void peer_view::inspect_tile( const std::optional<tripoint_abs_ms> &position, bo
     if( !perspective ) {
         return;
     }
-    if( !cell.writing.empty() && !cell.door && !offers_stairs( cell, 1 ) &&
-        !offers_stairs( cell, -1 ) && !realtime::pipe_direction( cell.first ) ) {
+    if( !cell.writing.empty() && !cell.door && !cell.offers_stairs( 1 ) &&
+        !cell.offers_stairs( -1 ) && !realtime::pipe_direction( cell.first ) ) {
         info.prompt = fp3d_ui::text( "Press [E] to read", "按[E]阅读" );
-    } else if( cell.door || offers_stairs( cell, 1 ) || offers_stairs( cell, -1 ) ||
+    } else if( cell.door || cell.offers_stairs( 1 ) || cell.offers_stairs( -1 ) ||
         realtime::pipe_direction( cell.first ) ) {
         info.prompt = fp3d_ui::text( "Press [E] to interact", "按[E]互动" );
     } else if( distance <= 1 && ( cell.token || cell.cargo ) ) {
@@ -6936,6 +7243,60 @@ bool peer_view::open_spell_list( bool recast )
 
 void peer_view::service_menu( const std::string &connection )
 {
+    if( pending_peek ) {
+        const auto *peek = dynamic_cast<fp3d_curtain::panel *>( menu.get() );
+        const bool acknowledged = terrain.published_peek == pending_peek;
+        if( acknowledged ) {
+            peek_deadline = {};
+        }
+        if( peek && peek->get_is_open() && !death_tick && !players.empty() &&
+            ( acknowledged || std::chrono::steady_clock::now() < peek_deadline ) &&
+            !ImGui::IsKeyPressed( ImGuiKey_Escape, false ) ) {
+            return;
+        }
+        std::ostringstream request;
+        JsonOut out( request );
+        out.start_object();
+        out.member( "sequence", ++action_sequence );
+        out.member( "stop_peek", pending_peek );
+        out.end_object();
+        send_message( connection, fp3d_net::kind::interact, request.str() );
+        pending_peek = 0;
+        if( peek ) {
+            menu.reset();
+        }
+        return;
+    }
+    if( water_menu && ( water_menu != water_prompt || !menu ) ) {
+        menu.reset();
+        water_menu = 0;
+    }
+    if( water_menu ) {
+        const auto choice = fp3d_quick_menu::take_dropdown_choice( *menu );
+        if( !choice && menu->get_is_open() ) {
+            return;
+        }
+        const bool accept = choice && choice->switch_target == 1;
+        if( send_message( connection, fp3d_net::kind::interact,
+                          "water:" + std::to_string( water_menu ) + ( accept ? ":yes" : ":no" ) ) ) {
+            water_answered = water_menu;
+        }
+        water_menu = 0;
+        menu.reset();
+        return;
+    }
+    if( water_prompt && water_answered != water_prompt && !menu && !inventory && !target &&
+        !talking && !chat::typing() && !death_tick && !weapon_mode::wheel_open ) {
+        const auto center = ImGui::GetMainViewport()->GetCenter();
+        const auto hint = fp3d_ui::text( "You may sink or damage your belongings.",
+                                        "你可能下沉，随身物品也可能受损。" );
+        menu = fp3d_quick_menu::create_dropdown( {
+            { fp3d_ui::text( "Stay on land", "留在岸上" ), hint, ACTION_NULL, "WATER_NO" },
+            { fp3d_ui::text( "Enter deep water", "进入深水" ), hint, ACTION_NULL, "WATER_YES", true, true, 1 }
+        }, point( center.x - 120, center.y - 50 ), fp3d_modern_ui::scale_percent() );
+        water_menu = water_prompt;
+        return;
+    }
     if( dynamic_cast<fp3d_nearby::live_list *>( menu.get() ) ) {
         if( !menu->get_is_open() || death_tick ) {
             menu.reset();
@@ -7086,6 +7447,9 @@ void peer_view::service_menu( const std::string &connection )
         if( !respawning ) {
             respawning = std::make_shared<respawn_picker>();
         }
+        if( std::chrono::steady_clock::now() < respawning->waiting_until ) {
+            return;
+        }
         const auto choice = respawning->poll( living, respawn_failed, respawn_role::guest, room_start );
         menu = respawning->panel;
         if( choice ) {
@@ -7099,7 +7463,9 @@ void peer_view::service_menu( const std::string &connection )
                 out.member( "death", death_tick );
                 out.member( "near", choice->endpoint );
                 out.end_object();
-                send_message( connection, fp3d_net::kind::interact, request.str() );
+                if( send_message( connection, fp3d_net::kind::interact, request.str() ) ) {
+                    respawning->waiting_until = std::chrono::steady_clock::now() + std::chrono::seconds( 3 );
+                }
             }
         }
         return;
@@ -7367,6 +7733,11 @@ void peer_view::service_menu( const std::string &connection )
                             ( players.front().flags & ( peer_pose::driving | peer_pose::passenger ) );
         const bool near = !players.empty() && std::abs( at.x - std::floor( players.front().x ) ) <= 1 &&
                           std::abs( at.y - std::floor( players.front().y ) ) <= 1;
+        const ter_str_id curtain( cell.first );
+        if( near && !self && !aboard && !work && terrain.peek_inside && !cell.remembered &&
+            curtain.is_valid() && fp3d_window_actions::closed_curtains( curtain.obj() ) ) {
+            choices.push_back( fp3d_window_actions::peek_entry() );
+        }
         if( !cell.writing.empty() ) {
             choices.push_back( { fp3d_ui::text( "Read sign / inscription", "阅读告示牌或题字" ), "",
                                  ACTION_EXAMINE, "FP3D_READ_WRITING" } );
@@ -7400,12 +7771,12 @@ void peer_view::service_menu( const std::string &connection )
                                     pipe > 0 ? ACTION_MOVE_UP : ACTION_MOVE_DOWN,
                                     pipe > 0 ? "FP3D_PIPE_UP" : "FP3D_PIPE_DOWN" } );
             }
-            if( offers_stairs( cell, 1 ) ) {
+            if( cell.offers_stairs( 1 ) ) {
                 choices.push_back( { fp3d_ui::text( "Go Upstairs", "上楼" ),
                                     fp3d_ui::text( "Walk to the stairs and go up.", "走到楼梯并上楼。" ),
                                     ACTION_MOVE_UP, "FP3D_STAIRS_UP" } );
             }
-            if( offers_stairs( cell, -1 ) ) {
+            if( cell.offers_stairs( -1 ) ) {
                 choices.push_back( { fp3d_ui::text( "Go Downstairs", "下楼" ),
                                     fp3d_ui::text( "Walk to the stairs and go down.", "走到楼梯并下楼。" ),
                                     ACTION_MOVE_DOWN, "FP3D_STAIRS_DOWN" } );
@@ -7679,6 +8050,14 @@ void peer_view::service_menu( const std::string &connection )
             choices.push_back( { open ? fp3d_ui::text( "Open", "打开" ) : fp3d_ui::text( "Close", "关闭" ),
                                 open ? fp3d_ui::text( "Open door", "打开门" ) : fp3d_ui::text( "Close door", "关门" ),
                                 open ? ACTION_OPEN : ACTION_CLOSE, nullptr } );
+            const ter_str_id terrain_id( cell.first );
+            if( cell.second.empty() && terrain_id.is_valid() ) {
+                fp3d_window_actions::describe( choices.back(), terrain_id.obj() );
+                if( offers_curtain_close( cell ) ) {
+                    choices.push_back( { "", "", ACTION_CLOSE, nullptr } );
+                    fp3d_window_actions::describe( choices.back(), terrain_id.obj() );
+                }
+            }
         }
         if( at.token || at.cargo ) {
             choices.push_back( { at.cargo ? fp3d_ui::text( "Browse Cargo / Pick Up", "查看货舱 / 拾取" ) :
@@ -8245,7 +8624,7 @@ void peer_view::service_menu( const std::string &connection )
             out.member( "hatch", at.door );
         } else if( ( choice->action == ACTION_OPEN || choice->action == ACTION_CLOSE ) &&
                    ( at.door == 1 || at.door == 2 ) ) {
-            out.member( "approach_door", at.door );
+            out.member( "approach_door", choice->action == ACTION_OPEN ? 1 : 2 );
         }
         if( choice->action == ACTION_MOVE_UP || choice->action == ACTION_MOVE_DOWN ) {
             out.member( "stairs", choice->action == ACTION_MOVE_UP ? 1 : -1 );
@@ -8260,6 +8639,9 @@ void peer_view::service_menu( const std::string &connection )
         if( choice->action == ACTION_CONTROL_VEHICLE ) {
             out.member( "controls", at.controls );
         }
+        if( choice->action == ACTION_PEEK ) {
+            out.member( "peek", true );
+        }
         if( choice->action == ACTION_SLEEP ) {
             out.member( "sleep", true );
         }
@@ -8267,7 +8649,18 @@ void peer_view::service_menu( const std::string &connection )
         out.member( "y", at.y );
         out.member( "token", 0 );
         out.end_object();
-        send_message( connection, fp3d_net::kind::interact, request.str() );
+        if( send_message( connection, fp3d_net::kind::interact, request.str() ) &&
+            choice->action == ACTION_PEEK && !players.empty() ) {
+            const tripoint_abs_ms site( at.x, at.y, terrain.z );
+            const tripoint_abs_ms body( static_cast<int>( std::floor( players.front().x ) ),
+                                        static_cast<int>( std::floor( players.front().y ) ), terrain.z );
+            pending_peek = action_sequence;
+            peek_deadline = std::chrono::steady_clock::now() + std::chrono::seconds( 3 );
+            target.reset();
+            menu.reset();
+            menu = std::make_shared<fp3d_curtain::panel>( site, body );
+            return;
+        }
     }
     if( choice || !menu->get_is_open() ) {
         menu.reset();
@@ -8310,6 +8703,10 @@ bool peer_view::cancel_work( const std::string &connection )
 
 void peer_view::suspend_local_input( const std::string &connection )
 {
+    modern_throw::preview_range = 0;
+    modern_reach::reticle = modern_reach::cue::off;
+    fp3d_compositor::set_realtime_aim_steadiness( std::nullopt, false );
+    aim_anchor.reset();
     sampled.reset();
     last_held.reset();
     pressed_action.reset();
@@ -8350,6 +8747,10 @@ void peer_view::suspend_local_input( const std::string &connection )
 void peer_view::draw( const std::string &connection )
 {
     presented = nullptr;
+    fp3d_realtime_range::radius = 0;
+    modern_reach::reticle = modern_reach::cue::off;
+    fp3d_compositor::set_realtime_aim_steadiness( std::nullopt, false );
+    aim_anchor.reset();
     const ImGuiViewport *vp = ImGui::GetMainViewport();
     restore_on_out_of_scope restore_season( rendering_season );
     rendering_season = environment ? environment->season : -1;
@@ -8479,7 +8880,7 @@ void peer_view::draw( const std::string &connection )
     }
     // Use one origin for terrain, sprites, labels and inverse mouse picking.
     const point viewport( vp->Size.x, vp->Size.y );
-    const bool dragging = map_drag.dragging( now_ms );
+    const bool dragging = reach_weapon.empty() && map_drag.dragging( now_ms );
     const point cursor = dragging && ImGui::IsMousePosValid( &mouse ) ?
                          point( mouse.x - vp->Pos.x, mouse.y - vp->Pos.y ) : viewport / 2;
     map_pan.update( map_input && zoom > 4, cursor, viewport, ImGui::GetIO().DeltaTime );
@@ -8665,9 +9066,13 @@ void peer_view::draw( const std::string &connection )
             const auto draw = [&]( const std::string &sprite ) {
                 tilecontext->draw_peer_tile( *list, sprite, top.x, top.y, size, false, light, terrain.night_vision );
             };
-            draw( layers.first );
+            tilecontext->draw_peer_tile( *list, layers.first, top.x, top.y, size, false, light,
+                                         terrain.night_vision, nullptr, TILE_CATEGORY::TERRAIN, 0,
+                                         layers.terrain_connections, layers.terrain_rotation );
             if( !layers.second.empty() ) {
-                draw( layers.second );
+                tilecontext->draw_peer_tile( *list, layers.second, top.x, top.y, size, false, light,
+                                             terrain.night_vision, nullptr, TILE_CATEGORY::FURNITURE, 0,
+                                             layers.furniture_connections, layers.furniture_rotation );
             }
             if( layers.remembered ) {
                 continue;
@@ -8691,7 +9096,9 @@ void peer_view::draw( const std::string &connection )
                 }
             }
             if( !layers.trap_id.empty() ) {
-                draw( layers.trap_id );
+                tilecontext->draw_peer_tile( *list, layers.trap_id, top.x, top.y, size, false, light,
+                                             terrain.night_vision, nullptr, TILE_CATEGORY::TRAP, 0,
+                                             terrain.overlay_connections( pos, layers.trap_id, false ) );
             }
             if( layers.unfinished ) {
                 draw( "tr_unfinished_construction" );
@@ -8715,9 +9122,14 @@ void peer_view::draw( const std::string &connection )
             const auto draw_field = [&]( const std::string &id, int intensity ) {
                 const int start = list->VtxBuffer.Size;
                 const auto sprite = id + "_int" + std::to_string( intensity );
-                draw( sprite );
+                const int mask = terrain.overlay_connections( pos, id, true );
+                const auto draw_connected = [&]( const std::string &name ) {
+                    tilecontext->draw_peer_tile( *list, name, top.x, top.y, size, false, light,
+                                                 terrain.night_vision, nullptr, TILE_CATEGORY::FIELD, 0, mask );
+                };
+                draw_connected( sprite );
                 if( start == list->VtxBuffer.Size ) {
-                    draw( id );
+                    draw_connected( id );
                 }
             };
             for( const auto &[id, intensity] : layers.other_fields ) {
@@ -8973,25 +9385,16 @@ void peer_view::draw( const std::string &connection )
             const auto light = cell == terrain.cells.end() || cell->second.remembered ||
                                cell->second.light == lit_level::DARK ? lit_level::LOW : cell->second.light;
             draw_actor( actor, top, light );
-            if( actor.action_progress && actor.health > 0 ) {
-                const float width = std::clamp( size * .72f, 18.f, 76.f );
-                const float height = std::clamp( size * .095f, 4.f, 8.f );
-                const float x = top.x + ( size - width ) * .5f;
-                const float y = top.y + size + height;
-                list->AddRectFilled( ImVec2( x, y ), ImVec2( x + width, y + height ),
+            if( const auto bar = fp3d_attack_bar::warning( size, actor.action_progress,
+                                 actor.melee_windup && actor.health > 0 ) ) {
+                const float x = top.x + ( size - bar->width ) * .5f;
+                const float y = top.y + size + bar->height;
+                list->AddRectFilled( ImVec2( x, y ), ImVec2( x + bar->width, y + bar->height ),
                                      IM_COL32( 19, 28, 42, 255 ) );
-                if( actor.melee_windup ) {
-                    const float split = ( width - 2 ) * .6f;
-                    list->AddRectFilled( ImVec2( x + 1, y + 1 ), ImVec2( x + split, y + height - 1 ),
-                                         IM_COL32( 255, 184, 62, 255 ) );
-                    list->AddRectFilled( ImVec2( x + 1 + split, y + 1 ),
-                                         ImVec2( x + 1 + split + ( width - 2 - split ) * *actor.action_progress,
-                                                 y + height - 1 ), IM_COL32( 246, 55, 85, 255 ) );
-                } else if( *actor.action_progress > 0 ) {
-                    list->AddRectFilled( ImVec2( x + 1, y + 1 ),
-                                         ImVec2( x + 1 + ( width - 2 ) * *actor.action_progress, y + height - 1 ),
-                                         IM_COL32( 57, 160, 255, 255 ) );
-                }
+                const auto color = bar->color;
+                list->AddRectFilled( ImVec2( x + 1, y + 1 ),
+                                     ImVec2( x + 1 + bar->fill, y + bar->height - 1 ),
+                                     IM_COL32( color.r, color.g, color.b, color.a ) );
             }
             if( !actor.speech.empty() ) {
                 labels.push_back( { static_cast<int>( top.x + size / 2 ),
@@ -9088,6 +9491,9 @@ void peer_view::draw( const std::string &connection )
         }
     }
     if( death_tick ) {
+        if( respawning && std::chrono::steady_clock::now() < respawning->waiting_until ) {
+            list->AddText( center, IM_COL32_WHITE, fp3d_ui::text( "Respawning...", "正在重生…" ) );
+        }
         return;
     }
     const auto now = std::chrono::steady_clock::now();
@@ -9293,8 +9699,8 @@ void peer_view::draw( const std::string &connection )
             const auto &cell = it->second;
             const bool near = std::abs( x - std::floor( self.x ) ) <= 1 &&
                               std::abs( y - std::floor( self.y ) ) <= 1;
-            if( !cell.writing.empty() && !cell.door && !offers_stairs( cell, 1 ) &&
-                !offers_stairs( cell, -1 ) && !realtime::pipe_direction( cell.first ) ) {
+            if( !cell.writing.empty() && !cell.door && !cell.offers_stairs( 1 ) &&
+                !cell.offers_stairs( -1 ) && !realtime::pipe_direction( cell.first ) ) {
                 const auto anchor = pointer_mode ? mouse : center;
                 return open_writing( { x, y, static_cast<int>( anchor.x ), static_cast<int>( anchor.y ),
                                        0, 0, terrain.version, false, 0, !near } );
@@ -9303,8 +9709,8 @@ void peer_view::draw( const std::string &connection )
                            ( self.flags & ( peer_pose::hauling | peer_pose::driving | peer_pose::passenger ) ) ) ) {
                 return false;
             }
-            const bool up = offers_stairs( cell, 1 );
-            const bool down = offers_stairs( cell, -1 );
+            const bool up = cell.offers_stairs( 1 );
+            const bool down = cell.offers_stairs( -1 );
             if( ( up && down ) || realtime::pipe_direction( cell.first ) ) {
                 const auto anchor = pointer_mode ? mouse : center;
                 select_tile( x, y, cell, anchor.x, anchor.y );
@@ -9371,7 +9777,7 @@ void peer_view::draw( const std::string &connection )
                 if( !handled && std::hypot( mouse.x - center.x, mouse.y - center.y ) <= radius &&
                     square_dist( *observed, tripoint_abs_ms( x, y, terrain.z ) ) == 1 &&
                     feet != terrain.cells.end() && !feet->second.remembered && feet->second.vehicle.empty() &&
-                    ( offers_stairs( feet->second, 1 ) || offers_stairs( feet->second, -1 ) ||
+                    ( feet->second.offers_stairs( 1 ) || feet->second.offers_stairs( -1 ) ||
                       realtime::pipe_direction( feet->second.first ) ) ) {
                     use( x, y );
                 }
@@ -9414,10 +9820,29 @@ void peer_view::draw( const std::string &connection )
     if( !ImGui::IsMouseDown( ImGuiMouseButton_Left ) ) {
         primary_capture = false;
     }
-    const bool aiming = world_input && aim_range && ( three_d ? fp3d_compositor::peer_secondary_held() :
-                        right_down );
+    const bool pending_click = ( throwing || !reach_weapon.empty() ) && secondary_press && !tapped &&
+                               button_time - *secondary_press <= std::chrono::milliseconds( 180 );
+    const bool aiming = world_input && aim_range && !pending_click &&
+                        ( three_d ? fp3d_compositor::peer_secondary_held() : right_down );
+    const bool braced = aiming && !reach_weapon.empty() && keyboard_ready &&
+                        !weapon_mode::defensive( hud.weapon_mode ) && now - pose_time < std::chrono::milliseconds( 450 );
+    if( braced ) {
+        modern_reach::reticle = reach.status == modern_reach::cue::off ? modern_reach::cue::empty : reach.status;
+        fp3d_compositor::set_realtime_aim_steadiness( 1.f, true );
+        if( pointer_mode && three_d ) {
+            fp3d_realtime_range::radius = aim_range;
+        } else if( !three_d ) {
+            for( int i = 0; i < 128; i += 2 ) {
+                const auto a = fp3d_realtime_range::point_at( aim_range * size, i, 128 );
+                const auto b = fp3d_realtime_range::point_at( aim_range * size, i + 1, 128 );
+                list->AddLine( ImVec2( center.x + a.x, center.y + a.y ),
+                               ImVec2( center.x + b.x, center.y + b.y ), IM_COL32( 236, 187, 93, 180 ) );
+            }
+        }
+    }
+    modern_throw::preview_range = throwing && aiming && !pointer_mode ? aim_range : 0;
     aim_anchor.reset();
-    if( aiming && steadiness && now - pose_time < std::chrono::milliseconds( 450 ) ) {
+    if( ( braced && pointer_mode ) || ( aiming && steadiness && now - pose_time < std::chrono::milliseconds( 450 ) ) ) {
         aim_anchor = pointer_mode ? std::make_pair( mouse.x, mouse.y ) :
                      std::make_pair( center.x, center.y );
     }
@@ -9434,19 +9859,29 @@ void peer_view::draw( const std::string &connection )
     } else if( tapped || primary_capture || aiming ) {
         const auto &origin = display.front();
         pointer_action sample;
+        sample.thrust = braced;
         if( !pointer_mode ) {
             sample.bearing = std::remainder( fp3d_compositor::movement_heading(), 360.f );
-            if( aiming ) {
+            if( braced ) {
+                if( hover_target && hover_target->type == fp3d_targeting::kind::creature &&
+                    hover_target->position.z() == origin.z ) {
+                    sample.bearing = modern_reach::bearing( *hover_target, origin.x, origin.y );
+                } else {
+                    sample.pitch = fp3d_compositor::aim_camera_pitch();
+                }
+            } else if( aiming && reach_weapon.empty() ) {
                 sample.aim = fp3d_compositor::firing_target( aim_range );
                 sample.pitch = fp3d_compositor::aim_camera_pitch();
             }
-            if( !aiming || ( sample.aim && sample.aim->z() == origin.z ) ) {
+            if( braced || !aiming || ( sample.aim && sample.aim->z() == origin.z ) ) {
                 live = sample;
             }
         } else {
             const auto point_at = [&]( int x, int y ) {
                 sample.bearing = std::atan2( x + .5 - origin.x, origin.y - y - .5 ) * 57.295779513;
-                if( aiming ) {
+                if( braced && !three_d ) {
+                    sample.bearing = std::atan2( mouse.x - center.x, center.y - mouse.y ) * 57.295779513;
+                } else if( aiming && !braced ) {
                     sample.aim = tripoint_abs_ms( x, y, origin.z );
                 }
                 live = sample;
@@ -9463,10 +9898,10 @@ void peer_view::draw( const std::string &connection )
                 // position, not the floor behind the cursor or the tile centre.
                 const auto &who = actor->second;
                 sample.bearing = std::atan2( who.x - origin.x, origin.y - who.y ) * 57.295779513;
-                if( aiming ) {
+                if( aiming && !braced ) {
                     sample.aim = tripoint_abs_ms( static_cast<int>( std::floor( who.x ) ),
                                                  static_cast<int>( std::floor( who.y ) ), origin.z );
-                } else {
+                } else if( !braced ) {
                     sample.melee_target = pointed_actor;
                 }
                 live = sample;
@@ -9552,6 +9987,12 @@ void peer_view::draw( const std::string &connection )
             out.write( pressed_action.has_value() );
             out.write( primary_capture && live.has_value() );
             out.end_array();
+            if( action->thrust ) {
+                out.member( "thrust", true );
+                if( action->pitch ) {
+                    out.member( "thrust_pitch", *action->pitch );
+                }
+            }
             if( action->melee_target ) {
                 out.member( "melee_target", action->melee_target );
             }

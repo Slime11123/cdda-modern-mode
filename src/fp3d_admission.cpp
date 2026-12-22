@@ -1,4 +1,7 @@
+#include "modern_throw.h"
+#include "modern_reach.h"
 #include "fp3d_admission.h"
+#include "fp3d_curtain_sight.h"
 
 #include <algorithm>
 #include <cmath>
@@ -300,6 +303,8 @@ struct admission_server::active_guest {
     std::uint64_t death_tick = 0;
     std::optional<std::uint64_t> respawn_near;
     bool respawn_failed = false;
+    std::uint64_t respawn_replies = 0;
+    clock_type::time_point next_respawn{};
     clock_type::time_point next_map{};
     clock_type::time_point next_poses{};
     clock_type::time_point next_reliable{};
@@ -318,6 +323,7 @@ struct admission_server::active_guest {
     peer_map terrain;
     std::map<std::uint64_t, player_outfit> outfits;
 
+    std::uint64_t hit_sequence = 0;
     std::uint64_t audio_sequence = 0;
     std::optional<peer_environment> environment;
     clock_type::time_point next_hud{};
@@ -528,7 +534,8 @@ void admission_server::publish( active_guest &viewer, const std::string &key )
     }
     // Send transforms for known entities before building/compressing a map update.
     publish_map();
-    if( hybrid && !viewer.resend_creatures && !realtime::guest_notice( *viewer.player ) &&
+    const bool hit = realtime::guest_hit_pending( *viewer.player );
+    if( hybrid && !hit && !viewer.resend_creatures && !realtime::guest_notice( *viewer.player ) &&
         viewer.terrain.payment_warning == realtime::spell_refusal::none &&
         now < viewer.next_hud && now < viewer.next_reliable &&
         viewer.player->is_dead_state() == ( viewer.death_tick != 0 ) ) {
@@ -541,6 +548,10 @@ void admission_server::publish( active_guest &viewer, const std::string &key )
         const creature_frame empty;
         const auto &base = viewer.resend_creatures ? empty : sent;
         const bool refresh_all = !base.tick || now >= viewer.next_distant || base.z != viewer.player->posz();
+        std::optional<fp3d_curtain::sight> eye;
+        if( viewer.terrain.validate_peek( *viewer.player, area ) ) {
+            eye.emplace( *viewer.player, *viewer.terrain.peek_window );
+        }
         auto frame = creature_frame::capture( *viewer.player, tick, refresh_all ? nullptr : &base );
         if( refresh_all ) {
             viewer.next_distant = now + std::chrono::milliseconds( 300 );
@@ -561,6 +572,9 @@ void admission_server::publish( active_guest &viewer, const std::string &key )
     out.start_object();
     out.member( "tick", authority.time().tick.value );
     out.member( "version", authority.state_version() );
+    if( const auto prompt = authority.guest_water_request( viewer.endpoint ) ) {
+        out.member( "water_prompt", prompt );
+    }
     if( map_due ) {
         // A fresh map may have introduced or removed chassis IDs.
         cars = chassis_motion( *viewer.player, area, viewer.terrain );
@@ -576,6 +590,7 @@ void admission_server::publish( active_guest &viewer, const std::string &key )
         out.member( "death_tick", viewer.death_tick );
         out.member( "room_start", legacy_start );
         out.member( "respawn_failed", viewer.respawn_failed );
+        out.member( "respawn_replies", viewer.respawn_replies );
         out.member( "respawn_targets" );
         out.start_array();
         for( const auto &[endpoint, name] : living_players() ) {
@@ -590,7 +605,18 @@ void admission_server::publish( active_guest &viewer, const std::string &key )
         out.member( "attack_progress", *progress );
     }
     const auto held = viewer.player->get_wielded_item();
-    if( held && held->is_gun() && !viewer.player->is_dead_state() ) {
+    const int reach = modern_reach::range( *viewer.player, held );
+    if( reach && !viewer.player->is_dead_state() ) {
+        out.member( "aim_range", std::min( 64, reach ) );
+        out.member( "reach_weapon", held->typeId().str() );
+        const auto result = authority.reach_feedback( viewer.endpoint );
+        out.member( "reach_cue", static_cast<int>( result.status ) );
+        out.member( "reach_strike", result.strike );
+    } else if( modern_throw::ready( held ) && !viewer.player->is_dead_state() ) {
+        out.member( "aim_range", std::clamp( viewer.player->throw_range( *held ), 0, 64 ) );
+        out.member( "throwing", true );
+        out.member( "armed_throw", held->active && held->countdown_point != calendar::turn_max );
+    } else if( held && held->is_gun() && !viewer.player->is_dead_state() ) {
         const auto mode = held->gun_current_mode();
         if( mode && !mode.melee() ) {
             out.member( "aim_range", std::clamp( mode->gun_range( viewer.player.get() ), 1, 64 ) );
@@ -713,7 +739,7 @@ void admission_server::publish( active_guest &viewer, const std::string &key )
             out.write( entry.id );
             out.write( entry.label );
             out.write( entry.detail );
-            out.write( entry.passive ? 1 : 0 );
+            out.write( entry.locked ? 2 : entry.passive ? 1 : 0 );
             out.end_array();
         }
         out.end_array();
@@ -826,6 +852,9 @@ void admission_server::publish( active_guest &viewer, const std::string &key )
                     refusal == spell_refusal::bionic ? "bionic" : "changed" );
     }
 
+    if( hit ) {
+        out.member( "hit_seq", viewer.hit_sequence + 1 );
+    }
     const auto effects = sounds::pending_effects( *viewer.player );
     if( !effects.empty() ) {
         out.member( "audio_seq", viewer.audio_sequence + 1 );
@@ -847,6 +876,10 @@ void admission_server::publish( active_guest &viewer, const std::string &key )
     const bool notice = write_guest_notice( out, *viewer.player, static_cast<size_t>( buffer.tellp() ) );
     out.end_object();
     if( send_message( key, kind::poses, buffer.str() ) ) {
+        if( hit ) {
+            ++viewer.hit_sequence;
+            realtime::consume_guest_hit( *viewer.player );
+        }
         viewer.terrain.payment_warning = spell_refusal::none;
         if( !effects.empty() ) {
             ++viewer.audio_sequence;
@@ -906,6 +939,8 @@ bool admission_server::try_respawn( std::uint64_t endpoint, std::uint64_t near )
         return false;
     }
     next_roster = {};
+    const auto due = clock_type::now() + std::chrono::seconds( 1 );
+    life_save_due = life_changed ? std::min( life_save_due, due ) : due;
     life_changed = true;
     return true;
 }
@@ -994,14 +1029,16 @@ void admission_server::run_host_commands()
 
 std::optional<bool> admission_server::checkpoint_changes( bool host_watching )
 {
-    if( session_phase() != phase::hosting || !world_generator->active_world ||
-        clock_type::now() < retry_checkpoint ) {
+    if( session_phase() != phase::hosting || !world_generator->active_world ) {
         return std::nullopt;
     }
     run_host_commands();
     const bool keep = world_generator->active_world->simulation_settings().keep_inventory_on_death;
     const auto settle = [&]( avatar &who, map &area ) {
         if( who.is_dead_state() && !awaiting_respawn( who ) && settle_death( who, area, keep ) ) {
+            if( !life_changed ) {
+                life_save_due = clock_type::now() + std::chrono::seconds( 3 );
+            }
             life_changed = true;
         }
     };
@@ -1020,6 +1057,8 @@ std::optional<bool> admission_server::checkpoint_changes( bool host_watching )
             if( guest.respawn_near && !guest.leaving && transport_open( entry.first ) ) {
                 guest.respawn_failed = !try_respawn( guest.endpoint.value, *guest.respawn_near );
                 guest.respawn_near.reset();
+                ++guest.respawn_replies;
+                guest.next_reliable = {};
                 guest.next_poses = {};
                 if( !guest.respawn_failed ) {
                     guest.death_tick = 0;
@@ -1041,9 +1080,13 @@ std::optional<bool> admission_server::checkpoint_changes( bool host_watching )
             }
         }
     }
-    if( !life_changed && std::none_of( guests.begin(), guests.end(), []( const auto &entry ) {
-            return entry.second->leaving;
-        } ) ) {
+    // Publish death/respawn first. A quick respawn shares the death checkpoint.
+    // Departures still require a synchronous save before releasing the player.
+    if( clock_type::now() < retry_checkpoint ||
+        ( ( !life_changed || clock_type::now() < life_save_due ) &&
+          std::none_of( guests.begin(), guests.end(), []( const auto &entry ) {
+              return entry.second->leaving;
+          } ) ) ) {
         return std::nullopt;
     }
     // A guest may have just taken a stack from the map, or left it behind.
@@ -1604,13 +1647,13 @@ void admission_server::service()
                 // Queue until the outer simulation save point. Only the owner
                 // can act, and a packet for an earlier death cannot be reused.
                 if( guest.death_tick && guest.player->is_dead_state() && !guest.respawn_near &&
-                    request->payload.size() <= 128 && now >= guest.next_command ) {
-                    guest.next_command = now + std::chrono::milliseconds( 250 );
+                    request->payload.size() <= 128 && now >= guest.next_respawn ) {
                     try {
                         const auto obj = json_loader::from_string( request->payload.substr( 8 ) ).get_object();
                         obj.allow_omitted_members();
                         if( obj.get_member( "death" ).get_uint64() == guest.death_tick ) {
                             guest.respawn_near = obj.get_member( "near" ).get_uint64();
+                            guest.next_respawn = now + std::chrono::milliseconds( 100 );
                         }
                     } catch( const std::exception & ) {
                         // Malformed requests have no effect.
@@ -1621,6 +1664,20 @@ void admission_server::service()
             if( guests.count( key ) && guests.at( key )->player->is_dead_state() &&
                 ( request->type == kind::inventory || request->type == kind::interact ||
                   request->type == kind::command ) ) {
+                continue;
+            }
+            if( request->type == kind::interact && guests.count( key ) &&
+                request->payload.compare( 0, 6, "water:" ) == 0 ) {
+                auto &guest = *guests.at( key );
+                const auto serial = authority.guest_water_request( guest.endpoint );
+                if( serial ) {
+                    const auto prefix = "water:" + std::to_string( serial );
+                    if( request->payload == prefix + ":yes" || request->payload == prefix + ":no" ) {
+                        authority.answer_guest_water( guest.endpoint, serial, request->payload == prefix + ":yes" );
+                        guest.next_poses = {};
+                        guest.next_hud = {};
+                    }
+                }
                 continue;
             }
             if( request->type == kind::inventory && guests.count( key ) ) {
@@ -1737,7 +1794,17 @@ void admission_server::service()
                             command.combat.melee_target.value = id;
                         }
                         command.combat.cycle_fire_mode = obj.get_bool( "cycle_mode", false );
-                        if( obj.has_member( "aim" ) ) {
+                        if( obj.get_bool( "thrust", false ) ) {
+                            if( !obj.has_member( "primary" ) || obj.has_member( "aim" ) ||
+                                command.combat.melee_target.value ||
+                                !modern_reach::range( *guest.player, guest.player->get_wielded_item() ) ) {
+                                continue;
+                            }
+                            command.combat.aim_held = true;
+                            if( obj.has_member( "thrust_pitch" ) ) {
+                                command.combat.aim_camera_pitch_degrees = obj.get_float( "thrust_pitch" );
+                            }
+                        } else if( obj.has_member( "aim" ) ) {
                             const auto aim = obj.get_array( "aim" );
                             if( ( aim.size() != 3 && aim.size() != 4 ) || !obj.has_member( "primary" ) ) {
                                 continue;

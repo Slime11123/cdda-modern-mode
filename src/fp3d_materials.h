@@ -106,12 +106,17 @@ void prepare( const fp3d_snapshot::scene_snapshot &scene,
               const fp3d_snapshot::sprite *pickup_item = nullptr, bool iris_glass = false,
               bool iris_opaque = false, bool iris_water_bed = false,
               const std::vector<fp3d_horizons::visible_region> &horizons = {} );
+// Run the same request selection without painting, reclaiming or changing the atlas.
+bool scene_materials_resident( const fp3d_snapshot::scene_snapshot &scene,
+                               const std::vector<fp3d_horizons::visible_region> &horizons );
 // An independently owned menu icon, not a UV borrowed from the world atlas.
 SDL_Texture_Ptr character_icon( const Character &character );
 SDL_Texture_Ptr item_icon( const fp3d_snapshot::sprite &image, bool placeholder = true );
 // Draw a small genuine tile from whichever tileset the native renderer loaded.
 // Unlike item_icon this has no fake/magenta placeholder on absent art.
 SDL_Texture_Ptr tileset_icon( const std::string &id );
+// Fit the visible effect, not its transparent actor-sized tile, into the HUD cell.
+SDL_Texture_Ptr hud_effect_icon( const std::string &id );
 SDL_Texture_Ptr vehicle_icon( const fp3d_vehicle::part_view &part );
 unsigned revision();
 std::size_t atlas_slot_count();

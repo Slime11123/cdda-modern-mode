@@ -131,6 +131,11 @@ struct talk_effect_t {
 
         talk_topic apply( dialogue &d )
         const;
+        // Use the same native effects, but put equipment handover feedback in
+        // the active conversation instead of opening a second input loop.
+        talk_topic apply_with_equipment_receipt( dialogue &d, std::string &receipt ) const;
+        bool grants_equipment() const;
+        bool acknowledges_equipment() const;
         static void update_missions( dialogue &d );
         dialogue_consequence get_consequence( dialogue const &d ) const;
 
@@ -199,6 +204,7 @@ struct talk_effect_t {
             return effects.size() == 2 ? aid_fee.get() : nullptr;
         }
     private:
+        talk_topic apply_impl( dialogue &d, std::string *receipt ) const;
         talkfunction_ptr native_action = nullptr;
         bool recruitment_chain = false;
         bool social_chat = false;

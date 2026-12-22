@@ -4,6 +4,7 @@
 #include <chrono>
 #include <deque>
 #include "fp3d_fast.h"
+#include "reach_feedback.h"
 #include "modern_2d_camera.h"
 #include "type_id.h"
 #include <cstdint>
@@ -107,6 +108,14 @@ struct peer_tile {
     // Observer-specific labels. Never carried into terrain memory.
     std::string inspection_text = {};
     std::string writing = {}; // Visible signs and graffiti, filtered by the host for this viewer.
+    // Host terrain and furniture flags for this visible cell. Up = 1, down = 2.
+    int stair_directions = 0;
+    // Client-only autotiling. Never affects host interaction revisions.
+    uint8_t terrain_connections = 0;
+    uint8_t terrain_rotation = 0;
+    uint8_t furniture_connections = 0;
+    uint8_t furniture_rotation = 0;
+    bool offers_stairs( int direction ) const;
     void capture_vehicle_door( const vpart_position &vp, bool outside );
     void capture_parked_access( map &here, const avatar &viewer, const vpart_position &vp );
     bool operate_vehicle_door( avatar &viewer, map &here, const vpart_position &vp ) const;
@@ -122,7 +131,7 @@ struct peer_tile {
         return first == other.first && second == other.second && item == other.item &&
                token == other.token && door == other.door && vehicle == other.vehicle &&
                sprite_vehicle == other.sprite_vehicle && inspection_text == other.inspection_text &&
-               writing == other.writing &&
+               writing == other.writing && stair_directions == other.stair_directions &&
                rotation == other.rotation && remembered == other.remembered &&
                trap_id == other.trap_id && field_id == other.field_id && intensity == other.intensity && cargo == other.cargo &&
                vehicle_bench == other.vehicle_bench &&
@@ -149,6 +158,12 @@ using peer_storeys = std::map<tripoint_abs_ms, peer_storey_tile>;
 using visible_vehicles = std::map<std::uint64_t, std::shared_ptr<const fp3d_vehicle::vehicle_view>>;
 struct inventory_session;
 struct peer_map {
+    std::optional<tripoint_abs_ms> peek_window;
+    tripoint_abs_ms peek_body = tripoint_abs_ms::zero;
+    std::uint64_t peek_sequence = 0;
+    std::uint64_t published_peek = 0;
+    bool peek_inside = false;
+    bool validate_peek( const avatar &viewer, const map &here );
     std::chrono::steady_clock::time_point next_look{};
     std::string look( avatar &viewer, map &here, const std::string &request );
     std::optional<realtime::atm_funds> atm;
@@ -205,6 +220,7 @@ struct peer_map {
     std::uint64_t version = 0;
     bool force_full = false;
     bool current_target( const std::pair<int, int> &key, std::uint64_t revision ) const;
+    int overlay_connections( const std::pair<int, int> &pos, const std::string &id, bool field ) const;
     bool apply( const std::string &payload, bool full );
     void write_cells( JsonOut &out, visible_map &next, bool full ) const;
     bool publish( avatar &viewer, const std::string &connection, std::uint64_t tick,
@@ -471,6 +487,7 @@ struct peer_view {
     struct pointer_action {
         double bearing = 0;
         std::uint64_t melee_target = 0;
+        bool thrust = false;
         std::optional<tripoint_abs_ms> aim;
         std::optional<float> pitch;
     };
@@ -486,7 +503,11 @@ struct peer_view {
     std::string reload_request;
     std::vector<std::string> reload_labels;
     bool cycle_mode = false;
+    bool armed_throw = false;
+    bool throwing = false;
     int aim_range = 0;
+    std::string reach_weapon;
+    modern_reach::feedback reach;
     std::optional<float> steadiness;
     std::optional<std::pair<float, float>> aim_anchor;
     int ping = 0;
@@ -560,6 +581,8 @@ struct peer_view {
     std::string atm_caption;
     void receive_job_menu( const std::string &payload );
     std::shared_ptr<cataimgui::window> menu;
+    std::uint64_t pending_peek = 0;
+    std::chrono::steady_clock::time_point peek_deadline{};
     std::weak_ptr<cataimgui::window> quick_actions_menu;
     bool quick_grab = false;
     std::optional<panel_action> quick_spell;
@@ -568,6 +591,9 @@ struct peer_view {
     bool open_spell_list( bool recast );
     void open_wait_menu();
     std::shared_ptr<respawn_picker> respawning;
+    std::uint64_t water_prompt = 0;
+    std::uint64_t water_answered = 0;
+    std::uint64_t water_menu = 0;
     std::uint64_t death_tick = 0;
     respawn_targets living;
     bool respawn_failed = false;
@@ -583,6 +609,7 @@ struct peer_view {
         int body_y = 0;
     };
     std::vector<player_label> labels;
+    std::uint64_t hit_sequence = 0;
     std::uint64_t audio_sequence = 0;
     std::vector<sounds::realtime_sound_marker> sound_markers;
     std::chrono::steady_clock::time_point sound_deadline{};

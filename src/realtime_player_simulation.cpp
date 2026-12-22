@@ -1,3 +1,6 @@
+#include "projectile.h"
+#include "modern_throw.h"
+#include "modern_reach.h"
 #include "weapon_guard.h"
 #include "weapon_mode.h"
 #include "realtime_player_simulation.h"
@@ -24,6 +27,7 @@
 #include "realtime_messages.h"
 #if defined(TILES) && defined(ENABLE_FP3D)
 #include "fp3d_ui_language.h"
+#include "fp3d_hit_marker.h"
 #endif
 #include "realtime_weather.h"
 #include "current_map.h"
@@ -60,6 +64,10 @@
 #include "fp3d_aim_reticle.h"
 #if defined(TILES) && defined(ENABLE_FP3D)
 #include "fp3d_admission.h"
+#if defined(_WIN32)
+#include "fp3d_peer_impacts.h"
+#include "fp3d_projectile_fx.h"
+#endif
 #include "fp3d_respawn.h"
 #include "fp3d_peer_vehicle.h"
 #include "fp3d_peer_inventory.h"
@@ -75,6 +83,7 @@
 #include "json.h"
 #include "json_loader.h"
 #include "itype.h"
+#include "iuse_actor.h"
 #include "level_cache.h"
 #include "lightmap.h"
 #include "map.h"
@@ -961,7 +970,8 @@ class foot_collision : public collision_map
                 return true;
             }
             if( vehicle_blocks_walker( part, actor ) ||
-                ( !here.supports_zlevels() && !part && !guest_floor( here, tile ) ) ) {
+                ( !here.supports_zlevels() && !part && !guest_floor( here, tile ) &&
+                  !( allow_swim && swimming_tile( here, tile, actor ) ) ) ) {
                 return true;
             }
             return ( !part && ( !allow_swim || !here.has_flag( ter_furn_flag::TFLAG_SWIMMABLE, tile ) ) &&
@@ -1054,6 +1064,31 @@ bool mount_blocked( const Character &rider, const map &here, const tripoint_bub_
              here.has_flag_ter( ter_furn_flag::TFLAG_SMALL_PASSAGE, tile ) ) ||
            ( requires_swimming( here, tile, rider ) &&
              ( !mount.swims() || mount.get_size() < rider.get_size() + 2 ) );
+}
+
+// Match avatar_action::move: only the marked half of a ramp changes level,
+// and only when the actor's center actually enters a different tile.
+static int ramp_step( const map &area, const tripoint_abs_ms &entry )
+{
+    const auto p = area.get_bub( entry );
+    if( !area.inbounds( p ) || area.veh_at( p ) ) {
+        return 0;
+    }
+    if( area.has_flag( ter_furn_flag::TFLAG_RAMP_UP, p ) ) {
+        return 1;
+    }
+    return area.has_flag( ter_furn_flag::TFLAG_RAMP_DOWN, p ) ? -1 : 0;
+}
+
+static bool ramp_landing_clear( map &area, const avatar &who, world_position landing )
+{
+    const auto tile = containing_tile( landing );
+    const auto p = area.get_bub( tile );
+    return area.inbounds( p ) && guest_floor( area, p ) && !area.veh_at( p ) &&
+           !foot_collision( area, who ).blocks_actor( tile.x(), tile.y(), tile.z() ) &&
+           !get_creature_tracker().creature_at( tile ) &&
+           native_collision_map( area ).can_place_actor( get_creature_tracker(), tile,
+                   landing.x - tile.x(), landing.y - tile.y(), &who );
 }
 
 bool mounted_travel_tile( const map &here, const avatar &actor, const tripoint_abs_ms &tile )
@@ -1234,6 +1269,35 @@ native_player_simulation::native_player_simulation( game &owner, map &here, avat
 // admission server releases its avatars. Never look up an unassigned ID.
 static std::map<int, avatar *> remote_bodies;
 static std::map<const avatar *, std::deque<std::string>> guest_notices;
+static std::map<const avatar *, bool> guest_hits;
+
+void record_attack_contact( const Creature *source, const Creature &target )
+{
+    if( !source || source == &target || !source->is_avatar() ) {
+        return;
+    }
+    const avatar *actor = source->as_avatar();
+    if( const auto it = guest_hits.find( actor ); it != guest_hits.end() ) {
+        it->second = true;
+    } else if( g && actor == &get_avatar() ) {
+#if defined(TILES) && defined(ENABLE_FP3D)
+        fp3d_hit_marker::pending = true;
+#endif
+    }
+}
+
+bool guest_hit_pending( const avatar &recipient )
+{
+    const auto it = guest_hits.find( &recipient );
+    return it != guest_hits.end() && it->second;
+}
+
+void consume_guest_hit( const avatar &recipient )
+{
+    if( const auto it = guest_hits.find( &recipient ); it != guest_hits.end() ) {
+        it->second = false;
+    }
+}
 
 void queue_guest_notice( const avatar &recipient, const std::string &text )
 {
@@ -1318,6 +1382,7 @@ Character *remote_passenger( const character_id &id )
 
 static void forget_body( const avatar *body )
 {
+    guest_hits.erase( body );
     guest_notices.erase( body );
     for( auto it = remote_bodies.begin(); it != remote_bodies.end(); ++it ) {
         if( it->second == body ) {
@@ -2349,6 +2414,8 @@ bool native_player_simulation::relocate_player( player_id endpoint, const tripoi
     } else {
         auto &remote = it->second;
         remote.region = std::move( lease );
+        remote.water.target.reset();
+        remote.water.declined = false;
         remote.action = {};
         remote.stop_travel();
         remote.move_ready = {};
@@ -2498,6 +2565,7 @@ bool native_player_simulation::attach_guest( player_id endpoint, avatar &guest, 
     if( guest.getID().is_valid() ) {
         remote_bodies.emplace( guest.getID().get_value(), &guest );
     }
+    guest_hits.emplace( &guest, false );
     guest.set_realtime_entity_id( id.value );
     auto &remote = guests.emplace( endpoint, guest_actor{ &guest, id, std::move( lease ), survey } )
                    .first->second;
@@ -2924,7 +2992,18 @@ bool native_player_simulation::guest_stairs( player_id endpoint, int direction )
     auto lease = region_for( here, target );
     map &destination = lease ? *lease : here;
     const swap_map context( destination );
+    // A rotated surface station need not align with its fixed underground layout.
+    // Resolve from the guest's absolute position in the destination map's coordinates.
+    if( !pipe ) {
+        const auto stairs = owner.find_stairs( destination, target.z(), destination.get_bub( from ) );
+        if( !stairs ) {
+            return false;
+        }
+        target = destination.get_abs( *stairs );
+    }
     const auto p = destination.get_bub( target );
+    const bool lift_cover = !pipe && direction > 0 &&
+                            destination.ter( p ) == ter_str_id( "t_manhole_cover" );
     const auto free_space = [&]( const tripoint_bub_ms &tile ) {
         const auto abs = destination.get_abs( tile );
         return destination.inbounds( tile ) && destination.passable( tile ) &&
@@ -2979,7 +3058,8 @@ bool native_player_simulation::guest_stairs( player_id endpoint, int direction )
                 return false;
             }
         }
-    } else if( !destination.has_flag( direction > 0 ? flag::TFLAG_GOES_DOWN : flag::TFLAG_GOES_UP, p ) ||
+    } else if( ( !lift_cover && !destination.has_flag( direction > 0 ? flag::TFLAG_GOES_DOWN :
+                 flag::TFLAG_GOES_UP, p ) ) ||
                !free_space( p ) || !guest_floor( destination, p ) ) {
         return false;
     }
@@ -2990,6 +3070,11 @@ bool native_player_simulation::guest_stairs( player_id endpoint, int direction )
     const world_position landing{ target.x() + 0.5, target.y() + 0.5, target.z() };
     if( !core.set_position( remote.entity, landing ) ) {
         return false;
+    }
+    if( lift_cover ) {
+        // Match native ascent only after the move succeeds. Descent still requires prying.
+        destination.ter_set( p, ter_str_id( "t_manhole" ) );
+        destination.spawn_item( p, itype_id( "manhole_cover" ) );
     }
     body.setpos( target, false );
     save_position( body, landing );
@@ -3769,6 +3854,8 @@ void native_player_simulation::update_guests( std::chrono::milliseconds elapsed,
         const scoped_player_messages personal( &body );
         const scoped_crafter crafter( body );
         map &area = guest_map( endpoint );
+        // Keep the departure floor alive until the scoped map is restored.
+        const auto departure_region = remote.region;
         const swap_map context( area );
         bind_work( body.activity, remote.work_id, remote.work_credit, remote.work_time );
         const auto work_elapsed = work_budget( body, area, remote.pace, elapsed, base_work_elapsed,
@@ -4750,6 +4837,13 @@ void native_player_simulation::update_guests( std::chrono::milliseconds elapsed,
         double mx = intent.x;
         double my = intent.y;
         double norm = std::hypot( mx, my );
+        auto &water = remote.water;
+        if( norm == 0 ) {
+            water.declined = false;
+        }
+        if( water.origin != body.pos_abs() || core.time().action_time >= water.until ) {
+            water.target.reset();
+        }
         if( remote.loot && remote.route.empty() && fresh_input && remote.sequence ) {
             // Revalidate storage and plan a new route before moving again.
             body.activity = std::move( *remote.loot );
@@ -4964,11 +5058,17 @@ void native_player_simulation::update_guests( std::chrono::milliseconds elapsed,
         if( norm < 1e-7 ) {
             continue;
         }
-        const double distance = std::min( { .5, norm, human_travel_speed( body, cost ) *
+        const bool swimming = swimming_tile( area, current, body );
+        const double speed = swimming ? grip_speed( body ) * human_stride_multiplier *
+                             std::max( 1, body.get_speed() ) / std::clamp( body.swim_speed(), 1, 200 ) :
+                             human_travel_speed( body, cost );
+        const double distance = std::min( { .5, norm, speed *
                                            std::chrono::duration<double>( elapsed ).count() } );
         dx /= norm;
         dy /= norm;
-        const foot_collision terrain( area, body );
+        const bool manual_swim = remote.route.empty() && !remote.approach && !remote.boarding &&
+                                 !grabbing && !body.activity && !body.is_hauling();
+        const foot_collision terrain( area, body, manual_swim );
         const auto next = core.move_actor( remote.entity, dx * distance, dy * distance, terrain );
         if( !next || *next == previous ) {
             if( grabbing && body.activity.id() == furniture_activity ) {
@@ -4979,6 +5079,56 @@ void native_player_simulation::update_guests( std::chrono::milliseconds elapsed,
         }
         const auto tile = containing_tile( *next );
         if( tile != body.pos_abs() ) {
+            if( const int dz = ramp_step( area, tile ) ) {
+                world_position landing = *next;
+                landing.z += dz;
+                const auto target = containing_tile( landing );
+                if( grabbing || landing.z < -OVERMAP_DEPTH || landing.z > OVERMAP_HEIGHT ) {
+                    core.set_position( remote.entity, previous );
+                    remote.stop_travel();
+                    continue;
+                }
+                // Check loaded terrain first. Pushing against a blocked ramp must not
+                // repeatedly construct a separate lightmap for the floor above.
+                if( here.inbounds( target - point( 1, 1 ) ) && here.inbounds( target + point( 1, 1 ) ) ) {
+                    const swap_map primary_context( here );
+                    const auto p = here.get_bub( target );
+                    if( !guest_floor( here, p ) || here.impassable( p ) || here.veh_at( p ) ||
+                        get_creature_tracker().creature_at( target ) ) {
+                        core.set_position( remote.entity, previous );
+                        remote.stop_travel();
+                        continue;
+                    }
+                }
+                auto lease = region_for( here, target );
+                map &destination = lease ? *lease : here;
+                const swap_map landing_context( destination );
+                remote.stop_travel();
+                if( !ramp_landing_clear( destination, body, landing ) ||
+                    !core.set_position( remote.entity, landing ) ) {
+                    core.set_position( remote.entity, previous );
+                    continue;
+                }
+                remote.region = std::move( lease );
+                water.target.reset();
+                body.setpos( target, false );
+                body.set_underwater( false );
+                save_position( body, landing );
+                if( body.is_hauling() ) {
+                    const swap_map origin_context( area );
+                    continue_hauling( body, area, current );
+                }
+                if( advance_stride( body, std::hypot( landing.x - previous.x, landing.y - previous.y ),
+                                    cost, false, remote.stride, remote.effort ) ) {
+                    body.make_footstep_noise();
+                }
+                destination.creature_on_trap( body );
+                if( body.pos_abs() != target ) {
+                    core.set_position( remote.entity, saved_position( body ) );
+                }
+                actor_pose_changed = true;
+                continue;
+            }
             // Transfer to the passenger solver on the first open mount, not
             // just at the destination. Never walk through the car as a free actor.
             if( area.inbounds( tile ) && area.veh_at( tile ) ) {
@@ -5007,8 +5157,10 @@ void native_player_simulation::update_guests( std::chrono::milliseconds elapsed,
                     continue;
                 }
             }
+            const bool swim_step = manual_swim && area.inbounds( tile ) &&
+                                   swimming_tile( area, area.get_bub( tile ), body );
             if( !area.inbounds( tile ) || get_creature_tracker().creature_at( tile ) ||
-                !guest_floor( area, area.get_bub( tile ) ) || area.veh_at( tile ) ) {
+                ( !swim_step && !guest_floor( area, area.get_bub( tile ) ) ) || area.veh_at( tile ) ) {
                 remote.stop_travel();
                 if( grabbing && body.activity.id() == furniture_activity ) {
                     body.cancel_activity();
@@ -5017,9 +5169,37 @@ void native_player_simulation::update_guests( std::chrono::milliseconds elapsed,
                 continue;
             }
             const auto origin = body.pos_abs();
-            body.setpos( tile, false );
             const auto landing = area.get_bub( tile );
-            if( area.tr_at( landing ) == trap_str_id( "tr_temple_flood" ) ) {
+            if( swim_step && !swimming && ( water.target != tile || !water.accepted ) ) {
+                core.set_position( remote.entity, previous );
+                if( !water.declined && !water.target ) {
+                    water.origin = origin;
+                    water.target = tile;
+                    ++water.serial;
+                    water.accepted = false;
+                    water.until = core.time().action_time + std::chrono::seconds( 30 );
+                }
+                continue;
+            }
+            water.target.reset();
+            if( swim_step ) {
+                const int moves = body.get_moves();
+                avatar_action::swim( area, body, landing );
+                body.set_moves( moves );
+                if( body.pos_abs() == tile && !body.is_dead_state() ) {
+                    area.creature_on_trap( body );
+                }
+                if( body.pos_abs() != tile || body.is_dead_state() ) {
+                    core.set_position( remote.entity, saved_position( body ) );
+                    continue;
+                }
+            } else {
+                body.setpos( tile, false );
+                if( swimming ) {
+                    body.set_underwater( false );
+                }
+            }
+            if( !swim_step && area.tr_at( landing ) == trap_str_id( "tr_temple_flood" ) ) {
                 area.maybe_trigger_trap( landing, body, true );
             }
             if( body.is_hauling() ) {
@@ -5032,13 +5212,14 @@ void native_player_simulation::update_guests( std::chrono::milliseconds elapsed,
                     continue_hauling( body, area, area.get_bub( origin ) );
                 }
 #if defined(TILES) && defined(ENABLE_FP3D)
-            } else if( !grabbing && !remote.zone && body.pos_abs() == tile ) {
+            } else if( !swim_step && !grabbing && !remote.zone && body.pos_abs() == tile ) {
                 fp3d_multiplayer::guest_autopickup( body, area );
 #endif
             }
         }
         save_position( body, *next );
-        if( advance_stride( body, std::hypot( next->x - previous.x, next->y - previous.y ),
+        if( advance_stride( body, swimming || swimming_tile( area, body.pos_bub( area ), body ) ?
+                            0.0 : std::hypot( next->x - previous.x, next->y - previous.y ),
                             cost, false, remote.stride, remote.effort ) ) {
             body.make_footstep_noise();
         }
@@ -5140,6 +5321,31 @@ world_position native_player_simulation::player_position() const
     return core.position_of( actor_id ).value();
 }
 
+std::optional<float> native_player_simulation::combat_state::fuse_progress( const avatar &who ) const
+{
+    const auto held = who.get_wielded_item();
+    const bool armed = held && held->active && held->has_var( "modern_fuse_turns" ) &&
+                       held->countdown_point != calendar::turn_max;
+    if( !armed ) {
+        return std::nullopt;
+    }
+    const auto end = held->countdown_point;
+    const int duration = held->get_var( "modern_fuse_turns", 0 );
+    if( duration <= 0 || end <= calendar::turn ) {
+        return std::nullopt;
+    }
+    return std::min( 1.f, to_turns<int>( end - calendar::turn ) / static_cast<float>( duration ) );
+}
+
+modern_reach::feedback native_player_simulation::reach_feedback( player_id endpoint ) const
+{
+    if( endpoint == player ) {
+        return local_combat.reach;
+    }
+    const auto it = guests.find( endpoint );
+    return it == guests.end() ? modern_reach::feedback{} : it->second.action.reach;
+}
+
 std::optional<float> native_player_simulation::guest_attack_progress( player_id endpoint ) const
 {
     const auto it = guests.find( endpoint );
@@ -5147,11 +5353,17 @@ std::optional<float> native_player_simulation::guest_attack_progress( player_id 
         return std::nullopt;
     }
     const auto &state = it->second.action;
+    if( const auto fuse = state.fuse_progress( *it->second.body ) ) {
+        return fuse;
+    }
     return attack_progress( core.time().action_time, state.attack_started, state.next_attack );
 }
 
 std::optional<float> native_player_simulation::local_attack_progress() const
 {
+    if( const auto fuse = local_combat.fuse_progress( actor ) ) {
+        return fuse;
+    }
     return attack_progress( core.time().action_time, local_combat.attack_started,
                             local_combat.next_attack );
 }
@@ -5186,6 +5398,10 @@ std::optional<float> native_player_simulation::steadiness( const avatar &who,
 {
     if( !state.raised_weapon || who.is_dead_state() ) {
         return std::nullopt;
+    }
+    if( modern_throw::ready( state.raised_weapon ) ) {
+        // Throws use the same reticle but have no firearm recoil to settle.
+        return 1.f;
     }
     const gun_mode mode = state.raised_weapon->gun_current_mode();
     if( !mode || mode.melee() ) {
@@ -7028,6 +7244,32 @@ bool native_player_simulation::answer_encounter( std::uint64_t sequence, mattack
     return resolved;
 }
 
+std::uint64_t native_player_simulation::guest_water_request( player_id endpoint ) const
+{
+    const auto it = guests.find( endpoint );
+    if( it == guests.end() ) {
+        return 0;
+    }
+    const auto &water = it->second.water;
+    return water.target && !water.accepted && water.origin == it->second.body->pos_abs() &&
+           core.time().action_time < water.until ? water.serial : 0;
+}
+
+void native_player_simulation::answer_guest_water( player_id endpoint, std::uint64_t serial,
+        bool accept )
+{
+    if( !serial || guest_water_request( endpoint ) != serial ) {
+        return;
+    }
+    auto &water = guests.at( endpoint ).water;
+    water.accepted = accept;
+    water.declined = !accept;
+    if( !accept ) {
+        water.target.reset();
+    }
+    water.until = core.time().action_time + std::chrono::seconds( 2 );
+}
+
 std::optional<tripoint_abs_ms> native_player_simulation::take_water_request()
 {
     return std::exchange( water_request, std::nullopt );
@@ -7646,13 +7888,26 @@ void native_player_simulation::update_player( std::chrono::milliseconds elapsed,
         return;
     }
 
-    const tripoint_abs_ms tile = containing_tile( *next );
+    tripoint_abs_ms tile = containing_tile( *next );
     const auto reject_step = [&]() {
         core.set_position( actor_id, previous );
         if( mount ) {
             core.set_position( mount_id, previous );
         }
     };
+    if( !cabin_step && tile != previous_tile ) {
+        if( const int dz = ramp_step( here, tile ) ) {
+            next->z += dz;
+            tile = containing_tile( *next );
+            cancel_local_travel();
+            if( furniture_step || !ramp_landing_clear( here, actor, *next ) ||
+                !core.set_position( actor_id, *next ) ||
+                ( mount && !core.set_position( mount_id, *next ) ) ) {
+                reject_step();
+                return;
+            }
+        }
+    }
     if( mount && tile != previous_tile ) {
         const bool drained = mount->has_flag( mon_flag_RIDEABLE_MECH ) && !mount->check_mech_powered();
         if( drained || !actor.check_mount_will_move( here.get_bub( tile ) ) ) {
@@ -8329,6 +8584,7 @@ void native_player_simulation::complete_instant_activity()
 
 void native_player_simulation::combat_state::lower()
 {
+    reach.status = modern_reach::cue::off;
     raised_weapon = item_location();
     last_aim_camera.reset();
     aim_moves = 0.0;
@@ -8351,14 +8607,80 @@ void native_player_simulation::update_combat( avatar &attacker, map &area, entit
         return;
     }
     const auto previous = state.next_attack;
-    if( able && input.aim_held && weapon && weapon->is_gun() &&
+    state.reach.status = modern_reach::cue::off;
+    if( able && input.aim_held && modern_reach::throw_on_aim( attacker, weapon ) ) {
+        const bool entering_aim = state.raised_weapon != weapon;
+        state.lower();
+        if( input.cancel_pressed || !attacker.can_unwield( *weapon ).success() ||
+            attacker.has_active_mutation( trait_id( "SHELL2" ) ) ||
+            attacker.has_active_mutation( trait_id( "SHELL3" ) ) ||
+            attacker.has_effect( efftype_id( "incorporeal" ) ) ||
+            attacker.has_flag( json_character_flag( "CANNOT_ATTACK" ) ) ) {
+            return;
+        }
+        state.raised_weapon = weapon;
+        // Prime once per aim gesture on the authority. Reacquiring an active
+        // item must never restart the timer or consume another ignition charge.
+        if( !weapon->active && weapon->has_flag( flag_BOMB ) ) {
+            const auto *method = weapon->type->get_use( "transform" );
+            const auto *fuse = method ? dynamic_cast<const iuse_transform *>( method->get_actor_ptr() ) : nullptr;
+            if( fuse && fuse->target_timer > 0_seconds ) {
+                if( !entering_aim || weapon->is_broken() || !fuse->target.is_valid() ||
+                    !weapon->is_owned_by( attacker, true ) ||
+                    ( weapon->wetness && weapon->has_flag( flag_WATER_BREAK_ACTIVE ) ) ||
+                    !weapon->ammo_sufficient( &attacker, "transform" ) ||
+                    !method->can_call( attacker, *weapon, attacker.pos_bub( area ) ).success() ) {
+                    return;
+                }
+                attacker.invoke_item( &*weapon, "transform", attacker.pos_bub( area ) );
+                weapon = attacker.get_wielded_item();
+                if( !weapon || !weapon->active || weapon->countdown_point == calendar::turn_max ) {
+                    return;
+                }
+                state.raised_weapon = weapon;
+            }
+        }
+        if( !input.primary_pressed || !input.aim_point || core.time().action_time < state.next_attack ) {
+            return;
+        }
+        const auto target = containing_tile( *input.aim_point );
+        const auto destination = area.get_bub( target );
+        if( !area.inbounds( destination ) || target == attacker.pos_abs() ||
+            target.z() != attacker.pos_abs().z() ||
+            rl_dist( target, attacker.pos_abs() ) > attacker.throw_range( *weapon ) ||
+            !attacker.try_break_relax_gas( _( "You concentrate mightily, and your body obeys!" ),
+                                           _( "You can't muster up the effort to throw anything…" ) ) ) {
+            return;
+        }
+        const int before = attacker.get_moves();
+        state.lower();
+        item thrown = *weapon;
+        if( weapon->count_by_charges() && weapon->charges > 1 ) {
+            --weapon->charges;
+            thrown.charges = 1;
+        } else {
+            attacker.remove_weapon();
+        }
+        attacker.throw_item( destination, thrown );
+        const int spent = std::max( 1, before - attacker.get_moves() );
+        attacker.set_moves( before );
+        state.next_attack = core.time().action_time + std::chrono::milliseconds(
+                                std::max( 50, spent * 1000 / std::max( 1, attacker.get_speed() ) ) );
+        if( thrown.has_var( "modern_fuse_turns" ) ) {
+            // Preserve the attack cooldown without replacing the fuse bar.
+            state.attack_started.reset();
+            return;
+        }
+    } else if( able && input.aim_held && weapon && weapon->is_gun() &&
         !weapon->gun_current_mode().melee() ) {
         update_ranged( attacker, area, source, state, input, weapon, elapsed );
     } else {
         state.lower();
-        if( able && ( input.primary_pressed || input.primary_held ) &&
-            core.time().action_time >= state.next_attack ) {
-            if( const auto deadline = update_melee( attacker, area, source, input ) ) {
+        const bool swing = ( input.primary_pressed || input.primary_held ) &&
+                           core.time().action_time >= state.next_attack;
+        const bool braced = input.aim_held && modern_reach::range( attacker, weapon ) > 0;
+        if( able && !input.cancel_pressed && ( swing || braced ) ) {
+            if( const auto deadline = update_melee( attacker, area, source, input, state, swing ) ) {
                 state.next_attack = *deadline;
             }
         }
@@ -8369,12 +8691,16 @@ void native_player_simulation::update_combat( avatar &attacker, map &area, entit
 }
 
 std::optional<std::chrono::milliseconds> native_player_simulation::update_melee(
-    avatar &attacker, map &area, entity_id source, const combat_intent &input )
+    avatar &attacker, map &area, entity_id source, const combat_intent &input,
+    combat_state &state, bool swing )
 {
+    using modern_reach::cue;
     const item_location weapon = attacker.get_wielded_item();
-    const melee_reach_profile reach = weapon ?
-                                     melee_reach_for( weapon->typeId().str(), weapon->reach_range( attacker ) ) :
-                                     melee_reach_for( {}, 1 );
+    const int range = modern_reach::range( attacker, weapon );
+    const bool braced = range && input.aim_held;
+    const melee_reach_profile reach = range ? polearm_attack( range, braced ) :
+                                      weapon ? melee_reach_for( weapon->typeId().str(), weapon->reach_range( attacker ) ) :
+                                      melee_reach_for( {}, 1 );
     const world_position origin = core.position_of( source ).value();
     const double facing = std::remainder( input.heading_degrees, 360.0 ) * pi / 180.0;
     const double forward_x = std::sin( facing );
@@ -8384,6 +8710,15 @@ std::optional<std::chrono::milliseconds> native_player_simulation::update_melee(
     const native_collision_map terrain( area );
     monster *target = nullptr;
     double nearest = reach.max_distance;
+    // A sprite hit already supplied a corrected bearing. For bare camera
+    // rays, reject candidates above or below the visible attack corridor.
+    const auto pitch = braced ? input.aim_camera_pitch_degrees : std::nullopt;
+    if( braced ) {
+        // Sample from the physical actor, never the shoulder camera. No
+        // hidden actor is queried for the out-of-range indicator.
+        const world_position tip{ origin.x + range * forward_x, origin.y + range * forward_y, origin.z };
+        state.reach.status = has_clear_segment( origin, tip, terrain ) ? cue::empty : cue::blocked;
+    }
     const auto consider = [&]( const monster_motions::value_type &entry ) {
         monster &candidate = *entry.second.actor;
         if( candidate.is_dead() ) {
@@ -8393,12 +8728,30 @@ std::optional<std::chrono::milliseconds> native_player_simulation::update_melee(
         const double sx = position.x - origin.x;
         const double sy = position.y - origin.y;
         const double distance = std::hypot( sx, sy );
-        if( position.z == origin.z && distance < nearest &&
-            sx * forward_x + sy * forward_y >= distance * cone_threshold &&
-            has_clear_segment( origin, position, terrain ) &&
-            ( !input.melee_target.value || attacker.sees( area, candidate ) ) ) {
-            target = &candidate;
-            nearest = distance;
+        if( position.z != origin.z || sx * forward_x + sy * forward_y < distance * cone_threshold ) {
+            return;
+        }
+        if( pitch ) {
+            const double height = 1.6 - std::tan( *pitch * pi / 180.0 ) * distance;
+            if( height < 0.0 || height > 2.2 ) {
+                return;
+            }
+        }
+        if( distance >= nearest ) {
+            if( braced && state.reach.status == cue::empty && distance < range + 6.0 &&
+                attacker.sees( area, candidate ) ) {
+                state.reach.status = cue::distant;
+            }
+            return;
+        }
+        if( !has_clear_segment( origin, position, terrain ) ||
+            ( ( braced || input.melee_target.value ) && !attacker.sees( area, candidate ) ) ) {
+            return;
+        }
+        target = &candidate;
+        nearest = distance;
+        if( braced ) {
+            state.reach.status = cue::ready;
         }
     };
     if( input.melee_target.value ) {
@@ -8423,12 +8776,26 @@ std::optional<std::chrono::milliseconds> native_player_simulation::update_melee(
         }
     }
 
+    if( !swing ) {
+        return std::nullopt;
+    }
+    if( braced ) {
+        state.reach.strike = core.time().tick.value + 1;
+#if defined(TILES) && defined(ENABLE_FP3D) && defined(_WIN32)
+        const tripoint_bub_ms end = target ? target->pos_bub( area ) :
+                                    attacker.pos_bub( area ) + tripoint_rel_ms(
+                                        static_cast<int>( std::lround( range * forward_x ) ),
+                                        static_cast<int>( std::lround( range * forward_y ) ), 0 );
+        fp3d_multiplayer::render_native_strike( area, attacker.pos_bub( area ), end,
+                                              fp3d_projectile_fx::kind::spike );
+#endif
+    }
     const int before = attacker.get_moves();
     on_out_of_scope restore_moves( [&]() {
         attacker.set_moves( before );
     } );
     if( target ) {
-        attacker.melee_attack_continuous( *target, nearest > close_melee_distance );
+        attacker.melee_attack_continuous( *target, braced || nearest > close_melee_distance );
     }
     const item_location current = attacker.get_wielded_item();
     const int spent = std::max( 0, before - attacker.get_moves() );

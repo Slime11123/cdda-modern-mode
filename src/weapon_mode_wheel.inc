@@ -1,4 +1,5 @@
 // Drawn in the same pixel space as the hotbar, including the remote HUD callback.
+#include "weapon_mode_wheel_layout.h"
 namespace
 {
 struct weapon_wheel_state {
@@ -15,22 +16,26 @@ struct weapon_wheel_state {
     int radius = 0;
     int hover = -1;
     int current = 0;
-    static constexpr float tau = 6.28318530718f;
+    weapon_mode::wheel_pages pages;
+    static constexpr int center_button = weapon_mode::wheel_pages::center_button;
+
+    void turn_page( int delta ) {
+        pages.turn( delta );
+        hover = -1;
+    }
+    static constexpr float tau = weapon_mode::wheel_pages::tau;
 
     int sector( float x, float y ) const {
         SDL_RenderCoordinatesFromWindow( renderer.get(), x, y, &x, &y );
-        x -= cx;
-        y -= cy;
-        const float distance = std::hypot( x, y );
-        if( distance < radius * .29f || distance > radius * 1.12f || choices.empty() ) {
-            return -1;
-        }
-        const int n = static_cast<int>( choices.size() );
-        return ( static_cast<int>( std::round( std::atan2( x, -y ) * n / tau ) ) + n ) % n;
+        return pages.hit( x - cx, y - cy, radius );
     }
 
     void finish( int index ) {
         if( index >= 0 && index < static_cast<int>( choices.size() ) ) {
+            if( choices[index].locked ) {
+                hover = index;
+                return;
+            }
             const auto &id = choices[index].id;
             if( remote ) {
                 weapon_mode::peer_request = "mode:" + weapon + ":" + id;
@@ -67,7 +72,9 @@ struct weapon_wheel_state {
             return false;
         }
         if( e.type == SDL_EVENT_WINDOW_FOCUS_LOST || !weapon_mode::input_allowed() ||
-            ( remote && !fp3d_multiplayer::peer_view::presented ) ||
+            // The 2D renderer releases its transient peer pointer after every present.
+            // input_allowed checks the session and modal state between frames.
+            ( remote && !fp3d_multiplayer::chat::active() ) ||
             ( fp3d_compositor::uses_hud() && !get_option<bool>( "FP3D_HUD_HOTBAR_VISIBLE" ) ) ||
             fp3d_multiplayer::chat::typing() || choices.size() < 2 ) {
             pressed = false;
@@ -100,6 +107,7 @@ struct weapon_wheel_state {
             if( travel > 7 ) {
                 return true;
             }
+            pages.open( current );
             weapon_mode::show( true );
             SDL_ShowCursor();
             hover = -1;
@@ -111,15 +119,25 @@ struct weapon_wheel_state {
         }
         if( down || up ) {
             if( up && e.button.button == SDL_BUTTON_LEFT ) {
-                finish( sector( e.button.x, e.button.y ) );
+                const int hit = sector( e.button.x, e.button.y );
+                if( hit == center_button ) {
+                    turn_page( 1 );
+                } else {
+                    finish( hit );
+                }
             } else if( up ) {
                 finish( -1 );
             }
             return true;
         }
         if( e.type == SDL_EVENT_MOUSE_WHEEL ) {
-            const int n = static_cast<int>( choices.size() );
-            hover = ( ( hover < 0 ? current : hover ) + ( e.wheel.y > 0 ? -1 : 1 ) + n ) % n;
+            const int delta = e.wheel.y > 0 ? -1 : 1;
+            if( pages.count() > 1 ) {
+                turn_page( delta );
+            } else {
+                const int n = pages.slots();
+                hover = ( ( hover < 0 ? current : hover ) + delta + n ) % n;
+            }
             return true;
         }
         if( e.type == SDL_EVENT_KEY_DOWN ) {
@@ -127,10 +145,16 @@ struct weapon_wheel_state {
                 if( e.key.key == SDLK_ESCAPE ) {
                     finish( -1 );
                 } else if( e.key.key == SDLK_RETURN ) {
-                    finish( hover );
-                } else if( e.key.key >= SDLK_1 && e.key.key <= SDLK_9 &&
-                           e.key.key - SDLK_1 < choices.size() ) {
-                    finish( e.key.key - SDLK_1 );
+                    if( hover == center_button ) {
+                        turn_page( 1 );
+                    } else {
+                        finish( hover < 0 ? pages.preview( current ) : hover );
+                    }
+                } else if( e.key.key >= SDLK_1 && e.key.key <= SDLK_4 ) {
+                    const int index = pages.index( e.key.key - SDLK_1 );
+                    if( index >= 0 ) {
+                        finish( index );
+                    }
                 }
             }
             return true;
@@ -140,6 +164,14 @@ struct weapon_wheel_state {
 
     void draw( const SDL_Rect &view, const SDL_Rect &anchor, const std::string &held,
                const std::string &mode, const fp3d_multiplayer::peer_view *source, bool realtime ) {
+        draw( view, anchor, held, mode, source, realtime, false, false,
+        []( const SDL_Rect & ) {}, []() {} );
+    }
+
+    template<typename BeginBadge, typename EndBadge>
+    void draw( const SDL_Rect &view, const SDL_Rect &anchor, const std::string &held,
+               const std::string &mode, const fp3d_multiplayer::peer_view *source, bool realtime,
+               bool preview, bool positioned, BeginBadge begin_badge, EndBadge end_badge ) {
         const bool peer = source != nullptr;
         using fp3d_ui::text;
         // Style buffs, skill thresholds and peer snapshots can change without an item swap.
@@ -160,7 +192,7 @@ struct weapon_wheel_state {
         []( const auto &a, const auto &b ) {
             return a.id == b.id;
         } ) ) {
-            if( weapon_mode::wheel_open ) {
+            if( !preview && weapon_mode::wheel_open ) {
                 finish( -1 );
             }
             pressed = false;
@@ -170,7 +202,12 @@ struct weapon_wheel_state {
             chinese = fp3d_ui::uses_chinese();
         }
         choices = std::move( next );
-        if( choices.empty() || !weapon_mode::input_allowed() ) {
+        pages.total = static_cast<int>( choices.size() );
+        if( pages.page >= pages.count() ) {
+            pages.page = 0;
+            hover = -1;
+        }
+        if( choices.empty() || ( !preview && !weapon_mode::input_allowed() ) ) {
             return;
         }
         current = 0;
@@ -186,14 +223,17 @@ struct weapon_wheel_state {
             draw_string( *font, renderer, geometry, line,
                          point( x - utf8_width( line ) * fw / 2, y - fh / 2 ), color );
         };
-        const auto strip = [&]( const std::string &s, int x, int y ) {
-            const int w = std::min( view.w, ( utf8_width( s ) + 4 ) * fw );
-            const SDL_Rect rect{ std::clamp( x - w / 2, view.x, view.x + view.w - w ),
-                                 y, w, fh + 10 };
+        const auto strip_frame = [&]( const SDL_Rect & rect ) {
             SDL_SetRenderDrawColor( renderer.get(), 12, 20, 26, 240 );
             RenderFillRectPixels( renderer.get(), &rect );
             SDL_SetRenderDrawColor( renderer.get(), 211, 168, 77, 230 );
             RenderRectPixels( renderer.get(), &rect );
+        };
+        const auto strip = [&]( const std::string &s, int x, int y ) {
+            const int w = std::min( view.w, ( utf8_width( s ) + 4 ) * fw );
+            const SDL_Rect rect{ std::clamp( x - w / 2, view.x, view.x + view.w - w ),
+                                 y, w, fh + 10 };
+            strip_frame( rect );
             label( s, rect.x + rect.w / 2, rect.y + rect.h / 2, rect.w - fw, 11 );
         };
         const std::string hint = choices.size() > 1 ? text( "  [MMB]", "  [中键]" ) : "";
@@ -203,9 +243,33 @@ struct weapon_wheel_state {
                                  g && weapon_mode::guarding( get_avatar() ) );
         const std::string prefix = defense ? ( held_down ? text( "Guarding · ", "防御中 · " ) :
                                    text( "Hold LMB · ", "按住左键 · " ) ) : text( "Attack · ", "攻击模式 · " );
-        strip( prefix + choices[current].label + hint + ( choices.size() == 1 ? "  " + passive : "" ),
-               anchor.x + anchor.w / 2, std::max( view.y, anchor.y - fh - 15 ) );
-        if( !weapon_mode::wheel_open ) {
+        const std::string active_mode = choices[current].label;
+        const std::string summary = prefix + active_mode + hint +
+                                    ( choices.size() == 1 ? "  " + passive : "" );
+        constexpr int gap = 6;
+        // A manually placed badge has the full canvas available, even when the
+        // shortcut bar moves against the left edge.
+        const SDL_Rect fallback = positioned ? SDL_Rect{} : anchor;
+        const int side = weapon_mode::mode_strip_side_width( view, fallback, gap );
+        const int min_side = 8 * fw;
+        const int preferred = ( utf8_width( summary ) + 4 ) * fw;
+        const bool compact = side >= min_side && side < preferred && view.h >= 2 * fh + 10;
+        const SDL_Rect badge = weapon_mode::mode_strip_rect( view, fallback, preferred,
+                               ( compact ? 2 : 1 ) * fh + 10, min_side, gap );
+        if( badge.w > 0 ) {
+            begin_badge( badge );
+            strip_frame( badge );
+            const int x = badge.x + badge.w / 2;
+            if( compact ) {
+                label( prefix.substr( 0, prefix.rfind( " · " ) ), x, badge.y + 5 + fh / 2,
+                       badge.w - fw, 11 );
+                label( active_mode + hint, x, badge.y + 5 + fh + fh / 2, badge.w - fw, 11 );
+            } else {
+                label( summary, x, badge.y + badge.h / 2, badge.w - fw, 11 );
+            }
+            end_badge();
+        }
+        if( preview || !weapon_mode::wheel_open ) {
             return;
         }
         cx = view.x + view.w / 2;
@@ -213,11 +277,12 @@ struct weapon_wheel_state {
         radius = std::max( 1, std::min( { view.w / 2 - 8, view.h / 2 - fh * 2 - 22, fh * 12 } ) );
         SDL_SetRenderDrawColor( renderer.get(), 3, 7, 12, 130 );
         RenderFillRectPixels( renderer.get(), &view );
-        const int n = static_cast<int>( choices.size() );
+        const int n = pages.slots();
         const float sweep = tau / n;
-        const int active = hover < 0 ? current : hover;
-        for( int i = 0; i < n; ++i ) {
-            const float mid = i * sweep;
+        const int active = hover < 0 ? pages.preview( current ) : hover;
+        for( int slot = 0; slot < n; ++slot ) {
+            const int i = pages.index( slot );
+            const float mid = slot * sweep;
             const SDL_FColor fill = i == active ? SDL_FColor{ .53f, .35f, .09f, .98f } :
                                     i == current ? SDL_FColor{ .10f, .31f, .31f, .98f } :
                                     SDL_FColor{ .06f, .11f, .15f, .96f };
@@ -241,17 +306,32 @@ struct weapon_wheel_state {
             }
             SDL_RenderGeometry( renderer.get(), nullptr, mesh.data(), static_cast<int>( mesh.size() ),
                                 nullptr, 0 );
-            label( std::to_string( i + 1 ) + " " + choices[i].label,
+            label( std::to_string( slot + 1 ) + " " + choices[i].label,
                    cx + std::lround( std::sin( mid ) * radius * .65f ),
                    cy - std::lround( std::cos( mid ) * radius * .65f ),
                    std::min( std::abs( std::sin( mid ) ) > .6f ? radius * 2 / 3 : radius,
-                             static_cast<int>( radius * .63f * sweep ) ), i == active ? 11 : 15 );
+                             static_cast<int>( radius * .63f * sweep ) ), choices[i].locked ? 8 : i == active ? 11 : 15 );
         }
-        label( text( "Attack", "攻击模式" ), cx, cy - fh / 2, radius / 2, 11 );
-        label( "Esc", cx, cy + fh / 2, radius / 2, 15 );
+        if( pages.count() > 1 ) {
+            const int r = static_cast<int>( radius * .28f );
+            const bool over = hover == center_button;
+            SDL_SetRenderDrawColor( renderer.get(), over ? 123 : 23, over ? 83 : 44, 49, 255 );
+            for( int dy = -r; dy <= r; ++dy ) {
+                const int dx = static_cast<int>( std::sqrt( r * r - dy * dy ) );
+                const SDL_Rect line{ cx - dx, cy + dy, 2 * dx + 1, 1 };
+                RenderFillRectPixels( renderer.get(), &line );
+            }
+            label( text( "Next", "翻页" ), cx, cy - fh / 2, radius / 2, 11 );
+            label( std::to_string( pages.page + 1 ) + "/" + std::to_string( pages.count() ),
+                   cx, cy + fh / 2, radius / 2, 15 );
+        } else {
+            label( text( "Attack", "攻击模式" ), cx, cy - fh / 2, radius / 2, 11 );
+            label( "Esc", cx, cy + fh / 2, radius / 2, 15 );
+        }
         strip( passive.empty() ? text( "Click to select  ·  Esc to cancel", "左键选择  ·  Esc 取消" ) : passive,
                cx, cy - radius - fh - 17 );
-        strip( choices[active].label + " · " + choices[active].detail, cx, cy + radius + 7 );
+        strip( hover == center_button ? text( "Click or scroll to change pages", "点击圆心或滚动鼠标滚轮翻页" ) :
+               choices[active].label + " · " + choices[active].detail, cx, cy + radius + 7 );
     }
 };
 weapon_wheel_state weapon_wheel;

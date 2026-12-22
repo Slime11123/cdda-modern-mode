@@ -1,3 +1,4 @@
+#include "modern_throw.h"
 #include "weapon_mode.h"
 #include "fp3d_fling.h"
 #include "realtime_fling.h"
@@ -48,6 +49,7 @@
 #include "fp3d_realtime_range.h"
 #include "fp3d_realtime_scene_motion.h"
 #include "fp3d_aim_reticle_sdl.h"
+#include "fp3d_reach.h"
 #include "fp3d_hit_marker.h"
 #include "fp3d_monster_hit.h"
 #include "fp3d_camera.h"
@@ -437,10 +439,6 @@ std::optional<tripoint_abs_ms> pointer_room;
 std::optional<tripoint_abs_ms> curtain_peek;
 point curtain_direction;
 
-bool first_person_curtain_peek()
-{
-    return curtain_peek && enabled && !overhead_view;
-}
 // A right-click the overhead view consumed, waiting for the world dispatcher to
 // turn it into an ordinary secondary select.
 bool secondary_select_pending = false;
@@ -478,11 +476,12 @@ tripoint_abs_ms transition_origin = tripoint_abs_ms::zero;
 
 bool visual_overhead()
 {
-    return placement_view || overhead_view || ( transition_overhead && !third_person_view &&
+    return curtain_peek.has_value() || placement_view || overhead_view || ( transition_overhead && !third_person_view &&
                               camera_transition.active( SDL_GetTicks() ) );
 }
 
 bool swing_pending = false;
+bool thrust_swing = false;
 struct recent_hit_record {
     tripoint_abs_ms position;
     int damage = 0;
@@ -868,7 +867,7 @@ fp3d_camera::pose target_camera_pose( unsigned now )
             return { 180.f, 12.f, { 0.f, -4.f, 1.65f } };
         }
     }
-    if( overhead_view && curtain_peek && latest_scene ) {
+    if( curtain_peek && latest_scene ) {
         const auto rel = *curtain_peek - latest_scene->origin;
         auto peek = orbit_camera;
         const float length = std::hypot( curtain_direction.x, curtain_direction.y );
@@ -879,14 +878,6 @@ fp3d_camera::pose target_camera_pose( unsigned now )
                                             rel.y() + 1.5f * curtain_direction.y / length );
         }
         return fp3d_camera::orbit_pose( peek, rel.x(), rel.y() );
-    }
-    if( first_person_curtain_peek() ) {
-        const float length = std::hypot( curtain_direction.x, curtain_direction.y );
-        if( length > 0 ) {
-            return { static_cast<float>( std::atan2( curtain_direction.x, -curtain_direction.y ) *
-                                         180.0 / 3.141592653589793 ), 0.f,
-                     { -.44f * curtain_direction.x / length, -.44f * curtain_direction.y / length, 1.65f } };
-        }
     }
     if( !placement_view && latest_scene && panel_input && pickup_source_highlight ) {
         const auto rel = pickup_source_highlight->tile - latest_scene->origin;
@@ -1125,7 +1116,7 @@ void sync_mouse()
         SDL_SetWindowRelativeMouseMode( window, false );
         DebugLog( D_WARNING, D_MAIN ) << "fp3d: mouse capture failed; keeping original 2D";
     }
-    if( ( overhead_view || reticle_aim_menu || weapon_mode::wheel_open ) && enabled && !SDL_CursorVisible() ) {
+    if( ( visual_overhead() || reticle_aim_menu || weapon_mode::wheel_open ) && enabled && !SDL_CursorVisible() ) {
         SDL_ShowCursor();
     }
 }
@@ -1142,6 +1133,8 @@ bool env_enabled( const char *name )
 struct world_light_cache {
     std::optional<unsigned> light_generation;
     fp3d_iris::scene_light_cache lighting_cache;
+    unsigned peer_geometry = 0;
+    std::vector<fp3d_iris::block_light_source> peer_exposure;
     std::optional<fp3d_iris::light_volume_snapshot> gpu_volume;
     std::optional<tripoint_abs_ms> volume_origin;
     unsigned surface_geometry = 0;
@@ -2216,6 +2209,13 @@ std::optional<fp3d_targeting::target> cursor_context_target()
 
 bool peer_secondary_held()
 {
+    if( overhead_view && peer_secondary_start && *peer_secondary_start != 0 &&
+        SDL_GetTicksNS() - *peer_secondary_start <= SDL_MS_TO_NS( 180 ) ) {
+        const auto *peer = fp3d_multiplayer::peer_view::presented;
+        if( peer && ( peer->throwing || !peer->reach_weapon.empty() ) ) {
+            return false;
+        }
+    }
     return peer_secondary_start.has_value();
 }
 
@@ -2331,7 +2331,7 @@ bool modern_2d_input()
 
 bool right_camera_dragging()
 {
-    return camera_drag.dragging( SDL_GetTicks() );
+    return !modern_reach::active() && camera_drag.dragging( SDL_GetTicks() );
 }
 
 void set_curtain_peek( std::optional<tripoint_abs_ms> position, const point &direction )
@@ -2848,7 +2848,8 @@ std::optional<tripoint_abs_ms> firing_target( int range )
     // of the crosshair (including sprites and doors) wins over empty space.
     if( const auto hit = fp3d_targeting::ray( *latest_scene, pose.yaw, pose.pitch, pose.eye,
             distance_limit ) ) {
-        if( hit->position != latest_scene->origin ) {
+        if( hit->position != latest_scene->origin &&
+            ( !modern_throw::preview_range || hit->position.z() == latest_scene->origin.z() ) ) {
             return hit->position;
         }
     }
@@ -2865,7 +2866,7 @@ std::optional<tripoint_abs_ms> firing_target( int range )
         const tripoint_rel_ms delta(
             static_cast<int>( std::lround( pose.eye.x + distance * sine * cp ) ),
             static_cast<int>( std::lround( pose.eye.y - distance * cosine * cp ) ),
-            static_cast<int>( std::lround( ( pose.eye.height + distance * dz ) /
+            modern_throw::preview_range ? 0 : static_cast<int>( std::lround( ( pose.eye.height + distance * dz ) /
                                           fp3d_camera::floor_height ) ) );
         const tripoint_abs_ms position = latest_scene->origin + delta;
         if( position != latest_scene->origin &&
@@ -2935,6 +2936,7 @@ void set_input_context( const std::string &input_category )
         placement_picker = placement_view = restore_placement_frame = false;
         parked_2d_zoom = DEFAULT_TILESET_ZOOM;
         world_projectiles.clear();
+        fp3d_hit_marker::reset();
         turn_redraw_request.satisfied();
         horizons.clear();
         player_motion = {};
@@ -3014,9 +3016,13 @@ void set_peer_session( bool joined, bool blocked )
     peer_secondary_short = false;
     const bool leaving = peer_session && !joined;
     if( peer_session != joined ) {
+        fp3d_hit_marker::reset();
         world_projectiles.clear();
     }
     if( peer_session != joined || blocked ) {
+        modern_reach::reticle = modern_reach::cue::off;
+        fp3d_realtime_range::radius = 0;
+        set_realtime_aim_steadiness( std::nullopt, false );
         weapon_mode::peer_request.clear();
         weapon_mode::wheel_open = false;
     }
@@ -3600,7 +3606,14 @@ static void prepare_world_projectiles( fp3d_gpu_world_qa::prepared_world &world,
         const auto span = std::hypot( static_cast<float>( d.x() ), static_cast<float>( d.y() ) );
         // Start just to the right of the player's eye line so point-blank
         // shots are visible instead of collapsing into the crosshair.
-        if( !world.overhead && it->type != fp3d_projectile_fx::kind::npc_bullet ) {
+        if( !world.overhead && it->type == fp3d_projectile_fx::kind::thrown ) {
+            const float distance = std::hypot( points.back()[0] - points.front()[0],
+                                              points.back()[2] - points.front()[2] );
+            for( size_t n = 0; n < points.size(); ++n ) {
+                const float t = n / static_cast<float>( points.size() - 1 );
+                points[n][1] += modern_throw::height( distance, t ) - 1.05f;
+            }
+        } else if( !world.overhead && it->type != fp3d_projectile_fx::kind::npc_bullet ) {
             if( span > 0.f ) {
                 points.front()[0] -= ( d.y() * .16f - d.x() * .21f ) / span;
                 points.front()[2] += ( d.x() * .16f + d.y() * .21f ) / span;
@@ -3718,6 +3731,15 @@ static void prepare_gpu_world( const fp3d_snapshot::scene_snapshot &scene,
         if( outline && hover_monster && fp3d_interaction::can_quick_melee( get_avatar(), get_map(),
                 get_map().get_bub( aim->position ) ) ) {
             outline->color = { 1.f, .12f, .12f, 1.f };
+        }
+    }
+    if( !overhead && modern_reach::reticle == modern_reach::cue::ready && !player_motion.death ) {
+        const auto picked = interaction_target( view, aspect, 6.f, 1.f );
+        if( picked && picked->type == fp3d_targeting::kind::creature ) {
+            outline = pointer_sprite_outline( scene, *picked, view, aspect );
+            if( outline ) {
+                outline->color = { .4f, 1.f, .68f, 1.f };
+            }
         }
     }
     const auto *iris = gpu_live_world ? &fp3d_shaderpacks::poll_iris_compilation() : nullptr;
@@ -4120,8 +4142,9 @@ static void prepare_gpu_world( const fp3d_snapshot::scene_snapshot &scene,
     if( !gpu_world_qa_pending ) {
         DebugLog( D_WARNING, D_MAIN ) << "fp3d: GPU world has no eligible terrain geometry";
     } else if( bindings.hand && !player_motion.death && !overhead && !third_body && scene.held_item ) {
+        const float strike = held_item_strike( SDL_GetTicks() );
         fp3d_gpu_world_qa::prepare_iris_hand( *gpu_world_qa_pending, *scene.held_item, view,
-                                            held_item_strike( SDL_GetTicks() ) );
+                                            strike, modern_reach::active() || ( thrust_swing && strike > 0.f ) );
     }
 }
 
@@ -4176,7 +4199,20 @@ void gpu_world_qa_after_present( bool presented )
                                    ( in_world || preloading_iris ) && latest_scene && pending_gpu_view &&
                                    pending_gpu_view->render_generation == latest_scene->render_generation &&
                                    pending_gpu_view->overhead == visual_overhead();
-        const bool ready = matching_view && gpu_live_world->ready();
+        bool ready = matching_view && gpu_live_world->ready();
+        // A speculative build can finish just before the previous GPU fence.
+        // Give that work a bounded chance to submit instead of throwing away
+        // the entire gathered scene. Never wait for an unbounded GPU stall.
+        if( matching_view && !ready && iris_ready && in_world && !panel_input &&
+            !preloading_iris && !framegen_requested() &&
+            ( peer_session || ( g && get_creature_tracker().continuous_projection() ) ) ) {
+            fp3d_regression::turn_probe retry( "gpu_submit_fence_retry" );
+            const Uint64 deadline = SDL_GetTicksNS() + 4'500'000;
+            do {
+                SDL_DelayNS( 250'000 );
+                ready = gpu_live_world->ready();
+            } while( !ready && SDL_GetTicksNS() < deadline );
+        }
         if( matching_view && !ready ) {
             fp3d_regression::turn_probe deferred( "gpu_submit_deferred_fence" );
         }
@@ -4201,31 +4237,32 @@ void gpu_world_qa_after_present( bool presented )
                 if( !world_lights ) {
                     world_lights.emplace();
                 }
-                auto &[light_generation, lighting_cache, gpu_volume, volume_origin, surface_geometry,
-                       surface_viewer, surface_cache] = *world_lights;
+                auto &[light_generation, lighting_cache, peer_geometry, peer_exposure, gpu_volume,
+                       volume_origin, surface_geometry, surface_viewer, surface_cache] = *world_lights;
                 const auto &block = lighting_cache.lights().block;
                 const auto &sky = lighting_cache.lights().sky;
                 const auto &surface_lights = surface_cache.levels();
                 if( light_generation != light_inputs_generation ) {
-                    fp3d_regression::turn_probe light_timing( "iris_capture_receiver_air" );
+                    fp3d_regression::turn_probe light_timing( "iris_capture_air_and_sky" );
                     constexpr float native_emission_at_full_block_light = 15.f;
-                    fp3d_iris::block_light_topology receiver_air;
-                    std::vector<fp3d_iris::block_light_source> exposed;
                     if( peer_session ) {
-                        // Never sample the local single-player map for a network scene.
-                        exposed = fp3d_multiplayer::peer_sky_exposure( *latest_scene );
+                        // A network scene must never inherit local air or sample the local map.
+                        if( !peer_geometry || peer_geometry != latest_scene->geometry_generation ) {
+                            peer_exposure = fp3d_multiplayer::peer_sky_exposure( *latest_scene );
+                            peer_geometry = latest_scene->geometry_generation;
+                        }
+                        light_timing.stage( "iris_propagate_light" );
+                        lighting_cache.update( *latest_scene, native_emission_at_full_block_light,
+                                               {}, peer_exposure );
                     } else {
-                        const map &here = get_map();
-                        native_sky_sampling.begin_frame( here );
-                        receiver_air = fp3d_iris::capture_receiver_air( *latest_scene, here,
-                                       &native_sky_sampling );
-                        light_timing.stage( "iris_capture_sky_exposure" );
-                        exposed = fp3d_iris::capture_sky_exposure( *latest_scene, here, receiver_air,
-                                  &native_sky_sampling );
+                        const auto &inputs = native_sky_sampling.sample_scene( *latest_scene, get_map() );
+                        if( inputs.reused ) {
+                            fp3d_regression::stage_sample( "iris_air_and_sky_reused", 0 );
+                        }
+                        light_timing.stage( "iris_propagate_light" );
+                        lighting_cache.update( *latest_scene, native_emission_at_full_block_light,
+                                               inputs.receiver_air, inputs.exposed );
                     }
-                    light_timing.stage( "iris_propagate_light" );
-                    lighting_cache.update( *latest_scene, native_emission_at_full_block_light,
-                                           std::move( receiver_air ), std::move( exposed ) );
                     const auto &update = lighting_cache.last_update();
                     const bool changed = update.block_changed || update.sky_changed;
                     // Packed volumes contain world-space levels. Retain their
@@ -4351,7 +4388,8 @@ void publish_camera( avatar &you, const map &here, bool cut_overhead )
         return;
     }
     fp3d_regression::turn_probe probe( "snapshot_publish_camera" );
-    const bool native_peek = cut_overhead && curtain_peek.has_value();
+    const bool native_peek = curtain_peek.has_value();
+    cut_overhead |= native_peek;
     const bool reveal = native_peek;
     publish( fp3d_snapshot::capture_camera_reusing( you, here,
              latest_scene ? &*latest_scene : nullptr,
@@ -4477,6 +4515,7 @@ std::optional<hit_feedback> latest_hit()
 void melee_swing()
 {
     // Start on the first displayed frame, after native combat/world processing.
+    thrust_swing = false;
     swing_pending = true;
 }
 
@@ -5137,7 +5176,7 @@ static void draw_monster_bars( const gpu_view_state &frame, const SDL_FRect &vie
                 break;
             }
         }
-        if( hp <= 0 && !action ) {
+        if( hp <= 0 && !windup ) {
             continue;
         }
         const auto delta = image.position - frame.origin;
@@ -5154,12 +5193,12 @@ static void draw_monster_bars( const gpu_view_state &frame, const SDL_FRect &vie
             const float screen_y = view.y + ( 1.f - ( *head )[1] ) * .5f * view.h;
             const float scale = view.w / ( 2.f * fp3d_camera::horizontal_tangent() * ( *head )[2] );
             fp3d_attack_bar::draw_monster( renderer, view, screen_x, screen_y, scale, hp, maximum );
-            if( action ) {
+            if( windup && action ) {
                 const auto foot = fp3d_camera::project( frame.camera, frame.aspect,
                                   delta.x() + offset[0], delta.z() * fp3d_camera::floor_height +
                                   image.elevation + lift, delta.y() + offset[1] );
                 if( foot ) {
-                    fp3d_attack_bar::draw( renderer, view, view.x + ( 1.f + ( *foot )[0] ) * .5f * view.w,
+                    fp3d_attack_bar::draw_creature( renderer, view, view.x + ( 1.f + ( *foot )[0] ) * .5f * view.w,
                                            view.y + ( 1.f - ( *foot )[1] ) * .5f * view.h, scale, action, windup );
                 }
             }
@@ -5576,6 +5615,38 @@ static void draw_aiming_markers( const fp3d_camera::pose &camera, const tripoint
     SDL_SetRenderDrawColor( renderer, r, g, b, a );
 }
 
+static void draw_throw_preview( const gpu_view_state &frame )
+{
+    Uint8 r, g, b, a;
+    SDL_GetRenderDrawColor( renderer, &r, &g, &b, &a );
+    if( modern_throw::preview_range > 0 && !overhead_view ) {
+        const auto end = firing_target( modern_throw::preview_range );
+        if( end && end->z() == frame.origin.z() ) {
+            const float dx = end->x() - frame.origin.x();
+            const float dy = end->y() - frame.origin.y();
+            // Solve the vertical launch speed for a landing at the camera pick.
+            const float distance = std::hypot( dx, dy );
+            SDL_SetRenderDrawColor( renderer, 255, 201, 73, 255 );
+            std::optional<std::pair<int, int>> previous;
+            for( int i = 0; i <= 48; ++i ) {
+                const float t = i / 48.f;
+                const float h = modern_throw::height( distance, t );
+                const auto pt = project_world( frame.origin.x() + .5 + dx * t,
+                                frame.origin.y() + .5 + dy * t, frame.origin.z(), h );
+                if( previous && pt && i % 3 ) {
+                    SDL_RenderLine( renderer, previous->first, previous->second, pt->first, pt->second );
+                }
+                previous = pt;
+            }
+            if( previous ) {
+                const SDL_FRect mark{ previous->first - 4.f, previous->second - 4.f, 8.f, 8.f };
+                SDL_RenderRect( renderer, &mark );
+            }
+        }
+    }
+    SDL_SetRenderDrawColor( renderer, r, g, b, a );
+}
+
 static void draw_gpu_hand_and_reticle( const SDL_FRect &view, const gpu_view_state &frame,
                                        bool hand_in_world )
 {
@@ -5593,7 +5664,8 @@ static void draw_gpu_hand_and_reticle( const SDL_FRect &view, const gpu_view_sta
         if( uv && atlas && SDL_GetTextureSize( atlas, &w, &h ) ) {
             const SDL_FRect source{ uv->left * w, uv->top * h,
                                    ( uv->right - uv->left ) * w, ( uv->bottom - uv->top ) * h };
-            SDL_FRect dest = fp3d_gpu_world_qa::hand_sprite_rect( view.w, view.h, strike );
+            const bool thrust = modern_reach::active() || ( thrust_swing && strike > 0.f );
+            SDL_FRect dest = fp3d_gpu_world_qa::hand_sprite_rect( view.w, view.h, strike, thrust );
             dest.x += view.x;
             dest.y += view.y;
             SDL_BlendMode previous = SDL_BLENDMODE_NONE;
@@ -5606,7 +5678,7 @@ static void draw_gpu_hand_and_reticle( const SDL_FRect &view, const gpu_view_sta
             const bool clipped = SDL_RenderClipEnabled( renderer );
             SDL_SetRenderClipRect( renderer, &clip );
             SDL_RenderTextureRotated( renderer, atlas, &source, &dest,
-                                      fp3d_gpu_world_qa::hand_sprite_angle( strike ), nullptr, SDL_FLIP_HORIZONTAL );
+                                      fp3d_gpu_world_qa::hand_sprite_angle( strike, thrust ), nullptr, SDL_FLIP_HORIZONTAL );
             SDL_SetRenderClipRect( renderer, clipped ? &previous_clip : nullptr );
             SDL_SetTextureBlendMode( atlas, previous );
         }
@@ -5615,7 +5687,13 @@ static void draw_gpu_hand_and_reticle( const SDL_FRect &view, const gpu_view_sta
     SDL_GetRenderDrawColor( renderer, &r, &g, &b, &a );
     const float x = view.x + view.w / 2;
     const float y = view.y + view.h / 2;
-    if( realtime_aim_steadiness ) {
+    const auto now = SDL_GetTicks();
+    fp3d_hit_marker::begin_frame( true, now );
+    if( fp3d_hit_marker::opacity( now ) > 0.f ) {
+        fp3d_hit_marker::draw( renderer, view, x, y, now );
+    } else if( modern_reach::active() ) {
+        fp3d_aim_reticle::draw( renderer, view, 1.f );
+    } else if( realtime_aim_steadiness ) {
         fp3d_aim_reticle::draw( renderer, view, realtime_aim_steadiness );
     } else if( aiming::reticle() ) {
         if( !reticle_aim_menu ) {
@@ -5635,7 +5713,6 @@ static void draw_gpu_hand_and_reticle( const SDL_FRect &view, const gpu_view_sta
         SDL_RenderLine( renderer, x - size, y, x + size, y );
         SDL_RenderLine( renderer, x, y - size, x, y + size );
     }
-    fp3d_hit_marker::draw( renderer, view, x, y, SDL_GetTicks() );
     SDL_SetRenderDrawColor( renderer, r, g, b, a );
 }
 
@@ -6651,10 +6728,10 @@ void compose()
         !gpu_world_qa_pending ) {
         const auto &submitted = gpu_views.submitted_view();
         const bool pickup_changed = ( submitted ? submitted->pickup_revision : 0 ) != desired_pickup_revision;
-        const bool materials_current = submitted && !construction_preview &&
-                                       submitted->contents_generation == contents_generation &&
-                                       submitted->material_revision == fp3d_materials::revision() &&
-                                       submitted->overhead == visual_overhead();
+        const bool same_atlas = submitted && !construction_preview &&
+                                submitted->material_revision == fp3d_materials::revision() &&
+                                submitted->overhead == visual_overhead();
+        bool materials_current = same_atlas && submitted->contents_generation == contents_generation;
         // Reuse the last complete world texture while the panel is being used.
         // The optional player pose must not compete with pointer feedback or
         // submit a full Iris background pass at the UI frame rate.
@@ -6663,7 +6740,15 @@ void compose()
                                     ( panel_pointer_at == 0 || now - panel_pointer_at >= 100 ) &&
                                     ( panel_pose_frame_at == 0 || now - panel_pose_frame_at >= 100 );
         if( !panel_highlight || pickup_changed || panel_pose_due ) {
-            // Reuse prepared materials once while the previous GPU frame is still in flight.
+            // A new simulation tick often moves actors without introducing any new art.
+            // Verify the actual requests before overlapping CPU work with the last submission.
+            if( same_atlas && !materials_current && !pickup_changed && !panel_input && in_world &&
+                !preloading_iris && !horizons_materials_dirty && !framegen_requested() &&
+                ( peer_session || ( g && get_creature_tracker().continuous_projection() ) ) &&
+                !gpu_live_world->ready() ) {
+                fp3d_regression::turn_probe check( "gpu_material_residency" );
+                materials_current = fp3d_materials::scene_materials_resident( *latest_scene, horizons.visible() );
+            }
             preparation = gpu_live_world->preparation( materials_current && !pickup_changed );
         }
     }
@@ -6809,6 +6894,9 @@ void compose()
                 }
             }
 #endif
+            if( frame && !frame->overhead && !player_motion.death && modern_throw::preview_range > 0 ) {
+                draw_throw_preview( *frame );
+            }
             if( peer_session ) {
                 return;
             }
@@ -6979,7 +7067,7 @@ void reload_player_model( bool populate_disk )
 
 void release()
 {
-    fp3d_hit_marker::last_hit.reset();
+    fp3d_hit_marker::reset();
     release_world_caches();
     turn_redraw_request.satisfied();
     horizons.clear();
@@ -7031,6 +7119,7 @@ void release()
     third_boom_tick = 0;
     third_aim_blend = 0.f;
     realtime_weapon_raised = false;
+    modern_reach::reticle = modern_reach::cue::off;
     realtime_aim_steadiness.reset();
     camera_transition.reset();
     transition_redraw_pending = false;
@@ -7128,6 +7217,21 @@ std::optional<tripoint_abs_ms> pick( const point &mouse )
 }
 }
 } // namespace fp3d_compositor
+
+void modern_reach::play_thrust()
+{
+    using namespace fp3d_compositor;
+    if( !view_3d() || player_motion.death ) {
+        return;
+    }
+    thrust_swing = swing_pending = true;
+    // The guest viewport has no native avatar. Start the same one-shot from
+    // the acknowledged strike, even for a miss or a release between frames.
+    player_motion.activities.one_shot = fp3d_player_model::activity_event{
+        fp3d_player_model::activity_action::melee_thrust, ++player_activity_sequence
+    };
+    player_activity_timestamp = SDL_GetTicks();
+}
 
 void weapon_mode::show( bool open )
 {

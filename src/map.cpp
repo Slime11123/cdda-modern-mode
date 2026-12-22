@@ -24,6 +24,7 @@
 #include "ammo.h"
 #include "ammo_effect.h"
 #include "avatar.h"
+#include "fp3d_curtain_sight.h"
 #include "basecamp.h"
 #include "bodypart.h"
 #include "cached_options.h"
@@ -10229,14 +10230,14 @@ void map::build_map_cache( const int zlev, bool skip_lightmap )
     camera_cache_dirty = !std::equal( u.moncam_cache.begin(), u.moncam_cache.end(),
                                      mcache.begin(), mcache.end() );
     // Initial value is illegal player position.
-    const tripoint_abs_ms p = get_player_character().pos_abs();
+    const tripoint_abs_ms p = fp3d_curtain::eye( u, u.pos_abs() );
     int const sr = u.unimpaired_range();
     static tripoint_abs_ms player_prev_pos;
     static int player_prev_range( 0 );
     seen_cache_dirty |= player_prev_pos != p || sr != player_prev_range || camera_cache_dirty;
     if( !seen_cache_dirty && g && this == &get_map() && inbounds( p ) ) {
         const auto &eye = get_cache_ref( p.z() ).realtime_eye;
-        const bool live = get_creature_tracker().continuous_projection();
+        const bool live = !fp3d_curtain::observing( u ) && get_creature_tracker().continuous_projection();
         if( live != eye.has_value() ) {
             seen_cache_dirty = true;
         } else if( live && *eye != u.realtime_tile_position() ) {

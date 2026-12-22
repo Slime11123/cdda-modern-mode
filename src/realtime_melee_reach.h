@@ -14,11 +14,18 @@ struct melee_reach_profile {
 
 inline constexpr double close_melee_distance = 1.30;
 
+// Keep the ordinary close arc when a reach weapon is lowered.
+inline constexpr melee_reach_profile polearm_attack( int range, bool braced )
+{
+    return braced ? melee_reach_profile{ range + 0.30, 12.0 } :
+           melee_reach_profile{ close_melee_distance, 45.0 };
+}
+
 // Continuous, center-to-center tile distances. Only the realtime controller calls this.
 inline constexpr melee_reach_profile melee_reach_for( std::string_view type, int native_reach )
 {
     if( native_reach > 1 ) {
-        return { native_reach + 0.30, 25.0 };
+        return polearm_attack( native_reach, true );
     }
     struct row {
         std::string_view id;

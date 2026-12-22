@@ -6,6 +6,7 @@
 #include <SDL3/SDL_render.h>
 
 #include "fp3d_aim_reticle.h"
+#include "reach_feedback.h"
 
 namespace fp3d_aim_reticle
 {
@@ -18,7 +19,14 @@ inline bool draw( SDL_Renderer *renderer, const SDL_FRect &view, std::optional<f
     const float span = std::min( view.w, view.h );
     const auto shape = corners( radius( span, aim ) );
     const float width = std::clamp( span / 540.f, 1.25f, 3.f );
-    const auto tint = color( aim, steadiness.has_value() );
+    auto tint = color( aim, steadiness.has_value() );
+    switch( modern_reach::reticle ) {
+        case modern_reach::cue::empty: tint = { 245, 245, 245 }; break;
+        case modern_reach::cue::ready: tint = { 103, 255, 174 }; break;
+        case modern_reach::cue::distant: tint = { 255, 222, 107 }; break;
+        case modern_reach::cue::blocked: tint = { 255, 100, 83 }; break;
+        case modern_reach::cue::off: break;
+    }
     // Each segment is a filled strip; a dark, wider pass keeps the shape legible
     // against the sky and brightly lit surfaces. Submit all four corners together.
     std::array<SDL_Vertex, 4 * 4 * 6> vertices{};

@@ -691,6 +691,11 @@ void talk_function::give_equipment( npc &p )
 
 void talk_function::give_equipment_allowance( npc &p, int allowance )
 {
+    popup( "%s", give_equipment_to( p, get_player_character(), allowance ) );
+}
+
+std::string talk_function::give_equipment_to( npc &p, Character &recipient, int allowance )
+{
     std::vector<item_pricing> giving = npc_trading::init_selling( p );
     int chosen = -1;
     while( chosen == -1 && !giving.empty() ) {
@@ -702,8 +707,7 @@ void talk_function::give_equipment_allowance( npc &p, int allowance )
         }
     }
     if( giving.empty() ) {
-        popup( _( "%s has nothing to give!" ), p.get_name() );
-        return;
+        return string_format( _( "%s has nothing to give!" ), p.get_name() );
     }
     if( chosen < 0 || static_cast<size_t>( chosen ) >= giving.size() ) {
         debugmsg( "Chosen index is outside of available item range!" );
@@ -711,15 +715,16 @@ void talk_function::give_equipment_allowance( npc &p, int allowance )
     }
     item it = *giving[chosen].loc.get_item();
     giving[chosen].loc.remove_item();
-    popup( _( "%1$s gives you a %2$s" ), p.get_name(), it.tname() );
-    Character &player_character = get_player_character();
-    it.set_owner( player_character );
-    player_character.i_add( it );
+    const std::string receipt = string_format( _( "%1$s gives you a %2$s" ), p.get_name(),
+                                it.tname() );
+    it.set_owner( recipient );
+    recipient.i_add( it );
     allowance -= giving[chosen].price;
     if( allowance < 0 ) {
         p.op_of_u.owed += allowance;
     }
     p.add_effect( effect_asked_for_item, 3_hours );
+    return receipt;
 }
 
 static constexpr time_duration basic_aid_duration = 15_minutes;

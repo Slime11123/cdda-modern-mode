@@ -25,6 +25,7 @@ inline constexpr int max_prompt_bytes = 12000;
 
 struct exchange {
     character_id speaker;
+    character_id player;
     std::uint64_t world = 0;
     std::string input;
     std::vector<item_location> gifts;
@@ -62,8 +63,11 @@ void remember_player_event( npc &speaker, character_id player, const std::string
                             const fp3d_ai_api::settings &config );
 const char *default_prompt();
 bool player_enabled();
+bool guest_enabled();
+bool on_realtime();
 bool keep_vanilla_chatter();
 std::optional<exchange> ask( npc &speaker, const std::string &input );
+std::optional<exchange> ask( npc &speaker, const std::string &input, avatar &player );
 // An empty reply body signifies a failed or invalidated request.
 std::optional<reply> poll( exchange &pending, dialogue &conversation, npc &speaker );
 void on_turn();

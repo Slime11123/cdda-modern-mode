@@ -3357,7 +3357,7 @@ talk_topic dialogue::opt( dialogue_window &d_win, const talk_topic &topic )
                     }
                     action = "NONE";
                 }
-                if( free_exchange && speaker && action == "NONE" ) {
+                if( free_exchange && speaker && ( action == "NONE" || action == "TIMEOUT" ) ) {
                     const auto reply = fp3d_npc_dialogue::poll( *free_exchange, *this, *speaker );
                     if( reply ) {
                         modern->free_dialogue_result( !reply->text.empty() );
@@ -3470,7 +3470,8 @@ talk_topic dialogue::opt( dialogue_window &d_win, const talk_topic &topic )
     } while( !okay );
 
 #if defined(TILES) && defined(ENABLE_FP3D)
-    if( modern ) {
+    const bool modern_reply = static_cast<bool>( modern );
+    if( modern_reply ) {
         fp3d_compositor::player_dialogue_replied();
     }
     modern.reset();
@@ -3489,7 +3490,19 @@ talk_topic dialogue::opt( dialogue_window &d_win, const talk_topic &topic )
                                           chosen.proficiency );
     const bool success = chosen.trial.roll( *this );
     talk_effect_t const &effects = success ? chosen.success : chosen.failure;
-    talk_topic ret_topic =  effects.apply( *this );
+    talk_topic ret_topic( "TALK_NONE" );
+#if defined(TILES) && defined(ENABLE_FP3D)
+    if( modern_reply ) {
+        std::string receipt;
+        ret_topic = effects.apply_with_equipment_receipt( *this, receipt );
+        if( !receipt.empty() ) {
+            d_win.add_to_history( receipt );
+        }
+    } else
+#endif
+    {
+        ret_topic = effects.apply( *this );
+    }
     if( realtime::modal_input_interrupted() ) {
         return talk_topic( "TALK_DONE" );
     }
@@ -3847,6 +3860,15 @@ talk_effect_fun_t::func f_companion_mission( const JsonObject &jo, std::string_v
     };
 }
 
+// Identify the original, narrowly supported follow-up by its parsed action,
+// not by trusting the topic name or enabling arbitrary NPC effects.
+struct equipment_cooldown {
+    talk_effect_fun_t::func apply;
+    void operator()( dialogue &d ) const {
+        apply( d );
+    }
+};
+
 talk_effect_fun_t::func f_add_effect( const JsonObject &jo, std::string_view member,
                                       std::string_view, bool is_npc )
 {
@@ -3873,13 +3895,19 @@ talk_effect_fun_t::func f_add_effect( const JsonObject &jo, std::string_view mem
     } else {
         target.str_val = "bp_null";
     }
-    return [is_npc, new_effect, dov_duration, target, permanent, force,
-            dov_intensity]( dialogue & d ) {
+    const auto apply = [is_npc, new_effect, dov_duration, target, permanent, force,
+                        dov_intensity]( dialogue & d ) {
         d.actor( is_npc )->add_effect( efftype_id( new_effect.evaluate( d ) ),
                                        dov_duration.evaluate( d ),
                                        target.evaluate( d ), permanent, force,
                                        dov_intensity.evaluate( d ) );
     };
+    if( is_npc && jo.size() == 2 && jo.has_string( member ) &&
+        jo.get_string( std::string( member ) ) == "asked_for_item" && jo.has_int( "duration" ) &&
+        jo.get_int( "duration" ) == 86400 ) {
+        return equipment_cooldown{ apply };
+    }
+    return apply;
 }
 
 talk_effect_fun_t::func f_remove_effect( const JsonObject &jo, std::string_view member,
@@ -7739,6 +7767,29 @@ talk_effect_fun_t::func f_knockback( const JsonObject &jo, std::string_view memb
     };
 }
 
+struct equipment_offer {
+    int allowance;
+    std::vector<trial_mod> modifiers;
+
+    int credit( const dialogue &d ) const {
+        int debt = allowance;
+        for( const trial_mod &mod : modifiers ) {
+            if( mod.first == "TOTAL" ) {
+                debt *= mod.second;
+            } else {
+                debt += parse_mod( d, mod.first, mod.second );
+            }
+        }
+        return debt;
+    }
+
+    void operator()( dialogue &d ) const {
+        if( npc *p = d.actor( true )->get_npc() ) {
+            talk_function::give_equipment_allowance( *p, credit( d ) );
+        }
+    }
+};
+
 talk_effect_fun_t::func f_give_equipment( const JsonObject &jo, std::string_view member,
         std::string_view )
 {
@@ -7755,19 +7806,7 @@ talk_effect_fun_t::func f_give_equipment( const JsonObject &jo, std::string_view
             debt_modifiers.push_back( this_modifier );
         }
     }
-    return [debt_modifiers, allowance]( dialogue const & d ) {
-        int debt = allowance;
-        for( const trial_mod &this_mod : debt_modifiers ) {
-            if( this_mod.first == "TOTAL" ) {
-                debt *= this_mod.second;
-            } else {
-                debt += parse_mod( d, this_mod.first, this_mod.second );
-            }
-        }
-        if( npc *p = d.actor( true )->get_npc() ) {
-            talk_function::give_equipment_allowance( *p, debt );
-        }
-    };
+    return equipment_offer{ allowance, std::move( debt_modifiers ) };
 }
 
 
@@ -8444,7 +8483,29 @@ static bool owns_haircut_reward( dialogue &d )
 }
 #endif
 
+bool talk_effect_t::grants_equipment() const
+{
+    return effects.size() == 1 && ( is_single_action( &talk_function::give_equipment ) ||
+                                    effects.front().target<talk_effect_fun::equipment_offer>() );
+}
+
+bool talk_effect_t::acknowledges_equipment() const
+{
+    return effects.size() == 1 && effects.front().target<talk_effect_fun::equipment_cooldown>();
+}
+
 talk_topic talk_effect_t::apply( dialogue &d ) const
+{
+    return apply_impl( d, nullptr );
+}
+
+talk_topic talk_effect_t::apply_with_equipment_receipt( dialogue &d, std::string &receipt ) const
+{
+    receipt.clear();
+    return apply_impl( d, &receipt );
+}
+
+talk_topic talk_effect_t::apply_impl( dialogue &d, std::string *receipt ) const
 {
 #if defined(TILES) && defined(ENABLE_FP3D)
     const bool reward = room_haircut_reward( *this );
@@ -8455,8 +8516,15 @@ talk_topic talk_effect_t::apply( dialogue &d ) const
     if( d.has_beta ) {
         // Need to get a reference to the mission before effects are applied, because effects can remove the mission
         const mission *miss = d.actor( true )->selected_mission();
-        for( const talk_effect_fun_t &effect : effects ) {
-            effect( d );
+        if( receipt && grants_equipment() && d.has_alpha && d.actor( false )->get_character() &&
+            d.actor( true )->get_npc() ) {
+            const auto *offer = effects.front().target<talk_effect_fun::equipment_offer>();
+            *receipt = talk_function::give_equipment_to( *d.actor( true )->get_npc(),
+                       *d.actor( false )->get_character(), offer ? offer->credit( d ) : 0 );
+        } else {
+            for( const talk_effect_fun_t &effect : effects ) {
+                effect( d );
+            }
         }
 #if defined(TILES) && defined(ENABLE_FP3D)
         if( reward ) {

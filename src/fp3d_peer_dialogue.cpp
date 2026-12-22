@@ -16,6 +16,7 @@
 #include "dialogue.h"
 #include "dialogue_win.h"
 #include "fp3d_peer_inventory.h"
+#include "fp3d_npc_dialogue.h"
 #include "fp3d_dialogue_pages.h"
 #include "fp3d_peer_trade.h"
 #include "fp3d_peer_view.h"
@@ -348,6 +349,21 @@ bool beard_service( barber_kind kind )
 bool supported( const talk_effect_t &effect, dialogue &d )
 {
     const std::string &next = effect.next_topic.id;
+    if( effect.grants_equipment() || effect.acknowledges_equipment() ) {
+        if( d.by_radio || d.topic_stack.empty() || !d.has_alpha || !d.has_beta ||
+            d.actor( false )->get_character() != &scoped_mission_player::get() ||
+            !d.actor( true )->get_npc() || !peer_topic_supported( next ) ||
+            effect.get_consequence( d ) != dialogue_consequence::none ) {
+            return false;
+        }
+        const auto &from = d.topic_stack.back().id;
+        if( effect.grants_equipment() ) {
+            return from == "TALK_SHARE_EQUIPMENT" && next == "TALK_GIVE_EQUIPMENT" &&
+                   !d.actor( true )->get_npc()->has_effect( efftype_id( "asked_for_item" ) );
+        }
+        return from == "TALK_GIVE_EQUIPMENT" &&
+               ( next == "TALK_NONE" || next == "TALK_SHARE_EQUIPMENT" || next == "TALK_DONE" );
+    }
     const auto haircut = effect.barber_service();
     if( haircut != barber_kind::none ) {
         const auto *customer = d.actor( false )->get_character();
@@ -615,6 +631,13 @@ struct follower_details {
 };
 
 struct peer_conversation {
+#if defined(_WIN32)
+    std::optional<fp3d_npc_dialogue::exchange> ai;
+    clock_type::time_point ai_deadline;
+    bool ai_allowed() const {
+        return !d.by_radio && !deal && !companion && !camp_reply && fp3d_npc_dialogue::guest_enabled();
+    }
+#endif
     shared_ptr_fast<npc> speaker;
     npc_orders::conversation claim;
     dialogue d;
@@ -920,6 +943,13 @@ struct peer_conversation {
         return show( you );
     }
 
+    void trim_history() {
+        if( history.size() > 32768 ) {
+            const auto line = history.find( '\n', history.size() - 24576 );
+            history.erase( 0, line == std::string::npos ? history.size() : line + 1 );
+        }
+    }
+
     bool show( avatar &you ) {
         if( d.topic_stack.empty() || d.topic_stack.size() > 64 ) {
             return false;
@@ -993,10 +1023,7 @@ struct peer_conversation {
             }
             history += ( prefix == '&' ? "" : speaker->disp_name() + "\n" ) + text + "\n";
         }
-        if( history.size() > 32768 ) {
-            const auto line = history.find( '\n', history.size() - 24576 );
-            history.erase( 0, line == std::string::npos ? history.size() : line + 1 );
-        }
+        trim_history();
         options.clear();
         patients.clear();
         lines.clear();
@@ -1337,7 +1364,12 @@ struct peer_conversation {
                 }
                 return false;
             }
-            next = effect.apply( d );
+            // Keep private handover feedback in this guest's dialogue snapshot.
+            std::string gift_receipt;
+            next = effect.apply_with_equipment_receipt( d, gift_receipt );
+            if( !gift_receipt.empty() ) {
+                history += gift_receipt + "\n";
+            }
             if( job == service::report || job == service::locator ) {
                 you.set_value( warehouse_receipt( *speaker ), job == service::report ? "reported" : "pay" );
             } else if( job == service::goodwill || job == service::purifier || job == service::analysis ||
@@ -1374,12 +1406,18 @@ struct peer_conversation {
         return show( you );
     }
 
-    std::string page( std::uint64_t revision ) const {
+    std::string page( std::uint64_t revision, const std::string &result = {} ) const {
         std::ostringstream buffer;
         JsonOut out( buffer );
         out.start_object();
         out.member( "revision", revision );
         out.member( "step", step );
+#if defined(_WIN32)
+        out.member( "ai_enabled", ai_allowed() );
+        out.member( "ai_state", ai ? "waiting" : result );
+#else
+        ( void )result;
+#endif
         out.member( "entity", speaker->realtime_entity_id() );
         out.member( "name", speaker->disp_name() );
         out.member( "history", companion ? speaker->disp_name() + "\n" + companion->description : history );
@@ -1409,9 +1447,40 @@ std::string inventory_session::end_talk()
     return "talk:end:" + std::to_string( revision++ );
 }
 
-std::string inventory_session::check_talk( const avatar &you, const map &here )
+std::string inventory_session::check_talk( avatar &you, const map &here )
 {
-    return conversation && !conversation->valid( you, here ) ? end_talk() : std::string();
+    if( conversation && !conversation->valid( you, here ) ) {
+        return end_talk();
+    }
+#if defined(_WIN32)
+    if( conversation && conversation->ai ) {
+        auto &talk = *conversation;
+        std::optional<fp3d_npc_dialogue::reply> answer;
+        if( talk.ai_allowed() && clock_type::now() < talk.ai_deadline ) {
+            if( talk.ai->response.wait_for( std::chrono::seconds( 0 ) ) != std::future_status::ready ) {
+                return {};
+            }
+            const peer_conversation::context scoped( talk, you );
+            answer = fp3d_npc_dialogue::poll( *talk.ai, talk.d, *talk.speaker );
+            if( !answer ) {
+                return {};
+            }
+        }
+        if( answer && answer->hostile ) {
+            return end_talk();
+        }
+        const bool success = answer && !answer->text.empty();
+        if( success ) {
+            talk.history += std::string( _( "You" ) ) + "\n" + talk.ai->input + "\n" +
+                            talk.speaker->disp_name() + "\n" + answer->text + "\n";
+            talk.trim_history();
+        }
+        talk.ai.reset();
+        ++talk.step;
+        return talk.page( revision, success ? "answered" : "failed" );
+    }
+#endif
+    return {};
 }
 
 std::string inventory_session::talk( avatar &you, map &here, const std::string &payload,
@@ -1470,6 +1539,22 @@ std::string inventory_session::talk( avatar &you, map &here, const std::string &
                 conversation->expires = clock_type::now() + std::chrono::seconds( 15 );
                 return {};
             }
+#if defined(_WIN32)
+            if( conversation->ai ) {
+                return conversation->page( revision );
+            }
+            if( action == "AI_FREE_DIALOGUE" ) {
+                if( conversation->ai_allowed() ) {
+                    const peer_conversation::context scoped( *conversation, you );
+                    conversation->ai = fp3d_npc_dialogue::ask( *conversation->speaker,
+                                       obj.get_string( "text", "" ), you );
+                }
+                ++conversation->step;
+                conversation->expires = clock_type::now() + std::chrono::seconds( 15 );
+                conversation->ai_deadline = clock_type::now() + std::chrono::seconds( 35 );
+                return conversation->page( revision, conversation->ai ? "" : "failed" );
+            }
+#endif
             if( action == "YELL" ) {
                 if( action_time < order_ready ) {
                     return conversation->page( revision );
@@ -1509,7 +1594,7 @@ std::string trade_request( std::uint64_t revision, std::uint64_t step, int comma
 }
 
 std::string dialogue_request( std::uint64_t revision, std::uint64_t step, const std::string &action,
-                              int option, int person, const std::string &camp_name )
+                              int option, int person, const std::string &input )
 {
     std::ostringstream buffer;
     JsonOut out( buffer );
@@ -1519,8 +1604,10 @@ std::string dialogue_request( std::uint64_t revision, std::uint64_t step, const 
     out.member( "action", action );
     out.member( "option", option );
     out.member( "person", person );
-    if( !camp_name.empty() ) {
-        out.member( "camp_name", camp_name );
+    if( action == "AI_FREE_DIALOGUE" ) {
+        out.member( "text", input );
+    } else if( !input.empty() ) {
+        out.member( "camp_name", input );
     }
     out.end_object();
     return "talk:" + buffer.str();

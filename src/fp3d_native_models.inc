@@ -605,7 +605,8 @@ pieces native_geometry( kind k )
         case kind::udp_electrical_conduit:
         case kind::gap_rebar:
         case kind::gap_rebar_small: {
-            const float y = k == kind::prop_gutter ? 2.37f : .015f;
+            // Gutter tiles already sit on the roof level. Seat both sections in the roof surface.
+            const float y = k == kind::prop_gutter ? -.01f : .015f;
             box( 0, 0, 1.f, .14f, y, y + .032f );
             for( float z : { -.07f, .07f } ) { box( 0, z, 1.f, .02f, y, y + .105f ); }
             break;

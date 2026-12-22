@@ -4959,10 +4959,12 @@ TEST_CASE( "Iris sampled pages preserve native skylight and receiver air", "[fp3
     prepare_scene();
     map &here = get_map();
     const auto center = get_avatar().pos_bub( here );
+    sky_sampling_cache retained;
     sky_sampling_cache cache;
     fp3d_snapshot::scene_snapshot scene;
     scene.camera_geometry = true;
     const auto fill = [&]( int step ) {
+        ++scene.geometry_generation;
         scene.cells.clear();
         for( int x = -15 + step; x <= 15 + step; ++x ) {
             for( int y = -12; y <= 12; ++y ) {
@@ -4978,7 +4980,7 @@ TEST_CASE( "Iris sampled pages preserve native skylight and receiver air", "[fp3
         slab.position = here.get_abs( center + tripoint_rel_ms( 2, 1, 1 ) );
         slab.floor_present = true;
     };
-    const auto check = [&]( const char *state ) {
+    const auto check = [&]( const char *state, bool expect_reuse = false ) {
         CAPTURE( state );
         cache.begin_frame( here );
         const auto old_air = capture_receiver_air( scene, here );
@@ -5000,6 +5002,10 @@ TEST_CASE( "Iris sampled pages preserve native skylight and receiver air", "[fp3
             std::sort( ordered.begin(), ordered.end() );
             return ordered;
         };
+        const auto &inputs = retained.sample_scene( scene, here );
+        CHECK( inputs.reused == expect_reuse );
+        CHECK( inputs.receiver_air == old_air );
+        CHECK( normalize( inputs.exposed ) == normalize( old_sky ) );
         CHECK( normalize( old_sky ) == normalize( new_sky ) );
     };
     REQUIRE( here.ter_set( center + tripoint_rel_ms( 2, 1, 0 ), ter_str_id( "t_open_air" ) ) );
@@ -5008,7 +5014,7 @@ TEST_CASE( "Iris sampled pages preserve native skylight and receiver air", "[fp3
     fill( 0 );
     check( "cold" );
     CHECK( cache.stats().rebuilt_roof_pages > 0 );
-    check( "unchanged" );
+    check( "unchanged", true );
     CHECK( cache.stats().rebuilt_roof_pages == 0 );
     CHECK( cache.stats().reused_roof_pages > 0 );
     CHECK( cache.stats().reused_air_samples > 0 );

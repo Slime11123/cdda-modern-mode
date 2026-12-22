@@ -1,3 +1,4 @@
+#include "modern_throw.h"
 #include "weapon_mode.h"
 #include "fp3d_peer_inventory.h"
 #include "fp3d_gun_slots.h"
@@ -793,7 +794,8 @@ static int atlas_count( int radius )
 // require a single reply and never cause an overmap to be generated.
 static void write_atlas( JsonOut &out, const inventory_session &session, const avatar &viewer,
                          const std::set<tripoint_abs_omt> &surveyed,
-                         const tripoint_abs_omt &center, int radius, int offset )
+                         const tripoint_abs_omt &center, int radius, int offset,
+                         std::optional<tripoint_abs_omt> overlap = std::nullopt )
 {
     const int width = 2 * radius + 1;
     int rows = 0;
@@ -807,6 +809,9 @@ static void write_atlas( JsonOut &out, const inventory_session &session, const a
     while( offset < atlas_count( radius ) && rows < 512 && bytes < 48000 ) {
         const auto p = center + tripoint_rel_omt( offset % width - radius, offset / width - radius, 0 );
         ++offset;
+        if( overlap && square_dist( *overlap, p ) <= radius ) {
+            continue;
+        }
         const auto vision = map_vision( session.shared_map, surveyed, p );
         if( vision == om_vision_level::unseen ) {
             continue;
@@ -1250,6 +1255,19 @@ static const iuse_transform *light_switch( const avatar &viewer, map &here, cons
 
 // Wielded, reversible mechanical transformations (e.g. telescoping batons).
 // Do not resize items inside pockets or invoke delayed or powered actors.
+static const iuse_transform *timed_throwable( const avatar &viewer, const item_location &loc )
+{
+    if( !modern_throw::ready( loc ) || !loc.held_by( viewer ) || !loc->is_owned_by( viewer, true ) ||
+        loc->active || loc->is_broken() || !loc->realtime_item_id ) {
+        return nullptr;
+    }
+    const auto *method = loc->type->get_use( "transform" );
+    const auto *act = method ? dynamic_cast<const iuse_transform *>( method->get_actor_ptr() ) : nullptr;
+    return act && typeid( *act ) == typeid( iuse_transform ) && act->target.is_valid() &&
+           ( ( act->target_timer > 0_seconds && loc->has_flag( flag_BOMB ) ) ||
+             ( loc->typeId().str() == "molotov" && act->target.str() == "molotov_lit" ) ) ? act : nullptr;
+}
+
 static const iuse_transform *mechanical_switch( const avatar &viewer, map &here,
         const item_location &loc )
 {
@@ -2249,7 +2267,7 @@ bool apply( avatar &viewer, map &here, const JsonObject &obj, inventory_session 
             std::string &feedback, std::string &description, std::uint64_t &use_item,
             std::optional<fp3d_inventory::pickup_source_key> &placement_focus, int &turn )
 {
-    const int index = obj.get_int( "index", -1 );
+    int index = obj.get_int( "index", -1 );
     const int quantity = obj.get_int( "quantity", 0 );
     const int shown_count = obj.get_int( "shown", -1 );
     const int minutes = obj.get_int( "minutes", -1 );
@@ -2279,8 +2297,34 @@ bool apply( avatar &viewer, map &here, const JsonObject &obj, inventory_session 
         description = book->read();
         return true;
     }
-    if( item_revision != session.item_revision ) {
+    // A periodic items reply can cross a click in flight. Only pickups may
+    // follow stable identities into a newer list for the same open panel.
+    std::vector<std::uint64_t> pickup_ids;
+    if( obj.has_member( "pickup_ids" ) && !obj.read( "pickup_ids", pickup_ids ) ) {
         return false;
+    }
+    if( item_revision != session.item_revision ) {
+        const bool single = verb == "pickup";
+        if( item_revision > session.item_revision || ( !single && verb != "pickup_many" ) ||
+            pickup_ids.empty() || pickup_ids.size() > 2048 ||
+            pickup_ids.size() != ( single ? 1 : batch.size() ) ) {
+            return false;
+        }
+        std::map<std::uint64_t, int> rows;
+        for( size_t i = 0; i < session.items.size(); ++i ) {
+            const auto &source = session.items[i];
+            if( source && source->realtime_item_id ) {
+                rows.emplace( source->realtime_item_id, static_cast<int>( i ) );
+            }
+        }
+        for( size_t i = 0; i < pickup_ids.size(); ++i ) {
+            const auto found = rows.find( pickup_ids[i] );
+            if( found == rows.end() ) {
+                feedback = fp3d_ui::text( "The selected item is no longer nearby.", "所选物品已不在附近。" );
+                return false;
+            }
+            ( single ? index : batch[i] ) = found->second;
+        }
     }
     if( verb == "pickup_setting" ) {
         return pickup_setting( viewer, session, obj, slot );
@@ -2531,6 +2575,21 @@ bool apply( avatar &viewer, map &here, const JsonObject &obj, inventory_session 
             const realtime::scoped_player_messages messages( &viewer );
             avatar_action::use_item( viewer, loc, {}, true );
             return true;
+        }
+        if( const auto *bomb = timed_throwable( viewer, loc ) ) {
+            fp3d_inventory::operation op;
+            op.kind = fp3d_inventory::operation_kind::wield;
+            op.items.emplace_back( loc, 1 );
+            feedback = fp3d_inventory::wield_realtime( op, viewer, here );
+            loc = viewer.get_wielded_item();
+            if( !feedback.empty() || !loc || !loc->type->get_use( "transform" ) ||
+                !loc->ammo_sufficient( &viewer, "transform" ) ||
+                !loc->type->get_use( "transform" )->can_call( viewer, *loc, viewer.pos_bub( here ) ).success() ) {
+                return false;
+            }
+            const realtime::scoped_player_messages messages( &viewer );
+            viewer.invoke_item( &*loc, "transform", viewer.pos_bub( here ) );
+            return loc && loc->typeId() == bomb->target;
         }
         const auto *next = mechanical_switch( viewer, here, loc );
         if( !next || !loc->ammo_sufficient( &viewer, "transform" ) ) {
@@ -3537,7 +3596,12 @@ bool apply( avatar &viewer, map &here, const JsonObject &obj, inventory_session 
         op.kind = verb == "wear" ? kind::wear : kind::takeoff;
         feedback = fp3d_inventory::change_realtime_attire( op, viewer, here );
     } else if( verb == "pickup" || verb == "drop" ) {
-        return transfer( viewer, here, loc, verb == "pickup", quantity );
+        const bool moved = transfer( viewer, here, loc, verb == "pickup", quantity );
+        if( !moved && verb == "pickup" ) {
+            feedback = fp3d_ui::text( "Cannot pick up this item. Check weight, storage and ownership.",
+                                      "无法拾取，请检查负重、收纳空间和物品归属。" );
+        }
+        return moved;
     } else {
         return false;
     }
@@ -8068,7 +8132,7 @@ std::string inventory_session::handle( avatar &viewer, map &here, const std::str
         return {};
     }
     if( payload.compare( 0, 5, "talk:" ) == 0 ) {
-        if( payload.size() > 1024 || now < next_request ) {
+        if( payload.size() > 8192 || now < next_request ) {
             return {};
         }
         next_request = now + std::chrono::milliseconds( 100 );
@@ -8142,7 +8206,17 @@ std::string inventory_session::handle( avatar &viewer, map &here, const std::str
             out.member( "center", center );
             out.member( "radius", radius );
             out.member( "offset", offset );
-            write_atlas( out, *this, viewer, surveyed, center, radius, offset );
+            std::optional<tripoint_abs_omt> overlap;
+            if( request.has_member( "overlap" ) ) {
+                tripoint_abs_omt previous;
+                if( !request.read( "overlap", previous ) || !atlas_bounds( previous, radius ) ||
+                    previous.z() != center.z() ) {
+                    return {};
+                }
+                overlap = previous;
+                out.member( "overlap", previous );
+            }
+            write_atlas( out, *this, viewer, surveyed, center, radius, offset, overlap );
             out.end_object();
             return buffer.str();
         } catch( const std::exception & ) {
@@ -8481,7 +8555,10 @@ std::string inventory_session::handle( avatar &viewer, map &here, const std::str
             // reading the remaining verb-specific fields.
             obj.allow_omitted_members();
             const auto verb = obj.get_string( "verb" );
-            if( payload.size() > 12288 &&
+            const bool bulk_pickup = verb == "pickup_many" && obj.has_array( "indices" ) &&
+                                     obj.has_array( "pickup_ids" ) && obj.get_array( "indices" ).size() <= 2048 &&
+                                     obj.get_array( "pickup_ids" ).size() == obj.get_array( "indices" ).size();
+            if( payload.size() > 12288 && !bulk_pickup &&
                 ( ( verb != "wash" && verb != "batch_heat" && verb != "place" && verb != "insert" ) ||
                   !obj.has_array( "indices" ) || !obj.has_array( "stacks" ) ||
                   obj.get_array( "indices" ).size() > 2048 || obj.get_array( "stacks" ).size() > 2048 ) ) {
@@ -9015,7 +9092,8 @@ std::string inventory_session::handle( avatar &viewer, map &here, const std::str
                         command = "consume";
                     } else if( option.method == "transform" && light_switch( viewer, here, loc ) ) {
                         command = "switch_light";
-                    } else if( option.method == "transform" && mechanical_switch( viewer, here, loc ) ) {
+                    } else if( option.method == "transform" && ( timed_throwable( viewer, loc ) ||
+                               mechanical_switch( viewer, here, loc ) ) ) {
                         command = "mechanical_switch";
                     } else if( option.method == "HAND_CRANK" && crank_charger( viewer, loc ) ) {
                         command = "hand_crank";
@@ -10457,19 +10535,35 @@ static bool read_atlas_rows( const JsonObject &obj, inventory_snapshot &target,
             return false;
         }
     }
+    tripoint_abs_omt previous;
+    const bool reuse = obj.has_member( "overlap" );
+    if( reuse && ( !obj.read( "overlap", previous ) || target.atlas_overlap != previous ) ) {
+        return false;
+    }
     // Validate the whole batch before dropping the previous window.
     if( begin == 0 ) {
-        target.atlas_version = survey;
-        if( !target.refreshing_atlas ) {
-            target.atlas.clear();
-            target.terrain_ids.clear();
-            target.atlas_vision.clear();
+        // A survey change in flight still needs a full refresh of the reused cells.
+        if( !reuse ) {
+            target.atlas_version = survey;
+        }
+        // Retain the intersection while pages arrive, with memory bounded to one window.
+        for( auto it = target.atlas.begin(); it != target.atlas.end(); ) {
+            if( it->first.z() != center.z() || square_dist( it->first, center ) > radius ) {
+                target.terrain_ids.erase( it->first );
+                target.atlas_vision.erase( it->first );
+                it = target.atlas.erase( it );
+            } else {
+                ++it;
+            }
         }
     }
     // Keep the rest of a large window visible while its new pages arrive.
-    if( target.refreshing_atlas ) {
+    if( !target.atlas.empty() ) {
         for( int i = begin; i < end; ++i ) {
             const auto pos = center + tripoint_rel_omt( i % width - radius, i / width - radius, 0 );
+            if( reuse && square_dist( previous, pos ) <= radius ) {
+                continue;
+            }
             target.atlas.erase( pos );
             target.terrain_ids.erase( pos );
             target.atlas_vision.erase( pos );
@@ -10487,16 +10581,21 @@ std::string inventory_snapshot::atlas_request()
         return {};
     }
     if( atlas_center != map_center || atlas_radius != map_radius ) {
+        atlas_overlap.reset();
+        if( atlas_center && atlas_radius == map_radius && atlas_center->z() == map_center->z() &&
+            atlas_offset == atlas_count( atlas_radius ) && latest_survey <= atlas_version &&
+            square_dist( *atlas_center, *map_center ) <= 2 * atlas_radius ) {
+            atlas_overlap = atlas_center;
+        }
         atlas_center = map_center;
         atlas_radius = map_radius;
         atlas_offset = 0;
-        refreshing_atlas = false;
     }
     if( atlas_offset >= atlas_count( atlas_radius ) ) {
         if( latest_survey <= atlas_version ) {
             return {};
         }
-        refreshing_atlas = true;
+        atlas_overlap.reset();
         atlas_offset = 0;
     }
     std::ostringstream buffer;
@@ -10504,6 +10603,9 @@ std::string inventory_snapshot::atlas_request()
     JsonOut out( buffer );
     out.start_object();
     out.member( "revision", revision );
+    if( atlas_overlap ) {
+        out.member( "overlap", *atlas_overlap );
+    }
     out.member( "center", *atlas_center );
     out.member( "radius", atlas_radius );
     out.member( "offset", atlas_offset );
@@ -10941,6 +11043,16 @@ void inventory_snapshot::pickup_many( const std::vector<size_t> &indices, bool h
     out.member( "revision", revision );
     out.member( "item_revision", item_revision );
     out.member( "verb", haul ? "haul_many" : "pickup_many" );
+    if( !haul ) {
+        std::vector<std::uint64_t> ids;
+        for( size_t i : indices ) {
+            if( i >= details.size() ) {
+                return;
+            }
+            ids.push_back( details[i].id );
+        }
+        out.member( "pickup_ids", ids );
+    }
     out.member( "indices", indices );
     out.end_object();
     pending = buffer.str();
@@ -11270,6 +11382,9 @@ void inventory_snapshot::request( size_t index, const std::string &verb, int slo
             out.end_array();
         }
         out.end_array();
+    }
+    if( verb == "pickup" ) {
+        out.member( "pickup_ids", std::vector<std::uint64_t>{ details[index].id } );
     }
     requested_program = verb == "program" ? slot : 0;
     if( verb == "pickup_rule" ) {

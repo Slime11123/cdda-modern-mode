@@ -23,6 +23,7 @@ struct settings {
     std::string model;
     bool dialogue_enabled = false;
     bool ambient_chat = true;
+    bool guest_dialogue = true;
     bool player_chat = true;
     bool social_effects = true;
     bool vanilla_chatter = true;

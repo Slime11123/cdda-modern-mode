@@ -13,6 +13,8 @@
 #include "sdltiles.h"
 #include "creature_tracker.h"
 #include "fp3d_input.h"
+#include "fp3d_reach.h"
+#include "modern_reach.h"
 #include "fp3d_panel_input.h"
 #include "fp3d_inventory.h"
 #include "fp3d_realtime_approach.h"
@@ -22,6 +24,7 @@
 #include "fp3d_compositor.h"
 #include "fp3d_player_actions.h"
 #include "fp3d_quick_menu.h"
+#include "fp3d_window_actions.h"
 #include "fp3d_realtime_2d_pose.h"
 #include "fp3d_snapshot.h"
 #include "game.h"
@@ -56,6 +59,31 @@
 #include "translations.h"
 #include "vehicle.h"
 #include "veh_type.h"
+modern_reach::cue modern_reach::check_target( avatar &you, map &here, int range,
+        const std::optional<fp3d_targeting::target> &hit )
+{
+    if( !hit || hit->origin != you.pos_abs() || hit->position == you.pos_abs() ||
+        hit->position.z() != you.posz() ) {
+        return cue::empty;
+    }
+    const auto p = here.get_bub( hit->position );
+    if( !here.inbounds( p ) ) {
+        return cue::empty;
+    }
+    const bool far = std::round( rl_dist_exact( you.pos_bub( here ), p ) ) > range;
+    if( hit->type != fp3d_targeting::kind::creature ) {
+        return !far && here.impassable( p ) ? cue::blocked : cue::empty;
+    }
+    const Creature *who = get_creature_tracker().creature_at( p );
+    if( !who || who->is_dead_state() || !you.sees( here, *who ) ) {
+        return cue::empty;
+    }
+    if( far ) {
+        return cue::distant;
+    }
+    return you.is_targetable_creature( *who, range, true ) ? cue::ready : cue::blocked;
+}
+
 namespace fp3d_interaction
 {
 namespace
@@ -753,6 +781,9 @@ static fp3d_targeting::target creature_target( const Creature &who, const avatar
     fp3d_targeting::target result{ you.pos_abs(), who.pos_abs(), fp3d_targeting::kind::creature, "" };
     if( get_creature_tracker().continuous_projection() ) {
         result.creature_entity_id = who.realtime_entity_id();
+        const auto offset = fp3d_realtime_2d_pose::offset( who );
+        result.creature_offset = std::array<float, 2>{ static_cast<float>( offset[0] - .5 ),
+                                 static_cast<float>( offset[1] - .5 ) };
     }
     if( const auto *mon = who.as_monster() ) {
         result.id = mon->type->id.str();
@@ -1120,7 +1151,7 @@ std::array<fp3d_quick_menu::entry, 8> context_entries( const fp3d_targeting::tar
     const bool draggable = object && !fp3d_input::vehicle_controls() &&
                            ( ( here.has_furn( p ) && here.furn( p ).obj().is_movable() ) ||
                              static_cast<bool>( here.veh_at( p ) ) );
-    return {{
+    std::array<fp3d_quick_menu::entry, 8> entries = {{
             { fp3d_ui::text( "Open", "打开" ), fp3d_ui::text( "Open the target door, window, or container.", "打开目标门窗或容器，沿用原版规则。" ), ACTION_OPEN, nullptr, opens, opens },
             { fp3d_ui::text( "Close", "关闭" ), fp3d_ui::text( "Close the target door, window, or container.", "关闭目标门窗或容器，沿用原版规则。" ), ACTION_CLOSE, nullptr, closes, closes },
             { fp3d_ui::text( "Talk", "交谈" ), fp3d_ui::text( "Talk to this person. Trading and recruitment keep their usual confirmation steps.", "与此人物交谈；交易和招募仍由原版确认。" ), ACTION_CHAT, nullptr, person != nullptr, person != nullptr },
@@ -1141,6 +1172,14 @@ std::array<fp3d_quick_menu::entry, 8> context_entries( const fp3d_targeting::tar
             },
             { fp3d_ui::text( "Cancel", "取消" ), fp3d_ui::text( "Return to the 3D view without taking an action.", "返回3D视角，不执行动作。" ), ACTION_NULL, nullptr, true, true }
         }};
+    if( surface && !here.has_furn( p ) ) {
+        fp3d_window_actions::describe( entries[0], here.ter( p ).obj() );
+        fp3d_window_actions::describe( entries[1], here.ter( p ).obj() );
+        if( can_peek_window( you, here, p ) ) {
+            entries[2] = fp3d_window_actions::peek_entry();
+        }
+    }
+    return entries;
 }
 
 bool has_pickup_storage( const map &here, const tripoint_bub_ms &p )
@@ -1174,8 +1213,7 @@ bool browse_pickup_target( const map &here, const tripoint_bub_ms &p )
 bool can_peek_window( const avatar &you, const map &here, const tripoint_bub_ms &p )
 {
     return here.inbounds( p ) && p.z() == you.posz() && !here.is_outside( you.pos_bub( here ) ) &&
-           here.has_flag( ter_furn_flag::TFLAG_BARRICADABLE_WINDOW_CURTAINS, p ) &&
-           !here.ter( p )->close;
+           fp3d_window_actions::closed_curtains( here.ter( p ).obj() );
 }
 
 bool quick_pickup( avatar &you, map &here, const tripoint_bub_ms &p, bool targeted )
@@ -1354,7 +1392,11 @@ std::vector<fp3d_quick_menu::entry> context_2d_entries( const tripoint_bub_ms &p
     }
 
     const auto weapon = you.get_wielded_item();
-    if( !self && weapon && weapon->is_gun() && !weapon->is_gunmod() ) {
+    if( !self && modern_reach::range( you, weapon ) ) {
+        result.push_back( { fp3d_ui::text( "Reach attack", "延伸攻击" ),
+                            fp3d_ui::text( "Select a target in reach.", "在瞄准界面选择攻击范围内的目标。" ),
+                            ACTION_FIRE, nullptr, true } );
+    } else if( !self && weapon && weapon->is_gun() && !weapon->is_gunmod() ) {
         const gun_mode mode = weapon->gun_current_mode();
         if( mode && !mode.melee() ) {
             result.push_back( { fp3d_ui::text( "Aim", "瞄准" ), fp3d_ui::text( "Aim at this tile. Firing is confirmed in the aiming screen.", "朝此处进入瞄准，射击需要在瞄准界面确认。" ), ACTION_FIRE, nullptr, true } );
@@ -1365,15 +1407,21 @@ std::vector<fp3d_quick_menu::entry> context_2d_entries( const tripoint_bub_ms &p
                               ( !door || vp->vehicle().next_part_to_open( vp->part_index(), outside_vehicle ) >= 0 );
         result.push_back( { door ? fp3d_ui::text( "Open Vehicle Door", "打开车门" ) : fp3d_ui::text( "Open", "打开" ), can_open ? fp3d_ui::text( "Approach and open the target.", "走近并打开目标。" ) :
                             fp3d_ui::text( "You cannot open this here. Check the door or try from inside.", "此处无法打开。请检查车门状态或从内侧操作。" ), ACTION_OPEN, nullptr, can_open } );
+        if( !door && !here.has_furn( p ) ) {
+            fp3d_window_actions::describe( result.back(), terrain );
+        }
     }
     if( closes && !creature ) {
         const bool can_close = !self && ( !inside_only || inside ) &&
                                ( !door || vp->vehicle().next_part_to_close( vp->part_index(), outside_vehicle ) >= 0 );
         result.push_back( { door ? fp3d_ui::text( "Close Vehicle Door", "关闭车门" ) : fp3d_ui::text( "Close", "关闭" ), can_close ? fp3d_ui::text( "Approach and close the target.", "走近并关闭目标。" ) :
                             fp3d_ui::text( "The doorway is blocked, or it must be operated from inside.", "门口被占用，或需要从内侧操作。" ), ACTION_CLOSE, nullptr, can_close } );
+        if( !door && !here.has_furn( p ) ) {
+            fp3d_window_actions::describe( result.back(), terrain );
+        }
     }
     if( can_peek_window( you, here, p ) ) {
-        result.push_back( { fp3d_ui::text( "Peek Outside", "窥视窗外" ), fp3d_ui::text( "Peek through the closed curtains.", "从闭合的窗帘向外窥视。" ), ACTION_PEEK, nullptr } );
+        result.push_back( fp3d_window_actions::peek_entry() );
     }
     // A distant locker can be selected without seeing its contents. Only
     // offer to approach the fixture. Item-specific commands still require

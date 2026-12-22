@@ -3,6 +3,7 @@
 
 #if defined(TILES) && defined(ENABLE_FP3D)
 #include "fp3d_panel_input.h"
+#include "fp3d_curtain.h"
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -326,6 +327,64 @@ TEST_CASE( "survival_map_uses_native_overmap_tiles_without_changing_renderer_or_
     CHECK( calendar::turn == before_time );
     CHECK( get_avatar().get_moves() == before_moves );
     SDL_SetRenderTarget( renderer.get(), nullptr );
+}
+
+TEST_CASE( "curtain_panel_closes_by_click_or_escape_and_restores_camera", "[.curtain_panel]" )
+{
+    override_option view( "FP3D_VIEW", "auto" );
+    REQUIRE( fp3d_compositor::requested() );
+    REQUIRE( SDL_InitSubSystem( SDL_INIT_VIDEO ) );
+    on_out_of_scope quit_video( []() { SDL_QuitSubSystem( SDL_INIT_VIDEO ); } );
+    SDL_Window_Ptr window( SDL_CreateWindow( "Curtain panel", 800, 600, SDL_WINDOW_HIDDEN ) );
+    REQUIRE( window );
+    SDL_Renderer_Ptr renderer( SDL_CreateRenderer( window.get(), "gpu" ) );
+    REQUIRE( renderer );
+    fp3d_compositor::attach( renderer.get(), window.get() );
+    on_out_of_scope cleanup( []() { fp3d_compositor::release(); } );
+    fp3d_compositor::set_input_context( "DEFAULTMODE" );
+    ImGui::CreateContext();
+    on_out_of_scope close_context( []() { ImGui::DestroyContext(); } );
+    auto &io = ImGui::GetIO();
+    io.DisplaySize = ImVec2( 800, 600 );
+    io.IniFilename = nullptr;
+    REQUIRE( ImGui_ImplSDLRenderer3_Init( renderer.get() ) );
+    on_out_of_scope shutdown( []() { ImGui_ImplSDLRenderer3_Shutdown(); } );
+    for( const std::string mode : { "2d", "overhead", "first_person", "third_person" } ) {
+        CAPTURE( mode );
+        fp3d_compositor::restore_view_mode( mode );
+        REQUIRE( fp3d_compositor::saved_view_mode() == mode );
+        for( bool click : { true, false } ) {
+            CAPTURE( click );
+            {
+                fp3d_curtain::panel panel( tripoint_abs_ms( 60, 59, 0 ), tripoint_abs_ms( 60, 60, 0 ) );
+                const auto draw = [&] {
+                    ImGui_ImplSDLRenderer3_NewFrame();
+                    ImGui::NewFrame();
+                    panel.draw();
+                    ImGui::Render();
+                };
+                draw();
+                draw();
+                CHECK( panel.get_is_open() );
+                CHECK( fp3d_compositor::overhead() == ( mode != "2d" ) );
+                CHECK( fp3d_compositor::saved_view_mode() == mode );
+                if( click ) {
+                    io.AddMousePosEvent( 26, 26 );
+                    draw();
+                    io.AddMouseButtonEvent( 0, true );
+                    draw();
+                    io.AddMouseButtonEvent( 0, false );
+                } else {
+                    io.AddKeyEvent( ImGuiKey_Escape, true );
+                }
+                draw();
+                CHECK_FALSE( panel.get_is_open() );
+                io.AddKeyEvent( ImGuiKey_Escape, false );
+            }
+            CHECK( fp3d_compositor::saved_view_mode() == mode );
+            CHECK( fp3d_compositor::overhead() == ( mode == "overhead" ) );
+        }
+    }
 }
 
 TEST_CASE( "fp3d_ui_style_is_independent_of_view_and_controls", "[.fp3d_ui_style]" )

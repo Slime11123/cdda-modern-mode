@@ -6,6 +6,8 @@
 #include "cata_catch.h"
 #include "calendar.h"
 #include "fp3d_snapshot.h"
+#include "fp3d_reach.h"
+#include "modern_reach.h"
 #include "fp3d_input.h"
 #include "cata_scope_helpers.h"
 #include "game.h"
@@ -247,6 +249,24 @@ TEST_CASE( "fp3d_camera_ray_selects_surfaces_and_respects_occlusion", "[fp3d][in
         add( 0, -2, 0, terrain_kind::wall );
         CHECK_FALSE( fp3d_targeting::ray( scene, 0, 0, { .8f, 0 } ) );
         REQUIRE( fp3d_targeting::ray( scene, 0, 0, { .2f, 0 } ) );
+    }
+    SECTION( "published picks follow live cutaway and rebuilt rows at the same address" ) {
+        scene.render_generation = 1;
+        scene.geometry_generation = 1;
+        add( 0, 0, 1 ).over_avatar_region = true;
+        REQUIRE( fp3d_targeting::ray( scene, 0, -80 ) );
+        scene.camera_cutaway = true;
+        CHECK_FALSE( fp3d_targeting::ray( scene, 0, -80 ) );
+        scene.camera_cutaway = false;
+        REQUIRE( fp3d_targeting::ray( scene, 0, -80 ) );
+        ++scene.render_generation;
+        ++scene.geometry_generation;
+        scene.cells.front().position = scene.origin + tripoint_rel_ms( 0, -2, 0 );
+        const auto floor = fp3d_targeting::ray( scene, 0, 45 );
+        REQUIRE( floor );
+        CHECK( floor->position == scene.cells.front().position );
+        scene.origin += tripoint_rel_ms::east;
+        CHECK_FALSE( fp3d_targeting::ray( scene, 0, 45 ) );
     }
     SECTION( "the nearest wall wins regardless of snapshot ordering" ) {
         add( 0, -4, 0, terrain_kind::wall );
@@ -856,6 +876,53 @@ TEST_CASE( "fp3d_hover_prefers_a_visible_creature_over_the_tile_below_it",
     const auto feet = fp3d_targeting::ray( fp3d_snapshot::capture( you, here ), 0, 60 );
     REQUIRE( feet );
     CHECK( feet->type == fp3d_targeting::kind::terrain );
+}
+
+TEST_CASE( "reach_reticle_checks_the_character_path_in_both_3d_cameras",
+           "[fp3d][combat][realtime_melee_reach]" )
+{
+    using modern_reach::cue;
+    clear_avatar();
+    clear_map();
+    set_time_to_day();
+    avatar &you = get_avatar();
+    map &here = get_map();
+    you.setpos( here, tripoint_bub_ms( 65, 65, 0 ) );
+    const bool shoulder = GENERATE( false, true );
+    const int distance = GENERATE( 2, 3 );
+    CAPTURE( shoulder, distance );
+    const auto origin = you.pos_bub( here );
+    monster &enemy = spawn_test_monster( "mon_zombie", origin + tripoint_rel_ms( 0, -distance, 0 ) );
+    you.set_wielded_item( item( itype_id( "spear_wood" ) ) );
+    REQUIRE( modern_reach::range( you, you.get_wielded_item() ) == 2 );
+    CHECK_FALSE( modern_reach::throw_on_aim( you, you.get_wielded_item() ) );
+    fp3d_snapshot::prepare_view( you, here );
+    const auto scene = fp3d_snapshot::capture( you, here );
+    const auto eye = fp3d_camera::offset{};
+    const auto camera = fp3d_camera::third_person_shoulder_pose( eye,
+                        distance == 2 ? -13.f : -9.f, 16.f, 2.f, 1.f );
+    const auto ray = fp3d_camera::third_person_aim_pose( camera, eye );
+    const auto hit = shoulder ? fp3d_targeting::ray( scene, ray.yaw, ray.pitch, ray.eye ) :
+                     fp3d_targeting::ray( scene, 0, 16 );
+    REQUIRE( hit );
+    REQUIRE( hit->type == fp3d_targeting::kind::creature );
+    REQUIRE( hit->position == enemy.pos_abs() );
+    const auto moves = you.get_moves();
+    const auto turn = calendar::turn;
+    const auto rng = rng_get_engine();
+    CHECK( modern_reach::check_target( you, here, 2, hit ) == ( distance == 2 ? cue::ready : cue::distant ) );
+    CHECK( modern_reach::check_target( you, here, 3, hit ) == cue::ready );
+    CHECK( modern_reach::check_target( you, here, 3, std::nullopt ) == cue::empty );
+    CHECK( you.get_moves() == moves );
+    CHECK( turn == calendar::turn );
+    CHECK( rng == rng_get_engine() );
+    here.ter_set( origin + tripoint_rel_ms::north, ter_str_id( "t_wall_glass" ) );
+    fp3d_snapshot::prepare_view( you, here );
+    REQUIRE( you.sees( here, enemy ) );
+    CHECK( modern_reach::check_target( you, here, 3, hit ) == cue::blocked );
+    you.set_wielded_item( item( itype_id( "rock" ) ) );
+    CHECK( modern_reach::throw_on_aim( you, you.get_wielded_item() ) );
+    CHECK_FALSE( modern_reach::range( you, you.get_wielded_item() ) );
 }
 
 TEST_CASE( "pointer_melee_eligibility_uses_native_range_path_and_perception",

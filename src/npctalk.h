@@ -33,6 +33,7 @@ void mission_reward( npc & );
 void mission_favor( npc & );
 void give_equipment( npc & );
 void give_equipment_allowance( npc &p, int allowance );
+std::string give_equipment_to( npc &p, Character &recipient, int allowance );
 std::vector<npc *> aid_companions( const Character &customer, const npc &provider );
 void lesser_give_aid( npc & );
 void lesser_give_all_aid( npc & );

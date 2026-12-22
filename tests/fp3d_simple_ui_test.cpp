@@ -6,6 +6,7 @@
 #include <memory>
 #include <sstream>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include "cata_catch.h"
@@ -40,6 +41,7 @@
 #include "fp3d_realtime_2d_pose.h"
 #include "fp3d_realtime_scene_motion.h"
 #include "fp3d_status_icons.h"
+#include "weapon_mode_wheel_layout.h"
 #include "activity_actor_definitions.h"
 #include "player_activity.h"
 
@@ -60,6 +62,7 @@
 #include "avatar.h"
 #include "inventory_ui.h"
 #include "item.h"
+#include "lightmap.h"
 #include "map.h"
 #include "map_helpers.h"
 #include "player_helpers.h"
@@ -79,6 +82,56 @@ TEST_CASE( "reticle_hit_flash_requires_confirmed_local_ranged_contact", "[fp3d_h
     CHECK( opacity( 250 ) < 1.f );
     CHECK( opacity( 120 + duration_ms ) == 0.f );
     CHECK( opacity( 119 ) == 0.f );
+}
+
+TEST_CASE( "3d_contact_replaces_the_reticle_with_four_short_diagonals", "[fp3d_hit_marker]" )
+{
+    using namespace fp3d_hit_marker;
+    restore_on_out_of_scope restore_time( last_hit );
+    restore_on_out_of_scope restore_event( pending );
+    reset();
+    pending = true;
+    begin_frame( false, 100 );
+    CHECK_FALSE( pending );
+    CHECK_FALSE( last_hit );
+    pending = true;
+    begin_frame( true, 900 );
+    REQUIRE( opacity( 900 ) == 1.f );
+    begin_frame( true, 970 );
+    CHECK( last_hit == 900 );
+    pending = true;
+    begin_frame( true, 1000 );
+    CHECK( opacity( 1000 ) == 1.f );
+    CHECK( opacity( 1000 + duration_ms ) == 0.f );
+
+    SDL_Surface *surface = SDL_CreateSurface( 400, 360, SDL_PIXELFORMAT_RGBA32 );
+    REQUIRE( surface );
+    on_out_of_scope free_surface( [=]() { SDL_DestroySurface( surface ); } );
+    SDL_Renderer *renderer = SDL_CreateSoftwareRenderer( surface );
+    REQUIRE( renderer );
+    on_out_of_scope free_renderer( [=]() { SDL_DestroyRenderer( renderer ); } );
+    const SDL_FRect view{ 20, 12, 320, 280 };
+    const auto lit = [&]( int x, int y ) {
+        Uint8 r, g, b;
+        return SDL_ReadSurfacePixel( surface, x, y, &r, &g, &b, nullptr ) &&
+               r > 230 && g > 220 && b > 190;
+    };
+    for( const SDL_Point at : { SDL_Point{ 180, 152 }, SDL_Point{ 87, 61 } } ) {
+        REQUIRE( SDL_SetRenderDrawColor( renderer, 0, 0, 0, 255 ) );
+        REQUIRE( SDL_RenderClear( renderer ) );
+        draw( renderer, view, at.x, at.y, 1000 );
+        REQUIRE( SDL_RenderPresent( renderer ) );
+        CHECK_FALSE( lit( at.x, at.y ) );
+        for( const int sx : { -1, 1 } ) {
+            for( const int sy : { -1, 1 } ) {
+                CHECK( lit( at.x + sx * 6, at.y + sy * 6 ) );
+            }
+            CHECK_FALSE( lit( at.x + sx * 6, at.y ) );
+            CHECK_FALSE( lit( at.x, at.y + sx * 6 ) );
+        }
+    }
+    reset();
+    CHECK_FALSE( last_hit );
 }
 
 TEST_CASE( "realtime_3d_visible_motion_survives_tile_crossing_and_resets", "[fp3d][scene_motion]" )
@@ -260,6 +313,44 @@ TEST_CASE( "realtime_2d_visual_motion_is_continuous_across_tiles", "[fp3d_realti
     CHECK_FALSE( smooth_between( before, before ) );
 }
 
+TEST_CASE( "attack_mode_badge_follows_the_left_edge_of_the_quickbar", "[fp3d_weapon_mode_layout]" )
+{
+    using namespace weapon_mode;
+    constexpr SDL_Rect view{ 30, 20, 1610, 740 };
+    constexpr int gap = 6;
+    const auto check_inside = [&]( const SDL_Rect &badge ) {
+        CHECK( badge.x >= view.x );
+        CHECK( badge.y >= view.y );
+        CHECK( badge.x + badge.w <= view.x + view.w );
+        CHECK( badge.y + badge.h <= view.y + view.h );
+    };
+    for( const SDL_Rect &bar : { SDL_Rect{ 500, 692, 640, 60 }, SDL_Rect{ 780, 400, 360, 40 },
+                                 SDL_Rect{ 140, 708, 380, 44 }, SDL_Rect{ 480, 32, 920, 90 } } ) {
+        const SDL_Rect badge = mode_strip_rect( view, bar, 420, 32, 80, gap );
+        CHECK( badge.w > 0 );
+        CHECK( badge.x + badge.w == bar.x - gap );
+        CHECK( badge.y + badge.h / 2 == bar.y + bar.h / 2 );
+        check_inside( badge );
+    }
+    const SDL_Rect edge_bar{ 40, 700, 460, 52 };
+    const SDL_Rect edge = mode_strip_rect( view, edge_bar, 420, 32, 80, gap );
+    CHECK( edge.x == edge_bar.x );
+    CHECK( edge.y + edge.h + gap == edge_bar.y );
+    check_inside( edge );
+    const SDL_Rect top_bar{ 30, 20, 520, 52 };
+    const SDL_Rect top = mode_strip_rect( view, top_bar, 420, 32, 80, gap );
+    CHECK( top.y == top_bar.y + top_bar.h + gap );
+    check_inside( top );
+    const SDL_Rect classic = mode_strip_rect( view, {}, 420, 32, 80, gap );
+    CHECK( classic.x == view.x + gap );
+    CHECK( classic.y + classic.h == view.y + view.h - gap );
+    check_inside( classic );
+    const SDL_Rect row{ 595, 690, 500, 64 };
+    CHECK( held_borders_hotbar( { 517, 690, 64, 64 }, row, 16 ) );
+    CHECK_FALSE( held_borders_hotbar( { 517, 600, 64, 64 }, row, 16 ) );
+    CHECK_FALSE( held_borders_hotbar( { 420, 690, 64, 64 }, row, 16 ) );
+}
+
 TEST_CASE( "modern_status_icons_are_a_five_cell_nearest_neighbor_atlas", "[fp3d_status_icons]" )
 {
     SDL_Surface_Ptr canvas( SDL_CreateSurface( 100, 100, SDL_PIXELFORMAT_RGBA32 ) );
@@ -282,10 +373,16 @@ TEST_CASE( "modern_status_icons_are_a_five_cell_nearest_neighbor_atlas", "[fp3d_
         CHECK( rect.w == 54 );
         CHECK( rect.h == 54 );
         const SDL_Rect icon = fp3d_status_icons::destination_rect( { 6, 68 + i * 24, 66, 24 } );
-        CHECK( icon.w == 22 );
-        CHECK( icon.h == 22 );
+        CHECK( icon.w == 24 );
+        CHECK( icon.h == 24 );
         CHECK( icon.x + icon.w / 2 == 39 );
         CHECK( icon.y + icon.h / 2 == 80 + i * 24 );
+    }
+    for( const int height : { 8, 12, 16, 19, 32, 48 } ) {
+        const SDL_Rect icon = fp3d_status_icons::destination_rect( { 6, 3, 66, height } );
+        CHECK( icon.w == height );
+        CHECK( icon.h == height );
+        CHECK( icon.y == 3 );
     }
     const SDL_Rect narrow = fp3d_status_icons::destination_rect( { 0, 0, 16, 24 } );
     CHECK( narrow.w == 16 );
@@ -424,6 +521,82 @@ TEST_CASE( "modern_reload_wheel_requires_a_current_carried_choice", "[fp3d_reloa
         server.handle( you, here, pick );
         CHECK_FALSE( you.activity );
     }
+}
+
+TEST_CASE( "guest_draws_sewer_materials_in_low_light", "[.][sewer_tiles]" )
+{
+    SDL_Surface_Ptr surface( SDL_CreateSurface( 512, 128, SDL_PIXELFORMAT_RGBA32 ) );
+    REQUIRE( surface );
+    SDL_Renderer_Ptr renderer( SDL_CreateSoftwareRenderer( surface.get() ) );
+    REQUIRE( renderer );
+    tileset_cache cache;
+    GeometryRenderer_Ptr geometry = std::make_unique<DefaultGeometryRenderer>();
+    restore_on_out_of_scope restore_tiles( tilecontext );
+    tilecontext = std::make_shared<cata_tiles>( renderer, geometry, cache );
+    restore_on_out_of_scope restore_names( TILESETS );
+    const char *udp = std::getenv( "CDDA_TEST_UDP_TILESET" );
+    const std::string pack = udp ? "MSX++UnDeadPeopleEdition" : "UltimateCataclysm";
+    TILESETS.insert_or_assign( pack, udp ? cata_path( cata_path::root_path::unknown, udp ) :
+                               PATH_INFO::gfxdir() / pack );
+    tilecontext->load_tileset( pack, false, false, false );
+    REQUIRE( tilecontext->is_valid() );
+    on_out_of_scope release( [] { fp3d_materials::release(); } );
+    ImGui::CreateContext();
+    on_out_of_scope destroy( [] { ImGui::DestroyContext(); } );
+    REQUIRE( ImGui_ImplSDLRenderer3_Init( renderer.get() ) );
+    on_out_of_scope shutdown( [] { ImGui_ImplSDLRenderer3_Shutdown(); } );
+    ImGui::GetIO().IniFilename = nullptr;
+    ImGui::GetIO().DisplaySize = ImVec2( 512, 128 );
+    ImGui_ImplSDLRenderer3_NewFrame();
+    ImGui::NewFrame();
+    auto &list = *ImGui::GetBackgroundDrawList();
+    const auto draw = [&]( const std::string &id, TILE_CATEGORY category, int mask, int row ) {
+        const int first = list.VtxBuffer.Size;
+        tilecontext->draw_peer_tile( list, id, mask * 32, row * 32, 32, false, lit_level::LOW, false,
+                                     nullptr, category, 0, mask );
+        REQUIRE( list.VtxBuffer.Size >= first + 4 );
+        // Software rendering can place each sprite in its own texture with identical UVs.
+        int cmd = list.CmdBuffer.Size - 1;
+        while( cmd >= 0 && !list.CmdBuffer[cmd].ElemCount ) {
+            --cmd;
+        }
+        REQUIRE( cmd >= 0 );
+        const auto uv = list.VtxBuffer.back().uv;
+        return std::make_tuple( list.CmdBuffer[cmd].GetTexID(), uv.x, uv.y );
+    };
+    if( !udp ) {
+        for( const auto *id : { "t_sewage", "t_sewage_pipe", "t_soil", "t_metal_floor", "t_grate",
+                                "t_concrete_wall" } ) {
+            CAPTURE( id );
+            const auto center = draw( id, TILE_CATEGORY::TERRAIN, 15, 0 );
+            CHECK( center != draw( id, TILE_CATEGORY::TERRAIN, 3, 0 ) );
+        }
+        for( const auto *id : { "t_manhole", "t_manhole_cover", "t_ladder_up", "t_stairs_down",
+                                "t_stairs_up", "t_thconc_floor" } ) {
+            CAPTURE( id );
+            draw( id, TILE_CATEGORY::TERRAIN, 0, 0 );
+        }
+    }
+    const auto check_art = [&]( const std::string &id, TILE_CATEGORY category, int row ) {
+        CAPTURE( id, pack );
+        const auto center = draw( id, category, 15, row );
+        for( int mask = 0; mask < 15; ++mask ) {
+            CAPTURE( mask );
+            const auto shape = draw( id, category, mask, row );
+            CHECK( shape != center );
+        }
+    };
+    check_art( "f_counter", TILE_CATEGORY::FURNITURE, 1 );
+    check_art( "f_table", TILE_CATEGORY::FURNITURE, 2 );
+    check_art( "fd_acid", TILE_CATEGORY::FIELD, 3 );
+    if( udp ) {
+        check_art( "tr_pit", TILE_CATEGORY::TRAP, 0 );
+    } else {
+        check_art( "fd_sludge_int1", TILE_CATEGORY::FIELD, 0 );
+    }
+    ImGui::Render();
+    ImGui_ImplSDLRenderer3_RenderDrawData( ImGui::GetDrawData(), renderer.get() );
+    SDL_RenderPresent( renderer.get() );
 }
 
 TEST_CASE( "gun bench selects a carried part and confirms only on Done", "[.][gun_bench_ui]" )
@@ -1084,6 +1257,12 @@ TEST_CASE( "modern_hud_layout_drags_and_restores_each_widget_independently", "[m
     }
 
     layout draft = saved_layout;
+    CHECK( draft.show_player_markers );
+    CHECK_FALSE( movable( panel::player_marker ) );
+    draft.move( panel::player_marker, default_box, large, 500, 500 );
+    CHECK_FALSE( draft.custom( panel::player_marker ) );
+    draft.show_player_markers = false;
+    draft.set_scale( panel::player_marker, 175 );
     draft.move( panel::target, default_box, large, 1400, -15 );
     const auto clamped = draft.place( panel::target, default_box, large );
     CHECK( clamped.x == large.x + large.w - default_box.w );
@@ -1093,6 +1272,8 @@ TEST_CASE( "modern_hud_layout_drags_and_restores_each_widget_independently", "[m
     draft.move( panel::chat, default_box, large, large.x + ( large.w - default_box.w ) / 2,
                 large.y + ( large.h - default_box.h ) / 2 );
     draft.move( panel::hotbar, default_box, large, large.x, large.y + large.h - default_box.h );
+    draft.move( panel::attack_mode, default_box, large, 900, 220 );
+    draft.set_scale( panel::attack_mode, 75 );
     draft.set_scale( panel::target, 150 );
     CHECK( draft.scale( panel::target ) == 150 );
     CHECK( draft.scale( panel::mission ) == saved_layout.scale( panel::mission ) );
@@ -1106,16 +1287,28 @@ TEST_CASE( "modern_hud_layout_drags_and_restores_each_widget_independently", "[m
     CHECK( reloaded.custom( panel::target ) );
     CHECK( reloaded.custom( panel::chat ) );
     CHECK( reloaded.custom( panel::hotbar ) );
+    CHECK( reloaded.custom( panel::attack_mode ) );
+    CHECK_FALSE( reloaded.show_player_markers );
+    CHECK( reloaded.scale( panel::player_marker ) == 175 );
+    CHECK_FALSE( reloaded.custom( panel::player_marker ) );
+    CHECK( reloaded.place( panel::player_marker, default_box, large ).x == default_box.x );
+    CHECK( reloaded.place( panel::player_marker, rect{ 900, 200, 80, 100 }, large ).x == 900 );
+    CHECK( reloaded.scale( panel::attack_mode ) == 75 );
+    CHECK( reloaded.place( panel::attack_mode, default_box, large ).x == 900 );
+    CHECK( reloaded.place( panel::attack_mode, default_box, large ).y == 220 );
     CHECK_FALSE( reloaded.custom( panel::mission ) );
     CHECK( reloaded.scale( panel::target ) == 150 );
     auto reset_positions = reloaded;
     reset_positions.positions = {};
     CHECK_FALSE( reset_positions.custom( panel::target ) );
+    CHECK_FALSE( reset_positions.custom( panel::attack_mode ) );
     CHECK( reset_positions.scale( panel::target ) == 150 );
-    std::stringstream old_profile( R"({"version":1,"positions":[["teammate",0,1],["chat",0.5,0.5]]})" );
+    std::stringstream old_profile( R"({"version":1,"positions":[["teammate",0,1],["player_marker",1,1],["chat",0.5,0.5]]})" );
     layout migrated;
     REQUIRE( migrated.read( old_profile ) );
     CHECK( migrated.custom( panel::chat ) );
+    CHECK( migrated.show_player_markers );
+    CHECK_FALSE( migrated.custom( panel::player_marker ) );
     CHECK( std::count_if( migrated.positions.begin(), migrated.positions.end(),
     []( const auto &position ) { return position.has_value(); } ) == 1 );
     std::stringstream migrated_profile;
@@ -1152,7 +1345,7 @@ TEST_CASE( "modern_hud_live_preview_draws_all_panels_on_white", "[.][modern_hud_
     const auto initial = render_preview( draft );
     REQUIRE( initial.texture );
     REQUIRE( initial.widgets.size() == panel_count );
-    static_assert( panel_count == 16 ); // Teammate tracking stays world-relative.
+    static_assert( panel_count == 18 ); // Teammate tracking stays world-relative.
     const auto find_widget = []( const preview &view, panel id ) -> const fp3d_hud_layout::widget * {
         const auto found = std::find_if( view.widgets.begin(), view.widgets.end(),
         [id]( const auto &entry ) { return entry.id == id; } );
@@ -1194,8 +1387,42 @@ TEST_CASE( "modern_hud_live_preview_draws_all_panels_on_white", "[.][modern_hud_
     const auto resized_preview = render_preview( draft );
     const auto *resized_target = find_widget( resized_preview, panel::target );
     REQUIRE( resized_target );
+    const auto *marker = find_widget( initial, panel::player_marker );
+    REQUIRE( marker );
+    const auto &bounds = marker->bounds;
+    REQUIRE( widget_at( initial, bounds.x + bounds.w / 2, bounds.y + bounds.h / 2 ) == marker );
+    for( int scale : { 25, 100, 200 } ) {
+        layout marker_layout;
+        marker_layout.set_scale( panel::player_marker, scale );
+        const auto canvas = render_preview( marker_layout );
+        const auto *scaled_marker = find_widget( canvas, panel::player_marker );
+        REQUIRE( scaled_marker );
+        CHECK( scaled_marker->bounds.h == ( bounds.h * scale + 50 ) / 100 );
+        CHECK( scaled_marker->bounds.w == ( bounds.w * scale + 50 ) / 100 );
+        CHECK( scaled_marker->bounds.x + scaled_marker->bounds.w <= canvas.area.w );
+        CHECK( scaled_marker->bounds.y >= 0 );
+    }
+    draft.move( panel::player_marker, bounds, initial.area, 500, 200 );
+    draft.show_player_markers = false;
+    const auto *badge = find_widget( initial, panel::attack_mode );
+    REQUIRE( badge );
+    const auto *hit = widget_at( initial, badge->bounds.x + badge->bounds.w / 2,
+                                 badge->bounds.y + badge->bounds.h / 2 );
+    REQUIRE( hit );
+    REQUIRE( hit->id == panel::attack_mode );
+    draft.move( panel::attack_mode, badge->bounds, initial.area, 740, 260 );
     draft.move( panel::target, resized_target->bounds, initial.area, 1160, 350 );
     const auto updated = render_preview( draft );
+    const auto *fixed = find_widget( updated, panel::player_marker );
+    REQUIRE( fixed );
+    CHECK_FALSE( draft.custom( panel::player_marker ) );
+    CHECK( fixed->bounds.x != 500 );
+    const auto *moved_badge = find_widget( updated, panel::attack_mode );
+    REQUIRE( moved_badge );
+    CHECK( moved_badge->bounds.x == 740 );
+    CHECK( moved_badge->bounds.y == 260 );
+    CHECK( find_widget( updated, panel::hotbar )->bounds.x ==
+           find_widget( initial, panel::hotbar )->bounds.x );
     const auto moved = std::find_if( updated.widgets.begin(), updated.widgets.end(),
     []( const auto &entry ) { return entry.id == panel::target; } );
     REQUIRE( moved != updated.widgets.end() );
@@ -1222,10 +1449,26 @@ TEST_CASE( "modern_hud_live_preview_draws_all_panels_on_white", "[.][modern_hud_
         on_out_of_scope restore_path( [&] { PATH_INFO::set_config_dir( original ); } );
         PATH_INFO::set_config_dir( profile.generic_string() + "/" );
         REQUIRE( fp3d_hud_layout::save( draft ) );
+        // Simulate a second client using a separate local profile.
         PATH_INFO::set_config_dir( empty_profile.generic_string() + "/" );
         CHECK_FALSE( saved().custom( panel::target ) );
+        CHECK_FALSE( saved().custom( panel::attack_mode ) );
+        layout guest;
+        guest.move( panel::attack_mode, badge->bounds, initial.area, 360, 420 );
+        guest.set_scale( panel::player_marker, 150 );
+        CHECK( guest.show_player_markers );
+        REQUIRE( fp3d_hud_layout::save( guest ) );
+        const auto guest_view = render_preview( saved() );
+        const auto *guest_badge = find_widget( guest_view, panel::attack_mode );
+        REQUIRE( guest_badge );
+        CHECK( guest_badge->bounds.x == 360 );
+        CHECK( guest_badge->bounds.y == 420 );
         PATH_INFO::set_config_dir( profile.generic_string() + "/" );
         REQUIRE( saved().custom( panel::target ) );
+        REQUIRE( saved().custom( panel::attack_mode ) );
+        CHECK_FALSE( saved().show_player_markers );
+        CHECK( saved().scale( panel::player_marker ) == 100 );
+        CHECK( saved().place( panel::attack_mode, moved_badge->bounds, initial.area ).x == 740 );
         CHECK( saved().place( panel::target, moved->bounds, initial.area ).x == moved->bounds.x );
         CHECK( saved().scale( panel::target ) == 50 );
         auto cancelled = saved();
@@ -1234,6 +1477,10 @@ TEST_CASE( "modern_hud_live_preview_draws_all_panels_on_white", "[.][modern_hud_
         REQUIRE( fp3d_hud_layout::save( {} ) );
         PATH_INFO::set_config_dir( empty_profile.generic_string() + "/" );
         CHECK_FALSE( saved().custom( panel::target ) );
+        CHECK( saved().place( panel::attack_mode, guest_badge->bounds, initial.area ).x == 360 );
+        CHECK( saved().show_player_markers );
+        CHECK( saved().scale( panel::player_marker ) == 150 );
+        REQUIRE( fp3d_hud_layout::save( {} ) );
         PATH_INFO::set_config_dir( profile.generic_string() + "/" );
         CHECK_FALSE( saved().custom( panel::target ) );
     }

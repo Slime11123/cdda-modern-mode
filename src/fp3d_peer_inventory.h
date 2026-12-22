@@ -33,7 +33,7 @@ int follower_contact( const avatar &viewer, const npc &person, const map &here, 
 std::string trade_request( std::uint64_t revision, std::uint64_t step, int command, int token,
                            int count );
 std::string dialogue_request( std::uint64_t revision, std::uint64_t step, const std::string &action,
-                              int option = -1, int person = -1, const std::string &camp_name = {} );
+                              int option = -1, int person = -1, const std::string &input = {} );
 
 // true if the viewer is offering to teach, false if learning from this NPC.
 using lesson_offers = std::map<int, std::map<std::string, bool>>;
@@ -168,7 +168,7 @@ struct inventory_session {
     std::set<int> offered_talk;
     std::shared_ptr<peer_conversation> conversation;
     std::string end_talk();
-    std::string check_talk( const avatar &you, const map &here );
+    std::string check_talk( avatar &you, const map &here );
     std::string talk( avatar &you, map &here, const std::string &payload,
                       std::chrono::milliseconds action_time );
     std::uint64_t revision = 0;
@@ -560,8 +560,8 @@ struct inventory_snapshot {
     std::optional<tripoint_abs_omt> atlas_center;
     int atlas_radius = 0;
     int atlas_offset = 0;
+    std::optional<tripoint_abs_omt> atlas_overlap;
     bool atlas_dirty = false;
-    bool refreshing_atlas = false;
     std::uint64_t atlas_version = 0;
     std::uint64_t latest_survey = 0;
     std::map<tripoint_abs_omt, int> atlas_vision;

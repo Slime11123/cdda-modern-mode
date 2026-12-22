@@ -1,3 +1,4 @@
+#include "modern_throw.h"
 #include "fp3d_ui_language.h"
 #include "fp3d_hotbar.h"
 #include "fp3d_placement.h"
@@ -606,7 +607,9 @@ std::vector<use_option> use_options( const item_location &location, const avatar
             const bool powered = object.ammo_sufficient( &you, method.first );
             result.push_back( { method.first, method.second.get_name(), status.success() ?
                                 powered ? method.second.get_description() : fp3d_ui::text( "Not enough power or ammunition", "所需能量或弹药不足" ) : status.str(),
-                                status.success() && powered && !object.is_broken(), false } );
+                                ( status.success() || ( method.first == "transform" && modern_throw::supported( object ) &&
+                                  location.held_by( you ) && !you.is_wielding( object ) &&
+                                  you.can_wield( object ).success() ) ) && powered && !object.is_broken(), false } );
         }
         if( object.has_relic_activation() ) {
             const bool invokable = !object.is_tool() || object.type->has_use();
@@ -1688,6 +1691,16 @@ bool execute( const operation &action, avatar &you, map &here, std::string *erro
                 return start_realtime_inventory_reload( action, you, here ) ||
                        fail( fp3d_ui::text( "The selected item can no longer be loaded.",
                                            "选中的物品现在无法装填。" ) );
+            }
+            if( action.use_method == "transform" && modern_throw::ready( loc ) &&
+                loc.held_by( you ) && !you.is_wielding( *loc ) ) {
+                if( !you.wield( loc ) ) {
+                    return fail( _( "You can't wield that item." ) );
+                }
+                loc = you.get_wielded_item();
+                if( !modern_throw::ready( loc ) ) {
+                    return false;
+                }
             }
             const auto options = use_options( loc, you, here );
             const auto choice = std::find_if( options.begin(), options.end(), [&]( const auto &option ) {

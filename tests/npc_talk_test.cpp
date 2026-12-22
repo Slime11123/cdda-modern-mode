@@ -36,6 +36,16 @@
 #include "messages.h"
 #include "mission.h"
 #include "npc.h"
+#if defined(_WIN32) && defined(TILES) && defined(ENABLE_FP3D)
+#include "fp3d_peer_inventory.h"
+#include "fp3d_peer_view.h"
+#include "creature_tracker.h"
+#include "realtime_player_simulation.h"
+#include "scent_map.h"
+#include "timed_event.h"
+#include "npc_orders.h"
+#endif
+#include "json_loader.h"
 #include "npc_opinion.h"
 #include "npctalk.h"
 #include "overmapbuffer.h"
@@ -1550,3 +1560,158 @@ TEST_CASE( "test_topic_item_mutator", "[npc_talk]" )
     chosen.success.apply( d );
     CHECK( globvars.get_global_value( "key1" ) == "bottle_glass" );
 }
+
+TEST_CASE( "equipment_reply_delivers_once_to_the_dialogue_actor_and_returns_a_receipt",
+           "[npc_talk][npc_equipment_receipt]" )
+{
+    clear_map();
+    clear_avatar();
+    clear_npcs();
+    avatar &host = get_avatar();
+    avatar guest;
+    guest.set_body();
+    guest.normalize();
+    guest.setID( character_id( 76231 ) );
+    npc &person = create_test_talker();
+    person.set_fac( faction_id( "your_followers" ) );
+    person.set_attitude( NPCATT_FOLLOW );
+    person.remove_items_with( []( const item & ) { return true; } );
+    const bool remote = GENERATE( false, true );
+    avatar &recipient = remote ? guest : host;
+    recipient.wear_item( item( itype_backpack ), false );
+    dialogue d( get_talker_for( recipient ), get_talker_for( person ) );
+    std::string receipt = "stale";
+    talk_effect_t offer;
+    SECTION( "ordinary native grant" ) {
+        offer.set_effect( &talk_function::give_equipment );
+        person.op_of_u.owed = 500000;
+    }
+    SECTION( "authored allowance" ) {
+        offer.load_effect( json_loader::from_string(
+                               R"({"effect":{"give_equipment":{"allowance":500000}}})" ).get_object(),
+                           "effect", "npc equipment regression" );
+    }
+    REQUIRE( offer.grants_equipment() );
+    CHECK_FALSE( offer.acknowledges_equipment() );
+    offer.next_topic = talk_topic( "TALK_GIVE_EQUIPMENT" );
+    CHECK( offer.apply_with_equipment_receipt( d, receipt ).id == "TALK_GIVE_EQUIPMENT" );
+    CHECK( receipt.find( person.get_name() ) != std::string::npos );
+    CHECK_FALSE( person.has_effect( efftype_id( "asked_for_item" ) ) );
+    item gift( itype_id( "rock" ) );
+    gift.set_owner( person );
+    REQUIRE( person.wield( gift ) );
+    const std::string label = person.get_wielded_item()->tname();
+    const int old_recipient = recipient.amount_of( gift.typeId() );
+    const int old_host = host.amount_of( gift.typeId() );
+    REQUIRE( offer.apply_with_equipment_receipt( d, receipt ).id == "TALK_GIVE_EQUIPMENT" );
+    CHECK( receipt.find( person.get_name() ) != std::string::npos );
+    CHECK( receipt.find( label ) != std::string::npos );
+    CHECK_FALSE( person.get_wielded_item() );
+    CHECK( person.has_effect( efftype_id( "asked_for_item" ) ) );
+    CHECK( recipient.amount_of( gift.typeId() ) == old_recipient + 1 );
+    if( remote ) {
+        CHECK( host.amount_of( gift.typeId() ) == old_host );
+    }
+    // Only the single authored one-day acknowledgment is admitted, never a
+    // similarly named or longer scripted chain from a different conversation.
+    const auto ack = []( const std::string &body ) {
+        talk_effect_t result;
+        result.load_effect( json_loader::from_string( body ).get_object(), "effect", "test" );
+        return result;
+    };
+    CHECK( ack( R"({"effect":{"npc_add_effect":"asked_for_item","duration":86400}})" ).acknowledges_equipment() );
+    CHECK_FALSE( ack( R"({"effect":{"npc_add_effect":"asked_for_item","duration":2}})" ).acknowledges_equipment() );
+    CHECK_FALSE( ack( R"({"effect":["give_equipment","nothing"]})" ).grants_equipment() );
+}
+
+#if defined(_WIN32) && defined(TILES) && defined(ENABLE_FP3D)
+TEST_CASE( "guest_equipment_dialogue_stays_on_the_guest_page",
+           "[fp3d][npc_equipment_receipt]" )
+{
+    using namespace fp3d_multiplayer;
+    using namespace realtime;
+    clear_map();
+    clear_avatar();
+    clear_npcs();
+    set_time_to_day();
+    map &area = get_map();
+    avatar &host = get_avatar();
+    host.setpos( area, tripoint_bub_ms( 59, 65, 0 ) );
+    avatar guest;
+    guest.set_body();
+    guest.normalize();
+    guest.setID( character_id( 76231 ) );
+    guest.name = "Partner";
+    guest.wear_item( item( itype_backpack ), false );
+    guest.setpos( area, tripoint_bub_ms( 66, 65, 0 ) );
+    guest.recalc_sight_limits();
+    npc &person = spawn_npc( point_bub_ms( 65, 65 ), "test_talker" );
+    person.set_fac( faction_id( "your_followers" ) );
+    person.set_attitude( NPCATT_FOLLOW );
+    person.chatbin.first_topic = person.chatbin.talk_friend = "TALK_SHARE_EQUIPMENT";
+    person.remove_items_with( []( const item & ) { return true; } );
+    const itype_id type( "rock" );
+    item gift( type );
+    gift.set_owner( person );
+    REQUIRE( person.wield( gift ) );
+    npc_opinion op = npc_orders::opinion_for( person, guest );
+    enum class path { persuade, threaten, deny, cancel, stale };
+    const auto how = GENERATE( path::persuade, path::threaten, path::deny, path::cancel, path::stale );
+    op.trust = op.value = how == path::deny ? -200 : 200;
+    op.fear = 200;
+    op.anger = -1000;
+    npc_orders::remember_opinion( person, guest, op );
+    area.build_map_cache( 0, true );
+    area.update_visibility_cache( 0 );
+    native_player_simulation sim( *g, area, host, get_creature_tracker(), get_weather(),
+                                  get_timed_events(), get_scent(), player_id{ 1 }, 50 );
+    REQUIRE( sim.attach_guest( player_id{ 2 }, guest, 0 ) );
+    inventory_session server;
+    inventory_snapshot inv;
+    REQUIRE( inv.read( server.handle( guest, area, "open" ) ) );
+    const auto rpc = [&]( int step, int option ) {
+        server.next_request = {};
+        return server.handle( guest, area, dialogue_request( inv.revision, step,
+                              step ? "CONFIRM" : "start", option, person.getID().get_value() ) );
+    };
+    const auto first = rpc( 0, -1 );
+    INFO( first );
+    REQUIRE( first.find( "talk:{" ) == 0 );
+    const auto page = json_loader::from_string( first.substr( 5 ) ).get_object();
+    page.allow_omitted_members();
+    const auto rows = page.get_array( "lines" );
+    const std::string words = how == path::cancel ? "do without" :
+                              how == path::threaten ? "or else" : "your friend";
+    int yes = -1;
+    for( size_t i = 0; i < rows.size(); ++i ) {
+        if( rows.get_string( i ).find( words ) != std::string::npos ) {
+            yes = i;
+        }
+    }
+    REQUIRE( yes >= 0 );
+    if( how == path::stale ) {
+        person.add_effect( efftype_id( "asked_for_item" ), 1_hours );
+    }
+    const int host_count = host.amount_of( type );
+    const int guest_count = guest.amount_of( type );
+    const auto result = rpc( 1, yes );
+    INFO( result );
+    const bool delivered = how == path::persuade || how == path::threaten;
+    if( delivered ) {
+        REQUIRE( result.find( "talk:{" ) == 0 );
+        CAPTURE( person.get_name() );
+        CHECK( result.find( "gives you" ) != std::string::npos );
+        CHECK( result.find( "Thank you!" ) != std::string::npos );
+    } else if( how == path::deny ) {
+        CHECK( result.find( "talk:{" ) == 0 );
+        CHECK( result.find( "Okay, okay, sorry." ) != std::string::npos );
+        CHECK( result.find( "gives you" ) == std::string::npos );
+    } else if( how == path::cancel ) {
+        CHECK( result.find( "talk:end:" ) == 0 );
+    }
+    CHECK( guest.amount_of( type ) == guest_count + delivered );
+    CHECK( host.amount_of( type ) == host_count );
+    rpc( 1, yes );
+    CHECK( guest.amount_of( type ) == guest_count + delivered );
+}
+#endif

@@ -364,6 +364,15 @@ void npc_speech::show_heard( line speech )
     remember_line( heard_npc_speech, std::move( speech ) );
 }
 
+void npc_speech::show_heard( const Character &listener, line speech )
+{
+    if( &listener == &get_avatar() ) {
+        show_heard( std::move( speech ) );
+    } else {
+        remember_line( guest_speech[listener.getID()], std::move( speech ) );
+    }
+}
+
 void sounds::forget_listener( const Character &listener )
 {
     guest_markers.erase( listener.getID() );

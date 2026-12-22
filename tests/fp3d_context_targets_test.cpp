@@ -1,5 +1,6 @@
 #include "fp3d_ui_language.h"
 #include "fp3d_interaction.h"
+#include "fp3d_curtain_sight.h"
 #if defined(TILES) && defined(ENABLE_FP3D)
 #include <algorithm>
 #include <sstream>
@@ -14,6 +15,8 @@
 #include "creature_tracker.h"
 #include "fp3d_compositor.h"
 #include "fp3d_hud.h"
+#include "fp3d_peer_view.h"
+#include "gates.h"
 #include "fp3d_realtime_approach.h"
 #include "options_helpers.h"
 #include "realtime_player_simulation.h"
@@ -1019,6 +1022,212 @@ TEST_CASE( "modern_2d_context_options_follow_target_and_revalidate", "[fp3d][con
 
     you.add_effect( efftype_id( "blind" ), 1_hours );
     CHECK( options_for().empty() );
+}
+
+TEST_CASE( "window_menus_distinguish_curtains_from_the_sash", "[curtain_actions]" )
+{
+    using namespace fp3d_interaction;
+    restore_on_out_of_scope restore_calendar( calendar::turn );
+    clear_map();
+    clear_avatar();
+    clear_npcs();
+    set_time_to_day();
+    avatar &you = get_avatar();
+    map &area = get_map();
+    const tripoint_bub_ms room( 65, 65, 0 );
+    const auto window = room + tripoint_rel_ms::east;
+    you.setpos( area, room );
+    area.ter_set( room, ter_id( "t_floor" ) );
+    const std::string before = GENERATE( "t_window_domestic", "t_window_domestic_alarm",
+                               "t_window_bars_domestic", "t_window_empty_curtains_open",
+                               "t_window_open", "t_window_no_curtains_open", "t_door_o" );
+    CAPTURE( before );
+    const bool curtains = before != "t_window_open" && before != "t_window_no_curtains_open" &&
+                          before != "t_door_o";
+    area.ter_set( window, ter_id( before ) );
+    fp3d_snapshot::prepare_view( you, area );
+    const auto check = [&]( action_id action, const char *label ) {
+        const auto target = tile_target( window, you, area );
+        REQUIRE( target );
+        const auto dropdown = context_2d_entries( window, you, area );
+        const auto wheel = context_entries( *target, you, area );
+        const auto matches = [&]( const auto &entry ) {
+            return entry.visible && entry.enabled && entry.action == action && std::string( entry.label ) == label;
+        };
+        const auto choice = std::find_if( dropdown.begin(), dropdown.end(), matches );
+        REQUIRE( choice != dropdown.end() );
+        CHECK( std::count_if( wheel.begin(), wheel.end(), matches ) == 1 );
+        const auto request = resolve_2d_choice( *choice, window, you, area );
+        REQUIRE( request );
+        CHECK( request->action == action );
+    };
+    if( before == "t_window_domestic" || before == "t_window_domestic_alarm" ) {
+        check( ACTION_OPEN, fp3d_ui::text( "Open", "打开" ) );
+    }
+    check( ACTION_CLOSE, curtains ? fp3d_ui::text( "Close Curtains", "拉上窗帘" ) :
+           fp3d_ui::text( "Close", "关闭" ) );
+    if( curtains ) {
+        doors::close_door( area, you, window );
+        REQUIRE( area.ter( window ).id() == ter_str_id( before )->close );
+        fp3d_snapshot::prepare_view( you, area );
+        check( ACTION_OPEN, fp3d_ui::text( "Open Curtains", "拉开窗帘" ) );
+    }
+}
+
+TEST_CASE( "curtain_peek_is_a_view_not_a_move", "[curtain_actions]" )
+{
+    using namespace fp3d_multiplayer;
+    clear_avatar();
+    clear_map();
+    clear_npcs();
+    set_time_to_day();
+    auto &host = get_avatar();
+    map &area = get_map();
+    const tripoint_bub_ms window( 65, 65, 0 );
+    const tripoint_abs_ms site = area.get_abs( window );
+    const auto outside = window + tripoint_rel_ms::north;
+    for( const auto &p : area.points_in_radius( window, 5, 0 ) ) {
+        area.ter_set( p, ter_id( p.y() == window.y() ? "t_wall" : "t_floor" ) );
+    }
+    area.ter_set( window, ter_id( "t_curtains" ) );
+    host.setpos( area, window + tripoint_rel_ms::south );
+    fp3d_snapshot::prepare_view( host, area );
+    const auto body = host.pos_abs();
+    const auto target = fp3d_interaction::tile_target( window, host, area );
+    REQUIRE( target );
+    const auto has_peek = []( const auto &choices ) {
+        return std::any_of( choices.begin(), choices.end(), []( const auto &entry ) {
+            return entry.action == ACTION_PEEK && entry.visible && entry.enabled;
+        } );
+    };
+    REQUIRE( has_peek( fp3d_interaction::context_entries( *target, host, area ) ) );
+    REQUIRE( has_peek( fp3d_interaction::context_2d_entries( window, host, area, &*target ) ) );
+    REQUIRE_FALSE( host.sees( area, outside ) );
+    {
+        const fp3d_curtain::sight eye( host, site );
+        fp3d_snapshot::prepare_view( host, area );
+        CHECK( host.sees( area, outside ) );
+        CHECK( host.pos_abs() == body );
+        CHECK( area.ter( window ) == ter_id( "t_curtains" ) );
+    }
+    fp3d_snapshot::prepare_view( host, area );
+    CHECK_FALSE( host.sees( area, outside ) );
+
+    avatar guest;
+    guest.set_body();
+    guest.normalize();
+    guest.recalc_sight_limits();
+    guest.setpos( area, window + tripoint_rel_ms( 1, 1, 0 ) );
+    const auto guest_body = guest.pos_abs();
+    peer_map server;
+    server.force_full = false;
+    server.version = 1;
+    server.cells[{ site.x(), site.y() }] = { "t_curtains", "", "", 0, 1 };
+    const auto request = [&]( int sequence ) {
+        server.next_action = {};
+        return server.interact( guest, "{\"sequence\":" + std::to_string( sequence ) +
+                                ",\"version\":1,\"token\":0,\"peek\":true,\"x\":" +
+                                std::to_string( site.x() ) + ",\"y\":" + std::to_string( site.y() ) + "}" );
+    };
+    REQUIRE( request( 1 ) );
+    REQUIRE( server.validate_peek( guest, area ) );
+    CHECK_FALSE( request( 1 ) );
+    CHECK_FALSE( realtime::sees_tile( guest, area, outside ) );
+    {
+        const fp3d_curtain::sight eye( guest, *server.peek_window );
+        CHECK( realtime::sees_tile( guest, area, outside ) );
+        CHECK_FALSE( host.sees( area, outside ) );
+        CHECK( guest.pos_abs() == guest_body );
+    }
+    REQUIRE( server.interact( guest, R"({"sequence":2,"stop_peek":1})" ) );
+    CHECK_FALSE( server.peek_window );
+    REQUIRE( request( 3 ) );
+    guest.setpos( area, window + tripoint_rel_ms( 0, 3, 0 ) );
+    CHECK_FALSE( server.validate_peek( guest, area ) );
+    CHECK_FALSE( request( 4 ) );
+    guest.setpos( guest_body );
+    REQUIRE( request( 5 ) );
+    area.ter_set( window, ter_id( "t_window_domestic" ) );
+    CHECK_FALSE( server.validate_peek( guest, area ) );
+    CHECK_FALSE( request( 6 ) );
+    CHECK_FALSE( has_peek( fp3d_interaction::context_2d_entries( window, host, area ) ) );
+}
+
+TEST_CASE( "realtime_curtains_keep_the_selected_direction_and_sync", "[curtain_actions]" )
+{
+    using namespace realtime;
+    using namespace fp3d_multiplayer;
+    using namespace std::chrono_literals;
+    restore_on_out_of_scope restore_calendar( calendar::turn );
+    clear_map();
+    clear_avatar();
+    clear_npcs();
+    set_time_to_day();
+    const int mode = GENERATE( 0, 1, 2, 3 );
+    CAPTURE( mode );
+    map &area = get_map();
+    avatar &host = get_avatar();
+    const tripoint_bub_ms window( 65, 65, 0 );
+    const auto pos = area.get_abs( window );
+    for( const auto &tile : area.points_in_radius( window, 5, 0 ) ) {
+        area.ter_set( tile, ter_id( "t_floor" ) );
+    }
+    host.setpos( area, window + tripoint_rel_ms::west );
+    area.ter_set( window, ter_id( "t_window_domestic" ) );
+    avatar guest;
+    guest.set_body();
+    guest.normalize();
+    guest.setpos( area, window + tripoint_rel_ms( mode == 3 ? 4 : 1, 0, 0 ) );
+    guest.recalc_sight_limits();
+    fp3d_snapshot::prepare_view( host, area );
+    native_player_simulation sim( *g, area, host, get_creature_tracker(), get_weather(),
+                                  get_timed_events(), get_scent(), player_id{ 1 }, 30 );
+    const player_id remote{ 2 };
+    if( mode ) {
+        REQUIRE( sim.attach_guest( remote, guest, 0 ) );
+    }
+    on_out_of_scope leave( [&] { if( mode ) { sim.detach_guest( remote ); } } );
+    const auto key = std::make_pair( pos.x(), pos.y() );
+    peer_map server;
+    peer_map client;
+    const auto sync = [&] {
+        visible_map next;
+        next[key] = { area.ter( window ).id().str(), "", "", 0, 1 };
+        std::ostringstream data;
+        JsonOut out( data );
+        out.start_object();
+        out.member( "version", server.version + 1 );
+        out.member( "base", server.version );
+        out.member( "z", 0 );
+        server.write_cells( out, next, !server.version );
+        out.end_object();
+        REQUIRE( client.apply( data.str(), !server.version ) );
+        server.cells = next;
+        ++server.version;
+        CHECK( client.cells.at( key ).first == area.ter( window ).id().str() );
+    };
+    sync();
+    if( mode < 2 ) {
+        start_door_interaction( host, area, pos, false );
+        REQUIRE( host.activity.id() == door_activity_id() );
+        host.activity.do_turn( host, false );
+    } else {
+        const auto request = std::string( R"({"sequence":1,"version":1,"token":0,"approach_door":2,"x":)" ) +
+                             std::to_string( pos.x() ) + R"(,"y":)" + std::to_string( pos.y() ) + "}";
+        REQUIRE( server.interact( guest, request, nullptr, nullptr, &sim ) );
+        player_command input;
+        for( int tick = 0; tick < 100 && area.ter( window ) == ter_id( "t_window_domestic" ); ++tick ) {
+            ++input.sequence;
+            sim.step( 50ms, { { remote, input } } );
+        }
+    }
+    REQUIRE( area.ter( window ) == ter_id( "t_curtains" ) );
+    sync();
+    start_door_interaction( host, area, pos, true );
+    REQUIRE( host.activity.id() == door_activity_id() );
+    host.activity.do_turn( host, false );
+    CHECK( area.ter( window ) == ter_id( "t_window_domestic" ) );
+    sync();
 }
 
 TEST_CASE( "realtime_basement_door_and_vertical_interactions_share_the_live_tile",

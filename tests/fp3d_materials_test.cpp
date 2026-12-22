@@ -189,8 +189,14 @@ TEST_CASE( "fp3d_vehicle_roof_keeps_mixed_native_panel_colors", "[fp3d][material
         return x > -.33f && x < -.13f && y > .99f && y < 1.05f &&
                z < -1.51f && vertex.color == handle_color;
     } ) );
+    REQUIRE( fp3d_materials::scene_materials_resident( scene, {} ) );
     panel.open = true;
+    const auto closed_revision = fp3d_materials::revision();
+    CHECK_FALSE( fp3d_materials::scene_materials_resident( scene, {} ) );
+    CHECK( closed_revision == fp3d_materials::revision() );
+    CHECK_FALSE( swatch() );
     fp3d_materials::prepare( scene );
+    CHECK( fp3d_materials::scene_materials_resident( scene, {} ) );
     CHECK( swatch() == tiles->vehicle_swatch( 1 ) );
     mesh = {};
     ranges.clear();
@@ -205,6 +211,8 @@ TEST_CASE( "fp3d_vehicle_roof_keeps_mixed_native_panel_colors", "[fp3d][material
     fp3d_materials::prepare( scene );
     CHECK( swatch() == tiles->vehicle_swatch( 0 ) );
     scene.season = WINTER;
+    CHECK_FALSE( fp3d_materials::scene_materials_resident( scene, {} ) );
+    CHECK( swatch() == tiles->vehicle_swatch( 0 ) );
     fp3d_materials::prepare( scene );
     CHECK( swatch() == tiles->vehicle_swatch( 1 ) );
 }

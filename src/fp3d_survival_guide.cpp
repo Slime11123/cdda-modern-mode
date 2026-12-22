@@ -325,6 +325,9 @@ class guide_window : public cataimgui::window
                         binding( target, action );
                     }
                 } else if( order == 14 ) {
+                    ImGui::TextWrapped( "%s", fp3d_ui::text(
+                        "Reach weapons in real time: hold RMB to brace, then click or hold LMB to thrust. LMB alone attacks up close. In turn-based first or third person, use RMB to aim, LMB to thrust and RMB or Esc to cancel.",
+                        "长柄武器在实时制下单按左键近战，按住右键架起武器，再点按或按住左键突刺。回合制第一、第三人称下，右键瞄准，左键突刺，右键或 Esc 取消。" ) );
                     binding( input_context( "MELEE_STYLE_PICKER", keyboard_mode::keycode ),
                              "SHOW_DESCRIPTION" );
                 } else if( order == 16 ) {

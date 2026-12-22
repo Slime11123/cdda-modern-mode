@@ -86,6 +86,11 @@ struct talk_effect_fun_t {
         static talk_effect_fun_t from_arithmetic( const JsonObject &jo, std::string_view member,
                 bool no_result );
 
+        template<typename T>
+        const T *target() const {
+            return function.target<T>();
+        }
+
         likely_rewards_t &get_likely_rewards();
         void operator()( dialogue &d ) const {
             if( !function ) {
