@@ -5,6 +5,9 @@
 #include "fp3d_placement.h"
 #include "fp3d_hotbar.h"
 #include "fp3d_peer_inventory.h"
+#include "fp3d_pickup_preferences.h"
+#include "options_helpers.h"
+#include "options.h"
 #include "fp3d_dialogue_pages.h"
 #include "fp3d_guest_diary.h"
 #include "filesystem.h"
@@ -95,6 +98,44 @@
 #include "units.h"
 #include "weather.h"
 
+TEST_CASE( "pickup_container_defaults_are_local_and_respect_manual_choices", "[pickup_expand]" )
+{
+    using namespace fp3d_pickup_preferences;
+    auto &manager = get_options();
+    const bool initial = get_option<bool>( option );
+    const on_out_of_scope restore( [&]() {
+        manager.get_option( option ).setValue( std::string( initial ? "true" : "false" ) );
+        manager.save();
+    } );
+    for( bool enabled : { false, true } ) {
+        manager.get_option( option ).setValue( std::string( enabled ? "true" : "false" ) );
+        REQUIRE( manager.save() );
+        manager.get_option( option ).setValue( std::string( enabled ? "false" : "true" ) );
+        manager.load();
+        CHECK( get_option<bool>( option ) == enabled );
+    }
+    item bag( itype_id( "backpack" ) );
+    fp3d_multiplayer::inventory_snapshot guest;
+    for( bool enabled : { false, true } ) {
+        CAPTURE( enabled );
+        override_option pref( option, enabled ? "true" : "false" );
+        CHECK( expanded( true, bag ) == enabled );
+        CHECK( expanded( true, guest, 12 ) == enabled );
+        CHECK_FALSE( expanded( false, bag ) );
+        CHECK_FALSE( expanded( false, guest, 12 ) );
+        CHECK( guest.tree_pending.empty() );
+        CHECK_FALSE( bag.has_var( tree_key ) );
+    }
+    bag.set_var( tree_key, std::string( "0" ) );
+    guest.expand( 12, -1, true );
+    for( bool enabled : { false, true } ) {
+        override_option pref( option, enabled ? "true" : "false" );
+        CHECK_FALSE( expanded( true, bag ) );
+        CHECK( expanded( true, guest, 12 ) );
+        CHECK( expanded( true, guest, 13 ) == enabled );
+    }
+}
+
 TEST_CASE( "realtime_walking_and_waiting_do_not_publish_action_bars", "[creature_bar]" )
 {
     using namespace realtime;
@@ -107,6 +148,10 @@ TEST_CASE( "realtime_walking_and_waiting_do_not_publish_action_bars", "[creature
     avatar &host = get_avatar();
     host.setpos( here, tripoint_bub_ms( 65, 65, 0 ) );
     auto &zombie = spawn_test_monster( "mon_zombie", tripoint_bub_ms( 70, 65, 0 ) );
+    // A random vocalization spends a full action and can legitimately show recovery.
+    // Isolate walking and waiting while leaving attacks enabled.
+    zombie.disable_special( "PARROT" );
+    zombie.disable_special( "PARROT_AT_DANGER" );
     zombie.realtime_next_decision = 250ms;
     host.recalc_sight_limits();
     here.build_map_cache( 0, true );
@@ -167,14 +212,15 @@ TEST_CASE( "realtime_creature_progress_reaches_the_observer", "[creature_bar]" )
     FAIL( "No two active simulation steps were observed" );
 }
 
-TEST_CASE( "ordinary_melee_telegraphs_before_resolving_for_each_player", "[creature_bar]" )
+TEST_CASE( "monster_attacks_telegraph_before_resolving_for_each_player", "[creature_bar]" )
 {
     using namespace realtime;
     using namespace fp3d_multiplayer;
     using namespace std::chrono_literals;
     const int mode = GENERATE( 0, 1, 2 );
-    const bool retreat = GENERATE( false, true );
-    CAPTURE( mode, retreat );
+    const std::string skill = GENERATE( "", "grab", "scratch_humanoid", "ACID" );
+    const int outcome = GENERATE( 0, 1, 2 ); // stay, retreat, stun
+    CAPTURE( mode, skill, outcome );
     clear_map();
     clear_avatar();
     clear_npcs();
@@ -188,9 +234,22 @@ TEST_CASE( "ordinary_melee_telegraphs_before_resolving_for_each_player", "[creat
     guest.name = "Observer";
     host.setpos( here, tripoint_bub_ms( mode == 2 ? 61 : 65, 65, 0 ) );
     guest.setpos( here, tripoint_bub_ms( mode == 2 ? 65 : 61, 65, 0 ) );
-    auto &zombie = spawn_test_monster( "mon_zombie", tripoint_bub_ms( 66, 65, 0 ) );
+    avatar &victim = mode == 2 ? guest : host;
+    if( skill == "grab" && outcome == 0 ) {
+        // Suppress random dodges so we can check the actual hold and its recipient.
+        victim.add_effect( efftype_id( "winded" ), 10_turns );
+    }
+    const bool ranged = skill == "ACID";
+    auto &zombie = spawn_test_monster( ranged ? "mon_zombie_spitter" : "mon_zombie",
+                                      tripoint_bub_ms( ranged ? 69 : 66, 65, 0 ) );
     for( const auto &entry : zombie.type->special_attacks ) {
-        zombie.disable_special( entry.first );
+        if( entry.first != skill ) {
+            zombie.disable_special( entry.first );
+        }
+    }
+    if( !skill.empty() ) {
+        REQUIRE( zombie.has_special( skill ) );
+        zombie.set_special( skill, 0 );
     }
     host.recalc_sight_limits();
     guest.recalc_sight_limits();
@@ -210,10 +269,10 @@ TEST_CASE( "ordinary_melee_telegraphs_before_resolving_for_each_player", "[creat
     creature_frame previous;
     bool started = false;
     const efftype_id attempted( "hit_by_player" );
-    for( int tick = 1; tick <= 60; ++tick ) {
+    for( int tick = 1; tick <= 100; ++tick ) {
         player_command cmd;
         cmd.sequence = tick;
-        cmd.movement.x = started && retreat ? -1 : 0;
+        cmd.movement.x = started && outcome == 1 ? -1 : 0;
         sim.step( 50ms, { { player_id{ mode == 2 ? 2u : 1u }, cmd } } );
         const auto id = zombie.realtime_entity_id();
         const bool winding = creature_progress::winding_up( id );
@@ -226,7 +285,10 @@ TEST_CASE( "ordinary_melee_telegraphs_before_resolving_for_each_player", "[creat
             REQUIRE( client.creatures.count( id ) );
             CHECK( client.creatures.at( id ).melee_windup == winding );
             const auto &remote = client.creatures.at( id );
-            REQUIRE( remote.action_progress );
+            REQUIRE( remote.action_progress.has_value() == creature_progress::get( id ).has_value() );
+            if( remote.action_progress ) {
+                CHECK( std::abs( *remote.action_progress - *creature_progress::get( id ) ) <= .0051f );
+            }
             CHECK( fp3d_attack_bar::warning( 64, remote.action_progress,
                                              remote.melee_windup ).has_value() == winding );
             previous = frame;
@@ -234,11 +296,28 @@ TEST_CASE( "ordinary_melee_telegraphs_before_resolving_for_each_player", "[creat
         CHECK( fp3d_attack_bar::warning( 64, creature_progress::get( id ),
                                          winding ).has_value() == winding );
         if( winding ) {
+            REQUIRE( creature_progress::get( id ) );
+            if( !skill.empty() ) {
+                CHECK( zombie.special_available( skill ) );
+                CHECK_FALSE( victim.has_effect( efftype_id( "grabbed" ) ) );
+            }
+            if( !started && outcome == 2 ) {
+                zombie.add_effect( efftype_id( "stunned" ), 3_turns );
+            }
             started = true;
             CHECK_FALSE( zombie.has_effect( attempted ) );
         } else {
-            CHECK( creature_progress::get( id ).has_value() );
-            CHECK( zombie.has_effect( attempted ) == !retreat );
+            CHECK( creature_progress::get( id ).has_value() == ( outcome != 2 ) );
+            if( skill.empty() ) {
+                CHECK( zombie.has_effect( attempted ) == ( outcome == 0 ) );
+            } else {
+                // Even a dodged attempt spends the skill cooldown, an interrupted one does not.
+                CHECK( zombie.special_available( skill ) == ( outcome != 0 ) );
+                if( skill == "grab" ) {
+                    CHECK( victim.has_effect( efftype_id( "grabbed" ) ) == ( outcome == 0 ) );
+                    CHECK_FALSE( ( mode == 2 ? host : guest ).has_effect( efftype_id( "grabbed" ) ) );
+                }
+            }
             return;
         }
     }

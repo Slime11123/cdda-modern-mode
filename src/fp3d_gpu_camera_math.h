@@ -125,6 +125,17 @@ inline std::optional<matrix4> clip_from_world( const camera &view )
 }
 // Solar depth increases away from the sun. Snap the map in absolute light space
 // while keeping world vertices relative to the snapshot origin.
+// Keep the native shadow texel phase local. Rotating the sun against absolute
+// map coordinates can move the sampling lattice by many texels every second.
+// Within a region, crossing a tile still shifts the grid by whole texels.
+inline std::array<double, 3> native_shadow_anchor( std::array<double, 3> origin )
+{
+    for( double &coordinate : origin ) {
+        coordinate = std::remainder( coordinate, 128.0 );
+    }
+    return origin;
+}
+
 inline matrix4 sun_shadow_clip_from_world( const std::array<float, 3> &sun,
         const std::array<double, 3> &anchor, float radius, unsigned resolution )
 {

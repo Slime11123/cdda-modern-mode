@@ -892,6 +892,10 @@ TEST_CASE( "solo_death_and_same_name_successor_survive_world_reopen",
     original.set_body();
     original.normalize();
     original.name = name;
+    const auto first = area.get_abs( site ) + tripoint_rel_ms( -120, 55, -1 );
+    original.setpos( first, false );
+    fp3d_multiplayer::record_birth( original );
+    REQUIRE( fp3d_multiplayer::remember_origin( world->folder_path(), first ) );
     original.setpos( area, site );
     original.set_wielded_item( item( apple ) );
     original.set_part_hp_cur( bodypart_id( "torso" ), 0 );
@@ -907,6 +911,10 @@ TEST_CASE( "solo_death_and_same_name_successor_survive_world_reopen",
     successor.normalize();
     successor.name = name;
     successor.set_save_id( *next );
+    const auto second = area.get_abs( site ) + tripoint_rel_ms( 81, -24, 1 );
+    successor.setpos( second, false );
+    fp3d_multiplayer::record_birth( successor );
+    successor.setpos( area, site );
     save_character( successor );
 
     WORLD reopened( world->world_name );
@@ -918,6 +926,7 @@ TEST_CASE( "solo_death_and_same_name_successor_survive_world_reopen",
     REQUIRE( reopened.simulation_settings().keep_inventory_on_death == keep );
     avatar waiting;
     load_character( waiting, name );
+    CHECK( fp3d_multiplayer::restore_origin( waiting, world->folder_path() ) == first );
     REQUIRE( fp3d_multiplayer::awaiting_respawn( waiting ) );
     REQUIRE( fp3d_multiplayer::settle_death( waiting, area, keep ) );
     CHECK( area.i_at( site ).size() == ( keep ? 0 : 1 ) );
@@ -927,11 +936,13 @@ TEST_CASE( "solo_death_and_same_name_successor_survive_world_reopen",
 
     avatar revived;
     load_character( revived, name );
+    CHECK( fp3d_multiplayer::character_origin( revived ) == first );
     CHECK_FALSE( revived.is_dead_state() );
     CHECK_FALSE( fp3d_multiplayer::awaiting_respawn( revived ) );
     CHECK( revived.has_amount( apple, 1 ) == keep );
     avatar other;
     load_character( other, *next );
+    CHECK( fp3d_multiplayer::restore_origin( other, world->folder_path() ) == second );
     CHECK_FALSE( other.is_dead_state() );
     CHECK_FALSE( fp3d_multiplayer::awaiting_respawn( other ) );
     CHECK_FALSE( other.has_amount( apple, 1 ) );

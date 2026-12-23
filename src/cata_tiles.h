@@ -179,6 +179,7 @@ class texture
                                      flip );
         }
 #if defined(ENABLE_FP3D)
+        void draw_water_bed( ImDrawList &list, point origin, int width, int height, float opacity ) const;
         bool render_zombie_walk( const SDL_Renderer_Ptr &renderer, const SDL_FRect &rect,
                                  int variant, int frame, bool mirror ) const;
 #endif
@@ -541,7 +542,9 @@ class cata_tiles
                              float size, bool left, lit_level light, bool night_vision,
                              const ImVec2 *cursor = nullptr,
                              TILE_CATEGORY category = TILE_CATEGORY::NONE, uint64_t entity_id = 0,
-                             int connections = -1, int rotation_override = -1 ) const;
+                             int connections = -1, int rotation_override = -1, int walk_frame = -1 ) const;
+        void draw_peer_water( ImDrawList &list, const std::string &id, point_abs_ms world,
+                              point screen, int size, lit_level light, bool night_vision ) const;
         std::vector<std::string> peer_layers( const Character &who );
 #endif
         // Resolve logical appearance layers against this renderer's active tileset.

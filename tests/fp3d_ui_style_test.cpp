@@ -3,6 +3,7 @@
 
 #if defined(TILES) && defined(ENABLE_FP3D)
 #include "fp3d_panel_input.h"
+#include "fp3d_realtime_settings_ui.h"
 #include "fp3d_curtain.h"
 #include <cstdlib>
 #include <filesystem>
@@ -105,6 +106,71 @@ TEST_CASE( "chargen_inspector_respects_editor_and_screen_sizes", "[chargen_sideb
     CHECK( chargen_sidebar::inspector_width( 120, 40, 20 ) == 0 );
     CHECK( chargen_sidebar::inspector_width( 160, 27, 20 ) == 0 );
     CHECK( chargen_sidebar::inspector_width( 160, 40, 0 ) == 0 );
+}
+
+TEST_CASE( "saved_realtime_world_editor_accepts_mouse_and_keyboard", "[realtime_settings_editor]" )
+{
+    using namespace fp3d_realtime_settings;
+    ImGuiContext *previous = ImGui::GetCurrentContext();
+    ImGuiContext *context = ImGui::CreateContext();
+    ImGui::SetCurrentContext( context );
+    on_out_of_scope restore_context( [&] {
+        ImGui::DestroyContext( context );
+        ImGui::SetCurrentContext( previous );
+    } );
+    ImGuiIO &io = ImGui::GetIO();
+    io.IniFilename = nullptr;
+    io.DisplaySize = { 800.f, 600.f };
+    io.Fonts->AddFontDefault();
+    unsigned char *pixels;
+    int width;
+    int height;
+    io.Fonts->GetTexDataAsRGBA32( &pixels, &width, &height );
+    world_simulation_settings draft;
+    draft.mode = world_simulation_mode::modern_realtime;
+    ImVec2 plus;
+    const auto frame = [&]() {
+        ImGui::NewFrame();
+        ImGui::SetNextWindowPos( { 0.f, 0.f } );
+        ImGui::SetNextWindowSize( { 600.f, 400.f } );
+        ImGui::Begin( "Settings", nullptr, ImGuiWindowFlags_NoSavedSettings );
+        const auto origin = ImGui::GetCursorScreenPos();
+        plus = { origin.x + ImGui::GetContentRegionAvail().x - ImGui::GetFrameHeight() / 2,
+                 origin.y + ImGui::GetTextLineHeightWithSpacing() + ImGui::GetFrameHeight() / 2 };
+        const auto choice = fp3d_realtime_settings::draw( draft );
+        ImGui::End();
+        ImGui::Render();
+        return choice;
+    };
+    const auto press = [&]( ImGuiKey key ) {
+        io.AddKeyEvent( key, true );
+        const auto choice = frame();
+        io.AddKeyEvent( key, false );
+        frame();
+        return choice;
+    };
+    frame();
+    io.AddMousePosEvent( plus.x, plus.y );
+    frame();
+    io.AddMouseButtonEvent( 0, true );
+    frame();
+    io.AddMouseButtonEvent( 0, false );
+    frame();
+    CHECK( draft.interaction_rate == 11 );
+    press( ImGuiKey_T );
+    io.AddInputCharactersUTF8( "75" );
+    frame();
+    press( ImGuiKey_Enter );
+    CHECK( draft.day_minutes == 75 );
+    press( ImGuiKey_K );
+    CHECK( draft.keep_inventory_on_death );
+    CHECK( press( ImGuiKey_S ) == result::save );
+    draft.interaction_rate = 101;
+    CHECK( press( ImGuiKey_S ) == result::editing );
+    draft.interaction_rate = 1;
+    draft.day_minutes = 0;
+    CHECK( press( ImGuiKey_S ) == result::editing );
+    CHECK( press( ImGuiKey_Q ) == result::cancel );
 }
 
 TEST_CASE( "title_menu_controls_draw_borders_without_blue_fill", "[title_menu_outline]" )
@@ -413,7 +479,8 @@ TEST_CASE( "fp3d_ui_style_is_independent_of_view_and_controls", "[.fp3d_ui_style
         for( const std::string style : { "auto", "classic", "hud" } ) {
             CAPTURE( mode, style );
             override_option option( "FP3D_UI_STYLE", style );
-            const bool hud_visible = style == "hud" || ( style == "auto" && is_3d );
+            const bool hud_visible = controls != fp3d_input::mode::original_2d &&
+                                     ( style == "hud" || ( style == "auto" && is_3d ) );
             CHECK( fp3d_compositor::uses_hud() == hud_visible );
             CHECK( fp3d_compositor::controls() == controls );
             CHECK( fp3d_compositor::active() == is_3d );
@@ -450,6 +517,22 @@ TEST_CASE( "fp3d_ui_style_is_independent_of_view_and_controls", "[.fp3d_ui_style
             }
             CHECK_FALSE( fp3d_compositor::native_modal_hud_active() );
             CHECK( fp3d_compositor::hud_lines() == lines );
+            // The achievement popup uses the empty query_popup category. No
+            // further gameplay input is dispatched before checking the HUD.
+            {
+                const fp3d_compositor::scoped_native_modal_hud achievement( true );
+                fp3d_compositor::set_input_context( "" );
+            }
+            CHECK( fp3d_compositor::hud_lines() == lines );
+            fp3d_compositor::set_input_context( "REALTIME_PANEL" );
+            {
+                const fp3d_compositor::scoped_native_modal_hud outer( true );
+                {
+                    const fp3d_compositor::scoped_native_modal_hud achievement( true );
+                    fp3d_compositor::set_input_context( "" );
+                }
+                CHECK( fp3d_compositor::realtime_panel_active() );
+            }
             fp3d_compositor::set_input_context( "INVENTORY" );
             CHECK( fp3d_compositor::hud_lines().empty() );
             fp3d_compositor::set_input_context( "DEFAULTMODE" );
@@ -475,7 +558,7 @@ TEST_CASE( "fp3d_ui_style_is_independent_of_view_and_controls", "[.fp3d_ui_style
                 CHECK( fp3d_compositor::view_3d() == three_d );
                 CHECK( fp3d_compositor::active() == three_d );
                 CHECK( fp3d_compositor::controls() == expected );
-                CHECK( fp3d_compositor::uses_hud() == ( style == "hud" ) );
+                CHECK( fp3d_compositor::uses_hud() == ( modern && style == "hud" ) );
                 check_inventory( true );
                 if( three_d ) {
                     const std::string saved = fp3d_compositor::saved_view_mode();
@@ -509,7 +592,14 @@ TEST_CASE( "fp3d_ui_style_is_independent_of_view_and_controls", "[.fp3d_ui_style
                 fp3d_compositor::set_peer_session( true, true );
                 fp3d_compositor::apply_modes( three_d, modern );
                 fp3d_compositor::set_peer_session( true, false );
-                CHECK( fp3d_compositor::uses_hud() == ( style == "hud" ) );
+                const auto before_popup = fp3d_compositor::hud_lines();
+                {
+                    const fp3d_compositor::scoped_native_modal_hud achievement( true );
+                    fp3d_compositor::set_input_context( "" );
+                }
+                CHECK( fp3d_compositor::hud_lines() == before_popup );
+                CHECK_FALSE( fp3d_compositor::native_modal_hud_active() );
+                CHECK( fp3d_compositor::uses_hud() == ( modern && style == "hud" ) );
                 CHECK( fp3d_compositor::view_3d() == three_d );
                 CHECK( ( fp3d_compositor::controls() == fp3d_input::mode::original_2d ) == !modern );
             }
@@ -1902,7 +1992,7 @@ TEST_CASE( "modern_2d_survival_panel_renders_without_a_3d_scene", "[.modern_2d_p
                 CHECK( fp3d_compositor::preferred_camera() == fp3d_camera::view_mode::third_person );
                 CHECK( fp3d_compositor::controls() == ( modern ? fp3d_input::mode::first_person_3d :
                                                        fp3d_input::mode::original_2d ) );
-                CHECK( fp3d_compositor::uses_hud() == ( style != "classic" ) );
+                CHECK( fp3d_compositor::uses_hud() == ( modern && style != "classic" ) );
                 CHECK( get_option<std::string>( "FP3D_VIEW" ) == "2d" );
                 CHECK( get_option<std::string>( "FP3D_CONTROLS" ) == "classic" );
                 CHECK( get_option<std::string>( "FP3D_UI_STYLE" ) == style );

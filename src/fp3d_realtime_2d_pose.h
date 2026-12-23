@@ -88,6 +88,9 @@ inline samples prior;
 inline samples latest;
 inline double fraction = 1.0;
 inline bool moving = false;
+// Changes only when the authoritative realtime world advances or the camera
+// has to be rebuilt. Presentation caches use this invalidation boundary.
+inline std::uint64_t presentation_generation = 1;
 
 inline position native( const Creature &who )
 {

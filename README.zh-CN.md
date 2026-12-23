@@ -6,7 +6,7 @@
 >
 > **非官方改编**　Slime11123 使用 OpenAI GPT 生成代码并辅助开发 Modern Mode 的新增功能，包括 3D 渲染、现代操作、实时玩法和多人联机。[改动与署名](docs/ATTRIBUTION.md)
 
-[English](README.md) · [**下载 Windows 游戏**](https://github.com/Slime11123/cdda-modern-mode/releases/tag/a0.8.7) · [提交问题反馈](https://github.com/Slime11123/cdda-modern-mode/issues) · [开发状态](docs/DEVELOPMENT_STATUS.md)
+[English](README.md) · [**下载 Windows 游戏**](https://github.com/Slime11123/cdda-modern-mode/releases/tag/a0.8.8) · [提交问题反馈](https://github.com/Slime11123/cdda-modern-mode/issues) · [开发状态](docs/DEVELOPMENT_STATUS.md)
 
 <p>
   <a href="https://github.com/Slime11123"><img src="https://avatars.githubusercontent.com/u/129589841?v=4" alt="Slime11123" width="48" height="48" align="middle"></a>
@@ -16,6 +16,12 @@
 Modern Mode 是我在业余时间做着玩的个人项目。还有很多地方做得不够好，还请大家多多包容。谢谢你愿意来玩！如果遇到了问题，或是有什么好点子，也欢迎告诉我。
 
 ---
+
+## a0.8.8 · 怪物攻击预警、联机显示与拾取设置
+
+现代实时制下，怪物出手前会显示攻击预警。玩家可以趁前摇移动，攻击结算时会重新检查原目标，避免误伤刚走进目标格的角色。
+
+[下载 Windows x64 玩家包（内置 Iris）](https://github.com/Slime11123/cdda-modern-mode/releases/download/a0.8.8/CDDA-Modern-Mode-a0.8.8-Windows-x64-Iris.zip) · [Changes / 更新日志](docs/RELEASE_NOTES_a0.8.8.md)
 
 ## a0.8.7 · 长柄武器、窗帘窥视与联机 NPC 对话
 

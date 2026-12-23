@@ -28,7 +28,6 @@
 #include "fp3d_peer_scene.h"
 #include "fp3d_multiplayer.h"
 #include "fp3d_room_chat.h"
-#include "fp3d_hit_layout.h"
 #include "fp3d_peer_view.h"
 #include "fp3d_attack_bar.h"
 #include "fp3d_peer_inventory.h"
@@ -99,6 +98,7 @@ void draw_native_menu_combat_effects();
 #include "game_ui.h"
 #include "hash_utils.h"
 #include "input.h"
+#include "input_context.h"
 #include "json.h"
 #include "line.h"
 #include "map.h"
@@ -841,6 +841,26 @@ SDL_Texture_Ptr copy_2d_display_buffer()
     if( RenderTexturePixels( renderer.get(), display_buffer.get(), nullptr, nullptr ) != 0 ) { return {}; }
     return image;
 }
+
+static void draw_realtime_range_label( const SDL_Rect &clip, float x, float y )
+{
+    if( fp3d_realtime_range::radius > 0 && font ) {
+        const std::string label = string_format(
+                                      fp3d_ui::text( "Range: %d tiles", "\u5c04\u7a0b\uff1a%d \u683c" ),
+                                      fp3d_realtime_range::radius );
+        const int w = utf8_width( label ) * font->width;
+        if( w + 8 < clip.w && font->height + 8 < clip.h ) {
+            const point label_pos( std::clamp( static_cast<int>( x ) + 16, clip.x + 4,
+                                               clip.x + clip.w - w - 4 ),
+                                   std::clamp( static_cast<int>( y ) + 18, clip.y + 4,
+                                               clip.y + clip.h - font->height - 4 ) );
+            geometry->rect( renderer, label_pos - point( 3, 2 ), w + 6,
+                            font->height + 4, SDL_Color{ 28, 30, 32, 255 } );
+            draw_string( *font, renderer, geometry, label, label_pos,
+                         cata_cursesport::colorpairs[c_yellow.to_color_pair_index()].FG );
+        }
+    }
+}
 #endif
 
 static void refresh_display_impl( [[maybe_unused]] bool realtime_frame )
@@ -999,22 +1019,7 @@ static void refresh_display_impl( [[maybe_unused]] bool realtime_frame )
             if( realtime_pointer_reticle && !replace_pointer ) {
                 fp3d_aim_reticle::draw( renderer.get(), view, realtime_pointer_reticle, SDL_FPoint{ x, y } );
             }
-            if( fp3d_realtime_range::radius > 0 && font ) {
-                const std::string label = string_format(
-                                              fp3d_ui::text( "Range: %d tiles", "\u5c04\u7a0b\uff1a%d \u683c" ),
-                                              fp3d_realtime_range::radius );
-                const int w = utf8_width( label ) * font->width;
-                if( w + 8 < clip.w && font->height + 8 < clip.h ) {
-                    const point label_pos( std::clamp( static_cast<int>( x ) + 16, clip.x + 4,
-                                                       clip.x + clip.w - w - 4 ),
-                                           std::clamp( static_cast<int>( y ) + 18, clip.y + 4,
-                                                       clip.y + clip.h - font->height - 4 ) );
-                    geometry->rect( renderer, label_pos - point( 3, 2 ), w + 6,
-                                    font->height + 4, SDL_Color{ 28, 30, 32, 255 } );
-                    draw_string( *font, renderer, geometry, label, label_pos,
-                                 cata_cursesport::colorpairs[c_yellow.to_color_pair_index()].FG );
-                }
-            }
+            draw_realtime_range_label( clip, x, y );
             fp3d_hit_marker::draw( renderer.get(), view, x, y, marker_now );
             SDL_SetRenderClipRect( renderer.get(), nullptr );
         }
@@ -1094,6 +1099,15 @@ void refresh_display()
 }
 
 #if defined(ENABLE_FP3D)
+static bool guest_frame_wait = false;
+
+std::string wait_for_guest_input( input_context &input )
+{
+    restore_on_out_of_scope restore( guest_frame_wait );
+    guest_frame_wait = true;
+    return input.handle_input( 12 );
+}
+
 void refresh_realtime_display()
 {
     refresh_display_impl( true );
@@ -1112,16 +1126,28 @@ void fp3d_performance::wait_for_realtime_input( std::chrono::nanoseconds step_wa
     // SDL leaves the event queued when the destination is null. CheckMessages
     // must still process both edges, in order, with their original timestamps.
     constexpr Uint64 millisecond = 1'000'000;
-    if( budget >= 2 * millisecond &&
-        SDL_WaitEventTimeout( nullptr, static_cast<Sint32>( budget / millisecond - 1 ) ) ) {
-        if( SDL_HasEvents( SDL_EVENT_KEY_DOWN, SDL_EVENT_KEY_UP ) ||
-            SDL_HasEvents( SDL_EVENT_MOUSE_BUTTON_DOWN, SDL_EVENT_MOUSE_WHEEL ) ||
-            SDL_HasEvent( SDL_EVENT_QUIT ) ) {
-            return;
+    const bool serve_peers = fp3d_multiplayer::session_phase() == fp3d_multiplayer::phase::hosting &&
+                             fp3d_multiplayer::view().members.size() > 1;
+    // Keep the same frame deadline. Only the transport runs between waits,
+    // so extra socket polls cannot advance the world or consume SDL events.
+    for( Uint64 remaining = budget; remaining >= 2 * millisecond; ) {
+        const auto timeout = static_cast<Sint32>( remaining / millisecond - 1 );
+        if( SDL_WaitEventTimeout( nullptr, serve_peers ? std::min<Sint32>( 2, timeout ) : timeout ) ) {
+            if( SDL_HasEvents( SDL_EVENT_KEY_DOWN, SDL_EVENT_KEY_UP ) ||
+                SDL_HasEvents( SDL_EVENT_MOUSE_BUTTON_DOWN, SDL_EVENT_MOUSE_WHEEL ) ||
+                SDL_HasEvent( SDL_EVENT_QUIT ) ) {
+                return;
+            }
+            // Coalesce high-rate pointer motion without running another world pass.
+            budget = std::min( budget, 2 * millisecond );
+            break;
         }
-        // Coalesce high-rate pointer motion. Do not let an 8 kHz mouse
-        // cause thousands of world input and HUD passes each second.
-        budget = std::min( budget, 2 * millisecond );
+        if( !serve_peers || timeout <= 2 ) {
+            break;
+        }
+        fp3d_multiplayer::tick();
+        const Uint64 elapsed = SDL_GetTicksNS() - start;
+        remaining = elapsed < budget ? budget - elapsed : 0;
     }
     const Uint64 spent = SDL_GetTicksNS() - start;
     if( spent < budget ) {
@@ -2148,35 +2174,9 @@ static void draw_fp3d_hud( const fp3d_multiplayer::peer_view *peer,
     SDL_GetRenderDrawColor( renderer.get(), &r, &green, &b, &a );
     SDL_SetRenderDrawBlendMode( renderer.get(), SDL_BLENDMODE_BLEND );
     SDL_SetRenderDrawColor( renderer.get(), 10, 16, 22, 200 );
-    // The floating combat text reflects native HP after damage resolution.
-    // No synthetic hit points or second damage calculation is performed here.
-    fp3d_multiplayer::hit_layout layout;
-    const bool hosting = realtime &&
-                         fp3d_multiplayer::session_phase() == fp3d_multiplayer::phase::hosting;
-    const point origin( clip.x, clip.y );
-    const half_open_rectangle<point> bounds( origin, origin + point( clip.w, clip.h ) );
-    const auto draw_hit = [&]( const fp3d_compositor::hit_feedback &hit, int center_x, int center_y ) {
-        const int drift_x = static_cast<int>( hit.progress * 56 );
-        const int rise = static_cast<int>( hit.progress * 92 );
-        const std::string text = "-" + std::to_string( hit.damage ) + "  HP " +
-                                 std::to_string( hit.hp ) + "/" + std::to_string( hit.maximum );
-        const int width = utf8_width( text ) * font->width;
-        const point padding( 5, 3 );
-        point pos( center_x + 22 + drift_x, center_y - 27 - rise );
-        if( peer || hosting ) {
-            if( !bounds.contains( point( center_x, center_y ) ) ) {
-                return;
-            }
-            pos = layout.place( pos - padding, point( width, font->height ) + padding * 2, bounds ) + padding;
-        }
-        const Uint8 opacity = static_cast<Uint8>( 185 * ( 1.0f - hit.progress ) );
-        SDL_SetRenderDrawColor( renderer.get(), 15, 9, 9, opacity );
-        const SDL_Rect behind{ pos.x - 5, pos.y - 3, width + 10, font->height + 6 };
-        RenderFillRectPixels( renderer.get(), &behind );
-        draw_string( *font, renderer, geometry, text, pos, 9 );
-    };
+    // Native scrolling combat text is the sole source of floating damage labels.
+    // Guests project the same events locally through caption_lines below.
     if( peer ) {
-        const auto now = std::chrono::steady_clock::now();
         // Peer scenes skip the local hand/reticle pass. Use the same HUD
         // surface and aim anchor as the guest's reticle, even after release.
         const SDL_FRect frame{ 0, 0, static_cast<float>( area[2] ), static_cast<float>( area[3] ) };
@@ -2202,6 +2202,9 @@ static void draw_fp3d_hud( const fp3d_multiplayer::peer_view *peer,
             fp3d_aim_reticle::draw( renderer.get(), frame, modern_reach::active() ? 1.f : peer->steadiness,
                                     SDL_FPoint{ peer->aim_anchor->first, peer->aim_anchor->second } );
         }
+        if( !preview && !peer->death_tick && peer->aim_anchor ) {
+            draw_realtime_range_label( clip, peer->aim_anchor->first, peer->aim_anchor->second );
+        }
         if( peer->attack_anchor && peer->attack_progress ) {
             fp3d_attack_bar::draw( renderer.get(), frame, peer->attack_anchor->first,
                                    peer->attack_anchor->second, peer->attack_scale, peer->attack_progress );
@@ -2214,50 +2217,6 @@ static void draw_fp3d_hud( const fp3d_multiplayer::peer_view *peer,
             if( second ) {
                 draw_fp3d_overlay_text( line.second, point( left + first + second / 2, line.center.y ),
                                         line.secondary );
-            }
-        }
-        for( auto it = peer->hits.rbegin(); it != peer->hits.rend(); ++it ) {
-            if( it->entity && !it->screen ) {
-                continue;
-            }
-            const float progress = std::chrono::duration<float>( now - it->time ).count() / 1.25f;
-            if( progress < 1.f ) {
-                const auto center = it->screen.value_or( std::make_pair( area[2] / 2, area[3] / 2 ) );
-                draw_hit( { it->damage, it->hp, it->maximum, progress }, center.first,
-                          center.second );
-            }
-        }
-    } else {
-        if( const auto hit = fp3d_compositor::latest_hit() ) {
-            draw_hit( *hit, area[0] + area[2] / 2, area[1] + area[3] / 2 );
-        }
-        if( hosting ) {
-            const auto now = std::chrono::steady_clock::now();
-            const auto &hits = fp3d_multiplayer::host_impacts( now );
-            for( auto it = hits.rbegin(); it != hits.rend(); ++it ) {
-                const auto &p = it->position;
-                if( p.z() != get_avatar().posz() || !get_map().inbounds( p ) ) {
-                    continue;
-                }
-                point center;
-                if( fp3d_compositor::view_3d() ) {
-                    const auto at = fp3d_compositor::project_world( p.x() + .5, p.y() + .5, p.z(), 1.f );
-                    if( !at ) {
-                        continue;
-                    }
-                    center = point( at->first, at->second );
-                } else if( tilecontext ) {
-                    center = tilecontext->player_to_screen( get_map().get_bub( p ).xy() ) +
-                             point( tilecontext->get_tile_width() / 2, tilecontext->get_tile_height() / 2 );
-                } else {
-                    continue;
-                }
-                const SDL_Point anchor{ center.x, center.y };
-                if( SDL_PointInRect( &anchor, &clip ) ) {
-                    const float progress = std::chrono::duration<float>( now - it->time ).count() / 1.25f;
-                    draw_hit( { it->damage, it->hp, it->maximum, progress }, center.x,
-                              center.y );
-                }
             }
         }
     }
@@ -5606,6 +5565,15 @@ static void CheckMessages( bool defer_panel_present = false
 #if defined(ENABLE_FP3D)
     if( fp3d_multiplayer::session_phase() != fp3d_multiplayer::phase::lobby ) {
         fp3d_multiplayer::tick();
+    } else if( guest_frame_wait || ( fp3d_multiplayer::chat::active() && inputdelay > 0 && inputdelay <= 16 ) ) {
+        // An admitted guest still runs the lobby input loop. Service the wire
+        // during its short frame wait without drawing or dispatching game actions.
+        static Uint64 next_guest_poll = 0;
+        const Uint64 now = SDL_GetTicks();
+        if( now >= next_guest_poll ) {
+            next_guest_poll = now + ( guest_frame_wait ? 2 : 3 );
+            fp3d_multiplayer::tick();
+        }
     }
     // Animate while waiting for input, without submitting a game action.
     if( !realtime || realtime_panel_open || !realtime_map_input() || fp3d_multiplayer::chat::typing() ) {
@@ -6333,13 +6301,18 @@ static void CheckMessages( bool defer_panel_present = false
                     world_bindings.register_action( loot );
                     const std::string nearby = action_ident( ACTION_LIST_ITEMS );
                     world_bindings.register_action( nearby );
+                    // X is a shared world action in every control profile.
+                    // Classic mode keeps the native look window, while the
+                    // realtime dispatcher supplies the modern presentation.
+                    const std::string look = action_ident( ACTION_LOOK );
+                    world_bindings.register_action( look );
                     const std::string quicksave = action_ident( ACTION_QUICKSAVE );
                     const std::string quickload = action_ident( ACTION_QUICKLOAD );
                     world_bindings.register_action( quicksave );
                     world_bindings.register_action( quickload );
                     if( classic ) {
                         // Only dispatch actions supported by the live simulation.
-                        for( const action_id id : { ACTION_USE, ACTION_MAP, ACTION_PAUSE, ACTION_TOGGLE_RUN,
+                        for( const action_id id : { ACTION_USE, ACTION_MAP, ACTION_PAUSE, ACTION_TOGGLE_RUN, ACTION_TOGGLE_CROUCH, ACTION_TOGGLE_PRONE,
                                 ACTION_ACTIONMENU, ACTION_RELOAD_WIELDED, ACTION_RELOAD_WEAPON,
                                 ACTION_RELOAD_ITEM, ACTION_WIELD, ACTION_WEAR, ACTION_TAKE_OFF,
                                 ACTION_EXAMINE, ACTION_LOOK, ACTION_OPEN, ACTION_CLOSE, ACTION_GRAB,
@@ -6376,6 +6349,10 @@ static void CheckMessages( bool defer_panel_present = false
                         realtime->nearby_pressed = true;
                         break;
                     }
+                    if( world_action == look ) {
+                        realtime->classic_action = ACTION_LOOK;
+                        break;
+                    }
                     if( world_action == zones || world_action == loot ) {
                         realtime->zones_pressed = world_action == zones;
                         realtime->loot_pressed = world_action == loot;
@@ -6390,6 +6367,8 @@ static void CheckMessages( bool defer_panel_present = false
                         switch( id ) {
                             case ACTION_MAP: realtime->map_pressed = true; break;
                             case ACTION_TOGGLE_RUN: realtime->run_pressed = true; break;
+                            case ACTION_TOGGLE_CROUCH: realtime->crouch_pressed = true; break;
+                            case ACTION_TOGGLE_PRONE: realtime->prone_pressed = true; break;
                             case ACTION_ACTIONMENU: realtime->actions_pressed = true; break;
                             case ACTION_RELOAD_WIELDED: realtime->reload_pressed = true; break;
                             case ACTION_ZOOM_IN:
@@ -7697,6 +7676,14 @@ input_event input_manager::get_input_event( const keyboard_mode preferred_keyboa
             if( last_input.type != input_event_t::error ) {
                 break;
             }
+#if defined(ENABLE_FP3D)
+            // SDL input wins above. A completed host update can end just the
+            // guest world wait, never a menu, title or character creation wait.
+            if( guest_frame_wait && fp3d_multiplayer::guest_update_ready() ) {
+                last_input.type = input_event_t::timeout;
+                break;
+            }
+#endif
 #if defined(_WIN32) && defined(ENABLE_FP3D)
             // Wake just the title's idle wait when a complete new frame is
             // available. Input still has priority and other menus keep their timeout.

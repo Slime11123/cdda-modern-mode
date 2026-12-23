@@ -579,6 +579,95 @@ TEST_CASE( "realtime_autosave_waits_for_both_intervals_and_retries", "[realtime_
     CHECK( schedule.due( 50s, true, start + 1h ) );
 }
 
+TEST_CASE( "realtime_input_deadlines_share_one_budget_across_players", "[realtime_scheduler][nogame]" )
+{
+    using namespace realtime;
+    local_simulation authority;
+    local_transport queue;
+    game_session session( authority, queue );
+    fixed_step_scheduler scheduler;
+    const player_id host{ 1 }, guest{ 2 };
+    for( const auto id : { host, guest } ) {
+        REQUIRE( authority.bind_player( id, authority.create_entity( entity_kind::player, {} ) ) );
+    }
+    const auto edge = [&] {
+        return queue.has_input_edge( authority, authority.time().tick, authority.checkpoint().version );
+    };
+    player_command move;
+    move.sequence = 1;
+    move.movement.x = 1;
+    REQUIRE( session.submit( guest, move ) );
+    REQUIRE( edge() );
+    CHECK( scheduler.advance( session, 24ms, false, edge() ).steps == 0 );
+    CHECK( scheduler.time_until_input_window() == 1ms );
+    CHECK( authority.player_input( guest )->acknowledged_sequence == 0 );
+    const auto early = scheduler.advance( session, 1ms, false, edge() );
+    REQUIRE( early.steps == 1 );
+    CHECK( early.remainder == -25ms );
+    CHECK( scheduler.presentation_fraction() == 0. );
+    CHECK( scheduler.time_until_step() == 55ms );
+    CHECK( authority.player_input( guest )->acknowledged_sequence == 1 );
+    CHECK_FALSE( edge() );
+    move.sequence = 2;
+    move.movement.heading_degrees = 15;
+    REQUIRE( session.submit( guest, move ) );
+    CHECK_FALSE( edge() );
+    player_command attack;
+    attack.sequence = 1;
+    attack.combat.primary_pressed = true;
+    REQUIRE( session.submit( host, attack ) );
+    REQUIRE( edge() );
+    CHECK( scheduler.advance( session, 10s, true, edge() ).steps == 0 );
+    CHECK( scheduler.advance( session, 49ms, false, edge() ).steps == 0 );
+    CHECK( scheduler.presentation_fraction() > 0. );
+    CHECK( scheduler.presentation_fraction() < 1. );
+    CHECK( scheduler.advance( session, 1ms, false, edge() ).steps == 1 );
+    CHECK( authority.take_combat_input( host ).primary_pressed );
+    CHECK_FALSE( authority.take_combat_input( host ).primary_pressed );
+    CHECK( authority.player_input( guest )->acknowledged_sequence == 2 );
+    CHECK( session.receive_events().size() == 3 );
+    for( int i = 0; i < 5; ++i ) {
+        CHECK( scheduler.time_until_step() == 55ms );
+        CHECK( scheduler.advance( session, 55ms, false ).steps == 1 );
+    }
+    CHECK( scheduler.time_until_step() == 50ms );
+    CHECK( authority.time().action_time == 350ms );
+    // A stale press or a future observation cannot retime anybody's step.
+    REQUIRE( session.submit( host, attack ) );
+    attack.sequence = 2;
+    attack.observed_tick.value = authority.time().tick.value + 1;
+    REQUIRE( session.submit( host, attack ) );
+    CHECK_FALSE( edge() );
+    CHECK( scheduler.advance( session, 25ms, false, edge() ).steps == 0 );
+    CHECK( scheduler.advance( session, 25ms, false, edge() ).steps == 1 );
+    CHECK_FALSE( authority.take_combat_input( host ).primary_pressed );
+}
+
+TEST_CASE( "realtime_input_bursts_never_accelerate_the_clock", "[realtime_scheduler][nogame]" )
+{
+    using namespace realtime;
+    local_simulation authority;
+    local_transport queue;
+    game_session session( authority, queue );
+    fixed_step_scheduler scheduler;
+    std::chrono::nanoseconds elapsed{};
+    for( int i = 0; i < 2000; ++i ) {
+        const auto dt = i % 97 == 0 ? 780ms : std::chrono::milliseconds( 1 + ( i * 17 ) % 31 );
+        const auto update = scheduler.advance( session, dt, false, true );
+        elapsed += update.admitted;
+        REQUIRE( update.steps <= fixed_step_scheduler::max_steps_per_frame );
+        REQUIRE( authority.time().action_time + update.remainder == elapsed );
+        REQUIRE( update.remainder >= -fixed_step_scheduler::input_lead_limit );
+        REQUIRE( update.remainder < fixed_step_scheduler::step_duration );
+        REQUIRE( scheduler.presentation_fraction() >= 0. );
+        REQUIRE( scheduler.presentation_fraction() < 1. );
+    }
+    const auto settle = 300ms - elapsed % 50ms;
+    scheduler.advance( session, 150ms, false );
+    scheduler.advance( session, settle - 150ms, false );
+    CHECK( authority.time().action_time == elapsed + settle );
+}
+
 TEST_CASE( "realtime_scheduler_consumes_elapsed_time_at_a_fixed_rate", "[realtime_scheduler][nogame]" )
 {
     using namespace realtime;

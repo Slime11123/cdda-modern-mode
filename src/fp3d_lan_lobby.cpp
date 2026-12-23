@@ -368,6 +368,50 @@ static void sample_tcp( peer &p )
     }
 }
 
+bool encode_fragments( peer &p, int budget )
+{
+    constexpr char digits[] = "0123456789abcdef";
+    for( int i = 0; i < budget && p.out.size() <= limit / 2; ++i ) {
+        const auto packet = p.channel.next_packet();
+        if( packet.empty() ) {
+            break;
+        }
+        const auto proof = local.sign( transcript( p, packet, state.host ) );
+        if( proof.empty() ) {
+            return false;
+        }
+        p.out += "G4:" + proof + ":";
+        for( unsigned char byte : packet ) {
+            p.out += digits[byte >> 4];
+            p.out += digits[byte & 15];
+        }
+        p.out += '\n';
+    }
+    return true;
+}
+
+bool flush_output( peer &p )
+{
+    if( !p.out.empty() ) {
+        const int n = send( p.socket, p.out.data(), static_cast<int>( p.out.size() ), 0 );
+        if( n > 0 ) {
+            p.fast->tcp_up += n;
+            p.out.erase( 0, n );
+        } else if( n == 0 || !blocked() ) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Input, pose replies and heartbeat replies can be produced just after
+// tick(). Write once now, retaining any partial nonblocking write for tick().
+bool flush_control( peer &p )
+{
+    const int budget = p.channel.prompt_fragments();
+    return !p.out.empty() || !budget || ( encode_fragments( p, budget ) && flush_output( p ) );
+}
+
 bool send_fragments( peer &p )
 {
     sample_tcp( p );
@@ -387,24 +431,7 @@ bool send_fragments( peer &p )
     if( !p.channel.heartbeat() ) {
         return false;
     }
-    constexpr char digits[] = "0123456789abcdef";
-    for( int i = 0; i < 8 && p.out.size() <= limit / 2; ++i ) {
-        const auto packet = p.channel.next_packet();
-        if( packet.empty() ) {
-            break;
-        }
-        const auto proof = local.sign( transcript( p, packet, state.host ) );
-        if( proof.empty() ) {
-            return false;
-        }
-        p.out += "G4:" + proof + ":";
-        for( unsigned char byte : packet ) {
-            p.out += digits[byte >> 4];
-            p.out += digits[byte & 15];
-        }
-        p.out += '\n';
-    }
-    return true;
+    return encode_fragments( p, 8 );
 }
 
 bool read_fragment( peer &p, const std::string &frame )
@@ -447,14 +474,8 @@ peer *find_peer( const std::string &connection )
 
 bool exchange( peer &p )
 {
-    if( !p.out.empty() ) {
-        const int n = send( p.socket, p.out.data(), static_cast<int>( p.out.size() ), 0 );
-        if( n > 0 ) {
-            p.fast->tcp_up += n;
-            p.out.erase( 0, n );
-        } else if( n == 0 || !blocked() ) {
-            return false;
-        }
+    if( !flush_output( p ) ) {
+        return false;
     }
     // Leave room for a partial frame from the previous poll.
     char buf[limit];
@@ -1163,13 +1184,31 @@ bool send_message( const std::string &connection, fp3d_net::kind type, const std
             ++p->fast->frames;
         }
     }
-    return true;
+    return flush_control( *p );
 }
 
-std::optional<fp3d_net::message> receive_message( const std::string &connection )
+bool update_ready( const std::string &key )
+{
+    const auto *p = find_peer( key );
+    if( !p ) {
+        return false;
+    }
+    if( p->channel.has_received() ) {
+        return true;
+    }
+    auto &f = *p->fast;
+    std::lock_guard<std::mutex> guard( f.lock );
+    // A crowd can generate many actor batches per step. Only player corrections
+    // warrant interrupting a frame wait. Leave all packets for service().
+    return f.active() && std::any_of( f.inbox.begin(), f.inbox.end(), []( const auto &msg ) {
+        return msg.type == fast_kind::players;
+    } );
+}
+
+std::optional<fp3d_net::message> receive_message( const std::string &connection, bool command_only )
 {
     peer *p = find_peer( connection );
-    auto result = p ? p->channel.receive() : std::nullopt;
+    auto result = p ? p->channel.receive( command_only ) : std::nullopt;
     if( result && result->type == fp3d_net::kind::poses ) {
         std::lock_guard<std::mutex> guard( p->fast->lock );
         if( !p->fast->active() ) {
@@ -1602,6 +1641,10 @@ void tick()
                     break;
                 }
             }
+            if( guest.socket != INVALID_SOCKET && !guest.name.empty() && !flush_control( guest ) ) {
+                changed = true;
+                close_peer( guest );
+            }
         }
         if( changed ) {
             announce();
@@ -1659,6 +1702,9 @@ void tick()
                 return;
             }
         }
+        if( !state.pending && !flush_control( host ) ) {
+            drop( issue::room_timeout );
+        }
     }
 }
 #else
@@ -1676,7 +1722,8 @@ void set_identity_directory( const std::filesystem::path & ) {}
 bool kick( const std::string & ) { return false; }
 void reset() {}
 bool send_message( const std::string &, fp3d_net::kind, const std::string & ) { return false; }
-std::optional<fp3d_net::message> receive_message( const std::string & ) { return std::nullopt; }
+bool update_ready( const std::string & ) { return false; }
+std::optional<fp3d_net::message> receive_message( const std::string &, bool ) { return std::nullopt; }
 int latency_ms( const std::string & ) { return -1; }
 fp3d_net::traffic traffic_stats( const std::string & ) { return {}; }
 void tick() {}

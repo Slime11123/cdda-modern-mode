@@ -56,9 +56,11 @@ class channel
         static constexpr size_t poses_payload_limit = 160 * 1024;
         static constexpr size_t max_bytes = 2 * 1024 * 1024;
         bool enqueue( kind type, const std::string &data );
+        // Bounded immediate write, respecting both order and bulk progress.
+        int prompt_fragments() const;
         std::string next_packet();
         bool accept( std::string_view packet );
-        std::optional<message> receive();
+        std::optional<message> receive( bool command_only = false );
         bool has_received() const {
             return !received.empty();
         }

@@ -29,14 +29,6 @@ void render_native_monster_burst( const map &area, const tripoint_bub_ms &origin
 void share_combat_text( const Creature &source, const Creature &target, int damage,
                         game_message_type quality, const std::string &part, bool host_native );
 
-struct host_impact {
-    tripoint_abs_ms position;
-    int damage;
-    int hp;
-    int maximum;
-    std::chrono::steady_clock::time_point time;
-};
-const std::deque<host_impact> &host_impacts( std::chrono::steady_clock::time_point now );
 void record_creature_impact( const Creature &target, int damage, bool died = false,
                              const Creature *source = nullptr );
 }

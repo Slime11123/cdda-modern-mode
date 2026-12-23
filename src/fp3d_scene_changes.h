@@ -141,7 +141,7 @@ class scene_changes
 
         using sprite_key = std::tuple<tripoint_abs_ms, fp3d_snapshot::sprite_kind, std::string, std::string,
               std::uint64_t, std::optional<std::array<float, 2>>, bool, bool, int, float,
-              std::vector<std::pair<std::string, std::string>>>;
+              std::vector<std::pair<std::string, std::string>>, bool, bool, std::vector<std::string>>;
         using vehicle_pose = std::tuple<tripoint_abs_ms, std::array<float, 2>, float, int, int,
               float, float, float, float, float, int, bool, bool>;
         using part_key = std::tuple<tripoint_abs_ms, int, int, int, std::string, std::string,
@@ -170,7 +170,8 @@ class scene_changes
                 auto &list = s.kind == kind::field ? block.effects :
                              s.kind == kind::item || s.kind == kind::held_item ? block.objects : block.creatures;
                 list.emplace_back( s.position, s.kind, s.id, s.variant, s.creature_entity_id, s.realtime_offset,
-                                   s.multiple_items, s.revivable, s.field_intensity, s.elevation, s.overlays );
+                                   s.multiple_items, s.revivable, s.field_intensity, s.elevation, s.overlays,
+                                   s.alerted, s.bleeding, s.status_icons );
             };
             if( scene.held_item ) {
                 record_sprite( local, *scene.held_item );

@@ -6,6 +6,7 @@
 #include "fp3d_menu_demo.h"
 #include "fp3d_performance.h"
 #include "fp3d_vrm_catalog.h"
+#include "fp3d_pickup_preferences.h"
 #include "fp3d_survival_transparency.h"
 #include "fp3d_survival_zoom.h"
 #endif
@@ -2265,6 +2266,9 @@ void options_manager::add_options_interface()
              modern_option_text( "Set Tab survival menu background transparency. At 0% it is opaque. Text and icons stay clear.", "调整 Tab 生存菜单的背景透明度；0% 为不透明。文字和图标保持清晰。" ),
              fp3d_survival_transparency::minimum, fp3d_survival_transparency::maximum,
              fp3d_survival_transparency::default_value );
+        add( fp3d_pickup_preferences::option, page_id,
+             modern_option_text( "Expand containers by default when picking up items", "拾取时默认展开容器" ),
+             modern_option_text( "Applies to Quick Pickup and nearby items in the survival menu. Manual choices take priority.", "适用于简易拾取和生存菜单的附近物品。已手动展开或收起的容器保持原状态。" ), true );
         add( fp3d_survival_zoom::option, page_id,
              modern_option_text( "Survival Menu UI Scale", "生存菜单界面缩放" ),
              modern_option_text( "Saved zoom for the survival menu. You can also change it from the menu.", "保存生存菜单的缩放比例，也可直接在菜单内调整。" ),

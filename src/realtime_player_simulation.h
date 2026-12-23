@@ -201,6 +201,9 @@ class native_player_simulation : public simulation
                 double dx;
                 double dy;
                 std::chrono::milliseconds recovery;
+                std::string special;
+                mtype_id source_type;
+                int cost;
             };
             std::optional<swing> pending_melee;
             bool awaiting_rider = false;

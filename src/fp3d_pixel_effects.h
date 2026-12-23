@@ -3,6 +3,7 @@
 #define CATA_SRC_FP3D_PIXEL_EFFECTS_H
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <string>
@@ -61,38 +62,55 @@ struct storm_clock {
 };
 
 // Draw before the sprite so the feet cover the center of the shadow.
-inline void contact_shadow( SDL_Renderer *renderer, point pos, int w, int h )
+inline std::array<SDL_FRect, 3> shadow_strips( point pos, int w, int h )
 {
     const float unit = std::max( 1, w / 32 );
     const float x = pos.x + w / 2;
     const float y = pos.y + h - 3 * unit;
-    const SDL_FRect strips[] = {
+    return {{
         { x - 7 * unit, y - 2 * unit, 14 * unit, unit },
         { x - 10 * unit, y - unit, 20 * unit, 3 * unit },
         { x - 7 * unit, y + 2 * unit, 14 * unit, unit }
-    };
+    }};
+}
+
+inline void contact_shadow( SDL_Renderer *renderer, point pos, int w, int h )
+{
+    const auto strips = shadow_strips( pos, w, h );
     SDL_BlendMode mode = SDL_BLENDMODE_NONE;
     SDL_FColor old{};
     SDL_GetRenderDrawBlendMode( renderer, &mode );
     SDL_GetRenderDrawColorFloat( renderer, &old.r, &old.g, &old.b, &old.a );
     SDL_SetRenderDrawBlendMode( renderer, SDL_BLENDMODE_BLEND );
     SDL_SetRenderDrawColor( renderer, 5, 6, 19, 100 );
-    SDL_RenderFillRects( renderer, strips, 3 );
+    SDL_RenderFillRects( renderer, strips.data(), 3 );
     SDL_SetRenderDrawColorFloat( renderer, old.r, old.g, old.b, old.a );
     SDL_SetRenderDrawBlendMode( renderer, mode );
 }
+
+struct conditions {
+    weather_type_id weather_id;
+    int windspeed;
+    int winddirection;
+    bool lightning_active;
+    time_point turn;
+};
 
 class frame
 {
     public:
         frame( int w, int h, bool iso, int z, storm_clock &clock, bool title_demo ) :
+            frame( w, h, iso, z, clock, title_demo, { get_weather().weather_id, get_weather().windspeed,
+                   get_weather().winddirection, get_weather().lightning_active, calendar::turn } ) {}
+
+        frame( int w, int h, bool iso, int z, storm_clock &clock, bool title_demo,
+               const conditions &weather ) :
             width( w ), height( h ), isometric( iso ), now( SDL_GetTicks() ) {
             lighting = title_demo || get_option<bool>( "FP3D_2D_LIGHTING" );
             const bool tint = z >= 0 && ( title_demo || get_option<bool>( "FP3D_2D_TIME_TINT" ) );
             const bool animate = z >= 0 && ( title_demo || get_option<bool>( "ANIMATIONS" ) );
             const bool weather_fx = animate && ( title_demo || get_option<bool>( "FP3D_2D_WEATHER" ) );
             const bool lightning = animate && ( title_demo || get_option<bool>( "FP3D_2D_LIGHTNING" ) );
-            const auto &weather = get_weather();
             bool storm = false;
             if( ( weather_fx || lightning || lighting ) && z >= 0 && weather.weather_id.is_valid() ) {
                 const weather_type &type = *weather.weather_id;
@@ -102,13 +120,13 @@ class frame
                 storm = lightning && ( type.sound_category == weather_sound_category::thunder ||
                                         id == "afs_thunder" || id == "afs_lightning" );
                 if( weather_fx && id != "null" ) {
-                    select_weather( type );
+                    select_weather( type, weather.turn );
                 }
             }
             flash = clock.update( now, storm, sky.lightning );
             next_flash = clock.next;
             if( ( lighting || tint || sky_effect != weather_kind::none ) && z >= 0 ) {
-                const auto [azimuth, altitude] = sun_azimuth_altitude( calendar::turn );
+                const auto [azimuth, altitude] = sun_azimuth_altitude( weather.turn );
                 const float degrees = units::to_degrees( altitude );
                 const float east = -sin( azimuth );
                 const float south = cos( azimuth );
@@ -138,6 +156,13 @@ class frame
         // emitters enter this pass. The second pass also clips receivers to LOS.
         void add_source( map &here, const level_cache &cache, const tripoint_bub_ms &p ) {
             const float lum = cache.sm[p.x()][p.y()];
+            add_emitter( p.xy().raw(), lum, palette( source_palette( here, p, lum ) ), [&]( int i, int j ) {
+                return cache.transparency_cache[i][j] <= LIGHT_TRANSPARENCY_SOLID;
+            } );
+        }
+
+        template<typename Blocked>
+        void add_emitter( point p, float lum, SDL_FColor color, Blocked blocked ) {
             const float power = std::clamp( std::log2( 1.f + lum ) / 8.f, 0.f, 1.f );
             const float radius = .8f + 4.7f * power;
             const int limit = static_cast<int>( radius + .5f );
@@ -146,20 +171,20 @@ class frame
                 receivers.resize( MAPSIZE_X * MAPSIZE_Y );
             }
             const int index = sources.size();
-            sources.push_back( { p.x(), p.y(), 1.f / ( radius * radius ), strength,
-                                 source_color( here, p, lum ) } );
+            sources.push_back( { p.x, p.y, 1.f / ( radius * radius ), strength,
+                                 color } );
             const emitter &light = sources.back();
-            for( int x = std::max( 0, p.x() - limit ); x <= std::min( MAPSIZE_X - 1, p.x() + limit ); ++x ) {
-                for( int y = std::max( 0, p.y() - limit ); y <= std::min( MAPSIZE_Y - 1, p.y() + limit ); ++y ) {
+            for( int x = std::max( 0, p.x - limit ); x <= std::min( MAPSIZE_X - 1, p.x + limit ); ++x ) {
+                for( int y = std::max( 0, p.y - limit ); y <= std::min( MAPSIZE_Y - 1, p.y + limit ); ++y ) {
                     receiver &cell = receivers[x * MAPSIZE_Y + y];
                     // Include partially lit edges and keep the strongest two
                     // lights. Overlapping sources share a single draw layer.
-                    const float value = light.at( std::clamp( float( p.x() ), x - .5f, x + .5f ),
-                                                  std::clamp( float( p.y() ), y - .5f, y + .5f ) );
+                    const float value = light.at( std::clamp( float( p.x ), x - .5f, x + .5f ),
+                                                  std::clamp( float( p.y ), y - .5f, y + .5f ) );
                     if( value <= cell.second_weight || value < .01f ) {
                         continue;
                     }
-                    if( !light_path( cache, p.x(), p.y(), x, y ) ) {
+                    if( !light_path( blocked, p.x, p.y, x, y ) ) {
                         continue;
                     }
                     if( value > cell.weight ) {
@@ -182,6 +207,26 @@ class frame
             const int y = p.y();
             const bool outside = p.z() >= 0 && cache.outside_cache[x][y];
             const bool open = cache.transparent_cache_wo_fields[x][y];
+            const auto solid = [&]( int i, int j ) {
+                return i >= 0 && j >= 0 && i < MAPSIZE_X && j < MAPSIZE_Y &&
+                       !cache.transparent_cache_wo_fields[i][j] &&
+                       here.get_visibility( cache.visibility_cache[i][j],
+                                            here.get_visibility_variables_cache() ) == visibility_type::CLEAR;
+            };
+            const bool above = !isometric && y > 0 && cache.outside_cache[x][y - 1] &&
+                               cache.transparent_cache_wo_fields[x][y - 1] &&
+                               here.get_visibility( cache.visibility_cache[x][y - 1],
+                                       here.get_visibility_variables_cache() ) == visibility_type::CLEAR;
+            const float ambient = lighting ? here.ambient_light_at( p ) : 0.f;
+            add_cell( point( x, y ), here.get_abs( p ).xy(), base, outside, open, above,
+                      ambient, ambient - std::max( LIGHT_AMBIENT_LOW, cache.natural_light_level_cache ), solid );
+        }
+
+        template<typename Solid>
+        void add_cell( point local, point_abs_ms world, point base, bool outside, bool open,
+                       bool above, float ambient, float excess, Solid solid ) {
+            const int x = local.x;
+            const int y = local.y;
             const int left = base.x;
             const int top = base.y + ( isometric ? height - width / 2 : 0 );
             const int h = isometric ? width / 2 : height;
@@ -200,7 +245,6 @@ class frame
             wash( amber, outside ? 1.f : .3f );
             wash( blue, outside ? 1.f : .3f );
             if( lighting ) {
-                const float ambient = here.ambient_light_at( p );
                 if( !outside || daylight < 1.f ) {
                     const float dim = std::clamp( 1.f - ambient / 5.f, 0.f, 1.f );
                     wash( { .035f, .045f, .14f, dim * .14f } );
@@ -212,7 +256,6 @@ class frame
                 }
                 // Retain distant light and beams from the native light map.
                 // This continuous base also runs underneath local pools.
-                const float excess = ambient - std::max( LIGHT_AMBIENT_LOW, cache.natural_light_level_cache );
                 wash( { 1.f, .88f, .63f, .04f * std::clamp( excess / 30.f, 0.f, 1.f ) } );
                 const receiver cell = receivers.empty() ? receiver{} : receivers[x * MAPSIZE_Y + y];
                 if( cell.source >= 0 ) {
@@ -225,12 +268,6 @@ class frame
                     }
                 }
                 // Only cast from visible opaque neighbors, never from map memory.
-                const auto solid = [&]( int i, int j ) {
-                    return i >= 0 && j >= 0 && i < MAPSIZE_X && j < MAPSIZE_Y &&
-                           !cache.transparent_cache_wo_fields[i][j] &&
-                           here.get_visibility( cache.visibility_cache[i][j],
-                                                here.get_visibility_variables_cache() ) == visibility_type::CLEAR;
-                };
                 if( open && !isometric ) {
                     const int sx = outside ? source_x : -1;
                     const int sy = outside ? source_y : -1;
@@ -257,7 +294,6 @@ class frame
                 wash( { .74f, .84f, 1.f, flash * .43f } );
                 return;
             }
-            const auto world = here.get_abs( p );
             const uint32_t seed = mix( uint32_t( world.x() ) * 73856093u ^
                                        uint32_t( world.y() ) * 19349663u );
             wash( air, band( world.x(), world.y() ) );
@@ -265,13 +301,16 @@ class frame
             if( sky_effect == weather_kind::drops && open ) {
                 // Extend the fall through the row overhead only if it is also
                 // visible and exposed. Keep the impact anchored to this tile.
-                const bool above = !isometric && y > 0 && cache.outside_cache[x][y - 1] &&
-                                   cache.transparent_cache_wo_fields[x][y - 1] &&
-                                   here.get_visibility( cache.visibility_cache[x][y - 1],
-                                           here.get_visibility_variables_cache() ) == visibility_type::CLEAR;
                 drop( left, top, h, seed, above );
             } else if( open && sky_effect != weather_kind::cloud ) {
                 fleck( left, top, h, seed );
+            }
+        }
+
+        template<typename Draw>
+        void visit_quads( Draw draw_quad ) const {
+            for( size_t i = 0; i + 3 < vertices.size(); i += 4 ) {
+                draw_quad( vertices.data() + i );
             }
         }
 
@@ -316,7 +355,8 @@ class frame
         std::vector<receiver> receivers;
 
         // Use identity only to choose a palette, never to turn a light on.
-        static SDL_FColor source_color( map &here, const tripoint_bub_ms &p, float lum ) {
+    public:
+        static int source_palette( map &here, const tripoint_bub_ms &p, float lum ) {
             std::string id;
             for( const auto &entry : here.field_at( p ) ) {
                 if( entry.second.get_intensity_level().light_emitted >= lum ) {
@@ -342,31 +382,41 @@ class frame
                 return id.find( key ) != std::string::npos;
             };
             if( has( "biolum" ) || has( "firefly" ) || has( "alien" ) || has( "glowingbulb" ) ) {
-                return { .25f, 1.f, .73f, 1.f };
+                return 1;
             }
             if( has( "fire" ) || has( "flame" ) || has( "incendiary" ) || has( "lava" ) ||
                 has( "torch" ) || has( "candle" ) ) {
-                return { 1.f, .42f, .085f, 1.f };
+                return 2;
             }
             if( has( "electricity" ) || has( "plasma" ) || has( "glowstick" ) || has( "console" ) ) {
-                return { .27f, .72f, 1.f, 1.f };
+                return 3;
             }
             if( has( "tindalos" ) || has( "portal" ) ) {
-                return { .73f, .43f, 1.f, 1.f };
+                return 4;
             }
-            return { 1.f, .83f, .52f, 1.f };
+            return 0;
         }
 
+        static SDL_FColor palette( int index ) {
+            static constexpr SDL_FColor colors[] = {
+                { 1.f, .83f, .52f, 1.f },
+                { .25f, 1.f, .73f, 1.f },
+                { 1.f, .42f, .085f, 1.f },
+                { .27f, .72f, 1.f, 1.f },
+                { .73f, .43f, 1.f, 1.f }
+            };
+            return colors[index >= 0 && index < 5 ? index : 0];
+        }
+
+    private:
         // A sunlit tile on the other side of a wall can be bright in lm.
         // Test the short segment to this particular source before coloring it.
-        static bool light_path( const level_cache &cache, int x, int y, int tx, int ty ) {
+        template<typename Blocked>
+        static bool light_path( Blocked blocked, int x, int y, int tx, int ty ) {
             const int dx = std::abs( tx - x );
             const int dy = std::abs( ty - y );
             const int sx = tx > x ? 1 : -1;
             const int sy = ty > y ? 1 : -1;
-            const auto blocked = [&]( int i, int j ) {
-                return cache.transparency_cache[i][j] <= LIGHT_TRANSPARENCY_SOLID;
-            };
             int error = dy - dx;
             while( x != tx || y != ty ) {
                 if( error == 0 && blocked( x + sx, y ) && blocked( x, y + sy ) ) {
@@ -439,7 +489,7 @@ class frame
         std::vector<SDL_Vertex> vertices;
         std::vector<int> indices;
 
-        void select_weather( const weather_type &type ) {
+        void select_weather( const weather_type &type, time_point turn ) {
             const std::string &id = type.id.str();
             if( sky.particles == fp3d_weather::precipitation::anomaly ) {
                 sky_effect = weather_kind::portal;
@@ -465,7 +515,7 @@ class frame
                 air = { .07f, .12f, .21f, id == "blotted_sun" ? .44f : .17f };
             } else {
                 sky_effect = weather_kind::fair;
-                const bool moon = id == "moonlit_scenario_weather" || is_night( calendar::turn );
+                const bool moon = id == "moonlit_scenario_weather" || is_night( turn );
                 air = moon ? SDL_FColor{ .51f, .65f, .93f, .065f } :
                       type.sound_category == weather_sound_category::sunny ?
                       SDL_FColor{ 1.f, .84f, .47f, .07f } : SDL_FColor{ .69f, .85f, 1.f, .033f };
@@ -581,6 +631,23 @@ class frame
             }
         }
 };
+
+// Quantize the visible light map, not the identity of a carried or hidden light.
+// Low three bits are exposure, openness and beam obstruction.
+inline int sample_light( map &here, const level_cache &cache, const tripoint_bub_ms &p )
+{
+    const int x = p.x(), y = p.y();
+    const float ambient = here.ambient_light_at( p );
+    const float natural = std::max( LIGHT_AMBIENT_LOW, cache.natural_light_level_cache );
+    const int low = std::lround( std::clamp( ambient, 0.f, 5.f ) * 6 );
+    const int excess = std::lround( std::clamp( ambient - natural, 0.f, 30.f ) );
+    const float lum = cache.sm[x][y];
+    const int power = lum > 0 ? std::clamp( int( std::log2( 1.f + lum ) * 8 ), 1, 63 ) : 0;
+    const int color = power ? frame::source_palette( here, p, lum ) : 0;
+    return ( cache.outside_cache[x][y] ? 1 : 0 ) | ( cache.transparent_cache_wo_fields[x][y] ? 2 : 0 ) |
+           ( cache.transparency_cache[x][y] <= LIGHT_TRANSPARENCY_SOLID ? 4 : 0 ) |
+           ( low << 3 ) | ( excess << 8 ) | ( power << 13 ) | ( color << 19 );
+}
 
 } // namespace fp3d_pixel_effects
 #endif

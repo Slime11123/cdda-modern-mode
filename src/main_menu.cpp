@@ -39,6 +39,7 @@
 #include "fp3d_compositor.h"
 #if defined(TILES) && defined(ENABLE_FP3D)
 #include "fp3d_menu_startup.h"
+#include "fp3d_realtime_settings_ui.h"
 #include "fp3d_menu_demo.h"
 #include "fp3d_main_menu_buttons.h"
 #include "fp3d_save_preview.h"
@@ -1131,7 +1132,7 @@ static std::optional<host_selection> show_multiplayer_preview(
         const bool playing = !panel.join_flow.admitted.id.empty();
         const bool editing = ImGui::GetIO().WantTextInput ||
                              ImGui::IsPopupOpen( nullptr, ImGuiPopupFlags_AnyPopupId );
-        const auto action = input.handle_input( playing ? 12 : 33 );
+        const auto action = playing ? wait_for_guest_input( input ) : input.handle_input( 33 );
         if( playing ) {
             auto &world = panel.join_flow.world_view;
             if( !world.death_tick && world.menu && world.inventory &&
@@ -2787,6 +2788,58 @@ bool main_menu::load_character_tab( const std::string &worldname )
 #endif
 }
 
+#if defined(TILES) && defined(ENABLE_FP3D)
+static void edit_realtime_world( WORLD &world )
+{
+    using namespace fp3d_realtime_settings;
+    class settings_window : public cataimgui::window
+    {
+        public:
+            explicit settings_window( const world_simulation_settings &initial ) :
+                cataimgui::window( fp3d_ui::text( "Realtime settings", "现代实时设置" ),
+                                   ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoResize ),
+                draft( initial ) {}
+            world_simulation_settings draft;
+            result choice = result::editing;
+            cataimgui::bounds get_bounds() override {
+                const ImVec2 size = ImGui::GetMainViewport()->Size;
+                const float line = ImGui::GetFrameHeightWithSpacing();
+                return { -1.f, -1.f, std::min( size.x * .92f, line * 22.f ),
+                         std::min( size.y * .9f, line * 13.f ) };
+            }
+            void draw_controls() override {
+                if( choice == result::editing ) {
+                    choice = fp3d_realtime_settings::draw( draft );
+                }
+            }
+    } panel( world.simulation_settings() );
+    input_context input( "SAVE_BROWSER", keyboard_mode::keychar );
+    input.register_action( "QUIT" );
+    input.register_action( "ANY_INPUT" );
+    input.register_action( "MOUSE_MOVE" );
+    input.register_action( "SELECT" );
+    auto &trickle = ImGui::GetIO().ConfigInputTrickleEventQueue;
+    restore_on_out_of_scope restore_trickle( trickle );
+    trickle = true;
+    while( panel.get_is_open() ) {
+        ui_manager::redraw();
+        if( !panel.get_is_open() || panel.choice == result::cancel ) {
+            return;
+        }
+        if( panel.choice == result::save ) {
+            if( world.update_realtime_settings( panel.draft ) ) {
+                return;
+            }
+            panel.choice = result::editing;
+            popup( fp3d_ui::text( "Could not save world settings.", "无法保存世界设置。" ) );
+        }
+        if( input.handle_input( 33 ) == "QUIT" && !ImGui::GetIO().WantTextInput ) {
+            return;
+        }
+    }
+}
+#endif
+
 void main_menu::world_tab( const std::string &worldname )
 {
     // The legacy world tab passes an empty name for its Create World row.
@@ -2824,6 +2877,10 @@ void main_menu::world_tab( const std::string &worldname )
     mmenu.query();
     opt_val = mmenu.ret;
     if( opt_val == edit_realtime ) {
+#if defined(TILES) && defined(ENABLE_FP3D)
+        edit_realtime_world( *managed );
+        return;
+#else
         auto settings = managed->simulation_settings();
         int selected = 0;
         while( true ) {
@@ -2863,6 +2920,7 @@ void main_menu::world_tab( const std::string &worldname )
                 return;
             }
         }
+#endif
     }
     if( opt_val < 0 || static_cast<size_t>( opt_val ) >= vWorldSubItems.size() ) {
         return;

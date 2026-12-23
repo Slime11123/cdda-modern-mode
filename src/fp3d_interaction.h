@@ -66,6 +66,7 @@ bool execute_context_command( std::string_view command, const tripoint_bub_ms &p
                               avatar &you, map &here, bool realtime );
 bool has_pickup_storage( const map &here, const tripoint_bub_ms &p );
 bool browse_pickup_target( const map &here, const tripoint_bub_ms &p );
+bool prefer_pickup_on_interact( const map &here, const fp3d_targeting::target &target );
 bool quick_pickup( avatar &you, map &here, const tripoint_bub_ms &position,
                    bool targeted = false );
 std::vector<fp3d_quick_menu::entry> context_2d_entries( const tripoint_bub_ms &position,

@@ -51,6 +51,7 @@
 #include "point.h"
 #include "projectile.h"
 #include "realtime_collision.h"
+#include "realtime_creature_progress.h"
 #include "realtime_fling.h"
 #include "realtime_grab.h"
 #include "realtime_monster_motion.h"
@@ -365,6 +366,10 @@ bool leap_actor::call( monster &z ) const
         return false;    // Nowhere to leap!
     }
 
+    if( !allow_no_target &&
+        realtime::creature_progress::decision::prepare_special( z, z.attack_target(), move_cost ) ) {
+        return true;
+    }
     viewer &player_view = get_player_view();
     const tripoint_bub_ms chosen = random_entry( options );
     bool seen = player_view.sees( here, z ); // We can see them jump...
@@ -451,6 +456,12 @@ bool mon_spellcasting_actor::call( monster &mon ) const
         return false;
     }
 
+    avatar fake_player;
+    const int cost = spell_instance.casting_time( fake_player, true );
+    if( !spell_data.self && !allow_no_target &&
+        realtime::creature_progress::decision::prepare_special( mon, mon.attack_target(), cost ) ) {
+        return true;
+    }
     std::string target_name;
     if( const Creature *target_monster = get_creature_tracker().creature_at( target ) ) {
         target_name = target_monster->disp_name();
@@ -459,8 +470,7 @@ bool mon_spellcasting_actor::call( monster &mon ) const
     add_msg_if_player_sees( target, spell_instance.message(), mon.disp_name(),
                             spell_instance.name(), target_name );
 
-    avatar fake_player;
-    mon.mod_moves( -spell_instance.casting_time( fake_player, true ) );
+    mon.mod_moves( -cost );
 #if defined(TILES) && defined(ENABLE_FP3D)
     const bool arc = ( id == "shock_cone" || id == "shock_blast" ) &&
                      get_creature_tracker().continuous_projection() && !mon.is_hallucination() &&
@@ -605,7 +615,8 @@ Creature *melee_actor::find_target( monster &z ) const
             return nullptr;
         }
 
-    } else if( !z.is_adjacent( target, false ) ) {
+    } else if( !z.is_adjacent( target, false ) ||
+               ( get_creature_tracker().continuous_projection() && !z.in_melee_range( *target ) ) ) {
         return nullptr;
     }
 
@@ -1614,6 +1625,11 @@ bool melee_actor::call( monster &z ) const
         }
     }
 
+    // Grab, bite, pull and extended melee all share this point, after eligibility
+    // and before any effects, hit rolls, animations or movement.
+    if( realtime::creature_progress::decision::prepare_special( z, target, move_cost ) ) {
+        return true;
+    }
     z.mod_moves( -move_cost );
 
 #if defined(TILES) && defined(ENABLE_FP3D)
@@ -2237,6 +2253,13 @@ bool gun_actor::shoot( monster &z, const tripoint_bub_ms &target, const gun_mode
             sounds::sound( z.pos_bub(), 10, sounds::sound_t::combat, no_ammo_sound );
         }
         return false;
+    }
+    if( !z.friendly ) {
+        Creature *victim = z.attack_target();
+        if( victim && victim->pos_bub() == target &&
+            realtime::creature_progress::decision::prepare_special( z, victim, move_cost ) ) {
+            return true;
+        }
     }
     z.mod_moves( -move_cost );
     standard_npc tmp( _( "The " ) + z.name(), z.pos_bub(), {}, 8,

@@ -259,6 +259,9 @@ TEST_CASE( "fp3d_E_single_item_uses_native_automatic_pockets_and_keeps_charges",
         return !sprite.is_avatar;
     } ) == 1 );
     CHECK_FALSE( scene.sprites.front().multiple_items );
+    const auto tile_hit = fp3d_interaction::tile_target( p, you, here );
+    REQUIRE( tile_hit );
+    CHECK( fp3d_interaction::prefer_pickup_on_interact( here, *tile_hit ) );
     const auto target = fp3d_targeting::ray( scene, 0, 55 );
     REQUIRE( target );
     const auto before_time = calendar::turn;

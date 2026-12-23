@@ -13,6 +13,7 @@
 #include "cata_scope_helpers.h"
 #include "fp3d_input.h"
 #include "fp3d_attack_bar.h"
+#include "fp3d_peer_grid.h"
 #include "realtime_creature_progress.h"
 #include "fp3d_reload_ring.h"
 #include "fp3d_realtime_range.h"
@@ -43,6 +44,7 @@
 #include <stdexcept>
 #include <tuple>
 #include <unordered_set>
+#include <unordered_map>
 #include <variant>
 
 #include "action.h"
@@ -1513,7 +1515,7 @@ class pixel_water
             tiles( tiles ), width( w ), height( h ), iso( iso ), tick( SDL_GetTicks() / 80 ) {}
 
         void add( const SDL_Renderer_Ptr &renderer, const ter_t &terrain, const point_abs_ms &pos,
-                  point origin, lit_level light, bool night_vision ) {
+                  point origin, lit_level light, bool night_vision, ImDrawList *peer = nullptr ) {
             const std::string &id = terrain.id.str();
             const std::string &liquid = terrain.liquid_source_item_id.str();
             if( terrain.has_flag( ter_furn_flag::TFLAG_WATER_CUBE ) ||
@@ -1542,8 +1544,12 @@ class pixel_water
                     if( image ) {
                         const float x = origin.x;
                         const float y = origin.y;
-                        image->render_quad( renderer, {{ { x, y }, { x + width, y },
-                                { x + width, y + h }, { x, y + h } }}, bed_alpha );
+                        if( peer ) {
+                            image->draw_water_bed( *peer, origin, width, h, bed_alpha );
+                        } else {
+                            image->render_quad( renderer, {{ { x, y }, { x + width, y },
+                                    { x + width, y + h }, { x, y + h } }}, bed_alpha );
+                        }
                     }
                 }
             }
@@ -1559,6 +1565,11 @@ class pixel_water
                 const float right = origin.x + std::max( x0 * width / 32 + 1, x1 * width / 32 );
                 const float top = origin.y + y * h / 32;
                 const float bottom = top + std::max( 1, h / 32 );
+                if( peer ) {
+                    peer->AddRectFilled( { left, top }, { right, bottom },
+                                         ImGui::ColorConvertFloat4ToU32( { color.r, color.g, color.b, color.a } ) );
+                    return;
+                }
                 const int i = vertices.size();
                 vertices.push_back( { { left, top }, color, {} } );
                 vertices.push_back( { { right, top }, color, {} } );
@@ -2385,9 +2396,21 @@ void cata_tiles::draw( const point &dest, const tripoint_bub_ms &center, int wid
     void_draw_below_override();
     void_monster_override();
 
+    // Realtime interpolation redraws this pass at display frequency. Memory
+    // changes only at an authoritative step, so keep the completed pass while
+    // actors are being interpolated between steps.
+#if defined(ENABLE_FP3D)
+    static std::uint64_t last_memory_generation = 0;
+    const bool reuse_realtime_memory = get_creature_tracker().continuous_projection() &&
+                                       !fp3d_compositor::view_3d() &&
+                                       last_memory_generation == fp3d_realtime_2d_pose::presentation_generation;
+    last_memory_generation = fp3d_realtime_2d_pose::presentation_generation;
+#else
+    constexpr bool reuse_realtime_memory = false;
+#endif
     // The omniscient title camera never revisits offscreen tiles through player
     // memory. Keep normal on-screen drawing, but skip the second 121x121 pass.
-    for( int mem_y = min_visible.y; !title_demo && mem_y <= max_visible.y; mem_y++ ) {
+    for( int mem_y = min_visible.y; !title_demo && !reuse_realtime_memory && mem_y <= max_visible.y; mem_y++ ) {
         for( int mem_x = min_visible.x; mem_x <= max_visible.x; mem_x++ ) {
             const point colrow = player_to_tile( { mem_x, mem_y } );
             if( !skip_covered_map && is_isometric() && top_any_tile_range.contains( colrow ) ) {
@@ -2750,9 +2773,7 @@ void cata_tiles::draw_monster_health_bars()
         const float hp = std::clamp( static_cast<float>( target.get_hp() ) / target.get_hp_max(),
                                      0.f, 1.f );
         const int fill = std::clamp( static_cast<int>( std::ceil( hp * ( width - 2 ) ) ), 1, width - 2 );
-        const SDL_Color color = hp <= .25f ? SDL_Color{ 219, 70, 61, 255 } :
-                                hp <= .55f ? SDL_Color{ 237, 163, 62, 255 } :
-                                SDL_Color{ 105, 207, 123, 255 };
+        const SDL_Color color = fp3d_attack_bar::health_color( hp );
         geometry->rect( renderer, top_left, width, height, SDL_Color{ 22, 22, 23, 240 } );
         geometry->rect( renderer, top_left + point( 1, 1 ), fill, height - 2, color );
         if( !monster_health_redraw_at || expires < *monster_health_redraw_at ) {
@@ -3399,6 +3420,14 @@ void cata_tiles::set_disable_occlusion( const bool val )
     disable_occlusion = val;
 }
 
+static unsigned animated_tile_roll( const tile_type &tile, unsigned seed )
+{
+    const auto now = std::chrono::steady_clock::now().time_since_epoch();
+    const auto frame = std::chrono::duration_cast<std::chrono::milliseconds>( now ).count() / 17;
+    const int weight = tile.fg.get_weight() > 1 ? tile.fg.get_weight() : tile.bg.get_weight();
+    return weight > 0 ? ( frame + seed ) % weight : 0;
+}
+
 bool cata_tiles::draw_from_id_string_internal( const std::string &id, TILE_CATEGORY category,
         const std::string &subcategory, const tripoint_bub_ms &pos,
         int subtile, int rota, lit_level ll, int retract,
@@ -3821,22 +3850,7 @@ bool cata_tiles::draw_from_id_string_internal( const std::string &id, TILE_CATEG
 
         // idle tile animations:
         if( display_tile.animated ) {
-            // idle animations run during the user's turn, and the animation speed
-            // needs to be defined by the tileset to look good, so we use system clock:
-            std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
-            auto now_ms = std::chrono::time_point_cast<std::chrono::milliseconds>( now );
-            std::chrono::milliseconds value = now_ms.time_since_epoch();
-            // aiming roughly at the standard 60 frames per second:
-            int animation_frame = value.count() / 17;
-            // offset by log_rand so that everything does not blink at the same time:
-            animation_frame += loc_rand;
-            int frames_in_loop = display_tile.fg.get_weight();
-            if( frames_in_loop == 1 ) {
-                frames_in_loop = display_tile.bg.get_weight();
-            }
-            // loc_rand is actually the weighed index of the selected tile, and
-            // for animations the "weight" is the number of frames to show the tile for:
-            loc_rand = animation_frame % frames_in_loop;
+            loc_rand = animated_tile_roll( display_tile, loc_rand );
         }
     }
 
@@ -5195,6 +5209,47 @@ bool cata_tiles::draw_critter_sprite( const tripoint_bub_ms &p, lit_level ll, in
     Creature::Attitude attitude;
     Character &you = get_player_character();
 #if defined(ENABLE_FP3D)
+    struct realtime_visibility {
+        bool viewer_sees = false;
+        bool creature_cached = false;
+        bool creature_sees_viewer = false;
+    };
+    static std::unordered_map<std::uint64_t, realtime_visibility> visibility_memo;
+    static std::uint64_t visibility_generation = 0;
+    const bool memoize_visibility = realtime && pcritter &&
+                                    get_creature_tracker().continuous_projection() &&
+                                    !fp3d_compositor::view_3d() && pcritter->realtime_entity_id() != 0;
+    if( memoize_visibility && visibility_generation != fp3d_realtime_2d_pose::presentation_generation ) {
+        visibility_memo.clear();
+        visibility_generation = fp3d_realtime_2d_pose::presentation_generation;
+    }
+    bool viewer_sees = false;
+    if( memoize_visibility ) {
+        const auto id = pcritter->realtime_entity_id();
+        const auto found = visibility_memo.find( id );
+        if( found != visibility_memo.end() ) {
+            viewer_sees = found->second.viewer_sees;
+        } else {
+            viewer_sees = you.sees( here, *pcritter );
+            visibility_memo[id].viewer_sees = viewer_sees;
+        }
+    }
+#else
+    constexpr bool memoize_visibility = false;
+    bool viewer_sees = false;
+#endif
+    const auto creature_sees_viewer = [&]( const Creature &creature ) {
+        if( !memoize_visibility || creature.realtime_entity_id() == 0 ) {
+            return creature.sees( here, you );
+        }
+        auto &entry = visibility_memo[creature.realtime_entity_id()];
+        if( !entry.creature_cached ) {
+            entry.creature_sees_viewer = creature.sees( here, you );
+            entry.creature_cached = true;
+        }
+        return entry.creature_sees_viewer;
+    };
+#if defined(ENABLE_FP3D)
     const float lift = realtime && pcritter ?
                        fp3d_fling::sprite_scale * realtime::fling_queue::height( pcritter->realtime_entity_id() ) : 0.f;
     if( realtime && pcritter ) {
@@ -5236,7 +5291,7 @@ bool cata_tiles::draw_critter_sprite( const tripoint_bub_ms &p, lit_level ll, in
         }
         const Creature &critter = *pcritter;
 
-        if( !you.sees( here, critter ) ) {
+        if( !( memoize_visibility ? viewer_sees : you.sees( here, critter ) ) ) {
             const_dialogue d( get_const_talker_for( you ), get_const_talker_for( critter ) );
             enchant_cache::special_vision sees_with_special = you.enchantment_cache->get_vision( d );
             if( !sees_with_special.is_empty() ) {
@@ -5347,7 +5402,7 @@ bool cata_tiles::draw_critter_sprite( const tripoint_bub_ms &p, lit_level ll, in
                 }
 
                 draw_entity_with_overlays( *m, p, ll, height_3d );
-                sees_player = m->sees( here, you );
+                sees_player = creature_sees_viewer( *m );
                 attitude = m->attitude_to( you );
             }
         }
@@ -5393,7 +5448,7 @@ bool cata_tiles::draw_critter_sprite( const tripoint_bub_ms &p, lit_level ll, in
             if( pl->is_avatar() ) {
                 is_player = true;
             } else {
-                sees_player = pl->sees( here, you );
+                sees_player = creature_sees_viewer( *pl );
                 attitude = pl->attitude_to( you );
             }
         }
@@ -5634,10 +5689,32 @@ SDL_Texture_Ptr fp3d_multiplayer::inventory_snapshot::portrait_texture( const av
     return fp3d_materials::character_icon( context );
 }
 
+void texture::draw_water_bed( ImDrawList &list, point origin, int width, int height, float opacity ) const
+{
+    if( auto *tex = sdl_texture_ptr.get() ) {
+        const auto &r = srcrect;
+        list.AddImage( reinterpret_cast<ImTextureID>( tex ), { float( origin.x ), float( origin.y ) },
+                       { float( origin.x + width ), float( origin.y + height ) },
+                       { float( r.x ) / tex->w, float( r.y ) / tex->h },
+                       { float( r.x + r.w ) / tex->w, float( r.y + r.h ) / tex->h },
+                       IM_COL32( 255, 255, 255, int( 255 * opacity ) ) );
+    }
+}
+
+void cata_tiles::draw_peer_water( ImDrawList &list, const std::string &id, point_abs_ms world,
+                                  point screen, int size, lit_level light, bool night_vision ) const
+{
+    const ter_str_id terrain( id );
+    if( tileset_ptr && terrain.is_valid() && terrain->has_flag( ter_furn_flag::TFLAG_SWIMMABLE ) ) {
+        pixel_water water( *tileset_ptr, size, size, false );
+        water.add( renderer, *terrain, world, screen, light, night_vision, &list );
+    }
+}
+
 bool cata_tiles::draw_peer_tile( ImDrawList &list, const std::string &id, float x, float y,
                                  float size, bool left, lit_level light, bool night_vision,
                                  const ImVec2 *cursor, TILE_CATEGORY category, uint64_t entity_id,
-                                 int connections, int rotation_override ) const
+                                 int connections, int rotation_override, int walk_frame ) const
 {
     if( !tileset_ptr ) {
         return false;
@@ -5711,8 +5788,12 @@ bool cata_tiles::draw_peer_tile( ImDrawList &list, const std::string &id, float 
     }
     const float scale = size / std::max( 1, tileset_ptr->get_tile_width() );
     bool hit = false;
-    const unsigned roll = category == TILE_CATEGORY::MONSTER && entity_id && !tile.animated ?
-                          tile_variation::mix_seed( tile_variation::entity_seed( entity_id ) ) : 0;
+    unsigned roll = entity_id ? tile_variation::mix_seed( tile_variation::entity_seed( entity_id ) ) : 0;
+    if( tile.animated && ( tile.fg.size() > 1 || tile.bg.size() > 1 ) ) {
+        roll = animated_tile_roll( tile, roll );
+    } else if( category != TILE_CATEGORY::MONSTER ) {
+        roll = 0;
+    }
     const auto layer = [&]( const weighted_int_list<std::vector<int>> &images, bool foreground ) {
         const auto *indices = images.pick( roll );
         if( !indices || indices->empty() ) {
@@ -5729,13 +5810,72 @@ bool cata_tiles::draw_peer_tile( ImDrawList &list, const std::string &id, float 
         }
         auto *tex = sprite->sdl_texture_ptr.get();
         const auto &r = sprite->srcrect;
-        const float u = static_cast<float>( r.x ) / tex->w;
-        const float v = static_cast<float>( r.y ) / tex->h;
-        const float u2 = static_cast<float>( r.x + r.w ) / tex->w;
-        const float v2 = static_cast<float>( r.y + r.h ) / tex->h;
         const ImVec2 start( x + tile.offset.x * scale, y + tile.offset.y * scale );
         const ImVec2 end( start.x + r.w * tile.pixelscale * scale,
                           start.y + r.h * tile.pixelscale * scale );
+        float du = 0.f;
+        float dv = 0.f;
+        if( connections >= 0 && tile.pixelscale * scale > 1.f ) {
+            SDL_ScaleMode mode = SDL_SCALEMODE_NEAREST;
+            if( SDL_GetTextureScaleMode( tex, &mode ) && mode == SDL_SCALEMODE_LINEAR ) {
+                du = fp3d_peer_grid::linear_inset( r.w, end.x - start.x );
+                dv = fp3d_peer_grid::linear_inset( r.h, end.y - start.y );
+            }
+        }
+        const float u = ( r.x + du ) / tex->w;
+        const float v = ( r.y + dv ) / tex->h;
+        const float u2 = ( r.x + r.w - du ) / tex->w;
+        const float v2 = ( r.y + r.h - dv ) / tex->h;
+        if( foreground && walk_frame >= 0 && category == TILE_CATEGORY::MONSTER &&
+            tileset_ptr->find_tile_type( id ) == &tile ) {
+            using namespace fp3d_creature_walk;
+            const auto &pack = tileset_ptr->get_tileset_id();
+            int variant = 0;
+            if( is_ultica( pack ) || pack == "UNDEAD_PEOPLE_BASE" ) {
+                if( uses_silhouette( pack, id ) ) {
+                    const int species = ultica_species( id );
+                    variant = species && !tile.animated ? ultica_art( tileset_ptr, species, index ) : 0;
+                } else {
+                    variant = movement_profile( id );
+                    if( variant == 1 ) {
+                        variant = 0;
+                        if( images.size() == 35 ) {
+                            for( const auto &entry : images ) {
+                                ++variant;
+                                if( &entry.obj == indices ) {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            const auto *body = variant >= first_gait ? &movement_body( variant ) : nullptr;
+            if( variant && r.w == ( body ? body->width : 32 ) && r.h == ( body ? body->height : 32 ) ) {
+                ImVec2 points[4], uv[4];
+                int n = 0;
+                movement_mesh( variant, walk_frame, left, false, [&]( float a, float b, float px, float py ) {
+                    points[n] = { start.x + px * ( end.x - start.x ), start.y + py * ( end.y - start.y ) };
+                    uv[n] = { u + ( left ? 1.f - a : a ) * ( u2 - u ), v + b * ( v2 - v ) };
+                    if( ++n == 4 ) {
+                        list.AddImageQuad( reinterpret_cast<ImTextureID>( tex ), points[0], points[1],
+                                           points[2], points[3], uv[0], uv[1], uv[2], uv[3] );
+                        // Each piece is translated without scaling. Pick the same source pixel.
+                        if( cursor && cursor->x >= std::min( points[0].x, points[2].x ) &&
+                            cursor->x < std::max( points[0].x, points[2].x ) &&
+                            cursor->y >= std::min( points[0].y, points[2].y ) &&
+                            cursor->y < std::max( points[0].y, points[2].y ) ) {
+                            const float sx = a + ( cursor->x - points[3].x ) / ( end.x - start.x );
+                            const float sy = b + ( cursor->y - points[3].y ) / ( end.y - start.y );
+                            const auto *art = tileset_ptr->get_tile( index );
+                            hit = hit || ( art && art->opaque( left ? 1.f - sx : sx, sy ) );
+                        }
+                        n = 0;
+                    }
+                } );
+                return;
+            }
+        }
         if( cursor && cursor->x >= start.x && cursor->x < end.x &&
             cursor->y >= start.y && cursor->y < end.y ) {
             const float sx = ( cursor->x - start.x ) / ( end.x - start.x );

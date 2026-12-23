@@ -71,7 +71,7 @@ std::optional<respawn_choice> respawn_picker::poll( const respawn_targets &playe
         rows.push_back( { text( "Respawn", "复活" ),
                           fallback_start ? text( "Return near the position where you entered this session.",
                                                  "旧存档未记录出生点，返回本次进入世界时的位置附近。" ) :
-                          text( "Return near the world spawn with this character.", "使用原角色在世界出生点附近复活。" ),
+                          text( "Return to this character’s first spawn.", "返回这个角色首次进入存档时的出生位置。" ),
                           ACTION_NULL, "MP_RESPAWN" } );
         rows.push_back( { text( "New character", "新建角色" ),
                           text( "Create a separate save in this world. You can still load and revive this character.",
@@ -91,7 +91,7 @@ std::optional<respawn_choice> respawn_picker::poll( const respawn_targets &playe
                           text( "Respawn at world spawn", "在世界出生点重生" ),
                           fallback_start ? text( "No saved spawn point. Return to where the host opened this room.",
                                              "未记录出生点，返回房主开启本次房间时的位置。" ) :
-                          text( "Return to this world's starting location.", "返回本世界最初的出生位置。" ),
+                          text( "Return to this character’s first spawn.", "返回这个角色首次进入存档时的出生位置。" ),
                           ACTION_NULL, "MP_RESPAWN" } );
         rows.push_back( { text( "Respawn near a player", "在其他玩家附近重生" ),
                           near_hint, ACTION_NULL, "MP_NEARBY", !displayed.empty() } );

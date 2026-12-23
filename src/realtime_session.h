@@ -21,6 +21,7 @@ namespace realtime
 {
 
 class collision_map;
+class simulation;
 
 struct entity_id {
     std::uint64_t value = 0;
@@ -215,6 +216,9 @@ class local_transport : public transport
 {
     public:
         bool submit( command_envelope command ) override;
+        // Inspect without draining the queue or acknowledging any player.
+        bool has_input_edge( const simulation &authority, simulation_tick tick,
+                             std::uint64_t version ) const;
         std::vector<command_envelope> receive_commands() override;
         void publish( std::vector<game_event> events ) override;
         std::vector<game_event> receive_events() override;

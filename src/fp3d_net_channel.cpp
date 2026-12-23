@@ -87,6 +87,24 @@ bool channel::enqueue( kind type, const std::string &data )
     return true;
 }
 
+int channel::prompt_fragments() const
+{
+    if( sending[0].empty() ) {
+        return 0;
+    }
+    const auto &front = sending[0].front();
+    // A pose with HUD or equipment often spans more than one fragment.
+    // Finish small updates now, leaving large appearance transfers to tick().
+    const unsigned cap = front.type == kind::poses ? 3 : 1;
+    if( ( front.type != kind::command && front.type != kind::movement_sample &&
+          front.type != kind::interact && front.type != kind::poses && front.type != kind::pong ) ||
+        front.size > cap * fragment_bytes ) {
+        return 0;
+    }
+    const unsigned fragments = ( front.size - front.offset + fragment_bytes - 1 ) / fragment_bytes;
+    return sending[1].empty() ? fragments : std::min( fragments, 4u - std::min( urgent_run, 4u ) );
+}
+
 std::string channel::next_packet()
 {
     if( sending[0].empty() && sending[1].empty() ) {
@@ -186,9 +204,11 @@ bool channel::accept( std::string_view packet )
     return true;
 }
 
-std::optional<message> channel::receive()
+std::optional<message> channel::receive( bool command_only )
 {
-    if( received.empty() ) {
+    // A pre-step input poll must never skip an earlier interaction or menu action.
+    if( received.empty() || ( command_only && received.front().type != kind::movement_sample &&
+                              received.front().type != kind::command ) ) {
         return std::nullopt;
     }
     auto item = std::move( received.front() );

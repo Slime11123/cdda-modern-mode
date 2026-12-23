@@ -2,6 +2,10 @@
 
 #include "pixel_minimap.h"
 
+#if defined(ENABLE_FP3D)
+#include "fp3d_realtime_2d_pose.h"
+#endif
+
 #include <algorithm>
 #include <array>
 #include <bitset>
@@ -464,7 +468,9 @@ void pixel_minimap::set_screen_rect( const SDL_Rect &screen_rect, bool use_cache
         screen_clip_rect = fit_rect_inside( main_tex_clip_rect, screen_rect );
 
         main_tex = create_cache_texture( renderer, size_on_screen.x, size_on_screen.y );
+        terrain_tex = create_cache_texture( renderer, size_on_screen.x, size_on_screen.y );
         SDL_SetTextureScaleMode( main_tex.get(), SDL_SCALEMODE_LINEAR );
+        SDL_SetTextureScaleMode( terrain_tex.get(), SDL_SCALEMODE_LINEAR );
 
     } else {
         const point d( ( size_on_screen.x - screen_rect.w ) / 2, ( size_on_screen.y - screen_rect.h ) / 2 );
@@ -484,6 +490,7 @@ void pixel_minimap::set_screen_rect( const SDL_Rect &screen_rect, bool use_cache
         };
 
         main_tex = create_cache_texture( renderer, size_on_screen.x, size_on_screen.y );
+        terrain_tex = create_cache_texture( renderer, size_on_screen.x, size_on_screen.y );
     }
 
     cache.clear();
@@ -508,16 +515,33 @@ void pixel_minimap::reset()
     projector.reset();
     cache.clear();
     main_tex.reset();
+    terrain_tex.reset();
+    terrain_center.reset();
+    terrain_generation = 0;
     tex_pool.reset();
 }
 
 void pixel_minimap::render( const tripoint_bub_ms &center, SDL_Texture *output )
 {
+    std::uint64_t generation = 0;
+#if defined(ENABLE_FP3D)
+    generation = fp3d_realtime_2d_pose::presentation_generation;
+#endif
+    const bool redraw_terrain = !get_creature_tracker().continuous_projection() ||
+                                !terrain_center || *terrain_center != center ||
+                                terrain_generation != generation;
+    if( redraw_terrain ) {
+        SetRenderTarget( renderer, terrain_tex );
+        SetRenderDrawColor( renderer, pixel_minimap_r, pixel_minimap_g, pixel_minimap_b, pixel_minimap_a );
+        RenderClear( renderer );
+        render_cache( center );
+        terrain_center = center;
+        terrain_generation = generation;
+    }
     SetRenderTarget( renderer, main_tex );
     SetRenderDrawColor( renderer, pixel_minimap_r, pixel_minimap_g, pixel_minimap_b, pixel_minimap_a );
     RenderClear( renderer );
-
-    render_cache( center );
+    RenderCopy( renderer, terrain_tex, nullptr, nullptr );
     render_critters( center );
     blit( output );
 }

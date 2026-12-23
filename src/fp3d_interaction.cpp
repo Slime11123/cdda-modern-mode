@@ -428,7 +428,18 @@ bool prefer_pickup_on_interact( const map &here, const fp3d_targeting::target &t
     const auto tile = here.get_bub( target.position );
     if( target.type == fp3d_targeting::kind::creature || !here.inbounds( tile ) ||
         here.has_flag( ter_furn_flag::TFLAG_NO_PICKUP_ON_EXAMINE, tile ) ||
-        !browse_pickup_target( here, tile ) ) {
+        !here.maptile_at( tile ).get_item_count() ) {
+        return false;
+    }
+    // A single loose item is the direct E target in the realtime world. Bags,
+    // corpses and stacks still use their existing browse rules below.
+    const auto &top = here.maptile_at( tile ).get_uppermost_item();
+    const bool single_loose_item = here.maptile_at( tile ).get_item_count() == 1 &&
+                                   !top.is_container() && !top.is_corpse();
+    if( single_loose_item ) {
+        return true;
+    }
+    if( !browse_pickup_target( here, tile ) ) {
         return false;
     }
     if( !get_creature_tracker().continuous_projection() ) {
@@ -666,7 +677,6 @@ bool melee( avatar &you, map &here, const tripoint_bub_ms &p )
     }
     const int moves = you.get_moves();
     const int hp_before = critter->get_hp();
-    const int hp_maximum = critter->get_hp_max();
     const tripoint_abs_ms impact_position = critter->pos_abs();
     // Native combat directly: a stunned movement command could redirect to
     // another tile, displace a pet or walk after the selected creature dies.
@@ -689,7 +699,7 @@ bool melee( avatar &you, map &here, const tripoint_bub_ms &p )
     }
     const int damage = std::max( 0, hp_before - critter->get_hp() );
     if( critter->as_monster() && damage > 0 ) {
-        fp3d_compositor::record_hit( impact_position, damage, critter->get_hp(), hp_maximum );
+        fp3d_compositor::record_hit( impact_position, damage );
     }
     fp3d_compositor::melee_swing();
     return true;
@@ -1832,7 +1842,7 @@ bool fire( avatar &you, map &here )
             const auto &mon = entry.first;
             const int damage = std::max( 0, entry.second - mon->get_hp() );
             if( damage > 0 ) {
-                fp3d_compositor::record_hit( mon->pos_abs(), damage, mon->get_hp(), mon->get_hp_max() );
+                fp3d_compositor::record_hit( mon->pos_abs(), damage );
             }
         }
     }

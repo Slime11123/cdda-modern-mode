@@ -22,6 +22,7 @@
 #include "bodypart.h"
 #include "calendar.h"
 #include "cata_assert.h"
+#include "cata_scope_helpers.h"
 #include "cata_utility.h"
 #include "character.h"
 #include "character_id.h"
@@ -32,6 +33,7 @@
 #include "avatar.h"
 #include "realtime_regions.h"
 #include "realtime_collision.h"
+#include "realtime_creature_progress.h"
 #include "realtime_monster_motion.h"
 #include "realtime_monster_scope.h"
 #if defined(TILES) && defined(ENABLE_FP3D)
@@ -236,6 +238,37 @@ static const trait_id trait_PROF_POLICE( "PROF_POLICE" );
 static const trait_id trait_PROF_SWAT( "PROF_SWAT" );
 static const trait_id trait_THRESH_MARLOSS( "THRESH_MARLOSS" );
 static const trait_id trait_THRESH_MYCUS( "THRESH_MYCUS" );
+
+namespace
+{
+// Composite skills can invoke another attack internally. Keep the selected
+// opponent for that call only, without retaining pointers between frames.
+struct special_resolution {
+    monster *actor = nullptr;
+    Creature *victim = nullptr;
+};
+thread_local special_resolution resolving;
+} // namespace
+
+bool realtime::creature_progress::decision::resolve_special( monster &who, Creature &victim,
+        const std::string &key )
+{
+    const auto attack = who.type->special_attacks.find( key );
+    if( attack == who.type->special_attacks.end() || !who.can_act() ) {
+        return false;
+    }
+    // A vine's destination is its parent hub, never the creature it lashes.
+    if( key == "VINE" ) {
+        if( !who.in_melee_range( victim ) ) {
+            return false;
+        }
+    } else if( who.attack_target() != &victim ) {
+        return false;
+    }
+    const restore_on_out_of_scope<special_resolution> restore( resolving );
+    resolving = { &who, &victim };
+    return attack->second->call( who );
+}
 
 // shared utility functions
 static bool within_visual_range( monster *z, int max_range )
@@ -609,7 +642,11 @@ bool mattack::shriek( monster *z )
     }
 
     // It takes a while
-    z->mod_moves( -to_moves<int>( 1_seconds ) * 2.4 );
+    const int attack_moves = to_moves<int>( 1_seconds ) * 2.4;
+    if( realtime::creature_progress::decision::prepare_special( *z, target, attack_moves ) ) {
+        return true;
+    }
+    z->mod_moves( -attack_moves );
     sounds::sound( z->pos_bub(), 50, sounds::sound_t::alert, _( "a terrible shriek!" ), false, "shout",
                    "shriek" );
     return true;
@@ -629,8 +666,12 @@ bool mattack::shriek_alert( monster *z )
         !z->sees( here, *target ) ) {
         return false;
     }
+    const int attack_moves = to_moves<int>( 1_seconds ) * 1.5;
+    if( realtime::creature_progress::decision::prepare_special( *z, target, attack_moves ) ) {
+        return true;
+    }
     add_msg_if_player_sees( *z, _( "The %s begins shrieking!" ), z->name() );
-    z->mod_moves( -to_moves<int>( 1_seconds ) * 1.5 );
+    z->mod_moves( -attack_moves );
     sounds::sound( z->pos_bub(), 120, sounds::sound_t::alert, _( "a piercing wail!" ), false, "shout",
                    "wail" );
     z->add_effect( effect_shrieking, 1_minutes );
@@ -659,6 +700,9 @@ bool mattack::shriek_stun( monster *z )
         return false;
     }
 
+    if( realtime::creature_progress::decision::prepare_special( *z, target, 100 ) ) {
+        return true;
+    }
     units::angle target_angle = coord_to_angle( z->pos_bub(), target->pos_bub() );
     units::angle cone_angle = 20_degrees;
     creature_tracker &creatures = get_creature_tracker();
@@ -732,7 +776,11 @@ bool mattack::acid( monster *z )
         return false;
     }
     // It takes a while
-    z->mod_moves( -to_moves<int>( 3_seconds ) );
+    const int attack_moves = to_moves<int>( 3_seconds );
+    if( realtime::creature_progress::decision::prepare_special( *z, target, attack_moves ) ) {
+        return true;
+    }
+    z->mod_moves( -attack_moves );
     sounds::sound( z->pos_bub(), 4, sounds::sound_t::combat, _( "a spitting noise." ), false, "misc",
                    "spitting" );
 
@@ -788,7 +836,11 @@ bool mattack::acid_barf( monster *z )
         return false;
     }
 
-    z->mod_moves( -to_moves<int>( 1_seconds ) * 0.8 );
+    const int attack_moves = to_moves<int>( 1_seconds ) * 0.8;
+    if( realtime::creature_progress::decision::prepare_special( *z, target, attack_moves ) ) {
+        return true;
+    }
+    z->mod_moves( -attack_moves );
     // Make sure it happens before uncanny dodge
 #if defined(TILES) && defined(ENABLE_FP3D)
     if( native_skill( *z, "ACID_BARF", realtime::audited_monster_effect::splash ) ) {
@@ -883,7 +935,11 @@ bool mattack::shockstorm( monster *z )
     }
 
     // It takes a while
-    z->mod_moves( -to_moves<int>( 1_seconds ) * 0.5 );
+    const int attack_moves = to_moves<int>( 1_seconds ) * 0.5;
+    if( realtime::creature_progress::decision::prepare_special( *z, target, attack_moves ) ) {
+        return true;
+    }
+    z->mod_moves( -attack_moves );
 
     if( seen ) {
         game_message_type msg_type = target->is_avatar() ? m_bad : m_neutral;
@@ -916,6 +972,9 @@ bool mattack::shockstorm( monster *z )
 bool mattack::shocking_reveal( monster *z )
 {
     shockstorm( z );
+    if( realtime::creature_progress::decision::deferred( *z ) ) {
+        return true;
+    }
     const translation WHAT_A_SCOOP = SNIPPET.random_from_category( "clickbait" ).value_or(
                                          translation() );
     sounds::sound( z->pos_bub(), 10, sounds::sound_t::alert,
@@ -969,6 +1028,9 @@ bool mattack::pull_metal_weapon( monster *z )
             if( !weapon->has_flag( flag_NO_UNWIELD ) && metal_portion ) {
                 const float wp_skill = foe->get_skill_level( skill_melee );
                 // It takes a while
+                if( realtime::creature_progress::decision::prepare_special( *z, target, att_cost_pull ) ) {
+                    return true;
+                }
                 z->mod_moves( -att_cost_pull );
                 int success = 100;
                 ///\Grip strength increases resistance to pull_metal_weapon special attack
@@ -1026,7 +1088,11 @@ bool mattack::boomer( monster *z )
 
     std::vector<tripoint_bub_ms> line = here.find_clear_path( z->pos_bub(), target->pos_bub() );
     // It takes a while
-    z->mod_moves( -to_moves<int>( 1_seconds ) * 2.5 );
+    const int attack_moves = to_moves<int>( 1_seconds ) * 2.5;
+    if( realtime::creature_progress::decision::prepare_special( *z, target, attack_moves ) ) {
+        return true;
+    }
+    z->mod_moves( -attack_moves );
     Character &player_character = get_player_character();
     bool u_see = player_character.sees( here, *z );
     if( u_see ) {
@@ -1075,7 +1141,11 @@ bool mattack::boomer_glow( monster *z )
 
     std::vector<tripoint_bub_ms> line = here.find_clear_path( z->pos_bub(), target->pos_bub() );
     // It takes a while
-    z->mod_moves( -to_moves<int>( 1_seconds ) * 2.5 );
+    const int attack_moves = to_moves<int>( 1_seconds ) * 2.5;
+    if( realtime::creature_progress::decision::prepare_special( *z, target, attack_moves ) ) {
+        return true;
+    }
+    z->mod_moves( -attack_moves );
     Character &player_character = get_player_character();
     bool u_see = player_character.sees( here,  *z );
     if( u_see ) {
@@ -1297,7 +1367,11 @@ bool mattack::smash( monster *z )
     }
 
     // Costs lots of moves to give you a little bit of a chance to get away.
-    z->mod_moves( -to_moves<int>( 4_seconds ) );
+    const int attack_moves = to_moves<int>( 4_seconds );
+    if( realtime::creature_progress::decision::prepare_special( *z, target, attack_moves ) ) {
+        return true;
+    }
+    z->mod_moves( -attack_moves );
 
     // Can we dodge the attack? Uses player dodge function % chance (melee.cpp)
     if( target->dodge_check( z ) ) {
@@ -1540,7 +1614,16 @@ bool mattack::vine( monster *z )
     z->mod_moves( -to_moves<int>( 1_seconds ) );
     for( const tripoint_bub_ms &dest : here.points_in_radius( z->pos_bub(), 1 ) ) {
         Creature *critter = creatures.creature_at( dest );
+        if( resolving.actor == z ) {
+            if( resolving.victim->pos_bub( here ) != dest ) {
+                continue;
+            }
+            critter = resolving.victim;
+        }
         if( critter != nullptr && z->attitude_to( *critter ) == Creature::Attitude::HOSTILE ) {
+            if( realtime::creature_progress::decision::prepare_special( *z, critter, to_moves<int>( 1_seconds ) ) ) {
+                return true;
+            }
 #if defined(TILES) && defined(ENABLE_FP3D)
             if( native_skill( *z, "VINE", realtime::audited_monster_effect::lash ) ) {
                 fp3d_multiplayer::render_native_strike( get_map(), z->pos_bub(), critter->pos_bub(),
@@ -1573,6 +1656,9 @@ bool mattack::vine( monster *z )
             }
         }
     }
+    if( resolving.actor == z ) {
+        return false;
+    }
     // Calculate distance from nearest hub
     int dist_from_hub = rl_dist( z->pos_abs(), z->get_dest() );
     if( dist_from_hub > 20 || vine_neighbors > 5 || one_in( 7 - vine_neighbors ) ||
@@ -1604,7 +1690,11 @@ bool mattack::spit_sap( monster *z )
         return false;
     }
 
-    z->mod_moves( -to_moves<int>( 1_seconds ) * 1.5 );
+    const int attack_moves = to_moves<int>( 1_seconds ) * 1.5;
+    if( realtime::creature_progress::decision::prepare_special( *z, target, attack_moves ) ) {
+        return true;
+    }
+    z->mod_moves( -attack_moves );
 
     projectile proj;
     proj.speed = 10;
@@ -1826,9 +1916,12 @@ bool mattack::fungus_big_blossom( monster *z )
 bool mattack::fungus_inject( monster *z )
 {
     map &here = get_map();
-    // For faster copy+paste
-    Creature *target = &get_player_character();
-    Character &player_character = get_player_character();
+    Creature *target = get_creature_tracker().continuous_projection() ?
+                       z->attack_target() : &get_player_character();
+    if( !target || !target->is_avatar() ) {
+        return false;
+    }
+    Character &player_character = *target->as_character();
     if( rl_dist( z->pos_bub(), player_character.pos_bub() ) > 1 ) {
         return false;
     }
@@ -1850,8 +1943,12 @@ bool mattack::fungus_inject( monster *z )
         // only attacks player_character but the monster is friendly.
         return true;
     }
+    const int attack_moves = to_moves<int>( 1_seconds ) * 1.5;
+    if( realtime::creature_progress::decision::prepare_special( *z, target, attack_moves ) ) {
+        return true;
+    }
     add_msg( m_warning, _( "The %s jabs at you with a needlelike point!" ), z->name() );
-    z->mod_moves( -to_moves<int>( 1_seconds ) * 1.5 );
+    z->mod_moves( -attack_moves );
 
     bodypart_id hit = target->get_random_body_part();
     damage_instance dam_inst = damage_instance( damage_cut, rng( 5, 11 ) );
@@ -1904,11 +2001,15 @@ bool mattack::fungus_bristle( monster *z )
         return false;
     }
 
+    const int attack_moves = to_moves<int>( 1_seconds ) * 1.5;
+    if( realtime::creature_progress::decision::prepare_special( *z, target, attack_moves ) ) {
+        return true;
+    }
     game_message_type msg_type = target->is_avatar() ? m_warning : m_neutral;
 
     add_msg( msg_type, _( "The %1$s swipes at %2$s with a barbed tendril!" ), z->name(),
              target->disp_name() );
-    z->mod_moves( -to_moves<int>( 1_seconds ) * 1.5 );
+    z->mod_moves( -attack_moves );
 
     bodypart_id hit = target->get_random_body_part();
     damage_instance dam_inst = damage_instance( damage_cut, rng( 7, 16 ) );
@@ -2498,7 +2599,11 @@ bool mattack::para_sting( monster *z )
         return false;
     }
 
-    z->mod_moves( -to_moves<int>( 1_seconds ) * 1.5 );
+    const int attack_moves = to_moves<int>( 1_seconds ) * 1.5;
+    if( realtime::creature_progress::decision::prepare_special( *z, target, attack_moves ) ) {
+        return true;
+    }
+    z->mod_moves( -attack_moves );
 
     damage_instance dam = damage_instance();
     dam.add_damage( damage_stab, 6, 8, 0.8, 1 );
@@ -2637,7 +2742,8 @@ bool mattack::nurse_operate( monster *z )
     for( Creature *critter : here.get_creatures_in_radius( z->pos_bub(), 6 ) ) {
         Character *tmp_player = dynamic_cast< Character *>( critter );
         // No need to scan players we can't reach
-        if( tmp_player != nullptr && z->sees( here, *tmp_player ) &&
+        if( tmp_player != nullptr && ( resolving.actor != z || resolving.victim == tmp_player ) &&
+            z->sees( here, *tmp_player ) &&
             here.clear_path( z->pos_bub(), tmp_player->pos_bub(), 10, 0, 100 ) ) {
             if( tmp_player->has_any_bionic() ) {
                 if( rl_dist( z->pos_abs(), tmp_player->pos_abs() ) < rl_dist( z->pos_bub(), tmp_pos ) ) {
@@ -2893,6 +2999,9 @@ bool mattack::tazer( monster *z )
         return false;
     }
 
+    if( realtime::creature_progress::decision::prepare_special( *z, target, 200 ) ) {
+        return true;
+    }
 #if defined(TILES) && defined(ENABLE_FP3D)
     if( native_skill( *z, "TAZER", realtime::audited_monster_effect::shock ) ) {
         fp3d_multiplayer::render_native_strike( get_map(), z->pos_bub(), target->pos_bub(),
@@ -3168,6 +3277,9 @@ bool mattack::copbot( monster *z )
                   foe->get_wielded_item()->typeId() == itype_e_handcuffs;
     // Taze first, then ask questions (simplifies later checks for non-humans)
     if( !cuffed && z->is_adjacent( target, true ) ) {
+        if( realtime::creature_progress::decision::prepare_special( *z, target, to_moves<int>( 2_seconds ) ) ) {
+            return true;
+        }
         taze( z, target );
         return true;
     }
@@ -3396,9 +3508,13 @@ bool mattack::flesh_golem( monster *z )
         // No attacking through floor, even if we can see the target somehow
         return false;
     }
+    const int attack_moves = to_moves<int>( 1_seconds );
+    if( realtime::creature_progress::decision::prepare_special( *z, target, attack_moves ) ) {
+        return true;
+    }
     add_msg_if_player_sees( *z, _( "The %1$s swings a massive claw at %2$s!" ),
                             z->name(), target->disp_name() );
-    z->mod_moves( -to_moves<int>( 1_seconds ) );
+    z->mod_moves( -attack_moves );
 
     bodypart_id hit = target->get_random_body_part();
     damage_instance dam_inst = damage_instance( damage_bash, rng( 5, 10 ) );
@@ -3533,7 +3649,11 @@ bool mattack::lunge( monster *z )
         return false;
     }
 
-    z->mod_moves( -to_moves<int>( 1_seconds ) );
+    const int attack_moves = to_moves<int>( 1_seconds );
+    if( realtime::creature_progress::decision::prepare_special( *z, target, attack_moves ) ) {
+        return true;
+    }
+    z->mod_moves( -attack_moves );
 
     bodypart_id hit = target->get_random_body_part();
     damage_instance dam_inst = damage_instance( damage_bash, rng( 3, 7 ) );
@@ -4037,7 +4157,11 @@ bool mattack::evolve_kill_strike( monster *z )
         return false;
     }
 
-    z->mod_moves( -to_moves<int>( 1_seconds ) );
+    const int attack_moves = to_moves<int>( 1_seconds );
+    if( realtime::creature_progress::decision::prepare_special( *z, target, attack_moves ) ) {
+        return true;
+    }
+    z->mod_moves( -attack_moves );
 
     damage_instance damage( z->type->melee_damage );
     damage.mult_damage( 1.33f );
@@ -4230,9 +4354,13 @@ bool mattack::flesh_tendril( monster *z )
         return true;
     }
 
-    if( ( distance_to_target == 2 || distance_to_target == 3 ) && one_in( 4 ) ) {
+    if( ( distance_to_target == 2 || distance_to_target == 3 ) &&
+        ( resolving.actor == z || one_in( 4 ) ) ) {
         //it pulls you towards itself and then knocks you away
         bool pulled = z->type->special_attacks.at( "ranged_pull" )->call( *z );
+        if( realtime::creature_progress::decision::deferred( *z ) ) {
+            return true;
+        }
         if( pulled && one_in( 4 ) ) {
             sounds::sound( z->pos_bub(), MAX_VIEW_DISTANCE, sounds::sound_t::alarm, _( "a deafening roar!" ),
                            false, "shout",
@@ -4242,6 +4370,9 @@ bool mattack::flesh_tendril( monster *z )
     }
 
     if( distance_to_target <= 1 ) {
+        if( realtime::creature_progress::decision::prepare_special( *z, target, 100 ) ) {
+            return true;
+        }
         if( one_in( 8 ) ) {
 #if defined(TILES) && defined(ENABLE_FP3D)
             if( native_skill( *z, "FLESH_TENDRIL", realtime::audited_monster_effect::lash ) ) {
@@ -4277,6 +4408,9 @@ bool mattack::bio_op_random_biojutsu( monster *z )
         return false;
     }
 
+    if( realtime::creature_progress::decision::prepare_special( *z, target, 100 ) ) {
+        return true;
+    }
     Character *foe = dynamic_cast< Character * >( target );
 
     do {
@@ -4321,13 +4455,17 @@ bool mattack::bio_op_takedown( monster *z )
         return false;
     }
 
+    const int attack_moves = to_moves<int>( 1_seconds );
+    if( realtime::creature_progress::decision::prepare_special( *z, target, attack_moves ) ) {
+        return true;
+    }
     bool seen = get_player_view().sees( here, *z );
     Character *foe = dynamic_cast< Character * >( target );
     if( seen ) {
         add_msg( _( "The %1$s mechanically grabs at %2$s!" ), z->name(),
                  target->disp_name() );
     }
-    z->mod_moves( -to_moves<int>( 1_seconds ) );
+    z->mod_moves( -attack_moves );
 
     // Can we dodge the attack? Uses player dodge function % chance (melee.cpp)
     if( target->dodge_check( z ) ) {
@@ -4431,6 +4569,10 @@ bool mattack::bio_op_impale( monster *z )
         return false;
     }
 
+    const int attack_moves = to_moves<int>( 1_seconds );
+    if( realtime::creature_progress::decision::prepare_special( *z, target, attack_moves ) ) {
+        return true;
+    }
 #if defined(TILES) && defined(ENABLE_FP3D)
     if( native_skill( *z, "BIO_OP_IMPALE", realtime::audited_monster_effect::impale ) ) {
         fp3d_multiplayer::render_native_strike( get_map(), z->pos_bub(), target->pos_bub(),
@@ -4443,7 +4585,7 @@ bool mattack::bio_op_impale( monster *z )
         add_msg( _( "The %1$s mechanically lunges at %2$s!" ), z->name(),
                  target->disp_name() );
     }
-    z->mod_moves( -to_moves<int>( 1_seconds ) );
+    z->mod_moves( -attack_moves );
 
     // Can we dodge the attack? Uses player dodge function % chance (melee.cpp)
     if( target->dodge_check( z ) ) {
@@ -4525,11 +4667,15 @@ bool mattack::bio_op_disarm( monster *z )
         return false;
     }
 
+    const int attack_moves = to_moves<int>( 1_seconds );
+    if( realtime::creature_progress::decision::prepare_special( *z, target, attack_moves ) ) {
+        return true;
+    }
     if( seen ) {
         add_msg( _( "The %1$s mechanically reaches for %2$s!" ), z->name(),
                  target->disp_name() );
     }
-    z->mod_moves( -to_moves<int>( 1_seconds ) );
+    z->mod_moves( -attack_moves );
 
     // Can we dodge the attack? Uses player dodge function % chance (melee.cpp)
     if( target->dodge_check( z ) ) {
@@ -4577,6 +4723,9 @@ bool mattack::suicide( monster *z )
     Creature *target = z->attack_target();
     if( !within_target_range( z, target, 2 ) ) {
         return false;
+    }
+    if( realtime::creature_progress::decision::prepare_special( *z, target, 100 ) ) {
+        return true;
     }
     z->die( &here, z );
 
@@ -4761,6 +4910,9 @@ static int grenade_helper( monster *const z, Creature *const target, const int d
         return -1;
     }
 
+    if( realtime::creature_progress::decision::prepare_special( *z, target, moves ) ) {
+        return 1;
+    }
     // Grab all attacks that pass their chance check
     weighted_float_list<itype_id> possible_attacks;
     for( const std::pair<const itype_id, int> &amm : z->ammo ) {
@@ -4824,10 +4976,9 @@ bool mattack::grenadier( monster *const z )
     grenades[itype_bot_c4_hack].message = _( "The %s buzzes and deploys a C-4 hack!" );
     grenades[itype_bot_c4_hack].chance = 8;
 
-    // Only can actively target the player right now. Once we have the ability to grab targets that we aren't
-    // actively attacking change this to use that instead.
-    Creature *const target = static_cast<Creature *>( &get_player_character() );
-    if( z->attitude_to( *target ) == Creature::Attitude::FRIENDLY ) {
+    Creature *const target = get_creature_tracker().continuous_projection() ?
+                             z->attack_target() : &get_player_character();
+    if( !target || !target->is_avatar() || z->attitude_to( *target ) == Creature::Attitude::FRIENDLY ) {
         return false;
     }
     int ret = grenade_helper( z, target, 30, 60, grenades );
@@ -4857,10 +5008,9 @@ bool mattack::grenadier_elite( monster *const z )
         _( "A klaxon blares from %s as it deploys a mininuke hack!" );
     grenades[itype_bot_mininuke_hack].chance = 50;
 
-    // Only can actively target the player right now. Once we have the ability to grab targets that we aren't
-    // actively attacking change this to use that instead.
-    Creature *const target = static_cast<Creature *>( &get_player_character() );
-    if( z->attitude_to( *target ) == Creature::Attitude::FRIENDLY ) {
+    Creature *const target = get_creature_tracker().continuous_projection() ?
+                             z->attack_target() : &get_player_character();
+    if( !target || !target->is_avatar() || z->attitude_to( *target ) == Creature::Attitude::FRIENDLY ) {
         return false;
     }
     int ret = grenade_helper( z, target, 30, 60, grenades );

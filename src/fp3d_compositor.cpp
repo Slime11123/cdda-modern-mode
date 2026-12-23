@@ -484,9 +484,6 @@ bool swing_pending = false;
 bool thrust_swing = false;
 struct recent_hit_record {
     tripoint_abs_ms position;
-    int damage = 0;
-    int hp = 0;
-    int maximum = 0;
     unsigned at = 0;
 };
 std::vector<recent_hit_record> recent_hits;
@@ -2377,7 +2374,11 @@ bool context_dropdown_open()
 
 bool uses_hud()
 {
-    if( !requested() ) {
+    // The original 2D control profile owns the native inventory, pickup and
+    // interaction routes even when the persisted UI style is still "auto".
+    // Keep this decision shared by solo and peer sessions so a stale style
+    // option cannot reopen the modern HUD in classic mode.
+    if( !requested() || controls() == fp3d_input::mode::original_2d ) {
         return false;
     }
     const auto style = get_option<std::string>( "FP3D_UI_STYLE" );
@@ -2419,7 +2420,9 @@ bool realtime_panel_active()
 
 scoped_native_modal_hud::scoped_native_modal_hud( bool enable ) : previous( native_modal_hud )
 {
-    if( enable && !previous && in_world ) {
+    // An achievement can interrupt another dialog. Each scope owns its caller's
+    // context, including the 2D guest viewport hosted by SAVE_BROWSER.
+    if( enable && ( in_world || peer_session ) ) {
         restore = active_input_category;
     }
     native_modal_hud = previous || enable;
@@ -2430,7 +2433,7 @@ scoped_native_modal_hud::~scoped_native_modal_hud()
     native_modal_hud = previous;
     // A nested confirmation can consume the last input event before a long
     // activity. The realtime loop may not poll another DEFAULTMODE event.
-    if( in_world && !restore.empty() && restore != active_input_category ) {
+    if( ( in_world || peer_session ) && !restore.empty() && restore != active_input_category ) {
         set_input_context( restore );
     }
 }
@@ -4473,7 +4476,7 @@ void record_monster_hit( fp3d_monster_hit::identity actor, bool killed )
     }
 }
 
-void record_hit( const tripoint_abs_ms &position, int damage, int hp, int maximum )
+void record_hit( const tripoint_abs_ms &position, int damage )
 {
     if( !view_3d() || damage <= 0 ) {
         return;
@@ -4485,7 +4488,7 @@ void record_hit( const tripoint_abs_ms &position, int damage, int hp, int maximu
     if( recent_hits.size() >= 8 ) {
         recent_hits.erase( recent_hits.begin() );
     }
-    recent_hits.push_back( { position, damage, std::max( 0, hp ), std::max( 1, maximum ), now } );
+    recent_hits.push_back( { position, now } );
 }
 
 float hit_flash( const tripoint_abs_ms &position )
@@ -4497,19 +4500,6 @@ float hit_flash( const tripoint_abs_ms &position )
         }
     }
     return 0.0f;
-}
-
-std::optional<hit_feedback> latest_hit()
-{
-    if( recent_hits.empty() ) {
-        return std::nullopt;
-    }
-    const auto &last = recent_hits.back();
-    const unsigned elapsed = SDL_GetTicks() - last.at;
-    if( elapsed >= 1250 ) {
-        return std::nullopt;
-    }
-    return hit_feedback{ last.damage, last.hp, last.maximum, elapsed / 1250.0f };
 }
 
 void melee_swing()
@@ -5152,10 +5142,7 @@ static void draw_monster_bars( const gpu_view_state &frame, const SDL_FRect &vie
             action = it->second.action_progress;
             windup = it->second.melee_windup;
             if( image.kind == fp3d_snapshot::sprite_kind::monster &&
-                std::any_of( peer->hits.begin(), peer->hits.end(), [&]( const auto &hit ) {
-                return hit.entity == image.creature_entity_id && hit.damage > 0 &&
-                       now - hit.time < std::chrono::seconds( 3 );
-            } ) ) {
+                peer->show_monster_health( it->second, now ) ) {
                 hp = it->second.health;
                 maximum = it->second.max_health;
             }
@@ -6897,9 +6884,6 @@ void compose()
             if( frame && !frame->overhead && !player_motion.death && modern_throw::preview_range > 0 ) {
                 draw_throw_preview( *frame );
             }
-            if( peer_session ) {
-                return;
-            }
             if( frame && frame->overhead && !player_motion.death ) {
                 if( fp3d_realtime_range::radius > 0 && realtime_player_position &&
                     realtime_player_position->z == frame->origin.z() ) {
@@ -6915,6 +6899,11 @@ void compose()
                                            view.y + ( 1.f - ( *p )[1] ) * .5f * view.h };
                     } );
                 }
+            }
+            if( peer_session ) {
+                return;
+            }
+            if( frame && frame->overhead && !player_motion.death ) {
                 draw_map_overlays( frame->camera, frame->origin, view_clip, frame->aspect );
                 draw_vertical_markers( frame->camera, frame->origin, view_clip, frame->aspect );
                 if( aiming_input ) {

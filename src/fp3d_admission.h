@@ -58,6 +58,7 @@ class admission_server
         void service();
     private:
         struct active_guest;
+        void submit_input( active_guest &guest, const std::string &payload );
         bool life_changed = false;
         std::chrono::steady_clock::time_point life_save_due{};
         std::optional<tripoint_abs_ms> respawn_origin;

@@ -4,6 +4,8 @@
 
 #include <map>
 #include <memory>
+#include <cstdint>
+#include <optional>
 #include <vector>
 
 #include "color.h"
@@ -107,6 +109,9 @@ class pixel_minimap
         SDL_Rect screen_clip_rect;
 
         SDL_Texture_Ptr main_tex;
+        SDL_Texture_Ptr terrain_tex;
+        std::optional<tripoint_bub_ms> terrain_center;
+        std::uint64_t terrain_generation = 0;
 
         std::unique_ptr<pixel_minimap_projector> projector;
 

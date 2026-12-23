@@ -116,6 +116,8 @@ struct realtime_frame_input {
 
 void poll_realtime_frame_input( realtime_frame_input &input, bool panel_open, bool right_button_aims );
 void refresh_realtime_display();
+class input_context;
+std::string wait_for_guest_input( input_context &input );
 void set_realtime_pointer_reticle( std::optional<float> steadiness );
 SDL_Texture_Ptr copy_2d_display_buffer();
 std::optional<tripoint_bub_ms> modern_2d_pointer_hit( std::array<double, 2> &fraction,

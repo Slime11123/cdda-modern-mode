@@ -242,6 +242,8 @@ bool peer_view::apply_terrain( const std::string &payload, bool full )
     if( !terrain.apply( payload, full ) ) {
         return false;
     }
+    terrain_draw_cells.clear();
+    terrain_draw_version = 0;
     // Map delivery can lag behind UDP. Forget cars which left sight, but do
     // not roll a still visible vehicle back to an older map position.
     if( level != terrain.z || ( full && !terrain.vehicle_tick ) ) {

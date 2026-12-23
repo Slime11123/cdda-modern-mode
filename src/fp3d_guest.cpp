@@ -1,4 +1,5 @@
 #include "fp3d_guest.h"
+#include "fp3d_spawn.h"
 
 #include <algorithm>
 #include <set>
@@ -319,6 +320,7 @@ std::unique_ptr<avatar> create_guest_avatar( const JsonObject &obj, const tripoi
     if( !finish_guest( *who, outfit, styles ) ) {
         return nullptr;
     }
+    record_birth( *who );
     return who;
 }
 }

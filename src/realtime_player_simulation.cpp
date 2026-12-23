@@ -3874,7 +3874,7 @@ void native_player_simulation::update_guests( std::chrono::milliseconds elapsed,
             area.invalidate_visibility_cache();
             continue;
         }
-        if( !input || !input->connected || !combat.aim_held || body.activity || body.in_vehicle ||
+        if( !input || !input->connected || !combat.aim_held || body.activity ||
             body.is_mounted() || body.is_dead_state() || body.in_sleep_state() ||
             !area.inbounds( body.pos_abs() ) ) {
             remote.action.lower();
@@ -3957,6 +3957,22 @@ void native_player_simulation::update_guests( std::chrono::milliseconds elapsed,
         if( !input || !input->connected || body.is_dead_state() || body.in_sleep_state() ||
             !area.inbounds( body.pos_abs() ) ) {
             continue;
+        }
+        // Guest-driven vehicles are excluded from the coasting pass. A personal
+        // job (reload, eat, etc.) can finish this tick early, so advance the
+        // chassis once even while the driver's hands are busy. Keep braking.
+        bool stepped_while_busy = false;
+        if( body.activity && body.activity.id() != autodrive_activity &&
+            body.activity.id() != start_engines_activity ) {
+            if( vehicle *veh = driven_vehicle( area, body ) ) {
+                movement_intent busy;
+                busy.brake = input->movement.brake &&
+                             ( remote.sequence != input->acknowledged_sequence ||
+                               core.time().action_time - remote.last_input <= std::chrono::milliseconds( 400 ) );
+                step_vehicle( body, area, *veh, busy, elapsed );
+                core.set_position( remote.entity, saved_position( body ) );
+                stepped_while_busy = true;
+            }
         }
         // Save-only jobs have no client action. Advance them on the same work
         // clock as the host, without replaying an old device operation.
@@ -4802,7 +4818,8 @@ void native_player_simulation::update_guests( std::chrono::milliseconds elapsed,
             remote.sequence = input->acknowledged_sequence;
             remote.last_input = core.time().action_time;
         }
-        if( body.in_vehicle && body.controlling_vehicle ) {
+        const bool driving = body.in_vehicle && body.controlling_vehicle;
+        if( driving && !stepped_while_busy ) {
             if( vehicle *veh = driven_vehicle( area, body ) ) {
                 const bool stale = core.time().action_time - remote.last_input > std::chrono::milliseconds( 400 );
                 if( stale && body.activity.id() == autodrive_activity ) {
@@ -4813,7 +4830,6 @@ void native_player_simulation::update_guests( std::chrono::milliseconds elapsed,
                 step_vehicle( body, area, *veh, stale ? movement_intent{} : input->movement, elapsed );
                 core.set_position( remote.entity, saved_position( body ) );
             }
-            continue;
         }
         if( !( saved_position( body ) == core.position_of( remote.entity ).value() ) ) {
             core.set_position( remote.entity, saved_position( body ) );
@@ -4833,6 +4849,14 @@ void native_player_simulation::update_guests( std::chrono::milliseconds elapsed,
             actor_pose_changed |= previous_deadline != remote.action.next_attack;
         }
         const auto &intent = input->movement;
+        if( driving ) {
+            // Steering already consumed the axes. Keep posture and attacks independent.
+            const auto &mode = requested_stance( intent.stance );
+            if( !body.activity && body.current_movement_mode() != mode && body.can_switch_to( mode ) ) {
+                body.set_movement_mode( mode );
+            }
+            continue;
+        }
         const auto previous = saved_position( body );
         double mx = intent.x;
         double my = intent.y;
@@ -7726,6 +7750,13 @@ void native_player_simulation::update_player( std::chrono::milliseconds elapsed,
             return;
         }
     }
+    if( actor.in_vehicle && actor.controlling_vehicle && !actor.is_dead_state() &&
+        !actor.in_sleep_state() && !actor.activity ) {
+        const auto &mode = requested_stance( input.movement.stance );
+        if( actor.current_movement_mode() != mode && actor.can_switch_to( mode ) ) {
+            actor.set_movement_mode( mode );
+        }
+    }
     if( vehicle_controls_2d && actor.in_vehicle && actor.controlling_vehicle &&
         !actor.is_dead_state() ) {
         if( driven ) {
@@ -8599,7 +8630,7 @@ void native_player_simulation::update_combat( avatar &attacker, map &area, entit
         return;
     }
     const bool able = ready && !attacker.is_dead_state() && !attacker.in_sleep_state() &&
-                      !attacker.activity && !attacker.in_vehicle && !attacker.is_mounted();
+                      !attacker.activity && !attacker.is_mounted();
     item_location weapon = attacker.get_wielded_item();
     if( able && input.cycle_fire_mode && weapon && weapon->is_gun() && !weapon->is_gunmod() ) {
         weapon->gun_cycle_mode();
@@ -9020,6 +9051,7 @@ void native_player_simulation::update_monster( monster_motion &motion,
         return;
     }
     if( who.is_dead() ) {
+        interrupt_swing();
         motion.destination.reset();
         return;
     }
@@ -9050,7 +9082,12 @@ void native_player_simulation::update_monster( monster_motion &motion,
     if( motion.pending_melee ) {
         static const efftype_id stunned( "stunned" );
         static const efftype_id downed( "downed" );
-        if( who.has_effect( stunned ) || who.has_effect( downed ) ) {
+        const auto &pending = *motion.pending_melee;
+        if( who.has_effect( stunned ) || who.has_effect( downed ) ||
+            who.type->id != pending.source_type ||
+            ( !pending.special.empty() && ( !who.special_available( pending.special ) ||
+                    who.has_effect( efftype_id( "pacified" ) ) || who.is_hallucination() ||
+                    who.has_flag( json_character_flag( "CANNOT_ATTACK" ) ) ) ) ) {
             interrupt_swing();
             return;
         }
@@ -9079,12 +9116,38 @@ void native_player_simulation::update_monster( monster_motion &motion,
             const double dx = aim.x - origin.x;
             const double dy = aim.y - origin.y;
             // A 90-degree arc fixed at the start of the tell.
-            if( dx * swing.dx + dy * swing.dy >= std::abs( dx * swing.dy - dy * swing.dx ) &&
-                who.in_melee_range( *victim ) ) {
-                const int previous = who.get_moves();
-                who.set_moves( std::max( 1, who.get_speed() ) );
-                who.melee_attack( *victim );
+            if( dx * swing.dx + dy * swing.dy < std::abs( dx * swing.dy - dy * swing.dx ) ) {
+                break;
+            }
+            const int previous = who.get_moves();
+            on_out_of_scope restore_moves( [&]() {
                 who.set_moves( previous );
+            } );
+            const int speed = std::max( 1, who.get_speed() );
+            who.set_moves( speed );
+            if( swing.special.empty() ) {
+                if( who.in_melee_range( *victim ) ) {
+                    who.melee_attack( *victim );
+                }
+                break;
+            }
+            // Recheck the original target, line of sight and native skill conditions.
+            // Never substitute a new occupant or force ranged attacks into melee reach.
+            const tripoint_abs_ms start_tile = who.pos_abs();
+            const bool used = creature_progress::decision::resolve_special( who, *victim, swing.special );
+            if( used && who.has_special( swing.special ) ) {
+                who.reset_special( swing.special );
+            }
+            // The windup and recovery already include the base cost. Only charge
+            // additional moves spent by the outcome (e.g. a successful drag).
+            const int extra = speed - who.get_moves() - swing.cost;
+            if( extra > 0 ) {
+                who.realtime_next_decision += std::chrono::milliseconds( ( 1000LL * extra + speed - 1 ) / speed );
+                creature_progress::cooldown( motion.id.value, now, who.realtime_next_decision );
+            }
+            if( who.pos_abs() != start_tile && !who.is_dead() ) {
+                core.set_position( motion.id, saved_position( who ) );
+                actor_pose_changed = true;
             }
             break;
         }
@@ -9208,7 +9271,8 @@ void native_player_simulation::update_monster( monster_motion &motion,
                                ( 1000LL * std::max( 25, spent ) + speed - 1 ) / speed ) );
             const auto windup = std::max( 1ms, total * 2 / 5 );
             motion.pending_melee = monster_motion::swing{ target->realtime_entity_id(),
-                                   aim.x - origin.x, aim.y - origin.y, total - windup };
+                                   aim.x - origin.x, aim.y - origin.y, total - windup,
+                                   observed.special_id(), who.type->id, spent };
             motion.destination.reset();
             motion.idle_until.reset();
             who.realtime_next_decision = now + windup;

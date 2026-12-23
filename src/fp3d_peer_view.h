@@ -39,6 +39,7 @@ namespace fp3d_targeting { struct target; }
 #include "fp3d_realtime_sct.h"
 #include "fp3d_respawn_picker.h"
 #include "fp3d_sprite_walk.h"
+#include "fp3d_creature_walk.h"
 #include "fp3d_map.h"
 #include "lightmap.h"
 #include "sounds.h"
@@ -91,6 +92,7 @@ struct peer_tile {
     // Sent independently so light changes do not invalidate interactions.
     lit_level light = lit_level::LIT;
     bool covered = false;
+    int pixel_light = -1; // Visible-only lighting sample. Older hosts send just light and roof.
     std::string graffiti = {};
     bool floor_mark = false;
     bool unfinished = false;
@@ -110,6 +112,7 @@ struct peer_tile {
     std::string writing = {}; // Visible signs and graffiti, filtered by the host for this viewer.
     // Host terrain and furniture flags for this visible cell. Up = 1, down = 2.
     int stair_directions = 0;
+    bool revivable = false; // Any visible item in the stack, including buried corpses.
     // Client-only autotiling. Never affects host interaction revisions.
     uint8_t terrain_connections = 0;
     uint8_t terrain_rotation = 0;
@@ -132,6 +135,7 @@ struct peer_tile {
                token == other.token && door == other.door && vehicle == other.vehicle &&
                sprite_vehicle == other.sprite_vehicle && inspection_text == other.inspection_text &&
                writing == other.writing && stair_directions == other.stair_directions &&
+               revivable == other.revivable &&
                rotation == other.rotation && remembered == other.remembered &&
                trap_id == other.trap_id && field_id == other.field_id && intensity == other.intensity && cargo == other.cargo &&
                vehicle_bench == other.vehicle_bench &&
@@ -202,6 +206,7 @@ struct peer_map {
     std::uint64_t vehicle_tick = 0;
     fp3d_map::sightings sightings;
     bool night_vision = false;
+    bool underwater = false;
     std::chrono::steady_clock::time_point next_observation{};
     std::map<std::tuple<int, int, int>, std::pair<std::string, std::string>> explored;
     std::set<tripoint_abs_omt> surveyed;
@@ -294,6 +299,9 @@ struct creature_pose : peer_pose {
     std::string stance;
     std::vector<std::string> effects;
     std::string attitude;
+    bool sees_player = false;
+    std::optional<bool> hit_bar; // Older hosts omit the player-hit timer.
+    std::string attitude_icon() const;
     std::string display_name;
     int behavior = -1;
     std::string activity;
@@ -391,8 +399,14 @@ struct peer_view {
     void request_pickup( const std::string &connection, bool browse );
     void receive_inventory( const std::string &payload );
     peer_map terrain;
+    // The guest redraws the same received terrain between network updates.
+    // Keep stable iterators for those presentation frames and rebuild them
+    // whenever a new terrain revision replaces the map.
+    std::vector<visible_map::const_iterator> terrain_draw_cells;
+    std::uint64_t terrain_draw_version = 0;
     std::vector<peer_pose> players;
     fp3d_sprite_walk::tracker steps;
+    fp3d_creature_walk::tracker creature_steps;
     std::map<std::uint64_t, creature_pose> creatures;
     std::uint64_t creature_tick = 0;
     int creature_level = 0;
@@ -400,6 +414,7 @@ struct peer_view {
     bool apply_creatures( const std::string &payload );
     std::pair<double, double> creature_position( const creature_pose &actor, double age ) const;
     bool creature_sprite_visible( const creature_pose &actor ) const;
+    bool show_monster_health( const creature_pose &actor, std::chrono::steady_clock::time_point now ) const;
     std::vector<realtime::monster_tether_line> monster_tethers( const std::vector<peer_pose> &display,
             std::chrono::steady_clock::time_point now ) const;
     struct combat_text {
@@ -408,7 +423,6 @@ struct peer_view {
         int hp;
         int maximum;
         std::chrono::steady_clock::time_point time;
-        std::optional<std::pair<int, int>> screen;
         std::optional<std::pair<double, double>> last_position;
     };
     std::vector<combat_text> hits;
@@ -506,6 +520,7 @@ struct peer_view {
     bool armed_throw = false;
     bool throwing = false;
     int aim_range = 0;
+    int visible_aim_range( bool fresh_aim, bool pointer_mode, bool braced ) const;
     std::string reach_weapon;
     modern_reach::feedback reach;
     std::optional<float> steadiness;
@@ -663,6 +678,9 @@ struct peer_view {
     std::uint64_t input_ack = 0;
     std::chrono::steady_clock::time_point last_input_sent{};
     std::optional<fp3d_net::held_motion> last_held;
+    bool sent_primary = false;
+    bool sent_targeting = false;
+    bool input_changed( const fp3d_net::held_motion &held, bool primary, bool targeting ) const;
     std::optional<fp3d_net::held_motion> sampled;
     std::chrono::steady_clock::time_point sampled_at{};
     bool flush_motion( const std::string &connection );

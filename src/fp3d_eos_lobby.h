@@ -27,7 +27,8 @@ struct lobby_view {
 
 const lobby_view &view();
 bool send_message( const std::string &key, fp3d_net::kind type, const std::string &data );
-std::optional<fp3d_net::message> receive_message( const std::string &key );
+bool update_ready( const std::string &key );
+std::optional<fp3d_net::message> receive_message( const std::string &key, bool command_only = false );
 int latency_ms( const std::string &key );
 fp3d_net::traffic traffic_stats( const std::string &key );
 bool transport_open( const std::string &key );

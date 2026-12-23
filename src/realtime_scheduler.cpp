@@ -8,7 +8,7 @@ namespace realtime
 {
 
 frame_update fixed_step_scheduler::advance( session_interface &session,
-        std::chrono::nanoseconds elapsed, bool paused )
+        std::chrono::nanoseconds elapsed, bool paused, bool input_edge )
 {
     frame_update result;
     if( !paused && elapsed > std::chrono::nanoseconds::zero() ) {
@@ -18,7 +18,12 @@ frame_update fixed_step_scheduler::advance( session_interface &session,
         result.admitted = std::min( elapsed, frame_budget );
         result.dropped = elapsed - result.admitted;
         remainder += result.admitted;
-        while( remainder >= step_duration ) {
+        // A fresh input can bring one existing deadline forward by at most
+        // half a step. Always charge the full step, including on the early
+        // path. A late frame already consumes its input on the first step.
+        while( time_until_step().count() <= 0 ||
+               ( input_edge && !result.steps && time_until_input_window().count() == 0 ) ) {
+            last_lead = time_until_step().count() <= 0 ? next_lead() : step_duration - remainder;
             session.step( step_duration );
             remainder -= step_duration;
             ++result.steps;

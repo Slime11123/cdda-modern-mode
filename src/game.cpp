@@ -23,6 +23,7 @@
 #include "fp3d_npc_dialogue.h"
 #include "fp3d_entry.h"
 #include "fp3d_light_lab.h"
+#include "fp3d_realtime_2d_pose.h"
 #endif
 
 #include <algorithm>
@@ -467,6 +468,10 @@ static void achievement_attained( const achievement *a, bool achievements_enable
             message += "\n";
             message += colorize( _( "Achievement completion popups can be\nconfigured via the "
                                     "Interface options" ), c_dark_gray );
+#if defined(TILES) && defined(ENABLE_FP3D)
+            // Achievements can interrupt a simulation tick outside the normal menu loop.
+            const fp3d_compositor::scoped_native_modal_hud achievement_hud( true );
+#endif
             popup( message );
         }
     }
@@ -1331,15 +1336,6 @@ bool game::start_game()
         }
     }
 
-#if defined(TILES) && defined(ENABLE_FP3D)
-    // Scenario placement (including helicopter crashes) has finished.
-    if( const WORLD *initial_world = world_generator->active_world;
-        initial_world && initial_world->world_saves.empty() &&
-        initial_world->simulation_settings().mode == world_simulation_mode::modern_realtime &&
-        !fp3d_multiplayer::remember_origin( initial_world->folder_path(), u.pos_abs() ) ) {
-        DebugLog( D_WARNING, D_GAME ) << "Could not record multiplayer world origin";
-    }
-#endif
     get_event_bus().send<event_type::game_start>( getVersionString() );
     get_event_bus().send<event_type::game_avatar_new>( /*is_new_game=*/true, /*is_debug=*/false,
             u.getID(), u.name, u.male, u.prof->ident(), u.custom_profession );
@@ -1354,6 +1350,17 @@ bool game::start_game()
         debug_menu::do_debug_quick_setup();
         add_msg( m_good, _( "Debug character detected.  Quick setup applied, good luck on the testing!" ) );
     }
+#if defined(TILES) && defined(ENABLE_FP3D)
+    // Starting scenarios and new-character effects have finished placing this survivor.
+    if( const WORLD *initial_world = world_generator->active_world;
+        initial_world && initial_world->simulation_settings().mode == world_simulation_mode::modern_realtime ) {
+        fp3d_multiplayer::record_birth( u );
+        if( initial_world->world_saves.empty() &&
+            !fp3d_multiplayer::remember_origin( initial_world->folder_path(), u.pos_abs() ) ) {
+            DebugLog( D_WARNING, D_GAME ) << "Could not record multiplayer world origin";
+        }
+    }
+#endif
 #if defined(ENABLE_FP3D)
     fp3d_entry::begin( u );
 #endif
@@ -4878,14 +4885,35 @@ void game::draw( ui_adaptor &ui )
         if( critter_tracker->continuous_projection() && fp3d_regression::sampling_realtime_frames() ) {
             draw_cost.emplace( "realtime_2d_draw_map_cache" );
         }
+        static std::uint64_t last_realtime_2d_generation = 0;
+        const bool reuse_realtime_2d_cache = critter_tracker->continuous_projection() &&
+                !fp3d_compositor::view_3d() &&
+                last_realtime_2d_generation == fp3d_realtime_2d_pose::presentation_generation;
+        last_realtime_2d_generation = fp3d_realtime_2d_pose::presentation_generation;
 #endif
-        here.build_map_cache( ter_view_p.z() );
+        if(
+#if defined(TILES) && defined(ENABLE_FP3D)
+            !reuse_realtime_2d_cache || here.draw_points_cache_dirty
+#else
+            true
+#endif
+        ) {
+            here.build_map_cache( ter_view_p.z() );
+        }
 #if defined(TILES) && defined(ENABLE_FP3D)
         if( draw_cost ) {
             draw_cost->stage( "realtime_2d_draw_visibility" );
         }
 #endif
-        here.update_visibility_cache( ter_view_p.z() );
+        if(
+#if defined(TILES) && defined(ENABLE_FP3D)
+            !reuse_realtime_2d_cache
+#else
+            true
+#endif
+        ) {
+            here.update_visibility_cache( ter_view_p.z() );
+        }
     }
 
     werase( w_terrain );

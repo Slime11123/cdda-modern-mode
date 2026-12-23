@@ -13,6 +13,13 @@ namespace fp3d_attack_bar
 
 inline std::optional<float> progress;
 
+inline SDL_Color health_color( float fraction )
+{
+    return fraction <= .25f ? SDL_Color{ 219, 70, 61, 255 } :
+           fraction <= .55f ? SDL_Color{ 237, 163, 62, 255 } :
+           SDL_Color{ 105, 207, 123, 255 };
+}
+
 inline void draw_monster( SDL_Renderer *renderer, const SDL_FRect &view, float x, float head,
                           float scale, int hp, int maximum )
 {
@@ -28,9 +35,7 @@ inline void draw_monster( SDL_Renderer *renderer, const SDL_FRect &view, float x
         return;
     }
     const float fraction = std::min( 1.f, static_cast<float>( hp ) / maximum );
-    const SDL_Color color = fraction <= .25f ? SDL_Color{ 219, 70, 61, 255 } :
-                            fraction <= .55f ? SDL_Color{ 237, 163, 62, 255 } :
-                            SDL_Color{ 105, 207, 123, 255 };
+    const SDL_Color color = health_color( fraction );
     const SDL_FRect fill{ track.x + 1.f, track.y + 1.f, std::ceil( fraction * ( width - 2.f ) ),
                           height - 2.f };
     SDL_Color old;

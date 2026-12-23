@@ -21,6 +21,7 @@
 #include "fp3d_multiplayer.h"
 #include "realtime_modal_input.h"
 #include "fp3d_survival_style.h"
+#include "fp3d_pickup_preferences.h"
 #include "fp3d_survival_transparency.h"
 #include "fp3d_survival_zoom.h"
 #include "scoped_rng.h"
@@ -295,6 +296,20 @@ void fp3d_multiplayer::character_profile::capture( avatar &you, bool health_only
         }
     }
     capture_sidebar( you );
+}
+
+namespace fp3d_pickup_preferences
+{
+bool expanded( bool nearby, const item &container )
+{
+    const bool fallback = nearby && get_option<bool>( option );
+    return container.get_var( tree_key, std::string( fallback ? "1" : "0" ) ) == "1";
+}
+
+bool expanded( bool nearby, const fp3d_multiplayer::inventory_snapshot &peer, std::uint64_t id )
+{
+    return peer.expanded( id, -1, nearby && get_option<bool>( option ) );
+}
 }
 
 namespace fp3d_modern_ui
@@ -1352,10 +1367,9 @@ class panel : public cataimgui::window
                 }
             }
             const bool parent = !pockets.empty();
-            const std::string tree_key = "fp3d_inventory_tree_open";
             bool expanded = parent && ( remote ?
-                            peer->expanded( remote->id, -1, entry.nearby ) :
-                            loc->get_var( tree_key, std::string( entry.nearby ? "1" : "0" ) ) == "1" );
+                            fp3d_pickup_preferences::expanded( entry.nearby, *peer, remote->id ) :
+                            fp3d_pickup_preferences::expanded( entry.nearby, *loc ) );
             const bool inline_pocket = pockets.size() == 1 && !pockets.front()->sealed &&
                                        ( remote || !live_world || !entry.nearby || !loc->any_pockets_sealed() ) &&
                                        ( remote ? peer->expanded( remote->id, pockets.front()->pocket_index, true ) :
@@ -1377,7 +1391,7 @@ class panel : public cataimgui::window
                 if( peer ) {
                     peer->expand( remote->id, -1, expanded );
                 } else {
-                    loc->set_var( tree_key, std::string( expanded ? "1" : "0" ) );
+                    loc->set_var( fp3d_pickup_preferences::tree_key, std::string( expanded ? "1" : "0" ) );
                 }
                 clicked = false;
             }

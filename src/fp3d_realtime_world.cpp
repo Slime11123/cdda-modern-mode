@@ -520,8 +520,8 @@ bool game::run_realtime_world( int day_minutes )
     fp3d_multiplayer::respawn_picker respawn;
     bool respawn_failed = false;
     const auto entry_position = u.pos_abs();
-    const auto solo_origin = hosting ? std::nullopt :
-                             fp3d_multiplayer::world_origin( world_generator->active_world->folder_path() );
+    const auto local_origin = fp3d_multiplayer::restore_origin( u,
+                              world_generator->active_world->folder_path() );
     std::optional<std::chrono::steady_clock::time_point> solo_checkpoint_due;
     // A saved death has already run its effects and settled the inventory.
     if( !hosting && fp3d_multiplayer::awaiting_respawn( u ) && u.is_dead_state() ) {
@@ -765,11 +765,16 @@ bool game::run_realtime_world( int day_minutes )
         // Both the main loop and live menus advance this scheduler.
         const bool sampling = fp3d_regression::sampling_realtime_frames();
         authority.set_step_sampler( sampling ? &fp3d_regression::stage_sample : nullptr );
-        if( elapsed >= scheduler.time_until_step() && admissions.initialized() &&
+        // Both local and admitted remote commands enter this same queue.
+        // Collect UDP and ordered input before deciding whether to step early.
+        const bool in_window = elapsed >= scheduler.time_until_input_window();
+        if( in_window && admissions.initialized() &&
             fp3d_multiplayer::session_phase() == fp3d_multiplayer::phase::hosting ) {
             admissions.collect_motion();
         }
-        const auto update = scheduler.advance( session, elapsed, false );
+        const bool input_edge = in_window && elapsed < scheduler.time_until_step() &&
+                                transport.has_input_edge( authority, authority.time().tick, authority.state_version() );
+        const auto update = scheduler.advance( session, elapsed, false, input_edge );
         if( sampling ) {
             fp3d_regression::realtime_frame_finished( update, authority.active_monster_count(),
                     authority.time().tick.value, live_menu );
@@ -778,6 +783,9 @@ bool game::run_realtime_world( int day_minutes )
         const bool alive = uquit == QUIT_NO && !u.is_dead_state();
         const bool reset_motion = previous_camera != mode || was_riding != u.in_vehicle ||
                                   update.steps > 1 || previous_alive != alive;
+        if( update.steps > 0 || reset_motion ) {
+            ++fp3d_realtime_2d_pose::presentation_generation;
+        }
         previous_alive = alive;
         previous_camera = mode;
         previous_riding = u.in_vehicle;
@@ -1227,7 +1235,7 @@ bool game::run_realtime_world( int day_minutes )
                 const auto choice = hosting ?
                                     respawn.poll( admissions.living_players(), respawn_failed, respawn_role::host,
                                                   admissions.using_room_start() ) :
-                                    respawn.poll( {}, respawn_failed, respawn_role::solo, !solo_origin );
+                                    respawn.poll( {}, respawn_failed, respawn_role::solo, !local_origin );
                 if( choice && choice->leave ) {
                     if( save() ) {
                         uquit = QUIT_SAVED;
@@ -1244,7 +1252,7 @@ bool game::run_realtime_world( int day_minutes )
                         respawn_failed = !admissions.try_respawn( local_player.value, choice->endpoint );
                     } else {
                         respawn_failed = !authority.respawn_player( local_player,
-                                         solo_origin.value_or( entry_position ), realtime::respawn_search::near_solo_origin );
+                                         local_origin.value_or( entry_position ), realtime::respawn_search::near_solo_origin );
                         if( !respawn_failed ) {
                             solo_checkpoint_due = wall_clock::now() + std::chrono::seconds( 1 );
                         }
@@ -1600,7 +1608,7 @@ bool game::run_realtime_world( int day_minutes )
         bool show_vehicle_status = input.vehicle_control_pressed;
         bool choose_station = false;
         realtime::player_command command;
-        if( input.focused && !panel && !tile_menu && !u.in_vehicle ) {
+        if( input.focused && !panel && !tile_menu ) {
             if( !u.is_mounted() && ( input.crouch_pressed || input.prone_pressed ) ) {
                 const stance requested = input.prone_pressed ? stance::prone : stance::crouch;
                 posture = posture == requested ? stance::walk : requested;
@@ -1977,7 +1985,11 @@ bool game::run_realtime_world( int day_minutes )
                     } );
                 } else {
                     bool sprite_hit = false;
-                    const auto pointed = interact_target( sprite_hit );
+                    const bool original_ui = fp3d_compositor::controls() == fp3d_input::mode::original_2d;
+                    // Classic input must not depend on the modern pointer ray.
+                    // The native E interaction operates on nearby tiles.
+                    const auto pointed = original_ui ? std::optional<fp3d_targeting::target>() :
+                                        interact_target( sprite_hit );
                     // Browsing a fixed container is a read-only UI operation like G.
                     // Do not queue it behind movement or rebuild the action list on a
                     // later tick. Transfers and moving cargo still go through authority.
@@ -2655,8 +2667,9 @@ bool game::run_realtime_world( int day_minutes )
                 } else if( selected == ACTION_USE || selected == ACTION_INVENTORY || selected == ACTION_DROP ) {
                     open_panel( selected == ACTION_USE ? fp3d_modern_ui::use_item_page :
                                 selected == ACTION_DROP ? fp3d_modern_ui::drop_item_page : fp3d_modern_ui::backpack_page );
-                } else if( selected == ACTION_TOGGLE_RUN && !u.in_vehicle ) {
+                } else if( selected == ACTION_TOGGLE_RUN ) {
                     running = !running && ( u.is_mounted() || u.can_run() );
+                    posture = stance::walk;
                 } else if( selected == ACTION_RELOAD_WIELDED || realtime::native_menu_action( selected ) ||
                            realtime::settings_menu_action( selected ) ) {
                     shortcut = selected;
@@ -2689,7 +2702,11 @@ bool game::run_realtime_world( int day_minutes )
         // Rendering and nested menus can consume the entire remaining tick.
         const auto since_poll = std::chrono::duration_cast<std::chrono::nanoseconds>(
                                     wall_clock::now() - previous_frame );
-        fp3d_performance::wait_for_realtime_input( scheduler.time_until_step() - since_poll );
+        // Wake once at the early boundary, then keep the normal idle wait
+        // if no input arrived. Never spin through the second half of a tick.
+        const auto window = scheduler.time_until_input_window();
+        const auto wake = window.count() > 0 ? window : scheduler.time_until_step();
+        fp3d_performance::wait_for_realtime_input( wake - since_poll );
     }
     respawn.panel.reset();
     if( fp3d_multiplayer::awaiting_respawn( u ) ) {

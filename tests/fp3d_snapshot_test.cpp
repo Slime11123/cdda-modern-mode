@@ -2590,6 +2590,31 @@ TEST_CASE( "fp3d_snapshot_does_not_reveal_sealed_items_or_stale_sprites", "[fp3d
     CHECK( world_sprite_count( stale ) == 0 );
 }
 
+TEST_CASE( "fp3d_detects_revivable_corpses_below_visible_items", "[fp3d][mp_badges]" )
+{
+    prepare_scene();
+    auto &here = get_map();
+    avatar &you = get_avatar();
+    const auto p = you.pos_bub( here ) + tripoint_rel_ms::east;
+    here.add_item_or_charges( p, item::make_corpse( mtype_id( "mon_zombie" ), calendar::turn ) );
+    here.add_item_or_charges( p, item( itype_id( "rock" ) ) );
+    refresh_vision( here, p.z() );
+    const auto check = [&]( bool marker ) {
+        const auto scene = fp3d_snapshot::capture( you, here );
+        const auto it = std::find_if( scene.sprites.begin(), scene.sprites.end(), [&]( const auto &s ) {
+            return s.position == here.get_abs( p ) && s.kind == fp3d_snapshot::sprite_kind::item;
+        } );
+        REQUIRE( it != scene.sprites.end() );
+        CHECK( it->id == "rock" );
+        CHECK( it->revivable == marker );
+    };
+    check( true );
+    auto stack = here.i_at( p );
+    stack.begin()->set_damage( stack.begin()->max_damage() );
+    check( false );
+    here.i_clear( p );
+}
+
 TEST_CASE( "fp3d_zombie_effect_badges_preserve_body_and_native_detection", "[fp3d][vision]" )
 {
     prepare_scene();

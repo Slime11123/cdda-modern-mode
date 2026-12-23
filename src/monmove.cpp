@@ -921,8 +921,13 @@ void monster::move_with_destination(
     std::map<std::string, mtype_special_attack>::const_iterator attack =
         type->special_attacks.find( action );
     const int initial_moves = moves;
+    using realtime::creature_progress::decision;
     const bool used_goal = attack != type->special_attacks.end() &&
-                           ( !walk || special_available( action ) ) && attack->second->call( *this );
+                           ( !walk || special_available( action ) ) &&
+                           decision::invoke( *this, action, *attack->second );
+    if( decision::deferred( *this ) ) {
+        return;
+    }
     if( used_goal ) {
         realtime::creature_progress::decision::record( *this );
         if( special_attacks.count( action ) != 0 ) {
@@ -965,7 +970,11 @@ void monster::move_with_destination(
             // Cooldowns are decremented in monster::process_turn
 
             if( local_attack_data.cooldown == 0 && !pacified && !is_hallucination() ) {
-                if( !sp_type.second->call( *this ) ) {
+                const bool used = decision::invoke( *this, special_name, *sp_type.second );
+                if( decision::deferred( *this ) ) {
+                    return;
+                }
+                if( !used ) {
                     add_msg_debug( debugmode::DF_MATTACK, "Attack failed" );
                     continue;
                 }
@@ -2016,6 +2025,32 @@ int monster::group_bash_skill( const tripoint_bub_ms &target )
     }
 
     return bashskill;
+}
+
+bool realtime::creature_progress::decision::invoke( monster &who, const std::string &key,
+        const mattack_actor &attack )
+{
+    if( !current || current->actor != &who ) {
+        return attack.call( who );
+    }
+    // The map key is authoritative even for composite or renamed attacks.
+    current->candidate = &key;
+    const bool used = attack.call( who );
+    current->candidate = nullptr;
+    return used;
+}
+
+bool realtime::creature_progress::decision::prepare_special( monster &who, Creature *target,
+        int cost )
+{
+    if( !current || current->actor != &who || !current->candidate || !target ||
+        !target->realtime_entity_id() || target == &who || !get_creature_tracker().continuous_projection() ) {
+        return false;
+    }
+    current->special = *current->candidate;
+    current->pending = target;
+    who.mod_moves( -std::max( 25, cost ) );
+    return true;
 }
 
 bool monster::attack_at( const tripoint_bub_ms &p )

@@ -4,6 +4,7 @@
 #include <limits>
 #include <ostream>
 
+#include "avatar.h"
 #include "cata_path.h"
 #include "cata_utility.h"
 #include "current_map.h"
@@ -21,6 +22,40 @@
 
 namespace fp3d_multiplayer
 {
+static constexpr const char *birth_key = "fp3d_realtime_birth_tile";
+
+void record_birth( avatar &who )
+{
+    // A new character may have inherited values from a character template.
+    who.set_value( birth_key, who.pos_abs() );
+}
+
+std::optional<tripoint_abs_ms> character_origin( const avatar &who )
+{
+    const auto *saved = who.maybe_get_value( birth_key );
+    if( saved && saved->is_tripoint() ) {
+        return saved->tripoint();
+    }
+    return std::nullopt;
+}
+
+std::optional<tripoint_abs_ms> restore_origin( avatar &who, const cata_path &dir )
+{
+    if( const auto saved = character_origin( who ) ) {
+        return saved;
+    }
+    // Older saves only recorded the first survivor in the world. If even
+    // that is absent, pin the first live entry once, never the death tile.
+    auto origin = world_origin( dir );
+    if( !origin && !who.is_dead_state() ) {
+        origin = who.pos_abs();
+    }
+    if( origin ) {
+        who.set_value( birth_key, *origin );
+    }
+    return origin;
+}
+
 std::optional<tripoint_abs_ms> world_origin( const cata_path &dir )
 {
     const auto path = dir / "multiplayer.origin.json";

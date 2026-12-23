@@ -30,6 +30,7 @@
 #include "fp3d_performance.h"
 #include "fp3d_shaderpacks.h"
 #include "fp3d_simple_ui.h"
+#include "fp3d_pickup_preferences.h"
 #include "fp3d_survival_transparency.h"
 #include "fp3d_vrm_animation.h"
 #include "fp3d_vrm_cache.h"
@@ -2061,6 +2062,11 @@ class mode_settings : public cataimgui::window
                 get_options().save();
             }
             ImGui::TextWrapped( "%s", fp3d_ui::text( "Tab Survival Menu and Quick Pickup share this setting. 0% is opaque. Changes save automatically.", "Tab 生存菜单和简易拾取共用此设置。0% 为不透明，拖动后自动保存。" ) );
+            if( draw_option_checkbox( fp3d_ui::text( "Expand containers by default when picking up items", "拾取时默认展开容器" ),
+                                      fp3d_pickup_preferences::option ) ) {
+                get_options().save();
+            }
+            ImGui::TextWrapped( "%s", fp3d_ui::text( "Applies to Quick Pickup and nearby items in the survival menu. Manual choices take priority.", "适用于简易拾取和生存菜单的附近物品。已手动展开或收起的容器保持原状态。" ) );
             ImGui::Separator();
             ImGui::TextUnformatted( fp3d_ui::text( "Modern UI Scale", "现代 UI 大小" ) );
             ImGui::TextWrapped( "%s", fp3d_ui::text( "Scale each panel, including text and icons, from 25% to 200% in 25% steps. Settings are saved automatically.", "各面板独立缩放（含文字和图标），每档 25%，范围 25%～200%。修改自动保存，重新打开游戏后仍然生效。" ) );

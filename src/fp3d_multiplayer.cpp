@@ -52,9 +52,9 @@ bool send_message( const std::string &key, fp3d_net::kind type, const std::strin
            fp3d_eos::send_message( key, type, data );
 }
 
-std::optional<fp3d_net::message> receive_message( const std::string &key )
+std::optional<fp3d_net::message> receive_message( const std::string &key, bool command_only )
 {
-    return is_direct() ? fp3d_lan::receive_message( key ) : fp3d_eos::receive_message( key );
+    return is_direct() ? fp3d_lan::receive_message( key, command_only ) : fp3d_eos::receive_message( key, command_only );
 }
 
 fp3d_net::traffic traffic_stats( const std::string &key )
@@ -151,6 +151,16 @@ void stop()
     fp3d_lan::reset();
     fp3d_eos::stop();
     selected = method::eos;
+}
+
+bool guest_update_ready()
+{
+    const auto &room = view();
+    if( room.host || room.pending || room.members.empty() || !room.members.front().host ) {
+        return false;
+    }
+    const auto &key = room.members.front().connection_id;
+    return is_direct() ? fp3d_lan::update_ready( key ) : fp3d_eos::update_ready( key );
 }
 
 void tick()

@@ -49,6 +49,10 @@
 #include "cached_options.h"
 #include "options.h"
 #include "cata_tiles.h"
+#include "fp3d_creature_icons.h"
+#include "fp3d_peer_grid.h"
+#include "fp3d_peer_pixels.h"
+#include "fp3d_zombie_speed.h"
 #include <climits>
 #include "cata_scope_helpers.h"
 #include "fp3d_multiplayer.h"
@@ -390,6 +394,7 @@ item *peer_tile::capture_items( map_stack &stack )
 {
     item.clear();
     pile.clear();
+    revivable = false;
     stack_ids.clear();
     visible_top = {};
     token = 0;
@@ -400,9 +405,11 @@ item *peer_tile::capture_items( map_stack &stack )
     auto &top = *std::prev( stack.end() );
     visible_top = top.get_safe_reference();
     item = fp3d_snapshot::item_sprite_id( top );
+    revivable = top.can_revive();
     if( stack.size() > 1 || top.count() != 1 ) {
         pile.reserve( stack.size() );
         for( const auto &entry : stack ) {
+            revivable = revivable || entry.can_revive();
             pile.emplace_back( fp3d_snapshot::item_sprite_id( entry ), entry.count() );
         }
     }
@@ -573,7 +580,7 @@ void peer_map::write_cells( JsonOut &out, visible_map &next, bool full ) const
     out.start_array();
     std::vector<const visible_map::value_type *> surfaces;
     std::vector<const visible_map::value_type *> stacks, seats;
-    std::vector<std::pair<int, int>> benches;
+    std::vector<std::pair<int, int>> benches, revivals;
     std::vector<std::array<int, 3>> stairs;
     for( auto &entry : next ) {
         auto &[pos, layers] = entry;
@@ -586,6 +593,9 @@ void peer_map::write_cells( JsonOut &out, visible_map &next, bool full ) const
         layers.changed_at = version + 1;
         if( !full && previous != cells.end() && layers.grid ) {
             retain_power_revision( layers, previous->second );
+        }
+        if( layers.revivable && !layers.remembered && !layers.item.empty() ) {
+            revivals.push_back( pos );
         }
         if( layers.stair_directions && !layers.remembered ) {
             stairs.push_back( { pos.first, pos.second, layers.stair_directions } );
@@ -660,6 +670,9 @@ void peer_map::write_cells( JsonOut &out, visible_map &next, bool full ) const
         }
     }
     out.end_array();
+    if( !revivals.empty() ) {
+        out.member( "revivals", revivals );
+    }
     if( !stairs.empty() ) {
         out.member( "stairs", stairs );
     }
@@ -1310,6 +1323,8 @@ bool peer_map::publish( avatar &viewer, const std::string &connection, std::uint
     const auto *ceiling = center.z() == OVERMAP_HEIGHT ? nullptr :
                           &here.get_cache_ref( center.z() + 1 ).floor_cache;
     std::vector<std::array<int, 4>> illumination;
+    std::vector<std::array<int, 3>> pixel_changes;
+    const auto &light_cache = here.get_cache_ref( center.z() );
     std::set<tripoint_abs_omt> newly_visible;
     decltype( objects ) visible_items;
     vehicle *riding = realtime::passenger_vehicle( here, viewer );
@@ -1332,6 +1347,10 @@ bool peer_map::publish( avatar &viewer, const std::string &connection, std::uint
                 cell.covered = ceiling && ( *ceiling )[tile.x()][tile.y()];
                 const auto previous = cells.find( key );
                 const bool fresh = full || previous == cells.end() || previous->second.remembered;
+                cell.pixel_light = fp3d_pixel_effects::sample_light( here, light_cache, tile );
+                if( fresh || cell.pixel_light != previous->second.pixel_light ) {
+                    pixel_changes.push_back( { pos.x(), pos.y(), cell.pixel_light } );
+                }
                 if( fresh ? cell.light != lit_level::LIT || cell.covered :
                     cell.light != previous->second.light || cell.covered != previous->second.covered ) {
                     illumination.push_back( { pos.x(), pos.y(), static_cast<int>( cell.light ), cell.covered } );
@@ -1514,7 +1533,9 @@ bool peer_map::publish( avatar &viewer, const std::string &connection, std::uint
     }
     const bool inside = !here.is_outside( center ) && !viewer.is_blind() && !viewer.is_mounted();
     if( published_peek == peek_sequence && inside == peek_inside && !arrival && !full &&
-        goggles == night_vision && illumination.empty() && observed == sightings &&
+        goggles == night_vision && underwater == viewer.is_underwater() &&
+        illumination.empty() && pixel_changes.empty() &&
+        observed == sightings &&
         cars == vehicles && tools == field_tools && tinder == fire_tinder &&
         spells == self_spells && aimed == aimed_spells && last == last_spell &&
         funds == atm && next == cells && vertical == storeys ) {
@@ -1579,6 +1600,12 @@ bool peer_map::publish( avatar &viewer, const std::string &connection, std::uint
     if( full || goggles != night_vision ) {
         out.member( "nv", goggles );
     }
+    if( full || underwater != viewer.is_underwater() ) {
+        out.member( "underwater", viewer.is_underwater() );
+    }
+    if( !pixel_changes.empty() ) {
+        out.member( "pixel_light", pixel_changes );
+    }
     if( !illumination.empty() ) {
         out.member( "lighting", illumination );
     }
@@ -1622,6 +1649,7 @@ bool peer_map::publish( avatar &viewer, const std::string &connection, std::uint
     published_peek = peek_sequence;
     force_full = false;
     night_vision = goggles;
+    underwater = viewer.is_underwater();
     if( update_atm ) {
         atm = funds;
         atm_revision = version;
@@ -2892,6 +2920,7 @@ bool peer_map::apply( const std::string &payload, bool full )
                 auto &layers = next[pos];
                 const auto light = layers.light;
                 const bool covered = layers.covered;
+                const int pixel_light = layers.pixel_light;
                 layers = { row.get_string( 2 ), row.get_string( 3 ), {}, 0, 0 };
                 layers.changed_at = revision;
                 if( row.size() >= 10 ) {
@@ -2917,6 +2946,7 @@ bool peer_map::apply( const std::string &payload, bool full )
                 if( !layers.remembered ) {
                     layers.light = light;
                     layers.covered = covered;
+                    layers.pixel_light = pixel_light;
                 }
                 if( row.size() >= 13 ) {
                     layers.cargo = row.size() >= 14 && row[13].get_bool();
@@ -3012,6 +3042,23 @@ bool peer_map::apply( const std::string &payload, bool full )
         }
         if( next.size() > max_tiles ) {
             return false;
+        }
+        if( obj.has_member( "revivals" ) ) {
+            const auto revivals = obj.get_array( "revivals" );
+            if( revivals.size() > next.size() ) {
+                return false;
+            }
+            for( const JsonArray row : revivals ) {
+                if( row.size() != 2 ) {
+                    return false;
+                }
+                auto it = next.find( { row.get_int( 0 ), row.get_int( 1 ) } );
+                if( it == next.end() || it->second.changed_at != revision || it->second.remembered ||
+                    it->second.item.empty() || it->second.revivable ) {
+                    return false;
+                }
+                it->second.revivable = true;
+            }
         }
         if( obj.has_member( "stairs" ) ) {
             const auto stairs = obj.get_array( "stairs" );
@@ -3140,6 +3187,23 @@ bool peer_map::apply( const std::string &payload, bool full )
                     cell.graffiti.size() > 41 || cell.graffiti.rfind( "graffiti_", 0 ) != 0 ) {
                     return false;
                 }
+            }
+        }
+        if( obj.has_member( "pixel_light" ) ) {
+            const auto changes = obj.get_array( "pixel_light" );
+            if( changes.size() > next.size() ) {
+                return false;
+            }
+            for( const JsonArray change : changes ) {
+                if( change.size() != 3 ) {
+                    return false;
+                }
+                const auto found = next.find( { change.get_int( 0 ), change.get_int( 1 ) } );
+                const int value = change.get_int( 2 );
+                if( found == next.end() || found->second.remembered || value < 0 || value > 0x3fffff ) {
+                    return false;
+                }
+                found->second.pixel_light = value;
             }
         }
         if( obj.has_member( "lighting" ) ) {
@@ -3284,7 +3348,9 @@ bool peer_map::apply( const std::string &payload, bool full )
                 }
             }
         }
+        const bool submerged = obj.get_bool( "underwater", !full && underwater );
         night_vision = obj.get_bool( "nv", !full && night_vision );
+        underwater = submerged;
         if( full || obj.has_member( "atm" ) ) {
             atm = funds;
             atm_revision = revision;
@@ -3330,7 +3396,6 @@ struct witnessed_impact {
     std::vector<int> witnesses;
 };
 std::deque<witnessed_impact> recent_impacts;
-std::deque<host_impact> local_impacts;
 // Animation events share the reliable creature frame watermark, including hits on players.
 constexpr size_t caption_limit = 64;
 struct witnessed_caption {
@@ -3553,18 +3618,6 @@ void share_combat_text( const Creature &source, const Creature &target, int dama
     }
 }
 
-const std::deque<host_impact> &host_impacts( std::chrono::steady_clock::time_point now )
-{
-    while( !local_impacts.empty() &&
-           now - local_impacts.front().time >= std::chrono::milliseconds( 1250 ) ) {
-        local_impacts.pop_front();
-    }
-    if( !local_impacts.empty() && realtime::online_guests().empty() ) {
-        local_impacts.clear();
-    }
-    return local_impacts;
-}
-
 void record_creature_impact( const Creature &target, int damage, bool died, const Creature *source )
 {
     if( damage > 0 ) {
@@ -3581,16 +3634,6 @@ void record_creature_impact( const Creature &target, int damage, bool died, cons
     const auto &guests = realtime::online_guests();
     if( guests.empty() || target.is_hallucination() || target.is_avatar() || ( !died && damage <= 0 ) ) {
         return;
-    }
-    // Native host actions already have feedback. Capture guest hits at their
-    // resolved location, even when a killing blow removes the creature before draw.
-    if( damage > 0 && source && source->is_avatar() &&
-        realtime::guest_at( source->pos_abs() ) == source && host_witnesses( target ) ) {
-        if( local_impacts.size() >= 64 ) {
-            local_impacts.pop_front();
-        }
-        local_impacts.push_back( { target.pos_abs(), damage, std::max( 0, target.get_hp() ),
-                                   target.get_hp_max(), std::chrono::steady_clock::now() } );
     }
     if( !target.realtime_entity_id() ) {
         return;
@@ -3728,10 +3771,13 @@ creature_frame creature_frame::capture( const avatar &viewer, std::uint64_t tick
         out.write( stance );
         out.start_array();
         int markers = 0;
+        std::set<std::string> seen_effects;
         for( const auto &ref : who.get_effects() ) {
             const auto &status = ref.get();
-            if( !status.disp_name().empty() ) {
-                out.write( status.get_id().str() );
+            const auto &effect = status.get_id().str();
+            if( ( !status.disp_name().empty() || fp3d_creature_icons::known( effect ) ) &&
+                seen_effects.insert( effect ).second ) {
+                out.write( effect );
                 if( ++markers >= 32 ) {
                     break;
                 }
@@ -3760,6 +3806,15 @@ creature_frame creature_frame::capture( const avatar &viewer, std::uint64_t tick
             out.member( "map_color", string_from_color( who.symbol_color() ) );
         }
         out.member( "attitude", Creature::attitude_raw_string( who.attitude_to( viewer ) ) );
+        // Evaluate sight for this observer, independently of the host's icon preference.
+        static const trait_id inattentive( "INATTENTIVE" );
+        if( ( !mon || layers.front() != "unknown_monster" ) &&
+            !viewer.has_trait( inattentive ) && who.sees( here, viewer ) ) {
+            out.member( "sees_player", true );
+        }
+        if( mon ) {
+            out.member( "hit_bar", mon->player_hit_bar_until() > now );
+        }
         if( mon && layers.front() != "unknown_monster" ) {
             out.member( "behavior", static_cast<int>( mon->attitude( &viewer ) ) );
             const auto name = remove_color_tags( mon->name() );
@@ -3967,7 +4022,7 @@ void peer_view::add_hit( std::uint64_t entity, int damage, int hp, int maximum )
     if( hits.size() >= 64 ) {
         hits.erase( hits.begin() );
     }
-    hits.push_back( { entity, damage, hp, maximum, std::chrono::steady_clock::now(), {}, {} } );
+    hits.push_back( { entity, damage, hp, maximum, std::chrono::steady_clock::now(), {} } );
 }
 
 static bool read_character_appearance( const JsonObject &row, peer_pose &p )
@@ -4015,6 +4070,30 @@ std::pair<double, double> peer_view::creature_position( const creature_pose &act
     const auto pos = fp3d_realtime_2d_pose::blend( { motion.from_x, motion.from_y, actor.z },
                      { actor.x, actor.y, actor.z }, std::clamp( elapsed / motion.seconds, 0., 1. ) );
     return { pos.x, pos.y };
+}
+
+std::string creature_pose::attitude_icon() const
+{
+    if( attitude.empty() || layers.empty() || layers.front() == "unknown_monster" ) {
+        return {};
+    }
+    return "overlay_" + attitude + ( sees_player ? "_sees_player" : "" );
+}
+
+bool peer_view::show_monster_health( const creature_pose &actor,
+                                     std::chrono::steady_clock::time_point now ) const
+{
+    if( !actor.stance.empty() || actor.outfit || actor.health <= 0 || actor.max_health <= 0 ||
+        now - creature_time >= std::chrono::seconds( 1 ) || !creature_sprite_visible( actor ) ) {
+        return false;
+    }
+    // The host flag also covers a first snapshot already taken after the hit.
+    if( actor.hit_bar.has_value() ) {
+        return *actor.hit_bar;
+    }
+    return std::any_of( hits.begin(), hits.end(), [&]( const auto &hit ) {
+        return hit.entity == actor.id && hit.damage > 0 && now - hit.time < std::chrono::seconds( 3 );
+    } );
 }
 
 bool peer_view::creature_sprite_visible( const creature_pose &actor ) const
@@ -4166,6 +4245,10 @@ bool peer_view::apply_creatures( const std::string &payload )
                     return false;
                 }
                 p.attitude = details.get_string( "attitude" );
+                p.sees_player = details.get_bool( "sees_player", false );
+                if( details.has_member( "hit_bar" ) ) {
+                    p.hit_bar = details.get_bool( "hit_bar" );
+                }
                 if( details.has_member( "action_pct" ) ) {
                     const int percent = details.get_int( "action_pct" );
                     if( percent < 0 || percent > 100 ) {
@@ -4605,6 +4688,13 @@ void peer_view::walk_preview::project( peer_pose &pose, std::chrono::steady_cloc
     pose.y = y = advance( y, pose.y, scale > 0 ? replay_y / scale : 0. );
 }
 
+bool peer_view::input_changed( const fp3d_net::held_motion &held, bool primary, bool targeting ) const
+{
+    return !last_held || held.x != last_held->x || held.y != last_held->y ||
+           held.stance != last_held->stance || held.brake != last_held->brake ||
+           primary != sent_primary || targeting != sent_targeting;
+}
+
 bool peer_view::flush_motion( const std::string &connection )
 {
     using namespace std::chrono_literals;
@@ -4616,8 +4706,7 @@ bool peer_view::flush_motion( const std::string &connection )
     auto held = *sampled;
     // service() may have just repeated the previous frame's held sample.
     // Let a newly drawn direction, stop or brake replace it immediately.
-    const bool changed = last_held && ( held.x != last_held->x || held.y != last_held->y ||
-                                       held.stance != last_held->stance || held.brake != last_held->brake );
+    const bool changed = input_changed( held, false, false );
     if( !changed && now < next_input ) {
         return true;
     }
@@ -7572,7 +7661,9 @@ void peer_view::service_menu( const std::string &connection )
         const bool spell_missing = ( self_cast && terrain.self_spells.empty() ) ||
                                    ( aim && ( terrain.aimed_spells.empty() ||
                                      ( recast && !terrain.aimed_spells.count( terrain.last_spell ) ) ) );
-        if( ( shortcut && ( work || players.empty() || dashboard.vehicle_id ) ) ||
+        if( ( shortcut && ( work || players.empty() ||
+                            ( dashboard.vehicle_id && action != panel_action::run &&
+                              action != panel_action::reload ) ) ) ||
             ( !shortcut && action != panel_action::quick && ( !selected || spell_missing ) ) ) {
             inventory->activity_error = action == panel_action::controls ?
                 fp3d_ui::text( "No unique controls in reach. Select a driving seat directly.",
@@ -8701,14 +8792,22 @@ bool peer_view::cancel_work( const std::string &connection )
     return true;
 }
 
+int peer_view::visible_aim_range( bool fresh_aim, bool pointer_mode, bool braced ) const
+{
+    const bool ready = !weapon_mode::defensive( hud.weapon_mode ) && ( reach_weapon.empty() || braced );
+    return fp3d_realtime_range::visible_radius( fresh_aim, pointer_mode, ready, aim_range );
+}
+
 void peer_view::suspend_local_input( const std::string &connection )
 {
+    fp3d_realtime_range::radius = 0;
     modern_throw::preview_range = 0;
     modern_reach::reticle = modern_reach::cue::off;
     fp3d_compositor::set_realtime_aim_steadiness( std::nullopt, false );
     aim_anchor.reset();
     sampled.reset();
     last_held.reset();
+    sent_primary = sent_targeting = false;
     pressed_action.reset();
     primary_capture = cycle_mode = false;
     reload_started.reset();
@@ -8832,9 +8931,10 @@ void peer_view::draw( const std::string &connection )
         }
     }
     project_vehicles( display, render_time );
+    const fp3d_peer_grid::axis grid_x( display.front().x, center.x, size );
+    const fp3d_peer_grid::axis grid_y( display.front().y, center.y, size );
     const auto screen = [&]( double x, double y ) {
-        return ImVec2( center.x + static_cast<float>( x - display.front().x ) * size,
-                       center.y + static_cast<float>( y - display.front().y ) * size );
+        return ImVec2( grid_x.screen( x ), grid_y.screen( y ) );
     };
     const auto mouse = ImGui::GetMousePos();
     const auto key_pressed = [&]( const std::string &command ) {
@@ -8960,6 +9060,10 @@ void peer_view::draw( const std::string &connection )
                                 terrain.version, near && cell.cargo, near ? cell.controls : 0, !near, false, entity };
     };
     const bool three_d = fp3d_compositor::present_peer_scene( *this, display );
+    // X is a world observation action in both control profiles. The drawn
+    // inspection component already uses the correct classic or modern style,
+    // so the key only needs to refresh the target under the current camera.
+    const bool look_pressed = standard_pressed( ACTION_LOOK );
     if( !menu && standard_pressed( ACTION_LIST_ITEMS ) ) {
         menu = std::make_shared<fp3d_nearby::live_list>();
     }
@@ -9004,8 +9108,8 @@ void peer_view::draw( const std::string &connection )
     }
     if( inventory ) {
         inventory->map_tile_size = three_d ? 0.f : size;
-        inventory->map_eye_x = display.front().x;
-        inventory->map_eye_y = display.front().y;
+        inventory->map_eye_x = grid_x.world( center.x );
+        inventory->map_eye_y = grid_y.world( center.y );
     }
     std::set<std::pair<int, int>> occupied;
     if( !three_d ) {
@@ -9045,7 +9149,13 @@ void peer_view::draw( const std::string &connection )
     } else {
         background();
     }
+    std::optional<peer_pixels> pixels;
     if( !three_d ) {
+        static fp3d_pixel_effects::storm_clock storm;
+        if( environment ) {
+            pixels.emplace( *environment, terrain.z, size, storm );
+        }
+        const bool water = !terrain.underwater && get_option<bool>( "FP3D_2D_WATER" );
         for( const auto &sound : sound_markers ) {
             const auto &pos = sound.position;
             const auto at = screen( pos.x() + 0.5, pos.y() + 0.5 );
@@ -9055,7 +9165,16 @@ void peer_view::draw( const std::string &connection )
                                            pos.z() - terrain.z, sound.opacity );
             }
         }
-        for( const auto &[pos, layers] : terrain.cells ) {
+        if( terrain_draw_version != terrain.version ) {
+            terrain_draw_cells.clear();
+            terrain_draw_cells.reserve( terrain.cells.size() );
+            for( auto it = terrain.cells.cbegin(); it != terrain.cells.cend(); ++it ) {
+                terrain_draw_cells.push_back( it );
+            }
+            terrain_draw_version = terrain.version;
+        }
+        for( const auto &cell_it : terrain_draw_cells ) {
+            const auto &[pos, layers] = *cell_it;
             const auto top = screen( pos.first, pos.second );
             if( top.x + 2 * size < vp->Pos.x || top.x - size > vp->Pos.x + vp->Size.x ||
                 top.y + 2 * size < vp->Pos.y || top.y - 3 * size > vp->Pos.y + vp->Size.y ) {
@@ -9066,12 +9185,22 @@ void peer_view::draw( const std::string &connection )
             const auto draw = [&]( const std::string &sprite ) {
                 tilecontext->draw_peer_tile( *list, sprite, top.x, top.y, size, false, light, terrain.night_vision );
             };
+            const point_abs_ms world( pos.first, pos.second );
+            const point pixel( std::lround( top.x ), std::lround( top.y ) );
+            const auto seed = fp3d_pixel_effects::mix( uint32_t( pos.first ) * 73856093u ^
+                              uint32_t( pos.second ) * 19349663u );
             tilecontext->draw_peer_tile( *list, layers.first, top.x, top.y, size, false, light,
-                                         terrain.night_vision, nullptr, TILE_CATEGORY::TERRAIN, 0,
+                                         terrain.night_vision, nullptr, TILE_CATEGORY::TERRAIN, seed,
                                          layers.terrain_connections, layers.terrain_rotation );
+            if( water && !layers.remembered ) {
+                tilecontext->draw_peer_water( *list, layers.first, world, pixel, size, light, terrain.night_vision );
+            }
+            if( pixels ) {
+                pixels->add( layers, world, pixel );
+            }
             if( !layers.second.empty() ) {
                 tilecontext->draw_peer_tile( *list, layers.second, top.x, top.y, size, false, light,
-                                             terrain.night_vision, nullptr, TILE_CATEGORY::FURNITURE, 0,
+                                             terrain.night_vision, nullptr, TILE_CATEGORY::FURNITURE, seed,
                                              layers.furniture_connections, layers.furniture_rotation );
             }
             if( layers.remembered ) {
@@ -9137,6 +9266,10 @@ void peer_view::draw( const std::string &connection )
             }
             if( !layers.field_id.empty() ) {
                 draw_field( layers.field_id, layers.intensity );
+            }
+            if( layers.revivable ) {
+                tilecontext->draw_peer_tile( *list, "zombie_revival_indicator", top.x, top.y, size,
+                                             false, lit_level::LIT, false );
             }
             if( mouse.x >= top.x && mouse.x < top.x + size &&
                 mouse.y >= top.y && mouse.y < top.y + size ) {
@@ -9231,7 +9364,8 @@ void peer_view::draw( const std::string &connection )
         }
     }
     caption_lines.clear();
-    if( terrain.z != creature_level || !get_option<bool>( "ANIMATION_SCT" ) ) {
+    if( terrain.z != creature_level || !get_option<bool>( "ANIMATIONS" ) ||
+        !get_option<bool>( "ANIMATION_SCT" ) ) {
         captions.vSCT.clear();
     }
     caption_clock.advance( captions, render_time - caption_time );
@@ -9271,46 +9405,33 @@ void peer_view::draw( const std::string &connection )
                                    msgtype_to_tilecolor( line.getMsgType(), old ),
                                    msgtype_to_tilecolor( line.getMsgType( "second" ), old ), three_d ? 0 : dx } );
     }
-    // The damage text fades at 1.25 s. Keep the hit for the 3D health bar.
-    const auto cutoff = std::chrono::steady_clock::now() - std::chrono::milliseconds( three_d ? 3000 : 1250 );
+    // Retain impacts for legacy health bars, independently of native scrolling text.
+    const auto cutoff = render_time - std::chrono::seconds( 3 );
     hits.erase( std::remove_if( hits.begin(), hits.end(), [&]( const auto &hit ) {
         return hit.time <= cutoff;
     } ), hits.end() );
-    for( auto &hit : hits ) {
-        hit.screen.reset();
-        if( hit.last_position && terrain.z == creature_level ) {
-            const auto [x, y] = *hit.last_position;
-            if( three_d ) {
-                hit.screen = fp3d_compositor::project_peer( x, y, creature_level, 1.8f );
-            } else {
-                const auto at = screen( x, y - 0.5 );
-                if( at.x >= vp->Pos.x && at.x < vp->Pos.x + vp->Size.x &&
-                    at.y >= vp->Pos.y && at.y < vp->Pos.y + vp->Size.y ) {
-                    hit.screen = std::make_pair( static_cast<int>( at.x ), static_cast<int>( at.y ) );
-                }
-            }
-        }
-    }
     std::uint64_t pointed_actor = 0;
-    if( three_d ) {
-        for( auto &hit : hits ) {
-            if( const auto it = creatures.find( hit.entity ); it != creatures.end() ) {
-                const auto &who = it->second;
-                const auto age = std::chrono::duration<double>( std::chrono::steady_clock::now() -
-                                 creature_time ).count();
-                const auto pos = creature_position( who, age );
-                hit.screen = fp3d_compositor::project_peer( pos.first, pos.second, who.z, 1.8f );
-            }
-        }
-    } else {
+    if( !three_d ) {
         const bool animate = get_option<bool>( fp3d_sprite_walk::option );
         const auto frame_time = SDL_GetTicks();
         steps.begin_frame();
-        const auto draw_actor = [&]( const peer_pose &pose, const ImVec2 &top, lit_level light ) {
+        const bool animate_creatures = get_option<bool>( "FP3D_CREATURE_ANIMATION" );
+        const bool shadows = size >= 16 && get_option<bool>( "FP3D_2D_LIGHTING" );
+        if( !animate_creatures ) {
+            creature_steps.reset();
+        }
+        const auto draw_actor = [&]( const peer_pose &pose, const ImVec2 &top, lit_level light,
+                                     int walk_frame = -1 ) {
+            if( shadows ) {
+                const point base( std::lround( top.x ), std::lround( top.y ) );
+                for( const auto &r : fp3d_pixel_effects::shadow_strips( base, size, size ) ) {
+                    list->AddRectFilled( { r.x, r.y }, { r.x + r.w, r.y + r.h }, IM_COL32( 5, 6, 19, 100 ) );
+                }
+            }
             const int first_vertex = list->VtxBuffer.Size;
             const auto draw_layer = [&]( const std::string &id, TILE_CATEGORY category = TILE_CATEGORY::NONE ) {
                 if( tilecontext->draw_peer_tile( *list, id, top.x, top.y, size, pose.left, light,
-                                                 terrain.night_vision, &mouse, category, pose.id ) ) {
+                                                 terrain.night_vision, &mouse, category, pose.id, -1, -1, walk_frame ) ) {
                     // Later opaque layers cover earlier creatures. A player or NPC
                     // covers the sprite below but cannot become a monster target.
                     pointed_actor = pose.outfit ? 0 : pose.id;
@@ -9384,7 +9505,47 @@ void peer_view::draw( const std::string &connection )
             }
             const auto light = cell == terrain.cells.end() || cell->second.remembered ||
                                cell->second.light == lit_level::DARK ? lit_level::LOW : cell->second.light;
-            draw_actor( actor, top, light );
+            const int first = list->VtxBuffer.Size;
+            const int walk_frame = animate_creatures && !actor.outfit && !( actor.flags & fp3d_fling::mask ) ?
+                                   creature_steps.update( id, pos.first, pos.second, actor.z, frame_time,
+                                           fp3d_creature_walk::playback_rate( actor.speed ) ) : -1;
+            draw_actor( actor, top, light, walk_frame );
+            if( list->VtxBuffer.Size == first ) {
+                continue;
+            }
+            if( show_monster_health( actor, render_time ) ) {
+                float head = list->VtxBuffer[first].pos.y;
+                for( int i = first + 1; i < list->VtxBuffer.Size; ++i ) {
+                    head = std::min( head, list->VtxBuffer[i].pos.y );
+                }
+                const int width = std::clamp( static_cast<int>( size * .75f ), 5, 120 );
+                const int height = std::clamp( static_cast<int>( size / 8 ), 3, 12 );
+                const float x = std::round( top.x + size * .5f ) - width / 2;
+                const float y = std::floor( head ) - height - 2;
+                const float hp = std::min( 1.f, static_cast<float>( actor.health ) / actor.max_health );
+                const auto color = fp3d_attack_bar::health_color( hp );
+                list->AddRectFilled( ImVec2( x, y ), ImVec2( x + width, y + height ),
+                                     IM_COL32( 22, 22, 23, 240 ) );
+                list->AddRectFilled( ImVec2( x + 1, y + 1 ),
+                                     ImVec2( x + 1 + std::ceil( hp * ( width - 2 ) ), y + height - 1 ),
+                                     IM_COL32( color.r, color.g, color.b, color.a ) );
+            }
+            // Icon pixels must never expand the clickable silhouette of a monster.
+            if( show_creature_overlay_icons ) {
+                if( !actor.outfit ) {
+                    for( const auto &effect : actor.effects ) {
+                        std::string icon;
+                        if( tilecontext->find_overlay_looks_like( true, "effect_" + effect, "", icon ) ) {
+                            tilecontext->draw_peer_tile( *list, icon, top.x, top.y, size, actor.left,
+                                                         light, terrain.night_vision );
+                        }
+                    }
+                }
+                const auto icon = actor.attitude_icon();
+                if( !icon.empty() ) {
+                    tilecontext->draw_peer_tile( *list, icon, top.x, top.y, size, false, lit_level::LIT, false );
+                }
+            }
             if( const auto bar = fp3d_attack_bar::warning( size, actor.action_progress,
                                  actor.melee_windup && actor.health > 0 ) ) {
                 const float x = top.x + ( size - bar->width ) * .5f;
@@ -9399,11 +9560,6 @@ void peer_view::draw( const std::string &connection )
             if( !actor.speech.empty() ) {
                 labels.push_back( { static_cast<int>( top.x + size / 2 ),
                                     static_cast<int>( top.y - size / 2 ), {}, actor.speech } );
-            }
-            for( auto &hit : hits ) {
-                if( hit.entity == id ) {
-                    hit.screen = std::make_pair( static_cast<int>( top.x + size / 2 ), static_cast<int>( top.y ) );
-                }
             }
         }
         for( const auto &pose : display ) {
@@ -9431,6 +9587,9 @@ void peer_view::draw( const std::string &connection )
             list->AddLine( a, b, link.tongue ? IM_COL32( 232, 116, 162, 225 ) :
                            IM_COL32( 164, 90, 116, 220 ), width );
         }
+    }
+    if( pixels ) {
+        pixels->draw( *list );
     }
     if( !projectiles.empty() && ( death_tick || !get_option<bool>( "ANIMATION_PROJECTILES" ) ) ) {
         projectiles.clear();
@@ -9598,11 +9757,12 @@ void peer_view::draw( const std::string &connection )
     const bool pointer_mode = !three_d || fp3d_compositor::overhead();
     // The readout itself may appear under the pointer. Keep observing the
     // same tile across frames, but never activate it through the readout.
+    const bool keyboard_world_input = classic || !pointer_mode;
     const bool observe_input = !weapon_mode::wheel_open && !menu && !target && !chat::typing() && !talking &&
                                now >= inventory_deadline && !ImGui::GetIO().WantTextInput &&
-                               ( !pointer_mode || ( ImGui::IsMousePosValid() &&
+                               ( keyboard_world_input || ( ImGui::IsMousePosValid() &&
                                  ImGui::IsWindowHovered() && !hud_hit( mouse.x, mouse.y, false ) ) );
-    const bool world_input = observe_input && ( !pointer_mode || !hud_hit( mouse.x, mouse.y ) );
+    const bool world_input = observe_input && ( keyboard_world_input || !hud_hit( mouse.x, mouse.y ) );
     std::optional<tripoint_abs_ms> observed;
     std::uint64_t observed_entity = 0;
     std::optional<tripoint_abs_ms> actor_position;
@@ -9621,10 +9781,39 @@ void peer_view::draw( const std::string &connection )
                 observed = hover_target->position;
                 observed_entity = hover_target->creature_entity_id;
             }
+        } else if( classic && look_pressed ) {
+            // Classic X observes the tile nearest the player in the 2D peer
+            // view, matching the shared realtime keyboard path.
+            const int px = static_cast<int>( std::floor( players.front().x ) );
+            const int py = static_cast<int>( std::floor( players.front().y ) );
+            observed = tripoint_abs_ms( px, py, terrain.z );
+        } else if( classic ) {
+            // In original UI mode E follows the native nearby interaction
+            // convention. Do not require the mouse to be moved over an item.
+            const int px = static_cast<int>( std::floor( players.front().x ) );
+            const int py = static_cast<int>( std::floor( players.front().y ) );
+            for( int radius = 0; radius <= 1 && !observed; ++radius ) {
+                for( int dy = -radius; dy <= radius && !observed; ++dy ) {
+                    for( int dx = -radius; dx <= radius; ++dx ) {
+                        if( std::max( std::abs( dx ), std::abs( dy ) ) != radius ) {
+                            continue;
+                        }
+                        const auto it = terrain.cells.find( { px + dx, py + dy } );
+                        if( it == terrain.cells.end() || it->second.remembered ) {
+                            continue;
+                        }
+                        const auto &cell = it->second;
+                        if( cell.token || cell.cargo || cell.door || cell.offers_stairs( 1 ) ||
+                            cell.offers_stairs( -1 ) || realtime::pipe_direction( cell.first ) ||
+                            !cell.writing.empty() ) {
+                            observed = tripoint_abs_ms( px + dx, py + dy, terrain.z );
+                            break;
+                        }
+                    }
+                }
+            }
         } else {
-            observed = tripoint_abs_ms( static_cast<int>( std::floor( display.front().x + ( mouse.x - center.x ) / size ) ),
-                                        static_cast<int>( std::floor( display.front().y + ( mouse.y - center.y ) / size ) ),
-                                        terrain.z );
+            observed = tripoint_abs_ms( grid_x.pick( mouse.x ), grid_y.pick( mouse.y ), terrain.z );
         }
     }
     inspect_tile( actor_position ? actor_position : observed, !pointer_mode && !work &&
@@ -9720,7 +9909,7 @@ void peer_view::draw( const std::string &connection )
                 return true;
             }
             if( !up && !down && !cell.door ) {
-                if( !pointer_mode && near && ( cell.token || cell.cargo ) ) {
+                if( ( classic || !pointer_mode ) && near && ( cell.token || cell.cargo ) ) {
                     pending_pickup = 0;
                     send_message( connection, fp3d_net::kind::inventory,
                                   browse_request( tripoint_abs_ms( x, y, terrain.z ) ) );
@@ -9829,20 +10018,21 @@ void peer_view::draw( const std::string &connection )
     if( braced ) {
         modern_reach::reticle = reach.status == modern_reach::cue::off ? modern_reach::cue::empty : reach.status;
         fp3d_compositor::set_realtime_aim_steadiness( 1.f, true );
-        if( pointer_mode && three_d ) {
-            fp3d_realtime_range::radius = aim_range;
-        } else if( !three_d ) {
-            for( int i = 0; i < 128; i += 2 ) {
-                const auto a = fp3d_realtime_range::point_at( aim_range * size, i, 128 );
-                const auto b = fp3d_realtime_range::point_at( aim_range * size, i + 1, 128 );
-                list->AddLine( ImVec2( center.x + a.x, center.y + a.y ),
-                               ImVec2( center.x + b.x, center.y + b.y ), IM_COL32( 236, 187, 93, 180 ) );
-            }
+    }
+    const bool fresh_aim = aiming && now - pose_time < std::chrono::milliseconds( 450 );
+    const int radius = visible_aim_range( fresh_aim, pointer_mode, braced );
+    fp3d_realtime_range::radius = radius;
+    if( !three_d && radius > 0 ) {
+        for( int i = 0; i < 128; i += 2 ) {
+            const auto a = fp3d_realtime_range::point_at( radius * size, i, 128 );
+            const auto b = fp3d_realtime_range::point_at( radius * size, i + 1, 128 );
+            list->AddLine( ImVec2( center.x + a.x, center.y + a.y ),
+                           ImVec2( center.x + b.x, center.y + b.y ), IM_COL32( 236, 187, 93, 180 ) );
         }
     }
     modern_throw::preview_range = throwing && aiming && !pointer_mode ? aim_range : 0;
     aim_anchor.reset();
-    if( ( braced && pointer_mode ) || ( aiming && steadiness && now - pose_time < std::chrono::milliseconds( 450 ) ) ) {
+    if( radius > 0 || ( fresh_aim && steadiness ) ) {
         aim_anchor = pointer_mode ? std::make_pair( mouse.x, mouse.y ) :
                      std::make_pair( center.x, center.y );
     }
@@ -9910,8 +10100,8 @@ void peer_view::draw( const std::string &connection )
                     point_at( tile->x(), tile->y() );
                 }
             } else {
-                const int x = static_cast<int>( std::floor( origin.x + ( mouse.x - center.x ) / size ) );
-                const int y = static_cast<int>( std::floor( origin.y + ( mouse.y - center.y ) / size ) );
+                const int x = grid_x.pick( mouse.x );
+                const int y = grid_y.pick( mouse.y );
                 if( terrain.cells.count( { x, y } ) ) {
                     point_at( x, y );
                 }
@@ -9931,9 +10121,9 @@ void peer_view::draw( const std::string &connection )
         if( classic ? standard_pressed( ACTION_TOGGLE_RUN ) :
             key_pressed( camera_relative ? "FP3D_RUN" : "MODERN_2D_RUN" ).has_value() ) {
             toggle( stance::run );
-        } else if( key_pressed( "FP3D_CROUCH" ) ) {
+        } else if( classic ? standard_pressed( ACTION_TOGGLE_CROUCH ) : key_pressed( "FP3D_CROUCH" ).has_value() ) {
             toggle( stance::crouch );
-        } else if( key_pressed( "FP3D_PRONE" ) ) {
+        } else if( classic ? standard_pressed( ACTION_TOGGLE_PRONE ) : key_pressed( "FP3D_PRONE" ).has_value() ) {
             toggle( stance::prone );
         }
         const double camera = three_d ? std::remainder( fp3d_compositor::heading(), 360.f ) : 0.;
@@ -9945,23 +10135,26 @@ void peer_view::draw( const std::string &connection )
         const int requested_stance = motion.stance == stance::crouch ? static_cast<int>( stance::crouch ) :
                                      preferred_stance;
         const bool brake = motion.brake && ( players.front().flags & peer_pose::driving );
+        const fp3d_net::held_motion held{ 0, 0, dx, dy, requested_stance, brake, camera };
+        const bool primary = primary_capture && live.has_value();
+        const bool targeting = live.has_value();
+        const bool discrete_input = cycle_mode || pressed_action.has_value();
         sampled.reset();
         // Never let a later UDP sequence invalidate a reliable edge still in flight.
         // Fast UDP packets in this protocol carry walk/run only. Use the existing
         // command representation for crouch/prone, including with hybrid LAN.
         if( requested_stance <= static_cast<int>( stance::run ) && !cycle_mode &&
-            !pressed_action && !live && !primary_capture && !death_tick ) {
-            sampled = fp3d_net::held_motion{ 0, 0, dx, dy, requested_stance, brake, camera };
+            !pressed_action && !live && !primary_capture && !death_tick && !sent_primary && !sent_targeting ) {
+            sampled = held;
             sampled_at = now;
             if( flush_motion( connection ) ) {
                 return;
             }
         }
-        if( now < next_input ) {
+        // Rate-limit repeats, never a new press, release, direction or stance.
+        if( !discrete_input && !input_changed( held, primary, targeting ) && now < next_input ) {
             return;
         }
-        next_input = now + std::chrono::milliseconds( 40 );
-        last_held.reset();
         std::ostringstream buffer;
         JsonOut out( buffer );
         out.start_object();
@@ -9975,7 +10168,6 @@ void peer_view::draw( const std::string &connection )
             out.member( "brake", true );
         }
         out.member( "camera", camera );
-        const bool discrete_input = cycle_mode || pressed_action.has_value();
         if( cycle_mode ) {
             out.member( "cycle_mode", true );
         }
@@ -9985,7 +10177,7 @@ void peer_view::draw( const std::string &connection )
             out.start_array();
             out.write( action->bearing );
             out.write( pressed_action.has_value() );
-            out.write( primary_capture && live.has_value() );
+            out.write( primary );
             out.end_array();
             if( action->thrust ) {
                 out.member( "thrust", true );
@@ -10012,9 +10204,14 @@ void peer_view::draw( const std::string &connection )
         out.end_object();
         if( send_message( connection, discrete_input ? fp3d_net::kind::command :
                           fp3d_net::kind::movement_sample, buffer.str() ) ) {
-            if( discrete_input || action ) {
+            if( discrete_input || action || sent_primary || sent_targeting ) {
                 reliable_barrier = sequence;
             }
+            last_held = held;
+            sent_primary = primary;
+            sent_targeting = targeting;
+            last_input_sent = now;
+            next_input = now + std::chrono::milliseconds( 40 );
             cycle_mode = false;
             pressed_action.reset();
             preview.input( dx, dy, camera, sequence );

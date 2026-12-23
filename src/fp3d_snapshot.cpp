@@ -35,6 +35,7 @@
 
 #include "avatar.h"
 #include "cata_tiles.h"
+#include "fp3d_creature_icons.h"
 #include "character.h"
 #include "character_id.h"
 #include "creature_tracker.h"
@@ -966,66 +967,7 @@ sprite describe_creature( const Creature &critter, const avatar &you, const map 
             return false;
         } ), image.overlays.end() );
     }
-    // Map every remaining UndeadPeople effect marker to its exact active
-    // effect ID. The pack-only temp/morale_wet art stays dormant unless an
-    // optional mod actually registers that effect. Urgent effects come first;
-    // the renderer limits the column to four icons that have tileset art.
-    // Keep lookup keys owned once, instead of constructing a temporary string
-    // for every effect probe on every creature in every snapshot.
-    static const std::string extra_effects_by_priority[] = {
-        "onfire",
-        "attention",
-        "stunned",
-        "downed",
-        "grabbed",
-        "webbed",
-        "poison",
-        "badpoison",
-        "paralyzepoison",
-        "zapped",
-        "shattered",
-        "winded",
-        "hypovolemia",
-        "asthma",
-        "dazed",
-        "fetid_goop",
-        "teargas",
-        "boomered",
-        "spores",
-        "nausea",
-        "flu",
-        "common_cold",
-        "foodpoison",
-        "frostbite",
-        "blisters",
-        "cold",
-        "hot",
-        "glowing",
-        "slimed",
-        "laserlocked",
-        "glare",
-        "snow_glare",
-        "deaf",
-        "visuals",
-        "drunk",
-        "high",
-        "sleep",
-        "shrieking",
-        "pacified",
-        "docile",
-        "pet",
-        "evil",
-        "happy",
-        "sad",
-        "earphones",
-        "playing_instrument",
-        "milked",
-        "bouldering",
-        "teleglow",
-        "morale_wet",
-        "temp"
-    };
-    for( const std::string &id : extra_effects_by_priority ) {
+    for( const std::string &id : fp3d_creature_icons::priority ) {
         if( active_effects.count( id ) != 0 ) {
             image.status_icons.emplace_back( std::string( "overlay_effect_" ) + id );
         }
@@ -1163,6 +1105,12 @@ void capture_sprites( scene_snapshot &scene, const avatar &you, const map &here,
                                       top_item.typeId().str() } );
         }
         image.multiple_items = tile.get_item_count() > 1;
+        if( image.multiple_items && !image.revivable ) {
+            const auto &stack = tile.get_items();
+            image.revivable = std::any_of( stack.begin(), stack.end(), []( const item &entry ) {
+                return entry.can_revive();
+            } );
+        }
         image.height = .7f;
         image.elevation = ground_height;
         if( const auto &furniture = furniture_model( here.furn( p ).id().str() ) ) {

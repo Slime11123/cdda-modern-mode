@@ -14,6 +14,24 @@
 #include "player_helpers.h"
 #include "type_id.h"
 
+TEST_CASE( "native_shadow_phase_is_stable_far_from_world_origin", "[native_shadow_phase]" )
+{
+    using namespace fp3d_gpu_camera_math;
+    const auto clip = []( double x, float angle ) {
+        return sun_shadow_clip_from_world( { .8f * std::cos( angle ), .6f, .8f * std::sin( angle ) },
+                                           native_shadow_anchor( { x, 0., -900005. } ), 38.f, 2048 );
+    };
+    const auto a = clip( 1000010., .4f ).transform( 2, 0, 3 );
+    const auto b = clip( 1000011., .4f ).transform( 1, 0, 3 );
+    const auto c = clip( 1000010., .40007f ).transform( 2, 0, 3 );
+    for( int i : { 0, 1 } ) {
+        const float step = ( b[i] - a[i] ) * 1024;
+        CHECK( std::abs( step - std::round( step ) ) < .001f );
+        const float drift = ( c[i] - a[i] ) * 1024;
+        CHECK( std::abs( drift - std::round( drift ) ) < .2f );
+    }
+}
+
 TEST_CASE( "continuous_rider_tracks_each_sample_without_a_second_interpolation",
            "[fp3d][camera][realtime_native]" )
 {

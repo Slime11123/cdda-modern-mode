@@ -280,7 +280,7 @@ void admission_server::initialize( const realtime::world_snapshot &snapshot )
     // the room's first host position separate from the permanent world origin.
     if( world_generator->active_world ) {
         rules_digest = room_rules( *world_generator->active_world );
-        respawn_origin = world_origin( world_generator->active_world->folder_path() );
+        respawn_origin = restore_origin( get_avatar(), world_generator->active_world->folder_path() );
     }
     legacy_start = !respawn_origin;
     if( legacy_start ) {
@@ -309,6 +309,7 @@ struct admission_server::active_guest {
     clock_type::time_point next_poses{};
     clock_type::time_point next_reliable{};
     std::uint64_t fast_tick = 0;
+    std::uint64_t reliable_pose_tick = 0;
     std::uint64_t next_far_tick = 0;
     std::uint64_t last_motion_ack = 0;
     std::uint64_t refresh_motion = 0;
@@ -411,11 +412,16 @@ void admission_server::publish( active_guest &viewer, const std::string &key )
     // A wall-clock deadline can fall just after a simulation step. Don't
     // skip that tick or consume the next tick's slot on a redraw.
     const bool fresh_motion = hybrid && tick > viewer.fast_tick;
-    if( !tilecontext || ( !fresh_motion && now < viewer.next_poses ) ) {
+    const bool new_reliable_pose = !hybrid && tick > viewer.reliable_pose_tick;
+    if( !tilecontext || ( !fresh_motion && !new_reliable_pose && now < viewer.next_poses ) ) {
         publish_map();
         return;
     }
-    if( now >= viewer.next_poses ) {
+    if( !hybrid ) {
+        // Send the result of the step that consumed input, not a second
+        // wall-clock poll of the previous step. Retain an idle keepalive.
+        viewer.next_poses = now + std::chrono::milliseconds( 100 );
+    } else if( now >= viewer.next_poses ) {
         const auto period = std::chrono::milliseconds( 50 );
         viewer.next_poses = viewer.next_poses + period <= now ? now + period : viewer.next_poses + period;
     }
@@ -588,7 +594,7 @@ void admission_server::publish( active_guest &viewer, const std::string &key )
             viewer.death_tick = std::max<std::uint64_t>( 1, tick );
         }
         out.member( "death_tick", viewer.death_tick );
-        out.member( "room_start", legacy_start );
+        out.member( "room_start", !character_origin( *viewer.player ) && legacy_start );
         out.member( "respawn_failed", viewer.respawn_failed );
         out.member( "respawn_replies", viewer.respawn_replies );
         out.member( "respawn_targets" );
@@ -876,6 +882,7 @@ void admission_server::publish( active_guest &viewer, const std::string &key )
     const bool notice = write_guest_notice( out, *viewer.player, static_cast<size_t>( buffer.tellp() ) );
     out.end_object();
     if( send_message( key, kind::poses, buffer.str() ) ) {
+        viewer.reliable_pose_tick = tick;
         if( hit ) {
             ++viewer.hit_sequence;
             realtime::consume_guest_hit( *viewer.player );
@@ -913,7 +920,7 @@ bool admission_server::try_respawn( std::uint64_t endpoint, std::uint64_t near )
         return false;
     }
     std::optional<tripoint_abs_ms> center;
-    if( !near ) {
+    if( !near && endpoint == 1 ) {
         center = respawn_origin;
     }
     std::vector<tripoint_abs_ms> occupied;
@@ -924,6 +931,12 @@ bool admission_server::try_respawn( std::uint64_t endpoint, std::uint64_t near )
         }
     }
     for( const auto &[key, guest] : guests ) {
+        if( !near && guest->endpoint.value == endpoint ) {
+            center = character_origin( *guest->player );
+            if( !center ) {
+                center = respawn_origin;
+            }
+        }
         if( !guest->player->is_dead_state() ) {
             occupied.push_back( guest->player->pos_abs() );
             if( near == guest->endpoint.value && !guest->leaving && transport_open( key ) ) {
@@ -1383,6 +1396,7 @@ std::string admission_server::admit( const std::string &key, const std::string &
                 body.set_realtime_tile_position( r.x - pos.x(), r.y - pos.y() );
             }
         }
+        restore_origin( *guest->player, dir );
         r.nickname = nickname;
         // Never reuse a retired endpoint. Any queued command for it dies with the old binding.
         const realtime::player_id endpoint{ next_endpoint++ };
@@ -1530,8 +1544,101 @@ void admission_server::publish_roster()
     }
 }
 
-// Sample only the newest held intent just before the fixed step consumes
-// commands. Reliable actions stay in service(), in order and on the game thread.
+void admission_server::submit_input( active_guest &guest, const std::string &payload )
+{
+    const auto now = clock_type::now();
+    if( now < guest.next_command ) {
+        return;
+    }
+    guest.next_command = now + std::chrono::milliseconds( 10 );
+    try {
+        const auto obj = json_loader::from_string( payload ).get_object();
+        obj.allow_omitted_members();
+        realtime::player_command command;
+        command.sequence = obj.get_member( "sequence" ).get_uint64();
+        command.observed_tick.value = obj.get_member( "tick" ).get_uint64();
+        command.observed_version = obj.get_member( "version" ).get_uint64();
+        command.movement.x = obj.get_int( "x" );
+        command.movement.y = obj.get_int( "y" );
+        command.movement.brake = obj.get_bool( "brake", false ) && guest.player->controlling_vehicle;
+        const int stance = obj.get_int( "stance" );
+        const auto heading = obj.get_float( "heading" );
+        if( stance >= 0 && stance <= 3 && std::isfinite( heading ) &&
+            command.movement.x >= -1 && command.movement.x <= 1 &&
+            command.movement.y >= -1 && command.movement.y <= 1 ) {
+            command.movement.stance = static_cast<realtime::movement_stance>( stance );
+            command.view_heading_degrees = heading;
+            const auto movement_heading = obj.get_float( "camera", 0.f );
+            if( !std::isfinite( movement_heading ) || std::abs( movement_heading ) > 360.f ) {
+                return;
+            }
+            command.movement.heading_degrees = movement_heading;
+            if( obj.has_member( "primary" ) ) {
+                const auto primary = obj.get_array( "primary" );
+                if( primary.size() != 3 ) {
+                    return;
+                }
+                const double bearing = primary.get_float( 0 );
+                if( !std::isfinite( bearing ) || std::abs( bearing ) > 360.0 ) {
+                    return;
+                }
+                command.combat.heading_degrees = bearing;
+                command.combat.primary_pressed = primary[1].get_bool();
+                command.combat.primary_held = primary[2].get_bool();
+                command.view_heading_degrees = bearing;
+            }
+            if( obj.has_member( "melee_target" ) ) {
+                const auto id = obj.get_member( "melee_target" ).get_uint64();
+                if( obj.has_member( "aim" ) || ( !command.combat.primary_pressed &&
+                    !command.combat.primary_held ) || !id ||
+                    guest.sent_creatures.z != guest.player->posz() ||
+                    !guest.sent_creatures.positions.count( id ) ) {
+                    return;
+                }
+                command.combat.melee_target.value = id;
+            }
+            command.combat.cycle_fire_mode = obj.get_bool( "cycle_mode", false );
+            if( obj.get_bool( "thrust", false ) ) {
+                if( !obj.has_member( "primary" ) || obj.has_member( "aim" ) ||
+                    command.combat.melee_target.value ||
+                    !modern_reach::range( *guest.player, guest.player->get_wielded_item() ) ) {
+                    return;
+                }
+                command.combat.aim_held = true;
+                if( obj.has_member( "thrust_pitch" ) ) {
+                    command.combat.aim_camera_pitch_degrees = obj.get_float( "thrust_pitch" );
+                }
+            } else if( obj.has_member( "aim" ) ) {
+                const auto aim = obj.get_array( "aim" );
+                if( ( aim.size() != 3 && aim.size() != 4 ) || !obj.has_member( "primary" ) ) {
+                    return;
+                }
+                const auto origin = guest.player->pos_abs();
+                const int x = aim.get_int( 0 );
+                const int y = aim.get_int( 1 );
+                const int z = aim.get_int( 2 );
+                // Check absolute coordinates before any map conversion.
+                if( std::abs( x - double( origin.x() ) ) > 65 ||
+                    std::abs( y - double( origin.y() ) ) > 65 || z != origin.z() ) {
+                    return;
+                }
+                if( aim.size() == 4 ) {
+                    command.combat.aim_camera_pitch_degrees = aim.get_float( 3 );
+                }
+                command.combat.aim_held = true;
+                command.combat.aim_point = realtime::world_position{ x + .5, y + .5, z };
+            }
+            if( session.submit( guest.endpoint, command ) ) {
+                authority.set_guest_active( guest.endpoint, true );
+            }
+        }
+    } catch( const std::exception & ) {
+        // Invalid input has no effects. Movement also expires without a fresh command.
+    }
+}
+
+// Feed the next fixed step from either transport. Other reliable messages
+// remain at the head of the queue for service() on the game thread.
 void admission_server::collect_motion()
 {
     const auto tick = authority.time().tick.value;
@@ -1539,6 +1646,14 @@ void admission_server::collect_motion()
         auto &guest = *active;
         if( guest.leaving || guest.player->is_dead_state() || !transport_open( key ) ) {
             continue;
+        }
+        if( clock_type::now() >= guest.next_command ) {
+            if( const auto request = receive_message( key, true ) ) {
+                if( request->payload.size() <= 512 ) {
+                    submit_input( guest, request->payload );
+                }
+                continue;
+            }
         }
         const auto packet = fp3d_lan::receive_fast( key );
         if( !packet || packet->type != fp3d_net::fast_kind::input ||
@@ -1741,96 +1856,7 @@ void admission_server::service()
             }
             if( request && request->type == kind::command && request->payload.size() <= 512 &&
                 guests.count( key ) ) {
-                auto &guest = *guests.at( key );
-                const auto now = clock_type::now();
-                if( now < guest.next_command ) {
-                    continue;
-                }
-                guest.next_command = now + std::chrono::milliseconds( 10 );
-                try {
-                    const auto obj = json_loader::from_string( request->payload ).get_object();
-                    obj.allow_omitted_members();
-                    realtime::player_command command;
-                    command.sequence = obj.get_member( "sequence" ).get_uint64();
-                    command.observed_tick.value = obj.get_member( "tick" ).get_uint64();
-                    command.observed_version = obj.get_member( "version" ).get_uint64();
-                    command.movement.x = obj.get_int( "x" );
-                    command.movement.y = obj.get_int( "y" );
-                    command.movement.brake = obj.get_bool( "brake", false ) && guest.player->controlling_vehicle;
-                    const int stance = obj.get_int( "stance" );
-                    const auto heading = obj.get_float( "heading" );
-                    if( stance >= 0 && stance <= 3 && std::isfinite( heading ) &&
-                        command.movement.x >= -1 && command.movement.x <= 1 &&
-                        command.movement.y >= -1 && command.movement.y <= 1 ) {
-                        command.movement.stance = static_cast<realtime::movement_stance>( stance );
-                        command.view_heading_degrees = heading;
-                        const auto movement_heading = obj.get_float( "camera", 0.f );
-                        if( !std::isfinite( movement_heading ) || std::abs( movement_heading ) > 360.f ) {
-                            continue;
-                        }
-                        command.movement.heading_degrees = movement_heading;
-                        if( obj.has_member( "primary" ) ) {
-                            const auto primary = obj.get_array( "primary" );
-                            if( primary.size() != 3 ) {
-                                continue;
-                            }
-                            const double bearing = primary.get_float( 0 );
-                            if( !std::isfinite( bearing ) || std::abs( bearing ) > 360.0 ) {
-                                continue;
-                            }
-                            command.combat.heading_degrees = bearing;
-                            command.combat.primary_pressed = primary[1].get_bool();
-                            command.combat.primary_held = primary[2].get_bool();
-                            command.view_heading_degrees = bearing;
-                        }
-                        if( obj.has_member( "melee_target" ) ) {
-                            const auto id = obj.get_member( "melee_target" ).get_uint64();
-                            if( obj.has_member( "aim" ) || ( !command.combat.primary_pressed &&
-                                !command.combat.primary_held ) || !id ||
-                                guest.sent_creatures.z != guest.player->posz() ||
-                                !guest.sent_creatures.positions.count( id ) ) {
-                                continue;
-                            }
-                            command.combat.melee_target.value = id;
-                        }
-                        command.combat.cycle_fire_mode = obj.get_bool( "cycle_mode", false );
-                        if( obj.get_bool( "thrust", false ) ) {
-                            if( !obj.has_member( "primary" ) || obj.has_member( "aim" ) ||
-                                command.combat.melee_target.value ||
-                                !modern_reach::range( *guest.player, guest.player->get_wielded_item() ) ) {
-                                continue;
-                            }
-                            command.combat.aim_held = true;
-                            if( obj.has_member( "thrust_pitch" ) ) {
-                                command.combat.aim_camera_pitch_degrees = obj.get_float( "thrust_pitch" );
-                            }
-                        } else if( obj.has_member( "aim" ) ) {
-                            const auto aim = obj.get_array( "aim" );
-                            if( ( aim.size() != 3 && aim.size() != 4 ) || !obj.has_member( "primary" ) ) {
-                                continue;
-                            }
-                            const auto origin = guest.player->pos_abs();
-                            const int x = aim.get_int( 0 );
-                            const int y = aim.get_int( 1 );
-                            const int z = aim.get_int( 2 );
-                            // Check absolute coordinates before any map conversion.
-                            if( std::abs( x - double( origin.x() ) ) > 65 ||
-                                std::abs( y - double( origin.y() ) ) > 65 || z != origin.z() ) {
-                                continue;
-                            }
-                            if( aim.size() == 4 ) {
-                                command.combat.aim_camera_pitch_degrees = aim.get_float( 3 );
-                            }
-                            command.combat.aim_held = true;
-                            command.combat.aim_point = realtime::world_position{ x + .5, y + .5, z };
-                        }
-                        if( session.submit( guest.endpoint, command ) ) {
-                            authority.set_guest_active( guest.endpoint, true );
-                        }
-                    }
-                } catch( const std::exception & ) {
-                    // Invalid input has no effects. Movement also expires without a fresh command.
-                }
+                submit_input( *guests.at( key ), request->payload );
             } else if( request && request->type == kind::characters_request && request->payload == world_id() &&
                 clock_type::now() >= peers.at( key ) ) {
                 peers.at( key ) = clock_type::now() + std::chrono::milliseconds( 250 );

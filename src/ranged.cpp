@@ -1,6 +1,7 @@
 #include "modern_throw.h"
 
 #include "ranged.h"
+#include "realtime_vehicle.h"
 
 #include <algorithm>
 #include <array>
@@ -5015,8 +5016,16 @@ bool gunmode_checks_common( avatar &you, const map &m, std::vector<std::string> 
         result = false;
     }
 
-    const optional_vpart_position vp = m.veh_at( you.pos_bub() );
-    if( vp && vp->vehicle().player_in_control( m, you ) && ( gmode->is_two_handed( you ) ||
+    // A continuous seat can cross a tile before the chassis cache does.
+    // Resolve the shooter in their own region, including remote drivers.
+    const vehicle *car = get_creature_tracker().continuous_projection() ?
+                         realtime::driven_vehicle( m, you ) : nullptr;
+    if( !car ) {
+        if( const auto vp = m.veh_at( you.pos_bub( m ) ) ) {
+            car = &vp->vehicle();
+        }
+    }
+    if( car && car->player_in_control( m, you ) && ( gmode->is_two_handed( you ) ||
             gmode->has_flag( flag_FIRE_TWOHAND ) ) ) {
         messages.push_back( string_format( _( "You can't fire your %s while driving." ),
                                            gmode->tname() ) );

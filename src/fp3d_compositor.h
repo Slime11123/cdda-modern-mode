@@ -220,16 +220,9 @@ void set_player_panel_pose( bool thinking, std::optional<tripoint_abs_ms> search
 bool player_panel_view();
 void player_pickup_finished( const tripoint_abs_ms &target, bool cargo );
 void player_place_finished( const tripoint_abs_ms &target, bool cargo );
-struct hit_feedback {
-    int damage = 0;
-    int hp = 0;
-    int maximum = 0;
-    float progress = 0;
-};
-// Read-only rendering feedback from damage actually resolved by native combat.
-void record_hit( const tripoint_abs_ms &position, int damage, int hp, int maximum );
+// Preserve the 3D hit flash independently of native scrolling combat text.
+void record_hit( const tripoint_abs_ms &position, int damage );
 float hit_flash( const tripoint_abs_ms &position );
-std::optional<hit_feedback> latest_hit();
 void movement_finished( const tripoint_abs_ms &before, const tripoint_abs_ms &after,
                         const tripoint_rel_ms &expected );
 void notify_player_step( const tripoint_abs_ms &before, const tripoint_abs_ms &after,

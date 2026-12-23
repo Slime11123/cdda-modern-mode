@@ -5161,6 +5161,10 @@ TEST_CASE( "fp3d_status_badges_form_a_column_in_both_3d_views",
     SDL_Renderer_Ptr renderer( SDL_CreateSoftwareRenderer( surface.get() ) );
     REQUIRE( renderer );
     auto set = std::make_shared<tileset>();
+    restore_on_out_of_scope restore_icons( show_creature_overlay_icons );
+    show_creature_overlay_icons = true;
+    set->create_tile_type( "overlay_hostile_sees_player", tile_type{} );
+    set->create_tile_type( "zombie_revival_indicator", tile_type{} );
     set->create_tile_type( "overlay_male_effect_bleed", tile_type{} );
     set->create_tile_type( "overlay_effect_webbed", tile_type{} );
     fp3d_materials::set_tileset( set, renderer );
@@ -5187,6 +5191,16 @@ TEST_CASE( "fp3d_status_badges_form_a_column_in_both_3d_views",
     const auto world = fp3d_gpu_world_qa::prepare( scene, view, overhead );
     REQUIRE( world );
     REQUIRE( world->badge_count == 2 );
+    actor.alerted = true;
+    const auto alert = fp3d_gpu_world_qa::prepare( scene, view, overhead );
+    REQUIRE( alert );
+    CHECK( alert->badge_count == 3 );
+    show_creature_overlay_icons = false;
+    const auto hidden = fp3d_gpu_world_qa::prepare( scene, view, overhead );
+    REQUIRE( hidden );
+    CHECK( hidden->badge_count == 0 );
+    actor.alerted = false;
+    show_creature_overlay_icons = true;
     const auto &batch = world->batches[world->badge_end - 1];
     REQUIRE( batch.instance_count == 2 );
     const auto screen = [&]( unsigned index ) {

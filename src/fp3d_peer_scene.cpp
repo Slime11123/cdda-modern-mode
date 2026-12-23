@@ -9,6 +9,7 @@
 
 #include <climits>
 #include "cata_tiles.h"
+#include "fp3d_creature_icons.h"
 #include "fp3d_scene.h"
 #include "field_type.h"
 #include "fp3d_iris_block_light.h"
@@ -271,6 +272,7 @@ fp3d_snapshot::scene_snapshot capture_peer_scene( const peer_view &view,
             image.id = source.item;
             image.height = .7f;
             image.multiple_items = source.pile.size() > 1;
+            image.revivable = source.revivable;
             image.elevation = fp3d_pit::surface_height( tile.terrain );
             if( tile.furniture ) {
                 image.elevation += fp3d_furniture::item_surface( tile.furniture->shape );
@@ -470,16 +472,27 @@ fp3d_snapshot::scene_snapshot capture_peer_scene( const peer_view &view,
                                                         peer_pose::sleeping | peer_pose::dead | peer_pose::swimming |
                                                         peer_pose::prone ) );
             } else {
+                image.alerted = pose.sees_player && pose.attitude == "hostile" &&
+                                image.id != "unknown_monster";
                 image.monster_sprite_roll = tile_variation::mix_seed( tile_variation::entity_seed( pose.id ) );
                 if( const float height = fitted_monster_height( image.id ); height > 0.f ) {
                     image.height = height;
                 }
             }
-            for( const auto &effect : pose.effects ) {
-                if( effect == "bleed" ) {
-                    image.bleeding = true;
-                } else {
-                    image.status_icons.emplace_back( "overlay_effect_" + effect );
+            if( !pose.effects.empty() ) {
+                const auto active = [&]( const std::string &effect ) {
+                    return std::find( pose.effects.begin(), pose.effects.end(), effect ) != pose.effects.end();
+                };
+                image.bleeding = active( "bleed" );
+                for( const auto &effect : fp3d_creature_icons::priority ) {
+                    if( active( effect ) ) {
+                        image.status_icons.emplace_back( "overlay_effect_" + effect );
+                    }
+                }
+                for( const auto &effect : pose.effects ) {
+                    if( !fp3d_creature_icons::known( effect ) ) {
+                        image.status_icons.emplace_back( "overlay_effect_" + effect );
+                    }
                 }
             }
         }

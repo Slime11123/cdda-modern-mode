@@ -31,6 +31,16 @@ bool valid_input( const movement_intent &movement, const combat_intent &combat )
            ( !combat.aim_point || valid_position( *combat.aim_point ) );
 }
 
+bool eligible( const command_envelope &entry, const player_state &state, simulation_tick tick,
+               std::uint64_t version )
+{
+    const auto &cmd = entry.command;
+    return state.entity.value && state.connected && entry.connection == state.connection &&
+           cmd.observed_tick.value <= tick.value && cmd.observed_version <= version &&
+           cmd.sequence > state.acknowledged_sequence && valid_input( cmd.movement, cmd.combat ) &&
+           ( !cmd.view_heading_degrees || std::isfinite( *cmd.view_heading_degrees ) );
+}
+
 bool valid_item( entity_id id, const item_state &details )
 {
     return !details.type_id.empty() && details.quantity >= 0 &&
@@ -149,6 +159,29 @@ bool local_transport::submit( command_envelope command )
     }
     commands.push_back( command );
     return true;
+}
+
+bool local_transport::has_input_edge( const simulation &authority, simulation_tick tick,
+                                      std::uint64_t version ) const
+{
+    for( const auto &entry : commands ) {
+        const auto state = authority.player_input( entry.sender );
+        if( !state || !eligible( entry, *state, tick, version ) ) {
+            continue;
+        }
+        const auto &move = entry.command.movement;
+        const auto &combat = entry.command.combat;
+        // Repeated held samples, aim coordinates and camera motion are not
+        // discrete input. Do not retime the world on every render frame.
+        if( move.x != state->movement.x || move.y != state->movement.y ||
+            move.stance != state->movement.stance || move.brake != state->movement.brake ||
+            combat.primary_pressed || combat.primary_held != state->combat.primary_held ||
+            combat.aim_held != state->combat.aim_held || combat.reload_pressed ||
+            combat.cancel_pressed || combat.cycle_fire_mode ) {
+            return true;
+        }
+    }
+    return false;
 }
 
 std::vector<command_envelope> local_transport::receive_commands()
@@ -609,22 +642,13 @@ std::vector<game_event> local_simulation::step( std::chrono::milliseconds elapse
     ++version;
     for( const command_envelope &entry : commands ) {
         const auto player = players.find( entry.sender );
-        if( player == players.end() || player->second.entity.value == 0 ) {
+        if( player == players.end() || !eligible( entry, player->second, previous_tick, previous_version ) ) {
             continue;
         }
         player_state &state = player->second;
         const player_command &command = entry.command;
-        if( !state.connected || entry.connection != state.connection ||
-            command.observed_tick.value > previous_tick.value || command.observed_version > previous_version ) {
-            continue;
-        }
-        const movement_intent movement = command.movement;
-        if( command.sequence <= state.acknowledged_sequence || !valid_input( movement, command.combat ) ||
-            ( command.view_heading_degrees && !std::isfinite( *command.view_heading_degrees ) ) ) {
-            continue;
-        }
         state.acknowledged_sequence = command.sequence;
-        state.movement = movement;
+        state.movement = command.movement;
         if( command.view_heading_degrees ) {
             state.view_heading_degrees = std::remainder( *command.view_heading_degrees, 360.0 );
         }

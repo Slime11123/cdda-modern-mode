@@ -13,6 +13,7 @@
 #include "cata_tiles.h"
 #include "cata_imgui.h"
 #include "cached_options.h"
+#include "options_helpers.h"
 #include "cata_scope_helpers.h"
 #include "color_loader.h"
 #include "fp3d_simple_ui.h"
@@ -34,6 +35,9 @@
 #include "path_info.h"
 #include "fp3d_peer_inventory.h"
 #include "fp3d_peer_scene.h"
+#include "fp3d_peer_view.h"
+#include "fp3d_peer_grid.h"
+#include "fp3d_peer_pixels.h"
 #include "fp3d_placement.h"
 #include "fp3d_hud_layout.h"
 #include "fp3d_realtime_sct.h"
@@ -523,6 +527,259 @@ TEST_CASE( "modern_reload_wheel_requires_a_current_carried_choice", "[fp3d_reloa
     }
 }
 
+TEST_CASE( "guest_draws_monster_health_and_visible_badges", "[.][peer_badge_tiles]" )
+{
+    using namespace fp3d_multiplayer;
+    SDL_Surface_Ptr surface( SDL_CreateSurface( 512, 256, SDL_PIXELFORMAT_RGBA32 ) );
+    REQUIRE( surface );
+    SDL_Renderer_Ptr renderer( SDL_CreateSoftwareRenderer( surface.get() ) );
+    REQUIRE( renderer );
+    tileset_cache cache;
+    GeometryRenderer_Ptr geometry = std::make_unique<DefaultGeometryRenderer>();
+    restore_on_out_of_scope restore_tiles( tilecontext );
+    tilecontext = std::make_shared<cata_tiles>( renderer, geometry, cache );
+    restore_on_out_of_scope restore_names( TILESETS );
+    const char *udp = std::getenv( "CDDA_TEST_UDP_TILESET" );
+    const std::string pack = udp ? "UNDEAD_PEOPLE_BASE" : "UltimateCataclysm";
+    TILESETS.insert_or_assign( pack, udp ? cata_path( cata_path::root_path::unknown, udp ) :
+                               PATH_INFO::gfxdir() / pack );
+    tilecontext->load_tileset( pack, false, false, false );
+    REQUIRE( tilecontext->is_valid() );
+    tilecontext->set_draw_scale( 16 );
+    on_out_of_scope release( [] { fp3d_materials::release(); } );
+    ImGui::CreateContext();
+    on_out_of_scope destroy( [] { ImGui::DestroyContext(); } );
+    REQUIRE( ImGui_ImplSDLRenderer3_Init( renderer.get() ) );
+    on_out_of_scope shutdown( [] { ImGui_ImplSDLRenderer3_Shutdown(); } );
+    ImGui::GetIO().IniFilename = nullptr;
+    ImGui::GetIO().DisplaySize = ImVec2( 512, 256 );
+    ImGui_ImplSDLRenderer3_NewFrame();
+    ImGui::NewFrame();
+    const auto art = [&]( const std::string &name ) {
+        auto &list = *ImGui::GetBackgroundDrawList();
+        const int first = list.VtxBuffer.Size;
+        tilecontext->draw_peer_tile( list, name, 0, 0, 32, false, lit_level::LIT, false );
+        REQUIRE( list.VtxBuffer.Size >= first + 4 );
+        int cmd = list.CmdBuffer.Size - 1;
+        while( cmd >= 0 && !list.CmdBuffer[cmd].ElemCount ) {
+            --cmd;
+        }
+        REQUIRE( cmd >= 0 );
+        return list.CmdBuffer[cmd].GetTexID();
+    };
+    auto &geometry_list = *ImGui::GetBackgroundDrawList();
+    const auto monster_vertices = [&]( int frame, bool left ) {
+        const int first = geometry_list.VtxBuffer.Size;
+        tilecontext->draw_peer_tile( geometry_list, "mon_zombie", 64, 32, 32, left, lit_level::LOW,
+                                     false, nullptr, TILE_CATEGORY::MONSTER, 75, -1, -1, frame );
+        return geometry_list.VtxBuffer.Size - first;
+    };
+    const int standing = monster_vertices( -1, false );
+    REQUIRE( standing >= 4 );
+    CHECK( monster_vertices( 2, false ) > standing );
+    CHECK( monster_vertices( 4, true ) > standing );
+    const int before_water = geometry_list.VtxBuffer.Size;
+    tilecontext->draw_peer_water( geometry_list, "t_floor", point_abs_ms( 4, 7 ), point( 0, 0 ),
+                                  32, lit_level::LIT, false );
+    CHECK( geometry_list.VtxBuffer.Size == before_water );
+    tilecontext->draw_peer_water( geometry_list, "t_water_sh", point_abs_ms( 4, 7 ), point( 0, 0 ),
+                                  32, lit_level::LIT, false );
+    CHECK( geometry_list.VtxBuffer.Size > before_water );
+    const auto alert = art( "overlay_hostile_sees_player" );
+    std::string bleed_id;
+    REQUIRE( tilecontext->find_overlay_looks_like( true, "effect_bleed", "", bleed_id ) );
+    const auto bleed = art( bleed_id );
+    const auto revive = art( "zombie_revival_indicator" );
+    ImGui::Render();
+    peer_view view;
+    restore_on_out_of_scope restore_peer( peer_view::presented );
+    restore_on_out_of_scope restore_icons( show_creature_overlay_icons );
+    view.death_tick = 1; // Draw the world without handling input.
+    view.terrain.version = 1;
+    auto &self = view.players.emplace_back();
+    self.id = 1;
+    self.x = self.y = .5;
+    self.layers = { "player_male" };
+    auto &floor = view.terrain.cells[{ 1, 0 }];
+    floor.first = "t_floor";
+    floor.light = lit_level::LIT;
+    auto &body = view.terrain.cells[{ -1, 0 }];
+    body.first = "t_floor";
+    body.item = "corpse_mon_zombie";
+    body.revivable = true;
+    auto &actor = view.creatures[75];
+    actor.id = 75;
+    actor.x = 1.5;
+    actor.y = .5;
+    actor.layers = { "mon_zombie" };
+    actor.attitude = "hostile";
+    actor.sees_player = true;
+    actor.effects = { "bleed" };
+    actor.health = 40;
+    actor.speed = 100;
+    actor.max_health = 100;
+    actor.hit_bar = true;
+    const auto draw = [&]( bool icons, bool visible ) {
+        show_creature_overlay_icons = icons;
+        floor.remembered = body.remembered = !visible;
+        view.pose_time = view.creature_time = std::chrono::steady_clock::now();
+        ImGui_ImplSDLRenderer3_NewFrame();
+        ImGui::NewFrame();
+        view.draw( "" );
+        ImGui::Render();
+        auto *data = ImGui::GetDrawData();
+        bool saw_alert = false;
+        bool saw_bleed = false;
+        bool saw_revive = false;
+        bool saw_bar = false;
+        for( const auto *list : data->CmdLists ) {
+            for( const auto &cmd : list->CmdBuffer ) {
+                saw_alert |= cmd.GetTexID() == alert;
+                saw_bleed |= cmd.GetTexID() == bleed;
+                saw_revive |= cmd.GetTexID() == revive;
+            }
+            for( const auto &v : list->VtxBuffer ) {
+                saw_bar |= v.col == IM_COL32( 237, 163, 62, 255 );
+            }
+        }
+        CHECK( saw_alert == ( icons && visible ) );
+        CHECK( saw_bleed == ( icons && visible ) );
+        CHECK( saw_revive == visible );
+        CHECK( saw_bar == visible );
+        ImGui_ImplSDLRenderer3_RenderDrawData( data, renderer.get() );
+        SDL_RenderPresent( renderer.get() );
+        return data->TotalVtxCount;
+    };
+    const override_option animations( "ANIMATIONS", "true" );
+    const override_option scrolling( "ANIMATION_SCT", "true" );
+    view.add_hit( 75, 40, 60, 100 );
+    view.add_hit( 0, 4, 46, 50 );
+    view.captions.vSCT.emplace_back( point( 1, 0 ), direction::EAST,
+                                    get_hp_bar( 40, 100, true ).first, m_good );
+    view.caption_clock.reveal_new( view.captions );
+    view.caption_time = std::chrono::steady_clock::now();
+    draw( true, true );
+    REQUIRE( view.caption_lines.size() == 1 );
+    CHECK( view.caption_lines.front().first == "||" );
+    CHECK( view.caption_lines.front().second.empty() );
+    draw( false, true );
+    const override_option hidden_text( "ANIMATION_SCT", "false" );
+    draw( true, false );
+    CHECK( view.caption_lines.empty() );
+    const override_option gait( "FP3D_CREATURE_ANIMATION", "true" );
+    const int still = draw( false, true );
+    actor.x += .25;
+    CHECK( draw( false, true ) > still );
+    const override_option frozen( "FP3D_CREATURE_ANIMATION", "false" );
+    CHECK( draw( false, true ) == still );
+}
+
+TEST_CASE( "guest_pixel_effects_use_visible_host_samples_and_local_options", "[peer_pixels]" )
+{
+    using namespace fp3d_multiplayer;
+    ImGuiContext *previous = ImGui::GetCurrentContext();
+    ImGui::CreateContext();
+    on_out_of_scope cleanup( [previous] {
+        ImGui::DestroyContext();
+        ImGui::SetCurrentContext( previous );
+    } );
+    ImGui::GetIO().IniFilename = nullptr;
+    ImGui::GetIO().DisplaySize = ImVec2( 256, 256 );
+    unsigned char *data;
+    int width, height;
+    ImGui::GetIO().Fonts->GetTexDataAsRGBA32( &data, &width, &height );
+    ImGui::NewFrame();
+    auto &list = *ImGui::GetBackgroundDrawList();
+    const override_option animation( "ANIMATIONS", "true" );
+    const override_option weather( "FP3D_2D_WEATHER", "false" );
+    const override_option lightning( "FP3D_2D_LIGHTNING", "false" );
+    const override_option lighting( "FP3D_2D_LIGHTING", "false" );
+    const override_option tint( "FP3D_2D_TIME_TINT", "false" );
+    peer_environment env;
+    env.weather = "thunder";
+    env.lightning = true;
+    peer_tile cell;
+    cell.pixel_light = 3;
+    const auto draw = [&]( int z ) {
+        const int before = list.VtxBuffer.Size;
+        fp3d_pixel_effects::storm_clock clock;
+        peer_pixels pixels( env, z, 32, clock );
+        pixels.add( cell, point_abs_ms( -54000, 73000 ), point( 32, 32 ) );
+        pixels.draw( list );
+        return list.VtxBuffer.Size - before;
+    };
+    CHECK( draw( 0 ) == 0 );
+    for( const auto *key : { "FP3D_2D_WEATHER", "FP3D_2D_LIGHTNING", "FP3D_2D_TIME_TINT" } ) {
+        CAPTURE( key );
+        const override_option enabled( key, "true" );
+        CHECK( draw( 0 ) > 0 );
+        CHECK( draw( -1 ) == 0 );
+        cell.remembered = true;
+        CHECK( draw( 0 ) == 0 );
+        cell.remembered = false;
+        if( std::string( key ) != "FP3D_2D_TIME_TINT" ) {
+            cell.pixel_light = 2;
+            CHECK( draw( 0 ) == 0 );
+            cell.pixel_light = 3;
+        }
+    }
+    const override_option lamps( "FP3D_2D_LIGHTING", "true" );
+    const int unlit = draw( -1 );
+    cell.pixel_light |= 48 << 13;
+    CHECK( draw( -1 ) > unlit );
+    cell.remembered = true;
+    CHECK( draw( -1 ) == 0 );
+    ImGui::Render();
+}
+
+TEST_CASE( "solo_and_host_pixel_lighting_share_the_guest_light_sample", "[peer_pixels]" )
+{
+    clear_map();
+    clear_avatar();
+    auto &here = get_map();
+    const tripoint_bub_ms p( 65, 65, 0 );
+    here.build_map_cache( 0, true );
+    auto snapshot = std::make_unique<level_cache>( here.get_cache_ref( 0 ) );
+    auto &cache = *snapshot;
+    const override_option light( "FP3D_2D_LIGHTING", "true" );
+    const override_option weather( "FP3D_2D_WEATHER", "false" );
+    const override_option tint( "FP3D_2D_TIME_TINT", "false" );
+    const override_option lightning( "FP3D_2D_LIGHTNING", "false" );
+    cache.sm[p.x()][p.y()] = 63.f;
+    const int sample = fp3d_pixel_effects::sample_light( here, cache, p );
+    CHECK( ( ( sample >> 13 ) & 63 ) == 48 );
+    CHECK( bool( sample & 1 ) == bool( cache.outside_cache[p.x()][p.y()] ) );
+    fp3d_pixel_effects::storm_clock clock;
+    fp3d_pixel_effects::frame frame( 32, 32, false, 0, clock, false );
+    frame.add_source( here, cache, p );
+    frame.add( here, cache, p, point::zero );
+    int quads = 0;
+    frame.visit_quads( [&]( const SDL_Vertex * ) { ++quads; } );
+    CHECK( quads > 0 );
+}
+
+TEST_CASE( "guest_floor_edges_and_mouse_picking_share_one_pixel_grid", "[peer_floor_grid]" )
+{
+    for( const double eye : { -4000000.875, -1.03125, .0, .0078125, .499999, 1.5, 4000000.125 } ) {
+        for( const int span : { 8, 18, 32, 50, 64, 90, 126, 384 } ) {
+            for( const double center : { 960., 959.5 } ) {
+                CAPTURE( eye, span, center );
+                const fp3d_peer_grid::axis axis( eye, center, span );
+                CHECK( std::abs( axis.screen( eye ) - center ) <= .5001 );
+                for( int i = -3; i <= 3; ++i ) {
+                    const int cell = static_cast<int>( std::floor( eye ) ) + i;
+                    const float left = axis.screen( cell );
+                    CHECK( left == std::floor( left ) );
+                    CHECK( left + span == axis.screen( cell + 1 ) );
+                    CHECK( axis.pick( left ) == cell );
+                    CHECK( axis.pick( left - .01 ) == cell - 1 );
+                    CHECK( axis.pick( left + span - .01 ) == cell );
+                }
+            }
+        }
+    }
+}
+
 TEST_CASE( "guest_draws_sewer_materials_in_low_light", "[.][sewer_tiles]" )
 {
     SDL_Surface_Ptr surface( SDL_CreateSurface( 512, 128, SDL_PIXELFORMAT_RGBA32 ) );
@@ -586,6 +843,43 @@ TEST_CASE( "guest_draws_sewer_materials_in_low_light", "[.][sewer_tiles]" )
             CHECK( shape != center );
         }
     };
+    // Probe the actual atlas rectangle used by the guest. A blue texel just outside
+    // a grey floor contributes whenever bilinear filtering crosses either edge.
+    const auto floor_quad = [&]( int span ) {
+        const int first = list.VtxBuffer.Size;
+        tilecontext->draw_peer_tile( list, "t_floor", 0, 0, span, false, lit_level::LIT, false,
+                                     nullptr, TILE_CATEGORY::TERRAIN, 0, 15 );
+        REQUIRE( list.VtxBuffer.Size >= first + 4 );
+        int cmd = list.CmdBuffer.Size - 1;
+        while( cmd >= 0 && !list.CmdBuffer[cmd].ElemCount ) {
+            --cmd;
+        }
+        REQUIRE( cmd >= 0 );
+        return std::make_tuple( reinterpret_cast<SDL_Texture *>( list.CmdBuffer[cmd].GetTexID() ),
+                                list.VtxBuffer[list.VtxBuffer.Size - 4], list.VtxBuffer[list.VtxBuffer.Size - 2] );
+    };
+    const auto [atlas, first, last] = floor_quad( 32 );
+    SDL_ScaleMode original;
+    REQUIRE( SDL_GetTextureScaleMode( atlas, &original ) );
+    REQUIRE( SDL_SetTextureScaleMode( atlas, SDL_SCALEMODE_LINEAR ) );
+    for( int span : { 32, 50, 64, 90, 126, 384 } ) {
+        CAPTURE( pack, span );
+        const auto [tex, a, b] = floor_quad( span );
+        REQUIRE( tex == atlas );
+        const auto check_edge = [&]( float lo, float hi, float u, float v, float width, int pixels ) {
+            const float first_sample = ( u + ( v - u ) * .5f / width - lo ) * pixels;
+            const float last_sample = ( hi - v + ( v - u ) * .5f / width ) * pixels;
+            CHECK( first_sample >= .499f );
+            CHECK( last_sample >= .499f );
+            if( span == 32 ) {
+                CHECK( u == lo );
+                CHECK( v == hi );
+            }
+        };
+        check_edge( first.uv.x, last.uv.x, a.uv.x, b.uv.x, b.pos.x - a.pos.x, tex->w );
+        check_edge( first.uv.y, last.uv.y, a.uv.y, b.uv.y, b.pos.y - a.pos.y, tex->h );
+    }
+    REQUIRE( SDL_SetTextureScaleMode( atlas, original ) );
     check_art( "f_counter", TILE_CATEGORY::FURNITURE, 1 );
     check_art( "f_table", TILE_CATEGORY::FURNITURE, 2 );
     check_art( "fd_acid", TILE_CATEGORY::FIELD, 3 );

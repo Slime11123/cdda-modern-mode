@@ -85,6 +85,7 @@
 #include "realtime_item_work.h"
 #include "realtime_spell_cast.h"
 #include "realtime_robot.h"
+#include "ranged.h"
 #include "recipe.h"
 #include "uistate.h"
 #include "skill.h"
@@ -582,6 +583,127 @@ TEST_CASE( "distant_creature_movement_defers_without_delaying_damage_or_visibili
     clear_map();
 }
 
+TEST_CASE( "guest_monster_badges_and_health_follow_observer", "[mp_badges][mp_view]" )
+{
+    using namespace fp3d_multiplayer;
+    clear_map();
+    clear_avatar();
+    auto &here = get_map();
+    const tripoint_bub_ms p( 61, 60, 0 );
+    auto &host = get_avatar();
+    host.setpos( here, p + tripoint::west );
+    avatar guest;
+    guest.set_body();
+    guest.normalize();
+    guest.setpos( here, p + tripoint::east );
+    here.build_map_cache( 0, true );
+    here.update_visibility_cache( 0 );
+    auto &zombie = spawn_test_monster( "mon_zombie", p, false );
+    zombie.set_realtime_entity_id( 75 );
+    zombie.add_effect( efftype_id( "bleed" ), 10_minutes );
+    zombie.add_effect( efftype_id( "webbed" ), 10_minutes );
+    REQUIRE( zombie.sees( here, guest ) );
+    REQUIRE( zombie.attitude_to( guest ) == Creature::Attitude::HOSTILE );
+    peer_view client;
+    const auto pos = std::make_pair( zombie.pos_abs().x(), zombie.pos_abs().y() );
+    auto &floor = client.terrain.cells[pos];
+    floor.first = "t_floor";
+    peer_pose self;
+    self.id = 1;
+    self.layers = { "player_male" };
+    self.x = pos.first + 1.5;
+    self.y = pos.second + .5;
+    creature_frame last;
+    const auto update = [&]( int tick, bool health, bool detected ) {
+        const auto frame = creature_frame::capture( guest, tick );
+        REQUIRE( client.apply_creatures( frame.encode( last ) ) );
+        last = frame;
+        REQUIRE( client.creatures.count( 75 ) );
+        const auto &actor = client.creatures.at( 75 );
+        CHECK( client.show_monster_health( actor, client.creature_time ) == health );
+        CHECK( actor.attitude_icon() == ( detected ? "overlay_hostile_sees_player" : "overlay_hostile" ) );
+        for( bool overhead : { false, true } ) {
+            const auto scene = capture_peer_scene( client, { self }, overhead );
+            const auto it = std::find_if( scene.sprites.begin(), scene.sprites.end(), []( const auto &s ) {
+                return s.creature_entity_id == 75;
+            } );
+            REQUIRE( it != scene.sprites.end() );
+            CHECK( it->alerted == detected );
+            CHECK( it->bleeding );
+            CHECK( std::count( it->status_icons.begin(), it->status_icons.end(), "overlay_effect_webbed" ) == 1 );
+        }
+    };
+    update( 1, false, true );
+    zombie.apply_damage( nullptr, bodypart_id( "torso" ), 1 );
+    update( 2, false, true );
+    zombie.apply_damage( &guest, bodypart_id( "torso" ), 1 );
+    update( 3, true, true );
+    client.hits.clear();
+    CHECK( client.show_monster_health( client.creatures.at( 75 ), client.creature_time ) );
+    floor.remembered = true;
+    CHECK_FALSE( client.show_monster_health( client.creatures.at( 75 ), client.creature_time ) );
+    floor.remembered = false;
+    guest.toggle_trait( trait_id( "INATTENTIVE" ) );
+    update( 4, true, false );
+    peer_view other;
+    REQUIRE( other.apply_creatures( creature_frame::capture( host, 4 ).encode( {} ) ) );
+    REQUIRE( other.creatures.count( 75 ) );
+    CHECK( other.creatures.at( 75 ).sees_player );
+    CHECK( other.creatures.at( 75 ).hit_bar.value_or( false ) );
+    clear_map();
+}
+
+TEST_CASE( "guest_revival_marker_follows_buried_corpse_and_pulp_delta", "[mp_badges][mp_map]" )
+{
+    using namespace fp3d_multiplayer;
+    clear_map();
+    auto &here = get_map();
+    const tripoint_bub_ms p( 60, 60, 0 );
+    here.add_item_or_charges( p, item::make_corpse( mtype_id( "mon_zombie" ), calendar::turn ) );
+    here.add_item_or_charges( p, item( itype_id( "rock" ) ) );
+    auto stack = here.i_at( p );
+    REQUIRE( stack.begin()->can_revive() );
+    peer_map server;
+    peer_view guest;
+    peer_pose self;
+    self.id = 1;
+    self.layers = { "player_male" };
+    const auto key = std::make_pair( 0, 0 );
+    const auto send = [&]( bool expected ) {
+        visible_map next;
+        auto &tile = next[key];
+        tile.first = "t_floor";
+        REQUIRE( tile.capture_items( stack ) );
+        REQUIRE( tile.item == "rock" );
+        CHECK( tile.revivable == expected );
+        std::ostringstream data;
+        JsonOut out( data );
+        out.start_object();
+        out.member( "base", server.version );
+        out.member( "version", server.version + 1 );
+        out.member( "z", 0 );
+        server.write_cells( out, next, !server.version );
+        out.end_object();
+        REQUIRE( guest.apply_terrain( data.str(), !server.version ) );
+        CHECK( guest.terrain.cells.at( key ).revivable == expected );
+        server.cells = std::move( next );
+        ++server.version;
+        const auto scene = capture_peer_scene( guest, { self }, false );
+        const auto it = std::find_if( scene.sprites.begin(), scene.sprites.end(), []( const auto &s ) {
+            return s.kind == fp3d_snapshot::sprite_kind::item;
+        } );
+        REQUIRE( it != scene.sprites.end() );
+        CHECK( it->revivable == expected );
+    };
+    send( true );
+    stack.begin()->set_damage( stack.begin()->max_damage() );
+    send( false );
+    CHECK_FALSE( guest.apply_terrain( R"({"base":2,"version":3,"z":0,"cells":[],"revivals":[[0,0]]})", false ) );
+    CHECK_FALSE( guest.apply_terrain( R"({"base":2,"version":3,"z":0,"cells":[[0,0,"t_floor",""]],"revivals":[[0,0]]})", false ) );
+    CHECK( guest.terrain.version == 2 );
+    here.i_clear( p );
+}
+
 TEST_CASE( "multiplayer_visible_creature_updates_are_atomic_and_personal", "[direct_lobby][mp_view]" )
 {
     using namespace fp3d_multiplayer;
@@ -1030,12 +1152,17 @@ TEST_CASE( "multiplayer_lighting_changes_preserve_the_action_target", "[direct_l
 {
     fp3d_multiplayer::peer_map view;
     const std::pair<int, int> target{ 2, 3 };
-    const auto full = R"({"base":0,"version":1,"z":-1,"cells":[[2,3,"t_floor",""]],"lighting":[[2,3,1,1]],"nv":true})";
+    const auto full = R"({"base":0,"version":1,"z":-1,"cells":[[2,3,"t_floor",""]],"lighting":[[2,3,1,1]],"nv":true,"pixel_light":[[2,3,42]],"underwater":true})";
     REQUIRE( view.apply( full, true ) );
     CHECK( view.night_vision );
+    CHECK( view.underwater );
+    CHECK( view.cells.at( target ).pixel_light == 42 );
     CHECK( view.cells.at( target ).covered );
     CHECK( view.cells.at( target ).light == lit_level::LOW );
-    REQUIRE( view.apply( R"({"base":1,"version":2,"z":-1,"cells":[],"lighting":[[2,3,4,0]]})", false ) );
+    REQUIRE( view.apply( R"({"base":1,"version":2,"z":-1,"cells":[],"lighting":[[2,3,4,0]],"pixel_light":[[2,3,317]],"underwater":false})", false ) );
+    CHECK_FALSE( view.underwater );
+    CHECK( view.cells.at( target ).pixel_light == 317 );
+    CHECK_FALSE( view.apply( R"({"base":2,"version":3,"z":-1,"cells":[],"pixel_light":[[2,3,-1]]})", false ) );
     CHECK( view.current_target( target, 1 ) );
     CHECK_FALSE( view.cells.at( target ).covered );
     CHECK( view.cells.at( target ).light == lit_level::BRIGHT );
@@ -1046,8 +1173,11 @@ TEST_CASE( "multiplayer_lighting_changes_preserve_the_action_target", "[direct_l
     CHECK_FALSE( view.night_vision );
     CHECK( view.cells.at( target ).light == lit_level::BRIGHT );
     CHECK_FALSE( view.current_target( target, 1 ) );
+    CHECK( view.cells.at( target ).pixel_light == 317 );
     REQUIRE( view.apply( R"({"base":3,"version":4,"z":-1,"cells":[[2,3,"t_wall","","",0,0,"",0,true]]})", false ) );
     CHECK( view.cells.at( target ).light == lit_level::LIT );
+    CHECK( view.cells.at( target ).pixel_light == -1 );
+    CHECK_FALSE( view.apply( R"({"base":4,"version":5,"z":-1,"cells":[],"pixel_light":[[2,3,17]]})", false ) );
     CHECK_FALSE( view.apply( R"({"base":4,"version":5,"z":-1,"cells":[],"lighting":[[2,3,1,1]]})", false ) );
 }
 
@@ -1110,6 +1240,9 @@ TEST_CASE( "multiplayer_visible_map_delta_and_recovery", "[direct_lobby][mp_view
     REQUIRE( view.apply_poses( std::string( R"({"aim_range":12,"steadiness":0.75,)" ) +
                                ( poses + 1 ) ) );
     CHECK( view.aim_range == 12 );
+    CHECK( view.visible_aim_range( true, true, false ) == 12 );
+    CHECK( view.visible_aim_range( false, true, false ) == 0 );
+    CHECK( view.visible_aim_range( true, false, false ) == 0 );
     REQUIRE( view.steadiness );
     CHECK( *view.steadiness == 0.75f );
     CHECK_FALSE( view.apply_poses( std::string( R"({"aim_range":65,)" ) + ( poses + 1 ) ) );
@@ -1118,6 +1251,7 @@ TEST_CASE( "multiplayer_visible_map_delta_and_recovery", "[direct_lobby][mp_view
     REQUIRE( view.apply_poses( std::string( R"({"attack_progress":0.25,)" ) + ( poses + 1 ) ) );
     CHECK_FALSE( view.steadiness );
     CHECK( view.aim_range == 0 );
+    CHECK( view.visible_aim_range( true, true, false ) == 0 );
     REQUIRE( view.attack_progress );
     CHECK( *view.attack_progress == .25f );
     CHECK_FALSE( view.apply_poses( std::string( R"({"attack_progress":1.1,)" ) + ( poses + 1 ) ) );
@@ -16383,29 +16517,127 @@ TEST_CASE( "guest_driver_keeps_host_passenger_on_the_same_mount_between_tile_cro
     native_player_simulation sim( *g, here, host, get_creature_tracker(), get_weather(),
                                   get_timed_events(), get_scent(), player_id{ 1 }, 30 );
     sim.set_2d_vehicle_controls( true );
+    SECTION( "solo passenger can fire and change stance without leaving the seat" ) {
+        item gun( itype_id( "glock_19" ) );
+        gun.ammo_set( itype_id( "9mm" ), 10 );
+        host.set_wielded_item( gun );
+        player_command cmd;
+        cmd.sequence = 1;
+        cmd.movement.stance = movement_stance::prone;
+        cmd.combat.aim_held = cmd.combat.primary_pressed = true;
+        const auto p = host.pos_abs();
+        cmd.combat.aim_point = world_position{ p.x() + 5.5, p.y() + .5, p.z() };
+        sim.step( 50ms, { { player_id{ 1 }, cmd } } );
+        CHECK( host.is_prone() );
+        REQUIRE( host.get_wielded_item() );
+        CHECK( host.get_wielded_item()->ammo_remaining() == 9 );
+        CHECK( passenger_seat( *car, host ) == seat );
+        return;
+    }
     const player_id remote{ 2 };
     REQUIRE( sim.attach_guest( remote, guest, 0 ) );
     const on_out_of_scope detach( [&] { sim.detach_guest( remote ); } );
     here.board_vehicle( tile, &guest );
     guest.controlling_vehicle = true;
     REQUIRE( driven_vehicle( here, guest ) == car );
+    SECTION( "driver restrictions follow the seat even outside the cached chassis tile" ) {
+        item rifle( itype_id( "ak47" ) );
+        rifle.set_flag( flag_id( "ALWAYS_TWOHAND" ) );
+        REQUIRE( rifle.is_two_handed( guest ) );
+        guest.set_wielded_item( rifle );
+        host.set_wielded_item( rifle );
+        std::vector<std::string> warnings;
+        REQUIRE( gunmode_checks_common( host, here, warnings, host.get_wielded_item()->gun_current_mode() ) );
+        // Simulate the interval between continuous movement and a tile cache refresh.
+        const auto offset = tile + tripoint( 5, 0, 0 );
+        REQUIRE_FALSE( here.veh_at( offset ) );
+        guest.setpos( here, offset );
+        REQUIRE( driven_vehicle( here, guest ) == car );
+        CHECK_FALSE( gunmode_checks_common( guest, here, warnings, guest.get_wielded_item()->gun_current_mode() ) );
+        guest.setpos( here, tile );
+        return;
+    }
+    SECTION( "the driver and passenger can change stance and aim independently" ) {
+        item gun( itype_id( "glock_19" ) );
+        gun.ammo_set( itype_id( "9mm" ), 10 );
+        host.set_wielded_item( gun );
+        guest.set_wielded_item( gun );
+        player_command local, other;
+        for( int tick = 1; tick <= 20; ++tick ) {
+            local.sequence = other.sequence = tick;
+            local.movement.stance = movement_stance::crouch;
+            other.movement.stance = movement_stance::prone;
+            const auto p = host.pos_abs();
+            local.combat.aim_held = other.combat.aim_held = true;
+            local.combat.aim_point = other.combat.aim_point =
+                world_position{ p.x() + 5.5, p.y() + .5, p.z() };
+            sim.step( 50ms, { { player_id{ 1 }, local }, { remote, other } } );
+        }
+        CHECK( host.is_crouching() );
+        CHECK( guest.is_prone() );
+        CHECK( sim.aim_steadiness() );
+        CHECK( sim.guest_steadiness( remote ) );
+        local.sequence = other.sequence = 21;
+        local.combat.primary_pressed = other.combat.primary_pressed = true;
+        local.movement.stance = movement_stance::walk;
+        other.movement.stance = movement_stance::run;
+        sim.step( 50ms, { { player_id{ 1 }, local }, { remote, other } } );
+        CHECK( host.get_wielded_item()->ammo_remaining() == 9 );
+        CHECK( guest.get_wielded_item()->ammo_remaining() == 9 );
+        CHECK_FALSE( host.is_crouching() );
+        CHECK( guest.is_running() );
+        CHECK( driven_vehicle( here, guest ) == car );
+        CHECK( passenger_seat( *car, host ) == seat );
+        return;
+    }
     car->engine_on = true;
     car->velocity = 500;
     car->realtime_pose->speed = 500;
-    const auto start = mount_position( *car, seat );
-    for( int tick = 1; tick <= 12; ++tick ) {
+    SECTION( "a guest reloading does not freeze the moving vehicle or its passenger" ) {
+        REQUIRE( guest.wear_item( item( itype_id( "backpack" ) ), false ) );
+        item gun( itype_id( "glock_19" ) );
+        gun.ammo_set( itype_id( "9mm" ), 3 );
+        guest.set_wielded_item( gun );
+        auto weapon = guest.get_wielded_item();
+        auto ammo = guest.i_add( item( itype_id( "9mm" ), calendar::turn, 20 ) );
+        REQUIRE( ammo );
+        REQUIRE( weapon->magazine_current() );
+        item::reload_option option( &guest, item_location( weapon, weapon->magazine_current() ), ammo );
+        REQUIRE( option );
+        guest.assign_activity( reload_activity_actor( std::move( option ) ) );
+        const auto start = mount_position( *car, seat );
         player_command command;
-        command.sequence = tick;
-        command.movement.x = 1;
+        command.sequence = 1;
         sim.step( 50ms, { { remote, command } } );
-        const auto expected = mount_position( *car, seat );
-        const auto actual = sim.player_position();
-        CAPTURE( tick, actual.x, actual.y, expected.x, expected.y );
-        REQUIRE( passenger_seat( *car, host ) == seat );
-        REQUIRE( std::hypot( expected.x - actual.x, expected.y - actual.y ) < .001 );
+        REQUIRE( guest.has_activity( activity_id( "ACT_RELOAD" ) ) );
+        const auto end = mount_position( *car, seat );
+        CHECK( std::hypot( end.x - start.x, end.y - start.y ) > .01 );
+        CHECK( std::hypot( end.x - sim.player_position().x, end.y - sim.player_position().y ) < .001 );
+        REQUIRE( driven_vehicle( here, guest ) == car );
+        const double before_braking = car->realtime_pose->speed;
+        command.sequence = 2;
+        command.movement.brake = true;
+        sim.step( 50ms, { { remote, command } } );
+        CHECK( car->realtime_pose->speed < before_braking - 100 );
+        CHECK( passenger_seat( *car, host ) == seat );
+        guest.cancel_activity();
     }
-    const auto end = mount_position( *car, seat );
-    CHECK( std::hypot( end.x - start.x, end.y - start.y ) > .5 );
+    SECTION( "moving chassis" ) {
+        const auto start = mount_position( *car, seat );
+        for( int tick = 1; tick <= 12; ++tick ) {
+            player_command command;
+            command.sequence = tick;
+            command.movement.x = 1;
+            sim.step( 50ms, { { remote, command } } );
+            const auto expected = mount_position( *car, seat );
+            const auto actual = sim.player_position();
+            CAPTURE( tick, actual.x, actual.y, expected.x, expected.y );
+            REQUIRE( passenger_seat( *car, host ) == seat );
+            REQUIRE( std::hypot( expected.x - actual.x, expected.y - actual.y ) < .001 );
+        }
+        const auto end = mount_position( *car, seat );
+        CHECK( std::hypot( end.x - start.x, end.y - start.y ) > .5 );
+    }
 }
 
 TEST_CASE( "multiplayer_remote_driver_starts_the_selected_vehicle", "[direct_lobby][mp_region]" )
@@ -25299,35 +25531,24 @@ TEST_CASE( "multiplayer_native_combat_text_is_shared_once_per_witness", "[mp_vie
         client.caption_clock.advance( client.captions, 3s );
         CHECK( client.captions.vSCT.empty() );
     }
-    SECTION( "guest damage numbers require a host witness and expire at the hit tile" ) {
-        using clock = std::chrono::steady_clock;
-        const auto reset = []() {
-            host_impacts( clock::now() + 2s );
-        };
-        reset();
-        const on_out_of_scope clean_numbers( reset );
-        const auto initial = enemy.pos_abs();
-        const int hp = enemy.get_hp();
+    SECTION( "raw impact and health changes never add a second damage caption" ) {
+        restore_on_out_of_scope restore_test( test_mode );
+        test_mode = false;
         enemy.apply_damage( &actor, bodypart_id( "torso" ), 3 );
-        if( from_host ) {
-            CHECK( host_impacts( clock::now() ).empty() );
-        } else {
-            const auto &hits = host_impacts( clock::now() );
-            REQUIRE( hits.size() == 1 );
-            const auto started = hits.front().time;
-            CHECK( hits.front().damage == 3 );
-            CHECK( hits.front().hp == hp - 3 );
-            enemy.setpos( here, site + point( 2, 0 ) );
-            CHECK( hits.front().position == initial );
-            CHECK( host_impacts( started + 1249ms ).size() == 1 );
-            CHECK( host_impacts( started + 1250ms ).empty() );
-            here.ter_set( site + point( 1, -2 ), ter_id( "t_wall" ) );
-            here.ter_set( site + point( 0, -2 ), ter_id( "t_wall" ) );
-            here.build_map_cache( 0, true );
-            here.update_visibility_cache( 0 );
-            REQUIRE_FALSE( host.sees( here, enemy ) );
-            enemy.apply_damage( &actor, bodypart_id( "torso" ), 1 );
-            CHECK( host_impacts( clock::now() ).empty() );
+        CHECK( SCT.vSCT.empty() );
+        const auto frame = creature_frame::capture( observer, 2, &base );
+        REQUIRE( client.apply_creatures( frame.encode( base ) ) );
+        client.add_hit( 0, 3, 47, 50 );
+        CHECK( client.captions.vSCT.empty() );
+        share_combat_text( actor, enemy, 3, m_neutral, {}, false );
+        const auto next = creature_frame::capture( observer, 3, &frame );
+        REQUIRE( client.apply_creatures( next.encode( frame ) ) );
+        REQUIRE( SCT.vSCT.size() == 2 );
+        REQUIRE( client.captions.vSCT.size() == SCT.vSCT.size() );
+        for( size_t i = 0; i < SCT.vSCT.size(); ++i ) {
+            const auto text = client.captions.vSCT[i].getText();
+            CHECK( text == SCT.vSCT[i].getText() );
+            CHECK( text.find_first_of( "0123456789" ) == std::string::npos );
         }
     }
     SECTION( "outgoing critical and remaining health are localized by each witness" ) {
@@ -25827,11 +26048,20 @@ TEST_CASE( "guest_receives_reach_hud_and_clears_it_on_weapon_change", "[realtime
     CHECK( view.reach_weapon == "pike" );
     CHECK( view.reach.status == modern_reach::cue::ready );
     CHECK( view.reach.strike == 25 );
+    CHECK( view.visible_aim_range( true, true, false ) == 0 );
+    CHECK( view.visible_aim_range( true, true, true ) == 3 );
+    view.hud.weapon_mode = "WBLOCK_1";
+    CHECK( view.visible_aim_range( true, true, true ) == 0 );
+    view.hud.weapon_mode.clear();
     CHECK_FALSE( view.apply_poses( std::string( R"({"reach_cue":99,)" ) + ( poses + 1 ) ) );
     CHECK( view.reach_weapon == "pike" );
     REQUIRE( view.apply_poses( poses ) );
     CHECK( view.reach_weapon.empty() );
     CHECK( view.reach.status == modern_reach::cue::off );
+    REQUIRE( view.apply_poses( std::string( R"({"aim_range":8,"throwing":true,)" ) +
+                               ( poses + 1 ) ) );
+    CHECK_FALSE( view.steadiness );
+    CHECK( view.visible_aim_range( true, true, false ) == 8 );
 }
 
 TEST_CASE( "remote_primary_input_uses_native_melee_with_an_independent_deadline",
@@ -26624,6 +26854,7 @@ TEST_CASE( "multiplayer_host_creates_and_restores_guest", "[direct_lobby][mp_gue
     REQUIRE( player );
     CHECK( player->pos_abs() == pos );
     CHECK( player->str_max == 8 );
+    CHECK( character_origin( *player ) == pos );
     CHECK( player->name == "Guest" );
     CHECK_FALSE( player->is_dead_state() );
     CHECK( player->getID() != get_avatar().getID() );
@@ -26695,6 +26926,14 @@ TEST_CASE( "multiplayer_host_creates_and_restores_guest", "[direct_lobby][mp_gue
         CHECK( loaded.paid_ms == 4500 );
         CHECK( loaded.partial_ms == 23 );
         CHECK( loaded.credit == 17 );
+    }
+    SECTION( "a returning guest keeps the original tile even after moving and changing floors" ) {
+        const auto moved = pos + tripoint_rel_ms( 36, -6, -1 );
+        player->setpos( moved, false );
+        REQUIRE( store_character( dir, record, player.get(), get_scenario()->ident().str(), &bar ) );
+        REQUIRE( restore_guest( dir, record, copy, sc, &restored ) );
+        REQUIRE( copy.pos_abs() == moved );
+        CHECK( restore_origin( copy, dir ) == pos );
     }
     SECTION( "a guest loads independently of the active host format" ) {
         const int previous_version = savegame_loading_version;
@@ -26850,6 +27089,13 @@ TEST_CASE( "multiplayer_origin_and_strict_spawn_radius", "[direct_lobby][mp_spaw
     const tripoint_abs_ms origin( -18, 482, -2 );
     const tripoint_abs_ms boundary( -15, 482, -2 );
     CHECK_FALSE( world_origin( dir ) );
+    avatar legacy;
+    legacy.set_body();
+    legacy.normalize();
+    legacy.setpos( boundary, false );
+    CHECK( restore_origin( legacy, dir ) == boundary );
+    legacy.setpos( origin, false );
+    CHECK( restore_origin( legacy, dir ) == boundary );
     REQUIRE( remember_origin( dir, origin ) );
     REQUIRE( remember_origin( dir, boundary ) );
     CHECK( world_origin( dir ) == origin );
@@ -27212,6 +27458,106 @@ TEST_CASE( "hybrid_motion_never_supersedes_reliable_lifecycle", "[mp_channel][mp
     REQUIRE( view.apply_creatures( R"({"tick":12,"base":11,"z":0,"actors":[],"removed":[4]})" ) );
     view.apply_fast( { fast_kind::actors, 13, encode_motion( fast_kind::actors, batch ) }, 0 );
     CHECK( view.creatures.empty() );
+}
+
+TEST_CASE( "guest_control_changes_are_not_delayed_by_held_sample_pacing", "[mp_channel]" )
+{
+    fp3d_multiplayer::peer_view peer;
+    fp3d_net::held_motion sample;
+    CHECK( peer.input_changed( sample, false, false ) );
+    peer.last_held = sample;
+    CHECK_FALSE( peer.input_changed( sample, false, false ) );
+    sample.x = 1;
+    CHECK( peer.input_changed( sample, false, false ) );
+    peer.last_held = sample;
+    sample.x = 0;
+    CHECK( peer.input_changed( sample, false, false ) );
+    peer.last_held = sample;
+    CHECK( peer.input_changed( sample, true, true ) );
+    peer.sent_primary = peer.sent_targeting = true;
+    CHECK_FALSE( peer.input_changed( sample, true, true ) );
+    CHECK( peer.input_changed( sample, false, true ) );
+    CHECK( peer.input_changed( sample, false, false ) );
+    sample.brake = true;
+    CHECK( peer.input_changed( sample, true, true ) );
+}
+
+TEST_CASE( "prompt_writes_and_pre_step_input_respect_order_and_bulk_progress", "[mp_channel]" )
+{
+    using namespace fp3d_net;
+    channel sender, receiver;
+    REQUIRE( sender.enqueue( kind::snapshot, std::string( 4096, 'm' ) ) );
+    CHECK_FALSE( sender.prompt_fragments() );
+    for( const auto type : { kind::movement_sample, kind::interact, kind::command, kind::poses } ) {
+        REQUIRE( sender.enqueue( type, "edge" ) );
+        REQUIRE( sender.prompt_fragments() );
+        REQUIRE( receiver.accept( sender.next_packet() ) );
+    }
+    REQUIRE( sender.enqueue( kind::command, "next" ) );
+    CHECK_FALSE( sender.prompt_fragments() );
+    REQUIRE( receiver.accept( sender.next_packet() ) );
+    CHECK( sender.prompt_fragments() );
+    REQUIRE( receiver.accept( sender.next_packet() ) );
+    const auto take = [&]( bool pre_step, kind expected ) {
+        const auto msg = receiver.receive( pre_step );
+        REQUIRE( msg );
+        CHECK( msg->type == expected );
+    };
+    take( true, kind::command );
+    CHECK_FALSE( receiver.receive( true ) );
+    take( false, kind::interact );
+    take( true, kind::command );
+    CHECK_FALSE( receiver.receive( true ) );
+    take( false, kind::poses );
+    take( false, kind::snapshot );
+    take( true, kind::command );
+    CHECK_FALSE( receiver.has_received() );
+    REQUIRE( sender.enqueue( kind::ping, "test" ) );
+    REQUIRE( receiver.accept( sender.next_packet() ) );
+    CHECK( receiver.prompt_fragments() );
+    REQUIRE( sender.accept( receiver.next_packet() ) );
+    CHECK_FALSE( sender.has_received() );
+}
+
+TEST_CASE( "guest_pose_wakeup_requires_a_complete_message_and_respects_bulk_slots", "[mp_channel]" )
+{
+    using namespace fp3d_net;
+    channel sender, receiver;
+    // Deterministic incompressible bytes exercise the actual fragment boundary.
+    std::uint32_t state = 7;
+    std::string pose;
+    for( size_t i = 0; i < 2 * channel::fragment_bytes + 1; ++i ) {
+        state = state * 1664525u + 1013904223u;
+        pose.push_back( static_cast<char>( state >> 24 ) );
+    }
+    REQUIRE( sender.enqueue( kind::poses, pose ) );
+    CHECK( sender.prompt_fragments() == 3 );
+    for( int i = 0; i < 3; ++i ) {
+        CHECK_FALSE( receiver.has_received() );
+        REQUIRE( receiver.accept( sender.next_packet() ) );
+    }
+    REQUIRE( receiver.has_received() );
+    CHECK( receiver.receive()->payload == pose );
+    REQUIRE( sender.enqueue( kind::snapshot, "bulk" ) );
+    REQUIRE( sender.enqueue( kind::poses, pose ) );
+    CHECK( sender.prompt_fragments() == 1 );
+    REQUIRE( receiver.accept( sender.next_packet() ) );
+    CHECK_FALSE( receiver.has_received() );
+    CHECK( sender.prompt_fragments() == 0 );
+    REQUIRE( receiver.accept( sender.next_packet() ) );
+    REQUIRE( receiver.has_received() );
+    CHECK( receiver.receive()->type == kind::snapshot );
+    CHECK( sender.prompt_fragments() == 2 );
+    REQUIRE( receiver.accept( sender.next_packet() ) );
+    REQUIRE( receiver.accept( sender.next_packet() ) );
+    REQUIRE( receiver.has_received() );
+    CHECK( receiver.receive()->payload == pose );
+    for( size_t i = 0; i < 2 * channel::fragment_bytes; ++i ) {
+        state = state * 1664525u + 1013904223u;
+        pose.push_back( static_cast<char>( state >> 24 ) );
+    }
+    REQUIRE( sender.enqueue( kind::poses, pose ) );
+    CHECK( sender.prompt_fragments() == 0 );
 }
 
 TEST_CASE( "multiplayer_movement_bursts_preserve_action_order", "[direct_lobby][mp_channel]" )

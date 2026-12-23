@@ -51,6 +51,25 @@ float beam_visibility(float3 world) {
     return depth_visibility(beam_depth, beam_sampler, uv, ndc.z, bias, beam_index_and_texel.y);
 }
 
+// Continuous tent weights for the native single map. The outer tap fades
+// to zero before the nearest texel changes, keeping the same nine reads.
+float native_sun_visibility(float2 uv, float depth, float texel) {
+    float2 phase = frac(uv / texel) - 0.5;
+    float visibility = 0.0;
+    float total = 0.0;
+    [unroll] for (int y = -1; y <= 1; ++y) {
+        [unroll] for (int x = -1; x <= 1; ++x) {
+            float2 offset = float2(x, y);
+            float2 weights = max(0.0, 1.5 - abs(offset - phase));
+            float weight = weights.x * weights.y;
+            float blocker = sun_depth.SampleLevel(sun_sampler, uv + offset * texel, 0);
+            visibility += weight * step(depth, blocker);
+            total += weight;
+        }
+    }
+    return visibility / total;
+}
+
 float sun_occlusion(float3 world, float3 normal) {
     float facing = saturate(dot(normal, sun_direction_strength.xyz));
     if (facing <= 0.03)
@@ -68,8 +87,10 @@ float sun_occlusion(float3 world, float3 normal) {
         near_weight = 0.0;
     float occlusion = 0.0;
     if (near_weight > 0.001 && edge > 2.0 * near_texel) {
-        occlusion = (1.0 - depth_visibility(sun_depth, sun_sampler, uv, ndc.z, bias, near_texel)) *
-                    near_weight;
+        float visibility = far_texel > 0.0 ?
+            depth_visibility(sun_depth, sun_sampler, uv, ndc.z, bias, near_texel) :
+            native_sun_visibility(uv, ndc.z - bias, near_texel);
+        occlusion = (1.0 - visibility) * near_weight;
     }
     if (far_texel > 0.0 && near_weight < 0.999) {
         float3 far_ndc = mul(far_sun_clip_from_world, float4(receiver, 1.0)).xyz;

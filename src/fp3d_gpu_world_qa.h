@@ -6,6 +6,7 @@
 // snapshot, using the genuine game's colour atlas. Never replace the actual
 // world, enable incomplete gameplay, or run readbacks in normal rendering.
 #include <bitset>
+#include "cached_options.h"
 #include "fp3d_sprite_walk.h"
 #include "fp3d_creature_motion.h"
 #include "fp3d_camera.h"
@@ -2242,7 +2243,8 @@ inline std::optional<prepared_world> prepare( const fp3d_snapshot::scene_snapsho
                                               sun, anchor, far_sun_radius,
                                               fp3d_gpu::far_sun_shadow_size );
         result.single_sun_clip_from_world = fp3d_gpu_camera_math::sun_shadow_clip_from_world(
-                                          sun, anchor, 38.f, fp3d_gpu::sun_shadow_size );
+                                          sun, basic_native_lighting ? fp3d_gpu_camera_math::native_shadow_anchor( anchor ) : anchor,
+                                          38.f, fp3d_gpu::sun_shadow_size );
         if( basic_native_lighting ) {
             uniforms.far_sun_clip_from_world = result.single_sun_clip_from_world;
         }
@@ -4776,6 +4778,9 @@ inline std::optional<prepared_world> prepare( const fp3d_snapshot::scene_snapsho
         draw.iris_terrain_material = model.iris_terrain_material;
         draw.iris_terrain_solid = model.iris_terrain_solid;
         draw.shore = model.shore;
+        // Crossing the camera frustum must not change native sun caster eligibility.
+        draw.distant_foliage = model.iris_landscape_exterior && model.type == shape::plant;
+        draw.horizons = model.horizons;
         result.shadow_only_batches.push_back( draw );
         result.instances.insert( result.instances.end(), instances.begin(), instances.end() );
     }
@@ -5506,10 +5511,12 @@ inline std::optional<prepared_world> prepare( const fp3d_snapshot::scene_snapsho
         };
         if( loose.art.source && image.multiple_items ) { add_badge( "highlight_item" ); }
         if( image.revivable ) { add_badge( "zombie_revival_indicator" ); }
-        if( image.alerted ) { add_badge( "overlay_hostile_sees_player" ); }
-        if( image.bleeding ) { add_badge( "overlay_effect_bleed", true ); }
-        for( const auto &id : image.status_icons ) {
-            add_badge( id, true );
+        if( show_creature_overlay_icons ) {
+            if( image.alerted ) { add_badge( "overlay_hostile_sees_player" ); }
+            if( image.bleeding ) { add_badge( "overlay_effect_bleed", true ); }
+            for( const auto &id : image.status_icons ) {
+                add_badge( id, true );
+            }
         }
     };
     for( const auto &image : scene.sprites ) {
@@ -7802,7 +7809,7 @@ inline bool record_shadow( SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *depth_text
             if( !drawn ) {
                 break;
             }
-            if( !policy || iris_world_shadow_casts( *policy, structure.shadow_caster, structure.iris_player_shadow ) ) {
+            if( casts_shadow( structure ) ) {
                 meshes.vertex_constants( cmd, matrix, {}, structure.resident );
                 drawn = meshes.draw( pass, structure );
             }

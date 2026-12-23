@@ -6,9 +6,12 @@
 #include <chrono>
 #include <cstdint>
 #include <optional>
+#include <string>
 #include <unordered_map>
 
 class Creature;
+class monster;
+class mattack_actor;
 
 namespace realtime::creature_progress
 {
@@ -22,6 +25,8 @@ class decision
         const Creature *actor;
         bool performed = false;
         Creature *pending = nullptr;
+        const std::string *candidate = nullptr;
+        std::string special;
 
     public:
         explicit decision( const Creature &who ) : actor( &who ) {
@@ -43,6 +48,17 @@ class decision
             }
             current->pending = &target;
             return true;
+        }
+        // Only a native special dispatched by the realtime scheduler may defer.
+        // Scripted attacks, reactions and ordinary turn-based calls stay synchronous.
+        static bool invoke( monster &who, const std::string &key, const mattack_actor &attack );
+        static bool prepare_special( monster &who, Creature *target, int cost );
+        static bool resolve_special( monster &who, Creature &victim, const std::string &key );
+        static bool deferred( const Creature &who ) {
+            return current && current->actor == &who && !current->special.empty();
+        }
+        const std::string &special_id() const {
+            return special;
         }
         Creature *target() const {
             return pending;

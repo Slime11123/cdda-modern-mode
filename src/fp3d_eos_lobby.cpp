@@ -54,7 +54,8 @@ std::string normalize_code( const std::string &code )
 namespace fp3d_eos
 {
 bool send_message( const std::string &, fp3d_net::kind, const std::string & ) { return false; }
-std::optional<fp3d_net::message> receive_message( const std::string & ) { return std::nullopt; }
+bool update_ready( const std::string & ) { return false; }
+std::optional<fp3d_net::message> receive_message( const std::string &, bool ) { return std::nullopt; }
 int latency_ms( const std::string & ) { return -1; }
 fp3d_net::traffic traffic_stats( const std::string & ) { return {}; }
 bool transport_open( const std::string & ) { return false; }
@@ -452,14 +453,48 @@ void reconcile_peers()
     }
 }
 
-game_peer *lookup_peer( const std::string &key )
+game_peer *lookup_peer( const std::string &key, EOS_ProductUserId *remote = nullptr )
 {
     for( auto &entry : state.peers ) {
         if( entry.second.key == key && !entry.second.failed ) {
+            if( remote ) {
+                *remote = entry.first;
+            }
             return &entry.second;
         }
     }
     return nullptr;
+}
+
+EOS_P2P_SendPacketOptions send_reliable( EOS_ProductUserId id, game_peer &peer, int budget )
+{
+    EOS_P2P_SendPacketOptions tx{};
+    tx.ApiVersion = EOS_P2P_SENDPACKET_API_LATEST;
+    tx.LocalUserId = state.local;
+    tx.RemoteUserId = id;
+    tx.SocketId = &game_socket;
+    tx.Channel = game_channel;
+    tx.bAllowDelayedDelivery = EOS_TRUE;
+    tx.bDisableAutoAcceptConnection = EOS_TRUE;
+    tx.Reliability = EOS_EPacketReliability::EOS_PR_ReliableOrdered;
+    for( int i = 0; i < budget; ++i ) {
+        if( peer.pending_packet.empty() ) {
+            const auto packet = peer.channel.next_packet();
+            if( packet.empty() ) {
+                break;
+            }
+            peer.pending_packet = peer.outgoing + packet;
+        }
+        tx.Data = peer.pending_packet.data();
+        tx.DataLengthBytes = static_cast<uint32_t>( peer.pending_packet.size() );
+        if( state.api.EOS_P2P_SendPacket( state.p2p, &tx ) != EOS_EResult::EOS_Success ) {
+            break;
+        }
+        peer.pending_packet.clear();
+    }
+    tx.Data = nullptr;
+    tx.DataLengthBytes = 0;
+    return tx;
 }
 
 void pump_peers()
@@ -513,30 +548,7 @@ void pump_peers()
             state.disconnect( id );
             continue;
         }
-        EOS_P2P_SendPacketOptions tx{};
-        tx.ApiVersion = EOS_P2P_SENDPACKET_API_LATEST;
-        tx.LocalUserId = state.local;
-        tx.RemoteUserId = id;
-        tx.SocketId = &game_socket;
-        tx.Channel = game_channel;
-        tx.bAllowDelayedDelivery = EOS_TRUE;
-        tx.bDisableAutoAcceptConnection = EOS_TRUE;
-        tx.Reliability = EOS_EPacketReliability::EOS_PR_ReliableOrdered;
-        for( int i = 0; i < 8; ++i ) {
-            if( peer.pending_packet.empty() ) {
-                const auto packet = peer.channel.next_packet();
-                if( packet.empty() ) {
-                    break;
-                }
-                peer.pending_packet = peer.outgoing + packet;
-            }
-            tx.Data = peer.pending_packet.data();
-            tx.DataLengthBytes = static_cast<uint32_t>( peer.pending_packet.size() );
-            if( state.api.EOS_P2P_SendPacket( state.p2p, &tx ) != EOS_EResult::EOS_Success ) {
-                break;
-            }
-            peer.pending_packet.clear();
-        }
+        auto tx = send_reliable( id, peer, 8 );
         const auto now = std::chrono::steady_clock::now();
         if( now < peer.next_probe || !peer.pending_packet.empty() ) {
             continue;
@@ -773,14 +785,28 @@ void EOS_CALL left( const EOS_Lobby_LeaveLobbyCallbackInfo *data )
 
 bool send_message( const std::string &key, fp3d_net::kind type, const std::string &data )
 {
-    auto *peer = lookup_peer( key );
-    return peer && peer->channel.enqueue( type, data );
+    EOS_ProductUserId id = nullptr;
+    auto *peer = lookup_peer( key, &id );
+    if( !peer || !peer->channel.enqueue( type, data ) ) {
+        return false;
+    }
+    const int budget = peer->channel.prompt_fragments();
+    if( peer->pending_packet.empty() && budget ) {
+        send_reliable( id, *peer, budget );
+    }
+    return true;
 }
 
-std::optional<fp3d_net::message> receive_message( const std::string &key )
+bool update_ready( const std::string &key )
+{
+    const auto *peer = lookup_peer( key );
+    return peer && peer->channel.has_received();
+}
+
+std::optional<fp3d_net::message> receive_message( const std::string &key, bool command_only )
 {
     auto *peer = lookup_peer( key );
-    return peer ? peer->channel.receive() : std::nullopt;
+    return peer ? peer->channel.receive( command_only ) : std::nullopt;
 }
 
 fp3d_net::traffic traffic_stats( const std::string &key )

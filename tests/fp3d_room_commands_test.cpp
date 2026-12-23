@@ -54,6 +54,7 @@
 #include "player_helpers.h"
 #include "realtime_player_simulation.h"
 #include "realtime_regions.h"
+#include "realtime_scheduler.h"
 #include "realtime_session.h"
 #include "realtime_vehicle.h"
 #include "vehicle.h"
@@ -521,16 +522,21 @@ TEST_CASE( "guest_room_admission_and_personal_menus", "[.mp_admission_loopback]"
         record.seat = realtime::saved_seat{ car->realtime_entity_id,
                        car->part( passenger ).realtime_part_id, 0, 0 };
         REQUIRE( store_character( world.folder_path(), record, &guest, scenario::generic()->ident().str() ) );
-        auto step = test_clock::now();
+        realtime::fixed_step_scheduler scheduler;
+        auto previous_frame = test_clock::now();
         bool complete = false;
         bool released = false;
         bool guest_drove = false;
         REQUIRE( wait_for( [&] {
-            server.collect_motion();
-            if( test_clock::now() >= step ) {
-                sim.step( 50ms, {} );
-                step = test_clock::now() + 50ms;
+            const auto now = test_clock::now();
+            const auto elapsed = now - previous_frame;
+            previous_frame = now;
+            if( elapsed >= scheduler.time_until_input_window() ) {
+                server.collect_motion();
             }
+            scheduler.advance( session, elapsed, false,
+                               transport.has_input_edge( sim, sim.time().tick, sim.state_version() ) );
+            session.receive_events();
             server.service();
             if( const auto *driver = car->get_driver( area ); driver && driver != &host ) {
                 guest_drove = released && driver->getID() == guest.getID();
@@ -592,6 +598,9 @@ TEST_CASE( "guest_room_admission_and_personal_menus", "[.mp_admission_loopback]"
         return captured;
     };
     fp3d_multiplayer::join( "127.0.0.1:" + port, "Guest" );
+    REQUIRE( wait_for( guest_update_ready, 15s ) );
+    // Peeking in the SDL wait must not consume the admission message.
+    REQUIRE( guest_update_ready() );
     const auto receive = [&]( const auto &ready ) {
         const bool arrived = wait_for( [&] {
             client.service();
@@ -626,6 +635,17 @@ TEST_CASE( "guest_room_admission_and_personal_menus", "[.mp_admission_loopback]"
     REQUIRE_FALSE( screen.inspection->lines.empty() );
     CHECK( screen.inspection->lines.front().text.find( warning ) != std::string::npos );
     const auto key = view().members.front().connection_id;
+    // Exercise the real admission queue and the resulting host acknowledgement
+    // without walking the passenger out of the shared test vehicle.
+    for( const int stance : { 2, 0 } ) {
+        const auto seq = ++screen.sequence;
+        const auto cmd = R"({"sequence":)" + std::to_string( seq ) +
+                         R"(,"tick":)" + std::to_string( screen.tick ) +
+                         R"(,"version":)" + std::to_string( screen.version ) +
+                         R"(,"x":0,"y":0,"heading":0,"stance":)" + std::to_string( stance ) + "}";
+        REQUIRE( send_message( key, fp3d_net::kind::movement_sample, cmd ) );
+        receive( [&] { return screen.input_ack == seq; } );
+    }
     const auto pet = [&] {
         return std::find_if( screen.creatures.begin(), screen.creatures.end(),
         []( const auto &row ) { return row.second.display_name == "小灯 QA"; } );
