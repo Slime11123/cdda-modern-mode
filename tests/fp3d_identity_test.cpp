@@ -66,6 +66,7 @@
 #include "mutation.h"
 #include "fp3d_guest.h"
 #include "json_loader.h"
+#include "json_file_path.h"
 #include "json.h"
 #include <sstream>
 #include "flexbuffer_json.h"
@@ -137,6 +138,53 @@
 
 #include "fp3d_room_chat.h"
 #include <SDL3/SDL.h>
+
+TEST_CASE( "recipe_json_loads_beyond_windows_max_path", "[mp_rules]" )
+{
+    namespace fs = std::filesystem;
+    const auto root = fs::temp_directory_path() / ( "recipe-" + fp3d_identity::uuid() );
+    REQUIRE( fs::create_directory( root ) );
+    const on_out_of_scope cleanup( [&] {
+        std::error_code ec;
+        fs::remove_all( root, ec );
+    } );
+    const auto folder = root / std::string( 230 - std::min<size_t>( root.native().size(), 220 ), 'a' );
+    const auto file = folder / "recipe_modular_storehouse_construction.json";
+    REQUIRE( file.native().size() >= 260 );
+    REQUIRE( fs::create_directories( json_file_path( folder ) ) );
+    const cata_path source( cata_path::root_path::unknown, file );
+    CHECK_FALSE( json_loader::from_path_opt( source ).has_value() );
+    std::ofstream( json_file_path( file ) ) << "[42]";
+    CHECK( json_loader::from_path( source ).get_array().get_int( 0 ) == 42 );
+    CHECK( json_loader::from_path_opt( source ).has_value() );
+    CHECK( fs::remove( json_file_path( file ) ) );
+}
+
+TEST_CASE( "guest_accepts_only_the_offered_room_rules", "[mp_rules]" )
+{
+    using namespace fp3d_multiplayer;
+    int prompts = 0;
+    bool proceed = false;
+    std::string accepted;
+    const auto check = [&]( const std::string &local, int protocol, int version ) {
+        const auto offer = json_loader::from_string( R"({"rules":"123-456","protocol":)" +
+                           std::to_string( protocol ) + R"(,"save_version":)" + std::to_string( version ) + "}" ).get_object();
+        offer.allow_omitted_members();
+        return accept_room_rules( offer, local, [&] { ++prompts; return proceed; }, accepted );
+    };
+    CHECK( check( "123-456", 5, savegame_version ) == join_check::ready );
+    CHECK( prompts == 0 );
+    CHECK( check( "123-789", 5, savegame_version ) == join_check::declined );
+    CHECK( accepted.empty() );
+    proceed = true;
+    CHECK( check( "123-789", 5, savegame_version ) == join_check::ready );
+    CHECK( accepted == "123-456" );
+    CHECK( check( "123-789", 6, savegame_version ) == join_check::protocol );
+    CHECK( accepted.empty() );
+    CHECK( check( "123-789", 5, savegame_version + 1 ) == join_check::save_format );
+    CHECK( check( "", 5, savegame_version ) == join_check::data );
+    CHECK( prompts == 2 );
+}
 
 TEST_CASE( "gameplay_digest_covers_world_options_and_ordered_mods", "[direct_lobby][mp_rules]" )
 {

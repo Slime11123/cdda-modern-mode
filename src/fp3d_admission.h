@@ -2,6 +2,7 @@
 
 #include <chrono>
 #include <deque>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -21,12 +22,16 @@ class room_item_index;
 }
 struct WORLD;
 class JsonOut;
+class JsonObject;
 
 namespace fp3d_multiplayer
 {
 // Fingerprint the gameplay files and serializable world options. Local
 // rendering, language and input settings never enter this value.
 std::string room_rules( const WORLD &world );
+enum class join_check { ready, declined, protocol, save_format, data, missing_mod, invalid };
+join_check accept_room_rules( const JsonObject &offer, const std::string &local,
+                              const std::function<bool()> &confirm, std::string &accepted );
 
 // Append a queued notice for exactly this packet's recipient. Consume it only after send succeeds.
 bool write_guest_notice( JsonOut &out, const avatar &recipient, size_t packet_size );
@@ -130,7 +135,7 @@ class admission_client
         void open_guest_page( action_id action ) {
             world_view.request_inventory( connection, 7, action );
         }
-        bool configure( WORLD &world );
+        join_check configure( WORLD &world, const std::function<bool()> &confirm, std::string &missing );
         bool ready() const {
             return !world_id.empty();
         }
@@ -153,7 +158,7 @@ class admission_client
         bool entering = false;
         std::string connection;
         std::string settings;
-        std::string verified_rules;
+        std::string accepted_rules;
         std::chrono::steady_clock::time_point deadline;
 };
 }

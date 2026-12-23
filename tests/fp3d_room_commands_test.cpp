@@ -618,7 +618,16 @@ TEST_CASE( "guest_room_admission_and_personal_menus", "[.mp_admission_loopback]"
     REQUIRE( client.characters.front().name == "Reader" );
     {
         WORLD temporary( "guest-test" );
-        REQUIRE( client.configure( temporary ) );
+        std::string missing;
+        int prompts = 0;
+        const bool mismatch = std::getenv( "CDDA_ROOM_TEST_MISMATCH" ) != nullptr;
+        if( mismatch ) {
+            WORLD declined( "guest-test" );
+            REQUIRE( client.configure( declined, [&] { ++prompts; return false; }, missing ) == join_check::declined );
+            REQUIRE_FALSE( client.enter( client.characters.front().id ) );
+        }
+        REQUIRE( client.configure( temporary, [&] { ++prompts; return true; }, missing ) == join_check::ready );
+        REQUIRE( prompts == ( mismatch ? 2 : 0 ) );
         REQUIRE( temporary.active_mod_order == mods );
     }
     restore_on_out_of_scope restore_world( world_generator->active_world );

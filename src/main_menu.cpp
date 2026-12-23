@@ -1050,10 +1050,40 @@ static std::optional<host_selection> show_multiplayer_preview(
             } );
             const std::string scratch = fp3d_identity::uuid();
             WORLD guest_world( "mp-" + scratch );
-            if( scratch.empty() || !panel.join_flow.configure( guest_world ) ) {
-                popup( fp3d_ui::text( "Cannot join. Check game version, world rules, data and mod contents.",
-                                      "无法加入，请检查游戏版本、世界规则、游戏数据和模组内容。" ) );
-                continue;
+            using fp3d_multiplayer::join_check;
+            std::string missing;
+            const auto confirm = [] {
+                return query_yn( fp3d_ui::text(
+                                     "World rules, game data or mod contents differ from the host. Items or actions may be out of sync. Join anyway?",
+                                     "检测到本机与房主的世界规则、游戏数据或模组内容存在差异，可能导致物品或操作不同步。是否继续加入？" ) );
+            };
+            const auto check = scratch.empty() ? join_check::invalid :
+                               panel.join_flow.configure( guest_world, confirm, missing );
+            switch( check ) {
+                case join_check::ready:
+                    break;
+                case join_check::declined:
+                    continue;
+                case join_check::protocol:
+                    popup( fp3d_ui::text( "Network protocols differ. Use the same game version as the host.",
+                                          "检测到联机协议不一致，请使用与房主相同的游戏版本。" ) );
+                    continue;
+                case join_check::save_format:
+                    popup( fp3d_ui::text( "Character save formats differ. Use the same game version as the host.",
+                                          "检测到角色存档格式不一致，请使用与房主相同的游戏版本。" ) );
+                    continue;
+                case join_check::missing_mod:
+                    popup( fp3d_ui::text( "Install the required mod before joining: %s",
+                                          "检测到本机缺少房间所需模组 %s，请安装后再加入。" ), missing );
+                    continue;
+                case join_check::data:
+                    popup( fp3d_ui::text( "Unable to read game data or mods on the host or this device.",
+                                          "本机或房主无法完整读取游戏数据或模组文件。" ) );
+                    continue;
+                case join_check::invalid:
+                    popup( fp3d_ui::text( "Could not prepare the world. Rejoin the lobby.",
+                                          "无法载入房间配置，请重新进入大厅。" ) );
+                    continue;
             }
             panel.join_flow.report_preparation( "loading" );
             const on_out_of_scope reset_status( [&] {

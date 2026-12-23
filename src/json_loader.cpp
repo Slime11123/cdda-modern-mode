@@ -7,6 +7,7 @@
 #include <unordered_map>
 
 #include "filesystem.h"
+#include "json_file_path.h"
 #include "flexbuffer_cache.h"
 #include "flexbuffer_json.h"
 #include "path_info.h"
@@ -95,11 +96,14 @@ flexbuffer_cache &cache_for_lexically_normal_path( const cata_path &path )
 
 // The file pointed to by source_file must exist.
 std::optional<JsonValue> from_path_at_offset_opt_impl( const cata_path &source_file,
-        size_t offset )
+        size_t offset, const std::filesystem::path &physical )
 {
     cata_path lexically_normal_path = source_file.lexically_normal();
     std::shared_ptr<parsed_flexbuffer> buffer;
-    if( lexically_normal_path.get_logical_root() != cata_path::root_path::unknown ) {
+    if( physical != source_file.get_unrelative_path() ) {
+        // The mirrored disk cache would be even longer than the source.
+        buffer = flexbuffer_cache::parse( physical, offset );
+    } else if( lexically_normal_path.get_logical_root() != cata_path::root_path::unknown ) {
         flexbuffer_cache &cache = cache_for_lexically_normal_path( lexically_normal_path );
         buffer = cache.parse_and_cache(
                      lexically_normal_path.get_unrelative_path(), offset );
@@ -135,10 +139,11 @@ std::optional<JsonValue> from_path_at_offset_opt_impl( const cata_path &source_f
 std::optional<JsonValue> json_loader::from_path_at_offset_opt( const cata_path &source_file,
         size_t offset ) noexcept( false )
 {
-    if( !file_exist( source_file.get_unrelative_path() ) ) {
+    const auto physical = json_file_path( source_file.get_unrelative_path() );
+    if( !file_exist( physical ) ) {
         return std::nullopt;
     }
-    return from_path_at_offset_opt_impl( source_file, offset );
+    return from_path_at_offset_opt_impl( source_file, offset, physical );
 }
 
 std::optional<JsonValue> json_loader::from_path_opt( const cata_path &source_file ) noexcept(
@@ -151,10 +156,11 @@ JsonValue json_loader::from_path_at_offset( const cata_path &source_file,
         size_t offset ) noexcept( false )
 {
     std::filesystem::path unrelative_path = source_file.get_unrelative_path();
-    if( !file_exist( unrelative_path ) ) {
+    const auto physical = json_file_path( unrelative_path );
+    if( !file_exist( physical ) ) {
         throw JsonError( unrelative_path.generic_u8string() + " does not exist." );
     }
-    auto obj = from_path_at_offset_opt_impl( source_file, offset );
+    auto obj = from_path_at_offset_opt_impl( source_file, offset, physical );
 
     if( !obj ) {
         throw JsonError( "Json file " + unrelative_path.generic_u8string() +

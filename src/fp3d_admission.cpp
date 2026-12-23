@@ -48,6 +48,7 @@
 #include "fp3d_room_chat.h"
 #include "json.h"
 #include "json_loader.h"
+#include "json_file_path.h"
 #include "mod_manager.h"
 #include "options.h"
 #include "realtime_session.h"
@@ -140,7 +141,7 @@ std::string room_rules( const WORLD &world )
             for( const auto &file : files ) {
                 const auto path = file.get_unrelative_path().lexically_normal();
                 field( path.lexically_relative( base ).generic_u8string() );
-                std::ifstream input( path, std::ios::binary );
+                std::ifstream input( json_file_path( path ), std::ios::binary );
                 if( !input ) {
                     return false;
                 }
@@ -1965,9 +1966,9 @@ void admission_client::remember_room()
     const auto &room = view();
     const auto self = std::find_if( room.members.begin(), room.members.end(),
     []( const auto &member ) { return member.self; } );
-    if( self != room.members.end() && !self->name.empty() && !verified_rules.empty() ) {
+    if( self != room.members.end() && !self->name.empty() && !accepted_rules.empty() ) {
         resume = rejoin_target{ selected_method(), room.code, room.session_id, room.members.front().player_id,
-                                self->player_id, self->name, admitted.world, admitted.id, verified_rules,
+                                self->player_id, self->name, admitted.world, admitted.id, accepted_rules,
                                 world_view.room_mods };
     }
 }
@@ -2044,7 +2045,7 @@ bool admission_client::retry_transport()
         retry_at = now + std::chrono::seconds( 1 );
         if( !choosing ) {
             request();
-        } else if( resume->offered( world_id, characters, world_view.room_mods ) && verified_rules == resume->rules ) {
+        } else if( resume->offered( world_id, characters, world_view.room_mods ) && accepted_rules == resume->rules ) {
             enter( resume->character );
         } else {
             cancel_reconnect();
@@ -2189,14 +2190,14 @@ void admission_client::service()
                     }
                     rows.push_back( std::move( r ) );
                 }
-                verified_rules.clear();
+                accepted_rules.clear();
                 if( rejoining ) {
                     if( !resume || !matching_rules( obj, resume->rules ) ||
                         !obj.read( "mods", world_view.room_mods ) || world_view.room_mods != resume->mods ) {
                         failed = true;
                         return;
                     }
-                    verified_rules = resume->rules;
+                    accepted_rules = resume->rules;
                 }
                 settings = msg->payload;
                 characters = std::move( rows );
@@ -2212,14 +2213,14 @@ void admission_client::service()
 
 bool admission_client::enter( const std::string &choice )
 {
-    if( waiting || !choosing || !ready() || verified_rules.empty() || !admitted.id.empty() ) {
+    if( waiting || !choosing || !ready() || accepted_rules.empty() || !admitted.id.empty() ) {
         return false;
     }
     std::ostringstream buffer;
     JsonOut out( buffer );
     out.start_object();
     out.member( "world", world_id );
-    write_rules( out, verified_rules );
+    write_rules( out, accepted_rules );
     out.member( "choice", choice );
     if( !draft.empty() ) {
         out.member( "draft", draft );
@@ -2246,12 +2247,36 @@ bool admission_client::request()
     return waiting;
 }
 
-bool admission_client::configure( WORLD &world )
+join_check accept_room_rules( const JsonObject &offer, const std::string &local,
+                              const std::function<bool()> &confirm, std::string &accepted )
 {
-    verified_rules.clear();
+    accepted.clear();
+    if( offer.get_int( "protocol", -1 ) != room_protocol ) {
+        return join_check::protocol;
+    }
+    if( offer.get_int( "save_version", -1 ) != savegame_version ) {
+        return join_check::save_format;
+    }
+    const auto host = offer.get_string( "rules", "" );
+    if( local.empty() || host.empty() ) {
+        return join_check::data;
+    }
+    if( local != host && ( !confirm || !confirm() ) ) {
+        return join_check::declined;
+    }
+    // Acknowledge only this offer. The host still checks its current rules
+    // and character choices, and a changed offer cannot auto-reconnect.
+    accepted = host;
+    return join_check::ready;
+}
+
+join_check admission_client::configure( WORLD &world, const std::function<bool()> &confirm,
+                                        std::string &missing )
+{
+    accepted_rules.clear();
     world_view.room_mods.clear();
     if( !choosing || settings.empty() ) {
-        return false;
+        return join_check::invalid;
     }
     try {
         const JsonObject obj = json_loader::from_string( settings ).get_object();
@@ -2259,25 +2284,28 @@ bool admission_client::configure( WORLD &world )
         std::vector<mod_id> mods;
         for( const std::string id : obj.get_array( "mods" ) ) {
             const mod_id mod( id );
-            if( !mod.is_valid() || std::find( mods.begin(), mods.end(), mod ) != mods.end() ) {
-                return false;
+            if( !mod.is_valid() ) {
+                missing = id;
+                return join_check::missing_mod;
+            }
+            if( std::find( mods.begin(), mods.end(), mod ) != mods.end() ) {
+                return join_check::invalid;
             }
             mods.push_back( mod );
         }
         if( mods.empty() ) {
-            return false;
+            return join_check::invalid;
         }
         world.active_mod_order = std::move( mods );
         world.load_options( obj.get_array( "options" ) );
-        const auto digest = room_rules( world );
-        if( !matching_rules( obj, digest ) ) {
-            return false;
+        const auto result = accept_room_rules( obj, room_rules( world ), confirm, accepted_rules );
+        if( result != join_check::ready ) {
+            return result;
         }
-        verified_rules = digest;
         world_view.room_mods = world.active_mod_order;
-        return true;
+        return join_check::ready;
     } catch( const std::exception & ) {
-        return false;
+        return join_check::invalid;
     }
 }
 }
