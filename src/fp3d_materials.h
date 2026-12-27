@@ -100,6 +100,8 @@ sprite_choice choose_sprites( const tile_type &tile, const std::string &id );
 // The same weighted-list selection driven by an explicit native animation
 // tick instead of a stable per-ID seed: one real 2D frame per tick offset.
 sprite_choice choose_sprites_at( const tile_type &tile, unsigned loc_rand );
+bool using_undead_people();
+int monster_fall_profile( const std::string &id, const tileset *pack = nullptr );
 void set_tileset( std::shared_ptr<const tileset> set, const SDL_Renderer_Ptr &renderer );
 void prepare( const fp3d_snapshot::scene_snapshot &scene,
               const fp3d_snapshot::cell *preview = nullptr,

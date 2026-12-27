@@ -1,4 +1,5 @@
 #include "fp3d_interaction.h"
+#include "fp3d_inventory.h"
 #if defined(TILES) && defined(ENABLE_FP3D)
 #include <algorithm>
 
@@ -196,6 +197,21 @@ TEST_CASE( "fp3d_hold_interact_lists_only_actions_for_the_aimed_target",
         CHECK( actions_of( choices_for( 55 ) ) ==
                std::vector<action_id>{ ACTION_CLOSE, ACTION_EXAMINE_AND_PICKUP } );
     }
+    SECTION( "a clerk behind glass offers only conversation and accepts a tap" ) {
+        const auto remote = you.pos_bub( here ) + tripoint( 0, -3, 0 );
+        npc &person = spawn_npc( remote.xy(), "test_talker" );
+        person.set_attitude( NPCATT_NULL );
+        here.ter_set( p, ter_str_id( "t_wall_glass" ) );
+        fp3d_snapshot::prepare_view( you, here );
+        const auto hit = fp3d_interaction::tile_target( remote, you, here );
+        REQUIRE( hit );
+        CHECK( actions_of( fp3d_interaction::context_entries( *hit, you, here ) ) ==
+               std::vector<action_id>{ ACTION_CHAT } );
+        const auto intent = fp3d_interaction::resolve( "FP3D_INTERACT", hit, you, here );
+        REQUIRE( intent );
+        CHECK( intent->action == ACTION_CHAT );
+        CHECK( fp3d_inventory::take_talking_npc_id() == person.getID().get_value() );
+    }
     SECTION( "a neutral NPC offers conversation, a monster offers melee" ) {
         npc &person = spawn_npc( p.xy(), "test_talker" );
         person.set_attitude( NPCATT_NULL );
@@ -306,6 +322,29 @@ TEST_CASE( "fp3d_camera_ray_selects_surfaces_and_respects_occlusion", "[fp3d][in
         const auto closed = fp3d_targeting::ray( scene, 0, 0 );
         REQUIRE( closed );
         CHECK( closed->position == scene.origin + tripoint_rel_ms::north );
+    }
+    SECTION( "only dialogue picking can select the visible speaker behind glass" ) {
+        auto &glass = add( 0, -1, 0, terrain_kind::window );
+        glass.terrain = "t_window";
+        auto &person = scene.sprites.emplace_back();
+        person.kind = sprite_kind::character;
+        person.id = "npc_male";
+        person.position = scene.origin + tripoint_rel_ms( 0, -3, 0 );
+        person.creature_entity_id = 73;
+        const auto pick = [&]( bool talk ) {
+            return fp3d_targeting::ray( scene, 0, 10, {}, 6, 0, 0, 1, false, false, 1, talk );
+        };
+        REQUIRE( pick( false ) );
+        CHECK( pick( false )->position == glass.position );
+        REQUIRE( pick( true ) );
+        CHECK( pick( true )->creature_entity_id == 73 );
+        glass.kind = terrain_kind::glass;
+        glass.terrain = "t_wall_glass";
+        REQUIRE( pick( true ) );
+        CHECK( pick( true )->creature_entity_id == 73 );
+        add( 0, -2, 0, terrain_kind::wall );
+        REQUIRE( pick( true ) );
+        CHECK_FALSE( pick( true )->creature_entity_id );
     }
     SECTION( "window glass is selectable but an empty opening is transparent" ) {
         add( 0, -1, 0, terrain_kind::window );

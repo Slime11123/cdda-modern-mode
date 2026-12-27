@@ -64,6 +64,8 @@
 #include "realtime_monster_scope.h"
 #include "realtime_regions.h"
 #include "realtime_spell_cast.h"
+#include "realtime_spell_choice.h"
+#include "realtime_spell_moves.h"
 #include "ret_val.h"
 #include "rng.h"
 #include "string_formatter.h"
@@ -478,6 +480,22 @@ std::set<tripoint_bub_ms> calculate_spell_effect_area( const spell &sp,
 
     targets = sp.effect_area( caster.pos_bub(), target, caster );
 
+    // Integer endpoints from the one-degree cone sweep can miss the aimed
+    // tile at maximum range. Include the exact centre ray for realtime
+    // Magiclysm casts, with the same wall and target filters as the sweep.
+    if( sp.shape() == spell_shape::cone && !targets.count( target ) &&
+        get_creature_tracker().continuous_projection() && sp.get_src().str() == "magiclysm" &&
+        target != caster.pos_bub() && target.z() == caster.posz() &&
+        sp.is_target_in_range( caster, target ) ) {
+        const bool through_walls = sp.has_flag( spell_flag::IGNORE_WALLS );
+        for( const auto &p : line_to( caster.pos_bub(), target ) ) {
+            if( !through_walls && get_map().impassable( p ) ) {
+                break;
+            }
+            targets.insert( p );
+        }
+    }
+
     for( std::set<tripoint_bub_ms>::iterator it = targets.begin(); it != targets.end(); ) {
         if( !sp.is_valid_target( caster, *it ) ) {
             it = targets.erase( it );
@@ -487,6 +505,148 @@ std::set<tripoint_bub_ms> calculate_spell_effect_area( const spell &sp,
     }
 
     return targets;
+}
+
+static int push_length( const spell &sp, const Creature &caster, const tripoint_bub_ms &target )
+{
+    // A pull stops at the caster even if its maximum distance is greater.
+    return std::max( sp.damage( caster ), -rl_dist( caster.pos_bub(), target ) );
+}
+
+static void include_displacement( const spell &sp, const tripoint_bub_ms &target,
+                                  const Creature &caster, std::set<tripoint_bub_ms> &area )
+{
+    if( sp.get_src().str() != "magiclysm" ) {
+        return;
+    }
+    if( sp.effect() == "area_pull" && ( sp.id().str() == "gravitymage_graviton" ||
+                                        sp.id().str() == "vacuum_decompression_pull" ) ) {
+        // Use the same walk around corners as the native pull. A zero radius
+        // means unlimited expansion to area_expander, never request it here.
+        area_expander wave;
+        wave.max_range = sp.aoe( caster );
+        if( wave.max_range > 0 ) {
+            wave.run( target );
+            for( const auto &node : wave.area ) {
+                area.insert( node.position );
+            }
+        }
+        return;
+    }
+    if( sp.effect() != "directed_push" || sp.has_flag( spell_flag::RANDOM_DAMAGE ) ||
+        sp.has_flag( spell_flag::RANDOM_AOE ) || target == caster.pos_bub() ) {
+        return;
+    }
+    const int distance = push_length( sp, caster, target );
+    if( !distance ) {
+        return;
+    }
+    const auto angle = coord_to_angle( caster.pos_bub(), target );
+    map &here = get_map();
+    for( const auto &from : calculate_spell_effect_area( sp, target, caster ) ) {
+        const auto *victim = get_creature_tracker().creature_at( from );
+        if( !( victim && caster.sees( here, *victim ) ) &&
+            !( sp.is_valid_target( spell_target::item ) && here.sees_some_items( from, caster.pos_bub() ) ) ) {
+            continue;
+        }
+        tripoint_bub_ms landing;
+        calc_ray_end( angle, distance, from, landing );
+        for( const auto &p : line_to( from, landing ) ) {
+            if( !here.inbounds( p ) || here.impassable( p ) ) {
+                break;
+            }
+            const auto *blocker = get_creature_tracker().creature_at( p );
+            if( victim && blocker && caster.sees( here, *blocker ) ) {
+                break;
+            }
+            area.insert( p );
+        }
+    }
+}
+
+static void collect_impacts( const spell &sp, const tripoint_bub_ms &target, const Creature &caster,
+                             std::set<tripoint_bub_ms> &area, int depth, int &remaining )
+{
+    if( depth >= 16 || sp.has_flag( spell_flag::WONDER ) ) {
+        return;
+    }
+    include_displacement( sp, target, caster, area );
+    bool included_pull = false;
+    for( const fake_spell &extra : sp.id()->additional_spells ) {
+        if( remaining-- <= 0 ) {
+            return;
+        }
+        if( !extra.id.is_valid() ) {
+            continue;
+        }
+        if( sp.id().str() == "stormshaper_ionization" &&
+            extra.id.str() == "stormshaper_ionization_thunderclap" && extra.id->effect_name == "flashbang" ) {
+            // flashbang also deafens through walls, independently of the
+            // spell's primary damage radius and line-of-sight checks.
+            for( const auto &p : get_map().points_in_radius( target, 8 ) ) {
+                if( rl_dist( p, target ) <= 8 ) {
+                    area.insert( p );
+                }
+            }
+            continue;
+        }
+        const bool at_caster = extra.self && ( extra.id.str() == "assassin_toxic_smoke" ||
+                               extra.id.str() == "kelvinist_extinguish_fire_emit_cold" );
+        const auto &effect = extra.id->effect_name;
+        if( !at_caster && ( extra.self || ( effect != "attack" && effect != "mod_moves" &&
+                                           effect != "ter_transform" && effect != "bash" &&
+                                           effect != "directed_push" && effect != "area_pull" ) ) ) {
+            continue;
+        }
+        // Repeated pulls use the same centre and level. Execute all of them
+        // during casting but only expand their identical preview once.
+        if( extra.id.str() == "vacuum_decompression_pull" ) {
+            if( included_pull ) {
+                continue;
+            }
+            included_pull = true;
+        }
+        const spell child = extra.get_spell( caster, sp.get_effective_level() );
+        if( !child.has_flag( spell_flag::RANDOM_TARGET ) && !child.has_flag( spell_flag::RANDOM_AOE ) &&
+            !child.has_flag( spell_flag::WONDER ) ) {
+            const auto center = at_caster ? caster.pos_bub() : target;
+            if( at_caster ) {
+                // A field can spread onto an ally even if the target mask
+                // excludes their occupied tile.
+                area.merge( child.effect_area( caster.pos_bub(), center, caster ) );
+            } else {
+                area.merge( calculate_spell_effect_area( child, center, caster ) );
+            }
+            collect_impacts( child, center, caster, area, depth + 1, remaining );
+        }
+    }
+}
+
+void include_spell_impacts( const spell &sp, const tripoint_bub_ms &target, const Creature &caster,
+                            std::set<tripoint_bub_ms> &area, bool visible_only )
+{
+    // Flames of the Apocalypse triggers one blast per victim, not one per
+    // ground tile. Its EOC passes the effective level to the victim and the
+    // secondary spell uses trunc(level * 0.333). Do not set EOC variables,
+    // roll damage or reveal an unseen creature during a preview.
+    if( sp.id().str() == "kelvinist_set_everyone_on_fire" && sp.get_src().str() == "magiclysm" &&
+        sp.effect_data() == "EOC_KELVINIST_SET_EVERYONE_ON_FIRE" ) {
+        spell_effect::override_parameters blast( sp, caster );
+        blast.aoe_radius = static_cast<int>( sp.get_effective_level() * 0.333 );
+        blast.ignore_walls = false;
+        if( blast.aoe_radius > 0 ) {
+            std::set<tripoint_bub_ms> secondary;
+            for( const auto &p : area ) {
+                const Creature *victim = get_creature_tracker().creature_at( p );
+                if( victim && ( !visible_only || caster.sees( get_map(), *victim ) ) ) {
+                    secondary.merge( spell_effect::spell_effect_blast( blast, p, p ) );
+                }
+            }
+            area.merge( secondary );
+        }
+    }
+    int remaining = 128;
+    collect_impacts( sp, target, caster, area, 0, remaining );
 }
 
 static bool available_summon_site( const tripoint_bub_ms &p, const tripoint_bub_ms &target )
@@ -592,7 +752,17 @@ static void add_effect_to_target( const tripoint_bub_ms &target, const spell &sp
             }
         }
     }
-    if( !bodypart_effected ) {
+    // The onfire handler immediately damages its assigned body part.
+    // Flames of the Apocalypse omits a body part on its secondary blast.
+    // Monsters use a whole-body effect, but a Character needs a real limb.
+    if( !bodypart_effected && guy && creatures.continuous_projection() &&
+        sp.id().str() == "kelvinist_set_everyone_on_fire_secondary" &&
+        sp.get_src().str() == "magiclysm" && spell_effect.str() == "onfire" ) {
+        const bodypart_id torso( "torso" );
+        if( guy->has_part( torso ) ) {
+            guy->add_effect( spell_effect, dur_td, torso );
+        }
+    } else if( !bodypart_effected ) {
         critter->add_effect( spell_effect, dur_td );
     }
 }
@@ -624,7 +794,13 @@ static void damage_targets( const spell &sp, Creature &caster,
     std::vector<tripoint_bub_ms> spray_tiles;
 #endif
     for( const tripoint_bub_ms &target : targets ) {
-        if( !sp.is_valid_target( caster, target ) ) {
+        // Greater Acid Resistance is defined with an automatic ("none")
+        // target. Its sole effect is the aura on the caster.
+        if( !sp.is_valid_target( caster, target ) &&
+            !( target == caster.pos_bub() && caster.is_avatar() &&
+               get_creature_tracker().continuous_projection() &&
+               sp.id().str() == "acid_resistance_greater" && sp.get_src().str() == "magiclysm" &&
+               sp.effect_data() == "effect_acid_res_aura_greater" ) ) {
             continue;
         }
         sp.make_sound( target, caster );
@@ -660,7 +836,12 @@ static void damage_targets( const spell &sp, Creature &caster,
         if( !sp.effect_data().empty() ) {
             add_effect_to_target( target, sp, caster );
         }
-        if( sp.damage( caster ) > 0 ) {
+        // Improved Caustic Aura applies an effect with a nominal damage
+        // value but no damage type. Do not construct an untyped projectile.
+        const bool effect_only = creatures.continuous_projection() && sp.id()->dmg_type.is_null() &&
+                                 sp.id().str() == "biomancer_caustic_aura_plus" &&
+                                 sp.get_src().str() == "magiclysm";
+        if( !effect_only && sp.damage( caster ) > 0 ) {
             // calculate damage mitigation from various sources
             // 5% per point (linear) ranging from 0-33%, capped at block score
             double damage_mitigation_multiplier = 1.0;
@@ -964,6 +1145,9 @@ void area_expander::sort_descending()
 
 static void move_items( map &here, const tripoint_bub_ms &from, const tripoint_bub_ms &to )
 {
+    if( from == to || !here.inbounds( to ) || !here.has_items( from ) ) {
+        return;
+    }
     for( const item &it : here.i_at( from ) ) {
         here.add_item( to, it );
     }
@@ -986,6 +1170,40 @@ static void move_field( map &here, const tripoint_bub_ms &from, const tripoint_b
     }
 }
 
+static bool room_force( const Creature &caster )
+{
+    return caster.is_avatar() && get_creature_tracker().continuous_projection() &&
+           !realtime::online_guests().empty();
+}
+
+static bool fixed_spell_target( const Creature &body )
+{
+    const auto *person = body.as_character();
+    return ( person && ( person->in_vehicle || person->is_mounted() ) ) ||
+           body.has_effect( efftype_id( "ridden" ) ) || body.has_effect( efftype_id( "harnessed" ) );
+}
+
+// Native knockback can relay through several monsters. A chain must not put
+// the final monster on a player's tile or tear a mount away from its rider.
+static bool clear_spell_knockback( const tripoint_bub_ms &from, const tripoint_bub_ms &to )
+{
+    auto &here = get_map();
+    const auto step = to - from;
+    for( auto p = to; here.inbounds( p ); p += step ) {
+        const auto *occupant = get_creature_tracker().creature_at( p );
+        if( !occupant ) {
+            return !here.veh_at( p );
+        }
+        if( occupant->is_avatar() || fixed_spell_target( *occupant ) ) {
+            return false;
+        }
+        if( !occupant->is_monster() ) {
+            return true;
+        }
+    }
+    return false;
+}
+
 // Moving all objects from one point to another by the power of magic.
 static void spell_move( const spell &sp, const Creature &caster,
                         const tripoint_bub_ms &from, const tripoint_bub_ms &to )
@@ -996,6 +1214,14 @@ static void spell_move( const spell &sp, const Creature &caster,
 
     map &here = get_map();
 
+    const bool room = room_force( caster );
+    const auto *source_player = get_creature_tracker().creature_at<avatar>( from );
+    const auto *dest_player = get_creature_tracker().creature_at<avatar>( to );
+    if( room && ( ( source_player && source_player != &caster ) ||
+                  ( dest_player && dest_player != &caster ) || here.veh_at( from ) || here.veh_at( to ) ) ) {
+        return;
+    }
+
     // Moving creatures
     const bool can_target_self = sp.is_valid_target( spell_target::self );
     const bool can_target_ally = sp.is_valid_target( spell_target::ally );
@@ -1004,7 +1230,8 @@ static void spell_move( const spell &sp, const Creature &caster,
 
     if( can_target_creature ) {
         if( Creature *victim = get_creature_tracker().creature_at<Creature>( from ) ) {
-            Creature::Attitude cr_att = victim->attitude_to( get_player_character() );
+            const auto cr_att = room ? victim->attitude_to( caster ) :
+                                victim->attitude_to( get_player_character() );
             bool valid = cr_att != Creature::Attitude::FRIENDLY && can_target_hostile;
             if( victim == &caster ) {
                 valid = can_target_self;
@@ -1012,7 +1239,9 @@ static void spell_move( const spell &sp, const Creature &caster,
                 valid |= cr_att == Creature::Attitude::FRIENDLY && can_target_ally;
                 valid |= victim == &caster && can_target_self;
             }
-            if( valid ) {
+            if( valid && ( !room || ( !fixed_spell_target( *victim ) && clear_spell_knockback( from, to ) &&
+                                      !( victim->is_avatar() && ( here.is_open_air( to ) ||
+                                         here.has_flag( ter_furn_flag::TFLAG_DEEP_WATER, to ) ) ) ) ) ) {
                 victim->knock_back_to( to );
             }
         }
@@ -1208,7 +1437,8 @@ void spell_effect::directed_push( const spell &sp, Creature &caster, const tripo
     int pushed_distance = 0;
     tripoint_bub_ms push_to;
     std::vector<tripoint_bub_ms> pushed_vec;
-    bool player_pushed = false;
+    avatar *player_pushed = nullptr;
+    const bool room = room_force( caster );
 
     ::map &here = get_map();
 
@@ -1226,11 +1456,7 @@ void spell_effect::directed_push( const spell &sp, Creature &caster, const tripo
         const tripoint_bub_ms &push_point = pair.second;
         const units::angle angle = coord_to_angle( caster.pos_bub(), target );
         // positive is push, negative is pull
-        int push_distance = sp.damage( caster );
-        const int prev_distance = rl_dist( caster.pos_bub(), target );
-        if( push_distance < 0 ) {
-            push_distance = std::max( -std::abs( push_distance ), -std::abs( prev_distance ) );
-        }
+        const int push_distance = push_length( sp, caster, target );
         if( push_distance == 0 ) {
             continue;
         }
@@ -1240,6 +1466,11 @@ void spell_effect::directed_push( const spell &sp, Creature &caster, const tripo
         const std::vector<tripoint_bub_ms> push_vec = line_to( push_point, push_dest );
 
         const Creature *critter = creatures.creature_at<Creature>( push_point );
+        if( room && ( here.veh_at( push_point ) ||
+                      ( critter && ( fixed_spell_target( *critter ) ||
+                                     ( critter->is_avatar() && critter != &caster ) ) ) ) ) {
+            continue;
+        }
         if( critter != nullptr ) {
             const Creature::Attitude attitude_to_target =
                 caster.attitude_to( *creatures.creature_at<Creature>( push_point ) );
@@ -1253,9 +1484,9 @@ void spell_effect::directed_push( const spell &sp, Creature &caster, const tripo
                 ( ( attitude_to_target == Creature::Attitude::HOSTILE ||
                     attitude_to_target == Creature::Attitude::NEUTRAL ) &&
                   sp.is_valid_target( spell_target::hostile ) ) ) {
-                if( creatures.creature_at<avatar>( push_point ) ) {
-                    // defer this because this absolutely must be done last in order not to mess up our calculations
-                    player_pushed = true;
+                if( avatar *player = creatures.creature_at<avatar>( push_point ) ) {
+                    // Save the actual body, not the local player.
+                    player_pushed = player;
                     pushed_distance = push_distance;
                     push_to = push_dest;
                     pushed_vec = push_vec;
@@ -1282,6 +1513,11 @@ void spell_effect::directed_push( const spell &sp, Creature &caster, const tripo
             }
         }
 
+        if( room && ( !here.inbounds( push_dest ) || here.veh_at( push_dest ) ||
+                      ( creatures.creature_at<avatar>( push_dest ) &&
+                        creatures.creature_at<avatar>( push_dest ) != &caster ) ) ) {
+            continue;
+        }
         if( sp.is_valid_target( spell_target::item ) && here.has_items( push_point ) ) {
             move_items( here, push_point, push_dest );
         }
@@ -1293,7 +1529,7 @@ void spell_effect::directed_push( const spell &sp, Creature &caster, const tripo
 
     // deferred avatar pushing
     if( player_pushed ) {
-        character_push_effects( &caster, get_avatar(), push_to, pushed_distance, pushed_vec );
+        character_push_effects( &caster, *player_pushed, push_to, pushed_distance, pushed_vec );
     }
 }
 
@@ -1525,6 +1761,15 @@ void spell_effect::translocate( const spell &sp, Creature &caster, const tripoin
     if( you == nullptr ) {
         return;
     }
+    const auto *choice = realtime::choice_for( you );
+    if( choice && choice->remote ) {
+        // The server resolved this named gate from the caster’s own list.
+        if( choice->tile && you->translocators.knows_translocator(
+                project_to<coords::omt>( *choice->tile ) ) ) {
+            teleport::teleport_to_point( *you, get_map().get_bub( *choice->tile ), true, false );
+        }
+        return;
+    }
     you->translocators.translocate( spell_effect_area( sp, target, caster ) );
 }
 
@@ -1605,7 +1850,11 @@ void spell_effect::mod_moves( const spell &sp, Creature &caster, const tripoint_
             continue;
         }
         sp.make_sound( potential_target, caster );
-        critter->mod_moves( sp.damage( caster ) );
+        const int moves = sp.damage( caster );
+        if( !creatures.continuous_projection() || sp.get_src().str() != "magiclysm" ||
+            !realtime::spell_moves::grant( *critter, moves ) ) {
+            critter->mod_moves( moves );
+        }
     }
 }
 
@@ -1915,6 +2164,13 @@ void spell_effect::dash( const spell &sp, Creature &caster, const tripoint_bub_m
         trajectory.push_back( here.get_abs( local_point ) );
     }
     avatar *caster_you = caster.as_avatar();
+    if( trajectory.empty() ) {
+        return;
+    }
+    // game::walk_move always moves the local avatar, even when another
+    // player owns the spell. Guests use their own movement and trap checks.
+    const bool guest = caster_you && get_creature_tracker().continuous_projection() &&
+                       realtime::guest_at( caster.pos_abs() ) == caster_you;
     auto walk_point = trajectory.begin();
     if( here.get_bub( *walk_point ) == source ) {
         ++walk_point;
@@ -1924,15 +2180,18 @@ void spell_effect::dash( const spell &sp, Creature &caster, const tripoint_bub_m
     creature_tracker &creatures = get_creature_tracker();
     while( walk_point != trajectory.end() ) {
         if( caster_you != nullptr ) {
-            if( creatures.creature_at( here.get_bub( *walk_point ) ) ||
-                !g->walk_move( here.get_bub( *walk_point ), false ) ) {
+            const auto p = here.get_bub( *walk_point );
+            if( creatures.creature_at( p ) ||
+                !( guest ? realtime::step_guest_dash( *caster_you, p ) : g->walk_move( p, false ) ) ) {
                 if( walk_point != trajectory.begin() ) {
                     --walk_point;
                 }
                 break;
             } else if( walk_point != trajectory.begin() ) {
                 sp.create_field( here.get_bub( *( walk_point - 1 ) ), caster );
-                g->draw_ter();
+                if( !guest ) {
+                    g->draw_ter();
+                }
             }
         }
         ++walk_point;

@@ -33,6 +33,7 @@
 #include "magic_enchantment.h"
 #include "gun_mode.h"
 #include "iexamine.h"
+#include "iuse.h"
 #include "item.h"
 #include "item_location.h"
 #include "json.h"
@@ -506,6 +507,9 @@ bool interaction_in_range( const avatar &actor, const map &here,
 {
     if( target.type == fp3d_targeting::kind::creature && creature_action( entry ) ) {
         const auto *who = fp3d_interaction::context_creature( target );
+        if( entry.action == ACTION_CHAT ) {
+            return who && who->as_npc() && realtime::can_speak_to_npc( actor, *who->as_npc(), here );
+        }
         return who && realtime::within_interaction_reach( actor, *who, here );
     }
     return square_dist( actor.pos_abs(), target.position ) <= tile_action_reach( entry );
@@ -1022,6 +1026,11 @@ bool valid( const fp3d_targeting::target &target, const avatar &you, const map &
 static const char *direction_selection_error( const fp3d_targeting::target &target,
         const avatar &you, const map &here )
 {
+    if( *pending_direction_action == ACTION_CHAT && context_target_valid( target, you, here ) &&
+        interaction_in_range( you, here, target, fp3d_quick_menu::entry{ "", "", ACTION_CHAT, nullptr } ) &&
+        target.type == fp3d_targeting::kind::creature ) {
+        return nullptr;
+    }
     if( !valid( target, you, here ) ) {
         return fp3d_ui::text( "Aim at a reachable adjacent target and press E again.", "准星未对准可触及的相邻目标，请调整视角再按 E。" );
     }
@@ -1040,7 +1049,7 @@ static const char *direction_selection_error( const fp3d_targeting::target &targ
             break;
         case ACTION_CHAT:
             if( !get_creature_tracker().creature_at<npc>( selected ) ) {
-                return fp3d_ui::text( "Aim at an adjacent person and press E to talk.", "请用准星对准相邻人物，再按 E 交谈。" );
+                return fp3d_ui::text( "Aim at a visible person within 4 tiles and press E to talk.", "请对准 4 格内可见的人物，再按 E 交谈。" );
             }
             break;
         default:
@@ -1077,6 +1086,21 @@ std::optional<request> confirm_direction_selection(
 std::array<fp3d_quick_menu::entry, 8> context_entries( const fp3d_targeting::target &target,
         const avatar &you, const map &here )
 {
+    if( target.type == fp3d_targeting::kind::creature &&
+        square_dist( you.pos_abs(), target.position ) > 1 ) {
+        std::array<fp3d_quick_menu::entry, 8> choices{};
+        for( auto &choice : choices ) {
+            choice.visible = false;
+            choice.enabled = false;
+        }
+        choices[7] = { fp3d_ui::text( "Cancel", "取消" ), "", ACTION_NULL, nullptr };
+        const auto *who = context_target_valid( target, you, here ) ? context_creature( target ) : nullptr;
+        const npc *person = who ? who->as_npc() : nullptr;
+        if( person && realtime::can_speak_to_npc( you, *person, here ) ) {
+            choices[0] = { fp3d_ui::text( "Talk", "交谈" ), "", ACTION_CHAT, nullptr };
+        }
+        return choices;
+    }
     const bool reachable = valid( target, you, here );
     const auto p = here.get_bub( target.position );
     const auto *critter = reachable ? get_creature_tracker().creature_at( p ) : nullptr;
@@ -1276,6 +1300,30 @@ static item_location context_single_ground_item( const tripoint_bub_ms &p,
 bool execute_context_command( std::string_view command, const tripoint_bub_ms &p,
                               avatar &you, map &here, bool realtime )
 {
+    if( command == "FP3D_WASH_ITEMS" ) {
+        bool soft = false;
+        bool hard = false;
+        for( const auto &tool : you.all_items_loc() ) {
+            if( tool && !tool->is_broken() && fp3d_inventory::accessible( tool, you, here ) ) {
+                const bool all = tool->type->get_use( "WASH_ALL_ITEMS" ) != nullptr;
+                soft |= all || tool->type->get_use( "WASH_SOFT_ITEMS" );
+                hard |= all || tool->type->get_use( "WASH_HARD_ITEMS" );
+            }
+        }
+        if( soft || hard ) {
+            iuse::wash_items( &you, soft, hard );
+        } else {
+            add_msg( m_info, "%s", fp3d_ui::text( "Carry a washing tool first.", "请先携带洗涤工具。" ) );
+        }
+        return true;
+    }
+    if( command == "FP3D_WATER_SOURCE" ) {
+        if( here.inbounds( p ) && square_dist( p, you.pos_bub( here ) ) <= 1 &&
+            !here.ter( p )->liquid_source_item_id.is_null() ) {
+            iexamine::water_source( you, p );
+        }
+        return true;
+    }
     if( realtime && command == "FP3D_REPEAT_SMASH" ) {
         const auto site = here.get_abs( p );
         const auto origin = you.pos_abs();
@@ -1454,6 +1502,11 @@ std::vector<fp3d_quick_menu::entry> context_2d_entries( const tripoint_bub_ms &p
     if( !creature && items && !vp ) {
         const item_location loc = context_single_ground_item( p, you, const_cast<map &>( here ) );
         if( loc ) {
+            if( loc->is_filthy() && !loc->has_flag( flag_NO_CLEAN ) ) {
+                result.push_back( { fp3d_ui::text( "Wash dirty items", "洗涤肮脏物品" ),
+                                    fp3d_ui::text( "Choose items and supplies.", "选择脏物品和清洁材料。" ),
+                                    ACTION_EXAMINE, "FP3D_WASH_ITEMS", !you.is_mounted() } );
+            }
             if( you.can_wield( *loc ).success() ) {
                 result.push_back( { fp3d_ui::text( "Wield Item", "拿在手上" ), "", ACTION_ITEMACTION, "FP3D_ITEM_HOLD" } );
             }
@@ -1490,7 +1543,7 @@ std::vector<fp3d_quick_menu::entry> context_2d_entries( const tripoint_bub_ms &p
                                     !here.has_furn( p ) && realtime::fixed_pickup_storage( here, p ) ) ) &&
                                 browse_pickup_target( here, p );
     if( person && !picked_storage ) {
-        result.push_back( { fp3d_ui::text( "Talk", "交谈" ), fp3d_ui::text( "Approach and talk to the selected person.", "走近并与点中的人物交谈。" ), ACTION_CHAT, nullptr } );
+        result.push_back( { fp3d_ui::text( "Talk", "交谈" ), fp3d_ui::text( "Talk within sight, including through glass.", "可与视野内的附近人物隔着玻璃交谈。" ), ACTION_CHAT, nullptr } );
         result.push_back( { person->is_player_ally() ? fp3d_ui::text( "Companion Actions: Heal / Trade", "人物操作：治疗 / 交易" ) : fp3d_ui::text( "Character Actions: Inspect / Heal", "人物操作：检查 / 治疗" ),
                             you.is_mounted() ? fp3d_ui::text( "Dismount first.", "请先下坐骑。" ) : fp3d_ui::text( "Open the standard interaction menu for this person.", "打开这个人物的原版操作菜单。" ),
                             ACTION_EXAMINE, nullptr, !you.is_mounted() } );
@@ -1520,7 +1573,8 @@ std::vector<fp3d_quick_menu::entry> context_2d_entries( const tripoint_bub_ms &p
     } else if( !creature ) {
         const map_data_common_t &surface = here.has_furn( p ) ?
                                            static_cast<const map_data_common_t &>( furniture ) : terrain;
-        const bool examines = surface.has_examine( "cardreader" ) || ( !surface.has_examine( iexamine::none ) &&
+        const bool examines = surface.has_examine( iexamine::water_source ) ||
+                              surface.has_examine( "cardreader" ) || ( !surface.has_examine( iexamine::none ) &&
                               !surface.has_examine( iexamine::invalid ) && surface.can_examine( p ) );
         if( vp ) {
             const bool appliance = vp->vehicle().is_appliance();
@@ -1545,7 +1599,7 @@ std::vector<fp3d_quick_menu::entry> context_2d_entries( const tripoint_bub_ms &p
                 }
                 if( surface.has_examine( iexamine::water_source ) ||
                     surface.has_examine( iexamine::finite_water_source ) ) {
-                    return fp3d_ui::text( "Drink / Fill Container", "饮用 / 装入容器" );
+                    return fp3d_ui::text( "Collect water / Drink", "收集水 / 饮用" );
                 }
                 if( surface.has_examine( iexamine::keg ) ) {
                     return fp3d_ui::text( "Check Keg / Dispense Liquid", "查看桶内储量 / 取用液体" );
@@ -1644,13 +1698,19 @@ std::vector<fp3d_quick_menu::entry> context_2d_entries( const tripoint_bub_ms &p
             };
             result.push_back( { label(), you.is_mounted() ? fp3d_ui::text( "Dismount first.", "请先下坐骑。" ) :
                                 fp3d_ui::text( "Use the original device and its requirements.", "沿用原版设备操作和条件检查。" ),
-                                ACTION_EXAMINE, "FP3D_OBJECT_USE", !you.is_mounted() } );
+                                ACTION_EXAMINE, surface.has_examine( iexamine::water_source ) ?
+                                "FP3D_WATER_SOURCE" : "FP3D_OBJECT_USE", !you.is_mounted() } );
+            if( surface.has_examine( iexamine::water_source ) || surface.has_examine( iexamine::finite_water_source ) ) {
+                result.push_back( { fp3d_ui::text( "Wash dirty items", "洗涤肮脏物品" ),
+                                    fp3d_ui::text( "Requires washing tools and soap.", "需要洗涤工具和清洁剂。" ),
+                                    ACTION_EXAMINE, "FP3D_WASH_ITEMS", !you.is_mounted() } );
+            }
         }
         if( !vp && ( self || ( furniture.comfort > 0 && here.passable( p ) ) ) ) {
             result.push_back( { fp3d_ui::text( "Sleep", "睡眠" ), fp3d_ui::text( "Open the standard sleep confirmation on this tile.", "在这格进入原版睡眠确认。" ), ACTION_SLEEP, nullptr } );
         }
         if( !vp && ( surface.has_examine( iexamine::fireplace ) || here.has_nearby_fire( p, 0 ) ) ) {
-            result.push_back( { fp3d_ui::text( "Cook / Craft", "烹饪 / 制作" ), fp3d_ui::text( "Open the crafting menu. Recipes check for heat, tools, and materials.", "打开原版制作界面，由配方检查热源、工具和材料。" ),
+            result.push_back( { fp3d_ui::text( "Cook / Craft", "烹饪 / 制作" ), fp3d_ui::text( "Open the crafting menu. Recipes check for heat, tools, and materials.", "打开制作界面，由配方检查热源、工具和材料。" ),
                                 ACTION_CRAFT, nullptr } );
         }
         if( !self && ( vp || furniture.is_movable() ) ) {
@@ -1737,6 +1797,18 @@ std::optional<request> resolve_2d_choice( const fp3d_quick_menu::entry &choice,
     }
     const int reach = choice.action == ACTION_MOVE_UP || choice.action == ACTION_MOVE_DOWN ||
                       choice.action == ACTION_CONTROL_VEHICLE || choice.action == ACTION_SLEEP ? 0 : 1;
+    if( choice.action == ACTION_CHAT ) {
+        const npc *person = get_creature_tracker().creature_at<npc>( p );
+        if( person && realtime::can_speak_to_npc( you, *person, here ) ) {
+            fp3d_inventory::operation operation;
+            operation.kind = fp3d_inventory::operation_kind::native;
+            operation.native_action = ACTION_CHAT;
+            operation.talking_npc_id = person->getID().get_value();
+            operation.destination_tile = person->pos_abs();
+            fp3d_inventory::stage( std::move( operation ) );
+            return request{ ACTION_CHAT, p, false };
+        }
+    }
     if( choice.action != ACTION_FIRE && square_dist( you.pos_bub( here ), p ) > reach ) {
         if( !g || fp3d_input::vehicle_controls() ) { return std::nullopt; }
         const auto route = g->safe_route_to( you, p, reach, []( const std::string &message ) { add_msg( message ); } );
@@ -1752,6 +1824,12 @@ std::optional<request> resolve_2d_choice( const fp3d_quick_menu::entry &choice,
         // Arrival is revalidated above, including the current terrain and
         // direction. Vertical movement itself remains entirely native.
         return request{ choice.action, std::nullopt, false };
+    }
+    if( choice.action == ACTION_CRAFT ) {
+        if( fp3d_compositor::uses_hud() ) {
+            return resolve( "FP3D_COOK", std::nullopt, you, here );
+        }
+        return request{ ACTION_CRAFT, std::nullopt, false };
     }
     if( execute_context_command( command, p, you, here, false ) ) {
         return std::nullopt;
@@ -1910,11 +1988,11 @@ std::optional<request> resolve( const std::string &command,
         fp3d_inventory::stage( std::move( *operation ) );
         return request{ ACTION_ITEMACTION, std::nullopt, false };
     }
-    if( command == "FP3D_PANEL" || command == fp3d_input::inventory_panel ||
+    if( command == "FP3D_PANEL" || command == "FP3D_MAGIC_MENU" || command == "FP3D_COOK" || command == fp3d_input::inventory_panel ||
         command == "FP3D_PICKUP_LONG" || command == "FP3D_MAP" ) {
         // Match live hosts and peers. Inventory starts on page zero, while
         // the general panel shortcut restores the previously selected page.
-        const int page = command == "FP3D_MAP" ? 4 : command == fp3d_input::inventory_panel ?
+        const int page = command == "FP3D_MAGIC_MENU" ? 13 : command == "FP3D_COOK" ? 2 : command == "FP3D_MAP" ? 4 : command == fp3d_input::inventory_panel ?
                          fp3d_modern_ui::backpack_page : -1;
         auto operation = fp3d_modern_ui::show( you, here, command == "FP3D_PICKUP_LONG",
                                                page, std::nullopt, std::nullopt,
@@ -1953,6 +2031,23 @@ std::optional<request> resolve( const std::string &command,
         // aiming for a wielded gun. Once aiming, RMB steadies the aim, LMB fires,
         // and MMB opens the aiming method wheel.
         return request{ ACTION_FIRE, std::nullopt, false };
+    }
+    if( ( command == "FP3D_INTERACT" || command == "FP3D_INTERACT_LONG" ) && candidate &&
+        candidate->type == fp3d_targeting::kind::creature &&
+        square_dist( you.pos_abs(), candidate->position ) > 1 &&
+        context_target_valid( *candidate, you, here ) ) {
+        const auto *who = context_creature( *candidate );
+        const npc *person = who ? who->as_npc() : nullptr;
+        if( person && realtime::can_speak_to_npc( you, *person, here ) ) {
+            const int id = person->getID().get_value();
+            const fp3d_quick_menu::entry talk{ fp3d_ui::text( "Talk", "交谈" ), "", ACTION_CHAT, nullptr };
+            if( command == "FP3D_INTERACT_LONG" &&
+                !fp3d_quick_menu::show_context( { talk }, fp3d_ui::text( "Target Actions", "目标操作" ) ) ) {
+                return std::nullopt;
+            }
+            const auto tile = fp3d_journal::dialogue_target( you, here, id, candidate->position );
+            return tile ? resolve_2d_choice( talk, *tile, you, here, &*candidate ) : std::nullopt;
+        }
     }
     if( ( command == "FP3D_INTERACT" || command == "FP3D_INTERACT_LONG" ) &&
         !fp3d_compositor::overhead() && !you.is_dead_state() && !you.is_mounted() &&

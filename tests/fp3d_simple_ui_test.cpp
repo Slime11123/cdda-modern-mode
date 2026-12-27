@@ -363,6 +363,17 @@ TEST_CASE( "modern_status_icons_are_a_five_cell_nearest_neighbor_atlas", "[fp3d_
     REQUIRE( renderer );
     SDL_Texture_Ptr atlas( fp3d_status_icons::load( renderer.get() ) );
     REQUIRE( atlas );
+    const SDL_FRect pain{ 69, 5, 54, 54 };
+    const SDL_FRect icon24{ 0, 0, 24, 24 };
+    REQUIRE( SDL_RenderTexture( renderer.get(), atlas.get(), &pain, &icon24 ) );
+    REQUIRE( SDL_FlushRenderer( renderer.get() ) );
+    Uint8 red, green, blue;
+    REQUIRE( SDL_ReadSurfacePixel( canvas.get(), 12, 7, &red, &green, &blue, nullptr ) );
+    CHECK( red > 240 );
+    CHECK( green > 150 );
+    CHECK( blue < 100 );
+    REQUIRE( SDL_ReadSurfacePixel( canvas.get(), 12, 16, &red, &green, &blue, nullptr ) );
+    CHECK( blue > 180 );
     float width = 0, height = 0;
     REQUIRE( SDL_GetTextureSize( atlas.get(), &width, &height ) );
     CHECK( width == 320.f );

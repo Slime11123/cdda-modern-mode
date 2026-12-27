@@ -1028,6 +1028,10 @@ std::map<int, inclusive_rectangle<point>> worldfactory::draw_mod_list( const cat
 
 void worldfactory::show_active_world_mods( const std::vector<mod_id> &world_mods )
 {
+#if defined(TILES) && defined(ENABLE_FP3D)
+    mman_ui->show_active_mods_imgui( world_mods );
+    return;
+#else
     ui_adaptor ui;
     catacurses::window w_border;
     catacurses::window w_mods;
@@ -1102,11 +1106,16 @@ void worldfactory::show_active_world_mods( const std::vector<mod_id> &world_mods
             break;
         }
     }
+#endif
 }
 
 int worldfactory::show_worldgen_tab_modselection( const catacurses::window &win, WORLD *world,
         bool with_tabs )
 {
+#if defined(TILES) && defined(ENABLE_FP3D)
+    ( void )win;
+    return mman_ui->show_manager_imgui( world->active_mod_order, with_tabs );
+#else
     // Use active_mod_order of the world,
     // saves us from writing 'world->active_mod_order' all the time.
     std::vector<mod_id> &active_mod_order = world->active_mod_order;
@@ -1589,6 +1598,7 @@ int worldfactory::show_worldgen_tab_modselection( const catacurses::window &win,
         // end RESOLVE INPUTS
     }
     return tab_output;
+#endif
 }
 
 namespace

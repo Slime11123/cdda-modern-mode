@@ -877,6 +877,28 @@ const tile_type *resolve_overlay( const tileset &set, bool male, const std::stri
     return nullptr;
 }
 
+int monster_fall_profile( const std::string &id, const tileset *pack )
+{
+    if( !pack ) {
+        pack = selected.get();
+    }
+    std::string key = id;
+    for( int jump = 0; pack && !key.empty() && jump < 10; ++jump ) {
+        if( pack->find_tile_type_by_season( key, season ) ) {
+            const int profile = fp3d_creature_walk::movement_profile( key );
+            return profile ? profile : -1;
+        }
+        const mtype_id type( key );
+        key = type.is_valid() ? type->looks_like : "";
+    }
+    return -1;
+}
+
+bool using_undead_people()
+{
+    return selected && selected->get_tileset_id() == "UNDEAD_PEOPLE_BASE";
+}
+
 int zombie_walk_variant( const fp3d_snapshot::sprite &image )
 {
     if( image.kind != fp3d_snapshot::sprite_kind::monster ||

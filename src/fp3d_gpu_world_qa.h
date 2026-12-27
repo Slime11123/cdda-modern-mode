@@ -2116,7 +2116,7 @@ inline std::optional<prepared_world> prepare( const fp3d_snapshot::scene_snapsho
         fp3d_sprite_walk::tracker *sprite_walk = nullptr, uint64_t walk_time = 0,
         fp3d_creature_walk::tracker *creature_walk = nullptr,
         const fp3d_iris::shadow_limits *pack_shadow = nullptr, bool horizons_shadows = true,
-        const fp3d_player_model::player_renderer *held_player = nullptr )
+        const fp3d_player_model::player_renderer *held_player = nullptr, bool animate_falls = false )
 {
     if( !width || !height || width > 4096 || height > 4096 ) {
         return std::nullopt;
@@ -5361,7 +5361,7 @@ inline std::optional<prepared_world> prepare( const fp3d_snapshot::scene_snapsho
             }
         }
         int step = -1;
-        const int variant = creature_walk && uv && !bedding && !quad.symbol ?
+        int variant = creature_walk && uv && !bedding && !quad.symbol ?
                             fp3d_materials::zombie_walk_variant( image ) : 0;
         if( variant ) {
             // Native entity IDs are only present in realtime. Keep the roll
@@ -5371,6 +5371,11 @@ inline std::optional<prepared_world> prepare( const fp3d_snapshot::scene_snapsho
             step = creature_walk->update( actor, image.position.x() + double( motion[0] ),
                                           image.position.y() + double( motion[1] ), image.position.z(), walk_time,
                                           image.zombie_playback_rate );
+        }
+        if( animate_falls && image.fall_frame >= 0 && image.kind == sprite_kind::monster &&
+            uv && !bedding && image.id != "unknown_monster" ) {
+            variant = quad.symbol ? -1 : fp3d_materials::monster_fall_profile( image.id );
+            step = image.fall_frame;
         }
         Uint32 mesh = 0;
         if( loose.art.source ) {
@@ -5384,7 +5389,7 @@ inline std::optional<prepared_world> prepare( const fp3d_snapshot::scene_snapsho
         } else if( !vrm_avatar ) {
             mesh = sprite_mesh( bedding, quad, creature_sprite ? sprite_plane::actor : sprite_plane::world,
                                 sway, step >= 0 ? variant : 0, step,
-                                step >= 0 && image.mirrored );
+                                step >= 0 && image.mirrored && !quad.symbol );
         }
         fp3d_gpu::mesh_instance sprite;
         sprite.offset = { visual_x, base, visual_y, 1.f };

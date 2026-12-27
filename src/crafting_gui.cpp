@@ -1,4 +1,6 @@
 #include "crafting_gui.h"
+#include "fp3d_ui_language.h"
+#include "creature_tracker.h"
 
 #include <algorithm>
 #include <chrono>
@@ -659,6 +661,7 @@ static input_context make_crafting_context( bool highlight_unread_recipes )
     ctxt.register_action( "NEXT_TAB" );
     ctxt.register_action( "FILTER" );
     ctxt.register_action( "RESET_FILTER" );
+    ctxt.register_action( "TOGGLE_CRAFTABLE_ONLY" );
     ctxt.register_action( "TOGGLE_FAVORITE" );
     ctxt.register_action( "HELP_RECIPE" );
     ctxt.register_action( "HELP_KEYBINDINGS" );
@@ -1299,6 +1302,7 @@ std::pair<Character *, const recipe *> select_crafter_and_crafting_recipe( int &
     catacurses::window w_iteminfo;
     inclusive_rectangle<point> mouseover_area_list;
     inclusive_rectangle<point> mouseover_area_recipe;
+    bool craftable_only = false;
     std::vector<std::string> keybinding_tips;
     int keybinding_x = 0;
     ui_adaptor ui;
@@ -1319,6 +1323,9 @@ std::pair<Character *, const recipe *> select_crafter_and_crafting_recipe( int &
         add_action_desc( "CONFIRM", pgettext( "crafting gui", "Craft" ) );
         add_action_desc( "HELP_RECIPE", pgettext( "crafting gui", "Describe" ) );
         add_action_desc( "FILTER", pgettext( "crafting gui", "Filter" ) );
+        add_action_desc( "TOGGLE_CRAFTABLE_ONLY", craftable_only ?
+                         fp3d_ui::text( "Craftable only [on]", "仅显示可制作〔开〕" ) :
+                         fp3d_ui::text( "Craftable only [off]", "仅显示可制作〔关〕" ) );
         add_action_desc( "RESET_FILTER", pgettext( "crafting gui", "Reset filter" ) );
         if( highlight_unread_recipes ) {
             add_action_desc( "TOGGLE_RECIPE_UNREAD", pgettext( "crafting gui", "Read/unread" ) );
@@ -1741,6 +1748,21 @@ std::pair<Character *, const recipe *> select_crafter_and_crafting_recipe( int &
                 expand_recipes( current, indent, *availability_cache, *crafter, unread_recipes_first,
                                 highlight_unread_recipes, available_recipes, uistate.hidden_recipes );
 
+                if( craftable_only ) {
+                    // Compact both lists together so expanded groups keep their indentation.
+                    size_t kept = 0;
+                    for( size_t i = 0; i < current.size(); ++i ) {
+                        const recipe *rec = current[i];
+                        if( availability_cache->at( rec ).can_craft &&
+                            ( rec->is_nested() || !get_creature_tracker().continuous_projection() ||
+                              rec->supports_realtime_crafting() ) ) {
+                            current[kept] = rec;
+                            indent[kept++] = indent[i];
+                        }
+                    }
+                    current.resize( kept );
+                    indent.resize( kept );
+                }
                 std::transform( current.begin(), current.end(),
                 std::back_inserter( available ), [&]( const recipe * e ) {
                     return availability_cache->at( e );
@@ -1989,7 +2011,14 @@ std::pair<Character *, const recipe *> select_crafter_and_crafting_recipe( int &
         } else if( action == "QUIT" ) {
             chosen = nullptr;
             done = true;
+        } else if( action == "TOGGLE_CRAFTABLE_ONLY" && !batch ) {
+            craftable_only = !craftable_only;
+            keepline = true;
+            recalc = true;
+            ui.mark_resize();
         } else if( action == "RESET_FILTER" ) {
+            craftable_only = false;
+            ui.mark_resize();
             filterstring.clear();
             recalc = true;
             recalc_unread = highlight_unread_recipes;

@@ -311,6 +311,15 @@ std::optional<character_record> guest_character( const cata_path &dir, const std
     return std::nullopt;
 }
 
+bool delete_guest_character( const cata_path &dir, const std::string &world,
+                             const std::string &owner, const std::string &id )
+{
+    if( !guest_character( dir, world, owner, id ) ) {
+        return false;
+    }
+    return remove_file( guest_path( dir, id ) );
+}
+
 std::vector<character_record> guest_characters( const cata_path &dir, const std::string &world,
         const std::string &owner )
 {

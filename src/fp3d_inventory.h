@@ -148,6 +148,11 @@ bool is_deployment( const operation &request );
 bool is_single_repair( const operation &request );
 bool is_realtime_native_use( const operation &request );
 inline constexpr char mend_from_inventory[] = "fp3d_mend_from_inventory";
+inline constexpr char eject_cell[] = "fp3d_eject_cell";
+inline constexpr char wash_selected[] = "fp3d_wash_selected";
+bool removable_cell( const item_location &device, avatar &who, const map &here );
+bool remove_cell( item_location device, avatar &who, const map &here );
+bool wash_one( item_location target, avatar &who, const map &here );
 inline constexpr char reload_from_inventory[] = "fp3d_reload_from_inventory";
 std::vector<item_location> realtime_reload_targets( const item_location &source, avatar &you,
         const map &here );

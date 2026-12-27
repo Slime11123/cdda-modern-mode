@@ -10,6 +10,7 @@
 #include "fp3d_door_activity.h"
 #include "fp3d_input.h"
 #include "fp3d_interaction.h"
+#include "realtime_collision.h"
 #include "fp3d_panel_input.h"
 #include "fp3d_melee_activity.h"
 #include "fp3d_reach.h"
@@ -3436,8 +3437,7 @@ bool game::do_regular_action( action_id &act, avatar &player_character,
                 if( npc *target = get_creature_tracker().creature_at<npc>( *mouse_target );
                     target && !target->is_dead_state() &&
                     ( !selected_npc || target->getID().get_value() == *selected_npc ) &&
-                    player_character.sees( here, *target ) &&
-                    square_dist( player_character.pos_bub( here ), *mouse_target ) <= 1 ) {
+                    realtime::can_speak_to_npc( player_character, *target, here ) ) {
                     player_character.talk_to( get_talker_for( *target ) );
                 }
             } else
@@ -3950,7 +3950,11 @@ bool game::do_regular_action( action_id &act, avatar &player_character,
             if( MAP_SHARING::isCompetitive() && !MAP_SHARING::isDebugger() ) {
                 break;    //don't do anything when sharing and not debugger
             }
+#if defined(TILES) && defined(ENABLE_FP3D)
+            debug_menu::debug( fp3d_compositor::requested() );
+#else
             debug_menu::debug();
+#endif
             break;
 
         case ACTION_TOGGLE_FULLSCREEN:

@@ -19,9 +19,15 @@ class computer_session
 
         /** Handles player use of a computer */
         void use();
+        // Headless, one command per inventory revision. No host input or window.
+        computer_session( computer &comp, Character &visitor );
+        std::vector<std::string> visitor_options();
+        std::string visitor_command( int choice, const std::string &expected );
 
     private:
         computer &comp;
+        Character *visitor = nullptr;
+        Character &operator_character() const;
         // Output window. This class assumes win's size does not change.
         catacurses::window win;
         const int left;

@@ -1,6 +1,8 @@
 #if defined(_WIN32) && defined(TILES) && defined(ENABLE_FP3D)
 
 #include "cata_catch.h"
+#include "computer.h"
+#include "fp3d_inventory.h"
 #include "cata_scope_helpers.h"
 #include "city.h"
 #include "fp3d_identity.h"
@@ -48,6 +50,7 @@
 #include "event_bus.h"
 #include "kill_tracker.h"
 #include "event_subscriber.h"
+#include "effect_on_condition.h"
 #include "field_type.h"
 #include "avatar.h"
 #include "fp3d_hotbar.h"
@@ -57,6 +60,9 @@
 #include "fp3d_peer_inventory.h"
 #include "cata_imgui.h"
 #include "fp3d_modern_ui.h"
+#include "fp3d_hud.h"
+#include "realtime_modal_input.h"
+#include "magic_mana.h"
 #include "fp3d_trade.h"
 #include "character_id.h"
 #include "character_martial_arts.h"
@@ -85,6 +91,10 @@
 #include "realtime_hearing.h"
 #include "realtime_item_work.h"
 #include "realtime_spell_cast.h"
+#include "realtime_spell_choice.h"
+#include "realtime_spell_moves.h"
+#include "fp3d_spell_mode.h"
+#include "fp3d_spell_preview.h"
 #include "realtime_robot.h"
 #include "ranged.h"
 #include "recipe.h"
@@ -1353,6 +1363,12 @@ TEST_CASE( "multiplayer_visible_map_delta_and_recovery", "[direct_lobby][mp_view
     CHECK_FALSE( view.apply_poses( packet( R"([],"spell_job":27,"spell_choices":[["hp",["arm_l",5,1,5]]])" ) ) );
     CHECK_FALSE( view.apply_poses( packet( R"([],"spell_job":27,"spell_choices":[["tool",["invalid_spell_tool",-1,0,0]]])" ) ) );
     CHECK( view.selection_offer.assignment == 26 );
+    REQUIRE( view.apply_poses( packet( R"([],"spell_job":28,"spell_choices":[["food",["apple",0,0,0],["pear",0,0,0]]])" ) ) );
+    REQUIRE( view.selection_offer.steps.size() == 1 );
+    CHECK( view.selection_offer.steps.front().checked == "00" );
+    CHECK( view.selection_offer.steps.front().labels.front() == "[ ] apple" );
+    CHECK_FALSE( view.apply_poses( packet( R"([],"spell_job":29,"spell_choices":[["food",["apple",0,0,0]],["tool",["scissors",-1,0,0]]])" ) ) );
+    CHECK( view.selection_offer.assignment == 28 );
     REQUIRE( view.apply_poses( packet( R"([],"link_job":29,"link_options":[[1,"port",1,0]])" ) ) );
     REQUIRE( view.selection_offer.cable );
     CHECK( view.selection_offer.assignment == 29 );
@@ -1399,6 +1415,9 @@ TEST_CASE( "multiplayer_visible_map_delta_and_recovery", "[direct_lobby][mp_view
 
 #include "inventory.h"
 #include "item.h"
+#include "itype.h"
+#include "iuse.h"
+#include "iuse_actor.h"
 #include "item_location.h"
 
 TEST_CASE( "multiplayer_3d_vehicle_parts_are_visible_delta_and_local",
@@ -2195,6 +2214,79 @@ TEST_CASE( "multiplayer_guest_vehicle_door_requires_the_same_unblocked_part", "[
     get_avatar().setpos( here, tile + point( -4, 0 ), false );
     CHECK( submit( 4, 4 ) );
     CHECK_FALSE( car->part( door ).open );
+}
+
+TEST_CASE( "parked_luxury_coupe_passenger_exits_after_a_fractional_stop", "[mp_parked_exit]" )
+{
+    using namespace fp3d_multiplayer;
+    using namespace realtime;
+    using namespace std::chrono_literals;
+    restore_on_out_of_scope restore( calendar::turn );
+    clear_map();
+    clear_avatar();
+    clear_npcs();
+    set_time_to_day();
+    auto &area = get_map();
+    auto &host = get_avatar();
+    const tripoint_bub_ms tile( 65, 65, 0 );
+    host.setpos( area, tile );
+    avatar guest;
+    guest.set_body();
+    guest.normalize();
+    guest.setID( character_id( 81745 ) );
+    guest.setpos( area, tile + point( 0, 1 ) );
+    guest.recalc_sight_limits();
+    auto *car = area.add_vehicle( vproto_id( "car_coupe_luxury_v6" ), tile, 0_degrees, 100, 0, false );
+    REQUIRE( car );
+    const on_out_of_scope remove( [&] {
+        if( guest.in_vehicle ) {
+            area.unboard_passenger( guest, guest.pos_bub( area ) );
+        }
+        area.destroy_vehicle( car );
+    } );
+    car->is_locked = false;
+    car->refresh();
+    car->realtime_entity_id = 8615;
+    car->realtime_pose = ground_vehicle_pose( *car );
+    const int door = car->part_with_feature( point_rel_ms( 0, 2 ), VPFLAG_OPENABLE, true );
+    const int seat = car->part_with_feature( point_rel_ms( 0, 1 ), VPFLAG_BOARDABLE, true );
+    REQUIRE( door >= 0 );
+    REQUIRE( seat >= 0 );
+    if( !car->part( door ).open ) {
+        car->open( area, door );
+    }
+    area.rebuild_vehicle_level_caches();
+    area.board_vehicle( tile, &host );
+    REQUIRE( host.in_vehicle );
+    const on_out_of_scope release( [&] { area.unboard_passenger( host, host.pos_bub( area ) ); } );
+    area.build_map_cache( 0, true );
+    area.update_visibility_cache( 0 );
+    native_player_simulation sim( *g, area, host, get_creature_tracker(), get_weather(),
+                                  get_timed_events(), get_scent(), player_id{ 1 }, 30 );
+    const player_id remote{ 2 };
+    REQUIRE( sim.attach_guest( remote, guest, 0 ) );
+    const on_out_of_scope leave( [&] { sim.detach_guest( remote ); } );
+    player_command input;
+    const auto step = [&]( int dy = 0 ) {
+        ++input.sequence;
+        input.movement.y = dy;
+        sim.step( 50ms, { { remote, input } } );
+        input.combat = {};
+    };
+    area.board_vehicle( guest.pos_bub( area ), &guest );
+    REQUIRE( passenger_seat( *car, guest ) == seat );
+    car->realtime_pose->x += .42;
+    car->realtime_pose->y -= .39;
+    // After boarding close to a post the body can overlap the seat's margin.
+    const double lateral = GENERATE( .0, -.32 );
+    guest.set_realtime_tile_position( .92 + lateral, .11 );
+    host.set_realtime_tile_position( .92, .11 );
+    for( int i = 0; i < 150 && guest.in_vehicle; ++i ) {
+        step( 1 );
+    }
+    CHECK_FALSE( guest.in_vehicle );
+    CHECK( guest.pos_bub( area ).y() >= tile.y() + 2 );
+    CHECK( host.in_vehicle );
 }
 
 TEST_CASE( "guest_crosses_an_open_car_door_to_the_selected_seat", "[direct_lobby][mp_car][mp_board_walk]" )
@@ -8347,6 +8439,7 @@ TEST_CASE( "guest_corpse_work_commits_only_on_the_selected_corpse", "[mp_job][mp
     };
     auto source = spawn();
     REQUIRE( source );
+    source->realtime_item_id = 819957;
     const int damage = source->damage();
     here.build_map_cache( 0, true );
     here.update_visibility_cache( 0 );
@@ -8374,6 +8467,20 @@ TEST_CASE( "guest_corpse_work_commits_only_on_the_selected_corpse", "[mp_job][mp
             request( 99 );
             CHECK_FALSE( guest.activity );
         }
+    }
+    SECTION( "a periodic item refresh can cross a delayed pulp or dismember click" ) {
+        const int method = pulp ? slot : static_cast<int>( butcher_type::DISMEMBER );
+        panel.request( found - panel.details.begin(), pulp ? "pulp" : "butcher", method );
+        here.add_item( tile, item( itype_id( "rock" ) ) ).realtime_item_id = 819958;
+        REQUIRE_FALSE( server.handle( guest, here, "items:0" ).empty() );
+        REQUIRE( server.item_revision > panel.item_revision );
+        inventory_snapshot reply;
+        REQUIRE( reply.read( server.handle( guest, here, panel.pending ) ) );
+        INFO( reply.feedback );
+        REQUIRE( reply.activity_started );
+        REQUIRE( guest.activity.targets.size() == 1 );
+        CHECK( guest.activity.targets.front() == source );
+        CHECK_FALSE( host.activity );
     }
     SECTION( "work" ) {
         request( slot );
@@ -9869,12 +9976,31 @@ TEST_CASE( "guest_fills_a_carried_jug_at_the_selected_water_tile", "[mp_job][mp_
     const auto src = here.get_abs( tile );
     const auto browse = string_format( R"({"verb":"browse","x":%d,"y":%d,"z":%d})",
                                        src.x(), src.y(), src.z() );
+    SECTION( "guest terminal opens the local door without prompting the host" ) {
+        here.ter_set( tile, ter_str_id( "t_floor" ) );
+        auto *terminal = here.add_computer( tile, "Security", 0 );
+        REQUIRE( terminal );
+        terminal->add_option( "Unlock", COMPACT_UNLOCK, 0 );
+        const auto door = tile + tripoint::east;
+        here.ter_set( door, ter_str_id( "t_door_metal_locked" ) );
+        here.build_map_cache( 0, true );
+        REQUIRE( panel.read( server.handle( guest, here, browse ) ) );
+        REQUIRE( panel.terminal_options.size() == 1 );
+        REQUIRE( panel.terminal_options.front() == "Unlock" );
+        panel.terminal_request( 0 );
+        REQUIRE_FALSE( panel.pending.empty() );
+        server.next_request = {};
+        server.handle( guest, here, panel.pending );
+        CHECK( here.ter( door ) == ter_str_id( "t_door_metal_c" ) );
+        return;
+    }
     REQUIRE( panel.read( server.handle( guest, here, browse ) ) );
     const auto row = std::find_if( panel.details.begin(), panel.details.end(), []( const auto &entry ) {
         return entry.id == 10103250;
     } );
     REQUIRE( row != panel.details.end() );
     REQUIRE( row->supplies.size() == 1 );
+    REQUIRE( panel.water_source );
     REQUIRE( row->source_liquid == "water" );
     const int capacity = row->supplies.front().second.amount;
     REQUIRE( capacity > 2 );
@@ -12921,6 +13047,14 @@ TEST_CASE( "multiplayer_guest_craft_checks_batch_and_consumes_once", "[direct_lo
     client.recipe_request( recipe_id( "" ), 1, false );
     const auto catalogue = send( std::exchange( client.pending, {} ) );
     REQUIRE( client.read_recipe( catalogue ) );
+    REQUIRE( client.craftable_batch == 1 );
+    CHECK( client.craftable.count( id ) == 1 );
+    CHECK( client.craftable.count( private_recipe ) == 0 );
+    client.next_preview = {};
+    client.recipe_request( recipe_id( "" ), 6, false );
+    REQUIRE( client.read_recipe( send( std::exchange( client.pending, {} ) ) ) );
+    CHECK( client.craftable_batch == 6 );
+    CHECK( client.craftable.count( id ) == 0 );
     REQUIRE( std::any_of( client.recipes.begin(), client.recipes.end(), [&]( const auto &row ) {
         return row.id == id;
     } ) );
@@ -14921,6 +15055,73 @@ TEST_CASE( "multiplayer_temple_events_stay_on_the_triggering_floor", "[direct_lo
     primary.ter_set( host_grate, ter_id( "t_floor" ) );
 }
 
+TEST_CASE( "peer_ranges_and_visible_player_bars_are_independent", "[mp_display]" )
+{
+    using namespace fp3d_multiplayer;
+    peer_view a;
+    peer_view b;
+    const auto frame = []( int range, double progress ) {
+        return std::string( R"({"tick":1,"version":1,"aim_range":)" ) + std::to_string( range ) +
+               R"(,"attack_progress":0.75,"players":[{"id":2,"x":1,"y":1,"z":0,"name":"Me","left":false,"layers":["player_male"]},)"
+               R"({"id":1,"x":2,"y":1,"z":0,"name":"Other","left":true,"layers":["player_male"],"attack_progress":)" +
+               std::to_string( progress ) + "}]}";
+    };
+    REQUIRE( a.apply_poses( frame( 12, .25 ) ) );
+    REQUIRE( b.apply_poses( frame( 3, .5 ) ) );
+    CHECK( a.visible_aim_range( true, true, false ) == 12 );
+    CHECK( b.visible_aim_range( true, true, false ) == 3 );
+    REQUIRE( a.players.size() == 2 );
+    CHECK( a.players[1].attack_progress == .25f );
+    CHECK( b.players[1].attack_progress == .5f );
+    CHECK( a.attack_progress == .75f );
+    CHECK_FALSE( a.apply_poses( frame( 5, 1.1 ) ) );
+    CHECK( a.players[1].attack_progress == .25f );
+    CHECK( a.aim_range == 12 );
+}
+
+TEST_CASE( "aim_direction_is_per_body_for_solo_host_and_guest", "[mp_display]" )
+{
+    using namespace realtime;
+    using namespace std::chrono_literals;
+    const bool multiplayer = GENERATE( false, true );
+    clear_map();
+    clear_avatar();
+    map &here = get_map();
+    avatar &host = get_avatar();
+    avatar guest;
+    guest.set_body();
+    guest.normalize();
+    guest.setID( character_id( 81915 ) );
+    guest.setpos( here, host.pos_bub( here ) + tripoint::south );
+    host.set_wielded_item( item( itype_id( "spear_steel" ) ) );
+    item gun( itype_id( "glock_19" ) );
+    gun.ammo_set( itype_id( "9mm" ), 10 );
+    guest.set_wielded_item( gun );
+    const player_id local{ 1 }, remote{ 2 };
+    native_player_simulation sim( *g, here, host, get_creature_tracker(), get_weather(),
+                                  get_timed_events(), get_scent(), local, 30 );
+    if( multiplayer ) {
+        REQUIRE( sim.attach_guest( remote, guest, 0 ) );
+    }
+    player_command a, b;
+    for( int direction : { -1, 1 } ) {
+        ++a.sequence;
+        ++b.sequence;
+        a.combat.aim_held = b.combat.aim_held = true;
+        a.combat.heading_degrees = direction * 90;
+        b.combat.heading_degrees = -direction * 90;
+        const auto p = guest.pos_abs();
+        b.combat.aim_point = world_position{ p.x() + .5 - direction * 5, p.y() + .5, p.z() };
+        if( multiplayer ) {
+            sim.step( 50ms, { { local, a }, { remote, b } } );
+            CHECK( guest.facing == ( direction < 0 ? FacingDirection::RIGHT : FacingDirection::LEFT ) );
+        } else {
+            sim.step( 50ms, { { local, a } } );
+        }
+        CHECK( host.facing == ( direction < 0 ? FacingDirection::LEFT : FacingDirection::RIGHT ) );
+    }
+}
+
 TEST_CASE( "multiplayer_personal_actions_do_not_enter_another_players_log", "[direct_lobby][mp_log]" )
 {
     using namespace realtime;
@@ -14956,6 +15157,19 @@ TEST_CASE( "multiplayer_personal_actions_do_not_enter_another_players_log", "[di
     host.set_movement_mode( move_mode_id( "run" ) );
     CHECK( Messages::size() == before + 3 );
     host.set_movement_mode( move_mode_id( "walk" ) );
+    CHECK( Messages::size() == before + 4 );
+    while( guest_notice( guest ) ) {
+        consume_guest_notice( guest );
+    }
+    // These callbacks run outside any guest command, e.g. from a world effect.
+    const efftype_id winded( "winded" );
+    guest.add_effect( winded, 10_seconds );
+    REQUIRE( guest_notice( guest ) );
+    consume_guest_notice( guest );
+    guest.remove_effect( winded );
+    CHECK( guest_notice( guest ) );
+    guest.apply_damage( nullptr, bodypart_id( "torso" ), 999 );
+    CHECK( guest.is_dead_state() );
     CHECK( Messages::size() == before + 4 );
 }
 
@@ -17719,6 +17933,15 @@ TEST_CASE( "guest_perspective_interaction_binds_one_press_to_one_visible_tile",
     REQUIRE( view.held_tile );
     ++map.version;
     CHECK( view.poll_tile_press( pos, false, false, start + delay - 1ms ) == gesture::none );
+    SECTION( "a tap talks only to an eligible NPC" ) {
+        auto &person = view.creatures[44];
+        person.outfit.emplace();
+        person.can_talk = true;
+        CHECK( view.poll_tile_press( pos, true, false, start, 44 ) == gesture::none );
+        CHECK( view.poll_tile_press( pos, false, true, start + 1ms, 44 ) == gesture::tap );
+        person.can_talk = false;
+        CHECK( view.poll_tile_press( pos, true, true, start, 44 ) == gesture::none );
+    }
     SECTION( "reticle holds belong to the original creature, never to the floor" ) {
         CHECK( view.poll_tile_press( pos, false, false, start + delay, 44 ) == gesture::none );
         CHECK_FALSE( view.held_tile );
@@ -20606,6 +20829,69 @@ TEST_CASE( "guest_tile_spells_bind_ground_and_revalidate_area_before_payment",
             sim.step( 50ms, {} );
         }
     };
+    SECTION( "spell previews stay private and never advance a cast or its random stream" ) {
+        const std::string name = GENERATE( "test_peer_area", "test_peer_cone", "test_peer_line", "test_peer_roll" );
+        CAPTURE( name );
+        learn( name );
+        const auto hidden = pos + point::south;
+        server.cells[{ hidden.x(), hidden.y() }] = { "t_grass", "", "" };
+        server.cells[{ hidden.x(), hidden.y() }].remembered = true;
+        peer_view client;
+        client.terrain = server;
+        client.players.emplace_back();
+        client.players.front().id = guest.realtime_entity_id();
+        client.players.front().x = guest.pos_abs().x() + .5;
+        client.players.front().y = guest.pos_abs().y() + .5;
+        client.players.front().z = guest.posz();
+        const auto serial = server.last_action;
+        const auto engine = rng_get_engine();
+        const auto request = client.preview_request( name, pos );
+        REQUIRE_FALSE( request.empty() );
+        const auto response = server.spell_preview( guest, request );
+        REQUIRE_FALSE( response.empty() );
+        client.receive_inventory( response );
+        REQUIRE( client.spell_overlay );
+        CHECK( client.spell_overlay->valid );
+        CHECK( client.spell_overlay->target == pos );
+        CHECK( client.spell_overlay->variable == ( name == "test_peer_roll" ) );
+        if( name == "test_peer_roll" ) {
+            CHECK( client.spell_overlay->area.empty() );
+        } else {
+            REQUIRE( client.spell_overlay->area.size() == 1 );
+            CHECK( client.spell_overlay->area.front() == pos );
+        }
+        CHECK( bool( engine == rng_get_engine() ) );
+        client.preview_visible = true;
+        REQUIRE( client.visible_spell_overlay() );
+        // A second player can have exactly the same request serial, spell and target.
+        peer_view other;
+        other.terrain = server;
+        other.players = client.players;
+        other.players.front().id += 42;
+        other.preview_visible = true;
+        REQUIRE_FALSE( other.preview_request( name, pos ).empty() );
+        other.receive_inventory( response );
+        CHECK_FALSE( other.spell_overlay );
+        client.players.front().x += 1;
+        CHECK_FALSE( client.visible_spell_overlay() );
+        client.players.front().x -= 1;
+        client.terrain.cells[{ pos.x(), pos.y() }].remembered = true;
+        CHECK_FALSE( client.visible_spell_overlay() );
+        client.terrain.cells[{ pos.x(), pos.y() }].remembered = false;
+        REQUIRE( client.visible_spell_overlay() );
+        client.preview_expiry = {};
+        CHECK_FALSE( client.visible_spell_overlay() );
+        CHECK( server.last_action == serial );
+        CHECK_FALSE( guest.activity );
+        CHECK( guest.magic->available_mana() == mana );
+        client.preview_request( name, hidden );
+        client.receive_inventory( response );
+        CHECK_FALSE( client.spell_overlay );
+        server.next_preview = {};
+        server.cells.begin()->second.remembered = true;
+        CHECK( server.spell_preview( guest, request ).empty() );
+        CHECK_FALSE( host.magic->knows_spell( spell_id( name ) ) );
+    }
     SECTION( "native area shapes can target a visible empty tile" ) {
         const std::string name = GENERATE( "test_peer_area", "test_peer_line", "test_peer_cone",
                                           "test_peer_roll" );
@@ -20924,6 +21210,25 @@ TEST_CASE( "guest_tile_spells_bind_ground_and_revalidate_area_before_payment",
     CHECK_FALSE( host.activity );
 }
 
+TEST_CASE( "guest_spell_reach_follows_the_hosts_distance_setting", "[mp_spell][mp_spell_area]" )
+{
+    using namespace fp3d_multiplayer;
+    peer_view client;
+    client.players.emplace_back();
+    client.players.front().id = 12;
+    const auto full = R"({"base":0,"version":1,"z":0,"spell_circular":false,"cells":[[5,5,"t_floor",""]],"aimed_spells":[["test_peer_area",5]]})";
+    REQUIRE( client.terrain.apply( full, true ) );
+    auto at = peer_view::action_target{ 5, 5, 0, 0, 0, 0, 1, false, 0, true };
+    client.collect_aimed_spells( at );
+    REQUIRE( client.spell_rows.size() == 1 );
+    REQUIRE( client.terrain.apply( R"({"base":1,"version":2,"z":0,"spell_circular":true,"cells":[]})", false ) );
+    at.revision = 2;
+    client.collect_aimed_spells( at );
+    CHECK( client.spell_rows.empty() );
+    REQUIRE( client.terrain.apply( R"({"base":2,"version":3,"z":0,"cells":[]})", false ) );
+    CHECK( client.terrain.circular_spell_range );
+}
+
 TEST_CASE( "guest_ground_spell_menu_does_not_reuse_a_previous_target", "[mp_spell][mp_spell_area]" )
 {
     using namespace fp3d_multiplayer;
@@ -21065,6 +21370,2157 @@ TEST_CASE( "guest_random_spell_selects_only_at_commit", "[mp_job][mp_spell][mp_r
     CHECK_FALSE( guest.activity );
 }
 
+TEST_CASE( "magiclysm_guest_book_and_training_belong_to_the_caster", "[.][mp_magiclysm]" )
+{
+    using namespace fp3d_multiplayer;
+    using namespace realtime;
+    clear_map();
+    clear_avatar();
+    set_time_to_day();
+    auto &here = get_map();
+    auto &host = get_avatar();
+    WORLD world( "spell controls" );
+    restore_on_out_of_scope restore_world( world_generator->active_world );
+    world_generator->active_world = &world;
+    world.active_mod_order = { mod_id( "dda" ) };
+    CHECK_FALSE( fp3d_modern_ui::magiclysm_enabled() );
+    world.active_mod_order.push_back( mod_id( "magiclysm" ) );
+    REQUIRE( fp3d_modern_ui::magiclysm_enabled() );
+    const tripoint_bub_ms origin( 64, 65, 0 );
+    host.setpos( here, origin + point::north );
+    avatar guest;
+    guest.set_body();
+    guest.normalize();
+    guest.setID( character_id( 82996 ) );
+    guest.setpos( here, origin );
+    guest.recalc_sight_limits();
+    here.build_map_cache( 0, true );
+    here.update_visibility_cache( 0 );
+    native_player_simulation sim( *g, here, host, get_creature_tracker(), get_weather(),
+                                  get_timed_events(), get_scent(), player_id{ 1 }, 30 );
+    const player_id remote{ 2 };
+    REQUIRE( sim.attach_guest( remote, guest, 0 ) );
+    const on_out_of_scope leave( [&] { sim.detach_guest( remote ); } );
+    const spell_id id( "magic_missile" );
+    REQUIRE( id.is_valid() );
+    guest.magic->learn_spell( id, guest, true );
+    guest.magic->set_mana( 321 );
+    REQUIRE( guest.magic->knows_spell( id ) );
+    prepare_peer_spellbook( guest );
+    REQUIRE( peer_map::aimed_options( guest ).count( id.str() ) );
+    CHECK_FALSE( host.magic->knows_spell( id ) );
+    inventory_session server;
+    inventory_snapshot client;
+    REQUIRE( client.read( server.handle( guest, here, "open" ) ) );
+    CHECK( client.spell_book.mana == guest.magic->available_mana() );
+    REQUIRE( client.spell_book.spells.size() == 1 );
+    CHECK( client.spell_book.spells.front().id == id.str() );
+    CHECK( client.spell_book.spells.front().cost == guest.magic->get_spell( id ).energy_cost( guest ) );
+    SECTION( "script spell preview shows its branch reach and possible impact tiles" ) {
+        const spell_id brambles( "druid_summon_brambles" );
+        REQUIRE( brambles.is_valid() );
+        guest.magic->learn_spell( brambles, guest, true );
+        auto &known = guest.magic->get_spell( brambles );
+        known.set_level( guest, known.get_max_level( guest ) );
+        guest.set_skill_level( known.skill(), 20 );
+        const auto target = here.get_abs( origin + point( 3, 0 ) );
+        const auto preview = fp3d_spell_mode::footprint( guest, known, target );
+        CHECK( realtime::ui_spell_range( guest, known ) > 0 );
+        const auto book = fp3d_spell_mode::capture( guest );
+        const auto entry = std::find_if( book.spells.begin(), book.spells.end(),
+        [&]( const auto &row ) { return row.id == brambles.str(); } );
+        REQUIRE( entry != book.spells.end() );
+        CHECK( entry->automatic );
+        CHECK( entry->range == realtime::ui_spell_range( guest, known ) );
+        REQUIRE( preview.valid );
+        CHECK( preview.variable );
+        CHECK_FALSE( preview.area.empty() );
+
+        // Both players aim at once, with different origins and opposing targets.
+        restore_on_out_of_scope restore_overlay( fp3d_spell_mode::overlay );
+        host.magic->learn_spell( brambles, host, true );
+        auto &local = host.magic->get_spell( brambles );
+        local.set_level( host, 10 );
+        host.set_skill_level( local.skill(), 20 );
+        REQUIRE( ui_spell_range( host, local ) >= 3 );
+        CHECK( ui_spell_range( host, local ) < ui_spell_range( guest, known ) );
+        const auto left = here.get_abs( host.pos_bub() + point( -3, 0 ) );
+        fp3d_spell_mode::overlay = fp3d_spell_mode::footprint( host, local, left );
+        REQUIRE( fp3d_spell_mode::overlay->valid );
+        const auto local_tiles = fp3d_spell_mode::overlay->area;
+        REQUIRE_FALSE( local_tiles.empty() );
+        peer_map authority;
+        authority.version = 1;
+        authority.self_spells = { brambles.str() };
+        authority.cells[{ target.x(), target.y() }] = { "t_grass", "", "" };
+        for( const auto &p : preview.area ) {
+            authority.cells[{ p.x(), p.y() }] = { "t_grass", "", "" };
+        }
+        peer_view screen;
+        screen.players.emplace_back();
+        screen.players.front().id = guest.realtime_entity_id();
+        screen.players.front().x = guest.pos_abs().x() + .5;
+        screen.players.front().y = guest.pos_abs().y() + .5;
+        screen.players.front().z = guest.posz();
+        screen.terrain = authority;
+        screen.preview_visible = true;
+        const auto request = screen.preview_request( brambles.str(), target );
+        REQUIRE_FALSE( request.empty() );
+        screen.receive_inventory( authority.spell_preview( guest, request ) );
+        REQUIRE( screen.visible_spell_overlay() );
+        CHECK( screen.visible_spell_overlay()->target == target );
+        CHECK( screen.visible_spell_overlay()->area == preview.area );
+        CHECK( fp3d_spell_mode::overlay->target == left );
+        CHECK( fp3d_spell_mode::overlay->area == local_tiles );
+        CHECK_FALSE( host.activity );
+        CHECK_FALSE( guest.activity );
+        sim.detach_guest( remote );
+        CHECK( fp3d_spell_mode::footprint( host, local, left ).area == local_tiles );
+        REQUIRE( sim.attach_guest( remote, guest, 0 ) );
+    }
+    SECTION( "scripted spell ranges use the original selection rules" ) {
+        for( const auto &name : { "druid_create_temporary_spring", "druid_wood_living_tree_spell",
+                                 "goblin_tame_warg_spell", "earthshaper_diggable_teleport" } ) {
+            CAPTURE( name );
+            const spell_id script( name );
+            REQUIRE( script.is_valid() );
+            guest.magic->learn_spell( script, guest, true );
+            const auto &known = guest.magic->get_spell( script );
+            const int reach = ui_spell_range( guest, known );
+            if( script.str() == "earthshaper_diggable_teleport" ) {
+                REQUIRE( reach > 0 );
+                CHECK( in_earth_gate_range( guest, guest.pos_abs() + point( reach, 0 ) ) );
+                CHECK_FALSE( in_earth_gate_range( guest, guest.pos_abs() + point( reach + 1, 0 ) ) );
+            } else {
+                CHECK( reach == 1 );
+            }
+            const auto far = guest.pos_abs() + point( reach + 1, 0 );
+            CHECK_FALSE( fp3d_spell_mode::footprint( guest, known, far ).valid );
+            CHECK_FALSE( fp3d_spell_mode::footprint( guest, known, guest.pos_abs() ).valid );
+            if( script.str() == "druid_create_temporary_spring" ) {
+                const auto adjacent = guest.pos_abs() + point::east;
+                here.ter_set( here.get_bub( adjacent ), ter_str_id( "t_dirt" ) );
+                const auto near = fp3d_spell_mode::footprint( guest, known, adjacent );
+                REQUIRE( near.valid );
+                REQUIRE( near.area.size() == 1 );
+                CHECK( near.area.front() == adjacent );
+            }
+        }
+    }
+    SECTION( "favorite requests are bound to this book and the active mod" ) {
+        const auto mark = [&]( const std::string &name, bool value ) {
+            client.pending.clear();
+            client.ability( "spell_favorite", name, 0, value );
+            server.next_request = {};
+            const auto reply = server.handle( guest, here, client.pending );
+            // The peer replaces its entire inventory snapshot on a new revision.
+            inventory_snapshot next;
+            REQUIRE( next.read( reply ) );
+            REQUIRE( next.revision > client.revision );
+            client = std::move( next );
+        };
+        mark( id.str(), true );
+        REQUIRE( client.spell_book.spells.size() == 1 );
+        CHECK( client.spell_book.spells.front().favorite );
+        mark( id.str(), true );
+        CHECK( guest.magic->is_favorite( id ) );
+        CHECK_FALSE( host.magic->is_favorite( id ) );
+        mark( "ethereal_grasp", true );
+        CHECK_FALSE( guest.magic->is_favorite( spell_id( "ethereal_grasp" ) ) );
+        world.active_mod_order.pop_back();
+        mark( id.str(), false );
+        CHECK( guest.magic->is_favorite( id ) );
+        CHECK( client.spell_book.spells.empty() );
+        world.active_mod_order.push_back( mod_id( "magiclysm" ) );
+        mark( id.str(), false );
+        CHECK_FALSE( guest.magic->is_favorite( id ) );
+    }
+    const proficiency_id skill( "prof_magic_evocation_beginner" );
+    const auto before = guest.get_proficiency_practiced_time( skill );
+    const auto host_before = host.get_proficiency_practiced_time( skill );
+    const spell setup( spell_id( "eoc_evocation_setup" ) );
+    setup.cast_all_effects( guest, origin );
+    CHECK( guest.get_proficiency_practiced_time( skill ) > before );
+    CHECK( host.get_proficiency_practiced_time( skill ) == host_before );
+    const auto host_position = host.pos_abs();
+    const auto original = guest.pos_abs();
+    SECTION( "the sixth meter and recovery belong to each viewer" ) {
+        const int role = GENERATE( 0, 1, 2 );
+        CAPTURE( role );
+        if( role == 0 ) {
+            sim.detach_guest( remote );
+        }
+        auto &viewer = role == 2 ? guest : host;
+        auto &other = role == 2 ? host : guest;
+        const int other_pool = other.magic->available_mana();
+        const auto capture = [&] {
+            return role == 2 ? fp3d_hud::capture_peer( viewer ) : fp3d_hud::capture( viewer );
+        };
+        const int maximum = viewer.magic->max_mana( viewer );
+        REQUIRE( maximum > 0 );
+        viewer.magic->set_mana( maximum / 2 );
+        const auto half = capture();
+        REQUIRE( half.status_entries.size() == 6 );
+        REQUIRE( half.mana );
+        CHECK( half.mana->current == maximum / 2 );
+        CHECK( half.status_entries.back().rgb == 0xb48aff );
+        CHECK( half.status_entries.back().value == "50%" );
+        character_profile info;
+        viewer.add_effect( efftype_id( "mana_fatigue" ), 5_minutes );
+        info.capture( viewer );
+        CHECK( std::any_of( info.needs.begin(), info.needs.end(), []( const auto &row ) {
+            return row.first == fp3d_ui::text( "Mana recovery", "法力恢复速度" );
+        } ) );
+        CHECK( std::any_of( info.effects.begin(), info.effects.end(), []( const auto &row ) {
+            return row.first.find( fp3d_ui::text( "Mana fatigue", "魔力疲劳" ) ) == 0;
+        } ) );
+        viewer.magic->set_mana( 0 );
+        const auto now = calendar::turn;
+        viewer.update_body( now, now + 3_minutes, 0 );
+        CHECK( viewer.magic->available_mana() == 0 );
+        viewer.update_body( now + 3_minutes, now + 6_minutes, 10 );
+        CHECK( viewer.magic->available_mana() == maximum / 100 );
+        for( int i = 10; i < mana_full_seconds; ++i ) {
+            recover_mana( viewer, 1 );
+        }
+        CHECK( viewer.magic->available_mana() == maximum );
+        CHECK( other.magic->available_mana() == other_pool );
+        world.active_mod_order.pop_back();
+        const auto disabled = capture();
+        CHECK_FALSE( disabled.mana );
+        CHECK( disabled.status_entries.size() == 5 );
+    }
+    SECTION( "NPC mana follows action seconds and classic recovery still follows calendar ticks" ) {
+        npc &person = spawn_npc( point_bub_ms( 67, 65 ), "test_talker" );
+        const time_point now = calendar::turn;
+        person.magic->set_mana( 0 );
+        person.update_body( now, now + 3_minutes, 0 );
+        CHECK( person.magic->available_mana() == 0 );
+        person.update_body( now + 3_minutes, now + 6_minutes, 10 );
+        REQUIRE( mana_per_second( person ) > 0 );
+        CHECK( person.magic->available_mana() == static_cast<int>( mana_per_second( person ) * 10 ) );
+        person.magic->set_mana( 0 );
+        person.update_body( now + 6_minutes, now + 9_minutes );
+        CHECK( person.magic->available_mana() ==
+               mana_recovery( person, person.magic->max_mana( person ), to_turns<float>( 3_minutes ) ) );
+    }
+    SECTION( "personal scripts and their timers stay on the caster" ) {
+        const int role = GENERATE( 0, 1, 2 ); // single player, host, guest
+        const std::string name = GENERATE( "animist_spirit_walking", "burning_trail",
+                                           "classless_clean_clothing_and_self", "druid_whisper_leaves",
+                                           "soul_afterburner", "technomancer_conjure_ups" );
+        CAPTURE( role, name );
+        restore_on_out_of_scope restore_time( calendar::turn );
+        if( role == 0 ) {
+            sim.detach_guest( remote );
+        }
+        auto &caster = role == 2 ? guest : host;
+        auto &other = role == 2 ? host : guest;
+        const spell_id learned( name );
+        caster.magic->learn_spell( learned, caster, true );
+        auto &known = caster.magic->get_spell( learned );
+        known.set_level( caster, known.get_max_level( caster ) );
+        caster.set_skill_level( known.skill(), 10 );
+        caster.magic->set_mana( 3000 );
+        const int other_mana = other.magic->available_mana();
+        REQUIRE( caster.wear_item( item( itype_id( "backpack" ) ), false ) );
+        if( name == "animist_spirit_walking" ) {
+            caster.i_add( item( itype_id( "lead" ), calendar::turn, 1 ) );
+            caster.i_add( item( itype_id( "gold_small" ), calendar::turn, 1 ) );
+        }
+        const efftype_id stain( "boomered" );
+        if( name == "classless_clean_clothing_and_self" ) {
+            caster.i_add( item( itype_id( "soap" ), calendar::turn, 1 ) );
+            caster.i_add( item( itype_id( "water_clean" ), calendar::turn, 1 ).in_its_container() );
+            caster.add_effect( stain, 5_minutes );
+            other.add_effect( stain, 5_minutes );
+            REQUIRE( caster.has_effect( stain ) );
+        }
+        REQUIRE( known.spell_fail( caster ) == 0.0f );
+        REQUIRE( caster.cast_spell( known, false, caster.pos_bub() ) );
+        if( role == 2 ) {
+            REQUIRE( valid_peer_cast( caster, caster.activity ) );
+        }
+        caster.activity.moves_left = 0;
+        if( role == 2 && known.has_components() ) {
+            caster.activity.realtime_work_id = 1234;
+            const auto offer = offer_spell_payment( caster );
+            REQUIRE( offer );
+            REQUIRE( answer_spell_payment( caster, *offer, std::vector<int>( offer->groups.size(), 1 ) ) );
+        } else {
+            auto previous = exchange_modal_input( { [] { return true; }, {}, false } );
+            const on_out_of_scope restore_input( [&] { exchange_modal_input( std::move( previous ) ); } );
+            finish_spell_cast( caster );
+        }
+        REQUIRE_FALSE( caster.activity );
+        if( name == "animist_spirit_walking" ) {
+            for( const auto &effect : { efftype_id( "effect_spirit_walking" ), efftype_id( "incorporeal" ) } ) {
+                CHECK( caster.has_effect( effect ) );
+                CHECK_FALSE( other.has_effect( effect ) );
+            }
+        } else if( name == "burning_trail" ) {
+            const efftype_id trail( "effect_burning_trail" );
+            const auto fire = field_type_str_id( "fd_fire" ).id();
+            REQUIRE( caster.has_effect( trail ) );
+            CHECK_FALSE( other.has_effect( trail ) );
+            const int mana = caster.magic->available_mana();
+            calendar::turn += 1_seconds;
+            effect_on_conditions::process_effect_on_conditions( other, true );
+            CHECK( caster.magic->available_mana() == mana );
+            effect_on_conditions::process_effect_on_conditions( caster, true );
+            CHECK( caster.magic->available_mana() == mana - 1 );
+            CHECK( here.get_field_intensity( caster.pos_bub(), fire ) > 0 );
+            CHECK( here.get_field_intensity( other.pos_bub(), fire ) == 0 );
+            known.cast_all_effects( caster, caster.pos_bub() );
+            CHECK_FALSE( caster.has_effect( trail ) );
+            calendar::turn += 2_seconds;
+            effect_on_conditions::process_effect_on_conditions( caster, true );
+            CHECK_FALSE( caster.has_effect( efftype_id( "effect_flame_immunity" ) ) );
+            CHECK( caster.magic->available_mana() == mana - 1 );
+        } else if( name == "classless_clean_clothing_and_self" ) {
+            CHECK_FALSE( caster.has_effect( stain ) );
+            CHECK( other.has_effect( stain ) );
+        } else if( name == "druid_whisper_leaves" ) {
+            const trait_id tree( "TREE_COMMUNION" );
+            CHECK( caster.has_trait( tree ) );
+            CHECK_FALSE( other.has_trait( tree ) );
+            calendar::turn += 1_seconds;
+            effect_on_conditions::process_effect_on_conditions( caster, true );
+            CHECK_FALSE( caster.has_trait( tree ) );
+        } else if( name == "soul_afterburner" ) {
+            CHECK( caster.has_effect( efftype_id( "soul_burn" ) ) );
+            CHECK_FALSE( other.has_effect( efftype_id( "soul_burn" ) ) );
+        } else {
+            const itype_id ups( "technomancer_summoned_ups" );
+            CHECK( caster.has_amount( ups, 1 ) );
+            CHECK_FALSE( other.has_amount( ups, 1 ) );
+            calendar::turn += 1_days;
+            effect_on_conditions::process_effect_on_conditions( caster, true );
+            CHECK_FALSE( caster.has_amount( ups, 1 ) );
+        }
+        CHECK( other.magic->available_mana() == other_mana );
+    }
+    SECTION( "automatic auras, temporary springs and vehicles use the casting player" ) {
+        const int role = GENERATE( 0, 1, 2 );
+        const std::string name = GENERATE( "acid_resistance_greater", "druid_create_temporary_spring",
+                                           "summon_floating_disk", "crystallize_mana" );
+        CAPTURE( role, name );
+        if( role == 0 ) {
+            sim.detach_guest( remote );
+        }
+        auto &caster = role == 2 ? guest : host;
+        auto &other = role == 2 ? host : guest;
+        const auto start = caster.pos_bub();
+        const auto tile = start + point::east;
+        here.ter_set( tile, ter_str_id( "t_dirt" ) );
+        REQUIRE( caster.wear_item( item( itype_id( "backpack" ) ), false ) );
+        const spell_id learned( name );
+        caster.magic->learn_spell( learned, caster, true );
+        auto &known = caster.magic->get_spell( learned );
+        known.set_level( caster, known.get_max_level( caster ) );
+        caster.set_skill_level( known.skill(), 20 );
+        caster.set_int_bonus( 45 );
+        caster.magic->set_mana( 3000 );
+        REQUIRE( known.spell_fail( caster ) == 0.0f );
+        std::optional<tripoint_bub_ms> target;
+        if( name == "summon_floating_disk" ) {
+            target = tile;
+        } else if( name != "acid_resistance_greater" ) {
+            target = start;
+        }
+        REQUIRE( caster.cast_spell( known, false, target ) );
+        if( name == "druid_create_temporary_spring" ) {
+            caster.activity.coord_set.insert( here.get_abs( tile ) );
+        }
+        if( role == 2 ) {
+            REQUIRE( valid_peer_cast( caster, caster.activity ) );
+        }
+        caster.activity.moves_left = 0;
+        finish_spell_cast( caster );
+        REQUIRE_FALSE( caster.activity );
+        CHECK( caster.magic->available_mana() < 3000 );
+        if( name == "acid_resistance_greater" ) {
+            CHECK( caster.has_effect( efftype_id( "effect_acid_res_aura_greater" ) ) );
+            CHECK_FALSE( other.has_effect( efftype_id( "effect_acid_res_aura_greater" ) ) );
+        } else if( name == "druid_create_temporary_spring" ) {
+            CHECK( here.ter( tile ).id().str() == "t_water_moving_sh_druid" );
+        } else if( name == "summon_floating_disk" ) {
+            REQUIRE( here.veh_at( tile ) );
+            auto &disk = here.veh_at( tile )->vehicle();
+            CHECK( disk.magic );
+            CHECK( disk.is_owned_by( caster, true ) );
+        } else {
+            CHECK( caster.has_effect( efftype_id( "mana_fatigue" ) ) );
+            CHECK_FALSE( other.has_effect( efftype_id( "mana_fatigue" ) ) );
+        }
+    }
+    SECTION( "charging a vehicle uses the targeted battery" ) {
+        const int role = GENERATE( 0, 1, 2 );
+        CAPTURE( role );
+        if( role == 0 ) {
+            sim.detach_guest( remote );
+        }
+        auto &caster = role == 2 ? guest : host;
+        const auto start = caster.pos_bub();
+        auto *car = here.add_vehicle( vproto_id( "car" ), start + point( 4, 0 ), 0_degrees, 0, 0, false );
+        REQUIRE( car );
+        car->realtime_entity_id = 4567;
+        const auto tile = start + point::east;
+        REQUIRE( here.veh_at( tile ) );
+        CHECK( caster.pos_bub() == start );
+        const spell_id learned( "technomancer_recharge_vehicle" );
+        caster.magic->learn_spell( learned, caster, true );
+        auto &known = caster.magic->get_spell( learned );
+        known.set_level( caster, known.get_max_level( caster ) );
+        caster.set_skill_level( known.skill(), 20 );
+        caster.set_int_bonus( 45 );
+        caster.magic->set_mana( 3000 );
+        const auto battery = car->battery_left( here, false );
+        REQUIRE( known.spell_fail( caster ) == 0.0f );
+        REQUIRE( caster.cast_spell( known, false, tile ) );
+        if( role == 2 ) {
+            REQUIRE( valid_peer_cast( caster, caster.activity ) );
+        }
+        caster.activity.moves_left = 0;
+        finish_spell_cast( caster );
+        CHECK( car->battery_left( here, false ) > battery );
+        CHECK( caster.magic->available_mana() < 3000 );
+    }
+    SECTION( "Magiclysm move grants only accelerate the recipient's realtime actions" ) {
+        using namespace std::chrono_literals;
+        const int role = GENERATE( 0, 1, 2 );
+        CAPTURE( role );
+        if( role == 0 ) {
+            sim.detach_guest( remote );
+        }
+        auto &caster = role == 2 ? guest : host;
+        auto &other = role == 2 ? host : guest;
+        const spell boost( spell_id( "super_hot_spell" ) );
+        const auto normal_moves = caster.get_moves();
+        spell_effect::mod_moves( boost, caster, caster.pos_bub() );
+        REQUIRE( spell_moves::balance( caster ) == 2400000. );
+        CHECK( spell_moves::balance( other ) == 0. );
+        CHECK( caster.get_moves() == normal_moves );
+        const std::string type = "flask_shadow_field";
+        item bottle( itype_id( "bottle_plastic" ) );
+        REQUIRE( bottle.put_in( item( itype_id( type ), calendar::turn, 1 ),
+                                pocket_type::CONTAINER ).success() );
+        caster.set_wielded_item( bottle );
+        const auto tile = caster.pos_bub() + point( 6, 0 );
+        REQUIRE( start_wand_cast( caster, type, type, tile ) );
+        caster.activity.moves_left = caster.activity.moves_total = 1000;
+        const auto start = sim.time().action_time;
+        const int rate = caster.get_speed();
+        sim.step( 50ms, {} );
+        CHECK( sim.time().action_time == start + 50ms );
+        REQUIRE( caster.activity );
+        CHECK( caster.activity.moves_left == 1000 - rate / 10 );
+        CHECK( spell_moves::balance( caster ) == 2400000. - 50 * rate );
+        CHECK( spell_moves::balance( other ) == 0. );
+        CHECK( spell_moves::advance( caster, 1h ) ==
+               std::chrono::milliseconds( ( 2400000 + rate - 1 ) / rate - 50 ) );
+        CHECK_FALSE( caster.maybe_get_value( spell_moves::key ) );
+        caster.cancel_activity();
+    }
+    SECTION( "petrification delays only its target while the world clock keeps running" ) {
+        using namespace std::chrono_literals;
+        const bool from_guest = GENERATE( false, true );
+        auto &caster = from_guest ? guest : host;
+        const auto tile = caster.pos_bub() + point( 4, 0 );
+        auto &victim = spawn_test_monster( "mon_zombie", tile );
+        sim.step( 50ms, {} );
+        const auto ready = sim.time().action_time + 2s;
+        victim.realtime_next_decision = ready;
+        const int speed = victim.get_speed();
+        const spell stone( spell_id( "gorgon_spell" ) );
+        spell_effect::mod_moves( stone, caster, victim.pos_bub() );
+        REQUIRE( spell_moves::balance( victim ) == -2200000. );
+        sim.step( 50ms, {} );
+        CHECK( victim.realtime_next_decision == ready + 50ms );
+        CHECK( spell_moves::balance( victim ) == -2200000. + 50 * speed );
+        CHECK( spell_moves::balance( host ) == 0. );
+        CHECK( spell_moves::balance( guest ) == 0. );
+    }
+    SECTION( "equipped weapon and bracer grants survive the guest spell book round trip" ) {
+        const std::string type = GENERATE( "bleed_staff_minor", "rune_stormshaper_weapon_adept",
+                                           "rune_technomancer_weapon_adept", "rune_kelvinist_ice_adept_weapon",
+                                           "grim_reaper_scythe", "laevateinn", "gorgon_bracelet",
+                                           "disorientation_bracelet", "mbracer_lightning_lesser",
+                                           "mbracer_lightning_greater" );
+        CAPTURE( type );
+        item gear{ itype_id( type ) };
+        if( type != "laevateinn" ) {
+            gear.ammo_set( itype_id( "crystallized_mana" ), 1 );
+        }
+        if( aimed_wearable( type ) ) {
+            guest.set_wielded_item( gear );
+            CHECK_FALSE( wand_spell( guest, type ) );
+            guest.remove_weapon();
+            REQUIRE( guest.wear_item( gear, false ) );
+            guest.set_wielded_item( item( itype_id( "stick" ) ) );
+        } else {
+            guest.set_wielded_item( gear );
+        }
+        REQUIRE( equipped_cast_source( guest, type ) );
+        const auto granted = wand_spell( guest, type );
+        REQUIRE( granted );
+        CHECK_FALSE( wand_spell( host, type ) );
+        server.next_request = {};
+        inventory_snapshot menu;
+        REQUIRE( menu.read( server.handle( guest, here, "open" ) ) );
+        REQUIRE( menu.spell_book.spells.size() == 2 );
+        const auto &row = menu.spell_book.spells.front();
+        CHECK( row.wand == type );
+        CHECK( row.id == granted->id().str() );
+        CHECK( row.level == granted->get_level() );
+        CHECK( row.range == granted->range( guest ) );
+        {
+            const auto old_host = host.pos_abs();
+            const on_out_of_scope restore( [&] { host.setpos( here, here.get_bub( old_host ) ); } );
+            host.setpos( here, origin + point( -10, 0 ) );
+            const auto tile = origin + point( 0, std::min( 5, row.range ) );
+            if( granted->effect() != "summon" ) {
+                auto &victim = spawn_test_monster( "mon_zombie", tile );
+                victim.realtime_next_decision = sim.time().action_time + std::chrono::seconds( 30 );
+            }
+            sim.set_room_work_clock( true );
+            sim.step( std::chrono::milliseconds( 50 ), {} );
+            const auto mana = guest.magic->available_mana();
+            const auto gear_source = equipped_cast_source( guest, type );
+            REQUIRE( gear_source );
+            const auto preview = fp3d_spell_mode::footprint( guest, *granted, here.get_abs( tile ), type );
+            if( type == "rune_kelvinist_ice_adept_weapon" ) {
+                REQUIRE( row.range == 5 );
+                CHECK( std::find( preview.area.begin(), preview.area.end(), here.get_abs( tile ) ) !=
+                       preview.area.end() );
+                const auto wall = origin + point( 0, 2 );
+                const auto floor = here.ter( wall );
+                here.ter_set( wall, ter_str_id( "t_wall" ) );
+                CHECK_FALSE( calculate_spell_effect_area( *granted, tile, guest ).count( tile ) );
+                here.ter_set( wall, floor );
+            }
+            REQUIRE( preview.valid );
+            REQUIRE( start_wand_cast( guest, type, row.id, tile ) );
+            REQUIRE( valid_peer_cast( guest, guest.activity ) );
+            guest.activity.moves_left = 0;
+            finish_spell_cast( guest );
+            REQUIRE( gear_source );
+            CHECK( gear_source->ammo_remaining( &guest ) == 0 );
+            CHECK( static_cast<bool>( equipped_cast_source( guest, type ) ) == ( type == "laevateinn" ) );
+            CHECK( guest.magic->available_mana() == mana );
+            if( aimed_wearable( type ) ) {
+                CHECK( guest.get_wielded_item()->typeId().str() == "stick" );
+            }
+        }
+    }
+    SECTION( "aimed flasks and summon dolls are item casts, not learned spells" ) {
+        for( const std::string type : { "flask_spear", "flask_confusion", "flask_teleport",
+                                       "flask_shadow_field", "flask_fireball", "flask_charm",
+                                       "flask_sludge_field", "flask_toxin", "flask_venom",
+                                       "animist_doll_zombie", "animist_doll_skeleton",
+                                       "animist_doll_decayed_pouncer" } ) {
+            CAPTURE( type );
+            item dose( itype_id( type ), calendar::turn, 1 );
+            CHECK_FALSE( personal_magic_food( dose ) );
+            if( type.find( "flask_" ) == 0 ) {
+                item bottle( itype_id( "bottle_plastic" ) );
+                REQUIRE( bottle.put_in( dose, pocket_type::CONTAINER ).success() );
+                guest.set_wielded_item( bottle );
+            } else {
+                guest.set_wielded_item( dose );
+            }
+            const auto source = held_cast_source( guest );
+            REQUIRE( source );
+            CHECK( source->typeId().str() == type );
+            const auto sp = wand_spell( guest, type );
+            REQUIRE( sp );
+            const auto book = fp3d_spell_mode::capture( guest );
+            REQUIRE( book.spells.size() == 2 );
+            const auto &row = book.spells.front();
+            CHECK( row.wand == type );
+            CHECK( row.id == sp->id().str() );
+            CHECK( row.cost == 1 );
+            CHECK( row.range == sp->range( guest ) );
+            CHECK( row.range > 0 );
+            CHECK_FALSE( guest.magic->knows_spell( sp->id() ) );
+            CHECK_FALSE( wand_spell( host, type ) );
+            if( type == "flask_teleport" ) {
+                const auto before = rng_get_engine();
+                const auto preview = fp3d_spell_mode::footprint( guest, *sp, guest.pos_abs() + point( 5, 0 ), type );
+                REQUIRE( preview.valid );
+                CHECK( preview.variable );
+                CHECK( preview.area.size() > 1 );
+                CHECK( bool( before == rng_get_engine() ) );
+            }
+        }
+        for( const auto &name : { "flask_clairvoyance", "flask_teleport_rand" } ) {
+            CAPTURE( name );
+            const item automatic{ itype_id( name ) };
+            CHECK( consume_activity_actor::supports_realtime_consumption( automatic ) );
+            CHECK_FALSE( aimed_consumable( name ) );
+        }
+    }
+    SECTION( "targeted consumables resolve the native spell from the actual held item" ) {
+        const std::string type = GENERATE( "flask_spear", "flask_confusion", "flask_teleport",
+                                           "flask_fireball", "flask_charm", "flask_sludge_field",
+                                           "flask_toxin", "flask_venom", "animist_doll_zombie",
+                                           "animist_doll_skeleton", "animist_doll_decayed_pouncer" );
+        CAPTURE( type );
+        const bool doll = type.find( "animist_doll_" ) == 0;
+        // Keep the other avatar outside the cone, including its adjacent edge.
+        const on_out_of_scope restore_position( [&] { host.setpos( here, here.get_bub( host_position ) ); } );
+        host.setpos( here, origin + point( -5, 0 ) );
+        item dose( itype_id( type ), calendar::turn, 1 );
+        if( doll ) {
+            guest.set_wielded_item( dose );
+        } else {
+            item bottle( itype_id( "bottle_plastic" ) );
+            REQUIRE( bottle.put_in( dose, pocket_type::CONTAINER ).success() );
+            guest.set_wielded_item( bottle );
+        }
+        const auto sp = wand_spell( guest, type );
+        REQUIRE( sp );
+        const bool aim_at_monster = type == "flask_charm" || type == "flask_venom" ||
+                             type == "flask_confusion" || type == "flask_spear";
+        const auto tile = origin + point( doll ? 2 : aim_at_monster ? 4 : sp->range( guest ) - 1, 0 );
+        if( aim_at_monster ) {
+            auto &victim = spawn_test_monster( "mon_zombie", tile );
+            victim.realtime_next_decision = sim.time().action_time + std::chrono::seconds( 30 );
+        }
+        sim.set_room_work_clock( true );
+        sim.step( std::chrono::milliseconds( 50 ), {} );
+        const auto mana = guest.magic->available_mana();
+        const auto before = host.pos_abs();
+        const auto preview = fp3d_spell_mode::footprint( guest, *sp, here.get_abs( tile ), type );
+        REQUIRE( preview.valid );
+        REQUIRE_FALSE( preview.area.empty() );
+        REQUIRE( start_wand_cast( guest, type, sp->id().str(), tile ) );
+        REQUIRE( valid_peer_cast( guest, guest.activity ) );
+        guest.activity.moves_left = 0;
+        finish_spell_cast( guest );
+        CHECK_FALSE( guest.activity );
+        CHECK( guest.magic->available_mana() == mana );
+        CHECK( host.pos_abs() == before );
+        CHECK_FALSE( held_cast_source( guest ) );
+        if( doll ) {
+            CHECK_FALSE( guest.get_wielded_item() );
+            CHECK( std::any_of( preview.area.begin(), preview.area.end(), [&]( const auto &p ) {
+                return get_creature_tracker().creature_at<monster>( here.get_bub( p ) ) != nullptr;
+            } ) );
+        } else {
+            REQUIRE( guest.get_wielded_item() );
+            CHECK( guest.get_wielded_item()->num_item_stacks() == 0 );
+        }
+        if( type == "flask_teleport" ) {
+            CHECK( guest.pos_bub() != origin );
+            CHECK( rl_dist( guest.pos_bub(), tile ) <= sp->aoe( guest ) );
+        }
+    }
+    SECTION( "a wand uses the same ally exclusion for both seats and never spends a blocked charge" ) {
+        const bool remote_cast = GENERATE( false, true );
+        auto &caster = remote_cast ? guest : host;
+        auto &ally = remote_cast ? host : guest;
+        const std::string type = "wand_fireball_minor";
+        item wand{ itype_id( type ) };
+        wand.ammo_set( itype_id( "crystallized_mana" ), 5 );
+        caster.set_wielded_item( wand );
+        const auto sp = wand_spell( caster, type );
+        REQUIRE( sp );
+        const auto tile = caster.pos_bub() + point( 2, 0 );
+        const auto preview = fp3d_spell_mode::footprint( caster, *sp, here.get_abs( tile ), type );
+        CHECK_FALSE( preview.valid );
+        CHECK( std::find( preview.area.begin(), preview.area.end(), ally.pos_abs() ) != preview.area.end() );
+        CHECK_FALSE( start_wand_cast( caster, type, sp->id().str(), tile ) );
+        CHECK_FALSE( caster.activity );
+        CHECK( caster.get_wielded_item()->ammo_remaining( &caster ) == 5 );
+    }
+    SECTION( "a flask which overlaps another player shows an invalid preview and costs nothing" ) {
+        const bool remote_cast = GENERATE( false, true );
+        auto &caster = remote_cast ? guest : host;
+        auto &ally = remote_cast ? host : guest;
+        const std::string type = "flask_fireball";
+        item bottle( itype_id( "bottle_plastic" ) );
+        REQUIRE( bottle.put_in( item( itype_id( type ), calendar::turn, 1 ),
+                                pocket_type::CONTAINER ).success() );
+        caster.set_wielded_item( bottle );
+        const auto sp = wand_spell( caster, type );
+        REQUIRE( sp );
+        const auto tile = caster.pos_bub() + point( 3, 0 );
+        const auto preview = fp3d_spell_mode::footprint( caster, *sp, here.get_abs( tile ), type );
+        CHECK_FALSE( preview.valid );
+        CHECK( std::find( preview.area.begin(), preview.area.end(), ally.pos_abs() ) != preview.area.end() );
+        CHECK_FALSE( start_wand_cast( caster, type, type, tile ) );
+        CHECK_FALSE( caster.activity );
+        REQUIRE( held_cast_source( caster ) );
+        CHECK( held_cast_source( caster )->charges == 1 );
+    }
+    SECTION( "a pointed dose binds the original bottle and consumes one serving only on success" ) {
+        const int role = GENERATE( 0, 1, 2 );
+        const int outcome = GENERATE( 0, 1, 2, 3 );
+        CAPTURE( role, outcome );
+        if( role == 0 ) {
+            sim.detach_guest( remote );
+        }
+        auto &caster = role == 2 ? guest : host;
+        const std::string type = "flask_shadow_field";
+        const int servings = outcome == 3 ? 1 : 2;
+        item bottle( itype_id( "bottle_plastic" ) );
+        REQUIRE( bottle.put_in( item( itype_id( type ), calendar::turn, servings ),
+                                pocket_type::CONTAINER ).success() );
+        REQUIRE( caster.wield( bottle ) );
+        const auto tile = caster.pos_bub() + point( 6, 0 );
+        const auto pos = here.get_abs( tile );
+        const auto mana = caster.magic->available_mana();
+        const auto sp = wand_spell( caster, type );
+        REQUIRE( sp );
+        const auto dark = field_type_str_id( "fd_darkness" ).id();
+        CHECK_FALSE( here.get_field( tile, dark ) );
+        const auto preview = fp3d_spell_mode::footprint( caster, *sp, pos, type );
+        REQUIRE( preview.valid );
+        REQUIRE_FALSE( preview.area.empty() );
+        CHECK_FALSE( start_wand_cast( caster, type, "flask_fireball", tile ) );
+        CHECK_FALSE( start_wand_cast( caster, type, type, caster.pos_bub() + point( 11, 0 ) ) );
+        if( role == 2 ) {
+            server.next_request = {};
+            inventory_snapshot next;
+            REQUIRE( next.read( server.handle( guest, here, "open" ) ) );
+            REQUIRE_FALSE( next.spell_book.spells.empty() );
+            REQUIRE( next.spell_book.spells.front().wand == type );
+            peer_map map_view;
+            map_view.version = 1;
+            map_view.cells[{ pos.x(), pos.y() }] = { here.ter( tile ).id().str(), "", "" };
+            std::ostringstream data;
+            JsonOut out( data );
+            out.start_object();
+            out.member( "sequence", 1 );
+            out.member( "version", 1 );
+            out.member( "token", 0 );
+            out.member( "x", pos.x() );
+            out.member( "y", pos.y() );
+            out.member( "wand", type );
+            out.member( "ground_spell", type );
+            out.member( "held_spell", true );
+            out.end_object();
+            REQUIRE( map_view.interact( guest, data.str(), nullptr, nullptr, &sim ) );
+            REQUIRE( valid_peer_cast( guest, guest.activity ) );
+        } else {
+            REQUIRE( start_wand_cast( caster, type, type, tile ) );
+        }
+        REQUIRE( caster.activity );
+        CHECK( held_cast_source( caster )->charges == servings );
+        if( outcome == 1 ) {
+            caster.cancel_activity();
+        } else {
+            if( outcome == 2 ) {
+                caster.remove_weapon();
+                caster.set_wielded_item( bottle );
+                CHECK_FALSE( valid_spell_cast( caster, caster.activity ) );
+            }
+            caster.activity.moves_left = 0;
+            finish_spell_cast( caster );
+        }
+        CHECK_FALSE( caster.activity );
+        const bool success = outcome == 0 || outcome == 3;
+        CHECK( bool( here.get_field( tile, dark ) ) == success );
+        CHECK( caster.magic->available_mana() == mana );
+        REQUIRE( caster.get_wielded_item() );
+        CHECK( caster.get_wielded_item()->typeId().str() == "bottle_plastic" );
+        if( outcome == 3 ) {
+            CHECK( caster.get_wielded_item()->num_item_stacks() == 0 );
+            CHECK_FALSE( held_cast_source( caster ) );
+        } else {
+            REQUIRE( held_cast_source( caster ) );
+            CHECK( held_cast_source( caster )->charges == servings - ( success ? 1 : 0 ) );
+        }
+    }
+    SECTION( "all eight wand families offer their actual charged spell" ) {
+        for( const std::string family : { "magic_missile", "fireball", "mana_beam", "point_flare",
+                                         "hoaryblast", "cone_cold", "knock", "improved_knock" } ) {
+            for( const std::string prefix : { "wand_", "wand_disp_" } ) {
+                for( const std::string grade : { "_minor", "_lesser", "_greater" } ) {
+                    const auto type = prefix + family + grade;
+                    CAPTURE( type );
+                    item wand{ itype_id( type ) };
+                    wand.ammo_set( itype_id( "crystallized_mana" ), 5 );
+                    REQUIRE( guest.wield( wand ) );
+                    const auto held = guest.get_wielded_item();
+                    REQUIRE( held );
+                    REQUIRE( held->ammo_remaining( &guest ) > 0 );
+                    const auto sp = wand_spell( guest, type );
+                    CHECK( sp );
+                    if( sp ) {
+                        const auto book = fp3d_spell_mode::capture( guest );
+                        REQUIRE_FALSE( book.spells.empty() );
+                        CHECK( book.spells.front().wand == type );
+                        CHECK( book.spells.front().id == sp->id().str() );
+                        CHECK( book.spells.front().range == sp->range( guest ) );
+                        CHECK( book.spells.front().cost == 1 );
+                    }
+                    guest.get_wielded_item().remove_item();
+                }
+            }
+        }
+    }
+    SECTION( "each charged wand casts at its own level and only spends its charge" ) {
+        const std::string family = GENERATE( "magic_missile", "fireball", "mana_beam", "point_flare",
+                                             "hoaryblast", "cone_cold", "knock", "improved_knock" );
+        const std::string prefix = GENERATE( "wand_", "wand_disp_" );
+        const std::string grade = GENERATE( "_minor", "_lesser", "_greater" );
+        const auto type = prefix + family + grade;
+        CAPTURE( type );
+        const auto old_host = host.pos_abs();
+        const on_out_of_scope restore( [&] { host.setpos( here, here.get_bub( old_host ) ); } );
+        host.setpos( here, origin + point( -10, 0 ) );
+        item wand{ itype_id( type ) };
+        wand.ammo_set( itype_id( "crystallized_mana" ), 5 );
+        guest.set_wielded_item( wand );
+        const auto sp = wand_spell( guest, type );
+        REQUIRE( sp );
+        const auto tile = origin + point( std::min( 8, sp->range( guest ) ), 0 );
+        const bool door = sp->effect() == "ter_transform";
+        if( door ) {
+            here.ter_set( tile, ter_str_id( "t_door_locked" ) );
+            here.build_map_cache( 0, true );
+        } else {
+            auto &victim = spawn_test_monster( "mon_zombie", tile );
+            victim.realtime_next_decision = sim.time().action_time + std::chrono::seconds( 30 );
+        }
+        sim.step( std::chrono::milliseconds( 50 ), {} );
+        const auto held = guest.get_wielded_item();
+        const auto charges = held->ammo_remaining( &guest );
+        const auto mana = guest.magic->available_mana();
+        const auto preview = fp3d_spell_mode::footprint( guest, *sp, here.get_abs( tile ), type );
+        REQUIRE( preview.valid );
+        REQUIRE( start_wand_cast( guest, type, sp->id().str(), tile ) );
+        REQUIRE( valid_peer_cast( guest, guest.activity ) );
+        guest.activity.moves_left = 0;
+        finish_spell_cast( guest );
+        REQUIRE_FALSE( guest.activity );
+        REQUIRE( held );
+        CHECK( held->ammo_remaining( &guest ) == charges - 1 );
+        CHECK( guest.magic->available_mana() == mana );
+        if( door ) {
+            CHECK( here.ter( tile ).id().str() == "t_door_o" );
+        }
+    }
+    SECTION( "wands use the bound target and charges, never the learned spell or mana" ) {
+        const int role = GENERATE( 0, 1, 2 );
+        const bool moved = GENERATE( false, true );
+        CAPTURE( role, moved );
+        if( role == 0 ) {
+            sim.detach_guest( remote );
+        }
+        auto &caster = role == 2 ? guest : host;
+        const std::string type = "wand_disp_magic_missile_minor";
+        const std::string name = "magic_missile_wand";
+        item wand{ itype_id( type ) };
+        wand.ammo_set( itype_id( "crystallized_mana" ), 5 );
+        REQUIRE( caster.wield( wand ) );
+        const auto tile = caster.pos_bub() + point( 4, 0 );
+        auto &victim = spawn_test_monster( "mon_zombie", tile );
+        victim.realtime_next_decision = sim.time().action_time + std::chrono::seconds( 30 );
+        sim.set_room_work_clock( true );
+        sim.step( std::chrono::milliseconds( 50 ), {} );
+        REQUIRE( victim.realtime_entity_id() );
+        const int before = victim.get_hp();
+        const int mana = caster.magic->available_mana();
+        REQUIRE_FALSE( caster.magic->knows_spell( spell_id( name ) ) );
+        REQUIRE_FALSE( start_wand_cast( caster, type, "fireball_wand", tile ) );
+        if( role == 2 ) {
+            server.next_request = {};
+            inventory_snapshot next;
+            REQUIRE( next.read( server.handle( guest, here, "open" ) ) );
+            REQUIRE_FALSE( next.spell_book.spells.empty() );
+            REQUIRE( next.spell_book.spells.front().wand == type );
+            const auto p = here.get_abs( tile );
+            peer_map room;
+            room.version = 1;
+            room.cells[{ p.x(), p.y() }] = { here.ter( tile ).id().str(), "", "" };
+            std::ostringstream data;
+            JsonOut out( data );
+            out.start_object();
+            out.member( "sequence", 1 );
+            out.member( "version", 1 );
+            out.member( "token", 0 );
+            out.member( "x", p.x() );
+            out.member( "y", p.y() );
+            out.member( "wand", type );
+            out.member( "aimed_spell", name );
+            out.member( "spell_entity", victim.realtime_entity_id() );
+            out.member( "held_spell", true );
+            out.end_object();
+            REQUIRE( room.interact( guest, data.str(), nullptr, nullptr, &sim ) );
+            REQUIRE( valid_peer_cast( guest, guest.activity ) );
+        } else {
+            REQUIRE( start_wand_cast( caster, type, name, tile ) );
+        }
+        REQUIRE( caster.activity );
+        auto forged = caster.activity;
+        forged.values[0] += 1;
+        CHECK_FALSE( valid_spell_cast( caster, forged ) );
+        if( moved ) {
+            victim.setpos( here, tile + point::east );
+        }
+        caster.activity.moves_left = 0;
+        finish_spell_cast( caster );
+        CHECK_FALSE( caster.activity );
+        CHECK( ( victim.get_hp() < before ) == !moved );
+        CHECK( caster.magic->available_mana() == mana );
+        REQUIRE( caster.get_wielded_item() );
+        CHECK( caster.get_wielded_item()->ammo_remaining( &caster ) == ( moved ? 5 : 4 ) );
+    }
+    SECTION( "guest can ward a subset of food across pages with one payment" ) {
+        const bool stale = GENERATE( false, true );
+        REQUIRE( guest.wear_item( item( itype_id( "backpack" ) ), false ) );
+        const spell_id id( "animist_slow_food_rotting_spell" );
+        guest.magic->learn_spell( id, guest, true );
+        auto &sp = guest.magic->get_spell( id );
+        sp.set_level( guest, sp.get_max_level( guest ) );
+        guest.set_skill_level( sp.skill(), 20 );
+        guest.set_int_bonus( 45 );
+        guest.magic->set_mana( 3000 );
+        for( int i = 0; i < 20; ++i ) {
+            guest.i_add( item( itype_id( "chem_sulphur" ), calendar::turn, 1 ) );
+            if( i < 15 ) {
+                guest.i_add( item( itype_id( "wild_herbs" ), calendar::turn, 1 ) );
+            }
+            guest.i_add( item( itype_id( "apple" ) ) );
+        }
+        guest.invalidate_crafting_inventory();
+        REQUIRE( sp.spell_fail( guest ) == 0.0f );
+        REQUIRE( guest.cast_spell( sp, false, origin ) );
+        guest.activity.realtime_work_id = 5680;
+        guest.activity.moves_left = 0;
+        peer_map room;
+        std::ostringstream data;
+        JsonOut out( data );
+        out.start_object();
+        room.publish_payment( guest, out );
+        out.end_object();
+        REQUIRE( room.payment );
+        const auto &groups = room.payment->groups;
+        REQUIRE_FALSE( groups.empty() );
+        REQUIRE( groups.back().kind == "food" );
+        const auto &options = groups.back().options;
+        peer_view::selection_list list;
+        list.assignment = 5680;
+        list.steps.resize( groups.size() );
+        list.answers.assign( groups.size(), 1 );
+        auto &bits = list.steps.back().checked;
+        bits.assign( options.size(), '0' );
+        std::vector<size_t> apples;
+        for( size_t i = 0; i < options.size(); ++i ) {
+            REQUIRE( options[i].sources.size() == 1 );
+            if( options[i].sources.front()->typeId() == itype_id( "apple" ) ) {
+                apples.push_back( i );
+            }
+        }
+        REQUIRE( apples.size() > 12 );
+        auto first = options[apples.front()].sources.front();
+        auto last = options[apples.back()].sources.front();
+        auto skip = options[apples[1]].sources.front();
+        const auto send = [&]( const std::string &request ) {
+            return room.interact( guest, request, nullptr, nullptr, &sim );
+        };
+        CHECK_FALSE( send( list.reply( 1, 0 ) ) );
+        list.answers.back() = static_cast<int>( apples.front() + 1 );
+        auto duplicate = list.answers;
+        duplicate.push_back( duplicate.back() );
+        CHECK_FALSE( answer_spell_payment( guest, *room.payment, duplicate ) );
+        bits[apples.front()] = bits[apples.back()] = '1';
+        if( stale ) {
+            last.remove_item();
+            guest.i_add( item( itype_id( "apple" ) ) );
+        }
+        const auto reply = list.reply( 2, 0 );
+        CHECK( send( reply ) == !stale );
+        CHECK_FALSE( send( reply ) );
+        CHECK_FALSE( guest.activity );
+        CHECK( ( guest.magic->available_mana() < 3000 ) == !stale );
+        REQUIRE( first );
+        REQUIRE( skip );
+        CHECK( first->has_flag( flag_id( "IRRADIATED" ) ) == !stale );
+        CHECK_FALSE( skip->has_flag( flag_id( "IRRADIATED" ) ) );
+        if( !stale ) {
+            REQUIRE( last );
+            CHECK( last->has_flag( flag_id( "NO_PARASITES" ) ) );
+        }
+    }
+    SECTION( "personal magic food routes exclude aimed flasks and injected blood" ) {
+        for( const auto &name : {
+                    "mana_potion_lesser", "mana_potion", "mana_potion_greater",
+                    "cats_grace_potion", "ogres_strength_potion", "eagles_sight_potion",
+                    "foxs_cunning_potion", "flask_invisibility", "flask_healing",
+                    "flask_feather", "flask_night_vision", "flask_speed",
+                    "flask_stamina", "flask_rebreather", "flask_excitement",
+                    "flask_resistance", "flask_illumination", "flask_mana_regen",
+                    "flask_max_mana", "flask_regeneration", "flask_mood",
+                    "twisted_restore_potion", "twisted_restore_potion_improved", "glowing_mushroom",
+                    "horn_moss_capsule", "fern_flower", "funnelcap_chunk",
+                    "sojourners_flower", "whiskflower"
+                } ) {
+            CAPTURE( name );
+            const item food{ itype_id( name ) };
+            CHECK( consume_activity_actor::supports_realtime_consumption( food ) );
+        }
+        for( const auto &name : { "flask_spear", "flask_fireball", "flask_teleport", "mana_infused_blood" } ) {
+            CAPTURE( name );
+            CHECK_FALSE( personal_magic_food( item( itype_id( name ) ) ) );
+        }
+    }
+    SECTION( "all other magical foods and potions commit a single guest dose" ) {
+        const std::string type = GENERATE(
+                                     "mana_potion", "mana_potion_greater", "ogres_strength_potion", "eagles_sight_potion",
+                                     "foxs_cunning_potion", "flask_invisibility", "flask_healing", "flask_feather",
+                                     "flask_night_vision", "flask_speed", "flask_stamina", "flask_rebreather",
+                                     "flask_excitement", "flask_resistance", "flask_illumination", "flask_mana_regen",
+                                     "flask_max_mana", "flask_regeneration", "flask_mood", "twisted_restore_potion",
+                                     "twisted_restore_potion_improved", "glowing_mushroom", "horn_moss_capsule",
+                                     "fern_flower", "funnelcap_chunk", "sojourners_flower", "whiskflower" );
+        CAPTURE( type );
+        REQUIRE( guest.wear_item( item( itype_id( "backpack" ) ), false ) );
+        guest.set_thirst( 100 );
+        guest.set_hunger( 100 );
+        guest.magic->set_mana( 0 );
+        item food( itype_id( type ), calendar::turn, 1 );
+        const bool liquid = food.made_of( phase_id::LIQUID );
+        item_location source;
+        item_location container;
+        if( liquid ) {
+            item bottle( itype_id( "bottle_plastic" ) );
+            REQUIRE( bottle.put_in( food, pocket_type::CONTAINER ).success() );
+            container = guest.i_add( bottle );
+            REQUIRE( container );
+            source = item_location( container, &container->only_item() );
+        } else {
+            source = guest.i_add( food );
+        }
+        REQUIRE( source );
+        const auto position = host.pos_abs();
+        const auto hp = host.get_hp();
+        consume_activity_actor::start_realtime_consumption( guest, source );
+        REQUIRE( consume_activity_actor::is_realtime_consumption( guest.activity, guest ) );
+        // Skip the long ritual here. Separate cases exercise elapsed time and cancellation.
+        guest.activity.moves_left = 1;
+        for( int i = 0; i < 100 && guest.activity; ++i ) {
+            sim.step( std::chrono::milliseconds( 50 ), {} );
+        }
+        REQUIRE_FALSE( guest.activity );
+        if( liquid ) {
+            REQUIRE( container );
+            CHECK( container->num_item_stacks() == 0 );
+        } else {
+            CHECK_FALSE( guest.has_amount( itype_id( type ), 1 ) );
+        }
+        CHECK( host.pos_abs() == position );
+        CHECK( host.get_hp() == hp );
+    }
+    SECTION( "automatic flasks remain ordinary drinks and do not require a pointer" ) {
+        const std::string type = GENERATE( "flask_clairvoyance", "flask_teleport_rand" );
+        CAPTURE( type );
+        REQUIRE( guest.wear_item( item( itype_id( "backpack" ) ), false ) );
+        guest.set_thirst( 100 );
+        item bottle( itype_id( "bottle_plastic" ) );
+        REQUIRE( bottle.put_in( item( itype_id( type ), calendar::turn, 1 ),
+                                pocket_type::CONTAINER ).success() );
+        auto held = guest.i_add( bottle );
+        REQUIRE( held );
+        item_location dose( held, &held->only_item() );
+        sim.set_room_work_clock( true );
+        consume_activity_actor::start_realtime_consumption( guest, dose );
+        REQUIRE( consume_activity_actor::is_realtime_consumption( guest.activity, guest ) );
+        for( int i = 0; i < 600 && guest.activity; ++i ) {
+            sim.step( std::chrono::milliseconds( 50 ), {} );
+        }
+        REQUIRE_FALSE( guest.activity );
+        CHECK( held->num_item_stacks() == 0 );
+        if( type == "flask_teleport_rand" ) {
+            CHECK( guest.pos_bub() != origin );
+        } else {
+            CHECK( here.get_field( origin + point::east, field_type_str_id( "fd_clairvoyant" ).id() ) );
+        }
+    }
+    SECTION( "infused blood requires the drinkers own syringe and never becomes a drink" ) {
+        const int role = GENERATE( 0, 1, 2 );
+        const bool replace = GENERATE( false, true );
+        CAPTURE( role, replace );
+        if( role == 0 ) {
+            sim.detach_guest( remote );
+        }
+        auto &user = role == 2 ? guest : host;
+        auto &other = role == 2 ? host : guest;
+        sim.set_room_work_clock( true );
+        REQUIRE( user.wear_item( item( itype_id( "backpack" ) ), false ) );
+        user.magic->set_mana( 0 );
+        other.magic->set_mana( 0 );
+        other.set_wielded_item( item( itype_id( "syringe" ) ) );
+        item bottle( itype_id( "bottle_plastic" ) );
+        const itype_id type( "mana_infused_blood" );
+        REQUIRE( bottle.put_in( item( type, calendar::turn, 2 ), pocket_type::CONTAINER ).success() );
+        auto held = user.i_add( bottle );
+        REQUIRE( held );
+        item_location dose( held, &held->only_item() );
+        REQUIRE( magic_injection( *dose ) );
+        REQUIRE( consume_activity_actor::supports_realtime_consumption( *dose ) );
+        CHECK_FALSE( personal_magic_food( *dose ) );
+        consume_activity_actor::start_realtime_consumption( user, dose );
+        CHECK_FALSE( user.activity );
+        const auto pain = user.get_pain();
+        auto tool = user.i_add( item( itype_id( "syringe" ) ) );
+        REQUIRE( tool );
+        tool->realtime_item_id = 1120831;
+        dose->realtime_item_id = 1120832;
+        if( role == 2 ) {
+            server.next_request = {};
+            inventory_snapshot menu;
+            REQUIRE( menu.read( server.handle( guest, here, "open" ) ) );
+            const auto row = std::find_if( menu.details.begin(), menu.details.end(),
+            [&]( const auto &v ) { return v.sprite == type.str(); } );
+            REQUIRE( row != menu.details.end() );
+            REQUIRE( row->actions & inventory_snapshot::detail::dose );
+            menu.request( row - menu.details.begin(), "consume" );
+            server.next_request = {};
+            inventory_snapshot reply;
+            REQUIRE( reply.read( server.handle( guest, here, menu.pending ) ) );
+            REQUIRE( reply.activity_started );
+        } else {
+            consume_activity_actor::start_realtime_consumption( user, dose );
+        }
+        REQUIRE( consume_activity_actor::is_realtime_consumption( user.activity, user ) );
+        if( replace ) {
+            tool.remove_item();
+            tool = user.i_add( item( itype_id( "syringe" ) ) );
+            REQUIRE( tool );
+            tool->realtime_item_id = 1120833;
+        }
+        for( int i = 0; i < 1200 && user.activity; ++i ) {
+            sim.step( std::chrono::milliseconds( 50 ), {} );
+        }
+        REQUIRE_FALSE( user.activity );
+        REQUIRE( tool );
+        REQUIRE( dose );
+        CHECK( dose->charges == ( replace ? 2 : 1 ) );
+        CHECK( ( user.get_pain() > pain ) == !replace );
+        CHECK( ( user.magic->available_mana() >= 250 ) == !replace );
+        CHECK( other.magic->available_mana() < 250 );
+    }
+    SECTION( "cancelled restoration preserves the potion and its long cast time" ) {
+        REQUIRE( guest.wear_item( item( itype_id( "backpack" ) ), false ) );
+        guest.set_thirst( 100 );
+        item bottle( itype_id( "bottle_plastic" ) );
+        REQUIRE( bottle.put_in( item( itype_id( "twisted_restore_potion" ), calendar::turn, 1 ),
+                                pocket_type::CONTAINER ).success() );
+        auto held = guest.i_add( bottle );
+        REQUIRE( held );
+        item_location dose( held, &held->only_item() );
+        const int stamina = guest.get_stamina();
+        consume_activity_actor::start_realtime_consumption( guest, dose );
+        REQUIRE( consume_activity_actor::is_realtime_consumption( guest.activity, guest ) );
+        CHECK( guest.activity.moves_total >= spell( spell_id( "twisted_restore" ) ).casting_time( guest ) );
+        guest.cancel_activity();
+        CHECK_FALSE( guest.activity );
+        REQUIRE( dose );
+        CHECK( dose->charges == 1 );
+        CHECK( guest.get_stamina() == stamina );
+    }
+    SECTION( "one bottled potion affects just its drinker in solo, host and guest play" ) {
+        const int role = GENERATE( 0, 1, 2 );
+        const std::string type = GENERATE( "cats_grace_potion", "mana_potion_lesser" );
+        CAPTURE( role, type );
+        if( role == 0 ) {
+            sim.detach_guest( remote );
+        }
+        auto &drinker = role == 2 ? guest : host;
+        auto &other = role == 2 ? host : guest;
+        sim.set_room_work_clock( true );
+        drinker.set_thirst( 100 );
+        drinker.magic->set_mana( 0 );
+        other.magic->set_mana( 0 );
+        REQUIRE( drinker.wear_item( item( itype_id( "backpack" ) ), false ) );
+        item bottle( itype_id( "bottle_plastic" ) );
+        REQUIRE( bottle.put_in( item( itype_id( type ), calendar::turn, 2 ),
+                                pocket_type::CONTAINER ).success() );
+        auto held = drinker.i_add( bottle );
+        REQUIRE( held );
+        held->realtime_item_id = 607329;
+        item_location drink( held, &held->only_item() );
+        REQUIRE( drink );
+        REQUIRE( consume_activity_actor::supports_realtime_consumption( *drink ) );
+        CHECK_FALSE( peer_magic_item( drinker, drink ) );
+        if( role == 2 ) {
+            server.next_request = {};
+            inventory_snapshot menu;
+            REQUIRE( menu.read( server.handle( guest, here, "open" ) ) );
+            const auto row = std::find_if( menu.details.begin(), menu.details.end(),
+            []( const auto &v ) { return v.sprite == "bottle_plastic"; } );
+            REQUIRE( row != menu.details.end() );
+            menu.request( row - menu.details.begin(), "consume" );
+            server.next_request = {};
+            inventory_snapshot reply;
+            REQUIRE( reply.read( server.handle( guest, here, menu.pending ) ) );
+            REQUIRE( reply.activity_started );
+        } else {
+            consume_activity_actor::start_realtime_consumption( drinker, drink );
+        }
+        REQUIRE( consume_activity_actor::is_realtime_consumption( drinker.activity, drinker ) );
+        CHECK( drink->charges == 2 );
+        for( int i = 0; i < 600 && drinker.activity; ++i ) {
+            sim.step( std::chrono::milliseconds( 50 ), {} );
+        }
+        REQUIRE_FALSE( drinker.activity );
+        REQUIRE( held );
+        CHECK( held->only_item().charges == 1 );
+        if( type == "cats_grace_potion" ) {
+            CHECK( drinker.has_effect( efftype_id( "cats_grace" ) ) );
+            CHECK_FALSE( other.has_effect( efftype_id( "cats_grace" ) ) );
+        } else {
+            CHECK( drinker.magic->available_mana() >= 250 );
+            CHECK( drinker.magic->available_mana() < 500 );
+            CHECK( other.magic->available_mana() < 250 );
+        }
+    }
+    SECTION( "special self activations require an equipped, charged original" ) {
+        const std::string type = GENERATE( "magic_knife_bag", "missile_volley_bracelet",
+                                           "super_hot_bracelet", "mboots_escape",
+                                           "wolfshead_cufflinks", "mbracer_blinding_strike",
+                                           "mmask_disappearance", "mring_blades_lesser" );
+        CAPTURE( type );
+        const bool mask = type == "mmask_disappearance";
+        const itype_id shard( "glass_shard" );
+        if( mask ) {
+            REQUIRE( guest.wear_item( item( itype_id( "backpack" ) ), false ) );
+            guest.i_add( item( shard ) );
+            REQUIRE( guest.has_amount( shard, 1 ) );
+        }
+        item gear{ itype_id( type ) };
+        gear.ammo_set( itype_id( "crystallized_mana" ), 1 );
+        const auto worn = guest.wear_item( gear, false );
+        REQUIRE( worn );
+        item_location equipped( guest, &**worn );
+        REQUIRE( peer_magic_item( guest, equipped ) );
+        CHECK_FALSE( peer_magic_item( host, equipped ) );
+        const auto *method = equipped->type->get_use( "cast_spell" );
+        REQUIRE( method );
+        const auto mana = guest.magic->available_mana();
+        REQUIRE( method->get_actor_ptr()->use( &guest, *equipped, guest.pos_bub() ) );
+        REQUIRE( valid_peer_cast( guest, guest.activity ) );
+        const auto before = host.get_hp();
+        guest.activity.realtime_work_id = 5678;
+        guest.activity.moves_left = 0;
+        finish_spell_cast( guest );
+        if( mask ) {
+            REQUIRE( guest.activity );
+            const auto offer = offer_spell_payment( guest );
+            REQUIRE( offer );
+            REQUIRE( offer->groups.size() == 1 );
+            CHECK( equipped->ammo_remaining( &guest ) == 1 );
+            REQUIRE( answer_spell_payment( guest, *offer, { 1 } ) );
+            CHECK_FALSE( guest.has_amount( shard, 1 ) );
+            CHECK( guest.has_effect( efftype_id( "effect_technomancer_invisibility" ) ) );
+            CHECK_FALSE( host.has_effect( efftype_id( "effect_technomancer_invisibility" ) ) );
+        }
+        CHECK_FALSE( guest.activity );
+        CHECK( guest.magic->available_mana() == mana );
+        REQUIRE( equipped );
+        CHECK( equipped->ammo_remaining( &guest ) == 0 );
+        CHECK( host.get_hp() == before );
+        CHECK_FALSE( peer_magic_item( guest, equipped ) );
+    }
+    SECTION( "a charged flight ring must be worn by its caster" ) {
+        item ring( itype_id( "mring_flying" ) );
+        ring.ammo_set( itype_id( "crystallized_mana" ), 1 );
+        REQUIRE( guest.wear_item( item( itype_id( "backpack" ) ), false ) );
+        auto loose = guest.i_add( ring );
+        REQUIRE( loose );
+        CHECK_FALSE( peer_magic_item( guest, loose ) );
+        loose.remove_item();
+        const auto worn = guest.wear_item( ring, false );
+        REQUIRE( worn );
+        item_location equipped( guest, &**worn );
+        REQUIRE( peer_magic_item( guest, equipped ) );
+        CHECK_FALSE( peer_magic_item( host, equipped ) );
+        const int mana = guest.magic->available_mana();
+        const auto *method = equipped->type->get_use( "cast_spell" );
+        REQUIRE( method );
+        REQUIRE( method->get_actor_ptr()->use( &guest, *equipped, guest.pos_bub() ) );
+        REQUIRE( valid_peer_cast( guest, guest.activity ) );
+        guest.activity.moves_left = 0;
+        finish_spell_cast( guest );
+        CHECK( guest.has_effect( efftype_id( "effect_ring_of_flight" ) ) );
+        CHECK_FALSE( host.has_effect( efftype_id( "effect_ring_of_flight" ) ) );
+        CHECK( guest.magic->available_mana() == mana );
+        CHECK( equipped->ammo_remaining( &guest ) == 0 );
+        CHECK_FALSE( peer_magic_item( guest, equipped ) );
+    }
+    SECTION( "a guest can complete a scroll ritual without moving or charging the host" ) {
+        const bool forge = GENERATE( true, false );
+        CAPTURE( forge );
+        restore_on_out_of_scope restore_vars( get_globals().get_global_values() );
+        REQUIRE( guest.wear_item( item( itype_id( "backpack" ) ), false ) );
+        const auto mana = guest.magic->available_mana();
+        const auto start = guest.pos_abs();
+        const auto destination = start + point( 5, 0 );
+        const auto invoke = [&]( item_location source ) {
+            REQUIRE( source );
+            REQUIRE( peer_magic_item( guest, source ) );
+            const auto *method = source->type->get_use( "cast_spell" );
+            REQUIRE( method );
+            REQUIRE( method->get_actor_ptr()->use( &guest, *source, guest.pos_bub() ) );
+            REQUIRE( valid_peer_cast( guest, guest.activity ) );
+            guest.activity.moves_left = 0;
+            finish_spell_cast( guest );
+            REQUIRE_FALSE( guest.activity );
+            CHECK( host.pos_abs() == host_position );
+            CHECK( guest.magic->available_mana() == mana );
+        };
+        if( forge ) {
+            // Exercise the real scroll scripts with a known local fixture, without
+            // generating a new overmap or opening a fallback location prompt.
+            get_globals().set_global_value( "loc_forge_of_wonders", destination );
+            const itype_id outbound( "forge_warp_scroll" );
+            const itype_id inbound( "forge_return_warp_scroll" );
+            invoke( guest.i_add( item( outbound ) ) );
+            REQUIRE( guest.pos_abs() == destination );
+            CHECK_FALSE( guest.has_amount( outbound, 1 ) );
+            item_location back;
+            for( const auto &loc : guest.all_items_loc() ) {
+                if( loc->typeId() == inbound ) {
+                    back = loc;
+                    break;
+                }
+            }
+            REQUIRE( back );
+            invoke( back );
+            CHECK( guest.pos_abs() == start );
+            CHECK_FALSE( guest.has_amount( inbound, 1 ) );
+        } else {
+            const itype_id shackle( "mana_leech_shackle" );
+            const itype_id scroll( "mana_leech_unlock_scroll" );
+            REQUIRE( guest.wear_item( item( shackle ), false ) );
+            invoke( guest.i_add( item( scroll ) ) );
+            CHECK_FALSE( guest.has_amount( scroll, 1 ) );
+            CHECK_FALSE( guest.is_wearing( shackle ) );
+            CHECK( guest.has_amount( itype_id( "mana_leech_shackle_unlocked" ), 1 ) );
+            CHECK( guest.pos_abs() == start );
+        }
+    }
+    SECTION( "guest activations use their original ball or scroll" ) {
+        const std::string type = GENERATE( "mag_wildwood_beetle_ball", "forge_warp_scroll",
+                                           "forge_return_warp_scroll", "mana_leech_unlock_scroll" );
+        CAPTURE( type );
+        REQUIRE( guest.wear_item( item( itype_id( "backpack" ) ), false ) );
+        item tool{ itype_id( type ) };
+        const bool mushrooms = type == "mag_wildwood_beetle_ball";
+        if( mushrooms ) {
+            tool.ammo_set( itype_id( "mag_awakened_water" ), 250 );
+        }
+        auto source = guest.i_add( tool );
+        REQUIRE( source );
+        REQUIRE( peer_magic_item( guest, source ) );
+        CHECK_FALSE( peer_magic_item( host, source ) );
+        const auto *method = source->type->get_use( "cast_spell" );
+        REQUIRE( method );
+        REQUIRE( method->get_actor_ptr()->use( &guest, *source, guest.pos_bub() ) );
+        REQUIRE( valid_peer_cast( guest, guest.activity ) );
+        if( mushrooms ) {
+            guest.activity.moves_left = 0;
+            finish_spell_cast( guest );
+            REQUIRE( source );
+            CHECK( source->ammo_remaining( &guest ) == 125 );
+            CHECK( ( guest.has_amount( itype_id( "mushroom" ), 1 ) ||
+                     guest.has_amount( itype_id( "mushroom_morel" ), 1 ) ) );
+        } else {
+            source.remove_item();
+            CHECK_FALSE( valid_peer_cast( guest, guest.activity ) );
+            guest.cancel_activity();
+        }
+    }
+    SECTION( "guest uses a real beetle ball without learning its hidden spell" ) {
+        const bool cancel = GENERATE( false, true );
+        REQUIRE( guest.wear_item( item( itype_id( "backpack" ) ), false ) );
+        const itype_id ball( "mag_large_wildwood_beetle_ball" );
+        item tool( ball );
+        tool.ammo_set( itype_id( "mag_awakened_water" ), 200 );
+        auto held = guest.i_add( tool );
+        REQUIRE( held );
+        held->realtime_item_id = 607321;
+        const int energy = guest.magic->available_mana();
+        const auto command = [&]( const std::string &request ) {
+            server.next_request = {};
+            inventory_snapshot next;
+            REQUIRE( next.read( server.handle( guest, here, request ) ) );
+            client = std::move( next );
+        };
+        command( "open" );
+        auto found = std::find_if( client.details.begin(), client.details.end(),
+        [&]( const auto &row ) { return row.sprite == ball.str(); } );
+        REQUIRE( found != client.details.end() );
+        client.request( found - client.details.begin(), "use_options" );
+        command( client.pending );
+        REQUIRE( client.use_index );
+        REQUIRE( std::any_of( client.use_choices.begin(), client.use_choices.end(),
+        []( const auto &row ) { return row.enabled && row.method == "cast_item_spell"; } ) );
+        client.request( *client.use_index, "cast_item_spell" );
+        command( client.pending );
+        REQUIRE( valid_peer_cast( guest, guest.activity ) );
+        REQUIRE_FALSE( guest.magic->knows_spell( spell_id( "mag_open_beetle_ball_large" ) ) );
+        guest.activity.realtime_work_id = 5679;
+        guest.activity.moves_left = 0;
+        finish_spell_cast( guest );
+        REQUIRE( guest.activity );
+        const auto offer = offer_spell_payment( guest );
+        REQUIRE( offer );
+        REQUIRE( offer->groups.size() == 1 );
+        REQUIRE( offer->groups.front().options.size() == 2 );
+        REQUIRE( answer_spell_payment( guest, *offer, cancel ? std::vector<int>() : std::vector<int>{ 2 } ) );
+        CHECK_FALSE( guest.activity );
+        CHECK( guest.magic->available_mana() == energy );
+        REQUIRE( held );
+        CHECK( held->ammo_remaining( &guest ) == ( cancel ? 200 : 100 ) );
+        CHECK( ( guest.has_amount( itype_id( "mushroom" ), 1 ) ||
+                 guest.has_amount( itype_id( "mushroom_morel" ), 1 ) ) == !cancel );
+    }
+    SECTION( "script decisions go to the guest and bind the original target" ) {
+        const std::string name = GENERATE( "eshaper_spawn_tools", "kelvinist_heat_food",
+                                           "translocate_self", "druid_disinfectant", "mag_open_beetle_ball_large",
+                                           "invisibility" );
+        CAPTURE( name );
+        const spell_id learned( name );
+        guest.magic->learn_spell( learned, guest, true );
+        auto &known = guest.magic->get_spell( learned );
+        known.set_level( guest, known.get_max_level( guest ) );
+        guest.set_skill_level( known.skill(), 20 );
+        guest.set_int_bonus( 45 );
+        guest.magic->set_mana( 3000 );
+        REQUIRE( guest.wear_item( item( itype_id( "backpack" ) ), false ) );
+        const bodypart_id arm( "arm_l" );
+        const auto dest = origin + point( 3, 0 );
+        guest.setpos( here, origin );
+        if( name == "invisibility" ) {
+            guest.i_add( item( itype_id( "glass_shard" ) ) );
+        } else if( name == "kelvinist_heat_food" ) {
+            guest.i_add( item( itype_id( "charcoal" ), calendar::turn, 1 ) );
+            guest.i_add( item( itype_id( "apple" ) ) );
+        } else if( name == "druid_disinfectant" ) {
+            guest.set_part_hp_cur( arm, guest.get_part_hp_max( arm ) - 10 );
+            guest.add_effect( efftype_id( "bite" ), 1_hours, arm );
+            item bottle( itype_id( "bottle_plastic" ) );
+            REQUIRE( bottle.put_in( item( itype_id( "water_clean" ), calendar::turn, 2 ),
+                                    pocket_type::CONTAINER ).success() );
+            guest.i_add( bottle );
+            REQUIRE( guest.has_charges( itype_id( "water_clean" ), 2 ) );
+        } else if( name == "translocate_self" ) {
+            here.furn_set( dest, furn_str_id( "f_magiclysm_translocator_gate" ) );
+            std::ostringstream stream;
+            JsonOut out( stream );
+            out.start_object();
+            out.member( "known_teleporters" );
+            out.start_array();
+            out.start_object();
+            out.member( "name", "test" );
+            out.member( "position", project_to<coords::omt>( here.get_abs( dest ) ) );
+            out.end_object();
+            out.end_array();
+            out.end_object();
+            guest.translocators.deserialize( json_loader::from_string( stream.str() ).get_object() );
+        }
+        REQUIRE( known.spell_fail( guest ) == 0.0f );
+        REQUIRE( guest.cast_spell( known, false, origin ) );
+        guest.activity.realtime_work_id = 5678;
+        guest.activity.moves_left = 0;
+        const auto offer = offer_spell_payment( guest );
+        REQUIRE( offer );
+        REQUIRE_FALSE( offer->groups.empty() );
+        const auto &group = offer->groups.back();
+        REQUIRE_FALSE( group.options.empty() );
+        std::vector<int> answers( offer->groups.size(), 1 );
+        if( name == "mag_open_beetle_ball_large" ) {
+            answers.back() = GENERATE( 1, 2 );
+        }
+        CHECK_FALSE( answer_spell_payment( host, *offer, answers ) );
+        REQUIRE( answer_spell_payment( guest, *offer, answers ) );
+        REQUIRE_FALSE( answer_spell_payment( guest, *offer, answers ) );
+        if( name == "mag_open_beetle_ball_large" ) {
+            CHECK( guest.magic->available_mana() == 3000 );
+        } else {
+            CHECK( guest.magic->available_mana() < 3000 );
+        }
+        if( name == "eshaper_spawn_tools" ) {
+            CHECK( group.options.size() == 5 );
+            CHECK( guest.has_amount( itype_id( "eshaper_hammer" ), 1 ) );
+        } else if( name == "kelvinist_heat_food" ) {
+            REQUIRE( group.options.front().sources.size() == 1 );
+            CHECK( group.options.front().sources.front()->has_flag( flag_id( "HOT" ) ) );
+        } else if( name == "invisibility" ) {
+            CHECK_FALSE( guest.has_amount( itype_id( "glass_shard" ), 1 ) );
+            CHECK( guest.has_effect( efftype_id( "effect_technomancer_invisibility" ) ) );
+            CHECK_FALSE( host.has_effect( efftype_id( "effect_technomancer_invisibility" ) ) );
+        } else if( name == "translocate_self" ) {
+            CHECK( guest.pos_bub() == dest );
+        } else if( name == "druid_disinfectant" ) {
+            CHECK( guest.has_effect( efftype_id( "disinfected" ), arm ) );
+            CHECK_FALSE( host.has_effect( efftype_id( "disinfected" ) ) );
+            CHECK_FALSE( guest.has_charges( itype_id( "water_clean" ), 1 ) );
+        } else {
+            CHECK( group.options.size() == 2 );
+            const trait_id bond( "MAG_STAG_BEETLE_BOND" );
+            CHECK( guest.has_trait( bond ) == ( answers.back() == 1 ) );
+            CHECK_FALSE( host.has_trait( bond ) );
+            if( answers.back() == 1 ) {
+                calendar::turn += 51_seconds;
+                effect_on_conditions::process_effect_on_conditions( guest, true );
+                bool arrived = false;
+                for( const auto &pos : here.points_in_radius( origin, 5 ) ) {
+                    const auto *mon = get_creature_tracker().creature_at<monster>( pos );
+                    if( mon && mon->type->id == mtype_id( "mon_mag_stag_beetle" ) ) {
+                        arrived = true;
+                    }
+                }
+                CHECK( arrived );
+            } else {
+                CHECK( ( guest.has_amount( itype_id( "mushroom" ), 1 ) ||
+                         guest.has_amount( itype_id( "mushroom_morel" ), 1 ) ) );
+            }
+        }
+    }
+    SECTION( "a pulled monster stops at the caster and both room snapshots agree" ) {
+        const int role = GENERATE( 0, 1, 2 ); // single player, host, guest
+        CAPTURE( role );
+        if( role == 0 ) {
+            sim.detach_guest( remote );
+        }
+        auto &caster = role == 2 ? guest : host;
+        const spell_id hand( "magus_far_hand_pull" );
+        caster.magic->learn_spell( hand, caster, true );
+        auto &known = caster.magic->get_spell( hand );
+        known.set_level( caster, 10 );
+        caster.set_skill_level( known.skill(), 10 );
+        REQUIRE( known.spell_fail( caster ) == 0.0f );
+        caster.magic->set_mana( 1000 );
+        const auto start = caster.pos_bub();
+        const auto tile = start + point( 4, 0 );
+        auto &victim = spawn_test_monster( "mon_zombie", tile );
+        victim.realtime_next_decision = sim.time().action_time + std::chrono::seconds( 30 );
+        sim.set_room_work_clock( true );
+        sim.step( std::chrono::milliseconds( 50 ), {} );
+        const entity_id target_id{ victim.realtime_entity_id() };
+        REQUIRE( target_id.value );
+        const auto preview = fp3d_spell_mode::footprint( caster, known, here.get_abs( tile ) );
+        REQUIRE( preview.valid );
+        CHECK( preview.area.size() == 4 );
+        REQUIRE( caster.cast_spell( known, false, tile ) );
+        if( role == 2 ) {
+            REQUIRE( valid_peer_cast( caster, caster.activity ) );
+        } else {
+            caster.activity.str_values[1] = "pointer:" + std::to_string( target_id.value );
+        }
+        caster.activity.moves_left = 0;
+        finish_spell_cast( caster );
+        REQUIRE( victim.pos_bub() == start + point::east );
+        CHECK( caster.magic->available_mana() < 1000 );
+        sim.step( std::chrono::milliseconds( 50 ), {} );
+        REQUIRE( victim.pos_bub() == start + point::east );
+        const auto center = caster.pos_abs();
+        const region_bounds region{ { center.x() - 8.0, center.y() - 8.0, center.z() },
+                                    { center.x() + 8.0, center.y() + 8.0, center.z() } };
+        const auto local = sim.snapshot( player_id{ 1 }, { region } );
+        REQUIRE( local.entities.count( target_id ) );
+        const auto position = local.entities.at( target_id ).position;
+        CHECK( static_cast<int>( std::floor( position.x ) ) == victim.pos_abs().x() );
+        if( role != 0 ) {
+            const auto peer = sim.snapshot( remote, { region } );
+            REQUIRE( peer.entities.count( target_id ) );
+            CHECK( peer.entities.at( target_id ).position == position );
+        }
+        CHECK( guest.pos_abs() == original );
+    }
+    SECTION( "the guest can preview and pull a stack through the ordinary ground action" ) {
+        const spell_id hand( "magus_far_hand_pull" );
+        guest.magic->learn_spell( hand, guest, true );
+        guest.magic->get_spell( hand ).set_level( guest, 10 );
+        guest.set_skill_level( guest.magic->get_spell( hand ).skill(), 10 );
+        guest.magic->set_mana( 1000 );
+        const auto tile = origin + point( 4, 0 );
+        const auto target = here.get_abs( tile );
+        here.add_item_or_charges( tile, item( itype_id( "rock" ) ) );
+        peer_map authority;
+        authority.version = 1;
+        authority.aimed_spells = peer_map::aimed_options( guest );
+        REQUIRE( authority.aimed_spells.count( hand.str() ) );
+        for( int i = 0; i <= 4; ++i ) {
+            const auto p = origin + point( i, 0 );
+            const auto pos = here.get_abs( p );
+            authority.cells[{ pos.x(), pos.y() }] = { here.ter( p ).id().str(), "", "" };
+        }
+        peer_view view;
+        view.terrain = authority;
+        view.players.emplace_back();
+        view.players.front().id = guest.realtime_entity_id();
+        view.players.front().x = guest.pos_abs().x() + .5;
+        view.players.front().y = guest.pos_abs().y() + .5;
+        view.players.front().z = guest.posz();
+        const auto request = view.preview_request( hand.str(), target );
+        view.receive_inventory( authority.spell_preview( guest, request ) );
+        REQUIRE( view.spell_overlay );
+        CHECK( view.spell_overlay->valid );
+        CHECK( view.spell_overlay->area.size() == 5 );
+        CHECK( here.has_items( tile ) );
+        const std::string action = R"({"sequence":1,"version":1,"token":0,"held_spell":true,"ground_spell":"magus_far_hand_pull","x":)" +
+                                   std::to_string( target.x() ) + R"(,"y":)" + std::to_string( target.y() ) + "}";
+        REQUIRE( authority.interact( guest, action ) );
+        guest.activity.moves_left = 0;
+        finish_spell_cast( guest );
+        CHECK_FALSE( here.has_items( tile ) );
+        CHECK( here.i_at( origin ).size() == 1 );
+        CHECK_FALSE( here.has_items( host.pos_bub() ) );
+    }
+    SECTION( "a projected ally stops a directed push without moving the host" ) {
+        const bool host_casts = GENERATE( false, true );
+        auto &caster = host_casts ? host : guest;
+        auto &ally = host_casts ? guest : host;
+        const auto start = caster.pos_bub();
+        const auto previous = ally.pos_bub();
+        ally.setpos( here, start + point( 3, 0 ) );
+        auto &victim = spawn_test_monster( "mon_zombie", start + point::east );
+        const spell push( spell_id( "golem_push" ) );
+        push.cast_all_effects( caster, victim.pos_bub() );
+        CHECK( victim.pos_bub() == start + point( 2, 0 ) );
+        CHECK( ally.pos_bub() == start + point( 3, 0 ) );
+        CHECK( caster.pos_bub() == start );
+        ally.setpos( here, previous );
+    }
+    SECTION( "a graviton checks its entire pull before spending mana" ) {
+        const bool obstructed = GENERATE( false, true );
+        const spell_id graviton( "gravitymage_graviton" );
+        guest.magic->learn_spell( graviton, guest, true );
+        auto &known = guest.magic->get_spell( graviton );
+        known.set_level( guest, 35 );
+        guest.magic->set_mana( 1500 );
+        const auto center = origin + point( 12, 0 );
+        const auto from = center + point( 2, 0 );
+        here.add_item_or_charges( from, item( itype_id( "rock" ) ) );
+        REQUIRE( guest.cast_spell( known, false, center ) );
+        if( obstructed ) {
+            host.setpos( here, center + point( 0, 3 ) );
+        }
+        guest.activity.moves_left = 0;
+        CHECK( valid_peer_cast( guest, guest.activity ) == !obstructed );
+        finish_spell_cast( guest );
+        CHECK( here.has_items( from ) == obstructed );
+        CHECK( ( guest.magic->available_mana() < 1500 ) == !obstructed );
+        if( obstructed ) {
+            CHECK( host.pos_bub() == center + point( 0, 3 ) );
+            host.setpos( host_position );
+        }
+        CHECK( guest.pos_abs() == original );
+    }
+    SECTION( "the thunderclap extends beyond the initial attack and reaches through walls" ) {
+        const spell_id ionize( "stormshaper_ionization" );
+        guest.magic->learn_spell( ionize, guest, true );
+        const auto &known = guest.magic->get_spell( ionize );
+        const auto center = origin + point( 7, 0 );
+        const auto edge = center + point( 0, 8 );
+        auto area = calculate_spell_effect_area( known, center, guest );
+        include_spell_impacts( known, center, guest, area );
+        CHECK( area.count( edge ) );
+        CHECK_FALSE( area.count( edge + point::south ) );
+        guest.magic->set_mana( 2000 );
+        CHECK_FALSE( guest.cast_spell( guest.magic->get_spell( ionize ), false, center ) );
+        CHECK( guest.magic->available_mana() == 2000 );
+    }
+    SECTION( "the fog cloak applies its timed emitter only to its wearer" ) {
+        const spell_id fog( "stormshaper_cloak_of_fog" );
+        guest.magic->learn_spell( fog, guest, true );
+        auto &known = guest.magic->get_spell( fog );
+        known.set_level( guest, 20 );
+        guest.magic->set_mana( 2000 );
+        REQUIRE( guest.cast_spell( known, false, origin ) );
+        REQUIRE( valid_peer_cast( guest, guest.activity ) );
+        guest.activity.moves_left = 0;
+        finish_spell_cast( guest );
+        CHECK( guest.has_effect( efftype_id( "effect_cloak_of_fog" ) ) );
+        CHECK_FALSE( host.has_effect( efftype_id( "effect_cloak_of_fog" ) ) );
+    }
+    SECTION( "mana efficiency checks the caster height and grants only the caster a trait" ) {
+        const bool host_casts = GENERATE( false, true );
+        auto &caster = host_casts ? host : guest;
+        auto &other = host_casts ? guest : host;
+        const spell_id ritual( "mana_upgrade_efficiency_01" );
+        caster.magic->learn_spell( ritual, caster, true );
+        auto &known = caster.magic->get_spell( ritual );
+        known.set_level( caster, 15 );
+        caster.set_skill_level( skill_id( "spellcraft" ), 10 );
+        REQUIRE( peer_personal_spell( known ) );
+        const trait_id improved( "MANA_ADD1" );
+        known.cast_all_effects( caster, caster.pos_bub() );
+        REQUIRE_FALSE( caster.has_trait( improved ) );
+        const auto previous = caster.pos_bub();
+        caster.setpos( here, previous + tripoint::above, false );
+        known.cast_all_effects( caster, caster.pos_bub() );
+        CHECK( caster.has_trait( improved ) );
+        CHECK_FALSE( other.has_trait( improved ) );
+        caster.setpos( here, previous );
+    }
+    SECTION( "a dash follows the preview and only moves its caster" ) {
+        const int role = GENERATE( 0, 1, 2 ); // single player, host, guest
+        CAPTURE( role );
+        if( role == 0 ) {
+            sim.detach_guest( remote );
+        }
+        auto &caster = role == 2 ? guest : host;
+        const spell_id dash( "shocking_dash" );
+        caster.magic->learn_spell( dash, caster, true );
+        auto &known = caster.magic->get_spell( dash );
+        known.set_level( caster, 25 );
+        caster.magic->set_mana( 1500 );
+        const auto start = caster.pos_bub();
+        const auto tile = start + point( 4, 0 );
+        const auto preview = fp3d_spell_mode::footprint( caster, known, here.get_abs( tile ) );
+        REQUIRE( preview.valid );
+        REQUIRE( preview.area.size() == 4 );
+        CHECK( preview.area.front() == here.get_abs( start + point::east ) );
+        CHECK( preview.area.back() == here.get_abs( tile ) );
+        REQUIRE( caster.cast_spell( known, false, tile ) );
+        if( role == 2 ) {
+            REQUIRE( valid_peer_cast( caster, caster.activity ) );
+        } else {
+            caster.activity.str_values[1] = "pointer:0";
+            REQUIRE( valid_spell_cast( caster, caster.activity ) );
+        }
+        caster.activity.moves_left = 0;
+        if( role == 2 ) {
+            sim.set_room_work_clock( true );
+            sim.step( std::chrono::milliseconds( 50 ), {} );
+        } else {
+            finish_spell_cast( caster );
+        }
+        CHECK_FALSE( caster.activity );
+        CHECK( caster.pos_bub() == tile );
+        CHECK( caster.magic->available_mana() < 1500 );
+        CHECK( here.get_field_intensity( start + point::east, field_type_str_id( "fd_electricity" ).id() ) > 0 );
+        if( role == 2 ) {
+            sim.step( std::chrono::milliseconds( 50 ), {} );
+            CHECK( guest.pos_bub() == tile );
+        } else {
+            CHECK( guest.pos_abs() == original );
+            host.setpos( here, start );
+        }
+    }
+    SECTION( "a blocked dash is cancelled before payment" ) {
+        const spell_id dash( "gravity_mage_leap" );
+        guest.magic->learn_spell( dash, guest, true );
+        auto &known = guest.magic->get_spell( dash );
+        guest.magic->set_mana( 1500 );
+        const auto tile = origin + point( 4, 0 );
+        REQUIRE( guest.cast_spell( known, false, tile ) );
+        here.ter_set( origin + point::east, ter_id( "t_wall" ) );
+        guest.activity.moves_left = 0;
+        CHECK_FALSE( valid_peer_cast( guest, guest.activity ) );
+        finish_spell_cast( guest );
+        CHECK( guest.pos_abs() == original );
+        CHECK( guest.magic->available_mana() == 1500 );
+    }
+    SECTION( "a random jump uses the previous impact, never a player on the line" ) {
+        const bool host_casts = GENERATE( false, true );
+        auto &caster = host_casts ? host : guest;
+        const auto start = caster.pos_bub();
+        const auto tile = start + point( 4, 0 );
+        spawn_test_monster( "mon_zombie", tile );
+        const spell lash( spell_id( "shocking_lash" ) );
+        const spell follow( spell_id( "shocking_lash_2" ) );
+        REQUIRE( follow.range( caster ) < rl_dist( start, tile ) );
+        CHECK( spell_followup_target( lash, follow, caster, tile + point::west ) == tile );
+        CHECK_FALSE( spell_followup_target( lash, follow, caster, start ) );
+        const spell storm( spell_id( "storm_chain_master" ) );
+        const spell bolt( spell_id( "storm_chain_1" ) );
+        auto &other = host_casts ? guest : host;
+        const auto previous = other.pos_bub();
+        other.setpos( here, start + point( 0, -3 ) );
+        REQUIRE( spell_followup_target( storm, bolt, caster, start ) == tile );
+        other.setpos( here, start + point( 2, 1 ) );
+        CHECK_FALSE( spell_followup_target( storm, bolt, caster, start ) );
+        other.setpos( here, start + point::east );
+        CHECK_FALSE( spell_followup_target( storm, bolt, caster, start ) );
+        other.setpos( here, previous );
+    }
+    SECTION( "purgation applies its secondary effect to the selected patient" ) {
+        const bool host_casts = GENERATE( false, true );
+        auto &caster = host_casts ? host : guest;
+        auto &patient = host_casts ? guest : host;
+        const spell_id cure( "biomancer_cure_disease_minor" );
+        caster.magic->learn_spell( cure, caster, true );
+        auto &known = caster.magic->get_spell( cure );
+        known.set_level( caster, 10 );
+        caster.magic->set_mana( 1500 );
+        REQUIRE( caster.cast_spell( known, false, patient.pos_bub() ) );
+        REQUIRE( valid_peer_cast( caster, caster.activity ) );
+        caster.activity.moves_left = 0;
+        finish_spell_cast( caster );
+        CHECK( patient.has_effect( efftype_id( "nausea" ) ) );
+        CHECK_FALSE( caster.has_effect( efftype_id( "nausea" ) ) );
+        CHECK( caster.magic->available_mana() < 1500 );
+    }
+    SECTION( "the vortex preview cannot preselect a random victim" ) {
+        const spell vortex( spell_id( "voidmage_horizon_vortex" ) );
+        const auto tile = origin + point( 3, 0 );
+        const auto preview = fp3d_spell_mode::footprint( guest, vortex, here.get_abs( tile ) );
+        CHECK( preview.valid );
+        CHECK( preview.variable );
+        CHECK( preview.area.empty() );
+    }
+    SECTION( "all three electrolaser stages contribute to the displayed footprint" ) {
+        const spell laser( spell_id( "magnetismmage_electrolaser" ) );
+        const auto tile = origin + point( 5, 0 );
+        const auto bolt = laser.id()->additional_spells.front().get_spell( guest, laser.get_effective_level() );
+        const auto sparks = bolt.id()->additional_spells.front().get_spell( guest, bolt.get_effective_level() );
+        const auto last = calculate_spell_effect_area( sparks, tile, guest );
+        auto combined = calculate_spell_effect_area( laser, tile, guest );
+        REQUIRE_FALSE( last.empty() );
+        include_spell_impacts( laser, tile, guest, combined );
+        CHECK( std::includes( combined.begin(), combined.end(), last.begin(), last.end() ) );
+    }
+    SECTION( "native party healing is paid by the caster and reaches just the selected player" ) {
+        const bool host_casts = GENERATE( false, true );
+        auto &caster = host_casts ? host : guest;
+        auto &recipient = host_casts ? guest : host;
+        const spell_id aid( "light_healing" );
+        caster.magic->learn_spell( aid, caster, true );
+        caster.magic->set_mana( 1500 );
+        auto &heal = caster.magic->get_spell( aid );
+        heal.set_level( caster, 15 );
+        const bodypart_id arm( "arm_l" );
+        caster.set_part_hp_cur( arm, 20 );
+        recipient.set_part_hp_cur( arm, 20 );
+        const int other_mana = recipient.magic->available_mana();
+        REQUIRE( heal.is_valid_target( caster, recipient.pos_bub() ) );
+        REQUIRE( caster.cast_spell( heal, false, recipient.pos_bub() ) );
+        REQUIRE( valid_peer_cast( caster, caster.activity ) );
+        caster.activity.moves_left = 0;
+        finish_spell_cast( caster );
+        CHECK_FALSE( caster.activity );
+        CHECK( recipient.get_part_hp_cur( arm ) > 20 );
+        CHECK( caster.get_part_hp_cur( arm ) == 20 );
+        CHECK( caster.magic->available_mana() < 1500 );
+        CHECK( recipient.magic->available_mana() == other_mana );
+    }
+    SECTION( "a guest opens the original locked door only" ) {
+        const auto door = origin + point::east;
+        const auto target = here.get_abs( door );
+        here.ter_set( door, ter_str_id( "t_door_locked" ) );
+        here.build_map_cache( 0, true );
+        here.update_visibility_cache( 0 );
+        const spell_id unlock( "knock" );
+        guest.magic->learn_spell( unlock, guest, true );
+        guest.magic->get_spell( unlock ).set_level( guest, 15 );
+        guest.magic->set_mana( 1000 );
+        peer_map authority;
+        authority.version = 1;
+        authority.cells[{ target.x(), target.y() }] = { "t_door_locked", "", "" };
+        authority.aimed_spells = peer_map::aimed_options( guest );
+        REQUIRE( authority.aimed_spells.count( "knock" ) );
+        const std::string request = R"({"sequence":1,"version":1,"token":0,"held_spell":true,"ground_spell":"knock","x":)" +
+                                    std::to_string( target.x() ) + R"(,"y":)" + std::to_string( target.y() ) + "}";
+        REQUIRE( authority.interact( guest, request ) );
+        const bool replaced = GENERATE( false, true );
+        if( replaced ) {
+            here.ter_set( door, ter_str_id( "t_door_locked_interior" ) );
+        }
+        guest.activity.moves_left = 0;
+        finish_spell_cast( guest );
+        CHECK_FALSE( guest.activity );
+        CHECK( ( guest.magic->available_mana() < 1000 ) == !replaced );
+        CHECK( here.ter( door ).id().str() == ( replaced ? "t_door_locked_interior" : "t_door_o" ) );
+    }
+    SECTION( "the guest receives the whole conjured equipment set" ) {
+        const spell_id bow( "druid_naturebow1" );
+        guest.magic->learn_spell( bow, guest, true );
+        guest.magic->set_mana( 2000 );
+        auto &conjure = guest.magic->get_spell( bow );
+        conjure.set_level( guest, conjure.get_max_level( guest ) );
+        REQUIRE( guest.cast_spell( conjure, false, std::nullopt ) );
+        REQUIRE( valid_peer_cast( guest, guest.activity ) );
+        guest.activity.moves_left = 0;
+        finish_spell_cast( guest );
+        REQUIRE_FALSE( guest.activity );
+        for( const std::string item_id : { "druid_recurve", "druid_quiver", "druid_naturearrows1" } ) {
+            CAPTURE( item_id );
+            CHECK( guest.has_amount( itype_id( item_id ), 1 ) );
+            CHECK_FALSE( host.has_amount( itype_id( item_id ), 1 ) );
+        }
+    }
+    SECTION( "zero range summons originate at the caster and only occupy free neighboring tiles" ) {
+        const bool host_casts = GENERATE( false, true );
+        avatar &caster = host_casts ? host : guest;
+        const spell_id summon( "summon_eshaper_golem" );
+        caster.magic->learn_spell( summon, caster, true );
+        auto &known = caster.magic->get_spell( summon );
+        known.set_level( caster, 30 );
+        caster.magic->set_mana( 2000 );
+        REQUIRE( peer_centered_spell( caster, known ) );
+        const auto center = caster.pos_abs();
+        const auto neighbor = center + point::east;
+        if( host_casts ) {
+            REQUIRE( host.cast_spell( known, false, std::nullopt ) );
+        } else {
+            peer_map authority;
+            authority.version = 1;
+            authority.self_spells = { summon.str() };
+            authority.cells[{ center.x(), center.y() }] = { "t_grass", "", "" };
+            authority.cells[{ neighbor.x(), neighbor.y() }] = { "t_grass", "", "" };
+            peer_view view;
+            view.terrain = authority;
+            view.players.emplace_back();
+            view.players.front().id = guest.realtime_entity_id();
+            view.players.front().x = guest.pos_abs().x() + .5;
+            view.players.front().y = guest.pos_abs().y() + .5;
+            view.players.front().z = guest.posz();
+            const auto preview = view.preview_request( summon.str(), center );
+            REQUIRE_FALSE( preview.empty() );
+            view.receive_inventory( authority.spell_preview( guest, preview ) );
+            REQUIRE( view.spell_overlay );
+            CHECK( view.spell_overlay->valid );
+            REQUIRE( view.spell_overlay->area.size() == 1 );
+            CHECK( view.spell_overlay->area.front() == neighbor );
+            const std::string request = R"({"sequence":1,"version":1,"token":0,"held_spell":true,"self_spell":"summon_eshaper_golem","x":)" +
+                                        std::to_string( center.x() ) + R"(,"y":)" + std::to_string( center.y() ) + "}";
+            REQUIRE( authority.interact( guest, request ) );
+            CHECK( guest.activity.coords.empty() );
+            REQUIRE( valid_peer_cast( guest, guest.activity ) );
+        }
+        caster.activity.moves_left = 0;
+        finish_spell_cast( caster );
+        CHECK_FALSE( caster.activity );
+        CHECK( caster.magic->available_mana() < 2000 );
+        int count = 0;
+        for( const auto &mon : get_creature_tracker().get_monsters_list() ) {
+            if( mon->type->id.str() == "mon_eshaper_golem" ) {
+                ++count;
+                CHECK( mon->get_summoner() == &caster );
+                CHECK( rl_dist( mon->pos_abs(), center ) == 1 );
+                CHECK( mon->pos_abs() != guest.pos_abs() );
+                CHECK( mon->pos_abs() != host.pos_abs() );
+            }
+        }
+        CHECK( count == 1 );
+    }
+    SECTION( "an explicit self blast cannot hit a teammate who arrives during wind-up" ) {
+        const bool host_casts = GENERATE( false, true );
+        auto &caster = host_casts ? host : guest;
+        auto &other = host_casts ? guest : host;
+        const auto site = caster.pos_bub();
+        const spell_id blast( "fireball" );
+        caster.magic->learn_spell( blast, caster, true );
+        auto &known = caster.magic->get_spell( blast );
+        known.set_level( caster, 20 );
+        caster.magic->set_mana( 1500 );
+        other.setpos( here, site + point( 10, 0 ) );
+        REQUIRE( caster.cast_spell( known, false, site ) );
+        if( !host_casts ) {
+            REQUIRE( valid_peer_cast( caster, caster.activity ) );
+        }
+        other.setpos( here, site + point::west );
+        caster.activity.moves_left = 0;
+        const int hp = other.get_hp();
+        if( !host_casts ) {
+            CHECK_FALSE( valid_peer_cast( caster, caster.activity ) );
+        }
+        finish_spell_cast( caster );
+        CHECK_FALSE( caster.activity );
+        CHECK( caster.magic->available_mana() == 1500 );
+        CHECK( other.get_hp() == hp );
+        other.setpos( here, host_casts ? origin : origin + point::north );
+    }
+    SECTION( "a guest can sacrifice an allied monster but never the host" ) {
+        const spell_id conversion( "convert" );
+        guest.magic->learn_spell( conversion, guest, true );
+        guest.magic->set_mana( 2000 );
+        auto &known = guest.magic->get_spell( conversion );
+        known.set_level( guest, 10 );
+        guest.set_skill_level( known.skill(), 10 );
+        REQUIRE_FALSE( guest.cast_spell( known, false, host.pos_bub() ) );
+        CHECK_FALSE( guest.activity );
+        CHECK( guest.magic->available_mana() == 2000 );
+        const auto tile = origin + point( 3, 0 );
+        auto &ally = spawn_test_monster( "mon_zombie", tile );
+        ally.friendly = -1;
+        ally.realtime_next_decision = sim.time().action_time + std::chrono::seconds( 30 );
+        sim.step( std::chrono::milliseconds( 50 ), {} );
+        REQUIRE( ally.realtime_entity_id() );
+        REQUIRE( known.is_valid_target( guest, tile ) );
+        REQUIRE( guest.cast_spell( known, false, tile ) );
+        REQUIRE( valid_peer_cast( guest, guest.activity ) );
+        guest.activity.moves_left = 0;
+        finish_spell_cast( guest );
+        CHECK_FALSE( guest.activity );
+        CHECK( guest.has_amount( itype_id( "rune_animist" ), 1 ) );
+        CHECK_FALSE( host.has_amount( itype_id( "rune_animist" ), 1 ) );
+    }
+    SECTION( "a large spellbook survives room snapshot decoding" ) {
+        std::set<std::string> names;
+        for( const auto &type : spell_type::get_all() ) {
+            const spell known( type.id );
+            if( known.get_src().str() == "magiclysm" && peer_aimed_spell( known ) &&
+                known.range( guest ) > 0 ) {
+                names.insert( type.id.str() );
+            }
+            if( names.size() == 129 ) {
+                break;
+            }
+        }
+        REQUIRE( names.size() == 129 );
+        std::ostringstream data;
+        JsonOut out( data );
+        out.start_object();
+        out.member( "base", 0 );
+        out.member( "version", 1 );
+        out.member( "z", 0 );
+        out.member( "cells" );
+        out.start_array();
+        out.end_array();
+        out.member( "aimed_spells" );
+        out.start_array();
+        for( const auto &name : names ) {
+            guest.magic->learn_spell( spell_id( name ), guest, true );
+            out.start_array();
+            out.write( name );
+            out.write( guest.magic->get_spell( spell_id( name ) ).range( guest ) );
+            out.end_array();
+        }
+        out.end_array();
+        out.end_object();
+        const auto offers = peer_map::aimed_options( guest );
+        REQUIRE( offers.size() >= names.size() );
+        peer_map received;
+        REQUIRE( received.apply( data.str(), true ) );
+        CHECK( received.aimed_spells.size() == names.size() );
+        CHECK( received.aimed_spells.count( *names.rbegin() ) );
+    }
+    SECTION( "the native slow bleeding script uses the guest's own spell level" ) {
+        const int level = GENERATE( 0, 8, 15 );
+        const spell_id slow( "biomancer_slow_bleeding" );
+        guest.magic->learn_spell( slow, guest, true );
+        auto &known = guest.magic->get_spell( slow );
+        known.set_level( guest, level );
+        REQUIRE( peer_personal_spell( known ) );
+        known.cast_all_effects( guest, origin );
+        const efftype_id expected( level == 15 ? "effect_biomancer_slow_bleeding_03" :
+                                   level == 8 ? "effect_biomancer_slow_bleeding_02" :
+                                   "effect_biomancer_slow_bleeding_01" );
+        CHECK( guest.has_effect( expected ) );
+        CHECK_FALSE( host.has_effect( expected ) );
+    }
+    SECTION( "the guest's ground level satisfies the native tremorsense condition" ) {
+        const spell_id sense( "earthshaper_danger_sense" );
+        guest.magic->learn_spell( sense, guest, true );
+        auto &known = guest.magic->get_spell( sense );
+        known.set_level( guest, 5 );
+        REQUIRE( peer_personal_spell( known ) );
+        known.cast_all_effects( guest, origin );
+        CHECK( guest.has_effect( efftype_id( "effect_tremorsense" ) ) );
+        CHECK_FALSE( host.has_effect( efftype_id( "effect_tremorsense" ) ) );
+    }
+    SECTION( "an aimed polymorph observes the original monster's resistance" ) {
+        const bool resists = GENERATE( true, false );
+        const spell_id morph( "magus_baleful_polymorph" );
+        guest.magic->learn_spell( morph, guest, true );
+        guest.magic->set_mana( 2000 );
+        auto &known = guest.magic->get_spell( morph );
+        known.set_level( guest, 20 );
+        const auto tile = origin + point( 3, 0 );
+        auto &victim = spawn_test_monster( "mon_zombie", tile );
+        // The simulation assigns IDs to newly spawned monsters on its next scan.
+        victim.realtime_next_decision = sim.time().action_time + std::chrono::seconds( 30 );
+        sim.step( std::chrono::milliseconds( 50 ), {} );
+        REQUIRE( victim.realtime_entity_id() );
+        REQUIRE( victim.pos_bub() == tile );
+        victim.set_hp( resists ? 80 : 1 );
+        REQUIRE( guest.cast_spell( known, false, tile ) );
+        REQUIRE( valid_peer_cast( guest, guest.activity ) );
+        guest.activity.moves_left = 0;
+        finish_spell_cast( guest );
+        CHECK( victim.type->id.str() == ( resists ? "mon_zombie" : "mon_baleful_polymorph_frog" ) );
+        CHECK( guest.magic->available_mana() < 2000 );
+    }
+    SECTION( "the preview covers both damage cones without casting either" ) {
+        const spell_id cone( "ice_clave" );
+        guest.magic->learn_spell( cone, guest, true );
+        auto &known = guest.magic->get_spell( cone );
+        known.set_level( guest, 30 );
+        const auto tile = origin + point( 3, 0 );
+        const auto first = calculate_spell_effect_area( known, tile, guest );
+        auto combined = first;
+        include_spell_impacts( known, tile, guest, combined );
+        const auto followup = known.id()->additional_spells.front().get_spell( guest, known.get_effective_level() );
+        const auto second = calculate_spell_effect_area( followup, tile, guest );
+        REQUIRE_FALSE( second.empty() );
+        CHECK( std::includes( combined.begin(), combined.end(), first.begin(), first.end() ) );
+        CHECK( std::includes( combined.begin(), combined.end(), second.begin(), second.end() ) );
+        CHECK( combined.size() > first.size() );
+    }
+    SECTION( "a guest can mark and return without relocating the host" ) {
+        const spell mark( spell_id( "magus_teleport_mark" ) );
+        const spell recall( spell_id( "magus_word_of_recall" ) );
+        REQUIRE_FALSE( peer_recall_available( guest, recall ) );
+        mark.cast_all_effects( guest, origin );
+        REQUIRE( peer_recall_available( guest, recall ) );
+        CHECK_FALSE( peer_recall_available( host, recall ) );
+        guest.setpos( here, origin + point( 4, 0 ) );
+        REQUIRE( guest.pos_abs() != original );
+        recall.cast_all_effects( guest, guest.pos_bub() );
+        CHECK( guest.pos_abs() == original );
+    }
+    SECTION( "the phase door destination is chosen by the guest spell effect" ) {
+        const spell phase( spell_id( "phase_door" ) );
+        const scoped_rng_restore restore;
+        rng_get_engine().seed( 157 );
+        phase.cast_all_effects( guest, origin );
+        CHECK( guest.pos_abs() != original );
+        CHECK( rl_dist( original, guest.pos_abs() ) <= 8 );
+    }
+    SECTION( "the dimension door landing site is near the chosen tile" ) {
+        const spell door( spell_id( "dimension_door" ) );
+        const auto tile = origin + point( 9, 0 );
+        const scoped_rng_restore restore;
+        rng_get_engine().seed( 109 );
+        door.cast_all_effects( guest, tile );
+        CHECK( guest.pos_abs() != original );
+        CHECK( rl_dist( here.get_abs( tile ), guest.pos_abs() ) <= door.aoe( guest ) + 1 );
+    }
+    SECTION( "targeted script receives the victim and the actual caster" ) {
+        const spell_id grasp( "ethereal_grasp" );
+        guest.magic->learn_spell( grasp, guest, true );
+        const auto tile = origin + point( 4, 0 );
+        auto &victim = spawn_test_monster( "mon_zombie", tile );
+        guest.magic->get_spell( grasp ).cast_all_effects( guest, tile );
+        CHECK( victim.has_effect( efftype_id( "effect_ethereal_grasp" ) ) );
+        CHECK_FALSE( host.has_effect( efftype_id( "effect_ethereal_grasp" ) ) );
+        CHECK_FALSE( guest.has_effect( efftype_id( "effect_ethereal_grasp" ) ) );
+    }
+    CHECK( host.pos_abs() == host_position );
+}
+
+TEST_CASE( "spell_mouse_press_owns_only_the_original_gesture", "[mp_spell][spell_mouse]" )
+{
+    fp3d_spell_mode::gesture input;
+    CHECK( input.aiming( true, false, false ) );
+    input.sample( true, true, false );
+    CHECK_FALSE( input.aiming( true, true, false ) );
+    input.sample( false, true, true );
+    CHECK( input.weapon );
+    CHECK_FALSE( input.casting );
+    input.sample( false, false, false );
+    CHECK_FALSE( input.weapon );
+    input.sample( true, true, true );
+    input.sample( false, true, false );
+    CHECK( input.casting );
+    CHECK( input.aiming( false, true, true ) );
+    CHECK_FALSE( input.aiming( false, true, false ) );
+    CHECK_FALSE( input.aiming( false, false, true ) );
+    CHECK_FALSE( input.weapon );
+    input.sample( false, false, false );
+    CHECK_FALSE( input.casting );
+}
+
 TEST_CASE( "guest_aimed_spell_binds_the_visible_entity_until_payment", "[mp_job][mp_spell]" )
 {
     using namespace fp3d_multiplayer;
@@ -21140,6 +23596,34 @@ TEST_CASE( "guest_aimed_spell_binds_the_visible_entity_until_payment", "[mp_job]
         server.cells.begin()->second.remembered = true;
         CHECK_FALSE( server.interact( guest, request( entity ) ) );
         CHECK_FALSE( guest.activity );
+    }
+    SECTION( "a mouse release matches only its own cast even before the first pose" ) {
+        const auto held = request( entity );
+        REQUIRE( server.interact( guest, held.substr( 0, held.size() - 1 ) + R"(,"held_spell":true})" ) );
+        REQUIRE( guest.activity );
+        sim.step( 50ms, {} );
+        REQUIRE( sim.guest_attack_progress( remote ) );
+        CHECK( *sim.guest_attack_progress( remote ) > 0.f );
+        CHECK_FALSE( server.interact( guest, R"({"sequence":2,"release_spell":17})" ) );
+        REQUIRE( guest.activity );
+        REQUIRE( server.interact( guest, R"({"sequence":3,"hold_spell":1})" ) );
+        server.expire_spell( guest, false );
+        REQUIRE( guest.activity );
+        SECTION( "release" ) {
+            REQUIRE( server.interact( guest, R"({"sequence":4,"release_spell":1})" ) );
+        }
+        SECTION( "disconnect" ) {
+            server.expire_spell( guest, true );
+        }
+        SECTION( "missed holds" ) {
+            server.spell_deadline = {};
+            server.expire_spell( guest, false );
+        }
+        CHECK_FALSE( guest.activity );
+        CHECK_FALSE( server.interact( guest, R"({"sequence":4,"release_spell":1})" ) );
+        CHECK( guest.magic->available_mana() >= mana );
+        CHECK( monster.get_hp() == initial_hp );
+        CHECK_FALSE( host.magic->knows_spell( id ) );
     }
     SECTION( "the same entity remains visible" ) {
         REQUIRE( server.interact( guest, request( entity ) ) );
@@ -21582,7 +24066,8 @@ TEST_CASE( "guest_inserts_one_cell_into_the_offered_flashlight", "[mp_job][mp_ce
     guest.setpos( here, tile );
     guest.recalc_sight_limits();
     REQUIRE( guest.wear_item( item( itype_id( "backpack" ) ), false ) );
-    item_location lamp = guest.i_add( item( itype_id( "flashlight" ) ) );
+    const bool hacking_tool = GENERATE( false, true );
+    item_location lamp = guest.i_add( item( itype_id( hacking_tool ? "electrohack" : "flashlight" ) ) );
     item charged( itype_id( "medium_battery_cell" ) );
     charged.ammo_set( charged.ammo_default(), 56 );
     item_location cell = guest.i_add( charged );
@@ -21643,6 +24128,23 @@ TEST_CASE( "guest_inserts_one_cell_into_the_offered_flashlight", "[mp_job][mp_ce
             REQUIRE( lamp->magazine_current() );
             CHECK( lamp->ammo_remaining() == 56 );
             CHECK_FALSE( host.activity );
+            SECTION( "the device itself can eject its cell" ) {
+                inventory_snapshot devices;
+                server.next_request = {};
+                REQUIRE( devices.read( server.handle( guest, here, "open" ) ) );
+                const auto lamp_row = std::find_if( devices.details.begin(), devices.details.end(),
+                []( const auto &entry ) { return entry.id == 81702; } );
+                REQUIRE( lamp_row != devices.details.end() );
+                REQUIRE( lamp_row->removable_cell );
+                devices.request( lamp_row - devices.details.begin(), "eject_cell" );
+                server.next_request = {};
+                server.handle( guest, here, devices.pending );
+                CHECK_FALSE( lamp->magazine_current() );
+                return;
+            }
+            if( hacking_tool ) {
+                return;
+            }
             const auto offer = [&]( bool active ) {
                 inventory_snapshot view;
                 server.next_request = {};
@@ -21856,6 +24358,22 @@ TEST_CASE( "modern_inventory_local_disassembly_and_wielded_use", "[modern_invent
     }
     fp3d_inventory::operation action;
     std::string error;
+    SECTION( "charged electronics can be disassembled without unlocking" ) {
+        const override_option silent( "QUERY_DISASSEMBLE", "false" );
+        REQUIRE( who.wear_item( item( itype_id( "debug_backpack" ) ), false ) );
+        REQUIRE( who.i_add( item( itype_id( "screwdriver" ) ) ) );
+        item phone( itype_id( GENERATE( "smart_phone_locked", "smart_phone" ) ) );
+        phone.ammo_set( itype_id( "battery" ), 12 );
+        REQUIRE_FALSE( phone.empty() );
+        REQUIRE( fp3d_inventory::can_start_disassembly( phone ) );
+        who.set_wielded_item( phone );
+        action.kind = fp3d_inventory::operation_kind::disassemble;
+        action.items.emplace_back( who.get_wielded_item(), 1 );
+        const bool started = fp3d_inventory::execute( action, who, here, &error );
+        CAPTURE( live, error );
+        REQUIRE( started );
+        CHECK( who.activity.id().str() == "ACT_DISASSEMBLE" );
+    }
     SECTION( "disassemble the selected bundle" ) {
         const override_option silent( "QUERY_DISASSEMBLE", "false" );
         REQUIRE( who.wear_item( item( itype_id( "debug_backpack" ) ), false ) );
@@ -21878,6 +24396,53 @@ TEST_CASE( "modern_inventory_local_disassembly_and_wielded_use", "[modern_invent
         REQUIRE( fp3d_inventory::execute( action, who, here, &error ) );
         CHECK( who.get_wielded_item()->typeId() == itype_id( "baton-extended" ) );
     }
+}
+
+TEST_CASE( "guest_disassembles_charged_locked_phone", "[mp_job][mp_split]" )
+{
+    using namespace fp3d_multiplayer;
+    using namespace realtime;
+    using namespace std::chrono_literals;
+    clear_map();
+    clear_avatar();
+    clear_npcs();
+    set_time_to_day();
+    auto &here = get_map();
+    auto &host = get_avatar();
+    const tripoint_bub_ms tile( 64, 65, 0 );
+    host.setpos( here, tile + point::west );
+    avatar guest;
+    guest.set_body();
+    guest.normalize();
+    guest.setID( character_id( 81990 ) );
+    guest.name = "Tailor";
+    guest.setpos( here, tile );
+    guest.recalc_sight_limits();
+    REQUIRE( guest.wear_item( item( itype_id( "debug_backpack" ) ), false ) );
+    REQUIRE( guest.i_add( item( itype_id( "screwdriver" ) ) ) );
+    item phone( itype_id( "smart_phone_locked" ) );
+    phone.ammo_set( itype_id( "battery" ), 20 );
+    guest.set_wielded_item( phone );
+    here.build_map_cache( 0, true );
+    here.update_visibility_cache( 0 );
+    native_player_simulation sim( *g, here, host, get_creature_tracker(), get_weather(),
+                                  get_timed_events(), get_scent(), player_id{ 1 }, 30 );
+    const player_id remote{ 2 };
+    REQUIRE( sim.attach_guest( remote, guest, 0 ) );
+    const on_out_of_scope leave( [&] { sim.detach_guest( remote ); } );
+    inventory_session server;
+    inventory_snapshot panel;
+    REQUIRE( panel.read( server.handle( guest, here, "open" ) ) );
+    const auto found = std::find_if( panel.details.begin(), panel.details.end(), []( const auto &row ) {
+        return row.sprite == "smart_phone_locked";
+    } );
+    REQUIRE( found != panel.details.end() );
+    REQUIRE( ( found->actions & inventory_snapshot::detail::disassemble ) != 0 );
+    panel.request( found - panel.details.begin(), "disassemble" );
+    server.next_request = {};
+    server.handle( guest, here, panel.pending );
+    CHECK( guest.activity.id().str() == "ACT_DISASSEMBLE" );
+    CHECK_FALSE( host.activity );
 }
 
 TEST_CASE( "guest_disassembly_preserves_the_unselected_count", "[mp_job][mp_split]" )
@@ -27147,6 +29712,13 @@ TEST_CASE( "multiplayer_origin_and_strict_spawn_radius", "[direct_lobby][mp_spaw
     REQUIRE( remember_origin( dir, origin ) );
     REQUIRE( remember_origin( dir, boundary ) );
     CHECK( world_origin( dir ) == origin );
+    CHECK_FALSE( world_origin( dir, true ) );
+    REQUIRE( set_world_spawn( dir, boundary ) );
+    CHECK( world_origin( dir, true ) == boundary );
+    REQUIRE( remember_origin( dir, origin ) );
+    CHECK( world_origin( dir ) == boundary );
+    REQUIRE( set_world_spawn( dir, origin ) );
+    CHECK( world_origin( dir, true ) == origin );
     int visited = 0;
     const auto none = nearest_spawn( origin, [&]( const tripoint_abs_ms &p ) {
         ++visited;
@@ -27351,6 +29923,15 @@ TEST_CASE( "multiplayer_character_ownership_survives_rename_and_reopen", "[direc
     const auto saved = folder / "multiplayer";
     CHECK( std::distance( std::filesystem::directory_iterator( saved ),
                           std::filesystem::directory_iterator() ) == 4 );
+    CHECK_FALSE( delete_guest_character( dir, world, b.owner, a.id ) );
+    CHECK_FALSE( delete_guest_character( dir, fp3d_identity::uuid(), a.owner, a.id ) );
+    CHECK_FALSE( delete_guest_character( dir, world, a.owner, host.id ) );
+    CHECK_FALSE( delete_guest_character( dir, world, a.owner, "../" + a.id ) );
+    REQUIRE( delete_guest_character( dir, world, a.owner, a.id ) );
+    CHECK_FALSE( guest_character( dir, world, a.owner, a.id ) );
+    CHECK_FALSE( delete_guest_character( dir, world, a.owner, a.id ) );
+    CHECK( guest_character( dir, world, a.owner, second.id ) );
+    CHECK( guest_character( dir, world, b.owner, b.id ) );
 }
 
 TEST_CASE( "multiplayer_datagram_loss_excludes_duplicates_and_counts_missing_bursts",
@@ -27388,6 +29969,25 @@ TEST_CASE( "multiplayer_datagram_loss_excludes_duplicates_and_counts_missing_bur
     CHECK( peer.next_packet().empty() );
     CHECK( stats.late == 0 );
     CHECK( stats.received == 0 );
+}
+
+TEST_CASE( "direct_join_accepts_pasted_domain_and_explicit_port", "[mp_direct][nogame]" )
+{
+    for( const auto &input : { "frp-fun.com:54978", " tcp://frp-fun.com:54978\r\n",
+                               "https://frp-fun.com:54978/", "frp-fun.com:54978/" } ) {
+        const auto ep = fp3d_lan::parse_server( input, 27580 );
+        REQUIRE( ep );
+        CHECK( ep->ip == "frp-fun.com" );
+        CHECK( ep->port == 54978 );
+    }
+    for( const auto &bad : { "  ", "tcp://", "http://user@host:80", "host:10/path", "host:99999" } ) {
+        CHECK_FALSE( fp3d_lan::parse_server( bad, 27580 ) );
+    }
+}
+
+TEST_CASE( "realtime_menu_accepts_debug_action", "[mp_debug][nogame]" )
+{
+    CHECK( realtime::native_menu_action( ACTION_DEBUG ) );
 }
 
 TEST_CASE( "hybrid_binary_batches_are_bounded_and_complete", "[mp_channel][mp_hybrid]" )

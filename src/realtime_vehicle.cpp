@@ -1983,8 +1983,27 @@ void walk_in_vehicle( map &here, vehicle &veh, Character &you, double dx, double
         }
         return true;
     };
+    // Projecting a rider after a turn or boarding at a tile boundary can leave
+    // the body straddling a post. A straight stride towards a free seat/door
+    // would then fail every corner test. Spend that stride centering inside the
+    // current mount before proceeding. Never change mounts through an obstacle.
+    const auto toward_center = []( double value, double amount ) {
+        return value - std::clamp( value, -amount, amount );
+    };
     const int steps = std::max( 1, static_cast<int>( std::ceil( std::hypot( dx, dy ) / 0.05 ) ) );
     for( int step = 0; step < steps; ++step ) {
+        if( !clear( offset.forward + forward / steps, offset.right + right / steps ) ) {
+            if( std::abs( right ) > std::abs( forward ) && std::abs( offset.forward ) >= .2 &&
+                available( 0, right > 0 ? 1 : -1 ) >= 0 ) {
+                offset.forward = toward_center( offset.forward, std::abs( right ) / steps );
+                continue;
+            }
+            if( std::abs( forward ) > std::abs( right ) && std::abs( offset.right ) >= .2 &&
+                available( forward > 0 ? 1 : -1, 0 ) >= 0 ) {
+                offset.right = toward_center( offset.right, std::abs( forward ) / steps );
+                continue;
+            }
+        }
         if( clear( offset.forward + forward / steps, offset.right ) ) {
             offset.forward += forward / steps;
         }

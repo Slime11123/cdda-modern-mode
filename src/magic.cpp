@@ -1,4 +1,5 @@
 #include "magic.h"
+#include "magic_mana.h"
 #include "magic_spell_effect_helpers.h"
 #include "realtime_spell_study.h"
 
@@ -2321,8 +2322,8 @@ void spell::cast_all_effects( Creature &source, const tripoint_bub_ms &target ) 
             source.add_msg_if_player( sp.message() );
 
             if( sp.has_flag( spell_flag::RANDOM_TARGET ) ) {
-                if( const std::optional<tripoint_bub_ms> new_target = sp.random_valid_target( source,
-                        _self ? source.pos_bub() : target ) ) {
+                if( const auto new_target = realtime::spell_followup_target( *this, sp, source,
+                                            _self ? source.pos_bub() : target ) ) {
                     sp.cast_all_effects( source, *new_target );
                 }
             } else {
@@ -2361,8 +2362,8 @@ void spell::cast_extra_spell_effects( Creature &source, const tripoint_bub_ms &t
     for( const fake_spell &extra_spell : type->additional_spells ) {
         spell sp = extra_spell.get_spell( source, get_effective_level() );
         if( sp.has_flag( spell_flag::RANDOM_TARGET ) ) {
-            if( const std::optional<tripoint_bub_ms> new_target = sp.random_valid_target( source,
-                    extra_spell.self ? source.pos_bub() : target ) ) {
+            if( const auto new_target = realtime::spell_followup_target( *this, sp, source,
+                                        extra_spell.self ? source.pos_bub() : target ) ) {
                 sp.cast_all_effects( source, *new_target );
             }
         } else {
@@ -2686,13 +2687,53 @@ int known_magic::max_mana( const Character &guy ) const
     return guy.calculate_by_enchantment( unaugmented_mana, enchant_vals::mod::MAX_MANA, true );
 }
 
-void known_magic::update_mana( const Character &guy, float turns )
+static double adjusted_mana( const Character &who, int maximum )
+{
+    return who.calculate_by_enchantment( static_cast<double>( maximum ), enchant_vals::mod::REGEN_MANA );
+}
+
+double realtime::mana_per_second( const Character &who )
+{
+    return adjusted_mana( who, who.magic->max_mana( who ) ) / mana_full_seconds;
+}
+
+void realtime::recover_mana( Character &who, int seconds )
+{
+    if( seconds <= 0 ) {
+        return;
+    }
+    // Character variables survive saves and reconnects. Never bank a partial
+    // point at full mana, or round a small pool down to zero every second.
+    static const std::string key = "realtime_mana_fraction";
+    const auto *stored = who.maybe_get_value( key );
+    const int maximum = who.magic->max_mana( who );
+    const double rate = adjusted_mana( who, maximum ) / mana_full_seconds;
+    const double gain = rate * seconds + ( stored ? stored->dbl() : 0.0 );
+    const double whole = std::trunc( gain + std::copysign( 1e-9, gain ) );
+    const double total = who.magic->available_mana() + whole;
+    const int value = static_cast<int>( std::clamp( total, 0.0, static_cast<double>( std::max( 0, maximum ) ) ) );
+    who.magic->set_mana( value );
+    if( ( value == maximum && gain >= 0 ) || ( value == 0 && gain <= 0 ) ||
+        std::abs( gain - whole ) < 1e-9 ) {
+        if( stored ) {
+            who.remove_value( key );
+        }
+    } else {
+        who.set_value( key, gain - whole );
+    }
+}
+
+int mana_recovery( const Character &guy, int maximum, float turns )
 {
     // mana should replenish in 8 hours.
     const double full_replenish = to_turns<double>( 8_hours );
     const double ratio = turns / full_replenish;
-    mod_mana( guy, std::floor( ratio * guy.calculate_by_enchantment( static_cast<double>( max_mana(
-                                   guy ) ), enchant_vals::mod::REGEN_MANA ) ) );
+    return std::floor( ratio * adjusted_mana( guy, maximum ) );
+}
+
+void known_magic::update_mana( const Character &guy, float turns )
+{
+    mod_mana( guy, mana_recovery( guy, max_mana( guy ), turns ) );
 }
 
 std::vector<spell_id> known_magic::spells() const

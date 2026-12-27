@@ -51,7 +51,7 @@ std::optional<target> ray( const fp3d_snapshot::scene_snapshot &scene, float yaw
                            fp3d_camera::offset offset = {}, float max_reach = 6.0f,
                            float screen_x = 0.0f, float screen_y = 0.0f, float aspect = 1.0f,
                            bool camera_facing_sprites = false, bool current_storey_only = false,
-                           float open_structure_opacity = 1.f );
+                           float open_structure_opacity = 1.f, bool dialogue_pick = false );
 
 // Current-floor fallback for a faded overhead view. Never queries native
 // part_displayed(), which may choose a roof absent from the visible geometry.

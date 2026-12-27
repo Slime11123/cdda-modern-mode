@@ -953,7 +953,50 @@ inline SDL_Texture *load( SDL_Renderer *renderer )
     if( !io ) {
         return nullptr;
     }
-    SDL_Texture *texture = IMG_LoadTexture_IO( renderer, io, true );
+    SDL_Surface *sheet = IMG_Load_IO( io, true );
+    if( !sheet ) {
+        return nullptr;
+    }
+    // Pain: squeezed eyes, clenched teeth and a red stress mark.
+    constexpr char pain[18][19] = {
+        ".......####.....r.",
+        ".....##yyyy##..rr.",
+        "...##ywwyyyyy#rrr.",
+        "..#ywwyyyyyyr#rr..",
+        "..#wyyyyyyyr#rrr#.",
+        ".#yy##yyyyyyrr##o#",
+        ".#yyy##yyyyyr##yo#",
+        ".#yyyy##yyyy##yyo#",
+        ".#yy###yyyyyy###o#",
+        ".#yoyyyyooyyyyyor#",
+        ".#oooyy####yyooor#",
+        "..#oo##wwww##oor#.",
+        "..#oo#wwwwww#oor#.",
+        "...#o########or#..",
+        "....#ooooooorr#...",
+        ".....##rrrrr##....",
+        ".......#####......",
+        ".................."
+    };
+    const SDL_Rect slot{ cell, 0, cell, cell };
+    SDL_FillSurfaceRect( sheet, &slot, SDL_MapSurfaceRGBA( sheet, 0, 0, 0, 0 ) );
+    for( int y = 0; y < 18; ++y ) {
+        for( int x = 0; x < 18; ++x ) {
+            const char pixel = pain[y][x];
+            if( pixel == '.' ) {
+                continue;
+            }
+            const SDL_Color color = pixel == '#' ? SDL_Color{ 50, 19, 27, 255 } :
+                                    pixel == 'w' ? SDL_Color{ 255, 248, 210, 255 } :
+                                    pixel == 'y' ? SDL_Color{ 255, 179, 73, 255 } :
+                                    pixel == 'o' ? SDL_Color{ 255, 114, 47, 255 } :
+                                    SDL_Color{ 240, 56, 47, 255 };
+            const SDL_Rect dot{ cell + 5 + x * 3, 5 + y * 3, 3, 3 };
+            SDL_FillSurfaceRect( sheet, &dot, SDL_MapSurfaceRGBA( sheet, color.r, color.g, color.b, color.a ) );
+        }
+    }
+    SDL_Texture *texture = SDL_CreateTextureFromSurface( renderer, sheet );
+    SDL_DestroySurface( sheet );
     if( texture ) {
         SDL_SetTextureScaleMode( texture, SDL_SCALEMODE_NEAREST );
     }

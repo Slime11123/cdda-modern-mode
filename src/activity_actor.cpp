@@ -52,6 +52,7 @@
 #include "craft_command.h"
 #include "creature.h"
 #include "creature_tracker.h"
+#include "realtime_spell_choice.h"
 #include "crafting.h"
 #include "realtime_collision.h"
 #include "realtime_regions.h"
@@ -92,6 +93,7 @@
 #include "itype.h"
 #include "iuse.h"
 #include "iuse_actor.h"
+#include "magic.h"
 #include "json.h"
 #include "magic_enchantment.h"
 #include "map.h"
@@ -5228,8 +5230,12 @@ bool consume_activity_actor::supports_realtime_consumption( const item &target,
         const std::string &method )
 {
     if( !( target.is_food() || target.is_medication() ) || target.is_container() ||
-        target.is_craft() || !target.get_comestible()->tool.is_null() ) {
+        target.is_craft() ) {
         return false;
+    }
+    if( !target.get_comestible()->tool.is_null() ) {
+        return ( method.empty() || method == "cast_spell" ) && get_creature_tracker().continuous_projection() &&
+               realtime::magic_injection( target );
     }
     const auto &uses = target.type->use_methods;
     if( uses.empty() ) {
@@ -5241,6 +5247,9 @@ bool consume_activity_actor::supports_realtime_consumption( const item &target,
         return false;
     }
     const auto &use = *uses.begin();
+    if( use.first == "cast_spell" ) {
+        return get_creature_tracker().continuous_projection() && realtime::personal_magic_food( target );
+    }
     // The three native alcohol effects only modify the drinker and consume
     // one charge. They never open a target picker or a confirmation dialog.
     if( target.is_food() && target.get_comestible()->comesttype == "DRINK" &&
@@ -5285,6 +5294,16 @@ static bool valid_dose_tool( const Character &who, const item_location &tool,
 std::optional<std::vector<item_location>> realtime::dose_tools( Character &who, const item &dose )
 {
     std::vector<item_location> result;
+    if( magic_injection( dose ) ) {
+        const auto &syringe = dose.get_comestible()->tool;
+        for( const auto &loc : who.all_items_loc() ) {
+            if( valid_dose_tool( who, loc, syringe, 1 ) && loc->is_owned_by( who, true ) ) {
+                result.push_back( loc );
+                return result;
+            }
+        }
+        return std::nullopt;
+    }
     const auto *drug = dose_requirements( dose );
     if( !drug || ( drug->tools_needed.empty() && drug->charges_needed.empty() ) ) {
         return result;
@@ -5421,6 +5440,12 @@ static bool consumable_available( const Character &who, const item_location &foo
     if( !pocket->will_spill_if_unsealed() ) {
         return true;
     }
+    // Open cups and tins can contain solid food. Do not treat those servings
+    // as loose liquid, or allow a different stack to spill when unsealing.
+    if( who.is_avatar() && pocket->size() == 1 && food->is_food() &&
+        food->made_of( phase_id::SOLID ) && !food->has_own_flag( flag_FROZEN ) ) {
+        return true;
+    }
     // consume() removes the last serving before handling the opened pocket.
     // A partially full, open vessel must remain upright throughout the job.
     return who.is_avatar() && food->is_food() && food->made_of( phase_id::LIQUID ) &&
@@ -5436,6 +5461,9 @@ bool realtime::npc_consumable( const npc &who, const item_location &source )
         return false;
     }
     // NPC food selection does not run the timed tool-binding path.
+    if( source->type->can_use( "cast_spell" ) ) {
+        return false;
+    }
     if( const auto *drug = dose_requirements( *source );
         drug && ( !drug->tools_needed.empty() || !drug->charges_needed.empty() ) ) {
         return false;
@@ -5498,6 +5526,13 @@ void consume_activity_actor::start( player_activity &act, Character &guy )
             return;
         }
         act.moves_total = to_moves<int>( guy.get_consume_time( food ) );
+        if( realtime::personal_magic_food( food ) ) {
+            // A single interruptible action must still respect long rituals
+            // such as Twisted Restoration. The item actor times its base spell.
+            const auto &method = static_cast<const cast_spell_actor &>(
+                                     *food.type->get_use( "cast_spell" )->get_actor_ptr() );
+            act.moves_total = std::max( act.moves_total, spell( method.item_spell ).casting_time( guy ) );
+        }
         act.moves_left = act.moves_total;
         return;
     }
@@ -6134,6 +6169,12 @@ bool realtime::would_spill_on_stow( const item &object )
     }
     for( const item_pocket *pocket : object.get_all_standard_pockets() ) {
         if( !pocket->empty() && pocket->will_spill() ) {
+            // Keep the cup and a single solid food stack together. Frozen
+            // liquids, loose liquids and mixed contents retain spill protection.
+            if( pocket->size() == 1 && pocket->front().is_food() &&
+                pocket->front().made_of( phase_id::SOLID ) && !pocket->front().has_own_flag( flag_FROZEN ) ) {
+                continue;
+            }
             return true;
         }
     }

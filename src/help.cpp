@@ -181,10 +181,16 @@ std::string help::format_message( std::string text )
         }
         const std::string action = text.substr( position + 7, end - position - 7 );
         const size_t separator = action.find( ':' );
+#if defined(TILES) && defined(ENABLE_FP3D)
+        const std::string keys = separator == std::string::npos ?
+                                 survival_guide::world_binding( action ) :
+                                 survival_guide::binding_text( action.substr( 0, separator ), action.substr( separator + 1 ) );
+#else
         const std::string keys = separator == std::string::npos ?
                                  press_x( look_up_action( action ), "", "", _( "Unbound" ) ) :
                                  input_context( action.substr( 0, separator ), keyboard_mode::keycode )
                                  .press_x( action.substr( separator + 1 ), "", "", _( "Unbound" ) );
+#endif
         const std::string replacement = colorize( keys, c_light_blue );
         text.replace( position, end - position + 1, replacement );
         position += replacement.size();

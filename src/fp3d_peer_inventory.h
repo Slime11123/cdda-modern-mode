@@ -1,5 +1,7 @@
 #pragma once
 
+#include "fp3d_spell_mode.h"
+
 #include <chrono>
 #include <array>
 #include "color.h"
@@ -387,6 +389,9 @@ struct inventory_snapshot {
     action_id local_menu = ACTION_NULL;
     action_id focus_setting = ACTION_NULL;
     std::vector<mod_id> room_mods;
+    fp3d_spell_mode::book spell_book;
+    std::string spell_search;
+    bool favorite_spells_only = false;
     std::optional<panel_action> activity_choice;
     std::string activity_error;
     std::vector<fp3d_inventory::placement_tile> placements;
@@ -405,6 +410,7 @@ struct inventory_snapshot {
         bool favorites_only = false;
         recipe_id selected;
         int batch = 1;
+        bool craftable_only = false;
     } filters;
     // A request selects a row from an authority-issued catalogue, then a site from that preview.
     std::vector<fp3d_construction::project> build_catalogue;
@@ -416,6 +422,7 @@ struct inventory_snapshot {
     int morale_level = 0;
     // Derived locally from already authorized tiles, never from the host's minimap.
     observed_minimap minimap;
+    std::vector<std::string> earned_achievements;
     std::map<std::string, int> kills;
     std::vector<std::string> zone_names;
     std::vector<std::string> faction_names;
@@ -425,6 +432,8 @@ struct inventory_snapshot {
     void build_request( int project, int site = -1, const fp3d_construction::peer_decision &choice = {} );
     bool read_build( const std::string &payload );
     bool catalogue_loaded = false;
+    int craftable_batch = 0;
+    std::set<recipe_id> craftable;
     std::vector<fp3d_crafting::entry> recipes;
     std::set<recipe_id> favorites;
     recipe_id preview;
@@ -502,7 +511,7 @@ struct inventory_snapshot {
     int page = 0;
     int more_section = 0;
     bool shows_health() const {
-        return page == 1 || ( page >= 7 && page <= 11 );
+        return page == 1 || ( page >= 7 && page <= 11 ) || page == 13;
     }
     tree_preferences tree;
     std::string tree_pending;
@@ -586,6 +595,10 @@ struct inventory_snapshot {
     std::uint64_t corpse_menu_item = 0;
     std::string keg_contents;
     bool keg_drinkable = false;
+    std::string terminal_name;
+    std::vector<std::string> terminal_options;
+    bool water_source = false;
+    void terminal_request( int choice );
     bool keg_empty = false;
     void drink_from_keg();
     void track( int id );
@@ -593,6 +606,8 @@ struct inventory_snapshot {
     void lesson( int id, const std::string &skill, bool teach,
                  const std::vector<int> &classmates = {} );
     void order( int id, npc_orders::kind command );
+    void pickup_selection( const fp3d_inventory::model &panel, size_t anchor,
+                           const std::set<size_t> &selected );
     void pickup_many( const std::vector<size_t> &indices, bool haul = false );
     fp3d_hud::data sidebar;
     std::vector<std::pair<std::string, std::string>> history;
@@ -664,6 +679,8 @@ struct inventory_snapshot {
         bool more_study = false;
         int pour_page = 0;
         bool more_pours = false;
+        bool removable_cell = false;
+        bool dirty = false;
         std::vector<int> cell_targets{};
         struct study_option {
             std::string title;

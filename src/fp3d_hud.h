@@ -124,6 +124,12 @@ struct data {
     std::string weapon_mode;
     std::vector<message_entry> messages;
     std::vector<status_entry> status_entries;
+    struct mana_pool {
+        int current;
+        int maximum;
+    };
+    std::optional<mana_pool> mana;
+    void append_mana( int current, int maximum );
     struct effect_icon {
         std::string tile_id;
         std::string label;

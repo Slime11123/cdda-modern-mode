@@ -7,6 +7,9 @@
 #include "realtime_survey.h"
 #include "realtime_spell_study.h"
 #include "realtime_spell_cast.h"
+#include "realtime_spell_choice.h"
+#include "catacharset.h"
+#include "fp3d_ui_language.h"
 #include "fp3d_targeted_bionic.h"
 #include "scoped_crafter.h"
 #include "realtime_sight.h"
@@ -79,6 +82,7 @@
 #include "iuse.h"
 #include "iuse_actor.h"
 #include "magic.h"
+#include "magic_ter_furn_transform.h"
 #include "make_static.h"
 #include "map.h"
 #include "map_iterator.h"
@@ -3843,7 +3847,13 @@ void activity_handlers::tree_communion_do_turn( player_activity *act, Character 
 
 static bool needs_spell_payment( const spell &sp )
 {
-    return sp.energy_source() == magic_energy_type::hp ||
+    const std::string id = sp.id().str();
+    return id == "animist_slow_food_rotting_spell" || id == "earthshaper_repair_metal_stone" ||
+           id == "kelvinist_heat_food" || id == "magus_diamond_imbuement" ||
+           id == "technomancer_create_ups_connection" || id == "druid_disinfectant" ||
+           id == "druid_summon_brambles" || id == "eshaper_spawn_tools" ||
+           id == "mag_open_beetle_ball_large" || id == "translocate_self" ||
+           sp.energy_source() == magic_energy_type::hp ||
            ( sp.has_components() && ( !sp.components().get_components().empty() ||
                                       !sp.components().get_tools().empty() ) );
 }
@@ -3851,20 +3861,321 @@ static bool needs_spell_payment( const spell &sp )
 // Validate the entire tree before charging the player. Every secondary
 // effect must be bound to the caster. Bound depth and total work separately
 // so cycles and repeated branches cannot expand indefinitely.
+// Only these Magiclysm attacks are beneficial to another player. A generic
+// "ally" tag also occurs on destructive spells and is insufficient on its own.
+static bool party_enchantment( const spell &sp )
+{
+    if( sp.get_src().str() != "magiclysm" || sp.id()->effect_name != "attack" ||
+        !sp.is_valid_target( spell_target::self ) || !sp.is_valid_target( spell_target::ally ) ||
+        sp.is_valid_target( spell_target::hostile ) || sp.is_valid_target( spell_target::ground ) ||
+        sp.id()->field || sp.has_flag( spell_flag::SWAP_POS ) ||
+        sp.has_flag( spell_flag::RANDOM_TARGET ) || sp.has_flag( spell_flag::IGNITE_FLAMMABLE ) ) {
+        return false;
+    }
+    const std::string id = sp.id().str();
+    return ( id == "biomancer_cure_disease_minor_actual_effect" &&
+             sp.effect_data() == "effect_biomancer_cure_disease_minor" ) ||
+           ( id == "light_healing" && sp.effect_data().empty() ) ||
+           ( id == "bless" && sp.effect_data() == "bless" ) ||
+           ( id == "windrun" && sp.effect_data() == "enchant_windrun" ) ||
+           ( id == "magus_ranged_increase" && sp.effect_data() == "effect_magus_ranged_increase" );
+}
+
+bool realtime::peer_monster_spell( const spell &sp )
+{
+    const auto &effect = sp.id()->effect_name;
+    if( sp.get_src().str() != "magiclysm" || sp.has_flag( spell_flag::SWAP_POS ) ) {
+        return false;
+    }
+    if( effect == "targeted_polymorph" ) {
+        return sp.has_flag( spell_flag::POLYMORPH_GROUP ) ?
+               MonsterGroupManager::isValidMonsterGroup( mongroup_id( sp.effect_data() ) ) :
+               mtype_id( sp.effect_data() ).is_valid();
+    }
+    if( effect == "attack" ) {
+        // An allied summon is a valid sacrifice. A player or NPC never is.
+        const std::string id = sp.id().str();
+        return id == "life_detonation" || id == "convert" || id == "devour";
+    }
+    return effect == "charm_monster" || effect == "banishment" || effect == "mod_moves";
+}
+
+static bool peer_dash( const spell &sp )
+{
+    if( sp.effect() != "dash" || sp.get_src().str() != "magiclysm" ||
+        sp.shape() != spell_shape::cone ) {
+        return false;
+    }
+    const std::string id = sp.id().str();
+    return id == "shocking_dash" || id == "nitro_boost" || id == "gravity_mage_leap";
+}
+
+static bool vortex_spell( const spell &sp )
+{
+    return sp.has_flag( spell_flag::WONDER ) && sp.get_src().str() == "magiclysm" &&
+           sp.id().str() == "voidmage_horizon_vortex" && sp.effect() == "attack" &&
+           !sp.id()->additional_spells.empty();
+}
+
+static bool random_followup( const spell &parent, const spell &child )
+{
+    if( parent.get_src().str() != "magiclysm" || child.get_src().str() != "magiclysm" ||
+        parent.effect() != "attack" || child.effect() != "attack" ||
+        !child.is_valid_target( spell_target::hostile ) || !child.has_flag( spell_flag::RANDOM_TARGET ) ||
+        child.has_flag( spell_flag::RANDOM_AOE ) || child.has_flag( spell_flag::SWAP_POS ) ||
+        child.has_flag( spell_flag::WONDER ) ) {
+        return false;
+    }
+    const std::string from = parent.id().str();
+    const std::string to = child.id().str();
+    if( vortex_spell( parent ) ) {
+        static const std::set<std::string> effects = {
+            "horizon_vortex_fire", "horizon_vortex_acid", "horizon_vortex_bash", "horizon_vortex_nether",
+            "horizon_vortex_cold", "horizon_vortex_cut", "horizon_vortex_electric", "horizon_vortex_stab"
+        };
+        return effects.count( to ) && child.id()->additional_spells.empty();
+    }
+    return ( from == "missile_volley" && to == "mana_bolt_random" &&
+             child.id()->additional_spells.empty() ) ||
+           ( from == "shocking_lash" && to == "shocking_lash_2" ) ||
+           ( child.has_flag( spell_flag::RANDOM_CRITTER ) &&
+             ( ( from == "storm_chain_master" && to == "storm_chain_1" ) ||
+               ( from == "storm_chain_1" && to == "storm_chain_2" ) ||
+               ( from == "storm_chain_2" && to == "storm_chain_3" ) ) );
+}
+
+static bool peer_displacement( const spell &sp )
+{
+    if( sp.get_src().str() != "magiclysm" || sp.shape() != spell_shape::blast ) {
+        return false;
+    }
+    const std::string id = sp.id().str();
+    return ( sp.effect() == "directed_push" && ( id == "golem_push" || id == "magus_far_hand_pull" ) ) ||
+           ( sp.effect() == "area_pull" && id == "gravitymage_graviton" );
+}
+
+static bool terrain_followup( const spell &parent, const spell &child )
+{
+    const std::string from = parent.id().str();
+    const std::string to = child.id().str();
+    if( child.effect() == "bash" ) {
+        return from == "earthshaper_pillar" && to == "earthshaper_pillar_side_effect";
+    }
+    return child.effect() == "ter_transform" && ter_furn_transform_id( child.effect_data() ).is_valid() &&
+           ( ( from == "quake" && to == "quake_transform" ) ||
+             ( from == "cause_rot" && to == "druid_cause_rot_terrain" ) ||
+             ( from == "immolate" && to == "immolate_transform" ) ||
+             ( from == "lava_bomb_main" && to == "lava_bomb_ter" ) );
+}
+
+// These follow-ups inherit the selected tile. Check each effect separately:
+// the clay focus belongs on the ground and the keeper buff targets only its species.
+static bool special_followup( const spell &parent, const spell &child )
+{
+    const std::string from = parent.id().str();
+    const std::string to = child.id().str();
+    if( from == "stormshaper_ionization" && to == "stormshaper_ionization_thunderclap" ) {
+        return child.effect() == "flashbang" && child.id()->additional_spells.empty();
+    }
+    if( child.effect() == "directed_push" ) {
+        return parent.effect() == "attack" && !child.has_flag( spell_flag::RANDOM_DAMAGE ) &&
+               ( ( from == "rock_blast" && to == "rock_blast_push" ) ||
+                 ( from == "frozen_winds" && to == "frozen_winds_push" ) ||
+                 ( from == "immolate" && to == "immolate_push" ) );
+    }
+    if( from == "storm_shipwrecker" && to == "shipwrecker_push" ) {
+        return child.effect() == "area_push" && !child.is_valid_target( spell_target::self );
+    }
+    if( from == "vacuum_decompression" && to == "vacuum_decompression_pull" ) {
+        return child.effect() == "area_pull" && !child.is_valid_target( spell_target::self );
+    }
+    if( from == "gravitymage_graviton" && parent.effect() == "area_pull" ) {
+        return child.effect() == "attack" &&
+               ( to == "gravitymage_graviton_damage" || to == "gravitymage_graviton_centerdamage" );
+    }
+    if( from == "assassin_strike" && to == "assassin_teleport" ) {
+        return child.effect() == "short_range_teleport" && child.is_valid_target( spell_target::none ) &&
+               !child.has_flag( spell_flag::TARGET_TELEPORT ) && !child.has_flag( spell_flag::UNSAFE_TELEPORT );
+    }
+    if( from == "summon_golem_clay" && to == "summon_golem_focus" ) {
+        return parent.effect() == "summon" && child.effect() == "spawn_item" &&
+               !child.has_flag( spell_flag::SPAWN_GROUP ) && child.effect_data() == "golemcore" &&
+               itype_id( child.effect_data() ).is_valid();
+    }
+    if( from == "summon_keeper_of_the_glades" && to == "summon_keeper_of_the_glades_pet_effect" ) {
+        return parent.effect() == "summon" && child.effect() == "attack" && child.effect_data() == "pet" &&
+               child.id()->targeted_monster_ids == std::set<mtype_id>{ mtype_id( "mon_keeper_of_the_glades_shaman" ) };
+    }
+    if( from == "animist_magic_fissile" && to == "animist_radiation_bolt" ) {
+        return child.effect() == "emit" && child.effect_data() == "emit_rad_leak";
+    }
+    if( from == "biomancer_cure_disease_minor" && to == "biomancer_cure_disease_minor_actual_effect" ) {
+        return parent.effect() == "vomit" && party_enchantment( child );
+    }
+    if( from == "cleansingflame_hermes_heal" ) {
+        auto targets = child.id()->valid_targets;
+        targets.reset( spell_target::self );
+        return !targets.any() && !child.id()->field &&
+               ( ( to == "cleansingflame_hermes_burn" && child.effect() == "attack" ) ||
+                 ( to == "pain_split" && child.effect() == "pain_split" ) );
+    }
+    return false;
+}
+
 static bool peer_spell_tree( const spell &sp, int depth, int &remaining )
 {
+    const bool fog = depth == 1 && sp.id().str() == "stormshaper_cloak_fog_wonder" &&
+                     sp.get_src().str() == "magiclysm" && sp.has_flag( spell_flag::WONDER ) &&
+                     sp.effect() == "attack" && sp.id()->additional_spells.size() == 1;
     if( depth > 16 || remaining-- <= 0 || !realtime::peer_failure_scripts( sp.get_failure_eoc_ids() ) ||
-        sp.has_flag( spell_flag::WONDER ) ||
+        ( sp.has_flag( spell_flag::WONDER ) && !vortex_spell( sp ) && !fog ) ||
         ( sp.has_flag( spell_flag::SWAP_POS ) && ( depth || sp.id()->effect_name != "attack" ||
           sp.has_flag( spell_flag::RANDOM_TARGET ) ) ) ) {
         return false;
     }
     for( const fake_spell &extra : sp.id()->additional_spells ) {
-        if( !extra.self || !extra.id.is_valid() ||
-            ( extra.id->effect_name != "recover_energy" && extra.id->effect_name != "pain_split" ) ) {
+        if( !extra.id.is_valid() ) {
             return false;
         }
         const spell child( extra.id );
+        if( !depth && sp.get_src().str() == "magiclysm" && child.get_src().str() == "magiclysm" ) {
+            if( sp.id().str() == "crystallize_mana" && extra.id.str() == "mana_fatigue" &&
+                child.effect() == "attack" && child.effect_data() == "mana_fatigue" &&
+                child.is_valid_target( spell_target::self ) && !extra.id->field &&
+                extra.id->additional_spells.empty() && !child.has_flag( spell_flag::RANDOM_TARGET ) ) {
+                continue;
+            }
+            if( sp.id().str() == "stormshaper_cloak_of_frog" ) {
+                if( extra.id.str() == "stormshaper_cloak_frog_transform" && extra.self &&
+                    realtime::peer_spell_script( child ) && extra.id->additional_spells.empty() ) {
+                    continue;
+                }
+                if( extra.id.str() == "stormshaper_cloak_frog_summon_wonder" && !extra.self &&
+                    child.effect() == "attack" && child.has_flag( spell_flag::WONDER ) &&
+                    extra.id->additional_spells.size() == 1 ) {
+                    const auto &frog = extra.id->additional_spells.front();
+                    if( frog.id.str() != "stormshaper_cloak_frog_summon" || !frog.id.is_valid() ||
+                        !frog.id->additional_spells.empty() || frog.id->effect_name != "summon" ||
+                        !spell( frog.id ).has_flag( spell_flag::RANDOM_TARGET ) ||
+                        !spell( frog.id ).has_flag( spell_flag::SPAWN_GROUP ) ||
+                        spell( frog.id ).effect_data() != "GROUP_FROGS_CLOAK" ||
+                        spell( frog.id ).get_src().str() != "magiclysm" ) {
+                        return false;
+                    }
+                    continue;
+                }
+            }
+        }
+        if( fog ) {
+            auto targets = extra.id->valid_targets;
+            targets.reset( spell_target::ground );
+            if( extra.self || targets.any() || !child.is_valid_target( spell_target::ground ) ||
+                extra.id.str() != "stormshaper_cloak_fog_random" || child.get_src().str() != "magiclysm" ||
+                child.effect() != "attack" || !child.has_flag( spell_flag::RANDOM_TARGET ) ||
+                !extra.id->field || extra.id->field->id().str() != "fd_obscuring_fog" ||
+                !extra.id->additional_spells.empty() || !peer_spell_tree( child, depth + 1, remaining ) ) {
+                return false;
+            }
+            continue;
+        }
+        if( sp.has_flag( spell_flag::WONDER ) || child.has_flag( spell_flag::RANDOM_TARGET ) ) {
+            if( extra.self || !random_followup( sp, child ) || !peer_spell_tree( child, depth + 1, remaining ) ) {
+                return false;
+            }
+            continue;
+        }
+        if( !depth && extra.self && sp.id().str() == "stormshaper_cloak_of_fog" &&
+            sp.get_src().str() == "magiclysm" && child.get_src().str() == "magiclysm" &&
+            child.effect() == "attack" && child.is_valid_target( spell_target::self ) &&
+            ( ( extra.id.str() == "stormshaper_cloak_fog_emitter" &&
+                child.effect_data() == "effect_cloak_of_fog" && extra.id->additional_spells.empty() ) ||
+              ( extra.id.str() == "stormshaper_cloak_fog_wonder" && child.has_flag( spell_flag::WONDER ) ) ) ) {
+            if( !peer_spell_tree( child, depth + 1, remaining ) ) {
+                return false;
+            }
+            continue;
+        }
+        // Shocking Lash's self-only training effect inherits the target tile
+        // in the mod. Validate its script without changing that native behavior.
+        const bool training = sp.id().str() == "shocking_lash" && extra.id.str() == "eoc_evocation_setup" &&
+                              child.effect() == "effect_on_condition";
+        if( !extra.self && !training ) {
+            // Native extra effects inherit the original tile. A conjured bow
+            // can include its own quiver and arrows, never another character.
+            const bool sparks = depth == 1 && sp.id().str() == "magnetismmage_electrolaser_electro" &&
+                                extra.id.str() == "railgun_sparks";
+            if( ( depth && !sparks ) || sp.get_src().str() != "magiclysm" ||
+                child.get_src().str() != "magiclysm" || child.has_flag( spell_flag::RANDOM_AOE ) ||
+                child.has_flag( spell_flag::SWAP_POS ) || sp.has_flag( spell_flag::SWAP_POS ) ) {
+                return false;
+            }
+            const bool equipment = sp.effect() == "spawn_item" && child.effect() == "spawn_item" &&
+                                   sp.is_valid_target( spell_target::none ) && child.is_valid_target( spell_target::none ) &&
+                                   !child.has_flag( spell_flag::SPAWN_GROUP ) && itype_id( child.effect_data() ).is_valid();
+            const bool sacrifice = realtime::peer_monster_spell( sp ) && sp.is_valid_target( spell_target::ally );
+            const bool impact = sp.effect() == "attack" && ( sp.is_valid_target( spell_target::hostile ) ||
+                                sacrifice ) && ( child.effect() == "attack" || child.effect() == "mod_moves" ) &&
+                                ( child.is_valid_target( spell_target::hostile ) ||
+                                  ( sacrifice && child.is_valid_target( spell_target::ally ) ) );
+            if( ( !equipment && !impact && !terrain_followup( sp, child ) && !special_followup( sp, child ) ) ||
+                !peer_spell_tree( child, depth + 1, remaining ) ) {
+                return false;
+            }
+            continue;
+        }
+        if( depth == 0 && extra.self && sp.get_src().str() == "magiclysm" &&
+            child.get_src().str() == "magiclysm" && child.id()->additional_spells.empty() &&
+            !child.has_flag( spell_flag::RANDOM_AOE ) && !child.has_flag( spell_flag::SWAP_POS ) &&
+            child.shape() == spell_shape::blast ) {
+            const bool smoke = sp.id().str() == "assassin_strike" && extra.id.str() == "assassin_toxic_smoke" &&
+                               child.effect() == "attack" && child.id()->field && child.id()->field->id().str() == "fd_toxic_gas";
+            const bool cold = sp.id().str() == "kelvinist_extinguish_fire_spell" &&
+                              extra.id.str() == "kelvinist_extinguish_fire_emit_cold" &&
+                              child.effect() == "emit" && child.effect_data() == "emit_cold_air2_stream";
+            if( smoke || cold ) {
+                if( !peer_spell_tree( child, depth + 1, remaining ) ) {
+                    return false;
+                }
+                continue;
+            }
+        }
+        // Native hit_self follow-ups are evaluated on the caster even when
+        // the original creature has died. Keep non-local and scripted chains out.
+        if( depth == 0 && sp.get_src().str() == "magiclysm" && child.get_src().str() == "magiclysm" &&
+            sp.effect() == "attack" && child.shape() == spell_shape::blast &&
+            !child.has_flag( spell_flag::RANDOM_TARGET ) && !child.has_flag( spell_flag::RANDOM_AOE ) &&
+            !child.has_flag( spell_flag::SWAP_POS ) && !extra.id->field &&
+            !child.has_flag( spell_flag::IGNITE_FLAMMABLE ) ) {
+            const std::string parent = sp.id().str();
+            const std::string follow = extra.id.str();
+            auto targets = extra.id->valid_targets;
+            targets.reset( spell_target::self ).reset( spell_target::none );
+            const bool personal = child.effect() == "attack" && child.is_valid_target( spell_target::self ) &&
+                                  ( ( parent == "devour" && follow == "devour_healing" ) ||
+                                    ( parent == "dragon_boost" && follow == "health_recovery" ) ||
+                                    ( parent == "animist_mass_hiding_aoe" && follow == "animist_mass_hiding_self" ) ||
+                                    ( parent == "biomancer_visceral_projection" && follow == "biomancer_visceral_backlash" ) );
+            const bool grant = child.effect() == "spawn_item" && !child.has_flag( spell_flag::SPAWN_GROUP ) &&
+                               itype_id( child.effect_data() ).is_valid() &&
+                               ( ( parent == "convert" && follow == "create_rune_animist" ) ||
+                                 ( parent == "overcharge_eyes" && follow == "overcharge_burn" ) );
+            if( !targets.any() && ( personal || grant ) ) {
+                if( !peer_spell_tree( child, depth + 1, remaining ) ) {
+                    return false;
+                }
+                continue;
+            }
+        }
+        if( extra.id->effect_name == "effect_on_condition" ) {
+            auto targets = extra.id->valid_targets;
+            targets.reset( spell_target::self );
+            if( targets.any() || !extra.id->additional_spells.empty() ||
+                !realtime::peer_proficiency_effect( effect_on_condition_id( child.effect_data() ) ) ) {
+                return false;
+            }
+        } else if( extra.id->effect_name != "recover_energy" && extra.id->effect_name != "pain_split" ) {
+            return false;
+        }
         if( !child.is_valid_target( spell_target::self ) || child.has_flag( spell_flag::RANDOM_TARGET ) ||
             !peer_spell_tree( child, depth + 1, remaining ) ) {
             return false;
@@ -3882,7 +4193,9 @@ static bool supported_peer_spell( const spell &sp )
 bool realtime::peer_support_spell( const spell &sp )
 {
     const auto &effect = sp.id()->effect_name;
-    return effect == "recover_energy" || effect == "morale" || effect == "remove_effect";
+    return effect == "recover_energy" || effect == "morale" || effect == "remove_effect" ||
+           ( effect == "vomit" && sp.get_src().str() == "magiclysm" &&
+             sp.id().str() == "biomancer_cure_disease_minor" ) || party_enchantment( sp );
 }
 
 static bool peer_ground_effect( const spell &sp )
@@ -3892,7 +4205,26 @@ static bool peer_ground_effect( const spell &sp )
         return false;
     }
     const auto &effect = sp.id()->effect_name;
-    return effect == "attack" || effect == "morale" || effect == "remove_effect" ||
+    if( sp.get_src().str() == "magiclysm" ) {
+        const std::string id = sp.id().str();
+        if( effect == "summon_vehicle" ) {
+            return ( id == "summon_floating_disk" || id == "summon_magic_comcycle" ||
+                     id == "summon_magic_motorcycle" ) && sp.summon_vehicle_id().is_valid();
+        }
+        if( effect == "recharge_vehicle" ) {
+            return id == "technomancer_recharge_vehicle";
+        }
+    }
+    return peer_dash( sp ) || peer_displacement( sp ) || effect == "attack" ||
+           ( sp.id().str() == "gorgon_spell" && sp.get_src().str() == "magiclysm" && effect == "mod_moves" ) ||
+           effect == "morale" || effect == "remove_effect" ||
+           ( sp.get_src().str() == "magiclysm" && ( effect == "noise" ||
+             ( effect == "ter_transform" && ter_furn_transform_id( sp.effect_data() ).is_valid() ) ) ) ||
+           ( realtime::peer_spell_script( sp ) && sp.is_valid_target( spell_target::hostile ) &&
+             !sp.is_valid_target( spell_target::self ) && !sp.is_valid_target( spell_target::ally ) ) ||
+           ( effect == "short_range_teleport" && sp.get_src().str() == "magiclysm" &&
+             sp.has_flag( spell_flag::TARGET_TELEPORT ) && !sp.has_flag( spell_flag::UNSAFE_TELEPORT ) &&
+             sp.shape() == spell_shape::blast ) ||
            ( effect == "summon" && sp.shape() == spell_shape::blast &&
              ( sp.has_flag( spell_flag::SPAWN_GROUP ) ?
                MonsterGroupManager::isValidMonsterGroup( mongroup_id( sp.effect_data() ) ) :
@@ -3903,7 +4235,8 @@ static bool peer_target_effect( const spell &sp )
 {
     return peer_ground_effect( sp ) ||
            ( ( sp.is_valid_target( spell_target::hostile ) || sp.is_valid_target( spell_target::ally ) ) &&
-             ( realtime::peer_support_spell( sp ) || sp.id()->effect_name == "attack" ) &&
+             ( realtime::peer_support_spell( sp ) || sp.id()->effect_name == "attack" ||
+               realtime::peer_monster_spell( sp ) || peer_displacement( sp ) ) &&
              supported_peer_spell( sp ) );
 }
 
@@ -3922,8 +4255,29 @@ bool realtime::peer_random_spell( const spell &sp )
     return sp.has_flag( spell_flag::RANDOM_TARGET ) && peer_target_effect( sp );
 }
 
+bool realtime::peer_centered_spell( const Character &who, const spell &sp )
+{
+    if( sp.get_src().str() != "magiclysm" || sp.shape() != spell_shape::blast ||
+        sp.has_flag( spell_flag::SWAP_POS ) || sp.has_flag( spell_flag::RANDOM_TARGET ) ) {
+        return false;
+    }
+    const auto &effect = sp.id()->effect_name;
+    if( effect != "attack" && effect != "summon" && effect != "noise" && effect != "ter_transform" &&
+        !peer_displacement( sp ) ) {
+        return sp.id().str() == "magus_push_nearby_enemies_back" && sp.range( who ) <= 0 &&
+               peer_spell_script( sp ) && supported_peer_spell( sp );
+    }
+    return !peer_support_spell( sp ) && !peer_monster_spell( sp ) &&
+           ( sp.is_valid_target( spell_target::self ) || sp.is_valid_target( spell_target::none ) ||
+             sp.range( who ) <= 0 ) && peer_aimed_spell( sp );
+}
+
 static std::string spell_ground_key( const map &here, const tripoint_bub_ms &tile )
 {
+    if( const auto vp = here.veh_at( tile ) ) {
+        return "vehicle:" + std::to_string( vp->vehicle().realtime_entity_id ) + "/" +
+               std::to_string( vp->part_index() );
+    }
     return "ground:" + here.ter( tile ).id().str() + "/" + here.furn( tile ).id().str();
 }
 
@@ -3934,17 +4288,31 @@ static bool peer_spell_area_valid( Character &who, const spell &sp, const tripoi
     if( sp.id()->effect_name == "recover_energy" ) {
         return true; // Native recovery affects the selected character only.
     }
+    if( peer_dash( sp ) ) {
+        return !realtime::spell_dash_path( who, tile ).empty();
+    }
     map &here = get_map();
     auto area = calculate_spell_effect_area( sp, tile, who );
-    if( area.empty() || !area.count( tile ) ) {
+    // For a point-blank blast the centre is an origin, not necessarily a
+    // legal victim. The native footprint already filters each affected tile.
+    const bool centered = tile == who.pos_bub() && realtime::peer_centered_spell( who, sp );
+    if( !centered && !area.count( tile ) ) {
         return false;
     }
     if( sp.id()->effect_name == "summon" ) {
         filter_peer_summon_sites( sp, tile, area );
         return !area.empty();
     }
+    include_spell_impacts( sp, tile, who, area );
+    const auto &extras = sp.id()->additional_spells;
+    const bool terrain = sp.effect() == "ter_transform" ||
+                         std::any_of( extras.begin(), extras.end(), []( const fake_spell &extra ) {
+        return extra.id.is_valid() && ( extra.id->effect_name == "ter_transform" ||
+                                       extra.id->effect_name == "bash" );
+    } );
     for( const auto &p : area ) {
-        if( !here.inbounds( p ) || p.z() != tile.z() ) {
+        if( !here.inbounds( p ) || p.z() != tile.z() ||
+            ( terrain && here.veh_at( p ) ) ) {
             return false;
         }
         const auto *body = get_creature_tracker().creature_at<Character>( p );
@@ -3954,6 +4322,43 @@ static bool peer_spell_area_valid( Character &who, const spell &sp, const tripoi
         }
     }
     return true;
+}
+
+std::optional<tripoint_bub_ms> realtime::spell_followup_target( const spell &parent,
+        const spell &child, Creature &source, const tripoint_bub_ms &origin )
+{
+    avatar *who = source.as_avatar();
+    if( !who || !get_creature_tracker().continuous_projection() || online_guests().empty() ||
+        !random_followup( parent, child ) ) {
+        return child.random_valid_target( source, origin );
+    }
+    // The jump radius is measured from the previous hit. The spell's native
+    // line, if any, is drawn from the caster. Never roll a hop in the preview.
+    map &here = get_map();
+    const auto area = random_spell_targets( child, source, origin );
+    std::vector<tripoint_bub_ms> choices( area.begin(), area.end() );
+    std::shuffle( choices.begin(), choices.end(), rng_get_engine() );
+    for( const auto &p : choices ) {
+        const Creature *victim = get_creature_tracker().creature_at( p );
+        bool safe = p.z() == who->posz() && here.inbounds( p ) && victim && !victim->is_avatar() &&
+                    !victim->is_dead_state() && !victim->is_hallucination() && who->sees( here, *victim ) &&
+                    peer_spell_area_valid( *who, child, p );
+        if( safe && child.shape() == spell_shape::line ) {
+            // Target masks may omit the player even when electricity would
+            // pass across their tile. Check the full unfiltered line width.
+            for( const auto &step : child.effect_area( who->pos_bub(), p, *who ) ) {
+                const auto *body = get_creature_tracker().creature_at<Character>( step );
+                if( body && body != who && body->is_avatar() ) {
+                    safe = false;
+                    break;
+                }
+            }
+        }
+        if( safe ) {
+            return p;
+        }
+    }
+    return std::nullopt;
 }
 
 // Fixed casts keep their original binding. Random casts have no binding
@@ -3968,11 +4373,17 @@ static bool peer_target_valid( Character &who, const spell &sp, const tripoint_b
     }
     const auto *other = get_creature_tracker().creature_at( tile );
     if( !other ) {
-        return peer_ground_effect( sp ) && !here.veh_at( tile ) &&
+        const auto vp = here.veh_at( tile );
+        const bool recharge = sp.effect() == "recharge_vehicle";
+        if( recharge != static_cast<bool>( vp ) || ( vp && !vp->vehicle().realtime_entity_id ) ) {
+            return false;
+        }
+        return peer_ground_effect( sp ) &&
                ( !binding || *binding == spell_ground_key( here, tile ) ) &&
                sp.is_valid_target( who, tile ) && ( !check_area || peer_spell_area_valid( who, sp, tile ) );
     }
-    if( sp.id()->effect_name == "summon" || other == &who || other->is_dead_state() ||
+    if( sp.id()->effect_name == "summon" || ( realtime::peer_monster_spell( sp ) && !other->is_monster() ) ||
+        other == &who || other->is_dead_state() ||
         other->is_hallucination() ||
         !other->realtime_entity_id() || ( binding && *binding != std::to_string( other->realtime_entity_id() ) ) ||
         !who.sees( here, *other ) || !sp.is_valid_target( who, tile ) ) {
@@ -4000,7 +4411,8 @@ static bool peer_target_valid( Character &who, const spell &sp, const tripoint_b
                                 !realtime::peer_support_spell( sp ) ) ) {
         return false;
     }
-    if( ( sp.id()->effect_name == "recover_energy" || sp.id()->effect_name == "morale" ) &&
+    if( ( sp.id()->effect_name == "recover_energy" || sp.id()->effect_name == "morale" ||
+          sp.id()->effect_name == "vomit" ) &&
         !other->is_avatar() && !other->is_npc() ) {
         return false;
     }
@@ -4044,6 +4456,200 @@ static std::optional<tripoint_bub_ms> peer_random_target( Character &who, const 
     return std::nullopt;
 }
 
+bool realtime::pointer_spell_target( Character &who, const spell &sp, const tripoint_bub_ms &tile )
+{
+    const map &here = get_map();
+    if( !here.inbounds( tile ) || tile.z() != who.posz() ||
+        rl_dist( who.pos_bub(), tile ) > sp.range( who ) || !sp.is_valid_target( who, tile ) ||
+        ( !sp.is_valid_target( spell_target::ground ) && !who.sees( here, tile ) ) ) {
+        return false;
+    }
+    if( sp.effect() == "recharge_vehicle" ) {
+        return here.veh_at( tile ) && who.sees( here, tile );
+    }
+    if( sp.effect() == "summon_vehicle" && ( here.veh_at( tile ) ||
+            get_creature_tracker().creature_at( tile ) || !here.passable( tile ) ) ) {
+        return false;
+    }
+    if( peer_dash( sp ) ) {
+        return !spell_dash_path( who, tile ).empty();
+    }
+    if( !sp.has_flag( spell_flag::NO_PROJECTILE ) && tile != who.pos_bub() ) {
+        for( const auto &point : line_to( who.pos_bub(), tile ) ) {
+            if( here.impassable( point ) ) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+static const std::map<std::string, std::string> &aimed_consumable_spells()
+{
+    static const std::map<std::string, std::string> types = {
+        { "flask_spear", "flask_spear" }, { "flask_confusion", "flask_confusion" },
+        { "flask_teleport", "flask_teleport" }, { "flask_shadow_field", "flask_shadow_field" },
+        { "flask_fireball", "flask_fireball" }, { "flask_charm", "flask_charm" },
+        { "flask_sludge_field", "flask_sludge_field" }, { "flask_toxin", "flask_toxin" },
+        { "flask_venom", "flask_venom" },
+        { "animist_doll_zombie", "summon_zombie_brute" },
+        { "animist_doll_skeleton", "summon_skeleton_brute" },
+        { "animist_doll_decayed_pouncer", "summon_zougar" }
+    };
+    return types;
+}
+
+bool realtime::aimed_consumable( const std::string &type )
+{
+    return aimed_consumable_spells().count( type ) != 0;
+}
+
+bool realtime::aimed_weapon( const std::string &type )
+{
+    return type == "bleed_staff_minor" || type == "rune_stormshaper_weapon_adept" ||
+           type == "rune_technomancer_weapon_adept" || type == "rune_kelvinist_ice_adept_weapon" ||
+           type == "grim_reaper_scythe" || type == "laevateinn";
+}
+
+bool realtime::aimed_wearable( const std::string &type )
+{
+    return type == "gorgon_bracelet" || type == "disorientation_bracelet" ||
+           type == "mbracer_lightning_lesser" || type == "mbracer_lightning_greater";
+}
+
+item_location realtime::held_cast_source( Character &who )
+{
+    auto held = who.get_wielded_item();
+    if( !held || held->is_broken() || !held->is_owned_by( who, true ) ) {
+        return {};
+    }
+    if( held->typeId().str().compare( 0, 5, "wand_" ) == 0 || aimed_weapon( held->typeId().str() ) ) {
+        return held->ammo_sufficient( &who, "cast_spell" ) ? held : item_location();
+    }
+    item_location dose = held;
+    if( held->is_container() && held->num_item_stacks() == 1 ) {
+        dose = item_location( held, &held->only_item() );
+        const item_pocket *pocket = dose.parent_pocket();
+        if( !pocket || !pocket->is_type( pocket_type::CONTAINER ) || pocket->is_forbidden() ||
+            pocket->sealed() || !dose->made_of( phase_id::LIQUID ) ) {
+            return {};
+        }
+    }
+    if( !aimed_consumable( dose->typeId().str() ) || !dose->is_comestible() || dose->count() <= 0 ||
+        dose->is_broken() || !dose->is_owned_by( who, true ) || dose->is_craft() ||
+        !dose->get_comestible()->tool.is_null() || dose->type->use_methods.size() != 1 ||
+        ( dose->typeId().str().compare( 0, 6, "flask_" ) == 0 && !dose.has_parent() ) ) {
+        return {};
+    }
+    return dose;
+}
+
+static bool usable_spell_accessory( const item_location &loc, const Character &who )
+{
+    return loc && realtime::aimed_wearable( loc->typeId().str() ) && !loc->is_broken() &&
+           loc->is_owned_by( who, true ) && loc->ammo_sufficient( &who, "cast_spell" );
+}
+
+std::vector<std::string> realtime::equipped_spell_sources( Character &who )
+{
+    std::vector<std::string> sources;
+    if( const auto held = held_cast_source( who ) ) {
+        sources.push_back( held->typeId().str() );
+    }
+    for( const auto &loc : who.top_items_loc() ) {
+        if( usable_spell_accessory( loc, who ) &&
+            std::find( sources.begin(), sources.end(), loc->typeId().str() ) == sources.end() ) {
+            sources.push_back( loc->typeId().str() );
+        }
+    }
+    return sources;
+}
+
+item_location realtime::equipped_cast_source( Character &who, const std::string &type )
+{
+    if( aimed_wearable( type ) ) {
+        for( const auto &loc : who.top_items_loc() ) {
+            if( loc && loc->typeId().str() == type && usable_spell_accessory( loc, who ) ) {
+                return loc;
+            }
+        }
+        return {};
+    }
+    const auto source = held_cast_source( who );
+    return source && source->typeId().str() == type ? source : item_location();
+}
+
+std::optional<spell> realtime::wand_spell( Character &who, const std::string &type )
+{
+    const auto source = equipped_cast_source( who, type );
+    if( !source || source->typeId().str() != type || source->has_flag( flag_USE_PLAYER_ENERGY ) ) {
+        return std::nullopt;
+    }
+    const auto *use = source->type->get_use( "cast_spell" );
+    const auto *method = use ? dynamic_cast<const cast_spell_actor *>( use->get_actor_ptr() ) : nullptr;
+    const auto dose = aimed_consumable_spells().find( type );
+    const bool disposable = dose != aimed_consumable_spells().end();
+    const bool accessory = aimed_wearable( type );
+    if( !method || method->need_worn != accessory || !method->no_fail ||
+        !method->item_spell.is_valid() || method->spell_level < 0 ||
+        method->need_wielding != ( !accessory && !disposable ) ||
+        ( disposable && ( method->item_spell.str() != dose->second || method->spell_level != 0 ) ) ) {
+        return std::nullopt;
+    }
+    spell sp( method->item_spell );
+    if( sp.get_src().str() != "magiclysm" || !peer_aimed_spell( sp ) || needs_spell_payment( sp ) ||
+        sp.has_flag( spell_flag::RANDOM_TARGET ) || script_aim( sp.id().str() ) ) {
+        return std::nullopt;
+    }
+    // Previews and per-tick validation must never emit player_levels_spell.
+    sp.set_exp( sp.exp_for_level( std::min( method->spell_level, sp.get_max_level( who ) ) ) );
+    return sp;
+}
+
+bool realtime::equipped_spell_target( Character &who, const spell &sp, const tripoint_bub_ms &tile,
+                                        const std::string *binding, bool check_area )
+{
+    if( !pointer_spell_target( who, sp, tile ) ) {
+        return false;
+    }
+    const auto *target = get_creature_tracker().creature_at( tile );
+    if( !online_guests().empty() && tile != who.pos_bub() ) {
+        return peer_target_valid( who, sp, tile, binding, check_area );
+    }
+    if( binding && *binding != ( target ? std::to_string( target->realtime_entity_id() ) :
+                                 spell_ground_key( get_map(), tile ) ) ) {
+        return false;
+    }
+    if( sp.effect() == "summon" && target ) {
+        return false;
+    }
+    if( peer_monster_spell( sp ) && ( !target || !target->is_monster() ) ) {
+        return false;
+    }
+    return !check_area || peer_spell_area_valid( who, sp, tile );
+}
+
+bool realtime::start_wand_cast( Character &who, const std::string &type, const std::string &id,
+                                const tripoint_bub_ms &tile )
+{
+    const auto sp = wand_spell( who, type );
+    if( !sp || sp->id().str() != id || who.is_blind() || who.is_mounted() || who.in_vehicle ||
+        who.is_hauling() || who.is_underwater() || who.has_flag( json_character_flag( "CANNOT_ATTACK" ) ) ||
+        !pointer_spell_target( who, *sp, tile ) ) {
+        return false;
+    }
+    const auto source = equipped_cast_source( who, type );
+    const auto &method = dynamic_cast<const cast_spell_actor &>(
+                             *source->type->get_use( "cast_spell" )->get_actor_ptr() );
+    // Same item override and casting time as cast_spell_actor::use, with a bound pointer target.
+    player_activity job( ACT_SPELLCASTING, spell( sp->id() ).casting_time( who ) );
+    job.values = { method.spell_level, 1, 0 };
+    job.name = id;
+    job.targets.push_back( source );
+    job.coords.push_back( get_map().get_abs( tile ) );
+    return start_spell_cast( who, std::move( job ) );
+}
+
 bool realtime::valid_spell_cast( Character &who, const player_activity &job )
 {
     if( !who.is_avatar() || who.is_dead_state() || who.in_sleep_state() ||
@@ -4058,6 +4664,20 @@ bool realtime::valid_spell_cast( Character &who, const player_activity &job )
     const spell_id id( job.name );
     if( id.is_null() || !id.is_valid() ) {
         return false;
+    }
+    if( !job.targets.empty() && !job.coords.empty() ) {
+        const auto &source = job.targets.front();
+        if( job.str_values.size() != 3 || !source || source != equipped_cast_source( who, job.str_values[1] ) ||
+            job.values[1] != 1 || job.values[2] || who.is_blind() || !get_map().inbounds( job.coords.front() ) ) {
+            return false;
+        }
+        const auto sp = wand_spell( who, job.str_values[1] );
+        if( !sp || sp->id() != id || job.values[0] != dynamic_cast<const cast_spell_actor &>(
+                *source->type->get_use( "cast_spell" )->get_actor_ptr() ).spell_level ) {
+            return false;
+        }
+        return equipped_spell_target( who, *sp, get_map().get_bub( job.coords.front() ),
+                                      &job.str_values[2], job.moves_left == job.moves_total || job.moves_left == 0 );
     }
     if( job.str_values.size() == 3 && job.values[0] >= 0 ) {
         // A guest cannot turn a detached spell into a learned one. The server
@@ -4083,6 +4703,19 @@ bool realtime::valid_spell_cast( Character &who, const player_activity &job )
         return job.targets.empty() && job.str_values[1].empty() && job.values[0] == -1 &&
                job.values[1] == 0 && job.values[2] == 1 && who.magic->knows_spell( id ) &&
                aimed_target_valid( who, job, who.magic->get_spell( id ) );
+    }
+    // Mouse casts commit a tile at the start. Never hit a replacement creature
+    // if the original target leaves during wind-up or a component prompt.
+    if( job.str_values[1].compare( 0, 8, "pointer:" ) == 0 ) {
+        if( &who != &get_avatar() || !job.targets.empty() || job.values[0] != -1 ||
+            job.values[1] || job.values[2] != 1 || job.coords.size() != 1 ||
+            !who.magic->knows_spell( id ) || !get_map().inbounds( job.coords.front() ) ) {
+            return false;
+        }
+        const auto tile = get_map().get_bub( job.coords.front() );
+        const auto *target = get_creature_tracker().creature_at( tile );
+        return job.str_values[1] == "pointer:" + std::to_string( target ? target->realtime_entity_id() : 0 ) &&
+               pointer_spell_target( who, who.magic->get_spell( id ), tile );
     }
     if( job.targets.empty() ) {
         return job.str_values[1].empty() && job.values[1] == 0 && job.values[2] == 1 &&
@@ -4110,10 +4743,12 @@ bool realtime::start_spell_cast( Character &who, player_activity job )
     job.placement = who.pos_abs();
     job.str_values = { "realtime_cast", job.targets.empty() || !job.targets.front() ?
                        std::string() : job.targets.front()->typeId().str() };
-    if( job.coords.size() == 1 && job.coords.front() != job.placement &&
-        ( guest_at( job.placement ) == &who || guest_at( job.coords.front() ) ) ) {
-        if( const bionic *source = casting_implant( who, job.coords.front() ) ) {
-            job.str_values[1] = std::to_string( source->get_uid() );
+    if( job.coords.size() == 1 && ( !job.targets.empty() || ( job.coords.front() != job.placement &&
+        ( guest_at( job.placement ) == &who || guest_at( job.coords.front() ) ) ) ) ) {
+        if( job.targets.empty() ) {
+            if( const bionic *source = casting_implant( who, job.coords.front() ) ) {
+                job.str_values[1] = std::to_string( source->get_uid() );
+            }
         }
         const auto *target = get_creature_tracker().creature_at( job.coords.front() );
         if( target ) {
@@ -4141,11 +4776,319 @@ bool realtime::peer_self_spell( const spell &sp )
            ( peer_support_spell( sp ) || sp.id()->effect_name == "pain_split" );
 }
 
+bool realtime::peer_personal_spell( const spell &sp )
+{
+    if( peer_self_spell( sp ) ) {
+        return true;
+    }
+    if( sp.get_src().str() != "magiclysm" || sp.has_flag( spell_flag::RANDOM_TARGET ) ||
+        sp.has_flag( spell_flag::SWAP_POS ) || !supported_peer_spell( sp ) ) {
+        return false;
+    }
+    auto targets = sp.id()->valid_targets;
+    const bool self = targets.test( spell_target::self );
+    const bool automatic = targets.test( spell_target::none );
+    targets.reset( spell_target::self ).reset( spell_target::none );
+    if( targets.any() || ( !self && !automatic ) ) {
+        return false;
+    }
+    if( automatic && !self && sp.id().str() == "acid_resistance_greater" ) {
+        return sp.effect() == "attack" && sp.effect_data() == "effect_acid_res_aura_greater";
+    }
+    if( self && !automatic && sp.id().str() == "translocate_self" ) {
+        return sp.effect() == "translocate";
+    }
+    if( self && !automatic && peer_spell_script( sp ) ) {
+        // Scripts were checked when loaded and are bound to this spell ID.
+        // Hostile scripts must never be reclassified by a targeting override.
+        const std::string id = sp.id().str();
+        return id == "animist_slow_food_rotting_spell" || id == "biomancer_giant_growth" ||
+               id == "crystallize_mana" || id == "demonic_possession" ||
+               id == "druid_create_temporary_spring" || id == "druid_disinfectant" ||
+               id == "druid_renew_forest_spell" || id == "druid_summon_brambles" ||
+               id == "druid_turn_tree_into_treant" || id == "druid_wood_living_tree_spell" ||
+               id == "dust_reborn" || id == "earthshaper_diggable_teleport" ||
+               id == "earthshaper_granite_aegis" || id == "earthshaper_repair_metal_stone" ||
+               id == "earthshaper_reveal_world_map" || id == "earthshaper_sleep_in_earth" ||
+               id == "eshaper_spawn_tools" || id == "goblin_tame_warg_spell" ||
+               id == "kelvinist_heat_food" || id == "magus_diamond_imbuement" ||
+               id == "summon_undead" || id == "summon_undead_swarm" ||
+               id == "technomancer_create_ups_connection" ||
+               id.find( "mana_upgrade_" ) == 0 || id == "magus_teleport_mark" ||
+               id == "magus_word_of_recall" || id == "druid_goodberry" ||
+               id == "druid_raven_form_fly_upward" || id == "forge_teleport" ||
+               id == "forge_return_teleport" || id == "mana_leech_unlock" ||
+               id == "mag_open_beetle_ball_large" ||
+               id == "stormshaper_cloak_frog_transform" ||
+               id == "biomancer_slow_bleeding" || id == "earthshaper_danger_sense" ||
+               id == "biomancer_get_more_blood" || id == "druid_natures_commune" ||
+               id == "animist_spirit_walking" || id == "burning_trail" ||
+               id == "classless_clean_clothing_and_self" || id == "druid_whisper_leaves" ||
+               id == "soul_afterburner" || id == "technomancer_conjure_ups" ||
+               id == "druid_healing" || id == "druid_traverse_the_wilds";
+    }
+    if( sp.id()->effect_name == "short_range_teleport" ) {
+        // Phase Door rolls its destination only when the native effect runs.
+        return automatic && !sp.has_flag( spell_flag::TARGET_TELEPORT ) &&
+               !sp.has_flag( spell_flag::UNSAFE_TELEPORT );
+    }
+    if( sp.id()->effect_name == "spawn_item" ) {
+        // Native item creation equips or stores the result on the character
+        // at the caster's tile. Never redirect it to the hosting avatar.
+        if( sp.has_flag( spell_flag::SPAWN_GROUP ) ) {
+            return self && !automatic && sp.id().str() == "mag_summon_mushrooms" &&
+                   sp.effect_data() == "mushroom_collection" && sp.id()->additional_spells.empty();
+        }
+        return itype_id( sp.effect_data() ).is_valid();
+    }
+    if( self && !automatic && sp.id().str() == "stormshaper_cloak_of_fog" ) {
+        return sp.effect() == "attack" && sp.id()->field &&
+               sp.id()->field->id().str() == "fd_obscuring_fog";
+    }
+    if( !self || automatic || sp.id()->effect_name != "attack" || sp.id()->field ) {
+        return false;
+    }
+    if( sp.effect_data().empty() ) {
+        // These restorative attacks use native negative damage, not a status ID.
+        return sp.id().str() == "stormshaper_cloak_of_frog" ||
+               sp.id().str() == "druid_healing_herb" || sp.id().str() == "biotek_healing" ||
+               sp.id().str() == "cleansingflame_hermes_heal";
+    }
+    return efftype_id( sp.effect_data() ).is_valid();
+}
+
+bool realtime::peer_recall_available( const Character &who, const spell &sp )
+{
+    if( sp.id().str() != "magus_word_of_recall" ) {
+        return true;
+    }
+    const auto *mark = who.maybe_get_value( "magus_teleport_mark" );
+    if( !mark || !mark->is_tripoint() ) {
+        return false;
+    }
+    const auto p = mark->tripoint();
+    return p.z() >= -OVERMAP_DEPTH && p.z() <= OVERMAP_HEIGHT &&
+           std::abs( static_cast<double>( p.x() ) ) < 1e9 &&
+           std::abs( static_cast<double>( p.y() ) ) < 1e9;
+}
+
+int realtime::ui_spell_range( Character &who, const spell &sp )
+{
+    int result = sp.range( who );
+    if( sp.id().str() == "druid_summon_brambles" ) {
+        for( const auto &child : { "druid_summon_brambles_arc", "druid_summon_brambles_line" } ) {
+            const spell branch{ spell_id( child ) };
+            if( branch.is_valid() ) {
+                result = std::max( result, branch.range( who ) );
+            }
+        }
+    } else if( sp.id().str() == "earthshaper_diggable_teleport" ) {
+        return earth_gate_distance( who );
+    } else if( script_aim( sp.id().str() ) ) {
+        return 1;
+    }
+    return result;
+}
+
+bool realtime::valid_script_tile( Character &who, const spell &sp, const tripoint_abs_ms &tile )
+{
+    map &here = get_map();
+    if( sp.get_src().str() != "magiclysm" || !here.inbounds( tile ) || tile.z() != who.posz() ||
+        tile == who.pos_abs() || !who.sees( here, here.get_bub( tile ) ) ) {
+        return false;
+    }
+    const auto p = here.get_bub( tile );
+    const std::string id = sp.id().str();
+    if( id == "druid_summon_brambles" ) {
+        for( const auto &child : { "druid_summon_brambles_arc", "druid_summon_brambles_line" } ) {
+            const spell sub{ spell_id( child ) };
+            if( sub.is_target_in_range( who, p ) && sub.is_valid_target( who, p ) &&
+                peer_spell_area_valid( who, sub, p ) ) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if( id == "earthshaper_diggable_teleport" ) {
+        // Evaluate the original proficiency formula before charging for the cast.
+        return in_earth_gate_range( who, tile ) &&
+               here.has_flag( ter_furn_flag::TFLAG_DIGGABLE, who.pos_bub() ) &&
+               here.has_flag( ter_furn_flag::TFLAG_DIGGABLE, p ) && !here.veh_at( p ) &&
+               !get_creature_tracker().creature_at( p ) && here.passable( p );
+    }
+    if( square_dist( tile, who.pos_abs() ) != 1 ) {
+        return false;
+    }
+    if( id == "goblin_tame_warg_spell" ) {
+        return get_creature_tracker().creature_at<monster>( p ) != nullptr;
+    }
+    return !here.veh_at( p ) && !get_creature_tracker().creature_at( p ) &&
+           ( ( id == "druid_create_temporary_spring" && here.has_flag( ter_furn_flag::TFLAG_DIGGABLE, p ) ) ||
+             ( id == "druid_wood_living_tree_spell" && here.has_flag( ter_furn_flag::TFLAG_TREE, p ) ) );
+}
+
+static bool targets_only_caster( const spell &sp )
+{
+    auto targets = sp.id()->valid_targets;
+    return targets.test( spell_target::self ) && !targets.reset( spell_target::self ).any();
+}
+
+bool realtime::magic_injection( const item &dose )
+{
+    if( dose.typeId().str() != "mana_infused_blood" || !dose.is_medication() ||
+        dose.get_comestible()->tool != itype_id( "syringe" ) || !dose.has_flag( flag_NO_INGEST ) ||
+        !dose.made_of( phase_id::LIQUID ) || dose.type->use_methods.size() != 1 ||
+        dose.has_flag( flag_USE_PLAYER_ENERGY ) ) {
+        return false;
+    }
+    const auto *use = dose.type->get_use( "cast_spell" );
+    const auto *method = use ? dynamic_cast<const cast_spell_actor *>( use->get_actor_ptr() ) : nullptr;
+    if( !method || !method->no_fail || method->need_worn || method->need_wielding ||
+        method->spell_level != 0 || method->item_spell.str() != "mana_doping" ||
+        !method->item_spell.is_valid() ) {
+        return false;
+    }
+    const spell sp( method->item_spell );
+    const auto &effects = sp.id()->additional_spells;
+    return sp.get_src().str() == "magiclysm" && !sp.has_components() && targets_only_caster( sp ) &&
+           sp.effect() == "recover_energy" && sp.effect_data() == "PAIN" &&
+           effects.size() == 1 && effects.front().id.str() == "potion_recover_mana" &&
+           effects.front().id.is_valid();
+}
+
+// Drinks use the ordinary consumption activity. Starting ACT_SPELLCASTING
+// from eat() would replace that activity and leave a second dose to pay for.
+bool realtime::personal_magic_food( const item &food )
+{
+    if( !food.is_food() || food.type->use_methods.size() != 1 ||
+        !food.get_comestible()->tool.is_null() || food.has_flag( flag_USE_PLAYER_ENERGY ) ) {
+        return false;
+    }
+    const auto *use = food.type->get_use( "cast_spell" );
+    const auto *method = use ? dynamic_cast<const cast_spell_actor *>( use->get_actor_ptr() ) : nullptr;
+    if( !method || !method->no_fail || method->spell_level < 0 || method->need_worn ||
+        method->need_wielding || !method->item_spell.is_valid() ) {
+        return false;
+    }
+    const spell sp( method->item_spell );
+    if( sp.get_src().str() != "magiclysm" || sp.has_components() ) {
+        return false;
+    }
+    // These two native flasks have no manual destination. One reveals
+    // terrain around the drinker, the other rolls a destination on use.
+    if( food.typeId().str() == sp.id().str() && sp.id()->additional_spells.empty() ) {
+        if( sp.id().str() == "flask_clairvoyance" ) {
+            return sp.effect() == "attack" && sp.id()->field && sp.id()->field->id().str() == "fd_clairvoyant";
+        }
+        if( sp.id().str() == "flask_teleport_rand" ) {
+            return sp.effect() == "short_range_teleport" && sp.has_flag( spell_flag::RANDOM_TARGET ) &&
+                   !sp.has_flag( spell_flag::TARGET_TELEPORT ) && !sp.has_flag( spell_flag::UNSAFE_TELEPORT );
+        }
+    }
+    if( sp.id()->field || sp.has_flag( spell_flag::RANDOM_TARGET ) || sp.has_flag( spell_flag::SWAP_POS ) ||
+        !targets_only_caster( sp ) ) {
+        return false;
+    }
+    if( sp.effect() == "short_range_teleport" ) {
+        return sp.id().str() == "sojourners_palm_spell" && !sp.has_flag( spell_flag::TARGET_TELEPORT ) &&
+               !sp.has_flag( spell_flag::UNSAFE_TELEPORT ) && sp.id()->additional_spells.empty();
+    }
+    if( sp.effect() == "attack" && sp.effect_data().empty() ) {
+        // These drinks deliberately apply the native healing AND its penalties
+        // to the same tile. Never allow an arbitrary child targeting script.
+        if( sp.id().str() == "twisted_restore" || sp.id().str() == "twisted_restore_improved" ) {
+            return std::all_of( sp.id()->additional_spells.begin(), sp.id()->additional_spells.end(),
+            []( const fake_spell &child ) {
+                return child.id.is_valid() && ( child.id.str() == "light_healing" ||
+                                                child.id.str() == "pain_damage" || child.id.str() == "stamina_damage" );
+            } );
+        }
+        return sp.id().str() == "flask_regeneration_effect" && sp.id()->additional_spells.empty();
+    }
+    return peer_personal_spell( sp ) && ( sp.effect() == "attack" || sp.effect() == "morale" ||
+                                         sp.effect() == "spawn_item" ||
+                                         ( sp.effect() == "recover_energy" && sp.effect_data() == "MANA" ) );
+}
+
+bool realtime::peer_magic_item( const Character &who, const item_location &source )
+{
+    if( !source || !source.held_by( who ) || source->is_broken() || source->is_comestible() ||
+        !source->is_owned_by( who, true ) || !realtime_transfer_reachable( source, who, 0 ) ) {
+        return false;
+    }
+    static const std::map<std::string, std::string> items = {
+        { "mag_wildwood_beetle_ball", "mag_summon_mushrooms" },
+        { "mag_large_wildwood_beetle_ball", "mag_open_beetle_ball_large" },
+        { "forge_warp_scroll", "forge_teleport" },
+        { "forge_return_warp_scroll", "forge_return_teleport" },
+        { "mana_leech_unlock_scroll", "mana_leech_unlock" }
+    };
+    const auto *use = source->type->get_use( "cast_spell" );
+    const auto *method = use ? dynamic_cast<const cast_spell_actor *>( use->get_actor_ptr() ) : nullptr;
+    const auto found = items.find( source->typeId().str() );
+    const bool explicit_item = found != items.end();
+    if( !method || !method->item_spell.is_valid() || !method->no_fail || method->spell_level < 0 ||
+        ( method->need_worn && !who.is_worn( *source ) ) ||
+        ( method->need_wielding && !who.is_wielding( *source ) ) ||
+        source->has_flag( flag_USE_PLAYER_ENERGY ) || !source->ammo_sufficient( &who, "cast_spell" ) ) {
+        return false;
+    }
+    if( explicit_item && ( method->item_spell.str() != found->second || method->spell_level != 1 ) ) {
+        return false;
+    }
+    const spell sp( method->item_spell );
+    // The mask grants the spell level and mana cost, but invisibility still
+    // consumes the caster's glass shard through the normal payment offer.
+    const bool mask = source->typeId().str() == "mmask_disappearance" && method->need_worn &&
+                      method->spell_level == 15 && sp.id().str() == "invisibility";
+    if( sp.get_src().str() != "magiclysm" || ( sp.has_components() && !mask ) ) {
+        return false;
+    }
+    if( method->need_worn ) {
+        const std::string type = source->typeId().str();
+        const auto &children = sp.id()->additional_spells;
+        if( type == "mboots_escape" && sp.id().str() == "magus_escape" ) {
+            return sp.is_valid_target( spell_target::none ) && peer_personal_spell( sp );
+        }
+        if( type == "super_hot_bracelet" && sp.id().str() == "super_hot_spell" ) {
+            return targets_only_caster( sp ) && sp.effect() == "mod_moves" && children.empty();
+        }
+        if( type == "missile_volley_bracelet" && sp.id().str() == "missile_volley" ) {
+            return targets_only_caster( sp ) && sp.has_flag( spell_flag::WONDER ) &&
+                   children.size() == 1 && children.front().id.is_valid() &&
+                   random_followup( sp, spell( children.front().id ) );
+        }
+        if( type == "magic_knife_bag" && sp.id().str() == "conj_mag_throw_blade_group" ) {
+            return targets_only_caster( sp ) && sp.has_flag( spell_flag::WONDER ) &&
+                   !children.empty() && std::all_of( children.begin(), children.end(), []( const fake_spell &entry ) {
+                if( !entry.id.is_valid() ) {
+                    return false;
+                }
+                const spell blade( entry.id );
+                return blade.get_src().str() == "magiclysm" && targets_only_caster( blade ) &&
+                       blade.effect() == "spawn_item" && entry.id->additional_spells.empty() &&
+                       itype_id( blade.effect_data() ).is_valid();
+            } );
+        }
+    }
+    // Scripted activations require the audited item/spell pair above.
+    if( !explicit_item && ( peer_spell_script( sp ) || sp.id()->field ||
+                            !targets_only_caster( sp ) || script_aim( sp.id().str() ) ) ) {
+        return false;
+    }
+    return peer_personal_spell( sp ) && sp.is_valid_target( spell_target::self );
+}
+
 bool realtime::valid_peer_cast( Character &who, const player_activity &job )
 {
-    if( !valid_spell_cast( who, job ) || !job.targets.empty() ||
+    if( !valid_spell_cast( who, job ) ||
         who.in_vehicle || who.is_mounted() || who.is_underwater() || who.is_hauling() ) {
         return false;
+    }
+    if( !job.targets.empty() ) {
+        // The live item, level, flags and remaining charges are bound by valid_spell_cast.
+        return guest_at( who.pos_abs() ) == &who && job.coord_set.empty() &&
+               ( !job.coords.empty() || peer_magic_item( who, job.targets.front() ) );
     }
     if( job.values.front() >= 0 ) {
         return job.str_values.size() == 3; // Validated implant cast above.
@@ -4154,11 +5097,34 @@ bool realtime::valid_peer_cast( Character &who, const player_activity &job )
     if( !sp.can_cast( who ) || !who.magic->has_enough_energy( who, sp ) ) {
         return false;
     }
+    if( script_aim( job.name ) && ( job.coord_set.size() != 1 ||
+        !valid_script_tile( who, sp, *job.coord_set.begin() ) ) ) {
+        return false;
+    }
+    if( job.str_values.size() == 2 && guest_at( who.pos_abs() ) == &who &&
+        peer_centered_spell( who, sp ) ) {
+        // A ranged spell may only target the caster by explicit choice. A
+        // zero-range spell uses select_target's native automatic centre.
+        const bool automatic = sp.range( who ) <= 0 || sp.is_valid_target( spell_target::none );
+        if( get_creature_tracker().creature_at( who.pos_bub() ) != &who ||
+            ( automatic ? !job.coords.empty() :
+              job.coords.size() != 1 || job.coords.front() != who.pos_abs() ||
+              !sp.is_valid_target( who, who.pos_bub() ) ) ) {
+            return false;
+        }
+        return sp.has_flag( spell_flag::RANDOM_AOE ) ||
+               ( job.moves_left != 0 && job.moves_left != job.moves_total ) ||
+               peer_spell_area_valid( who, sp, who.pos_bub() );
+    }
     if( job.coords.empty() ) {
-        return !who.is_blind() && guest_at( who.pos_abs() ) == &who && peer_random_spell( sp );
+        return guest_at( who.pos_abs() ) == &who &&
+               ( ( !who.is_blind() && peer_random_spell( sp ) ) ||
+                 ( sp.is_valid_target( spell_target::none ) && peer_personal_spell( sp ) &&
+                   get_creature_tracker().creature_at( who.pos_bub() ) == &who ) );
     }
     return job.str_values.size() == 3 ||
-           ( job.coords.front() == who.pos_abs() && peer_self_spell( sp ) &&
+           ( job.coords.front() == who.pos_abs() && peer_personal_spell( sp ) &&
+             peer_recall_available( who, sp ) &&
              sp.is_valid_target( who, who.pos_bub() ) );
 }
 
@@ -4348,6 +5314,7 @@ struct spell_power_budget {
 };
 
 struct peer_payment {
+    realtime::spell_choice decision;
     std::optional<bodypart_id> part;
     int cost = 0;
     int failure_cost = 0;
@@ -4373,7 +5340,9 @@ static bool finish_live_cast( Character &who, const peer_payment *paid )
     // Even while the host has a live menu open, a remote cast must wait
     // for the owning peer to reply. A reply is never saved on the activity.
     if( !paid && guest_at( who.pos_abs() ) == &who &&
-        ( who.activity.values.front() != -1 ? !valid_peer_cast( who, who.activity ) :
+        ( !who.activity.targets.empty() ? ( !valid_peer_cast( who, who.activity ) ||
+                                             needs_spell_payment( spell( spell_id( who.activity.name ) ) ) ) :
+          who.activity.values.front() != -1 ? !valid_peer_cast( who, who.activity ) :
           needs_spell_payment( who.magic->get_spell( spell_id( who.activity.name ) ) ) ) ) {
         return false;
     }
@@ -4400,6 +5369,19 @@ static bool finish_live_cast( Character &who, const peer_payment *paid )
             // Scripted effects can start their own activity after the commitment.
             return job.is_null() || ( !who.activity && valid_spell_cast( who, job ) );
         } );
+        spell_choice choice = paid ? paid->decision : spell_choice{};
+        choice.owner = &who;
+        choice.spell_name = job.name;
+        choice.remote = guest_at( who.pos_abs() ) == &who;
+        if( script_aim( job.name ) && job.coord_set.size() == 1 ) {
+            choice.tile = *job.coord_set.begin();
+        }
+        struct choice_scope {
+            const spell_choice *previous;
+            ~choice_scope() {
+                current_spell_choice = previous;
+            }
+        } reset{ std::exchange( current_spell_choice, &choice ) };
         resolve_spell_cast( &job, &who, paid );
     }
     // This detached activity bypasses player_activity::do_turn. A failed roll
@@ -4424,27 +5406,29 @@ namespace
 template<typename Comp, typename Select>
 std::optional<Comp> choose_spell_material( const std::vector<Comp> &alternatives, Select select )
 {
-    std::vector<Comp> options;
-    uilist menu;
+    std::vector<std::pair<Comp, std::string>> options;
     for( const auto &entry : alternatives ) {
         const auto choice = select( entry );
         if( choice.use_from != usage_from::cancel ) {
-            menu.addentry( static_cast<int>( options.size() ), true, MENU_AUTOASSIGN, choice.nname() );
-            options.push_back( entry );
+            options.emplace_back( entry, choice.nname() );
         }
     }
     if( options.empty() ) {
         return std::nullopt;
     }
     if( options.size() == 1 ) {
-        return options.front();
+        return options.front().first;
+    }
+    uilist menu;
+    for( size_t i = 0; i < options.size(); ++i ) {
+        menu.addentry( static_cast<int>( i ), true, MENU_AUTOASSIGN, options[i].second );
     }
     menu.query();
     if( realtime::modal_input_interrupted() || menu.ret < 0 ||
         static_cast<size_t>( menu.ret ) >= options.size() ) {
         return std::nullopt;
     }
-    return options[menu.ret];
+    return options[menu.ret].first;
 }
 
 static comp_selection<item_comp> spell_material( Character &who, const item_comp &entry )
@@ -4572,12 +5556,14 @@ std::shared_ptr<const realtime::spell_offer> realtime::offer_spell_payment( Char
 {
     const scoped_crafter crafter( who );
     const auto &job = who.activity;
-    if( !spell_cast_ready( job ) || !job.realtime_work_id || job.values.empty() || job.values.front() != -1 ||
+    if( !spell_cast_ready( job ) || !job.realtime_work_id || job.values.empty() ||
+        ( job.values.front() != -1 && job.targets.empty() ) ||
         guest_at( who.pos_abs() ) != &who ||
         !valid_peer_cast( who, job ) ) {
         return {};
     }
-    const auto &sp = who.magic->get_spell( spell_id( job.name ) );
+    const spell_id id( job.name );
+    const spell sp = job.targets.empty() ? who.magic->get_spell( id ) : spell( id );
     if( !needs_spell_payment( sp ) ) {
         return {};
     }
@@ -4600,8 +5586,18 @@ std::shared_ptr<const realtime::spell_offer> realtime::offer_spell_payment( Char
     if( sp.has_components() ) {
         const auto &needs = sp.components();
         auto locations = who.all_items_loc();
+        // The crafting inventory includes liquids in bottles on the caster's
+        // tile. Bind the actual contents to the offer as well, preserving
+        // every parent so reachability checks still reject sealed pockets.
+        const size_t carried = locations.size();
         for( item &obj : get_map().i_at( who.pos_bub() ) ) {
             locations.emplace_back( map_cursor( who.pos_bub() ), &obj );
+        }
+        for( size_t i = carried; i < locations.size(); ++i ) {
+            item_location parent = locations[i];
+            for( item *content : parent->all_items_top( pocket_type::CONTAINER ) ) {
+                locations.emplace_back( parent, content );
+            }
         }
         const auto append = [&]( const auto &groups, bool tool ) {
             for( const auto &group : groups ) {
@@ -4690,11 +5686,79 @@ std::shared_ptr<const realtime::spell_offer> realtime::offer_spell_payment( Char
         append( needs.get_components(), false );
         append( needs.get_tools(), true );
     }
+    const auto &name = job.name;
+    static const std::map<std::string, std::string> item_choices = {
+        { "animist_slow_food_rotting_spell", "EOC_ANIMIST_SLOW_FOOD_ROTTING_SPELL_ITEM" },
+        { "earthshaper_repair_metal_stone", "EOC_EARTHSHAPER_REPAIR_METAL_STONE_ITEM" },
+        { "kelvinist_heat_food", "EOC_KELVINIST_HEAT_FOOD_SPELL_ITEM" },
+        { "magus_diamond_imbuement", "EOC_MAGUS_DIAMOND_IMBUEMENT_ITEM" },
+        { "technomancer_create_ups_connection", "EOC_TECHNOMANCER_POWER_LINKAGE_ITEM" }
+    };
+    const auto filter = item_choices.find( name );
+    if( filter != item_choices.end() ) {
+        spell_group group{ name == "animist_slow_food_rotting_spell" ? "food" : "subject", {} };
+        const auto items = spell_item_options( who, filter->second );
+        for( const auto &loc : items ) {
+            if( group.options.size() == spell_picker_limit ) {
+                break;
+            }
+            group.options.push_back( { utf8_truncate( remove_color_tags( loc->tname() ), 36 ),
+                                       0, 0, 0, 0, { loc } } );
+        }
+        offer->groups.push_back( std::move( group ) );
+    } else if( name == "eshaper_spawn_tools" || name == "druid_summon_brambles" ||
+               name == "mag_open_beetle_ball_large" ) {
+        spell_group group{ "branch", {} };
+        const std::vector<std::string> choices = name == "eshaper_spawn_tools" ?
+                std::vector<std::string>{ "eshaper_spawn_hammer", "eshaper_spawn_pickaxe", "eshaper_spawn_axe",
+                                         "eshaper_spawn_knife", "eshaper_spawn_shovel" } :
+                name == "druid_summon_brambles" ?
+                std::vector<std::string>{ "druid_summon_brambles_arc", "druid_summon_brambles_line" } :
+                std::vector<std::string>{ "EOC_CALL_STAG_BEETLE", "EOC_CALL_FORAGING_BEETLES" };
+        for( size_t i = 0; i < choices.size(); ++i ) {
+            if( name == "mag_open_beetle_ball_large" ) {
+                group.options.push_back( { choices[i] == "EOC_CALL_STAG_BEETLE" ?
+                                           fp3d_ui::text( "Call stag beetle for riding", "召唤骑乘甲虫" ) :
+                                           fp3d_ui::text( "Call beetles for foraging", "召唤觅食甲虫" ),
+                                           0, 0, 0, i, {} } );
+                continue;
+            }
+            const spell child{ spell_id( choices[i] ) };
+            if( name == "druid_summon_brambles" ) {
+                const auto tile = get_map().get_bub( *job.coord_set.begin() );
+                if( !child.is_target_in_range( who, tile ) || !child.is_valid_target( who, tile ) ||
+                    !peer_spell_area_valid( who, child, tile ) ) {
+                    continue;
+                }
+            }
+            group.options.push_back( { child.name(), 0, 0, 0, i, {} } );
+        }
+        offer->groups.push_back( std::move( group ) );
+    } else if( name == "druid_disinfectant" ) {
+        spell_group group{ "wound", {} };
+        const auto *method = item::find_type( itype_id( "item_druid_disinfectant" ) )->get_use( "heal" );
+        const auto *heal = method ? dynamic_cast<const heal_actor *>( method->get_actor_ptr() ) : nullptr;
+        for( const auto &part : who.get_all_body_parts( get_body_part_flags::only_main ) ) {
+            if( heal && heal->can_treat_self( who, part ) ) {
+                group.options.push_back( { part.id().str(), 0, 0, who.get_part_hp_cur( part ), 0, {} } );
+            }
+        }
+        offer->groups.push_back( std::move( group ) );
+    } else if( name == "translocate_self" ) {
+        spell_group group{ "gate", {} };
+        for( const auto &gate : known_spell_gates( who.as_avatar()->translocators ) ) {
+            const auto &p = gate.position;
+            group.options.push_back( { utf8_truncate( remove_color_tags( gate.name ), 24 ) + " " +
+                                       p.to_string(), p.x(), p.y(), p.z(), 0, {} } );
+        }
+        offer->groups.push_back( std::move( group ) );
+    }
     size_t total = 0;
     for( const auto &group : offer->groups ) {
         total += group.options.size();
-        if( group.options.empty() || group.options.size() > 64 || total > 96 ||
-            offer->groups.size() > 16 ) {
+        const bool picker = long_spell_picker( group.kind );
+        if( group.options.empty() || group.options.size() > ( picker ? spell_picker_limit : 64u ) ||
+            total > ( picker ? spell_option_budget : 96u ) || offer->groups.size() > 16 ) {
             // Publish an empty selection so the client can dismiss the job.
             offer->groups.clear();
             break;
@@ -4718,13 +5782,19 @@ bool realtime::answer_spell_payment( Character &who, const spell_offer &offer,
         who.cancel_activity();
         return true;
     }
-    if( answers.size() != offer.groups.size() ) {
+    const size_t groups = offer.groups.size();
+    const bool multiple = groups && offer.groups.back().kind == "food";
+    if( !groups || answers.size() < groups ||
+        ( multiple ? answers.size() - groups + 1 > offer.groups.back().options.size() :
+          answers.size() != groups ) ) {
         return false;
     }
     // Invalid indices must not cancel the job or generate a notice, even
     // if a different selection has become unavailable in the meantime.
     for( size_t i = 0; i < answers.size(); ++i ) {
-        if( answers[i] < 1 || static_cast<size_t>( answers[i] ) > offer.groups[i].options.size() ) {
+        const auto &group = offer.groups[std::min( i, groups - 1 )];
+        if( answers[i] < 1 || static_cast<size_t>( answers[i] ) > group.options.size() ||
+            ( i >= groups && answers[i] <= answers[i - 1] ) ) {
             return false;
         }
     }
@@ -4738,18 +5808,20 @@ bool realtime::answer_spell_payment( Character &who, const spell_offer &offer,
     const scoped_crafter crafter( who );
     who.invalidate_crafting_inventory();
     const auto now = offer_spell_payment( who );
-    if( !now || now->groups.size() != answers.size() ) {
+    if( !now || now->groups.size() != groups ) {
         return reject( spell_refusal::changed );
     }
     peer_payment paid;
     spell_power_budget power( who );
     for( size_t i = 0; i < answers.size(); ++i ) {
-        const auto &group = offer.groups[i];
+        const size_t index = std::min( i, groups - 1 );
+        const auto &group = offer.groups[index];
         const auto &row = group.options[answers[i] - 1];
-        const auto &current = now->groups[i];
+        const auto &current = now->groups[index];
         const auto match = std::find_if( current.options.begin(), current.options.end(),
         [&]( const spell_option &fresh ) {
             return fresh.id == row.id && fresh.count == row.count && fresh.detail == row.detail &&
+                   ( group.kind != "gate" || fresh.hp == row.hp ) &&
                    fresh.alternative == row.alternative && fresh.sources == row.sources &&
                    fresh.ups == row.ups && fresh.bionic == row.bionic &&
                    fresh.ups_from_bionics == row.ups_from_bionics && fresh.circuits == row.circuits;
@@ -4757,7 +5829,23 @@ bool realtime::answer_spell_payment( Character &who, const spell_offer &offer,
         if( current.kind != group.kind || match == current.options.end() ) {
             return reject( spell_refusal::changed );
         }
-        if( group.kind == "hp" ) {
+        if( group.kind == "subject" || group.kind == "food" ) {
+            if( match->sources.size() != 1 || !match->sources.front() ) {
+                return reject( spell_refusal::changed );
+            }
+            paid.decision.items.push_back( match->sources.front() );
+        } else if( group.kind == "branch" ) {
+            paid.decision.branch = static_cast<int>( match->alternative );
+        } else if( group.kind == "wound" ) {
+            paid.decision.part = match->id;
+        } else if( group.kind == "gate" ) {
+            const tripoint_abs_omt omt( match->count, match->detail, match->hp );
+            paid.decision.tile = spell_gate_tile( omt );
+            if( !paid.decision.tile || *paid.decision.tile == who.pos_abs() ||
+                get_creature_tracker().creature_at( *paid.decision.tile ) ) {
+                return reject( spell_refusal::changed );
+            }
+        } else if( group.kind == "hp" ) {
             paid.part = bodypart_str_id( row.id ).id();
             paid.cost = row.count;
             paid.failure_cost = row.detail;
@@ -4818,7 +5906,10 @@ static void resolve_spell_cast( player_activity *act, Character *you, const peer
     spell &spell_being_cast = ( !live && level_override == -1 ) ? you->magic->get_spell( sp ) : temp_spell;
 
     // if level != 1 then we need to set the spell's level
-    if( level_override != -1 ) {
+    if( live && level_override >= 0 && !act->targets.empty() ) {
+        spell_being_cast.set_exp( spell_being_cast.exp_for_level(
+                                    std::min( level_override, spell_being_cast.get_max_level( *you ) ) ) );
+    } else if( level_override != -1 ) {
         spell_being_cast.set_level( *you, level_override );
     }
 
@@ -4866,13 +5957,18 @@ static void resolve_spell_cast( player_activity *act, Character *you, const peer
     std::optional<tripoint_bub_ms> target;
     if( room_random ) {
         target = peer_random_target( *you, spell_being_cast );
+    } else if( guest_cast && !act->targets.empty() && act->coords.empty() ) {
+        // Only vetted self-targeting item spells can reach this branch.
+        target = you->pos_bub();
     } else if( act->coords.empty() ) {
         target = spell_being_cast.select_target( you );
     } else {
         target = get_map().get_bub( act->coords.front() );
     }
     if( live ) {
-        if( !target || !can_finish() || !get_map().inbounds( *target ) ) {
+        if( !target || !can_finish() || !get_map().inbounds( *target ) ||
+            ( realtime::script_aim( act->name ) && !act->coord_set.empty() &&
+              !realtime::valid_script_tile( *you, spell_being_cast, *act->coord_set.begin() ) ) ) {
             return;
         }
         const auto position = get_map().get_abs( *target );
@@ -4906,7 +6002,16 @@ static void resolve_spell_cast( player_activity *act, Character *you, const peer
         // same placement filter again after the picker and before spending anything.
         const bool room_summon = room_cast && spell_being_cast.id()->effect_name == "summon" &&
                                  realtime::peer_ground_spell( spell_being_cast );
-        if( !room_random && ( roll_area || room_summon ) &&
+        const bool room_center = room_cast && *target == you->pos_bub() &&
+                                 realtime::peer_centered_spell( *you, spell_being_cast );
+        const bool room_impact = room_cast && spell_being_cast.get_src().str() == "magiclysm" &&
+                                 realtime::peer_aimed_spell( spell_being_cast ) &&
+                                 ( spell_being_cast.id().str() == "kelvinist_set_everyone_on_fire" ||
+                                   peer_dash( spell_being_cast ) || peer_displacement( spell_being_cast ) ||
+                                   ( !spell_being_cast.id()->additional_spells.empty() &&
+                                     ( spell_being_cast.effect() == "attack" ||
+                                       spell_being_cast.effect() == "ter_transform" ) ) );
+        if( !room_random && ( roll_area || room_summon || room_center || room_impact ) &&
             !peer_spell_area_valid( *you, spell_being_cast, *target ) ) {
             you->add_msg_if_player( m_info, _( "You cannot cast spells at this moment." ) );
             return;
@@ -5011,7 +6116,18 @@ static void resolve_spell_cast( player_activity *act, Character *you, const peer
 
             if( !act->targets.empty() ) {
                 item *it = act->targets.front().get_item();
-                if( it && !it->has_flag( flag_USE_PLAYER_ENERGY ) ) {
+                if( live && it && !act->coords.empty() && realtime::aimed_consumable( it->typeId().str() ) ) {
+                    // The activity binds the actual dose, not its bottle. Keep
+                    // the vessel and any remaining servings after commitment.
+                    auto dose = act->targets.front();
+                    if( it->count_by_charges() && it->charges > 1 ) {
+                        it->mod_charges( -1 );
+                        dose.on_contents_changed();
+                    } else {
+                        dose.remove_item();
+                    }
+                    you->invalidate_weight_carried_cache();
+                } else if( it && !it->has_flag( flag_USE_PLAYER_ENERGY ) ) {
                     you->consume_charges( *it, it->type->charges_to_use() );
                 }
             }

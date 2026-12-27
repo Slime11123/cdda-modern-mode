@@ -7,6 +7,10 @@
 #include "debug.h"
 #include "item.h"
 #include "item_contents.h"
+#include "item_pocket.h"
+#include "json.h"
+#include "json_loader.h"
+#include <sstream>
 #include "item_location.h"
 #include "itype.h"
 #include "map.h"
@@ -27,6 +31,41 @@ static const itype_id itype_purse( "purse" );
 static const itype_id itype_test_tool_belt( "test_tool_belt" );
 static const itype_id itype_tongs_pocket_test( "tongs_pocket_test" );
 static const itype_id itype_wrench_pocket_test( "wrench_pocket_test" );
+
+TEST_CASE( "load_displaced_wrapper_once", "[item_contents]" )
+{
+    item wrapper( itype_id( "wrapper" ) );
+    REQUIRE( wrapper.put_in( item( itype_pickle ), pocket_type::CONTAINER ).success() );
+    REQUIRE( wrapper.length() > 0_mm );
+    item purse( itype_purse );
+    purse.force_insert_item( wrapper, pocket_type::CONTAINER );
+    std::ostringstream buffer;
+    JsonOut out( buffer );
+    purse.get_contents().serialize( out );
+    item_contents saved;
+    saved.deserialize( json_loader::from_string( buffer.str() ).get_object() );
+    const bool spare = GENERATE( false, true );
+    pocket_data small( pocket_type::CONTAINER );
+    small.volume_capacity = 10_liter;
+    small.max_contains_weight = 10_kilogram;
+    small.max_item_length = 1_mm;
+    std::vector<pocket_data> pockets{ small };
+    if( spare ) {
+        pockets.push_back( small );
+        pockets.back().max_item_length = 1_meter;
+    }
+    pockets.emplace_back( pocket_type::MIGRATION );
+    item_contents restored( pockets );
+    restored.combine( saved, false, true, false, true );
+    const auto normal = restored.all_items_top( pocket_type::CONTAINER );
+    const auto overflow = restored.all_items_top( pocket_type::MIGRATION );
+    REQUIRE( normal.size() == ( spare ? 1 : 0 ) );
+    REQUIRE( overflow.size() == ( spare ? 0 : 1 ) );
+    const item *recovered = spare ? normal.front() : overflow.front();
+    CHECK( recovered->typeId() == wrapper.typeId() );
+    REQUIRE( recovered->all_items_top().size() == 1 );
+    CHECK( recovered->all_items_top().front()->typeId() == itype_pickle );
+}
 
 TEST_CASE( "item_contents" )
 {

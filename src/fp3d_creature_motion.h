@@ -2,9 +2,74 @@
 
 #include "fp3d_ultica_walk.h"
 #include "fp3d_zombie_run.h"
+#include "fp3d_zombie_fall.h"
 
 namespace fp3d_creature_walk
 {
+// Profile -1 uses the full canvas for glyphs and unclassified art.
+template<typename Emit>
+void fall_mesh( int variant, int frame, bool mirror, bool atlas, Emit emit, bool trim )
+{
+    using namespace fp3d_zombie_fall;
+    const auto *body = variant >= first_gait ? &movement_body( variant ) : nullptr;
+    const int w = body ? body->width : 32, h = body ? body->height : 32;
+    const int l = body ? body->left : 0, r = body ? body->right : w;
+    const int top = body ? body->top : 0, bottom = body ? body->bottom : h;
+    const bool upright = body ? body->motion == gait::stride || body->motion == gait::march :
+                         variant > 0 && anchors( variant ).stride > 0.f;
+    const bool many = body && ( body->motion == gait::scuttle || body->motion == gait::skitter ||
+                                body->motion == gait::hop );
+    const bool air = body && ( body->motion == gait::hover || body->motion == gait::flap );
+    const bool crop = atlas && trim && ( w > 32 || h > 32 );
+    const float side = crop ? std::max( r - l, bottom - top ) : std::max( w, h );
+    const float sx = atlas ? side : w, sy = atlas ? side : h;
+    const float cx = crop ? ( l + r ) * .5f : w * .5f;
+    const float cy = crop ? ( top + bottom ) * .5f : h * .5f;
+    // Keep a bounded cache of pixel runs. No textures or creature pointers
+    // survive the draw, and mirrored views share the same source pose.
+    struct entry {
+        int profile = 0;
+        int step = -1;
+        std::vector<run> runs;
+    };
+    static thread_local std::array<entry, 256> cache;
+    const int profile = variant > 0 && variant < first_profile ? 1 : variant;
+    auto &slot = cache[( static_cast<unsigned>( profile ) * 37 + frame ) % cache.size()];
+    if( slot.profile != profile || slot.step != frame ) {
+        slot.profile = profile;
+        slot.step = frame;
+        const auto &k = poses[frame - first];
+        painter out{ w, h, air ? h : bottom, {} };
+        if( frame == fp3d_zombie_fall::first || frame == fp3d_zombie_fall::last ) {
+            for( int y = top; y < bottom; ++y ) {
+                out.runs.push_back( { l, y, r, {l, y} } );
+            }
+        } else if( upright ) {
+            const bool hulk = body && body->id.find( "mon_zombie_hulk" ) == 0;
+            humanoid( out, k, l, top, r, bottom, hulk, variant < first_profile );
+        } else {
+            const int hip = body && body->hip > top && body->hip < bottom ? body->hip :
+                            top + ( bottom - top ) * ( many ? 5 : 6 ) / 10;
+            const int split = body && body->split > l && body->split < r ? body->split : ( l + r ) / 2;
+            low_body( out, k, l, top, r, bottom, hip, split, many, air );
+        }
+        slot.runs = std::move( out.runs );
+    }
+    for( const auto &piece : slot.runs ) {
+        const auto vertex = [&]( int x, int y ) {
+            const float u = .5f + ( mirror ? cx - x : x - cx ) / sx;
+            const float v = .5f + ( y - cy ) / sy;
+            const float dx = ( piece.dst.x - piece.x ) / sx, dy = ( piece.dst.y - piece.y ) / sy;
+            emit( u, v, u + ( mirror ? -dx : dx ), v + dy );
+        };
+        const int a = mirror ? piece.end : piece.x, z = mirror ? piece.x : piece.end;
+        vertex( a, piece.y + 1 );
+        vertex( z, piece.y + 1 );
+        vertex( z, piece.y );
+        vertex( a, piece.y );
+    }
+}
+
 // Bull: 12 leg pieces, 5 seam covers, 3 torso pieces and 4 tail pieces.
 inline constexpr int max_pose_pieces = 24;
 // A piece is always translated by whole source pixels. Its four corners
@@ -13,6 +78,13 @@ template<typename Emit>
 void movement_mesh( int variant, int frame, bool mirror, bool atlas, Emit emit,
                     bool trim_monster = true )
 {
+    if( frame >= fp3d_zombie_fall::first ) {
+        if( frame <= fp3d_zombie_fall::last ) {
+            fall_mesh( variant, frame, mirror, atlas, emit, trim_monster );
+            return;
+        }
+        frame = 0;
+    }
     if( variant < first_gait ) {
         action_mesh( variant, frame, mirror, emit );
         return;

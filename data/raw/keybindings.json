@@ -720,6 +720,13 @@
   },
   {
     "type": "keybinding",
+    "id": "TOGGLE_CRAFTABLE_ONLY",
+    "category": "CRAFTING",
+    "name": "Craftable only",
+    "bindings": [ { "input_method": "keyboard_any", "key": "p" } ]
+  },
+  {
+    "type": "keybinding",
     "id": "SCROLL_RECIPE_INFO_UP",
     "category": "CRAFTING",
     "name": "Scroll recipe info up",

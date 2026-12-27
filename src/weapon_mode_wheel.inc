@@ -37,6 +37,7 @@ struct weapon_wheel_state {
                 return;
             }
             const auto &id = choices[index].id;
+            fp3d_spell_mode::selected.reset();
             if( remote ) {
                 weapon_mode::peer_request = "mode:" + weapon + ":" + id;
             } else if( g && weapon_mode::select( get_avatar(), weapon, id ) ) {
@@ -201,6 +202,41 @@ struct weapon_wheel_state {
             seconds = realtime;
             chinese = fp3d_ui::uses_chinese();
         }
+        const auto *magic = realtime && !preview && fp3d_spell_mode::selected &&
+                            !fp3d_spell_mode::buttons.weapon ? &*fp3d_spell_mode::selected : nullptr;
+        // The turn-based HUD can describe an existing cast, but never arms a
+        // gesture or changes the native target picker.
+        fp3d_spell_mode::selection turn_cast;
+        if( !realtime && !peer && !preview && g && fp3d_compositor::uses_hud() &&
+            get_avatar().activity.id().str() == "ACT_SPELLCASTING" && fp3d_modern_ui::magiclysm_enabled() ) {
+            const auto &job = get_avatar().activity;
+            const spell_id id( job.name );
+            if( id.is_valid() && !job.targets.empty() && job.targets.front() &&
+                job.values.size() == 3 && job.values[0] >= 0 ) {
+                const scoped_rng_restore preserve_preview_rng;
+                spell sp( id );
+                sp.set_exp( sp.exp_for_level( std::min( job.values[0], sp.get_max_level( get_avatar() ) ) ) );
+                turn_cast.name = sp.name();
+                turn_cast.level = sp.get_level();
+                turn_cast.price = job.values[2] ?
+                                  std::to_string( sp.energy_cost( get_avatar() ) ) + " " + sp.energy_string() :
+                                  std::to_string( job.targets.front()->type->charges_to_use() ) + text( " charge", " 充能" );
+                turn_cast.failure = job.values[1] ? 0 :
+                                    static_cast<int>( std::round( 100 * sp.spell_fail( get_avatar() ) ) );
+                magic = &turn_cast;
+            } else if( id.is_valid() && get_avatar().magic->knows_spell( id ) ) {
+                const spell &sp = get_avatar().magic->get_spell( id );
+                const scoped_rng_restore preserve_preview_rng;
+                turn_cast.name = sp.name();
+                turn_cast.level = sp.get_level();
+                turn_cast.price = std::to_string( sp.energy_cost( get_avatar() ) ) + " " + sp.energy_string();
+                turn_cast.failure = static_cast<int>( std::round( 100 * sp.spell_fail( get_avatar() ) ) );
+                magic = &turn_cast;
+            }
+        }
+        if( next.empty() && magic ) {
+            next.push_back( { "", "", "", false, true } );
+        }
         choices = std::move( next );
         pages.total = static_cast<int>( choices.size() );
         if( pages.page >= pages.count() ) {
@@ -236,16 +272,45 @@ struct weapon_wheel_state {
             strip_frame( rect );
             label( s, rect.x + rect.w / 2, rect.y + rect.h / 2, rect.w - fw, 11 );
         };
-        const std::string hint = choices.size() > 1 ? text( "  [MMB]", "  [中键]" ) : "";
+        const auto *overlay = peer ? source->visible_spell_overlay() :
+                              ( fp3d_spell_mode::overlay ? &*fp3d_spell_mode::overlay : nullptr );
+        const std::string hint = magic == &turn_cast ? "" :
+                                 magic && overlay && !overlay->valid ? text( " · Invalid target", " · 目标无效" ) :
+                                 magic && overlay && overlay->variable && magic->id == "druid_summon_brambles" ?
+                                 text( " · Arc / line", " · 弧形或直线" ) :
+                                 magic && overlay && overlay->variable ? text( " · Variable area", " · 范围可变" ) :
+                                 magic ? text( "  [X] Weapon", "  [X] 武器" ) :
+                                 choices.size() > 1 ? text( "  [MMB]", "  [中键]" ) : "";
         const bool defense = weapon_mode::defensive( choices[current].id );
         const bool held_down = defense && !weapon_mode::wheel_open &&
                                ( remote ? ( SDL_GetMouseState( nullptr, nullptr ) & SDL_BUTTON_LMASK ) != 0 :
                                  g && weapon_mode::guarding( get_avatar() ) );
-        const std::string prefix = defense ? ( held_down ? text( "Guarding · ", "防御中 · " ) :
+        const std::string prefix = magic ? magic->name + " Lv." + std::to_string( magic->level ) + " · " :
+                                   defense ? ( held_down ? text( "Guarding · ", "防御中 · " ) :
                                    text( "Hold LMB · ", "按住左键 · " ) ) : text( "Attack · ", "攻击模式 · " );
-        const std::string active_mode = choices[current].label;
+        const auto progress = peer ? source->attack_progress : fp3d_attack_bar::progress;
+        const bool casting = magic && fp3d_spell_mode::buttons.casting && progress;
+        std::string active_mode = choices[current].label;
+        if( magic ) {
+            active_mode = magic->price + text( " · Fail ", " · 失败 " ) +
+                          std::to_string( magic->failure ) + "%";
+            if( magic == &turn_cast ) {
+                active_mode += " · " + std::to_string( get_avatar().activity.moves_left ) +
+                               text( " moves left", " 剩余行动点" );
+            } else if( casting ) {
+                const auto work = peer ? source->work : fp3d_hud::activity_status( get_avatar(), get_map() );
+                const std::string remaining = work && !work->remaining.empty() ? work->remaining :
+                                              std::to_string( static_cast<int>( *progress * 100 ) ) + "%";
+                active_mode = text( "Casting ", "施法中 " ) + remaining + " · " + active_mode;
+            } else if( realtime::script_aim( magic->id ) ) {
+                active_mode += text( " · Aim", " · 指向" );
+            } else {
+                active_mode += magic->automatic ? text( " · Auto", " · 自动目标" ) :
+                               text( " · Range ", " · 射程 " ) + std::to_string( magic->range );
+            }
+        }
         const std::string summary = prefix + active_mode + hint +
-                                    ( choices.size() == 1 ? "  " + passive : "" );
+                                    ( !magic && choices.size() == 1 ? "  " + passive : "" );
         constexpr int gap = 6;
         // A manually placed badge has the full canvas available, even when the
         // shortcut bar moves against the left edge.

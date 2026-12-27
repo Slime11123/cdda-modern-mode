@@ -16,7 +16,8 @@ void record_birth( avatar &who );
 std::optional<tripoint_abs_ms> character_origin( const avatar &who );
 std::optional<tripoint_abs_ms> restore_origin( avatar &who, const cata_path &dir );
 bool remember_origin( const cata_path &dir, const tripoint_abs_ms &pos );
-std::optional<tripoint_abs_ms> world_origin( const cata_path &dir );
+bool set_world_spawn( const cata_path &dir, const tripoint_abs_ms &pos );
+std::optional<tripoint_abs_ms> world_origin( const cata_path &dir, bool explicit_only = false );
 std::optional<tripoint_abs_ms> nearest_spawn( const tripoint_abs_ms &center,
         const std::function<bool( const tripoint_abs_ms & )> &allowed );
 bool safe_spawn( const tripoint_abs_ms &pos, const std::vector<tripoint_abs_ms> &reserved );

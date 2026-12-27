@@ -21,6 +21,8 @@ struct chapter {
     chapter_view view = chapter_view::current;
 };
 
+std::string binding_text( const std::string &category, const std::string &action );
+std::string world_binding( const std::string &action );
 void show( std::vector<chapter> chapters, bool first_visit );
 } // namespace survival_guide
 #endif

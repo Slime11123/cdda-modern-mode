@@ -44,6 +44,8 @@ std::vector<character_record> guest_characters( const cata_path &world_dir,
         const std::string &world, const std::string &owner );
 std::optional<character_record> guest_character( const cata_path &world_dir,
         const std::string &world, const std::string &owner, const std::string &id );
+bool delete_guest_character( const cata_path &world_dir, const std::string &world,
+                             const std::string &owner, const std::string &id );
 bool store_character( const cata_path &world_dir, character_record &record,
                       const avatar *guest = nullptr, const std::string &scenario_name = {},
                       fp3d_inventory::hotbar *bar = nullptr,

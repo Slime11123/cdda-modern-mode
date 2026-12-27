@@ -10,6 +10,13 @@
 #if defined(TILES)
 
 #include "fp3d_ui_language.h"
+#include "fp3d_spell_mode.h"
+#include "itype.h"
+#include "realtime_spell_choice.h"
+#include "scoped_rng.h"
+#include "fp3d_modern_ui.h"
+#include "magic.h"
+#include "player_activity.h"
 #include "world_panel_style.h"
 #if defined(ENABLE_FP3D)
 #include "fp3d_aim_reticle_sdl.h"
@@ -842,12 +849,12 @@ SDL_Texture_Ptr copy_2d_display_buffer()
     return image;
 }
 
-static void draw_realtime_range_label( const SDL_Rect &clip, float x, float y )
+static void draw_realtime_range_label( const SDL_Rect &clip, float x, float y, int radius )
 {
-    if( fp3d_realtime_range::radius > 0 && font ) {
+    if( radius > 0 && font ) {
         const std::string label = string_format(
                                       fp3d_ui::text( "Range: %d tiles", "\u5c04\u7a0b\uff1a%d \u683c" ),
-                                      fp3d_realtime_range::radius );
+                                      radius );
         const int w = utf8_width( label ) * font->width;
         if( w + 8 < clip.w && font->height + 8 < clip.h ) {
             const point label_pos( std::clamp( static_cast<int>( x ) + 16, clip.x + 4,
@@ -1002,7 +1009,8 @@ static void refresh_display_impl( [[maybe_unused]] bool realtime_frame )
         fp3d_hit_marker::begin_frame( true, marker_now );
     }
     if( ( realtime_pointer_reticle || ( overhead_pointer && fp3d_hit_marker::opacity( marker_now ) > 0.f ) ) &&
-        !fp3d_compositor::peer_world() && fp3d_compositor::world_pointer_input() &&
+        !fp3d_compositor::peer_world() && !fp3d_multiplayer::peer_view::presented &&
+        fp3d_compositor::world_pointer_input() &&
         ( !fp3d_compositor::view_3d() || fp3d_compositor::overhead() ) ) {
         const auto bounds = fp3d_compositor::viewport_pixels();
         const SDL_Rect clip{ bounds[0], bounds[1], bounds[2], bounds[3] };
@@ -1019,7 +1027,7 @@ static void refresh_display_impl( [[maybe_unused]] bool realtime_frame )
             if( realtime_pointer_reticle && !replace_pointer ) {
                 fp3d_aim_reticle::draw( renderer.get(), view, realtime_pointer_reticle, SDL_FPoint{ x, y } );
             }
-            draw_realtime_range_label( clip, x, y );
+            draw_realtime_range_label( clip, x, y, fp3d_realtime_range::radius );
             fp3d_hit_marker::draw( renderer.get(), view, x, y, marker_now );
             SDL_SetRenderClipRect( renderer.get(), nullptr );
         }
@@ -1028,7 +1036,7 @@ static void refresh_display_impl( [[maybe_unused]] bool realtime_frame )
     // QA: attribute the overlay slice to the HUD panels and the entry overlay,
     // so a per-frame cost there is not reported as one unexplained number.
     const Uint64 fp3d_hud_started = SDL_GetPerformanceCounter();
-    if( !fp3d_compositor::peer_world() ) {
+    if( !fp3d_compositor::peer_world() && !fp3d_multiplayer::peer_view::presented ) {
         draw_fp3d_hud();
     }
     const Uint64 fp3d_hud_drawn = SDL_GetPerformanceCounter();
@@ -1105,7 +1113,7 @@ std::string wait_for_guest_input( input_context &input )
 {
     restore_on_out_of_scope restore( guest_frame_wait );
     guest_frame_wait = true;
-    return input.handle_input( 12 );
+    return input.handle_input( fp3d_compositor::view_3d() ? 12 : 2 );
 }
 
 void refresh_realtime_display()
@@ -2198,12 +2206,16 @@ static void draw_fp3d_hud( const fp3d_multiplayer::peer_view *peer,
                 }
             }
             fp3d_hit_marker::draw( renderer.get(), frame, x, y, marker_now );
-        } else if( peer->aim_anchor && ( peer->steadiness || modern_reach::active() ) ) {
-            fp3d_aim_reticle::draw( renderer.get(), frame, modern_reach::active() ? 1.f : peer->steadiness,
+        } else if( peer->aim_anchor && ( fp3d_spell_mode::selected || peer->steadiness || modern_reach::active() ) ) {
+            fp3d_aim_reticle::draw( renderer.get(), frame, fp3d_spell_mode::selected || modern_reach::active() ? 1.f : peer->steadiness,
                                     SDL_FPoint{ peer->aim_anchor->first, peer->aim_anchor->second } );
         }
         if( !preview && !peer->death_tick && peer->aim_anchor ) {
-            draw_realtime_range_label( clip, peer->aim_anchor->first, peer->aim_anchor->second );
+            draw_realtime_range_label( clip, peer->aim_anchor->first, peer->aim_anchor->second,
+                                       peer->displayed_aim_range );
+        }
+        for( const auto &bar : peer->remote_bars ) {
+            fp3d_attack_bar::draw( renderer.get(), frame, bar.x, bar.y, bar.scale, bar.progress );
         }
         if( peer->attack_anchor && peer->attack_progress ) {
             fp3d_attack_bar::draw( renderer.get(), frame, peer->attack_anchor->first,
@@ -2307,7 +2319,8 @@ static void draw_fp3d_hud( const fp3d_multiplayer::peer_view *peer,
     const int panel_h = font->height * 6 + 2 * pad;
     const auto warnings = fp3d_hud::warning_rows( hud, ( left_width - 2 * pad ) / font->width );
     const int status_header_rows = 1 + !hud.weapon_status.empty() + static_cast<int>( warnings.size() );
-    const int status_height = panel_h + ( status_header_rows - 1 ) * font->height;
+    const int status_height = 2 * pad + font->height *
+                              ( status_header_rows + static_cast<int>( hud.status_entries.size() ) );
     const int status_y = hotbar_y - status_height - pad;
     const int health_preferred_height = std::max( 180, font->height * 6 + 2 * pad );
     const int mini = std::min( { 26 * font->width, area[2] / 3, area[3] / 2,
@@ -2850,7 +2863,34 @@ static void draw_fp3d_hud( const fp3d_multiplayer::peer_view *peer,
         for( size_t i = 0; i < hud.status_entries.size(); ++i ) {
             const auto &entry = hud.status_entries[i];
             const int y = status_box.y + pad + font->height * ( static_cast<int>( i ) + status_header_rows );
-            if( status_icons && i < fp3d_status_icons::count ) {
+            const bool mana = hud.mana && i + 1 == hud.status_entries.size();
+            int cost = 0;
+            if( mana ) {
+                const auto &selected = fp3d_spell_mode::selected;
+                if( !preview && selected && selected->wand.empty() && !fp3d_spell_mode::buttons.weapon &&
+                    spell_id( selected->id ).is_valid() &&
+                    spell( spell_id( selected->id ) ).energy_source() == magic_energy_type::mana ) {
+                    cost = std::max( 0, selected->cost );
+                }
+                // Faceted crystal, drawn at the same centre as the icon atlas.
+                const int cx = ( status_box.x + bar_x ) / 2;
+                const int cy = y + font->height / 2;
+                const int radius = std::max( 2, ( font->height - 2 ) / 2 );
+                for( int dy = -radius; dy <= radius; ++dy ) {
+                    const int w = ( radius - std::abs( dy ) ) * 4 / 5;
+                    SDL_Rect band{ cx - w, cy + dy, 2 * w + 1, 1 };
+                    SDL_SetRenderDrawColor( renderer.get(), 99, 53, 164, 255 );
+                    RenderFillRectPixels( renderer.get(), &band );
+                    band.x += dy < 0 ? 0 : w;
+                    band.w = w + 1;
+                    SDL_SetRenderDrawColor( renderer.get(), 189, 146, 255, 255 );
+                    RenderFillRectPixels( renderer.get(), &band );
+                    band.w = std::max( 1, w - radius / 3 );
+                    band.x = cx - band.w / 2;
+                    SDL_SetRenderDrawColor( renderer.get(), 245, 228, 255, 255 );
+                    RenderFillRectPixels( renderer.get(), &band );
+                }
+            } else if( status_icons && i < fp3d_status_icons::count ) {
                 const SDL_Rect source = fp3d_status_icons::source_rect( static_cast<int>( i ) );
                 const SDL_Rect icon = fp3d_status_icons::destination_rect(
                                           { status_box.x, y, bar_x - status_box.x, font->height } );
@@ -2867,11 +2907,24 @@ static void draw_fp3d_hud( const fp3d_multiplayer::peer_view *peer,
                     SDL_SetRenderDrawColor( renderer.get(), ( entry.rgb >> 16 ) & 255,
                                             ( entry.rgb >> 8 ) & 255, entry.rgb & 255, 255 );
                     RenderFillRectPixels( renderer.get(), &track );
+                    if( mana && cost > 0 && hud.mana->maximum > 0 ) {
+                        const float after = std::clamp( ( static_cast<float>( hud.mana->current ) - cost ) /
+                                                       hud.mana->maximum, 0.f, 1.f );
+                        const int keep = static_cast<int>( ( available - value_space ) * after + .5f );
+                        if( keep < track.w ) {
+                            track.x += keep;
+                            track.w -= keep;
+                            SDL_SetRenderDrawColor( renderer.get(), 224, 199, 255, 255 );
+                            RenderFillRectPixels( renderer.get(), &track );
+                        }
+                    }
                 }
             }
             if( value_space > 0 ) {
+                const bool shortfall = mana && cost > 0 && hud.mana->current < cost;
                 draw_string( *font, renderer, geometry, entry.value,
-                             point( right - value_space + font->width, y ), fp3d_ui_white );
+                             point( right - value_space + font->width, y ),
+                             shortfall ? fp3d_ui_warning : fp3d_ui_white );
             }
         }
 
@@ -2942,6 +2995,14 @@ static void draw_fp3d_hud( const fp3d_multiplayer::peer_view *peer,
                     const SDL_Point center{ head.x, head.y + tilecontext->get_tile_height() * 3 / 2 };
                     if( SDL_PointInRect( &center, &clip ) ) {
                         visible_players.insert( who.realtime_entity_id() );
+                        if( &who != &get_avatar() ) {
+                            const SDL_FRect bounds{ static_cast<float>( clip.x ), static_cast<float>( clip.y ),
+                                                    static_cast<float>( clip.w ), static_cast<float>( clip.h ) };
+                            fp3d_attack_bar::draw( renderer.get(), bounds, center.x,
+                                                   center.y + tilecontext->get_tile_height() * .5f,
+                                                   tilecontext->get_tile_width(),
+                                                   fp3d_multiplayer::admission_server::player_progress( who ) );
+                        }
                     }
                     labels.push_back( { head, fp3d_multiplayer::admission_server::player_label( who, nickname ),
                                         fp3d_multiplayer::chat::bubble( who.realtime_entity_id() ) } );
@@ -6306,6 +6367,7 @@ static void CheckMessages( bool defer_panel_present = false
                     // realtime dispatcher supplies the modern presentation.
                     const std::string look = action_ident( ACTION_LOOK );
                     world_bindings.register_action( look );
+                    world_bindings.register_action( action_ident( ACTION_DEBUG ) );
                     const std::string quicksave = action_ident( ACTION_QUICKSAVE );
                     const std::string quickload = action_ident( ACTION_QUICKLOAD );
                     world_bindings.register_action( quicksave );
@@ -6349,8 +6411,8 @@ static void CheckMessages( bool defer_panel_present = false
                         realtime->nearby_pressed = true;
                         break;
                     }
-                    if( world_action == look ) {
-                        realtime->classic_action = ACTION_LOOK;
+                    if( world_action == look || world_action == action_ident( ACTION_DEBUG ) ) {
+                        realtime->classic_action = world_action == look ? ACTION_LOOK : ACTION_DEBUG;
                         break;
                     }
                     if( world_action == zones || world_action == loot ) {

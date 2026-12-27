@@ -32,6 +32,7 @@
 #include "json.h"
 #include "json_loader.h"
 #include "map.h"
+#include "field_type.h"
 #include "map_helpers.h"
 #include "monster.h"
 #include "npc.h"
@@ -124,6 +125,52 @@ TEST_CASE( "realtime_ledge_offers_interaction_instead_of_a_walk_into_air",
     CHECK( choice->action == ACTION_EXAMINE );
     REQUIRE( choice->command );
     CHECK( std::string( choice->command ) == "FP3D_OBJECT_USE" );
+}
+
+TEST_CASE( "shallow_water_offers_collection_and_laundry", "[maintenance_menu][context_2d]" )
+{
+    clear_avatar();
+    clear_map();
+    clear_npcs();
+    set_time_to_day();
+    auto &you = get_avatar();
+    auto &here = get_map();
+    you.setpos( here, tripoint_bub_ms( 65, 65, 0 ) );
+    const auto p = you.pos_bub( here ) + tripoint::east;
+    here.ter_set( p, ter_str_id( "t_water_sh" ) );
+    fp3d_snapshot::prepare_view( you, here );
+    const auto choices = fp3d_interaction::context_2d_entries( p, you, here );
+    for( const std::string name : { "FP3D_WATER_SOURCE", "FP3D_WASH_ITEMS" } ) {
+        CAPTURE( name );
+        CHECK( std::any_of( choices.begin(), choices.end(), [&]( const auto &entry ) {
+            return entry.enabled && entry.command && name == entry.command;
+        } ) );
+    }
+}
+
+TEST_CASE( "adjacent_fire_offers_cooking_only_while_lit", "[fp3d][context_2d][crafting]" )
+{
+    clear_avatar();
+    clear_map();
+    clear_npcs();
+    set_time_to_day();
+    auto &you = get_avatar();
+    auto &here = get_map();
+    you.setpos( here, tripoint_bub_ms( 65, 65, 0 ) );
+    const auto p = you.pos_bub( here ) + tripoint::east;
+    here.ter_set( p, ter_str_id( "t_floor" ) );
+    const auto cook = [&] {
+        fp3d_snapshot::prepare_view( you, here );
+        const auto choices = fp3d_interaction::context_2d_entries( p, you, here );
+        return std::any_of( choices.begin(), choices.end(), []( const auto &entry ) {
+            return entry.action == ACTION_CRAFT && entry.enabled;
+        } );
+    };
+    CHECK_FALSE( cook() );
+    here.add_field( p, fd_fire.id(), 1 );
+    CHECK( cook() );
+    here.remove_field( p, fd_fire.id() );
+    CHECK_FALSE( cook() );
 }
 
 TEST_CASE( "modern_context_vertical_entries_cover_stairs_and_downspouts",

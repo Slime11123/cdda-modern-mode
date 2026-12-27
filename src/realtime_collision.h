@@ -50,6 +50,8 @@ bool has_clear_segment( world_position from, world_position to, const collision_
 bool within_creature_reach( const Creature &actor, const Creature &target, const map &here,
                             double range = 1.5 );
 bool within_interaction_reach( const Character &actor, const Creature &target, const map &here );
+inline constexpr int dialogue_range = 4;
+bool can_speak_to_npc( const Character &actor, const npc &person, const map &here );
 bool npc_available_for_dialogue( const npc &person );
 bool can_interact_with_npc( const Character &actor, const npc &person, const map &here );
 // A dropped piece of furniture occupies a whole map tile. A harness follows

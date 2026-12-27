@@ -4417,6 +4417,25 @@ void map::bash_ter_furn( const tripoint_bub_ms &p, bash_params &params, bool rep
         }
     }
 
+    // A distant player's single-level map cannot use ter(below). Restore the
+    // same supporting roof now, before the next full map load and collision tick.
+    if( !zlevels && smash_ter && !bash->bash_below && p.z() > -OVERMAP_DEPTH &&
+        ter( p ) == ter_t_open_air && realtime::is_guest_region( *this ) ) {
+        tripoint_abs_sm sm;
+        point_sm_ms local;
+        std::tie( sm, local ) = coords::project_remain<coords::sm>( get_abs( below ) );
+        if( const submap *lower = MAPBUFFER.lookup_submap( sm ) ) {
+            const ter_t &support = lower->get_ter( local ).obj();
+            if( support.has_flag( ter_furn_flag::TFLAG_SUPPORTS_ROOF ) ||
+                support.has_flag( "NATURAL_UNDERGROUND" ) ) {
+                const auto &roof = support.roof;
+                if( roof && roof != ter_str_id::NULL_ID() ) {
+                    ter_set( p, below.z() == -1 && roof == ter_t_rock_floor ? ter_t_dirt : roof );
+                }
+            }
+        }
+    }
+
     // The isolated title camera never picks up rubble. Large collapses can
     // spend seconds routing thousands of drops away from full item stacks.
 #if defined(TILES) && defined(ENABLE_FP3D)

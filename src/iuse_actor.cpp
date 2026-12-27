@@ -1,5 +1,7 @@
 #include "realtime_fuse.h"
 #include "iuse_actor.h"
+#include "realtime_spell_choice.h"
+#include "realtime_survey.h"
 #include "realtime_item_work.h"
 #include "realtime_tent.h"
 #include "realtime_deployment.h"
@@ -1522,8 +1524,17 @@ void reveal_map_actor::reveal_targets( const tripoint_abs_omt &center,
     const auto places = overmap_buffer.find_all( center, target.first, radius, false,
                         target.second );
     for( const tripoint_abs_omt &place : places ) {
-        if( overmap_buffer.seen( place ) != om_vision_level::full ) {
-            // Should be replaced with the character using the item passed as an argument if NPCs ever learn to use maps
+        const auto *choice = realtime::current_spell_choice;
+        if( choice && choice->remote && choice->spell_name == "earthshaper_reveal_world_map" ) {
+            const auto memory = realtime::scoped_survey::for_actor( *choice->owner );
+            if( memory.known && memory.dirty && memory.known->insert( place ).second ) {
+                choice->owner->map_revealed_omts.emplace( place );
+                *memory.dirty = true;
+            }
+            if( !memory.shared ) {
+                continue;
+            }
+        } else if( overmap_buffer.seen( place ) != om_vision_level::full ) {
             get_avatar().map_revealed_omts.emplace( place );
         }
         overmap_buffer.reveal( place, reveal_distance );
@@ -1738,18 +1749,16 @@ ret_val<void> firestarter_actor::can_use( const Character &p, const item &it,
 
 float firestarter_actor::light_mod( map *here, const tripoint_bub_ms &pos ) const
 {
-    if( here != &reality_bubble() ) {
-        debugmsg( "not supported outside the reality bubble" );
-        return 0.0f;
-    }
+    // Ordinary ignition tools work independently of the host's map and sky.
     if( !need_sunlight ) {
         return 1.0f;
     }
-    if( g->is_sheltered( pos ) ) {
+    if( !here || !here->inbounds( pos ) || g->is_sheltered( here, pos ) ) {
         return 0.0f;
     }
-
-    if( incident_sun_irradiance( get_weather().weather_id, calendar::turn ) > irradiance::moderate ) {
+    const auto weather = here == &reality_bubble() ? get_weather().weather_id :
+                         current_weather( here->get_abs( pos ), calendar::turn );
+    if( incident_sun_irradiance( weather, calendar::turn ) > irradiance::moderate ) {
         return std::pow( g->natural_light_level( pos.z() ) / 80.0f, 8 );
     }
 
@@ -4027,11 +4036,26 @@ std::optional<int> heal_actor::use( Character *p, item &it, map *here,
     }
 
     Character &patient = get_patient( *p, here, pos );
-    const bodypart_str_id hpp = use_healing_item( *p, patient, it, false ).id();
+    const auto *choice = realtime::choice_for( p );
+    const bool remote_spell = choice && choice->remote && choice->spell_name == "druid_disinfectant";
+    const bodypart_str_id hpp = remote_spell ? bodypart_str_id( choice->part ) :
+                                use_healing_item( *p, patient, it, false ).id();
+    if( remote_spell && ( &patient != p || !hpp.is_valid() || !can_treat_self( *p, hpp.id() ) ) ) {
+        return std::nullopt;
+    }
     if( hpp == bodypart_str_id::NULL_ID() ) {
         return std::nullopt;
     }
 
+    if( choice && choice->spell_name == "druid_disinfectant" && &patient == p ) {
+        // The native dose costs one move and expires on the next calendar
+        // second. Complete treatment before accelerated calendar cleanup.
+        if( can_treat_self( *p, hpp.id() ) ) {
+            p->mod_moves( -treatment_cost( *p ) );
+            finish_using( *p, patient, it, hpp.id() );
+        }
+        return 0;
+    }
     p->assign_activity( firstaid_activity_actor( treatment_cost( *p ), it.tname(), patient.getID() ) );
 
     // Player: Only time this item_location gets used in firstaid::finish() is when activating the item's

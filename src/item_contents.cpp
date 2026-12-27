@@ -681,6 +681,7 @@ void item_contents::combine( const item_contents &read_input, const bool convert
 {
     std::list<item_pocket> mismatched_pockets;
     std::vector<item> uninserted_items;
+    std::vector<const item *> displaced;
     size_t pocket_index = 0;
 
     for( const item &pocket : read_input.additional_pockets ) {
@@ -733,9 +734,13 @@ void item_contents::combine( const item_contents &read_input, const bool convert
                 const ret_val<item *> inserted = current_pocket_iter->insert_item( *it,
                                                  into_bottom, restack_charges, ignore_contents );
                 if( !inserted.success() ) {
-                    uninserted_items.push_back( *it );
-                    debugmsg( "error: item %s cannot fit into pocket while loading: %s",
-                              it->typeId().str(), inserted.str() );
+                    if( !convert && pocket.saved_type() == pocket_type::CONTAINER ) {
+                        displaced.push_back( it );
+                    } else {
+                        uninserted_items.push_back( *it );
+                        debugmsg( "error: item %s cannot fit into pocket while loading: %s",
+                                  it->typeId().str(), inserted.str() );
+                    }
                 }
             }
 
@@ -763,6 +768,18 @@ void item_contents::combine( const item_contents &read_input, const bool convert
         }
     }
 
+    // A filled wrapper can be longer than it was when originally packed.
+    // Restore all original occupants first, then try other ordinary pockets
+    // without bypassing capacity or opening seals. Overflow uses MIGRATION.
+    for( const item *it : displaced ) {
+        const bool recovered = std::any_of( contents.begin(), contents.end(), [&]( item_pocket &dest ) {
+            return dest.is_type( pocket_type::CONTAINER ) && !dest.sealed() &&
+                   dest.insert_item( *it, into_bottom, restack_charges, false ).success();
+        } );
+        if( !recovered ) {
+            uninserted_items.push_back( *it );
+        }
+    }
     for( const item &uninserted_item : uninserted_items ) {
         insert_item( uninserted_item, pocket_type::MIGRATION, ignore_contents );
     }

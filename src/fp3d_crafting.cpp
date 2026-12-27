@@ -67,6 +67,23 @@ std::vector<entry> capture( const avatar &you )
     } );
     return result;
 }
+std::set<recipe_id> craftable( const avatar &you, const std::vector<entry> &recipes, int batch )
+{
+    scoped_rng_restore restore_rng;
+    const bool live = get_creature_tracker().continuous_projection();
+    std::set<recipe_id> result;
+    for( const auto &row : recipes ) {
+        const auto &rec = *row.id;
+        if( ( !live || rec.supports_realtime_crafting() ) &&
+            ( !rec.is_practice() || rec.skill_used.is_null() ||
+              you.get_skill_level( rec.skill_used ) >= rec.get_difficulty( you ) ) &&
+            you.can_start_craft( &rec, recipe_filter_flags::none, batch ) ) {
+            result.insert( row.id );
+        }
+    }
+    return result;
+}
+
 bool is_favorite( const recipe_id &id )
 {
     return uistate.favorite_recipes.count( id ) != 0;

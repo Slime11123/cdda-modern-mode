@@ -56,14 +56,14 @@ std::optional<tripoint_abs_ms> restore_origin( avatar &who, const cata_path &dir
     return origin;
 }
 
-std::optional<tripoint_abs_ms> world_origin( const cata_path &dir )
+std::optional<tripoint_abs_ms> world_origin( const cata_path &dir, bool explicit_only )
 {
     const auto path = dir / "multiplayer.origin.json";
     std::optional<tripoint_abs_ms> result;
     if( file_exist( path ) && read_from_file_json( path, [&]( const JsonValue &value ) {
         const auto obj = value.get_object();
         obj.allow_omitted_members();
-        if( obj.get_int( "version" ) == 1 ) {
+        if( obj.get_int( "version" ) == 1 && ( !explicit_only || obj.get_bool( "host_set", false ) ) ) {
             result.emplace( obj.get_int( "x" ), obj.get_int( "y" ), obj.get_int( "z" ) );
         }
     } ) ) {
@@ -72,21 +72,32 @@ std::optional<tripoint_abs_ms> world_origin( const cata_path &dir )
     return std::nullopt;
 }
 
-bool remember_origin( const cata_path &dir, const tripoint_abs_ms &pos )
+static bool save_origin( const cata_path &dir, const tripoint_abs_ms &pos, bool host_set )
 {
     const auto path = dir / "multiplayer.origin.json";
-    if( file_exist( path ) ) {
+    if( !host_set && file_exist( path ) ) {
         return world_origin( dir ).has_value();
     }
     return write_to_file( path, [&]( std::ostream &stream ) {
         JsonOut out( stream );
         out.start_object();
         out.member( "version", 1 );
+        out.member( "host_set", host_set );
         out.member( "x", pos.x() );
         out.member( "y", pos.y() );
         out.member( "z", pos.z() );
         out.end_object();
     }, nullptr );
+}
+
+bool remember_origin( const cata_path &dir, const tripoint_abs_ms &pos )
+{
+    return save_origin( dir, pos, false );
+}
+
+bool set_world_spawn( const cata_path &dir, const tripoint_abs_ms &pos )
+{
+    return save_origin( dir, pos, true );
 }
 
 std::optional<tripoint_abs_ms> nearest_spawn( const tripoint_abs_ms &center,

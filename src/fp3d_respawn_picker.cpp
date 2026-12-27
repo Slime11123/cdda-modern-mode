@@ -91,7 +91,8 @@ std::optional<respawn_choice> respawn_picker::poll( const respawn_targets &playe
                           text( "Respawn at world spawn", "在世界出生点重生" ),
                           fallback_start ? text( "No saved spawn point. Return to where the host opened this room.",
                                              "未记录出生点，返回房主开启本次房间时的位置。" ) :
-                          text( "Return to this character’s first spawn.", "返回这个角色首次进入存档时的出生位置。" ),
+                          text( "Use the host's world spawn, or your original spawn if unset.",
+                                "在房主设置的世界重生点附近重生，未设置时沿用角色出生点。" ),
                           ACTION_NULL, "MP_RESPAWN" } );
         rows.push_back( { text( "Respawn near a player", "在其他玩家附近重生" ),
                           near_hint, ACTION_NULL, "MP_NEARBY", !displayed.empty() } );

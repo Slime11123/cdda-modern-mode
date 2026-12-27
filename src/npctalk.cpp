@@ -147,6 +147,7 @@
 #include "talker.h"
 #include "talker_topic.h"
 #include "teleport.h"
+#include "realtime_spell_choice.h"
 #include "text_snippets.h"
 #include "timed_event.h"
 #include "translation.h"
@@ -3766,6 +3767,40 @@ static Character *get_character_from_id( const std::string &id_str, game *g )
     return temp_guy;
 }
 
+// The remote picker and the actual EOC must evaluate the same JSON filters.
+static std::map<std::string, std::vector<item_search_data>> spell_filters;
+static std::optional<dbl_or_var> earth_gate_range;
+
+int realtime::earth_gate_distance( Character &who )
+{
+    dialogue d( get_talker_for( who ), get_talker_for( who ) );
+    return earth_gate_range ? std::max( 0, static_cast<int>( earth_gate_range->evaluate( d ) ) ) : 0;
+}
+
+bool realtime::in_earth_gate_range( Character &who, const tripoint_abs_ms &tile )
+{
+    return earth_gate_range && rl_dist( who.pos_abs(), tile ) <= earth_gate_distance( who );
+}
+
+std::vector<item_location> realtime::spell_item_options( Character &who, const std::string &id )
+{
+    const auto found = spell_filters.find( id );
+    std::vector<item_location> result;
+    if( found == spell_filters.end() ) {
+        return result;
+    }
+    dialogue d( get_talker_for( who ), get_talker_for( who ) );
+    for( const auto &loc : who.all_items_loc() ) {
+        for( auto filter : found->second ) {
+            if( loc && filter.check( &who, loc, d ) ) {
+                result.push_back( loc );
+                break;
+            }
+        }
+    }
+    return result;
+}
+
 static void run_item_eocs( const dialogue &d, bool is_npc, const std::vector<item_location> &items,
                            std::string_view option, const std::vector<effect_on_condition_id> &true_eocs,
                            const std::vector<effect_on_condition_id> &false_eocs, const std::vector <item_search_data> &data,
@@ -3806,6 +3841,18 @@ static void run_item_eocs( const dialogue &d, bool is_npc, const std::vector<ite
         }
         return false;
     };
+    const auto *decision = realtime::choice_for( guy );
+    if( decision && decision->remote && ( option == "manual" || option == "manual_mult" ) ) {
+        for( auto target : decision->items ) {
+            if( target && filter( target ) ) {
+                run_eoc( target, true_eocs );
+                if( option == "manual" ) {
+                    break;
+                }
+            }
+        }
+        return;
+    }
     if( option == "all" ) {
         for( item_location target : true_items ) {
             run_eoc( target, true_eocs );
@@ -5038,6 +5085,10 @@ talk_effect_fun_t::func f_query_tile( const JsonObject &jo, std::string_view mem
         message = jo.get_string( "message" );
     }
     dbl_or_var range = get_dbl_or_var( jo, "range", false, 0 );
+    if( type == "line_of_sight" &&
+        target_var.name.find( "earthshaper_earth_gate_location" ) != std::string::npos ) {
+        earth_gate_range = range;
+    }
     bool z_level = jo.get_bool( "z_level", false );
     std::optional<var_info> center_var;
     if( jo.has_member( "center_var" ) ) {
@@ -5059,7 +5110,14 @@ talk_effect_fun_t::func f_query_tile( const JsonObject &jo, std::string_view mem
             debugmsg( "Effect has range, but uses type \"%s\".  %s", type, d.get_callstack() );
         }
 
-        if( ch && ch->as_avatar() ) {
+        const auto *choice = realtime::choice_for( ch );
+        if( choice && choice->tile && type == "line_of_sight" ) {
+            const auto tile = here.get_bub( *choice->tile );
+            if( here.inbounds( tile ) && ch->sees( here, tile ) &&
+                rl_dist( center, tile ) <= range.evaluate( d ) && ( z_level || tile.z() == center.z() ) ) {
+                loc = tile;
+            }
+        } else if( ch && ch->as_avatar() && !( choice && choice->remote ) ) {
             if( type == "anywhere" ) {
                 if( !message.empty() ) {
                     static_popup popup;
@@ -5199,8 +5257,17 @@ talk_effect_fun_t::func f_choose_adjacent_highlight( const JsonObject &jo, std::
             return cond( d );
         };
 
-        std::optional<tripoint_bub_ms> picked_coord = choose_adjacent_highlight( here, target_pos,
-                message.evaluate( d ), failure_message.evaluate( d ), f, allow_vertical, allow_autoselect );
+        std::optional<tripoint_bub_ms> picked_coord;
+        const auto *choice = realtime::choice_for( d.actor( is_npc )->get_character() );
+        if( choice && choice->tile ) {
+            const auto tile = here.get_bub( *choice->tile );
+            if( here.inbounds( tile ) && square_dist( tile, target_pos ) == 1 && f( tile ) ) {
+                picked_coord = tile;
+            }
+        } else if( !( choice && choice->remote ) ) {
+            picked_coord = choose_adjacent_highlight( here, target_pos, message.evaluate( d ),
+                           failure_message.evaluate( d ), f, allow_vertical, allow_autoselect );
+        }
 
         if( picked_coord.has_value() ) {
             write_var_value( output_var.type, output_var.name, &d,
@@ -6129,7 +6196,30 @@ talk_effect_fun_t::func f_cast_spell( const JsonObject &jo, std::string_view mem
             }
             spell sp = fake.get_spell( *caster, 0 );
             if( targeted ) {
-                if( std::optional<tripoint_bub_ms> target = sp.select_target( caster ) ) {
+                const auto *choice = realtime::choice_for( caster->as_character() );
+                if( choice && choice->tile ) {
+                    const auto tile = get_map().get_bub( *choice->tile );
+                    if( get_map().inbounds( tile ) && sp.is_target_in_range( *caster, tile ) &&
+                        sp.is_valid_target( *caster, tile ) && caster->sees( get_map(), tile ) ) {
+                        sp.cast_all_effects( *caster, tile );
+                    }
+                } else if( sp.id().str() == "mag_call_stag_beetle_real" &&
+                           sp.get_src().str() == "magiclysm" && caster->is_avatar() &&
+                           get_creature_tracker().continuous_projection() ) {
+                    // This delayed callback outlives the original item picker. Never open
+                    // a modal target picker on the host during a simulation step.
+                    map &here = get_map();
+                    for( const auto &tile : closest_points_first( caster->pos_bub(), 1, sp.range( *caster ) ) ) {
+                        if( here.inbounds( tile ) && here.passable( tile ) && !here.veh_at( tile ) &&
+                            !get_creature_tracker().creature_at( tile ) && caster->sees( here, tile ) &&
+                            sp.is_target_in_range( *caster, tile ) && sp.is_valid_target( *caster, tile ) ) {
+                            sp.cast_all_effects( *caster, tile );
+                            break;
+                        }
+                    }
+                } else if( choice && choice->remote ) {
+                    return;
+                } else if( std::optional<tripoint_bub_ms> target = sp.select_target( caster ) ) {
                     sp.cast_all_effects( *caster, *target );
                     caster->add_msg_player_or_npc( fake.trigger_message, fake.npc_trigger_message );
                 }
@@ -7004,7 +7094,18 @@ talk_effect_fun_t::func f_run_eoc_selector( const JsonObject &jo, std::string_vi
             return;
         }
 
-        eoc_list.query();
+        const auto *choice = realtime::choice_for( alpha.get_character() );
+        if( choice && choice->remote ) {
+            if( choice->branch < 0 || static_cast<size_t>( choice->branch ) >= eocs.size() ||
+                std::none_of( eoc_list.entries.begin(), eoc_list.entries.end(), [&]( const auto &entry ) {
+                    return entry.retval == choice->branch && entry.enabled;
+                } ) ) {
+                return;
+            }
+            eoc_list.ret = choice->branch;
+        } else {
+            eoc_list.query();
+        }
         if( eoc_list.ret < 0 ) {
             return;
         }
@@ -7100,16 +7201,16 @@ talk_effect_fun_t::func f_run_npc_eocs( const JsonObject &jo,
     } else {
         return [eocs, unique_ids]( dialogue const & d ) {
             for( const str_or_var &target : unique_ids ) {
-                if( g->unique_npc_exists( target.evaluate( d ) ) ) {
-                    for( const effect_on_condition_id &eoc : eocs ) {
-                        npc *npc = g->find_npc_by_unique_id( target.evaluate( d ) );
-                        if( npc ) {
-                            dialogue newDialog( get_talker_for( npc ), nullptr, d.get_conditionals(), d.get_context() );
-                            eoc->activate( newDialog );
-                        } else {
-                            debugmsg( "Tried to use invalid npc: %s. %s", target.evaluate( d ), d.get_callstack() );
-                        }
+                const std::string id = target.evaluate( d );
+                for( const effect_on_condition_id &eoc : eocs ) {
+                    // A scheduled shift can outlive a guard.  Recheck after each
+                    // effect, which can also kill or despawn its own subject.
+                    npc *subject = g->unique_npc_exists( id ) ? g->find_npc_by_unique_id( id ) : nullptr;
+                    if( !subject || subject->is_dead_state() || subject->marked_for_death ) {
+                        break;
                     }
+                    dialogue newDialog( get_talker_for( subject ), nullptr, d.get_conditionals(), d.get_context() );
+                    eoc->activate( newDialog );
                 }
             }
         };
@@ -7276,6 +7377,10 @@ talk_effect_fun_t::func f_run_inv_eocs( const JsonObject &jo,
         title.str_val = translation();
     }
 
+    if( src == "magiclysm" && !is_npc && true_eocs.size() == 1 && jo.has_string( member ) &&
+        ( jo.get_member( member ).get_string() == "manual" || jo.get_member( member ).get_string() == "manual_mult" ) ) {
+        spell_filters.insert_or_assign( true_eocs.front().str(), data );
+    }
     return [option, true_eocs, false_eocs, data, is_npc, title]( dialogue & d ) {
         Character *guy = d.actor( is_npc )->get_character();
         if( guy ) {

@@ -3861,6 +3861,10 @@ void Character::normalize()
 // Actual player death is mostly handled in game::is_game_over
 void Character::die( map *, Creature *nkiller )
 {
+    std::optional<realtime::scoped_player_messages> recipient_scope;
+    if( is_avatar() ) {
+        recipient_scope.emplace( as_character() );
+    }
     g->set_critter_died();
     set_all_parts_hp_cur( 0 );
     set_killer( nkiller );
@@ -8421,6 +8425,10 @@ std::string Character::weapname_ammo() const
 void Character::on_hit( map *here, Creature *source, bodypart_id bp_hit,
                         float /*difficulty*/, dealt_projectile_attack const *const proj )
 {
+    std::optional<realtime::scoped_player_messages> recipient_scope;
+    if( is_avatar() ) {
+        recipient_scope.emplace( as_character() );
+    }
     check_dead_state( here );
     if( source == nullptr || proj != nullptr ) {
         return;
@@ -8550,6 +8558,10 @@ void Character::on_hit( map *here, Creature *source, bodypart_id bp_hit,
 void Character::apply_damage( Creature *source, bodypart_id hurt, int dam,
                               const bool bypass_med )
 {
+    std::optional<realtime::scoped_player_messages> recipient_scope;
+    if( is_avatar() ) {
+        recipient_scope.emplace( as_character() );
+    }
     if( is_dead_state() || has_effect( effect_incorporeal ) ||
         has_flag( json_flag_CANNOT_TAKE_DAMAGE ) ) {
         // don't do any more damage if we're already dead
@@ -8623,6 +8635,10 @@ void Character::apply_damage( Creature *source, bodypart_id hurt, int dam,
 dealt_damage_instance Character::deal_damage( Creature *source, bodypart_id bp,
         const damage_instance &d, const weakpoint_attack &attack, const weakpoint & )
 {
+    std::optional<realtime::scoped_player_messages> recipient_scope;
+    if( is_avatar() ) {
+        recipient_scope.emplace( as_character() );
+    }
     const map &here = get_map();
 
     if( has_effect( effect_incorporeal ) || has_flag( json_flag_CANNOT_TAKE_DAMAGE ) ) {
@@ -8852,6 +8868,10 @@ int Character::hitall( int dam, int vary, Creature *source )
 
 void Character::on_hurt( Creature *source, bool disturb /*= true*/ )
 {
+    std::optional<realtime::scoped_player_messages> recipient_scope;
+    if( is_avatar() ) {
+        recipient_scope.emplace( as_character() );
+    }
     const map &here = get_map();
 
     if( has_trait( trait_ADRENALINE ) && !has_effect( effect_adrenaline ) &&

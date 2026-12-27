@@ -1040,6 +1040,29 @@ TEST_CASE( "guest_survival_panel_renders_and_routes_live_menu_actions",
         CHECK_FALSE( view.menu );
         CHECK_FALSE( view.selection_menu );
     }
+    SECTION( "guest menu follows the local transparency slider while open" ) {
+        using namespace fp3d_survival_transparency;
+        override_option style( "FP3D_UI_STYLE", "hud" );
+        view.menu = fp3d_modern_ui::open_peer_inventory( snapshot, &renderer );
+        REQUIRE( view.menu );
+        draw();
+        for( const int transparency : { minimum, default_value, maximum } ) {
+            CAPTURE( transparency );
+            override_option background( option, std::to_string( transparency ) );
+            draw();
+            const ImU32 rgb = fp3d_compositor::uses_hud() ? fp3d_survival_style::background :
+                              IM_COL32_BLACK;
+            const ImU32 tint = ( rgb & ~IM_COL32_A_MASK ) |
+                               ( static_cast<ImU32>( window_opacity( transparency ) * 255.f + .5f ) << IM_COL32_A_SHIFT );
+            bool found = false;
+            for( const ImDrawList *list : ImGui::GetDrawData()->CmdLists ) {
+                for( const ImDrawVert &vertex : list->VtxBuffer ) {
+                    found |= vertex.col == tint;
+                }
+            }
+            CHECK( found );
+        }
+    }
     SECTION( "inventory shortcut shows only the backpack" ) {
         snapshot->use_menu.backpack_only = true;
         view.menu = fp3d_modern_ui::open_peer_inventory( snapshot, &renderer );
@@ -1049,6 +1072,52 @@ TEST_CASE( "guest_survival_panel_renders_and_routes_live_menu_actions",
         CHECK( page.find( "Drop Items" ) != std::string::npos );
         CHECK( page.find( "Crafting" ) == std::string::npos );
         CHECK( page.find( "Missions" ) == std::string::npos );
+    }
+    SECTION( "guest can box select vertically from the nearby left gutter" ) {
+        auto &group = snapshot->view.groups.emplace_back();
+        group.name = "Ground";
+        group.nearby = true;
+        group.entries = { 0, 1, 2 };
+        for( int i = 0; i < 3; ++i ) {
+            snapshot->view.entries.push_back( { {}, "Stone", group.name, true } );
+            auto &detail = snapshot->details.emplace_back();
+            detail.id = 100 + i;
+            detail.sprite = "rock";
+            detail.count = 1;
+        }
+        view.menu = fp3d_modern_ui::open_peer_inventory( snapshot, &renderer );
+        draw();
+        draw();
+        ImGuiWindow *list = nullptr;
+        for( auto *window : GImGui->Windows ) {
+            if( window->Active && std::string_view( window->Name ).find( "/##拾取列表" ) != std::string_view::npos ) {
+                list = window;
+            }
+        }
+        REQUIRE( list );
+        const auto mouse = [&]( float x, float y, bool down ) {
+            io.AddMousePosEvent( list->DC.CursorStartPos.x + x, list->DC.CursorStartPos.y + y );
+            io.AddMouseButtonEvent( ImGuiMouseButton_Left, down );
+            draw();
+        };
+        mouse( 18, 51, false );
+        mouse( 18, 51, true );
+        mouse( 18, 104, true );
+        CHECK_FALSE( ImGui::GetDragDropPayload() );
+        mouse( 18, 104, false );
+        const auto selected = ImGui::GetColorU32( fp3d_survival_style::selected,
+                              fp3d_survival_transparency::child_opacity(
+                                  get_option<int>( fp3d_survival_transparency::option ) ) );
+        CHECK( std::count_if( list->DrawList->VtxBuffer.begin(), list->DrawList->VtxBuffer.end(),
+        [&]( const ImDrawVert &v ) {
+            return v.col == selected;
+        } ) >= 24 );
+        mouse( 62, 51, false );
+        mouse( 62, 51, true );
+        mouse( 120, 51, true );
+        REQUIRE( ImGui::GetDragDropPayload() );
+        CHECK( ImGui::GetDragDropPayload()->IsDataType( "FP3D_ITEM" ) );
+        mouse( 120, 51, false );
     }
     SECTION( "guest drop picker keeps checks across category and container views" ) {
         snapshot->use_menu.active = true;
@@ -1723,6 +1792,57 @@ TEST_CASE( "modern_2d_survival_panel_renders_without_a_3d_scene", "[.modern_2d_p
             CHECK( move.kind == fp3d_inventory::operation_kind::place );
             CHECK( move.destination_tile == absolute );
             CHECK( fp3d_compositor::preferred_camera() == camera );
+        }
+        return;
+    }
+    SECTION( "nearby gutter starts a vertical selection in local and live menus" ) {
+        override_option menu_scale( "FP3D_SURVIVAL_UI_SCALE", "100" );
+        const auto ground = you.pos_bub( here );
+        here.i_clear( ground );
+        for( const char *id : { "rock", "needle_bone", "bandages" } ) {
+            here.add_item_or_charges( ground, item( itype_id( id ) ) );
+        }
+        here.build_map_cache( ground.z() );
+        here.update_visibility_cache( ground.z() );
+        for( bool three_d : { false, true } ) {
+            fp3d_compositor::apply_modes( three_d, true );
+            for( bool live : { false, true } ) {
+                CAPTURE( three_d, live );
+                fp3d_compositor::set_input_context( live ? "REALTIME_PANEL" : "FP3D_PANEL" );
+                auto panel = live ? fp3d_modern_ui::open_realtime( you, here, 0, std::nullopt ) :
+                             fp3d_modern_ui::create( you, here, 100, false, 0 );
+                const auto frame = [&]( ImVec2 mouse, bool down ) {
+                    ImGui_ImplSDLRenderer3_NewFrame();
+                    ImGui_ImplSDL3_NewFrame();
+                    ImGui::GetIO().AddMousePosEvent( mouse.x, mouse.y );
+                    ImGui::GetIO().AddMouseButtonEvent( ImGuiMouseButton_Left, down );
+                    ImGui::NewFrame();
+                    panel->draw();
+                    ImGui::Render();
+                };
+                frame( {}, false );
+                frame( {}, false );
+                ImGuiWindow *list = nullptr;
+                for( auto *window : GImGui->Windows ) {
+                    if( window->Active && std::string_view( window->Name ).find( "/##拾取列表" ) != std::string_view::npos ) {
+                        list = window;
+                    }
+                }
+                REQUIRE( list );
+                const ImVec2 start( list->DC.CursorStartPos.x + 18, list->DC.CursorStartPos.y + 55 );
+                const ImVec2 end( start.x, start.y + 55 );
+                frame( start, false );
+                frame( start, true );
+                frame( end, true );
+                CHECK_FALSE( ImGui::GetDragDropPayload() );
+                frame( end, false );
+                const auto selected = ImGui::GetColorU32( fp3d_survival_style::selected,
+                                      child_opacity( get_option<int>( option ) ) );
+                CHECK( std::count_if( list->DrawList->VtxBuffer.begin(), list->DrawList->VtxBuffer.end(),
+                [&]( const ImDrawVert &v ) {
+                    return v.col == selected;
+                } ) >= 24 );
+            }
         }
         return;
     }
@@ -2846,10 +2966,11 @@ TEST_CASE( "modern_2d_survival_panel_renders_without_a_3d_scene", "[.modern_2d_p
     draw_menu( *pickup );
     CHECK( pickup_list->ContentSize.y > ground_list_height );
     const float start_y = pickup_list->DC.CursorStartPos.y;
-    const ImVec2 first_item( pickup_list->DC.CursorStartPos.x + 30, start_y + 67 );
-    const ImVec2 second_item( first_item.x + 100, start_y + 108 );
-    mouse_frame( first_item, false );
-    mouse_frame( first_item, true );
+    const ImVec2 first_item( pickup_list->DC.CursorStartPos.x + 65, start_y + 67 );
+    const ImVec2 gutter( pickup_list->DC.CursorStartPos.x + 18, first_item.y );
+    const ImVec2 second_item( gutter.x, start_y + 108 );
+    mouse_frame( gutter, false );
+    mouse_frame( gutter, true );
     mouse_frame( second_item, true );
     mouse_frame( second_item, false );
     size_t highlights = 0;

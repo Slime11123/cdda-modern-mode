@@ -48,6 +48,7 @@ struct line {
 // the same nickname must never inherit an outstanding command.
 struct host_command {
     bool kick = false;
+    bool set_spawn = false;
     std::string source;
     std::string destination;
     std::string error;

@@ -17,7 +17,7 @@ file(GLOB CATACLYSM_DDA_SOURCES CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/*.
 
 file(GLOB FP3D_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/fp3d_*.cpp)
 if (ENABLE_FP3D)
-    set_source_files_properties(main.cpp animation.cpp veh_interact.cpp veh_utils.cpp activity_actor.cpp activity_handlers.cpp consumption.cpp handle_liquid.cpp melee.cpp ranged.cpp avatar_action.cpp gates.cpp map.cpp ballistics.cpp PROPERTIES COMPILE_DEFINITIONS ENABLE_FP3D)
+    set_source_files_properties(main.cpp animation.cpp veh_interact.cpp veh_utils.cpp activity_actor.cpp activity_handlers.cpp character_body.cpp consumption.cpp handle_liquid.cpp melee.cpp ranged.cpp avatar_action.cpp gates.cpp map.cpp ballistics.cpp PROPERTIES COMPILE_DEFINITIONS ENABLE_FP3D)
     # Updated JSON may invalidate a cached parse during lobby or world loading.
     set_source_files_properties(flexbuffer_cache.cpp PROPERTIES COMPILE_DEFINITIONS ENABLE_FP3D)
     # Vehicle submenus, the action wheel and map driving restrictions use
@@ -35,6 +35,9 @@ if (ENABLE_FP3D)
     # Keep this definition local: unrelated game sources retain their baseline build.
     set_source_files_properties(sdltiles.cpp input.cpp input_context.cpp construction.cpp do_turn.cpp game.cpp handle_action.cpp cata_tiles.cpp main_menu.cpp newcharacter.cpp realtime_door_activity.cpp help.cpp npctalk.cpp npcmove.cpp trade_ui.cpp savegame_json.cpp iexamine.cpp options.cpp cata_imgui.cpp uilist.cpp popup.cpp input_popup.cpp morale.cpp bionics_ui.cpp mutation_ui.cpp inventory_ui.cpp ui_iteminfo.cpp ${FP3D_SOURCES}
         PROPERTIES COMPILE_DEFINITIONS ENABLE_FP3D)
+    # Enable modern ImGui mod manager in both mod_manager_ui.cpp and worldfactory.cpp
+    set_property(SOURCE mod_manager_ui.cpp worldfactory.cpp APPEND PROPERTY
+        COMPILE_DEFINITIONS ENABLE_FP3D)
     # The native screens only need the optional menu adapter, not the 3D simulation.
     set_property(SOURCE advanced_inv.cpp armor_layers.cpp auto_note.cpp auto_pickup.cpp
         bodygraph.cpp character.cpp color.cpp computer_session.cpp diary_ui.cpp

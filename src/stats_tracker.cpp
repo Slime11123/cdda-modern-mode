@@ -1,4 +1,16 @@
 #include "stats_tracker.h"
+#include "achievement.h"
+#include "avatar.h"
+#include "game.h"
+#include "get_version.h"
+#include "json_loader.h"
+#include "map.h"
+#include "overmapbuffer.h"
+#include "profession.h"
+#include "realtime_achievements.h"
+#include "realtime_messages.h"
+#include "realtime_regions.h"
+#include <sstream>
 
 #include <algorithm>
 #include <cstdlib>
@@ -357,8 +369,133 @@ void stats_tracker::unwatch_all()
     unsub_all( stat_watchers );
 }
 
+namespace realtime
+{
+namespace
+{
+struct personal_progress {
+    stats_tracker stats;
+    achievements_tracker awards;
+    explicit personal_progress( avatar &who ) :
+        awards( stats, [&who]( const achievement *a, bool enabled ) {
+            if( enabled ) {
+                queue_guest_notice( who, string_format( _( "You completed the achievement \"%s\"." ),
+                                    a->name().translated() ) );
+            }
+        }, []( const achievement *, bool ) {}, true ) {
+        const auto *saved = who.maybe_get_value( "fp3d_personal_progress" );
+        if( saved && saved->is_str() ) {
+            const auto data = json_loader::from_string( saved->str() ).get_object();
+            if( data.get_int( "character" ) == who.getID().get_value() ) {
+                stats.deserialize( data.get_object( "stats" ) );
+                awards.deserialize( data.get_object( "achievements" ) );
+                return;
+            }
+        }
+        const auto start = cata::event::make<event_type::game_start>( getVersionString() );
+        stats.notify( start );
+        awards.notify( start );
+        stats.notify( cata::event::make<event_type::game_avatar_new>( true, false, who.getID(),
+                      who.name, who.male, who.prof ? who.prof->ident() : profession_id::NULL_ID(),
+                      who.custom_profession ) );
+    }
+};
+std::map<const avatar *, std::unique_ptr<personal_progress>> progress;
+}
+
+void start_guest_progress( avatar &who )
+{
+    if( who.getID().is_valid() && &who != &get_avatar() && !progress.count( &who ) ) {
+        progress.emplace( &who, std::make_unique<personal_progress>( who ) );
+    }
+}
+
+void checkpoint_guest_progress( avatar &who )
+{
+    const auto found = progress.find( &who );
+    if( found == progress.end() ) {
+        return;
+    }
+    std::ostringstream buffer;
+    JsonOut out( buffer );
+    out.start_object();
+    out.member( "character", who.getID().get_value() );
+    out.member( "stats", found->second->stats );
+    out.member( "achievements", found->second->awards );
+    out.end_object();
+    who.set_value( "fp3d_personal_progress", buffer.str() );
+}
+
+void forget_guest_progress( const avatar *who )
+{
+    progress.erase( who );
+}
+
+std::vector<std::string> earned_achievements( const avatar &who )
+{
+    const auto found = progress.find( &who );
+    if( found == progress.end() && &who != &get_avatar() ) {
+        return {};
+    }
+    const auto &awards = found == progress.end() ? get_achievements() : found->second->awards;
+    std::vector<std::string> result;
+    for( const auto *a : awards.valid_achievements() ) {
+        if( awards.is_completed( a->id ) == achievement_completion::completed ) {
+            result.push_back( a->name().translated() );
+        }
+    }
+    return result;
+}
+
+void guest_event( const avatar &who, const cata::event &event )
+{
+    const auto found = progress.find( &who );
+    if( found != progress.end() ) {
+        found->second->stats.notify( event );
+    }
+}
+
+void guest_moved( avatar &who, const map &area, const tripoint_abs_ms &from )
+{
+    const auto found = progress.find( &who );
+    if( found == progress.end() || from == who.pos_abs() || !area.inbounds( who.pos_abs() ) ) {
+        return;
+    }
+    // These two native events have no character field. Do not dispatch them
+    // through the host bus, which also invokes host-only map scripts.
+    auto &stats = found->second->stats;
+    if( !who.in_vehicle ) {
+        stats.notify( cata::event::make<event_type::avatar_moves>( mtype_id(), area.ter( who.pos_bub( area ) ).id(),
+                      who.current_movement_mode(), who.is_underwater(), who.posz() ) );
+    }
+    const auto omt = who.pos_abs_omt();
+    if( project_to<coords::omt>( from ) != omt ) {
+        stats.notify( cata::event::make<event_type::avatar_enters_omt>( omt.raw(), overmap_buffer.ter( omt ) ) );
+    }
+}
+}
+
 void stats_tracker::notify( const cata::event &e )
 {
+    // Route personal events once, leaving other bus subscribers (missions,
+    // combat, scripts) untouched. Never attribute an attack to its victim.
+    if( !realtime::progress.empty() && this == &get_stats() ) {
+        for( const char *key : { "killer", "attacker", "character", "avatar_id" } ) {
+            const auto field = e.data().find( key );
+            if( field == e.data().end() || field->second.type() != cata_variant_type::character_id ) {
+                continue;
+            }
+            const auto player = realtime::online_guests().find( e.get<character_id>( key ).get_value() );
+            if( player != realtime::online_guests().end() ) {
+                const auto record = realtime::progress.find( player->second );
+                if( record != realtime::progress.end() ) {
+                    record->second->stats.notify( e );
+                    return;
+                }
+            }
+            break;
+        }
+    }
     const event_type type = e.type();
     get_events( type ).add( e );
 

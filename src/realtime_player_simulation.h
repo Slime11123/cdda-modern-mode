@@ -92,6 +92,7 @@ class native_player_simulation : public simulation
         void release_guest_reservations( player_id endpoint );
         void detach_guest( player_id endpoint );
         map &guest_map( player_id endpoint );
+        void sync_guest_spell_move( avatar &body, const tripoint_abs_ms &from );
         bool guest_stairs( player_id endpoint, int direction );
         bool guest_glide( avatar &who, map &area, const tripoint_abs_ms &target );
         bool guest_overmap_walk( avatar &body, const std::optional<tripoint_abs_omt> &destination,
@@ -179,6 +180,7 @@ class native_player_simulation : public simulation
         };
         std::optional<encounter_request> current_encounter() const;
         bool answer_encounter( std::uint64_t sequence, mattack::response answer );
+        bool guest_drop_request( player_id endpoint ) const;
         std::uint64_t guest_water_request( player_id endpoint ) const;
         void answer_guest_water( player_id endpoint, std::uint64_t serial, bool accept );
         std::optional<tripoint_abs_ms> take_water_request();
@@ -333,7 +335,8 @@ class native_player_simulation : public simulation
             std::int64_t work_credit = 0;
             std::uint64_t work_id = 0;
             work_pace pace = {};
-            struct swim_prompt {
+            struct entry_prompt {
+                bool drop = false;
                 std::optional<tripoint_abs_ms> target = {};
                 tripoint_abs_ms origin = {};
                 std::uint64_t serial = 0;

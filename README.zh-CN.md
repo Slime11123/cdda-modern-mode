@@ -6,7 +6,7 @@
 >
 > **非官方改编**　Slime11123 使用 OpenAI GPT 生成代码并辅助开发 Modern Mode 的新增功能，包括 3D 渲染、现代操作、实时玩法和多人联机。[改动与署名](docs/ATTRIBUTION.md)
 
-[English](README.md) · [**下载 Windows 游戏**](https://github.com/Slime11123/cdda-modern-mode/releases/tag/a0.8.8-1) · [提交问题反馈](https://github.com/Slime11123/cdda-modern-mode/issues) · [开发状态](docs/DEVELOPMENT_STATUS.md)
+[English](README.md) · [**下载 Windows 游戏**](https://github.com/Slime11123/cdda-modern-mode/releases/tag/0.8.9) · [提交问题反馈](https://github.com/Slime11123/cdda-modern-mode/issues) · [开发状态](docs/DEVELOPMENT_STATUS.md)
 
 <p>
   <a href="https://github.com/Slime11123"><img src="https://avatars.githubusercontent.com/u/129589841?v=4" alt="Slime11123" width="48" height="48" align="middle"></a>
@@ -16,6 +16,12 @@
 Modern Mode 是我在业余时间做着玩的个人项目。还有很多地方做得不够好，还请大家多多包容。谢谢你愿意来玩！如果遇到了问题，或是有什么好点子，也欢迎告诉我。
 
 ---
+
+## 0.8.9 · 实时施法、模组管理与生存交互
+
+启用「大魔法」后，可从生存菜单或快捷行动打开法术页，搜索和收藏已学法术及装备提供的法术。选定法术后可预览射程和影响范围，状态栏会显示法力。
+
+[下载 Windows x64 玩家包（内置 Iris）](https://github.com/Slime11123/cdda-modern-mode/releases/download/0.8.9/CDDA-Modern-Mode-0.8.9-Windows-x64-Iris.zip) · [Changes / 更新日志](docs/RELEASE_NOTES_0.8.9.md)
 
 ## a0.8.8-1 · Windows 长路径与联机加入修复
 

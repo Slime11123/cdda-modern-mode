@@ -46,6 +46,7 @@ class admission_server
         static bool identify_item( item &object );
         static bool broadcast_event( const std::string &message );
         static std::vector<std::pair<const avatar *, std::string>> visible_guests();
+        static std::optional<float> player_progress( const avatar &who );
         static std::string player_label( const avatar &who, const std::string &name );
         static std::optional<fp3d_hud::activity_view> local_activity();
         ~admission_server();
@@ -71,6 +72,7 @@ class admission_server
         bool ensure_item_index();
         std::unique_ptr<realtime::room_item_index> items;
         std::chrono::steady_clock::time_point next_item_refresh{};
+        std::chrono::steady_clock::time_point next_item_prune{};
         std::chrono::steady_clock::time_point retry_checkpoint{};
         realtime::native_player_simulation &authority;
         realtime::game_session &session;
@@ -121,6 +123,7 @@ class admission_client
         void report_preparation( const std::string &status ) const;
         bool request();
         bool enter( const std::string &choice );
+        bool delete_character( const std::string &id );
         std::string error;
         character_record admitted;
         peer_view world_view;

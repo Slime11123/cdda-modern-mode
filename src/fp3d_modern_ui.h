@@ -70,6 +70,9 @@ void clear_resume();
 std::optional<fp3d_inventory::operation> show( avatar &you, map &here, bool nearby = false,
         int initial_page = -1, std::optional<tripoint_abs_ms> pickup_target = std::nullopt,
         std::optional<tripoint_abs_ms> crafting_position = std::nullopt, bool thinking = false );
+// Whether the active local world has Magiclysm enabled. Guests use their
+// synchronized room mod list in the peer view before opening the panel.
+bool magiclysm_enabled();
 }
 #endif
 #endif

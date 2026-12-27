@@ -1,4 +1,7 @@
 #include "magic_teleporter_list.h"
+#include "realtime_spell_choice.h"
+#include "json_loader.h"
+#include <sstream>
 
 #include <algorithm>
 #include <cstddef>
@@ -75,6 +78,29 @@ static std::optional<tripoint_abs_ms> find_valid_teleporters_omt( const tripoint
         }
     }
     return std::nullopt;
+}
+
+std::vector<realtime::known_gate> realtime::known_spell_gates( const teleporter_list &gates )
+{
+    // Read the same named destinations as the classic picker. Do not load
+    // any destination map until its owner actually chooses that gate.
+    std::ostringstream stream;
+    JsonOut out( stream );
+    gates.serialize( out );
+    const JsonObject snapshot = json_loader::from_string( stream.str() ).get_object();
+    std::vector<known_gate> result;
+    for( const JsonObject row : snapshot.get_array( "known_teleporters" ) ) {
+        tripoint_abs_omt position;
+        if( row.read( "position", position ) ) {
+            result.push_back( { row.get_string( "name" ), position } );
+        }
+    }
+    return result;
+}
+
+std::optional<tripoint_abs_ms> realtime::spell_gate_tile( const tripoint_abs_omt &where )
+{
+    return find_valid_teleporters_omt( where );
 }
 
 bool teleporter_list::place_avatar_overmap( Character &you, const tripoint_abs_omt &omt_pt ) const

@@ -2214,6 +2214,11 @@ void options_manager::add_options_interface()
              modern_option_text( "Player and NPC Walking Animation", "玩家与 NPC 行走动画" ),
              modern_option_text( "Animate movement of player and NPC tile sprites.", "为玩家和 NPC 的贴图角色播放行走动画。" ),
              false );
+        add( "FP3D_MONSTER_FALL", page_id,
+             modern_option_text( "Monster Knockdown Animation", "怪物倒地动画" ),
+             modern_option_text( "Animate knockdowns and recovery in realtime with UndeadPeople.",
+                                 "使用不死人贴图时，在实时制中显示怪物摔倒、伏地和挣扎起身的动作。" ),
+             false );
         add( "FP3D_CREATURE_ANIMATION", page_id,
              modern_option_text( "Creature Animation", "生物动画" ),
              modern_option_text( "Animate moving creatures in 2D and 3D with UndeadPeople, UltiCa, AltiCa or Chibi_Ultica. Skips NPCs, fallback sprites and unsupported artwork.", "在 2D 和 3D 中为移动的生物播放动画。支持不死人（UndeadPeople）、UltiCa、AltiCa 和 Chibi_Ultica。跳过 NPC、缺图替代和未适配的外观。" ),

@@ -300,7 +300,7 @@ trade_ui::trade_result_t trade_ui::perform_trade()
             return false;
         }
         if( damage->interrupted() || realtime::modal_input_interrupted() ||
-            !realtime::can_interact_with_npc( *_parties[_you], *_parties[_trader]->as_npc(), get_map() ) ) {
+            !realtime::can_speak_to_npc( *_parties[_you], *_parties[_trader]->as_npc(), get_map() ) ) {
             return true;
         }
         if( std::any_of( sources.begin(), sources.end(), []( const auto &source ) {
@@ -489,7 +489,7 @@ std::pair<bool, std::string> trade_ui::_trade_confirmation() const
     npc const &np = *_parties[_trader]->as_npc();
     if( get_creature_tracker().continuous_projection() &&
         ( realtime::modal_input_interrupted() ||
-          !realtime::can_interact_with_npc( *_parties[_you], np, get_map() ) ||
+          !realtime::can_speak_to_npc( *_parties[_you], np, get_map() ) ||
           ( _delta_bank > 0 && _delta_bank > _parties[_you]->cash ) ||
           !_upreset.realtime_offer_matches( _panes[_you]->to_trade(), _trade_values[_you] ) ||
           !_tpreset.realtime_offer_matches( _panes[_trader]->to_trade(), _trade_values[_trader] ) ) ) {

@@ -3,6 +3,7 @@
 #define CATA_SRC_FP3D_CRAFTING_H
 #if defined(TILES) && defined(ENABLE_FP3D)
 #include <functional>
+#include <set>
 #include <string>
 #include <vector>
 #include <optional>
@@ -25,6 +26,7 @@ struct entry {
     crafting_category_id category;
     std::string category_name;
 };
+std::set<recipe_id> craftable( const avatar &you, const std::vector<entry> &recipes, int batch );
 entry describe( const recipe_id &id, int difficulty );
 std::vector<entry> capture( const avatar &you );
 bool is_favorite( const recipe_id &id );

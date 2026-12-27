@@ -56,6 +56,13 @@
 #include "fp3d_realtime_approach.h"
 #include "fp3d_journal.h"
 #include "fp3d_modern_ui.h"
+#include "fp3d_spell_mode.h"
+#include "fp3d_spell_preview.h"
+#include "magic_spell_effect_helpers.h"
+#include "scoped_rng.h"
+#include "magic.h"
+#include "event_bus.h"
+#include "flag.h"
 #include "fp3d_use_menu.h"
 #include "fp3d_multiplayer.h"
 #include "fp3d_npc_dialogue.h"
@@ -84,8 +91,10 @@
 #include "npc.h"
 #include "output.h"
 #include "realtime_modal_input.h"
+#include "realtime_regions.h"
 #include "realtime_spell_study.h"
 #include "realtime_spell_cast.h"
+#include "realtime_spell_choice.h"
 #include "realtime_pull.h"
 #include "realtime_robot.h"
 #include "monattack.h"
@@ -108,6 +117,102 @@
 #include "veh_type.h"
 #include "vehicle.h"
 #include "vpart_position.h"
+
+fp3d_spell_mode::preview fp3d_spell_mode::footprint( avatar &caster, const spell &sp,
+        const tripoint_abs_ms &target, const std::string &source_type )
+{
+    const scoped_rng_restore preserve;
+    preview result{ target, false, false, {} };
+    map &here = get_map();
+    const auto tile = here.get_bub( target );
+    const bool automatic = tile == caster.pos_bub() && realtime::peer_centered_spell( caster, sp ) &&
+                           ( sp.range( caster ) <= 0 || sp.is_valid_target( spell_target::none ) );
+    if( sp.id().str() == "druid_summon_brambles" ) {
+        if( !realtime::valid_script_tile( caster, sp, target ) ) {
+            return result;
+        }
+        result.valid = true;
+        result.variable = true;
+        std::set<tripoint_bub_ms> branches;
+        for( const auto &child : { "druid_summon_brambles_arc", "druid_summon_brambles_line" } ) {
+            const spell branch{ spell_id( child ) };
+            if( branch.is_target_in_range( caster, tile ) && branch.is_valid_target( caster, tile ) ) {
+                auto area = calculate_spell_effect_area( branch, tile, caster );
+                include_spell_impacts( branch, tile, caster, area );
+                branches.insert( area.begin(), area.end() );
+            }
+        }
+        for( const auto &p : branches ) {
+            if( p.z() == tile.z() && here.inbounds( p ) && caster.sees( here, p ) ) {
+                result.area.push_back( here.get_abs( p ) );
+            }
+        }
+        return result;
+    }
+    if( realtime::script_aim( sp.id().str() ) ) {
+        result.valid = realtime::valid_script_tile( caster, sp, target );
+        if( result.valid ) {
+            result.area.push_back( target );
+        }
+        return result;
+    }
+    if( !automatic && ( sp.has_flag( spell_flag::RANDOM_TARGET ) || sp.is_valid_target( spell_target::none ) ||
+                        !realtime::pointer_spell_target( caster, sp, tile ) ) ) {
+        return result;
+    }
+    result.valid = true;
+    // An item spell can have a valid pointer but still overlap another
+    // player. Keep the affected tiles visible and mark the aim as invalid.
+    if( !source_type.empty() ) {
+        result.valid = realtime::equipped_spell_target( caster, sp, tile );
+    }
+    // Never pre-roll a variable area or a teleport landing site.
+    // Shipwrecker also moves objects throughout an expanding wave. The
+    // attack cone alone would misrepresent its reach.
+    result.variable = sp.has_flag( spell_flag::RANDOM_AOE ) || sp.has_flag( spell_flag::WONDER ) ||
+                      sp.id().str() == "storm_shipwrecker";
+    if( sp.effect() == "dash" && realtime::peer_ground_spell( sp ) ) {
+        for( const auto &p : realtime::spell_dash_path( caster, tile ) ) {
+            result.area.push_back( here.get_abs( p ) );
+        }
+        result.valid = !result.area.empty();
+        return result;
+    }
+    if( result.variable ) {
+        return result;
+    }
+    if( sp.effect() == "short_range_teleport" && sp.has_flag( spell_flag::TARGET_TELEPORT ) &&
+        sp.aoe( caster ) > 0 ) {
+        result.variable = true;
+    }
+    auto area = calculate_spell_effect_area( sp, tile, caster );
+    include_spell_impacts( sp, tile, caster, area, true );
+    // A moving enemy can carry the secondary blast beyond the first circle.
+    // Keep the visible footprint and flag danger without exposing hidden actors.
+    const bool check_party = !realtime::online_guests().empty() &&
+                             ( automatic || sp.id().str() == "kelvinist_set_everyone_on_fire" ) &&
+                             !realtime::peer_support_spell( sp );
+    if( sp.effect() == "summon" ) {
+        filter_peer_summon_sites( sp, tile, area );
+    }
+    for( const auto &p : area ) {
+        if( p.z() == tile.z() && here.inbounds( p ) && caster.sees( here, p ) ) {
+            if( check_party ) {
+                const Creature *other = get_creature_tracker().creature_at( p );
+                if( other && other != &caster && other->is_avatar() && caster.sees( here, *other ) ) {
+                    result.valid = false;
+                }
+            }
+            if( result.area.size() == max_preview_tiles ) {
+                // An incomplete footprint would suggest false safe spots.
+                result.area.clear();
+                break;
+            }
+            result.area.push_back( here.get_abs( p ) );
+        }
+    }
+    return result;
+}
 
 namespace
 {
@@ -312,7 +417,9 @@ std::string execute_panel_operation( const fp3d_modern_ui::realtime_operation &o
     if( items.kind == fp3d_inventory::operation_kind::place ) {
         for( const auto &part : items.items ) {
             if( !fp3d_inventory::accessible( part.first, actor, here ) ||
-                !part.first->is_owned_by( actor, true ) || realtime::would_spill_on_stow( *part.first ) ) {
+                !part.first->is_owned_by( actor, true ) ||
+                ( realtime::would_spill_on_stow( *part.first ) &&
+                  ( items.to_vehicle || !actor.is_wielding( *part.first ) ) ) ) {
                 return fp3d_ui::text( "Only accessible items that won't spill can be moved.",
                                        "只能移动有权取用且不会洒出的物品。" );
             }
@@ -356,6 +463,18 @@ std::string execute_panel_operation( const fp3d_modern_ui::realtime_operation &o
             }
             return fp3d_ui::text( "The craft or tank is no longer available.",
                                   "半成品或所选储罐已不可用。" );
+        }
+        if( items.use_method == fp3d_inventory::eject_cell ) {
+            if( fp3d_inventory::remove_cell( target, actor, here ) ) {
+                return {};
+            }
+            return fp3d_ui::text( "Cannot remove battery.", "目前无法取出电池。" );
+        }
+        if( items.use_method == fp3d_inventory::wash_selected ) {
+            if( fp3d_inventory::wash_one( target, actor, here ) ) {
+                return {};
+            }
+            return fp3d_ui::text( "Check light, washing tool, water and soap.", "请检查光照、洗涤工具、水和清洁剂。" );
         }
         if( items.use_method == fp3d_inventory::reload_from_inventory ) {
             if( fp3d_inventory::start_realtime_inventory_reload( items, actor, here ) ) {
@@ -408,6 +527,71 @@ std::string execute_panel_operation( const fp3d_modern_ui::realtime_operation &o
         feedback = _( "The item operation could not be started." );
     }
     return feedback;
+}
+
+std::optional<tripoint_bub_ms> spell_pointer( map &here, int range )
+{
+    if( fp3d_compositor::view_3d() && !fp3d_compositor::overhead() ) {
+        const auto tile = fp3d_compositor::firing_target( range );
+        return tile ? std::optional<tripoint_bub_ms>( here.get_bub( *tile ) ) : std::nullopt;
+    }
+    const bool overhead = fp3d_compositor::view_3d();
+    const auto hit = overhead ? fp3d_compositor::overhead_context_target() :
+                     fp3d_compositor::cursor_context_target();
+    if( hit && hit->type == fp3d_targeting::kind::creature ) {
+        return here.get_bub( hit->position );
+    }
+    if( !overhead ) {
+        return modern_2d_pointer_tile();
+    }
+    const auto tile = fp3d_compositor::pointer_tile();
+    return tile ? std::optional<tripoint_bub_ms>( here.get_bub( *tile ) ) : std::nullopt;
+}
+
+bool begin_pointer_spell( avatar &who, map &here, const spell_id &id )
+{
+    who.magic->clear_opens_spellbook_data();
+    get_event_bus().send<event_type::opens_spellbook>( who.getID() );
+    who.magic->evaluate_opens_spellbook_data();
+    if( who.activity || !who.magic->knows_spell( id ) ||
+        who.has_flag( json_character_flag( "CANNOT_ATTACK" ) ) ) {
+        return false;
+    }
+    spell &sp = who.magic->get_spell( id );
+    if( !sp.can_cast( who ) ) {
+        add_msg( m_info, _( "You cannot cast spells at this moment." ) );
+        return false;
+    }
+    std::optional<tripoint_bub_ms> destination;
+    if( sp.range( who ) > 0 && !sp.is_valid_target( spell_target::none ) &&
+        !sp.has_flag( spell_flag::RANDOM_TARGET ) ) {
+        destination = spell_pointer( here, sp.range( who ) );
+        if( !destination || !realtime::pointer_spell_target( who, sp, *destination ) ) {
+            add_msg( m_info, fp3d_ui::text( "Invalid spell target or out of range.", "法术目标无效、受阻或超出射程。" ) );
+            return false;
+        }
+    }
+    std::optional<tripoint_abs_ms> script_tile;
+    if( realtime::script_aim( id.str() ) && sp.get_src().str() == "magiclysm" ) {
+        const auto tile = spell_pointer( here, realtime::ui_spell_range( who, sp ) );
+        if( !tile || !realtime::valid_script_tile( who, sp, here.get_abs( *tile ) ) ) {
+            add_msg( m_info, fp3d_ui::text( "Invalid spell target or out of range.", "法术目标无效、受阻或超出射程。" ) );
+            return false;
+        }
+        script_tile = here.get_abs( *tile );
+    }
+    if( !who.cast_spell( sp, false, destination ) ) {
+        return false;
+    }
+    if( script_tile ) {
+        who.activity.coord_set.insert( *script_tile );
+    }
+    who.magic->last_spell = id;
+    if( destination && who.activity.str_values.size() == 2 ) {
+        const auto *target = get_creature_tracker().creature_at( *destination );
+        who.activity.str_values[1] = "pointer:" + std::to_string( target ? target->realtime_entity_id() : 0 );
+    }
+    return true;
 }
 
 realtime::combat_intent sample_combat( avatar &actor, const map &here,
@@ -652,7 +836,13 @@ bool game::run_realtime_world( int day_minutes )
     using wall_clock = std::chrono::steady_clock;
     fp3d_realtime_sct::clock combat_text_clock;
     SCT.vSCT.clear();
+    fp3d_spell_mode::selected.reset();
+    std::string held_spell;
+    wall_clock::time_point next_spell_stats{};
     on_out_of_scope clear_presentation( [] {
+        fp3d_spell_mode::selected.reset();
+        fp3d_spell_mode::buttons = {};
+        fp3d_spell_mode::overlay.reset();
         SCT.vSCT.clear();
         fp3d_compositor::clear_realtime_player_position();
         modern_throw::preview_range = 0;
@@ -689,20 +879,24 @@ bool game::run_realtime_world( int day_minutes )
                 u.is_running(), u.is_crouching() );
     };
     std::uint64_t last_thrust = 0;
+    wall_clock::time_point next_spell_preview{};
+    std::string preview_spell;
+    std::optional<tripoint_abs_ms> preview_origin;
     const auto publish_presentation = [&]( bool weapon_raised, bool advanced = false ) {
         if( !advanced ) {
             camera_from = camera_to = player_point();
         }
         publish_camera( advanced );
         const auto reach = authority.reach_feedback( local_player );
-        modern_reach::reticle = weapon_raised ? reach.status : modern_reach::cue::off;
+        const bool spell_aim = weapon_raised && fp3d_spell_mode::selected && !fp3d_spell_mode::buttons.weapon;
+        modern_reach::reticle = weapon_raised && !spell_aim ? reach.status : modern_reach::cue::off;
         if( reach.strike != last_thrust ) {
             last_thrust = reach.strike;
             if( last_thrust ) {
                 modern_reach::play_thrust();
             }
         }
-        const auto steadiness = modern_reach::active() ? std::optional<float>( 1.f ) :
+        const auto steadiness = spell_aim || modern_reach::active() ? std::optional<float>( 1.f ) :
                                 weapon_raised ? authority.aim_steadiness() : std::nullopt;
         fp3d_hud::set_realtime_activity_time( authority.estimated_activity_time(), authority.sleep_rate() );
         fp3d_attack_bar::progress = authority.local_attack_progress();
@@ -711,7 +905,7 @@ bool game::run_realtime_world( int day_minutes )
             const auto held = u.get_wielded_item();
             const bool burning = held && held->active && held->has_var( "modern_fuse_turns" ) &&
                                  held->countdown_point > calendar::turn && held->countdown_point != calendar::turn_max;
-            if( !burning && interaction && ( !fp3d_attack_bar::progress || *interaction < 1.f ) ) {
+            if( !burning && held_spell.empty() && interaction && ( !fp3d_attack_bar::progress || *interaction < 1.f ) ) {
                 fp3d_attack_bar::progress = interaction;
             }
         }
@@ -723,10 +917,47 @@ bool game::run_realtime_world( int day_minutes )
         set_realtime_pointer_reticle( steadiness );
         const bool overhead = !fp3d_compositor::view_3d() || fp3d_compositor::overhead();
         const gun_mode mode = weapon_raised && overhead ? ranged_mode( u ) : gun_mode();
-        const int radius = modern_reach::active() ? modern_reach::range( u, u.get_wielded_item() ) :
+        auto &overlay = fp3d_spell_mode::overlay;
+        const auto &selected = fp3d_spell_mode::selected;
+        const auto wand = spell_aim && !selected->wand.empty() ?
+                          realtime::wand_spell( u, selected->wand ) : std::nullopt;
+        if( spell_aim && ( wand || ( selected->wand.empty() && u.magic->knows_spell( spell_id( selected->id ) ) &&
+            ( !selected->automatic || realtime::script_aim( selected->id ) ||
+              realtime::peer_centered_spell( u, u.magic->get_spell( spell_id( selected->id ) ) ) ) ) ) ) {
+            const auto &sp = wand ? *wand : u.magic->get_spell( spell_id( selected->id ) );
+            std::optional<tripoint_bub_ms> tile;
+            if( realtime::script_aim( selected->id ) ) {
+                tile = !held_spell.empty() && !u.activity.coord_set.empty() ?
+                       std::optional<tripoint_bub_ms>( m.get_bub( *u.activity.coord_set.begin() ) ) :
+                       spell_pointer( m, selected->range );
+            } else if( selected->automatic ) {
+                tile = u.pos_bub();
+            } else if( !held_spell.empty() && !u.activity.coords.empty() ) {
+                tile = m.get_bub( u.activity.coords.front() );
+            } else {
+                tile = spell_pointer( m, selected->range );
+            }
+            const auto now = wall_clock::now();
+            if( !tile ) {
+                overlay.reset();
+            } else if( !overlay || overlay->target != m.get_abs( *tile ) || preview_spell != selected->id ||
+                       preview_origin != u.pos_abs() || now >= next_spell_preview ) {
+                overlay = fp3d_spell_mode::footprint( u, sp, m.get_abs( *tile ), selected->wand );
+                preview_origin = u.pos_abs();
+                preview_spell = selected->id;
+                next_spell_preview = now + std::chrono::milliseconds( 100 );
+            }
+        } else {
+            overlay.reset();
+        }
+        const int radius = spell_aim ? ( selected->automatic && !realtime::script_aim( selected->id ) ?
+                                               0 : selected->range ) :
+                           modern_reach::active() ? modern_reach::range( u, u.get_wielded_item() ) :
                            mode ? mode->gun_range( &u ) : modern_throw::preview_range;
+        fp3d_realtime_range::square_spell = spell_aim &&
+                                           ( !trigdist || realtime::adjacent_script_aim( selected->id ) );
         fp3d_realtime_range::radius = fp3d_realtime_range::visible_radius(
-                                         weapon_raised, overhead, radius > 0, radius );
+                                         weapon_raised, overhead || spell_aim, radius > 0, radius );
     };
     fp3d_compositor::set_input_context( "DEFAULTMODE" );
     fp3d_compositor::set_realtime_scene_time( authority.time().tick.value, 1.0, true );
@@ -1218,11 +1449,35 @@ bool game::run_realtime_world( int day_minutes )
         const bool previously_focused = input.focused;
         const bool was_holding_interact = input.interact_gesture.holding();
         poll_realtime_frame_input( input, panel || tile_menu || respawn.panel,
-                                   ranged_mode( u ) || modern_throw::ready( u.get_wielded_item() ) ||
+                                   fp3d_spell_mode::selected || ranged_mode( u ) || modern_throw::ready( u.get_wielded_item() ) ||
                                    modern_reach::range( u, u.get_wielded_item() ) );
         const auto throwable = u.get_wielded_item();
         const bool can_throw = modern_reach::throw_on_aim( u, throwable );
-        modern_throw::preview_range = can_throw && input.aim_held ? u.throw_range( *throwable ) : 0;
+        auto &chosen_spell = fp3d_spell_mode::selected;
+        if( chosen_spell && !chosen_spell->wand.empty() ) {
+            const auto source = realtime::equipped_cast_source( u, chosen_spell->wand );
+            if( u.is_dead_state() || !source || source->typeId().str() != chosen_spell->wand ) {
+                chosen_spell.reset();
+            }
+        } else if( chosen_spell && ( u.is_dead_state() || !u.magic->knows_spell( spell_id( chosen_spell->id ) ) ) ) {
+            chosen_spell.reset();
+        } else if( chosen_spell && frame_start >= next_spell_stats ) {
+            const scoped_rng_restore preserve;
+            const auto &sp = u.magic->get_spell( spell_id( chosen_spell->id ) );
+            chosen_spell->level = sp.get_level();
+            chosen_spell->range = realtime::ui_spell_range( u, sp );
+            chosen_spell->automatic = realtime::script_aim( chosen_spell->id ) ||
+                                      chosen_spell->range <= 0 || sp.is_valid_target( spell_target::none ) ||
+                                      sp.has_flag( spell_flag::RANDOM_TARGET );
+            chosen_spell->failure = static_cast<int>( std::round( 100 * sp.spell_fail( u ) ) );
+            chosen_spell->moves = sp.casting_time( u );
+            chosen_spell->cost = sp.energy_cost( u );
+            chosen_spell->price = std::to_string( chosen_spell->cost ) + " " + sp.energy_string();
+            next_spell_stats = frame_start + std::chrono::milliseconds( 250 );
+        }
+        auto &spell_buttons = fp3d_spell_mode::buttons;
+        spell_buttons.sample( input.primary_pressed, input.primary_held, chosen_spell && input.primary_with_aim );
+        modern_throw::preview_range = !chosen_spell && can_throw && input.aim_held ? u.throw_range( *throwable ) : 0;
         if( uquit == QUIT_WATCH && !input.window_close ) {
             close_panel();
             close_tile_menu();
@@ -1841,7 +2096,28 @@ bool game::run_realtime_world( int day_minutes )
             } else if( movement.stance != stance::crouch ) {
                 command.movement.stance = running ? stance::run : stance::walk;
             }
-            command.combat = sample_combat( u, m, authority.player_position(), input );
+            if( spell_buttons.casting || ( chosen_spell && !spell_buttons.weapon && input.aim_held ) ||
+                ( chosen_spell && input.cancel_pressed ) ) {
+                if( input.cancel_pressed && !u.activity ) {
+                    chosen_spell.reset();
+                } else if( chosen_spell && input.aim_held && input.primary_with_aim && input.primary_pressed && input.primary_held &&
+                           !input.cancel_pressed && !moving && !vehicle_controls &&
+                           !fp3d_multiplayer::chat::typing() && authority.can_start_interaction() ) {
+                    authority.cancel_local_travel();
+                    const auto tile = chosen_spell->wand.empty() ? std::nullopt : spell_pointer( m, chosen_spell->range );
+                    if( chosen_spell->wand.empty() ? begin_pointer_spell( u, m, spell_id( chosen_spell->id ) ) :
+                        tile && realtime::start_wand_cast( u, chosen_spell->wand, chosen_spell->id, *tile ) ) {
+                        held_spell = chosen_spell->id;
+                    }
+                }
+            } else if( chosen_spell && spell_buttons.weapon && input.aim_held ) {
+                auto weapon_input = input;
+                weapon_input.aim_held = false;
+                weapon_input.primary_with_aim = false;
+                command.combat = sample_combat( u, m, authority.player_position(), weapon_input );
+            } else {
+                command.combat = sample_combat( u, m, authority.player_position(), input );
+            }
             auto quick_action = std::exchange( shortcut, std::nullopt );
             if( input.sleep_pressed ) {
                 quick_action = ACTION_SLEEP;
@@ -1939,7 +2215,7 @@ bool game::run_realtime_world( int day_minutes )
                 authority.cancel_local_travel();
                 const auto at_tile = [&]( const std::optional<fp3d_targeting::target> &target )
                 -> std::optional<tile_interaction> {
-                    if( !target || square_dist( u.pos_abs(), target->position ) > 2 ) {
+                    if( !target || square_dist( u.pos_abs(), target->position ) > realtime::dialogue_range ) {
                         return std::nullopt;
                     }
                     const auto choices = realtime_tile_entries( u, m, *target, vehicle_controls );
@@ -1988,7 +2264,7 @@ bool game::run_realtime_world( int day_minutes )
                     const bool original_ui = fp3d_compositor::controls() == fp3d_input::mode::original_2d;
                     // Classic input must not depend on the modern pointer ray.
                     // The native E interaction operates on nearby tiles.
-                    const auto pointed = original_ui ? std::optional<fp3d_targeting::target>() :
+                    const auto pointed = original_ui && !fp3d_compositor::view_3d() ? std::optional<fp3d_targeting::target>() :
                                         interact_target( sprite_hit );
                     // Browsing a fixed container is a read-only UI operation like G.
                     // Do not queue it behind movement or rebuild the action list on a
@@ -2061,6 +2337,19 @@ bool game::run_realtime_world( int day_minutes )
                 }
             }
         }
+        const bool spell_aim = chosen_spell && input.focused && !panel &&
+                               spell_buttons.aiming( input.aim_held, input.primary_held, !held_spell.empty() ) &&
+                               !tile_menu && !respawn.panel && !fp3d_multiplayer::chat::typing();
+        if( !held_spell.empty() ) {
+            if( u.activity.id().str() != "ACT_SPELLCASTING" || u.activity.name != held_spell ) {
+                held_spell.clear();
+            } else if( !spell_aim || !input.primary_held || moving || input.cancel_pressed ||
+                       chosen_spell->id != held_spell ) {
+                u.cancel_activity();
+                held_spell.clear();
+            }
+        }
+        pending_action |= spell_aim;
         // A hold can span several steps before it produces a command.
         // Keep the target outline and pickup hint live for the whole gesture.
         pending_action |= input.reload_gesture.holding() || input.reload_long ||
@@ -2099,7 +2388,7 @@ bool game::run_realtime_world( int day_minutes )
                 close_panel();
                 break;
             }
-            publish_presentation( command.combat.aim_held, true );
+            publish_presentation( spell_aim || command.combat.aim_held, true );
             const bool idle = fp3d_compositor::view_3d() && !pending_action && !interrupted_this_frame &&
                               !panel && !tile_menu && !u.activity && !u.in_vehicle &&
                               !authority.local_travel_active() && !authority.has_dynamic_actors();
@@ -2198,7 +2487,13 @@ bool game::run_realtime_world( int day_minutes )
                        origin.z() == water->z() && authority.can_start_interaction();
             };
             const bool allow = input.focused && !panel && !tile_menu && valid() &&
-                               run_live_menu( [&] { return avatar_action::confirm_water_entry( u ); }, valid );
+                               run_live_menu( [&] {
+                const auto tile = get_map().get_bub( *water );
+                return get_map().has_flag( ter_furn_flag::TFLAG_SWIMMABLE, tile ) ?
+                       avatar_action::confirm_water_entry( u ) :
+                       query_yn( fp3d_ui::text( "Step off this ledge? The fall could kill you.",
+                                                "确认跳下？坠落可能重伤或死亡。" ) );
+            }, valid );
             authority.answer_water_request( *water, allow && valid() && !realtime_interaction_interrupted );
         }
         if( auto mount = std::exchange( pending_dismount, nullptr ) ) {
@@ -2226,7 +2521,9 @@ bool game::run_realtime_world( int day_minutes )
                     return entry.enabled && entry.action == action &&
                            tile_command( entry ) == interaction->action.command;
                 } );
-                if( action_available && action == ACTION_PICKUP ) {
+                if( action_available && action == ACTION_CRAFT && modern_ui ) {
+                    open_panel( 2 );
+                } else if( action_available && action == ACTION_PICKUP ) {
                     request_pickup( target->position );
                 } else if( action_available && ( action == ACTION_MOVE_UP || action == ACTION_MOVE_DOWN ) ) {
                     vertical_action( action );
@@ -2419,13 +2716,15 @@ bool game::run_realtime_world( int day_minutes )
             close_panel();
             if( *action == ACTION_ACTIONMENU ) {
                 categories_requested = true;
+            } else if( *action == ACTION_CRAFT && fp3d_compositor::uses_hud() ) {
+                open_panel( 2 );
             } else if( *action == ACTION_PICKUP && fp3d_compositor::uses_hud() ) {
                 request_pickup();
             } else if( *action == ACTION_CONTROL_VEHICLE ) {
                 authority.cancel_local_travel();
                 choose_station = true;
                 show_vehicle_status = true;
-            } else if( realtime::settings_menu_action( *action ) ) {
+            } else if( *action == ACTION_DEBUG || realtime::settings_menu_action( *action ) ) {
                 transport.receive_commands();
                 authority.cancel_local_travel();
                 publish_presentation( false );
@@ -2625,12 +2924,19 @@ bool game::run_realtime_world( int day_minutes )
             !u.is_dead_state() ) {
             authority.cancel_local_travel();
             publish_presentation( false );
-            auto entries = fp3d_quick_menu::entries();
+            auto entries = fp3d_quick_menu::entries( false );
+            if( fp3d_modern_ui::magiclysm_enabled() ) {
+                entries.push_back( { fp3d_ui::text( "Magiclysm", "大魔法" ),
+                                     fp3d_ui::text( "Open the shared Magiclysm spell page.",
+                                                    "打开共用的大魔法页面。" ),
+                                     ACTION_NULL, "FP3D_MAGIC_MENU" } );
+            }
             for( auto &entry : entries ) {
                 entry.visible = entry.action != ACTION_THROW;
             }
             const auto choice = run_live_menu( [&] {
-                return fp3d_quick_menu::show( entries, fp3d_ui::text( "Quick Actions", "快捷行动" ) );
+                return fp3d_quick_menu::show_context( entries,
+                                                      fp3d_ui::text( "Quick Actions", "快捷行动" ), 9 );
             }, no_target );
             if( choice && !realtime_interaction_interrupted && !u.is_dead_state() ) {
                 if( tile_command( *choice ) == "FP3D_PICKUP_LONG" || choice->action == ACTION_PICKUP ) {
@@ -2638,6 +2944,12 @@ bool game::run_realtime_world( int day_minutes )
                 } else if( tile_command( *choice ) == "FP3D_PANEL" ) {
                     if( fp3d_compositor::uses_hud() ) {
                         open_panel( -1 );
+                    } else {
+                        shortcut = ACTION_INVENTORY;
+                    }
+                } else if( tile_command( *choice ) == "FP3D_MAGIC_MENU" ) {
+                    if( fp3d_compositor::uses_hud() ) {
+                        open_panel( 13 );
                     } else {
                         shortcut = ACTION_INVENTORY;
                     }

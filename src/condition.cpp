@@ -2125,10 +2125,10 @@ conditional_t::func f_is_deaf( bool is_npc )
 conditional_t::func f_is_on_terrain( const JsonObject &jo, std::string_view member,
                                      bool is_npc )
 {
-    const map &here = get_map();
-
     str_or_var terrain_type = get_str_or_var( jo.get_member( member ), member, true );
-    return [terrain_type, is_npc, &here]( const_dialogue const & d ) {
+    return [terrain_type, is_npc]( const_dialogue const & d ) {
+        // A guest can be in a different loaded map when this condition runs.
+        const map &here = get_map();
         return here.ter( d.const_actor( is_npc )->pos_bub( here ) ) == ter_id( terrain_type.evaluate( d ) );
     };
 }
@@ -2136,10 +2136,10 @@ conditional_t::func f_is_on_terrain( const JsonObject &jo, std::string_view memb
 conditional_t::func f_is_on_terrain_with_flag( const JsonObject &jo, std::string_view member,
         bool is_npc )
 {
-    const map &here = get_map();
-
     str_or_var terrain_type = get_str_or_var( jo.get_member( member ), member, true );
-    return [terrain_type, is_npc, &here]( const_dialogue const & d ) {
+    return [terrain_type, is_npc]( const_dialogue const & d ) {
+        // A guest can be in a different loaded map when this condition runs.
+        const map &here = get_map();
         return here.ter( d.const_actor( is_npc )->pos_bub( here ) )->has_flag( terrain_type.evaluate( d ) );
     };
 }

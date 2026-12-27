@@ -2,9 +2,11 @@
 #include "fp3d_drink.h"
 #include "realtime_creature_progress.h"
 #include "fp3d_attack_bar.h"
+#include "fp3d_zombie_fall.h"
 #include "fp3d_placement.h"
 #include "fp3d_hotbar.h"
 #include "fp3d_peer_inventory.h"
+#include "fp3d_inventory_menu.h"
 #include "fp3d_pickup_preferences.h"
 #include "options_helpers.h"
 #include "options.h"
@@ -26,6 +28,10 @@
 #include "json.h"
 #include "json_loader.h"
 #include "item_pocket.h"
+#include "itype.h"
+#include "field_type.h"
+#include "iuse_actor.h"
+#include "iuse.h"
 #include "activity_handlers.h"
 #include "avatar.h"
 #include "cata_catch.h"
@@ -97,6 +103,36 @@
 #include "vpart_position.h"
 #include "units.h"
 #include "weather.h"
+
+TEST_CASE( "guest_menu_visibility_does_not_grant_permission", "[guest_menu]" )
+{
+    using namespace fp3d_multiplayer;
+    using detail = inventory_snapshot::detail;
+    const auto check = []( const std::string &type, int action ) {
+        CAPTURE( type, action );
+        detail row{};
+        row.sprite = type;
+        const inventory_menu blocked( row );
+        CHECK( ( blocked.visible & action ) == action );
+        CHECK_FALSE( blocked.enabled & action );
+        row.actions = action;
+        const inventory_menu ready( row );
+        CHECK( ( ready.visible & action ) == action );
+        CHECK( ( ready.enabled & action ) == action );
+    };
+    check( "smart_phone_locked", detail::disassemble );
+    check( "smart_phone", detail::play );
+    check( "water_clean", detail::drink );
+    check( "aspirin", detail::dose );
+    check( "corpse", detail::pulp | detail::butcher_mask );
+    check( "hatchet", detail::trees_zone | detail::planks_zone );
+    detail row{};
+    row.sprite = "rock";
+    CHECK_FALSE( inventory_menu( row ).visible & ( detail::pulp | detail::food | detail::study ) );
+    row.sprite = "unknown_mod_item";
+    row.actions = detail::read;
+    CHECK( inventory_menu( row ).visible == detail::read );
+}
 
 TEST_CASE( "pickup_container_defaults_are_local_and_respect_manual_choices", "[pickup_expand]" )
 {
@@ -210,6 +246,133 @@ TEST_CASE( "realtime_creature_progress_reaches_the_observer", "[creature_bar]" )
         previous = frame;
     }
     FAIL( "No two active simulation steps were observed" );
+}
+
+TEST_CASE( "monster_falls_fit_the_authoritative_window", "[zombie_fall]" )
+{
+    using namespace std::chrono_literals;
+    using namespace realtime::monster_fall;
+    CHECK( get_options().get_option( "FP3D_MONSTER_FALL" ).getDefaultValue() == "false" );
+    override_option no_walk( "FP3D_CREATURE_ANIMATION", "false" );
+    override_option show_falls( "FP3D_MONSTER_FALL", "true" );
+    CHECK( get_option<bool>( "FP3D_MONSTER_FALL" ) );
+    CHECK_FALSE( get_option<bool>( "FP3D_CREATURE_ANIMATION" ) );
+    track renewed{ 0ms, 0ms };
+    CHECK( renewed.advance( 0ms, 2000ms ) == first );
+    const int rising = renewed.advance( 1700ms, 300ms );
+    CHECK( rising > first + prone );
+    const int interrupted = renewed.advance( 1750ms, 2000ms );
+    CHECK( interrupted < rising );
+    CHECK( interrupted > first + prone );
+    CHECK( renewed.advance( 2200ms, 1550ms ) == first + prone );
+    for( const auto length : { 200ms, 500ms, 1000ms, 3000ms, 8000ms } ) {
+        track body{ 0ms, 0ms };
+        CHECK( body.advance( 0ms, length ) == first );
+        CHECK( body.advance( length / 3, length - length / 3 ) == first + prone );
+        const int push = body.advance( length - 50ms, 50ms );
+        CHECK( push > first + prone );
+        CHECK( body.advance( length - 50ms, 50ms ) == push );
+        CHECK( body.advance( length - 1ms, 1ms ) == realtime::monster_fall::last );
+    }
+}
+
+TEST_CASE( "ordinary_zombie_fall_follows_authority_and_recovers_on_guest", "[zombie_fall]" )
+{
+    using namespace realtime;
+    using namespace fp3d_multiplayer;
+    using namespace std::chrono_literals;
+    clear_map();
+    clear_avatar();
+    clear_npcs();
+    set_time_to_day();
+    map &here = get_map();
+    avatar &host = get_avatar();
+    host.setpos( here, tripoint_bub_ms( 65, 65, 0 ) );
+    auto &zombie = spawn_test_monster( "mon_zombie", tripoint_bub_ms( 66, 65, 0 ) );
+    host.recalc_sight_limits();
+    here.build_map_cache( 0, true );
+    here.update_visibility_cache( 0 );
+    native_player_simulation sim( *g, here, host, get_creature_tracker(), get_weather(),
+                                  get_timed_events(), get_scent(), player_id{ 1 }, 30 );
+    sim.step( 50ms, {} );
+    const auto id = zombie.realtime_entity_id();
+    REQUIRE( id != 0 );
+    const efftype_id down( "downed" );
+    peer_view client;
+    creature_frame previous;
+    zombie.add_effect( down, 2_turns );
+    zombie.set_value( "modern_down_ms", 2000.0 );
+    bool saw_fall = false, saw_hold = false, saw_rise = false;
+    for( int tick = 1; tick <= 40; ++tick ) {
+        sim.step( 50ms, {} );
+        const auto frame = creature_frame::capture( host, tick );
+        REQUIRE( client.apply_creatures( frame.encode( previous ) ) );
+        REQUIRE( client.creatures.count( id ) );
+        const auto &remote = client.creatures.at( id );
+        const bool seen = std::find( remote.effects.begin(), remote.effects.end(), "downed" ) != remote.effects.end();
+        CHECK( seen == zombie.has_effect( down ) );
+        CHECK( seen == ( tick < 40 ) );
+        const int local = seen ? monster_fall::pose( id ) : -1;
+        CHECK( remote.fall_frame == local );
+        if( tick == 15 || tick == 31 ) {
+            peer_view late;
+            REQUIRE( late.apply_creatures( frame.encode( {} ) ) );
+            REQUIRE( late.creatures.count( id ) );
+            CHECK( late.creatures.at( id ).fall_frame == local );
+            CHECK( local >= monster_fall::first + monster_fall::prone );
+        }
+        saw_fall |= local > 16 && local < 26;
+        saw_hold |= local == 26;
+        saw_rise |= local > 26;
+        previous = frame;
+    }
+    CHECK( saw_fall );
+    CHECK( saw_hold );
+    CHECK( saw_rise );
+    CHECK( monster_fall::active.count( id ) == 0 );
+    CHECK( client.creatures.at( id ).fall_frame == -1 );
+    // Ordinary push knockdowns expire on the action-second boundary.
+    // Keep the next native stand attempt outside this short test window.
+    zombie.realtime_next_decision = zombie.realtime_next_status + 3s;
+    zombie.add_effect( down, 1_turns );
+    bool native_hold = false, native_rise = false;
+    for( int tick = 41; tick <= 82; ++tick ) {
+        sim.step( 50ms, {} );
+        const auto frame = creature_frame::capture( host, tick );
+        REQUIRE( client.apply_creatures( frame.encode( previous ) ) );
+        REQUIRE( client.creatures.count( id ) );
+        const int pose = client.creatures.at( id ).fall_frame;
+        if( !zombie.has_effect( down ) ) {
+            CHECK( pose == -1 );
+            break;
+        }
+        CHECK( pose == monster_fall::pose( id ) );
+        if( zombie.get_effect_dur( down ) > 0_turns ) {
+            CHECK( pose <= 26 );
+        }
+        native_hold |= pose == 26;
+        native_rise |= pose > 26;
+        previous = frame;
+    }
+    CHECK( native_hold );
+    CHECK( native_rise );
+    CHECK_FALSE( zombie.has_effect( down ) );
+    const auto head_y = []( int frame ) {
+        return fp3d_zombie_fall::poses[frame - fp3d_zombie_fall::first].skull.y;
+    };
+    CHECK( head_y( 30 ) < head_y( 33 ) );
+    CHECK( head_y( 38 ) < head_y( 30 ) );
+    const auto &poses = fp3d_zombie_fall::poses;
+    // A rigid sprite rotation cannot keep a hand planted through the
+    // second push while the hip rises and the trailing boot slides in.
+    CHECK( poses[5].knee.y > poses[1].knee.y );
+    CHECK( poses[5].fore > poses[5].hind );
+    CHECK( poses[6].palm.y == poses[8].palm.y );
+    CHECK( poses[6].skull.y < poses[8].skull.y );
+    CHECK( poses[19].palm.y == poses[22].palm.y );
+    CHECK( poses[19].hip.y > poses[22].hip.y );
+    CHECK( poses[19].boot.x < poses[22].boot.x );
+    CHECK( poses[10].nod > poses[14].nod );
 }
 
 TEST_CASE( "monster_attacks_telegraph_before_resolving_for_each_player", "[creature_bar]" )
@@ -370,6 +533,362 @@ TEST_CASE( "creature_action_bar_tracks_elapsed_cost_and_blue_pixels", "[creature
     CHECK_FALSE( progress::get( 1 ) );
 }
 
+TEST_CASE( "mini_lighter_does_not_require_sun_on_remote_maps", "[fp3d_drink][fp3d_ignition]" )
+{
+    using namespace realtime;
+    using namespace fp3d_multiplayer;
+    using namespace std::chrono_literals;
+    clear_avatar();
+    clear_map();
+    clear_npcs();
+    auto &here = get_map();
+    auto &host = get_avatar();
+    host.setpos( here, tripoint_bub_ms( 63, 65, 0 ) );
+    avatar guest;
+    guest.set_body();
+    guest.normalize();
+    guest.setID( character_id( 87352 ) );
+    guest.setpos( here, tripoint_bub_ms( 64, 65, 0 ) );
+    const int mode = GENERATE( 1, 2, 3 );
+    CAPTURE( mode );
+    avatar &who = mode == 2 ? guest : host;
+    const auto site = who.pos_bub( here ) + tripoint_rel_ms::north;
+    here.add_item_or_charges( site, item( itype_id( "log" ) ) );
+    here.build_map_cache( 0, true );
+    item lighter( itype_id( "small_lighter" ) );
+    lighter.ammo_set( itype_id( "butane" ), 6 );
+    const auto *use = lighter.type->get_use( "firestarter" );
+    REQUIRE( use );
+    const auto *starter = dynamic_cast<const firestarter_actor *>( use->get_actor_ptr() );
+    REQUIRE( starter );
+    auto remote = std::make_unique<map>();
+    const tripoint_bub_ms tile( 1, 1, 0 );
+    CHECK( starter->light_mod( &get_map(), tile ) == 1.0f );
+    CHECK( starter->light_mod( remote.get(), tile ) == 1.0f );
+    firestarter_actor solar;
+    solar.need_sunlight = true;
+    CHECK( solar.light_mod( &get_map(), tripoint_bub_ms( 65, 65, -1 ) ) == 0.0f );
+    who.set_wielded_item( lighter );
+    native_player_simulation sim( *g, here, host, get_creature_tracker(), get_weather(),
+                                  get_timed_events(), get_scent(), player_id{ 1 }, 30 );
+    if( mode >= 2 ) {
+        REQUIRE( sim.attach_guest( player_id{ 2 }, guest, 0 ) );
+    }
+    on_out_of_scope detach( [&] {
+        if( mode >= 2 ) {
+            sim.detach_guest( player_id{ 2 } );
+        }
+    } );
+    auto tool = who.get_wielded_item();
+    REQUIRE( tool );
+    REQUIRE( starter->use( &who, *tool, site ).value_or( -1 ) == 0 );
+    REQUIRE( who.activity.id() == activity_id( "ACT_START_FIRE" ) );
+    for( int i = 0; i < 100 && who.activity; ++i ) {
+        sim.step( 50ms, {} );
+    }
+    CHECK( here.get_field( site, fd_fire ) != nullptr );
+    CHECK( tool->ammo_remaining() == 5 );
+}
+
+TEST_CASE( "guest_wear_follows_only_the_original_ground_item_across_refresh", "[guest_refresh]" )
+{
+    using namespace fp3d_multiplayer;
+    clear_map();
+    clear_avatar();
+    clear_npcs();
+    set_time_to_day();
+    auto &here = get_map();
+    avatar guest;
+    guest.set_body();
+    guest.normalize();
+    guest.setID( character_id( 87352 ) );
+    const tripoint_bub_ms tile( 64, 65, 0 );
+    guest.setpos( here, tile );
+    auto &tracker = get_creature_tracker();
+    const bool previous = tracker.continuous_projection();
+    tracker.set_continuous_projection( true );
+    const on_out_of_scope reset( [&] { tracker.set_continuous_projection( previous ); } );
+    const itype_id bag( "backpack" );
+    here.add_item( tile, item( bag ) ).realtime_item_id = 87531;
+    here.build_map_cache( 0, true );
+    here.update_visibility_cache( 0 );
+    inventory_session server;
+    inventory_snapshot panel;
+    REQUIRE( panel.read( server.handle( guest, here, "open" ) ) );
+    REQUIRE( panel.details.size() == 1 );
+    panel.request( 0, "wear" );
+    const bool replaced = GENERATE( true, false );
+    if( replaced ) {
+        here.i_clear( tile );
+        here.add_item( tile, item( bag ) ).realtime_item_id = 87532;
+    }
+    guest.set_wielded_item( item( itype_id( "rock" ) ) );
+    REQUIRE_FALSE( server.handle( guest, here, "items:0" ).empty() );
+    REQUIRE( server.item_revision > panel.item_revision );
+    server.next_request = {};
+    inventory_snapshot reply;
+    REQUIRE( reply.read( server.handle( guest, here, panel.pending ) ) );
+    CHECK( reply.feedback.empty() == !replaced );
+    CHECK( guest.is_wearing( bag ) == !replaced );
+    CHECK( here.i_at( tile ).empty() == !replaced );
+    CHECK_FALSE( get_avatar().is_wearing( bag ) );
+    CHECK( std::any_of( reply.details.begin(), reply.details.end(), []( const auto &d ) {
+        return d.sprite == "backpack" && d.worn;
+    } ) == !replaced );
+}
+
+TEST_CASE( "local_equipment_maintenance_in_solo_and_host_sessions", "[maintenance_menu]" )
+{
+    using namespace realtime;
+    using namespace fp3d_multiplayer;
+    clear_avatar();
+    clear_map();
+    clear_npcs();
+    set_time_to_day();
+    auto &here = get_map();
+    auto &host = get_avatar();
+    host.setpos( here, tripoint_bub_ms( 63, 65, 0 ) );
+    avatar guest;
+    guest.set_body();
+    guest.normalize();
+    guest.setID( character_id( 87352 ) );
+    guest.setpos( here, tripoint_bub_ms( 64, 65, 0 ) );
+    const bool mode = GENERATE( false, true );
+    REQUIRE( host.wear_item( item( itype_id( "backpack" ) ), false ) );
+    here.build_map_cache( 0, true );
+    here.update_visibility_cache( 0 );
+    native_player_simulation sim( *g, here, host, get_creature_tracker(), get_weather(),
+                                  get_timed_events(), get_scent(), player_id{ 1 }, 30 );
+    if( mode ) {
+        REQUIRE( sim.attach_guest( player_id{ 2 }, guest, 0 ) );
+    }
+    on_out_of_scope detach( [&] {
+        if( mode ) {
+            sim.detach_guest( player_id{ 2 } );
+        }
+    } );
+    SECTION( "eject and reload the chosen battery" ) {
+        item device( itype_id( "electrohack" ) );
+        item cell( itype_id( "medium_battery_cell" ) );
+        cell.ammo_set( cell.ammo_default(), 37 );
+        REQUIRE( device.put_in( cell, pocket_type::MAGAZINE_WELL ).success() );
+        host.set_wielded_item( device );
+        auto loc = host.get_wielded_item();
+        REQUIRE( fp3d_inventory::remove_cell( loc, host, here ) );
+        REQUIRE_FALSE( loc->magazine_current() );
+        for( const auto &source : host.all_items_loc() ) {
+            if( source->is_battery() ) {
+                CHECK( source->ammo_remaining() == 37 );
+                fp3d_inventory::operation op;
+                op.kind = fp3d_inventory::operation_kind::use;
+                op.items.emplace_back( source, 1 );
+                op.destination = loc;
+                op.use_method = fp3d_inventory::reload_from_inventory;
+                REQUIRE( fp3d_inventory::start_realtime_inventory_reload( op, host, here ) );
+                return;
+            }
+        }
+        FAIL( "ejected cell missing" );
+    }
+    SECTION( "wash only the selected item" ) {
+        item jug( itype_id( "jug_plastic" ) );
+        item water( itype_id( "water_clean" ), calendar::turn, 12 );
+        water.set_item_temperature( units::from_kelvin( 295 ) );
+        REQUIRE( jug.put_in( water, pocket_type::CONTAINER ).success() );
+        host.set_wielded_item( jug );
+        REQUIRE( host.i_add( item( itype_id( "soap" ), calendar::turn, 3 ) ) );
+        REQUIRE( host.i_add( item( itype_id( "wash_kit" ) ) ) );
+        item shirt( itype_id( "tshirt" ) );
+        shirt.set_flag( flag_id( "FILTHY" ) );
+        auto dirty = host.i_add( shirt );
+        REQUIRE( fp3d_inventory::wash_one( dirty, host, here ) );
+        REQUIRE( host.activity.targets.size() == 2 );
+        CHECK( host.activity.targets.front() == dirty );
+    }
+}
+
+TEST_CASE( "open_soda_can_drinks_in_hand_or_after_ground_drop", "[fp3d_drink][guest_refresh]" )
+{
+    using namespace realtime;
+    using namespace fp3d_multiplayer;
+    clear_avatar();
+    clear_map();
+    clear_npcs();
+    set_time_to_day();
+    auto &here = get_map();
+    auto &host = get_avatar();
+    host.setpos( here, tripoint_bub_ms( 63, 65, 0 ) );
+    avatar guest;
+    guest.set_body();
+    guest.normalize();
+    guest.setID( character_id( 87352 ) );
+    guest.setpos( here, tripoint_bub_ms( 64, 65, 0 ) );
+    const int mode = GENERATE( 0, 1, 2 );
+    const bool drop = GENERATE( false, true );
+    CAPTURE( mode, drop );
+    avatar &who = mode == 2 ? guest : host;
+    const auto tile = who.pos_bub( here );
+    item can( itype_id( "can_drink" ) );
+    item soda( itype_id( "cola" ), calendar::turn, 1 );
+    soda.set_item_temperature( units::from_kelvin( 295 ) );
+    REQUIRE( can.put_in( soda, pocket_type::CONTAINER ).success() );
+    can.realtime_item_id = 87520;
+    who.set_wielded_item( can );
+    here.build_map_cache( 0, true );
+    here.update_visibility_cache( 0 );
+    native_player_simulation sim( *g, here, host, get_creature_tracker(), get_weather(),
+                                  get_timed_events(), get_scent(), player_id{ 1 }, 30 );
+    if( mode ) {
+        REQUIRE( sim.attach_guest( player_id{ 2 }, guest, 0 ) );
+    }
+    on_out_of_scope detach( [&] {
+        if( mode ) {
+            sim.detach_guest( player_id{ 2 } );
+        }
+    } );
+    REQUIRE( would_spill_on_stow( *who.get_wielded_item() ) );
+    if( mode == 2 ) {
+        inventory_session server;
+        inventory_snapshot panel;
+        REQUIRE( panel.read( server.handle( guest, here, "open" ) ) );
+        const auto row = []( const inventory_snapshot &menu ) {
+            const auto it = std::find_if( menu.details.begin(), menu.details.end(),
+            []( const auto &r ) { return r.sprite == "can_drink"; } );
+            REQUIRE( it != menu.details.end() );
+            REQUIRE( ( it->actions & inventory_snapshot::detail::drink ) != 0 );
+            return it - menu.details.begin();
+        };
+        inventory_snapshot ground;
+        if( drop ) {
+            panel.request( row( panel ), "drop", 1 );
+            server.next_request = {};
+            REQUIRE( ground.read( server.handle( guest, here, panel.pending ) ) );
+            REQUIRE_FALSE( guest.get_wielded_item() );
+            REQUIRE( here.i_at( tile ).size() == 1 );
+        }
+        auto &shown = drop ? ground : panel;
+        shown.request( row( shown ), "consume" );
+        here.add_item( tile, item( itype_id( "rock" ) ) ).realtime_item_id = 87522;
+        REQUIRE_FALSE( server.handle( guest, here, "items:0" ).empty() );
+        REQUIRE( server.item_revision > shown.item_revision );
+        server.next_request = {};
+        inventory_snapshot reply;
+        REQUIRE( reply.read( server.handle( guest, here, shown.pending ) ) );
+        INFO( reply.feedback );
+        REQUIRE( reply.activity_started );
+    } else {
+        if( drop ) {
+            fp3d_inventory::operation place;
+            place.kind = fp3d_inventory::operation_kind::drop;
+            place.items.emplace_back( who.get_wielded_item(), 1 );
+            REQUIRE( fp3d_inventory::execute( place, who, here ) );
+            process_activity( who );
+            REQUIRE_FALSE( who.get_wielded_item() );
+            REQUIRE( here.i_at( tile ).size() == 1 );
+        }
+        fp3d_inventory::operation use;
+        use.kind = fp3d_inventory::operation_kind::use;
+        use.items.emplace_back( drop ? item_location( map_cursor( tile ), &*here.i_at( tile ).begin() ) :
+                                who.get_wielded_item(), 1 );
+        use.use_method = fp3d_inventory::drink_contents;
+        REQUIRE( fp3d_inventory::execute( use, who, here ) );
+    }
+    REQUIRE( who.activity.id() == activity_id( "ACT_CONSUME" ) );
+    for( int i = 0; i < 2000 && who.activity; ++i ) {
+        sim.step( std::chrono::milliseconds( 50 ), {} );
+    }
+    REQUIRE_FALSE( who.activity );
+    if( drop ) {
+        const auto pile = here.i_at( tile );
+        CHECK( std::any_of( pile.begin(), pile.end(), []( const item &it ) {
+            return it.typeId() == itype_id( "can_drink" ) && it.empty();
+        } ) );
+    } else {
+        REQUIRE( who.get_wielded_item() );
+        CHECK( who.get_wielded_item()->empty() );
+    }
+}
+
+TEST_CASE( "guest_can_move_a_held_open_cup_of_gelatin", "[fp3d_drink]" )
+{
+    using namespace realtime;
+    using namespace fp3d_multiplayer;
+    clear_map();
+    clear_avatar();
+    clear_npcs();
+    auto &here = get_map();
+    auto &host = get_avatar();
+    host.setpos( here, tripoint_bub_ms( 63, 65, 0 ) );
+    avatar guest;
+    guest.set_body();
+    guest.normalize();
+    guest.setID( character_id( 87352 ) );
+    guest.setpos( here, tripoint_bub_ms( 64, 65, 0 ) );
+    REQUIRE( guest.wear_item( item( itype_id( "backpack" ) ), false ) );
+    item cup( itype_id( "cup_plastic" ) );
+    item dessert( itype_id( "gelatin_dessert_vegan" ), calendar::turn );
+    dessert.set_item_temperature( units::from_kelvin( 295 ) );
+    REQUIRE( cup.put_in( dessert, pocket_type::CONTAINER ).success() );
+    guest.set_wielded_item( cup );
+    here.build_map_cache( 0, true );
+    native_player_simulation sim( *g, here, host, get_creature_tracker(), get_weather(),
+                                  get_timed_events(), get_scent(), player_id{ 1 }, 30 );
+    REQUIRE( sim.attach_guest( player_id{ 2 }, guest, 0 ) );
+    on_out_of_scope detach( [&] { sim.detach_guest( player_id{ 2 } ); } );
+    REQUIRE_FALSE( would_spill_on_stow( cup ) );
+    item water( itype_id( "cup_plastic" ) );
+    REQUIRE( water.put_in( item( itype_id( "water" ), calendar::turn, 1 ), pocket_type::CONTAINER ).success() );
+    CHECK( would_spill_on_stow( water ) );
+    inventory_session server;
+    inventory_snapshot panel;
+    REQUIRE( panel.read( server.handle( guest, here, "open" ) ) );
+    const auto index = [&]( const std::string &id ) {
+        const auto row = std::find_if( panel.details.begin(), panel.details.end(),
+        [&]( const auto &d ) { return d.sprite == id; } );
+        REQUIRE( row != panel.details.end() );
+        return row - panel.details.begin();
+    };
+    const auto src = index( "cup_plastic" );
+    const auto dest = index( "backpack" );
+    REQUIRE( ( panel.details[src].actions & inventory_snapshot::detail::food ) != 0 );
+    const std::string verb = GENERATE( "drop", "insert", "consume" );
+    CAPTURE( verb );
+    const bool drop = verb == "drop";
+    if( verb == "consume" ) {
+        const auto options = fp3d_inventory::use_options( guest.get_wielded_item(), guest, here, true );
+        REQUIRE( std::any_of( options.begin(), options.end(), []( const auto &option ) {
+            return option.enabled && option.method == fp3d_inventory::drink_contents;
+        } ) );
+        panel.request( src, "consume" );
+    } else if( drop ) {
+        panel.request( src, "drop", 1 );
+    } else {
+        REQUIRE_FALSE( panel.details[dest].pockets.empty() );
+        const auto pocket = panel.view.groups.at( panel.details[dest].pockets.front() ).pocket_index;
+        panel.request( src, "insert", dest, pocket );
+    }
+    server.next_request = {};
+    inventory_snapshot reply;
+    REQUIRE( reply.read( server.handle( guest, here, panel.pending ) ) );
+    INFO( reply.feedback );
+    CHECK( reply.feedback.empty() );
+    if( verb == "consume" ) {
+        REQUIRE( reply.activity_started );
+        for( int i = 0; i < 2000 && guest.activity; ++i ) {
+            sim.step( std::chrono::milliseconds( 50 ), {} );
+        }
+        REQUIRE_FALSE( guest.activity );
+        REQUIRE( guest.get_wielded_item() );
+        CHECK( guest.get_wielded_item()->typeId() == itype_id( "cup_plastic" ) );
+        CHECK( guest.get_wielded_item()->empty() );
+        CHECK_FALSE( host.get_wielded_item() );
+        return;
+    }
+    REQUIRE_FALSE( guest.get_wielded_item() );
+    CHECK( here.i_at( guest.pos_bub( here ) ).size() == ( drop ? 1 : 0 ) );
+    CHECK( guest.has_amount( itype_id( "gelatin_dessert_vegan" ), 1 ) == !drop );
+}
+
 TEST_CASE( "drink_from_a_sealed_can_without_wielding_it", "[fp3d_drink]" )
 {
     using namespace realtime;
@@ -388,17 +907,19 @@ TEST_CASE( "drink_from_a_sealed_can_without_wielding_it", "[fp3d_drink]" )
     guest.setID( character_id( 87352 ) );
     guest.name = "Drinker";
     guest.setpos( here, tripoint_bub_ms( 64, 65, 0 ) );
-    const int mode = GENERATE( 0, 1, 2 );
-    const std::string kind = GENERATE( "beer", "cola" );
+    const int mode = GENERATE( 0, 1, 2, 3 );
+    const std::string kind = GENERATE( "beer", "cola", "gelatin_dessert_vegan", "fish_canned" );
+    const bool solid = kind != "beer" && kind != "cola";
+    const std::string vessel_id = kind == "fish_canned" ? "can_food" : solid ? "cup_plastic" : "can_drink";
     CAPTURE( mode, kind );
     avatar &who = mode == 2 ? guest : host;
     REQUIRE( who.wear_item( item( itype_id( "backpack" ) ), false ) );
     who.set_wielded_item( item( itype_id( "baton" ) ) );
     const auto hand = who.get_wielded_item();
-    item liquid( itype_id( kind ), calendar::turn, 1 );
-    liquid.set_item_temperature( units::from_kelvin( 295 ) );
-    item vessel( itype_id( "can_drink" ) );
-    REQUIRE( vessel.put_in( liquid, pocket_type::CONTAINER ).success() );
+    item serving( itype_id( kind ), calendar::turn, 1 );
+    serving.set_item_temperature( units::from_kelvin( 295 ) );
+    item vessel{ itype_id( vessel_id ) };
+    REQUIRE( vessel.put_in( serving, pocket_type::CONTAINER ).success() );
     REQUIRE( vessel.get_all_contained_pockets().front()->seal() );
     auto can = who.i_add( vessel );
     REQUIRE( can );
@@ -412,15 +933,16 @@ TEST_CASE( "drink_from_a_sealed_can_without_wielding_it", "[fp3d_drink]" )
         sim.emplace( *g, here, host, get_creature_tracker(), get_weather(),
                      get_timed_events(), get_scent(), player_id{ 1 }, 30 );
     }
-    if( mode == 2 ) {
+    if( mode >= 2 ) {
         REQUIRE( sim->attach_guest( remote, guest, 0 ) );
     }
     on_out_of_scope detach( [&] {
-        if( mode == 2 ) {
+        if( mode >= 2 ) {
             sim->detach_guest( remote );
         }
     } );
-    REQUIRE( fp3d_inventory::contained_drink( can, who ) );
+    REQUIRE( fp3d_inventory::contained_serving( can, who ) );
+    CHECK( static_cast<bool>( fp3d_inventory::contained_drink( can, who ) ) == !solid );
     REQUIRE( can->any_pockets_sealed() );
     const auto options = fp3d_inventory::use_options( can, who, here, mode != 0 );
     REQUIRE( std::any_of( options.begin(), options.end(), []( const auto &o ) {
@@ -430,11 +952,11 @@ TEST_CASE( "drink_from_a_sealed_can_without_wielding_it", "[fp3d_drink]" )
         inventory_session server;
         inventory_snapshot panel;
         REQUIRE( panel.read( server.handle( guest, here, "open" ) ) );
-        auto row = std::find_if( panel.details.begin(), panel.details.end(), []( const auto &d ) {
-            return d.sprite == "can_drink";
+        auto row = std::find_if( panel.details.begin(), panel.details.end(), [&]( const auto &d ) {
+            return d.sprite == vessel_id;
         } );
         REQUIRE( row != panel.details.end() );
-        REQUIRE( ( row->actions & inventory_snapshot::detail::drink ) != 0 );
+        REQUIRE( ( row->actions & ( solid ? inventory_snapshot::detail::food : inventory_snapshot::detail::drink ) ) != 0 );
         panel.request( row - panel.details.begin(), "consume" );
         server.next_request = {};
         inventory_snapshot reply;
@@ -452,11 +974,11 @@ TEST_CASE( "drink_from_a_sealed_can_without_wielding_it", "[fp3d_drink]" )
     SECTION( "cancel leaves the original seal and serving intact" ) {
         who.cancel_activity();
         CHECK( can->any_pockets_sealed() );
-        CHECK( can->only_item().charges == 1 );
+        CHECK( can->only_item().count() == 1 );
     }
     SECTION( "finish leaves an empty can and applies the native effect" ) {
         if( mode == 2 ) {
-            for( int i = 0; i < 200 && who.activity; ++i ) {
+            for( int i = 0; i < 2000 && who.activity; ++i ) {
                 sim->step( 50ms, {} );
             }
         } else {
@@ -510,6 +1032,27 @@ TEST_CASE( "guest_mission_giver_approaches_and_rewards_the_actual_assignee",
                                   get_timed_events(), get_scent(), player_id{ 1 }, 30 );
     const player_id remote{ 2 };
     REQUIRE( sim.attach_guest( remote, guest, 0 ) );
+    SECTION( "guest starts a conversation through glass using the selected entity" ) {
+        guest.setpos( here, tripoint_bub_ms( 68, 65, 0 ) );
+        guest.recalc_sight_limits();
+        here.ter_set( tripoint_bub_ms( 67, 65, 0 ), ter_str_id( "t_wall_glass" ) );
+        here.build_map_cache( 0, true );
+        here.update_visibility_cache( 0 );
+        REQUIRE( giver.realtime_entity_id() );
+        REQUIRE( guest.sees( here, giver ) );
+        inventory_session server;
+        inventory_snapshot page;
+        const auto request = std::string( R"({"verb":"companion","talk_now":true,"entity":)" ) +
+                             std::to_string( giver.realtime_entity_id() ) + "}";
+        REQUIRE( page.read( server.handle( guest, here, request ) ) );
+        REQUIRE( page.selected_person == giver.getID().get_value() );
+        REQUIRE( page.pending == dialogue_request( page.revision, 0, "start", -1, page.selected_person ) );
+        server.next_request = {};
+        REQUIRE( server.handle( guest, here, page.pending ).find( "talk:{" ) == 0 );
+        here.ter_set( tripoint_bub_ms( 67, 65, 0 ), ter_str_id( "t_wall" ) );
+        here.build_map_cache( 0, true );
+        CHECK( server.check_talk( guest, here ).find( "talk:end:" ) == 0 );
+    }
     SECTION( "guest NPC kills earn experience and appear only in the guest diary" ) {
         const int before = guest.kill_xp;
         const int local = g->get_kill_tracker().npc_kill_count();
@@ -6635,6 +7178,129 @@ TEST_CASE( "fp3d_hotbar_survives_avatar_save_reload", "[fp3d][inventory][hotbar_
         CHECK( icon.id.empty() );
     }
     fp3d_inventory::clear_slots();
+}
+
+TEST_CASE( "realtime_drag_picks_up_the_selected_stacks", "[fp3d][pickup_drag]" )
+{
+    using namespace realtime;
+    using namespace fp3d_multiplayer;
+    clear_avatar();
+    clear_map();
+    clear_npcs();
+    set_time_to_day();
+    auto &here = get_map();
+    auto &host = get_avatar();
+    host.setpos( here, tripoint_bub_ms( 63, 65, 0 ) );
+    avatar guest;
+    guest.set_body();
+    guest.normalize();
+    guest.setID( character_id( 87352 ) );
+    guest.setpos( here, tripoint_bub_ms( 64, 65, 0 ) );
+    const int mode = GENERATE( 0, 1, 2 );
+    CAPTURE( mode );
+    avatar &who = mode == 2 ? guest : host;
+    REQUIRE( who.wear_item( item( itype_id( "backpack" ) ), false ) );
+    const auto tile = who.pos_bub( here );
+    here.ter_set( tile, ter_id( "t_floor" ) );
+    const itype_id rock( "rock" ), apple( "apple" ), book( "file" );
+    item stack( rock );
+    stack.charges = 5;
+    REQUIRE( stack.count() == 5 );
+    here.add_item_or_charges( tile, stack ).realtime_item_id = 7100001;
+    here.add_item_or_charges( tile, item( apple ) ).realtime_item_id = 7100002;
+    here.add_item_or_charges( tile, item( book ) ).realtime_item_id = 7100003;
+    here.build_map_cache( 0, true );
+    here.update_visibility_cache( 0 );
+    native_player_simulation sim( *g, here, host, get_creature_tracker(), get_weather(),
+                                  get_timed_events(), get_scent(), player_id{ 1 }, 30 );
+    if( mode != 0 ) {
+        REQUIRE( sim.attach_guest( player_id{ 2 }, guest, 0 ) );
+    }
+    on_out_of_scope detach( [&] {
+        if( mode != 0 ) {
+            sim.detach_guest( player_id{ 2 } );
+        }
+    } );
+    if( mode == 2 ) {
+        inventory_session server;
+        inventory_snapshot panel;
+        REQUIRE( panel.read( server.handle( guest, here, "open" ) ) );
+        auto view = std::move( panel.view );
+        const auto row = [&]( const itype_id &id ) {
+            const auto it = std::find_if( panel.details.begin(), panel.details.end(),
+            [&]( const auto &d ) { return d.sprite == id.str(); } );
+            REQUIRE( it != panel.details.end() );
+            return static_cast<size_t>( it - panel.details.begin() );
+        };
+        const size_t first = row( rock ), second = row( apple ), other = row( book );
+        const std::set<size_t> selected{ first, second, row( itype_id( "backpack" ) ) };
+        SECTION( "dragging an unselected row does not pick up the selection" ) {
+            panel.pickup_selection( view, other, selected );
+            server.next_request = {};
+            inventory_snapshot reply;
+            REQUIRE( reply.read( server.handle( guest, here, panel.pending ) ) );
+            CHECK( guest.has_amount( book, 1 ) );
+            CHECK_FALSE( guest.has_amount( apple, 1 ) );
+            CHECK( here.i_at( tile ).size() == 2 );
+            return;
+        }
+        SECTION( "dragging the second selected row submits one batch" ) {
+            panel.pickup_selection( view, second, selected );
+            REQUIRE_FALSE( panel.pending.empty() );
+            server.next_request = {};
+            inventory_snapshot reply;
+            REQUIRE( reply.read( server.handle( guest, here, panel.pending ) ) );
+            INFO( reply.feedback );
+            REQUIRE( reply.feedback.empty() );
+            CHECK( std::count_if( reply.view.entries.begin(), reply.view.entries.end(),
+            []( const auto &e ) { return e.nearby; } ) == 1 );
+        }
+    } else {
+        fp3d_inventory::operation action;
+        action.kind = fp3d_inventory::operation_kind::pickup;
+        const auto view = fp3d_inventory::capture( who, here );
+        for( const auto &entry : view.entries ) {
+            if( entry.nearby && entry.location->typeId() != book ) {
+                action.items.emplace_back( entry.location, entry.location->count() );
+            }
+        }
+        REQUIRE( action.items.size() == 2 );
+        REQUIRE( fp3d_inventory::execute( action, who, here ) );
+        process_activity( who );
+    }
+    REQUIRE( here.i_at( tile ).size() == 1 );
+    CHECK( here.i_at( tile ).begin()->typeId() == book );
+    CHECK( who.has_amount( apple, 1 ) );
+    CHECK( who.has_item_with( [&]( const item &it ) {
+        return it.typeId() == rock && it.count() == 5;
+    } ) );
+    CHECK_FALSE( ( mode == 2 ? host : guest ).has_amount( apple, 1 ) );
+}
+
+TEST_CASE( "guest_drag_keeps_selected_container_contents_together", "[fp3d][pickup_drag]" )
+{
+    fp3d_multiplayer::inventory_snapshot panel;
+    fp3d_inventory::model view;
+    view.entries.resize( 5 );
+    panel.details.resize( 5 );
+    view.groups.resize( 2 );
+    for( size_t i = 0; i < 5; ++i ) {
+        panel.details[i].id = 100 + i;
+        view.entries[i].nearby = true;
+    }
+    panel.details[0].pockets.push_back( 0 );
+    view.groups[0].entries.push_back( 1 );
+    panel.details[1].pockets.push_back( 1 );
+    view.groups[1].entries.push_back( 2 );
+    view.entries[3].corpse_busy = true;
+    panel.pickup_selection( view, 2, { 0, 2, 3, 4 } );
+    const auto request = json_loader::from_string( panel.pending ).get_object();
+    request.allow_omitted_members();
+    CHECK( request.get_string( "verb" ) == "pickup_many" );
+    const auto ids = request.get_array( "pickup_ids" );
+    REQUIRE( ids.size() == 2 );
+    CHECK( ids[0].get_uint64() == 100 );
+    CHECK( ids[1].get_uint64() == 104 );
 }
 
 TEST_CASE( "realtime_targeted_pickup_keeps_the_selected_storage", "[fp3d][inventory][realtime]" )

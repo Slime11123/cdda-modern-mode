@@ -13,6 +13,8 @@
 #include "construction.h"
 #include "creature_tracker.h"
 #include "fp3d_inventory.h"
+#include "fp3d_modern_ui.h"
+#include "magic.h"
 #include "fp3d_interaction.h"
 #include "fp3d_input.h"
 #include "fp3d_map.h"
@@ -617,6 +619,15 @@ static void capture_mission_markers( avatar &you, data &result )
     } );
 }
 
+void data::append_mana( int current, int maximum )
+{
+    mana = mana_pool{ current, maximum };
+    const float fraction = maximum > 0 ? std::clamp( static_cast<float>( current ) / maximum,
+                           0.f, 1.f ) : 0.f;
+    status_entries.push_back( { fp3d_ui::text( "Mana", "法力" ),
+        std::to_string( static_cast<int>( fraction * 100.f + .5f ) ) + "%", fraction, 0xb48aff } );
+}
+
 static data capture_impl( avatar &you, bool remote )
 {
     data result;
@@ -705,6 +716,9 @@ static data capture_impl( avatar &you, bool remote )
                           warmth.second == c_yellow ? 5 : warmth.second == c_light_red ? 6 : 7;
     result.status_entries.push_back( { fp3d_ui::text( "Warmth", "保暖" ), warmth.first,
         heat_step / 7.f, heat_step < 4 ? 0x54a9f2u : heat_step == 4 ? 0x63c69au : 0xf09443u } );
+    if( fp3d_modern_ui::magiclysm_enabled() ) {
+        result.append_mana( you.magic->available_mana(), you.magic->max_mana( you ) );
+    }
     // Keep opposite limbs independent so damage to one side is never averaged away.
     for( const bodypart_str_id &id : { body_part_head, body_part_torso, body_part_arm_l,
                                      body_part_arm_r, body_part_leg_l, body_part_leg_r } ) {

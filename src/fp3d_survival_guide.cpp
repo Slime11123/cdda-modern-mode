@@ -21,6 +21,7 @@
 #include "fp3d_ui_language.h"
 #include "game.h"
 #include "imgui/imgui.h"
+#include "input.h"
 #include "input_context.h"
 #include "options.h"
 #include "output.h"
@@ -33,6 +34,63 @@ extern std::unique_ptr<cataimgui::client> imclient;
 
 namespace survival_guide
 {
+std::string binding_text( const std::string &category, const std::string &action )
+{
+    // A text-entry modal can temporarily suppress keycode input. Describe the
+    // saved world bindings independently of the active modal's input filter.
+    std::vector<std::string> names;
+    for( const auto &event : inp_mngr.get_input_for_action( action, category ) ) {
+        if( event.type == input_event_t::error || event.type == input_event_t::timeout ||
+            event.sequence.empty() ) {
+            continue;
+        }
+        const auto name = event.long_description();
+        if( !name.empty() && std::find( names.begin(), names.end(), name ) == names.end() ) {
+            names.push_back( name );
+        }
+    }
+    std::string result;
+    for( const auto &name : names ) {
+        if( !result.empty() ) {
+            result += _( " or " );
+        }
+        result += name;
+    }
+    return result.empty() ? _( "Unbound" ) : result;
+}
+
+std::string world_binding( const std::string &action )
+{
+    const auto controls = fp3d_compositor::controls();
+    if( controls != fp3d_input::mode::original_2d ) {
+        const bool camera = controls == fp3d_input::mode::first_person_3d;
+        struct mapping {
+            const char *native;
+            const char *overhead;
+            const char *perspective;
+        };
+        static constexpr mapping actions[] = {
+            { "UP", "MODERN_2D_NORTH", "FP3D_FORWARD" },
+            { "DOWN", "MODERN_2D_SOUTH", "FP3D_BACKWARD" },
+            { "LEFT", "MODERN_2D_WEST", "FP3D_LEFT" },
+            { "RIGHT", "MODERN_2D_EAST", "FP3D_RIGHT" },
+            { "pause", "MODERN_2D_WAIT", "FP3D_WAIT" },
+            { "examine", "FP3D_INTERACT", "FP3D_INTERACT" },
+            { "reload", "FP3D_RELOAD", "FP3D_RELOAD" },
+            { "select_fire_mode", "FP3D_FIRE_MODE", "FP3D_FIRE_MODE" },
+            { "pickup", nullptr, "FP3D_PICKUP" },
+            { "map", nullptr, "FP3D_MAP" }
+        };
+        for( const auto &entry : actions ) {
+            const char *id = camera ? entry.perspective : entry.overhead;
+            if( id && action == entry.native ) {
+                return binding_text( camera ? "FP3D" : "MODERN_2D", id );
+            }
+        }
+    }
+    return binding_text( "DEFAULTMODE", action );
+}
+
 namespace
 {
 namespace palette = fp3d_survival_style;
@@ -236,14 +294,19 @@ class guide_window : public cataimgui::window
             ImGui::EndChild();
         }
 
-        void binding( const input_context &context, const std::string &action ) {
-            const std::string keys = context.press_x( action, "", "", _( "Unbound" ) );
-            const std::string label = string_format( _( "%1$s: %2$s" ), context.get_action_name( action ),
+        struct guide_bindings {
+            input_context context;
+            const char *category;
+        };
+
+        void binding( const guide_bindings &source, const std::string &action ) {
+            const std::string keys = binding_text( source.category, action );
+            const std::string label = string_format( _( "%1$s: %2$s" ), source.context.get_action_name( action ),
                                       keys );
             ImGui::TextWrapped( "%s", label.c_str() );
         }
 
-        void draw_fire_mode_help( const input_context &modern ) {
+        void draw_fire_mode_help( const guide_bindings &modern ) {
             binding( modern, "FP3D_RELOAD" );
             ImGui::TextWrapped( "%s", fp3d_ui::text(
                                     "Tap to reload. Hold to choose compatible ammunition from your inventory. Click a sector to confirm or press Esc to cancel.",
@@ -255,11 +318,12 @@ class guide_window : public cataimgui::window
         }
 
         void draw_bindings( int order ) {
-            const input_context native = get_default_mode_input_context();
+            const guide_bindings native{ get_default_mode_input_context(), "DEFAULTMODE" };
             const bool use_native = mode.classic();
-            const input_context active = use_native ? native :
-                                         mode.controls == fp3d_input::mode::first_person_3d ? fp3d_input::context() :
-                                         fp3d_input::modern_2d_context();
+            const guide_bindings active = use_native ? native :
+                mode.controls == fp3d_input::mode::first_person_3d ?
+                guide_bindings{ fp3d_input::context(), "FP3D" } :
+                guide_bindings{ fp3d_input::modern_2d_context(), "MODERN_2D" };
             if( order == 0 || order == 1 || order == 2 ) {
                 palette::title( _( "Current controls" ) );
                 if( order != 2 ) {
@@ -313,14 +377,14 @@ class guide_window : public cataimgui::window
                     }
                 }
                 if( order == 12 ) {
-                    binding( input_context( "LIST_ITEMS", keyboard_mode::keycode ), "COMPARE" );
+                    binding( { input_context( "LIST_ITEMS", keyboard_mode::keycode ), "LIST_ITEMS" }, "COMPARE" );
                 } else if( order == 13 ) {
                     if( use_native ) {
                         binding( native, action_ident( ACTION_SELECT_FIRE_MODE ) );
                     } else {
                         draw_fire_mode_help( active );
                     }
-                    const input_context target( "TARGET", keyboard_mode::keycode );
+                    const guide_bindings target{ input_context( "TARGET", keyboard_mode::keycode ), "TARGET" };
                     for( const char *action : { "AIM", "FIRE", "AIMED_SHOT", "CAREFUL_SHOT", "PRECISE_SHOT" } ) {
                         binding( target, action );
                     }
@@ -328,10 +392,10 @@ class guide_window : public cataimgui::window
                     ImGui::TextWrapped( "%s", fp3d_ui::text(
                         "Reach weapons in real time: hold RMB to brace, then click or hold LMB to thrust. LMB alone attacks up close. In turn-based first or third person, use RMB to aim, LMB to thrust and RMB or Esc to cancel.",
                         "长柄武器在实时制下单按左键近战，按住右键架起武器，再点按或按住左键突刺。回合制第一、第三人称下，右键瞄准，左键突刺，右键或 Esc 取消。" ) );
-                    binding( input_context( "MELEE_STYLE_PICKER", keyboard_mode::keycode ),
+                    binding( { input_context( "MELEE_STYLE_PICKER", keyboard_mode::keycode ), "MELEE_STYLE_PICKER" },
                              "SHOW_DESCRIPTION" );
                 } else if( order == 16 ) {
-                    const std::string keys = native.press_x( "smash", "", "", _( "Unbound" ) );
+                    const std::string keys = world_binding( "smash" );
                     ImGui::TextWrapped( _( "Handbrake while driving: %s" ), keys.c_str() );
                 }
                 ImGui::Spacing();
@@ -356,7 +420,7 @@ class guide_window : public cataimgui::window
                 ImGui::TextWrapped( "%s", _( "Movement follows the direction you are facing." ) );
             }
 
-            const input_context modern = fp3d_input::context();
+            const guide_bindings modern{ fp3d_input::context(), "FP3D" };
             for( const char *action : { "FP3D_FORWARD", "FP3D_BACKWARD", "FP3D_LEFT", "FP3D_RIGHT",
                                         "FP3D_RUN", "FP3D_CROUCH", "FP3D_PRONE", "FP3D_WAIT" } ) {
                 binding( modern, action );
@@ -375,7 +439,7 @@ class guide_window : public cataimgui::window
             binding( modern, "FP3D_INTERACT" );
             if( overhead ) {
                 binding( modern, "FP3D_HIGHLIGHT" );
-                const input_context native = get_default_mode_input_context();
+                const guide_bindings native{ get_default_mode_input_context(), "DEFAULTMODE" };
                 binding( native, action_ident( ACTION_SEC_SELECT ) );
                 binding( native, action_ident( ACTION_FIRE ) );
             } else {

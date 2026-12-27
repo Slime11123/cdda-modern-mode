@@ -1,4 +1,7 @@
 #include "teleport.h"
+#include "realtime_regions.h"
+#include "realtime_spell_choice.h"
+#include "current_map.h"
 
 #include <algorithm>
 #include <array>
@@ -182,7 +185,28 @@ bool teleport::teleport_to_point( Creature &critter, tripoint_bub_ms target, boo
     // Long-distance guest transfers are managed by the room simulation.
     const bool remote = c_is_u && p != &get_player_character();
     if( remote && !here.inbounds( target ) ) {
-        return false;
+        const auto *decision = realtime::choice_for( p );
+        if( !decision || !decision->remote ||
+            ( decision->spell_name != "magus_word_of_recall" &&
+              decision->spell_name != "translocate_self" &&
+              decision->spell_name != "earthshaper_sleep_in_earth" &&
+              decision->spell_name != "forge_teleport" &&
+              decision->spell_name != "forge_return_teleport" &&
+              decision->spell_name != "druid_raven_form_fly_upward" ) ) {
+            return false;
+        }
+        const auto where = here.get_abs( target );
+        const auto lease = realtime::region_for( reality_bubble(), where );
+        map &destination = lease ? *lease : reality_bubble();
+        if( !destination.inbounds( where ) ) {
+            return false;
+        }
+        const swap_map context( destination );
+        const auto landing = destination.get_bub( where );
+        if( destination.veh_at( landing ) || get_creature_tracker().creature_at( landing ) ) {
+            return false;
+        }
+        return teleport_to_point( critter, landing, true, add_teleglow, display_message, force, force_safe );
     }
     tripoint_abs_ms abs_ms( here.get_abs( target ) );
     if( abs_ms.z() > OVERMAP_HEIGHT || abs_ms.z() < -OVERMAP_DEPTH ) {
@@ -287,6 +311,10 @@ bool teleport::teleport_to_point( Creature &critter, tripoint_bub_ms target, boo
         }
     } else {
         while( Creature *const poor_soul = get_creature_tracker().creature_at<Creature>( abs_ms ) ) {
+            // A forced spell landing must not displace or kill another player.
+            if( remote && poor_soul->is_avatar() && realtime::choice_for( p ) ) {
+                return false;
+            }
             //Fail if we run out of telefrag attempts
             if( tfrag_attempts-- < 1 ) {
                 if( p && display_message ) {

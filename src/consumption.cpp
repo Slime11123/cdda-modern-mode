@@ -48,6 +48,9 @@
 #include "itype.h"
 #include "iuse.h"
 #include "iuse_actor.h"
+#include "creature_tracker.h"
+#include "magic.h"
+#include "realtime_spell_choice.h"
 #include "magic_enchantment.h"
 #include "make_static.h"
 #include "map.h"
@@ -1088,7 +1091,21 @@ static bool eat( item &food, Character &you, bool force )
     }
 
     int charges_used = 0;
-    if( food.type->has_use() ) {
+    std::optional<spell> potion;
+    std::optional<tripoint_bub_ms> potion_target;
+    if( food.type->has_use() && you.is_avatar() && get_creature_tracker().continuous_projection() &&
+        realtime::personal_magic_food( food ) ) {
+        const auto &method = static_cast<const cast_spell_actor &>(
+                                 *food.type->get_use( "cast_spell" )->get_actor_ptr() );
+        potion.emplace( method.item_spell );
+        potion->set_exp( potion->exp_for_level( std::min( method.spell_level, potion->get_max_level( you ) ) ) );
+        if( potion->has_flag( spell_flag::RANDOM_TARGET ) ) {
+            potion_target = potion->select_target( &you );
+            if( !potion_target ) {
+                return false;
+            }
+        }
+    } else if( food.type->has_use() ) {
         if( !food.type->can_use( "PETFOOD" ) ) {
             charges_used = food.type->invoke( &you, food, you.pos_bub() ).value_or( 0 );
             if( charges_used <= 0 ) {
@@ -1270,6 +1287,12 @@ static bool eat( item &food, Character &you, bool force )
     }
 
     you.recoil = MAX_RECOIL;
+    if( potion ) {
+        potion->cast_all_effects( you, potion_target.value_or( you.pos_bub() ) );
+        get_event_bus().send<event_type::spellcasting_finish>( you.getID(), true, potion->id(),
+                potion->spell_class(), potion->get_difficulty( you ), potion->energy_cost( you ),
+                potion->casting_time( you ), potion->damage( you ) );
+    }
 
     return true;
 }
@@ -1881,7 +1904,9 @@ static bool consume_med( item &target, Character &you )
     }
 
     int amount_used = 1;
-    if( target.type->has_use() ) {
+    const bool magic_dose = you.is_avatar() && get_creature_tracker().continuous_projection() &&
+                            realtime::magic_injection( target );
+    if( target.type->has_use() && !magic_dose ) {
         amount_used = target.type->invoke( &you, target, you.pos_bub() ).value_or( 0 );
         if( amount_used <= 0 ) {
             return false;
@@ -1914,6 +1939,13 @@ static bool consume_med( item &target, Character &you )
 
     if( target.count_by_charges() ) {
         target.mod_charges( -amount_used );
+    }
+    if( magic_dose ) {
+        const spell injection( spell_id( "mana_doping" ) );
+        injection.cast_all_effects( you, you.pos_bub() );
+        get_event_bus().send<event_type::spellcasting_finish>( you.getID(), true, injection.id(),
+                injection.spell_class(), injection.get_difficulty( you ), injection.energy_cost( you ),
+                injection.casting_time( you ), injection.damage( you ) );
     }
     return true;
 }

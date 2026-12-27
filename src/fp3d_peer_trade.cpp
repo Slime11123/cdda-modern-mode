@@ -153,7 +153,7 @@ bool peer_trade::open( avatar &you, npc &trader )
 
 bool peer_trade::matches( avatar &you, npc &trader )
 {
-    if( !realtime::can_interact_with_npc( you, trader, get_map() ) ||
+    if( !realtime::can_speak_to_npc( you, trader, get_map() ) ||
         view.free != trader.will_exchange_items_freely() ||
         ( !view.free && initial_credit != trader.op_of_u.owed ) ||
         view.banking != ( !view.free && get_option<bool>( "CAPITALISM" ) ) ||
@@ -230,7 +230,7 @@ peer_trade::outcome peer_trade::handle( avatar &you, npc &trader,
 {
     using fp3d_trade::action;
     const scoped_npc_customer customer( you );
-    if( request.command == action::cancel || !realtime::can_interact_with_npc( you, trader, get_map() ) ) {
+    if( request.command == action::cancel || !realtime::can_speak_to_npc( you, trader, get_map() ) ) {
         return outcome::cancelled;
     }
     const auto changed = [&]() {

@@ -1,6 +1,7 @@
 #include "modern_throw.h"
 #include "weapon_mode.h"
 #include "fp3d_peer_inventory.h"
+#include "realtime_achievements.h"
 #include "fp3d_gun_slots.h"
 #include "fp3d_job_page.h"
 #include "scoped_crafter.h"
@@ -27,6 +28,7 @@
 #include "avatar_action.h"
 #include "realtime_messages.h"
 #include "realtime_spell_cast.h"
+#include "realtime_spell_choice.h"
 #include "relic.h"
 #include "cata_tiles.h"
 #include "sdltiles.h"
@@ -72,6 +74,7 @@
 #include "faction_reports.h"
 #include "localized_comparator.h"
 #include "iexamine.h"
+#include "computer_session.h"
 #include "monster.h"
 #include "monexamine.h"
 #include "mtype.h"
@@ -99,6 +102,7 @@
 #include "realtime_toolmod.h"
 #include "realtime_spell_study.h"
 #include "magic.h"
+#include "fp3d_modern_ui.h"
 #include "iuse_actor.h"
 #include "iuse_software.h"
 #include "iuse.h"
@@ -861,9 +865,14 @@ bool reachable_aboard( const avatar &viewer, map &here, item_location loc )
 bool transfer( avatar &viewer, map &here, item_location loc, bool pickup, int quantity,
                bool allow_wield = true, const fp3d_inventory::placement_tile *destination = nullptr )
 {
+    // A held open can may be put at the player's feet. Inserting it into
+    // another container still requires the normal no-spill check.
+    const bool direct_drop = !pickup && ( !destination || !destination->cargo ) &&
+                             loc && viewer.is_wielding( *loc );
     if( !loc || !fp3d_inventory::accessible( loc, viewer, here ) ||
         !reachable_aboard( viewer, here, loc ) ||
-        !loc->is_owned_by( viewer, true ) || loc->is_bucket_nonempty() ||
+        !loc->is_owned_by( viewer, true ) ||
+        ( realtime::would_spill_on_stow( *loc ) && !direct_drop ) ||
         loc->made_of( phase_id::LIQUID ) || quantity < 0 || quantity > loc->count() ) {
         return false;
     }
@@ -2263,6 +2272,22 @@ static bool valid_bench( avatar &viewer, map &here, const inventory_session &ses
            session.workbench == realtime::workbench_key( viewer, here, here.get_bub( *session.focus ) );
 }
 
+static computer *nearby_terminal( avatar &viewer, map &here, const std::optional<tripoint_abs_ms> &site )
+{
+    if( !site || !here.inbounds( *site ) || site->z() != viewer.posz() ||
+        square_dist( *site, viewer.pos_abs() ) > 1 || viewer.is_blind() ||
+        viewer.has_trait( trait_id( "ILLITERATE" ) ) || !guest_sees_tile( viewer, *site ) ||
+        ( viewer.has_flag( json_character_flag( "HYPEROPIC" ) ) &&
+          !viewer.worn_with_flag( flag_id( "FIX_FARSIGHT" ) ) &&
+          !viewer.has_effect( efftype_id( "contacts" ) ) &&
+          !viewer.has_effect( efftype_id( "transition_contacts" ) ) &&
+          !viewer.has_flag( json_character_flag( "ENHANCED_VISION" ) ) ) ) {
+        return nullptr;
+    }
+    const auto tile = here.get_bub( *site );
+    return here.has_flag( ter_furn_flag::TFLAG_CONSOLE, tile ) ? here.computer_at( tile ) : nullptr;
+}
+
 bool apply( avatar &viewer, map &here, const JsonObject &obj, inventory_session &session,
             std::string &feedback, std::string &description, std::uint64_t &use_item,
             std::optional<fp3d_inventory::pickup_source_key> &placement_focus, int &turn )
@@ -2297,14 +2322,24 @@ bool apply( avatar &viewer, map &here, const JsonObject &obj, inventory_session 
         description = book->read();
         return true;
     }
-    // A periodic items reply can cross a click in flight. Only pickups may
-    // follow stable identities into a newer list for the same open panel.
+    // Only single-target verbs without secondary menu indices can follow a
+    // refresh. Page changes and completed actions invalidate the whole offer.
+    const bool direct = verb == "wear" || verb == "takeoff" || verb == "pulp" ||
+                        verb == "butcher" || verb == "consume" || verb == "drop" ||
+                        verb == "wield" || verb == "use_options";
     std::vector<std::uint64_t> pickup_ids;
     if( obj.has_member( "pickup_ids" ) && !obj.read( "pickup_ids", pickup_ids ) ) {
         return false;
     }
     if( item_revision != session.item_revision ) {
-        const bool single = verb == "pickup";
+        const bool single = verb == "pickup" || direct;
+        if( direct ) {
+            if( !obj.has_member( "row_id" ) || !batch.empty() || !pickup_ids.empty() ||
+                ( verb == "butcher" && obj.get_int( "consent", 0 ) != 0 ) ) {
+                return false;
+            }
+            pickup_ids.push_back( obj.get_member( "row_id" ).get_uint64() );
+        }
         if( item_revision > session.item_revision || ( !single && verb != "pickup_many" ) ||
             pickup_ids.empty() || pickup_ids.size() > 2048 ||
             pickup_ids.size() != ( single ? 1 : batch.size() ) ) {
@@ -2313,13 +2348,14 @@ bool apply( avatar &viewer, map &here, const JsonObject &obj, inventory_session 
         std::map<std::uint64_t, int> rows;
         for( size_t i = 0; i < session.items.size(); ++i ) {
             const auto &source = session.items[i];
-            if( source && source->realtime_item_id ) {
-                rows.emplace( source->realtime_item_id, static_cast<int>( i ) );
+            if( source && source->realtime_item_id &&
+                !rows.emplace( source->realtime_item_id, static_cast<int>( i ) ).second ) {
+                rows[source->realtime_item_id] = -1;
             }
         }
         for( size_t i = 0; i < pickup_ids.size(); ++i ) {
             const auto found = rows.find( pickup_ids[i] );
-            if( found == rows.end() ) {
+            if( found == rows.end() || found->second < 0 ) {
                 feedback = fp3d_ui::text( "The selected item is no longer nearby.", "所选物品已不在附近。" );
                 return false;
             }
@@ -2357,6 +2393,16 @@ bool apply( avatar &viewer, map &here, const JsonObject &obj, inventory_session 
     }
     if( verb != "inspect" && ( viewer.activity || viewer.is_mounted() || viewer.controlling_vehicle ) ) {
         return false;
+    }
+    if( verb == "terminal" ) {
+        auto *terminal = nearby_terminal( viewer, here, session.focus );
+        if( !terminal || viewer.pos_abs() != session.menu_origin || &here != &get_map() ||
+            terminal->name != obj.get_string( "terminal" ) ) {
+            feedback = fp3d_ui::text( "Terminal unavailable.", "终端已不可用，请重新靠近。" );
+            return false;
+        }
+        feedback = computer_session( *terminal, viewer ).visitor_command( slot, obj.get_string( "option" ) );
+        return true;
     }
     if( verb == "drink_keg" ) {
         const auto keg = focused_keg( viewer, here, session.focus );
@@ -2554,7 +2600,8 @@ bool apply( avatar &viewer, map &here, const JsonObject &obj, inventory_session 
                deploy_item( viewer, here, loc, *found->second, verb, slot, obj.get_int( "fall" ),
                             obj.get_int( "heading" ), feedback );
     }
-    if( verb == "use_options" || verb == "mechanical_switch" || verb == "activate_relic" ) {
+    if( verb == "use_options" || verb == "mechanical_switch" || verb == "activate_relic" ||
+        verb == "cast_item_spell" ) {
         if( !loc->realtime_item_id || obj.get_member( "item" ).get_uint64() != loc->realtime_item_id ||
             obj.get_string( "from" ) != loc->typeId().str() ) {
             return false;
@@ -2566,6 +2613,17 @@ bool apply( avatar &viewer, map &here, const JsonObject &obj, inventory_session 
             session.study_page = 0;
             session.pour_page = 0;
             return true;
+        }
+        if( verb == "cast_item_spell" ) {
+            if( session.action_source != loc || viewer.activity || viewer.in_vehicle || viewer.is_mounted() ||
+                viewer.is_underwater() || viewer.is_hauling() || !fp3d_modern_ui::magiclysm_enabled() ||
+                realtime::guest_at( viewer.pos_abs() ) != &viewer || !realtime::peer_magic_item( viewer, loc ) ) {
+                return false;
+            }
+            const auto *actor = loc->type->get_use( "cast_spell" )->get_actor_ptr();
+            const realtime::scoped_player_messages messages( &viewer );
+            return actor->use( &viewer, *loc, viewer.pos_bub( here ) ).has_value() &&
+                   realtime::valid_peer_cast( viewer, viewer.activity );
         }
         if( verb == "activate_relic" ) {
             if( session.offered_relic != loc || !relic_problem( viewer, here, loc ).empty() ) {
@@ -2625,6 +2683,10 @@ bool apply( avatar &viewer, map &here, const JsonObject &obj, inventory_session 
             return part && realtime::start_container_unload( viewer, *part );
         }
         return pocket == 0 && realtime::start_container_unload( viewer, *offer.unload );
+    }
+    if( verb == "eject_cell" ) {
+        return obj.get_member( "item" ).get_uint64() == loc->realtime_item_id &&
+               fp3d_inventory::remove_cell( loc, viewer, here );
     }
     if( verb == "load_into" ) {
         if( slot < 0 || static_cast<size_t>( slot ) >= session.items.size() ||
@@ -2809,7 +2871,9 @@ bool apply( avatar &viewer, map &here, const JsonObject &obj, inventory_session 
         if( target_tile == tiles.end() || std::any_of( work_batch.begin(), work_batch.end(),
         [&]( const auto &part ) {
             return part.first.held_by( viewer ) != held || viewer.is_worn( *part.first ) ||
-                   !part.first->is_owned_by( viewer, true ) || realtime::would_spill_on_stow( *part.first ) ||
+                   !part.first->is_owned_by( viewer, true ) ||
+                   ( realtime::would_spill_on_stow( *part.first ) &&
+                     ( target_tile->cargo || !viewer.is_wielding( *part.first ) ) ) ||
                    part.first->made_of( phase_id::LIQUID ) || !viewer.can_drop( *part.first ).success();
         } ) ) {
             return false;
@@ -3430,7 +3494,7 @@ bool apply( avatar &viewer, map &here, const JsonObject &obj, inventory_session 
         }
         const int actions = item_actions( viewer, *loc, &session.items );
         if( verb == "consume" ) {
-            if( const auto drink = fp3d_inventory::contained_drink( loc, viewer ) ) {
+            if( const auto drink = fp3d_inventory::contained_serving( loc, viewer ) ) {
                 consume_activity_actor::start_realtime_consumption( viewer, drink );
                 return consume_activity_actor::is_realtime_consumption( viewer.activity, viewer );
             }
@@ -3503,7 +3567,7 @@ bool apply( avatar &viewer, map &here, const JsonObject &obj, inventory_session 
             // An earlier insertion may have exhausted space or invalidated a location.
             if( !source || !fp3d_inventory::accessible( source, viewer, here ) ||
                 !realtime_transfer_reachable( source, viewer ) || !reachable_aboard( viewer, here, source ) ||
-                viewer.is_worn( *source ) || source->is_bucket_nonempty() ||
+                viewer.is_worn( *source ) ||
                 realtime::would_spill_on_stow( *source ) || source->count() != count ) {
                 continue;
             }
@@ -4148,12 +4212,18 @@ static std::string recipe_preview( avatar &viewer, const recipe_id &id, int batc
     out.member( "rows" );
     out.start_array();
     if( id.str().empty() ) {
-        for( const auto &entry : fp3d_crafting::capture( viewer ) ) {
+        const auto catalogue = fp3d_crafting::capture( viewer );
+        const auto ready = fp3d_crafting::craftable( viewer, catalogue, batch );
+        for( const auto &entry : catalogue ) {
             out.start_array();
             out.write( entry.id.str() );
             out.write( entry.difficulty );
-            if( viewer.maybe_get_value( "fp3d_favorite_" + entry.id.str() ) ) {
-                out.write( true );
+            const bool favorite = viewer.maybe_get_value( "fp3d_favorite_" + entry.id.str() ) != nullptr;
+            if( favorite || ready.count( entry.id ) ) {
+                out.write( favorite );
+                if( ready.count( entry.id ) ) {
+                    out.write( true );
+                }
             }
             out.end_array();
         }
@@ -4216,16 +4286,22 @@ bool inventory_snapshot::read_recipe( const std::string &payload )
         if( id.str().empty() ) {
             std::vector<fp3d_crafting::entry> entries;
             std::set<recipe_id> marked;
+            std::set<recipe_id> ready;
             for( const JsonArray row : rows ) {
                 const recipe_id key( row.get_string( 0 ) );
                 if( !key.is_valid() || key->obsolete || key->is_nested() ) {
                     continue;
                 }
-                if( row.size() == 3 && row[2].get_bool() ) {
+                if( row.size() >= 4 && row[3].get_bool() ) {
+                    ready.insert( key );
+                }
+                if( row.size() >= 3 && row[2].get_bool() ) {
                     marked.insert( key );
                 }
                 entries.push_back( fp3d_crafting::describe( key, row.get_int( 1 ) ) );
             }
+            craftable_batch = count;
+            craftable = std::move( ready );
             favorites = std::move( marked );
             recipes = std::move( entries );
             catalogue_loaded = true;
@@ -5194,10 +5270,10 @@ static void write_rows( JsonOut &out, std::ostringstream &buffer, avatar &viewer
                                    !realtime::disassembly_cargo_site( viewer, loc ).empty() :
                                    !viewer.in_vehicle && ( loc.where() == item_location::type::map ||
                                            ( loc.held_by( viewer ) && loc->typeId() != itype_id( "disassembly" ) ) ) );
+        const auto serving = fp3d_inventory::contained_serving( loc, viewer );
         const int actions = loc->is_owned_by( viewer, true ) && reachable_aboard( viewer, here, loc ) &&
                             fp3d_inventory::accessible( loc, viewer, here ) ?
-                            ( fp3d_inventory::contained_drink( loc, viewer ) ?
-                              inventory_snapshot::detail::drink : item_actions( viewer, *loc ) ) : 0;
+                            item_actions( viewer, serving ? *serving : *loc ) : 0;
         if( disassemble ) {
             const int step = realtime::disassembly_step( *loc );
             if( step > 1 ) {
@@ -5248,6 +5324,21 @@ static void write_rows( JsonOut &out, std::ostringstream &buffer, avatar &viewer
     out.member( "item_page", offsets.size() );
     out.member( "more_items", session.next_offset != 0 );
     write_item_choices( out, viewer, here, items, containers );
+    if( focus && here.inbounds( *focus ) && focus->z() == viewer.posz() &&
+        square_dist( *focus, viewer.pos_abs() ) <= 1 && guest_sees_tile( viewer, *focus ) ) {
+        const auto tile = here.get_bub( *focus );
+        if( here.has_flag( ter_furn_flag::TFLAG_CONSOLE, tile ) ) {
+            if( auto *terminal = nearby_terminal( viewer, here, focus ) ) {
+                out.member( "terminal", terminal->name );
+                out.member( "terminal_options", computer_session( *terminal, viewer ).visitor_options() );
+            } else {
+                out.member( "terminal", fp3d_ui::text( "Unreadable terminal", "无法读取此终端" ) );
+            }
+        }
+        if( !here.ter( tile )->liquid_source_item_id.is_null() ) {
+            out.member( "water_source", true );
+        }
+    }
     keg = focused_keg( viewer, here, focus );
     if( keg && !keg->liquid ) {
         out.member( "keg_empty", true );
@@ -5323,6 +5414,18 @@ static void write_rows( JsonOut &out, std::ostringstream &buffer, avatar &viewer
             order.push_back( i );
         }
     }
+    out.member( "item_maintenance" );
+    out.start_array();
+    for( size_t i = 0; i < items.size(); ++i ) {
+        const auto &loc = items[i];
+        if( loc && fp3d_inventory::removable_cell( loc, viewer, here ) ) {
+            out.write( static_cast<int>( i ) );
+        }
+        if( loc && loc->has_flag( flag_FILTHY ) && !loc->has_flag( flag_id( "NO_CLEAN" ) ) ) {
+            out.write( -1 - static_cast<int>( i ) );
+        }
+    }
+    out.end_array();
     cells.clear();
     for( const size_t src : order ) {
         if( !loose_cell( viewer, items[src] ) ) {
@@ -6995,6 +7098,29 @@ static void write_weapon_page( JsonOut &out, avatar &viewer,
 static void write_abilities( JsonOut &out, avatar &viewer, const character_profile &profile,
                              std::optional<inventory_session::weapon_page> &picker )
 {
+    if( fp3d_modern_ui::magiclysm_enabled() ) {
+        const auto book = fp3d_spell_mode::capture( viewer );
+        out.member( "mana", book.mana );
+        out.member( "max_mana", book.maximum );
+        out.member( "spell_book" );
+        out.start_array();
+        for( const auto &row : book.spells ) {
+            out.start_array();
+            out.write( row.id );
+            out.write( row.level );
+            out.write( row.cost );
+            out.write( row.moves );
+            out.write( row.range );
+            out.write( row.failure );
+            out.write( row.favorite );
+            out.write( row.automatic );
+            if( !row.wand.empty() ) {
+                out.write( row.wand );
+            }
+            out.end_array();
+        }
+        out.end_array();
+    }
     write_weapon_page( out, viewer, picker );
     out.member( "functioning" );
     out.start_array();
@@ -8109,6 +8235,13 @@ bool inventory_snapshot::read_journal( const std::string &payload )
             !read_missions( obj, fresh ) || !obj.read( "guest_kills", counts ) ) {
             return false;
         }
+        if( obj.has_member( "guest_achievements" ) ) {
+            std::vector<std::string> awards;
+            if( !obj.read( "guest_achievements", awards ) ) {
+                return false;
+            }
+            earned_achievements = std::move( awards );
+        }
         journal.missions = std::move( fresh.missions );
         kills = std::move( counts );
         journal_revision = update;
@@ -8257,6 +8390,7 @@ std::string inventory_session::handle( avatar &viewer, map &here, const std::str
         out.member( "revision", revision );
         write_missions( out, fp3d_journal::capture( viewer, here, false ) );
         out.member( "guest_kills", kill_tracker( viewer ).kills );
+        out.member( "guest_achievements", realtime::earned_achievements( viewer ) );
         if( last_journal != buffer.str() ) {
             last_journal = buffer.str();
             ++journal_revision;
@@ -8452,10 +8586,16 @@ std::string inventory_session::handle( avatar &viewer, map &here, const std::str
     }
     // A full selection includes up to 2048 row numbers and matching
     // [persistent id, count] pairs. Keep the smaller limit on other verbs.
-    if( now < next_request || payload.size() > 96 * 1024 || viewer.is_dead_state() ) {
+    if( payload.size() > 96 * 1024 || viewer.is_dead_state() ) {
         return {};
     }
-    next_request = now + std::chrono::milliseconds( 120 );
+    // Ordered delivery can bunch a valid response-bound click behind a
+    // previous request. Allow one such burst, keeping the sustained limit.
+    if( now < next_request && ( payload.empty() || payload.front() != '{' ||
+                                next_request - now > std::chrono::milliseconds( 120 ) ) ) {
+        return {};
+    }
+    next_request = std::max( now, next_request ) + std::chrono::milliseconds( 120 );
     reload_request.clear();
     reload_offer = {};
     if( payload == "reload" ) {
@@ -8490,6 +8630,7 @@ std::string inventory_session::handle( avatar &viewer, map &here, const std::str
     std::optional<weapon_page> next_weapons;
     std::shared_ptr<implant_target_offer> new_implant_targets;
     int selected_person = -1;
+    bool start_dialogue = false;
     const bool quick_pickup = payload.compare( 0, 13, "quick_pickup:" ) == 0;
     const bool nearby_pickup = payload.compare( 0, 14, "nearby_pickup:" ) == 0;
     std::string pickup_reply;
@@ -8580,7 +8721,17 @@ std::string inventory_session::handle( avatar &viewer, map &here, const std::str
             if( verb == "vehicle_jobs" || verb == "vehicle_job" ) {
                 return vehicle_work( viewer, here, obj, verb == "vehicle_job" );
             }
-            if( verb == "build_preview" || verb == "build_at" ) {
+            if( verb == "spell_favorite" ) {
+                if( revision && obj.get_member( "revision" ).get_uint64() == revision &&
+                    panel_actor == viewer.getID().get_value() && fp3d_modern_ui::magiclysm_enabled() ) {
+                    const spell_id id( obj.get_string( "id" ) );
+                    const int value = obj.get_int( "value" );
+                    if( ( value == 0 || value == 1 ) && viewer.magic->knows_spell( id ) &&
+                        viewer.magic->is_favorite( id ) != ( value == 1 ) ) {
+                        viewer.magic->toggle_favorite( id );
+                    }
+                }
+            } else if( verb == "build_preview" || verb == "build_at" ) {
                 if( revision && obj.get_member( "revision" ).get_uint64() == revision &&
                     !viewer.in_sleep_state() && get_creature_tracker().continuous_projection() ) {
                     if( verb == "build_preview" ) {
@@ -8612,7 +8763,7 @@ std::string inventory_session::handle( avatar &viewer, map &here, const std::str
                                 viewer.remove_value( flag );
                             }
                         }
-                        return recipe_preview( viewer, recipe_id( "" ), 1, revision );
+                        return recipe_preview( viewer, recipe_id( "" ), batch, revision );
                     }
                     return recipe_preview( viewer, key, batch, revision );
                 } else if( get_creature_tracker().continuous_projection() ) {
@@ -8786,6 +8937,7 @@ std::string inventory_session::handle( avatar &viewer, map &here, const std::str
                     return {};
                 }
                 selected_person = visible.front()->getID().get_value();
+                start_dialogue = obj.get_bool( "talk_now", false );
                 item_offsets.clear();
                 workbench.clear();
                 focus.reset();
@@ -8872,6 +9024,7 @@ std::string inventory_session::handle( avatar &viewer, map &here, const std::str
     character_profile profile;
     profile.capture( viewer );
     profile.write( out );
+    out.member( "guest_achievements", realtime::earned_achievements( viewer ) );
     out.member( "guest_kills", kill_tracker( viewer ).kills );
     panel_actor = viewer.getID().get_value();
     out.member( "tree", saved_tree( viewer ) );
@@ -8954,6 +9107,9 @@ std::string inventory_session::handle( avatar &viewer, map &here, const std::str
     last_people.clear();
     if( selected_person > 0 ) {
         out.member( "selected_person", selected_person );
+        if( start_dialogue && offered_talk.count( selected_person ) ) {
+            out.member( "talk_now", true );
+        }
     }
     write_missions( out, journal );
     journal_revision = 0;
@@ -9088,7 +9244,10 @@ std::string inventory_session::handle( avatar &viewer, map &here, const std::str
                         offered_relic = loc;
                     }
                 } else if( option.enabled ) {
-                    if( option.method == fp3d_inventory::drink_contents ) {
+                    if( option.method == "cast_spell" && fp3d_modern_ui::magiclysm_enabled() &&
+                        realtime::peer_magic_item( viewer, loc ) ) {
+                        command = "cast_item_spell";
+                    } else if( option.method == fp3d_inventory::drink_contents ) {
                         command = "consume";
                     } else if( option.method == "transform" && light_switch( viewer, here, loc ) ) {
                         command = "switch_light";
@@ -9672,6 +9831,12 @@ bool inventory_snapshot::read_rows( const JsonObject &obj, const character_profi
             view.entries[index].corpse_busy = true;
         }
     }
+    water_source = obj.get_bool( "water_source", false );
+    terminal_name = obj.get_string( "terminal", "" );
+    terminal_options.clear();
+    if( obj.has_member( "terminal_options" ) ) {
+        obj.read( "terminal_options", terminal_options );
+    }
     keg_empty = obj.get_bool( "keg_empty", false );
     if( obj.has_member( "keg" ) ) {
         if( keg_empty ) {
@@ -9771,6 +9936,15 @@ bool inventory_snapshot::read_rows( const JsonObject &obj, const character_profi
                 return false;
             }
             details[index].switch_light = true;
+        }
+    }
+    if( obj.has_member( "item_maintenance" ) ) {
+        for( const JsonValue value : obj.get_array( "item_maintenance" ) ) {
+            const int n = value.get_int();
+            const size_t id = n < 0 ? -( n + 1 ) : n;
+            if( id < details.size() ) {
+                ( n < 0 ? details[id].dirty : details[id].removable_cell ) = true;
+            }
         }
     }
     if( obj.has_member( "cells" ) ) {
@@ -10243,6 +10417,27 @@ std::optional<size_t> inventory_snapshot::pour_offer( size_t index, int target, 
 static bool read_abilities( const JsonObject &obj, const character_profile &profile,
                             inventory_snapshot &dest )
 {
+    dest.spell_book = {};
+    if( obj.has_array( "spell_book" ) ) {
+        auto &book = dest.spell_book;
+        book.mana = obj.get_int( "mana" );
+        book.maximum = obj.get_int( "max_mana" );
+        for( const JsonArray row : obj.get_array( "spell_book" ) ) {
+            if( ( row.size() != 8 && row.size() != 9 ) || !spell_id( row.get_string( 0 ) ).is_valid() ) {
+                return false;
+            }
+            const auto wand = row.size() == 9 ? row.get_string( 8 ) : std::string();
+            if( row.size() == 9 && ( wand.size() > 128 ||
+                                    ( wand.compare( 0, 5, "wand_" ) != 0 && !realtime::aimed_consumable( wand ) &&
+                                      !realtime::aimed_weapon( wand ) && !realtime::aimed_wearable( wand ) ) ||
+                                    !itype_id( wand ).is_valid() ) ) {
+                return false;
+            }
+            book.spells.push_back( { row.get_string( 0 ), row.get_int( 1 ), row.get_int( 2 ),
+                                     row.get_int( 3 ), row.get_int( 4 ), row.get_int( 5 ),
+                                     row[6].get_bool(), row[7].get_bool(), false, wand } );
+        }
+    }
     for( const JsonArray row : obj.get_array( "functioning" ) ) {
         const trait_id id( row.get_string( 0 ) );
         if( !profile.mutations.count( id ) || dest.functioning.size() >= profile.traits.size() ) {
@@ -10382,6 +10577,7 @@ bool inventory_snapshot::read_health( const std::string &payload )
                         bio.candidates = std::move( old->candidates );
                     }
                 }
+                spell_book = std::move( live.spell_book );
                 functioning = std::move( live.functioning );
                 needs_local_target = std::move( live.needs_local_target );
                 ready = std::move( live.ready );
@@ -10459,6 +10655,9 @@ bool inventory_snapshot::apply_items( fp3d_inventory::model &shown, std::set<siz
     details = std::move( refreshed->details );
     keg_contents = std::move( refreshed->keg_contents );
     keg_drinkable = refreshed->keg_drinkable;
+    terminal_name = std::move( refreshed->terminal_name );
+    terminal_options = std::move( refreshed->terminal_options );
+    water_source = refreshed->water_source;
     keg_empty = refreshed->keg_empty;
     robots = std::move( refreshed->robots );
     robot_groups = refreshed->robot_groups;
@@ -10709,6 +10908,12 @@ bool inventory_snapshot::read( const std::string &payload )
         order_revision = obj.has_member( "order_revision" ) ?
                          obj.get_member( "order_revision" ).get_uint64() : 0;
         selected_person = obj.get_int( "selected_person", -1 );
+        if( obj.get_bool( "talk_now", false ) && selected_person > 0 &&
+            std::any_of( journal.people.begin(), journal.people.end(), [&]( const auto &entry ) {
+                return entry.id == selected_person && entry.can_talk && !entry.speaking;
+            } ) ) {
+            pending = dialogue_request( revision, 0, "start", -1, selected_person );
+        }
         if( selected_person != -1 && std::none_of( journal.people.begin(), journal.people.end(),
         [&]( const auto &entry ) { return entry.id == selected_person; } ) ) {
             return false;
@@ -10719,7 +10924,8 @@ bool inventory_snapshot::read( const std::string &payload )
         weight = obj.get_float( "weight" );
         capacity = obj.get_float( "capacity" );
         stamina = obj.get_string( "stamina" );
-        if( ( obj.has_member( "guest_kills" ) && !obj.read( "guest_kills", kills ) ) ||
+        if( ( obj.has_member( "guest_achievements" ) && !obj.read( "guest_achievements", earned_achievements ) ) ||
+            ( obj.has_member( "guest_kills" ) && !obj.read( "guest_kills", kills ) ) ||
             ( obj.has_member( "note_rules" ) && !obj.read( "note_rules", note_rules ) ) ||
             ( obj.has_member( "tree" ) && ( !obj.read( "tree", tree ) || tree.size() > max_tree_entries ) ) ||
             ( obj.has_member( "editable_zones" ) && !obj.read( "editable_zones", editable_zones ) ) ||
@@ -10878,7 +11084,7 @@ bool inventory_snapshot::read( const std::string &payload )
                 }
                 if( !deploy && !cmd.empty() && cmd != "switch_light" && cmd != "mechanical_switch" &&
                     cmd != "hand_crank" && cmd != "meditate" && cmd != "outfit" && cmd != "read" &&
-                    cmd != "consume" && cmd != "activate_relic" && cmd != "document_page" &&
+                    cmd != "consume" && cmd != "cast_item_spell" && cmd != "activate_relic" && cmd != "document_page" &&
                     cmd != "treat" && cmd != "pitch" && cmd != "spell" && cmd != "mend" &&
                     cmd != "repair" && cmd != "robot_page" ) {
                     return false;
@@ -11030,6 +11236,38 @@ void inventory_snapshot::set_hands_free( bool enabled )
     out.member( "hands", enabled );
     out.end_object();
     pending = buffer.str();
+}
+
+void inventory_snapshot::pickup_selection( const fp3d_inventory::model &panel, size_t anchor,
+        const std::set<size_t> &selected )
+{
+    if( !pending.empty() || panel.entries.size() != details.size() || anchor >= details.size() ||
+        !panel.entries[anchor].nearby || panel.entries[anchor].corpse_busy ) {
+        return;
+    }
+    if( !selected.count( anchor ) ) {
+        request( anchor, "pickup" );
+        return;
+    }
+    // Snapshot rows are in parent-first order. A selected container already
+    // carries its descendants, including those under unselected inner bags.
+    std::vector<bool> covered( details.size(), false );
+    std::vector<size_t> rows;
+    for( size_t i = 0; i < details.size(); ++i ) {
+        const auto &entry = panel.entries[i];
+        if( !entry.nearby || ( !covered[i] && ( entry.corpse_busy || !selected.count( i ) ) ) ) {
+            continue;
+        }
+        if( !covered[i] ) {
+            rows.push_back( i );
+        }
+        for( const size_t pocket : details[i].pockets ) {
+            for( const size_t child : panel.groups[pocket].entries ) {
+                covered[child] = true;
+            }
+        }
+    }
+    pickup_many( rows );
 }
 
 void inventory_snapshot::pickup_many( const std::vector<size_t> &indices, bool haul )
@@ -11203,6 +11441,25 @@ std::string inventory_snapshot::wash_label( int choice )
     return item::nname( wash_water[choice / 3] ) + " + " + item::nname( wash_soap[choice % 3] );
 }
 
+void inventory_snapshot::terminal_request( int choice )
+{
+    if( !pending.empty() || choice < 0 || static_cast<size_t>( choice ) >= terminal_options.size() ||
+        terminal_options[choice].empty() ) {
+        return;
+    }
+    std::ostringstream buffer;
+    JsonOut out( buffer );
+    out.start_object();
+    out.member( "revision", revision );
+    out.member( "item_revision", item_revision );
+    out.member( "verb", "terminal" );
+    out.member( "slot", choice );
+    out.member( "terminal", terminal_name );
+    out.member( "option", terminal_options[choice] );
+    out.end_object();
+    pending = buffer.str();
+}
+
 void inventory_snapshot::drink_from_keg()
 {
     if( !pending.empty() || !keg_drinkable ) {
@@ -11341,6 +11598,11 @@ void inventory_snapshot::request( size_t index, const std::string &verb, int slo
     out.member( "item_revision", item_revision );
     out.member( "index", static_cast<int>( index ) );
     out.member( "verb", verb );
+    if( details[index].id && ( verb == "wear" || verb == "takeoff" || verb == "pulp" ||
+                              verb == "butcher" || verb == "consume" || verb == "drop" ||
+                              verb == "wield" || verb == "use_options" ) ) {
+        out.member( "row_id", details[index].id );
+    }
     if( verb == "place" ) {
         if( slot < 0 || static_cast<size_t>( slot ) >= placements.size() ) {
             return;
@@ -11464,7 +11726,8 @@ void inventory_snapshot::request( size_t index, const std::string &verb, int slo
         out.member( "slot", slot );
         out.member( "fall", found->second.sites[slot].second );
         out.member( "heading", pocket );
-    } else if( verb == "use_options" || verb == "mechanical_switch" || verb == "activate_relic" ) {
+    } else if( verb == "use_options" || verb == "mechanical_switch" || verb == "activate_relic" ||
+        verb == "cast_item_spell" ) {
         out.member( "item", details[index].id );
         out.member( "from", details[index].sprite );
     } else if( verb == "switch_light" ) {
@@ -11482,6 +11745,8 @@ void inventory_snapshot::request( size_t index, const std::string &verb, int slo
             }
             out.member( "device", details[slot].id );
         }
+    } else if( verb == "eject_cell" ) {
+        out.member( "item", details[index].id );
     } else if( verb == "insert_cell" ) {
         if( slot < 0 || static_cast<size_t>( slot ) >= details.size() ) {
             return;

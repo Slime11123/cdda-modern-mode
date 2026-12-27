@@ -23,6 +23,7 @@
 #include "creature_tracker.h"
 #include "current_map.h"
 #include "fp3d_admission.h"
+#include "fp3d_spawn.h"
 #include "fp3d_peer_inventory.h"
 #include "flag.h"
 #include "imgui/imgui.h"
@@ -38,6 +39,7 @@
 #include "fp3d_fast.h"
 #include "fp3d_fling.h"
 #include "fp3d_peer_view.h"
+#include "fp3d_spell_mode.h"
 #include "fp3d_peer_scene.h"
 #include "fp3d_hud_layout.h"
 #include "catacharset.h"
@@ -45,6 +47,7 @@
 #include "units.h"
 #include "fp3d_room_chat.h"
 #include "game.h"
+#include "magic.h"
 #include "map.h"
 #include "map_helpers.h"
 #include "monster.h"
@@ -115,6 +118,13 @@ TEST_CASE( "room_commands_resolve_unique_connections_and_reject_guest_input",
         CHECK_FALSE( invalid->error.empty() );
         CHECK( invalid->destination.empty() );
     };
+    cmd = chat::parse_command( "  /setspawn  ", room );
+    REQUIRE( cmd );
+    CHECK( cmd->set_spawn );
+    CHECK( cmd->source == "host" );
+    CHECK( cmd->error.empty() );
+    denied( "/setspawn 小明" );
+    CHECK_FALSE( chat::parse_command( "/setspawnx", room ) );
     denied( "/kick 房主" );
     denied( "/tp 房主" );
     denied( "/tp 小明 小明" );
@@ -130,6 +140,7 @@ TEST_CASE( "room_commands_resolve_unique_connections_and_reject_guest_input",
     denied( "/kick 小明" );
     denied( "/tp 小明" );
     room.host = false;
+    denied( "/setspawn" );
     denied( "/kick Blue Fox" );
     denied( "/tp Blue Fox" );
     const on_out_of_scope clear( [] { chat::clear(); } );
@@ -406,7 +417,16 @@ TEST_CASE( "guest_room_admission_and_personal_menus", "[.mp_admission_loopback]"
     restore_on_out_of_scope restore_tiles( tilecontext );
     tilecontext = std::make_shared<cata_tiles>( renderer, geometry, cache );
     tilecontext->load_tileset( "retrodays", false, true, false, false );
-    const std::vector<mod_id> mods{ mod_id( "dda" ), mod_id( "test_data" ) };
+    // With --mods magiclysm the same two-process room also exercises a
+    // private preview over the actual admission and inventory channels.
+    const spell_id spring( "druid_create_temporary_spring" );
+    const spell_id rot( "cause_rot" );
+    const bool magic_room = spring.is_valid();
+    std::vector<mod_id> mods{ mod_id( "dda" ) };
+    if( magic_room ) {
+        mods.emplace_back( "magiclysm" );
+    }
+    mods.emplace_back( "test_data" );
     const tripoint_rel_omt away( 31, 0, 0 );
     select_method( method::ip );
     fp3d_lan::configure( { false, 0, {} } );
@@ -445,6 +465,13 @@ TEST_CASE( "guest_room_admission_and_personal_menus", "[.mp_admission_loopback]"
         auto &area = get_map();
         auto &host = get_avatar();
         host.setpos( area, tripoint_bub_ms( 65, 65, 0 ) );
+        const auto host_target = area.get_abs( host.pos_bub() + point::west );
+        restore_on_out_of_scope restore_overlay( fp3d_spell_mode::overlay );
+        if( magic_room ) {
+            host.magic->learn_spell( spring, host, true );
+            area.ter_set( area.get_bub( host_target ), ter_str_id( "t_dirt" ) );
+            area.ter_set( tripoint_bub_ms( 66, 64, 0 ), ter_str_id( "t_dirt" ) );
+        }
         const tripoint_bub_ms sign( 67, 65, 0 );
         area.furn_set( sign, furn_str_id( "f_sign_warning" ).id() );
         area.set_signage( sign, warning );
@@ -501,11 +528,27 @@ TEST_CASE( "guest_room_admission_and_personal_menus", "[.mp_admission_loopback]"
         guest.setID( character_id( 75382 ) );
         guest.name = "Reader";
         guest.setpos( area, tripoint_bub_ms( 66, 65, 0 ) );
+        if( magic_room ) {
+            guest.magic->learn_spell( spring, guest, true );
+            guest.magic->learn_spell( rot, guest, true );
+            guest.magic->get_spell( rot ).set_level( guest, 25 );
+            area.update_visibility_cache( 0 );
+            fp3d_spell_mode::overlay = fp3d_spell_mode::footprint( host, host.magic->get_spell( spring ),
+                                       host_target );
+            REQUIRE( fp3d_spell_mode::overlay->valid );
+        }
         guest.set_skill_level( skill_id( "survival" ), 5 );
         guest.set_knowledge_level( skill_id( "survival" ), 5 );
         item apple( itype_id( "apple" ) );
         apple.set_flag( flag_id( "HIDDEN_POISON" ) );
-        guest.set_wielded_item( apple );
+        if( magic_room ) {
+            item bottle( itype_id( "bottle_plastic" ) );
+            REQUIRE( bottle.put_in( item( itype_id( "flask_shadow_field" ), calendar::turn, 2 ),
+                                    pocket_type::CONTAINER ).success() );
+            guest.set_wielded_item( bottle );
+        } else {
+            guest.set_wielded_item( apple );
+        }
         const auto explored = guest.pos_abs_omt() + away;
         overmap_buffer.ter( explored );
         overmap_buffer.set_seen( explored, om_vision_level::full );
@@ -527,6 +570,7 @@ TEST_CASE( "guest_room_admission_and_personal_menus", "[.mp_admission_loopback]"
         bool complete = false;
         bool released = false;
         bool guest_drove = false;
+        bool switched = !magic_room;
         REQUIRE( wait_for( [&] {
             const auto now = test_clock::now();
             const auto elapsed = now - previous_frame;
@@ -542,6 +586,14 @@ TEST_CASE( "guest_room_admission_and_personal_menus", "[.mp_admission_loopback]"
                 guest_drove = released && driver->getID() == guest.getID();
             }
             for( const auto &line : chat::lines( 120 ) ) {
+                if( !switched && line.text.find( "verified-flask-preview" ) != std::string::npos ) {
+                    auto *remote = realtime::guest_at( guest.pos_abs() );
+                    REQUIRE( remote );
+                    REQUIRE( remote->get_wielded_item() );
+                    REQUIRE( remote->get_wielded_item()->only_item().charges == 2 );
+                    remote->set_wielded_item( apple );
+                    switched = true;
+                }
                 if( !released && line.text.find( "release-station" ) != std::string::npos ) {
                     if( car->get_driver( area ) == &host ) {
                         host.controlling_vehicle = false;
@@ -555,6 +607,14 @@ TEST_CASE( "guest_room_admission_and_personal_menus", "[.mp_admission_loopback]"
             return complete || view().members.size() != 2;
         }, 65s ) );
         REQUIRE( complete );
+        REQUIRE( switched );
+        if( magic_room ) {
+            REQUIRE( fp3d_spell_mode::overlay );
+            CHECK( fp3d_spell_mode::overlay->target == host_target );
+            REQUIRE( fp3d_spell_mode::overlay->area.size() == 1 );
+            CHECK( fp3d_spell_mode::overlay->area.front() == host_target );
+            std::cout << "loopback host retained its own spring preview" << std::endl;
+        }
         CHECK( released );
         CHECK( guest_drove );
         CHECK_FALSE( car->get_driver( area ) );
@@ -644,6 +704,87 @@ TEST_CASE( "guest_room_admission_and_personal_menus", "[.mp_admission_loopback]"
     REQUIRE_FALSE( screen.inspection->lines.empty() );
     CHECK( screen.inspection->lines.front().text.find( warning ) != std::string::npos );
     const auto key = view().members.front().connection_id;
+    if( magic_room ) {
+        const auto &owner = screen.players.front();
+        const tripoint_abs_ms north( static_cast<int>( std::floor( owner.x ) ),
+                                    static_cast<int>( std::floor( owner.y ) ) - 1, owner.z );
+        REQUIRE( std::binary_search( screen.terrain.self_spells.begin(),
+                                     screen.terrain.self_spells.end(), spring.str() ) );
+        screen.preview_visible = true;
+        const auto request = screen.preview_request( spring.str(), north );
+        REQUIRE_FALSE( request.empty() );
+        REQUIRE( send_message( key, fp3d_net::kind::inventory, request ) );
+        // A newer visibility revision can invalidate the first request while
+        // the guest is joining. Repeat at the same cadence as pointer aim.
+        const bool received = wait_for( [&] {
+            client.service();
+            if( screen.visible_spell_overlay() ) {
+                return true;
+            }
+            const auto refresh = screen.preview_request( spring.str(), north );
+            if( !refresh.empty() ) {
+                REQUIRE( send_message( key, fp3d_net::kind::inventory, refresh ) );
+            }
+            return false;
+        }, 6s );
+        CAPTURE( request, screen.preview_visible, screen.preview_owner, screen.players.front().id,
+                 screen.preview_serial, screen.accepted_preview, screen.terrain.version, screen.menu != nullptr );
+        REQUIRE( received );
+        const auto &area = *screen.visible_spell_overlay();
+        REQUIRE( area.valid );
+        CHECK( area.target == north );
+        REQUIRE( area.area.size() == 1 );
+        CHECK( area.area.front() == north );
+        CHECK_FALSE( fp3d_spell_mode::overlay );
+        std::cout << "loopback guest received its own spring preview" << std::endl;
+        // The host is still aiming the spring. The guest's full-size blast
+        // must use its own origin and must not restore the old one-tile view.
+        const auto center = north + point::south;
+        REQUIRE( std::binary_search( screen.terrain.self_spells.begin(),
+                                     screen.terrain.self_spells.end(), rot.str() ) );
+        REQUIRE( wait_for( [&] {
+            client.service();
+            const auto query = screen.preview_request( rot.str(), center );
+            if( !query.empty() ) {
+                REQUIRE( send_message( key, fp3d_net::kind::inventory, query ) );
+            }
+            const auto *shown = screen.visible_spell_overlay();
+            return shown && shown->target == center && shown->area.size() > 1;
+        }, 6s ) );
+        const auto &blast = screen.visible_spell_overlay()->area;
+        CHECK( std::all_of( blast.begin(), blast.end(), [&]( const tripoint_abs_ms &p ) {
+            return screen.terrain.current_target( { p.x(), p.y() }, screen.terrain.version );
+        } ) );
+        CHECK_FALSE( fp3d_spell_mode::overlay );
+        std::cout << "loopback guest received " << blast.size() << " visible blast tiles" << std::endl;
+        receive( [&] { return screen.hud.held_item_icon.id == "bottle_plastic"; } );
+        restore_on_out_of_scope restore_selection( fp3d_spell_mode::selected );
+        auto &selected = fp3d_spell_mode::selected;
+        selected.emplace();
+        selected->id = "flask_shadow_field";
+        selected->wand = "flask_shadow_field";
+        const auto east = north + point( 6, 1 );
+        const bool flask_received = wait_for( [&] {
+            client.service();
+            if( !selected ) {
+                return false;
+            }
+            const auto query = screen.preview_request( selected->id, east );
+            if( !query.empty() ) {
+                REQUIRE( send_message( key, fp3d_net::kind::inventory, query ) );
+            }
+            return screen.visible_spell_overlay() != nullptr;
+        }, 6s );
+        REQUIRE( flask_received );
+        REQUIRE( screen.visible_spell_overlay()->target == east );
+        CHECK( screen.visible_spell_overlay()->valid );
+        CHECK( screen.visible_spell_overlay()->area.size() > 1 );
+        REQUIRE( send_message( key, fp3d_net::kind::chat, "verified-flask-preview" ) );
+        receive( [&] { return screen.hud.held_item_icon.id == "apple"; } );
+        CHECK_FALSE( selected );
+        CHECK_FALSE( screen.visible_spell_overlay() );
+        std::cout << "loopback guest cleared the flask after a held-item update" << std::endl;
+    }
     // Exercise the real admission queue and the resulting host acknowledgement
     // without walking the passenger out of the shared test vehicle.
     for( const int stance : { 2, 0 } ) {
@@ -904,6 +1045,16 @@ TEST_CASE( "room_kick_loopback", "[.mp_command_loopback]" )
         chat::accept( key, "/kick removed" );
         CHECK_FALSE( chat::take_command() );
         CHECK( chat::lines( 100 ).empty() );
+        REQUIRE( world_generator->active_world );
+        enter_room_chat( "/setspawn" );
+        server.checkpoint_changes( false );
+        CHECK( world_origin( world_generator->active_world->folder_path(), true ) == host.pos_abs() );
+        const auto notices = chat::lines( 100 );
+        REQUIRE_FALSE( notices.empty() );
+        CHECK( ( notices.back().text.find( "已更改世界重生点" ) != std::string::npos ||
+                 notices.back().text.find( "World spawn updated" ) != std::string::npos ) );
+        // Chat throttles consecutive submissions, including host commands.
+        std::this_thread::sleep_for( 510ms );
         enter_room_chat( "/kick removed" );
         server.checkpoint_changes( false );
         REQUIRE( view().members.size() == 2 );
@@ -914,7 +1065,7 @@ TEST_CASE( "room_kick_loopback", "[.mp_command_loopback]" )
         } ) );
     } else {
         REQUIRE( ( role == "removed" || role == "observer" ) );
-        fp3d_multiplayer::join( "127.0.0.1:" + port, role );
+        fp3d_multiplayer::join( ( role == "observer" ? "localhost:" : "127.0.0.1:" ) + port, role );
         REQUIRE( wait_for( [] { return view().members.size() == 3; } ) );
         const auto key = view().members.front().connection_id;
         CHECK_FALSE( fp3d_lan::kick( key ) );

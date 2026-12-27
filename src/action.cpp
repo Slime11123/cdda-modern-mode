@@ -749,6 +749,7 @@ bool can_interact_at( action_id action, map &here, const tripoint_bub_ms &p )
 bool realtime::native_menu_action( action_id action )
 {
     switch( action ) {
+        case ACTION_DEBUG:
         case ACTION_CAST_SPELL:
         case ACTION_RECAST_SPELL:
         case ACTION_MAP:
@@ -929,7 +930,7 @@ static action_id action_menu( map &here, bool live )
                 // help _is_a menu.
                 entry->txt += "…";
             }
-            if( hotkey_for_action( ACTION_DEBUG, /*maximum_modifier_count=*/1 ).has_value() ) {
+            if( live || hotkey_for_action( ACTION_DEBUG, /*maximum_modifier_count=*/1 ).has_value() ) {
                 // register with global key
                 REGISTER_CATEGORY( _( "Debug" ) );
                 if( ( entry = &entries.back() ) ) {
@@ -1169,6 +1170,7 @@ static action_id main_menu_for_player( bool remote_guest )
         REGISTER_ACTION( ACTION_COLOR );
         REGISTER_ACTION( ACTION_WORLD_MODS );
         REGISTER_ACTION( ACTION_ACTIONMENU );
+        REGISTER_ACTION( ACTION_DEBUG, 'd' );
         entries.emplace_back( ACTION_MAIN_MENU, true, std::nullopt,
                               _( "Leave Multiplayer" ) );
     } else {

@@ -2582,7 +2582,7 @@ void cata_tiles::draw( const point &dest, const tripoint_bub_ms &center, int wid
     draw_monster_hover();
     draw_monster_health_bars();
     if( ( fp3d_attack_bar::progress || fp3d_reload_ring::progress ||
-          fp3d_realtime_range::radius > 0 ) &&
+          fp3d_realtime_range::radius > 0 || fp3d_spell_mode::overlay ) &&
         !fp3d_compositor::view_3d() && !you.is_dead_state() &&
         you.pos_bub( here ).z() == center.z() ) {
         const auto position = you.pos_bub( here ).xy();
@@ -2602,11 +2602,25 @@ void cata_tiles::draw( const point &dest, const tripoint_bub_ms &center, int wid
         const float y = anchor.y + shift_y;
         const float floor_y = y + ( is_isometric() ? tile_height - tile_width * .25f :
                                     tile_height * .5f );
-        fp3d_realtime_range::draw( renderer.get(), monster_viewport, [&]( SDL_FPoint d ) {
+        fp3d_realtime_range::draw( renderer.get(), monster_viewport, fp3d_realtime_range::radius,
+        [&]( SDL_FPoint d ) {
             return std::optional<SDL_FPoint>( SDL_FPoint{
                 x + d.x * step_x.x + d.y * step_y.x,
                 floor_y + d.x * step_x.y + d.y * step_y.y
             } );
+        }, fp3d_realtime_range::square_spell );
+        const auto &local_spell = fp3d_spell_mode::overlay;
+        fp3d_realtime_range::draw_spell( renderer.get(), monster_viewport, center.z(),
+                                        local_spell ? &*local_spell : nullptr,
+        [&]( const tripoint_abs_ms &p, float sx, float sy ) -> std::optional<SDL_FPoint> {
+            const auto tile = here.get_bub( p );
+            if( !here.inbounds( tile ) ) {
+                return std::nullopt;
+            }
+            const auto xy = player_to_screen( tile.xy() );
+            return SDL_FPoint{ xy.x + tile_width * .5f + sx * step_x.x + sy * step_y.x,
+                               xy.y + ( is_isometric() ? tile_height - tile_width * .25f :
+                                        tile_height * .5f ) + sx * step_x.y + sy * step_y.y };
         } );
         fp3d_attack_bar::draw( renderer.get(), view, x, y + tile_height, tile_width );
         fp3d_reload_ring::draw( renderer.get(), view, x,
@@ -3876,17 +3890,30 @@ bool texture::render_zombie_walk( const SDL_Renderer_Ptr &renderer, const SDL_FR
 {
     const auto *profile = variant >= fp3d_creature_walk::first_gait ?
                           &fp3d_creature_walk::movement_body( variant ) : nullptr;
-    if( !sdl_texture_ptr || srcrect.w != ( profile ? profile->width : 32 ) ||
-        srcrect.h != ( profile ? profile->height : 32 ) ) {
+    const bool falling = frame >= fp3d_zombie_fall::first;
+    if( !sdl_texture_ptr || ( !falling && ( srcrect.w != ( profile ? profile->width : 32 ) ||
+                                           srcrect.h != ( profile ? profile->height : 32 ) ) ) ) {
         return false;
     }
-    SDL_Vertex vertices[fp3d_creature_walk::max_pose_pieces * 4];
-    int indices[fp3d_creature_walk::max_pose_pieces * 6];
+    // Pixel translations may need one quad per texel. Reuse the scratch
+    // buffer across draws without growing the stack for ordinary walking.
+    static thread_local std::vector<SDL_Vertex> vertices;
+    static thread_local std::vector<int> indices;
+    const size_t pieces = falling ? ( profile ? profile->width * profile->height : 32 * 32 ) :
+                          fp3d_creature_walk::max_pose_pieces;
+    if( vertices.size() < pieces * 4 ) {
+        vertices.resize( pieces * 4 );
+        indices.resize( pieces * 6 );
+    }
     int count = 0;
     int used = 0;
     fp3d_creature_walk::movement_mesh( variant, frame, mirror, false, [&]( float u, float v, float x, float y ) {
         if( mirror ) {
             u = 1.f - u;
+        }
+        if( static_cast<size_t>( count ) == vertices.size() ) {
+            vertices.resize( vertices.size() * 2 );
+            indices.resize( indices.size() * 2 );
         }
         vertices[count++] = { { rect.x + x * rect.w, rect.y + y * rect.h }, { 1.f, 1.f, 1.f, 1.f },
             { ( srcrect.x + u * srcrect.w ) / sdl_texture_ptr->w,
@@ -3897,7 +3924,7 @@ bool texture::render_zombie_walk( const SDL_Renderer_Ptr &renderer, const SDL_FR
             }
         }
     } );
-    return SDL_RenderGeometry( renderer.get(), sdl_texture_ptr.get(), vertices, count, indices, used );
+    return SDL_RenderGeometry( renderer.get(), sdl_texture_ptr.get(), vertices.data(), count, indices.data(), used );
 }
 #endif
 
@@ -4031,7 +4058,8 @@ bool cata_tiles::draw_sprite_at(
 
 #if defined(ENABLE_FP3D)
     const bool walking_zombie = zombie_step >= 0 && rota_fg &&
-                                ( zombie_profile >= fp3d_creature_walk::first_profile || svlist.size() == 35 );
+                                ( zombie_step >= fp3d_zombie_fall::first ||
+                                  zombie_profile >= fp3d_creature_walk::first_profile || svlist.size() == 35 );
     if( ( drawing_character_step.active || walking_zombie ) && !collecting_3d_overlays &&
         ( !rotate_sprite || rota == 0 || rota == -1 ) ) {
         // Body, clothes and held overlays share the same subpixel placement.
@@ -4066,7 +4094,10 @@ bool cata_tiles::draw_sprite_at(
                                         drawing_occupant->realtime_entity_id(), bottom.x - top.x } );
         }
         bool animated = false;
-        if( walking_zombie && zombie_profile >= fp3d_creature_walk::first_ultica ) {
+        if( walking_zombie && zombie_step >= fp3d_zombie_fall::first ) {
+            animated = sprite_tex->render_zombie_walk( renderer, { x0 + ox, y0 + oy, x1 - x0, y1 - y0 },
+                       zombie_profile, zombie_step, flip );
+        } else if( walking_zombie && zombie_profile >= fp3d_creature_walk::first_ultica ) {
             const int pose = tile.animated ? 0 :
                              fp3d_creature_walk::ultica_art( tileset_ptr, zombie_profile, sprite_index );
             animated = pose && sprite_tex->render_zombie_walk( renderer,
@@ -5393,6 +5424,15 @@ bool cata_tiles::draw_critter_sprite( const tripoint_bub_ms &p, lit_level ll, in
                                       fp3d_creature_walk::playback_rate( *m ) );
                         sprite_walk_frame_active |= zombie_step >= 0;
                     }
+                    if( realtime && !collecting_3d_overlays && tileset_ptr &&
+                        tileset_ptr->get_tileset_id() == "UNDEAD_PEOPLE_BASE" ) {
+                        static const efftype_id downed( "downed" );
+                        if( m->has_effect( downed ) && get_option<bool>( "FP3D_MONSTER_FALL" ) ) {
+                            zombie_step = realtime::monster_fall::pose( m->realtime_entity_id() );
+                            zombie_profile = fp3d_materials::monster_fall_profile( chosen_id, tileset_ptr.get() );
+                            sprite_walk_frame_active = true;
+                        }
+                    }
 #endif
                     result = draw_from_id_string( chosen_id, ent_category, ent_subcategory, p,
                                                   subtile, rot_facing, ll, false, height_3d );
@@ -5826,12 +5866,16 @@ bool cata_tiles::draw_peer_tile( ImDrawList &list, const std::string &id, float 
         const float v = ( r.y + dv ) / tex->h;
         const float u2 = ( r.x + r.w - du ) / tex->w;
         const float v2 = ( r.y + r.h - dv ) / tex->h;
+        const bool falling = walk_frame >= fp3d_zombie_fall::first &&
+                             tileset_ptr->get_tileset_id() == "UNDEAD_PEOPLE_BASE";
         if( foreground && walk_frame >= 0 && category == TILE_CATEGORY::MONSTER &&
-            tileset_ptr->find_tile_type( id ) == &tile ) {
+            ( falling || ( walk_frame < fp3d_zombie_fall::first && tileset_ptr->find_tile_type( id ) == &tile ) ) ) {
             using namespace fp3d_creature_walk;
             const auto &pack = tileset_ptr->get_tileset_id();
             int variant = 0;
-            if( is_ultica( pack ) || pack == "UNDEAD_PEOPLE_BASE" ) {
+            if( falling ) {
+                variant = fp3d_materials::monster_fall_profile( id, tileset_ptr.get() );
+            } else if( is_ultica( pack ) || pack == "UNDEAD_PEOPLE_BASE" ) {
                 if( uses_silhouette( pack, id ) ) {
                     const int species = ultica_species( id );
                     variant = species && !tile.animated ? ultica_art( tileset_ptr, species, index ) : 0;
@@ -5851,7 +5895,8 @@ bool cata_tiles::draw_peer_tile( ImDrawList &list, const std::string &id, float 
                 }
             }
             const auto *body = variant >= first_gait ? &movement_body( variant ) : nullptr;
-            if( variant && r.w == ( body ? body->width : 32 ) && r.h == ( body ? body->height : 32 ) ) {
+            if( falling || ( variant && r.w == ( body ? body->width : 32 ) &&
+                              r.h == ( body ? body->height : 32 ) ) ) {
                 ImVec2 points[4], uv[4];
                 int n = 0;
                 movement_mesh( variant, walk_frame, left, false, [&]( float a, float b, float px, float py ) {

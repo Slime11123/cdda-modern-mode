@@ -1,4 +1,5 @@
 #include "fp3d_input.h"
+#include "fp3d_survival_guide.h"
 #include "fp3d_guest.h"
 #include "modern_2d_camera.h"
 #if defined(TILES) && defined(ENABLE_FP3D)
@@ -322,6 +323,24 @@ TEST_CASE( "mode_settings_shortcuts_accept_classic_and_modern_key_events", "[fp3
     CHECK_FALSE( fp3d_input::is_mode_settings_key( input_event( SDLK_F4, input_event_t::keyboard_code ) ) );
     CHECK_FALSE( fp3d_input::is_mode_settings_key( input_event( '?', input_event_t::keyboard_char ) ) );
     CHECK_FALSE( fp3d_input::is_mode_settings_key( input_event() ) );
+}
+
+TEST_CASE( "help_shows_physical_keys_even_in_character_input_mode", "[guide_keys]" )
+{
+    restore_on_out_of_scope restore_manager( inp_mngr );
+    restore_on_out_of_scope restore_keycode_mode( keycode_mode );
+    inp_mngr = input_manager();
+    inp_mngr.init();
+    for( const bool physical : { false, true } ) {
+        keycode_mode = physical;
+        for( const auto &category : { "MODERN_2D", "FP3D", "DEFAULTMODE" } ) {
+            const std::string action = std::string( category ) == "DEFAULTMODE" ? "inventory" : "FP3D_INTERACT";
+            const auto &events = inp_mngr.get_input_for_action( action, category );
+            REQUIRE_FALSE( events.empty() );
+            const auto label = survival_guide::binding_text( category, action );
+            CHECK( label.find( events.front().long_description() ) != std::string::npos );
+        }
+    }
 }
 
 TEST_CASE( "realtime_movement_reads_physical_bindings_in_character_input_mode",

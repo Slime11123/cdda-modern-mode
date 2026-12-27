@@ -74,6 +74,8 @@ TEST_CASE( "fp3d_material_preview_matches_native_batch_requirements_without_cons
                      id->get_component_filter( recipe_filter_flags::none ), batch, craft_flags::start_only );
         }
         REQUIRE( native == ( batch <= 5 ) );
+        const auto ready = fp3d_crafting::craftable( you, { fp3d_crafting::describe( id, 0 ) }, batch );
+        CHECK( ( ready.count( id ) != 0 ) == native );
         const auto view = fp3d_crafting::details( id, you, batch );
         CHECK( view.find( native ? fp3d_ui::text( "Starting materials and tools: available.", "开工材料与工具：已满足。" ) :
                           fp3d_ui::text( "Starting materials and tools: missing.", "开工材料与工具：尚未满足。" ) ) !=

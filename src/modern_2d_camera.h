@@ -84,11 +84,12 @@ class modern_2d_camera
             const float dx = mouse.x - ( size.x - 1 ) * .5f;
             const float dy = mouse.y - ( size.y - 1 ) * .5f;
             const float distance = std::hypot( dx, dy );
-            // Use pixel distance on both axes. Aspect-scaled axes or separate
-            // edge thresholds create an ellipse/rectangle rather than a circle.
-            const float radius = ( std::min( size.x, size.y ) - 1 ) * .5f;
-            const float strength = inside ? std::clamp( ( distance / radius - .55f ) / .45f,
-                                   0.0f, 1.0f ) : 0;
+            // Measure from the actual viewport edges, including on ultrawide displays.
+            // Keep the pan direction radial and ease into the outer 5% of the short side.
+            const int inset = std::min( { mouse.x, mouse.y, size.x - 1 - mouse.x, size.y - 1 - mouse.y } );
+            const float band = std::min( size.x, size.y ) * .05f;
+            const float t = inside ? std::clamp( 1.f - inset / band, 0.f, 1.f ) : 0.f;
+            const float strength = t * t * ( 3.f - 2.f * t );
             const float reach = std::min( size.x, size.y ) * .45f;
             const float factor = distance > 0 ? strength * reach / distance : 0;
             const float tx = dx * factor;

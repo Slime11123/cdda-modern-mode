@@ -6,7 +6,7 @@
 >
 > **Unofficial adaptation** · Slime11123 used OpenAI GPT to generate and develop Modern Mode changes, including 3D rendering, modern controls, real-time gameplay and multiplayer. [Changes and credits](docs/ATTRIBUTION.md)
 
-[简体中文](README.zh-CN.md) · [**Download for Windows**](https://github.com/Slime11123/cdda-modern-mode/releases/tag/a0.8.8-1) · [Report an issue](https://github.com/Slime11123/cdda-modern-mode/issues) · [Development notes](docs/DEVELOPMENT_STATUS.md)
+[简体中文](README.zh-CN.md) · [**Download for Windows**](https://github.com/Slime11123/cdda-modern-mode/releases/tag/0.8.9) · [Report an issue](https://github.com/Slime11123/cdda-modern-mode/issues) · [Development notes](docs/DEVELOPMENT_STATUS.md)
 
 <p>
   <a href="https://github.com/Slime11123"><img src="https://avatars.githubusercontent.com/u/129589841?v=4" alt="Slime11123" width="48" height="48" align="middle"></a>
@@ -16,6 +16,12 @@
 Modern Mode is a personal project I work on for fun in my spare time. There’s still a lot I’d like to improve, so thank you for your patience and for giving it a try! If you run into a problem or have an idea, I’d love to hear from you.
 
 ---
+
+## 0.8.9 · Real-time spellcasting, mod management and survival actions
+
+With Magiclysm enabled, open the spell page from the survival menu or Quick Actions. Search and favorite learned spells and equipment abilities, preview range and affected tiles, and track mana on the HUD.
+
+[Download Windows x64 with Iris](https://github.com/Slime11123/cdda-modern-mode/releases/download/0.8.9/CDDA-Modern-Mode-0.8.9-Windows-x64-Iris.zip) · [Changes / 更新日志](docs/RELEASE_NOTES_0.8.9.md)
 
 ## a0.8.8-1 · Windows long paths and multiplayer joining
 

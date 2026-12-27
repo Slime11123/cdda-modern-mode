@@ -1493,8 +1493,21 @@ void overmapbuffer::foreach_npc( const std::function<void( npc & )> &callback )
 
 shared_ptr_fast<npc> overmapbuffer::find_npc_by_unique_id( const std::string &unique_id )
 {
-    point_abs_om loc = g->get_unique_npc_location( unique_id );
-    return get( loc ).find_npc_by_unique_id( unique_id );
+    const point_abs_om loc = g->get_unique_npc_location( unique_id );
+    if( auto found = get( loc ).find_npc_by_unique_id( unique_id ) ) {
+        return found;
+    }
+    // An older save can still point at the previous overmap after an NPC moved.
+    // Search only resident overmaps, never generate neighbours for a missing NPC.
+    for( const auto &entry : overmaps ) {
+        if( entry.first != loc && entry.second ) {
+            if( auto found = entry.second->find_npc_by_unique_id( unique_id ) ) {
+                g->update_unique_npc_location( unique_id, entry.first );
+                return found;
+            }
+        }
+    }
+    return nullptr;
 }
 
 std::optional<basecamp *> overmapbuffer::find_camp( const point_abs_omt &p )

@@ -46,6 +46,15 @@ bool npc_available_for_dialogue( const npc &person )
            !person.has_effect( fleeing ) && ( person.in_vehicle || !person.has_effect( escaping_fire ) );
 }
 
+bool can_speak_to_npc( const Character &actor, const npc &person, const map &here )
+{
+    // Speech and counter trade require sight, not a walkable path through the window.
+    return !actor.is_dead_state() && !actor.in_sleep_state() && !actor.is_blind() &&
+           actor.posz() == person.posz() && here.inbounds( person.pos_abs() ) &&
+           square_dist( actor.pos_abs(), person.pos_abs() ) <= dialogue_range &&
+           npc_available_for_dialogue( person ) && actor.sees( here, person );
+}
+
 bool can_interact_with_npc( const Character &actor, const npc &person, const map &here )
 {
     return !actor.is_blind() && npc_available_for_dialogue( person ) &&

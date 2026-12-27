@@ -474,6 +474,7 @@ fp3d_snapshot::scene_snapshot capture_peer_scene( const peer_view &view,
             } else {
                 image.alerted = pose.sees_player && pose.attitude == "hostile" &&
                                 image.id != "unknown_monster";
+                image.fall_frame = pose.fall_frame;
                 image.monster_sprite_roll = tile_variation::mix_seed( tile_variation::entity_seed( pose.id ) );
                 if( const float height = fitted_monster_height( image.id ); height > 0.f ) {
                     image.height = height;

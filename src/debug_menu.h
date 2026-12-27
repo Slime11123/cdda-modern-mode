@@ -140,7 +140,7 @@ void wishskill( Character *you, bool change_theory = false );
  */
 void wishproficiency( Character *you );
 
-void debug();
+void debug( bool explicit_menu = false );
 
 void do_debug_quick_setup();
 

@@ -68,8 +68,24 @@ std::optional<endpoint> parse_endpoint( const std::string &address )
                      static_cast<std::uint16_t>( port ) };
 }
 
-std::optional<endpoint> parse_server( const std::string &address, int port )
+std::optional<endpoint> parse_server( const std::string &input, int port )
 {
+    // Accept pasted forwarding endpoints. Only the host and port are used,
+    // never a URL path, credentials or a query string.
+    const auto first = input.find_first_not_of( " \t\r\n" );
+    if( first == std::string::npos ) {
+        return {};
+    }
+    auto address = input.substr( first, input.find_last_not_of( " \t\r\n" ) - first + 1 );
+    for( const std::string_view prefix : { "tcp://", "http://", "https://" } ) {
+        if( address.compare( 0, prefix.size(), prefix ) == 0 ) {
+            address.erase( 0, prefix.size() );
+            break;
+        }
+    }
+    if( !address.empty() && address.back() == '/' ) {
+        address.pop_back();
+    }
     const auto colon = address.find( ':' );
     if( colon != std::string::npos ) {
         unsigned parsed = 0;

@@ -36,6 +36,7 @@
 #include "item_pocket.h"
 #include "realtime_session.h"
 #include "realtime_regions.h"
+#include "realtime_achievements.h"
 #include "realtime_vehicle.h"
 #include "cuboid_rectangle.h"
 #include "damage.h"
@@ -6550,6 +6551,18 @@ void vehicle::on_move( map &here, const std::vector<implement_step> *path )
                         is_falling, is_in_water( true ) && !can_float( here ),
                         skidding, velocity, sm_pos.z() );
     get_event_bus().send_with_talker( this, &pc, e );
+    for( const auto &entry : realtime::online_guests() ) {
+        avatar &guest = *entry.second;
+        const bool aboard = guest.in_vehicle && realtime::passenger_seat( *this, guest ) >= 0;
+        if( aboard ) {
+            // remoteveh() belongs to the local player, never infer a guest driver from it.
+            realtime::guest_event( guest, cata::event::make<event_type::vehicle_moves>(
+                                       true, guest.controlling_vehicle, false,
+                                       is_flying_in_air(), is_watercraft() && can_float( here ), can_use_rails( here ),
+                                       is_falling, is_in_water( true ) && !can_float( here ),
+                                       skidding, velocity, sm_pos.z() ) );
+        }
+    }
 }
 
 void vehicle::slow_leak( map &here )

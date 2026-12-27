@@ -412,7 +412,8 @@ TEST_CASE( "modern_2d_edge_camera_changes_direction_along_each_edge", "[fp3d][ca
 TEST_CASE( "modern_2d_look_around_has_a_circular_limit_at_every_angle", "[fp3d][camera][edge_pan]" )
 {
     for( const point size : { point( 1000, 800 ), point( 1600, 600 ), point( 600, 1000 ) } ) {
-        const float radius = ( std::min( size.x, size.y ) - 1 ) * .5f;
+        const float half_width = ( size.x - 1 ) * .5f;
+        const float half_height = ( size.y - 1 ) * .5f;
         const float reach = std::min( size.x, size.y ) * .45f;
         modern_2d_camera camera;
         for( int degrees = 0; degrees < 360; ++degrees ) {
@@ -420,8 +421,12 @@ TEST_CASE( "modern_2d_look_around_has_a_circular_limit_at_every_angle", "[fp3d][
             const float angle = degrees * 3.14159265f / 180;
             const float vx = std::cos( angle );
             const float vy = std::sin( angle );
-            // Sweep a circle inside the rectangular viewport, including points
-            // far from its edges. A rectangular trigger fails at these angles.
+            // Follow each ray to the viewport boundary. The maximum pan stays circular.
+            const float radius = 1.f / std::max( std::abs( vx ) / half_width, std::abs( vy ) / half_height );
+            const point interior( std::lround( half_width + .85f * radius * vx ),
+                                  std::lround( half_height + .85f * radius * vy ) );
+            modern_2d_camera stationary;
+            CHECK_FALSE( stationary.update( true, interior, size, .05f ) );
             const point mouse( std::lround( ( size.x - 1 ) * .5f + radius * vx ),
                                std::lround( ( size.y - 1 ) * .5f + radius * vy ) );
             for( int frame = 0; frame < 160; ++frame ) {
@@ -437,13 +442,14 @@ TEST_CASE( "modern_2d_look_around_has_a_circular_limit_at_every_angle", "[fp3d][
         }
         CHECK( camera.pixels() == point::zero );
     }
-    // Distance increases reach gradually in the circular transition band.
+    // At 800 pixels high the outer 40 pixels are active, even along the long axis.
     modern_2d_camera near;
     modern_2d_camera far;
     const point size( 1000, 800 );
+    CHECK_FALSE( near.update( true, point( 959, 400 ), size, .05f ) );
     for( int frame = 0; frame < 180; ++frame ) {
-        near.update( true, point( 800, 400 ), size, .016f );
-        far.update( true, point( 890, 400 ), size, .016f );
+        near.update( true, point( 969, 400 ), size, .016f );
+        far.update( true, point( 989, 400 ), size, .016f );
     }
     CHECK( near.pixels().x > 0 );
     CHECK( far.pixels().x > near.pixels().x );

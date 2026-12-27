@@ -189,8 +189,8 @@ std::optional<tripoint_bub_ms> dialogue_target( const avatar &you, const map &he
         const tripoint_abs_ms &expected_position )
 {
     const auto position = here.get_bub( expected_position );
-    if( !visible_person( you, here, npc_id, expected_position ) ||
-        square_dist( position, you.pos_bub( here ) ) > 1 ) {
+    const npc *person = visible_person( you, here, npc_id, expected_position );
+    if( !person || !realtime::can_speak_to_npc( you, *person, here ) ) {
         return std::nullopt;
     }
     return position;
@@ -198,7 +198,7 @@ std::optional<tripoint_bub_ms> dialogue_target( const avatar &you, const map &he
 npc *realtime_dialogue_target( const avatar &you, const map &here, int npc_id )
 {
     npc *person = npc_id > 0 ? g->find_npc( character_id( npc_id ) ) : nullptr;
-    return person && realtime::can_interact_with_npc( you, *person, here ) ? person : nullptr;
+    return person && realtime::can_speak_to_npc( you, *person, here ) ? person : nullptr;
 }
 bool issue_order( avatar &you, const map &here, int npc_id,
                   const tripoint_abs_ms &expected_position, npc_orders::kind order )

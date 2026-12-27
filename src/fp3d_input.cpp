@@ -2232,6 +2232,17 @@ class mode_settings : public cataimgui::window
                                               "在 2D 和 3D 中为移动的生物播放动画。支持不死人（UndeadPeople）、UltiCa、AltiCa 和 Chibi_Ultica。跳过 NPC、缺图替代和未适配的外观。" ) );
             ImGui::Separator();
 
+            constexpr const char *fall_option = "FP3D_MONSTER_FALL";
+            bool falls = get_option<bool>( fall_option );
+            if( ImGui::Checkbox( fp3d_ui::text( "Monster Knockdown Animation", "怪物倒地动画" ), &falls ) ) {
+                get_options().get_option( fall_option ).setValue( std::string( falls ? "true" : "false" ) );
+                get_options().save();
+            }
+            ImGui::TextWrapped( fp3d_ui::text(
+                                    "UndeadPeople in realtime 2D and 3D. Follows knockdown duration independently of walking animations.",
+                                    "实时制 2D 和 3D 使用不死人（UDP）贴图时，按倒地时间播放摔倒、伏地和挣扎起身。可单独开启。" ) );
+            ImGui::Separator();
+
             constexpr const char *option = "FP3D_THIRD_PERSON_AVATAR_FADE";
             bool avatar_fade = get_option<bool>( option );
             if( ImGui::Checkbox( fp3d_ui::text( "Fade Player Near the Third-Person Camera", "第三人称镜头靠近时人物虚化" ), &avatar_fade ) ) {

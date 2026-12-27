@@ -203,6 +203,11 @@ class mod_ui
 
         bool can_shift_up( size_t selection, const std::vector<mod_id> &active_list );
         bool can_shift_down( size_t selection, const std::vector<mod_id> &active_list );
+
+#if defined(TILES) && defined(ENABLE_FP3D)
+        int show_manager_imgui( std::vector<mod_id> &active_mod_order, bool with_tabs );
+        void show_active_mods_imgui( const std::vector<mod_id> &world_mods );
+#endif
 };
 
 #endif // CATA_SRC_MOD_MANAGER_H

@@ -110,7 +110,9 @@ void Character::handle_contents_changed( const std::vector<item_location> &conta
                 // in contents_change_handler::unseal_pocket_containing
                 pocket->on_contents_changed();
             }
-            if( pocket && handle_drop && pocket->will_spill() ) {
+            if( pocket && handle_drop && pocket->will_spill() &&
+                ( !is_avatar() || !get_creature_tracker().continuous_projection() ||
+                  realtime::would_spill_on_stow( *loc ) ) ) {
                 // the pocket's contents (with a larger depth value) are not
                 // inside `sorted_containers` and can be safely disposed of.
                 if( !is_avatar() || !get_creature_tracker().continuous_projection() ) {

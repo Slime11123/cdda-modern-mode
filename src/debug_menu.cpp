@@ -4027,11 +4027,12 @@ void do_debug_quick_setup()
     map_reveal( static_cast<int>( om_vision_level::full ) );
 }
 
-void debug()
+void debug( bool explicit_menu )
 {
-    bool debug_menu_has_hotkey = hotkey_for_action( ACTION_DEBUG,
+    const bool debug_menu_has_hotkey = hotkey_for_action( ACTION_DEBUG,
                                  /*maximum_modifier_count=*/ -1, false ).has_value();
-    std::optional<debug_menu_index> action = debug_menu_uilist( debug_menu_has_hotkey );
+    // The SDL3 menus expose an explicit entry even without a keyboard binding.
+    std::optional<debug_menu_index> action = debug_menu_uilist( explicit_menu || debug_menu_has_hotkey );
 
     // For the "cheaty" options, disable achievements when used
     achievements_tracker &achievements = get_achievements();

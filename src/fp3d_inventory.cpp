@@ -34,6 +34,7 @@
 #include "vpart_position.h"
 #include "item.h"
 #include "item_info_viewer.h"
+#include "item_contents.h"
 #include "item_pocket.h"
 #include "json.h"
 #include "line.h"
@@ -44,6 +45,7 @@
 #include "units.h"
 #include "itype.h"
 #include "iuse.h"
+#include "inventory.h"
 #include "iuse_actor.h"
 #include "scoped_rng.h"
 namespace fp3d_reload_wheel
@@ -311,6 +313,7 @@ bool is_realtime_native_use( const operation &request )
 {
     if( request.kind != operation_kind::use || request.items.size() != 1 ||
         !request.items.front().first || request.use_method == reload_from_inventory ||
+        request.use_method == eject_cell || request.use_method == wash_selected ||
         request.use_method == "heal" || request.use_method == "E_FILE_DEVICE" ||
         request.use_method == "learn_spell" || request.use_method == "MEDITATE" ) {
         return false;
@@ -353,6 +356,63 @@ std::optional<item::reload_option> realtime_inventory_reload( const item_locatio
     return std::nullopt;
 }
 } // namespace
+
+bool removable_cell( const item_location &device, avatar &who, const map &here )
+{
+    if( !device || !device->is_tool() || device->is_gun() || device->is_container() ||
+        !device->is_owned_by( who, true ) || !accessible( device, who, here ) ||
+        device->has_flag( flag_id( "NO_UNLOAD" ) ) ) {
+        return false;
+    }
+    const item *cell = device->magazine_current();
+    return cell && cell->is_battery() && !cell->is_irremovable();
+}
+
+bool remove_cell( item_location device, avatar &who, const map &here )
+{
+    return removable_cell( device, who, here ) && who.unload( device );
+}
+
+bool wash_one( item_location target, avatar &who, const map &here )
+{
+    if( !target || !accessible( target, who, here ) || !target->is_owned_by( who, true ) ||
+        who.activity || who.is_mounted() || who.fine_detail_vision_mod() > 4 ) {
+        return false;
+    }
+    auto req = washing_requirements_for_volume( target->volume( false, true, target->count() ) );
+    who.invalidate_crafting_inventory();
+    const auto &inv = who.crafting_inventory();
+    for( const auto &kit : who.all_items_loc() ) {
+        if( !kit || !realtime::wash_tool_for( *kit, *target ) || !accessible( kit, who, here ) ||
+            target.eventually_contains( kit ) || kit.eventually_contains( target ) ) {
+            continue;
+        }
+        for( const char *water : { "water", "water_clean" } ) {
+            if( !inv.has_charges( itype_id( water ), req.water, wash_activity_actor::usable_supply ) ) {
+                continue;
+            }
+            for( const char *soap : { "soap", "detergent", "liquid_soap" } ) {
+                if( inv.has_charges( itype_id( soap ), req.cleanser, wash_activity_actor::usable_supply ) ) {
+                    req.time = std::max( 1, static_cast<int>( req.time *
+                                         ( 1.f - who.get_num_crafting_helpers( 3 ) / 10.f ) ) );
+                    player_activity wash( wash_activity_actor( { { target, target->count() } }, req ) );
+                    wash.str_values = { water, soap };
+                    who.assign_activity( wash );
+                    if( who.activity.id() != wash.id() ) {
+                        return false;
+                    }
+                    who.activity.values = { 1 };
+                    who.activity.targets.push_back( kit );
+                    for( const auto &loc : who.activity.targets ) {
+                        who.activity.coords.push_back( loc.pos_abs() );
+                    }
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
 
 std::vector<item_location> realtime_reload_targets( const item_location &source, avatar &you,
         const map &here )
@@ -550,26 +610,39 @@ bool inspectable( const item_location &location, const avatar &you, const map &h
            here.accessible_items( p ) && here.could_see_items( p, you );
 }
 
-item_location contained_drink( item_location vessel, const avatar &who )
+item_location contained_serving( item_location vessel, const avatar &who )
 {
-    if( !vessel || !vessel->is_watertight_container() || vessel->num_item_stacks() != 1 ||
+    if( !vessel || !vessel->is_container() || vessel->num_item_stacks() != 1 ||
         !vessel->is_owned_by( who, true ) ) {
         return {};
     }
     item &drink = vessel->only_item();
-    if( !drink.is_food() || drink.get_comestible()->comesttype != "DRINK" ||
-        !drink.made_of( phase_id::LIQUID ) || drink.count() <= 0 || !drink.is_owned_by( who, true ) ||
+    if( !drink.is_food() || drink.count() <= 0 || !drink.is_owned_by( who, true ) ||
         !consume_activity_actor::supports_realtime_consumption( drink ) ) {
         return {};
     }
     item_location source( vessel, &drink );
     const item_pocket *pocket = source.parent_pocket();
-    if( !pocket || !pocket->is_type( pocket_type::CONTAINER ) || !pocket->watertight() ||
-        pocket->is_forbidden() || ( pocket->will_spill_if_unsealed() && drink.count() > 1 &&
+    if( !pocket || !pocket->is_type( pocket_type::CONTAINER ) || pocket->is_forbidden() ) {
+        return {};
+    }
+    if( drink.made_of( phase_id::SOLID ) && !drink.has_own_flag( flag_FROZEN ) &&
+        ( pocket->sealed() || pocket->will_spill_if_unsealed() || pocket->watertight() ) ) {
+        return source;
+    }
+    if( !pocket->watertight() || !drink.made_of( phase_id::LIQUID ) ||
+        drink.get_comestible()->comesttype != "DRINK" ||
+        ( pocket->will_spill_if_unsealed() && drink.count() > 1 &&
                                    vessel.where() != item_location::type::map && !who.is_wielding( *vessel ) ) ) {
         return {};
     }
     return source;
+}
+
+item_location contained_drink( item_location vessel, const avatar &who )
+{
+    const auto serving = contained_serving( vessel, who );
+    return serving && serving->made_of( phase_id::LIQUID ) ? serving : item_location();
 }
 
 std::vector<use_option> use_options( const item_location &location, const avatar &you, const map &here,
@@ -579,9 +652,12 @@ std::vector<use_option> use_options( const item_location &location, const avatar
     std::vector<use_option> result;
     if( !accessible( location, you, here ) ) { return result; }
     const item &object = *location;
-    if( const auto drink = contained_drink( location, you ) ) {
-        result.push_back( { drink_contents, string_format( fp3d_ui::text( "Drink one serving of %s",
-                            "直接饮用一份%s" ), remove_color_tags( drink->tname() ) ), {}, true, false } );
+    if( const auto serving = contained_serving( location, you ) ) {
+        const bool eat = serving->made_of( phase_id::SOLID ) || serving->has_flag( flag_USE_EAT_VERB );
+        result.push_back( { drink_contents, string_format( eat ?
+                            fp3d_ui::text( "Eat one serving of %s", "直接食用一份%s" ) :
+                            fp3d_ui::text( "Drink one serving of %s", "直接饮用一份%s" ),
+                            remove_color_tags( serving->tname() ) ), {}, true, false } );
     }
     if( realtime && has_mendable_fault( object ) ) {
         result.push_back( { mend_from_inventory, fp3d_ui::text( "Mend fault", "修复故障" ),
@@ -1291,7 +1367,35 @@ bool can_start_disassembly( const item &object )
         return object.is_craft() && object.components.size() == 1 &&
                recipe_dictionary::get_uncraft( object.components.begin()->first );
     }
-    return object.empty() && ( !object.count_by_charges() || object.charges > 0 );
+    if( object.count_by_charges() && object.charges <= 0 ) {
+        return false;
+    }
+    if( object.empty() ) {
+        return true;
+    }
+    // Internal charge and device files are not stored cargo.  Native
+    // disassembly handles removable cells. Never spill arbitrary contents
+    // or prompt the host to unload another player's container.
+    if( !object.is_tool() ) {
+        return false;
+    }
+    return object.get_contents().get_pockets( []( const item_pocket &pocket ) {
+        if( pocket.empty() || pocket.is_type( pocket_type::MOD ) ||
+            pocket.is_type( pocket_type::E_FILE_STORAGE ) ) {
+            return false;
+        }
+        if( pocket.is_type( pocket_type::MAGAZINE ) || pocket.is_type( pocket_type::MAGAZINE_WELL ) ) {
+            for( const item *cell : pocket.all_items_top() ) {
+                if( cell->typeId() != itype_id( "battery" ) &&
+                    !( cell->is_magazine() && cell->is_battery() && !cell->is_irremovable() &&
+                       !cell->is_tool() ) ) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        return true;
+    } ).empty();
 }
 
 bool start_disassembly( avatar &viewer, map &here, const item_location &loc,
@@ -1668,9 +1772,9 @@ bool execute( const operation &action, avatar &you, map &here, std::string *erro
             return loc.held_by( you ) && you.takeoff( loc );
         case operation_kind::use: {
             if( action.use_method == drink_contents && !action.activate_relic && action.items.size() == 1 ) {
-                const auto drink = contained_drink( loc, you );
+                const auto drink = contained_serving( loc, you );
                 if( !drink ) {
-                    return fail( fp3d_ui::text( "The drink is no longer available.", "饮料已不可用。" ) );
+                    return fail( fp3d_ui::text( "The serving is no longer available.", "这份食品或饮料已不可用。" ) );
                 }
                 if( get_creature_tracker().continuous_projection() ) {
                     consume_activity_actor::start_realtime_consumption( you, drink );
@@ -1686,6 +1790,12 @@ bool execute( const operation &action, avatar &you, map &here, std::string *erro
                 }
                 you.mend_item( item_location( loc ) );
                 return true;
+            }
+            if( action.use_method == eject_cell ) {
+                return remove_cell( loc, you, here );
+            }
+            if( action.use_method == wash_selected ) {
+                return wash_one( loc, you, here );
             }
             if( action.use_method == reload_from_inventory ) {
                 return start_realtime_inventory_reload( action, you, here ) ||

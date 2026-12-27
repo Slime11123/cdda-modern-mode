@@ -4,6 +4,7 @@
 #include "weapon_guard.h"
 #include "weapon_mode.h"
 #include "realtime_player_simulation.h"
+#include "realtime_achievements.h"
 
 #include <deque>
 #include "scoped_crafter.h"
@@ -14,6 +15,7 @@
 #include "realtime_furniture.h"
 #include "realtime_attack_progress.h"
 #include "realtime_creature_progress.h"
+#include "realtime_monster_fall.h"
 #include "realtime_grab.h"
 #include "realtime_approach.h"
 #include "realtime_device_work.h"
@@ -107,6 +109,7 @@
 #include "realtime_atm.h"
 #include "realtime_spell_study.h"
 #include "realtime_spell_cast.h"
+#include "realtime_spell_moves.h"
 #include "realtime_pull.h"
 #include "realtime_processor.h"
 #include "realtime_vat.h"
@@ -134,6 +137,7 @@
 namespace realtime
 {
 thread_local std::unordered_map<std::uint64_t, creature_progress::sample> creature_progress::actions;
+thread_local std::unordered_map<std::uint64_t, monster_fall::track> monster_fall::active;
 
 bool guest_survey::knows( const tripoint_abs_omt &p ) const
 {
@@ -951,6 +955,21 @@ static bool guest_floor( const map &area, const tripoint_bub_ms &tile )
            !area.has_flag( ter_furn_flag::TFLAG_NO_FLOOR_WATER, tile );
 }
 
+static bool pit_trap( const map &area, const tripoint_bub_ms &tile )
+{
+    static const flag_id pit( "PIT" );
+    return area.inbounds( tile ) && area.tr_at( tile ).has_flag( pit );
+}
+
+static bool open_drop( const map &area, const tripoint_bub_ms &tile )
+{
+    return area.inbounds( tile ) && !guest_floor( area, tile ) && area.passable( tile ) &&
+           !area.veh_at( tile ) && !area.has_flag( ter_furn_flag::TFLAG_SWIMMABLE, tile ) &&
+           !area.has_flag( ter_furn_flag::TFLAG_RAMP_DOWN, tile ) &&
+           !area.has_flag( ter_furn_flag::TFLAG_RAMP_UP, tile ) &&
+           ( !area.supports_zlevels() || !area.has_floor_or_support( tile ) );
+}
+
 class foot_collision : public collision_map
 {
     public:
@@ -971,7 +990,9 @@ class foot_collision : public collision_map
             }
             if( vehicle_blocks_walker( part, actor ) ||
                 ( !here.supports_zlevels() && !part && !guest_floor( here, tile ) &&
-                  !( allow_swim && swimming_tile( here, tile, actor ) ) ) ) {
+                  !here.has_flag( ter_furn_flag::TFLAG_RAMP_DOWN, tile ) &&
+                  !here.has_flag( ter_furn_flag::TFLAG_RAMP_UP, tile ) &&
+                  !( allow_swim && ( swimming_tile( here, tile, actor ) || open_drop( here, tile ) ) ) ) ) {
                 return true;
             }
             return ( !part && ( !allow_swim || !here.has_flag( ter_furn_flag::TFLAG_SWIMMABLE, tile ) ) &&
@@ -1382,6 +1403,7 @@ Character *remote_passenger( const character_id &id )
 
 static void forget_body( const avatar *body )
 {
+    forget_guest_progress( body );
     guest_hits.erase( body );
     guest_notices.erase( body );
     for( auto it = remote_bodies.begin(); it != remote_bodies.end(); ++it ) {
@@ -1495,6 +1517,7 @@ native_player_simulation::~native_player_simulation()
 {
     weapon_mode::clear_guards();
     creature_progress::actions.clear();
+    monster_fall::active.clear();
     reconcile_windows( owner, {} );
     for( const auto &entry : guests ) {
         forget_body( entry.second.body );
@@ -1909,6 +1932,10 @@ std::vector<game_event> native_player_simulation::step( std::chrono::millisecond
     }
     const auto work_elapsed = work_clock::elapsed( previous_action_time, core.time().action_time );
     bind_work( actor.activity, work_id, activity_move_credit, craft_elapsed );
+    const auto bonus = spell_moves::advance( actor, elapsed );
+    if( bonus.count() && local_combat.next_attack > core.time().action_time ) {
+        local_combat.next_attack = std::max( core.time().action_time, local_combat.next_attack - bonus );
+    }
     const bool servicing_robot = actor.activity.id() == robot_service;
     const auto player_work = work_budget( actor, here, local_pace, elapsed, work_elapsed,
                                           craft_elapsed, activity_move_credit, work_id );
@@ -1916,7 +1943,8 @@ std::vector<game_event> native_player_simulation::step( std::chrono::millisecond
         cancel_local_interaction();
         cancel_local_travel();
     } else {
-        update_activity( input, game_elapsed, player_work, room_clock ? player_work : elapsed );
+        const auto cast_bonus = actor.activity.id() == casting_activity ? bonus : std::chrono::milliseconds{};
+        update_activity( input, game_elapsed, player_work, ( room_clock ? player_work : elapsed ) + cast_bonus );
     }
     if( servicing_robot && actor.activity.id() != robot_service ) {
         // Deactivation removes a living monster from the tracker. Retire its
@@ -1950,7 +1978,7 @@ std::vector<game_event> native_player_simulation::step( std::chrono::millisecond
         actor_pose_changed = true;
         here.invalidate_visibility_cache();
     } else {
-        update_player( elapsed, driven );
+        update_player( driven || actor.is_mounted() || actor.in_vehicle ? elapsed : elapsed + bonus, driven );
     }
     // A guest driver can move the local passenger inside the same map tile.
     // Commit the local step before the chassis projects all of its riders.
@@ -1996,10 +2024,40 @@ std::vector<game_event> native_player_simulation::step( std::chrono::millisecond
         here.invalidate_visibility_cache();
     }
     if( !launched ) {
-        update_combat( actor, here, actor_id, local_combat, input, elapsed, activity_move_credit >= 0 );
+        update_combat( actor, here, actor_id, local_combat, input, elapsed + bonus, activity_move_credit >= 0 );
     }
     mark();
     const auto monster_time = core.time().action_time;
+    static const efftype_id fall_effect( "downed" );
+    const auto sample_fall = [&]( const monster &who ) {
+        using namespace std::chrono_literals;
+        const auto id = who.realtime_entity_id();
+        auto &tracks = monster_fall::active;
+        if( !who.has_effect( fall_effect ) || who.is_dead() ) {
+            if( !tracks.empty() && tracks.erase( id ) ) {
+                actor_pose_changed = true;
+            }
+            return;
+        }
+        const auto &effect = who.get_effect( fall_effect );
+        const auto *timer = who.maybe_get_value( "modern_down_ms" );
+        // effect::decay decrements a positive duration and removes it only
+        // on the following status tick, when it enters decay already at zero.
+        auto left = who.realtime_next_status - monster_time +
+                    1000ms * std::max( 0, to_turns<int>( effect.get_duration() ) );
+        if( effect.is_permanent() ) {
+            left = 24h;
+        } else if( timer && timer->is_dbl() ) {
+            left = std::chrono::milliseconds( static_cast<std::int64_t>( timer->dbl() ) );
+        } else if( who.realtime_next_decision > monster_time ) {
+            // Native monsters can attempt to stand before the effect expires.
+            left = std::min( left, who.realtime_next_decision - monster_time );
+        }
+        auto [it, created] = tracks.try_emplace( id, monster_fall::track{ monster_time, monster_time } );
+        const int old = it->second.frame;
+        const int frame = it->second.advance( monster_time, left );
+        actor_pose_changed |= created || old != frame;
+    };
     creature_progress::begin_step( monster_time );
     for( auto &entry : monsters ) {
         monster_motion &motion = entry.second;
@@ -2007,10 +2065,13 @@ std::vector<game_event> native_player_simulation::step( std::chrono::millisecond
         const bool resting = motion.idle_until && !motion.destination &&
                              monster_time < *motion.idle_until && monster_time < who.realtime_next_status &&
                              who.wandf <= 0 && who.get_hp() >= motion.idle_hp;
-        if( resting && monster_time < motion.next_idle_probe && !flings.contains( motion.id.value ) ) {
+        if( resting && monster_time < motion.next_idle_probe && !flings.contains( motion.id.value ) &&
+            !who.maybe_get_value( spell_moves::key ) ) {
+            sample_fall( who );
             continue;
         }
         update_monster( motion, elapsed );
+        sample_fall( who );
         // A staggered perception probe alone does not invalidate the camera.
         // Keep the first stride, status ticks and both idle transitions live.
         actor_pose_changed |= !resting || !motion.idle_until || motion.destination.has_value();
@@ -2279,6 +2340,27 @@ void refresh_region( map &area )
     if( auto *region = dynamic_cast<guest_region *>( &area ) ) {
         const swap_map context( area );
         region->refresh();
+    }
+}
+
+// A spell finalized by a network picker runs between simulation frames.
+// Publish its new position before the next movement command can use the old one.
+void native_player_simulation::sync_guest_spell_move( avatar &body, const tripoint_abs_ms &from )
+{
+    if( body.pos_abs() == from ) {
+        return;
+    }
+    for( auto &[endpoint, remote] : guests ) {
+        if( remote.body == &body ) {
+            remote.stop_travel();
+            remote.action.lower();
+            core.set_position( remote.entity, saved_position( body ) );
+            actor_pose_changed = true;
+            get_map().invalidate_visibility_cache();
+            // guest_map refreshes the lease after the current swap_map unwinds.
+            guest_moved( body, get_map(), from );
+            return;
+        }
     }
 }
 
@@ -2566,6 +2648,7 @@ bool native_player_simulation::attach_guest( player_id endpoint, avatar &guest, 
         remote_bodies.emplace( guest.getID().get_value(), &guest );
     }
     guest_hits.emplace( &guest, false );
+    start_guest_progress( guest );
     guest.set_realtime_entity_id( id.value );
     auto &remote = guests.emplace( endpoint, guest_actor{ &guest, id, std::move( lease ), survey } )
                    .first->second;
@@ -2613,6 +2696,55 @@ static bool unsafe_guest_step( map &area, const avatar &body, const tripoint_bub
     }
     const auto &hazard = area.tr_at( tile );
     return !hazard.is_null() && !hazard.is_benign() && hazard.can_see( tile, body );
+}
+
+static bool can_dash_to( map &area, const avatar &body, const tripoint_bub_ms &p )
+{
+    return area.inbounds( p ) && area.passable( p ) && !area.veh_at( p ) &&
+           !area.has_flag( ter_furn_flag::TFLAG_DEEP_WATER, p ) && !unsafe_guest_step( area, body, p );
+}
+
+std::vector<tripoint_bub_ms> spell_dash_path( const Character &who, const tripoint_bub_ms &tile )
+{
+    map &area = get_map();
+    const avatar *body = who.as_avatar();
+    if( !body || body->is_mounted() || body->in_vehicle || body->is_underwater() ||
+        body->is_hauling() || body->get_grab_type() != object_type::NONE ||
+        tile.z() != who.posz() || !area.inbounds( tile ) || tile == who.pos_bub() ) {
+        return {};
+    }
+    std::vector<tripoint_bub_ms> path;
+    for( const auto &p : line_to( who.pos_bub(), tile ) ) {
+        if( !sees_tile( who, area, p ) ) {
+            return {};
+        }
+        if( const Creature *other = get_creature_tracker().creature_at( p ) ) {
+            if( p == tile && other->is_monster() && who.sees( area, *other ) ) {
+                break;
+            }
+            return {};
+        }
+        if( !can_dash_to( area, *body, p ) ) {
+            return {};
+        }
+        path.push_back( p );
+    }
+    return path;
+}
+
+bool step_guest_dash( Character &who, const tripoint_bub_ms &tile )
+{
+    avatar *body = who.as_avatar();
+    map &area = get_map();
+    if( !body || body->is_dead_state() || square_dist( body->pos_bub(), tile ) != 1 ||
+        !can_dash_to( area, *body, tile ) || get_creature_tracker().creature_at( tile ) ||
+        !player_move_effects( *body ) ) {
+        return false;
+    }
+    const auto destination = area.get_abs( tile );
+    body->setpos( destination, false );
+    area.creature_on_trap( *body );
+    return !body->is_dead_state() && body->pos_abs() == destination;
 }
 
 static bool same_ground_item( const avatar &body, map &area, const tripoint_bub_ms &tile,
@@ -2770,6 +2902,22 @@ bool native_player_simulation::guest_travel( player_id endpoint, const tripoint_
     map &area = guest_map( endpoint );
     const swap_map context( area );
     const scoped_player_messages personal( it->second.body );
+    avatar &body = *it->second.body;
+    // An explicitly selected edge may be a destination, never an intermediate path node.
+    if( !adjacent && !stairs && target.z() == body.posz() && body.pos_abs() != target &&
+        !body.activity && !body.in_vehicle && !body.is_mounted() && !body.is_hauling() &&
+        !body.in_sleep_state() && !body.is_dead_state() && !body.has_flag( cannot_move ) &&
+        body.get_grab_type() == object_type::NONE && area.inbounds( target ) &&
+        sees_tile( body, area, area.get_bub( target ) ) &&
+        ( open_drop( area, area.get_bub( target ) ) || ramp_step( area, target ) ||
+          pit_trap( area, area.get_bub( target ) ) ) ) {
+        if( square_dist( body.pos_abs(), target ) > 1 &&
+            !plan_guest_segment( it->second, area, target, 1, 0 ) ) {
+            return false;
+        }
+        it->second.route.push_back( target );
+        return true;
+    }
     return plan_guest_segment( it->second, area, target, adjacent ? 1 : 0, stairs );
 }
 
@@ -3085,6 +3233,7 @@ bool native_player_simulation::guest_stairs( player_id endpoint, int direction )
         continue_hauling( body, start, start.get_bub( from ) );
     }
     remote.region = std::move( lease );
+    guest_moved( body, destination, from );
     if( slipped ) {
         apply_fall_impact( destination, body, destination.get_bub( target ), 1 );
     }
@@ -3273,6 +3422,7 @@ void native_player_simulation::detach_guest( player_id endpoint )
             const swap_map context( area );
             area.unboard_passenger( body, body.pos_bub( area ), body.is_dead_state() );
         }
+        checkpoint_guest_progress( body );
         forget_body( &body );
         guests.erase( it );
         monster_windows remaining;
@@ -3855,8 +4005,18 @@ void native_player_simulation::update_guests( std::chrono::milliseconds elapsed,
         const scoped_crafter crafter( body );
         map &area = guest_map( endpoint );
         // Keep the departure floor alive until the scoped map is restored.
+        const auto before_step = body.pos_abs();
+        const on_out_of_scope movement( [&] {
+            if( body.pos_abs() != before_step ) {
+                guest_moved( body, guest_map( endpoint ), before_step );
+            }
+        } );
         const auto departure_region = remote.region;
         const swap_map context( area );
+        const auto bonus = spell_moves::advance( body, elapsed );
+        if( bonus.count() && remote.action.next_attack > core.time().action_time ) {
+            remote.action.next_attack = std::max( core.time().action_time, remote.action.next_attack - bonus );
+        }
         bind_work( body.activity, remote.work_id, remote.work_credit, remote.work_time );
         const auto work_elapsed = work_budget( body, area, remote.pace, elapsed, base_work_elapsed,
                                                remote.work_time, remote.work_credit, remote.work_id );
@@ -4108,9 +4268,18 @@ void native_player_simulation::update_guests( std::chrono::milliseconds elapsed,
                 body.cancel_activity();
                 remote.work_credit = 0;
             } else {
-                advance_targeted_action( body, room_clock ? work_elapsed : elapsed, remote.work_credit );
+                advance_targeted_action( body, ( room_clock ? work_elapsed : elapsed ) + bonus,
+                                         remote.work_credit );
                 if( spell_cast_ready( body.activity ) ) {
+                    const auto before = body.pos_abs();
+                    const scoped_survey personal_map( body, remote.survey );
                     finish_spell_cast( body );
+                    if( body.pos_abs() != before ) {
+                        remote.stop_travel();
+                        core.set_position( remote.entity, saved_position( body ) );
+                        actor_pose_changed = true;
+                        area.invalidate_visibility_cache();
+                    }
                     remote.work_credit = 0;
                 }
             }
@@ -4845,8 +5014,10 @@ void native_player_simulation::update_guests( std::chrono::milliseconds elapsed,
         }
         if( combat.aim_held || combat.primary_pressed || combat.primary_held || combat.cycle_fire_mode ) {
             const auto previous_deadline = remote.action.next_attack;
-            update_combat( body, area, remote.entity, remote.action, combat, elapsed, true );
-            actor_pose_changed |= previous_deadline != remote.action.next_attack;
+            const auto previous_facing = body.facing;
+            update_combat( body, area, remote.entity, remote.action, combat, elapsed + bonus, true );
+            actor_pose_changed |= previous_facing != body.facing ||
+                                  previous_deadline != remote.action.next_attack;
         }
         const auto &intent = input->movement;
         if( driving ) {
@@ -4934,7 +5105,11 @@ void native_player_simulation::update_guests( std::chrono::milliseconds elapsed,
             }
             const auto next_tile = area.get_bub( waypoint );
             const auto *car = remote.boarding ? remote.boarding->destination.chassis.get() : nullptr;
-            if( unsafe_guest_step( area, body, next_tile, car ) ||
+            const bool edge = remote.route.size() == 1 && !remote.walking_to && !remote.zone &&
+                              !remote.loot && !remote.approach && !car && remote.trip.empty() &&
+                              ( open_drop( area, next_tile ) || ramp_step( area, waypoint ) ||
+                                pit_trap( area, next_tile ) );
+            if( ( !edge && unsafe_guest_step( area, body, next_tile, car ) ) ||
                 ( waypoint != body.pos_abs() && get_creature_tracker().creature_at( waypoint ) ) ) {
                 remote.stop_travel();
                 norm = 0;
@@ -5087,12 +5262,16 @@ void native_player_simulation::update_guests( std::chrono::milliseconds elapsed,
                              std::max( 1, body.get_speed() ) / std::clamp( body.swim_speed(), 1, 200 ) :
                              human_travel_speed( body, cost );
         const double distance = std::min( { .5, norm, speed *
-                                           std::chrono::duration<double>( elapsed ).count() } );
+                                           std::chrono::duration<double>( elapsed + bonus ).count() } );
         dx /= norm;
         dy /= norm;
         const bool manual_swim = remote.route.empty() && !remote.approach && !remote.boarding &&
                                  !grabbing && !body.activity && !body.is_hauling();
-        const foot_collision terrain( area, body, manual_swim );
+        const bool direct_edge = remote.route.size() == 1 && !remote.walking_to && !remote.zone &&
+                                 !remote.loot && !remote.approach && !remote.boarding && remote.trip.empty() &&
+                                 !grabbing && !body.activity && !body.is_hauling() &&
+                                 open_drop( area, area.get_bub( remote.route.front() ) );
+        const foot_collision terrain( area, body, manual_swim || direct_edge );
         const auto next = core.move_actor( remote.entity, dx * distance, dy * distance, terrain );
         if( !next || *next == previous ) {
             if( grabbing && body.activity.id() == furniture_activity ) {
@@ -5183,8 +5362,10 @@ void native_player_simulation::update_guests( std::chrono::milliseconds elapsed,
             }
             const bool swim_step = manual_swim && area.inbounds( tile ) &&
                                    swimming_tile( area, area.get_bub( tile ), body );
+            const bool drop = ( manual_swim || ( direct_edge && tile == remote.route.front() ) ) &&
+                              !swim_step && !body.is_mounted() && open_drop( area, area.get_bub( tile ) );
             if( !area.inbounds( tile ) || get_creature_tracker().creature_at( tile ) ||
-                ( !swim_step && !guest_floor( area, area.get_bub( tile ) ) ) || area.veh_at( tile ) ) {
+                ( !drop && !swim_step && !guest_floor( area, area.get_bub( tile ) ) ) || area.veh_at( tile ) ) {
                 remote.stop_travel();
                 if( grabbing && body.activity.id() == furniture_activity ) {
                     body.cancel_activity();
@@ -5194,9 +5375,14 @@ void native_player_simulation::update_guests( std::chrono::milliseconds elapsed,
             }
             const auto origin = body.pos_abs();
             const auto landing = area.get_bub( tile );
-            if( swim_step && !swimming && ( water.target != tile || !water.accepted ) ) {
+            if( ( drop || ( swim_step && !swimming ) ) &&
+                ( water.target != tile || water.drop != drop || !water.accepted ) ) {
+                if( water.target && water.drop != drop ) {
+                    water.target.reset();
+                }
                 core.set_position( remote.entity, previous );
                 if( !water.declined && !water.target ) {
+                    water.drop = drop;
                     water.origin = origin;
                     water.target = tile;
                     ++water.serial;
@@ -5206,6 +5392,18 @@ void native_player_simulation::update_guests( std::chrono::milliseconds elapsed,
                 continue;
             }
             water.target.reset();
+            if( drop ) {
+                remote.stop_travel();
+                const world_position column{ tile.x() + .5, tile.y() + .5, tile.z() };
+                if( !descend_guest( body, remote.entity, column, true ) ) {
+                    core.set_position( remote.entity, previous );
+                    body.add_msg_if_player( m_info, _( "You can't go down here!" ) );
+                } else {
+                    remote.region = region_for( here, body.pos_abs() );
+                    actor_pose_changed = true;
+                }
+                continue;
+            }
             if( swim_step ) {
                 const int moves = body.get_moves();
                 avatar_action::swim( area, body, landing );
@@ -5223,7 +5421,14 @@ void native_player_simulation::update_guests( std::chrono::milliseconds elapsed,
                     body.set_underwater( false );
                 }
             }
-            if( !swim_step && area.tr_at( landing ) == trap_str_id( "tr_temple_flood" ) ) {
+            if( !swim_step && pit_trap( area, landing ) ) {
+                area.creature_on_trap( body );
+                if( body.pos_abs() != tile || body.is_dead_state() ) {
+                    core.set_position( remote.entity, saved_position( body ) );
+                    remote.stop_travel();
+                    continue;
+                }
+            } else if( !swim_step && area.tr_at( landing ) == trap_str_id( "tr_temple_flood" ) ) {
                 area.maybe_trigger_trap( landing, body, true );
             }
             if( body.is_hauling() ) {
@@ -5247,7 +5452,7 @@ void native_player_simulation::update_guests( std::chrono::milliseconds elapsed,
                             cost, false, remote.stride, remote.effort ) ) {
             body.make_footstep_noise();
         }
-        if( std::abs( next->x - previous.x ) > 1e-7 ) {
+        if( !combat.aim_held && std::abs( next->x - previous.x ) > 1e-7 ) {
             body.facing = next->x < previous.x ? FacingDirection::LEFT : FacingDirection::RIGHT;
         }
         actor_pose_changed = true;
@@ -5370,11 +5575,22 @@ modern_reach::feedback native_player_simulation::reach_feedback( player_id endpo
     return it == guests.end() ? modern_reach::feedback{} : it->second.action.reach;
 }
 
+static std::optional<float> spell_progress( const player_activity &job )
+{
+    if( job.id() != casting_activity || job.moves_total <= 0 || job.moves_total >= calendar::INDEFINITELY_LONG ) {
+        return std::nullopt;
+    }
+    return std::clamp( 1.f - job.moves_left / static_cast<float>( job.moves_total ), 0.f, 1.f );
+}
+
 std::optional<float> native_player_simulation::guest_attack_progress( player_id endpoint ) const
 {
     const auto it = guests.find( endpoint );
     if( it == guests.end() || it->second.body->is_dead_state() ) {
         return std::nullopt;
+    }
+    if( const auto progress = spell_progress( it->second.body->activity ) ) {
+        return progress;
     }
     const auto &state = it->second.action;
     if( const auto fuse = state.fuse_progress( *it->second.body ) ) {
@@ -5385,6 +5601,9 @@ std::optional<float> native_player_simulation::guest_attack_progress( player_id 
 
 std::optional<float> native_player_simulation::local_attack_progress() const
 {
+    if( const auto progress = spell_progress( actor.activity ) ) {
+        return progress;
+    }
     if( const auto fuse = local_combat.fuse_progress( actor ) ) {
         return fuse;
     }
@@ -6531,6 +6750,13 @@ void native_player_simulation::update_npcs( std::chrono::milliseconds elapsed,
             timing.last_calendar = calendar::turn;
             person.realtime_next_status += 1s;
         }
+        const auto delay = spell_moves::advance( person, elapsed );
+        if( delay.count() ) {
+            person.realtime_next_decision = std::max( now - elapsed, person.realtime_next_decision ) + delay;
+            if( delay == elapsed ) {
+                continue;
+            }
+        }
         if( activity_handlers::shared_game( person.activity ) ) {
             const auto &game = person.activity;
             const bool playing = std::any_of( guests.begin(), guests.end(), [&]( const auto &entry ) {
@@ -7268,6 +7494,11 @@ bool native_player_simulation::answer_encounter( std::uint64_t sequence, mattack
     return resolved;
 }
 
+bool native_player_simulation::guest_drop_request( player_id endpoint ) const
+{
+    return guest_water_request( endpoint ) && guests.at( endpoint ).water.drop;
+}
+
 std::uint64_t native_player_simulation::guest_water_request( player_id endpoint ) const
 {
     const auto it = guests.find( endpoint );
@@ -7289,6 +7520,9 @@ void native_player_simulation::answer_guest_water( player_id endpoint, std::uint
     water.accepted = accept;
     water.declined = !accept;
     if( !accept ) {
+        if( water.drop ) {
+            guests.at( endpoint ).stop_travel();
+        }
         water.target.reset();
     }
     water.until = core.time().action_time + std::chrono::seconds( 2 );
@@ -7356,7 +7590,8 @@ bool native_player_simulation::descend_guest( avatar &who, entity_id id, world_p
             creatures.creature_at( target ) || guest_at( target ) || actor.pos_abs() == target ) {
             return false;
         }
-        const bool landed = !lower.is_open_air( tile );
+        const bool landed = falling ? guest_floor( lower, tile ) ||
+                            lower.has_flag( ter_furn_flag::TFLAG_SWIMMABLE, tile ) : !lower.is_open_air( tile );
         if( falling && !landed ) {
             continue;
         }
@@ -7368,6 +7603,10 @@ bool native_player_simulation::descend_guest( avatar &who, entity_id id, world_p
         lower.invalidate_visibility_cache();
         if( falling ) {
             apply_fall_impact( lower, who, tile, start - next.z );
+            if( !who.is_dead_state() && who.pos_abs() == target ) {
+                lower.creature_on_trap( who );
+            }
+            core.set_position( id, saved_position( who ) );
         } else if( landed ) {
             who.activity = player_activity();
             who.remove_effect( gliding );
@@ -7954,7 +8193,9 @@ void native_player_simulation::update_player( std::chrono::milliseconds elapsed,
     }
     const bool swim_step = tile != previous_tile && !cabin_step &&
                            swimming_tile( here, here.get_bub( tile ), actor );
-    if( swim_step && !swimming && water_entry != tile ) {
+    const bool drop = !cabin_step && tile != previous_tile && tile.z() == previous_tile.z() &&
+                      open_drop( here, here.get_bub( tile ) );
+    if( ( drop || ( swim_step && !swimming ) ) && water_entry != tile ) {
         reject_step();
         if( !declined_water && !water_request && travel_route.empty() && can_start_interaction() ) {
             water_request = tile;
@@ -8625,6 +8866,16 @@ void native_player_simulation::combat_state::lower()
 void native_player_simulation::update_combat( avatar &attacker, map &area, entity_id source,
         combat_state &state, const combat_intent &input, std::chrono::milliseconds elapsed, bool ready )
 {
+    if( input.aim_held && !attacker.is_dead_state() && !attacker.in_sleep_state() ) {
+        const double angle = std::remainder( input.heading_degrees, 360.0 ) * pi / 180.0;
+        const auto origin = core.position_of( source ).value();
+        const double dx = input.aim_point ? input.aim_point->x - origin.x : std::sin( angle );
+        const double dy = input.aim_point ? input.aim_point->y - origin.y : -std::cos( angle );
+        const double horizontal = owner.is_tileset_isometric() ? dx + dy : dx;
+        if( std::abs( horizontal ) > 1e-7 ) {
+            attacker.facing = horizontal < 0 ? FacingDirection::LEFT : FacingDirection::RIGHT;
+        }
+    }
     if( weapon_mode::defense_selected( attacker ) ) {
         state.lower();
         return;
@@ -8976,6 +9227,7 @@ void native_player_simulation::sync_monsters()
                 !creatures.shared_monster( *old->second.actor ) ) {
                 monster_entries.erase( old->second.actor.get() );
                 core.remove_entity( saved );
+                monster_fall::active.erase( saved.value );
                 monsters.erase( old );
             }
             const entity_id id = core.create_entity( entity_kind::monster, saved_position( *mon ), saved );
@@ -9020,6 +9272,7 @@ void native_player_simulation::sync_monsters()
             actor_pose_changed = true;
             core.remove_entity( entry->second.id );
             monster_entries.erase( entry->second.actor.get() );
+            monster_fall::active.erase( entry->second.id.value );
             entry = monsters.erase( entry );
         } else {
             ++entry;
@@ -9061,6 +9314,20 @@ void native_player_simulation::update_monster( monster_motion &motion,
         who.process_realtime_second();
         who.set_moves( previous_moves );
         area.creature_in_field( who );
+    }
+    const auto delay = spell_moves::advance( who, elapsed );
+    if( delay.count() ) {
+        who.realtime_next_decision = std::max( now - elapsed, who.realtime_next_decision ) + delay;
+        auto &bars = creature_progress::actions;
+        const auto bar = bars.find( motion.id.value );
+        if( bar != bars.end() ) {
+            bar->second.started += delay;
+            bar->second.ready += delay;
+        }
+        if( delay == elapsed ) {
+            return;
+        }
+        elapsed -= delay;
     }
     const auto servicing = [&]( const avatar &worker ) {
         const auto &job = worker.activity;

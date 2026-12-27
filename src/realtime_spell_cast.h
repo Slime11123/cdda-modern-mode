@@ -10,11 +10,13 @@
 #include <utility>
 #include <vector>
 
+#include "coords_fwd.h"
 #include "item_location.h"
 
 #include "type_id.h"
 
 class Character;
+class Creature;
 class player_activity;
 class spell;
 
@@ -23,6 +25,12 @@ namespace realtime
 // Mark an ordinary spell activity with the caster position and source type.
 // The scheduler spends action time only. A ready cast can wait without a UI.
 bool start_spell_cast( Character &who, player_activity job );
+// A dash follows a walkable path, stopping before its intended victim.
+std::vector<tripoint_bub_ms> spell_dash_path( const Character &who, const tripoint_bub_ms &tile );
+bool step_guest_dash( Character &who, const tripoint_bub_ms &tile );
+std::optional<tripoint_bub_ms> spell_followup_target( const spell &parent, const spell &child,
+        Creature &source, const tripoint_bub_ms &origin );
+bool pointer_spell_target( Character &who, const spell &sp, const tripoint_bub_ms &tile );
 bool valid_spell_cast( Character &who, const player_activity &job );
 bool spell_cast_ready( const player_activity &job );
 // A guest may select payment after the timer expires, without opening any
@@ -73,7 +81,16 @@ enum class spell_refusal { none, changed, tools, bionic };
 bool answer_spell_payment( Character &who, const spell_offer &offer,
                            const std::vector<int> &answers, spell_refusal *reason = nullptr );
 bool peer_failure_scripts( const std::vector<effect_on_condition_id> &effects );
+bool peer_proficiency_effect( const effect_on_condition_id &id );
+bool peer_spell_script( const spell &sp );
+bool peer_recall_available( const Character &who, const spell &sp );
+void prepare_peer_spellbook( Character &who );
 bool peer_self_spell( const spell &sp );
+// Learned personal spells only. Artifact activation has a narrower contract.
+bool peer_personal_spell( const spell &sp );
+// The caster can be the origin of an area without being an affected target.
+bool peer_centered_spell( const Character &who, const spell &sp );
+bool peer_monster_spell( const spell &sp );
 bool peer_random_spell( const spell &sp );
 bool peer_aimed_spell( const spell &sp );
 bool peer_ground_spell( const spell &sp );

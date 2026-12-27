@@ -427,7 +427,7 @@ class multiplayer_preview : public cataimgui::window
                     ImGui::TextColored( color( accent ), "%s", fp3d_ui::text( "Join", "加入房间" ) );
                     ImGui::SetNextItemWidth( -1.f );
                     if( ImGui::InputTextWithHint( "##direct-ip", fp3d_ui::text(
-                            "IPv4 or domain, optional :port", "服务器 IPv4 或域名，可附带端口" ),
+                            "IPv4 or domain, e.g. frp-fun.com:54978", "IPv4 或域名，如 frp-fun.com:54978" ),
                             ip_address.data(), ip_address.size() ) ) {
                         invalid_ip = false;
                     }
@@ -663,7 +663,10 @@ class multiplayer_preview : public cataimgui::window
                 }
                 const auto &error = join_flow.error;
                 if( join_flow.failed || !error.empty() ) {
-                    const char *reason = error == "origin" ?
+                    const char *reason = error == "delete_failed" ?
+                        fp3d_ui::text( "Cannot delete this character. It may be online or unavailable.",
+                                       "无法删除，该角色可能在线或存档不可用。" ) :
+                        error == "origin" ?
                         fp3d_ui::text( "No original spawn recorded. Choose another location.",
                                        "该世界未记录原始出生点，请重新选择。" ) :
                         error == "space" ?
@@ -727,8 +730,27 @@ class multiplayer_preview : public cataimgui::window
                                             row.profession.c_str(), row.x, row.y, row.z,
                                             row.awaiting_respawn ? fp3d_ui::text( "Awaiting respawn", "等待重生" ) :
                                             fp3d_ui::text( "Alive", "存活" ) );
-                        if( ImGui::Button( fp3d_ui::text( "Continue", "继续" ), ImVec2( -1.f, 0.f ) ) ) {
+                        if( ImGui::Button( fp3d_ui::text( "Continue", "继续" ) ) ) {
                             resume_guest = row.id;
+                        }
+                        ImGui::SameLine();
+                        const char *confirm = fp3d_ui::text( "Delete character?", "删除角色？" );
+                        if( ImGui::Button( fp3d_ui::text( "Delete", "删除" ) ) ) {
+                            ImGui::OpenPopup( confirm );
+                        }
+                        if( ImGui::BeginPopupModal( confirm, nullptr, ImGuiWindowFlags_AlwaysAutoResize ) ) {
+                            ImGui::Text( fp3d_ui::text( "Permanently delete %s from this world?",
+                                                       "永久删除此世界中的角色「%s」？" ), row.name.c_str() );
+                            if( ImGui::Button( fp3d_ui::text( "Cancel", "取消" ) ) ||
+                                ImGui::IsKeyPressed( ImGuiKey_Escape, false ) ) {
+                                ImGui::CloseCurrentPopup();
+                            }
+                            ImGui::SameLine();
+                            if( ImGui::Button( fp3d_ui::text( "Confirm deletion", "确认删除" ) ) ) {
+                                join_flow.delete_character( row.id );
+                                ImGui::CloseCurrentPopup();
+                            }
+                            ImGui::EndPopup();
                         }
                         ImGui::PopID();
                     }
@@ -971,6 +993,14 @@ static void show_guest_system_menu( multiplayer_preview &panel, action_id reques
         case ACTION_HELP:
             get_help().display_help();
             break;
+        case ACTION_DEBUG: {
+            // A peer has a presentation snapshot, not a local game to mutate.
+            const auto &view = guest.world_view;
+            popup( fp3d_ui::text( "Guest diagnostics\nPing: %d ms\nWorld tick: %s\nInput sequence: %s\nWorld editing is host-only.",
+                                  "访客调试信息\n延迟：%d 毫秒\n世界帧：%s\n输入序号：%s\n修改世界的调试操作仅限房主使用。" ),
+                   view.ping, std::to_string( view.tick ), std::to_string( view.sequence ) );
+            break;
+        }
         case ACTION_WORLD_MODS:
             if( world_generator && !guest.world_view.room_mods.empty() ) {
                 // Processing the modal can disconnect the guest and reset the session.
@@ -1169,7 +1199,7 @@ static std::optional<host_selection> show_multiplayer_preview(
                 world.inventory->local_menu != ACTION_NULL ) {
                 const auto requested = std::exchange( world.inventory->local_menu, ACTION_NULL );
                 if( requested == ACTION_KEYBINDINGS || requested == ACTION_OPTIONS || requested == ACTION_HELP ||
-                    requested == ACTION_WORLD_MODS ) {
+                    requested == ACTION_WORLD_MODS || requested == ACTION_DEBUG ) {
                     world.menu.reset();
                     world.target.reset();
                     show_guest_system_menu( panel, requested );
@@ -1189,6 +1219,13 @@ static std::optional<host_selection> show_multiplayer_preview(
                 } else if( settings && !editing && !panel.join_flow.world_view.death_tick &&
                            !panel.join_flow.world_view.menu && !fp3d_multiplayer::chat::typing() ) {
                     show_guest_system_menu( panel, ACTION_KEYBINDINGS );
+                } else if( !editing && !world.death_tick && !world.menu && !world.target &&
+                           !fp3d_multiplayer::chat::typing() ) {
+                    input_context shortcuts( "DEFAULTMODE", keyboard_mode::keycode );
+                    shortcuts.register_action( action_ident( ACTION_DEBUG ) );
+                    if( shortcuts.input_to_action( event ) == action_ident( ACTION_DEBUG ) ) {
+                        show_guest_system_menu( panel, ACTION_DEBUG );
+                    }
                 }
             }
         } else if( action == "QUIT" && panel.back() ) {

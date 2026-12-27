@@ -30,6 +30,7 @@
 #include "item_location.h"
 #include "line.h"
 #include "magic.h"
+#include "magiclysm_test_spells.h"
 #include "make_static.h"
 #include "map.h"
 #include "map_helpers.h"
@@ -40,6 +41,7 @@
 #include "memory_fast.h"
 #include "messages.h"
 #include "monster.h"
+#include "mtype.h"
 #include "npc.h"
 #include "overmapbuffer.h"
 #include "pimpl.h"
@@ -260,6 +262,14 @@ TEST_CASE( "realtime_recurring_eocs_keep_calendar_phase", "[eoc][realtime_native
     calendar::turn = calendar::turn_zero + 96_seconds;
     global.push( queued_eoc{ effect_on_condition_EOC_math_duration,
                               calendar::turn_zero + 60_seconds, {} } );
+    SECTION( "a guest ticking first leaves world events to the host" ) {
+        avatar guest;
+        effect_on_conditions::process_effect_on_conditions( guest, true );
+        REQUIRE( global.list.size() == 1 );
+        CHECK( global.top().time == calendar::turn_zero + 60_seconds );
+        effect_on_conditions::process_effect_on_conditions( you, true );
+        CHECK( global.top().time == calendar::turn_zero + 120_seconds );
+    }
     SECTION( "late dispatch keeps the original deadline" ) {
         effect_on_conditions::process_effect_on_conditions( you, true );
         REQUIRE( global.list.size() == 1 );
@@ -280,6 +290,20 @@ TEST_CASE( "realtime_recurring_eocs_keep_calendar_phase", "[eoc][realtime_native
         REQUIRE( global.list.size() == 1 );
         CHECK( global.top().time == calendar::turn + 60_seconds );
     }
+}
+
+TEST_CASE( "refugee_guard_shift_skips_missing_registered_guard", "[eoc]" )
+{
+    clear_avatar();
+    clear_npcs();
+    const std::string id = "GUARD4";
+    REQUIRE_FALSE( g->unique_npc_exists( id ) );
+    g->update_unique_npc_location( id, project_to<coords::om>( get_avatar().pos_abs().xy() ) );
+    const on_out_of_scope cleanup( [&] { g->unique_npc_despawn( id ); } );
+    REQUIRE_FALSE( g->find_npc_by_unique_id( id ) );
+    dialogue d( get_talker_for( get_avatar() ), std::make_unique<talker>() );
+    effect_on_condition_id( "EOC_REFUGEE_CENTER_GUARD_FIRST_POSITION" )->activate( d );
+    CHECK( g->unique_npc_exists( id ) );
 }
 
 TEST_CASE( "EOC_teleport", "[eoc]" )
@@ -645,6 +669,206 @@ TEST_CASE( "EOC_math_proficiency", "[eoc][math_parser]" )
     CHECK( globvars.get_global_value( "key_permille_50_turn" ) == 4320 );
     CHECK( globvars.get_global_value( "key_time_left_50" ) == 50 );
     CHECK( globvars.get_global_value( "key_time_left_50_turn" ) == 86350 );
+}
+
+// Exercise the shipped definitions rather than a synthetic substitute.
+TEST_CASE( "magiclysm_blood_recovery_uses_the_casters_own_deficits", "[.][mp_magiclysm]" )
+{
+    clear_map();
+    clear_avatar();
+    auto &caster = get_avatar();
+    const spell_id restore( "biomancer_get_more_blood" );
+    caster.magic->learn_spell( restore, caster, true );
+    const auto &known = caster.magic->get_spell( restore );
+    REQUIRE( realtime::peer_personal_spell( known ) );
+    const vitamin_id blood( "blood" );
+    const vitamin_id redcells( "redcells" );
+    caster.vitamin_set( blood, -500 );
+    caster.vitamin_set( redcells, 0 );
+    const int before = caster.vitamin_get( blood );
+    REQUIRE( before < 0 );
+    known.cast_all_effects( caster, caster.pos_bub() );
+    CHECK( caster.vitamin_get( blood ) > before );
+    CHECK( caster.vitamin_get( redcells ) == 0 );
+}
+
+TEST_CASE( "magiclysm_summon_followups_keep_the_native_target", "[.][mp_magiclysm]" )
+{
+    clear_map();
+    clear_avatar();
+    auto &caster = get_avatar();
+    map &here = get_map();
+    const auto tile = caster.pos_bub() + point( 2, 0 );
+    const bool clay = GENERATE( false, true );
+    const spell summon( spell_id( clay ? "summon_golem_clay" : "summon_keeper_of_the_glades" ) );
+    REQUIRE( realtime::peer_ground_spell( summon ) );
+    summon.cast_all_effects( caster, tile );
+    int count = 0;
+    for( const monster &mon : g->all_monsters() ) {
+        if( mon.type->id.str() == summon.effect_data() ) {
+            ++count;
+            if( clay ) {
+                CHECK( mon.pos_bub() == tile );
+            } else {
+                CHECK( mon.has_effect( efftype_id( "pet" ) ) );
+            }
+        }
+    }
+    CHECK( count == 1 );
+    if( clay ) {
+        const auto stack = here.i_at( tile );
+        REQUIRE_FALSE( stack.empty() );
+        CHECK( stack.begin()->typeId() == itype_id( "golemcore" ) );
+    }
+    clear_map();
+}
+
+TEST_CASE( "loaded_magiclysm_cast_routes", "[.][mp_magiclysm][magiclysm_routes]" )
+{
+    auto &who = get_avatar();
+    auto routes = magiclysm_learnable_spells();
+    routes.insert( routes.end(), {
+        "druid_raven_form_fly_upward", "forge_teleport", "forge_return_teleport",
+        "mana_leech_unlock", "mag_open_beetle_ball_large", "stormshaper_cloak_frog_transform",
+    } );
+    for( const auto &name : routes ) {
+        CAPTURE( name );
+        const spell_id id( name );
+        REQUIRE( id.is_valid() );
+        spell sp( id );
+        bool valid = false;
+        for( const int level : { 0, sp.get_max_level( who ) } ) {
+            sp.set_level( who, level );
+            valid = realtime::peer_personal_spell( sp ) || realtime::peer_random_spell( sp ) ||
+                    realtime::peer_centered_spell( who, sp ) ||
+                    ( realtime::peer_aimed_spell( sp ) && sp.range( who ) > 0 );
+            if( valid ) {
+                break;
+            }
+        }
+        CHECK( valid );
+    }
+}
+
+TEST_CASE( "magiclysm_guest_proficiency_and_targeting", "[.][mp_magiclysm]" )
+{
+    for( const std::string school : { "EVOCATION", "CHANNELING", "SUMMONING", "ENHANCEMENT",
+                                      "ENERVATION", "CONVEYANCE", "RESTORATION", "TRANSFORMATION" } ) {
+        CAPTURE( school );
+        CHECK( realtime::peer_proficiency_effect( effect_on_condition_id(
+                    "EOC_SPELLCASTING_" + school + "_PROFICIENCY_ADD" ) ) );
+    }
+    CHECK_FALSE( realtime::peer_proficiency_effect( effect_on_condition_id( "EOC_EVOCATION_SPELLS_PROFICIENCY_BONUSES" ) ) );
+    const spell_id fireball( "fireball" );
+    REQUIRE( fireball.is_valid() );
+    CHECK( realtime::peer_aimed_spell( spell( fireball ) ) );
+    CHECK( realtime::peer_ground_spell( spell( fireball ) ) );
+    const spell_id missile( "magic_missile" );
+    REQUIRE( missile.is_valid() );
+    CHECK( realtime::peer_aimed_spell( spell( missile ) ) );
+    CHECK( realtime::peer_personal_spell( spell( spell_id( "magus_haste" ) ) ) );
+    CHECK( realtime::peer_personal_spell( spell( spell_id( "create_atomic_light" ) ) ) );
+    CHECK_FALSE( realtime::peer_personal_spell( spell( fireball ) ) );
+    CHECK( realtime::peer_centered_spell( get_avatar(), spell( fireball ) ) );
+    CHECK_FALSE( realtime::peer_centered_spell( get_avatar(), spell( missile ) ) );
+    CHECK_FALSE( realtime::peer_centered_spell( get_avatar(), spell( spell_id( "dimension_door" ) ) ) );
+    CHECK_FALSE( realtime::peer_centered_spell( get_avatar(), spell( spell_id( "earthshaper_harden_earth" ) ) ) );
+    for( const std::string name : { "wrathful_spirits", "seismic_stomp", "eshaper_shardstorm", "clairvoyance",
+                                    "reactive_armor", "summon_eshaper_golem", "storm_superconductor",
+                                    "summon_teravolt", "gamma_burst" } ) {
+        CAPTURE( name );
+        const spell sp{ spell_id( name ) };
+        CHECK( sp.range( get_avatar() ) == 0 );
+        CHECK( realtime::peer_centered_spell( get_avatar(), sp ) );
+    }
+    spell butterflies( spell_id( "butterfly_swarm" ) );
+    CHECK( realtime::peer_centered_spell( get_avatar(), butterflies ) );
+    butterflies.set_level( get_avatar(), 35 );
+    CHECK_FALSE( realtime::peer_centered_spell( get_avatar(), butterflies ) );
+    CHECK( realtime::peer_aimed_spell( butterflies ) );
+    CHECK( realtime::peer_personal_spell( spell( spell_id( "phase_door" ) ) ) );
+    CHECK( realtime::peer_ground_spell( spell( spell_id( "dimension_door" ) ) ) );
+    for( const std::string name : { "magus_teleport_mark", "magus_word_of_recall", "druid_goodberry",
+                                    "biomancer_slow_bleeding", "earthshaper_danger_sense",
+                                    "druid_healing", "druid_traverse_the_wilds" } ) {
+        CAPTURE( name );
+        const spell sp{ spell_id( name ) };
+        CHECK( realtime::peer_spell_script( sp ) );
+        CHECK( realtime::peer_personal_spell( sp ) );
+        CHECK_FALSE( realtime::peer_ground_spell( sp ) );
+    }
+    for( const std::string name : { "ethereal_grasp", "druid_veggrasp" } ) {
+        CAPTURE( name );
+        const spell sp{ spell_id( name ) };
+        CHECK( realtime::peer_spell_script( sp ) );
+        CHECK( realtime::peer_ground_spell( sp ) );
+        CHECK( realtime::peer_aimed_spell( sp ) );
+        CHECK_FALSE( realtime::peer_personal_spell( sp ) );
+    }
+    CHECK( realtime::peer_spell_script( spell( spell_id( "druid_disinfectant" ) ) ) );
+    CHECK( realtime::peer_personal_spell( spell( spell_id( "stormshaper_cloak_of_fog" ) ) ) );
+    for( const std::string name : { "biomancer_get_more_blood", "druid_natures_commune",
+                                    "animist_spirit_walking", "burning_trail", "classless_clean_clothing_and_self",
+                                    "druid_whisper_leaves", "soul_afterburner", "technomancer_conjure_ups",
+                                    "mana_upgrade_efficiency_01", "mana_upgrade_efficiency_02",
+                                    "mana_upgrade_regeneration_01", "mana_upgrade_regeneration_02",
+                                    "mana_upgrade_sensitivity_01", "mana_upgrade_sensitivity_02" } ) {
+        CAPTURE( name );
+        const spell ritual{ spell_id( name ) };
+        CHECK( realtime::peer_spell_script( ritual ) );
+        CHECK( realtime::peer_personal_spell( ritual ) );
+        CHECK_FALSE( realtime::peer_aimed_spell( ritual ) );
+    }
+    for( const std::string name : { "dominate", "druid_beguile_savage_beast", "magus_baleful_polymorph",
+                                    "soulrend", "banishment_lesser", "banishment_greater",
+                                    "technomancer_robot_shutdown", "cold_heart", "ice_clave", "auroral_wave" } ) {
+        CAPTURE( name );
+        const spell sp{ spell_id( name ) };
+        CHECK( realtime::peer_aimed_spell( sp ) );
+        CHECK_FALSE( realtime::peer_support_spell( sp ) );
+    }
+    for( const std::string name : { "light_healing", "windrun", "bless", "magus_ranged_increase" } ) {
+        CAPTURE( name );
+        const spell sp{ spell_id( name ) };
+        CHECK( realtime::peer_personal_spell( sp ) );
+        CHECK( realtime::peer_support_spell( sp ) );
+        CHECK( realtime::peer_aimed_spell( sp ) );
+    }
+    for( const std::string name : { "knock", "improved_knock", "earthshaper_boulder", "move_earth",
+                                    "magus_permanent_light", "sound_bomb", "druidic_regrowth",
+                                    "summon_golem_clay", "summon_keeper_of_the_glades" } ) {
+        CAPTURE( name );
+        CHECK( realtime::peer_ground_spell( spell( spell_id( name ) ) ) );
+    }
+    CHECK( realtime::peer_personal_spell( spell( spell_id( "druid_naturebow1" ) ) ) );
+    CHECK( realtime::peer_personal_spell( spell( spell_id( "druid_naturebow1_plus" ) ) ) );
+    CHECK_FALSE( realtime::peer_support_spell( spell( fireball ) ) );
+    for( const std::string name : { "shocking_lash", "storm_chain_master", "voidmage_horizon_vortex",
+                                    "animist_magic_fissile", "biomancer_cure_disease_minor",
+                                    "golem_push", "magus_far_hand_pull", "gravitymage_graviton", "frozen_winds",
+                                    "immolate", "rock_blast", "storm_shipwrecker", "vacuum_decompression",
+                                    "assassin_strike", "kelvinist_extinguish_fire_spell", "stormshaper_ionization",
+                                    "magnetismmage_electrolaser", "lava_bomb_main", "quake", "cause_rot",
+                                    "earthshaper_pillar", "shocking_dash", "nitro_boost", "gravity_mage_leap" } ) {
+        CAPTURE( name );
+        CHECK( realtime::peer_aimed_spell( spell( spell_id( name ) ) ) );
+    }
+    for( const std::string name : { "life_detonation", "convert", "devour" } ) {
+        CAPTURE( name );
+        const spell sp{ spell_id( name ) };
+        CHECK( realtime::peer_aimed_spell( sp ) );
+        CHECK( realtime::peer_monster_spell( sp ) );
+        CHECK_FALSE( realtime::peer_support_spell( sp ) );
+        CHECK_FALSE( realtime::peer_centered_spell( get_avatar(), sp ) );
+    }
+    for( const std::string name : { "druid_healing_herb", "biotek_healing", "dragon_boost",
+                                    "cleansingflame_hermes_heal", "biomancer_cure_disease_minor" } ) {
+        CAPTURE( name );
+        CHECK( realtime::peer_personal_spell( spell( spell_id( name ) ) ) );
+    }
+    CHECK( realtime::peer_aimed_spell( spell( spell_id( "overcharge_eyes" ) ) ) );
+    CHECK( realtime::peer_centered_spell( get_avatar(), spell( spell_id( "animist_mass_hiding_aoe" ) ) ) );
+    CHECK( realtime::peer_centered_spell( get_avatar(), spell( spell_id( "biomancer_visceral_projection" ) ) ) );
 }
 
 // Run with --mods aftershock_exoplanet to exercise the actual mod definition.

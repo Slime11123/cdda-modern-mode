@@ -26,6 +26,10 @@
 #include "game.h"
 #include "game_constants.h"
 #include "magic.h"
+#include "magic_mana.h"
+#if defined(TILES) && defined(ENABLE_FP3D)
+#include "fp3d_modern_ui.h"
+#endif
 #include "magic_enchantment.h"
 #include "math_parser_diag_value.h"
 #include "make_static.h"
@@ -286,10 +290,19 @@ void Character::update_body( const time_point &from, const time_point &to,
         update_stomach( from, to );
     }
     recalculate_enchantment_cache();
-    const int mana_ticks = action_seconds ? calendar::periods_crossed( from, to, 3_minutes ) :
-                           static_cast<int>( ticks_between( from, to, 3_minutes ) > 0 );
-    for( int i = 0; i < mana_ticks; ++i ) {
-        magic->update_mana( *this, to_turns<float>( 3_minutes ) );
+#if defined(TILES) && defined(ENABLE_FP3D)
+    // Realtime players and NPC characters share the same wall-clock mana
+    // recovery.  Monsters keep their existing spell handling elsewhere.
+    if( action_seconds && fp3d_modern_ui::magiclysm_enabled() ) {
+        realtime::recover_mana( *this, *action_seconds );
+    } else
+#endif
+    {
+        const int mana_ticks = action_seconds ? calendar::periods_crossed( from, to, 3_minutes ) :
+                               static_cast<int>( ticks_between( from, to, 3_minutes ) > 0 );
+        for( int i = 0; i < mana_ticks; ++i ) {
+            magic->update_mana( *this, to_turns<float>( 3_minutes ) );
+        }
     }
     const int five_mins = action_seconds ? calendar::periods_crossed( from, to, 5_minutes ) :
                           ticks_between( from, to, 5_minutes );

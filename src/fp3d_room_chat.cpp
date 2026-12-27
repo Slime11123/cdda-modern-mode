@@ -357,7 +357,7 @@ static std::string command_verb( const std::string &text )
         return {};
     }
     const auto verb = text.substr( first, text.find( ' ', first ) - first );
-    return verb == "/tp" || verb == "/kick" ? verb : std::string();
+    return verb == "/tp" || verb == "/kick" || verb == "/setspawn" ? verb : std::string();
 }
 
 std::optional<host_command> parse_command( const std::string &text, const fp3d_eos::lobby_view &room )
@@ -374,6 +374,15 @@ std::optional<host_command> parse_command( const std::string &text, const fp3d_e
         return result;
     }
     const auto args = text.substr( text.find_first_not_of( ' ' ) + verb.size() );
+    if( verb == "/setspawn" ) {
+        if( args.find_first_not_of( ' ' ) != std::string::npos ) {
+            result.error = fp3d_ui::text( "Usage: /setspawn", "用法：/setspawn" );
+        } else {
+            result.set_spawn = true;
+            result.source = room.members.front().connection_id;
+        }
+        return result;
+    }
     if( args.find_first_not_of( ' ' ) == std::string::npos ) {
         result.error = result.kick ? fp3d_ui::text( "Usage: /kick name", "用法：/kick 玩家名" ) :
                        fp3d_ui::text( "Usage: /tp [from] to", "用法：/tp 玩家名 或 /tp 玩家名A 玩家名B" );

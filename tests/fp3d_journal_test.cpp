@@ -163,6 +163,15 @@ TEST_CASE( "fp3d_people_dialogue_revalidates_identity_position_visibility_and_ra
         replacement.setpos( here, here.get_bub( original_position ) );
         CHECK( fp3d_journal::dialogue_target( you, here, replacement.getID().get_value(), original_position ) );
     }
+    SECTION( "a visible trader behind counter glass" ) {
+        person.setpos( here, tripoint_bub_ms( 62, 65, 0 ) );
+        expected_position = person.pos_abs();
+        here.ter_set( tripoint_bub_ms( 64, 65, 0 ), ter_str_id( "t_wall_glass" ) );
+        here.build_map_cache( 0, true );
+        here.update_visibility_cache( 0 );
+        REQUIRE( you.sees( here, person ) );
+        allowed = true;
+    }
     SECTION( "same NPC moved away" ) {
         person.setpos( here, tripoint_bub_ms( 70, 65, 0 ) );
         expected_position = person.pos_abs();
@@ -185,7 +194,7 @@ TEST_CASE( "fp3d_people_dialogue_revalidates_identity_position_visibility_and_ra
     const int moves = you.get_moves();
     const auto result = fp3d_journal::dialogue_target( you, here, id, expected_position );
     CHECK( static_cast<bool>( result ) == allowed );
-    if( result ) { CHECK( *result == here.get_bub( original_position ) ); }
+    if( result ) { CHECK( *result == here.get_bub( expected_position ) ); }
     CHECK_FALSE( fp3d_journal::dialogue_target( you, here, -1, expected_position ) );
     CHECK( rng_get_engine() == engine );
     CHECK( calendar::turn == clock );
@@ -255,15 +264,22 @@ TEST_CASE( "realtime_dialogue_checks_subtile_range_and_solid_obstacles", "[fp3d]
         person.set_attitude( NPCATT_FLEE_TEMP );
         CHECK( fp3d_journal::realtime_dialogue_target( you, here, id ) == nullptr );
     }
-    SECTION( "movement within the same tile can carry the NPC out of range" ) {
+    SECTION( "speech tolerates sub-tile movement but stops beyond four cells" ) {
         person.set_realtime_tile_position( 0.8, 0.5 );
-        CHECK( fp3d_journal::realtime_dialogue_target( you, here, id ) == nullptr );
+        CHECK( fp3d_journal::realtime_dialogue_target( you, here, id ) == &person );
+        person.setpos( here, origin + point( 5, 0 ) );
+        CHECK_FALSE( fp3d_journal::realtime_dialogue_target( you, here, id ) );
     }
-    SECTION( "visible characters remain out of reach across a closed window" ) {
-        here.ter_set( origin + tripoint_rel_ms::east, ter_str_id( "t_window" ) );
+    SECTION( "talk across glass without extending physical reach" ) {
+        const auto barrier = GENERATE( "t_window", "t_wall_glass" );
+        here.ter_set( origin + tripoint_rel_ms::east, ter_str_id( barrier ) );
         here.build_map_cache( 0, true );
         REQUIRE( you.sees( here, person ) );
-        CHECK( fp3d_journal::realtime_dialogue_target( you, here, id ) == nullptr );
+        CHECK( fp3d_journal::realtime_dialogue_target( you, here, id ) == &person );
+        CHECK_FALSE( realtime::within_interaction_reach( you, person, here ) );
+        here.ter_set( origin + tripoint_rel_ms::east, ter_str_id( "t_wall" ) );
+        here.build_map_cache( 0, true );
+        CHECK_FALSE( fp3d_journal::realtime_dialogue_target( you, here, id ) );
     }
 }
 

@@ -1,4 +1,5 @@
 #include "fp3d_targeting.h"
+#include "realtime_collision.h"
 #if defined(TILES) && defined(ENABLE_FP3D)
 #include <algorithm>
 #include <array>
@@ -97,7 +98,7 @@ std::optional<float> intersect_pit_face( const vector3 &eye, const vector3 &ray,
 std::optional<target> ray( const fp3d_snapshot::scene_snapshot &scene, float yaw, float pitch,
                            fp3d_camera::offset offset, float max_reach,
                            float screen_x, float screen_y, float aspect, bool camera_facing_sprites,
-                           bool current_storey_only, float open_structure_opacity )
+                           bool current_storey_only, float open_structure_opacity, bool dialogue_pick )
 {
     if( !std::isfinite( yaw ) || !std::isfinite( pitch ) ||
         !std::isfinite( offset.x ) || !std::isfinite( offset.y ) ||
@@ -139,6 +140,8 @@ std::optional<target> ray( const fp3d_snapshot::scene_snapshot &scene, float yaw
     direction[2] /= length;
     float nearest = reach + .001f;
     float nearest_opaque = nearest;
+    float nearest_solid = nearest;
+    tripoint_abs_ms solid_position = tripoint_abs_ms::zero;
     // Tile of the nearest opaque surface. A visible actor is not hidden by the
     // floor, the ceiling or the low furniture of the tile it stands on.
     tripoint_abs_ms nearest_opaque_position = tripoint_abs_ms::zero;
@@ -278,6 +281,16 @@ std::optional<target> ray( const fp3d_snapshot::scene_snapshot &scene, float yaw
             } else if( *hit < nearest_opaque ) {
                 nearest_opaque = *hit;
                 nearest_opaque_position = tile->position;
+            }
+            // Keep a second depth for dialogue. Glass remains selectable when
+            // the reticle misses the visible speaker, and still blocks other actions.
+            const bool pane = visible && type == kind::terrain &&
+                              ( tile->kind == fp3d_snapshot::terrain_kind::glass ||
+                                ( tile->kind == fp3d_snapshot::terrain_kind::window &&
+                                  tile->pane == fp3d_snapshot::window_pane::glazed ) );
+            if( dialogue_pick && !pane && *hit < nearest_solid ) {
+                nearest_solid = *hit;
+                solid_position = tile->position;
             }
             if( *hit < nearest ) {
                 nearest = *hit;
@@ -694,6 +707,10 @@ std::optional<target> ray( const fp3d_snapshot::scene_snapshot &scene, float yaw
             nearest = *hit;
             // The same selected car panel also occludes item/sprite picking;
             // otherwise items behind a solid door could replace this hit.
+            if( nearest < nearest_solid ) {
+                nearest_solid = nearest;
+                solid_position = part.native_position;
+            }
             if( nearest < nearest_opaque ) {
                 nearest_opaque = nearest;
                 nearest_opaque_position = part.native_position;
@@ -795,7 +812,11 @@ std::optional<target> ray( const fp3d_snapshot::scene_snapshot &scene, float yaw
                                    distance >= nearest_opaque :
                                    ( distance >= nearest_opaque &&
                                      nearest_opaque_position != image.position );
-        if( opaque_blocks || storage_blocks ) {
+        const bool speaker = dialogue_pick && image.kind == fp3d_snapshot::sprite_kind::character &&
+                             image.position.z() == scene.origin.z() &&
+                             std::max( std::abs( p.x() ), std::abs( p.y() ) ) <= realtime::dialogue_range &&
+                             ( distance < nearest_solid || solid_position == image.position );
+        if( ( opaque_blocks && !speaker ) || storage_blocks ) {
             continue;
         }
         nearest_sprite = distance;

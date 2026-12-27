@@ -36,6 +36,7 @@
 #include "avatar.h"
 #include "cata_tiles.h"
 #include "fp3d_creature_icons.h"
+#include "realtime_monster_fall.h"
 #include "character.h"
 #include "character_id.h"
 #include "creature_tracker.h"
@@ -923,6 +924,9 @@ sprite describe_creature( const Creature &critter, const avatar &you, const map 
             image.height = 1.8f;
         } else {
             image.id = mon->type->id.str();
+            if( realtime && active_effects.count( "downed" ) ) {
+                image.fall_frame = realtime::monster_fall::pose( image.creature_entity_id );
+            }
             image.zombie_playback_rate = fp3d_creature_walk::playback_rate( *mon );
             if( const float height = fitted_monster_height( image.id ); height > 0.f ) {
                 image.height = height;

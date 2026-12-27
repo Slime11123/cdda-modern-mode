@@ -8,7 +8,9 @@ class avatar;
 namespace fp3d_inventory
 {
 inline constexpr char drink_contents[] = "fp3d_drink_contents";
-// Resolve exactly one liquid stack in the immediate vessel, never search a bag.
+// Resolve a single serving directly inside food packaging, never search a bag.
+item_location contained_serving( item_location vessel, const avatar &who );
+// Drinks only, for callers that specifically need a liquid.
 item_location contained_drink( item_location vessel, const avatar &who );
 }
 

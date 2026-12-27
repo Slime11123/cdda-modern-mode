@@ -566,7 +566,14 @@ std::unique_ptr<cataimgui::window> create( const std::array<entry, 8> &choices,
 std::optional<entry> show()
 {
     while( true ) {
-        const auto choice = show_context( entries( fp3d_compositor::character_actions_available() ),
+        auto options = entries( fp3d_compositor::character_actions_available() );
+        if( fp3d_modern_ui::magiclysm_enabled() ) {
+            options.push_back( { fp3d_ui::text( "Magiclysm", "大魔法" ),
+                                 fp3d_ui::text( "Open the shared Magiclysm spell page.",
+                                                "打开共用的大魔法页面。" ),
+                                 ACTION_NULL, "FP3D_MAGIC_MENU" } );
+        }
+        const auto choice = show_context( options,
                                           fp3d_ui::text( "Quick Actions", "快捷行动" ), 9 );
         if( choice && choice->command && std::string_view( choice->command ) == "FP3D_CHARACTER_ACTIONS" ) {
             const auto gesture = show_context( {

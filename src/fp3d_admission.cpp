@@ -1,6 +1,7 @@
 #include "modern_throw.h"
 #include "modern_reach.h"
 #include "fp3d_admission.h"
+#include "realtime_achievements.h"
 #include "fp3d_curtain_sight.h"
 
 #include <algorithm>
@@ -57,6 +58,7 @@
 #include "realtime_corpse_work.h"
 #include "realtime_scent.h"
 #include "realtime_spell_cast.h"
+#include "realtime_spell_choice.h"
 #include "npc_speech.h"
 #include "realtime_hearing.h"
 #include "realtime_messages.h"
@@ -350,6 +352,33 @@ admission_server::~admission_server()
     }
 }
 
+std::optional<float> admission_server::player_progress( const avatar &who )
+{
+    if( !running_server || who.is_dead_state() ) {
+        return std::nullopt;
+    }
+    const auto &sim = running_server->authority;
+    std::optional<float> progress;
+    if( &who == &get_avatar() ) {
+        progress = sim.local_attack_progress();
+        if( !progress ) {
+            progress = sim.interaction_progress();
+        }
+    } else {
+        for( const auto &entry : running_server->guests ) {
+            if( entry.second->player.get() == &who ) {
+                progress = sim.guest_attack_progress( entry.second->endpoint );
+                break;
+            }
+        }
+    }
+    if( !progress && who.activity && who.activity.moves_total > 0 ) {
+        progress = std::clamp( 1.f - static_cast<float>( who.activity.moves_left ) /
+                               who.activity.moves_total, 0.f, 1.f );
+    }
+    return progress;
+}
+
 std::string admission_server::player_label( const avatar &who, const std::string &name )
 {
     return running_server ? working_name( name, running_server->authority.work_for( who ) ) : name;
@@ -581,6 +610,9 @@ void admission_server::publish( active_guest &viewer, const std::string &key )
     out.member( "version", authority.state_version() );
     if( const auto prompt = authority.guest_water_request( viewer.endpoint ) ) {
         out.member( "water_prompt", prompt );
+        if( authority.guest_drop_request( viewer.endpoint ) ) {
+            out.member( "drop_prompt", true );
+        }
     }
     if( map_due ) {
         // A fresh map may have introduced or removed chassis IDs.
@@ -736,6 +768,14 @@ void admission_server::publish( active_guest &viewer, const std::string &key )
         }
         out.end_array();
         out.member( "held", hud.held_item_icon.id );
+        const auto sources = realtime::equipped_spell_sources( *viewer.player );
+        if( !sources.empty() ) {
+            out.member( "spell_sources", sources );
+        }
+        if( held && hud.held_item_icon.id.compare( 0, 5, "wand_" ) == 0 &&
+            ( held->is_broken() || !held->ammo_sufficient( viewer.player.get(), "cast_spell" ) ) ) {
+            out.member( "wand_empty", true );
+        }
         out.member( "weapon_mode", hud.weapon_mode );
         // A lobby guest has no finalized world item factory. Send display data,
         // never trust the guest's labels or a menu index for combat resolution.
@@ -785,7 +825,12 @@ void admission_server::publish( active_guest &viewer, const std::string &key )
         out.end_array();
         out.member( "status" );
         out.start_array();
+        // Keep the original five meters on the wire. Send exact mana separately
+        // so the receiving screen can preview its own selected spell cost.
         for( const auto &meter : hud.status_entries ) {
+            if( hud.mana && &meter == &hud.status_entries.back() ) {
+                break;
+            }
             out.start_array();
             out.write( meter.label );
             out.write( meter.value );
@@ -794,6 +839,9 @@ void admission_server::publish( active_guest &viewer, const std::string &key )
             out.end_array();
         }
         out.end_array();
+        if( hud.mana ) {
+            out.member( "mana", std::array<int, 2>{ hud.mana->current, hud.mana->maximum } );
+        }
         out.end_object();
     }
     decltype( viewer.outfits ) visible_outfits;
@@ -813,6 +861,11 @@ void admission_server::publish( active_guest &viewer, const std::string &key )
         out.member( "y", pos.y() + offset[1] );
         out.member( "z", pos.z() );
         out.member( "left", who.facing == FacingDirection::LEFT );
+        if( &who != viewer.player.get() ) {
+            if( const auto progress = player_progress( who ) ) {
+                out.member( "attack_progress", *progress );
+            }
+        }
         out.member( "posture", peer_pose::posture( who, area ) );
         out.member( "map_color", string_from_color( who.symbol_color() ) );
         const auto job = authority.work_for( who );
@@ -921,8 +974,11 @@ bool admission_server::try_respawn( std::uint64_t endpoint, std::uint64_t near )
         return false;
     }
     std::optional<tripoint_abs_ms> center;
-    if( !near && endpoint == 1 ) {
-        center = respawn_origin;
+    if( !near ) {
+        center = world_origin( world_generator->active_world->folder_path(), true );
+        if( !center && endpoint == 1 ) {
+            center = respawn_origin;
+        }
     }
     std::vector<tripoint_abs_ms> occupied;
     if( !get_avatar().is_dead_state() ) {
@@ -932,7 +988,7 @@ bool admission_server::try_respawn( std::uint64_t endpoint, std::uint64_t near )
         }
     }
     for( const auto &[key, guest] : guests ) {
-        if( !near && guest->endpoint.value == endpoint ) {
+        if( !near && !center && guest->endpoint.value == endpoint ) {
             center = character_origin( *guest->player );
             if( !center ) {
                 center = respawn_origin;
@@ -974,6 +1030,22 @@ void admission_server::run_host_commands()
             } );
         };
         const auto from = member_for( command->source );
+        if( command->set_spawn ) {
+            if( from == room.members.end() || !from->host || !from->self ||
+                !world_generator->active_world || get_avatar().is_dead_state() ) {
+                chat::notice( fp3d_ui::text( "Cannot set world spawn now.", "当前无法设置世界重生点。" ) );
+                continue;
+            }
+            const auto pos = get_avatar().pos_abs();
+            if( !set_world_spawn( world_generator->active_world->folder_path(), pos ) ) {
+                chat::notice( fp3d_ui::text( "Failed to save world spawn.", "世界重生点保存失败。" ) );
+                continue;
+            }
+            respawn_origin = pos;
+            legacy_start = false;
+            chat::notice( fp3d_ui::text( "World spawn updated.", "已更改世界重生点" ) );
+            continue;
+        }
         const auto to = member_for( command->destination );
         if( !room.host || from == room.members.end() || to == room.members.end() || from == to ) {
             chat::notice( fp3d_ui::text( "Player disconnected.", "玩家已离线。" ) );
@@ -1061,6 +1133,7 @@ std::optional<bool> admission_server::checkpoint_changes( bool host_watching )
     }
     for( const auto &entry : guests ) {
         auto &guest = *entry.second;
+        const realtime::scoped_player_messages personal( guest.player.get() );
         if( guest.leaving || guest.player->is_dead_state() ) {
             // Save progress and free shared targets before the checkpoint, not just on detach.
             authority.release_guest_reservations( guest.endpoint );
@@ -1218,6 +1291,7 @@ bool admission_server::save_guest( active_guest &guest, realtime::pending_game_s
         r.heading = input->view_heading_degrees;
     }
     const auto dir = world_generator->active_world->folder_path();
+    realtime::checkpoint_guest_progress( *guest.player );
     const auto work = authority.guest_work( guest.endpoint );
     return store_character( dir, r, &body, guest.scenario, &guest.bar, pending, &work ) &&
            guest.terrain.save_memory( dir, r.id, pending );
@@ -1691,10 +1765,20 @@ void admission_server::service()
     if( now >= next_item_refresh ) {
         next_item_refresh = now + std::chrono::seconds( 1 );
         if( ensure_item_index() ) {
+            if( now >= next_item_prune ) {
+                items->prune();
+                next_item_prune = now + std::chrono::minutes( 1 );
+            }
             items->identify( get_avatar() );
             for( auto &entry : guests ) {
                 items->identify( *entry.second->player );
             }
+        }
+    }
+    for( auto &[connection, guest] : guests ) {
+        if( guest->terrain.held_spell_sequence ) {
+            const swap_map context( authority.guest_map( guest->endpoint ) );
+            guest->terrain.expire_spell( *guest->player, guest->leaving || !transport_open( connection ) );
         }
     }
     const auto &members = view().members;
@@ -1802,6 +1886,13 @@ void admission_server::service()
                 map &area = authority.guest_map( guest.endpoint );
                 const swap_map context( area );
                 const fp3d_inventory::scoped_hotbar use( guest.bar );
+                if( request->payload.compare( 0, 8, "preview:" ) == 0 ) {
+                    const auto reply = guest.terrain.spell_preview( *guest.player, request->payload );
+                    if( !reply.empty() ) {
+                        send_message( key, kind::inventory, reply );
+                    }
+                    continue;
+                }
                 if( request->payload.compare( 0, 5, "look:" ) == 0 ) {
                     const auto details = guest.terrain.look( *guest.player, area, request->payload );
                     if( !details.empty() ) {
@@ -1858,11 +1949,21 @@ void admission_server::service()
             if( request && request->type == kind::command && request->payload.size() <= 512 &&
                 guests.count( key ) ) {
                 submit_input( *guests.at( key ), request->payload );
-            } else if( request && request->type == kind::characters_request && request->payload == world_id() &&
-                clock_type::now() >= peers.at( key ) ) {
-                peers.at( key ) = clock_type::now() + std::chrono::milliseconds( 250 );
-                send_message( key, kind::characters,
-                                        character_list( *world_generator->active_world, m.player_id, rules_digest ) );
+            } else if( request && request->type == kind::characters_request && !guests.count( key ) ) {
+                const auto &world = *world_generator->active_world;
+                const std::string prefix = "delete:" + world_id() + ":";
+                if( request->payload.rfind( prefix, 0 ) == 0 ) {
+                    const auto id = request->payload.substr( prefix.size() );
+                    const bool active = std::any_of( guests.begin(), guests.end(),
+                    [&]( const auto &entry ) { return entry.second->record.id == id; } );
+                    const bool removed = !active && fp3d_identity::valid_uuid( id ) &&
+                                         delete_guest_character( world.folder_path(), world_id(), m.player_id, id );
+                    send_message( key, kind::characters, removed ?
+                                  character_list( world, m.player_id, rules_digest ) : "delete_failed" );
+                } else if( request->payload == world_id() && clock_type::now() >= peers.at( key ) ) {
+                    peers.at( key ) = clock_type::now() + std::chrono::milliseconds( 250 );
+                    send_message( key, kind::characters, character_list( world, m.player_id, rules_digest ) );
+                }
             } else if( request && ( request->type == kind::create || request->type == kind::resume ) ) {
                 std::string result = "busy";
                 if( clock_type::now() >= peers.at( key ) ) {
@@ -1984,6 +2085,9 @@ void admission_client::cancel_reconnect()
 
 void admission_client::lost_transport()
 {
+    fp3d_spell_mode::selected.reset();
+    fp3d_spell_mode::buttons = {};
+    fp3d_spell_mode::overlay.reset();
     const auto &room = view();
     const bool transient = room.error == issue::room_timeout ||
                            ( !room.host && !room.code.empty() && room.error != issue::closed &&
@@ -2167,6 +2271,11 @@ void admission_client::service()
                 send_message( connection, kind::resync, world_id );
                 draft.clear();
             } else if( waiting && !entering && msg->type == kind::characters ) {
+                if( msg->payload == "delete_failed" ) {
+                    error = msg->payload;
+                    waiting = false;
+                    continue;
+                }
                 const JsonObject obj = json_loader::from_string( msg->payload ).get_object();
                 obj.allow_omitted_members();
                 if( obj.get_string( "world" ) != world_id ) {
@@ -2234,6 +2343,21 @@ bool admission_client::enter( const std::string &choice )
     return waiting;
 }
 
+bool admission_client::delete_character( const std::string &id )
+{
+    if( waiting || !choosing || !ready() || rejoining || !admitted.id.empty() ||
+        !draft.empty() || !fp3d_identity::valid_uuid( id ) ||
+        std::none_of( characters.begin(), characters.end(), [&]( const auto &r ) { return r.id == id; } ) ) {
+        return false;
+    }
+    entering = false;
+    error.clear();
+    waiting = send_message( connection, kind::characters_request, "delete:" + world_id + ":" + id );
+    failed = !waiting;
+    deadline = clock_type::now() + std::chrono::seconds( 15 );
+    return waiting;
+}
+
 bool admission_client::request()
 {
     if( waiting || !ready() ) {
@@ -2275,6 +2399,9 @@ join_check admission_client::configure( WORLD &world, const std::function<bool()
 {
     accepted_rules.clear();
     world_view.room_mods.clear();
+    fp3d_spell_mode::selected.reset();
+    fp3d_spell_mode::buttons = {};
+    fp3d_spell_mode::overlay.reset();
     if( !choosing || settings.empty() ) {
         return join_check::invalid;
     }

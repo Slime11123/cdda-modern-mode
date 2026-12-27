@@ -1,4 +1,5 @@
 #include "iuse.h"
+#include "realtime_spell_choice.h"
 #include "realtime_fuse.h"
 
 #include <algorithm>
@@ -1601,9 +1602,15 @@ std::optional<int> iuse::petfood( Character *p, item *it, const tripoint_bub_ms 
         return std::nullopt;
     }
 
-    const std::optional<tripoint_bub_ms> pnt = choose_adjacent( string_format(
-                _( "Tame which animal with %s?" ),
-                it->tname() ) );
+    const auto *decision = realtime::choice_for( p );
+    std::optional<tripoint_bub_ms> pnt;
+    if( decision && decision->spell_name == "goblin_tame_warg_spell" && decision->tile ) {
+        if( square_dist( p->pos_abs(), *decision->tile ) == 1 && here.inbounds( *decision->tile ) ) {
+            pnt = here.get_bub( *decision->tile );
+        }
+    } else if( !decision || !decision->remote ) {
+        pnt = choose_adjacent( string_format( _( "Tame which animal with %s?" ), it->tname() ) );
+    }
     if( !pnt ) {
         return std::nullopt;
     }

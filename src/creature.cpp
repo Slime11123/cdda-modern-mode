@@ -1915,6 +1915,10 @@ void Creature::add_effect( const effect_source &source, const effect &eff, bool 
 void Creature::add_effect( const effect_source &source, const efftype_id &eff_id,
                            const time_duration &dur, bodypart_id bp, bool permanent, int intensity, bool force, bool deferred )
 {
+    std::optional<realtime::scoped_player_messages> recipient_scope;
+    if( is_avatar() ) {
+        recipient_scope.emplace( as_character() );
+    }
     // Check our innate immunity
     if( ( !force && is_immune_effect( eff_id ) ) || has_flag( json_flag_CANNOT_GAIN_EFFECTS ) ) {
         return;
@@ -2105,6 +2109,10 @@ void Creature::clear_effects()
 }
 bool Creature::remove_effect( const efftype_id &eff_id, const bodypart_id &bp )
 {
+    std::optional<realtime::scoped_player_messages> recipient_scope;
+    if( is_avatar() ) {
+        recipient_scope.emplace( as_character() );
+    }
     if( !has_effect( eff_id, bp.id() ) ) {
         //Effect doesn't exist, so do nothing
         return false;
@@ -2321,6 +2329,10 @@ static bool uses_health_timer( Creature &who, const effect &e )
 
 void Creature::process_effects()
 {
+    std::optional<realtime::scoped_player_messages> recipient_scope;
+    if( is_avatar() ) {
+        recipient_scope.emplace( as_character() );
+    }
     map &here = get_map();
 
     // id's and body_part's of all effects to be removed. If we ever get player or
@@ -2852,6 +2864,10 @@ float Creature::get_part_wetness_percentage( const bodypart_id &id ) const
 
 void Creature::set_part_hp_cur( const bodypart_id &id, int set )
 {
+    std::optional<realtime::scoped_player_messages> recipient_scope;
+    if( is_avatar() ) {
+        recipient_scope.emplace( as_character() );
+    }
     bool was_broken = is_avatar() && as_character()->is_limb_broken( id );
     set_part_helper( *this, id, &bodypart::set_hp_cur, set );
     if( !was_broken && is_avatar() && as_character()->is_limb_broken( id ) ) {
@@ -2911,6 +2927,10 @@ void Creature::set_part_mut_drench( const bodypart_id &id, std::pair<water_toler
 
 void Creature::mod_part_hp_cur( const bodypart_id &id, int mod )
 {
+    std::optional<realtime::scoped_player_messages> recipient_scope;
+    if( is_avatar() ) {
+        recipient_scope.emplace( as_character() );
+    }
     bool was_broken = is_avatar() && as_character()->is_limb_broken( id );
     set_part_helper( *this, id, &bodypart::mod_hp_cur, mod );
     if( !was_broken && is_avatar() && as_character()->is_limb_broken( id ) ) {

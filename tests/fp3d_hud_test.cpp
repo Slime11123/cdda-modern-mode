@@ -1,5 +1,6 @@
 #include "weapon_guard.h"
 #include "fp3d_hud.h"
+#include "fp3d_realtime_range.h"
 
 #if defined(TILES) && defined(ENABLE_FP3D)
 #include <array>
@@ -25,6 +26,7 @@
 #include "player_activity.h"
 #include "fp3d_aim_reticle_sdl.h"
 #include "fp3d_entry.h"
+#include "fp3d_modern_ui.h"
 #include "fp3d_snapshot.h"
 #include "fp3d_targeting.h"
 #include "map.h"
@@ -174,12 +176,12 @@ TEST_CASE( "fp3d_nearby_volume_is_realtime_only", "[fp3d][status_meters]" )
     you.volume = 37;
     const auto live = fp3d_hud::capture( you );
     CHECK( live.nearby_sound.find( "37" ) != std::string::npos );
-    CHECK( live.status_entries.size() == 5 );
+    CHECK( live.status_entries.size() == ( fp3d_modern_ui::magiclysm_enabled() ? 6u : 5u ) );
     tracker.set_continuous_projection( false );
     CHECK( fp3d_hud::capture( you ).nearby_sound.empty() );
 }
 
-TEST_CASE( "fp3d_status_hud_shows_five_live_meters", "[fp3d][status_meters]" )
+TEST_CASE( "fp3d_status_hud_shows_base_and_mod_meters", "[fp3d][status_meters]" )
 {
     clear_avatar();
     avatar &you = get_avatar();
@@ -188,7 +190,7 @@ TEST_CASE( "fp3d_status_hud_shows_five_live_meters", "[fp3d][status_meters]" )
     you.set_hunger( 0 );
     you.set_thirst( 0 );
     const auto full = fp3d_hud::capture( you );
-    REQUIRE( full.status_entries.size() == 5 );
+    REQUIRE( full.status_entries.size() == ( fp3d_modern_ui::magiclysm_enabled() ? 6u : 5u ) );
     CHECK_FALSE( full.movement_mode.empty() );
     CHECK( full.status_entries[0].fill == Approx( 1.f ) );
     CHECK( full.status_entries[1].fill == Approx( 0.f ) );
@@ -201,7 +203,7 @@ TEST_CASE( "fp3d_status_hud_shows_five_live_meters", "[fp3d][status_meters]" )
     you.set_hunger( 150 );
     you.set_thirst( 260 );
     const auto changed = fp3d_hud::capture( you );
-    REQUIRE( changed.status_entries.size() == 5 );
+    REQUIRE( changed.status_entries.size() == ( fp3d_modern_ui::magiclysm_enabled() ? 6u : 5u ) );
     CHECK( changed.status_entries[0].fill < full.status_entries[0].fill );
     CHECK( changed.status_entries[1].fill > full.status_entries[1].fill );
     CHECK( changed.status_entries[2].fill == Approx( .5f ) );
@@ -545,6 +547,61 @@ TEST_CASE( "fp3d_reticle_reflects_current_aim_stability", "[fp3d][aim_reticle]" 
     CHECK( shape[2][2].y == 20.f );
     CHECK( shape[3][2].x == -20.f );
     CHECK( shape[0].back().x < shape[1].front().x );
+}
+
+TEST_CASE( "spell_footprint_colors_and_clipping_follow_the_map_view", "[mp_spell][spell_overlay]" )
+{
+    const auto corner = fp3d_realtime_range::point_at( 5, 16, 128, true );
+    CHECK( std::abs( corner.x - 5.f ) < .001f );
+    CHECK( std::abs( corner.y - 5.f ) < .001f );
+    const auto arc = fp3d_realtime_range::point_at( 5, 16, 128 );
+    CHECK( arc.x < 4.f );
+    CHECK( arc.y < 4.f );
+    SDL_Surface *surface = SDL_CreateSurface( 80, 64, SDL_PIXELFORMAT_RGBA32 );
+    REQUIRE( surface );
+    on_out_of_scope release_surface( [=]() { SDL_DestroySurface( surface ); } );
+    SDL_Renderer *renderer = SDL_CreateSoftwareRenderer( surface );
+    REQUIRE( renderer );
+    on_out_of_scope release_renderer( [=]() { SDL_DestroyRenderer( renderer ); } );
+    auto &preview = fp3d_spell_mode::overlay;
+    restore_on_out_of_scope restore( preview );
+    const SDL_Rect view{ 20, 8, 48, 48 };
+    const SDL_Rect clip{ 2, 2, 70, 58 };
+    REQUIRE( SDL_SetRenderClipRect( renderer, &clip ) );
+    const auto render = [&]( int z ) {
+        REQUIRE( SDL_SetRenderDrawColor( renderer, 0, 0, 0, 255 ) );
+        REQUIRE( SDL_RenderClear( renderer ) );
+        fp3d_realtime_range::draw_spell( renderer, view, z, &*preview,
+        []( const tripoint_abs_ms &p, float dx, float dy ) {
+            return std::optional<SDL_FPoint>( SDL_FPoint{ p.x() + dx * 16.f, p.y() + dy * 16.f } );
+        } );
+        REQUIRE( SDL_FlushRenderer( renderer ) );
+        SDL_Rect current{};
+        REQUIRE( SDL_GetRenderClipRect( renderer, &current ) );
+        CHECK( SDL_RectsEqual( &current, &clip ) );
+    };
+    const auto pixel = [&]( int x, int y ) {
+        SDL_Color color{};
+        REQUIRE( SDL_ReadSurfacePixel( surface, x, y, &color.r, &color.g, &color.b, &color.a ) );
+        return color;
+    };
+    preview = fp3d_spell_mode::preview{ tripoint_abs_ms( 23, 30, 0 ), true, false,
+                                       { tripoint_abs_ms( 50, 30, 0 ) } };
+    render( 0 );
+    CHECK( pixel( 50, 30 ).b > pixel( 50, 30 ).r );
+    CHECK( pixel( 32, 30 ).g > pixel( 32, 30 ).r );
+    CHECK( pixel( 14, 30 ).g == 0 );
+    CHECK( pixel( 55, 30 ).b > pixel( 55, 30 ).r );
+    preview->variable = true;
+    render( 0 );
+    CHECK( pixel( 55, 30 ).r > pixel( 55, 30 ).b );
+    preview->valid = false;
+    preview->area.clear();
+    render( 0 );
+    CHECK( pixel( 32, 30 ).r > pixel( 32, 30 ).g );
+    CHECK( pixel( 50, 30 ).b == 0 );
+    render( 1 );
+    CHECK( pixel( 32, 30 ).r == 0 );
 }
 
 TEST_CASE( "fp3d_reticle_renders_four_inward_moving_colored_corners", "[fp3d][aim_reticle]" )

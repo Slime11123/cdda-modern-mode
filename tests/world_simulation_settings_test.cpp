@@ -80,6 +80,7 @@
 #include "talker_topic.h"
 #include "realtime_spell_study.h"
 #include "realtime_spell_cast.h"
+#include "fp3d_spell_preview.h"
 #include "realtime_robot.h"
 #include "realtime_bash.h"
 #include "realtime_camera_aim.h"
@@ -91,6 +92,16 @@
 #include "action.h"
 #include "input_context.h"
 #include "realtime_player_simulation.h"
+#include "realtime_achievements.h"
+#include "realtime_messages.h"
+#if defined(TILES) && defined(ENABLE_FP3D)
+#include "fp3d_peer_inventory.h"
+#endif
+#include "realtime_regions.h"
+#include "current_map.h"
+#include "event_bus.h"
+#include "stats_tracker.h"
+#include "achievement.h"
 #include "scoped_rng.h"
 #include "realtime_vehicle.h"
 #include "realtime_workbench.h"
@@ -7499,6 +7510,210 @@ TEST_CASE( "realtime_haul_follows_committed_tile_crossings", "[realtime_native][
     CHECK( you.get_moves() == 125 );
 }
 
+TEST_CASE( "realtime_personal_achievements", "[personal_achievement]" )
+{
+    using namespace realtime;
+    clear_map();
+    clear_avatar();
+    auto &host = get_avatar();
+    auto &here = get_map();
+    const tripoint_bub_ms start( 65, 65, 0 );
+    host.setpos( here, start );
+    avatar a;
+    avatar b;
+    int id = 83420;
+    for( avatar *who : { &a, &b } ) {
+        who->set_body();
+        who->normalize();
+        who->setID( character_id( ++id ) );
+        who->setpos( here, start + ( who == &a ? tripoint::east : tripoint::west ) );
+    }
+    native_player_simulation sim( *g, here, host, get_creature_tracker(), get_weather(),
+                                  get_timed_events(), get_scent(), player_id{ 1 }, 30 );
+    REQUIRE( sim.attach_guest( player_id{ 2 }, a, 0 ) );
+    REQUIRE( sim.attach_guest( player_id{ 3 }, b, 0 ) );
+    const auto before = earned_achievements( host );
+    const auto initial = earned_achievements( b );
+    const auto kill = []( avatar &who ) {
+        get_event_bus().send<event_type::character_kills_monster>( who.getID(), mtype_id( "mon_zombie" ), 1 );
+    };
+    kill( a );
+    const auto earned = earned_achievements( a );
+    REQUIRE( earned.size() > initial.size() );
+    CHECK( guest_notice( a ) );
+    CHECK_FALSE( guest_notice( b ) );
+#if defined(TILES) && defined(ENABLE_FP3D)
+    for( avatar *viewer : { &a, &b } ) {
+        fp3d_multiplayer::inventory_session server;
+        fp3d_multiplayer::inventory_snapshot snapshot;
+        REQUIRE( snapshot.read( server.handle( *viewer, here, "open" ) ) );
+        CHECK( snapshot.earned_achievements == ( viewer == &a ? earned : initial ) );
+    }
+#endif
+    CHECK( earned_achievements( b ) == initial );
+    CHECK( earned_achievements( host ) == before );
+    sim.detach_guest( player_id{ 2 } );
+    std::ostringstream saved;
+    JsonOut out( saved );
+    a.serialize( out );
+    avatar restored;
+    restored.deserialize( json_loader::from_string( saved.str() ).get_object() );
+    REQUIRE( sim.attach_guest( player_id{ 4 }, restored, 0 ) );
+    CHECK( earned_achievements( restored ) == earned );
+    kill( b );
+    CHECK( earned_achievements( b ) == earned );
+    CHECK( earned_achievements( host ) == before );
+    sim.detach_guest( player_id{ 3 } );
+    sim.detach_guest( player_id{ 4 } );
+}
+
+TEST_CASE( "distant_guest_confirms_a_multilevel_hole", "[open_drop]" )
+{
+    using namespace realtime;
+    using namespace std::chrono_literals;
+    clear_avatar();
+    clear_map();
+    set_time_to_day();
+    auto &host = get_avatar();
+    auto &here = get_map();
+    host.setpos( here, tripoint_bub_ms( 64, 64, 0 ) );
+    const bool click = GENERATE( false, true );
+    const auto start = host.pos_abs() + point( 82, 0 );
+    const auto edge = start + point::east * ( click ? 2 : 1 );
+    const auto middle = edge + tripoint::below;
+    const auto bottom = middle + tripoint::below;
+    auto upper = region_for( here, start );
+    auto lower = region_for( here, middle );
+    auto floor = region_for( here, bottom );
+    REQUIRE( upper );
+    REQUIRE( lower );
+    REQUIRE( floor );
+    avatar guest;
+    guest.set_body();
+    guest.normalize();
+    guest.setID( character_id( 83423 ) );
+    for( auto *area : { upper.get(), lower.get(), floor.get() } ) {
+        const swap_map context( *area );
+        const auto center = area == upper.get() ? edge : area == lower.get() ? middle : bottom;
+        for( const auto &p : area->points_in_radius( area->get_bub( center ), 3 ) ) {
+            area->furn_set( p, furn_id( "f_null" ) );
+            area->ter_set( p, ter_id( "t_floor" ) );
+        }
+        if( center != bottom ) {
+            area->ter_set( area->get_bub( center ), ter_id( "t_open_air" ) );
+        }
+        area->build_map_cache( center.z(), true );
+    }
+    { // A bashed frame restores its supporting roof without waiting for a reload.
+        const swap_map context( *upper );
+        const auto frame = upper->get_bub( edge );
+        lower->ter_set( lower->get_bub( middle ), ter_id( "t_rock" ) );
+        upper->ter_set( frame, ter_id( "t_door_frame" ) );
+        upper->destroy( frame );
+        CHECK_FALSE( upper->is_open_air( frame ) );
+        CHECK( upper->passable( frame ) );
+        upper->ter_set( frame, ter_id( "t_open_air" ) );
+        lower->ter_set( lower->get_bub( middle ), ter_id( "t_open_air" ) );
+    }
+    guest.setpos( *upper, upper->get_bub( start ) );
+    native_player_simulation sim( *g, here, host, get_creature_tracker(), get_weather(),
+                                  get_timed_events(), get_scent(), player_id{ 1 }, 30 );
+    const player_id remote{ 2 };
+    REQUIRE( sim.attach_guest( remote, guest, 0 ) );
+    const on_out_of_scope detach( [&] { sim.detach_guest( remote ); } );
+    player_command move;
+    if( click ) {
+        guest.recalc_sight_limits();
+        REQUIRE( sim.guest_travel( remote, edge, false ) );
+    } else {
+        move.movement.x = 1;
+    }
+    const auto step = [&] {
+        ++move.sequence;
+        sim.step( 50ms, { { remote, move } } );
+    };
+    for( int i = 0; i < 50 && !sim.guest_drop_request( remote ); ++i ) {
+        step();
+    }
+    REQUIRE( sim.guest_drop_request( remote ) );
+    CHECK( guest.pos_abs() == edge + point::west );
+    sim.answer_guest_water( remote, sim.guest_water_request( remote ), true );
+    step();
+    CHECK( guest.pos_abs() == bottom );
+    CHECK( host.posz() == 0 );
+    CHECK( sim.guest_map( remote ).inbounds( bottom ) );
+}
+
+TEST_CASE( "realtime_confirmed_open_drop", "[open_drop]" )
+{
+    using namespace realtime;
+    using namespace std::chrono_literals;
+    clear_map( -2, 0 );
+    clear_avatar();
+    set_time_to_day();
+    auto &host = get_avatar();
+    auto &here = get_map();
+    const int role = GENERATE( 0, 1, 2 );
+    const bool accept = GENERATE( false, true );
+    CAPTURE( role, accept );
+    const tripoint_bub_ms bank( 65, 65, 0 );
+    const auto edge = bank + tripoint::east;
+    const auto bottom = edge + tripoint::below;
+    const auto goal = here.get_abs( bottom );
+    const auto origin = here.get_abs( bank );
+    const auto other = bank + tripoint::north * 3;
+    const on_out_of_scope reset( [&] {
+        if( here.get_abs_sub().z() != 0 ) {
+            g->vertical_shift( 0 );
+        }
+        host.setpos( here, bank );
+        g->set_safe_mode( SAFE_MODE_ON );
+    } );
+    g->set_safe_mode( SAFE_MODE_OFF );
+    here.ter_set( edge, ter_str_id( "t_open_air" ) );
+    here.ter_set( bottom, ter_str_id( "t_floor" ) );
+    host.setpos( here, role == 2 ? other : bank );
+    avatar guest;
+    guest.set_body();
+    guest.normalize();
+    guest.setID( character_id( 83425 ) );
+    guest.setpos( here, role == 2 ? bank : other );
+    here.build_map_cache( -1, true );
+    here.build_map_cache( 0, true );
+    native_player_simulation sim( *g, here, host, get_creature_tracker(), get_weather(),
+                                  get_timed_events(), get_scent(), player_id{ 1 }, 30 );
+    const player_id remote{ 2 };
+    if( role ) {
+        REQUIRE( sim.attach_guest( remote, guest, 0 ) );
+    }
+    const on_out_of_scope detach( [&] {
+        if( role ) {
+            sim.detach_guest( remote );
+        }
+    } );
+    avatar &walker = role == 2 ? guest : host;
+    player_command move;
+    move.movement.x = 1;
+    bool asked = false;
+    for( int i = 0; i < 25 && !asked; ++i ) {
+        ++move.sequence;
+        sim.step( 50ms, { { role == 2 ? remote : player_id{ 1 }, move } } );
+        if( role == 2 && sim.guest_drop_request( remote ) ) {
+            sim.answer_guest_water( remote, sim.guest_water_request( remote ), accept );
+            asked = true;
+        } else if( const auto tile = sim.take_water_request() ) {
+            REQUIRE( role != 2 );
+            sim.answer_water_request( *tile, accept );
+            asked = true;
+        }
+    }
+    REQUIRE( asked );
+    REQUIRE( walker.pos_abs() == origin );
+    ++move.sequence;
+    sim.step( 50ms, { { role == 2 ? remote : player_id{ 1 }, move } } );
+    CHECK( walker.pos_abs() == ( accept ? goal : origin ) );
+}
+
 TEST_CASE( "realtime_foot_ramps_cross_both_ways", "[realtime_native][foot_ramp]" )
 {
     using namespace realtime;
@@ -9096,7 +9311,31 @@ TEST_CASE( "realtime_spellcasting_waits_for_a_single_commit_on_the_action_clock"
     CHECK( authority.estimated_activity_time() == 1000ms );
     session.step( 50ms );
     REQUIRE( you.activity.moves_left == 95 );
+    REQUIRE( authority.local_attack_progress() );
+    CHECK( *authority.local_attack_progress() == Approx( 0.05f ) );
     CHECK_FALSE( authority.activity_menu_ready( false ) );
+    SECTION( "pointer casts bind a visible creature before the timer starts" ) {
+        you.cancel_activity();
+        const spell_id aimed( "test_spell_pew" );
+        you.magic->learn_spell( aimed, you, true );
+        spell &sp = you.magic->get_spell( aimed );
+        const auto tile = origin + point( 3, 0 );
+        CHECK_FALSE( pointer_spell_target( you, sp, tile ) );
+        auto &target = spawn_test_monster( "mon_zombie", tile );
+        here.build_map_cache( 0, true );
+        here.update_visibility_cache( 0 );
+        REQUIRE( pointer_spell_target( you, sp, tile ) );
+        const auto preview = fp3d_spell_mode::footprint( you, sp, here.get_abs( tile ) );
+        REQUIRE( preview.valid );
+        REQUIRE( preview.area.size() == 1 );
+        CHECK( preview.area.front() == here.get_abs( tile ) );
+        CHECK_FALSE( fp3d_spell_mode::footprint( you, sp, here.get_abs( origin ) ).valid );
+        REQUIRE( you.cast_spell( sp, false, tile ) );
+        you.activity.str_values[1] = "pointer:" + std::to_string( target.realtime_entity_id() );
+        CHECK( valid_spell_cast( you, you.activity ) );
+        you.activity.str_values[1] = "pointer:" + std::to_string( target.realtime_entity_id() + 1 );
+        CHECK_FALSE( valid_spell_cast( you, you.activity ) );
+    }
     SECTION( "cancel before the next tick" ) {
         player_command cancel;
         cancel.sequence = 1;

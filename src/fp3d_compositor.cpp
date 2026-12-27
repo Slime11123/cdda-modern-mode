@@ -80,6 +80,7 @@
 #include "mission.h"
 #include "monster.h"
 #include "npc.h"
+#include "realtime_collision.h"
 #include "npc_speech.h"
 #include "sounds.h"
 #include "submap.h"
@@ -1071,7 +1072,7 @@ std::optional<fp3d_targeting::target> pointing_target( const fp3d_camera::pose &
         // Select along the on-screen ray, limited to the avatar's storey.
         // Roofs and contents on other storeys cannot occlude this pick.
         cached = fp3d_targeting::ray( *latest_scene, pose.yaw, pose.pitch, pose.eye, reach,
-                                      pointer.ndc_x, pointer.ndc_y, aspect, true, true, structure_opacity );
+                                      pointer.ndc_x, pointer.ndc_y, aspect, true, true, structure_opacity, true );
         // Use the displayed frame's cutaway state, not native part_displayed().
         // A ray miss over a faded roof still has a current-floor target.
         if( !cached && structure_opacity < 1.f ) {
@@ -2692,9 +2693,16 @@ std::string interaction_prompt()
     }
     const bool live_camera = !peer_session && g && view_3d() &&
                              get_creature_tracker().continuous_projection();
-    if( modern_overhead_context() && !live_camera ) { return {}; }
+    bool talk = false;
+    if( !peer_session && g && view_3d() && turn_based() && draw_permitted && !construction_preview ) {
+        const auto hit = overhead() ? overhead_context_target() : interaction_target();
+        const auto *actor = hit ? fp3d_interaction::context_creature( *hit ) : nullptr;
+        talk = actor && actor->as_npc() &&
+               realtime::can_speak_to_npc( get_avatar(), *actor->as_npc(), get_map() );
+    }
+    if( modern_overhead_context() && !live_camera && !talk ) { return {}; }
     bool quick_pickup = false;
-    if( live_camera ) {
+    if( !talk && live_camera ) {
         if( !turn_based() || !draw_permitted || construction_preview ) { return {}; }
         // Use the same hit as key-down. Empty storage can be browsed even
         // when the snapshot's generic interaction list omitted the tile.
@@ -2704,7 +2712,7 @@ std::string interaction_prompt()
         if( !quick_pickup && ( modern_overhead_context() || !interaction_available( target ) ) ) {
             return {};
         }
-    } else if( !interaction_available() ) {
+    } else if( !talk && !interaction_available() ) {
         return {};
     }
     const bool overhead_keys = live_camera && overhead() &&
@@ -2716,7 +2724,8 @@ std::string interaction_prompt()
     const char *verb = quick_pickup ? fp3d_ui::text( "Tap [", "短按[" ) : fp3d_ui::text( "Press [", "按[" );
     return verb + ( bindings.empty() ? std::string( fp3d_ui::text( "Unbound", "未绑定" ) ) :
                     remove_color_tags( bindings.front().long_description() ) ) +
-           ( quick_pickup ? fp3d_ui::text( "] for quick pickup", "]简易拾取" ) :
+           ( talk ? fp3d_ui::text( "] to talk", "]交谈" ) :
+             quick_pickup ? fp3d_ui::text( "] for quick pickup", "]简易拾取" ) :
              overhead_view ? fp3d_ui::text( "] to interact with the target under the cursor", "]与鼠标指向目标互动" ) :
              fp3d_ui::text( "] to interact", "]互动" ) );
 }
@@ -2820,7 +2829,8 @@ static std::optional<fp3d_targeting::target> interaction_target( const fp3d_came
     if( generation != latest_scene->render_generation || previous_yaw != pose.yaw ||
         previous_pitch != pose.pitch || previous_offset.x != pose.eye.x ||
         previous_offset.y != pose.eye.y || previous_offset.height != pose.eye.height ) {
-        cached = fp3d_targeting::ray( *latest_scene, pose.yaw, pose.pitch, pose.eye );
+        cached = fp3d_targeting::ray( *latest_scene, pose.yaw, pose.pitch, pose.eye, 6.f,
+                                      0.f, 0.f, 1.f, false, false, 1.f, true );
         generation = latest_scene->render_generation;
         previous_yaw = pose.yaw;
         previous_pitch = pose.pitch;
@@ -3025,6 +3035,7 @@ void set_peer_session( bool joined, bool blocked )
     if( peer_session != joined || blocked ) {
         modern_reach::reticle = modern_reach::cue::off;
         fp3d_realtime_range::radius = 0;
+        fp3d_spell_mode::overlay.reset();
         set_realtime_aim_steadiness( std::nullopt, false );
         weapon_mode::peer_request.clear();
         weapon_mode::wheel_open = false;
@@ -4121,7 +4132,9 @@ static void prepare_gpu_world( const fp3d_snapshot::scene_snapshot &scene,
                            walk_creatures ? &world_creature_steps : nullptr,
                            iris_ready && bindings.shadow ? &iris->properties.shadow_bounds : nullptr,
                            get_option<bool>( "FP3D_HORIZONS_SHADOWS" ),
-                           replace_avatar ? &gpu_live_world->avatar_renderer() : nullptr );
+                           replace_avatar ? &gpu_live_world->avatar_renderer() : nullptr,
+                           frame_tick && in_world && get_option<bool>( "FP3D_MONSTER_FALL" ) &&
+                           fp3d_materials::using_undead_people() );
     if( gpu_world_qa_pending ) {
         // Geometry, material slots and simple native lighting are prepared
         // together. Do not switch to a newly published pack during submission.
@@ -5215,12 +5228,21 @@ static void draw_room_names( const fp3d_camera::pose &camera, const tripoint_abs
     const bool include_self = overhead || third_person_view;
     const fp3d_camera::frustum view( camera.yaw, camera.pitch, aspect );
     std::map<std::uint64_t, std::string> names;
+    std::map<std::uint64_t, float> bars;
     if( peer ) {
         for( const auto &actor : peer->players ) {
             names.emplace( actor.id, working_name( actor.nickname, actor.job ) );
+            if( actor.id != peer->players.front().id && actor.attack_progress &&
+                !( actor.flags & peer_pose::dead ) &&
+                std::chrono::steady_clock::now() - peer->pose_time < std::chrono::milliseconds( 450 ) ) {
+                bars.emplace( actor.id, *actor.attack_progress );
+            }
         }
     } else {
         for( const auto &guest : admission_server::visible_guests() ) {
+            if( const auto progress = admission_server::player_progress( *guest.first ) ) {
+                bars.emplace( guest.first->realtime_entity_id(), *progress );
+            }
             names.emplace( guest.first->realtime_entity_id(),
                            admission_server::player_label( *guest.first, guest.second ) );
         }
@@ -5258,6 +5280,19 @@ static void draw_room_names( const fp3d_camera::pose &camera, const tripoint_abs
                                 delta.y() + ( *image.realtime_offset )[1] );
             if( center && std::abs( ( *center )[0] ) <= 1.f && std::abs( ( *center )[1] ) <= 1.f ) {
                 projected_teammates.push_back( image.creature_entity_id );
+                if( const auto bar = bars.find( image.creature_entity_id ); bar != bars.end() ) {
+                    const auto foot = fp3d_camera::project( camera, aspect,
+                                      delta.x() + ( *image.realtime_offset )[0], image.elevation + .02f,
+                                      delta.y() + ( *image.realtime_offset )[1] );
+                    if( foot ) {
+                        const SDL_FRect bounds{ static_cast<float>( clip.x ), static_cast<float>( clip.y ),
+                                                static_cast<float>( clip.w ), static_cast<float>( clip.h ) };
+                        fp3d_attack_bar::draw( renderer, bounds,
+                                               clip.x + ( 1.f + ( *foot )[0] ) * .5f * clip.w,
+                                               clip.y + ( 1.f - ( *foot )[1] ) * .5f * clip.h,
+                                               clip.h * .082f, bar->second );
+                    }
+                }
             }
         }
         const float height = image.height * image.display_scale - fp3d_geometry::billboard_lift;
@@ -6881,23 +6916,42 @@ void compose()
                 }
             }
 #endif
+            const auto *spell_view = peer_session ? fp3d_multiplayer::peer_view::presented : nullptr;
+            const auto *spell_area = peer_session ? ( spell_view ? spell_view->visible_spell_overlay() : nullptr ) :
+                                     ( fp3d_spell_mode::overlay ? &*fp3d_spell_mode::overlay : nullptr );
+            if( frame && !player_motion.death && realtime_player_position && spell_area ) {
+                fp3d_realtime_range::draw_spell( renderer, view_clip, frame->origin.z(), spell_area,
+                [&]( const tripoint_abs_ms &p, float sx, float sy ) -> std::optional<SDL_FPoint> {
+                    const auto xy = project_world( p.x() + .5 + sx, p.y() + .5 + sy, p.z(), .06f );
+                    if( !xy ) {
+                        return std::nullopt;
+                    }
+                    return SDL_FPoint{ static_cast<float>( xy->first ), static_cast<float>( xy->second ) };
+                } );
+            }
             if( frame && !frame->overhead && !player_motion.death && modern_throw::preview_range > 0 ) {
                 draw_throw_preview( *frame );
             }
-            if( frame && frame->overhead && !player_motion.death ) {
-                if( fp3d_realtime_range::radius > 0 && realtime_player_position &&
+            // Each view already gates weapon ranges to overhead. A spell's
+            // reach stays visible even while its impact reply is in flight.
+            if( frame && !player_motion.death ) {
+                const int radius = peer_session ? ( spell_view ? spell_view->displayed_aim_range : 0 ) :
+                                   fp3d_realtime_range::radius;
+                if( radius > 0 && realtime_player_position &&
                     realtime_player_position->z == frame->origin.z() ) {
                     const auto [x, y, z] = *realtime_player_position;
                     const float dx = static_cast<float>( x - frame->origin.x() - .5 );
                     const float dy = static_cast<float>( y - frame->origin.y() - .5 );
-                    fp3d_realtime_range::draw( renderer, view_clip, [&]( SDL_FPoint d )
+                    const bool square = peer_session ? spell_view && spell_view->displayed_square_spell :
+                                        fp3d_realtime_range::square_spell;
+                    fp3d_realtime_range::draw( renderer, view_clip, radius, [&]( SDL_FPoint d )
                     -> std::optional<SDL_FPoint> {
                         const auto p = fp3d_camera::project( frame->camera, frame->aspect,
                                                             dx + d.x, .04f, dy + d.y );
                         if( !p ) { return std::nullopt; }
                         return SDL_FPoint{ view.x + ( ( *p )[0] + 1.f ) * .5f * view.w,
                                            view.y + ( 1.f - ( *p )[1] ) * .5f * view.h };
-                    } );
+                    }, square );
                 }
             }
             if( peer_session ) {

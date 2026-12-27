@@ -4,6 +4,7 @@
 #include <chrono>
 #include <deque>
 #include "fp3d_fast.h"
+#include "fp3d_spell_preview.h"
 #include "reach_feedback.h"
 #include "modern_2d_camera.h"
 #include "type_id.h"
@@ -112,6 +113,7 @@ struct peer_tile {
     std::string writing = {}; // Visible signs and graffiti, filtered by the host for this viewer.
     // Host terrain and furniture flags for this visible cell. Up = 1, down = 2.
     int stair_directions = 0;
+    bool washable = false;
     bool revivable = false; // Any visible item in the stack, including buried corpses.
     // Client-only autotiling. Never affects host interaction revisions.
     uint8_t terrain_connections = 0;
@@ -135,7 +137,7 @@ struct peer_tile {
                token == other.token && door == other.door && vehicle == other.vehicle &&
                sprite_vehicle == other.sprite_vehicle && inspection_text == other.inspection_text &&
                writing == other.writing && stair_directions == other.stair_directions &&
-               revivable == other.revivable &&
+               washable == other.washable && revivable == other.revivable &&
                rotation == other.rotation && remembered == other.remembered &&
                trap_id == other.trap_id && field_id == other.field_id && intensity == other.intensity && cargo == other.cargo &&
                vehicle_bench == other.vehicle_bench &&
@@ -170,6 +172,8 @@ struct peer_map {
     bool validate_peek( const avatar &viewer, const map &here );
     std::chrono::steady_clock::time_point next_look{};
     std::string look( avatar &viewer, map &here, const std::string &request );
+    std::chrono::steady_clock::time_point next_preview{};
+    std::string spell_preview( avatar &viewer, const std::string &request );
     std::optional<realtime::atm_funds> atm;
     std::uint64_t atm_revision = 0;
     struct atm_trip {
@@ -187,6 +191,8 @@ struct peer_map {
     std::string last_spell;
     // Only the owner receives learned spell ids and ranges at the current level.
     std::map<std::string, int> aimed_spells;
+    // Spell legality is decided by the host's world distance setting.
+    bool circular_spell_range = true;
     std::shared_ptr<const realtime::spell_offer> payment;
     realtime::spell_refusal payment_warning{};
     void publish_payment( avatar &viewer, JsonOut &out );
@@ -217,6 +223,9 @@ struct peer_map {
     std::map<std::uint64_t, safe_reference<item>> objects;
     std::uint64_t last_object = 0;
     std::uint64_t last_action = 0;
+    std::uint64_t held_spell_sequence = 0;
+    std::chrono::steady_clock::time_point spell_deadline{};
+    void expire_spell( avatar &viewer, bool disconnected );
     std::chrono::steady_clock::time_point next_action{};
     bool interact( avatar &viewer, const std::string &payload, int *stairs = nullptr,
                    std::optional<tripoint_abs_ms> *walk = nullptr,
@@ -271,6 +280,7 @@ struct peer_pose {
     std::uint64_t position_tick = 0;
     std::uint64_t cabin_tick = 0;
     std::optional<std::array<double, 2>> cabin_offset = {};
+    std::optional<float> attack_progress = {};
     static int posture( const Character &who, const map &area );
 };
 
@@ -296,6 +306,7 @@ struct creature_pose : peer_pose {
     int speed = 0;
     std::optional<float> action_progress;
     bool melee_windup = false;
+    int fall_frame = -1;
     std::string stance;
     std::vector<std::string> effects;
     std::string attitude;
@@ -310,6 +321,7 @@ struct creature_pose : peer_pose {
     bool following = false;
     bool guarding = false;
     bool speaking = false;
+    bool can_talk = false;
     bool at_camp = false;
     bool on_assignment = false;
     bool actor_only = false; // Exact sight authorized this sprite, not its terrain.
@@ -387,6 +399,7 @@ struct peer_view {
     std::optional<peer_environment> environment;
     std::shared_ptr<inventory_snapshot> inventory;
     std::shared_ptr<peer_talk_ui> talking;
+    void request_dialogue( const std::string &connection, std::uint64_t entity );
     void receive_talk( const std::string &payload );
     void service_talk( const std::string &connection );
     std::chrono::steady_clock::time_point inventory_deadline{};
@@ -402,8 +415,6 @@ struct peer_view {
     // The guest redraws the same received terrain between network updates.
     // Keep stable iterators for those presentation frames and rebuild them
     // whenever a new terrain revision replaces the map.
-    std::vector<visible_map::const_iterator> terrain_draw_cells;
-    std::uint64_t terrain_draw_version = 0;
     std::vector<peer_pose> players;
     fp3d_sprite_walk::tracker steps;
     fp3d_creature_walk::tracker creature_steps;
@@ -442,6 +453,10 @@ struct peer_view {
     std::optional<float> attack_progress;
     std::optional<std::pair<int, int>> attack_anchor;
     float attack_scale = 0;
+    struct remote_bar {
+        float x, y, scale, progress;
+    };
+    std::vector<remote_bar> remote_bars;
     void add_hit( std::uint64_t entity, int damage, int hp, int maximum );
     fp3d_hud::data hud;
     std::vector<weapon_mode::option> weapon_choices;
@@ -463,6 +478,20 @@ struct peer_view {
     std::vector<fp3d_hud::data::message_entry> look_lines;
     std::string look_request();
     void receive_look( const std::string &payload );
+    std::optional<fp3d_spell_mode::preview> spell_overlay;
+    std::optional<tripoint_abs_ms> preview_target;
+    std::optional<tripoint_abs_ms> preview_origin;
+    std::optional<tripoint_abs_ms> held_spell_target;
+    std::string preview_id;
+    std::string preview_wand;
+    std::uint64_t preview_owner = 0;
+    bool preview_visible = false;
+    const fp3d_spell_mode::preview *visible_spell_overlay() const;
+    std::uint64_t preview_serial = 0;
+    std::uint64_t accepted_preview = 0;
+    std::chrono::steady_clock::time_point next_preview{}, preview_expiry{};
+    std::string preview_request( const std::string &id, const tripoint_abs_ms &tile );
+    void receive_preview( const std::string &payload );
     void inspect_tile( const std::optional<tripoint_abs_ms> &position, bool perspective,
                        std::uint64_t entity = 0, const fp3d_targeting::target *picked = nullptr );
     std::vector<std::pair<std::string, std::string>> history;
@@ -480,6 +509,8 @@ struct peer_view {
     struct payment_step {
         std::string title;
         std::vector<std::string> labels;
+        std::string checked;
+        size_t first = 0;
     };
     struct selection_list {
         std::vector<payment_step> steps;
@@ -520,6 +551,8 @@ struct peer_view {
     bool armed_throw = false;
     bool throwing = false;
     int aim_range = 0;
+    int displayed_aim_range = 0;
+    bool displayed_square_spell = false;
     int visible_aim_range( bool fresh_aim, bool pointer_mode, bool braced ) const;
     std::string reach_weapon;
     modern_reach::feedback reach;
@@ -606,6 +639,7 @@ struct peer_view {
     bool open_spell_list( bool recast );
     void open_wait_menu();
     std::shared_ptr<respawn_picker> respawning;
+    bool drop_prompt = false;
     std::uint64_t water_prompt = 0;
     std::uint64_t water_answered = 0;
     std::uint64_t water_menu = 0;
@@ -691,6 +725,9 @@ struct peer_view {
     std::uint64_t version = 0;
     std::uint64_t sequence = 0;
     std::uint64_t action_sequence = 0;
+    std::uint64_t held_spell_sequence = 0;
+    std::chrono::steady_clock::time_point next_spell_hold{};
+    void release_spell( const std::string &connection );
     std::uint64_t pending_pickup = 0;
     std::uint64_t pending_corpse_menu = 0;
     std::chrono::steady_clock::time_point next_input{};
